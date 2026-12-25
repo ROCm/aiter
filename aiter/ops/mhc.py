@@ -987,16 +987,17 @@ def mhc_post_reduce(
     Coverage is `mhc_post_reduce_supported`; anything else raises, as do
     operands on different devices and an ``out`` that overlaps an input.
     """
-    # The launch takes the current stream: make it residual's device's.
-    with torch.cuda.device(residual.device):
-        if _FLYDSL_POST and get_gfx_runtime() == "gfx1250":
-            from .flydsl.mhc_post_contract import try_post_contract
+    if _FLYDSL_POST and x.is_cuda and get_gfx_runtime() == "gfx1250":
+        from .flydsl.mhc_post_contract import try_post_contract
 
-            if try_post_contract(
-                out, x, residual, post_layer_mix, comb_res_mix,
-                store_nt=store_nt, reduce=True, pre_mix=pre_mix
-            ):
-                return
+        # The raw11 wrapper selects residual's device only when needed and
+        # rereads its current stream. Keep the native context on fallback.
+        if try_post_contract(
+            out, x, residual, post_layer_mix, comb_res_mix,
+            store_nt=store_nt, reduce=True, pre_mix=pre_mix
+        ):
+            return
+    with torch.cuda.device(residual.device):
         _mhc_post_reduce(
             out, x, residual, post_layer_mix, comb_res_mix, pre_mix, store_nt
         )

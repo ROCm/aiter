@@ -101,7 +101,7 @@ def _overlap(left, right):
     return a[0] < b[1] and b[0] < a[1]
 
 
-def _supported_operands(out, x, residual, post, comb, pre, reduce_mode):
+def _operand_metadata_generic(out, x, residual, post, comb, pre, reduce_mode):
     tensors = (out, x, residual, post, comb) + ((pre,) if pre is not None else ())
     if any(type(t).__name__ == "FakeTensor" or not t.is_cuda for t in tensors):
         return False
@@ -126,13 +126,70 @@ def _supported_operands(out, x, residual, post, comb, pre, reduce_mode):
     if reduce_mode == 1 and (pre is None or pre.dtype != torch.float32 or
                              tuple(pre.shape) != (m, 4) or not pre.is_contiguous()):
         return False
-    if reduce_mode and any(_overlap(out, t) for t in tensors[1:]):
-        # The public native function emits its original refusal message.
+    x_stride, residual_stride = x.stride(0), residual.stride(0)
+    # These are live per-call values, also for views, memory reuse and capture.
+    addresses = (tuple(t.data_ptr() for t in (out, x, residual, post, comb)) +
+                 (pre.data_ptr() if pre is not None else 0,)) if m else (0,) * 6
+    if reduce_mode and m:
+        out_begin = addresses[0]
+        out_end = out_begin + m * hidden * 2
+        extents = (((m - 1) * x_stride + hidden) * 2,
+                   ((m - 1) * residual_stride + 4 * hidden) * 2,
+                   m * 4 * 4, m * 16 * 4)
+        if pre is not None:
+            extents += (m * 4 * 4,)
+        for begin, extent in zip(addresses[1:], extents):
+            if out_begin < begin + extent and begin < out_end:
+                return False
+    if m and (any(address % 16 for address in addresses[:3]) or
+              any(address % 4 for address in addresses[3:])):
         return False
-    if m and (any(t.data_ptr() % 16 for t in (out, x, residual)) or
-              any(t.data_ptr() % 4 for t in (post, comb) + ((pre,) if pre is not None else ()))):
+    return m, hidden, device, x_stride, residual_stride, addresses
+
+
+@cache
+def _metadata_library():
+    from torch.utils.cpp_extension import load
+
+    source = Path(__file__).resolve().parents[3] / "csrc/flydsl_post_contract_metadata.cpp"
+    abi = str(torch._C._GLIBCXX_USE_CXX11_ABI)
+    fingerprint = hashlib.sha256(source.read_bytes() + torch.__version__.encode() + abi.encode()).hexdigest()
+    directory = Path("/tmp/aiter-flydsl-post-metadata") / fingerprint
+    directory.mkdir(parents=True, exist_ok=True)
+    old_jobs = os.environ.get("MAX_JOBS")
+    os.environ["MAX_JOBS"] = "1"
+    try:
+        return load(name="aiter_post_metadata_" + fingerprint[:16], sources=[str(source)],
+                    extra_cflags=["-O3", "-std=c++17"], with_cuda=False,
+                    build_directory=str(directory), verbose=False)
+    finally:
+        if old_jobs is None:
+            os.environ.pop("MAX_JOBS", None)
+        else:
+            os.environ["MAX_JOBS"] = old_jobs
+
+
+def _operand_metadata(out, x, residual, post, comb, pre, reduce_mode):
+    # Tensor subclasses retain the existing Python validation. Metadata is
+    # read from the current ordinary tensors on every call, including capture.
+    tensor_type = torch.Tensor
+    if (type(out) is not tensor_type or type(x) is not tensor_type or
+            type(residual) is not tensor_type or type(post) is not tensor_type or
+            type(comb) is not tensor_type or
+            (pre is not None and type(pre) is not tensor_type)):
+        return _operand_metadata_generic(out, x, residual, post, comb, pre, reduce_mode)
+    if residual.device.type != "cuda":
         return False
-    return True
+    metadata = _metadata_library().operand_metadata(out, x, residual, post, comb, pre, reduce_mode)
+    if metadata is False:
+        return False
+    m, hidden, device_index, x_stride, residual_stride, addresses = metadata
+    return m, hidden, residual.device, x_stride, residual_stride, addresses
+
+
+
+def _supported_operands(out, x, residual, post, comb, pre, reduce_mode):
+    return bool(_operand_metadata(out, x, residual, post, comb, pre, reduce_mode))
 
 
 @lru_cache(maxsize=1024)
@@ -157,34 +214,45 @@ def set_untimed_argument_observer(observer):
     _UNTIMED_OBSERVER = observer
 
 
+def _launch_post_metadata(metadata, store_nt, reduce_mode):
+    m, hidden, device, x_stride, residual_stride, addresses = metadata
+    if m == 0:
+        return
+    if torch.cuda.current_device() != device.index:
+        with torch.cuda.device(device):
+            _launch_post_metadata(metadata, store_nt, reduce_mode)
+        return
+    limits = device_limits(device.index)
+    kblocks = pick_kblocks(m, hidden, *limits, reduce_mode)
+    subhidden = hidden // kblocks
+    use_nt = m > 8 * limits[0] if store_nt < 0 else store_nt != 0
+    launcher = build_post_raw11_contract(device.index, use_nt, reduce_mode, subhidden == 1024)
+    pointers = _pointers(addresses)
+    ordered = (*pointers[:5], m, hidden, x_stride, residual_stride, subhidden, pointers[5])
+    raw_stream = current_raw_stream(device)
+    if _UNTIMED_OBSERVER is not None:
+        _UNTIMED_OBSERVER(launcher, RAW11_NAMES, ordered, raw_stream,
+                          {"kblocks": kblocks, "store_nt": use_nt, "reduce_mode": reduce_mode,
+                           "device_limits": limits, "addresses": addresses})
+    _run_compiled(launcher, *ordered, _stream(raw_stream))
+
+
 def launch_post_raw11(out, x, residual, post_layer_mix, comb_res_mix,
                        pre_mix=None, store_nt=-1, reduce_mode=0):
     m, _, hidden = residual.shape
     if m == 0:
         return
-    with torch.cuda.device(residual.device):
-        limits = device_limits(residual.device.index)
-        kblocks = pick_kblocks(m, hidden, *limits, reduce_mode)
-        subhidden = hidden // kblocks
-        use_nt = m > 8 * limits[0] if store_nt < 0 else store_nt != 0
-        launcher = build_post_raw11_contract(residual.device.index, use_nt,
-                                               reduce_mode, subhidden == 1024)
-        tensors = (out, x, residual, post_layer_mix, comb_res_mix)
-        addresses = tuple(t.data_ptr() for t in tensors) + ((pre_mix.data_ptr() if pre_mix is not None else 0),)
-        pointers = _pointers(addresses)
-        ordered = (*pointers[:5], m, hidden, x.stride(0), residual.stride(0), subhidden, pointers[5])
-        raw_stream = current_raw_stream(residual.device)
-        if _UNTIMED_OBSERVER is not None:
-            _UNTIMED_OBSERVER(launcher, RAW11_NAMES, ordered, raw_stream,
-                              {"kblocks": kblocks, "store_nt": use_nt, "reduce_mode": reduce_mode,
-                               "device_limits": limits, "addresses": addresses})
-        _run_compiled(launcher, *ordered, _stream(raw_stream))
+    addresses = tuple(t.data_ptr() for t in (out, x, residual, post_layer_mix, comb_res_mix)) + (
+        pre_mix.data_ptr() if pre_mix is not None else 0,)
+    metadata = m, hidden, residual.device, x.stride(0), residual.stride(0), addresses
+    _launch_post_metadata(metadata, store_nt, reduce_mode)
 
 
 def try_post_contract(out, x, residual, post_layer_mix, comb_res_mix,
                         store_nt=-1, reduce=False, pre_mix=None):
     mode = (1 if pre_mix is not None else 2) if reduce else 0
-    if not _supported_operands(out, x, residual, post_layer_mix, comb_res_mix, pre_mix, mode):
+    metadata = _operand_metadata(out, x, residual, post_layer_mix, comb_res_mix, pre_mix, mode)
+    if metadata is False:
         return False
-    launch_post_raw11(out, x, residual, post_layer_mix, comb_res_mix, pre_mix, store_nt, mode)
+    _launch_post_metadata(metadata, store_nt, mode)
     return True

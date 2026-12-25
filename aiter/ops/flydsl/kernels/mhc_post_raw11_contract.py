@@ -97,6 +97,14 @@ def _packed_vector_add(left: fx.Vector, right: fx.Vector):
 @cache
 def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0, single_stage: bool = False):
     """One historical BF16 specialization with the original raw11 schema."""
+    if reduce_mode == 0 and not store_nt:
+        from .mhc_post_plain_global_raw11_contract import build_post_plain_global_raw11_contract
+
+        return build_post_plain_global_raw11_contract(device, store_nt, reduce_mode, single_stage)
+    if reduce_mode == 1:
+        from .mhc_post_weighted_raw11_contract import build_post_weighted_raw11_contract
+
+        return build_post_weighted_raw11_contract(device, store_nt, reduce_mode, single_stage)
     assert reduce_mode in (0, 1, 2)
     tile, threads, vector = 1024, 128, 8
     store_policy = 3 if store_nt else 0
@@ -143,7 +151,7 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
 
     @flyc.jit
     def reduce_stage(output_buffer: fx.Tensor, streams_lds: fx.Tensor,
-                     row: fx.Int32, chunk: fx.Int32, pre_mix: fx.Pointer):
+                     row: fx.Int32, chunk: fx.Int32, pre_weights: fx.Vector):
         _wait_lds()
         _memory_join()
         _native_workgroup_barrier()
@@ -152,8 +160,6 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
         inputs = [fx.add_offset(fx.get_iter(streams_lds), source * tile + column)
                   .load(T.vec(vector, T.bf16)).to(fx.Float32)
                   for source in range_constexpr(4)]
-        if const_expr(reduce_mode == 1):
-            weights = [pre_mix[row * 4 + source] for source in range_constexpr(4)]
         elements = []
         for pair in range_constexpr(vector // 2):
             acc = fx.Vector.from_elements([fx.Float32(0.0), fx.Float32(0.0)], fx.Float32)
@@ -163,7 +169,7 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
                 if const_expr(reduce_mode == 1):
                     # Inline packed multiply is opaque to the compiler; the
                     # following packed add cannot contract into a fused FMA.
-                    value = _packed_vector_mul(value, weights[source])
+                    value = _packed_vector_mul(value, pre_weights[source])
                 acc = _packed_vector_add(acc, value)
             if const_expr(reduce_mode == 2):
                 acc = _packed_vector_mul(acc, fx.Float32(0.25))
@@ -172,16 +178,16 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
             fx.BFloat16, rounding_mode=fx.arith.RoundingMode.to_nearest_even)
         buf_copy_store(output_buffer, (chunk * tile + column) // vector, reduced,
                        fx.BFloat16, vector, cache_modifier=store_policy)
-        _wait_lds()
-        _memory_join()
-        _native_workgroup_barrier()
+        # As in main, a terminal reduction ends after the output store.
+        # Multi-stage reuse is protected by the enclosing loop's wait and
+        # workgroup barrier; a second tail barrier here is redundant.
 
     @flyc.jit
     def compute_stage(output_buffer: fx.Tensor, hidden_lds: fx.Tensor, residual_lds: fx.Tensor,
                       row: fx.Int32, hidden_size: fx.Int32, base_column: fx.Int32,
                       chunk: fx.Int32, lane: fx.Int32, wave: fx.Int32,
                       post_value: fx.Float32, combination_values: fx.Vector,
-                      streams_lds: fx.Tensor, pre_mix: fx.Pointer,
+                      streams_lds: fx.Tensor, pre_weights: fx.Vector,
                       terminal: fx.Constexpr[bool]):
         # Both native bodies use runtime subtile loops. Only the terminal
         # body's coefficient register class changes in this revision.
@@ -234,7 +240,7 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
             else:
                 fx.add_offset(fx.get_iter(streams_lds), wave * tile + local_column).store(rounded)
         if const_expr(reduce_mode != 0):
-            reduce_stage(output_buffer, streams_lds, row, chunk, pre_mix)
+            reduce_stage(output_buffer, streams_lds, row, chunk, pre_weights)
 
     @flyc.kernel(known_block_size=(threads, 1, 1))
     def mhc_post_raw11_contract(
@@ -273,6 +279,13 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
             combination_values = fx.Vector.from_elements(
                 [comb_res_mix[row * 16 + source * 4 + wave] for source in range_constexpr(4)],
                 fx.Float32)
+        if const_expr(reduce_mode == 1):
+            # Main preloads the four row weights before its stage pipeline.
+            pre_weights = fx.Vector.from_elements(
+                [pre_mix[row * 4 + source] for source in range_constexpr(4)],
+                fx.Float32)
+        else:
+            pre_weights = fx.Vector.filled(4, 0.0, fx.Float32)
         issue_stage(x, residual, hidden_lds, residual_lds,
                     row, hidden_size, x_stride, residual_stride,
                     base_column, fx.Int32(0), thread, lane, wave)
@@ -282,7 +295,7 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
             _native_workgroup_barrier()
             compute_stage(output_buffer, hidden_lds, residual_lds,
                           row, hidden_size, base_column, fx.Int32(0),
-                          lane, wave, post_value, combination_values, streams_lds, pre_mix, True)
+                          lane, wave, post_value, combination_values, streams_lds, pre_weights, True)
         else:
             for chunk in range(fx.Int32(0), chunks - 1, fx.Int32(1), unroll=1):
                 issue_stage(x, residual, hidden_lds, residual_lds,
@@ -295,7 +308,7 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
                 _native_workgroup_barrier()
                 compute_stage(output_buffer, hidden_lds, residual_lds,
                               row, hidden_size, base_column, chunk,
-                              lane, wave, post_value, combination_values, streams_lds, pre_mix, False)
+                              lane, wave, post_value, combination_values, streams_lds, pre_weights, False)
                 _wait_lds()
                 _memory_join()
                 _native_workgroup_barrier()
@@ -304,7 +317,7 @@ def build_post_raw11_contract(device: int, store_nt: bool, reduce_mode: int = 0,
             _native_workgroup_barrier()
             compute_stage(output_buffer, hidden_lds, residual_lds,
                           row, hidden_size, base_column, chunks - 1,
-                          lane, wave, post_value, combination_values, streams_lds, pre_mix, True)
+                          lane, wave, post_value, combination_values, streams_lds, pre_weights, True)
 
     @flyc.jit
     def launch(
