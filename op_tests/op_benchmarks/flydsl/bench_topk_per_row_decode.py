@@ -6,7 +6,8 @@
 Arms are the adaptive kernel (`adaptive`), the single-launch kernel (`single`),
 the FlyDSL one-block kernel (`oneblock`) and the C++ one-block kernel (`hip`).
 `main` is not timed: each record names the arm main's dispatch picks for the
-cell, so its time is that arm's. Every arm is checked against `torch.topk`
+cell where the adaptive bands decline it, so its time is that arm's. Every arm is
+checked against `torch.topk`
 after the eager call and, untimed after the timers, after each of 3 replays of
 a one-call graph, the output poisoned before each.
 
@@ -60,6 +61,8 @@ PADDED_WIDTHS = (32768, 65536, 131072, 262144, 1048576)
 RAGGED_WIDTHS = (131072, 262144, 524288, 1048576)
 RAGGED_ROWS = (8, 16, 32, 64, 128, 256, 512)
 SHORT = 4096
+# "logspread" draws each row's length log-uniform in [LOG_SPREAD_MIN, width].
+LOG_SPREAD_MIN = 1024
 # Past every live length, so a kernel that reads padding selects it and fails.
 POISON = 1.0e30
 ARMS = ("adaptive", "single", "oneblock", "hip")
@@ -86,7 +89,7 @@ class Cell:
     rows: int
     k: int
     stable: int
-    # "full", "u<len>", "m<pct>", "spread", or "b<long>x<len>+<short>x<len>"
+    # "full", "u<len>", "m<pct>", "spread", "logspread", or "b<long>x<len>+<short>x<len>"
     profile: str
 
 
@@ -181,6 +184,11 @@ def live_lengths(cell: Cell, seed: int) -> list[int]:
     if p == "spread":
         g = torch.Generator().manual_seed(_seed("spread", w, r, seed))
         return torch.randint(SHORT, w + 1, (r,), generator=g).tolist()
+    if p == "logspread":
+        g = torch.Generator().manual_seed(_seed("logspread", w, r, seed))
+        u = torch.rand(r, generator=g, dtype=torch.float64)
+        lens = (LOG_SPREAD_MIN * (w / LOG_SPREAD_MIN) ** u).round().long()
+        return lens.clamp(LOG_SPREAD_MIN, w).tolist()
     if p.startswith("b"):
         lens = []
         for part in p[1:].split("+"):
@@ -305,7 +313,8 @@ class Arms:
         # The adaptive arm is forced past the gate, which never picks it on a
         # wave32 card; its scan is laid out for wave64. A card without bands
         # still runs it, since the bench is what fits them.
-        self._wave64 = get_warp_size(get_gfx_runtime()) == 64
+        self.arch = get_gfx_runtime()
+        self._wave64 = get_warp_size(self.arch) == 64
 
     def _backend(self, x, sl, out, cell, backend, bound=None):
         extra = (bound,) if self._takes_bound else ()
@@ -346,11 +355,11 @@ class Arms:
         )
 
     def main_pick(self, x, sl, out, cell) -> str:
+        """The untuned dispatch, which every tuned row is scored against; never the CSV."""
         topk = self.topk
-        backend = topk.decode_backend_for_call(
-            x, 1, sl, out, cell.rows, x.stride(0), x.stride(1), cell.k,
-            bool(cell.stable), None,
-        )  # fmt: skip
+        backend = self.gate.untuned_backend(
+            self.arch, bool(cell.stable), cell.width, cell.rows, cell.k
+        )
         if backend == topk.BACKEND_SINGLE:
             return "single"
         if backend != topk.BACKEND_DEFAULT:

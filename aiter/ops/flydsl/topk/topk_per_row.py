@@ -466,21 +466,29 @@ def _adaptive_plan(
     cu_count: int,
     packed: bool,
     device: int,
+    values: bool = False,
 ) -> tuple:
     """The adaptive launcher on GPU `device`, its scratch slots and its launch scalars
-    (grid, parts, parts_magic, short_max, compact_min) for one shape, so a call
+    (grid, parts, parts_magic, short_max, compact_min, alone_max) for one shape, so a call
     computes none of it.
     """
     cfg = _adaptive.decode_adaptive_config(
-        rows, seq, k, ordered=ordered, cu_count=cu_count
+        rows, seq, k, ordered=ordered, cu_count=cu_count, arch=get_gfx_runtime()
     )
     launcher = _launcher_on(
         _adaptive.create_topk_per_row_decode_adaptive_kernel(
-            top_k=k, packed_rows=packed, **cfg.kw
+            top_k=k, packed_rows=packed, write_values=values, **cfg.kw
         ),
         device,
     )
-    launch = (cfg.grid, cfg.parts, cfg.parts_magic, cfg.short_max, cfg.compact_min)
+    launch = (
+        cfg.grid,
+        cfg.parts,
+        cfg.parts_magic,
+        cfg.short_max,
+        cfg.compact_min,
+        cfg.alone_max,
+    )
     return launcher, cfg.scratch_slots, launch
 
 
@@ -498,6 +506,7 @@ def _run_adaptive(
     stream,
     cfg_width=None,
     row_starts=None,
+    values=None,
 ):
     """Launch the adaptive kernel for a shape the gate has already chosen it for.
 
@@ -511,6 +520,7 @@ def _run_adaptive(
 
     `cfg_width` defaults to `width` for a caller that states no bound.
     `row_starts` makes the rows packed, `width` then being the plane's.
+    `values`, when given, gets each index's logit from the same launch.
     """
     if logits.device.index != torch._C._cuda_getDevice():
         # Planned, built and launched on the input's GPU, as the current one.
@@ -529,11 +539,12 @@ def _run_adaptive(
                 stream,
                 cfg_width,
                 row_starts,
+                values,
             )
     if cfg_width is None:
         cfg_width = width
     packed = row_starts is not None
-    # The gate's own count, so the band it admitted and the grid built here
+    # The gate's own count, so the row it read and the grid built here
     # describe the same card; the launcher is the current GPU's, where FlyDSL
     # loads its build.
     launcher, scratch_slots, launch = _adaptive_plan(
@@ -544,6 +555,7 @@ def _run_adaptive(
         get_cu_num_device(logits.device.index),
         packed,
         torch._C._cuda_getDevice(),
+        values is not None,
     )
     device, stream_id = logits.device, stream.cuda_stream
     capture = _adaptive_capture(device, stream_id)
@@ -561,6 +573,7 @@ def _run_adaptive(
         # unread unless packed; seq_lens keeps the launch's signature
         row_starts if packed else seq_lens,
         indices,
+        indices if values is None else values,  # unread without values
         control,
         scratch,
         rows,
@@ -667,10 +680,7 @@ def _decode_with_backend(
         return
     stream = torch.cuda.current_stream(logits.device)
 
-    # Without a bound the gate can only answer single or default, and both run the
-    # single-launch kernel below, so it is not asked. Below 1 is no bound, as in
-    # the gate.
-    if backend is None and max_row_len is not None and max_row_len >= 1:
+    if backend is None:
         # The tensor contract was enforced above, so only the shape is asked.
         backend = decode_backend_for_shape(
             logits,
@@ -684,10 +694,8 @@ def _decode_with_backend(
         )
 
     if backend == BACKEND_ADAPTIVE:
-        # Only the adaptive path takes a host-side config, and it is reached only
-        # when the gate admitted the call, which needs `max_row_len`. So the
-        # width is computed here, not before the gate: `decode_adaptive_width`
-        # requires a bound and a `None` reaching it is a bug, not a fallback.
+        # Only the adaptive path takes a host-side config, so its width is
+        # computed here, not before the gate.
         cfg_width = decode_adaptive_width(width, max_row_len)
         _run_adaptive(
             logits,
@@ -703,6 +711,7 @@ def _decode_with_backend(
             stream,
             cfg_width=cfg_width,
             row_starts=row_starts,
+            values=values,
         )
         return
 

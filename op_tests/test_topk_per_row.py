@@ -5,6 +5,7 @@ import faulthandler
 import functools
 import itertools
 import os
+import tempfile
 from unittest import mock
 
 import numpy as np
@@ -757,79 +758,128 @@ def test_top_k_per_row_decode_short_rows(
     }
 
 
-def adaptive_band_cells(card, next_n=1):
-    """One bounded cell per band `card` ships, at the band's smallest corner, with
-    each k group's members taken in turn across its bands. The batch counts
-    sequences of `next_n` rows; a band too narrow for one sequence is skipped."""
-    for stable, per_group in topk._ADAPTIVE_BANDS_BY_K_GROUP[card].items():
-        for ks, bands in per_group.items():
-            for i, (min_width, _, min_rows, max_rows) in enumerate(bands):
-                batch = -(-min_rows // next_n)
-                if batch * next_n <= max_rows:
-                    yield batch, min_width, ks[i % len(ks)], stable
+def _tuned_keys(card, backend=topk.BACKEND_ADAPTIVE):
+    """The shipped tuned rows of `card` that pick `backend`, sorted."""
+    return sorted(
+        key
+        for key, order in topk._load_tuned_table().get(card, {}).items()
+        if order[0] == backend
+    )
+
+
+def adaptive_tuned_cells(card, next_n=1, scale=4, backend=topk.BACKEND_ADAPTIVE):
+    """Per (stable, k), the narrowest and widest tuned row picking `backend`
+    (adaptive by default), each at its fewest rows, as (batch, width // scale, k, stable): a
+    buffer `scale` times that width reads the row. The batch counts sequences of
+    `next_n` rows; a row count it cannot make exactly is skipped, and so is a
+    bound below the narrowest tuned width, which declines the adaptive kernel."""
+    by = {}
+    for stable, k, width, rows in _tuned_keys(card, backend):
+        n = width // scale
+        if rows % next_n == 0 and k + next_n - 1 <= n and n >= topk._ADAPTIVE_WIDTHS[0]:
+            by.setdefault((stable, k), {}).setdefault(width, rows)
+    for (stable, k), per_width in by.items():
+        for width in dict.fromkeys((min(per_width), max(per_width))):
+            yield per_width[width] // next_n, width // scale, k, stable
 
 
 def adaptive_ragged_cells(card):
-    """Per k group, a batch of 4 and of 16 rows at the bound of a band that takes
-    it, so ragged rows sit at different starts in one launch; a batch no band
-    of the group takes is skipped."""
-    for stable, per_group in topk._ADAPTIVE_BANDS_BY_K_GROUP[card].items():
-        for ks, bands in per_group.items():
-            for i, batch in enumerate((4, 16)):
-                band = next((b for b in bands if b[2] <= batch <= b[3]), None)
-                if band is not None:
-                    yield batch, band[0], ks[i % len(ks)], stable
+    """Per stable and k, a batch of 4 and of 16 rows at the narrowest bound whose
+    4x buffer picks the adaptive kernel, so ragged rows sit at different starts
+    in one launch."""
+    seen = set()
+    for stable, k, width, rows in _tuned_keys(card):
+        n = width // 4
+        fits = rows in (4, 16) and k <= n and n >= topk._ADAPTIVE_WIDTHS[0]
+        if fits and (stable, k, rows) not in seen:
+            seen.add((stable, k, rows))
+            yield rows, n, k, stable
 
 
-def test_decode_bound_gate():
-    """Host-side rules of the decode gate: the band matcher on a synthetic table,
-    then every carried card's bands at their own corners; no kernel runs."""
-    synthetic = ((1000, 2000, 2, 4), (4096, None, 1, 8))
-    for width, rows, admitted in (
-        (1000, 2, True),
-        (2000, 4, True),
-        (999, 2, False),
-        (2001, 4, False),
-        (1500, 1, False),
-        (1500, 5, False),
-        (4096, 8, True),
-        (1 << 24, 1, True),
-        (1 << 24, 9, False),
-    ):
-        assert topk._in_bands(synthetic, width, rows) == admitted, (width, rows)
-    table = topk._ADAPTIVE_BANDS_BY_K_GROUP
-    for (arch, cu), per_emit in table.items():
+def _single_band_pick(arch, stable, width, rows, k):
+    """What the single-launch bands answer, as a card without tuned rows reads them."""
+    gates = topk._FLYDSL_TOPK_DECODE_GATES.get(arch, {}).get(stable, ())
+    bands = [(lo, hi, 1, r) for lo, hi, r in gates]
+    if k in topk._FLYDSL_TOPK_DECODE_KS and topk._in_bands(bands, width, rows):
+        return topk.BACKEND_SINGLE
+    return topk.BACKEND_DEFAULT
+
+
+@contextlib.contextmanager
+def _tuned_table_file(text):
+    """Point the decode gate at a CSV holding `text` for the duration."""
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "topk_per_row_decode_tuned.csv")
+            with open(path, "w") as f:
+                f.write(text)
+            with mock.patch.dict(
+                os.environ, {"AITER_CONFIG_TOPK_PER_ROW_DECODE": path}
+            ):
+                topk.reload_tuned_table()
+                yield
+    finally:
+        topk.reload_tuned_table()
+
+
+def test_decode_tuned_gate():
+    """Host-side rules of the tuned table on a synthetic CSV, then the shipped
+    table at every row's own key; no kernel runs."""
+    A, S, D = topk.BACKEND_ADAPTIVE, topk.BACKEND_SINGLE, topk.BACKEND_DEFAULT
+    head = "gfx,cu_num,stable,k,width,rows,backend,order\n"
+    synthetic = head + (
+        "gfx950,7,1,2048,131072,16,adaptive,adaptive;single\n"
+        "gfx950,7,1,2048,131072,32,single,single;default\n"
+        "gfx950,7,1,2048,131072,64,adaptive,adaptive\n"
+        "gfx950,7,1,2048,131072,128,,\n"
+        "gfx950,7,0,512,4096,1,default,default\n"
+    )
+    g = topk._decode_backend
+    with _tuned_table_file(synthetic):
+        for call, want in (
+            ((True, 131072, 16, 2048, 131072), A),
+            ((True, 98_304, 9, 2048, 131072), A),  # both round up
+            ((True, 131072, 16, 2048, None), S),  # no seq_lens: next in order
+            ((True, 131072, 17, 2048, 131072), S),
+            ((False, 4096, 1, 512, 4096), D),
+        ):
+            assert g("gfx950", 7, *call) == want, call
+        # Past the order, an empty order, past the tuned rows or widths, an
+        # untuned k, or another card: the untuned dispatch.
+        for cu, call in (
+            (7, (True, 131072, 64, 2048, None)),
+            (7, (True, 131072, 128, 2048, 131072)),
+            (7, (True, 131072, 600, 2048, 131072)),
+            (7, (False, 2048, 1, 512, None)),
+            (7, (True, 131072, 16, 1024, 131072)),
+            (8, (True, 131072, 16, 2048, 131072)),
+        ):
+            want = _single_band_pick("gfx950", *call[:4])
+            assert topk._gate.untuned_backend("gfx950", *call[:4]) == want, call
+            assert g("gfx950", cu, *call) == want, (cu, call)
+    # A backend that is not the order's first, or an unknown one, is malformed,
+    # and the whole table is ignored.
+    for bad in ("single,adaptive;single", "adaptive,", "oneblock,oneblock"):
+        with _tuned_table_file(head + f"gfx950,7,1,2048,131072,16,{bad}\n"):
+            assert topk._load_tuned_table() == {}, bad
+    table = topk._load_tuned_table()
+    for (arch, cu), per_key in table.items():
         unmeasured = next(c for c in range(1, 1024) if (arch, c) not in table)
-        for stable, per_group in per_emit.items():
-            for ks, bands in per_group.items():
-                # Ascending and disjoint: a malformed band admits an unmeasured
-                # shape rather than failing.
-                seen_to = 0
-                for min_w, max_w, min_r, max_r in bands:
-                    assert seen_to < min_w <= max_w and 0 < min_r <= max_r, bands
-                    seen_to = max_w
-                corners = [
-                    (w, r) for b in bands for w, r in ((b[0], b[2]), (b[1], b[3]))
-                ]
-                for k, (bound, rows) in itertools.product(ks, corners):
-                    call = (stable, 4 * bound, rows, k, True)
-                    cell = (arch, cu, *call)
-                    bounded = topk._decode_backend(arch, cu, *call, bound)
-                    assert bounded == topk.BACKEND_ADAPTIVE, cell
-                    # A CU count the table does not carry never routes to the
-                    # adaptive kernel, and `None` declines its bands and nothing else.
-                    plain = topk._decode_backend(arch, unmeasured, *call, bound)
-                    assert plain != topk.BACKEND_ADAPTIVE, cell
-                    assert topk._decode_backend(arch, cu, *call, None) == plain, cell
-    print(f"[decode_bound_gate] PASS: {len(table)} cards")
+        for (stable, k, width, rows), order in per_key.items():
+            assert width in topk._ADAPTIVE_WIDTHS, width
+            assert rows in topk._gate._TUNED_ROWS, rows
+            call = (stable, width, rows, k)
+            assert g(arch, cu, *call, width) == order[0], (arch, cu, call)
+            assert g(arch, unmeasured, *call, width) != A, (arch, call)
+    print(f"[decode_tuned_gate] PASS: {len(table)} cards")
 
 
 def test_decode_bound_rounds_up():
-    """A bound between two measured widths is gated on the next one up and
-    configured there, never past the buffer; below the narrowest it declines and
-    past the widest the widest stands in. Then every carried band admits the
-    off-grid bounds that round to it; no kernel runs."""
-    widths = topk._ADAPTIVE_WIDTHS
+    """A bound between two tuned widths is configured on the next one up, never
+    past the buffer; below the narrowest it declines and past the widest the
+    widest stands in. Then every shipped row answers for the widths and row
+    counts that round up to it; no kernel runs."""
+    widths, tuned_rows = topk._ADAPTIVE_WIDTHS, topk._gate._TUNED_ROWS
     gate, config = topk.decode_adaptive_gate_width, topk.decode_adaptive_width
     top = widths[-1]
     for buffer, bound, gated, configured in (
@@ -843,23 +893,14 @@ def test_decode_bound_rounds_up():
     ):
         assert gate(buffer, bound) == gated, (buffer, bound)
         assert config(buffer, bound) == configured, (buffer, bound)
-    buffer = 4 * top
-    for (arch, cu), per_emit in topk._ADAPTIVE_BANDS_BY_K_GROUP.items():
-        for stable, per_group in per_emit.items():
-            for ks, bands in per_group.items():
-                for min_w, max_w, min_r, _ in bands:
-                    # A band edge off the grid admits no rounded bound past it.
-                    assert min_w in widths and max_w in widths, bands
-                    below = max((w for w in widths if w < min_w), default=0)
-                    for bound in (below + 1, (below + min_w) // 2, min_w):
-                        cell = (arch, cu, stable, bound, min_r, ks[0])
-                        key = gate(buffer, bound)
-                        assert key == (min_w if bound >= widths[0] else None), cell
-                        got = topk._decode_backend(
-                            arch, cu, stable, buffer, min_r, ks[0], True, key
-                        )
-                        admitted = key is not None
-                        assert (got == topk.BACKEND_ADAPTIVE) == admitted, cell
+    for (arch, cu), per_key in topk._load_tuned_table().items():
+        for (stable, k, width, rows), order in per_key.items():
+            below_w = max((w for w in widths if w < width), default=widths[0] - 1)
+            below_r = max((r for r in tuned_rows if r < rows), default=0)
+            for w in dict.fromkeys((below_w + 1, (below_w + 1 + width) // 2, width)):
+                for r in dict.fromkeys((below_r + 1, rows)):
+                    got = topk._decode_backend(arch, cu, stable, w, r, k, gate(w, w))
+                    assert got == order[0], (arch, cu, stable, w, r, k)
     print(f"[decode_bound_rounds_up] PASS: {len(widths)} widths")
 
 
@@ -901,7 +942,7 @@ def test_decode_mixed_node():
 
 def test_decode_cu_num_lowers_never_raises():
     """`CU_NUM` may lower the decode CU count but not raise it past the card, so
-    the gate never picks a larger card's bands nor sizes a grid for absent CUs."""
+    the gate never reads a larger card's tuned rows nor sizes a grid for absent CUs."""
     cases = [
         # gfx, multi_processor_count, CU_NUM, expected
         ("gfx942:sramecc+:xnack-", 80, None, 80),
@@ -973,8 +1014,9 @@ def test_decode_adaptive_two_gpus():
 
 def test_adaptive_short_rows_padded():
     """Rows of length 0, 5, k - 1 and k beside long rows, forced adaptive: each
-    selects exactly its live part, stable and unstable, and every slot past it
-    holds -1."""
+    selects exactly its live part, stable and unstable, every slot past it
+    holds -1, and `values` holds each index's logit or -inf past it, strided and
+    packed."""
     top_k, width = 2048, 65536
     lens = [width, 0, top_k - 1, 5, top_k, width // 2]
     rows = len(lens)
@@ -983,8 +1025,12 @@ def test_adaptive_short_rows_padded():
     logits = torch.randn(rows, width, device="cuda")
     live = torch.arange(width, device="cuda")[None, :] < seq_lens[:, None]
     masked = torch.where(live, logits, float("-inf"))
+    flat = logits.flatten()
+    starts = torch.arange(rows, dtype=torch.int32, device="cuda") * width
+    packed = {"row_starts": starts, "plane_width": width}
     for stable in (False, True):
         out = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
+        values = torch.full((rows, top_k), -7.0, device="cuda")
         flydsl_decode_host._decode_with_backend(
             logits,
             1,
@@ -994,11 +1040,34 @@ def test_adaptive_short_rows_padded():
             *logits.stride(),
             top_k,
             stable,
-            None,
+            values,
             topk.BACKEND_ADAPTIVE,
             width,
         )
+        out_p = torch.full_like(out, -7)
+        values_p = torch.full_like(values, -7.0)
+        flydsl_decode_host._decode_with_backend(
+            flat.as_strided((rows, flat.numel()), (0, 1)),
+            1,
+            seq_lens,
+            out_p,
+            rows,
+            0,
+            1,
+            top_k,
+            stable,
+            values_p,
+            topk.BACKEND_ADAPTIVE,
+            width,
+            **packed,
+        )
         torch.cuda.synchronize()
+        for idx, got, how in ((out, values, "strided"), (out_p, values_p, "packed")):
+            want = logits.gather(1, idx.long().clamp(min=0))
+            want[idx < 0] = float("-inf")
+            assert torch.equal(got, want), f"{how} values mismatch, stable={stable}"
+        if stable:
+            assert torch.equal(out_p, out), "packed indices mismatch, stable=True"
         for r, n in enumerate(lens):
             m = min(top_k, n)
             what = f"row of {n}, stable={stable}"
@@ -1109,35 +1178,49 @@ def test_decode_row_starts_checked():
     print(f"[decode_row_starts_checked] PASS: {', '.join(bad)} on {len(calls)} calls")
 
 
-def test_decode_no_bound_skips_gate():
-    """Without `max_row_len`, or with one below 1, the FlyDSL entry runs the
-    single-launch kernel without asking the gate; with one it asks."""
-    rows, width, top_k = 4, 65536, 2048
-    torch.manual_seed(0)
-    logits = torch.randn(rows, width, device="cuda")
-    seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-    want = stable_reference(logits, top_k)
+def test_decode_no_bound_is_width():
+    """Without `max_row_len`, or with one below 1, both entries route and size
+    the call as they do with the buffer width as the bound."""
+    rows = 4
     host = flydsl_decode_host
-    with mock.patch.object(
-        host, "decode_backend_for_shape", wraps=host.decode_backend_for_shape
-    ) as gate:
-        for bound, asked in ((None, 0), (0, 0), (width, 1)):
-            out = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
-            host.flydsl_top_k_per_row_decode(
-                logits, 1, seq_lens, out, rows, width, 1, top_k, True,
-                max_row_len=bound,
-            )  # fmt: skip
-            torch.cuda.synchronize()
-            assert gate.call_count == asked, f"bound {bound}: {gate.call_count} asks"
-            assert torch.equal(out.long(), want), f"bound {bound}: mismatch"
-            gate.reset_mock()
-    print("[decode_no_bound_skips_gate] PASS")
+    # Two widths, so a card whose tuned row routes one away still checks the other.
+    for width, top_k in ((65536, 2048), (262144, 4096)):
+        torch.manual_seed(0)
+        logits = torch.randn(rows, width, device="cuda")
+        seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        want = stable_reference(logits, top_k)
+        indices = torch.empty((rows, top_k), dtype=torch.int32, device="cuda")
+        call = (logits, 1, seq_lens, indices, rows, width, 1, top_k, True)
+        routed = {
+            b: topk.decode_backend_for_call(*call, max_row_len=b) for b in (None, 0)
+        }
+        assert set(routed.values()) == {
+            topk.decode_backend_for_call(*call, max_row_len=width)
+        }, f"routes differ from bound {width}: {routed}"
+        assert topk.decode_adaptive_width(width, None) == width
+        assert topk.decode_adaptive_width(width, 0) == width
+        with mock.patch.object(
+            host, "decode_backend_for_shape", wraps=host.decode_backend_for_shape
+        ) as gate:
+            for bound in (None, 0, width):
+                out = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
+                host.flydsl_top_k_per_row_decode(
+                    logits, 1, seq_lens, out, rows, width, 1, top_k, True,
+                    max_row_len=bound,
+                )  # fmt: skip
+                torch.cuda.synchronize()
+                assert gate.call_count == 1, f"bound {bound}: {gate.call_count} asks"
+                assert torch.equal(out.long(), want), f"bound {bound}: mismatch"
+                gate.reset_mock()
+        print(
+            f"[decode_no_bound_is_width] PASS: {routed[None]} at width {width} k {top_k}"
+        )
 
 
 def test_decode_bound_below_one():
-    """A `max_row_len` below 1 is no bound: calls that can never route adaptive
-    (`values`, a k no band carries, `topk_select`) return what `None` returns,
-    and a batch of empty rows, which 0 truly bounds, pads every slot."""
+    """A `max_row_len` below 1 is no bound: calls with `values`, a k no tuned row
+    carries, or `topk_select` return what `None` returns, and a batch of empty
+    rows, which 0 truly bounds, pads every slot."""
     rows, width = 4, 65536
     torch.manual_seed(0)
     logits = torch.randn(rows, width, device="cuda")
@@ -1184,7 +1267,7 @@ def test_decode_bound_entry_points(card):
     wave = wave_size_of(dev)
     rows, context_len, top_k, _ = next(
         (m, n, k, s)
-        for m, n, k, s in adaptive_band_cells(card)
+        for m, n, k, s in adaptive_tuned_cells(card)
         if s
         and topk_select_backend_for(
             m, 4 * n, 4 * n, k, wave, True, "low", False, True, dev, True
@@ -1268,7 +1351,7 @@ def test_adaptive_control_stays_zero(card):
 
     def cfg(rows, width, stable):
         return adaptive_kernel.decode_adaptive_config(
-            rows, width, top_k, ordered=stable, cu_count=card[1]
+            rows, width, top_k, ordered=stable, cu_count=card[1], arch=card[0]
         )
 
     picks = {
@@ -1336,12 +1419,17 @@ def test_adaptive_control_stays_zero(card):
 
     seen = []
     for stable in (False, True):
+        # On gfx950 the ordered reach runs every row too short for the certificate
+        # on one part, so no ordered multi-part build goes uncertified there.
+        optional = {"one workgroup"}
+        if stable and card[0] == "gfx950":
+            optional.add("uncertified")
         for name, pick in picks.items():
             cell = next(
                 ((m, n) for m, n in candidates if pick(cfg(m, n, stable))), None
             )
             if cell is None:
-                assert name == "one workgroup", f"no {name} cell, stable={stable}"
+                assert name in optional, f"no {name} cell, stable={stable}"
                 continue
             seen.append((name, stable, *cell))
             for seed in (1, 2):
@@ -1393,7 +1481,7 @@ def test_adaptive_control_per_capture(card):
         m
         for m in (2, 4, 8, 16)
         if adaptive_kernel.decode_adaptive_config(
-            m, width, top_k, ordered=True, cu_count=card[1]
+            m, width, top_k, ordered=True, cu_count=card[1], arch=card[0]
         ).parts
         > 1
     ]
@@ -1662,7 +1750,7 @@ def test_adaptive_forced_takeover(card):
             )
             out = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
             _run_compiled(
-                launcher, logits, 1, seq_lens, seq_lens, out, control, scratch,
+                launcher, logits, 1, seq_lens, seq_lens, out, out, control, scratch,
                 rows, width, width, 1, narrow, *launch[1:],
                 torch.cuda.current_stream(),
             )  # fmt: skip
@@ -1735,7 +1823,7 @@ def _scratch_harness(width, top_k):
 
 def _compact_slots(card, rows, width, top_k, stable=False):
     cfg = adaptive_kernel.decode_adaptive_config(
-        rows, width, top_k, ordered=stable, cu_count=card[1]
+        rows, width, top_k, ordered=stable, cu_count=card[1], arch=card[0]
     )
     assert cfg.compact, f"{rows} rows of {width} do not compact"
     return cfg.scratch_slots
@@ -1915,12 +2003,12 @@ def test_adaptive_plan(card):
     n = 0
     for cu, rows, seq, k, ordered, packed in cells:
         cfg = adaptive_kernel.decode_adaptive_config(
-            rows, seq, k, ordered=ordered, cu_count=cu
+            rows, seq, k, ordered=ordered, cu_count=cu, arch=card[0]
         )
         got = plan(rows, seq, k, ordered, cu, packed, dev)
         cell = f"cu={cu} rows={rows} seq={seq} k={k} ordered={ordered} packed={packed}"
         exe = adaptive_kernel.create_topk_per_row_decode_adaptive_kernel(
-            top_k=k, packed_rows=packed, **cfg.kw
+            top_k=k, packed_rows=packed, write_values=False, **cfg.kw
         )
         assert got[0] is _launcher_on(exe, dev), cell
         on_other = plan(rows, seq, k, ordered, cu, packed, other)
@@ -1934,6 +2022,7 @@ def test_adaptive_plan(card):
             cfg.parts_magic,
             cfg.short_max,
             cfg.compact_min,
+            cfg.alone_max,
         ), cell
         assert plan(rows, seq, k, ordered, cu, packed, dev) is got, cell
         n += 1
@@ -1943,7 +2032,7 @@ def test_adaptive_plan(card):
 def test_decode_validated_once(card):
     """The public call checks its tensors once, in the gate; a direct
     `_decode_with_backend` still checks them and rejects a bad one."""
-    rows, width, top_k, stable = next(adaptive_band_cells(card))
+    rows, width, top_k, stable = next(adaptive_tuned_cells(card, scale=1))
     torch.manual_seed(0)
     logits = torch.randn(rows, width, device="cuda")
     seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
@@ -1991,7 +2080,7 @@ def test_adaptive_row_past_width(card):
     """A `seq_lens` entry past the buffer width reads the row to its width, as the
     other decode kernels do, and not into the outranking padding behind it."""
     pad = 4096
-    for rows, width, top_k, stable in adaptive_band_cells(card):
+    for rows, width, top_k, stable in adaptive_tuned_cells(card, scale=1):
         storage = torch.full((rows, width + pad), 1e4, device="cuda")
         logits = storage[:, :width]
         full = torch.full((rows,), width, dtype=torch.int32, device="cuda")
@@ -2031,7 +2120,7 @@ def test_adaptive_row_past_width(card):
 def test_adaptive_bound_below_rows(card):
     """A `max_row_len` below the live rows only shrinks the config; rows are still
     read to `seq_lens`, so the planted top k past the bound are found."""
-    for rows, width, top_k, stable in adaptive_band_cells(card):
+    for rows, width, top_k, stable in adaptive_tuned_cells(card, scale=1):
         seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
         logits = create_planted_logits(seq_lens, width, top_k)
         torch_indices = logits.topk(top_k, dim=-1)[1]
@@ -2067,13 +2156,15 @@ def test_adaptive_bound_below_rows(card):
 
 def test_adaptive_nan_ranks_first(card):
     """A NaN of either sign and any payload ranks above +inf, as `torch.topk` ranks
-    it on the CPU, on every band `card` ships and on rows of every tier."""
+    it on the CPU, on the adaptive rows `card` ships and on rows of every tier."""
     nans = torch.tensor(
         [0x7FC00000, 0x7F800001, -0x400000, -1], dtype=torch.int32
     ).view(torch.float32)
     special = torch.cat([nans, torch.tensor([float("inf"), float("-inf")])]).cuda()
     cols = torch.arange(special.numel(), device="cuda") * 2 + 1
-    for rows, width, top_k, stable in adaptive_band_cells(card):
+    for rows, width, top_k, stable in adaptive_tuned_cells(card, scale=1):
+        if width < top_k + 16:  # every element is selected; nothing to rank
+            continue
         seq_lens = torch.randint(
             top_k + 16, width + 1, (rows,), dtype=torch.int32, device="cuda"
         )
@@ -2160,7 +2251,7 @@ def test_adaptive_ordered_early_stop(card):
 
     def cfg(rows, width):
         return adaptive_kernel.decode_adaptive_config(
-            rows, width, top_k, ordered=True, cu_count=card[1]
+            rows, width, top_k, ordered=True, cu_count=card[1], arch=card[0]
         )
 
     def multi_part(rows, width, certified):
@@ -2180,9 +2271,18 @@ def test_adaptive_ordered_early_stop(card):
         lambda m, n: cfg(m, n).grid == 1,
     )
     cells = [
-        next((m, n) for m, n in candidates if not cfg(m, n).compact and pick(m, n))
+        next(
+            ((m, n) for m, n in candidates if not cfg(m, n).compact and pick(m, n)),
+            None,
+        )
         for pick in picks
     ]
+    # On gfx950 the ordered reach runs every row too short for the certificate on
+    # one part, so no multi-part cell goes uncertified there.
+    certified, uncertified, one_part = cells
+    assert certified and one_part, f"missing cells: {cells}"
+    assert uncertified or card[0] == "gfx950", f"no uncertified cell: {cells}"
+    cells = [c for c in cells if c is not None]
 
     def logits_for(data, seq_lens, width):
         rows = seq_lens.shape[0]
@@ -2236,7 +2336,7 @@ def test_adaptive_ordered_early_stop(card):
 
 
 def test_adaptive_compact_cells(card):
-    """The compact builds no band corner reaches, stable, packed and both: stable
+    """The compact builds no tuned cell reaches, stable, packed and both: stable
     index for index the stable reference, unstable the set torch.topk picks. Rows
     either side of short_max share the launch, so the buffer and the row both emit,
     and random stable rows reach the early stop the short ones alone take."""
@@ -2245,7 +2345,9 @@ def test_adaptive_compact_cells(card):
         (m, n)
         for m in (32, 64, 128)
         for n in (131072, 262144)
-        if adaptive_kernel.decode_adaptive_config(m, n, top_k, cu_count=card[1]).compact
+        if adaptive_kernel.decode_adaptive_config(
+            m, n, top_k, cu_count=card[1], arch=card[0]
+        ).compact
     )
     torch.manual_seed(0)
     seq_lens = torch.randint(
@@ -2296,6 +2398,65 @@ def test_adaptive_compact_cells(card):
             ok = compare_topk_results(masked, indices, ref, row_starts, seq_lens, top_k)
         assert ok, f"compact mismatch: {data} stable={stable} packed={packed}"
     print(f"[adaptive_compact_cells] PASS: rows={rows} width={width} k={top_k}")
+
+
+def test_adaptive_compact_min_rows(card):
+    """A bound far past most live rows: rows either side of `compact_min`, which sits
+    above `short_max` here, share one compact launch, so the row read and the buffer
+    both emit. Stable index for index the stable reference, unstable torch.topk's set.
+    """
+    top_k, width = 2048, 1 << 20
+    for data, stable in (("ties", True), ("random", False)):
+        rows, cfg = next(
+            (m, c)
+            for m in (8, 4, 16)
+            for c in [
+                adaptive_kernel.decode_adaptive_config(
+                    m, width, top_k, ordered=stable, cu_count=card[1], arch=card[0]
+                )
+            ]
+            if c.compact and c.compact_min > c.short_max + 1
+        )
+        edge = cfg.compact_min
+        torch.manual_seed(0)
+        seq_lens = torch.randint(
+            top_k + 1, width + 1, (rows,), dtype=torch.int32, device="cuda"
+        )
+        lens = [width, edge - 1, edge, edge + 1, cfg.short_max + 1, top_k + 1]
+        seq_lens[: min(rows, len(lens))] = torch.tensor(lens[:rows])
+        live = torch.arange(width, device="cuda")[None, :] < seq_lens[:, None]
+        if data == "ties":
+            logits = torch.randint(0, 50, (rows, width), device="cuda").float()
+        else:
+            logits = torch.randn(rows, width, device="cuda")
+        logits = torch.where(live, logits, 1e4)
+        masked = torch.where(live, logits, float("-inf"))
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
+        flydsl_decode_host._decode_with_backend(
+            logits,
+            1,
+            seq_lens,
+            indices,
+            rows,
+            *logits.stride(),
+            top_k,
+            stable,
+            None,
+            topk.BACKEND_ADAPTIVE,
+            width,
+        )
+        torch.cuda.synchronize()
+        if stable:
+            ok = torch.equal(indices.long(), stable_reference(masked, top_k))
+        else:
+            ref = masked.topk(top_k, dim=-1)[1]
+            row_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+            ok = compare_topk_results(masked, indices, ref, row_starts, seq_lens, top_k)
+        assert ok, f"compact_min {edge} mismatch: {data} stable={stable} rows={rows}"
+        print(
+            f"[adaptive_compact_min_rows] PASS: stable={stable} rows={rows} "
+            f"width={width} compact_min={edge} short_max={cfg.short_max}"
+        )
 
 
 def _decode_reference(logits, row_ends, top_k):
@@ -2533,38 +2694,48 @@ def test_flydsl_decode_split_reuse():
 
 
 def test_flydsl_decode_gates():
-    """Each FlyDSL decode gate of this arch routes there and matches torch.topk.
-
-    Walks the gate table itself, at each gate's smallest width and its row
-    limit, so narrowing the sweep shapes cannot leave a gate untested.
-    """
+    """Each shape routed to the FlyDSL single-launch kernel goes there and matches
+    torch.topk: the tuned rows picking it where this card has rows, else each
+    single-launch band at its smallest width and its row limit."""
     arch = get_gfx_runtime()
     if arch not in _FLYDSL_TOPK_DECODE_GATES or G._FLYDSL_TOPK_DECODE_DISABLED:
         print("[flydsl_decode_gates] FlyDSL decode not served here; skipping")
         return
     torch.set_default_device("cuda:0")
-    for stable, gates in _FLYDSL_TOPK_DECODE_GATES[arch].items():
-        for min_width, max_width, num_rows in gates:
-            for k in T._FLYDSL_TOPK_DECODE_KS:
-                # At least 2k wide, so each row selects rather than copies.
-                width = max(min_width, 2 * k)
-                if max_width is not None and width > max_width:
-                    continue
-                seq_lens = torch.full((num_rows,), width, dtype=torch.int32)
-                row_starts = torch.zeros(num_rows, dtype=torch.int32)
-                logits = create_random_logits(row_starts, seq_lens, torch.float32, k)
-                indices = torch.empty((num_rows, k), dtype=torch.int32)
-                args = (logits, 1, seq_lens, indices, num_rows, width, 1)
-                what = f"stable={stable} width={width} rows={num_rows} k={k}"
-                assert (
-                    T.decode_backend_for_call(*args, k, stable) == T.BACKEND_SINGLE
-                ), f"not routed to FlyDSL decode: {what}"
-                aiter.top_k_per_row_decode(*args, k=k, stable=stable)
-                ref = _decode_reference(logits, seq_lens, k)
-                assert compare_topk_results(
-                    logits, indices, ref, row_starts, seq_lens, k, stable=stable
-                ), f"flydsl decode gate mismatch: {what}"
-    print("[flydsl_decode_gates] PASS: every gate routes and matches torch.topk")
+    card = (arch, get_cu_num_device(torch.cuda.current_device()))
+    if card in topk._load_tuned_table():
+        cells = [
+            (stable, width, rows, k)
+            for rows, width, k, stable in adaptive_tuned_cells(
+                card, scale=1, backend=T.BACKEND_SINGLE
+            )
+            if 2 * k <= width
+        ]
+    else:
+        cells = [
+            (stable, max(min_width, 2 * k), num_rows, k)
+            for stable, gates in _FLYDSL_TOPK_DECODE_GATES[arch].items()
+            for min_width, max_width, num_rows in gates
+            for k in T._FLYDSL_TOPK_DECODE_KS
+            # At least 2k wide, so each row selects rather than copies.
+            if max_width is None or max(min_width, 2 * k) <= max_width
+        ]
+    for stable, width, num_rows, k in cells:
+        seq_lens = torch.full((num_rows,), width, dtype=torch.int32)
+        row_starts = torch.zeros(num_rows, dtype=torch.int32)
+        logits = create_random_logits(row_starts, seq_lens, torch.float32, k)
+        indices = torch.empty((num_rows, k), dtype=torch.int32)
+        args = (logits, 1, seq_lens, indices, num_rows, width, 1)
+        what = f"stable={stable} width={width} rows={num_rows} k={k}"
+        assert (
+            T.decode_backend_for_call(*args, k, stable) == T.BACKEND_SINGLE
+        ), f"not routed to FlyDSL decode: {what}"
+        aiter.top_k_per_row_decode(*args, k=k, stable=stable)
+        ref = _decode_reference(logits, seq_lens, k)
+        assert compare_topk_results(
+            logits, indices, ref, row_starts, seq_lens, k, stable=stable
+        ), f"flydsl decode gate mismatch: {what}"
+    print(f"[flydsl_decode_gates] PASS: {len(cells)} shapes route and match torch.topk")
 
 
 def _stable_reference(logits, row_lens, top_k):
@@ -2603,6 +2774,8 @@ def test_flydsl_decode_stable_launch_forms():
         print("[flydsl_decode_stable_launch_forms] gfx950 only; skipping")
         return
     torch.set_default_device("cuda:0")
+    tuned = topk._load_tuned_table()
+    untuned = next(c for c in range(1, 1024) if (arch, c) not in tuned)
     gen = torch.Generator(device="cuda").manual_seed(4097)
     data = {
         "randn": lambda r, w: torch.randn(r, w, generator=gen),
@@ -2630,15 +2803,22 @@ def test_flydsl_decode_stable_launch_forms():
                     args = (logits, 1, lens)
                     what = f"short {name} width={width} k={k} rows={rows}"
                     want = T.BACKEND_SINGLE if width <= 8192 else T.BACKEND_DEFAULT
-                    slot = torch.empty(rows, k, dtype=torch.int32)
-                    call = (logits, 1, lens, slot, rows, width, 1, k, True)
-                    got_backend = T.decode_backend_for_call(*call)
+                    # The single-launch bands, as a card without tuned rows reads
+                    # them; a tuned row may route the shape elsewhere.
+                    got_backend = G._decode_backend(
+                        arch, untuned, True, width, rows, k, None
+                    )
                     assert got_backend == want, f"routed to {got_backend}: {what}"
                     got = torch.full((rows, k), -7, dtype=torch.int32)
                     old = torch.full((rows, k), -7, dtype=torch.int32)
-                    aiter.top_k_per_row_decode(
-                        *args, got, rows, width, 1, k=k, stable=True
-                    )
+                    if want == T.BACKEND_DEFAULT:
+                        aiter.flydsl_radix_topk_one_block_decode(
+                            *args, got, rows, width, 1, k, True
+                        )
+                    else:
+                        aiter.top_k_per_row_decode(
+                            *args, got, rows, width, 1, k=k, stable=True
+                        )
                     aiter.flydsl_top_k_per_row_decode(
                         *args, old, rows, width, 1, k, True
                     )
@@ -3421,7 +3601,7 @@ _ADAPTIVE_TIMEOUT_S = 900
 
 
 def run_adaptive():
-    test_decode_bound_gate()
+    test_decode_tuned_gate()
     test_decode_bound_rounds_up()
     test_decode_mixed_node()
     test_decode_cu_num_lowers_never_raises()
@@ -3429,17 +3609,17 @@ def run_adaptive():
     test_adaptive_short_rows_padded()
     test_adaptive_row_pitch_past_int32()
     test_decode_row_starts_checked()
-    test_decode_no_bound_skips_gate()
+    test_decode_no_bound_is_width()
     test_decode_bound_below_one()
     card = (get_gfx_runtime(), get_cu_num_device(torch.cuda.current_device()))
-    if card not in topk._ADAPTIVE_BANDS_BY_K_GROUP:
+    if next(adaptive_tuned_cells(card), None) is None:
         aiter.logger.warning(
-            "%s at %d CU carries no adaptive decode bands; bounded decode skipped",
+            "%s at %d CU has no tuned row picking adaptive decode; bounded decode skipped",
             *card,
         )
         return
-    # The table picks these shapes and k, not the command line: every band this
-    # card ships runs once, at a corner small enough to allocate here.
+    # The tuned table picks these shapes and k, not the command line: per (stable, k)
+    # its narrowest and widest adaptive row, at the fewest rows.
     for name, next_n, run in (
         ("bounded", 1, test_top_k_per_row_decode_bounded),
         ("bounded graph", 1, test_top_k_per_row_decode_bounded_graph),
@@ -3471,14 +3651,14 @@ def run_adaptive():
         ),
     ):
         torch.manual_seed(0)
-        df = pd.DataFrame([run(*c) for c in adaptive_band_cells(card, next_n)])
+        df = pd.DataFrame([run(*c) for c in adaptive_tuned_cells(card, next_n)])
         df_md = df.to_markdown(index=False)
         aiter.logger.info("topk_per_row_decode %s summary (markdown):\n%s", name, df_md)
         assert df["all_close"].all(), f"topk_per_row_decode {name} mismatch:\n{df_md}"
         assert (
             df["backend"] == topk.BACKEND_ADAPTIVE
         ).all(), f"{name} decode left the adaptive kernel:\n{df_md}"
-    # Band corners can be single-row; packing only matters once ragged rows sit at
+    # Those cells can be single-row; packing only matters once ragged rows sit at
     # different starts in one launch.
     torch.manual_seed(0)
     df = pd.DataFrame(
@@ -3497,8 +3677,10 @@ def run_adaptive():
     assert (
         df["backend"] == topk.BACKEND_ADAPTIVE
     ).all(), f"packed-row decode left the adaptive kernel:\n{df_md}"
-    # The short tier is unordered only, so it runs under the unstable bands.
-    rows, context_len, top_k, _ = next(c for c in adaptive_band_cells(card) if not c[3])
+    # The short tier is unordered only, so it runs on an unstable row.
+    rows, context_len, top_k, _ = next(
+        c for c in adaptive_tuned_cells(card) if not c[3]
+    )
     torch.manual_seed(0)
     df = pd.DataFrame(
         [
@@ -3532,6 +3714,7 @@ def run_adaptive():
     test_adaptive_nan_ties_stable(card)
     test_adaptive_ordered_early_stop(card)
     test_adaptive_compact_cells(card)
+    test_adaptive_compact_min_rows(card)
 
 
 def main():
