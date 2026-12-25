@@ -1419,8 +1419,12 @@ class GroupCoordinator:
         ca_comm = dc.ca_comm if (use_custom and dc is not None) else None
         can_use_custom = (
             use_custom
-            # No custom all-gather kernel for this group size (6 ranks).
-            and (ca_comm is None or ca_comm._has_gather_scatter_kernel())
+            # The custom communicator is absent (no device communicator) or
+            # disabled (e.g. a cross-node group), or has no all-gather kernel
+            # for this group size (6 ranks): use the regular all-gather.
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and ca_comm._has_gather_scatter_kernel()
             and (
                 dim == 0
                 or (is_last_dim and input_size[-1] * input_.element_size() % 16 == 0)
@@ -2173,6 +2177,55 @@ def graph_capture():
         for group in _CUSTOM.values():
             stack.enter_context(group.graph_capture(context))
         yield context
+
+
+def set_custom_all_reduce_recapture(enable: bool = True) -> int:
+    """Make every custom all-reduce communicator capture CUDA graphs on its
+    copy-in path (enable=True), so an engine can capture graphs again with the
+    same communicators without leaking; enable=False withdraws that.
+
+    On the registered capture path (the IPC transport's default), each capture
+    exports this rank's captured buffers, maps every peer's and takes one
+    rank_data slot per captured collective, all for the communicator's
+    lifetime. That suits an engine that captures once. One that re-captures
+    with the same communicators (e.g. after swapping in new kernels) leaks on
+    every round: GPU memory, as the peers' mappings keep the freed segments
+    resident, and rank_data slots, until "Rank data buffer is overflowed".
+    On the copy-in path a capture records no buffer, so it exports nothing,
+    maps nothing and takes no slot. Old graphs are freed as usual: destroy
+    them, then torch.cuda.empty_cache().
+
+    It sets ``enable_register_for_capturing = not enable`` on the custom
+    all-reduce communicator of every group that exists now and has one:
+    tensor, pipeline, data, expert and decode-context parallel, and the
+    private custom groups ``graph_capture()`` also enters. Call it on every
+    rank, outside graph capture, after the groups are created and before the
+    first capture; a group created later captures on its default path. If
+    only some ranks call it, every rank captures on copy-in (the capture-path
+    vote in ``CustomAllreduce._agree_capture_path``, with a warning) rather
+    than splitting.
+
+    Cost: a captured collective that the custom all-reduce serves with the
+    1-stage, 2-stage, LL or LL128 kernels first copies its input into the
+    input pool; the lamport kernels read their input in place and copy
+    nothing. The FlyDSL pull all-reduce + RMSNorm (AITER_FLY_AR_PULL), which
+    reads registered inputs in place, declines captured calls, and the next
+    backend serves them. Eager collectives are not affected.
+
+    Returns the number of custom all-reduce communicators it set (groups with
+    the same ranks can share one).
+    """
+    done = set()
+    for ref in list(_groups.values()):
+        group = ref()
+        if group is None or group.device_communicator is None:
+            continue
+        ca_comm = group.device_communicator.ca_comm
+        if ca_comm is None or id(ca_comm) in done:
+            continue
+        ca_comm.enable_register_for_capturing = not enable
+        done.add(id(ca_comm))
+    return len(done)
 
 
 _ENABLE_CUSTOM_ALL_REDUCE = True

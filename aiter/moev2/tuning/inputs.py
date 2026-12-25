@@ -26,6 +26,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import caller_swiglu_limit
 
 from .. import api
 from ..execute.executor import prologue
@@ -324,6 +325,7 @@ def build(problem, seed=0, device="cuda", weight_seed=None) -> Inputs:
     (w1_qt, w1_scale, w1, w1_kscale), (w2_qt, w2_scale, w2, w2_kscale) = weights
 
     activation = act.activation
+    limit = caller_swiglu_limit(activation, act.swiglu_limit)
     call = fused_moe_defaults()
     call.update(
         hidden_states=hidden,
@@ -337,7 +339,7 @@ def build(problem, seed=0, device="cuda", weight_seed=None) -> Inputs:
         w1_scale=w1_kscale,
         w2_scale=w2_kscale,
         dtype=dtype,
-        swiglu_limit=act.swiglu_limit,
+        swiglu_limit=limit,
     )
     if activation == ActivationType.Situv2:
         call.update(beta=act.situ_beta, linear_beta=act.situ_linear_beta)
@@ -362,7 +364,7 @@ def build(problem, seed=0, device="cuda", weight_seed=None) -> Inputs:
         a1_scale=a1_scale,
         w1_scale=w1_scale,
         doweight=doweight,
-        swiglu_limit=act.swiglu_limit,
+        swiglu_limit=limit,
         **situ,
     )
     a2, a2_scale = _quant_act(fmt, out1, a_dtype)
