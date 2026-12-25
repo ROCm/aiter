@@ -16,6 +16,11 @@ namespace torch_itfs {
 namespace {
 
 constexpr int32_t kHeadDim             = 128;
+// Elements per block of the per-tensor kernels, and tokens per block of the FP8 V ones.
+constexpr int32_t kPerTensorBlock      = 8192;
+constexpr int32_t kPerTensorThreads    = 512;
+constexpr int32_t kVFp8ChunkRows       = 128;
+constexpr int32_t kVFp8QuantRows       = 64;
 // Packed K tile offsets mirror the layouts loaded by the corresponding ASM kernels.
 constexpr int32_t kMxfp4KTileBytes     = 8192;
 constexpr int32_t kMxfp4VScaleBytes    = 512;
@@ -1057,6 +1062,273 @@ void launch_k_smooth_mean_dim(aiter_tensor_t& out,
             out, partial, input, rows, row_step, min_common_sq, stream);
 }
 
+// kVec elements at `offset`, zeros past `numel`. The copy assumes element alignment only.
+template <int kVec, typename DTYPE_I>
+__device__ __forceinline__ opus::vector_t<DTYPE_I, kVec> load_bounded(
+    DTYPE_I const* __restrict__ input, const int64_t offset, const int64_t numel)
+{
+    opus::vector_t<DTYPE_I, kVec> v;
+    if(offset + kVec <= numel)
+    {
+        __builtin_memcpy(&v, input + offset, sizeof(v));
+        return v;
+    }
+#pragma unroll
+    for(int i = 0; i < kVec; i++)
+        v[i] = offset + i < numel ? input[offset + i] : static_cast<DTYPE_I>(0.0f);
+    return v;
+}
+
+// Four values already divided by the scale, as INT8 (ties to even, saturated) or native FP8.
+template <bool kInt8>
+__device__ __forceinline__ uint32_t pack_4x8(const opus::fp32x4_t& v)
+{
+    if constexpr(kInt8)
+    {
+        uint32_t packed = 0;
+#pragma unroll
+        for(int i = 0; i < 4; i++)
+        {
+            const float q = fmaxf(fminf(__builtin_rintf(v[i]), 127.0f), -128.0f);
+            packed |= (static_cast<uint32_t>(static_cast<int32_t>(q)) & 0xFFu) << (8 * i);
+        }
+        return packed;
+    }
+    else
+        return __builtin_bit_cast(uint32_t, opus::fp32_to_fp8_packed_x4(v));
+}
+
+// Largest value over the block's threads, returned to all of them; `waves` holds one per wave.
+template <int kThreads>
+__device__ __forceinline__ float block_max(float local, float* __restrict__ waves)
+{
+#pragma unroll
+    for(int32_t width = WARP_SIZE / 2; width > 0; width /= 2)
+        local = fmaxf(local, __shfl_xor(local, width));
+    if(threadIdx.x % WARP_SIZE == 0)
+        waves[threadIdx.x / WARP_SIZE] = local;
+    __syncthreads();
+#pragma unroll
+    for(int32_t i = 0; i < kThreads / WARP_SIZE; i++)
+        local = fmaxf(local, waves[i]);
+    return local;
+}
+
+// Per-tensor quantization, pass 1: the largest magnitude of each kPerTensorBlock elements.
+template <typename DTYPE_I>
+__global__ __launch_bounds__(kPerTensorThreads) void per_tensor_amax_kernel(
+    float* __restrict__ partial, DTYPE_I const* __restrict__ input, const int64_t numel)
+{
+    constexpr int kVec = kPerTensorBlock / kPerTensorThreads;
+    __shared__ float waves[kPerTensorThreads / WARP_SIZE];
+    const auto v = load_bounded<kVec>(
+        input, static_cast<int64_t>(blockIdx.x) * kPerTensorBlock + threadIdx.x * kVec, numel);
+    float local = 0.0f;
+#pragma unroll
+    for(int i = 0; i < kVec; i++)
+        local = fmaxf(local, fabsf(static_cast<float>(v[i])));
+    local = block_max<kPerTensorThreads>(local, waves);
+    if(threadIdx.x == 0)
+        partial[blockIdx.x] = local;
+}
+
+// Pass 2, one block: the largest magnitude over dtype_max, or 1 for an all-zero tensor.
+__global__ __launch_bounds__(kPerTensorThreads) void per_tensor_scale_kernel(
+    float* __restrict__ scale,
+    float const* __restrict__ partial,
+    const int64_t partials,
+    const float dtype_max,
+    const bool by_reciprocal)
+{
+    // The rotation leaves one partial per 8 rows, so whole passes use 16-byte loads.
+    constexpr int32_t kUnroll = 8;
+    constexpr int64_t kPass   = kUnroll * kPerTensorThreads * 4;
+    __shared__ float waves[kPerTensorThreads / WARP_SIZE];
+    float local = 0.0f;
+    int64_t i   = 0;
+    for(; i + kPass <= partials; i += kPass)
+    {
+#pragma unroll
+        for(int32_t j = 0; j < kUnroll; j++)
+        {
+            opus::fp32x4_t v;
+            __builtin_memcpy(
+                &v, partial + i + (j * kPerTensorThreads + threadIdx.x) * 4, sizeof(v));
+            local = fmaxf(local, fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])));
+        }
+    }
+    for(; i < partials; i += kUnroll * kPerTensorThreads)
+    {
+        // Past the end, reread the last partial: same maximum, and no load needs a branch.
+#pragma unroll
+        for(int32_t j = 0; j < kUnroll; j++)
+        {
+            const int64_t at = i + j * kPerTensorThreads + threadIdx.x;
+            local            = fmaxf(local, partial[at < partials ? at : partials - 1]);
+        }
+    }
+    local = block_max<kPerTensorThreads>(local, waves);
+    if(threadIdx.x != 0)
+        return;
+
+    float value = by_reciprocal ? local * (1.0f / dtype_max) : local / dtype_max;
+    if(!(value > 0.0f))
+        value = 1.0f;
+    *scale = value;
+}
+
+// Pass 3: quantize with the single scale. FP8 multiplies by its reciprocal, INT8 divides.
+template <typename DTYPE_I, bool kInt8>
+__global__ __launch_bounds__(kPerTensorThreads) void per_tensor_quant_kernel(
+    uint8_t* __restrict__ out,
+    DTYPE_I const* __restrict__ input,
+    float const* __restrict__ scale,
+    const int64_t numel)
+{
+    constexpr int kVec     = kPerTensorBlock / kPerTensorThreads;
+    const float value      = *scale;
+    const float reciprocal = 1.0f / value;
+    const int64_t offset =
+        static_cast<int64_t>(blockIdx.x) * kPerTensorBlock + threadIdx.x * kVec;
+    if(offset >= numel)
+        return;
+    const auto v = load_bounded<kVec>(input, offset, numel);
+    uint32_t packed[kVec / 4];
+#pragma unroll
+    for(int w = 0; w < kVec / 4; w++)
+    {
+        opus::fp32x4_t x;
+#pragma unroll
+        for(int i = 0; i < 4; i++)
+        {
+            const float element = static_cast<float>(v[4 * w + i]);
+            x[i]                = kInt8 ? element / value : element * reciprocal;
+        }
+        packed[w] = pack_4x8<kInt8>(x);
+    }
+    if(offset + kVec <= numel)
+        __builtin_memcpy(out + offset, packed, sizeof(packed));
+    else
+    {
+        // Constant indices: a runtime index moves `packed` to LDS for the whole kernel.
+#pragma unroll
+        for(int i = 0; i < kVec; i++)
+            if(offset + i < numel)
+                out[offset + i] = packed[i / 4] >> (8 * (i % 4));
+    }
+}
+
+// Per-channel FP8 V, pass 1: the channel maxima of kVFp8ChunkRows tokens of one (batch, head).
+template <typename DTYPE_I>
+__global__ __launch_bounds__(256) void v_fp8_amax_kernel(float* __restrict__ partial,
+                                                         DTYPE_I const* __restrict__ input,
+                                                         const int32_t sequence,
+                                                         const int32_t heads)
+{
+    constexpr int kVec             = 8;
+    constexpr int32_t kLanes       = kHeadDim / kVec;
+    constexpr int32_t kRowsPerPass = 256 / kLanes;
+    __shared__ float maxima[kRowsPerPass][kHeadDim];
+
+    const int32_t bh    = blockIdx.x;
+    const int32_t lane  = threadIdx.x % kLanes;
+    const int32_t sub   = threadIdx.x / kLanes;
+    DTYPE_I const* base = input +
+                          (static_cast<int64_t>(bh / heads) * sequence * heads + bh % heads) *
+                              kHeadDim +
+                          lane * kVec;
+    const int64_t row_stride = static_cast<int64_t>(heads) * kHeadDim;
+    const int32_t first      = blockIdx.y * kVFp8ChunkRows;
+    const int32_t last  = sequence - first < kVFp8ChunkRows ? sequence : first + kVFp8ChunkRows;
+    float local[kVec]   = {};
+    for(int32_t r = first + sub; r < last; r += kRowsPerPass)
+    {
+        opus::vector_t<DTYPE_I, kVec> v;
+        __builtin_memcpy(&v, base + r * row_stride, sizeof(v));
+#pragma unroll
+        for(int i = 0; i < kVec; i++)
+            local[i] = fmaxf(local[i], fabsf(static_cast<float>(v[i])));
+    }
+#pragma unroll
+    for(int i = 0; i < kVec; i++)
+        maxima[sub][lane * kVec + i] = local[i];
+    __syncthreads();
+    if(threadIdx.x >= kHeadDim)
+        return;
+    float total = 0.0f;
+#pragma unroll
+    for(int32_t r = 0; r < kRowsPerPass; r++)
+        total = fmaxf(total, maxima[r][threadIdx.x]);
+    partial[(static_cast<int64_t>(bh) * gridDim.y + blockIdx.y) * kHeadDim + threadIdx.x] = total;
+}
+
+// Pass 2: one thread per channel. The floor keeps an all-zero channel from becoming NaN.
+__global__ __launch_bounds__(kHeadDim) void v_fp8_scale_kernel(float* __restrict__ scale,
+                                                               float const* __restrict__ partial,
+                                                               const int32_t chunks,
+                                                               const float fp8_max)
+{
+    constexpr int32_t kUnroll = 8;
+    float const* p =
+        partial + static_cast<int64_t>(blockIdx.x) * chunks * kHeadDim + threadIdx.x;
+    float local   = 0.0f;
+    int32_t chunk = 0;
+    for(; chunk + kUnroll <= chunks; chunk += kUnroll)
+    {
+#pragma unroll
+        for(int32_t j = 0; j < kUnroll; j++)
+            local = fmaxf(local, p[static_cast<int64_t>(chunk + j) * kHeadDim]);
+    }
+    for(; chunk < chunks; chunk++)
+        local = fmaxf(local, p[static_cast<int64_t>(chunk) * kHeadDim]);
+    scale[static_cast<int64_t>(blockIdx.x) * kHeadDim + threadIdx.x] =
+        fmaxf(local, 1e-12f) * (1.0f / fp8_max);
+}
+
+// Pass 3: each block quantizes kVFp8QuantRows tokens of one (batch, head).
+template <typename DTYPE_I>
+__global__ __launch_bounds__(256) void v_fp8_quant_kernel(uint8_t* __restrict__ out,
+                                                          DTYPE_I const* __restrict__ input,
+                                                          float const* __restrict__ scale,
+                                                          const int32_t sequence,
+                                                          const int32_t heads)
+{
+    constexpr int kVec             = 16;
+    constexpr int32_t kLanes       = kHeadDim / kVec;
+    constexpr int32_t kRowsPerPass = 256 / kLanes;
+
+    const int32_t bh   = blockIdx.x;
+    const int32_t lane = threadIdx.x % kLanes;
+    const int32_t sub  = threadIdx.x / kLanes;
+    const int64_t base = (static_cast<int64_t>(bh / heads) * sequence * heads + bh % heads) *
+                             kHeadDim +
+                         lane * kVec;
+    const int64_t row_stride = static_cast<int64_t>(heads) * kHeadDim;
+    opus::vector_t<float, kVec> s;
+    __builtin_memcpy(&s, scale + static_cast<int64_t>(bh) * kHeadDim + lane * kVec, sizeof(s));
+#pragma unroll
+    for(int32_t pass = 0; pass < kVFp8QuantRows; pass += kRowsPerPass)
+    {
+        const int32_t row = blockIdx.y * kVFp8QuantRows + pass + sub;
+        if(row >= sequence)
+            return;
+        const int64_t offset = base + row * row_stride;
+        opus::vector_t<DTYPE_I, kVec> v;
+        __builtin_memcpy(&v, input + offset, sizeof(v));
+        uint32_t packed[kVec / 4];
+#pragma unroll
+        for(int w = 0; w < kVec / 4; w++)
+        {
+            opus::fp32x4_t x;
+#pragma unroll
+            for(int i = 0; i < 4; i++)
+                x[i] = static_cast<float>(v[4 * w + i]) / s[4 * w + i];
+            packed[w] = pack_4x8<false>(x);
+        }
+        __builtin_memcpy(out + offset, packed, sizeof(packed));
+    }
+}
+
 template <int bytes_per_row, AiterDtype out_type = AITER_DTYPE_u8>
 void check_inputs(aiter_tensor_t& out,
                   aiter_tensor_t& scale,
@@ -1568,6 +1840,115 @@ void k_smooth_mean(aiter_tensor_t& out,
         else
             launch_k_smooth_mean_dim<DTYPE_I, 256>(
                 out, partial, input, rows, row_step, min_common_sq, stream);
+    });
+}
+
+void quantize_per_tensor(aiter_tensor_t& out,
+                         aiter_tensor_t& scale,
+                         aiter_tensor_t& partial_amax,
+                         const aiter_tensor_t& input,
+                         const bool has_amax,
+                         const double dtype_max)
+{
+    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
+    HipDeviceGuard device_guard(input.device_id);
+    AITER_CHECK(get_gpu_arch() == "gfx942" || get_gpu_arch() == "gfx950",
+                "MHA v4 per-tensor quantization requires gfx942 or gfx950");
+    AITER_CHECK(input.dtype() == AITER_DTYPE_fp16 || input.dtype() == AITER_DTYPE_bf16 ||
+                    input.dtype() == AITER_DTYPE_fp32,
+                "input must be fp16, bf16 or fp32");
+    AITER_CHECK(out.dtype() == AITER_DTYPE_i8 || out.dtype() == AITER_DTYPE_fp8,
+                "out must be int8 or fp8");
+    AITER_CHECK(input.is_contiguous() && out.is_contiguous() && partial_amax.is_contiguous(),
+                "input, out and partial amax must be contiguous");
+    AITER_CHECK(out.numel() == input.numel(), "input and out must have the same size");
+    AITER_CHECK(scale.dtype() == AITER_DTYPE_fp32 && scale.numel() == 1,
+                "scale must be one fp32 element");
+    const int64_t numel  = input.numel();
+    const int64_t blocks = (numel + kPerTensorBlock - 1) / kPerTensorBlock;
+    AITER_CHECK(partial_amax.dtype() == AITER_DTYPE_fp32, "partial amax must be fp32");
+    AITER_CHECK(has_amax || static_cast<int64_t>(partial_amax.numel()) == blocks,
+                "partial amax needs one slot per 8192 elements");
+    AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id &&
+                    partial_amax.device_id == input.device_id,
+                "input, out, scale and partial amax must be on the same device");
+
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    float* scale_ptr         = reinterpret_cast<float*>(scale.data_ptr());
+    float* partial_ptr       = reinterpret_cast<float*>(partial_amax.data_ptr());
+    VLLM_DISPATCH_FLOATING_TYPES_rmTorch(input.dtype(), "quantize_per_tensor", [&] {
+        using DTYPE_I            = typename aiter::hip2opus<scalar_t>::type;
+        DTYPE_I const* input_ptr = reinterpret_cast<DTYPE_I const*>(input.data_ptr());
+        uint8_t* out_ptr         = reinterpret_cast<uint8_t*>(out.data_ptr());
+        if(!has_amax && blocks > 0)
+            per_tensor_amax_kernel<DTYPE_I>
+                <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(partial_ptr, input_ptr, numel);
+        per_tensor_scale_kernel<<<dim3(1), dim3(kPerTensorThreads), 0, stream>>>(
+            scale_ptr,
+            partial_ptr,
+            static_cast<int64_t>(partial_amax.numel()),
+            static_cast<float>(dtype_max),
+            has_amax);
+        if(blocks == 0)
+            return;
+        if(out.dtype() == AITER_DTYPE_i8)
+            per_tensor_quant_kernel<DTYPE_I, true>
+                <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(out_ptr, input_ptr, scale_ptr, numel);
+        else
+            per_tensor_quant_kernel<DTYPE_I, false>
+                <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(out_ptr, input_ptr, scale_ptr, numel);
+    });
+}
+
+void quantize_v_fp8(aiter_tensor_t& out,
+                    aiter_tensor_t& scale,
+                    aiter_tensor_t& partial_amax,
+                    const aiter_tensor_t& input,
+                    const double fp8_max)
+{
+    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
+    HipDeviceGuard device_guard(input.device_id);
+    AITER_CHECK(get_gpu_arch() == "gfx942" || get_gpu_arch() == "gfx950",
+                "MHA v4 FP8 V quantization requires gfx942 or gfx950");
+    AITER_CHECK(input.dim() == 4 && input.size(3) == kHeadDim && input.is_contiguous(),
+                "input must be contiguous BSHD with head dimension 128");
+    AITER_CHECK(input.dtype() == AITER_DTYPE_fp16 || input.dtype() == AITER_DTYPE_bf16 ||
+                    input.dtype() == AITER_DTYPE_fp32,
+                "input must be fp16, bf16 or fp32");
+    AITER_CHECK(out.dtype() == AITER_DTYPE_fp8 && out.is_contiguous() &&
+                    out.numel() == input.numel(),
+                "out must be contiguous fp8 with the input's size");
+    const int64_t batch      = input.size(0);
+    const int64_t sequence   = input.size(1);
+    const int64_t heads      = input.size(2);
+    const int64_t batch_head = batch * heads;
+    const int64_t chunks     = (sequence + kVFp8ChunkRows - 1) / kVFp8ChunkRows;
+    AITER_CHECK(sequence > 0 && sequence <= INT32_MAX, "sequence must be in [1, 2^31)");
+    AITER_CHECK(scale.dtype() == AITER_DTYPE_fp32 && scale.is_contiguous() &&
+                    static_cast<int64_t>(scale.numel()) == batch_head * kHeadDim,
+                "scale must be a contiguous fp32 (batch, heads, 128) tensor");
+    AITER_CHECK(partial_amax.dtype() == AITER_DTYPE_fp32 && partial_amax.is_contiguous() &&
+                    static_cast<int64_t>(partial_amax.numel()) == batch_head * chunks * kHeadDim,
+                "partial amax must be a contiguous fp32 (batch * heads, chunks, 128) tensor");
+    AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id &&
+                    partial_amax.device_id == input.device_id,
+                "input, out, scale and partial amax must be on the same device");
+    if(batch_head == 0)
+        return;
+
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    float* scale_ptr         = reinterpret_cast<float*>(scale.data_ptr());
+    float* partial_ptr       = reinterpret_cast<float*>(partial_amax.data_ptr());
+    const int64_t blocks     = (sequence + kVFp8QuantRows - 1) / kVFp8QuantRows;
+    VLLM_DISPATCH_FLOATING_TYPES_rmTorch(input.dtype(), "quantize_v_fp8", [&] {
+        using DTYPE_I            = typename aiter::hip2opus<scalar_t>::type;
+        DTYPE_I const* input_ptr = reinterpret_cast<DTYPE_I const*>(input.data_ptr());
+        v_fp8_amax_kernel<DTYPE_I><<<dim3(batch_head, chunks), dim3(256), 0, stream>>>(
+            partial_ptr, input_ptr, sequence, heads);
+        v_fp8_scale_kernel<<<dim3(batch_head), dim3(kHeadDim), 0, stream>>>(
+            scale_ptr, partial_ptr, chunks, static_cast<float>(fp8_max));
+        v_fp8_quant_kernel<DTYPE_I><<<dim3(batch_head, blocks), dim3(256), 0, stream>>>(
+            reinterpret_cast<uint8_t*>(out.data_ptr()), input_ptr, scale_ptr, sequence, heads);
     });
 }
 
