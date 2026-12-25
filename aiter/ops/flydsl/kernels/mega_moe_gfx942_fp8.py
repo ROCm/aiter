@@ -25,7 +25,6 @@ Flags are epoch-tagged; pool counters are parity double-buffered and zeroed in-k
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -151,16 +150,19 @@ def mkrs(addr, nrec=0x7FFFFFFF):
     lo = rocdl.readfirstlane(T.i32, fx.Uint32(v))
     hi = rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))
     u = (fx.Uint64(hi) << 32) | fx.Uint64(lo)
-    base = fx.to_llvm_ptr(
-        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Generic, 1), fx.Int64(u))
+    base = fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Global, 1), fx.Int64(u))
+    # word 3 0x20000 (DATA_FORMAT 32), not rocdl.make_buffer_ptr's 0x27000: a buffer-load soffset of 0x20000 shares
+    # its SGPR; 0x27000 costs an s_mov and up to two SGPR spills (gfx942 compile-only, every AOT configuration)
+    desc = fx.make_ptr(
+        fx.PointerType.get(T.i8, rocdl.enum.TargetAddressSpace.BufferDesc, 1),
+        [
+            base,
+            fx.Int16(0).ir_value(),
+            fx.Int64(nrec).ir_value(),
+            fx.Int32(0x00020000).ir_value(),
+        ],
     )
-    return rocdl.make_buffer_rsrc(
-        ir.Type.parse("!llvm.ptr<8>"),
-        base,
-        fx.Int16(0).ir_value(),
-        fx.Int64(nrec).ir_value(),
-        fx.Int32(0x00020000).ir_value(),
-    )
+    return rocdl.get_buffer_rsrc(desc)
 
 
 def bld(rs, voff, n=4, aux=0, soff=0):
