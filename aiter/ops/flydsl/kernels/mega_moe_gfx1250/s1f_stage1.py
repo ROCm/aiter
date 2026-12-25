@@ -191,8 +191,9 @@ _SCALE_PIECE = 16
 #: ~500 waves poll uncached; packing 8 tiles per 128 B line made a few DRAM
 #: lines a hot spot that every other access in the kernel queued behind.
 FLAG_STRIDE = 256
-#: Polls (each with an s_sleep) before a flag wait gives up and traps.
-SPIN_LIMIT = 1 << 22
+#: Polls (each with an s_sleep) before a flag wait gives up and traps (~28 s,
+#: above KFD userptr page-compaction queue eviction stalls of 7-8 s).
+SPIN_LIMIT = 1 << 24
 #: s_sleep units (64 clk) between flag polls. Polling faster costs everyone:
 #: tpr 768 stage 1 measured 118.5 / 115.1 / 114.1 us at 8 / 32 / 64. s_sleep
 #: takes a 7-bit immediate.
@@ -2225,7 +2226,7 @@ def make_s1f_stage1(
                                     fx.Int32(SPIN_LIMIT),
                                     POLL_SLEEP,
                                 )
-                            if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
+                            if (spent & fx.Int32(0x1FFFFFF)) >= fx.Int32(SPIN_LIMIT):
                                 _trap()
                             if lane == fx.Int32(0):
                                 comm_ops.store_i32_lds(fx.Int64(bc_tok), seq)
