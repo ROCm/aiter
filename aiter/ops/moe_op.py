@@ -7,12 +7,25 @@ import torch
 from torch import Tensor
 
 from ..jit.core import AITER_CSRC_DIR, compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
 from ..jit.utils.moe_recipes import MOE_MODULE_ABI_TAG
 from ..utility import dtypes
 from .enum import ActivationType, QuantType
-from .moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from .moe_limits import (
+    RUNTIME_SILU_LIMIT_QUANT_TYPES,
+    ck_blockscale_fp8_unsupported_reason,
+    normalize_swiglu_limit,
+)
 
 torch.int4 = getattr(torch, "int4", torch.uint32)
+
+
+def _reject_unsupported_ck_blockscale_fp8(w1, quant_type):
+    reason = ck_blockscale_fp8_unsupported_reason(
+        get_gfx_runtime(), w1.dtype == dtypes.fp8, quant_type
+    )
+    if reason is not None:
+        raise NotImplementedError(reason)
 
 
 @compile_ops("module_moe_asm", fc_name="topk_softmax", develop=True)
@@ -747,6 +760,7 @@ def ck_moe_stage1_fwd(
         if kernelName and ("Splitk" in kernelName or "_silu_" not in kernelName):
             raise ValueError("Runtime clamp requires a non-split CK SiLU kernel")
         splitk = 0
+    _reject_unsupported_ck_blockscale_fp8(w1, quant_type)
     ck_moe_stage1(
         hidden_states,
         w1,
@@ -790,6 +804,7 @@ def ck_moe_stage2_fwd(
     activation: ActivationType = ActivationType.Silu,
     use_non_temporal_load: bool | None = False,
 ):
+    _reject_unsupported_ck_blockscale_fp8(w1, quant_type)
     ck_moe_stage2(
         inter_states,
         w1,
