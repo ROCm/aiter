@@ -4,6 +4,7 @@
 """Route unified attention between FlyDSL and Triton/Gluon backends."""
 
 import functools
+import math
 import os
 
 import torch
@@ -40,6 +41,10 @@ def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
         return False
     if _device_of(q)[0] != "gfx950":
         return False
+    if q.shape[-1] == 64:
+        # Muse D64 fp8_extend serves mixed batches (q_len 1 rows included)
+        # and sliding-window verify; it has no decode-row decline rule.
+        return True
     if not causal or max_seqlen_q == 1:
         return True
     # One length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
@@ -51,9 +56,13 @@ def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> b
     """Auto routing's occupancy rule, given the adapter's ``packed_bn64_workgroups``.
 
     Non-causal calls have no Triton/Gluon path and always run FlyDSL; causal
-    decode follows AITER_UNIFIED_ATTN_PA_DECODE instead.
+    decode follows AITER_UNIFIED_ATTN_PA_DECODE instead. The occupancy rule is
+    the D128 packed-BN64 rule; Muse D64 calls use the fp8_extend path and are
+    not gated by it.
     """
     if not causal or max_seqlen_q == 1:
+        return True
+    if q.dim() == 3 and q.shape[-1] == 64:
         return True
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
     wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
@@ -106,6 +115,9 @@ def unified_attention(
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
     bidirectional_query_block: bool = False,
+    output_gate_norm_eps: float | None = None,
+    segments: int | None = None,
+    partials=None,
 ):
     """Compute paged variable-length scaled dot-product attention into ``out``.
 
@@ -155,6 +167,21 @@ def unified_attention(
     are forwarded to Triton/Gluon. FlyDSL implements none of the last three, so
     when any is set auto routing uses Triton/Gluon and ``backend="flydsl"``
     raises RuntimeError. ``equal_seqlen_q`` and ``attn_work`` do not affect routing.
+    ``output_gate_norm_eps`` (> 0, together with ``output_gate``) selects the
+    FlyDSL Muse head-RMSNorm x sigmoid epilogue (D64 bf16) and is validated
+    before routing; a declined call raises RuntimeError rather than falling
+    through to a Triton path with different semantics.
+
+    ``segments`` (1..8) and ``partials=(O, M, L, max_segments)`` are the FlyDSL
+    Muse D64 split-KV interface (rank-5 shuffled page 16/64 KV only). Passing
+    either for other shapes raises ValueError. ``partials`` is used only with
+    an active split: an auto-selected or explicit ``segments=1`` combined with
+    ``partials`` raises ValueError, and buffers must cover
+    ``tokens * heads * max_segments`` (O also * 64) float32 elements. Split
+    calls with auto segments allocate a persistent per-(device, stream, heads)
+    workspace; CUDA graph capture requires warming that same stream/geometry
+    outside capture, otherwise capture raises RuntimeError instead of falling
+    back to another backend.
 
     ``bidirectional_query_block=True`` keeps the causal or sliding left context
     of each query row. It also makes all keys in that request's current query
@@ -184,6 +211,69 @@ def unified_attention(
     else:
         shuffled_kv_cache = bool(shuffled_kv_cache)
 
+    # Muse output gate requires the norm epsilon explicitly: a bare
+    # output_gate is the plain-sigmoid Triton epilogue, while the FlyDSL Muse
+    # path implements head RMSNorm(eps) x sigmoid and needs both together.
+    if output_gate_norm_eps is not None:
+        if output_gate is None:
+            raise ValueError("output_gate_norm_eps requires output_gate")
+        if output_rows is not None:
+            raise ValueError("output_rows is not supported with output_gate_norm_eps")
+        try:
+            eps = float(output_gate_norm_eps)
+        except (TypeError, ValueError) as error:
+            raise ValueError("output_gate_norm_eps must be a number") from error
+        if not math.isfinite(eps) or eps <= 0.0:
+            raise ValueError("output_gate_norm_eps must be positive and finite")
+        if q.dim() != 3 or q.shape[-1] != 64:
+            raise ValueError("output_gate_norm_eps requires head_size 64")
+        if out.dtype != torch.bfloat16:
+            raise ValueError("output_gate_norm_eps requires bfloat16 output")
+        if (
+            not isinstance(output_gate, torch.Tensor)
+            or output_gate.dtype != torch.bfloat16
+            or output_gate.dim() != 2
+            or output_gate.stride(1) != 1
+            or tuple(output_gate.shape) != (q.shape[0], q.shape[1] * q.shape[2])
+            or int(output_gate.stride(0)) < int(output_gate.shape[1])
+        ):
+            raise ValueError(
+                "output_gate must be bf16 [tokens, heads*64] with unit "
+                "last-dim stride and row stride >= row width"
+            )
+        if output_gate.device != q.device:
+            raise ValueError("output_gate must be on the same device as q")
+        if not q.is_cuda or _device_of(q)[0] != "gfx950":
+            raise RuntimeError("output_gate_norm_eps requires a gfx950 CUDA device")
+    norm_gate = output_gate_norm_eps is not None
+    if segments is not None and (
+        isinstance(segments, bool)
+        or not isinstance(segments, int)
+        or segments < 1
+        or segments > 8
+    ):
+        raise ValueError("segments must be an integer in [1, 8]")
+    split_feature = segments is not None or partials is not None
+    if segments == 1 and partials is not None:
+        raise ValueError("segments=1 cannot be combined with partials")
+    if split_feature:  # noqa: SIM102
+        if (
+            q.dim() != 3
+            or q.shape[-1] != 64
+            or k.dim() != 5
+            or v.dim() != 5
+            or int(k.shape[3]) not in (16, 64)
+        ):
+            raise ValueError(
+                "segments/partials are only supported for FlyDSL Muse D64 "
+                "rank-5 shuffled KV (page 16/64)"
+            )
+    if backend in ("triton", "gluon") and (norm_gate or split_feature):
+        raise RuntimeError(
+            "output_gate_norm_eps/segments/partials are only supported by the "
+            "FlyDSL backend"
+        )
+
     # Auto causal decode goes to the Triton/Gluon kernel: paired A/B showed FlyDSL
     # pa_decode slower on 33/35 uniform cells (up to 1.98x), and no sync-free host
     # quantity separates the skew batches where it wins (max_seqlen_k, num_seqs and
@@ -197,11 +287,13 @@ def unified_attention(
         and _pa_decode_env() is not True
     )
 
-    # FlyDSL has no gate/row-select epilogue and no FP8-PV-on-FP4 path.
+    # FlyDSL has no plain-sigmoid gate, row-select epilogue or FP8-PV-on-FP4
+    # path; the Muse norm gate (output_gate + output_gate_norm_eps) is handled
+    # by the D64 fp8_extend path.
     flydsl_unsupported = [
         name
         for name, used in (
-            ("output_gate", output_gate is not None),
+            ("output_gate", output_gate is not None and not norm_gate),
             ("output_rows", output_rows is not None),
             ("force_fp8_pv_on_fp4_kv_cache", force_fp8_pv_on_fp4_kv_cache),
             ("bidirectional_query_block", bidirectional_query_block),
@@ -217,6 +309,8 @@ def unified_attention(
     unified_attention_flydsl = None
     if (
         backend == "flydsl"
+        or norm_gate
+        or split_feature
         or (
             backend is None
             and not auto_decode_to_triton
@@ -263,6 +357,10 @@ def unified_attention(
             sinks=sinks,
             shuffled_kv_cache=shuffled_kv_cache,
             skip_reduce=skip_reduce,
+            output_gate=output_gate,
+            output_gate_norm_eps=output_gate_norm_eps,
+            segments=segments,
+            partials=partials,
         )
         if flydsl_out is not None:
             return flydsl_out
@@ -270,6 +368,15 @@ def unified_attention(
             raise RuntimeError(
                 "FlyDSL unified_attention backend is unavailable or does not support this configuration"
             )
+
+    # The Triton/Gluon fallback has no head-RMSNorm gate: failing loudly beats
+    # silently dropping the norm-gate semantic.
+    if norm_gate or split_feature:
+        raise RuntimeError(
+            "FlyDSL declined a call with output_gate_norm_eps/segments/"
+            "partials; the Triton/Gluon fallback does not support these "
+            "semantics"
+        )
 
     # Explicit raise, not Triton's `assert causal`, which `python -O` strips and
     # which would then apply causal masking to a non-causal call.
