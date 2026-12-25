@@ -8,8 +8,6 @@ Combined and complete raw factories are ordinary modules in this package.
 """
 
 import functools
-import math
-import struct
 from numbers import Real
 
 import torch
@@ -25,11 +23,13 @@ from .sparse_mla_main112_s1_raw_core import (
     build_native_h64_main_s1 as _raw_builder,
 )
 from .tensor_shim import current_stream_arg
+from .sparse_mla_main112_s1_metadata import build_main112_metadata_extension
 
 
 # Resolve the optional Torch API once; never cache a live stream handle.
 _MAIN112_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _MAIN112_ADDRESS_END = 1 << 64
+_MAIN112_METADATA_VALIDATE = None
 
 
 def _main112_current_stream(query_device):
@@ -112,108 +112,37 @@ def _validated_main112_s1_metadata(
     query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
     sink, output, scale, num_splits=1, *, _query_metadata=None, _launch_addresses=None,
 ):
-    """Validate once and return metadata only for this invocation.
+    """Validate this invocation's complete contract in one host-only call.
 
-    A None result leaves the existing native dispatch and errors intact.
-    Aliasing is a builder choice within this domain, not an admission filter.
-    The tuple holds shapes, strides and a device, never a tensor owner, runtime
-    pointer, scale, stream or result. No invocation tuple is cached.
+    The helper retains every dtype/rank/stride/device/storage-envelope check.
+    Its content-keyed compiled handle holds no live arguments or GPU image.
+    The existing combined/raw alias choice and current-stream launch are intact.
     """
-    if num_splits != 1:
-        return None
-    if _query_metadata is None:
-        if query.ndim != 3:
-            return None
-        query_device = query.device
-        if query_device.type != "cuda":
-            return None
-        query_shape = query.shape
-        query_dtype = query.dtype
-    else:
-        # Only the private normal-route bridge supplies this invocation tuple.
-        # Its CUDA/rank3/H64/D512/bf16 query gate has already run.
-        query_shape, query_device, query_dtype = _query_metadata
-    tokens, heads, width = query_shape
-    if type(tokens) is not int or type(heads) is not int or type(width) is not int:
-        return None
-    if tokens < 1 or (heads, width) != (64, 512):
-        return None
-    query_stride = query.stride()
-    if query_dtype != torch.bfloat16 or query_stride != (32768, 512, 1):
-        return None
-    if prefix.ndim != 2 or extend.ndim != 2:
-        return None
-    prefix_shape = prefix.shape
-    if prefix_shape[1:] != (512,):
-        return None
-    extend_shape = extend.shape
-    if extend_shape[1:] != (512,):
-        return None
-    if prefix.dtype != query_dtype or extend.dtype != query_dtype:
-        return None
-    prefix_stride, extend_stride = prefix.stride(), extend.stride()
-    if prefix_stride != (512, 1) or extend_stride != (512, 1):
-        return None
-    if sink is not None and (sink.shape != (64,) or sink.dtype != torch.float32):
-        return None
-    if output is not None and (
-        output.shape != query_shape or output.dtype != query_dtype
-        or output.stride() != query_stride
-    ):
-        return None
-    if prefix_ptr.shape != (tokens + 1,) or extend_ptr.shape != (tokens + 1,):
-        return None
-    for value in (prefix_ids, prefix_ptr, extend_ids, extend_ptr):
-        if value.ndim != 1 or value.dtype != torch.int32 or value.stride() != (1,):
-            return None
-    # Canonical Q/O and rank1/stride1 CSR checks already imply contiguous.
-    # The exact rank2 (512, 1) KV strides imply contiguous storage too.
-    # Keep all device predicates and the sink's remaining layout check.
-    if not (
-        prefix.device == query_device
-        and prefix_ids.device == query_device
-        and prefix_ptr.device == query_device
-        and extend.device == query_device
-        and extend_ids.device == query_device
-        and extend_ptr.device == query_device
-        and (sink is None or (sink.device == query_device and sink.is_contiguous()))
-        and (output is None or output.device == query_device)
-    ):
-        return None
-    if not (
-        type(tokens) is int and 0 <= tokens < (1 << 31)
-        and type(heads) is int and 0 <= heads < (1 << 31)
-        and type(width) is int and 0 <= width < (1 << 31)
-        and type(prefix_shape[0]) is int and 0 <= prefix_shape[0] < (1 << 31)
-        and type(extend_shape[0]) is int and 0 <= extend_shape[0] < (1 << 31)
-        and type(query_stride[0]) is int and 0 <= query_stride[0] < (1 << 31)
-        and type(query_stride[1]) is int and 0 <= query_stride[1] < (1 << 31)
-        and type(prefix_stride[0]) is int and 0 <= prefix_stride[0] < (1 << 31)
-    ):
-        return None
-    if not isinstance(scale, Real):
+    global _MAIN112_METADATA_VALIDATE
+    if num_splits != 1 or not isinstance(scale, Real):
         return None
     try:
-        if not math.isfinite(struct.unpack("<f", struct.pack("<f", scale))[0]):
-            return None
-    except (OverflowError, TypeError, ValueError, struct.error):
+        scale_value = float(scale)
+    except (OverflowError, TypeError, ValueError):
         return None
-    # No invocation addresses are cached: this list belongs only to this call.
-    # Use the physical GPU argument order so the subsequent launch can reuse it.
-    tensors = (query, prefix, extend, sink, output,
-               prefix_ptr, prefix_ids, extend_ptr, extend_ids)
-    addresses = [0 if tensor is None else tensor.data_ptr() for tensor in tensors]
-    elements = (tokens * 32768, prefix_shape[0] * 512, extend_shape[0] * 512,
-                64, tokens * 32768, tokens + 1, prefix_ids.shape[0],
-                tokens + 1, extend_ids.shape[0])
-    sizes = (2, 2, 2, 4, 2, 4, 4, 4, 4)
-    for tensor, address, count, size in zip(tensors, addresses, elements, sizes):
-        if tensor is not None and not _main112_dense_storage_contains(tensor, address, count, size):
+    if _query_metadata is None:
+        if query.ndim != 3 or not query.is_cuda:
             return None
+        query_device = query.device
+    else:
+        query_device = _query_metadata[1]
+    if _MAIN112_METADATA_VALIDATE is None:
+        _MAIN112_METADATA_VALIDATE = build_main112_metadata_extension().validate
+    validated = _MAIN112_METADATA_VALIDATE(
+        query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
+        sink, output, scale_value, query_device,
+    )
+    if validated is None:
+        return None
+    metadata, addresses = validated
     if _launch_addresses is not None:
         _launch_addresses.extend(addresses)
-    return (query_shape, query_stride, prefix_shape, extend_shape,
-            prefix_stride, query_device)
+    return metadata
 
 
 def can_use_sparse_mla_main112_s1(
@@ -261,6 +190,9 @@ def prewarm_sparse_mla_main112_s1(device):
     This optional warmup is not a tuning switch. Normal eager execution also
     compiles the selected specialization on its first call.
     """
+    global _MAIN112_METADATA_VALIDATE
+    if _MAIN112_METADATA_VALIDATE is None:
+        _MAIN112_METADATA_VALIDATE = build_main112_metadata_extension().validate
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
         return (
