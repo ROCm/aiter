@@ -499,21 +499,102 @@ def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_conste
     return results
 
 
+# 6-bit s_wait_dscnt hardware counter ceiling on gfx1250.
+DS_WAIT_LIMIT = 63
+
+
+def cluster_dims_valid(cluster_m: int, cluster_n: int) -> bool:
+    """Whether ``(cluster_m, cluster_n)`` fits a gfx1250 2-D cluster (<=16 WGs)."""
+    return 1 <= cluster_m < 16 and 1 <= cluster_n < 16 and cluster_m * cluster_n <= 16
+
+
+def gemm_a8w8_use_quadrant(wmma_m_rep: int, wmma_n_rep: int) -> bool:
+    """Whether ``launch_gemm_a8w8`` selects its quadrant compute path."""
+    return (
+        (wmma_m_rep % 2 == 0)
+        and (wmma_n_rep % 2 == 0)
+        and (wmma_m_rep * wmma_n_rep >= 8)
+    )
+
+
+def gemm_a8w8_k_pipe_valid(
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    m_warp: int,
+    n_warp: int,
+    k_pipe: int,
+    is_mxscale: bool = True,
+) -> bool:
+    """Whether ``k_pipe`` is valid for ``launch_gemm_a8w8``'s mxscale row path."""
+    if not k_pipe:
+        return True
+    if (
+        not is_mxscale
+        or k_pipe < 0
+        or min(tile_m, tile_n, tile_k, m_warp, n_warp) <= 0
+        or tile_k % 128 != 0
+    ):
+        return False
+    wmma_m_rep = tile_m // (m_warp * 16)
+    wmma_n_rep = tile_n // (n_warp * 16)
+    if wmma_m_rep <= 0 or wmma_n_rep <= 0:
+        return False
+    return (
+        not gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep) and k_pipe <= tile_k // 128
+    )
+
+
 def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     """K-tiles the compute-bound kernel stages per TDM super."""
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
 
 
+# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
+# issue order (bits 0x1 ALL_ALU, 0x8 MFMA/WMMA, and 0x400 TRANS cleared).
+SCHED_BARRIER_LOCK_WMMA = 0x3F6
+
+
+def k_zigzag_quad_schedule(
+    n_m: int, n_n: int, n_fast: bool, k_group: int = 2
+) -> list[tuple[int, int, int]]:
+    """Return ``(local_k, i, j)`` WMMA issue order for one quadrant.
+
+    Pairs ``k_group`` consecutive K-steps on each accumulator (d1 Source C
+    Reuse) with K-zigzag serpentine traversal across the inner axis to preserve
+    A/B operand reuse while keeping each outer index contiguous for safe
+    rolling fragment overwrite.
+    """
+    n_outer, n_inner = (n_m, n_n) if n_fast else (n_n, n_m)
+    sched: list[tuple[int, int, int]] = []
+    tile_pos = 0
+    for outer in range(n_outer):
+        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
+        for inner in inners:
+            i, j = (outer, inner) if n_fast else (inner, outer)
+            ks = range(k_group) if tile_pos % 2 == 0 else range(k_group - 1, -1, -1)
+            for lk in ks:
+                sched.append((lk, i, j))
+            tile_pos += 1
+    return sched
+
+
 __all__ = [
+    "DS_WAIT_LIMIT",
     "LOG2E",
+    "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
+    "cluster_dims_valid",
     "compute_kernel_k_pair",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
+    "gemm_a8w8_k_pipe_valid",
+    "gemm_a8w8_use_quadrant",
+    "k_zigzag_quad_schedule",
     "lds_load_b32_raw",
     "lds_load_b128_raw",
     "lds_store_b128_raw",
