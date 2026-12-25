@@ -10,6 +10,7 @@ import torch
 
 from aiter import dtypes
 from aiter.jit.core import AITER_ASM_DIR
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.asm.asm_utils import (
     DEFAULT_ASM_CSV_STR_COLS,
     device_guard,
@@ -55,6 +56,8 @@ def _cfgs():
 
 @functools.cache
 def _shapes():
+    if get_gfx_runtime() != "gfx942" or get_cu_num() != 304:
+        return frozenset()
     return frozenset((c["E"], c["m"]) for c in _cfgs())
 
 
@@ -62,43 +65,65 @@ def has_row(num_experts, num_tokens):
     return ENABLED and (num_experts, num_tokens) in _shapes()
 
 
-def _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
-    M, topk = topk_ids.shape
+def _on_device(ts, dev):
+    return all(
+        isinstance(t, torch.Tensor)
+        and t.is_cuda
+        and t.device == dev
+        and t.is_contiguous()
+        for t in ts
+    )
+
+
+def _stage1_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, splitk):
     E, H, inter = cfg["E"], cfg["hidden"], cfg["inter"]
-    dev = topk_ids.device
-    ts = (a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale)
+    M = cfg["m"]
     return (
-        M == cfg["m"]
-        and topk == cfg["topk"]
-        and all(isinstance(t, torch.Tensor) for t in ts)
-        and all(t.is_cuda and t.device == dev and t.is_contiguous() for t in ts)
-        and (a1.dtype, a1_scale.dtype, topk_ids.dtype)
-        == (dtypes.fp8, dtypes.fp32, dtypes.i32)
-        and (w1.dtype, w1_scale.dtype, w2.dtype, w2_scale.dtype)
-        == (dtypes.fp8, dtypes.fp32, dtypes.fp8, dtypes.fp32)
+        _on_device((a1, a1_scale, topk_ids, w1, w1_scale), topk_ids.device)
+        and (a1.dtype, a1_scale.dtype, topk_ids.dtype, w1.dtype, w1_scale.dtype)
+        == (dtypes.fp8, dtypes.fp32, dtypes.i32, dtypes.fp8, dtypes.fp32)
+        and topk_ids.shape == (M, cfg["topk"])
         and a1.shape == (M, H)
         and a1_scale.shape == (M, H // 128)
         and w1.shape == (E, 2 * inter, H)
         and w1_scale.numel() == E * (2 * inter // 128) * (H // 128)
-        and w2.shape == (E, H, inter)
-        and w2_scale.numel() == E * (H // 128)
-        and all(t.data_ptr() % 16 == 0 for t in (a1, w1, w2))
+        and all(t.data_ptr() % 16 == 0 for t in (a1, w1))
         and min(int(splitk), 8) in (2, 4, 8)
     )
 
 
-def find_cfg(a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+def _stage2_ok(cfg, topk_ids, topk_weights, w2, w2_scale, out):
+    E, H, inter = cfg["E"], cfg["hidden"], cfg["inter"]
+    M = cfg["m"]
+    return (
+        _on_device((topk_ids, topk_weights, w2, w2_scale, out), topk_ids.device)
+        and (topk_ids.dtype, topk_weights.dtype, w2.dtype, w2_scale.dtype, out.dtype)
+        == (dtypes.i32, dtypes.fp32, dtypes.fp8, dtypes.fp32, dtypes.bf16)
+        and topk_ids.shape == topk_weights.shape == (M, cfg["topk"])
+        and w2.shape == (E, H, inter)
+        and w2_scale.numel() == E * (H // 128)
+        and out.shape == (M, H)
+        and w2.data_ptr() % 16 == 0
+        and out.data_ptr() % 4 == 0
+    )
+
+
+def find_cfg(
+    a1, a1_scale, topk_ids, topk_weights, w1, w1_scale, w2, w2_scale, out, splitk
+):
     m = topk_ids.shape[0]
     for cfg in _cfgs():
-        if cfg["m"] == m and _row_ok(
-            cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk
+        if (
+            cfg["m"] == m
+            and _stage1_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, splitk)
+            and _stage2_ok(cfg, topk_ids, topk_weights, w2, w2_scale, out)
         ):
             return cfg
     return None
 
 
-def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
-    if not _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, splitk):
+    if not _stage1_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, splitk):
         raise ValueError("moe_expert_chain.stage1: inputs do not match the kernel row")
     M, topk = topk_ids.shape
     rows, inter, dev = M * topk, cfg["inter"], a1.device
@@ -142,24 +167,12 @@ def stage2(cfg, a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out):
     M, topk = topk_ids.shape
     ts = (a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out)
     if not (
-        cfg["spw"] > 0
-        and all(
-            isinstance(t, torch.Tensor)
-            and t.is_cuda
-            and t.device == topk_ids.device
-            and t.is_contiguous()
-            for t in ts
-        )
-        and M == cfg["m"]
-        and topk == cfg["topk"]
-        and (a2.dtype, a2_scale.dtype, topk_ids.dtype, topk_weights.dtype, out.dtype)
-        == (dtypes.fp8, dtypes.fp32, dtypes.i32, dtypes.fp32, dtypes.bf16)
+        _stage2_ok(cfg, topk_ids, topk_weights, w2, w2_scale, out)
+        and _on_device((a2, a2_scale), topk_ids.device)
+        and (a2.dtype, a2_scale.dtype) == (dtypes.fp8, dtypes.fp32)
         and a2.numel() == M * topk * cfg["inter"]
         and a2_scale.numel() == M * topk
-        and topk_weights.shape == topk_ids.shape
-        and out.shape == (M, cfg["hidden"])
-        and w2.shape == (cfg["E"], cfg["hidden"], cfg["inter"])
-        and all(t.data_ptr() % 16 == 0 for t in (a2, w2))
+        and a2.data_ptr() % 16 == 0
     ):
         raise ValueError("moe_expert_chain.stage2: inputs do not match the kernel row")
     args = _S2Args(*[t.data_ptr() for t in ts], 0)
