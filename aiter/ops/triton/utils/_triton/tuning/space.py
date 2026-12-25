@@ -43,6 +43,8 @@ SEARCH_SPACE = {
     "kpack": [1, 2],
     "persistent": [True, False],
     "N_FIRST": [False, True],
+    # triton gemm_a16w16: load the tile of B as [N, K] and transpose it in registers
+    "LOAD_B_NK": [False, True],
     "FUSED_SPLITK": [False, True],
     "REDUCE_BLOCK_SIZE_M": [32],
     "REDUCE_BLOCK_SIZE_N": [32],
@@ -199,10 +201,11 @@ def should_skip_generic(shape, config, backend):
         if not several_k_steps:
             return num_stages > 1  # one K step: num_stages makes no other kernel
         # triton pipelines (num_stages > 1) a dot kernel when there are several K steps;
-        # a vector tile (no tl.dot, BLOCK_SIZE_N below MIN_DOT_TILE) is swept both ways
+        # a vector tile (no tl.dot, BLOCK_SIZE_N below MIN_DOT_TILE) is swept both ways,
+        # and so is LOAD_B_NK, whose best tiles are not pipelined
         block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N"))
         vector_tile = block_n is not None and block_n < MIN_DOT_TILE
-        return num_stages == 1 and not vector_tile
+        return num_stages == 1 and not (vector_tile or config.get("LOAD_B_NK"))
     return False
 
 

@@ -4,10 +4,15 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from triton import knobs
 
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import _is_gluon_available, gemm_a16w16
 from aiter.ops.triton.gemm.basic.gemm_a16w16_atomic import gemm_a16w16_atomic
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
+from op_tests.triton_tests.utils.test_common_utils import (
+    assert_no_gpu_memory_fault,
+    run_in_subprocess,
+)
 from op_tests.triton_tests.utils.types import str_to_torch_dtype
 
 
@@ -268,6 +273,86 @@ def test_gemm_a16w16_persistent_output(M: int, N: int, K: int, layout, output, b
         )
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
+
+
+def _check_80cu_tree():
+    """The three wrappers that read GEMM-A16W16, with the configs of configs/gfx942/80cu/."""
+    from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_mul_add import (
+        fused_gemm_a16w16_mul_add,
+    )
+    from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_quant_x import (
+        fused_gemm_a16w16_quant_x,
+    )
+    from aiter.ops.triton.utils.gemm_config_utils import (
+        compute_splitk_params,
+        get_gemm_config,
+    )
+
+    def padded(rows, cols, pad):
+        # NaN in the padding shows a read past the row.
+        t = torch.full(
+            (rows, cols + pad), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        t[:, :cols].normal_()
+        return t[:, :cols]
+
+    launched = []
+    knobs.runtime.launch_enter_hook.add(
+        lambda metadata: launched.append(metadata.get()["name"])
+    )
+    default, load_b_nk = "_gemm_a16_w16_kernel", "_gemm_a16_w16_load_b_nk_kernel"
+
+    def check(M, N, K, kernel, config=None):
+        x, w = padded(M, K, 8), padded(N, K, 64)
+        # NaN shows an element that is not written, or a write to the padding.
+        y = torch.full(
+            (M + 1, N + 8), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        launched.clear()
+        gemm_a16w16(x, w, y=y[:M, :N], config=config)
+        # Both kernels give the same result with the same tile, so check the name too.
+        assert [name.split("_BLOCK_SIZE")[0] for name in launched] == [kernel]
+        torch.testing.assert_close(
+            y[:M, :N].float(), x.float() @ w.float().T, atol=1e-2, rtol=2**-8
+        )
+        assert y[M:].isnan().all() and y[:, N:].isnan().all()
+
+    torch.manual_seed(0)
+    # The LM head of Qwen3.8-Flash-Next on one of two TP ranks, whose tiles load B as [N, K]:
+    # an M at and above each tile edge.
+    N, K = 124160, 2560
+    for M in (16, 17, 32, 33):
+        assert get_gemm_config("GEMM-A16W16", M, N, K)[0]["LOAD_B_NK"], M
+        check(M, N, K, load_b_nk)
+    # DEFAULT.json has the key too, off, and the default kernel does not take it.
+    assert get_gemm_config("GEMM-A16W16", 33, 1280, 768)[0]["LOAD_B_NK"] is False
+    check(33, 1280, 768, default)
+    # No shape with such a tile leaves partial tiles, so take the tile of the LM head.
+    for M, n, k in ((20, 1280, 776), (20, 1290, 776)):
+        config, _ = get_gemm_config("GEMM-A16W16", M, N, K)
+        check(M, n, k, load_b_nk, compute_splitk_params(config, k))
+    # The fused kernels read the same family and do not take LOAD_B_NK.
+    x, w = padded(33, 768, 0), padded(1280, 768, 0) / 768**0.5
+    ref = x.float() @ w.float().T
+    out = fused_gemm_a16w16_mul_add(x, w, 2.0, 1.0)
+    torch.testing.assert_close(out.float(), 2 * ref + 1, atol=1e-1, rtol=1e-2)
+    out, _, _ = fused_gemm_a16w16_quant_x(x, w)
+    torch.testing.assert_close(out.float(), ref, atol=1e-1, rtol=1e-2)
+
+
+def test_gemm_a16w16_80cu_tree(monkeypatch):
+    """No CI device has 80 CUs, so a child process selects the tree with CU_NUM."""
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if get_arch() != "gfx942":
+        pytest.skip("only gfx942 has an 80cu tree of GEMM-A16W16")
+    monkeypatch.setenv("CU_NUM", "80")
+    result = run_in_subprocess(
+        "from op_tests.triton_tests.gemm.basic.test_gemm_a16w16 import "
+        "_check_80cu_tree; _check_80cu_tree()",
+        timeout=900,
+    )
+    assert_no_gpu_memory_fault(result, "a tile of the 80-CU tree faulted")
 
 
 # gfx1250 gluon compute_bound epilogues (REGISTER_STORE): 0 = LDS + TDM store, 1 = register store from the WMMA
