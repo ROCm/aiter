@@ -1328,6 +1328,28 @@ df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("moeTopkSoftmax_reg_grouped_topk summary (markdown):\n%s", df_md)
 
+# Fused shared experts of moe_fused_gate: every row names each of them exactly once
+for num_shared in [1, 2, 3]:
+    num_rows, num_experts, topk = 64, 256, 8 + num_shared
+    weights = torch.empty((num_rows, topk), dtype=dtypes.fp32, device="cuda")
+    ids = torch.empty((num_rows, topk), dtype=dtypes.i32, device="cuda")
+    aiter.moe_fused_gate(
+        torch.randn((num_rows, num_experts), dtype=dtypes.fp32, device="cuda"),
+        torch.zeros(num_experts, dtype=dtypes.fp32, device="cuda"),
+        weights,
+        ids,
+        8,
+        4,
+        topk,
+        num_shared,
+        1.0,
+    )
+    shared_ids = ids[:, -num_shared:].sort(dim=-1).values
+    expected = torch.arange(num_shared, dtype=dtypes.i32, device="cuda") + num_experts
+    assert torch.equal(
+        shared_ids, expected.expand_as(shared_ids)
+    ), f"moe_fused_gate: wrong shared expert ids with {num_shared} shared experts"
+
 # Test shared expert sigmoid scoring
 aiter.logger.info("\n" + "=" * 70)
 aiter.logger.info("Testing topk_softmax with shared expert sigmoid scoring")
