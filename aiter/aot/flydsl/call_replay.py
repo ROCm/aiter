@@ -34,6 +34,7 @@ from aiter.aot.flydsl.common import (
 # tuned tables / aiter sources its processes read so far.
 _SIG = None
 _ENTRY = None
+_VARIANTS = ()
 _ARCH = None
 _CU = None
 _READS: dict = {}
@@ -175,6 +176,7 @@ def token_points(
     tiles: bool = False,
     sizes=None,
     factors=(),
+    extra_edges=(),
 ) -> list:
     """The M a call is replayed at first: 0..16, powers of two and their
     neighbours, tuned-table/padding/policy edges (also divided by
@@ -187,7 +189,7 @@ def token_points(
     from aiter.moev2.policy import activation_dtype_bounds
     from aiter.moev2.shapes import _PADDED_M_TIERS
 
-    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS]
+    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS, *extra_edges]
     edges += activation_dtype_bounds()
     edges += [edge // factor for edge in edges for factor in factors]
     if tiles:
@@ -293,15 +295,13 @@ def mega_moe_context():
         yield
 
 
-def load_mega_moe(instance) -> None:
-    """Request every kernel a MegaMoE instance may launch (``Entry.load``)."""
-    import torch
-
+def load_mega_moe(instance, shared_in: bool = False) -> None:
+    """Request every kernel a MegaMoE instance may launch (``Entry.load``): its
+    routes' kernels, with their shared_in variants when the replayed instance
+    took shared_in (its state, ``MegaMoEV2.prepare_shared_in``)."""
+    if shared_in:
+        instance.prepare_shared_in()
     instance.preload_aot_bundles()
-    # Plus the input quant kernel, which preload_aot_bundles() leaves out.
-    instance.quantize(
-        torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
-    )
 
 
 def _run(signature, m) -> None:
@@ -310,10 +310,13 @@ def _run(signature, m) -> None:
     from aiter.aot.flydsl.call_warm_up import ENTRIES, target_of
 
     entry = ENTRIES[signature.entry]
+    if entry.variants and m is not None:
+        _VARIANTS[m]()
+        return
     target = target_of(signature.entry)
     kwargs = remake_call(signature, m)
     if entry.kind == "instance":
-        resolve(entry.load)(target(**kwargs))
+        resolve(entry.load)(target(**kwargs), **dict(signature.state))
         return
     target(**kwargs)
 
@@ -591,6 +594,9 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
 
 
 def _replay(signature, entry) -> bool:
+    global _VARIANTS
+    from .call_signature import resolve
+
     # The captured M first (an instance has none), here: workers inherit
     # what it loaded. Then, for a function, every M the runtime may tell
     # apart, until no new table is read.
@@ -599,7 +605,15 @@ def _replay(signature, entry) -> bool:
     named = {captured_m: _replay_point(captured_m)}
     _note_deps()
     capped = False
-    if entry.kind != "instance":
+    variants = entry.kind != "instance" and entry.variants
+    if variants:
+        # The original call retains every dimension. Forked workers use
+        # indices into the same list for discovery and for building misses.
+        _VARIANTS = tuple(resolve(variants)(signature, _ARCH, _CU))
+        if _VARIANTS:
+            named.update(_name_points(list(range(len(_VARIANTS)))))
+    elif entry.kind != "instance":
+        extra_edges = resolve(entry.edges)(signature, _ARCH, _CU) if entry.edges else ()
         tables: set = set()
         while True:
             _note_deps()
@@ -614,6 +628,7 @@ def _replay(signature, entry) -> bool:
                 tiles=entry.tiles,
                 sizes=_sizes(signature),
                 factors=_factors(signature),
+                extra_edges=extra_edges,
             )
             new = [m for m in points if m not in named]
             # A GEMM (tiles) names every tile edge up to max_m: some 4,400
@@ -636,7 +651,7 @@ def _replay(signature, entry) -> bool:
     covered = {tuple(e) for r in named.values() for e in r.get("entries", ())}
     absent = _absent(named)
     print(
-        f"[aiter] FlyDSL call replay: {len(named)} token counts, "
+        f"[aiter] FlyDSL call replay: {len(named)} {'shapes' if variants else 'token counts'}, "
         f"{len(covered)} entries, {len(absent)} to build "
         f"({time.time() - started:.1f} s)",
         flush=True,

@@ -79,11 +79,9 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
-        # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
-        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
-        # its own factory arguments (v41_shared, its tile, shared_add).
-        "AITER_MEGA_SHARED_IN",
-        "AITER_MEGA_SHARED_PLAN",
+        # iod_locality.mode(): whether MoE weights are placed at load time; a
+        # GEMM reading a placed weight is keyed by its b_placed argument.
+        "AITER_IOD_PLACE",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -147,6 +145,11 @@ _QKV_FRONT = (
     "kernels/qkv_chain_cooperative.py",
     "kernels/qkv_front_common.py",
 )
+# The default HGEMM and the reduction of its split-K workspace partials.
+_GFX950_A16W16_GEMM = (
+    "kernels/gemm_a16w16_gfx950_utils.py",
+    "kernels/gemm_a8w8_splitk_reduce_gfx1250.py",
+)
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
@@ -203,6 +206,7 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/gemm_hooks.py",
             "kernels/communication_ops_utils.py",
+            "kernels/act.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -254,10 +258,15 @@ AOT_CACHES = {
         "sources": _QKV_FRONT,
     },
     "gemm_a16w16_gfx950": {
-        "sources": ("kernels/gemm_a16w16_gfx950_utils.py",),
+        "sources": _GFX950_A16W16_GEMM,
+    },
+    "gemm_a16w16_splitk_reduce_gfx950": {
+        "sources": _GFX950_A16W16_GEMM,
     },
     "gemm_a16w16_band_gfx950": {},
     "gemm_a16w16_skinny_gfx950": {},
+    "gemm_a16w16_small_m_wave": {},
+    "gemm_a16w16_small_m_block_mfma": {},
     # gfx1250 GEMM
     "gemm_a8w8_gfx1250": {
         "sources": ("kernels/gemm_a8w8_gfx1250.py", *_GFX1250_A8W8_GEMM),
@@ -390,8 +399,10 @@ AOT_CACHES = {
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
+            "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
@@ -458,19 +469,25 @@ AOT_CACHES = {
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gated_delta_h.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gated_delta_h.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "chunk_gdn_carry": {
         "sources": (
-            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
-            "kernels/gdr_common.py",
+            "kernels/gdn/chunk_gdn_carry_gfx950.py",
+            "kernels/gdn/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "gdn_fused_prefill": {},
+    "fmha_dense_fwd": {"sources": ("kernels/fmha_dense",)},
+    "fmha_dense_long_gfx950": {},
+    "fmha_varlen_fwd": {"sources": ("kernels/fmha_varlen",)},
+    "fmha_batch_prefill_fwd": {
+        "sources": ("kernels/fmha_batch_prefill", "kernels/fmha_dense"),
+    },
     "flash_attn_fp8_gfx950": {
         "sources": ("kernels/fmha_gfx950",),
     },
@@ -490,28 +507,7 @@ AOT_CACHES = {
         ),
     },
     # gfx950 intranode MegaMoE
-    "mega_moe_prepare": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/quant_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/quant.py",
-        ),
-    },
-    "mega_moe_stage1_bundle": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/gemm1.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_config.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_small_m_stage1": {
+    "mega_moe_small_m": {
         "sources": (
             "kernels/act.py",
             "kernels/communication_ops_utils.py",
@@ -528,15 +524,13 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/scatter_epilog.py",
             "kernels/mega_moe/quant.py",
-            "kernels/mega_moe/v41_shared_expert.py",
+            "kernels/mega_moe/shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
-    "mega_moe_large_m_stage1": {
+    "mega_moe_large_m": {
         "sources": (
             "kernels/act.py",
             "kernels/communication_ops_utils.py",
@@ -553,45 +547,30 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/scatter_epilog.py",
             "kernels/mega_moe/quant.py",
-            "kernels/mega_moe/v41_shared_expert.py",
+            "kernels/mega_moe/shared_expert.py",
             "kernels/mega_moe/weights.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_stage2": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-        ),
-    },
-    "mega_moe_stage2_aligned_pair": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
         ),
     },
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
     },
-    "mega_moe_combine": {
+    # Muse fp8_extend: D64 shuffled page 16/64, full/SW, gate.
+    "muse_attn_fp8_d64": {
         "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/flydsl_dispatch_combine_intranode_kernel.py",
+            "kernels/fp8_extend_muse.py",
+            "kernels/muse_extend_reduce.py",
+            "kernels/muse_v_layout.py",
         ),
+        "env": (),
+    },
+    "muse_balanced_verify": {
+        "sources": (
+            "kernels/muse_balanced_verify.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
     },
 }
 
@@ -606,6 +585,8 @@ AOT_CACHES = {
 # * ``table``: the ``AITER_CONFIGS`` attribute naming the tuned table it
 #   replays the rows of. Without one it replays its own job list, which has
 #   jobs for ``archs`` (kernel families) only.
+# * ``shapes_env``: only replay automatically on a miss when the model
+#   supplies shapes. Explicit warm-up can still build the module defaults.
 # * ``jit``: it fills FlyDSL's own cache, for an op that has no AOT cache; the
 #   op asks for it itself.
 WARM_UP_MODULES = {
@@ -622,6 +603,16 @@ WARM_UP_MODULES = {
         "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
     },
     "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},
+    "fmha": {
+        "caches": (
+            "fmha_dense_fwd",
+            "fmha_dense_long_gfx950",
+            "fmha_varlen_fwd",
+            "fmha_batch_prefill_fwd",
+        ),
+        "archs": ("gfx942", "gfx950"),
+        "shapes_env": "AITER_FLYDSL_AOT_FMHA_SHAPES",
+    },
     "fmha_fp8": {"caches": ("flash_attn_fp8_gfx950",), "archs": ("gfx950",)},
     "conv": {
         "caches": (
@@ -640,4 +631,8 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "muse_attention": {
+        "caches": ("muse_attn_fp8_d64", "muse_balanced_verify"),
+        "archs": ("gfx950",),
+    },
 }

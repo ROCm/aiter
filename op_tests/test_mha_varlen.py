@@ -999,13 +999,15 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
         )
 
     cus = torch.cuda.get_device_properties(q.device).multi_processor_count
-    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
+    if get_gfx_runtime() in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE:
         from aiter.ops.flydsl import fmha_kernels
 
         # The profiler can report a zero grid for FlyDSL. Record the split
         # count passed to the real kernel builder and check the output below.
         with patch.object(
-            fmha_kernels, "build_varlen_fwd", wraps=fmha_kernels.build_varlen_fwd
+            fmha_kernels.build_varlen_fwd,
+            "lazy",
+            wraps=fmha_kernels.build_varlen_fwd.lazy,
         ) as build:
             out = call()
         build.assert_called_once()
@@ -1504,8 +1506,8 @@ def test_flash_attn_varlen_func_thd_hd256(gqa_ratio, causal, kv_splits):
         assert diff <= tol, f"{case}: {name} diff {diff} exceeds {tol}"
 
 
-# flash_attn_varlen_func runs a FlyDSL kernel on gfx950 for the forward-only bf16 / fp16 calls
-# that would otherwise reach CK (aiter/ops/flydsl/fmha_kernels.py, flydsl_mha_varlen_fwd).
+# On gfx942 and gfx950, FlyDSL handles BF16 and FP16 inference calls that would
+# otherwise reach CK (aiter/ops/flydsl/fmha_kernels.py, flydsl_mha_varlen_fwd).
 # (nheads, nheads_k, d): ViT towers (MHA at head dim 64 and 80) and GQA 4 at head dim 128 and 256.
 _FLYDSL_VARLEN_HEADS = ((16, 16, 64), (16, 16, 80), (8, 2, 128), (8, 2, 256))
 # (key prefix, causal, window_size, logits_soft_cap, sink, return_lse)
@@ -1530,8 +1532,8 @@ def _flydsl_varlen_cases(batch_size=4, dtype_names=("bf16", "fp16")):
         for dtype, heads, call in itertools.product(
             dtype_names, _FLYDSL_VARLEN_HEADS, _FLYDSL_VARLEN_CALLS
         )
-        # bf16 without a window, sink or cap stays on ASM v3 at head dim 128, and on
-        # mha_v4 at head dim 256 with one cu_seqlens tensor.
+        # Keep the shared matrix on FlyDSL. BF16 D128 can use ASM v3 on both
+        # GPUs, and D256 with shared cu_seqlens can use mha_v4 on gfx950.
         if dtype != "bf16"
         or heads[2] not in (128, 256)
         or call[2] != (-1, -1, 0)
@@ -1634,9 +1636,11 @@ def _flydsl_varlen_ref(
     return out, lse, pairs
 
 
+_FLYDSL_VARLEN_ENABLED = (
+    get_gfx_runtime() in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE
+)
 _FLYDSL_VARLEN_SKIP = pytest.mark.skipif(
-    get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE,
-    reason="requires FlyDSL on gfx950",
+    not _FLYDSL_VARLEN_ENABLED, reason="requires FlyDSL on gfx942 or gfx950"
 )
 
 
@@ -1660,7 +1664,7 @@ def test_flash_attn_varlen_func_flydsl(
     sink,
     return_lse,
 ):
-    """Check output and LSE from the public gfx950 forward against FP32."""
+    """Check output and LSE from the public varlen forward against FP32."""
     torch.manual_seed(19378)
     # The longest sequence, a third of it, one token, and one that ends inside a tile.
     lens_q = [
@@ -1821,6 +1825,16 @@ def test_flash_attn_varlen_func_flydsl_gate():
     served = [name for name, res in declined.items() if res is not None]
     assert not served, f"the FlyDSL gate served unsupported calls: {served}"
 
+    if get_gfx_runtime() == "gfx942":
+        # Use valid pages to check FP8 rejection independently of layout checks.
+        q = torch.empty(total, hq, 128, dtype=dtypes.fp8, device="cuda")
+        k, v = torch.empty(2, len(lens), 256, 2, 128, dtype=dtypes.fp8, device="cuda")
+        table = torch.arange(len(lens), dtype=torch.int32, device="cuda")[:, None]
+        args = (q, k, v, cu, cu, max_len, max_len)
+        assert flydsl_mha_varlen_fwd(*args, block_table=table) is None
+        with pytest.raises(NotImplementedError, match="paged FP8 KV"):
+            aiter.flash_attn_varlen_func(*args, block_table=table)
+
 
 @_FLYDSL_VARLEN_SKIP
 def test_flash_attn_varlen_func_flydsl_dispatch_order():
@@ -1850,8 +1864,9 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
     bf16, fp16 = dtypes.bf16, dtypes.fp16
     served = ["flydsl"]
     asm_v3 = ["fmha_v3_varlen_fwd"]
-    # Without Triton there is no mha_v4, and ASM v3 takes no GQA at head dim 256.
-    v4 = "mha_v4" if mha_ops._mha_v4_thd_entry() is not None else "flydsl"
+    gfx950 = get_gfx_runtime() == "gfx950"
+    # Only gfx950 has the BF16 D256 ASM, mha_v4 THD and OPUS routes.
+    thd = ["mha_v4"] if gfx950 and mha_ops._mha_v4_thd_entry() is not None else served
     strided_cu = cu.repeat_interleave(2)[::2]
     cases = {
         "bf16 hd128, ASM v3": (kernels(bf16, 128, 2), asm_v3),
@@ -1860,29 +1875,29 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
             served,
         ),
         "fp16 hd128": (kernels(fp16, 128, 2), served),
-        "bf16 hd256 MHA, own cu_seqlens_k, ASM v3": (
+        "bf16 hd256 MHA, own cu_seqlens_k": (
             kernels(bf16, 256, 8, cu_k=cu.clone()),
-            asm_v3,
+            asm_v3 if gfx950 else served,
         ),
         "fp16 hd256 MHA, own cu_seqlens_k": (
             kernels(fp16, 256, 8, cu_k=cu.clone()),
             served,
         ),
-        "bf16 hd256 GQA, one cu_seqlens, mha_v4": (
+        "bf16 hd256 GQA, one cu_seqlens": (
             kernels(bf16, 256, 2),
-            [v4],
+            thd,
         ),
-        "bf16 hd256 GQA, one strided cu_seqlens, mha_v4": (
+        "bf16 hd256 GQA, one strided cu_seqlens": (
             kernels(bf16, 256, 2, cu_q=strided_cu, cu_k=strided_cu),
-            [v4],
+            thd,
         ),
         "bf16 hd256 GQA, own cu_seqlens_k": (
             kernels(bf16, 256, 2, cu_k=cu.clone()),
             served,
         ),
-        "bf16 hd64 under AITER_ENABLE_FMHA_OPUS, OPUS": (
+        "bf16 hd64 under AITER_ENABLE_FMHA_OPUS": (
             kernels(bf16, 64, 2, opus="1"),
-            ["fmha_fwd_bf16_opus_varlen_fwd"],
+            ["fmha_fwd_bf16_opus_varlen_fwd"] if gfx950 else served,
         ),
         "bf16 hd64": (kernels(bf16, 64, 2), served),
         "bf16 hd64 OPUS rejects sliding windows": (
@@ -1897,8 +1912,8 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
     wrong = {name: seen for name, (seen, want) in cases.items() if seen != want}
     assert not wrong, f"calls on other kernels than expected: {wrong}"
 
-    # Both FP8 APIs use ASM for scalar descales and FlyDSL for per-head
-    # descales or a local window. Check the same inputs against FP32.
+    # Both FP8 APIs use ASM for scalar descales. Only gfx942 ASM accepts
+    # per-head descales. A local window requires FlyDSL on both GPUs.
     q, k, v = [
         torch.randn(total, h, 128, device="cuda").to(dtypes.fp8) for h in (8, 2, 2)
     ]
@@ -1914,7 +1929,7 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
     lengths = (cu, cu, max_len, max_len)
     for shape, left, expected in [
         ((1,), -1, asm_v3),
-        ((2, 2), -1, served),
+        ((2, 2), -1, served if gfx950 else asm_v3),
         ((1,), 64, served),
     ]:
         n = torch.Size(shape).numel()
@@ -2198,7 +2213,7 @@ if __name__ == "__main__":
     for dtype, shape in itertools.product(args.dtype, PAGED_KV_SPLIT_SHAPES):
         test_flash_attn_varlen_func_paged_kv_num_splits(dtypes.d_dtypes[dtype], *shape)
 
-    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
+    if _FLYDSL_VARLEN_ENABLED:
         test_flash_attn_varlen_func_flydsl_gate()
         test_flash_attn_varlen_func_flydsl_dispatch_order()
         flydsl_rows = [
@@ -2211,7 +2226,7 @@ if __name__ == "__main__":
         )
     else:
         aiter.logger.warning(
-            "%s: skipping varlen checks that require FlyDSL on gfx950",
+            "%s: skipping varlen checks that require FlyDSL on gfx942 or gfx950",
             get_gfx_runtime(),
         )
 
@@ -3129,7 +3144,7 @@ def test_flash_attn_varlen_func_opus_oversized_kv(d, causal, monkeypatch):
 
 def _can_test_varlen_sink_routing():
     gfx = get_gfx_runtime()
-    return (gfx == "gfx950" and mha_ops._FLYDSL_AVAILABLE) or (
+    return (gfx in ("gfx942", "gfx950") and mha_ops._FLYDSL_AVAILABLE) or (
         gfx == "gfx942" and mha_ops.ENABLE_CK
     )
 
@@ -3152,7 +3167,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     not exclude ASM on its own.
     """
     if not _can_test_varlen_sink_routing():
-        pytest.skip("requires FlyDSL on gfx950 or CK on gfx942")
+        pytest.skip("requires FlyDSL on gfx942/gfx950 or CK on gfx942")
     monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
     seqlens = [256, 192, 320]
     nheads, nheads_k, hdim = 8, 2, 128
@@ -3175,9 +3190,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
         else None
     )
 
-    fallback = (
-        "_gfx950_varlen_fwd" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"
-    )
+    fallback = "_flydsl_varlen_fwd" if mha_ops._FLYDSL_AVAILABLE else "mha_varlen_fwd"
     launch = getattr(mha_ops, fallback)
     calls = []
 
@@ -3204,7 +3217,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     if sink == "none":
         assert seen == ["fmha_v3_varlen_fwd"] and not calls
         return
-    assert seen == ["flydsl" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"]
+    assert seen == ["flydsl" if mha_ops._FLYDSL_AVAILABLE else "mha_varlen_fwd"]
     (fallback_args,) = calls
     assert fallback_args["window_size_left"] == -1
     assert fallback_args["sink_size"] == sink_size

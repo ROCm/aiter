@@ -15,10 +15,15 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    DS_WAIT_LIMIT,
+    INST_PREFETCH,
     flush_lds_store,
+    gemm_a8w8_k_pipe_valid,
+    gemm_a8w8_use_quadrant,
     get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
+    prefetch_kernel_code,
     workgroup_barrier,
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
@@ -73,9 +78,12 @@ def launch_gemm_a8w8(
     k_tail: Constexpr[bool] = False,
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
 ):
-    # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
-    # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
+    # fuse_quant_out: the output is group-32 MXFP8-quantized in the epilogue
+    # instead of written as bf16, from the accumulators rounded to bf16 when
+    # wmma_n_rep is even, else from the bf16 C tile staged in LDS. arg_c carries the e4m3 [M,B,N]
     # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
     # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
     # quantize_fp8 after this GEMM is removed. Batched mxfp8_32 only.
@@ -218,13 +226,25 @@ def launch_gemm_a8w8(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
+    # The fused quant quantizes from the accumulators when the warp tile holds
+    # an even number of 16-column WMMA tiles; an odd count keeps the LDS-staged
+    # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
+    # both test it.
+    acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
-    FLUSH_BYTES = get_flush_lds_size(num_waves) if not fuse_quant_out else 0
+    # The fused quant from the accumulators also hands its staged e4m3 and
+    # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
+    # fused quant reads C back with DS loads and keeps it at the head.
+    tdm_c_out = not fuse_quant_out or acc_quant
+    FLUSH_BYTES = get_flush_lds_size(num_waves) if tdm_c_out else 0
     ARENA_B = (
         (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
     )
-    C_OFF = ARENA_B - C_STORE_B if not fuse_quant_out else 0
+    C_OFF = ARENA_B - C_STORE_B if tdm_c_out else 0
     assert C_OFF >= FLUSH_BYTES
+    # The accumulator quant's e4m3 rows (tile_n + 16 bytes) and e8m0 bytes fit
+    # in the bf16 C slot.
+    assert not fuse_quant_out or tile_m * (tile_n + 16 + tile_n // 32) <= C_STORE_B
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -234,7 +254,15 @@ def launch_gemm_a8w8(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
             f"limit is {lds_cap} bytes"
         )
-    use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
+    use_quadrant = gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep)
+    if not gemm_a8w8_k_pipe_valid(
+        tile_m, tile_n, tile_k, m_warp, n_warp, k_pipe, is_mxscale
+    ):
+        raise ValueError(
+            f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path, "
+            f"tile_k divisible by 128, and at most tile_k/128={K_WS} K steps"
+        )
+    use_ipf = INST_PREFETCH and use_cluster
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
         f"{'batched_' if batched else ''}gemm_a8w8_{scale_tag}"
@@ -247,6 +275,9 @@ def launch_gemm_a8w8(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + (f"_pd{k_pipe}" if k_pipe else "")
+        + ("_bnt" if b_nt else "")
+        + ("_ipf" if use_ipf else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -264,6 +295,8 @@ def launch_gemm_a8w8(
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
     ):
+        if const_expr(use_ipf):
+            prefetch_kernel_code(num_waves)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
             # the whole K and boundary_check drops what lies past it.
@@ -372,7 +405,7 @@ def launch_gemm_a8w8(
         B_TILE = (tile_n // 16, tile_k * 16)
         gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
         atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(),
+            fx.rocdl.TensorLoad(cache_modifier=1 if b_nt else 0),
             gB,
             fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
             B_TILE,
@@ -747,21 +780,52 @@ def launch_gemm_a8w8(
                 _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
             return _load_state(buf, sbuf, nxt_ks)
 
-        def compute_ktile_row(buf, sbuf, prefetch_kt):
-            state = _load_state(buf, sbuf, 0)
+        L_STEP = _BS_DS + wmma_m_rep * LDS_LOAD_B128
+
+        def _load_step_all(buf, sbuf, ks):
+            act = [_rmem(16, load_a(buf, wm, ks)) for wm in range_constexpr(wmma_m_rep)]
+            wt, sb_k, sa_k = _load_state(buf, sbuf, ks)
+            return act, wt, sb_k, sa_k
+
+        def compute_ktile_row_pipelined(buf, sbuf, prefetch_kt):
+            q = []
+            for j in range_constexpr(k_pipe):
+                q.append(_load_step_all(buf, sbuf, j))
+                rocdl.sched_barrier(0)
             for ks in range_constexpr(K_WS):
-                nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
-                pk = prefetch_kt if const_expr(ks == 0) else None
-                state = _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=pk)
-            _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
-            for _ks in range_constexpr(K_WS):
-                rocdl.sched_dsrd((_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128)
-                rocdl.sched_mfma(_fr)
-                rocdl.sched_dsrd(len(_BACK) * LDS_LOAD_B128)
-                rocdl.sched_mfma(_bk)
-                if const_expr(_ks < K_WS - 1):
-                    rocdl.sched_dsrd(_BS_DS)
-            rocdl.sched_barrier(0)
+                n_after = min(ks + k_pipe, K_WS) - (ks + 1)
+                rocdl.s_wait_dscnt(min(n_after * L_STEP, DS_WAIT_LIMIT))
+                rocdl.sched_barrier(0)
+                act, wt, sb_k, sa_k = q.pop(0)
+                _mma_rows(list(range(wmma_m_rep)), act, wt, sa_k, sb_k)
+                rocdl.sched_barrier(0)
+                if const_expr(ks == 0 and prefetch_kt is not None):
+                    _issue_prefetch(prefetch_kt)
+                    rocdl.sched_barrier(0)
+                if const_expr(ks + k_pipe < K_WS):
+                    q.append(_load_step_all(buf, sbuf, ks + k_pipe))
+                    rocdl.sched_barrier(0)
+
+        def compute_ktile_row(buf, sbuf, prefetch_kt):
+            if const_expr(k_pipe):
+                compute_ktile_row_pipelined(buf, sbuf, prefetch_kt)
+            else:
+                state = _load_state(buf, sbuf, 0)
+                for ks in range_constexpr(K_WS):
+                    nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
+                    pk = prefetch_kt if const_expr(ks == 0) else None
+                    state = _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=pk)
+                _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
+                for _ks in range_constexpr(K_WS):
+                    rocdl.sched_dsrd(
+                        (_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128
+                    )
+                    rocdl.sched_mfma(_fr)
+                    rocdl.sched_dsrd(len(_BACK) * LDS_LOAD_B128)
+                    rocdl.sched_mfma(_bk)
+                    if const_expr(_ks < K_WS - 1):
+                        rocdl.sched_dsrd(_BS_DS)
+                rocdl.sched_barrier(0)
 
         HALF_M, HALF_N = wmma_m_rep // 2, wmma_n_rep // 2
         _NXT_DS = HALF_N * LDS_LOAD_B128 + (sb_loads + sa_loads if is_mxscale else 0)
@@ -793,6 +857,7 @@ def launch_gemm_a8w8(
         # MX32 needs both front and back rows to overlap packed scale loads.
         ROW_SEED_PIPE = (
             (not use_quadrant)
+            and (not k_pipe)
             and (K_WS % 2 == 0)
             and (n_acc <= 20)
             and (
@@ -1068,20 +1133,50 @@ def launch_gemm_a8w8(
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)
         c_base_ptr = base_ptr + C_OFF
-        for wm in range_constexpr(wmma_m_rep):
-            row_rel = wmb + wm * 16 + lane16
-            for wn in range_constexpr(wmma_n_rep):
-                col_rel = wnb + wn * 16 + kgrp * 8
-                h = accs[wm * wmma_n_rep + wn].to(out_cls)
-                fx.ptr_store(
-                    h.bitcast(fx.Int8),
-                    c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
-                )
+
+        def _hand_lds_to_tdm():
+            # Barrier that hands the staged epilogue bytes on. When a TDM store
+            # reads them (tdm_c_out), flush the DS stores first; DS-load
+            # readers need only the barrier.
+            if const_expr(tdm_c_out):
+                flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
+            workgroup_barrier(use_cluster=False)
+
+        def _stage_c_tile():
+            # Write the [tile_m, tile_n] C tile to LDS as out_cls.
+            for wm in range_constexpr(wmma_m_rep):
+                row_rel = wmb + wm * 16 + lane16
+                for wn in range_constexpr(wmma_n_rep):
+                    col_rel = wnb + wn * 16 + kgrp * 8
+                    h = accs[wm * wmma_n_rep + wn].to(out_cls)
+                    fx.ptr_store(
+                        h.bitcast(fx.Int8),
+                        c_base_ptr + (row_rel * C_LDS_ROW + col_rel) * c_bytes,
+                    )
+            _hand_lds_to_tdm()
+
+        if const_expr(fuse_quant_out):
+            # Shared by the two group-32 MXFP8 quant epilogues below; both
+            # emit e4m3 + the e8m0 ceil scale, bit-matching ATOM `quantize_fp8`
+            # (amax floored at 1e-10, ceil_pow2(amax/448)).
+            from aiter.ops.flydsl.kernels.quant_utils import (
+                emit_cvt_scalef32_pk8_fp8_f32,
+                emit_mxfp8_acc_pair_to_lds,
+                emit_mxfp8_group32_scale,
+                emit_mxfp8_scale_rows_store,
+            )
+
+            s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
+            v2i32_ty = T.vec(2, T.i32)
+            GN = tile_n // 32  # quant groups per row (constexpr)
+            n32_64 = fx.Int64(i32_n) // 32
+            srow = ldc64 // 32  # scale row stride = (B*N)//32
+            sbase_blk = (
+                bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
+            ) + blk_n64 // 32
+
         if const_expr(not fuse_quant_out):
-            # Fused quant reads LDS via DS loads; only this path hands it to TDM.
-            flush_lds_store(fx.Int32(_bidx(base_ptr)) + fx.Int32(wave) * 4)
-        workgroup_barrier(use_cluster=False)
-        if const_expr(not fuse_quant_out):
+            _stage_c_tile()
             c_off_rt = blk_m64 * ldc64 + blk_n64
             if const_expr(batched):
                 c_off_rt = c_off_rt + bz64 * fx.Int64(i32_n)
@@ -1107,31 +1202,85 @@ def launch_gemm_a8w8(
             )
             fx.copy(atomC, tCs[None, 0], tCg[None, 0])
             rocdl.s_wait_tensorcnt(0)
+        elif const_expr(acc_quant):
+            # Quantize from the accumulators. A lane holds 8 consecutive
+            # columns of one row per 16x16 tile (kgrp*8), so a 32-column group
+            # is two adjacent tiles across lanes l and l^16 and its amax needs
+            # only one shuffle_xor(16); the bf16 tile is not staged in LDS.
+            # The values are rounded to the output dtype first, exactly as the
+            # bf16 path stores them, so the codes match quantize_fp8 of that
+            # output. The e4m3 and scale bytes still go through LDS (one
+            # barrier) so the global writes are the tile's TDM store and one
+            # small store per scale row. The per-group step and the scale-row
+            # store are shared with the 256x256 compute kernel's epilogue.
+            lds8 = fx.recast_iter(fx.Int8, c_base_ptr)
+            gC8_base = fx.recast_iter(
+                fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
+            )
+            C8_ROW = tile_n + 16
+            S8_OFF = tile_m * C8_ROW
+            for wm in range_constexpr(wmma_m_rep):
+                row_rel = wmb + wm * 16 + lane16
+                for wp in range_constexpr(wmma_n_rep // 2):
+                    emit_mxfp8_acc_pair_to_lds(
+                        accs[wm * wmma_n_rep + 2 * wp],
+                        accs[wm * wmma_n_rep + 2 * wp + 1],
+                        out_cls,
+                        lds8,
+                        row_rel,
+                        fx.Int64(wnb + wp * 32),
+                        kgrp,
+                        c8_row=C8_ROW,
+                        s8_off=S8_OFF,
+                        gn=GN,
+                        wave=WAVE,
+                    )
+            _hand_lds_to_tdm()
+            # Each thread copies whole scale rows (rows tid, tid + block, ...);
+            # a row's GN bytes are contiguous in the row-major [M, (B*N)//32]
+            # scale, so each row is one small store.
+            emit_mxfp8_scale_rows_store(
+                lds8,
+                s8,
+                tid,
+                mn_oob,
+                blk_m64,
+                srow,
+                sbase_blk,
+                s8_off=S8_OFF,
+                gn=GN,
+                tile_m=tile_m,
+                block=block,
+            )
+            c8_off = blk_m64 * ldc64 + blk_n64
+            if const_expr(batched):
+                c8_off = c8_off + bz64 * fx.Int64(i32_n)
+            C8_TILE = (tile_m, C8_ROW)
+            gtC8 = _gv(gC8_base, c8_off, (mn_oob, tile_n), (ldc64, 1))
+            atomC8, coordC8 = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                fx.rocdl.TensorStore(),
+                gtC8,
+                fx.make_layout(C8_TILE, (C8_ROW, 1)),
+                C8_TILE,
+                num_warps=num_waves,
+            )
+            blkC8 = fx.zipped_divide(coordC8, C8_TILE)[None, (0, None)]
+            sC8 = _lv(lds8, (C8_TILE, 1), ((C8_ROW, 1), tile_m * C8_ROW))
+            tC8s, tC8g = fx.rocdl.cdna5.tdm_partition(
+                atomC8, wave, fx.make_layout(num_waves, 1), sC8, blkC8
+            )
+            fx.copy(atomC8, tC8s[None, 0], tC8g[None, 0])
+            rocdl.s_wait_tensorcnt(0)
         else:
+            _stage_c_tile()
             # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
             # is already staged in LDS as bf16 (out_cls); re-read 32 contiguous
             # columns per group in one thread -- no cross-lane reduction, since
-            # tile_n % 32 == 0 keeps each group inside this tile -- then emit
-            # e4m3 + the e8m0 ceil scale, bit-matching ATOM `quantize_fp8`
-            # (amax floored at 1e-10, ceil_pow2(amax/448)).
-            from aiter.ops.flydsl.kernels.quant_utils import (
-                emit_cvt_scalef32_pk8_fp8_f32,
-                emit_mx_e8m0_scale,
-            )
-            from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
-
-            lds_bf = fx.recast_iter(out_cls, base_ptr)
+            # tile_n % 32 == 0 keeps each group inside this tile.
+            lds_bf = fx.recast_iter(out_cls, c_base_ptr)
             c8 = fx.recast_iter(fx.Int8, arg_c)
-            s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
-            v2i32_ty = T.vec(2, T.i32)
-            GN = tile_n // 32  # quant groups per row (constexpr)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
-            n32_64 = fx.Int64(i32_n) // 32
-            srow = ldc64 // 32  # scale row stride = (B*N)//32
-            sbase_blk = (
-                bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // 32
             cbase_blk = (
                 bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
             ) + blk_n64
@@ -1149,13 +1298,7 @@ def launch_gemm_a8w8(
                     amax = abs(vals[0])
                     for e in range_constexpr(1, 32):
                         amax = fx.maxnumf(amax, abs(vals[e]))
-                    amax = fx.maxnumf(amax, fx.Float32(1e-10))
-                    e8 = emit_mx_e8m0_scale(
-                        amax,
-                        mode=MxScaleRoundModeInt.RoundUp,
-                        dtype=MxDtypeInt.FP8_E4M3,
-                    )
-                    scale_f32 = (fx.Int32(e8) << 23).bitcast(fx.Float32)
+                    e8, scale_f32 = emit_mxfp8_group32_scale(amax)
                     row64 = blk_m64 + fx.Int64(r)
                     c_off = row64 * ldc64 + cbase_blk + fx.Int64(j) * 32
                     for q in range_constexpr(4):
