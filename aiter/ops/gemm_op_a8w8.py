@@ -1911,6 +1911,7 @@ def gemm_a8w8_blockscale_fake(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled=False,
     split_k: int | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     m = XQ.shape[0]
     n = WQ.shape[0]
@@ -2249,6 +2250,30 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+# MI300X: CK instances 8 and 13 share 16x16 MFMA, BK=256 and the intrawave
+# v1 pipeline. Both are built independently of the normal tuning table by
+# ck_gemm_a8w8_blockscale.
+_BLOCKSCALE_CK16 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
+_BLOCKSCALE_CK32 = "a8w8_blockscale_1x128x128_256x32x64x256_16x16_16x16_2x1_16x16x1_16x16x1_1x32x1x8_8_2x1_intrawave_v1"
+
+
+def _batch_invariant_ck_kernel(m: int) -> str:
+    return _BLOCKSCALE_CK16 if m <= 64 else _BLOCKSCALE_CK32
+
+
+def _batch_invariant_ck_operand(tensor: Tensor, name: str) -> Tensor:
+    # CK interprets both pointers as native gfx942 FP8, regardless of dtype.
+    if tensor.dtype == torch.uint8:
+        tensor = tensor.view(torch.float8_e4m3fnuz)
+    elif tensor.dtype != torch.float8_e4m3fnuz:
+        raise TypeError(
+            f"deterministic blockscale requires {name} to be torch.float8_e4m3fnuz "
+            f"or a uint8 view of that encoding, got {tensor.dtype}"
+        )
+    # CK takes a leading stride for each matrix, so padded rows need no copy.
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
+
+
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
@@ -2258,6 +2283,7 @@ def _gemm_a8w8_blockscale_native(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled: bool = False,
     split_k: int | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """The body of :func:`gemm_a8w8_blockscale`, which routes to no provider.
 
@@ -2266,6 +2292,31 @@ def _gemm_a8w8_blockscale_native(
     calls this one, so that its dry run reaches the FlyDSL kernels of the
     tuned rows, as the bpreshuffle replay names ``out=``.
     """
+    if deterministic:
+        if (
+            isBpreshuffled
+            or dtype != dtypes.bf16
+            or x_scale.dtype != dtypes.fp32
+            or w_scale.dtype != dtypes.fp32
+            or split_k is not None
+            or get_gfx() != "gfx942"
+            or XQ.ndim != 2
+            or WQ.ndim != 2
+            or XQ.shape[1] != WQ.shape[1]
+            or tuple(x_scale.shape) != (XQ.shape[0], (XQ.shape[1] + 127) // 128)
+            or tuple(w_scale.shape)
+            != (
+                (WQ.shape[0] + 127) // 128,
+                (XQ.shape[1] + 127) // 128,
+            )
+        ):
+            raise NotImplementedError(
+                "deterministic=True requires gfx942, unshuffled weights, FP32 "
+                "128x128 block scales, BF16 output and no split_k override"
+            )
+        XQ = _batch_invariant_ck_operand(XQ, "XQ")
+        WQ = _batch_invariant_ck_operand(WQ, "WQ")
+
     is_group32 = _group32_w_scale_block(XQ, WQ, x_scale, w_scale) is not None
     # A malformed byte-scale layout must not fall through to FP32 CK dispatch.
     assert (
@@ -2310,6 +2361,27 @@ def _gemm_a8w8_blockscale_native(
         else:
             assert 0, "asm kernel only support B preshuffle and m >= 16"
 
+    if deterministic:
+        # Changing the K partition or MFMA shape with M can change a row's bits.
+        # Unlike the matrices, CK reads both scale arrays without strides.
+        if XQ.device.type != "cuda":
+            raise ValueError(f"XQ must be a CUDA/HIP tensor, got device {XQ.device}")
+        if any(t.device != XQ.device for t in (WQ, x_scale, w_scale)):
+            raise ValueError(
+                "XQ, WQ, x_scale and w_scale must be on the same device; got "
+                f"XQ={XQ.device}, WQ={WQ.device}, "
+                f"x_scale={x_scale.device}, w_scale={w_scale.device}"
+            )
+        with torch.cuda.device(XQ.device):
+            return gemm_a8w8_blockscale_ck(
+                XQ,
+                WQ,
+                x_scale.contiguous(),
+                w_scale.contiguous(),
+                torch.empty((m, n), dtype=dtype, device=XQ.device),
+                splitK=0,
+                kernelName=_batch_invariant_ck_kernel(m),
+            )
     tuned_file = (
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE
         if is_group32
@@ -2374,6 +2446,29 @@ def _gemm_a8w8_blockscale_native(
 
 
 @_route(op="gemm_a8w8_blockscale", fake=gemm_a8w8_blockscale_fake, mutates_args=[])
+def _gemm_a8w8_blockscale_routed(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = dtypes.bf16,
+    isBpreshuffled: bool = False,
+    split_k: int | None = None,
+) -> torch.Tensor:
+    """Block-scaled FP8 GEMM, the v1 provider contract.
+
+    Return a new [M, N] tensor of ``dtype`` from [M, K] activations and
+    [N, K] weights without modifying the inputs. ``isBpreshuffled`` selects
+    the shuffled weight layout. FP32 scales use 128x128 weight blocks;
+    native E8M0 group32 operands alone accept a ``split_k`` override.
+    See :func:`gemm_a8w8_blockscale` for layout details. Calls requesting
+    batch invariance bypass this contract.
+    """
+    return _gemm_a8w8_blockscale_native(
+        XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
+    )
+
+
 @torch_compile_guard(mutates_args=[], gen_fake=gemm_a8w8_blockscale_fake)
 def gemm_a8w8_blockscale(
     XQ: Tensor,
@@ -2383,6 +2478,7 @@ def gemm_a8w8_blockscale(
     dtype: torch.dtype = dtypes.bf16,
     isBpreshuffled: bool = False,
     split_k: int | None = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Blockscaled A8W8 GEMM with configuration-first backend dispatch.
 
@@ -2399,11 +2495,24 @@ def gemm_a8w8_blockscale(
     gemm_a8w8_blockscale_bpreshuffle's E8M0 route and its
     AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE table.
 
+    ``deterministic=True`` requests batch-invariant execution on gfx942 with
+    plain weights, FP32 128x128 scales, BF16 output and no split_k override.
+    Other configurations raise NotImplementedError. XQ and WQ must each use
+    torch.float8_e4m3fnuz or uint8 containing the same raw bytes. This mode
+    bypasses providers and tuning tables to keep K unsplit and the MFMA
+    instruction shape fixed, which can substantially increase latency.
+    PyTorch's global deterministic setting does not enable this mode.
+
     Returns a newly allocated ``[M, N]`` tensor of ``dtype``; there is no
     caller-owned output buffer on this contract. ``gemm_a8w8_blockscale_bpreshuffle``
     is the one that takes an ``out=``.
     """
-    return _gemm_a8w8_blockscale_native(
+    # The v1 plugin contract has no batch-invariance guarantee.
+    if deterministic:
+        return _gemm_a8w8_blockscale_native(
+            XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k, deterministic=True
+        )
+    return _gemm_a8w8_blockscale_routed(
         XQ, WQ, x_scale, w_scale, dtype, isBpreshuffled, split_k
     )
 

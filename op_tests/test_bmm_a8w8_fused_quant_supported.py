@@ -7,7 +7,10 @@ The runner folds gfx1250-strict through ``base_gfx_arch`` before the
 part misses the gfx1250 mxfp8_32 row and a caller logs the miss as an
 unsupported shape. gfx950's bmm runner fuses too, for a row-major x_scale.
 Tuned compute rows may pass only when their configuration supports the
-fused epilogue; incompatible rows must keep the fallback.
+fused epilogue; incompatible rows must keep the fallback. The table lookup
+gets the caller's shape, arch and CU count, and on gfx950 a flydsl row's
+name goes to the runner as is while an opus row or no row leaves the choice
+to the runner. CPU only: the table lookup is patched, nothing launches.
 """
 
 import inspect
@@ -21,19 +24,29 @@ _BMM_PREFIX = "flydsl_bmm_mxfp8_32_wmma_"
 _COMPUTE_512 = _COMPUTE_PREFIX + "t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4"
 _COMPUTE_1024 = _COMPUTE_PREFIX + "t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2"
 _GENERIC = _BMM_PREFIX + "t128x128x512_mw2_nw2_nb2_sk1_cm1_cn1"
+# DSv4 batched preshuffle row for (8, 48, 1024, 4096, 32x32, 256 CUs).
+_FLYDSL_950 = "flydsl_bmm_mxfp8_mfma_t64x32x512_w2x2_nb3_sk1_nt"
 _VALID_L2PF = _COMPUTE_PREFIX + "t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf"
 _BAD_TILE_L2PF = _COMPUTE_PREFIX + "t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4_l2pf"
 _PAD_N_NAME = _COMPUTE_PREFIX + "t128x128x128_mw2_nw2_nb4_sk1_cm4_cn3"
 _K2048_NAME = _COMPUTE_PREFIX + "t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
 
 
-def _select_tuned(config, *, b=8, m=512, n=1024, k=4096, block="32x32"):
+def _select_tuned(
+    config, *, b=8, m=512, n=1024, k=4096, block="32x32", gfx="gfx1250", cu_num=256
+):
     from aiter.ops import batched_gemm_op_a8w8 as ops
 
     ops._fused_quant_tuned_kernel.cache_clear()
     try:
-        with patch.object(ops, "lookup_mxscale_bmm_config", return_value=config):
-            return ops._fused_quant_tuned_kernel(b, m, n, k, block, "gfx1250", 256)
+        with patch.object(
+            ops, "lookup_mxscale_bmm_config", return_value=config
+        ) as lookup:
+            name = ops._fused_quant_tuned_kernel(b, m, n, k, block, gfx, cu_num)
+        lookup.assert_called_once_with(
+            b, m, n, k, w_scale_block=block, bpreshuffle=True, gfx=gfx, cu_num=cu_num
+        )
+        return name
     finally:
         ops._fused_quant_tuned_kernel.cache_clear()
 
@@ -172,6 +185,19 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
         self.assertIsNone(
             _select_tuned({"libtype": "opus", "kernelName": _COMPUTE_512})
         )
+
+    def test_lookup_gets_the_callers_shape_arch_and_cu_count(self):
+        for gfx, cu_num in (("gfx1250", 80), ("gfx950", 256)):
+            with self.subTest(gfx=gfx, cu_num=cu_num):
+                self.assertIsNone(_select_tuned(None, m=48, gfx=gfx, cu_num=cu_num))
+
+    def test_gfx950_flydsl_row_name_is_passed_through(self):
+        row = {"libtype": "flydsl", "kernelName": _FLYDSL_950}
+        self.assertEqual(_select_tuned(row, m=48, gfx="gfx950"), _FLYDSL_950)
+
+    def test_gfx950_opus_row_keeps_the_runner_choice(self):
+        row = {"libtype": "opus", "kernelName": "opus_bmm_a8w8_mxscale_tile"}
+        self.assertIsNone(_select_tuned(row, m=48, gfx="gfx950"))
 
 
 class TestMx32ParsingAndGuards(unittest.TestCase):
