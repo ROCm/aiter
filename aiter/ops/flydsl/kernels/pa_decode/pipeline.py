@@ -421,10 +421,12 @@ class PaDecodePipeline:
             and not self.traits.FP8_MTP4_PAGES_AHEAD
         ):
             v_page_pf0 = self.kv.read_v_pages()
-        if const_expr(self.traits.STREAM_KV):
-            # Streamed tiles stage the next tile's page ids at the tile start;
-            # every wave must have read the first tile's ids before that.
-            gpu.barrier()
+            if const_expr(self.traits.STREAM_KV or not self.traits.single_tile_plan):
+                # The first tile stages the next tile's page ids into the same
+                # sVPage slots before its first barrier (streamed tiles at the
+                # tile start); every wave must have read the first tile's ids
+                # before that.
+                gpu.barrier()
         q_ops_all = (
             None
             if const_expr(self.traits.FP8_MTP4_Q_LDS)
