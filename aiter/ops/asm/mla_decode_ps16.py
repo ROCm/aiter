@@ -63,28 +63,25 @@ def try_mla_decode_ps16(
     kv_indices,
     work_indptr,
     work_info_set,
-    max_seqlen_q,
     page_size,
     nhead_kv,
     softmax_scale,
     split_o,
     split_lse,
     output,
-    final_lse,
     kv_scale,
     g_kv_indptr,
     cp_world_size,
 ):
-    if not _enabled() or not q.is_cuda or max_seqlen_q != 1 or page_size != 1:
+    if page_size != 1 or nhead_kv != 1 or g_kv_indptr is not None:
         return False
-    if nhead_kv != 1 or final_lse is not None or g_kv_indptr is not None:
+    if not q.is_cuda or not _enabled():
         return False
     if cp_world_size != 1 or q.dim() != 3 or output.dim() != 3:
         return False
     if (
         q.dtype != torch.bfloat16
         or not q.is_contiguous()
-        or kv_buffer.dtype != torch.bfloat16
         or not kv_buffer.is_contiguous()
         or output.dtype != torch.bfloat16
         or not output.is_contiguous()
@@ -103,7 +100,16 @@ def try_mla_decode_ps16(
         return False
     if split_o.shape[-2:] != (heads, v_dim) or split_lse.shape[-2:] != (heads, 1):
         return False
-    if kv_scale is not None and kv_scale.dtype != torch.float32:
+    if kv_scale is not None and (
+        kv_scale.dtype != torch.float32
+        or kv_scale.numel() != 1
+        or kv_scale.device != q.device
+    ):
+        return False
+    if any(
+        t.device != q.device
+        for t in (kv_buffer, kv_indices, work_indptr, work_info_set, output)
+    ):
         return False
     dev = q.device.index
     arch = get_gfx_from_device(dev)

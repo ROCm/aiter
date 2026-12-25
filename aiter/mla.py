@@ -1919,23 +1919,28 @@ def _mla_decode_fwd_native(
                 attn_lse,
                 o,
             )
-        elif io_transformed or not try_mla_decode_ps16(
-            q,
-            kv_buffer,
-            kv_indices,
-            work_indptr,
-            work_info_set,
-            max_seqlen_q,
-            page_size,
-            nhead_kv,
-            sm_scale,
-            logits,
-            attn_lse,
-            o,
-            final_lse,
-            kv_scale,
-            g_kv_indptr,
-            cp_world_size,
+        elif (
+            io_transformed
+            or kv_buffer.dtype != dtypes.bf16
+            or max_seqlen_q != 1
+            or final_lse is not None
+            or num_kv_splits_indptr is not None
+            or not try_mla_decode_ps16(
+                q,
+                kv_buffer,
+                kv_indices,
+                work_indptr,
+                work_info_set,
+                page_size,
+                nhead_kv,
+                sm_scale,
+                logits,
+                attn_lse,
+                o,
+                kv_scale,
+                g_kv_indptr,
+                cp_world_size,
+            )
         ):
             require_gfx1250_asm("mla_decode_stage1_asm_fwd")
             aiter.mla_decode_stage1_asm_fwd(

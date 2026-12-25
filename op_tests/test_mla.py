@@ -1766,7 +1766,7 @@ def main():
         aiter.logger.info("mla_decode_stage1_asm_fwd width checks: passed")
         check_merges_only_written_splits(torch.bfloat16, nhead=32, tile=32)
         aiter.logger.info("bf16 gqa32 short-KV multi-split merge: passed")
-    if get_gfx_runtime() == "gfx942":
+    if get_gfx_runtime() == "gfx942" and args == parser.parse_args([]):
         ps16 = [check_ps16_prebuilt_decode(*c) for c in PS16_CASES]
         assert all(ps16), "gfx942 prebuilt MLA decode stage 1 failed"
         aiter.logger.info("gfx942 prebuilt MLA decode stage 1: passed")
