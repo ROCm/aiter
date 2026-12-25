@@ -643,7 +643,7 @@ class AbiTests(unittest.TestCase):
         self.assertIn("SP3_MD5(excl_stamp)=ae67f526c44a8e5978d2f081793edf9a", self.asm)
         self.assertEqual(
             hashlib.sha256(ASM.read_bytes()).hexdigest(),
-            "03b46abcd40877089233f0dff2c3e9acc5c7c9cbdf8deeda7fa3d42b42051f94",
+            "9345823143fac53ca92051eedae2e5172bd540072db78943627d01622ebf05ec",
         )
 
     def test_bounded_inverse_abi_and_assets(self):
@@ -653,11 +653,11 @@ class AbiTests(unittest.TestCase):
         self.assertIn(symbol.encode() + b"\0", co)
         self.assertEqual(
             hashlib.sha256(co).hexdigest(),
-            "191d1df7371947bbda12598f7fc6d4f17762c0d5c6b09b51e9decf83c0767c9a",
+            "725e75e4371253948eefb65bbd9becde00bdae354b8c0b7ff03c28be0df9a6c8",
         )
         self.assertEqual(
             hashlib.sha256(asm.read_bytes()).hexdigest(),
-            "975c288dcbdafa264d5bcf15b1f09e342ba4ddd63c6aece7838ec68bdc28d933",
+            "2175f972792d4e96594a276bc59590b6eb6f40c3ae631c9c13c8b467c2763aaf",
         )
         self.assertIn(f'"mla_v41/{symbol}.co"', self.cpp)
         self.assertIn("sizeof(MlaV41H16FusedInvRopeArgs) == 160", self.cpp)
@@ -693,7 +693,7 @@ class AbiTests(unittest.TestCase):
         self.assertEqual(code_object.stat().st_size, 50680)
         self.assertEqual(
             hashlib.sha256(code_object.read_bytes()).hexdigest(),
-            "eea4c102dc9fedf3ea5db98f6f3d73508a58622a711cd21e7b0668a0662938cd",
+            "36a2930216a29db0eeebdc6d6aa665d8b0fc9bb1cc91d66fed5afec55602694c",
         )
 
     def test_code_object_contains_the_complete_v3_payload(self):
@@ -720,8 +720,40 @@ class AbiTests(unittest.TestCase):
         self.assertEqual(data[text[4] : text[4] + text[5]], payload)
         self.assertEqual(
             hashlib.sha256(payload).hexdigest(),
-            "2cc43b22bcea9b42695c08cfa8a3312aedd74fa28899252ddf73fd0ec8f1a639",
+            "43d3b1b96a883f9d7b4bd9f769ca064e75b20638ebaa0756ccac2bf06f1ae969",
         )
+
+    def test_csr_and_index_smem_loads_carry_scope_dev(self):
+        for stem in (
+            SYMBOL,
+            "mla_v41_qh16_ps_grid256x_fused_inv_rope_bounded_v2",
+        ):
+            co = ASM.with_name(f"{stem}.co").read_bytes()
+            for off, expected in (
+                (0x40F0, 0xF4403890),
+                (0x4100, 0xF4402591),
+                (0x97D0, 0xF4403890),
+                (0x97E0, 0xF4402591),
+            ):
+                w0, w1 = struct.unpack_from("<II", co, off)
+                self.assertEqual((w0, w1), (expected, 0xF8000000))
+            sbuf_count = 0
+            for off in range(0x4000, 0xBC90, 4):
+                if off + 8 <= len(co):
+                    w0, w1 = struct.unpack_from("<II", co, off)
+                    if (
+                        (w0 & 0xFF3C0000) == 0xF4000000
+                        and ((w0 >> 16) & 0x3F) == 0x02
+                        and (w1 & 0xFFFF0000) == 0x50000000
+                    ):
+                        self.assertEqual(w0 & 0x00C00000, 0x00400000)
+                        sbuf_count += 1
+            self.assertEqual(sbuf_count, 30)
+        fused_co = ASM.with_name(
+            "mla_v41_qh16_ps_grid256x_fused_inv_rope_bounded_v2.co"
+        ).read_bytes()
+        w0_pos, _ = struct.unpack_from("<II", fused_co, 0xBCA0)
+        self.assertEqual(w0_pos, 0xF4402810)
 
 
 if __name__ == "__main__":
