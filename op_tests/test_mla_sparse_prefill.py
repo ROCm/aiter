@@ -1190,6 +1190,75 @@ def test_opus_csr_one_key_scale_one():
     assert err <= _ERR_TOL
 
 
+# With an fp8 `out`, the asm kernel must write the same bytes as
+# inverse_rope_group_quant gives for its bf16 output. "decode" uses only the prefix
+# source and an empty extend CSR, as DeepSeek-V4 decode does.
+@pytest.mark.parametrize(
+    "n,total_pages,total_tokens,topk,decode",
+    [
+        (1, 256, 64, 160, False),
+        (257, 2048, 256, 1024, False),
+        (512, 4096, 256, 512, True),
+    ],
+    ids=["one-token", "odd-tokens", "decode"],
+)
+def test_mla_sparse_prefill_fp8_asm_fused_rope_quant(
+    n, total_pages, total_tokens, topk, decode
+):
+    if _get_gpu_arch() != "gfx1250":
+        pytest.skip("the asm kernels are gfx1250-only")
+    from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
+    from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_fp8_asm
+
+    h, max_pos = _ASM_HEADS, 1 << 16
+    seed = hash((n, total_pages, total_tokens, topk, decode)) & 0xFFFF
+    inputs = _make_inputs_fp8(n, h, total_pages, total_tokens, topk=topk, seed=seed)
+    inputs = inputs["kernel"]
+    if decode:
+        inputs["kv_indices_extend"] = inputs["kv_indices_extend"][:0]
+        inputs["kv_indptr_extend"] = torch.zeros_like(inputs["kv_indptr_extend"])
+    softmax_scale = 1.0 / math.sqrt(_FP8_D_NOPE_PADDED)
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    positions = torch.randint(
+        0, max_pos, (n,), generator=gen, dtype=torch.int64, device="cuda"
+    )
+    inv_freq = 10000.0 ** (
+        -torch.arange(0, _FP8_D_ROPE, 2, dtype=torch.float32, device="cuda")
+        / _FP8_D_ROPE
+    )
+    angles = torch.arange(max_pos, dtype=torch.float32, device="cuda")[:, None]
+    angles = angles * inv_freq
+    cos, sin = angles.cos().to(torch.bfloat16), angles.sin().to(torch.bfloat16)
+
+    out = mla_sparse_prefill_fp8_asm(**inputs, softmax_scale=softmax_scale)
+    # 16 groups as in DeepSeek-V4-Pro's wo_a. The row layout gives the same bytes
+    # for any group count.
+    ref_fp8, ref_scale = inverse_rope_group_quant(
+        out,
+        positions,
+        cos,
+        sin,
+        num_groups=16,
+        quant_group_size=128,
+        scale_layout="row",
+    )
+    out_fp8 = torch.empty((n, h, 512), dtype=dtypes.fp8, device="cuda")
+    out_scale = torch.empty((n, h * 4), dtype=torch.uint8, device="cuda")
+    mla_sparse_prefill_fp8_asm(
+        **inputs,
+        softmax_scale=softmax_scale,
+        out=out_fp8,
+        out_scale=out_scale,
+        positions=positions,
+        cos_cache=cos,
+        sin_cache=sin,
+    )
+    assert torch.equal(
+        out_fp8.view(torch.uint8), ref_fp8.view(torch.uint8).view(n, h, 512)
+    )
+    assert torch.equal(out_scale, ref_scale.view(torch.uint8).view(n, h * 4))
+
+
 # ---------------------------------------------------------------------------
 # CLI (mirrors test_batch_prefill.py style).
 # ---------------------------------------------------------------------------
