@@ -21,7 +21,10 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     remap_xcd,
 )
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+)
 
 FWD_PREFILL_AUTOTUNE_KEYS = [
     "IS_CAUSAL",
@@ -1394,6 +1397,35 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
+def _use_dense_fp8_tile(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Use the measured gfx1201 E4M3 tile only for dense, contiguous MHA."""
+    if (
+        q.dtype != torch.float8_e4m3fn
+        or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+        or q.shape[2:] != k.shape[2:]
+        or k.shape != v.shape
+    ):
+        return False
+
+    batch, length, heads, dim = q.shape
+    kv_length = k.shape[1]
+    if batch > 4 or not 5 <= heads <= 32:
+        return False
+    # Avoid small grids where the narrower Q tile can regress.
+    rows = batch * heads * length
+    if dim in (40, 64):
+        return length == kv_length and 1024 <= length <= 16384 and rows >= 8192
+    # Larger heads lose throughput when the last KV tile is partial.
+    return (
+        dim in (72, 88, 96, 128)
+        and heads >= 16
+        and rows >= 65536
+        and 2048 <= length <= 16384
+        and 2048 <= kv_length <= 16384
+        and kv_length % 64 == 0
+    )
+
+
 def attention_forward_prefill_triton_impl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1806,7 +1838,35 @@ def attention_forward_prefill_triton_impl(
     def grid(META):
         return (nheads_q, triton.cdiv(max_seqlens_q, META["BLOCK_M"]), batch)
 
-    attn_fwd[grid](
+    tile = None
+    if (
+        IS_FP8
+        and arch.name == "gfx1201"
+        and AUTOTUNE == "off"
+        and FWD_CONF_OVERRIDE is None
+        and layout == "bshd"
+        and not causal
+        and not use_sliding_window
+        and seqused_q is None
+        and seqused_k is None
+        and rotary_cos is None
+        and rotary_sin is None
+        and bias is None
+        and alibi_slopes is None
+        and dropout_p == 0.0
+        and not return_scores
+        and _use_dense_fp8_tile(q, k, v)
+    ):
+        default = fwd_prefill_autotune_configs[0]
+        config = get_tuned_kernel_config(
+            "attention", "MHA_V3", "dense_fp8", fallback=default, warn_on_miss=False
+        )
+        if config is not default:
+            tile = config
+
+    # Pin only this launch. Leave the shared autotuner untouched.
+    kernel = attn_fwd if tile is None else attn_fwd.fn
+    kernel[grid](
         q,
         k,
         v,
@@ -1890,4 +1950,5 @@ def attention_forward_prefill_triton_impl(
         NUM_XCD=num_xcd,
         HEAD_STRIDE_ALIGNED_8=head_stride_aligned_8,
         enable_fp_fusion=True,
+        **({} if tile is None else tile.all_kwargs()),
     )

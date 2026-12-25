@@ -183,6 +183,10 @@ In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
 
 ## Configs: Python code
 
+For Dao-AI FP8 dense prefill, verify that explicit forward configs and
+autotuning take precedence. Missing entries and unsupported inputs must
+keep the existing launch.
+
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.
 This applies to Triton and Gluon. Flag:
 
