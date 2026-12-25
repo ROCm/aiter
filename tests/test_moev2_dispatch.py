@@ -55,6 +55,7 @@ from aiter.moev2.problem import (
     scale_spec,
 )
 from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
+from aiter.ops.asm import moe_sort_quant
 from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
 from aiter.presorted_moe import register_presorted_moe
 
@@ -3631,6 +3632,8 @@ def _decode_call(tokens=8, **changes):
         "w1": torch.empty(512, 1024, 2048, dtype=dtypes.fp4x2, device="meta"),
         "w2": torch.empty(512, 4096, 256, dtype=dtypes.fp4x2, device="meta"),
         "expert_mask": None,
+        "num_local_tokens": None,
+        "moe_sorting_dispatch_policy": 0,
         "quant_type": QuantType.per_1x32,
     }
     return {**call, **changes}
@@ -3837,6 +3840,56 @@ def test_the_fp8_call_plan_fuses_the_decode_sort_where_legacy_does(monkeypatch):
     args += (QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0)
     e256 = MoeProblem.from_legacy_key(*args, arch="gfx950", cu_num=256)
     assert not fused(call_plan(e256, resolve(e256), decode_inputs_fp8=True))
+
+
+@pytest.mark.parametrize("shape", list(moe_sort_quant.rows()))
+def test_the_gfx942_rows_share_the_fp8_decode_gate(monkeypatch, shape):
+    """The prebuilt gfx942 rows pass the same route, call facts and plan gate, also on a
+    split-K plan, the MI300X default for the smallest batches; gfx950 refuses both."""
+    from aiter.moev2.migration import a8w8_blockscale, local
+    from aiter.moev2.segments import sort
+
+    (experts, topk, dim), row = shape, moe_sort_quant.rows()[shape]
+    m = row["m_hi"]
+
+    def facts(tokens=m, **changes):
+        call = _fp8_decode_call(
+            tokens,
+            dim,
+            topk_ids=torch.empty(tokens, topk, dtype=dtypes.i32, device="meta"),
+            topk_weight=torch.empty(tokens, topk, dtype=dtypes.fp32, device="meta"),
+            w1=torch.empty(experts, 512, dim, dtype=dtypes.fp8, device="meta"),
+            w2=torch.empty(experts, dim, 256, dtype=dtypes.fp8, device="meta"),
+            **changes,
+        )
+        return local.call_facts(call).decode_inputs_fp8
+
+    def fused(arch, ksplit):
+        args = (m, dim, 256, experts, topk, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        args += (QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0)
+        p = MoeProblem.from_legacy_key(*args, arch=arch, cu_num=304)
+        _patch_lookup(monkeypatch, lambda p: {**_FP8_DECODE_ROW, "ksplit": ksplit})
+        res = resolver.resolve(p, a8w8_blockscale.SEGMENTS)
+        p = dataclasses.replace(p, call=CallFacts(decode_inputs_fp8=True))
+        return resolver.for_call(p, res).segments[0].segment.name == "sort.quant_a1_fp8"
+
+    monkeypatch.setattr(moe_sort_quant, "get_cu_num", lambda: 304)
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx942")
+    call_cache.clear()
+    assert facts() and facts(moe_sorting_dispatch_policy=2)
+    assert not facts(m + 1) and not facts(moe_sorting_dispatch_policy=1)
+    assert not facts(num_local_tokens=torch.empty(1, dtype=dtypes.i32, device="meta"))
+    for name in ("_USE_CK_MOE_SORTING", "_USE_FLYDSL_MOE_SORTING"):
+        with monkeypatch.context() as flag:
+            flag.setattr(sort, name, True)
+            assert not facts(), name
+    for ksplit in (0, 2, 14):
+        assert fused("gfx942", ksplit) and not fused("gfx950", ksplit)
+    monkeypatch.setattr(moe_sort_quant, "get_cu_num", lambda: 80)
+    assert not facts()
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
+    assert not facts()
+    call_cache.clear()
 
 
 def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
