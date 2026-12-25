@@ -259,8 +259,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         a_peers: fx.Int64,
         a_loc: fx.Int64,
     ):
-        tid = fx.Int32(fx.thread_idx.x)
-        b = fx.Int32(fx.block_idx.x)
+        tid = fx.thread_idx.x
+        b = fx.block_idx.x
         lane = tid & fx.Int32(63)
         wave = tid >> fx.Int32(6)
         l16 = lane & fx.Int32(15)
@@ -356,15 +356,15 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             ids = []
             tws_f = []
             for k2 in range_constexpr(TOPK // 2):
-                iv_f = Vec(gld(a_ids + fx.Int64(t * TOPK + 2 * k2) * 4, fx.Int32, 2))
-                tv_f = Vec(gld(a_tw + fx.Int64(t * TOPK + 2 * k2) * 4, fx.Int32, 2))
+                iv_f = gld(a_ids + fx.Int64(t * TOPK + 2 * k2) * 4, fx.Int32, 2)
+                tv_f = gld(a_tw + fx.Int64(t * TOPK + 2 * k2) * 4, fx.Int32, 2)
                 ids += [iv_f[0], iv_f[1]]
                 tws_f += [tv_f[0], tv_f[1]]
             hon = tid < fx.Int32(HT)
             tx = hon.select(tid, fx.Int32(0))
             xa = a_x + (fx.Int64(t) * H + fx.Int64(tx) * 16) * 2
-            r0 = Vec(gld(xa, fx.Int32, 4))
-            r1 = Vec(gld(xa + 16, fx.Int32, 4))
+            r0 = gld(xa, fx.Int32, 4)
+            r1 = gld(xa + 16, fx.Int32, 4)
             # earlier tokens of this rank, 64 per chunk (lane + 64 c): their ids give this token's per-expert position
             tv_c = []
             id_c = []
@@ -374,7 +374,7 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
                 ta = a_ids + fx.Int64(tv.select(tok_c, fx.Int32(0)) * TOPK) * 4
                 idl = []
                 for k2 in range_constexpr(TOPK // 2):
-                    q = Vec(gld(ta + 8 * k2, fx.Int32, 2))
+                    q = gld(ta + 8 * k2, fx.Int32, 2)
                     idl += [q[0], q[1]]
                 tv_c.append(tv)
                 id_c.append(idl)
@@ -1198,9 +1198,7 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
                 qs_4 = []
                 for k_4 in range_constexpr(TOPK):
                     okk_4 = okt_4[k_4]
-                    qv_4.append(
-                        Vec(gld(cb_4 + k_4 * CS + fx.Int64(tid) * 16, fx.Int32, 4))
-                    )
+                    qv_4.append(gld(cb_4 + k_4 * CS + fx.Int64(tid) * 16, fx.Int32, 4))
                     qs_4.append(
                         okk_4.select(
                             gld(cb_4 + k_4 * CS + H + fx.Int64(tid) * 4, fx.Float32),

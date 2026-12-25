@@ -183,24 +183,20 @@ def bld(rs, voff, n=4, aux=0, soff=0):
 # memory, not a stale L2 line. On a cached heap a system-scope release / acquire (L2 writeback / invalidate) would be
 # needed around every flag.
 def ld_sys(addr):
-    return fx.Int32(
-        fx.generic_load(
-            gp(addr),
-            volatile=True,
-            memory_order=fx.AtomicOrdering.Monotonic,
-            syncscope=SYS,
-        )
+    return fx.generic_load(
+        gp(addr),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=SYS,
     )
 
 
 def ld_agt(addr):
-    return fx.Int32(
-        fx.generic_load(
-            gp(addr),
-            volatile=True,
-            memory_order=fx.AtomicOrdering.Monotonic,
-            syncscope=AGT,
-        )
+    return fx.generic_load(
+        gp(addr),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=AGT,
     )
 
 
@@ -245,13 +241,11 @@ def acq_xcd():
 
 
 def ld64_sys(addr):
-    return fx.Int64(
-        fx.generic_load(
-            gp(addr, fx.Int64, 8),
-            volatile=True,
-            memory_order=fx.AtomicOrdering.Monotonic,
-            syncscope=SYS,
-        )
+    return fx.generic_load(
+        gp(addr, fx.Int64, 8),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=SYS,
     )
 
 
@@ -270,7 +264,7 @@ def tag64(hi, tgt):
 
 
 def add_agt(addr, v):
-    return fx.Int32(fx.atomic_add(gp(addr), fx.Int32(v), syncscope=AGT))
+    return fx.atomic_add(gp(addr), fx.Int32(v), syncscope=AGT)
 
 
 @flyc.jit
@@ -488,8 +482,8 @@ def build(H, INTER):
         a_loc: fx.Int64,
         a_ts: fx.Int64,
     ):
-        tid = fx.Int32(fx.thread_idx.x)
-        b = fx.Int32(fx.block_idx.x)
+        tid = fx.thread_idx.x
+        b = fx.block_idx.x
         lane = tid & fx.Int32(63)
         wave = tid >> fx.Int32(6)
         l16 = lane & fx.Int32(15)
@@ -582,27 +576,27 @@ def build(H, INTER):
 
         # ---------------------------------------------------------------- front
         if b < M:
-            iv0_f = Vec(gld(a_ids + fx.Int64(b * 8) * 4, fx.Int32, 4))
-            iv1_f = Vec(gld(a_ids + fx.Int64(b * 8 + 4) * 4, fx.Int32, 4))
-            tw0_f = Vec(gld(a_tw + fx.Int64(b * 8) * 4, fx.Int32, 4))
-            tw1_f = Vec(gld(a_tw + fx.Int64(b * 8 + 4) * 4, fx.Int32, 4))
+            iv0_f = gld(a_ids + fx.Int64(b * 8) * 4, fx.Int32, 4)
+            iv1_f = gld(a_ids + fx.Int64(b * 8 + 4) * 4, fx.Int32, 4)
+            tw0_f = gld(a_tw + fx.Int64(b * 8) * 4, fx.Int32, 4)
+            tw1_f = gld(a_tw + fx.Int64(b * 8 + 4) * 4, fx.Int32, 4)
             ids = [iv0_f[i] for i in range(4)] + [iv1_f[i] for i in range(4)]
             tws_f = [tw0_f[i] for i in range(4)] + [tw1_f[i] for i in range(4)]
             hon = tid < fx.Int32(HT)
             tx = hon.select(tid, fx.Int32(0))
             xa = a_x + (fx.Int64(b) * H + fx.Int64(tx) * 16) * 2
-            r0 = Vec(gld(xa, fx.Int32, 4))
-            r1 = Vec(gld(xa + 16, fx.Int32, 4))
+            r0 = gld(xa, fx.Int32, 4)
+            r1 = gld(xa + 16, fx.Int32, 4)
             tva_p = lane < b
             tvb_p = (lane + fx.Int32(64)) < b
             taa_p = a_ids + fx.Int64(tva_p.select(lane, fx.Int32(0)) * 8) * 4
             tab_p = (
                 a_ids + fx.Int64(tvb_p.select(lane + fx.Int32(64), fx.Int32(0)) * 8) * 4
             )
-            qa0 = Vec(gld(taa_p, fx.Int32, 4))
-            qa1 = Vec(gld(taa_p + 16, fx.Int32, 4))
-            qb0 = Vec(gld(tab_p, fx.Int32, 4))
-            qb1 = Vec(gld(tab_p + 16, fx.Int32, 4))
+            qa0 = gld(taa_p, fx.Int32, 4)
+            qa1 = gld(taa_p + 16, fx.Int32, 4)
+            qb0 = gld(tab_p, fx.Int32, 4)
+            qb1 = gld(tab_p + 16, fx.Int32, 4)
             oks = slot_ok(ids, 8, 128)
             mask = fx.Int32(0)
             for k in range_constexpr(8):
@@ -1255,7 +1249,7 @@ def build(H, INTER):
                 ab_2 = a_acts + fx.Int64(e * 1024 + rw_2) * 64
                 sv_2 = []
                 for u_2 in range_constexpr(4):
-                    vv_2 = Vec(gld(ab_2 + 16 * u_2, fx.Float32, 4))
+                    vv_2 = gld(ab_2 + 16 * u_2, fx.Float32, 4)
                     sv_2 += [vv_2[i] for i in range(4)]
                 sa_2 = L + L_SXS + tid * (SAS_LD * 4)
                 sst(sa_2, f32(1.0), fx.Float32)
@@ -2340,7 +2334,7 @@ def build(H, INTER):
                 for k_4 in range_constexpr(8):
                     okk_4 = okt_4[k_4]
                     qv_4.append(
-                        Vec(gld(cb_4 + k_4 * H * 2 + fx.Int64(tid) * 16, fx.Int32, 4))
+                        gld(cb_4 + k_4 * H * 2 + fx.Int64(tid) * 16, fx.Int32, 4)
                     )
                     qs_4.append(
                         okk_4.select(
@@ -2410,8 +2404,8 @@ def build(H, INTER):
 @flyc.kernel(name="mega_moe_xcc_probe", known_block_size=[64, 1, 1])
 def xcc_probe(a_out: fx.Int64):
     """out[b] = XCC (die) index of workgroup b; the host checks the round-robin placement the kernel assumes."""
-    if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
-        gst(a_out + fx.Int64(fx.Int32(fx.block_idx.x)) * 4, hw_xcc_id())
+    if fx.thread_idx.x == fx.Int32(0):
+        gst(a_out + fx.Int64(fx.block_idx.x) * 4, hw_xcc_id())
 
 
 @flyc.jit

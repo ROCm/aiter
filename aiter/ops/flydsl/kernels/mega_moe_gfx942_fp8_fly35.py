@@ -215,8 +215,8 @@ def build(H, INTER, E, TK):
         a_peers: fx.Int64,
         a_loc: fx.Int64,
     ):
-        tid = fx.Int32(fx.thread_idx.x)
-        b = fx.Int32(fx.block_idx.x)
+        tid = fx.thread_idx.x
+        b = fx.block_idx.x
         lane = tid & fx.Int32(63)
         wave = tid >> fx.Int32(6)
         l16 = lane & fx.Int32(15)
@@ -310,8 +310,8 @@ def build(H, INTER, E, TK):
             hon = tid < fx.Int32(HT)
             tx = hon.select(tid, fx.Int32(0))
             xa = a_x + (fx.Int64(b) * H + fx.Int64(tx) * 16) * 2
-            r0 = Vec(gld(xa, fx.Int32, 4))
-            r1 = Vec(gld(xa + 16, fx.Int32, 4))
+            r0 = gld(xa, fx.Int32, 4)
+            r1 = gld(xa + 16, fx.Int32, 4)
             tva_p = lane < b
             tvb_p = (lane + fx.Int32(64)) < b
             taa_p = a_ids + fx.Int64(tva_p.select(lane, fx.Int32(0)) * TK) * 4
@@ -1450,7 +1450,7 @@ def build(H, INTER, E, TK):
                 for k_4 in range_constexpr(TK):
                     okk_4 = okt_4[k_4]
                     qv_4.append(
-                        Vec(gld(cb_4 + k_4 * H * 2 + fx.Int64(tid) * 16, fx.Int32, 4))
+                        gld(cb_4 + k_4 * H * 2 + fx.Int64(tid) * 16, fx.Int32, 4)
                     )
                     qs_4.append(
                         okk_4.select(
