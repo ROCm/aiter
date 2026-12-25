@@ -3506,6 +3506,9 @@ def large_m_kernel_specs(
     if k2.m_group:
         assert k2.xcd_chunk
         g2_spec += (("g2_m_group", int(k2.m_group)),)
+    if k2.m_group_base:
+        assert k2.m_group and k2.unit128_gate
+        g2_spec += (("g2_m_group_base", int(k2.m_group_base)),)
     if k2.early_k:
         assert k2.m_group
         g2_spec += (("g2_early", (int(k2.early_k), int(k2.early_p))),)
@@ -3940,6 +3943,8 @@ def compile_mega_moe_large_m(
     # g2_m_group > 0: the XCD claims walk groups of that many m-blocks, all n-blocks of a group before the next
     # group (n-major inside the group), so m-blocks close, and their tokens complete, throughout GEMM2.
     G2_M_GROUP = int(_g2.get("g2_m_group", 0))
+    # g2_m_group_base (gated g2_u128): the group of a rank that walks m-blocks.
+    G2_M_GROUP_BASE = int(_g2.get("g2_m_group_base", 0)) or G2_M_GROUP
     # g2_early = (K, P): one CTA in K leaves GEMM1 for GEMM2 after a tile claimed past P/16 of the GEMM1 work, so
     # the GEMM2 scatter starts on the XGMI links the finished dispatch left idle while GEMM1 still runs.
     G2_EARLY_K, G2_EARLY_P = _g2.get("g2_early", (0, 0))
@@ -3962,7 +3967,7 @@ def compile_mega_moe_large_m(
             "g1_fold_tail", "plan_par", "g1_epi_vec", "g1_dedup", "g1_team", "g1_pair_k", "g1_a_look", "g1_fa_align", "g1_rows_batch", "g1_srcmap_uni", "g1_claim_batch",
             "g1_w_early", "g1_fresh", "g1_under", "g1_as_wide", "g1_trim", "g1_xcd_n", "disp_merge_rel",
             "disp_no_ready", "g1_one_acq", "disp_no_rel", "g1_a_async", "g1_as_pack", "g1_epi_lean", "g2_a_uni", "g2_skip_pad", "disp_batch",
-            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
+            "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_m_group_base", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
             "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "decode")
@@ -4292,10 +4297,12 @@ def compile_mega_moe_large_m(
         same = (e_rsrc[t] == e_rsrc[prev_t]) & (t > fx.Int32(0))
         return pad & (((m & fx.Int32(1)) == fx.Int32(1)) | same)
 
-    def _g2_group_decode(unit, total_m, tile_order=None, mix=None):
+    def _g2_group_decode(unit, total_m, tile_order=None, mix=None, group=G2_M_GROUP):
         # mix (gated g2_u128, with tile_order): whether this rank's claims walk m-tiles.
         if const_expr(tile_order is not None and mix is not None):
-            pm, pn = _g2_group_decode(unit, total_m)
+            if const_expr(G2_M_GROUP_BASE != G2_M_GROUP):
+                group = mix.select(fx.Int32(G2_M_GROUP), fx.Int32(G2_M_GROUP_BASE))
+            pm, pn = _g2_group_decode(unit, total_m, group=group)
             pt = load_at(AddrBuffer(tile_order), mix.select(pm, pm >> fx.Int32(1)), fx.Int32, 1)
             return mix.select(pt, pt * fx.Int32(2) + (pm & fx.Int32(1))), pn
         if const_expr(tile_order is not None and G2_U128):
@@ -4310,12 +4317,13 @@ def compile_mega_moe_large_m(
             xm = unit // fx.Int32(model_dim // G2_BN)
             return xm, unit - xm * fx.Int32(model_dim // G2_BN)
         # m-group G2 unit -> (m_block, n_block); the last group may hold fewer m-blocks.
-        g_units = fx.Int32(G2_M_GROUP * (model_dim // G2_BN))
+        group = fx.Int32(group)
+        g_units = group * fx.Int32(model_dim // G2_BN)
         g = unit // g_units
         r = unit - g * g_units
-        m0 = g * fx.Int32(G2_M_GROUP)
+        m0 = g * group
         rem = total_m - m0
-        gm = (rem < fx.Int32(G2_M_GROUP)).select(rem, fx.Int32(G2_M_GROUP))
+        gm = (rem < group).select(rem, group)
         dn = r // gm
         return m0 + (r - dn * gm), dn
 

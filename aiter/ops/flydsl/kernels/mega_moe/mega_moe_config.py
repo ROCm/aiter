@@ -759,6 +759,9 @@ class Gemm2Knobs:
     # Large-input fused kernel (with xcd_chunk): GEMM2 claims walk groups of this many m-blocks, all n-blocks of a
     # group before the next, instead of one n-block over every m-block.
     m_group: int = 0
+    # With unit128_gate: m_group of a rank whose plan kept the base schedule (0: m_group). Such a rank has no hot expert
+    # whose W2 a long group would reread from L2; short groups close m-blocks, and start their combines, earlier.
+    m_group_base: int = 0
     # Large-input fused kernel (with m_group): one CTA in early_k leaves GEMM1 for GEMM2 once its claims pass
     # early_p/16 of the GEMM1 work. Small-input kernel: the same, per XCD slice of the GEMM1 work.
     early_k: int = 0
@@ -2153,10 +2156,13 @@ def _tune_v41_flash_ep8_a4w4_large(
             unit128_a_look=1,
             unit128_gate=True,
             # FP4 GEMM1 units are short: at the decode capacity the early workgroups leave GEMM1 after 4/16 of it,
-            # also on a launch the gate leaves on the base schedule (measured on recorded DEP8 decode routing, R=8,
+            # not 5/16 (measured, with early_p_base 4 too, before the decode schedule on recorded DEP8 decode routing, R=8,
             # shared_in: 372.4 -> 365.8 us a layer at 1008 rows a rank, -1.8%; -1.9% at 720, -0.9% at 780 uniform).
             early_p=4 if free else 5,
-            early_p_base=4 if free else config.gemm2_knobs.early_p_base,
+            # The base schedule (balanced routing) with decode: 5/16, and GEMM2 groups of 2 m-blocks, so tokens complete
+            # earlier. Measured at 256..384 rows a rank on uniform routing: 4-7 us a layer; recorded routing unchanged.
+            early_p_base=5 if free else config.gemm2_knobs.early_p_base,
+            m_group_base=2 if free else 0,
             unit_fresh=True,
         ),
     )
@@ -2172,7 +2178,7 @@ def _tune_v41_flash_ep8_a8w4_large(
     """
     if bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
-    # The A4W4 decode capacity's early_p_base is not measured with A8W4: keep the A8W4 base schedule's.
+    # The A4W4 decode capacity's early_p_base and m_group_base are not measured with A8W4: keep the A8W4 base schedule's.
     early_p_base = config.gemm2_knobs.early_p_base
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     senders = _ep8_decode_senders(mtpr, 48)
@@ -2205,7 +2211,9 @@ def _tune_v41_flash_ep8_a8w4_large(
             ),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
-        gemm2_knobs=replace(config.gemm2_knobs, early_p=5, early_p_base=early_p_base),
+        gemm2_knobs=replace(
+            config.gemm2_knobs, early_p=5, early_p_base=early_p_base, m_group_base=0
+        ),
     )
 
 

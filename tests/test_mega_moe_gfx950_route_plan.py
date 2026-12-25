@@ -652,6 +652,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         a4w4.gemm2_knobs,
                         early_p=5,
                         early_p_base=reference.gemm2_knobs.early_p_base,
+                        m_group_base=0,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -680,6 +681,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         comb_split=2,
                         early_p=5,
                         early_p_base=reference.gemm2_knobs.early_p_base,
+                        m_group_base=0,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -710,10 +712,10 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
                 # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
                 assert config.gemm1_knobs.presend_order == (40, 2, 8)
-                # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it on either schedule.
-                assert (
-                    config.gemm2_knobs.early_p == config.gemm2_knobs.early_p_base == 4
-                )
+                # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it, 5/16 on the base schedule, whose
+                # GEMM2 claims walk groups of 2 m-blocks.
+                k2 = config.gemm2_knobs
+                assert (k2.early_p, k2.early_p_base, k2.m_group_base) == (4, 5, 2)
                 assert config.gemm2_knobs.comb_tok_wait
                 assert not reference.gemm2_knobs.comb_tok_wait
                 assert config.gemm1_knobs.free_launch
@@ -749,6 +751,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit_fresh=False,
                         early_p=reference.gemm2_knobs.early_p,
                         early_p_base=reference.gemm2_knobs.early_p_base,
+                        m_group_base=0,
                     ),
                 )
             if layout == "v41_flash_ep2" and bucket == LARGE_M_MTPRS[-1]:
@@ -1251,6 +1254,7 @@ _LATE_KNOBS = (
     "m31_rows",
     "m31_prepacked",
     "plan_tokens",
+    "m_group_base",
 )
 
 
@@ -2298,7 +2302,7 @@ _DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "2954446fc96c0733332020bca2985bec111f014732c750aaa39fa1407cdb6a5c",
-    "v41_flash_ep8": "532e139450a9f0325035776aa515f5a2786b0f6cd5367a57578561ba5ae92d26",
+    "v41_flash_ep8": "f64cd56efd5dd097dceccb5a2951f2509786b9241e4f4137742e0648ee4a9597",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
@@ -2386,24 +2390,17 @@ def test_muse_spark_fused_configs_unchanged(world):
 )
 def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
     """EP8 V4.1-Flash A4W4 at the large-input capacity of 1024 (with EPLB replicas too): every bucket's early GEMM2
-    workgroups leave GEMM1 after 4/16 of it on either schedule (early_p 3 -> 4, early_p_base 16 -> 4 from the
-    previous values). A8W4 and the larger capacities keep 5 / 16.
+    workgroups leave GEMM1 after 4/16 of it, after 5/16 on the base schedule, where GEMM2 claims walk groups of 2
+    m-blocks. A8W4 and the larger capacities keep 5 / 16 and one group size.
     """
     shape = _ROUTED_LAYOUTS[layout]
     for bucket in large_m_buckets(1024):
         config = select_fused_config(bucket, 1024, quant="a4w4", **shape)
-        assert (config.gemm2_knobs.early_p, config.gemm2_knobs.early_p_base) == (
-            4,
-            4,
-        ), bucket
-        a8w4 = select_fused_config(bucket, 1024, quant="a8w4", **shape)
-        assert (a8w4.gemm2_knobs.early_p, a8w4.gemm2_knobs.early_p_base) == (5, 16)
-        for mtpr in (2048, 16384):
-            other = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
-            assert (other.gemm2_knobs.early_p, other.gemm2_knobs.early_p_base) == (
-                5,
-                16,
-            )
+        k2 = config.gemm2_knobs
+        assert (k2.early_p, k2.early_p_base, k2.m_group_base) == (4, 5, 2), bucket
+        for quant, mtpr in (("a8w4", 1024), ("a4w4", 2048), ("a4w4", 16384)):
+            k2 = select_fused_config(bucket, mtpr, quant=quant, **shape).gemm2_knobs
+            assert (k2.early_p, k2.early_p_base, k2.m_group_base) == (5, 16, 0)
 
 
 def test_v41ep8_a4w4_large_1024_only_decode_and_hand_over_changed():
@@ -2423,7 +2420,9 @@ def test_v41ep8_a4w4_large_1024_only_decode_and_hand_over_changed():
                 config = replace(
                     config,
                     gemm1_knobs=replace(config.gemm1_knobs, **_NO_DECODE),
-                    gemm2_knobs=replace(config.gemm2_knobs, early_p=3, early_p_base=16),
+                    gemm2_knobs=replace(
+                        config.gemm2_knobs, early_p=3, early_p_base=16, m_group_base=0
+                    ),
                 )
             table[(mtpr, bucket)] = _knob_table(config)
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
