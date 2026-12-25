@@ -231,40 +231,29 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
             elif const_expr(next_newer is not None):
                 load_a(slots[0], 0, kt + 1, next_newer)
 
-    if const_expr(gate_up):  # GEMM1
-        # Prologue: prime only the first W step.
-        issue_ascales()
-        issue(0, 0)
-        load_b(slots[0], 0, 0)
-        load_a(slots[0], 0, 0, 0)
-
-        # Steady state: interleave the next W step with the current MFMAs.
-        for kt in range_constexpr(STEADY):
-            nxt = kt + AHEAD
-            issue(nxt, nxt % LDS_STAGES)
-            compute(kt, AHEAD - 1)
-
-        # Epilogue: only the second W step of the last tile remains to load.
-        compute(K_TILES - 1, None)
-    else:  # GEMM2
-        # Prologue: prime both W steps before waiting on A.
-        issue_ascales()
-        for t in range_constexpr(AHEAD):
-            issue(t, t)
-        load_b(slots[0], 0, 0)
+    # Prologue: AHEAD counts A tiles. GEMM2 always primes both W steps.
+    # BM32 opening schedule per wave, omitting A and scale loads.
+    # W = weight buffer_load_dwordx4, M = MFMA, | = s_barrier
+    # GEMM1   WWWW      | W MM W MM W MM W MM
+    # GEMM2   WWWW WWWW | MMMMMMMM
+    issue_ascales()
+    for t in range_constexpr(AHEAD):
+        issue(t, t)
+    load_b(slots[0], 0, 0)
+    if const_expr(not gate_up):
         load_b(slots[1], 1, 0)
-        load_a(slots[0], 0, 0, AHEAD - 1)
+    load_a(slots[0], 0, 0, AHEAD - 1)
 
-        # Steady state: refill each W slot as soon as its MFMAs finish.
-        for kt in range_constexpr(STEADY):
-            nxt = kt + AHEAD
-            issue(nxt, nxt % LDS_STAGES)
-            compute(kt, AHEAD - 1)
+    # Steady state: issue one new A tile before computing the current tile.
+    for kt in range_constexpr(STEADY):
+        nxt = kt + AHEAD
+        issue(nxt, nxt % LDS_STAGES)
+        compute(kt, AHEAD - 1)
 
-        # Epilogue: drain the remaining A tiles without issuing more DMA.
-        for j in range_constexpr(AHEAD):
-            newer = AHEAD - 2 - j if j + 1 < AHEAD else None
-            compute(STEADY + j, newer)
+    # Epilogue: drain the remaining A tiles without issuing more DMA.
+    for j in range_constexpr(AHEAD):
+        newer = AHEAD - 2 - j if j + 1 < AHEAD else None
+        compute(STEADY + j, newer)
 
     fx.barrier()  # the caller will reuse the ring's LDS for the output tile
     return acc
