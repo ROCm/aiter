@@ -41,6 +41,7 @@ def gemm_a16w16_tdm(
     interleave: bool = False,
     swiglu_col: int | None = None,
     out2: torch.Tensor | None = None,
+    activation: str | None = None,
 ) -> torch.Tensor:
     """C = A[M,K] @ B[K,N]; FP16/BF16 output, optional bias.
 
@@ -64,6 +65,11 @@ def gemm_a16w16_tdm(
     goes to ``out2`` [M, (N - swiglu_col) / 2]. ``out`` is then [M, swiglu_col],
     or None at ``swiglu_col == 0``, where every column is activated.
     It requires interleave, split_k == 1, no bias and whole N tiles.
+
+    ``activation="gelu_tanh"`` applies the tanh-approximate GELU to every
+    column of the rounded post-bias tile, matching an unfused
+    ``gelu(gemm(a, b) + bias)`` on the same output dtype. It requires
+    interleave and split_k == 1, and does not combine with ``swiglu_col``.
     """
     import flydsl.expr as fx
 
@@ -230,6 +236,7 @@ def gemm_a16w16_tdm(
             split_k,
             interleave,
             swiglu,
+            activation,
         )
         _run_compiled(
             launch,
