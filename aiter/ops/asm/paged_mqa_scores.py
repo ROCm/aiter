@@ -38,6 +38,7 @@ class _Args(ctypes.Structure):
         ("page_stride", ctypes.c_uint32),
         ("candidates", ctypes.c_void_p),
         ("workspace_stride", ctypes.c_uint32),
+        ("max_len", ctypes.c_uint32),
     ]
 
 
@@ -141,6 +142,7 @@ def paged_mqa_scores(
         kv_cache.stride(0),
         candidates.data_ptr(),
         workspace.stride(0) if select else 0,
+        max_len,
     )
     device = q_fp8.device.index
     with device_guard(device):
