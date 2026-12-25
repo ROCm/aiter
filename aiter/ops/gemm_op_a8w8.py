@@ -3956,8 +3956,8 @@ def gemm_a8w8_mxfp8_bpreshuffle(
                     kid=opus_kid,
                     family="a8w8_mxfp8_bpreshuffle",
                     layout="bpreshuffle",
-                    x_scale=x_scale,
-                    w_scale=w_scale,
+                    x_scale=x_scale.contiguous(),
+                    w_scale=w_scale.contiguous(),
                     split_k=split_k,
                 )
                 if dense is not Y:

@@ -9,6 +9,7 @@
 # overhead on short BMM kernels.
 
 import math
+import operator
 import re
 from functools import lru_cache
 
@@ -910,6 +911,9 @@ def a8w8_mxfp8_kid_runs(
         tile_bytes = (instance.B_K + 1) * rows if transposed else tile_rows * K
         if tile_bytes > limit or rows * groups > limit:
             return False
+    # The kernel indexes the whole grid of C tiles in int32.
+    if -(-M // instance.B_M) * -(-N // instance.B_N) > limit:
+        return False
     # C: a whole tile whatever M is (see the launcher's check).
     if 2 * ((instance.B_M - 1) * N + instance.B_N) > limit:
         return False
@@ -1262,6 +1266,14 @@ def gemm_a8w8_mxfp8_opus(
             f"out must be {dtype} [{M}, {N}], got {out.dtype} {tuple(out.shape)}"
         )
 
+    if kernelId is not None:
+        try:
+            kernelId = operator.index(kernelId)
+        except TypeError:
+            raise ValueError(
+                f"OPUS a8w8_mxfp8 kernelId must be an integer, got {kernelId!r}"
+            ) from None
+
     # The kernels store C 16 bytes (8 columns) at a time.
     run_n = max(N, _MXFP8_MIN_N)
     if run_n != N:
@@ -1282,7 +1294,7 @@ def gemm_a8w8_mxfp8_opus(
                 "one tile's view of A / B and the scales of an operand must each stay "
                 "below 2**31 bytes"
             )
-    _launch_a8w8_mxfp8_gemm(XQ, WQ, Y, x_scale, w_scale, kid=int(kernelId))
+    _launch_a8w8_mxfp8_gemm(XQ, WQ, Y, x_scale, w_scale, kid=kernelId)
     if not padded_out:
         return Y
     if out is not None:

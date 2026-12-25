@@ -4190,7 +4190,7 @@ def gen_a8w8_mxfp8_co_instance(
     // first, which keeps S * {2 * k.B_K} at most K.
     AITER_CHECK(S <= K / {2 * k.B_K}, "{k.name}: splitK=", S, " exceeds K / {2 * k.B_K} = ", K / {2 * k.B_K}, " (K=", K, ")");
     AITER_CHECK(K % (S * {2 * k.B_K}) == 0, "{k.name}: K=", K, " is not a multiple of splitK * {2 * k.B_K} (splitK=", S, ")");
-    const int padded_m = (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, padded_n = (N + {k.B_N} - 1) / {k.B_N} * {k.B_N};
+    const int64_t padded_m = tiles_m * {k.B_M}, padded_n = tiles_n * {k.B_N};
     if (S > 1) {{
         AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
         // splitk_reduce_kernel runs one row per grid.y block.
@@ -4249,6 +4249,8 @@ def gen_a8w8_mxfp8_co_instance(
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
 #include "opus_gemm_common.cuh"
 #include "gfx950/opus_co_launch_gfx950.cuh"
+#include <climits>
+#include <cstdint>
 template <typename D_C>
 void
 {k.name}(
@@ -4308,6 +4310,11 @@ void
                 " exceeds the 32-bit buffer ranges");
     AITER_CHECK(operand_fits(b_t, N, {k.B_N}, w_scale.size(-1)), "{k.name}: B N=", N, " K=", K, " batch=", batch,
                 " exceeds the 32-bit buffer ranges");
+    const int64_t tiles_m = ((int64_t)M + {k.B_M} - 1) / {k.B_M};
+    const int64_t tiles_n = ((int64_t)N + {k.B_N} - 1) / {k.B_N};
+    const int64_t tiles64 = tiles_m * tiles_n * batch;
+    AITER_CHECK(tiles64 <= INT32_MAX, "{k.name}: ", tiles64, " tiles exceed int32 (M=", M, " N=", N, " batch=", batch, ")");
+    const int tiles = (int)tiles64;
     static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
     static std::once_flag kLoaded[4];                // once per layout, whichever host thread launches it first
     std::call_once(kLoaded[layout], [&] {{
@@ -4336,7 +4343,6 @@ void
     kargs.stride_sfb = (int)w_scale.size(-1);
     kargs.stride_sfa_batch = batch == 1 ? 0 : M * (int)x_scale.size(-1);
     kargs.stride_sfb_batch = batch == 1 ? 0 : N * (int)w_scale.size(-1);
-    const int tiles = ((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
     kargs.grid_blocks = tiles;
     kargs.split_k = 1;
     auto stream = aiter::getCurrentHIPStream();
