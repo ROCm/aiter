@@ -21,10 +21,7 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     launch_gemm_a8w4_tdm,
     launch_gemm_a8w4_tdm_ep,
 )
-from aiter.ops.flydsl.kernels.shared_gemm2_gfx1250 import (
-    launch_shared_gemm2,
-    launch_shared_gemm2_ep,
-)
+from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import launch_shared_gemm2_ep
 
 _ADDRESS_ARGS = (
     "arg_c",
@@ -246,11 +243,11 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
     assert len(launches) == 3
 
 
-def test_grouped_aot_abis_are_isolated():
+def test_grouped_launch_abis_are_isolated():
     from aiter.aot.flydsl.sources import AOT_CACHES
 
     routed = tuple(inspect.signature(launch_gemm_a8w4_tdm.func).parameters)
-    shared = tuple(inspect.signature(launch_shared_gemm2.func).parameters)
+    shared = tuple(inspect.signature(launch_shared_gemm2_ep().func).parameters)
     assert routed[-1] == "mma_prio"
     assert shared[: len(routed)] == routed
     assert shared[len(routed) :] == (
@@ -266,9 +263,7 @@ def test_grouped_aot_abis_are_isolated():
         "arg_sync_phase",
     )
     sources = set(AOT_CACHES["grouped_gemm_a8w4_tdm_gfx1250"]["sources"])
-    extra = set(AOT_CACHES["shared_gemm2_gfx1250"]["sources"])
-    assert sources < extra
-    assert "kernels/shared_expert_gfx1250.py" in extra - sources
+    assert "kernels/shared_expert_gfx1250.py" not in sources
     for ep in (launch_gemm_a8w4_tdm_ep(), launch_shared_gemm2_ep()):
         assert not getattr(ep, "_aiter_aot", None)
 
@@ -306,7 +301,7 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
         shared = SimpleNamespace(
             x=buffers[1],
             buffers=lambda stage, buffers=buffers: buffers,
-            spec=lambda stage, occupancy: (0, 256, 256, 64, 128, 128, 2, 2),
+            down_specs=((0, 256, 256, 64, 128, 128, 2, 2),) * 3,
         )
         scatter = Stage2ScatterContext(
             77,
@@ -315,8 +310,7 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
             8192,
             4,
             ids,
-            shared_experts=shared,
-            gemm2_combine_sync=sync,
+            shared_gemm2=(shared, sync),
         )
         grouped.flydsl_grouped_gemm_a8w4_masked(
             out,
@@ -341,29 +335,6 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
             ids.data_ptr() if expect_sync else 0
         )
     assert len(compiled) == 1
-
-
-def test_routed_output_width_is_a_constexpr(dispatch):
-    compiled, launches = dispatch
-    data = torch.empty((64, 256), dtype=torch.uint8)
-    ids = torch.empty(64, dtype=torch.int32)
-    for n in (256, 512, 256):
-        grouped.flydsl_grouped_gemm_a8w4_masked(
-            torch.empty((64, n), dtype=torch.bfloat16),
-            data,
-            data,
-            data,
-            data,
-            ids,
-            n_experts=1,
-            contiguous_m=64,
-            N=n,
-            K=256,
-            stream=0,
-            cluster_n=1,
-        )
-    assert len(compiled) == 2
-    assert len(launches) == 3
 
 
 @pytest.mark.parametrize(
@@ -426,4 +397,44 @@ def test_shared_buffer_bound_and_square_warps(monkeypatch):
             occupancy=2,
             gate_up=True,
             activation="situv2",
+        )
+
+
+def test_down_tile_must_cover_whole_n_warps(monkeypatch):
+    from aiter.ops.flydsl.kernels import shared_expert_gfx1250 as shared
+
+    # 96 divides N and covers three scale groups, but not four 16-column warps.
+    monkeypatch.setattr(
+        shared,
+        "build_gemm_a8w8_task",
+        lambda **kw: pytest.fail("accepted fractional warp tile"),
+    )
+    with pytest.raises(ValueError, match="Invalid shared task"):
+        shared.build_shared_task(
+            (0, 576, 512, 64, 96, 256, 3, 2),
+            m_warp=1,
+            n_warp=4,
+            lds_base=[None],
+            occupancy=2,
+            gate_up=False,
+        )
+
+
+def test_fused_quant_refuses_plain_nonbatched_gemm():
+    from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
+
+    with pytest.raises(ValueError, match="batched or gate_up"):
+        build_gemm_a8w8_task(
+            tile_m=64,
+            tile_n=128,
+            tile_k=256,
+            m_warp=2,
+            n_warp=2,
+            out_is_f16=0,
+            num_buffers=3,
+            cluster_m=1,
+            cluster_n=1,
+            is_mxscale=True,
+            block_size=32,
+            fuse_quant_out=True,
         )

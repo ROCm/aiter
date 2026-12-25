@@ -424,8 +424,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     # Keep the routed fast path as one call. Only EP with local shared experts
     # needs the extra buffers, synchronization state and specialization keys.
     run = _run_compiled
-    if enable_ep_scatter and stage2_scatter.shared_experts is not None:
-        from .kernels.shared_gemm2_gfx1250 import launch_shared_gemm2_ep
+    if enable_ep_scatter and stage2_scatter.shared_gemm2 is not None:
+        from .kernels.shared_expert_gfx1250 import launch_shared_gemm2_ep
 
         launcher = launch_shared_gemm2_ep()
         run = partial(
@@ -469,7 +469,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             tdm_spec,
             ep_spec,
             layout_spec,
-            (loc_group, N, out.get_device()),
+            loc_group,
             moe_spec,
         ),
     )
@@ -477,10 +477,10 @@ def flydsl_grouped_gemm_a8w4_masked(
 
 
 def _launch_shared_gemm2(scatter, allow_sync, launcher, *args, specialization_key):
-    shared = scatter.shared_experts
-    # GEMM2 knows the routed LDS budget only while building the kernel.
-    shared_spec = tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
-    sync = scatter.gemm2_combine_sync if allow_sync else None
+    shared, sync = scatter.shared_gemm2
+    shared_spec = shared.down_specs
+    if not allow_sync:
+        sync = None
     sync_spec = ()
     sync_args = (NULL_PTR, NULL_PTR)
     if sync is not None:

@@ -86,8 +86,12 @@ def build_gemm_a8w8_task(
     # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
     # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
     # quantize_fp8 after this GEMM is removed. MXFP8 group-32 only.
-    if fuse_quant_out and not (is_mxscale and block_size == 32 and split_k == 1):
-        raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
+    if fuse_quant_out and not (
+        (batched or gate_up) and is_mxscale and block_size == 32 and split_k == 1
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] fuse_quant_out needs batched or gate_up, mxfp8_32, split_k==1"
+        )
     if gate_up and (not fuse_quant_out or batched or tile_n % 64):
         raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
     if activation not in ("silu", "swiglu", "situv2"):
@@ -225,10 +229,8 @@ def build_gemm_a8w8_task(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
-    # The fused quant quantizes from the accumulators when the warp tile holds
-    # an even number of 16-column WMMA tiles; an odd count keeps the LDS-staged
-    # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
-    # both test it.
+    # Even WMMA N repeats can quantize from the accumulators. Gate/up must
+    # stage interleaved pairs for activation and half-width output even then.
     acc_quant = fuse_quant_out and not gate_up and wmma_n_rep % 2 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
     # The fused quant from the accumulators also hands its staged e4m3 and
@@ -1188,13 +1190,16 @@ def build_gemm_a8w8_task(
 
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             v2i32_ty = T.vec(2, T.i32)
-            width_divisor = 2 if gate_up else 1
-            GN = tile_n // (32 * width_divisor)
             n32_64 = fx.Int64(i32_n) // 32
             srow = ldc64 // 32  # scale row stride = (B*N)//32
-            sbase_blk = (
-                bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // (32 * width_divisor)
+            if const_expr(gate_up):
+                GN = tile_n // 64
+                sbase_blk = blk_n64 // 64
+            else:
+                GN = tile_n // 32
+                sbase_blk = (
+                    bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
+                ) + blk_n64 // 32
 
         if const_expr(not fuse_quant_out):
             _stage_c_tile()
@@ -1302,17 +1307,20 @@ def build_gemm_a8w8_task(
             c8 = fx.recast_iter(fx.Int8, arg_c)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
-            cbase_blk = (
-                bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // width_divisor
+            if const_expr(gate_up):
+                cbase_blk = blk_n64 // 2
+            else:
+                cbase_blk = (
+                    bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
+                ) + blk_n64
             for gi in range_constexpr(GPT):
                 gidx = fx.Int32(tid) + gi * block
                 r = gidx // GN
                 j = gidx % GN
                 in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
                 if (r < mn_oob) and in_tile:
-                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32 * width_divisor
                     if const_expr(gate_up):
+                        lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 64
                         from aiter.ops.flydsl.kernels.act import (
                             silu_clamped_mul_batch,
                             swiglu_mul_batch,
@@ -1349,8 +1357,9 @@ def build_gemm_a8w8_task(
                         # Preserve BF16 rounding before MXFP8 quantization.
                         vals = [v.to(fx.BFloat16).to(fx.Float32) for v in activated]
                     else:
+                        lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
                         vals = [
-                            fx.Float32(fx.ptr_load(lds_bf + lrow + e))
+                            fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
                             for e in range_constexpr(32)
                         ]
                     amax = abs(vals[0])

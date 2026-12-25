@@ -97,6 +97,21 @@ class SharedExperts:
             (experts, m, hidden), dtype=torch.bfloat16, device=x.device
         )
 
+        # GEMM2 chooses one of these while tracing, once its LDS budget is known.
+        self.down_specs = tuple(self._make_spec(2, occ) for occ in (1, 2, 4))
+        self._up_specs = {occ: self._make_spec(1, occ) for occ in _TILES_BY_OCCUPANCY}
+        self._small_up_workers = experts * (2 * inter // 64) if m <= 64 else None
+        if self._small_up_workers is not None:
+            self._small_up_specs = {
+                occ: self._make_spec(1, occ, small=True) for occ in _TILES_BY_OCCUPANCY
+            }
+
+    def gate_up_spec(self, occupancy: int, workers: int) -> tuple:
+        """The S1F producer count can change the available worker budget."""
+        if self._small_up_workers is not None and workers >= self._small_up_workers:
+            return self._small_up_specs[occupancy]
+        return self._up_specs[occupancy]
+
     @staticmethod
     def shared_spec_for_occupancy(shape: tuple, occupancy: int) -> tuple:
         """Expand the shape into a token-independent spec (M=0 means runtime)."""
@@ -105,10 +120,7 @@ class SharedExperts:
         nb = min(nb, shared_buffer_limit(k, tk, inline=True))
         return (0, n, k, tm, tn, tk, nb, experts)
 
-    def spec(self, stage: int, occupancy: int, *, workers: int = 0) -> tuple:
-        """Select shared-down by occupancy; only gate/up uses a worker budget."""
-        if stage not in (1, 2):
-            raise ValueError("shared expert stage must be 1 (gate/up) or 2 (down)")
+    def _make_spec(self, stage: int, occupancy: int, *, small: bool = False) -> tuple:
         experts, m, hidden = self.output.shape
         inter = self.a2.shape[-1]
         n, k = (2 * inter, hidden) if stage == 1 else (hidden, inter)
@@ -125,7 +137,7 @@ class SharedExperts:
                 min(3, shared_buffer_limit(k, 256, inline=True)),
                 experts,
             )
-        if stage == 1 and m <= 64 and experts * (n // 64) <= workers:
+        if small:
             tile_k, buffers = (256, 4) if occupancy <= 2 else (128, 3)
             buffers = min(buffers, shared_buffer_limit(k, tile_k, inline=True))
             return (0, n, k, 64, 64, tile_k, buffers, experts)
@@ -167,7 +179,7 @@ class SharedExperts:
         or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses runtime betas
         (default 4 and 25) without clamping.
         """
-        _, _, hidden, tm, tn, tk, buffers, _ = self.spec(1, 4)
+        _, _, hidden, tm, tn, tk, buffers, _ = self._up_specs[4]
         buffers = min(buffers, shared_buffer_limit(hidden, tk, inline=False))
         for expert in range(self.output.shape[0]):
             run_shared_gate_up_gfx1250(

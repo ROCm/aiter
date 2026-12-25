@@ -3,6 +3,8 @@
 
 """Local FP8 shared-expert tiles reused by grouped GEMM and S1F."""
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr
@@ -145,3 +147,23 @@ def build_shared_task(
         )
 
     return task, block, f"shared_e{experts}_{name}", layout, experts * nt
+
+
+@functools.cache
+def launch_shared_gemm2_ep():
+    """EP embeds a process-local window handle, so this launcher stays on JIT."""
+    from .mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm, make_gemm2_launcher
+
+    def sync(*args):
+        # Import mori only when tracing the fused synchronization path.
+        from .mega_moe_gfx1250.combine import combine_sync
+
+        combine_sync(*args)
+
+    exe = make_gemm2_launcher(
+        build_shared_task=build_shared_task,
+        shared_occupancy_for_routed=shared_occupancy_for_routed,
+        combine_sync=sync,
+    )
+    exe.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
+    return exe

@@ -672,8 +672,8 @@ class _Stage1Fusion:
         shared_up = ()
         if shared_experts is not None:
             occupancy = _S1F_VARIANTS[tile_m][1]
-            shared_up = shared_experts.spec(
-                1, occupancy, workers=occupancy * self.cu - producers
+            shared_up = shared_experts.gate_up_spec(
+                occupancy, workers=occupancy * self.cu - producers
             )
             key += (shared_up,)
         launch = self.launches.get(key)

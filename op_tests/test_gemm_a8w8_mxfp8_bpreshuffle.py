@@ -458,6 +458,23 @@ def test_shared_gate_up():
         shuffle_weight(operand((2, h, inter)), layout=(16, 16)),
         scales((2, h // 32, inter // 32)),
     )
+    # The down launch reuses all three candidates. S1F must still switch
+    # gate/up tiles at both the token and available-worker boundaries.
+    assert [spec[3:6] for spec in shared.down_specs] == [
+        (128, 256, 256),
+        (64, 128, 256),
+        (32, 32, 256),
+    ]
+    small = SharedExperts(x[:64], xs[:64], shared.w1, ws, shared.w2, shared.w2_scale)
+    threshold = 2 * (2 * inter // 64)
+    for occupancy in (1, 2):
+        regular = small.gate_up_spec(occupancy, threshold - 1)
+        assert regular == shared.gate_up_spec(occupancy, threshold)
+        assert regular is small.gate_up_spec(occupancy, 0)
+        compact = small.gate_up_spec(occupancy, threshold)
+        assert compact[3:6] == (64, 64, 256)
+        assert compact is small.gate_up_spec(occupancy, threshold + 1)
+
     # Integer operands and power-of-two scales keep the fp32 dot products exact.
     a = x.float() * torch.exp2(xs.float() - 127).repeat_interleave(32, -1)
     b = w.float() * torch.exp2(ws.float() - 127).repeat_interleave(

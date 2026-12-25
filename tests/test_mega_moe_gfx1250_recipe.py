@@ -1539,10 +1539,55 @@ def test_shared_combine_preload_is_per_expert_count(monkeypatch):
         calls.append(counts)
         for count in counts:
             for bits in combine._tiles:
-                combine._reduces[bits, count, False] = object()
+                combine._reduces[bits, count] = object()
 
     monkeypatch.setattr(combine, "_preload", preload)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     for count in (1, 2, 2, 3):
         combine.preload_shared(count)
     assert calls == [(2,), (3,)]
+
+
+@pytest.mark.parametrize("bits", [0, 8])
+def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch, bits):
+    from types import SimpleNamespace as NS
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import combine_fused as mod
+
+    config = _config(
+        D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16", "fp8"), 4, 7168, 8, 16, 8
+    )
+    combine = mod._FusedScatterCombine(config)
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: 0)
+    monkeypatch.setattr(mod, "_make_combine_fused_sync", lambda **kw: "sync")
+    monkeypatch.setattr(combine, "_make_reduce", lambda bits, count: (bits, count))
+    calls = []
+    monkeypatch.setattr(mod, "_run_compiled", lambda exe, *args: calls.append(exe))
+    combine.build(
+        NS(
+            arena=NS(handle=1, offset=lambda _: 0, local_ptr=lambda _: 0),
+            total_recv=torch.empty(1),
+            combine_output=torch.empty(1),
+            output=lambda n: None,
+        )
+    )
+    assert set(combine._reduces) == {(b, c) for b in (0, 8) for c in (0, 1)}
+    routing = NS(token_count=2)
+    hidden = config.hidden_dim
+    for shape, count in [
+        (None, 0),
+        ((3, hidden), 1),
+        ((1, 2, hidden), 1),
+        ((2, 2, hidden), 2),
+    ]:
+        shared = None if shape is None else torch.empty(shape, dtype=torch.bfloat16)
+        combine.finish(routing, bits, shared_add=shared)
+        assert calls[-2:] == ["sync", (bits, count)]
+    assert (bits, 2) in combine._reduces
+    for shape in [(1, hidden), (0, 2, hidden), (1, 3, hidden), (2, 2, hidden - 1)]:
+        with pytest.raises(ValueError, match="shared_add"):
+            combine.finish(
+                routing, bits, shared_add=torch.empty(shape, dtype=torch.bfloat16)
+            )

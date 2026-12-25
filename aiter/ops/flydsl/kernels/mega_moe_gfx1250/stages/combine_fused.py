@@ -148,7 +148,11 @@ class _FusedScatterCombine:
             ),
             phase=torch.ones(1, dtype=torch.int64, device=res.total_recv.device),
         )
-        self._reduces = {}
+        self._reduces = {
+            (bits, count): self._make_reduce(bits, count)
+            for bits in self._tiles
+            for count in (0, 1)
+        }
         if self._post_norm:
             self._norm_slots = torch.empty(
                 (config.max_tokens_per_rank * config.topk, config.hidden_dim),
@@ -172,10 +176,7 @@ class _FusedScatterCombine:
         if (
             count > 1
             and not torch.cuda.is_current_stream_capturing()
-            and any(
-                (bits, count, self._post_norm) not in self._reduces
-                for bits in self._tiles
-            )
+            and any((bits, count) not in self._reduces for bits in self._tiles)
         ):
             self._preload((count,))
 
@@ -193,39 +194,42 @@ class _FusedScatterCombine:
             _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
             for bits in self._tiles:
                 for shared_count in shared_counts:
-                    launch = self._reduce(bits, shared_count, post_norm=self._post_norm)
+                    launch = self._reduce(bits, shared_count)
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
 
-    def _reduce(self, bits: int, shared_count: int, *, post_norm: bool = False):
-        """Cache a reducer per wire and number of local shared experts."""
-        key = (bits, shared_count, post_norm)
+    def _reduce(self, bits: int, shared_count: int):
+        """Only stacks with multiple shared experts need a new specialization."""
+        key = (bits, shared_count)
         if key not in self._reduces:
-            config = self.config
-            common = {
-                "experts_per_token": config.topk,
-                "hidden_dim": config.hidden_dim,
-                "slot_stride_nbytes": (
-                    config.hidden_dim * 2
-                    if post_norm
-                    else config.combine_slot_stride_for(bits)
-                ),
-                "add_shared": shared_count,
-            }
-            if bits == 0 and not post_norm:
-                self._reduces[key] = _make_combine_direct_reduce(**common)
-            else:
-                toks, chunks = self._tiles[bits]
-                lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
-                self._reduces[key] = _make_combine_fused_reduce(
-                    **common,
-                    block_num=512,
-                    warp_num_per_block=lanes // _WAVE_SIZE,
-                    quant_bits=bits,
-                    tokens_per_block=toks,
-                    chunks_per_iter=chunks,
-                    apply_route_weight=post_norm,
-                )
+            self._reduces[key] = self._make_reduce(bits, shared_count)
         return self._reduces[key]
+
+    def _make_reduce(self, bits: int, shared_count: int):
+        post_norm = self._post_norm
+        config = self.config
+        common = {
+            "experts_per_token": config.topk,
+            "hidden_dim": config.hidden_dim,
+            "slot_stride_nbytes": (
+                config.hidden_dim * 2
+                if post_norm
+                else config.combine_slot_stride_for(bits)
+            ),
+            "add_shared": shared_count,
+        }
+        if bits == 0 and not post_norm:
+            return _make_combine_direct_reduce(**common)
+        toks, chunks = self._tiles[bits]
+        lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
+        return _make_combine_fused_reduce(
+            **common,
+            block_num=512,
+            warp_num_per_block=lanes // _WAVE_SIZE,
+            quant_bits=bits,
+            tokens_per_block=toks,
+            chunks_per_iter=chunks,
+            apply_route_weight=post_norm,
+        )
 
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         config, arena = self.config, self.res.arena
@@ -241,7 +245,6 @@ class _FusedScatterCombine:
             **(batch.grouping.scatter_fields() if grouped else {}),
             combine_quant_bits=quant_bits,
             post_norm_combine=self._post_norm,
-            gemm2_combine_sync=self._gemm2_sync,
         )
         return _ComputeTarget(
             scatter=scatter, dispatch_context=scatter if grouped else None
@@ -274,17 +277,22 @@ class _FusedScatterCombine:
             )
         if shared_add is not None:
             count = routing.token_count
-            shared_count = shared_add.shape[0] if shared_add.dim() == 3 else 1
-            valid_shape = (shared_add.dim() == 2 and shared_add.shape[0] >= count) or (
-                shared_add.dim() == 3
-                and shared_count >= 1
-                and shared_add.shape[1] == count
-            )
             if (
-                shared_add.dtype != torch.bfloat16
+                shared_add.dim() == 2
+                and shared_add.shape[1] == self.config.hidden_dim
+                and shared_add.shape[0] >= count
+            ):
+                shared_count = 1
+            elif (
+                shared_add.dim() == 3
+                and shared_add.shape[0] >= 1
+                and shared_add.shape[1:] == (count, self.config.hidden_dim)
+            ):
+                shared_count = shared_add.shape[0]
+            if (
+                not shared_count
+                or shared_add.dtype != torch.bfloat16
                 or not shared_add.is_contiguous()
-                or not valid_shape
-                or shared_add.shape[-1] != self.config.hidden_dim
                 or shared_add.device != res.combine_output.device
             ):
                 raise ValueError(
@@ -305,10 +313,15 @@ class _FusedScatterCombine:
                 stream,
             )
         shared_ptr = 0 if shared_add is None else shared_add.data_ptr()
+        reduce = (
+            self._reduces[quant_bits, shared_count]
+            if shared_count <= 1
+            else self._reduce(quant_bits, shared_count)
+        )
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
             _run_compiled(
-                self._reduce(0, shared_count, post_norm=True),
+                reduce,
                 self._norm_slots.data_ptr(),
                 res.combine_output.data_ptr(),
                 post_norm[2].data_ptr(),
@@ -319,7 +332,7 @@ class _FusedScatterCombine:
             return res.output(routing.token_count)
         if quant_bits == 0:
             _run_compiled(
-                self._reduce(0, shared_count),
+                reduce,
                 res.arena.local_ptr("comb_inp"),
                 res.combine_output.data_ptr(),
                 routing.token_count,
@@ -331,7 +344,7 @@ class _FusedScatterCombine:
             )
         else:
             _run_compiled(
-                self._reduce(quant_bits, shared_count),
+                reduce,
                 res.arena.local_ptr("comb_inp"),
                 res.combine_output.data_ptr(),
                 0,  # GEMM2 already applied the route weights
