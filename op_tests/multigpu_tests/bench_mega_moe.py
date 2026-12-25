@@ -177,8 +177,14 @@ from aiter import (
 from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl import mega_iod_locality
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import read_megakernel
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight_iod, shuffle_weight
+from aiter.ops.shuffle import (
+    moe_shuffle_weight_iod,
+    moe_shuffle_weight_scale,
+    shuffle_weight,
+)
 from aiter.utility import fp4_utils
 
 try:
@@ -439,21 +445,23 @@ def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
     ``allow_relayout=False`` keeps the stock layout where gfx1250 would place
     the weights IOD-local (``moe_shuffle_weight_scale``).
     """
+    # The megakernels do not read the grouped IOD placement; AITER_MOE_LOC
+    # places the weights in their layout below.
+    relayout = not (read_megakernel() or mega_iod_locality.mode())
     w1_a, w1_ss = moe_shuffle_weight_scale(
         w1_qt.view(torch.uint8),
         w1_s.contiguous(),
         n_experts,
         is_guinterleave=True,
         gate_up=True,
-        allow_relayout=allow_relayout,
+        allow_relayout=relayout,
     )
     w2_a, w2_ss = moe_shuffle_weight_scale(
         w2_qt.view(torch.uint8),
         w2_s.contiguous(),
         n_experts,
-        allow_relayout=allow_relayout,
+        allow_relayout=relayout,
     )
-    w2_ss = moe_shuffle_scale(w2_s.contiguous(), experts_cnt=n_experts)
     moe_shuffle_weight_iod(w1_a, w1_ss, n_experts, gate_up=True)
     moe_shuffle_weight_iod(w2_a, w2_ss, n_experts)
     if spec["key"] == "a4w4_mxfp4":

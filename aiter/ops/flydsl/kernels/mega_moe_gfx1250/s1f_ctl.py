@@ -458,7 +458,8 @@ class _Stage1Fusion:
         self.cu = 0
         self.tiles: set[int] = set()
         self.tile_cap = 0
-        # (align_m, quant_wmma_rep, tdm_b_th) for each fused step bound.
+        # (align_m, quant_wmma_rep, tdm_b_th, tdm_as_in_prologue) of every step
+        # bound that runs the kernel.
         self.launch_keys: set = set()
         self.step = None
         self.wire = None
@@ -728,6 +729,9 @@ class _Stage1Fusion:
         producers, block_runs = self._variant(tokens)
         # The domain queues hand each IOD domain half the n-tiles; with an odd
         # count a placed W1 is still read placed, in the global order.
+        # They follow the grouped layout's domain order (iod_locality); the
+        # megakernels' layout keeps the global order.
+        iod_loc = placed[1] if placed[-1] == "grouped" else 0
         inter = self.d.config.geometry.inter_dim
         loc_q = iod_loc if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
         xcc_queues = _s1f_xcc_queues(tile_m)
@@ -749,6 +753,9 @@ class _Stage1Fusion:
             shared_up,
             shared_swiglu_limit,
             shared_swiglu_oai,
+            xcc_queues,
+            loc_queues,
+            loc_static,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -791,6 +798,9 @@ class _Stage1Fusion:
                 n_warp=n_warp,
                 b_placed=placed[0],
                 loc_group=placed[1],
+                xcc_queues=xcc_queues,
+                loc_queues=loc_queues,
+                loc_static=loc_static,
                 shared_up=shared_up,
                 shared_swiglu_limit=shared_swiglu_limit,
                 shared_swiglu_oai=shared_swiglu_oai,
@@ -824,8 +834,34 @@ class _Stage1Fusion:
             reps.setdefault(key, n)
         return sorted(reps.values())
 
+    def _w1_placed_guess(self) -> int:
+        """The domain group a W1 of this geometry gets from
+        ``moe_shuffle_weight_scale`` when placement is on and the shape has a
+        placed layout, else 0. A particular layer can still fail the probe,
+        so the first eager call must also warm the unplaced variant."""
+        from aiter.ops.flydsl import iod_locality as il
+
+        config = self.d.config
+        n, k = 2 * int(config.geometry.inter_dim), int(config.hidden_dim)
+        e = int(config.experts_per_rank)
+        placed = il.mode() and il.supported(n, k) and il.fits(e, n, k)
+        return il.GROUP if placed else 0
+
+    def _w1_layouts(self) -> set:
+        """The placed layouts (``_launcher``'s ``placed``) a W1 of this
+        geometry can have, before any weight is seen; empty: never placed."""
+        layouts = {_s1f_expected_placement(self.d.config)} - {(0, 1)}
+        group = self._w1_placed_guess()
+        if group:
+            layouts.add((1, group, "grouped"))
+        return layouts
+
     def preload(self):
-        """Compile each reachable launch locally, without touching peer memory."""
+        """Compile each reachable launch locally, without touching peer memory.
+
+        The first eager collective still runs on every rank. Keeping it separate
+        prevents a local compilation failure from changing the barrier order.
+        """
         act = self.d.config.recipe.compute.activation
         if (
             not self.enabled
@@ -868,22 +904,27 @@ class _Stage1Fusion:
             fx.Stream(torch.cuda.current_stream()),
         )
         stage1_act = 2 if act == ActivationType.Swiglu else 1
-        keys = {
-            (t, stage1_act, q, b, ap, loc)
-            for t, q, b, ap in self.launch_keys
-            for loc in groups
-        }
-        placed_args = (*args[:6], data.view(torch.int32).flatten(), *args[7:])
-        self._precompile(keys, lambda tile, group: placed_args if group else args)
+        # A particular layer can still fail the probe; its first eager call
+        # then warms the unplaced variant.
+        layouts = self._w1_layouts() or {(0, 1)}
+        self._precompile(
+            {
+                (t, stage1_act, q, b, ap, layout)
+                for t, q, b, ap in self.launch_keys
+                for layout in layouts
+            },
+            lambda tile: args,
+            lambda tile: {},
+        )
 
-    def _precompile(self, keys, launch_args):
+    def _precompile(self, keys, launch_args, shared_opts):
         """Compile locally. Even a zero-token S1F launch advances the peer
         generation, so a rank-local cache miss must never launch or barrier."""
         from ..tensor_shim import _compile_only
 
         tokens = self._variant_tokens()
-        for tile, act, q, b, ap, loc in sorted(keys):
-            args = launch_args(tile, loc)
+        for tile, act, q, b, ap, placed in sorted(keys):
+            args = launch_args(tile)
             spec = self._spec(args)
             for tok in tokens:
                 launch = self._launcher(
@@ -894,7 +935,8 @@ class _Stage1Fusion:
                     quant_wmma_rep=q,
                     tdm_b_th=b,
                     tdm_as_in_prologue=ap,
-                    iod_loc=loc,
+                    placed=placed,
+                    **shared_opts(tile),
                 )
                 # _launcher owns each JitFunction for this dispatch and device.
                 cache = vars(launch).setdefault("_cf_by_specialization", {})
@@ -930,55 +972,6 @@ class _Stage1Fusion:
             w, w_scales, int(N), int(K), _S1F_TILE_N, _S1F_TILE_K
         )
         return (None, (0, 1)) if table is None else (table, (bp, group or 1))
-
-    def _precompile(
-        self,
-        launch_args,
-        *,
-        tile_m,
-        group_m,
-        stage1_act,
-        quant_wmma_rep,
-        tdm_b_th,
-        placed,
-    ):
-        from .compact_plan import compact_run_buffer_dwords
-
-        config, d = self.d.config, self.d
-        dev = self.ctl.device
-        runs = torch.zeros(
-            compact_run_buffer_dwords(
-                npes=config.world_size,
-                experts_per_rank=config.experts_per_rank,
-                max_routes=d.compact.max_routes,
-                s1f=True,
-            ),
-            dtype=torch.int32,
-            device=dev,
-        )
-        send = torch.zeros(d.compact.max_routes, dtype=torch.int32, device=dev)
-        tsrc = torch.zeros(max(1, self.tile_cap), dtype=torch.int32, device=dev)
-        psum = torch.zeros(
-            max(1, config.experts_per_rank), dtype=torch.int32, device=dev
-        )
-        seen = set()
-        for tok in (1, 129, 1025, 2049):
-            producers, block_runs = self._variant(tok)
-            launch = self._launcher(
-                tile_m=tile_m,
-                producers=producers,
-                group_m=group_m,
-                stage1_act=stage1_act,
-                quant_wmma_rep=quant_wmma_rep,
-                block_runs=block_runs,
-                tdm_b_th=tdm_b_th,
-                placed=placed,
-            )
-            if id(launch) not in seen:
-                seen.add(id(launch))
-                self._run(launch, launch_args(psum, send, runs, tsrc, 0, tile_m))
-        torch.cuda.synchronize()
-        d.res.arena._communicator.barrier()
 
     def gemm1(
         self,
@@ -1082,10 +1075,8 @@ class _Stage1Fusion:
         bufs = {**self.d._slot_bufs(step["slot"])}
         if stream is None:
             stream = torch.cuda.current_stream()
-        # A W1 placed by moe_shuffle_weight_scale at load time is read placed,
-        # the GEMM1 queues handing each XCC its IOD's n-tiles.
-        from aiter.ops.flydsl.iod_locality import lookup, phase_table
-
+        # A W1 placed at load time is read placed; in the grouped layout the
+        # GEMM1 queues also hand each XCC its IOD's n-tiles.
         loc_table, placed = self._w1_placement(w, w_scales, N, K)
 
         def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
@@ -1124,37 +1115,35 @@ class _Stage1Fusion:
                 fx.Stream(stream),
             )
 
-        # The placed W1's domain group; 0: not placed.
-        # Sign tags the cached launcher only. The actual group width is positive.
-        loc = -int(loc_group) if backend == 2 else int(loc_group)
+        def shared_opts(tile):
+            return {
+                "shared_up": (
+                    shared_experts.spec(1, _S1F_VARIANTS[tile][1])
+                    if shared_experts is not None
+                    else ()
+                ),
+                "shared_swiglu_limit": (
+                    float(shared_swiglu_limit) if shared_experts is not None else 0.0
+                ),
+                "shared_swiglu_oai": (
+                    shared_experts is not None
+                    and self.d.config.recipe.compute.shared_gate_up()[1]
+                ),
+            }
+
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. A failed probe can change loc on one rank
-        # between layers. Track readiness by the shared step keys, not loc:
-        # warm the shared layout union before the kernel's bounded spin.
-        if self.layout_groups is not None and loc not in self.layout_groups:
-            raise RuntimeError(
-                "Unplanned S1F W13 layout. Rebuild with all layers on all EP ranks."
-            )
+        # not JIT-compile there. A failed probe can change the layout on one
+        # rank between layers. Track readiness by the shared step keys, not by
+        # the layout: warm every layout before any rank enters the kernel's
+        # bounded spin.
         b_th = int(self.d._step.g1_tdm_b_th)
-        keys = {(t, int(stage1_act), q, b, placed) for t, q, b in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, placed))
-        if not keys <= self.precompiled and (
-            not torch.cuda.is_current_stream_capturing()
-        ):
-            for t, act, q, b, pl in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b, pl))
-                self._precompile(
-                    launch_args,
-                    tile_m=t,
-                    group_m=group_m,
-                    stage1_act=act,
-                    quant_wmma_rep=q,
-                    tdm_b_th=b,
-                    placed=pl,
-                )
-            groups = self.layout_groups
-            missing = keys - self.precompiled
+        asp = int(self.d._step.g1_tdm_as_in_prologue)
+        keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
+        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
+        missing = keys - self.precompiled
+        if missing and not torch.cuda.is_current_stream_capturing():
+            layouts = {(0, 1), placed, *self._w1_layouts()}
             self._precompile(
                 {(*key, g) for key in missing for g in groups}, launch_args
             )

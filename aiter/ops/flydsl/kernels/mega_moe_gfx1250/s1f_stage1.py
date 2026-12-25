@@ -1304,6 +1304,9 @@ def make_s1f_stage1(
     a_preshuffled=0,
     b_placed=0,
     loc_group=1,
+    xcc_queues=0,
+    loc_queues=1,
+    loc_static=0,
     shared_up=(),
     shared_swiglu_limit=0.0,
     shared_swiglu_oai=False,
@@ -1368,9 +1371,9 @@ def make_s1f_stage1(
     queues in turn. Decode m-tiles are one per expert, so B has no reuse to
     keep; with several m-tiles per expert the global m-major order keeps B's.
 
-    ``loc_queues`` (with ``iod_loc``): the GEMM1 queues hold only n-tiles of
-    their IOD domain. Off, the placed W1 is read in the global order, half of
-    it from the other domain.
+    ``loc_queues`` (with ``grouped_layout`` and ``b_placed``): the GEMM1
+    queues hold only n-tiles of their IOD domain. Off, the placed W1 is read in
+    the global order, half of it from the other domain.
 
     ``loc_static`` (with ``loc_queues``, without ``xcc_queues``): no claims.
     Every CTA of domain d, producers after its consumers, takes the items
@@ -1448,18 +1451,18 @@ def make_s1f_stage1(
     GM = int(group_m)
     SHARED_FIRST = S1F_SHARED_FIRST if S1F_SHARED_FIRST < epr else 0
     XQ = int(bool(xcc_queues))
-    LOC = int(bool(iod_loc))
+    LOC = int(bool(b_placed) and bool(grouped_layout))
     LOCQ = int(LOC and bool(loc_queues))
     LOCS = int(LOCQ and not XQ and bool(loc_static))
     N1 = 2 * int(inter_dim)
     assert N1 % tile_n == 0
     NT = N1 // tile_n
-    # IOD-placed W1 (iod_locality.place, runs of iod_loc 256-columns): XCC x
+    # IOD-placed W1 (iod_locality.place, runs of loc_group 256-columns): XCC x
     # is on IOD domain ((x + c) % 8) >= 4, c the launch's rotation, which
     # holds its n-tiles in the order of iod_locality.domain_tile. With
     # loc_queues and without xcc_queues, one queue per domain.
-    LOC_GROUP = abs(int(iod_loc)) or 1
-    assert not LOC or tile_n == 256, "iod_loc needs 256-column n-tiles"
+    LOC_GROUP = int(loc_group) if LOC else 1
+    assert not LOC or tile_n == 256, "the placed W1 needs 256-column n-tiles"
     assert not LOCQ or s1f_domain_queues_fit(
         inter_dim, tile_n
     ), "loc_queues needs NT/2 n-tiles per domain"
@@ -1646,7 +1649,6 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + ("_xq" if XQ else "")
-            + ("_table" if iod_loc < 0 else "")
             + ("_locs" if LOCS else ("_loc" if LOCQ else ("_locg" if LOC else "")))
             + f"_{g1_name}"
             + (f"_{shared_name}" if shared_up else "")
