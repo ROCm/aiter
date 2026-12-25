@@ -167,6 +167,7 @@ def compile_mixed_moe_gemm1_common(
     v2_output_layout: bool = False,
     per_token: bool = False,
     _pt_n16: bool = False,
+    ptpc_k_padded: bool = False,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
 
@@ -393,6 +394,26 @@ def compile_mixed_moe_gemm1_common(
         if cur_lds < min_lds:
             ping_field_bytes += min_lds - cur_lds
 
+    ptpc_pipeline = False
+    if per_token and not pt_n16 and gpu_arch == "gfx950":
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        # With two waves per block, a third resident block can use the
+        # registers freed by interleaving the last pair of tiles.
+        ptpc_pipeline = (
+            use_async_copy
+            and out_is_bf16
+            and act == "silu"
+            and (tile_m, tile_n, tile_k) == (32, 64, 256)
+            and k_wave == 1
+            and not ptpc_k_padded
+            and model_dim_pad == 0
+            and klen >= 2 * tile_k
+            and klen % (2 * tile_k) == 0
+            and 3 * (pong_field_bytes + ping_field_bytes) <= lds_limit
+            and get_cu_num() == 256
+        )
+
     kpack_bytes = 16
     out_elem_bytes = 4 if out_is_f32 else 2
     w_elem_bytes = 1
@@ -482,6 +503,13 @@ def compile_mixed_moe_gemm1_common(
     pp_a_reads = [p["a_reads"] for p in pipe_phases]
     pp_b_loads = [p["b_loads"] for p in pipe_phases]
     pp_has_scale = [p["has_scale"] for p in pipe_phases]
+
+    if ptpc_pipeline:
+        # Unit block scales leave phase zero free. Issue one K=128 slice
+        # of gate/up weights per phase, then read A as the old operands die.
+        half = len(pipe_b_loads) // 2
+        pp_b_loads = [pipe_b_loads[:half], pipe_b_loads[half:], [], []]
+        pp_a_reads = [[], [], *pipe_a_groups]
 
     gui_ratio = 1 if gate_up_interleave else 2
 
@@ -1419,7 +1447,7 @@ def compile_mixed_moe_gemm1_common(
                 # A copy (A and B scales, then one load per B cell): a larger count
                 # lets its barrier pass with the copy still in flight.
                 async_loads_after_copy = (
-                    (0 if pt_n16 else sum(pp_has_scale))
+                    (0 if pt_n16 or ptpc_pipeline else sum(pp_has_scale))
                     * k_unroll_packed
                     * (
                         (0 if a_scale_one else m_repeat_packed)
@@ -1935,6 +1963,32 @@ def compile_mixed_moe_gemm1_common(
                         prefetch_epilogue=True,
                         ku_count=tail_ku if pad_ku_skip > 0 else k_unroll,
                     )
+                elif const_expr(ptpc_pipeline):
+                    # Ping already holds the last A tile. Drain the pipeline
+                    # with its LDS reads and B loads, stopping DMA at klen.
+                    (
+                        a_tile_ping,
+                        gate_w_ping,
+                        up_w_ping,
+                        a_scale_ping,
+                        gate_bs_ping,
+                        up_bs_ping,
+                        acc_gate,
+                        acc_up,
+                    ) = interleaved_half(
+                        body_lds_x_ping,
+                        body_lds_x_pong,
+                        klen,
+                        klen - tile_k,
+                        a_tile_pong,
+                        gate_w_pong,
+                        up_w_pong,
+                        a_scale_pong,
+                        gate_bs_pong,
+                        up_bs_pong,
+                        acc_gate,
+                        acc_up,
+                    )
                 else:
                     k_tail_rel = klen - tile_k
                     k_tail1 = body_k_base_idx + k_tail_rel
@@ -1983,6 +2037,8 @@ def compile_mixed_moe_gemm1_common(
                         )
                     else:
                         a_tile_ping = prefetch_full_a_from_lds(body_lds_x_ping)
+
+                if const_expr(not (pt_n16 or odd_k_tiles)):
                     acc_gate, acc_up, epilogue_pf = compute_tile(
                         acc_gate,
                         acc_up,

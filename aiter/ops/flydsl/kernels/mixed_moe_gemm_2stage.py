@@ -60,6 +60,7 @@ def compile_mixed_moe_gemm1(
     v2_output_layout: bool = False,
     per_token: bool = False,
     _pt_n16: bool = False,
+    ptpc_k_padded: bool = False,
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -92,6 +93,7 @@ def compile_mixed_moe_gemm1(
         v2_output_layout=v2_output_layout,
         per_token=per_token,
         _pt_n16=_pt_n16,
+        ptpc_k_padded=ptpc_k_padded,
     )
 
 

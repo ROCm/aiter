@@ -1037,6 +1037,7 @@ def compile_flydsl_moe_stage1(
     per_token: bool = False,
     *,
     _pt_n16: bool = False,
+    ptpc_k_padded: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1110,6 +1111,7 @@ def compile_flydsl_moe_stage1(
             # Only the per_Token kernels carry the key (cache entries of the
             # others are unchanged).
             **({"per_token": True} if per_token else {}),
+            **({"ptpc_k_padded": True} if per_token and ptpc_k_padded else {}),
             **({"_pt_n16": True} if per_token and _pt_n16 else {}),
         )
     else:
@@ -2430,6 +2432,8 @@ def _flydsl_moe_stage1_impl(
             )
         ):
             compile_kwargs["_pt_n16"] = True
+        elif pt_k_tail:
+            compile_kwargs["ptpc_k_padded"] = True
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
