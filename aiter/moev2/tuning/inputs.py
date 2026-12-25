@@ -29,9 +29,9 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import caller_swiglu_limit
 
 from .. import api
+from ..dispatch import tuned
 from ..execute.executor import prologue
 from ..policy import quant_remap
-from ..shapes import get_padded_M
 
 # The problem fields a call may differ in from a problem built from a tuned-table key:
 # the tables have no `gate_up_interleave` column, a shuffled call tags its weights.
@@ -271,10 +271,16 @@ def unsupported(problem) -> str | None:
     """Why `build` declines `problem` before building anything (no device needed),
     else None; `build` may still decline a call that keys elsewhere."""
     m = problem.shape.m
-    if get_padded_M(m) != m:
+    # The token a call of m rows keys on: its bucket, or a tuned tier of its shape.
+    keyed = tuned.tuned_token(
+        m,
+        *problem.legacy_key()[0][1:12],
+        config_file=problem.extras.get("tuned_table"),
+    )
+    if keyed != m:
         return (
-            f"M={m} is not a dispatch bucket: a call with {m} tokens looks up "
-            f"M={get_padded_M(m)}"
+            f"M={m} is not a dispatch bucket (or a tuned tier of this shape): a call "
+            f"with {m} tokens looks up M={keyed}"
         )
     try:
         if problem.shared is not None:

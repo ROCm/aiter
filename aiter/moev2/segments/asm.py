@@ -135,6 +135,21 @@ def asm_stage1(
     return out
 
 
+def fused_moe_1stage_reads_strided_rows(stage1, q_dtype_a) -> bool:
+    """Whether `stage1` reads a row-strided `hidden_states` as it is: only when it
+    is `fused_moe_1stage` reaching its MXFP4 per-1x32 quant (the last branch's
+    `quant_func`, which takes a row stride), not xbf16, not the MXFP8 sort. Its
+    other branches (per_1x128 quant included) need dense rows. Keep in step with
+    its branches."""
+    kw = getattr(stage1, "keywords", {})
+    return (
+        getattr(stage1, "func", stage1) is fused_moe_1stage
+        and kw.get("quant_type") == QuantType.per_1x32
+        and not kw.get("xbf16", False)
+        and q_dtype_a == dtypes.fp4x2
+    )
+
+
 def fused_moe_1stage(
     hidden_states,
     w1,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
