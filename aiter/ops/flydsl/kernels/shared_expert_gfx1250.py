@@ -7,12 +7,10 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr
 
-from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import gfx1250_lds_residency
 from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
 
-
-def lds_residency(lds_bytes):
-    return get_lds_capacity_bytes("gfx1250") // ((lds_bytes + 2047) // 2048 * 2048)
+from .gemm_common_gfx1250 import shared_buffer_limit
 
 
 def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
@@ -23,7 +21,7 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     """
     if kernel_attrs.get("rocdl.waves_per_eu") == "1":
         return 1
-    resident = lds_residency(lds_bytes)
+    resident = gfx1250_lds_residency(lds_bytes)
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
@@ -42,6 +40,8 @@ def build_shared_task(
     tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
     """
     m, n, k, tm, tn, tk, nb, experts = spec
+    if tm == tn:
+        m_warp = n_warp = 2
     if activation not in ("silu", "swiglu"):
         raise ValueError("inline shared tasks support only SiLU and SwiGLU")
     if experts < 1:
@@ -58,7 +58,7 @@ def build_shared_task(
                 n % tn == 0,
                 tk % 128 == 0,
                 k % 32 == 0,
-                (k + tk - 1) // tk >= nb - 1,
+                nb <= shared_buffer_limit(k, tk, inline=True),
             )
         )
     ):
@@ -84,7 +84,7 @@ def build_shared_task(
         lds_base=lds_base,
     )
     lds_bytes = layout["arena"] + (256 if gate_up else 0)
-    if occupancy > lds_residency(lds_bytes):
+    if occupancy > gfx1250_lds_residency(lds_bytes):
         raise ValueError("shared spec exceeds the routed occupancy LDS budget")
     nt = n // tn
     width = n // 2 if gate_up else n

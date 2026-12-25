@@ -1322,8 +1322,7 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     def collect(exe, *args, specialization_key=None):
         assert ts._preload_scope.get()
         if specialization_key is not None:
-            gemm, _, _, _, ep, *_, shared_spec, sync_spec = specialization_key
-            assert shared_spec == sync_spec == ()
+            gemm, _, _, _, ep, _, _, _ = specialization_key
             if ep[0]:
                 seen.add((gemm[1], ep[1], ep[-1]))
 
@@ -1336,7 +1335,8 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     assert seen == {(m, 73, bits) for m in (32, 64) for bits in (0, 8)}
 
 
-def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_s1f_preload_uses_live_policy_without_launching(monkeypatch, with_shared):
     from types import SimpleNamespace as NS
 
     import flydsl.expr as fx
@@ -1375,15 +1375,20 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
 
     monkeypatch.setattr(ts, "_compile_only", compile_only)
     monkeypatch.setattr(fusion, "_launcher", launcher)
-    fusion.preload()
-    fusion.preload()
+    shared = NS(buffers=lambda stage: (fusion.ctl,) * 6) if with_shared else None
+    fusion.preload(shared)
+    fusion.preload(shared)
+    assert all(len(args) == (26 if with_shared else 20) for args in built)
     assert len(built) == 4 and not ran and not fusion.precompiled
     assert set(handles) == {(64, 2), (64, 8), (128, 2), (128, 8)}
     fusion._run(handles[64, 2], built[0])
     assert len(ran) == 1
 
 
-def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(
+    monkeypatch, with_shared
+):
     from types import SimpleNamespace as NS
 
     import flydsl.expr as fx
@@ -1400,6 +1405,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     builds, launches, barriers = [], [], []
 
     def compile_only(launch, *args):
+        assert len(args) == (26 if with_shared else 20)
         builds.append(launch.loc)
         assert args[6].dtype == (torch.int32 if launch.loc else torch.uint8)
         return lambda *live: launches.append((launch.loc, live[17]))
@@ -1426,6 +1432,11 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
         monkeypatch.setattr(fusion, "_launcher", launcher)
         monkeypatch.setattr(fusion, "_variant_tokens", lambda: [8])
         monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
+        shared = (
+            NS(x=data, w1=data, buffers=lambda stage: (data,) * 6)
+            if with_shared
+            else None
+        )
         for layout in (first, second):
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
             fusion.step = {
@@ -1449,7 +1460,9 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
                 a_row_stride_bytes=16,
                 a_scale_row_stride_bytes=16,
                 stream=fx.Stream(0),
+                shared_experts=shared,
             )
+        assert bool(fusion.precompiled_shared) == with_shared
 
     # Only one rank changes layout between layers, in either direction.
     run_rank(placed, placed)
@@ -1509,3 +1522,27 @@ def test_recv_bounds_include_a_non_power_of_two_capacity():
 
     config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 4096, 8)
     assert int(config.max_recv) in warmup.recv_bounds(config)
+
+
+def test_shared_combine_preload_is_per_expert_count(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
+        _FusedScatterCombine,
+    )
+
+    combine = object.__new__(_FusedScatterCombine)
+    combine._tiles = {0: 64, 8: 64}
+    combine._reduces = {}
+    combine._post_norm = False
+    calls = []
+
+    def preload(counts):
+        calls.append(counts)
+        for count in counts:
+            for bits in combine._tiles:
+                combine._reduces[bits, count, False] = object()
+
+    monkeypatch.setattr(combine, "_preload", preload)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    for count in (1, 2, 2, 3):
+        combine.preload_shared(count)
+    assert calls == [(2,), (3,)]

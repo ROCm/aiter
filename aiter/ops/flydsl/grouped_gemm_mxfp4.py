@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 
 import flydsl.expr as fx
 import torch
@@ -266,12 +267,6 @@ def flydsl_grouped_gemm_a8w4_masked(
     persistent_workers = resolve_persistent_workers(stage, persistent_workers)
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
-    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
-    sync = (
-        stage2_scatter.gemm2_combine_sync
-        if shared is not None and persistent_workers
-        else None
-    )
     defer_output_store_wait = int(defer_output_store_wait)
     mma_prio = int(mma_prio)
     if any(
@@ -413,22 +408,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         b_placed,
         loc_sched,
     )
-    # GEMM2 knows its routed LDS budget only while building the kernel.
-    shared_spec = (
-        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
-        if shared is not None
-        else ()
-    )
-    shared_args = (
-        tuple(ptr_arg(tensor) for tensor in shared.buffers(2)[:5])
-        if shared is not None
-        else (NULL_PTR,) * 5
-    )
-    sync_spec = ()
-    sync_args = (NULL_PTR, NULL_PTR)
-    if sync is not None:
-        sync_spec = (int(sync.rank), int(sync.barrier_offset))
-        sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
     expert_tile_map_ptr = ptr_arg(
         m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
     )
@@ -442,8 +421,22 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    launcher = launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
-    launch_args = (
+    # Keep the routed fast path as one call. Only EP with local shared experts
+    # needs the extra buffers, synchronization state and specialization keys.
+    run = _run_compiled
+    if enable_ep_scatter and stage2_scatter.shared_experts is not None:
+        from .kernels.shared_gemm2_gfx1250 import launch_shared_gemm2_ep
+
+        launcher = launch_shared_gemm2_ep()
+        run = partial(
+            _launch_shared_gemm2, stage2_scatter, persistent_workers and cluster_m == 1
+        )
+    else:
+        launcher = (
+            launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
+        )
+    run(
+        launcher,
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
@@ -469,25 +462,39 @@ def flydsl_grouped_gemm_a8w4_masked(
         loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,
+        specialization_key=(
+            gemm_spec,
+            route_spec,
+            quant_spec,
+            tdm_spec,
+            ep_spec,
+            layout_spec,
+            (loc_group, N, out.get_device()),
+            moe_spec,
+        ),
+    )
+    return out
+
+
+def _launch_shared_gemm2(scatter, allow_sync, launcher, *args, specialization_key):
+    shared = scatter.shared_experts
+    # GEMM2 knows the routed LDS budget only while building the kernel.
+    shared_spec = tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
+    sync = scatter.gemm2_combine_sync if allow_sync else None
+    sync_spec = ()
+    sync_args = (NULL_PTR, NULL_PTR)
+    if sync is not None:
+        sync_spec = (int(sync.rank), int(sync.barrier_offset))
+        sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
+    _run_compiled(
+        launcher,
+        *args,
         shared_spec,
-        *shared_args,
-        fx.Int32(shared.x.shape[0] if shared is not None else 0),
+        *(ptr_arg(tensor) for tensor in shared.buffers(2)[:5]),
+        fx.Int32(shared.x.shape[0]),
         sync_spec,
         *sync_args,
+        specialization_key=specialization_key + (shared_spec, sync_spec),
     )
-    specialization_key = (
-        gemm_spec,
-        route_spec,
-        quant_spec,
-        tdm_spec,
-        ep_spec,
-        layout_spec,
-        loc_group,
-        moe_spec,
-        shared_spec,
-        sync_spec,
-    )
-    _run_compiled(launcher, *launch_args, specialization_key=specialization_key)
     if sync is not None:
         sync.consumed = True
-    return out

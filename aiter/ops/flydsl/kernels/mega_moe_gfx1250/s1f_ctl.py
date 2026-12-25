@@ -21,7 +21,7 @@ import torch
 
 from aiter import ActivationType
 
-from ..tensor_shim import NULL_PTR, _run_compiled, ptr_arg
+from ..tensor_shim import _run_compiled, ptr_arg
 from .arena import _align_up
 from .config import _WAVE_SIZE
 
@@ -644,7 +644,6 @@ class _Stage1Fusion:
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
         producers, block_runs = self._variant(tokens)
-        shared_up = self._shared_spec(shared_experts, tile_m, producers)
         # The domain queues hand each IOD domain half the n-tiles; with an odd
         # count a placed W1 is still read placed, in the global order.
         inter = self.d.config.geometry.inter_dim
@@ -664,13 +663,19 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
-            shared_up,
             tdm_as_in_prologue,
             xcc_queues,
             iod_loc,
             loc_queues,
             loc_static,
         )
+        shared_up = ()
+        if shared_experts is not None:
+            occupancy = _S1F_VARIANTS[tile_m][1]
+            shared_up = shared_experts.spec(
+                1, occupancy, workers=occupancy * self.cu - producers
+            )
+            key += (shared_up,)
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
@@ -754,14 +759,6 @@ class _Stage1Fusion:
         placed = il.mode() and il.supported(n, k) and il.fits(e, n, k)
         return il.GROUP if placed else 0
 
-    def _shared_spec(self, shared_experts, tile, producers):
-        if shared_experts is None:
-            return ()
-        occupancy = _S1F_VARIANTS[tile][1]
-        return shared_experts.spec(
-            1, occupancy, workers=occupancy * self.cu - producers
-        )
-
     def preload(self, shared_experts=None):
         """Compile each reachable launch locally, without touching peer memory.
 
@@ -802,13 +799,10 @@ class _Stage1Fusion:
             1,
             0,
             7.0,
-            *(
-                (NULL_PTR,) * 6
-                if shared_experts is None
-                else tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
-            ),
             fx.Stream(torch.cuda.current_stream()),
         )
+        if shared_experts is not None:
+            args += tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
         stage1_act = 2 if act == ActivationType.Swiglu else 1
         keys = {(t, stage1_act, q, b, ap, loc) for t, q, b, ap in self.launch_keys}
         self._precompile(keys, lambda tile, group: args, shared_experts)
@@ -965,7 +959,7 @@ class _Stage1Fusion:
             # Only compile-only can ask for the placed variant without a
             # phase table. Its signature needs a flat int32 tensor.
             phase = loc_phase if loc_phase is not None else self.ctl
-            return (
+            args = (
                 out,
                 ptr_arg(a),
                 ptr_arg(w),
@@ -985,13 +979,11 @@ class _Stage1Fusion:
                 int(contiguous_m),
                 tokens,
                 float(swiglu_limit),
-                *(
-                    tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
-                    if shared_experts is not None
-                    else (NULL_PTR,) * 6
-                ),
                 fx.Stream(stream),
             )
+            if shared_experts is not None:
+                args += tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
+            return args
 
         # The placed W1's domain group; 0: not placed.
         loc = int(loc_group)

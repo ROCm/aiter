@@ -10,6 +10,7 @@ from aiter.ops.enum import ActivationType
 from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
+from .kernels.gemm_common_gfx1250 import shared_buffer_limit
 from .mxfp8_bpreshuffle_gemm_gfx1250 import run_shared_gate_up_gfx1250
 
 # (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
@@ -101,7 +102,7 @@ class SharedExperts:
         """Expand the shape into a token-independent spec (M=0 means runtime)."""
         _, n, k, experts = shape
         tm, tn, tk, nb = _TILES_BY_OCCUPANCY[occupancy]
-        nb = min(nb, (k + tk - 1) // tk + 1)
+        nb = min(nb, shared_buffer_limit(k, tk, inline=True))
         return (0, n, k, tm, tn, tk, nb, experts)
 
     def spec(self, stage: int, occupancy: int, *, workers: int = 0) -> tuple:
@@ -114,10 +115,19 @@ class SharedExperts:
         # EP4 TPR64 benchmarks favored 32x32x256 for shared-down. Keep this
         # hard-coded until a general tiling policy replaces it.
         if stage == 2 and occupancy == 4:
-            return (0, n, k, 32, 32, 256, min(3, (k + 255) // 256 + 1), experts)
+            return (
+                0,
+                n,
+                k,
+                32,
+                32,
+                256,
+                min(3, shared_buffer_limit(k, 256, inline=True)),
+                experts,
+            )
         if stage == 1 and m <= 64 and experts * (n // 64) <= workers:
             tile_k, buffers = (256, 4) if occupancy <= 2 else (128, 3)
-            buffers = min(buffers, (k + tile_k - 1) // tile_k + 1)
+            buffers = min(buffers, shared_buffer_limit(k, tile_k, inline=True))
             return (0, n, k, 64, 64, tile_k, buffers, experts)
         return self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
 
@@ -158,7 +168,7 @@ class SharedExperts:
         (default 4 and 25) without clamping.
         """
         _, _, hidden, tm, tn, tk, buffers, _ = self.spec(1, 4)
-        buffers = min(buffers, hidden // tk)
+        buffers = min(buffers, shared_buffer_limit(hidden, tk, inline=False))
         for expert in range(self.output.shape[0]):
             run_shared_gate_up_gfx1250(
                 self.x,

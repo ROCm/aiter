@@ -132,6 +132,23 @@ _GFX1250_A4W4_GEMM = (
 )
 # gemm_common_gfx1250.py reads it: whether kernels prefetch their own code.
 _GFX1250_GEMM_ENV = ("AITER_FLYDSL_INST_PREFETCH",)
+_GROUPED_TDM_SOURCES = (
+    "iod_locality.py",
+    "kernels/act.py",
+    "kernels/gemm_common_gfx1250.py",
+    "kernels/iod/device.py",
+    "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
+    "kernels/mega_moe_gfx1250/types.py",
+    "kernels/quant_utils.py",
+    "../../utility/mx_types.py",
+)
+_GROUPED_TDM_ENV = (
+    *_GFX1250_GEMM_ENV,
+    "AITER_FLYDSL_EP_DEFER_C_WAIT",
+    "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
+    "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
+    "AITER_FLYDSL_PLANAR_LDS",
+)
 # The gfx1250 MoE routing / quant helpers of moe_fused_route_quant_scatter.py.
 _GFX1250_MOE_ROUTE_QUANT = (
     "kernels/act.py",
@@ -402,30 +419,22 @@ AOT_CACHES = {
     "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
+        "sources": _GROUPED_TDM_SOURCES,
+        "env": _GROUPED_TDM_ENV,
+    },
+    "shared_gemm2_gfx1250": {
         "sources": (
+            *_GROUPED_TDM_SOURCES,
+            "kernels/mxfp4_preshuffle_gfx1250_tdm.py",
             "shared_expert.py",
             "kernels/shared_expert_gfx1250.py",
             "kernels/gemm_a8w8_gfx1250.py",
             "kernels/gfx1250_cluster.py",
-            "iod_locality.py",
-            "kernels/act.py",
-            "kernels/gemm_common_gfx1250.py",
-            "kernels/iod/device.py",
-            "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
-            "kernels/mega_moe_gfx1250/types.py",
             "kernels/mega_moe_gfx1250/combine.py",
             "kernels/mega_moe_gfx1250/config.py",
             "kernels/communication_ops_utils.py",
-            "kernels/quant_utils.py",
-            "../../utility/mx_types.py",
         ),
-        "env": (
-            *_GFX1250_GEMM_ENV,
-            "AITER_FLYDSL_EP_DEFER_C_WAIT",
-            "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
-            "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
-            "AITER_FLYDSL_PLANAR_LDS",
-        ),
+        "env": _GROUPED_TDM_ENV,
     },
     "moe_gather_reduce": {},
     "moe_fused_quant_preshuffle_route_ksplit": {
@@ -561,6 +570,22 @@ AOT_CACHES = {
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
     },
+    # Muse fp8_extend: D64 shuffled page 16/64, full/SW, gate.
+    "muse_attn_fp8_d64": {
+        "sources": (
+            "kernels/fp8_extend_muse.py",
+            "kernels/muse_extend_reduce.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
+    "muse_balanced_verify": {
+        "sources": (
+            "kernels/muse_balanced_verify.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
 }
 
 # The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
@@ -608,4 +633,8 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "muse_attention": {
+        "caches": ("muse_attn_fp8_d64", "muse_balanced_verify"),
+        "archs": ("gfx950",),
+    },
 }

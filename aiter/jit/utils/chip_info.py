@@ -134,6 +134,11 @@ def get_lds_capacity_bytes(gfx: str | None = None) -> int:
     return _lds_capacity.get_lds_capacity_bytes(gfx or get_gfx())
 
 
+def gfx1250_lds_residency(lds_bytes: int) -> int:
+    """Return the CTA limit from LDS alone, allocated in 2 KiB units."""
+    return get_lds_capacity_bytes("gfx1250") // ((lds_bytes + 2047) // 2048 * 2048)
+
+
 # The live architecture is process-cached; specialize on it without tracing the probe.
 @functools.lru_cache(maxsize=1)
 @assume_constant_result

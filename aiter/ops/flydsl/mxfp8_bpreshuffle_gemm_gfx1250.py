@@ -20,9 +20,14 @@ import torch
 from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.moev2.policy import normalize_mxfp4_activation_params
 from aiter.ops.enum import ActivationType
 
-from .kernels.gemm_common_gfx1250 import cluster_dims_valid, compute_kernel_k_pair
+from .kernels.gemm_common_gfx1250 import (
+    cluster_dims_valid,
+    compute_kernel_k_pair,
+    shared_buffer_limit,
+)
 from .moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -664,10 +669,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             a_preshuffle,
             a_scale_preshuffled,
             w_scale_32x32,
-            False,  # k_tail
-            fuse_quant,
-            0,
-            False,
         )
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
@@ -681,10 +682,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             a_scale_preshuffled,
             w_scale_32x32,  # b_scale_32x32
             False,  # k_tail
-            _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
-            fuse_quant,
-            0,
-            False,
+            _ptr_arg(Out),  # arg_scale_out
             specialization_key=specialization + (device,),
         )
     if partials is not None and not fused:
@@ -974,8 +972,9 @@ def run_shared_gate_up_gfx1250(
     if not swiglu_limit >= 0:
         raise ValueError("swiglu_limit must be nonnegative")
     act = get_flydsl_activation_name(ActivationType(activation))
-    if act == "situv2" and not (situ_beta > 0 and situ_linear_beta > 0):
-        raise ValueError("SiTUv2 betas must be positive")
+    situ_beta, situ_linear_beta, _ = normalize_mxfp4_activation_params(
+        activation, situ_beta, situ_linear_beta, swiglu_limit
+    )
     limit = swiglu_limit or (7.0 if act == "swiglu" else float("inf"))
     device = XQ.device
     m, k = XQ.shape
@@ -988,7 +987,7 @@ def run_shared_gate_up_gfx1250(
         or k % tk
         or k % 32
         or nb not in _SUPPORTED_NUM_BUFFERS
-        or k // tk < nb
+        or nb > shared_buffer_limit(k, tk, inline=False)
         or WQ.shape != (n, k)
         or Out.shape != (m, n // 2)
         or y_scale_out.shape != (m, n // 64)

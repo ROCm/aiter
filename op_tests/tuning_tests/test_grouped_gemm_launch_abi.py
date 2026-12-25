@@ -21,6 +21,10 @@ from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
     launch_gemm_a8w4_tdm,
     launch_gemm_a8w4_tdm_ep,
 )
+from aiter.ops.flydsl.kernels.shared_gemm2_gfx1250 import (
+    launch_shared_gemm2,
+    launch_shared_gemm2_ep,
+)
 
 _ADDRESS_ARGS = (
     "arg_c",
@@ -42,14 +46,20 @@ def dispatch(monkeypatch):
     # A miss of the bound launcher's AOT cache takes the JIT path stubbed
     # below instead of building the entry.
     monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
-    signature = inspect.signature(launch_gemm_a8w4_tdm.func)
-    names = tuple(signature.parameters)
     compiled = []
     launches = []
 
     def compile_and_run(exe, *args):
         # The ep-scatter variant has its own launcher of the same function.
-        assert exe in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep())
+        assert exe in (
+            launch_gemm_a8w4_tdm,
+            launch_gemm_a8w4_tdm_ep(),
+            launch_shared_gemm2_ep(),
+        )
+        signature = inspect.signature(exe.func)
+        names = tuple(signature.parameters)
+        assert len(names) == len(args)
+        assert ("shared_down" in names) == (exe is launch_shared_gemm2_ep())
         slots = _build_call_spec(signature, args)
         address_slots = {
             names[index]: ctype
@@ -80,7 +90,11 @@ def dispatch(monkeypatch):
         return dispatch
 
     monkeypatch.setattr(tensor_shim, "_compile_and_run", compile_and_run)
-    for launcher in (launch_gemm_a8w4_tdm, launch_gemm_a8w4_tdm_ep()):
+    for launcher in (
+        launch_gemm_a8w4_tdm,
+        launch_gemm_a8w4_tdm_ep(),
+        launch_shared_gemm2_ep(),
+    ):
         monkeypatch.setattr(launcher, "_cf_by_specialization", {}, raising=False)
     return compiled, launches
 
@@ -230,3 +244,186 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
         )
     assert len(compiled) == 2
     assert len(launches) == 3
+
+
+def test_grouped_aot_abis_are_isolated():
+    from aiter.aot.flydsl.sources import AOT_CACHES
+
+    routed = tuple(inspect.signature(launch_gemm_a8w4_tdm.func).parameters)
+    shared = tuple(inspect.signature(launch_shared_gemm2.func).parameters)
+    assert routed[-1] == "mma_prio"
+    assert shared[: len(routed)] == routed
+    assert shared[len(routed) :] == (
+        "shared_down",
+        "arg_shared_out",
+        "arg_shared_a",
+        "arg_shared_b",
+        "arg_shared_sa",
+        "arg_shared_sb",
+        "shared_rows",
+        "gemm2_combine_sync",
+        "arg_sync_state",
+        "arg_sync_phase",
+    )
+    sources = set(AOT_CACHES["grouped_gemm_a8w4_tdm_gfx1250"]["sources"])
+    extra = set(AOT_CACHES["shared_gemm2_gfx1250"]["sources"])
+    assert sources < extra
+    assert "kernels/shared_expert_gfx1250.py" in extra - sources
+    for ep in (launch_gemm_a8w4_tdm_ep(), launch_shared_gemm2_ep()):
+        assert not getattr(ep, "_aiter_aot", None)
+
+
+@pytest.mark.parametrize(
+    "workers,iod,cluster_m,expect_sync",
+    [
+        (0, False, 1, False),
+        (256, False, 1, True),
+        (0, True, 1, True),
+        (0, True, 2, False),
+    ],
+)
+def test_shared_gemm2_cached_live_pointers_and_sync(
+    dispatch, workers, iod, cluster_m, expect_sync, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2SyncContext
+
+    monkeypatch.setenv("AITER_FLYDSL_PERSISTENT_WORKERS2", str(workers))
+    compiled, launches = dispatch
+    data = torch.empty((64, 256), dtype=torch.uint8)
+    out = torch.empty_like(data, dtype=torch.bfloat16)
+    ids = torch.empty(64, dtype=torch.int32)
+    if iod:
+        from aiter.ops.flydsl import iod_locality
+
+        monkeypatch.setattr(iod_locality, "lookup", lambda *args: (ids, True, 1))
+        monkeypatch.setattr(iod_locality, "mode", lambda: 1)
+        monkeypatch.setenv("AITER_MOE_LOC_PW", "256")
+    sync = Stage2SyncContext(1, 64, ids, ids)
+    for rows in (17, 33):
+        buffers = tuple(torch.empty(rows, 256) for _ in range(5))
+        shared = SimpleNamespace(
+            x=buffers[1],
+            buffers=lambda stage, buffers=buffers: buffers,
+            spec=lambda stage, occupancy: (0, 256, 256, 64, 128, 128, 2, 2),
+        )
+        scatter = Stage2ScatterContext(
+            77,
+            16,
+            16384,
+            8192,
+            4,
+            ids,
+            shared_experts=shared,
+            gemm2_combine_sync=sync,
+        )
+        grouped.flydsl_grouped_gemm_a8w4_masked(
+            out,
+            data,
+            data,
+            data,
+            data,
+            ids,
+            n_experts=1,
+            contiguous_m=64,
+            N=256,
+            K=256,
+            stream=0,
+            stage2_scatter=scatter,
+            cluster_m=cluster_m,
+        )
+        assert launches[-1]["shared_rows"] == rows
+        for name, buf in zip(("out", "a", "b", "sa", "sb"), buffers):
+            assert launches[-1]["arg_shared_" + name] == buf.data_ptr()
+        assert sync.consumed == expect_sync
+        assert (launches[-1]["arg_sync_phase"] or 0) == (
+            ids.data_ptr() if expect_sync else 0
+        )
+    assert len(compiled) == 1
+
+
+def test_routed_output_width_is_a_constexpr(dispatch):
+    compiled, launches = dispatch
+    data = torch.empty((64, 256), dtype=torch.uint8)
+    ids = torch.empty(64, dtype=torch.int32)
+    for n in (256, 512, 256):
+        grouped.flydsl_grouped_gemm_a8w4_masked(
+            torch.empty((64, n), dtype=torch.bfloat16),
+            data,
+            data,
+            data,
+            data,
+            ids,
+            n_experts=1,
+            contiguous_m=64,
+            N=n,
+            K=256,
+            stream=0,
+            cluster_n=1,
+        )
+    assert len(compiled) == 2
+    assert len(launches) == 3
+
+
+@pytest.mark.parametrize(
+    "index,value",
+    [
+        (0, -1),  # negative rows
+        (1, 0),  # empty dimension
+        (1, 320),  # incomplete N tile
+        (2, 511),  # incomplete scale group
+        (2, 256),  # one K tile cannot fill the two preload slots
+        (3, 48),  # fractional M warp tile
+        (4, 80),  # fractional N warp tile
+        (4, 32),  # a gate/up group needs 64 columns
+        (5, 192),  # incomplete WMMA K tile
+        (6, 1),  # no pipeline
+        (7, 0),  # no experts
+    ],
+)
+def test_inline_shared_tile_guards(index, value, monkeypatch):
+    from aiter.ops.flydsl.kernels import shared_expert_gfx1250 as shared
+
+    spec = [0, 640, 512, 64, 128, 256, 3, 2]
+    spec[index] = value
+    monkeypatch.setattr(
+        shared,
+        "build_gemm_a8w8_task",
+        lambda **kw: pytest.fail("accepted invalid tile"),
+    )
+    with pytest.raises(ValueError):
+        shared.build_shared_task(
+            tuple(spec), m_warp=2, n_warp=2, lds_base=[None], occupancy=2, gate_up=True
+        )
+
+
+def test_shared_buffer_bound_and_square_warps(monkeypatch):
+    from aiter.ops.flydsl.kernels import shared_expert_gfx1250 as shared
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import shared_buffer_limit
+    from aiter.ops.flydsl.shared_expert import SharedExperts
+
+    assert shared_buffer_limit(256, 128, inline=False) == 2
+    assert shared_buffer_limit(256, 128, inline=True) == 3
+    assert SharedExperts.shared_spec_for_occupancy((0, 512, 256, 2), 1)[6] == 2
+
+    def build(**kw):
+        assert kw["m_warp"] == kw["n_warp"] == 2
+        return None, 128, "test", {"arena": 81920}
+
+    monkeypatch.setattr(shared, "build_gemm_a8w8_task", build)
+    spec = (0, 512, 256, 64, 64, 128, 3, 2)
+    with pytest.raises(ValueError, match="occupancy"):
+        shared.build_shared_task(
+            spec, m_warp=1, n_warp=4, lds_base=[None], occupancy=4, gate_up=True
+        )
+    with pytest.raises(ValueError, match="SiLU"):
+        shared.build_shared_task(
+            spec,
+            m_warp=1,
+            n_warp=4,
+            lds_base=[None],
+            occupancy=2,
+            gate_up=True,
+            activation="situv2",
+        )

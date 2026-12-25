@@ -76,6 +76,7 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import ballot, ds_bpermute, readfirstlane, readlane, s_nop
 from flydsl.expr.typing import T
 
+from aiter.jit.utils.chip_info import gfx1250_lds_residency
 from aiter.ops.flydsl.iod_locality import domain_tile
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
@@ -85,6 +86,7 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
 )
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     INST_PREFETCH,
+    SCOPE_SYS,
     prefetch_kernel_code,
     workgroup_barrier,
 )
@@ -108,7 +110,6 @@ from .s1f_ctl import s1f_packed_a_fits, s1f_packed_a_op_stores
 
 #: gfx12 CPol SCOPE field (bits [4:3]); the same encoding for TDM and buffer ops.
 SCOPE_DEV = 2 << 3
-SCOPE_SYS = 3 << 3
 
 #: A GEMM1 work item is ``(m_tile << _ITEM_N_BITS) | n_tile``.  Five bits
 #: cover Flash's SwiGLU N=4608 (18 tiles at tile_n=256) while leaving 27 bits
@@ -533,8 +534,8 @@ def make_s1f_stage1(
     ``arg_a1_scale`` / ``arg_w1_scale`` / ``arg_a2_scale`` (tensors),
     ``arg_psum`` (pointer), then i64 addresses ``arena, inp_tok, inp_scale,
     inp_wts, send_list, runs, tile_src, ctl``, then ``i32_m`` (GEMM1 rows
-    capacity), ``inp_cur_tok``, ``f32_swiglu_limit``, the six ``arg_shared_*`` pointers,
-    then ``stream``. Unused shared pointers may alias ``arg_a2``.
+    capacity), ``inp_cur_tok``, ``f32_swiglu_limit`` and ``stream``. Only the shared
+    launcher appends the six ``arg_shared_*`` pointers.
 
     ``inp_tok`` holds whole ``row_stride`` wire rows (payload | e8m0 | pad,
     written by the sender quant), so one 16-bit-index TDM gather fetches an
@@ -823,7 +824,7 @@ def make_s1f_stage1(
             a_preshuffled=int(APRE),
             m_align=0,
             explicit_tile=1,
-            soft_vgpr=True,
+            soft_vgpr=bool(shared_up),
             lds_base=lds_holder,
             a_ready=ready_holder,
             tile_meta=meta_holder,
@@ -846,13 +847,13 @@ def make_s1f_stage1(
             arena_ = int(_build_g1(1, [None], [None], [None], [None])[4]["arena"])
         except AssertionError:
             return 0
-        fits = int(ctas_per_cu) * (((arena_ + 256) + 2047) // 2048 * 2048) <= 327680
+        fits = int(ctas_per_cu) <= gfx1250_lds_residency(arena_ + 256)
         return int(MB_END <= arena_ and fits)
 
     G1_ASPROL = _g1_asprol()
 
     @flyc.jit
-    def launch(
+    def launch_shared(
         arg_a2: fx.Tensor,
         arg_a1: fx.Pointer,
         arg_w1: fx.Pointer,
@@ -872,13 +873,13 @@ def make_s1f_stage1(
         i32_m: fx.Int32,
         inp_cur_tok: fx.Int32,
         f32_swiglu_limit: fx.Float32,
-        arg_shared_out: fx.Pointer,
-        arg_shared_a: fx.Pointer,
-        arg_shared_b: fx.Pointer,
-        arg_shared_sa: fx.Pointer,
-        arg_shared_sb: fx.Pointer,
-        arg_shared_sc: fx.Pointer,
         stream: fx.Stream,
+        arg_shared_out: fx.Pointer = None,
+        arg_shared_a: fx.Pointer = None,
+        arg_shared_b: fx.Pointer = None,
+        arg_shared_sa: fx.Pointer = None,
+        arg_shared_sb: fx.Pointer = None,
+        arg_shared_sc: fx.Pointer = None,
     ):
         lds_holder = [None]
         ready_holder = [None]
@@ -889,7 +890,6 @@ def make_s1f_stage1(
         )
         if block != 4 * WAVE:
             raise ValueError(f"S1F expects the 4-wave GEMM1 block, got {block}")
-        from ..shared_expert_gfx1250 import lds_residency
 
         ARENA = int(lay["arena"])
         if const_expr(bool(shared_up)):
@@ -898,8 +898,8 @@ def make_s1f_stage1(
             shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
                 build_shared_task(
                     shared_up,
-                    m_warp=2 if shared_up[3] == shared_up[4] else m_warp,
-                    n_warp=2 if shared_up[3] == shared_up[4] else n_warp,
+                    m_warp=m_warp,
+                    n_warp=n_warp,
                     lds_base=lds_holder,
                     gate_up=True,
                     occupancy=ctas_per_cu,
@@ -916,7 +916,7 @@ def make_s1f_stage1(
             raise ValueError(
                 f"producer LDS {prod_lds} B exceeds the GEMM arena {ARENA} B"
             )
-        if int(ctas_per_cu) > lds_residency(ARENA_LDS + 256):
+        if int(ctas_per_cu) > gfx1250_lds_residency(ARENA_LDS + 256):
             raise ValueError(
                 f"{ctas_per_cu} CTAs of {ARENA_LDS + 256} B LDS do not fit one CU"
             )
@@ -2511,5 +2511,53 @@ def make_s1f_stage1(
             grid=(G, 1, 1), block=(block, 1, 1), stream=stream
         )
 
-    launch.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
-    return launch
+    @flyc.jit
+    def launch(
+        arg_a2: fx.Tensor,
+        arg_a1: fx.Pointer,
+        arg_w1: fx.Pointer,
+        arg_a1_scale: fx.Tensor,
+        arg_w1_scale: fx.Tensor,
+        arg_a2_scale: fx.Tensor,
+        arg_loc_phase: fx.Tensor,
+        arg_psum: fx.Pointer,
+        arena: fx.Int64,
+        inp_tok: fx.Int64,
+        inp_scale: fx.Int64,
+        inp_wts: fx.Int64,
+        addr_send: fx.Int64,
+        addr_runs: fx.Int64,
+        addr_tile_src: fx.Int64,
+        addr_ctl: fx.Int64,
+        i32_m: fx.Int32,
+        inp_cur_tok: fx.Int32,
+        f32_swiglu_limit: fx.Float32,
+        stream: fx.Stream,
+    ):
+        # Nested JIT calls inline during tracing. The routed host ABI ends at stream.
+        launch_shared(
+            arg_a2,
+            arg_a1,
+            arg_w1,
+            arg_a1_scale,
+            arg_w1_scale,
+            arg_a2_scale,
+            arg_loc_phase,
+            arg_psum,
+            arena,
+            inp_tok,
+            inp_scale,
+            inp_wts,
+            addr_send,
+            addr_runs,
+            addr_tile_src,
+            addr_ctl,
+            i32_m,
+            inp_cur_tok,
+            f32_swiglu_limit,
+            stream,
+        )
+
+    entry = launch_shared if shared_up else launch
+    entry.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
+    return entry
