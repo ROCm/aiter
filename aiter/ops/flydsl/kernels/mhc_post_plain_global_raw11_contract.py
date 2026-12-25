@@ -16,7 +16,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 
 from .mhc_post_raw11_contract import (
-    _memory_join, _native_bf16_unpack, _packed_vector_fma, _packed_vector_mul,
+    _memory_join, _native_bf16_unpack, _packed_scalar_fma, _packed_scalar_mul,
 )
 from .tensor_shim import buf_copy_store, ptr_buf_tensor
 
@@ -48,12 +48,12 @@ def build_post_plain_global_raw11_contract(device: int, store_nt: bool,
         for destination in range_constexpr(4):
             elements = []
             for pair in range_constexpr(vector // 2):
-                mixed = _packed_vector_mul(fx.Vector.from_elements(
+                mixed = _packed_scalar_mul(fx.Vector.from_elements(
                     [hidden[2 * pair], hidden[2 * pair + 1]], fx.Float32), post_values[destination])
                 for source in range_constexpr(4):
                     pair_input = fx.Vector.from_elements(
                         [inputs[source][2 * pair], inputs[source][2 * pair + 1]], fx.Float32)
-                    mixed = _packed_vector_fma(pair_input, combination_all[source * 4 + destination], mixed)
+                    mixed = _packed_scalar_fma(pair_input, combination_all[source * 4 + destination], mixed)
                 elements.extend([mixed[0], mixed[1]])
             output = fx.Vector.from_elements(elements, fx.Float32).to(
                 fx.BFloat16, rounding_mode=fx.arith.RoundingMode.to_nearest_even)
