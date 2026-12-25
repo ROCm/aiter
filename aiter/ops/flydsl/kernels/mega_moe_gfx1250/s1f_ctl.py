@@ -388,6 +388,7 @@ class _Stage1Fusion:
         self.ticket_span = 0
         self.launches: dict = {}
         self.precompiled: set = set()
+        self.precompiled_shared: dict = {}
         self._packed_sc = None
 
     def arm(self) -> None:
@@ -636,6 +637,7 @@ class _Stage1Fusion:
         stage1_act,
         quant_wmma_rep,
         tdm_b_th,
+        shared_experts=None,
         tdm_as_in_prologue=0,
         iod_loc=0,
     ):
@@ -667,6 +669,13 @@ class _Stage1Fusion:
             loc_queues,
             loc_static,
         )
+        shared_up = ()
+        if shared_experts is not None:
+            occupancy = _S1F_VARIANTS[tile_m][1]
+            shared_up = shared_experts.gate_up_spec(
+                occupancy, workers=occupancy * self.cu - producers
+            )
+            key += (shared_up,)
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
@@ -706,6 +715,7 @@ class _Stage1Fusion:
                 tdm_b_th=tdm_b_th,
                 m_warp=m_warp,
                 n_warp=n_warp,
+                shared_up=shared_up,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -749,8 +759,12 @@ class _Stage1Fusion:
         placed = il.mode() and il.supported(n, k) and il.fits(e, n, k)
         return il.GROUP if placed else 0
 
-    def preload(self):
-        """Compile each reachable launch locally, without touching peer memory."""
+    def preload(self, shared_experts=None):
+        """Compile each reachable launch locally, without touching peer memory.
+
+        The first eager collective still runs on every rank. Keeping it separate
+        prevents a local compilation failure from changing the barrier order.
+        """
         act = self.d.config.recipe.compute.activation
         if (
             not self.enabled
@@ -787,11 +801,13 @@ class _Stage1Fusion:
             7.0,
             fx.Stream(torch.cuda.current_stream()),
         )
+        if shared_experts is not None:
+            args += tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
         stage1_act = 2 if act == ActivationType.Swiglu else 1
         keys = {(t, stage1_act, q, b, ap, loc) for t, q, b, ap in self.launch_keys}
-        self._precompile(keys, lambda tile, group: args)
+        self._precompile(keys, lambda tile, group: args, shared_experts)
 
-    def _precompile(self, keys, launch_args):
+    def _precompile(self, keys, launch_args, shared_experts=None):
         """Compile locally. Even a zero-token S1F launch advances the peer
         generation, so a rank-local cache miss must never launch or barrier."""
         from ..tensor_shim import _compile_only
@@ -808,6 +824,7 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    shared_experts=shared_experts,
                     tdm_as_in_prologue=ap,
                     iod_loc=loc,
                 )
@@ -872,6 +889,7 @@ class _Stage1Fusion:
         situ_linear_beta=1.0,
         persistent_workers=0,
         rolled_drain=0,
+        shared_experts=None,
         **_unused,
     ):
         """GEMM1 launch stand-in: runs this layer's dispatch and GEMM1."""
@@ -941,7 +959,7 @@ class _Stage1Fusion:
             # Only compile-only can ask for the placed variant without a
             # phase table. Its signature needs a flat int32 tensor.
             phase = loc_phase if loc_phase is not None else self.ctl
-            return (
+            args = (
                 out,
                 ptr_arg(a),
                 ptr_arg(w),
@@ -963,6 +981,9 @@ class _Stage1Fusion:
                 float(swiglu_limit),
                 fx.Stream(stream),
             )
+            if shared_experts is not None:
+                args += tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
+            return args
 
         # The placed W1's domain group; 0: not placed.
         loc = int(loc_group)
@@ -975,16 +996,20 @@ class _Stage1Fusion:
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
-        if not keys <= self.precompiled and (
-            not torch.cuda.is_current_stream_capturing()
-        ):
+        precompiled = self.precompiled
+        if shared_experts is not None:
+            shared_key = (shared_experts.w1.shape, shared_experts.x.shape[0] <= 64)
+            precompiled = self.precompiled_shared.setdefault(shared_key, set())
+        if not keys <= precompiled and (not torch.cuda.is_current_stream_capturing()):
             groups = (0, GROUP) if loc or self._w1_placed_guess() else (0,)
-            missing = keys - self.precompiled
+            missing = keys - precompiled
             self._precompile(
-                {(*key, g) for key in missing for g in groups}, launch_args
+                {(*key, g) for key in missing for g in groups},
+                launch_args,
+                shared_experts,
             )
             self.d.res.arena._communicator.barrier()
-            self.precompiled.update(keys)
+            precompiled.update(keys)
         launch = self._launcher(
             tile_m=align_m,
             tokens=tokens,
@@ -992,6 +1017,7 @@ class _Stage1Fusion:
             stage1_act=int(stage1_act),
             quant_wmma_rep=int(quant_wmma_rep),
             tdm_b_th=b_th,
+            shared_experts=shared_experts,
             tdm_as_in_prologue=asp,
             iod_loc=loc,
         )

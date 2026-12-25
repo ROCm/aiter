@@ -131,6 +131,16 @@ def resolve_activation_dtype(
     return q_dtype_a
 
 
+def normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit):
+    """Resolve defaults and validate SiTUv2 coefficients for gfx1250 MoE."""
+    params = _normalize_mxfp4_activation_params(
+        activation, beta, linear_beta, swiglu_limit
+    )
+    if not (params[0] > 0 and params[1] > 0):
+        raise ValueError("SiTUv2 betas must be positive")
+    return params
+
+
 def _normalize_mxfp4_activation_params(
     activation,
     beta: float | None,

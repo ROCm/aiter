@@ -118,12 +118,16 @@ class _EpDispatcher:
             )
         if shared_add is None:
             return self._combine.finish(routing, quant_bits, expert_out)
-        if getattr(self._combine, "adds_shared", False):
+        if self.adds_shared:
             return self._combine.finish(
                 routing, quant_bits, expert_out, shared_add=shared_add
             )
         out = self._combine.finish(routing, quant_bits, expert_out)
         return out + shared_add[: out.shape[0]]
+
+    @property
+    def adds_shared(self) -> bool:
+        return self._combine.adds_shared
 
     def prefetch(self, topk_ids, recv_token_bound=None) -> None:
         self._dispatch.prefetch(topk_ids, recv_token_bound)

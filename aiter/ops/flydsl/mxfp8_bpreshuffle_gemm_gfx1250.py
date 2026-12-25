@@ -20,8 +20,19 @@ import torch
 from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.moev2.policy import normalize_mxfp4_activation_params
+from aiter.ops.enum import ActivationType
 
-from .kernels.gemm_common_gfx1250 import cluster_dims_valid, compute_kernel_k_pair
+from .kernels.gemm_common_gfx1250 import (
+    cluster_dims_valid,
+    compute_kernel_k_pair,
+    shared_buffer_limit,
+)
+from .moe_common import (
+    DEFAULT_SITUV2_BETA,
+    DEFAULT_SITUV2_LINEAR_BETA,
+    get_flydsl_activation_name,
+)
 
 _run_compiled = None
 _ptr_arg = None
@@ -60,6 +71,14 @@ def gemm_a8w8_launcher():
     from .kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
 
     return launch_gemm_a8w8
+
+
+@aot_factory("shared_gate_up_gfx1250")
+@functools.cache
+def _shared_gate_up_launcher():
+    from .kernels.gemm_a8w8_gfx1250 import launch_shared_gate_up
+
+    return launch_shared_gate_up
 
 
 @aot_factory("gemm_a8w8_256x256_gfx1250")
@@ -343,9 +362,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
-    if Out.shape != (M, N) or Out.device != XQ.device:
+    device = XQ.device
+    if Out.shape != (M, N) or Out.device != device:
         raise ValueError(
-            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {device}, "
             f"got {tuple(Out.shape)} on {Out.device}"
         )
     # A one-row view may have an arbitrary unused row stride.
@@ -543,7 +563,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
 
     lda = XQ.stride(0)
     _lazy_import()
-    torch_stream = torch.cuda.current_stream(device=XQ.device)
+    torch_stream = torch.cuda.current_stream(device=device)
     stream = _fx.Stream(torch_stream)
     fused = bool(fused_splitk) and _fused_splitk_ok(
         tile_m, cluster_m, cluster_n, split_k, compute_bound
@@ -638,7 +658,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *specialization,
             batch,
             *tail,
-            specialization_key=specialization + tail,
+            specialization_key=(device,) + specialization + tail,
         )
     else:
         specialization = constexpr_args + (
@@ -663,7 +683,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,  # b_scale_32x32
             False,  # k_tail
             _ptr_arg(Out),  # arg_scale_out
-            specialization_key=specialization,
+            specialization_key=specialization + (device,),
         )
     if partials is not None and not fused:
         dense = ldc == N
@@ -931,3 +951,82 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         batch=batch,
         y_scale_out=y_scale_out,
     )
+
+
+def run_shared_gate_up_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    tile: tuple[int, int, int, int],
+    *,
+    y_scale_out: Tensor,
+    swiglu_limit: float = 0.0,
+    activation: ActivationType = ActivationType.Silu,
+    situ_beta: float = DEFAULT_SITUV2_BETA,
+    situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
+) -> Tensor:
+    """Run one prepared SharedExperts gate/up with row-major 32x32 weight scales."""
+    swiglu_limit = float(swiglu_limit)
+    if not swiglu_limit >= 0:
+        raise ValueError("swiglu_limit must be nonnegative")
+    act = get_flydsl_activation_name(ActivationType(activation))
+    situ_beta, situ_linear_beta, _ = normalize_mxfp4_activation_params(
+        activation, situ_beta, situ_linear_beta, swiglu_limit
+    )
+    limit = swiglu_limit or (7.0 if act == "swiglu" else float("inf"))
+    device = XQ.device
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    tm, tn, tk, nb = tile
+    if (
+        min(m, n, k, tm, tn, tk) <= 0
+        or tn % 64
+        or n % tn
+        or k % tk
+        or k % 32
+        or nb not in _SUPPORTED_NUM_BUFFERS
+        or nb > shared_buffer_limit(k, tk, inline=False)
+        or WQ.shape != (n, k)
+        or Out.shape != (m, n // 2)
+        or y_scale_out.shape != (m, n // 64)
+        or y_scale_out.element_size() != 1
+        or y_scale_out.data_ptr() % 8
+        or not XQ.is_cuda
+        or any(t.dtype != torch.float8_e4m3fn for t in (XQ, WQ, Out))
+        or any(
+            t.device != device or not t.is_contiguous()
+            for t in (XQ, WQ, x_scale, w_scale, Out, y_scale_out)
+        )
+    ):
+        raise ValueError("invalid shared gate/up tile or prepared buffers")
+    k_blocks = k // MX32_BLOCK_K
+    _require_e8m0_scale(x_scale, (m, k_blocks), "x_scale")
+    _require_e8m0_scale(w_scale, (n // 32, k_blocks), "w_scale")
+    _lazy_import()
+    # Four waves, no cluster, MXFP8 inputs and 32x32 weight scales.
+    spec = (tm, tn, tk, 2, 2, 0, nb, 1, 1, True, True)
+    _run_compiled(
+        _shared_gate_up_launcher.lazy(),
+        _ptr_arg(Out),
+        _ptr_arg(XQ),
+        _ptr_arg(WQ),
+        _ptr_arg(x_scale),
+        _ptr_arg(w_scale),
+        m,
+        _fx.Stream(torch.cuda.current_stream(device=device)),
+        n,
+        k,
+        k_blocks,
+        XQ.stride(0),
+        Out.stride(0),
+        *spec,
+        _ptr_arg(y_scale_out),
+        act,
+        limit,
+        float(situ_beta),
+        float(situ_linear_beta),
+        specialization_key=spec + (act, device),
+    )
+    return Out

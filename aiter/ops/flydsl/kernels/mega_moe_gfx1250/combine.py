@@ -30,11 +30,6 @@ from flydsl.expr.typing import Int32, Int64, T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
-from aiter.ops.flydsl.kernels.buffer_ops import (
-    buffer_load,
-    buffer_store,
-    create_buffer_resource_from_addr,
-)
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     make_lds_copy_ops,
     workgroup_barrier,
@@ -54,6 +49,146 @@ CHUNK_ELEMS = COMBINE_CHUNK
 LANE_BYTES = 16
 
 
+# Eight arrival counters, each on a separate cache line.
+_ARRIVAL_SHARDS = 8
+_ARRIVAL_STRIDE = 128
+COMBINE_ARRIVAL_WORDS = _ARRIVAL_SHARDS * _ARRIVAL_STRIDE // 4
+
+
+@flyc.jit
+def combine_sync(
+    arrivals: Int64,
+    workers: fx.Constexpr[int],
+    arena: Int64,
+    phase_address: Int64,
+    rank: fx.Constexpr[int],
+    peers: fx.Constexpr[int],
+    barrier_offset: fx.Constexpr[int],
+    coordinator: Int32,
+    block_threads: fx.Constexpr[int],
+):
+    """Synchronize GEMM2 output stores and EP peers in a resident persistent grid.
+
+    All threads call once per kernel. Each CTA completes its stores and reports
+    arrival; non-coordinator CTAs then return to shared work or exit. Only the
+    coordinator waits for all local arrivals and joins peer ranks. Kernel
+    completion orders the following combine reduce on the same stream.
+    On EP4, waves 1 and 2 prepare peer addresses while wave 0 waits for
+    arrivals. All waves snapshot the phase before wave 0 can advance it;
+    publication and polling then proceed independently, including self.
+    The next launch on the same stream orders counter reset/reuse.
+    """
+    tid = fx.thread_idx.x
+    tdm_ops.tensor_wait(0)
+    comm_ops.waitcnt_stores()
+    workgroup_barrier()
+    if tid == 0:
+        shard = fx.block_idx.x % _ARRIVAL_SHARDS
+        comm_ops.atomic_add_agent(
+            arrivals + fx.Int64(shard) * _ARRIVAL_STRIDE, fx.Int32(1)
+        )
+    if fx.block_idx.x == coordinator:
+        if tid < _ARRIVAL_SHARDS:
+            expected = (
+                fx.Int32(workers + _ARRIVAL_SHARDS - 1) - tid
+            ) // _ARRIVAL_SHARDS
+            counter = arrivals + fx.Int64(tid) * _ARRIVAL_STRIDE
+            current = fx.Int32(comm_ops.load_i32_global_agent(counter))
+            while current != expected:
+                # FlyDSL has no typed sleep API; this emits s_sleep in the poll loop.
+                fx.rocdl.s_sleep(1)
+                current = fx.Int32(comm_ops.load_i32_global_agent(counter))
+            fx.generic_store(
+                fx.inttoptr(
+                    fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                    counter,
+                ),
+                fx.Int32(0),
+                memory_order=fx.AtomicOrdering.Monotonic,
+                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+            )
+        split_waves = const_expr(peers == 4 and block_threads >= 3 * WAVE)
+        if const_expr(not split_waves):
+            workgroup_barrier()
+        _sync_peer_phases(
+            arena,
+            phase_address,
+            rank,
+            fx.Int32(rank),
+            peers,
+            barrier_offset,
+            block_threads,
+            split_waves,
+        )
+
+
+@flyc.jit
+def _sync_peer_phases(
+    arena: Int64,
+    phase_address: Int64,
+    rank: fx.Constexpr[int],
+    local_rank: Int32,
+    peers: fx.Constexpr[int],
+    barrier_offset: fx.Constexpr[int],
+    block_threads: fx.Constexpr[int],
+    split_waves: fx.Constexpr[bool],
+):
+    """Publish the current phase, advance it once, and wait for every peer."""
+    tid = fx.thread_idx.x
+    phase_ptr = fx.inttoptr(
+        fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8),
+        phase_address,
+    )
+    phase = fx.Int64(
+        fx.generic_load(
+            phase_ptr,
+            volatile=True,
+            memory_order=fx.AtomicOrdering.Monotonic,
+            syncscope=fx.rocdl.SyncScope.AgentOneAs,
+        )
+    )
+    window = cco.Window(arena)
+    if const_expr(split_waves):
+        lane = tid % WAVE
+        publish = (tid // WAVE == 1) & (lane < peers)
+        poll = (tid // WAVE == 2) & (lane < peers)
+        remote = fx.Int64(0)
+        local = fx.Int64(0)
+        if publish:
+            remote = fx.Int64(window.lsa_ptr(lane, barrier_offset)) + rank * 8
+        if poll:
+            local = fx.Int64(window.lsa_ptr(local_rank, barrier_offset)) + fx.Int64(
+                lane * 8
+            )
+        workgroup_barrier()
+        if publish:
+            comm_ops.store_i64_global_system(remote, phase)
+    else:
+        if const_expr(block_threads > WAVE):
+            workgroup_barrier()
+        for peer in range(tid, peers, block_threads):
+            address = fx.Int64(window.lsa_ptr(peer, barrier_offset)) + fx.Int64(
+                rank * 8
+            )
+            comm_ops.store_i64_global_system(address, phase)
+    if tid == 0:
+        fx.generic_store(
+            phase_ptr,
+            phase + fx.Int64(1),
+            memory_order=fx.AtomicOrdering.Monotonic,
+            syncscope=fx.rocdl.SyncScope.AgentOneAs,
+        )
+    if const_expr(split_waves):
+        if poll:
+            comm_ops.spin_until_ge_i64(local, phase)
+    else:
+        for peer in range(tid, peers, block_threads):
+            address = fx.Int64(window.lsa_ptr(local_rank, barrier_offset)) + fx.Int64(
+                peer * 8
+            )
+            comm_ops.spin_until_ge_i64(address, phase)
+
+
 # The cross-device xdb barrier is combine's own, not shared with dispatch's: it
 # waits on monotonic per-rank phase slots, while dispatch gates on a grid-wide
 # disp_bar count and then hands each peer its recv_num. Different state, so nothing
@@ -69,10 +204,8 @@ def _make_combine_fused_sync(
     Launch this before the reduce kernel; its retirement is stream-ordered, so
     the reduce needs no in-kernel fence and its grid stays unconstrained.
 
-    One thread per peer pushes the phase and polls that peer's local slot. The
-    block is rounded up to whole waves, so rack-scale domains larger than one
-    wave are covered without a cross-wave dependency or barrier -- the kernel's
-    cost is the peer wait, not thread count.
+    One thread per peer publishes and polls. Multi-wave blocks snapshot
+    the same phase before thread zero advances it.
 
     Being a rendezvous, it also fences the next dispatch off the regions this
     forward still reads, which is what lets ``Routing.source_token_map`` hand
@@ -87,24 +220,16 @@ def _make_combine_fused_sync(
         addr_xdb_flag: Int64,
         my_lsa_rank: Int32,
     ):
-        tid = fx.thread_idx.x
-        window = cco.Window(arena)
-        rsrc_xdb_flag = create_buffer_resource_from_addr(addr_xdb_flag)
-        phase = fx.Int64(buffer_load(rsrc_xdb_flag, 0, vec_width=1, dtype=T.i64))
-        # push this call's phase to every peer's shared xdb slot [rank]
-        if tid < npes:
-            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb_mem)) + fx.Int64(rank) * 8
-            comm_ops.store_i64_global_system(xdb_remote, phase)
-        # advance the counter for the next call (single writer, no atomic)
-        if tid == 0:
-            buffer_store(phase + arith.constant(1, type=T.i64), rsrc_xdb_flag, 0)
-        # `>=` not `==`: a faster peer can lap us and overwrite its monotonic push
-        # with a higher call count before we read it.
-        if tid < npes:
-            xdb_peer_slot = (
-                fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb_mem)) + fx.Int64(tid) * 8
-            )
-            comm_ops.spin_until_ge_i64(xdb_peer_slot, phase)
+        _sync_peer_phases(
+            arena,
+            addr_xdb_flag,
+            rank,
+            my_lsa_rank,
+            npes,
+            off_xdb_mem,
+            sync_block_size,
+            False,
+        )
 
     @flyc.jit
     def run(
@@ -146,7 +271,8 @@ def _make_combine_direct_reduce(
     The same per-token topk sum as ``_make_combine_fused_reduce`` on the bf16
     wire (and, with ``add_shared``, the same shared-expert add), element for
     element in the same order: an f32 zero, plus each slot k = 0..topk-1 in
-    turn, rounded to bf16, then ``bf16(f32(that) + f32(shared))``. So the two
+    turn, rounded to bf16, then ``bf16(f32(that) + f32(shared[e]))``
+    for each of the ``add_shared`` local experts. So the two
     are bit-identical.
 
     Each lane owns 8 consecutive elements of one token: it loads them from all
@@ -201,19 +327,28 @@ def _make_combine_direct_reduce(
                 for k in range_constexpr(topk)
             ]
             if const_expr(add_shared):
-                sh = fx.Vector(
-                    fx.generic_load(
-                        fx.add_offset(sh_iter, row_off), count=8, nontemporal=True
+                sh = [
+                    fx.Vector(
+                        fx.generic_load(
+                            fx.add_offset(
+                                sh_iter,
+                                row_off + e * fx.Int64(cur_rank_num_token) * hidden_dim,
+                            ),
+                            count=8,
+                            nontemporal=True,
+                        )
                     )
-                )
+                    for e in range_constexpr(int(add_shared))
+                ]
             acc = fx.full(8, 0.0, fx.Float32)
             for k in range_constexpr(topk):
                 acc = acc + raws[k].bitcast(fx.BFloat16).to(fx.Float32)
             res = acc.to(fx.BFloat16)
             if const_expr(add_shared):
-                res = (res.to(fx.Float32) + sh.bitcast(fx.BFloat16).to(fx.Float32)).to(
-                    fx.BFloat16
-                )
+                for e in range_constexpr(int(add_shared)):
+                    res = (
+                        res.to(fx.Float32) + sh[e].bitcast(fx.BFloat16).to(fx.Float32)
+                    ).to(fx.BFloat16)
             fx.ptr_store(
                 res.bitcast(fx.Int16).ir_value(), fx.add_offset(out_iter, row_off)
             )
@@ -280,7 +415,7 @@ def _make_combine_fused_reduce(
 ):
     """Stage B of the GEMM2-fused scatter combine: the per-token topk sum.
 
-    ``add_shared``: the kernel also adds a bf16 ``[tokens, hidden]`` tensor
+    ``add_shared`` counts the bf16 ``[tokens, hidden]`` shared tensors to add
     (the shared expert's output) to each token's sum, as ``bf16(bf16(sum) +
     shared)`` -- the same bits as the reduce followed by a separate bf16 add --
     so the caller's add launch and its round trip through memory go away.
@@ -582,12 +717,18 @@ def _make_combine_fused_reduce(
                     sh_vals = [
                         fx.Vector(
                             fx.ptr_load(
-                                fx.add_offset(sh_iter, sh_off + j * 8),
+                                fx.add_offset(
+                                    sh_iter,
+                                    sh_off
+                                    + j * 8
+                                    + e * fx.Int64(cur_rank_num_token) * hidden_dim,
+                                ),
                                 result_type=T.vec(8, T.i16),
                             )
                         )
                         .bitcast(fx.BFloat16)
                         .to(fx.Float32)
+                        for e in range_constexpr(int(add_shared))
                         for j in range_constexpr(2)
                     ]
                 t_off = lane_tok[r] * (topk * P_ROW_BYTES)
@@ -667,7 +808,10 @@ def _make_combine_fused_reduce(
                 for j in range_constexpr(2):
                     res = accs[j].to(fx.BFloat16)
                     if const_expr(add_shared):
-                        res = (res.to(fx.Float32) + sh_vals[j]).to(fx.BFloat16)
+                        for e in range_constexpr(int(add_shared)):
+                            res = (res.to(fx.Float32) + sh_vals[e * 2 + j]).to(
+                                fx.BFloat16
+                            )
                     lds_store_b128(
                         out_idx,
                         out_b + j * 16,

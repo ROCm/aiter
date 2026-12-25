@@ -226,6 +226,7 @@ class CombineStage(Protocol):
     wires: ClassVar[tuple]  # the combine wires it can be built for
     accepted_layouts: ClassVar[frozenset]  # the BatchLayouts it can combine
     uses_mori: ClassVar[bool]
+    adds_shared: ClassVar[bool]
     # Whether it reads its landing offsets off mori's aggregated reservation.
     needs_aggregated_reservation: bool
 

@@ -11,6 +11,7 @@ The rest of the package: ``recipe`` (what runs, at what shape), ``transport``
 import dataclasses
 import os
 import warnings
+from functools import partial
 
 import torch
 
@@ -19,7 +20,9 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import paths as moev2_paths
+from aiter.moev2.policy import normalize_mxfp4_activation_params
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.shared_expert import SharedExperts
 
 from .arena import (
     _CCO_VMM_GRANULARITY,
@@ -55,6 +58,7 @@ __all__ = [
     "MegaMoEGfx1250",
     "MegaMoERecipe",
     "Routing",
+    "SharedExperts",
     "read_dispatch_wire_env",
 ]
 
@@ -118,8 +122,8 @@ class MegaMoEGfx1250:
         hidden_pad: int = 0,
         intermediate_pad: int = 0,
         swiglu_limit: float = 0.0,
-        situ_beta: torch.Tensor | None = None,
-        situ_linear_beta: torch.Tensor | None = None,
+        situ_beta: float | torch.Tensor | None = None,
+        situ_linear_beta: float | torch.Tensor | None = None,
         dispatch_wire: str | None = None,
         stage1_fused: bool = False,
         stage2_fused: bool = True,
@@ -171,13 +175,13 @@ class MegaMoEGfx1250:
         geometry: MegaMoEGeometry,
         *,
         communicator,
-        situ_beta: torch.Tensor | None = None,
-        situ_linear_beta: torch.Tensor | None = None,
+        situ_beta: float | torch.Tensor | None = None,
+        situ_linear_beta: float | torch.Tensor | None = None,
     ) -> "MegaMoEGfx1250":
         """Build the MegaMoE ``recipe`` describes at ``geometry``.
 
-        ``situ_beta`` / ``situ_linear_beta`` are the Situv2 activation's tensors,
-        model-wide and needed only for that activation.
+        SiTUv2 snapshots scalar betas at construction, before graph capture.
+        Routed and shared experts use the same values for this instance.
         """
         _require_gfx1250()
         self = cls.__new__(cls)
@@ -284,8 +288,9 @@ class MegaMoEGfx1250:
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
         self.geometry = geometry
-        self.situ_beta = situ_beta
-        self.situ_linear_beta = situ_linear_beta
+        self.situ_beta, self.situ_linear_beta, _ = normalize_mxfp4_activation_params(
+            recipe.compute.activation, situ_beta, situ_linear_beta, None
+        )
 
         device = torch.device("cuda", torch.cuda.current_device())
         self.expert_mask = torch.zeros(
@@ -327,6 +332,7 @@ class MegaMoEGfx1250:
         recv_counter_is_zero: bool = False,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts: SharedExperts | None = None,
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
     ) -> torch.Tensor:
@@ -334,12 +340,14 @@ class MegaMoEGfx1250:
 
         ``recv_token_bound`` caps how many recv slots the GEMM is shown. Dispatch
         always fills a world_size*max_tokens_per_rank arena, so a caller that
-        knows a tighter static bound (e.g. graph_bs*topk*world_size for a uniform
-        decode batch) can shrink the GEMM's grid with it. It must be a python int
+        knows a tighter static bound (e.g. the global input token count before
+        top-k expansion) can shrink the GEMM's grid with it. It must be a Python int
         so the shape stays static under graph capture, and must not cut below the
         received count -- the kernels skip the tail past the device-side count on
         their own. Every rank must pass the same bound: on the compact dispatch
         it picks the row alignment all senders lay their rows out with.
+        For unequal local token counts, use their global sum, not this rank's
+        count times world_size. Omitting the bound uses the common arena capacity.
 
         ``next_topk_ids`` (and optional ``next_recv_token_bound``) issue the next
         layer's compact plan right after this dispatch, on the same stream (the
@@ -363,10 +371,25 @@ class MegaMoEGfx1250:
         the current stream just before the combine: its producer may run on a
         side stream beside the dispatch and the expert GEMMs.
 
+        ``shared_experts`` runs prepared local MXFP8 gate/up in S1F and
+        down alongside GEMM2, then adds each shared output in combine.
+        It requires fused scatter; pass neither shared_add nor
+        shared_ready. Its input/scales describe the local hidden_states in
+        original token order and bypass dispatch. Fused shared down supports
+        regular and persistent GEMM2 grids with k_waves=1. Persistent workers
+        finish their routed tiles, retire pending stores, then process local
+        shared tiles using the same LDS arena. Shared experts use the same S1F
+        eligibility as routed-only execution, without a separate token limit.
+        Shared tiles follow the routed configuration selected by that common
+        receive bound; local shared input M only determines the local work size.
+        If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
+        before combine, using the same prepared inputs and output buffers.
+        Shared experts use the recipe's activation and swiglu_limit, including
+        clamped SiLU and SwiGLU in S1F. Shared SiTUv2 uses the routed betas.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
-        res = self._moev2(dict(locals()))
+        res = self._moev2(dict(locals())) if shared_experts is None else None
         if res is not None:
             return res
         if combine_wire is not None:
@@ -399,6 +422,20 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
+        if shared_experts is not None:
+            if not ep.adds_shared or shared_add is not None or shared_ready is not None:
+                raise ValueError(
+                    "shared_experts requires fused scatter without shared_add/ready"
+                )
+            if (
+                shared_experts.x.shape != hidden_states.shape
+                or shared_experts.x.device != hidden_states.device
+            ):
+                raise ValueError(
+                    "shared expert input must match local hidden_states shape/device"
+                )
+            shared_add = shared_experts.output
+            ep._combine.preload_shared(shared_add.shape[0])
         batch = ep.dispatch(
             hidden_states,
             topk_weights,
@@ -413,7 +450,14 @@ class MegaMoEGfx1250:
             # The grouped GEMM reads the hook off dispatch_context (the same
             # scatter object on the compact path), so swap both: replacing
             # target.scatter alone leaves the probe / stage-1 hook unreachable.
-            hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
+            if shared_experts is None:
+                hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
+            else:
+                hooked = dataclasses.replace(
+                    target.scatter,
+                    stage1_gemm1=partial(hook, shared_experts=shared_experts),
+                    shared_gemm2=(shared_experts, ep._combine._gemm2_sync),
+                )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
             target.scatter = hooked
@@ -433,6 +477,13 @@ class MegaMoEGfx1250:
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
+        if shared_experts is not None and not s1f:
+            shared_experts.forward(
+                self.recipe.compute.swiglu_limit,
+                activation=self.recipe.compute.activation,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
+            )
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (

@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Prepared local MXFP8 shared experts for gfx1250 MoE."""
+
+import torch
+
+from aiter import dtypes
+from aiter.ops.enum import ActivationType
+from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
+from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+
+from .kernels.gemm_common_gfx1250 import shared_buffer_limit
+from .mxfp8_bpreshuffle_gemm_gfx1250 import run_shared_gate_up_gfx1250
+
+# (tile_m, tile_n, tile_k, buffers) for 1, 2 and 4 resident CTAs per CU.
+_GATE_UP_TILES = {1: (128, 256, 256, 3), 2: (64, 128, 256, 3), 4: (64, 128, 128, 3)}
+# EP4 TPR64 favored a smaller down tile at four CTAs per CU.
+_DOWN_TILES = (_GATE_UP_TILES[1], _GATE_UP_TILES[2], (32, 32, 256, 3))
+
+
+def _shared_spec(n, k, experts, tile):
+    """M is a runtime argument so different token counts share the same kernel."""
+    tm, tn, tk, buffers = tile
+    buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
+    return (0, n, k, tm, tn, tk, buffers, experts)
+
+
+class SharedExperts:
+    """Local shared FFNs with caller-owned MXFP8 inputs.
+
+    ``x`` is [M,H], ``x_scale`` [M,H/32], in original local token order.
+    They bypass dispatch entirely; every shared expert reads the same input.
+    Preshuffled FP8 weights have
+    logical shapes [E,2I,H] and [E,H,I]; gate/up rows interleave (gate,up).
+    Their raw E8M0 scales are [E,2I/32,H/32] and [E,H/32,I/32]. Weights use
+    ``shuffle_weight(..., layout=(16,16))``. Update x/scales in place before
+    each forward; outputs and workspaces are allocated once for graph replay.
+    """
+
+    def __init__(
+        self,
+        x: torch.Tensor,
+        x_scale: torch.Tensor,
+        w1: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2: torch.Tensor,
+        w2_scale: torch.Tensor,
+    ):
+        """Validate prepared inputs and allocate reusable intermediate/output buffers."""
+        fp8 = torch.float8_e4m3fn
+        if x.ndim != 2 or w1.ndim != 3 or w2.ndim != 3:
+            raise ValueError("shared inputs require x[M,H], w1[E,2I,H], w2[E,H,I]")
+        m, hidden = x.shape
+        experts, output_hidden, inter = w2.shape
+        expected = (
+            (x, (m, hidden), fp8),
+            (x_scale, (m, hidden // 32), torch.uint8),
+            (w1, (experts, 2 * inter, hidden), fp8),
+            (w1_scale, (experts, 2 * inter // 32, hidden // 32), torch.uint8),
+            (w2, (experts, hidden, inter), fp8),
+            (w2_scale, (experts, hidden // 32, inter // 32), torch.uint8),
+        )
+        if (
+            experts < 1
+            or m <= 0
+            or output_hidden != hidden
+            or hidden % 256
+            or inter % 128
+            or hidden <= 0
+            or inter < 256
+        ):
+            raise ValueError(
+                "shared experts need E >= 1, positive H divisible by 256, "
+                "and I >= 256 divisible by 128"
+            )
+        for tensor, shape, dtype in expected:
+            if (
+                tuple(tensor.shape) != shape
+                or tensor.dtype != dtype
+                or tensor.device != x.device
+                or not tensor.is_cuda
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(
+                    f"shared tensor must be contiguous {dtype} {shape} on {x.device}"
+                )
+        self.x, self.x_scale = x, x_scale
+        self.w1, self.w1_scale = w1, w1_scale
+        self.w2, self.w2_scale = w2, w2_scale
+        self.a2 = torch.empty((experts, m, inter), dtype=fp8, device=x.device)
+        scale_cols = inter // 32
+        expert_stride = (m * scale_cols + 7) // 8 * 8
+        self.a2_scale = torch.empty_strided(
+            (experts, m, scale_cols),
+            (expert_stride, scale_cols, 1),
+            dtype=torch.uint8,
+            device=x.device,
+        )
+        self.output = torch.empty(
+            (experts, m, hidden), dtype=torch.bfloat16, device=x.device
+        )
+
+        self.down_specs = tuple(
+            _shared_spec(hidden, inter, experts, tile) for tile in _DOWN_TILES
+        )
+        self._up_specs = {
+            occ: _shared_spec(2 * inter, hidden, experts, tile)
+            for occ, tile in _GATE_UP_TILES.items()
+        }
+        self._small_up_workers = None
+        if m <= 64:
+            self._small_up_workers = experts * (2 * inter // 64)
+            compact = _shared_spec(2 * inter, hidden, experts, (64, 64, 256, 4))
+            self._small_up_specs = {
+                1: compact,
+                2: compact,
+                4: _shared_spec(2 * inter, hidden, experts, (64, 64, 128, 3)),
+            }
+
+        tm, tn, tk, nb = _GATE_UP_TILES[4]
+        self._standalone_tile = (
+            tm,
+            tn,
+            tk,
+            min(nb, shared_buffer_limit(hidden, tk, inline=False)),
+        )
+
+    def gate_up_spec(self, occupancy: int, workers: int) -> tuple:
+        """S1F can use a smaller tile when every gate/up tile has a worker."""
+        if self._small_up_workers is not None and workers >= self._small_up_workers:
+            return self._small_up_specs[occupancy]
+        return self._up_specs[occupancy]
+
+    def buffers(self, stage: int) -> tuple[torch.Tensor, ...]:
+        """The gate/up projection emits scales. The BF16 down projection does not."""
+        if stage == 1:
+            return self.a2, self.x, self.w1, self.x_scale, self.w1_scale, self.a2_scale
+        return self.output, self.a2, self.w2, self.a2_scale, self.w2_scale
+
+    def forward(
+        self,
+        swiglu_limit: float = 0.0,
+        *,
+        activation: ActivationType = ActivationType.Silu,
+        situ_beta: float = DEFAULT_SITUV2_BETA,
+        situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
+    ) -> torch.Tensor:
+        """Run the local shared FFN with fused gate/up activation and quantization.
+
+        MoE uses this when S1F is unavailable. Prepared FP8 inputs bypass
+        dispatch. GEMM1 writes a2 and its scales directly; a positive
+        swiglu_limit upper-clamps gate and symmetrically clamps up for SiLU
+        or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses runtime betas
+        (default 4 and 25) without clamping.
+        """
+        for expert in range(self.output.shape[0]):
+            run_shared_gate_up_gfx1250(
+                self.x,
+                self.w1[expert],
+                self.x_scale.view(dtypes.fp8_e8m0),
+                self.w1_scale[expert].view(dtypes.fp8_e8m0),
+                self.a2[expert],
+                self._standalone_tile,
+                y_scale_out=self.a2_scale[expert],
+                swiglu_limit=swiglu_limit,
+                activation=activation,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+            )
+            gemm_a8w8_blockscale_bpreshuffle(
+                self.a2[expert],
+                self.w2[expert],
+                self.a2_scale[expert].view(dtypes.fp8_e8m0),
+                self.w2_scale[expert].view(dtypes.fp8_e8m0),
+                out=self.output[expert],
+            )
+        return self.output

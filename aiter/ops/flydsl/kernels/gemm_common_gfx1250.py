@@ -13,6 +13,14 @@ from flydsl.expr.typing import T
 from .act import sigmoid_f32
 from .kernels_common import LOG2E
 
+# gfx12 CPol SCOPE field (bits [4:3]) for TDM and buffer operations.
+SCOPE_SYS = 3 << 3
+
+
+def shared_buffer_limit(k: int, tile_k: int, *, inline: bool) -> int:
+    """Inline tasks preload nb - 1 tiles. Standalone launches need all nb."""
+    return (k + tile_k - 1) // tile_k + int(inline)
+
 
 def get_flush_lds_size(num_waves: int) -> int:
     """Return scratch bytes for flush_lds_store, with a private dword per wave."""

@@ -24,6 +24,8 @@ from flydsl.utils import env
 
 from aiter.ops.flydsl.kernels.kernels_common import get_warp_size
 
+NULL_PTR = flyc.from_c_void_p(fx.Uint8, 0)
+
 # Global toggle for the amdgpu-kernarg-preload compile hint used by the flydsl
 # kernels. Enabled by default; set AITER_FLYDSL_KERNARG_PRELOAD=0 to disable it
 # globally for all kernels. AITER_FLYDSL_KERNARG_PRELOAD_COUNT overrides the
