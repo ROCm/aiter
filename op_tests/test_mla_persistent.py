@@ -1919,6 +1919,152 @@ def test_mla_v1_0_kv_tail():
     )
 
 
+def test_mla_xcd_wave_cap():
+    # gfx950's XCD planner re-cuts a plan that spills past one wave of works
+    # (AITER_MLA_XCD_WAVE_CAP, on by default). 128 heads, qlen 2, ctx 8192,
+    # batch 11 spills: decode must match the reference with the cap on and
+    # off, the two plans must differ (so this cell keeps covering the re-cut),
+    # and in bf16 the same inputs decoded under both plans must agree row by
+    # row (2% of the row's largest value): they differ only in where the KV is
+    # split, so a lost or doubled fragment (6% or more) shows. fp8 is held to
+    # the reference only: its decode output varies between calls on main, with
+    # the cap on or off, so a row-by-row bound between two calls would flake.
+    # The same cell with two zero-length batches appended (still qlen 2, so the
+    # XCD planner serves it) must still be re-cut and stay inside the one wave
+    # the re-cut fills: the planner gives an empty batch one group, and the
+    # wave has room for both, so an empty batch must not push the plan past
+    # its wave.
+    if get_gfx() != "gfx950":
+        return
+    torch.manual_seed(0)
+    nhead, qlen, ctx_len, batch_size = 128, 2, 8192, 11
+    cu_num = torch.cuda.get_device_properties(0).multi_processor_count
+    # test_mla's split budget at 128 heads
+    max_split = min((cu_num + batch_size - 1) // batch_size, 32)
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * qlen
+    kv_indptr = torch.arange(batch_size + 1, dtype=torch.int) * ctx_len
+    last_page_lens = torch.ones(batch_size, dtype=torch.int)
+    kv_indices = torch.randperm(batch_size * ctx_len, dtype=torch.int)
+    one = torch.ones(1, dtype=torch.float)
+    saved = os.environ.get("AITER_MLA_XCD_WAVE_CAP")
+    try:
+        for dtype in (dtypes.bf16, dtypes.fp8):
+            kv = torch.randn(batch_size * ctx_len, 1, 1, 576).to(dtype)
+            q = torch.randn(batch_size * qlen, nhead, 576).to(dtype)
+            scales = {} if dtype == dtypes.bf16 else {"q_scale": one, "kv_scale": one}
+            plans, outs = {}, {}
+            for cap in ("1", "0"):
+                os.environ["AITER_MLA_XCD_WAVE_CAP"] = cap
+                meta = _make_mla_metadata(
+                    qo_indptr,
+                    kv_indptr,
+                    last_page_lens,
+                    nhead,
+                    1,
+                    dtype,
+                    dtype,
+                    1,
+                    qlen,
+                    qlen,
+                    max_split,
+                )
+                works = int(meta["work_indptr"][-1].item())
+                plans[cap] = meta["work_info_set"][:works].cpu()
+                outs[cap] = torch.empty(
+                    batch_size * qlen, nhead, 512, dtype=torch.bfloat16
+                )
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv,
+                    outs[cap],
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    last_page_lens,
+                    qlen,
+                    sm_scale=576**-0.5,
+                    causal=True,
+                    **scales,
+                    **meta,
+                )
+                ret = test_mla(
+                    ctx_lens=ctx_len,
+                    batch_size=batch_size,
+                    nhead=nhead,
+                    kv_lora_rank=512,
+                    qk_nope_head_dim=512,
+                    qk_rope_head_dim=64,
+                    v_head_dim=512,
+                    dtype=dtype,
+                    kvtype=dtype,
+                    page_size=1,
+                    varlen=False,
+                    decode_qlen=qlen,
+                    max_split_per_batch=32,
+                    non_persistent_mode=False,
+                    paged_layout="LEGACY",
+                    scale_dim=16,
+                    return_lse=False,
+                    causal=True,
+                )
+                assert ret["decode:err"] <= 0.05, (
+                    f"{dtype} with AITER_MLA_XCD_WAVE_CAP={cap}: decode mismatches "
+                    f"the reference on {ret['decode:err']:.1%} of outputs"
+                )
+            assert not torch.equal(plans["1"], plans["0"]), (
+                f"{dtype}: batch {batch_size} is no longer re-cut by the wave cap; "
+                "pick a cell whose plan spills past one wave"
+            )
+            on, off = outs["1"].float(), outs["0"].float()
+            ratio = (on - off).abs().amax(-1) / off.abs().amax(-1)
+            aiter.logger.info(
+                f"{dtype} wave cap: rows on vs off within {ratio.max():.4f}"
+            )
+            # measured on MI355X: bf16 0.008
+            bad = ~(ratio <= 0.02)  # NaN fails
+            assert dtype != dtypes.bf16 or not bad.any(), (
+                f"{dtype}: {int(bad.sum())} (query, head) rows differ between the "
+                "re-cut and the uncut plan by more than accumulation order"
+            )
+
+            # Two zero-length batches: the plan only. A causal qlen-2 decode of a
+            # batch with no KV is outside the decode kernels' contract.
+            qo_empty = torch.arange(batch_size + 3, dtype=torch.int) * qlen
+            kv_empty = torch.cat([kv_indptr, kv_indptr[-1:].repeat(2)])
+            last_empty = torch.ones(batch_size + 2, dtype=torch.int)
+            busiest, plans = {}, {}
+            for cap in ("1", "0"):
+                os.environ["AITER_MLA_XCD_WAVE_CAP"] = cap
+                meta = _make_mla_metadata(
+                    qo_empty,
+                    kv_empty,
+                    last_empty,
+                    nhead,
+                    1,
+                    dtype,
+                    dtype,
+                    1,
+                    qlen,
+                    qlen,
+                    max_split,
+                )
+                works = meta["work_indptr"].long()
+                busiest[cap] = int((works[1:] - works[:-1]).max())
+                plans[cap] = meta["work_info_set"][: int(works[-1])].cpu()
+            assert not torch.equal(
+                plans["1"], plans["0"]
+            ), f"{dtype}: with two empty batches the cell is no longer re-cut"
+            assert busiest["1"] == 1, (
+                f"{dtype}: with two empty batches the re-cut plan gives a CU "
+                f"{busiest['1']} works; it should fit one wave"
+            )
+    finally:
+        if saved is None:
+            os.environ.pop("AITER_MLA_XCD_WAVE_CAP", None)
+        else:
+            os.environ["AITER_MLA_XCD_WAVE_CAP"] = saved
+
+
 def check_fp8_gqa16_multi_tile_batch(
     decode_qlen: int, persistent: bool = True, return_lse: bool = False
 ) -> None:
@@ -2003,22 +2149,33 @@ _ROPE_DIM = 64
 _HEAD_DIM = _KV_LORA_RANK + _ROPE_DIM
 _PAGE_SIZE = 1
 _SOFTMAX_SCALE = 1.0 / 16.0
-_FP8_MAX = 448.0
+# The kernels scale P to the top of the FP8 range before the cast: e4m3fn (gfx950)
+# max 448, e4m3fnuz (gfx942) max 240. The long-tail score puts every tail P below
+# the smallest normal FP8 value: e^-7 for e4m3fn, e^-8 for e4m3fnuz, whose normal
+# range reaches one binade further down.
+_FP8_P_SCALE = {"gfx942": 240.0, "gfx950": 448.0}
+_LONG_TAIL_SCORE = {"gfx942": -2.0, "gfx950": -1.75}
+# (nhead, q_len, persistent, page_size) per arch whose code objects scale P; others
+# are skipped. gfx942 uses its QH64 kernel only with page size 64 (16-head fold else).
+_P_SCALED = {"gfx942": {(16, 1, False, 1), (64, 1, True, 64)}}
 
 
-def _make_case(*, long_tail: bool, nhead: int = _HEADS, q_len: int = 1):
+def _make_case(
+    *, long_tail: bool, nhead: int = _HEADS, q_len: int = 1, page_size=_PAGE_SIZE
+):
+    num_pages = _KV_LEN // page_size
     query = torch.zeros((q_len, nhead, _HEAD_DIM), device="cuda", dtype=torch.float32)
     query[..., _KV_LORA_RANK:] = 1.0
     cache = torch.ones(
-        (_KV_LEN, _PAGE_SIZE, 1, _HEAD_DIM), device="cuda", dtype=torch.float32
+        (num_pages, page_size, 1, _HEAD_DIM), device="cuda", dtype=torch.float32
     )
-    cache[..., _KV_LORA_RANK:] = -1.75 if long_tail else 0.0
+    cache[..., _KV_LORA_RANK:] = _LONG_TAIL_SCORE[get_gfx()] if long_tail else 0.0
     if long_tail:
-        cache[0, ..., _KV_LORA_RANK:] = 0.0
+        cache[0, 0, ..., _KV_LORA_RANK:] = 0.0
     qo_indptr = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
-    kv_indptr = torch.tensor([0, _KV_LEN], device="cuda", dtype=torch.int32)
-    kv_indices = torch.arange(_KV_LEN, device="cuda", dtype=torch.int32)
-    last_pages = torch.ones(1, device="cuda", dtype=torch.int32)
+    kv_indptr = torch.tensor([0, num_pages], device="cuda", dtype=torch.int32)
+    kv_indices = torch.arange(num_pages, device="cuda", dtype=torch.int32)
+    last_pages = torch.full((1,), page_size, device="cuda", dtype=torch.int32)
     scale = torch.ones(1, device="cuda", dtype=torch.float32)
     return (
         query.to(dtypes.fp8),
@@ -2033,7 +2190,7 @@ def _make_case(*, long_tail: bool, nhead: int = _HEADS, q_len: int = 1):
 
 def _reference(query, cache, *, cp_world_size=1):
     query = query.float()
-    cache = cache[:, 0].float()
+    cache = cache.flatten(0, 1).float()  # pages -> tokens
     outputs = [[], [], []]
     rank_lses = []
     for rank in range(cp_world_size):
@@ -2044,7 +2201,7 @@ def _reference(query, cache, *, cp_world_size=1):
             visible_tokens = (
                 cache.shape[0] - query.shape[0] + query_index - rank
             ) // cp_world_size + 1
-            for variant, p_scale in enumerate((None, 1.0, _FP8_MAX)):
+            for variant, p_scale in enumerate((None, 1.0, _FP8_P_SCALE[get_gfx()])):
                 output, lse = ref_masked_attention(
                     query[query_index : query_index + 1],
                     local_cache,
@@ -2069,6 +2226,7 @@ def _reference(query, cache, *, cp_world_size=1):
 
 def _run_aiter_rank(case, *, persistent, return_lse, cp_world_size, cp_rank):
     query, cache, qo_indptr, kv_indptr, kv_indices, last_pages, scale = case
+    page_size = cache.shape[1]
     global_kv_indptr = kv_indptr if cp_world_size > 1 else None
     if cp_world_size > 1:
         kv_indices = kv_indices[cp_rank::cp_world_size].contiguous()
@@ -2092,7 +2250,7 @@ def _run_aiter_rank(case, *, persistent, return_lse, cp_world_size, cp_rank):
             1,
             query.dtype,
             cache.dtype,
-            _PAGE_SIZE,
+            page_size,
             q_len,
             q_len,
             1,
@@ -2107,7 +2265,7 @@ def _run_aiter_rank(case, *, persistent, return_lse, cp_world_size, cp_rank):
         kv_indices,
         last_pages,
         q_len,
-        _PAGE_SIZE,
+        page_size,
         1,
         _SOFTMAX_SCALE,
         q_scale=scale,
@@ -2156,10 +2314,17 @@ def test_mla_fp8_softmax_underflow(
     persistent=False,
     return_lse=False,
     cp_world_size=1,
+    page_size=_PAGE_SIZE,
 ):
     gfx = get_gfx()
-    if gfx != "gfx950":
-        print(f"Skipping: requires gfx950, got {gfx}")
+    if gfx not in _FP8_P_SCALE:
+        print(f"Skipping: requires gfx942 or gfx950, got {gfx}")
+        return
+    if gfx in _P_SCALED and (nhead, q_len, persistent, page_size) not in _P_SCALED[gfx]:
+        print(
+            f"Skipping: no P-scaled {gfx} kernel for "
+            f"{nhead=}, {q_len=}, {persistent=}, {page_size=}"
+        )
         return
     if cp_world_size > 1:
         persistent = True
@@ -2170,11 +2335,14 @@ def test_mla_fp8_softmax_underflow(
         "cp_world_size": cp_world_size,
     }
     print(
-        f"Case: {nhead=}, {q_len=}, {persistent=}, {return_lse=}, {cp_world_size=}",
+        f"Case: {nhead=}, {q_len=}, {persistent=}, {return_lse=}, {cp_world_size=}, "
+        f"{page_size=}",
         flush=True,
     )
     for long_tail in (False, True):
-        case = _make_case(long_tail=long_tail, nhead=nhead, q_len=q_len)
+        case = _make_case(
+            long_tail=long_tail, nhead=nhead, q_len=q_len, page_size=page_size
+        )
         output, lse = _run_aiter(case, **run_args)
         fp32, unscaled, scaled, expected_lse = _reference(
             case[0], case[1], cp_world_size=cp_world_size
@@ -2370,7 +2538,7 @@ parser.add_argument(
 parser.add_argument(
     "--softmax-underflow",
     action="store_true",
-    help="Run gfx950 FP8 persistent/LSE/CP uniform/long-tail checks (KV=2048, split=1).",
+    help="Run gfx942/gfx950 FP8 persistent/LSE/CP uniform/long-tail checks (KV=2048, split=1).",
 )
 parser.add_argument(
     "--cp-world-size",
@@ -2396,6 +2564,10 @@ def main():
             or any(nhead not in (16, 32) or q_len != 4 for nhead, q_len in args.nhead)
         ):
             parser.error("CP underflow requires -n 16,4 and/or 32,4 with -lse")
+        if args.block_size not in (1, 64) or (
+            args.cp_world_size > 1 and args.block_size != 1
+        ):
+            parser.error("Underflow checks use -blk 1, or -blk 64 without CP")
         for nhead, q_len in args.nhead:
             test_mla_fp8_softmax_underflow(
                 nhead=nhead,
@@ -2403,6 +2575,7 @@ def main():
                 persistent=True,
                 return_lse=args.return_lse,
                 cp_world_size=args.cp_world_size,
+                page_size=args.block_size,
             )
         return
     if args.cp_world_size != 1:
@@ -2457,6 +2630,8 @@ def main():
     test_mla_v1_0_kv_tail()
     aiter.logger.info("v1_0 KV tail end-to-end: passed")
     if get_gfx() == "gfx950":
+        test_mla_xcd_wave_cap()
+        aiter.logger.info("XCD wave cap re-cut on and off: passed")
         check_fp8_gqa16_multi_tile_batch(1)
         check_fp8_gqa16_multi_tile_batch(1, return_lse=True)
         aiter.logger.info("fp8 gqa16 qlen 1 multi-tile batch: passed")

@@ -76,6 +76,14 @@ def num_programs_fwd(x):
         return num_programs(x)
 
 
+def num_warps_fused_add_quant(blk_size):
+    # Triton replicates a row narrower than the workgroup across warps: each
+    # replica loads it, but only one stores residual_out, which may alias input
+    # or residual_in. Launch fewer than the default 4 warps for such a row.
+    warp_size = 64 if get_arch().startswith("gfx9") else 32
+    return max(1, min(4, blk_size // warp_size))
+
+
 def _use_gluon_rmsnorm(x: torch.Tensor, weight: torch.Tensor) -> bool:
     # TDM needs a unit inner stride, 16B-aligned base and row pitch, and a
     # contiguous weight; rows wider than the non-blocked cap stay on Triton.
@@ -185,6 +193,8 @@ def _rmsnorm_forward_with_add(
         rsigma,
         x.stride(0),
         out.stride(0),
+        residual_in.stride(0),
+        residual_out.stride(0),
         n_rows,
         n_cols,
         epsilon,
@@ -653,6 +663,8 @@ def rmsnorm2d_fwd_with_add_smoothquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
+        residual_in.stride(0),
+        residual_out.stride(0),
         n_rows,
         n_cols,
         epsilon,
@@ -660,6 +672,7 @@ def rmsnorm2d_fwd_with_add_smoothquant(
         IS_SMOOTH,
         blk_size,
         USE_BLOCKED,
+        num_warps=num_warps_fused_add_quant(blk_size),
     )
 
 
@@ -720,6 +733,8 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
         input.stride(0),
         out.stride(0),
         aux.stride(0) if USE_BLOCKED else None,
+        residual_in.stride(0),
+        residual_out.stride(0),
         n_rows,
         n_cols,
         epsilon,
@@ -727,6 +742,7 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
         IS_SMOOTH,
         blk_size,
         USE_BLOCKED,
+        num_warps=num_warps_fused_add_quant(blk_size),
     )
 
 

@@ -3,8 +3,8 @@
 """Legacy tuned rows as v2 plan-file rows (`tuned_plans`, `mode` "legacy").
 
 A legacy row gets one plan-file row per path taking its base call (its key with
-shuffled weights, no bias, no expert mask: `problem_of`), keyed as dispatch looks the
-call up. The structure is the one `match_row` puts the row on there; the candidates
+shuffled weights, no bias, no expert mask, gate/up interleaved where FlyDSL's fp8
+stage 1 needs it: `problem_of`), keyed as dispatch looks the call up. The structure is the one `match_row` puts the row on there; the candidates
 hold the cells dispatch reads, which `resolver.candidate_row` gives back (`cells`):
 each tunable segment's kernel (stage 1's kernelName1, stage 2's kernelName2, a 1-stage
 segment's kernelName1; a plain FlyDSL stage 1 before a layout GEMM2 as the twin it runs
@@ -38,6 +38,7 @@ from aiter.utility.tune_result import row_tag
 from .. import api, paths
 from ..segments.base import Params
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.flydsl import _fp8_gate_up_unsupported
 from ..segments.flydsl_fhmoe import (
     _config_has_mxfp8_fhmoe_contract,
     _config_has_mxfp8_fhmoe_geometry,
@@ -121,10 +122,13 @@ def _declares_mxfp8(fhmoe_table, args, gate_mode) -> bool:
 
 
 def problem_of(row, arch, cu_num, fhmoe_table=None):
-    """The `MoeProblem` of an input row (a dict of strings); `fhmoe_table`: the row is
-    an FHMoE key, of the dedicated table where dispatch reads it (the DSV4 I384
-    contract, or an fp8-weight contract the file `fhmoe_table` declares), which it
-    names as dispatch does (`tuned_table.FHMOE_TABLE`), whatever the file."""
+    """The `MoeProblem` of an input row (a dict of strings), gate and up interleaved
+    for fp8 activations with MXFP4 or MXFP8 weights on gfx950: FlyDSL's fp8 stage 1
+    reads only that layout, and legacy raises for the separated one
+    (`_fp8_gate_up_unsupported`). `fhmoe_table`: the row is an FHMoE key, of the
+    dedicated table where dispatch reads it (the DSV4 I384 contract, or an fp8-weight
+    contract the file `fhmoe_table` declares), which it names as dispatch does
+    (`tuned_table.FHMOE_TABLE`), whatever the file."""
     missing = [f for f in KEY_FIELDS if f not in row]
     if missing:
         raise ValueError(f"row without {missing}")
@@ -167,6 +171,10 @@ def problem_of(row, arch, cu_num, fhmoe_table=None):
             gate_mode=gate_mode,
             config_file=tuned_table.FHMOE_TABLE if dedicated else None,
         )
+    elif _fp8_gate_up_unsupported(
+        arch, args[8], q_dtype_a, args[7], GateMode.SEPARATED
+    ):
+        kwargs["gate_mode"] = GateMode.INTERLEAVE
     return api.problem_from_key(
         args, kwargs, arch, cu_num, fhmoe=fhmoe_table is not None
     )

@@ -32,6 +32,7 @@ _ADDRESS_ARGS = (
     "arg_bias",
     "arg_quant_scale",
     "arg_ep_row_map",
+    "arg_loc_phase",
 )
 
 
@@ -280,3 +281,44 @@ def test_fold_m128_specialization_and_guards(dispatch, monkeypatch):
     with pytest.raises(ValueError, match="native gfx1250"):
         launch()
     assert len(launches) == 4
+
+
+def test_fold_m128_keeps_placed_reads_and_owns_the_grid(monkeypatch):
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import iod_locality as iod
+
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setenv("AITER_IOD_PLACE", "1")
+    monkeypatch.setenv("AITER_MOE_LOC_PW", "512")
+    data = torch.empty(1, dtype=torch.uint8)
+    ends = torch.empty(1, dtype=torch.int32)
+    phase = torch.empty(4 * iod.ENTRY, dtype=torch.int32)
+    monkeypatch.setattr(iod, "_PLACED", {data.data_ptr(): (phase, data, 1024, 1024)})
+    grids = []
+
+    def capture(exe, *args, specialization_key):
+        opts = inspect.signature(exe.func).bind(*args).arguments
+        assert opts["b_placed"] == 1
+        grids.append((opts["loc_sched"], opts["persistent_workers"]))
+
+    monkeypatch.setattr(grouped, "_run_compiled", capture)
+    for fold in (False, True):
+        grouped.flydsl_grouped_gemm_a8w4_masked(
+            data,
+            data,
+            data,
+            data,
+            data,
+            ends,
+            n_experts=1,
+            contiguous_m=512,
+            N=1024,
+            K=1024,
+            tile_m=128,
+            a_is_fp4=1,
+            persistent_workers=8,
+            waves_per_tensor_tdm=4,
+            stream=0,
+            fold_m128=fold,
+        )
+    assert grids == [(1, 512), (0, 8)]

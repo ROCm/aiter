@@ -255,6 +255,17 @@ def flydsl_grouped_gemm_a8w4_masked(
     stage = (1 if stage1_act else 2) if gemm_stage is None else gemm_stage
     if stage not in (1, 2):
         raise ValueError("gemm_stage must be 1 or 2")
+    # A weight placed by moe_shuffle_weight_scale at load time (iod_locality,
+    # gfx1250 only) holds only the placed layout, so it is always read placed;
+    # iod_locality.mode picks the schedule, which a cluster width its domain
+    # runs do not hold whole leaves to the stock grid.
+    from .iod_locality import lookup, schedule_fits
+    from .iod_locality import mode as iod_mode
+
+    loc_phase, b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
+    iod_loc = 0
+    if loc_phase is not None and schedule_fits(tile_n, cluster_n, loc_group):
+        iod_loc = iod_mode()
     cluster_m = _select_cluster_m(cluster_m, cluster_n, stage == 1)
     if m_align:
         # A tile skipped for starting in an expert's padding never reaches the
@@ -276,9 +287,11 @@ def flydsl_grouped_gemm_a8w4_masked(
     if persistent_workers:
         if cluster_m != 1:
             raise ValueError("persistent workers require cluster_m=1")
-        if stage2_scatter is not None and stage2_scatter.combine_quant_bits:
+        quant_wire = stage2_scatter is not None and stage2_scatter.combine_quant_bits
+        if quant_wire and iod_loc not in (1, 2):
             raise ValueError(
-                "persistent EP scatter requires an unquantized combine wire"
+                "a tuned persistent EP scatter grid is for an unquantized "
+                "combine wire; the IOD schedule sets its own"
             )
         persistent_workers = (
             (persistent_workers + cluster_n - 1) // cluster_n * cluster_n
@@ -297,7 +310,10 @@ def flydsl_grouped_gemm_a8w4_masked(
     tdm_as_in_prologue = _select_bool_env(
         "AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue
     )
+    loc_sched = 0
     if fold_m128:
+        # Keep the placed weight and phase table, but let the mixed grid
+        # enumerate its two tile widths with the caller's worker count.
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         if get_gfx_runtime() != "gfx1250":
@@ -358,6 +374,43 @@ def flydsl_grouped_gemm_a8w4_masked(
                 )
         elif stage1_act or stage1_quant_out or row_major_ascale:
             raise ValueError("fold_m128 GEMM2 needs M128 scales and BF16 output")
+    elif iod_loc in (1, 2):
+        # The EP scatter supports the persistent domain schedule on every
+        # wire (a quantized one retires each tile's stores before the next).
+        loc_sched = iod_loc
+        # The domain schedule walks its own task list, so a row's contiguous
+        # chunks (and the resident B they carry) give way to it.
+        persistent_contiguous_chunks = reuse_resident_b = 0
+        # Workgroups in all, four per CU by default: fewer leave the tail
+        # of the per-domain task list on too few CUs (measured on 256 CUs,
+        # no cluster: 512 -> 73 us, 1024 -> 68.5 us, 2048 -> 68.5 us).
+        pw = int(os.environ.get("AITER_MOE_LOC_PW", "0"))
+        if not pw:
+            from aiter.jit.utils.chip_info import get_cu_num
+
+            pw = 4 * int(get_cu_num())
+        # The grid's x extent, whole groups of 8 clusters.
+        step = 8 * cluster_n
+        persistent_workers = max(step, pw // cluster_m // step * step)
+        if cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW"):
+            # An M x N cluster waits for cluster_m * cluster_n free CUs: give
+            # each at most one task, enough clusters for the busier domain's
+            # worst case, so the dispatcher balances them (persistent 4x4 ran
+            # GEMM1 ~30 us behind the stock grid, DSR1 EP4 tpr 8192).
+            from .iod_locality import domain_tile, schedule_run
+
+            m_tiles = -(-int(contiguous_m) // tile_m)
+            n_mu = -(-m_tiles // cluster_m)
+            _, _, busiest = domain_tile(
+                0,
+                0,
+                n_mu,
+                n_tiles,
+                schedule_run(tile_n, cluster_n, loc_group),
+                cluster_n,
+                lambda c, a, b: a if c else b,
+            )
+            persistent_workers = step * max(1, -(-busiest // 4))
     rolled_drain = int(rolled_drain)
     if rolled_drain not in (0, 1):
         raise ValueError("rolled_drain must be 0 or 1")
@@ -425,6 +478,8 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(m_align),
         int(k_waves),
         int(bool(post_gemm2_rmsnorm)),
+        b_placed,
+        loc_sched,
     )
     expert_tile_map_ptr = ptr_arg(
         m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
@@ -463,17 +518,20 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
+        ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
+        loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,
         specialization_key=(
-            int(N),
             gemm_spec,
             route_spec,
             quant_spec,
             tdm_spec,
             ep_spec,
             layout_spec,
+            loc_group,
             moe_spec,
+            int(N),
         ),
     )
     return out
