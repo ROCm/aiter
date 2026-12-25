@@ -587,7 +587,9 @@ def _compile_stage1(
             if L1S
             else comm.spin_until_ge_i64_system_rx
         )
-        # L1S (uncached windows): acquire clears L1 only; release only drains this wave's stores.
+        # L1S (uncached windows): the acquire is invalidate_l1, which does not drop lines this CU
+        # already holds (peer words a CTA may re-read use comm.load_i32_published); the
+        # release only drains this wave's stores.
         _acquire_fence = comm.invalidate_l1 if L1S else comm.fence_system_acquire
         _release_fence = comm.publish_uncached if L1S else comm.fence_system_release
 
@@ -602,6 +604,17 @@ def _compile_stage1(
             if wave == fx.Int32(0):
                 _acquire_fence()
             gpu.barrier()
+
+        def _peer_map_load(dest, index):
+            """Read slot ``index`` of GPU ``dest``'s expert_tile_map with sc0 | sc1.
+
+            Another source GPU publishes a group's slot while this CTA may already
+            hold its cache line from an earlier batch: the slots of one expert are
+            adjacent and a hot expert's groups are resolved over several batches.
+            A plain load after the map_ready spin can return the group base from two
+            forwards back (the map has one plane per generation parity, never cleared).
+            """
+            return comm.load_i32_published(_peer_addr(dest, "expert_tile_map"), index)
 
         def peer_local_addr(name, peer):
             # RX/credit/request arrays omit this node; their full allocation
@@ -1444,14 +1457,7 @@ def _compile_stage1(
                                 + fx.Int64(m) * 8,
                                 generation,
                             )
-                            ph = buffer_ops.buffer_load(
-                                buffer_ops.create_buffer_resource_from_addr(
-                                    _peer_addr(dest, "expert_tile_map")
-                                ),
-                                m,
-                                vec_width=1,
-                                dtype=T.i32,
-                            )
+                            ph = _peer_map_load(dest, m)
                         _gb_st(
                             mo_j * fx.Int32(LOCAL_EXPERTS) + fx.Int32(_GB_PH) + mo_e,
                             ph,
@@ -1472,14 +1478,10 @@ def _compile_stage1(
                     - fx.Int32(1)
                 ) // fx.Int32(GROUP_ROWS)
                 if (g_row > g_0) & (g_row < g_end):
-                    pbase = buffer_ops.buffer_load(
-                        buffer_ops.create_buffer_resource_from_addr(
-                            _peer_addr(dest, "expert_tile_map")
-                        ),
+                    pbase = _peer_map_load(
+                        dest,
                         (le + fx.Int32(_EO)) * fx.Int32(max_tiles_per_expert)
                         + g_row * fx.Int32(G),
-                        vec_width=1,
-                        dtype=T.i32,
                     )
                 grow = (pbase + (row_slot // fx.Int32(BM)) % fx.Int32(G)) * fx.Int32(
                     BM
@@ -1565,14 +1567,10 @@ def _compile_stage1(
                             _gb_ld(fx.Int32(_GB_PH + LOCAL_EXPERTS) + tx),
                         )
                         if (tr_group > tr_g0) & (tr_group < tr_g1):
-                            tr_ph = buffer_ops.buffer_load(
-                                buffer_ops.create_buffer_resource_from_addr(
-                                    _peer_addr(dest, "expert_tile_map")
-                                ),
+                            tr_ph = _peer_map_load(
+                                dest,
                                 (tx + fx.Int32(_EO)) * fx.Int32(max_tiles_per_expert)
                                 + tr_group * fx.Int32(G),
-                                vec_width=1,
-                                dtype=T.i32,
                             )
                         tr_old = fx.Int32(
                             comm.atomic_add_system(
@@ -2380,7 +2378,10 @@ def _compile_stage1(
                         )
                     # Only EOS-based termination needs the final allocation
                     # count here. A ready entry is generation tagged; the
-                    # payload/metadata acquire remains below before GMM1.
+                    # acquire below precedes GMM1. Under L1S it is invalidate_l1,
+                    # which does not drop lines this CU already holds, so GMM1
+                    # reads the peer-published metadata and A scales with
+                    # comm.load_i32_published.
                     rq_in = rq_st == fx.Int32(1)
                     if rq_st == fx.Int32(3):
                         _acquire_fence()
