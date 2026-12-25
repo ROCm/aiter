@@ -81,7 +81,9 @@ class Entry:
     ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
     every tile edge; ``edges``: ``module:fn`` of extra replay points
     (``fn(signature, arch, cu_num)``); ``archs``: archs with a replay
-    (empty: all);
+    (empty: all). For coupled shapes, ``variants`` is a ``module:fn`` yielding
+    additional zero-argument calls from (signature, arch, cu_num) instead of
+    varying a single token dimension.
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -98,6 +100,7 @@ class Entry:
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
     edges: str | None = None
+    variants: str | None = None
     tiles: bool = False
     archs: tuple = ()
     prepare: str | None = None
@@ -149,8 +152,14 @@ def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
     unknown = [p for p in entry.parameters() if p not in parameters]
     if unknown:
         raise TypeError(f"the entry {name!r} declares unknown {', '.join(unknown)}")
-    if kind == "call" and not entry.tokens:
+    if kind == "call" and not (entry.tokens or entry.variants):
         raise TypeError(f"the entry {name!r} declares no token parameter")
+    if entry.variants and (
+        kind != "call" or entry.tokens or entry.tiles or entry.edges
+    ):
+        raise TypeError(
+            f"the entry {name!r} must use only one shape expansion strategy"
+        )
     if any(p not in entry.tokens for p, _ in entry.pads):
         raise TypeError(f"the entry {name!r} pads a non-token parameter")
     known = ENTRIES.get(name)
@@ -610,7 +619,7 @@ def _call_device(entry: Entry, bound: dict) -> int | None:
     the current device."""
     import torch
 
-    for arg in entry.tokens:
+    for arg in (bound if entry.variants else entry.tokens):
         value = bound.get(arg)
         if isinstance(value, torch.Tensor) and value.device.type == "cuda":
             return value.device.index
