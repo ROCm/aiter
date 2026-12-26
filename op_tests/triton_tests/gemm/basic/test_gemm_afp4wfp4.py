@@ -279,6 +279,33 @@ def test_gemm_afp4_wfp4(
         triton.testing.assert_close(torch_out, triton_out)
 
 
+# K = 1536 and 2176 end the K loop (BLOCK_SIZE_K 1024, num_stages 3 on gfx950 for M <= 32) in a
+# masked tile after one and after two full tiles: the two tails that no earlier tile has primed.
+@pytest.mark.parametrize("M, N, K", [(32, 5120, 1536), (16, 5120, 2176)])
+def test_gemm_afp4_wfp4_masked_k_tail_ignores_stale_lds(M: int, N: int, K: int):
+    """The masked K tail must read `other`, not LDS left behind by an earlier kernel."""
+    dtype = torch.bfloat16
+    # An even-K GEMM of the same M with all-0xFF operands (e8m0 NaN scales) fills the LDS
+    # buffers that the masked tail of the real GEMM maps to. Its 4 * N columns cover every CU.
+    Np, Kp = 4 * N, 4096
+    nan_x = torch.full((M, Kp // 2), 0xFF, dtype=torch.uint8, device="cuda")
+    nan_w = torch.full((Np, Kp // 2), 0xFF, dtype=torch.uint8, device="cuda")
+    nan_x_scales = torch.full(
+        (Kp // SCALE_GROUP_SIZE, M), 0xFF, dtype=torch.uint8, device="cuda"
+    ).T
+    nan_w_scales = torch.full(
+        (Kp // SCALE_GROUP_SIZE, Np), 0xFF, dtype=torch.uint8, device="cuda"
+    ).T
+    x, w, _, x_scales, w_scales, _, _, _, y = generate_gemm_afp4wfp4_inputs(
+        M, N, K, dtype
+    )
+    torch_out = run_torch(x, w, x_scales, w_scales, dtype).to(dtype)
+    for _ in range(3):
+        triton_gemm_afp4wfp4(nan_x, nan_w, nan_x_scales, nan_w_scales, dtype)
+        triton_out = triton_gemm_afp4wfp4(x, w, x_scales, w_scales, dtype, y)
+        triton.testing.assert_close(torch_out, triton_out)
+
+
 @pytest.mark.parametrize("M, N, K", [(1, 10240, 8192), (64, 8192, 28672)])
 def test_gemm_afp4_wfp4_preshuffle_splitk(M: int, N: int, K: int):
     if UNSHUFFLED_TRITON_ONLY:
