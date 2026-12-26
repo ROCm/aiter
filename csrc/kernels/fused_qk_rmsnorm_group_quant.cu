@@ -9,10 +9,13 @@
 #include "aiter_hip_common.h"
 #include "aiter_opus_plus.h"
 #include "mx_quant_utils.h"
+#include "mxfp8_group32_store.h"
 #include "aiter_dispatch.h"
 #include "aiter_stream.h"
 #include "fused_qk_rmsnorm_group_quant.h"
 #include "rocprim/rocprim.hpp"
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace aiter {
@@ -28,7 +31,8 @@ template <typename DTYPE_I,
           bool NO_QUANT = false,
           bool PER_TOKEN_QUANT = false,
           bool interleave = false,
-          bool E8M0_SCALE = false>
+          bool E8M0_SCALE = false,
+          bool FLOOR_1E30 = false>
 __global__ void fused_qk_rmsnorm_group_quant_kernel(
     DTYPE_O* __restrict__ q_out_quantized,
     void* __restrict__ q_out_scale,
@@ -232,6 +236,52 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
 
     if(is_x1)
     {
+#if defined(__gfx950__)
+        constexpr bool kFastMxfp8Store =
+            FLOOR_1E30 && E8M0_SCALE && !NO_QUANT &&
+            std::is_same_v<DTYPE_I, opus::bf16_t> &&
+            std::is_same_v<DTYPE_O, opus::fp8_t> &&
+            thread_data_size == 8 && ReduceThreadSize == 4 &&
+            num_load_inst == 1 && !interleave;
+#else
+        constexpr bool kFastMxfp8Store = false;
+#endif
+        bool fast_stored = false;
+        if constexpr(kFastMxfp8Store)
+        {
+            if(out1_scale_col_stride == 1 && (n1 % 32 == 0))
+            {
+                if(row_active)
+                {
+                    vec_i rounded_i;
+                    #pragma unroll
+                    for(int i = 0; i < thread_data_size; ++i)
+                    {
+                        rounded_i[i] = opus::cast<DTYPE_I>(thread_data_f[i]);
+                    }
+                    if constexpr(OUTPUT_UNQUANT)
+                    {
+                        auto out_u_ptr = out1_unquant + idx * static_cast<int64_t>(out1_unquant_stride);
+                        auto out_u_buffer = opus::make_gmem<DTYPE_I>(out_u_ptr, oob_i * sizeof(DTYPE_I));
+                        store_vector<DTYPE_I, DTYPE_I, thread_data_size, RT, false,
+                                     interleave_size, num_load_inst, DTYPE_I>(
+                            out_u_buffer, rounded_i, row_offset);
+                    }
+                    auto out_q_ptr = out1_q + idx * static_cast<int64_t>(out1_q_stride);
+                    auto codes = opus::make_gmem<uint8_t>(
+                        reinterpret_cast<uint8_t*>(out_q_ptr), n1 * sizeof(uint8_t));
+                    auto scales = opus::make_gmem<uint8_t>(
+                        reinterpret_cast<uint8_t*>(out1_scale) +
+                            idx * static_cast<int64_t>(out1_scale_row_stride),
+                        (n1 / 32) * sizeof(uint8_t));
+                    aiter::store_mxfp8_group32<1, true>(codes, scales, rounded_i, row_offset, n1);
+                }
+                fast_stored = true;
+            }
+        }
+
+        if(!fast_stored)
+        {
         if constexpr(OUTPUT_UNQUANT)
         {
             if(row_active)
@@ -260,7 +310,8 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
                     thread_data_f[i] = opus::cast<float>(opus::cast<DTYPE_I>(thread_data_f[i]));
                 }
             }
-            float thread_max = row_active ? 1e-10f : 0.0f;
+            constexpr float kQuantAmaxFloor = FLOOR_1E30 ? 1e-30f : 1e-10f;
+            float thread_max = row_active ? kQuantAmaxFloor : 0.0f;
             if(row_active)
             {
                 if constexpr(thread_data_size % 2 == 0)
@@ -331,7 +382,7 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
                     }
                 }
             }
-            if constexpr(!std::is_same_v<DTYPE_O, opus::fp4_t>)
+            if constexpr(!std::is_same_v<DTYPE_O, opus::fp4_t> && !FLOOR_1E30)
             {
                 asm volatile("v_rcp_f32 %0, %1" : "=v"(quant_scale) : "v"(quant_scale));
             }
@@ -352,8 +403,10 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
                              interleave,
                              interleave_size,
                              num_load_inst,
-                             DTYPE_O>(out_q_buffer, thread_data_f, store_row_offset, inv_scale);
+                             DTYPE_O,
+                             FLOOR_1E30>(out_q_buffer, thread_data_f, store_row_offset, inv_scale);
             }
+        }
         }
     }
     else
@@ -552,10 +605,65 @@ __global__ void fused_qk_rmsnorm_group_quant_kernel(
 #define FUSED_RMSNORM_FP8_GROUP_QUANT_DISPATCH(BlockSize, thread_data_size, ReduceThreadSize, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V, NO_QUANT_V) \
     FUSED_RMSNORM_GROUP_QUANT_RUNTIME_DISPATCH(BlockSize, thread_data_size, ReduceThreadSize, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V, NO_QUANT_V)
 
+#define FUSED_RMSNORM_QUANT_KERNEL_IMPL_FLOOR1E30_(BlockSize, thread_data_size, ReduceThreadSize, OUTPUT_UNQUANT) \
+    do {                                                                                                          \
+        using DTYPE_I = opus::bf16_t;                                                                             \
+        dim3 grid(m, grid_y);                                                                                     \
+        dim3 block(BlockSize);                                                                                    \
+        fused_qk_rmsnorm_group_quant_kernel<DTYPE_I,                                                              \
+                                            opus::fp8_t,                                                          \
+                                            BlockSize,                                                            \
+                                            thread_data_size,                                                     \
+                                            ReduceThreadSize,                                                     \
+                                            false,                                                                \
+                                            OUTPUT_UNQUANT,                                                       \
+                                            false,                                                                \
+                                            false,                                                                \
+                                            false,                                                                \
+                                            false,                                                                \
+                                            true,                                                                 \
+                                            true><<<grid, block, 0, stream>>>(                                    \
+            reinterpret_cast<opus::fp8_t*>(out1_quantized.data_ptr()),                                            \
+            out1_scale.data_ptr(),                                                                                \
+            reinterpret_cast<DTYPE_I*>(out1_unquantized.data_ptr()),                                              \
+            reinterpret_cast<DTYPE_I*>(out2.data_ptr()),                                                          \
+            reinterpret_cast<DTYPE_I*>(out_res1.data_ptr()),                                                      \
+            reinterpret_cast<const DTYPE_I*>(inp1.data_ptr()),                                                    \
+            reinterpret_cast<const DTYPE_I*>(x2.data_ptr()),                                                      \
+            reinterpret_cast<const DTYPE_I*>(res1_ptr),                                                           \
+            reinterpret_cast<const DTYPE_I*>(inp1_weight.data_ptr()),                                             \
+            reinterpret_cast<const DTYPE_I*>(x2_weight.data_ptr()),                                               \
+            inp1_epsilon,                                                                                         \
+            x2_epsilon,                                                                                           \
+            m,                                                                                                    \
+            n1,                                                                                                   \
+            n2,                                                                                                   \
+            inp1_stride,                                                                                          \
+            inp2_stride,                                                                                          \
+            res1_stride,                                                                                          \
+            out1_q_stride,                                                                                        \
+            out1_scale_row_stride,                                                                                \
+            out1_scale_col_stride,                                                                                \
+            out1_u_stride,                                                                                        \
+            out2_stride,                                                                                          \
+            out_res1_stride,                                                                                      \
+            group_size);                                                                                          \
+    } while(0)
+
 // E8M0 scales: interleave off, as the group-quant variants. No-quant never selects E8M0, so it
 // reuses the FP32 instantiation.
 #define FUSED_RMSNORM_FP8_E8M0_GROUP_QUANT_DISPATCH(BlockSize, thread_data_size, ReduceThreadSize, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V, NO_QUANT_V) \
-    FUSED_RMSNORM_QUANT_KERNEL_IMPL_(opus::fp8_t, BlockSize, thread_data_size, ReduceThreadSize, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V, NO_QUANT_V, false, false, !(NO_QUANT_V))
+    do {                                                                                                                                                     \
+        if constexpr(!(NO_QUANT_V) && !(ADD_RESIDUAL) && !(GEMMA_NORM_V) && ((ReduceThreadSize) * (thread_data_size) == 32))                                 \
+        {                                                                                                                                                    \
+            if(floor_1e30)                                                                                                                                   \
+            {                                                                                                                                                \
+                FUSED_RMSNORM_QUANT_KERNEL_IMPL_FLOOR1E30_(BlockSize, thread_data_size, ReduceThreadSize, OUTPUT_UNQUANT);                                   \
+                break;                                                                                                                                       \
+            }                                                                                                                                                \
+        }                                                                                                                                                    \
+        FUSED_RMSNORM_QUANT_KERNEL_IMPL_(opus::fp8_t, BlockSize, thread_data_size, ReduceThreadSize, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V, NO_QUANT_V, false, false, !(NO_QUANT_V)); \
+    } while(0)
 
 #define FUSED_RMSNORM_FP8_PER_TOKEN_QUANT_DISPATCH(BlockSize, thread_data_size, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V) \
     FUSED_RMSNORM_QUANT_KERNEL_IMPL_(opus::fp8_t, BlockSize, thread_data_size, 1, ADD_RESIDUAL, OUTPUT_UNQUANT, GEMMA_NORM_V, false, true, true, false)
@@ -666,8 +774,15 @@ void fused_qk_rmsnorm_group_quant(
     std::optional<aiter_tensor_t> q_residual,
     int64_t group_size,
     bool transpose_scale,
-    bool gemma_norm)
+    bool gemma_norm,
+    bool floor_1e30)
 {
+    std::optional<aiter_detail::AiterThrowGuard> floor_throw_guard;
+    if(floor_1e30)
+    {
+        floor_throw_guard.emplace();
+    }
+
     // q / q_weight / q_epsilon are surfaced as std::optional only so the pybind-generated
     // Python signature is valid (default-arg ordering is preserved for the existing public
     // interface). They are still required at runtime.
@@ -757,8 +872,25 @@ void fused_qk_rmsnorm_group_quant(
                 inp1.size(1),
                 ", got ",
                 inp1_weight.numel());
-    const int m = inp1.size(0);
-    const int n1 = inp1.size(1);
+    constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    const int64_t m_i64 = inp1.size(0);
+    const int64_t n1_i64 = inp1.size(1);
+    if(floor_1e30)
+    {
+        AITER_CHECK(m_i64 >= 0 && m_i64 <= kMaxInt,
+                    __func__,
+                    " floor_1e30 requires m in [0, INT_MAX], got ",
+                    m_i64);
+        AITER_CHECK(n1_i64 > 0 && n1_i64 <= kMaxInt,
+                    __func__,
+                    " floor_1e30 requires n1 in (0, INT_MAX], got ",
+                    n1_i64);
+        AITER_CHECK(inp1.stride(0) <= kMaxInt,
+                    __func__,
+                    " floor_1e30 requires q stride(0) <= INT_MAX");
+    }
+    const int m = static_cast<int>(m_i64);
+    const int n1 = static_cast<int>(n1_i64);
     const bool per_token_quant = (!no_quant && group_size == 0);
 
     // In no-quant mode the placeholder DTYPE_O is fp8 (kernel won't dereference quant outputs/scale).
@@ -886,6 +1018,15 @@ void fused_qk_rmsnorm_group_quant(
     bool has_second_input = inp2.has_value();
     bool has_residual = res1.has_value();
     bool output_unquantized_inp1 = out1_unquantized_opt.has_value();
+    bool floor_is_gfx950 = false;
+    if(floor_1e30)
+    {
+        AITER_CHECK(quant_e8m0 && group_size == 32 && !has_residual && !gemma_norm &&
+                        inp1.dtype() == AITER_DTYPE_bf16,
+                    __func__,
+                    " floor_1e30 requires E8M0 scale, group_size=32, no residual, "
+                    "gemma_norm=false, and bf16 input");
+    }
 
     aiter_tensor_t out1_unquantized =
         output_unquantized_inp1 ? out1_unquantized_opt.value() : dummy;
@@ -999,6 +1140,140 @@ void fused_qk_rmsnorm_group_quant(
         inp2_stride = inp1_stride;
     }
 
+    if(floor_1e30)
+    {
+        AITER_CHECK(inp1_weight.device_id == inp1.device_id &&
+                        out1_quantized.device_id == inp1.device_id &&
+                        out1_scale.device_id == inp1.device_id,
+                    __func__,
+                    " floor_1e30 requires all tensors on q device");
+        AITER_CHECK(out1_quantized.stride(0) <= kMaxInt &&
+                        out1_scale.stride(0) <= kMaxInt &&
+                        out1_scale.stride(1) <= kMaxInt,
+                    __func__,
+                    " floor_1e30 requires output and scale strides <= INT_MAX");
+        if(output_unquantized_inp1)
+        {
+            AITER_CHECK(out1_unquantized.device_id == inp1.device_id,
+                        __func__,
+                        " floor_1e30 requires q_out_unquantized on q device");
+            AITER_CHECK(out1_unquantized.stride(0) <= kMaxInt,
+                        __func__,
+                        " floor_1e30 requires q_out_unquantized stride(0) <= INT_MAX");
+        }
+        if(has_second_input)
+        {
+            const int64_t n2_i64 = x2.size(1);
+            AITER_CHECK(n2_i64 > 0 && n2_i64 <= kMaxInt,
+                        __func__,
+                        " floor_1e30 requires n2 in (0, INT_MAX], got ",
+                        n2_i64);
+            AITER_CHECK(x2.device_id == inp1.device_id &&
+                            x2_weight.device_id == inp1.device_id &&
+                            out2.device_id == inp1.device_id,
+                        __func__,
+                        " floor_1e30 requires k, k_weight, and k_out on q device");
+            AITER_CHECK(x2.stride(0) <= kMaxInt && out2.stride(0) <= kMaxInt,
+                        __func__,
+                        " floor_1e30 requires k and k_out stride(0) <= INT_MAX");
+        }
+        {
+            HipDeviceGuard device_guard(inp1.device_id);
+            static SynchronizedCache<int, bool> is_gfx950_cache;
+            floor_is_gfx950 = is_gfx950_cache.get_or_create(
+                inp1.device_id, []() { return get_gpu_arch() == "gfx950"; });
+            AITER_CHECK(floor_is_gfx950, __func__, " floor_1e30 requires gfx950");
+        }
+        if(m_i64 > 0)
+        {
+            // Same-stride row checks allow disjoint Q/K slices of a fused QKV tensor.
+            // Each unquantized output may alias its own input exactly.
+            auto span_2d = [](int64_t rows, int64_t cols, int64_t s0, int64_t s1, size_t esz) {
+                const size_t last = static_cast<size_t>(rows - 1) * static_cast<size_t>(s0) +
+                                    static_cast<size_t>(cols - 1) * static_cast<size_t>(s1) + 1;
+                return last * esz;
+            };
+            auto rows_overlap = [m_i64](const void* a_ptr,
+                                        int64_t a_sb,
+                                        size_t a_w,
+                                        size_t a_span,
+                                        const void* b_ptr,
+                                        int64_t b_sb,
+                                        size_t b_w,
+                                        size_t b_span) -> bool {
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(a_ptr);
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(b_ptr);
+                const bool a_lo = (a0 <= b0);
+                const uintptr_t d = a_lo ? (b0 - a0) : (a0 - b0);
+                const size_t lo_w = a_lo ? a_w : b_w;
+                const size_t hi_w = a_lo ? b_w : a_w;
+                const size_t lo_span = a_lo ? a_span : b_span;
+                if(d >= lo_span)
+                    return false;
+                if(m_i64 == 1 || a_sb <= 0 || a_sb != b_sb)
+                    return true;
+                const size_t sb = static_cast<size_t>(a_sb);
+                const size_t q = d / sb;
+                const size_t rem = d % sb;
+                if(rem < lo_w)
+                    return true;
+                return (q + 1 < static_cast<size_t>(m_i64)) && (rem + hi_w > sb);
+            };
+            const int64_t oq_sb = out1_quantized.stride(0);
+            const size_t oq_w = static_cast<size_t>(n1_i64);
+            const size_t oq_span = span_2d(m_i64, n1_i64, oq_sb, 1, 1);
+            const size_t os_span =
+                span_2d(m_i64, out1_scale.size(1), out1_scale_row_stride, out1_scale_col_stride, 1);
+            AITER_CHECK(!rows_overlap(out1_quantized.data_ptr(), oq_sb, oq_w, oq_span,
+                                      out1_scale.data_ptr(), -1, 0, os_span),
+                        __func__,
+                        " floor_1e30 output overlap between q_out_quantized and q_out_scale");
+            if(output_unquantized_inp1)
+            {
+                const int64_t ou_sb = out1_unquantized.stride(0) * 2;
+                const size_t ou_w = static_cast<size_t>(n1_i64) * 2;
+                const size_t ou_span = span_2d(m_i64, n1_i64, out1_unquantized.stride(0), 1, 2);
+                AITER_CHECK(!rows_overlap(out1_unquantized.data_ptr(), ou_sb, ou_w, ou_span,
+                                          out1_quantized.data_ptr(), oq_sb, oq_w, oq_span) &&
+                                !rows_overlap(out1_unquantized.data_ptr(), ou_sb, ou_w, ou_span,
+                                              out1_scale.data_ptr(), -1, 0, os_span),
+                            __func__,
+                            " floor_1e30 q_out_unquantized must not overlap quantized outputs");
+            }
+            if(has_second_input)
+            {
+                const int64_t k_sb = out2.stride(0) * 2;
+                const size_t k_w = static_cast<size_t>(x2.size(1)) * 2;
+                const size_t k_span = span_2d(m_i64, x2.size(1), out2.stride(0), 1, 2);
+                AITER_CHECK(!rows_overlap(out2.data_ptr(), k_sb, k_w, k_span,
+                                          out1_quantized.data_ptr(), oq_sb, oq_w, oq_span) &&
+                                !rows_overlap(out2.data_ptr(), k_sb, k_w, k_span,
+                                              out1_scale.data_ptr(), -1, 0, os_span),
+                            __func__,
+                            " floor_1e30 k_out must not overlap quantized outputs");
+                if(output_unquantized_inp1)
+                {
+                    const int64_t ou_sb = out1_unquantized.stride(0) * 2;
+                    const size_t ou_w = static_cast<size_t>(n1_i64) * 2;
+                    const size_t ou_span =
+                        span_2d(m_i64, n1_i64, out1_unquantized.stride(0), 1, 2);
+                    AITER_CHECK(!rows_overlap(out1_unquantized.data_ptr(), ou_sb, ou_w, ou_span,
+                                              out2.data_ptr(), k_sb, k_w, k_span),
+                                __func__,
+                                " floor_1e30 q_out_unquantized and k_out must not overlap");
+                    const int64_t ki_sb = x2.stride(0) * 2;
+                    const size_t ki_span = span_2d(m_i64, x2.size(1), x2.stride(0), 1, 2);
+                    AITER_CHECK(!rows_overlap(out1_unquantized.data_ptr(), ou_sb, ou_w, ou_span,
+                                              x2.data_ptr(), ki_sb, k_w, ki_span),
+                                __func__,
+                                " floor_1e30 q_out_unquantized must not overlap k input");
+                }
+            }
+        }
+        if(m_i64 == 0)
+            return;
+    }
+
     AITER_CHECK(n1 <= 8192 && (!has_second_input || n2 <= 8192),
                 __func__,
                 " fused kernel only supports n1/n2 <= 8192, got n1=",
@@ -1095,7 +1370,7 @@ void fused_qk_rmsnorm_group_quant(
         }
         else if(max_n <= 2048)
         {
-            if(get_gpu_arch() == "gfx950" && has_residual && group_size <= WARP_SIZE * 8)
+            if((floor_is_gfx950 || (has_residual && get_gpu_arch() == "gfx950")) && group_size <= WARP_SIZE * 8)
             {
                 DISPATCH_REDUCE_THREAD_SIZE_(FUSED_RMSNORM_FP8_GROUP_QUANT_DISPATCH, 256, 8);
             }
