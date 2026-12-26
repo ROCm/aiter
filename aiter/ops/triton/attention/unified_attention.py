@@ -789,7 +789,10 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     route = get_unified_attention_config("kv_split", params, backend=backend)
     max_seqlen_k_2d = route.get("USE_2D_MAX_SEQLEN_K", 512)
     gate_div = route.get("USE_2D_PRGM_GATE_DIV", 1)
-    gate = params.target_num_prgms // gate_div
+    # USE_2D_PRGM_GATE_MUL raises the gate where 3D stays faster on a full 2D grid:
+    # a verify whose 2D blocks hold one query each reads its context once per query.
+    gate_mul = route.get("USE_2D_PRGM_GATE_MUL", 1)
+    gate = params.target_num_prgms * gate_mul // gate_div
     if DEVICE_ARCH == "gfx1100" and "USE_2D_PRGM_GATE_DIV" not in route:
         # On gfx1100 the 3D split-KV kernel only pays off while the 2D launch
         # is too small to fill the machine; past that the extra segment traffic
@@ -889,7 +892,8 @@ def unified_attention(
     0.90-1.01x of deterministic=False at head size 64 and 128 for prefills of 1024
     tokens or more. Short or low-program prefills over a long cached prefix can be
     over 10x slower than deterministic=False. The default path uses the 3d split-KV
-    kernel when max_seqlen_k > 512 and the 2d grid has at most 4 x num_sms programs.
+    kernel when max_seqlen_k > 512 and the 2d grid has at most 4 x num_sms programs,
+    or more programs where the kv_split config sets USE_2D_PRGM_GATE_MUL.
     Deterministic mode never splits the KV range, so few programs each read the full
     KV range.
     """
@@ -1100,6 +1104,15 @@ def unified_attention(
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
         deterministic=deterministic,
     )
+
+    # The gfx950 Gluon kernel rejects some shapes, which then run the Triton kernels:
+    # route them with the Triton table too.
+    if (
+        DEVICE_ARCH == "gfx950"
+        and backend == "gluon"
+        and not _gfx950_gluon_supported(params)
+    ):
+        backend = "triton"
 
     if _is_fp4pt_v(params.v_cache_dtype):
         _check_fp4pt(params, backend)
