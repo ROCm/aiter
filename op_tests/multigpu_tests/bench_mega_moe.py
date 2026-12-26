@@ -34,8 +34,8 @@ N (default 61, DeepSeek-V4-Pro) MoE layers are chained, each one a
 ``--stage1_fused`` the dispatch (true: FlyDSL compact plan, false: mori) and
 ``--stage2_fused`` the combine (true: gemm2-fused P2P scatter + FlyDSL reduce,
 false: plain fused_moe + mori combine). Either may be ``both``: every resulting
-configuration then runs in ONE process, sharing the weights, the tokens, the
-routings and the single fp32 reference, and lands as its own row of the summary
+configuration (both at ``both``: just (false, false) and (true, true)) then
+runs in ONE process, sharing the weights, the tokens, the routings and the single fp32 reference, and lands as its own row of the summary
 table -- perf and accuracy compared column by column. (true, false) does not
 exist: the compact plan's rows only find their tokens through the gemm2 scatter.
 
@@ -74,7 +74,14 @@ Launch (4x gfx1250; every env knob below is already the script's default):
       -q a4w4_mxfp4 -e 384 -k 6 -hd 7168 -id 3072 --layers 61 \
       --stage1_fused false --stage2_fused true
     # --stage2_fused both adds the mori-combine baseline row that
-    # speedup_vs_base and stage2_overlap_rate are measured against.
+    # speedup_vs_base and stage2_effective_overlap_ratio are measured against.
+    # --stage1_fused both --stage2_fused both runs (false, false) and
+    # (true, true) only; the (true, true) row then carries stage1_effective_overlap_ratio,
+    # stage2_effective_overlap_ratio and total_effective_overlap_ratio, all against (false, false).
+    # Its s1f column says whether the S1F stage-1 kernel actually ran
+    # (AITER_MEGA_S1F=0 or an unsupported shape keeps quant + ep_dispatch_tdm +
+    # gemm1 apart); the ratios work either way. stage1_us / stage2_us are each
+    # stage's per-layer kernel time.
     # Set MORI_CCO_BC to a prebuilt libmori_cco_device.bc to skip CCO JIT.
     # The per-kernel table needs HIP's classic graph path: on the default one
     # the ROCm torch profiler (roctracer) pins the names on the wrong kernels
@@ -250,7 +257,14 @@ def resolve_modes(stage1_fused, stage2_fused):
 
     ``both`` expands to false then true. (true, false) is skipped when ``both``
     produced it and rejected when asked for outright: the compact plan groups
-    the recv rows per expert, and only the gemm2 scatter maps them back."""
+    the recv rows per expert, and only the gemm2 scatter maps them back.
+
+    Both switches at ``both`` run just the two ends, (false, false) then
+    (true, true): the unfused layer and the fully fused one, which is all the
+    effective overlap ratios need. Ask for (false, true) with --stage1_fused false."""
+
+    if stage1_fused == "both" and stage2_fused == "both":
+        return [(False, False), (True, True)], False
 
     def values(choice):
         return (False, True) if choice == "both" else (choice == "true",)
@@ -821,6 +835,33 @@ class DeviceMoEPipeline:
     # torch's own CUDA-graph guidance warms up with.
     _CAPTURE_WARMUP = 3
 
+    def s1f_state(self):
+        """(ran, reasons): whether the captured layers run the S1F stage-1
+        kernel (dispatch + GEMM1 in one launch, plan + quant in another), and
+        why not. stage1_fused=true only picks the compact dispatch: S1F also
+        needs AITER_MEGA_S1F=1 (the default), the fp4 dispatch wire, Silu /
+        Swiglu, no bias and a step tile / recv bound it covers; anything else
+        quietly keeps quant + ep_dispatch_tdm + GEMM1 as separate launches."""
+        if not self.stage1_fused:
+            return False, []
+        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl import (
+            blocking_reasons,
+            read_s1f_mode,
+        )
+
+        disp = self.mega._ep._dispatch
+        fusion = disp.fusion
+        if fusion.step_will_run():
+            return True, []
+        if not read_s1f_mode():
+            return False, ["AITER_MEGA_S1F=0"]
+        if not fusion.enabled:
+            return False, blocking_reasons(disp.config) or ["stage-1 fusion not armed"]
+        reasons = list(fusion.step_reasons(disp._step))
+        if not fusion.other_ok:
+            reasons.append("bias / activation / GEMM1 requant not supported")
+        return False, reasons
+
     def capture(self, x0):
         self.x0_static = x0.clone()
         # warmup on a side stream: primes fused_moe lru_cache + allocator.
@@ -1009,7 +1050,9 @@ def _run_distributed_smi_replay(pipe, dist_ctx, median_us, n_layers, label):
             emit_smi_result(result)
 
 
-def _aggregate_prof_table(prof, dist_ctx, per_layer_denom=1.0, row_limit=200):
+def _aggregate_prof_table(
+    prof, dist_ctx, per_layer_denom=1.0, row_limit=200, layers=None
+):
     """Collect the torch.profiler per-kernel table ACROSS ranks (collective; call
     on every rank). Each rank contributes {name: (self_device_us_total, count)};
     rank 0 returns rows with each kernel's per-call self device time with ONE
@@ -1056,12 +1099,27 @@ def _aggregate_prof_table(prof, dist_ctx, per_layer_denom=1.0, row_limit=200):
             round(per_layer) < 1 or abs(per_layer - round(per_layer)) > 0.05
         ):
             complete = False
+    # How many of the `layers` layers each kernel runs in. The profiler drops a
+    # few records, so counts are read against the most-called kernel (one that
+    # runs every layer) and rounded to whole layers.
+    ref_calls = max(
+        (c for s, n, _p, _a, c in rows if s > 0 and "at::native::" not in n),
+        default=0,
+    )
+
+    def layer_share(count):
+        if not layers or not ref_calls:
+            return None
+        share = count / ref_calls
+        return min(1.0, round(share * layers) / layers) or share
+
     table_rows = []
     for _avg_self, name, per_call, pc_avg, avg_count in rows[:row_limit]:
         row = {
             "kernel": name,
             "avg_us": pc_avg,
             "calls": avg_count,
+            "layer_share": layer_share(avg_count),
         }
         row.update({f"rank{rank}_us": value for rank, value in enumerate(per_call)})
         table_rows.append(row)
@@ -1079,8 +1137,29 @@ def _aggregate_prof_table(prof, dist_ctx, per_layer_denom=1.0, row_limit=200):
     }
 
 
-def _stage2_overlap_rate(base, fused, idim):
-    """How much of stage 2's communication the fused combine hides behind gemm2.
+def _layer_us(row):
+    """A kernel row's device time per layer: avg_us times the share of layers
+    it runs in (layer_share, see _aggregate_prof_table). Most MoE kernels run
+    every layer. Some do not: layer 0's compact plan is prefetched before the
+    chain, so under S1F it runs without the fused quant and brings the
+    standalone quant along (1 of n layers), and the fused-quant plan runs in
+    the other n - 1."""
+    share = row.get("layer_share")
+    return row["avg_us"] * (1.0 if share is None else share)
+
+
+def _has_moe_gemms(rows, hdim, idim):
+    """Whether the K dimensions independently identify both expert GEMMs."""
+    if hdim == idim:
+        return False
+    names = [r["kernel"] for r in rows if _is_moe_kernel(r)]
+    return any(f"_K{hdim}_" in n for n in names) and any(
+        f"_K{idim}_" in n for n in names
+    )
+
+
+def _stage2_effective_overlap_ratio(base, fused, idim):
+    """Stage 2 effective overlap ratio for GEMM2 and combine.
 
     ``base`` and ``fused`` are the kernel rows of a stage2_fused=false and a
     stage2_fused=true run. Stage 2 is the second expert GEMM and everything
@@ -1088,22 +1167,16 @@ def _stage2_overlap_rate(base, fused, idim):
     GEMM plus the gather-reduce that lands the result -- and communication, the
     mori combine; the two are separate kernels, so base pays for them back to
     back. fused folds the scatter into the GEMM itself, so its stage 2 is that
-    one (heavier) GEMM plus the small fused combine. Whatever the sum of base's
-    two halves loses by becoming the fused total is time fused managed to
-    overlap, and the most it could ever hide is the smaller of the two halves --
-    hence the min() denominator, which puts a perfect overlap at 1.0 and no
-    overlap at 0.0.
-
-    Both fused combine kernels count, the sync one included: it is the wait the
-    fused path did not manage to hide, and dropping it would book that wait as
-    successful overlap.
+    one (heavier) GEMM plus the small fused combine. Include the sync wait in the fused
+    total. A ratio of 1 means the savings equal the shorter baseline component.
+    Changes in kernel efficiency also contribute to the savings.
 
     gemm2 is matched by its K{idim} contraction, which is what separates it from
     gemm1's K{hidden}. Returns None if any kernel the formula needs is absent, so
-    a run without kernel tables simply carries no rate."""
+    a run without kernel tables simply carries no ratio."""
 
     def total_us(rows, match):
-        hits = [r["avg_us"] for r in rows if match(r["kernel"])]
+        hits = [_layer_us(r) for r in rows if match(r["kernel"])]
         return sum(hits) if hits else None
 
     if not base or not fused:
@@ -1127,6 +1200,96 @@ def _stage2_overlap_rate(base, fused, idim):
     if min(compute, comm) <= 0:
         return None
     return (compute + comm - (fused_gemm2 + fused_comm)) / min(compute, comm)
+
+
+def _is_moe_kernel(row):
+    """A kernel the MoE layer itself launches: drops the bench's own rmsnorm and
+    residual (torch's at::native kernels) and the zero-time HIP API rows."""
+    return row["avg_us"] > 0 and "at::native::" not in row["kernel"]
+
+
+def _is_stage2_kernel(name, idim):
+    """gemm2 (its K{idim} contraction) and every kernel that lands its output."""
+    return f"_K{idim}_" in name or name.startswith(
+        ("moe_gather_reduce", "mori_ep_combine", "ep_combine_fused")
+    )
+
+
+def _effective_overlap_ratio(base, fused, in_scope, is_comm):
+    """Effective overlap ratio for a stage or the whole layer.
+
+    ``in_scope(name)`` picks the slice's kernels, ``is_comm(name)`` splits base's
+    into communication and compute. The ratio is the per-layer time fused saves
+    on the slice, over min(compute, comm). Every fused kernel in the slice
+    counts, the waits included. None if a half is missing.
+
+    The saving is not only overlap: kernels the fused path drops (e.g. the
+    mori route/remap kernels under S1F) and kernels it runs faster or slower
+    count too, so the ratio can exceed 1, and a fused path without any overlap
+    (S1F off) still scores above 0 when its kernels are cheaper."""
+    if not base or not fused:
+        return None
+
+    def total_us(rows, match):
+        return sum(
+            _layer_us(r) for r in rows if _is_moe_kernel(r) and match(r["kernel"])
+        )
+
+    comm = total_us(base, lambda n: in_scope(n) and is_comm(n))
+    compute = total_us(base, lambda n: in_scope(n) and not is_comm(n))
+    fused_total = total_us(fused, in_scope)
+    if min(compute, comm) <= 0 or fused_total <= 0:
+        return None
+    return (compute + comm - fused_total) / min(compute, comm)
+
+
+def _stage1_effective_overlap_ratio(base, fused, idim):
+    """What the fused stage 1 saves over mori dispatch + gemm1, per unit of
+    the mori dispatch (see _effective_overlap_ratio).
+
+    ``base`` is the kernel rows of a stage1_fused=false run (either stage 2),
+    ``fused`` of the (true, true) one; stage 2 is left out. Stage 1 is every MoE
+    kernel before gemm2: base splits it into the mori dispatch (communication)
+    and its compute -- the dispatch-wire quant, the routing kernels and gemm1.
+    fused is everything it runs before gemm2: under S1F the compact plan (with
+    the quant fused in, and its cross-rank wait) and the s1f_stage1 kernel
+    (dispatch + gemm1); without S1F plan, quant, ep_dispatch_tdm and gemm1."""
+    return _effective_overlap_ratio(
+        base,
+        fused,
+        in_scope=lambda n: not _is_stage2_kernel(n, idim),
+        is_comm=lambda n: "ep_dispatch" in n,
+    )
+
+
+def _stage_us(rows, idim):
+    """(stage1_us, stage2_us): device time per layer (see _layer_us) of the MoE
+    kernels before gemm2 and of gemm2 plus what lands its output. Under S1F
+    stage 1 is the plan (with the dispatch quant fused in) plus the s1f_stage1
+    kernel (dispatch + GEMM1)."""
+    s1 = s2 = 0.0
+    for r in rows:
+        if _is_moe_kernel(r):
+            if _is_stage2_kernel(r["kernel"], idim):
+                s2 += _layer_us(r)
+            else:
+                s1 += _layer_us(r)
+    return s1 or None, s2 or None
+
+
+def _total_effective_overlap_ratio(base, fused):
+    """Stage 1 and stage 2 fused together against the unfused layer.
+
+    ``base`` is the (false, false) run, ``fused`` the (true, true) one; the
+    slice is the whole MoE layer. base's communication is the mori dispatch and
+    the mori combine, its compute everything else (quant, routing, gemm1,
+    gemm2, gather-reduce)."""
+    return _effective_overlap_ratio(
+        base,
+        fused,
+        in_scope=lambda n: True,
+        is_comm=lambda n: n.startswith(("mori_ep_dispatch", "mori_ep_combine")),
+    )
 
 
 def _emit_table(name, rows, max_col_width=120):
@@ -1172,6 +1335,19 @@ def _emit_table(name, rows, max_col_width=120):
                 df.to_string(index=False, max_colwidth=max_col_width),
                 flush=True,
             )
+    if name.startswith("mega_moe kernel profile") or any(
+        column.endswith("_effective_overlap_ratio") for column in df.columns
+    ):
+        print(
+            "# Effective Overlap Ratio = (C + M - F) / min(C, M)\n"
+            "# Per-layer kernel times (us) for each stage or the whole layer\n"
+            "# C = baseline compute, M = baseline communication, "
+            "F = fused total including waits.\n"
+            "# 1.0 means fusion saved as much time as the shorter baseline component.\n"
+            "# Faster or fewer kernels can push the ratio above 1.0. "
+            "It does not measure physical overlap.",
+            flush=True,
+        )
     print_json_table(name, rows)
 
 
@@ -1320,7 +1496,7 @@ def main(argv=None):
             )
         elif run_pass == "single" and args.profile_table and not labels_ok:
             print(
-                "# note: stage1_fused kernel tables and stage2_overlap_rate skipped "
+                "# note: stage1_fused kernel tables and ratios skipped "
                 "-- the default HIP graph path mislabels that graph's kernels; "
                 "unset DEBUG_HIP_GRAPH_CLASSIC_PATH to profile on the classic path",
                 flush=True,
@@ -1406,7 +1582,7 @@ def main(argv=None):
     # `modes` in the same order, so the collectives inside the loop stay in step.
     summary_rows = []
     outputs = {}
-    # Per configuration, kept for the stage-2 overlap rate below; the time pass
+    # Per configuration, kept for the ratios below; the time pass
     # inherits them from the profile pass.
     kernel_rows, prof_us_by_mode = {}, {}
     if run_pass == "time":
@@ -1448,6 +1624,13 @@ def main(argv=None):
         )
         pipe.setup(x0)
         pipe.capture(x0)
+        s1f_ran, s1f_reasons = pipe.s1f_state()
+        if dist_ctx.rank == 0 and stage1_fused and not s1f_ran:
+            print(
+                f"# note: {label} runs the compact dispatch WITHOUT S1F "
+                f"(quant + ep_dispatch_tdm + GEMM1 apart): {'; '.join(s1f_reasons)}",
+                flush=True,
+            )
         if not profile_pass:
             stats = pipe.bench(warmup=args.warmup, iters=args.iters)
             # Aggregate perf across ranks (collective calls -> run on every rank,
@@ -1459,7 +1642,7 @@ def main(argv=None):
                 pipe, dist_ctx, stats["median"], n_layers, label
             )
         # The default graph path mislabels a stage1_fused graph's kernels, and
-        # stage2_overlap_rate is read off those names, so neither is taken there.
+        # The ratios depend on those names, so neither is taken there.
         if run_profiler and (classic_graph or not stage1_fused):
             # The profile pass has not replayed the graph yet, so it warms up here.
             prof_us = pipe.profile(
@@ -1475,9 +1658,8 @@ def main(argv=None):
                 pipe._prof,
                 dist_ctx,
                 per_layer_denom=args.prof_replays * pipe_layers,
+                layers=pipe_layers,
             )
-            if dist_ctx.rank == 0 and tbl is not None:
-                kernel_rows[mode] = tbl["rows"]
             # Save a chrome/perfetto timeline per rank so the actual kernel
             # timeline (and any gaps) can be inspected directly. Opt-in
             # (--save_trace): the export can stall multi-rank graph-profile runs,
@@ -1498,6 +1680,20 @@ def main(argv=None):
             # kernel mix, so merging them into a single table would compare rows
             # that never ran in the same pipeline.
             if dist_ctx.rank == 0 and tbl is not None:
+                # Even the total ratio needs a table with both GEMMs present.
+                if _has_moe_gemms(tbl["rows"], hdim, idim):
+                    kernel_rows[mode] = tbl["rows"]
+                else:
+                    reason = (
+                        f"hidden == inter ({hdim}), so K cannot distinguish GEMM1 and GEMM2"
+                        if hdim == idim
+                        else "the kernel table is missing an expert GEMM"
+                    )
+                    print(
+                        f"# note: {label} {reason}. Skipping stage1_us, stage2_us "
+                        "and all effective overlap ratios.",
+                        flush=True,
+                    )
                 if not tbl["summary"][0]["events_complete"]:
                     print(
                         f"# note: {label} profiler lost kernel records -- avg_us "
@@ -1526,6 +1722,7 @@ def main(argv=None):
                     "quant_type": args.quant_type,
                     "stage1_fused": stage1_fused,
                     "stage2_fused": stage2_fused,
+                    "s1f": s1f_ran,
                     "combine_quant": combine_quant,
                     "data_init": data_dist,
                     "seed": args.seed,
@@ -1607,18 +1804,54 @@ def main(argv=None):
             for row in summary_rows:
                 row["speedup_vs_base"] = base_median / row["median_us"]
         # Needs both kernel tables, so it only exists when they were profiled on
-        # a graph path that labels them right. It describes what the fused
-        # combine did with base's stage 2, so it belongs on the (false, true)
-        # row; base is the 0.0 baseline. Not on a compact stage 1: its gemm2 runs
-        # a different grid, and the formula would book that difference as
-        # overlap.
-        overlap = _stage2_overlap_rate(
-            kernel_rows.get((False, False)), kernel_rows.get((False, True)), idim
+        # a graph path that labels them right. Each stage2_fused row is measured
+        # against base's stage 2 (base itself is the 0.0 baseline). On the
+        # (true, true) row the compact gemm2 runs a different grid than base's,
+        # and the ratio books that difference along with the overlap.
+        ff_rows = kernel_rows.get((False, False))
+        for row in summary_rows:
+            if not row["stage2_fused"]:
+                continue
+            overlap = _stage2_effective_overlap_ratio(
+                ff_rows,
+                kernel_rows.get((row["stage1_fused"], row["stage2_fused"])),
+                idim,
+            )
+            if overlap is not None:
+                row["stage2_effective_overlap_ratio"] = overlap
+        if any("stage2_effective_overlap_ratio" in row for row in summary_rows):
+            for row in summary_rows:
+                if is_base(row):
+                    row["stage2_effective_overlap_ratio"] = 0.0
+        # The fused stage 1 against the mori dispatch: on the (true, true) row,
+        # every stage1_fused=false row is its 0.0 baseline. Stage 1 is the same
+        # mori dispatch + GEMM1 whichever stage 2 follows, so (false, false)
+        # serves as the base when (false, true) was not run.
+        s1_base = kernel_rows.get((False, True)) or kernel_rows.get((False, False))
+        overlap = _stage1_effective_overlap_ratio(
+            s1_base, kernel_rows.get((True, True)), idim
         )
         if overlap is not None:
             for row in summary_rows:
-                if not row["stage1_fused"]:
-                    row["stage2_overlap_rate"] = overlap if row["stage2_fused"] else 0.0
+                row["stage1_effective_overlap_ratio"] = (
+                    overlap if row["stage1_fused"] else 0.0
+                )
+        # Both stages fused against the unfused layer: on the (true, true) row,
+        # with (false, false) as its 0.0 baseline.
+        overlap = _total_effective_overlap_ratio(
+            kernel_rows.get((False, False)), kernel_rows.get((True, True))
+        )
+        if overlap is not None:
+            for row in summary_rows:
+                if row["stage1_fused"] == row["stage2_fused"]:
+                    row["total_effective_overlap_ratio"] = (
+                        overlap if row["stage1_fused"] else 0.0
+                    )
+    # Per-layer device time of each stage's MoE kernels, off the kernel table.
+    for row in summary_rows:
+        rows = kernel_rows.get((row["stage1_fused"], row["stage2_fused"]))
+        if rows:
+            row["stage1_us"], row["stage2_us"] = _stage_us(rows, idim)
     if dist_ctx.rank == 0:
         _emit_table("mega_moe summary", summary_rows)
 
