@@ -46,12 +46,18 @@ def _fused_softmax_step(
     # -48 on shift keeps even 2**31 terms with logit delta 32 and |V| <= 448
     # within FP32 range. Rescaling the previous sums lets PV accumulate
     # directly into O instead of materializing a second output fragment.
-    shift = tl.maximum(-40.0, tl.ceil(top - inc)) - 8.0
+    shift = tl.maximum(-40.0, tl.ceil(top) - inc) - 8.0
     rescale = tl.exp2(prior - shift - tl.maximum(0.0, inc))
-    z = x - inc[:, None]
-    bits = tl.maximum(0.0, z * 128.0 + 0.5).to(tl.uint16)
-    p = bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
-    packed = (p * tl.exp2(-shift)[:, None]).to(v.dtype)
+    # A whole bit of log2 scale is 128 BF16 codes. Combine the tile scale
+    # and rollback before rounding, avoiding a second exp2 and a multiply.
+    adjust = 0.5 - (inc + shift) * 128.0
+    codes = tl.fma(
+        x,
+        tl.full(x.shape, 128.0, tl.float32),
+        tl.broadcast_to(adjust[:, None], x.shape),
+    )
+    bits = tl.maximum(0.0, codes).to(tl.uint16)
+    packed = bits.to(tl.bfloat16, bitcast=True).to(tl.float32).to(v.dtype)
     # All 16 columns of P @ ones hold the same sum. Normalize with
     # the exact same rounded probabilities that feed P @ V.
     ones = tl.full((packed.shape[1], 16), 1.0, v.dtype)
