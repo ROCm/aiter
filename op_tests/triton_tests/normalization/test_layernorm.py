@@ -121,6 +121,8 @@ def get_vals():
         (1, 359),
         (1, 131072),
         (1, 89999),
+        # Enough rows to run many work-groups at once.
+        (1024, 4096),
     ]
 
     return vals
@@ -193,6 +195,32 @@ def test_layernorm_non_contiguous(eps=1e-5):
 
 
 # pytest
+# The input is a slice of a wider tensor and the output gradient an expanded
+# scalar, as from y.sum(), or a transposed matrix.
+@pytest.mark.parametrize("fused_add", [False, True])
+@pytest.mark.parametrize("grad", ["expanded", "transposed"])
+def test_layernorm_backward_strides(fused_add, grad, M=32, N=64, eps=1e-5):
+    torch.manual_seed(0)
+    base = torch.randn(M, N + 16, device="cuda")
+    weight = torch.randn(N, device="cuda")
+    bias = torch.randn(N, device="cuda")
+    if grad == "expanded":
+        dy = torch.ones((), device="cuda").expand(M, N)
+    else:
+        dy = torch.randn(N, M, device="cuda").t()
+
+    grads = []
+    for run in (run_triton, run_torch):
+        params = [t.clone().requires_grad_() for t in (base, weight, bias)]
+        residual = torch.ones(M, N, device="cuda") if fused_add else None
+        y = run(params[0][:, :N], *params[1:], eps, residual=residual)[0]
+        y.backward(dy)
+        grads.append([p.grad for p in params])
+
+    for triton_grad, torch_grad in zip(*grads):
+        torch.testing.assert_close(triton_grad, torch_grad, atol=1e-4, rtol=1e-4)
+
+
 @pytest.mark.parametrize("dtype_str", ["fp32", "fp16", "bf16"])
 @pytest.mark.parametrize(
     "M, N",

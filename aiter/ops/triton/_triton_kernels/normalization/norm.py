@@ -413,6 +413,10 @@ def _quant_layernorm_kernel(
 
     tl.store(aux_ptr_start + col_offsets, y_block, mask=mask)
 
+    # The loads below use another thread layout, so another wave can read an
+    # element. Wait until all waves have stored aux.
+    tl.debug_barrier()
+
     # Apply quantization and write output
     loop_num_l = loop_num
     for b in range(loop_num_l):
@@ -596,6 +600,10 @@ def _quant_fused_add_layernorm_kernel(
     row_max = max(row_max, blk_max)
 
     tl.store(aux_ptr_start + col_offsets, y_block, mask=mask)
+
+    # The loads below use another thread layout, so another wave can read an
+    # element. Wait until all waves have stored aux.
+    tl.debug_barrier()
 
     # Apply quantization and write output
     loop_num_l = loop_num
