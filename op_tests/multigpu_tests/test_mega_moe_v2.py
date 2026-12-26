@@ -84,6 +84,9 @@ whose rows the combine adds to the normalized sum (the reference adds the dense 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
     # EP4 Muse Spark at TEP4's capacity (--max-num-batched-tokens 16384 over 4 ranks):
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 4096
+    # with 4 expert replicas a rank (mega_moe_config.MUSE_SPARK_REPLICAS_PER_RANK), also across replica choices:
+    torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 4096 \
+        --redundant 16
     # A capacity below the large-input kernel's (its 1024 kernel), and BF16 combine rows:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 256
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 \
@@ -553,7 +556,16 @@ def _slot_experts(net, rank, epr):
 
 
 def _check_replica_swap(
-    moe, x, weights, logical_ids, ref_weights, max_tokens, args, label, check_ref=True
+    moe,
+    x,
+    weights,
+    logical_ids,
+    ref_weights,
+    max_tokens,
+    args,
+    label,
+    check_ref=True,
+    norm=None,
 ):
     """--redundant: one logical routing sent to three replica choices, each within --rtol of the reference.
 
@@ -569,7 +581,13 @@ def _check_replica_swap(
     ]
     outputs = []
     for ids in physical:
-        out = moe.forward(x, weights, ids, max_tokens=max_tokens)
+        out = moe.forward(
+            x,
+            weights,
+            ids,
+            max_tokens=max_tokens,
+            **({} if norm is None else _norm_kw(norm)),
+        )
         outputs.append(out[: x.shape[0]].clone())
         _barrier()
     exact = regrouped = False
@@ -590,7 +608,9 @@ def _check_replica_swap(
         regrouped = not exact
     rels = []
     if check_ref:
-        reference = _moe_reference(moe, x, weights, logical_ids, ref_weights)
+        reference = _moe_reference(
+            moe, x, weights, logical_ids, ref_weights, post_norm=norm
+        )
         rels = [_rel_l2(out, reference) for out in outputs]
     same = [_all_ranks(torch.equal(outputs[0], out), x.device) for out in outputs[1:]]
     pair_rels = [_rel_l2(outputs[i], outputs[j]) for i, j in ((0, 1), (0, 2), (1, 2))]
@@ -2362,7 +2382,7 @@ def _run_routes(args, rank, world, device):
 def _norm_instance(args, rank, world, device):
     """Norm-suite instance (--norm, --w1-gate-up; no small-input capacity) and three (weight, eps) norms, the same on
     every rank, norm1 changing only eps; under --norm off, no norm (one None)."""
-    net = NETWORKS[args.network]
+    net = _network(args, world)
     packed = _quantize_weights(
         net["model_dim"],
         net["inter_dim"],
@@ -2370,6 +2390,7 @@ def _norm_instance(args, rank, world, device):
         rank,
         args.seed,
         device,
+        logical_ids=_slot_experts(net, rank, net["experts"] // world),
         w1_gate_up=args.w1_gate_up,
     )
     generator = torch.Generator(device=device).manual_seed(args.seed)
@@ -2403,7 +2424,7 @@ def _norm_instance(args, rank, world, device):
         post_gemm2_rms_zero_centered=args.norm == "zero-centered",
         w1_gate_up=args.w1_gate_up,
         combine_wire=args.combine_wire,
-        **net,
+        **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     return moe, packed, net, norms
 
@@ -2426,7 +2447,7 @@ def _norm_graph(moe, net, norm, shared_in, args, rank, world, device):
         x, w, ids = _make_inputs(
             n,
             net["model_dim"],
-            net["experts"],
+            net["logical_experts"],
             net["topk"],
             rank,
             seed,
@@ -2435,6 +2456,7 @@ def _norm_graph(moe, net, norm, shared_in, args, rank, world, device):
             inject_invalid_route=False,
             force_padding_boundary=False,
         )
+        ids = _to_physical(ids, net["logical_experts"], args.redundant, 0)
         return x[:n].contiguous(), w[:n].contiguous(), ids[:n].contiguous()
 
     sx, sw, si = inputs(args.seed + 50)
@@ -2485,7 +2507,7 @@ def _run_norm(args, rank, world, device):
     x, w, ids = _make_inputs(
         moe.mtpr,
         net["model_dim"],
-        net["experts"],
+        net["logical_experts"],
         net["topk"],
         rank,
         args.seed,
@@ -2494,6 +2516,8 @@ def _run_norm(args, rank, world, device):
         inject_invalid_route=False,
         force_padding_boundary=False,
     )
+    logical_ids = ids
+    ids = _to_physical(ids, net["logical_experts"], args.redundant, 0)
     cases = [
         ("uniform1", [1] * world),
         ("uniform64", [64] * world),
@@ -2539,6 +2563,18 @@ def _run_norm(args, rank, world, device):
                     )
                 if not ok:
                     failures.append(f"{name} norm{which} masked={masked}")
+    if args.redundant and not _check_replica_swap(
+        moe,
+        x,
+        w,
+        logical_ids,
+        packed[4:],
+        moe.mtpr,
+        args,
+        f"norm tpr={moe.mtpr}",
+        norm=norms[0],
+    ):
+        failures.append("replica swap")
     mism = _norm_graph(moe, net, norms[0], shared_in, args, rank, world, device)
     if rank == 0:
         print(

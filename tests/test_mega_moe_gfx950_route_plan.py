@@ -219,6 +219,48 @@ def test_muse_spark_fused_layout(world):
 
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
+def test_muse_spark_replicas(world):
+    """EP8 / EP4 Muse Spark with up to 8 expert replicas a rank: more local experts with the R=0 tune. Past 64
+    experts a rank the plan takes a second 64-expert wave (its producer CUs and the default shared_in plan)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        MUSE_SPARK_REPLICAS_PER_RANK,
+        fused_base_layout,
+    )
+
+    home = _muse_spark_shape(world)
+    epr = home["experts_per_rank"]
+    for replicas in MUSE_SPARK_REPLICAS_PER_RANK:
+        shape = dict(home, experts_per_rank=epr + replicas)
+        assert fused_base_layout(world, epr + replicas, 4096, 4096) == (
+            world,
+            epr,
+            4096,
+            4096,
+        )
+        assert fused_layout_supported(
+            **dict(MUSE_SPARK, world_size=world, experts=256 + world * replicas)
+        )
+        for mtpr in LARGE_M_MTPRS:
+            for bucket in large_m_buckets(mtpr):
+                config = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+                base = select_fused_config(bucket, mtpr, quant="a4w4", **home)
+                waves = config.gemm1.num_waves - 1
+                assert -(-(epr + replicas) // waves) <= 64
+                if epr + replicas > 64:
+                    base = replace(
+                        base,
+                        gemm1=config.gemm1,
+                        gemm1_knobs=replace(
+                            base.gemm1_knobs,
+                            shared_fused=config.gemm1_knobs.shared_fused,
+                        ),
+                    )
+                assert config == base, (replicas, mtpr, bucket)
+    past = max(MUSE_SPARK_REPLICAS_PER_RANK) + 1
+    assert fused_base_layout(world, epr + past, 4096, 4096)[1] == epr + past
+
+
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 def test_muse_spark_large_m_specs(world):
     """Muse buffers fit 32-bit offsets; skip_pad limits; only a norm instance's Combine spec carries the norm."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
@@ -2683,6 +2725,7 @@ def _muse_norm_job(world=8, mtpr=2048):
         for job in aot.production_jobs()
         if job["post_gemm2_rmsnorm"]
         and (job["world_size"], job["mtpr"]) == (world, mtpr)
+        and world * job["experts_per_rank"] == 256
     )
     return job
 
