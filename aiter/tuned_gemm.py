@@ -29,6 +29,10 @@ from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.asm.gemm_a16w16_small_m import (
+    gemm_a16w16_small_m,
+    gemm_a16w16_small_m_supports,
+)
 from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
 from aiter.ops.gemm_op_common import get_padded_m
 from aiter.ops.opus import _arch as _opus_arch
@@ -524,6 +528,7 @@ def get_GEMM_A16W16_config(
         logger.info(
             f"shape is M:{M}, N:{N}, K:{K} {dtype=} {otype=} {bias=}, {scaleAB=}, {bpreshuffle=}, not found tuned config in {AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE}, will use default config! using {default_config['libtype']} solution:{default_config['solidx']}"
         )
+        default_config["lookup_miss"] = True
         return default_config
 
     return config
@@ -761,6 +766,18 @@ def _gemm_a16w16(
                 ),
                 "solidx": 0,
             }
+        elif (
+            gfx == "gfx942"
+            and cu_num == 304
+            and config.get("lookup_miss", False)
+            and not bpreshuffle
+            and otype == inp_view.dtype
+            and all(t is None for t in (bias, scale_a, scale_b, scale_c))
+            and gemm_a16w16_small_m_supports(
+                inp_view, B, None if out is None else out.view(-1, n)
+            )
+        ):
+            config = {"libtype": "small_m", "solidx": 0}
     # the [M, N] view of a batched out=, which is what the backend writes and the
     # small-M layout check must see
     out_2d = None if out is None else out.view(-1, n)
@@ -1139,6 +1156,22 @@ def triton_gemm(
     return gemm_a16w16(inp, weights, bias=bias, dtype=otype, y=out)
 
 
+def small_m_gemm(
+    inp: Tensor,
+    weights: Tensor,
+    solidx: int,
+    bias: Tensor | None = None,
+    otype: torch.dtype | None = None,
+    scale_a: Tensor | None = None,
+    scale_b: Tensor | None = None,
+    scale_c: Tensor | None = None,
+    bpreshuffle=False,
+    config: dict | None = None,
+    out: Tensor | None = None,
+):
+    return gemm_a16w16_small_m(inp, weights, out)
+
+
 solMap = {
     "torch": torch_gemm,
     "hipblaslt": hipb_gemm,
@@ -1147,6 +1180,7 @@ solMap = {
     "triton": triton_gemm,
     "flydsl": flydsl_gemm,
     "opus": opus_gemm,
+    "small_m": small_m_gemm,
 }
 
 
