@@ -884,6 +884,16 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
                         continue
                     for bnt in (0, 2):
                         _emit(tm, tn, tk, kw=kw, bnt=bnt)
+    # The measured K64 tile stages two contiguous K32 groups.
+    for bnt in (0, 2):
+        _emit(64, 128, 64, bnt=bnt)
+    for tm in (64, 128):
+        for suffix in ("", "_bnt0"):
+            base = (
+                flydsl_kernel_name(1, a_dtype, b_dtype, out_dtype, tm, 128, 128)
+                + suffix
+            )
+            kernels[base + "_xcd8"] = {**kernels[base], "xcd_swizzle": 8}
     return kernels
 
 
@@ -925,6 +935,20 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
                         "b_nt": 0,
                         "gate_mode": "separated",
                     }
+    for tm in (64, 128):
+        base = flydsl_kernel_name(
+            2, a_dtype, b_dtype, out_dtype, tm, 128, 128, "atomic"
+        )
+        kernels[base + "_xcd8"] = {**kernels[base], "xcd_swizzle": 8}
+        if tm == 128:
+            kernels[base + "_bnt2_xcd8"] = {
+                **kernels[base],
+                "b_nt": 2,
+                "xcd_swizzle": 8,
+            }
+    base = flydsl_kernel_name(2, a_dtype, b_dtype, out_dtype, 16, 128, 128, "atomic")
+    narrow = flydsl_kernel_name(2, a_dtype, b_dtype, out_dtype, 16, 64, 128, "atomic")
+    kernels[narrow] = {**kernels[base], "tile_n": 64}
     return kernels
 
 
@@ -989,8 +1013,8 @@ def compile_flydsl_moe_stage1(
     if act == "silu_clamped" and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4")):
         raise ValueError("silu_clamped requires bf16 A and fp4 or int4 W")
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W): build the ported gemm1
-    # (moe_2stage_a16wmix), consuming the standard GGUU W1+scale layout
-    # (w_layout="standard"), matching main. a16wi4 shares this compile entry so AOT
+    # (moe_2stage_a16wmix). GPT-OSS accepts both GGUU and GUGU W1+scale.
+    # a16wi4 shares this compile entry so AOT
     # builds the same kernel the runtime early-return launches; its W1 is the
     # OLD-kernel int4 prep (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) +
     # (E,G//2,N,2) bf16 scale.
@@ -1013,7 +1037,8 @@ def compile_flydsl_moe_stage1(
             num_xcds=num_xcds,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout="guinterleave" if gate_mode == "interleave" else "standard",
+            has_bias=enable_bias,
             k_wave=k_wave,
             activation_bf16=activation_bf16,
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
@@ -1108,7 +1133,12 @@ def compile_flydsl_moe_stage2(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, atomic epilogue) from this arch string.
             rocm_arch=str(get_rocm_arch()),
-            epilog=("reduce" if b_dtype == "int4" and mode == "reduce" else "atomic"),
+            has_bias=enable_bias,
+            epilog=(
+                "reduce"
+                if b_dtype in ("fp4", "int4") and mode == "reduce"
+                else "atomic"
+            ),
             topk=topk,
         )
     if b_dtype in ("fp4", "fp8"):
@@ -1836,6 +1866,7 @@ def _flydsl_moe_stage1_impl(
     shared_tile: dict | None = None,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
+    gptoss_pad: int | None = None,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -1919,9 +1950,13 @@ def _flydsl_moe_stage1_impl(
 
         _act = "situv2" if act in ("situv2", "situ") else act
         sorted_size = int(sorted_expert_ids.shape[0]) * int(tile_m)
-        _alloc = torch.zeros if inter_dim_pad > 0 else torch.empty
+        # Both projections skip exactly the same whole padding blocks.
+        skip = gptoss_pad or 0
+        _alloc = torch.zeros if inter_dim_pad > 0 and not skip else torch.empty
         inter_sorted = _alloc(sorted_size, inter_dim, dtype=torch.bfloat16, device=dev)
         flydsl_a16w4_gemm1(
+            bias=bias,
+            inter_pad=skip,
             a_bf16=a.to(torch.bfloat16).contiguous(),
             w1_u8=w1.view(torch.uint8).contiguous(),
             w1_scale_u8=(
@@ -1939,7 +1974,7 @@ def _flydsl_moe_stage1_impl(
             D_INTER=inter_dim,
             topk=topk,
             tile_m=int(tile_m),
-            tile_n=tile_n,
+            tile_n=min(tile_n, 128) if skip else tile_n,
             tile_k=tile_k,
             k_wave=k_wave,
             # Forwarded so the port's k_batch != 1 guard actually fires: the port has
@@ -1954,7 +1989,7 @@ def _flydsl_moe_stage1_impl(
             situ_linear_beta=situ_linear_beta,
             swiglu_limit=runtime_swiglu_limit(swiglu_limit, _act),
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout="guinterleave" if gate_up_interleave else "standard",
             activation_bf16=activation_bf16,
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
@@ -2407,6 +2442,7 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    gptoss_pad: int | None = None,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2456,6 +2492,7 @@ def flydsl_moe_stage1(
         b_nt=b_nt,
         gate_mode=gate_mode,
         model_dim_pad=model_dim_pad,
+        gptoss_pad=gptoss_pad,
         inter_dim_pad=inter_dim_pad,
         bias=bias,
         topk_ids=topk_ids,
@@ -2518,6 +2555,7 @@ def _flydsl_moe_stage2_impl(
     requires_reduce: bool | None = None,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
+    gptoss_pad: int | None = None,
 ) -> torch.Tensor:
     """Run stage2 with injectable compiler and launch-argument builders."""
 
@@ -2572,6 +2610,9 @@ def _flydsl_moe_stage2_impl(
                 device=inter_states.device,
             )
         )
+        skip = gptoss_pad or 0
+        if skip:
+            g2_tile_k = 128
         _epilog = "atomic"
         gemm2_out = out
         if mode == "reduce" and b_dtype != "bf16":
@@ -2581,9 +2622,18 @@ def _flydsl_moe_stage2_impl(
                 dtype=out.dtype,
                 device=out.device,
             )
-            if expert_mask is not None:
+            # Dropped slots and inactive tokens have no writer. Sorting
+            # already filtered non-local experts, so after clearing the
+            # slots we need no second mask lookup on padded routing IDs.
+            if (
+                expert_mask is not None
+                or gptoss_pad is not None
+                or use_valid_token_count
+            ):
                 gemm2_out.zero_()
         flydsl_a16w4_gemm2(
+            bias=bias,
+            inter_pad=skip,
             inter_sorted_bf16=inter_states,
             w2_u8=w2.view(torch.uint8).contiguous(),
             w2_scale_u8=(
@@ -2623,7 +2673,7 @@ def _flydsl_moe_stage2_impl(
                 M_logical,
                 int(topk),
                 model_dim,
-                expert_mask,
+                None if gptoss_pad is not None else expert_mask,
                 topk_ids,
                 skip_dropped=skip_dropped_routes,
             )
@@ -2885,6 +2935,7 @@ def flydsl_moe_stage2(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    gptoss_pad: int | None = None,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2909,7 +2960,7 @@ def flydsl_moe_stage2(
 
     skip_dropped_routes: with mode="reduce", leave out slots whose topk_ids are
         negative (dropped routes), whose per-slot rows the GEMM never writes.
-    use_valid_token_count: atomic a16w-mix only; bound scatter rows by
+    use_valid_token_count: a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
 
     fp8_route_out: reduce mode with fp4/fp8 weights only; write the per-route
@@ -2947,6 +2998,7 @@ def flydsl_moe_stage2(
         cu_num_mul=cu_num_mul,
         b_nt=b_nt,
         model_dim_pad=model_dim_pad,
+        gptoss_pad=gptoss_pad,
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         bias=bias,

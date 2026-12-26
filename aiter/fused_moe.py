@@ -192,6 +192,8 @@ from aiter.ops.flydsl.moe_common import (
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
+    gptoss_a16w4_layout_ok,
+    supports_gptoss_a16w4,
 )
 from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     _is_mxfp4_kname,
@@ -4657,8 +4659,8 @@ def get_2stage_cfgs(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
             )
 
-    def _replaced_ck_row():
-        """The tuned CK two-stage row that the row of this call replaced, kept
+    def _replaced_row():
+        """The tuned row that the row of this call replaced, kept
         in the row's table under flydsl_fallback_tag (at the row's tier), or
         None when the table keeps none."""
         from_limit_table = cfg_tables is not active_cfg_2stages
@@ -4669,13 +4671,13 @@ def get_2stage_cfgs(
             replaced_tables = get_cfg_2stages(table_file, tag=tag)
             cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
         row, tier = _lookup_cfg(replaced_tables)
-        if (
-            row is None
-            or tier != cfg_tier
-            or not str(row.get("kernelName1", "")).startswith("moe_ck2stages")
-        ):
-            return None
-        return dict(row)
+        return dict(row) if row is not None and tier == cfg_tier else None
+
+    def _replaced_ck_row():
+        row = _replaced_row()
+        if row and str(row.get("kernelName1", "")).startswith("moe_ck2stages"):
+            return row
+        return None
 
     def tuned_for_activation(tables):
         """Whether ``tables`` hold the row under the call's own activation:
@@ -4756,6 +4758,18 @@ def get_2stage_cfgs(
                 f"intermediate_pad={intermediate_pad}"
             )
 
+    # The sort tile is not in the table key. Keep the previous A4W4 pair
+    # when a caller explicitly requests its original sort layout.
+    if (
+        block_size_M is not None
+        and cfg is not None
+        and str(cfg.get("kernelName1", "")).startswith("flydsl_moe1_afp4_wfp4_")
+        and int(block_size_M) != int(cfg["block_m"])
+    ):
+        previous = _replaced_row()
+        if previous and int(previous["block_m"]) == int(block_size_M):
+            cfg = previous
+
     if cfg is not None:
         kn1 = str(cfg.get("kernelName1", "") or "").strip()
         kn2 = str(cfg.get("kernelName2", "") or "").strip()
@@ -4798,6 +4812,9 @@ def get_2stage_cfgs(
                 )
         if opus_weights_shuffled is None:
             opus_weights_shuffled = is_shuffled
+        gptoss = activation == ActivationType.Swiglu and supports_gptoss_a16w4(
+            gfx, model_dim, inter_dim, expert, topk, kn1, kn2
+        )
         if has_opus and not opus_weights_shuffled:
             cfg = None
             logger.warning(
@@ -4827,18 +4844,31 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding FlyDSL tuned config for unsupported "
                 f"activation {activation}; using default heuristics"
             )
-        elif kn1.startswith("flydsl_moe1_abf16_") and (
-            has_stage1_bias
-            or has_stage2_bias
-            or gate_mode == GateMode.INTERLEAVE
-            or gate_up_interleave is True
+        elif kn1.startswith("flydsl_moe1_abf16_wbf16_") and (
+            not opus_weights_shuffled
+            or (block_size_M is not None and int(block_size_M) != int(cfg["block_m"]))
         ):
-            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" and no
-            # bias argument for every activation (moe_kernels.py), and neither
-            # property is part of the row key, so the check covers every caller
-            # -- including non-Swiglu matches through the activation-disabled
-            # fallback. CK-Tile handles both, so these calls keep the route
-            # they had without a row.
+            # The key records neither the preshuffle nor the caller's sort tile.
+            cfg = None
+            logger.warning(
+                "[fused_moe] discarding a16w16 FlyDSL tuned config: "
+                "requires preshuffled weights and a matching sort block"
+            )
+        elif gptoss and not gptoss_a16w4_layout_ok(
+            inter_dim, token, opus_weights_shuffled, gate_mode, gate_up_interleave
+        ):
+            # The tuning key omits W1 layout. Keep CK-Tile where it wins.
+            cfg = None
+        elif (
+            not gptoss
+            and kn1.startswith("flydsl_moe1_abf16_")
+            and (
+                has_stage1_bias
+                or has_stage2_bias
+                or gate_mode == GateMode.INTERLEAVE
+                or gate_up_interleave is True
+            )
+        ):
             cfg = None
             logger.warning(
                 "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
@@ -5094,11 +5124,11 @@ def get_2stage_cfgs(
     # swiglu_limit alone never moves such a row to CK; only the prefill ones run
     # SwiGLU.
     blockscale_prefill_row = False
-    # The CK block-scale pair a gfx942 per_1x128 FlyDSL row falls back to, as a
+    # The CK block-scale pair a per_1x128 FlyDSL row falls back to, as a
     # tuned row, for a call its kernels cannot run.
     blockscale_ck_cfg = None
     blockscale_impl_row = (
-        gfx == "gfx942"
+        gfx in ("gfx942", "gfx950")
         and q_type == QuantType.per_1x128
         and q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
@@ -5123,17 +5153,19 @@ def get_2stage_cfgs(
             row_config,
         )
 
-        blockscale_prefill_row = row_config(cfg_name1).use_prefill
-        # The CK row this row replaced when its table keeps it (the cu_num=304
+        tile = row_config(cfg_name1)
+        blockscale_prefill_row = tile.use_prefill
+        # The CK row this row replaced when its table keeps it (the cu_num=256 and 304
         # rows), else the CK pair these shapes were tuned to (the 80-CU rows).
         blockscale_ck_cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
             cfg, model_dim, inter_dim, activation, doweight_stage1
         )
         if (
-            has_num_local_tokens
+            gfx == "gfx942"
+            and has_num_local_tokens
             and blockscale_prefill_row
             and blockscale_ck_cfg is not None
-            and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
+            and tile.BLOCK_M > blockscale_ck_cfg["block_m"] == 16
             and model_dim % 512 == 0
             # The 16-row pipeline has its own shape limits (e.g. inter_dim
             # divisible by 256): keep the row where it cannot run the call.
@@ -5160,7 +5192,13 @@ def get_2stage_cfgs(
         # What only these rows cannot run; the whole-graph checks below send
         # every other unsupported call to the same pair.
         row_unsupported = None
-        if activation == ActivationType.Swiglu and not blockscale_prefill_row:
+        if (
+            gfx == "gfx950"
+            and has_num_local_tokens
+            and tile.prefer_ck_for_local_tokens()
+        ):
+            row_unsupported = "num_local_tokens on a wide or split tile"
+        elif activation == ActivationType.Swiglu and not blockscale_prefill_row:
             row_unsupported = "SwiGLU (the batch-1 kernels have no SwiGLU)"
         elif _staged_lookup.get():
             # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
@@ -5180,10 +5218,9 @@ def get_2stage_cfgs(
             blockscale_prefill_row = False
     # The gfx942 FlyDSL per-token and block-scale pipelines all clamp a SiLU.
     flydsl_gfx942_row = (
-        gfx == "gfx942"
-        and q_dtype_w == dtypes.fp8
+        q_dtype_w == dtypes.fp8
         and cfg_name1.startswith("impl__flydsl_gfx942__")
-        and q_type in (QuantType.per_Token, QuantType.per_1x128)
+        and (blockscale_impl_row or (gfx == "gfx942" and q_type == QuantType.per_Token))
     )
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
@@ -5804,6 +5841,14 @@ def get_2stage_cfgs(
                 quant_type=q_type,
                 use_non_temporal_load=use_non_temporal_load,
             )
+        if activation == ActivationType.Swiglu and supports_gptoss_a16w4(
+            gfx, model_dim, inter_dim, expert, topk, kernelName1, kernelName2
+        ):
+            # Keep storage strides intact. Only skip whole K blocks that
+            # neither stage needs, including TP8's 384 valid columns of 512.
+            pad = intermediate_pad // 128 * 128
+            stage1_func.keywords.update(a16w4_gate_mode=gate_mode.value, gptoss_pad=pad)
+            stage2_func.keywords["gptoss_pad"] = pad
         _s1_fp8q = is_opus1 or (is_flydsl1 and "_fp8" in kernelName1.split("_t")[-1])
         _fuse_quant = "fp8" if _s1_fp8q else ("fp4" if _s1_fp4q else "")
         v2_scatter = False

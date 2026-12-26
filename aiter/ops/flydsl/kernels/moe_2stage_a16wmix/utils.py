@@ -194,7 +194,7 @@ def _a16w4_swizzle_xor16(row, col_bytes, k_blocks16, *, enable=False):
     """A-LDS bank-conflict XOR swizzle (aiter swizzle_xor16: col ^ ((row&(kb16-1))*16)).
 
     Both the DMA write and the LDS read go through this helper so the physical layout
-    stays consistent. gemm1 keeps linear (enable=False); gemm2 enables it.
+    stays consistent. GEMM2 and the gfx950 BF16 XCD tiles enable it.
     """
     if not enable:
         return col_bytes
@@ -284,12 +284,12 @@ def make_a_loader(
       * ``swizzle``          gemm2 XOR-swizzles A to kill LDS bank conflicts: the GMEM
                              source column is swizzled on the write (buffer_load_lds
                              ignores an arbitrary swizzled per-lane LDS dest -> NaN) and
-                             ``load`` applies the SAME swizzle on the read. gemm1 is
-                             linear -- its DMA source is already conflict-free.
-      * ``k_grp_base_bytes`` gemm1 only: base of this wave's k_wave group. Combined with
+                             ``load`` applies the SAME swizzle on the read. The BF16
+                             XCD GEMM1 uses the same mapping.
+      * ``k_grp_base_bytes`` base of this wave's k_wave group. Combined with
                              ``A_SLOT_BYTES`` and the per-call ``slot`` it selects the
-                             double-buffer ping/pong slot. None (gemm2) omits the term
-                             entirely -- stage2 has a single, unslotted A region.
+                             double-buffer ping/pong slot. Unpipelined GEMM2 passes None
+                             to use a single slot.
       * ``a_load_threads``   threads cooperating on one tile (< 256 when k_wave > 1
                              splits the block into per-k-group loader sets).
       * ``dma_via_vgpr``     gfx942 staging fallback, see below.
@@ -375,7 +375,13 @@ def make_a_loader(
         # Same XOR swizzle as the DMA write (16 B-multiple cols/mask keep alignment).
         col_swz_bytes = _a16w4_swizzle_xor16(
             row,
-            _a_col_bytes_for_ku(col_base_bytes_L, ku),
+            # BF16 K=64 visits two contiguous K32 groups. Match the
+            # quarter-wave and K-step order used by load_b_raw_bf16.
+            (
+                (lane_div_16 * fx.Int32(16) + fx.Int32(ku * 64))
+                if const_expr(TILE_K == 64)
+                else _a_col_bytes_for_ku(col_base_bytes_L, ku)
+            ),
             fx.Int32(k_blocks16),
             enable=swizzle,
         )
@@ -820,14 +826,17 @@ def make_b_loader(
 
     def load_b_raw_bf16(base_k, n_blk, n_intra):
         # Raw bf16 W: one dwordx4 (8 bf16) per ku = one MFMA K32 B fragment (v8bf16,
-        # the MMA operand directly). K map matches fp4: bf_k0 = base_k//32 + (ku//4)*4
-        # + klane_hw, bf_klane = ku%4.
+        # the MMA operand directly). For K tiles of at least 128 the map matches fp4.
         raw = []
         base_k0 = base_k // fx.Int32(32)
         for ku in range_constexpr(k_unroll):
             _k0_blk = ku // 4
-            bf_k0 = base_k0 + fx.Int32(_k0_blk * 4) + lane_div_16
-            bf_klane = fx.Int32(ku % 4)
+            if const_expr(TILE_K == 64):
+                bf_k0 = base_k0 + fx.Int32(ku)
+                bf_klane = lane_div_16
+            else:
+                bf_k0 = base_k0 + fx.Int32(_k0_blk * 4) + lane_div_16
+                bf_klane = fx.Int32(ku % 4)
             elem_idx = fx.Int32(
                 crd2idx(
                     [

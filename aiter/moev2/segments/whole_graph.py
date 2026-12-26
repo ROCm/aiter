@@ -198,7 +198,7 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
 
 
 def gfx942_blockscale(p, row, logs, found):
-    """For a gfx942 per_1x128 call whose tuned row names a FlyDSL whole graph, as in
+    """For a gfx942 or gfx950 per_1x128 call whose tuned row names a FlyDSL whole graph, as in
     legacy `get_2stage_cfgs`: `(row, pair)`, the row to run (None: the default
     heuristics, with the line legacy logs appended to `logs`) and the CK block-scale
     pair it falls back to where its kernels cannot run the call (None: the default
@@ -206,7 +206,7 @@ def gfx942_blockscale(p, row, logs, found):
     row was selected from (whether it is keyed on the call's activation, and the CK row
     it replaced)."""
     if not (
-        p.arch == "gfx942"
+        p.arch in ("gfx942", "gfx950")
         and p.quant_type == QuantType.per_1x128
         and p.w1.dtype == dtypes.fp8
         and str(row.get("kernelName1", "")).startswith(_GFX942_IMPL)
@@ -245,7 +245,8 @@ def gfx942_blockscale(p, row, logs, found):
             "doweight_stage1" in p.features,
         )
     if (
-        "num_local_tokens" in p.features
+        p.arch == "gfx942"
+        and "num_local_tokens" in p.features
         and config.use_prefill
         and pair is not None
         and config.BLOCK_M > pair["block_m"] == 16
@@ -306,6 +307,16 @@ class WholeGraph(Segment):
         the row is keyed on the call's activation (a GELU row runs only then)."""
         if kernel_name1.startswith("impl__flydsl_"):
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+            if (
+                gfx942_impl
+                and p.arch == "gfx950"
+                and p.quant_type == QuantType.per_1x128
+                and "num_local_tokens" in p.features
+            ):
+                from aiter.ops.flydsl.fused_moe_gfx942 import row_config
+
+                if row_config(kernel_name1).prefer_ck_for_local_tokens():
+                    return RowRejection(None)
             unsupported = _flydsl_unsupported(
                 p,
                 gfx942_impl,
@@ -332,7 +343,8 @@ class WholeGraph(Segment):
         of `get_tune_space()` its shape probe (`Config.unsupported_reason` without the
         quant type) keeps where `run_flydsl_moe_gfx942` runs: bf16 output, g1u1, no
         doweight (the tuner refuses it); bf16 weights unquantized or fp8 fnuz weights
-        per-token, per-tensor or per-1x128; Silu, Swiglu or Gelu; the config valid for
+        per-token, per-tensor or per-1x128, or gfx950 OCP fp8 per-1x128;
+        Silu, Swiglu or Gelu; the config valid for
         the call's quant type (per-1x128 Swiglu only on the prefill pipeline); the
         decode configs up to 256 tokens, with `model_dim` a multiple of 256 and
         `inter_dim` of 64, as their split-K and batch-1 kernels assert. None where
@@ -348,9 +360,15 @@ class WholeGraph(Segment):
             return ()
         operand_dtypes = {p.w1.dtype, p.w2.dtype, p.act_in.dtype}
         bf16 = p.quant_type == QuantType.No and operand_dtypes == {dtypes.bf16}
-        fp8 = p.quant_type in _FP8_QUANT_NAMES and operand_dtypes == {
-            torch.float8_e4m3fnuz
-        }
+        fp8 = (
+            p.arch == "gfx942"
+            and p.quant_type in _FP8_QUANT_NAMES
+            and operand_dtypes == {torch.float8_e4m3fnuz}
+        ) or (
+            p.arch == "gfx950"
+            and p.quant_type == QuantType.per_1x128
+            and operand_dtypes == {torch.float8_e4m3fn}
+        )
         gelu = p.activation.activation == ActivationType.Gelu
         if not (bf16 or fp8) or _flydsl_unsupported(p, True, gelu) is not None:
             return ()

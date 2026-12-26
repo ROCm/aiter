@@ -615,6 +615,47 @@ def test_a16w16_flydsl_names_are_bf16_only():
     assert get_flydsl_stage2_kernels_a16w16("f16") == {}
 
 
+@pytest.mark.skipif(not _GFX950, reason="gfx950 tuned BF16 MoE")
+@pytest.mark.parametrize("tile", ["64x128x64", "64x128x128_xcd8"])
+def test_a16w16_tuned_layout_guards(monkeypatch, tile):
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "0")
+    args = _a16w16_cfg_kwargs(token=16, limit=None)
+    args.update(inter_dim=256)
+    bf = str(torch.bfloat16)
+    key = (
+        get_gfx_runtime(),
+        fused_moe_module.get_cu_num(),
+        16,
+        256,
+        256,
+        4,
+        2,
+        str(ActivationType.Silu),
+        bf,
+        bf,
+        bf,
+        str(QuantType.No),
+        True,
+        False,
+    )
+    row = {
+        "block_m": 64,
+        "ksplit": 0,
+        "run_1stage": False,
+        "kernelName1": f"flydsl_moe1_abf16_wbf16_bf16_t{tile}",
+        "kernelName2": "flydsl_moe2_abf16_wbf16_bf16_t64x128x128_atomic_xcd8",
+    }
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({key: row}, {}))
+    _clear_dispatch_caches()
+    md = get_2stage_cfgs(**args)
+    assert md.stage1.keywords["kernelName"] == row["kernelName1"]
+    assert md.stage2.keywords["kernelName"] == row["kernelName2"]
+    _check_moe(16, 256, 256, 4, 2, 64, torch.bfloat16)
+    assert _stage1(get_2stage_cfgs(**args, block_size_M=32)) is not _stage1(md)
+    args.update(opus_weights_shuffled=False)
+    assert _stage1(get_2stage_cfgs(**args)) is not _stage1(md)
+
+
 def test_a16w16_force_reduce_stays_atomic(monkeypatch):
     import functools
 

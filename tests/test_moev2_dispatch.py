@@ -2063,7 +2063,8 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
         # Untuned, a tuned CK row (Silu; untuned for Swiglu), a tuned FlyDSL row.
         for shape, ck_row in (
             ((8, 7168, 256, 256, 8), False),
-            ((64, 4096, 384, 128, 8), activation == ActivationType.Silu),
+            ((8192, 6144, 512, 192, 8), activation == ActivationType.Silu),
+            ((64, 4096, 384, 128, 8), False),
             ((8, 2048, 512, 257, 9), False),
         ):
             args = (*shape, dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No, True)
@@ -2720,6 +2721,59 @@ def _a4w4_problem(
     args = (token, *shape, dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2)
     args += (QuantType.per_1x32, True, activation, doweight, 0, 0)
     return MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
+
+
+@pytest.mark.parametrize(
+    "token,shape",
+    [(1, (7168, 2048, 33, 8)), (2, (3072, 256, 256, 8)), (4, (3072, 256, 256, 8))],
+)
+@pytest.mark.parametrize("block_m", [None, 32, 64])
+def test_a4w4_shipped_sort_override(token, shape, block_m):
+    from aiter.moev2.migration import a4w4
+
+    kw = {"is_shuffled": True, "block_size_M": block_m}
+    p = _a4w4_problem(token, shape, **kw)
+    expected = block_m or 32
+    selected = resolver.select_row(p, [])
+    assert selected["block_m"] == expected
+    assert selected["kernelName2"].startswith(
+        "moe_ck2stages" if expected == 64 else "flydsl_moe2"
+    )
+    args = (
+        token,
+        *shape,
+        dtypes.bf16,
+        dtypes.fp4x2,
+        dtypes.fp4x2,
+        QuantType.per_1x32,
+        True,
+        ActivationType.Silu,
+        False,
+        0,
+        0,
+    )
+    legacy.get_2stage_cfgs.cache_clear()
+    assert legacy.get_2stage_cfgs(*args, **kw).block_m == expected
+    result = resolver.resolve(p, a4w4.SEGMENTS)
+    assert result.metadata.block_m == expected
+
+
+def test_a4w4_aot_replays_previous_sort_tiles():
+    from aiter.aot.flydsl.moe import parse_csv
+
+    configs = _REPO / "aiter" / "configs" / "model_configs"
+    jobs = [
+        j
+        for model in ("dsv3", "minimax_m25")
+        for j in parse_csv(str(configs / f"{model}_fp4_tuned_fmoe.csv"), edges=False)
+        if j.get("block_size_M") == 64
+    ]
+    assert {(j["model_dim"], j["token"]) for j in jobs} == {
+        ("7168", "1"),
+        ("3072", "2"),
+        ("3072", "4"),
+    }
+    assert all("_t64x" in j["kernelName1"] for j in jobs)
 
 
 def _a4w4_resolve(monkeypatch, problem, row=None):
@@ -6459,6 +6513,11 @@ def test_whole_graph_param_space_lists_block_scale_and_gelu_where_the_backend_ru
     assert _whole_graph_configs(block_scale(token=4)) == prefill | {
         ("16_16_16_False_True:default:0", 16)
     }
+    # OCP FP8 extends the direct block-scale path to 16 tokens on gfx950.
+    direct = ("16_16_16_False_True:default:0", 16)
+    for token in (16, 17):
+        ocp = block_scale(token=token, arch="gfx950", w=torch.float8_e4m3fn)
+        assert (direct in _whole_graph_configs(ocp)) == (token == 16)
     # The block-scaled batch-1 kernels have no SwiGLU.
     swiglu = ActivationType.Swiglu
     assert _whole_graph_configs(block_scale(token=4, activation=swiglu)) == prefill

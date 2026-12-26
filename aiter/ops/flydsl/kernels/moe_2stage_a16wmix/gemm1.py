@@ -17,7 +17,11 @@ from aiter.ops.flydsl.kernels.act import (
     silu_mul_batch,
     situ_params,
 )
-from aiter.ops.flydsl.kernels.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
+from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+    _global_f32_at,
+    lds_typed_ptr,
+    lds_vec_load,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 
 from .utils import (
@@ -67,6 +71,9 @@ def _gemm1_body_a16w4(
     rocm_arch="",
     prefetch=1,
     dense=False,
+    arg_bias=None,
+    inter_pad=0,
+    swizzle_a=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W) fused stage1 gemm1 body.
 
@@ -113,7 +120,7 @@ def _gemm1_body_a16w4(
     A_SLOT_BYTES = BM * KH_TILE_BYTES
     # Per-k-group A-LDS region (single region at k_wave=1).
     _A_GRP_BYTES = A_LDS_STAGES * A_SLOT_BYTES
-    NUM_N_BLOCKS = INTER // TILE_N
+    NUM_N_BLOCKS = (INTER - inter_pad) // TILE_N
 
     lane_div_16 = lane // fx.Int32(16)
     lane_mod_16 = lane % fx.Int32(16)
@@ -162,7 +169,7 @@ def _gemm1_body_a16w4(
     # ---- A path (shared with gemm2, see utils.make_a_loader) -------------------
     # a_load_threads (256 at k_wave=1) cooperatively stage one k-group's BM x TILE_K bf16
     # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots, and
-    # is NOT XOR-swizzled (its DMA source is already conflict-free).
+    # uses the same XOR mapping for the DMA and fragment reads on BF16 XCD tiles.
     c_k_div4 = (K * elem_bytes) // 4
 
     def _a_row_base_dwords(row_local):
@@ -191,7 +198,7 @@ def _gemm1_body_a16w4(
         k_blocks16=k_blocks16,
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
-        swizzle=False,
+        swizzle=swizzle_a,
         a_ptr=arg_x,
         a_num_bytes=fx.Int64(i32_ntok) * fx.Int64(c_k_div4) * 4,
         a_load_threads=a_load_threads,
@@ -240,6 +247,15 @@ def _gemm1_body_a16w4(
             _cg, _cu = b_loader.col_pair(by_n, n_tile_base, _ni16, shift=inter_i32)
             cols_gate.append(_cg)
             cols_up.append(_cu)
+
+    # Bias is always [expert, gate | up] in fp32, even with GUGU weights.
+    # Hoist the two loads per column so the K loop can hide their latency.
+    if const_expr(arg_bias is not None):
+        bias_gate, bias_up = [], []
+        for ni in range_constexpr(num_acc_n):
+            idx = e * fx.Int32(N_OUT) + col_g_list[ni]
+            bias_gate.append(_global_f32_at(arg_bias, idx))
+            bias_up.append(_global_f32_at(arg_bias, idx + inter_i32))
 
     # ---- accumulators ---------------------------------------------------------
     acc_layout = fx.make_layout(4, 1)
@@ -442,6 +458,9 @@ def _gemm1_body_a16w4(
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(fx.Vector(fx.memref_load_vec(acc_gate[mi][ni]))[ii])
                 u = fx.Float32(fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii])
+                if const_expr(arg_bias is not None):
+                    g = g + bias_gate[ni]
+                    u = u + bias_up[ni]
                 if const_expr(activation_bf16):
                     g = g.to(fx.BFloat16).to(fx.Float32)
                     u = u.to(fx.BFloat16).to(fx.Float32)
@@ -517,6 +536,8 @@ def compile_gemm1_a16w4_port(
     shared_tile_k=None,
     shared_k_wave=None,
     shared_w_dtype="bf16",
+    has_bias=False,
+    inter_pad=0,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W1) fused stage1 builder.
 
@@ -531,6 +552,9 @@ def compile_gemm1_a16w4_port(
     (``shuffle_weight_a16w4``/``shuffle_scale_a16w4``, ``is_guinterleave=True``) directly,
     no host relayout. Stage2 (gemm2) needs no mode: its gate_up=False native layout is
     byte-identical to standard when E*model_dim % 256 == 0.
+
+    ``has_bias=True`` adds an fp32 bias pointer after the output pointer.
+    Bias is in separated gate/up order and is applied before SwiGLU.
 
     ``k_wave`` (aiter slice-K, default 1): repartition 4 waves into (4/k_wave) N-waves x
     k_wave K-waves; partials LDS-reduced. k_wave in {1,2,4}; requires 4 % k_wave == 0 and
@@ -603,7 +627,11 @@ def compile_gemm1_a16w4_port(
         f"num_acc_n truncates and drops columns), got TILE_N={TILE_N}, k_wave={k_wave}"
     )
     assert BM % 16 == 0, f"BM must be a multiple of 16, got {BM}"
-    NUM_N_BLOCKS = _INTER // TILE_N
+    if inter_pad and (
+        inter_pad % TILE_N or not 0 < inter_pad < _INTER or shared_tile_n is not None
+    ):
+        raise ValueError("inter_pad must skip whole routed GEMM1 tiles")
+    NUM_N_BLOCKS = (_INTER - inter_pad) // TILE_N
 
     # A-LDS tile BM x TILE_K bf16, double-buffered (must match A_LDS_STAGES in the body).
     # k_wave>1 gives each K-wave its own region (x k_wave).
@@ -629,6 +657,12 @@ def compile_gemm1_a16w4_port(
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires act='silu_clamped'")
     _act_tag = "" if act == "silu" else f"_{act}"
+    if has_bias:
+        if w_dtype != "fp4" or act != "swiglu" or shared_tile_n is not None:
+            raise ValueError("bias requires MXFP4 SwiGLU without a shared expert")
+        _act_tag += "_bias"
+    if inter_pad:
+        _act_tag += f"_pad{inter_pad}"
     if activation_bf16:
         _act_tag += "_abf16"
     _bcm_tag = "" if b_cache_mod == 2 else f"_bcm{b_cache_mod}"
@@ -681,6 +715,9 @@ def compile_gemm1_a16w4_port(
     class SharedStorage:
         raw: fx.Array[fx.Uint8, lds_bytes, 16]
 
+    # A constexpr placeholder preserves the no-bias kernel ABI.
+    BiasArg = fx.Int64 if has_bias else fx.Constexpr[int]
+
     @flyc.kernel(name=f"gemm1_a16w4_port_{name_suffix}", known_block_size=[256, 1, 1])
     def gemm1_kernel(
         arg_x: fx.Int64,
@@ -696,6 +733,7 @@ def compile_gemm1_a16w4_port(
         f32_situ_linbeta_rcp: fx.Float32,
         f32_swiglu_limit: fx.Float32,
         arg_out: fx.Int64,
+        arg_bias: BiasArg,
     ):
         lds_raw_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
         tx_i32 = fx.Int32(gpu.thread_id("x"))
@@ -755,6 +793,11 @@ def compile_gemm1_a16w4_port(
                 activation_bf16=activation_bf16,
                 rocm_arch=rocm_arch,
                 prefetch=prefetch,
+                arg_bias=arg_bias if const_expr(has_bias) else None,
+                inter_pad=inter_pad,
+                swizzle_a=w_dtype == "bf16"
+                and xcd_swizzle == 8
+                and str(rocm_arch).startswith("gfx950"),
             )
 
     @flyc.jit
@@ -790,17 +833,57 @@ def compile_gemm1_a16w4_port(
             f32_situ_linbeta_rcp,
             f32_swiglu_limit,
             arg_out,
+            0,
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_gemm1_bias(
+        arg_x: fx.Int64,
+        arg_bq: fx.Int64,
+        arg_bscale: fx.Int64,
+        arg_eids: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_mind: fx.Int64,
+        i32_ntok: fx.Int32,
+        i32_grid: fx.Int32,
+        f32_situ_beta: fx.Float32,
+        f32_situ_beta_rcp: fx.Float32,
+        f32_situ_linbeta: fx.Float32,
+        f32_situ_linbeta_rcp: fx.Float32,
+        f32_swiglu_limit: fx.Float32,
+        arg_out: fx.Int64,
+        arg_bias: fx.Int64,
+        stream: fx.Stream,
+    ):
+        grid_x = fx.Int64(i32_grid)
+        gemm1_kernel(
+            arg_x,
+            arg_bq,
+            arg_bscale,
+            arg_eids,
+            arg_cumsum,
+            arg_mind,
+            i32_ntok,
+            f32_situ_beta,
+            f32_situ_beta_rcp,
+            f32_situ_linbeta,
+            f32_situ_linbeta_rcp,
+            f32_swiglu_limit,
+            arg_out,
+            arg_bias,
+            value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
+        ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    launch = launch_gemm1_bias if has_bias else launch_gemm1
     # FlyDSL >= 0.5.5 (new LLVM) regresses this kernel ~6%; the reverse local
     # assignment order in the greedy allocator recovers it.
-    launch_gemm1.compile_hints = {
+    launch.compile_hints = {
         "llvm_options": {"greedy-reverse-local-assignment": True},
     }
 
     if shared_tile_n is None:
-        return launch_gemm1
+        return launch
 
     SH_TN = shared_tile_n
     SH_NB = _INTER // SH_TN

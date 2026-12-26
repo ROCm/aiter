@@ -28,6 +28,8 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
     get_flydsl_activation_name,
+    gptoss_a16w4_layout_ok,
+    supports_gptoss_a16w4,
 )
 from aiter.ops.flydsl.mxfp4_kname import (
     MXFP4_G1_VARIANTS,
@@ -146,19 +148,26 @@ def a8w4_caps(pads=False):
 
 def a16w4_caps():
     """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2, and Swiglu off CK-Tile."""
+    base = Cap(
+        arch=A16W4_ARCHS,
+        act_in=frozenset({a16w4()}),
+        w1=frozenset({mxfp4()}),
+        w2=frozenset({mxfp4()}),
+        out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+        activation=frozenset({"swiglu", "situv2"}),
+        gate_mode=frozenset({"separated"}),
+        g1u1=frozenset({True}),
+        features=frozenset({"ep_mask", "bias1", "bias2"}),
+        pads=True,
+        extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+    )
     return (
-        Cap(
-            arch=A16W4_ARCHS,
-            act_in=frozenset({a16w4()}),
-            w1=frozenset({mxfp4()}),
-            w2=frozenset({mxfp4()}),
-            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
-            activation=frozenset({"swiglu", "situv2"}),
-            gate_mode=frozenset({"separated"}),
-            g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2"}),
-            pads=True,
-            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        base,
+        replace(
+            base,
+            arch=frozenset({"gfx950"}),
+            activation=frozenset({"swiglu"}),
+            gate_mode=frozenset({"interleave"}),
         ),
     )
 
@@ -301,13 +310,44 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding FlyDSL tuned config for unsupported "
             f"activation {activation}; using default heuristics"
         )
-    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout and takes no bias,
-    # and neither is in the row key.
-    if kn1.startswith("flydsl_moe1_abf16_") and (
-        "bias1" in p.features
-        or "bias2" in p.features
-        or p.gate_mode == GateMode.INTERLEAVE
-        or p.layout.gate_up_interleave is True
+    if kn1.startswith("flydsl_moe1_abf16_wbf16_") and (
+        not p.fully_shuffled
+        or (
+            p.extras.get("block_size_M") is not None
+            and int(p.extras["block_size_M"]) != int(row.get("block_m", BLOCK_SIZE_M))
+        )
+    ):
+        return RowRejection(
+            "[fused_moe] discarding a16w16 FlyDSL tuned config: "
+            "requires preshuffled weights and a matching sort block"
+        )
+    # Bias and physical W1 layout are absent from the tuning key.
+    gptoss = activation == ActivationType.Swiglu and supports_gptoss_a16w4(
+        p.arch,
+        p.shape.model_dim,
+        p.shape.inter_dim,
+        p.shape.experts,
+        p.shape.topk,
+        kn1,
+        kn2,
+    )
+    if gptoss and not gptoss_a16w4_layout_ok(
+        p.shape.inter_dim,
+        p.shape.m,
+        p.fully_shuffled,
+        p.gate_mode,
+        p.layout.gate_up_interleave,
+    ):
+        return RowRejection(None)
+    if (
+        not gptoss
+        and kn1.startswith("flydsl_moe1_abf16_")
+        and (
+            "bias1" in p.features
+            or "bias2" in p.features
+            or p.gate_mode == GateMode.INTERLEAVE
+            or p.layout.gate_up_interleave is True
+        )
     ):
         return RowRejection(
             "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
@@ -1036,6 +1076,23 @@ def mxmoe_param_space(segment, p) -> tuple:
     return tuple(out)
 
 
+def _gptoss_tiles(p, params):
+    s = p.shape
+    return (
+        p.activation.activation == ActivationType.Swiglu
+        and params.get("tuned", False)
+        and supports_gptoss_a16w4(
+            p.arch,
+            s.model_dim,
+            s.inter_dim,
+            s.experts,
+            s.topk,
+            params.get("kernel1", params.kernel),
+            params.get("kernel2", params.kernel),
+        )
+    )
+
+
 class _FlydslStage1(Stage1):
     prefixes = (kernel_names.FLYDSL,)
 
@@ -1082,13 +1139,19 @@ class _FlydslStage1(Stage1):
             )
         else:
             inter_dim_pad = p.layout.intermediate_pad
-        return functools.partial(
+        stage1 = functools.partial(
             _flydsl_stage1_wrapper,
             kernelName=params.kernel,
             activation=p.activation.activation,
             inter_dim_pad=inter_dim_pad,
             model_dim_pad=p.layout.hidden_pad,
         )
+        if _gptoss_tiles(p, params):
+            stage1.keywords.update(
+                a16w4_gate_mode=p.gate_mode.value,
+                gptoss_pad=p.layout.intermediate_pad // 128 * 128,
+            )
+        return stage1
 
     def metadata_fields(self, p, params):
         return {"has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
@@ -1329,12 +1392,15 @@ class FlydslGemm2(Stage2):
         return None if kernels is None else Params(kernel=kernels.kernel2)
 
     def build(self, p, params):
-        return functools.partial(
+        stage2 = functools.partial(
             _flydsl_stage2_wrapper,
             kernelName=params.kernel,
             inter_dim_pad=p.layout.intermediate_pad,
             model_dim_pad=p.layout.hidden_pad,
         )
+        if _gptoss_tiles(p, params):
+            stage2.keywords["gptoss_pad"] = p.layout.intermediate_pad // 128 * 128
+        return stage2
 
     def row_params(self, p, row):
         return {"tuned": True}

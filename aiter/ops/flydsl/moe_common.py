@@ -81,6 +81,39 @@ class GateMode(str, Enum):
     INTERLEAVE = "interleave"
 
 
+def supports_gptoss_a16w4(arch, model_dim, inter_dim, experts, topk, kn1, kn2):
+    """Paired GPT-OSS tiles validated with expert biases and both W1 layouts."""
+    return (
+        arch == "gfx950"
+        and (model_dim, experts, topk) == (3072, 128, 4)
+        and inter_dim in (512, 1536, 3072)
+        and (kn1 or "").startswith("flydsl_moe1_abf16_wfp4_bf16_t16x")
+        and (kn2 or "").startswith("flydsl_moe2_abf16_wfp4_bf16_t16x")
+    )
+
+
+def gptoss_a16w4_layout_ok(inter_dim, token, shuffled, gate_mode, gate_up_interleave):
+    if not shuffled or gate_mode not in (GateMode.SEPARATED, GateMode.INTERLEAVE):
+        return False
+    interleaved = gate_mode == GateMode.INTERLEAVE
+    if gate_up_interleave not in (None, interleaved):
+        return False
+    return not interleaved or gptoss_interleave_faster(inter_dim, token)
+
+
+def gptoss_interleave_faster(inter_dim, token):
+    """Keep the CK-Tile interleaved path outside the winning token buckets.
+
+    The same CSV key serves both W1 layouts. Require parity with CK-Tile
+    both with and without TP padding before reusing a separated row.
+    """
+    return (
+        inter_dim == 512
+        or (inter_dim == 1536 and (token <= 4 or token == 16))
+        or (inter_dim == 3072 and token in (1, 8))
+    )
+
+
 def apply_gate_up(
     gate: torch.Tensor,
     up: torch.Tensor,
