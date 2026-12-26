@@ -1017,6 +1017,14 @@ _GEN_DATA_1STAGE_KEYS = [
 ]
 
 
+def _flydsl_fallback_rows(tunedf: "pd.DataFrame") -> "pd.Series":
+    """Mask of the rows kept for the calls a FlyDSL row of the same key cannot run."""
+    if "_tag" not in tunedf.columns:
+        return pd.Series(False, index=tunedf.index, dtype=bool)
+    tags = tunedf["_tag"].map(row_tag).astype(str)
+    return tags.str.endswith(FLYDSL_FALLBACK_TAG).astype(bool)
+
+
 class FmoeTuner(TunerCommon):
     SUPPORTS_FAST_SCAN = False
     SUPPORTS_POWER_SELECT = True
@@ -7629,9 +7637,10 @@ class FmoeTuner(TunerCommon):
                 if key_cols:
                     # Remove from existing any rows that will be replaced by new results
                     new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
-                    keep_mask = (
-                        ~existing_df[key_cols].apply(tuple, axis=1).isin(new_keys)
-                    )
+                    # but keep the pairs their FlyDSL rows fall back to.
+                    keep_mask = ~existing_df[key_cols].apply(tuple, axis=1).isin(
+                        new_keys
+                    ) | _flydsl_fallback_rows(existing_df)
                     merged_df = pd.concat(
                         [existing_df[keep_mask], new_tunedf], ignore_index=True
                     )
@@ -8233,14 +8242,17 @@ class Mxfp4FlydslTuner(FmoeTuner):
         get_cfg_2stages uses the first row per key, and a later one only as an
         activation fallback, which skips MXFP4 and CK 2-stage kernels. A row
         without a kernel is dropped when a configured row has its key, since the
-        runtime would otherwise serve whichever of the two comes first.
+        runtime would otherwise serve whichever of the two comes first. A
+        flydsl_fallback row serves the calls its FlyDSL row cannot run: it stays,
+        and supersedes no other row.
         """
         del dedup_keys
-        configured = self._names_kernel(tunedf)
+        fallback = _flydsl_fallback_rows(tunedf)
+        configured = self._names_kernel(tunedf) & ~fallback
         keys = tunedf.loc[configured, self.keys].astype(str)
         later = keys.duplicated(keep="first").reindex(tunedf.index, fill_value=False)
         configured_keys = set(keys.itertuples(index=False, name=None))
-        placeholder = ~configured & pd.Series(
+        placeholder = ~(configured | fallback) & pd.Series(
             [
                 key in configured_keys
                 for key in tunedf[self.keys]
@@ -8260,7 +8272,9 @@ class Mxfp4FlydslTuner(FmoeTuner):
         return tunedf[~(later & no_fallback) & ~placeholder]
 
     def _already_tuned_mask(self, dedup_cols: "list[str]") -> "pd.Series":
-        configured = self.tunedf[self._names_kernel(self.tunedf)]
+        configured = self.tunedf[
+            self._names_kernel(self.tunedf) & ~_flydsl_fallback_rows(self.tunedf)
+        ]
         mask = (
             self.untunedf[dedup_cols]
             .apply(tuple, axis=1)
@@ -8317,10 +8331,6 @@ class Mxfp4FlydslTuner(FmoeTuner):
 
     def _normalize_tuned_csv(self, tunedf: "pd.DataFrame") -> "pd.DataFrame":
         tunedf = super()._normalize_tuned_csv(tunedf)
-        # Runtime ignores only flydsl_fallback rows; every other tag is live.
-        if "_tag" in tunedf:
-            tags = tunedf["_tag"].fillna("").astype(str).str.strip()
-            tunedf = tunedf[tags.ne("flydsl_fallback")]
         for column in self.columns:
             if column not in tunedf:
                 tunedf[column] = "" if column.startswith("kernelName") else 0
@@ -10031,7 +10041,12 @@ class Mxfp4FlydslTuner(FmoeTuner):
         valid = results[(times > 0) & (times < self.INF_TIME)]
         invalid = results[~results.index.isin(valid.index)]
         self.failed = pd.concat([self.failed, invalid], ignore_index=True)
+        # The rows FlyDSL falls back to share the keys of the rows tuned here.
+        fallback = _flydsl_fallback_rows(old_tunedf)
+        kept, old_tunedf = old_tunedf[fallback], old_tunedf[~fallback]
         resultdf = self._normalize_tuned_csv(self.update_tunedf(old_tunedf, valid))
+        if not kept.empty:
+            resultdf = pd.concat([resultdf, kept], ignore_index=True)
         # The updated row is the first per key; drop rows it made unreachable.
         self._drop_superseded_rows(resultdf, self.keys).to_csv(file, index=False)
         self._write_v2_power_copy(file)

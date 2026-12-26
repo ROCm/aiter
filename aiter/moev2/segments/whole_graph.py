@@ -215,16 +215,25 @@ def _gfx950_per_token_pair(p, found):
     replaced, replaced_tier = found.replaced
     if replaced is None or replaced_tier != found.tier:
         return None
+    return _clamping_pair(p, dict(replaced))
+
+
+def _clamping_pair(p, pair):
+    """`pair`, or None (the default heuristics) where the call clamps its SiLU and the
+    pair's stage 1 is not a non-split CK SiLU one, as legacy `_limit_row_clamps_silu`
+    decides for a gfx950 row."""
     if (
-        p.activation.activation == ActivationType.Silu
+        pair is not None
+        and p.arch == "gfx950"
+        and p.activation.activation == ActivationType.Silu
         and p.activation.swiglu_limit is not None
         and (
-            "_silu_" not in str(replaced.get("kernelName1", ""))
-            or int(replaced.get("ksplit", 0) or 0) > 1
+            "_silu_" not in str(pair.get("kernelName1", ""))
+            or int(pair.get("ksplit", 0) or 0) > 1
         )
     ):
         return None
-    return dict(replaced)
+    return pair
 
 
 def gfx942_blockscale(p, row, logs, found):
@@ -303,7 +312,7 @@ def gfx942_blockscale(p, row, logs, found):
     ):
         name = make_fused_moe_impl_kernel_name("flydsl_gfx942", local_config)
         row = dict(row, kernelName1=name, block_m=row_config(name).BLOCK_M)
-    return row, pair
+    return row, _clamping_pair(p, pair)
 
 
 class WholeGraph(Segment):

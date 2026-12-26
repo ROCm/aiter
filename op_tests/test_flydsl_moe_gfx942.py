@@ -1637,7 +1637,9 @@ def test_ptoken_k_outer_down_950():
         (700, 2560, "pad_rows", "128_256_128_True:default:0:s10-k128"),
         (65, 1536, "zero_blocks", "32_128_256_True:default:0:nt-s20-k128"),
     ):
-        check_moe(tokens, 2560, inter, 16, 4, "ptpc", "silu", routing, config, 1.0)
+        # One lost K=32 step of 2560 moves a token by about 0.11.
+        with patch.dict(globals(), TOKEN_ERR_LIMIT=0.1):
+            check_moe(tokens, 2560, inter, 16, 4, "ptpc", "silu", routing, config, 1.0)
 
 
 def shipped_rows():

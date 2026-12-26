@@ -946,6 +946,86 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
         self.assertIn(1.5, written[written["_tag"].isna()]["us"].astype(float).tolist())
         self.assertEqual(len(written), len(table))
 
+    def _model_table(self, name):
+        """The tuner module, a shipped fmoe table, its key and its result columns."""
+        import sys
+
+        module = sys.modules[type(self._tuner()).__module__]
+        configs = os.path.join(os.path.dirname(module.__file__), "../../aiter/configs")
+        table = pd.read_csv(os.path.join(configs, "model_configs", name))
+        keys = list(table.columns[: list(table.columns).index("block_m")])
+        values = [c for c in table.columns if c not in [*keys, "nt", "_tag"]]
+        return module, table, keys, [*values, "nt"]
+
+    def test_e2e_tune_keeps_the_replaced_rows(self):
+        """--e2e_tune replaces the row of a shape, not the flydsl_fallback one."""
+        module, table, keys, values = self._model_table("glm5_ptpc_tuned_fmoe.csv")
+        kept = table[table["_tag"] == "flydsl_fallback"]
+        tuner = module.FmoeTuner("testFmoe", keys, values, "test")
+        tuner.untunedf = kept[keys].iloc[[0]].reset_index(drop=True)
+        slow, fast = (
+            [{"e2e_us": us, "err_ratio": 0.0, "status": "ok", "calc_diff": 0.0}]
+            for us in (100.0, 1.5)
+        )
+        candidate = ("flydsl_gfx942", "cfg", 16, None, lambda row: True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tuned.csv")
+            table.to_csv(path, index=False)
+            args = mock.Mock(tune_file=path, e2e_max_calc_diff=1.0, errRatio=0.5)
+            with (
+                mock.patch.object(tuner, "_run_config_for_shapes", return_value=slow),
+                mock.patch.object(tuner, "run_config", return_value=fast),
+                mock.patch.object(tuner, "get_out_file", return_value=path),
+                mock.patch.object(
+                    tuner, "_flydsl_gfx942_e2e_candidates", return_value=[candidate]
+                ),
+                mock.patch.object(
+                    tuner, "_flydsl_blockscale_e2e_candidates", return_value=[]
+                ),
+            ):
+                tuner.e2e_tune(args)
+            written = pd.read_csv(path)
+        after = written[written["_tag"] == "flydsl_fallback"]
+        columns = [*keys, "kernelName1", "kernelName2"]
+        self.assertEqual(
+            sorted(after[columns].astype(str).values.tolist()),
+            sorted(kept[columns].astype(str).values.tolist()),
+        )
+        tuned = written[written["us"].astype(float) == 1.5]
+        self.assertEqual(
+            tuned["kernelName1"].tolist(), ["impl__flydsl_gfx942__cfg"], written
+        )
+        self.assertEqual(len(written), len(table))
+
+    def test_mxfp4_tune_keeps_the_replaced_rows(self):
+        """The MXFP4 tuner writes and sorts a table without losing or updating its
+        flydsl_fallback rows."""
+        module, table, keys, values = self._model_table(
+            "minimax_m25_fp4_tuned_fmoe.csv"
+        )
+        kept = table[table["_tag"] == "flydsl_fallback"]
+        self.assertGreater(len(kept), 0)
+        tuner = module.Mxfp4FlydslTuner("testMxfp4", keys, values, "test")
+        key = kept[keys].iloc[0].astype(str).tolist()
+        primary = table[table["_tag"] != "flydsl_fallback"]
+        same = primary[keys].astype(str).apply(list, axis=1).map(lambda k: k == key)
+        self.assertEqual(int(same.sum()), 1)
+        result = primary[same].drop(columns=["_tag"]).assign(us=1.5, nt=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tuned.csv")
+            table.to_csv(path, index=False)
+            tuner.result_to_csv(result, path)
+            tuner.sortResults(path, True, ["token"])
+            written = pd.read_csv(path)
+        after = written[written["_tag"] == "flydsl_fallback"]
+        columns = [*keys, "kernelName1", "kernelName2", "us"]
+        self.assertEqual(
+            sorted(after[columns].astype(str).values.tolist()),
+            sorted(kept[columns].astype(str).values.tolist()),
+        )
+        self.assertEqual(int((written["us"].astype(float) == 1.5).sum()), 1)
+        self.assertEqual(len(written), len(table))
+
     def test_production_layout_keeps_its_columns(self):
         # #6269 dropped max_m and grouped_persistent_m from the production file;
         # writing one row must not add them back, blank in every other row.

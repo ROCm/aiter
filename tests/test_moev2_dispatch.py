@@ -2045,6 +2045,45 @@ def test_a_gfx950_per_token_flydsl_row_runs_or_falls_back_as_legacy(row, kwargs)
         assert pair["kernelName1"] not in (*kernels, *stages)
 
 
+@pytest.mark.parametrize(
+    "shape, clamps",
+    [
+        # The pair the row replaced is split-K, which clamps no SiLU.
+        ((1, 6144, 256, 257, 9), False),
+        ((4, 6144, 256, 257, 9), False),
+        ((1, 3072, 384, 256, 8), False),
+        ((256, 6144, 256, 257, 9), True),
+    ],
+)
+def test_a_clamped_gfx950_blockscale_call_takes_no_split_k_pair(shape, clamps):
+    """An EP call keeps the CK pair its FlyDSL row replaced; with a SiLU clamp only
+    where that pair applies it, else the default kernels, which do."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_blockscale
+
+    args = (*shape, dtypes.bf16, dtypes.fp8, dtypes.fp8, QuantType.per_1x128, True)
+    args += (ActivationType.Silu, False, 0, 0)
+    for limit in (None, 1.0):
+        kw = {"is_ep": True, "swiglu_limit": limit}
+        with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+            legacy.get_2stage_cfgs.cache_clear()
+            ref = legacy.get_2stage_cfgs(*args, **kw)
+            p = MoeProblem.from_legacy_key(*args, **kw, arch=gfx, cu_num=cu_num)
+            res = resolver.resolve(p, a8w8_blockscale.SEGMENTS)
+            pair = resolver.tuned_table.lookup(p).replaced[0]
+        assert (int(pair["ksplit"]) > 1) != clamps
+        assert ref.full_impl is None and res.metadata.full_impl is None
+        got = [m.stage1.keywords for m in (ref, res.metadata)]
+        for kwargs in got:
+            on_pair = kwargs.get("kernelName") == pair["kernelName1"]
+            assert on_pair == (limit is None or clamps)
+            if limit is not None:
+                assert int(kwargs.get("splitk", 0) or 0) <= 1
+        assert got[0].get("kernelName") == got[1].get("kernelName")
+        assert ref.block_m == res.metadata.block_m
+
+
 def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
     from moe_dispatch import arch_sim
 

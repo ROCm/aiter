@@ -5288,12 +5288,11 @@ def get_2stage_cfgs(
     if (
         clamp_silu_limit
         and gfx == "gfx950"
-        and q_type == QuantType.per_Token
         and blockscale_ck_cfg is not None
         and not _limit_row_clamps_silu(blockscale_ck_cfg, gfx, q_type, q_dtype_w)
     ):
-        # An ASM stage 1 cannot clamp: a clamped call FlyDSL cannot run (EP, ...)
-        # takes the default heuristics, as it did on the replaced row.
+        # An ASM or split-K stage 1 cannot clamp: a clamped call FlyDSL cannot run
+        # (EP, ...) takes the default heuristics, as it did on the replaced row.
         blockscale_ck_cfg = None
 
     kernel_name1 = kn1 if cfg is not None else ""
