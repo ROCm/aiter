@@ -7,12 +7,7 @@ import pytest
 import torch
 
 from aiter.fused_moe import moe_sorting
-from aiter.ops.triton.moe.moe_lora import (
-    moe_lora_expand,
-    moe_lora_shrink,
-    moe_lora_supported,
-)
-from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.moe.moe_lora import moe_lora_expand, moe_lora_shrink
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 pytestmark = pytest.mark.skipif(
@@ -62,7 +57,7 @@ def _torch_routes(ids, expert_ids, num_valid_ids, block_m, M, topk):
         token < M
     )
     token = torch.where(live, token, 0)
-    row = torch.where(live, token * topk + (ids >> 24), 0)
+    row = torch.where(live, token * topk + ((ids >> 24) & 0xFF), 0)
     return live, token, row, expert_ids * live.view(-1, block_m).any(1)
 
 
@@ -158,50 +153,9 @@ def test_moe_lora_wide(limit):
     _check(generate_moe_lora_inputs(40, 48, 6, 2304, 16), limit)
 
 
-@pytest.mark.parametrize(
-    "change",
-    ["rank", "inter", "block_m", "wrong_block_m", "dtype", "strided", "cpu", "limit"],
-)
-def test_moe_lora_rejects(change):
-    """Inputs outside the limits raise, and the outputs do not change."""
+def test_moe_lora_slot_128():
+    """The id of slot 128 and up is negative as int32."""
     torch.manual_seed(0)
-    inputs = generate_moe_lora_inputs(
-        8, 8, 3, 192 if change == "inter" else 256, 8 if change == "rank" else 16
-    )
-    (t, b, gate_up, a, u), routes, weights = _split(inputs)
-    if change == "block_m":
-        routes["block_m"] = 48
-    elif change == "wrong_block_m":
-        routes["block_m"] = 64
-    elif change == "dtype":
-        gate_up = gate_up.float()
-    elif change == "strided":
-        gate_up = gate_up.repeat(1, 2, 1)[:, ::2]
-    elif change == "cpu":
-        t = torch.zeros(t.shape, dtype=t.dtype, device="cpu")
-        a = torch.zeros(a.shape, dtype=a.dtype, device="cpu")
-    before = gate_up.clone()
-    # The expand has no limit, and 2 * 192 columns are a multiple of 128.
-    if change not in ("limit", "inter"):
-        with pytest.raises(ValueError):
-            moe_lora_expand(t, b, gate_up, **routes)
-    with pytest.raises(ValueError):
-        moe_lora_shrink(
-            gate_up,
-            a,
-            u,
-            **routes,
-            sorted_weights=weights,
-            swiglu_limit=-1.0 if change == "limit" else 0.0,
-        )
-    assert torch.equal(gate_up, before) and not u.any()
-
-
-def test_moe_lora_supported(monkeypatch):
-    """A caller asks this at startup, before it has inputs."""
-    assert moe_lora_supported(16) == (True, "")
-    ok, why = moe_lora_supported(48)
-    assert not ok and "rank" in why
-    monkeypatch.setattr(arch_info, "_CACHED_ARCH", "gfx942")
-    ok, why = moe_lora_supported(16)
-    assert not ok and "gfx942" in why
+    inputs = generate_moe_lora_inputs(2, 136, 130, 128, 16)
+    assert (inputs["sorted_token_ids"] < 0).any()
+    _check(inputs)

@@ -22,7 +22,8 @@ def _load_routes(sorted_token_ids_ptr, block, M, TOPK, BLOCK_M: tl.constexpr):
     ids = tl.load(sorted_token_ids_ptr + block * BLOCK_M + tl.arange(0, BLOCK_M))
     token = ids & 0xFFFFFF
     # The row index times the row size can be larger than 2^31.
-    row = token.to(tl.int64) * TOPK + (ids >> 24)
+    # Slots from 128 up make the id negative, so mask off the sign extension.
+    row = token.to(tl.int64) * TOPK + ((ids >> 24) & 0xFF)
     return token.to(tl.int64), row, token < M
 
 

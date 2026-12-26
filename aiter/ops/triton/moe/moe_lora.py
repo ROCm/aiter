@@ -69,6 +69,8 @@ def _check(tensors: dict, rank: int, block_m: int, width: int, block: int) -> No
 
 
 def _route_tensors(sorted_token_ids, sorted_expert_ids, num_valid_ids, block_m):
+    if num_valid_ids.numel() == 0:
+        raise ValueError("num_valid_ids must have at least one element")
     blocks = sorted_expert_ids.numel()
     return {
         "sorted_token_ids": (sorted_token_ids, (blocks * block_m,), torch.int32),
