@@ -18,24 +18,26 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.triton_tests.utils.kda_ref import chunk_kda_ref
 
 arch = get_arch()
+# gfx942 runs the gfx950 kernel.
+cdna_kernel = arch in ("gfx942", "gfx950")
 
 pytestmark = pytest.mark.skipif(
-    arch not in ("gfx950", "gfx1250", "gfx1250-strict"),
-    reason=f"KDA gluon decode needs gfx950/gfx1250, got {arch}",
+    arch not in ("gfx942", "gfx950", "gfx1250", "gfx1250-strict"),
+    reason=f"KDA gluon decode needs gfx942/gfx950/gfx1250, got {arch}",
 )
 
 gfx1250_only = pytest.mark.skipif(
     arch not in ("gfx1250", "gfx1250-strict"), reason="gfx1250-only feature"
 )
 bf16_state_only = pytest.mark.skipif(
-    arch != "gfx950", reason="bf16 state requires gfx950"
+    not cdna_kernel, reason="bf16 state requires gfx942/gfx950"
 )
 STATE_DTYPES = [torch.float32, pytest.param(torch.bfloat16, marks=bf16_state_only)]
 
 
 def skip_on_gfx950(D=128):
-    if arch == "gfx950" and D != 128:
-        pytest.skip("gfx950 KDA decode needs head_dim 128")
+    if cdna_kernel and D != 128:
+        pytest.skip("gfx942/gfx950 KDA decode needs head_dim 128")
 
 
 DEVICE = "cuda"
@@ -775,8 +777,8 @@ def test_cache_state_updates_varlen():
 @pytest.mark.parametrize("BV, num_warps", [(32, 1), (64, 2), (128, 4), (64, 1)])
 def test_tiling_equivalence(BV, num_warps, get_config):
     """BV / num_warps must not change results."""
-    if arch == "gfx950" and BV != 128:
-        pytest.skip("gfx950 KDA decode needs BV == V == K")
+    if cdna_kernel and BV != 128:
+        pytest.skip("gfx942/gfx950 KDA decode needs BV == V == K")
     get_config(BV=BV, num_warps=num_warps)
     B, T, H, D = 2, 4, 4, 128
     q, k, v = make_qkv(B, T, H, H, D, torch.float32)
@@ -804,7 +806,7 @@ def test_state_dtype_guards(get_config):
     q, k, v, g, beta, h0 = _small()
     with pytest.raises(AssertionError, match="state dtype must be one of"):
         fused_recurrent_kda(q=q, k=k, v=v, g=g, beta=beta, initial_state=h0.half())
-    if arch == "gfx950":
+    if cdna_kernel:
         with pytest.raises(AssertionError, match="state dtypes must match"):
             fused_recurrent_kda(
                 q=q,
@@ -1003,7 +1005,7 @@ def test_beta_headwise(T):
 @pytest.mark.parametrize("use_tdm_fused_load", [False, True])
 def test_num_buffers(num_buffers, use_tdm_store, use_tdm_fused_load, get_config):
     """Operand prefetch mode and load/store paths must not change results (paged)."""
-    if arch == "gfx950" and (use_tdm_store or use_tdm_fused_load):
+    if cdna_kernel and (use_tdm_store or use_tdm_fused_load):
         pytest.skip("TDM load/store is gfx1250-only")
     get_config(
         num_buffers=num_buffers,
