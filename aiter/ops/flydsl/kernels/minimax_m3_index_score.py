@@ -2352,6 +2352,92 @@ def _validate_call(
     return batch, geom
 
 
+# The NVFP4 e4m3 arm (e4m3 Q, one feature tile, no CP shard) runs on the scan scorer
+# (`minimax_m3_index_score_scan`) instead of the work-map kernel at SCAN_MIN_BATCH ..
+# SCAN_MAX_BATCH requests under a bound of at least SCAN_MIN_BLOCKS blocks: the same
+# scores bit for bit; the work map, if passed, is validated but not read. The work-map
+# grid grows with the bound, the scan grid does not. Measured on MI355X, S8H1, 8192
+# blocks (a 1M-token max_model_len), 2-16 requests: 6-54% faster at 16K-140K tokens,
+# 2-15% at 240K, within -5%..+1% at 500K and 3-6% slower at 1M. Under 2048-4096 blocks
+# it is -11%..+28%, and at one request -5%..+18%, so those keep the work map.
+# `AITER_MINIMAX_M3_INDEX_SCAN=0` (read once) keeps the work map everywhere.
+SCAN_MIN_BATCH = 2
+SCAN_MAX_BATCH = 16
+SCAN_MIN_BLOCKS = 8192
+
+_SCAN_CACHE = {}
+
+
+_SCAN_ON = None
+
+
+def _scan_eligible(batch, max_block, S, H, q_fp8, nvfp4, cp_world) -> bool:
+    global _SCAN_ON
+    if _SCAN_ON is None:
+        import os
+
+        _SCAN_ON = os.environ.get("AITER_MINIMAX_M3_INDEX_SCAN", "1") != "0"
+    return (
+        _SCAN_ON
+        and max_block >= SCAN_MIN_BLOCKS
+        and nvfp4 == "e4m3"
+        and q_fp8
+        and cp_world == 1
+        and feature_tiles(S, H) == 1
+        and SCAN_MIN_BATCH <= batch <= SCAN_MAX_BATCH
+    )
+
+
+def _run_scan(
+    idx_q, k_data, k_scale, block_table, seq_lens, S, H, scaled, max_block, out, batch
+):
+    """Launch the scan scorer; False (nothing launched) while a graph capture finds
+    its scale table not built yet: that call takes the work-map kernel."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.minimax_m3_index_score_scan import (
+        build_index_score_scan,
+        scale_table,
+        scan_splits,
+    )
+
+    table = scale_table(idx_q.device)
+    if table is None:
+        return False
+
+    key = (S, H, idx_q.device.index)
+    if key not in _SCAN_CACHE:
+        _SCAN_CACHE[key] = build_index_score_scan(S, H)
+    with torch.cuda.device(idx_q.device):
+        _run_compiled(
+            _SCAN_CACHE[key],
+            idx_q.data_ptr(),
+            k_data.data_ptr(),
+            k_scale.data_ptr(),
+            table.data_ptr(),
+            out.data_ptr(),
+            block_table.data_ptr(),
+            seq_lens.data_ptr(),
+            idx_q.stride(0),
+            idx_q.stride(1),
+            _span(idx_q),
+            k_data.stride(0),
+            k_scale.stride(0),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            _span(out) * 4,
+            block_table.stride(0),
+            _span(block_table) * 4,
+            max_block,
+            scan_splits(batch, max_block),
+            float(scaled),
+            batch,
+            torch.cuda.current_stream(idx_q.device).cuda_stream,
+        )
+    return True
+
+
 def _score_impl(
     idx_q,
     cache,
@@ -2405,6 +2491,30 @@ def _score_impl(
         geom = {**geom, "nt_k": MXFP4_K_CACHE}
     if out is None:
         out = alloc_score(batch, S, H, max_block, idx_q.device)
+    if (
+        nvfp4 == "e4m3"
+        and q_fp8
+        and _scan_eligible(SCAN_MIN_BATCH, max_block, S, H, q_fp8, nvfp4, cp_world)
+    ):
+        # Any eager call of this arm builds the scan's scale table, so a graph captured
+        # later at an eligible batch finds it (it cannot be built during a capture).
+        from aiter.ops.flydsl.kernels.minimax_m3_index_score_scan import scale_table
+
+        scale_table(idx_q.device)
+    if _scan_eligible(batch, max_block, S, H, q_fp8, nvfp4, cp_world) and _run_scan(
+        idx_q,
+        cache,
+        k_scale,
+        block_table,
+        seq_lens,
+        S,
+        H,
+        scaled,
+        max_block,
+        out,
+        batch,
+    ):
+        return out
     launch, _chunk = _get(S, H, geom, idx_q.device.index, mxfp4, q_fp8, nvfp4)
     # The grid depends only on launch-time bounds, never on seq_lens contents,
     # so it stays valid across a cudagraph replay with different lengths.
