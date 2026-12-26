@@ -226,6 +226,59 @@ def test_sparse_mla_autograd(N, H, D, N_kv, topk, has_sink):
     assert _run_autograd(N, H, D, N_kv, topk, has_sink)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sparse_mla_query_chunk(dtype):
+    """Empty and repeated slots, a query with no slot, and a short last chunk."""
+    N, H, D, N_kv, topk = 37, 8, 64, 48, 40
+    torch.manual_seed(0)
+    q = torch.randn(N, H, D, dtype=dtype, device="cuda")
+    kv = torch.randn(N_kv, D, dtype=dtype, device="cuda")
+    attn_sink = torch.randn(H, dtype=torch.float32, device="cuda")
+    do = torch.randn(N, H, D, dtype=dtype, device="cuda")
+    indices = torch.randint(0, N_kv, (N, topk), dtype=torch.int32, device="cuda")
+    indices[:, ::3] = -1
+    indices[:, 1::4] = indices[:, 2::4]
+    indices[3] = -1
+    scale = 1.0 / (D**0.5)
+
+    ref_in = [x.float().clone().requires_grad_() for x in (q, kv, attn_sink)]
+    ref_out, _ = ref_sparse_mla_fwd(*ref_in, indices, scale)
+    ref_out.backward(do.float())
+
+    tol = 1e-2 if dtype == torch.bfloat16 else 1e-5
+    grads = []
+    for query_chunk in (None, 16):
+        inputs = [x.clone().requires_grad_() for x in (q, kv, attn_sink)]
+        out = sparse_mla_dsv4_train(*inputs, indices, scale, query_chunk=query_chunk)
+        out.backward(do)
+        grads.append([x.grad for x in inputs])
+        assert not out[3].any() and not inputs[0].grad[3].any()
+        for name, x, ref in zip(("dq", "dkv", "d_sink"), inputs, ref_in):
+            err = (x.grad.float() - ref.grad).norm() / ref.grad.norm()
+            assert err < tol, f"{name}, query_chunk={query_chunk}: {err:.2e}"
+
+    (dq, _, d_sink), (dq_chunked, _, d_sink_chunked) = grads
+    assert torch.equal(dq, dq_chunked)
+    assert torch.equal(d_sink, d_sink_chunked)
+
+
+def test_sparse_mla_query_chunk_limits_memory():
+    N, H, D, N_kv, topk = 512, 8, 512, 320, 256
+    q = torch.randn(N, H, D, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(N_kv, D, dtype=torch.bfloat16, device="cuda")
+    attn_sink = torch.zeros(H, dtype=torch.float32, device="cuda")
+    indices = torch.randint(0, N_kv, (N, topk), dtype=torch.int32, device="cuda")
+    out, lse = sparse_mla_fwd(q, kv, attn_sink, indices)
+
+    peaks = []
+    for query_chunk in (None, 64):
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        sparse_mla_bwd(q, kv, out, q, indices, lse, attn_sink, query_chunk=query_chunk)
+        peaks.append(torch.cuda.max_memory_allocated() - before)
+    assert peaks[1] < peaks[0] / 3, peaks
+
+
 def main():
     print("=" * 60)
     print("DSV4 Sparse MLA Training Kernel — Correctness Tests")
