@@ -14,6 +14,7 @@ import itertools
 import sys
 import types
 
+import numpy as np
 import pytest
 import torch
 from mori_stand_in import install_mori_stand_in
@@ -1165,6 +1166,479 @@ def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
     assert native.align_m == strict.align_m == 32
 
 
+def _slots_cfg(world, experts, topk, hidden=6144, inter=3072, max_tpr=16384):
+    geo = types.SimpleNamespace(
+        experts=experts, inter_dim=inter, max_tokens_per_rank=max_tpr
+    )
+    return types.SimpleNamespace(
+        world_size=world,
+        topk=topk,
+        hidden_dim=hidden,
+        experts_per_rank=experts // world,
+        geometry=geo,
+    )
+
+
+def test_slots_variants_split_the_steps_of_a_shape_with_tile_steps(monkeypatch):
+    """MiniMax-M3.1 (SLOTS_TILE_STEPS): an instance sized for large steps runs
+    a kernel per tile, each over its own receive bounds, not one tile."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: None,
+    )
+    cfg = _slots_cfg(8, 128, 4)
+    v = mk.slots_variants(cfg)
+    assert [t["tile_m"] for _, _, t in v] == [16, 32, 64]
+    # (recv_lo, recv_hi]: 13 and 23 rows an expert at 128 experts, top-4.
+    assert [(lo, hi) for lo, hi, _ in v] == [(-1, 416), (416, 736), (736, 2048)]
+    # The kernels share the slots, so they are aligned to the largest tile.
+    assert mk.slots_cap(cfg) % 64 == 0
+    assert mk.slots_ctl_region(0) == "slots_ctl"
+    assert mk.slots_ctl_region(2) == "slots_ctl2"
+    # Every bound up to the cap is served by exactly one kernel.
+    for b in range(2049):
+        assert sum(lo < b <= hi for lo, hi, _ in v) == 1
+
+
+@pytest.mark.parametrize("placed", [None, "placed"])
+def test_slots_variants_dsv41_flash_step_tiles(monkeypatch, placed):
+    """DSV4.1 Flash at EP4: a real instance (slots cap 512 tokens per rank,
+    768 placed) runs each step on its own tile, not the cap's 64-row one."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: placed,
+    )
+    cfg = _slots_cfg(4, 384, 6, hidden=5120, inter=2304)
+    v = mk.slots_variants(cfg)
+    assert [(t["tile_m"], t["tile_n"]) for _, _, t in v] == [
+        (16, 256),
+        (16, 512),
+        (32, 512),
+        (64, 512),
+    ]
+    cap = mk.slots_recv_cap(cfg)
+    assert cap == (3072 if placed else 2048)
+    assert [(lo, hi) for lo, hi, _ in v] == [
+        (-1, 256),
+        (256, 512),
+        (512, 1024),
+        (1024, cap),
+    ]
+    if placed:
+        assert all(mk._reads_placed(t, cfg) for _, _, t in v)
+    # A bench-sized instance (max_tpr = the step) keeps its one tile.
+    small = _slots_cfg(4, 384, 6, hidden=5120, inter=2304, max_tpr=64)
+    assert [t for _, _, t in mk.slots_variants(small)] == [mk.slots_tile(small)]
+
+
+def test_slots_variants_one_kernel_without_steps_or_in_a_small_instance(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: None,
+    )
+    # No steps for the shape (Kimi-K3): the instance's one tile, as before.
+    k3 = _slots_cfg(8, 912, 18, hidden=3584)
+    v = mk.slots_variants(k3)
+    assert len(v) == 1 and v[0][0] == -1 and v[0][1] == mk.slots_recv_cap(k3)
+    assert v[0][2] == mk.slots_tile(k3)
+    # An instance whose cap is inside the first step has one kernel.
+    small = _slots_cfg(8, 128, 4, max_tpr=32)
+    v = mk.slots_variants(small)
+    assert len(v) == 1 and v[0][2] == mk.slots_tile(small)
+    # IOD-placed weights keep the instance's one tile.
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: "placed",
+    )
+    assert len(mk.slots_variants(_slots_cfg(8, 128, 4))) == 1
+
+
+@pytest.mark.parametrize(
+    "activation, limit, want",
+    [
+        (ActivationType.Silu, 0.0, (0.0, False)),
+        (ActivationType.Silu, 7.0, (7.0, False)),
+        (ActivationType.Situv2, 0.0, (0.0, False)),
+        # SwiGLU-OAI (MiniMax-M3.1): the routed stage 1 clamps at 7.0 when the
+        # recipe names no limit, so the fused shared gate/up does too.
+        (ActivationType.Swiglu, 0.0, (7.0, True)),
+        (ActivationType.Swiglu, 5.0, (5.0, True)),
+    ],
+)
+def test_shared_gate_up_follows_the_routed_activation(activation, limit, want):
+    compute = recipe.ExpertComputeConfig(activation=activation, swiglu_limit=limit)
+    assert compute.shared_gate_up() == want
+
+
+def _dsv_ep4_config(max_tpr, **overrides):
+    geo = MM.MegaMoEGeometry(
+        rank=0,
+        world_size=4,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=384,
+        topk=6,
+        max_tokens_per_rank=max_tpr,
+    )
+    return MM.MegaMoEConfig(
+        recipe=MM.MegaMoERecipe.from_legacy(
+            stage1_fused=True,
+            stage2_fused=True,
+            dispatch_wire="fp4",
+            combine_quant="none",
+        ),
+        geometry=dataclasses.replace(geo, **overrides),
+    )
+
+
+@pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize(
+    "capacity", [32, 96, 97, 128, 192, 256, 257, 8192, 16384, 32768]
+)
+def test_dsv_ep16_ranges_and_placement(monkeypatch, placed, capacity):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "1" if placed else "0")
+    monkeypatch.setattr(
+        s1f_ctl, "iod_placement_reason", lambda: "placed" if placed else None
+    )
+    cfg = _dsv_ep4_config(capacity, world_size=16)
+    slots, compact = mk.slots_variants(cfg), mk.compact_variants(cfg)
+    assert mk.slots_reason(cfg) is None
+    assert slots[-1][1] == min(192 if placed else 128, capacity) * 16
+    variants = slots + compact
+    assert variants[0][0] == -1
+    assert variants[-1][1] == (cfg.max_recv if placed else 16 * min(capacity, 8192))
+    assert all(a[1] == b[0] for a, b in itertools.pairwise(variants))
+    assert all(lo < hi and "ep4" not in t for lo, hi, t, *_ in variants)
+    if placed:
+        assert all(mk._reads_placed(v[2], cfg) for v in variants)
+        assert all(v[2]["tile_n2"] == 256 for v in slots)
+        if capacity > 96:
+            assert [(v[1] // 16, v[2]["tile_m"]) for v in slots] == [
+                (96, 32),
+                (min(capacity, 192), 64),
+            ]
+    for _, _, tile in slots:
+        assert (tile.get("weight_th") == (1, 1)) == (tile["tile_m"] == 32)
+    if compact:
+        assert mk.compact_reason(cfg) is None
+        for i, (lo, hi, tile, ctas) in enumerate(compact):
+            if placed or lo >= 256 * 16:
+                assert tile["tile_m"] == 128
+                assert mk.stream_reason(cfg, tile, ctas) is None
+            else:
+                assert tile["tile_m"] == 64 and hi == 16 * min(256, capacity)
+            assert mk.compact_ctl_region(i) in mk.compact_regions(cfg)
+
+
+@pytest.mark.parametrize(
+    "profile,limit",
+    [("", 192), ("1", 384), ("1.25", 384), ("1.251", 192), ("3.6", 192)],
+)
+def test_ep16_profile_limits(monkeypatch, profile, limit):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setenv("AITER_EP16_RANK_LOAD", profile)
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    for cap in (192, 256, 384, 512):
+        cfg = _dsv_ep4_config(cap, world_size=16)
+        slots = mk.slots_variants(cfg)
+        assert slots[-1][1] == min(limit, cap) * 16 == mk.slots_cap(cfg)
+        assert slots[-1][2]["tile_m"] == 64
+        assert mk._reads_placed(slots[-1][2], cfg)
+        assert mk.slots_regions(cfg)["slots_rows"] == 24 * mk.slots_cap(
+            cfg
+        ) * mk.wire_row(cfg)
+        compact = mk.compact_variants(cfg)
+        if cap > limit:
+            assert compact[0][:2] == (limit * 16, cap * 16)
+        else:
+            assert not compact
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: None)
+    assert mk.slots_tokens(cfg) == 128
+
+
+@pytest.mark.parametrize("placed", [True, False])
+@pytest.mark.parametrize("capacity", [2048, 2049, 8192, 32768])
+def test_ep16_helper_bound_and_scratch(monkeypatch, placed, capacity):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", str(int(placed)))
+    monkeypatch.setenv("AITER_EP16_EPLB", "1")
+    monkeypatch.setattr(
+        s1f_ctl, "iod_placement_reason", lambda: "placed" if placed else None
+    )
+    cfg = _dsv_ep4_config(capacity, world_size=16)
+    variants = mk.compact_variants(cfg)
+    regions = mk.compact_regions(cfg)
+    assert len(variants) <= mk.COMPACT_MAX_KERNELS
+    assert variants[-1][1] == 16 * (capacity if placed else min(capacity, 8192))
+    assert all(a[1] == b[0] for a, b in itertools.pairwise(variants))
+    for idx, (lo, hi, tile, ctas) in enumerate(variants):
+        if hi <= 2048 * 16:
+            assert "ep4" not in tile
+            continue
+        assert lo == 2048 * 16 and tile["tile_m"] == 128
+        assert tile["ep4"] == ("iod" if placed else "plain")
+        assert mk.stream_reason(cfg, tile, ctas) is None
+        caps = mk.compact_caps(cfg, hi, 128)
+        flags = mk.stream_flag_rel(npes=16, experts_per_rank=24)
+        end = flags + 256 * mk.stream_tile_cap(caps, 128)
+        assert (
+            regions[mk.compact_ctl_region(idx)]
+            == end + mk.ep4_shard(tile["ep4"])["size"]
+        )
+
+
+def test_dsv_ep16_guard_and_ep8_helper(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: None)
+    ep8 = _dsv_ep4_config(16384, world_size=8)
+    assert mk.compact_variants(ep8)[-1][2]["ep4"] == "plain"
+    for cfg in (
+        _dsv_ep4_config(16384, world_size=16, experts=400),
+        _dsv_ep4_config(16384, world_size=16, topk=8),
+        _dsv_ep4_config(32769, world_size=16),
+    ):
+        assert not mk._dsv_stream(cfg)
+        assert mk.compact_variants(cfg)[-1][1] == 16 * mk.COMPACT_MAX_TOKENS - 1
+    cfg = _dsv_ep4_config(16384, world_size=16)
+    for mode in ("2", "3"):
+        monkeypatch.setenv("AITER_MOE_LOC", mode)
+        assert not mk._dsv_stream(cfg)
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.setenv("AITER_MEGAKERNEL", "0")
+    assert not mk.slots_regions(cfg) and not mk.compact_regions(cfg)
+
+
+@pytest.mark.parametrize(
+    "tpr", [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
+)
+def test_dsv_ep4_receive_bounds_and_helper(monkeypatch, tpr):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    cfg = _dsv_ep4_config(tpr)
+    slots, compact = mk.slots_variants(cfg), mk.compact_variants(cfg)
+    assert mk.slots_reason(cfg) is None
+    assert mk.slots_recv_cap(cfg) == 4 * min(tpr, 128)
+    intervals = [(v[0], v[1]) for v in slots + compact]
+    assert intervals[0][0] == -1 and intervals[-1][1] == 4 * tpr
+    assert all(a[1] == b[0] for a, b in itertools.pairwise(intervals))
+    assert all(lo < hi for lo, hi in intervals)
+    assert all(mk._reads_placed(v[2], cfg) for v in slots + compact)
+    regions = mk.compact_regions(cfg)
+    if tpr <= 128:
+        assert not compact and not regions
+        return
+    assert mk.compact_reason(cfg) is None
+    assert [(v[2]["tile_m"], v[3]) for v in compact] == [(128, 2)]
+    if tpr >= 1280:
+        # ATOM dummy ranks contribute one row each beside the active rank.
+        assert compact[0][0] < sum((1, 1, 1, 1280)) <= compact[0][1]
+    for index, (_, hi, tile, ctas) in enumerate(compact):
+        assert tile["ep4"] and mk.stream_reason(cfg, tile, ctas) is None
+        m = tile["tile_m"]
+        cap = mk.compact_caps(cfg, hi, m)
+        end = mk.stream_flag_rel(npes=4, experts_per_rank=96)
+        end += 256 * mk.stream_tile_cap(cap, m)
+        assert end % 256 == 0 and cap < 1 << 24
+        # A helper never grows the activation capacity. Its payload planes
+        # occupy 800+50+360+24 granules, after the generation and phase rows.
+        extra = 1024 + 1234 * 16384 if m == 128 else 0
+        assert regions[mk.compact_ctl_region(index)] == end + extra
+    if tpr == 32768:
+        assert cfg.max_recv == 131072
+        assert cfg.combine_slot_stride_for(0) * tpr * cfg.topk == 3 << 30
+
+
+def test_dsv_ep4_keeps_other_recipes_and_modes_on_their_paths(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    for cfg in (
+        _dsv_ep4_config(8192, world_size=2),
+        _dsv_ep4_config(8192, experts=388, topk=7),
+        _dsv_ep4_config(8192, topk=8),
+        _dsv_ep4_config(32769),
+    ):
+        assert not mk._dsv_ep4(cfg)
+        assert not any(t.get("ep4") for _, _, t, _ in mk.compact_variants(cfg))
+    cfg = _dsv_ep4_config(8192)
+    for mode in ("2", "3"):
+        monkeypatch.setenv("AITER_MOE_LOC", mode)
+        assert mk.compact_variants(cfg)[-1][1] == 4 * mk.COMPACT_MAX_TOKENS - 1
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setenv("AITER_MEGAKERNEL", "0")
+    assert not mk.slots_regions(cfg) and not mk.compact_regions(cfg)
+
+
+@pytest.mark.parametrize("tpr", [8192, 16384, 32768])
+def test_dsv_ep4_plain_prefill(monkeypatch, tpr):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.delenv("AITER_MOE_LOC", raising=False)
+    cfg = _dsv_ep4_config(tpr)
+    assert mk.compact_reason(cfg) is None
+    lo, hi, tile, _ = mk.compact_variants(cfg)[-1]
+    assert lo == 2048 and hi == 4 * tpr
+    assert tile["ep4"] == "plain"
+    spec = mk.ep4_shard(tile["ep4"])
+    assert spec["lds"] <= 163840 - 576
+    assert spec["size"] == 256 + 3 * 5120 * 2304 * 17 // 32
+    for i, size in enumerate(spec["sizes"]):
+        assert 30 * 4 * 4 * spec["chunks"][i] == size
+        assert spec["offsets"][i] == 256 + sum(spec["sizes"][:i])
+    # Models sized below the existing staged cutoff keep the original
+    # unplaced single-launch kernels and no extra arena allocation.
+    assert not mk._dsv_ep4(_dsv_ep4_config(8191))
+
+
+@pytest.mark.parametrize("nt,kt", [(9, 40), (10, 18)])
+def test_dsv_ep4_local_and_helper_phases(monkeypatch, nt, kt):
+    """Exercise the real host table builder without materializing the weights."""
+    from aiter.ops.flydsl import mega_iod_locality as iod
+
+    # The 64 KiB-aligned start can be two pairs into a quartet. Then
+    # different halves of one 512 x 128 tile need distinct mask bits.
+    phase = np.random.default_rng(42).integers(2, size=544)
+    monkeypatch.setattr(iod, "_probe", lambda t: (phase, 0, np.ones(8), ()))
+    monkeypatch.setattr(iod, "_gather", lambda *args: None)
+    monkeypatch.setattr(iod, "_scatter", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    storage = torch.empty(256 << 10, dtype=torch.uint8, device="cpu")
+    start = ((64 << 10) - storage.data_ptr()) % (128 << 10)
+    byte = storage[start : start + 1]
+    w = byte.expand(96, nt * 512, kt * 64)
+    sc = byte.expand(96, nt * 512, kt * 4)
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setenv("AITER_MEGAKERNEL", "0")
+    native = iod._place(w, sc, 96, nt * 512, kt * 128, 512, 128, 2).numpy()
+    assert native.shape == (96 * nt, 8)
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    table = iod._place(w, sc, 96, nt * 512, kt * 128, 512, 128, 2).numpy()
+    assert table.shape == (2 * 96 * nt, 8)
+    assert np.array_equal(table[: 96 * nt], native)
+    domain, unit = iod._units(96, nt, 2)
+    expert, col = np.divmod(np.arange(96 * nt), nt)
+    q0 = (byte.data_ptr() % iod.PAGE) // (2 * iod.GRAN)
+    assert q0 % 4 == 2
+
+    def home(q):
+        q = q + q0
+        return (domain ^ phase[q >> 6] ^ (q >> 2) ^ (q >> 5)) & 1
+
+    local, moved = table[96 * nt :].reshape(2, -1, 4)
+    for copy, rows in enumerate((local, moved)):
+        # Translate an offset in the copied plane back to a source granule.
+        if nt == 9:
+            first = 90 * (expert // 2) + np.where(col == 8, 40, 40 * (expert & 1))
+            b_start, s_start = first * 16, first
+        else:
+            b_start, s_start = 360 * expert, 2 * ((90 * expert) // 8)
+        b0, s0 = rows[:, 3] & 65535, rows[:, 3] >> 16
+        for j in range(2 * kt):
+            bit = (rows[:, (j // 2) & 1] >> (j // 4)) & 1
+            q = 2 * unit * kt + j
+            assert np.array_equal(2 * (b0 + j) + bit + copy * b_start, 2 * q + home(q))
+        for j in range(kt):
+            bit = (rows[:, 2] >> (j // 2)) & 1
+            g = s0 + j
+            expected = unit * kt + j
+            assert np.array_equal(
+                16 * (g // 8) + 8 * bit + g % 8 + copy * s_start * 8,
+                16 * (expected // 8) + 8 * home(expected // 8) + expected % 8,
+            )
+
+
+@pytest.fixture
+def ep4_math(monkeypatch):
+    """Run the kernel's lane arithmetic on vectors of CPU integers."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import protocol
+
+    class Lanes(np.ndarray):
+        def select(self, yes, no):
+            return np.where(self, yes, no).view(Lanes)
+
+    def lanes(value):
+        return np.asarray(value, dtype=np.int64).view(Lanes)
+
+    monkeypatch.setattr(protocol, "fx", types.SimpleNamespace(Int32=lanes, Int64=lanes))
+    return protocol, lanes
+
+
+def test_dsv_ep4_mixed_claims(ep4_math):
+    p, lanes = ep4_math
+    # Real XCC rotation permutes the static prefix, not its membership.
+    for rotation in range(8):
+        bids = lanes([0, *range(129, 512)])
+        prefix = np.where(bids, bids - 128, 0)
+        tickets = (prefix & -8) + p._xcc_lane(bids, rotation)
+        assert np.array_equal(np.sort(tickets), np.arange(384))
+
+    # Four rotations of the odd W1 column. Every 608-item strip covers
+    # exactly 16*18 up-projection and 16*20 down-projection items. Its
+    # down tiles refer to the up tiles issued three strips earlier.
+    q = lanes(np.arange(8))
+    prologue = 3 * 16 * 18
+    u1 = prologue + 4 * 16 * 18
+    positions = p._xcc_mixed(lanes(np.arange(4 * 76)[:, None]), q, prologue, u1)
+    assert np.array_equal(np.sort(positions.ravel()), np.arange(prologue, u1 + 4 * 320))
+    for j, strip in enumerate(positions.reshape(4, 76, 8)):
+        first = strip < u1
+        assert np.all(strip[first] // 288 == j + 3)
+        assert np.all((strip[~first] - u1) // 320 == j)
+        assert np.array_equal(first.sum(axis=0), np.where(q // 2 == j, 48, 32))
+
+
+def test_dsv_ep4_striped_close(monkeypatch, ep4_math):
+    p, lanes = ep4_math
+    lay = p.ctl_layout(
+        npes=4, experts_per_rank=96, mt_cap=6240, workers=512, compact=True
+    )
+    base = lay["gate_r"] + (512 - 32) * p.GATE_STRIDE
+    counters = np.zeros(lay["words"], dtype=np.int32)
+
+    def atomic(addr, delta):
+        words = addr // 4
+        assert np.all(words > lay["gate_r"] + 128 * p.GATE_STRIDE)
+        assert np.all(words < lay["seg_cnt"])
+        old = counters[words].copy()
+        counters[words] += delta
+        return old
+
+    monkeypatch.setattr(p.comm_ops, "atomic_add_agent", atomic)
+    ids = lanes(np.arange(32))
+    total = np.zeros(32, dtype=np.int64)
+    for wave in range(16):
+        # Even a stripe with every GEMM2 item of the widest admitted
+        # instance fits. Empty CTAs still count toward the last arrival.
+        units = lanes(np.where((ids == 7) & (wave == 0), 6240 * 20 + 1, 0))
+        total += units
+        emitted = p._close_stripe(0, base, ids + wave * 32, units)
+        assert np.all(emitted == (total if wave == 15 else 0))
+
+
 @pytest.mark.parametrize("fusion", [True, False])
 def test_precompile_plan_over_cutoff_and_short_csv_interval(monkeypatch, fusion):
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
@@ -1333,13 +1807,16 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     assert seen == {(m, 73, bits) for m in (32, 64) for bits in (0, 8)}
 
 
-def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
+@pytest.mark.parametrize("placed", [(0, 1), (1, 2), (1, 4, "grouped")])
+def test_s1f_preload_uses_live_policy_without_launching(monkeypatch, placed):
+    import inspect
     from types import SimpleNamespace as NS
 
     import flydsl.expr as fx
 
+    from aiter.ops.flydsl import mega_iod_locality as iod_locality
     from aiter.ops.flydsl.kernels import tensor_shim as ts
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl, s1f_stage1
 
     cfg = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 8, 7168, 6, 4096, 48)
     dispatch = NS(
@@ -1354,12 +1831,16 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     fusion.launch_keys = {(64, 2, 0, 0), (128, 4, 1, 0)}
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: fx.Stream(0))
     monkeypatch.setattr(fusion, "_variant", lambda n: (4, 8 if n == 3502 else 2))
-    monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: 0)
     monkeypatch.setattr(s1f_ctl, "gemm1_requant_disabled", lambda: False)
+    # The IOD-placed W1 a run launches on: AITER_MOE_LOC's layout, or the
+    # grouped one of moe_shuffle_weight_scale.
+    grouped = placed[-1] == "grouped"
+    monkeypatch.setattr(iod_locality, "mode", lambda: int(placed == (1, 2)))
+    monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: placed[1] if grouped else 0)
     handles = {}
 
     def launcher(**kw):
-        assert kw["iod_loc"] == 0
+        assert kw["placed"] == placed
         key = (kw["tile_m"], fusion._variant(kw["tokens"])[1])
         return handles.setdefault(key, NS())
 
@@ -1375,9 +1856,126 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     fusion.preload()
     fusion.preload()
     assert len(built) == 4 and not ran and not fusion.precompiled
+    # What preload passes is what the launcher takes.
+    source = inspect.getsource(s1f_stage1.make_s1f_stage1)
+    params = source.split("    def launch(\n")[1].split("\n    ):")[0]
+    assert {len(args) for args in built} == {len(params.splitlines())}
     assert set(handles) == {(64, 2), (64, 8), (128, 2), (128, 8)}
     fusion._run(handles[64, 2], built[0])
     assert len(ran) == 1
+
+
+def _s1f_queues(monkeypatch, tile_m, tokens, placed, inter=2304):
+    """(xcc_queues, loc_queues, loc_static) the launcher builds stage 1 with."""
+    from types import SimpleNamespace as NS
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_stage1
+
+    seen = {}
+    monkeypatch.setattr(s1f_stage1, "make_s1f_stage1", lambda **kw: seen.update(kw))
+    monkeypatch.setattr(s1f_ctl, "_s1f_warps", lambda *args: (1, 4))
+    monkeypatch.setattr(s1f_ctl, "_s1f_gemm_opts", lambda *args: {})
+    config = NS(
+        rank=0,
+        world_size=4,
+        experts_per_rank=96,
+        topk=6,
+        hidden_dim=5120,
+        dispatch_token_nbytes=2560,
+        dispatch_scale_nbytes=160,
+        max_tokens_per_rank=8192,
+        geometry=NS(inter_dim=inter),
+    )
+    fusion = s1f_ctl._Stage1Fusion(
+        NS(
+            config=config,
+            compact=NS(wire_row=2816, cap=65536, max_routes=49152),
+            res=NS(arena=NS(offset=lambda name: 0)),
+        )
+    )
+    fusion.cu = 256
+    monkeypatch.setattr(fusion, "_variant", lambda n: (128, 8))
+    fusion._launcher(
+        tile_m=tile_m,
+        tokens=tokens,
+        group_m=8,
+        stage1_act=1,
+        quant_wmma_rep=1,
+        tdm_b_th=0,
+        placed=placed,
+    )
+    assert (seen["b_placed"], seen["loc_group"]) == placed[:2]
+    assert seen["grouped_layout"] == (placed[-1] == "grouped")
+    return seen["xcc_queues"], seen["loc_queues"], seen["loc_static"]
+
+
+_GROUPED = (1, 4, "grouped")
+
+
+def test_s1f_queue_policy(monkeypatch):
+    """The GEMM1 queues each step gets: domain queues for the grouped placed
+    W1 only, walked with a fixed stride on the small steps."""
+    for name in ("XCC_QUEUE", "LOC_QUEUE", "LOC_STATIC"):
+        monkeypatch.delenv(f"AITER_MEGA_S1F_{name}", raising=False)
+    for tile_m, tokens, want in (
+        (32, 192, (0, 1, 1)),
+        (96, 768, (0, 1, 1)),
+        (128, 1024, (0, 1, 1)),
+        (128, 1025, (0, 1, 0)),
+        (256, 512, (0, 1, 0)),
+        (64, 1536, (1, 1, 0)),
+    ):
+        assert _s1f_queues(monkeypatch, tile_m, tokens, _GROUPED) == want
+        # Unplaced, and the megakernels' layout: the global order.
+        assert _s1f_queues(monkeypatch, tile_m, tokens, (0, 1)) == (0, 0, 0)
+        assert _s1f_queues(monkeypatch, tile_m, tokens, (1, 2)) == (0, 0, 0)
+    # An odd n-tile count cannot be halved between the domains.
+    assert _s1f_queues(monkeypatch, 32, 192, _GROUPED, inter=2176) == (0, 0, 0)
+
+
+def test_s1f_queue_overrides(monkeypatch):
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_STATIC", "0")
+    assert _s1f_queues(monkeypatch, 128, 192, _GROUPED) == (0, 1, 0)
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_QUEUE", "0")
+    assert _s1f_queues(monkeypatch, 128, 192, _GROUPED) == (0, 0, 0)
+    monkeypatch.setenv("AITER_MEGA_S1F_XCC_QUEUE", "1")
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_QUEUE", "auto")
+    assert _s1f_queues(monkeypatch, 128, 192, _GROUPED) == (1, 1, 0)
+    assert _s1f_queues(monkeypatch, 128, 192, (0, 1)) == (1, 0, 0)
+    monkeypatch.setenv("AITER_MEGA_S1F_XCC_QUEUE", "2")
+    with pytest.raises(ValueError, match="AITER_MEGA_S1F_XCC_QUEUE"):
+        _s1f_queues(monkeypatch, 128, 192, (0, 1))
+
+
+@pytest.mark.parametrize("post_norm", [False, True])
+def test_combine_preload_builds_the_reducers_finish_launches(monkeypatch, post_norm):
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels import rmsnorm_gfx1250
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import combine_fused
+
+    wires = ("bf16",) if post_norm else ("bf16", "fp8")
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", wires, 4, 7168, 8, 4096, 8)
+    combine = combine_fused._FusedScatterCombine(config)
+    combine._post_norm = post_norm
+    combine._reduces, combine._sync = {}, "sync"
+    combine.res = types.SimpleNamespace(arena=types.SimpleNamespace(handle=73))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: fx.Stream(0))
+    monkeypatch.setattr(rmsnorm_gfx1250, "preload_rmsnorm_gfx1250", lambda h: None)
+    ran = []
+    monkeypatch.setattr(combine_fused, "_run_compiled", lambda *a: ran.append(a))
+    combine._preload()
+    bits = (0,) if post_norm else (0, 8)
+    assert set(combine._reduces) == {
+        (b, n, post_norm, 1.0) for b in bits for n in (0, 1)
+    }
+    assert [a[0] for a in ran] == ["sync", *combine._reduces.values()]
+    if not post_norm:
+        scaled = combine._reduce(0, 1, routed_scale=2.0)
+        assert scaled is not combine._reduce(0, 1)
+        assert scaled is combine._reduce(0, 1, routed_scale=2.0)
+    with pytest.raises(ValueError, match="routed_scale"):
+        combine._reduce(0 if post_norm else 8, 0, post_norm=post_norm, routed_scale=2.0)
 
 
 def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
@@ -1398,7 +1996,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
 
     def compile_only(launch, *args):
         builds.append(launch.loc)
-        assert args[6].dtype == (torch.int32 if launch.loc else torch.uint8)
+        assert len(args) == 26  # includes six shared expert pointers
         return lambda *live: launches.append((launch.loc, live[17]))
 
     monkeypatch.setattr(ts, "_compile_only", compile_only)
@@ -1417,12 +2015,14 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
         fusion.launch_keys = {(64, 1, 0, 0), (96, 1, 1, 1)}
         handles = {}
 
-        def launcher(*, tile_m, iod_loc, **kw):
+        def launcher(*, tile_m, placed, **kw):
+            iod_loc = placed[1] if placed[0] else 0
             return handles.setdefault((tile_m, iod_loc), NS(loc=iod_loc))
 
         monkeypatch.setattr(fusion, "_launcher", launcher)
         monkeypatch.setattr(fusion, "_variant_tokens", lambda: [8])
         monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
+        monkeypatch.setattr(s1f_ctl, "_s1f_expected_placement", lambda cfg: (0, 1))
         for layout in (first, second):
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
             fusion.step = {

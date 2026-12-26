@@ -21,6 +21,7 @@ Covered, on the fp4 and fp8 dispatch wires (a4w4 and a8w4) plus a bf16 wire:
   * the deprecated keyword constructor builds what from_recipe builds, and
     required_vmm_bytes covers exactly what the arena allocates;
   * a caller's a1_scale on a quantizing dispatch wire is refused;
+  * one megakernel can alternate FP8 shared and routed-only launches;
   * on the compact dispatch, m_tile() is the tile the step actually used.
 """
 
@@ -32,6 +33,7 @@ import socket
 import sys
 import traceback
 import warnings
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -256,9 +258,9 @@ class _Ctx:
         kw.update(overrides)
         return MegaMoEGfx1250(**kw)
 
-    def layer(self, mega, combine_wire=None, **step):
+    def routed(self, mega, combine_wire=None, **step):
         w1, w2, w1s, w2s = self.weights[QUANT_KEY[mega.recipe.dispatch_wire]]
-        y = mega(
+        return mega(
             self.B._rmsnorm(self.x),
             self.wts,
             self.ids,
@@ -269,7 +271,9 @@ class _Ctx:
             combine_wire=combine_wire,
             **step,
         )
-        return self.x + y
+
+    def layer(self, mega, combine_wire=None, **step):
+        return self.x + self.routed(mega, combine_wire, **step)
 
 
 def _check_pairings(ctx):
@@ -301,6 +305,88 @@ def _check_pairings(ctx):
             torch.cuda.synchronize()
             check(torch.equal(captured, out), "graph replay != eager")
             check.settle()
+            del graph
+        finally:
+            torch.cuda.synchronize()
+            ctx.comm.barrier()
+            mega.close()
+            ctx.comm.barrier()
+
+
+def _check_mixed_shared(ctx):
+    """A routed-only step must reset the shared heads for the next parity."""
+    from aiter.ops.flydsl.shared_expert import SharedExperts
+
+    def zeros(*shape):
+        return torch.zeros(shape, device=ctx.device, dtype=torch.uint8).view(
+            torch.float8_e4m3fn
+        )
+
+    def scales(*shape):
+        return torch.full(shape, 127, device=ctx.device, dtype=torch.uint8)
+
+    # Zero weights are invariant under shuffling. Every shared tile must
+    # overwrite the poisoned output, and adding it must not change the result.
+    se = SharedExperts(
+        zeros(TOKENS, HIDDEN),
+        scales(TOKENS, HIDDEN // 32),
+        zeros(1, 2 * INTER, HIDDEN),
+        scales(1, 2 * INTER // 32, HIDDEN // 32),
+        zeros(1, HIDDEN, INTER),
+        scales(1, HIDDEN // 32, INTER // 32),
+    )
+    check = _Checks("mixed FP8 shared")
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1"):
+        mega = ctx.build(dispatch="compact")
+        try:
+            weights = ctx.weights[QUANT_KEY["fp4"]]
+            for shared in (se, None):
+                mega.warmup_compact_plan(weights=weights, shared_experts=shared)
+            mega.warmup_compact_plan(weights=weights, shared_add=True)
+            mk = mega._ep.megakernel_for(None)
+            check(mk is not None and mk.serves_shared(se, TOKENS), "staged fallback")
+            check.settle()
+            for _ in range(2):
+                se.output.fill_(float("nan"))
+                first = ctx.layer(mega, shared_experts=se)
+                plain = ctx.layer(mega)
+                se.output.fill_(float("nan"))
+                again = ctx.layer(mega, shared_experts=se)
+                torch.cuda.synchronize()
+                check(torch.equal(first, plain), "shared changed the routed result")
+                check(
+                    torch.equal(again, plain), "shared parity reuse changed the result"
+                )
+                check(not se.output.count_nonzero().item(), "shared work was skipped")
+                check.settle()
+
+            # ATOM records the side stream's event inside the graph. Poison
+            # the shared rows between replays and vary their contents: both
+            # replays must see this step's result, added after BF16 rounding.
+            routed = ctx.routed(mega).clone()
+            shared = torch.empty_like(routed)
+            src = torch.randn_like(shared)
+            side = torch.cuda.Stream()
+            ready = torch.cuda.Event()
+
+            def step():
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    shared.copy_(src)
+                    ready.record()
+                return ctx.routed(mega, shared_add=shared, shared_ready=ready)
+
+            check(torch.equal(step(), routed + src), "external add != BF16 reference")
+            check.settle()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = step()
+            for _ in range(2):
+                src.neg_()
+                shared.fill_(float("nan"))
+                graph.replay()
+                check(torch.equal(captured, routed + src), "stale shared output")
+                check.settle()
             del graph
         finally:
             torch.cuda.synchronize()
@@ -582,6 +668,7 @@ def _check_vmm_bound(ctx):
 
 CHECKS = (
     _check_pairings,
+    _check_mixed_shared,
     _check_rejected_before_alloc,
     _check_unwind,
     _check_zero_copy,

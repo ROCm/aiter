@@ -400,6 +400,10 @@ AOT_CACHES = {
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
             "iod_locality.py",
+            "shared_expert.py",
+            "kernels/shared_expert_gfx1250.py",
+            "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/gfx1250_cluster.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
             "kernels/iod/device.py",

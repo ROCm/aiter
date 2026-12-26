@@ -202,7 +202,14 @@ def flydsl_grouped_gemm_a8w4_masked(
         launch_gemm_a8w4_tdm,
         launch_gemm_a8w4_tdm_ep,
     )
+    from .mega_iod_locality import placed_tile
 
+    if placed_tile(w) is not None:
+        raise ValueError(
+            "MoE weights placed by moe_shuffle_weight_iod are readable only by "
+            "the MegaMoE megakernels and the S1F stage-1 GEMM, not by the "
+            "standalone grouped GEMM"
+        )
     if stream is None:
         stream = current_stream_arg()
     if isinstance(stream, torch.cuda.Stream):
@@ -255,6 +262,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     from .iod_locality import mode as iod_mode
 
     loc_phase, b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
+    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
     iod_loc = 0
     if loc_phase is not None and schedule_fits(tile_n, cluster_n, loc_group):
         iod_loc = iod_mode()
@@ -264,6 +272,12 @@ def flydsl_grouped_gemm_a8w4_masked(
         # M-cluster barrier its peers wait in; cluster_m only buys B multicast.
         cluster_m = 1
     persistent_workers = resolve_persistent_workers(stage, persistent_workers)
+    if shared is not None:
+        # The FP8 down tasks are appended to the routed grid. Keep the
+        # placed weight reader but use the non-persistent grid for both.
+        iod_loc = persistent_workers = 0
+        persistent_contiguous_chunks = reuse_resident_b = 0
+        defer_output_store_wait = 0
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
     defer_output_store_wait = int(defer_output_store_wait)
@@ -420,6 +434,15 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
+    # GEMM2 knows its routed LDS budget only while building the kernel.
+    shared_spec = (
+        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
+        if shared is not None
+        else ()
+    )
+    shared_args = tuple(
+        ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
+    )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
         ptr_arg(out, out_dtype),
@@ -447,6 +470,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,
+        shared_spec,
+        *shared_args,
+        fx.Int32(shared.x.shape[0] if shared is not None else 0),
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -456,6 +482,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             layout_spec,
             loc_group,
             moe_spec,
+            shared_spec,
         ),
     )
     return out

@@ -43,20 +43,8 @@ _TDM_MAX_PAD_INTERVAL_BYTES = 1024
 _NULL_SCALE_PTR = flyc.from_c_void_p(fx.Uint8, 0)
 
 
-@flyc.jit
-def launch_gemm_a8w8(
-    arg_c: fx.Pointer,
-    arg_a: fx.Pointer,
-    arg_b: fx.Pointer,
-    arg_scale_a: fx.Pointer,
-    arg_scale_b: fx.Pointer,
-    i32_m: fx.Int32,
-    stream: fx.Stream,
-    N: fx.Int32,
-    K: fx.Int32,
-    stride_ascale_k: fx.Int32,
-    i32_lda: fx.Int32,
-    i32_ldc: fx.Int32,
+def build_gemm_a8w8_task(
+    *,
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
     tile_k: Constexpr[int],
@@ -71,28 +59,46 @@ def launch_gemm_a8w8(
     split_k: Constexpr[int] = 1,
     batched: Constexpr[bool] = False,
     preload_ks: Constexpr[int] = 0,
-    batch: fx.Int32 = 1,
     a_preshuffle: Constexpr[bool] = False,
     a_scale_preshuffled: Constexpr[bool] = False,
     b_scale_32x32: Constexpr[bool] = False,
     k_tail: Constexpr[bool] = False,
-    arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
+    inline_task=False,
+    lds_base=None,
+    gate_up: Constexpr[bool] = False,
+    swiglu_limit: Constexpr[float] = 0.0,
+    swiglu_oai: Constexpr[bool] = False,
+    c_cache_modifier: Constexpr[int] = 0,
 ):
-    # fuse_quant_out: the output is group-32 MXFP8-quantized in the epilogue
-    # instead of written as bf16, from the accumulators rounded to bf16 when
-    # wmma_n_rep is even, else from the bf16 C tile staged in LDS. arg_c carries the e4m3 [M,B,N]
-    # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
-    # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
-    # quantize_fp8 after this GEMM is removed. Batched mxfp8_32 only.
-    if fuse_quant_out and not (
-        is_mxscale and block_size == 32 and batched and split_k == 1
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250] fuse_quant_out needs batched mxfp8_32, split_k==1"
-        )
+    """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
+
+    With ``inline_task``, the caller supplies M/N tile indices and the
+    batch/split-K index, and may lend its LDS arena through ``lds_base[0]``.
+    All workgroup threads must call the task. It retires output stores and
+    ends in a workgroup barrier before the caller can reuse that arena.
+
+    ``c_cache_modifier``: the output (and fused e8m0) stores' cache policy, so
+    a task inlined in a persistent kernel can hand its tile to CTAs on other
+    XCCs (e.g. SCOPE_DEV) without a kernel boundary.
+
+    Returns (task, block_threads, kernel_name, layout), where layout contains
+    the required LDS ``arena`` size. Arithmetic and tensor layouts are shared
+    with the standalone launcher, including the split-K partial outputs.
+    """
+    if lds_base is not None and not inline_task:
+        raise ValueError("An external LDS arena requires inline_task=True")
+    # Group-32 MXFP8 output: arg_c holds e4m3 values and arg_scale_out
+    # holds one row-major e8m0 scale per 32 output columns. Gate/up pairs
+    # produce a single activated value, halving both output widths.
+    if fuse_quant_out and not (is_mxscale and block_size == 32 and split_k == 1):
+        raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
+    if gate_up and (not fuse_quant_out or batched or tile_n % 64):
+        raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
+    if swiglu_oai and not (gate_up and swiglu_limit > 0):
+        raise ValueError("swiglu_oai needs gate_up and a positive swiglu_limit")
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     if a_scale_preshuffled and not mx32:
@@ -226,11 +232,12 @@ def launch_gemm_a8w8(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
-    # The fused quant quantizes from the accumulators when the warp tile holds
-    # an even number of 16-column WMMA tiles; an odd count keeps the LDS-staged
-    # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
-    # both test it.
-    acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
+    # The batched fast path pairs 16-column WMMA tiles. Gate/up needs
+    # activation before quantization, and only the LDS path honors a custom
+    # cache policy for both the values and their scales.
+    acc_quant = (
+        fuse_quant_out and batched and not c_cache_modifier and wmma_n_rep % 2 == 0
+    )
     # After the input fence, stage C at the tail and reuse the head for flush.
     # The fused quant from the accumulators also hands its staged e4m3 and
     # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
@@ -278,9 +285,18 @@ def launch_gemm_a8w8(
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
         + ("_ipf" if use_ipf else "")
+        + (("_gateup_oai" if swiglu_oai else "_gateup") if gate_up else "")
+        + (f"_cp{c_cache_modifier}" if c_cache_modifier else "")
     )
 
-    @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
+    task_decorator = (
+        flyc.jit
+        if inline_task
+        else flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
+    )
+    tile_index_type = fx.Int32 if inline_task else Constexpr[int]
+
+    @task_decorator
     def kernel_gemm_a8w8(
         arg_c: fx.Pointer,
         arg_a: fx.Pointer,
@@ -294,6 +310,9 @@ def launch_gemm_a8w8(
         i32_lda: fx.Int32,
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
+        tile_id_m: tile_index_type,
+        tile_id_n: tile_index_type,
+        tile_id_z: tile_index_type,
     ):
         if const_expr(use_ipf):
             prefetch_kernel_code(num_waves)
@@ -308,7 +327,10 @@ def launch_gemm_a8w8(
         ldc64 = fx.Int64(i32_ldc)
 
         tid = fx.Int32(fx.thread_idx.x)
-        bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(inline_task):
+            bid_x, bid_y, bid_z = tile_id_m, tile_id_n, tile_id_z
+        else:
+            bid_x, bid_y, bid_z = fx.block_idx
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
         bz64 = fx.Int64(bid_z) if const_expr(batched) else None
@@ -344,9 +366,12 @@ def launch_gemm_a8w8(
             nb_oob = (i32_n // 128 - blk_n // 128) if not ALIGNED_N else None
             stride_ask64 = fx.Int64(i32_stride_ascale_k)
 
-        arena = fx.SharedAllocator(static=False)
-        arena.allocate(ARENA_B)
-        base_ptr = arena.base_ptr
+        if const_expr(lds_base is not None):
+            base_ptr = lds_base[0]
+        else:
+            arena = fx.SharedAllocator(static=False)
+            arena.allocate(ARENA_B)
+            base_ptr = arena.base_ptr
 
         def _bidx(p):
             return fx.Int64(fx.ptrtoint(p))
@@ -1167,13 +1192,13 @@ def launch_gemm_a8w8(
             )
 
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
-            v2i32_ty = T.vec(2, T.i32)
-            GN = tile_n // 32  # quant groups per row (constexpr)
+            width_divisor = 2 if gate_up else 1
+            GN = tile_n // (32 * width_divisor)
             n32_64 = fx.Int64(i32_n) // 32
-            srow = ldc64 // 32  # scale row stride = (B*N)//32
+            srow = ldc64 // 32  # ldc already accounts for the gate/up contraction
             sbase_blk = (
                 bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // 32
+            ) + blk_n64 // (32 * width_divisor)
 
         if const_expr(not fuse_quant_out):
             _stage_c_tile()
@@ -1185,7 +1210,7 @@ def launch_gemm_a8w8(
             C_TILE = (tile_m, C_LDS_ROW)
             gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
             atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(),
+                fx.rocdl.TensorStore(cache_modifier=c_cache_modifier),
                 gtC,
                 fx.make_layout(C_TILE, (C_LDS_ROW, 1)),
                 C_TILE,
@@ -1274,27 +1299,66 @@ def launch_gemm_a8w8(
         else:
             _stage_c_tile()
             # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
-            # is already staged in LDS as bf16 (out_cls); re-read 32 contiguous
-            # columns per group in one thread -- no cross-lane reduction, since
-            # tile_n % 32 == 0 keeps each group inside this tile.
+            # is already staged in LDS as bf16 (out_cls). One thread reads
+            # 32 values or 32 interleaved gate/up pairs per output group.
             lds_bf = fx.recast_iter(out_cls, c_base_ptr)
             c8 = fx.recast_iter(fx.Int8, arg_c)
+            if const_expr(c_cache_modifier):
+                from aiter.ops.flydsl.kernels.buffer_ops import (
+                    buffer_store,
+                    create_buffer_resource_from_addr,
+                )
+
+                rsrc_c8 = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(c8)))
+                rsrc_s8 = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(s8)))
+            v2i32_ty = T.vec(2, T.i32)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
             cbase_blk = (
                 bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64
+            ) + blk_n64 // width_divisor
             for gi in range_constexpr(GPT):
                 gidx = fx.Int32(tid) + gi * block
                 r = gidx // GN
                 j = gidx % GN
                 in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
                 if (r < mn_oob) and in_tile:
-                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
-                    vals = [
-                        fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
-                        for e in range_constexpr(32)
-                    ]
+                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32 * width_divisor
+                    if const_expr(gate_up):
+                        from aiter.ops.flydsl.kernels.act import (
+                            silu_clamped_mul_batch,
+                            silu_mul_batch,
+                            swiglu_mul_batch,
+                        )
+
+                        gates = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
+                            for e in range_constexpr(32)
+                        ]
+                        ups = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
+                            for e in range_constexpr(32)
+                        ]
+                        if const_expr(swiglu_oai):
+                            # SwiGLU-OAI (MiniMax-M3.1, gpt-oss): gate upper-
+                            # clamped, up clamped to +-limit, then
+                            # gate * sigmoid(1.702 * gate) * (up + 1).
+                            activated = swiglu_mul_batch(
+                                gates, ups, fx.Float32(-swiglu_limit)
+                            )
+                        elif const_expr(swiglu_limit > 0):
+                            activated = silu_clamped_mul_batch(
+                                gates, ups, fx.Float32(-swiglu_limit)
+                            )
+                        else:
+                            activated = silu_mul_batch(gates, ups)
+                        # Match separate BF16 gate/up, SiLU, then MXFP8 quant.
+                        vals = [v.to(fx.BFloat16).to(fx.Float32) for v in activated]
+                    else:
+                        vals = [
+                            fx.Float32(fx.ptr_load(lds_bf + lrow + e))
+                            for e in range_constexpr(32)
+                        ]
                     amax = abs(vals[0])
                     for e in range_constexpr(1, 32):
                         amax = fx.maxnumf(amax, abs(vals[e]))
@@ -1312,16 +1376,108 @@ def launch_gemm_a8w8(
                             v2i32_ty=v2i32_ty,
                             rocdl=rocdl,
                         )
-                        fx.ptr_store(
-                            fx.Vector(packed).bitcast(fx.Int8),
-                            fx.add_offset(c8, c_off + q * 8),
-                        )
+                        if const_expr(c_cache_modifier):
+                            buffer_store(
+                                packed,
+                                rsrc_c8,
+                                fx.Int32(c_off + q * 8),
+                                cache_modifier=c_cache_modifier,
+                                offset_is_bytes=True,
+                            )
+                        else:
+                            fx.ptr_store(
+                                fx.Vector(packed).bitcast(fx.Int8),
+                                fx.add_offset(c8, c_off + q * 8),
+                            )
                     s_off = row64 * srow + sbase_blk + fx.Int64(j)
-                    fx.ptr_store(
-                        Vec.from_elements([fx.Uint8(e8)], fx.Int8),
-                        fx.add_offset(s8, s_off),
-                    )
+                    if const_expr(c_cache_modifier):
+                        buffer_store(
+                            fx.Int8(fx.Int32(e8)),
+                            rsrc_s8,
+                            fx.Int32(s_off),
+                            cache_modifier=c_cache_modifier,
+                            offset_is_bytes=True,
+                        )
+                    else:
+                        fx.ptr_store(
+                            Vec.from_elements([fx.Uint8(e8)], fx.Int8),
+                            fx.add_offset(s8, s_off),
+                        )
 
+        if const_expr(inline_task):
+            workgroup_barrier(use_cluster=False)
+
+    return kernel_gemm_a8w8, block, kernel_name, {"arena": ARENA_B}
+
+
+@flyc.jit
+def launch_gemm_a8w8(
+    arg_c: fx.Pointer,
+    arg_a: fx.Pointer,
+    arg_b: fx.Pointer,
+    arg_scale_a: fx.Pointer,
+    arg_scale_b: fx.Pointer,
+    i32_m: fx.Int32,
+    stream: fx.Stream,
+    N: fx.Int32,
+    K: fx.Int32,
+    stride_ascale_k: fx.Int32,
+    i32_lda: fx.Int32,
+    i32_ldc: fx.Int32,
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
+    tile_k: Constexpr[int],
+    m_warp: Constexpr[int],
+    n_warp: Constexpr[int],
+    out_is_f16: Constexpr[int],
+    num_buffers: Constexpr[int],
+    cluster_m: Constexpr[int],
+    cluster_n: Constexpr[int],
+    is_mxscale: Constexpr[bool],
+    block_size: Constexpr[int],
+    split_k: Constexpr[int] = 1,
+    batched: Constexpr[bool] = False,
+    preload_ks: Constexpr[int] = 0,
+    batch: fx.Int32 = 1,
+    a_preshuffle: Constexpr[bool] = False,
+    a_scale_preshuffled: Constexpr[bool] = False,
+    b_scale_32x32: Constexpr[bool] = False,
+    k_tail: Constexpr[bool] = False,
+    arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
+    fuse_quant_out: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
+    gate_up: Constexpr[bool] = False,
+    swiglu_limit: Constexpr[float] = 0.0,
+    swiglu_oai: Constexpr[bool] = False,
+):
+    kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        out_is_f16=out_is_f16,
+        num_buffers=num_buffers,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        is_mxscale=is_mxscale,
+        block_size=block_size,
+        split_k=split_k,
+        batched=batched,
+        preload_ks=preload_ks,
+        a_preshuffle=a_preshuffle,
+        a_scale_preshuffled=a_scale_preshuffled,
+        b_scale_32x32=b_scale_32x32,
+        k_tail=k_tail,
+        fuse_quant_out=fuse_quant_out,
+        k_pipe=k_pipe,
+        b_nt=b_nt,
+        gate_up=gate_up,
+        swiglu_limit=swiglu_limit,
+        swiglu_oai=swiglu_oai,
+    )
+    use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
     gy = (N + (tile_n - 1)) // tile_n
     if use_cluster:
@@ -1340,6 +1496,9 @@ def launch_gemm_a8w8(
         i32_lda,
         i32_ldc,
         arg_scale_out if fuse_quant_out else arg_c,
+        0,
+        0,
+        0,
         value_attrs={
             "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if use_cluster else None
         },

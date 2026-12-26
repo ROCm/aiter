@@ -452,7 +452,13 @@ def emit_cvt_scalef32_pk8_fp4_f32(src_v8f32, scale_f32, *, i32_ty, rocdl):
 
 
 def emit_cvt_scalef32_pk8_fp4_bf16(src_v8bf16, scale_f32, *, i32_ty):
-    """Native gfx1250 scaled conversion of eight bf16 values to packed FP4."""
+    """Native gfx1250 scaled conversion of eight bf16 values to packed FP4.
+
+    An intrinsic, not inline asm: under ``amdgpu-expert-scheduling-mode`` the
+    hardware does not interlock VGPRs and the compiler does not track the ones
+    inline asm touches. An LDS or VMEM load reusing ``src_v8bf16``'s registers
+    could then land before the convert has read them.
+    """
     return rocdl.cvt_scalef32_pk8_fp4_bf16(
         i32_ty,
         _raw(src_v8bf16),

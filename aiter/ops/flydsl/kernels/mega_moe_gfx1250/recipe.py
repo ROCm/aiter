@@ -138,6 +138,17 @@ class ExpertComputeConfig:
                 f"activation={self.activation}"
             )
 
+    def shared_gate_up(self) -> tuple:
+        """(swiglu_limit, swiglu_oai) the fused FP8 shared gate/up epilogue
+        takes: it follows the routed activation. Swiglu is SwiGLU-OAI
+        (``gate * sigmoid(1.702 * gate) * (up + 1)``, MiniMax-M3.1's) clamped
+        at the recipe's limit, 7.0 if it names none, as the routed stage 1
+        does. Every other activation keeps the SiLU, clamped only when the
+        recipe's limit is positive."""
+        if self.activation == ActivationType.Swiglu:
+            return float(self.swiglu_limit or 7.0), True
+        return float(self.swiglu_limit), False
+
 
 @dataclass(frozen=True)
 class MegaMoERecipe:
@@ -325,7 +336,13 @@ def _stage_classes(recipe: MegaMoERecipe) -> tuple:
 
 @dataclass(frozen=True)
 class MegaMoEGeometry:
-    """The model and EP shape one MegaMoE serves; one per EP rank."""
+    """The model and EP shape one MegaMoE serves; one per EP rank.
+
+    Every field except ``rank`` must agree across the EP group.
+    ``max_tokens_per_rank`` is a common capacity covering every rank's local
+    token count, not the current rank's actual count. It sizes symmetric regions
+    and fixes their peer-visible offsets.
+    """
 
     rank: int
     world_size: int

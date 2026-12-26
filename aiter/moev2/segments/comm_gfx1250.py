@@ -397,8 +397,15 @@ class CommCombineGfx1250(Segment):
             target.scatter = hooked
         return target
 
-    def combine(self, routing, bits: int, expert_out, shared_add, post_norm):
+    def combine(
+        self, routing, bits: int, expert_out, shared_add, post_norm, *, routed_scale=1.0
+    ):
         """The combine (collective)."""
         return self.dispatch.mega._ep.combine(
-            routing, bits, expert_out, shared_add=shared_add, post_norm=post_norm
+            routing,
+            bits,
+            expert_out,
+            shared_add=shared_add,
+            post_norm=post_norm,
+            routed_scale=routed_scale,
         )

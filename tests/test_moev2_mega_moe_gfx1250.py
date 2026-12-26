@@ -14,6 +14,7 @@ grouped branch serves. Then the claims, the hook, the template and engines.
 
 import dataclasses
 import inspect
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -139,10 +140,17 @@ class _Stream:
 class _Ep:
     """`_EpDispatcher` as `forward` uses it, recording each call."""
 
+    def megakernel_for(self, recv_token_bound):
+        # Differential tests exercise the staged path on both sides.
+        return None
+
     def __init__(self, config, s1f=False):
         self.config = config
         self.log = []
         recipe = config.recipe
+        self._combine = SimpleNamespace(
+            scales_routed=recipe.combine == mm.CombineKind.FUSED_SCATTER
+        )
         if recipe.dispatch == mm.DispatchKind.COMPACT:
             self._dispatch = _Compact(config, self.log, s1f)
         else:
@@ -661,6 +669,36 @@ def test_forward_matches_legacy(h, monkeypatch, name):
     assert v2[4] == int(legacy_served == [True])
 
 
+@pytest.mark.parametrize(
+    "name,reduce_scale",
+    [
+        ("shared_add, shared_ready", 2.0),
+        ("compact fp4", 2.0),
+        ("combine_wire fp8", 1.0),
+        ("mori combine", 1.0),
+        ("post norm", 1.0),
+    ],
+)
+def test_routed_scale_applied_once(h, name, reduce_scale):
+    mega, args, _, _ = _case(name)
+    args["routed_scale"] = 2.0
+    original = args["topk_weights"].clone()
+    with simulated_arch("gfx1250"):
+        for mode in ("off", path.NAME):
+            with moev2_mode(mode):
+                result, log, _, _, launches, _ = _outcome(h, mega, args)
+            assert result[0] == "out", result
+            assert launches == int(mode == path.NAME)
+            weights = next(e[2] for e in log if e[0] == "dispatch")
+            kw = next(e[-1] for e in log if e[0] == "combine")
+            assert kw["routed_scale"] == reduce_scale
+            assert torch.equal(weights * reduce_scale, original * 2)
+            assert torch.equal(args["topk_weights"], original)
+            assert kw["shared_add"] is args.get("shared_add")
+            if kw["post_norm"] is not None:
+                assert kw["post_norm"][2] is weights
+
+
 def test_forward_consumes_a_registered_presort_as_legacy(h):
     """Legacy's nested fused_moe pops a registered presort (unread): v2 does too."""
     mega, args, _, _ = _case("mori fp8")
@@ -699,6 +737,10 @@ def _claims(name):
 def test_claims(h, monkeypatch):
     with simulated_arch("gfx1250"):
         assert _claims("mori fp8") and _claims("compact fp4")
+        mega, args, _, _ = _case("compact fp4")
+        assert not path.claims(
+            {"mega": mega, **_hook_call(args), "shared_experts": object()}
+        )
         assert _claims("situv2") and _claims("silu ignores the betas")
         assert _claims("situv2, tensor betas")
         assert not _claims("situv2, vector betas") and not _claims("eps vector")
@@ -849,8 +891,8 @@ def test_engine_matches_legacy(h, monkeypatch, name):
         legacy_args = {
             **args,
             **side,
-            "recv_token_bound": template.recv_token_bound.get(bucket),
-            "next_recv_token_bound": template.recv_token_bound.get(bucket),
+            "recv_token_bound": template._recv_bound(bucket),
+            "next_recv_token_bound": template._recv_bound(bucket),
             "combine_wire": template._combine_wire(bucket),
             "post_gemm2_rms_eps": template.post_gemm2_rms_eps,
             **hint_values,
@@ -903,20 +945,28 @@ def test_engine_refuses_counts_above_the_pipeline_capacity(h, monkeypatch):
     assert mega._ep.log == []
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("bound", [None, 16])
-def test_engine_capture_warms_the_compact_plans(h, monkeypatch, bound):
+def test_engine_capture_warms_the_compact_plans(h, monkeypatch, bound, enabled):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1" if enabled else "0")
     bounds = {} if bound is None else {b: bound for b in eng.buckets(MAXT)}
     template = _template(_recipe(dispatch="compact"), recv_token_bound=bounds)
     with simulated_arch("gfx1250"):
         engine, mega = _engine(template, monkeypatch, capture=4)
         warmed = []
         monkeypatch.setattr(
-            mega._ep, "warmup", lambda b, t: warmed.append((b, t)), raising=False
+            mega._ep, "warmup", lambda b, t, **kw: warmed.append((b, t)), raising=False
         )
         engine.capture()
     captured = sorted(engine.captured)
-    if bound is None:
+    if bound is None and not enabled:
         assert warmed == [(None, t) for t in range(1, max(captured) + 1)]
+    elif bound is None:
+        # Unbound buckets warm the busiest rank's bound: world x the largest count.
+        assert sorted(warmed) == sorted(
+            (template.world_size * min(eng.bucket_range(b)[1] or MAXT, MAXT), None)
+            for b in captured
+        )
     else:
         assert warmed == [(bound, None)] * len(captured)
 
