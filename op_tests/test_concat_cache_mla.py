@@ -266,7 +266,8 @@ def test_concat_and_cache_mla(
         # )
         checkAllclose(result_temp, expected_temp, atol=0.01, rtol=0.01)
     else:
-        checkAllclose(kv_cache, ref_kv_cache)
+        err = checkAllclose(kv_cache, ref_kv_cache)
+        assert err <= 0.05, f"wrong KV cache for {kv_lora_rank=} {qk_rope_head_dim=}"
     ret["aiter_us"] = avg_us
     ret["torch_us"] = ref_us
     # ret["vllm_us"] = vllm_us
@@ -958,6 +959,12 @@ if "normal" in args.case:
                 kv_cache_dtype,
             )
             df.append(ret)
+    # Fewer vectors in kv_c than in k_pe: all of k_pe must still be copied.
+    for kv_lora_rank, dtype in ((32, torch.bfloat16), (64, torch.float32)):
+        ret = test_concat_and_cache_mla(
+            kv_lora_rank, 64, 4, 1, 4, dtype, args.device, "auto"
+        )
+        df.append(ret)
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
     aiter.logger.info("concat_and_cache_mla summary (markdown):\n%s", df_md)
