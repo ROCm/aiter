@@ -997,6 +997,7 @@ def mxfp4_cta_split(config):
     bits=(4, 4),
     cta_split=mxfp4_cta_split,
     gluon_archs=(
+        "gfx950",
         "gfx1250",
         "gfx1250-strict",
     ),
@@ -1004,7 +1005,6 @@ def mxfp4_cta_split(config):
         "gfx1250",
         "gfx1250-strict",
     ),
-    backend_kwarg=False,
     bounds=(4, 8, 16, 31, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192),
 )
 def gemm_afp4wfp4_preshuffle(shape, backend):
@@ -1013,9 +1013,18 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
     from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
         gemm_afp4wfp4_preshuffle as gemm,
     )
+    from aiter.ops.triton.utils._triton import arch_info
     from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
         generate_gemm_afp4wfp4_inputs,
     )
+
+    arch = arch_info.get_arch()
+    # gfx1250 runs only the gluon kernel (the wrapper asserts).
+    if arch in ("gfx1250", "gfx1250-strict") and backend == "triton":
+        raise SystemExit(
+            f"gemm_afp4wfp4_preshuffle: backend 'triton' is not available on {arch}"
+        )
+    pingpong = backend == "gluon" and arch == "gfx950"
 
     M, N, K = shape["M"], shape["N"], shape["K"]
     x, _, w, _, _, x_scales, w_scales, _, y = generate_gemm_afp4wfp4_inputs(
@@ -1029,7 +1038,16 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
     )
 
     def call(config, x, w, x_scales, w_scales, y):
-        return gemm(x, w, x_scales, w_scales, dtype=torch.bfloat16, y=y, config=config)
+        return gemm(
+            x,
+            w,
+            x_scales,
+            w_scales,
+            dtype=torch.bfloat16,
+            y=y,
+            config=config,
+            backend=backend,
+        )
 
     def should_skip(config):
         block_m, block_n, block_k = (
@@ -1037,6 +1055,14 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             config["BLOCK_SIZE_N"],
             config["BLOCK_SIZE_K"],
         )
+        if pingpong:
+            # gfx950 gluon: only compute_bound with this tile runs the ping-pong kernel. Every
+            # other config runs the triton kernel with the triton config: one candidate is enough.
+            if (block_m, block_n, block_k, config["num_warps"]) != (256, 256, 256, 8):
+                return True
+            if config["kernel_type"] == "bandwidth_bound":
+                return config["GROUP_SIZE_M"] != 1
+            return M < 32  # below M = 32, compute_bound also runs the triton kernel
         ctas_m, ctas_n = mxfp4_cta_split(config)
         cta_m, cta_n = (
             block_m // ctas_m,
