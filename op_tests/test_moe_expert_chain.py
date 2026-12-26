@@ -28,12 +28,19 @@ def test_moe_expert_chain_needs_gfx942_304():
         assert found == ((gfx, cus) == ("gfx942", 304)), (gfx, cus)
 
 
-def _routes(gen, m, E, topk, full):
+KINDS = ("distinct", "holes", "zeros", "same experts")
+
+
+def _routes(gen, m, E, topk, kind):
     ids = torch.rand((m, E), generator=gen, device="cuda").topk(topk, dim=1).indices
     ids = ids.to(dtypes.i32).contiguous()
-    if not full:
+    if kind == "holes":
         ids[0, 0], ids[0, 1] = -1, E + 5
         ids[m - 1, 3] = ids[m - 1, 2]
+    elif kind == "zeros":
+        ids.zero_()
+    elif kind == "same experts":
+        ids[:] = ids[0].clone()
     return ids, torch.rand((m, topk), generator=gen, device="cuda")
 
 
@@ -97,10 +104,10 @@ def test_moe_expert_chain_in_fused_moe():
             mock.patch.object(fm, "get_ksplit", fm.get_ksplit.__wrapped__),
             mock.patch.object(fm, "get_2stage_cfgs", fm.get_2stage_cfgs.__wrapped__),
         ):
-            for m, full in itertools.product(range(1, 10), (True, False)):
-                where = f"M={m}, AITER_KSPLIT={split}, full={full}"
+            for m, kind in itertools.product(range(1, 10), KINDS):
+                where = f"M={m}, AITER_KSPLIT={split}, {kind}"
                 x = randn((m, dim)).to(dtypes.bf16)
-                ids, w = _routes(gen, m, E, topk, full)
+                ids, w = _routes(gen, m, E, topk, kind)
                 out, ran = run(x, ids, w)
                 assert ran == (int(m <= 8),) * 3, (ran, where)
                 if m > 8:
@@ -108,8 +115,9 @@ def test_moe_expert_chain_in_fused_moe():
                 assert split == "0" or splits[-1] == int(split), (splits[-1], where)
                 # reference: the current path, one route at a time, added in slot order
                 once = ids.clone()
-                if not full:
-                    once[m - 1, 3] = -1
+                for slot in range(1, topk):
+                    seen = (ids[:, :slot] == ids[:, slot, None]).any(1)
+                    once[seen, slot] = -1
                 want = torch.zeros((m, dim), device="cuda")
                 for slot in range(topk):
                     one = torch.zeros_like(w)
@@ -120,7 +128,7 @@ def test_moe_expert_chain_in_fused_moe():
                 assert want.any() and torch.equal(out.float(), want), where
 
     m = 2
-    x, (ids, w) = x[:m].contiguous(), _routes(gen, m, E, topk, False)
+    x, (ids, w) = x[:m].contiguous(), _routes(gen, m, E, topk, "holes")
     a1_scale = torch.ones((m, dim // 128), device="cuda")
     a2_scale = torch.ones((m, topk, 1), device="cuda")
     mask = torch.ones(E, dtype=dtypes.i32, device="cuda")
