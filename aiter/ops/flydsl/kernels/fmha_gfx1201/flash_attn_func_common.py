@@ -39,14 +39,17 @@ def mask_scores(
     """Apply causal or real-sequence tail masking to flattened scores."""
     kv_start_i32 = fx.Int32(kv_block_start)
     klane_off_i32 = fx.Int32(klane) * 8
+    if const_expr(not causal):
+        remaining = fx.Int32(seq_len_real) - kv_start_i32 - klane_off_i32
     masked = []
     for acc in range_constexpr(num_s_accs):
         for row in range_constexpr(8):
             idx = acc * 8 + row
             # Each accumulator covers eight columns in a 16-column WMMA half.
-            col_i32 = kv_start_i32 + acc * 16 + row + klane_off_i32
-            pred = (
-                col_i32 > q_row_i32 if const_expr(causal) else col_i32 >= seq_len_real
-            )
+            offset = acc * 16 + row
+            if const_expr(causal):
+                pred = kv_start_i32 + offset + klane_off_i32 > q_row_i32
+            else:
+                pred = remaining <= offset
             masked.append(pred.select(c_neg_inf, scores[idx]))
     return masked
