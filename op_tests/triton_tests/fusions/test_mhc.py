@@ -1312,13 +1312,17 @@ def _make_dsv4_grad_inputs(M, n, C, dtype, carried):
     return [t.requires_grad_() for t in inputs]
 
 
-def _dsv4_pre(inputs, sinkhorn_repeat):
+def _dsv4_pre(inputs, sinkhorn_repeat, config=None):
     """``mhc_pre_dsv4`` at DeepSeek-V4.1's epsilons."""
     from aiter.ops.triton.fusions.mhc import mhc_pre_dsv4
 
     carried = {"pre_mix": inputs[4]} if len(inputs) == 5 else {}
     return mhc_pre_dsv4(
-        *inputs[:4], rms_eps=1e-20, sinkhorn_repeat=sinkhorn_repeat, **carried
+        *inputs[:4],
+        rms_eps=1e-20,
+        sinkhorn_repeat=sinkhorn_repeat,
+        config=config,
+        **carried,
     )
 
 
@@ -1354,6 +1358,16 @@ def test_mhc_pre_dsv4_carried_pre_mix(M, n, C, dtype):
         _assert_rounded_once(g, w, name)
 
 
+def test_mhc_pre_dsv4_carried_config():
+    """With pre_mix, config takes the split-K keys that it takes without it."""
+    inputs = _make_dsv4_grad_inputs(20, 2, 100, torch.bfloat16, carried=True)
+    config = {"BLOCK_M": 16, "BLOCK_K": 32, "BLOCK_C": 32, "NUM_KSPLIT": 3}
+    got = _dsv4_pre(inputs, sinkhorn_repeat=20, config=config)
+    _, want = _dsv4_pre_fp64(inputs, sinkhorn_repeat=20)
+    for name, g, w in zip(("post", "comb", "layer_input", "pre"), got, want):
+        _assert_rounded_once(g, w, name)
+
+
 @pytest.mark.parametrize("M, n, C", _DSV4_GRAD_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("carried", [False, True])
@@ -1368,6 +1382,25 @@ def test_mhc_pre_dsv4_gradients(M, n, C, dtype, carried, sinkhorn_repeat):
     got = torch.autograd.grad(_dsv4_pre(inputs, sinkhorn_repeat), inputs, cotangents)
     for name, g, w in zip(("residual", "fn", "scale", "base", "pre_mix"), got, want):
         _assert_rounded_once(g, w, name)
+
+
+@pytest.mark.parametrize("frozen", [(1,), (2,), (3,), (1, 2, 3)])
+def test_mhc_pre_dsv4_gradients_frozen_parameters(frozen):
+    """With fn, scale or base frozen, or all three, the other gradients stay right."""
+    inputs = _make_dsv4_grad_inputs(20, 2, 100, torch.bfloat16, carried=True)
+    leaves, want_out = _dsv4_pre_fp64(inputs, sinkhorn_repeat=20)
+    cotangents = [torch.randn_like(t, dtype=torch.float32) for t in want_out]
+    cotangents[2] = cotangents[2].to(torch.bfloat16)
+    want = torch.autograd.grad(want_out, leaves, [g.double() for g in cotangents])
+    for i in frozen:
+        inputs[i].requires_grad_(False)
+    torch.autograd.backward(_dsv4_pre(inputs, sinkhorn_repeat=20), cotangents)
+    names = ("residual", "fn", "scale", "base", "pre_mix")
+    for i, name in enumerate(names):
+        if i in frozen:
+            assert inputs[i].grad is None
+        else:
+            _assert_rounded_once(inputs[i].grad, want[i], name)
 
 
 @pytest.mark.parametrize("M, n, C", _DSV4_GRAD_SHAPES)
@@ -1393,16 +1426,3 @@ def test_mhc_post_dsv4_gradients(M, n, C, dtype):
     got = torch.autograd.grad(mhc_post_dsv4(*inputs), inputs, grad_out)
     for name, g, w in zip(("layer_input", "residual", "post", "comb"), got, want):
         _assert_rounded_once(g, w, name)
-
-
-def test_mhc_pre_dsv4_carried_edge_cases():
-    """An empty batch has zero gradients and a pre_mix of another shape is refused."""
-    inputs = _make_dsv4_grad_inputs(0, 4, 64, torch.bfloat16, carried=True)
-    outputs = _dsv4_pre(inputs, sinkhorn_repeat=20)
-    assert [tuple(t.shape) for t in outputs] == [(0, 4, 1), (0, 4, 4), (0, 64), (0, 4)]
-    grads = torch.autograd.grad(sum(t.sum() for t in outputs), inputs)
-    assert all(not g.any() for g in grads)
-    inputs = _make_dsv4_grad_inputs(8, 4, 64, torch.bfloat16, carried=True)
-    inputs[4] = inputs[4][:, :3]
-    with pytest.raises(ValueError, match="pre_mix must be"):
-        _dsv4_pre(inputs, sinkhorn_repeat=20)

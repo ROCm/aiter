@@ -9,11 +9,11 @@ import triton
 
 from aiter.ops.triton._triton_kernels.fusions import (
     _mhc_asymmetric_sinkhorn_kernel,
+    _mhc_dsv4_fn_grad_kernel,
     _mhc_dsv4_mix_bwd_kernel,
-    _mhc_dsv4_mix_kernel,
     _mhc_dsv4_post_bwd_kernel,
     _mhc_dsv4_pre_bwd_kernel,
-    _mhc_dsv4_project_kernel,
+    _mhc_dsv4_scale_base_grad_kernel,
     _mhc_fused_kernel,
     _mhc_fused_split_kernel,
     _mhc_head_kernel,
@@ -37,10 +37,22 @@ _HEAD_FALLBACK = triton.Config(
     {"BLOCK_M": 16, "BLOCK_K": 64, "BLOCK_C": 128}, num_warps=4, num_stages=1
 )
 
-_DSV4_STREAM_FALLBACK = triton.Config(
+_DSV4_SPLIT_FALLBACK = triton.Config(
+    {"BLOCK_M": 32, "BLOCK_K": 64, "NUM_KSPLIT": 5}, num_warps=2, num_stages=2
+)
+_DSV4_APPLY_FALLBACK = triton.Config(
+    {"BLOCK_M": 32, "BLOCK_C": 64}, num_warps=4, num_stages=1
+)
+_DSV4_PRE_BWD_FALLBACK = triton.Config(
     {"BLOCK_M": 32, "BLOCK_C": 64, "NUM_CSPLIT": 5}, num_warps=2, num_stages=2
 )
-_DSV4_MIX_FALLBACK = triton.Config({"BLOCK_M": 16}, num_warps=4, num_stages=2)
+_DSV4_MIX_BWD_FALLBACK = triton.Config({"BLOCK_M": 16}, num_warps=4, num_stages=2)
+_DSV4_FN_GRAD_FALLBACK = triton.Config(
+    {"BLOCK_M": 64, "BLOCK_K": 64}, num_warps=4, num_stages=2
+)
+_DSV4_SCALE_BASE_GRAD_FALLBACK = triton.Config(
+    {"BLOCK_M": 64}, num_warps=4, num_stages=2
+)
 _DSV4_POST_BWD_FALLBACK = triton.Config({"BLOCK_C": 512}, num_warps=1, num_stages=2)
 
 DEVICE_ARCH = arch_info.get_arch()
@@ -69,6 +81,138 @@ def _validate_dot_config(config: dict, *, name: str) -> None:
             raise ValueError(f"{name} BLOCK_C must be a positive power of two")
     if config.get("NUM_KSPLIT", 1) < 1:
         raise ValueError(f"{name} NUM_KSPLIT must be >= 1")
+
+
+def _mhc_split_k(
+    x: torch.Tensor,
+    phi: torch.Tensor,
+    stride_phi: tuple[int, int],  # (K, N)
+    alphas: tuple[float, float, float] | torch.Tensor,
+    bias: torch.Tensor,
+    n: int,
+    out: torch.Tensor | None,
+    layer_input: torch.Tensor | None,
+    *,
+    eps: float,
+    hc_pre_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_iters: int,
+    num_ksplit: int,
+    split_tile: dict,
+    apply_tile: dict,
+    saved: tuple[torch.Tensor, ...] | None = None,
+    pre_mix: torch.Tensor | None = None,
+    fp32_phi: bool = False,
+) -> None:
+    """Split-K path of ``mhc``: the split GEMM kernel, then a (M, C)-parallel
+    kernel that fuses RMS reduce, all 3 stream activations and the apply step.
+
+    ``saved`` is ``(pre, mixes, rsigma)``, written for a backward. With it, a new
+    row count does not compile again, and ``out`` and ``layer_input`` can be
+    ``None`` when only ``saved`` is needed. ``pre_mix`` replaces the pre stream
+    of ``x`` in the apply step.
+    """
+    M, K = x.shape
+    C = K // n
+    N_total = n * n + 2 * n
+    N_TOTAL_POW2 = max(16, triton.next_power_of_2(N_total))
+    training = saved is not None
+    has_outputs = layer_input is not None
+    BLOCK_C = apply_tile["BLOCK_C"]
+    splitk_block_size = triton.cdiv(K, num_ksplit)
+    actual_ksplit = triton.cdiv(K, splitk_block_size)
+
+    f32 = {"dtype": torch.float32, "device": x.device}
+    if training:
+        # The splits of a row are adjacent: only 64-bit row offsets grow with M.
+        acc_partial = torch.empty((M, num_ksplit, N_total), **f32).transpose(0, 1)
+        acc_sq_partial = torch.empty((M, num_ksplit), **f32).transpose(0, 1)
+    else:
+        acc_partial = torch.empty((num_ksplit, M, N_total), **f32)
+        acc_sq_partial = torch.empty((num_ksplit, M), **f32)
+
+    grid_split = (triton.cdiv(M, split_tile["BLOCK_M"]), num_ksplit)
+    _mhc_fused_split_kernel[grid_split](
+        x,
+        phi,
+        acc_partial,
+        acc_sq_partial,
+        M=None if training else M,
+        K=K,
+        N=N_total,
+        n=n,
+        n_squared=n * n,
+        stride_xm=x.stride(0),
+        stride_xk=x.stride(1),
+        stride_phi_k=stride_phi[0],
+        stride_phi_n=stride_phi[1],
+        stride_acc_k=acc_partial.stride(0),
+        stride_acc_m=acc_partial.stride(1),
+        stride_acc_n=acc_partial.stride(2),
+        stride_acc_sq_k=acc_sq_partial.stride(0),
+        stride_acc_sq_m=acc_sq_partial.stride(1),
+        N_TOTAL_POW2=N_TOTAL_POW2,
+        SPLITK_BLOCK_SIZE=splitk_block_size,
+        FP32_PHI=fp32_phi,
+        num_rows=M if training else None,
+        **split_tile,
+    )
+
+    alphas_are_pointer = isinstance(alphas, torch.Tensor)
+    alpha_pre, alpha_post, alpha_res = (0.0,) * 3 if alphas_are_pointer else alphas
+    pre, mixes, rsigma = saved if training else (None,) * 3
+    num_c_blocks = triton.cdiv(C, BLOCK_C)
+    grid_reduce_apply = (
+        triton.cdiv(M, apply_tile["BLOCK_M"]),
+        num_c_blocks if has_outputs else 1,
+    )
+    _mhc_reduce_apply_kernel[grid_reduce_apply](
+        acc_partial,
+        acc_sq_partial,
+        alpha_pre,
+        alpha_post,
+        alpha_res,
+        alphas if alphas_are_pointer else bias,
+        bias,
+        x,
+        out,
+        layer_input,
+        M=M,
+        K=K,
+        n=n,
+        n_squared=n * n,
+        C=C,
+        eps=eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_post_mult_value=hc_post_mult_value,
+        stride_acc_k=acc_partial.stride(0),
+        stride_acc_m=acc_partial.stride(1),
+        stride_acc_n=acc_partial.stride(2),
+        stride_acc_sq_k=acc_sq_partial.stride(0),
+        stride_acc_sq_m=acc_sq_partial.stride(1),
+        stride_xm=x.stride(0),
+        stride_xk=x.stride(1),
+        stride_out_m=out.stride(0) if has_outputs else 0,
+        stride_out_n=out.stride(1) if has_outputs else 0,
+        stride_li_m=layer_input.stride(0) if has_outputs else 0,
+        stride_li_c=layer_input.stride(1) if has_outputs else 0,
+        N_POW2=triton.next_power_of_2(n),
+        N_POW2_RES=triton.next_power_of_2(n * n),
+        ACTUAL_KSPLIT=actual_ksplit,
+        NUM_SINKHORN_ITERS=sinkhorn_iters,
+        # h_post is written by C-tile 0 and h_res by C-tile 1, if there is one.
+        RES_PID_C=0 if num_c_blocks == 1 else 1,
+        ALPHAS_ARE_POINTER=alphas_are_pointer,
+        SAVE_PROJECTION=training,
+        EXTERNAL_PRE_MIX=pre_mix is not None,
+        HAS_OUTPUTS=has_outputs,
+        N_TOTAL_POW2=N_TOTAL_POW2 if training else None,
+        pre_mix_ptr=pre_mix,
+        pre_ptr=pre,
+        mixes_ptr=mixes,
+        rsigma_ptr=rsigma,
+        **apply_tile,
+    )
 
 
 def mhc(
@@ -264,85 +408,22 @@ def mhc(
     total_n_blocks = n_blocks_pre + n_blocks_post + n_blocks_res
 
     if num_ksplit > 1:
-        # Split-K path: split GEMM kernel, then a single (M, C)-parallel reduce-apply
-        # kernel that fuses RMS reduce, all 3 stream activations, and the apply step.
-        splitk_block_size = triton.cdiv(K, num_ksplit)
-        actual_ksplit = triton.cdiv(K, splitk_block_size)
-
-        acc_partial = torch.empty(
-            (num_ksplit, M, N_total), dtype=torch.float32, device=x.device
-        )
-        acc_sq_partial = torch.empty(
-            (num_ksplit, M), dtype=torch.float32, device=x.device
-        )
-
-        grid_split = (triton.cdiv(M, BLOCK_M), num_ksplit)
-        _mhc_fused_split_kernel[grid_split](
+        _mhc_split_k(
             x,
             phi,
-            acc_partial,
-            acc_sq_partial,
-            M=M,
-            K=K,
-            N=N_total,
-            n=n,
-            n_squared=n_squared,
-            stride_xm=x.stride(0),
-            stride_xk=x.stride(1),
-            stride_phi_k=stride_phi_k,
-            stride_phi_n=stride_phi_n,
-            stride_acc_k=acc_partial.stride(0),
-            stride_acc_m=acc_partial.stride(1),
-            stride_acc_n=acc_partial.stride(2),
-            stride_acc_sq_k=acc_sq_partial.stride(0),
-            stride_acc_sq_m=acc_sq_partial.stride(1),
-            BLOCK_M=BLOCK_M,
-            N_TOTAL_POW2=N_TOTAL_POW2,
-            BLOCK_K=BLOCK_K,
-            SPLITK_BLOCK_SIZE=splitk_block_size,
-            **config,
-        )
-
-        grid_reduce_apply = (triton.cdiv(M, BLOCK_M), triton.cdiv(C, BLOCK_C))
-        _mhc_reduce_apply_kernel[grid_reduce_apply](
-            acc_partial,
-            acc_sq_partial,
-            alpha_pre,
-            alpha_post,
-            alpha_res,
-            alpha_ptr,
+            (stride_phi_k, stride_phi_n),
+            alphas if alphas is not None else (alpha_pre, alpha_post, alpha_res),
             bias,
-            x,
+            n,
             out,
             layer_input,
-            M=M,
-            K=K,
-            n=n,
-            n_squared=n_squared,
-            C=C,
             eps=eps,
             hc_pre_eps=hc_pre_eps,
             hc_post_mult_value=hc_post_mult_value,
-            stride_acc_k=acc_partial.stride(0),
-            stride_acc_m=acc_partial.stride(1),
-            stride_acc_n=acc_partial.stride(2),
-            stride_acc_sq_k=acc_sq_partial.stride(0),
-            stride_acc_sq_m=acc_sq_partial.stride(1),
-            stride_xm=x.stride(0),
-            stride_xk=x.stride(1),
-            stride_out_m=out.stride(0),
-            stride_out_n=out.stride(1),
-            stride_li_m=layer_input.stride(0),
-            stride_li_c=layer_input.stride(1),
-            BLOCK_M=BLOCK_M,
-            BLOCK_C=BLOCK_C,
-            N_POW2=N_POW2,
-            N_POW2_RES=N_POW2_RES,
-            ACTUAL_KSPLIT=actual_ksplit,
-            NUM_SINKHORN_ITERS=sinkhorn_iters,
-            RES_PID_C=RES_PID_C,
-            ALPHAS_ARE_POINTER=alphas is not None,
-            **config,
+            sinkhorn_iters=sinkhorn_iters,
+            num_ksplit=num_ksplit,
+            split_tile={"BLOCK_M": BLOCK_M, "BLOCK_K": BLOCK_K, **config},
+            apply_tile={"BLOCK_M": BLOCK_M, "BLOCK_C": BLOCK_C, **config},
         )
     else:
         grid = (triton.cdiv(M, BLOCK_M), total_n_blocks)
@@ -1479,84 +1560,106 @@ def _mhc_dsv4_config(
     }
 
 
-def _mhc_dsv4_stream_config(
-    kernel_name: str, C: int, config: dict | None = None
-) -> tuple[int, dict]:
-    """``(splits of C, launch arguments)`` of a kernel that streams the residual."""
-    tile = _mhc_dsv4_config(kernel_name, _DSV4_STREAM_FALLBACK, config)
-    BLOCK_C = max(16, min(tile["BLOCK_C"], triton.next_power_of_2(C)))
-    SPLIT_C = triton.cdiv(C, tile.pop("NUM_CSPLIT") * BLOCK_C) * BLOCK_C
-    return triton.cdiv(C, SPLIT_C), {**tile, "BLOCK_C": BLOCK_C, "SPLIT_C": SPLIT_C}
-
-
-def _mhc_pre_dsv4_mixes(
+def _mhc_pre_dsv4_project(
     residual: torch.Tensor,
     fn: torch.Tensor,
     scale: torch.Tensor,
     base: torch.Tensor,
-    layer: torch.Tensor,
-    pre_mix: torch.Tensor | None,
     params: tuple,
+    out: torch.Tensor | None = None,
+    layer_input: torch.Tensor | None = None,
+    pre_mix: torch.Tensor | None = None,
     config: dict | None = None,
-) -> tuple[torch.Tensor, ...]:
-    """Project ``residual`` and activate its mixes.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(pre, mixes, rsigma)`` of ``residual`` for the backward.
 
-    With ``pre_mix``, writes ``layer_input`` to ``layer``. Without it, ``layer``
-    is the gradient of ``layer_input`` and the partial ``d(pre)`` is returned.
-    Returns ``(mixes, rsigma, pre, post, raw_comb, partial d(pre) or None)``.
+    With ``pre_mix``, it also writes ``[post | comb logits]`` to ``out`` and the
+    contracted streams to ``layer_input``, and ``fn`` stays in FP32.
     """
     M, n, C = residual.shape
     N = fn.shape[0]
     eps, pre_eps, _, post_multiplier, _ = params
     kw = {"dtype": torch.float32, "device": residual.device}
-    splits, tile = _mhc_dsv4_stream_config("_mhc_dsv4_project_kernel", C, config)
-    acc = torch.empty((splits, M, N), **kw)
-    acc_sq = torch.empty((splits, M), **kw)
-    dpre = torch.empty((splits, M, n), **kw) if pre_mix is None else None
-    N_POW2 = max(16, triton.next_power_of_2(N))
-    _mhc_dsv4_project_kernel[(triton.cdiv(M, tile["BLOCK_M"]), splits)](
-        residual,
-        fn,
-        layer,
-        dpre if pre_mix is None else pre_mix,
-        acc,
-        acc_sq,
-        M,
-        C=C,
-        n=n,
-        N=N,
-        N_POW2=N_POW2,
-        CARRIED=pre_mix is not None,
-        **tile,
+    saved = tuple(torch.empty(shape, **kw) for shape in ((M, n), (M, N), (M,)))
+    if M == 0:
+        return saved
+
+    config = config or {}
+    _validate_dot_config(config, name="mhc_pre_dsv4")
+    # config has the keys of mhc()'s config. Each kernel gets the ones that it reads.
+    not_split, not_apply = ("BLOCK_N", "BLOCK_C"), ("BLOCK_N", "BLOCK_K", "NUM_KSPLIT")
+    split_tile = _mhc_dsv4_config(
+        "_mhc_fused_split_kernel",
+        _DSV4_SPLIT_FALLBACK,
+        {k: v for k, v in config.items() if k not in not_split},
     )
-    mixes = torch.empty((M, N), **kw)
-    rsigma = torch.empty((M,), **kw)
-    pre = torch.empty((M, n), **kw)
-    post = torch.empty((M, n, 1), **kw)
-    raw_comb = torch.empty((M, n, n), **kw)
-    tile = _mhc_dsv4_config("_mhc_dsv4_mix_kernel", _DSV4_MIX_FALLBACK)
-    _mhc_dsv4_mix_kernel[(triton.cdiv(M, tile["BLOCK_M"]),)](
-        acc,
-        acc_sq,
+    apply_tile = _mhc_dsv4_config(
+        "_mhc_reduce_apply_kernel",
+        _DSV4_APPLY_FALLBACK,
+        {k: v for k, v in config.items() if k not in not_apply},
+    )
+    split_tile["BLOCK_K"] = max(
+        16, min(split_tile["BLOCK_K"], triton.next_power_of_2(n * C))
+    )
+    apply_tile["BLOCK_C"] = min(apply_tile["BLOCK_C"], triton.next_power_of_2(C))
+    _mhc_split_k(
+        residual.view(M, n * C),
+        fn,
+        (fn.stride(1), fn.stride(0)),
         scale,
         base,
-        mixes,
-        rsigma,
-        pre,
-        post,
-        raw_comb,
-        M,
-        eps,
-        pre_eps,
-        post_multiplier,
-        K=n * C,
+        n,
+        out,
+        layer_input,
+        eps=eps,
+        hc_pre_eps=pre_eps,
+        hc_post_mult_value=post_multiplier,
+        sinkhorn_iters=0,
+        num_ksplit=split_tile.pop("NUM_KSPLIT"),
+        split_tile=split_tile,
+        apply_tile=apply_tile,
+        saved=saved,
+        pre_mix=pre_mix,
+        fp32_phi=pre_mix is not None,
+    )
+    return saved
+
+
+def _mhc_dsv4_post_bwd(
+    inputs: tuple, grad_out: torch.Tensor, grads: tuple, only_dpost: bool = False
+) -> None:
+    """Launch the backward of the post step on strided inputs, contiguous ``grads``."""
+    layer_input, residual, post_mix, comb_mix = inputs
+    M, n, C = grad_out.shape
+    tile = _mhc_dsv4_config("_mhc_dsv4_post_bwd_kernel", _DSV4_POST_BWD_FALLBACK)
+    tile["BLOCK_C"] = min(tile["BLOCK_C"], triton.next_power_of_2(C))
+    res_strides, post_strides, comb_strides = (
+        (0, 0, 0) if t is None else t.stride() for t in (residual, post_mix, comb_mix)
+    )
+    _mhc_dsv4_post_bwd_kernel[(M,)](
+        *inputs,
+        grad_out,
+        *grads,
+        *layer_input.stride(),
+        *res_strides,
+        *post_strides[:2],
+        *comb_strides,
+        *grad_out.stride(),
+        C=C,
         n=n,
-        N=N,
-        N_POW2=N_POW2,
-        NUM_SPLITS=splits,
+        ONLY_DPOST=only_dpost,
         **tile,
     )
-    return mixes, rsigma, pre, post, raw_comb, dpre
+
+
+def _mhc_dsv4_dpre(residual: torch.Tensor, grad_layer: torch.Tensor) -> torch.Tensor:
+    """Gradient ``[M,n]`` of the pre-mix: ``sum_c residual[m,h,c] * grad_layer[m,c]``."""
+    dpre = torch.empty(residual.shape[:2], dtype=torch.float32, device=residual.device)
+    if residual.shape[0] > 0:
+        # The post step's d(post_mix) is the same contraction.
+        inputs = (grad_layer, None, None, None)
+        _mhc_dsv4_post_bwd(inputs, residual, (None, None, dpre, None), only_dpost=True)
+    return dpre
 
 
 def _mhc_pre_dsv4_forward(
@@ -1632,15 +1735,14 @@ class _MHCPreDSV4(torch.autograd.Function):
                 f"device, got {pre_mix.dtype} {tuple(pre_mix.shape)}"
             )
         layer_input = torch.empty((M, C), dtype=residual.dtype, device=residual.device)
-        if M == 0:
-            mixes = torch.empty((0, fn.shape[0]), dtype=fn.dtype, device=fn.device)
-            rsigma, pre = mixes[:, 0], mixes[:, :n]
-            post, comb = pre.reshape(0, n, 1), mixes[:, 2 * n :].reshape(0, n, n)
-        else:
-            mixes, rsigma, pre, post, raw_comb, _ = _mhc_pre_dsv4_mixes(
-                residual, fn, scale, base, layer_input, pre_mix, ctx.params, config
-            )
-            comb = _mhc_dsv4_sinkhorn(raw_comb, sinkhorn_iters, sinkhorn_eps)
+        out = torch.empty((M, n + n * n), dtype=torch.float32, device=residual.device)
+        saved = _mhc_pre_dsv4_project(
+            residual, fn, scale, base, ctx.params, out, layer_input, pre_mix, config
+        )
+        post, comb = out[:, :n].unsqueeze(-1), out[:, n:].view(M, n, n)
+        if M > 0:
+            comb = _mhc_dsv4_sinkhorn(comb, sinkhorn_iters, sinkhorn_eps)
+        pre, mixes, rsigma = saved
         ctx.save_for_backward(residual, fn, scale, base, pre_mix, mixes, rsigma)
         return post, comb, layer_input, pre
 
@@ -1650,87 +1752,98 @@ class _MHCPreDSV4(torch.autograd.Function):
         residual, fn, scale, base, *carried = ctx.saved_tensors
         M, n, C = residual.shape
         N = fn.shape[0]
-        no_grads = (None,) * 6
-        if M == 0:
-            zeros = [torch.zeros_like(t) for t in (residual, fn, scale, base)]
-            zeros.append(torch.zeros_like(carried[0]) if carried else None)
-            return (*zeros, *no_grads)
+        N_POW2 = max(16, triton.next_power_of_2(N))
         _, _, sinkhorn_eps, post_multiplier, sinkhorn_iters = ctx.params
-        grad_layer = grad_layer.contiguous()
+        _, need_fn, need_scale, need_base, need_pre_mix, *_ = ctx.needs_input_grad
+        dfn = dscale = dbase = dpre_mix = None
         if carried:
             pre_mix, mixes, rsigma = carried
+            if need_pre_mix:
+                dpre_mix = _mhc_dsv4_dpre(residual, grad_layer)
         else:
-            mixes, rsigma, pre_mix, _, _, grad_pre = _mhc_pre_dsv4_mixes(
-                residual, fn, scale, base, grad_layer, None, ctx.params
+            pre_mix, mixes, rsigma = _mhc_pre_dsv4_project(
+                residual, fn, scale, base, ctx.params
             )
-            grad_pre = grad_pre.sum(0)
+            grad_pre = _mhc_dsv4_dpre(residual, grad_layer)
 
-        dlogits = torch.empty_like(mixes)
-        tile = _mhc_dsv4_config("_mhc_dsv4_mix_bwd_kernel", _DSV4_MIX_FALLBACK)
-        _mhc_dsv4_mix_bwd_kernel[(triton.cdiv(M, tile["BLOCK_M"]),)](
-            mixes,
-            scale,
-            base,
-            grad_pre.contiguous(),
-            grad_post.contiguous(),
-            grad_comb.contiguous(),
-            dlogits,
-            M,
-            post_multiplier,
-            sinkhorn_eps,
-            n=n,
-            N=N,
-            NUM_SINKHORN_ITERS=sinkhorn_iters,
-            **tile,
-        )
-
-        splits, tile = _mhc_dsv4_stream_config("_mhc_dsv4_pre_bwd_kernel", C)
+        dlogits = torch.empty((M, N), dtype=torch.float32, device=residual.device)
         dresidual = torch.empty_like(residual)
-        dpre = (
-            torch.empty((splits, M, n), dtype=torch.float32, device=residual.device)
-            if carried
-            else None
-        )
-        _mhc_dsv4_pre_bwd_kernel[(triton.cdiv(M, tile["BLOCK_M"]), splits)](
-            residual,
-            fn,
-            scale,
-            pre_mix,
-            mixes,
-            rsigma,
-            dlogits,
-            grad_layer,
-            dresidual,
-            dpre,
-            M,
-            C=C,
-            n=n,
-            N=N,
-            N_POW2=max(16, triton.next_power_of_2(N)),
-            CARRIED=bool(carried),
-            **tile,
-        )
+        if M > 0:
+            tile = _mhc_dsv4_config("_mhc_dsv4_mix_bwd_kernel", _DSV4_MIX_BWD_FALLBACK)
+            _mhc_dsv4_mix_bwd_kernel[(triton.cdiv(M, tile["BLOCK_M"]),)](
+                mixes,
+                scale,
+                base,
+                grad_pre,
+                grad_post,
+                grad_comb,
+                dlogits,
+                M,
+                post_multiplier,
+                sinkhorn_eps,
+                *grad_pre.stride(),
+                *grad_post.stride()[:2],
+                *grad_comb.stride(),
+                n=n,
+                N=N,
+                NUM_SINKHORN_ITERS=sinkhorn_iters,
+                **tile,
+            )
 
-        # Reductions over the rows, only for the parameters that are trained.
-        dfn = dscale = dbase = None
-        streams = (n, n, n * n)
-        if ctx.needs_input_grad[1]:
-            column_scale = torch.cat([s.expand(k) for s, k in zip(scale, streams)])
-            dproj = dlogits * column_scale * rsigma[:, None]
-            dfn = dproj.t() @ residual.view(M, n * C).float()
-        if ctx.needs_input_grad[2]:
-            parts = (dlogits * mixes).split(streams, dim=1)
-            dscale = torch.stack([part.sum() for part in parts])
-        if ctx.needs_input_grad[3]:
-            dbase = dlogits.sum(0)
-        return (
-            dresidual,
-            dfn,
-            dscale,
-            dbase,
-            dpre.sum(0) if carried else None,
-            *no_grads,
-        )
+            tile = _mhc_dsv4_config("_mhc_dsv4_pre_bwd_kernel", _DSV4_PRE_BWD_FALLBACK)
+            BLOCK_C = max(16, min(tile.pop("BLOCK_C"), triton.next_power_of_2(C)))
+            SPLIT_C = triton.cdiv(C, tile.pop("NUM_CSPLIT") * BLOCK_C) * BLOCK_C
+            grid = (triton.cdiv(M, tile["BLOCK_M"]), triton.cdiv(C, SPLIT_C))
+            _mhc_dsv4_pre_bwd_kernel[grid](
+                residual,
+                fn,
+                scale,
+                pre_mix,
+                mixes,
+                rsigma,
+                dlogits,
+                grad_layer,
+                dresidual,
+                M,
+                *grad_layer.stride(),
+                C=C,
+                n=n,
+                N=N,
+                N_POW2=N_POW2,
+                BLOCK_C=BLOCK_C,
+                SPLIT_C=SPLIT_C,
+                FP32_PHI=bool(carried),
+                **tile,
+            )
+
+        # Sums over the rows, only for the parameters that are trained. Without
+        # rows, the kernels write zeros.
+        if need_fn:
+            dfn = torch.empty_like(fn)
+            tile = _mhc_dsv4_config("_mhc_dsv4_fn_grad_kernel", _DSV4_FN_GRAD_FALLBACK)
+            _mhc_dsv4_fn_grad_kernel[(triton.cdiv(n * C, tile["BLOCK_K"]),)](
+                residual,
+                scale,
+                rsigma,
+                dlogits,
+                dfn,
+                M,
+                K=n * C,
+                n=n,
+                N=N,
+                N_POW2=N_POW2,
+                **tile,
+            )
+        if need_scale or need_base:
+            dscale, dbase = torch.empty_like(scale), torch.empty_like(base)
+            tile = _mhc_dsv4_config(
+                "_mhc_dsv4_scale_base_grad_kernel", _DSV4_SCALE_BASE_GRAD_FALLBACK
+            )
+            _mhc_dsv4_scale_base_grad_kernel[(1,)](
+                mixes, dlogits, dscale, dbase, M, n=n, N=N, N_POW2=N_POW2, **tile
+            )
+        no_grads = (None,) * 6
+        return (dresidual, dfn, dscale, dbase, dpre_mix, *no_grads)
 
 
 def mhc_pre_dsv4(
@@ -1760,8 +1873,8 @@ def mhc_pre_dsv4(
     dtype, and the pre-mix of this residual is returned as a fourth output,
     ``[M,n]`` FP32, for the next sublayer.
 
-    ``config`` overrides the tile of the forward projection. Backward is not
-    differentiable again.
+    ``config`` overrides the tile of the forward projection, with the keys that
+    ``mhc`` takes. Backward is not differentiable again.
     """
     if sinkhorn_repeat < 0:
         raise ValueError("sinkhorn_repeat must be non-negative")
@@ -1789,14 +1902,11 @@ class _MHCPostDSV4(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):
-        inputs = [t.contiguous() for t in ctx.saved_tensors]
-        grads = [torch.empty_like(t) for t in inputs]
-        M, n, C = inputs[1].shape
-        tile = _mhc_dsv4_config("_mhc_dsv4_post_bwd_kernel", _DSV4_POST_BWD_FALLBACK)
-        tile["BLOCK_C"] = min(tile["BLOCK_C"], triton.next_power_of_2(C))
-        _mhc_dsv4_post_bwd_kernel[(M,)](
-            *inputs, grad_out.contiguous(), *grads, C=C, n=n, **tile
+        inputs = ctx.saved_tensors
+        grads = tuple(
+            torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in inputs
         )
+        _mhc_dsv4_post_bwd(inputs, grad_out, grads)
         return (*grads, None)
 
 

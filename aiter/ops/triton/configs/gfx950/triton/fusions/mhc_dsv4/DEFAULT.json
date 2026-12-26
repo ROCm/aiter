@@ -9,17 +9,18 @@
         "num_warps": 4,
         "num_stages": 1
     },
-    "_mhc_dsv4_project_kernel": {
+    "_mhc_fused_split_kernel": {
         "BLOCK_M": 32,
-        "BLOCK_C": 64,
-        "NUM_CSPLIT": 5,
+        "BLOCK_K": 64,
+        "NUM_KSPLIT": 5,
         "num_warps": 2,
         "num_stages": 2
     },
-    "_mhc_dsv4_mix_kernel": {
-        "BLOCK_M": 16,
+    "_mhc_reduce_apply_kernel": {
+        "BLOCK_M": 32,
+        "BLOCK_C": 64,
         "num_warps": 4,
-        "num_stages": 2
+        "num_stages": 1
     },
     "_mhc_dsv4_mix_bwd_kernel": {
         "BLOCK_M": 16,
@@ -31,6 +32,17 @@
         "BLOCK_C": 64,
         "NUM_CSPLIT": 5,
         "num_warps": 2,
+        "num_stages": 2
+    },
+    "_mhc_dsv4_fn_grad_kernel": {
+        "BLOCK_M": 64,
+        "BLOCK_K": 64,
+        "num_warps": 4,
+        "num_stages": 2
+    },
+    "_mhc_dsv4_scale_base_grad_kernel": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
         "num_stages": 2
     },
     "_mhc_dsv4_post_bwd_kernel": {
