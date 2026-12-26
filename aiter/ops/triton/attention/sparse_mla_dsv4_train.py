@@ -12,6 +12,7 @@ from aiter.ops.triton._triton_kernels.attention.sparse_mla_dsv4_train import (
     _bwd_dkv_gather_kernel,
     _bwd_dkv_interm_kernel,
     _bwd_dq_store_dp_kernel,
+    _bwd_sum_d_sink_kernel,
     _sparse_mla_fwd_kernel,
 )
 from aiter.ops.triton.utils.tuned_config_utils import get_tuned_kernel_config
@@ -149,7 +150,7 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None, query_chun
 
     dq = torch.zeros(N, H, D, device=q.device, dtype=torch.float32)
     dkv = torch.zeros(kv.shape[0], D, device=q.device, dtype=torch.float32)
-    d_sink = torch.empty(N, H, device=q.device, dtype=torch.float32)
+    d_sink_rows = torch.empty(N, H, device=q.device, dtype=torch.float32)
 
     for start in range(0, N, query_chunk):
         chunk = slice(start, start + query_chunk)
@@ -164,10 +165,16 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None, query_chun
             scale,
             dq[chunk],
             dkv,
-            d_sink[chunk],
+            d_sink_rows[chunk],
         )
 
-    return dq, dkv, d_sink.sum(dim=0) if attn_sink is not None else None
+    if attn_sink is None:
+        return dq, dkv, None
+    d_sink = torch.empty(H, device=q.device, dtype=torch.float32)
+    _bwd_sum_d_sink_kernel[(H,)](
+        d_sink_rows, d_sink, d_sink_rows.stride(0), N, BLOCK_N=64
+    )
+    return dq, dkv, d_sink
 
 
 def _sparse_mla_bwd_chunk(
@@ -335,6 +342,8 @@ def sparse_mla_dsv4_train(q, kv, attn_sink, indices, scale=None, query_chunk=Non
     Returns:
         [N, H, D] in the dtype of q, 0 for a query with no valid slot
     """
+    if query_chunk is not None and query_chunk < 1:
+        raise ValueError(f"query_chunk must be positive, got {query_chunk}")
     if scale is None:
         scale = 1.0 / (q.shape[-1] ** 0.5)
     return SparseMLADSV4Function.apply(q, kv, attn_sink, indices, scale, query_chunk)

@@ -137,7 +137,7 @@ def _sparse_mla_fwd_kernel(
 # =====================================================================
 # Grid: (N, num_hg). One CTA per (token, head-group).
 # Reads pre-computed delta. Stores P and dP to buffers for kernel 2.
-# Each query writes its own d_sink row, so no atomics.
+# Each query writes its own d_sink row, so no atomics; _bwd_sum_d_sink_kernel adds the rows.
 
 
 _bwd_dq_store_dp_kernel_repr = make_kernel_repr(
@@ -265,6 +265,27 @@ def _bwd_dq_store_dp_kernel(
         )
 
 
+@triton.jit(repr=make_kernel_repr("_bwd_sum_d_sink_kernel", ["BLOCK_N"]))
+def _bwd_sum_d_sink_kernel(
+    rows_ptr,
+    d_sink_ptr,
+    rows_stride_t: tl.int64,
+    num_tokens: tl.int32,
+    BLOCK_N: tl.constexpr,
+):
+    """d_sink[h] = sum of rows[:, h]. One program per head adds the blocks in order."""
+    head = tl.program_id(0)
+    acc = tl.zeros((), dtype=tl.float32)
+    for start in tl.range(0, num_tokens, BLOCK_N):
+        tok = start + tl.arange(0, BLOCK_N)
+        acc += tl.sum(
+            tl.load(
+                rows_ptr + tok * rows_stride_t + head, mask=tok < num_tokens, other=0.0
+            )
+        )
+    tl.store(d_sink_ptr + head, acc)
+
+
 # =====================================================================
 # Backward — Kernel 2: dKV intermediate (no atomics)
 # =====================================================================
@@ -385,6 +406,9 @@ def _bwd_dkv_gather_kernel(
 
     start = tl.load(inv_ptr_ptr + kv_idx)
     end = tl.load(inv_ptr_ptr + kv_idx + 1)
+    # No query of this chunk uses the row. dkv starts from zero.
+    if start >= end:
+        return
 
     # Add to the sum of the earlier query chunks
     dkv_row = dkv_ptr + kv_idx * dkv_stride_n + d_offsets
