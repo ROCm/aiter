@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Benchmark for sparse_mla_fwd (gluon MLA; gfx950 and gfx942).
+"""Benchmark for sparse_mla_fwd (gluon MLA; gfx950, gfx942 and gfx1250).
 
 Separated rope by default; --qk_rope_head_dim 0 runs the rope-free geometry.
 The cache is flushed between iterations by default. Leaving it warm lets the loop
 re-read its KV and flatters decode shapes badly.
 
 Archs with an fp8_scalar cache run three series.
+gfx1250 runs only the fp8 cache with fp8 dots, rope-free (--qk_rope_head_dim 0).
 Other archs run only the bf16 cache.
+--epilogue runs only the fp8-dots series, with the output epilogue on.
 
 Usage:
   python op_tests/op_benchmarks/triton/bench_sparse_mla.py
   python op_tests/op_benchmarks/triton/bench_sparse_mla.py --num_seqs 1 --num_tokens 8192
   python op_tests/op_benchmarks/triton/bench_sparse_mla.py --num_seqs 64 --metric bandwidth
   python op_tests/op_benchmarks/triton/bench_sparse_mla.py --qk_rope_head_dim 0
+  python op_tests/op_benchmarks/triton/bench_sparse_mla.py --qk_rope_head_dim 0 \
+      --epilogue inv_rope_mxfp8
 """
 
 import torch
@@ -24,6 +28,7 @@ from torch.profiler import ProfilerActivity, profile
 
 from aiter.ops.triton.attention.sparse_mla import (
     FP8_ARCHS,
+    FP8_KERNEL_ONLY_ARCHS,
     FP8_SCALAR_ARCHS,
     SUPPORTED_ARCHS,
     sparse_mla_fwd,
@@ -82,7 +87,15 @@ def device_time_ms(func, warmup=25, rep=100, flush=True):
     return total / rep / 1e3
 
 
-def bytes_moved(num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_QK):
+def bytes_moved(
+    num_tokens,
+    num_heads,
+    nnz,
+    kv_elem_bytes,
+    q_elem_bytes,
+    d_qk=D_QK,
+    out_elem_bytes=2.0,
+):
     """Bytes the launch actually moves, counting rows as gathered.
 
     Split-K partials are left out: the split count is the kernel's own decision,
@@ -91,7 +104,7 @@ def bytes_moved(num_tokens, num_heads, nnz, kv_elem_bytes, q_elem_bytes, d_qk=D_
     kv = nnz * d_qk * kv_elem_bytes  # the gather, and the bulk of it
     idx = nnz * 4  # int32 index stream, read once
     q = num_tokens * num_heads * d_qk * q_elem_bytes
-    out = num_tokens * num_heads * KV_LORA_RANK * 2
+    out = num_tokens * num_heads * KV_LORA_RANK * out_elem_bytes
     return kv + idx + q + out
 
 
@@ -174,7 +187,11 @@ def run_benchmark(args):
     dot_vals = ["bf16"]
     dot_names = ["bf16 cache"]
     dot_styles = [("green", "-")]
-    if arch_info.get_arch() in FP8_SCALAR_ARCHS:
+    if args.epilogue != "none" or arch_info.get_arch() in FP8_KERNEL_ONLY_ARCHS:
+        dot_vals = ["fp8"]
+        dot_names = ["fp8 cache, fp8 dots"]
+        dot_styles = [("blue", "-")]
+    elif arch_info.get_arch() in FP8_SCALAR_ARCHS:
         dot_vals += ["fp8-bf16", "fp8"]
         dot_names += ["fp8 cache, bf16 dots", "fp8 cache, fp8 dots"]
         dot_styles += [("darkorange", "-"), ("blue", "-")]
@@ -206,18 +223,42 @@ def run_benchmark(args):
             num_seqs, num_tokens, num_heads, context, topk, d_qk=d_qk
         )
         sm_scale = d_qk**-0.5
-        out = torch.empty(
-            q.shape[0],
-            num_heads,
-            KV_LORA_RANK,
-            dtype=torch.bfloat16,
-            device=q.device,
-        )
+        num_q = q.shape[0]
+        epi = {}
+        out_elem_bytes = 2.0
+        if args.epilogue != "none":
+            angles = (
+                torch.rand(context, 32, dtype=torch.float32, device=q.device) * 6.2832
+            )
+            epi["inv_rope_positions"] = torch.randint(
+                0, context, (num_q,), device=q.device
+            )
+            epi["inv_rope_cos_sin_cache"] = torch.cat(
+                [angles.cos(), angles.sin()], dim=1
+            )
+        if args.epilogue == "inv_rope_mxfp8":
+            hd = num_heads * KV_LORA_RANK
+            epi["out_mxfp8"] = (
+                torch.empty(num_q, hd, dtype=E4M3_DTYPE, device=q.device),
+                torch.empty(num_q, hd // 32, dtype=torch.uint8, device=q.device),
+            )
+            out = None
+            out_elem_bytes = 1.0 + 1.0 / 32
+        else:
+            out = torch.empty(
+                num_q,
+                num_heads,
+                KV_LORA_RANK,
+                dtype=torch.bfloat16,
+                device=q.device,
+            )
         fp8_cache = dots != "bf16"
         precision = "fp8" if dots == "fp8" else "bf16"
         if fp8_cache:
             cache, scale, q_scale = kv_fp8, kv_scale, None
-            if precision == "fp8" and arch_info.get_arch() in FP8_ARCHS:
+            if precision == "fp8" and arch_info.get_arch() in (
+                FP8_ARCHS + FP8_KERNEL_ONLY_ARCHS
+            ):
                 # Hand q over already quantized, the way production does. The
                 # other archs take bf16 q only and quantize it inside the kernel.
                 q_scale = (
@@ -240,6 +281,7 @@ def run_benchmark(args):
                 q_scale=q_scale,
                 dot_precision=precision,
                 out=out,
+                **epi,
             )
 
         time_ms = device_time_ms(func, flush=not args.no_flush_l2)
@@ -255,6 +297,7 @@ def run_benchmark(args):
             cache.element_size(),
             q.element_size(),
             d_qk=d_qk,
+            out_elem_bytes=out_elem_bytes,
         )
 
         if metric == "time":
@@ -293,6 +336,13 @@ def main():
         help="appended rope width; 0 is the rope-free geometry",
     )
     parser.add_argument(
+        "--epilogue",
+        choices=["none", "inv_rope", "inv_rope_mxfp8"],
+        default="none",
+        help="output epilogue: inverse RoPE on the last 64 dims, then MXFP8 "
+        "quantization of the output",
+    )
+    parser.add_argument(
         "--no_flush_l2",
         action="store_true",
         help="skip the cache flush between iterations, so the gather runs warm",
@@ -310,8 +360,16 @@ def main():
             f"--num_tokens {over} exceeds --context {args.context}: a sequence "
             "cannot prefill more tokens than its context holds"
         )
-    if arch_info.get_arch() not in SUPPORTED_ARCHS:
-        raise SystemExit(f"sparse_mla_fwd does not support {arch_info.get_arch()}")
+    arch = arch_info.get_arch()
+    if arch not in SUPPORTED_ARCHS + FP8_KERNEL_ONLY_ARCHS:
+        raise SystemExit(f"sparse_mla_fwd does not support {arch}")
+    if (arch in FP8_KERNEL_ONLY_ARCHS or args.epilogue != "none") and (
+        args.qk_rope_head_dim != 0
+    ):
+        raise SystemExit(
+            "the fp8_scalar kernel with the output epilogue or on gfx1250 needs "
+            "--qk_rope_head_dim 0"
+        )
     run_benchmark(args)
 
 
