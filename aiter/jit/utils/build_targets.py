@@ -52,7 +52,7 @@ GFX_CU_NUMS_MAP = {
     "gfx1171": (4,),  # gfx1171 iGPU
     "gfx1200": (32, 28),  # Radeon RX 9060 XT, Radeon RX 9060
     "gfx1201": (64,),  # Radeon RX 9070 XT / Radeon AI PRO R9700
-    "gfx1250": (256, 192, 96),
+    "gfx1250": (256, 192, 128, 96),
     "gfx1250-strict": (256,),  # MI450 A0; binary-incompatible with gfx1250 (B0)
 }
 
