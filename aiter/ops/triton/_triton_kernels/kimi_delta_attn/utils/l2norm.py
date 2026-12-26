@@ -20,13 +20,15 @@ def l2norm_fwd_kernel1(
     Y,
     Rstd,
     eps,
+    stride_x,
     D,
     BD: tl.constexpr,
     STORE_RSTD: tl.constexpr,
 ):
     """L2 normalize per row, D > 512 (one row per program)."""
-    i_t = tl.program_id(0)
-    X += i_t * D
+    # int64 row index: T * D can pass 2**31 for long flattened inputs.
+    i_t = tl.program_id(0).to(tl.int64)
+    X += i_t * stride_x
     Y += i_t * D
     cols = tl.arange(0, BD)
     mask = cols < D
@@ -45,6 +47,7 @@ def l2norm_fwd_kernel(
     Rstd,
     eps,
     T,
+    stride_x,
     D: tl.constexpr,
     BD: tl.constexpr,
     BT: tl.constexpr,
@@ -60,7 +63,7 @@ def l2norm_fwd_kernel(
     col_idx = tl.arange(0, BD)[None, :]
     cmask = col_idx < D
     mask = xmask & cmask
-    x = tl.load(X + col_idx + D * row_idx, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(X + col_idx + stride_x * row_idx, mask=mask, other=0.0).to(tl.float32)
     sumsq = tl.sum(tl.where(xmask, x * x, 0.0), axis=1)
     rstd = tl.rsqrt(sumsq + eps)
     y = x * rstd[:, None]
@@ -81,7 +84,7 @@ def l2norm_fwd(
     Forward pass for L2 normalization.
 
     Args:
-        x: Input tensor of shape ``[..., D]``.
+        x: Input tensor of shape ``[..., D]``. The last dim must have stride 1.
         eps: Numerical-stability constant. Default ``1e-6``.
         output_dtype: Output dtype. ``None`` (default) keeps input dtype.
         need_rstd: If ``True``, also return the per-row reciprocal-std
@@ -91,13 +94,15 @@ def l2norm_fwd(
         ``(y, rstd)`` where ``rstd`` is ``None`` when ``need_rstd=False``.
     """
     x_shape_og = x.shape
-    x = x.view(-1, x.shape[-1])
-    if output_dtype is None:
-        y = torch.empty_like(x)
-    else:
-        y = torch.empty_like(x, dtype=output_dtype)
-    assert y.stride(-1) == 1
+    # The kernels take the row stride of x, so strided views need no copy.
+    x = x.reshape(-1, x.shape[-1])
+    assert x.stride(-1) == 1, "l2norm_fwd expects a unit stride on the last dim"
     T, D = x.shape[0], x.shape[-1]
+    y = torch.empty(
+        (T, D),
+        dtype=x.dtype if output_dtype is None else output_dtype,
+        device=x.device,
+    )
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
     if D > BD:
@@ -116,6 +121,7 @@ def l2norm_fwd(
             rstd,
             eps,
             T,
+            x.stride(0),
             D,
             BD,
             BT,
@@ -128,6 +134,7 @@ def l2norm_fwd(
             y,
             rstd,
             eps,
+            x.stride(0),
             D,
             BD,
             STORE_RSTD=need_rstd,
