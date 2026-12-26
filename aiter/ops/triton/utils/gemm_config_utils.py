@@ -190,6 +190,13 @@ def get_gemm_config(
     return _copy_gemm_config(config), is_tuned
 
 
+@functools.lru_cache(maxsize=64 if USE_LRU_CACHE else 0)
+def has_gemm_config(config_name: str, backend: str = "triton") -> bool:
+    """Return whether the running architecture ships this optional family."""
+    cfg_dir = resolve_config_dir("gemm", config_name, backend=backend)
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) is not None
+
+
 def add_default_gemm_config_params(config: dict) -> dict:
     """
     this fn ensures that all configs have required default values.
