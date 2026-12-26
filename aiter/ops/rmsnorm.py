@@ -72,11 +72,33 @@ def _check(input: Tensor, weight: Tensor, allow_row_stride: bool = False):
     assert weight.dtype == input.dtype, "rms_norm_opus: weight dtype must match input"
     # allow_row_stride: row-contiguous is enough (kernel takes a row stride); else fully contiguous.
     if allow_row_stride:
-        assert input.stride(-1) == 1, "rms_norm_opus: last dim must be contiguous"
+        assert (
+            input.stride(-1) == 1 or input.shape[-1] == 1
+        ), "rms_norm_opus: last dim must be contiguous"
     else:
         assert input.is_contiguous(), "rms_norm_opus: contiguous only"
     assert weight.is_contiguous(), "rms_norm_opus: weight must be contiguous"
     assert weight.shape[-1] == input.shape[-1], "rms_norm_opus: weight length != hidden"
+
+
+def _opus_row_stride(input: Tensor) -> int | None:
+    """Return the flat row stride if `input` matches `row * in_s + col`, else None."""
+    hidden = input.shape[-1]
+    if input.is_contiguous() or input.numel() == 0:
+        return hidden
+    if hidden > 1 and input.stride(-1) != 1:
+        return None
+    in_s: int | None = None
+    expected: int | None = None
+    for size, stride in zip(reversed(input.shape[:-1]), reversed(input.stride()[:-1])):
+        if size == 1:
+            continue
+        if in_s is None:
+            in_s = stride
+        elif stride != expected:
+            return None
+        expected = stride * size
+    return hidden if in_s is None else in_s
 
 
 def rms_norm_opus(
@@ -89,12 +111,12 @@ def rms_norm_opus(
 ) -> None:
     """out = rmsnorm(input) * (weight [+ 1 if gemma_norm]) (fp32 accumulate)."""
     hidden = input.shape[-1]
-    # The kernel takes a row stride, so a 2-D row-strided view (e.g. a torch.split slice)
-    # needs no copy; anything else non-contiguous is materialized.
-    row_strided_2d = input.dim() == 2 and input.stride(-1) == 1
-    if not (input.is_contiguous() or row_strided_2d):
+    # Kernel addresses row r at r * in_s + col; keep zero-copy whenever one flat
+    # row stride matches every element, otherwise materialize.
+    in_s = _opus_row_stride(input)
+    if in_s is None:
         input = input.contiguous()
-    in_s = input.stride(-2) if input.dim() >= 2 else hidden
+        in_s = hidden
     _check(input, weight, allow_row_stride=True)
     assert out.dtype == input.dtype and out.is_contiguous(), "rms_norm_opus: bad out"
     rows = input.numel() // hidden
@@ -166,10 +188,12 @@ def rmsnorm2d_fwd_with_add_opus(
     path vLLM/SGLang/ATOM call, so staging copies were a ~2x regression.
     """
     hidden = input.shape[-1]
-    # kernel takes an input row stride; only a non-unit last-dim stride needs materializing.
-    if input.stride(-1) != 1:
+    # Kernel addresses row r at r * in_s + col; keep zero-copy whenever one flat
+    # row stride matches every element, otherwise materialize.
+    in_s = _opus_row_stride(input)
+    if in_s is None:
         input = input.contiguous()
-    in_s = input.stride(-2) if input.dim() >= 2 else hidden
+        in_s = hidden
     _check(input, weight, allow_row_stride=True)
     assert (
         out.dtype == input.dtype and out.is_contiguous()

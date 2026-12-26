@@ -352,6 +352,98 @@ def test_rmsnorm_hip_refuses_partial_words():
             assert bool((buf == g).all()), f"[row bound] {name}, n = {n}: wrote {what}"
 
 
+def test_rmsnorm2d_opus_strided():
+    """OPUS rms_norm / rmsnorm2d_fwd_with_add handle strided and size-1-axis views.
+
+    Both wrappers pass a single row stride in_s: any layout matching row * in_s + col
+    stays zero-copy (ignoring non-canonical strides on size-1 axes), and all other
+    non-contiguous views are materialized.
+    """
+    eps = 1e-5
+    bf16, fp32 = dtypes.bf16, dtypes.fp32
+    cases = (
+        (
+            "3d slice",
+            torch.randn((4, 5, 16), dtype=bf16, device="cuda")[:, :2, :],
+            True,
+        ),
+        (
+            "3d transpose",
+            torch.randn((2, 4, 16), dtype=bf16, device="cuda").transpose(0, 1),
+            False,
+        ),
+        (
+            "3d size1 transpose",
+            torch.randn((1, 4, 16), dtype=bf16, device="cuda").transpose(0, 1),
+            True,
+        ),
+        (
+            "3d size1 stride0",
+            torch.randn((4, 1, 16), dtype=bf16, device="cuda").as_strided(
+                (4, 1, 16), (16, 0, 1)
+            ),
+            True,
+        ),
+        (
+            "hidden1 transpose",
+            torch.randn((1, 4), dtype=bf16, device="cuda").transpose(0, 1),
+            True,
+        ),
+        (
+            "3d last-dim slice",
+            torch.randn((2, 4, 32), dtype=bf16, device="cuda")[:, :, :16],
+            True,
+        ),
+        (
+            "3d leading-size1 slice",
+            torch.randn((1, 4, 32), dtype=bf16, device="cuda")[:, :, :16],
+            True,
+        ),
+        (
+            "2d fp32 row-strided",
+            torch.randn((4, 32), dtype=fp32, device="cuda")[:, :16],
+            True,
+        ),
+    )
+    for label, x, call_rms_norm in cases:
+        hidden = x.shape[-1]
+        atol = 1e-4 if x.dtype == fp32 else 0.03
+        w = torch.randn(hidden, dtype=x.dtype, device="cuda")
+        res = torch.randn(x.shape, dtype=x.dtype, device="cuda")
+        out = torch.full(x.shape, float("nan"), dtype=x.dtype, device="cuda")
+        res_out = torch.full(x.shape, float("nan"), dtype=x.dtype, device="cuda")
+        aiter.rmsnorm2d_fwd_with_add(out, x, res, res_out, w, eps)
+        added = x.float() + res.float()
+        ref_add = F.rms_norm(added, (hidden,), w.float(), eps)
+        for name, got, expected in (
+            ("add out", out, ref_add),
+            ("add residual_out", res_out, added),
+        ):
+            err = checkAllclose(
+                expected,
+                got.float(),
+                atol=atol,
+                tol_err_ratio=0,
+                msg=f"[{label}] {name}",
+            )
+            assert err == 0, f"[{label}] {name}"
+
+        ref_plain = F.rms_norm(x.float(), (hidden,), w.float(), eps)
+        if call_rms_norm:
+            out_plain = aiter.rms_norm(x, w, eps)
+        else:
+            out_plain = torch.full(x.shape, float("nan"), dtype=x.dtype, device="cuda")
+            aiter.rms_norm_cu(out_plain, x, w, eps)
+        err = checkAllclose(
+            ref_plain,
+            out_plain.float(),
+            atol=atol,
+            tol_err_ratio=0,
+            msg=f"[{label}] plain out",
+        )
+        assert err == 0, f"[{label}] plain out"
+
+
 def test_rmsnorm2d_fuseAdd_deterministic(dtype, m, n, runs=5):
     """The block reduction does not race: repeated calls on the same inputs agree bit for bit."""
     x = torch.randn((m, n), dtype=dtype, device="cuda")
@@ -591,6 +683,7 @@ def main():
         test_rmsnorm2d_row_bound(dtype, 7, 769)  # the shape reported in #5044
         test_rmsnorm2d_fuseAdd_deterministic(dtype, 8192, 65536)
     test_rmsnorm_hip_refuses_partial_words()
+    test_rmsnorm2d_opus_strided()
 
     print("\nstart plain rms_norm test")
     l_n_plain = (
