@@ -19,9 +19,18 @@ from aiter.jit.utils.build_targets import (
     is_gfx1250_family,
     torch_processor_count_to_cu,
 )
+from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 
 class TestBuildTargetArchitecture(unittest.TestCase):
+    def test_gfx908_offline_build_target(self):
+        with mock.patch.dict(os.environ, {"GPU_ARCHS": "gfx908"}, clear=True):
+            self.assertEqual(get_build_targets_env(), [("gfx908", 120)])
+
+    def test_gfx908_lds_capacity(self):
+        self.assertEqual(get_lds_capacity_bytes("gfx908"), 64 * 1024)
+        self.assertEqual(get_lds_capacity_bytes("gfx908:sramecc+:xnack-"), 64 * 1024)
+
     def test_gfx1250_strict_offline_build_target(self):
         with mock.patch.dict(os.environ, {"GPU_ARCHS": "gfx1250-strict"}, clear=True):
             self.assertEqual(get_build_targets_env(), [("gfx1250-strict", 256)])
@@ -82,6 +91,7 @@ class TestBuildTargetArchitecture(unittest.TestCase):
                 )
 
     def test_cdna_count_is_unchanged(self):
+        self.assertEqual(torch_processor_count_to_cu("gfx908", 120), 120)
         self.assertEqual(torch_processor_count_to_cu("gfx942", 304), 304)
 
 
