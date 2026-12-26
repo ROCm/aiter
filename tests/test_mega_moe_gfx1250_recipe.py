@@ -1356,10 +1356,10 @@ def test_ep16_profile_limits(monkeypatch, profile, limit):
         assert slots[-1][1] == min(limit, cap) * 16 == mk.slots_cap(cfg)
         assert slots[-1][2]["tile_m"] == 64
         assert mk._reads_placed(slots[-1][2], cfg)
-        assert mk.slots_regions(cfg)["slots_rows"] == 24 * mk.slots_cap(
-            cfg
-        ) * mk.wire_row(cfg)
+        rows, _ = mk.slots_row_regions(cfg)
+        assert mk.slots_regions(cfg)[rows] == 24 * mk.slots_cap(cfg) * mk.wire_row(cfg)
         compact = mk.compact_variants(cfg)
+        assert rows == ("disp_out" if compact else "slots_rows")
         if cap > limit:
             assert compact[0][:2] == (limit * 16, cap * 16)
         else:

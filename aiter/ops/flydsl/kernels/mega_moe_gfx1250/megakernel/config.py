@@ -1234,6 +1234,16 @@ def compact_row_regions() -> tuple:
     return "disp_out", "ep_rowmap"
 
 
+def slots_row_regions(config) -> tuple:
+    """slots' wire rows and rowmap: compact's when the instance has it, else
+    its own. A rank writes a peer's rows only after its own previous launch
+    ended, which needed that peer's close (the staged combine: its GEMM2),
+    past the peer's last read of them, whichever layout that launch had."""
+    if compact_reason(config) is None:
+        return compact_row_regions()
+    return "slots_rows", "slots_rowmap"
+
+
 def wire_row(config) -> int:
     h = config.hidden_dim
     return (h // 2 + h // 32 + 127) // 128 * 128
@@ -1244,9 +1254,10 @@ def slots_regions(config) -> dict:
     if slots_reason(config) is not None:
         return {}
     epr, cap = config.experts_per_rank, slots_cap(config)
+    rows, rowmap = slots_row_regions(config)
     regions = {
-        "slots_rows": epr * cap * wire_row(config),
-        "slots_rowmap": epr * cap * 8,
+        rows: epr * cap * wire_row(config),
+        rowmap: epr * cap * 8,
     }
     for i in range(len(slots_variants(config))):
         regions[slots_ctl_region(i)] = ctl_arena_bytes(

@@ -212,6 +212,7 @@ class _EpDispatcher:
         shared_experts=None,
         shared_add=False,
         routed_scale=1.0,
+        next_eps=None,
     ) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)
         mk = self.megakernel_for(recv_token_bound)
@@ -222,6 +223,7 @@ class _EpDispatcher:
                 shared_experts=shared_experts,
                 shared_add=shared_add,
                 routed_scale=routed_scale,
+                next_eps=next_eps if mk.fuses_norm(shared_experts) else None,
             )
 
     def close(self):

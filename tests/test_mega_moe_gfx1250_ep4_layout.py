@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: MIT
 """DSV4.1 EP4 routing hint: test the shared receive bounds without a GPU."""
 
+from types import SimpleNamespace
+
 import pytest
 from mori_stand_in import install_mori_stand_in
 
 pytest.importorskip("flydsl")
 install_mori_stand_in()
 
+import torch
+
 from aiter import ActivationType, QuantType
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as MM
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
 
 
 def _config(cap, world=4):
@@ -79,3 +84,47 @@ def test_other_layouts_unchanged(monkeypatch, cap, world, loc):
     before = mk.slots_variants(cfg), mk.compact_variants(cfg)
     monkeypatch.setenv("AITER_EP4_SKEWED", "1")
     assert (mk.slots_variants(cfg), mk.compact_variants(cfg)) == before
+
+
+def test_slots_share_compact_rows(monkeypatch):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    monkeypatch.delenv("AITER_EP4_SKEWED", raising=False)
+    cfg = _config(32768)
+    assert mk.slots_row_regions(cfg) == mk.compact_row_regions()
+    regions = mk.slots_regions(cfg)
+    assert "slots_rows" not in regions and "slots_rowmap" not in regions
+    assert regions["disp_out"] == 96 * mk.slots_cap(cfg) * mk.wire_row(cfg)
+    # An instance without compact keeps its own rows.
+    monkeypatch.setattr(mk, "compact_reason", lambda config: "off")
+    assert mk.slots_row_regions(cfg) == ("slots_rows", "slots_rowmap")
+
+
+def test_scratch_keeps_the_largest_buffer():
+    res = SimpleNamespace()
+    small, large = (host._Scratch(res, "cpu") for _ in range(2))
+    small.reserve("a2", 64)
+    large.reserve("a2", 256)
+    small.reserve("a2", 64)
+    assert small.ptr("a2") == large.ptr("a2")
+    assert small.buffers["a2"].numel() == 256
+    other = host._Scratch(SimpleNamespace(), "cpu")
+    assert not other.buffers
+
+
+def test_next_norm_arguments():
+    x = torch.zeros(4, 1024, dtype=torch.bfloat16)
+    residual, x_out, xn_out = (torch.zeros_like(x) for _ in range(3))
+    weight = torch.ones(1024, dtype=torch.bfloat16)
+    mega = object.__new__(MM.MegaMoEGfx1250)
+    mega._check_next_norm(x, (residual, weight, 1e-6, x_out, xn_out))
+    mega._check_next_norm(x, (residual, weight, 1e-6, residual, xn_out))
+    for bad in (
+        (residual, weight, 1e-6, x_out, x_out),
+        (residual, weight, 1e-6, x_out, residual),
+        (residual.float(), weight, 1e-6, x_out, xn_out),
+        (residual, weight[:512], 1e-6, x_out, xn_out),
+        (residual[:2], weight, 1e-6, x_out, xn_out),
+    ):
+        with pytest.raises(ValueError, match="next_norm"):
+            mega._check_next_norm(x, bad)

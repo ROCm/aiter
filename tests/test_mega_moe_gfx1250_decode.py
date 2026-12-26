@@ -198,7 +198,7 @@ def _kernel(fits, tile=None):
     k._activation = lambda: (3, float("inf"))
     k.compiled = []
 
-    def build(stage1_act, placed, shared, routed_scale, external_add):
+    def build(stage1_act, placed, shared, routed_scale, external_add, next_eps):
         return dict(k.pipeline_tile())  # the "launcher" carries its tile
 
     k._build = build
@@ -290,7 +290,7 @@ def test_shared_lds_fallback_at_trace_time(monkeypatch, warm_plain_first):
     k = _kernel(None)
     calls, barriers = [], []
     k.res.arena._communicator.barrier = lambda: barriers.append(True)
-    k._build = lambda act, placed, shared, scale, external_add: shared
+    k._build = lambda act, placed, shared, scale, external_add, eps: shared
     tuned = (128, 256, 128, 3, 2)
     spec = (1, 3072, 0.0, tuned, False, 24, True, True)
 
@@ -360,10 +360,13 @@ def test_staged_warmup_does_not_read_device_betas():
 def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
     k = _kernel(None)
     k.config = _k3(8, shared=0)
-    k.ctl = k.a2 = k.a2_scale = k.route = torch.empty(16, dtype=torch.uint8)
+    k.ctl = torch.empty(16, dtype=torch.uint8)
+    k.scratch = SimpleNamespace(ptr=lambda name: k.ctl.data_ptr())
     k.rows = 128
     k.res.arena.handle = 4096
-    k._build = lambda act, placed, shared, scale, add: (placed, shared, scale, add)
+    k._build = lambda act, placed, shared, scale, add, eps: (
+        (placed, shared, scale, add) if eps is None else (placed, shared, eps)
+    )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: 0)
     monkeypatch.setattr(
@@ -406,6 +409,13 @@ def test_warmup_compiles_actual_placement_and_shared_variant(monkeypatch):
         (placed, spec, 1.0, False),
         (placed, spec, 2.0, False),
     ]
+    # Internal shared experts keep the separate norm; hidden 3584 does too.
+    mega.warmup_compact_plan(1536, weights=weights, next_norm_eps=1e-6)
+    assert len(k.compiled) == 5
+    monkeypatch.setattr(k, "fuses_norm", lambda se=None: se is None)
+    for _ in range(2):
+        mega.warmup_compact_plan(1536, weights=weights, next_norm_eps=1e-6)
+    assert k.compiled[5:] == [(placed, (), 1e-6)]
     with pytest.raises(ValueError, match="mutually exclusive"):
         mega.warmup_compact_plan(1536, shared_experts=se, shared_add=True)
     assert mega._situ_cached == (4, 25)
