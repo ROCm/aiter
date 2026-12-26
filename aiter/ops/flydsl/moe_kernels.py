@@ -1037,6 +1037,8 @@ def compile_flydsl_moe_stage1(
     per_token: bool = False,
     *,
     _pt_n16: bool = False,
+    _pt_split_tokens: int = 0,
+    _pt_k128: bool = False,
     ptpc_k_padded: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
@@ -1113,6 +1115,12 @@ def compile_flydsl_moe_stage1(
             **({"per_token": True} if per_token else {}),
             **({"ptpc_k_padded": True} if per_token and ptpc_k_padded else {}),
             **({"_pt_n16": True} if per_token and _pt_n16 else {}),
+            **(
+                {"_pt_split_tokens": _pt_split_tokens}
+                if per_token and _pt_split_tokens
+                else {}
+            ),
+            **({"_pt_k128": True} if per_token and _pt_k128 else {}),
         )
     else:
         raise ValueError(
@@ -1147,6 +1155,8 @@ def compile_flydsl_moe_stage2(
     mode: str = "atomic",
     use_global_a: bool = True,
     per_token: bool = False,
+    *,
+    _pt_reduce_tokens: int = 0,
 ):
     """Compile stage2 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W) down-proj: build the ported gemm2
@@ -1201,8 +1211,8 @@ def compile_flydsl_moe_stage2(
             cu_num_mul=cu_num_mul,
             # Forward `b_nt` and `xcd_swizzle` from the kernel-name parser
             # so callers parsing the `_bnt{N}` / `_xcd{N}` registry suffixes
-            # don't need per-dtype special cases. This builder ignores
-            # `b_nt`; `xcd_swizzle` selects the XCD workgroup remap.
+            # don't need per-dtype special cases. The fused per-token
+            # reduction honors `b_nt` for the weight loads.
             b_nt=b_nt,
             xcd_swizzle=xcd_swizzle,
             num_xcds=num_xcds,
@@ -1212,6 +1222,11 @@ def compile_flydsl_moe_stage2(
             # Only the per_Token kernels carry the key, so every other
             # kernel's cache entry is unchanged.
             **({"per_token": True} if per_token else {}),
+            **(
+                {"_pt_reduce_tokens": _pt_reduce_tokens}
+                if per_token and _pt_reduce_tokens
+                else {}
+            ),
         )
     else:
         raise ValueError(
@@ -1917,17 +1932,8 @@ def flydsl_silu_and_mul_interleaved(
     )
 
 
-def _pt_stage1_underfilled(device, w1_rows, inter_dim_pad, tile_n, grid_y, persist_m):
+def _pt_gfx950_256(device):
     from aiter.jit.utils import chip_info
-
-    from .kernels.mixed_moe_gemm_2stage_common import _stage1_grid_x
-    from .moe_common import GateMode
-
-    # Use the launcher's bounds, including the skipped columns and persistent blocks.
-    gx = _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, GateMode.SEPARATED)
-    gy = (grid_y + persist_m - 1) // persist_m
-    if not 0 < gx * gy < 256:
-        return False
 
     if os.getenv("AITER_AOT_REPLAY") == "1":
         return chip_info.get_gfx_runtime() == "gfx950" and chip_info.get_cu_num() == 256
@@ -1935,6 +1941,41 @@ def _pt_stage1_underfilled(device, w1_rows, inter_dim_pad, tile_n, grid_y, persi
         device.type == "cuda"
         and chip_info.get_gfx_runtime_device(device.index) == "gfx950"
         and chip_info.get_cu_num_device(device.index) == 256
+    )
+
+
+def _pt_stage1_grid_size(w1_rows, inter_dim_pad, tile_n, grid_y, persist_m):
+    from .kernels.mixed_moe_gemm_2stage_common import _stage1_grid_x
+    from .moe_common import GateMode
+
+    # Use the launcher's bounds, including the skipped columns and persistent blocks.
+    gx = _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, GateMode.SEPARATED)
+    gy = (grid_y + persist_m - 1) // persist_m
+    return gx * gy
+
+
+def _pt_vector_inputs(x, w):
+    return (
+        x.element_size() == w.element_size() == 1
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and x.storage_offset() % 16 == w.storage_offset() % 16 == 0
+        and x.device == w.device
+    )
+
+
+def _pt_dense_buffers(x, w, sx, sw, out, ids, experts, valid):
+    # The compact kernels use vector loads for X/W and flat descriptors
+    # for the scales and routing metadata. Keep these checks capture-safe.
+    return (
+        _pt_vector_inputs(x, w)
+        and out.dtype == torch.bfloat16
+        and ids.dtype == experts.dtype == valid.dtype == torch.int32
+        and valid.numel() > 0
+        and all(
+            t.device == x.device and t.is_contiguous()
+            for t in (sx, sw, out, ids, experts, valid)
+        )
     )
 
 
@@ -2289,17 +2330,27 @@ def _flydsl_moe_stage1_impl(
     use_mx_gemm = b_dtype in ("fp4", "fp8")
     pt_k_tail = per_token and model_dim % tile_k != 0
     if pt_k_tail:
-        # The kernel walks K in whole tile_k tiles (klen // tile_k), so a K tail
-        # would be dropped: zero-pad X and the preshuffled W1 to the next tile
-        # (fp8 byte 0x00 is 0.0). Not cached: the cache key is the data pointer,
-        # which a new weight can reuse. Copying the entire W1 tensor for
-        # every call can dominate latency for small batches.
-        _k_delta = tile_k - model_dim % tile_k
-        a = _mxscale_zero_pad_last(a, _k_delta)
-        w1 = _mxscale_pad_weight_k(
-            w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
+        from .kernels.mixed_moe_gemm_2stage_common import _pt_direct_k128
+
+        # A K128 step covers two complete shuffled K64 cells at the original
+        # row stride of both operands.
+        pt_k128 = (
+            use_async_copy
+            and k_wave == 1
+            and not model_dim_pad
+            and _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k)
+            and _pt_vector_inputs(a, w1)
+            and w1.shape == (E, 2 * inter_dim, model_dim)
+            and _pt_gfx950_256(dev)
         )
-        model_dim += _k_delta
+        if not pt_k128:
+            # Storage may be reused, so rebuild the padded operands on each call.
+            _k_delta = tile_k - model_dim % tile_k
+            a = _mxscale_zero_pad_last(a, _k_delta)
+            w1 = _mxscale_pad_weight_k(
+                w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
+            )
+            model_dim += _k_delta
     _n_in = inter_dim * 2 if use_mx_gemm else inter_dim
     _k_in = model_dim
     _swiglu_limit_val = runtime_swiglu_limit(swiglu_limit, act)
@@ -2416,7 +2467,12 @@ def _flydsl_moe_stage1_impl(
                 f"{None if w1_scale is None else (w1_scale.dtype, tuple(w1_scale.shape))}"
             )
         compile_kwargs["per_token"] = True
-        if (
+        if pt_k_tail:
+            if pt_k128:
+                compile_kwargs["_pt_k128"] = True
+            else:
+                compile_kwargs["ptpc_k_padded"] = True
+        elif (
             use_async_copy
             and out_dtype == "bf16"
             and act == "silu"
@@ -2425,15 +2481,37 @@ def _flydsl_moe_stage1_impl(
             and tile_k == 256
             and k_wave == 1
             and model_dim >= tile_k
-            and not pt_k_tail
             and not model_dim_pad
-            and _pt_stage1_underfilled(
-                dev, _n_in, inter_dim_pad, tile_n, _grid_y, _persist_m
-            )
         ):
-            compile_kwargs["_pt_n16"] = True
-        elif pt_k_tail:
-            compile_kwargs["ptpc_k_padded"] = True
+            grid = _pt_stage1_grid_size(
+                _n_in, inter_dim_pad, tile_n, _grid_y, _persist_m
+            )
+            if 0 < grid < 256 and _pt_gfx950_256(dev):
+                compile_kwargs["_pt_n16"] = True
+                # Two waves per N16 supply at least one wave per SIMD
+                # across the device without replicating the input tile.
+                if (
+                    2 * grid >= 256
+                    and tile_n == 64
+                    and inter_dim % tile_n == 0
+                    and _persist_m == 1
+                    and sorted_weights is None
+                    and 0 < token_num <= 16
+                    and w1.shape == (E, 2 * inter_dim, model_dim)
+                    and out.numel() == token_num * topk * inter_dim
+                    and out.storage_offset() % 4 == 0
+                    and _pt_dense_buffers(
+                        a,
+                        w1,
+                        flat_a_scale,
+                        flat_w_scale,
+                        out,
+                        sorted_token_ids,
+                        sorted_expert_ids,
+                        num_valid_ids,
+                    )
+                ):
+                    compile_kwargs["_pt_split_tokens"] = int(token_num)
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
@@ -2893,6 +2971,22 @@ def _flydsl_moe_stage2_impl(
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[2]
 
+    # Check the requested mode and K tile before applying runtime overrides.
+    pt_fused = False
+    if per_token and mode == "reduce":
+        from .kernels.mixed_moe_gemm_2stage_common import _pt_gemm2_reduce_shape
+
+        pt_fused = (
+            expert_mask is None
+            and not skip_dropped_routes
+            and not use_valid_token_count
+            and not model_dim_pad
+            and not inter_dim_pad
+            and _pt_gemm2_reduce_shape(
+                token_num, model_dim, inter_dim, E, topk, tile_m, sort_block_m, tile_k
+            )
+        )
+
     if stage2_fp8 is None:
         stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
     mode = resolve_flydsl_stage2_mode(
@@ -2991,7 +3085,32 @@ def _flydsl_moe_stage2_impl(
     )
     _s2_gemm_out_dtype = "fp8" if _s2_fp8_inter else out_dtype
 
-    if not accumulate:
+    if pt_fused:
+        pt_fused = (
+            _s2_gemm_out_dtype == "bf16"
+            and inter_states.shape[1] == topk
+            and w2.shape == (E, model_dim, inter_dim)
+            and out.numel() == token_num * model_dim
+            and sw.dtype == torch.float32
+            and sw.device == dev
+            and sw.is_contiguous()
+            and _pt_dense_buffers(
+                inter_states,
+                w2,
+                flat_a_scale,
+                flat_w_scale,
+                out,
+                sorted_token_ids,
+                sorted_expert_ids,
+                num_valid_ids,
+            )
+            and _pt_gfx950_256(dev)
+        )
+    if pt_fused:
+        # The fused launcher takes the physical row capacity in place of
+        # the expert block count. The live row count stays on the device.
+        m_blocks = min(m_blocks * _sbm, sorted_token_ids.numel(), sw.numel())
+    elif not accumulate:
         if return_per_slot:
             target = out.view(-1)
         else:
@@ -3103,9 +3222,12 @@ def _flydsl_moe_stage2_impl(
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
         **({"per_token": True} if per_token else {}),
+        **({"_pt_reduce_tokens": int(token_num)} if pt_fused else {}),
     )
     _run_compiled(exe, args)
 
+    if pt_fused:
+        return out
     if not accumulate:
         use_mask = expert_mask is not None
         if use_mask and topk_ids is None:
