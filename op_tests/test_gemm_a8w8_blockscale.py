@@ -5,6 +5,7 @@ import argparse
 import os
 import sys
 import threading
+from unittest import mock
 
 # Add parent directory to path to ensure we use local aiter module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -19,7 +20,9 @@ import aiter
 from aiter import benchmark_data_init as bench_init
 from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
+from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.ops import gemm_op_a8w8
 from aiter.ops.gemm_op_a8w8 import (
     gemm_a8w8_blockscale_bpreshuffle_cktile,
     gemm_a8w8_blockscale_ck,
@@ -478,6 +481,37 @@ def test_blockscale_batch_invariance(n, k):
     assert err <= baseline
 
 
+def test_skinny_route(n, k, lo, hi):
+    """Calls with lo to hi rows run gemm_a8w8_blockscale_skinny with the bits of
+    the CK route; other calls stay on that route."""
+    torch.manual_seed(0)
+    x = torch.randn(hi + 1, k, device="cuda").to(dtypes.fp8)
+    weight = torch.randn(n, k, device="cuda").to(dtypes.fp8)
+    x_scale = torch.rand(hi + 1, k // 128, device="cuda") + 0.5
+    w_scale = torch.rand((n + 127) // 128, k // 128, device="cuda") + 0.5
+    op = gemm_op_a8w8.gemm_a8w8_blockscale_skinny
+
+    def run(m, **kwargs):
+        return aiter.gemm_a8w8_blockscale(x[:m], weight, x_scale[:m], w_scale, **kwargs)
+
+    for m, deterministic, routed in (
+        (lo, False, True),
+        (hi, False, True),
+        (hi + 1, False, False),
+        (hi, True, False),
+    ):
+        with mock.patch.object(
+            gemm_op_a8w8, "gemm_a8w8_blockscale_skinny", wraps=op
+        ) as spy:
+            out = run(m, deterministic=deterministic)
+        assert spy.called == routed, f"M={m}, N={n}, K={k}, {deterministic=}"
+        if not routed:
+            continue
+        with mock.patch.object(gemm_op_a8w8, "BLOCKSCALE_SKINNY_NKM", {}):
+            ref = run(m)
+        assert torch.equal(out, ref), f"M={m}, N={n}, K={k}"
+
+
 def test_splitk_correctness(m=4, n=2112, k=7168, dtype=dtypes.bf16, splitK=1):
     """Verify that splitK > 0 produces the same output as splitK=0 (within fp tolerance).
 
@@ -791,6 +825,9 @@ def main():
     if get_gfx() == "gfx942":
         for n, k in ((2048, 3072), (5120, 2048), (1024, 1024)):
             test_blockscale_batch_invariance(n, k)
+        if get_cu_num() == 304:
+            for shape in ((7168, 2048, 1, 16), (3072, 1536, 1, 32)):
+                test_skinny_route(*shape)
 
     if get_gfx() == "gfx950":
         print("\nRunning split-K determinism checks ...")
