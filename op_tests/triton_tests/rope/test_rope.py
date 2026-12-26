@@ -1005,6 +1005,158 @@ def test_rope_cached_thd_2c_bwd(
     torch.testing.assert_close(triton_out_y, torch_out_y, atol=1e-3, rtol=1e-1)
 
 
+# H=5 pads the grid to 8 heads. T=4 gives SPLIT_H_SIZE=1, T=8000 gives
+# SPLIT_H_SIZE=2. The two flag sets reach different masked stores: the first
+# copies the nope part (HAVE_NOPE and not INPLACE), the second writes into the
+# packed QKV tensor in place.
+_HEADS_NOT_POW2_T = [4, 8000]
+_HEADS_NOT_POW2_H = 5
+
+
+@pytest.mark.parametrize("T", _HEADS_NOT_POW2_T)
+@pytest.mark.parametrize(
+    "rotate_style, nope, nope_first, inplace",
+    [
+        pytest.param(RotateStyle.NEOX, True, True, False, id="neox-nope-outofplace"),
+        pytest.param(RotateStyle.GPTJ, False, False, True, id="gptj-inplace"),
+    ],
+)
+def test_rope_cached_thd_2c_fwd_should_not_change_v_when_heads_not_pow2(
+    T: int,
+    rotate_style: RotateStyle,
+    nope: bool,
+    nope_first: bool,
+    inplace: bool,
+):
+    """Q and K are views of a packed QKV tensor with equal head counts (#8140)."""
+    H = _HEADS_NOT_POW2_H
+    D = 64
+    x, y, _gx, _gy, freqs, positions, _offsets, cos, sin = generate_rope_inputs(
+        1,
+        T,
+        H,
+        1,
+        D,
+        cached=True,
+        reuse_freqs_front_part=True,
+        nope=nope,
+        pos=True,
+        offs=False,
+        two_inputs=True,
+        layout="thd",
+        dtype=torch.bfloat16,
+    )
+    v = torch.randn((T, H, D), dtype=torch.bfloat16, device="cuda")
+    qkv = torch.cat((x, y, v), dim=1)
+    q, k, v = qkv[:, :H], qkv[:, H : 2 * H], qkv[:, 2 * H :]
+    v_ref = v.clone()
+
+    ref_freqs = freqs[positions].squeeze(-2)
+    torch_out_q = ref_rope_sbhd_fwd(
+        q.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+    ).squeeze(0)
+    torch_out_k = ref_rope_sbhd_fwd(
+        k.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+    ).squeeze(0)
+
+    rope_fn = (
+        rope_cached_thd_positions_2c_fwd_inplace
+        if inplace
+        else rope_cached_thd_positions_2c_fwd
+    )
+    triton_out_q, triton_out_k = rope_fn(
+        q,
+        k,
+        cos,
+        sin,
+        positions,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+        transpose_output=False,
+    )
+
+    torch.testing.assert_close(triton_out_q, torch_out_q, atol=1e-3, rtol=1e-1)
+    torch.testing.assert_close(triton_out_k, torch_out_k, atol=1e-3, rtol=1e-1)
+    torch.testing.assert_close(v, v_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("T", _HEADS_NOT_POW2_T)
+@pytest.mark.parametrize(
+    "rotate_style, nope, nope_first",
+    [
+        pytest.param(RotateStyle.NEOX, True, True, id="neox-nope"),
+        pytest.param(RotateStyle.GPTJ, False, False, id="gptj"),
+    ],
+)
+def test_rope_cached_thd_2c_bwd_should_match_ref_when_heads_not_pow2(
+    T: int,
+    rotate_style: RotateStyle,
+    nope: bool,
+    nope_first: bool,
+):
+    """Equal Q and K head counts that are not a power of two (#8140)."""
+    H = _HEADS_NOT_POW2_H
+    D = 64
+    x, y, gx, gy, freqs, positions, _offsets, cos, sin = generate_rope_inputs(
+        1,
+        T,
+        H,
+        1,
+        D,
+        cached=True,
+        reuse_freqs_front_part=True,
+        nope=nope,
+        pos=True,
+        offs=False,
+        two_inputs=True,
+        layout="thd",
+        dtype=torch.bfloat16,
+        bwd=True,
+    )
+
+    triton_out_x, triton_out_y = rope_cached_thd_positions_2c_bwd(
+        gx,
+        gy,
+        cos,
+        sin,
+        positions,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+        transpose_output=False,
+    )
+
+    ref_freqs = freqs[positions].squeeze(-2)
+    torch_fwd_x = ref_rope_sbhd_fwd(
+        x.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+    ).squeeze(0)
+    torch_fwd_y = ref_rope_sbhd_fwd(
+        y.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+    ).squeeze(0)
+    torch_fwd_x.backward(gx)
+    torch_fwd_y.backward(gy)
+
+    torch.testing.assert_close(triton_out_x, x.grad, atol=1e-3, rtol=1e-1)
+    torch.testing.assert_close(triton_out_y, y.grad, atol=1e-3, rtol=1e-1)
+
+
 @pytest.mark.parametrize("B", [1, 16, 57])
 @pytest.mark.parametrize("H", [1])
 @pytest.mark.parametrize("D", [64])  # TODO 256 with height/width =64 is too slow.
