@@ -584,6 +584,7 @@ _UA_POOL_FIELDS = [
 
 def _make_unified_attention_fn(
     window_size,
+    block_skip_threshold,
     shuffled_kv_cache,
     equal_seqlen_q,
     fp8_pv,
@@ -612,6 +613,7 @@ def _make_unified_attention_fn(
         max_seqlen_q,
         max_seqlen_k,
         softmax_scale,
+        skip_counter=None,
         **_,
     ):
         unified_attention(
@@ -619,6 +621,8 @@ def _make_unified_attention_fn(
             k=k,
             v=v,
             out=output,
+            block_skip_threshold=block_skip_threshold,
+            skip_counter=skip_counter,
             cu_seqlens_q=cu_seqlens_q,
             seqused_k=seqused_k,
             max_seqlen_q=max_seqlen_q,
@@ -794,6 +798,7 @@ def run_benchmark(custom, args):
         )
         kernel_fn = _make_unified_attention_fn(
             window_size,
+            args.block_skip_threshold,
             args.shuffled_kv_cache,
             args.equal_seqlen_q,
             args.fp8_pv,
@@ -810,6 +815,19 @@ def run_benchmark(custom, args):
         ms = bencher.bench(kernel_fn)
 
         sample = rot_bufs[0]
+        shape_str = f"(B={BATCH}, HQ={HQ}, HK={HK}, SQ={N_CTX_Q}, SK={N_CTX_K}, D={D_HEAD}, DV={D_HEAD_V})"
+        if args.block_skip_threshold > 0:
+            # One untimed call, so the counter's atomics are not timed.
+            counter = torch.zeros(2, dtype=torch.int64, device="cuda")
+            kernel_fn(**sample, skip_counter=counter)
+            visited, elided = counter.tolist()
+            logger.info(
+                "BLASST threshold=%s tiles elided=%s/%s %s",
+                args.block_skip_threshold,
+                elided,
+                visited if visited else "0 (not 2D)",
+                shape_str,
+            )
         if args.test:
             kernel_fn(**sample)
             ref_q, ref_q_descale = _ref_q(
@@ -839,7 +857,6 @@ def run_benchmark(custom, args):
             out_f32 = sample["output"].to(torch.float32)
             ref_f32 = ref_output.to(torch.float32)
             max_diff = torch.max(torch.abs(out_f32 - ref_f32)).item()
-            shape_str = f"(B={BATCH}, HQ={HQ}, HK={HK}, SQ={N_CTX_Q}, SK={N_CTX_K}, D={D_HEAD}, DV={D_HEAD_V})"
             try:
                 torch.testing.assert_close(out_f32, ref_f32, atol=atol, rtol=rtol)
                 print(f"  PASS {shape_str}  max_diff={max_diff:.6f}")
@@ -1049,6 +1066,12 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("-d", type=int, default=0, help="Q/K head size")
     parser.add_argument("-dv", type=int, default=0, help="V head size (defaults to -d)")
     parser.add_argument("-block_size", type=int, default=0, help="KV cache block size")
+    parser.add_argument(
+        "-block_skip_threshold",
+        type=float,
+        default=0.0,
+        help="BLASST block-skip threshold (0: disabled); prints the tile elision per shape",
+    )
     parser.add_argument(
         "-test",
         action="store_true",
