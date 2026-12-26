@@ -880,8 +880,7 @@ def _slots(
         slot = _read_slots(cfg, seg, off)
         valid = (k_pos < hi) if UNI_TILE else (slot >= 0)
         if HAS_INVALID:
-            if UNI_TILE:
-                valid = valid & (slot >= 0)
+            valid = valid & (slot >= 0) & (slot < seg.num_rows)
             # Invalid lanes gather a key this range attends anyway, so no load
             # needs a mask and the score mask drops them. Slot 0 is not safe:
             # it can hold NaN (the null block), which 0 * NaN carries into V.
@@ -898,6 +897,7 @@ def _first_valid_slot(cfg, seg, target, k, hi):
     rng_s = gl.arange(0, cfg.BLOCK_K, layout=SEARCH_L)
     while (target < 0) & (k < hi):
         first = _read_slots(cfg, seg, gl.minimum(k + rng_s, hi - 1))
+        first = gl.where((first >= 0) & (first < seg.num_rows), first, -1)
         target = gl.max(first, axis=0)
         k += cfg.BLOCK_K
     return target
@@ -1759,11 +1759,11 @@ def _dsv4_gather(
         cs0 = cs0.to(gl.int64)  # >2 GB cache: 64-bit gather offsets
     if cfg.HAS_INVALID:
         # as in _slots: sentinels gather the target, the score mask drops them
-        v_g = (k_start + k_rng_slot < seg_hi) & (s_g >= 0)
+        v_g = (k_start + k_rng_slot < seg_hi) & (s_g >= 0) & (s_g < seg.num_rows)
         s_g = gl.where(v_g, s_g, seg.target)
-        v_r = (k_start + k_rng_rope < seg_hi) & (s_r >= 0)
+        v_r = (k_start + k_rng_rope < seg_hi) & (s_r >= 0) & (s_r < seg.num_rows)
         s_r = gl.where(v_r, s_r, seg.target)
-        valid = (k_start + k_rng_col < seg_hi) & (s_c >= 0)
+        valid = (k_start + k_rng_col < seg_hi) & (s_c >= 0) & (s_c < seg.num_rows)
     else:
         valid = k_start + k_rng_col < seg_hi
     # carried as i32: a loop-carried i1 vector is repacked every iteration
@@ -1888,7 +1888,8 @@ def _dsv4_segment(
         if cfg.HAS_INVALID:
             # Sentinels gather the first tile's largest slot id; only an all-sentinel
             # first tile searches further.
-            target = _first_valid_slot(cfg, seg, gl.max(ids[0], axis=0), lo + BK, hi)
+            first = gl.where((ids[0] >= 0) & (ids[0] < seg.num_rows), ids[0], -1)
+            target = _first_valid_slot(cfg, seg, gl.max(first, axis=0), lo + BK, hi)
             n = gl.where(target < 0, 0, n)
             seg = _with_target(seg, target)
         if n > 0:
@@ -2738,7 +2739,7 @@ def _sparse_mla(
         else:
             m_final = m_pv
             l_final = l_pv
-        one_over_l = 1.0 / l_final
+        one_over_l = gl.where(l_final > 0.0, 1.0 / l_final, 0.0)
         out = acc * one_over_l[:, None]
         if INV_ROPE or OUT_MXFP8:
             # The epilogue works on 32 consecutive lanes per thread, so lane pairs

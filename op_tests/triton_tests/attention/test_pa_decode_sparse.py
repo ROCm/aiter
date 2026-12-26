@@ -648,6 +648,42 @@ def test_pa_decode_sparse_v4_unified_vs_2buff(T, H, kv_len, block_size, pooled):
     )
 
 
+@pytest.mark.parametrize("splits", [1, 3])
+def test_sparse_mla_packed_wide_ids(splits):
+    from aiter.ops.triton.attention import sparse_mla as smd
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    if get_arch() not in smd.PACKED_ARCHS:
+        pytest.skip("requires a packed-cache architecture")
+
+    torch.manual_seed(173)
+    cache, _ = make_packed_cache(128, 512, "fp8", page_size=64)
+    q = torch.randn(2, 32, 512, device="cuda", dtype=torch.bfloat16)
+    ids = torch.full((2, 128), -1, device="cuda", dtype=torch.int64)
+    ids[0, :4] = torch.tensor([3, 127, 2**32 + 5, -(2**32) + 7], device="cuda")
+    ids[1, 0] = 2**32 + 9
+    ptr = torch.tensor([0, 128, 256], device="cuda", dtype=torch.int32)
+    clean = torch.where((ids >= 0) & (ids < 128), ids, -1).int()
+
+    def run(indices):
+        return smd.sparse_mla_fwd(
+            q,
+            cache,
+            ptr,
+            indices.flatten(),
+            512**-0.5,
+            qk_rope_head_dim=64,
+            has_invalid=True,
+            kv_splits=splits,
+        )[0]
+
+    expected = run(clean)
+    actual = run(ids)
+    assert torch.count_nonzero(expected[0]) > 0
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual[1], torch.zeros_like(actual[1]), rtol=0, atol=0)
+
+
 def make_packed_cache(num_tokens, D, dtype, page_size=256, layout="trailer"):
     """Build a packed fp8 KV pool in one of the two DSv4 cache layouts.
 
