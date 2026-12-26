@@ -21,11 +21,16 @@ DIM = 4096
 SHAPES = ((288, 8, True), (288, 8, False), (60, 5, True))
 
 
-def _routes(gen, m, E, topk):
+def _routes(gen, m, E, topk, kind="holes"):
     ids = torch.rand((m, E), generator=gen, device="cuda").topk(topk, dim=1).indices
     ids = ids.to(dtypes.i32).contiguous()
-    ids[0, 0], ids[0, 1] = -1, E + 5
-    ids[m // 2, 3] = ids[m // 2, 2]
+    if kind == "holes":
+        ids[0, 0], ids[0, 1] = -1, E + 5
+        ids[m // 2, 3] = ids[m // 2, 2]
+    elif kind == "zeros":
+        ids.zero_()
+    else:
+        ids[:] = ids[0].clone()
     return ids, torch.rand((m, topk), generator=gen, device="cuda")
 
 
@@ -52,12 +57,13 @@ def test_route_bounds():
 
 def test_sort_quant():
     gen = torch.Generator(device="cuda").manual_seed(0)
-    for (E, topk, masked), unit, m in itertools.product(
-        SHAPES, (16, 32), (1, 2, 7, 16)
+    kinds = ("same experts", "zeros", "holes")
+    for (E, topk, masked), unit, m, kind in itertools.product(
+        SHAPES, (16, 32), (1, 2, 7, 16), kinds
     ):
-        where = f"M={m}, E={E}, topk={topk}, unit={unit}, masked={masked}"
+        where = f"M={m}, E={E}, topk={topk}, unit={unit}, masked={masked}, {kind}"
         x = torch.randn((m, DIM), generator=gen, device="cuda").to(dtypes.bf16)
-        (ids, w), mask = _routes(gen, m, E, topk), _mask(E, masked)
+        (ids, w), mask = _routes(gen, m, E, topk, kind), _mask(E, masked)
         dst = torch.ones_like(x) if m % 2 else None
         fused = functools.partial(
             sorting._fused_decode_sort_quant_fp8,
