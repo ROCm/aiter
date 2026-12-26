@@ -37,7 +37,11 @@ def _fused_softmax_step(
     # WMMA can seed a float accumulator, but cannot absorb descales
     # into the operands like MX MFMA. INT8 has an integer accumulator.
     bias_log2 = 126.94202 - ref
-    if q.dtype == tl.int8:
+    if scale is None:
+        # Q already carries the log2 scale. Seed WMMA in those units.
+        init = tl.broadcast_to(bias_log2[:, None], (q.shape[0], k.shape[0]))
+        x = tl.dot(q, tl.trans(k), acc=init)
+    elif q.dtype == tl.int8:
         dot = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32)
         x = dot * scale + bias_log2[:, None]
     else:
@@ -158,6 +162,7 @@ _repr = make_kernel_repr(
         "D",
         "FP8_V",
         "FUSED_SOFTMAX",
+        "PRESCALE_Q",
         "SCALED_QK",
         "VAR_DIVISOR",
         "FULL_N",
@@ -213,6 +218,7 @@ def _mha_v4_bf16_fwd(
     D: tl.constexpr,
     FP8_V: tl.constexpr,
     FUSED_SOFTMAX: tl.constexpr,
+    PRESCALE_Q: tl.constexpr,
     SCALED_QK: tl.constexpr,
     VAR_DIVISOR: tl.constexpr,
     FULL_N: tl.constexpr,
@@ -430,6 +436,8 @@ def _mha_v4_bf16_fwd(
         # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)
     elif FUSED_SOFTMAX:
+        if PRESCALE_Q:
+            q = (q.to(tl.float32) * scale).to(tl.bfloat16)
         end = N if FULL_N else N // BLOCK_N * BLOCK_N
         shift = tl.zeros((BLOCK_M,), tl.float32)
         for start in range(0, end, BLOCK_N):
@@ -440,7 +448,7 @@ def _mha_v4_bf16_fwd(
                 V,
                 kv[:, None] + d[None, :],
                 n,
-                scale,
+                None if PRESCALE_Q else scale,
                 acc,
                 maximum,
                 denom,
@@ -456,7 +464,7 @@ def _mha_v4_bf16_fwd(
                 V,
                 kv[:, None] + d[None, :],
                 end + n,
-                scale,
+                None if PRESCALE_Q else scale,
                 acc,
                 maximum,
                 denom,

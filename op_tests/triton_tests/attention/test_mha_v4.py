@@ -27,6 +27,42 @@ def make_inputs(batch, m, n, heads, kv_heads, head_dim=128):
     return rand(m, heads), rand(n, kv_heads), rand(n, kv_heads)
 
 
+def test_mha_v4_gfx1201_fused_bf16_long_rows():
+    from unittest.mock import patch
+
+    # One key in the final tile. Check both sides of a query tile boundary
+    # and the last row against FP32 without building a full score matrix.
+    torch.manual_seed(137)
+    q, k, v = [
+        torch.randn(1, 8193, 1, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    ]
+    v = v.to(torch.float8_e4m3fn)
+    rows = [0, 63, 64, 127, 128, 8192]
+    scores = (q[0, rows, 0].float() @ k[0, :, 0].float().T) * 128**-0.5
+    ref = scores.softmax(-1) @ v[0, :, 0].float()
+    unit = torch.ones(1, device="cuda")
+    with patch.dict("os.environ", AITER_MHA_V4_FUSED_SOFTMAX="1"):
+        out, lse = mha_v4_packed(
+            q,
+            k,
+            v,
+            unit,
+            unit,
+            unit,
+            AttentionFormat.BF16,
+            AttentionFormat.BF16,
+            AttentionFormat.FP8_E4M3,
+            AttentionScaleMode.NONE,
+            AttentionScaleMode.NONE,
+            AttentionScaleMode.F32_PER_TENSOR,
+            return_lse=True,
+        )
+    err = (out[0, rows, 0].float() - ref).norm(dim=-1)
+    assert torch.all(err < 0.05 * ref.norm(dim=-1))
+    torch.testing.assert_close(lse[0, 0, rows], scores.logsumexp(-1), atol=0.06, rtol=0)
+
+
 @pytest.mark.parametrize("qk_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 @pytest.mark.parametrize("group", [1, 2])
 def test_mha_v4_gfx1201_fused_rollback(qk_dtype, group):

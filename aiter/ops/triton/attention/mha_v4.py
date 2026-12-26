@@ -105,6 +105,16 @@ def _launch_bf16(
         and not thd
         and os.getenv(fused_flag) == "1"
     )
+    # Amortize one BF16 rounding of Q over long self-attention rows.
+    # Custom scales keep the original Q for rollback and LSE accuracy.
+    prescale_q = (
+        fused_softmax
+        and lut is None
+        and not scaled_qk
+        and m == n
+        and n >= 4096
+        and softmax_scale == d**-0.5
+    )
     if fused_softmax and q_tile == 64 and hk % 32 == 0:
         # Long 64x64 masks can be slower than the online reduction on gfx1201.
         fused_softmax = n < (24576 if scaled_qk else 12288)
@@ -215,6 +225,7 @@ def _launch_bf16(
             D=d,
             FP8_V=fp8_v,
             FUSED_SOFTMAX=fused_softmax,
+            PRESCALE_Q=prescale_q,
             SCALED_QK=scaled_qk,
             VAR_DIVISOR=(
                 SOL_ATTN_FP8_VAR_DIVISOR
