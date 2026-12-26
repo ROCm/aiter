@@ -3,6 +3,7 @@
 
 """Launch BF16 MHA v4 on gfx1201 with optional block-sparse indices."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -40,6 +41,7 @@ def _get_kernel(
     fp8_qk,
     range_cols,
     tilt,
+    fused_softmax,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -68,6 +70,7 @@ def _get_kernel(
         range_cols,
         tilt,
         _TILT_LOGIT_UNIT,
+        fused_softmax,
     )
 
 
@@ -120,7 +123,7 @@ def _launch_mha_v4_bf16(
     mean_k_var=None,
     pooled=None
 ):
-    """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
+    """Dense or block-sparse gfx1201 MHA v4 with optional LSE."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
     thd = cu_seqlens is not None
@@ -197,9 +200,21 @@ def _launch_mha_v4_bf16(
         or (not fp8_v and 1536 <= n <= 75600)
         or (q_tile == 64 and 4096 <= n <= 8192)
     )
+    fused_softmax = (
+        fp8_v
+        and hq == hk
+        and lut is None
+        and kv_splits == 1
+        and seqlens_k is None
+        and not causal_block
+        and not thd
+        and os.getenv("AITER_MHA_V4_FUSED_SOFTMAX") == "1"
+    )
     # The pooled pass increases register pressure. With many heads,
     # smaller workgroups can reuse LDS for both K and V.
-    if (
+    if fused_softmax:
+        tile = (128 if n % 64 else 256, 64, 16, 2)
+    elif (
         d == 256
         and m == n
         and 512 <= n <= 2048
@@ -288,6 +303,7 @@ def _launch_mha_v4_bf16(
             scaled_qk and q.dtype == torch.float8_e4m3fn,
             range_cols,
             tilt_shift is not None,
+            fused_softmax,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst

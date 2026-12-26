@@ -57,6 +57,7 @@ def build_mha_v4(
     range_cols,
     tilt,
     tilt_unit,
+    fused_softmax=False,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -86,11 +87,12 @@ def build_mha_v4(
     QK_DTYPE = fx.Int8 if int8_qk else fx.Float8E4M3FN if fp8_qk else fx.BFloat16
     ACC_DTYPE = fx.Int32 if int8_qk else fx.Float32
     FP8_V = fp8_v
+    FUSED_SOFTMAX = fused_softmax
     V_DTYPE = fx.Float8E4M3FN if FP8_V else fx.BFloat16
     NUM_S_ACCS = BLOCK_N // 16
     NUM_S_VALS = BLOCK_N // 2
-    # Four padding elements per row avoid bank conflicts in the transpose.
-    STRIDE = head_dim + 4
+    # Pad the K stride for byte WMMA or the original BF16 transpose.
+    STRIDE = head_dim + (16 if FUSED_SOFTMAX else 4)
     # Reusing the K tile for V halves the LDS footprint for 64-row
     # sparse blocks. Each phase must finish reading before the next store.
     # Separate 32-column tiles let the BF16 buffer path overlap K and V work.
@@ -98,6 +100,10 @@ def build_mha_v4(
     TILE_ELEMS = BLOCK_N * STRIDE
     V_BASE = 0 if SHARE_KV else TILE_ELEMS
     LDS_ELEMS = TILE_ELEMS + V_BASE
+    # The transposed E4M3 tile uses byte offsets in a BF16 allocation.
+    if FUSED_SOFTMAX:
+        V_BASE = TILE_ELEMS // 2 if SCALED_QK else TILE_ELEMS
+        LDS_ELEMS = V_BASE + (BLOCK_N + 8) * head_dim // 2
     VEC_WIDTH = vec
     THREADS_PER_ROW, LOAD_BATCHES, GUARD = kv_load_schedule(
         BLOCK_SIZE, head_dim, BLOCK_N, vec
@@ -109,7 +115,7 @@ def build_mha_v4(
     SOL = sol
     RANGE_COLS = range_cols
     TILT = tilt
-    PRE_SCALE = SCALED_QK or SOL or scale <= 0.0
+    PRE_SCALE = FUSED_SOFTMAX or SCALED_QK or SOL or scale <= 0.0
     SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
     LN2 = math.log(2.0)
 
@@ -267,6 +273,14 @@ def build_mha_v4(
         kv_base = (kv_start * kv_heads + head // GROUP) * head_dim
         lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
+        if const_expr(FUSED_SOFTMAX):
+            lds_v8 = fx.recast_iter(
+                fx.PointerType.get(fx.Float8E4M3FN.ir_type, lds_kv.address_space),
+                lds_kv,
+            )
+            pv_atom = fx.make_mma_atom(
+                fx.rocdl.WMMA(16, 16, 16, fx.Float8E4M3FN, fx.Float32)
+            )
         if const_expr(SCALED_QK):
             lds_qk = fx.recast_iter(
                 fx.PointerType.get(QK_DTYPE.ir_type, lds_kv.address_space), lds_kv
@@ -304,7 +318,10 @@ def build_mha_v4(
             tilt_gain = sigma * fx.exp2(fx.Float32(vshift))
 
         def shared(offset, width, byte_qk=False):
-            ptr = lds_qk if const_expr(byte_qk) else lds_kv
+            if const_expr(FUSED_SOFTMAX and byte_qk == 2):
+                ptr = lds_v8
+            else:
+                ptr = lds_qk if const_expr(byte_qk) else lds_kv
             return fx.make_view(ptr + fx.Int32(offset), fx.make_layout(width, 1))
 
         q_ptr = global_ptr(Q, QK_DTYPE)
@@ -336,6 +353,17 @@ def build_mha_v4(
             rhs.store(Vec(b).bitcast(fx.Int32))
             dst.store(Vec(acc))
             fx.gemm(qk_atom, dst, lhs, rhs, dst)
+            return Vec(dst.load())
+
+        def wmma_pv8(a, b, acc):
+            # Unlike INT8 QK, FP8 PV always uses FP32 accumulation.
+            lhs = fx.make_rmem_tensor(2, fx.Int32)
+            rhs = fx.make_rmem_tensor(2, fx.Int32)
+            dst = fx.make_rmem_tensor(8, fx.Float32)
+            lhs.store(Vec(a).bitcast(fx.Int32))
+            rhs.store(Vec(b).bitcast(fx.Int32))
+            dst.store(Vec(acc))
+            fx.gemm(pv_atom, dst, lhs, rhs, dst)
             return Vec(dst.load())
 
         def fetch(ptr, start, pooled=False):
@@ -449,13 +477,15 @@ def build_mha_v4(
         else:
             steps = cols
 
-        def scores(query, byte_qk=False):
+        def scores(query, byte_qk=False, seed=None):
             # QK transposed, reduced over 16-element head fragments.
             zero = (
                 Vec.filled(8, 0, fx.Int32)
                 if const_expr(byte_qk and int8_qk)
                 else c_zero_v8f32
             )
+            if const_expr(seed is not None):
+                zero = seed
             s_accs = [zero for _ in range(NUM_S_ACCS)]
             for ks in range_constexpr(D_CHUNKS):
                 k_col = fx.Int64(ks * 16) + klane * 8
@@ -474,16 +504,36 @@ def build_mha_v4(
         def accumulate_v(o_accs, p_vals, v_pieces):
             if const_expr(SHARE_KV or TILT):
                 gpu.barrier()
-            if const_expr(FP8_V):
+            if const_expr(FP8_V and not FUSED_SOFTMAX):
                 # E4M3 values are exactly representable in BF16 for the PV WMMA.
                 for i in range_constexpr(LOAD_BATCHES):
                     v_pieces[i] = v_pieces[i].to(fx.Float32).to(elem_dtype)
-            stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
+            if const_expr(FUSED_SOFTMAX):
+                for i in range_constexpr(LOAD_BATCHES):
+                    chunk_v = tid + fx.Uint64(i * BLOCK_SIZE)
+                    r_v = chunk_v // THREADS_PER_ROW
+                    c_v = (chunk_v % THREADS_PER_ROW) * VEC_WIDTH
+                    for j in range_constexpr(VEC_WIDTH):
+                        vc = c_v + fx.Uint64(j)
+                        write = fx.Uint64(V_BASE * 2) + vc * (BLOCK_N + 8) + r_v
+                        val = Vec.from_elements([v_pieces[i][j]], fx.Float8E4M3FN)
+                        if const_expr(GUARD):
+                            if chunk_v < fx.Uint64(NUM_CHUNKS):
+                                shared(write, 1, 2).store(val)
+                        else:
+                            shared(write, 1, 2).store(val)
+            else:
+                stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
             gpu.barrier()
             probs = []
             for i in range_constexpr(NUM_S_ACCS):
                 values = [p_vals[i * 8 + j] for j in range(8)]
-                probs.append(Vec.from_elements(values, fx.Float32).to(elem_dtype))
+                if const_expr(FUSED_SOFTMAX):
+                    probs.append(
+                        Vec.from_elements(values, fx.Float32).to(fx.Float8E4M3FN)
+                    )
+                else:
+                    probs.append(Vec.from_elements(values, fx.Float32).to(elem_dtype))
 
             # Issue the next LDS gather before consuming the current
             # fragments. Each half wave contributes eight adjacent keys.
@@ -492,12 +542,17 @@ def build_mha_v4(
                 for part in range_constexpr(BLOCK_N // 32):
                     row = fx.Int64(part * 32 + step * 16) + klane * 8
                     offset = fx.Int64(V_BASE + dc * 16) + lane16 + row * STRIDE
-                    elems = []
-                    for j in range_constexpr(8):
-                        elems.append(
-                            fx.ptr_load(lds_kv + fx.Int32(offset + j * STRIDE))
-                        )
-                    packs.append(Vec.from_elements(elems, elem_dtype))
+                    if const_expr(FUSED_SOFTMAX):
+                        vc = lane16 + fx.Int64(dc * 16)
+                        read = fx.Int64(V_BASE * 2) + vc * (BLOCK_N + 8) + row
+                        packs.append(Vec(shared(read, 8, 2).load()))
+                    else:
+                        elems = []
+                        for j in range_constexpr(8):
+                            elems.append(
+                                fx.ptr_load(lds_kv + fx.Int32(offset + j * STRIDE))
+                            )
+                        packs.append(Vec.from_elements(elems, elem_dtype))
                 return packs
 
             current = read_v(0, 0)
@@ -507,7 +562,10 @@ def build_mha_v4(
                     upcoming = read_v((frag + 1) // D_CHUNKS, (frag + 1) % D_CHUNKS)
                 for part in range_constexpr(BLOCK_N // 32):
                     index = part * 2 + frag // D_CHUNKS
-                    o_accs[dc] = wmma_acc(current[part], probs[index], o_accs[dc])
+                    if const_expr(FUSED_SOFTMAX):
+                        o_accs[dc] = wmma_pv8(current[part], probs[index], o_accs[dc])
+                    else:
+                        o_accs[dc] = wmma_acc(current[part], probs[index], o_accs[dc])
                 if const_expr(frag + 1 < 2 * D_CHUNKS):
                     current = upcoming
 
@@ -539,8 +597,32 @@ def build_mha_v4(
                     for i in range_constexpr(LOAD_BATCHES * V_PARTS)
                 ]
 
-            s_raw = scores(q_b_packs, SCALED_QK)
-            if const_expr(PRE_SCALE):
+            # Seed QK with the row offset in accumulator units. With INT8
+            # the accumulator is integral, so apply the bias after the dot.
+            if const_expr(FUSED_SOFTMAX and not int8_qk):
+                anchor = (fx.Int64(kv_block_start) == fx.Int64(0)).select(
+                    c_zero_f, m_running
+                )
+                den = (
+                    _fmax(score_scale, c_zero_f - score_scale) < fx.Float32(1.0e-20)
+                ).select(c_one_f, score_scale)
+                init = (fx.Float32(126.94202) - anchor) / (den * c_sm_scale_log2e)
+                seed = Vec.from_elements([init], fx.Float32).broadcast_to(8)
+                s_raw = scores(q_b_packs, SCALED_QK, seed)
+                for r in range_constexpr(NUM_S_VALS):
+                    s_raw[r] = (
+                        _fmax(score_scale, c_zero_f - score_scale) < fx.Float32(1.0e-20)
+                    ).select(init, s_raw[r] * score_scale)
+            else:
+                s_raw = scores(q_b_packs, SCALED_QK)
+            if const_expr(FUSED_SOFTMAX and int8_qk):
+                anchor = (fx.Int64(kv_block_start) == fx.Int64(0)).select(
+                    c_zero_f, m_running
+                )
+                bias_i = (fx.Float32(126.94202) - anchor) / c_sm_scale_log2e
+                for r in range_constexpr(NUM_S_VALS):
+                    s_raw[r] = fx.math.fma(s_raw[r], score_scale, bias_i)
+            elif const_expr(PRE_SCALE and not FUSED_SOFTMAX):
                 for r in range_constexpr(NUM_S_VALS):
                     s_raw[r] = s_raw[r] * score_scale
             if const_expr(pooled):
@@ -628,33 +710,73 @@ def build_mha_v4(
                 local_max = _fmax(local_max, s_raw[r + 1])
             peer_max = reduction_peer(local_max)
             row_max = _fmax(local_max, peer_max)
-            m_new_raw = _fmax(m_running, row_max)
+            if const_expr(FUSED_SOFTMAX):
+                # Frozen base-2 reference and whole-bit rollback, adapted
+                # from arXiv:2611.09225, Sec. 4 for unscaled RDNA4 WMMA.
+                first_tile = fx.Int64(kv_block_start) == fx.Int64(0)
+                reference = first_tile.select(c_zero_f, m_running)
+                top = row_max * c_sm_scale_log2e - fx.Float32(126.94202)
+                shift_m = (first_tile | (top > fx.Float32(32.0))).select(
+                    fx.Float32(fx.math.ceil(top)), c_zero_f
+                )
+                m_new_raw = reference + shift_m
+                corr = fx.exp2(c_zero_f - _fmax(c_zero_f, shift_m), fastmath="fast")
+                log_tile = _fmax(
+                    fx.Float32(-96.0), fx.Float32(fx.math.ceil(top - shift_m))
+                ) - fx.Float32(8.0)
+                gain_p = fx.exp2(c_zero_f - log_tile, fastmath="fast")
+                inv_p = fx.exp2(log_tile, fastmath="fast")
+                # Form a BF16 proxy in the top 16 bits, then narrow to FP8.
+                p_vals = []
+                for r in range_constexpr(NUM_S_VALS):
+                    diff = fx.math.fma(s_raw[r], c_sm_scale_log2e, c_zero_f - shift_m)
+                    bits = fx.Int32(
+                        _fmax(c_zero_f, diff * fx.Float32(128.0) + fx.Float32(0.5))
+                    )
+                    p = (bits << fx.Int32(16)).bitcast(fx.Float32)
+                    p_vals.append(p * gain_p)
+                # Multiply the same rounded P by ones for the denominator.
+                sums = c_zero_v8f32
+                ones = Vec.filled(8, 1.0, fx.Float32).to(fx.Float8E4M3FN)
+                for part in range_constexpr(NUM_S_ACCS):
+                    vals = [p_vals[part * 8 + j] for j in range(8)]
+                    prob = Vec.from_elements(vals, fx.Float32).to(fx.Float8E4M3FN)
+                    sums = wmma_pv8(ones, prob, sums)
+                tile_sum = fx.Float32(sums[0]) * inv_p
+                l_new = l_running * corr + tile_sum
+                delta = accumulate_v(
+                    [c_zero_v8f32 for _ in range(D_CHUNKS)], p_vals, v_pieces
+                )
+                for dc in range_constexpr(D_CHUNKS):
+                    o_accs[dc] = o_accs[dc] * corr + delta[dc] * inv_p
+            else:
+                m_new_raw = _fmax(m_running, row_max)
 
-            diff_m_raw = m_running - m_new_raw
-            diff_m_scaled = diff_m_raw * c_sm_scale_log2e
-            corr = fx.exp2(diff_m_scaled, fastmath="fast")
+                diff_m_raw = m_running - m_new_raw
+                diff_m_scaled = diff_m_raw * c_sm_scale_log2e
+                corr = fx.exp2(diff_m_scaled, fastmath="fast")
 
-            scaled_max = c_sm_scale_log2e * m_new_raw
-            neg_scaled_max = c_zero_f - scaled_max
+                scaled_max = c_sm_scale_log2e * m_new_raw
+                neg_scaled_max = c_zero_f - scaled_max
 
-            p_vals = []
-            local_sum = c_zero_f
-            for r in range_constexpr(NUM_S_VALS):
-                diff = fx.math.fma(s_raw[r], c_sm_scale_log2e, neg_scaled_max)
-                p = fx.exp2(diff, fastmath="fast")
-                p_vals.append(p)
-                local_sum = local_sum + p
+                p_vals = []
+                local_sum = c_zero_f
+                for r in range_constexpr(NUM_S_VALS):
+                    diff = fx.math.fma(s_raw[r], c_sm_scale_log2e, neg_scaled_max)
+                    p = fx.exp2(diff, fastmath="fast")
+                    p_vals.append(p)
+                    local_sum = local_sum + p
 
-            peer_sum = reduction_peer(local_sum)
-            tile_sum = local_sum + peer_sum
-            l_corr = corr * l_running
-            l_new = l_corr + tile_sum
+                peer_sum = reduction_peer(local_sum)
+                tile_sum = local_sum + peer_sum
+                l_corr = corr * l_running
+                l_new = l_corr + tile_sum
 
-            corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
-            for dc in range_constexpr(D_CHUNKS):
-                o_accs[dc] = o_accs[dc] * corr_vec
+                corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
+                for dc in range_constexpr(D_CHUNKS):
+                    o_accs[dc] = o_accs[dc] * corr_vec
 
-            o_accs = accumulate_v(o_accs, p_vals, v_pieces)
+                o_accs = accumulate_v(o_accs, p_vals, v_pieces)
             if const_expr(pooled and TILT):
                 # Retain the pooled probabilities. Each plane only changes V.
                 for plane, prev in range(
@@ -687,7 +809,9 @@ def build_mha_v4(
                 updates += fetch_v(following)
             return updates
 
-        init_args = [c_neg_inf, c_zero_f] + [c_zero_v8f32 for _ in range(D_CHUNKS)]
+        init_args = [c_zero_f if const_expr(FUSED_SOFTMAX) else c_neg_inf, c_zero_f] + [
+            c_zero_v8f32 for _ in range(D_CHUNKS)
+        ]
         if const_expr(not SPARSE):
             init_args += fetch_v(fx.Int64(0))
         if const_expr(RANGE_COLS > 0):
@@ -767,6 +891,7 @@ def build_mha_v4(
                 global_ptr(VScale, fx.Float32), fx.Int64(0), 1
             ).load()[0]
             inverse = inverse * fx.Float32(descale)
+
         inv = Vec.from_elements([inverse], fx.Float32).broadcast_to(8)
         if q_in_bounds:
             for dc in range_constexpr(D_CHUNKS):
@@ -777,7 +902,14 @@ def build_mha_v4(
 
         if const_expr(RETURN_LSE):
             log_sum = fx.Float32(fx.rocdl.log(T.f32, fx.Float32(denom).ir_value()))
-            lse = (result[0] * c_sm_scale_log2e + log_sum) * fx.Float32(LN2)
+            lse = (
+                (
+                    result[0]
+                    if const_expr(FUSED_SOFTMAX)
+                    else result[0] * c_sm_scale_log2e
+                )
+                + log_sum
+            ) * fx.Float32(LN2)
             if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD or SPLIT):
                 lse = (steps == fx.Int64(0)).select(c_neg_inf, lse)
             if const_expr(BLOCK_CAUSAL or (CAUSAL and SPLIT)):
