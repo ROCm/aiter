@@ -2,6 +2,7 @@
 import pytest
 import torch
 
+import aiter.ops.triton.attention.fp8_mqa_logits as mqa_module
 from aiter.ops.triton.attention.fp8_mqa_logits import fp8_mqa_logits
 from aiter.ops.triton.utils.types import get_fp8_dtypes
 
@@ -250,6 +251,143 @@ def test_fp8_mqa_logits_nonzero_cu_start(
     logits = logits.masked_fill(neginf_mask, 0)
     diff = calc_diff(logits, ref_logits)
     assert diff < 1e-4, f"{diff=}"
+
+
+# The tests below cover the gfx950 eight-row path. It needs a Triton build with
+# the folded head reduction.
+requires_rows8 = pytest.mark.skipif(
+    not (
+        mqa_module.arch == "gfx950"
+        and e4m3_type == torch.float8_e4m3fn
+        and mqa_module.ASYNC_COPY_SUPPORTS_DISTRIBUTED
+        and mqa_module.FOLDED_REDUCTED_SUPPORT
+    ),
+    reason="Requires the gfx950 eight-row path",
+)
+
+
+@pytest.fixture
+def mqa_launches(monkeypatch):
+    """Record the Gluon kernel of each wrapper launch: "existing" or "rows8"."""
+    launches = []
+
+    class _Recorder:
+        def __init__(self, name, kernel):
+            self.name, self.kernel = name, kernel
+
+        def __getitem__(self, grid):
+            launches.append(self.name)
+            return self.kernel[grid]
+
+    for name, attr in (
+        ("existing", "_gluon_fp8_mqa_logits_kernel"),
+        ("rows8", "_gluon_fp8_mqa_logits_rows8_kernel"),
+    ):
+        kernel = getattr(mqa_module, attr)
+        if kernel is not None:
+            monkeypatch.setattr(mqa_module, attr, _Recorder(name, kernel))
+    return launches
+
+
+@requires_rows8
+@pytest.mark.parametrize(
+    "s_q,s_k,expected",
+    [
+        (0, 4097, False),
+        (2040, 4096, False),
+        (2048, 4096, True),
+        (4096, 4095, False),
+        (64, 193536, False),
+        (64, 193537, True),
+    ],
+)
+def test_fp8_mqa_logits_rows8_gate(s_q, s_k, expected):
+    """The eight-row path needs min_programs programs and min_seq_len_kv keys."""
+    assert (mqa_module._gfx950_rows8_launch(s_q, s_k) is not None) == expected
+
+
+def _rows8_test_inputs(s_q, s_k, variant):
+    """FP8 inputs with 32 heads of 128 and ragged windows.
+
+    ``requests``: three requests, each with causal windows in its own keys and
+    its first row inside an eight-row block. ``out-of-range``: windows also
+    start before key 0 and end after the last key. ``narrow``: all windows are
+    keys 17 to 145. ``strided-kv``: the KV tensor is not contiguous.
+    """
+    q = torch.randn(s_q, 32, 128, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(s_k, 128, device="cuda", dtype=torch.bfloat16)
+    kv_fp8, scales = per_custom_dims_cast_to_fp8(kv, (0,), False)
+    if variant == "strided-kv":
+        storage = torch.empty(2 * s_k, 128, device="cuda", dtype=kv_fp8.dtype)
+        kv_fp8 = storage[::2].copy_(kv_fp8)
+    weights = torch.randn(s_q, 32, device="cuda", dtype=torch.float32)
+    row = torch.arange(s_q, dtype=torch.int32, device="cuda")
+    if variant == "requests":
+        # Request r starts at row r * (s_q // 3) + r.
+        first_row = torch.arange(3, dtype=torch.int32, device="cuda")
+        first_row = first_row * (s_q // 3) + first_row
+        owner = torch.searchsorted(first_row, row, right=True).to(torch.int32) - 1
+        keys = s_k // 3
+        starts = owner * keys
+        ends = (starts + 1 + (row - first_row[owner]) * 3).clamp_max(starts + keys)
+    elif variant == "narrow":
+        starts, ends = torch.full_like(row, 17), torch.full_like(row, 146)
+    else:
+        phase = (row + row // 8) % 8
+        starts = (row * 131) % (s_k - 1)
+        starts = torch.where(phase == 5, s_k - 1, starts)
+        starts = torch.where(phase == 7, 0, starts)
+        lengths = torch.tensor(
+            [0, 1, 63, 64, 65, 1, 127, s_k], dtype=torch.int32, device="cuda"
+        )[phase]
+        lengths = torch.where(phase == 6, 127 + (row // 8) % 3, lengths)
+        ends = (starts + lengths).clamp_max(s_k)
+        if variant == "out-of-range":
+            # Four phases start 200 keys early and four end 200 keys late. Two
+            # rows in each 64 have a window that is fully outside the keys.
+            starts = torch.where(phase < 4, starts - 200, starts)
+            ends = torch.where(phase >= 4, ends + 200, ends)
+            starts = torch.where(row % 64 == 3, s_k + 5, starts)
+            ends = torch.where(row % 64 == 3, s_k + 50, ends)
+            starts = torch.where(row % 64 == 11, -50, starts)
+            ends = torch.where(row % 64 == 11, -5, ends)
+    return q.to(e4m3_type), kv_fp8, scales, weights, starts, ends
+
+
+@requires_rows8
+@pytest.mark.parametrize(
+    "s_q,s_k,variant,route",
+    [
+        pytest.param(4096, 4097, "", "rows8", id="ragged"),
+        pytest.param(4096, 4097, "out-of-range", "rows8", id="out-of-range"),
+        pytest.param(4096, 4097, "narrow", "rows8", id="narrow"),
+        pytest.param(4104, 8192, "requests", "rows8", id="requests"),
+        pytest.param(2048, 32768, "", "rows8", id="kv-splits"),
+        pytest.param(4098, 4097, "", "existing", id="row-tail"),
+        pytest.param(4096, 4097, "strided-kv", "existing", id="strided-kv"),
+    ],
+)
+@torch.inference_mode()
+def test_fp8_mqa_logits_rows8(s_q, s_k, variant, route, mqa_launches):
+    """The expected kernel runs, and its scores equal the scores of the
+    existing kernel bit for bit.
+
+    The output is a view into a wider NaN buffer. A key that the kernel does
+    not write fails the comparison, and a write past a row shows in the spare
+    columns.
+    """
+    torch.manual_seed(0)
+    inputs = _rows8_test_inputs(s_q, s_k, variant)
+    cols = torch.arange(s_k, device="cuda")
+    inside = (cols >= inputs[4][:, None]) & (cols < inputs[5][:, None])
+    storage = torch.full(
+        (s_q, s_k + 64), float("nan"), device="cuda", dtype=torch.float32
+    )
+    dense = fp8_mqa_logits(*inputs, clean_logits=False, out=storage[:, :s_k])
+    clean = fp8_mqa_logits(*inputs, clean_logits=True)
+    assert mqa_launches == [route, "existing"]
+    assert torch.equal(dense[inside], clean[inside])
+    assert torch.isnan(storage[:, s_k:]).all()
 
 
 @pytest.mark.parametrize(
