@@ -680,6 +680,9 @@ for _dim, _tokens, _stage in itertools.product(
 ):
     _check_tail_scales(_dim, _tokens, _stage)
 _check_tail_scales(2880, 30000, "stage1")
+# 112-byte rows (dim 3584, Kimi-K3.1) on a grid past the coalesced store's
+# scaleN_pad x num_blocks bound: gfx950 takes that store for them all the same.
+_check_tail_scales(3584, 30000, "stage1")
 
 
 # ---------------------------------------------------------------------------
