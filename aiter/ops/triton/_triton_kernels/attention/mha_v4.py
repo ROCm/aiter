@@ -9,7 +9,21 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 @triton.jit
 def _fused_softmax_step(
-    q, K, V, offsets, n, scale, acc, maximum, denom, prior, N, MASK: tl.constexpr
+    q,
+    K,
+    V,
+    offsets,
+    n,
+    scale,
+    acc,
+    maximum,
+    denom,
+    prior,
+    N,
+    MASK: tl.constexpr,
+    bias=None,
+    variance=None,
+    variance_scale=None,
 ):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
@@ -32,6 +46,13 @@ def _fused_softmax_step(
         init = tl.broadcast_to(seed[:, None], (q.shape[0], k.shape[0]))
         dot = tl.dot(q, tl.trans(k), acc=init)
         x = tl.where(tiny, bias_log2[:, None], dot * scale)
+    if bias is not None:
+        # Pooled columns are in log2 units, including their token counts.
+        if variance is not None:
+            var = tl.load(variance + offsets, mask=n[:, None] < N, other=0.0)
+            q2 = (q.to(tl.float32) * q.to(tl.float32)).to(tl.bfloat16)
+            x += tl.dot(q2, tl.trans(var.to(tl.bfloat16))) * variance_scale
+        x += bias[None, :]
     if MASK:
         x = tl.where(n[None, :] < N, x, -float("inf"))
         v = tl.load(V + offsets, mask=n[:, None] < N, other=0.0)
@@ -337,11 +358,8 @@ def _mha_v4_bf16_fwd(
                         N,
                         not FULL_N,
                     )
-            if FUSED_SOFTMAX:
-                # Restore the log scale for LSE, including empty mask rows.
-                local_max += local_shift
             if SOL:
-                # Continue the same online softmax. A pooled column represents
+                # Continue the same row state. A pooled column represents
                 # the tokens in one unselected block, including a possible tail.
                 limit = tl.where(stop_col - cursor == hi - lo, lo, hi)
                 for base in range(lo, limit, BLOCK_N):
@@ -355,25 +373,49 @@ def _mha_v4_bf16_fwd(
                     size = tl.maximum(1, tl.minimum(KV_TILE, N - j * KV_TILE))
                     bias = tl.where(keep, tl.log2(size.to(tl.float32)), -float("inf"))
                     pool = ((b * cols + j) * hk + h // GROUP) * D
-                    local_acc, local_max, local_sum = _attention_step(
-                        q,
-                        MeanK,
-                        MeanV,
-                        pool[:, None] + d[None, :],
-                        j,
-                        scale,
-                        local_acc,
-                        local_max,
-                        local_sum,
-                        hi,
-                        True,
-                        bias,
-                        Variance if JENSEN else None,
-                        0.5 * softmax_scale * scale * VAR_DIVISOR,
-                        tilt_gain=gain,
-                        rank=rank,
-                        plane_stride=plane_stride,
-                    )
+                    if FUSED_SOFTMAX:
+                        local_acc, local_max, local_sum, local_shift = (
+                            _fused_softmax_step(
+                                q,
+                                MeanK,
+                                MeanV,
+                                pool[:, None] + d[None, :],
+                                j,
+                                scale,
+                                local_acc,
+                                local_max,
+                                local_sum,
+                                local_shift,
+                                hi,
+                                True,
+                                bias,
+                                Variance if JENSEN else None,
+                                0.5 * softmax_scale * scale * VAR_DIVISOR,
+                            )
+                        )
+                    else:
+                        local_acc, local_max, local_sum = _attention_step(
+                            q,
+                            MeanK,
+                            MeanV,
+                            pool[:, None] + d[None, :],
+                            j,
+                            scale,
+                            local_acc,
+                            local_max,
+                            local_sum,
+                            hi,
+                            True,
+                            bias,
+                            Variance if JENSEN else None,
+                            0.5 * softmax_scale * scale * VAR_DIVISOR,
+                            tilt_gain=gain,
+                            rank=rank,
+                            plane_stride=plane_stride,
+                        )
+            if FUSED_SOFTMAX:
+                # Restore the log scale for LSE, including empty mask rows.
+                local_max += local_shift
             if RANGE_COLS:
                 # FP32 LSE merge in base 2, before normalization or V descale.
                 peak = tl.maximum(maximum, local_max)

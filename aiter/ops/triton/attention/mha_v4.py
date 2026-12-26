@@ -88,15 +88,16 @@ def _launch_bf16(
         raise ValueError(
             "Expected contiguous FP32 LSE with shape [batch, heads, query]"
         )
-    # Keep the dense opt-in independent of the sparse accuracy tradeoff.
-    fused_flag = (
-        "AITER_MHA_V4_SPARSE_FUSED_SOFTMAX"
-        if lut is not None
-        else "AITER_MHA_V4_FUSED_SOFTMAX"
-    )
+    # Opt in per mode because their approximation errors differ.
+    if pooled is not None:
+        fused_flag = "AITER_MHA_V4_SOL_FUSED_SOFTMAX"
+    elif lut is not None:
+        fused_flag = "AITER_MHA_V4_SPARSE_FUSED_SOFTMAX"
+    else:
+        fused_flag = "AITER_MHA_V4_FUSED_SOFTMAX"
     fused_softmax = (
         fp8_v
-        and pooled is None
+        and tilt_shift is None
         and not range_cols
         and kv_splits == 1
         and seqlens_k is None
