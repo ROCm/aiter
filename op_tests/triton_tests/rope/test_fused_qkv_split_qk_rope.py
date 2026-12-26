@@ -589,6 +589,47 @@ def test_fused_qkv_split_qk_rope_with_cache(
     )
 
 
+@pytest.mark.parametrize("is_neox", [False, True])
+def test_fused_qkv_split_qk_rope_with_cache_int64_offsets(is_neox):
+    """A page whose first element is at 2**31 must get the same K and V as page 1."""
+    T, KH, D, block_size = 4, 16, 64, 16
+    dtype = torch.bfloat16
+    elems_per_page = KH * block_size * D
+    high_page = 2**31 // elems_per_page
+    num_blocks = high_page + 1
+    torch.cuda.empty_cache()
+    cache_bytes = 2 * num_blocks * elems_per_page * dtype.itemsize
+    if torch.cuda.mem_get_info()[0] < cache_bytes + 1024**3:
+        pytest.skip("Insufficient free memory for a KV cache of 2**31 elements")
+
+    qkv = torch.randn(T, 3 * KH * D, dtype=dtype, device="cuda")
+    weight = torch.randn(D, dtype=dtype, device="cuda")
+    cos, sin = torch.randn(2, T, D // 2, dtype=dtype, device="cuda")
+    positions = torch.arange(T, dtype=torch.int32, device="cuda")
+    shape = (num_blocks, KH, block_size, D)
+    caches = [torch.empty(shape, dtype=dtype, device="cuda") for _ in range(2)]
+    for page in (1, high_page):
+        for cache in caches:
+            cache[page].zero_()
+        fused_qkv_split_qk_norm_rope_cache(
+            qkv,
+            weight,
+            weight,
+            cos,
+            sin,
+            positions,
+            *caches,
+            positions + page * block_size,
+            KH,
+            KH,
+            D,
+            is_neox=is_neox,
+        )
+    for name, cache in zip(("key", "value"), caches):
+        assert cache[1].any(), f"{name} cache was not written"
+        assert torch.equal(cache[1], cache[high_page]), f"{name} cache differs"
+
+
 @pytest.mark.parametrize("B", [1, 64, 1024])
 def test_fused_qkv_split_qk_rope_with_cache_scaled(B):
     _check_fused_qkv_split_qk_rope_with_cache(
