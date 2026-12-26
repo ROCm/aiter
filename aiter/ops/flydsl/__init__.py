@@ -54,6 +54,7 @@ _LAZY_IMPORTS = {
         ".gemm_a16wfp4",
         "PreshuffledA16WFP4Weight",
     ),
+    "PreshuffledA4W4Weight": (".gemm_a4w4", "PreshuffledA4W4Weight"),
     "compute_varqlen_windows": (
         ".kernels.mqa_logits.pa_mqa_logits_fp4_prefill",
         "compute_varqlen_windows",
@@ -90,6 +91,7 @@ _LAZY_IMPORTS = {
         "flydsl_fp8_paged_mqa_logits_gfx1250",
     ),
     "flydsl_gemm_a16wfp4": (".gemm_a16wfp4", "flydsl_gemm_a16wfp4"),
+    "flydsl_gemm_a4w4": (".gemm_a4w4", "flydsl_gemm_a4w4"),
     "flydsl_hgemm": (".gemm_kernels", "flydsl_hgemm"),
     "flydsl_hstu_attention": (
         ".hstu_attention",
@@ -181,6 +183,7 @@ _LAZY_IMPORTS = {
         ".gemm_a16wfp4",
         "prepare_gemm_a16wfp4_weight",
     ),
+    "prepare_gemm_a4w4_weight": (".gemm_a4w4", "prepare_gemm_a4w4_weight"),
     "gather_kv_b_proj_flydsl_fp8_supported": (
         ".gather_kv_b_proj",
         "gather_kv_b_proj_flydsl_fp8_supported",
@@ -325,6 +328,7 @@ __all__ = [
     "Mxfp6StageConfig",
     "OneShotAllReduce",
     "PADecodePlan",
+    "PreshuffledA4W4Weight",
     "PreshuffledA16WFP4Weight",
     "QuickAllReduceInt4",
     "a16wfp4_shape_supported",
@@ -342,6 +346,7 @@ __all__ = [
     "flydsl_fp8_paged_mqa_logits_gfx950",
     "flydsl_fp8_paged_mqa_logits_gfx1250",
     "flydsl_fp8_quant",
+    "flydsl_gemm_a4w4",
     "flydsl_gemm_a16wfp4",
     "flydsl_hgemm",
     "flydsl_hstu_attention",
@@ -391,6 +396,7 @@ __all__ = [
     "pa_decode_default_workgroup_budget",
     "pa_decode_nhd_max_query_length",
     "plan_pa_decode",
+    "prepare_gemm_a4w4_weight",
     "prepare_gemm_a16wfp4_weight",
     "prepare_mxfp6_moe_packed_weights",
     "prepare_mxfp6_moe_weights",
