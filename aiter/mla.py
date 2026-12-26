@@ -257,7 +257,8 @@ def _fwd_kernel_stage2_asm(
             )
         else:
             e_sum = 0.0
-            e_max = -float("inf")
+            # Finite, so a split with lse == -inf gets weight 0, not NaN.
+            e_max = -3.0e38
             acc = tl.zeros((BLOCK_DV,), dtype=tl.float32)
             for split_kv_id in range(query_valid_splits):
                 tv = tl.load(
@@ -286,7 +287,7 @@ def _fwd_kernel_stage2_asm(
             if HAS_FINAL_LSE:
                 tl.store(
                     Final_lse + cur_qo * stride_lse_bs + cur_head,
-                    e_max + tl.log(e_sum),
+                    tl.where(e_sum > 0, e_max + tl.log(e_sum), -float("inf")),
                 )
 
 
@@ -342,7 +343,8 @@ def _fwd_kernel_stage2_dchunk(
                 mask=valid,
                 other=-float("inf"),
             )
-            w = tl.where(valid, tl.exp(lse - tl.max(lse, axis=0)), 0.0)
+            m = tl.maximum(tl.max(lse, axis=0), -3.0e38)
+            w = tl.where(valid, tl.exp(lse - m), 0.0)
             v = tl.load(
                 Mid_O + (base + splits[:, None] * stride_mid_os) * Lv + offs_d[None, :],
                 mask=valid[:, None] & mask_d[None, :],
