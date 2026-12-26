@@ -235,6 +235,34 @@ opus_a8w8_blockscale_bpreshuffle_workspace_kid_dispatch_gfx950(int id)
     return entry->func;
 }
 
+// XQ, WQ, Y, x_scale, w_scale, workspace, splitK.
+using OpusA8W8Mxfp8Kernel = void (*)(
+    aiter_tensor_t&, aiter_tensor_t&, aiter_tensor_t&,
+    aiter_tensor_t&, aiter_tensor_t&, std::optional<aiter_tensor_t>, int);
+
+inline OpusA8W8Mxfp8Kernel opus_a8w8_mxfp8_kid_dispatch_gfx950(int id)
+{
+    using Entry = opus_gfx950_detail::OpusA8W8KidEntry<OpusA8W8Mxfp8Kernel>;
+    static constexpr std::array<Entry, GENERATE_A8W8_MXFP8_KID_DISPATCH_GFX950_SIZE>
+        kKids = {{GENERATE_A8W8_MXFP8_KID_DISPATCH_GFX950}};
+    AITER_CHECK(!kKids.empty(), "no registered kernel for OPUS a8w8_mxfp8 on gfx950");
+    const auto* entry = opus_gfx950_detail::find_kid(kKids, id);
+    AITER_CHECK(entry != nullptr, "unknown kid ", id, " for OPUS a8w8_mxfp8 on gfx950");
+    return entry->func;
+}
+
+inline OpusA8W8Mxfp8Kernel opus_a8w8_mxfp8_bpreshuffle_kid_dispatch_gfx950(int id)
+{
+    using Entry = opus_gfx950_detail::OpusA8W8KidEntry<OpusA8W8Mxfp8Kernel>;
+    static constexpr std::array<Entry, GENERATE_A8W8_MXFP8_BPRESHUFFLE_KID_DISPATCH_GFX950_SIZE>
+        kKids = {{GENERATE_A8W8_MXFP8_BPRESHUFFLE_KID_DISPATCH_GFX950}};
+    AITER_CHECK(!kKids.empty(), "no registered kernel for OPUS a8w8_mxfp8_bpreshuffle on gfx950");
+    const auto* entry = opus_gfx950_detail::find_kid(kKids, id);
+    AITER_CHECK(entry != nullptr, "unknown kid ", id, " for OPUS a8w8_mxfp8_bpreshuffle on gfx950");
+    return entry->func;
+}
+
+// layout="plain" (row-major) kids only: a bpreshuffle kid is not in this table.
 inline OpusA4W4Kernel opus_a4w4_kid_dispatch_gfx950(int id)
 {
     using Entry = opus_gfx950_detail::OpusA8W8KidEntry<OpusA4W4Kernel>;
@@ -243,6 +271,21 @@ inline OpusA4W4Kernel opus_a4w4_kid_dispatch_gfx950(int id)
     AITER_CHECK(!kKids.empty(), "no registered kernel for OPUS a4w4 on gfx950");
     const auto* entry = opus_gfx950_detail::find_kid(kKids, id);
     AITER_CHECK(entry != nullptr, "unknown kid ", id, " for OPUS a4w4 on gfx950");
+    return entry->func;
+}
+
+// layout="bpreshuffle" kids only; fp16: the kids that write fp16 Y, else bf16 Y.
+inline OpusA4W4Kernel opus_a4w4_bpreshuffle_kid_dispatch_gfx950(int id, bool fp16 = false)
+{
+    using Entry = opus_gfx950_detail::OpusA8W8KidEntry<OpusA4W4Kernel>;
+    static constexpr std::array<Entry, GENERATE_A4W4_BPRESHUFFLE_KID_DISPATCH_GFX950_SIZE>
+        kKids = {{GENERATE_A4W4_BPRESHUFFLE_KID_DISPATCH_GFX950}};
+    static constexpr std::array<Entry, GENERATE_A4W4_BPRESHUFFLE_FP16_KID_DISPATCH_GFX950_SIZE>
+        kFp16Kids = {{GENERATE_A4W4_BPRESHUFFLE_FP16_KID_DISPATCH_GFX950}};
+    AITER_CHECK(!kKids.empty(), "no registered kernel for OPUS a4w4 bpreshuffle on gfx950");
+    const auto* entry = fp16 ? opus_gfx950_detail::find_kid(kFp16Kids, id)
+                             : opus_gfx950_detail::find_kid(kKids, id);
+    AITER_CHECK(entry != nullptr, "unknown kid ", id, " for OPUS a4w4 bpreshuffle on gfx950");
     return entry->func;
 }
 

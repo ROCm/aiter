@@ -56,10 +56,13 @@ from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
+    _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
+    _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
+    _opus_a8w4_stage1_layout_mismatch,
     _stage1_inter_dim_pad,
 )
 from .mxmoe import (
@@ -335,6 +338,24 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
             f"{block_size_M} differs from the row's block_m={row_block_m}; "
             "using default heuristics"
+        )
+    # The row key has no gate_mode: a row tuned for one gate/up layout would read the
+    # other's w1 rows. fp8 activations only, as in legacy.
+    layout_family, layout_mismatch = None, None
+    if p.quant_type == QuantType.per_1x32 and p.act_in.dtype == dtypes.fp8:
+        layout = (p.gate_mode, p.layout.gate_up_interleave)
+        if kn1.startswith("flydsl_moe1_"):
+            layout_family = "FlyDSL"
+            layout_mismatch = _flydsl_stage1_layout_mismatch(kn1, *layout)
+        elif kn1.startswith("opus_moe1_"):
+            layout_family = "Opus"
+            layout_mismatch = _opus_a8w4_stage1_layout_mismatch(*layout)
+    # No kernel name: this table spells fused-quant rows with an "_fp8" suffix the
+    # legacy table lacks, and both paths log alike.
+    if layout_mismatch:
+        return RowRejection(
+            f"[fused_moe] discarding {layout_family} tuned config for "
+            f"{p.log_keys()}: {layout_mismatch}; using default heuristics"
         )
     if p.extras.get("disable_inline_sort") and inline:
         return RowRejection("[fused_moe] discarding tuned inline-sort config")
@@ -661,7 +682,16 @@ def _flydsl_stage2_args(run):
     if (
         uses_flydsl_v2_stage2
         and not c["doweight_stage1"]
-        and (facts.stage2_fp8 or facts.mxfp4_intermediate)
+        and (
+            _flydsl_v2_stage2_fp8_route_out(
+                parse_flydsl_v2_gemm2_kernel(
+                    stage2_keywords.get("kernelName")
+                    or stage2_keywords.get("kernelName2", "")
+                ),
+                facts.stage2_fp8,
+            )
+            or facts.mxfp4_intermediate
+        )
     ):
         # FP8/FP4 route-output reduction applies the route weights after GEMM2.
         args["topk_weights"] = c["topk_weight"]

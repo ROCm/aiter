@@ -471,31 +471,56 @@ def test_small_m_capacities_pruned_to_reachable():
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
+    """EP8 V4.1-Flash at capacity 1024: the large-input kernel from 384 rows with A8W4, from 409 with A4W4."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
     )
 
-    assert SMALL_M_ROUTE_MAX_TOKENS == {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+    assert SMALL_M_ROUTE_MAX_TOKENS == {
+        (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+        (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+    }
     assert V41_FLASH_EP8_LAYOUT == (8, 48, 5120, 2304)
 
-    def plan(mtpr, epr=48):
-        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr))
+    def plan(mtpr, epr=48, quant="a8w4"):
+        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr, quant=quant))
 
-    flash = plan(1024)
-    assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
-    assert flash.route_for(408) == (ROUTE_SMALL_M, 512)
-    assert flash.route_for(409) == (ROUTE_LARGE_M, 1024)
-    assert flash.route_for(512) == (ROUTE_LARGE_M, 1024)
+    for epr in (48, 49, 50, 52):
+        for quant, last_small in (("a8w4", 383), ("a4w4", 408)):
+            flash = plan(1024, epr, quant)
+            assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
+            assert flash.route_for(last_small) == (ROUTE_SMALL_M, 512)
+            for rows in (last_small + 1, 512, 630, 648, 720):
+                assert flash.route_for(rows) == (ROUTE_LARGE_M, 1024)
     # Other capacities, other layouts and an instance without the large-input kernel keep 512.
     assert plan(4096).route_for(512) == (ROUTE_SMALL_M, 512)
-    for epr in (49, 50, 52):
-        eplb = plan(1024, epr)
-        assert eplb.route_for(408) == (ROUTE_SMALL_M, 512)
-        assert eplb.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
+
+
+@pytest.mark.parametrize("epr", (48, 50))
+def test_v41_ep8_decode_schedule(epr):
+    """The decode schedule is A8W4's at capacity 1024 alone; the sort and GEMM2 block layouts stay the others'."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import large_m_kernel_specs
+
+    shape = {**V41_FLASH_EP8_SHAPE, "experts_per_rank": epr}
+    for quant, capacity in (("a8w4", 1024), ("a4w4", 1024), ("a8w4", 2048)):
+        config = select_fused_config(720, capacity, quant=quant, **shape)
+        spec = dict(
+            large_m_kernel_specs(
+                config,
+                model_dim=5120,
+                inter_dim=2304,
+                topk=6,
+                npes=8,
+                mtpr=capacity,
+                experts_per_rank=epr,
+                num_valid_max=8 * capacity * 6 + epr * 128,
+            )[0]
+        )
+        assert ("decode" in spec) == (quant == "a8w4" and capacity == 1024)
+        assert (spec["SBM"], spec["BM"]) == (128, 64)
 
 
 def test_route_exclusions():
@@ -590,6 +615,13 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         epi_lean=config.gemm1_knobs.epi_lean,
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
+                        decode=free,
+                        skew_den=16 if free else a4w4.gemm1_knobs.skew_den,
+                        decode_shared=(
+                            (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0)
+                            if free
+                            else ()
+                        ),
                         shared_fused=(
                             128,
                             128,
@@ -1104,9 +1136,8 @@ def _shape_of(net):
 
 @pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
 def test_borrowed_tune_layouts(name):
-    """Fused with both quants; every config is the borrowed tune's (V4-Pro's with its shared expert fused without
-    skip_pad at A4W4 MTPR 32768: _SKIP_PAD_MAX_MTPR). Each on 2 ranks or with another top-k is untuned: fused on the
-    default configs."""
+    """Fused with both quants; every config is the borrowed tune's. Each on 2 ranks or with another top-k is
+    untuned: fused on the default configs."""
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
@@ -1140,12 +1171,6 @@ def test_borrowed_tune_layouts(name):
                         gemm1=replace(expected.gemm1, sort_block_m=block_m),
                         gemm2=replace(expected.gemm2, block_m=block_m),
                     )
-                elif (name, quant) == ("v4_pro_shared", "a4w4") and mtpr > 16384:
-                    # Its top-7 routes give more m-blocks than skip_pad's class bytes hold there.
-                    expected = replace(
-                        expected,
-                        gemm2_knobs=replace(expected.gemm2_knobs, skip_pad=False),
-                    )
                 assert (
                     select_fused_config(
                         bucket, mtpr, quant=quant, topk=net["topk"], **shape
@@ -1170,6 +1195,8 @@ _LATE_KNOBS = (
     "free_launch",
     "early_counts",
     "early_presend",
+    "decode",
+    "decode_shared",
     "source_plan",
     "exact_chunks",
     "wave_tasks",
@@ -1214,6 +1241,7 @@ _LATE_KNOBS = (
     "shared_in_only",
     "m31_rows",
     "m31_prepacked",
+    "plan_tokens",
 )
 
 
@@ -2260,7 +2288,7 @@ _DIGEST_LARGE_MTPRS = {
     "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "99e79009208f15ca624957bb9dfb35d47b382017be5cb4c3a12871b5207ca6fe",
+    "v4_pro_ep8": "2954446fc96c0733332020bca2985bec111f014732c750aaa39fa1407cdb6a5c",
     "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
@@ -2787,6 +2815,8 @@ def _cu_fit_violations(config, num_cu, mtpr, shape):
     )
     g1, k1, k2 = fit.gemm1, fit.gemm1_knobs, fit.gemm2_knobs
     counts = ("ordered_senders", "presend_order", "shared_fused", "shared_fused_skew")
+    # The decode schedule is laid out for a whole GPU: off on a part.
+    counts += ("decode",)
     restored = replace(
         fit,
         gemm1=replace(g1, num_dispatch_cu=config.gemm1.num_dispatch_cu),
@@ -2797,6 +2827,7 @@ def _cu_fit_violations(config, num_cu, mtpr, shape):
     sh, skew = k1.shared_fused, k1.shared_fused_skew
     checks = {
         "counts only": restored == config,
+        "decode": not k1.decode,
         "runtime knobs": large_m_runtime_knobs(fit) == large_m_runtime_knobs(config),
         "producers": 0 < producers < num_cu and not producers % world_size,
         "consumers": consumers > 0,
@@ -3001,3 +3032,24 @@ def test_norm_reaches_the_large_input_route(monkeypatch):
     moe._forward_route(route, x, wts, ids, max_tokens=2048)
     assert large.forward.calls[0][1]["post_norm"] == (weight, 1e-5)
     assert "post_norm" not in large.forward.calls[1][1]
+
+
+def test_v4_pro_a4w4_takes_the_a8w4_tune():
+    """EP8 V4-Pro A4W4 runs its A8W4 configs, the large-input ones with _with_v4_pro_a4w4_large on top."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    shape = _ROUTED_LAYOUTS["v4_pro_ep8"]
+    for mtpr in (256, 512, *LARGE_M_MTPRS):
+        large = mtpr in LARGE_M_MTPRS
+        assert large_m_layout_mtpr(mtpr, **shape) == large
+        for bucket in (
+            large_m_buckets(mtpr)
+            if large
+            else [b for b in FUSED_TOKEN_BUCKETS if b <= mtpr]
+        ):
+            expected = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
+            if large:
+                expected = cfg._with_v4_pro_a4w4_large(expected, bucket)
+            assert (
+                select_fused_config(bucket, mtpr, quant="a4w4", **shape) == expected
+            ), (mtpr, bucket)

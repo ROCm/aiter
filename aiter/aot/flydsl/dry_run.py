@@ -240,8 +240,9 @@ def dry_run(
     num_xcds: int | None = None,
 ) -> Iterator[None]:
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
-    and, when given, ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``;
-    the count is a device property, not derivable from the arch).
+    and ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``; the count is
+    a device property, not derivable from the arch, so it defaults to the known
+    part with that arch and CU count).
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
@@ -255,6 +256,7 @@ def dry_run(
 
     from aiter.jit import core as jit_core
     from aiter.jit.utils import chip_info
+    from aiter.jit.utils.build_targets import target_num_xcds
     from aiter.ops import moe_sorting_opus
     from aiter.utility import graph_alloc
 
@@ -359,18 +361,28 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        chip_info.get_cu_num_device,
         moe_sorting_opus._kept_workspace_bytes,
     )
+
+    # Varlen caches its CU count by device. A replay can import it for the
+    # first time inside the context, so look it up again when leaving.
+    def clear_varlen_cus():
+        fmha = sys.modules.get("aiter.ops.flydsl.fmha_kernels")
+        if fmha is not None:
+            fmha._varlen_cus.cache_clear()
+
     env = {
         "COMPILE_ONLY": "1",
         "FLYDSL_GPU_ARCH": arch,
         "GPU_ARCHS": arch,
         "CU_NUM": str(cu_num),
     }
-    if num_xcds:
-        env["AITER_NUM_XCDS"] = str(num_xcds)
+    env["AITER_NUM_XCDS"] = str(num_xcds or target_num_xcds(arch, cu_num))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env))
+        clear_varlen_cus()
+        stack.callback(clear_varlen_cus)
         for function in cached:
             function.cache_clear()
             stack.callback(function.cache_clear)
