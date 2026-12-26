@@ -441,7 +441,7 @@ if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
     mla_arch=$(python3 -c \
         "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
     if [[ "$mla_arch" == "gfx950" ]]; then
-        mla_msk0_args="-c 21 8192 -b 1 4 -n 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
+        mla_msk0_args="-c 21 8192 -b 1 4 -n 16,3 16,4 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
     fi
     # FP8 decode with non-unit q/kv scales, one shape per non-persistent FP8 kernel
     # (8,1 16,1 16,2 16,4 128,1). gfx950 skips 16,4 until #9526 is fixed.
