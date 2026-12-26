@@ -237,7 +237,7 @@ def pa_prefill_sparse(
             float(softmax_scale),
             min_kv_seq_len=float("inf"),  # skip min_kv_seq_len check
             has_pe=False,
-            attn_sink=attn_sink.contiguous() if attn_sink is not None else None,
+            attn_sink=attn_sink,  # mla_gluon copies it for a regime that needs stride 1
         )
         return out
 
