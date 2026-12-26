@@ -152,6 +152,12 @@ def _generate_a8w4_gui_data(
     )
 
     return {
+        "inp": inp,
+        "topk_weights": topk_weights,
+        "topk_ids": topk_ids,
+        "w1_q": w1_q,
+        "w2_q": w2_q,
+        "w2_scale": w2_scale,
         "inter_pad": inter_pad,
         "topk": topk,
         "a_q": a_q,
@@ -851,6 +857,124 @@ def test_flydsl_stage1_pre_act_hook(out_dtype):
         )
         after = after.view(out.shape)
     _check_close(after.float(), out.float(), f"pre_act_hook {out_dtype}", atol=0.05)
+
+
+def _fused_moe_with_hook(data, hook):
+    from aiter.fused_moe import fused_moe
+
+    return fused_moe(
+        data["inp"],
+        data["w1_shuf"],
+        data["w2_shuf"],
+        data["topk_weights"],
+        data["topk_ids"],
+        activation=ActivationType.Swiglu,
+        quant_type=Q_TYPE,
+        w1_scale=data["w1_scale_shuf"],
+        w2_scale=data["w2_scale_shuf"],
+        gate_mode="interleave",
+        pre_act_hook=hook,
+    )
+
+
+@pytest.mark.parametrize("token", [16, 2304])
+@_SKIP_GFX950_FLYDSL
+def test_fused_moe_pre_act_hook(token):
+    """fused_moe hands the hook the gate/up and the routes it sorted, on both sides
+    of the token count where the block grows, and runs stage 2 on the hook's edits."""
+    from aiter.fused_moe import swiglu
+
+    model_dim, inter_dim, E, topk = 512, 256, 8, 2
+    data = _generate_a8w4_gui_data(token, model_dim, inter_dim, E, topk, 32)
+    cols = torch.arange(inter_dim, device="cuda")
+    gate = cols // 16 * 32 + cols % 16
+    up = gate + 16
+    activated = []
+
+    def hook(h, routes):
+        n = int(routes.num_valid_ids.flatten()[0])
+        rows = routes.sorted_token_ids[:n].long()
+        experts = routes.sorted_expert_ids.long().repeat_interleave(routes.block_m)[:n]
+        rows_token, rows_slot = rows & 0xFFFFFF, rows >> 24
+        keep = rows_token < token
+        assert int(keep.sum()) == token * topk
+        rows_token, rows_slot, experts = (
+            t[keep] for t in (rows_token, rows_slot, experts)
+        )
+        assert torch.equal(data["topk_ids"][rows_token, rows_slot].long(), experts)
+        torch.testing.assert_close(
+            routes.sorted_weights[:n][keep].float(),
+            data["topk_weights"][rows_token, rows_slot].float(),
+        )
+        activated.append(swiglu(h[..., gate].float(), h[..., up].float()))
+        h[rows_token, rows_slot] *= 1.0 + 0.1 * experts[:, None].to(h.dtype)
+        activated.append(swiglu(h[..., gate].float(), h[..., up].float()))
+
+    out = _fused_moe_with_hook(data, hook)
+    torch.cuda.synchronize()
+    assert len(activated) == 2, "the hook runs once per call"
+    _check_close(data["ref_stage1"].float(), activated[0], "gate/up", atol=0.05)
+    ref = torch_moe_stage2(
+        activated[1].to(torch.bfloat16),
+        data["w1_q"],
+        data["w2_q"],
+        data["topk_weights"],
+        data["topk_ids"],
+        dtype=torch.bfloat16,
+        quant_type=Q_TYPE,
+        w2_scale=data["w2_scale"],
+        a2_scale=None,
+        doweight=True,
+    )
+    _check_close(ref, out, f"fused_moe pre_act_hook t{token}")
+
+
+def test_fused_moe_pre_act_hook_refuses_other_paths():
+    """A call that would run without the hook is refused before anything runs. Host-only."""
+    from aiter.fused_moe import fused_moe
+
+    calls = []
+    x = torch.zeros(1, 512, dtype=torch.bfloat16)
+    ids = torch.zeros(1, 1, dtype=torch.int32)
+    w1 = torch.zeros(1, 512, 512, dtype=torch.bfloat16)
+    w2 = torch.zeros(1, 512, 256, dtype=torch.bfloat16)
+
+    def run(**kwargs):
+        return fused_moe(
+            x, w1, w2, ids.float(), ids, pre_act_hook=calls.append, **kwargs
+        )
+
+    with pytest.raises(NotImplementedError, match="deterministic"):
+        run(deterministic=True)
+    with pytest.raises(NotImplementedError, match="shared experts"):
+        run(shared_w1=w1)
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "gfx, inter_dim, reason",
+    [("gfx950", 2304, ""), ("gfx950", 384, "256"), ("gfx942", 2304, "gfx942")],
+)
+def test_pre_act_hook_supported(monkeypatch, gfx, inter_dim, reason):
+    """What a caller asks at startup, before it has inputs. Host-only."""
+    from aiter import fused_moe
+
+    monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: gfx)
+    ok, why = fused_moe.pre_act_hook_supported(inter_dim)
+    assert ok == (not reason) and reason in why
+
+
+@_SKIP_GFX950_FLYDSL
+def test_fused_moe_pre_act_hook_refuses_weights_its_kernels_cannot_read():
+    calls = []
+    data = _generate_a8w4_gui_data(16, 512, 384, 8, 2, 32)
+    with pytest.raises(NotImplementedError, match="multiple of 256"):
+        _fused_moe_with_hook(data, lambda h, routes: calls.append(h))
+    data = _generate_a8w4_gui_data(16, 512, 256, 8, 2, 32)
+    data["w1_shuf"] = data["w1_q"]  # not preshuffled
+    with pytest.raises(NotImplementedError, match="not preshuffled"):
+        _fused_moe_with_hook(data, lambda h, routes: calls.append(h))
+    assert not calls
 
 
 # ---------------------------------------------------------------------------
