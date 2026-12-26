@@ -301,24 +301,45 @@ def _mha_v4_bf16_fwd(
             local_acc = tl.zeros((BLOCK_M, D), tl.float32)
             local_sum = tl.zeros((BLOCK_M,), tl.float32)
             local_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+            if FUSED_SOFTMAX:
+                local_shift = tl.zeros((BLOCK_M,), tl.float32)
             for i in range(cursor * parts, stop_col * parts):
                 col = tl.load(Indices + first + i // parts)
                 col = tl.maximum(0, tl.minimum(col, cols - 1))
                 start = col * KV_TILE + (i % parts) * BLOCK_N
                 kv = ki + start.to(index_ty) * hk * D
-                local_acc, local_max, local_sum = _attention_step(
-                    q,
-                    K,
-                    V,
-                    kv[:, None] + d[None, :],
-                    start + n,
-                    scale,
-                    local_acc,
-                    local_max,
-                    local_sum,
-                    N,
-                    not FULL_N,
-                )
+                if FUSED_SOFTMAX:
+                    local_acc, local_max, local_sum, local_shift = _fused_softmax_step(
+                        q,
+                        K,
+                        V,
+                        kv[:, None] + d[None, :],
+                        start + n,
+                        scale,
+                        local_acc,
+                        local_max,
+                        local_sum,
+                        local_shift,
+                        N,
+                        not FULL_N,
+                    )
+                else:
+                    local_acc, local_max, local_sum = _attention_step(
+                        q,
+                        K,
+                        V,
+                        kv[:, None] + d[None, :],
+                        start + n,
+                        scale,
+                        local_acc,
+                        local_max,
+                        local_sum,
+                        N,
+                        not FULL_N,
+                    )
+            if FUSED_SOFTMAX:
+                # Restore the log scale for LSE, including empty mask rows.
+                local_max += local_shift
             if SOL:
                 # Continue the same online softmax. A pooled column represents
                 # the tokens in one unselected block, including a possible tail.

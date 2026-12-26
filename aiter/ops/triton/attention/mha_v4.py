@@ -88,15 +88,25 @@ def _launch_bf16(
         raise ValueError(
             "Expected contiguous FP32 LSE with shape [batch, heads, query]"
         )
+    # Keep the dense opt-in independent of the sparse accuracy tradeoff.
+    fused_flag = (
+        "AITER_MHA_V4_SPARSE_FUSED_SOFTMAX"
+        if lut is not None
+        else "AITER_MHA_V4_FUSED_SOFTMAX"
+    )
     fused_softmax = (
         fp8_v
-        and lut is None
+        and pooled is None
+        and not range_cols
         and kv_splits == 1
         and seqlens_k is None
         and not causal_block
         and not thd
-        and os.getenv("AITER_MHA_V4_FUSED_SOFTMAX") == "1"
+        and os.getenv(fused_flag) == "1"
     )
+    if fused_softmax and q_tile == 64 and hk % 32 == 0:
+        # Long 64x64 masks can be slower than the online reduction on gfx1201.
+        fused_softmax = n < (24576 if scaled_qk else 12288)
     with torch.cuda.device(q.device):
         folder = resolve_config_dir("attention", "MHA_V4", arch="gfx1201")
         table = load_config_json(f"{folder}/DEFAULT.json")

@@ -4782,6 +4782,72 @@ def test_mha_v4_gfx1201_rotation():
         assert torch.equal(descale, scale)
 
 
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 sparse fused softmax")
+@parametrize("tile", [(64, 64), (256, 64), (256, 128)])
+@parametrize("fmt", [AttentionFormat.BF16, FP8, AttentionFormat.INT8])
+def test_mha_v4_gfx1201_sparse_fused(tile, fmt):
+    # Skip column zero. Start well below zero, force a rollback, then
+    # compete with a one-key tail. The second mask row selects nothing.
+    tm, tn = tile
+    q = torch.ones(1, tm + 1, 2, 128, device="cuda")
+    k = torch.full((1, 3 * tn + 1, 1, 128), 96.0, device="cuda")
+    k[:, tn : 2 * tn] = -96
+    k[:, 2 * tn : -1] = 0
+    k[:, -1] = 4
+    v = torch.ones_like(k)
+    v[:, -1] = -1
+    unit = torch.ones(1, device="cuda")
+    dtype = {
+        AttentionFormat.BF16: torch.bfloat16,
+        AttentionFormat.INT8: torch.int8,
+        FP8: torch.float8_e4m3fn,
+    }[fmt]
+    per_tensor = AttentionScaleMode.F32_PER_TENSOR
+    mode = AttentionScaleMode.NONE if fmt == AttentionFormat.BF16 else per_tensor
+
+    def lut(data):
+        return torch.tensor(data, device=q.device, dtype=torch.int32)
+
+    with mock.patch.dict(os.environ, AITER_MHA_V4_SPARSE_FUSED_SOFTMAX="1"):
+        out, lse = mha_v4_packed(
+            q.to(dtype),
+            k.to(dtype),
+            v.to(torch.float8_e4m3fn),
+            unit,
+            unit,
+            unit,
+            fmt,
+            fmt,
+            FP8,
+            mode,
+            mode,
+            per_tensor,
+            softmax_scale=1 / 128,
+            return_lse=True,
+            block_tile=tile,
+            kv_block_indices=lut([1, 2, 3, 1]),
+            lut_start=lut([0, 3, 3, 4]),
+            lut_count=lut([3, 0, 1, 0]),
+        )
+    # Each query head uses its own LUT row despite sharing the KV head.
+    # The first head sees tn unit logits in exp space plus exp(4).
+    expected = (tn - math.exp(4)) / (tn + math.exp(4))
+    torch.testing.assert_close(
+        out[0, :tm, 0].float(),
+        torch.full_like(q[0, :tm, 0], expected),
+        atol=0.05,
+        rtol=0,
+    )
+    assert (out[0, :tm, 1] == 1).all()
+    assert not out[0, -1].count_nonzero()
+    lse = lse.reshape(2, tm + 1)
+    assert torch.isneginf(lse[:, -1]).all()
+    ref = torch.tensor([math.log(tn + math.exp(4)), math.log(tn) - 96], device=q.device)
+    torch.testing.assert_close(
+        lse[:, :tm], ref[:, None].expand(2, tm), atol=0.09, rtol=0
+    )
+
+
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 quantized Sol-Attn")
 @parametrize("fp8_qk", [False, True])
 @parametrize("tile", [(64, 64), (256, 64), (256, 128)])
