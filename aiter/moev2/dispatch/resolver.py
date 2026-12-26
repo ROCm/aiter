@@ -342,21 +342,21 @@ def _selected(problem, logs, found=None):
                 f"for {keys} with intermediate_pad={pad}"
             )
             logs.append((INFO, line))
-    # Mirror legacy's explicit A4W4 sort tile selection at the same tier.
+    # Mirror legacy's choice of the replaced pair, at the same tier, for an explicit
+    # sort tile (A4W4, BF16) and for BF16 weights not marked is_shuffled.
     block_m = problem.extras.get("block_size_M")
     previous, tier = selected.replaced
-    if (
-        block_m is not None
-        and previous is not None
-        and tier == selected.tier
-        and selected.cells is not None
-        and int(block_m) != int(selected.cells["block_m"])
-        and int(block_m) == int(previous["block_m"])
-        and str(selected.cells.get("kernelName1", "")).startswith(
-            "flydsl_moe1_afp4_wfp4_"
-        )
-    ):
-        selected = replace(selected, cells=previous)
+    if previous is not None and tier == selected.tier and selected.cells is not None:
+        name = str(selected.cells.get("kernelName1", ""))
+        bf16 = name.startswith("flydsl_moe1_abf16_wbf16_")
+        if bf16 or name.startswith("flydsl_moe1_afp4_wfp4_"):
+            other_sort = block_m is not None and int(block_m) != int(
+                selected.cells["block_m"]
+            )
+            if (other_sort or (bf16 and not problem.fully_shuffled)) and (
+                block_m is None or int(block_m) == int(previous["block_m"])
+            ):
+                selected = replace(selected, cells=previous)
     return selected
 
 

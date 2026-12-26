@@ -29,6 +29,7 @@ from aiter.ops.flydsl.moe_common import (
     GateMode,
     get_flydsl_activation_name,
     gptoss_a16w4_layout_ok,
+    gptoss_zero_pad,
     supports_gptoss_a16w4,
 )
 from aiter.ops.flydsl.mxfp4_kname import (
@@ -332,8 +333,6 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
         kn2,
     )
     if gptoss and not gptoss_a16w4_layout_ok(
-        p.shape.inter_dim,
-        p.shape.m,
         p.fully_shuffled,
         p.gate_mode,
         p.layout.gate_up_interleave,
@@ -1093,6 +1092,11 @@ def _gptoss_tiles(p, params):
     )
 
 
+def _gptoss_zero_pad(p):
+    pad = gptoss_zero_pad(p.gate_mode, p.layout.hidden_pad, p.layout.intermediate_pad)
+    return {} if pad is None else {"gptoss_zero_pad": pad}
+
+
 class _FlydslStage1(Stage1):
     prefixes = (kernel_names.FLYDSL,)
 
@@ -1150,6 +1154,7 @@ class _FlydslStage1(Stage1):
             stage1.keywords.update(
                 a16w4_gate_mode=p.gate_mode.value,
                 gptoss_pad=p.layout.intermediate_pad // 128 * 128,
+                **_gptoss_zero_pad(p),
             )
         return stage1
 
@@ -1400,6 +1405,7 @@ class FlydslGemm2(Stage2):
         )
         if _gptoss_tiles(p, params):
             stage2.keywords["gptoss_pad"] = p.layout.intermediate_pad // 128 * 128
+            stage2.keywords.update(_gptoss_zero_pad(p))
         return stage2
 
     def row_params(self, p, row):

@@ -952,6 +952,24 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
+def _a16w16_barrier_kernels() -> dict[str, dict]:
+    """The gfx950 128-row a16w16 pair with ``a_read_barrier`` (``_sb`` names).
+
+    They are not in the lists above: the CK-MoE tuner copies a fixed set of fields
+    from those lists, without this one, so it would time the plain kernel.
+    """
+    listed = {
+        **get_flydsl_stage1_kernels_a16w16("bf16"),
+        **get_flydsl_stage2_kernels_a16w16("bf16"),
+    }
+    names = (
+        flydsl_kernel_name(1, "bf16", "bf16", "bf16", 128, 128, 128) + "_bnt0_xcd8",
+        flydsl_kernel_name(2, "bf16", "bf16", "bf16", 128, 128, 128, "atomic")
+        + "_xcd8",
+    )
+    return {name + "_sb": {**listed[name], "a_read_barrier": True} for name in names}
+
+
 def _register_all_configs():
     """Pre-populate _KERNEL_PARAMS with all supported configs at import time."""
     for a in ("fp8", "fp4", "fp16", "bf16"):
@@ -973,6 +991,7 @@ def _register_all_configs():
     # compile_flydsl_moe_stage{1,2} never pass out_dtype into the a16w-mix port.
     _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a16w16("bf16"))
     _KERNEL_PARAMS.update(get_flydsl_stage2_kernels_a16w16("bf16"))
+    _KERNEL_PARAMS.update(_a16w16_barrier_kernels())
 
 
 _register_all_configs()
@@ -1006,6 +1025,7 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    a_read_barrier: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1044,6 +1064,7 @@ def compile_flydsl_moe_stage1(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, LDS staging) from this arch string.
             rocm_arch=str(get_rocm_arch()),
+            **({"a_read_barrier": True} if a_read_barrier else {}),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
@@ -1108,6 +1129,7 @@ def compile_flydsl_moe_stage2(
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
+    a_read_barrier: bool = False,
 ):
     """Compile stage2 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W) down-proj: build the ported gemm2
@@ -1140,6 +1162,7 @@ def compile_flydsl_moe_stage2(
                 else "atomic"
             ),
             topk=topk,
+            **({"a_read_barrier": True} if a_read_barrier else {}),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
@@ -1867,6 +1890,8 @@ def _flydsl_moe_stage1_impl(
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
     gptoss_pad: int | None = None,
+    gptoss_zero_pad: tuple[int, int] | None = None,
+    a_read_barrier: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -1957,6 +1982,8 @@ def _flydsl_moe_stage1_impl(
         flydsl_a16w4_gemm1(
             bias=bias,
             inter_pad=skip,
+            # (hidden, intermediate) padding is (K, N) here and (N, K) in stage 2.
+            zero_pad=gptoss_zero_pad and gptoss_zero_pad[::-1],
             a_bf16=a.to(torch.bfloat16).contiguous(),
             w1_u8=w1.view(torch.uint8).contiguous(),
             w1_scale_u8=(
@@ -1995,6 +2022,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
             **_a16w4_shared_tile(shared_tile, 1),
+            a_read_barrier=a_read_barrier,
         )
         return inter_sorted
     # gfx942 a8w4 (MXFP8 A x MXFP4 W), the `_g942` names (in_dtype="a8w4_gfx942"). The
@@ -2443,6 +2471,8 @@ def flydsl_moe_stage1(
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
     gptoss_pad: int | None = None,
+    gptoss_zero_pad: tuple[int, int] | None = None,
+    a_read_barrier: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2493,6 +2523,7 @@ def flydsl_moe_stage1(
         gate_mode=gate_mode,
         model_dim_pad=model_dim_pad,
         gptoss_pad=gptoss_pad,
+        gptoss_zero_pad=gptoss_zero_pad,
         inter_dim_pad=inter_dim_pad,
         bias=bias,
         topk_ids=topk_ids,
@@ -2508,6 +2539,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        a_read_barrier=a_read_barrier,
     )
 
 
@@ -2556,6 +2588,8 @@ def _flydsl_moe_stage2_impl(
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
     gptoss_pad: int | None = None,
+    gptoss_zero_pad: tuple[int, int] | None = None,
+    a_read_barrier: bool = False,
 ) -> torch.Tensor:
     """Run stage2 with injectable compiler and launch-argument builders."""
 
@@ -2634,6 +2668,7 @@ def _flydsl_moe_stage2_impl(
         flydsl_a16w4_gemm2(
             bias=bias,
             inter_pad=skip,
+            zero_pad=gptoss_zero_pad,
             inter_sorted_bf16=inter_states,
             w2_u8=w2.view(torch.uint8).contiguous(),
             w2_scale_u8=(
@@ -2665,6 +2700,7 @@ def _flydsl_moe_stage2_impl(
             fused_shared_w2=fused_shared_w2,
             fused_shared_w2_scale=fused_shared_w2_scale,
             **_a16w4_shared_tile(shared_tile, 2),
+            a_read_barrier=a_read_barrier,
         )
         if _epilog == "reduce":
             _run_moe_reduction(
@@ -2936,6 +2972,8 @@ def flydsl_moe_stage2(
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
     gptoss_pad: int | None = None,
+    gptoss_zero_pad: tuple[int, int] | None = None,
+    a_read_barrier: bool = False,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2999,6 +3037,7 @@ def flydsl_moe_stage2(
         b_nt=b_nt,
         model_dim_pad=model_dim_pad,
         gptoss_pad=gptoss_pad,
+        gptoss_zero_pad=gptoss_zero_pad,
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         bias=bias,
@@ -3015,6 +3054,7 @@ def flydsl_moe_stage2(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        a_read_barrier=a_read_barrier,
     )
 
 
