@@ -780,7 +780,13 @@ def grid_is_resident(compiled, *, grid: int, cu_count: int) -> bool:
 
 
 def check_resident_grid(
-    launch, compiled, *, grid: int, cu_count: int, owner: str
+    launch,
+    compiled,
+    *,
+    grid: int,
+    cu_count: int,
+    owner: str,
+    fix: str = "lower the rung's grid_cap or block",
 ) -> None:
     """Raise unless *grid* workgroups of *compiled*, a compile of *launch*
     (``load_launcher``), fit on *cu_count* CUs at once.
@@ -794,8 +800,7 @@ def check_resident_grid(
         raise RuntimeError(
             f"{owner}: {kernel_symbol(launch)} launches {grid} persistent "
             f"workgroups, but only {per_cu} per CU ({per_cu * cu_count} on "
-            f"{cu_count} CUs) fit at once, so the launch would hang; lower "
-            "the rung's grid_cap or block"
+            f"{cu_count} CUs) fit at once, so the launch would hang; {fix}"
         )
 
 

@@ -27,7 +27,6 @@ bit for bit except a rare fp32 summation-order difference, and the norm output m
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import functools
 import logging
 import struct
@@ -47,6 +46,7 @@ from .comm_collectives_host_shared import (
     preload_launcher,
     require_arch,
 )
+from .graph_inputs import IpcRegistry as _IpcRegistry
 from .ipc_heap import IpcHeap
 from .kernels.comm import quick_allreduce_pull as K
 from .kernels.tensor_shim import _run_compiled
@@ -88,44 +88,6 @@ def rung_name(rung: policy.FusedPullRung) -> str:
         str(k).lower() if not isinstance(k, bool) else ("wave" if k else "block")
         for k in rung.cfg
     )
-
-
-class _IpcRegistry:
-    """The peers' views of graph-captured input allocations, opened once per handle."""
-
-    def __init__(self):
-        self.opened: dict[bytes, int] = {}
-        hip = IpcHeap._load_hip()
-        hip.hipMemGetAddressRange.restype = ctypes.c_int
-        hip.hipMemGetAddressRange.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_size_t),
-            ctypes.c_void_p,
-        ]
-        self._hip = hip
-
-    def export(self, ptr: int) -> tuple[int, bytes]:
-        """(base of the allocation holding *ptr*, its IPC handle)."""
-        base, size = ctypes.c_void_p(), ctypes.c_size_t()
-        rc = self._hip.hipMemGetAddressRange(
-            ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr)
-        )
-        if rc != 0:
-            raise RuntimeError(f"hipMemGetAddressRange failed: {rc}")
-        return int(base.value), IpcHeap.get_mem_handle_bytes(int(base.value))
-
-    def open(self, handle: bytes) -> int:
-        if handle not in self.opened:
-            self.opened[handle] = IpcHeap.open_mem_handle(handle)
-        return self.opened[handle]
-
-    def close(self):
-        for base in self.opened.values():
-            try:
-                IpcHeap.close_mem_handle(base)
-            except RuntimeError:
-                pass
-        self.opened.clear()
 
 
 class PullAllReduceRMSNorm:
