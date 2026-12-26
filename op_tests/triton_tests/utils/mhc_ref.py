@@ -30,6 +30,7 @@ __all__ = [
     "get_test_shapes",
     "is_doubly_stochastic",
     "mhc_post_torch",
+    "mhc_pre_dsv4_torch",
     "mhc_torch",
     "sinkhorn_knopp_exp_domain_torch",
     "sinkhorn_knopp_log_domain_torch",
@@ -451,6 +452,55 @@ def generate_mhc_post_inputs(
     comb_mix = torch.randn(M, n, n, dtype=torch.float32, device=device) * 0.1
 
     return layer_input, residual, post_mix, comb_mix
+
+
+def mhc_pre_dsv4_torch(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    eps: float,
+    pre_eps: float,
+    sinkhorn_eps: float,
+    post_multiplier: float,
+    sinkhorn_iters: int,
+    pre_mix: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Differentiable reference of ``mhc_pre_dsv4``.
+
+    It computes in FP32, or in FP64 when ``residual`` is FP64. ``pre_mix``
+    contracts the streams instead of this residual's own pre-mix, which is then
+    a fourth output.
+    """
+    work = torch.promote_types(residual.dtype, torch.float32)
+    M, n, C = residual.shape
+    x = residual.to(work).reshape(M, n * C)
+    rms = torch.sqrt(torch.mean(x.square(), dim=-1, keepdim=True) + eps)
+    phi = fn.T if pre_mix is not None else fn.T.to(residual.dtype)
+    logits = (x / rms) @ phi.to(work)
+    stream_scale = torch.cat(
+        (
+            scale[0].expand(n),
+            scale[1].expand(n),
+            scale[2].expand(n * n),
+        )
+    )
+    logits = logits * stream_scale + base.to(work)
+    pre = torch.sigmoid(logits[:, :n]) + pre_eps
+    post = (post_multiplier * torch.sigmoid(logits[:, n : 2 * n])).unsqueeze(-1)
+    comb = logits[:, 2 * n :].reshape(M, n, n)
+    if sinkhorn_iters > 0:
+        row_max = comb.amax(dim=-1, keepdim=True)
+        comb = torch.exp(comb - row_max)
+        comb = comb / comb.sum(dim=-1, keepdim=True) + sinkhorn_eps
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+        for _ in range(sinkhorn_iters - 1):
+            comb = comb / (comb.sum(dim=-1, keepdim=True) + sinkhorn_eps)
+            comb = comb / (comb.sum(dim=-2, keepdim=True) + sinkhorn_eps)
+    contract = pre if pre_mix is None else pre_mix
+    layer_input = torch.einsum("mn,mnc->mc", contract, residual.to(work))
+    outputs = post, comb, layer_input.to(residual.dtype)
+    return outputs if pre_mix is None else (*outputs, pre)
 
 
 def mhc_e2e_ref(
