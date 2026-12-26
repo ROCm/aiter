@@ -200,9 +200,6 @@ class _LayerNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         x, w, m, v = ctx.saved_tensors
-        # The kernels read x and dy, and write dx, with one row stride. x can be
-        # a slice of a wider tensor, and dy an expanded or transposed gradient.
-        x, dy = x.contiguous(), dy.contiguous()
         N = w.shape[0]
 
         dw = torch.empty((N,), dtype=w.dtype, device=w.device)
@@ -239,9 +236,6 @@ class _Layernorm2dFwdWithAdd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         x, w, m, v = ctx.saved_tensors
-        # The kernels read x and dy, and write dx, with one row stride. x can be
-        # a slice of a wider tensor, and dy an expanded or transposed gradient.
-        x, dy = x.contiguous(), dy.contiguous()
         N = w.shape[0]
 
         dw = torch.empty((N,), dtype=w.dtype, device=w.device)

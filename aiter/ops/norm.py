@@ -9,6 +9,7 @@ from ..jit.core import ENABLE_CK
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..utility import dtypes
+from .quant import pertoken_quant
 
 
 def gen_layer_norm_fake_tensors(
@@ -229,12 +230,13 @@ def _check_smoothquant(out: Tensor, xscale: Tensor, yscale: Tensor) -> None:
 
 
 # residual_in and residual_out are None for the interface without the add.
+# xscale is None for DynamicQuant, which is SmoothQuant with unit input scales.
 def _layernorm_smoothquant_flydsl(
     out: Tensor,
     input: Tensor,
     residual_in: Tensor | None,
     residual_out: Tensor | None,
-    xscale: Tensor,
+    xscale: Tensor | None,
     yscale: Tensor,
     weight: Tensor | None,
     bias: Tensor | None,
@@ -242,6 +244,8 @@ def _layernorm_smoothquant_flydsl(
     x_bias: Tensor | None,
 ) -> None:
     add = residual_in is not None
+    if xscale is None:
+        xscale = torch.ones(input.shape[-1], dtype=torch.float32, device=input.device)
     residuals = (
         {"residual_in": residual_in, "residual_out": residual_out} if add else {}
     )
@@ -351,6 +355,10 @@ def _triton_forward(
         return torch.empty_like(input) if out is None else None
     n = input.shape[-1]
     add = residual_in is not None
+    # The Triton quantized kernels can load their fp32 intermediate before
+    # another wave has stored it. Only the SmoothQuant callers that already
+    # used them stay on them; the others quantize the fp32 result here.
+    split_quant = yscale is not None and (native_contract or xscale is None)
     if x_bias is not None:
         if native_contract:
             # Add before rounding, as in the native and FlyDSL kernels.
@@ -364,6 +372,10 @@ def _triton_forward(
             x = _rows(input + torch.broadcast_to(x_bias, input.shape), n)
     else:
         x = _rows(input, n)
+    if split_quant and add:
+        residual_out.copy_((x + _rows(residual_in, n)).view(residual_out.shape))
+        x = _rows(residual_out, n)
+        add = False
     affine = (weight.contiguous(), bias.contiguous(), epsilon)
     with torch.cuda.device(input.device):
         if not add and yscale is None:
@@ -371,6 +383,16 @@ def _triton_forward(
             if out is None:
                 return _like_input(input, result)
             out.copy_(result.view(out.shape))
+            return
+        if split_quant:
+            with torch.no_grad():
+                y, scale = pertoken_quant(
+                    triton_norm.layer_norm(x.float(), *affine),
+                    x_scale=None if xscale is None else xscale.reshape(-1),
+                    quant_dtype=out.dtype,
+                )
+                out.copy_(y.view(out.shape))
+                yscale.copy_(scale.view(yscale.shape))
             return
         y = _out_rows(out, n)
         if add:
@@ -380,14 +402,7 @@ def _triton_forward(
             triton_norm.layernorm2d_fwd_with_add(y, x, res_in, res_out, *affine)
         else:
             scale = _out_rows(yscale, 1, contiguous=True)
-            if xscale is None:
-                if add:
-                    triton_norm.layernorm2d_fwd_with_add_dynamicquant(
-                        y, x, res_in, res_out, scale, *affine
-                    )
-                else:
-                    triton_norm.layernorm2d_fwd_with_dynamicquant(y, x, scale, *affine)
-            elif add:
+            if add:
                 triton_norm.layernorm2d_fwd_with_add_smoothquant(
                     y, x, res_in, res_out, xscale.contiguous(), scale, *affine
                 )
@@ -524,6 +539,10 @@ def layernorm2d_fwd_with_dynamicquant(
     epsilon: float,
     x_bias: Tensor | None = None,
 ) -> None:
+    if _use_flydsl():
+        return _layernorm_smoothquant_flydsl(
+            out, input, None, None, None, yscale, weight, bias, epsilon, x_bias
+        )
     _triton_forward(input, weight, bias, epsilon, x_bias, out=out, yscale=yscale)
 
 
@@ -539,6 +558,19 @@ def layernorm2d_fwd_with_add_dynamicquant(
     epsilon: float,
     x_bias: Tensor | None = None,
 ) -> None:
+    if _use_flydsl():
+        return _layernorm_smoothquant_flydsl(
+            out,
+            input,
+            residual_in,
+            residual_out,
+            None,
+            yscale,
+            weight,
+            bias,
+            epsilon,
+            x_bias,
+        )
     _triton_forward(
         input,
         weight,
