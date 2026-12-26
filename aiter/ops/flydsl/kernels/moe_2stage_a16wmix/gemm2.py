@@ -369,6 +369,7 @@ def _gemm2_body_a16w4(
         row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
         dma_via_vgpr=_is_gfx942,
+        even_odd_k=_is_gfx942 and w_dtype == "fp4",
     )
 
     # ---- N-column addressing (W2 cols of model_dim; wave owns _n_per_wave) ------
