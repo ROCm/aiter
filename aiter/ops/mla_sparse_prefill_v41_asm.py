@@ -100,6 +100,7 @@ def _auto_v41_asm_splits(
 ) -> int:
     if n == 0 or n > 64:
         return 1
+    # Retain the original uniform widths for caller-provided workspace.
     # Warm Q/O-kernel measurements cover these two physical CSA pools and
     # N=8/16/32/48/64. Do not extrapolate the winners to unmeasured batches
     # or pool sizes. Prefix cardinality is a metadata-only workload estimate;
@@ -121,6 +122,114 @@ def _auto_v41_asm_splits(
     from .mla_sparse_prefill import _asm_v41_kv_splits
 
     return _asm_v41_kv_splits(n, nnz, get_cu_num())
+
+
+# Measured topk=1024 overrides. The automatic topk=512 policy uses ranges below.
+# Small: (physical CSA pool, topk, total extend nnz, N) -> uniform width.
+_V41_SMALL = {
+    (65536, 1024, 36, 8): 9,
+    (65536, 1024, 136, 16): 9,
+    (65536, 1024, 4656, 96): 2,
+    (65536, 1024, 12288, 96): 2,
+    (1048576, 1024, 36, 8): 9,
+    (1048576, 1024, 136, 16): 9,
+    (1048576, 1024, 12288, 96): 2,
+}
+# Mixed: (topk, extend nnz per query, total N) -> tail width.
+_V41_TAIL = {
+    (1024, 64, 257): 8,
+    (1024, 64, 264): 8,
+    (1024, 64, 272): 8,
+    (1024, 64, 288): 4,
+    (1024, 64, 320): 4,
+    (1024, 128, 257): 8,
+    (1024, 128, 258): 8,
+    (1024, 128, 260): 8,
+    (1024, 128, 264): 8,
+    (1024, 128, 268): 8,
+    (1024, 128, 272): 8,
+    (1024, 128, 280): 8,
+    (1024, 128, 288): 4,
+    (1024, 128, 296): 4,
+    (1024, 128, 304): 4,
+    (1024, 128, 312): 4,
+    (1024, 128, 320): 4,
+    (1024, 128, 328): 2,
+    (1024, 128, 336): 2,
+    (1024, 128, 513): 8,
+    (1024, 128, 514): 8,
+    (1024, 128, 516): 8,
+    (1024, 128, 520): 8,
+    (1024, 128, 524): 8,
+    (1024, 128, 528): 8,
+    (1024, 128, 536): 8,
+    (1024, 128, 544): 8,
+    (1024, 128, 552): 4,
+    (1024, 128, 560): 4,
+    (1024, 128, 568): 4,
+    (1024, 128, 576): 4,
+    (1024, 128, 769): 16,
+    (1024, 128, 770): 8,
+    (1024, 128, 772): 8,
+    (1024, 128, 776): 8,
+    (1024, 128, 780): 8,
+    (1024, 128, 784): 8,
+    (1024, 128, 792): 8,
+    (1024, 128, 800): 4,
+    (1024, 128, 808): 4,
+    (1024, 128, 816): 4,
+    (1024, 128, 1025): 4,
+    (1024, 128, 1026): 8,
+    (1024, 128, 1028): 4,
+    (1024, 128, 1032): 4,
+    (1024, 128, 1036): 4,
+    (1024, 128, 1040): 8,
+    (1024, 128, 1048): 4,
+    (1024, 128, 1056): 4,
+    (1024, 128, 1064): 4,
+    (1024, 128, 1080): 4,
+    (1024, 192, 257): 8,
+    (1024, 192, 264): 8,
+    (1024, 192, 272): 8,
+    (1024, 192, 288): 4,
+    (1024, 192, 320): 4,
+    (1024, 256, 257): 8,
+    (1024, 256, 264): 8,
+    (1024, 256, 272): 8,
+    (1024, 256, 288): 4,
+    (1024, 256, 320): 4,
+}
+
+
+def _auto_v41_plan(n, prefix_nnz, extend_nnz, prefix_rows):
+    """Return the number of S1 clusters and the physical cluster width."""
+    if n > 0 and prefix_nnz == 512 * n:
+        if n <= 16:
+            return 0, 10
+        if n <= 64:
+            return 0, 4
+        # A mixed launch packs eight S1 rows per body cluster. Only the
+        # final incomplete group of 256 rows uses split-K and scratch.
+        groups, tail = divmod(n, 256)
+        if (groups == 1 and 0 < tail <= 16) or (groups == 2 and 0 < tail <= 8):
+            return (n - tail) // 8, 8
+        return 0, 1
+
+    if n and prefix_nnz % n == 0:
+        k = prefix_nnz // n
+        if n <= 96:
+            s = _V41_SMALL.get((prefix_rows, k, extend_nnz, n))
+            if s is not None:
+                return 0, s
+        tail = n % 256
+        if n > 256 and tail and extend_nnz % n == 0:
+            s = _V41_TAIL.get((k, extend_nnz // n, n), 1)
+            body = n - tail
+            if s in (2, 4, 8, 16) and tail * s <= 256 and body % s == 0:
+                return body // s, s
+    return 0, _auto_v41_asm_splits(
+        n, prefix_nnz + extend_nnz, prefix_nnz=prefix_nnz, prefix_rows=prefix_rows
+    )
 
 
 def _run_qo(
@@ -218,6 +327,12 @@ def _run_qo(
                 f"mla_sparse_prefill_v41 asm requires gfx1250, got {gfx}"
             )
         require_gfx1250_asm("mla_sparse_prefill_v41")
+        body_clusters = 0
+        if splits is None and partial_r is None and partial_lse is None:
+            body_clusters, splits = _auto_v41_plan(
+                n, kv_indices_prefix.numel(), kv_indices_extend.numel(), unified_kv.size(0)
+            )
+        # Preallocated scratch retains the original uniform auto contract.
         if splits is None:
             prefix_nnz = kv_indices_prefix.numel()
             splits = _auto_v41_asm_splits(
@@ -228,19 +343,21 @@ def _run_qo(
             )
         if attn_sink is None:
             attn_sink = torch.full((64,), -math.inf, dtype=torch.float32, device=device)
+        work_rows = n - body_clusters * splits
+        launch_plan = (body_clusters << 16) | splits
         if splits > 1 or partial_r is not None:
             if partial_r is None:
                 partial_r = torch.empty(
-                    (n, splits, 65, 512), dtype=torch.float32, device=device
+                    (work_rows, splits, 65, 512), dtype=torch.float32, device=device
                 )
                 partial_lse = torch.empty(
-                    (n, splits, 64), dtype=torch.float32, device=device
+                    (work_rows, splits, 64), dtype=torch.float32, device=device
                 )
             _check_tensor(
-                "partial_r", partial_r, (n, splits, 65, 512), (torch.float32,), device
+                "partial_r", partial_r, (work_rows, splits, 65, 512), (torch.float32,), device
             )
             _check_tensor(
-                "partial_lse", partial_lse, (n, splits, 64), (torch.float32,), device
+                "partial_lse", partial_lse, (work_rows, splits, 64), (torch.float32,), device
             )
             _check_disjoint(
                 reads,
@@ -271,7 +388,7 @@ def _run_qo(
             kv_indices_extend,
             attn_sink,
             scale,
-            splits,
+            launch_plan,
             out,
             out_scale,
             partial_r if splits > 1 else None,
@@ -409,7 +526,10 @@ def _asm_sparse_prefill_v41(
     by the model's group count. Outputs/workspace must not overlap any input
     or each other. S>1 uses FP32 R[N,S,65,512] and LSE[N,S,64], in one cluster
     launch; these are scratch buffers, not a final LSE return. Preallocated
-    pairs are optional. Do not share scratch between concurrent launches.
+    pairs are optional. The auto path without preallocated scratch may
+    split only the final N % 256 queries, allocating scratch for those rows.
+    Explicit widths always apply to all queries. Do not share scratch between
+    concurrent launches.
 
     The allocating custom op returns new tensors. The buffer-writing custom
     op returns None; aliases are returned here, outside its schema.
