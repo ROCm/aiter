@@ -59,6 +59,32 @@ def test_launch_plan():
     ]
 
 
+def test_split_first_round():
+    # 90 parents padded to 96 for XCD and 120 parents already aligned.
+    assert launch_plan(2420, 2304, 256, True, split_first=True) == [((2, 4), 0, 192)]
+    assert launch_plan(5120, 1536, 256, True, split_first=True) == [((2, 4), 0, 240)]
+    assert launch_plan(4096, 2048, 256, True, split_first=True) == [((2, 4), 0, 256)]
+    # 65 parents at M=255 and M=256. Only the latter fills 130 children.
+    assert launch_plan(255, 16640, 256, True, split_first=True) == [((4, 4), 0, 65)]
+    assert launch_plan(256, 16640, 256, True, split_first=True) == [((2, 4), 0, 144)]
+    # 128 parents. At M=257 just 128 children are full, at M=384 it is 192.
+    assert launch_plan(257, 16384, 256, True, split_first=True) == [((4, 4), 0, 128)]
+    assert launch_plan(384, 16384, 256, True, split_first=True) == [((2, 4), 0, 256)]
+    for m, n, cus, xcd in (
+        (2048, 2048, 256, True),  # quarter round
+        (3585, 2304, 256, True),  # more than half a round
+        (2420, 2304, 256, False),
+        (2420, 2304, 192, True),
+        (3072, 6144, 256, True),  # existing multi-round tail
+    ):
+        assert launch_plan(m, n, cus, xcd, split_first=True) == launch_plan(
+            m, n, cus, xcd
+        )
+    assert launch_plan(2420, 2304, 256, True) == [((4, 4), 0, 90)]
+    # Only 8 XCDs are measured; other dies keep the existing plan.
+    assert launch_plan(2420, 2304, 256, True, 4, split_first=True) == [((4, 4), 0, 90)]
+
+
 def _scale_case(m, k, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     return torch.randint(
@@ -136,6 +162,12 @@ def test_dispatch_bit_identical_to_8wave(m, n, k, xcd, nt):
     "m,n,k",
     [
         (300, 1792, 5120),
+        (2048, 3072, 512),  # first round alone, K loop with no middle steps
+        (2049, 3072, 768),  # two-step unroll with one valid row in the tail
+        (2420, 2304, 5120),  # last parent row has an empty lower half
+        (2434, 2304, 5120),  # same plan, two valid rows in its lower half
+        (4228, 1792, 5120),
+        (5120, 1536, 5120),  # 120 parents, no XCD padding
         (4224, 4608, 5120),  # 342 parents: a 128x256 sub-tile remainder round
         (8320, 5120, 2304),  # K % 512 == 256
         (2048, 32768, 1280),
@@ -147,6 +179,7 @@ def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd, monkeypatch):
     output equals the 8-wave kernel's on the same 32x32 scale. A spy on the 4-wave
     entry makes a dispatch that falls back to another kernel fail."""
     import aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave as backend
+    from aiter.jit.utils.chip_info import get_cu_num
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
 
     calls = []
@@ -157,6 +190,16 @@ def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd, monkeypatch):
         lambda *a, **kw: calls.append(a[5]) or orig(*a, **kw),
     )
 
+    # A correct result alone cannot catch a disconnected planner flag.
+    launches, dies = [], []
+
+    def record_plan(*args, **kwargs):
+        plan = launch_plan(*args, **kwargs)
+        dies.append(args[4])
+        launches.extend(plan)
+        return plan
+
+    monkeypatch.setattr(backend, "launch_plan", record_plan)
     xq, xs, wsh, _ = _operands(m, n, k)
     g = torch.Generator(device="cuda").manual_seed(1)
     ws = torch.randint(
@@ -168,6 +211,8 @@ def test_dispatch_w32x32_bit_identical_to_8wave(m, n, k, xcd, monkeypatch):
     name = make_mxfp8_4wave_kernel_name(xcd, True)
     run_gemm_a8w8_mxfp8_gfx950(xq, wsh, xs, ws, got, name)
     assert calls == [name], "the call did not run the 4-wave kernel"
+    assert len(set(dies)) == 1
+    assert launches == launch_plan(m, n, get_cu_num(), xcd, dies[0], split_first=True)
     assert torch.equal(got, ref)
 
 
