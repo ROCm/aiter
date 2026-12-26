@@ -1139,42 +1139,41 @@ def test_cktile_tuning_lds_filter():
         sys.path[:] = saved_path
 
 
-def test_shared_cktile_codegen():
-    """The module both blockscale layouts share has every kernel of the two
-    modules it replaces, for both output types."""
-    _section("shared blockscale CK Tile module")
-    configs = Path(_REPO_ROOT) / "aiter" / "configs"
-    plain = configs / "a8w8_blockscale_tuned_gemm.csv"
-    shuffled = configs / "a8w8_blockscale_bpreshuffle_tuned_gemm.csv"
-
-    def instances(*args):
-        with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(
-                [
-                    sys.executable,
-                    f"{_REPO_ROOT}/csrc/ck_gemm_a8w8_blockscale/gen_instances_cktile.py",
-                    "--working_path",
-                    tmp,
-                    *map(str, args),
-                ],
-                env=dict(os.environ, GPU_ARCHS="gfx950", CU_NUM="0"),
-                check=True,
-            )
-            root = Path(tmp)
-            return (
-                {p.name for p in (root / "instances").glob("*.cpp")},
-                {p.name for p in (root / "impl").glob("*")},
-            )
-
-    own = [instances("--tune_file", table) for table in (plain, shuffled)]
-    shared = instances("--tune_file", plain, "--bpreshuffle-tune-file", shuffled)
-    for i, kind in enumerate(("instances", "implementations")):
-        _check(f"shared {kind} cover both layouts", shared[i] == own[0][i] | own[1][i])
-    for dtype in ("BF16", "FP16"):
-        _check(
-            f"shared module has {dtype} outputs",
-            any(name.endswith(f"_e{dtype}.cpp") for name in shared[0]),
-        )
+def test_gfx950_single_output_codegen():
+    """Exercise wheel and JIT output types on each generator with just the default kernels."""
+    _section("gfx950 single-output CK modules")
+    for script in (
+        "ck_gemm_a8w8/gen_instances.py",
+        "ck_gemm_a4w4_blockscale/gen_instances.py",
+        "ck_gemm_a8w8_blockscale/gen_instances.py",
+        "ck_gemm_a8w8_blockscale/gen_instances_cktile.py",
+        "ck_gemm_a8w8_blockscale_bpreshuffle/gen_instances.py",
+    ):
+        for dtype, suffixes in (
+            ("bf16", ("_eB16.cpp", "_eBF16.cpp")),
+            ("fp16", ("_eF16.cpp", "_eFP16.cpp")),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(_REPO_ROOT) / "csrc" / script),
+                        "--working_path",
+                        tmp,
+                        "--tune_file",
+                        str(root / "absent.csv"),
+                        "--output-dtype",
+                        dtype,
+                    ],
+                    env=dict(os.environ, GPU_ARCHS="gfx950", CU_NUM="0"),
+                    check=True,
+                )
+                files = list((root / "instances").glob("*.cpp"))
+                _check(
+                    f"{script} emits only {dtype} outputs",
+                    bool(files) and all(p.name.endswith(suffixes) for p in files),
+                )
 
 
 def test_target_num_xcds():
@@ -1221,7 +1220,7 @@ if __name__ == "__main__":
     test_blockscale_kernel_name_forwarding()
     test_build_tune_dict_strict_unknown_kernel()
     test_target_num_xcds()
-    test_shared_cktile_codegen()
+    test_gfx950_single_output_codegen()
     test_cktile_tuning_lds_filter()
 
     print(f"\n{'='*60}")

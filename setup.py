@@ -266,40 +266,43 @@ def _load_modules_from_config():
 
 
 def _gfx950_gemm_prebuild(modules, gfxs, configs):
-    """Drop mode 1 CK GEMM builds a single-target gfx950 wheel never needs.
+    """Trim mode 1 CK builds for single-target gfx950 wheels.
 
-    Keep everything the default dispatch, a public op or a tuner can reach.
+    Keep the full recipes for JIT, mixed wheels and PREBUILD_KERNELS=2.
+    Direct users of omitted modules or FP16 outputs need a compiler on
+    first use. Use mode 2 to prebuild both output types.
     """
     if set(gfxs) != {"gfx950"}:
         return modules
 
-    # The gfx950 preshuffle table and fallback use FlyDSL, so only an explicit
-    # "ck" row reaches plain CK, which then builds on first use. CK Tile stays
-    # for eager and padding tests. The fused GEMV is gfx942-only.
-    skipped = {
+    # Keep plain preshuffle CK Tile prebuilt for eager and padding tests
+    # running in different CI shards. The fused GEMV is gfx942-only.
+    # CK BMM and CK DeepGEMM remain callable through their JIT bindings.
+    jit_only = {
         "module_gemm_a8w8_bpreshuffle",
         "module_gemm_a8w8_bpreshuffle_fused_quant",
-        # Served by the shared module below.
-        "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
+        "module_batched_gemm_a8w8",
+        "module_batched_gemm_bf16",
+        "module_deepgemm",
+    }
+    bf16_only = {
+        "module_gemm_a8w8",
+        "module_gemm_a8w8_blockscale",
+        "module_gemm_a8w8_blockscale_cktile",
+        "module_gemm_a8w8_blockscale_bpreshuffle",
+        "module_gemm_a4w4_blockscale",
     }
     selected = []
     for args in modules:
         name = args["md_name"]
-        if name in skipped:
+        if name in jit_only:
             continue
-        if name == "module_gemm_a8w8_blockscale_cktile":
-            # Both weight layouts run the same kernels with preshuffleB as a
-            # runtime argument. Build the kernels of both tables once.
-            table = configs.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
-            args = {
-                **args,
-                "md_name": name + "_shared",
-                "blob_gen_cmd": f'{args["blob_gen_cmd"]} --bpreshuffle-tune-file "{table}"',
-                "flags_extra_cc": [
-                    *args["flags_extra_cc"],
-                    "-DAITER_CKTILE_BOTH_LAYOUTS",
-                ],
-            }
+        # Both layouts use the same CK Tile implementation with preshuffleB
+        # as a runtime argument. Export both bindings from one registry.
+        if name == "module_gemm_a8w8_blockscale_bpreshuffle_cktile":
+            continue
+        if name in bf16_only:
+            args = {**args, **ck_gemm_variant(name, args, "bf16", configs)}
         selected.append(args)
     return selected
 
@@ -352,6 +355,7 @@ if PREBUILD_KERNELS != 0:
             "skip precompilation in this environment"
         )
     else:
+        from jit.utils.gemm_recipes import ck_gemm_variant
         from jit.utils.mha_recipes import (
             get_mha_varlen_prebuild_variants_by_names,
         )

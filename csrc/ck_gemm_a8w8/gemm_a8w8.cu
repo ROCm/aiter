@@ -165,51 +165,32 @@ torch::Tensor gemm_a8w8(
     return Y.add_(bias.value());
   }
 
-  if (XQ.dtype() == at::ScalarType::Char)
-  {
-    if (x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
-    {
-      rowwise_dispatch<I8, F32, F16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
-    else if (x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::BFloat16)
-    {
-      rowwise_dispatch<I8, F32, B16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
-    else if (Y.dtype() == at::ScalarType::Half)
-    {
-      rowwise_dispatch<I8, F16, F16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
-    else if (Y.dtype() == at::ScalarType::BFloat16)
-    {
-      rowwise_dispatch<I8, B16, B16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
+  auto dispatch = [&]<typename AB, typename E>() {
+    if (x_scale.dtype() == at::ScalarType::Float)
+      rowwise_dispatch<AB, F32, E>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
     else
-    {
-      TORCH_CHECK(false, "Unsupported scales/output dtype!");
-    }
-  }
-  else
+      rowwise_dispatch<AB, E, E>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
+  };
+#ifndef AITER_CK_GEMM_FP16_ONLY
+  if (Y.dtype() == at::ScalarType::BFloat16)
   {
-    if (x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
-    {
-      rowwise_dispatch<F8, F32, F16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
-    else if (x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::BFloat16)
-    {
-      rowwise_dispatch<F8, F32, B16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
-    else if (Y.dtype() == at::ScalarType::Half)
-    {
-      rowwise_dispatch<F8, F16, F16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
-    else if (Y.dtype() == at::ScalarType::BFloat16)
-    {
-      rowwise_dispatch<F8, B16, B16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
-    }
+    if (XQ.dtype() == at::ScalarType::Char)
+      dispatch.operator()<I8, B16>();
     else
-    {
-      TORCH_CHECK(false, "Unsupported scales/output dtype!");
-    }
+      dispatch.operator()<F8, B16>();
+    return Y;
   }
+#endif
+#ifndef AITER_CK_GEMM_BF16_ONLY
+  if (Y.dtype() == at::ScalarType::Half)
+  {
+    if (XQ.dtype() == at::ScalarType::Char)
+      dispatch.operator()<I8, F16>();
+    else
+      dispatch.operator()<F8, F16>();
+    return Y;
+  }
+#endif
+  TORCH_CHECK(false, "Unsupported scales/output dtype!");
   return Y;
 }
