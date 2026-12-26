@@ -1112,11 +1112,10 @@ def routes():
 
 
 @contextlib.contextmanager
-def raw_direct():
-    """Direct rows read the raw K/V whatever its size: the platform's pack budget is zeroed
-    (AITER_QSA_PLATFORM, read when the calibration is first used; a user's overrides stay,
-    the later fields win) and workspaces planned with it are dropped, on entry and on
-    exit."""
+def platform_fields(raw):
+    """Run with AITER_QSA_PLATFORM fields ``raw`` (read when the calibration is first used;
+    a user's overrides stay, the later fields win); workspaces planned with them are
+    dropped, on entry and on exit."""
 
     def replan():
         flydsl_prefill.platform.cache_clear()
@@ -1125,7 +1124,6 @@ def raw_direct():
             del workspaces[key]
 
     previous = os.environ.get("AITER_QSA_PLATFORM", "").strip()
-    raw = "max_packed_kv_bytes=0,pack_tokens_per_row=0"
     os.environ["AITER_QSA_PLATFORM"] = f"{previous},{raw}" if previous else raw
     replan()
     try:
@@ -1136,6 +1134,18 @@ def raw_direct():
         else:
             del os.environ["AITER_QSA_PLATFORM"]
         replan()
+
+
+def raw_direct():
+    """Direct rows read the raw K/V whatever its size: the platform's pack budget is zeroed."""
+    return platform_fields("max_packed_kv_bytes=0,pack_tokens_per_row=0")
+
+
+def direct_only():
+    """No row runs union: the platform's union minimum rows are unreachable."""
+    return platform_fields(
+        "union_min_rows=1073741824,union_min_rows_per_head=1073741824"
+    )
 
 
 def check_routes(case, heads):
@@ -1582,6 +1592,71 @@ def test_qsa_graph_new_scale(case, heads):
         "eager scale": f"{eager_scale:.4g}",
         "flydsl graph err": max(errors),
         "new specializations": None if before is None else after - before,
+    }
+
+
+# Layouts with HK > 1 whose direct kernel packs K/V (hk16_chunk_4096_ctx_12288 by the
+# per-row rule): the head-major PK/PV planes must be indexed per KV head.
+HEAD_SPLIT_CASES = (
+    "hk2_ragged",
+    "topk256_hk2_ragged",
+    "hk16_chunk_4096_ctx_12288",
+)
+
+
+@benchmark()
+def test_qsa_head_split(case, heads):
+    """One call over HK KV heads gives, bit for bit, the HK=1 calls of each KV head on its
+    own Q heads and K/V head, when they take the same routes (union or direct, packed or
+    raw). A joint call and a per-head call can route differently (the union planning rows
+    and the pack budget depend on the head counts); the comparison then runs again with no
+    row on union, and the routes must agree there. Each head's packed K/V must be
+    addressed alone: a head reading another's plane, or a plane offset that depends on HK,
+    changes the bits."""
+    query_lens, prefix_lens, kv_heads, _, _ = CASES[case]
+    generator = torch.Generator(device="cuda").manual_seed(
+        len(CASES) * 16 + list(HEAD_SPLIT_CASES).index(case) * 16 + heads
+    )
+    q, k, v, indices = make_inputs(case, heads, generator)
+    kwargs = {
+        "query_lens": query_lens,
+        "prefix_lens": prefix_lens,
+        "softmax_scale": SCALE,
+    }
+    group = heads // kv_heads
+
+    def compare():
+        joint = qsa_sparse_prefill(q, k, v, indices, **kwargs)
+        joint_route, differing, same = routes(), 0, True
+        for head in range(kv_heads):
+            alone = qsa_sparse_prefill(
+                q[:, head * group : (head + 1) * group].contiguous(),
+                k[:, head : head + 1].contiguous(),
+                v[:, head : head + 1].contiguous(),
+                indices,
+                **kwargs,
+            )
+            same &= routes() == joint_route
+            part = joint[:, head * group : (head + 1) * group].contiguous()
+            differing += (alone.view(torch.int16) != part.view(torch.int16)).sum()
+        return same, int(differing), joint_route
+
+    same, differing, route = compare()
+    mode = "default routes"
+    if not same:
+        with direct_only():
+            same, differing, route = compare()
+        mode = "direct only"
+        assert same, f"{case} H{heads}: HK=1 and joint routes differ without union"
+    assert (
+        not differing
+    ), f"{case} H{heads} ({mode}, {route}): {differing} elements differ from HK=1"
+    return {
+        "gfx": get_gfx(),
+        "rows": q.shape[0],
+        "kv_heads": kv_heads,
+        "mode": mode,
+        "differing elements": differing,
     }
 
 
@@ -2597,6 +2672,7 @@ def main():
         ("kv_slots", list(SLOT_CASES), test_qsa_kv_slots),
         ("span limit", list(SPAN_LIMIT_CASES), test_qsa_span_limit),
         ("performance", list(PERF_CASES), test_qsa_sparse_attention),
+        ("head split", list(HEAD_SPLIT_CASES), test_qsa_head_split),
         ("new-scale graph", list(SCALE_CASES), test_qsa_graph_new_scale),
         ("batch invariance", list(BATCH_CASES), test_qsa_batch_invariance),
         ("fp8", list(FP8_CASES), test_qsa_fp8),
