@@ -5631,7 +5631,8 @@ namespace aiter {
           for (int i = 0; i < vec_size_i; i++) vec_out[i] = static_cast<scalar_t>(work[i]);
           scalar_t* q_out_head = reinterpret_cast<scalar_t*>(q_out) + q_out_off;
           auto q_out_buf = opus::make_gmem<scalar_t>(q_out_head, q_oob_o * sizeof(scalar_t));
-          q_out_buf.template store<vec_size_o>(vec_out, tid * vec_size_i);
+          // store_vector: the wave32 16-wide bf16 vec is 32B, which no single store covers.
+          store_vector<scalar_t, scalar_t, vec_size_o>(q_out_buf, vec_out, tid * vec_size_i);
         }
         q_out_off  += params.q_out_stride_1;
         q_rope_off += params.q_rope_out_stride_1;
@@ -5933,8 +5934,10 @@ namespace aiter {
           for (int i = 0; i < vec_size_i; i++)
             vec_out_k[i] = static_cast<scalar_t>(static_cast<float>(vec_kv[i]) * rms_scale
                               * static_cast<float>(vec_k_weight[i]));
-          buffer_o.template store<vec_size_o>(vec_out_k, tid * vec_size_i);
-          if (write_swa) buffer_swa_o.template store<vec_size_o>(vec_out_k, tid * vec_size_i);
+          // store_vector: the wave32 16-wide bf16 vec is 32B, which no single store covers.
+          store_vector<cache_t, scalar_t, vec_size_o>(buffer_o, vec_out_k, tid * vec_size_i);
+          if (write_swa)
+            store_vector<cache_t, scalar_t, vec_size_o>(buffer_swa_o, vec_out_k, tid * vec_size_i);
         }
 
         // RoPE pe -> separate rope_buff (bf16, not quantized). normed = x_in*rstd*w.
@@ -6138,7 +6141,8 @@ namespace aiter {
         scalar_t* q_out_head =
             reinterpret_cast<scalar_t*>(q_out) + token_qout_base + q_head_idx * params.q_out_stride_1;
         auto q_out_buf = opus::make_gmem<scalar_t>(q_out_head, q_oob_o * sizeof(scalar_t));
-        q_out_buf.template store<vec_size_o>(vec_out, tid * vec_size_i);
+        // store_vector: the wave32 16-wide bf16 vec is 32B, which no single store covers.
+        store_vector<scalar_t, scalar_t, vec_size_o>(q_out_buf, vec_out, tid * vec_size_i);
       }
       }  // head loop
     }

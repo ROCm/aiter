@@ -96,6 +96,16 @@ namespace aiter {
         return (K0 / mhc_fn_kb) * mhc_fn_kb + (K0 % mhc_fn_kb) / 2;
     }
 
+    // Archs without a bf16 matrix op (!mhc_bf16_mma_avail) run the fp32 GEMM on packed fn
+    // too, with the weight hi + lo (exact in fp32). hi2 / lo2 are the floats of the hi and
+    // lo runs that hold k and its pair; the even k is in the low 16 bits.
+    __device__ __forceinline__ float mhc_fn_unpack(float hi2, float lo2, bool odd) {
+        const uint32_t h = __builtin_bit_cast(uint32_t, hi2);
+        const uint32_t l = __builtin_bit_cast(uint32_t, lo2);
+        return odd ? __builtin_bit_cast(float, h & 0xffff0000u) + __builtin_bit_cast(float, l & 0xffff0000u)
+                   : __builtin_bit_cast(float, h << 16) + __builtin_bit_cast(float, l << 16);
+    }
+
     // ---- pre-shuffled residual layout (res_preshuffle) ----
     //   resS[k / KS][head][row][k % KS],  KS = mhc_res_ks
     //   strides: kb -> hc_mult*m*KS,  head -> m*KS,  row -> KS,  kk -> 1
@@ -496,6 +506,22 @@ namespace aiter {
         static_assert(8 % repeat_n == 0, "repeat_n must divide the bf window");
         static_assert(bf_kk_per_window % fn_vec_size == 0,
                       "bf window per n must be divisible by fn_vec_size");
+        // Packed fn in the fp32 body (archs without a bf16 matrix op): the fp32 weights
+        // K .. K+3 (K a multiple of 4) of one LDS fn row. Their hi and lo are two floats
+        // each, mhc_fn_lo_off apart; the swizzle keeps the low two bits of the float
+        // index, so each pair stays contiguous.
+        [[maybe_unused]] auto lds_read_fn_packed4 = [&](const float* s_fn_row, int K, int mask) {
+            const int hi_f = mhc_fn_hi_float(K);
+            const opus::fp32x2_t hi = *reinterpret_cast<const opus::fp32x2_t*>(s_fn_row + (hi_f ^ mask));
+            const opus::fp32x2_t lo = *reinterpret_cast<const opus::fp32x2_t*>(
+                s_fn_row + ((hi_f + mhc_fn_lo_off) ^ mask));
+            fp32x4_t w;
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                w[i] = mhc_fn_unpack(hi[i / 2], lo[i / 2], i & 1);
+            }
+            return w;
+        };
         auto lds_load_bf_window = [&](float* s_fn_rd_ptr, float (&dst)[8], int p_window_base) {
             int kk_window_base = p_window_base / repeat_n;
             if constexpr (fn_vec_size == 1) {
@@ -519,8 +545,14 @@ namespace aiter {
                     K_wanted_base = (kk_vec_base / 8 * mfma_k + lane_id / mfma_n) * 8 +
                                     kk_vec_base % 8;
                     int K_lds_base = K_wanted_base ^ ((fn_row & 0xF) << fn_xor_shift);
-                    fp32x4_t bf_vec = *(reinterpret_cast<fp32x4_t*>(
-                        s_fn_rd_ptr + fn_row * tile_k + K_lds_base));
+                    fp32x4_t bf_vec;
+                    if constexpr (w_preshuffle_bf16) {
+                        bf_vec = lds_read_fn_packed4(s_fn_rd_ptr + fn_row * tile_k, K_wanted_base,
+                                                     (fn_row & 0xF) << fn_xor_shift);
+                    } else {
+                        bf_vec = *(reinterpret_cast<fp32x4_t*>(
+                            s_fn_rd_ptr + fn_row * tile_k + K_lds_base));
+                    }
                     #pragma unroll
                     for (int i = 0; i < fn_vec_size; i++) {
                         int p_offset = (kk_vec_base + i) * repeat_n + n - p_window_base;
@@ -541,8 +573,14 @@ namespace aiter {
                                     (kk_vec_base / x_vec_size) * interleave_size * x_vec_size +
                                     kk_vec_base % x_vec_size;
                 int K_lds_base = K_wanted_base ^ ((fn_row & 0xF) << fn_xor_shift);
-                fp32x4_t bf_vec = *(reinterpret_cast<fp32x4_t*>(
-                    s_fn_rd_ptr + fn_row * tile_k + K_lds_base));
+                fp32x4_t bf_vec;
+                if constexpr (w_preshuffle_bf16) {
+                    bf_vec = lds_read_fn_packed4(s_fn_rd_ptr + fn_row * tile_k, K_wanted_base,
+                                                 (fn_row & 0xF) << fn_xor_shift);
+                } else {
+                    bf_vec = *(reinterpret_cast<fp32x4_t*>(
+                        s_fn_rd_ptr + fn_row * tile_k + K_lds_base));
+                }
                 #pragma unroll
                 for (int i = 0; i < fn_vec_size; i++) {
                     int p_offset = (kk_vec_base + i) * repeat_n + n - p_window_base;
@@ -830,10 +868,11 @@ namespace aiter {
                 if constexpr (x_tdm) { lds_load_x_tile((k) + 2, (LDS_SLOT)); }                     \
             }                                                                                      \
         } while (0)
-        // w_preshuffle_bf16: bf16 hi/lo MFMA; otherwise fp32 MFMA. The bf16 body (and the
-        // gfx950-only mfma_f32_16x16x32_bf16 builtin) exists only in the gfx950 device
-        // pass; every other arch compiles the fp32 path unconditionally, so the flag is
-        // a no-op there (falls back to fp32).
+        // w_preshuffle_bf16: bf16 hi/lo MFMA; otherwise fp32 MFMA. The bf16 body exists in
+        // the gfx942/gfx950 device passes (MHC_BF16_MFMA; the mfma_f32_16x16x32_bf16
+        // builtin is gfx950-only) and, as WMMA, in gfx1250's; every other arch compiles
+        // the fp32 path unconditionally, which then reads the packed fn as hi + lo
+        // (lds_read_fn_packed4).
 #if MHC_BF16_MFMA
 #define MHC_PRE_GEMM_STEP(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                    \
         if constexpr (w_preshuffle_bf16) {                                   \
@@ -3418,8 +3457,21 @@ namespace aiter {
                                 fp32xmma_t a_pack;
                                 fp32xmma_t b_pack;
                                 for (int pack = 0; pack < mma_pack_size; pack++) {
-                                    a_pack[pack] = v_fn[n][k + pack + j * ds_read_vec];
-                                    b_pack[pack] = res[k + pack];
+                                    if constexpr (w_preshuffle_bf16) {
+                                        // Packed fn without a bf16 matrix op: fp32 MMA on
+                                        // hi + lo, against res rounded to bf16 as the bf16
+                                        // paths above use it. ds_read_vec == mhc_fn_kb, so
+                                        // this j's window is one whole block.
+                                        static_assert(ds_read_vec == mhc_fn_kb,
+                                                      "packed fn fallback reads one block per j");
+                                        const int f = mhc_fn_hi_float(j * ds_read_vec) + (k + pack) / 2;
+                                        a_pack[pack] = mhc_fn_unpack(v_fn[n][f], v_fn[n][f + mhc_fn_lo_off],
+                                                                     (k + pack) & 1);
+                                        b_pack[pack] = opus::bf16_to_fp32(opus::fp32_to_bf16(res[k + pack]));
+                                    } else {
+                                        a_pack[pack] = v_fn[n][k + pack + j * ds_read_vec];
+                                        b_pack[pack] = res[k + pack];
+                                    }
                                 }
                                 v_cf[b][n] = MMA_F32_16X16X4(a_pack, b_pack, v_cf[b][n]);
                             }
