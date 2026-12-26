@@ -2,9 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Benchmark for the vocab-parallel cross-entropy Triton kernels.
 
-Single-GPU (dist_group=None) path. The forward provider exercises the
-``_ce_local_softmax_stats_kernel`` + ``_ce_fused_loss_grad_kernel`` pair; the
-backward provider exercises ``_ce_grad_scale_kernel``.
+Single-GPU (dist_group=None) path. Use --single-block to request the
+single-block path when the row fits. The backward provider scales the gradient.
 """
 
 import functools
@@ -29,7 +28,7 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 
 
 def _bytes_moved(B_SQ, V, dtype):
-    # forward reads logits once and writes the gradient in-place once.
+    # Effective bandwidth counts the input and output, independent of the path.
     return 2 * B_SQ * V * torch.tensor([], dtype=dtype, device="cuda").element_size()
 
 
@@ -47,6 +46,7 @@ def _generate_ce_bwd_pool_inputs(B_SQ, V, dtype):
 
 
 def benchmark(args):
+    fwd_options = {"single_block": True} if args.single_block else {}
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
     bencher = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
@@ -54,7 +54,7 @@ def benchmark(args):
     x_names = ["B_SQ", "V"]
     x_vals_list = [
         (bsq, v)
-        for v in [32000, 128256, 151936]  # Llama / Qwen-class vocab sizes
+        for v in [4096, 16384, 32000, 32768, 32769, 128256, 151936]
         for bsq in [4096, 8192, 16384]
     ]
     unit = "ms" if args.metric == "time" else "GB/s"
@@ -84,7 +84,14 @@ def benchmark(args):
                 # validate_targets=False: the default path's range check is a
                 # host sync (target.all()), which CUDA graph capture forbids.
                 cross_entropy_forward(
-                    logits, target, 0.0, True, None, -100, validate_targets=False
+                    logits,
+                    target,
+                    0.0,
+                    True,
+                    None,
+                    -100,
+                    validate_targets=False,
+                    **fwd_options,
                 )
 
         else:
@@ -105,6 +112,11 @@ def benchmark(args):
 
 def parse_args():
     parser = get_parser(kernel_name="cross-entropy")
+    parser.add_argument(
+        "--single-block",
+        action="store_true",
+        help="Request single-block forward when the complete row fits.",
+    )
     parser.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp32"])
 
     override_parser_action(
