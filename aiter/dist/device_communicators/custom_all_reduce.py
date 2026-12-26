@@ -44,6 +44,7 @@ from .flydsl_backends import (
     FlyDSLPullAllReduceRMSNorm,
     all_ranks_agree,
     all_ranks_agree_on_plan,
+    all_ranks_same,
     preload_fly_engines,
 )
 from .rocm_version import get_rocm_version
@@ -422,6 +423,62 @@ def _runtime_gfx() -> str | None:
         return get_gfx_runtime()
     except (KeyError, RuntimeError):
         return None
+
+
+# Caps (bytes) on the small-message ranges of CustomAllreduce, per (arch, link,
+# world size): (lamport one-shot, lamport two-shot, LL / LL128). LL takes what
+# the lamport caps leave, so it is capped with them.
+_SMALL_MSG_CAP_BYTES = {
+    ("gfx950", "pcie", 4): (0, 24 * 1024, 0),
+    ("gfx950", "pcie", 8): (0, 24 * 1024, 0),
+}
+_LAMPORT_ONE_SHOT_MAX_SIZE_ENV = "AITER_CUSTOM_AR_LAMPORT_ONE_SHOT_MAX_SIZE"
+_LAMPORT_TWO_SHOT_MAX_SIZE_ENV = "AITER_CUSTOM_AR_LAMPORT_TWO_SHOT_MAX_SIZE"
+_LL_MAX_SIZE_ENV = "AITER_CUSTOM_AR_LL_MAX_SIZE"
+
+
+def _default_small_msg_caps(world_size: int) -> tuple[int, int, int]:
+    """This host's _SMALL_MSG_CAP_BYTES row; -1 (no cap) if the link is unknown."""
+    if not _FLY_IMPORT_OK:
+        return (-1, -1, -1)
+    try:
+        link = fly_policy.detect_link()
+    except ValueError:
+        return (-1, -1, -1)
+    return _SMALL_MSG_CAP_BYTES.get((_runtime_gfx(), link, world_size), (-1, -1, -1))
+
+
+def _cap_from_env(env: str, default: int) -> int:
+    raw = os.environ.get(env, "").strip()
+    if raw == "":
+        return default
+    try:
+        v = int(raw)
+    except ValueError:
+        v = -1
+    if v < 0:
+        logger.warning(
+            "%s=%r is not a non-negative integer; using default %d.", env, raw, default
+        )
+        return default
+    return v
+
+
+def _resolve_lamport_caps(world_size: int) -> tuple[int, int]:
+    """(one-shot, two-shot) caps (bytes) for initLamport, -1 for none.
+    ``AITER_CUSTOM_AR_LAMPORT_{ONE,TWO}_SHOT_MAX_SIZE`` override them; 0 turns
+    that kernel off."""
+    one_shot, two_shot, _ = _default_small_msg_caps(world_size)
+    return (
+        _cap_from_env(_LAMPORT_ONE_SHOT_MAX_SIZE_ENV, one_shot),
+        _cap_from_env(_LAMPORT_TWO_SHOT_MAX_SIZE_ENV, two_shot),
+    )
+
+
+def _resolve_ll_cap(world_size: int) -> int:
+    """Cap (bytes) on LL / LL128 for setLLCap, -1 for none.
+    ``AITER_CUSTOM_AR_LL_MAX_SIZE`` overrides it; 0 turns LL / LL128 off."""
+    return _cap_from_env(_LL_MAX_SIZE_ENV, _default_small_msg_caps(world_size)[2])
 
 
 # Per-op size cutoffs (bytes). Each collective runs on the custom kernels for
@@ -2195,6 +2252,7 @@ class CustomAllreduce:
         if self._is_gfx1250:
             self._init_lamport_ar_rms(world_size)
         else:
+            self._set_ll_cap(world_size)
             self._initLamport(world_size)
 
     # TODO: the lamport init is one per arch:
@@ -2212,6 +2270,17 @@ class CustomAllreduce:
     #     AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE / self._lamport_max_bytes for
     #     AR + RMSNorm,
     #   - name the init after the arch, not the op.
+    def _set_ll_cap(self, world_size: int):
+        cap = _resolve_ll_cap(world_size)
+        if not all_ranks_same(cap, self.group):
+            raise RuntimeError(
+                f"Custom allreduce: the ranks disagree on the LL / LL128 cap "
+                f"(this rank {cap}); set {_LL_MAX_SIZE_ENV} the same on every rank"
+            )
+        if cap >= 0:
+            ops.setLLCap(self._ptr, cap)
+            logger.info("Custom allreduce LL / LL128 cap %d bytes", cap)
+
     def _init_lamport_ar_rms(self, world_size: int):
         """Set up the Lamport inbox on the meta buffer's transport. The fused
         AR + RMSNorm, AR + add and all-gather take up to the RMSNorm cap, plain
@@ -2312,6 +2381,16 @@ class CustomAllreduce:
                     _DISABLE_LAMPORT_ENV,
                 )
             return
+        caps = _resolve_lamport_caps(world_size)
+        # A list, not a generator: every rank must run every collective.
+        same = [all_ranks_same(c, self.group) for c in caps]
+        if not all(same):
+            raise RuntimeError(
+                f"Custom allreduce lamport: the ranks disagree on the (one-shot, "
+                f"two-shot) caps (this rank {caps}); set "
+                f"{_LAMPORT_ONE_SHOT_MAX_SIZE_ENV} and {_LAMPORT_TWO_SHOT_MAX_SIZE_ENV} "
+                f"the same on every rank"
+            )
         # Uncached for the same reason as the meta buffer; >= 2 MB (coarse
         # grained) so the IPC handle always exports, see the comment above.
         _COARSE_GRAIN = 2 * 1024 * 1024
@@ -2324,6 +2403,7 @@ class CustomAllreduce:
             self._pool["lamport"].data_ptr,
             [h.data_ptr() for h in handles],
             offsets,
+            *caps,
         )
         # initLamport fills this rank's inboxes with the sentinel; every rank
         # must be done before any rank sends its first round.
@@ -2331,8 +2411,10 @@ class CustomAllreduce:
         dist.barrier(group=self.group)
         self.lamport_enabled = True
         logger.info(
-            "Custom allreduce lamport path on (%d MiB buffer); set %s=1 to disable",
+            "Custom allreduce lamport path on (%d MiB buffer, one-shot cap %s, "
+            "two-shot cap %s); set %s=1 to disable",
             size >> 20,
+            *("none" if c < 0 else f"{c} bytes" for c in caps),
             _DISABLE_LAMPORT_ENV,
         )
 

@@ -267,7 +267,13 @@ def initLamport(
     self_ptr: int,
     ipc_handle_ptrs: list[int],
     offsets: list[int],
+    one_shot_cap_bytes: int = -1,
+    two_shot_cap_bytes: int = -1,
 ) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def setLLCap(_fa: int, cap_bytes: int) -> None: ...
 
 
 @compile_ops("module_custom_all_reduce", develop=True)

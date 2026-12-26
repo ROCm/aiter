@@ -4,7 +4,7 @@
 """Check how AITER_CUSTOM_{AR,AG,RS}_MAX_SIZE size the custom allreduce input
 pool and route each collective between the custom kernels and RCCL, and the
 gfx1250 plain all-reduce default that applies while AITER_CUSTOM_AR_MAX_SIZE is
-unset.
+unset, and the per-topology caps on the small-message kernels.
 
 Single process, no process group: the resolver is a pure function and the size
 gates only read attributes the constructor sets.
@@ -15,9 +15,11 @@ Run with: python3 op_tests/multigpu_tests/test_custom_allreduce_size_env.py
 
 import os
 from contextlib import contextmanager
+from unittest import mock
 
 import torch
 
+from aiter.dist.device_communicators import custom_all_reduce as cam
 from aiter.dist.device_communicators.custom_all_reduce import (
     CustomAllreduce,
     _resolve_custom_sizes,
@@ -354,6 +356,28 @@ def test_gfx9_prefill_gate():
     assert ca._fits_custom_ar_size(big)
     assert not ca._fits_custom_ar_size(big, prefill_support=True)
     assert not ca._fits_custom_ar_size(_t(GiB + 16))
+
+
+def test_small_msg_caps():
+    # Only gfx950 PCIe at TP4 / TP8 has caps; the env var overrides them.
+    pcie, none = ((0, 24 << 10), 0), ((-1, -1), -1)
+    for gfx, link, ws, want in [
+        ("gfx950", "pcie", 4, pcie),
+        ("gfx950", "pcie", 8, pcie),
+        ("gfx950", "pcie", 2, none),
+        ("gfx950", "xgmi", 8, none),
+        ("gfx942", "pcie", 8, none),
+    ]:
+        with mock.patch.dict(os.environ, clear=True), mock.patch.multiple(
+            cam,
+            _runtime_gfx=mock.Mock(return_value=gfx),
+            fly_policy=mock.Mock(**{"detect_link.return_value": link}),
+            _FLY_IMPORT_OK=True,
+        ):
+            got = (cam._resolve_lamport_caps(ws), cam._resolve_ll_cap(ws))
+            assert got == want, (gfx, link, ws, got)
+            os.environ["AITER_CUSTOM_AR_LL_MAX_SIZE"] = "4096"
+            assert cam._resolve_ll_cap(ws) == 4096
 
 
 if __name__ == "__main__":
