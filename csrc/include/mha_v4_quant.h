@@ -81,5 +81,25 @@ void k_smooth_mean(aiter_tensor_t& out,
                    int64_t sample_rows,
                    double min_common);
 
+// Quantize contiguous `input` to `out` (int8 or native FP8) with one fp32 `scale`, the largest
+// magnitude over `dtype_max`. `partial_amax` is the workspace, one slot per 8192 elements; with
+// `has_amax` it already holds maxima that cover the input, as rotate_activation_hd128 writes them,
+// and the scale is the maximum times fp32(1 / dtype_max): the FlyDSL attention all-to-all computes
+// the same scale and must match it bit for bit.
+void quantize_per_tensor(aiter_tensor_t& out,
+                         aiter_tensor_t& scale,
+                         aiter_tensor_t& partial_amax,
+                         const aiter_tensor_t& input,
+                         bool has_amax,
+                         double dtype_max);
+
+// Quantize contiguous hd128 BSHD V to native FP8 with one fp32 scale per (batch, head, channel).
+// `partial_amax` (batch * heads, ceil(S / 128), 128) fp32 is the workspace.
+void quantize_v_fp8(aiter_tensor_t& out,
+                    aiter_tensor_t& scale,
+                    aiter_tensor_t& partial_amax,
+                    const aiter_tensor_t& input,
+                    double fp8_max);
+
 } // namespace torch_itfs
 } // namespace aiter

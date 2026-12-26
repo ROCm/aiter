@@ -91,8 +91,8 @@ Backend choice is private to `mha_v4_quant`; recipe selection does not branch on
 
 | Producer | Backend |
 |---|---|
-| Per-tensor INT8/FP8 | Triton |
-| Rotated FP8 and FP8 V | Triton |
+| Per-tensor INT8/FP8 | HIP |
+| Rotated FP8 and FP8 V | HIP |
 | Canonical MXFP6 V | Triton |
 | MXFP8/MXFP6/MXFP4 Q and K | HIP `module_mha_v4_quant` |
 | FP6-P MXFP6 V | HIP `module_mha_v4_quant` |

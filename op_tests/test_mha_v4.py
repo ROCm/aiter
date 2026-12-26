@@ -21,7 +21,7 @@ import torch._dynamo.testing
 import aiter
 import aiter.ops.mha_v4 as mha_v4_module
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.mha_v4 import (
     _K_SMOOTH_MIN_COMMON,
     _K_SMOOTH_SAMPLE_ROWS,
@@ -503,10 +503,47 @@ def test_mha_v4_fp8_quantization_matches_torch():
     assert torch.equal(scale, expected_scale.reshape(1))
 
 
+# Sizes around the kernels' 16-element loads and 8192-element blocks; offset 1 leaves the data
+# aligned to its elements only.
+@skipif(
+    get_gfx_runtime() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 quantizers"
+)
+@parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@parametrize("numel,offset", [(1, 0), (15, 1), (8191, 0), (8193, 1), (40000, 1)])
+def test_mha_v4_per_tensor_quantization_handles_any_size_and_alignment(
+    dtype, numel, offset
+):
+    torch.manual_seed(37)
+    value = torch.randn((numel + offset,), device="cuda", dtype=dtype)[offset:]
+    amax = value.float().abs().max()
+
+    fp8, fp8_scale = quantize_fp8(value)
+    int8, int8_scale = quantize_int8(value)
+
+    fp8_max = torch.finfo(dtypes.fp8).max
+    assert torch.equal(fp8_scale, (amax.double() / fp8_max).float().view(1))
+    assert torch.equal(fp8, (value.float() * (1.0 / fp8_scale)).to(dtypes.fp8))
+    assert torch.equal(int8_scale, (amax.double() / 127).float().view(1))
+    codes = torch.round(value.float() / int8_scale).clamp(-128, 127)
+    assert torch.equal(int8, codes.to(torch.int8))
+
+
+@skipif(
+    get_gfx_runtime() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 quantizers"
+)
+@parametrize("quantize", ["quantize_fp8", "quantize_int8", "quantize_v_fp8"])
+def test_mha_v4_quantizers_reject_other_dtypes(quantize):
+    # The HIP op's own check aborts the process.
+    value = torch.randn((1, 8, 2, 128), device="cuda", dtype=torch.float64)
+    with expect_raises(ValueError, match="requires a BF16, FP16 or FP32 input"):
+        globals()[quantize](value)
+
+
+@parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @parametrize("sequence,heads", [(1, 1), (257, 3), (1024, 2)])
-def test_mha_v4_v_fp8_quantization_matches_torch(sequence, heads):
+def test_mha_v4_v_fp8_quantization_matches_torch(dtype, sequence, heads):
     torch.manual_seed(29)
-    value = torch.randn((2, sequence, heads, 128), device="cuda", dtype=torch.bfloat16)
+    value = torch.randn((2, sequence, heads, 128), device="cuda", dtype=dtype)
     fp8_max = torch.finfo(dtypes.fp8).max
     expected_scale = value.float().abs().amax(dim=1).clamp_min(1e-12) * (1.0 / fp8_max)
 
@@ -560,10 +597,9 @@ def test_mha_v4_rotation_matches_an_explicit_hadamard_matrix(dtype, sequence, he
     )
 
 
-# Only the scale diverges on gfx942; the rotated values and the quantized codes match bitwise.
 @skipif(
-    get_gfx() != "gfx950",
-    reason="gfx942 rotated FP8 scale is unexplained, tracked for the MI300X pass",
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 hd128 rotation",
 )
 @parametrize("sequence,heads", [(257, 3), (512, 1), (2048, 1)])
 def test_mha_v4_rotated_fp8_quantization_matches_reference(sequence, heads):
@@ -573,7 +609,11 @@ def test_mha_v4_rotated_fp8_quantization_matches_reference(sequence, heads):
     expected_rotated = _rotate_hd128_reference(value)
     rotated = torch.empty_like(value)
     rotate_activation_hd128(rotated, value)
-    expected, expected_scale = quantize_fp8(expected_rotated)
+    # The rotated path multiplies by the FP32 reciprocal, as the FlyDSL attention all-to-all does;
+    # quantize_fp8 divides, which can differ in the scale's last bit.
+    reciprocal = torch.tensor(1.0 / torch.finfo(dtypes.fp8).max, device="cuda")
+    expected_scale = (expected_rotated.float().abs().max() * reciprocal).view(1)
+    expected = (expected_rotated.float() * (1.0 / expected_scale)).to(dtypes.fp8)
 
     actual, scale = quantize_fp8_rotated(value)
 

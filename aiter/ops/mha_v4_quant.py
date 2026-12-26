@@ -6,19 +6,10 @@
 from typing import Optional
 
 import torch
-import triton
 from torch import Tensor
 
 from aiter import dtypes
 from aiter.jit.core import compile_ops
-from aiter.ops.triton._triton_kernels.quant.sage_attention_quant import (
-    mha_v4_per_tensor_amax_kernel,
-    mha_v4_per_tensor_quant_kernel,
-    mha_v4_per_tensor_scale_kernel,
-    sage_quant_v_amax_finalize_kernel,
-    sage_quant_v_amax_partial_kernel,
-    sage_quant_v_kernel,
-)
 from aiter.ops.triton.quant.mxfp6_fmha_pack import (
     FP6_K_BUFFER_SLACK_BYTES,
     FP6_K_TILE_TOKENS,
@@ -35,7 +26,10 @@ from aiter.ops.triton.quant.sage_attention_quant_wrappers import (
 )
 
 MHA_V4_LOG2E = 1.4426950408889634
+# Elements per partial amax of the per-tensor kernels, and V tokens per partial of the FP8 V ones;
+# both must track the HIP kernels.
 MHA_V4_PER_TENSOR_BLOCK_SIZE = 8192
+MHA_V4_V_FP8_CHUNK_ROWS = 128
 MHA_V4_MXFP4_V_TILE_TOKENS = FP4_V_TILE_TOKENS
 MHA_V4_MXFP4_V_PACKED_ROW_BYTES = FP4_V_PACKED_BYTES_PER_TOKEN
 MHA_V4_MXFP4_V_SCALE_TILE_BYTES = 512
@@ -215,6 +209,28 @@ def _validate_bshd_hd128(input: Tensor, operation: str) -> tuple[int, int, int, 
 MHA_V4_ROTATE_ROWS_PER_BLOCK = 8
 
 
+@compile_ops("module_mha_v4_quant", develop=True)
+def _quantize_per_tensor_hip(
+    out: Tensor,
+    scale: Tensor,
+    partial_amax: Tensor,
+    input: Tensor,
+    has_amax: bool,
+    dtype_max: float,
+) -> None:
+    """Quantize `input` into INT8 or FP8 `out` with one scale; `partial_amax` is the workspace."""
+
+
+def _validate_quant_input(input: Tensor, operation: str) -> None:
+    # The HIP ops' own checks abort the process, so bad inputs are refused here.
+    dtypes_ok = (torch.bfloat16, torch.float16, torch.float32)
+    if not input.is_cuda or input.dtype not in dtypes_ok:
+        raise ValueError(
+            f"{operation} requires a BF16, FP16 or FP32 input on a GPU, "
+            f"got {input.dtype} on {input.device}"
+        )
+
+
 def _quantize_per_tensor(
     input: Tensor,
     output_dtype: torch.dtype,
@@ -225,46 +241,20 @@ def _quantize_per_tensor(
     """Quantize to a single scale. `partial` supplies precomputed per-block amaxes."""
     if not input.is_contiguous():
         raise ValueError("MHA v4 per-tensor quantization requires contiguous input")
-    numel = input.numel()
-    blocks = triton.cdiv(numel, MHA_V4_PER_TENSOR_BLOCK_SIZE)
+    _validate_quant_input(input, "MHA v4 per-tensor quantization")
     scale = input.new_empty((1,), dtype=torch.float32)
     output = input.new_empty(input.shape, dtype=output_dtype)
+    has_amax = partial is not None
     if partial is None:
+        blocks = -(-input.numel() // MHA_V4_PER_TENSOR_BLOCK_SIZE)
         partial = input.new_empty((blocks,), dtype=torch.float32)
-        mha_v4_per_tensor_amax_kernel[(blocks,)](
-            input,
-            partial,
-            numel,
-            BLOCK_SIZE=MHA_V4_PER_TENSOR_BLOCK_SIZE,
-            num_warps=8,
-        )
-        scale_block = triton.next_power_of_2(blocks)
-        mha_v4_per_tensor_scale_kernel[(1,)](
-            partial,
-            scale,
-            blocks,
-            dtype_max=dtype_max / clip,
-            BLOCK_SIZE=scale_block,
-            num_warps=8,
-        )
-    else:
-        # The rotate kernel emits one partial per 8-row block, far more than the per-tensor amax
-        # kernel would, so a single-program Triton reduction over them would need an unusable
-        # BLOCK_SIZE. torch reduces the small fp32 vector instead.
-        # An all-zero tensor must yield scale 1.0, not 0 (which would make the quantized
-        # data NaN) and not an epsilon; this matches the Triton scale kernel's contract.
-        amax = partial.amax()
-        scale.copy_(
-            torch.where(amax > 0, amax / (dtype_max / clip), amax.new_ones(())).view(1)
-        )
-    mha_v4_per_tensor_quant_kernel[(blocks,)](
-        input,
+    _quantize_per_tensor_hip(
         output,
         scale,
-        numel,
-        IS_INT8=output_dtype == torch.int8,
-        BLOCK_SIZE=MHA_V4_PER_TENSOR_BLOCK_SIZE,
-        num_warps=8,
+        partial,
+        input,
+        has_amax,
+        dtype_max / clip,
     )
     return output, scale
 
@@ -367,7 +357,7 @@ def quantize_fp8_rotated(
     if input.shape[-1] != 128 or not input.is_contiguous():
         raise ValueError("rotated FP8 quantization requires contiguous hd128 input")
     rotated = torch.empty_like(input)
-    blocks = triton.cdiv(input.numel() // 128, MHA_V4_ROTATE_ROWS_PER_BLOCK)
+    blocks = -(-(input.numel() // 128) // MHA_V4_ROTATE_ROWS_PER_BLOCK)
     partial = input.new_empty((blocks,), dtype=torch.float32)
     rotate_activation_hd128(rotated, input, mean, partial)
     return _quantize_per_tensor(
@@ -638,68 +628,27 @@ def _quantize_mxfp6_k_raw_fake(
     )
 
 
+@compile_ops("module_mha_v4_quant", develop=True)
+def _quantize_v_fp8_hip(
+    out: Tensor,
+    scale: Tensor,
+    partial_amax: Tensor,
+    input: Tensor,
+    fp8_max: float,
+) -> None:
+    """Quantize BSHD V into FP8 `out` with one scale per channel; `partial_amax` is the workspace."""
+
+
 @torch.library.custom_op("aiter::mha_v4_quantize_v_fp8", mutates_args=())
 def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
     """Quantize hd128 BSHD V to FP8 with one FP32 scale per channel."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(input, "FP8 V quantization")
-    fp8_max = torch.finfo(dtypes.fp8).max
-    scale_block_k = 256
-    scale_blocks = triton.cdiv(sequence, scale_block_k)
-    scale_reduce_block = triton.next_power_of_2(scale_blocks)
-    partial = input.new_empty(
-        (batch * heads, scale_blocks, head_dim), dtype=torch.float32
-    )
+    _validate_quant_input(input, "FP8 V quantization")
+    chunks = -(-sequence // MHA_V4_V_FP8_CHUNK_ROWS)
+    partial = input.new_empty((batch * heads, chunks, head_dim), dtype=torch.float32)
     scale = input.new_empty((batch, heads, head_dim), dtype=torch.float32)
-    sage_quant_v_amax_partial_kernel[(batch * heads * scale_blocks,)](
-        input,
-        partial,
-        input.stride(0),
-        input.stride(1),
-        input.stride(2),
-        input.stride(3),
-        sequence,
-        heads,
-        scale_blocks,
-        D=head_dim,
-        BLOCK_K=scale_block_k,
-        num_warps=8,
-    )
-    sage_quant_v_amax_finalize_kernel[(triton.cdiv(head_dim, 32), batch * heads)](
-        partial,
-        scale,
-        scale_blocks,
-        D=head_dim,
-        FP8_MAX=fp8_max,
-        BLOCK_N=scale_reduce_block,
-        BLOCK_D=32,
-        num_warps=4,
-    )
-    block_k = 64
-    blocks = triton.cdiv(sequence, block_k)
-    quantized = torch.empty_like(input, dtype=dtypes.fp8)
-    sage_quant_v_kernel[(batch * heads * blocks,)](
-        input,
-        quantized,
-        scale,
-        input.stride(0),
-        input.stride(2),
-        input.stride(1),
-        input.stride(3),
-        quantized.stride(0),
-        quantized.stride(2),
-        quantized.stride(1),
-        quantized.stride(3),
-        scale.stride(0),
-        scale.stride(1),
-        batch,
-        heads,
-        blocks,
-        sequence,
-        D=head_dim,
-        BLK_K=block_k,
-        num_stages=3,
-        num_warps=8,
-    )
+    quantized = input.new_empty(input.shape, dtype=dtypes.fp8)
+    _quantize_v_fp8_hip(quantized, scale, partial, input, torch.finfo(dtypes.fp8).max)
     return quantized, scale
 
 
