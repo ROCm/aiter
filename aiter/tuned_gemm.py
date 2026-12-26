@@ -119,6 +119,21 @@ def is_skinny_default_shape(
     )
 
 
+SKINNY_SMALL_M_NK = ((4096, 2048), (6416, 4096), (38720, 4096), (4096, 8192))
+
+
+def is_skinny_small_m_shape(M: int, N: int, K: int, dtype, gfx: str | None = None):
+    if isinstance(dtype, str):
+        dtype = eval(dtype)
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    return (
+        gfx == "gfx942"
+        and dtype == dtypes.bf16
+        and 1 <= M <= 16
+        and (N, K) in SKINNY_SMALL_M_NK
+    )
+
+
 def get_GEMM_A16W16_tuned_config(
     M: int,
     N: int,
@@ -649,6 +664,34 @@ def _small_m_row_rejects_layout(config, a, b, bias, out) -> bool:
     return not small_m_layout_supported(a, b, bias, out)
 
 
+def _skinny_small_m_reads(
+    inp: Tensor,
+    weights: Tensor,
+    out: Tensor | None,
+    gfx: str,
+    extras: tuple,
+) -> bool:
+    """Whether ``skinny_small_m_bf16`` (skinny solution 3) computes this call:
+    the shape, dtype, layout and device it reads, and no bias or scales."""
+    m, k = inp.shape
+    n = weights.shape[0]
+    operands = [(inp, (m, k)), (weights, (n, k))]
+    if out is not None:
+        operands.append((out, (m, n)))
+    return (
+        all(extra is None for extra in extras)
+        and is_skinny_small_m_shape(m, n, k, inp.dtype, gfx)
+        and all(
+            t.shape == shape
+            and t.dtype == inp.dtype
+            and t.device == inp.device
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+            for t, shape in operands
+        )
+    )
+
+
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -748,6 +791,19 @@ def _gemm_a16w16(
             gfx=gfx,
             cu_num=cu_num,
         )
+        if (
+            config["libtype"] == "skinny"
+            and int(config["solidx"]) == 3
+            and not _skinny_small_m_reads(
+                inp_view,
+                B,
+                None if out is None else out.view(-1, n),
+                gfx,
+                (bias, scale_a, scale_b, scale_c),
+            )
+        ):
+            # Padded or unaligned operands, bias or scales: Torch reads them all.
+            config = {"libtype": "torch", "solidx": 0}
         if config["libtype"] == "opus" and not (
             _opus_reads_layout(inp_view, k)
             and _opus_reads_layout(B, k)
@@ -854,6 +910,8 @@ def skinny_gemm(
         ops.LLMM1(weights, inp, result, 4)
     if solidx == 2:
         ops.wv_splitk_small_fp16_bf16(weights, inp, result, inp.shape[0], get_cu_num())
+    elif solidx == 3:
+        ops.skinny_small_m_bf16(weights, inp.contiguous(), result)
     if bias is not None:
         result += bias
     if otype is not None and result.dtype != otype:
