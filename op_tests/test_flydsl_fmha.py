@@ -1903,23 +1903,28 @@ def test_flydsl_fmha_gfx11_varlen_replay(monkeypatch, fused):
     if fused:
         name = "flydsl_flash_attn_varlen_qkv_rope_fwd"
         cos = qkv.new_empty((8, 32))
-        args = dict(
-            qkv=qkv, num_heads=16, cos=cos, sin=cos, cu_seqlens=cu, max_seqlen=8
-        )
+        args = {
+            "qkv": qkv,
+            "num_heads": 16,
+            "cos": cos,
+            "sin": cos,
+            "cu_seqlens": cu,
+            "max_seqlen": 8,
+        }
     else:
         name = "flydsl_flash_attn_varlen_func"
         q, k, v = qkv.view(8, 3, 16, 64).unbind(1)
-        args = dict(
-            q=q,
-            k=k,
-            v=v,
-            cu_seqlens_q=cu,
-            cu_seqlens_k=cu,
-            max_seqlen_q=8,
-            max_seqlen_k=8,
-            causal=False,
-            arch="gfx1151",
-        )
+        args = {
+            "q": q,
+            "k": k,
+            "v": v,
+            "cu_seqlens_q": cu,
+            "cu_seqlens_k": cu,
+            "max_seqlen_q": 8,
+            "max_seqlen_k": 8,
+            "causal": False,
+            "arch": "gfx1151",
+        }
 
     entry = call_warm_up.ENTRIES[name]
     signature = call_signature.capture(name, entry, args, (), 4096)
