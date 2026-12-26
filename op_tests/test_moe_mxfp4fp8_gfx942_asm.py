@@ -260,6 +260,10 @@ def main():
     check_moe_w4a16(384, 384, 256)
     check_moe_w4a16(3072, 48, 1024)
     check_moe_w4a16(384, 384, 8192, one_expert=True)
+    check_moe_w4a16(3072, 384, 3)
+    for inter_dim, experts in ((384, 384), (768, 384), (3072, 48), (3072, 384)):
+        for token in (3, 4, 16):
+            check_moe_w4a16(inter_dim, experts, token, one_expert=True)
     for model_dim, inter_dim in args.dim:
         check_dispatch(model_dim, inter_dim)
     df = pd.DataFrame(
