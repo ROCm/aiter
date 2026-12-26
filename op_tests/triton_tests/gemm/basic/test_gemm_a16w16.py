@@ -180,6 +180,42 @@ def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend, kernel_typ
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
 
 
+# Qwen3.8-Flash-Next shapes with tuned gfx1250 Gluon configs. The loader picks a config from M, N and K only,
+# so each tuned bucket must also fit in LDS and be correct for the other input layouts.
+_QWEN38_SHAPES = [
+    (1, 2560),  # shared-expert gate
+    (96, 2560),  # HC final / PLE
+    (336, 10240),  # HC down
+    (512, 2560),  # GDN ba
+    (640, 2560),  # QSA indexer
+    (2560, 6144),  # GDN out / QSA o
+    (10240, 320),  # HC up
+    (13312, 2560),  # QSA qkv/gate
+    (13952, 2560),  # QSA qkv + indexer qk
+    (16384, 2560),  # GDN qkvz
+]
+
+
+@pytest.mark.parametrize("N, K", _QWEN38_SHAPES)
+@pytest.mark.parametrize(
+    "M", [1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+)  # one M in each bucket
+@pytest.mark.parametrize("layout", ["TN", "TT", "NT", "NN"])
+def test_gemm_a16w16_gfx1250_qwen38_layout(M, N, K, layout):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    x, w, _, out_dtype, y = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, layout=layout, output=False
+    )
+    w = w / K**0.5
+    torch.testing.assert_close(
+        gemm_a16w16(x, w, None, out_dtype, y, backend="gluon"),
+        F.linear(x, w),
+        atol=1e-1,
+        rtol=1e-2,
+    )
+
+
 @pytest.mark.parametrize("M, N, K", get_shapes())
 @pytest.mark.parametrize("output", [True, False])
 def test_gemm_a16_w16_atomic(M: int, N: int, K: int, output):
