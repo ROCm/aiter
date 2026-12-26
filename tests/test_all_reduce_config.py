@@ -233,7 +233,7 @@ class AllReduceConfigTest(unittest.TestCase):
         ):
             env.pop(name, None)
         # Match test_import_without_gpu.py while preserving ROCm tool paths.
-        env["ROCR_VISIBLE_DEVICES"] = "-1"
+        env["ROCR_VISIBLE_DEVICES"] = ""
         env["AITER_AR_1STAGE_MAX_BYTES"] = "524288"
         env["AITER_AR_1STAGE_MAX_KB"] = "512"
         code = (

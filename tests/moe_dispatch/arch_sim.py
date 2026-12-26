@@ -81,7 +81,7 @@ def prepare_process(legacy_tables=None, v2_tables=None, env=()):
             del os.environ[name]
     os.environ["HIP_VISIBLE_DEVICES"] = ""
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.environ["ROCR_VISIBLE_DEVICES"] = "-1"
+    os.environ["ROCR_VISIBLE_DEVICES"] = ""
     os.environ["AITER_LOG_LEVEL"] = "ERROR"
     for item in env:
         name, _, value = item.partition("=")

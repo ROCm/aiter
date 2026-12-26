@@ -9,8 +9,6 @@ Default mode is ``shadow``: findings are reported, while the status remains succ
 the repository variable ``AITER_PR_SELF_REVIEW_MODE=enforce`` only after shadow calibration.
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import os

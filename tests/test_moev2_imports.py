@@ -96,9 +96,7 @@ print(json.dumps({"moev2_by_aiter": before, "modules": names, "loaded": sorted(s
 
 def test_moev2_imports_on_cpu_without_legacy():
     env = dict(os.environ)
-    env.update(
-        HIP_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="-1"
-    )
+    env.update(HIP_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="")
     env.setdefault("AITER_LOG_LEVEL", "ERROR")
     proc = subprocess.run(
         [sys.executable, "-c", _RUNTIME_CHECK],
