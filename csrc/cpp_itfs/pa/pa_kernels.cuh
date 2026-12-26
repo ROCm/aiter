@@ -102,6 +102,8 @@ _paged_attention_kernel(const int* block_table_seq,
     constexpr int QK_SIZE_RATIO =
         sizeof(scalar_t) / sizeof(cache_t); // 1 for 16bit types, 2 for 8bit types
     constexpr int QKHELOOP = HEAD_SIZE_PER_LOOP / QKHE_PER_FETCH; // 4xQKHE_16B across warp
+    static_assert(HEAD_SIZE % HEAD_LOOP == 0 && HEAD_SIZE_PER_LOOP % QKHE_PER_FETCH == 0,
+                  "QKHELOOP would drop head dims: unsupported HEAD_SIZE for this KV cache type");
 
     _B16x8 Qlocal[GQA_RATIO_LOOP][HEAD_LOOP][MTP_PER_THREAD][QKHELOOP]
                  [QK_SIZE_RATIO]; // note that 16 contiguous elements of Q should
@@ -293,6 +295,8 @@ _paged_attention_kernel(const int* block_table_seq,
                                                        // minimum block size is 16
     constexpr int VHELOOP = HEAD_SIZE / 16 / NWARPS;   // head_size distributed across warps; each
                                                        // mfma instr works on 16 head elements
+    static_assert(HEAD_SIZE % (16 * NWARPS) == 0,
+                  "VHELOOP would drop head dims: HEAD_SIZE must be a multiple of 16 * NWARPS");
 
     int vphysical_block_number[VTLOOP][VBLOCKS_PER_LANE];
 
@@ -1258,6 +1262,8 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
     constexpr int QK_SIZE_RATIO = sizeof(scalar_t) / sizeof(cache_t);
     // 4xQKHE_16B across warp
     constexpr int QKHELOOP = HEAD_SIZE_PER_LOOP / QKHE_PER_FETCH;
+    static_assert(HEAD_SIZE % HEAD_LOOP == 0 && HEAD_SIZE_PER_LOOP % QKHE_PER_FETCH == 0,
+                  "QKHELOOP would drop head dims: unsupported HEAD_SIZE for this KV cache type");
 
     _B16x8 Qlocal[GQA_RATIO_LOOP][HEAD_LOOP][MTP_PER_THREAD][QKHELOOP] // Jacob: 1x1x1x4x1
                  [QK_SIZE_RATIO]; // note that 16 contiguous elements of Q should
@@ -2008,6 +2014,8 @@ __inline__ __device__ void _paged_attention_kernel_EXPERIMENTAL(
                                                        // minimum block size is 16
     constexpr int VHELOOP = HEAD_SIZE / 16 / NWARPS;   // head_size distributed across warps; each
                                                        // mfma instr works on 16 head elements
+    static_assert(HEAD_SIZE % (16 * NWARPS) == 0,
+                  "VHELOOP would drop head dims: HEAD_SIZE must be a multiple of 16 * NWARPS");
     int vphysical_block_number[VTLOOP][VBLOCKS_PER_LANE];
     for(int vtoken_depth = 0; vtoken_depth < VTLOOP; vtoken_depth++)
     {
