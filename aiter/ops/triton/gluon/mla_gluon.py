@@ -21,9 +21,10 @@
 #                        (stage-1 + stage-2 reduce into the final O). A partial
 #                        last head block (nhead % BLOCK_H != 0) masks OOB heads.
 #   REGIME='bh32bn64'  - prefill only (has_pe=False): bf16 Q + bf16 KV, BLOCK_H=32,
-#                        BLOCK_N=64, nhead in {32, 64}, one program per query row
-#                        and 32 heads over the row's whole KV list: no KV split, no
-#                        reduce. The body is in _gluon_kernels/gfx950/attention/
+#                        BLOCK_N from the gfx950 config (_bh32bn64_config), nhead
+#                        in {32, 64}, one program per query row and 32 heads over
+#                        the row's whole KV list: no KV split, no reduce. The body
+#                        is in _gluon_kernels/gfx950/attention/
 #                        mla_gluon_single_pass.py; _mla_gluon_single_pass_groups
 #                        picks the calls it serves.
 #
@@ -63,7 +64,10 @@
 # isort and black disagree here: isort wants two blank lines after this block,
 # black folds them back to one because the `# fmt: off` below starts a
 # formatting-disabled region. black is the one CI enforces, so it wins.
-import torch  # noqa: I001
+import functools  # noqa: I001
+import math
+
+import torch
 import triton
 import triton.language as tl
 from triton.experimental import gluon
@@ -76,6 +80,11 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.mla_gluon_split import (
     _mla_gluon_split_metadata_kernel,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import (
+    USE_LRU_CACHE,
+    load_config_json,
+    resolve_config_dir,
+)
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.types import get_dtype_max
 from aiter.plugin import route as _route
@@ -986,6 +995,30 @@ def _bh64_min_kv_seq_len(num_kv_splits):
 _BH32_HEADS = 32
 
 
+@functools.lru_cache(maxsize=None if USE_LRU_CACHE else 0)
+def _bh32bn64_config():
+    """The bh32bn64 entry of configs/gfx950/gluon/attention/mla_gluon/DEFAULT.json,
+    read on first use: mla_gluon runs on gfx950 only. Do not change the returned
+    dict.
+
+    - BLOCK_N: the keys of one KV tile. The kernel compiles only a power of 2
+      that is a multiple of 32 (its static_assert, at 4 warps), and the launch
+      fails for a tile that does not fit in LDS (256 on gfx950).
+    - h32_min_rows_per_cu: nhead 32 runs as bh32bn64 from this many query rows
+      per CU. The gfx950 value comes from timings on one MI350X (256 CUs), where
+      bh16bn64 was faster at 129 and 192 rows.
+    """
+    cfg_dir = resolve_config_dir("attention", "MLA_GLUON", backend="gluon")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")["bh32bn64"]
+
+
+@functools.lru_cache(maxsize=None if USE_LRU_CACHE else 0)
+def _bh32bn64_min_rows(num_sms):
+    """The fewest query rows of an nhead-32 call that bh32bn64 serves on
+    num_sms CUs. Cached per CU count: the selection reads no file per call."""
+    return math.ceil(_bh32bn64_config()["h32_min_rows_per_cu"] * num_sms)
+
+
 def _mla_gluon_single_pass_groups(
     q_nope,
     kv_c,
@@ -1009,9 +1042,8 @@ def _mla_gluon_single_pass_groups(
     q_nope (no MTP), a bf16 o, a bf16 [N, 512] kv_c with N > 0, unit inner
     strides of q_nope and kv_c, no lse, no kv_split_info, kv_scale 1 and
     sm_scale >= 0, with no sink or a 1-D one:
-    - nhead 32, when the query rows are at least the CUs, so that one program
-      per row fills the GPU (on one MI350X, bh16bn64 was faster at 129 and
-      192 rows);
+    - nhead 32, from _bh32bn64_min_rows(num_sms) query rows: the
+      h32_min_rows_per_cu of the gfx950 config for each CU (_bh32bn64_config);
     - nhead 64 (two programs per row), when the bh64 checks in
       _mla_gluon_launch fail, where bh64 asserts.
 
@@ -1027,7 +1059,7 @@ def _mla_gluon_single_pass_groups(
     if batch_size == 0:
         return 0
     if nhead == _BH32_HEADS:
-        if batch_size < num_sms:
+        if batch_size < _bh32bn64_min_rows(num_sms):
             return 0
         groups = 1
     elif nhead == 2 * _BH32_HEADS:
@@ -1107,11 +1139,11 @@ def mla_gluon(
     bh32bn64 (prefill, has_pe=False): one program computes a query row for 32
         heads over all its keys, with no KV split. It serves the calls that
         _mla_gluon_single_pass_groups selects (its docstring lists the
-        conditions): nhead 32 when the query rows are at least the CUs, and
-        nhead 64 where bh64 cannot run. It reads a 1-D attn_sink with its
-        stride; a sink of another shape leaves the call to the other regimes.
-        A query row with no keys gets zeros. Slots must be valid: a negative
-        slot reads row 0 of kv_c, not memory before it.
+        conditions): nhead 32 from the query rows per CU that the gfx950
+        config sets, and nhead 64 where bh64 cannot run. It reads a 1-D
+        attn_sink with its stride; a sink of another shape leaves the call to
+        the other regimes. A query row with no keys gets zeros. Slots must be
+        valid: a negative slot reads row 0 of kv_c, not memory before it.
 
     kv_split_info (bh16 decode, has_pe=True): the split rebalance partition that
         mla_gluon_split_metadata returns for this seq_info. A long sequence then
@@ -1393,7 +1425,7 @@ def _mla_gluon_launch(
     split_rebalance = False
 
     if REGIME == "bh32bn64":
-        BLOCK_H, BLOCK_N = _BH32_HEADS, 64
+        BLOCK_H, BLOCK_N = _BH32_HEADS, _bh32bn64_config()["BLOCK_N"]
         # one compile for every device when no row has a second program
         NUM_XCDS = get_num_xcds() if single_pass_groups > 1 else 1
         NUM_KV_SPLITS = 1

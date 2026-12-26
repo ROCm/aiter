@@ -1,0 +1,6 @@
+{
+  "bh32bn64": {
+    "BLOCK_N": 64,
+    "h32_min_rows_per_cu": 1
+  }
+}
