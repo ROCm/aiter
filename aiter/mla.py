@@ -96,6 +96,94 @@ def _flydsl_mla_reduce_supported(
     )
 
 
+def _flydsl_qh64_bf16_decode_plan(
+    q,
+    kv_buffer,
+    o,
+    kv_indptr,
+    kv_indices,
+    max_seqlen_q,
+    page_size,
+    nhead_kv,
+    q_scale,
+    kv_scale,
+    return_logits,
+    cp_world_size,
+    g_kv_indptr,
+) -> int:
+    """Number of FlyDSL CTAs per sequence, or zero to keep the existing path.
+
+    The kernel takes one query per batch. With max_seqlen_q == 1, total_q == B
+    means that every batch has exactly one query, so the check needs no read of
+    qo_indptr on the host.
+    """
+    if (
+        get_gfx_runtime() != "gfx950"
+        or isinstance(max_seqlen_q, bool)
+        or max_seqlen_q != 1
+        or page_size != 1
+        or nhead_kv != 1
+        or return_logits
+        or q_scale is not None
+        or kv_scale is not None
+        or cp_world_size != 1
+        or g_kv_indptr is not None
+    ):
+        return 0
+    if q.dtype != dtypes.bf16 or kv_buffer.dtype != dtypes.bf16:
+        return 0
+    if q.ndim != 3 or kv_buffer.ndim != 4 or o.ndim != 3:
+        return 0
+    batch = kv_indptr.numel() - 1
+    qk_dim = q.shape[-1]
+    if not (
+        qk_dim in (512, 576)
+        and tuple(q.shape) == (batch, 64, qk_dim)
+        and tuple(kv_buffer.shape[1:]) == (1, 1, qk_dim)
+        and tuple(o.shape) == (batch, 64, 512)
+        and o.dtype == dtypes.bf16
+        and kv_indptr.ndim == kv_indices.ndim == 1
+        and kv_indptr.dtype == dtypes.i32
+        and kv_indices.dtype == dtypes.i32
+        and kv_indptr.is_contiguous()
+        and kv_indices.is_contiguous()
+        and q.is_contiguous()
+        and kv_buffer.is_contiguous()
+        and o.is_contiguous()
+    ):
+        return 0
+    return _flydsl_qh64_num_splits(batch, kv_indices.numel(), qk_dim)
+
+
+# (max mean KV capacity, min batch) for one CTA per 576-wide sequence.
+# Above 2048, skewed lengths make this path slower than split-KV ASM.
+_FLYDSL_QH64_MIN_BATCH = ((256, 1), (512, 16), (1024, 64), (2048, 128))
+
+
+def _flydsl_qh64_num_splits(batch: int, kv_capacity: int, qk_dim: int) -> int:
+    """Use only host-visible capacity. Actual lengths are read on each replay."""
+    if batch <= 0:
+        return 0
+    # MI355X, including the merge: at KV 640, 8 splits help tiny batches;
+    # 4 keep the grid within 256 CUs up to B=63. At KV 512 the merge
+    # outweighs the gain past B=32. Keep the original long-KV ASM policy.
+    min_kv = 512 if batch <= 32 else 640
+    if (
+        batch < 64
+        and kv_capacity >= min_kv * batch
+        and (qk_dim == 512 or kv_capacity <= 1024 * batch)
+    ):
+        return 8 if batch <= 8 else 4
+    # The ASM backend requires 576-wide rows. Never send native 512 to it
+    # because a length falls outside a performance tuning table.
+    if qk_dim == 512:
+        return 1
+    for max_kv, min_batch in _FLYDSL_QH64_MIN_BATCH:
+        if kv_capacity <= max_kv * batch and batch >= min_batch:
+            return 1
+    return 0
+
+
 def _flydsl_mla_reduce_enabled() -> bool:
     """Opt-in gate for the FlyDSL MLA reduce port.
 
@@ -1198,6 +1286,11 @@ def _mla_decode_fwd_native(
     """MLA decode with explicit KV byte-layout selection. Not public; see
     `mla_decode_fwd`.
 
+    For gfx950 BF16 token-major decode with 64 query heads, one KV head,
+    one query per sequence and page size 1, FlyDSL accepts matching contiguous
+    Q and KV widths of 512 or 576. QK uses the full input width, V the first
+    512 elements. Native 512 requires CP=1, no descales and no partial logits.
+
     ``has_partials=False`` declares that the persistent work plan has no split
     rows (``reduce_indptr[-1] == 0``, e.g. ``kv_granularity`` covers each row).
     The split buffers are then left empty and the reduce launch is skipped;
@@ -1453,6 +1546,39 @@ def _mla_decode_fwd_native(
     total_s, nhead, v_head_dim = o.shape
     bs = qo_indptr.shape[0] - 1
     total_kv = kv_indices.shape[0]
+
+    flydsl_splits = 0
+    if not kv_shuffled_flag:
+        flydsl_splits = _flydsl_qh64_bf16_decode_plan(
+            q,
+            kv_buffer,
+            o,
+            kv_indptr,
+            kv_indices,
+            max_seqlen_q,
+            page_size,
+            nhead_kv,
+            q_scale,
+            kv_scale,
+            return_logits,
+            cp_world_size,
+            g_kv_indptr,
+        )
+    if flydsl_splits:
+        from aiter.ops.flydsl.mla_kernels import flydsl_mla_decode_qh64_bf16_gfx950
+
+        lse = torch.empty((bs, nhead), dtype=dtypes.fp32, device=device)
+        flydsl_mla_decode_qh64_bf16_gfx950(
+            q,
+            kv_buffer,
+            kv_indptr,
+            kv_indices,
+            o,
+            lse,
+            sm_scale,
+            num_splits=flydsl_splits,
+        )
+        return o, (lse if return_lse else None)
 
     persistent_mode = work_meta_data is not None
 
