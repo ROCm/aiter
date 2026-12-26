@@ -13,6 +13,37 @@ from flydsl.expr import arith, const_expr, gpu, range_constexpr
 from .traits import FP8_KV_DTYPES, LOG2E, MFMA_MNK, WAVE
 
 
+def xcd_query_ids(traits):
+    """This CTA's (slot, KV head * query split) under XCD_QUERY_REMAP, else None.
+
+    The slot-major launch numbers CTA ``slot + kv_query * slots``; CTA ``L``
+    runs on XCD ``L % X`` as that XCD's ``L // X``-th. Reading that rank as
+    (task group, query split) runs the splits of task ``u`` back to back on
+    XCD ``u % X``. It is a permutation of the grid only while X divides the
+    task count (slots * KV heads); other grids keep their launch ids.
+    """
+    xcds = traits.XCD_QUERY_REMAP
+    if const_expr(not xcds):
+        return None
+    qs = traits.query_splits
+    slot = fx.Int32(gpu.block_id("x"))
+    kv_query = fx.Int32(gpu.block_id("y"))
+    slots = fx.Int32(gpu.grid_dim.x)
+    linear = slot + kv_query * slots
+    rank = linear // xcds
+    task = rank // qs * xcds + linear % xcds
+    remap = (slots * (fx.Int32(gpu.grid_dim.y) // qs)) % xcds == 0
+    # The division by the slot count lowers to VALU: keep the uniform ids in
+    # SGPRs, as the launch ids are, so they add no VGPR pressure.
+    return tuple(
+        fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, remap.select(a, b)))
+        for a, b in (
+            (task % slots, slot),
+            (task // slots * qs + rank % qs, kv_query),
+        )
+    )
+
+
 class PaDecodeContext:
     def __init__(
         self,
@@ -87,13 +118,14 @@ class PaDecodeContext:
         self.seq = self.planned_seq
         # A split-major grid puts (KV head, query split) on x, the slot on y.
         qx, px = ("x", "y") if self.traits.SPLIT_MAJOR else ("y", "x")
-        self.kv_query = fx.Int32(gpu.block_id(qx))
+        remap = xcd_query_ids(self.traits)
+        self.kv_query = fx.Int32(gpu.block_id(qx)) if remap is None else remap[1]
         self.kv_h = self.kv_query // self.traits.query_splits
         self.query_begin = (
             self.kv_query % self.traits.query_splits
         ) * self.traits.QUERIES_PER_CTA
         self.n_kv = fx.Int32(getattr(gpu.grid_dim, qx)) // self.traits.query_splits
-        self.part = fx.Int32(gpu.block_id(px))
+        self.part = fx.Int32(gpu.block_id(px)) if remap is None else remap[0]
         self.partial_slot = self.kv_h * fx.Int32(getattr(gpu.grid_dim, px)) + self.part
 
     def init_query_mapping(self):

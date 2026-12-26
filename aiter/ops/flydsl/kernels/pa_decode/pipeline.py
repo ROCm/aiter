@@ -39,6 +39,8 @@ from .traits import (
     MXFP4_P_EXP_SHIFT,
     STREAM_K_DEPTH,
     STREAM_K_GROUPS,
+    STREAM_Q_LDS_K_GROUPS,
+    STREAM_Q_LDS_V_DEPTH,
     STREAM_V_DEPTH,
     WAVE,
 )
@@ -427,7 +429,7 @@ class PaDecodePipeline:
             gpu.barrier()
         q_ops_all = (
             None
-            if const_expr(self.traits.FP8_MTP4_Q_LDS)
+            if const_expr(self.traits.FP8_MTP4_Q_LDS or self.traits.BF16_STREAM_Q_LDS)
             else self.query.load_operands()
         )
         self.softmax.init_mask()
@@ -1227,6 +1229,8 @@ class PaDecodePipeline:
             corr_b.append(fx.full(t.OP_ELEMS, fx.Float32(corr_reg[m]), fx.Float32))
         v_masks = self.kv.tail_masks(tile_valid) if const_expr(mask_tail) else None
         depth = STREAM_V_DEPTH
+        if const_expr(t.BF16_STREAM_Q_LDS):
+            depth = STREAM_Q_LDS_V_DEPTH
         v_bufs = {}
         for vh in range_constexpr(min(depth, t.VHE_CHUNKS)):
             v_bufs[vh] = self.kv.load_v(v_page_cur, vh)
@@ -1551,15 +1555,27 @@ class PaDecodePipeline:
 
     def stream_qk(self, phys_vec, q_ops_all):
         """QK of every M-tile, K loaded in pieces of STREAM_K_GROUPS head groups
-        with STREAM_K_DEPTH pieces in flight; returns [M-tile][chunk] scores."""
+        with STREAM_K_DEPTH pieces in flight; returns [M-tile][chunk] scores.
+
+        BF16_STREAM_Q_LDS walks the head groups outermost and rereads their Q
+        operands from LDS once for all K chunks (``q_ops_all`` is None).
+        """
         t = self.traits
         packs_per_group = t.N_SUBCHUNKS // t.QKHE_LOOP
         piece = min(STREAM_K_GROUPS, t.QKHE_LOOP)
-        pieces = [
-            (a, lo, min(lo + piece, t.QKHE_LOOP))
-            for a in range_constexpr(t.NCHUNK)
-            for lo in range_constexpr(0, t.QKHE_LOOP, piece)
-        ]
+        if const_expr(t.BF16_STREAM_Q_LDS):
+            piece = min(STREAM_Q_LDS_K_GROUPS, t.QKHE_LOOP)
+            pieces = [
+                (a, lo, min(lo + piece, t.QKHE_LOOP))
+                for lo in range_constexpr(0, t.QKHE_LOOP, piece)
+                for a in range_constexpr(t.NCHUNK)
+            ]
+        else:
+            pieces = [
+                (a, lo, min(lo + piece, t.QKHE_LOOP))
+                for a in range_constexpr(t.NCHUNK)
+                for lo in range_constexpr(0, t.QKHE_LOOP, piece)
+            ]
         loaded = {}
 
         def issue(i):
@@ -1576,20 +1592,37 @@ class PaDecodePipeline:
         ]
         for i in range_constexpr(min(STREAM_K_DEPTH, len(pieces))):
             issue(i)
+        q_groups = None
         for i in range_constexpr(len(pieces)):
             if i + STREAM_K_DEPTH < len(pieces):
                 issue(i + STREAM_K_DEPTH)
             a, lo, hi = pieces[i]
             k_ops = loaded.pop(i)
-            for m in range_constexpr(t.M_TILES):
-                accs[m][a] = self.gemm.mfma(
-                    k_ops,
-                    q_ops_all,
-                    0,
-                    m * t.N_SUBCHUNKS + lo * packs_per_group,
-                    (hi - lo) * packs_per_group,
-                    accs[m][a],
-                )
+            if const_expr(t.BF16_STREAM_Q_LDS):
+                if const_expr(a == 0):
+                    q_groups = [
+                        self.query.load_operands_groups(m, lo, hi)
+                        for m in range_constexpr(t.M_TILES)
+                    ]
+                for m in range_constexpr(t.M_TILES):
+                    accs[m][a] = self.gemm.mfma(
+                        k_ops,
+                        q_groups[m],
+                        0,
+                        0,
+                        (hi - lo) * packs_per_group,
+                        accs[m][a],
+                    )
+            else:
+                for m in range_constexpr(t.M_TILES):
+                    accs[m][a] = self.gemm.mfma(
+                        k_ops,
+                        q_ops_all,
+                        0,
+                        m * t.N_SUBCHUNKS + lo * packs_per_group,
+                        (hi - lo) * packs_per_group,
+                        accs[m][a],
+                    )
             fx.rocdl.sched_barrier(0)
         return [[fx.Vector(acc) for acc in row] for row in accs]
 

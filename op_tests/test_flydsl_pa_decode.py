@@ -7,6 +7,7 @@ Run with: python -m pytest -q op_tests/test_flydsl_pa_decode.py
 """
 
 import importlib.util
+import inspect
 import subprocess
 import sys
 from functools import partial
@@ -421,13 +422,21 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
         # same products in the same order as the register-only ladder.
         ladder = run(32, 1)
         small = [seq for seq, c in enumerate(counts) if c <= 32]
-        for split in (1, 4):
+        for split in (1, 4, 8):
             if fits(256, split):
                 rung = run(256, split)
                 assert torch.equal(
                     ladder[small].view(torch.int16), rung[small].view(torch.int16)
                 ), f"gfx950 dual rung split={split} differs from the ladder"
-    for partitions, split in ((32, 4), (24, 4), (32, 2), (64, 16), (256, 4), (256, 16)):
+    for partitions, split in (
+        (32, 4),
+        (24, 4),
+        (32, 2),
+        (64, 16),
+        (256, 4),
+        (256, 8),
+        (256, 16),
+    ):
         if not fits(partitions, split) or (arch == "gfx950" and partitions <= 64):
             continue
         single, grouped = run(partitions, 1), run(partitions, split)
@@ -1612,6 +1621,33 @@ _FP8_CASES = _COMMON_CASES + [
         },
     ),
     ("mtp8-g8-page128", {"query_length": 8, "block_size": 128, "max_partitions": 7}),
+    # Four query splits of 17-tile tasks on 16 workgroups: gfx950 launches
+    # them split-major and reduces the planned partials (op_epilog pout_slot).
+    (
+        "mtp4-g16-page128-split-major",
+        {
+            "query_length": 4,
+            "kv_heads": 2,
+            "group_size": 16,
+            "block_size": 128,
+            "lengths": (4100, 4100),
+            "max_partitions": 4,
+            "split_major": True,
+        },
+    ),
+    # ATOM-style table bound: plan capacity makes the grid busy, so gfx950
+    # streams the 512 B K rows of a single M-tile (STREAM_KV).
+    (
+        "head512-page16-busy-stream",
+        {
+            "head_dim": 512,
+            "block_size": 16,
+            "lengths": (4096, 4096),
+            "max_partitions": None,
+            "table_width": 8192,
+            "max_context": None,
+        },
+    ),
 ]
 _BF16_CASES = _COMMON_CASES + [
     *_NONCAUSAL_CASES,
@@ -1718,6 +1754,18 @@ _BF16_CASES = _COMMON_CASES + [
             "max_partitions": 4,
         },
     ),
+    # gfx950 keeps two M-tiles of D1024 Q in LDS (BF16_STREAM_Q_LDS), the
+    # split it selects on loaded grids.
+    (
+        "head1024-mtp-split2-q-lds",
+        {
+            "query_length": 4,
+            "group_size": 16,
+            "head_dim": 1024,
+            "max_partitions": 4,
+            "query_splits": 2,
+        },
+    ),
     # Four 16-row query tiles at D64/D128 over page128 caches: on gfx1250, wave
     # pairs share two tiles and split every page, in each output mode. One
     # task per sequence runs window-masked, unmasked and causal pages in turn;
@@ -1726,6 +1774,9 @@ _BF16_CASES = _COMMON_CASES + [
         "mtp4-g16-page128-direct",
         {"query_length": 4, "group_size": 16, "block_size": 128, "quant": "fused"},
     ),
+    # gfx950 launches only the slots the length bound fills (7 per sequence,
+    # whole XCD rounds), slot-major: its two KV heads no longer wait behind
+    # empty plan slots, and the reducer strides them by the launched slots.
     (
         "mtp4-g16-page128-cluster",
         {
@@ -1735,6 +1786,7 @@ _BF16_CASES = _COMMON_CASES + [
             "block_size": 128,
             "max_partitions": 7,
             "quant": "fallback",
+            "split_major": False,
         },
     ),
     (
@@ -1866,6 +1918,18 @@ _BF16_CASES = _COMMON_CASES + [
             "lengths": (0, 1, 257, 300, 512),
             "max_partitions": None,
             "table_width": 768,
+            "max_context": None,
+        },
+    ),
+    # Busy-grid STREAM_KV on gfx950: 512 B BF16 K rows of a single M-tile.
+    (
+        "head256-page64-busy-stream",
+        {
+            "head_dim": 256,
+            "block_size": 64,
+            "lengths": (8192,) * 4,
+            "max_partitions": None,
+            "table_width": 2048,
             "max_context": None,
         },
     ),
@@ -2918,6 +2982,390 @@ def _check_select_rejected(monkeypatch, invalid, error, match):
         )
 
 
+def _gfx950_select(monkeypatch, **overrides):
+    """Cache key and traits a 256-CU gfx950 selects (host-side only)."""
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
+    kwargs = {
+        "head_dim": 128,
+        "query_group_size": 16,
+        "block_size": 128,
+        "num_seqs": 1,
+        "num_kv_heads": 1,
+        "num_compute_units": 256,
+        "work_capacity": 1,
+        "query_length": 4,
+        "kv_dtype": torch.float8_e4m3fn,
+        "query_dtype": torch.bfloat16,
+    }
+    kwargs.update(overrides)
+    schedule = traits.PaDecodeSchedule.select(**kwargs)
+    return schedule.cache_key, traits.PaDecodeTraits.create(schedule)
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, trans_v, group, capacity, context, splits",
+    [
+        # FP8 plain V: four splits while one split CTA fits per CU, then two
+        # (four ran 1.07-1.14x slower at 102-128 tasks with cold KV).
+        pytest.param(torch.float8_e4m3fn, False, 16, 64, 32768, 4, id="fp8-plain-v-64"),
+        pytest.param(torch.float8_e4m3fn, False, 16, 65, 32768, 2, id="fp8-plain-v-65"),
+        pytest.param(
+            torch.float8_e4m3fn, True, 16, 128, 32768, 4, id="fp8-trans-v-128"
+        ),
+        # G8 MTP4 splits in two, so each CTA still fills a 16-row M-tile, but
+        # only while each split CTA has a CU (at two per CU it ran 7-16%
+        # slower warm).
+        pytest.param(torch.float8_e4m3fn, True, 8, 128, 32768, 2, id="fp8-g8-mtile"),
+        pytest.param(
+            torch.float8_e4m3fn, True, 8, 129, 65536, 1, id="fp8-g8-past-half-cus"
+        ),
+        # BF16 D128: two splits while the tasks fill a quarter of the CUs.
+        pytest.param(torch.bfloat16, True, 16, 64, 32768, 2, id="bf16-64"),
+        pytest.param(torch.bfloat16, True, 16, 65, 32768, 1, id="bf16-65"),
+        # FP8 also bounds the tiles to eight per CU.
+        pytest.param(
+            torch.float8_e4m3fn, True, 16, 16, 2048 * 256, 4, id="fp8-tile-bound"
+        ),
+        pytest.param(
+            torch.float8_e4m3fn, True, 16, 16, 2048 * 256 + 1, 1, id="fp8-past-bound"
+        ),
+    ],
+)
+def test_pa_decode_gfx950_mtp_query_split(
+    monkeypatch, kv_dtype, trans_v, group, capacity, context, splits
+):
+    key, _ = _gfx950_select(
+        monkeypatch,
+        kv_dtype=kv_dtype,
+        trans_v=trans_v,
+        query_group_size=group,
+        work_capacity=capacity,
+        max_context_length=context,
+    )
+    assert key.query_splits == splits
+
+
+@pytest.mark.parametrize(
+    "num_seqs, capacity, context, splits",
+    [
+        # Two M-tiles of D1024 Q stay in LDS while the two split CTAs per task
+        # still cover the CUs.
+        pytest.param(16, 256, 32768, 2, id="loaded"),
+        pytest.param(16, 64, 32768, 4, id="idle"),
+        # A short-row padded table's bound looks just as busy: fewer than
+        # eight sequences keep four splits.
+        pytest.param(4, 256, 131072, 4, id="few-sequences"),
+    ],
+)
+def test_pa_decode_gfx950_bf16_q_lds_split(
+    monkeypatch, num_seqs, capacity, context, splits
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        head_dim=1024,
+        kv_dtype=torch.bfloat16,
+        num_seqs=num_seqs,
+        work_capacity=capacity,
+        max_context_length=context,
+    )
+    assert key.query_splits == splits
+    assert traits.BF16_STREAM_Q_LDS == (splits == 2)
+    assert traits.M_TILES == 4 // splits
+
+
+@pytest.mark.parametrize(
+    "capacity, per_token, context, split_major",
+    [
+        # Split CTAs launch split-major while the tasks fill a quarter of the
+        # CUs; per-token FP8 splits only while the plan has empty slots.
+        pytest.param(64, False, 2048 * 256, True, id="quarter"),
+        pytest.param(65, False, 2048 * 256, False, id="past-quarter"),
+        pytest.param(16, True, 1024, True, id="per-token-empty-slots"),
+        pytest.param(16, True, 2048 * 256, False, id="per-token-full"),
+    ],
+)
+def test_pa_decode_gfx950_split_major(
+    monkeypatch, capacity, per_token, context, split_major
+):
+    key, _ = _gfx950_select(
+        monkeypatch,
+        work_capacity=capacity,
+        max_context_length=context,
+        per_token_kv=per_token,
+    )
+    assert key.query_splits > 1
+    assert key.split_major == split_major
+
+
+@pytest.mark.parametrize(
+    "kv_heads, capacity, context, window, trimmed",
+    [
+        # Two KV heads of a split-major MTP grid: trimmed, slot-major.
+        pytest.param(2, 64, 2048, 0, True, id="two-heads"),
+        # The bound fills every slot: nothing to trim.
+        pytest.param(2, 64, 2048, 0, False, id="full"),
+        # One KV head and one split: the empty slots dispatch last.
+        pytest.param(1, 64, 2048, 0, False, id="one-column"),
+        # Split-major windowed grids of two or more KV heads keep every slot.
+        pytest.param(8, 32, 0, 128, False, id="eight-heads-window"),
+        pytest.param(2, 32, 0, 1001, False, id="two-heads-window"),
+    ],
+)
+def test_pa_decode_gfx950_trimmed_grid(
+    monkeypatch, kv_heads, capacity, context, window, trimmed
+):
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    single = kv_heads == 1
+    options = {
+        "num_kv_heads": kv_heads,
+        "work_capacity": capacity,
+        "max_context_length": context or None,
+        "sliding_window": window,
+        "query_length": 1 if single else 4,
+        "query_group_size": 8 if single else 16,
+    }
+    key, _ = _gfx950_select(monkeypatch, **options)
+    grid_slots = 8 if trimmed or single or window else capacity
+    trimmed_key, trimmed_traits = _gfx950_select(
+        monkeypatch, **options, grid_slots=grid_slots
+    )
+    assert (
+        traits.gfx950_trims_grid(
+            grid_slots,
+            capacity,
+            kv_heads,
+            trimmed_traits.query_splits,
+            trimmed_traits.SPLIT_MAJOR,
+            window,
+        )
+        == trimmed
+    )
+    if trimmed:
+        assert key.split_major and not trimmed_key.split_major
+    else:
+        assert trimmed_key == key
+
+
+@pytest.mark.parametrize(
+    "query_length, kv_heads, capacity, split_major",
+    [
+        # One query position over two KV heads, every CTA resident at once:
+        # slot-major (the NHD head-256 page-64 two-head token-row plan).
+        pytest.param(1, 2, 32, False, id="decode-two-heads"),
+        # Grids of more KV heads and MTP grids keep split-major.
+        pytest.param(1, 4, 16, True, id="decode-four-heads"),
+        pytest.param(3, 2, 32, True, id="mtp3-two-heads"),
+    ],
+)
+def test_pa_decode_gfx950_resident_two_head_grid(
+    monkeypatch, query_length, kv_heads, capacity, split_major
+):
+    key, _ = _gfx950_select(
+        monkeypatch,
+        head_dim=256,
+        block_size=64,
+        query_group_size=8 if query_length == 1 else 4,
+        query_length=query_length,
+        num_seqs=4,
+        num_kv_heads=kv_heads,
+        work_capacity=capacity,
+        num_partitions=8,
+        max_context_length=4097,
+        trans_v=False,
+    )
+    assert not key.busy_grid and key.query_splits == 1
+    assert key.split_major == split_major
+
+
+@pytest.mark.parametrize(
+    "head_dim, kv_dtype, remap_trimmed",
+    [
+        # A trimmed slot-major grid already keeps a task's splits on its
+        # slot's XCD; below D512 the remap of four-way splits only cost time.
+        pytest.param(128, torch.float8_e4m3fn, False, id="fp8-d128"),
+        pytest.param(1024, torch.bfloat16, True, id="bf16-d1024"),
+    ],
+)
+def test_pa_decode_gfx950_xcd_query_remap_trimmed(
+    monkeypatch, head_dim, kv_dtype, remap_trimmed
+):
+    options = {
+        "head_dim": head_dim,
+        "kv_dtype": kv_dtype,
+        "trans_v": True,
+        "work_capacity": 256,
+        "max_context_length": 32768,
+    }
+    key, _ = _gfx950_select(monkeypatch, **options)
+    trimmed_key, traits = _gfx950_select(monkeypatch, **options, grid_slots=128)
+    assert traits.query_splits >= 3 and key.xcd_query_remap == 8
+    assert bool(trimmed_key.xcd_query_remap) == remap_trimmed
+
+
+def test_pa_decode_gfx950_xcd_query_remap_window(monkeypatch):
+    """Windowed three- and four-way splits below D512, every windowed split
+    from D512 and two-way splits under a window of at most two 256-token
+    tiles keep the launch order; a three-tile window keeps the remap."""
+    options = {
+        "query_length": 8,
+        "query_group_size": 8,
+        "num_seqs": 16,
+        "work_capacity": 512,
+        "num_partitions": 256,
+        "max_context_length": 8192,
+        "sliding_window": 4097,
+    }
+    key, traits = _gfx950_select(monkeypatch, **options)
+    assert key.busy_grid and traits.query_splits == 4 and not key.split_major
+    assert key.xcd_query_remap == 0
+    wide_key, wide_traits = _gfx950_select(
+        monkeypatch,
+        **{
+            **options,
+            "head_dim": 512,
+            "kv_dtype": torch.bfloat16,
+            "query_length": 4,
+            "query_group_size": 16,
+        },
+    )
+    assert wide_key.busy_grid and wide_traits.query_splits > 1
+    assert wide_key.xcd_query_remap == 0
+    # ATOM-style BF16 q4 G8 D64 page-128 decode, 128 rows of a 131072-token
+    # table, plan slots for 256 tasks.
+    short = {
+        "head_dim": 64,
+        "query_group_size": 8,
+        "block_size": 128,
+        "num_seqs": 128,
+        "num_kv_heads": 1,
+        "work_capacity": 512,
+        "num_partitions": 256,
+        "query_length": 4,
+        "kv_dtype": torch.bfloat16,
+        "max_context_length": 131072,
+        "grid_slots": 256,
+        "bound_below_table_width": False,
+    }
+    for window, head_dim, group, seqs, capacity, remap in (
+        (128, 64, 8, 128, 512, 0),
+        (257, 128, 16, 64, 256, 8),
+    ):
+        key, traits = _gfx950_select(
+            monkeypatch,
+            **{
+                **short,
+                "sliding_window": window,
+                "head_dim": head_dim,
+                "query_group_size": group,
+                "num_seqs": seqs,
+                "work_capacity": capacity,
+            },
+        )
+        assert key.busy_grid and traits.query_splits == 2 and not key.split_major
+        assert key.xcd_query_remap == remap
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, query_length, group, block_size, context, hint, early",
+    [
+        # Four FP8 M-tiles with 9+ tiles a task: next page ids ahead of V.
+        pytest.param(torch.float8_e4m3fn, 4, 16, 128, 131072, True, True, id="fp8"),
+        # The same bound when it is not below the table's width (no caller
+        # bound, a bound equal to the width, or an exact-width table bounded
+        # by its longest row): off (short live rows ran 2-4% slower with
+        # early page ids).
+        pytest.param(
+            torch.float8_e4m3fn, 4, 16, 128, 131072, False, False, id="fp8-table"
+        ),
+        # At most five tiles a task: off.
+        pytest.param(torch.float8_e4m3fn, 4, 16, 128, 16384, True, False, id="fp8-5"),
+        # BF16 keeps it on padded tables.
+        pytest.param(torch.bfloat16, 8, 8, 64, 131072, False, True, id="bf16-table"),
+    ],
+)
+def test_pa_decode_gfx950_pages_early(
+    monkeypatch, kv_dtype, query_length, group, block_size, context, hint, early
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        kv_dtype=kv_dtype,
+        query_length=query_length,
+        query_group_size=group,
+        block_size=block_size,
+        num_seqs=32,
+        work_capacity=512,
+        num_partitions=256,
+        max_context_length=context,
+        bound_below_table_width=hint,
+    )
+    assert traits.M_TILES >= 3 and key.pages_early == early
+    assert traits.PAGES_EARLY == early
+
+
+@pytest.mark.parametrize(
+    "head_dim, kv_dtype, block_size, stream",
+    [
+        # Busy grids stream single M-tiles from 512 B K rows; BF16 D192's
+        # 384 B rows ran 1.04x slower streamed.
+        pytest.param(192, torch.bfloat16, 64, False, id="bf16-d192"),
+        pytest.param(512, torch.float8_e4m3fn, 16, True, id="fp8-d512"),
+    ],
+)
+def test_pa_decode_gfx950_busy_grid_streaming(
+    monkeypatch, head_dim, kv_dtype, block_size, stream
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        head_dim=head_dim,
+        kv_dtype=kv_dtype,
+        block_size=block_size,
+        query_group_size=8,
+        query_length=1,
+        num_seqs=2,
+        work_capacity=512,
+        max_context_length=131072,
+    )
+    assert key.busy_grid
+    assert traits.STREAM_KV == stream
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, per_token, num_seqs, context",
+    [
+        # Two M-tiles of head 256 stream on busy grids whatever the context
+        # bound: the bound cannot tell long tasks from skewed batches of one
+        # long and many short rows, where unstreamed tiles ran up to 1.16x
+        # slower (and the table width bounds every unhinted call).
+        pytest.param(torch.bfloat16, False, 16, 8192, id="bf16-b16-bound8k"),
+        pytest.param(torch.bfloat16, False, 16, 32768, id="bf16-b16-bound32k"),
+        pytest.param(torch.bfloat16, False, 16, None, id="bf16-b16-no-bound"),
+        pytest.param(torch.float8_e4m3fn, False, 64, 32768, id="fp8-b64-bound32k"),
+        pytest.param(torch.float8_e4m3fn, False, 128, 32768, id="fp8-b128-bound32k"),
+        pytest.param(
+            torch.float8_e4m3fn, True, 128, 32768, id="fp8-per-token-b128-bound32k"
+        ),
+    ],
+)
+def test_pa_decode_gfx950_two_mtile_streaming(
+    monkeypatch, kv_dtype, per_token, num_seqs, context
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        head_dim=256,
+        kv_dtype=kv_dtype,
+        per_token_kv=per_token,
+        query_group_size=32,
+        query_length=1,
+        num_seqs=num_seqs,
+        work_capacity=512,
+        num_partitions=256,
+        max_context_length=context,
+    )
+    assert key.busy_grid and traits.M_TILES == 2
+    assert traits.STREAM_KV
+
+
 def _one_hot_kv(key, value, table, context, compute_type, tokens_per_channel=256):
     """Zero K and one-hot V in channel (token // tokens_per_channel) % dim.
 
@@ -3002,6 +3450,16 @@ def _check_pipe_policy(pa, case, arch, compile_kwargs):
         schedule = PaDecodeSchedule.select(**schedule_kwargs)
         fused = PaDecodeTraits.create(schedule).MTP4_FUSED
         assert fused == (tuned and case["mtp4_fused"])
+    if (
+        case["split_major"] is not None
+        and arch == "gfx950"
+        and schedule_kwargs["num_compute_units"] == 256
+        and not schedule_kwargs.get("per_token_kv", False)
+    ):
+        # The tuned 256-CU launch order these cases cover (op_epilog pout_slot
+        # under several KV heads); per-token full plans stay slot-major.
+        schedule = PaDecodeSchedule.select(**schedule_kwargs)
+        assert schedule.cache_key.split_major == case["split_major"]
     if case["pipe"]:
         traits = PaDecodeTraits.create(PaDecodeSchedule.select(**schedule_kwargs))
         assert traits.D256_PIPE == (arch == "gfx950")
@@ -3171,6 +3629,7 @@ def _run_pa_decode_case(case, device, monkeypatch):
             "pipe": False,
             "staged": None,
             "nhd_bufs": None,
+            "split_major": None,
             "nhd_contracts": False,
             "invalid_kind": "bf16",
             "plan_free": False,
@@ -3222,6 +3681,8 @@ def _run_pa_decode_case(case, device, monkeypatch):
         and "invalid_input" not in case
     ):
         pytest.skip("BF16 KV requires packed V caches on gfx942/gfx950")
+    if case["kv_dtype"] == "bf16" and case["query_splits"] and arch != "gfx950":
+        pytest.skip("only gfx950 fits two M-tiles of D1024 BF16 Q in LDS")
     num_cu = torch.cuda.get_device_properties(device).multi_processor_count
     if case["max_partitions"] is not None and case["max_partitions"] > num_cu:
         pytest.skip(f"plan_pa_decode caps max_partitions at {num_cu} CUs")
@@ -3590,6 +4051,536 @@ def _run_pa_decode_case(case, device, monkeypatch):
 
     # Reuse the validated inputs after restoring the test compilation spy.
     return case, launch, check, arguments, options, plan
+
+
+def _spy_tile_traits(pa, monkeypatch):
+    """Record the traits of every tile ``pa.pa_decode`` compiles."""
+    from aiter.ops.flydsl.kernels.pa_decode.traits import (
+        PaDecodeSchedule,
+        PaDecodeTraits,
+    )
+
+    params = inspect.signature(PaDecodeSchedule.select).parameters
+    compile_tile = pa.compile_pa_decode_tile
+    seen = []
+
+    def spy(**kwargs):
+        schedule = PaDecodeSchedule.select(
+            **{k: v for k, v in kwargs.items() if k in params}
+        )
+        seen.append(PaDecodeTraits.create(schedule))
+        return compile_tile(**kwargs)
+
+    monkeypatch.setattr(pa, "compile_pa_decode_tile", spy)
+    return seen
+
+
+# ATOM's head-256 plan arguments (flydsl_plan_shape).
+_ATOM_D256_PLAN = {"max_partitions": 64, "workgroup_budget": 256}
+
+
+@pytest.mark.parametrize(
+    "query_length, kv_heads, group_size, head_dim, block_size, rows, plan_args, "
+    "page_base, stream, m_tiles, ilp, nt",
+    [
+        # One query split reads its K/V once: page-base loads, nontemporal.
+        pytest.param(
+            1, 2, 8, 256, 64, 1, {}, True, True, 1, False, True, id="q1-d256-page64"
+        ),
+        # Head-512 MTP rows split in two: ILP scheduling, cached loads.
+        pytest.param(
+            4, 1, 16, 512, 128, 1, {}, True, True, 2, True, False, id="q4-d512-page128"
+        ),
+        # ATOM's head-256 call on a busy grid (160 rows x 2 KV heads = 320
+        # tasks > 256 slots): two M-tiles stream K/V and keep 64-bit element
+        # offsets, no page base.
+        *(
+            pytest.param(
+                4,
+                2,
+                8,
+                256,
+                block_size,
+                32,
+                _ATOM_D256_PLAN,
+                False,
+                True,
+                2,
+                False,
+                False,
+                id=f"q4-d256-two-mtiles-streamed-page{block_size}",
+            )
+            for block_size in (64, 128)
+        ),
+    ],
+)
+def test_pa_decode_gfx950_wide_kv_page_base(
+    query_length,
+    kv_heads,
+    group_size,
+    head_dim,
+    block_size,
+    rows,
+    plan_args,
+    page_base,
+    stream,
+    m_tiles,
+    ilp,
+    nt,
+    device,
+    monkeypatch,
+):
+    """BF16 packed K/V pools past 2**31 bytes: a 64-bit page base per load
+    plus a 32-bit in-page offset (WIDE_KV_PAGE_BASE), or, on the tiles that
+    go without it, 64-bit element offsets. Every live page sits past 2**31
+    bytes, rows end mid-page, and the table is ATOM's padded 131072-token
+    width without a bound."""
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("page-base K/V addressing is gfx950 only")
+    page_bytes = kv_heads * block_size * head_dim * 2
+    offset = -(-(2**31) // page_bytes)
+    lengths = (1, 63, 65, 1000, 4097) * rows
+    pages = len(lengths) * -(-max(lengths) // block_size)
+    pool = offset + pages
+    if torch.cuda.mem_get_info(device)[0] < 2 * pool * page_bytes + 2**30:
+        pytest.skip(f"needs {2 * pool * page_bytes} B of free GPU memory")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    torch.manual_seed(0)
+    query, key, value, table, context = _make_inputs(
+        query_length,
+        kv_heads,
+        group_size,
+        head_dim,
+        block_size,
+        torch.bfloat16,
+        "random",
+        device,
+        lengths,
+        131072 // block_size,
+    )
+    vector = 8
+    key_cache = torch.empty(
+        (pool, kv_heads, head_dim // vector, block_size, vector),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    value_cache = torch.empty(
+        (pool, kv_heads, block_size // vector, head_dim, vector),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    key_cache[offset:] = key.reshape(
+        pages, kv_heads, block_size, head_dim // vector, vector
+    ).permute(0, 1, 3, 2, 4)
+    value_cache[offset:] = value.reshape(
+        pages, kv_heads, block_size // vector, vector, head_dim
+    ).permute(0, 1, 2, 4, 3)
+    seen = _spy_tile_traits(pa, monkeypatch)
+    plan = pa.plan_pa_decode(context, kv_heads, query_length=query_length, **plan_args)
+    output = torch.full_like(query, float("nan"))
+    pa.pa_decode(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        context,
+        table + offset,
+        head_dim**-0.5,
+        query_length,
+        compute_type=torch.bfloat16,
+        work_plan=plan,
+    )
+    reference = _reference(
+        query, key.float(), value.float(), table, context, query_length, 0, None
+    )
+    _check_output(output, reference)
+    traits = seen[-1]
+    assert traits.wide_kv_addressing
+    assert traits.WIDE_KV_PAGE_BASE == page_base
+    assert traits.STREAM_KV == stream and traits.M_TILES == m_tiles
+    assert traits.WIDE_KV_ILP_SCHED == ilp and traits.WIDE_KV_NT == nt
+    if page_base:
+        assert (traits.query_splits > 1) == ilp
+
+
+# BF16 q4 G16 D128 tiles of 64 sequences, one KV head, 256 slots (gfx950).
+_WIDE_D128_MTP = {
+    "head_dim": 128,
+    "block_size": 128,
+    "query_length": 4,
+    "query_group_size": 16,
+    "num_kv_heads": 1,
+    "work_capacity": 256,
+    "max_context_length": 8192,
+}
+
+
+@pytest.mark.parametrize(
+    "overrides, page_base, ilp, nt",
+    [
+        pytest.param({}, True, False, True, id="q1-d256-page64"),
+        pytest.param(
+            {"query_length": 4, "query_group_size": 16, "head_dim": 512},
+            True,
+            True,
+            False,
+            id="q4-d512-page64",
+        ),
+        # Head-256 tiles of two M-tiles take page bases unstreamed (idle
+        # grid) but not streamed (busy grid, 0.78-0.94x there); streamed
+        # four-M-tile tiles keep them.
+        pytest.param(
+            {"query_group_size": 32, "num_kv_heads": 1, "work_capacity": 64},
+            True,
+            False,
+            True,
+            id="two-mtiles-unstreamed",
+        ),
+        pytest.param(
+            {"query_length": 4}, False, False, False, id="two-mtiles-streamed"
+        ),
+        pytest.param(
+            {"query_length": 4, "query_group_size": 16},
+            True,
+            False,
+            True,
+            id="four-mtiles-streamed",
+        ),
+        # Below 2 GiB, at page 16, and on the BF16 D128 page-128 tiles that
+        # stream (BF16_DECODE_NT_KV) or fuse (BF16_MTP_FUSED) K/V their own
+        # way, K/V keep 64-bit element offsets.
+        pytest.param({"wide_kv_addressing": False}, False, False, False, id="narrow"),
+        pytest.param({"block_size": 16}, False, False, False, id="page16"),
+        pytest.param(
+            {"head_dim": 128, "block_size": 128}, False, False, False, id="decode-nt"
+        ),
+        pytest.param(
+            {"head_dim": 128, "block_size": 128, "query_length": 4},
+            False,
+            False,
+            False,
+            id="mtp-fused",
+        ),
+        # Below head 256, multi-query tasks of one 256-token KV tile keep
+        # 64-bit element offsets (0.86-0.98x with page bases); tasks of more
+        # tiles take page bases. The host knows from the window, or from the
+        # bound when the plan has a slot for each of its tiles.
+        *(
+            pytest.param(
+                {**_WIDE_D128_MTP, **case},
+                page_base,
+                False,
+                nt,
+                id=name,
+            )
+            for name, case, page_base, nt in (
+                ("d128-window700-one-tile", {"sliding_window": 700}, False, False),
+                (
+                    "d128-window4096-two-tiles",
+                    {"sliding_window": 4096, "num_seqs": 16},
+                    True,
+                    False,
+                ),
+                (
+                    "d128-bound1024-one-tile",
+                    {"block_size": 64, "max_context_length": 1024},
+                    False,
+                    False,
+                ),
+                (
+                    "d128-bound8192-many-tiles",
+                    {"block_size": 64},
+                    True,
+                    True,
+                ),
+            )
+        ),
+    ],
+)
+def test_pa_decode_gfx950_wide_kv_select(monkeypatch, overrides, page_base, ilp, nt):
+    options = {
+        "kv_dtype": torch.bfloat16,
+        "head_dim": 256,
+        "block_size": 64,
+        "query_length": 1,
+        "query_group_size": 8,
+        "num_seqs": 64,
+        "num_kv_heads": 2,
+        "work_capacity": 512,
+        "num_partitions": 256,
+        "max_context_length": 32768,
+        "wide_kv_addressing": True,
+    }
+    options.update(overrides)
+    _, traits = _gfx950_select(monkeypatch, **options)
+    assert traits.WIDE_KV_PAGE_BASE == page_base
+    assert traits.WIDE_KV_ILP_SCHED == ilp and traits.WIDE_KV_NT == nt
+    if options["wide_kv_addressing"] and options["head_dim"] == 256:
+        if traits.M_TILES == 2:
+            assert traits.WIDE_KV_PAGE_BASE == (not traits.STREAM_KV)
+        if traits.M_TILES == 4:
+            assert traits.STREAM_KV and traits.WIDE_KV_PAGE_BASE
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, overrides, one_tile_tasks",
+    [
+        # Bound 1K, num_partitions >= tiles: every task owns one KV tile.
+        pytest.param(torch.bfloat16, {}, True, id="bf16"),
+        # The key field is set only where WIDE_KV_PAGE_BASE can read it.
+        pytest.param(torch.float8_e4m3fn, {}, False, id="fp8"),
+        pytest.param(torch.bfloat16, {"wide_kv_addressing": False}, False, id="narrow"),
+        pytest.param(torch.bfloat16, {"query_length": 1}, False, id="decode"),
+        pytest.param(torch.bfloat16, {"block_size": 16}, False, id="page16"),
+        pytest.param(torch.bfloat16, {"head_dim": 256}, False, id="d256"),
+    ],
+)
+def test_pa_decode_gfx950_one_tile_tasks_key(
+    monkeypatch, kv_dtype, overrides, one_tile_tasks
+):
+    options = {
+        "kv_dtype": kv_dtype,
+        "num_seqs": 64,
+        "work_capacity": 256,
+        "num_partitions": 256,
+        "max_context_length": 1024,
+        "wide_kv_addressing": True,
+    }
+    options.update(overrides)
+    key, _ = _gfx950_select(monkeypatch, **options)
+    assert key.one_tile_tasks == one_tile_tasks
+
+
+@pytest.mark.parametrize(
+    "head_dim, stream_busy",
+    [
+        # gfx942 windowed BF16 MTP4 rows stream only from three CTAs per CU;
+        # that was measured on D128 (MI308X).
+        pytest.param(128, False, id="d128"),
+        # D192/D256 windows stream on every busy grid (the rule ran 4-12%
+        # slower on MI300X).
+        pytest.param(192, True, id="d192"),
+        pytest.param(256, True, id="d256"),
+    ],
+)
+def test_pa_decode_gfx942_windowed_stream_busy(monkeypatch, head_dim, stream_busy):
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx942")
+    schedule = traits.PaDecodeSchedule.select(
+        head_dim=head_dim,
+        query_group_size=16,
+        block_size=64,
+        num_seqs=64,
+        num_kv_heads=1,
+        num_compute_units=304,
+        work_capacity=256,
+        query_length=4,
+        kv_dtype=torch.bfloat16,
+        query_dtype=torch.bfloat16,
+        sliding_window=1024,
+    )
+    key = schedule.cache_key
+    # 256 tasks split in two: 512 CTAs, a busy grid of 1.7 per CU.
+    assert key.busy_grid and key.query_splits == 2
+    assert key.stream_busy == stream_busy
+
+
+_FP8_PT_MTP4 = {
+    "kv_dtype": "fp8",
+    "scale_mode": "per-tensor",
+    "query_length": 4,
+    "group_size": 16,
+    "block_size": 128,
+}
+
+
+@pytest.mark.parametrize(
+    "case, field, expected, xcds_divide",
+    [
+        # A busy four-way query split without a bound: a task's splits run
+        # next to each other on one XCD (256 plan slots, a multiple of 8).
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (32700,),
+                "max_partitions": 256,
+                "max_context": None,
+            },
+            "XCD_QUERY_REMAP",
+            8,
+            True,
+            id="xcd-remap",
+        ),
+        # Two rows and a 260-slot budget: the plan has 260 slots (one row
+        # would cap it at max_partitions, 256), and without a bound or window
+        # all of them launch. The 8 XCDs do not divide them, so the tile,
+        # compiled with the remap, keeps the launch order at run time.
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (32700, 32700),
+                "max_partitions": 256,
+                "budget": 260,
+                "max_context": None,
+            },
+            "XCD_QUERY_REMAP",
+            8,
+            False,
+            id="xcd-remap-fallback",
+        ),
+        # Tasks of 9+ KV tiles under a bound below the padded table's width:
+        # the next page ids go ahead of V in four-M-tile CTAs.
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+            },
+            "PAGES_EARLY",
+            True,
+            None,
+            id="pages-early-fp8",
+        ),
+        pytest.param(
+            {
+                "query_length": 5,
+                "group_size": 12,
+                "head_dim": 64,
+                "block_size": 128,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+            },
+            "PAGES_EARLY",
+            True,
+            None,
+            id="pages-early-bf16",
+        ),
+        # Per-tensor FP8 keeps them behind V when the bound is not below the
+        # table's width: no bound (ATOM graph decode), the width itself
+        # (ATOM's runtime bound), or an exact-width table (33 columns)
+        # bounded by its longest row. BF16 keeps them without a bound.
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+                "max_context": None,
+            },
+            "PAGES_EARLY",
+            False,
+            None,
+            id="pages-early-fp8-no-bound",
+        ),
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+                "max_context": 64 * 128,
+            },
+            "PAGES_EARLY",
+            False,
+            None,
+            id="pages-early-fp8-width-bound",
+        ),
+        pytest.param(
+            {
+                **_FP8_PT_MTP4,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+            },
+            "PAGES_EARLY",
+            False,
+            None,
+            id="pages-early-fp8-exact-width",
+        ),
+        pytest.param(
+            {
+                "query_length": 5,
+                "group_size": 12,
+                "head_dim": 64,
+                "block_size": 128,
+                "lengths": (0, 1, 2500, 4100, 3333),
+                "table_width": 64,
+                "max_partitions": 4,
+                "budget": 5,
+                "query_splits": 1,
+                "max_context": None,
+            },
+            "PAGES_EARLY",
+            True,
+            None,
+            id="pages-early-bf16-no-bound",
+        ),
+    ],
+)
+def test_pa_decode_gfx950_schedule_paths(
+    case, field, expected, xcds_divide, device, monkeypatch
+):
+    """Run the gfx950 XCD query remap (and its run-time fallback) and early
+    page ids end to end."""
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("gfx950 schedule paths")
+    if torch.cuda.get_device_properties(device).multi_processor_count != 256:
+        pytest.skip("cases sized for 256 CUs (8 XCDs)")
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    seen = _spy_tile_traits(pa, monkeypatch)
+    *_, plan = _run_pa_decode_case(case, device, monkeypatch)
+    assert getattr(seen[-1], field) == expected
+    if xcds_divide is not None:
+        # The tile remaps only while the XCDs divide the launched slots times
+        # KV heads; without a bound or window every plan slot launches.
+        assert case.get("max_context", "lengths") is None and not case.get("window")
+        launched = plan.capacity * case.get("kv_heads", 1)
+        assert (launched % expected == 0) == xcds_divide
+
+
+@pytest.mark.parametrize(
+    "overrides, early",
+    [
+        # One task per sequence of up to 2048 / 2304 tokens: 8 / 9 KV tiles.
+        pytest.param({"max_context_length": 2048}, False, id="8-tiles"),
+        pytest.param({}, True, id="9-tiles"),
+        # Page 16, per-token scales, two M-tiles and the fused per-token MTP
+        # tile keep the page ids behind V.
+        pytest.param({"block_size": 16}, False, id="page16"),
+        pytest.param({"per_token_kv": True}, False, id="per-token"),
+        pytest.param({"query_group_size": 8}, False, id="two-m-tiles"),
+        # Streamed (BF16 head 512, 1 KiB K rows) and fused BF16 MTP tiles.
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "head_dim": 512, "query_length": 3},
+            False,
+            id="stream-kv",
+        ),
+        pytest.param({"kv_dtype": torch.bfloat16}, False, id="bf16-mtp-fused"),
+    ],
+)
+def test_pa_decode_gfx950_pages_early_select(monkeypatch, overrides, early):
+    options = {
+        "num_seqs": 4,
+        "work_capacity": 4,
+        "num_partitions": 4,
+        "query_splits": 1,
+        "max_context_length": 2304,
+    }
+    options.update(overrides)
+    key, traits = _gfx950_select(monkeypatch, **options)
+    assert key.pages_early == early or (traits.STREAM_KV and not early)
+    assert traits.PAGES_EARLY == early
 
 
 @pytest.mark.parametrize("variant", ["arch", "bf16", "mtp", "page16", "page128"])

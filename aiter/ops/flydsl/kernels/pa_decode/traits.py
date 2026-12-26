@@ -13,6 +13,7 @@ import flydsl.expr as fx
 import torch
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.jit.utils.chip_info import get_cdna4_num_xcds
 from aiter.utility import dtypes
 
 from ..tensor_shim import fx_to_torch_dtype, torch_to_fx_dtype
@@ -31,18 +32,32 @@ MXFP4_V_BF16_CHUNK_BYTES = 16 * 16 * 16
 # Keeps the f32 O accumulator from overflowing; the epilogue undoes it.
 MXFP4_P_EXP_SHIFT = 20
 BF16_LDS_LIMIT_BYTES = 64 * 1024
+# gfx950 streamed BF16 tiles past that limit keep Q in LDS (BF16_STREAM_Q_LDS)
+# for at most two M-tiles: their O, P and score registers then fit without
+# spilling.
+BF16_Q_LDS_MAX_ROWS = 2 * MFMA_MNK
 MXFP4_LDS_LIMIT_BYTES = 160 * 1024
 PAGE_ID_STAGE_LIMIT = 4096  # i32 page ids, 16 KiB of LDS.
 LDS_BYTES_PER_CU = 160 * 1024  # gfx950; NHD runs only there.
-# gfx942 K/V streaming (PaDecodeTraits.STREAM_KV): lane K-row bytes from which
-# a single or two M-tiles stream on busy grids and from which every tile
-# streams, head groups per K load piece, K pieces and V head chunks in flight.
+# K/V streaming on gfx942 and gfx950 (PaDecodeTraits.STREAM_KV): lane K-row
+# bytes from which a single (gfx950: 512) or two M-tiles stream on busy grids
+# and from which every tile streams, head groups per K load piece, K pieces and
+# V head chunks in flight.
 STREAM_KV_ROW_BYTES = 384
 STREAM_KV_TWO_MTILE_ROW_BYTES = 256
 STREAM_KV_MTILES_ROW_BYTES = 1024
 STREAM_K_GROUPS = 4
 STREAM_K_DEPTH = 2
 STREAM_V_DEPTH = 4
+# gfx950 tiles of three or more M-tiles issue the next tile's page ids ahead of
+# V (PaDecodeTraits.PAGES_EARLY) from this host bound on a task's KV tiles
+# (max_tiles_per_task). With a bound of 8 or less (large-batch short varlen)
+# FP8 per-tensor rows ran up to 5% slower; from 9, 0.99-1.38x (most 1.02x+).
+PAGES_EARLY_MIN_TILES = 9
+# BF16_STREAM_Q_LDS tiles load K in two-group pieces and V two head chunks
+# deep: four-group pieces or deeper V spill their two D1024 M-tiles.
+STREAM_Q_LDS_K_GROUPS = 2
+STREAM_Q_LDS_V_DEPTH = 2
 D256_PIPE_MAX_ROWS = 2 * MFMA_MNK
 _NHD_V_BUF_BYTES = 4 * 64 * 256
 # KV cache formats as FlyDSL element types of the cache tensors' torch dtypes.
@@ -169,6 +184,40 @@ def max_tiles_per_task(num_seqs, work_capacity, num_partitions, max_context_leng
     return min(max_tiles, max(-(-max_tiles // num_partitions), by_budget))
 
 
+def gfx950_trims_grid(
+    grid_slots,
+    work_capacity,
+    num_kv_heads,
+    query_splits,
+    split_major,
+    sliding_window=0,
+) -> bool:
+    """Whether a gfx950 tile launch keeps only ``grid_slots`` of the plan slots.
+
+    ``grid_slots`` is the host's bound on the slots a call's tasks can fill.
+    A trimmed grid launches slot-major, so a task's query splits and KV heads
+    keep the XCD of its slot, and no head or split queues behind empty slots.
+    A grid of one KV head and one split keeps every slot: its empty slots
+    dispatch last and cost nothing. Split-major grids of more than two KV
+    heads, and windowed split-major grids of two, keep every slot too: their
+    heads and splits already dispatch first, and slot-major over a few slots
+    packs them onto a few XCDs (windowed single-sequence decode with 8 KV
+    heads ran 3-8% slower trimmed: one query split with warm KV, two with
+    cold KV; windowed single-sequence MTP with 2 KV heads 4-9% slower with
+    cold KV). Windowed query splits of one KV head gain trimmed (1.01-1.13x
+    with cold KV).
+    """
+    return (
+        grid_slots < work_capacity
+        and num_kv_heads * query_splits > 1
+        and (
+            not split_major
+            or num_kv_heads == 1
+            or (num_kv_heads == 2 and sliding_window == 0)
+        )
+    )
+
+
 def _nhd_single_cta_bytes(
     stage_pages: int, m_tiles: int, per_token: bool, single_tile_plan: bool
 ) -> int:
@@ -239,6 +288,17 @@ def resolve_causal(causal, query_length, kv_dtype):
     return causal and query_length > 1
 
 
+def _bf16_q_lds_bytes(head_dim, query_rows, block_size):
+    """Match the BF16_STREAM_Q_LDS layout: padded Q rows that stay, and a
+    private P, row-max and Lsum slot per M-tile."""
+    m_tiles = (query_rows + MFMA_MNK - 1) // MFMA_MNK
+    q_bytes = m_tiles * MFMA_MNK * (head_dim * 2 + 16)
+    p_bytes = m_tiles * MFMA_MNK * (KV_COMPUTE_BLOCK * 2 + 16)
+    max_sum_bytes = 2 * m_tiles * MFMA_MNK * 5 * 4
+    pages_per_chunk = (64 + block_size - 1) // block_size
+    return q_bytes + p_bytes + max_sum_bytes + 4 * pages_per_chunk * 4
+
+
 class PaDecodeCacheKey(NamedTuple):
     """Tile specialization key. ``select`` builds it by keyword and ``create``
     reads it by name, so a field one change adds and another misses fails
@@ -265,9 +325,13 @@ class PaDecodeCacheKey(NamedTuple):
     mask_unowned_kv: bool
     direct_output: bool
     sparse_grid: bool
-    gfx942_busy: bool
-    gfx942_two_per_cu: bool
+    busy_grid: bool
+    two_per_cu: bool
+    stream_busy: bool
     split_major: bool
+    xcd_query_remap: int
+    pages_early: bool
+    one_tile_tasks: bool
     nhd_layout: bool
     NHD_V_BUFS: int
     D256_PIPE: bool
@@ -310,11 +374,23 @@ class PaDecodeSchedule:
         mask_unowned_kv: bool = True,
         causal: bool = True,
         direct_output: bool = False,
+        grid_slots: int | None = None,
+        bound_below_table_width: bool = True,
     ) -> PaDecodeSchedule:
         """Choose the existing policy from host-known grid and query bounds.
 
         ``kv_dtype`` and ``query_dtype`` are torch dtypes, as in
         ``compile_pa_decode_tile``; this is their one conversion to FlyDSL types.
+        ``grid_slots`` (gfx950) is the plan slots a bounded call may launch; see
+        ``gfx950_trims_grid``. It changes only the launch order.
+        ``bound_below_table_width`` (gfx950) says the caller passed a
+        ``max_context_length`` below the block table's width. When it is
+        False, ``max_context_length`` is the table's width: the caller passed
+        no bound, or one that reaches the width. That includes an exact-width
+        table bounded by its longest row, which the host cannot tell from a
+        padded table whose live rows may all be short, so rules that need
+        short tasks to stay short do not apply (per-tensor FP8
+        ``pages_early``).
         """
         if isinstance(work_capacity, bool) or not isinstance(work_capacity, int):
             raise TypeError("work_capacity must be a positive int")
@@ -384,22 +460,23 @@ class PaDecodeSchedule:
         partition_workgroups = num_seqs * num_kv_heads * num_partitions
         assert query_length >= 1, f"query_length must be >= 1, got {query_length}"
         split_workgroups = work_capacity * num_kv_heads
+        # KV tiles of the sequences before capacity bounds them; None when the
+        # context bound is unknown.
+        tile_demand = None
         single_tile_plan = False
         if sliding_window == 0 and max_context_length is not None:
             context_tiles = (
                 max_context_length + KV_COMPUTE_BLOCK - 1
             ) // KV_COMPUTE_BLOCK
-            split_workgroups = min(
-                split_workgroups, num_seqs * num_kv_heads * context_tiles
-            )
+            tile_demand = num_seqs * num_kv_heads * context_tiles
+            split_workgroups = min(split_workgroups, tile_demand)
         if sliding_window > 0:
             # Bound the unaligned MTP window union, excluding padding CTAs.
             window_tiles = (
                 sliding_window + query_length - 2 + KV_COMPUTE_BLOCK - 1
             ) // KV_COMPUTE_BLOCK + 1
-            split_workgroups = min(
-                split_workgroups, num_seqs * num_kv_heads * window_tiles
-            )
+            tile_demand = num_seqs * num_kv_heads * window_tiles
+            split_workgroups = min(split_workgroups, tile_demand)
             # For n nonempty sequences, T <= n * window_tiles and the budget
             # leaves >= n * (window_tiles - 1) extras. Prefix apportionment
             # therefore gives each visible tile its own task, even after refresh.
@@ -407,6 +484,33 @@ class PaDecodeSchedule:
                 num_partitions >= window_tiles
                 and work_capacity >= num_seqs * window_tiles
             )
+
+        def bf16_q_lds(splits):
+            """gfx950 streamed BF16 rows past the 64 KiB Q/P limit keep Q in
+            LDS (BF16_STREAM_Q_LDS) for up to two M-tiles."""
+            rows = (query_length // splits) * query_group_size
+            return (
+                is_gfx950
+                and kv_dtype == fx.BFloat16
+                and head_dim * 2 >= STREAM_KV_MTILES_ROW_BYTES
+                and rows <= BF16_Q_LDS_MAX_ROWS
+                and _bf16_q_lds_bytes(head_dim, rows, block_size) <= LDS_BYTES_PER_CU
+            )
+
+        # A gfx950 BF16 head-128 CTA of eight M-tiles (e.g. MTP8 G16) fills
+        # the 512-entry VGPR+AGPR pool and spills 11-23 VGPRs to scratch (whose
+        # reloads wait behind the K/V loads on vmcnt); four fit (page 64: 356
+        # VGPRs; page 128 runs the fused MTP tile, 240). Page-16 rows lost
+        # split (0.90x at batch 64 x 8K).
+        bf16_d128_split = (
+            is_gfx950
+            and kv_dtype == fx.BFloat16
+            and head_dim == 128
+            and block_size >= 64
+            and sliding_window == 0
+            and query_length % 2 == 0
+            and query_length * query_group_size == 8 * MFMA_MNK
+        )
         if query_splits is None:
             # Single-tile page128 MTP4 tolerates more split-query CTAs per CU.
             split_weight = (
@@ -437,12 +541,35 @@ class PaDecodeSchedule:
             ):
                 query_splits = 2
             elif (
-                "gfx94" in arch
+                ("gfx94" in arch or is_gfx950)
                 and kv_dtype != MXFP4_KV_DTYPE
                 and query_length * query_group_size > MFMA_MNK
                 and (kv_dtype == fx.BFloat16 or head_dim <= 128)
+                # gfx950 per-token FP8 keeps its fused MTP tiles (G16 q3/q4)
+                # and its tuned two-M-tile splits above; wider per-token
+                # tiles (MTP8 G8: four M-tiles in one CTA) split like FP8
+                # per-tensor ones. gfx950 MTP plans hold capacity to one or
+                # two slots per CU whatever the load, so its FP8 split also
+                # bounds the tiles (eight per CU).
+                and (
+                    not is_gfx950
+                    or kv_dtype == fx.BFloat16
+                    or (
+                        (
+                            not per_token_kv
+                            or (
+                                query_length * query_group_size >= 4 * MFMA_MNK
+                                and not (
+                                    query_length in (3, 4) and query_group_size == 16
+                                )
+                            )
+                        )
+                        and tile_demand is not None
+                        and tile_demand <= 8 * num_compute_units
+                    )
+                )
             ):
-                # gfx942 MTP tiles with idle CUs: per-CTA latency dominates,
+                # MTP tiles with idle CUs: per-CTA latency dominates,
                 # so split the query positions over more CTAs (re-reading K/V
                 # from L2). Split FP8 (to D128; D256 measured 0.93-1.05x) into
                 # single-M-tile CTAs while about three fit per CU, else in two
@@ -459,36 +586,98 @@ class PaDecodeSchedule:
                             else (
                                 2 * num_compute_units
                                 if head_dim <= 64
-                                else num_compute_units
+                                # gfx950 D128 at 128 tasks ran 1.02-1.05x
+                                # slower split with cold KV.
+                                else (
+                                    num_compute_units // 2
+                                    if is_gfx950 and head_dim <= 128
+                                    else num_compute_units
+                                )
                             )
                         )
-                        # Four D128 M-tiles hold 360 VGPRs; on busy grids two
-                        # split-major CTAs of two M-tiles share K/V and fit two
-                        # per CU (D192 and two-M-tile rows measured slower).
+                        # Four D128 M-tiles hold 360 VGPRs; on busy gfx942
+                        # grids two split-major CTAs of two M-tiles share K/V
+                        # and fit two per CU (D192 and two-M-tile rows, and
+                        # gfx950, measured slower).
                         or (
-                            head_dim == 128
+                            "gfx94" in arch
+                            and head_dim == 128
                             and query_length * query_group_size >= 4 * MFMA_MNK
                             and split_workgroups > num_compute_units
                         )
                     ):
                         query_splits = 2
-                elif query_length % 4 == 0 and (
-                    sliding_window > 0 or 4 * split_workgroups <= 3 * num_compute_units
+                elif (
+                    query_length % 4 == 0
+                    # gfx950 splits no finer than one full M-tile per CTA:
+                    # G8 MTP4 in four (8-row CTAs) ran 1.10x slower.
+                    and (
+                        not is_gfx950
+                        or query_length // 4 * query_group_size >= MFMA_MNK
+                    )
+                    and (
+                        sliding_window > 0
+                        or (
+                            4 * split_workgroups <= 3 * num_compute_units
+                            # gfx950 plain V: past one split CTA per CU, four
+                            # splits ran 1.07-1.14x slower with cold KV (102-128
+                            # tasks); two splits still gain there.
+                            and (
+                                not is_gfx950
+                                or trans_v
+                                or 4 * split_workgroups <= num_compute_units
+                            )
+                        )
+                    )
                 ):
                     query_splits = 4
-                elif query_length % 2 == 0 and split_workgroups <= num_compute_units:
+                elif query_length % 2 == 0 and split_workgroups <= (
+                    # gfx950 MTP rows too narrow for four full-M-tile splits
+                    # (G6/G8 MTP4, G4/G6 MTP8) split in two only while each
+                    # split CTA has a CU: at two per CU (FP8 per-tensor G8
+                    # MTP4 D128, page 64/128, about 256 tasks) they ran 7-16%
+                    # slower warm than unsplit tiles.
+                    num_compute_units // 2
+                    if is_gfx950
+                    and query_length % 4 == 0
+                    and query_length // 4 * query_group_size < MFMA_MNK
+                    else num_compute_units
+                ):
                     query_splits = 2
+            # Split those rows in two on every grid; with the XCD remap below
+            # both halves read K/V through one L2 (page 128 1.47-1.80x, page
+            # 64 1.03-1.07x; busy grids included). Head-256 four-M-tile CTAs
+            # stream K/V instead (STREAM_KV). D192 does not spill, D512
+            # two-M-tile rows spill little: their split lost to the second K/V
+            # read (0.53-0.94x).
+            if bf16_d128_split and query_splits == 1:
+                query_splits = 2
             if kv_dtype == fx.BFloat16:
                 # Native BF16 doubles Q's LDS footprint. Select the smallest
                 # split that fits, keeping the packed reducer rows unchanged.
+                # gfx950 keeps two M-tiles of Q in LDS instead
+                # (BF16_STREAM_Q_LDS) while the fewer split CTAs still cover
+                # every CU, so each task streams its K/V half as often (D1024
+                # MTP4: 1.35-1.60x). Idle grids keep the finer split's CTAs
+                # (0.80-0.94x). The context bound may be a padded table's
+                # width, so short live rows look busy: below eight sequences
+                # (times KV heads) they ran 0.82-0.95x.
+                q_lds_grid = tile_demand is not None and num_seqs * num_kv_heads >= 8
                 while query_splits <= query_length and (
                     query_length % query_splits
-                    or _bf16_lds_bytes(
-                        head_dim,
-                        (query_length // query_splits) * query_group_size,
-                        block_size,
+                    or (
+                        _bf16_lds_bytes(
+                            head_dim,
+                            (query_length // query_splits) * query_group_size,
+                            block_size,
+                        )
+                        > BF16_LDS_LIMIT_BYTES
+                        and not (
+                            q_lds_grid
+                            and split_workgroups * query_splits >= num_compute_units
+                            and bf16_q_lds(query_splits)
+                        )
                     )
-                    > BF16_LDS_LIMIT_BYTES
                 ):
                     query_splits += 1
                 if query_splits > query_length:
@@ -506,7 +695,7 @@ class PaDecodeSchedule:
             lds_bytes = _bf16_lds_bytes(
                 head_dim, (query_length // query_splits) * query_group_size, block_size
             )
-            if lds_bytes > BF16_LDS_LIMIT_BYTES:
+            if lds_bytes > BF16_LDS_LIMIT_BYTES and not bf16_q_lds(query_splits):
                 raise ValueError(
                     f"BF16 PA query_splits={query_splits} requires {lds_bytes} LDS "
                     "bytes, exceeding the 64 KiB limit; increase query_splits"
@@ -588,14 +777,28 @@ class PaDecodeSchedule:
                 raise NotImplementedError(
                     "MXFP4 PA supports head_dim 128, block 128, one M-tile"
                 )
-        # gfx942: more CTAs than CUs hold work, so occupancy outweighs a
-        # single CTA's latency (V prefetch, STREAM_KV, WAVES_PER_EU_2).
-        gfx942_busy = (
-            "gfx94" in arch and split_workgroups * query_splits > num_compute_units
-        )
+        # More CTAs than CUs hold work, so occupancy outweighs a single CTA's
+        # latency (STREAM_KV; gfx942 V prefetch and WAVES_PER_EU_2).
+        busy_grid = split_workgroups * query_splits > num_compute_units
         # Two waves per SIMD only pay when two CTAs per CU have work.
-        gfx942_two_per_cu = (
-            gfx942_busy and split_workgroups * query_splits >= 2 * num_compute_units
+        # Only gfx942 reads it (WAVES_PER_EU_2): elsewhere it would only key
+        # identical kernels twice.
+        two_per_cu = (
+            "gfx94" in arch
+            and busy_grid
+            and split_workgroups * query_splits >= 2 * num_compute_units
+        )
+        # gfx942: a sliding window bounds every task to a few tiles, so
+        # streaming them only pays from three CTAs per CU (BF16 MTP4 D128
+        # windows on MI308X at 1.2-2.4 per CU ran 0.83-0.91x, from 3.6 per CU
+        # 1.15-1.27x). Only D128 was measured: D192/D256 MTP4 G16 windows of
+        # 512-1024 tokens ran 4-12% slower with the rule on MI300X, so they
+        # stream on every busy grid as before.
+        stream_busy = busy_grid and (
+            sliding_window == 0
+            or "gfx94" not in arch
+            or head_dim != 128
+            or split_workgroups * query_splits > 3 * num_compute_units
         )
         # gfx942 one-partition decode on sparse grids walks each task in two
         # tile groups per CTA (DUAL_GROUP, mirrored from create()).
@@ -615,12 +818,15 @@ class PaDecodeSchedule:
                 TUNED_PER_TOKEN and QUERIES_PER_CTA == 1 and 8 <= query_group_size <= 16
             )
             or (TUNED_SCALAR and TOTAL_ROWS <= MFMA_MNK)
+            # Past D256 the prefetched V gather fills the 512-entry VGPR+AGPR
+            # pool (from D384 it spills to scratch); D320 gains nothing from it.
             or (
                 is_gfx950
                 and (kv_dtype == fx.BFloat16)
                 and block_size == 16
                 and QUERIES_PER_CTA == 1
                 and TOTAL_ROWS <= MFMA_MNK
+                and head_dim <= 256
             )
             # gfx942: issuing a single M-tile's V loads at the tile start hides
             # them behind QK and softmax (FP8 to D256, BF16 page16 D128). FP8
@@ -634,13 +840,13 @@ class PaDecodeSchedule:
                         kv_dtype in FP8_KV_DTYPES
                         and head_dim <= 256
                         and (
-                            gfx942_busy
+                            busy_grid
                             or per_token_kv
                             or block_size != 128
                             or not trans_v
                         )
                         and not (
-                            gfx942_busy
+                            busy_grid
                             and per_token_kv
                             and head_dim > 128
                             and block_size == 64
@@ -668,12 +874,29 @@ class PaDecodeSchedule:
                 or (single_tile_plan and split_workgroups <= 2 * num_compute_units)
             )
         )
-        # gfx942 split CTAs launch split-major, so a task's splits dispatch
-        # together instead of after every slot of the previous split. BF16
-        # head-dim splits forced by LDS only gain when tasks are long. Several
-        # KV heads launch head-major on small grids, where the plan's empty
-        # slots otherwise delay every head after the first.
-        split_major = "gfx94" in arch and (
+        # Split CTAs launch split-major, so a task's splits dispatch together
+        # instead of after every slot of the previous split. BF16 head-dim
+        # splits forced by LDS only gain when tasks are long. Several KV heads
+        # launch head-major on small grids, where the plan's empty slots
+        # otherwise delay every head after the first. gfx950 gains only while
+        # the tasks, counted before query splits, fill at most a quarter of the
+        # CUs (on fuller grids slot-major order ran up to 1.25x faster), and
+        # not for BF16 rows past D128 (0.91-0.93x on LDS-forced splits).
+        split_major = (
+            "gfx94" in arch
+            or (
+                is_gfx950
+                and kv_dtype != MXFP4_KV_DTYPE
+                and (kv_dtype in FP8_KV_DTYPES or head_dim <= 128)
+                # Per-token FP8 (TUNED_PER_TOKEN) gains only while the plan has
+                # empty slots to skip; on full plans split-major ran 1.01-1.10x
+                # slower (UT mtp4-g16-page128-merge and -direct, cold KV).
+                and (
+                    not per_token_kv or split_workgroups < work_capacity * num_kv_heads
+                )
+                and split_workgroups <= num_compute_units // 4
+            )
+        ) and (
             (
                 query_splits > 1
                 and (
@@ -688,7 +911,177 @@ class PaDecodeSchedule:
                     )
                 )
             )
-            or (num_kv_heads > 1 and not gfx942_busy)
+            or (num_kv_heads > 1 and not busy_grid)
+        )
+        # A gfx950 grid trimmed to the slots its tasks fill has no empty slots
+        # for split-major to skip; split-major would only spread a task's
+        # splits and heads over the XCDs (MTP, 2 KV heads, batch 1 x 1K, cold
+        # KV: split-major ran up to 5% slower).
+        trimmed_grid = (
+            is_gfx950
+            and grid_slots is not None
+            and gfx950_trims_grid(
+                grid_slots,
+                work_capacity,
+                num_kv_heads,
+                query_splits,
+                split_major,
+                sliding_window,
+            )
+        )
+        if trimmed_grid:
+            split_major = False
+        # A gfx950 decode grid (one query position) of two KV heads that fits
+        # the CUs starts every CTA at once, so no head queues behind empty
+        # slots and split-major only changes where the CTAs land. Slot-major
+        # ran 0.6-1.5% faster with warm KV and 2.4-2.6% with cold KV (NHD
+        # head-256 page-64 two-head token rows); MTP grids keep split-major.
+        if (
+            is_gfx950
+            and split_major
+            and query_splits == 1
+            and query_length == 1
+            and num_kv_heads == 2
+            and work_capacity * num_kv_heads <= num_compute_units
+        ):
+            split_major = False
+        # gfx950 deals workgroups round-robin over its XCDs. On a busy
+        # slot-major grid, split k of a task follows split 0 on the same XCD
+        # one launch wave later, after that XCD's L2 has dropped the task's
+        # K/V. The tile then renumbers its CTAs so that a task's splits sit
+        # next to each other in one XCD's dispatch order and share its L2
+        # (the XCD count, 0 for the launch order). Two-way splits of rows
+        # below D512 gain only on page-128 grids without per-token scales,
+        # either with empty plan slots (1.06-1.15x) or with 8-16 KV tiles per
+        # task and vectorized V (1.04-1.14x). Shorter tasks ran 0.94-1.00x,
+        # longer BF16 ones 0.99x, page 16 0.95-1.00x, plain-V FP8 0.98-0.99x
+        # with cold KV, and per-token FP8 0.95-0.97x with cold KV (0.98x warm
+        # with empty slots). The BF16 head-128 rows split to stop spilling
+        # always remap (page-64 rows ran 0.96-1.00x split alone). A
+        # trimmed grid already keeps a task's splits on the XCD of its slot:
+        # below D512, three- and four-way splits ran 0.91-0.98x remapped there
+        # (two-way 1.06-1.12x). Below D512 they lose under a sliding window
+        # too (FP8 q8 G8 windows of 2000-4097 tokens and 128-token windows
+        # with sinks: 0.93-0.98x, most with cold KV), so those keep the
+        # launch order. So do two-way splits under a window of at most two
+        # 256-token tiles (128-token windows with sinks: 0.95-0.98x, cold
+        # and warm), and every windowed split from D512 (windows of
+        # 2048-4097 tokens: 1.00-1.08x warm, 0.90-0.97x with cold KV).
+        xcd_query_remap = 0
+        if (
+            is_gfx950
+            and busy_grid
+            and query_splits > 1
+            and not split_major
+            and not direct_output
+            and (
+                head_dim >= 512
+                or query_splits == 2
+                or (not trimmed_grid and sliding_window == 0)
+            )
+            and not (
+                sliding_window > 0
+                and (
+                    head_dim >= 512
+                    or (sliding_window + query_length - 2 + KV_COMPUTE_BLOCK - 1)
+                    // KV_COMPUTE_BLOCK
+                    + 1
+                    <= 2
+                )
+            )
+            and (
+                query_splits >= 3
+                or head_dim >= 512
+                or (bf16_d128_split and query_splits == 2)
+                or (
+                    block_size == 128
+                    and not per_token_kv
+                    and (
+                        split_workgroups < work_capacity * num_kv_heads
+                        or (
+                            sliding_window == 0
+                            and trans_v
+                            and max_context_length is not None
+                            and 8
+                            <= max_tiles_per_task(
+                                num_seqs,
+                                work_capacity,
+                                num_partitions,
+                                max_context_length,
+                            )
+                            <= 16
+                        )
+                    )
+                )
+            )
+        ):
+            try:
+                xcd_query_remap = get_cdna4_num_xcds(num_compute_units)
+            except ValueError:
+                # A CU count that is not whole XCDs (e.g. a CU mask).
+                pass
+            if xcd_query_remap < 2:
+                xcd_query_remap = 0
+        # gfx950 per-tensor FP8 and BF16 tiles of three or more M-tiles load V
+        # at the tile start; once a task can own many KV tiles they issue the
+        # next tile's page ids ahead of that V (PaDecodeTraits.PAGES_EARLY).
+        # BF16 head-128 page-128 rows run the fused MTP tile instead. A bound
+        # that is not below the table's width says nothing about the live
+        # rows: FP8 tasks of a few tiles ran 2-4% slower with early page ids
+        # (padded 131072-token tables, 8-32 rows of 256-4096 tokens). So FP8
+        # needs a caller bound below the width; exact-width tables bounded by
+        # their longest row look the same as padded ones and go without.
+        pages_early = False
+        if (
+            is_gfx950
+            and M_TILES > 2
+            and block_size != 16
+            and not per_token_kv
+            and kv_dtype in (FP8_KV_DTYPES + (fx.BFloat16,))
+            and not (kv_dtype == fx.BFloat16 and head_dim == 128 and block_size == 128)
+            and not D256_PIPE
+            and not single_tile_plan
+            and max_context_length is not None
+            and (bound_below_table_width or kv_dtype == fx.BFloat16)
+        ):
+            task_context = (
+                min(max_context_length, window_tiles * KV_COMPUTE_BLOCK)
+                if sliding_window > 0
+                else max_context_length
+            )
+            pages_early = (
+                max_tiles_per_task(
+                    num_seqs, work_capacity, num_partitions, task_context
+                )
+                >= PAGES_EARLY_MIN_TILES
+            )
+        # gfx950: every planned task owns one 256-token KV tile. Under a
+        # window that is single_tile_plan. Without one, a bound of t tiles
+        # does the same when num_partitions >= t and the plan holds t slots
+        # per sequence: each sequence gets at least min(tiles,
+        # num_partitions) tasks and the remaining capacity in proportion to
+        # its tiles, as in the window case.
+        # Only create()'s WIDE_KV_PAGE_BASE rule reads it, so it is set only
+        # where that rule can take it (BF16 multi-query page-64/128 tiles of
+        # wide caches below head 256); elsewhere it would only key identical
+        # kernels twice.
+        one_tile_tasks = (
+            is_gfx950
+            and kv_dtype == fx.BFloat16
+            and trans_v
+            and block_size >= 64
+            and wide_kv_addressing
+            and query_length > 1
+            and (head_dim <= 128 or (head_dim < 256 and M_TILES <= 2))
+            and (
+                single_tile_plan
+                or (
+                    sliding_window == 0
+                    and max_context_length is not None
+                    and num_partitions >= context_tiles
+                    and work_capacity >= num_seqs * context_tiles
+                )
+            )
         )
         cache_key = PaDecodeCacheKey(
             head_dim=head_dim,
@@ -713,9 +1106,13 @@ class PaDecodeSchedule:
             direct_output=direct_output,
             # At most one CTA per CU: room for two four-wave groups per CTA.
             sparse_grid=split_workgroups * query_splits <= num_compute_units,
-            gfx942_busy=gfx942_busy,
-            gfx942_two_per_cu=gfx942_two_per_cu,
+            busy_grid=busy_grid,
+            two_per_cu=two_per_cu,
+            stream_busy=stream_busy,
             split_major=split_major,
+            xcd_query_remap=xcd_query_remap,
+            pages_early=pages_early,
+            one_tile_tasks=one_tile_tasks,
             nhd_layout=nhd_layout,
             NHD_V_BUFS=NHD_V_BUFS,
             D256_PIPE=D256_PIPE,
@@ -780,6 +1177,7 @@ class PaDecodeTraits:
     FP8_MTP4_Q_LDS: bool
     FP8_MTP4_PAGES_AHEAD: bool
     BF16_MTP_FUSED: bool
+    BF16_STREAM_Q_LDS: bool
     BF16_DECODE_NT_KV: bool
     FP8_DECODE_NT_V: bool
     DECODE_Q_EARLY: bool
@@ -789,6 +1187,9 @@ class PaDecodeTraits:
     Q_ROW_BYTES: int
     QK_AGROUP: int
     BUFFER_KV: bool
+    WIDE_KV_PAGE_BASE: bool
+    WIDE_KV_ILP_SCHED: bool
+    WIDE_KV_NT: bool
     PAGE16_VPIPE: bool
     PAGE16_PAGES_FIRST: bool
     PAGE16_EARLY_K: bool
@@ -797,6 +1198,7 @@ class PaDecodeTraits:
     GFX942_Q_EARLY: bool
     PAGES_EARLY: bool
     SPLIT_MAJOR: bool
+    XCD_QUERY_REMAP: int
     REUSE_KV_PAGES: bool
     SCALES_BEFORE_CURRENT_V: bool
     M1_SCALE_BEFORE_MASK: bool
@@ -897,8 +1299,8 @@ class PaDecodeTraits:
         mask_unowned_kv = cache_key.mask_unowned_kv
         DIRECT = cache_key.direct_output
         SPARSE_GRID = cache_key.sparse_grid
-        gfx942_busy = cache_key.gfx942_busy
-        gfx942_two_per_cu = cache_key.gfx942_two_per_cu
+        two_per_cu = cache_key.two_per_cu
+        stream_busy = cache_key.stream_busy
         SPLIT_MAJOR = cache_key.split_major
         nhd_layout = cache_key.nhd_layout
         NHD_V_BUFS = cache_key.NHD_V_BUFS
@@ -1106,30 +1508,107 @@ class PaDecodeTraits:
         # FP8 also issues the next K from those ids right after QK instead of
         # after the P barrier. BF16's next K is twice the registers and slower.
         PAGE16_EARLY_K = PAGE16_PAGES_FIRST and kv_dtype != fx.BFloat16
-        # gfx942 spills a whole next-tile K prefetch plus the tile's V gather
-        # once a lane's K row reaches STREAM_KV_MTILES_ROW_BYTES; stream K and
-        # V per chunk instead. MTP M-tiles share each streamed chunk. From
-        # STREAM_KV_ROW_BYTES a single M-tile (STREAM_KV_TWO_MTILE_ROW_BYTES
-        # for two) no longer spills but runs at one wave per SIMD; streaming
-        # trades its K prefetch for occupancy, which only pays when more CTAs
-        # than CUs hold work.
+        # A whole next-tile K prefetch plus the tile's V gather spills once a
+        # lane's K row reaches STREAM_KV_MTILES_ROW_BYTES (gfx942 and gfx950);
+        # stream K and V per chunk instead. MTP M-tiles share each streamed
+        # chunk. From STREAM_KV_ROW_BYTES a single M-tile
+        # (STREAM_KV_TWO_MTILE_ROW_BYTES for two) no longer spills but runs at
+        # one wave per SIMD; streaming trades its K prefetch for occupancy,
+        # which only pays when more CTAs than CUs hold work. gfx950's fused
+        # BF16 MTP and head-256 pipes keep their own schedules.
         kv_row_bytes = head_dim * QP_ELEM_BYTES
         STREAM_KV = (
-            not is_gfx950
-            and kv_dtype != MXFP4_KV_DTYPE
+            kv_dtype != MXFP4_KV_DTYPE
             and not MTP4_FUSED
+            and not BF16_MTP_FUSED
+            and not D256_PIPE
             and not prefetch_v
             and (
                 kv_row_bytes >= STREAM_KV_MTILES_ROW_BYTES
                 or (
-                    M_TILES == 1 and gfx942_busy and kv_row_bytes >= STREAM_KV_ROW_BYTES
+                    M_TILES == 1
+                    and stream_busy
+                    # gfx950 384 B rows (BF16 D192) ran 1.04x slower streamed.
+                    and kv_row_bytes >= (512 if is_gfx950 else STREAM_KV_ROW_BYTES)
                 )
                 or (
                     M_TILES == 2
-                    and gfx942_busy
+                    and stream_busy
                     and kv_row_bytes >= STREAM_KV_TWO_MTILE_ROW_BYTES
                 )
+                # gfx950 BF16 head-256 CTAs of four M-tiles spill unstreamed
+                # (186 VGPRs) and fit streamed (505 VGPRs, no spill), which
+                # beats splitting them in two (K/V read twice): 1.04-1.18x.
+                or (
+                    is_gfx950
+                    and kv_dtype == fx.BFloat16
+                    and head_dim == 256
+                    and M_TILES == 4
+                    and sliding_window == 0
+                )
             )
+        )
+        # gfx950 BF16 page-64/128 tiles on a >= 2 GiB cache address K/V as a
+        # 64-bit page base plus a 32-bit in-page offset instead of one 64-bit
+        # element offset per load (one hoisted 64-bit pointer per load made
+        # the D512/D1024 tiles spill). A K load's 16 tokens lie in one page,
+        # so its base is wave-uniform (SGPRs) and the load takes the
+        # SGPR-base, 32-bit VGPR-offset global form; V lanes span pages and
+        # keep a per-lane base. See PaDecodeKVLoader.load_k_chunk_wide.
+        # Streamed two-M-tile head-256 tiles (busy grids) keep the 64-bit
+        # element offsets: with page bases they ran at 0.78-0.94x the speed
+        # (ATOM-style busy calls 0.65-0.85x), warm and cold. Unstreamed
+        # two-M-tile and streamed four-M-tile head-256 tiles gain from them.
+        # Below head 256 page bases pay only once a task owns more than one
+        # 256-token KV tile (1.04-1.49x; e.g. windows of 1024-8192 tokens
+        # over a few tasks a sequence, uniform 1K-32K batches of 128-256
+        # rows). Multi-query tiles whose tasks the host knows to own one
+        # tile ran 0.86-0.98x with them (short windows over many tasks,
+        # short or single bounded sequences), so they keep the offsets;
+        # head-192 tiles of more than two M-tiles still gain (1.12x).
+        WIDE_KV_PAGE_BASE = (
+            is_gfx950
+            and (kv_dtype == fx.BFloat16)
+            and trans_v
+            and block_size >= 64
+            and wide_kv_addressing
+            and not BUFFER_KV
+            and not nhd_layout
+            and not BF16_DECODE_NT_KV
+            and not BF16_MTP_FUSED
+            and not (STREAM_KV and M_TILES == 2 and head_dim == 256)
+            and not (
+                cache_key.one_tile_tasks
+                and query_length > 1
+                and (head_dim <= 128 or (head_dim < 256 and M_TILES <= 2))
+            )
+        )
+        # Their head-512/1024 multi-query tiles hold 418-479 of the 512
+        # registers, and the default occupancy scheduler then issues a K load
+        # and waits for it at once (head 512: six vmcnt(1) waits in a row per
+        # tile). The iterative ILP scheduling strategy keeps more loads in
+        # flight (compile_pa_decode_tile picks it). Single-query tiles stream
+        # at their memory roof and keep the default, as do the other head
+        # sizes (head 128: iterative ILP 0.98x; the streamed head-256
+        # four-M-tile tile: max ILP 0.88x).
+        WIDE_KV_ILP_SCHED = (
+            WIDE_KV_PAGE_BASE and query_length > 1 and head_dim in (512, 1024)
+        )
+        # With one query split, a page-base tile is the only reader of its
+        # K/V lines, and a >= 2 GiB cache cannot stay in the caches between
+        # calls: load K and V nontemporally. Query-split tiles keep cached
+        # loads, as their sibling CTAs re-read the same lines from L2.
+        WIDE_KV_NT = WIDE_KV_PAGE_BASE and query_splits == 1
+        # Two streamed BF16 M-tiles past the 64 KiB Q/P limit (gfx950 selects
+        # them only on loaded grids) keep Q in padded LDS rows and reread each
+        # K piece's Q operands there: as registers, two M-tiles of D1024 Q
+        # (256 VGPRs) spill. The CTA runs alone on its CU either way.
+        BF16_STREAM_Q_LDS = (
+            is_gfx950
+            and kv_dtype == fx.BFloat16
+            and STREAM_KV
+            and M_TILES > 1
+            and _bf16_lds_bytes(head_dim, CTA_ROWS, block_size) > BF16_LDS_LIMIT_BYTES
         )
         # Multi-M-tile FP8 D128 needs 260-272 VGPRs, one wave per SIMD; capped
         # at 256 it spills about ten and runs two, which pays on busy grids.
@@ -1137,7 +1616,7 @@ class PaDecodeTraits:
         # without spilling.
         WAVES_PER_EU_2 = (
             not is_gfx950
-            and gfx942_two_per_cu
+            and two_per_cu
             and (
                 (
                     kv_dtype in FP8_KV_DTYPES
@@ -1249,13 +1728,13 @@ class PaDecodeTraits:
         f32 = 4
         # Tiles that reread Q every tile pad its rows like P's.
         Q_ROW_BYTES = head_dim * QP_ELEM_BYTES + (
-            16 if BF16_MTP_FUSED or FP8_MTP4_Q_LDS else 0
+            16 if BF16_MTP_FUSED or FP8_MTP4_Q_LDS or BF16_STREAM_Q_LDS else 0
         )
         sQ_bytes = ROWS_PADDED * Q_ROW_BYTES
         # First-QK's max barrier retires all sQ reads before P overwrites it.
         # Still-live Q scales stay outside the aliased, 16-byte-aligned Q/P regions.
         # Fused BF16 tiles keep Q live, so P follows it instead of aliasing it.
-        Q_STAYS = BF16_MTP_FUSED or FP8_MTP4_Q_LDS
+        Q_STAYS = BF16_MTP_FUSED or FP8_MTP4_Q_LDS or BF16_STREAM_Q_LDS
         sP_off = sQ_bytes if Q_STAYS else 0
         # Padding avoids 32-bank conflicts while preserving ds_read_b128 alignment.
         SP_ROW_BYTES = KV_COMPUTE_BLOCK * QP_ELEM_BYTES + 16
@@ -1286,6 +1765,9 @@ class PaDecodeTraits:
             NWARP_PAD * f32 if per_token_kv else 0
         )  # m-independent: one cross-warp slot
         total_bytes = sVScaleMax_off + sVScaleMax_bytes
+        assert not BF16_STREAM_Q_LDS or total_bytes == _bf16_q_lds_bytes(
+            head_dim, CTA_ROWS, block_size
+        ), "BF16_STREAM_Q_LDS LDS no longer matches select()'s byte rule"
         # gfx942/gfx950 one-partition decode tasks walk all of a sequence's
         # tiles in one CTA (sparse grids: at most one CTA per CU). Two
         # four-wave groups take alternate tiles, each with its own LDS copy,
@@ -1410,6 +1892,7 @@ class PaDecodeTraits:
             FP8_MTP4_Q_LDS=FP8_MTP4_Q_LDS,
             FP8_MTP4_PAGES_AHEAD=FP8_MTP4_PAGES_AHEAD,
             BF16_MTP_FUSED=BF16_MTP_FUSED,
+            BF16_STREAM_Q_LDS=BF16_STREAM_Q_LDS,
             BF16_DECODE_NT_KV=BF16_DECODE_NT_KV,
             FP8_DECODE_NT_V=FP8_DECODE_NT_V,
             DECODE_Q_EARLY=DECODE_Q_EARLY,
@@ -1419,6 +1902,9 @@ class PaDecodeTraits:
             Q_ROW_BYTES=Q_ROW_BYTES,
             QK_AGROUP=QK_AGROUP,
             BUFFER_KV=BUFFER_KV,
+            WIDE_KV_PAGE_BASE=WIDE_KV_PAGE_BASE,
+            WIDE_KV_ILP_SCHED=WIDE_KV_ILP_SCHED,
+            WIDE_KV_NT=WIDE_KV_NT,
             PAGE16_VPIPE=PAGE16_VPIPE,
             PAGE16_PAGES_FIRST=PAGE16_PAGES_FIRST,
             PAGE16_EARLY_K=PAGE16_EARLY_K,
@@ -1430,26 +1916,37 @@ class PaDecodeTraits:
             # gfx942 tiles that load V at the tile start (V prefetch, MTP
             # M-tiles) issue the next tile's page-table read before those V
             # loads: FP8 per-tensor single M-tiles and MTP except BF16 with
-            # two M-tiles, which measured slower.
+            # two M-tiles, which measured slower. gfx950 does so on the
+            # unstreamed long-task tiles the host marks (cache_key.pages_early).
             PAGES_EARLY=(
-                not is_gfx950
-                and kv_dtype != MXFP4_KV_DTYPE
-                and not D256_PIPE
-                and not single_tile_plan
-                and not STREAM_KV
-                and not MTP4_FUSED
-                and (
-                    (
-                        prefetch_v
-                        and M_TILES == 1
-                        and kv_dtype in FP8_KV_DTYPES
-                        and not per_token_kv
+                (
+                    not is_gfx950
+                    and kv_dtype != MXFP4_KV_DTYPE
+                    and not D256_PIPE
+                    and not single_tile_plan
+                    and not STREAM_KV
+                    and not MTP4_FUSED
+                    and (
+                        (
+                            prefetch_v
+                            and M_TILES == 1
+                            and kv_dtype in FP8_KV_DTYPES
+                            and not per_token_kv
+                        )
+                        or M_TILES > 2
+                        or (M_TILES == 2 and kv_dtype in FP8_KV_DTYPES)
                     )
-                    or M_TILES > 2
-                    or (M_TILES == 2 and kv_dtype in FP8_KV_DTYPES)
+                )
+                or (
+                    is_gfx950
+                    and cache_key.pages_early
+                    and not STREAM_KV
+                    and not MTP4_FUSED
+                    and not BF16_MTP_FUSED
                 )
             ),
             SPLIT_MAJOR=SPLIT_MAJOR,
+            XCD_QUERY_REMAP=cache_key.xcd_query_remap,
             GFX942_Q_EARLY=(
                 not is_gfx950 and kv_dtype != MXFP4_KV_DTYPE and not STREAM_KV
             ),
