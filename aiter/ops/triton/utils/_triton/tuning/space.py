@@ -246,7 +246,7 @@ def exceeds_registers(config, spec, arch):
     return acc_per_thread > MAX_ACC_PER_THREAD.get(arch, 256)
 
 
-def exceeds_lds(config, spec, arch, backend):
+def exceeds_lds(config, spec, shape, arch, backend):
     """True when buffers x (A tile + B tile) cannot fit the LDS; such a config never compiles."""
     from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
 
@@ -260,6 +260,9 @@ def exceeds_lds(config, spec, arch, backend):
     buffers = config.get(
         "NUM_BUFFERS", num_stages if backend == "gluon" else max(num_stages - 1, 1)
     )
+    if backend == "gluon" and spec.clamps_num_buffers:
+        split_k = cdiv(shape["K"], config.get("NUM_KSPLIT", 1))
+        buffers = min(buffers, cdiv(split_k, block_k))
     tile_bytes = (
         block_m * block_k * spec.bits[0] + block_n * block_k * spec.bits[1]
     ) / 8
@@ -291,7 +294,7 @@ def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
             if should_skip_generic(shape, config, backend):
                 skipped["generic rules"] += 1
                 continue
-            if exceeds_lds(config, spec, arch, backend):
+            if exceeds_lds(config, spec, shape, arch, backend):
                 skipped["LDS"] += 1
                 continue
             if exceeds_registers(config, spec, arch):

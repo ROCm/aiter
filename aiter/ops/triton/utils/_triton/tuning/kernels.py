@@ -80,6 +80,8 @@ class KernelSpec:
     gluon_candidates: dict = field(default_factory=dict)
     # (config) -> (ctas_m, ctas_n): how the kernel splits BLOCK_SIZE_M/N over a CTA cluster
     cta_split: Callable | None = None
+    # True: the gluon wrapper lowers NUM_BUFFERS to the K tiles of one split, down to 1
+    clamps_num_buffers: bool = False
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
 
@@ -215,9 +217,9 @@ def num_ctas_cta_split(config):
         return 1, 1
     from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
 
-    return cluster_shape(
-        config["num_ctas"], config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
-    )
+    block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M"))
+    block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N"))
+    return cluster_shape(config["num_ctas"], block_m, block_n)
 
 
 def a8w8_blockscale_gfx1250_skip(config, K, b_preshuffled):
@@ -451,6 +453,8 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
         "gfx1250-strict",
     ),
     gluon_ignored_keys=("persistent",),
+    cta_split=num_ctas_cta_split,
+    clamps_num_buffers=True,
 )
 def gemm_a16w16(shape, backend):
     import torch
@@ -475,16 +479,56 @@ def gemm_a16w16(shape, backend):
     def should_skip(config):
         if backend != "gluon":
             return False
-        block_k = config["BLOCK_K"]
-        num_buffers = config.get("NUM_BUFFERS", 2)
+        from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+
+        block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
+        block_k, num_buffers = config["BLOCK_K"], config["NUM_BUFFERS"]
         k_tiles = cdiv(K, block_k)
+        ctas_m, ctas_n = num_ctas_cta_split(config)
+        cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
         if block_k % 32:
             return True  # 16x16x32 instructions
-        if config.get("kernel_type") == "compute_bound":
-            if num_buffers < 2 or k_tiles < 4:
-                return True  # compute_bound needs a 2-deep pipeline and 4 K tiles
-            return num_buffers > k_tiles - 2  # the wrapper clamps it there anyway
-        return num_buffers > k_tiles  # the wrapper clamps it there anyway
+        if max(block_m * block_k, block_n * block_k, block_m * block_n) > 1 << 20:
+            return True  # Triton's largest tensor
+        if config["TDM_FUSION"] and config["num_warps"] < 2:
+            return True  # the fused TDM load gives each of its two copies half of the warps
+        if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+            return True  # the coalesced store runs on one CTA
+        if config["READ_AHEAD"]:
+            if k_tiles - 2 < 2:
+                return True  # the wrapper runs it as READ_AHEAD 0
+            if num_buffers > max(k_tiles - 2, 2):
+                return True  # the wrapper clamps it there anyway
+        elif num_buffers > max(k_tiles, 2):
+            return True  # the wrapper clamps it there anyway (to 1 buffer for 1 K tile)
+        # The buffers the wrapper launches with.
+        num_buffers = min(num_buffers, k_tiles - 2 if config["READ_AHEAD"] else k_tiles)
+
+        def padded_bytes(buffers, rows, cols, interval, pad):
+            # The kernel's PaddedSharedLayout: pad elements after each interval but the last.
+            elements = buffers * rows * cols
+            return 2 * (elements + pad * (elements // interval - 1))
+
+        # LDS of one CTA. One config file serves all four layouts, so take the worst one:
+        # A stored (M, K) or (K, M), B stored (N, K) or (K, N). The wrapper reads an A of
+        # one row as (M, K).
+        a_bytes = padded_bytes(num_buffers, cta_m, block_k, min(block_k, 512), 8)
+        if M > 1:
+            a_bytes = max(
+                a_bytes,
+                padded_bytes(num_buffers, block_k, cta_m, min(cta_m, 512), 8),
+            )
+        b_bytes = max(
+            padded_bytes(num_buffers, cta_n, block_k, min(block_k, 512), 8),
+            padded_bytes(num_buffers, block_k, cta_n, min(cta_n, 512), 16),
+        )
+        lds_bytes = a_bytes + b_bytes
+        if config["REGISTER_STORE"] == 0:
+            if cta_n * 2 > 1024:
+                return True  # the TDM store: a C row must fit the 1 KB LDS pad interval
+            # The C tile reuses the LDS of the A and B tiles.
+            lds_bytes = max(lds_bytes, padded_bytes(1, cta_m, cta_n, cta_n, 8))
+        return lds_bytes > _LDS_CAP_BYTES["gfx1250"]
 
     return call, (x, w, bias, y), should_skip
 
