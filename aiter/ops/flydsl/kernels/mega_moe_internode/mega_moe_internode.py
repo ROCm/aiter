@@ -43,6 +43,7 @@ from .cco_buffers import CcoBufferPlan, CcoBufferSet
 from .layout import (
     MAX_FUSED_MODEL_DIM,
     MAX_FUSED_TOKENS_PER_RANK,
+    RDY_TAG_BITS,
     STAGE1_RAIL_REGIONS,
     STAGE2_RAIL_REGIONS,
     Stage1ArenaLayout,
@@ -294,6 +295,21 @@ class MegaMoEInternode:
       Above ``max_tok_per_rank`` 1024 the rail regions are packed into MRs of
       at most 1 GiB; a capacity whose single region exceeds that is rejected.
     * ``gpus_per_node``: must be 8.
+    * ``real_rows`` (default ``False``): bound the rail traffic by each
+      forward's real row count instead of ``max_tok_per_rank``. Stage1 sends
+      only the call's rows to the rail peer (the row count travels in the
+      rail ready word, ``RDY_TAG_BITS`` wide), and the combine reduces and
+      returns only ``max(1, own rows, rail peer rows)`` rows per rail pair
+      (a pair where both sides have 0 rows still exchanges one row of
+      zeros); pad rows of the ``slice_output=False`` output are still zero.
+      Like ``max_tok_per_rank`` and the other construction arguments, it
+      must take the same value on every rank that participates in the
+      operator: the two values encode and wait for the rail ready word
+      differently, so mixing them hangs the first forward. Supported for two
+      nodes (EP16) only; other node counts raise ``NotImplementedError``.
+      It is incompatible with the token-ready Stage2, which is then not
+      selected. When on, the Stage1 kernel name gains ``_rrows`` and the
+      kernel2 name ``_rr``. Off keeps the capacity-sized kernels unchanged.
 
     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
     unused slot.  Other values are not checked and their routes are dropped.
@@ -323,7 +339,7 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE):
+        gpus_per_node: int = GPUS_PER_NODE, real_rows: bool = False):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -356,6 +372,17 @@ class MegaMoEInternode:
         self.epr = self.experts // self.world_size
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
+        # real_rows (see stage1.py): pass the call's real row count instead of the
+        # capacity. Stage1 and kernel2 get it as compile arguments.
+        self._real_rows = bool(real_rows)
+        if self._real_rows:
+            nodes = self.world_size // self.gpus_per_node
+            if nodes != 2:
+                raise NotImplementedError(
+                    f"real_rows=True supports two nodes only, got {nodes} "
+                    f"(world_size={self.world_size}, gpus_per_node={self.gpus_per_node})")
+            # The rail ready word packs the row count into its low RDY_TAG_BITS.
+            assert self.mtpr < (1 << RDY_TAG_BITS), "max_tok_per_rank exceeds the ready-word row field"
         self.swiglu_limit = float(swiglu_limit)
         self.activation = str(activation)
         self.act = self.activation
@@ -455,6 +482,7 @@ class MegaMoEInternode:
                 situ_linear_beta=self.situ_linear_beta,
                 group_ready=True,
                 buffer_regions=self._buffer_regions,
+                real_rows=self._real_rows,
                 **self._transport_compile,
             )
             self.stage1_kernel_name = self._stage1.kernel_name
@@ -957,6 +985,9 @@ class MegaMoEInternode:
             "rail_quant": _COMM_QUANT[self.comm_quant],
             "inbox_off": s2_off("plane_slot_inbox"), "inbox_bytes": s2_plane("plane_slot_inbox"),
             "slot_mask_off": s2_off("node_dest_slot_mask"),
+            "real_rows": self._real_rows,
+            "rdy_off": self.layout.stage1.region("remote_chunk_ready").offset,
+            "rdy_plane": self.layout.stage1.region("remote_chunk_ready").nbytes // 2,
             "accumulator_off": s2_off("node_accumulator"),
             "accumulator_bytes": s2_plane("node_accumulator"),
             "rx_off": s2_off("remote_partial_rx"), "rx_bytes": s2_plane("remote_partial_rx"),
@@ -988,7 +1019,13 @@ class MegaMoEInternode:
         token_ready = (STAGE2_TOKEN_READY
                        and self.world_size == 2 * self.gpus_per_node
                        and self._k1_compile["remote_first"]
-                       and self._stage2_sdma and self.topk <= 8 and self.mtpr >= 2048)
+                       and self._stage2_sdma and self.topk <= 8 and self.mtpr >= 2048
+                       # real_rows: kernel2 reduces max(own, rail peer) rows, but the
+                       # token-ready helpers (tr_init/tr_step in stage2_pipeline.py) get
+                       # the raw own count, so the drain and the peer's Phase 3 would
+                       # wait for rows that are never produced. Keep the ordinary
+                       # reduction until those helpers use the same count.
+                       and not self._real_rows)
         if token_ready:
             # Token service shares the arrival plane with inv and SDMA counters.
             # Keep the ordinary reduction when this optional state cannot fit.
@@ -1073,8 +1110,13 @@ class MegaMoEInternode:
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None):
         """Return this rank's BF16 output for ``[T, H]``, with ``0 <= T <= mtpr``.
 
-        Every rank still participates at the compiled communication capacity.
-        ``slice_output=False`` exposes the full capacity, including zero pad rows.
+        By default every rank participates at the compiled communication
+        capacity (``mtpr`` rows cross the rail). With ``real_rows=True`` the
+        rail dispatch and combine move only this call's ``T`` rows (the
+        combine: ``max(1, T, rail peer's row count)``; every rank must use the
+        same ``real_rows``).
+        ``slice_output=False`` exposes the full capacity, including zero pad
+        rows, in both modes.
         ``mask_invalid_slots`` (MegaMoEV2 compatibility): ``None``/``True``;
         -1 top-k slots are always skipped.
         """
@@ -1094,7 +1136,7 @@ class MegaMoEInternode:
             self._compile_launcher(name, args)
         else:
             compiled(*args)
-        out = self._run(wts, topk_ids, launch_stream, slice_output)
+        out = self._run(wts, topk_ids, launch_stream, slice_output, tokens)
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
@@ -1125,7 +1167,7 @@ class MegaMoEInternode:
                 self._rec_scale[tokens:].fill_(127)
                 self._rec_ids[tokens:].fill_(-1)
                 self._rec_weights[tokens:].zero_()
-        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output)
+        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output, tokens)
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     forward_bf16 = forward
@@ -1133,8 +1175,9 @@ class MegaMoEInternode:
 
     def m_tile(self) -> int:
         """Rows each local expert's routed rows are padded to: forward()'s Stage1
-        tile. Fixed -- every rank always runs the compiled mtpr capacity, whatever
-        ``x_bf16`` / ``x_q`` holds, so forward takes no size argument to vary it by."""
+        tile. Fixed -- the tile is compiled for the mtpr capacity, whatever
+        ``x_bf16`` / ``x_q`` holds (also with ``real_rows=True``, which bounds only
+        the rail traffic), so forward takes no size argument to vary it by."""
         return self.layout.stage1.block_m
 
     def _input_rows(self, x, cols) -> int:
@@ -1192,7 +1235,7 @@ class MegaMoEInternode:
                 for weight in weights:
                     weight.record_stream(stream)
 
-    def _run(self, wts, topk_ids, stream, slice_output):
+    def _run(self, wts, topk_ids, stream, slice_output, tokens=None):
         torch_stream = self._torch_stream(stream)
         self._record_weight_usage(torch_stream)
         runtime = self._runtime
@@ -1203,7 +1246,8 @@ class MegaMoEInternode:
             runtime.dev_comm.ptr, arena_handle, arena_ptr,
             self._rec_q.data_ptr(), self._rec_scale.data_ptr(),
             wts.data_ptr(), topk_ids.data_ptr(),
-            self._w1.data_ptr(), self._w1_scale.data_ptr(), self.mtpr,
+            self._w1.data_ptr(), self._w1_scale.data_ptr(),
+            int(tokens) if self._real_rows and tokens is not None else self.mtpr,
         )
         p = self._k1_ptrs
         gemm2_args = (
@@ -1214,7 +1258,10 @@ class MegaMoEInternode:
             p["arg_arrival_count"], p["arg_generation"],
             p["arg_a_tile_map"], p["local_rank"],
         )
-        output_args = (self._output.data_ptr(), self._k2_scratch.data_ptr(), self.mtpr)
+        output_args = (
+            self._output.data_ptr(), self._k2_scratch.data_ptr(),
+            int(tokens) if self._real_rows and tokens is not None else self.mtpr,
+        )
         extra_args = (
             *(p.get(k, 0) for k in ("arg_expert_count", "arg_sd_send", "arg_sd_tb",
                                   "arg_sd_plan", "arg_sd_cdone", "arg_tr_mcnt", "arg_tr_sdprog")),
