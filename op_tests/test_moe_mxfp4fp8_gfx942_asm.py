@@ -14,6 +14,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.aot.flydsl.common import override_env
 from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.ops.asm.moe_w4a16 import moe_w4a16, moe_w4a16_prepare, moe_w4a16_supports
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant
 from aiter.ops.shuffle import (
@@ -181,6 +182,50 @@ def test_fmoe_asm_mxfp4fp8(token, model_dim, inter_dim, dtype=dtypes.bf16):
     return ret
 
 
+def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
+    """MXFP4 x BF16 SiLU experts (DeepSeek-V4-Pro) against torch; `experts` < 384: an EP rank."""
+    hidden, total, topk, limit = 7168, 384, 6, 10.0
+    assert moe_w4a16_supports(hidden, inter_dim, topk, total, limit)
+    torch.manual_seed(token)
+    fp4 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    fp4 = torch.cat((fp4, -fp4))
+
+    def weight(rows, cols):
+        codes = torch.randint(0, 256, (experts, rows, cols // 2), dtype=torch.uint8)
+        scale = torch.randint(118, 124, (experts, rows, cols // 32), dtype=torch.uint8)
+        return codes, scale
+
+    def dense(w, s):
+        codes = torch.stack((w & 15, w >> 4), -1).flatten(-2).int()
+        return fp4[codes] * torch.exp2(s.float() - 127).repeat_interleave(32, -1)
+
+    (w1, s1), (w2, s2) = weight(2 * inter_dim, hidden), weight(hidden, inter_dim)
+    x = torch.randn(token, hidden, dtype=dtypes.bf16) / 4
+    gates, ids = torch.rand(token, total).topk(topk, -1)
+    ids[::8, 1] = ids[::8, 0]  # a token may list an expert twice
+    ids[1::8] = ids[1::8, :1]  # or in every slot
+    if one_expert:
+        ids[:] = total - 1
+    expert_map = torch.full((total,), -1, dtype=torch.int32)
+    expert_map[-experts:] = torch.arange(experts, dtype=torch.int32)
+    ref = torch.zeros(token, hidden)
+    for e in range(experts):
+        row, slot = (expert_map[ids] == e).nonzero(as_tuple=True)
+        gate, up = (x[row].float() @ dense(w1[e], s1[e]).T).bfloat16().chunk(2, -1)
+        gate, up = gate.float().clamp(max=limit), up.float().clamp(-limit, limit)
+        mid = ((gate * gate.sigmoid()).bfloat16() * up).bfloat16().float()
+        ref.index_add_(0, row, mid @ dense(w2[e], s2[e]).T * gates[row, slot, None])
+    assert moe_w4a16_prepare(w1, w2, s1, s2)
+    expert_map = None if experts == total else expert_map
+    msg = f"moe_w4a16 {inter_dim=} {experts=} {token=} {one_expert=}"
+    for use_index_add in (False, True):
+        out = moe_w4a16(
+            x, w1, s1, w2, s2, gates, ids, expert_map, use_index_add=use_index_add
+        )
+        assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), msg
+    aiter.logger.info("%s: passed", msg)
+
+
 def main():
     if get_gfx() != "gfx942" or get_cu_num() != 304:
         aiter.logger.warning(
@@ -212,6 +257,13 @@ def main():
     )
     args = parser.parse_args()
 
+    check_moe_w4a16(384, 384, 256)
+    check_moe_w4a16(3072, 48, 1024)
+    check_moe_w4a16(384, 384, 8192, one_expert=True)
+    check_moe_w4a16(3072, 384, 3)
+    for inter_dim, experts in ((384, 384), (768, 384), (3072, 48), (3072, 384)):
+        for token in (3, 4, 16):
+            check_moe_w4a16(inter_dim, experts, token, one_expert=True)
     for model_dim, inter_dim in args.dim:
         check_dispatch(model_dim, inter_dim)
     df = pd.DataFrame(
