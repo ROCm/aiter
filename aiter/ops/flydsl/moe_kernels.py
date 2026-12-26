@@ -2489,9 +2489,8 @@ def _flydsl_moe_stage1_impl(
         elif (
             out_dtype == "bf16"
             and 0 < token_num <= 16
-            and tile_n in (32, 64)
+            and (tile_n == 128 or (tile_n in (32, 64) and act == "silu"))
             and use_async_copy
-            and act == "silu"
             and tile_m == 32
             and tile_k == 256
             and k_wave == 1
@@ -2501,7 +2500,20 @@ def _flydsl_moe_stage1_impl(
             grid = _pt_stage1_grid_size(
                 _n_in, inter_dim_pad, tile_n, _grid_y, _persist_m
             )
-            if 0 < grid < 256 and _pt_gfx950_256(dev):
+            if tile_n == 128:
+                # Use two full N64 blocks per panel when both fit in one
+                # device-wide wave of workgroups. Each wave computes N16.
+                if (
+                    0 < 2 * grid <= 256
+                    and _persist_m == 1
+                    and not inter_dim_pad
+                    and inter_dim % tile_n == 0
+                    and sorted_weights is None
+                    and _pt_gfx950_256(dev)
+                ):
+                    compile_kwargs["tile_n"] = tile_n // 2
+                    compile_kwargs["_pt_n16"] = True
+            elif 0 < grid < 256 and _pt_gfx950_256(dev):
                 compile_kwargs["_pt_n16"] = True
                 # Two waves per N16 supply at least one wave per SIMD
                 # across the device without replicating the input tile.
