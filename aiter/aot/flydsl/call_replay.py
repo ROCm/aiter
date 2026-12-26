@@ -406,6 +406,7 @@ def _replay_point(m=None, only=None) -> dict:
                     _ARCH,
                     _CU,
                     name=device.get("name"),
+                    partitions=device.get("partitions", 1),
                     python_ops=True,
                     skip_triton=True,
                 )

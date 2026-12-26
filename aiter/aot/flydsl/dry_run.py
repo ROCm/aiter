@@ -238,11 +238,15 @@ def dry_run(
     python_ops: bool = False,
     skip_triton: bool = False,
     num_xcds: int | None = None,
+    partitions: int = 1,
 ) -> Iterator[None]:
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
     and ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``; the count is
     a device property, not derivable from the arch, so it defaults to the known
     part with that arch and CU count).
+    ``partitions`` is the compute partition count of the GPU. When it is more
+    than 1, tuned lookups also use the rows of the full chip
+    (``chip_info.get_tuned_cu_nums``).
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
@@ -406,6 +410,7 @@ def dry_run(
             (torch.Tensor, "contiguous", contiguous),
             (torch.Tensor, "record_stream", lambda *_a, **_k: None),
             (chip_info, "_detect_native", lambda: [arch]),
+            (chip_info, "_dry_run_partitions", partitions),
             (
                 jit_core,
                 "_pybind_develop_hooks_cache",

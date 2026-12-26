@@ -274,7 +274,11 @@ GEMM entries beneath their routed custom ops.
   they note nothing, the outer call's replay covering what they launch.
 
 - **Signature** (`call_signature.py`): every parameter of the entry by
-  name, defaults applied, except the token count M, plus the device. Tensors
+  name, defaults applied, except the token count M, plus the device. The
+  device is the arch, CU count and name of the GPU. When its tuned lookups
+  use the rows of the full chip too (`chip_info.get_tuned_cu_nums`), it
+  also has the partition count. The replay's dry run takes that count
+  (`dry_run(partitions=)`). Tensors
   are recorded by shape (token dimension blanked), dtype, layout, address
   alignment and the weight tags of `TENSOR_ATTRS`, never by data. A value
   outside the supported set (an object, a closure) makes the call

@@ -486,18 +486,26 @@ def get_num_compute_partitions() -> int | None:
     return counts.pop() if len(counts) == 1 else None
 
 
+# The compute partition count of the GPU that an AOT dry run stands for. Only
+# aiter.aot.flydsl.dry_run sets it.
+_dry_run_partitions: int | None = None
+
+
 @functools.cache
 def get_tuned_cu_nums(cu_num: int) -> tuple[int, ...]:
-    """CU counts whose tuned rows serve a lookup for cu_num, the CU count of a
-    GPU of this node, in lookup order.
+    """CU counts whose tuned rows serve a lookup for cu_num, the CU count of
+    the GPU, in lookup order.
 
     A compute partition has an equal share of the CUs of its chip. Its lookups
     use its own CU count, then the CU count of the full chip, which has the
     same gfx. Other GPUs, such as MI308X or MI300A in SPX, use only their own
     CU count. When CU_NUM sets the CU count, the lookup uses only that count.
-    An AOT dry run sets CU_NUM. AITER_TUNED_CU_FALLBACK=0 turns the full-chip
-    fallback off. It is a temporary rollback switch while the fallback is
-    validated, not a tuning knob.
+    This rule does not apply in an AOT dry run, which sets CU_NUM. There, the
+    lookups use the partition count that dry_run gets, 1 by default. A call
+    replay gets the partition count that the lookups of the waiting process
+    use. AITER_TUNED_CU_FALLBACK=0 turns the full-chip fallback off. It is a
+    temporary rollback switch while the fallback is validated, not a tuning
+    knob.
 
     The CU counts are the inner loop of a lookup. A table tries its shapes in
     its own order: exact shape, then padded or nearest shapes. For each shape,
@@ -506,10 +514,10 @@ def get_tuned_cu_nums(cu_num: int) -> tuple[int, ...]:
     rows set CU or CTA counts of cross-GPU kernels (MegaMoE, comm_fused_moe)
     keep the exact CU count.
     """
-    partitions = get_num_compute_partitions() or 1
+    partitions = _dry_run_partitions or get_num_compute_partitions() or 1
     if (
         partitions == 1
-        or int(os.getenv("CU_NUM", "0"))
+        or (_dry_run_partitions is None and int(os.getenv("CU_NUM", "0")))
         or os.getenv("AITER_TUNED_CU_FALLBACK", "1").strip() == "0"
     ):
         return (cu_num,)

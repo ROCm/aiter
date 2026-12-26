@@ -619,14 +619,23 @@ def _call_device(entry: Entry, bound: dict) -> int | None:
 
 def _device_info(index: int | None = None) -> tuple:
     """arch, CU count and name of the device ``index`` (default: the current
-    one); the tuned combine table is keyed on the name."""
+    one); the tuned combine table is keyed on the name. Also the partition
+    count, when the tuned lookups use the rows of the full chip too. The
+    replay must use the same rows. The count is not cached with the rest,
+    because a dry run in this process has its own count."""
     try:
         import torch
+
+        from aiter.jit.utils.chip_info import get_tuned_cu_nums
 
         if torch.cuda.is_available():
             if index is None:
                 index = torch.cuda.current_device()
-            return _device_info_cached(index)
+            info = _device_info_cached(index)
+            cu_nums = get_tuned_cu_nums(dict(info)["cu_num"])
+            if len(cu_nums) > 1:
+                info += (("partitions", cu_nums[1] // cu_nums[0]),)
+            return info
     except Exception:  # no device: the warm-up is skipped
         logger.debug("FlyDSL call warm-up: no device info", exc_info=True)
     return ()

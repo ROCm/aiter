@@ -856,8 +856,8 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
 
 
 def test_tuned_cu_counts_of_a_dry_run_are_not_kept(monkeypatch):
-    """A dry run sets CU_NUM. Thus its lookups use only its own CU count, also
-    when a partition of this node has that count. Its counts are not kept after
+    """A dry run sets CU_NUM. Its lookups use the partition count that it gets,
+    not the count of the partitions of this node. Its counts are not kept after
     it ends."""
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.jit.utils import chip_info
@@ -870,8 +870,77 @@ def test_tuned_cu_counts_of_a_dry_run_are_not_kept(monkeypatch):
         assert chip_info.get_tuned_cu_nums(152) == (152, 304)
         with dry_run("gfx942", 152):
             assert chip_info.get_tuned_cu_nums(152) == (152,)
+        with dry_run("gfx942", 76, partitions=4):
+            assert chip_info.get_tuned_cu_nums(76) == (76, 304)
         assert chip_info.get_tuned_cu_nums(152) == (152, 304)
     finally:
+        chip_info.get_tuned_cu_nums.cache_clear()
+
+
+def test_a_call_replay_of_a_partition_looks_up_the_full_chip_rows(monkeypatch):
+    """The waiting process puts the partition count of its lookups into the
+    device of the call. It does so also when its own dry run described the
+    device first. A replay sees no GPU of this node. Its dry run sets CU_NUM.
+    Its lookups still use the CU counts of the waiting process. A process with
+    CU_NUM set uses only the exact rows. Its signature has another digest, thus
+    another stamp. The replay of that signature uses only the exact rows."""
+    import dataclasses
+    import json
+
+    import torch
+
+    from aiter.aot.flydsl import call_replay, call_warm_up
+    from aiter.aot.flydsl.call_signature import CallSignature
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.jit.utils import chip_info
+
+    for name in ("AITER_TUNED_CU_FALLBACK", "CU_NUM"):
+        monkeypatch.delenv(name, raising=False)
+    partitions = [4]  # MI300X in QPX
+    monkeypatch.setattr(chip_info, "get_num_compute_partitions", lambda: partitions[0])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    device = (("arch", "gfx942"), ("cu_num", 76), ("name", "AMD Instinct MI300X"))
+    call_warm_up._device_info_cached.cache_clear()
+    chip_info.get_tuned_cu_nums.cache_clear()
+    try:
+        # The MegaMoE memory estimate makes an instance in a dry run.
+        with dry_run("gfx942", 76, name="AMD Instinct MI300X"):
+            assert call_warm_up._device_info(0) == device
+        signature = CallSignature("e", "m", (), 8, call_warm_up._device_info(0), 16)
+        assert signature.device == (*device, ("partitions", 4))
+        monkeypatch.setenv("CU_NUM", "76")
+        chip_info.get_tuned_cu_nums.cache_clear()
+        assert call_warm_up._device_info(0) == device
+        pinned = dataclasses.replace(signature, device=device)
+        assert pinned.digest() != signature.digest()
+        monkeypatch.delenv("CU_NUM")
+
+        # The replay process reads the signature file.
+        spec = json.loads(json.dumps(signature.to_json(), sort_keys=True))
+        monkeypatch.setattr(call_replay, "_SIG", CallSignature.from_json(spec))
+        assert call_replay._SIG.digest() == signature.digest()
+        partitions[0] = None
+        monkeypatch.setattr(call_replay, "_ARCH", "gfx942")
+        monkeypatch.setattr(call_replay, "_CU", 76)
+        monkeypatch.setattr(call_replay, "_ENTRY", call_warm_up.Entry("e", "m", "f"))
+        looked_up = []
+        monkeypatch.setattr(
+            call_replay,
+            "_run",
+            lambda *_: looked_up.append(
+                chip_info.get_tuned_cu_nums(chip_info.get_cu_num())
+            ),
+        )
+        result = call_replay._replay_point(8)
+        assert "error" not in result, result["error"]
+        assert looked_up == [(76, 304)]
+        monkeypatch.setattr(call_replay, "_SIG", pinned)
+        looked_up.clear()
+        result = call_replay._replay_point(8)
+        assert "error" not in result, result["error"]
+        assert looked_up == [(76,)]
+    finally:
+        call_warm_up._device_info_cached.cache_clear()
         chip_info.get_tuned_cu_nums.cache_clear()
 
 
