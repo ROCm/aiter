@@ -185,7 +185,6 @@ from aiter.moev2.shapes import (  # noqa: F401
     nextPow2,
 )
 from aiter.ops.asm import moe_expert_chain as _fp8_expert_chain
-from aiter.ops.asm import moe_sort_quant as _fp8_sort_quant
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -358,6 +357,8 @@ def _is_fused_decode_sort_quant_fp8_enabled(
     stage1_is_ck: bool,
     hidden_pad: int,
     ksplit: int,
+    num_local_tokens: torch.Tensor | None = None,
+    dispatch_policy: int = 0,
 ) -> bool:
     """Gate the fp8 per-1x128 decode sort+quant kernel (one launch for the route
     sort, the moe_buf zeroing and the stage-1 activation quantization of a CK 2-stage
@@ -376,7 +377,9 @@ def _is_fused_decode_sort_quant_fp8_enabled(
         stage1_is_ck=stage1_is_ck,
         hidden_pad=hidden_pad,
         ksplit=ksplit,
-    ) and fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights)
+    ) and fused_decode_fp8_inputs(
+        hidden_states, topk_ids, topk_weights, num_local_tokens, dispatch_policy
+    )
 
 
 # Optional hook for collecting per-stage benchmark callables.
@@ -2036,7 +2039,7 @@ def _fused_moe_impl(
     # tensor for this gate.
     fused_sort_quant_fp8 = (
         quant_type == QuantType.per_1x128
-        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M)
+        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M, None, M)
         and not fused_sort_quant
         and not herd_topk
         and not metadata.output_aux
@@ -2052,37 +2055,14 @@ def _fused_moe_impl(
             stage1_is_ck=stage1_func is ck_moe_stage1,
             hidden_pad=hidden_pad,
             ksplit=metadata.ksplit,
+            num_local_tokens=num_local_tokens,
+            dispatch_policy=moe_sorting_dispatch_policy,
         )
     )
     # compact-scale variant not ported (its stage-1 change targets the
     # refactored mixed_moe_gemm_2stage_common); keep the fused sort+quant on
     # the expanded-scale path only.
     fused_compact_scale = False
-    fp8_sort_quant_cfg = None
-    if (
-        quant_type == QuantType.per_1x128
-        and _fp8_sort_quant.has_row(global_E, M)
-        and stage1_func is ck_moe_stage1
-        and metadata.prequant
-        and q_dtype_a == dtypes.fp8
-        and dtype == dtypes.bf16
-        and all(x is None for x in (a1_scale, a2_scale, expert_mask, num_local_tokens))
-        # 0 (automatic) or 2 (what SGLang passes); 1 asks for one certain kernel
-        and moe_sorting_dispatch_policy in (0, 2)
-        and not metadata.output_aux
-        and not fused_sort_quant
-        and not fused_sort_quant_fp8
-        and not herd_topk
-        and not hidden_pad
-        and not need_local_topk_ids
-        and not runtime_stage2_reduce
-        and asm_mode is AsmMoeMode.SORTED
-        and not moev2_sort._USE_CK_MOE_SORTING
-        and not moev2_sort._USE_FLYDSL_MOE_SORTING
-    ):
-        fp8_sort_quant_cfg = _fp8_sort_quant.find_cfg(
-            global_E, topk_ids, topk_weight, hidden_states, block_size_M, output
-        )
     if herd_topk:
         (
             sorted_ids,
@@ -2267,24 +2247,6 @@ def _fused_moe_impl(
             output=output,
         )
         local_topk_ids = None
-    elif fp8_sort_quant_cfg is not None:
-        (
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            moe_buf,
-            prequantized_a1,
-            prequantized_a1_scale,
-        ) = _fp8_sort_quant.moe_sort_quant_fp8(
-            fp8_sort_quant_cfg,
-            topk_ids,
-            topk_weight,
-            hidden_states,
-            block_size_M,
-            output=output,
-        )
-        local_topk_ids = None
     else:
         sort_output = output if asm_mode.requires_host_sort else None
         if asm_mode is AsmMoeMode.POST_REDUCE:
@@ -2414,7 +2376,9 @@ def _fused_moe_impl(
             routing_num_experts=global_E,
             prequantized_a1=prequantized_a1,
             prequantized_a1_scale=prequantized_a1_scale,
-            _fp8_chain=a1_scale is None and a2_scale is None,
+            _fp8_chain=_fp8_expert_chain.has_row(global_E, M)
+            and a1_scale is None
+            and a2_scale is None,
         )
         return _return_output(ret, output)
 
@@ -6422,7 +6386,8 @@ def fused_moe_2stages(
     prequantized_a1: torch.Tensor | None = None,
     prequantized_a1_scale: torch.Tensor | None = None,
     deterministic: bool = False,
-    # Set by fused_moe when it owns the sorted lists and got no activation scales.
+    # Set by fused_moe when it owns the sorted lists, got no activation scales and the
+    # expert count and token count have a row; read first, so other calls pay one lookup.
     _fp8_chain: bool = False,
     # Final config from a caller that already looked it up.
     _metadata: MOEMetadata | None = None,
@@ -6820,45 +6785,28 @@ def fused_moe_2stages(
         extra_stage1_args["moe_buf"] = _sort_moe_buf
         extra_stage2_args["reverse_sorted"] = reverse_sorted
     fp8_chain_cfg = None
-    if (
-        _fp8_chain
-        and quant_type == QuantType.per_1x128
-        and topk_ids is not None
-        and topk_weights is not None
-        and _fp8_expert_chain.has_row(E, token_num)
-        and stage1_func is ck_moe_stage1
-        and stage2_func is aiter.ck_moe_stage2_fwd
-        # The split count checked below holds for CK's heuristic kernels at 16 rows only.
-        and block_size_M == 16
-        and not metadata.stage1.keywords.get("kernelName")
-        and not metadata.stage2.keywords.get("kernelName")
-        and q_dtype_a == dtypes.fp8
-        and dtype == dtypes.bf16
-        and activation == ActivationType.Silu
-        and gate_mode == GateMode.SEPARATED
-        and active_silu_limit is None
-        and _stage2_override is None
-        and not extra_stage1_args
-        and not extra_stage2_args
-        and not doweight_stage1
-        and not deterministic
-        and not hidden_pad
-        and not intermediate_pad
-        and not metadata.skip_inter_quant
-        and not metadata.fuse_quant
-        and all(x is None for x in (bias1, bias2, expert_mask, num_local_tokens))
-    ):
+    if _fp8_chain and quant_type == QuantType.per_1x128:
         fp8_chain_cfg = _fp8_expert_chain.find_cfg(
-            a1,
-            a1_scale,
-            topk_ids,
-            topk_weights,
-            w1,
-            w1_scale,
-            w2,
-            w2_scale,
+            metadata,
+            (a1, a1_scale, topk_ids, topk_weights),
+            (w1, w1_scale, w2, w2_scale),
             moe_out,
-            int(metadata.stage1.keywords.get("splitk", 0)),
+            block_m=block_size_M,
+            ck_silu=(
+                stage1_func is ck_moe_stage1
+                and stage2_func is aiter.ck_moe_stage2_fwd
+                and activation == ActivationType.Silu
+                and gate_mode == GateMode.SEPARATED
+            ),
+            absent=(bias1, bias2, expert_mask, num_local_tokens, _stage2_override),
+            off=(
+                extra_stage1_args,
+                extra_stage2_args,
+                doweight_stage1,
+                deterministic,
+                hidden_pad,
+                intermediate_pad,
+            ),
         )
     _stage1_call = functools.partial(
         metadata.stage1,

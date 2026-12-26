@@ -108,10 +108,24 @@ def _stage2_ok(cfg, topk_ids, topk_weights, w2, w2_scale, out):
     )
 
 
-def find_cfg(
-    a1, a1_scale, topk_ids, topk_weights, w1, w1_scale, w2, w2_scale, out, splitk
-):
-    m = topk_ids.shape[0]
+def find_cfg(metadata, inputs, weights, out, *, block_m, ck_silu, absent, off):
+    a1, a1_scale, topk_ids, topk_weights = inputs
+    w1, w1_scale, w2, w2_scale = weights
+    if (
+        topk_ids is None
+        or topk_weights is None
+        or not has_row(w1.shape[0], topk_ids.shape[0])
+        or not ck_silu
+        or block_m != 16
+        or any(x is not None for x in absent)
+        or any(off)
+        or metadata.stage1.keywords.get("kernelName")
+        or metadata.stage2.keywords.get("kernelName")
+        or metadata.skip_inter_quant
+        or metadata.fuse_quant
+    ):
+        return None
+    m, splitk = topk_ids.shape[0], int(metadata.stage1.keywords.get("splitk", 0))
     for cfg in _cfgs():
         if (
             cfg["m"] == m

@@ -1163,6 +1163,7 @@ def _with_fused_decode_fp8(problem, plan, metadata):
         stage1_is_ck=getattr(metadata.stage1, "func", metadata.stage1) is ck_moe_stage1,
         hidden_pad=problem.layout.hidden_pad,
         ksplit=metadata.ksplit,
+        arch=problem.arch,
     ):
         return plan
     return _fuse_sort_and_quant(problem, plan, SORT_QUANT_A1_FP8)
