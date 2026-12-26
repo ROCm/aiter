@@ -1,3 +1,5 @@
+import functools
+
 import triton
 import triton.language as tl
 
@@ -10,6 +12,7 @@ from aiter.ops.triton.rope.rope import (
     _get_neox_rotated_x_1D,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
 @triton.jit
@@ -701,6 +704,139 @@ def _fused_qk_rope_cat_and_cache_mla_kernel(
                     SCALE_K_WIDTH_NOPE,
                     SCALE_K_WIDTH_ROPE,
                 )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_qpe_and_cache_mla_config() -> dict | None:
+    """The tile of ``_fused_qpe_and_cache_mla_kernel``, or None on an arch
+    without a tuned table. Read once per process (an uncached lookup costs
+    about 1 us of host time, and the wrapper asks on every call). Do not
+    change the returned dict."""
+    config_dir = resolve_config_dir("fusions", "FUSED_QPE_AND_CACHE_MLA")
+    config = load_config_json(f"{config_dir}/DEFAULT.json", required=False)
+    return None if config is None else dict(config["any"])
+
+
+_fused_qpe_and_cache_mla_kernel_repr = make_kernel_repr(
+    "_fused_qpe_and_cache_mla_kernel",
+    [
+        "QH",
+        "BLOCK_D_nope",
+        "BLOCK_D_pe",
+        "BLOCK_T",
+        "BLOCK_H",
+        "HAVE_K_SCALE",
+        "num_warps",
+    ],
+)
+
+
+@triton.jit(
+    repr=_fused_qpe_and_cache_mla_kernel_repr, do_not_specialize=["B", "B_slot"]
+)
+def _fused_qpe_and_cache_mla_kernel(
+    q_pe_ptr,
+    k_nope_ptr,
+    k_pe_ptr,
+    q_out_ptr,
+    k_pe_out_ptr,
+    kv_cache_ptr,
+    slot_mapping_ptr,
+    B,
+    B_slot,
+    q_pe_stride_b,
+    q_pe_stride_h,
+    q_pe_stride_d,
+    k_nope_stride_b,
+    k_nope_stride_d,
+    k_pe_stride_b,
+    k_pe_stride_d,
+    q_out_stride_b,
+    q_out_stride_h,
+    q_out_stride_d,
+    k_pe_out_stride_b,
+    k_pe_out_stride_d,
+    kv_cache_stride_b,
+    kv_cache_stride_d,
+    k_scale_ptr,
+    QH: tl.constexpr,
+    BLOCK_D_nope: tl.constexpr,
+    BLOCK_D_pe: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAVE_K_SCALE: tl.constexpr,
+):
+    # NoPE MLA with q_nope already in q_out: copy q_pe into q_out[..., D_nope:]
+    # for BLOCK_T tokens x BLOCK_H heads. Head tile 0 also writes the KV cache
+    # and k_pe_out of its tokens, as _fused_qk_rope_cat_and_cache_mla_kernel
+    # does with APPLY_ROPE=False. q_out[..., :D_nope] is not touched.
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    t_offs = (pid_t * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
+    h_offs = (pid_h * BLOCK_H + tl.arange(0, BLOCK_H)).to(tl.int64)
+    d_pe_offs = tl.arange(0, BLOCK_D_pe).to(tl.int64)
+    q_mask = (t_offs < B)[:, None, None] & (h_offs < QH)[None, :, None]
+    q_pe = tl.load(
+        q_pe_ptr
+        + t_offs[:, None, None] * q_pe_stride_b
+        + h_offs[None, :, None] * q_pe_stride_h
+        + d_pe_offs[None, None, :] * q_pe_stride_d,
+        mask=q_mask,
+    )
+    tl.store(
+        q_out_ptr
+        + t_offs[:, None, None] * q_out_stride_b
+        + h_offs[None, :, None] * q_out_stride_h
+        + (d_pe_offs[None, None, :] + BLOCK_D_nope) * q_out_stride_d,
+        q_pe.to(q_out_ptr.dtype.element_ty),
+        mask=q_mask,
+    )
+
+    if pid_h == 0:
+        d_nope_offs = tl.arange(0, BLOCK_D_nope).to(tl.int64)
+        if HAVE_K_SCALE:
+            k_scale = tl.load(k_scale_ptr)
+        else:
+            k_scale = 1
+        k_scale_rcprl = (1 / k_scale).to(tl.float32)
+        for i in tl.static_range(BLOCK_T):
+            pid_b = pid_t.to(tl.int64) * BLOCK_T + i
+            if pid_b < B_slot:
+                pid_slot = tl.load(slot_mapping_ptr + pid_b).to(tl.int64)
+                if pid_slot >= 0:
+                    k_nope = tl.load(
+                        k_nope_ptr
+                        + pid_b * k_nope_stride_b
+                        + d_nope_offs * k_nope_stride_d
+                    )
+                    k_pe = tl.load(
+                        k_pe_ptr + pid_b * k_pe_stride_b + d_pe_offs * k_pe_stride_d
+                    )
+                    tl.store(
+                        k_pe_out_ptr
+                        + pid_b * k_pe_out_stride_b
+                        + d_pe_offs * k_pe_out_stride_d,
+                        k_pe.to(k_pe_out_ptr.dtype.element_ty),
+                    )
+                    _store_mla_kv_cache(
+                        kv_cache_ptr,
+                        pid_slot,
+                        0,
+                        0,
+                        d_nope_offs,
+                        d_pe_offs,
+                        kv_cache_stride_b,
+                        0,
+                        kv_cache_stride_d,
+                        k_nope.to(tl.float32) * k_scale_rcprl,
+                        k_pe.to(tl.float32) * k_scale_rcprl,
+                        BLOCK_D_nope,
+                        BLOCK_D_pe,
+                        1,
+                        False,
+                        4,
+                        4,
+                    )
 
 
 @triton.jit

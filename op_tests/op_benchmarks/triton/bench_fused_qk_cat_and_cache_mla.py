@@ -21,6 +21,12 @@ QH=12 at TP8) with the flat fp8 KV pool:
 The "rope" line runs fused_qk_rope_cat_and_cache_mla on the same shapes (GPT-J,
 front-half freqs), so the NoPE specialization can be compared against it.
 
+The "nope_prestored" line runs fused_qk_cat_and_cache_mla with
+q_nope_prestored=True: q_out already holds q_nope, so only q_pe and the KV
+cache are written. It reports NaN where q_nope_prestored_supported(rope=False)
+is False. Prefill shapes, as ATOM's absorb path runs them for Kimi-K3.1 at
+DCP8: -M 2049,16384 -QH 96 --q_out_dtype fp8.
+
 Metrics: time (default), bandwidth.
 
 Usage Example:
@@ -35,6 +41,7 @@ import triton
 from aiter.ops.triton.fusions.fused_kv_cache import (
     fused_qk_cat_and_cache_mla,
     fused_qk_rope_cat_and_cache_mla,
+    q_nope_prestored_supported,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.types import e4m3_dtype
@@ -58,7 +65,7 @@ CACHE_DTYPES = {
 
 Q_OUT_DTYPES = ("auto", *CACHE_DTYPES)
 
-PROVIDERS = ("nope", "rope")
+PROVIDERS = ("nope", "nope_prestored", "rope")
 
 DEFAULT_M = [1, 8, 32, 64, 128, 256]  # decode batch sizes
 DEFAULT_QH = 12  # Kimi-K3: 96 heads / TP8
@@ -149,6 +156,10 @@ def bench_cat_and_cache_mla_fn(
         M <= num_kv_cache_tokens
     ), f"Not enough cache slots for {M} tokens: {num_kv_cache_tokens=}"
 
+    prestored = provider == "nope_prestored"
+    if prestored and not q_nope_prestored_supported(rope=False):
+        return float("nan")
+
     torch.cuda.empty_cache()
 
     dtype = torch.bfloat16
@@ -190,21 +201,25 @@ def bench_cat_and_cache_mla_fn(
     elem = sample["q_nope"].element_size()
     cache_elem = sample["kv_cache"].element_size()
 
+    # With q_nope prestored, q_nope is not read and only q_out's pe half is
+    # written.
+    q_d = D_pe if prestored else D_lora + D_pe
     # q_nope + q_pe + k_nope + k_pe
-    mem_read = M * QH * (D_lora + D_pe) * elem + M * KH * (D_lora + D_pe) * elem
+    mem_read = M * QH * q_d * elem + M * KH * (D_lora + D_pe) * elem
     q_out_elem = q_out_dtype.itemsize
     # q_out + k_pe_out + kv cache
     mem_write = (
-        M * QH * (D_lora + D_pe) * q_out_elem
+        M * QH * q_d * q_out_elem
         + M * KH * D_pe * elem
         + M * KH * (D_lora + D_pe) * cache_elem
     )
     mem = mem_read + mem_write
+    q_out = torch.zeros((M, QH, D_lora + D_pe), dtype=q_out_dtype, device="cuda")
 
     def _run(
         q_nope, q_pe, k_nope, k_pe, kv_cache, slot_mapping, k_scale, cos, sin, positions
     ):
-        if provider == "nope":
+        if prestored:
             fused_qk_cat_and_cache_mla(
                 q_nope,
                 q_pe,
@@ -214,7 +229,20 @@ def bench_cat_and_cache_mla_fn(
                 slot_mapping,
                 k_scale,
                 apply_scale=apply_scale,
-                q_out_dtype=q_out_dtype,
+                q_out=q_out,
+                q_nope_prestored=True,
+            )
+        elif provider == "nope":
+            fused_qk_cat_and_cache_mla(
+                q_nope,
+                q_pe,
+                k_nope,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                k_scale,
+                apply_scale=apply_scale,
+                q_out=q_out,
             )
         else:
             fused_qk_rope_cat_and_cache_mla(
@@ -230,7 +258,7 @@ def bench_cat_and_cache_mla_fn(
                 k_scale,
                 False,
                 apply_scale=apply_scale,
-                q_out_dtype=q_out_dtype,
+                q_out=q_out,
             )
 
     ms = bencher.bench(_run)
@@ -261,7 +289,7 @@ def run_benchmark(args):
         line_arg="provider",
         line_vals=list(PROVIDERS),
         line_names=list(PROVIDERS),
-        styles=[("green", "-"), ("blue", "-")],
+        styles=[("green", "-"), ("red", "-"), ("blue", "-")],
         ylabel=metric_to_ylabel[args.metric],
         plot_name=get_caller_name_no_ext(),
         args={"metric": args.metric, "args": args},
