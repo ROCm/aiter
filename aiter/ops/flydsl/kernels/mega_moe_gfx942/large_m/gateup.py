@@ -36,7 +36,12 @@ from .kloop import (
     sorted_ids,
     threads,
 )
-from .util import fd2_channel_factors, fd2_lane_offsets
+from .util import (
+    fd2_channel_factors,
+    fd2_lane_offsets,
+    fp8_channel_factors,
+    fp8_lane_offset,
+)
 
 TILE_N = 128
 LOG2E = 1.4426950408889634
@@ -48,7 +53,14 @@ STORE_AUX = 16
 
 @functools.cache
 def gateup_task_emitter(
-    inter_dim, hidden_dim, topk, e_local, swiglu_limit=0.0, wide=False, a1_token=False
+    inter_dim,
+    hidden_dim,
+    topk,
+    e_local,
+    swiglu_limit=0.0,
+    wide=False,
+    a1_token=False,
+    fp8w=False,
 ):
     """One GateUp task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pC, pScaleC,
     pScaleA, pScaleB, pSortedIds, num_tokens, rows_cap, row0, n_tile, expert, tid,
@@ -57,6 +69,8 @@ def gateup_task_emitter(
     SiLU(min(gate, limit)) * clamp(up, -limit, limit). ``wide``: pA and pC (a2) of 2 GiB
     or more, from a 64-bit base per block (sorted IDs = rows). pScaleA: the A scales
     [K/128, rows], or with ``a1_token`` one per row [rows] (applied in the epilogue).
+    ``fp8w``: pB fp8 in aiter's (16, 16) preshuffle, pScaleB its f32 per-channel scales
+    [e_local, 2I].
     """
     I, K = inter_dim, hidden_dim
     KB = K // 128
@@ -106,10 +120,13 @@ def gateup_task_emitter(
         # B packet q: 16-row group loader * 2 + q % 2 of side q // 2 (gate, up): its
         # wave-uniform W offset and its 32-row pair's scale dword
         loader = wave // 2
-        fd2_voffsets = fd2_lane_offsets(wave, lane)
+        fd2_voffsets = (
+            fp8_lane_offset(wave, lane) if fp8w else fd2_lane_offsets(wave, lane)
+        )
         loader_s = _uniform(loader)
+        w_bytes_per_row = K if fp8w else K // 2
         w_soffsets = [
-            (side_rows[q // 2] + (loader_s * 2 + q % 2) * 16) * (K // 2)
+            (side_rows[q // 2] + (loader_s * 2 + q % 2) * 16) * w_bytes_per_row
             for q in range_constexpr(4)
         ]
         s_soffsets = [
@@ -129,21 +146,26 @@ def gateup_task_emitter(
         for fused in sa_ids:
             token, valid = decode(fused)
             sa_offsets.append(valid.select(token * 4, fx.Int32(OOB_OFFSET)))
-        w_dwords = 2 * I * K // 8
+        w_dwords = 2 * I * w_bytes_per_row // 4
         b_rsrc = _rsrc_of(
             pB
             + (
                 fx.Int64(expert) * w_dwords
                 + fx.Int64(n_tile) * (TILE_N * w_dwords // (2 * I))
             ),
-            (I + TILE_N) * (K // 2),
+            (I + TILE_N) * w_bytes_per_row,
         )
-        # scale dwords from the task's first 32-row pair on
-        sb_rsrc = _rsrc_of(
-            pScaleB
-            + (fx.Int64(expert) * (2 * I) + fx.Int64(n_tile) * TILE_N) // 32 * (K // 4),
-            (I + TILE_N) * K // 32,
-        )
+        if const_expr(fp8w):
+            sb_rsrc = b_rsrc  # unread
+        else:
+            # scale dwords from the task's first 32-row pair on
+            sb_rsrc = _rsrc_of(
+                pScaleB
+                + (fx.Int64(expert) * (2 * I) + fx.Int64(n_tile) * TILE_N)
+                // 32
+                * (K // 4),
+                (I + TILE_N) * K // 32,
+            )
         accum, finish = k_loop(
             lds,
             K,
@@ -162,6 +184,7 @@ def gateup_task_emitter(
             [q % 2 for q in range(4)],
             rows,
             per_row=a1_token,
+            fp8w=fp8w,
         )
         # the rows' A scales (one per token), with the channel factors
         row_scales = (
@@ -174,19 +197,22 @@ def gateup_task_emitter(
         )
         # after the K loop, which has no register left; N slice s is side s // 2,
         # 16-row group wave_n * 2 + s % 2
-        factors = fd2_channel_factors(
-            pScaleB,
-            rows=e_local * 2 * I,
-            K=K,
-            first_columns=[
-                expert * (2 * I)
-                + side_rows[n_slice // gate_slices]
-                + n_tile * TILE_N
-                + (wave_n * 2 + n_slice % 2) * 16
-                + lane // 16 * 4
-                for n_slice in range_constexpr(N_SLICES)
-            ],
-        )
+        first_columns = [
+            expert * (2 * I)
+            + side_rows[n_slice // gate_slices]
+            + n_tile * TILE_N
+            + (wave_n * 2 + n_slice % 2) * 16
+            + lane // 16 * 4
+            for n_slice in range_constexpr(N_SLICES)
+        ]
+        if const_expr(fp8w):
+            factors = fp8_channel_factors(
+                pScaleB, rows=e_local * 2 * I, first_columns=first_columns
+            )
+        else:
+            factors = fd2_channel_factors(
+                pScaleB, rows=e_local * 2 * I, K=K, first_columns=first_columns
+            )
         epilog_hook()
 
         def barrier():

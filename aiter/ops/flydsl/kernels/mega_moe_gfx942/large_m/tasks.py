@@ -37,6 +37,8 @@ def tasks(
     block_m=SORT_BLOCK_M,
     a2s="pA2Scale",
     a1_token=False,
+    fp8w=False,
+    route_out=False,
     **shape,
 ):
     """large_M's GEMM tasks -> SimpleNamespace(gateup, down, gate_tiles, down_tiles) for
@@ -44,7 +46,9 @@ def tasks(
     up). ``block_m``: the rows of the kernel's blocks, whose expected rows, arrived and
     done counters and scale flag a task uses: 256 (large_M: a task is a block) or 128
     (hybrid: a task spans two blocks, ``block`` the first); ``a2s``: the argument of the
-    transposed a2 scales; ``a1_token``: one A scale per token (else per 128-K group)."""
+    transposed a2 scales; ``a1_token``: one A scale per token (else per 128-K group);
+    ``fp8w``: fp8 W, its f32 per-channel scales in pW1Exp / pW2Exp; ``route_out``:
+    down stores route rows into pOutTable's buffers (``down_task_emitter``)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
     token_shift = shape["token_shift"]
     KB = H // 128
@@ -52,9 +56,10 @@ def tasks(
     PER = SORT_BLOCK_M // block_m  # blocks per task
     assert PER in (1, 2), block_m
     gateup = gateup_task_emitter(
-        I, H, topk, e_local, float(swiglu_limit), wide, a1_token
+        I, H, topk, e_local, float(swiglu_limit), wide, a1_token, fp8w
     )
-    down = down_task_emitter(H, I, topk, e_local, token_shift, wide)
+    down = down_task_emitter(H, I, topk, e_local, token_shift, wide, fp8w, route_out)
+    w1_scale, w2_scale = ("pW1Exp", "pW2Exp") if fp8w else ("pW1Scale", "pW2Scale")
     # Closures must hold the emitters themselves: FlyDSL's cache key only recurses into
     # callable closure values.
     emit_gateup, emit_down = gateup.emit, down.emit
@@ -151,7 +156,7 @@ def tasks(
             a["pA2"],
             a[a2s],
             a["pRecvScale" if a1_token else "pRecvScaleT"],
-            a["pW1Scale"],
+            a[w1_scale],
             a["pGuIds"],
             t.rows_cap,
             t.rows_cap,
@@ -185,7 +190,7 @@ def tasks(
             a["pW2"],
             a["pOutTable"],
             a[a2s],
-            a["pW2Scale"],
+            a[w2_scale],
             a["pDownIds"],
             a["pRecvW"],
             npes << token_shift,

@@ -118,6 +118,7 @@ def k_loop(
     b_parity,
     rows,
     per_row=False,
+    fp8w=False,
 ):
     """The K loop of one task -> (accum, finish). ``group`` / ``addresses``: the
     thread's wave group and ``lds_addresses``; ``a_rsrc`` / ``b_rsrc``: A (16 B packets)
@@ -127,7 +128,10 @@ def k_loop(
     q's W and scale offsets and parity; ``rows``: the block's valid rows. Once
     ``finish()`` ran, ``accum`` [4, 32] holds M slice m x N slice n in column
     ``acc_index(m, n)``. ``per_row``: A has one scale per row, which the caller applies:
-    the MFMAs accumulate into accum (no A scale loads)."""
+    the MFMAs accumulate into accum (no A scale loads). ``fp8w``: W is fp8 in aiter's
+    (16, 16) preshuffle (16 B packets at ``fd2_voffsets`` = ``util.fp8_lane_offset``,
+    copied into LDS as they are; ``sb_rsrc``, ``s_soffsets`` and ``b_parity`` unread).
+    """
     KB = K // TILE_K
     b_write, a_write, a_read, b_read = addresses
 
@@ -143,6 +147,10 @@ def k_loop(
         return Vec(raw_load(T.i32x4, a_rsrc, a_offsets[packet], k_block * TILE_K))
 
     def load_b(k_block, packet):
+        if const_expr(fp8w):
+            # a 128-K block of a 16-row group: 4 x 512 B
+            soffset = w_soffsets[packet] + k_block * (TILE_K * 16)
+            return Vec(raw_load(T.i32x4, b_rsrc, fd2_voffsets, soffset))
         return load_fd2(
             b_rsrc,
             sb_rsrc,
@@ -184,6 +192,9 @@ def k_loop(
     def write_h(packet, value, k_parity=0):
         """k_parity: the K block's parity (with the group's, picks the scale byte)."""
         at = b_write + (B_BASE + packet * PACKET_DWORDS)
+        if const_expr(fp8w):
+            (lds.ab.ptr + at).store(value)
+            return
         (lds.ab.ptr + at).store(
             decode_fd2(value, (k_parity * 2 + b_parity[packet]) * 0x01010101)
         )

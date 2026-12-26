@@ -3,13 +3,15 @@
 """The main path's tasks in the mega kernel: GEMM1 and GEMM2 of 128-row blocks on
 ``tasks.py`` (W streamed into VGPRs). gemm1(b, n) waits for arrived[b], writes a2
 through and counts done[b]; gemm2(b, n) waits for done[b] = I / 128 and adds its rows
-times the route weight into out[token] of the source rank with BF16 atomics.
-"""
+times the route weight into out[token] of the source rank with BF16 atomics
+(``route_out``: stores each unweighted row to route row token * topk + slot of the
+source rank, for the post-GEMM2 RMSNorm's combine)."""
 
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -60,6 +62,8 @@ def tasks(
     bcm2=2,
     split=False,
     a1_token=False,
+    fp8w=False,
+    route_out=False,
     **shape,
 ):
     """The main path's GEMM tasks for inter dim I -> SimpleNamespace(name, shared,
@@ -69,7 +73,9 @@ def tasks(
     ``wide``: receive rows or a2 of 2 GiB or more: A of both GEMMs and the a2 stores
     from a 64-bit base per block. ``split``: tasks.py's (the ratio tables' loads all
     before their stores). ``a1_token``: x has one scale per token (else per 128-K
-    group)."""
+    group). ``fp8w``: fp8 W with f32 per-channel scales (a8w8_ptpc) instead of fd2.
+    ``route_out``: pOutTable holds the ranks' route rows [Tcap * topk, H] (module
+    docstring)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
     token_shift = shape["token_shift"]
     BM = BLOCK_M
@@ -166,6 +172,7 @@ def tasks(
             wide=wide,
             after_k=after_k,
             per_row=a1_token,
+            fp8w=fp8w,
         )
         return fx.Int32(taken.load()[0])
 
@@ -187,6 +194,8 @@ def tasks(
 
         def weights(R, data, mi):
             """the route weights of this lane's rows (L//16)*4 + v of block mi."""
+            if const_expr(route_out):
+                return [fx.Float32(1.0)] * 4
             row = bx_m + fx.Int32(mi * 16) + th[3] * 4
             rsrc = _rsrc_of(t.a["pRecvW"], rows_cap * 4)
             w = Vec(raw_load(T.vec(4, T.f32), rsrc, row * 4))
@@ -204,9 +213,12 @@ def tasks(
                 sid = fx.Int32(rid[bx_m + fx.min(rib, fx.Int32(R - 1))])
                 ok = (rib < R) & (rib < n_valid) & (sid >= 0)
                 rank = ok.select((sid >> token_shift) & (npes - 1), fx.Int32(0))
+                out_row = sid & TOKEN_MASK
+                if const_expr(route_out):
+                    out_row = out_row * topk + ((sid >> 24) & 255)
                 row_addr = (
                     fx.Int64(tab[rank])
-                    + fx.Int64(sid & TOKEN_MASK) * (H * 2)
+                    + fx.Int64(out_row) * (H * 2)
                     + fx.Int64((nb * NO + cs) * 2)
                 )
                 rows.append((rib, row_addr, ok))
@@ -220,18 +232,33 @@ def tasks(
                             fx.BFloat16,
                             align=4,
                         )
-                        # Agent scope though out may be another rank's: out is in the
-                        # MORI heap, mapped uncached, so the add runs at the owning
-                        # GPU's memory whatever the scope, and finish's flags (after
-                        # this kernel completes) order it before out is read. At
-                        # system scope LLVM expands this packed BF16 add into a
-                        # compare-and-swap loop (gfx942, FlyDSL 0.5.5: 96 atomics ->
-                        # 116 cmpswap with waits, +8% instructions).
-                        fx.atomic_add(
-                            get_element_ptr(_global_base_ptr1(row_addr), s * 128),
-                            pk,
-                            syncscope="agent",
-                        )
+                        if const_expr(route_out):
+                            # a plain store (one writer per route row and column),
+                            # system scope: the route rows may be another rank's
+                            address = row_addr + fx.Int64(s * 128)
+                            llvm.inline_asm(
+                                None,
+                                [
+                                    address.ir_value(),
+                                    pk.bitcast(fx.Int32)[0].ir_value(),
+                                ],
+                                "global_store_dword $0, $1, off sc0 sc1",
+                                "v,v",
+                                has_side_effects=True,
+                            )
+                        else:
+                            # Agent scope though out may be another rank's: out is in
+                            # the MORI heap, mapped uncached, so the add runs at the
+                            # owning GPU's memory whatever the scope, and finish's flags
+                            # (after this kernel completes) order it before out is
+                            # read. At system scope LLVM expands this packed BF16 add
+                            # into a compare-and-swap loop (gfx942, FlyDSL 0.5.5: 96
+                            # atomics -> 116 cmpswap with waits, +8% instructions).
+                            fx.atomic_add(
+                                get_element_ptr(_global_base_ptr1(row_addr), s * 128),
+                                pk,
+                                syncscope="agent",
+                            )
 
         taken, after_k = next_ticket(t)
         gemm2_task(
@@ -256,12 +283,14 @@ def tasks(
             scatter=scatter,
             raw_scales=True,
             after_k=after_k,
+            fp8w=fp8w,
         )
         return fx.Int32(taken.load()[0])
 
+    quant = "a8w8c" if fp8w else "a8w4"
     return SimpleNamespace(
         name=(
-            f"a8w4_megamoe_ep_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
+            f"{quant}_megamoe_ep_h{H}_i{I}_k{topk}_e{e_local}_t{token_shift}"
             f"_p{shape['producers']}_l{shape['lag']}_r{'x'.join(map(str, ROWV))}"
             f"_ni{NI}_no{NO}_pf{PF}"
             + ("" if (bcm1, bcm2) == (2, 2) else f"_bcm{bcm1}{bcm2}")
@@ -269,6 +298,7 @@ def tasks(
             + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
             + ("_a1t" if a1_token else "")
+            + ("_ro" if route_out else "")
         ),
         shared=Shared,
         setup=setup,
@@ -280,7 +310,16 @@ def tasks(
 
 
 def build_kernel(
-    *, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, a1_token=False, **shape
+    *,
+    I,
+    swiglu_limit=0.0,
+    wide=False,
+    bcm1=2,
+    bcm2=2,
+    a1_token=False,
+    fp8w=False,
+    route_out=False,
+    **shape,
 ):
     """The main path's mega kernel launcher (``tasks``' arguments)."""
     # split ratio loads: DeepSeek-V4.1-Flash, uniform routing, 256 to 1024 rows per
@@ -294,6 +333,8 @@ def build_kernel(
         bcm2=bcm2,
         split=True,
         a1_token=a1_token,
+        fp8w=fp8w,
+        route_out=route_out,
         **shape,
     )
     return mega_kernel(
