@@ -2158,9 +2158,7 @@ def _causal_kv_tile(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
         )
     if _is_gfx1201(q):
-        # The BF16 kernel validates its split count separately from manifest rows.
-        if head_dim != MHA_V4_HD256:
-            raise NotImplementedError("gfx1201 causal BF16 BSHD requires D=256")
+        # The gfx1201 launcher validates splits without a manifest row.
         return None
     kv_tile = _mha_v4_dense_kv_tile(
         mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack),
@@ -2429,6 +2427,8 @@ def mha_v4_packed(
     sol_tilt_scaled_params' three-element tensor: the same value shift and score multiplier, plus
     the row's second plane stride.
 
+    On gfx1201, dense BSHD calls support causal masks at head dimensions 128 and 256.
+    They can split keys with or without a mask. On other architectures,
     causal masks a dense launch as mha_v4 describes, in blocks of causal_block tokens, on the
     operands' causal row. kv_splits then cuts every work-group's key walk into that many slices
     inside the one launch, merged by their LSE; "auto", or 0 across a launch op, is
@@ -3830,6 +3830,8 @@ def mha_v4(
     A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
     MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8
     at head dimension 128, on gfx950, without ``block_mask``.
+    On gfx1201, all dense BSHD formats at head dimension 128 and BF16 at 256 support
+    this mask. Causal calls always use online softmax, including GQA.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
     of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.

@@ -215,6 +215,8 @@ def _validate_bshd_hd128(input: Tensor, operation: str) -> tuple[int, int, int, 
 
 # vec_size(16) * warp(64) / dim(128); must track the hd128 rotate kernel's m_block.
 MHA_V4_ROTATE_ROWS_PER_BLOCK = 8
+# Bound the size of the single-program reduction for rotated gfx1201 inputs.
+_GFX1201_MAX_ROTATE_PARTIALS = 32768
 
 
 def _quantize_per_tensor(
@@ -250,15 +252,18 @@ def _quantize_per_tensor(
             num_warps=8,
         )
     elif input.is_cuda and arch_info.get_arch() == "gfx1201":
-        # Match quantize_fp8 exactly. Eager FP32 division by 448 can differ
-        # by one ULP from the Triton scale kernel on RDNA.
+        # Reduce the rotation maxima in the scale kernel when they fit.
+        # Keep the final division in Triton to match quantize_fp8 exactly.
+        if partial.numel() > _GFX1201_MAX_ROTATE_PARTIALS:
+            partial = partial.amax()
+        count = partial.numel()
         mha_v4_per_tensor_scale_kernel[(1,)](
-            partial.amax(),
+            partial,
             scale,
-            1,
+            count,
             dtype_max=dtype_max / clip,
-            BLOCK_SIZE=1,
-            num_warps=1,
+            BLOCK_SIZE=triton.next_power_of_2(count),
+            num_warps=1 if count == 1 else 8,
         )
     else:
         # The rotate kernel emits one partial per 8-row block, far more than the per-tensor amax

@@ -127,9 +127,9 @@ def _launch_mha_v4_bf16(
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
     thd = cu_seqlens is not None
-    if causal_block < 0 or (causal_block and d != 256) or (thd and causal_block > 1):
+    if causal_block < 0 or (thd and causal_block > 1):
         raise ValueError(
-            "gfx1201 causal MHA v4 requires D=256 and per-token masking for THD"
+            "Invalid causal block size. THD accepts only a per-token mask."
         )
     causal_block = min(causal_block, n)
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
@@ -202,7 +202,6 @@ def _launch_mha_v4_bf16(
     )
     fused_softmax = (
         fp8_v
-        and hq == hk
         and lut is None
         and kv_splits == 1
         and seqlens_k is None
