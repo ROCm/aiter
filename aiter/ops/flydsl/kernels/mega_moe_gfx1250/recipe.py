@@ -312,9 +312,18 @@ def _stage_registry() -> tuple:
 
     Imported when asked for: the stages import this module.
     """
-    from .stages import _COMBINE_STAGES, _DISPATCH_STAGES
+    from .stages.combine_fused import _FusedScatterCombine
+    from .stages.combine_mori import _MoriCombine
+    from .stages.dispatch_compact import _CompactDispatch
+    from .stages.dispatch_mori import _MoriDispatch
 
-    return _DISPATCH_STAGES, _COMBINE_STAGES
+    return {
+        DispatchKind.MORI: _MoriDispatch,
+        DispatchKind.COMPACT: _CompactDispatch,
+    }, {
+        CombineKind.MORI: _MoriCombine,
+        CombineKind.FUSED_SCATTER: _FusedScatterCombine,
+    }
 
 
 def _stage_classes(recipe: MegaMoERecipe) -> tuple:
