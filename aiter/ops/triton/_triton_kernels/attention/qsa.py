@@ -58,6 +58,8 @@ _qsa_sparse_paged_gqa_repr = make_kernel_repr(
         "BLOCK_D",
         "KV_SPLITS",
         "KV_FP8",
+        "PREFETCH_INDICES",
+        "PRELOAD_WIDTH",
     ],
 )
 
@@ -726,6 +728,8 @@ def _qsa_sparse_paged_gqa_kernel(
     KV_SPLITS: tl.constexpr = 1,
     SUB_GROUP: tl.constexpr = 0,
     KV_FP8: tl.constexpr = False,
+    PREFETCH_INDICES: tl.constexpr = False,
+    PRELOAD_WIDTH: tl.constexpr = 0,
 ) -> None:
     """Apply GQA over arbitrary logical tokens in separate paged K/V, unquantized
     or FP8.
@@ -772,34 +776,64 @@ def _qsa_sparse_paged_gqa_kernel(
     partition_size = tl.cdiv(TOPK, KV_SPLITS * BLOCK_N) * BLOCK_N
     if part * partition_size >= TOPK:
         return
+    if PREFETCH_INDICES:
+        # Resolve dependent address loads once for this split.
+        preload_offsets = tl.arange(0, PRELOAD_WIDTH)
+        preload_columns = part * partition_size + preload_offsets
+        logical = tl.load(
+            logical_indices_ptr
+            + token * stride_indices_token
+            + preload_columns * stride_indices_column,
+            mask=(preload_offsets < partition_size) & (preload_columns < TOPK),
+            other=-1,
+        )
+        preload_pages = tl.maximum(logical, 0) // PAGE_SIZE
+        valid_slot = request_valid & (logical >= 0) & (preload_pages < PAGE_TABLE_WIDTH)
+        physical = tl.load(
+            block_table_ptr
+            + safe_request * stride_table_request
+            + tl.minimum(preload_pages, PAGE_TABLE_WIDTH - 1) * stride_table_page,
+            mask=valid_slot,
+            other=-1,
+        )
+        valid_slot &= (physical >= 0) & (physical < num_cache_pages)
+        mapped_pages = tl.where(valid_slot, physical, -1)
+        mapped_offsets = tl.maximum(logical, 0) % PAGE_SIZE
+
     for start in tl.range(
         part * partition_size, tl.minimum((part + 1) * partition_size, TOPK), BLOCK_N
     ):
         columns = start + column_offsets
-        logical_token = tl.load(
-            logical_indices_ptr
-            + token * stride_indices_token
-            + columns * stride_indices_column,
-            mask=columns < TOPK,
-            other=-1,
-        )
-        safe_logical_token = tl.maximum(logical_token, 0)
-        logical_page = safe_logical_token // PAGE_SIZE
-        page_offset = safe_logical_token % PAGE_SIZE
-        valid = (
-            (token < num_tokens)
-            & request_valid
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_request
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1) * stride_table_page,
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_pages)
+        if PREFETCH_INDICES:
+            offsets = start - part * partition_size + column_offsets
+            physical_page = tl.gather(mapped_pages, offsets, 0)
+            page_offset = tl.gather(mapped_offsets, offsets, 0)
+            valid = physical_page >= 0
+        else:
+            logical_token = tl.load(
+                logical_indices_ptr
+                + token * stride_indices_token
+                + columns * stride_indices_column,
+                mask=columns < TOPK,
+                other=-1,
+            )
+            safe_logical_token = tl.maximum(logical_token, 0)
+            logical_page = safe_logical_token // PAGE_SIZE
+            page_offset = safe_logical_token % PAGE_SIZE
+            valid = (
+                (token < num_tokens)
+                & request_valid
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_request
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1) * stride_table_page,
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_pages)
         safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
 
         keys = tl.load(
@@ -810,18 +844,19 @@ def _qsa_sparse_paged_gqa_kernel(
             + dim_offsets[:, None] * stride_k_dim,
             mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
             other=0.0,
-            cache_modifier=".cg",
+            cache_modifier=".ca" if PREFETCH_INDICES else ".cg",
         )
-        values = tl.load(
-            v_cache_ptr
-            + safe_physical_page[:, None] * stride_v_page
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :] * stride_v_dim,
-            mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
-            other=0.0,
-            cache_modifier=".cg",
-        )
+        if not PREFETCH_INDICES:
+            values = tl.load(
+                v_cache_ptr
+                + safe_physical_page[:, None] * stride_v_page
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :] * stride_v_dim,
+                mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
+                other=0.0,
+                cache_modifier=".cg",
+            )
 
         qk = tl.dot(query, keys.to(query.dtype))
         if KV_FP8:
@@ -841,6 +876,18 @@ def _qsa_sparse_paged_gqa_kernel(
             0.0,
         )
         weights = probabilities * value_scale[None, :] if KV_FP8 else probabilities
+        if PREFETCH_INDICES:
+            # Keep V out of the live set during QK and softmax.
+            values = tl.load(
+                v_cache_ptr
+                + safe_physical_page[:, None] * stride_v_page
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :] * stride_v_dim,
+                mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
+                other=0.0,
+                cache_modifier=".ca",
+            )
         accumulator = tl.dot(
             weights.to(query.dtype),
             values.to(query.dtype),
