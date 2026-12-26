@@ -154,10 +154,11 @@ def bound_class(spec, shape, arch):
     """'memory' below the ridge point, 'near compute' up to RIDGE_MARGIN x the ridge, 'compute'
     above that, None without a peak or bytes.
 
-    Intensity = GEMM FLOPs / HBM bytes of A, B and C. The peak is the one of the wider operand.
+    Intensity = GEMM FLOPs / HBM bytes of A, B and C. The peak is the one of the wider operand of
+    the dot, which can be narrower than in LDS or HBM (spec.dot_bits).
     """
     peaks = PEAKS.get(arch.removesuffix("-strict"))  # gfx1250-strict is the same chip
-    width = max(spec.bits)
+    width = spec.dot_bits or max(spec.bits)
     if peaks is None or width not in peaks["tflops"]:
         return None
     a_bits, b_bits, c_bits = spec.hbm_bits or (*spec.bits, 16)

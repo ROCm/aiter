@@ -84,6 +84,8 @@ class KernelSpec:
     vector_tiles: bool = False
     # bits per element of A, B and C in HBM, for space.bound_class (None: bits and a 16-bit C)
     hbm_bits: tuple | None = None
+    # bits of the wider operand of the dot, for the peak in space.bound_class (None: max(bits))
+    dot_bits: int | None = None
     # (config, shape, backend) -> the K splits that do work in the wrapper, for space.num_tiles
     # (None: NUM_KSPLIT as given)
     split_count: Callable | None = None
@@ -573,6 +575,8 @@ def gemm_a16w16_atomic(shape, backend):
     return call, (x, w, y), None
 
 
+# No arch has a 48-bit peak, so the family keeps the full space: it also holds the fp32 FMA
+# kernel, which the rules for a dot do not fit (its tuned configs use 8 warps at a small M).
 @kernel(
     "GEMM-A16W32",
     bits=(16, 48),
@@ -693,7 +697,14 @@ def gemm_a16w8_blockscale_preshuffle(shape, backend):
     return call, (x, w, w_scale, y), should_skip
 
 
-@kernel("GEMM-A16WFP4", bits=(16, 4), backend_kwarg=False, split_count=fp4_split_count)
+# The kernel quantizes the bf16 A tile to fp4 before the dot.
+@kernel(
+    "GEMM-A16WFP4",
+    bits=(16, 4),
+    dot_bits=4,
+    backend_kwarg=False,
+    split_count=fp4_split_count,
+)
 def gemm_a16wfp4(shape, backend):
     import torch
 
@@ -1055,6 +1066,7 @@ def gemm_afp4wfp4(shape, backend):
     "GEMM-A16WFP4",
     bits=(16, 4),
     hbm_bits=(16, 4, 32),
+    dot_bits=4,
     backend_kwarg=False,
 )
 def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
