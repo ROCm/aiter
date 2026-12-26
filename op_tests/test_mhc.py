@@ -764,6 +764,19 @@ def test_mhc_post(m, hidden_size, hc_mult, dtype=dtypes.bf16, data_init="norm", 
             f"mhc_post m={m} hidden={hidden_size} {dtype}: rounding bias {bias:.2e} "
             "(outputs rounded toward zero?)"
         )
+    if m == 64 and hidden_size == 1024:
+        # Check bit-exact repeatability across repeated launches into a fresh
+        # buffer: hip_err <= 0.05 above hides sub-percent LDS-barrier races on
+        # 512-column single-stage shapes.
+        rep_out = torch.empty_like(residual)
+        for rep in range(20):
+            rep_out.fill_(float("nan"))
+            aiter.mhc_post(rep_out, x, residual, post_layer_mix, comb_res_mix)
+            diffs = int((rep_out.view(torch.int16) != out_hip.view(torch.int16)).sum())
+            assert diffs == 0, (
+                f"mhc_post repeatability m={m} hidden={hidden_size} {dtype}: "
+                f"run {rep + 1} differed in {diffs} elements from out_hip"
+            )
     ret = {}
     ret["hip_err"] = hip_err
     ret["flat_out_err"] = flat_out_err
