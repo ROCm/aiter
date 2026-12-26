@@ -94,7 +94,7 @@ __global__ __launch_bounds__(Waves * 64) void streaming_attention(Params p)
             for(int i = 0; i < (BlockK / 2) / Waves; ++i)
             {
                 const int chunk = wave + i * Waves, r = (chunk % (BlockK / 16)) * 16 + lane / 4;
-                const int c  = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ ((r & 3) * 16));
+                const int c  = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(r));
                 const int id = (Waves == 4 && BlockK == 128 && (i & 1)) ? id1 : id0;
                 if(id >= 0)
                     direct_load(kvs + chunk * KV_CHUNK_STRIDE, p.kv + int64_t(id) * 512 + c);

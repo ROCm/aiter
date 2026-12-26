@@ -240,7 +240,7 @@ __global__ __launch_bounds__(Waves * 64) void prefetch_attention(Params p)
         for(int chunk = wave; chunk < QChunks; chunk += Waves)
         {
             const int row = (chunk % (HeadRows / 16)) * 16 + lane / 4;
-            const int col = (chunk / (HeadRows / 16)) * 64 + ((lane % 4) * 16 ^ ((row & 3) * 16));
+            const int col = (chunk / (HeadRows / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(row));
             const int64_t off = int64_t(query) * p.q_stride_row +
                                 int64_t(work.head * HeadRows + row) * p.q_stride_head + col;
             const uint16_t* source = reinterpret_cast<const uint16_t*>(p.q) + off;
@@ -289,7 +289,7 @@ __global__ __launch_bounds__(Waves * 64) void prefetch_attention(Params p)
             for(int i = 0; i < (BlockK / 2) / Waves; ++i)
             {
                 const int chunk = wave + i * Waves, r = (chunk % (BlockK / 16)) * 16 + lane / 4;
-                const int col = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ ((r & 3) * 16));
+                const int col = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(r));
                 if(id >= 0)
                     direct_load(kv_storage[buffer] + chunk * KV_CHUNK_STRIDE,
                                 p.kv + int64_t(id) * 512 + col);
@@ -315,7 +315,7 @@ __global__ __launch_bounds__(Waves * 64) void prefetch_attention(Params p)
     for(int chunk = wave; chunk < QChunks; chunk += Waves)
     {
         const int row     = (chunk % (HeadRows / 16)) * 16 + lane / 4;
-        const int col     = (chunk / (HeadRows / 16)) * 64 + ((lane % 4) * 16 ^ ((row & 3) * 16));
+        const int col     = (chunk / (HeadRows / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(row));
         const int64_t off = int64_t(query) * p.q_stride_row +
                             int64_t(work.head * HeadRows + row) * p.q_stride_head + col;
         U4 value;
@@ -389,7 +389,7 @@ __global__ __launch_bounds__(Waves * 64) void prefetch_attention(Params p)
             for(int i = 0; i < (BlockK / 2) / Waves; ++i)
             {
                 const int chunk = wave + i * Waves, r = (chunk % (BlockK / 16)) * 16 + lane / 4;
-                const int c  = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ ((r & 3) * 16));
+                const int c  = (chunk / (BlockK / 16)) * 64 + ((lane % 4) * 16 ^ kv_swizzle_mask(r));
                 const int id = (Waves == 4 && BlockK == 128 && (i & 1)) ? id1 : id0;
                 if(id >= 0)
                     direct_load(kvs + chunk * KV_CHUNK_STRIDE, p.kv + int64_t(id) * 512 + c);
