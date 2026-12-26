@@ -367,7 +367,6 @@ def _fused_decode_sort_quant_fp8(
     expert_mask: torch.Tensor | None = None,
 ):
     """Standard sorted metadata plus the fp8 per-1x128 stage-1 input, in one launch.
-    With an `expert_mask` (gfx942 only) stage 2 always accumulates, as in `moe_sorting`.
 
     A caller `output` the kernel can zero (`_inplace_output_usable`) is the
     accumulating stage 2's `moe_buf`, so the result needs no copy into it."""
@@ -1443,8 +1442,7 @@ class SortQuantA1(Sort):
         )
         run.values["tokens"] = (a1, a1_scale)
 
-    # whether `run` takes the caller's output as its moe_buf, as legacy passes it, and
-    # the expert_mask
+    # whether `run` takes the caller's output as its moe_buf, as legacy passes it
     takes_output = False
 
 
