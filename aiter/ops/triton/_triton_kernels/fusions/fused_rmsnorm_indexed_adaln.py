@@ -12,7 +12,7 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _fused_rmsnorm_indexed_adaln_repr = make_kernel_repr(
     "_fused_rmsnorm_indexed_adaln_kernel",
-    ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE"],
+    ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE", "GATED_RESIDUAL"],
 )
 
 
@@ -23,6 +23,8 @@ def _fused_rmsnorm_indexed_adaln_kernel(
     w_ptr,
     shift_ptr,
     scale_ptr,
+    residual_ptr,
+    gate_ptr,
     idx_ptr,
     M,
     N,
@@ -30,12 +32,15 @@ def _fused_rmsnorm_indexed_adaln_kernel(
     stride_out_row,
     stride_shift_row,
     stride_scale_row,
+    stride_residual_row,
+    stride_gate_row,
     eps,
+    GATED_RESIDUAL: tl.constexpr,
     ROUND_INTERMEDIATE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """out[m] = rmsnorm(x[m]) * (1 + scale[idx[m]]) + shift[idx[m]]
+    """RMSNorm followed by an indexed AdaLN or gated-residual epilogue.
 
     One program owns BLOCK_M rows and walks the row in BLOCK_N column tiles:
     once to accumulate the sum of squares, once to normalise and modulate. The
@@ -46,6 +51,7 @@ def _fused_rmsnorm_indexed_adaln_kernel(
     row_block = tl.program_id(0)
     rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < M
+    rows64 = rows.to(tl.int64)
 
     idx, first, uniform = _load_block_indices(
         idx_ptr, row_block, rows, row_mask, BLOCK_M
@@ -56,7 +62,7 @@ def _fused_rmsnorm_indexed_adaln_kernel(
         cols = start + tl.arange(0, BLOCK_N)
         col_mask = cols < N
         x = tl.load(
-            x_ptr + rows[:, None] * stride_x_row + cols[None, :],
+            x_ptr + rows64[:, None] * stride_x_row + cols[None, :],
             mask=row_mask[:, None] & col_mask[None, :],
             other=0.0,
         ).to(tl.float32)
@@ -72,7 +78,7 @@ def _fused_rmsnorm_indexed_adaln_kernel(
         mask2d = row_mask[:, None] & col_mask[None, :]
 
         x = tl.load(
-            x_ptr + rows[:, None] * stride_x_row + cols[None, :],
+            x_ptr + rows64[:, None] * stride_x_row + cols[None, :],
             mask=mask2d,
             other=0.0,
         ).to(tl.float32)
@@ -84,38 +90,60 @@ def _fused_rmsnorm_indexed_adaln_kernel(
             # an unfused reference matters more than the extra precision.
             normed = normed.to(out_ptr.dtype.element_ty).to(tl.float32)
 
-        scale = _gather_indexed_rows(
-            scale_ptr,
-            stride_scale_row,
-            idx,
-            first,
-            uniform,
-            cols,
-            row_mask,
-            col_mask,
-            BLOCK_M,
-            BLOCK_N,
-        )
-        shift = _gather_indexed_rows(
-            shift_ptr,
-            stride_shift_row,
-            idx,
-            first,
-            uniform,
-            cols,
-            row_mask,
-            col_mask,
-            BLOCK_M,
-            BLOCK_N,
-        )
-
-        modulated = normed * (1.0 + scale)
-        if ROUND_INTERMEDIATE:
-            modulated = modulated.to(out_ptr.dtype.element_ty).to(tl.float32)
-        out = modulated + shift
+        if GATED_RESIDUAL:
+            gate = _gather_indexed_rows(
+                gate_ptr,
+                stride_gate_row,
+                idx,
+                first,
+                uniform,
+                cols,
+                row_mask,
+                col_mask,
+                BLOCK_M,
+                BLOCK_N,
+            )
+            gated = gate * normed
+            if ROUND_INTERMEDIATE:
+                gated = gated.to(out_ptr.dtype.element_ty).to(tl.float32)
+            residual = tl.load(
+                residual_ptr + rows64[:, None] * stride_residual_row + cols[None, :],
+                mask=mask2d,
+                other=0.0,
+            ).to(tl.float32)
+            out = residual + gated
+        else:
+            scale = _gather_indexed_rows(
+                scale_ptr,
+                stride_scale_row,
+                idx,
+                first,
+                uniform,
+                cols,
+                row_mask,
+                col_mask,
+                BLOCK_M,
+                BLOCK_N,
+            )
+            shift = _gather_indexed_rows(
+                shift_ptr,
+                stride_shift_row,
+                idx,
+                first,
+                uniform,
+                cols,
+                row_mask,
+                col_mask,
+                BLOCK_M,
+                BLOCK_N,
+            )
+            modulated = normed * (1.0 + scale)
+            if ROUND_INTERMEDIATE:
+                modulated = modulated.to(out_ptr.dtype.element_ty).to(tl.float32)
+            out = modulated + shift
 
         tl.store(
-            out_ptr + rows[:, None] * stride_out_row + cols[None, :],
+            out_ptr + rows64[:, None] * stride_out_row + cols[None, :],
             out.to(out_ptr.dtype.element_ty),
             mask=mask2d,
         )
