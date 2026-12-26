@@ -99,11 +99,6 @@ def matmul_launch_metadata(grid, kernel, args):
     return ret
 
 
-def _fp4_wmma_m():
-    # gfx1250-strict has no v_wmma_scale_f32_32x16x128_f4, so use v_wmma_scale_f32_16x16x128_f8f6f4.
-    return 16 if get_arch() == "gfx1250-strict" else 32
-
-
 @functools.lru_cache(maxsize=None)  # noqa: UP033
 def get_moe_a4w4_layouts_prefill(
     BLOCK_M,
@@ -169,12 +164,14 @@ def get_moe_a4w4_layouts_prefill(
             warp_bases = [[0, 1], [0, 2], [0, 4]]
         else:
             warp_bases = [[0, 1], [1, 0], [2, 0]]
+    # gfx1250-strict has no 32x16x128 FP4 WMMA, so it runs the 16x16x128 f8f6f4 one.
+    wmma_m = 16 if get_arch() == "gfx1250-strict" else 32
     WMMA_LAYOUT = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
         warp_bases=warp_bases,
         reg_bases=[],
-        instr_shape=[_fp4_wmma_m(), 16, 128],
+        instr_shape=[wmma_m, 16, 128],
         cga_layout=cga_layout_c,
     )
     WMMA_LAYOUT_PACKED = gl.amd.AMDWMMALayout(
@@ -182,7 +179,7 @@ def get_moe_a4w4_layouts_prefill(
         transposed=True,
         warp_bases=warp_bases,
         reg_bases=[],
-        instr_shape=[_fp4_wmma_m(), 16, 64],
+        instr_shape=[wmma_m, 16, 64],
         cga_layout=cga_layout_c,
     )
     DOT_LAYOUT_X = gl.DotOperandLayout(
@@ -392,19 +389,21 @@ def get_moe_a4w4_layouts_decode(
         warp_bases = [[0, 1], [0, 2]]
     else:
         warp_bases = [[0, 1], [0, 2], [0, 4]]
+    # gfx1250-strict has no 32x16x128 FP4 WMMA, so it runs the 16x16x128 f8f6f4 one.
+    wmma_m = 16 if get_arch() == "gfx1250-strict" else 32
     WMMA_LAYOUT = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
         warp_bases=warp_bases,
         reg_bases=[],
-        instr_shape=[_fp4_wmma_m(), 16, 128],
+        instr_shape=[wmma_m, 16, 128],
     )
     WMMA_LAYOUT_PACKED = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
         warp_bases=warp_bases,
         reg_bases=[],
-        instr_shape=[_fp4_wmma_m(), 16, 64],
+        instr_shape=[wmma_m, 16, 64],
     )
     DOT_LAYOUT_X = gl.DotOperandLayout(
         operand_index=0,
