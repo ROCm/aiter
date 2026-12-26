@@ -1120,8 +1120,10 @@ def gemm_queue(kc, n_mt):
     # ================== 3./4. GEMM1 then GEMM2 items ==================
     # One queue: every GEMM1 item (m-major), then every GEMM2 item. A
     # CTA's first item is static (its block id); each later one comes
-    # from one agent claim, issued before the current item's body and
-    # resolved after it. All GEMM1 items are claimed before any GEMM2
+    # from one agent claim. Normally the claim overlaps the item's body.
+    # POST_G2 keeps a CTA waiting for G1_READY from holding a second
+    # GEMM2 item. It claims after the body, leaving any deferred scatter
+    # wait in place. All GEMM1 items are claimed before any GEMM2
     # (g2_early relaxes this for its early CTAs only; progress then rests on
     # the other CTAs of each XCC group, see G2E below)
     # item, so a GEMM2 item waits only on GEMM1 items already running.
@@ -1352,6 +1354,7 @@ def gemm_queue(kc, n_mt):
     # CTA 0 or a producer; those claim their first.
     SLOC = bool(kc.SLOC) and not STREAM and not XQ
     DQ = SLOC or CLOC
+    POST_G2 = bool(kc.POST_G2) and not (XQ or DQ or SPLIT)
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
     if const_expr(DQ):
         R1S, R2S = kc.R1S, kc.R2S
@@ -1583,10 +1586,15 @@ def gemm_queue(kc, n_mt):
                 ).select(fx.Int32(1), fx.Int32(0))
             )
         g1_next = (u < U1) & (go2 == fx.Int32(0))
+        # Preserve the G1 prefetch. G2 masks the early atomic through
+        # the same out-of-bounds address as the existing non-leader lanes.
+        claim_who = is_t0
+        if const_expr(POST_G2):
+            claim_who = is_t0 & (ue < U1)
         claim = _buffer_atomic_add_ret(
             rsrc_ctl,
             fx.Int32(
-                is_t0.select(
+                claim_who.select(
                     (
                         fx.Int32(g1_next.select(x_head, q_head))
                         if XQ
@@ -1789,7 +1797,13 @@ def gemm_queue(kc, n_mt):
                     bc_next, fx.Int32(SQ) + claim * fx.Int32(8) + band_x
                 )
             else:
-                comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
+                next_claim = claim
+                if const_expr(POST_G2):  # noqa: SIM102 - preserve DSL staging
+                    if ue >= U1:
+                        next_claim = _buffer_atomic_add_ret(
+                            rsrc_ctl, q_head, 1, SCOPE_DEV
+                        )
+                comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + next_claim)
         rocdl.s_wait_dscnt(0)
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)

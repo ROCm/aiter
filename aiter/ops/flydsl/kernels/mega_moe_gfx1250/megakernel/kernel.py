@@ -590,6 +590,16 @@ def make_megakernel(
     # region fits them, else through a 64-bit base per token.
     RED_B64 = int(int(max_tok_per_rank) * K * int(comb_slot_stride) >= 1 << 31)
     RED_SCALE = float(routed_scale)
+    # Flash EP16 with 16 redundant experts and one local FP8 shared FFN.
+    # Limit the policy to the unplaced decode tiles with a single queue.
+    POST_G2 = int(
+        (H, I, E, K, npes) == (5120, 2304, 400, 6, 16)
+        and SE == 1
+        and SI == I
+        and not SH_W1X32
+        and not (b_placed1 or b_placed2 or STREAM)
+        and (COMPACT, TM, G) in ((False, 32, 512), (True, 64, 1024))
+    )
     knob_sfx = f"_wpe{WPE}" + "".join(
         f"_{name}{val}"
         for name, val, default in (
@@ -609,6 +619,7 @@ def make_megakernel(
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
             ("ep", EARLY, 1),
+            ("postg2", POST_G2, 0),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
             ("li", int(lds_interleave2), 0),
@@ -622,6 +633,7 @@ def make_megakernel(
 
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
+        POST_G2=POST_G2,
         GROUP_RESERVE=GROUP_RESERVE,
         PHASE=PHASE,
         HALF=HALF,
