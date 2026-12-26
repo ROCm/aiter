@@ -112,18 +112,28 @@ def _evict_weight(key, _ref):
         del _WEIGHT_CACHE[key]
 
 
+def _pack_weight(w, k, kt, kh, kw, wc, cgp):
+    wsrc = (
+        torch.nn.functional.pad(w, (0, 0, 0, 0, 0, 0, 0, cgp - wc)) if cgp != wc else w
+    )
+    return wsrc.permute(0, 2, 3, 4, 1).contiguous().reshape(k, kt * kh * kw * cgp)
+
+
 def _prep_weight(w, k, kt, kh, kw, wc, cgp):
-    """Pack (K, C, T, R, S) → (K, T*R*S*cgp), memoized."""
+    """Pack (K, C, T, R, S) → (K, T*R*S*cgp), memoized.
+
+    Inference tensors have no version counter to detect an in-place update, so
+    they are repacked on every call instead.
+    """
+    if w.is_inference():
+        return _pack_weight(w, k, kt, kh, kw, wc, cgp)
     anchor = w._base if w._base is not None else w
     key = (w.data_ptr(), cgp)
     stamp = (w._version, tuple(w.shape), w.stride(), w.dtype, cgp)
     ent = _WEIGHT_CACHE.get(key)
     if ent is not None and ent[0]() is anchor and ent[2] == stamp:
         return ent[1]
-    wsrc = (
-        torch.nn.functional.pad(w, (0, 0, 0, 0, 0, 0, 0, cgp - wc)) if cgp != wc else w
-    )
-    wk = wsrc.permute(0, 2, 3, 4, 1).contiguous().reshape(k, kt * kh * kw * cgp)
+    wk = _pack_weight(w, k, kt, kh, kw, wc, cgp)
     _WEIGHT_CACHE[key] = (
         weakref.ref(anchor, functools.partial(_evict_weight, key)),
         wk,
