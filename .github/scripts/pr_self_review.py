@@ -23,6 +23,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+import aiter_heavy_ci_status as heavy_ci
+
 MARKER = "<!-- aiter-pr-self-review -->"
 STATUS_CONTEXT = "PR Self-Review"
 WAITING_ON_AUTHOR = "# WAITING ON AUTHOR"
@@ -59,30 +61,16 @@ REQUIRED_CHECKS = {
     "Black": {"Black", "Check Code Style with Black"},
     "Ruff": {"Ruff", "Check Code Style with Ruff"},
     "Repository dependency": {"Repository dependency", "Check Repository Dependency"},
-    "Aiter Test Gate": {"Aiter Test Gate"},
 }
 PASS_CONCLUSIONS = {"success"}
 
-# Pure CI or documentation changes never trigger the Aiter Test workflow, so its gate
-# check-run structurally cannot exist on such PRs. Keeping it required there makes those
-# PRs permanently "not ready" -- a false positive with no CI signal to wait for.
-CI_ONLY_PREFIXES = (".github/", "docs/")
-CI_ONLY_SUFFIXES = (".md", ".rst")
-
-
-def required_checks(paths: list[str]) -> dict[str, set[str]]:
-    """Drop the Aiter Test Gate requirement when all changed paths are CI-only or
-    documentation; everything else keeps the full four-check requirement."""
-    if paths and all(
-        path.startswith(CI_ONLY_PREFIXES) or path.endswith(CI_ONLY_SUFFIXES)
-        for path in paths
-    ):
-        return {
-            label: aliases
-            for label, aliases in REQUIRED_CHECKS.items()
-            if label != "Aiter Test Gate"
-        }
-    return REQUIRED_CHECKS
+# Heavy CI is read from the evaluator behind the required ``Aiter Heavy CI Status``
+# context, not from the Aiter Test Gate job: that job is skipped before run-ci, on
+# paths that need no heavy CI, and in a repeat run after heavy CI passed.
+HEAVY_CI = heavy_ci.CONTEXT
+# Only a maintainer can start heavy CI, by applying run-ci during human review, so
+# this wait holds neither the readiness verdict nor the enforce-mode status.
+AWAITING_RUN_CI = "awaiting run-ci"
 
 
 class APIError(RuntimeError):
@@ -178,6 +166,10 @@ class Result:
     @property
     def ci_failed(self) -> bool:
         return any(value == "failed" for value in self.ci.values())
+
+    @property
+    def awaiting_run_ci(self) -> bool:
+        return AWAITING_RUN_CI in self.ci.values()
 
     @property
     def blocking(self) -> list[str]:
@@ -455,17 +447,13 @@ def inspect_copilot(
     return issues[:20], advisories[:20]
 
 
-def inspect_ci(
-    api: GitHub, head_sha: str, required: dict[str, set[str]] | None = None
-) -> dict[str, str]:
-    if required is None:
-        required = REQUIRED_CHECKS
+def inspect_ci(api: GitHub, head_sha: str) -> dict[str, str]:
     if not head_sha:
-        return {name: "missing" for name in required}
+        return {name: "missing" for name in REQUIRED_CHECKS}
     result = api.request(f"commits/{head_sha}/check-runs?filter=latest&per_page=100")
     runs = result.get("check_runs") if isinstance(result, dict) else []
     states: dict[str, str] = {}
-    for label, aliases in required.items():
+    for label, aliases in REQUIRED_CHECKS.items():
         matches = [run for run in runs or [] if run.get("name") in aliases]
         if not matches:
             states[label] = "missing"
@@ -481,6 +469,21 @@ def inspect_ci(
         else:
             states[label] = "failed"
     return states
+
+
+def inspect_heavy_ci(api: GitHub, number: int, head_sha: str) -> str:
+    state, description, _, evaluated_sha = heavy_ci.evaluate_status(api, number)
+    # The evaluator reads the pull request again; a push in between is a new head
+    # with its own review run, so nothing is concluded for this one.
+    if evaluated_sha != head_sha:
+        return "pending"
+    if state == "success":
+        return "passed"
+    if state == "failure":
+        return "failed"
+    if description.startswith(heavy_ci.RUN_CI_WAIT):
+        return AWAITING_RUN_CI
+    return "pending"
 
 
 def find_workflow_pr(
@@ -507,7 +510,9 @@ def find_workflow_pr(
     return int(matches[0]["number"])
 
 
-def evaluate(api: GitHub, number: int, mode: str) -> Result:
+def evaluate(
+    api: GitHub, number: int, mode: str, heavy_ci_api: GitHub | None = None
+) -> Result:
     pr = api.request(f"pulls/{number}")
     files = api.pages(f"pulls/{number}/files")
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
@@ -519,11 +524,15 @@ def evaluate(api: GitHub, number: int, mode: str) -> Result:
     )
     copilot_issues, copilot_advisories = inspect_copilot(api, number, author)
     ci_unavailable = False
-    required = required_checks(paths)
     try:
-        ci = inspect_ci(api, head_sha, required)
+        ci = inspect_ci(api, head_sha)
     except APIError:
-        ci = {name: "unavailable" for name in required}
+        ci = {name: "unavailable" for name in REQUIRED_CHECKS}
+        ci_unavailable = True
+    try:
+        ci[HEAVY_CI] = inspect_heavy_ci(heavy_ci_api or api, number, head_sha)
+    except APIError:
+        ci[HEAVY_CI] = "unavailable"
         ci_unavailable = True
     result = Result(
         head_sha=head_sha,
@@ -549,6 +558,7 @@ def icon(state: str) -> str:
         "pending": "WAIT",
         "missing": "WAIT",
         "unavailable": "WAIT",
+        AWAITING_RUN_CI: "WAIT",
         "failed": "FAIL",
     }.get(state, state.upper())
 
@@ -577,7 +587,8 @@ def render(result: Result) -> str:
     # missing author input, evidence that is not complete yet, and a verdict. A
     # verdict can only appear once every required check has a concluded state, so
     # a pull-request event that races ahead of its own CI renders neutral titles
-    # instead of a premature NOT READY.
+    # instead of a premature NOT READY. Heavy CI awaiting run-ci counts as
+    # concluded here: only the human review this verdict invites can start it.
     if result.author_issues:
         heading = WAITING_ON_AUTHOR
     elif result.ci_pending and not result.hygiene_issues:
@@ -670,7 +681,7 @@ def render(result: Result) -> str:
             lines.append(f"- {icon(state)} — {name}: `{state}`")
         if result.ci_unavailable:
             lines.append(
-                "- ADVISORY — GitHub check runs could not be read; this PR remains not ready."
+                "- ADVISORY — required CI could not be read; this PR remains not ready."
             )
         if result.ci_pending:
             lines.append(
@@ -678,6 +689,11 @@ def render(result: Result) -> str:
             )
         if result.ci_failed:
             lines.append("- Required CI failed; fix it before requesting human review.")
+        if result.awaiting_run_ci:
+            lines.append(
+                "- Heavy CI starts when a maintainer with write access, other than the"
+                " PR author, adds the `run-ci` label; that wait does not hold this verdict."
+            )
 
     lines.extend(
         [
@@ -723,8 +739,9 @@ def should_write(event_name: str, result: Result) -> bool:
     verdict on top of it. Author-facing findings -- missing self-review answers
     and hygiene problems in the diff -- rest on evidence that exists the moment
     the pull request changes, so any event may report them. A readiness verdict
-    additionally needs every required check in a concluded state, so it first
-    becomes writable when the final required workflow completes; a manual
+    additionally needs every required check in a concluded state (heavy CI
+    awaiting run-ci counts; see ``render``), so it first becomes writable when
+    the final required workflow completes; a manual
     workflow_dispatch refresh always writes what is currently known. An
     existing author warning can be cleared while CI evidence is incomplete.
     """
@@ -802,8 +819,16 @@ def post_status(
     api: GitHub, sha: str, result: Result, url: str, own_login: str
 ) -> None:
     state = result.state()
+    if result.ci_pending:
+        ci = "pending"
+    elif result.awaiting_run_ci:
+        ci = "awaiting a maintainer's run-ci"
+    else:
+        ci = "complete"
     if result.mode == "shadow":
-        description = f"shadow: {len(result.blocking)} blocker(s), CI {'pending' if result.ci_pending else 'complete'}"
+        description = f"shadow: {len(result.blocking)} blocker(s), CI {ci}"
+    elif state == "success" and result.awaiting_run_ci:
+        description = "ready for human review; heavy CI awaits a maintainer's run-ci"
     elif state == "success":
         description = "author answers, Copilot findings and required CI are ready"
     elif state == "pending":
@@ -904,7 +929,10 @@ def main(argv: list[str]) -> int:
             return 0
         # Marked ready again before this run started; fall through to evaluation.
 
-    result = evaluate(api, number, mode)
+    # Heavy CI is read with the workflow token, as the Aiter Heavy CI Status
+    # workflow reads it, so both see the same runs.
+    heavy_ci_api = GitHub(repo, os.environ.get("GH_TOKEN", ""))
+    result = evaluate(api, number, mode, heavy_ci_api)
     publish = should_write(event_name, result)
     if result.draft or (not publish and not args.apply):
         print(
