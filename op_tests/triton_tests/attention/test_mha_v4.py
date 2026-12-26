@@ -27,6 +27,54 @@ def make_inputs(batch, m, n, heads, kv_heads, head_dim=128):
     return rand(m, heads), rand(n, kv_heads), rand(n, kv_heads)
 
 
+@pytest.mark.parametrize("qk_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
+def test_mha_v4_gfx1201_fused_rollback(qk_dtype):
+    from unittest.mock import patch
+
+    # With scale 1/D the first query sees logits 0, 20, 24, 44, 48.
+    # The peaks at 24 and 48 each cross the 32-bit log2 gate. The last
+    # key competes with 64 keys from the preceding tile, so stale sums
+    # or unmasked padding have a visible effect on the answer.
+    q = torch.ones((1, 3, 1, 128), device="cuda")
+    q[:, 1].zero_()
+    q[:, 2].neg_()
+    k = torch.zeros((1, 257, 1, 128), device="cuda")
+    for i, level in enumerate((0, 20, 24, 44, 48)):
+        k[:, 64 * i : 64 * (i + 1)].fill_(level)
+    v = torch.ones_like(k)
+    v[:, -1].neg_()
+    score = (q.transpose(1, 2) @ k.transpose(1, 2).transpose(-2, -1)) / 128
+    ref = (score.softmax(-1) @ v.transpose(1, 2)).transpose(1, 2)
+    unit = torch.ones(1, device="cuda")
+    fp8 = AttentionFormat.FP8_E4M3
+    fmt = {
+        torch.bfloat16: AttentionFormat.BF16,
+        torch.float8_e4m3fn: fp8,
+        torch.int8: AttentionFormat.INT8,
+    }[qk_dtype]
+    per_tensor = AttentionScaleMode.F32_PER_TENSOR
+    mode = AttentionScaleMode.NONE if qk_dtype == torch.bfloat16 else per_tensor
+    with patch.dict("os.environ", AITER_MHA_V4_FUSED_SOFTMAX="1"):
+        out, lse = mha_v4_packed(
+            q.to(qk_dtype),
+            k.to(qk_dtype),
+            v.to(torch.float8_e4m3fn),
+            unit,
+            unit,
+            unit,
+            fmt,
+            fmt,
+            fp8,
+            mode,
+            mode,
+            per_tensor,
+            softmax_scale=1 / 128,
+            return_lse=True,
+        )
+    torch.testing.assert_close(out.float(), ref, atol=0.04, rtol=0)
+    torch.testing.assert_close(lse, score.logsumexp(-1), atol=0.06, rtol=0)
+
+
 @pytest.mark.parametrize(
     "batch,m,n,hq,hk,head_dim",
     [

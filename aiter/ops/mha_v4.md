@@ -3,10 +3,27 @@
 MHA v4 is the BF16-output attention path backed by explicit format, scale, packing, and sparse
 dispatch metadata. Unsupported recipes fail instead of falling back to another attention engine.
 
-The quantized kernels implement Fused-Softmax Attention
+The quantized MFMA kernels implement Fused-Softmax Attention
 ([arXiv 2611.09225](https://arxiv.org/abs/2611.09225)): a frozen row maximum with exact rollback,
 Schraudolph's exponential folded into the score MFMA, a two-stage conversion of P, and the row sum
 as an MFMA. Please cite the paper when building on these kernels or their softmax.
+
+### Experimental gfx1201 Fused-Softmax Attention
+
+On gfx1201 the default uses online softmax and BF16 probabilities. To experiment
+with the RDNA4 adaptation of Section 4, set `AITER_MHA_V4_FUSED_SOFTMAX=1` before
+the forward call or graph capture. This selects dense unmasked BSHD with D=128,
+equal head counts, one KV split, E4M3 V and BF16, E4M3 or INT8 Q/K. Other cases
+keep their existing kernels.
+
+The first tile seeds a frozen log2 reference. When a tile exceeds it by more
+than 32 bits, both running sums are rescaled by the same power of two.
+For floating-point Q/K, the WMMA accumulator carries the exponential bias and
+row offset. Unlike MX MFMA, ordinary WMMA still needs a separate scale. INT8
+applies both after the integer dot. A BF16 Schraudolph proxy is narrowed to
+E4M3 with a power-of-two scale per row per tile. WMMA consumes the rounded P
+for both PV and the row sum. Only the reference adjustment is exact. Both
+the output and the returned LSE can incur additional approximation error.
 
 ## Scope
 

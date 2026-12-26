@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+
 import torch
 import triton
 
@@ -86,6 +88,16 @@ def _launch_bf16(
         raise ValueError(
             "Expected contiguous FP32 LSE with shape [batch, heads, query]"
         )
+    fused_softmax = (
+        fp8_v
+        and hq == hk
+        and lut is None
+        and kv_splits == 1
+        and seqlens_k is None
+        and not causal_block
+        and not thd
+        and os.getenv("AITER_MHA_V4_FUSED_SOFTMAX") == "1"
+    )
     with torch.cuda.device(q.device):
         folder = resolve_config_dir("attention", "MHA_V4", arch="gfx1201")
         table = load_config_json(f"{folder}/DEFAULT.json")
@@ -97,7 +109,9 @@ def _launch_bf16(
             and table["narrow_min"] <= n <= table["narrow_max"]
         )
         # Keep the K/V tile small when the head width doubles.
-        if d == 256:
+        if fused_softmax:
+            config = table["fused_fp8"]
+        elif d == 256:
             config = table["short"]
             # Split small dense grids into more workgroups to fill the GPU.
             if (
@@ -190,6 +204,7 @@ def _launch_bf16(
             RANGE_COLS=range_cols,
             D=d,
             FP8_V=fp8_v,
+            FUSED_SOFTMAX=fused_softmax,
             SCALED_QK=scaled_qk,
             VAR_DIVISOR=(
                 SOL_ATTN_FP8_VAR_DIVISOR

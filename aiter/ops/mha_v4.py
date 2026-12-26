@@ -8,8 +8,8 @@ Format and scale-mode IDs are part of the launcher ABI. Optional block-sparse
 execution uses a boolean tile mask on the raw API and a ragged LUT triple on
 the packed API; the work table is built inside the sparse custom op.
 
-The quantized kernels implement Fused-Softmax Attention (arXiv 2611.09225,
-https://arxiv.org/abs/2611.09225); see ``mha_v4.md``.
+The quantized MFMA kernels implement Fused-Softmax Attention (arXiv 2611.09225,
+https://arxiv.org/abs/2611.09225); see ``mha_v4.md`` for the experimental gfx1201 variant.
 """
 
 import csv
