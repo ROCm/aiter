@@ -392,7 +392,8 @@ def flydsl_a16w4_gemm2(
     fused_shared_w2_scale=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
-    D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
+    D_INTER] intermediate; adds routing-weighted bf16 into ``flat_out`` with atomics
+    or, with the reduce epilogue, writes one row per route.
 
     Tile config: ``tile_m/n/k`` -> BM/TILE_N/TILE_K, ``waves_per_eu`` ->
     rocdl.waves_per_eu, ``b_nt`` -> W-load cache modifier, ``xcd_swizzle`` -> XCD/HBM

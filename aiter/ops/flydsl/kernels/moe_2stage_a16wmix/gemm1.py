@@ -28,6 +28,7 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    rows_in_tile,
     xcd_tile_map,
 )
 
@@ -106,7 +107,8 @@ def _gemm1_body_a16w4(
     a_load_threads = num_n_waves * 64
     k_blocks16 = KH_TILE_BYTES // 16
     # Software pipeline (aiter-aligned): A-LDS double-buffered (tile K+1 DMA -> pong while
-    # K reads ping); B + B-scale for K+1 issued before K's MFMA to stay in flight. A-DMA
+    # K reads ping); B + B-scale for K+1 issued before K's MFMA to stay in flight. gfx942
+    # loads A for K+1 into registers instead and writes it to pong after K's MFMAs. A-DMA
     # completes on lgkmcnt, so only rocdl.s_waitcnt(lgkmcnt=0) + one barrier gate the ds_read.
     _PIPE = K_TILES_TOTAL > 1
     A_LDS_STAGES = 2 if _PIPE else 1
@@ -146,23 +148,27 @@ def _gemm1_body_a16w4(
         b_cache_mod=b_cache_mod,
         rocm_arch=rocm_arch,
     )
-    # Intermediate [sorted_size, inter] bf16: num_records = cumsum0*inter*2, so masked
-    # (clamped) stores land OOB. KEPT RAW: the output resource + masked buffer_store need a
-    # dynamic (runtime cumsum0) num_records and per-store predication; the fx.copy layout
-    # API does not express the masked scalar scatter this epilogue relies on.
+    # Intermediate [sorted_size, inter] bf16. The resource starts at this m-block's first
+    # row (64-bit base) and covers its rows below cumsum0, so store offsets stay below
+    # BM*inter*2 bytes and masked stores (offset 0x7FFFFFFF) land OOB. A resource at the
+    # buffer start overflows the 32-bit offset and truncates num_records past 4 GiB.
+    # KEPT RAW: buffer_store predicates each scalar store with an out-of-range offset
+    # (mask=), without a branch. _reduce_bf16_epilog in gemm2 stores with fx.copy under a
+    # runtime ``if`` instead; the two forms have not been compared for this kernel.
     if const_expr(dense):
         _out_rows = i32_ntok
     else:
         _out_rows = _global_i32_at(arg_cumsum, fx.Int32(0))
+    _tile_rows = rows_in_tile(_out_rows, bx_m, BM)
     out_rsrc = buffer_ops.create_buffer_resource_from_addr(
-        _raw(fx.Int64(arg_out)),
-        num_records_bytes=_raw(fx.Int64(_out_rows) * fx.Int64(INTER * 2)),
+        _raw(arg_out + fx.Int64(bx_m) * fx.Int64(INTER * 2)),
+        num_records_bytes=_raw(fx.Int64(_tile_rows) * fx.Int64(INTER * 2)),
     )
 
     # ---- A path (shared with gemm2, see utils.make_a_loader) -------------------
     # a_load_threads (256 at k_wave=1) cooperatively stage one k-group's BM x TILE_K bf16
-    # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots, and
-    # is NOT XOR-swizzled (its DMA source is already conflict-free).
+    # tile into LDS; stage1's A-LDS is carved into k_wave groups x 2 pipeline slots. It is
+    # XOR-swizzled on gfx942 when k_blocks16 is a power of two, and linear otherwise.
     c_k_div4 = (K * elem_bytes) // 4
 
     def _a_row_base_dwords(row_local):
@@ -191,7 +197,7 @@ def _gemm1_body_a16w4(
         k_blocks16=k_blocks16,
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
-        swizzle=False,
+        swizzle=_is_gfx942 and (k_blocks16 & (k_blocks16 - 1)) == 0,
         a_ptr=arg_x,
         a_num_bytes=fx.Int64(i32_ntok) * fx.Int64(c_k_div4) * 4,
         a_load_threads=a_load_threads,
@@ -297,6 +303,21 @@ def _gemm1_body_a16w4(
                     _mma(acc_gate[mi][ni], a8, gb)
                     _mma(acc_up[mi][ni], a8, ub)
 
+    def compute_tile_lds(b_tile, read_slot):
+        # gfx942: K outermost, each A fragment read from LDS right before its MFMAs.
+        g_raw, u_raw, g_sc, u_sc = b_tile
+        for ku in range_constexpr(k_unroll):
+            a_ku = [
+                a_loader.load(mi, ku, slot=read_slot)
+                for mi in range_constexpr(m_repeat)
+            ]
+            for ni in range_constexpr(num_acc_n):
+                gb = b_loader.upconvert(g_raw[ni], ku, g_sc[ni][ku])
+                ub = b_loader.upconvert(u_raw[ni], ku, u_sc[ni][ku])
+                for mi in range_constexpr(m_repeat):
+                    _mma(acc_gate[mi][ni], a_ku[mi], gb)
+                    _mma(acc_up[mi][ni], a_ku[mi], ub)
+
     # ---- main K loop (ISA-aligned software pipeline) --------------------------
     # k-group global K base = wave_k_id * klen (0 at k_wave=1). Loop runs K_TILES_TOTAL.
     if const_expr(k_wave > 1):
@@ -320,15 +341,24 @@ def _gemm1_body_a16w4(
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()  # single barrier: A(kt) visible before ds_read
             # Phase-separated: read resident A-LDS, THEN issue kt+1's A-DMA + B/B-scale
-            # so they overlap the MFMA cluster.
-            a_frags = preload_a(cur_slot)
+            # so they overlap the MFMA cluster. gfx942 reads A inside the cluster and
+            # writes kt+1 to LDS after it.
+            if const_expr(not _is_gfx942):
+                a_frags = preload_a(cur_slot)
             if const_expr(kt + 1 < K_TILES_TOTAL):
-                a_loader.store_tile(
-                    k_base + fx.Int32((kt + 1) * TILE_K), slot=(kt + 1) % A_LDS_STAGES
-                )
-                b_nxt = load_b_tile(k_base + fx.Int32((kt + 1) * TILE_K))
-            compute_tile(b_cur, a_frags)
+                _k_nxt = k_base + fx.Int32((kt + 1) * TILE_K)
+                if const_expr(_is_gfx942):
+                    a_nxt = a_loader.issue_tile(_k_nxt)
+                else:
+                    a_loader.store_tile(_k_nxt, slot=(kt + 1) % A_LDS_STAGES)
+                b_nxt = load_b_tile(_k_nxt)
+            if const_expr(_is_gfx942):
+                compute_tile_lds(b_cur, cur_slot)
+            else:
+                compute_tile(b_cur, a_frags)
             if const_expr(kt + 1 < K_TILES_TOTAL):
+                if const_expr(_is_gfx942):
+                    a_loader.commit_tile(a_nxt, slot=(kt + 1) % A_LDS_STAGES)
                 b_cur = b_nxt
     else:
         # gfx942 MXFP4 deep pipeline (prefetch=P>1). store_tile's VGPR staging waits
@@ -453,7 +483,7 @@ def _gemm1_body_a16w4(
                 else:
                     y = gate_up_act(act, [g], [u], situ)[0]
                 yb = y.to(fx.BFloat16)
-                out_idx = sorted_row * inter_i32 + col_g_list[ni]
+                out_idx = row_in_tile * inter_i32 + col_g_list[ni]
                 buffer_ops.buffer_store(yb, _raw(out_rsrc), _raw(out_idx), mask=valid)
 
 

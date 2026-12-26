@@ -201,7 +201,11 @@ from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     parse_flydsl_v2_gemm2_kernel,
     parse_g2_kname_any,
 )
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import (
+    RUNTIME_SILU_LIMIT_QUANT_TYPES,
+    activation_clamp,
+    normalize_swiglu_limit,
+)
 from aiter.ops.moe_mxfp4_aux import (  # noqa: F401
     _MissingMxfp4MoeAuxInstances,
     is_mxfp4_moe_scatter_supported,
@@ -467,21 +471,21 @@ def fused_moe(
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
 
     ``deterministic=True`` gives bitwise the same output for a token whatever the
-    batch it is in, and from run to run. It has kernels for two weight schemes,
+    batch it is in, and from run to run. It has kernels for three weight schemes,
     each on one architecture, and a call it cannot run raises
     ``NotImplementedError`` naming what it does not support. What the caller
-    passes differs between the two:
+    passes differs between the schemes:
 
-    =================  ==========================  ==============================
-    Caller passes      MXFP4 weights, gfx950       FP8 weights, gfx942
-    =================  ==========================  ==============================
-    ``quant_dtype_a``  required: ``dtypes.fp8``    optional: unset or
+    =================  ==========================  ==============================  ==============================
+    Caller passes      MXFP4 weights, gfx950       FP8 weights, gfx942             bf16 weights, gfx942
+    =================  ==========================  ==============================  ==============================
+    ``quant_dtype_a``  required: ``dtypes.fp8``    optional: unset or              unset or ``dtypes.bf16``
                        (MXFP8)                     ``dtypes.fp8``
-    ``block_size_M``   unset, or the tile the      unset (any value is refused)
+    ``block_size_M``   unset, or the tile the      unset (any value is refused)    unset (any value is refused)
                        mode runs: 64 up to 2,048
                        tokens, then 128
-    Token count        no cap enforced             capped by the shape, see below
-    =================  ==========================  ==============================
+    Token count        no cap enforced             capped by the shape, see below  capped by buffers, see below
+    =================  ==========================  ==============================  ==============================
 
     MXFP4 weights (``QuantType.per_1x32``, preshuffled gate/up-interleaved) with
     SwiGLU or SiLU, bf16 output, without expert parallelism: the FlyDSL kernels
@@ -514,6 +518,21 @@ def fused_moe(
     at most (the output); the input is the limit for a hidden size that is large
     against top-k times the intermediate size, e.g. 1,048,575 tokens at hidden
     4096, intermediate 256 and top-k 2.
+
+    bf16 weights (``QuantType.No``) on gfx942, with SwiGLU or SiLU, bf16 output
+    and no expert parallelism: the weights are preshuffled with
+    ``shuffle_weight``'s default ``(16, 16)`` layout, K not padded, gate/up
+    separated, without bias or padding. Hidden and intermediate sizes are
+    multiples of 128 and top-k is at most 255. The input is under 2 GiB; the
+    per-route output and each expert's ``w1`` are under 4 GiB. The input is on
+    the current GPU, with the weights, the routes and ``num_local_tokens``.
+    The activations stay bf16 at every token count, so ``quant_dtype_a`` is
+    None or ``dtypes.bf16``. With ``num_local_tokens``, one int32 element, the
+    rows past the local count are zero. The tile height is chosen per call, so
+    ``block_size_M`` must be left unset. ``topk_ids`` and ``topk_weight`` must
+    be contiguous. Routes with an expert id outside ``[0, experts)`` are
+    dropped. A token's other expert ids must be distinct: a repeated one gives
+    that token an undefined result.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -1414,12 +1433,49 @@ def _fused_moe_impl(
     elif _q_dtype_a is not None:
         q_dtype_a = _q_dtype_a
 
+    deterministic_bf16 = deterministic and quant_type == QuantType.No
     deterministic_fp8 = (
         deterministic
         and q_dtype_w == dtypes.fp8
         and quant_type in (QuantType.per_1x128, QuantType.per_Token)
     )
-    if deterministic_fp8:
+    if deterministic_bf16:
+        # Unquantized weights keep bf16 activations at every token count.
+        _check_deterministic_bf16_supported(
+            dtype=dtype,
+            input_dtype=hidden_states.dtype,
+            input_device=hidden_states.device,
+            q_dtype_w=q_dtype_w,
+            q_dtype_a=quant_dtype_a,
+            q_dtype_a2=quant_dtype_a2,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            gate_mode=gate_mode,
+            w1=w1,
+            w2=w2,
+            is_g1u1=isG1U1,
+            doweight_stage1=doweight_stage1,
+            expert_mask=expert_mask,
+            stage2_scatter=stage2_scatter,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            block_size_M=block_size_M,
+            topk_ids=topk_ids,
+            topk_weight=topk_weight,
+            num_local_tokens=num_local_tokens,
+            tokens=M,
+            topk=topk,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
+            has_bias=bias1 is not None or bias2 is not None,
+        )
+        _check_deterministic_bf16_shapes(
+            hidden_states, w1, w2, topk_ids, topk_weight, model_dim, inter_dim
+        )
+        q_dtype_a = dtypes.bf16
+    elif deterministic_fp8:
         # FP8 weights with one scale per 128x128 block or per output channel:
         # the activations are FP8 at every token count, so the caller has no
         # activation dtype to choose (quant_dtype_a may be left unset).
@@ -1750,7 +1806,15 @@ def _fused_moe_impl(
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
 
-    if deterministic_fp8:
+    if deterministic_bf16:
+        metadata = _deterministic_bf16_metadata(
+            _deterministic_bf16_block_m(M, topk, E), activation
+        )
+        if _stage1_extra_args or _stage2_extra_args or _stage2_override is not None:
+            # A staged call replaces or extends a stage, which the whole-MoE
+            # launch has no place for.
+            metadata = replace(metadata, full_impl=None)
+    elif deterministic_fp8:
         metadata = _deterministic_fp8_metadata(
             M, model_dim, inter_dim, E, topk, quant_type
         )
@@ -3795,6 +3859,210 @@ def _deterministic_metadata(
         False,
         has_bias=enable_bias,
         stage2_has_bias=enable_bias,
+    )
+
+
+def _check_deterministic_bf16_supported(
+    *,
+    dtype,
+    input_dtype,
+    input_device,
+    q_dtype_w,
+    q_dtype_a,
+    q_dtype_a2,
+    activation,
+    swiglu_limit,
+    gate_mode,
+    w1,
+    w2,
+    is_g1u1,
+    doweight_stage1,
+    expert_mask,
+    stage2_scatter,
+    a1_scale,
+    a2_scale,
+    block_size_M,
+    topk_ids,
+    topk_weight,
+    num_local_tokens,
+    tokens,
+    topk,
+    model_dim,
+    inter_dim,
+    hidden_pad,
+    intermediate_pad,
+    has_bias,
+):
+    """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
+    run with unquantized (QuantType.No) weights, or ValueError for a negative or
+    NaN swiglu_limit."""
+    # Byte limits of the buffers the kernels address with 32-bit offsets.
+    # Stage 1 offsets input rows in Int32 bytes (see moe_2stage_a16wmix/gemm1.py);
+    # the per-route output is indexed in Int32 bf16 elements through a 4 GiB buffer.
+    # Each expert's weights have their own 4 GiB buffer; w2 is half of w1.
+    buffer_limits = (
+        ("input", tokens * model_dim * 2, (1 << 31) - 1),
+        ("per-route output", tokens * topk * model_dim * 2, (1 << 32) - 1),
+        ("w1 per expert", 2 * inter_dim * model_dim * 2, (1 << 32) - 1),
+    )
+    over = [
+        f"{name} {nbytes} bytes (at most {limit})"
+        for name, nbytes, limit in buffer_limits
+        if nbytes > limit
+    ]
+    # ``bad and why`` formats a reason only when it applies: every call runs this.
+    reasons = (
+        q_dtype_w != dtypes.bf16 and f"weights {q_dtype_w} (bf16 only)",
+        input_dtype != dtypes.bf16 and f"input dtype {input_dtype} (bf16 only)",
+        dtype != dtypes.bf16 and f"output dtype {dtype} (bf16 only)",
+        q_dtype_a not in (None, dtypes.bf16)
+        and f"activation dtype {q_dtype_a} (bf16 only)",
+        q_dtype_a2 not in (None, dtypes.bf16)
+        and f"stage-2 activation dtype {q_dtype_a2} (bf16 only)",
+        activation not in (ActivationType.Swiglu, ActivationType.Silu)
+        and f"activation {activation!s} (SwiGLU or SiLU only)",
+        gate_mode != GateMode.SEPARATED
+        and f"gate_mode={gate_mode.value!r} (separated only)",
+        not (getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False))
+        and "w1 and w2 not both preshuffled",
+        # The a16w16 kernels read shuffle_weight's default (16, 16) layout; an
+        # untagged shuffled tensor is taken to have it.
+        not all(
+            getattr(w, "aiter_shuffle_layout", (16, 16)) == (16, 16)
+            and not getattr(w, "gate_up_interleave", False)
+            and not getattr(w, "aiter_shuffle_is_guinterleave", False)
+            and getattr(w, "aiter_original_k", None)
+            == getattr(w, "aiter_padded_k", None)
+            for w in (w1, w2)
+        )
+        and "w1 or w2 not shuffled with shuffle_weight(w, layout=(16, 16)) unpadded",
+        not (is_g1u1 and not doweight_stage1)
+        and "non-g1u1 weights or doweight_stage1=True",
+        expert_mask is not None and "expert-parallel masking",
+        stage2_scatter is not None and "stage2_scatter",
+        (a1_scale is not None or a2_scale is not None) and "prequantized activations",
+        # The tile grows with the token count, so a value that matches it for one
+        # batch would not for another.
+        block_size_M is not None
+        and f"block_size_M={block_size_M} (leave it unset: the tile is chosen "
+        "per call)",
+        # The kernels take raw addresses and are loaded on the current GPU, so
+        # nothing later would catch these.
+        input_device.type != "cuda" and f"input on {input_device} (GPU only)",
+        input_device.type == "cuda"
+        and input_device.index is not None
+        and input_device.index != torch.cuda.current_device()
+        and f"input on {input_device}, which is not the current GPU",
+        any(t.device != input_device for t in (w1, w2, topk_ids, topk_weight))
+        and f"w1, w2, topk_ids or topk_weight not on the input's {input_device}",
+        num_local_tokens is not None
+        and num_local_tokens.device != input_device
+        and f"num_local_tokens not on the input's {input_device}",
+        # The sort reads the first 4 bytes of it as the token count.
+        num_local_tokens is not None
+        and (num_local_tokens.dtype != dtypes.i32 or num_local_tokens.numel() != 1)
+        and f"num_local_tokens with {num_local_tokens.numel()} "
+        f"{num_local_tokens.dtype} elements (one int32 only)",
+        # The sort reads both as dense [tokens, topk] rows.
+        not topk_ids.is_contiguous() and "non-contiguous topk_ids",
+        not topk_weight.is_contiguous() and "non-contiguous topk_weight",
+        # The a16w16 tiles are 128 wide in both stages.
+        (model_dim % 128 != 0 or inter_dim % 128 != 0)
+        and f"hidden size {model_dim} / intermediate size {inter_dim} "
+        "(multiples of 128 only)",
+        (hidden_pad > 0 or intermediate_pad > 0) and "hidden or intermediate padding",
+        has_bias and "per-expert bias",
+        # The sorted ids keep the slot in 8 bits, and the sort's padding entries
+        # carry slot topk, which aliases slot 0 at 256.
+        topk > 255 and f"top-k {topk} (at most 255)",
+        over and f"{tokens} tokens: {', '.join(over)} (32-bit addressing)",
+        get_gfx_runtime() != "gfx942"
+        and f"gfx={get_gfx_runtime()!r} (gfx942 only for bf16 weights)",
+    )
+    unsupported = [why for why in reasons if why]
+    if unsupported:
+        raise NotImplementedError(
+            "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
+        )
+    activation_clamp(activation, swiglu_limit)
+
+
+def _check_deterministic_bf16_shapes(
+    hidden_states, w1, w2, topk_ids, topk_weight, model_dim, inter_dim
+):
+    """Raise ValueError for tensors whose shapes disagree: the kernels take raw
+    addresses and would read past the smaller one."""
+    experts = w1.shape[0]
+    wrong = [
+        f"{name} {tuple(t.shape)} (expected {want})"
+        for name, t, want in (
+            ("hidden_states", hidden_states, (topk_ids.shape[0], model_dim)),
+            ("w1", w1, (experts, 2 * inter_dim, model_dim)),
+            ("w2", w2, (experts, model_dim, inter_dim)),
+            ("topk_weight", topk_weight, tuple(topk_ids.shape)),
+        )
+        if t.shape != want
+    ]
+    if wrong:
+        raise ValueError("fused_moe(deterministic=True) shapes: " + "; ".join(wrong))
+
+
+def _deterministic_bf16_block_m(tokens: int, topk: int, experts: int) -> int:
+    # A taller tile reads each expert's weights fewer times. Measured on MI300X, it
+    # pays before the experts' average rows fill the shorter one.
+    rows_per_expert = tokens * topk / experts
+    return 16 if rows_per_expert < 12 else 32 if rows_per_expert < 30 else 64
+
+
+@functools.cache
+def _deterministic_bf16_metadata(block_m, activation):
+    """FlyDSL a16w16 (bf16 x bf16) kernels with one K structure for every token count.
+
+    The default runs CK or, with a finite positive ``swiglu_limit``, the a16w16
+    kernels; both add the top-k partials with atomics, and a tuned row can split
+    stage 1's K over waves. Deterministic mode runs stage 1 with a single K wave
+    and tile_k 128, and stage 2 without split-K and with the non-atomic reduce
+    epilogue, whose reduction skips dropped routes. Only the tile height and, at
+    64 rows, the weight-load cache policy (``_bnt0``) change with the token count.
+    Neither changes how a row's K sum is split.
+    """
+    from aiter.ops.flydsl.moe_bf16_deterministic import deterministic_bf16_moe
+    from aiter.ops.flydsl.moe_kernels import (
+        flydsl_kernel_name,
+        get_flydsl_kernel_params,
+    )
+
+    kn1 = flydsl_kernel_name(1, "bf16", "bf16", "bf16", block_m, 128, 128)
+    if block_m == 64:
+        kn1 += "_bnt0"
+    kn1 += "_xcd1"
+    kn2 = flydsl_kernel_name(2, "bf16", "bf16", "bf16", block_m, 128, 128, "reduce")
+    for kn in (kn1, kn2):
+        params = get_flydsl_kernel_params(kn)
+        if params is None or params.get("k_wave", 1) != 1:
+            raise NotImplementedError(f"{kn} is not registered with one K wave")
+    return MOEMetadata(
+        functools.partial(
+            _flydsl_stage1_wrapper,
+            kernelName=kn1,
+            activation=activation,
+        ),
+        functools.partial(
+            _flydsl_stage2_wrapper,
+            kernelName=kn2,
+            # The sort leaves out dropped routes (topk_ids -1), so their rows of
+            # the per-slot output are never written; the reduction skips them.
+            skip_dropped_routes=True,
+        ),
+        block_m,
+        -1,  # no split-K
+        False,
+        full_impl=functools.partial(
+            deterministic_bf16_moe,
+            kernel1=kn1,
+            kernel2=kn2,
+            act="silu" if activation == ActivationType.Silu else "swiglu",
+        ),
     )
 
 

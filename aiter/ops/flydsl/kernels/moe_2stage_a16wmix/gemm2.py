@@ -25,6 +25,7 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    rows_in_tile,
 )
 
 # Fallback CU count; caps the persistent gemm2 grid so high-expert launches (E896) do
@@ -236,7 +237,8 @@ def _reduce_bf16_epilog(
     for mr in range_constexpr(M_REPS):
         row_in_block = fx.Int32(mr * 8) + m_lane
         token_id = packed[mr] & fx.Int32(0x00FFFFFF)
-        slot = packed[mr] >> fx.Int32(24)
+        # Unsigned: an arithmetic shift makes slots 128..255 negative.
+        slot = (packed[mr] >> fx.Int32(24)) & fx.Int32(0xFF)
         if (token_id < i32_M) & (slot < fx.Int32(TOPK)):
             row_base_addr = (
                 (token_id * fx.Int32(TOPK) + slot) * fx.Int32(N_OUT)
@@ -291,7 +293,8 @@ def _gemm2_body_a16w4(
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
     A = bf16 stage1 intermediate by SORTED position. W2 = mxfp4/int4/bf16 (see gemm1).
-    Output = bf16 atomic-fadd (routing-weighted) scatter to [tokens, model_dim].
+    Output = routing-weighted bf16: atomic-fadd scatter to [tokens, model_dim], or
+    with the reduce epilogue one row per route, [tokens * topk, model_dim].
 
     ``dense=True`` is the shared-expert prologue. A is the shared bf16
     ``[a_rows, inter_dim]`` intermediate by token (a row past ``a_rows`` reads 0).
@@ -347,8 +350,15 @@ def _gemm2_body_a16w4(
     # ---- A path (shared with gemm1, see utils.make_a_loader) -------------------
     # A row = SORTED position m_row + row_local; the whole block (256 threads) stages one
     # BM x TILE_K tile. stage2 has a single unslotted A region and XOR-swizzles it to
-    # kill LDS bank conflicts.
+    # kill LDS bank conflicts. Rebase the buffer resource to m_row (64-bit) so 32-bit
+    # load offsets do not wrap when sorted_size * K * 2 exceeds 4 GiB.
     c_k_div4 = (K * elem_bytes) // 4
+    if const_expr(dense):
+        _a_num_bytes = fx.Int64(rows_in_tile(a_rows, m_row, BM)) * fx.Int64(
+            c_k_div4 * 4
+        )
+    else:
+        _a_num_bytes = fx.Int64(BM * c_k_div4 * 4)
     a_loader = make_a_loader(
         lds_raw_ptr,
         num_i32=BM * LDS_STRIDE // 2,
@@ -359,14 +369,10 @@ def _gemm2_body_a16w4(
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
         swizzle=True,
-        a_ptr=arg_a,
-        a_num_bytes=(
-            fx.Int64(a_rows) * fx.Int64(c_k_div4) * 4
-            if const_expr(dense)
-            else fx.Int64(0xFFFFFFFF)
-        ),
+        a_ptr=arg_a + fx.Int64(m_row) * fx.Int64(c_k_div4 * 4),
+        a_num_bytes=_a_num_bytes,
         a_load_threads=256,
-        row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
+        row_base_dwords=lambda row_local: row_local * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
         dma_via_vgpr=_is_gfx942,
     )
@@ -398,19 +404,40 @@ def _gemm2_body_a16w4(
 
     _mma = functools.partial(_mma_bf16, mma_atom, _is_gfx942)
 
-    for kt in range_constexpr(K_TILES_TOTAL):
-        base_k = fx.Int32(kt * TILE_K)
-        a_loader.store_tile(base_k)
-        b_raw = [b_loader.load_raw(base_k, c) for c in cols]
-        b_sc = [b_loader.load_scale(base_k, c) for c in cols]
-        gpu.barrier()
-        for ni in range_constexpr(num_acc_n):
+    if const_expr(_is_gfx942 and K_TILES_TOTAL > 1):
+        # Load the next A tile while this one runs its MFMAs, K outermost.
+        a_loader.store_tile(fx.Int32(0))
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            b_raw = [b_loader.load_raw(base_k, c) for c in cols]
+            b_sc = [b_loader.load_scale(base_k, c) for c in cols]
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                a_nxt = a_loader.issue_tile(fx.Int32((kt + 1) * TILE_K))
             for ku in range_constexpr(k_unroll):
-                bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
-                for mi in range_constexpr(m_repeat):
-                    a8 = a_loader.load(mi, ku)
-                    _mma(accm[mi][ni], a8, bb)
-        gpu.barrier()
+                a_ku = [a_loader.load(mi, ku) for mi in range_constexpr(m_repeat)]
+                for ni in range_constexpr(num_acc_n):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        _mma(accm[mi][ni], a_ku[mi], bb)
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                gpu.barrier()
+                a_loader.commit_tile(a_nxt)
+    else:
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            a_loader.store_tile(base_k)
+            b_raw = [b_loader.load_raw(base_k, c) for c in cols]
+            b_sc = [b_loader.load_scale(base_k, c) for c in cols]
+            gpu.barrier()
+            for ni in range_constexpr(num_acc_n):
+                for ku in range_constexpr(k_unroll):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        a8 = a_loader.load(mi, ku)
+                        _mma(accm[mi][ni], a8, bb)
+            gpu.barrier()
 
     gpu.barrier()
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
