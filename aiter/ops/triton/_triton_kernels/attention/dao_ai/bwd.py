@@ -15,7 +15,11 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
 )
 from aiter.ops.triton.utils.common_utils import needs_int64_offsets
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+    get_tuned_kernel_config_by_leq,
+)
 
 PREPROCESS_AUTOTUNE_KEYS = [
     "max_seqlen_q",
@@ -47,67 +51,6 @@ NONCAUSAL_AUTOTUNE_KEYS = [
     "HQ",
     "HK",
 ]
-
-
-def _get_gfx1150_bwd_configs():
-    # Hardware-tuned tiles for gfx1150 (Radeon 890M, RDNA 3.5, 16 CUs).
-    # d<=64 benefits from 16x64/64x16 (s1, w4, waves_per_eu=1); d>64 (e.g. 128)
-    # spills VGPRs on larger tiles and is ~2x faster at 16x16 (s2, w4, waves_per_eu=1).
-    # _prune_gfx1150_bwd_configs selects the single matching tile when AUTOTUNE=="off".
-    preprocess_configs = [
-        triton.Config({"PRE_BLOCK": 128}, num_stages=1, num_warps=4),
-    ]
-    d64_cfg = triton.Config(
-        {
-            "BLOCK_M1": 16,
-            "BLOCK_N1": 64,
-            "BLOCK_M2": 64,
-            "BLOCK_N2": 16,
-            "BLK_SLICE_FACTOR": 2,
-            "waves_per_eu": 1,
-        },
-        num_stages=1,
-        num_warps=4,
-    )
-    d128_cfg = triton.Config(
-        {
-            "BLOCK_M1": 16,
-            "BLOCK_N1": 16,
-            "BLOCK_M2": 16,
-            "BLOCK_N2": 16,
-            "BLK_SLICE_FACTOR": 1,
-            "waves_per_eu": 1,
-        },
-        num_stages=2,
-        num_warps=4,
-    )
-    noncausal_configs = [d64_cfg, d128_cfg]
-    causal_configs = [d64_cfg, d128_cfg]
-    return (preprocess_configs, causal_configs, noncausal_configs)
-
-
-def _prune_gfx1150_bwd_configs(configs, named_args, **kwargs):
-    if AUTOTUNE != "off" or get_arch().name != "gfx1150" or len(configs) <= 1:
-        return configs
-    head_dim = 0
-    for src in (named_args, kwargs):
-        for key in (
-            "ACTUAL_HEAD_DIM_QK",
-            "ACTUAL_HEAD_DIM_V",
-            "HEAD_DIM_QK",
-            "HEAD_DIM_V",
-        ):
-            val = src.get(key)
-            if val is not None:
-                head_dim = max(head_dim, int(val))
-    if head_dim == 0:
-        for tensor_key in ("Q", "K", "V"):
-            t = named_args.get(tensor_key)
-            if t is not None and hasattr(t, "shape"):
-                head_dim = max(head_dim, int(t.shape[-1]))
-    target_n1 = 64 if head_dim <= 64 else 16
-    pruned = [c for c in configs if c.kwargs.get("BLOCK_N1") == target_n1]
-    return pruned or configs
 
 
 def get_bwd_configs(mode: AutotuneMode):
@@ -251,12 +194,6 @@ def get_bwd_configs(mode: AutotuneMode):
                     num_warps=4,
                 ),
             ]
-            if arch.name == "gfx1150":
-                (
-                    preprocess_configs,
-                    causal_configs,
-                    noncausal_configs,
-                ) = _get_gfx1150_bwd_configs()
         else:
             preprocess_configs = [
                 triton.Config(
@@ -686,12 +623,6 @@ def get_bwd_configs(mode: AutotuneMode):
                     num_warps=4,
                 ),
             ]
-            if arch.name == "gfx1150":
-                (
-                    preprocess_configs,
-                    causal_configs,
-                    noncausal_configs,
-                ) = _get_gfx1150_bwd_configs()
         else:
             preprocess_configs = [
                 triton.Config(
@@ -843,29 +774,28 @@ def get_bwd_configs(mode: AutotuneMode):
     _bwd_causal_cfgs,
     _bwd_noncausal_cfgs,
 ) = get_bwd_configs(AUTOTUNE)
+_tuned_preprocess_cfg = get_tuned_kernel_config(
+    "attention",
+    "DAO_AI_BWD",
+    "preprocess",
+    fallback=_bwd_preprocess_cfgs[0],
+    warn_on_miss=False,
+)
 preprocess_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     _bwd_preprocess_cfgs,
+    default_config=_tuned_preprocess_cfg,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
 )
-_keep_gfx1150_head_dim_cfgs = AUTOTUNE == "off" and get_arch().name == "gfx1150"
-causal_autotune_configs = (
-    _bwd_causal_cfgs
-    if _keep_gfx1150_head_dim_cfgs
-    else autotune_configs(
-        "FLASH_ATTN",
-        _bwd_causal_cfgs,
-        env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    )
+causal_autotune_configs = autotune_configs(
+    "FLASH_ATTN",
+    _bwd_causal_cfgs,
+    env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
 )
-noncausal_autotune_configs = (
-    _bwd_noncausal_cfgs
-    if _keep_gfx1150_head_dim_cfgs
-    else autotune_configs(
-        "FLASH_ATTN",
-        _bwd_noncausal_cfgs,
-        env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    )
+noncausal_autotune_configs = autotune_configs(
+    "FLASH_ATTN",
+    _bwd_noncausal_cfgs,
+    env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
 )
 
 
@@ -1459,7 +1389,6 @@ def _sliding_window_k_bounds(
 @triton.autotune(
     configs=causal_autotune_configs,
     key=CAUSAL_AUTOTUNE_KEYS,
-    prune_configs_by={"early_config_prune": _prune_gfx1150_bwd_configs},
 )
 @triton.jit
 def bwd_kernel_fused_causal(  # grid = (nheads_k, tl.cdiv(max_seqlen_q // BLOCK_M2), batch)
@@ -2131,7 +2060,6 @@ def bwd_kernel_fused_causal(  # grid = (nheads_k, tl.cdiv(max_seqlen_q // BLOCK_
 @triton.autotune(
     configs=noncausal_autotune_configs,
     key=NONCAUSAL_AUTOTUNE_KEYS,
-    prune_configs_by={"early_config_prune": _prune_gfx1150_bwd_configs},
 )
 @triton.jit
 def bwd_kernel_fused_noncausal(
@@ -2610,6 +2538,37 @@ DEBUG_TRITON: bool = DEBUG >= 1
 DEBUG_TRITON_DETAIL: bool = DEBUG >= 2
 
 
+_TUNED_BWD_KERNELS: dict[tuple[bool, str], object] = {}
+
+
+def _select_bwd_kernel(causal: bool, head_dim: int):
+    """Return an autotuned backward kernel for the device's tuned head-dim bucket."""
+    entry = get_tuned_kernel_config_by_leq(
+        "attention",
+        "DAO_AI_BWD",
+        "causal" if causal else "noncausal",
+        head_dim,
+        prefix="D_LEQ_",
+    )
+    if entry is None:
+        return bwd_kernel_fused_causal if causal else bwd_kernel_fused_noncausal
+    bucket_key, selected_cfg, all_cfgs = entry
+    cache_key = (causal, bucket_key)
+    kernel = _TUNED_BWD_KERNELS.get(cache_key)
+    if kernel is None:
+        base = bwd_kernel_fused_causal if causal else bwd_kernel_fused_noncausal
+        keys = CAUSAL_AUTOTUNE_KEYS if causal else NONCAUSAL_AUTOTUNE_KEYS
+        cfgs = autotune_configs(
+            "FLASH_ATTN",
+            all_cfgs,
+            default_config=selected_cfg,
+            env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
+        )
+        kernel = triton.autotune(configs=cfgs, key=keys)(base.fn)
+        _TUNED_BWD_KERNELS[cache_key] = kernel
+    return kernel
+
+
 def attention_backward_triton_impl(
     *,
     do: torch.Tensor,
@@ -3006,7 +2965,7 @@ def attention_backward_triton_impl(
 
         if DEBUG_TRITON:
             print(f"bwd_kernel: grid = {grid}")
-        bwd_kernel_fused_causal[grid](
+        _select_bwd_kernel(True, max(ACTUAL_HEAD_DIM_QK, ACTUAL_HEAD_DIM_V))[grid](
             q,
             k,
             v,
@@ -3096,7 +3055,7 @@ def attention_backward_triton_impl(
             NUM_XCD=num_xcd,
         )
     else:
-        bwd_kernel_fused_noncausal[grid](
+        _select_bwd_kernel(False, max(ACTUAL_HEAD_DIM_QK, ACTUAL_HEAD_DIM_V))[grid](
             q,
             k,
             v,
