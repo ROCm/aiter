@@ -495,7 +495,18 @@ def _qsa_paged_mqa_logits_mfma_kernel(
     )
 
 
-@triton.jit(repr=_qsa_paged_mqa_logits_stacked_repr)
+# The row and request counts change at every step, and the caller's vectors can
+# be unaligned slices. A specialization on them compiles new variants in serving.
+@triton.jit(
+    repr=_qsa_paged_mqa_logits_stacked_repr,
+    do_not_specialize=["num_tokens", "num_requests"],
+    do_not_specialize_on_alignment=[
+        "token_to_request_ptr",
+        "query_positions_ptr",
+        "context_lens_ptr",
+        "row_starts_ptr",
+    ],
+)
 def _qsa_paged_mqa_logits_stacked_kernel(
     q_ptr,
     k_cache_ptr,
