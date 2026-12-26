@@ -825,11 +825,19 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
                 name.replace("gfx950", "gfx1250"),
             ):
                 self.assertIsNone(get_flydsl_hgemm_kernel_params(invalid), invalid)
+        for m in (1, 8, 16, 24, 32, 48, 64, 80, 96):
+            config = band_stream_config(m, 22528, 1536)
+            self.assertIsNotNone(config)
+            self.assertEqual(config["block_n"], 96)
         for m, n, k in (
             (0, 18432, 1536),
             (129, 18432, 1536),
             (16, 18440, 1536),
             (16, 18432, 1664),
+            (0, 22528, 1536),
+            (97, 22528, 1536),
+            (112, 22528, 1536),
+            (128, 22528, 1536),
         ):
             self.assertIsNone(band_stream_config(m, n, k))
 
@@ -1449,6 +1457,115 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
             self.assertEqual(normalized_b.shape, b.shape)
             self.assertIs(launch.call_args.args[5], stream)
             context.assert_called_once_with(stream)
+
+        # Misaligned contiguous views (2-byte offset) are cloned to 16-byte alignment.
+        a_mis = torch.empty(8 * 1536 + 1, dtype=torch.bfloat16)[1:].view(8, 1536)
+        b_mis = torch.empty(22528 * 1536 + 1, dtype=torch.bfloat16)[1:].view(
+            22528, 1536
+        )
+        self.assertNotEqual(a_mis.data_ptr() % 16, 0)
+        self.assertNotEqual(b_mis.data_ptr() % 16, 0)
+        cfg_22528 = band_stream_config(8, 22528, 1536)
+        cfg_22528.pop("use_half_tile_interleaved")
+        with (
+            mock.patch.object(kernels, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            mock.patch.object(kernels, "gemm_a16w16_band") as launch_mis,
+        ):
+            kernels.flydsl_hgemm(a_mis, b_mis, stream=stream, **cfg_22528)
+            norm_a, norm_b = launch_mis.call_args.args[:2]
+            self.assertEqual(norm_a.data_ptr() % 16, 0)
+            self.assertEqual(norm_b.data_ptr() % 16, 0)
+
+        # Misaligned contiguous and strided caller outputs are populated in place.
+        expected = torch.arange(8 * 22528, dtype=torch.bfloat16).view(8, 22528)
+        out_mis = torch.zeros(8 * 22528 + 1, dtype=torch.bfloat16)[1:].view(8, 22528)
+        out_strided = torch.zeros((8, 45056), dtype=torch.bfloat16)[:, ::2]
+        self.assertNotEqual(out_mis.data_ptr() % 16, 0)
+        self.assertFalse(out_strided.is_contiguous())
+        a_ok = torch.empty((8, 1536), dtype=torch.bfloat16)
+        b_ok = torch.empty((22528, 1536), dtype=torch.bfloat16)
+        orig_copy = torch.Tensor.copy_
+
+        def _check_staged_out(target_out):
+            active_stream = [None]
+            events = []
+
+            class _TrackStream:
+                def __init__(self, st):
+                    self._st = st
+
+                def __enter__(self):
+                    active_stream[0] = self._st
+
+                def __exit__(self, *exc):
+                    active_stream[0] = None
+
+            def _fake_band(*args, **kwargs):
+                events.append(("launch", active_stream[0]))
+                return expected
+
+            def _track_copy(dst, src, *args, **kwargs):
+                if dst is target_out:
+                    events.append(("copy", active_stream[0]))
+                return orig_copy(dst, src, *args, **kwargs)
+
+            with (
+                mock.patch.object(kernels, "get_gfx_runtime", return_value="gfx950"),
+                mock.patch.object(torch.cuda, "stream", side_effect=_TrackStream),
+                mock.patch.object(
+                    kernels, "gemm_a16w16_band", side_effect=_fake_band
+                ) as launch_out,
+                mock.patch.object(torch.Tensor, "copy_", _track_copy),
+            ):
+                ret = kernels.flydsl_hgemm(
+                    a_ok, b_ok, out=target_out, stream=stream, **cfg_22528
+                )
+                self.assertIsNone(launch_out.call_args.args[2])
+                self.assertIs(ret, target_out)
+                self.assertEqual(ret.data_ptr(), target_out.data_ptr())
+                self.assertTrue(torch.equal(ret, expected))
+                self.assertEqual(events, [("launch", stream), ("copy", stream)])
+
+        for target_out in (out_mis, out_strided):
+            _check_staged_out(target_out)
+
+    def test_band_rejects_narrow_block_n_override_for_22528(self):
+        from types import SimpleNamespace
+
+        import aiter.ops.flydsl.gemm_a16w16_band as band_mod
+
+        cfg_128x80 = band_mod.band_stream_config(128, 18432, 1536)
+        self.assertEqual(cfg_128x80["block_n"], 80)
+        fake_dev = SimpleNamespace(type="cuda", index=0)
+        fake_a = SimpleNamespace(
+            ndim=2,
+            device=fake_dev,
+            dtype=torch.bfloat16,
+            shape=(96, 1536),
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 0,
+        )
+        fake_b = SimpleNamespace(
+            ndim=2,
+            device=fake_dev,
+            dtype=torch.bfloat16,
+            shape=(22528, 1536),
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 0,
+        )
+        with (
+            mock.patch.object(band_mod, "get_gfx", return_value="gfx950"),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(multi_processor_count=256),
+            ),
+            self.assertRaisesRegex(ValueError, "unsupported band-stream tile"),
+        ):
+            band_mod.gemm_a16w16_band(
+                fake_a, fake_b, None, None, torch.bfloat16, None, cfg_128x80
+            )
 
     def test_gfx1250_legacy_wrapper_routing(self):
         from contextlib import nullcontext
