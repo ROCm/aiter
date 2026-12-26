@@ -26,6 +26,13 @@ from aiter.ops.triton.utils.config_utils import (
 STANDARD_M_BOUNDS = (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 
 
+@functools.lru_cache(maxsize=64 if USE_LRU_CACHE else 0)
+def has_gemm_config(config_name: str, backend: str = "triton") -> bool:
+    """Check for a complete GEMM family on the current device."""
+    cfg_dir = resolve_config_dir("gemm", config_name, backend=backend)
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) is not None
+
+
 @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
 def _get_gemm_config_cached(
     config_name: str,
