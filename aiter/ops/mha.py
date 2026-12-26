@@ -6003,7 +6003,11 @@ def flash_attn_varlen_func(
     if gfx950_inference:
         use_triton = not _FLYDSL_AVAILABLE or not cdna_varlen
     else:
-        use_triton = not cdna_varlen and not ENABLE_CK
+        # gfx1250-strict lacks the fp8 WMMA the CK varlen kernels use.
+        use_triton = not cdna_varlen and (
+            not ENABLE_CK
+            or (get_gfx_runtime() == "gfx1250-strict" and not has_all_descales)
+        )
     if use_triton:
         if has_all_descales:
             raise RuntimeError(
