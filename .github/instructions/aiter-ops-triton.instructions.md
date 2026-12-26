@@ -183,6 +183,10 @@ In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
 
 ## Configs: Python code
 
+For grouped Dao-AI FA2 and FA3 prefill, verify that missing groups keep the
+existing launch and that explicit overrides and runtime autotuning still
+take precedence. Check that native Triton MHA and varlen bypass the table.
+
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.
 This applies to Triton and Gluon. Flag:
 

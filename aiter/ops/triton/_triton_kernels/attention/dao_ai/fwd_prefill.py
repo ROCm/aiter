@@ -21,7 +21,10 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     remap_xcd,
 )
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+)
 
 FWD_PREFILL_AUTOTUNE_KEYS = [
     "IS_CAUSAL",
@@ -1394,6 +1397,71 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
+def _prefill_group_config(q, k, v, arch):
+    """Grouped Dao-AI FA2 and FA3 tiles for contiguous attention on RDNA 3.5."""
+    if (
+        arch not in ("gfx1150", "gfx1151")
+        or AUTOTUNE != "off"
+        or FWD_CONF_OVERRIDE is not None
+        or q.dtype not in (torch.float16, torch.bfloat16)
+        or not (q.dtype == k.dtype == v.dtype and k.shape == v.shape)
+        or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+    ):
+        return None
+    batch, length, heads, dim = q.shape
+    kv_length = k.shape[1]
+    if k.shape != (batch, kv_length, heads, dim):
+        return None
+    if dim == 128 and q.dtype == torch.bfloat16:
+        short_kv = (
+            4095 <= length <= 75600
+            and 256 <= kv_length <= 512
+            and 12 <= heads <= 40
+            and (arch == "gfx1151" or kv_length % 64 == 0)
+        )
+        min_length, alignment = (256, 64) if arch == "gfx1150" else (1024, 32)
+        mid_self = (
+            length == kv_length
+            and min_length <= length <= 4608
+            and length % alignment == 0
+            and 20 <= heads <= 32
+        )
+        if batch > 4 or not (short_kv or mid_self):
+            return None
+        group = (
+            "mid_head_self_bf16" if arch == "gfx1150" and mid_self else "mid_head_bf16"
+        )
+    elif length != kv_length:
+        return None
+    elif dim == 64 and batch * heads >= 20 and 1024 <= length <= 4352:
+        if arch == "gfx1151" and length <= 1536:
+            group = (
+                "small_head_short_fp16"
+                if q.dtype == torch.float16
+                else "small_head_short_bf16"
+            )
+        elif length % 64:
+            group = "small_head_unaligned"
+        else:
+            return None
+    elif (
+        arch == "gfx1150"
+        and dim == 160
+        and batch == 2
+        and heads == 8
+        and 256 <= length <= 1024
+    ):
+        group = "large_head"
+    else:
+        return None
+
+    default = fwd_prefill_autotune_configs[0]
+    config = get_tuned_kernel_config(
+        "attention", "MHA_V3", group, fallback=default, warn_on_miss=False
+    )
+    return None if config is default else config
+
+
 def attention_forward_prefill_triton_impl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1806,7 +1874,26 @@ def attention_forward_prefill_triton_impl(
     def grid(META):
         return (nheads_q, triton.cdiv(max_seqlens_q, META["BLOCK_M"]), batch)
 
-    attn_fwd[grid](
+    config = None
+    if (
+        arch.name in ("gfx1150", "gfx1151")
+        and layout == "bshd"
+        and not causal
+        and not use_sliding_window
+        and dropout_p == 0.0
+        and not return_scores
+        and alibi_slopes is None
+        and bias is None
+        and seqused_q is None
+        and seqused_k is None
+        and rotary_cos is None
+        and rotary_sin is None
+    ):
+        config = _prefill_group_config(q, k, v, arch.name)
+
+    # Supply the measured tile for this launch without changing autotuner state.
+    launch = attn_fwd if config is None else attn_fwd.fn
+    launch[grid](
         q,
         k,
         v,
@@ -1890,4 +1977,5 @@ def attention_forward_prefill_triton_impl(
         NUM_XCD=num_xcd,
         HEAD_STRIDE_ALIGNED_8=head_stride_aligned_8,
         enable_fp_fusion=True,
+        **(config.all_kwargs() if config is not None else {}),
     )
