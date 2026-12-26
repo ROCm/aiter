@@ -802,6 +802,8 @@ def main():
     if get_gfx() == "gfx942":
         for n, k in ((2048, 3072), (5120, 2048), (1024, 1024)):
             test_blockscale_batch_invariance(n, k)
+        # One of the shapes whose padded weight rows are read in place.
+        test_gemm(dtypes.bf16, 256, 4096, 4096, ck_preshuffle=False)
 
     if get_gfx() == "gfx950":
         print("\nRunning split-K determinism checks ...")
