@@ -1006,6 +1006,11 @@ def _register_all_configs():
 _register_all_configs()
 
 
+# Expanded as keyword arguments only. Plain per-token calls share the
+# same compile key as before the decode specializations.
+_PT_DEFAULT_KWARGS = {"per_token": True}
+
+
 def compile_flydsl_moe_stage1(
     model_dim: int,
     inter_dim: int,
@@ -1083,6 +1088,17 @@ def compile_flydsl_moe_stage1(
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
 
+        pt_args = _PT_DEFAULT_KWARGS if per_token else {}
+        if per_token:
+            if _pt_n16:
+                pt_args = {"per_token": True, "_pt_n16": True}
+                if _pt_split_tokens:
+                    pt_args["_pt_split_tokens"] = _pt_split_tokens
+            elif _pt_k128:
+                pt_args = {"per_token": True, "_pt_k128": True}
+            elif _pt_prefetch:
+                pt_args = {"per_token": True, "_pt_prefetch": True}
+
         return compile_mixed_moe_gemm1(
             model_dim=model_dim,
             inter_dim=inter_dim,
@@ -1112,15 +1128,7 @@ def compile_flydsl_moe_stage1(
             v2_output_layout=v2_output_layout,
             # Only the per_Token kernels carry the key (cache entries of the
             # others are unchanged).
-            **({"per_token": True} if per_token else {}),
-            **({"_pt_prefetch": True} if per_token and _pt_prefetch else {}),
-            **({"_pt_n16": True} if per_token and _pt_n16 else {}),
-            **(
-                {"_pt_split_tokens": _pt_split_tokens}
-                if per_token and _pt_split_tokens
-                else {}
-            ),
-            **({"_pt_k128": True} if per_token and _pt_k128 else {}),
+            **pt_args,
         )
     else:
         raise ValueError(
@@ -1190,6 +1198,10 @@ def compile_flydsl_moe_stage2(
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
 
+        pt_args = _PT_DEFAULT_KWARGS if per_token else {}
+        if per_token and _pt_reduce_tokens:
+            pt_args = {"per_token": True, "_pt_reduce_tokens": _pt_reduce_tokens}
+
         return compile_mixed_moe_gemm2(
             model_dim=model_dim,
             inter_dim=inter_dim,
@@ -1221,12 +1233,7 @@ def compile_flydsl_moe_stage2(
             enable_bias=enable_bias,
             # Only the per_Token kernels carry the key, so every other
             # kernel's cache entry is unchanged.
-            **({"per_token": True} if per_token else {}),
-            **(
-                {"_pt_reduce_tokens": _pt_reduce_tokens}
-                if per_token and _pt_reduce_tokens
-                else {}
-            ),
+            **pt_args,
         )
     else:
         raise ValueError(
@@ -2471,11 +2478,11 @@ def _flydsl_moe_stage1_impl(
             if pt_k128:
                 compile_kwargs["_pt_k128"] = True
         elif (
-            use_async_copy
+            tile_n in (32, 64)
+            and use_async_copy
             and out_dtype == "bf16"
             and act == "silu"
             and tile_m == 32
-            and tile_n in (32, 64)
             and tile_k == 256
             and k_wave == 1
             and model_dim >= tile_k
@@ -3204,6 +3211,9 @@ def _flydsl_moe_stage2_impl(
         )
 
     num_xcds = get_num_xcds(device_index=inter_states.device.index)
+    pt_args = _PT_DEFAULT_KWARGS if per_token else {}
+    if pt_fused:
+        pt_args = {"per_token": True, "_pt_reduce_tokens": int(token_num)}
     exe = _compile_kernel(
         num_xcds=num_xcds,
         model_dim=model_dim,
@@ -3229,8 +3239,7 @@ def _flydsl_moe_stage2_impl(
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
-        **({"per_token": True} if per_token else {}),
-        **({"_pt_reduce_tokens": int(token_num)} if pt_fused else {}),
+        **pt_args,
     )
     _run_compiled(exe, args)
 
