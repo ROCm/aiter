@@ -4,6 +4,33 @@ import triton.language as tl
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid_3d
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
+_mha_v4_rotate_repr = make_kernel_repr("mha_v4_rotate_hd128_kernel", ["BLOCK_M"])
+
+
+@triton.jit(repr=_mha_v4_rotate_repr)
+def mha_v4_rotate_hd128_kernel(
+    X, Mean, Out, Partial, rows, sequence, heads, BLOCK_M: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    col = tl.arange(0, 128)
+    offsets = row[:, None] * 128 + col[None, :]
+    valid = row[:, None] < rows
+    x = tl.load(X + offsets, mask=valid, other=0.0).to(tl.float32)
+    if Mean is not None:
+        bh = row // heads // sequence * heads + row % heads
+        x -= tl.load(Mean + bh[:, None] * 128 + col[None, :], mask=valid, other=0.0)
+    # Walsh-Hadamard butterflies in FP32, in the same order as the HIP producer.
+    for i in tl.static_range(7):
+        pairs = tl.reshape(x, (BLOCK_M, 64 >> i, 2, 1 << i))
+        left, right = tl.split(tl.permute(pairs, (0, 1, 3, 2)))
+        joined = tl.join(left + right, left - right)
+        x = tl.reshape(tl.permute(joined, (0, 1, 3, 2)), (BLOCK_M, 128))
+    rotated = (x * 0.08838834764831845).to(Out.dtype.element_ty)
+    tl.store(Out + offsets, rotated, mask=valid)
+    tl.store(Partial + pid, tl.max(tl.abs(rotated.to(tl.float32)), axis=None))
+
+
 _mha_v4_per_tensor_amax_repr = make_kernel_repr(
     "mha_v4_per_tensor_amax_kernel",
     [
