@@ -8,6 +8,7 @@ from aiter.ops.triton.quant.fused_fp8_quant import (
     fused_flatten_fp8_group_quant,
     fused_reduce_act_mul_fp8_group_quant,
     fused_reduce_rms_fp8_group_quant,
+    fused_rms_add_rms_fp8_group_quant,
     fused_rms_fp8_group_quant,
     fused_rms_fp8_per_tensor_static_quant,
     fused_silu_mul_fp8_per_tensor_static_quant,
@@ -830,3 +831,93 @@ def test_silu_mul_quant_fuse(m, n):
     fp8_x = triton_silu_mul_fp8_quantization_fuse(x, x_scale, rocm_fp8_dtype)
 
     assertAllclose(fp8_x.to(torch.float32), fp8_x_ref.to(torch.float32))
+
+
+def run_torch_rms_add_rms_fp8_group_quant(
+    x, res, w1, eps1, w2, eps2, scale, dtype_quant, group_size
+):
+    y = rmsnorm(x.float(), w1.float(), eps1).to(x.dtype)
+    r = y.float() + res.float()
+    if scale is not None:
+        r = r * scale.float()
+    r = r.to(x.dtype)
+    z = rmsnorm(r.float(), w2.float(), eps2)
+    return per_token_fp8_group_quant(z, dtype_quant, group_size), r
+
+
+@pytest.mark.parametrize("M", [1, 6, 32, 256, 1024])
+@pytest.mark.parametrize("N", [128, 2048, 5376, 7168])
+@pytest.mark.parametrize("with_scale", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_rms_add_rms_fp8_group_quant(M: int, N: int, with_scale: bool, dtype):
+    torch.manual_seed(0)
+    group_size = 128
+    dtype_quant = aiter.dtypes.fp8
+    x = torch.randn((M, N), dtype=dtype, device="cuda") * 4
+    res = torch.randn((M, N), dtype=dtype, device="cuda") * 10
+    # Gemma 4 norm weights are applied as is and span about -6 to 900
+    w1 = (torch.rand((N,), device="cuda") * 20).to(dtype)
+    w2 = (torch.rand((N,), device="cuda") ** 4 * 400 - 2).to(dtype)
+    scale = (torch.rand((1,), device="cuda") + 0.05).to(dtype) if with_scale else None
+
+    (q_torch, s_torch), res_torch = run_torch_rms_add_rms_fp8_group_quant(
+        x, res, w1, 1e-6, w2, 1e-6, scale, dtype_quant, group_size
+    )
+    (q_triton, s_triton), res_triton = fused_rms_add_rms_fp8_group_quant(
+        x,
+        res,
+        w1,
+        1e-6,
+        w2,
+        1e-6,
+        scale=scale,
+        group_size=group_size,
+        dtype_quant=dtype_quant,
+    )
+
+    assert res_triton.dtype == dtype and q_triton.dtype == dtype_quant
+    assert s_triton.shape == (M, (N + group_size - 1) // group_size)
+    torch.testing.assert_close(res_torch, res_triton, atol=0.1, rtol=0.02)
+    # the reference's reductions run in another order: a residual 1 ulp apart
+    # can move an FP8 value by one e4m3 step (at most 1/8 relative), rarely
+    up_torch = upcast(q_torch, s_torch, dtype=torch.float32, group_size=group_size)
+    up_triton = upcast(q_triton, s_triton, dtype=torch.float32, group_size=group_size)
+    torch.testing.assert_close(up_torch, up_triton, atol=0.1, rtol=0.13)
+    flips = (q_torch.view(torch.uint8) != q_triton.view(torch.uint8)).float().mean()
+    assert flips.item() < 1e-3
+
+    # the second half is fused_rms_fp8_group_quant on the new residual, bit for bit
+    (q_ref, s_ref), _, _, _ = fused_rms_fp8_group_quant(
+        res_triton, w2, 1e-6, group_size=group_size, dtype_quant=dtype_quant
+    )
+    assert torch.equal(q_ref.view(torch.uint8), q_triton.view(torch.uint8))
+    assert torch.equal(s_ref, s_triton)
+
+
+def test_fused_rms_add_rms_fp8_group_quant_strided_and_empty():
+    group_size = 128
+    dtype_quant = aiter.dtypes.fp8
+    N = 5376
+    wide = torch.randn((64, N + 128), dtype=torch.bfloat16, device="cuda")
+    x = wide[:, :N]
+    res = torch.randn((64, N), dtype=torch.bfloat16, device="cuda")
+    w1 = torch.rand((N,), dtype=torch.bfloat16, device="cuda")
+    w2 = torch.rand((N,), dtype=torch.bfloat16, device="cuda")
+    (q, s), r = fused_rms_add_rms_fp8_group_quant(x, res, w1, 1e-6, w2, 1e-6)
+    (q_c, s_c), r_c = fused_rms_add_rms_fp8_group_quant(
+        x.contiguous(), res, w1, 1e-6, w2, 1e-6
+    )
+    assert torch.equal(r, r_c) and torch.equal(s, s_c)
+    assert torch.equal(q.view(torch.uint8), q_c.view(torch.uint8))
+
+    (q, s), r = fused_rms_add_rms_fp8_group_quant(
+        x[:0],
+        res[:0],
+        w1,
+        1e-6,
+        w2,
+        1e-6,
+        group_size=group_size,
+        dtype_quant=dtype_quant,
+    )
+    assert q.shape == (0, N) and s.shape == (0, N // group_size) and r.shape == (0, N)

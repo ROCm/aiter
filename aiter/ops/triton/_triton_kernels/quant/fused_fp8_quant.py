@@ -995,3 +995,93 @@ def _fused_silu_mul_fp8_per_tensor_static_quant_kernel(
         quant_fp8_out.to(out_fp8_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+_fused_rms_add_rms_fp8_group_quant_repr = make_kernel_repr(
+    "_fused_rms_add_rms_fp8_group_quant_kernel",
+    [
+        "BLOCK_SIZE_N",
+        "QUANT_BLOCK_SIZE",
+        "HAS_SCALE",
+    ],
+)
+
+
+@triton.jit(repr=_fused_rms_add_rms_fp8_group_quant_repr)
+def _fused_rms_add_rms_fp8_group_quant_kernel(
+    inp_ptr,
+    res_ptr,
+    weight1_ptr,
+    weight2_ptr,
+    scale_ptr,
+    out_res_ptr,
+    out_fp8_ptr,
+    out_bs_ptr,
+    eps1,
+    eps2,
+    n_cols,
+    inp_row_stride,
+    res_row_stride,
+    out_res_row_stride,
+    out_fp8_row_stride,
+    out_bs_row_stride,
+    BLOCK_SIZE_N: tl.constexpr,
+    QUANT_BLOCK_SIZE: tl.constexpr,
+    DTYPE_MAX: tl.constexpr,
+    DTYPE_MIN: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+):
+    """One row per program: the sandwich-norm block boundary of Gemma-style
+    decoders with the next GEMM's input quantized.
+
+        y = rmsnorm(inp) * weight1                 (rounded to the input dtype)
+        out_res = (y + res) [* scale]              (rounded to the input dtype)
+        out_fp8, out_bs = fp8_group_quant(rmsnorm(out_res) * weight2)
+
+    Both roundings are those of the unfused ops (an RMSNorm that writes the
+    input dtype, an elementwise add), so the second half is bit for bit
+    ``_fused_rms_fp8_group_quant_kernel`` on ``out_res``.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SIZE_N)
+    mask = offs < n_cols
+
+    x = tl.load(
+        inp_ptr + row * inp_row_stride + offs,
+        mask=mask,
+        other=0.0,
+        cache_modifier=".cg",
+    ).to(tl.float32)
+    res = tl.load(
+        res_ptr + row * res_row_stride + offs,
+        mask=mask,
+        other=0.0,
+        cache_modifier=".cg",
+    ).to(tl.float32)
+    w1 = tl.load(weight1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    y = _rmsmorm_op(x, w1, n_cols, eps1)
+    y = y.to(out_res_ptr.dtype.element_ty).to(tl.float32)
+    r = y + res
+    if HAS_SCALE:
+        r = r * tl.load(scale_ptr).to(tl.float32)
+    r = r.to(out_res_ptr.dtype.element_ty)
+    tl.store(out_res_ptr + row * out_res_row_stride + offs, r, mask=mask)
+
+    w2 = tl.load(weight2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    norm = _rmsmorm_op(r.to(tl.float32), w2, n_cols, eps2)
+    out_fp8, out_bs = _fp8_quant_op(
+        norm, 1, BLOCK_SIZE_N, QUANT_BLOCK_SIZE, DTYPE_MAX, DTYPE_MIN
+    )
+    out_fp8 = tl.ravel(out_fp8)
+    out_bs = tl.ravel(out_bs)
+    tl.store(
+        out_fp8_ptr + row * out_fp8_row_stride + offs,
+        out_fp8.to(out_fp8_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    g = tl.arange(0, BLOCK_SIZE_N // QUANT_BLOCK_SIZE)
+    tl.store(
+        out_bs_ptr + row * out_bs_row_stride + g,
+        out_bs,
+        mask=g < (n_cols + QUANT_BLOCK_SIZE - 1) // QUANT_BLOCK_SIZE,
+    )

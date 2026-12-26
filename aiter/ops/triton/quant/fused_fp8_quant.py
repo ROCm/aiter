@@ -10,6 +10,7 @@ from aiter.ops.triton._triton_kernels.quant.fused_fp8_quant import (
     _fused_flatten_fp8_group_quant_kernel,
     _fused_reduce_act_mul_fp8_group_quant,
     _fused_reduce_rms_fp8_group_quant_kernel,
+    _fused_rms_add_rms_fp8_group_quant_kernel,
     _fused_rms_fp8_group_quant_kernel,
     _fused_rms_fp8_per_tensor_static_quant_kernel,
     _fused_silu_mul_fp8_per_tensor_static_quant_kernel,
@@ -1052,3 +1053,96 @@ def fused_silu_mul_fp8_per_tensor_static_quant(
     )
 
     return out_fp8
+
+
+def fused_rms_add_rms_fp8_group_quant(
+    inp: torch.Tensor,
+    res: torch.Tensor,
+    weight1: torch.Tensor,
+    epsilon1: float,
+    weight2: torch.Tensor,
+    epsilon2: float,
+    scale: torch.Tensor | None = None,
+    group_size: int = 128,
+    dtype_quant=fp8_dtype,
+):
+    """
+    The sandwich-norm block boundary of Gemma-style decoders (a norm after
+    each sub-block, a residual add, the next sub-block's input norm) with the
+    next GEMM's input quantized per 1 x group_size, in one pass over each row:
+        1. y = RMSNorm(inp) * weight1, rounded to inp's dtype
+        2. out_res = (y + res) [* scale], rounded to inp's dtype: the new residual
+        3. out_fp8, out_bs = per-group FP8 quant of RMSNorm(out_res) * weight2
+
+    The roundings are those of the unfused ops, so (out_fp8, out_bs) is bit for
+    bit ``fused_rms_fp8_group_quant(out_res, weight2, epsilon2, ...)``; the
+    common unfused path runs three kernels (RMSNorm, add, RMSNorm + quant).
+
+    Key parameters:
+    - inp: the sub-block's output, shape (M, N), unit column stride.
+    - res: the residual, shape (M, N), unit column stride.
+    - weight1, weight2: the two norms' weights, shape (N,), applied as is.
+    - scale: optional one-element tensor multiplied into the new residual
+      (Gemma 4's per-layer scalar at the end of a decoder layer).
+
+    Returns:
+    - (out_fp8, out_bs): the quantized input of the next GEMM, shapes (M, N)
+      and (M, cdiv(N, group_size)) (row-major scales).
+    - out_res: the new residual, shape (M, N), inp's dtype.
+    """
+    _LOGGER.info(
+        f"FUSED_RMS_ADD_RMS_FP8_GROUP_QUANT: inp={tuple(inp.shape)} res={tuple(res.shape)}"
+    )
+    M, N = inp.shape
+    assert res.shape == (M, N), "inp and res must have the same shape"
+    assert inp.stride(1) == 1 and res.stride(1) == 1, "rows must be contiguous"
+    assert weight1.shape == (N,) and weight2.shape == (N,)
+    BLOCK_SIZE_N = max(triton.next_power_of_2(N), group_size)
+    out_res = torch.empty((M, N), dtype=inp.dtype, device=inp.device)
+    out_fp8 = torch.empty((M, N), dtype=dtype_quant, device=inp.device)
+    out_bs = torch.empty(
+        (M, (N + group_size - 1) // group_size), dtype=torch.float32, device=inp.device
+    )
+    if M == 0:
+        return (out_fp8, out_bs), out_res
+
+    if BLOCK_SIZE_N <= 512:
+        num_warps = 1
+    elif BLOCK_SIZE_N <= 2048:
+        num_warps = 4
+    elif BLOCK_SIZE_N <= 4096:
+        num_warps = 8
+    else:
+        num_warps = 16
+
+    DTYPE_MAX = (
+        torch.finfo(out_fp8.dtype).max
+        if torch.is_floating_point(out_fp8)
+        else torch.iinfo(out_fp8.dtype).max
+    )
+
+    _fused_rms_add_rms_fp8_group_quant_kernel[(M,)](
+        inp,
+        res,
+        weight1,
+        weight2,
+        scale if scale is not None else weight1,
+        out_res,
+        out_fp8,
+        out_bs,
+        epsilon1,
+        epsilon2,
+        N,
+        inp.stride(0),
+        res.stride(0),
+        out_res.stride(0),
+        out_fp8.stride(0),
+        out_bs.stride(0),
+        BLOCK_SIZE_N=BLOCK_SIZE_N,
+        QUANT_BLOCK_SIZE=group_size,
+        DTYPE_MAX=DTYPE_MAX,
+        DTYPE_MIN=-DTYPE_MAX,
+        HAS_SCALE=scale is not None,
+        num_warps=num_warps,
+    )
+    return (out_fp8, out_bs), out_res
