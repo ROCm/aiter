@@ -15,6 +15,7 @@ import aiter.fused_moe as fm
 import aiter.moev2.segments.sort as sorting
 from aiter import dtypes
 from aiter.fused_moe import fused_topk, moe_sorting
+from aiter.fused_moe_bf16_asm import moe_sorting_ck
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -999,6 +1000,71 @@ def _apply_routing_case(topk_ids, topk_weights, routing_case):
         raise ValueError(f"unknown routing case: {routing_case}")
 
 
+def _non_contiguous_views(t):
+    """Views equal to `t` whose storage also holds other rows' values."""
+    other = t.roll(1, 0)
+    return {
+        "column slice": torch.cat([t, other], 1)[:, : t.shape[1]],
+        "column step": torch.stack([t, other], 2).flatten(1)[:, ::2],
+        "row step": torch.stack([t, other], 1).flatten(0, 1)[::2],
+        "transpose": t.t().contiguous().t(),
+    }
+
+
+def test_moe_sorting_non_contiguous_inputs():
+    """Strided topk_ids, topk_weights and expert_mask sort as their contiguous copies do."""
+    gfx = get_gfx_runtime()
+    if gfx not in SUPPORTED_GFX:
+        aiter.logger.warning("moe_sorting unsupported on %s; skipping", gfx)
+        return
+
+    token, E, topk, model_dim, dtype = 64, 128, 8, 128, dtypes.bf16
+    topk_ids, topk_weights, mask, _ = _build_moe_sorting_inputs(
+        token, model_dim, E, topk, dtype, True, padding_extra=0
+    )
+    weight_views = _non_contiguous_views(topk_weights)
+    cases = {}
+    for name, ids in _non_contiguous_views(topk_ids).items():
+        weights = weight_views[name]
+        cases[f"topk_ids {name}"] = (ids, topk_weights, None)
+        cases[f"topk_weights {name}"] = (topk_ids, weights, None)
+        cases[f"both {name}"] = (ids, weights, None)
+    # One rank's column of an [experts, ranks] table.
+    mask_view = torch.stack([mask, 1 - mask], 1)[:, 0]
+    cases["expert_mask"] = (topk_ids, topk_weights, mask_view)
+
+    def sort(sorter, ids, weights, mask):
+        ids, weights, experts, valid, _ = sorter(
+            ids, weights, E, model_dim, dtype, expert_mask=mask
+        )
+        rows = valid[0].item()
+        ids = ids[:rows]
+        # Padding rows (slot == topk) hold no weight.
+        weights = weights[:rows].where(ids >> 24 < topk, 0)
+        return ids, weights, experts[: rows // BLOCK_SIZE_M], valid
+
+    failures = []
+    flags = sorting._USE_CK_MOE_SORTING, sorting._USE_FLYDSL_MOE_SORTING
+    try:
+        for backend, sorter in (
+            ("opus", moe_sorting),
+            ("ck", moe_sorting),
+            ("flydsl", moe_sorting),
+            ("auto", moe_sorting_ck),
+        ):
+            set_moe_sorting_backend(backend)
+            refs = [sort(sorter, topk_ids, topk_weights, m) for m in (None, mask)]
+            for case, args in cases.items():
+                assert not all(t is None or t.is_contiguous() for t in args), case
+                out = sort(sorter, *args)
+                ref = refs[args[2] is not None]
+                if not all(map(torch.equal, out, ref)):
+                    failures.append(f"{sorter.__name__}[{backend}] {case}")
+    finally:
+        sorting._USE_CK_MOE_SORTING, sorting._USE_FLYDSL_MOE_SORTING = flags
+    assert not failures, f"wrong sort of a non-contiguous input: {failures}"
+
+
 @benchmark()
 def test_moe_sorting(
     dtype,
@@ -1604,6 +1670,7 @@ def main():
     test_moe_sorting_opus_repeated_experts()
     test_moe_sorting_opus_topk_limit()
     test_moe_sorting_opus_rejects_short_workspace()
+    test_moe_sorting_non_contiguous_inputs()
     for dtype in args.dtype:
         test_moe_sorting_opus_aux_outputs(dtype, args.model_dim)
         test_moe_sorting_opus_local_ids_large_expert_auto(dtype, args.model_dim)

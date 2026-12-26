@@ -1148,6 +1148,8 @@ def moe_smooth_per_token_scaled_quant(
     is_moe_stage1 = input.numel() != out.numel()
     M = input.shape[0]
     if is_moe_stage1 and local_expert_hash is not None and M < cu_num * 8:
+        # Both kernels read packed [M, topk] ids and ignore strides.
+        topk_ids = topk_ids.contiguous()
         if is_balanced:
             moe_smooth_per_token_scaled_quant_v1(
                 out,
