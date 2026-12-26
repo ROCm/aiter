@@ -17,6 +17,7 @@ import torch
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from .fmha_dense.fmha_dense_config import PIPELINES, WAVE
@@ -26,6 +27,7 @@ LOG2E = math.log2(math.e)
 LN2 = math.log(2.0)
 
 
+@aot_factory("fmha_dense_fwd")
 @functools.lru_cache(maxsize=256)
 def build_dense_fwd(
     num_heads: int,
@@ -54,7 +56,7 @@ def build_dense_fwd(
     aligned: bool,
     dropout_p: float,
     store_rand: bool,
-    device_index: int,  # Keep the JitFunction's own HIP module cache per device.
+    device: torch.device,  # Keep the JitFunction's own HIP module cache per device.
     per_head_scales: tuple[bool, bool, bool] | None = None,
     fp32_output: bool = False,
     signed_scores: bool = False,

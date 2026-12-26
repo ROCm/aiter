@@ -6,15 +6,19 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import aiter_build_input_hash as inputs
+import aiter_reuse_main_wheel as reuse
 from aiter_codegen_digest import without_root
 
 SCRIPT = Path(__file__).resolve().parent / "aiter_build_input_hash.py"
@@ -398,11 +402,216 @@ def check_digest(tmp: Path) -> None:
         check(build_repo, archs, False)
 
 
+def setenv(values: dict[str, str]):
+    old = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+
+    def restore() -> None:
+        for key, value in old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    return restore
+
+
+def check_reuse_record_lookup(tmp: Path) -> None:
+    reuse_dir = tmp / "reuse-record"
+    reuse_dir.mkdir()
+    wanted = "a" * 64
+    commit = "b" * 40
+    base = "c" * 40
+    record = {
+        "build_input_hash": wanted,
+        "commit": commit,
+        "python_tag": "cp312",
+        "gpu_archs": ["gfx942", "gfx950"],
+        "wheel_name": "amd_aiter-0.1-cp312-cp312-linux_x86_64.whl",
+        "env": {},
+        "codegen": {},
+    }
+    wheel = {
+        "build_input_hash": wanted,
+        "wheel_name": record["wheel_name"],
+        "wheel_url": "https://example.invalid/amd_aiter.whl",
+        "wheel_sha256": "d" * 64,
+        "build_input_record": record,
+    }
+
+    def fake_get_json(url: str, *, token: str | None = None, timeout: int = 60):
+        del token, timeout
+        if url.endswith(
+            "/actions/workflows/aiter-test.yaml/runs?branch=main&event=push&status=success&per_page=50"
+        ):
+            return {
+                "workflow_runs": [
+                    {"id": 1, "head_sha": "e" * 40},
+                    {"id": 2, "head_sha": commit},
+                ]
+            }
+        if url.endswith(f"/compare/{'e' * 40}...{base}"):
+            return {"status": "diverged"}
+        if url.endswith(f"/compare/{commit}...{base}"):
+            return {"status": "ahead"}
+        if url == "https://example.invalid/index/commits/" + commit + "/latest.json":
+            return {"wheels": {"cp312": wheel}}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    restore_env = setenv(
+        {
+            "GITHUB_API_URL": "https://api.example.invalid",
+            "GITHUB_REPOSITORY": "ROCm/aiter",
+            "GH_TOKEN": "token",
+            "BUILD_INPUT_HASH": wanted,
+            "PR_BASE_SHA": base,
+            "PYTHON_VERSION": "3.12",
+            "AITER_MAIN_WHEEL_INDEX": "https://example.invalid/index",
+        }
+    )
+    old_get_json = reuse.get_json
+    try:
+        reuse.get_json = fake_get_json
+        if not reuse.find_embedded_record(reuse_dir):
+            raise AssertionError("matching embedded record was not found")
+        found = json.loads((reuse_dir / "record.json").read_text())
+        if found["commit"] != commit or found["wheel_sha256"] != wheel["wheel_sha256"]:
+            raise AssertionError(f"wrong embedded record written: {found}")
+    finally:
+        reuse.get_json = old_get_json
+        restore_env()
+
+
+def check_reuse_record_lookup_rejects_bad_candidates(tmp: Path) -> None:
+    wanted = "a" * 64
+    base = "c" * 40
+
+    def run_case(wheel: dict | None, *, ancestor: bool = True) -> None:
+        reuse_dir = (
+            tmp / f"reuse-record-bad-{len(list(tmp.glob('reuse-record-bad-*')))}"
+        )
+        reuse_dir.mkdir()
+        commit = "b" * 40
+
+        def fake_get_json(url: str, *, token: str | None = None, timeout: int = 60):
+            del token, timeout
+            if url.endswith(
+                "/actions/workflows/aiter-test.yaml/runs?branch=main&event=push&status=success&per_page=50"
+            ):
+                return {"workflow_runs": [{"id": 2, "head_sha": commit}]}
+            if url.endswith(f"/compare/{commit}...{base}"):
+                return {"status": "ahead" if ancestor else "diverged"}
+            if (
+                url
+                == "https://example.invalid/index/commits/" + commit + "/latest.json"
+            ):
+                return {"wheels": {"cp312": wheel} if wheel is not None else {}}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        restore_env = setenv(
+            {
+                "GITHUB_API_URL": "https://api.example.invalid",
+                "GITHUB_REPOSITORY": "ROCm/aiter",
+                "GH_TOKEN": "token",
+                "BUILD_INPUT_HASH": wanted,
+                "PR_BASE_SHA": base,
+                "PYTHON_VERSION": "3.12",
+                "AITER_MAIN_WHEEL_INDEX": "https://example.invalid/index",
+            }
+        )
+        old_get_json = reuse.get_json
+        try:
+            reuse.get_json = fake_get_json
+            if reuse.find_embedded_record(reuse_dir):
+                raise AssertionError(f"bad candidate was accepted: {wheel}")
+            if (reuse_dir / "record.json").exists():
+                raise AssertionError("bad candidate wrote record.json")
+        finally:
+            reuse.get_json = old_get_json
+            restore_env()
+
+    base_record = {
+        "build_input_hash": wanted,
+        "commit": "b" * 40,
+        "python_tag": "cp312",
+        "gpu_archs": ["gfx942", "gfx950"],
+        "wheel_name": "amd_aiter-0.1-cp312-cp312-linux_x86_64.whl",
+        "env": {},
+        "codegen": {},
+    }
+    good_wheel = {
+        "build_input_hash": wanted,
+        "wheel_name": base_record["wheel_name"],
+        "wheel_url": "https://example.invalid/amd_aiter.whl",
+        "wheel_sha256": "d" * 64,
+        "build_input_record": base_record,
+    }
+    hash_mismatch = {**good_wheel, "build_input_hash": "1" * 64}
+    missing_record = {k: v for k, v in good_wheel.items() if k != "build_input_record"}
+    wheel_name_mismatch = {
+        **good_wheel,
+        "build_input_record": {**base_record, "wheel_name": "other.whl"},
+    }
+
+    for wheel, ancestor in (
+        (good_wheel, False),
+        (hash_mismatch, True),
+        (missing_record, True),
+        (wheel_name_mismatch, True),
+        (None, True),
+    ):
+        run_case(wheel, ancestor=ancestor)
+
+
+def check_reuse_wheel_extract(tmp: Path) -> None:
+    reuse_dir = tmp / "reuse-wheel"
+    so_dir = reuse_dir / "so"
+    so_dir.mkdir(parents=True)
+    index = tmp / "index"
+    index.mkdir()
+    wheel_name = "amd_aiter-0.1-cp312-cp312-linux_x86_64.whl"
+    wheel_path = index / wheel_name
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        for idx in range(10):
+            zf.writestr(f"aiter/jit/module_{idx}.so", f"so {idx}")
+    digest = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
+    wanted = "f" * 64
+    record = {
+        "build_input_hash": wanted,
+        "commit": "1" * 40,
+        "python_tag": "cp312",
+        "gpu_archs": ["gfx942", "gfx950"],
+        "wheel_name": wheel_name,
+        "wheel_url": f"{index.as_uri()}/{wheel_name}",
+        "wheel_sha256": digest,
+    }
+    restore_env = setenv(
+        {
+            "AITER_MAIN_WHEEL_INDEX": index.as_uri(),
+            "BUILD_INPUT_HASH": wanted,
+            "PYTHON_VERSION": "3.12",
+            "GPU_ARCHS": "gfx950",
+        }
+    )
+    try:
+        if reuse.validate_and_extract_wheel(record, reuse_dir) != record["commit"]:
+            raise AssertionError("wrong wheel commit returned")
+        extracted = sorted(path.name for path in so_dir.glob("*.so"))
+        if extracted != [f"module_{idx}.so" for idx in range(10)]:
+            raise AssertionError(f"wrong kernels extracted: {extracted}")
+    finally:
+        restore_env()
+
+
 def main() -> int:
     check_checkout()
     with tempfile.TemporaryDirectory() as tmp:
-        check_hash(Path(tmp).resolve())
-        check_digest(Path(tmp).resolve())
+        root = Path(tmp).resolve()
+        check_hash(root)
+        check_digest(root)
+        check_reuse_record_lookup(root)
+        check_reuse_record_lookup_rejects_bad_candidates(root)
+        check_reuse_wheel_extract(root)
     print("aiter_build_input_hash selftest passed")
     return 0
 
