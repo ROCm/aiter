@@ -359,9 +359,10 @@ class QuickAllReduce:
         return self._fly_ar is not None and self._fly_ar.should_fly_ar(inp)
 
     def should_quick_allreduce(self, inp: torch.Tensor):
-        """
-        Check if quickreduce is available
-        """
+        """Whether quick reduce takes *inp*. Not by its alignment: the FlyDSL
+        backend copies an unaligned input. The HIP kernel's check of weak
+        contiguity (is_weak_contiguous) reads the storage size and offset, so
+        two views of one layout can still get different answers."""
         if self.disabled:
             return False
         return self._should_fly(inp) or self._should_hip(inp)

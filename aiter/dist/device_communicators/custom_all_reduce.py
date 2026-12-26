@@ -52,12 +52,16 @@ from .rocm_version import get_rocm_version
 # checked at import time.
 try:
     from aiter.ops.flydsl import allreduce_policy as fly_policy
-    from aiter.ops.flydsl.comm_collectives_host_shared import eligible_payload_bytes
+    from aiter.ops.flydsl.comm_collectives_host_shared import (
+        aligned_payload,
+        eligible_payload_bytes,
+    )
     from aiter.ops.flydsl.one_shot_allreduce import OneShotAllReduce
 
     _FLY_IMPORT_OK = True
 except Exception:  # noqa: BLE001
     fly_policy = None
+    aligned_payload = None
     eligible_payload_bytes = None
     OneShotAllReduce = None
     _FLY_IMPORT_OK = False
@@ -386,6 +390,8 @@ def _lamport_aligned(t: torch.Tensor) -> torch.Tensor:
     another path than its peers and hang them. So such a rank copies the
     operand instead, which its peers never see. (The all-gather does the same
     in C++, into the registered pool, as that also covers an aliased input.)
+    all_reduce_add, all_gather_lastdim_add and the captured custom_all_to_all
+    copy their operands the same way.
     """
     return t if t.data_ptr() % 16 == 0 else t.clone()
 
@@ -2400,12 +2406,9 @@ class CustomAllreduce:
         # custom_all_reduce.cu), so fp16 with it is left to all_reduce
         if not use_new or (open_fp8_quant and inp.dtype == torch.float16):
             return False
-        # The FlyDSL gates look at the address. all_reduce would see the sum,
-        # a fresh 16B-aligned tensor, so they see one too.
-        probe = inp if inp.data_ptr() % 16 == 0 else torch.empty_like(inp)
         return (
-            self.should_custom_plain_ar(probe, prefill_support)
-            and not self._should_fly_oneshot(probe, use_new, open_fp8_quant)
+            self.should_custom_plain_ar(inp, prefill_support)
+            and not self._should_fly_oneshot(inp, use_new, open_fp8_quant)
             and ops.lamportKernel(self._ptr, inp.numel()) != 0
         )
 
@@ -2613,7 +2616,10 @@ class CustomAllreduce:
     def _should_fly_oneshot(
         self, inp: torch.Tensor, use_new: bool, open_fp8_quant: bool
     ) -> bool:
-        """Whether the FlyDSL one-shot should serve *inp*. Never raises."""
+        """Whether the FlyDSL one-shot should serve *inp*. Never raises.
+
+        Not by its address (eligible_payload_bytes), so every rank decides the
+        same; custom_all_reduce copies an unaligned input instead."""
 
         if self._fly_oneshot is None:
             return False
@@ -3152,7 +3158,7 @@ class CustomAllreduce:
             return self.lamport_all_reduce(input, *route)
         if self._should_fly_oneshot(input, use_new, open_fp8_quant):
             out = torch.empty_like(input)
-            self._fly_oneshot.allreduce(input, out)
+            self._fly_oneshot.allreduce(aligned_payload(input), out)
             return out
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
@@ -3183,6 +3189,9 @@ class CustomAllreduce:
         return self._ops_all_reduce_add is not None
 
     def should_custom_ar_add(self, inp: torch.Tensor, addend: torch.Tensor) -> bool:
+        """Whether custom_all_reduce_add takes (inp, addend). Not by their
+        addresses, so every rank decides the same: all_reduce_add copies an
+        unaligned operand."""
         # The kernels index both inputs by flat offset, so their layouts must
         # match; weak contiguity would admit e.g. a transposed addend.
         return (
@@ -3192,8 +3201,6 @@ class CustomAllreduce:
             and addend.dtype == inp.dtype
             and inp.is_contiguous()
             and addend.is_contiguous()
-            and inp.data_ptr() % 16 == 0
-            and addend.data_ptr() % 16 == 0
         )
 
     def all_reduce_add(
@@ -3209,7 +3216,8 @@ class CustomAllreduce:
 
         Neither input needs to be IPC-registered: the small-message kernels
         read them locally, and the other paths stage the sum into the
-        pre-registered input buffer. inp, addend and out must be contiguous.
+        pre-registered input buffer. inp, addend and out must be contiguous;
+        an unaligned inp or addend is copied.
         """
         if out is None:
             out = torch.empty_like(inp, memory_format=torch.contiguous_format)
@@ -3222,8 +3230,8 @@ class CustomAllreduce:
             )
         self._ops_all_reduce_add(
             self._ptr,
-            inp,
-            addend,
+            _lamport_aligned(inp),
+            _lamport_aligned(addend),
             out,
             use_new,
             open_fp8_quant,
@@ -3402,7 +3410,9 @@ class CustomAllreduce:
         return out
 
     def should_custom_ag_lastdim_add(self, inp: torch.Tensor) -> bool:
-        """Whether all_gather_lastdim_add can run on this [rows, n] shard."""
+        """Whether all_gather_lastdim_add can run on this [rows, n] shard. Not
+        by its address, so every rank decides the same: all_gather_lastdim_add
+        copies an unaligned operand."""
         if self.disabled or self._ops_all_gather_lastdim_add is None:
             return False
         if self.world_size not in (2, 4, 8):
@@ -3413,7 +3423,7 @@ class CustomAllreduce:
             return False
         if inp.dim() != 2 or not inp.is_contiguous():
             return False
-        if inp.shape[1] % 8 != 0 or inp.data_ptr() % 16 != 0:
+        if inp.shape[1] % 8 != 0:
             return False
         return inp.numel() * inp.element_size() <= self.max_size
 
@@ -3428,7 +3438,9 @@ class CustomAllreduce:
         launch (the add3 double rounding), for 2D [rows, n] shards. Under graph
         capture with enable_register_for_capturing, inp is read in place
         (capture registers it); otherwise it is staged into the registered
-        input pool first."""
+        input pool first. The kernel moves 16B packs: an unaligned inp, add_b
+        or add_c is copied, and an unaligned out is written through an aligned
+        tensor and copied back."""
         if self.disabled or self._ops_all_gather_lastdim_add is None:
             raise RuntimeError(
                 "all_gather_lastdim_add is unavailable on this communicator; "
@@ -3451,24 +3463,28 @@ class CustomAllreduce:
             )
         if inp.numel() == 0:
             return out
-        for t in (inp, add_b, add_c, out):
-            assert (
-                t is None or t.data_ptr() % 16 == 0
-            ), "all_gather_lastdim_add expects 16-byte aligned tensors"
         assert out.data_ptr() not in (
             add_b.data_ptr(),
             add_c.data_ptr() if add_c is not None else None,
         ), "all_gather_lastdim_add does not support out aliasing add_b or add_c"
+        # Checked on the caller's inp: a copy made inside the capture is
+        # IPC-exportable, so the check would pass on a rank that copied and
+        # raise on its peers.
         registered = (
             self._IS_CAPTURING
             and torch.cuda.is_current_stream_capturing()
             and self._capture_registered(inp)
         )
+        inp, add_b = _lamport_aligned(inp), _lamport_aligned(add_b)
+        add_c = None if add_c is None else _lamport_aligned(add_c)
+        dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
         reg = 0 if registered else self._pool["input"].data_ptr
         reg_bytes = 0 if registered else self._pool["input"].max_size
         self._ops_all_gather_lastdim_add(
-            self._ptr, inp, out, add_b, add_c, reg, reg_bytes
+            self._ptr, inp, dst, add_b, add_c, reg, reg_bytes
         )
+        if dst is not out:
+            out.copy_(dst)
         return out
 
     def all_gather_unreg(
@@ -3576,7 +3592,13 @@ class CustomAllreduce:
         """True iff `custom_all_to_all` can take (inp, scales): contiguous 2D
         matrices of the same row count, a multiple of world_size, with 16-byte
         rows, that fit the registered pool (staged one after the other at 16-byte
-        boundaries)."""
+        boundaries).
+
+        With `registered=True`, inputs that start at a 16-byte boundary instead.
+        That is the caller's precondition: peers read the inputs in place at the
+        same pool offset on every rank (`input_buffer`), so they cannot be
+        copied. A rank whose input breaks it answers False while its peers
+        answer True."""
         if not self._a2a_transport_ok():
             return False
         mats = [inp] if scales is None else [inp, scales]
@@ -3638,7 +3660,9 @@ class CustomAllreduce:
                            shape [rows, world_size * C].
         gather_last=False: out[r * rows + row, c], shape [world_size * rows, C].
         `registered=True`: the inputs are views from `input_buffer` (or other
-        registered tensors) and are not copied.
+        registered tensors) at the same 16-byte-aligned offset on every rank.
+        Peers read them in place, so they are not copied. A rank whose input
+        breaks that precondition gets None while its peers launch.
         """
         if not self.should_custom_a2a(inp, scales, registered):
             return None
@@ -3659,10 +3683,19 @@ class CustomAllreduce:
         ):
             # Peers read the input in place if capture() agreed on the
             # registered path; otherwise it is staged in the pre-registered pool.
+            # The check reads the caller's tensors: a copy made inside the
+            # capture is IPC-exportable, so the check would pass on a rank that
+            # copied and raise on its peers.
             stage = not (
                 self._capture_registered(inp)
                 and (scales is None or self._capture_registered(scales))
             )
+            # In place, the C++ entry takes 16-byte-aligned inputs only, so a
+            # rank copies an unaligned one; the copy is captured and registered
+            # in its place.
+            if not stage:
+                inp = _lamport_aligned(inp)
+                scales = None if scales is None else _lamport_aligned(scales)
         pool = self._pool["input"]
 
         # The kernel moves raw bytes (16-byte uint4 packs; the dtype only enters

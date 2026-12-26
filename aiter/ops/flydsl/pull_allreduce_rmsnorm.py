@@ -42,6 +42,8 @@ from . import allreduce_policy as policy
 from .comm_collectives_host_shared import (
     _cuda_index,
     _validate_ipc_process_group,
+    aligned_destination,
+    aligned_payload,
     check_launch_outside_capture,
     launcher_loaded,
     preload_launcher,
@@ -272,7 +274,8 @@ class PullAllReduceRMSNorm:
 
     def register_graph_buffers(self) -> None:
         """Fill the rows taken since the last call with the four ranks' input addresses (a collective: the ranks
-        captured the same calls in order)."""
+        captured the same calls in order). If any rank cannot export one of its inputs, every rank raises.
+        """
         new = self._inputs[self._filled :]
         counts = IpcHeap.gather_object_list_via_broadcast(self.group, len(new))
         if len(set(counts)) != 1:
@@ -282,13 +285,28 @@ class PullAllReduceRMSNorm:
         handles: list[bytes] = []
         index: dict[int, int] = {}
         metas = []
-        for p in new:
-            base, raw = self._registry.export(p)
-            if base not in index:
-                index[base] = len(handles)
-                handles.append(raw)
-            metas.append((index[base], p - base))
-        every = IpcHeap.gather_object_list_via_broadcast(self.group, (handles, metas))
+        mine = (handles, metas)
+        try:
+            for p in new:
+                base, raw = self._registry.export(p)
+                if base not in index:
+                    index[base] = len(handles)
+                    handles.append(raw)
+                metas.append((index[base], p - base))
+        except RuntimeError as e:
+            # A rank that copied an unaligned input exports the copy, which the capture allocated and which is
+            # exportable; its peers export the caller's tensors, which may not be. A failure is sent in the exchange,
+            # so every rank raises.
+            mine = f"rank {self.rank}: {e}"
+        every = IpcHeap.gather_object_list_via_broadcast(self.group, mine)
+        failed = [x for x in every if isinstance(x, str)]
+        if failed:
+            raise RuntimeError(
+                "PullAllReduceRMSNorm: a captured input cannot be IPC-exported ("
+                + "; ".join(failed)
+                + "). Allocate every captured input inside the capture window, after expandable_segments "
+                "are turned off (issue #4174)."
+            )
         rows = torch.empty((len(new), WORLD), dtype=torch.int64)
         for r, (hs, ms) in enumerate(every):
             if r == self.rank:
@@ -317,6 +335,9 @@ class PullAllReduceRMSNorm:
     ) -> bool:
         """Whether this call is served: registered graph capture, bf16 [rows, 6144], a payload inside the window, a contiguous
         input and residual rows of 16-byte multiples; ``mxfp8``: by ``allreduce_rmsnorm_mxfp8``. Never raises.
+
+        Not by alignment: every rank must record the same calls (``register_graph_buffers``), so the
+        entry points copy an unaligned operand and write an unaligned destination through an aligned one.
         """
         if not (self._capturing and torch.cuda.is_current_stream_capturing()):
             return False
@@ -346,9 +367,6 @@ class PullAllReduceRMSNorm:
             return False
         if weight.numel() != HIDDEN or not weight.is_contiguous():
             return False
-        for t in (inp, residual_in, weight, out, residual_out):
-            if t is not None and t.data_ptr() % 16:
-                return False
         for t in (out, residual_out):
             if t is not None and (
                 t.dtype is not torch.bfloat16
@@ -511,7 +529,9 @@ class PullAllReduceRMSNorm:
         self, inp, residual_in, weight, eps, *, out=None, residual_out=None, stream=None
     ):
         """``(out, residual_out)`` of ``gemma_add_rmsnorm(all_reduce(inp), residual_in)``; only inside a registered
-        graph capture (``accepts``)."""
+        graph capture (``accepts``). The kernels take 16-byte-aligned tensors: an unaligned operand is copied and an
+        unaligned destination written through an aligned one, on the stream the kernel launches on (*stream*, or the
+        current one)."""
         if not self.accepts(inp, residual_in, weight, out, residual_out):
             raise ValueError(
                 f"PullAllReduceRMSNorm serves bf16 [1..{self.max_rows}, {HIDDEN}] calls "
@@ -521,13 +541,29 @@ class PullAllReduceRMSNorm:
             out = torch.empty_like(inp)
         if residual_out is None:
             residual_out = torch.empty_like(residual_in)
-        self._launch(inp, residual_in, weight, eps, out, residual_out, stream)
+        s = self._launch_stream(stream)
+        # On the launch stream, the copies read and write the caller's tensors in that stream's order, as the kernel
+        # alone does; their memory is freed to that stream.
+        with torch.cuda.stream(s):
+            dst = [aligned_destination(t) for t in (out, residual_out)]
+            self._launch(
+                aligned_payload(inp),
+                aligned_payload(residual_in),
+                aligned_payload(weight),
+                eps,
+                *dst,
+                s,
+            )
+            for mine, d in zip((out, residual_out), dst):
+                if d is not mine:
+                    mine.copy_(d)
         return out, residual_out
 
     def allreduce_rmsnorm_mxfp8(self, inp, residual_in, weight, eps, *, stream=None):
         """``(codes, scales, residual_out)``: the group-32 MXFP8 quant of ``allreduce_rmsnorm``'s bf16 output, E4M3
         ``[rows, 6144]`` and row-major E8M0 ``[rows, 192]``, the bytes of ``per_1x32_mx_quant_hip`` of it, in the same
-        launch; only inside a registered graph capture (``accepts``)."""
+        launch; only inside a registered graph capture (``accepts``). An unaligned operand is copied on the stream the
+        kernel launches on (*stream*, or the current one)."""
         if not self.accepts(inp, residual_in, weight, mxfp8=True):
             raise ValueError(
                 f"PullAllReduceRMSNorm serves bf16 [1..{self.max_rows}, {HIDDEN}] calls "
@@ -537,21 +573,42 @@ class PullAllReduceRMSNorm:
         codes = torch.empty(rows, HIDDEN, dtype=fp8, device=inp.device)
         scales = torch.empty(rows, HIDDEN // 32, dtype=fp8_e8m0, device=inp.device)
         residual_out = torch.empty_like(residual_in)
-        self._launch(
-            inp, residual_in, weight, eps, codes, residual_out, stream, scales=scales
-        )
+        s = self._launch_stream(stream)
+        with torch.cuda.stream(s):  # as in allreduce_rmsnorm
+            self._launch(
+                aligned_payload(inp),
+                aligned_payload(residual_in),
+                aligned_payload(weight),
+                eps,
+                codes,
+                residual_out,
+                s,
+                scales=scales,
+            )
         return codes, scales, residual_out
+
+    def _launch_stream(self, stream) -> torch.cuda.Stream:
+        """The torch stream that *stream* names: the current one for None; else the stream ``Stream`` passes the
+        kernel (a ``Stream``'s value; None for the default stream, an ``int`` handle, or an object with
+        ``cuda_stream``)."""
+        if stream is None:
+            return torch.cuda.current_stream(self._device_index)
+        raw = stream.value if isinstance(stream, Stream) else stream
+        if isinstance(raw, torch.cuda.Stream):
+            return raw
+        handle = 0 if raw is None else raw if isinstance(raw, int) else raw.cuda_stream
+        if handle == 0:
+            return torch.cuda.default_stream(self._device_index)
+        return torch.cuda.ExternalStream(handle, device=self._device_index)
 
     def _launch(
         self, inp, residual_in, weight, eps, out, residual_out, stream, scales=None
     ):
+        """Launch on the torch stream *stream*."""
         rows = inp.shape[0]
         launch, bufoff, cntoff = self._launcher(rows, scales is not None)
         check_launch_outside_capture(launch, owner="PullAllReduceRMSNorm")
-        if stream is None:
-            stream = Stream(torch.cuda.current_stream(self._device_index))
-        elif not isinstance(stream, Stream):
-            stream = Stream(stream)
+        stream = Stream(stream)
         args = self._args(
             bufoff,
             cntoff,
