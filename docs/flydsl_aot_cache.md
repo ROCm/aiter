@@ -206,6 +206,11 @@ waits for it, and looks the entry up again; a key the replay does not cover
 is built at its launch, as before. The serving process never enters
 `COMPILE_ONLY`. On unless `AITER_FLYDSL_AOT_WARM_UP=0`.
 
+- **Attention.** A configured `AITER_FLYDSL_AOT_FMHA_SHAPES` list runs
+  first and is included in the module warm-up stamp. A remaining miss
+  triggers call replay for dense forward, varlen or batch prefill. The
+  [FMHA instructions](../aiter/aot/flydsl/README.md#dense-varlen-and-batch-prefill)
+  cover the offline model suite, shape expansion and worker preload.
 - **What it builds.** The module's whole job list for this device, not only
   what the launch asked for: the rows of its tuned table for this GPU's arch
   and CU count (the table the runtime reads: the merged table of every model
@@ -265,6 +270,16 @@ defined with `@replayed_entry(name, tokens=..., ...)` (a class:
 `fused_moe_router`, moev2 `fused_moe`, and `fused_moe_op` / `fhmoe_op`
 beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, and the FlyDSL
 GEMM entries beneath their routed custom ops.
+
+- **Coupled attention shapes.** The gfx942 and gfx950 FlyDSL forward
+  wrappers declare `variants` in place of `tokens`. Their signature retains
+  all dimensions, including total Q and both maximum sequence lengths.
+  The replay names the captured call first. For common inference layouts
+  it then samples Q, KV and batch sizes together up to 32K tokens per
+  sequence (or a smaller `AITER_FLYDSL_AOT_WARM_UP_MAX_M`). It uses the
+  original dtype, scale, head counts and page layout. The workers build
+  each missing entry once. Other supported signatures replay just the
+  captured call. A cache hit skips signature capture and replay.
 - **torch.compile.** A wrapper does nothing while dynamo traces it (no frame,
   no read of the module's state, so no guard or graph break), so an entry the
   compiled region calls in Python is not warmed up there. What runs at the
@@ -274,7 +289,7 @@ GEMM entries beneath their routed custom ops.
   they note nothing, the outer call's replay covering what they launch.
 
 - **Signature** (`call_signature.py`): every parameter of the entry by
-  name, defaults applied, except the token count M, plus the device. Tensors
+  name, defaults applied, except a declared token count M, plus the device. Tensors
   are recorded by shape (token dimension blanked), dtype, layout, address
   alignment and the weight tags of `TENSOR_ATTRS`, never by data. A value
   outside the supported set (an object, a closure) makes the call
@@ -368,7 +383,7 @@ GEMM entries beneath their routed custom ops.
   and a WARNING says so once. Far more would mean a parameter follows M
   without being declared a token one.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
-  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM, MoE and MegaMoE call warm-up
+  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (FMHA, GEMM, MoE and MegaMoE call warm-up
   off),
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, `_TIMEOUT` (1800 s), `_RETRY` (3600 s),
   `_JOBS` (workers, default half the CPUs up to 32),
@@ -529,7 +544,7 @@ Known holes, and how they are handled:
 |---|---|---|
 | A source the checks do not see | a helper the wrapper (outside `kernels/`) imports, `importlib.import_module(name)`, a helper in another installed package | Declare it in `sources`. `verify` mode detects a stale entry |
 | A variable the kernel code reads that is not declared | `os.environ.get("MY_SWITCH")` in a kernel file | Declare it in `env`, or pass its value in `key`. `verify` mode detects it |
-| The trace reads state that is neither env nor source | a global set at runtime, a config file, a device property other than arch and CU count | Put it in `key`. `verify` mode detects it |
+| The trace reads state that is neither env nor source | a global set at runtime, a config file, a device property other than arch and CU count, such as the XCD count from `get_num_xcds()` | Put it in `key`. `verify` mode detects it |
 | An incomplete hand-written `key` | a value the factory closes over but does not take as an argument | The disk digest still covers the argument types. `verify` mode re-exports and compares |
 | A `Constexpr` launch argument missing from `specialization_key` | `launch(..., tile: Constexpr[int])` | Stored per entry and compared on lookup (§6); two values under one key raise |
 | Compile hints set by the caller | `with CompilationContext.compile_hints(...)` around the launch | Hashed into the disk digest. In memory a key keeps the function of its first launch in the process, as on the JIT path, so one key must launch under one set of hints |
@@ -743,15 +758,21 @@ Also verified (`AITER_FLYDSL_AOT_CACHE_DIR` fresh each time):
 ### 5.2 gfx950: `run_gemm_a8w8_blockscale`
 
 ```python
+num_xcds = get_num_xcds(device_index=XQ.device.index)
 _run_compiled(
-    _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype),
+    _compile_gemm.lazy(N, K, kernel_name, XQ.device, Out.dtype, num_xcds),
     ...
 )
 ```
 
 `_compile_gemm` (an `aot_factory`) keeps one launcher per device, so the
 device is one of its arguments and so in `key`
-(memory only; the `.o` is shared). Validated compile-only on gfx942 under
+(memory only; the `.o` is shared). The kernel's workgroup remap is built for
+the device's XCD count, which the cache directory's fingerprint does not
+cover, so `num_xcds` is an argument too. It is read for `XQ`'s device, by
+index; without one, `get_num_xcds()` reads the current HIP device, and a
+process using GPUs with different XCD counts could build or look up the entry
+for the wrong count. Validated compile-only on gfx942 under
 `dry_run("gfx950", 256)` for the tuned kernel
 `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps0`, M=8192 N=768 K=7168, bf16
 and fp16 output:
@@ -809,7 +830,9 @@ launches through this cache:
 | Cache | Launcher | How |
 |---|---|---|
 | `gemm_a16w16_gfx950` | the default HGEMM, one module-level launcher for every config | `bind_aot`; the `specialization_key` is the config items its constexpr param struct is made from, and the device |
+| `gemm_a16w16_splitk_reduce_gfx950` | the reduction of the BF16 partials of a workspace split-K launch of the default HGEMM | `aot_factory`, keyed by `split_k`; the `specialization_key` is the device |
 | `gemm_a16w16_band_gfx950`, `gemm_a16w16_skinny_gfx950` | band and skinny HGEMM | `aot_factory` |
+| `gemm_a16w16_small_m_wave`, `gemm_a16w16_small_m_block_mfma` | small-M HGEMM, policies `smw` / `smbm` (gfx942 and gfx950); a row of M > 1 has a second entry for an A whose row stride is not K (kernel name `..._sA`), replayed as a job with `strided_a=True` | `aot_factory` |
 | `gemm_a8w8_fp8_8wave`, `gemm_a8w8_int8_4wave` | per-token-per-channel a8w8 | `aot_factory` |
 | `mixed_moe_gemm1`, `mixed_moe_gemm2`, `mixed_fhmoe_gemm1`, `mixed_fhmoe_gemm2` | MX 2-stage MoE and FHMoE | `aot_factory` |
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
@@ -854,7 +877,7 @@ built on every call:
 The HGEMM row is a launcher of the HGEMM's argument shape run on gfx942; it
 gives the same results on both paths for row- and column-major tensors.
 
-### 5.5 gfx942 / gfx950: the planner, GDN, conv and FP8 attention replays
+### 5.5 gfx942 / gfx950: the planner, GDN, conv and attention replays
 
 The replays no build runs (`aiter/aot/flydsl/sources.py`, `WARM_UP_MODULES`;
 they run at first use, §4) build these launchers, which now launch through this cache on gfx942
@@ -865,9 +888,13 @@ and gfx950:
 | `pa_decode_plan` | gfx942, gfx950 | `pa_decode_plan` | `kernels/pa_decode_plan.py:compile_pa_decode_plan` | `aot_factory`, `plan_pa_decode` launches `.lazy(...)` |
 | `chunk_gdn_h` | gfx942 | `chunk_gated_delta_h` | `linear_attention_prefill_kernels._get_or_compile_opt` | `aot_factory` + `.lazy`; the flags the caller passes are coerced with `bool()` |
 | `chunk_gdn_blocked` | gfx950 | `chunk_gdn_carry` | `linear_attention_prefill_kernels._get_or_compile_chunk_gdn_carry` | `aot_factory` + `.lazy`, keyed by heads, `use_initial_state`, `state_bf16` and `num_xcds` |
-| `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdr_prefill/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
+| `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdn/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
 | `conv` | gfx950 | `conv3d_transpose_ncdhw_ndhwc` | `kernels/conv/conv3d_transpose.py:compile_transpose_ncdhw_ndhwc` | `bind_aot` under `(n, c, BIG)`: `s` is a launch argument, and the kernel bakes only whether `n*c*s` needs 64-bit offsets; rerouted |
+| `fmha` | gfx942, gfx950 | `fmha_dense_fwd` | `kernels/fmha_dense_fwd.py:build_dense_fwd` | `aot_factory` + `.lazy`, including the selected tile, layout and feature flags |
+| `fmha` | gfx950 | `fmha_dense_long_gfx950` | `kernels/fmha_dense_long_gfx950.py:build_long_fwd` | `aot_factory` + `.lazy` for aligned unmasked long BF16 |
+| `fmha` | gfx942, gfx950 | `fmha_varlen_fwd` | `kernels/fmha_varlen_fwd.py:build_varlen_fwd` | `aot_factory` + `.lazy`, including KV layout, tile, split count and flags |
+| `fmha` | gfx942, gfx950 | `fmha_batch_prefill_fwd` | `kernels/fmha_batch_prefill_fwd.py:build_batch_prefill` | `aot_factory` + `.lazy`, including page layout, tile, split count and flags |
 | `fmha_fp8` | gfx950 | `flash_attn_fp8_gfx950` | `kernels/flash_attn_func_fp8_gfx950.py:_build_fp8` | `bind_aot` of the builder's `@flyc.jit` launcher (now `_launch.launcher`) under `_build_fp8`'s arguments |
 
 Each cache declares the files its builder runs as sources (the conv plans in
@@ -1236,8 +1263,11 @@ module global), which an entry on disk would not reflect.
    determine its launcher, as `functools.cache` on it already requires. Pass
    anything else the compiled function depends on, e.g. a tensor dtype that
    can vary for one launcher, as `_run_compiled`'s `specialization_key`, as
-   on the JIT path. Arch and CU count are in the fingerprint; declare any other
-   variable the kernel's files read in `env`. Tensor rank and unit-stride axis are covered by the
+   on the JIT path. Arch and CU count are in the fingerprint; the XCD count is
+   not, so a kernel built for `num_xcds` takes it as a factory argument, read
+   for the launch's device (`get_num_xcds(device_index=...)`; without an index
+   it reads the current one). Declare
+   any other variable the kernel's files read in `env`. Tensor rank and unit-stride axis are covered by the
    disk digest.
 3. **Declare the sources.** Add the cache to `AOT_CACHES` in
    `aiter/aot/flydsl/sources.py` and list under `"sources"` every file the launcher's

@@ -2,28 +2,67 @@
   "schema": {
     "attn_2d": [
       "D",
+      "DV",
       "Q",
       "SW",
       "SHUF",
+      "BS",
       "DT"
     ],
     "attn_3d": [
       "D",
-      "Q"
+      "DV",
+      "Q",
+      "SW",
+      "BS",
+      "KV",
+      "DT"
     ],
     "reduce": [
       "D"
     ],
     "kv_split": [
       "D",
+      "DV",
       "Q",
-      "DT"
+      "SW",
+      "BS",
+      "KV",
+      "DT",
+      "G"
     ],
     "attn_2d_deterministic": [
       "D"
     ]
   },
   "attn_2d": {
+    "D_EQ_192.DV_EQ_128.Q_LEQ_1.SW.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 4,
+      "num_stages": 2,
+      "waves_per_eu": 1,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_GEQ_1024.SW.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "num_stages": 2,
+      "waves_per_eu": 1,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_GEQ_1024.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "num_stages": 3,
+      "waves_per_eu": 1,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64,
+      "SPLIT_UNMASKED_LOOP": true,
+      "HEAD_SIZE_LO": 128,
+      "HEAD_SIZE_HI": 64
+    },
     "D_LEQ_128.Q_LEQ_1.SW": {
       "BLOCK_M": 16,
       "num_warps": 2,
@@ -279,6 +318,40 @@
     }
   },
   "attn_3d": {
+    "D_EQ_192.DV_EQ_128.Q_LEQ_1.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2,
+      "HEAD_SIZE_LO": 128,
+      "HEAD_SIZE_HI": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_LEQ_1.SW.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.BS_EQ_1.KV_GEQ_32768.DT_bf16_bf16": {
+      "BLOCK_M": 64,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2,
+      "HEAD_SIZE_LO": 128,
+      "HEAD_SIZE_HI": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.SW.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2
+    },
     "D_GEQ_512": {
       "BLOCK_M": 16,
       "num_warps": 4,
@@ -334,6 +407,47 @@
     }
   },
   "kv_split": {
+    "D_EQ_192.DV_EQ_128.Q_LEQ_1.BS_EQ_1.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 4,
+      "MAX_SEGMENTS": 128,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.BS_EQ_1.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 64,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.BS_EQ_1.KV_GEQ_32768.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 1,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 256,
+      "SEGMENT_TILE_MIN": 64,
+      "TILE_SIZE_MIN": 32,
+      "TILE_SIZE_MAX": 32
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.BS_EQ_1.KV_GEQ_32768.DT_bf16_bf16.G_EQ_16": {
+      "MIN_SEGMENTS": 1,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 256,
+      "SEGMENT_TILE_MIN": 64,
+      "TILE_SIZE_MIN": 32,
+      "TILE_SIZE_MAX": 32,
+      "USE_2D_PRGM_GATE_MUL": 64
+    },
+    "D_EQ_192.DV_EQ_128.Q_RANGE_2_16.SW.BS_EQ_1.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 64,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
     "D_GEQ_512.DT_fp8_fp8": {
       "MIN_SEGMENTS": 16,
       "SEGMENTS_PER_CU": 8,

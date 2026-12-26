@@ -362,10 +362,47 @@ namespace py = pybind11;
           py::arg("Y"),                               \
           py::arg("kid"));
 
+#define OPUS_GEMM_A8W8_MXFP8_LAUNCH_PYBIND               \
+    m.def("opus_gemm_a8w8_mxfp8_launch",                 \
+          &opus_gemm_a8w8_mxfp8_launch,                  \
+          "opus_gemm_a8w8_mxfp8_launch",                 \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));                           \
+    m.def("opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          &opus_gemm_a8w8_mxfp8_bpreshuffle_launch,      \
+          "opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));
+
 #define OPUS_GEMM_A4W4_LAUNCH_PYBIND     \
     m.def("opus_gemm_a4w4_launch",       \
           &opus_gemm_a4w4_launch,        \
           "opus_gemm_a4w4_launch",       \
+          py::arg("XQ"),                 \
+          py::arg("WQ"),                 \
+          py::arg("Y"),                  \
+          py::arg("x_scale"),            \
+          py::arg("w_scale"),            \
+          py::arg("workspace"),          \
+          py::arg("kid"),                \
+          py::arg("split_k"));
+
+#define OPUS_GEMM_A4W4_BPRESHUFFLE_LAUNCH_PYBIND     \
+    m.def("opus_gemm_a4w4_bpreshuffle_launch",       \
+          &opus_gemm_a4w4_bpreshuffle_launch,        \
+          "opus_gemm_a4w4_bpreshuffle_launch",       \
           py::arg("XQ"),                 \
           py::arg("WQ"),                 \
           py::arg("Y"),                  \
@@ -1689,6 +1726,21 @@ namespace py = pybind11;
           py::arg("activation_quant"),                 \
           py::arg("activation_scale_token"),           \
           py::arg("num_experts"),                      \
+          py::arg("num_local_tokens") = std::nullopt); \
+    m.def("fp8_1x128_moe_sort_quant_fwd",              \
+          &fp8_1x128_moe_sort_quant_fwd,               \
+          py::arg("hidden_states"),                    \
+          py::arg("topk_ids"),                         \
+          py::arg("topk_weights"),                     \
+          py::arg("sorted_token_ids"),                 \
+          py::arg("sorted_weights"),                   \
+          py::arg("sorted_expert_ids"),                \
+          py::arg("num_valid_ids"),                    \
+          py::arg("moe_buf"),                          \
+          py::arg("activation_quant"),                 \
+          py::arg("activation_scale"),                 \
+          py::arg("num_experts"),                      \
+          py::arg("block_m"),                          \
           py::arg("num_local_tokens") = std::nullopt);
 
 #define MQA_LOGITS_MXFP4_PYBIND                          \
@@ -2506,10 +2558,6 @@ namespace py = pybind11;
           py::arg("valid_tokens"),                   \
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"));
-
-#define SMOOTHQUANT_PYBIND                      \
-    m.def("smoothquant_fwd", &smoothquant_fwd); \
-    m.def("moe_smoothquant_fwd", &moe_smoothquant_fwd);
 
 #define SAMPLE_PYBIND                                                                \
     AITER_SET_STREAM_PYBIND;                                                         \

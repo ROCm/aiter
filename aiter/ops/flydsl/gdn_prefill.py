@@ -28,7 +28,7 @@ from ..prefill_batch_metadata import (
     build_causal_conv_prefill_metadata,
 )
 from .kernels.gdn.prefill_front import CHUNK_TOKENS, create_gdn_prefill_front_kernel
-from .kernels.tensor_shim import _run_compiled
+from .kernels.tensor_shim import _run_compiled, span_bytes
 
 __all__ = ["CHUNK_TOKENS", "flydsl_gdn_prefill_front", "gdn_prefill_front_supported"]
 
@@ -42,15 +42,6 @@ _QKVZ_LAYOUT = "flat"
 _QWEN38_HEADS = ((16, 48), (8, 24))
 # HIP grid limit of the y dimension (one row per 128-token chunk of the batch)
 _MAX_GRID_Y = 65535
-
-
-def _span_bytes(t: torch.Tensor) -> int:
-    """Bytes from element 0 to the end of the last element (the last row included)."""
-    if t.numel() == 0:
-        return 0
-    return (
-        sum((n - 1) * st for n, st in zip(t.shape, t.stride())) + 1
-    ) * t.element_size()
 
 
 def gdn_prefill_front_supported(
@@ -95,7 +86,7 @@ def gdn_prefill_front_supported(
         and qkvz.shape[-1] >= C
         # 32-bit buffer offsets: the qkvz span read (to the end of the last row) and
         # the v output written (the largest of q, k, v) must each stay below 2 GiB
-        and _span_bytes(qkvz) < 2**31
+        and span_bytes(qkvz) < 2**31
         and qkvz.shape[0] * HV * D * qkvz.element_size() < 2**31
         and conv_weight.is_contiguous()
         and conv_weight.data_ptr() % 16 == 0
