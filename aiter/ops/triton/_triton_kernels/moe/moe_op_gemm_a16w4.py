@@ -101,6 +101,92 @@ def unswizzle_mx_scale_cdna4(
     return x
 
 
+@triton.jit
+def _v_perm_b32(a, b, sel):
+    return tl.inline_asm_elementwise(
+        "v_perm_b32 $0, $1, $2, $3", "=v,v,v,v", [a, b, sel],
+        dtype=tl.uint32, is_pure=True, pack=1,
+    )  # fmt: skip
+
+
+@triton.jit
+def _v_cvt_pk_f32_fp8_w0(x):
+    return tl.inline_asm_elementwise(
+        "v_cvt_pk_f32_fp8 $0, $1", "=v,v", [x],
+        dtype=tl.int64, is_pure=True, pack=1,
+    )  # fmt: skip
+
+
+@triton.jit
+def _v_cvt_pk_f32_fp8_w1(x):
+    return tl.inline_asm_elementwise(
+        "v_cvt_pk_f32_fp8_sdwa $0, $1 src0_sel:WORD_1", "=v,v", [x],
+        dtype=tl.int64, is_pure=True, pack=1,
+    )  # fmt: skip
+
+
+@triton.jit
+def _v_pk_mul_f32(a, b):
+    return tl.inline_asm_elementwise(
+        "v_pk_mul_f32 $0, $1, $2", "=v,v,v", [a, b],
+        dtype=tl.int64, is_pure=True, pack=1,
+    )  # fmt: skip
+
+
+@triton.jit
+def _bf16_pair(hi, lo):
+    # Plain Triton: an MFMA must trail the write of its operand by two
+    # instructions on gfx942, and LLVM only pads behind writes it selects.
+    lo = (lo.to(tl.uint32) >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    hi = (hi.to(tl.uint32) >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    return lo, hi
+
+
+@triton.jit
+def _mxfp4_to_bf16_gfx942(w, w_scales):
+    """MXFP4 as scaled BF16 [K, N], bit-identical to `tl.dot_scaled`'s emulation.
+
+    `w` is [K // 8, N] uint32, 8 FP4 along K each; `w_scales` is [N, K // 32] E8M0.
+    """
+    KU: tl.constexpr = w.shape[0]
+    N: tl.constexpr = w.shape[1]
+    # E4M3 FNUZ bytes of the E2M1 magnitudes, sign set.
+    lut_hi = tl.full(w.shape, 0xD4D0CCC8, tl.uint32)
+    lut_lo = tl.full(w.shape, 0xC4C0B800, tl.uint32)
+    fp8_e = _v_perm_b32(lut_hi, lut_lo, w & 0x07070707) & ((w << 4) | 0x7F7F7F7F)
+    fp8_o = _v_perm_b32(lut_hi, lut_lo, (w >> 4) & 0x07070707) & (w | 0x7F7F7F7F)
+
+    scale = (w_scales.to(tl.uint32) << 23).to(tl.int64)
+    scale = tl.reshape(tl.permute((scale << 32) | scale, (1, 0)), (KU // 4, 1, N))
+    scale = tl.reshape(tl.broadcast_to(scale, (KU // 4, 4, N)), (KU, N))
+
+    p_e = _v_pk_mul_f32(_v_cvt_pk_f32_fp8_w0(fp8_e), scale)
+    p_o = _v_pk_mul_f32(_v_cvt_pk_f32_fp8_w0(fp8_o), scale)
+    q_e = _v_pk_mul_f32(_v_cvt_pk_f32_fp8_w1(fp8_e), scale)
+    q_o = _v_pk_mul_f32(_v_cvt_pk_f32_fp8_w1(fp8_o), scale)
+    k0, k1 = _bf16_pair(p_o, p_e)
+    k2, k3 = _bf16_pair(p_o >> 32, p_e >> 32)
+    k4, k5 = _bf16_pair(q_o, q_e)
+    k6, k7 = _bf16_pair(q_o >> 32, q_e >> 32)
+    out = tl.join(
+        tl.join(tl.join(k0, k4), tl.join(k2, k6)),
+        tl.join(tl.join(k1, k5), tl.join(k3, k7)),
+    )
+    out = tl.permute(tl.reshape(out, (KU, N, 8)), (0, 2, 1))
+    return tl.reshape(out, (KU * 8, N))
+
+
+@triton.jit
+def _dot_a16w4(x, w, w_scales, acc, GFX942_DEQUANT: tl.constexpr):
+    if GFX942_DEQUANT:
+        acc = tl.dot(x, _mxfp4_to_bf16_gfx942(w, w_scales), acc=acc)
+    else:
+        acc = tl.dot_scaled(
+            x, None, "bf16", w, w_scales, "e2m1", acc=acc, fast_math=True
+        )
+    return acc
+
+
 @triton.jit(launch_metadata=matmul_launch_metadata)
 def _moe_gemm_a16w4(
     Y,
@@ -156,6 +242,7 @@ def _moe_gemm_a16w4(
     SPLIT_K: tl.constexpr,
     W_CACHE_MODIFIER: tl.constexpr,
     UPCAST_INDICES: tl.constexpr = False,
+    GFX942_DEQUANT: tl.constexpr = False,
 ):
     tl.assume(stride_y_k >= 0)
     tl.assume(stride_y_m >= 0)
@@ -179,6 +266,11 @@ def _moe_gemm_a16w4(
     MX_PACK_DIVISOR: tl.constexpr = 32
     w_type: tl.constexpr = W.dtype.element_ty
     tl.static_assert(w_type == tl.uint8, "mx_weight_ptr must be uint8")
+    if GFX942_DEQUANT:
+        # 8 FP4 per load along K, the contiguous dimension of W.
+        W = W.to(tl.pointer_type(tl.uint32))
+        stride_w_e //= 4
+        stride_w_n //= 4
     tl.static_assert(
         WMxScale.dtype.element_ty == tl.uint8, "mx_scale_ptr must be uint8"
     )
@@ -254,7 +346,7 @@ def _moe_gemm_a16w4(
         + offs_x_k.to(index_type)[None, :] * stride_x_k
     )
 
-    W_K_DIVISOR: tl.constexpr = 2
+    W_K_DIVISOR: tl.constexpr = 8 if GFX942_DEQUANT else 2
     W_N_DIVISOR: tl.constexpr = 1
     PACKED_BLOCK_K_W: tl.constexpr = BLOCK_K // W_K_DIVISOR
     PACKED_BLOCK_N_W: tl.constexpr = BLOCK_N // W_N_DIVISOR
@@ -305,7 +397,6 @@ def _moe_gemm_a16w4(
         x = tl.load(XPtrs)
         w = tl.load(WPtrs, cache_modifier=W_CACHE_MODIFIER)
 
-        x_scales: tl.constexpr = None
         if SWIZZLE_MX_SCALE == "CDNA4_SCALE":
             w_scales = unswizzle_mx_scale_cdna4(
                 tl.load(WMxScalePtrs, cache_modifier=W_CACHE_MODIFIER),
@@ -315,16 +406,39 @@ def _moe_gemm_a16w4(
         else:
             w_scales = tl.load(WMxScalePtrs)
 
-        acc = tl.dot_scaled(
-            x, x_scales, "bf16", w, w_scales, "e2m1", acc=acc, fast_math=True
-        )
+        acc = _dot_a16w4(x, w, w_scales, acc, GFX942_DEQUANT)
 
         WMxScalePtrs += (PACKED_MX_BLOCK * SPLIT_K) * stride_w_mx_k
 
         XPtrs += (BLOCK_K * SPLIT_K) * stride_x_k
         WPtrs += (PACKED_BLOCK_K_W * SPLIT_K) * stride_w_k
 
-    if not EVEN_K:
+    if GFX942_DEQUANT and not EVEN_K and (MASK_K_LIMIT & (MASK_K_LIMIT - 1)) == 0:
+        # A power-of-two K tail is a step of its own width.
+        k_done = num_k_iter * BLOCK_K
+        offs_k = k_done + tl.arange(0, MASK_K_LIMIT)
+        x = tl.load(
+            X
+            + offs_x_m.to(index_type)[:, None] * stride_x_m
+            + offs_k.to(index_type)[None, :] * stride_x_k
+        )
+        offs_k = k_done // W_K_DIVISOR + tl.arange(0, MASK_K_LIMIT // W_K_DIVISOR)
+        w = tl.load(
+            W
+            + offs_k.to(index_type)[:, None] * stride_w_k
+            + offs_w_n.to(index_type)[None, :] * stride_w_n,
+            cache_modifier=W_CACHE_MODIFIER,
+        )
+        offs_k = k_done // MX_PACK_DIVISOR + tl.arange(
+            0, MASK_K_LIMIT // MX_PACK_DIVISOR
+        )
+        w_scales = tl.load(
+            WMxScale
+            + offs_k.to(index_type)[None, :] * stride_w_mx_k
+            + offs_w_n_scale.to(index_type)[:, None] * stride_w_mx_n
+        )
+        acc = _dot_a16w4(x, w, w_scales, acc, GFX942_DEQUANT)
+    elif not EVEN_K:
         mask_x_k = offs_x_k < MASK_K_LIMIT
         mask_w_k = offs_w_k < (MASK_K_LIMIT // W_K_DIVISOR)
         if SWIZZLE_MX_SCALE is None:
@@ -335,7 +449,6 @@ def _moe_gemm_a16w4(
             WPtrs, mask=mask_w_k[:, None], other=0, cache_modifier=W_CACHE_MODIFIER
         )
 
-        x_scales: tl.constexpr = None
         if SWIZZLE_MX_SCALE == "CDNA4_SCALE":
             w_scales = unswizzle_mx_scale_cdna4(
                 tl.load(WMxScalePtrs, cache_modifier=W_CACHE_MODIFIER),
@@ -343,11 +456,13 @@ def _moe_gemm_a16w4(
                 MX_SCALE_BLOCK_K,
             )
         else:
-            w_scales = tl.load(WMxScalePtrs, mask=mask_w_k_scale[None, :])
+            w_scales = tl.load(
+                WMxScalePtrs,
+                mask=mask_w_k_scale[None, :],
+                other=0 if GFX942_DEQUANT else None,
+            )
 
-        acc = tl.dot_scaled(
-            x, x_scales, "bf16", w, w_scales, "e2m1", acc=acc, fast_math=True
-        )
+        acc = _dot_a16w4(x, w, w_scales, acc, GFX942_DEQUANT)
 
     offs_m = BLOCK_M * block_id + tl.arange(0, BLOCK_M)
     offs_y_n = BLOCK_N * pid_n + tl.arange(0, BLOCK_N)

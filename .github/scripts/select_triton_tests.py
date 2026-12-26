@@ -28,6 +28,9 @@ GFX942_LAUNCH_PATHS = (
     SRC + "attention/pa_prefill_sparse.py",
     SRC + "_triton_kernels/attention/sparse_attention_dsv4.py",
     "op_tests/triton_tests/attention/test_pa_prefill_sparse.py",
+    SRC + "moe/moe_op_gemm_a16w4.py",
+    SRC + "_triton_kernels/moe/moe_op_gemm_a16w4.py",
+    "op_tests/triton_tests/moe/test_moe_gemm_a16w4.py",
 )
 TESTS = "op_tests/triton_tests/"
 BENCH = "op_tests/op_benchmarks/triton/"

@@ -8,7 +8,9 @@ import pytest
 import torch
 
 # matmul utilities
+import aiter.ops.triton.moe.moe_op_gemm_a16w4 as moe_mod
 from aiter.ops.triton.moe.moe_op_gemm_a16w4 import (
+    get_kernel_config_triton,
     moe_gemm_a16w4,
     moe_gemm_torch,
 )
@@ -133,6 +135,10 @@ class Case:
             Case(1, 3072, 3072, 32, 4),
             Case(256, 6144, 3072, 32, 4),
             Case(256, 3072, 3072, 32, 4),
+            # gfx942 in-register dequant at block_m=16, DeepSeek-V4.1-Flash TP4
+            # unpadded widths: w2 has a K tail of 64
+            Case(256, 1152, 5120, 128, 4),
+            Case(256, 5120, 576, 128, 4),
             Case(16, 32, 256, 2, 1, hbm_swizzling=True),
             Case(16, 256, 256, 8, 4, hbm_swizzling=True),
             Case(32, 6144, 3072, 128, 4, hbm_swizzling=True),
@@ -266,6 +272,74 @@ def test_op(
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
 
 
+@pytest.mark.parametrize(
+    "n, k, tail",
+    [
+        (1152, 5120, 0),  # even K
+        (5120, 576, 64),  # power-of-two K tail
+        (256, 352, 96),  # masked K tail
+    ],
+)
+@pytest.mark.parametrize("apply_swiglu", [False, True])
+def test_gfx942_dequant_matches_dot_scaled(n, k, tail, apply_swiglu, monkeypatch):
+    """The in-register MXFP4 dequant is bit-identical to `tl.dot_scaled`."""
+    if arch_info.get_arch() != "gfx942":
+        pytest.skip("gfx942 Triton a16w4 dequant only")
+
+    weight_dtype = str_to_torch_dtype["mxfp4_e2m1"]
+    m, rdata, gindx, sindx = init_routing_data(256, 128, 4, True, True)
+    x, w, bias, gammas = init_compute_data(
+        m, n, k, gindx, sindx, 128, 4, torch.bfloat16, torch.bfloat16, True
+    )
+    w, w_scale = downcast_to_mxfp(w, weight_dtype, axis=1)
+
+    def run():
+        return moe_gemm_a16w4(
+            x, w, None, w_scale, None, None, bias, rdata, gindx, sindx, gammas,
+            None, torch.bfloat16, apply_swiglu, backend="triton",
+        )  # fmt: skip
+
+    real, taken = moe_mod._gfx942_dequant, []
+
+    def spy(config, *args):
+        taken.append((real(config, *args), k % config["block_k"]))
+        return taken[-1][0]
+
+    monkeypatch.setattr(moe_mod, "_gfx942_dequant", spy)
+    out = run()
+    assert taken == [(True, tail)]
+    monkeypatch.setattr(moe_mod, "_gfx942_dequant", lambda *a: False)
+    assert torch.equal(out, run())
+
+
+@pytest.mark.parametrize(
+    "n, k, unpadded_n, unpadded_k", [(6144, 3072, 5760, None), (3072, 3072, None, 2880)]
+)
+def test_gfx942_unpadded_widths_keep_tuned_row(
+    n, k, unpadded_n, unpadded_k, monkeypatch
+):
+    """gpt-oss at its unpadded 2880 launches the tile tuned for 3072."""
+    if arch_info.get_arch() != "gfx942":
+        pytest.skip("gfx942 tuned table")
+
+    weight_dtype = str_to_torch_dtype["mxfp4_e2m1"]
+    m, rdata, gindx, _ = init_routing_data(1, 32, 4, True, False)
+    x, w, _, _ = init_compute_data(
+        m, n, k, gindx, None, 32, 4, torch.bfloat16, torch.bfloat16, False
+    )
+    w, w_scale = downcast_to_mxfp(w, weight_dtype, axis=1)
+    launched = []
+    monkeypatch.setattr(
+        moe_mod, "_gfx942_dequant", lambda config, *a: launched.append(config)
+    )
+    moe_gemm_a16w4(
+        x[:, : unpadded_k or k], w, None, w_scale, None, None, None, rdata, gindx,
+        unpadded_N=unpadded_n, unpadded_K=unpadded_k, backend="triton",
+    )  # fmt: skip
+    assert launched == [get_kernel_config_triton(m, n, k, rdata)]
+    assert launched[0]["num_stages"] == 2
+
+
 def _ep_setup(
     m, n, k, n_expts_tot, n_expts_act, ep_size, ep_rank, do_gather, do_scatter
 ):
@@ -337,7 +411,7 @@ def test_op_expert_parallel(
 ):
     """Rank-local weights + global routing reproduce the local experts' output;
     non-local gates contribute exactly 0 to the top-k combine."""
-    if not arch_info.is_fp4_avail():
+    if not (arch_info.is_fp4_avail() or arch_info.get_arch() == _TUNED_ARCH):
         pytest.skip("MXFP4 not supported on this architecture")
 
     x, w_tri, w_scale_tri, bias, rdata, gindx, sindx, lo, hi, expert_map, gate_valid = (
