@@ -1397,33 +1397,68 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
-def _use_dense_fp8_tile(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
-    """Use the measured gfx1201 E4M3 tile only for dense, contiguous MHA."""
+def _dense_fp8_config_key(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> str | None:
+    """Select a gfx1201 tile for measured dense E4M3 MHA workloads."""
     if (
         q.dtype != torch.float8_e4m3fn
         or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
         or q.shape[2:] != k.shape[2:]
         or k.shape != v.shape
     ):
-        return False
+        return None
 
     batch, length, heads, dim = q.shape
     kv_length = k.shape[1]
-    if batch > 4 or not 5 <= heads <= 32:
-        return False
-    # Avoid small grids where the narrower Q tile can regress.
+    if batch > 4:
+        return None
+
     rows = batch * heads * length
-    if dim in (40, 64):
-        return length == kv_length and 1024 <= length <= 16384 and rows >= 8192
-    # Larger heads lose throughput when the last KV tile is partial.
-    return (
-        dim in (72, 88, 96, 128)
-        and heads >= 16
-        and rows >= 65536
-        and 2048 <= length <= 16384
-        and 2048 <= kv_length <= 16384
-        and kv_length % 64 == 0
-    )
+    if 5 <= heads <= 32:
+        if (
+            dim == 40
+            and length == kv_length
+            and 1024 <= length <= 16384
+            and rows >= 8192
+        ):
+            return "dense_fp8"
+        if (
+            dim == 64
+            and rows >= 2560
+            and 126 <= length <= 16384
+            and 77 <= kv_length <= 16384
+        ):
+            return "dense_fp8"
+        if (
+            dim == 96
+            and rows >= 8192
+            and 1023 <= length <= 8192
+            and (
+                length == kv_length
+                or (2048 <= kv_length <= 8192 and kv_length % 64 == 0)
+            )
+        ):
+            return "dense_fp8"
+        # Prefer the original tile for large grids with complete KV tiles.
+        if (
+            dim in (72, 88, 96, 128)
+            and heads >= 16
+            and rows >= 65536
+            and 2048 <= length <= 16384
+            and 2048 <= kv_length <= 16384
+            and kv_length % 64 == 0
+        ):
+            return "dense_fp8"
+
+    if (
+        dim == 128
+        and length == kv_length
+        and 4096 < length <= 75600
+        and 3 <= heads <= 56
+    ):
+        return "dense_fp8_long"
+    return None
 
 
 def attention_forward_prefill_triton_impl(
@@ -1855,14 +1890,15 @@ def attention_forward_prefill_triton_impl(
         and alibi_slopes is None
         and dropout_p == 0.0
         and not return_scores
-        and _use_dense_fp8_tile(q, k, v)
     ):
-        default = fwd_prefill_autotune_configs[0]
-        config = get_tuned_kernel_config(
-            "attention", "MHA_V3", "dense_fp8", fallback=default, warn_on_miss=False
-        )
-        if config is not default:
-            tile = config
+        key = _dense_fp8_config_key(q, k, v)
+        if key is not None:
+            default = fwd_prefill_autotune_configs[0]
+            config = get_tuned_kernel_config(
+                "attention", "MHA_V3", key, fallback=default, warn_on_miss=False
+            )
+            if config is not default:
+                tile = config
 
     # Pin only this launch. Leave the shared autotuner untouched.
     kernel = attn_fwd if tile is None else attn_fwd.fn

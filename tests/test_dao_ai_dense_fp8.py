@@ -12,7 +12,9 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["default", "missing", "override", "autotune"])
+@pytest.mark.parametrize(
+    "mode", ["default", "missing", "missing_long", "override", "autotune"]
+)
 def test_dense_fp8_dispatch(mode, tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not torch.version.hip:
@@ -34,7 +36,8 @@ def _check_dispatch(mode, tmp_path):
     sys.path.insert(0, str(root))
     table = Path("gfx1201/triton/attention/mha_v3/DEFAULT.json")
     configs = json.loads((root / "aiter/ops/triton/configs" / table).read_text())
-    tuned = configs.pop("dense_fp8")
+    tuned = configs["dense_fp8"]
+    long_tile = configs["dense_fp8_long"]
     if mode == "override":
         override = dict(tuned, num_stages=tuned["num_stages"] + 1)
         os.environ["FLASH_ATTENTION_FWD_TRITON_AMD_CONFIG_JSON"] = json.dumps(override)
@@ -43,7 +46,8 @@ def _check_dispatch(mode, tmp_path):
     from aiter.ops.triton.attention import mha_v3
     from aiter.ops.triton.utils import config_utils
 
-    if mode == "missing":
+    if mode in ("missing", "missing_long"):
+        del configs["dense_fp8" if mode == "missing" else "dense_fp8_long"]
         path = tmp_path / table
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(configs))
@@ -72,8 +76,17 @@ def _check_dispatch(mode, tmp_path):
         torch.cuda.synchronize()
         assert launches and launches[-1] == expected
 
-    check(1024, 1024, 64, tuned if mode == "default" else stock)
+    check(1024, 1024, 64, tuned if mode in ("default", "missing_long") else stock)
+    check(
+        4097, 4097, 128, long_tile if mode in ("default", "missing") else stock, heads=8
+    )
     if mode == "default":
+        check(256, 77, 64, tuned, heads=20)
+        check(128, 77, 64, stock, heads=8)
+        check(1024, 1024, 96, tuned, heads=8)
+        check(4096, 4096, 128, tuned, heads=16)
+        check(4096, 4096, 128, stock, heads=8)
+        check(4097, 4096, 128, stock, heads=8)
         check(2048, 2048, 72, stock, heads=5)
         check(2048, 2048, 72, stock, heads=16)
         check(2048, 2112, 128, tuned)

@@ -880,17 +880,25 @@ def fp8_assert_close(tensor_a, tensor_b, atol=1.0, cos_sim_threshold=0.96):
 
 
 @pytest.mark.parametrize(
-    "length,kv_length,dim",
-    [(1024, 1024, 64), (2048, 2048, 128), (2048, 2112, 128), (2048, 2113, 128)],
+    "length,kv_length,heads,dim",
+    [
+        (256, 77, 20, 64),
+        (1024, 1024, 32, 64),
+        (1024, 1024, 8, 96),
+        (2048, 2048, 32, 128),
+        (2048, 2112, 32, 128),
+        (2048, 2113, 32, 128),
+        (4097, 4097, 8, 128),
+    ],
 )
-def test_mha_fp8_dense_prefill(length, kv_length, dim):
+def test_mha_fp8_dense_prefill(length, kv_length, heads, dim):
     """Compare FP8 self- and cross-attention with FP32 on both sides of a KV tile boundary."""
     if not _supports_fp8:
         pytest.skip(f"FP8 not supported on {_arch}")
 
     torch.manual_seed(SEED)
     q, k, v = (
-        torch.randn(1, n, 32, dim, device="cuda", dtype=torch.bfloat16)
+        torch.randn(1, n, heads, dim, device="cuda", dtype=torch.bfloat16)
         for n in (length, kv_length, kv_length)
     )
     out = flash_attn_fp8_func(q, k, v)
