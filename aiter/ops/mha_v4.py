@@ -8,8 +8,8 @@ Format and scale-mode IDs are part of the launcher ABI. Optional block-sparse
 execution uses a boolean tile mask on the raw API and a ragged LUT triple on
 the packed API; the work table is built inside the sparse custom op.
 
-The quantized kernels implement Fused-Softmax Attention (arXiv 2611.09225,
-https://arxiv.org/abs/2611.09225); see ``mha_v4.md``.
+The quantized MFMA kernels implement Fused-Softmax Attention (arXiv 2611.09225,
+https://arxiv.org/abs/2611.09225); see ``mha_v4.md`` for the experimental gfx1201 variant.
 """
 
 import csv
@@ -456,13 +456,11 @@ def mha_v4_block_tile(operands=None, mode=None) -> tuple[int, int]:
     return (_MHA_V4_Q_TILE, mha_v4_kv_tile_for_q_tile(_MHA_V4_Q_TILE, operands, mode))
 
 
-@functools.cache
 def mha_v4_kv_tile_for_q_tile(q_tile: int, operands=None, mode=None) -> int:
-    """Return the KV tile the block-sparse rows serve at `q_tile`, or 0 if none does.
+    """Return the default KV tile at `q_tile`, or 0 if no row serves it.
 
-    A Q tile pins the KV tile because the two are one kernel: the geometry is a property of the
-    manifest row, not a pair a caller may mix. Returning 0 rather than raising lets a caller offer
-    a geometry and fall back, which is the shape the validation in mha_v4_packed() wants.
+    On gfx1201 a 256-row mask defaults to 64 keys per column. Use mha_v4_block_tiles()
+    to discover other supported widths, and pass block_tile explicitly to select one.
 
     Both filters are optional and both narrow what is being asked:
 
@@ -484,6 +482,7 @@ def mha_v4_kv_tile_for_q_tile(q_tile: int, operands=None, mode=None) -> int:
         q_tile,
         *(_ANY_OPERANDS if operands is None else operands),
         _ANY_MODE if mode is None else int(mode),
+        0,
     )
 
 
@@ -497,11 +496,12 @@ def mha_v4_block_tiles(operands=None, mode=None) -> tuple[tuple[int, int], ...]:
     """
     return tuple(
         (q_tile, kv_tile)
-        for q_tile, kv_tile in (
-            (q_tile, mha_v4_kv_tile_for_q_tile(q_tile, operands, mode))
-            for q_tile in _mha_v4_block_q_tiles_from_manifest()
+        for q_tile in _mha_v4_block_q_tiles_from_manifest()
+        for kv_tile in _mha_v4_kv_tiles(
+            q_tile,
+            _ANY_OPERANDS if operands is None else operands,
+            _ANY_MODE if mode is None else int(mode),
         )
-        if kv_tile
     )
 
 
@@ -535,6 +535,7 @@ def mha_v4_operands(
 # is not: 0 is a valid value for all of them, so it cannot stand for "unspecified".
 _ANY_OPERANDS = (-1,) * 7
 _ANY_MODE = -1
+_GFX1201_SPARSE_TILES = ((64, 64), (256, 64), (256, 128))
 
 
 # The reads have to sit behind the guard, not just behind the caches above: Dynamo traces the body
@@ -542,6 +543,7 @@ _ANY_MODE = -1
 # unguarded read costs two graph breaks on every mha_v4(block_mask=...) trace and fails outright
 # under fullgraph=True. get_gfx() keeps its own rocminfo probe opaque the same way. The guard only
 # carries scalars, which is why this is a query per Q tile rather than one call returning the set.
+@functools.cache
 @torch_compile_guard()
 def _mha_v4_kv_tile_for_q_tile_from_manifest(
     q_tile: int,
@@ -553,6 +555,7 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
     v_scale_mode: int,
     v_pack: int,
     mode: int,
+    requested_kv: int,
 ) -> int:
     wanted = (
         q_format,
@@ -564,6 +567,13 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
         v_pack,
     )
 
+    kv_tiles = _mha_v4_kv_tiles(q_tile, wanted, mode)
+    if requested_kv:
+        return requested_kv if requested_kv in kv_tiles else 0
+    return kv_tiles[0] if kv_tiles else 0
+
+
+def _mha_v4_kv_tiles(q_tile, wanted, mode):
     def serves(row):
         return row[_ROW_TS_QO] == q_tile and all(
             want < 0 or want == have for want, have in zip(wanted, row)
@@ -584,13 +594,15 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
     kv_tiles = set.intersection(
         *({row[_ROW_TS_KV] for row in rows if serves(row)} for rows in shipped)
     )
-    if len(kv_tiles) > 1:
+    if len(kv_tiles) > 1 and get_gfx() != "gfx1201":
         raise ValueError(
             f"{get_gfx()} block-sparse rows disagree on ts_kv at ts_qo={q_tile} "
             f"({sorted(kv_tiles)}); the mask geometry a caller builds is only well defined when "
             "they agree"
         )
-    return kv_tiles.pop() if kv_tiles else 0
+    # A requested width may be a symbolic integer under torch.compile.
+    # Sequence membership compares values without hashing that integer.
+    return sorted(kv_tiles)
 
 
 def mha_v4_block_tiles_in_any_precision(mode: int) -> tuple[tuple[int, int], ...]:
@@ -675,6 +687,25 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
     mha_v4_kv_tile_for_q_tile.
     """
     gfx = get_gfx()
+    if gfx == "gfx1201":
+        # The RDNA kernels have no assembly manifest. All supported
+        # mask geometries allow a partial last KV block.
+        bf16 = AttentionFormat.BF16
+        recipes = [
+            (bf16, bf16, bf16),
+            (bf16, bf16, AttentionFormat.FP8_E4M3),
+            (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3),
+            (AttentionFormat.FP8_E4M3,) * 3,
+        ]
+        return {
+            mode: frozenset(
+                mha_v4_operands(*formats, *scale_modes_for_formats(*formats))
+                + (q_tile, kv_tile, 1)
+                for formats in recipes
+                for q_tile, kv_tile in _GFX1201_SPARSE_TILES
+            )
+            for mode in MHA_V4_BLOCK_SPARSE_MODES
+        }
     manifest = _mha_v4_manifest_path(gfx)
     by_mode: dict[int, set[tuple[int, ...]]] = {
         mode: set() for mode in MHA_V4_BLOCK_SPARSE_MODES
@@ -1062,6 +1093,8 @@ def _block_mask_to_lut(
             "block_mask must be 3-D [batch, Qtiles, KVtiles] or "
             "4-D [batch, heads, Qtiles, KVtiles]"
         )
+    if _is_gfx1201(query) and batch * query_heads * q_tiles * kv_tiles >= 2**31:
+        raise ValueError("MHA v4 block mask exceeds int32 LUT capacity")
     lut = block_attn_mask_to_ragged_lut(
         block_mask,
         num_heads=query_heads,
@@ -1149,6 +1182,36 @@ def _mha_v4_fwd_launch(
     causal_block: int = 0,
     kv_splits: int = 1,
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.triton.attention.mha_v4 import _launch_bf16
+
+        _check_gfx1201_formats(q_format, k_format, v_format)
+        qk_scales, v_scale = _gfx1201_scales(
+            q,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            v_format,
+            v_pack,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
+        )
+        _launch_bf16(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale,
+            seqlens_k=seqlens_k,
+            qk_scales=qk_scales,
+            v_scale=v_scale,
+            causal_block=causal_block,
+            kv_splits=kv_splits,
+        )
+        return
     _fmha_v4_fwd(
         q,
         k,
@@ -1284,6 +1347,40 @@ def _mha_v4_fwd_sparse_launch(
     q_tile: int = 0,
     kv_tile: int = 0,
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.triton.attention.mha_v4 import _launch_bf16
+
+        _validate_gfx1201_lut(
+            q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
+        )
+        _check_gfx1201_formats(q_format, k_format, v_format)
+        qk_scales, v_scale = _gfx1201_scales(
+            q,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            v_format,
+            v_pack,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
+        )
+        _launch_bf16(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale,
+            qk_scales=qk_scales,
+            v_scale=v_scale,
+            lut=(kv_block_indices, lut_start, lut_count),
+            q_tile=q_tile,
+            kv_tile=kv_tile,
+            order=_gfx1201_work_order(q, k, lut_count, kv_tile),
+        )
+        return
     _fmha_v4_fwd_sparse(
         q,
         k,
@@ -1386,6 +1483,32 @@ def _mha_v4_fwd_thd_launch(
     kv_splits: int,
     lse: Optional[Tensor],  # noqa: UP045
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.triton.attention.mha_v4 import _launch_bf16
+
+        if not q.numel():
+            return
+        # A leading singleton exposes the flat pack to the dense launcher.
+        # The kernel uses document offsets for Q/K/V and the full pack length for LSE.
+        inputs = [t.contiguous().unsqueeze(0) for t in (q, k, v)]
+        dst = out
+        if not out.is_contiguous() or any(
+            torch._C._overlaps(out, t) for t in (*inputs, cu_seqlens)
+        ):
+            dst = torch.empty_like(out, memory_format=torch.contiguous_format)
+        _launch_bf16(
+            *inputs,
+            dst,
+            lse,
+            softmax_scale,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=min(max_seqlen, q.shape[0]),
+            causal_block=int(causal),
+            kv_splits=kv_splits,
+        )
+        if dst is not out:
+            out.copy_(dst)
+        return
     _fmha_v4_fwd_thd(
         q, k, v, out, cu_seqlens, max_seqlen, softmax_scale, causal, kv_splits, lse
     )
@@ -1553,6 +1676,61 @@ def _mha_v4_fwd_sol_launch(
     tilt_plane_stride: int = 0,
     tilt_shift: Optional[Tensor] = None,  # noqa: UP045
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.triton.attention.mha_v4 import _launch_bf16
+
+        _check_gfx1201_formats(q_format, k_format, v_format)
+        qk_scales, v_scale = _gfx1201_scales(
+            q,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            v_format,
+            v_pack,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
+        )
+        if kv_range_tokens < 0 or kv_range_tokens % (32 * kv_tile):
+            raise ValueError(
+                "kv_range_tokens must be a non-negative multiple of 32 KV tiles"
+            )
+        if any(x is not None for x in (mean_k_scale, mean_v_scale, mean_k_var_scale)):
+            raise NotImplementedError(
+                "gfx1201 Sol-Attn does not support separate pooled scales"
+            )
+        _validate_gfx1201_lut(
+            q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
+        )
+        _validate_gfx1201_pool(
+            q, k, v, mean_k, mean_v, block_bitmap, q_tile, kv_tile, mean_k_var
+        )
+        if tilt_rank or tilt_plane_stride or tilt_shift is not None:
+            mean_k, mean_v = _gfx1201_tilt_planes(
+                mean_k, mean_v, tilt_rank, tilt_plane_stride, tilt_shift
+            )
+        _launch_bf16(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale,
+            qk_scales=qk_scales,
+            v_scale=v_scale,
+            lut=(kv_block_indices, lut_start, lut_count),
+            q_tile=q_tile,
+            kv_tile=kv_tile,
+            pooled=(mean_k, mean_v, block_bitmap),
+            tilt_shift=tilt_shift,
+            range_cols=(
+                kv_range_tokens // kv_tile if kv_range_tokens < k.shape[1] else 0
+            ),
+            mean_k_var=mean_k_var,
+            order=_gfx1201_work_order(q, k, lut_count, kv_tile, sorted_dispatch),
+        )
+        return
     _fmha_v4_fwd_sol(
         q,
         k,
@@ -1661,6 +1839,224 @@ def _sol_attn_triple(
     return mean_k, mean_v, block_bitmap
 
 
+def _gfx1201_scales(
+    q,
+    q_descale,
+    k_descale,
+    v_descale,
+    q_format,
+    v_format,
+    v_pack,
+    q_mode,
+    k_mode,
+    v_mode,
+):
+    scaled_qk = q_format != AttentionFormat.BF16
+    if scaled_qk and q.dtype != (
+        torch.int8 if q_format == AttentionFormat.INT8 else torch.float8_e4m3fn
+    ):
+        raise ValueError("Expected Q dtype matching the selected format")
+    fp8 = v_format == AttentionFormat.FP8_E4M3
+    none, per_tensor = AttentionScaleMode.NONE, AttentionScaleMode.F32_PER_TENSOR
+    if v_pack != AttentionPack.DEFAULT or (q_mode, k_mode, v_mode) != (
+        per_tensor if scaled_qk else none,
+        per_tensor if scaled_qk else none,
+        per_tensor if fp8 else none,
+    ):
+        raise ValueError("Invalid gfx1201 MHA v4 pack or scale mode")
+
+    def scalar(x, name):
+        if (
+            x is None
+            or x.device != q.device
+            or x.dtype != torch.float32
+            or x.numel() != 1
+        ):
+            raise ValueError(f"{name} requires one FP32 descale on the same GPU")
+        return x
+
+    qk = (
+        (scalar(q_descale, "Quantized Q"), scalar(k_descale, "Quantized K"))
+        if scaled_qk
+        else None
+    )
+    return qk, scalar(v_descale, "FP8 V") if fp8 else None
+
+
+def _gfx1201_work_order(q, k, counts, kv_tile, sorted_dispatch=-1):
+    """Return flat LUT row IDs. Keep raster launches free of table allocations."""
+    if sorted_dispatch == 0:
+        return None
+    mode = os.getenv("AITER_MHA_V4_WORK_ORDER") or (
+        "head-promoted" if sorted_dispatch > 0 else "raster"
+    )
+    if mode == "raster":
+        return None
+    if mode == "lpt":
+        return torch.argsort(counts, descending=True, stable=True)
+    if mode not in ("head", "head-promoted"):
+        raise ValueError(
+            "Expected lpt, head, head-promoted or raster for AITER_MHA_V4_WORK_ORDER"
+        )
+    # Each head owns a disjoint range of sort keys. Promote dense rows
+    # to one shared key so that they keep their original relative order.
+    cols = (k.shape[1] + kv_tile - 1) // kv_tile
+    heads = q.shape[0] * q.shape[2]
+    head = torch.arange(heads, device=q.device, dtype=torch.int64)
+    keys = head[:, None] * (cols + 1) + cols - counts.view(heads, -1)
+    if mode == "head-promoted":
+        keys.masked_fill_(counts.view_as(keys) >= (9 * cols + 9) // 10, -1)
+    return torch.argsort(keys.flatten(), stable=True)
+
+
+def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):
+    if (q_tile, kv_tile) not in _GFX1201_SPARSE_TILES:
+        raise ValueError("Expected 64x64, 256x64 or 256x128 sparse tiles on gfx1201")
+    rows = q.shape[0] * q.shape[2] * ((q.shape[1] + q_tile - 1) // q_tile)
+    cols = (k.shape[1] + kv_tile - 1) // kv_tile
+    for tensor in (indices, starts, counts):
+        if (
+            tensor.device != q.device
+            or tensor.dtype != torch.int32
+            or tensor.ndim != 1
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                "Expected contiguous 1D int32 LUT tensors on the query device"
+            )
+    if starts.numel() != rows or counts.numel() != rows or indices.numel() >= 2**31:
+        raise ValueError("Invalid MHA v4 LUT size")
+    # Optional synchronous diagnostics for hand-built packed tables. The GPU
+    # launch also bounds all indirect reads with diagnostics disabled.
+    if os.getenv("AITER_MHA_V4_VALIDATE_LUT") == "1":
+        start = starts.long()
+        if (
+            (start < 0)
+            | (counts < 0)
+            | (counts > cols)
+            | (start + counts > indices.numel())
+        ).any():
+            raise ValueError("Invalid MHA v4 LUT row bounds")
+        pos = torch.arange(cols, device=q.device)
+        live = pos < counts[:, None]
+        if indices.numel():
+            idx = indices[(start[:, None] + pos).masked_fill(~live, 0)]
+            if (live & ((idx < 0) | (idx >= cols))).any():
+                raise ValueError("Invalid MHA v4 LUT column")
+            if (live[:, 1:] & (idx[:, 1:] <= idx[:, :-1])).any():
+                raise ValueError("MHA v4 LUT columns must be strictly increasing")
+
+
+def _gfx1201_tilt_planes(mean_k, mean_v, rank, stride, shift):
+    # sol_tilt_factors and sol_tilt_planes return plane zero of dense stacks.
+    # Expose the complete allocation before an alignment copy can drop planes.
+    if not 1 <= rank <= 64 or stride != mean_k.nbytes or rank * stride >= 2**31:
+        raise ValueError(
+            "Expected tilt rank 1..64 and a contiguous K plane stride in bytes within 31 bits"
+        )
+    words = {torch.float8_e4m3fn: 1, torch.int8: 2, torch.bfloat16: 3}.get(mean_k.dtype)
+    if words is None:
+        raise ValueError("Expected BF16, INT8 or E4M3 K planes for tilt")
+    if (
+        shift is None
+        or shift.device != mean_k.device
+        or shift.dtype != torch.int32
+        or shift.numel() != words
+        or not shift.is_contiguous()
+    ):
+        raise ValueError(
+            f"Expected {words} contiguous int32 tilt parameters on the same GPU"
+        )
+
+    def stack(x):
+        # BF16/FP8 has different byte strides but the same element stride.
+        start = x.storage_offset() * x.element_size()
+        if start + (rank + 1) * x.nbytes > x.untyped_storage().nbytes():
+            raise ValueError("Missing backing storage for tilt planes")
+        return x.as_strided((rank + 1, *x.shape), (x.numel(), *x.stride()))
+
+    return stack(mean_k), stack(mean_v)
+
+
+def _validate_gfx1201_pool(
+    q, k, v, mean_k, mean_v, bitmap, q_tile, kv_tile, mean_k_var
+):
+    batch, m, heads, _ = q.shape
+    cols = (k.shape[1] + kv_tile - 1) // kv_tile
+    rows = batch * heads * ((m + q_tile - 1) // q_tile)
+    # sol_prepare pads the bitmap pitch to a whole group of KV columns.
+    words = ((cols + kv_tile - 1) // kv_tile) * (kv_tile // 32)
+    tensors = [(mean_k, k.dtype), (mean_v, v.dtype)]
+    if mean_k_var is not None:
+        tensors.append(
+            (mean_k_var, v.dtype if k.element_size() == 1 else torch.bfloat16)
+        )
+    for x, expected_dtype in tensors:
+        if (
+            x.device != q.device
+            or x.dtype != expected_dtype
+            or not x.is_contiguous()
+            or x.shape != (batch, cols, k.shape[2], 128)
+        ):
+            raise ValueError(
+                "Expected contiguous Sol-Attn block means matching K/V dtypes and optional K variance in its storage dtype with one row per KV block"
+            )
+    if (
+        bitmap.device != q.device
+        or bitmap.dtype != torch.uint32
+        or not bitmap.is_contiguous()
+        or bitmap.shape != (rows, words)
+    ):
+        raise ValueError("Invalid Sol-Attn block bitmap")
+
+
+def _is_gfx1201(q: Tensor) -> bool:
+    # Respect the MHA v4 architecture gate and verify the live device before launch.
+    return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
+
+
+def _gfx1201_recipe(q_format, v_format):
+    return (
+        q_format == AttentionFormat.BF16
+        and v_format in (AttentionFormat.BF16, AttentionFormat.FP8_E4M3)
+    ) or (
+        q_format in (AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
+        and v_format == AttentionFormat.FP8_E4M3
+    )
+
+
+def _check_gfx1201_formats(q_format, k_format, v_format):
+    if k_format != q_format or not _gfx1201_recipe(q_format, v_format):
+        raise NotImplementedError(
+            "gfx1201 MHA v4 supports BF16 Q/K with BF16 or E4M3 V, and per-tensor INT8 or E4M3 Q/K with E4M3 V"
+        )
+
+
+def _gfx1201_dense_splits(q, k, kv_splits, causal):
+    if kv_splits == "auto":
+        return mha_v4_kv_splits(
+            q.shape[0],
+            q.shape[1],
+            q.shape[2],
+            k.shape[1],
+            q.device,
+            ragged=True,
+            causal=causal,
+        )
+    # Each split should have at least one KV tile on the padded sequence.
+    tile = 32 if q.shape[-1] == MHA_V4_HD256 else 64
+    most = max(k.shape[1] // tile, 1)
+    if (
+        isinstance(kv_splits, bool)
+        or not isinstance(kv_splits, int)
+        or not 1 <= kv_splits <= most
+    ):
+        raise ValueError(
+            f'gfx1201 kv_splits must be an integer in [1, {most}] or "auto"'
+        )
+    return kv_splits
+
+
 def _lse_unsupported(
     q_format: AttentionFormat, v_format: AttentionFormat
 ) -> Optional[str]:  # noqa: UP045
@@ -1712,9 +2108,11 @@ def _key_lengths_capable(q_format: AttentionFormat, v_format: AttentionFormat) -
 
     Asks the live GPU, as the launcher dispatches on it, not get_gfx(), which follows GPU_ARCHS.
     """
+    arch = arch_info.get_arch()
+    if arch == "gfx1201":
+        return get_gfx() == arch and _gfx1201_recipe(q_format, v_format)
     return (
-        arch_info.get_arch() in ("gfx942", "gfx950")
-        and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
+        arch in ("gfx942", "gfx950") and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
     )
 
 
@@ -1723,7 +2121,7 @@ def _check_key_lengths_capable(
 ) -> None:
     """Reject per-batch key lengths on rows whose code object ignores them."""
     arch = get_gfx()
-    if arch not in ("gfx942", "gfx950"):
+    if arch not in ("gfx942", "gfx950", "gfx1201"):
         raise NotImplementedError(
             f"MHA v4 per-batch key lengths are not implemented on {arch} yet"
         )
@@ -1735,6 +2133,7 @@ def _check_key_lengths_capable(
 
 
 def _causal_kv_tile(
+    q: Tensor,
     q_format: AttentionFormat,
     k_format: AttentionFormat,
     v_format: AttentionFormat,
@@ -1744,8 +2143,8 @@ def _causal_kv_tile(
     causal_block: int,
     kv_splits: Union[int, str],  # noqa: UP007
     zero_means_auto: bool,
-) -> int:
-    """Check a causal BSHD call's arguments and return the KV tile of the row that serves it.
+) -> Optional[int]:  # noqa: UP045
+    """Validate causal BSHD arguments and return the KV tile for split validation, if needed.
 
     zero_means_auto accepts kv_splits=0, the "auto" a launch op passes on."""
     if (
@@ -1764,6 +2163,9 @@ def _causal_kv_tile(
         raise ValueError(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
         )
+    if _is_gfx1201(q):
+        # The gfx1201 launcher validates splits without a manifest row.
+        return None
     kv_tile = _mha_v4_dense_kv_tile(
         mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack),
         head_dim,
@@ -1888,7 +2290,13 @@ def _check_block_tile(
     Asked for these operands rather than for any, because a geometry can be precision-specific.
     """
     q_tile, kv_tile = tuple(block_tile)
-    if kv_tile > 0 and mha_v4_kv_tile_for_q_tile(q_tile, operands, mode) == kv_tile:
+    if (
+        kv_tile > 0
+        and _mha_v4_kv_tile_for_q_tile_from_manifest(
+            q_tile, *operands, int(mode), kv_tile
+        )
+        == kv_tile
+    ):
         return
     mode_name = "Sol-Attn" if mode == MHA_V4_SOL_MODE else "sorted-sparse"
     if not mha_v4_block_tiles(operands, mode):
@@ -2025,6 +2433,8 @@ def mha_v4_packed(
     sol_tilt_scaled_params' three-element tensor: the same value shift and score multiplier, plus
     the row's second plane stride.
 
+    On gfx1201, dense BSHD calls support causal masks at head dimensions 128 and 256.
+    They can split keys with or without a mask. On other architectures,
     causal masks a dense launch as mha_v4 describes, in blocks of causal_block tokens, on the
     operands' causal row. kv_splits then cuts every work-group's key walk into that many slices
     inside the one launch, merged by their LSE; "auto", or 0 across a launch op, is
@@ -2072,12 +2482,16 @@ def mha_v4_packed(
             "a pooled scale only describes a pooled operand: pass mean_k / mean_v / block_bitmap "
             "alongside it"
         )
-    if return_lse:
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     _validate_pack_contract(v_format, v_pack)
     scale_modes = (q_scale_mode, k_scale_mode, v_scale_mode)
     _validate_scale_recipe(q_format, k_format, v_format, scale_modes)
 
+    if _is_gfx1201(q):
+        if scale_modes == _MXFP8_SCALE_MODES:
+            raise NotImplementedError("gfx1201 MHA v4 requires per-tensor FP8 scales")
+        _check_gfx1201_formats(q_format, k_format, v_format)
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("MHA v4 expects BSHD Q, K, and V tensors")
     batch, query_length, query_heads, _ = q.shape
@@ -2139,6 +2553,7 @@ def mha_v4_packed(
                 "causal MHA v4 does not combine with a block LUT yet"
             )
         kv_tile = _causal_kv_tile(
+            q,
             q_format,
             k_format,
             v_format,
@@ -2149,7 +2564,9 @@ def mha_v4_packed(
             kv_splits,
             zero_means_auto=True,
         )
-        if kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
+        if _is_gfx1201(q):
+            slices = _gfx1201_dense_splits(q, k, kv_splits, causal)
+        elif kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
             slices = mha_v4_kv_splits(
                 batch,
                 query_length,
@@ -2161,7 +2578,7 @@ def mha_v4_packed(
                 causal_block=causal_block,
                 head_dim=logical_head_dim,
             )
-        elif kv_splits > max(k.shape[1] // kv_tile, 1):
+        elif kv_tile is not None and kv_splits > max(k.shape[1] // kv_tile, 1):
             raise ValueError(
                 f"kv_splits={kv_splits} must leave every slice of K's key length at least "
                 f"one {kv_tile}-key tile: at most {max(k.shape[1] // kv_tile, 1)} for key "
@@ -2173,6 +2590,8 @@ def mha_v4_packed(
         raise ValueError(
             "causal_block sizes mha_v4_packed's causal mask; pass causal=True"
         )
+    elif _is_gfx1201(q) and lut is None:
+        slices = _gfx1201_dense_splits(q, k, kv_splits, causal)
     elif kv_splits != 1:
         slices = _dense_slices(
             kv_splits,
@@ -2195,8 +2614,11 @@ def mha_v4_packed(
                 causal=True,
                 causal_block=k.shape[1],
             )
-    # A dense call's slices run on the causal row, under a block that holds every key.
-    block = causal_block if causal else k.shape[1] if slices > 1 else 0
+    # gfx1201 splits dense KV directly. The other split launches use a causal
+    # row with a block that covers every key.
+    block = causal_block if causal else 0
+    if not causal and slices > 1 and not _is_gfx1201(q):
+        block = k.shape[1]
     if seqlens_k is not None:
         if kv_block_indices is not None:
             raise NotImplementedError(
@@ -2249,7 +2671,10 @@ def mha_v4_packed(
     elif lut is None:
         # The launcher writes slice i of batch b as batch b * slices + i of the partials, the
         # layout lse_merge folds.
-        partial_out = out.new_empty((batch * slices, *out.shape[1:]))
+        partial_out = out.new_empty(
+            (batch * slices, *out.shape[1:]),
+            dtype=torch.float32 if _is_gfx1201(q) else out.dtype,
+        )
         partial_lse = torch.empty(
             (batch * slices, query_heads, query_length),
             dtype=torch.float32,
@@ -2305,10 +2730,11 @@ def mha_v4_packed(
                 mean_k_var_scale,
                 *(sol_tilt or (0, 0, None)),
             )
-            # The Sol-Attn rows return ln(L) - ln(kv_tile). A constant cancels in a ring merge of
+            # gfx1201 includes log(block size) directly in the pooled logits.
+            # The assembly rows return ln(L) - ln(kv_tile). A constant cancels in a ring merge of
             # Sol-Attn ranks, but merging against a dense row's or flash-attn's LSE would misweight
             # this rank by kv_tile, so restore the true log-sum-exp here.
-            if lse is not None:
+            if lse is not None and not _is_gfx1201(q):
                 lse.add_(math.log(kv_tile))
     if return_lse:
         return out, lse
@@ -3145,6 +3571,15 @@ def _k_mean(k: Tensor, kind: _RawRecipeKind) -> Optional[Tensor]:  # noqa: UP045
     # CPU operands are rejected after the remaining argument checks; let those run first.
     if not k.is_cuda:
         return None
+    if _is_gfx1201(k):
+        # The HIP producer only accepts gfx942/gfx950. Match its strided
+        # sample and squared-norm gate independently for each batch and head.
+        step = max(1, k.shape[1] // _K_SMOOTH_SAMPLE_ROWS)
+        sample = k[:, ::step].float()
+        mean = sample.mean(dim=1)
+        energy = sample.square().sum(dim=-1).mean(dim=1)
+        keep = mean.square().sum(dim=-1) > (_K_SMOOTH_MIN_COMMON**2) * energy
+        return torch.where(keep.unsqueeze(-1), mean, 0.0)
     return k_smooth_mean(k, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
 
 
@@ -3235,7 +3670,7 @@ def _resolve_thd_kv_splits(
     q_tiles = -(-max_seqlen // _MHA_V4_Q_TILE)
     q_groups, most = ((q_tiles + 1) // 2, q_tiles + 1) if causal else (q_tiles, q_tiles)
     if kv_splits == "auto":
-        if _lse_unsupported(q_format, v_format) is not None:
+        if not _is_gfx1201(q) and _lse_unsupported(q_format, v_format) is not None:
             return 1
         work_groups = (cu_seqlens.numel() - 1) * q.shape[1] * q_groups
         cus = torch.cuda.get_device_properties(q.device).multi_processor_count
@@ -3246,7 +3681,8 @@ def _resolve_thd_kv_splits(
         )
     if kv_splits == 1:
         return 1
-    _check_lse_capable(q_format, v_format)
+    if not _is_gfx1201(q):
+        _check_lse_capable(q_format, v_format)
     if kv_splits > most:
         raise ValueError(
             f"kv_splits={kv_splits} must leave every slice at least one {_MHA_V4_Q_TILE}-key "
@@ -3286,7 +3722,42 @@ def _mha_v4_thd(
             "mha_v4 with cu_seqlens expects THD [total_tokens, heads, head_dim] Q, K, and V"
         )
     _check_head_dim(q.shape[-1], q_format, v_format, False, "mha_v4", False)
-    if return_lse:
+    if _is_gfx1201(q):
+        if q.shape[-1] != MHA_V4_HD256:
+            raise ValueError("gfx1201 THD requires head dimension 256")
+        if (
+            k.dim() != 3
+            or v.shape != k.shape
+            or k.shape[0] != q.shape[0]
+            or k.shape[-1] != q.shape[-1]
+        ):
+            raise ValueError(
+                "THD requires matching token counts and head dimensions, and matching K/V shapes"
+            )
+        if k.shape[1] < 1 or q.shape[1] < 1 or q.shape[1] % k.shape[1]:
+            raise ValueError("THD query heads must be a positive multiple of KV heads")
+        if any(
+            t.dtype != torch.bfloat16 or t.device != q.device or t.stride(-1) != 1
+            for t in (q, k, v)
+        ):
+            raise ValueError(
+                "THD requires BF16 tensors on the same GPU with unit head-dimension stride"
+            )
+        if (
+            cu_seqlens.dtype != torch.int32
+            or cu_seqlens.device != q.device
+            or cu_seqlens.ndim != 1
+            or not cu_seqlens.is_contiguous()
+            or cu_seqlens.numel() < 2
+        ):
+            raise ValueError(
+                "THD cu_seqlens must be a contiguous int32 GPU vector of length batch + 1"
+            )
+        if max_seqlen <= 0 or q.shape[0] >= 2**31:
+            raise ValueError(
+                "THD requires max_seqlen > 0 and a total token count that fits int32"
+            )
+    elif return_lse:
         _check_lse_capable(q_format, v_format)
     if out is None:
         out = torch.empty_like(q)
@@ -3370,8 +3841,8 @@ def mha_v4(
     defaulting to the geometry this call's own operands dispatch at: 256x64 on
     gfx950 for BF16 and BF16/FP8, 256x128 there for everything else, 256x64 on
     gfx942. Both also accept 64x64 for finer routing, gfx942 in FP8, I8/FP8, BF16 and
-    BF16/FP8. Ask
-    mha_v4_block_tiles() with this call's operands rather than assuming: a
+    BF16/FP8. On gfx1201 the default is 256x64 and also accepts 64x64 and
+    256x128. Ask mha_v4_block_tiles() with this call's operands rather than assuming: a
     geometry need not exist in every precision. Sparse LUT rows are one
     per query head; K/V addressing uses the GQA ratio. A row may select nothing:
     an all-False row is a no-op that writes a zero output tile.
@@ -3415,7 +3886,8 @@ def mha_v4(
     axis, Q ``[total, Hq, D]`` and K/V ``[total, Hkv, D]`` for any ``Hq % Hkv == 0``, delimited
     for Q and K alike by int32 ``cu_seqlens`` ``[batch + 1]``, with ``max_seqlen`` the longest
     document. ``causal`` then keeps each query to its document's keys up to its own row. For
-    all-BF16 operands at head dimension 256 on gfx950, without ``block_mask`` or ``seqlens_k``.
+    all-BF16 operands at head dimension 256, without ``block_mask`` or ``seqlens_k``.
+    GFX1201 and GFX950 support splitting with either THD mask.
     ``out`` is shaped like Q and the LSE is ``[Hq, total]``. Token offsets are 64-bit, so a pack
     may exceed 4 GiB. ``kv_splits`` here slices each work-group's key walk inside the one launch,
     so a count has nothing to divide: a slice keeps at least 256 keys of the longest document's
@@ -3429,6 +3901,8 @@ def mha_v4(
     A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
     MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8
     at head dimension 128, on gfx950, without ``block_mask``.
+    On gfx1201, all dense BSHD formats at head dimension 128 and BF16 at 256 support
+    this mask. Causal calls always use online softmax, including GQA.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
     of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.
@@ -3472,7 +3946,7 @@ def mha_v4(
         raise ValueError("causal_block sizes the causal mask; pass causal=True")
     if max_seqlen is not None:
         raise ValueError("max_seqlen is cu_seqlens' longest document; pass both")
-    if return_lse:
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     # Checked before quantization so the MX paths fail here, not inside their own launcher.
     if seqlens_k is not None:
@@ -3493,6 +3967,10 @@ def mha_v4(
         v_scale_mode,
         sparse=sparse,
     )
+    if _is_gfx1201(q):
+        if recipe.kind == _RawRecipeKind.MXFP8:
+            raise NotImplementedError("gfx1201 MHA v4 requires per-tensor FP8 scales")
+        _check_gfx1201_formats(q_format, k_format, v_format)
     _check_head_dim(
         q.shape[-1],
         q_format,
@@ -3505,8 +3983,13 @@ def mha_v4(
     # A causal row slices the keys inside its launch, so the count goes to the launcher, which
     # picks an "auto" one itself, and nothing is folded into the batch here.
     slices = 1
-    if causal:
+    if _is_gfx1201(q) and not sparse:
+        # The packed launcher partitions keys directly, including ragged batches.
+        slices = kv_splits
+        kv_splits = 1
+    elif causal:
         _causal_kv_tile(
+            q,
             q_format,
             k_format,
             v_format,
@@ -3898,7 +4381,7 @@ def mha_v4_sol(
             "bf16fp8, MXFP4, MXFP6, f8f6, f6f4 and f6f8 recipes only; got "
             f"Q={q_format.name}, K={k_format.name}, V={v_format.name}"
         )
-    if return_lse:
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     out = _validate_mha_v4_raw_inputs(q, k, v, out, "mha_v4_sol")
     recipe = _resolve_raw_recipe(
