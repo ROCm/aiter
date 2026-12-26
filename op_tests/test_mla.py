@@ -865,9 +865,9 @@ def test_mla(
     # --no-causal needs a non-masked (msk0) kernel. decode_qlen==1 always works:
     # a single query token makes the mask a no-op, so the dispatch reuses the
     # masked kernel. For longer queries, gfx950 ships a non-causal BF16 kernel
-    # for nhead=8 qlen=2 and fp8/fp8 msk0 builds for nhead=128 (any qlen) -- see
-    # the ps=0, causal=0 rows of hsa/gfx950/mla/mla_asm.csv. fp8/fp8 nhead=16
-    # qlen 3/4 runs as nhead=64 qlen=1. Everything else would abort in
+    # for nhead=8 qlen=2, plus fp8/fp8 msk0 builds for nhead=128 (any qlen) and
+    # nhead=16 qlen 3/4 -- see the ps=0, causal=0 rows of
+    # hsa/gfx950/mla/mla_asm.csv. Everything else would abort in
     # get_heuristic_kernel_mla, so skip it instead of killing the sweep.
     asm_supports_non_causal = (
         is_causal
@@ -1725,7 +1725,7 @@ def main():
             torch.bfloat16, nhead=128, tile=16, qlen=4, causal=True
         )
         aiter.logger.info("bf16 gqa128 short-KV multi-split merge: passed")
-        # Non-causal fp8 gqa16 qlen 3-4 runs on the qh64 kernel, 64-token tiles.
+        # The non-causal fp8 gqa16 qlen 3-4 kernel deals 64-token tiles.
         for qlen in (3, 4):
             check_merges_only_written_splits(
                 dtypes.fp8, nhead=16, tile=64, qlen=qlen, causal=False

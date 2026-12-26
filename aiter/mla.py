@@ -1470,70 +1470,6 @@ def _mla_decode_fwd_native(
             bs, nhead, max_seqlen_q, q.dtype, kv_buffer.dtype
         )
 
-    # gfx950's non-causal fp8 gqa16 qlen 3-4 kernel (a8w8_qh64_qseqlen4_msk0) stores
-    # every split at the same address, and FP32 rows into a BF16 output. Without a
-    # mask, query tokens are independent: run 4 tokens x 16 heads as 1 token x 64.
-    if (
-        not persistent_mode
-        and not causal
-        and nhead == 16
-        and max_seqlen_q in (3, 4)
-        and q.dtype == dtypes.fp8
-        and kv_buffer.dtype == dtypes.fp8
-        and get_gfx_runtime() == "gfx950"
-    ):
-        padded = total_s != 4 * bs
-        # Where the query tokens are once every sequence is padded to 4.
-        if total_s == max_seqlen_q * bs:
-            at, shape = (slice(None), slice(max_seqlen_q)), (bs, max_seqlen_q)
-        else:
-            seq = torch.arange(bs, device=device).repeat_interleave(
-                qo_indptr.diff(), output_size=total_s
-            )
-            tok = torch.arange(total_s, device=device) - qo_indptr[seq]
-            at, shape = (seq, tok), (total_s,)
-        q_fold, o_fold = q, o
-        if padded:
-            q_fold = q.new_zeros((bs, 4, *q.shape[1:]))
-            q_fold[at] = q.reshape(*shape, *q.shape[1:])
-            o_fold = o.new_empty((bs, 4, nhead, v_head_dim))
-        # work_meta_data stays out: it could select the persistent path.
-        logits, lse = _mla_decode_fwd_native(
-            q_fold.view(bs, 64, -1),
-            kv_buffer,
-            o_fold.view(bs, 64, v_head_dim),
-            torch.arange(bs + 1, dtype=torch.int32, device=device),
-            kv_indptr,
-            kv_indices,
-            kv_last_page_lens,
-            1,
-            page_size=page_size,
-            nhead_kv=nhead_kv,
-            sm_scale=sm_scale,
-            num_kv_splits=num_kv_splits,
-            num_kv_splits_indptr=num_kv_splits_indptr,
-            q_scale=q_scale,
-            kv_scale=kv_scale,
-            return_logits=return_logits,
-            return_lse=return_lse,
-            g_kv_indptr=g_kv_indptr,
-            cp_world_size=cp_world_size,
-            cp_rank=cp_rank,
-            causal=False,
-        )
-        if padded:
-            o.view(*shape, nhead, v_head_dim).copy_(o_fold[at])
-        if return_lse:
-            lse = lse.view(bs, 4, nhead)[at].reshape(total_s, nhead)
-        else:
-            lse = None
-        split = logits.dim() == 4
-        if split:
-            # [bs, splits, 64, dim] -> [total_s, splits, 16, dim]
-            logits = logits.unflatten(2, (4, nhead)).transpose(1, 2)[at]
-            logits = logits.reshape(total_s, -1, nhead, v_head_dim)
-        return (logits if split else o), lse
-
     io_transformed = False
     qseqlen_folded = False
 
@@ -1624,6 +1560,17 @@ def _mla_decode_fwd_native(
             and get_gfx() == "gfx950"
         ):
             mgc = 128
+        # gfx950 fp8 gqa16 qlen 3-4 msk0 kernel (a8w8_qh64_qseqlen4_msk0) does the same
+        # with SUB_KV=64 tiles.
+        if (
+            nhead == 16
+            and q.dtype == dtypes.fp8
+            and kv_buffer.dtype == dtypes.fp8
+            and max_seqlen_q in (3, 4)
+            and not causal
+            and get_gfx_runtime() == "gfx950"
+        ):
+            mgc = 64
 
         # QH64's BF16 direct-output epilogue does not write LSE. Request FP32
         # partials and merge even a single split when the caller needs LSE.
