@@ -745,6 +745,165 @@ def test_fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_contract():
 
 
 # --------------------------------------------------------------------------- #
+# fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert: the HCA index copy
+# (hca_kv_indices / hca_kv_indices_prefill, COPY_HCA_KV_INDICES[_PREFILL])
+# --------------------------------------------------------------------------- #
+# A slot maps to the record-grid row base + (slot // page) * block_rows +
+# slot % page. On DSv4-Pro the compressed base can sit below the SWA base.
+_HCA_ROWS = 2387  # DSv4-Pro TP4: rows per block, both caches
+_HCA_SENTINEL = -7
+
+
+def _hca_ragged(n, max_len, num_slots, min_len=0, seed=0):
+    """Ragged int32 slots + indptr for n tokens, lengths in [min_len, max_len]."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    lens = torch.randint(min_len, max_len + 1, (n,), generator=g, device="cuda")
+    indptr = torch.zeros(n + 1, dtype=torch.int32, device="cuda")
+    indptr[1:] = lens.cumsum(0)
+    idx = torch.randint(
+        0,
+        num_slots,
+        (max(int(indptr[-1]), 1),),
+        generator=g,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    return idx, indptr
+
+
+def _hca_segment(n, swa_base, comp_base, seed, swa_page=64, comp_page=2):
+    """One segment's kwarg dict (outputs prefilled with a sentinel) plus its
+    torch reference (rows, indptr)."""
+    nb = 48
+    swa_idx, swa_ptr = _hca_ragged(n, 128, nb * swa_page, seed=seed)
+    comp_idx, comp_ptr = _hca_ragged(n, 40, nb * comp_page, seed=seed + 1)
+    swa_ptr_l, comp_ptr_l = swa_ptr.tolist(), comp_ptr.tolist()
+    nnz = swa_ptr_l[-1] + comp_ptr_l[-1]
+
+    def rows(slots, base, page):
+        slots = slots.long()
+        return base + (slots // page) * _HCA_ROWS + slots % page
+
+    want, want_ptr = [], [0]
+    for t in range(n):
+        s0, s1 = swa_ptr_l[t], swa_ptr_l[t + 1]
+        c0, c1 = comp_ptr_l[t], comp_ptr_l[t + 1]
+        want.append(rows(swa_idx[s0:s1], swa_base, swa_page))
+        want.append(rows(comp_idx[c0:c1], comp_base, comp_page))
+        want_ptr.append(want_ptr[-1] + (s1 - s0) + (c1 - c0))
+    want = (
+        torch.cat(want).to(torch.int32)
+        if want
+        else torch.empty(0, dtype=torch.int32, device="cuda")
+    )
+    seg = {
+        "swa_indices": swa_idx,
+        "swa_indptr": swa_ptr,
+        "comp_indices": comp_idx,
+        "comp_indptr": comp_ptr,
+        # room past the list, so a write beyond it is caught
+        "dst_indices": torch.full(
+            (nnz + 256,), _HCA_SENTINEL, dtype=torch.int32, device="cuda"
+        ),
+        "dst_indptr": torch.full(
+            (n + 1,), _HCA_SENTINEL, dtype=torch.int32, device="cuda"
+        ),
+        "num_tokens": n,
+        "block_rows": _HCA_ROWS,
+        "swa_base": swa_base,
+        "comp_base": comp_base,
+        "swa_page": swa_page,
+        "comp_page": comp_page,
+    }
+    return seg, want, torch.tensor(want_ptr, dtype=torch.int32, device="cuda")
+
+
+def _check_hca_segment(seg, want, want_ptr):
+    nnz = int(want_ptr[-1])
+    torch.testing.assert_close(seg["dst_indptr"], want_ptr, **_EXACT)
+    torch.testing.assert_close(seg["dst_indices"][:nnz], want, **_EXACT)
+    assert (seg["dst_indices"][nnz:] == _HCA_SENTINEL).all(), "wrote past the list"
+
+
+def _check_q_and_records(q_out, q, kv, cache, before, slot, pos, cs, padded):
+    """Q (norm on) and the KV records against the torch references, so an HCA
+    segment in the launch is seen to leave both intact."""
+    want_q = torch_qnorm_rope_ref(q, pos, cs, 1e-6, padded, True).to(torch.bfloat16)
+    torch.testing.assert_close(q_out, want_q, **_ULP)
+    rows = cache.reshape(-1, _REC)
+    live = slot >= 0
+    got = rows[slot[live].long()]
+    want_kv = torch_kv_record_ref(kv, pos, cs)[live]
+    # NoPE and scale bytes; the pad between them and RoPE is not written
+    sl = slice(0, _SC_IN_REC + 2 * _NUM_TILES)
+    torch.testing.assert_close(got[:, sl], want_kv[:, sl], **_EXACT)
+    torch.testing.assert_close(
+        got[:, _ROPE_IN_REC:].view(torch.bfloat16),
+        want_kv[:, _ROPE_IN_REC:].view(torch.bfloat16),
+        **_ULP,
+    )
+    untouched = torch.ones(rows.shape[0], dtype=torch.bool, device=cache.device)
+    untouched[slot[live].long()] = False
+    torch.testing.assert_close(
+        rows[untouched], before.reshape(-1, _REC)[untouched], **_EXACT
+    )
+
+
+@pytest.mark.parametrize(
+    "swa_base,comp_base",
+    # DSv4-Pro TP4 per-layer bases: equal, compressed above, and compressed far
+    # below the SWA base (absolute rows, no negative relative row may appear)
+    [(0, 0), (0, 2), (128, 6), (1856, 60)],
+)
+@pytest.mark.parametrize("n_dec,n_pre", [(0, 3), (1, 0), (7, 5), (33, 0), (128, 3)])
+def test_fused_deepseek_v4_qnorm_rope_kv_insert_hca_index_copy(
+    swa_base, comp_base, n_dec, n_pre
+):
+    """Decode segment: exact rows and indptr, nothing past the list, and Q and
+    the KV records still match their references."""
+    _skip_without_fp8()
+    T = n_dec + n_pre
+    q, kv, cache, slot, pos, cs = _make_inputs(T, 32, 32, nb=4, block=64)
+    seg, want, want_ptr = _hca_segment(n_dec, swa_base, comp_base, seed=T)
+
+    before = cache.clone()
+    got = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        q, kv, cache, slot, pos, cs, 64, 1e-6, 32, hca_kv_indices=seg
+    )
+    _check_hca_segment(seg, want, want_ptr)
+    _check_q_and_records(got[0], q, kv, cache, before, slot, pos, cs, 32)
+
+
+@pytest.mark.parametrize("with_decode", [False, True])
+@pytest.mark.parametrize("n_dec,n_pre", [(0, 9), (4, 0), (4, 37), (16, 300)])
+def test_fused_deepseek_v4_qnorm_rope_kv_insert_hca_index_copy_prefill(
+    with_decode, n_dec, n_pre
+):
+    """Prefill segment, alone and with the decode segment in one launch: each
+    list exact, and Q and the KV records still match their references."""
+    _skip_without_fp8()
+    if with_decode and n_dec == 0:
+        pytest.skip("no decode tokens to give the decode segment")
+    T = n_dec + n_pre
+    q, kv, cache, slot, pos, cs = _make_inputs(T, 32, 32, nb=8, block=64)
+    pre, want_p, want_pp = _hca_segment(n_pre, 128, 6, seed=100 + T)
+    pre["token_offset"] = n_dec
+    kw = {"hca_kv_indices_prefill": pre}
+    if with_decode:
+        dec, want_d, want_dp = _hca_segment(n_dec, 128, 6, seed=200 + T)
+        kw["hca_kv_indices"] = dec
+
+    before = cache.clone()
+    got = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        q, kv, cache, slot, pos, cs, 64, 1e-6, 32, **kw
+    )
+    _check_hca_segment(pre, want_p, want_pp)
+    if with_decode:
+        _check_hca_segment(dec, want_d, want_dp)
+    _check_q_and_records(got[0], q, kv, cache, before, slot, pos, cs, 32)
+
+
+# --------------------------------------------------------------------------- #
 # fused_deepseek_v4_quantize_and_insert_k_cache
 # fused_deepseek_v4_dequantize_and_gather_k_cache
 # --------------------------------------------------------------------------- #
