@@ -1,0 +1,23 @@
+{
+    "fp32": {
+        "any": {
+            "BLOCK_S": 128,
+            "BLOCK_C_MAX": 512,
+            "num_warps": 16
+        }
+    },
+    "fp16": {
+        "any": {
+            "BLOCK_S": 64,
+            "BLOCK_C_MAX": 256,
+            "num_warps": 8
+        }
+    },
+    "bf16": {
+        "any": {
+            "BLOCK_S": 128,
+            "BLOCK_C_MAX": 256,
+            "num_warps": 32
+        }
+    }
+}
