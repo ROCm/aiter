@@ -142,16 +142,16 @@ def _planted_kv(batch, seqlen_k, heads, rank, seed=0):
     return k.to(torch.bfloat16), v.to(torch.bfloat16)
 
 
-def _per_tensor(x, fmt):
-    """(codes, descale) of a per-tensor format, or (x, 1.0) for BF16."""
+def _per_tensor(x, fmt, fp8=FP8):
+    """(codes, descale) of a per-tensor format, e4m3 as `fp8`, or (x, 1.0) for BF16."""
     if fmt == "bf16":
         return x, 1.0
-    limit = 127.0 if fmt == "int8" else FP8_MAX
+    limit = 127.0 if fmt == "int8" else torch.finfo(fp8).max
     descale = x.float().abs().amax().item() / limit
     codes = x.float() / descale
     if fmt == "int8":
         return codes.round().clamp(-127, 127).to(torch.int8), descale
-    return codes.to(FP8), descale
+    return codes.to(fp8), descale
 
 
 def _mx(x):
@@ -179,12 +179,14 @@ def make_tilt_inputs(
     softmax_scale=0.125,
     q_multiplier=1.0,
     seed=0,
+    fp8=FP8,
 ):
     """The keyword arguments of sol_tilt_planes for one recipe, from sol_prepare's pooled K/V.
 
-    K and V are planted as in _planted_kv and encoded in k_format and v_format. The factors are
-    taken in the basis the kernel holds K and V in: the stored codes of a per-tensor format, the
-    dequantized MXFP8 K, and the BF16 source of a packed format. Q is BF16 in that basis.
+    K and V are planted as in _planted_kv and encoded in k_format and v_format, e4m3 as
+    `fp8`. The factors are taken in the basis the kernel holds K and V in: the stored
+    codes of a per-tensor format, the dequantized MXFP8 K, and the BF16 source of a
+    packed format. Q is BF16 in that basis.
     """
     k_real, v_real = _planted_kv(batch, seqlen_k, heads, rank, seed)
     q = torch.randn(
@@ -198,13 +200,13 @@ def make_tilt_inputs(
     elif k_format == "mxfp8":
         k_quant, prepare["k_scale"], k_basis = _mx(k_real)
     else:
-        k_quant, k_descale = _per_tensor(k_real, k_format)
+        k_quant, k_descale = _per_tensor(k_real, k_format, fp8)
         k_basis = k_quant
     if v_format in PACKED_V:
         v_quant = v_basis = v_real
         prepare.update(v_source=v_real, v_packed_format=v_format)
     else:
-        v_quant, v_descale = _per_tensor(v_real, v_format)
+        v_quant, v_descale = _per_tensor(v_real, v_format, fp8)
         v_basis = v_quant
     prep = sol_prepare(q, k_quant, v_quant, BETA, **prepare)
     return {
@@ -356,6 +358,29 @@ def test_tilt_planes_scale_by_the_block_gain():
     )
 
 
+@pytest.mark.parametrize("fp8", [torch.float8_e4m3fn, torch.float8_e4m3fnuz])
+def test_e4m3_planes_fill_the_range_of_their_own_flavor(fp8):
+    """A planes reach the flavor's max and B planes its headroom, to one rounding."""
+    inputs = make_tilt_inputs("e4m3", "e4m3", fp8=fp8)
+    planes = sol_tilt_planes(**inputs)
+    full = inputs["k"].shape[1] // inputs["kv_tile"]
+    _assert_operator(
+        _tilt_operator(planes, inputs)[:, :full],
+        _reference_operator(inputs),
+        "e4m3",
+        "e4m3",
+    )
+    assert planes.mean_k.dtype == planes.mean_v.dtype == fp8
+    a = [_plane(planes.mean_k, planes.k_plane_stride, i) for i in range(1, 3)]
+    b = [_plane(planes.mean_v, planes.v_plane_stride, i) for i in range(1, 3)]
+    a_top = torch.stack(a).float().abs().max().item()
+    b_top = torch.stack(b).float().abs().max().item()
+    info = torch.finfo(fp8)
+    step = 2.0 ** math.floor(math.log2(info.max)) * info.eps
+    assert a_top == info.max
+    assert abs(b_top - info.max * sol_tilt._tilt_b_headroom(fp8)) <= step / 2
+
+
 @pytest.mark.parametrize(
     "seqlen_k",
     # 32 pooled rows leave most of the 128-row scale tile as padding; 128 fill it.
@@ -457,7 +482,7 @@ def test_tilt_factors_share_the_e4m3_planes_factors():
     # The peaks, recovered from the e4m3 planes' code multipliers.
     u0, u1 = planes.units[:2].tolist()
     a_top = FP8_MAX / u0
-    b_top = FP8_MAX * sol_tilt._TILT_B_HEADROOM / u1
+    b_top = FP8_MAX * sol_tilt._tilt_b_headroom(FP8) / u1
     qd, kd, vd = q_descale, inputs["k_descale"], inputs["v_descale"]
     softmax_scale, kv_tile = inputs["softmax_scale"], inputs["kv_tile"]
     base = sol_tilt._TILT_LOGIT_UNIT * softmax_scale * FP8_MAX * kd * qd / a_top
@@ -467,7 +492,9 @@ def test_tilt_factors_share_the_e4m3_planes_factors():
     w_max = base * 2.0**score_shift
     b_scale = vd * kd * qd * softmax_scale / kv_tile
     value_shift = math.ceil(
-        math.log2(b_top * b_scale / (vd * w_max * FP8_MAX * sol_tilt._TILT_B_HEADROOM))
+        math.log2(
+            b_top * b_scale / (vd * w_max * FP8_MAX * sol_tilt._tilt_b_headroom(FP8))
+        )
     )
     value_shift = min(max(value_shift, -128), 127)
     word = shift.item()
