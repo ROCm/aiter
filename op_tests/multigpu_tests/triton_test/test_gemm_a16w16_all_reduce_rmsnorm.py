@@ -26,23 +26,26 @@ EPS = 1e-6
 # Above 256 tokens the op runs gemm_a16w16 and all_reduce_rmsnorm_quant (config FUSED).
 TOKENS = [1, 2, 3, 4, 8, 16, 17, 32, 48, 49, 64, 100, 128, 256, 257, 512, 1024, 2048]
 
-SKIP = torch.cuda.device_count() < WORLD_SIZE or arch_info.get_arch() != "gfx1250"
+SKIP = torch.cuda.device_count() < WORLD_SIZE or arch_info.get_arch() not in (
+    "gfx1250",
+    "gfx1250-strict",
+)
 pytestmark = pytest.mark.skipif(SKIP, reason="needs 4 gfx1250 GPUs")
 
 
-def _inputs(tokens, rank, device):
+def _inputs(tokens, k, rank, device):
     """This rank's x and w, the residual and the weight, and the fp32 references of
     residual_out and out. y of each rank is bf16, and the 4 are added in rank order,
     as in the kernel."""
     gen = torch.Generator(device=device).manual_seed(tokens)
     xs = [
-        torch.randn((tokens, K), generator=gen, dtype=torch.bfloat16, device=device)
+        torch.randn((tokens, k), generator=gen, dtype=torch.bfloat16, device=device)
         for _ in range(WORLD_SIZE)
     ]
-    # A std of 1 / sqrt(K) keeps y near the size of the residual.
+    # A std of 1 / sqrt(k) keeps y near the size of the residual.
     ws = [
-        torch.randn((HIDDEN, K), generator=gen, dtype=torch.bfloat16, device=device)
-        * K**-0.5
+        torch.randn((HIDDEN, k), generator=gen, dtype=torch.bfloat16, device=device)
+        * k**-0.5
         for _ in range(WORLD_SIZE)
     ]
     shape = (tokens, HIDDEN)
@@ -77,7 +80,7 @@ def _worker(rank, init_method):
     aiter.init_dist_env(WORLD_SIZE, rank, distributed_init_method=init_method)
     tp = get_tp_group()
     group = tp.cpu_group
-    cases = [_inputs(tokens, rank, device) for tokens in TOKENS]
+    cases = [_inputs(tokens, K, rank, device) for tokens in TOKENS]
     inboxes, calls = all_reduce_init(group, max(TOKENS) * HIDDEN * 2)
     ar_inboxes, ar_calls = all_reduce_init(group, max(TOKENS) * HIDDEN * 2)
     state = (inboxes, calls, ar_inboxes, ar_calls)
@@ -87,7 +90,7 @@ def _worker(rank, init_method):
         # Calls of 64 to 67 tokens, so that each call has new inputs.
         calls[:-1].fill_(2**30 - 2)
         for i in range(4):
-            x, w, residual, weight, *ref = _inputs(64 + i, rank, device)
+            x, w, residual, weight, *ref = _inputs(64 + i, K, rank, device)
             outs = gemm_a16w16_all_reduce_rmsnorm(
                 x, w, residual, weight, EPS, True, group, *state
             )
@@ -101,16 +104,12 @@ def _worker(rank, init_method):
             name = f"rank {rank} tokens {tokens}"
             failures += _compare(name, outs, *ref, tp.device_group)
 
-        # x and w that start 2 bytes after a 16-byte boundary.
-        x, w, residual, weight, *ref = _inputs(17, rank, device)
-        x_flat = torch.empty(x.numel() + 1, dtype=x.dtype, device=device)
-        w_flat = torch.empty(w.numel() + 1, dtype=w.dtype, device=device)
-        x_off = x_flat[1:].view(x.shape).copy_(x)
-        w_off = w_flat[1:].view(w.shape).copy_(w)
+        # On gfx1250, K 512 is one K tile of the 1-token config: the op runs the two kernels.
+        x, w, residual, weight, *ref = _inputs(1, 512, rank, device)
         outs = gemm_a16w16_all_reduce_rmsnorm(
-            x_off, w_off, residual, weight, EPS, True, group, *state
+            x, w, residual, weight, EPS, True, group, *state
         )
-        failures += _compare(f"rank {rank} unaligned", outs, *ref, tp.device_group)
+        failures += _compare(f"rank {rank} K 512", outs, *ref, tp.device_group)
 
         # All token counts in one HIP graph, replayed 10 times.
         graph = torch.cuda.CUDAGraph()

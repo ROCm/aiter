@@ -31,15 +31,14 @@ def gemm_a16w16_all_reduce_rmsnorm(
     Returns out = RMSNorm(residual_out) and residual_out = all-reduce(x @ w.T) +
     residual over the 4 ranks of ``group`` on gfx1250, with one kernel launch. x @ w.T
     is the bf16 GEMM of ``gemm_a16w16``, and the all-reduce + RMSNorm is the one of
-    ``all_reduce_rmsnorm_quant``. All ranks get the same bits. Token counts whose
-    config has FUSED false run ``gemm_a16w16``, then ``all_reduce_rmsnorm_quant``.
+    ``all_reduce_rmsnorm_quant``. All ranks get the same bits. The op runs
+    ``gemm_a16w16``, then ``all_reduce_rmsnorm_quant``, when the config of the token
+    count has FUSED false, or when K is not at least NUM_BUFFERS whole tiles of BLOCK_K.
 
     Args:
-        x (torch.Tensor): bf16 (tokens, K), the input of this rank. K is a multiple
-            of the BLOCK_K of the tile.
+        x (torch.Tensor): bf16 (tokens, K), the input of this rank, 16-byte aligned.
         w (torch.Tensor): bf16 (hidden, K), the weight of this rank. hidden is a
-            power of 2 and at least 256. An x or w that does not start on 16 bytes
-            is copied first.
+            power of 2 and at least 256. 16-byte aligned.
         residual (torch.Tensor): bf16 (tokens, hidden), the same on all ranks.
         weight (torch.Tensor): bf16 (hidden,). With gemma, the norm uses 1 + weight.
         inboxes, calls: The result of ``all_reduce_init``, for the fused kernel of
@@ -55,17 +54,19 @@ def gemm_a16w16_all_reduce_rmsnorm(
     assert w.shape == (hidden, k) and residual.shape == (tokens, hidden)
     assert weight.shape == (hidden,)
     assert all(t.is_contiguous() for t in (x, w, residual, weight))
-    # TDM needs 16-byte bases: a view such as flat[1:].view(tokens, k) gets an aligned copy.
-    if x.data_ptr() % 16:
-        x = x.clone()
-    if w.data_ptr() % 16:
-        w = w.clone()
+    assert (
+        x.data_ptr() % 16 == 0 and w.data_ptr() % 16 == 0
+    ), "x and w must start on a 16-byte boundary: TDM loads them"
     assert hidden >= 256 and hidden & (hidden - 1) == 0
     config, _ = get_gemm_config(
         "GEMM-A16W16-ALL-REDUCE-RMSNORM", tokens, hidden, k, backend="gluon"
     )
+    rows, block_n, block_k = config["ROWS"], config["BLOCK_N"], config["BLOCK_K"]
+    num_buffers, num_warps = config["NUM_BUFFERS"], config["num_warps"]
+    # The K pipeline of the fused kernel needs at least NUM_BUFFERS whole K tiles.
+    fits = k % block_k == 0 and k // block_k >= num_buffers
     # Gluon loads only here, on an arch that has the kernels.
-    if not config["FUSED"]:
+    if not (config["FUSED"] and fits):
         from aiter.ops.triton.comms.fused.all_reduce_rmsnorm_quant import (
             all_reduce_rmsnorm_quant,
         )
@@ -88,10 +89,6 @@ def gemm_a16w16_all_reduce_rmsnorm(
     )
     from aiter.ops.triton.comms.all_reduce import _LINES, _MAXIT
 
-    rows, block_n, block_k = config["ROWS"], config["BLOCK_N"], config["BLOCK_K"]
-    num_buffers, num_warps = config["NUM_BUFFERS"], config["num_warps"]
-    # The K pipeline needs at least NUM_BUFFERS K tiles.
-    assert k % block_k == 0 and k // block_k >= num_buffers
     # A triple of rows is one place in the inbox, so a state serves one hidden size.
     first = _HIDDEN.setdefault(calls.data_ptr(), hidden)
     assert first == hidden, f"these inboxes serve hidden {first}, not {hidden}"

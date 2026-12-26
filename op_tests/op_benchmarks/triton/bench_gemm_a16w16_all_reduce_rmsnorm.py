@@ -101,8 +101,8 @@ def _inbox_bytes(args):
     """max_bytes of all_reduce_init for the fused op and for the Gluon all-reduce, for
     all token counts. A triple of rows takes 2 * hidden int32 words of inbox, and
     max_bytes of 2 bytes a word holds them (as in all_reduce_init). The fused kernel
-    pads the triples to whole blocks of its config. The op's 2-kernel path (config
-    FUSED false) shares the inboxes of the Gluon all-reduce baseline."""
+    pads the triples to whole blocks of its config. The op's 2-kernel path shares the
+    inboxes of the Gluon all-reduce baseline."""
     fused, unfused = 0, 0
     for tokens in args.tokens:
         config, _ = get_gemm_config(
@@ -155,7 +155,10 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if torch.cuda.device_count() < WORLD_SIZE or arch_info.get_arch() != "gfx1250":
+    if torch.cuda.device_count() < WORLD_SIZE or arch_info.get_arch() not in (
+        "gfx1250",
+        "gfx1250-strict",
+    ):
         logger.warning("bench needs %d gfx1250 GPUs: skipped", WORLD_SIZE)
         return
     ensure_spawn_method()
