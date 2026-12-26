@@ -957,12 +957,10 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
         values = [c for c in table.columns if c not in [*keys, "nt", "_tag"]]
         return module, table, keys, [*values, "nt"]
 
-    def test_e2e_tune_keeps_the_replaced_rows(self):
-        """--e2e_tune replaces the row of a shape, not the flydsl_fallback one."""
-        module, table, keys, values = self._model_table("glm5_ptpc_tuned_fmoe.csv")
-        kept = table[table["_tag"] == "flydsl_fallback"]
+    def _e2e_tune(self, module, table, keys, values, shape, runs=1):
+        """`table` after `runs` e2e tunes of `shape`, which one FlyDSL config wins."""
         tuner = module.FmoeTuner("testFmoe", keys, values, "test")
-        tuner.untunedf = kept[keys].iloc[[0]].reset_index(drop=True)
+        tuner.untunedf = shape[keys].reset_index(drop=True)
         slow, fast = (
             [{"e2e_us": us, "err_ratio": 0.0, "status": "ok", "calc_diff": 0.0}]
             for us in (100.0, 1.5)
@@ -983,37 +981,55 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
                     tuner, "_flydsl_blockscale_e2e_candidates", return_value=[]
                 ),
             ):
-                tuner.e2e_tune(args)
-            written = pd.read_csv(path)
-        after = written[written["_tag"] == "flydsl_fallback"]
+                for _ in range(runs):
+                    tuner.e2e_tune(args)
+            return pd.read_csv(path)
+
+    def _rows(self, table, keys):
         columns = [*keys, "kernelName1", "kernelName2"]
-        self.assertEqual(
-            sorted(after[columns].astype(str).values.tolist()),
-            sorted(kept[columns].astype(str).values.tolist()),
-        )
+        return sorted(table[columns].astype(str).values.tolist())
+
+    def test_e2e_tune_keeps_the_replaced_rows(self):
+        """--e2e_tune replaces the row of a shape, not the flydsl_fallback one."""
+        module, table, keys, values = self._model_table("glm5_ptpc_tuned_fmoe.csv")
+        kept = table[table["_tag"] == "flydsl_fallback"]
+        written = self._e2e_tune(module, table, keys, values, kept.iloc[[0]])
+        after = written[written["_tag"] == "flydsl_fallback"]
+        self.assertEqual(self._rows(after, keys), self._rows(kept, keys))
         tuned = written[written["us"].astype(float) == 1.5]
-        self.assertEqual(
-            tuned["kernelName1"].tolist(), ["impl__flydsl_gfx942__cfg"], written
-        )
+        self.assertEqual(tuned["kernelName1"].tolist(), ["impl__flydsl_gfx942__cfg"])
         self.assertEqual(len(written), len(table))
 
     def test_e2e_tune_keeps_the_ck_pair_it_replaces(self):
-        """A FlyDSL row that beats an untagged CK pair keeps it as flydsl_fallback;
-        a key that has one keeps that one, and another FlyDSL row is not kept."""
-        module, table, keys, _ = self._model_table("glm5_ptpc_tuned_fmoe.csv")
-        kept = table[table["_tag"] == "flydsl_fallback"]
-        pairs = kept.assign(_tag=float("nan"))
-        flydsl = table[table["kernelName1"].str.startswith("impl__flydsl_")]
-        flydsl = flydsl[flydsl["gfx"] == "gfx950"]
-        got = module._keep_replaced_ck_pairs(pairs, flydsl, keys)
-        self.assertEqual(set(got["_tag"]), {"flydsl_fallback"})
-        self.assertEqual(len(got), len(kept))
-        for rows in (table, flydsl):
-            got = module._keep_replaced_ck_pairs(rows, flydsl, keys)
-            self.assertEqual(
-                int((got["_tag"] == "flydsl_fallback").sum()),
-                int((rows["_tag"] == "flydsl_fallback").sum()),
-            )
+        """A FlyDSL row that beats an untagged gfx950 CK pair keeps it as
+        flydsl_fallback, also in a table without gfx or _tag and on a second run. The
+        rows of a swiglu_limit stay."""
+        module, table, keys, values = self._model_table("glm5_ptpc_tuned_fmoe.csv")
+        pairs = table[table["_tag"] == "flydsl_fallback"].drop(columns=["_tag"])
+        shape = pairs.iloc[[0]]
+        limit = "swiglu_limit=10"
+        limited = pd.concat(
+            [
+                pairs.assign(_tag=float("nan")),
+                shape.assign(kernelName1="impl__flydsl_gfx942__limit", _tag=limit),
+                shape.assign(_tag=f"{limit};flydsl_fallback"),
+            ]
+        )
+        for name, before in (
+            ("tagged", pairs.assign(_tag=float("nan"))),
+            ("no tag", pairs),
+            ("no gfx", pairs.drop(columns=["gfx"])),
+            ("limit", limited),
+        ):
+            for runs in (1, 2):
+                with self.subTest(name, runs=runs):
+                    written = self._e2e_tune(module, before, keys, values, shape, runs)
+                    after = written[written["_tag"] == "flydsl_fallback"]
+                    self.assertEqual(self._rows(after, keys), self._rows(shape, keys))
+                    self.assertEqual(len(written), len(before) + 1)
+                    self.assertEqual(set(written["gfx"]), {"gfx950"})
+                    of_limit = written["_tag"].astype(str).str.startswith(limit)
+                    self.assertEqual(int(of_limit.sum()), 2 * (name == "limit"))
 
     def test_mxfp4_tune_keeps_the_replaced_rows(self):
         """The MXFP4 tuner writes and sorts a table without losing or updating its

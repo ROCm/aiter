@@ -1025,6 +1025,14 @@ def _flydsl_fallback_rows(tunedf: "pd.DataFrame") -> "pd.Series":
     return tags.str.endswith(FLYDSL_FALLBACK_TAG).astype(bool)
 
 
+def _tagged_rows(tunedf: "pd.DataFrame") -> "pd.Series":
+    """Mask of the flydsl_fallback and swiglu_limit rows."""
+    if "_tag" not in tunedf.columns:
+        return pd.Series(False, index=tunedf.index, dtype=bool)
+    tags = tunedf["_tag"].map(row_tag).astype(str)
+    return tags.str.contains(f"{FLYDSL_FALLBACK_TAG}|swiglu_limit=").astype(bool)
+
+
 def _keep_replaced_ck_pairs(existing, new, keys) -> "pd.DataFrame":
     """`existing` with the untagged gfx950 pairs that end in a CK stage 2 and that a
     whole-graph FlyDSL row of `new` replaces tagged flydsl_fallback: dispatch runs them
@@ -1036,8 +1044,8 @@ def _keep_replaced_ck_pairs(existing, new, keys) -> "pd.DataFrame":
         & new["kernelName1"].astype(str).str.startswith("impl__flydsl_")
     ]
     row_keys = existing[keys].apply(tuple, axis=1)
-    kept = set(row_keys[_flydsl_fallback_rows(existing)])
     tags = existing.get("_tag", pd.Series("", index=existing.index)).map(row_tag)
+    kept = set(row_keys[tags == FLYDSL_FALLBACK_TAG])
     replaced = (
         row_keys.isin(set(flydsl[keys].apply(tuple, axis=1)) - kept)
         & (tags == "")
@@ -7650,7 +7658,8 @@ class FmoeTuner(TunerCommon):
             # where the new kernel doesn't beat the baseline.
             key_cols = []
             if os.path.exists(output_file):
-                existing_df = pd.read_csv(output_file)
+                # Fill a missing gfx, so the rows of older tables match by key.
+                existing_df = self._normalize_tuned_identity(pd.read_csv(output_file))
                 # Build key for dedup: use the untuned input columns
                 key_cols = [
                     c
@@ -7659,14 +7668,15 @@ class FmoeTuner(TunerCommon):
                 ]
                 if key_cols:
                     # Remove from existing any rows that will be replaced by new results,
-                    # but keep the pairs their FlyDSL rows fall back to.
+                    # but keep the pairs their FlyDSL rows fall back to and the rows
+                    # of a swiglu_limit, which this tune does not time.
                     existing_df = _keep_replaced_ck_pairs(
                         existing_df, new_tunedf, key_cols
                     )
                     new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
                     keep_mask = ~existing_df[key_cols].apply(tuple, axis=1).isin(
                         new_keys
-                    ) | _flydsl_fallback_rows(existing_df)
+                    ) | _tagged_rows(existing_df)
                     merged_df = pd.concat(
                         [existing_df[keep_mask], new_tunedf], ignore_index=True
                     )
