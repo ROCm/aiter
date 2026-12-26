@@ -77,7 +77,7 @@ def build_mha_v4(
     SPLIT = kv_splits > 1
     OUT_DTYPE = fx.Float32 if SPLIT else fx.BFloat16
     TAIL_MASK = tail or HAS_LENGTHS or THD or CAUSAL or SPLIT
-    MASK_BOUNDARY = CAUSAL or (TAIL_MASK and BLOCK_M != 128)
+    MASK_BOUNDARY = CAUSAL or (TAIL_MASK and (fused_softmax or BLOCK_M != 128))
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
@@ -92,7 +92,7 @@ def build_mha_v4(
     NUM_S_ACCS = BLOCK_N // 16
     NUM_S_VALS = BLOCK_N // 2
     # Pad the K stride for byte WMMA or the original BF16 transpose.
-    STRIDE = head_dim + (16 if FUSED_SOFTMAX else 4)
+    STRIDE = head_dim + (8 if FUSED_SOFTMAX else 4)
     # Reusing the K tile for V halves the LDS footprint for 64-row
     # sparse blocks. Each phase must finish reading before the next store.
     # Separate 32-column tiles let the BF16 buffer path overlap K and V work.
@@ -104,11 +104,16 @@ def build_mha_v4(
     if FUSED_SOFTMAX:
         V_BASE = TILE_ELEMS // 2 if SCALED_QK else TILE_ELEMS
         LDS_ELEMS = V_BASE + (BLOCK_N + 8) * head_dim // 2
+    # Each wave loads 16x16 E4M3 fragments, eight bytes per lane.
+    NUM_V = BLOCK_N * head_dim // (BLOCK_SIZE * 8)
+    if FUSED_SOFTMAX and BLOCK_N * head_dim % (BLOCK_SIZE * 8):
+        raise ValueError("The transposed V tile must have whole wave fragments")
     VEC_WIDTH = vec
     THREADS_PER_ROW, LOAD_BATCHES, GUARD = kv_load_schedule(
         BLOCK_SIZE, head_dim, BLOCK_N, vec
     )
     NUM_CHUNKS = BLOCK_N * THREADS_PER_ROW
+    SHIFT_INDEX = 2 + D_CHUNKS + NUM_V
     # For zero or negative scales, scale before applying the tail mask
     # and finding the row maximum. Keep -inf sentinels unscaled.
     JENSEN = jensen
@@ -428,6 +433,35 @@ def build_mha_v4(
             return pieces
 
         def fetch_v(start):
+            if const_expr(FUSED_SOFTMAX):
+                result = []
+                for i in range_constexpr(NUM_V):
+                    frag = wave + fx.Uint64(i * (BLOCK_SIZE // 32))
+                    # RDNA4 GLOBAL_LOAD_TR_B64, ISA section 11.6. Swap
+                    # row bits 2 and 3 before the wave transpose.
+                    tok = (
+                        fx.Uint64(start)
+                        + (frag // D_CHUNKS) * 16
+                        + (lane16 % 4)
+                        + (lane16 // 4 % 2) * 8
+                        + (lane16 // 8) * 4
+                    )
+                    if const_expr(TAIL_MASK):
+                        tok = (tok < n64).select(tok, fx.Uint64(0))
+                    addr = (
+                        kv_base
+                        + tok * (kv_heads * head_dim)
+                        + (frag % D_CHUNKS) * 16
+                        + klane * 8
+                    )
+                    ptr = fx.to_llvm_ptr(fx.add_offset(v_ptr, fx.Int64(addr)))
+                    # The LLVM intrinsic returns two packed dwords per lane.
+                    result.append(
+                        Vec(
+                            fx.rocdl.global_load_tr_b64(Vec.make_type(2, fx.Int32), ptr)
+                        ).bitcast(fx.Float8E4M3FN)
+                    )
+                return result
             if const_expr(BUFFER_V):
                 return fetch_buffer(v_resource, start)
             return fetch(v_ptr, start)
@@ -509,19 +543,13 @@ def build_mha_v4(
                 for i in range_constexpr(LOAD_BATCHES):
                     v_pieces[i] = v_pieces[i].to(fx.Float32).to(elem_dtype)
             if const_expr(FUSED_SOFTMAX):
-                for i in range_constexpr(LOAD_BATCHES):
-                    chunk_v = tid + fx.Uint64(i * BLOCK_SIZE)
-                    r_v = chunk_v // THREADS_PER_ROW
-                    c_v = (chunk_v % THREADS_PER_ROW) * VEC_WIDTH
-                    for j in range_constexpr(VEC_WIDTH):
-                        vc = c_v + fx.Uint64(j)
-                        write = fx.Uint64(V_BASE * 2) + vc * (BLOCK_N + 8) + r_v
-                        val = Vec.from_elements([v_pieces[i][j]], fx.Float8E4M3FN)
-                        if const_expr(GUARD):
-                            if chunk_v < fx.Uint64(NUM_CHUNKS):
-                                shared(write, 1, 2).store(val)
-                        else:
-                            shared(write, 1, 2).store(val)
+                # Swap lane bits 3 and 4 for the WMMA fragment order.
+                dst_lane = lane16 % 8 + lane16 // 8 * 16 + klane * 8
+                for i in range_constexpr(NUM_V):
+                    frag = wave + fx.Uint64(i * (BLOCK_SIZE // 32))
+                    shared(
+                        fx.Uint64(V_BASE * 2) + frag * 256 + dst_lane * 8, 8, 2
+                    ).store(v_pieces[i])
             else:
                 stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
             gpu.barrier()
@@ -543,8 +571,8 @@ def build_mha_v4(
                     row = fx.Int64(part * 32 + step * 16) + klane * 8
                     offset = fx.Int64(V_BASE + dc * 16) + lane16 + row * STRIDE
                     if const_expr(FUSED_SOFTMAX):
-                        vc = lane16 + fx.Int64(dc * 16)
-                        read = fx.Int64(V_BASE * 2) + vc * (BLOCK_N + 8) + row
+                        frag_v = (part * 2 + step) * D_CHUNKS + dc
+                        read = fx.Uint64(V_BASE * 2 + frag_v * 256) + (tid % 32) * 8
                         packs.append(Vec(shared(read, 8, 2).load()))
                     else:
                         elems = []
@@ -594,7 +622,9 @@ def build_mha_v4(
             else:
                 v_pieces = [
                     state[2 + D_CHUNKS + i]
-                    for i in range_constexpr(LOAD_BATCHES * V_PARTS)
+                    for i in range_constexpr(
+                        NUM_V if FUSED_SOFTMAX else LOAD_BATCHES * V_PARTS
+                    )
                 ]
 
             # Seed QK with the row offset in accumulator units. With INT8
@@ -720,12 +750,17 @@ def build_mha_v4(
                     fx.Float32(fx.math.ceil(top)), c_zero_f
                 )
                 m_new_raw = reference + shift_m
-                corr = fx.exp2(c_zero_f - _fmax(c_zero_f, shift_m), fastmath="fast")
+                # Carry both sums in this tile's units. Bounding the shift
+                # at -48 keeps the previous numerator in FP32 range even
+                # for 2**31 keys, 32 bits of growth and |V| up to 448.
                 log_tile = _fmax(
-                    fx.Float32(-96.0), fx.Float32(fx.math.ceil(top - shift_m))
+                    fx.Float32(-40.0), fx.Float32(fx.math.ceil(top - shift_m))
                 ) - fx.Float32(8.0)
                 gain_p = fx.exp2(c_zero_f - log_tile, fastmath="fast")
-                inv_p = fx.exp2(log_tile, fastmath="fast")
+                prior = state[SHIFT_INDEX]
+                corr = fx.exp2(
+                    prior - log_tile - _fmax(c_zero_f, shift_m), fastmath="fast"
+                )
                 # Form a BF16 proxy in the top 16 bits, then narrow to FP8.
                 p_vals = []
                 for r in range_constexpr(NUM_S_VALS):
@@ -742,13 +777,10 @@ def build_mha_v4(
                     vals = [p_vals[part * 8 + j] for j in range(8)]
                     prob = Vec.from_elements(vals, fx.Float32).to(fx.Float8E4M3FN)
                     sums = wmma_pv8(ones, prob, sums)
-                tile_sum = fx.Float32(sums[0]) * inv_p
-                l_new = l_running * corr + tile_sum
-                delta = accumulate_v(
-                    [c_zero_v8f32 for _ in range(D_CHUNKS)], p_vals, v_pieces
-                )
+                l_new = l_running * corr + fx.Float32(sums[0])
                 for dc in range_constexpr(D_CHUNKS):
-                    o_accs[dc] = o_accs[dc] * corr + delta[dc] * inv_p
+                    o_accs[dc] = o_accs[dc] * corr
+                o_accs = accumulate_v(o_accs, p_vals, v_pieces)
             else:
                 m_new_raw = _fmax(m_running, row_max)
 
@@ -807,6 +839,8 @@ def build_mha_v4(
                         following, fx.Int64(0)
                     )
                 updates += fetch_v(following)
+            if const_expr(FUSED_SOFTMAX):
+                updates.append(log_tile)
             return updates
 
         init_args = [c_zero_f if const_expr(FUSED_SOFTMAX) else c_neg_inf, c_zero_f] + [
@@ -814,6 +848,8 @@ def build_mha_v4(
         ]
         if const_expr(not SPARSE):
             init_args += fetch_v(fx.Int64(0))
+        if const_expr(FUSED_SOFTMAX):
+            init_args.append(c_zero_f)
         if const_expr(RANGE_COLS > 0):
             pitch = ((cols + KV_TILE - 1) // KV_TILE) * (KV_TILE // 32)
             bitmap_row = fx.Int64(row_id) * pitch
@@ -904,7 +940,7 @@ def build_mha_v4(
             log_sum = fx.Float32(fx.rocdl.log(T.f32, fx.Float32(denom).ir_value()))
             lse = (
                 (
-                    result[0]
+                    result[0] + result[SHIFT_INDEX]
                     if const_expr(FUSED_SOFTMAX)
                     else result[0] * c_sm_scale_log2e
                 )

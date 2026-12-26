@@ -338,6 +338,35 @@ def test_mha_v4_gfx1201_block_causal(block):
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 quantized MHA v4")
+@parametrize("length", [63, 64, 65])
+def test_mha_v4_gfx1201_fp8_transpose(length):
+    from unittest.mock import patch
+
+    # 64**2 / sqrt(128) makes off-diagonal weights underflow even in
+    # FP32 after a rollback. Encode the row and column separately
+    # to expose lane permutations in both the load and the LDS store.
+    dtype = torch.float8_e4m3fn
+    q = (torch.eye(length, 128, device="cuda") * 64).to(dtype)[None, :, None, :]
+    row = torch.arange(length, device="cuda")[:, None]
+    col = torch.arange(128, device="cuda")[None, :]
+    v = ((row * 7 + col) % 17 - 8).to(dtype)[None, :, None, :]
+    unit = torch.ones(1, device="cuda")
+    with patch.dict("os.environ", AITER_MHA_V4_FUSED_SOFTMAX="1"):
+        out, _ = mha_v4_packed(
+            q,
+            q,
+            v,
+            unit,
+            unit,
+            unit,
+            *((AttentionFormat.FP8_E4M3,) * 3),
+            *((AttentionScaleMode.F32_PER_TENSOR,) * 3),
+            return_lse=True,
+        )
+    torch.testing.assert_close(out, v.bfloat16(), atol=0, rtol=0)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 quantized MHA v4")
 @parametrize("qk_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 def test_mha_v4_gfx1201_fused_rollback(qk_dtype):
     from unittest.mock import patch
