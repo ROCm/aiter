@@ -33,6 +33,39 @@ _supports_fp8 = _arch in ANY_FP8_ARCHS
 SEED = 0
 
 
+@pytest.mark.parametrize(
+    "batch, length, kv_length, heads, dim, dtype",
+    [
+        (1, 1024, 1024, 10, 64, torch.float16),
+        (2, 1024, 1024, 20, 64, torch.float16),
+        (2, 1024, 1024, 20, 64, torch.bfloat16),
+        (1, 1537, 1537, 24, 64, torch.float16),
+        (1, 4096, 256, 20, 128, torch.bfloat16),
+        (1, 1088, 1088, 24, 128, torch.bfloat16),
+        (1, 1025, 1025, 24, 128, torch.bfloat16),
+        (1, 4095, 257, 40, 128, torch.bfloat16),
+        (2, 256, 256, 8, 160, torch.bfloat16),
+    ],
+)
+def test_fa3_grouped_prefill(batch, length, kv_length, heads, dim, dtype):
+    torch.manual_seed(SEED)
+    q, k, v = [
+        torch.randn(batch, size, heads, dim, device="cuda", dtype=dtype)
+        for size in (length, kv_length, kv_length)
+    ]
+    out = flash_attn_func(q, k, v)
+    rows = [0, length // 2, length - 1]
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q[:, rows].transpose(1, 2).float(),
+        k.transpose(1, 2).float(),
+        v.transpose(1, 2).float(),
+    )
+    tol = 0.005 if dtype == torch.float16 else 0.01
+    torch.testing.assert_close(
+        out[:, rows].transpose(1, 2).float(), expected, atol=tol, rtol=tol
+    )
+
+
 # adopted from
 # https://github.com/Dao-AILab/flash-attention/blob/main/hopper/test_flash_attn_triton_amd.py#L628-L959
 
