@@ -45,7 +45,8 @@ def _fake_gfx950_param(m, n, k, kwargs):
         async_load_bytes=GFX950_DMA_BYTES,
         in_data_bytes=2,
         use_half_tile_interleaved=kwargs["use_half_tile_interleaved"],
-        is_split_k=kwargs["split_k"] > 1,
+        split_k=kwargs["split_k"],
+        lds_combine=False,
         use_split_k_workspace=kwargs.get("use_split_k_workspace", False),
         m_waves=kwargs["m_waves"],
         n_waves=kwargs["n_waves"],
@@ -894,7 +895,7 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
             if config.get("policy") == "sk"
             or (config["block_m"], config["block_n"]) == (128, 96)
         ]
-        self.assertEqual(len(derived), 8)
+        self.assertEqual(len(derived), 14)
         copied = {
             (config["block_m"], config["block_n"])
             for config in configs
@@ -902,7 +903,7 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
         }
         self.assertEqual(copied, {(128, 96)})
         self.assertIn({**wide, "block_n": 80}, configs)
-        self.assertFalse(
+        self.assertTrue(
             any(
                 config.get("use_half_tile_interleaved")
                 and config["split_k"] > 1
@@ -933,6 +934,54 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
             self.assertEqual({key: parsed[key] for key in config}, config)
 
 
+class TestGfx950FlydslSplitKCompileBound(unittest.TestCase):
+    """The catalog drops the split-K reductions from the MMA fragments that take
+    too long to compile, and keeps the reductions through LDS."""
+
+    @staticmethod
+    def _split_ks(n, split_ks):
+        import aiter.ops.flydsl.gemm_a16w16_policy as policy
+        from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950
+
+        # t64x128x64x4 on one wave: 4 x 8 MMA tiles per wave.
+        tiles = [(64, 128, 64, 4, split_k, 1, 1, 1, 0, False) for split_k in split_ks]
+        with (
+            mock.patch.dict("os.environ", {"FLYDSL_GPU_ARCH": "gfx950"}),
+            mock.patch.object(gemm_a16w16_gfx950, "device_cu_num", return_value=256),
+            mock.patch.object(policy, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(policy.itertools, "product", side_effect=[tiles, []]),
+            mock.patch.object(
+                policy.GemmConfigPruner, "prune", side_effect=lambda configs: configs
+            ),
+            mock.patch.object(policy.torch.cuda, "current_device", return_value=0),
+            mock.patch.object(
+                policy.torch.cuda, "get_device_properties", return_value=None
+            ),
+            mock.patch.object(policy, "band_stream_config", return_value=None),
+            mock.patch.object(policy, "get_flydsl_ring_configs", return_value=[]),
+            mock.patch.object(
+                policy, "get_flydsl_ring_splitk_configs", return_value=[]
+            ),
+        ):
+            configs = policy.get_flydsl_a16w16_configs(
+                64, n, 8448, torch.bfloat16, torch.bfloat16, False
+            )
+        return [
+            c["split_k"]
+            for c in configs
+            if "k_stagger" not in c
+            and not c.get("use_split_k_workspace")
+            and (c["block_m"], c["block_n"]) == (64, 128)
+        ]
+
+    def test_fragment_reduction_size_is_bounded(self):
+        # 40 tiles: the splits do not all fit on the CUs, so the partials come
+        # from the MMA fragments. 11^2 * 32 = 3872 is kept, 12^2 * 32 = 4608 is not.
+        self.assertEqual(self._split_ks(5120, (11, 12)), [11])
+        # 8 tiles: the splits fit on the CUs and share the reduction through LDS.
+        self.assertEqual(self._split_ks(1024, (11, 12)), [11, 12])
+
+
 class TestGfx950FlydslCandidates(unittest.TestCase):
     def test_internal_kernel_name_separates_code_changing_fields(self):
         from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
@@ -940,18 +989,18 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         bf16 = kernel.GEMM_A16W16_DTYPE_BF16
 
         with mock.patch.object(kernel, "get_rocm_arch", return_value="gfx950"):
-            atomic = kernel.make_gemm_a16w16_gfx950_param(
+            fp32 = kernel.make_gemm_a16w16_gfx950_param(
                 bf16, bf16, split_k=4, **_HTI_256
             )
             workspace = kernel.make_gemm_a16w16_gfx950_param(
                 bf16, bf16, split_k=4, use_split_k_workspace=True, **_HTI_256
             )
-        atomic_name = kernel.make_gemm_a16w16_gfx950_kernel_name(atomic)
+        fp32_name = kernel.make_gemm_a16w16_gfx950_kernel_name(fp32)
         workspace_name = kernel.make_gemm_a16w16_gfx950_kernel_name(workspace)
-        self.assertNotEqual(atomic_name, workspace_name)
-        self.assertNotIn("_skws", atomic_name)
+        self.assertNotEqual(fp32_name, workspace_name)
+        self.assertNotIn("_skws", fp32_name)
         self.assertIn("_skws", workspace_name)
-        self.assertTrue(atomic_name.endswith("_phti"))
+        self.assertTrue(fp32_name.endswith("_phti"))
         self.assertTrue(workspace_name.endswith("_phti"))
 
     def test_aot_specialization_key_separates_reduction_and_device(self):
@@ -964,7 +1013,10 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             mock.patch.object(
                 torch.cuda, "stream", return_value=contextlib.nullcontext()
             ),
-            mock.patch.object(kernel, "get_split_k_buffers", return_value=(None, None)),
+            mock.patch.object(kernel, "get_split_k_buffers", return_value=None),
+            mock.patch.object(
+                kernel, "get_split_k_workspace", return_value=(None, None)
+            ),
             mock.patch.object(
                 kernel, "_dynamic_tensor_arg", side_effect=lambda t, _: t
             ),
@@ -984,7 +1036,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
                 calls = launch.call_args_list
                 self.assertEqual(len(calls), 1 + workspace)
                 items, actual_device = calls[0].kwargs["specialization_key"]
-                self.assertEqual(dict(items)["use_split_k_workspace"], workspace)
+                self.assertEqual(dict(items[0])["use_split_k_workspace"], workspace)
                 self.assertEqual(actual_device, device)
                 if workspace:
                     self.assertEqual(calls[1].kwargs["specialization_key"], (device,))
@@ -1031,7 +1083,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
 
         base = SimpleNamespace(
             use_half_tile_interleaved=False,
-            is_split_k=False,
+            split_k=1,
             use_split_k_workspace=False,
             block_m=128,
             block_n=128,
@@ -1050,16 +1102,16 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
 
         self.assertIs(validate(base), base)
 
-        hti_atomic = SimpleNamespace(
+        hti_split_k = SimpleNamespace(
             **{
                 **vars(base),
                 "use_half_tile_interleaved": True,
-                "is_split_k": True,
+                "split_k": 2,
             }
         )
-        self.assertIsNone(validate(hti_atomic))
+        self.assertIs(validate(hti_split_k), hti_split_k)
         hti_workspace = SimpleNamespace(
-            **{**vars(hti_atomic), "use_split_k_workspace": True}
+            **{**vars(hti_split_k), "use_split_k_workspace": True}
         )
         self.assertIs(validate(hti_workspace), hti_workspace)
 
@@ -1208,7 +1260,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
                     split_k_workspace=True,
                     stream=mock.Mock(device=a.device),
                 )
-        # Names tuned before the marker existed keep the atomic reduction.
+        # Names without the marker use the fp32 split-K reduction.
         legacy = flydsl_hgemm_kernel_name(
             dtype=torch.bfloat16,
             out_dtype=torch.bfloat16,
@@ -1278,7 +1330,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             )
 
         # Stagger and B cache-policy variants have no workspace twin.
-        atomic = {
+        fp32_split_k = {
             without_workspace(config)
             for config in configs
             if config["split_k"] > 1
@@ -1289,10 +1341,18 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             without_workspace(config)
             for config in configs
             if config.get("use_split_k_workspace")
-            and not config["use_half_tile_interleaved"]
         }
-        self.assertTrue(atomic)
-        self.assertEqual(atomic, workspace)
+        self.assertTrue(fp32_split_k)
+        self.assertLessEqual(fp32_split_k, workspace)
+        # Only the fp32 fragment reduction unrolls over the splits.
+        for config in map(dict, workspace - fp32_split_k):
+            mma_tiles = (config["block_m"] // config["m_waves"] // 16) * (
+                config["block_n"] // config["n_waves"] // 16
+            )
+            self.assertGreater(
+                config["split_k"] ** 2 * mma_tiles,
+                policy.GFX950_MAX_FRAGMENT_SPLIT_K_UNROLL,
+            )
         self.assertFalse(
             any(
                 config.get("use_split_k_workspace") and config["split_k"] == 1
