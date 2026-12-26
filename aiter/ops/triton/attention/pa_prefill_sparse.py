@@ -2,7 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Sparse paged-prefill attention over two KV sources (prefix + extend) with
-per-head sink bias — gfx1250 (gluon) only.
+per-head sink bias — gfx1250 (gluon), and gfx942 for BF16 queries of 16
+heads by 512 (Triton).
 
 Exposes ``pa_prefill_sparse`` — grid ``(T, cdiv(H, BLOCK_H))``, one token
 and BLOCK_H heads per CTA. Same grid as the decode kernel. No split-K:
@@ -15,7 +16,9 @@ take a 1-D ``(kv_indices, kv_indptr)`` pair over one pool.
 
     gfx1250 -> gluon ``_pa_prefill_sparse``           (two sources, native)
     gfx950  -> gluon wrapper ``mla_gluon``            (single source)
-    else    -> triton ``_sparse_attn_prefill_kernel`` (single source)
+    else    -> triton ``_sparse_attn_prefill_kernel`` (single source; two
+               sources where a two-source launch is published: gfx942,
+               BF16, H=16, D=512)
 """
 
 import functools
@@ -46,17 +49,22 @@ _NO_PINNED_CONFIG = triton.Config({})
 
 
 @functools.lru_cache
-def _pinned_prefill_config(num_heads: int, head_dim: int) -> triton.Config | None:
-    """Published single-source prefill tile for this device and shape, if any.
+def _pinned_prefill_config(
+    num_heads: int, head_dim: int, two_source: bool = False
+) -> triton.Config | None:
+    """Published prefill tile for this device and shape, if any.
 
     Entries are keyed ``_sparse_attn_prefill_kernel_H{num_heads}_D{head_dim}``
-    in the arch's ``sparse_attention_dsv4/DEFAULT.json``. Devices and shapes
-    without an entry return None, quietly, and use the autotuned launch.
+    in the arch's ``sparse_attention_dsv4/DEFAULT.json``, with a
+    ``_TWO_SOURCE`` suffix for calls with an extend source. Devices and shapes
+    without an entry return None, quietly: single-source calls then use the
+    autotuned launch, and two-source calls are refused.
     """
+    suffix = "_TWO_SOURCE" if two_source else ""
     cfg = get_tuned_kernel_config(
         "attention",
         "SPARSE_ATTENTION_DSV4",
-        f"_sparse_attn_prefill_kernel_H{num_heads}_D{head_dim}",
+        f"_sparse_attn_prefill_kernel_H{num_heads}_D{head_dim}{suffix}",
         fallback=_NO_PINNED_CONFIG,
         warn_on_miss=False,
     )
@@ -79,8 +87,10 @@ def pa_prefill_sparse(
     """Sparse prefill attention over two KV sources with sink.
 
     Dispatches on arch: gfx1250 -> gluon (two sources), gfx950 -> `mla_gluon`,
-    otherwise the Triton kernel. Only gfx1250 reads a second KV source; the
-    other two serve the prefix source alone and reject a non-empty extend.
+    otherwise the Triton kernel. gfx1250 reads a second KV source, and so does
+    gfx942 for BF16 queries of 16 heads by 512 (DSv4.1-Flash at TP4); the
+    other branches serve the prefix source alone and reject a non-empty
+    extend.
 
     Meant for prefill-sized calls. The grid is one program per query token with
     no split over the KV slots, so a call with only a few query rows (a decode
@@ -99,14 +109,20 @@ def pa_prefill_sparse(
         kv_indices_extend: [total_extend] int32 — flat per-token row idx lists
             into kv. ``-1`` sentinels skipped. ``None`` for no extend source.
         kv_indptr_extend:  [T+1] int32 — true prefix sum. ``None`` for none.
-        attn_sink:         [H] fp32 — per-head softmax-denom bias.
+        attn_sink:         [H] fp32 — per-head softmax-denom bias. The Triton
+            branch takes any stride.
         softmax_scale:     float.
-        has_invalid:       gfx1250 only: whether index lists may hold ``-1``
-            sentinels (``None`` picks a heuristic). The Triton fallback always
-            skips ``-1`` and out-of-pool slots. gfx950 (``mla_gluon``) does not
-            check slot values: pass only valid slots there.
+        has_invalid:       gfx1250: whether index lists may hold ``-1``
+            sentinels (``None`` picks a heuristic). Triton with two sources
+            (gfx942): ``-1`` and out-of-pool slots are skipped unless this is
+            ``False``, which is only safe when every slot is in its pool.
+            Triton with one source always skips ``-1`` and out-of-pool slots.
+            gfx950 (``mla_gluon``) does not check slot values: pass only valid
+            slots there.
         out:               optional contiguous [T, H, D] buffer on q's device,
-            same dtype as q; written in place and returned.
+            same dtype as q; written in place and returned. On the Triton
+            branch it may be ``q`` itself, but must not otherwise overlap
+            ``q`` or a KV pool.
 
     Returns:
         [T, H, D] attention output, same dtype as q.
@@ -242,7 +258,7 @@ def pa_prefill_sparse(
         return out
 
     else:
-        # Portable Triton fallback.
+        # Triton: one kernel for one or two KV sources.
         # Same up-front checks as gfx1250: an fp8 KV pool would otherwise fail
         # inside tl.dot at compile time with an opaque CompilationError.
         if q.dtype not in (torch.bfloat16, torch.float16):
@@ -251,22 +267,49 @@ def pa_prefill_sparse(
             raise RuntimeError(
                 f"unified_kv dtype mismatch: kv={unified_kv.dtype}, q={q.dtype}"
             )
-        # The Triton kernel takes int32 or int64 indices as passed; converting
-        # int64 to int32 would silently wrap slots past 2^31 - 1.
-        kv_indices_prefix, kv_indptr_prefix = _prep_single_source(
-            kv_indices_prefix,
-            kv_indptr_prefix,
-            kv,
-            kv_indices_extend,
-            kv_indptr_extend,
-            index_dtypes=(torch.int32, torch.int64),
-        )
-        has_attn_sink = attn_sink is not None
-        if has_attn_sink:
-            attn_sink = attn_sink.contiguous()
-        else:
-            attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
         num_queries, num_heads, head_dim = q.shape
+        if attn_sink is not None and tuple(attn_sink.shape) != (num_heads,):
+            raise ValueError(
+                f"attn_sink must be [{num_heads}], got {tuple(attn_sink.shape)}"
+            )
+        _check_out_overlap(out, q, unified_kv, kv)
+        if kv is None:
+            # The Triton kernel takes int32 or int64 indices as passed; converting
+            # int64 to int32 would silently wrap slots past 2^31 - 1.
+            kv_indices_prefix, kv_indptr_prefix = _prep_single_source(
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv,
+                kv_indices_extend,
+                kv_indptr_extend,
+                index_dtypes=(torch.int32, torch.int64),
+            )
+            pinned = _pinned_prefill_config(num_heads, head_dim)
+            extend = {}
+        else:
+            pinned = _two_source_launch(
+                q,
+                unified_kv,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv,
+                kv_indices_extend,
+                kv_indptr_extend,
+            )
+            extend = {
+                "extend_kv_ptr": kv,
+                "extend_indices_ptr": kv_indices_extend,
+                "extend_indptr_ptr": kv_indptr_extend,
+                "extend_kv_stride_n": kv.stride(0),
+                "extend_kv_stride_d": kv.stride(1),
+                "num_extend_kv": kv.shape[0],
+                "HAS_EXTEND": True,
+                "HAS_INVALID": has_invalid is not False,
+            }
+        if num_queries == 0:
+            return out
+        if attn_sink is not None:
+            extend["attn_sink_stride"] = attn_sink.stride(0)
         block_d = triton.next_power_of_2(head_dim)
         args = (
             q,
@@ -289,7 +332,6 @@ def pa_prefill_sparse(
             float(softmax_scale),
         )
 
-        pinned = _pinned_prefill_config(num_heads, head_dim)
         if pinned is not None:
             # Published per-shape tile (configs/<arch>/.../sparse_attention_dsv4).
             block_h = pinned.kwargs["BLOCK_H"]
@@ -297,7 +339,7 @@ def pa_prefill_sparse(
                 (num_queries, triton.cdiv(num_heads, block_h))
             ](
                 *args,
-                HAS_ATTN_SINK=has_attn_sink,
+                HAS_ATTN_SINK=attn_sink is not None,
                 BLOCK_D=block_d,
                 # Drop the head/dim masks only; invalid KV rows are still
                 # masked out of the gather (never loaded), so an empty pool
@@ -306,6 +348,7 @@ def pa_prefill_sparse(
                 EVEN_D=block_d == head_dim,
                 num_warps=pinned.num_warps,
                 num_stages=pinned.num_stages,
+                **extend,
                 **pinned.kwargs,
             )
             return out
@@ -316,8 +359,9 @@ def pa_prefill_sparse(
         )
         _sparse_attn_prefill_kernel[grid](
             *args,
-            HAS_ATTN_SINK=has_attn_sink,
+            HAS_ATTN_SINK=attn_sink is not None,
             BLOCK_D=block_d,
+            **extend,
         )
         return out
 
@@ -325,6 +369,91 @@ def pa_prefill_sparse(
 # ---------------------------------------------------------------------------
 # Inputs preparation
 # ---------------------------------------------------------------------------
+
+
+def _two_source_launch(
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,
+    kv_indices_extend: torch.Tensor | None,
+    kv_indptr_extend: torch.Tensor | None,
+) -> triton.Config:
+    """Check a call with an extend source; return its published launch.
+
+    Two sources run only where a two-source launch is published for the
+    device and shape (gfx942: bf16 [T, 16, 512]).
+    """
+    num_queries, num_heads, head_dim = q.shape
+    pinned = _pinned_prefill_config(num_heads, head_dim, two_source=True)
+    if pinned is None or q.dtype != torch.bfloat16:
+        raise NotImplementedError(
+            f"pa_prefill_sparse reads a second KV source on {DEVICE_ARCH} only "
+            f"where a two-source launch is published (gfx942: bf16 [T, 16, 512]), "
+            f"got {q.dtype} {tuple(q.shape)}; merge the sources into unified_kv, "
+            f"or pass None for the extend trio."
+        )
+    if kv_indices_extend is None or kv_indptr_extend is None:
+        raise ValueError("kv needs kv_indices_extend and kv_indptr_extend")
+    for name, pool in (("unified_kv", unified_kv), ("kv", kv)):
+        if pool.dtype != q.dtype or pool.ndim != 2 or pool.shape[1] != head_dim:
+            raise ValueError(
+                f"{name} must be [rows, {head_dim}] {q.dtype}, "
+                f"got {pool.dtype} {tuple(pool.shape)}"
+            )
+    for name, index in (
+        ("kv_indices_prefix", kv_indices_prefix),
+        ("kv_indptr_prefix", kv_indptr_prefix),
+        ("kv_indices_extend", kv_indices_extend),
+        ("kv_indptr_extend", kv_indptr_extend),
+    ):
+        if index.dtype != torch.int32 or index.ndim != 1:
+            raise ValueError(f"{name} must be a 1-D int32 tensor")
+        if not index.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    if (
+        kv_indptr_prefix.numel() != num_queries + 1
+        or kv_indptr_extend.numel() != num_queries + 1
+    ):
+        raise ValueError("kv_indptr_prefix and kv_indptr_extend need T + 1 entries")
+    return pinned
+
+
+def _byte_span(t: torch.Tensor) -> tuple[int, int]:
+    """First and one-past-last byte that ``t``'s elements can occupy."""
+    if t.numel() == 0:
+        return 0, 0
+    extent = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+    return t.data_ptr(), t.data_ptr() + extent * t.element_size()
+
+
+def _check_out_overlap(
+    out: torch.Tensor,
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    kv: torch.Tensor | None,
+) -> None:
+    """Each program reads its own q rows before writing the same out rows, so
+    ``out`` may be ``q`` itself. Any other overlap with q or a KV pool lets one
+    program overwrite rows that another one still reads."""
+    out_start, out_end = _byte_span(out)
+    sources = [("q", q), ("unified_kv", unified_kv)]
+    if kv is not None:
+        sources.append(("kv", kv))
+    for name, tensor in sources:
+        if (
+            tensor is q
+            and q.data_ptr() == out.data_ptr()
+            and q.stride() == out.stride()
+        ):
+            continue
+        start, end = _byte_span(tensor)
+        if start < out_end and out_start < end:
+            raise ValueError(
+                f"out overlaps {name}: out may be q itself but must not "
+                f"otherwise share memory with q or a KV pool"
+            )
 
 
 def _prep_single_source(
@@ -353,8 +482,9 @@ def _prep_single_source(
         raise NotImplementedError(
             f"pa_prefill_sparse got an extend KV source ({', '.join(provided)}), "
             f"but {DEVICE_ARCH} is served by a single-source kernel that reads "
-            f"only unified_kv. Two KV sources are supported on gfx1250 only; "
-            f"merge them into unified_kv, or pass None for the extend trio."
+            f"only unified_kv. Two KV sources are supported on gfx1250, and on "
+            f"gfx942 for bf16 [T, 16, 512] queries; merge them into "
+            f"unified_kv, or pass None for the extend trio."
         )
 
     return (
