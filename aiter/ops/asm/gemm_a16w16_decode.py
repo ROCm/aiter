@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""gemm_a16w16_decode_load, called at weight load, returns the row counts with the bits of F.linear. gemm_a16w16_decode_wide is not bit-identical to it and reads weight as well as packed."""
+
 import contextlib
 import ctypes
 import os
@@ -61,6 +63,23 @@ _PACKED = {
     (6144, 8192): _Kernel(192, 192, 53673984, 16),
     (9216, 6144): _Kernel(576, 64, 58392576, 16),
 }
+
+
+class _Wide(NamedTuple):
+    first_row: int
+    last_row: int
+    groups: int
+    items: int
+    scratch_bytes: int
+
+
+_WIDE = {
+    (6144, 8192): (_Wide(49, 64, 288, 512, 4721664),),
+    (9216, 6144): (
+        _Wide(49, 64, 288, 256, 9439488),
+        _Wide(193, 256, 288, 256, 0),
+    ),
+}
 _loaded = {}
 _packed_rows = {}
 
@@ -86,6 +105,29 @@ class _PackedArgs(ctypes.Structure):
         ("ldx", ctypes.c_uint32),
         ("ldy", ctypes.c_uint32),
         ("rows", ctypes.c_uint32),
+    ]
+
+
+class _WideArgs(ctypes.Structure):
+    _fields_ = [
+        ("packed", ctypes.c_void_p),
+        ("x", ctypes.c_void_p),
+        ("y", ctypes.c_void_p),
+        ("scratch", ctypes.c_void_p),
+        ("m", ctypes.c_uint32),
+        ("ldx", ctypes.c_uint32),
+        ("ldy", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class _WideWeightArgs(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_void_p),
+        ("w", ctypes.c_void_p),
+        ("y", ctypes.c_void_p),
+        ("m", ctypes.c_int),
+        ("scratch", ctypes.c_void_p),
     ]
 
 
@@ -120,7 +162,6 @@ def _full_gfx942(device: torch.device) -> bool:
 
 
 def gemm_a16w16_decode_load(weight: torch.Tensor) -> tuple[int, ...]:
-    """Call at weight load. Returns the row counts whose output has the bits of F.linear."""
     shape = tuple(weight.shape)
     if not weight.is_cuda or weight.dtype != dtypes.bf16 or shape not in _KERNELS:
         return ()
@@ -279,3 +320,68 @@ def gemm_a16w16_decode_packed(
             f"weight {tuple(weight.shape)} {weight.dtype}"
         )
     return _launch_packed(x, packed, weight.shape[0])
+
+
+def _wide_kernel(m: int, shape: tuple[int, int]) -> _Wide | None:
+    return next(
+        (k for k in _WIDE.get(shape, ()) if k.first_row <= m <= k.last_row), None
+    )
+
+
+def gemm_a16w16_decode_wide_supports(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor
+) -> bool:
+    shape = tuple(weight.shape)
+    return (
+        x.dim() == weight.dim() == 2
+        and x.is_cuda
+        and x.device == weight.device == packed.device
+        and x.shape[1] == weight.shape[1]
+        and x.dtype == weight.dtype == dtypes.bf16
+        and all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in (x, weight))
+        and _wide_kernel(x.shape[0], shape) is not None
+        and _full_gfx942(x.device)
+        and packed.dtype == torch.uint8
+        and packed.numel() == _PACKED[shape].packed_bytes
+        and packed.is_contiguous()
+    )
+
+
+def gemm_a16w16_decode_wide(
+    x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor
+) -> torch.Tensor:
+    if not gemm_a16w16_decode_wide_supports(x, weight, packed):
+        raise RuntimeError(
+            f"gemm_a16w16_decode_wide: unsupported x {tuple(x.shape)} {x.dtype}, "
+            f"weight {tuple(weight.shape)} {weight.dtype}"
+        )
+    (m, k), n, dev = x.shape, weight.shape[0], x.device.index
+    kernel = _wide_kernel(m, (n, k))
+    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    scratch = torch.empty(kernel.scratch_bytes, dtype=torch.uint8, device=x.device)
+    if n == 6144:
+        args = _WideWeightArgs(
+            x.data_ptr(), weight.data_ptr(), y.data_ptr(), m, scratch.data_ptr()
+        )
+    else:
+        args = _WideArgs(
+            packed.data_ptr(),
+            x.data_ptr(),
+            y.data_ptr(),
+            scratch.data_ptr(),
+            *(m, k, n, 0),
+        )
+    co = f"gemm_a16w16_decode_wide_{n}x{k}.co"
+    with device_guard(dev):
+        launch_co(
+            get_function(
+                os.path.join(os.path.dirname(_CO), co),
+                f"gemm_a16w16_decode_wide_{n}x{k}_m{kernel.last_row}",
+                dev,
+            ),
+            (kernel.groups, 1, 1),
+            (kernel.items, 1, 1),
+            args,
+            stream=current_raw_stream(dev),
+        )
+    return y

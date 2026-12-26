@@ -51,6 +51,7 @@ def test_decode_rows():
 
 def test_decode_packed():
     if get_gfx() != "gfx942":
+        aiter.logger.info("decode packed skipped: not gfx942")
         return
     linear = F.linear
 
@@ -102,6 +103,66 @@ def test_decode_packed():
     assert decode.gemm_a16w16_decode_pack(w) is None, "a value that does not fit"
 
 
+def _errors(out, x, w):
+    exact = x.double() @ w.double().T
+    error = (out.double() - exact).abs()
+    return error.mean().item(), error.max().item()
+
+
+def test_decode_wide():
+    if get_gfx() != "gfx942":
+        aiter.logger.info("decode wide skipped: not gfx942")
+        return
+    gen = torch.Generator("cuda").manual_seed(0)
+    for (n, k), kernels in decode._WIDE.items():
+        w = torch.randn(n, k, generator=gen, device="cuda")
+        w = (w / 4).to(dtypes.fp8).to(dtypes.bf16)
+        packed = decode.gemm_a16w16_decode_pack(w)
+        assert packed is not None, (n, k)
+        for kernel in kernels:
+            first, last = kernel.first_row, kernel.last_row
+            full = torch.randn(last + 1, k, generator=gen, device="cuda")
+            scale = torch.exp2(torch.randint_like(full, -6, 7))
+            worst = [0.0, 0.0]
+            for name, x in (("normal", full), ("wide", full * scale)):
+                x = x.to(dtypes.bf16)
+                for m in range(first, last + 1):
+                    dirty = torch.empty(
+                        kernel.scratch_bytes, dtype=torch.uint8, device="cuda"
+                    )
+                    dirty.random_(generator=gen)
+                    del dirty
+                    out = decode.gemm_a16w16_decode_wide(x[:m], w, packed)
+                    new = _errors(out, x[:m], w)
+                    old = _errors(F.linear(x[:m], w), x[:m], w)
+                    ratios = [a / b for a, b in zip(new, old)]
+                    assert ratios[0] <= 1.000001, (n, k, m, name, ratios)
+                    assert ratios[1] <= 1.0, (n, k, m, name, ratios)
+                    worst = [max(a, b) for a, b in zip(worst, ratios)]
+                bad = out.clone()
+                bad[-1] = bad[-1].flip(0)
+                assert _errors(bad, x[:m], w)[0] > 1.000001 * old[0]
+                for m in (first - 1, last + 1):
+                    assert not decode.gemm_a16w16_decode_wide_supports(x[:m], w, packed)
+            x[0, 3], x[last - 1, 5] = float("nan"), float("inf")
+            out = decode.gemm_a16w16_decode_wide(x[:last], w, packed).isfinite()
+            assert torch.equal(out, F.linear(x[:last], w).isfinite()) and out.any()
+            aiter.logger.info(
+                "decode wide N=%s K=%s M=%s..%s: error / F.linear mean %.6f max %.6f",
+                *(n, k, first, last, *worst),
+            )
+
+    graph = torch.cuda.CUDAGraph()
+    x = x[:last]
+    with torch.cuda.graph(graph):
+        out = decode.gemm_a16w16_decode_wide(x, w, packed)
+    for _ in range(3):
+        x.copy_(torch.randn(x.shape, generator=gen, device="cuda"))
+        graph.replay()
+        assert torch.equal(out, decode.gemm_a16w16_decode_wide(x, w, packed))
+
+
 if __name__ == "__main__":
     test_decode_rows()
     test_decode_packed()
+    test_decode_wide()
