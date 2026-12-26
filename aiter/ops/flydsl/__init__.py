@@ -113,6 +113,14 @@ _LAZY_IMPORTS = {
     "Mxfp6MoeWeights": (".mxfp6_moe.op", "Mxfp6MoeWeights"),
     "Mxfp6StageConfig": (".mxfp6_moe.policy", "Mxfp6StageConfig"),
     "flydsl_mxfp6_moe": (".mxfp6_moe.op", "flydsl_mxfp6_moe"),
+    "flydsl_pa_mqa_logits_mxfp4": (
+        ".pa_mqa_logits_mxfp4",
+        "flydsl_pa_mqa_logits_mxfp4",
+    ),
+    "flydsl_pa_mqa_logits_mxfp4_supported": (
+        ".pa_mqa_logits_mxfp4",
+        "flydsl_pa_mqa_logits_mxfp4_supported",
+    ),
     "prepare_mxfp6_moe_packed_weights": (
         ".mxfp6_moe.op",
         "prepare_mxfp6_moe_packed_weights",
@@ -358,6 +366,8 @@ __all__ = [
     "flydsl_pa_mqa_logits_fp4_prefill",
     "flydsl_pa_mqa_logits_fp4_rowgroup",
     "flydsl_pa_mqa_logits_fp4_varqlen",
+    "flydsl_pa_mqa_logits_mxfp4",
+    "flydsl_pa_mqa_logits_mxfp4_supported",
     "flydsl_preshuffle_gemm_a8",
     "flydsl_qk_norm_rope_quant",
     "flydsl_rot_quant",
