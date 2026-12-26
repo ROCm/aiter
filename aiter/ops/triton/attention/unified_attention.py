@@ -2164,9 +2164,17 @@ def _unified_attention_gfx950(
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
 
+    # ONE_Q_BLOCK in the config turns on a grid with one program per sequence.
+    # That grid is only correct if every query of the batch fits in one block.
+    one_q_block = (
+        config.get("ONE_Q_BLOCK", False)
+        and not params.all_decode
+        and params.max_seqlen_q <= BLOCK_Q
+    )
     if params.all_decode:
-        total_query_blocks = params.num_seqs
-        grid = (total_query_blocks, params.num_kv_heads)
+        grid = (params.num_seqs, params.num_kv_heads)
+    elif one_q_block:
+        grid = (params.num_kv_heads, params.num_seqs)
     else:
         total_query_blocks = params.num_tokens // BLOCK_Q + params.num_seqs
         grid = (params.num_kv_heads, total_query_blocks)
@@ -2241,6 +2249,7 @@ def _unified_attention_gfx950(
         USE_STORE_BUFFER_OP=USE_STORE_BUFFER_OP,
         num_warps=num_warps,
         ALL_DECODE=params.all_decode,
+        ONE_Q_BLOCK=one_q_block,
         CAUSAL=params.causal,
         # useful for debugging when needed
         REMOVE_INDIRECT_ACCESS=False,

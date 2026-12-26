@@ -37,7 +37,8 @@
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64,
       "PRELOAD_PAGES": 0,
-      "USE_EXPLICIT_FMA": false
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
     },
     "D_LEQ_64.Q_LEQ_4.P_LEQ_8.SW.DT_bf16_bf16": {
       "BLOCK_M": 32,
@@ -48,7 +49,8 @@
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64,
       "PRELOAD_PAGES": 0,
-      "USE_EXPLICIT_FMA": false
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
     },
     "D_LEQ_64.Q_LEQ_8.P_LEQ_8.SW.DT_bf16_bf16": {
       "BLOCK_M": 64,
@@ -59,7 +61,8 @@
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64,
       "PRELOAD_PAGES": 0,
-      "USE_EXPLICIT_FMA": false
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
     },
     "D_LEQ_64.Q_LEQ_16.P_LEQ_8.SW.DT_bf16_bf16": {
       "BLOCK_M": 128,
@@ -70,7 +73,8 @@
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64,
       "PRELOAD_PAGES": 0,
-      "USE_EXPLICIT_FMA": false
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
     },
     "D_LEQ_64.SW": {
       "BLOCK_M": 128,
@@ -81,7 +85,8 @@
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64,
       "PRELOAD_PAGES": 0,
-      "USE_EXPLICIT_FMA": false
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
     },
     "D_LEQ_128.SW": {
       "BLOCK_M": 128,
@@ -162,6 +167,42 @@
     }
   },
   "attn_3d": {
+    "D_LEQ_64.SW.Q_GEQ_64.DT_fp8_fp8": {
+      "BLOCK_M": 128,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 0,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
+    },
+    "D_LEQ_64.SW.Q_GEQ_64": {
+      "BLOCK_M": 128,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 0,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
+    },
+    "D_LEQ_64.SW.DT_fp8_fp8": {
+      "BLOCK_M": 32,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 1,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
+    },
+    "D_LEQ_64.SW": {
+      "BLOCK_M": 16,
+      "MFMA_DIM": 16,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 1,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false,
+      "ONE_Q_BLOCK": true
+    },
     "D_LEQ_64.Q_GEQ_64.DT_fp8_fp8": {
       "BLOCK_M": 128,
       "MFMA_DIM": 32,

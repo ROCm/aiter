@@ -1,3 +1,5 @@
+import math
+
 import torch
 import triton
 import triton.experimental.gluon.language as gl
@@ -315,6 +317,7 @@ class AttentionConfig:
     K_WIDTH_QK: gl.constexpr
     K_WIDTH_PV: gl.constexpr
     CAUSAL: gl.constexpr
+    SAFE_LOOP_COPIES_LAST_TILE: gl.constexpr
     NUM_MASKED_TILES: gl.constexpr
     NUM_BUFFERS: gl.constexpr
     MFMA_DIM: gl.constexpr
@@ -422,6 +425,10 @@ class AttentionConfig:
             f"dot reduces over TILE_SIZE"
         )
         self.CAUSAL = gl.constexpr(CAUSAL)
+        # Only the last tile can hold rows past the sequence end. Decode copies it in the
+        # safe loop because it has no masked loop. With a window both loops apply a mask,
+        # so the safe loop keeps all its tiles.
+        self.SAFE_LOOP_COPIES_LAST_TILE = gl.constexpr(ALL_DECODE or SLIDING_WINDOW > 0)
         self.NUM_BUFFERS = gl.constexpr(NUM_BUFFERS)
         self.USE_SINKS = gl.constexpr(USE_SINKS)
 
@@ -515,8 +522,11 @@ class AsyncKVLoader:
     block_table_stride: gl.tensor
     k_shared: gl.shared_memory_descriptor
     v_shared: gl.shared_memory_descriptor
+    k_row0_offset: gl.tensor
+    v_row0_offset: gl.tensor
     k_base_offset: gl.tensor
     v_base_offset: gl.tensor
+    seq_len: gl.tensor
 
     @gluon.constexpr_function
     def __init__(
@@ -529,8 +539,11 @@ class AsyncKVLoader:
         block_table_stride,
         k_shared,
         v_shared,
+        k_row0_offset,
+        v_row0_offset,
         k_base_offset,
         v_base_offset,
+        seq_len,
     ):
         self.cfg = cfg
         self.kv_cfg = kv_cfg
@@ -538,8 +551,11 @@ class AsyncKVLoader:
         self.value_cache_ptr = value_cache_ptr
         self.k_shared = k_shared
         self.v_shared = v_shared
+        self.k_row0_offset = k_row0_offset
+        self.v_row0_offset = v_row0_offset
         self.k_base_offset = k_base_offset
         self.v_base_offset = v_base_offset
+        self.seq_len = seq_len
         self.block_tables_ptr_shifted = block_tables_ptr_shifted
         self.block_table_stride = block_table_stride
 
@@ -552,6 +568,7 @@ class AsyncKVLoader:
         block_table_stride,
         kv_head_idx,
         num_blocks,
+        seq_len,
         REMOVE_INDIRECT_ACCESS,
         PRELOAD_PAGES: gl.constexpr = 0,
         PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
@@ -601,12 +618,12 @@ class AsyncKVLoader:
                 + rows_k * cfg.stride_k_cache_2
                 + cols_k
             )
+            k_row0_offset = k_base_offset  # not clamped
         else:
-            k_base_offset = (
-                kv_head_idx * cfg.stride_k_cache_2
-                + offs_d_k * cfg.stride_k_cache_3
-                + offs_n_k * cfg.stride_k_cache_1
+            k_row0_offset = (
+                kv_head_idx * cfg.stride_k_cache_2 + offs_d_k * cfg.stride_k_cache_3
             )
+            k_base_offset = k_row0_offset + offs_n_k * cfg.stride_k_cache_1
 
         offs_d_v = gl.arange(
             0, cfg.HEAD_SIZE, layout=gl.SliceLayout(0, kv_cfg.blocked_v)
@@ -626,12 +643,12 @@ class AsyncKVLoader:
                 + rows_v * cfg.stride_v_cache_2
                 + cols_v
             )
+            v_row0_offset = v_base_offset  # not clamped
         else:
-            v_base_offset = (
-                kv_head_idx * cfg.stride_v_cache_2
-                + offs_d_v * cfg.stride_v_cache_3
-                + offs_n_v * cfg.stride_v_cache_1
+            v_row0_offset = (
+                kv_head_idx * cfg.stride_v_cache_2 + offs_d_v * cfg.stride_v_cache_3
             )
+            v_base_offset = v_row0_offset + offs_n_v * cfg.stride_v_cache_1
 
         return AsyncKVLoader(
             cfg,
@@ -642,42 +659,70 @@ class AsyncKVLoader:
             block_table_stride,
             k_shared,
             v_shared,
+            k_row0_offset,
+            v_row0_offset,
             k_base_offset,
             v_base_offset,
+            seq_len,
         )
 
     @gluon.jit
-    def load_k_to_shared(self, k_offset, buffer_id=0):
+    def clamp_rows(self, base_offset, row0_offset, row_stride, tile):
+        # Rows past the sequence end can hold NaN, and a P of 0 does not cancel a NaN
+        # in the PV dot. Read the last valid row for them. Offsets grow with the row,
+        # so one minimum per load is enough. last_row stays inside the tile, because
+        # the product can overflow int32 on a long sequence.
+        last_row = self.seq_len - 1 - tile * self.cfg.TILE_SIZE
+        last_row = gl.maximum(gl.minimum(last_row, self.cfg.TILE_SIZE - 1), 0)
+        return gl.minimum(base_offset, row0_offset + last_row * row_stride)
+
+    @gluon.jit
+    def load_k_to_shared(self, tile, blk, buffer_id=0, clamp: gl.constexpr = False):
         # Async copy K tile from global to shared memory
+        k_offset = self.page_offset(blk)
+        base_offset = self.k_base_offset
+        # The score mask already hides stale K rows. With HEAD_SIZE > TILE_SIZE a lane
+        # reads the same rows of K and V, so clamp both and they share the addresses.
+        SHARED: gl.constexpr = self.cfg.HEAD_SIZE > self.cfg.TILE_SIZE
+        if clamp and SHARED and not self.cfg.SHUFFLED_KV_CACHE:
+            base_offset = self.clamp_rows(
+                base_offset, self.k_row0_offset, self.cfg.stride_k_cache_1, tile
+            )
         if self.cfg.USE_LOAD_BUFFER_OP:
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 self.k_shared.index(buffer_id),
                 self.key_cache_ptr,
-                self.k_base_offset + k_offset,
+                base_offset + k_offset,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         else:
             gl.amd.cdna4.async_copy.global_load_to_shared(
                 self.k_shared.index(buffer_id),
-                self.key_cache_ptr + self.k_base_offset + k_offset,
+                self.key_cache_ptr + base_offset + k_offset,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         gl.amd.cdna4.async_copy.commit_group()
 
     @gluon.jit
-    def load_v_to_shared(self, v_offset, buffer_id=0):
+    def load_v_to_shared(self, tile, blk, buffer_id=0, clamp: gl.constexpr = False):
         # Async copy V tile from global to shared memory
+        v_offset = self.page_offset(blk)
+        base_offset = self.v_base_offset
+        if clamp and not self.cfg.SHUFFLED_KV_CACHE:
+            base_offset = self.clamp_rows(
+                base_offset, self.v_row0_offset, self.cfg.stride_v_cache_1, tile
+            )
         if self.cfg.USE_LOAD_BUFFER_OP:
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 self.v_shared.index(buffer_id),
                 self.value_cache_ptr,
-                self.v_base_offset + v_offset,
+                base_offset + v_offset,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         else:
             gl.amd.cdna4.async_copy.global_load_to_shared(
                 self.v_shared.index(buffer_id),
-                self.value_cache_ptr + self.v_base_offset + v_offset,
+                self.value_cache_ptr + base_offset + v_offset,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         gl.amd.cdna4.async_copy.commit_group()
@@ -762,6 +807,12 @@ class AsyncKVLoader:
             # mixed batches too, since the last row has no padding after it
             i = gl.minimum(i, self.block_table_stride - 1)
             blk = gl.load(self.block_tables_ptr_shifted + i)
+        # page_offset scales the id at the copy, one iteration later. With the product
+        # here, the compiler can move it up and wait for this load in the same iteration.
+        return blk
+
+    @gluon.jit
+    def page_offset(self, blk):
         # For >2 GB caches (not USE_LOAD_BUFFER_OP) this is the one term that can exceed int32
         if self.cfg.USE_LOAD_BUFFER_OP:
             return blk * self.cfg.stride_k_cache_0
@@ -792,6 +843,8 @@ class AsyncGatherKVLoader:
     offs_n_k: gl.tensor
     offs_n_v: gl.tensor
     num_blocks: gl.tensor
+    last_row: gl.tensor
+    page_unit: gl.constexpr
     preload_enabled: gl.constexpr
     preload_pages: gl.constexpr
     preload_table_stride: gl.constexpr
@@ -820,6 +873,7 @@ class AsyncGatherKVLoader:
         offs_n_k,
         offs_n_v,
         num_blocks,
+        last_row,
         preload_enabled,
         preload_pages,
         preload_table_stride,
@@ -845,6 +899,9 @@ class AsyncGatherKVLoader:
         self.offs_n_k = offs_n_k
         self.offs_n_v = offs_n_v
         self.num_blocks = num_blocks
+        self.last_row = last_row
+        # A tile splits into units of this many rows, and each unit lies in one page
+        self.page_unit = gl.constexpr(math.gcd(cfg.TILE_SIZE, cfg.BLOCK_SIZE))
         self.preload_enabled = gl.constexpr(preload_enabled)
         self.preload_pages = gl.constexpr(preload_pages)
         self.preload_table_stride = gl.constexpr(preload_table_stride)
@@ -866,6 +923,7 @@ class AsyncGatherKVLoader:
         block_table_stride,
         kv_head_idx,
         num_blocks,
+        seq_len,
         REMOVE_INDIRECT_ACCESS,
         PRELOAD_PAGES: gl.constexpr = 0,
         PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
@@ -958,6 +1016,10 @@ class AsyncGatherKVLoader:
                 kv_head_idx * cfg.stride_v_cache_2 + offs_d_v * cfg.stride_v_cache_3
             )
 
+        # The last row of the sequence that the block table covers
+        last_row = gl.minimum(seq_len, block_table_stride * cfg.BLOCK_SIZE) - 1
+        last_row = gl.maximum(last_row, 0)
+
         # The dispatch opts in only when this many entries cover the block
         # table. Page-contained tiles can share one scalar page ID for K/V.
         gl.static_assert(
@@ -1049,6 +1111,7 @@ class AsyncGatherKVLoader:
             offs_n_k,
             offs_n_v,
             num_blocks,
+            last_row,
             PRELOAD_ENABLED,
             PRELOAD_PAGES,
             PRELOAD_TABLE_STRIDE,
@@ -1087,9 +1150,55 @@ class AsyncGatherKVLoader:
             return self.v_shared.index(buffer_id)
 
     @gluon.jit
-    def load_k_to_shared(self, k_offset, buffer_id=0):
-        # load_block_ids returns the (k, v) offset pair
-        k_offset_tensor = k_offset[0]
+    def unit_start(self, tile, offs_n):
+        # First row of the unit that holds each row. The rows of a unit get the same value,
+        # so the compiler merges their page lookups. Units past the sequence end use the
+        # last valid one, which also keeps the j+2 prefetch inside the block table.
+        UNIT: gl.constexpr = self.page_unit
+        return gl.minimum(
+            tile * self.cfg.TILE_SIZE + offs_n // UNIT * UNIT,
+            self.last_row // UNIT * UNIT,
+        )
+
+    @gluon.jit
+    def row_offset(
+        self,
+        tile,
+        block_ids,
+        offs_n,
+        head_d_offset,
+        page_stride: gl.constexpr,
+        row_stride: gl.constexpr,
+        clamp: gl.constexpr,
+    ):
+        UNIT: gl.constexpr = self.page_unit
+        start = self.unit_start(tile, offs_n)
+        offset = head_d_offset + offs_n % UNIT * row_stride
+        if clamp:
+            # Rows past the sequence end read the last valid row, see AsyncKVLoader
+            last_row = gl.minimum(self.last_row - start, UNIT - 1)
+            offset = gl.minimum(offset, head_d_offset + last_row * row_stride)
+        # Widen the block index for >2 GB caches (constexpr stride stays baked in).
+        if not self.cfg.USE_LOAD_BUFFER_OP:
+            block_ids = block_ids.to(gl.int64)
+        within_block = start % self.cfg.BLOCK_SIZE * row_stride
+        return offset + within_block + block_ids * page_stride
+
+    @gluon.jit
+    def load_k_to_shared(self, tile, blk, buffer_id=0, clamp: gl.constexpr = False):
+        if self.cfg.SHUFFLED_KV_CACHE:
+            k_offset_tensor = blk[0]  # load_block_ids returns whole offsets
+        else:
+            k_offset_tensor = self.row_offset(
+                tile,
+                blk[0],
+                self.offs_n_k,
+                self.k_head_d_offset,
+                self.cfg.stride_k_cache_0,
+                self.cfg.stride_k_cache_1,
+                # Only when V has the same addresses, see AsyncKVLoader
+                clamp and self.cfg.HEAD_SIZE > self.cfg.TILE_SIZE,
+            )
         if self.cfg.USE_LOAD_BUFFER_OP:
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 self.k_shared.index(buffer_id),
@@ -1106,8 +1215,19 @@ class AsyncGatherKVLoader:
         gl.amd.cdna4.async_copy.commit_group()
 
     @gluon.jit
-    def load_v_to_shared(self, v_offset, buffer_id=0):
-        v_offset_tensor = v_offset[1]
+    def load_v_to_shared(self, tile, blk, buffer_id=0, clamp: gl.constexpr = False):
+        if self.cfg.SHUFFLED_KV_CACHE:
+            v_offset_tensor = blk[1]  # load_block_ids returns whole offsets
+        else:
+            v_offset_tensor = self.row_offset(
+                tile,
+                blk[1],
+                self.offs_n_v,
+                self.v_head_d_offset,
+                self.cfg.stride_v_cache_0,
+                self.cfg.stride_v_cache_1,
+                clamp,
+            )
         if self.cfg.USE_LOAD_BUFFER_OP:
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 self.v_shared.index(buffer_id),
@@ -1166,15 +1286,24 @@ class AsyncGatherKVLoader:
     @gluon.jit
     def load_block_ids(self, i):
         # The loop calls this two tiles ahead of the copy that uses it
-        seq_offset_k = i * self.cfg.TILE_SIZE + self.offs_n_k
-        seq_offset_v = i * self.cfg.TILE_SIZE + self.offs_n_v
-        # clamp so the loop's j+2 prefetch never reads past the block table
-        block_table_idx_k = gl.minimum(
-            seq_offset_k // self.cfg.BLOCK_SIZE, self.block_table_stride - 1
-        ).to(gl.int32)
-        block_table_idx_v = gl.minimum(
-            seq_offset_v // self.cfg.BLOCK_SIZE, self.block_table_stride - 1
-        ).to(gl.int32)
+        if self.cfg.SHUFFLED_KV_CACHE:
+            seq_offset_k = i * self.cfg.TILE_SIZE + self.offs_n_k
+            seq_offset_v = i * self.cfg.TILE_SIZE + self.offs_n_v
+            # clamp so the loop's j+2 prefetch never reads past the block table
+            block_table_idx_k = gl.minimum(
+                seq_offset_k // self.cfg.BLOCK_SIZE, self.block_table_stride - 1
+            ).to(gl.int32)
+            block_table_idx_v = gl.minimum(
+                seq_offset_v // self.cfg.BLOCK_SIZE, self.block_table_stride - 1
+            ).to(gl.int32)
+        else:
+            # unit_start stays inside the block table
+            block_table_idx_k = (
+                self.unit_start(i, self.offs_n_k) // self.cfg.BLOCK_SIZE
+            ).to(gl.int32)
+            block_table_idx_v = (
+                self.unit_start(i, self.offs_n_v) // self.cfg.BLOCK_SIZE
+            ).to(gl.int32)
         if self.preload_enabled:
             # Retain the original clamp for the loop's two-tile lookahead.
             page_idx = gl.minimum(
@@ -1212,24 +1341,16 @@ class AsyncGatherKVLoader:
             within_block_v = (
                 (seq_offset_v % self.cfg.BLOCK_SIZE) // self.cfg.KV_SHUFFLE_WIDTH
             ) * self.cfg.stride_v_cache_2
-        else:
-            within_block_k = (
-                seq_offset_k % self.cfg.BLOCK_SIZE
-            ) * self.cfg.stride_k_cache_1
-            within_block_v = (
-                seq_offset_v % self.cfg.BLOCK_SIZE
-            ) * self.cfg.stride_v_cache_1
-        # Widen the block index for >2 GB caches (constexpr stride stays baked in).
-        if self.cfg.USE_LOAD_BUFFER_OP:
-            block_base_k = block_ids_k * self.cfg.stride_k_cache_0
-            block_base_v = block_ids_v * self.cfg.stride_v_cache_0
-        else:
-            block_base_k = block_ids_k.to(gl.int64) * self.cfg.stride_k_cache_0
-            block_base_v = block_ids_v.to(gl.int64) * self.cfg.stride_v_cache_0
-        return (
-            self.k_head_d_offset + within_block_k + block_base_k,
-            self.v_head_d_offset + within_block_v + block_base_v,
-        )
+            # Widen the block index for >2 GB caches (constexpr stride stays baked in).
+            if self.cfg.USE_LOAD_BUFFER_OP:
+                block_base_k = block_ids_k * self.cfg.stride_k_cache_0
+                block_base_v = block_ids_v * self.cfg.stride_v_cache_0
+            else:
+                block_base_k = block_ids_k.to(gl.int64) * self.cfg.stride_k_cache_0
+                block_base_v = block_ids_v.to(gl.int64) * self.cfg.stride_v_cache_0
+            block_ids_k = self.k_head_d_offset + within_block_k + block_base_k
+            block_ids_v = self.v_head_d_offset + within_block_v + block_base_v
+        return block_ids_k, block_ids_v
 
 
 @aggregate
@@ -1387,7 +1508,10 @@ class AttentionProgram:
             tile_end = gl.minimum(split_start + tiles_per_split, tile_end)
             tile_start = gl.maximum(split_start, tile_start)
 
-        safe_tile_end = gl.minimum(safe_tile_end, tile_end - 1)
+        # The loops copy one tile ahead. Unless the safe loop has to copy the last tile,
+        # leave that copy to the masked loop, so the safe loop needs no row clamp.
+        safe_limit = tile_end - (1 if cfg.SAFE_LOOP_COPIES_LAST_TILE else 2)
+        safe_tile_end = gl.minimum(safe_tile_end, safe_limit)
         safe_tile_end = gl.maximum(safe_tile_end, tile_start)
 
         QK_scale = cfg.RCP_LN2 * SCALE
@@ -1665,8 +1789,8 @@ def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
     # Not sure why that doesnt happen
     for j in range(pgm.tile_start, pgm.safe_tile_end):
         blk = kv_loader.load_block_ids(j)
-        kv_loader.load_k_to_shared(blk, buffer_id=0)
-        kv_loader.load_v_to_shared(blk, buffer_id=0)
+        kv_loader.load_k_to_shared(j, blk, buffer_id=0)
+        kv_loader.load_v_to_shared(j, blk, buffer_id=0)
         gl.amd.cdna4.async_copy.wait_group(1)
         _barrier()
         k = kv_loader.load_k_from_shared(
@@ -1689,8 +1813,8 @@ def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
     if not pgm.cfg.ALL_DECODE:
         for j in range(pgm.safe_tile_end, pgm.tile_end - 1):
             blk = kv_loader.load_block_ids(j)
-            kv_loader.load_k_to_shared(blk, buffer_id=0)
-            kv_loader.load_v_to_shared(blk, buffer_id=0)
+            kv_loader.load_k_to_shared(j, blk, buffer_id=0)
+            kv_loader.load_v_to_shared(j, blk, buffer_id=0)
             gl.amd.cdna4.async_copy.wait_group(1)
             _barrier()
             k = kv_loader.load_k_from_shared(
@@ -1712,8 +1836,8 @@ def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
     # Last tile is always masked
     j = pgm.tile_end - 1
     blk = kv_loader.load_block_ids(j)
-    kv_loader.load_k_to_shared(blk, buffer_id=0)
-    kv_loader.load_v_to_shared(blk, buffer_id=0)
+    kv_loader.load_k_to_shared(j, blk, buffer_id=0, clamp=True)
+    kv_loader.load_v_to_shared(j, blk, buffer_id=0, clamp=True)
     gl.amd.cdna4.async_copy.wait_group(1)
     _barrier()
     k = kv_loader.load_k_from_shared(
@@ -1744,8 +1868,12 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
     next_physical_block_idx = kv_loader.load_block_ids(pgm.tile_start + 1)
 
     buffer_id: gl.int32 = 0
-    kv_loader.load_k_to_shared(physical_block_idx, buffer_id=buffer_id)
-    kv_loader.load_v_to_shared(physical_block_idx, buffer_id=buffer_id)
+    # The first K copy starts sooner without the row clamp.
+    kv_loader.load_k_to_shared(pgm.tile_start, physical_block_idx, buffer_id=buffer_id)
+    kv_loader.load_v_to_shared(
+        pgm.tile_start, physical_block_idx, buffer_id=buffer_id, clamp=True
+    )
+    CLAMP: gl.constexpr = pgm.cfg.SAFE_LOOP_COPIES_LAST_TILE
     # ---- Safe tiles (no mask) ----
     for j in range(pgm.tile_start, pgm.safe_tile_end):
         if pgm.cfg.NUM_WARPS == 1:
@@ -1768,8 +1896,12 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
                 skip_wait=True,
                 RELAXED=True,
             )
-        kv_loader.load_k_to_shared(next_physical_block_idx, buffer_id=1 - buffer_id)
-        kv_loader.load_v_to_shared(next_physical_block_idx, buffer_id=1 - buffer_id)
+        kv_loader.load_k_to_shared(
+            j + 1, next_physical_block_idx, buffer_id=1 - buffer_id, clamp=CLAMP
+        )
+        kv_loader.load_v_to_shared(
+            j + 1, next_physical_block_idx, buffer_id=1 - buffer_id, clamp=CLAMP
+        )
 
         S = pgm.compute_qk(k)
         if pgm.cfg.SLIDING_WINDOW > 0:
@@ -1814,8 +1946,12 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
                     skip_wait=True,
                     RELAXED=True,
                 )
-            kv_loader.load_k_to_shared(next_physical_block_idx, buffer_id=1 - buffer_id)
-            kv_loader.load_v_to_shared(next_physical_block_idx, buffer_id=1 - buffer_id)
+            kv_loader.load_k_to_shared(
+                j + 1, next_physical_block_idx, buffer_id=1 - buffer_id, clamp=True
+            )
+            kv_loader.load_v_to_shared(
+                j + 1, next_physical_block_idx, buffer_id=1 - buffer_id, clamp=True
+            )
 
             S = pgm.compute_qk(k)
             S = pgm.apply_mask_qk(S, j)
@@ -1954,6 +2090,7 @@ def _unified_attention_gluon_kernel(
     PRELOAD_PAGES: gl.constexpr = 0,
     PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
     USE_EXPLICIT_FMA: gl.constexpr = False,
+    ONE_Q_BLOCK: gl.constexpr = False,
 ):
     NUM_WARPS: gl.constexpr = gl.num_warps()
     if ALL_DECODE:
@@ -2007,22 +2144,29 @@ def _unified_attention_gluon_kernel(
         output_stride_1 = output_stride_1.to(gl.int64)
 
     if not ALL_DECODE:
-        seq_idx = find_seq_idx(
-            query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
-        )
+        if ONE_Q_BLOCK:
+            # Each sequence fits in one block. Its start and length can still vary.
+            seq_idx = q_block_global_idx
+        else:
+            seq_idx = find_seq_idx(
+                query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
+            )
 
         cur_batch_in_all_start_index = gl.load(query_start_len_ptr + seq_idx).to(
             gl.int32
         )
-        q_block_start_idx = cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx
-        q_block_local_idx = q_block_global_idx - q_block_start_idx
+        if ONE_Q_BLOCK:
+            q_block_local_idx: gl.int32 = 0
+        else:
+            q_block_start_idx = cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx
+            q_block_local_idx = q_block_global_idx - q_block_start_idx
 
         cur_batch_in_all_stop_index = gl.load(query_start_len_ptr + seq_idx + 1).to(
             gl.int32
         )
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
 
-        # Not needed when num programs is computed precisely
+        # A sequence can be empty even on the one-block grid.
         if q_block_local_idx * cfg.BLOCK_Q >= cur_batch_query_len:
             return
     else:
@@ -2165,6 +2309,7 @@ def _unified_attention_gluon_kernel(
         gl.maximum(seq_pages, 1),
         kv_head_idx,
         num_blocks,
+        seq_len,
         REMOVE_INDIRECT_ACCESS,
         PRELOAD_PAGES=PRELOAD_PAGES,
         PRELOAD_TABLE_STRIDE=PRELOAD_TABLE_STRIDE,
