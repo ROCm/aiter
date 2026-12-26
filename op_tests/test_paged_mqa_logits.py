@@ -25,6 +25,11 @@ import aiter
 import aiter.paged_mqa_logits as pmql
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from aiter.ops.asm.paged_mqa_scores import (
+    paged_mqa_scores,
+    paged_mqa_scores_supports,
+    paged_mqa_scores_workspace,
+)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -404,6 +409,43 @@ def check_graph_replay_reads_lengths_on_device():
         ).all(), f"{name}: replay wrote past the new context length"
 
 
+def check_paged_mqa_scores():
+    """paged_mqa_scores (gfx942, 304 CUs): scores and candidate blocks are right."""
+    max_len, block, listed = 1 << 18, 8, 2048
+    if not paged_mqa_scores_supports(1, HEADS, KV_BLOCK_SIZE, max_len, True):
+        return
+    assert not paged_mqa_scores_supports(1, HEADS, 32, max_len, True)
+    for rows, length in ((1, 200000), (4, 40000)):
+        shape = (rows, 1, HEADS, HEAD_DIM, KV_BLOCK_SIZE, True)
+        inp = build_inputs(shape, length, max_len)
+        args = launch_args(inp)[:7]
+        blocks = torch.empty((rows, listed), dtype=torch.int32)
+        work = paged_mqa_scores_workspace(rows, max_len, blocks.device)
+        out = paged_mqa_scores(*args, blocks, True, work).clone()
+        got = out[:, :length]
+        assert calc_diff(run_torch(inp, length), got) < 1e-9, f"{rows} rows: scores"
+        assert torch.isneginf(out[:, length:]).all(), f"{rows} rows: past the length"
+
+        # the newest block, then the best others by their highest score
+        best = got.reshape(rows, -1, block).amax(-1)
+        best[:, -1] = float("inf")
+        want = best.topk(listed).indices.sort().values
+        assert torch.equal(blocks.sort().values, want.int()), f"{rows} rows: blocks"
+
+        kept = torch.zeros_like(best).scatter_(1, want, 1).bool()
+        want = got.masked_fill(~kept.repeat_interleave(block, 1), float("-inf"))
+        got = paged_mqa_scores(*args, blocks, False)[:, :length]
+        assert torch.equal(got, want), f"{rows} rows: scores of the given blocks"
+
+    # a length past max_len is cut there, a row without keys is skipped
+    args[3].fill_(float("-inf"))
+    args[4].copy_(torch.tensor((max_len + 9, 0, -9, length), dtype=torch.int32))
+    got = paged_mqa_scores(*args, blocks, True, work)
+    assert torch.isneginf(got[1:3]).all(), "wrote to a row without keys"
+    assert (blocks[1:3] == -1).all(), "listed blocks of a row without keys"
+    assert torch.equal(got[3], out[3]), "scores next to a row without keys"
+
+
 def main():
     if os.environ.get(_SHIPPED_ROW_CHILD):
         assert get_gfx() != get_gfx_runtime()
@@ -417,6 +459,7 @@ def main():
     check_strided_context_lens_rejected()
     check_2d_context_lens_matches_reference()
     check_graph_replay_reads_lengths_on_device()
+    check_paged_mqa_scores()
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
