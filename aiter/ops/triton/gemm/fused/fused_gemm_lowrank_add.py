@@ -70,7 +70,7 @@ def fused_gemm_lowrank_add_(
     )
     M, K = x.shape
     N, rank = out.shape[1], a.shape[0]
-    config = deserialize_str(config) if config else _get_config(M, N, K)[0]
+    config = deserialize_str(config) if config else _get_config(M, N, K, rank)[0]
     block_m = config.pop("BLOCK_SIZE_M")
     block_n = config.pop("BLOCK_SIZE_N")
     block_k = config.pop("BLOCK_SIZE_K")

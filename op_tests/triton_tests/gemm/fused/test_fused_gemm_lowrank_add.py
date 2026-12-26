@@ -61,6 +61,8 @@ def check(x, x_scale, a, b, out, groups=1):
         (7, 200, 1280, 32),  # tails in M and N
         (64, 1000, 5120, 64),  # full M blocks, ten K splits
         (300, 200, 1280, 128),  # the config of a large M, with tails
+        (16, 1792, 5120, 64),  # a tuned config, above the rank it was tuned with
+        (32, 640, 5120, 128),  # the same, at the largest rank
     ],
 )
 @pytest.mark.parametrize("mxfp8", [False, True])
