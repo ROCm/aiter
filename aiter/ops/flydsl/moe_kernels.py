@@ -2478,9 +2478,10 @@ def _flydsl_moe_stage1_impl(
             if pt_k128:
                 compile_kwargs["_pt_k128"] = True
         elif (
-            tile_n in (32, 64)
+            out_dtype == "bf16"
+            and 0 < token_num <= 16
+            and tile_n in (32, 64)
             and use_async_copy
-            and out_dtype == "bf16"
             and act == "silu"
             and tile_m == 32
             and tile_k == 256
@@ -2501,7 +2502,6 @@ def _flydsl_moe_stage1_impl(
                     and inter_dim % tile_n == 0
                     and _persist_m == 1
                     and sorted_weights is None
-                    and 0 < token_num <= 16
                     and w1.shape == (E, 2 * inter_dim, model_dim)
                     and out.numel() == token_num * topk * inter_dim
                     and out.storage_offset() % 4 == 0
@@ -2518,14 +2518,13 @@ def _flydsl_moe_stage1_impl(
                 ):
                     compile_kwargs["_pt_split_tokens"] = int(token_num)
             elif (
-                grid >= 256
-                and 0 < token_num <= 16
+                256 <= grid <= 3 * 256
                 and tile_n == 64
                 and model_dim % (2 * tile_k) == 0
                 and _pt_gfx950_256(dev)
             ):
-                # The two-wave weight lookahead helps short decode batches.
-                # Prefill keeps the original pipeline and its own cache key.
+                # The two-wave pipeline targets three resident blocks per CU.
+                # Keep the original load order once the grid exceeds that wave.
                 compile_kwargs["_pt_prefetch"] = True
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
