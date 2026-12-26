@@ -31,6 +31,12 @@ from aiter.ops.triton.utils.types import get_dtype_max
 _LOGGER = AiterTritonLogger()
 
 
+def max_block_size(arch):
+    # The largest block the arch tuned for this kernel, if it tuned one.
+    cfg = get_normalization_config("rmsnorm", arch, required=False)
+    return None if cfg is None else cfg["max_block_size"]
+
+
 def num_programs(x):
     # Previously used for both forward and backward operators, now backward only
     return min(x.shape[0], get_num_sms())
@@ -46,6 +52,11 @@ def block_size(x):
             # blocked; still < the row, so use_blocked() holds
             return blocked_max_block_size
         return n_pow2
+
+    tuned_max_block_size = max_block_size(get_arch())
+    if tuned_max_block_size is not None:
+        # A wider block spills, and the blocked path is faster.
+        return min(tuned_max_block_size, n_pow2)
     else:
         # Previous block size selection
         # TODO: retune to account for updated compiler
