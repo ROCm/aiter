@@ -54,7 +54,9 @@ from .base import (
 from .ck import a16w16_caps
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
+    _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
+    _check_reduction_routes,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
@@ -301,13 +303,24 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
             f"[fused_moe] discarding FlyDSL tuned config for unsupported "
             f"activation {activation}; using default heuristics"
         )
-    # The a16w4 FlyDSL stage 1 reads W1 in the standard layout and takes no bias,
-    # and neither is in the row key.
+    # Bias and gate/up layout are absent from the row key. A16W4 stage 1
+    # reads separated weights, and only SwiGLU forwards the bias.
     if kn1.startswith("flydsl_moe1_abf16_") and (
-        "bias1" in p.features
-        or "bias2" in p.features
-        or p.gate_mode == GateMode.INTERLEAVE
+        p.gate_mode == GateMode.INTERLEAVE
         or p.layout.gate_up_interleave is True
+        or (
+            ("bias1" in p.features or "bias2" in p.features)
+            and not _a16w4_flydsl_row_takes_bias(
+                p.arch,
+                kn1,
+                kn2,
+                activation,
+                "bias2" in p.features,
+                p.fully_shuffled,
+                p.out_dtype,
+                "doweight_stage1" in p.features,
+            )
+        )
     ):
         return RowRejection(
             "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
@@ -414,7 +427,13 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
     # experts (#8014).
     elif p.is_ep and parsed_g1["BM"] == 16:
         reason = "BM16 MXMOE is not supported under EP yet"
-    elif p.is_ep and activation != ActivationType.Situv2:
+    # MXMOE under EP: a4w4 rows are validated only for SiTUv2; a8w4 rows also run
+    # Silu and Swiglu (op_tests/test_moe_ep.py), with an atomic or reduce layout GEMM2.
+    elif (
+        p.is_ep
+        and parsed_g1["a_dtype"] != "fp8"
+        and activation != ActivationType.Situv2
+    ):
         reason = f"MXMOE under EP is only validated for SiTUv2, got {activation}"
     elif p.is_ep and parse_flydsl_v2_gemm2_kernel(kn2) is None:
         reason = f"EP requires a flydsl_moe2_layout_ GEMM2, got {kn2!r}"
@@ -665,12 +684,14 @@ def _flydsl_stage2_args(run):
             "stage2_fp8": facts.stage2_fp8,
             "mxfp4_intermediate": facts.mxfp4_intermediate,
         }
+    stage2_keywords = getattr(run.metadata.stage2, "keywords", None) or {}
     if c["expert_mask"] is not None:
         args["expert_mask"] = c["expert_mask"]
-        args["topk_ids"] = run.values["sorted"].topk_ids
-    stage2_keywords = getattr(run.metadata.stage2, "keywords", None) or {}
-    if stage2_keywords.get("skip_dropped_routes"):
-        # The reduction reads topk_ids to leave out dropped routes.
+    if (
+        c["expert_mask"] is not None
+        or stage2_keywords.get("skip_dropped_routes")
+        or _check_reduction_routes(run.q_dtype_a, c["w1"].dtype)
+    ):
         args["topk_ids"] = run.values["sorted"].topk_ids
     args["use_valid_token_count"] = c["num_local_tokens"] is not None
     uses_flydsl_v2_stage2 = stage2_func is _flydsl_v2_stage2_wrapper or (
@@ -679,6 +700,8 @@ def _flydsl_stage2_args(run):
             "flydsl_moe2_layout_"
         )
     )
+    if uses_flydsl_v2_stage2 and _check_reduction_routes(run.q_dtype_a, c["w1"].dtype):
+        args["clear_unwritten_routes"] = True
     if (
         uses_flydsl_v2_stage2
         and not c["doweight_stage1"]

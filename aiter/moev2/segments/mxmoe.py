@@ -644,6 +644,7 @@ def _mxfp4_a4w4_stage2_fw(
     inter_dim=None,
     stage2_fp8=None,
     mxfp4_intermediate=None,
+    clear_unwritten_routes: bool = False,
     **_kwargs,
 ):
     """``scatter_intermediate``, ``per_slot_out``, ``stage2_fp8``,
@@ -703,6 +704,7 @@ def _mxfp4_a4w4_stage2_fw(
             block_m=block_m,
             expert_mask=expert_mask,
             topk_ids=topk_ids,
+            clear_unwritten_routes=clear_unwritten_routes,
             reverse_sorted=reverse_sorted,
             use_valid_token_count=use_valid_token_count,
             per_slot_out=per_slot_out,

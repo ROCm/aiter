@@ -220,8 +220,7 @@ def test_unsafe_tuned_cktile_stage2_is_discarded(monkeypatch, kernel_name2):
     assert _stage_backend(meta.stage2) == "flydsl"
 
 
-# Tuned FlyDSL a16w4 rows: the a16w4 port ignores per-expert bias and reads W1 in the
-# standard gate/up layout, and neither is part of the row key.
+# The tuned A16W4 key omits expert bias and gate/up layout.
 A16W4_INTER = 1536
 A16W4_ROW = {
     "block_m": 16,
@@ -513,11 +512,18 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
 
 
 @_SKIP
+def test_a16w4_swiglu_bias_dispatch(monkeypatch):
+    meta, _ = _dispatch_tuned(
+        monkeypatch, A16W4_ROW, has_stage1_bias=True, has_stage2_bias=True
+    )
+    backend = "flydsl" if fused_moe_module.get_gfx_runtime() == "gfx950" else "cktile"
+    assert _stage_backend(meta.stage1) == _stage_backend(meta.stage2) == backend
+
+
+@_SKIP
 @pytest.mark.parametrize(
     ("call", "want_bias", "want_backend"),
     [
-        ({"has_stage1_bias": True}, (True, False), ("cktile", "cktile")),
-        ({"has_stage2_bias": True}, (False, True), ("cktile", "cktile")),
         (
             {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True},
             (False, False),
@@ -530,8 +536,7 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
             (True, False),
             ("cktile", "cktile"),
         ),
-        # The a16w4 stage 1 launches with w_layout="standard" and no bias
-        # argument for every activation, so non-Swiglu callers discard too.
+        # Only SwiGLU forwards a bias. Stage 1 reads separated weights.
         # Each keeps the default route it had without a row (the SiTUv2
         # default is FlyDSL with default block_m and no bias in the metadata;
         # the kernel-name assertion distinguishes the discard from a kept row).
@@ -547,8 +552,6 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
         ),
     ],
     ids=[
-        "bias1",
-        "bias2",
         "interleave",
         "interleave-mode-only",
         "interleave-tag-only",
@@ -919,8 +922,8 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
     return meta, _a16w4_discards(warnings)
 
 
-# The a16w4 stage 1 launches with w_layout="standard" and no bias argument for
-# every activation, so a cross-activation fallback match must be rejected when
+# The a16w4 stage 1 uses the standard layout for every activation, so a
+# cross-activation fallback match must be rejected when
 # the caller's weights are interleaved -- and kept when the layout matches.
 # A SiLU caller is rejected outright: the a16w4 operand preparation keeps A in
 # bf16 only for SiTUv2 and re-routed Swiglu, so a SiLU match would hand packed

@@ -307,6 +307,7 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1=None,
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
+    block_m: int | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -316,6 +317,17 @@ def _flydsl_stage1_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    # A16W4 stage 1 reads one expert ID per M tile. A different sort
+    # block can make it read the wrong expert's weights and bias.
+    if (
+        kernelName.startswith("flydsl_moe1_abf16_wfp4_")
+        and block_m is not None
+        and int(block_m) != parsed["tile_m"]
+    ):
+        raise ValueError(
+            f"FlyDSL stage1 sorting layout mismatch: moe_sorting uses "
+            f"block_m={block_m}, but {kernelName} expects {parsed['tile_m']}"
+        )
     if out_dtype is not None:
         parsed = {**parsed, "out_dtype": out_dtype}
     if activation == ActivationType.Swiglu:
@@ -372,6 +384,11 @@ def _flydsl_stage1_wrapper(
     )
 
 
+def _check_reduction_routes(a_dtype: torch.dtype, w_dtype: torch.dtype) -> bool:
+    # Check the original activations. A4W4 may also use FP8 between stages.
+    return w_dtype == dtypes.fp4x2 and a_dtype in (dtypes.fp4x2, dtypes.fp8)
+
+
 def _flydsl_stage2_wrapper(
     inter_states,
     w1,
@@ -400,6 +417,7 @@ def _flydsl_stage2_wrapper(
     force_reduce=None,
     stage2_fp8=None,
     requires_reduce=None,
+    zeroed_routes: torch.Tensor | None = None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -427,7 +445,8 @@ def _flydsl_stage2_wrapper(
             f"sort_block_m={effective_sort_block_m}. Select a kernel with "
             f"_sbm{int(block_m)}."
         )
-    return moe_kernels.flydsl_moe_stage2(
+    return moe_kernels._flydsl_moe_stage2_impl(
+        zeroed_routes=zeroed_routes,
         inter_states=inter_states,
         w2=w2,
         sorted_token_ids=sorted_token_ids,
@@ -598,6 +617,8 @@ def _flydsl_v2_stage2_wrapper(
     scatter_intermediate=None,
     stage2_fp8=None,
     mxfp4_intermediate=None,
+    clear_unwritten_routes: bool = False,
+    zeroed_routes: torch.Tensor | None = None,
     **_kwargs,
 ):
     """``scatter_intermediate``: None (the default) or a dict. With a dict and the
@@ -749,37 +770,42 @@ def _flydsl_v2_stage2_wrapper(
             _fp8_scale_blk = fp8out_scale_blk(model_dim_runtime)
             _fp8_pitch_align = FP8OUT_PITCH_ALIGN
 
-            target = _stage2_scratch(
-                "target",
-                (
-                    token_num * topk,
-                    fp8out_row_bytes(
-                        model_dim_runtime,
-                        scale_blk=_fp8_scale_blk,
-                        pitch_align=_fp8_pitch_align,
-                    ),
+            shape = (
+                token_num * topk,
+                fp8out_row_bytes(
+                    model_dim_runtime,
+                    scale_blk=_fp8_scale_blk,
+                    pitch_align=_fp8_pitch_align,
                 ),
-                torch.uint8,
-                out.device,
             )
         elif _s2_fp4_inter:
             from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp4out_row_bytes
 
-            target = _stage2_scratch(
-                "target",
-                (token_num * topk, fp4out_row_bytes(model_dim_runtime)),
-                torch.uint8,
-                out.device,
-            )
+            shape = (token_num * topk, fp4out_row_bytes(model_dim_runtime))
         else:
-            target = _stage2_scratch(
-                "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
-            )
-        if expert_mask is not None:
-            # EP sorting omits remote and fake routes, so GEMM2 intentionally
-            # leaves their per-route slots unwritten. Zero them before the
-            # masked reduction to prevent speculative loads of stale NaN data.
-            target.zero_()
+            shape = (token_num, topk, model_dim_runtime)
+        dtype = torch.uint8 if _defer_w else out.dtype
+        if zeroed_routes is not None:
+            from aiter.ops.flydsl.moe_kernels import _zeroed_route_view
+
+            target = _zeroed_route_view(zeroed_routes, shape, dtype)
+        else:
+            target = _stage2_scratch("target", shape, dtype, out.device)
+            if expert_mask is not None:
+                # EP sorting also omits remote experts.
+                target.zero_()
+            elif clear_unwritten_routes:
+                from aiter.ops.flydsl.moe_kernels import _clear_incomplete_rows
+
+                _clear_incomplete_rows(
+                    target,
+                    topk_ids,
+                    num_valid_ids,
+                    token_num,
+                    topk,
+                    num_experts,
+                    use_valid_token_count,
+                )
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),
         inter_sorted_shuffled_scale=_mxfp4_scale_u8(a2_scale),
@@ -946,6 +972,34 @@ def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=No
     return (
         f"it reads {kernel_gate_mode} gate/up weights, got "
         f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
+
+
+def _a16w4_flydsl_row_takes_bias(
+    gfx: str,
+    kn1: str,
+    kn2: str,
+    activation: ActivationType,
+    has_stage2_bias: bool,
+    fully_shuffled: bool,
+    out_dtype: torch.dtype,
+    doweight_stage1: bool,
+) -> bool:
+    """Whether a tuned a16w4 FlyDSL row serves a call with a per-expert bias.
+
+    Both weights must be preshuffled. The a16w4 (`abf16_wfp4`) stage 1 adds
+    bias1. Stage 2 adds bias2 before applying the route weight and writing BF16.
+    fused_moe hands a bias to the stages only for Swiglu, so any other activation
+    would run the row without it.
+    """
+    return (
+        gfx == "gfx950"
+        and fully_shuffled
+        and out_dtype == dtypes.bf16
+        and not doweight_stage1
+        and kn1.startswith("flydsl_moe1_abf16_wfp4_")
+        and activation == ActivationType.Swiglu
+        and (not has_stage2_bias or kn2.startswith("flydsl_moe2_abf16_wfp4_"))
     )
 
 
