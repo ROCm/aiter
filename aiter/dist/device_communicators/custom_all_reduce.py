@@ -2229,6 +2229,15 @@ class CustomAllreduce:
         if ptrs is None:
             return
         ops.init_lamport_ar_rms_gfx1250(self._ptr, ptrs, max_bytes)
+        # Compare both compiled families before any rank can submit an AR.
+        # Split roles and logical tiles must have the same schedule on peers.
+        capacities = ops.lamport_grid_capacities_gfx1250(self._ptr)
+        peer_capacities = [None] * world_size
+        dist.all_gather_object(peer_capacities, capacities, group=self.group)
+        if any(peer != capacities for peer in peer_capacities):
+            raise RuntimeError(
+                "gfx1250 Lamport requires matching per-rank launch capacities"
+            )
         # every rank's 0xff memset must land before any rank's first push
         dist.barrier(group=self.group)
         self._lamport_max_bytes = rms_max

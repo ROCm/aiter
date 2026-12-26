@@ -62,6 +62,7 @@ from multiprocessing import Pool, set_start_method
 import pandas as pd
 import torch
 import torch.distributed as dist
+from lamport_first_use import cpu_inputs, public_properties, sample_plan
 
 import aiter
 from aiter.dist.communication_op import (
@@ -174,7 +175,9 @@ def launched(fn):
         if e.device_type != torch.autograd.DeviceType.CUDA:
             continue
         name = e.name
-        if m := re.search(r"lamport_ar_2shot_gfx1250<[^>]*,\s*(\d+)\s*>", name):
+        if m := re.search(
+            r"lamport_ar_2shot_gfx1250(?:_strided)?<[^>]*,\s*(\d+)\s*>", name
+        ):
             # the last template argument is ROLES: 1 fused, 2 or 3 split
             k = "2shot" if m.group(1) == "1" else "split"
         elif m := re.search(r"lamport_ar_(1shot|2shot)_gfx1250", name):
@@ -384,6 +387,101 @@ def check_mixed_sequence(ca, tp, rank):
     return {"tp": tp, "calls": calls, "max bitdiff": worst}
 
 
+def check_strided_values(ca, tp, rank, dtype):
+    """Public-bound multi-tile/tail samples with fresh values on one inbox.
+
+    Bounds construct samples; only completion and independent CPU values are
+    assertions. If the inbox cannot fit a guaranteed sample, report the gap
+    and check the largest admitted case without changing the public cap.
+    """
+    own = {
+        "properties": public_properties(rank),
+        "cap": min(ca._lamport_ar_max_bytes, ca._lamport_max_bytes),
+    }
+    peers = [None] * tp
+    dist.all_gather_object(peers, own, group=get_tp_group().cpu_group)
+    cap = min(p["cap"] for p in peers)
+    if cap <= 0:
+        return {"strided calls": 0, "strided coverage gaps": "inbox disabled"}
+    plan = sample_plan(
+        [p["properties"] for p in peers], cap, tp, bf16=dtype == torch.bfloat16
+    )
+    if dtype == torch.float32:
+        plan = [p for p in plan if p["kind"] not in ("one-shot", "add")]
+    calls = 0
+    gaps = [p["kind"] for p in plan if not p["guaranteed"]]
+    # Adjacent whole-pack tails preserve a short logical tile/chunk.
+    samples = [
+        (p["kind"], size)
+        for p in plan
+        for size in (p["bytes"], p["bytes"] - 16)
+        if size > 0
+    ]
+
+    def inputs(kind, size, seed, exceptional=False):
+        return cpu_inputs(
+            tp,
+            rank,
+            seed,
+            size // dtype.itemsize,
+            dtype,
+            add=kind == "add",
+            exceptional=exceptional,
+        )
+
+    def invoke(kind, x, other):
+        if kind == "add":
+            assert ca.should_lamport_ar_add(x, other)
+            return ca.lamport_ar_add(x, other)
+        two_shot = kind in ("two-shot", "split")
+        assert ca.should_lamport_ar(x, two_shot)
+        return ca.lamport_all_reduce(x, two_shot, kind == "split")
+
+    for rep in range(6):
+        for index, (kind, size) in enumerate(samples):
+            x, other, ref = inputs(
+                kind, size, 100 + rep * len(samples) + index, exceptional=rep % 3 == 2
+            )
+            x = x.to(f"cuda:{rank}")
+            other = None if other is None else other.to(f"cuda:{rank}")
+            out = invoke(kind, x, other)
+            torch.cuda.synchronize()
+            assert bit_mismatch(out.cpu(), ref) == 0, (kind, size, "eager")
+            calls += 1
+    tensors = []
+    for index, (kind, size) in enumerate(samples):
+        x, other, _ = inputs(kind, size, 800 + index)
+        tensors.append(
+            (x.to(f"cuda:{rank}"), None if other is None else other.to(f"cuda:{rank}"))
+        )
+    with ca.capture():
+        for (kind, _), (x, other) in zip(samples, tensors):
+            invoke(kind, x, other)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = [
+                invoke(kind, x, other)
+                for (kind, _), (x, other) in zip(samples, tensors)
+            ]
+    for rep in range(6):
+        refs = []
+        for index, ((kind, size), (x, other)) in enumerate(zip(samples, tensors)):
+            nx, no, ref = inputs(
+                kind, size, 900 + rep * len(samples) + index, exceptional=rep % 3 == 2
+            )
+            x.copy_(nx)
+            if other is not None:
+                other.copy_(no)
+            refs.append(ref)
+        graph.replay()
+        torch.cuda.synchronize()
+        for (kind, size), out, ref in zip(samples, outs, refs):
+            assert bit_mismatch(out.cpu(), ref) == 0, (kind, size, "graph")
+            calls += 1
+    graph.reset()
+    return {"strided calls": calls, "strided coverage gaps": ",".join(gaps) or "none"}
+
+
 def worker(tp, rank, cases, init_method):
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
@@ -398,6 +496,18 @@ def worker(tp, rank, cases, init_method):
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
     mixed = check_mixed_sequence(ca, tp, rank)
+    value_checks = [
+        check_strided_values(ca, tp, rank, dtype)
+        for dtype in dict.fromkeys(case[2] for case in cases)
+    ]
+    mixed.update(
+        {
+            "strided calls": sum(x["strided calls"] for x in value_checks),
+            "strided coverage gaps": ";".join(
+                x["strided coverage gaps"] for x in value_checks
+            ),
+        }
+    )
     rows = [run_case(ca, tp, rank, *c) for c in cases]
 
     torch.cuda.synchronize()
@@ -437,11 +547,6 @@ def run_tp(tp, cases):
 
 
 def main():
-    if get_gfx_runtime() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "gfx1250 Lamport all-reduce unsupported on %s; skipping", get_gfx_runtime()
-        )
-        return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
@@ -464,6 +569,11 @@ def main():
         "instead of -m x -n",
     )
     args = parser.parse_args()
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "gfx1250 Lamport all-reduce unsupported on %s; skipping", get_gfx_runtime()
+        )
+        return
     ngpus = torch.cuda.device_count()
     tps, dts = resolve_multigpu_args(args)
 
