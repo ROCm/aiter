@@ -219,6 +219,73 @@ def check_fp8_gqa16_multi_tile_output() -> None:
     assert num_bad == 0, f"{num_bad} of 128 rows wrong after a cache flush"
 
 
+def check_fp8_gqa16_non_causal_decode(num_kv_splits: int, mixed: bool) -> None:
+    """gfx950 fp8 gqa16 decode without a causal mask, 4 query tokens per sequence or
+    1-4 mixed. The rows, the final LSE and the partial results must be right, and
+    nothing may be written past the output."""
+    nhead, kv_lora_rank, qk_head_dim = 16, 512, 576
+    # Mean 192: room for 3 splits, while short sequences leave a split without a tile.
+    kv_lens = torch.arange(1, 385, 3, dtype=torch.int)
+    bs = kv_lens.numel()
+    q_lens = torch.arange(bs, dtype=torch.int) % 4 + 1 if mixed else kv_lens * 0 + 4
+    qo_indptr, kv_indptr = (
+        torch.cat([x.new_zeros(1), x.cumsum(0, dtype=torch.int)])
+        for x in (q_lens, kv_lens)
+    )
+    total_q, total_kv = int(qo_indptr[-1]), int(kv_indptr[-1])
+    kv_indices = torch.randperm(total_kv, dtype=torch.int)
+    q = torch.randn((total_q, nhead, qk_head_dim)).to(dtypes.fp8)
+    kv_buffer = torch.randn((total_kv, 1, 1, qk_head_dim)).to(dtypes.fp8)
+    sm_scale, one = 1.0 / qk_head_dim**0.5, torch.ones(1, dtype=torch.float)
+    ref, ref_lse = torch_mla_extend(
+        q,
+        kv_buffer.view(total_kv, 1, qk_head_dim),
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        sm_scale,
+        kv_lora_rank,
+        qk_head_dim - kv_lora_rank,
+        torch.bfloat16,
+        is_causal=False,
+        q_scale=one,
+        kv_scale=one,
+    )
+
+    # The output is the first quarter; the rest must keep its value.
+    buf = torch.full((4 * total_q, nhead, kv_lora_rank), 7.0, dtype=torch.bfloat16)
+    out = buf[:total_q]
+    partial, lse = aiter.mla.mla_decode_fwd(
+        q,
+        kv_buffer,
+        out,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        torch.ones(bs, dtype=torch.int),
+        4,
+        sm_scale=sm_scale,
+        num_kv_splits=num_kv_splits,
+        q_scale=one,
+        kv_scale=one,
+        return_lse=True,
+        causal=False,
+    )
+    msg = f"fp8 gqa16 non-causal {num_kv_splits=} {mixed=}"
+    assert (buf[total_q:] == 7.0).all(), f"{msg}: wrote past the output"
+    cos = torch.cosine_similarity(ref.float(), out.float(), dim=-1)
+    assert cos.min() > 0.98, f"{msg}: {int((cos <= 0.98).sum())} rows wrong"
+    cal_diff(ref_lse, lse, f"{msg} lse")
+    if num_kv_splits > 1:
+        assert partial.shape == (total_q, num_kv_splits, nhead, kv_lora_rank), msg
+        # With one KV tile, the first split is the whole result.
+        one_tile = (kv_lens <= 64).repeat_interleave(q_lens)
+        cos = torch.cosine_similarity(
+            partial[one_tile, 0], ref[one_tile].float(), dim=-1
+        )
+        assert cos.min() > 0.98, f"{msg}: partial results out of order"
+
+
 def cal_diff(
     x: torch.Tensor, y: torch.Tensor, name: str, use_fp8: bool = False
 ) -> None:
@@ -798,9 +865,9 @@ def test_mla(
     # --no-causal needs a non-masked (msk0) kernel. decode_qlen==1 always works:
     # a single query token makes the mask a no-op, so the dispatch reuses the
     # masked kernel. For longer queries, gfx950 ships a non-causal BF16 kernel
-    # for nhead=8 qlen=2, plus fp8/fp8 msk0 builds for nhead=128 (any qlen) and
-    # nhead=16 qlen 3/4 -- see the ps=0, causal=0 rows of
-    # hsa/gfx950/mla/mla_asm.csv. Everything else would abort in
+    # for nhead=8 qlen=2 and fp8/fp8 msk0 builds for nhead=128 (any qlen) -- see
+    # the ps=0, causal=0 rows of hsa/gfx950/mla/mla_asm.csv. fp8/fp8 nhead=16
+    # qlen 3/4 runs as nhead=64 qlen=1. Everything else would abort in
     # get_heuristic_kernel_mla, so skip it instead of killing the sweep.
     asm_supports_non_causal = (
         is_causal
@@ -1658,6 +1725,14 @@ def main():
             torch.bfloat16, nhead=128, tile=16, qlen=4, causal=True
         )
         aiter.logger.info("bf16 gqa128 short-KV multi-split merge: passed")
+        # Non-causal fp8 gqa16 qlen 3-4 runs on the qh64 kernel, 64-token tiles.
+        for qlen in (3, 4):
+            check_merges_only_written_splits(
+                dtypes.fp8, nhead=16, tile=64, qlen=qlen, causal=False
+            )
+        for num_kv_splits, mixed in itertools.product((1, 3), (False, True)):
+            check_fp8_gqa16_non_causal_decode(num_kv_splits, mixed)
+        aiter.logger.info("fp8 gqa16 qlen 3-4 non-causal decode: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
