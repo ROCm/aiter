@@ -40,6 +40,7 @@ import torch
 import aiter
 from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.asm import fused_decode_sort_quant_1x128 as _asm_fp8
 from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
@@ -117,39 +118,33 @@ FUSED_DECODE_FP8_QUANT_TYPES = (
 )
 
 
-def _on_gfx950() -> bool:
-    """Whether the runtime device is gfx950, the only arch the fused decode sort+quant
-    kernels (MXFP4 and fp8 per-1x128) are built for; False where it cannot be read."""
+def _on_arch(arch) -> bool:
     try:
-        return get_gfx_runtime() == "gfx950"
+        return get_gfx_runtime() == arch
     except (KeyError, OSError, RuntimeError):
         return False
 
 
 def _decode_inputs(hidden_states, topk_ids, topk_weights, *, max_m, model_dims) -> bool:
     """The part of a fused decode sort+quant gate that reads the call's tensors: bf16
-    activations of 1 to `max_m` rows of a width in `model_dims` on a gfx950 runtime,
+    activations of 1 to `max_m` rows of a width in `model_dims`,
     int32 topk ids and fp32 weights, contiguous, one row per token, and the kernels not
     turned off (`hooks.disable_fused_decode_sort_quant`). The shape and dtype clauses
     come before the contiguity reads and the arch. The activations are contiguous by the
     time legacy checks it: it copies them first wherever the gate can pass."""
     tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
-    if (
-        not (
-            1 <= tokens <= max_m
-            and hidden_states.shape[1] in model_dims
-            and hidden_states.dtype == dtypes.bf16
-            and topk_ids.dtype == dtypes.i32
-            and topk_weights.dtype == dtypes.fp32
-            and topk_ids.ndim == 2
-            and topk_ids.shape[0] == tokens
-            and topk_ids.is_contiguous()
-            and topk_weights.is_contiguous()
-        )
-        or hooks.fused_decode_sort_quant_disabled()
-    ):
-        return False
-    return _on_gfx950()
+    return (
+        1 <= tokens <= max_m
+        and hidden_states.shape[1] in model_dims
+        and hidden_states.dtype == dtypes.bf16
+        and topk_ids.dtype == dtypes.i32
+        and topk_weights.dtype == dtypes.fp32
+        and topk_ids.ndim == 2
+        and topk_ids.shape[0] == tokens
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+        and not hooks.fused_decode_sort_quant_disabled()
+    )
 
 
 def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
@@ -162,7 +157,7 @@ def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
         topk_weights,
         max_m=_FUSED_DECODE_SORT_QUANT_MAX_M,
         model_dims=_FUSED_DECODE_SORT_QUANT_MODEL_DIMS,
-    )
+    ) and _on_arch("gfx950")
 
 
 def fused_decode_config(
@@ -204,37 +199,71 @@ def fused_decode_config(
 
 
 def fused_decode_fp8_route(
-    global_experts, topk, model_dim, block_m=None, arch=None
+    global_experts, topk, model_dim, block_m=None, arch=None, tokens=None
 ) -> bool:
     """The first part of the gate of the fp8 per-1x128 decode sort+quant kernel, scalars
     only, tested before any kwargs are built or tensor is read: an instantiated
-    (num_experts, topk, model_dim, block_m) route on gfx950. Callers test the quant
+    (num_experts, topk, model_dim, block_m) route, or a gfx942 row. Callers test the quant
     type first, inline (`per_1x128` after `quant_remap`), so a call of another format
     pays one comparison and no call. `block_m=None` (the moev2 call facts, read before
     a plan sets it) matches the route's other three values; `arch=None` reads the
     runtime arch, the resolver passes the problem's."""
-    return (
+    if (
         (global_experts, topk, model_dim) in _FUSED_DECODE_SORT_QUANT_FP8_SHAPES
         if block_m is None
         else (global_experts, topk, model_dim, block_m)
         in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
-    ) and (_on_gfx950() if arch is None else arch == "gfx950")
+    ):
+        return _on_arch("gfx950") if arch is None else arch == "gfx950"
+    return (
+        _asm_fp8.covers(global_experts, topk, model_dim, tokens)
+        and block_m in (None, 16, 32)
+        and (
+            _on_arch("gfx942") and _asm_fp8.enabled()
+            if arch is None
+            else arch == "gfx942"
+        )
+    )
 
 
-def fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights) -> bool:
+def fused_decode_fp8_inputs(
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    num_local_tokens=None,
+    dispatch_policy=0,
+    expert_mask=None,
+) -> bool:
     """The tensor part of the gate of the fp8 per-1x128 decode sort+quant kernel
     (`CallFacts.decode_inputs_fp8`): `_decode_inputs` with 1 to
     `_FUSED_DECODE_SORT_QUANT_FP8_MAX_M` rows of a model dim the kernel is built for,
     and the activations 16-byte aligned where they are contiguous (the kernel loads
     them with 16-byte loads and refuses a misaligned pointer; neither pipeline copies
     contiguous activations, while strided ones are copied, which aligns them)."""
-    return _decode_inputs(
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        max_m=_FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
-        model_dims=_FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS,
-    ) and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
+    asm = _on_arch("gfx942")
+    if asm and (
+        num_local_tokens is not None
+        or dispatch_policy not in (0, 2)
+        or _USE_CK_MOE_SORTING
+        or _USE_FLYDSL_MOE_SORTING
+        or not _asm_fp8.mask_ok(expert_mask)
+    ):
+        return False
+    max_m, model_dims = (
+        _asm_fp8.limits()
+        if asm
+        else (
+            _FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
+            _FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS,
+        )
+    )
+    return (
+        _decode_inputs(
+            hidden_states, topk_ids, topk_weights, max_m=max_m, model_dims=model_dims
+        )
+        and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
+        and (asm or _on_arch("gfx950"))
+    )
 
 
 def fused_decode_fp8_config(
@@ -247,6 +276,7 @@ def fused_decode_fp8_config(
     stage1_is_ck: bool,
     hidden_pad: int,
     ksplit: int,
+    arch: str | None = None,
 ) -> bool:
     """The plan part of that gate, read once `fused_decode_fp8_route` holds: an fp8
     CK 2-stage plan whose stage 1 reads the activations quantized by
@@ -257,13 +287,15 @@ def fused_decode_fp8_config(
         # the kernel derives dynamic scales; a caller's a1_scale stays with the
         # generic quant
         and not has_a1_scale
-        and not is_ep
         and not run_1stage
         # the asm stage 1 reads transposed scales, the others are not fp8 1x128
         and stage1_is_ck
         and hidden_pad == 0
-        # ksplit > 1 hands stage 1 the BF16 activations
-        and ksplit <= 1
+        # ksplit > 1 hands stage 1 the BF16 activations, except on gfx942
+        and (
+            (ksplit <= 1 and not is_ep)
+            or (_on_arch("gfx942") if arch is None else arch == "gfx942")
+        )
     )
 
 
@@ -332,8 +364,10 @@ def _fused_decode_sort_quant_fp8(
     accumulate: bool,
     num_local_tokens: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
+    expert_mask: torch.Tensor | None = None,
 ):
     """Standard sorted metadata plus the fp8 per-1x128 stage-1 input, in one launch.
+    With an `expert_mask` (gfx942 only) stage 2 always accumulates, as in `moe_sorting`.
 
     A caller `output` the kernel can zero (`_inplace_output_usable`) is the
     accumulating stage 2's `moe_buf`, so the result needs no copy into it."""
@@ -347,7 +381,7 @@ def _fused_decode_sort_quant_fp8(
             global_experts=global_experts,
             block_m=block_m,
             moebuf_dtype=moebuf_dtype,
-            accumulate=accumulate,
+            accumulate=accumulate or expert_mask is not None,
             device=device,
             output=(
                 output
@@ -360,7 +394,12 @@ def _fused_decode_sort_quant_fp8(
     )
     a1 = torch.empty((tokens, model_dim), dtype=dtypes.fp8, device=device)
     a1_scale = torch.empty((tokens, model_dim // 128), dtype=dtypes.fp32, device=device)
-    aiter.fp8_1x128_moe_sort_quant_fwd(
+    fwd = (
+        functools.partial(_asm_fp8.moe_sort_quant_fp8, expert_mask=expert_mask)
+        if _on_arch("gfx942")
+        else aiter.fp8_1x128_moe_sort_quant_fwd
+    )
+    fwd(
         hidden_states,
         topk_ids,
         topk_weights,
@@ -1385,7 +1424,11 @@ class SortQuantA1(Sort):
             c.dtype,
             not call_params(run)[0],
             c["num_local_tokens"],
-            **({"output": c["output"]} if self.takes_output else {}),
+            **(
+                {"output": c["output"], "expert_mask": c["expert_mask"]}
+                if self.takes_output
+                else {}
+            ),
         )
         _sorted(
             run,
@@ -1400,7 +1443,8 @@ class SortQuantA1(Sort):
         )
         run.values["tokens"] = (a1, a1_scale)
 
-    # whether `run` takes the caller's output as its moe_buf, as legacy passes it
+    # whether `run` takes the caller's output as its moe_buf, as legacy passes it, and
+    # the expert_mask
     takes_output = False
 
 
@@ -1432,6 +1476,7 @@ class SortQuantA1Fp8(SortQuantA1):
         accumulate,
         num_local_tokens,
         output=None,
+        expert_mask=None,
     ):
         return _fused_decode_sort_quant_fp8(
             hidden_states,
@@ -1444,6 +1489,7 @@ class SortQuantA1Fp8(SortQuantA1):
             accumulate=accumulate,
             num_local_tokens=num_local_tokens,
             output=output,
+            expert_mask=expert_mask,
         )
 
 

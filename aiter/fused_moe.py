@@ -184,10 +184,6 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
-from aiter.ops.asm.fused_decode_sort_quant_1x128 import (
-    fused_decode_sort_quant_1x128,
-    fused_decode_sort_quant_1x128_ok,
-)
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -360,6 +356,8 @@ def _is_fused_decode_sort_quant_fp8_enabled(
     stage1_is_ck: bool,
     hidden_pad: int,
     ksplit: int,
+    num_local_tokens: torch.Tensor | None = None,
+    dispatch_policy: int = 0,
 ) -> bool:
     """Gate the fp8 per-1x128 decode sort+quant kernel (one launch for the route
     sort, the moe_buf zeroing and the stage-1 activation quantization of a CK 2-stage
@@ -378,7 +376,14 @@ def _is_fused_decode_sort_quant_fp8_enabled(
         stage1_is_ck=stage1_is_ck,
         hidden_pad=hidden_pad,
         ksplit=ksplit,
-    ) and fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights)
+    ) and fused_decode_fp8_inputs(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        num_local_tokens,
+        dispatch_policy,
+        expert_mask,
+    )
 
 
 # Optional hook for collecting per-stage benchmark callables.
@@ -2038,7 +2043,7 @@ def _fused_moe_impl(
     # tensor for this gate.
     fused_sort_quant_fp8 = (
         quant_type == QuantType.per_1x128
-        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M)
+        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M, None, M)
         and not fused_sort_quant
         and not herd_topk
         and not metadata.output_aux
@@ -2054,36 +2059,8 @@ def _fused_moe_impl(
             stage1_is_ck=stage1_func is ck_moe_stage1,
             hidden_pad=hidden_pad,
             ksplit=metadata.ksplit,
-        )
-    )
-    # gfx942, up to 16 tokens, with or without an expert_mask: the same step as one
-    # prebuilt kernel. Legacy path only: moev2 runs the generic sort + quant there.
-    fused_sort_quant_1x128 = (
-        quant_type == QuantType.per_1x128
-        and not fused_sort_quant_fp8
-        and not herd_topk
-        and not metadata.output_aux
-        and not runtime_stage2_reduce
-        and dtype == dtypes.bf16
-        and not _fused_decode_sort_quant_disabled
-        and fused_decode_sort_quant_1x128_ok(
-            hidden_states,
-            topk_ids,
-            topk_weight,
-            global_experts=global_E,
-            block_m=block_size_M,
-            expert_mask=expert_mask,
             num_local_tokens=num_local_tokens,
-            q_dtype_a=q_dtype_a,
-            q_dtype_w=q_dtype_w,
-            activation=activation,
-            is_g1u1=isG1U1,
-            has_a1_scale=a1_scale is not None,
-            need_local_topk_ids=need_local_topk_ids,
-            run_1stage=metadata.run_1stage,
-            stage1_is_ck=stage1_func is ck_moe_stage1,
-            hidden_pad=hidden_pad,
-            ksplit=metadata.ksplit,
+            dispatch_policy=moe_sorting_dispatch_policy,
         )
     )
     # compact-scale variant not ported (its stage-1 change targets the
@@ -2272,23 +2249,6 @@ def _fused_moe_impl(
             accumulate=not runtime_stage2_reduce,
             num_local_tokens=num_local_tokens,
             output=output,
-        )
-        local_topk_ids = None
-    elif fused_sort_quant_1x128:
-        (
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            moe_buf,
-            prequantized_a1,
-            prequantized_a1_scale,
-        ) = fused_decode_sort_quant_1x128(
-            hidden_states,
-            topk_ids,
-            topk_weight,
-            global_experts=global_E,
-            block_m=block_size_M,
             expert_mask=expert_mask,
         )
         local_topk_ids = None
