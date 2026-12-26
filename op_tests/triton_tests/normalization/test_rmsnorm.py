@@ -236,6 +236,36 @@ def test_rmsnorm_non_default_layouts(layout, in_dtype_str):
     torch.testing.assert_close(dg_triton, dg_torch, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("layout", ["padded", "expanded", "column_slice", "negative"])
+def test_rmsnorm_backward_strided_gradient(layout):
+    # Use a partial tile on both axes of the large-M, small-N path.
+    M, N = 8193, 127
+    torch.manual_seed(0)
+    x, weight = generate_rmsnorm_inputs(M, N, torch.float32)
+    x.requires_grad_(True)
+    weight.requires_grad_(True)
+    # Match the zero-epsilon reference in torch_rmsnorm.
+    y = rms_norm(x, weight, 0.0)
+    buf = torch.randn((M, 2 * N), dtype=x.dtype, device="cuda")
+    if layout == "padded":
+        dy = buf[:, 1 : N + 1]
+    elif layout == "expanded":
+        dy = buf[0, :N].expand(M, N)
+    elif layout == "column_slice":
+        dy = buf[:, ::2]
+    else:
+        dy = torch._neg_view(buf[:, :N])
+
+    x_ref = x.detach().clone().requires_grad_()
+    weight_ref = weight.detach().clone().requires_grad_()
+    y_ref, *_ = run_torch(x_ref, weight_ref, 0.0)
+    expected = torch.autograd.grad(
+        y_ref, (x_ref, weight_ref), dy.resolve_neg().contiguous()
+    )
+    actual = torch.autograd.grad(y, (x, weight), dy)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
 def test_rmsnorm_non_contiguous():
     # A transposed input has a column stride other than 1.
     dtype = torch.float32
