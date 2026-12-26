@@ -54,9 +54,9 @@
             "num_warps": 1
         },
         "BLOCK_LEQ_128": {
-            "ROWS": 32,
+            "ROWS": 8,
             "HEADS_PER_PROGRAM": 1,
-            "num_warps": 2
+            "num_warps": 8
         },
         "BLOCK_LEQ_256": {
             "ROWS": 32,

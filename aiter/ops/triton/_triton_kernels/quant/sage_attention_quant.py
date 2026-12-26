@@ -338,7 +338,13 @@ def sage_quant_v_amax_finalize_kernel(
     FP8_MAX: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    V_Exponent=None,
+    POW2: tl.constexpr = False,
 ):
+    """
+    POW2 rounds each scale up to a power of two and also writes its biased exponent, the E8M0
+    byte, to V_Exponent; V_Exponent is unused otherwise.
+    """
     pid_d = tl.program_id(0)
     bh = tl.program_id(1)
     offs_n = tl.arange(0, BLOCK_N)
@@ -352,6 +358,12 @@ def sage_quant_v_amax_finalize_kernel(
     # An all-zero channel would otherwise give scale 0, and dividing by it turns the whole
     # channel into NaN rather than zero. Sequence-parallel head padding produces exactly that.
     scale = tl.maximum(tl.max(partial, axis=0), 1e-12) * (1.0 / FP8_MAX)
+    if POW2:
+        # ceil(log2) from the bits, which is exact; the floor above keeps the scale normal.
+        bits = scale.to(tl.int32, bitcast=True)
+        biased = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        scale = (biased << 23).to(tl.float32, bitcast=True)
+        tl.store(V_Exponent + bh * D + offs_d, biased.to(tl.uint8), mask=offs_d < D)
     tl.store(V_Scale + bh * D + offs_d, scale, mask=offs_d < D)
 
 
