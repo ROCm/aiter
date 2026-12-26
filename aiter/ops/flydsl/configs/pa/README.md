@@ -35,7 +35,7 @@ BF16 K/V and `--help` for all shape, layout, window, sink, and device options.
 Both FP8 and native BF16 are supported on gfx942, gfx950, and gfx1250. The
 Python API infers compute type from the KV cache dtype when it is omitted.
 `--layout nhd` tunes the FP8 NHD cache, `[pages, page size, KV heads, head dim]`
-with page size 64 and head dim 256 (gfx950 only).
+with page size 1 or 64 and head dim 256 (gfx950 only).
 
 Python callers can import `prepare_pa_decode_plan` from
 `aiter.ops.flydsl.pa_decode_tuning` (or `aiter.ops.flydsl`) and pass their actual

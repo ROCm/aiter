@@ -137,6 +137,31 @@ class PaDecodeGemm:
             frag_Ss.append(fx.Vector(acc))
         return frag_Ss
 
+    def qk_chunk(self, k_ops, q_ops):
+        """Scores of one K chunk against every M-tile, as one flat list."""
+        t = self.traits
+        scores = []
+        for m in range_constexpr(t.M_TILES):
+            acc = fx.full(MFMA_ACC_ELEMS, 0.0, fx.Float32)
+            acc = self.mfma(k_ops, q_ops, 0, m * t.N_SUBCHUNKS, t.N_SUBCHUNKS, acc)
+            acc = fx.Vector(acc)
+            scores.extend(acc[i] for i in range_constexpr(MFMA_ACC_ELEMS))
+        return scores
+
+    def carried_scores(self, scores, m):
+        """``qk``'s result for M-tile ``m`` from all chunks' ``qk_chunk`` lists."""
+        t = self.traits
+        return [
+            fx.Vector.from_elements(
+                [
+                    scores[(a * t.M_TILES + m) * MFMA_ACC_ELEMS + i]
+                    for i in range_constexpr(MFMA_ACC_ELEMS)
+                ],
+                dtype=fx.Float32,
+            )
+            for a in range_constexpr(t.NCHUNK)
+        ]
+
     def qk_mxfp4(self, k_raw, k_scales, q_op, q_scale_byte):
         """QK of one MXFP4 K tile: per 16-token chunk one scaled MFMA, A = packed
         E2M1 K (lane: 16 B = one E8M0 group, its scale byte), B = E4M3 Q (``q_op``)

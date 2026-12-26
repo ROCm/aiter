@@ -49,16 +49,21 @@ Logical layouts (not preshuffled):
 
 * ``query``        [num_seqs * query_length, num_q_heads, head_dim]  f16/bf16
 * ``key_cache``    [num_blocks, num_kv_heads, head_dim//x, block_size, x]
-                   or NHD [num_blocks, 64, num_kv_heads, 256] (strided, head contiguous;
-                   gfx950 FP8 head 256, page 64, at most two query M-tiles)
+                   or NHD [num_blocks, page, num_kv_heads, 256] (strided, head contiguous;
+                   gfx950 FP8 head 256, page 1 or 64, at most two query M-tiles)
 * ``value_cache``  [num_blocks, num_kv_heads, block_size//x, head_dim, x] (trans_v)
                    or [num_blocks, num_kv_heads, head_dim, block_size] (FP8 plain)
                    where x=16 for FP8 and x=8 for BF16; with NHD K, an NHD view of
                    the same shape: head_dim contiguous bytes per token, often the
                    head_dim bytes after K in one token row
 * ``block_tables`` [num_seqs, max_blocks_per_seq]  int32
-* ``work_info``    [capacity, 4]  int32 sequence/tile bounds/context length
-* ``pmax``, ``psum`` [num_kv_heads, capacity, query_length * query_group_size] f32
+* ``work_info``    [capacity, 4]  int32 sequence/tile bounds/context length;
+                   where a split page-1 grid may hold fewer slots than the plan
+                   fills (``slot_rounds``), ``stride_v_token``, unused by pages of
+                   one token, passes the capacity
+* ``pmax``, ``psum`` [num_kv_heads, capacity, query_length * query_group_size] f32;
+                   page 1 stores (sum, max) pairs: the first half of a slot's rows
+                   in ``psum``, the second in ``pmax``
 * ``pout``         [num_kv_heads, capacity, query_length * query_group_size, head_dim]
                    same dtype as query; normalized partition output
 * K/V scales      [1] per-tensor or [num_blocks, num_kv_heads, block_size] per-token
@@ -205,6 +210,7 @@ def _pa_decode_tile_kernel_name(
     wave_partials=False,
     wave_pairs=False,
     wave_dims=False,
+    dim_splits=1,
 ):
     """Trace-visible symbol carrying the main compile-time constants."""
     name = (
@@ -219,6 +225,8 @@ def _pa_decode_tile_kernel_name(
         name += f"_sw{sliding_window}"
     if query_splits > 1:
         name += f"_qs{query_splits}"
+    if dim_splits > 1:
+        name += f"_ds{dim_splits}"
     if direct_output:
         name += "_direct"
     if stage_pages:
@@ -352,7 +360,8 @@ def compile_pa_decode_tile(
     past its context before PV, so those rows may hold anything, including NaN
     (``0 * NaN == NaN`` in PV MFMA). ``mask_unowned_kv=False`` skips that
     masking and restores the caller contract that those V bytes and scales
-    remain finite; NHD V is also zero-filled past the context by its DMA. The
+    remain finite; NHD page-64 V is also zero-filled past the context by its DMA,
+    and page 1 reads one of the sequence's own rows there. The
     gfx1250 pipelines ignore the flag and always require it.
     ``wide_kv_addressing`` protects
     offsets at 2 GiB; ``kv_buffer_u32`` proves both FP8 caches are below 4 GiB
@@ -509,6 +518,8 @@ def compile_pa_decode_tile(
         planned_start: fx.Int32,
         planned_end: fx.Int32,
         planned_context: fx.Int32,
+        planned_slot,
+        lds_buf,
     ):
         ctx = PaDecodeContext(
             traits,
@@ -538,6 +549,8 @@ def compile_pa_decode_tile(
             stride_v_block=stride_v_block,
             stride_v_token=stride_v_token,
             stride_v_head=stride_v_head,
+            planned_slot=planned_slot,
+            lds_buf=lds_buf,
         )
         PaDecodePipeline(ctx).run()
 
@@ -552,6 +565,7 @@ def compile_pa_decode_tile(
         trans_v=traits.trans_v,
         sliding_window=traits.sliding_window,
         query_splits=traits.query_splits,
+        dim_splits=traits.DIM_SPLITS,
         direct_output=traits.DIRECT,
         stage_pages=(
             traits.stage_page_capacity if traits.kv_dtype == MXFP4_KV_DTYPE else 0
@@ -583,7 +597,7 @@ def compile_pa_decode_tile(
         work_info_ptr: fx.Pointer,
         num_sequences: fx.Int32,
     ):
-        def _run_task(seq, start, end, context):
+        def _run_task(seq, start, end, context, slot=None, lds_buf=None):
             _pa_decode_tile_task(
                 pmax_ptr,
                 psum_ptr,
@@ -610,6 +624,8 @@ def compile_pa_decode_tile(
                 start,
                 end,
                 context,
+                slot,
+                lds_buf,
             )
 
         def _zero_rows(seq):
@@ -617,6 +633,8 @@ def compile_pa_decode_tile(
             tid = fx.Int32(gpu.thread_id("x"))
             row_units = traits.head_dim // 8
             kv_query = fx.Int32(gpu.block_id("x" if traits.SPLIT_MAJOR else "y"))
+            if const_expr(traits.DIM_SPLITS > 1):
+                kv_query = kv_query // traits.DIM_SPLITS
             kv_h = kv_query // traits.query_splits
             first_row = (
                 (kv_query % traits.query_splits)
@@ -686,6 +704,42 @@ def compile_pa_decode_tile(
                     fx.ptr_store(
                         fx.full(8, 0.0, traits.OUT_DTYPE), fx.add_offset(out, offset)
                     )
+        elif const_expr(traits.SLOT_ROUNDS):
+            # The grid holds the slots that the call's length bound fills. Longer
+            # contexts fill more: a CTA then goes on to the slots a whole number
+            # of grids behind its own. It reads the first of them right after its
+            # own record, so finding it empty costs no round trip at the end.
+            record = fx.Vector.make_type(4, fx.Int32)
+            task = fx.ptr_load(fx.add_offset(work, slot * 4), result_type=record)
+            # An argument that does not preload: load it beside the record.
+            grid_slots, capacity = fx.Int32(gpu.grid_dim.x), stride_v_token
+            fx.rocdl.sched_barrier(0)  # Else the record's load waits for it.
+
+            def _load_task(slot):
+                return fx.ptr_load(
+                    fx.add_offset(work, fx.min(slot, capacity - 1) * 4),
+                    result_type=record,
+                )
+
+            lds_buf = fx.SharedAllocator().allocate(SharedStorage).peek().buf.ptr
+            later = slot + grid_slots
+            later_task = _load_task(later)
+            start = fx.Int32(task[1])
+            end = fx.Int32(task[2])
+            if start < end:
+                _run_task(
+                    fx.Int32(task[0]), start, end, fx.Int32(task[3]), slot, lds_buf
+                )
+            seq, start = fx.Int32(later_task[0]), fx.Int32(later_task[1])
+            end, context = fx.Int32(later_task[2]), fx.Int32(later_task[3])
+            # Tasks are packed from slot 0: the first empty record ends them.
+            while (later < capacity) & (start < end):
+                gpu.barrier()  # Every wave is done with the last task's LDS.
+                _run_task(seq, start, end, context, later, lds_buf)
+                later = later + grid_slots
+                later_task = _load_task(later)
+                seq, start = fx.Int32(later_task[0]), fx.Int32(later_task[1])
+                end, context = fx.Int32(later_task[2]), fx.Int32(later_task[3])
         else:
             task = fx.ptr_load(
                 fx.add_offset(work, slot * 4),
@@ -914,7 +968,11 @@ def compile_pa_decode_tile(
                 grid=(
                     (num_kv_heads * traits.query_splits, work_capacity, 1)
                     if traits.SPLIT_MAJOR
-                    else (work_capacity, num_kv_heads * traits.query_splits, 1)
+                    else (
+                        work_capacity,
+                        num_kv_heads * traits.query_splits * traits.DIM_SPLITS,
+                        1,
+                    )
                 ),
                 block=(traits.CTA_THREADS, 1, 1),
                 stream=stream,
@@ -933,6 +991,10 @@ def compile_pa_decode_tile(
     compiled = {
         "launch": pa_decode_tile_launch,
         "kernel": pa_decode_tile_kernel,
+        "query_splits": traits.query_splits,
+        "dim_splits": traits.DIM_SPLITS,
+        "paired_row_state": traits.PAIRED_ROW_STATE,
+        "slot_rounds": traits.SLOT_ROUNDS,
     }
     return _PA_DECODE_TILE_CACHE.setdefault(traits.cache_key, compiled)
 
