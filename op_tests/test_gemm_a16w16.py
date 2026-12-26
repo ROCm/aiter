@@ -15,6 +15,11 @@ from aiter import dtypes, hipb_create_extension, hipb_mm
 from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.ops.asm.gemm_bf16_small_m import (
+    gemm_bf16_small_m,
+    gemm_bf16_small_m_pack,
+    gemm_bf16_small_m_supports,
+)
 from aiter.ops.gemm_op_a16w16 import _SEMA_SHAPE, get_semaphore_workspace
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, perftest
@@ -760,6 +765,22 @@ def _check_asm_exact(x, w, out, name, bpreshuffle, split, case):
     aiter.logger.info(f"asm {name} {case}: exact")
 
 
+def test_gemm_small_m():
+    """Prebuilt kernels (gfx942, 304 CUs, up to 16 rows): exact, and what they refuse."""
+    for m, n, k in ((3, 32768, 1280), (13, 5120, 8192)):
+        if not gemm_bf16_small_m_supports(m, n, k):
+            return
+        assert not gemm_bf16_small_m_supports(17, n, k)
+        x = torch.randint(-20, 20, (m, k), dtype=dtypes.bf16, device="cuda")
+        w = torch.randint(-15, 16, (n, k), dtype=dtypes.bf16, device="cuda")
+        # integers this small add up exactly in FP32, whatever the order
+        want = F.linear(x.float(), w.float()).to(dtypes.bf16)
+        got = gemm_bf16_small_m(x, gemm_bf16_small_m_pack(w), n)
+        assert torch.equal(got, want), f"small_m: wrong at {(m, n, k)}"
+        w[0, 0] = 17  # five significant bits, FP8 holds four
+        assert gemm_bf16_small_m_pack(w) is None
+
+
 def test_asm_4gib_operands():
     """A or out of 4 GiB or more must be exact, for every kernel in the table.
 
@@ -831,16 +852,17 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
-    default=["normal", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "small_m"],
+    default=["normal", "asm_4g", "small_m"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal asm_4g small_m    # default
           or -t skinny
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
-                          # an allocation with a 1-row last tile""",
+                          # an allocation with a 1-row last tile
+          or -t small_m    # prebuilt kernels for at most 16 rows""",
 )
 parser.add_argument(
     "-d",
@@ -935,6 +957,8 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "small_m":
+        test_gemm_small_m()
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)
