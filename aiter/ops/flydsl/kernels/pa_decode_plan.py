@@ -17,6 +17,7 @@ from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
     _run_compiled,
+    buf_copy_atom,
     ptr_arg,
     ptr_buf_tensor,
 )
@@ -51,9 +52,30 @@ def compile_pa_decode_plan(max_batch, threads, windowed, balanced=False):
     per task that fits the capacity, instead of one task per row plus a
     tile-proportional share of the rest.
     """
+    warp_threads = fx.gpu.num_warp_threads()
+    num_warps = threads // warp_threads
+    # Single-warp balanced path: wave 0 owns every row (B <= warp_threads) and
+    # runs all reductions, binary search and prefix scan in registers via DPP
+    # with zero cross-warp barriers; the whole kernel takes one barrier before
+    # all threads write work_info in parallel.
+    single_warp = (
+        balanced and max_batch <= warp_threads and (max_batch & (max_batch - 1)) == 0
+    )
     scan_tiles = fx.coop.BlockScan[fx.Int64, threads]
     scan_counts = fx.coop.BlockScan[fx.Int32, threads]
     reduce_rows = fx.coop.BlockReduce[fx.Int32, threads]
+
+    @fx.struct
+    class BalancedStorage:
+        totals: fx.Array[fx.Int64, num_warps, 16]
+        # [0..W-1]: rows, [W..2W-1]: max tiles, [2W..3W-1]: min nonzero tiles,
+        # [3W..4W-1]: binary-search ping-pong slot 0 (slot 1 reuses [0..W-1]).
+        meta: fx.Array[fx.Int32, 4 * num_warps, 16]
+
+    @fx.struct
+    class SingleWarpStorage:
+        total_tasks: fx.Array[fx.Int32, 1, 16]
+        ctx: fx.Array[fx.Int32, max_batch, 16]
 
     @fx.struct
     class TaskStorage:
@@ -74,6 +96,81 @@ def compile_pa_decode_plan(max_batch, threads, windowed, balanced=False):
             fx.Int32(fx.min(fx.Int64(tiles > 0) + upper - lower, tiles)), max_parts
         )
 
+    def store_i32x2(buf, idx, v0, v1):
+        frag = fx.make_rmem_tensor(2, fx.Int32)
+        frag.store(fx.Vector.from_elements([v0, v1], dtype=fx.Int32))
+        fx.copy(buf_copy_atom(8, fx.Int32), frag, fx.slice(buf, (idx, None)))
+
+    def store_i32x4(buf, idx, v0, v1, v2, v3):
+        frag = fx.make_rmem_tensor(4, fx.Int32)
+        frag.store(fx.Vector.from_elements([v0, v1, v2, v3], dtype=fx.Int32))
+        fx.copy(buf_copy_atom(16, fx.Int32), frag, fx.slice(buf, (idx, None)))
+
+    @flyc.jit
+    def init_minimax_bounds(
+        total, nonempty_rows, max_row_tiles, min_row_tiles, capacity, max_parts
+    ):
+        """Tight [lo, hi] tile-per-task bounds with closed-form uniform shortcut."""
+        max_t = fx.max(max_row_tiles, fx.Int32(1))
+        remaining = capacity - nonempty_rows
+        lo = max_t
+        hi = max_t
+        if remaining > 0:
+            if fx.const_expr(single_warp):
+                # max_batch <= 64 and tiles <= 2**23, so total + capacity < 2**30.
+                total_c = fx.max(total, fx.Int32(1))
+                lo = fx.max((total_c + capacity - 1) // capacity, fx.Int32(1))
+                lo = fx.min(lo, max_t)
+                if (nonempty_rows > 0) & (min_row_tiles == max_t):
+                    per_row = fx.min((max_t + lo - 1) // lo, max_parts)
+                    if fx.Int64(nonempty_rows) * fx.Int64(per_row) <= fx.Int64(
+                        capacity
+                    ):
+                        hi = lo
+                    else:
+                        s_max = fx.max(capacity // nonempty_rows, fx.Int32(1))
+                        lo = (max_t + s_max - 1) // s_max
+                        hi = lo
+                else:
+                    hi = fx.max((total_c + remaining - 1) // remaining, lo)
+                    hi = fx.min(hi, max_t)
+            else:
+                total_c = fx.max(total, fx.Int64(1))
+                cap = fx.Int64(capacity)
+                lo64 = fx.max((total_c + cap - 1) // cap, fx.Int64(1))
+                lo = fx.Int32(fx.min(lo64, fx.Int64(max_t)))
+                if (nonempty_rows > 0) & (min_row_tiles == max_t):
+                    per_row = fx.min((max_t + lo - 1) // lo, max_parts)
+                    if fx.Int64(nonempty_rows) * fx.Int64(per_row) <= cap:
+                        hi = lo
+                    else:
+                        s_max = fx.max(capacity // nonempty_rows, fx.Int32(1))
+                        lo = (max_t + s_max - 1) // s_max
+                        hi = lo
+                else:
+                    rem64 = fx.Int64(remaining)
+                    hi64 = fx.max((total_c + rem64 - 1) // rem64, lo64)
+                    hi = fx.Int32(fx.min(hi64, fx.Int64(max_t)))
+        return lo, hi
+
+    def _alloc_plan_smem(smem):
+        if single_warp:
+            sw = smem.allocate(SingleWarpStorage).peek()
+            return sw.total_tasks, sw.ctx, None, None, None, None, None
+        if balanced:
+            bal = smem.allocate(BalancedStorage).peek()
+            cnt = smem.allocate(scan_counts.SharedStorage).peek()
+            return None, None, bal.totals, bal.meta, None, None, cnt
+        return (
+            None,
+            None,
+            None,
+            None,
+            smem.allocate(scan_tiles.SharedStorage).peek(),
+            smem.allocate(reduce_rows.SharedStorage).peek(),
+            smem.allocate(scan_counts.SharedStorage).peek(),
+        )
+
     # Lookup reaches rows below max_batch, so it needs one fewer level than
     # max_batch.bit_length() at power-of-two buckets.
     lookup_bits = (max_batch - 1).bit_length()
@@ -90,123 +187,250 @@ def compile_pa_decode_plan(max_batch, threads, windowed, balanced=False):
     ):
         tid = fx.thread_idx.x
         lengths = ptr_buf_tensor(lengths_ptr)
-        work = ptr_buf_tensor(work_ptr)
-        reduce_info = ptr_buf_tensor(reduce_ptr)
+        work_vec = ptr_buf_tensor(work_ptr, elem=fx.Int32, unit_elems=4)
+        reduce_vec = ptr_buf_tensor(reduce_ptr, elem=fx.Int32, unit_elems=2)
         smem = fx.SharedAllocator()
-        tile_storage = smem.allocate(scan_tiles.SharedStorage).peek()
-        count_storage = smem.allocate(scan_counts.SharedStorage).peek()
-        row_storage = smem.allocate(reduce_rows.SharedStorage).peek()
         task_ends = smem.allocate(TaskStorage).peek().ends
-        # Each thread owns consecutive rows, so scans of per-thread totals
-        # preserve sequence order. Buckets that fit the block give each thread
-        # at most one row; larger ones walk rows with runtime bounds, so padding
-        # rows cost nothing and register use does not grow with the bucket.
-        single = max_batch <= threads
-        if fx.const_expr(single):
-            row = fx.Int32(tid)
-            row_ctx = fx.Int32(0)
-            if row < batch:
-                row_ctx = lengths[row]
-            _, thread_tiles = visible_tiles(row_ctx, window)
-            thread_rows = fx.Int32(thread_tiles > 0)
-        else:
-            rows = (batch + threads - 1) // threads
-            row_begin = fx.min(fx.Int32(tid) * rows, batch)
-            row_end = fx.min(row_begin + rows, batch)
-            thread_tiles = fx.Int64(0)
-            thread_rows = fx.Int32(0)
-            for seq in range(row_begin, row_end):
-                _, tiles = visible_tiles(lengths[seq], window)
-                thread_tiles = thread_tiles + tiles
-                thread_rows = thread_rows + fx.Int32(tiles > 0)
+        (
+            total_tasks_lds,
+            ctx_lds,
+            bal_totals,
+            bal_meta,
+            tile_storage,
+            row_storage,
+            count_storage,
+        ) = _alloc_plan_smem(smem)
+        tile_sentinel = fx.Int32((1 << 23) + 1)
 
-        cumulative, total = scan_tiles.exclusive_with_aggregate(
-            thread_tiles, fx.ReductionOp.ADD, storage=tile_storage
-        )
-        total = fx.max(total, fx.Int64(1))
-        remaining = fx.Int64(
-            capacity - reduce_rows(thread_rows, fx.ReductionOp.ADD, storage=row_storage)
-        )
-        if fx.const_expr(single and balanced):
-            # Smallest per-task tile bound T with sum(min(ceil(t / T), P)) <=
-            # capacity. ceil(total / capacity) bounds it below; with one slot
-            # per nonempty row reserved, ceil(total / (capacity - rows)) is
-            # feasible. The search halves [lo, hi] once per bit of hi - lo.
-            # 2**23 tiles (an int32 context) already gives every row one task,
-            # so the bounds clamp there and the search runs in int32.
-            cap = fx.Int64(capacity)
-            spare = fx.max(remaining, fx.Int64(1))
-            lo64 = fx.max((total + cap - 1) // cap, fx.Int64(1))
-            hi64 = fx.max((total + spare - 1) // spare, lo64)
-            hi = fx.Int32(fx.min(hi64, fx.Int64(1 << 23)))
-            lo = fx.Int32(fx.min(lo64, fx.Int64(1 << 23)))
-            # A full plan (one slot per nonempty row) has only one choice.
-            lo = (remaining > fx.Int64(0)).select(lo, hi)
-            row_tiles = fx.Int32(thread_tiles)
-            steps = fx.Int32(0)
-            if hi > lo:
-                span = fx.Vector.from_elements(
-                    [fx.Float32(hi - lo)], dtype=fx.Float32
-                ).bitcast(fx.Int32)[0]
-                steps = ((span >> 23) & fx.Int32(0xFF)) - fx.Int32(126)
-            for _, bounds in range(0, steps, 1, init=[lo, hi]):
-                lo, hi = bounds
-                mid = (lo + hi) >> 1
-                need = fx.Int32(0)
-                if row_tiles > 0:
-                    need = fx.min((row_tiles + mid - 1) // mid, max_parts)
-                fx.gpu.barrier()
-                need = reduce_rows(need, fx.ReductionOp.ADD, storage=row_storage)
-                fits = need <= capacity
-                results = yield [fits.select(lo, mid + 1), fits.select(mid, hi)]
-            lo, hi = results
-            thread_tasks = fx.Int32(0)
-            if row_tiles > 0:
-                thread_tasks = fx.min((row_tiles + lo - 1) // lo, max_parts)
-        elif fx.const_expr(single):
-            # Empty and padding rows get no tasks; skip their Int64 divisions.
-            thread_tasks = fx.Int32(0)
-            if thread_tiles > 0:
-                thread_tasks = split(
-                    thread_tiles,
-                    cumulative * remaining // total,
-                    (cumulative + thread_tiles) * remaining // total,
+        if fx.const_expr(single_warp):
+            if fx.Int32(tid) < fx.Int32(max_batch):
+                row = fx.Int32(tid)
+                row_ctx = fx.Int32(0)
+                if row < batch:
+                    row_ctx = lengths[row]
+                    ctx_lds[row] = row_ctx
+                _, row_tiles64 = visible_tiles(row_ctx, window)
+                row_tiles = fx.Int32(row_tiles64)
+                total = fx.coop.warp_sum(row_tiles, width=max_batch)
+                nonempty_rows = fx.coop.warp_sum(
+                    fx.Int32(row_tiles > 0), width=max_batch
+                )
+                max_row_tiles = fx.coop.warp_max(row_tiles, width=max_batch)
+                min_row_tiles = fx.coop.warp_min(
+                    (row_tiles > 0).select(row_tiles, tile_sentinel), width=max_batch
+                )
+                lo, hi = init_minimax_bounds(
+                    total,
+                    nonempty_rows,
+                    max_row_tiles,
+                    min_row_tiles,
+                    capacity,
                     max_parts,
                 )
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    need_i = fx.Int32(0)
+                    if row_tiles > 0:
+                        need_i = fx.min((row_tiles + mid - 1) // mid, max_parts)
+                    if fx.coop.warp_sum(need_i, width=max_batch) <= capacity:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                thread_tasks = fx.Int32(0)
+                if row_tiles > 0:
+                    thread_tasks = fx.min((row_tiles + lo - 1) // lo, max_parts)
+                row_end_pos, row_start, w_total = fx.coop.warp_scan_with_aggregate(
+                    thread_tasks, fx.ReductionOp.ADD, width=max_batch
+                )
+                if row < batch:
+                    store_i32x2(reduce_vec, row, row_start, thread_tasks)
+                    task_ends[row] = row_end_pos
+                if row == 0:
+                    total_tasks_lds[0] = w_total
+            fx.gpu.barrier()
+            total_tasks = total_tasks_lds[0]
         else:
-            # Each row's lower bound is the previous row's upper bound.
-            lower = cumulative * remaining // total
-            thread_tasks = fx.Int32(0)
-            for seq in range(row_begin, row_end):
-                _, tiles = visible_tiles(lengths[seq], window)
-                cumulative = cumulative + tiles
-                upper = cumulative * remaining // total
-                count = split(tiles, lower, upper, max_parts)
-                lower = upper
-                task_ends[seq] = count
-                thread_tasks = thread_tasks + count
-        row_start, total_tasks = scan_counts.exclusive_with_aggregate(
-            thread_tasks, fx.ReductionOp.ADD, storage=count_storage
-        )
+            # Each thread owns consecutive rows, so scans of per-thread totals
+            # preserve sequence order. Buckets that fit the block give each
+            # thread at most one row; larger ones walk rows with runtime bounds,
+            # so padding rows cost nothing and register use does not grow with
+            # the bucket.
+            single = max_batch <= threads
+            if fx.const_expr(single):
+                row = fx.Int32(tid)
+                row_ctx = fx.Int32(0)
+                if row < batch:
+                    row_ctx = lengths[row]
+                _, thread_tiles = visible_tiles(row_ctx, window)
+                row_tiles = fx.Int32(thread_tiles)
+                thread_rows = fx.Int32(row_tiles > 0)
+                thread_max = row_tiles
+                thread_min = (row_tiles > 0).select(row_tiles, tile_sentinel)
+            else:
+                rows = (batch + threads - 1) // threads
+                row_begin = fx.min(fx.Int32(tid) * rows, batch)
+                row_end = fx.min(row_begin + rows, batch)
+                thread_tiles = fx.Int64(0)
+                thread_rows = fx.Int32(0)
+                thread_max = fx.Int32(0)
+                thread_min = tile_sentinel
+                for seq in range(row_begin, row_end):
+                    _, tiles = visible_tiles(lengths[seq], window)
+                    tiles32 = fx.Int32(tiles)
+                    if fx.const_expr(balanced):
+                        # Cache per-row visible tiles in thread-private LDS
+                        # slots so binary search and count writeback skip global
+                        # loads.
+                        task_ends[seq] = tiles32
+                        thread_max = fx.max(thread_max, tiles32)
+                        if tiles32 > 0:
+                            thread_min = fx.min(thread_min, tiles32)
+                    thread_tiles = thread_tiles + tiles
+                    thread_rows = thread_rows + fx.Int32(tiles32 > 0)
 
-        if fx.const_expr(single):
-            if row < batch:
-                reduce_info[row * 2] = row_start
-                reduce_info[row * 2 + 1] = thread_tasks
-                task_ends[row] = row_start + thread_tasks
-        else:
-            # Rows are thread-private here; convert counts to ends in place.
-            for seq in range(row_begin, row_end):
-                count = task_ends[seq]
-                reduce_info[seq * 2] = row_start
-                reduce_info[seq * 2 + 1] = count
-                row_start = row_start + count
-                task_ends[seq] = row_start
-        fx.gpu.barrier()
+            if fx.const_expr(balanced):
+                # Fuse total tiles, nonempty row count, max tiles and min
+                # nonzero tiles into one cross-warp barrier.
+                w_total = fx.coop.warp_sum(thread_tiles)
+                w_rows = fx.coop.warp_sum(thread_rows)
+                w_max = fx.coop.warp_max(thread_max)
+                w_min = fx.coop.warp_min(thread_min)
+                if fx.const_expr(num_warps == 1):
+                    total = w_total
+                    nonempty_rows = w_rows
+                    max_row_tiles = w_max
+                    min_row_tiles = w_min
+                else:
+                    warp_id = fx.Int32(tid) // warp_threads
+                    lane = fx.Int32(tid) % warp_threads
+                    if lane == 0:
+                        bal_totals[warp_id] = w_total
+                        bal_meta[warp_id] = w_rows
+                        bal_meta[num_warps + warp_id] = w_max
+                        bal_meta[2 * num_warps + warp_id] = w_min
+                    fx.gpu.barrier()
+                    total = bal_totals[0]
+                    nonempty_rows = bal_meta[0]
+                    max_row_tiles = bal_meta[num_warps]
+                    min_row_tiles = bal_meta[2 * num_warps]
+                    for w in fx.range_constexpr(1, num_warps):
+                        total = total + bal_totals[w]
+                        nonempty_rows = nonempty_rows + bal_meta[w]
+                        max_row_tiles = fx.max(max_row_tiles, bal_meta[num_warps + w])
+                        min_row_tiles = fx.min(
+                            min_row_tiles, bal_meta[2 * num_warps + w]
+                        )
+
+                lo, hi = init_minimax_bounds(
+                    total,
+                    nonempty_rows,
+                    max_row_tiles,
+                    min_row_tiles,
+                    capacity,
+                    max_parts,
+                )
+
+                def thread_need(bound):
+                    if fx.const_expr(single):
+                        need = fx.Int32(0)
+                        if row_tiles > 0:
+                            need = fx.min((row_tiles + bound - 1) // bound, max_parts)
+                        return need
+                    need = fx.Int32(0)
+                    for seq in range(row_begin, row_end):
+                        tiles = task_ends[seq]
+                        if tiles > 0:
+                            need = need + fx.min(
+                                (tiles + bound - 1) // bound, max_parts
+                            )
+                    return need
+
+                # Ping-pong between meta[3W..4W-1] and meta[0..W-1] so each
+                # iteration needs only one barrier instead of two.
+                base = fx.Int32(3 * num_warps)
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    w_need = fx.coop.warp_sum(thread_need(mid))
+                    if fx.const_expr(num_warps == 1):
+                        need = w_need
+                    else:
+                        if lane == 0:
+                            bal_meta[base + warp_id] = w_need
+                        fx.gpu.barrier()
+                        need = bal_meta[base]
+                        for w in fx.range_constexpr(1, num_warps):
+                            need = need + bal_meta[base + w]
+                        base = fx.Int32(3 * num_warps) - base
+                    if need <= capacity:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+
+                if fx.const_expr(single):
+                    thread_tasks = fx.Int32(0)
+                    if row_tiles > 0:
+                        thread_tasks = fx.min((row_tiles + lo - 1) // lo, max_parts)
+                else:
+                    thread_tasks = fx.Int32(0)
+                    for seq in range(row_begin, row_end):
+                        tiles = task_ends[seq]
+                        count = fx.Int32(0)
+                        if tiles > 0:
+                            count = fx.min((tiles + lo - 1) // lo, max_parts)
+                        task_ends[seq] = count
+                        thread_tasks = thread_tasks + count
+            else:
+                cumulative, total = scan_tiles.exclusive_with_aggregate(
+                    thread_tiles, fx.ReductionOp.ADD, storage=tile_storage
+                )
+                total = fx.max(total, fx.Int64(1))
+                remaining = fx.Int64(
+                    capacity
+                    - reduce_rows(thread_rows, fx.ReductionOp.ADD, storage=row_storage)
+                )
+                if fx.const_expr(single):
+                    # Empty and padding rows get no tasks; skip Int64 divisions.
+                    thread_tasks = fx.Int32(0)
+                    if thread_tiles > 0:
+                        thread_tasks = split(
+                            thread_tiles,
+                            cumulative * remaining // total,
+                            (cumulative + thread_tiles) * remaining // total,
+                            max_parts,
+                        )
+                else:
+                    # Each row's lower bound is the previous row's upper bound.
+                    lower = cumulative * remaining // total
+                    thread_tasks = fx.Int32(0)
+                    for seq in range(row_begin, row_end):
+                        _, tiles = visible_tiles(lengths[seq], window)
+                        cumulative = cumulative + tiles
+                        upper = cumulative * remaining // total
+                        count = split(tiles, lower, upper, max_parts)
+                        lower = upper
+                        task_ends[seq] = count
+                        thread_tasks = thread_tasks + count
+            row_start, total_tasks = scan_counts.exclusive_with_aggregate(
+                thread_tasks, fx.ReductionOp.ADD, storage=count_storage
+            )
+
+            if fx.const_expr(single):
+                if row < batch:
+                    store_i32x2(reduce_vec, row, row_start, thread_tasks)
+                    task_ends[row] = row_start + thread_tasks
+            else:
+                # Rows are thread-private here; convert counts to ends in place.
+                for seq in range(row_begin, row_end):
+                    count = task_ends[seq]
+                    store_i32x2(reduce_vec, seq, row_start, count)
+                    row_start = row_start + count
+                    task_ends[seq] = row_start
+            fx.gpu.barrier()
 
         # Spread packed task writes across all threads, including small batches
         # with many partitions. Upper-bound search skips repeated ends from empty
         # rows and uses one LDS int32 per sequence (16 KiB at the default cap).
+        zero = fx.Int32(0)
         for slot in range(tid, capacity, threads):
             if slot < total_tasks:
                 seq = fx.Int32(-1)
@@ -220,17 +444,18 @@ def compile_pa_decode_plan(max_batch, threads, windowed, balanced=False):
                 if seq > 0:
                     start = task_ends[seq - 1]
                 count = task_ends[seq] - start
-                ctx = lengths[seq]
+                ctx = ctx_lds[seq] if fx.const_expr(single_warp) else lengths[seq]
                 first, num_tiles = visible_tiles(ctx, window)
-                part = fx.Int64(slot - start)
-                work[slot * 4] = seq
-                work[slot * 4 + 1] = fx.Int32(first + part * num_tiles // count)
-                work[slot * 4 + 2] = fx.Int32(first + (part + 1) * num_tiles // count)
-                work[slot * 4 + 3] = ctx
+                nt = fx.Int32(num_tiles)
+                base_t = nt // count
+                rem_t = nt - base_t * count
+                part = fx.Int32(slot) - start
+                begin = fx.Int32(first) + part * base_t + fx.min(part, rem_t)
+                end = begin + base_t + fx.Int32(part < rem_t)
+                store_i32x4(work_vec, slot, seq, begin, end, ctx)
             else:
                 # Padding is disjoint from active records, even for empty batches.
-                for field in fx.range_constexpr(4):
-                    work[slot * 4 + field] = fx.Int32(0)
+                store_i32x4(work_vec, slot, zero, zero, zero, zero)
 
     @flyc.jit
     def launch(
@@ -358,12 +583,11 @@ def plan_pa_decode(
     The budget counts task slots across KV heads before query splitting. It
     defaults to two slots per CU. On gfx950 with ``query_length`` > 1 it is
     four slots per sequence and KV head, clamped to one to two slots per CU.
-    Each nonempty sequence gets at least one task. Elsewhere the remaining
-    slots go to sequences in proportion to their tiles. On gfx942 and gfx950,
-    batches that fit one row per planner thread instead give a sequence of t
-    tiles min(ceil(t / T), max_partitions) tasks, with T the smallest tile
-    bound from ceil(total tiles / capacity) up whose tasks fit the capacity. Tasks
-    then end close together when lengths differ.
+    Each nonempty sequence gets at least one task. On gfx942 and gfx950, every
+    batch gives a sequence of t tiles min(ceil(t / T), max_partitions) tasks,
+    with T the smallest tile bound from ceil(total tiles / capacity) up whose
+    tasks fit the capacity. Tasks then end close together when lengths differ.
+    Elsewhere the remaining slots go to sequences in proportion to their tiles.
 
     ``max_partitions`` is in [1, device CU count], defaulting to CU count;
     omitting it on refresh preserves the existing limit. gfx1250 decode plans
