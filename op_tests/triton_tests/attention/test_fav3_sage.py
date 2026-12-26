@@ -591,6 +591,20 @@ def _non_dense_qkv(kind, layout, batch, heads, seq, head_sz, dtype):
     return q, k, v
 
 
+@pytest.mark.parametrize("head_dim_v", [96, 80])
+def test_sage_non_power_of_two_heads(head_dim_v):
+    """Cover partial head and sequence tiles, including a separate V width."""
+    q, k, v = input_helper(1, 4, 2, 129, 137, 96, head_dim_v, torch.bfloat16, "bhsd")
+    out = fav3_sage_wrapper_func(q, k, v, layout="bhsd")
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.float(),
+        k.float().repeat_interleave(2, dim=1),
+        v.float().repeat_interleave(2, dim=1),
+    )
+    assert out.shape == ref.shape
+    check_attention_outputs(out, ref, fp8=True, atol=ATOL_fp8, rtol=RTOL_fp8)
+
+
 @pytest.mark.parametrize("kind", ["seq_slice", "qkv_split", "v_only", "d_stride"])
 @pytest.mark.parametrize("layout", ["bhsd", "bshd"])
 @pytest.mark.parametrize("smooth_k", [True, False])

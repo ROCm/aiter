@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import json
@@ -15,10 +16,14 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS
+from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS, AITER_ROOT_DIR
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
-from aiter.ops.gemm_op_a4w4 import _FLYDSL_AVAILABLE, gemm_a4w4
+from aiter.ops.gemm_op_a4w4 import (
+    _A4W4_PRESHUFFLE_PREFIXES,
+    _FLYDSL_AVAILABLE,
+    gemm_a4w4,
+)
 from aiter.ops.shuffle import shuffle_mxfp8fp4_scale, shuffle_weight
 from aiter.test_common import (
     assertAllclose,
@@ -838,10 +843,10 @@ def check_plain_incomplete_inventory():
     a small-tile grid takes in z, are left to a one-tile-per-block kid."""
     from unittest import mock
 
-    from aiter.ops.opus import policy
+    from aiter.ops.opus import gemm_op_a4w4, policy
     from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan
 
-    get_registry = policy.get_registry
+    get_registry = gemm_op_a4w4.get_registry
 
     def no_persistent(*args, **kwargs):
         return {
@@ -852,7 +857,9 @@ def check_plain_incomplete_inventory():
 
     M, N, K, batch = 1, 8, 256, 65537
     policy.a4w4_heuristic_kid.cache_clear()
-    with mock.patch.object(policy, "get_registry", no_persistent):
+    # The heuristic takes its kids from _a4w4_plain_kids (the a4w4 namespace also
+    # holds the bpreshuffle kids), which reads the registry in gemm_op_a4w4.
+    with mock.patch.object(gemm_op_a4w4, "get_registry", no_persistent):
         kid = policy.a4w4_heuristic_kid(M, N, K, batch, gfx="gfx950", cu_num=256)
     policy.a4w4_heuristic_kid.cache_clear()
     assert get_registry("a4w4", "gfx950", 256)[kid].co_variant == "np", kid
@@ -982,12 +989,17 @@ def check_plain_python_contract():
     from aiter.ops.opus import opus_bmm, opus_gemm
     from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan, gemm_afp4wfp4_opus
     from aiter.ops.opus.policy import a4w4_heuristic_kid
-    from csrc.opus_gemm.opus_gemm_common import get_registry
+    from csrc.opus_gemm.opus_gemm_common import A4W4_TAGS, get_registry
 
     gfx, cu = get_gfx(), get_cu_num()
     pick = functools.partial(a4w4_heuristic_kid, gfx=gfx, cu_num=cu)
     plan = functools.partial(_a4w4_plan, gfx, cu)
-    kids = get_registry("a4w4", gfx, cu)
+    # The a4w4 namespace also holds the layout="bpreshuffle" kids, which neither
+    # the heuristic picks nor the plain plan accepts.
+    registry = get_registry("a4w4", gfx, cu)
+    kids = {k: i for k, i in registry.items() if i.kernel_tag in A4W4_TAGS}
+    for kid in sorted(set(registry) - set(kids)):
+        _raises("not a layout='plain' kid", plan, kid, 256, 256, 256, 1, 0)
     small = "a4w4_mxfp4_nt_small"
     rejected = []
 
@@ -1302,9 +1314,622 @@ def tuned_shapes():
     table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
     if gfx950:
         table = table[
-            table["kernelName"].str.startswith(("triton_", "flydsl_"), na=False)
+            table["kernelName"].str.startswith(_A4W4_PRESHUFFLE_PREFIXES, na=False)
         ]
     return sorted(set(table[["M", "N", "K"]].itertuples(index=False, name=None)))
+
+
+# gfx950 (M, N, K) for gemm_a4w4(dtype=fp16): the tuned row of (16, 512, 7168) is
+# an OPUS kernel that replaced a CK kernel, and M=15 pads up to that row. OPUS
+# writes FP16 itself; a call it declines (a bias) goes to ASM, which rejects FP16.
+FP16_FALLBACK_SHAPES = [(16, 512, 7168), (15, 512, 7168)]
+# Share of elements allowed outside rtol / atol 1e-2 of the fp32 reference.
+FP16_FALLBACK_ERR_MAX = 0.01
+# The tuned tables the fp16 cases run under: the default discovery, which merges
+# the model_configs tables, and AITER_CONFIG_GEMM_A4W4 naming the main CSV, which
+# is then read alone.
+MAIN_CSV = os.path.join(AITER_ROOT_DIR, "aiter/configs/a4w4_blockscale_tuned_gemm.csv")
+FP16_TABLES = {"default": None, "main csv": MAIN_CSV}
+
+
+@contextlib.contextmanager
+def a4w4_table(path):
+    """Look gfx950 a4w4 shapes up in ``path`` (None: leave the lookup as it is)."""
+    from aiter.ops.gemm_op_a4w4 import get_GEMM_config
+
+    def reset():
+        # The resolved table path and the rows read from it are both cached.
+        type(AITER_CONFIGS).get_config_file.cache_clear()
+        get_GEMM_config.cache_clear()
+        if hasattr(get_GEMM_config, "gemm_dict"):
+            del get_GEMM_config.gemm_dict
+
+    if path is None:
+        yield
+        return
+    old = os.environ.get("AITER_CONFIG_GEMM_A4W4")
+    os.environ["AITER_CONFIG_GEMM_A4W4"] = path
+    reset()
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ["AITER_CONFIG_GEMM_A4W4"]
+        else:
+            os.environ["AITER_CONFIG_GEMM_A4W4"] = old
+        reset()
+
+
+def _fp16_kernel(M, N, K):
+    """(tuned row gemm_a4w4 finds for this shape, the kernel an fp16 call of it
+    runs): a CK or OPUS row itself, or the CK fallback of a Triton / FlyDSL row.
+    None when that is no such kernel, where fp16 is unsupported."""
+    from aiter.ops.gemm_op_a4w4 import _a4w4_fallback_config, get_GEMM_config
+
+    config = get_GEMM_config(M, N, K)
+    if config is None:
+        return None, None
+    kernel = config
+    if str(config["kernelName"]).startswith("opus_"):
+        return config, config
+    if str(config["kernelName"]).startswith(_A4W4_PRESHUFFLE_PREFIXES):
+        kernel = _a4w4_fallback_config(config)
+    name = str(kernel["kernelName"])
+    return config, kernel if name and not name.startswith("_ZN") else None
+
+
+def fp16_fallback_shapes():
+    """gfx950: every tuned row of a BF16-only backend that keeps a CK fallback, at
+    its own M and at the M below it when that pads up to such a row."""
+    try:
+        table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE)
+    except OSError:
+        return []
+    if not {"gfx", "fallbackKernelName"} <= set(table.columns):
+        return []
+    table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
+    tuned = set(table[["M", "N", "K"]].itertuples(index=False, name=None))
+    fallback = table["fallbackKernelName"].fillna("").astype(str)
+    rows = table[
+        table["kernelName"].str.startswith(_A4W4_PRESHUFFLE_PREFIXES, na=False)
+        & (fallback != "")
+        & (fallback != "0")
+        & ~fallback.str.startswith("_ZN")
+    ]
+    shapes = []
+    for m, n, k in sorted(rows[["M", "N", "K"]].itertuples(index=False, name=None)):
+        shapes.append((m, n, k))
+        below = (m - 1, n, k)
+        if m > 1 and below not in tuned and _fp16_kernel(*below)[1]:
+            shapes.append(below)
+    return shapes
+
+
+@benchmark()
+def test_gemm_fp16_fallback(table, M, N, K):
+    """gfx950: the public gemm_a4w4(dtype=fp16) returns the FP16 result of the
+    shape's tuned row: an OPUS kernel writes it itself, a Triton / FlyDSL kernel
+    runs its CK fallback. An OPUS row rejects the same call with a bias.
+    ``table`` is a key of FP16_TABLES."""
+    with a4w4_table(FP16_TABLES[table]):
+        return _gemm_fp16_fallback(M, N, K)
+
+
+def _gemm_fp16_fallback(M, N, K):
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    x = torch.randn((M, K), dtype=dtypes.bf16)
+    w = torch.randn((N, K), dtype=dtypes.bf16)
+    _, x_scales = quant_func(x, shuffle=False)
+    _, w_scales = quant_func(w, shuffle=False)
+    x, x_scales_shuffle = quant_func(x, shuffle=True)
+    w, w_scales_shuffle = quant_func(w, shuffle=True)
+    wshuffle = shuffle_weight(w, layout=(16, 16))
+    ref = run_torch(
+        x, w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtypes.fp16
+    )
+    config, kernel = _fp16_kernel(M, N, K)
+    row = f"{config['kernelName']} keeps" if config else "no tuned row, so"
+    assert kernel, f"a4w4 M={M} N={N} K={K}: {row} no kernel for fp16"
+    if str(config["kernelName"]).startswith("opus_"):
+        # A bias is a call OPUS declines: it goes to ASM, which writes BF16 only.
+        _raises(
+            "only support BFloat16 output",
+            gemm_a4w4,
+            x,
+            wshuffle,
+            x_scales_shuffle,
+            w_scales_shuffle,
+            torch.ones((1, N), dtype=dtypes.fp32),
+            dtype=dtypes.fp16,
+            beta=1.0,
+        )
+    ret = {
+        "gfx": get_gfx(),
+        "configured kernel": config["kernelName"],
+        "fp16 kernel": kernel["kernelName"],
+    }
+    out, us = run_perftest(
+        lambda: gemm_a4w4(
+            x, wshuffle, x_scales_shuffle, w_scales_shuffle, dtype=dtypes.fp16
+        )
+    )
+    assert out.dtype == dtypes.fp16 and tuple(out.shape) == (
+        M,
+        N,
+    ), f"a4w4 fp16 M={M} N={N} K={K}: got {out.dtype} {tuple(out.shape)}"
+    err = checkAllclose(
+        ref.float(),
+        out.float(),
+        msg=f"tuned fp16: a4w4 M={M} N={N} K={K}",
+        catastrophic_check=True,
+    )
+    assert (
+        err <= FP16_FALLBACK_ERR_MAX
+    ), f"a4w4 fp16 M={M} N={N} K={K}: {err:.2%} of elements off the reference"
+    ret["tuned us"] = us
+    ret["tuned TFLOPS"] = M * N * K * 2 / us / 1e6
+    ret["tuned TB/s"] = (
+        (
+            x.nbytes
+            + w.nbytes
+            + x_scales_shuffle.nbytes
+            + w_scales_shuffle.nbytes
+            + out.nbytes
+        )
+        / us
+        / 1e6
+    )
+    ret["tuned err"] = err
+    return ret
+
+
+def _bpreshuffle_kids():
+    """The layout="bpreshuffle" kids of the OPUS a4w4 namespace of this GPU (it
+    also holds the layout="plain" kids)."""
+    from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
+
+    return {
+        kid: inst
+        for kid, inst in get_registry("a4w4", get_gfx(), get_cu_num()).items()
+        if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
+    }
+
+
+def check_bpreshuffle_cu_enablement():
+    """A4W4_PLAIN_CUS (check_plain_cu_enablement) switches the layout="plain" kids
+    only: the layout="bpreshuffle" kids of the same namespace are enabled on every
+    gfx950 CU table. get_registry(enabled_only=True) lists them there,
+    get_kernel_instance has them and the codegen emits them. No launch.
+
+    Returns one row per CU table.
+    """
+    from csrc.opus_gemm.opus_gemm_common import (
+        A4W4_BPRESHUFFLE_TAGS,
+        KERNEL_REGISTRY,
+        get_kernel_instance,
+        get_registry,
+    )
+
+    gfx, family = "gfx950", "a4w4"
+    rows = []
+    for cu_num, table in KERNEL_REGISTRY[family][gfx].items():
+        kids = {
+            kid
+            for kid, inst in table.items()
+            if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
+        }
+        assert kids, cu_num
+        enabled = kids & set(get_registry(family, gfx, cu_num, enabled_only=True))
+        launchable = {
+            kid
+            for kid in kids
+            if get_kernel_instance(gfx, family, kid, torch.bfloat16, cu_num=cu_num)
+            is not None
+        }
+        emitted = kids & _plain_codegen_kids(cu_num)
+        for what, got in (
+            ("enabled", enabled),
+            ("with an instance", launchable),
+            ("emitted by codegen", emitted),
+        ):
+            assert got == kids, f"gfx950/{cu_num}: bpreshuffle kids not {what}: " + str(
+                sorted(kids - got)
+            )
+        rows.append(
+            {
+                "device CUs": cu_num,
+                "kids in the table": len(kids),
+                "kids enabled": len(enabled),
+                "kids with an instance": len(launchable),
+                "kids emitted by codegen": len(emitted),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def opus_a4w4_kid_sweep(dtype=dtypes.bf16):
+    """gfx950: every registered OPUS a4w4 kid against the torch reference at the
+    M around its boundaries.
+
+    A tuned row also serves the smaller M that pad up to it, so each kid runs
+    M below one tile, at +-1 of a 16-row block, of half a tile and of one / one
+    and a half / two tiles, plus 3 tiles + 17 rows; N has a partial last tile.
+    Only one row of the tuned CSV splits K, so the split-K and small-tile kids
+    also run split_k=2. Rows past M of the output must stay untouched.
+    """
+    from aiter.ops.opus import opus_gemm
+
+    try:
+        kids = _bpreshuffle_kids()
+    except ValueError:
+        return []  # no OPUS a4w4 table for this CU count
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    K = 1024
+    rows = []
+    for kid, inst in sorted(kids.items()):
+        bm, half = inst.B_M, inst.B_M // 2
+        Ms = sorted(
+            {1, 2, 3, 7, 15, 16, 17, 31, 33}
+            | {half - 1, half, half + 1, bm - 1, bm, bm + 1}
+            | {bm + half - 1, bm + half + 1, 2 * bm - 1, 2 * bm + 1, 3 * bm + 17}
+        )
+        N = 2 * inst.B_N + 16
+        w = torch.randn((N, K), dtype=dtype)
+        _, w_scales = quant_func(w, shuffle=False)
+        w, w_scales_shuffle = quant_func(w, shuffle=True)
+        wshuffle = shuffle_weight(w, layout=(16, 16))
+        splits = (
+            (0, 2)
+            if inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small"
+            or inst.co_variant == "sk"
+            else (0,)
+        )
+        errs = {split_k: 0.0 for split_k in splits}
+        for M in Ms:
+            x = torch.randn((M, K), dtype=dtype)
+            _, x_scales = quant_func(x, shuffle=False)
+            x, x_scales_shuffle = quant_func(x, shuffle=True)
+            ref = run_torch(
+                x, w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtype
+            )
+            for split_k in splits:
+                y = torch.full((M + 4, N), float("nan"), dtype=dtype)
+                opus_gemm(
+                    x.view(dtypes.fp4x2),
+                    wshuffle.view(dtypes.fp4x2),
+                    y[:M],
+                    kid=kid,
+                    family="a4w4",
+                    layout="bpreshuffle",
+                    x_scale=x_scales_shuffle,
+                    w_scale=w_scales_shuffle,
+                    split_k=split_k,
+                )
+                err = checkAllclose(
+                    ref.float(),
+                    y[:M].float(),
+                    msg=f"opus a4w4 kid {kid} M={M} N={N} K={K} split_k={split_k}",
+                    catastrophic_check=True,
+                )
+                assert bool(
+                    y[M:].isnan().all()
+                ), f"opus a4w4 kid {kid} M={M} N={N} split_k={split_k} wrote past M"
+                errs[split_k] = max(errs[split_k], err)
+        for split_k in splits:
+            rows.append(
+                {
+                    "kid": kid,
+                    "kernel": inst.name,
+                    "M": " ".join(map(str, Ms)),
+                    "N": N,
+                    "K": K,
+                    "split_k": split_k,
+                    "max err": errs[split_k],
+                }
+            )
+    return rows
+
+
+def check_opus_bmm(K=512, dtype=dtypes.bf16):
+    """Every OPUS a4w4 kid through opus_bmm with 3D [B, rows, K/32] scales, at
+    several batch sizes, on whole tiles and (bounded kids) partial tiles."""
+    from aiter.ops.opus import opus_bmm
+
+    try:
+        kids = _bpreshuffle_kids()
+    except ValueError:
+        return
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    for B in (2, 3, 4):
+        for M, N in ((256, 256), (300, 272)):
+            xq, wq, xs, ws, ref = [], [], [], [], []
+            for _ in range(B):  # each batch has its own data
+                x = torch.randn((M, K), dtype=dtype)
+                w = torch.randn((N, K), dtype=dtype)
+                _, x_scales = quant_func(x, shuffle=False)
+                _, w_scales = quant_func(w, shuffle=False)
+                x, x_scales_shuffle = quant_func(x, shuffle=True)
+                w, w_scales_shuffle = quant_func(w, shuffle=True)
+                x_scales = x_scales.view(torch.uint8)
+                w_scales = w_scales.view(torch.uint8)
+                ref.append(run_torch(x, w, x_scales, w_scales, dtype))
+                xq.append(x.view(dtypes.fp4x2))
+                wq.append(shuffle_weight(w, layout=(16, 16)).view(dtypes.fp4x2))
+                xs.append(x_scales_shuffle)
+                ws.append(w_scales_shuffle)
+            XQ, WQ, ref = torch.stack(xq), torch.stack(wq), torch.stack(ref)
+            x_scale, w_scale = torch.stack(xs), torch.stack(ws)
+            for kid, inst in sorted(kids.items()):
+                small = inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small"
+                for split_k in (0, 2) if small else (0,):
+                    y = torch.full((B, M, N), float("nan"), dtype=dtype)
+                    opus_bmm(
+                        XQ,
+                        WQ,
+                        y,
+                        kid=kid,
+                        family="a4w4",
+                        layout="bpreshuffle",
+                        x_scale=x_scale,
+                        w_scale=w_scale,
+                        split_k=split_k,
+                    )
+                    checkAllclose(
+                        ref.float(),
+                        y.float(),
+                        msg=f"opus_bmm a4w4 kid {kid} B={B} M={M} N={N} "
+                        f"split_k={split_k}",
+                        catastrophic_check=True,
+                    )
+
+
+def check_bpreshuffle_launch_limits():
+    """What _a4w4_bpreshuffle_plan and the generated launchers reject before a
+    launch: a small-tile grid over the limit in y / z (also unsplit, which the
+    split-K reduce limit on batch * M does not cover), a tile of A / B / C or the
+    scale range of a small-tile kid over 2 GiB, more than 2^31 - 1 .co blocks."""
+    from unittest import mock
+
+    from aiter.ops.gemm_op_a4w4 import _gemm_a4w4_preshuffle, _opus_a4w4_kid
+    from aiter.ops.opus import opus_bmm
+    from aiter.ops.opus.gemm_op_a4w4 import (
+        _a4w4_bpreshuffle_plan,
+        _opus_gemm_a4w4_bpreshuffle_launch_raw,
+    )
+    from csrc.opus_gemm import opus_gemm_common
+
+    try:
+        kids = _bpreshuffle_kids()
+    except ValueError:
+        return  # no OPUS a4w4 table for this CU count
+    small = "a4w4_mxfp4_nt_bpreshuffle_small"
+
+    def plan(kid, M, N, K, batch, split_k):
+        return _a4w4_bpreshuffle_plan(
+            get_gfx(), get_cu_num(), kid, M, N, K, batch, split_k
+        )
+
+    grid, span, scales = "launch grid needs", "2 GiB buffer range", "scales of one tile"
+    for kid, inst in sorted(kids.items()):
+        bm, bn = inst.B_M, inst.B_N
+        # The shape bounds of the C++ entry, before a split-K workspace is sized.
+        for m, n, k, batch in [
+            (0, 16, 256, 1),
+            (1, 16, 256, 0),
+            (1, 8, 256, 1),
+            (1, 16, 257, 1),
+            (1, 16, 0, 1),
+            (2**31, 16, 256, 1),
+        ]:
+            _raises("OPUS a4w4 needs", plan, kid, m, n, k, batch, 0)
+        # One tile of A / B / C: max(B_M, B_N) * K / 2 and 2 * B_M * N below 2^31.
+        k_max = (2**31 - 1) // max(bm, bn) * 2 // 256 * 256
+        n_max = (2**31 - 1) // (2 * bm) // 256 * 256
+        plan(kid, 256, 256, k_max, 1, 0)
+        plan(kid, 256, n_max, 256, 1, 0)
+        _raises(span, plan, kid, 256, 256, k_max + 256, 1, 0)
+        _raises(span, plan, kid, 256, n_max + 256, 256, 1, 0)
+        if inst.kernel_tag != small:
+            # .co kids launch on grid.x, one block per tile (and K segment).
+            assert plan(kid, bm, bn, 256, 2**31 - 1, 1) == (1, 0)
+            _raises("blocks", plan, kid, 2 * bm, bn, 256, 2**31 - 1, 1)
+            continue
+        # Small-tile grid (tiles of N, tiles of M, batch * split_k): y, z <= 65536.
+        assert plan(kid, 65536 * bm, bn, 256, 1, 0) == (1, 0)
+        _raises(grid, plan, kid, 65536 * bm + 1, bn, 256, 1, 0)
+        assert plan(kid, 1, bn, 256, 65536, 0) == (1, 0)
+        _raises(grid, plan, kid, 1, bn, 256, 65537, 0)
+        assert plan(kid, 1, bn, 512, 32768, 2)[0] == 2
+        _raises(grid, plan, kid, 1, bn, 512, 40000, 2)
+        # Its scale ranges run to the last 32-row block of M / N: ceil(rows / 32) * K
+        # below 2^31.
+        assert plan(kid, 32 * 4096, bn, 2**19 - 256, 1, 0) == (1, 0)
+        _raises(scales, plan, kid, 32 * 4096, bn, 2**19, 1, 0)
+        _raises(scales, plan, kid, 1, 32 * 4096, 2**19, 1, 0)
+
+    def rejected(match, case, fn, y):
+        """fn raises with ``match`` and leaves y unwritten: nothing was launched."""
+        try:
+            fn()
+        except (ValueError, RuntimeError) as e:
+            assert match in str(e), f"{case}: expected {match!r}, got: {e}"
+        else:
+            raise AssertionError(f"{case}: expected an error with {match!r}")
+        torch.cuda.synchronize()
+        assert bool(y.isnan().all()), f"{case}: Y was written"
+
+    def operands(batch, M, N, K):
+        rows = lambda r: (r + 31) // 32 * 32
+        xq = torch.zeros((batch, M, K // 2), dtype=torch.uint8).view(dtypes.fp4x2)
+        wq = torch.zeros((batch, N, K // 2), dtype=torch.uint8).view(dtypes.fp4x2)
+        xs = torch.full((batch, rows(M), K // 32), 127, dtype=torch.uint8)
+        ws = torch.full((batch, rows(N), K // 32), 127, dtype=torch.uint8)
+        y = torch.full((batch, M, N), float("nan"), dtype=dtypes.bf16)
+        return xq, wq, y, xs, ws
+
+    # The launches themselves, unsplit (split_k = 1 never reaches the reduce limit):
+    # opus_bmm stops in the planner, the raw entry in the generated launcher.
+    kid, inst = min((k, i) for k, i in kids.items() if i.kernel_tag == small)
+
+    def check_case(case, shape, match):
+        xq, wq, y, xs, ws = operands(*shape)
+        rejected(
+            match,
+            f"opus_bmm kid {kid} {case}",
+            lambda: opus_bmm(
+                xq,
+                wq,
+                y,
+                kid=kid,
+                family="a4w4",
+                layout="bpreshuffle",
+                x_scale=xs,
+                w_scale=ws,
+                split_k=0,
+            ),
+            y,
+        )
+        rejected(
+            match,
+            f"raw launch kid {kid} {case}",
+            lambda: _opus_gemm_a4w4_bpreshuffle_launch_raw(
+                xq, wq, y, xs, ws, None, kid, 1
+            ),
+            y,
+        )
+
+    for case, shape, match in [
+        ("batch over grid.z", (65537, 1, inst.B_N, 256), grid),
+        ("M tiles over grid.y", (1, 65536 * inst.B_M + 1, inst.B_N, 256), grid),
+        (
+            "B tile over 2 GiB",
+            (
+                1,
+                1,
+                inst.B_N,
+                (2**31 - 1) // max(inst.B_M, inst.B_N) * 2 // 256 * 256 + 256,
+            ),
+            span,
+        ),
+    ]:
+        check_case(case, shape, match)
+
+    # Inputs the planner never passes on, so only the raw entry sees them.
+    def raw_rejected(case, kid, shape, split_k, match):
+        xq, wq, y, xs, ws = operands(*shape)
+        rejected(
+            match,
+            f"raw launch kid {kid} {case}",
+            lambda: _opus_gemm_a4w4_bpreshuffle_launch_raw(
+                xq, wq, y, xs, ws, None, kid, split_k
+            ),
+            y,
+        )
+
+    # A split-K .co kid bounds splitK by K / B_K before it forms splitK * B_K
+    # (2^24 * 256 = 2^32 wraps to 0 in int).
+    sk = [k for k, i in kids.items() if getattr(i, "co_variant", None) == "sk"]
+    assert sk, "no split-K .co kid in the OPUS a4w4 bpreshuffle table"
+    raw_rejected(
+        "splitK=2^24 over K / 256", min(sk), (1, 1, 16, 256), 2**24, "must be >= splitK"
+    )
+    # K = 2^31 does not fit the int kernel arguments (narrowed, it would pass the
+    # tile range check): rejected on the int64 shape. About 21 GiB of operands.
+    if torch.cuda.mem_get_info()[0] < 22 * 2**30:
+        aiter.logger.info("opus a4w4 bpreshuffle K=2^31 launch: skipped (GPU memory)")
+    else:
+        raw_rejected("K=2^31", min(kids), (1, 1, 16, 2**31), 1, "M, N, K must be <=")
+    # The entry takes e8m0 or uint8 scales, no other one-byte dtype (as plain);
+    # gemm_a4w4 takes any one-byte dtype, so its OPUS adapter passes uint8 views.
+    ref, x, w, xs, ws = quantize(dtypes.bf16, 32, inst.B_N, 256)
+    xs, ws = xs.view(torch.int8), ws.view(torch.int8)
+    y = torch.full((1, 32, inst.B_N), float("nan"), dtype=dtypes.bf16)
+    xq, wq = x.view(dtypes.fp4x2)[None], w.view(dtypes.fp4x2)[None]
+    rejected(
+        "x_scale must be e8m0 or uint8",
+        f"raw launch kid {kid} int8 scales",
+        lambda: _opus_gemm_a4w4_bpreshuffle_launch_raw(xq, wq, y, xs, ws, None, kid, 1),
+        y,
+    )
+    assert _gemm_a4w4_preshuffle(x, w, xs, ws, y[0], inst.name) is not None
+    err = checkAllclose(
+        ref.float(), y[0].float(), msg="gemm_a4w4, OPUS row, int8 scales"
+    )
+    assert err == 0, f"gemm_a4w4, OPUS row, int8 scales: {err:.2%} off the reference"
+    # The OPUS adapter of gemm_a4w4 declines (-> CK/ASM fallback), with no launch,
+    # a shape the planner rejects for the row's kid and a row whose .co image is
+    # absent (the registry drops such a kid).
+    xq, wq, y, xs, ws = operands(1, 65536 * inst.B_M + 1, inst.B_N, 256)
+    assert _gemm_a4w4_preshuffle(xq[0], wq[0], xs[0], ws[0], y[0], inst.name) is None
+    assert bool(y.isnan().all()), "a declined OPUS row wrote Y"
+    co_kid, co_inst = min((k, i) for k, i in kids.items() if i.kernel_tag != small)
+    registry = opus_gemm_common.get_registry
+
+    def without_co_kid(*args, **kwargs):
+        return {k: i for k, i in registry(*args, **kwargs).items() if k != co_kid}
+
+    xq, wq, y, xs, ws = operands(1, 32, co_inst.B_N, 256)
+    _opus_a4w4_kid.cache_clear()
+    with mock.patch.object(opus_gemm_common, "get_registry", without_co_kid):
+        assert (
+            _gemm_a4w4_preshuffle(xq[0], wq[0], xs[0], ws[0], y[0], co_inst.name)
+            is None
+        )
+    _opus_a4w4_kid.cache_clear()
+    assert bool(y.isnan().all()), "a declined OPUS row wrote Y"
+    # An fp16 output at a kid without its fp16 image declines too.
+    y = y.to(dtypes.fp16)
+    with mock.patch.object(co_inst, "output_dtypes", ["bf16_t"]):
+        assert (
+            _gemm_a4w4_preshuffle(xq[0], wq[0], xs[0], ws[0], y[0], co_inst.name)
+            is None
+        )
+    _opus_a4w4_kid.cache_clear()
+    assert bool(y.isnan().all()), "a declined OPUS row wrote Y"
+    aiter.logger.info("opus a4w4 bpreshuffle launch limits: rejected before launch")
+
+
+def check_bpreshuffle_large_offset(kids=(0, 10), M=65792, N=32768, K=256):
+    """Pre-compiled bpreshuffle kids on a Y of > 2^31 elements: (M - 256) * N = 2^31,
+    so the last tile row's offset overflows 32-bit arithmetic. Only the first and
+    last rows are compared against the reference (the full one would need 8 GiB)."""
+    from aiter.ops.opus import opus_gemm
+
+    dtype = dtypes.bf16
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    x = torch.randn((M, K), dtype=dtype)
+    w = torch.randn((N, K), dtype=dtype)
+    _, x_scales = quant_func(x, shuffle=False)
+    _, w_scales = quant_func(w, shuffle=False)
+    x, x_scales_shuffle = quant_func(x, shuffle=True)
+    w, w_scales_shuffle = quant_func(w, shuffle=True)
+    wshuffle = shuffle_weight(w, layout=(16, 16))
+    x_scales, w_scales = x_scales.view(torch.uint8), w_scales.view(torch.uint8)
+    rows_ref = [
+        (rows, run_torch(x[rows], w, x_scales[rows], w_scales, dtype))
+        for rows in (slice(0, 4), slice(M - 4, M))
+    ]
+    y = torch.empty((M, N), dtype=dtype)
+    for kid in kids:
+        y.fill_(float("nan"))
+        opus_gemm(
+            x.view(dtypes.fp4x2),
+            wshuffle.view(dtypes.fp4x2),
+            y,
+            kid=kid,
+            family="a4w4",
+            layout="bpreshuffle",
+            x_scale=x_scales_shuffle,
+            w_scale=w_scales_shuffle,
+        )
+        for rows, ref in rows_ref:
+            checkAllclose(
+                ref.float(),
+                y[rows].float(),
+                msg=f"opus a4w4 kid {kid} rows {rows.start}:{rows.stop} of M={M}",
+                catastrophic_check=True,
+            )
+    del y
 
 
 def main():
@@ -1408,6 +2033,13 @@ def main():
             (1792, 8192, 28672),
             (1920, 8192, 28672),
             (3072, 8192, 28672),
+            # gfx950 OPUS rows reached only through the padded-M lookup
+            # (M -> tuned M, kid): small-tile 3 -> 4 (415), one-tile 65 -> 128 (12),
+            # split-K 97 -> 112 (22), persistent 129 -> 256 (1).
+            (3, 512, 4096),
+            (65, 59136, 8192),
+            (97, 51200, 5120),
+            (129, 32768, 512),
         ],
         help="""Shape of mnk.
     e.g. -mnk 1280,8192,1024""",
@@ -1451,6 +2083,16 @@ def main():
         help="""Shapes of mnk for split K (log2_k_split 1..3) with the 256x256 kernels.
     e.g. -mnk_splitk 256,256,8192""",
     )
+    parser.add_argument(
+        "--shape_fp16",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=FP16_FALLBACK_SHAPES,
+        help="""gfx950 shapes of mnk for an fp16 output, each with a tuned row that is a CK
+    or OPUS kernel or keeps a CK kernel; an OPUS row also rejects the call with a
+    bias. The default also runs every tuned row with a CK fallback.
+    e.g. --shape_fp16 16,512,7168""",
+    )
     args = parser.parse_args()
 
     gfx1250 = get_gfx() == "gfx1250"
@@ -1491,13 +2133,41 @@ def main():
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
     aiter.logger.info("gemm_a4w4 summary (markdown):\n%s", df_md)
-    if (
-        get_gfx() == "gfx950"
-        and args.csv is None
-        and args.shape is parser.get_default("shape")
-    ):
-        check_asm_last_tile_at_allocation_end()
-        check_asm_4gib_operands()
+    if get_gfx() == "gfx950" and args.shape is parser.get_default("shape"):
+        if args.csv is None:
+            check_asm_last_tile_at_allocation_end()
+            check_asm_4gib_operands()
+        check_bpreshuffle_large_offset()
+        for out_dtype in (dtypes.bf16, dtypes.fp16):  # every kid writes both
+            sweep = pd.DataFrame(opus_a4w4_kid_sweep(out_dtype))
+            if not sweep.empty:
+                aiter.logger.info(
+                    "opus a4w4 kid sweep, %s output (markdown):\n%s",
+                    out_dtype,
+                    sweep.to_markdown(index=False),
+                )
+            check_opus_bmm(dtype=out_dtype)
+        check_bpreshuffle_launch_limits()
+        df = check_bpreshuffle_cu_enablement()
+        aiter.logger.info(
+            "gemm_a4w4 bpreshuffle kids by the CU table, no launch (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
+    if get_gfx() == "gfx950":  # the gfx1250 tables hold no BF16-only backend rows
+        rows = []
+        for table, path in FP16_TABLES.items():
+            fp16_shapes = args.shape_fp16
+            if args.shape_fp16 is parser.get_default("shape_fp16"):
+                with a4w4_table(path):
+                    fp16_shapes = list(
+                        dict.fromkeys([*fp16_shapes, *fp16_fallback_shapes()])
+                    )
+            rows += [test_gemm_fp16_fallback(table, *shape) for shape in fp16_shapes]
+        df = pd.DataFrame(rows)
+        aiter.logger.info(
+            "gemm_a4w4 fp16 fallback summary (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
 
     if gfx1250:
         return  # the split-K test runs the gfx950 256x256 kernels

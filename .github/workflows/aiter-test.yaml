@@ -386,160 +386,10 @@ jobs:
           PYTHON_VERSION: ${{ matrix.python_version }}
           GH_TOKEN: ${{ github.token }}
           DOCKER_IMAGE: ${{ matrix.docker_image }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if compgen -G "aiter/jit/*.so" > /dev/null; then
-            echo "::warning::aiter/jit already holds compiled modules; not reusing"
-            exit 1
-          fi
-          reuse_dir="${RUNNER_TEMP}/aiter-wheel-reuse"
-          rm -rf "${reuse_dir}" .aiter-reused-kernels.txt
-          mkdir -p "${reuse_dir}/so"
-          done=0
-          trap '[ "${done}" = 1 ] || rm -f aiter/jit/*.so .aiter-reused-kernels.txt; rm -rf "${reuse_dir}"' EXIT
-
-          code="$(curl -sS -o "${reuse_dir}/record.json" -w '%{http_code}' --retry 2 --max-time 60 \
-            "${AITER_MAIN_WHEEL_INDEX}/build-inputs/${BUILD_INPUT_HASH}.json" || true)"
-          if [ "${code}" != "200" ]; then
-            echo "::notice::No main wheel built from these inputs (${BUILD_INPUT_HASH}, HTTP ${code}); running the full prebuild"
-            exit 1
-          fi
-
-          # Do not trust the record alone: it must name a commit on main whose
-          # tree, hashed with the record's own build environment and codegen
-          # digest, gives these build inputs. That checks the commit, the
-          # environment and the hash rules together. The digest itself is not
-          # recomputed for that commit: main checked the modules of its own
-          # target list against its build tree.
-          python3 - "${reuse_dir}" <<'PY'
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          reuse_dir = Path(sys.argv[1])
-          record = json.loads((reuse_dir / "record.json").read_text())
-          commit = str(record.get("commit", ""))
-          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not all(
-              isinstance(record.get(k), dict) for k in ("env", "codegen")
-          ):
-              raise SystemExit(f"Record has no valid commit, build environment or codegen digest: {commit!r}")
-          (reuse_dir / "record-commit").write_text(commit)
-          (reuse_dir / "record-env.json").write_text(json.dumps(record["env"]))
-          (reuse_dir / "record-codegen.json").write_text(json.dumps(record["codegen"]))
-          PY
-          record_commit="$(cat "${reuse_dir}/record-commit")"
-          status="$(curl -sS --fail --retry 2 --max-time 60 \
-            -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/compare/${record_commit}...main" |
-            python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))')" || status=""
-          # compare/<record commit>...main: main is ahead of, or at, the commit.
-          if [ "${status}" != ahead ] && [ "${status}" != identical ]; then
-            echo "::warning::The record's commit ${record_commit} is not on main (${status:-unknown}); running the full prebuild"
-            exit 1
-          fi
-          if ! git fetch -q --no-tags --depth=1 origin "${record_commit}"; then
-            echo "::warning::Could not fetch ${record_commit}; running the full prebuild"
-            exit 1
-          fi
-          cp "${reuse_dir}/record-env.json" .aiter-record-env.json
-          cp "${reuse_dir}/record-codegen.json" .aiter-record-codegen.json
-          rm -f .aiter-record-rehash
-          docker run --rm --pull=never --network=none \
-            -v "${GITHUB_WORKSPACE}:/workspace" -w /workspace "${DOCKER_IMAGE}" \
-            bash -lc 'git config --global --add safe.directory "*" &&
-              python3 .github/scripts/aiter_build_input_hash.py --rev "$1" \
-                --env .aiter-record-env.json --codegen .aiter-record-codegen.json > .aiter-record-rehash' \
-            _ "${record_commit}" || true
-          rehash="$(cat .aiter-record-rehash 2> /dev/null || true)"
-          rm -f .aiter-record-env.json .aiter-record-codegen.json .aiter-record-rehash
-          if [ "${rehash}" != "${BUILD_INPUT_HASH}" ]; then
-            echo "::warning::${record_commit} hashes to '${rehash}', not ${BUILD_INPUT_HASH}; running the full prebuild"
-            exit 1
-          fi
-
-          python3 - "${reuse_dir}" <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import shutil
-          import sys
-          import time
-          import zipfile
-          from pathlib import Path
-          from urllib.parse import quote
-          from urllib.request import urlopen
-
-          reuse_dir = Path(sys.argv[1])
-          index = os.environ["AITER_MAIN_WHEEL_INDEX"]
-          want = os.environ["BUILD_INPUT_HASH"]
-          tag = "cp" + os.environ["PYTHON_VERSION"].replace(".", "")
-          archs = [a for a in os.environ["GPU_ARCHS"].split(";") if a]
-          record = json.loads((reuse_dir / "record.json").read_text())
-          if record.get("build_input_hash") != want:
-              raise SystemExit(f"Record is for {record.get('build_input_hash')}, not {want}")
-          if record.get("python_tag") != tag:
-              raise SystemExit(f"Main wheel is {record.get('python_tag')}, not {tag}")
-          # The code generators read the whole target list: the last target
-          # picks the tuning tables (chip_info.get_gfx) and some targets add
-          # instances or flags. So the main wheel must target the same list,
-          # except that main also builds gfx942, which only adds gfx942 code.
-          built = record.get("gpu_archs") or []
-          extra = [a for a in built if a not in archs]
-          if [a for a in built if a in archs] != archs or set(extra) - {"gfx942"} or built[-1] != archs[-1]:
-              raise SystemExit(f"Main wheel targets {built}, this build {archs}")
-          url, name, sha = record["wheel_url"], record["wheel_name"], record["wheel_sha256"]
-          if (
-              not re.fullmatch(r"amd_aiter-[A-Za-z0-9_.+-]+\.whl", name)
-              or url != f"{index}/{quote(name, safe='')}"
-              or not re.fullmatch(r"[0-9a-f]{64}", sha)
-          ):
-              raise SystemExit(f"Unexpected record: {record}")
-          print(f"Main wheel {name} from {record.get('commit')}")
-
-          wheel = reuse_dir / name
-          for attempt in range(3):
-              try:
-                  with urlopen(url, timeout=600) as r, open(wheel, "wb") as f:
-                      shutil.copyfileobj(r, f, 1 << 20)
-                  break
-              except OSError as e:
-                  print(f"Download attempt {attempt + 1} failed: {e}")
-                  if attempt == 2:
-                      raise
-                  time.sleep(10)
-          digest = hashlib.sha256()
-          with open(wheel, "rb") as f:
-              for chunk in iter(lambda: f.read(1 << 20), b""):
-                  digest.update(chunk)
-          if digest.hexdigest() != sha:
-              raise SystemExit(f"{name}: SHA-256 {digest.hexdigest()} != {sha}")
-
-          with zipfile.ZipFile(wheel) as zf:
-              kernels = [n for n in zf.namelist() if re.fullmatch(r"aiter/jit/[^/]+\.so", n)]
-              if len(kernels) < 10:
-                  raise SystemExit(f"{name} carries only {len(kernels)} compiled modules")
-              for n in kernels:
-                  with zf.open(n) as src, open(reuse_dir / "so" / Path(n).name, "wb") as dst:
-                      shutil.copyfileobj(src, dst, 1 << 20)
-          (reuse_dir / "commit").write_text(str(record.get("commit")))
-          print(f"Extracted {len(kernels)} compiled modules from {name}")
-          PY
-
-          # Only the compiled modules: no FlyDSL cache or Python of the main wheel.
-          cp "${reuse_dir}"/so/*.so aiter/jit/
-          (cd "${reuse_dir}/so" && ls -1 -- *.so) > .aiter-reused-kernels.txt
-          wheel_commit="$(cat "${reuse_dir}/commit")"
-          done=1
-          echo "reused=true" >> "$GITHUB_OUTPUT"
-          {
-            echo "## Aiter wheel"
-            echo
-            echo "Reused $(wc -l < .aiter-reused-kernels.txt) compiled modules of the main wheel built at ${wheel_commit}"
-            echo "from the same build inputs (${BUILD_INPUT_HASH}); the prebuild is skipped."
-            echo "To build from source, add the ci:full-build label, then push a commit."
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/aiter_reuse_main_wheel.py
 
       - name: Build Aiter wheel in base container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -922,6 +772,7 @@ jobs:
                       rec.update(wheel_url=whl_url, wheel_sha256=sha.hexdigest())
                       wheels_by_tag[tag]["build_input_hash"] = rec["build_input_hash"]
                       wheels_by_tag[tag]["wheel_sha256"] = rec["wheel_sha256"]
+                      wheels_by_tag[tag]["build_input_record"] = rec
                       with open(f"build-inputs-out/{rec['build_input_hash']}.json", "w") as f:
                           json.dump(rec, f, indent=2)
                           f.write("\n")

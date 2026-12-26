@@ -430,10 +430,14 @@ def _gfx1250_2d_gluon_supported(
     softcap: float,
     use_alibi_slopes: bool,
     use_qq_bias: bool,
+    num_queries_per_kv: int,
 ) -> bool:
     """GFX1250 2D Gluon supported configs."""
     return (
         _unified_attention_kernel_2d_gfx1250 is not None
+        # the kernel's Q load and output store tiles are num_queries_per_kv * head_size
+        # wide, and shared memory and TDM shapes must be powers of 2
+        and triton.next_power_of_2(num_queries_per_kv) == num_queries_per_kv
         and not softcap
         and not use_qq_bias
         and not use_alibi_slopes
@@ -495,6 +499,7 @@ def unified_attention_gluon_supported(
     v_cache_dtype: torch.dtype | None = None,
     all_decode: bool = False,
     sliding_window: bool = False,
+    num_queries_per_kv: int = 1,
 ) -> bool:
     """Return True if `unified_attention` runs these arguments on a Gluon kernel on this device.
 
@@ -515,6 +520,8 @@ def unified_attention_gluon_supported(
             (max_seqlen_q == 1). Read on gfx1250 only.
         sliding_window (bool): True if the call gives a sliding window
             (window_size[0] >= 0). Read on gfx1250 only.
+        num_queries_per_kv (int): Query heads per KV head. The gfx1250 2D kernel needs
+            a power of 2; pass it for models where it may not be. Read on gfx1250 only.
 
     Returns:
         bool: On gfx950, True if its Gluon kernel supports the call. On gfx1250, where
@@ -544,6 +551,7 @@ def unified_attention_gluon_supported(
             softcap=softcap,
             use_alibi_slopes=use_alibi_slopes,
             use_qq_bias=use_qq_bias,
+            num_queries_per_kv=num_queries_per_kv,
         )
         gluon_3d = _gfx1250_3d_gluon_supported(
             q_dtype=q_dtype,
@@ -1280,14 +1288,15 @@ def unified_attention(
 
 
 def _check_fp4pt(params: _UAParams, backend: str):
-    """A8K4V4PT (fp4pt V) runs only on the gfx1250 Gluon 2D / 3D kernels: reject what would route elsewhere."""
+    """A8K4V4PT (fp4pt V) runs only on the gfx1250 Gluon 2D / 3D kernels: reject what neither runs.
+
+    The 2D kernel's own gate (e.g. a power-of-2 num_queries_per_kv) must not reject a call
+    that routes to the 3D kernel, so it is not checked here: a call routed to 2D that fails it
+    raises in _unified_attention_2d_triton.
+    """
     if params.sliding_window > 0:
         raise NotImplementedError("A8K4V4PT (fp4pt V cache) has no sliding window")
-    if not (
-        IS_DEVICE_ARCH_GFX12
-        and is_3d_gluon_available(params, backend)
-        and is_2d_gluon_available(params, backend)
-    ):
+    if not (IS_DEVICE_ARCH_GFX12 and is_3d_gluon_available(params, backend)):
         raise NotImplementedError(
             "A8K4V4PT (fp4pt V cache) runs only on the gfx1250 Gluon kernels "
             "(backend='gluon', shuffled_kv_cache=True, fp8 Q, NVFP4 K)"
@@ -1369,6 +1378,7 @@ def is_2d_gluon_available(params: _UAParams, backend: str):
             softcap=params.softcap,
             use_alibi_slopes=params.use_alibi_slopes,
             use_qq_bias=params.use_qq_bias,
+            num_queries_per_kv=params.num_queries_per_kv,
         )
     elif DEVICE_ARCH == "gfx950":
         use_gluon_arch = _gfx950_gluon_supported(params)
@@ -1711,6 +1721,7 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         0=plain double buffered version,
         1=2-stage version,
         2=4-stage version
+        3=4-stage version with the fp8 P scale folded into the exponent
     """
     assert params.softcap == 0, "Softcap is not supported"
 
@@ -1779,6 +1790,15 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
 
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
+    # Each warp owns 16-row WMMA tiles of the BLOCK_M rows (warp_bases split the rows), so a
+    # BLOCK_M below 16 * num_warps would leave a warp without rows.
+    assert (
+        BLOCK_M >= 16 * num_warps
+    ), f"BLOCK_M={BLOCK_M} needs at least 16 rows per warp (num_warps={num_warps})"
+    # Loop variant 0 is double-buffered only (static_assert in the kernel); a config that asks
+    # for 3 buffers and is demoted to variant 0 above falls back to 2.
+    if loop_variant == 0:
+        num_buffers = 2
     # spec decode launches the exact block count, so the kernel needs no search
     SEQLEN_Q = int(params.max_seqlen_q) if params.spec_decode else 1
     if params.all_decode:

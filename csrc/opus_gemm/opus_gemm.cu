@@ -536,6 +536,109 @@ void opus_gemm_a8w8_blockscale_mxfp8_launch(
               " with gcnArchName='", info.name, "' (gfx950 only)");
 }
 
+// MXFP8 x MXFP8 (gfx950), 1x32 e8m0 scales.
+// Shapes: XQ [batch, M, K], WQ [batch, N, K] fp8 (logical views of the stored
+// operands), Y [batch, M, N] bf16; scales e8m0 row-major, 2D [batch * rows, K/32]
+// or 3D [batch, rows, K/32]. a8w8_mxfp8: plain NT / NN / TT / TN from the strides;
+// a8w8_mxfp8_bpreshuffle: NT, WQ = shuffle_weight(w, (16, 16)) of B [N, K].
+// The kid launchers check the strides of their layout and the tile alignment.
+static void opus_gemm_a8w8_mxfp8_run(
+    const char* entry,
+    bool bpreshuffle,
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int kid,
+    int split_k)
+{
+  aiter_detail::g_aiter_can_throw = true;
+  opus_check_a8_family_tensors(entry, XQ, WQ, Y);
+  opus_check_a8_scale_devices(entry, XQ, x_scale, w_scale);
+  AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16,
+              entry, ": expected bf16 Y, got ", AiterDtype_to_str(Y.dtype()));
+  AITER_CHECK(XQ.dim() == 3 && WQ.dim() == 3 && Y.dim() == 3,
+              entry, ": XQ/WQ/Y must be 3D [batch, M, K], [batch, N, K], [batch, M, N]");
+  AITER_CHECK(Y.is_contiguous() && x_scale.is_contiguous() && w_scale.is_contiguous(),
+              entry, ": Y and the scales must be contiguous");
+  const int64_t batch = XQ.size(0), M = XQ.size(1), K = XQ.size(2), N = WQ.size(1);
+  AITER_CHECK(batch >= 1 && M >= 1 && WQ.size(0) == batch && WQ.size(2) == K,
+              entry, ": WQ must be [batch, N, K] matching XQ");
+  // The kid launchers and the kernels hold these in int.
+  AITER_CHECK(batch <= INT32_MAX && M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX,
+              entry, ": batch, M, N and K must fit in int32 (got batch=", batch, " M=", M, " N=", N, " K=", K, ")");
+  AITER_CHECK(Y.size(0) == batch && Y.size(1) == M && Y.size(2) == N,
+              entry, ": Y must be [batch, M, N]");
+  // Scales have ceil(K / 32) columns (the last 1x32 group over the K % 32 elements left), or more: a K that is not
+  // a multiple of 256 carries the zeroed groups of its last K tiles (the kid launcher checks how many, and which K
+  // it runs).
+  AITER_CHECK(N > 0 && K > 0, entry, ": N and K must be positive (got N=", N, " K=", K, ")");
+  const int64_t groups_k = (K + 31) / 32;
+  auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
+    AITER_CHECK(s.dtype() == AITER_DTYPE_fp8_e8m0 || s.dtype() == AITER_DTYPE_u8,
+                entry, ": ", name, " must be e8m0 or uint8, got ", AiterDtype_to_str(s.dtype()));
+    AITER_CHECK((s.dim() == 2 && s.size(0) == batch * rows) ||
+                    (s.dim() == 3 && s.size(0) == batch && s.size(1) == rows),
+                entry, ": ", name, " must be [batch * ", rows, ", K/32] or [batch, ",
+                rows, ", K/32]");
+    AITER_CHECK(s.size(-1) >= groups_k, entry, ": ", name, " must have at least ceil(K/32) = ", groups_k,
+                " columns (got ", s.size(-1), ")");
+  };
+  check_scale(x_scale, M, "x_scale");
+  check_scale(w_scale, N, "w_scale");
+  if (workspace.has_value())
+  {
+    AITER_CHECK(workspace->is_gpu() && workspace->device_id == XQ.device_id,
+                entry, ": workspace device ", workspace->device_id,
+                " must match input device ", XQ.device_id);
+  }
+
+  const auto &info = opus_get_arch_info();
+  if (info.arch == OpusGfxArch::Gfx950)
+  {
+#ifdef OPUS_BUILD_HAS_GFX950
+    (bpreshuffle ? opus_a8w8_mxfp8_bpreshuffle_kid_dispatch_gfx950 : opus_a8w8_mxfp8_kid_dispatch_gfx950)(kid)(
+        XQ, WQ, Y, x_scale, w_scale, workspace, split_k);
+    return;
+#else
+    AITER_CHECK(false, entry, ": module was not built with gfx950 support for current device ",
+                info.dev);
+#endif
+  }
+  AITER_CHECK(false, entry, ": no registered kernel on device ", info.dev,
+              " with gcnArchName='", info.name, "'");
+}
+
+void opus_gemm_a8w8_mxfp8_launch(
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int kid,
+    int split_k)
+{
+  opus_gemm_a8w8_mxfp8_run("opus_gemm_a8w8_mxfp8_launch", false,
+                           XQ, WQ, Y, x_scale, w_scale, workspace, kid, split_k);
+}
+
+void opus_gemm_a8w8_mxfp8_bpreshuffle_launch(
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int kid,
+    int split_k)
+{
+  opus_gemm_a8w8_mxfp8_run("opus_gemm_a8w8_mxfp8_bpreshuffle_launch", true,
+                           XQ, WQ, Y, x_scale, w_scale, workspace, kid, split_k);
+}
+
 // MXFP4 x MXFP4 NT (gfx950) with plain row-major inputs (Triton gemm_afp4wfp4).
 // Shapes: XQ [batch, M, K/2], WQ [batch, N, K/2] (fp4x2, both row-major),
 // Y [batch, M, N] bf16; N % 8, K % 256. Scales: row-major e8m0, 2D
@@ -610,6 +713,89 @@ void opus_gemm_a4w4_launch(
 #endif
   }
   AITER_CHECK(false, "no registered kernel for OPUS a4w4 on device ", info.dev,
+              " with gcnArchName='", info.name, "'");
+}
+
+// MXFP4 x MXFP4 NT (gfx950), layout="bpreshuffle": inputs as aiter gemm_a4w4(bpreshuffle=True).
+// Shapes: XQ [batch, M, K/2], WQ [batch, N, K/2] (fp4x2, WQ in the
+// shuffle_weight(16, 16) layout), Y [batch, M, N] bf16 or fp16; N % 16, K % 256.
+// Scales: e8m0_shuffle layout, 2D [batch * rows, cols] or 3D [batch, rows, cols]
+// with rows >= M / N padded to 32 (a multiple of 32) and cols = K/32 padded to 8.
+void opus_gemm_a4w4_bpreshuffle_launch(
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int kid,
+    int split_k)
+{
+  aiter_detail::g_aiter_can_throw = true;
+  constexpr const char* entry = "opus_gemm_a4w4_bpreshuffle_launch";
+  opus_check_a8_family_tensors(entry, XQ, WQ, Y, AITER_DTYPE_fp4x2);
+  opus_check_a8_scale_devices(entry, XQ, x_scale, w_scale);
+  AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16 || Y.dtype() == AITER_DTYPE_fp16,
+              entry, ": expected bf16 or fp16 Y, got ", AiterDtype_to_str(Y.dtype()));
+  AITER_CHECK(XQ.dim() == 3 && WQ.dim() == 3 && Y.dim() == 3,
+              entry, ": XQ/WQ/Y must be 3D [batch, M, K/2], [batch, N, K/2], [batch, M, N]");
+  AITER_CHECK(XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous() &&
+                  x_scale.is_contiguous() && w_scale.is_contiguous(),
+              entry, ": tensors must be contiguous");
+  const int64_t batch = XQ.size(0), M = XQ.size(1), K = XQ.size(2) * 2, N = WQ.size(1);
+  AITER_CHECK(batch >= 1 && M >= 1 && WQ.size(0) == batch && WQ.size(2) * 2 == K,
+              entry, ": WQ must be [batch, N, K/2] matching XQ");
+  AITER_CHECK(Y.size(0) == batch && Y.size(1) == M && Y.size(2) == N,
+              entry, ": Y must be [batch, M, N]");
+  AITER_CHECK(K % 256 == 0 && K > 0,
+              entry, ": K must be a multiple of 256 (got K=", K, ")");
+  AITER_CHECK(N % 16 == 0 && N > 0,
+              entry, ": N must be a multiple of 16 (got N=", N, ")");
+  // The launchers and kernels hold M / N / K (and M / N rounded up to a tile of at
+  // most 256) and batch in int; K <= dim_max also keeps the scale block stride
+  // (32 * cols) in int.
+  constexpr int64_t dim_max = INT32_MAX - 255;
+  AITER_CHECK(M <= dim_max && N <= dim_max && K <= dim_max && batch <= INT32_MAX,
+              entry, ": M, N, K must be <= ", dim_max, " and batch <= ", INT32_MAX,
+              " (got M=", M, " N=", N, " K=", K, " batch=", batch, ")");
+  const int64_t cols = (K / 32 + 7) / 8 * 8;
+  auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
+    AITER_CHECK(s.dtype() == AITER_DTYPE_fp8_e8m0 || s.dtype() == AITER_DTYPE_u8,
+                entry, ": ", name, " must be e8m0 or uint8, got ", AiterDtype_to_str(s.dtype()));
+    AITER_CHECK(s.dim() == 2 || (s.dim() == 3 && s.size(0) == batch),
+                entry, ": ", name, " must be 2D or [batch, rows, cols]");
+    AITER_CHECK(s.dim() == 3 || s.size(0) % batch == 0,
+                entry, ": ", name, " rows are not divisible by batch");
+    const int64_t r = s.dim() == 3 ? s.size(1) : s.size(0) / batch;
+    AITER_CHECK(s.size(-1) == cols, entry, ": ", name, " must have K/32 padded to 8 = ",
+                cols, " columns (got ", s.size(-1), ")");
+    AITER_CHECK(r >= (rows + 31) / 32 * 32 && r % 32 == 0, entry, ": ", name, " needs >= ",
+                (rows + 31) / 32 * 32, " rows per batch, a multiple of 32 (got ", r, ")");
+    AITER_CHECK(r <= INT32_MAX, entry, ": ", name, " must have <= ", INT32_MAX,
+                " rows per batch (got ", r, ")");
+  };
+  check_scale(x_scale, M, "x_scale");
+  check_scale(w_scale, N, "w_scale");
+  if (workspace.has_value())
+  {
+    AITER_CHECK(workspace->is_gpu() && workspace->device_id == XQ.device_id,
+                entry, ": workspace device ", workspace->device_id,
+                " must match input device ", XQ.device_id);
+  }
+
+  const auto &info = opus_get_arch_info();
+  if (info.arch == OpusGfxArch::Gfx950)
+  {
+#ifdef OPUS_BUILD_HAS_GFX950
+    opus_a4w4_bpreshuffle_kid_dispatch_gfx950(kid, Y.dtype() == AITER_DTYPE_fp16)(
+        XQ, WQ, Y, x_scale, w_scale, workspace, split_k);
+    return;
+#else
+    AITER_CHECK(false, entry, ": module was not built with gfx950 support for current device ",
+                info.dev);
+#endif
+  }
+  AITER_CHECK(false, "no registered kernel for OPUS a4w4 bpreshuffle on device ", info.dev,
               " with gcnArchName='", info.name, "'");
 }
 
