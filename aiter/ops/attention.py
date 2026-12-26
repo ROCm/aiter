@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from aiter import dtypes
+from aiter.ops.asm import mla_reduce_row as _row
 from aiter.ops.enum import Enum, MlaVersion, QuantType
 from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon
 from aiter.utility.aiter_types import aiter_dtypes as _aiter_dtype_ids
@@ -5088,7 +5089,30 @@ def mla_reduce_v1(
 
     Writes ``final_output`` (and ``final_lse`` when given) in place and
     returns None.
+
+    On gfx942, bf16 16 heads x 512 decode calls with at most 128 reduce tiles, and at
+    most one per CU, run a prebuilt kernel (``hsa/gfx942/mla_reduce_row/mla_reduce_row.csv``)
+    with bit-identical output; ``AITER_MLA_REDUCE_ROW=0`` turns it off.
     """
+    if (
+        max_seqlen_q == 1
+        and not 0 < num_kv_splits < _row.MIN_KV_SPLITS
+        and final_output.dtype == dtypes.bf16
+        and reduce_indptr.numel() <= _row.MAX_TILES + 1
+        and final_output.size(-1) == 512
+        and _row.try_mla_reduce_row(
+            partial_output,
+            partial_lse,
+            reduce_indptr,
+            reduce_final_map,
+            reduce_partial_map,
+            max_seqlen_q,
+            num_kv_splits,
+            final_output,
+            final_lse,
+        )
+    ):
+        return
     _mla_reduce_v1_binding(
         partial_output,
         partial_lse,

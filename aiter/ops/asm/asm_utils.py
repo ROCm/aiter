@@ -112,11 +112,14 @@ class _HIPLaunchConfig(ctypes.Structure):
 def load_hip():
     """Return a ctypes handle to the libamdhip64 torch has already loaded.
 
-    Preference order: the .so mapped into this process (per /proc/self/maps) ->
+    Preference order: the one libtorch_hip.so is linked to (a second copy may be
+    mapped too) -> the .so mapped into this process (per /proc/self/maps) ->
     the one shipped inside the torch wheel -> the system SONAME. Sharing torch's
     handle keeps the HIP context / stream state consistent with torch.
     """
-    candidates = []
+    candidates = glob.glob(
+        os.path.join(os.path.dirname(torch.__file__), "lib", "libtorch_hip.so")
+    )
     try:
         with open("/proc/self/maps") as f:
             for line in f:
