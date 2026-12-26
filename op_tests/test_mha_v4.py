@@ -3969,25 +3969,18 @@ def _dense_reference(q, k, v, valid):
 @skipif(
     get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 per-batch key lengths"
 )
-@parametrize("fp8_v", [False, True], ids=["bf16", "bf16fp8"])
+@parametrize("recipe", ["bf16", "bf16fp8", "fp8", "i8fp8"])
 @parametrize("lengths", [(300, 137), (512, 64), (1, 511), (65, 65)])
-def test_mha_v4_seqlens_k_attends_over_each_batch_length(lengths, fp8_v):
+def test_mha_v4_seqlens_k_attends_over_each_batch_length(lengths, recipe):
     torch.manual_seed(41)
     batch, sequence, heads = len(lengths), 512, 4
     q = torch.randn((batch, sequence, heads, 128), device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
     v = torch.randn_like(q)
     seqlens_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    formats, _ = _causal_recipe_args(recipe)
 
-    out = mha_v4(
-        q,
-        k,
-        v,
-        AttentionFormat.BF16,
-        AttentionFormat.BF16,
-        native_fp8_format() if fp8_v else AttentionFormat.BF16,
-        seqlens_k=seqlens_k,
-    )
+    out = mha_v4(q, k, v, *formats, seqlens_k=seqlens_k)
     torch.cuda.synchronize()
 
     for b, valid in enumerate(lengths):
@@ -4158,21 +4151,6 @@ _CAUSAL_ROWS = [
 ]
 
 
-def _causal_cases():
-    for row in _CAUSAL_ROWS:
-        head_dim, recipe = row.values
-        for shape in _CAUSAL_SHAPES:
-            # gfx942's FP8/FP8 and INT8/FP8 rows do not read per-batch key lengths.
-            skip = (
-                get_gfx() == "gfx942"
-                and recipe in ("fp8", "i8fp8")
-                and len(set(shape.values[0])) > 1
-            )
-            yield param(
-                head_dim, recipe, *shape.values, skip=skip, id=f"{row.id}-{shape.id}"
-            )
-
-
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
@@ -4188,10 +4166,8 @@ def _causal_recipe_args(recipe):
 
 
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
-@parametrize(
-    ("head_dim", "recipe", "lengths", "sequence_q", "heads_q", "heads_kv"),
-    list(_causal_cases()),
-)
+@parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
+@parametrize(("lengths", "sequence_q", "heads_q", "heads_kv"), _CAUSAL_SHAPES)
 @parametrize("block", [1, 100])
 # gfx942 only: 8 slices leave the first Q tile's slices one KV tile each.
 @parametrize(
@@ -4280,6 +4256,45 @@ def test_mha_v4_causal_compile_parity(head_dim, recipe):
 
         assert torch.equal(eager[0], compiled[0])
         assert torch.equal(eager[1], compiled[1])
+
+
+def _rising_score_operands(sequence, heads, seed):
+    """hd128 operands whose scores rise about 0.05 nats per key, so later KV tiles overflow the
+    max the first tile froze and the kernel rebases rows out of line."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    q, k, v = (
+        torch.randn((1, sequence, heads, 128), generator=g, device="cuda")
+        for _ in range(3)
+    )
+    u = torch.randn(128, generator=g, device="cuda")
+    u = u / u.norm()
+    position = torch.arange(sequence, device="cuda", dtype=torch.float32)
+    q = q + 4.0 * u
+    k = k + (0.2 * position)[None, :, None, None] * u
+    return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 hd128")
+@parametrize("recipe", ["bf16", "bf16fp8"])
+@parametrize("causal", [False, True], ids=["dense", "causal"])
+def test_mha_v4_hd128_row_ignores_the_other_rows(recipe, causal):
+    """A row's output is a function of its own query, even where another row of its wave
+    overflows and rebases out of line. The recipes here quantize no Q, so no scale moves.
+    """
+    q, k, v = _rising_score_operands(2048, 8, seed=0)
+    g = torch.Generator(device="cuda").manual_seed(100)
+    moved = q.clone()
+    moved[:, 1::2] += torch.randn(
+        moved[:, 1::2].shape, generator=g, device="cuda"
+    ).bfloat16()
+    formats, _ = _causal_recipe_args(recipe)
+    kwargs = {"causal": True, "causal_block": 1, "kv_splits": 1} if causal else {}
+
+    before = mha_v4(q, k, v, *formats, **kwargs)
+    after = mha_v4(moved, k, v, *formats, **kwargs)
+    torch.cuda.synchronize()
+
+    assert torch.equal(before[:, 0::2], after[:, 0::2])
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")

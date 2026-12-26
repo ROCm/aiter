@@ -1691,8 +1691,10 @@ _KEY_LENGTHS_CAPABLE_QV = frozenset(
         (AttentionFormat.BF16, AttentionFormat.FP8_E4M3),
         (AttentionFormat.BF16, AttentionFormat.FP8_E4M3_FNUZ),
         (AttentionFormat.FP8_E4M3, AttentionFormat.FP8_E4M3),
+        (AttentionFormat.FP8_E4M3_FNUZ, AttentionFormat.FP8_E4M3_FNUZ),
         (AttentionFormat.FP8_E4M3, AttentionFormat.MXFP6),
         (AttentionFormat.INT8, AttentionFormat.FP8_E4M3),
+        (AttentionFormat.INT8, AttentionFormat.FP8_E4M3_FNUZ),
         (AttentionFormat.MXFP4, AttentionFormat.MXFP4),
         (AttentionFormat.MXFP6, AttentionFormat.MXFP6),
         (AttentionFormat.MXFP6, AttentionFormat.MXFP4),
@@ -3324,8 +3326,8 @@ def mha_v4(
     exports the LSE (every row on gfx942 and gfx950), without ``block_mask`` or ``seqlens_k``.
     The ranges are
     equal when the count divides the key length; otherwise the last one takes the remainder,
-    which needs operands that take per-batch key lengths (all four on gfx950), and any others
-    need a count that divides it. A count is at most the key length over the KV tile of the
+    which needs operands that take per-batch key lengths (all four on gfx950 and gfx942), and any
+    others need a count that divides it. A count is at most the key length over the KV tile of the
     operands' dense row (64 for BF16 and BF16/FP8 on gfx950, 128 for INT8/FP8 and FP8/FP8), so
     every range holds at least one KV tile.
     ``"auto"`` minimizes device time, so it is meant for HIP-graph-replayed or torch.compile'd
