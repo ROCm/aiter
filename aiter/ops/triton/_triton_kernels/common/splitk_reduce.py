@@ -13,6 +13,7 @@ _gemm_splitk_reduce_repr = make_kernel_repr(
         "ADD_BIAS",
         "activation",
         "use_activation",
+        "FP8_MAX",
     ],
     name_key="KERNEL_NAME",
 )
@@ -38,6 +39,8 @@ def _gemm_splitk_reduce_kernel(
     activation: tl.constexpr,
     use_activation: tl.constexpr,
     KERNEL_NAME: tl.constexpr = "_gemm_splitk_reduce_kernel",
+    scale_ptr=None,
+    FP8_MAX: tl.constexpr = None,
 ):
     tl.assume(stride_c_in_k > 0)
     tl.assume(stride_c_in_m > 0)
@@ -78,6 +81,32 @@ def _gemm_splitk_reduce_kernel(
     if use_activation:
         c = activation(c)
 
+    if scale_ptr is not None:
+        # The tile must span one full row. Match the BF16 GEMM rounding
+        # and reciprocal in dynamic_per_token_scaled_quant.
+        tl.static_assert(BLOCK_SIZE_M == 1)
+        y = tl.reshape(c, (BLOCK_SIZE_N,)).to(tl.bfloat16).to(tl.float32)
+        amax = tl.max(tl.abs(y), axis=0)
+        scale = amax * (1.0 / FP8_MAX)
+        # A subnormal scale can overflow on reciprocal. Rescale both
+        # operands by 2^16 so even the smallest BF16 peak (2^-133)
+        # gives a normal denominator. Keep the original scale for output.
+        denom = scale
+        if scale < 2.0**-126:
+            y = y * 65536.0
+            denom = tl.where(amax > 0.0, amax * (65536.0 / FP8_MAX), 1.0)
+        inv_scale = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1",
+            constraints="=v,v",
+            args=[denom],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        q = y * inv_scale
+        c = tl.minimum(tl.maximum(q, -FP8_MAX), FP8_MAX)[None, :]
+        tl.store(scale_ptr + pid_m, scale)
+
     c = c.to(c_out_ptr.type.element_ty)
 
     c_out_ptrs = (
@@ -86,7 +115,11 @@ def _gemm_splitk_reduce_kernel(
         + (offs_n[None, :] * stride_c_out_n)
     )
 
-    tl.store(c_out_ptrs, c)
+    if scale_ptr is not None:
+        # Wrapped columns do not affect amax. Store each real column once.
+        tl.store(c_out_ptrs, c, mask=tl.arange(0, BLOCK_SIZE_N)[None, :] < N)
+    else:
+        tl.store(c_out_ptrs, c)
 
 
 _batched_gemm_splitk_reduce_repr = make_kernel_repr(
