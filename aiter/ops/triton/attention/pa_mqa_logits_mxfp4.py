@@ -272,6 +272,7 @@ def build_candidate_gather(
     head_size,
     block=CANDIDATE_BLOCK,
     kv_scale_cache=None,
+    page_rows=1,
 ):
     """Ranked block ids -> (gather, row_ends), in one launch.
 
@@ -281,7 +282,8 @@ def build_candidate_gather(
 
     Returns the sorted block starts (positions) and the slot of each one
     (page * page_size + offset), which is all the walk reads, so a layer group
-    can build the pool once and hand it to every consumer.
+    can build the pool once and hand it to every consumer. With page_rows > 1
+    it holds slot // page_rows under "pages" in place of the slots.
     """
     rows, k = candidates.shape
     assert k & (k - 1) == 0, "the sort needs a power-of-two candidate count"
@@ -295,6 +297,7 @@ def build_candidate_gather(
     assert block_table.shape[0] == rows and block_table.stride(1) == 1
     page_size = cache_strides(kv_cache, head_size, kv_scale_cache)[0]
     assert page_size % block == 0 and block <= mfma_nonk_dim(num_heads, head_size)
+    assert page_size % page_rows == 0
     assert (
         kv_cache.shape[0] * page_size < 2**31
     ), "the pool holds more tokens than int32 slots address"
@@ -314,10 +317,12 @@ def build_candidate_gather(
         k,
         block,
         page_size,
+        ID_ROWS=page_rows,
         num_warps=num_warps,
         enable_fp_fusion=True,
     )
-    return {"slots": slots, "block": block, "positions": pos}, cu
+    key = "slots" if page_rows == 1 else "pages"
+    return {key: slots, "block": block, "positions": pos}, cu
 
 
 def build_schedule(
