@@ -1,0 +1,38 @@
+{
+    "fp32": {
+        "S_LEQ_16384": {
+            "BLOCK_S": 128,
+            "BLOCK_C_MAX": 512,
+            "num_warps": 32
+        },
+        "any": {
+            "BLOCK_S": 64,
+            "BLOCK_C_MAX": 64,
+            "num_warps": 32
+        }
+    },
+    "fp16": {
+        "S_LEQ_16384": {
+            "BLOCK_S": 16,
+            "BLOCK_C_MAX": 1024,
+            "num_warps": 16
+        },
+        "any": {
+            "BLOCK_S": 128,
+            "BLOCK_C_MAX": 256,
+            "num_warps": 16
+        }
+    },
+    "bf16": {
+        "S_LEQ_16384": {
+            "BLOCK_S": 16,
+            "BLOCK_C_MAX": 1024,
+            "num_warps": 16
+        },
+        "any": {
+            "BLOCK_S": 128,
+            "BLOCK_C_MAX": 512,
+            "num_warps": 32
+        }
+    }
+}

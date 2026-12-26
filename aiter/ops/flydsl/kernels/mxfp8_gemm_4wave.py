@@ -286,16 +286,17 @@ def _divmod_nonneg(a, b):
     return (a // b, a % b)
 
 
-def _xcd_swizzle(num_pid_m, num_pid_n, wgid):
-    """Tile index -> (tile_i, tile_j), aiter's XCD-aware grouping for any grid: workgroup
-    ``w`` runs on XCD ``w % 8``, so XCD ``x`` gets the indices ``8 q + x`` and walks its
-    own eighth of the tiles in groups of 4 rows, column-major -- its 32 CUs hold about 8
-    column tiles of W and 4 row tiles of A at a time. (The row-major order below 1024
-    tiles spread an XCD over every column unless the column count was a multiple of 8:
-    N 9856 = 39 columns ran 10% slower than N 10240 = 40 at M 4096.) An index beyond the
-    grid lands on row ``num_pid_m``, beyond M, where the buffer bounds drop its stores.
+def _xcd_swizzle(num_pid_m, num_pid_n, wgid, num_xcds):
+    """Tile index -> (tile_i, tile_j), aiter's XCD-aware grouping for any grid:
+    workgroup ``w`` runs on XCD ``w % num_xcds``, so XCD ``x`` gets the indices
+    ``num_xcds q + x`` and walks its own share of the tiles in groups of 4 rows,
+    column-major -- its 32 CUs hold about 8 column tiles of W and 4 row tiles of A at
+    a time. (The row-major order below 1024 tiles spread an XCD over every column
+    unless the column count was a multiple of 8: N 9856 = 39 columns ran 10% slower
+    than N 10240 = 40 at M 4096.) An index beyond the grid lands on row
+    ``num_pid_m``, beyond M, where the buffer bounds drop its stores.
     """
-    NUM_XCDS = 8
+    NUM_XCDS = num_xcds
     WGM = 4
     num_wg = num_pid_m * num_pid_n
     in_grid = (wgid >= 0) & (wgid < num_wg)
@@ -889,8 +890,10 @@ def compile_mxfp8_gemm_4w(
     a_scale_rowmajor: bool = False,
     fuse_quant: bool = False,
     b_scale_32x32: bool = False,
+    num_xcds: int = 8,
 ):
-    """``store_nt`` = non-temporal output stores (pays when the output is larger than the
+    """``num_xcds`` = the device's XCD count, which the XCD remap deals tiles over.
+    ``store_nt`` = non-temporal output stores (pays when the output is larger than the
     256 MB infinity cache: o_proj at M 32768 -2.5%, nothing at qkv); ``tiles`` = (n_a, n_b)
     16-row / 16-column MFMA tiles per wave quadrant: (4, 4) is the 256x256 tile, (2, 4) a
     128x256 and (2, 2) a 128x128 sub-tile of it -- the launch takes a range of work items
@@ -954,7 +957,8 @@ def compile_mxfp8_gemm_4w(
             + (f"_b{BATCH}n{N_PER_B}" if BATCH > 1 else "")
             + ("_asrm" if A_SCALE_RM else "")
             + ("_w32" if B_32X32 else "")
-            + ("_fq" if FUSE_Q else ""))  # fmt: skip
+            + ("_fq" if FUSE_Q else "")
+            + (f"_nxcd{num_xcds}" if use_xcd_remap and num_xcds != 8 else ""))  # fmt: skip
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -998,21 +1002,22 @@ def compile_mxfp8_gemm_4w(
         B_K_STEP = 2 * 1024  # preshuffled (16, 16): a 16-row block spans 2 KB per 128 K
 
         def tile_coords(t):
-            """work item -> (tile_i, tile_j) in units of this kernel's tile. The parent tiles
-            are indexed in the XCD order of ``_xcd_swizzle``; a sub-tile launch keeps a
-            workgroup on its XCD's parents: item ``t = 8 q + x`` is sub-tile ``q % SUB_SPLIT``
-            of parent ``tile_off + 8 (q / SUB_SPLIT) + x`` (``tile_off`` a multiple of 8). A
-            negative / out-of-range index lands beyond M so its stores are dropped by the
-            buffer bounds."""
+            """work item -> (tile_i, tile_j) in units of this kernel's tile. The parent
+            tiles are indexed in the XCD order of ``_xcd_swizzle``; a sub-tile launch
+            keeps a workgroup on its XCD's parents: with ``X = num_xcds``, item
+            ``t = X q + x`` is sub-tile ``q % SUB_SPLIT`` of parent
+            ``tile_off + X (q / SUB_SPLIT) + x`` (``tile_off`` a multiple of X). A
+            negative / out-of-range index lands beyond M so its stores are dropped by
+            the buffer bounds."""
             if const_expr(use_xcd_remap and SUB_SPLIT > 1):
-                q, x = _divmod_nonneg(t, 8)
+                q, x = _divmod_nonneg(t, num_xcds)
                 p_intra, sub = _divmod_nonneg(q, SUB_SPLIT)
-                parent = fx.Int32(tile_off) + p_intra * 8 + x
+                parent = fx.Int32(tile_off) + p_intra * num_xcds + x
             else:
                 parent, sub = _divmod_nonneg(t, SUB_SPLIT)
                 parent = fx.Int32(tile_off) + parent
             if const_expr(use_xcd_remap):
-                pi, pj = _xcd_swizzle(n_pid_m, n_blocks, parent)
+                pi, pj = _xcd_swizzle(n_pid_m, n_blocks, parent, num_xcds)
             else:
                 pi, pj = parent // n_blocks, parent % n_blocks
             si, sj = _divmod_nonneg(sub, SUB_N)

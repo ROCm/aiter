@@ -248,17 +248,30 @@ def _attn_fwd_inner(
 
     # subtract the row max only on valid rows
     qk = tl.where(valid[:, None], qk - m_i_new[:, None], float("-inf"))
-    p = tl.math.exp2(qk)
+    if IS_FP8:
+        # The P.V dot casts P to e4m3, which rounds anything below 2**-11 (fnuz) or
+        # 2**-10 (fn) to zero. Carry p = 128 * P instead, 128 being the largest power
+        # of two under both FP8 maxima (240 and 448), and divide the factor out of
+        # l_i and the dot below. The 7 goes on after the row maximum is subtracted,
+        # so the peak is exactly 128 whatever the size of the scores.
+        p = tl.math.exp2(qk + 7.0)
+    else:
+        p = tl.math.exp2(qk)
 
     # -- update m_i and l_i --
-    l_i = l_i * alpha + tl.sum(p, 1)
+    l_ij = tl.sum(p, 1)
+    if IS_FP8:
+        l_ij = l_ij * (1.0 / 128.0)
+    l_i = l_i * alpha + l_ij
     m_i = m_i_new
     p = p.to(q.dtype)
 
     # -- scale and update acc --
     acc *= alpha[:, None]
     if IS_FP8:
-        acc += tl.dot(p.to(v.dtype), v) * v_descale  # Apply FP8 scaling for V
+        # p is 128 * P here; v_descale applies the FP8 scaling for V, in FP32 so that
+        # a float16 one cannot underflow
+        acc += tl.dot(p.to(v.dtype), v) * (v_descale.to(tl.float32) * (1.0 / 128.0))
     else:
         acc = tl.dot(p.to(v.dtype), v, acc=acc)
 
@@ -493,7 +506,12 @@ def _fwd_kernel_splitK(
 
     # load q: it will stay in SRAM throughout
     q = tl.load(q_ptrs, mask=q_mask, other=0.0)
-    q = (q * qk_scale).to(q.dtype)
+    if IS_FP8:
+        # q * qk_scale rounded back to e4m3 would quantize Q a second time; the
+        # scores take the factor instead, with q_descale.
+        q_descale = q_descale * qk_scale
+    else:
+        q = (q * qk_scale).to(q.dtype)
 
     # load ALiBi slope if enabled
     if USE_ALIBI:

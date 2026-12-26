@@ -2,8 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Checks the auto-detected stepping and the gfx1250 B0-only asm gate.
 
-Everything here reads THIS machine through rocminfo -- nothing is faked -- so
-the A0 branch is only exercised when the test runs on a gfx1250 A0 board.
+The detected-stepping checks read THIS machine through rocminfo -- nothing is
+faked there -- so the A0 branch is only exercised when the test runs on a
+gfx1250 A0 board.
 """
 
 import re
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from aiter.jit.utils import asm_guard
+from aiter.jit.utils import asm_guard, chip_info
 from aiter.jit.utils.chip_info import (
     _rocminfo_gpu_agents,
     get_asic_revision,
@@ -65,6 +66,24 @@ def test_strict_target_is_always_rejected(monkeypatch):
         lambda: pytest.fail("strict target must not depend on stepping probing"),
     )
     assert asm_guard._probe_stepping_ok() is False
+
+
+def test_aot_replay_of_gfx1250_fails_closed_without_a_device(monkeypatch):
+    monkeypatch.setenv("AITER_AOT_REPLAY", "1")
+    monkeypatch.setenv("GPU_ARCHS", "gfx1250")
+    monkeypatch.setattr(
+        chip_info, "_rocminfo_gpu_agents", lambda: pytest.fail("rocminfo started")
+    )
+    monkeypatch.setattr(
+        chip_info, "_hipinfo_gpu_agents", lambda: pytest.fail("hipinfo started")
+    )
+    get_gfx_runtime.cache_clear()
+    get_asic_revision.cache_clear()
+    try:
+        assert asm_guard._probe_stepping_ok() is False
+    finally:
+        get_gfx_runtime.cache_clear()
+        get_asic_revision.cache_clear()
 
 
 def test_require_follows_gate(detected):
