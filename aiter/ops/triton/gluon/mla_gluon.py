@@ -66,7 +66,6 @@
 # formatting-disabled region. black is the one CI enforces, so it wins.
 import functools  # noqa: I001
 import math
-import struct
 
 import torch
 import triton
@@ -146,7 +145,6 @@ def _mla_gluon(
     HAS_PE: gl.constexpr,
     HAS_ATTN_SINK: gl.constexpr,
     SPLIT_REBALANCE: gl.constexpr,  # read each work item's KV range from Split_work
-    ZERO_SCALE: gl.constexpr,  # bh32bn64 only: sm_scale is 0, every key weighs 1
     IDX_64: gl.constexpr,  # bh32bn64 only: 64-bit arithmetic over the index list
     # fp8 query: max of the fp8 dtype. p <= 1 is scaled into the fp8 range before the
     # cast, and acc is scaled back. 1.0 for a bf16 query.
@@ -160,7 +158,7 @@ def _mla_gluon(
             Q_nope, Kv_c_cache, Req_to_tokens, B_seq_len, Attn_sink, O,
             stride_q_nope_bs, stride_q_nope_h, stride_kv_c_bs, stride_o_b, stride_o_h, stride_attn_sink,
             sm_scale, BLOCK_H, NHEAD // BLOCK_H, NUM_XCDS, BLOCK_N, HAS_ATTN_SINK,
-            ZERO_SCALE, IDX_64,
+            IDX_64,
         )
     else:
         # Grid mapping: bh64 uses 3-D XCD-aware multi-batch; bh16bn64 and bh16bn128
@@ -1023,34 +1021,6 @@ def _bh32bn64_min_rows(num_sms):
     return math.ceil(_bh32bn64_config()["h32_min_rows_per_cu"] * num_sms)
 
 
-# fp32 of the log2(e) literal that bh32bn64 multiplies fp32(sm_scale) by
-# (qk_scale in mla_gluon_single_pass.py).
-_LOG2E_FP32 = struct.unpack("f", struct.pack("f", 1.44269504089))[0]
-
-
-def _fp32(x):
-    """x >= 0 rounded to fp32 as Triton's launcher passes an fp32 argument,
-    (float)x in C: inf past the fp32 range, where struct.pack raises."""
-    try:
-        return struct.unpack("f", struct.pack("f", x))[0]
-    except OverflowError:
-        return math.inf
-
-
-def _bh32bn64_scale_ok(sm_scale):
-    """Whether bh32bn64 computes the softmax at this sm_scale as given:
-    sm_scale >= 0, and either 0 in fp32 (sm_scale <= 2^-150, run as ZERO_SCALE)
-    or c = fp32(fp32(sm_scale) * fp32(log2(e))), the kernel's product, a finite
-    fp32 of at least 2^-126. Below that the kernel raises c to 2^-126, which
-    reweighs the keys; past the fp32 range c is inf, and a zero score gives NaN."""
-    # 0 <= sm_scale is also False for NaN: the scores past a row's last key are
-    # -inf before they are scaled
-    return 0 <= sm_scale and (
-        sm_scale <= 2.0**-150
-        or 2.0**-126 <= _fp32(_fp32(sm_scale) * _LOG2E_FP32) < math.inf
-    )
-
-
 def _mla_gluon_single_pass_groups(
     q_nope,
     kv_c,
@@ -1058,7 +1028,6 @@ def _mla_gluon_single_pass_groups(
     attn_sink,
     return_lse,
     kv_split_info,
-    sm_scale,
     kv_scale,
     min_kv_seq_len,
     num_sms,
@@ -1072,10 +1041,8 @@ def _mla_gluon_single_pass_groups(
 
     bh32bn64 serves a prefill call with at least one query row, a 3-D bf16
     q_nope (no MTP), a bf16 o, a bf16 [N, 512] kv_c with N > 0, unit inner
-    strides of q_nope and kv_c, no lse, no kv_split_info, kv_scale 1, no sink
-    or a 1-D one, and an sm_scale that _bh32bn64_scale_ok accepts (>= 0, and
-    either 0 in fp32 or with an fp32 product with log2(e) that is a finite
-    normal fp32):
+    strides of q_nope and kv_c, no lse, no kv_split_info, kv_scale 1, and no
+    sink or a 1-D one:
     - nhead 32, from _bh32bn64_min_rows(num_sms) query rows: the
       h32_min_rows_per_cu of the gfx950 config for each CU (_bh32bn64_config);
     - nhead 64 (two programs per row), when the bh64 checks in
@@ -1117,7 +1084,6 @@ def _mla_gluon_single_pass_groups(
         # the kernel reads the sink at attn_sink.stride(0): a [1, H] view
         # would be read past its end
         and (attn_sink is None or attn_sink.dim() == 1)
-        and _bh32bn64_scale_ok(sm_scale)
     ):
         return 0
     return groups
@@ -1424,7 +1390,6 @@ def _mla_gluon_launch(
             attn_sink,
             return_lse,
             kv_split_info,
-            sm_scale,
             kv_scale,
             min_kv_seq_len,
             num_sms,
@@ -1673,9 +1638,6 @@ def _mla_gluon_launch(
         # with several KV splits, the reduce adds the sink once for each sequence
         HAS_ATTN_SINK=has_attn_sink and NUM_KV_SPLITS == 1,
         SPLIT_REBALANCE=split_rebalance,
-        # The launch rounds sm_scale to fp32, which is 0 up to 2^-150 (the
-        # selection admits sm_scale >= 0 only).
-        ZERO_SCALE=REGIME == "bh32bn64" and sm_scale <= 2.0**-150,
         # A row has at most numel() slots, and the tile arithmetic over n slots
         # stays at or below n + 2 * BLOCK_N - 2: below 2^31 up to this count.
         IDX_64=REGIME == "bh32bn64" and page_table.numel() > 2**31 - 2 * BLOCK_N + 1,

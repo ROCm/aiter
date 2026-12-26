@@ -7,19 +7,15 @@ sparse prefill over one KV pool, on gfx950 (CDNA4).
 The attention is absorbed MLA without RoPE: K = V = the 512-wide row of the
 pool. For query row t, its slots ``idx[indptr[t]:indptr[t + 1]]`` and head h:
 
-    O_th = sum_j p_tj kv[slot_j] / l_th,  p_tj = 2^(c s_tj - m_th),  s_tj = q_th . kv[slot_j]
+    O_th = sum_j p_tj kv[slot_j] / l_th,  p_tj = e^(s_tj - m_th),  s_tj = sm_scale q_th . kv[slot_j]
 
-with c = fp32(sm_scale) * fp32(log2(e)). The softmax is online over BLOCK_K-key
-tiles, m starts at -FLT_MAX, p is rounded to bf16 for the PV product and l sums
-the fp32 p. The optional sink is one more key with value zero, added after the last
-tile. A row with no slots writes zeros. A negative slot is not valid input; the
-gather reads row 0 for it, so that no load falls before the pool.
-
-ZERO_SCALE (sm_scale 0) computes no scores: every slot of a row weighs exactly
-1 and m stays 0. The output is the sum of kv[slot_j] over the row's slots,
-divided by the slot count (plus e^sink with a sink). It reads no q, so NaN or
-inf in q, or scores beyond the fp32 range, do not reach its output, where
-scaling such scores by 0 gives NaN.
+with m the largest logit s of the row so far. As in the other regimes, log2(e)
+multiplies s - m, not s: log2(e) s can overflow fp32 where s does not. The softmax
+is online over BLOCK_K-key tiles, m starts at -FLT_MAX, p is rounded to bf16 for
+the PV product and l sums the fp32 p. The optional sink is one more key with that
+logit and value zero, added after the last tile. A row with no slots writes zeros.
+A negative slot is not valid input; the gather reads row 0 for it, so that no load
+falls before the pool.
 
 IDX_64 (an index list of more than 2^31 - 2 * BLOCK_K + 1 entries) runs the
 tile arithmetic over a row's slots in 64 bits; with fewer entries it stays
@@ -106,13 +102,12 @@ def _mla_gluon_single_pass(
     stride_ot,
     stride_oh,
     stride_sink,
-    sm_scale,  # >= 0
+    sm_scale,
     H: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     BLOCK_K: gl.constexpr,
     HAS_SINK: gl.constexpr,
-    ZERO_SCALE: gl.constexpr,  # sm_scale is 0
     IDX_64: gl.constexpr,  # more than 2^31 - 2 * BLOCK_K + 1 index entries
 ):
     D: gl.constexpr = 512
@@ -144,11 +139,7 @@ def _mla_gluon_single_pass(
     kv_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[D, 8]], [BLOCK_K, D], [1, 0]
     )
-    # A guard only: the host selects this regime where c is a finite normal fp32
-    # or sm_scale is 0 (mla_gluon.py, _bh32bn64_scale_ok), and ZERO_SCALE uses no
-    # qk_scale. Without it, a c of 0 would turn the scores past a row's last key,
-    # -inf before they are scaled, into NaN (-inf * 0).
-    qk_scale = gl.maximum(sm_scale * 1.44269504089, 1.1754943508222875e-38)
+    LOG2E: gl.constexpr = 1.4426950408889634
 
     tile = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_K, D], kv_sl)
     if HEAD_GROUPS == 1:
@@ -177,12 +168,9 @@ def _mla_gluon_single_pass(
     a1 = a0
     a2 = a0
     a3 = a0
-    if ZERO_SCALE:
-        m = gl.zeros([H], gl.float32, layout=gl.SliceLayout(1, mfma_l))
-    else:
-        m = gl.full(
-            [H], -3.4028234663852886e38, gl.float32, layout=gl.SliceLayout(1, mfma_l)
-        )
+    m = gl.full(
+        [H], -3.4028234663852886e38, gl.float32, layout=gl.SliceLayout(1, mfma_l)
+    )
     l = gl.zeros([H], gl.float32, layout=gl.SliceLayout(1, mfma_l))
     slots = _load_slots(row, cols_g, last)
     for j in range(n_tiles):
@@ -199,53 +187,35 @@ def _mla_gluon_single_pass(
         gl.barrier()
         # The slots of the next tile, read now and used in the next iteration.
         slots = _load_slots(row, (j + 1) * BLOCK_K + cols_g, last)
-        if ZERO_SCALE:
-            # Each slot weighs exactly 1 (score times 0): no QK, m stays 0 and
-            # nothing is rescaled. p is 1 for a slot and 0 past the row's end.
-            cols_c = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, mfma_l))
-            p = gl.where(
-                (j * BLOCK_K + cols_c < n)[None, :],
-                gl.full([H, BLOCK_K], 1.0, gl.float32, layout=mfma_l),
-                0.0,
-            )
-            l = l + gl.sum(p, axis=1)
-            p_dot = gl.convert_layout(p.to(gl.bfloat16), dot_a)
-            a0 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 0, dot_b), a0)
-            a1 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 1, dot_b), a1)
-            a2 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 2, dot_b), a2)
-            a3 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 3, dot_b), a3)
-        else:
-            s = gl.zeros([H, BLOCK_K], gl.float32, layout=mfma_l)
-            s = gl.amd.cdna4.mfma(q0, _k_chunk(tile, 0, dot_b), s)
-            s = gl.amd.cdna4.mfma(q1, _k_chunk(tile, 1, dot_b), s)
-            s = gl.amd.cdna4.mfma(q2, _k_chunk(tile, 2, dot_b), s)
-            s = gl.amd.cdna4.mfma(q3, _k_chunk(tile, 3, dot_b), s)
-            # Built per tile, not hoisted out of the loop: hoisted, the kernel ran
-            # up to 5 % slower with Triton 3.8 on some index lists (no difference
-            # with Triton 3.7).
-            cols_c = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, mfma_l))
-            s = gl.where((j * BLOCK_K + cols_c < n)[None, :], s, float("-inf"))
-            m_new = gl.maximum(m, gl.max(s, axis=1) * qk_scale)
-            p = gl.exp2(s * qk_scale - m_new[:, None])
-            alpha = gl.exp2(m - m_new)
-            l = l * alpha + gl.sum(p, axis=1)
-            m = m_new
-            p_dot = gl.convert_layout(p.to(gl.bfloat16), dot_a)
-            al = alpha[:, None]
-            a0 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 0, dot_b), a0 * al)
-            a1 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 1, dot_b), a1 * al)
-            a2 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 2, dot_b), a2 * al)
-            a3 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 3, dot_b), a3 * al)
+        s = gl.zeros([H, BLOCK_K], gl.float32, layout=mfma_l)
+        s = gl.amd.cdna4.mfma(q0, _k_chunk(tile, 0, dot_b), s)
+        s = gl.amd.cdna4.mfma(q1, _k_chunk(tile, 1, dot_b), s)
+        s = gl.amd.cdna4.mfma(q2, _k_chunk(tile, 2, dot_b), s)
+        s = gl.amd.cdna4.mfma(q3, _k_chunk(tile, 3, dot_b), s)
+        # Built per tile, not hoisted out of the loop: hoisted, the kernel ran
+        # up to 5 % slower with Triton 3.8 on some index lists (no difference
+        # with Triton 3.7).
+        cols_c = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, mfma_l))
+        # Scaled, then masked: at sm_scale 0, -inf * 0 would be NaN.
+        s = gl.where((j * BLOCK_K + cols_c < n)[None, :], s * sm_scale, float("-inf"))
+        m_new = gl.maximum(m, gl.max(s, axis=1))
+        p = gl.exp2((s - m_new[:, None]) * LOG2E)
+        alpha = gl.exp2((m - m_new) * LOG2E)
+        l = l * alpha + gl.sum(p, axis=1)
+        m = m_new
+        p_dot = gl.convert_layout(p.to(gl.bfloat16), dot_a)
+        al = alpha[:, None]
+        a0 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 0, dot_b), a0 * al)
+        a1 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 1, dot_b), a1 * al)
+        a2 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 2, dot_b), a2 * al)
+        a3 = gl.amd.cdna4.mfma(p_dot, _v_chunk(tile, 3, dot_b), a3 * al)
         gl.barrier()  # all reads of the tile end before the next copy
     h = gl.arange(0, H, layout=gl.SliceLayout(1, mfma_l))
     if HAS_SINK:
-        sink_l2 = (
-            gl.load(sink_ptr + h.to(gl.int64) * stride_sink).to(gl.float32)
-            * 1.44269504089
-        )
-        m_f = gl.maximum(m, sink_l2)
-        alpha_f = gl.exp2(m - m_f)
-        l_f = l * alpha_f + gl.exp2(sink_l2 - m_f)
+        sink = gl.load(sink_ptr + h.to(gl.int64) * stride_sink).to(gl.float32)
+        m_f = gl.maximum(m, sink)
+        alpha_f = gl.exp2((m - m_f) * LOG2E)
+        l_f = l * alpha_f + gl.exp2((sink - m_f) * LOG2E)
         o_scale = gl.where(l_f > 0.0, alpha_f / l_f, 0.0)
     else:
         o_scale = gl.where(l > 0.0, 1.0 / l, 0.0)

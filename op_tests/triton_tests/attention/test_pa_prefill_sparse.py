@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import math
-
 import pytest
 import torch
 
@@ -641,8 +639,8 @@ def test_pa_prefill_sparse_gfx950_one_slot(H, with_sink):
     _check_gfx950_single_source(300, H, with_sink, 512**-0.5, row_len=1)
 
 
-# bh32bn64 masks scores to -inf before scaling them, so mla_gluon runs a
-# negative scale as bh16bn64, at any T.
+# A negative scale, in bh32bn64 (T=300 on 256 CUs, with the gfx950 config as
+# shipped) and bh16bn64 (T=48).
 @pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("T", [300, 48])
 def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
@@ -651,9 +649,7 @@ def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
 
 # At softmax_scale=0 every key weighs exactly 1, whatever its score: each row's
 # output is the sum of its two KV rows divided by 2 (plus e^sink with a sink).
-# The first key's score is 2^63 * 2^63 = 2^126; a scale raised to 2^-126
-# instead of 0 makes it weigh 2 against the second key's 1. bh32bn64 serves
-# both shapes.
+# The first key's score is 2^63 * 2^63 = 2^126. bh32bn64 serves both shapes.
 @pytest.mark.parametrize("with_sink", [False, True])
 @pytest.mark.parametrize("H", [32, 64])
 def test_pa_prefill_sparse_gfx950_zero_scale_exact(H, with_sink):
@@ -674,36 +670,49 @@ def test_pa_prefill_sparse_gfx950_zero_scale_exact(H, with_sink):
         denom += sink.double().exp()[:, None]
     expected = (kv[0].double() / denom).expand(T, H, D)
     out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, 0.0)
-    # the exact result to a relative tolerance of 2^-7; with the scale raised
-    # to 2^-126 the output is about 4/3 of it without a sink, more with one
     torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
 
 
-# Two scales that bh32bn64 would not compute as given, at H=32 and
-# T = _bh32_min_rows(), where it serves other scales. At 2^-130,
-# fp32(sm_scale) * fp32(log2(e)) is below the smallest normal fp32, which the
-# kernel raises it to: the first key (score 2^126) would weigh 2 against the
-# second key's 1, not e^(1/16). At 3e38 that product overflows to inf, and the
-# zero scores would give NaN. Each row's output is its first KV row times the
-# first key's softmax weight (the second KV row is 0).
-@pytest.mark.parametrize("sm_scale", [2.0**-130, 3e38], ids=["2^-130", "3e38"])
-def test_pa_prefill_sparse_gfx950_extreme_scale_exact(sm_scale):
+# Two-key rows with scales, scores or logits near the ends of the fp32 range,
+# against the exact softmax. bh32bn64 serves them at H=32 and
+# T = _bh32_min_rows(). They pin its order: the score 2^63 * kv0 times
+# sm_scale, minus the row's largest logit, times log2(e).
+# - spread fails where the largest score is subtracted before it is scaled: the
+#   scores +-2^127 differ by 2^128, their logits by 4.
+# - The others fail where log2(e) is folded into the scale and that product kept
+#   at or above the smallest normal fp32. tiny is below it, huge overflows, and
+#   the logits +-3 * 2^126 of high, low and sink overflow only times log2(e).
+#   The sink equals the first key's logit.
+@pytest.mark.parametrize(
+    "sm_scale, kv0, sink",
+    [
+        (2.0**-130, (2.0**63, 0.0), None),
+        (3e38, (0.0, 0.0), None),
+        (2.0**-126, (2.0**64, -(2.0**64)), None),
+        (3.0, (2.0**63, 0.0), None),
+        (3.0, (-(2.0**63), -(2.0**63)), None),
+        (3.0, (2.0**63, 0.0), 3 * 2.0**126),
+    ],
+    ids=["tiny", "huge", "spread", "high", "low", "sink"],
+)
+def test_pa_prefill_sparse_gfx950_fp32_range_exact(sm_scale, kv0, sink):
     _gfx950_only()
     T, H, D, dev = _bh32_min_rows(), 32, 512, "cuda"
     torch.manual_seed(0)
     q = torch.zeros(T, H, D, dtype=torch.bfloat16, device=dev)
+    q[..., 0] = 2.0**63
     kv = torch.zeros(2, D, dtype=torch.bfloat16, device=dev)
     kv[0] = torch.randn(D, device=dev)
-    if sm_scale < 1:  # scores 2^126 and 0
-        q[..., 0] = 2.0**63
-        kv[0, 0] = 2.0**63
-        w0 = 1 / (1 + math.exp(-(2.0**126) * sm_scale))
-    else:  # q is 0: both scores are 0
-        w0 = 0.5
+    kv[:, 0] = torch.tensor(kv0, device=dev)
     indices = torch.tensor([0, 1], dtype=torch.int32, device=dev).repeat(T)
     indptr = torch.arange(0, 2 * T + 1, 2, dtype=torch.int32, device=dev)
-    expected = (w0 * kv[0].double()).expand(T, H, D)
-    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, None, sm_scale)
+    logits = [2.0**63 * k * sm_scale for k in kv0]
+    if sink is not None:
+        logits.append(sink)
+        sink = torch.full((H,), sink, dtype=torch.float32, device=dev)
+    w = torch.tensor(logits, dtype=torch.float64, device=dev).softmax(0)[:2]
+    expected = (w @ kv.double()).expand(T, H, D)
+    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, sm_scale)
     torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
 
 
