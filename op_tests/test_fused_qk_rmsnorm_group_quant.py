@@ -1099,6 +1099,37 @@ def test_fused_qk_rmsnorm_no_quant_special(dtype, q_n=1536, k_n=512):
             ), f"{label} row {r}: values differ"
 
 
+def test_fused_qk_rmsnorm_no_quant_refuses_stepped_rows(m=4, q_n=1024, k_n=512):
+    """The kernels address element c of row r at r * stride(0) + c. A view with every second element of each row does
+    not match that, so the call raises and writes nothing, for q, k and both outputs."""
+    shapes = {"q": q_n, "k": k_n, "q_out": q_n, "k_out": k_n}
+    q_w = torch.ones(q_n, dtype=dtypes.bf16, device="cuda")
+    k_w = torch.ones(k_n, dtype=dtypes.bf16, device="cuda")
+    for stepped in shapes:
+        bufs, views = {}, {}
+        for name, n in shapes.items():
+            step = 2 if name == stepped else 1
+            bufs[name] = torch.full((m, step * n), 77, dtype=dtypes.bf16, device="cuda")
+            views[name] = bufs[name][:, ::step]
+        try:
+            aiter.fused_qk_rmsnorm(
+                q_out_quantized=views["q_out"],
+                q=views["q"],
+                q_weight=q_w,
+                k_out=views["k_out"],
+                k=views["k"],
+                k_weight=k_w,
+                k_epsilon=1e-6,
+            )
+        except RuntimeError as exc:
+            assert "adjacent elements" in str(exc), exc
+        else:
+            raise AssertionError(f"[stepped row] fused_qk_rmsnorm, {stepped}: accepted")
+        torch.cuda.synchronize()
+        for name in ("q_out", "k_out"):
+            assert bool((bufs[name] == 77).all()), f"{stepped} stepped: wrote {name}"
+
+
 def test_fused_qk_rmsnorm_no_quant_repeat(dtype, m, q_n, k_n, runs=5):
     """One large input, several runs into fresh NaN-filled outputs: every run gives the first run's result bit for
     bit, and that result matches the fp32 reference. A kernel whose store data is overwritten before the store has
@@ -1492,6 +1523,7 @@ if __name__ == "__main__":
         (dtypes.bf16, dtypes.fp16), (1, 64, 4096), ((1536, 512), (4096, 512))
     ):
         test_fused_qk_rmsnorm_no_quant_inplace(dtype, m, q_n, k_n)
+    test_fused_qk_rmsnorm_no_quant_refuses_stepped_rows()
     for dtype in (dtypes.bf16, dtypes.fp16):
         test_fused_qk_rmsnorm_no_quant_special(dtype)
     if get_gfx_runtime() == "gfx942":
