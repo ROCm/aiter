@@ -796,7 +796,19 @@ def test_qsa_stacked_scorer_respects_max_columns():
     )
 
 
-def test_qsa_stacked_scorer_variant_ignores_batch_shape(monkeypatch):
+# Each case reaches one scorer with four batches: (rows, requests, vector offset)
+# is (rows[i], 1 / 16 / 3 / 2, 0 / 0 / 1 / 3).
+@pytest.mark.parametrize(
+    ("kernel", "heads", "stacked_decode", "rows"),
+    [
+        ("_qsa_paged_mqa_logits_stacked_kernel", 8, True, (1, 16, 30, 256)),
+        ("_qsa_paged_mqa_logits_mfma_kernel", 8, True, (257, 272, 300, 512)),
+        ("_qsa_paged_mqa_logits_kernel", 4, False, (1, 16, 30, 256)),
+    ],
+)
+def test_qsa_scorer_variant_ignores_batch_shape(
+    monkeypatch, kernel, heads, stacked_decode, rows
+):
     """New row counts, request counts and unaligned per-row vectors give the
     same Triton specialization. No kernel runs, so this needs no GPU."""
     from triton.backends.compiler import GPUTarget
@@ -806,21 +818,29 @@ def test_qsa_stacked_scorer_variant_ignores_batch_shape(monkeypatch):
     from aiter.ops.triton.attention import qsa
     from aiter.ops.triton.utils.config_utils import resolve_config_dir
 
-    kernel = qsa._qsa_paged_mqa_logits_stacked_kernel
     backend = make_backend(GPUTarget("hip", "gfx950", 64))
-    specialize = create_function_from_signature(
-        kernel.signature, kernel.params, backend
-    )
     seen = []
 
     class Recorder:
+        def __init__(self, name):
+            jit_fn = getattr(qsa, name)
+            self.name = name
+            self.specialize = create_function_from_signature(
+                jit_fn.signature, jit_fn.params, backend
+            )
+
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
-                seen.append(specialize(*args, **kwargs)[1])
+                seen.append((self.name, self.specialize(*args, **kwargs)[1]))
 
             return launch
 
-    monkeypatch.setattr(qsa, "_qsa_paged_mqa_logits_stacked_kernel", Recorder())
+    for name in (
+        "_qsa_paged_mqa_logits_kernel",
+        "_qsa_paged_mqa_logits_mfma_kernel",
+        "_qsa_paged_mqa_logits_stacked_kernel",
+    ):
+        monkeypatch.setattr(qsa, name, Recorder(name))
     monkeypatch.setattr(
         qsa, "resolve_config_dir", functools.partial(resolve_config_dir, arch="gfx950")
     )
@@ -830,20 +850,19 @@ def test_qsa_stacked_scorer_variant_ignores_batch_shape(monkeypatch):
     def vector(length, offset):
         return torch.zeros(length + offset, dtype=torch.int32, device="cpu")[offset:]
 
-    shapes = [(1, 1, 0), (16, 16, 0), (30, 3, 1), (256, 2, 3)]
-    for rows, requests, offset in shapes:
+    for tokens, requests, offset in zip(rows, (1, 16, 3, 2), (0, 0, 1, 3)):
         qsa.qsa_paged_mqa_logits(
-            torch.zeros((rows, 8, 128), dtype=torch.bfloat16, device="cpu"),
+            torch.zeros((tokens, heads, 128), dtype=torch.bfloat16, device="cpu"),
             torch.zeros((4, 16, 1, 128), dtype=torch.bfloat16, device="cpu"),
             torch.zeros((requests, 8), dtype=torch.int32, device="cpu"),
-            vector(rows, offset),  # token_to_request
-            vector(rows, offset),  # query_positions
+            vector(tokens, offset),  # token_to_request
+            vector(tokens, offset),  # query_positions
             vector(requests, offset),  # context_lens
-            row_starts=vector(rows, offset),
-            stacked_decode=True,
+            row_starts=vector(tokens, offset),
+            stacked_decode=stacked_decode,
         )
-    assert len(seen) == len(shapes)
-    assert all(specialization == seen[0] for specialization in seen), seen
+    assert [name for name, _ in seen] == [kernel] * len(rows)
+    assert all(key == seen[0][1] for _, key in seen), seen
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])

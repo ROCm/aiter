@@ -41,6 +41,18 @@ _qsa_paged_mqa_logits_stacked_repr = make_kernel_repr(
     ["NUM_HEADS", "HEAD_DIM", "COMPRESS_RATIO", "BMT", "BN", "KEY_FMT"],
 )
 
+# The row and request counts change at every step, and the caller's vectors can
+# be unaligned slices. A specialization on them compiles new variants in serving.
+_qsa_scorer_jit_kwargs = {
+    "do_not_specialize": ["num_tokens", "num_requests"],
+    "do_not_specialize_on_alignment": [
+        "token_to_request_ptr",
+        "query_positions_ptr",
+        "context_lens_ptr",
+        "row_starts_ptr",
+    ],
+}
+
 _expand_selected_groups_repr = make_kernel_repr(
     "_expand_selected_groups",
     ["RATIO", "BLOCK"],
@@ -222,7 +234,7 @@ def _load_fp4_keys(
     return tl.interleave(low, high)
 
 
-@triton.jit(repr=_qsa_paged_mqa_logits_repr)
+@triton.jit(repr=_qsa_paged_mqa_logits_repr, **_qsa_scorer_jit_kwargs)
 def _qsa_paged_mqa_logits_kernel(
     q_ptr,
     k_cache_ptr,
@@ -372,7 +384,7 @@ def _qsa_paged_mqa_logits_kernel(
         )
 
 
-@triton.jit(repr=_qsa_paged_mqa_logits_mfma_repr)
+@triton.jit(repr=_qsa_paged_mqa_logits_mfma_repr, **_qsa_scorer_jit_kwargs)
 def _qsa_paged_mqa_logits_mfma_kernel(
     q_ptr,
     k_cache_ptr,
@@ -495,18 +507,7 @@ def _qsa_paged_mqa_logits_mfma_kernel(
     )
 
 
-# The row and request counts change at every step, and the caller's vectors can
-# be unaligned slices. A specialization on them compiles new variants in serving.
-@triton.jit(
-    repr=_qsa_paged_mqa_logits_stacked_repr,
-    do_not_specialize=["num_tokens", "num_requests"],
-    do_not_specialize_on_alignment=[
-        "token_to_request_ptr",
-        "query_positions_ptr",
-        "context_lens_ptr",
-        "row_starts_ptr",
-    ],
-)
+@triton.jit(repr=_qsa_paged_mqa_logits_stacked_repr, **_qsa_scorer_jit_kwargs)
 def _qsa_paged_mqa_logits_stacked_kernel(
     q_ptr,
     k_cache_ptr,
