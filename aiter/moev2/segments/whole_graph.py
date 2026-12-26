@@ -197,14 +197,47 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     return None
 
 
+def _gfx950_per_token_row(p, kernel_name1) -> bool:
+    """A gfx950 per-token FP8 call whose tuned row names a gfx942 FlyDSL whole graph."""
+    return (
+        p.arch == "gfx950"
+        and p.quant_type == QuantType.per_Token
+        and p.w1.dtype == dtypes.fp8
+        and str(kernel_name1).startswith(_GFX942_IMPL)
+    )
+
+
+def _gfx950_per_token_pair(p, found):
+    """The CK / ASM pair a gfx950 per-token FlyDSL row replaced, as legacy
+    `get_2stage_cfgs` falls back to it, or None (the default heuristics): none is kept,
+    or the call clamps its SiLU and the pair's stage 1 is not a non-split CK SiLU one.
+    """
+    replaced, replaced_tier = found.replaced
+    if replaced is None or replaced_tier != found.tier:
+        return None
+    if (
+        p.activation.activation == ActivationType.Silu
+        and p.activation.swiglu_limit is not None
+        and (
+            "_silu_" not in str(replaced.get("kernelName1", ""))
+            or int(replaced.get("ksplit", 0) or 0) > 1
+        )
+    ):
+        return None
+    return dict(replaced)
+
+
 def gfx942_blockscale(p, row, logs, found):
     """For a gfx942 or gfx950 per_1x128 call whose tuned row names a FlyDSL whole graph, as in
     legacy `get_2stage_cfgs`: `(row, pair)`, the row to run (None: the default
     heuristics, with the line legacy logs appended to `logs`) and the CK block-scale
     pair it falls back to where its kernels cannot run the call (None: the default
-    heuristics). Other calls keep `(row, None)`. `found`: the `tuned_table.Found` the
-    row was selected from (whether it is keyed on the call's activation, and the CK row
-    it replaced)."""
+    heuristics). A gfx950 per-token row falls back to the pair it replaced
+    (`_gfx950_per_token_pair`); other calls keep `(row, None)`. `found`: the
+    `tuned_table.Found` the row was selected from (whether it is keyed on the call's
+    activation, and the CK row it replaced)."""
+    if _gfx950_per_token_row(p, row.get("kernelName1", "")):
+        return row, _gfx950_per_token_pair(p, found)
     if not (
         p.arch in ("gfx942", "gfx950")
         and p.quant_type == QuantType.per_1x128
@@ -223,6 +256,7 @@ def gfx942_blockscale(p, row, logs, found):
         logs.append((logging.INFO, line))
         return None, None
     from aiter.ops.flydsl.fused_moe_gfx942 import (
+        BLOCK_SCALE_LOCAL_CONFIG_GFX950,
         BLOCK_SCALE_SORTED_CONFIG,
         config_runs,
         row_config,
@@ -244,30 +278,31 @@ def gfx942_blockscale(p, row, logs, found):
             activation,
             "doweight_stage1" in p.features,
         )
-    if (
-        p.arch == "gfx942"
-        and "num_local_tokens" in p.features
-        and config.use_prefill
-        and pair is not None
-        and config.BLOCK_M > pair["block_m"] == 16
-        and p.shape.model_dim % 512 == 0
-        # The 16-row pipeline has its own shape limits (inter_dim % 256, ...).
-        and config_runs(
-            BLOCK_SCALE_SORTED_CONFIG,
-            p.shape.m,
-            p.shape.model_dim,
-            p.shape.inter_dim,
-            p.shape.experts,
-            p.shape.topk,
-            QuantType.per_1x128,
-        )
+    # The live row count is a device value: with few rows a wide row block pads every
+    # expert more than the pair's does, and a narrower pipeline loses less.
+    local_config = None
+    if "num_local_tokens" in p.features and config.use_prefill:
+        if p.arch == "gfx950":
+            if config.BLOCK_M >= 128:
+                local_config = BLOCK_SCALE_LOCAL_CONFIG_GFX950
+        elif (
+            pair is not None
+            and config.BLOCK_M > pair["block_m"] == 16
+            and p.shape.model_dim % 512 == 0
+        ):
+            local_config = BLOCK_SCALE_SORTED_CONFIG
+    # That pipeline has its own shape limits (inter_dim % 256, ...).
+    if local_config is not None and config_runs(
+        local_config,
+        p.shape.m,
+        p.shape.model_dim,
+        p.shape.inter_dim,
+        p.shape.experts,
+        p.shape.topk,
+        QuantType.per_1x128,
     ):
-        # The live row count is a device value: with few rows a 32/64-row tile pads
-        # every expert more than the pair's 16-row one, and the 16-row pipeline does not.
-        name = make_fused_moe_impl_kernel_name(
-            "flydsl_gfx942", BLOCK_SCALE_SORTED_CONFIG
-        )
-        row = dict(row, kernelName1=name, block_m=16)
+        name = make_fused_moe_impl_kernel_name("flydsl_gfx942", local_config)
+        row = dict(row, kernelName1=name, block_m=row_config(name).BLOCK_M)
     return row, pair
 
 
@@ -307,16 +342,11 @@ class WholeGraph(Segment):
         the row is keyed on the call's activation (a GELU row runs only then)."""
         if kernel_name1.startswith("impl__flydsl_"):
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
-            if (
-                gfx942_impl
-                and p.arch == "gfx950"
-                and p.quant_type == QuantType.per_1x128
-                and "num_local_tokens" in p.features
-            ):
-                from aiter.ops.flydsl.fused_moe_gfx942 import row_config
-
-                if row_config(kernel_name1).prefer_ck_for_local_tokens():
-                    return RowRejection(None)
+            per_token = _gfx950_per_token_row(p, kernel_name1)
+            if per_token and not exact:
+                # A row of another activation: the call keeps the pair where the
+                # pair names no activation either, else the default heuristics.
+                return RowRejection(None)
             unsupported = _flydsl_unsupported(
                 p,
                 gfx942_impl,
@@ -325,11 +355,11 @@ class WholeGraph(Segment):
                 and exact,
             )
             if unsupported is not None:
-                using = (
-                    "default heuristics"
-                    if fallback is None
-                    else f"the CK block-scale pair (block_m={fallback['block_m']})"
-                )
+                using = "default heuristics"
+                if fallback is not None:
+                    block_scale = "blkscale" in str(fallback.get("kernelName1", ""))
+                    pair = "CK block-scale pair" if block_scale else "pair it replaced"
+                    using = f"the {pair} (block_m={fallback['block_m']})"
                 return RowRejection(
                     f"[fused_moe] discarding FlyDSL whole-graph config for "
                     f"{p.log_keys()}: unsupported {unsupported}; using {using}"
@@ -343,7 +373,7 @@ class WholeGraph(Segment):
         of `get_tune_space()` its shape probe (`Config.unsupported_reason` without the
         quant type) keeps where `run_flydsl_moe_gfx942` runs: bf16 output, g1u1, no
         doweight (the tuner refuses it); bf16 weights unquantized or fp8 fnuz weights
-        per-token, per-tensor or per-1x128, or gfx950 OCP fp8 per-1x128;
+        per-token, per-tensor or per-1x128, or gfx950 OCP fp8 per-token or per-1x128;
         Silu, Swiglu or Gelu; the config valid for
         the call's quant type (per-1x128 Swiglu only on the prefill pipeline); the
         decode configs up to 256 tokens, with `model_dim` a multiple of 256 and
@@ -366,7 +396,7 @@ class WholeGraph(Segment):
             and operand_dtypes == {torch.float8_e4m3fnuz}
         ) or (
             p.arch == "gfx950"
-            and p.quant_type == QuantType.per_1x128
+            and p.quant_type in (QuantType.per_Token, QuantType.per_1x128)
             and operand_dtypes == {torch.float8_e4m3fn}
         )
         gelu = p.activation.activation == ActivationType.Gelu

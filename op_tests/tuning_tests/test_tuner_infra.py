@@ -915,6 +915,37 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
             os.unlink(path)
         return old_lines, new_lines, tile_m
 
+    def test_retune_keeps_the_replaced_rows(self):
+        """Tuning one shape of a table without --swiglu_limit keeps the
+        flydsl_fallback rows, which serve the calls a FlyDSL row cannot run."""
+        import sys
+
+        module = sys.modules[type(self._tuner()).__module__]
+        configs = os.path.join(os.path.dirname(module.__file__), "../../aiter/configs")
+        table = pd.read_csv(
+            os.path.join(configs, "model_configs/glm5_ptpc_tuned_fmoe.csv")
+        )
+        kept = table[table["_tag"] == "flydsl_fallback"]
+        self.assertGreater(len(kept), 0)
+        keys = [c for c in table.columns[: list(table.columns).index("block_m")]]
+        values = [c for c in table.columns if c not in keys and c != "_tag"]
+        tuner = module.FmoeTuner("testFmoe", keys, values, "test")
+        result = table[table["_tag"] != "flydsl_fallback"].iloc[[0]].copy()
+        result = result.drop(columns=["_tag"]).assign(us=1.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tuned.csv")
+            table.to_csv(path, index=False)
+            tuner.result_to_csv(result, path)
+            written = pd.read_csv(path)
+        after = written[written["_tag"] == "flydsl_fallback"]
+        columns = [*keys, "kernelName1", "kernelName2", "block_m"]
+        self.assertEqual(
+            after[columns].astype(str).values.tolist(),
+            kept[columns].astype(str).values.tolist(),
+        )
+        self.assertIn(1.5, written[written["_tag"].isna()]["us"].astype(float).tolist())
+        self.assertEqual(len(written), len(table))
+
     def test_production_layout_keeps_its_columns(self):
         # #6269 dropped max_m and grouped_persistent_m from the production file;
         # writing one row must not add them back, blank in every other row.

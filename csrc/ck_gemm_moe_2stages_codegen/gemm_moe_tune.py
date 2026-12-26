@@ -34,6 +34,7 @@ from aiter import (
     dtypes,
 )
 from aiter.fused_moe import (
+    FLYDSL_FALLBACK_TAG,
     AsmMoeMode,
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2_fw,
@@ -6381,7 +6382,12 @@ class FmoeTuner(TunerCommon):
         # all mean no tag (tune_result.row_tag). So a power tune written without
         # the column replaces every shipped row of its shapes under
         # AITER_SELECT=power, and one with it the shipped rows of its own tag.
+        # The pairs FlyDSL rows replaced (flydsl_fallback) share the keys of those
+        # rows and serve the calls FlyDSL cannot run: keep them.
         if "_tag" in old_tunedf.columns and not self.swiglu_limit_tag:
+            other_tag_df = old_tunedf[
+                old_tunedf["_tag"].map(row_tag) == FLYDSL_FALLBACK_TAG
+            ]
             old_tunedf = old_tunedf[old_tunedf["_tag"].map(row_tag) == ""].drop(
                 columns=["_tag"]
             )

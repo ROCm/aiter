@@ -565,8 +565,9 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         k: v for k, v in want.items() if k not in dropped
     }
     want = text_keys(main_columns, replaced.items())
-    # 18 gfx942 and 96 gfx950 block-scale pairs, plus three A4W4 sort overrides.
-    assert len(want) == 18 + 96 + 3
+    # 18 gfx942 and 96 gfx950 block-scale pairs, 55 gfx950 per-token and 9 BF16 ones,
+    # plus three A4W4 sort overrides.
+    assert len(want) == 18 + 96 + 55 + 9 + 3
     assert {k: convert.cells(v) for k, v in shipped.replaced.items()} == {
         k: v for k, v in want.items() if k not in skipped
     }
@@ -639,7 +640,7 @@ def test_the_converted_swiglu_limit_tables_are_the_legacy_ones():
         assert held(table.cells) == text_keys(primary.items()), tag
         assert held(table.fallback) == text_keys(fallback.items()), tag
         assert held(table.replaced) == text_keys(replaced.items()), tag
-    assert sum(len(t.replaced) for t in tables.values()) == 16
+    assert sum(len(t.replaced) for t in tables.values()) == 68
 
 
 def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):

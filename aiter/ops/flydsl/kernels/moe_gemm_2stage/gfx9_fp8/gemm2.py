@@ -24,13 +24,24 @@ def uses_k_outer(alg, block_m, weight_quant_type, K, N, down_n_split) -> bool:
     _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and holds
     the activations and weights of one 128-wide K block at a time (otherwise every
     weight of a 64-column tile is loaded ahead of its MFMAs and the activations of
-    the whole K stay in registers)."""
+    the whole K stay in registers). On gfx950 so does a per-token Down of 32 to
+    128 rows, whose whole-K activations would not fit in LDS."""
     return (
         alg == "prefill_1x4"
         and (
-            block_m == 16 or (block_m in (32, 64) and fxh.get_gfx_runtime() == "gfx950")
+            (
+                weight_quant_type == "per_1x128"
+                and (
+                    block_m == 16
+                    or (block_m in (32, 64) and fxh.get_gfx_runtime() == "gfx950")
+                )
+            )
+            or (
+                weight_quant_type == "ptpc"
+                and block_m in (32, 64, 128)
+                and fxh.get_gfx_runtime() == "gfx950"
+            )
         )
-        and weight_quant_type == "per_1x128"
         and K > 512
         and K % 512 == 0
         and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
@@ -62,6 +73,7 @@ def compile_moe_gemm2(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    mfma_k128=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -185,6 +197,10 @@ def compile_moe_gemm2(
     k_outer = uses_k_outer(
         alg, BLOCK_TILE_SIZE_M, weight_quant_type, K, N, down_n_split
     )
+    # mfma_k128: one K=128 F8F6F4 MFMA per K block in place of four K=32 FP8 ones.
+    assert not mfma_k128 or (
+        k_outer and weight_quant_type == "ptpc" and fxh.get_gfx_runtime() == "gfx950"
+    ), "mfma_k128 is an option of the gfx950 per-token K-outer Down"
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
         K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
@@ -783,7 +799,7 @@ def compile_moe_gemm2(
 
             if fx.const_expr(k_outer):
                 # A 128-wide K block takes one 64-bit copy per thread at M16,
-                # one 128-bit copy at M32, and two at M64.
+                # one 128-bit copy at M32, two at M64 and four at M128.
                 atom_k = 8 if BLOCK_M == 16 else 16
                 rounds = BLOCK_M * 128 // (256 * atom_k)
                 a_in_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, 8 * atom_k)
@@ -1233,6 +1249,9 @@ def compile_moe_gemm2(
                 # and every 64-column tile sums the block from zero and folds
                 # it into its accumulator (same order per element as above).
                 # Two tiles that share a 128-column scale block share its factors.
+                # Per-token scales do not depend on K: the MFMAs add every block
+                # straight into the accumulator, scaled once after the last one.
+                k_blocks = K // 128
                 assert nBN % 2 == 0, "a workgroup owns whole 128-column scale blocks"
                 frag_w = [
                     [
@@ -1263,19 +1282,55 @@ def compile_moe_gemm2(
                                 cache_modifier=w_cache_modifier,
                             )
 
-                folded_scales = []
-                for b in fx.range_constexpr(nBN // 2):
-                    load_block_scales(n_tile(fx.Int32(2 * b)), frag_block_scales[0])
-                    w_scales = frag_block_scales[0].load()
-                    folded_scales.append(
-                        [
+                def mma_block_k128(acc, w_tiles, act):
+                    ks = [
+                        (k, j)
+                        for k in fx.range_constexpr(128 // BLOCK_K)
+                        for j in fx.range_constexpr(BLOCK_K // 32)
+                    ]
+                    shape = fx.get_shape(acc)
+                    m_reps = fx.size(shape[1]).to_py_value()
+                    n_reps = fx.size(shape[2]).to_py_value()
+                    op_w = [
+                        fxh.join_k128([w_tiles[k][None, m, j] for k, j in ks])
+                        for m in fx.range_constexpr(m_reps)
+                    ]
+                    op_a = [
+                        fxh.join_k128(
+                            [act[None, None, None, 0, k][None, n, j] for k, j in ks]
+                        )
+                        for n in fx.range_constexpr(n_reps)
+                    ]
+                    for m in fx.range_constexpr(m_reps):
+                        for n in fx.range_constexpr(n_reps):
+                            fxh.gemm_k128(acc[None, m, n], op_w[m], op_a[n])
+
+                if fx.const_expr(block_scale):
+                    folded_scales = []
+                    for b in fx.range_constexpr(nBN // 2):
+                        load_block_scales(n_tile(fx.Int32(2 * b)), frag_block_scales[0])
+                        w_scales = frag_block_scales[0].load()
+                        folded_scales.append(
                             [
-                                token_scales[n][kb] * w_scales[kb]
-                                for kb in fx.range_constexpr(k_blocks)
+                                [
+                                    token_scales[n][kb] * w_scales[kb]
+                                    for kb in fx.range_constexpr(k_blocks)
+                                ]
+                                for n in fx.range_constexpr(bs_n_reps)
                             ]
-                            for n in fx.range_constexpr(bs_n_reps)
-                        ]
-                    )
+                        )
+                else:
+                    channel_scales = []
+                    for t in fx.range_constexpr(nBN):
+                        fragC[t].fill(0)
+                        channel_scales.append(
+                            flyobj.load_tiled_mma_fragC(
+                                mm,
+                                arg_w_scale,
+                                [None, None, n_tile(fx.Int32(t)), 0],
+                                copy_atom_bits=128,
+                            )
+                        )
 
                 w_bufs = k_ahead + 1
                 fetch_a_block(0)
@@ -1295,21 +1350,30 @@ def compile_moe_gemm2(
                         mm, lds_a_tiles[buf], None, frag_act, copy_atom_bits=128
                     )
                     for t in fx.range_constexpr(nBN):
-                        fragP.fill(0)
-                        for k in fx.range_constexpr(128 // BLOCK_K):
+                        if fx.const_expr(block_scale):
+                            fragP.fill(0)
+                        frag_acc = fragP if block_scale else fragC[t]
+                        if fx.const_expr(mfma_k128):
+                            mma_block_k128(frag_acc, frag_w[kb % w_bufs][t], frag_act)
+                        for k in fx.range_constexpr(0 if mfma_k128 else 128 // BLOCK_K):
                             fx.gemm(
                                 mm,
-                                fragP,
+                                frag_acc,
                                 frag_w[kb % w_bufs][t][k],
                                 frag_act[None, None, None, 0, k],
-                                fragP,
+                                frag_acc,
                             )
-                        fold_block(fragC[t], kb, folded_scales[t // 2])
+                        if fx.const_expr(block_scale):
+                            fold_block(fragC[t], kb, folded_scales[t // 2])
                     if fx.const_expr(kb + 1 < k_blocks):
                         publish_a_block(kb + 1)
                         fx.rocdl.sched_barrier(0)
                         fx.gpu.barrier()
 
+                if fx.const_expr(not block_scale):
+                    for t in fx.range_constexpr(nBN):
+                        for fc, fpc in fxh.all_elements(fragC[t], channel_scales[t]):
+                            fc.store(fc.load() * fpc.load())
                 for t in fx.range_constexpr(0, nBN, 2):
                     if fx.const_expr(t > 0):
                         fx.gpu.barrier()  # The previous pair has left the staging.

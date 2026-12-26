@@ -81,6 +81,17 @@ class GateMode(str, Enum):
     INTERLEAVE = "interleave"
 
 
+def gptoss_zero_pad(gate_mode, hidden_pad, intermediate_pad):
+    """``(hidden_pad, intermediate_pad)`` of an interleaved GPT-OSS call, None without.
+
+    The kernels take the padding's weights as 0 and drop their loads, rounded down
+    exactly as CK Tile rounds the pads. None keeps the unpadded kernels.
+    """
+    if gate_mode != GateMode.INTERLEAVE or not (hidden_pad or intermediate_pad):
+        return None
+    return hidden_pad, intermediate_pad
+
+
 def supports_gptoss_a16w4(arch, model_dim, inter_dim, experts, topk, kn1, kn2):
     """Paired GPT-OSS tiles validated with expert biases and both W1 layouts."""
     return (
@@ -92,26 +103,11 @@ def supports_gptoss_a16w4(arch, model_dim, inter_dim, experts, topk, kn1, kn2):
     )
 
 
-def gptoss_a16w4_layout_ok(inter_dim, token, shuffled, gate_mode, gate_up_interleave):
+def gptoss_a16w4_layout_ok(shuffled, gate_mode, gate_up_interleave):
+    """The tuning key omits the W1 layout; one row serves both preshuffled layouts."""
     if not shuffled or gate_mode not in (GateMode.SEPARATED, GateMode.INTERLEAVE):
         return False
-    interleaved = gate_mode == GateMode.INTERLEAVE
-    if gate_up_interleave not in (None, interleaved):
-        return False
-    return not interleaved or gptoss_interleave_faster(inter_dim, token)
-
-
-def gptoss_interleave_faster(inter_dim, token):
-    """Keep the CK-Tile interleaved path outside the winning token buckets.
-
-    The same CSV key serves both W1 layouts. Require parity with CK-Tile
-    both with and without TP padding before reusing a separated row.
-    """
-    return (
-        inter_dim == 512
-        or (inter_dim == 1536 and (token <= 4 or token == 16))
-        or (inter_dim == 3072 and token in (1, 8))
-    )
+    return gate_up_interleave in (None, gate_mode == GateMode.INTERLEAVE)
 
 
 def apply_gate_up(

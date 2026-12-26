@@ -388,6 +388,25 @@ def test_config_strings():
     assert not m16.unsupported_reason(
         _Problem(512, 256, 8192, 7168, 7168, 4096, 8, "per_1x128")
     )
+    # On gfx950 the 32- to 128-row per-token tiles loop K there too, where the split
+    # leaves a workgroup at most four 64-column tiles; elsewhere they are refused.
+    for encoded, k_outer in (
+        ("32_128_256_True:default:0:nt-s40", True),
+        ("64_256_128_True:default:0:s20", True),
+        ("128_256_128_True:default:0:s40", True),
+        ("64_256_128_True:default:0:s10", False),
+        ("64_256_128_True:default:0", False),
+        ("128_128_128_True:default:0:s40-k128", True),
+        ("128_128_128_True:default:0:s10-k128", False),
+        ("16_256_256_True:default:0:k128", False),
+    ):
+        reason = Config.from_string(encoded).unsupported_reason(
+            _Problem(2048, 32, 5120, 5120, 5120, 2560, 8, "ptpc")
+        )
+        assert (reason is None) == (k_outer and get_gfx_runtime() == "gfx950"), (
+            encoded,
+            reason,
+        )
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
@@ -415,8 +434,16 @@ def test_config_strings():
     assert atomic.unsupported_reason(fp8)
     block_scale = dataclasses.replace(fp8, quant_type="per_1x128")
     assert atomic.unsupported_reason(block_scale) is None
+    # k128 needs the K-outer Down of gfx950 per-token problems.
+    k128 = Config.from_string("64_256_128_True:default:0:s16-k128")
+    long_k = dataclasses.replace(fp8, gateup_dim=3072, inter_dim=1536, model_dim=4096)
+    for quant in ("ptpc", "per_tensor", "per_1x128", ""):
+        reason = k128.unsupported_reason(dataclasses.replace(long_k, quant_type=quant))
+        assert (reason is None) == (
+            quant == "ptpc" and get_gfx_runtime() == "gfx950"
+        ), (quant, reason)
     # nt, s<n> and sk (and the atomic Down) were measured with block scales
-    # only: per-token, per-tensor and BF16 problems reject them.
+    # only: per-token (off gfx950), per-tensor and BF16 problems reject them.
     for quant in ("ptpc", "per_tensor", "no", ""):
         other = dataclasses.replace(fp8, quant_type=quant)
         for encoded in (
@@ -429,10 +456,16 @@ def test_config_strings():
             "16_16_16_False:default:0:sk",
             "64_256_128_True:atomic:0:al",
         ):
-            assert Config.from_string(encoded).unsupported_reason(other), (
-                quant,
-                encoded,
+            config = Config.from_string(encoded)
+            # gfx950 per-token rows take nt and s<n> on the default prefill Down.
+            opened = (
+                quant == "ptpc"
+                and get_gfx_runtime() == "gfx950"
+                and config.use_prefill
+                and config.down_path == "default"
             )
+            reason = config.unsupported_reason(other)
+            assert (reason is None) == opened, (quant, encoded, reason)
     # The atomic Down composes with the nt and s<n> options, and on the 32-row
     # and 64-row tiles with al; the batch-1 / direct configs take nt and sk
     # (split-K Down) on block-scale rows only.
@@ -447,6 +480,8 @@ def test_config_strings():
         "16_16_16_False:default:0:sk",
         "16_16_16_False:default:0:nt-sk",
         "16_16_16_False_True:default:0:nt-sk",
+        "128_128_128_True:default:0:s40-k128",
+        "64_256_128_True:default:0:k128",
     ):
         config = Config.from_string(encoded)
         assert config.to_string() == encoded, encoded
@@ -784,6 +819,89 @@ def test_replaced_row_dispatch_304():
             assert got == ck, (token, shape, limit, options, got)
 
 
+def shipped_ptoken_950_rows():
+    """(FlyDSL row, the CK or ASM + CK row it replaced) of every gfx950 per_Token row
+    of cu_num 256 that names this backend; the replaced row follows it under
+    flydsl_fallback_tag."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    key = ["token", "model_dim", "inter_dim", "expert", "topk", "act_type"]
+    rows = []
+    for name in (
+        "beam_fp8_tuned_fmoe.csv",
+        "glm47_fp8_tuned_fmoe.csv",
+        "glm5_ptpc_tuned_fmoe.csv",
+    ):
+        table = pd.read_csv(configs / name, dtype=str, keep_default_na=False)
+        table = table[
+            (table["cu_num"] == "256") & (table["q_type"] == "QuantType.per_Token")
+        ]
+        replaced = table[table["_tag"] == flydsl_fallback_tag("")]
+        flydsl = table[table["kernelName1"].str.startswith(f"impl__{IMPL}__")]
+        assert len(flydsl) == len(replaced), name
+        for _, row in flydsl.iterrows():
+            pair = replaced[(replaced[key] == row[key]).all(axis=1)]
+            assert len(pair) == 1, (name, row["token"])
+            rows.append((row, pair.iloc[0]))
+    return rows
+
+
+def test_replaced_row_dispatch_ptoken_950():
+    """Every gfx950 per_Token FlyDSL row keeps the pair it replaced: a call the row
+    cannot run gets the pair's kernels and row block, also with an ASM stage 1. A
+    clamped SiLU stays on FlyDSL, and never reaches an ASM stage 1, which cannot clamp
+    it. A call of another activation keeps what it had: the ASM + CK pair (its name
+    carries no activation), else the default heuristics."""
+    rows = shipped_ptoken_950_rows()
+    assert rows
+
+    def resolve(token, shape, activation=ActivationType.Silu, **options):
+        staged = options.pop("staged", False)
+        lookup = _staged_2stage_cfgs if staged else get_2stage_cfgs
+        return resolved(
+            lookup(
+                token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_Token, True, activation, False, 0, 0, **options,
+            )
+        )  # fmt: skip
+
+    with tuned_dispatch(256, AITER_CONFIG_FMOE=None):
+        for row, replaced in rows:
+            shape = (int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk"))
+            call = functools.partial(resolve, int(row["token"]), tuple(shape))
+            config = row["kernelName1"].rpartition("__")[2]
+            pair = (
+                replaced["kernelName1"],
+                replaced["kernelName2"],
+                int(replaced["block_m"]),
+            )
+            ck_stage1 = "_silu_" in pair[0]
+            where = (call.args, config)
+            for options in (
+                {},
+                {"swiglu_limit": 7.0},
+                {"swiglu_limit": 0.0},
+                {"has_num_local_tokens": True},
+            ):
+                assert call(**options) == config, (where, options)
+            for options in (
+                {"is_ep": True},
+                {"staged": True},
+                {"has_stage2_bias": True},
+                {"has_activation_scales": True},
+                {"has_stage2_scatter": True},
+            ):
+                got = call(**options)
+                assert got == pair, (where, options, got)
+            clamped = call(is_ep=True, swiglu_limit=7.0)
+            assert not isinstance(clamped, str), (where, clamped)
+            assert "fmoe_stage1" not in clamped[0], (where, clamped)
+            assert (clamped == pair) == ck_stage1, (where, clamped)
+            for activation in (ActivationType.Gelu, ActivationType.Swiglu):
+                got = call(activation)
+                assert not isinstance(got, str), (where, activation, got)
+                assert (got == pair) == (not ck_stage1), (where, activation, got)
+
+
 def test_fp8_blockscale_row_staged_dispatch():
     """The FP8 block-scale backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
     has no separate stage 2 either: on every shipped row of it, a staged call
@@ -975,6 +1093,8 @@ def test_block_scale_block_size_m():
         for block_size_m in (16, 32, 64):
             output = impl(dataclasses.replace(request, block_size_m=block_size_m))
             assert torch.equal(output, expected), (config, block_size_m)
+    if get_gfx_runtime() == "gfx950":
+        return  # per-token rows also ignore it there: test_ptoken_block_size_m_950
     request, _, _ = make_case(600, 2560, 384, 257, 9, "ptpc", "silu", "random", True)
     impl = resolve_fused_moe_impl(
         make_fused_moe_impl_kernel_name(IMPL, "64_128_128_True:default:0")
@@ -985,6 +1105,21 @@ def test_block_scale_block_size_m():
         pass
     else:
         raise AssertionError("a per-token row accepted another row block")
+
+
+def test_ptoken_block_size_m_950():
+    """On gfx950 a caller's block_size_M (the block_m a per_Token row had on CK) is not
+    an error on a flipped row and does not change its output."""
+    request, reference, _ = make_case(
+        600, 2560, 512, 257, 9, "ptpc", "silu", "random", True
+    )
+    config = "64_128_128_True:default:0"
+    impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+    expected = impl(request)
+    check_output(reference, expected, config)
+    for block_size_m in (16, 32, 128):
+        output = impl(dataclasses.replace(request, block_size_m=block_size_m))
+        assert torch.equal(output, expected), (config, block_size_m)
 
 
 def test_block_scale_tiny_groups():
@@ -1486,10 +1621,31 @@ def test_moe(
     }
 
 
+def test_ptoken_k_outer_down_950():
+    """The per-token Down that loops K outside its columns (gfx950), on each row
+    block, with two and four tiles a workgroup, with K=32 and K=128 MFMAs, and on
+    padded, zero and dropped routes."""
+    for tokens, inter, routing, config in (
+        (65, 1536, "pad_rows", "32_128_256_True:default:0:nt-s20"),
+        (65, 1536, "zero_blocks", "32_256_128_True:default:0:s10"),
+        (300, 2560, "random", "64_128_256_True:default:0:s20"),
+        (300, 1536, "oor_ids", "64_256_128_True:default:0:s10"),
+        (700, 1536, "local_tokens", "64_256_128_True:default:0:s20"),
+        (700, 2560, "random", "128_256_128_True:default:0:s20"),
+        (300, 2560, "oor_ids", "64_128_256_True:default:0:s20-k128"),
+        (700, 1536, "local_tokens", "128_128_128_True:default:0:s20-k128"),
+        (700, 2560, "pad_rows", "128_256_128_True:default:0:s10-k128"),
+        (65, 1536, "zero_blocks", "32_128_256_True:default:0:nt-s20-k128"),
+    ):
+        check_moe(tokens, 2560, inter, 16, 4, "ptpc", "silu", routing, config, 1.0)
+
+
 def shipped_rows():
     """Every shipped FlyDSL row as test_moe arguments, grouped by shape."""
     df = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE)
-    df = df[df["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
+    df = df[df["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")].copy()
+    # glm47_fp8_tuned_fmoe.csv has no gfx column.
+    df = tuned.ensure_gfx_column(df)
     df = df[df["gfx"] == get_gfx_runtime()]
     if "_tag" in df:
         df = df[df["_tag"].fillna("").astype(str).str.strip() == ""]
@@ -2285,6 +2441,72 @@ def test_zero_tokens():
     assert any(IMPL in name for name in resolved), resolved
 
 
+def test_gfx950_block_scale_row_count_dispatch():
+    """At 256 CUs the shipped per_1x128 FlyDSL rows (one per config), with or
+    without a swiglu_limit, keep a call with num_local_tokens on FlyDSL. A 128-row block
+    pads the experts of a mostly idle batch too much, so such a row runs a
+    64-row one for that call. Staged calls take the CK row it replaced."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_LOCAL_CONFIG_GFX950
+
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    seen = set()
+    for path in sorted(configs.glob("*fmoe*.csv")):
+        table = pd.read_csv(path, dtype=str, keep_default_na=False)
+        if "_tag" not in table:
+            continue
+        gfx = table.get("gfx", "gfx950")
+        table = table[
+            (gfx == "gfx950")
+            & (table["cu_num"] == "256")
+            & (table["q_type"] == "QuantType.per_1x128")
+            & table["kernelName1"].str.startswith(f"impl__{IMPL}__")
+        ]
+        for _, row in table.iterrows():
+            limit = float(row["_tag"].split("=")[1]) if row["_tag"] else None
+            config = row["kernelName1"].rpartition("__")[2]
+            if (config, limit) in seen:
+                continue
+            resolve = functools.partial(
+                block_scale_dispatch,
+                int(row["token"]),
+                tuple(
+                    int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk")
+                ),
+                ActivationType.Silu,
+                row["doweight_stage1"] in ("1", "True"),
+                cu_num=256,
+                swiglu_limit=limit,
+            )
+            wide = Config.from_string(config).BLOCK_M >= 128
+            local = BLOCK_SCALE_LOCAL_CONFIG_GFX950 if wide else config
+            where = (path.name, row["token"], row["inter_dim"], limit)
+            assert resolve() == config, where
+            assert resolve(has_num_local_tokens=True) == local, where
+            assert resolve(staged=True)[0].startswith("moe_ck2stages_gemm1_"), where
+            seen.add((config, limit))
+    kinds = {(Config.from_string(c).BLOCK_M >= 128, limit) for c, limit in seen}
+    assert kinds == {(False, None), (False, 10.0), (True, None), (True, 10.0)}
+
+
+def test_shipped_limit_configs_950():
+    """Each config of the gfx950 swiglu_limit rows clamps, on a row it ships for
+    (at most 2100 tokens). The limit of 1.0 changes the result visibly."""
+    configs = Path(aiter.__file__).parent / "configs/model_configs"
+    name = "a8w8_blockscale_tuned_swiglu_limit_fmoe_glm5_3_flash_gfx950.csv"
+    table = pd.read_csv(configs / name, dtype=str, keep_default_na=False)
+    table = table[
+        (table["cu_num"] == "256")
+        & table["kernelName1"].str.startswith(f"impl__{IMPL}__")
+    ]
+    table = table.drop_duplicates("kernelName1")
+    assert len(table) > 5
+    for _, row in table.iterrows():
+        shape = (int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk"))
+        config = row["kernelName1"].rpartition("__")[2]
+        tokens = min(int(row["token"]), 2100)
+        check_moe(tokens, *shape, "per_1x128", "silu", "random", config, 1.0)
+
+
 def test_no_limit_values_share_a_kernel():
     """SiLU swiglu_limit 0 (vLLM's "no limit"), inf and None run the same
     kernels: only a finite positive bound clamps, and AOT prebuilds the
@@ -2349,8 +2571,9 @@ def main():
     test_block_scale_shape_limits()
     if get_gfx_runtime() == "gfx950":
         test_block_scale_tiny_groups()
+        test_ptoken_k_outer_down_950()
         rows = shipped_rows()
-        assert rows and all(row[5] == "per_1x128" for row in rows)
+        assert rows and all(row[5] in ("per_1x128", "ptpc") for row in rows)
         resolve = functools.partial(
             block_scale_dispatch,
             4096,
@@ -2362,7 +2585,9 @@ def main():
         assert isinstance(resolve(), str)
         staged = resolve(staged=True)
         assert staged[0].startswith("moe_ck2stages_gemm1_")
-        assert resolve(is_ep=True) == resolve(has_num_local_tokens=True) == staged
+        assert resolve(is_ep=True) == staged
+        test_gfx950_block_scale_row_count_dispatch()
+        test_shipped_limit_configs_950()
         for tokens, inter, routing, config in (
             (16, 384, "ids_i64", "16_16_16_False_True:default:0"),
             (35, 640, "local_tokens", "16_256_256_True:atomic:0:nt-s10"),
@@ -2372,6 +2597,20 @@ def main():
             check_moe(
                 tokens, 2560, inter, 16, 4, "per_1x128", "silu", routing, config, 1.0
             )
+        test_replaced_row_dispatch_ptoken_950()
+        test_ptoken_block_size_m_950()
+        for tokens, inter, routing, config in (
+            (1, 1536, "oor_ids", "16_16_16_False:default:0"),
+            (3, 1536, "oor_ids", "16_16_16_False_True:default:0"),
+            (8, 1536, "pad_rows", "16_16_16_False_True:default:0"),
+            (20, 1536, "oor_ids", "16_16_16_False:default:0"),
+            (20, 1536, "local_tokens", "16_16_16_False:default:0"),
+            (65, 512, "pad_rows", "32_128_256_True:default:0:s8"),
+            (300, 512, "zero_blocks", "64_128_256_True:default:0:s8"),
+            (300, 512, "oor_ids", "64_256_128_True:1x4_64x256:128"),
+            (300, 384, "local_tokens", "128_256_128_True:default:0"),
+        ):
+            check_moe(tokens, 2048, inter, 16, 4, "ptpc", "silu", routing, config, 1.0)
         timed = [row for row in rows if not args.batch or row[0] in args.batch]
         summarize("Whole MoE", [test_moe(*row) for row in timed])
         return

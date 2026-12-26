@@ -42,8 +42,8 @@ class Config:
     down_output_padding_bytes: int = 0
     use_batch1_algorithm: bool = False
     # Options, an optional fourth field of the config string ("nt", "s<n>",
-    # "sk", "al", joined by "-" in that order); strings without it are
-    # unchanged. They are per_1x128 options (unsupported_reason).
+    # "sk", "al", "k128", joined by "-" in that order); strings without it are
+    # unchanged. unsupported_reason says which problems take which option.
     # weight_nt: both GEMMs load the weights non-temporally (each expert's
     # weights are read once per call when its rows fit one row block), and
     # Gate/Up issues its first weight tile before the routing and scales.
@@ -66,6 +66,11 @@ class Config:
     # (2048x768 at 8192 tokens, M64: 558 / 533), before with fewer
     # (2048x768 at 1024 tokens: M64 102 / 111, M32 133 / 143).
     atomic_after_loads: bool = False
+    # mfma_k128 ("k128", gfx950 per-token prefill with the K-outer Down): both
+    # GEMMs multiply 128 of K with one 16x16x128 F8F6F4 MFMA in place of four
+    # 16x16x32 FP8 ones, at half the MFMA cycles. Pays on the wide tiles at
+    # many tokens; tiles that wait on their weight loads can lose with it.
+    mfma_k128: bool = False
 
     def __post_init__(self):
         # "atomic" is the default Down adding each route into the output
@@ -103,20 +108,13 @@ class Config:
             raise ValueError(
                 "al is an option of the atomic Down on the 32-row and 64-row tiles"
             )
+        if self.mfma_k128 and not (self.use_prefill and self.default_down):
+            raise ValueError("k128 requires prefill and the default or atomic Down")
 
     @property
     def default_down(self) -> bool:
         """The default Down kernel, with or without atomic output."""
         return self.down_path in ("default", "atomic")
-
-    def prefer_ck_for_local_tokens(self) -> bool:
-        # On gfx950 a sparse live batch can lose to CK on wide or split
-        # prefill tiles. The live row count is only known on the device.
-        return (
-            self.use_prefill
-            and self.BLOCK_M > 16
-            and (self.BLOCK_M >= 128 or self.BLOCK_N >= 256 or self.down_split > 0)
-        )
 
     def to_string(self):
         # Only direct decoding adds the fifth tile field, so existing strings are unchanged.
@@ -128,6 +126,8 @@ class Config:
             options.append("sk")
         if self.atomic_after_loads:
             options.append("al")
+        if self.mfma_k128:
+            options.append("k128")
         suffix = ":" + "-".join(options) if options else ""
         return (
             f"{self.BLOCK_M}_{self.BLOCK_N}_{self.BLOCK_K}_{self.use_prefill}{batch1}:"
@@ -160,6 +160,7 @@ class Config:
                 f"the padding are decimal integers ({layout})"
             )
         weight_nt, down_split, splitk_down, after_loads = False, 0, False, False
+        mfma_k128 = False
         for option in options.split("-") if options else ():
             if option == "nt" and not weight_nt:
                 weight_nt = True
@@ -167,6 +168,8 @@ class Config:
                 splitk_down = True
             elif option == "al" and not after_loads:
                 after_loads = True
+            elif option == "k128" and not mfma_k128:
+                mfma_k128 = True
             elif option[:1] == "s" and _decimal(option[1:]) and not down_split:
                 if int(option[1:]) == 0:
                     raise ValueError(f"Invalid Down split {option!r} in {data!r}")
@@ -195,6 +198,7 @@ class Config:
                 down_split=down_split,
                 batch1_splitk_down=splitk_down,
                 atomic_after_loads=after_loads,
+                mfma_k128=mfma_k128,
             )
         except ValueError as error:
             # __post_init__ checks (Down path, tile and option combinations).
@@ -213,9 +217,10 @@ class Config:
         gfx950_block = (
             problem.quant_type == "per_1x128" and get_gfx_runtime() == "gfx950"
         )
+        gfx950_ptpc = problem.quant_type == "ptpc" and get_gfx_runtime() == "gfx950"
         if (
             self.down_split
-            and not gfx950_block
+            and not (gfx950_block or gfx950_ptpc)
             and (self.BLOCK_M != 16 or self.down_split & (self.down_split - 1))
         ):
             return "down_split is a power of two for the 16-row Down on gfx942"
@@ -255,11 +260,13 @@ class Config:
             scale_bytes = 4 * (rows + 1) * (self.BLOCK_M + 2)
             if 2 * self.BLOCK_M * self.BLOCK_K + scale_bytes > 64 * 1024:
                 return "per_1x128 Gate/Up exceeds the 64 KiB LDS capacity"
-        elif (
-            self.weight_nt or self.down_split or self.batch1_splitk_down
-        ) and problem.quant_type != "per_1x128":
-            # Measured and tested with block scales only.
-            return "nt, s<n> and sk are per_1x128 options"
+        elif (self.weight_nt or self.down_split or self.batch1_splitk_down) and not (
+            problem.quant_type == "per_1x128"
+            or (gfx950_ptpc and self.use_prefill and not self.batch1_splitk_down)
+        ):
+            # Measured and tested with block scales, and nt and s<n> also on the
+            # gfx950 per-token prefill tiles.
+            return "nt, s<n> and sk are per_1x128 options (nt, s<n>: gfx950 per-token)"
         if problem.quant_type == "per_1x128" and not self.use_prefill:
             # Without the prefill pipeline only the batch-1 kernels fold them.
             if problem.batch != 1 and not self.use_batch1_algorithm:
@@ -280,6 +287,18 @@ class Config:
             if not self.batch1_splitk_down and problem.topk > 16:
                 # One 64-lane wave per route in a workgroup of at most 1024.
                 return "the block-scaled batch-1 Down runs at most 16 routes"
+        if self.mfma_k128 and not (
+            gfx950_ptpc
+            and uses_k_outer(
+                "prefill_1x4",
+                self.BLOCK_M,
+                problem.quant_type,
+                problem.inter_dim,
+                problem.model_dim,
+                _down_n_split(self, problem),
+            )
+        ):
+            return "k128 is an option of the gfx950 per-token K-outer Down"
         if self.down_path == "atomic" and problem.quant_type != "per_1x128":
             return "the atomic-output Down is tuned for per_1x128 only"
         if not self.default_down:
@@ -402,6 +421,10 @@ _parse_config = lru_cache(maxsize=256)(Config.from_string)
 # The 16-row sorted block-scale pipeline: what dispatch runs for a call with a
 # row count on a row whose block is wider.
 BLOCK_SCALE_SORTED_CONFIG = "16_256_256_True:default:0"
+# What gfx950 dispatch runs for such a call on a row whose block has 128 rows:
+# with few live rows that block loses up to a third to CK, this one does not
+# (4096-wide rows at 2048 to 16384 tokens on 256-CU MI355X, 1/8 of them live).
+BLOCK_SCALE_LOCAL_CONFIG_GFX950 = "64_256_128_True:atomic:0:s32"
 
 
 def row_config(kernel_name: str) -> Config:
@@ -506,9 +529,9 @@ def default_config(token: int, prefill: bool = False) -> str:
 
 def get_tune_space():
     """Configs gemm_moe_tune.py times for gfx942 FlyDSL rows (bf16, per-token
-    and per-tensor shapes). The per_1x128 options (atomic Down, nt, s<n>, sk,
-    al) are not in it: the tuner times no block-scale row, and those options
-    are rejected on the other quant types (unsupported_reason)."""
+    and per-tensor shapes). The atomic Down and the options (nt, s<n>, sk, al,
+    k128) are not in it: the tuner times no block-scale row, and gfx942 rejects
+    them on the other quant types (unsupported_reason)."""
     prefill = [(256, 128), (128, 256), (128, 128)]
     configs = [
         Config(16, 16, 16, False),
@@ -610,6 +633,7 @@ def _get_compiled_kernel(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    mfma_k128=False,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -641,6 +665,7 @@ def _get_compiled_kernel(
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
         wide_output_offsets=wide_output_offsets,
+        mfma_k128=mfma_k128,
     )
 
 
@@ -822,6 +847,9 @@ def _run_prefill(
             )
     elif quant_type == QuantType.per_Token:
         quant_func = aiter.get_hip_quant(quant_type)
+        # On gfx950 the per-token pipeline follows the count the same way.
+        if num_local_tokens is not None and get_gfx_runtime() == "gfx950":
+            block_count = num_local_tokens.to(torch.int32)
     else:
         quant_func = partial(_quant_per_tensor, stream=stream)
 
@@ -870,6 +898,7 @@ def _run_prefill(
         mul_routed_weight=doweight_stage1,
         fuse_quant=fuse_quant,
         weight_nt=config.weight_nt,
+        mfma_k128=config.mfma_k128,
     )
     task_num = int(sorted_expert_ids.shape[0])
     launch_compiled(
@@ -951,6 +980,7 @@ def _run_prefill(
         # the atomic Down registers (and ~1-3% time on the tuned rows).
         wide_output_offsets=atomic_output
         and problem.batch * problem.model_dim >= _WIDE_OUTPUT_ELEMENTS,
+        mfma_k128=config.mfma_k128,
     )
     down_args = (
         down_in,
@@ -1042,9 +1072,13 @@ def _run_batch1(
     )
     route_count = problem.batch * problem.topk
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
-    # The block-scaled kernels compare each id with the expert count and skip
-    # a route at or past it, as the sorted paths' moe_sorting drops it.
-    experts = problem.experts if problem.quant_type == "per_1x128" else None
+    # The block-scaled kernels (and the per-token ones on gfx950) compare each id
+    # with the expert count and skip a route at or past it, as the sorted paths'
+    # moe_sorting drops it.
+    checks_ids = problem.quant_type == "per_1x128" or (
+        problem.quant_type == "ptpc" and get_gfx_runtime() == "gfx950"
+    )
+    experts = problem.experts if checks_ids else None
     gateup_kernel = _get_compiled_kernel.lazy(
         N=problem.gateup_dim,
         K=problem.hidden_dim,
@@ -1284,6 +1318,8 @@ def run_flydsl_moe_gfx942(
         and get_gfx_runtime() in ("gfx942", "gfx950")
         or quant_type in (QuantType.per_Token, QuantType.per_Tensor)
         and get_gfx_runtime() == "gfx942"
+        or quant_type == QuantType.per_Token
+        and get_gfx_runtime() == "gfx950"
     )
     activation_str = _ACTIVATION_STR.get(activation)
     if (
@@ -1420,7 +1456,9 @@ def run_flydsl_moe_gfx942_impl(
     # sorted pipeline sizes its own sort, both kernels and the routing sum from
     # the config and reads no caller buffer laid out by it. A caller's
     # block_size_M (the block_m such a row had on CK) therefore changes nothing.
-    internal_row_block = request.quant_type == QuantType.per_1x128
+    internal_row_block = request.quant_type == QuantType.per_1x128 or (
+        request.quant_type == QuantType.per_Token and get_gfx_runtime() == "gfx950"
+    )
     if request.block_size_m not in (None, config.BLOCK_M) and not internal_row_block:
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support overriding block_size_m"

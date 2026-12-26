@@ -1937,6 +1937,114 @@ def test_a_gfx942_blockscale_prefill_row_takes_the_16_row_pipeline_as_legacy(
     assert res.metadata.block_m == ref.block_m == (16 if runs else block_m)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"block_size_M": 128},
+        {"block_size_M": 64},
+        {"has_stage1_bias": True},
+        {"has_stage2_bias": True},
+    ],
+)
+@pytest.mark.parametrize("shuffled", [True, False])
+def test_a_gfx950_bf16_row_and_its_replaced_ck_pair_follow_legacy(options, shuffled):
+    """A BF16 call whose weights lack is_shuffled, or with a bias, runs the CK pair the
+    FlyDSL row replaced."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a16w16
+
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        args = (8192, 6144, 512, 192, 8, dtypes.bf16, dtypes.bf16, dtypes.bf16)
+        args += (QuantType.No, True, ActivationType.Silu, False, 0, 0)
+        kw = {"is_shuffled": shuffled, "opus_weights_shuffled": shuffled, **options}
+        legacy.get_2stage_cfgs.cache_clear()
+        ref = legacy.get_2stage_cfgs(*args, **kw)
+        p = MoeProblem.from_legacy_key(*args, **kw, arch=gfx, cu_num=cu_num)
+        res = resolver.resolve(p, a16w16.SEGMENTS)
+    kernel = ref.stage1.keywords.get("kernelName", "")
+    if options.get("block_size_M") != 64:
+        flydsl = shuffled and not any("bias" in o for o in options)
+        assert kernel.startswith("flydsl_" if flydsl else "moe_ck2stages_")
+    if any("bias" in o for o in options):
+        assert res.plan is None  # no v2 segment takes the bias: legacy runs the call
+        return
+    assert res.metadata.stage1.keywords.get("kernelName", "") == kernel
+    assert res.metadata.block_m == ref.block_m
+
+
+_PTOKEN_950_ROWS = {
+    # The row FlyDSL replaced names a CK stage 1, or an ASM one (no activation in it).
+    "ck-split": (512, 6144, 512, 257, 9),
+    "ck-decode": (16, 6144, 512, 257, 9),
+    "asm-decode": (1, 5120, 2560, 32, 8),
+    "asm-wide": (4096, 5120, 384, 161, 9),
+}
+
+
+@pytest.mark.parametrize("row", _PTOKEN_950_ROWS)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"is_ep": True},
+        {"has_num_local_tokens": True},
+        {"swiglu_limit": 7.0},
+        {"swiglu_limit": 7.0, "is_ep": True},
+        {"activation": ActivationType.Gelu},
+        {"activation": ActivationType.Swiglu},
+    ],
+    ids=lambda kwargs: "-".join(kwargs) or "plain",
+)
+def test_a_gfx950_per_token_flydsl_row_runs_or_falls_back_as_legacy(row, kwargs):
+    """A shipped gfx950 per-token FlyDSL row, the CK or ASM + CK pair it replaced, or
+    the default kernels, each where legacy runs it."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_ptok
+
+    kw = dict(kwargs)
+    silu, activation = ActivationType.Silu, kw.pop("activation", ActivationType.Silu)
+
+    def key(act):
+        args = (*_PTOKEN_950_ROWS[row], dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        return (*args, QuantType.per_Token, True, act, False, 0, 0)
+
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        plain = MoeProblem.from_legacy_key(*key(silu), arch=gfx, cu_num=cu_num)
+        found = resolver.tuned_table.lookup(plain)
+        p = MoeProblem.from_legacy_key(*key(activation), **kw, arch=gfx, cu_num=cu_num)
+        res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+        legacy.get_2stage_cfgs.cache_clear()
+        ref = legacy.get_2stage_cfgs(*key(activation), **kw)
+    config, pair = found.cells["kernelName1"], found.replaced[0]
+    assert config.startswith("impl__flydsl_gfx942__")
+    ck_stage1 = pair["kernelName1"].startswith("moe_ck2stages")
+    assert ck_stage1 == row.startswith("ck")
+    assert res.plan is not None, res.declined
+    if set(kwargs) <= {"swiglu_limit", "has_num_local_tokens"}:
+        assert res.plan.structure()[0] == ("impl.whole_graph",)
+        assert res.plan.segments[0].params["kernel"] == config
+        assert ref.full_impl is not None and res.metadata.block_m == ref.block_m
+        return
+    assert ref.full_impl is None and res.metadata.full_impl is None
+    # An ASM stage 1 clamps no SiLU, and its name holds no activation; a CK one does.
+    if activation != silu:
+        on_pair = not ck_stage1
+    else:
+        on_pair = ck_stage1 or "swiglu_limit" not in kw
+    kernels = tuple(c.params.get("kernel") for c in res.plan.segments[2:5:2])
+    stages = tuple(
+        getattr(s, "keywords", {}).get("kernelName") for s in (ref.stage1, ref.stage2)
+    )
+    if on_pair:
+        assert kernels == stages == (pair["kernelName1"], pair["kernelName2"])
+        assert res.metadata.block_m == ref.block_m == pair["block_m"]
+    else:
+        assert pair["kernelName1"] not in (*kernels, *stages)
+
+
 def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
     from moe_dispatch import arch_sim
 
@@ -2049,7 +2157,7 @@ def test_a_bf16_clamp_on_partly_shuffled_weights_has_no_flydsl_default():
 
 
 @pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
-def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
+def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(monkeypatch, activation):
     """CK applies Swiglu's built-in 7.0 and no SiLU clamp, so a bf16 SiLU clamp or
     another Swiglu one (inf: none) runs on FlyDSL: its untuned kernels of the token
     tier (those of legacy's a16wmix reroute) in place of the CK default or a tuned CK
@@ -2060,15 +2168,24 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
 
     limits = (3.0, math.inf) if activation == ActivationType.Swiglu else (3.0,)
     with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
-        # Untuned, a tuned CK row (Silu; untuned for Swiglu), a tuned FlyDSL row.
+        # Untuned, then keys whose tuned row is FlyDSL (no cu 256 row names CK), then
+        # one of those keys with the CK row it replaced as its tuned row.
         for shape, ck_row in (
             ((8, 7168, 256, 256, 8), False),
-            ((8192, 6144, 512, 192, 8), activation == ActivationType.Silu),
+            ((8192, 6144, 512, 192, 8), False),
             ((64, 4096, 384, 128, 8), False),
             ((8, 2048, 512, 257, 9), False),
+            ((8192, 6144, 512, 192, 8), True),
         ):
             args = (*shape, dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No, True)
             args += (activation, False, 0, 0)
+            if ck_row:
+                silu = (*args[:10], ActivationType.Silu, *args[11:])
+                plain = MoeProblem.from_legacy_key(*silu, arch=gfx, cu_num=cu_num)
+                row = resolver.tuned_table.lookup(plain).replaced[0]
+                assert row["kernelName1"].startswith("moe_ck2stages_")
+                call = MoeProblem.from_legacy_key(*args, arch=gfx, cu_num=cu_num)
+                _both_read(monkeypatch, ({tuned.exact_key(call): dict(row)}, {}))
             legacy.get_2stage_cfgs.cache_clear()
             ref = legacy.get_2stage_cfgs(*args, swiglu_limit=3.0)
             for limit in limits:
@@ -6574,7 +6691,9 @@ def test_whole_graph_param_space_lists_none_where_no_row_runs():
 
     cases = {
         "gfx1201": _whole_graph_key(arch="gfx1201", quant=QuantType.No),
-        "OCP fp8 on gfx950": _whole_graph_key(arch="gfx950", w=dtypes.fp8),
+        "OCP per-tensor fp8 on gfx950": _whole_graph_key(
+            arch="gfx950", quant=QuantType.per_Tensor, w=dtypes.fp8
+        ),
         "int8": _whole_graph_key(w=dtypes.i8),
         "fp16 output": _whole_graph_key(out=dtypes.fp16),
         "GeluTanh": _whole_graph_key(activation=ActivationType.GeluTanh),
@@ -6604,6 +6723,7 @@ def test_whole_graph_candidates_resolve_to_the_implementation(monkeypatch):
         ("gfx942_cu80", _whole_graph_key(quant=QuantType.per_Tensor), a8w8_pt),
         ("gfx942_cu80", _whole_graph_key(4, QuantType.per_1x128), a8w8_blockscale),
         ("gfx950", _whole_graph_key(arch="gfx950", quant=QuantType.No), a16w16),
+        ("gfx950", _whole_graph_key(arch="gfx950", w=dtypes.fp8), a8w8_ptok),
     )
     for arch, p, path in cases:
         configs = _whole_graph_configs(p)
