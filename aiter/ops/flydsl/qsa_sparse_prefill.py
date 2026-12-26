@@ -727,9 +727,9 @@ def qsa_sparse_prefill_warmup(
 
     QSA has this warmup of its own beside the FlyDSL call warm-up
     (``aiter/aot/flydsl/call_warm_up.py``), which replays only the entries declared
-    with ``replayed_entry`` or ``replayed_instance``; QSA declares none. That replay
-    varies a call's token count M, while the kernels a QSA call takes follow from each
-    request's query and prefix lengths and the batch mode.
+    with ``replayed_entry`` or ``replayed_instance``; QSA declares none. The kernels
+    a QSA call takes follow from each request's query and prefix lengths and the
+    batch mode.
     """
     if get_gfx_runtime() not in ("gfx942", "gfx950"):
         return ()
