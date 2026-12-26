@@ -23,7 +23,6 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, wave_size_of
 from aiter.ops.flydsl.kernels.topk import (
     topk_per_row_decode_adaptive as adaptive_kernel,
 )
-from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 from aiter.ops.flydsl.topk import topk_per_row as flydsl_decode_host
 from aiter.ops.flydsl.topk.topk_per_row import _FLYDSL_TOPK_ONE_BLOCK_ARCHES
 from aiter.ops.topk import _FLYDSL_TOPK_DECODE_GATES
@@ -1630,7 +1629,6 @@ def test_adaptive_control_concurrent_replays(card, stable):
 def test_adaptive_forced_takeover(card):
     """Parts past a narrowed grid never start, so the running workgroups must take
     them over: every row stays exact, ordered or not, down to one workgroup."""
-    device = torch.cuda.current_device()
     cells = (
         (1, 1 << 16, 2048, True),
         (1, 1 << 20, 2048, True),
@@ -1640,7 +1638,7 @@ def test_adaptive_forced_takeover(card):
     n = 0
     for rows, width, top_k, stable in cells:
         launcher, scratch_slots, launch = flydsl_decode_host._adaptive_plan(
-            rows, width, top_k, stable, card[1], False, device
+            rows, width, top_k, stable, card[1], False
         )
         grid, parts = launch[:2]
         assert parts > 2 and grid >= parts, (rows, width, top_k, stable, launch)
@@ -1898,12 +1896,9 @@ def test_adaptive_scratch_two_streams(card):
 
 def test_adaptive_plan(card):
     """The cached plan holds what `decode_adaptive_config` and the kernel factory
-    give for the shape, on this card's CU count and on others, with a launcher of
-    its own per GPU. The further GPU is an id nothing is launched on."""
+    give for the shape, on this card's CU count and on others."""
     plan = flydsl_decode_host._adaptive_plan
     plan.cache_clear()
-    dev = torch.cuda.current_device()
-    other = dev + 4096
     cells = itertools.product(
         sorted({card[1], 80, 256, 304}),
         (1, 2, 3, 4, 7, 8, 16, 31, 32, 33, 64, 128, 256, 512),
@@ -1917,16 +1912,12 @@ def test_adaptive_plan(card):
         cfg = adaptive_kernel.decode_adaptive_config(
             rows, seq, k, ordered=ordered, cu_count=cu
         )
-        got = plan(rows, seq, k, ordered, cu, packed, dev)
+        got = plan(rows, seq, k, ordered, cu, packed)
         cell = f"cu={cu} rows={rows} seq={seq} k={k} ordered={ordered} packed={packed}"
         exe = adaptive_kernel.create_topk_per_row_decode_adaptive_kernel(
             top_k=k, packed_rows=packed, **cfg.kw
         )
-        assert got[0] is _launcher_on(exe, dev), cell
-        on_other = plan(rows, seq, k, ordered, cu, packed, other)
-        assert on_other[0] is _launcher_on(exe, other), cell
-        assert on_other[0] is not got[0], cell
-        assert on_other[1:] == got[1:], cell
+        assert got[0] is exe, cell
         assert got[1] == cfg.scratch_slots, cell
         assert got[2] == (
             cfg.grid,
@@ -1935,7 +1926,7 @@ def test_adaptive_plan(card):
             cfg.short_max,
             cfg.compact_min,
         ), cell
-        assert plan(rows, seq, k, ordered, cu, packed, dev) is got, cell
+        assert plan(rows, seq, k, ordered, cu, packed) is got, cell
         n += 1
     print(f"[adaptive_plan] PASS: {n} shapes")
 

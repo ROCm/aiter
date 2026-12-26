@@ -43,7 +43,6 @@ from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 from ..moe_slots_shared_reduce import moe_slots_shared_reduce
 from ..moe_sorting_onewg import max_sorted_rows
 from ..tensor_shim import _run_compiled
-from ..topk.topk_launch import _launcher_on
 from .chain_gemm import (
     TOPK,
     E,
@@ -221,13 +220,9 @@ def on_supported_device(*tensors) -> bool:
 
 
 def _launch(exe, device: torch.device, *args) -> None:
-    """``_run_compiled`` on ``device`` with that device's stream: one launcher (and compiled handle) per GPU, since
-    a handle built on one GPU does not launch on another (see aiter/ops/flydsl/AGENTS.md, compiled-handle caches).
-    """
+    """``_run_compiled`` on ``device`` with that device's stream."""
     with torch.cuda.device(device):
-        _run_compiled(
-            _launcher_on(exe, device.index), *args, torch.cuda.current_stream(device)
-        )
+        _run_compiled(exe, *args, torch.cuda.current_stream(device))
 
 
 def _settle(t: torch.Tensor) -> None:
