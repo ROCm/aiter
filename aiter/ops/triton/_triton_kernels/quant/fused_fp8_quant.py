@@ -16,7 +16,10 @@ except ImportError:
 def _rmsmorm_op(row, weight, n_cols, epsilon):
     row_norm = row * row
     row_norm = tl.sum(row_norm, axis=-1)
-    norm_factor = tl.math.rsqrt((row_norm / n_cols) + epsilon)
+    # torch.compile passes Python float args to user Triton kernels as fp64 (Inductor's
+    # _use_fp64_for_unbacked_floats). An fp64 epsilon promotes the norm to fp64, and
+    # Triton cannot convert fp64 to fp8 e4m3fnuz on gfx942, so keep the math in fp32.
+    norm_factor = tl.math.rsqrt((row_norm / n_cols) + tl.cast(epsilon, tl.float32))
 
     rms_norm = row * norm_factor * weight
     return rms_norm
@@ -264,7 +267,7 @@ def _fused_rms_fp8_group_quant_kernel(
         stride_s_g = out1_bs_col_stride
         M = n_rows
         N = inp1_n_cols
-        eps = eps1
+        eps = tl.cast(eps1, tl.float32)  # fp64 under torch.compile, see _rmsmorm_op
 
         row_start = tl.program_id(0) * ROWS_PER_BLOCK
         rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
