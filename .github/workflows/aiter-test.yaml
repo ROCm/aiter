@@ -313,7 +313,7 @@ jobs:
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
-          path: .aiter-sccache
+          path: .aiter-sccache/cache
           key: ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-
@@ -369,6 +369,8 @@ jobs:
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
             -e AITER_USE_SCCACHE=1 \
             -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${WORKSPACE}:/workspace" \
             -w /workspace \
             "${DOCKER_IMAGE}" \
@@ -431,6 +433,8 @@ jobs:
             -e AITER_USE_SCCACHE="${AITER_CI_PREBUILD_KERNELS}" \
             -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${WORKSPACE}:/workspace" \
             -w /workspace \
             "${DOCKER_IMAGE}" \
@@ -616,12 +620,25 @@ jobs:
           cp dist/*.whl aiter_wheels/
           ls -lh aiter_wheels
 
+      - name: Inspect sccache before save
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          if [ ! -d .aiter-sccache ]; then
+            echo "No .aiter-sccache directory was created."
+            exit 0
+          fi
+          du -sh .aiter-sccache .aiter-sccache/cache 2>/dev/null || true
+          find .aiter-sccache -maxdepth 4 -printf '%M %u:%g %p\n' 2>/dev/null | head -300 || true
+          find .aiter-sccache ! -readable -print 2>/dev/null | head -100 || true
+          find .aiter-sccache \( -type s -o -type p \) -print 2>/dev/null || true
+
       - name: Save sccache
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: .aiter-sccache
+          path: .aiter-sccache/cache
           key: ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-${{ github.run_id }}
 
       - name: Save Aiter wheel cache

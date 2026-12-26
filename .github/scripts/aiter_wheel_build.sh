@@ -58,6 +58,11 @@ if [ "${AITER_USE_SCCACHE:-0}" = 1 ] && [ -n "${SCCACHE:-}" ]; then
     echo "=== sccache stats ==="
     "${SCCACHE}" --show-stats || true
   } | tee .aiter-sccache-stats.txt | tee -a .aiter-prebuild.log
+  "${SCCACHE}" --stop-server >/dev/null 2>&1 || true
+  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+    chown -R "${HOST_UID}:${HOST_GID}" "${AITER_SCCACHE_ROOT}" || true
+  fi
+  chmod -R a+rX "${AITER_SCCACHE_ROOT}" || true
 fi
 prebuild_end=$(date +%s)
 {
