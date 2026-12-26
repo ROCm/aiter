@@ -86,6 +86,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_ar_rmsnorm_routing.py" \
                 "tests/test_flydsl_pull_mxfp8_ready.py" \
                 "tests/test_iod_locality_realign.py" \
+                "tests/test_moe_ck2stages_multiarch_codegen.py" \
                 "tests/test_multigpu_args.py" \
                 "tests/test_flydsl_warm_up_windows.py"
             # aiter.moev2's regression suite: legacy against v2 on simulated arches,
