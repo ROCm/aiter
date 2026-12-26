@@ -227,3 +227,25 @@ def test_gemm_a16wfp4(
         torch.testing.assert_close(torch_out, y, atol=1e-2, rtol=torch.finfo(dtype).eps)
     else:
         torch.testing.assert_close(torch_out, y)
+
+
+@pytest.mark.parametrize("K", [768, 800])
+def test_gemm_a16wfp4_scale_tail(K: int):
+    if not arch_info.is_any_fp4_avail():
+        pytest.skip("MXFP4 not supported on this architecture")
+    if arch_info.is_sw_emulated_fp4_avail() and not os.path.exists(
+        os.path.join(resolve_config_dir("gemm", "GEMM-A16WFP4"), "DEFAULT.json")
+    ):
+        pytest.skip(f"No GEMM-A16WFP4 config for {arch_info.get_arch()}.")
+
+    M, N = 8, 7168
+    dtype = torch.bfloat16
+    x, w, _, _, scales, _, _ = generate_gemm_a16wfp4_inputs(
+        M, N, K, output=False, atomic_add=False, dtype=dtype
+    )
+    # Poison the padding after the 24 or 25 valid scale groups with E8M0 NaNs.
+    storage = torch.full((32, N), 0xFF, dtype=scales.dtype, device="cuda")
+    view = storage[: K // SCALE_GROUP_SIZE].T
+    view.copy_(scales)
+    result = gemm_a16wfp4(x, w, view, atomic_add=False, dtype=dtype)
+    torch.testing.assert_close(result, run_torch(x, w, scales, dtype))
