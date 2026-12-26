@@ -15,6 +15,8 @@ decode layer does with its own weight.
 Select fused_nope_only to write only the NoPE prefix of a preallocated output.
 """
 
+import argparse
+import functools
 import json
 from collections import Counter
 
@@ -37,11 +39,11 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     positive_int,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
+    config_launch,
     get_caller_name_no_ext,
 )
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
-    _run_input_generator,
 )
 from op_tests.triton_tests.fusions.test_fused_bf16_bmm_cat_quant_pad_mla import (
     D_NOPE,
@@ -74,9 +76,11 @@ def fields(args, provider):
     return ROPE_CACHE_FIELDS if args.rope_cache else FIELDS
 
 
-def make_input_gen(M, provider, args):
+def make_input_gen(M, provider, args, kv_lora=KV_LORA, d_nope=D_NOPE):
     def gen():
-        q_nope, w_uk_t, q_pe = generate_inputs(M, args.qh)
+        q_nope, w_uk_t, q_pe = generate_inputs(
+            M, args.qh, kv_lora=kv_lora, d_nope=d_nope
+        )
         q_scale = torch.ones((), dtype=torch.float32, device="cuda")
         fp8 = get_fp8_e4m3_dtype()
         q_dim = w_uk_t.shape[-1] + q_pe.shape[-1]
@@ -88,7 +92,7 @@ def make_input_gen(M, provider, args):
             return q_nope, w_uk_t, q_scale, buf
         if not args.rope_cache:
             return q_nope, w_uk_t, q_pe, q_scale, buf
-        rope_cache = generate_rope_cache_inputs(M)
+        rope_cache = generate_rope_cache_inputs(M, kv_lora=kv_lora)
         k_scale = torch.ones((), dtype=torch.float32, device="cuda")
         # The unpadded fp8 query fused_qk_rope_concat_and_cache_mla writes.
         q_out_shape = (M, args.qh, q_dim) if provider == "unfused" else (0,)
@@ -98,19 +102,22 @@ def make_input_gen(M, provider, args):
     return gen
 
 
-def make_fn(M, provider, args, cat_quant):
+def cli_config(M, provider, args):
+    """The tuned config with the --config overrides, or None (the installed config) without them."""
+    if not args.config:
+        return None
+    get_config = (
+        _get_rope_cache_config if provider == "fused_rope_cache" else _get_config
+    )
+    config, _ = get_config(M, KV_LORA, D_NOPE, args.qh)
+    return config | args.config
+
+
+def make_unfused_fn(args, cat_quant):
     fp8_max = fp8_quant_max()
     dup = args.padded_heads // args.qh
-    config = None
-    if args.config:
-        get_config = (
-            _get_rope_cache_config if provider == "fused_rope_cache" else _get_config
-        )
-        config, _ = get_config(M, KV_LORA, D_NOPE, args.qh)
-        config = config | args.config
-
     cache_dtype = get_fp8_e4m3_dtype()
-    if provider == "unfused" and args.rope_cache:
+    if args.rope_cache:
 
         def fn(
             q_nope,
@@ -147,16 +154,23 @@ def make_fn(M, provider, args, cat_quant):
             )
             return q_out.repeat_interleave(dup, dim=1)
 
-    elif provider == "unfused":
+        return fn
 
-        def fn(q_nope, w_uk_t, q_pe, q_scale, buf):
-            torch.bmm(q_nope, w_uk_t, out=buf.transpose(0, 1))
-            q = cat_quant(buf, q_pe, q_scale, fp8_max)
-            return q.repeat_interleave(dup, dim=1)
+    def fn(q_nope, w_uk_t, q_pe, q_scale, buf):
+        torch.bmm(q_nope, w_uk_t, out=buf.transpose(0, 1))
+        q = cat_quant(buf, q_pe, q_scale, fp8_max)
+        return q.repeat_interleave(dup, dim=1)
 
-    elif provider in ("fused", "fused_nope_only"):
+    return fn
 
-        def fn(q_nope, w_uk_t, q_scale, buf, q_pe=None):
+
+def fused_kernel_fn(provider, args):
+    """``fn(config=..., **bufs)`` of a fused provider: one launch of its public wrapper."""
+    fp8_max = fp8_quant_max()
+    cache_dtype = get_fp8_e4m3_dtype()
+    if provider in ("fused", "fused_nope_only"):
+
+        def fn(q_nope, w_uk_t, q_scale, buf, config, q_pe=None):
             return fused_bf16_bmm_cat_quant_pad_mla(
                 q_nope,
                 w_uk_t,
@@ -168,53 +182,118 @@ def make_fn(M, provider, args, cat_quant):
                 config=config,
             )
 
-    else:
+        return fn
 
-        def fn(
+    def fn(
+        q_nope,
+        w_uk_t,
+        q_pe,
+        q_scale,
+        buf,
+        kv_c,
+        k_pe,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        kv_cache,
+        k_scale,
+        q_out,
+        config,
+    ):
+        return fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
             q_nope,
             w_uk_t,
             q_pe,
             q_scale,
-            buf,
             kv_c,
             k_pe,
-            cos_sin_cache,
-            positions,
+            kv_cache.view(cache_dtype),
             slot_mapping,
-            kv_cache,
             k_scale,
-            q_out,
-        ):
-            return fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
-                q_nope,
-                w_uk_t,
-                q_pe,
-                q_scale,
-                kv_c,
-                k_pe,
-                kv_cache.view(cache_dtype),
-                slot_mapping,
-                k_scale,
-                positions,
-                cos_sin_cache,
-                args.is_neox,
-                args.padded_heads,
-                out=buf,
-                fp8_max=fp8_max,
-                config=config,
-            )
+            positions,
+            cos_sin_cache,
+            args.is_neox,
+            args.padded_heads,
+            out=buf,
+            fp8_max=fp8_max,
+            config=config,
+        )
 
     return fn
+
+
+def make_bench_case(
+    bencher: RotatingBufferBench,
+    M: int,
+    qh: int,
+    padded_heads: int,
+    kv_lora: int,
+    d_nope: int,
+    rope_cache: bool,
+    is_neox: bool,
+    nope_only: bool,
+):
+    """(launch, rot_bufs, flops, mem) of the fused kernel, with the RoPE and the fp8 KV-cache
+    write when rope_cache is set, or writing only the NoPE prefix when nope_only is set.
+
+    ``launch(config, **bufs)`` takes a config; None is the installed one.
+    The tuning scripts in aiter/ops/triton/utils/_triton/tuning use this function.
+    """
+    assert not (rope_cache and nope_only), "nope_only has no rope_cache mode"
+    provider = "fused_rope_cache" if rope_cache else "fused"
+    if nope_only:
+        provider = "fused_nope_only"
+    args = argparse.Namespace(
+        qh=qh, padded_heads=padded_heads, rope_cache=rope_cache, is_neox=is_neox
+    )
+    rot_bufs = bencher.build_pool(
+        [make_input_gen(M, provider, args, kv_lora, d_nope)], [fields(args, provider)]
+    )
+    launch = config_launch(fused_kernel_fn(provider, args))
+    # the BMM is q_nope (qh, M, d_nope) @ w_uk_t (qh, d_nope, kv_lora)
+    flops = 2.0 * qh * M * d_nope * kv_lora
+    mem = sum(
+        t.numel() * t.element_size()
+        for t in rot_bufs[0].values()
+        if isinstance(t, torch.Tensor)
+    )
+    return launch, rot_bufs, flops, mem
+
+
+def provider_case(bencher, M, provider, args, cat_quant):
+    """(fn, rot_bufs) of one provider. The fused providers go through make_bench_case, as in
+    the tuner."""
+    if provider == "unfused":
+        rot_bufs = bencher.build_pool(
+            [make_input_gen(M, provider, args)], [fields(args, provider)]
+        )
+        return make_unfused_fn(args, cat_quant), rot_bufs
+    launch, rot_bufs, _, _ = make_bench_case(
+        bencher,
+        M,
+        args.qh,
+        args.padded_heads,
+        KV_LORA,
+        D_NOPE,
+        args.rope_cache,
+        args.is_neox,
+        provider == "fused_nope_only",
+    )
+    return functools.partial(launch, cli_config(M, provider, args)), rot_bufs
+
+
+def make_bencher(args):
+    return RotatingBufferBench.from_dict(
+        get_rot_bufs_kwargs(args) | get_do_bench_graph_kwargs(args)
+    )
 
 
 def print_kernels(M, args, cat_quant, calls=4):
     """Kernels each provider launches over a few calls, to compare with the
     kernel names in a model trace. Every kernel should show up once per call."""
     for provider in args.providers:
-        inputs = _run_input_generator(
-            make_input_gen(M, provider, args), fields(args, provider)
-        )
-        fn = make_fn(M, provider, args, cat_quant)
+        fn, rot_bufs = provider_case(make_bencher(args), M, provider, args, cat_quant)
+        inputs = rot_bufs[0]
         fn(**inputs)
         torch.cuda.synchronize()
         with torch.profiler.profile(
@@ -237,14 +316,9 @@ def print_kernels(M, args, cat_quant, calls=4):
 
 def bench_fn(M, provider, args, cat_quant):
     torch.manual_seed(0)
-    bencher = RotatingBufferBench.from_dict(
-        get_rot_bufs_kwargs(args) | get_do_bench_graph_kwargs(args)
-    )
-    bencher.build_pool(
-        [make_input_gen(M, provider, args)],
-        [fields(args, provider)],
-    )
-    ms = bencher.bench(make_fn(M, provider, args, cat_quant))
+    bencher = make_bencher(args)
+    fn, _ = provider_case(bencher, M, provider, args, cat_quant)
+    ms = bencher.bench(fn)
     return ms * 1e3
 
 
