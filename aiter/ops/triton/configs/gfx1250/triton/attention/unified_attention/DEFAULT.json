@@ -1,5 +1,8 @@
 {
   "schema": {
+    "attn_decode_2h": [
+      "DT"
+    ],
     "attn_2d": [
       "D",
       "Q",
@@ -241,6 +244,14 @@
       "SEGMENTS_PER_CU": 4,
       "TILE_SIZE_MIN": 1,
       "TILE_SIZE_MAX": 4096
+    }
+  },
+  "attn_decode_2h": {
+    "any": {
+      "num_warps": 1,
+      "num_stages": 3,
+      "waves_per_eu": 2,
+      "BLOCK_M": 16
     }
   }
 }

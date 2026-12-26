@@ -485,6 +485,138 @@ def ref_paged_attn(
     return out.to(out_dtype)
 
 
+def paged_decode_case(num_heads, batch_size, max_kv_len, q_fp8, use_sinks):
+    """Paged decode with unequal lengths and two empty trailing slots."""
+    seq_lens = [
+        (1, max(1, max_kv_len - (i % 7) * 63 - (i % 3))) for i in range(batch_size)
+    ]
+    seq_lens[1:4] = [(1, 64), (1, 65), (1, 1)]
+    seq_lens += [(0, 0), (0, 0)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max_kv_len, 64),
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        # fp8 Q comes with a scalar q_descale; QK and PV then run in fp8
+        q_dtype=e4m3_dtype if q_fp8 else torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    assert block_tables.shape == (len(seq_lens), triton.cdiv(max_kv_len, 64))
+    assert ((block_tables >= 0) & (block_tables < key_cache.shape[0])).all()
+    assert int(kv_lens[1]) == 64 and int(kv_lens[2]) == 65 and int(kv_lens[3]) == 1
+    kwargs = {
+        "q": query,
+        "k": key_cache,
+        "v": value_cache,
+        "cu_seqlens_q": cu_query_lens,
+        "seqused_k": kv_lens,
+        "max_seqlen_q": max_query_len,
+        "max_seqlen_k": max_kv_len,
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": window_size,
+        "block_table": block_tables,
+        "softcap": 0,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "sinks": sinks if use_sinks else None,
+    }
+    return SimpleNamespace(
+        kwargs=kwargs,
+        query=query,
+        kv_lens=kv_lens,
+        output=output,
+        live=int(cu_query_lens[-1].item()),
+        query_lens=[q_len for q_len, _ in seq_lens],
+    )
+
+
+def assert_decode_reference(case, *, equal_nan=False):
+    unified_attention(out=case.output, **case.kwargs)
+    expected = ref_paged_attn(
+        case.query,
+        case.kwargs["k"],
+        case.kwargs["v"],
+        case.query_lens,
+        case.kv_lens.tolist(),
+        case.kwargs["block_table"],
+        case.kwargs["softmax_scale"],
+        case.output.dtype,
+        sinks=case.kwargs["sinks"],
+        q_descale=case.kwargs["q_descale"],
+        k_descale=case.kwargs["k_descale"],
+        v_descale=case.kwargs["v_descale"],
+    )
+    actual = case.output[: case.live]
+    if equal_nan:
+        assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    else:
+        assert torch.isfinite(actual).all()
+    torch.testing.assert_close(
+        actual, expected, rtol=1.5e-1, atol=1.5e-1, equal_nan=equal_nan
+    )
+    return actual
+
+
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_two_heads(use_sinks, q_fp8):
+    """Two-head decode matches the PyTorch paged-attention reference."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    case = paged_decode_case((32, 4), 8, 65537, q_fp8, use_sinks)
+    assert_decode_reference(case)
+
+
+@pytest.mark.parametrize("token", [0, 64 * 5 + 3, 65536], ids=["first", "mid", "last"])
+@pytest.mark.parametrize("kv_head", [0, 1, 3])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_kv_head_isolation(q_fp8, kv_head, token):
+    """A live K NaN affects only its own head, as in the PyTorch reference."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    torch.manual_seed(0)
+    case = paged_decode_case((32, 4), 8, 65537, q_fp8, use_sinks=True)
+    assert token < int(case.kv_lens[0])
+    page = int(case.kwargs["block_table"][0, token // 64])
+    lane = (page, token % 64, kv_head, 5)
+    keys = case.kwargs["k"]
+    keys.view(torch.uint8)[lane] = 0x7F  # e4m3fn NaN
+    assert torch.isnan(keys[lane].float())
+
+    actual = assert_decode_reference(case, equal_nan=True)
+    heads = actual[0].unflatten(0, (4, 8))
+    assert torch.isnan(heads[kv_head]).any()
+    assert torch.isfinite(heads[kv_head ^ 1]).all()
+
+
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
 @pytest.mark.parametrize("query_len", [1, 2, 4, 8])
 @pytest.mark.parametrize("sliding_window", [2, 16])

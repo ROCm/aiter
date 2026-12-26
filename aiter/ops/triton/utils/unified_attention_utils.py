@@ -56,7 +56,14 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_2d_deterministic", "attn_3d", "reduce", "kv_split")
+_OPS = (
+    "attn_2d",
+    "attn_2d_deterministic",
+    "attn_3d",
+    "reduce",
+    "kv_split",
+    "attn_decode_2h",
+)
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -346,14 +353,18 @@ def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
 
-def _load(op: str, backend, arch: str | None) -> tuple:
-    """Return ``(table, axes, cfg_dir)`` for one op."""
+def _read_config(backend: str, arch: str | None):
     if arch is None:
         arch = arch_info.get_arch()
     cfg_dir = resolve_config_dir(
         "attention", _CONFIG_NAME, backend=backend, arch=_ARCH_ALIAS.get(arch, arch)
     )
-    config = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False), cfg_dir
+
+
+def _load(op: str, backend, arch: str | None) -> tuple:
+    """Return ``(table, axes, cfg_dir)`` for one op."""
+    config, cfg_dir = _read_config(backend, arch)
     if config is None:
         raise AssertionError(
             f"Required config file doesn't exist: {cfg_dir}/DEFAULT.json"
@@ -368,6 +379,15 @@ def _load(op: str, backend, arch: str | None) -> tuple:
         f"(known: {sorted(_AXIS_KIND)})"
     )
     return config[op], axes, cfg_dir
+
+
+@functools.lru_cache(maxsize=64 if USE_LRU_CACHE else 0)
+def has_unified_attention_config(
+    op: str, backend: str = "triton", arch: str | None = None
+) -> bool:
+    """Return whether the arch opts into this mode through its config section."""
+    config, _ = _read_config(backend, arch)
+    return config is not None and op in config
 
 
 @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
@@ -420,7 +440,7 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split.
+        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split | attn_decode_2h.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.

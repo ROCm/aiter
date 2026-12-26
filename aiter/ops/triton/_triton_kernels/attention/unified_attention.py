@@ -110,6 +110,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "PACK_TWO_KV_HEADS",
     ],
 )
 
@@ -803,30 +804,7 @@ class AttentionProgram:
 
     @triton.jit
     def softmax_update(self, S, M, L, acc):
-        # compute running maximum
-        # m_j : (BLOCK_M,)
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-
-        # A sliding window can mask all keys of a row in a tile. Subtract 0 to avoid
-        # NaN, but keep the max at -inf so that the masked tile changes no state.
-        m_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
-
-        # P : (BLOCK_M, TILE_SIZE)
-        P = tl.math.exp2(S - m_safe[:, None])
-
-        # l_j : (BLOCK_M,)
-        l_j = tl.sum(P, axis=1)
-
-        # alpha : (BLOCK_M, )
-        alpha = tl.math.exp2(M - m_safe)
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc = acc * alpha[:, None]
-
-        # update constants
-        L = L * alpha + l_j
-        M = m_j
-        return P, M, L, acc
+        return softmax_update(S, M, L, acc)
 
     @triton.jit
     def compute_pv(self, P, V, acc):
@@ -886,36 +864,96 @@ class AttentionProgram:
         segm_output: [num_tokens, num_query_heads, NUM_SEGMENTS_PER_SEQ, V_HEAD_SIZE_PADDED]
         segm_max / segm_expsum: [num_tokens, num_query_heads, NUM_SEGMENTS_PER_SEQ]
         """
-        cfg = self.cfg
-        if self.v_descale is not None:
-            acc = acc * self.v_descale
-
-        segm_output_offset = (
-            self.query_offset_0[:, None].to(tl.int64)
-            * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
-            + self.query_offset_1[:, None]
-            * (cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
-            + segm_idx * cfg.V_HEAD_SIZE_PADDED
-            + self.offs_vd[None, :]
-        )
-        tl.store(
-            segm_output_ptr + segm_output_offset,
+        store_partial(
+            self.cfg,
             acc,
-            mask=self.v_dim_mask[None, :]
-            & self.query_mask_0[:, None]
-            & self.query_mask_1[:, None],
+            M,
+            L,
+            segm_output_ptr,
+            segm_max_ptr,
+            segm_expsum_ptr,
+            segm_idx,
+            self.v_descale,
+            self.query_offset_0,
+            self.query_offset_1,
+            self.offs_vd,
+            self.v_dim_mask,
+            self.query_mask_0,
+            self.query_mask_1,
         )
-        segm_offset = (
-            self.query_offset_0.to(tl.int64)
-            * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ)
-            + self.query_offset_1 * cfg.NUM_SEGMENTS_PER_SEQ
-            + segm_idx
-        )
-        row_mask = self.query_mask_0 & self.query_mask_1
-        # a row with no visible key here must not set the row max in reduce_segments
-        M = tl.where(L > 0.0, M, float("-inf"))
-        tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
-        tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
+
+
+@triton.jit
+def softmax_update(S, M, L, acc):
+    # compute running maximum
+    # m_j : (BLOCK_M,)
+    m_j = tl.maximum(M, tl.max(S, axis=1))
+
+    # A sliding window can mask all keys of a row in a tile. Subtract 0 to avoid
+    # NaN, but keep the max at -inf so that the masked tile changes no state.
+    m_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
+
+    # P : (BLOCK_M, TILE_SIZE)
+    P = tl.math.exp2(S - m_safe[:, None])
+
+    # l_j : (BLOCK_M,)
+    l_j = tl.sum(P, axis=1)
+
+    # alpha : (BLOCK_M, )
+    alpha = tl.math.exp2(M - m_safe)
+
+    # acc : (BLOCK_M, HEAD_SIZE_PADDED)
+    acc = acc * alpha[:, None]
+
+    # update constants
+    L = L * alpha + l_j
+    M = m_j
+    return P, M, L, acc
+
+
+@triton.jit
+def store_partial(
+    cfg,
+    acc,
+    M,
+    L,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    segm_idx,
+    v_descale,
+    query_offset_0,
+    query_offset_1,
+    offs_vd,
+    v_dim_mask,
+    query_mask_0,
+    query_mask_1,
+):
+    if v_descale is not None:
+        acc = acc * v_descale
+
+    segm_output_offset = (
+        query_offset_0[:, None].to(tl.int64)
+        * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
+        + query_offset_1[:, None] * (cfg.NUM_SEGMENTS_PER_SEQ * cfg.V_HEAD_SIZE_PADDED)
+        + segm_idx * cfg.V_HEAD_SIZE_PADDED
+        + offs_vd[None, :]
+    )
+    tl.store(
+        segm_output_ptr + segm_output_offset,
+        acc,
+        mask=v_dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+    )
+    segm_offset = (
+        query_offset_0.to(tl.int64) * (cfg.NUM_QUERY_HEADS * cfg.NUM_SEGMENTS_PER_SEQ)
+        + query_offset_1 * cfg.NUM_SEGMENTS_PER_SEQ
+        + segm_idx
+    )
+    row_mask = query_mask_0 & query_mask_1
+    # a row with no visible key here must not set the row max in reduce_segments
+    M = tl.where(L > 0.0, M, float("-inf"))
+    tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
+    tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
 
 @triton.jit
@@ -1028,6 +1066,7 @@ def kernel_unified_attention(
     # Split-KV (3d grid)
     GRID_3D: tl.constexpr = False,  # bool, (q_block, kv_head, segment) grid
     NUM_SEGMENTS_PER_SEQ: tl.constexpr = 1,  # int
+    PACK_TWO_KV_HEADS: tl.constexpr = False,
     # only used to name the 3d kernel
     num_warps: tl.constexpr = 4,  # int
     waves_per_eu: tl.constexpr = 0,  # int
@@ -1060,7 +1099,23 @@ def kernel_unified_attention(
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
     )
 
-    if GRID_3D:
+    tl.static_assert(
+        not PACK_TWO_KV_HEADS
+        or (
+            GRID_3D
+            and ALL_DECODE
+            and NUM_SEGMENTS_PER_SEQ > 1
+            and BLOCK_M == 16
+            and num_queries_per_kv == 8
+            and HEAD_SIZE == V_HEAD_SIZE == 64
+            and BLOCK_SIZE == TILE_SIZE == 64
+        )
+    )
+    if PACK_TWO_KV_HEADS:
+        q_block_global_idx = tl.program_id(1)
+        kv_head_idx = tl.program_id(0) * 2
+        segm_idx = tl.program_id(2)
+    elif GRID_3D:
         q_block_global_idx = tl.program_id(0)
         kv_head_idx = tl.program_id(1)
         segm_idx = tl.program_id(2)
@@ -1140,6 +1195,37 @@ def kernel_unified_attention(
         # This segment owns no tiles
         if segm_tile_start * TILE_SIZE >= seq_len:
             return
+
+    if PACK_TWO_KV_HEADS:
+        _attention_decode_2h(
+            cfg,
+            segm_output_ptr,
+            segm_max_ptr,
+            segm_expsum_ptr,
+            query_ptr,
+            key_cache_ptr,
+            value_cache_ptr,
+            sink_ptr,
+            block_tables_ptr,
+            seq_idx,
+            kv_head_idx // 2,
+            segm_idx,
+            seq_len,
+            segm_tile_start,
+            tiles_per_segment,
+            scale,
+            q_descale_ptr,
+            k_descale_ptr,
+            v_descale_ptr,
+            block_table_stride,
+            query_stride_0,
+            query_stride_1,
+            stride_k_cache_0,
+            stride_k_cache_1,
+            stride_v_cache_0,
+            stride_v_cache_1,
+        )
+        return
 
     offs_m = tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_SIZE_PADDED)
@@ -1270,6 +1356,206 @@ def kernel_unified_attention(
             FP8_MIN,
             FP8_MAX,
         )
+
+
+@triton.jit
+def _decode_2h_accumulate(
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    block_tables_ptr,
+    pair_idx,
+    seq_idx,
+    seq_len,
+    segm_tile_start,
+    tile_end,
+    qk_scale,
+    block_table_stride,
+    query_stride_0,
+    query_stride_1,
+    stride_k_cache_0,
+    stride_k_cache_1,
+    stride_v_cache_0,
+    stride_v_cache_1,
+    M,
+    ISOLATE_HEADS: tl.constexpr,
+):
+    HD: tl.constexpr = 64
+    TILE: tl.constexpr = 64
+    offs_m = tl.arange(0, 16)
+    offs_d2 = tl.arange(0, 2 * HD)
+    offs_t = tl.arange(0, TILE)
+    q_head = pair_idx * 16 + offs_m
+    q_row_offset = seq_idx * query_stride_0 + q_head[:, None] * query_stride_1
+    if ISOLATE_HEADS:
+        Q = tl.load(query_ptr + q_row_offset + tl.arange(0, HD)[None, :])
+    else:
+        # Block-diagonal Q places each row in its KV head's 64 input columns.
+        own = (offs_d2[None, :] // HD) == (offs_m[:, None] // 8)
+        Q = tl.load(
+            query_ptr + q_row_offset + (offs_d2[None, :] % HD), mask=own, other=0.0
+        )
+
+    L = tl.full([16], 1.0, dtype=tl.float32)
+    acc = tl.zeros([16, 2 * HD], dtype=tl.float32)
+
+    # in-page offsets of the two heads (adjacent in NHD: 128 contiguous bytes a token)
+    kv_head0 = pair_idx * 2
+    if ISOLATE_HEADS:
+        # Put the two heads on the output axis so each score only consumes its
+        # own head's keys. Select the matching group before softmax.
+        offs_t2 = tl.arange(0, 2 * TILE)
+        k_off_page = (
+            (kv_head0 + offs_t2[None, :] // TILE) * HD
+            + tl.arange(0, HD)[:, None]
+            + (offs_t2[None, :] % TILE) * stride_k_cache_1
+        )
+    else:
+        k_off_page = (
+            kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
+        )
+    v_off_page = (
+        kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
+    )  # [64, 128]
+    block_table_offset = seq_idx * block_table_stride
+
+    for j in range(segm_tile_start, tile_end):
+        page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+        K = tl.load(
+            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
+        ).to(Q.dtype)
+        V = tl.load(
+            value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
+        ).to(Q.dtype)
+        scores = tl.dot(Q, K)
+        if ISOLATE_HEADS:
+            scores_by_head = tl.reshape(scores, (16, 2, TILE))
+            scores_even, scores_odd = tl.split(tl.permute(scores_by_head, (0, 2, 1)))
+            scores = tl.where(offs_m[:, None] < 8, scores_even, scores_odd)
+        S = qk_scale * scores
+        if (j + 1) * TILE > seq_len:
+            S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
+        P, M, L, acc = softmax_update(S, M, L, acc)
+        acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
+
+    return M, L, acc
+
+
+@triton.jit
+def _attention_decode_2h(
+    cfg,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    sink_ptr,
+    block_tables_ptr,
+    seq_idx,
+    pair_idx,
+    segm_idx,
+    seq_len,
+    segm_tile_start,
+    tiles_per_segment,
+    scale,
+    q_descale_ptr,
+    k_descale_ptr,
+    v_descale_ptr,
+    block_table_stride,
+    query_stride_0,
+    query_stride_1,
+    stride_k_cache_0,
+    stride_k_cache_1,
+    stride_v_cache_0,
+    stride_v_cache_1,
+):
+    """Compute two adjacent heads; replay a segment if its exp-sum contains NaN."""
+    HD: tl.constexpr = 64
+    tile_end = tl.minimum(segm_tile_start + tiles_per_segment, cdiv_fn(seq_len, 64))
+    qk_scale = scale * cfg.RCP_LN2
+
+    offs_m = tl.arange(0, 16)
+    q_head = pair_idx * 16 + offs_m
+    query_mask = tl.full((16,), True, tl.int1)
+    initial_max = initial_row_max(cfg, sink_ptr, q_head, query_mask, segm_idx)
+    if q_descale_ptr is not None:
+        qk_scale = qk_scale * tl.load(q_descale_ptr)
+    if k_descale_ptr is not None:
+        qk_scale = qk_scale * tl.load(k_descale_ptr)
+    out_factor: tl.float32 = 1.0
+    if v_descale_ptr is not None:
+        out_factor = tl.load(v_descale_ptr)
+
+    M, L, acc = _decode_2h_accumulate(
+        query_ptr,
+        key_cache_ptr,
+        value_cache_ptr,
+        block_tables_ptr,
+        pair_idx,
+        seq_idx,
+        seq_len,
+        segm_tile_start,
+        tile_end,
+        qk_scale,
+        block_table_stride,
+        query_stride_0,
+        query_stride_1,
+        stride_k_cache_0,
+        stride_k_cache_1,
+        stride_v_cache_0,
+        stride_v_cache_1,
+        initial_max,
+        False,
+    )
+    # A live NaN in QK makes its row's online exp-sum NaN through the end of
+    # the segment. Replay those segments with head-local scores before storing.
+    has_nan = tl.max((L != L).to(tl.int32), axis=0)  # noqa: PLR0124
+    if has_nan:
+        M, L, acc = _decode_2h_accumulate(
+            query_ptr,
+            key_cache_ptr,
+            value_cache_ptr,
+            block_tables_ptr,
+            pair_idx,
+            seq_idx,
+            seq_len,
+            segm_tile_start,
+            tile_end,
+            qk_scale,
+            block_table_stride,
+            query_stride_0,
+            query_stride_1,
+            stride_k_cache_0,
+            stride_k_cache_1,
+            stride_v_cache_0,
+            stride_v_cache_1,
+            initial_max,
+            True,
+        )
+
+    # Keep each row's own value-head half before writing the shared partial layout.
+    acc3 = tl.reshape(acc, (16, 2, HD))
+    sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
+    out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
+    token_rows = tl.full((16,), seq_idx, tl.int32)
+    store_partial(
+        cfg,
+        out,
+        M,
+        L,
+        segm_output_ptr,
+        segm_max_ptr,
+        segm_expsum_ptr,
+        segm_idx,
+        out_factor,
+        token_rows,
+        q_head,
+        tl.arange(0, HD),
+        tl.full((HD,), True, tl.int1),
+        query_mask,
+        query_mask,
+    )
 
 
 _reduce_segments_repr = make_kernel_repr(

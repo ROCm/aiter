@@ -171,6 +171,8 @@ In unified attention configs, flag:
 - A change to the `DT` fallback order (`DT_<q>_<k>_<v>`, `DT_<q>_<k>`,
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
+- A new `attn_decode_2h` section on an arch without measurements there. The
+  section alone turns the two-head constexpr mode on for that arch.
 
 In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
 

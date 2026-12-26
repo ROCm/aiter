@@ -297,8 +297,9 @@ an arch that runs the GQA decode kernel needs the `v1_w_dot` entry.
 `get_unified_attention_config(op, params, backend)` in
 `utils/unified_attention_utils.py` reads
 `<arch>/<backend>/attention/unified_attention/DEFAULT.json`. The file has one
-table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
-`"schema"` that gives the axes of each table, in order.
+table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`, and on gfx1250
+Triton `attn_decode_2h`) and a `"schema"` that gives the axes of each table, in
+order.
 
 - The gfx950 and gfx942 Triton files also have `attn_2d_deterministic`. Deterministic
   prefill (`deterministic=True`, `max_seqlen_q > 1`) uses it in place of
@@ -321,6 +322,14 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
+
+Triton `attn_decode_2h` supplies `BLOCK_M`, `num_warps`, `num_stages` and
+`waves_per_eu` for the `PACK_TWO_KV_HEADS` mode of `kernel_unified_attention`.
+Its schema is `DT`, and the section itself is the arch's opt-in. It requires
+all-decode with multiple segments, GQA 8, head size 64, page = tile = 64,
+even KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q and at most 65535 slots.
+Windows, softcap, ALiBi, qq_bias, bidirectional query blocks and output scale
+use the ordinary mode. gfx1250 opts in; gfx1250-strict intentionally stays off.
 
 ## Autotune
 
