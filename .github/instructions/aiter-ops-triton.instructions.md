@@ -363,9 +363,9 @@ All weight and scale shuffles are in `utils/shuffle.py`. Flag:
   through the benchmarks. Flag a timer, a CUDA graph, input generation or a
   kernel launch in `utils/_triton/tuning/`. They go in the benchmark's
   `make_bench_case` and in `RotatingBufferBench`.
-- Flag a GEMM benchmark that a `kernels.py` entry uses when its
-  `make_bench_case` does not take a config, or when its CLI times the kernel
-  with other code than `make_bench_case`.
+- Flag a GEMM benchmark that a `kernels.py` entry uses when the `launch` that
+  its `make_bench_case` returns does not take `config` as its first argument,
+  or when its CLI times the kernel with other code than `make_bench_case`.
 
 ## Keep the docs current
 
