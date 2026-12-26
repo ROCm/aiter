@@ -11,7 +11,10 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16_atomic import (
 )
 from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.gemm_config_utils import add_default_gemm_config_params
+from aiter.ops.triton.utils.gemm_config_utils import (
+    add_default_gemm_config_params,
+    compute_splitk_params,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -74,9 +77,12 @@ def gemm_a16w16_atomic_(
         config, _ = _get_config(M, N, K)
     else:
         config = deserialize_str(config)
-    # Caller-supplied configs may omit NUM_KSPLIT/cache_modifier; backfill
-    # with the canonical defaults (the shipped JSONs always carry both).
     add_default_gemm_config_params(config)
+    if config["NUM_KSPLIT"] == 1:
+        config["SPLITK_BLOCK_SIZE"] = K
+    else:
+        # Align each split to whole K blocks so adjacent splits do not overlap.
+        compute_splitk_params(config, K)
 
     if accumulate:
         assert y is not None, "accumulate=True adds into a caller-provided y"
@@ -92,9 +98,6 @@ def gemm_a16w16_atomic_(
         * triton.cdiv(N, META["BLOCK_SIZE_N"])
         * META["NUM_KSPLIT"],
     )
-    # NOTE: if k split doesnt divide K evenly, this will waste compute
-    SPLITK_BLOCK_SIZE = triton.cdiv(K, config["NUM_KSPLIT"])
-    config["SPLITK_BLOCK_SIZE"] = SPLITK_BLOCK_SIZE
     _gemm_a16_w16_atomic_kernel[grid](
         x,
         w,
