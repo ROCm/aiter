@@ -2676,6 +2676,64 @@ def test_qk_norm_rope_cache_block_quant(
     return ret
 
 
+def test_block_quant_last_token_on_new_page(dtype=torch.bfloat16, eps=1e-6):
+    """A sequence that starts mid-page and ends on the first slot of the next page:
+    its last token is alone on that page and must still be processed."""
+    num_tokens, page_size, num_blocks = 2, 16, 2
+    num_heads_q, num_heads_k, num_heads_v, head_size = 2, 1, 1, 64
+    x = 16 // dtype.itemsize
+    dev = "cuda"
+    num_heads = num_heads_q + num_heads_k + num_heads_v
+    qkv = torch.randn((num_tokens, num_heads * head_size), dtype=dtype, device=dev)
+    qw = torch.randn(head_size, dtype=dtype, device=dev)
+    kw = torch.randn(head_size, dtype=dtype, device=dev)
+    cos_sin = torch.randn((8, head_size), dtype=dtype, device=dev)
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=dev)
+    slot_mapping = torch.tensor(
+        [page_size - 1, page_size], dtype=torch.int64, device=dev
+    )
+    cu_q_len = torch.tensor([0, num_tokens], dtype=torch.int64, device=dev)
+    k_cache = torch.zeros(
+        (num_blocks, num_heads_k, head_size // x, page_size, x), dtype=dtype, device=dev
+    )
+    v_cache = torch.zeros(
+        (num_blocks, num_heads_v, page_size // x, head_size, x), dtype=dtype, device=dev
+    )
+    k_scale = torch.zeros((num_blocks, num_heads_k), dtype=torch.float32, device=dev)
+    v_scale = torch.zeros((num_blocks, num_heads_v), dtype=torch.float32, device=dev)
+    args = (qkv, qw, kw, cos_sin, positions, num_tokens)
+    args += (num_heads_q, num_heads_k, num_heads_v, head_size, False, eps)
+
+    ref, _ = run_torch_qk_norm_rope_cache_block_quant_shuffle(
+        *args,
+        k_cache.clone(),
+        v_cache.clone(),
+        k_scale.clone(),
+        v_scale.clone(),
+        slot_mapping,
+        "auto",
+    )
+    out, _ = run_aiter_qk_norm_rope_cache_block_quant_shuffle(
+        *args,
+        k_cache,
+        v_cache,
+        slot_mapping,
+        cu_q_len,
+        "auto",
+        k_scale,
+        v_scale,
+    )
+    for name, want, got in zip(("q", "k", "v", "k_cache", "v_cache"), ref, out):
+        err = checkAllclose(
+            want.reshape(got.shape).float(),
+            got.float(),
+            rtol=1e-2,
+            atol=0.05,
+            msg=f"last token on a new page: {name}",
+        )
+        assert err == 0, f"{name} differs from the reference"
+
+
 def test_mixed_prefill_decode_block_quant(
     dtype,
     num_heads_q,
@@ -3990,6 +4048,7 @@ parser.add_argument(
 if __name__ == "__main__":
     args = parser.parse_args()
     max_positions = args.max_positions
+    test_block_quant_last_token_on_new_page()
     df = []
     # rope
     block_df = []
