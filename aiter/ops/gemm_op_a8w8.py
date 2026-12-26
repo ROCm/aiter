@@ -36,6 +36,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .asm import gemm_a8w8_small_m as _small_m
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -2382,6 +2383,11 @@ def _gemm_a8w8_blockscale_native(
                 splitK=0,
                 kernelName=_batch_invariant_ck_kernel(m),
             )
+    small_m = _small_m.gemm_a8w8_blockscale_small_m_max_rows(n, k)
+    if m <= small_m and dtype == dtypes.bf16:
+        Y = _small_m.gemm_a8w8_blockscale_small_m(XQ, WQ, x_scale, w_scale)
+        if Y is not None:
+            return Y
     tuned_file = (
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_GROUP32_FILE
         if is_group32
