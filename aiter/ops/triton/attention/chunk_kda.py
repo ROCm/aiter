@@ -236,9 +236,7 @@ def chunk_kda_walk(
             else None
         )
         num_slots = N
-    state_dtypes = (
-        (torch.float32, torch.bfloat16) if _ARCH == "gfx950" else (torch.float32,)
-    )
+    state_dtypes = (torch.float32, torch.bfloat16)
     for s in (state_in, state_out):
         if s is not None:
             assert (
@@ -405,7 +403,8 @@ def chunk_kda(
         scale: q scale, K**-0.5 if None.
         out: [1, T, H, 128] output, may alias v; allocated if None.
         initial_state: [N, H, V, K] start state, zeros if None. The Gluon path accepts
-            fp32, or bf16 on gfx950. Other archs use the Triton dtype contract.
+            fp32 or bf16; it keeps the state in fp32 and rounds a bf16 state to nearest
+            even on store. Other archs use the Triton dtype contract.
         output_final_state: return a new [N, H, V, K] final state with initial_state's
             dtype, or fp32 without initial_state.
         state_cache: [slots, H, V, K] state, with the same dtype limits as
