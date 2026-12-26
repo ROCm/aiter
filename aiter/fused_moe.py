@@ -981,6 +981,168 @@ def _can_use_bf16_g1u1_small_m_direct(
     )
 
 
+# gfx942 one-token fp8 per-1x128 MoE (DeepSeek-V3/R1 TP8 shard) in two prebuilt kernels;
+# AITER_FP8_BS_M1_DIRECT=0 keeps the 2-stage CK path; a temporary rollback, to go after a release.
+_FP8_BS_M1_DIRECT_ENABLED = os.environ.get("AITER_FP8_BS_M1_DIRECT", "1") == "1"
+_FP8_BS_M1_MODEL_DIM = 7168
+_FP8_BS_M1_INTER_DIM = 256
+_FP8_BS_M1_TOPK = 9
+_FP8_BS_M1_SPLIT_K = 4
+_FP8_BS_M1_WORKSPACE: dict = {}
+
+
+def _fp8_blockscale_m1_workspace(device: torch.device):
+    # One set per stream; None if a graph capture would have to create it.
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    ws = _FP8_BS_M1_WORKSPACE.get(key)
+    if ws is None and not torch.cuda.is_current_stream_capturing():
+        ws = (
+            torch.empty(
+                _FP8_BS_M1_TOPK * _FP8_BS_M1_INTER_DIM, dtype=dtypes.bf16, device=device
+            ),
+            torch.empty(
+                _FP8_BS_M1_TOPK * 16 * _FP8_BS_M1_SPLIT_K * 32,
+                dtype=dtypes.fp32,
+                device=device,
+            ),
+            torch.zeros(_FP8_BS_M1_TOPK * 16, dtype=dtypes.i32, device=device),
+        )
+        _FP8_BS_M1_WORKSPACE[key] = ws
+    return ws
+
+
+def _fused_moe_fp8_blockscale_m1_direct(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    output: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if output is None:
+        output = torch.empty(
+            (1, _FP8_BS_M1_MODEL_DIM), dtype=dtypes.bf16, device=hidden_states.device
+        )
+    act_ws, part_ws, tick_ws = _fp8_blockscale_m1_workspace(hidden_states.device)
+    from aiter.ops.asm.fmoe_fp8_bs_m1 import fmoe_fp8_bs_m1
+
+    fmoe_fp8_bs_m1(
+        output,
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_ids,
+        topk_weight,
+        act_ws,
+        part_ws,
+        tick_ws,
+    )
+    return output
+
+
+def _fp8_blockscale_m1_shuffle_ok(weight: torch.Tensor) -> bool:
+    return (
+        getattr(weight, "is_shuffled", False)
+        and getattr(weight, "aiter_shuffle_layout", (16, 16)) == (16, 16)
+        and not getattr(weight, "gate_up_interleave", False)
+        and not getattr(weight, "aiter_shuffle_is_guinterleave", False)
+    )
+
+
+def _can_use_fp8_blockscale_m1_direct(
+    *,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    activation: ActivationType,
+    quant_type: QuantType,
+    dtype: torch.dtype,
+    doweight_stage1: bool,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    num_local_tokens: torch.Tensor | None,
+    moe_sorting_dispatch_policy: int,
+    expert_mask: torch.Tensor | None,
+    hidden_pad: int,
+    intermediate_pad: int,
+    bias1: torch.Tensor | None,
+    bias2: torch.Tensor | None,
+    splitk: int,
+    swiglu_limit: float | None,
+    beta: float | None,
+    linear_beta: float | None,
+    gate_mode,
+    stage2_scatter,
+    deterministic: bool,
+    herd_topk: int,
+    w1_global_scale: torch.Tensor | None,
+    w2_global_scale: torch.Tensor | None,
+) -> bool:
+    if not _FP8_BS_M1_DIRECT_ENABLED or w1_scale is None or w2_scale is None:
+        return False
+    D, I_, K = _FP8_BS_M1_MODEL_DIM, _FP8_BS_M1_INTER_DIM, _FP8_BS_M1_TOPK
+    E = w1.shape[0]
+    return (
+        quant_type == QuantType.per_1x128
+        and get_gfx_runtime() == "gfx942"
+        and get_cu_num() == 304
+        and moe_sorting_dispatch_policy in (0, 2)
+        and activation == ActivationType.Silu
+        and dtype == dtypes.bf16
+        and hidden_states.dtype == dtypes.bf16
+        and tuple(hidden_states.shape) == (1, D)
+        and topk_ids.dtype == dtypes.i32
+        and tuple(topk_ids.shape) == (1, K)
+        and topk_weight.dtype == dtypes.fp32
+        and tuple(topk_weight.shape) == (1, K)
+        and w1.dtype == dtypes.fp8
+        and w2.dtype == dtypes.fp8
+        and tuple(w1.shape) == (E, 2 * I_, D)
+        and tuple(w2.shape) == (E, D, I_)
+        and w1_scale.dtype == dtypes.fp32
+        and w2_scale.dtype == dtypes.fp32
+        and w1_scale.numel() == E * (2 * I_ // 128) * (D // 128)
+        and w2_scale.numel() == E * (D // 128) * (I_ // 128)
+        and hidden_states.is_cuda
+        and all(
+            t.is_contiguous() and t.device == hidden_states.device
+            for t in (hidden_states, topk_ids, topk_weight, w1, w2, w1_scale, w2_scale)
+        )
+        and all(t.data_ptr() % 16 == 0 for t in (hidden_states, w1, w2))
+        and _fp8_blockscale_m1_shuffle_ok(w1)
+        and _fp8_blockscale_m1_shuffle_ok(w2)
+        and a1_scale is None
+        and a2_scale is None
+        and expert_mask is None
+        and num_local_tokens is None
+        and hidden_pad == 0
+        and intermediate_pad == 0
+        and bias1 is None
+        and bias2 is None
+        and splitk in (0, 1)
+        and swiglu_limit in (None, 0, float("inf"))
+        and beta is None
+        and linear_beta is None
+        and gate_mode in (None, GateMode.SEPARATED, GateMode.SEPARATED.value)
+        and stage2_scatter is None
+        and not doweight_stage1
+        and not deterministic
+        and not herd_topk
+        and w1_global_scale is None
+        and w2_global_scale is None
+        and _fp8_blockscale_m1_workspace(hidden_states.device) is not None
+    )
+
+
 # Version 2: v1 ended at `deterministic`; v2 adds `w1_global_scale` and
 # `w2_global_scale`, which turn fp4x2 weights from MXFP4 into NVFP4. A v1
 # provider built for 40 arguments cannot bind 42, and a forwarder that binds
@@ -1619,6 +1781,71 @@ def _fused_moe_impl(
             topk_weight,
             topk_ids,
             dtype=dtype,
+            output=output,
+        )
+
+    if (
+        M == 1
+        and inter_dim == _FP8_BS_M1_INTER_DIM
+        and model_dim == _FP8_BS_M1_MODEL_DIM
+        and quant_type == QuantType.per_1x128
+        and block_size_M is None
+        and not _enforce_metadata_block_size
+        and all(
+            x is None
+            for x in (
+                quant_dtype_a,
+                quant_dtype_a2,
+                _q_dtype_a,
+                _metadata_transform,
+                _metadata_config_file,
+                _stage1_extra_args,
+                _stage2_extra_args,
+                _stage2_override,
+                _config_shape,
+            )
+        )
+        and _can_use_fp8_blockscale_m1_direct(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weight=topk_weight,
+            topk_ids=topk_ids,
+            activation=activation,
+            quant_type=quant_type,
+            dtype=dtype,
+            doweight_stage1=doweight_stage1,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            num_local_tokens=num_local_tokens,
+            moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+            expert_mask=expert_mask,
+            hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
+            bias1=bias1,
+            bias2=bias2,
+            splitk=splitk,
+            swiglu_limit=swiglu_limit,
+            beta=beta,
+            linear_beta=linear_beta,
+            gate_mode=gate_mode,
+            stage2_scatter=stage2_scatter,
+            deterministic=deterministic,
+            herd_topk=herd_topk,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
+        )
+    ):
+        return _fused_moe_fp8_blockscale_m1_direct(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            w1_scale,
+            w2_scale,
             output=output,
         )
 
