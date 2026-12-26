@@ -29,6 +29,8 @@ import torch
 from flydsl.expr import as_ir_value, const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from .fmha_batch_prefill.fmha_batch_prefill_config import CONFIGS, wave_ballot
 from .tensor_shim import torch_to_fx_dtype
 
@@ -44,6 +46,7 @@ THREADS = NUM_WAVES * WAVE
 RESCALE_LOG2 = 0.0
 
 
+@aot_factory("fmha_batch_prefill_fwd")
 @functools.cache
 def build_batch_prefill(
     num_heads: int,
