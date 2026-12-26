@@ -55,6 +55,10 @@ void h32_kernel(mqa_logits_mxfp4_kargs k) {
     float weight_scale = k.weight_scale;
     int tpb_shift = k.tpb_shift;
     pin_sgpr(num_rows); pin_sgpr(weight_scale); pin_sgpr(tpb_shift);
+    int kv_block_units = (int)k.kv_block_units;
+    pin_sgpr(kv_block_units);
+    const bool blocked = kv_block_units != 0;
+    const opus::u64_t block_bytes = (opus::u64_t)(opus::u32_t)kv_block_units * 512u;
     // This CTA's group and tile range: a schedule record, or worked out here.
     mqa_work wk;
     if (!mqa_assign<T::ROWS_PER_CTA, TK, T::GATHER, SCHED>(k, lane, wk)) return;   // CTA-uniform
@@ -144,21 +148,52 @@ void h32_kernel(mqa_logits_mxfp4_kargs k) {
             // padded with anything; clamped into the pool, each reads a real page, whose keys
             // are then never stored. Unsigned, so a negative id clamps too.
             int ids[T::TILE_PAGES];
+            int kids[T::TILE_PAGES];
             opus::static_for<T::TILE_PAGES>([&](auto i) {
                 const opus::u32_t id = (opus::u32_t)wds[i.value];
                 ids[i.value] = (int)(id < last_page ? id : last_page);
+                const opus::u32_t lp = (opus::u32_t)ids[i.value];
+                kids[i.value] = blocked ? (int)((lp >> tpb_shift) * (opus::u32_t)kv_block_units +
+                                                (lp & (opus::u32_t)tpb_mask))
+                                        : ids[i.value];
             });
             auto gd = kvg_d0;
             gd.set_lds_addr((opus::u32_t)kv_lds_base + stage);
-            gd.groups23.group2 = opus::impl::tdm_sgpr4{ids[0], ids[1], ids[2], ids[3]};
-            gd.groups23.group3 = opus::impl::tdm_sgpr4{ids[4], ids[5], ids[6], ids[7]};
+            gd.groups23.group2 = opus::impl::tdm_sgpr4{kids[0], kids[1], kids[2], kids[3]};
+            gd.groups23.group3 = opus::impl::tdm_sgpr4{kids[4], kids[5], kids[6], kids[7]};
             KvgWin::async_load(gd);
+            // Blocked scale pages are not one stride apart, so they are read per lane; a SCALE_TDM
+            // instance still issues its gather (of page 0) so every tile counts the same TDM ops.
+            auto blocked_scales = [&]() {
+                opus::static_for<NT / 2>([&](auto uc) {
+                    constexpr int u = uc.value;
+                    const int key = u * 2 * T::MMA_N + lane;
+                    int pid = ids[0];
+                    opus::static_for<T::TILE_PAGES>([&](auto i) {
+                        int id = ids[i.value];
+                        pin_sgpr(id);
+                        pid = (key >> 3) == i.value ? id : pid;
+                    });
+                    const opus::u32_t lp = (opus::u32_t)pid;
+                    kvs_ring[slot][u] = *reinterpret_cast<const int*>(
+                        reinterpret_cast<const D_BYTE*>(k.ptr_kv_scale) +
+                        (lp >> tpb_shift) * block_bytes +
+                        (size_t)(lp & (opus::u32_t)tpb_mask) * PAGE_SCL_BYTES +
+                        (key & 7) * T::SCALE_BYTES_PER_DWORD);
+                });
+            };
             if constexpr (T::SCALE_TDM) {
                 auto gs = kvsg_d0;
                 gs.set_lds_addr((opus::u32_t)kvs_lds_base + stage);
-                gs.groups23.group2 = opus::impl::tdm_sgpr4{ids[0], ids[1], ids[2], ids[3]};
-                gs.groups23.group3 = opus::impl::tdm_sgpr4{ids[4], ids[5], ids[6], ids[7]};
+                const int z = 0;
+                gs.groups23.group2 = blocked ? opus::impl::tdm_sgpr4{z, z, z, z}
+                                             : opus::impl::tdm_sgpr4{ids[0], ids[1], ids[2], ids[3]};
+                gs.groups23.group3 = blocked ? opus::impl::tdm_sgpr4{z, z, z, z}
+                                             : opus::impl::tdm_sgpr4{ids[4], ids[5], ids[6], ids[7]};
                 KvsgWin::async_load(gs);
+                if (blocked) blocked_scales();
+            } else if (blocked) {
+                blocked_scales();
             } else {
                 // lane L, half u: key 32u + L, in page (32u + L) / 8 of the tile -- a select over
                 // the eight scalar ids, then the key's dword within that page's 32 B
@@ -182,26 +217,28 @@ void h32_kernel(mqa_logits_mxfp4_kargs k) {
             }
             return;
         }
+        const opus::u32_t sub_row = (opus::u32_t)((chunk_start + t) & tpb_mask) * TK;
+        const opus::u64_t blk = blocked ? (opus::u64_t)(opus::u32_t)wds[0] * block_bytes : 0u;
         const opus::u32_t row0 =
-            (((opus::u32_t)wds[0] << tpb_shift) + (opus::u32_t)((chunk_start + t) & tpb_mask)) * TK;
+            blocked ? sub_row : (((opus::u32_t)wds[0] << tpb_shift) * TK + sub_row);
         const opus::u32_t origin = row0 + tdm_piece * T::TDM_ROWS;
         {
             auto d = kv_d0;
             d.set_lds_addr((opus::u32_t)kv_lds_base + stage);
-            d.set_global_addr(kv_g + (opus::u64_t)origin * T::TOKEN_BYTES);
+            d.set_global_addr(kv_g + blk + (opus::u64_t)origin * T::TOKEN_BYTES);
             KvWin::async_load(d);
         }
         if constexpr (T::SCALE_TDM) {
             auto d = kvs_d0;
             d.set_lds_addr((opus::u32_t)kvs_lds_base + stage);
-            d.set_global_addr(kvs_g + (opus::u64_t)origin * T::SCALE_BYTES_PER_DWORD);
+            d.set_global_addr(kvs_g + blk + (opus::u64_t)origin * T::SCALE_BYTES_PER_DWORD);
             KvsWin::async_load(d);
         } else {
             // lane L, half u: key 32u + L of the tile, i.e. n-tiles 2u (low lanes) and 2u+1 (high)
             opus::static_for<NT / 2>([&](auto uc) {
                 constexpr int u = uc.value;
                 kvs_ring[slot][u] = *reinterpret_cast<const int*>(
-                    reinterpret_cast<const D_BYTE*>(k.ptr_kv_scale) +
+                    reinterpret_cast<const D_BYTE*>(k.ptr_kv_scale) + blk +
                     ((size_t)(row0 + u * 2 * T::MMA_N + lane)) * T::SCALE_BYTES_PER_DWORD);
             });
         }
@@ -214,10 +251,13 @@ void h32_kernel(mqa_logits_mxfp4_kargs k) {
         const int stage_dw = slot * T::LDS_STAGE_BYTES / DW;
         opus::static_for<NT / 2>([&](auto uc) {
             constexpr int u = uc.value;
-            if constexpr (T::SCALE_TDM)
-                kvs[u] = opus::load<1>(
-                    s_dw, stage_dw + T::lds_scale_byte(u * 2 * T::MMA_N) / DW + lane)[0];
-            else
+            if constexpr (T::SCALE_TDM) {
+                if (T::GATHER && blocked)
+                    kvs[u] = kvs_ring[slot][u];
+                else
+                    kvs[u] = opus::load<1>(
+                        s_dw, stage_dw + T::lds_scale_byte(u * 2 * T::MMA_N) / DW + lane)[0];
+            } else
                 kvs[u] = kvs_ring[slot][u];
         });
         opus::static_for<NT>([&](auto ntc) {

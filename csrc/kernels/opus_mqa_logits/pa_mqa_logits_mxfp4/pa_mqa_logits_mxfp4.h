@@ -70,6 +70,9 @@ struct mqa_logits_mxfp4_kargs {
     int cta_target;                           // Free: the split's target CTA count
     int prefill_parts;                        // Prefill: pieces a group is cut into
     unsigned kv_last_row;                     // the KV plane's last key a 32-bit row reaches
+    // 0: contiguous planes. Else the planes sit in blocks kv_block_units * 512 B apart: a table
+    // entry is one block, a gathered page p is page p & (2^tpb_shift - 1) of block p >> tpb_shift.
+    unsigned kv_block_units;
 };
 static_assert(sizeof(mqa_logits_mxfp4_kargs) == 128, "kargs past 128 B are not preloaded");
 
@@ -200,4 +203,5 @@ void mqa_logits_mxfp4_launch(int64_t q,
                              int prefill_parts,
                              int grid,
                              int device,
-                             int64_t stream);
+                             int64_t stream,
+                             int64_t kv_block_bytes);
