@@ -52,7 +52,7 @@ def silu_and_mul_mxfp8(
     values (amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE), so the
     result is bit for bit ``silu_and_mul`` followed by that quant. Unlike
     ``silu_and_mul_quant`` (FP32 scale of the FP32 product) the scale is E8M0.
-    gfx950 only.
+    gfx950 and gfx1250 only.
     """
 
 
