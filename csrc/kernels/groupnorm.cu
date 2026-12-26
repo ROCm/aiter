@@ -157,7 +157,9 @@ __device__ void groupnorm_kernel_down(uint32_t num_groups, uint32_t num_channels
     }
     __syncthreads();
     float mean = smem[0].mean / inner_size;
-    float var = smem[0].var / inner_size - mean * mean;
+    // E[x^2] - E[x]^2 can round below zero for (near-)constant groups, and
+    // rsqrt(var + epsilon) would then return NaN. The variance is never negative.
+    float var = fmaxf(smem[0].var / inner_size - mean * mean, 0.0f);
     float rstd = rsqrt(var + epsilon);
 
     if(align4) {
