@@ -200,18 +200,29 @@ def _launch_mha_v4_bf16(
         or (not fp8_v and 1536 <= n <= 75600)
         or (q_tile == 64 and 4096 <= n <= 8192)
     )
+    # Keep the dense opt-in independent of the sparse accuracy tradeoff.
+    fused_flag = (
+        "AITER_MHA_V4_SPARSE_FUSED_SOFTMAX"
+        if lut is not None
+        else "AITER_MHA_V4_FUSED_SOFTMAX"
+    )
     fused_softmax = (
         fp8_v
-        and lut is None
+        and pooled is None
+        and not range_cols
         and kv_splits == 1
         and seqlens_k is None
         and not causal_block
         and not thd
-        and os.getenv("AITER_MHA_V4_FUSED_SOFTMAX") == "1"
+        and os.getenv(fused_flag) == "1"
     )
     # The pooled pass increases register pressure. With many heads,
     # smaller workgroups can reuse LDS for both K and V.
-    if fused_softmax:
+    if fused_softmax and lut is not None:
+        # A workgroup must not span two logical mask rows.
+        width = 32 if q_tile == 64 and (not scaled_qk or n >= 24576) else 64
+        tile = (min(q_tile, 128 if n % 64 else 256), width, 16, 2)
+    elif fused_softmax:
         tile = (128 if n % 64 else 256, 64, 16, 2)
     elif (
         d == 256

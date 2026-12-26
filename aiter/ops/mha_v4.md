@@ -17,6 +17,12 @@ one KV split, no per-batch key lengths, E4M3 V and BF16, E4M3 or INT8 Q/K.
 It accepts MHA and GQA with 2, 4, 8 or 16 query heads per KV head. Other
 cases keep their existing kernels.
 
+For block-sparse BSHD, use `AITER_MHA_V4_SPARSE_FUSED_SOFTMAX=1` separately.
+The same operand and head restrictions apply. Each mask row starts at its
+first selected key block. Empty rows return zero output and negative infinite
+LSE. The 64x64, 256x64 and 256x128 masks are supported. Sol-Attn keeps
+online softmax.
+
 The first tile seeds a frozen log2 reference. When a tile exceeds it by more
 than 32 bits, both running sums are rescaled by the same power of two.
 For floating-point Q/K, the WMMA accumulator carries the exponential bias and
@@ -25,6 +31,9 @@ applies both after the integer dot. A BF16 Schraudolph proxy is narrowed to
 E4M3 with a power-of-two scale per row per tile. WMMA consumes the rounded P
 for both PV and the row sum. Only the reference adjustment is exact. Both
 the output and the returned LSE can incur additional approximation error.
+For a sparse row with a single selected key, normalization cancels the
+probability scale in the output but the approximate LSE can still differ
+from the exact logit. Leave sparse fusion off if accurate LSE is required.
 
 ## Scope
 

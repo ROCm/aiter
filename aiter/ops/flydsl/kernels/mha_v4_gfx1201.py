@@ -113,7 +113,7 @@ def build_mha_v4(
         BLOCK_SIZE, head_dim, BLOCK_N, vec
     )
     NUM_CHUNKS = BLOCK_N * THREADS_PER_ROW
-    SHIFT_INDEX = 2 + D_CHUNKS + NUM_V
+    SHIFT_INDEX = 2 + D_CHUNKS + (0 if SPARSE else NUM_V)
     # For zero or negative scales, scale before applying the tail mask
     # and finding the row maximum. Keep -inf sentinels unscaled.
     JENSEN = jensen
@@ -629,10 +629,16 @@ def build_mha_v4(
 
             # Seed QK with the row offset in accumulator units. With INT8
             # the accumulator is integral, so apply the bias after the dot.
-            if const_expr(FUSED_SOFTMAX and not int8_qk):
-                anchor = (fx.Int64(kv_block_start) == fx.Int64(0)).select(
-                    c_zero_f, m_running
+            if const_expr(FUSED_SOFTMAX):
+                # A sparse row can begin at any selected column. Use the
+                # accumulated mass to identify its first nonempty step.
+                first_tile = (
+                    l_running == c_zero_f
+                    if const_expr(SPARSE)
+                    else fx.Int64(kv_block_start) == fx.Int64(0)
                 )
+                anchor = first_tile.select(c_zero_f, m_running)
+            if const_expr(FUSED_SOFTMAX and not int8_qk):
                 den = (
                     _fmax(score_scale, c_zero_f - score_scale) < fx.Float32(1.0e-20)
                 ).select(c_one_f, score_scale)
@@ -646,9 +652,6 @@ def build_mha_v4(
             else:
                 s_raw = scores(q_b_packs, SCALED_QK)
             if const_expr(FUSED_SOFTMAX and int8_qk):
-                anchor = (fx.Int64(kv_block_start) == fx.Int64(0)).select(
-                    c_zero_f, m_running
-                )
                 bias_i = (fx.Float32(126.94202) - anchor) / c_sm_scale_log2e
                 for r in range_constexpr(NUM_S_VALS):
                     s_raw[r] = fx.math.fma(s_raw[r], score_scale, bias_i)
@@ -743,13 +746,11 @@ def build_mha_v4(
             if const_expr(FUSED_SOFTMAX):
                 # Frozen base-2 reference and whole-bit rollback, adapted
                 # from arXiv:2611.09225, Sec. 4 for unscaled RDNA4 WMMA.
-                first_tile = fx.Int64(kv_block_start) == fx.Int64(0)
-                reference = first_tile.select(c_zero_f, m_running)
                 top = row_max * c_sm_scale_log2e - fx.Float32(126.94202)
                 shift_m = (first_tile | (top > fx.Float32(32.0))).select(
                     fx.Float32(fx.math.ceil(top)), c_zero_f
                 )
-                m_new_raw = reference + shift_m
+                m_new_raw = anchor + shift_m
                 # Carry both sums in this tile's units. Bounding the shift
                 # at -48 keeps the previous numerator in FP32 range even
                 # for 2**31 keys, 32 bits of growth and |V| up to 448.
