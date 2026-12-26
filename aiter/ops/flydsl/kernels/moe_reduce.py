@@ -25,7 +25,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import T
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .kernels_common import ceildiv
 from .mxfp4_gemm_common import (

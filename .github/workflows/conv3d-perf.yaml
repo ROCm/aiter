@@ -62,7 +62,7 @@ jobs:
             "$GITHUB_SHA" "$GITHUB_REF" "$PHYSICAL_GPU" "$DOCKER_IMAGE" > "$root/logs/dispatch.txt"
 
       - name: Checkout the dispatched commit without persistent credentials
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           path: conv3d-perf-src-${{ github.run_id }}-${{ github.run_attempt }}
@@ -81,6 +81,15 @@ jobs:
           else
             echo 'No registry credentials supplied; using the public CI image.'
           fi
+
+      - name: Checkout Docker pull helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/pull-docker-image
+            .github/scripts/docker_pull_with_retry.sh
+          path: aiter-ci-actions
 
       - name: Write workflow-local read-only GPU sampler and workload
         run: |
@@ -186,6 +195,11 @@ jobs:
           exec timeout --signal=TERM --kill-after=30s 60m python -u op_tests/test_flydsl_conv_implicit.py --mode perf
           SH
 
+      - name: Pull Conv3d perf image
+        uses: ./aiter-ci-actions/.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Start only this run's bounded container using the CI device convention
         timeout-minutes: 10
         run: |
@@ -200,9 +214,8 @@ jobs:
             gid=$(getent group "$group" | cut -d: -f3)
             [[ -z "$gid" ]] || groups+=(--group-add "$gid")
           done
-          docker pull "$DOCKER_IMAGE"
           docker image inspect "$DOCKER_IMAGE" --format '{{json .RepoDigests}}' > "$RUN_ROOT/logs/image-digests.json"
-          cid=$(docker run -d --name "$OWNER" --label "aiter.conv3d-perf.owner=$OWNER" \
+          cid=$(docker run -d --pull=never --name "$OWNER" --label "aiter.conv3d-perf.owner=$OWNER" \
             --device=/dev/kfd "${device_flags[@]}" "${groups[@]}" \
             --cap-drop=ALL --security-opt=no-new-privileges --shm-size=16G \
             -e GPU_ARCHS=gfx950 -e AITER_MAX_JOBS=8 -e MAX_JOBS=8 \
@@ -355,7 +368,7 @@ jobs:
 
       - name: Upload isolated Conv3d logs even on failure
         if: ${{ always() && env.RUN_ROOT != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: conv3d-perf-log-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.RUN_ROOT }}/logs/

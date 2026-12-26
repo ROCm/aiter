@@ -29,9 +29,9 @@ from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr, gpu, idx2crd, range_constexpr, rocdl, tdm_ops
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import lazy_launcher
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import lazy_launcher
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep, _run_compiled
 
 from .conv3d_gfx1250_utils import (
