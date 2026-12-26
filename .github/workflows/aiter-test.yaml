@@ -448,6 +448,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import ast
           import glob
           import zipfile
           from pathlib import Path
@@ -496,6 +497,25 @@ jobs:
               if missing:
                   raise SystemExit(f"The wheel is missing reused modules: {missing[:5]}")
               print(f"All {len(expected)} reused compiled modules are in the wheel")
+
+          # The wheel must carry each mha_varlen_fwd variant that setup.py prebuilds.
+          varlen = next(
+              (
+                  ast.literal_eval(node.value)
+                  for node in ast.walk(ast.parse(Path("setup.py").read_text()))
+                  if isinstance(node, ast.Assign)
+                  and any(getattr(t, "id", "") == "req_md_names" for t in node.targets)
+              ),
+              None,
+          )
+          if varlen is None:
+              raise SystemExit("::error::setup.py has no req_md_names list")
+          missing = sorted({f"aiter/jit/{n}.so" for n in varlen} - set(kernels))
+          if missing:
+              raise SystemExit(
+                  "::error::The wheel is missing prebuilt modules: " + ", ".join(missing)
+              )
+          print(f"All {len(varlen)} prebuilt mha_varlen_fwd variants are in the wheel")
 
           if len(kernels) < 10:
               print(
