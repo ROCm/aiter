@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import torch
 
@@ -401,11 +402,21 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
+class SortedRoutes(NamedTuple):
+    """The sorted routes of a ``fused_moe`` call, as ``moe_sorting`` returns them."""
+
+    sorted_token_ids: torch.Tensor  # slot << 24 | token; padding is topk << 24 | M
+    sorted_expert_ids: torch.Tensor  # one local expert a block of block_m rows
+    num_valid_ids: torch.Tensor
+    sorted_weights: torch.Tensor
+    block_m: int
+
+
 @replayed_entry(
     "fused_moe",
     tokens=("hidden_states", "topk_weight", "topk_ids"),
     maybe_tokens=("output", "a1_scale", "a2_scale"),
-    opaque_when_set=("stage2_scatter",),
+    opaque_when_set=("stage2_scatter", "pre_act_hook"),
     **MOE_REPLAY,
 )
 @drop_presort_after
@@ -463,8 +474,19 @@ def fused_moe(
     post_gemm2_rms_weight: torch.Tensor | None = None,
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
+    pre_act_hook: Callable[[torch.Tensor, "SortedRoutes"], None] | None = None,
 ):
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
+
+    ``pre_act_hook(gate_up, routes)`` is called once, if there are tokens, between
+    stage 1's GEMM and its activation, with the pre-activation gate/up
+    ``(token_num, topk, 2 * inter_dim)`` and the :class:`SortedRoutes` of the call.
+    What it writes to ``gate_up`` in place is what gets activated; see
+    ``flydsl_moe_stage1`` for the column layout. The call then runs a fixed split-K
+    kernel pair instead of the tuned one, with MXFP8 activations at every token
+    count. It is for MXFP4 weights (``QuantType.per_1x32``, preshuffled
+    gate/up-interleaved) on gfx950 with SwiGLU or SiLU and bf16 output; any other
+    call raises ``NotImplementedError``.
 
     ``deterministic=True`` gives bitwise the same output for a token whatever the
     batch it is in, and from run to run. It has kernels for two weight schemes,
@@ -555,6 +577,75 @@ def fused_moe(
     """
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
+    if pre_act_hook is not None:
+        unsupported = [
+            name
+            for name, given in (
+                ("deterministic", deterministic),
+                ("stage2_scatter", stage2_scatter is not None),
+                ("herd_topk", bool(herd_topk)),
+                ("post_gemm2_rms_weight", post_gemm2_rms_weight is not None),
+                (
+                    "shared experts",
+                    shared_expert_id != -1
+                    or not clamp_shared
+                    or any(
+                        t is not None
+                        for t in (
+                            shared_w1,
+                            shared_w2,
+                            shared_w1_scale,
+                            shared_w2_scale,
+                        )
+                    ),
+                ),
+                (
+                    "w1_global_scale / w2_global_scale",
+                    w1_global_scale is not None or w2_global_scale is not None,
+                ),
+            )
+            if given
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "fused_moe(pre_act_hook=...) does not support " + ", ".join(unsupported)
+            )
+        # Not through fused_moe_: a custom op's schema takes no callable.
+        return _fused_moe_impl(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            expert_mask=expert_mask,
+            activation=ActivationType(activation).value,
+            quant_type=QuantType(quant_type).value,
+            doweight_stage1=doweight_stage1,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            block_size_M=block_size_M or -1,
+            num_local_tokens=num_local_tokens,
+            moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+            dtype=dtype,
+            hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
+            bias1=bias1,
+            bias2=bias2,
+            splitk=splitk,
+            swiglu_limit=swiglu_limit,
+            beta=beta,
+            linear_beta=linear_beta,
+            gate_mode=gate_mode,
+            output=output,
+            quant_type_a=(
+                None if quant_type_a is None else QuantType(quant_type_a).value
+            ),
+            quant_dtype_a=quant_dtype_a,
+            quant_dtype_a2=quant_dtype_a2,
+            _pre_act_hook=pre_act_hook,
+        )
     # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
     # Please do not modify this code without coordinating with the moev2 owners
     # (@qli88). See aiter/moev2/README.md.
@@ -1216,7 +1307,7 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
     "fused_moe_impl",
     tokens=("hidden_states", "topk_weight", "topk_ids"),
     maybe_tokens=("output", "a1_scale", "a2_scale"),
-    opaque_when_set=("stage2_scatter",),
+    opaque_when_set=("stage2_scatter", "_pre_act_hook"),
     # Its one caller, fused_moe_prepare_stage2, captures stage 2 instead of
     # running it, and the caller runs it later through fused_moe_run_stage2,
     # outside this entry: the replay runs the ordinary stage 2 in its place,
@@ -1275,6 +1366,7 @@ def _fused_moe_impl(
     _stage2_override: Callable | None = None,
     _enforce_metadata_block_size: bool = False,
     _config_shape: tuple[int, int] | None = None,
+    _pre_act_hook: Callable | None = None,
 ) -> torch.Tensor:
     # Consume a caller's presort first, so every path (including early returns
     # and errors) clears it.
@@ -1413,6 +1505,28 @@ def _fused_moe_impl(
         q_dtype_a = quant_dtype_a
     elif _q_dtype_a is not None:
         q_dtype_a = _q_dtype_a
+    if _pre_act_hook is not None:
+        if quant_dtype_a is None:
+            q_dtype_a = dtypes.fp8
+        _check_pre_act_hook_supported(
+            dtype=dtype,
+            q_dtype_a=q_dtype_a,
+            q_dtype_a2=quant_dtype_a2,
+            q_dtype_w=q_dtype_w,
+            quant_type=quant_type,
+            activation=activation,
+            gate_mode=gate_mode,
+            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+            is_shuffled=getattr(w1, "is_shuffled", False)
+            and getattr(w2, "is_shuffled", False),
+            is_g1u1=isG1U1,
+            doweight_stage1=doweight_stage1,
+            has_activation_scales=a1_scale is not None or a2_scale is not None,
+            has_bias=bias1 is not None or bias2 is not None,
+            block_size_M=block_size_M,
+            tokens=M,
+            inter_dim=inter_dim,
+        )
 
     deterministic_fp8 = (
         deterministic
@@ -1758,6 +1872,8 @@ def _fused_moe_impl(
         metadata = _deterministic_metadata(
             M, activation, dtype, quant_type, hidden_pad, intermediate_pad
         )
+    elif _pre_act_hook is not None:
+        metadata = _pre_act_hook_metadata(M, activation, hidden_pad, intermediate_pad)
     else:
         metadata = _resolve_metadata(disable_inline_sort=bool(herd_topk))
         reason = ""
@@ -2283,6 +2399,14 @@ def _fused_moe_impl(
                 else torch.empty((M, model_dim), dtype=dtype, device=topk_ids.device)
             )
     _opus_a8w4.check_route_bucket_metadata(metadata, sorted_expert_ids, logger)
+    if _pre_act_hook is not None:
+        routes = SortedRoutes(
+            sorted_ids, sorted_expert_ids, num_valid_ids, sorted_weights, block_size_M
+        )
+        _stage1_extra_args = {
+            **(_stage1_extra_args or {}),
+            "pre_act_hook": lambda gate_up: _pre_act_hook(gate_up, routes),
+        }
 
     if metadata.run_1stage:
         if silu_limit and normalize_swiglu_limit(swiglu_limit) is not None:
@@ -3737,6 +3861,117 @@ def _check_deterministic_supported(
         raise NotImplementedError(
             "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
         )
+
+
+def _pre_act_hook_block_m(tokens: int) -> int:
+    return 32 if tokens <= 2048 else 64
+
+
+def pre_act_hook_supported(inter_dim: int) -> tuple[bool, str]:
+    """Whether ``fused_moe(pre_act_hook=...)`` has kernels on this GPU for this
+    (padded) intermediate size, and the reason if it has not. A caller can ask this
+    at startup; the call itself still checks its other arguments."""
+    if inter_dim % 256:
+        # The split-K activation kernel lays out its scales in 256-column steps.
+        return False, f"intermediate size {inter_dim} (a multiple of 256 only)"
+    if get_gfx_runtime() != "gfx950":
+        return False, f"gfx={get_gfx_runtime()!r} (gfx950 only)"
+    return True, ""
+
+
+def _check_pre_act_hook_supported(
+    *,
+    dtype,
+    q_dtype_a,
+    q_dtype_a2,
+    q_dtype_w,
+    quant_type,
+    activation,
+    gate_mode,
+    gate_up_interleave,
+    is_shuffled,
+    is_g1u1,
+    doweight_stage1,
+    has_activation_scales,
+    has_bias,
+    block_size_M,
+    tokens,
+    inter_dim,
+):
+    """Raise NotImplementedError naming what fused_moe(pre_act_hook=...) cannot run."""
+    block_m = _pre_act_hook_block_m(tokens)
+    unsupported = [
+        why
+        for bad, why in (
+            (
+                quant_type != QuantType.per_1x32 or q_dtype_w != dtypes.fp4x2,
+                f"weights {quant_type!s} / {q_dtype_w} (MXFP4 only)",
+            ),
+            (
+                q_dtype_a != dtypes.fp8 or q_dtype_a2 not in (None, dtypes.fp8),
+                f"activation dtypes {q_dtype_a} / {q_dtype_a2} (MXFP8 only)",
+            ),
+            (dtype != dtypes.bf16, f"output dtype {dtype} (bf16 only)"),
+            (
+                activation not in (ActivationType.Swiglu, ActivationType.Silu),
+                f"activation {activation!s} (SwiGLU or SiLU only)",
+            ),
+            (
+                gate_mode != GateMode.INTERLEAVE
+                or not _flydsl_mxfp4_layout_is_compatible(
+                    dtypes.fp8, gate_mode, gate_up_interleave
+                )
+                or not is_shuffled,
+                "weights that are not preshuffled and gate/up-interleaved",
+            ),
+            (
+                not is_g1u1 or doweight_stage1,
+                "non-g1u1 weights or doweight_stage1=True",
+            ),
+            (has_activation_scales, "prequantized activations"),
+            (has_bias, "per-expert bias"),
+            (
+                block_size_M is not None and int(block_size_M) != block_m,
+                f"block_size_M={block_size_M} (uses {block_m})",
+            ),
+        )
+        if bad
+    ]
+    ok, why = pre_act_hook_supported(inter_dim)
+    if not ok:
+        unsupported.append(why)
+    if unsupported:
+        raise NotImplementedError(
+            "fused_moe(pre_act_hook=...) does not support: " + "; ".join(unsupported)
+        )
+
+
+def _pre_act_hook_metadata(tokens, activation, hidden_pad, intermediate_pad):
+    """FlyDSL a8w4 (MXFP8 x MXFP4) kernels with a split-K stage 1.
+
+    Only split-K leaves the gate/up in a buffer before the activation, and the tuned
+    MXFP4 rows do not use it at every token count.
+    """
+    block_m = _pre_act_hook_block_m(tokens)
+    pads = {"inter_dim_pad": intermediate_pad, "model_dim_pad": hidden_pad}
+    return MOEMetadata(
+        functools.partial(
+            _flydsl_stage1_wrapper,
+            kernelName=f"flydsl_moe1_afp8_wfp4_bf16_t{block_m}x128x256_gui",
+            activation=activation,
+            out_dtype="fp8",
+            k_batch=2,
+            **pads,
+        ),
+        functools.partial(
+            _flydsl_stage2_wrapper,
+            kernelName=f"flydsl_moe2_afp8_wfp4_bf16_t{block_m}x256x256_atomic",
+            **pads,
+        ),
+        block_m,
+        2,
+        fuse_quant="fp8",
+    )
 
 
 def _deterministic_block_m(tokens: int) -> int:
