@@ -1129,6 +1129,947 @@ class TestParallelMxfp4Precompile(unittest.TestCase):
         self.assertNotIn("swiglu_limit", precompiled[2])
 
 
+class TestFusedStage1DequantizedCompare(unittest.TestCase):
+    """The fp8 reference quantizer, and the check of a fused stage 1's
+    dequantized values against the fp32 reference."""
+
+    token_num, topk, inter = 37, 3, 256
+
+    def setUp(self):
+        # Importing the tuner sets torch's default device, which every tensor a
+        # test builds must share.
+        self._tune()
+
+    @staticmethod
+    def _tune():
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        return gemm_moe_tune
+
+    def _routes(self):
+        import torch
+
+        routes = [
+            t | (s << 24) for t in range(self.token_num) for s in range(self.topk)
+        ]
+        routes = torch.tensor(routes, dtype=torch.int32)[torch.randperm(len(routes))]
+        sorted_ids = torch.full((192,), self.token_num, dtype=torch.int32)
+        sorted_ids[: routes.numel()] = routes
+        return sorted_ids, torch.tensor([routes.numel()], dtype=torch.int32)
+
+    def _sorted_route_scales(self, scale, sorted_ids, num_valid_ids, token_num, topk):
+        """Per-route e8m0 scales [token * topk, cols] laid out the way
+        moe_mxfp4_sort does and the fused stage-1 kernels write them. Positions
+        no valid route maps to hold 0xFF."""
+        import torch
+        import torch.nn.functional as F
+
+        from aiter import dtypes
+
+        tune = self._tune()
+        rows = tune._token_major_to_sorted_routes(
+            scale.view(token_num, topk, -1),
+            sorted_ids,
+            num_valid_ids,
+            token_num,
+            mark_padding=True,
+        ).view(torch.uint8)
+        rows = F.pad(rows, (0, -rows.shape[1] % 8, 0, -rows.shape[0] % 32), value=0xFF)
+        return tune._sorted_scale_tiles(rows).view(dtypes.fp8_e8m0)
+
+    def test_scale_layout_matches_moe_mxfp4_sort(self):
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("moe_mxfp4_sort needs a GPU")
+        from aiter import dtypes
+        from aiter.utility.fp4_utils import moe_mxfp4_sort
+
+        token_num, topk, cols = 37, 3, 12
+        routes = [t | (s << 24) for t in range(token_num) for s in range(topk)]
+        routes = torch.tensor(routes, dtype=torch.int32)[torch.randperm(len(routes))]
+        sorted_ids = torch.full((192,), token_num, dtype=torch.int32)
+        sorted_ids[: routes.numel()] = routes
+        sorted_ids = sorted_ids.cuda()
+        num_valid_ids = torch.tensor([routes.numel()], dtype=torch.int32).cuda()
+        scales = torch.randint(
+            0, 255, (token_num * topk, cols), dtype=torch.uint8, device="cuda"
+        ).view(dtypes.fp8_e8m0)
+
+        ours = self._sorted_route_scales(
+            scales, sorted_ids, num_valid_ids, token_num, topk
+        ).view(torch.uint8)
+        theirs = moe_mxfp4_sort(
+            scales.view(token_num, topk, cols),
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=token_num,
+            block_size=32,
+        ).view(torch.uint8)
+
+        mapped = ours != 0xFF
+        self.assertEqual(int(mapped.sum()), token_num * topk * cols)
+        self.assertTrue(torch.equal(ours[mapped], theirs.reshape(-1)[mapped]))
+
+    def test_padding_of_byte_scales_is_0xff(self):
+        """Without torch's e8m0 dtype the scales are uint8, which holds no NaN."""
+        import torch
+
+        sorted_ids, num_valid_ids = self._routes()
+        scales = torch.full((self.token_num, self.topk, 8), 127, dtype=torch.uint8)
+        rows = self._tune()._token_major_to_sorted_routes(
+            scales, sorted_ids, num_valid_ids, self.token_num, mark_padding=True
+        )
+        valid = int(num_valid_ids[0])
+        self.assertTrue(torch.all(rows[:valid] == 127))
+        self.assertTrue(torch.all(rows[valid:] == 0xFF))
+
+    def test_unit_scales_decode_to_one_without_the_e8m0_dtype(self):
+        from unittest import mock
+
+        import torch
+
+        from aiter import dtypes
+        from aiter.utility import fp4_utils
+
+        tune = self._tune()
+        for e8m0 in (dtypes.fp8_e8m0, torch.uint8):
+            with self.subTest(e8m0), mock.patch.object(dtypes, "fp8_e8m0", e8m0):
+                scales = tune._unit_e8m0_scales((4, 8), "cpu")
+                self.assertEqual(scales.dtype, e8m0)
+                self.assertTrue(torch.all(fp4_utils.e8m0_to_f32(scales) == 1.0))
+
+    def test_mxfp8_quant_defaults_to_roundup_for_the_code_dtype(self):
+        """e4m3fnuz, gfx942's fp8, tops out at 240 where e4m3fn reaches 448."""
+        import torch
+
+        from aiter.utility import fp4_utils
+
+        tune = self._tune()
+        x = (torch.randn(64, 256) * torch.rand(64, 1) * 10).view(64, 8, 32)
+        amax = x.abs().amax(-1)
+        expected = {
+            torch.float8_e4m3fn: tune._roundup_mxfp8_scale(amax).view(torch.uint8),
+            torch.float8_e4m3fnuz: (
+                fp4_utils.gfx942_mxfp8_block_exponent(amax) + 127
+            ).to(torch.uint8),
+        }
+        for code_dtype, largest in (
+            (torch.float8_e4m3fn, 448),
+            (torch.float8_e4m3fnuz, 240),
+        ):
+            with self.subTest(code_dtype):
+                codes, scales = tune._mxfp8_quant(
+                    x.view(64, 256), code_dtype=code_dtype
+                )
+                self.assertEqual(codes.dtype, code_dtype)
+                self.assertTrue(
+                    torch.equal(scales.view(torch.uint8), expected[code_dtype])
+                )
+                scale = fp4_utils.e8m0_to_f32(scales).unsqueeze(-1)
+                on_grid = codes.float().view(64, 8, 32)
+                # RoundUp: the block's largest value fits, in the upper half
+                # of the code range.
+                self.assertTrue(torch.all(amax <= largest * scale.squeeze(-1)))
+                self.assertTrue(torch.all(amax > largest / 2 * scale.squeeze(-1)))
+                bound = torch.maximum(x.abs() * 2**-4, scale * 2**-10)
+                self.assertTrue(torch.all((on_grid * scale - x).abs() <= bound))
+        self.assertFalse(torch.equal(*expected.values()))
+
+    def test_mxfp8_quant_uses_the_given_scale_rule(self):
+        import torch
+
+        from aiter.utility import fp4_utils
+
+        tune = self._tune()
+        x = (torch.randn(64, 256) * torch.rand(64, 1) * 10).view(64, 8, 32)
+        scales_by_rule = []
+        for rule in (fp4_utils.f32_to_fused_moe_mxfp8_scale, tune._roundup_mxfp8_scale):
+            codes, scales = tune._mxfp8_quant(x.view(64, 256), rule)
+            expected = rule(x.abs().amax(-1)).view(torch.uint8)
+            self.assertTrue(torch.equal(scales.view(torch.uint8), expected))
+            scale = fp4_utils.e8m0_to_f32(scales).unsqueeze(-1)
+            dequant = codes.float().view(64, 8, 32) * scale
+            # Round to nearest e4m3: half a step, 2^-4 relative or 2^-10 * scale
+            # for subnormals.
+            bound = torch.maximum(x.abs() * 2**-4, scale * 2**-10)
+            self.assertTrue(torch.all((dequant - x).abs() <= bound))
+            scales_by_rule.append(scales.view(torch.uint8))
+        # The two kernels' rules disagree on some blocks, so each check names its own.
+        self.assertFalse(torch.equal(*scales_by_rule))
+
+    def test_scale_positions_invert_the_sorted_layout(self):
+        import torch
+
+        from aiter import dtypes
+
+        tune = self._tune()
+        sorted_ids, num_valid_ids = self._routes()
+        cols = self.inter // 32
+        scales = torch.randint(
+            0, 255, (self.token_num * self.topk, cols), dtype=torch.uint8
+        )
+        sorted_scales = self._sorted_route_scales(
+            scales.view(dtypes.fp8_e8m0),
+            sorted_ids,
+            num_valid_ids,
+            self.token_num,
+            self.topk,
+        )
+        positions = tune._route_scale_positions(
+            sorted_ids, num_valid_ids, self.token_num, self.topk, cols
+        )
+        gathered = sorted_scales.view(torch.uint8)[positions]
+        self.assertTrue(torch.equal(gathered, scales))
+
+    def test_scale_positions_reject_an_unmapped_route(self):
+        tune = self._tune()
+        sorted_ids, num_valid_ids = self._routes()
+        sorted_ids[0] = self.token_num  # drop one route to padding
+        with self.assertRaises(ValueError):
+            tune._route_scale_positions(
+                sorted_ids, num_valid_ids, self.token_num, self.topk, 8
+            )
+
+    def _fused_output(self, quant, scale_of=lambda x: x, x=None, split_k=True):
+        """A fused stage-1 output: the result quantized by quant (rounded to bf16
+        first under split_k, which sums bf16 partials), its scales in the sorted
+        layout, and the reference the check reads."""
+        import torch
+
+        tune = self._tune()
+        sorted_ids, num_valid_ids = self._routes()
+        if x is None:
+            x = torch.randn(self.token_num, self.topk, self.inter)
+        quantized = scale_of(x)
+        if split_k:
+            quantized = quantized.bfloat16().float()
+        codes, scales = quant(quantized)
+        sorted_scales = self._sorted_route_scales(
+            scales, sorted_ids, num_valid_ids, self.token_num, self.topk
+        )
+        positions = tune._route_scale_positions(
+            sorted_ids, num_valid_ids, self.token_num, self.topk, self.inter // 32
+        )
+        return (x, positions), (codes, sorted_scales)
+
+    def _quantizers(self):
+        from aiter import dtypes
+        from aiter.ops.quant import per_1x32_f4_quant
+        from aiter.utility import fp4_utils
+
+        tune = self._tune()
+        return {
+            "fp4": lambda x: per_1x32_f4_quant(x, quant_dtype=dtypes.fp4x2),
+            "fp8": lambda x: tune._mxfp8_quant(
+                x, fp4_utils.f32_to_fused_moe_mxfp8_scale
+            ),
+        }
+
+    def _split_k_compare(self):
+        import functools
+
+        return functools.partial(self._tune().dequantized_output_compare, split_k=True)
+
+    def _compare_modes(self):
+        return (
+            ("default", self._tune().dequantized_output_compare),
+            ("split_k", self._split_k_compare()),
+        )
+
+    def test_reference_rounding_passes(self):
+        compare = self._tune().dequantized_output_compare
+        for name, quant in self._quantizers().items():
+            with self.subTest(name):
+                ref, res = self._fused_output(quant, split_k=False)
+                self.assertEqual(compare(ref, res, printLog=False), 0.0)
+
+    def test_rounding_of_a_value_within_the_block_floor_passes(self):
+        """A value on a rounding boundary may round either way: the kernel's fp32
+        accumulation differs from the reference's in the last bits."""
+        import torch
+
+        torch.manual_seed(0)
+        compare = self._tune().dequantized_output_compare
+        for name, quant in self._quantizers().items():
+            with self.subTest(name):
+                ref, res = self._fused_output(
+                    quant, scale_of=lambda x: x * (1 + 2**-14), split_k=False
+                )
+                exact, _ = quant(ref[0])
+                self.assertFalse(
+                    torch.equal(res[0].view(torch.uint8), exact.view(torch.uint8))
+                )
+                self.assertEqual(compare(ref, res, printLog=False), 0.0)
+
+    def test_neighbouring_code_fails_without_split_k(self):
+        """One value on the other neighbouring code is within one step of the
+        reference, which split-K allows and the default check does not."""
+        import torch
+
+        from aiter.utility import fp4_utils
+
+        tune = self._tune()
+        (x, positions), (codes, scales) = self._fused_output(
+            self._quantizers()["fp8"], split_k=False
+        )
+        scale = fp4_utils.e8m0_to_f32(
+            scales.view(torch.uint8)[positions.reshape(-1)]
+        ).view(-1, 1)
+        flat_x = x.reshape(-1, 32)
+        rounded = codes.reshape(-1, 32).float() * scale
+        byte = codes.view(torch.uint8).reshape(-1, 32)
+        # A positive normal value well away from a rounding boundary, so the
+        # other neighbour is more than the block floor from the reference.
+        step = torch.exp2(torch.floor(torch.log2(flat_x.abs() / scale)) - 3) * scale
+        candidates = (
+            (flat_x > flat_x.abs().amax(-1, keepdim=True) * 2**-6)
+            & ((flat_x - rounded).abs() < 0.25 * step)
+            & (byte > 0x08)
+            & (byte < 0x7E)
+        ).nonzero()
+        block, lane = candidates[0].tolist()
+        moved = codes.clone()
+        moved_bytes = moved.view(torch.uint8).reshape(-1, 32)
+        moved_bytes[block, lane] += (
+            1 if flat_x[block, lane] > rounded[block, lane] else -1
+        )
+        ref, res = (x, positions), (moved, scales)
+        self.assertEqual(tune.dequantized_output_compare(ref, res, printLog=False), 1.0)
+        self.assertEqual(self._split_k_compare()(ref, res, printLog=False), 0.0)
+
+    def test_sorted_row_codes_pass(self):
+        """The v2 fused stage 1 writes its codes in sorted rows."""
+        import torch
+
+        tune = self._tune()
+        sorted_ids, num_valid_ids = self._routes()
+        for name, quant in self._quantizers().items():
+            with self.subTest(name):
+                (x, positions), (codes, scales) = self._fused_output(
+                    quant, split_k=False
+                )
+                token_major = codes.view(torch.uint8).view(
+                    self.token_num, self.topk, -1
+                )
+                sorted_codes = torch.zeros(
+                    sorted_ids.numel(), token_major.shape[-1], dtype=torch.uint8
+                )
+                for row, route in enumerate(sorted_ids[: num_valid_ids[0]].tolist()):
+                    sorted_codes[row] = token_major[route & 0xFFFFFF, route >> 24]
+                route_rows = tune._route_sorted_rows(
+                    sorted_ids, num_valid_ids, self.token_num, self.topk
+                )
+                ref = (x, positions, route_rows, codes.dtype)
+                compare = tune.dequantized_output_compare
+                self.assertEqual(
+                    compare(ref, (sorted_codes, scales), printLog=False), 0.0
+                )
+                first, second = route_rows[:2].tolist()
+                sorted_codes[[first, second]] = sorted_codes[[second, first]]
+                self.assertEqual(
+                    compare(ref, (sorted_codes, scales), printLog=False), 1.0
+                )
+
+    def test_sorted_rows_reject_an_unmapped_route(self):
+        tune = self._tune()
+        sorted_ids, num_valid_ids = self._routes()
+        sorted_ids[0] = self.token_num
+        with self.assertRaises(ValueError):
+            tune._route_sorted_rows(
+                sorted_ids, num_valid_ids, self.token_num, self.topk
+            )
+
+    def _ep_routes(self):
+        """Routing of one expert-parallel rank: every token's second slot goes to a
+        remote expert and the tokens from 30 on are padding, so the sort holds slots
+        0 and 2 of tokens 0 to 29. topk_ids holds -1 for the routes this rank does
+        not compute."""
+        import torch
+
+        topk_ids = torch.arange(self.token_num * self.topk).view(
+            self.token_num, self.topk
+        )
+        topk_ids[:, 1] = -1
+        topk_ids[30:] = -1
+        local = topk_ids.reshape(-1) >= 0
+        routes = [
+            t | (s << 24)
+            for t in range(self.token_num)
+            for s in range(self.topk)
+            if local[t * self.topk + s]
+        ]
+        routes = torch.tensor(routes, dtype=torch.int32)[torch.randperm(len(routes))]
+        sorted_ids = torch.full((192,), self.token_num, dtype=torch.int32)
+        sorted_ids[: routes.numel()] = routes
+        num_valid_ids = torch.tensor([routes.numel()], dtype=torch.int32)
+        return sorted_ids, num_valid_ids, topk_ids, local
+
+    def test_route_maps_cover_exactly_the_local_routes(self):
+        import torch
+
+        from aiter import dtypes
+
+        tune = self._tune()
+        sorted_ids, num_valid_ids, _, local = self._ep_routes()
+        cols = self.inter // 32
+        scales = torch.randint(
+            0, 255, (self.token_num * self.topk, cols), dtype=torch.uint8
+        )
+        sorted_scales = self._sorted_route_scales(
+            scales.view(dtypes.fp8_e8m0),
+            sorted_ids,
+            num_valid_ids,
+            self.token_num,
+            self.topk,
+        )
+        positions = tune._route_scale_positions(
+            sorted_ids, num_valid_ids, self.token_num, self.topk, cols, local
+        )
+        gathered = sorted_scales.view(torch.uint8)[positions[local]]
+        self.assertTrue(torch.equal(gathered, scales[local]))
+        rows = tune._route_sorted_rows(
+            sorted_ids, num_valid_ids, self.token_num, self.topk, local
+        )
+        # The local routes fill the sorted buffer's first rows, one row each.
+        self.assertEqual(
+            sorted(rows[local].tolist()), list(range(int(num_valid_ids[0])))
+        )
+
+        args = (sorted_ids, num_valid_ids, self.token_num, self.topk)
+        # Without the mask every route must be sorted.
+        with self.assertRaises(ValueError):
+            tune._route_sorted_rows(*args)
+        # A local route left out of the sort, or a remote one in it.
+        for flip in (int(local.nonzero()[0]), int((~local).nonzero()[0])):
+            wrong = local.clone()
+            wrong[flip] = ~wrong[flip]
+            with self.subTest(route=flip), self.assertRaises(ValueError):
+                tune._route_sorted_rows(*args, wrong)
+            with self.subTest(route=flip), self.assertRaises(ValueError):
+                tune._route_scale_positions(*args, cols, wrong)
+
+    def test_v2_reference_judges_only_the_local_routes(self):
+        """Under expert parallelism the v2 stage 1 writes only the local routes'
+        codes; the rest of its sorted buffer is padding the check must not read."""
+        import torch
+
+        tune = self._tune()
+        sorted_ids, num_valid_ids, topk_ids, local = self._ep_routes()
+        x = torch.randn(self.token_num, self.topk, self.inter)
+        codes, scales = self._quantizers()["fp8"](x)
+        sorted_scales = self._sorted_route_scales(
+            scales, sorted_ids, num_valid_ids, self.token_num, self.topk
+        )
+        token_major = codes.view(torch.uint8).view(self.token_num, self.topk, -1)
+        sorted_codes = torch.full(
+            (sorted_ids.numel(), token_major.shape[-1]), 0x7F, dtype=torch.uint8
+        )
+        for row, route in enumerate(sorted_ids[: num_valid_ids[0]].tolist()):
+            sorted_codes[row] = token_major[route & 0xFFFFFF, route >> 24]
+
+        ref = tune.FmoeTuner.run_v2_stage1_dequant_ref(
+            x, sorted_ids, num_valid_ids, topk_ids, self.token_num, self.topk, "fp8"
+        )
+        self.assertTrue(torch.equal(ref[0], x.view(-1, self.inter)[local]))
+        compare = tune.dequantized_output_compare
+        self.assertEqual(
+            compare(ref, (sorted_codes, sorted_scales), printLog=False), 0.0
+        )
+        # A 3% bias on the same scales, so only the codes move.
+        biased = tune._mxfp8_quant(x * 1.03, lambda _: scales)
+        biased_rows = biased[0].view(torch.uint8).view(self.token_num, self.topk, -1)
+        for row, route in enumerate(sorted_ids[: num_valid_ids[0]].tolist()):
+            sorted_codes[row] = biased_rows[route & 0xFFFFFF, route >> 24]
+        self.assertEqual(
+            compare(ref, (sorted_codes, sorted_scales), printLog=False), 1.0
+        )
+
+    def _kernel_rule_output(self, fmt, exponent_offset):
+        """Fused-kernel scale rule shifted by exponent_offset, converted with
+        saturation."""
+        import torch
+
+        from aiter import dtypes
+        from aiter.utility import fp4_utils
+
+        tune = self._tune()
+        sorted_ids, num_valid_ids = self._routes()
+        x = torch.randn(self.token_num, self.topk, self.inter)
+        blocks = x.view(-1, 32)
+        headroom, largest = (2, 6.0) if fmt == "fp4" else (8, 448.0)
+        rounded = (blocks.abs().amax(-1).view(torch.int32) + 0x400000) >> 23
+        exponent = (rounded - headroom + exponent_offset).clamp(min=0)
+        scale = (exponent << 23).view(torch.float32).unsqueeze(-1)
+        on_grid = (blocks / scale).clamp(-largest, largest).view(-1, self.inter)
+        if fmt == "fp4":
+            codes = fp4_utils.f32_to_mxfp4(on_grid)
+        else:
+            codes = on_grid.to(torch.float8_e4m3fn)
+        sorted_scales = self._sorted_route_scales(
+            exponent.to(torch.uint8).view(dtypes.fp8_e8m0).view(-1, self.inter // 32),
+            sorted_ids,
+            num_valid_ids,
+            self.token_num,
+            self.topk,
+        )
+        positions = tune._route_scale_positions(
+            sorted_ids, num_valid_ids, self.token_num, self.topk, self.inter // 32
+        )
+        return (x, positions), (codes, sorted_scales)
+
+    def test_kernel_scale_rule_passes_and_one_exponent_less_fails(self):
+        """A scale one exponent too small makes the kernel clip to its largest
+        code, which the clipped reference rounding would match."""
+        for fmt in ("fp4", "fp8"):
+            for name, compare in self._compare_modes():
+                with self.subTest(fmt=fmt, mode=name):
+                    ref, res = self._kernel_rule_output(fmt, 0)
+                    self.assertEqual(compare(ref, res, printLog=False), 0.0)
+                    ref, res = self._kernel_rule_output(fmt, -1)
+                    self.assertEqual(compare(ref, res, printLog=False), 1.0)
+
+    def _block_output(self, fmt, x, exponents):
+        """One route whose 32-value blocks a kernel quantized, with saturation,
+        at the given e8m0 exponent bytes, and the reference the check reads."""
+        import torch
+
+        from aiter import dtypes
+        from aiter.utility import fp4_utils
+
+        scales = torch.tensor(exponents, dtype=torch.uint8)
+        scale = torch.exp2(scales.float() - 127).repeat_interleave(32)
+        if fmt == "fp4":
+            codes = fp4_utils.f32_to_mxfp4((x / scale).clamp(-6, 6).view(1, -1))
+        else:
+            codes = (x / scale).clamp(-448, 448).view(1, -1).to(torch.float8_e4m3fn)
+        positions = torch.arange(len(exponents)).view(1, -1)
+        return (x.view(1, 1, -1), positions), (codes, scales.view(dtypes.fp8_e8m0))
+
+    def test_value_clipped_at_the_largest_code_fails(self):
+        """A block holding 7.0 at scale 1.0 saturates to 6.0, which is within one
+        fp4 step of the reference; the kernel's rule gives the block scale 2.0.
+        The second block, of ones, keeps its own scale of 0.25."""
+        import torch
+
+        x = torch.ones(64)
+        for name, compare in self._compare_modes():
+            with self.subTest(name):
+                x[3] = 7.0
+                ref, res = self._block_output("fp4", x, [127, 125])
+                self.assertEqual(compare(ref, res, printLog=False), 1.0)
+                ref, res = self._block_output("fp4", x, [128, 125])
+                self.assertEqual(compare(ref, res, printLog=False), 0.0)
+        # Split-K's sum may sit below the largest code where the reference is
+        # just above it.
+        x[3] = 6.9
+        ref, res = self._block_output("fp4", x, [127, 125])
+        self.assertEqual(self._split_k_compare()(ref, res, printLog=False), 0.0)
+
+    def test_scale_that_rounds_a_block_away_fails(self):
+        """An oversized scale turns a block into zeros, and the reference rounded
+        on that grid is zero too. One exponent above the kernel's rule fails
+        even where every value is still exact."""
+        import torch
+
+        x = torch.ones(64)
+        for fmt, exponent in (("fp4", 125), ("fp8", 119)):
+            for name, compare in self._compare_modes():
+                with self.subTest(fmt=fmt, mode=name):
+                    for offset, expected in ((0, 0.0), (1, 1.0), (8, 1.0)):
+                        ref, res = self._block_output(
+                            fmt, x, [exponent, exponent + offset]
+                        )
+                        self.assertEqual(
+                            compare(ref, res, printLog=False), expected, offset
+                        )
+                    zero_block = x.clone()
+                    zero_block[32:] = 0
+                    ref, res = self._block_output(
+                        fmt, zero_block, [exponent, exponent + 8]
+                    )
+                    self.assertEqual(compare(ref, res, printLog=False), 0.0)
+
+    def test_scale_one_exponent_above_the_rule_fails(self):
+        """The fp4 rule gives a block with amax 5.5 scale 1.0. At scale 2.0 its
+        0.4s round to zero, as does the reference rounded on that grid."""
+        import torch
+
+        x = torch.full((64,), 0.4)
+        x[0] = x[32] = 5.5
+        for name, compare in self._compare_modes():
+            with self.subTest(name):
+                ref, res = self._block_output("fp4", x, [127, 127])
+                self.assertEqual(compare(ref, res, printLog=False), 0.0)
+                ref, res = self._block_output("fp4", x, [127, 128])
+                self.assertEqual(compare(ref, res, printLog=False), 1.0)
+
+    def test_scale_headroom_follows_the_scale_rule(self):
+        """An fp8 block with amax 200 at scale 1.0 fits the fused epilogue's
+        rule; RoundUp gives it scale 0.5."""
+        import functools
+
+        import torch
+
+        tune = self._tune()
+        x = torch.full((64,), 3.0)
+        x[0] = x[32] = 200.0
+        roundup = functools.partial(
+            tune.dequantized_output_compare,
+            scale_headroom=tune.ROUNDUP_SCALE_HEADROOM,
+        )
+        ref, res = self._block_output("fp8", x, [127, 127])
+        self.assertEqual(tune.dequantized_output_compare(ref, res, printLog=False), 0.0)
+        self.assertEqual(roundup(ref, res, printLog=False), 1.0)
+        ref, res = self._block_output("fp8", x, [126, 126])
+        self.assertEqual(roundup(ref, res, printLog=False), 0.0)
+
+    def test_split_k_within_one_step_passes(self):
+        compare = self._split_k_compare()
+        for name, quant in self._quantizers().items():
+            with self.subTest(name):
+                ref, res = self._fused_output(quant)
+                self.assertEqual(compare(ref, res, printLog=False), 0.0)
+
+    def test_near_zero_value_within_the_block_floor_passes(self):
+        """Near zero the fp8 grid is finer than fp32 accumulation noise: a value
+        several fine steps off but tiny next to its block still passes."""
+        import torch
+
+        x = torch.randn(self.token_num, self.topk, self.inter)
+        x[0, 0, 1] = 0
+        (_, positions), res = self._fused_output(
+            self._quantizers()["fp8"], x=x, split_k=False
+        )
+        for name, compare in self._compare_modes():
+            with self.subTest(name):
+                drifted = x.clone()
+                drifted[0, 0, 1] = x[0, 0, :32].abs().max() * 2**-13
+                self.assertEqual(
+                    compare((drifted, positions), res, printLog=False), 0.0
+                )
+                drifted[0, 0, 1] = x[0, 0, :32].abs().max() * 2**-10
+                self.assertEqual(
+                    compare((drifted, positions), res, printLog=False), 1.0
+                )
+
+    def test_one_corrupted_route_fails(self):
+        """A fault in one route of many is below any whole-output fraction, but
+        each of its values is far from the reference."""
+        import torch
+
+        for name, compare in self._compare_modes():
+            for fmt, quant in self._quantizers().items():
+                with self.subTest(mode=name, fmt=fmt):
+                    ref, (codes, scales) = self._fused_output(
+                        quant, split_k=name == "split_k"
+                    )
+                    codes = codes.clone()
+                    codes.view(torch.uint8).view(-1, codes.shape[-1])[3] = 0
+                    self.assertEqual(compare(ref, (codes, scales), printLog=False), 1.0)
+
+    def test_bias_fails(self):
+        for name, compare in self._compare_modes():
+            for fmt, quant in self._quantizers().items():
+                with self.subTest(mode=name, fmt=fmt):
+                    ref, res = self._fused_output(
+                        quant, scale_of=lambda x: x * 1.03, split_k=name == "split_k"
+                    )
+                    self.assertEqual(compare(ref, res, printLog=False), 1.0)
+
+    def test_misplaced_scales_fail(self):
+        import torch
+
+        for name, compare in self._compare_modes():
+            for fmt, quant in self._quantizers().items():
+                with self.subTest(mode=name, fmt=fmt):
+                    ref, (codes, scales) = self._fused_output(
+                        quant, split_k=name == "split_k"
+                    )
+                    flat = scales.view(torch.uint8)
+                    permuted = flat[torch.randperm(flat.numel())].view(scales.dtype)
+                    self.assertEqual(
+                        compare(ref, (codes, permuted), printLog=False), 1.0
+                    )
+
+    def test_scale_one_exponent_off_fails(self):
+        import torch
+
+        for name, compare in self._compare_modes():
+            for fmt, quant in self._quantizers().items():
+                with self.subTest(mode=name, fmt=fmt):
+                    ref, (codes, scales) = self._fused_output(
+                        quant, split_k=name == "split_k"
+                    )
+                    smaller = (scales.view(torch.uint8) - 1).view(scales.dtype)
+                    self.assertEqual(
+                        compare(ref, (codes, smaller), printLog=False), 1.0
+                    )
+
+
+class TestStage2RelativeL2Compare(unittest.TestCase):
+    """The stage-2 check: relative L2 and slope against the reference."""
+
+    @staticmethod
+    def _atomic(parts):
+        """Sum the top-k partials in bf16, one add at a time, as an atomic
+        stage 2 accumulates them."""
+        import torch
+
+        acc = torch.zeros(parts.shape[0], dtype=torch.bfloat16)
+        for k in range(parts.shape[1]):
+            acc = (acc.float() + parts[:, k].bfloat16().float()).bfloat16()
+        return acc
+
+    def _parts(self, topk=16):
+        import torch
+
+        torch.manual_seed(0)
+        return torch.randn(200000, topk) * 8
+
+    def _compare(self, ref, res):
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        return gemm_moe_tune.relative_l2_compare(ref, res, printLog=False)
+
+    def test_atomic_bf16_accumulation_passes(self):
+        parts = self._parts()
+        ref = parts.sum(1).bfloat16()
+        err = self._compare(ref, self._atomic(parts))
+        self.assertGreater(err, 0.0)
+        self.assertLess(err, 1e-2)
+
+    def test_three_percent_bias_fails(self):
+        parts = self._parts()
+        ref = parts.sum(1).bfloat16()
+        self.assertEqual(self._compare(ref, self._atomic(parts * 1.03)), 1.0)
+
+    def test_noise_above_the_cap_fails(self):
+        import torch
+
+        ref = self._parts().sum(1)
+        noisy = ref + torch.randn_like(ref) * ref.std() * 0.02
+        self.assertEqual(self._compare(ref.bfloat16(), noisy.bfloat16()), 1.0)
+
+    def test_nan_output_fails(self):
+        ref = self._parts().sum(1).bfloat16()
+        res = ref.clone()
+        res[0] = float("nan")
+        self.assertEqual(self._compare(ref, res), 1.0)
+
+    def test_one_wrong_row_among_many_fails(self):
+        """One zeroed output row of 32768 is under the global cap but is
+        entirely wrong on its own."""
+        import torch
+
+        torch.manual_seed(0)
+        ref = torch.randn(32768, 128).bfloat16()
+        res = ref.clone()
+        res[5] = 0
+        global_rel = ((res.float() - ref.float()).norm() / ref.float().norm()).item()
+        self.assertLess(global_rel, 1e-2)
+        self.assertEqual(self._compare(ref, res), 1.0)
+        self.assertEqual(self._compare(ref, ref.clone()), 0.0)
+
+    def test_zero_reference_rows_are_not_judged(self):
+        """Under expert parallelism the padding rows' reference is zero and the
+        kernel leaves them unspecified; the live rows are still judged."""
+        import torch
+
+        torch.manual_seed(0)
+        ref = torch.randn(4096, 128).bfloat16()
+        ref[1000:] = 0
+        res = ref.clone()
+        res[1000:] = 1e4
+        self.assertEqual(self._compare(ref, res), 0.0)
+        biased = (ref.float() * 1.03).bfloat16()
+        biased[1000:] = 1e4
+        self.assertEqual(self._compare(ref, biased), 1.0)
+
+    def test_nan_reference_row_fails(self):
+        """A NaN reference row is judged, not skipped as a zero row."""
+        ref = self._parts().sum(1).bfloat16().view(-1, 100)
+        nan_ref = ref.clone()
+        nan_ref[0] = float("nan")
+        self.assertEqual(self._compare(nan_ref, ref.clone()), 1.0)
+
+    def test_all_zero_reference_fails(self):
+        """With no row to judge, the check fails rather than passing vacuously."""
+        import torch
+
+        ref = torch.zeros(64, 128).bfloat16()
+        self.assertEqual(self._compare(ref, ref.clone()), 1.0)
+
+
+class TestRunConfigRouting(unittest.TestCase):
+    """How FmoeTuner.run_config calls fused_moe and builds its reference for a
+    row: gate mode, activation dtype, fp8 scale rule and the fp32 retry. The
+    kernel call and the torch reference are replaced by recorders."""
+
+    md, inter, expert, topk = 256, 256, 4, 2
+
+    def setUp(self):
+        import torch
+
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        if not torch.cuda.is_available():
+            self.skipTest("run_config builds its inputs on the GPU")
+        if get_gfx_runtime() != "gfx950":
+            self.skipTest("the rows and their routing are gfx950's")
+
+    def _row(self, token, q_dtype_a, q_dtype_w, act="Silu", kernel1="", stage1=0):
+        return {
+            "gfx": "gfx950",
+            "cu_num": 256,
+            "token": token,
+            "model_dim": self.md,
+            "inter_dim": self.inter,
+            "expert": self.expert,
+            "topk": self.topk,
+            "act_type": f"ActivationType.{act}",
+            "dtype": "torch.bfloat16",
+            "q_dtype_a": q_dtype_a,
+            "q_dtype_w": q_dtype_w,
+            "q_type": "QuantType.per_1x32",
+            "use_g1u1": 1,
+            "doweight_stage1": 0,
+            "kernelName1": kernel1,
+            "run_1stage": stage1,
+        }
+
+    def _run(self, row, first_reference_matches=True):
+        """Run run_config on one row; return the fused_moe kwargs, the reference
+        calls and the result. The kernel returns ones; the reference returns
+        ones, or zeros unless it quantizes the fp32 result."""
+        from unittest import mock
+
+        import pandas as pd
+        import torch
+
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        kernel_calls, reference_calls = [], []
+
+        def kernel(hidden, *args, **kwargs):
+            kernel_calls.append(kwargs)
+            return torch.ones(hidden.shape, dtype=torch.bfloat16, device="cuda")
+
+        def reference(a1_qt, *args, quantize_fp32=False, **kwargs):
+            reference_calls.append(
+                dict(kwargs, a1_dtype=a1_qt.dtype, quantize_fp32=quantize_fp32)
+            )
+            fill = 1.0 if first_reference_matches or quantize_fp32 else 0.0
+            return torch.full(
+                (a1_qt.shape[0], self.md), fill, dtype=torch.bfloat16, device="cuda"
+            )
+
+        tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
+        tuner.untunedf = pd.DataFrame([row])
+        args = SimpleNamespace(warmup=1, iters=2, errRatio=0.05)
+        with mock.patch.object(
+            gemm_moe_tune.FmoeTuner, "torch_moe_2stages", staticmethod(reference)
+        ):
+            (result,) = tuner.run_config(args, target_fused_moe=kernel)
+        self.assertEqual(result["status"], "ok", result)
+        return kernel_calls[-1], reference_calls
+
+    def test_a8w4_runs_interleaved_with_the_fp8_activation(self):
+        from aiter import dtypes
+        from aiter.utility import fp4_utils
+
+        kernel, refs = self._run(
+            self._row(
+                256,
+                "torch.float8_e4m3fn",
+                "torch.float4_e2m1fn_x2",
+                kernel1="flydsl_moe1_afp8_wfp4_bf16_t32x64x256_fp8",
+            )
+        )
+        self.assertEqual(kernel["gate_mode"], "interleave")
+        self.assertIsNone(kernel["quant_dtype_a"])
+        self.assertEqual(refs[0]["a1_dtype"], dtypes.fp8)
+        self.assertIsNotNone(refs[0]["a1_scale"])
+        self.assertIs(refs[0]["fp8_scale_fn"], fp4_utils.f32_to_fused_moe_mxfp8_scale)
+
+    def test_unfused_stage1_quantizes_stage2_input_with_roundup(self):
+        _, refs = self._run(
+            self._row(
+                256,
+                "torch.float8_e4m3fn",
+                "torch.float4_e2m1fn_x2",
+                kernel1="flydsl_moe1_afp8_wfp4_bf16_t32x64x256",
+            )
+        )
+        self.assertIsNone(refs[0]["fp8_scale_fn"])
+
+    def test_gfx942_a8w4_pair_keeps_the_intermediate_unquantized(self):
+        row = self._row(
+            256,
+            "torch.float8_e4m3fn",
+            "torch.float4_e2m1fn_x2",
+            kernel1="flydsl_moe1_afp8_wfp4_bf16_t16x32x256_g942_kw2_qi",
+        )
+        _, refs = self._run(row)
+        self.assertFalse(refs[0]["quantize_intermediate"])
+        row["kernelName1"] = "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_fp8"
+        _, refs = self._run(row)
+        self.assertTrue(refs[0]["quantize_intermediate"])
+
+    def test_a8w4_below_the_bound_warns_and_runs_bf16(self):
+        from aiter import dtypes
+
+        with self.assertLogs("aiter", level="WARNING") as logs:
+            kernel, refs = self._run(
+                self._row(1, "torch.float8_e4m3fn", "torch.float4_e2m1fn_x2")
+            )
+        self.assertEqual(kernel["gate_mode"], "interleave")
+        self.assertEqual(refs[0]["a1_dtype"], dtypes.bf16)
+        self.assertTrue(any("kernels are not what" in m for m in logs.output))
+
+    def test_mxfp8_runs_interleaved_with_the_fp8_activation(self):
+        from aiter import dtypes
+
+        kernel, refs = self._run(
+            self._row(256, "torch.float8_e4m3fn", "torch.float8_e4m3fn")
+        )
+        self.assertEqual(kernel["gate_mode"], "interleave")
+        self.assertEqual(refs[0]["a1_dtype"], dtypes.fp8)
+
+    def test_situv2_row_passes_its_tuned_activation_dtype(self):
+        from aiter import dtypes
+
+        kernel, refs = self._run(
+            self._row(256, "torch.float4_e2m1fn_x2", "torch.float4_e2m1fn_x2", "Situv2")
+        )
+        self.assertEqual(kernel["gate_mode"], "separated")
+        self.assertEqual(kernel["quant_dtype_a"], dtypes.fp4x2)
+        self.assertEqual(refs[0]["a1_dtype"], dtypes.fp4x2)
+
+    def test_asm_1stage_reference_quantizes_the_activation_to_fp4(self):
+        from aiter import dtypes
+
+        kernel, refs = self._run(
+            self._row(
+                16,
+                "torch.bfloat16",
+                "torch.float4_e2m1fn_x2",
+                "Situv2",
+                kernel1="_ZN5aiter46fmoe_bf16_pertokenMXfp4_g1u1_flat_situv2_16x32E",
+                stage1=1,
+            )
+        )
+        self.assertEqual(kernel["quant_dtype_a"], dtypes.bf16)
+        self.assertEqual(refs[0]["a1_dtype"], dtypes.fp4x2)
+
+    def test_failing_shape_is_retried_at_the_fp32_quantization_point(self):
+        row = self._row(256, "torch.float4_e2m1fn_x2", "torch.float4_e2m1fn_x2")
+        _, refs = self._run(row, first_reference_matches=False)
+        self.assertEqual([r["quantize_fp32"] for r in refs], [False, True])
+        _, refs = self._run(row)
+        self.assertEqual([r["quantize_fp32"] for r in refs], [False])
+
+
 class TestMoePowerRanking(unittest.TestCase):
     def test_power_rank_orders_pairs_by_stage_energy(self):
         import pandas as pd
