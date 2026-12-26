@@ -42,6 +42,7 @@ def _get_kernel(
     range_cols,
     tilt,
     fused_softmax,
+    prescale_q,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -71,6 +72,7 @@ def _get_kernel(
         tilt,
         _TILT_LOGIT_UNIT,
         fused_softmax,
+        prescale_q,
     )
 
 
@@ -217,6 +219,18 @@ def _launch_mha_v4_bf16(
         and not thd
         and os.getenv(fused_flag) == "1"
     )
+    # Amortize one BF16 rounding of Q over long self-attention rows.
+    # Custom scales keep the original Q for rollback and LSE accuracy.
+    prescale_q = (
+        fused_softmax
+        and lut is None
+        and not scaled_qk
+        and m == n
+        # The 256-row tile for aligned keys regresses with prescaling.
+        and n % 64 != 0
+        and n >= 6144
+        and softmax_scale == d**-0.5
+    )
     # The pooled pass increases register pressure. With many heads,
     # smaller workgroups can reuse LDS for both K and V.
     if fused_softmax and lut is not None:
@@ -320,6 +334,7 @@ def _launch_mha_v4_bf16(
             range_cols,
             tilt_shift is not None,
             fused_softmax,
+            prescale_q,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst

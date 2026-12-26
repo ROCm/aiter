@@ -58,6 +58,7 @@ def build_mha_v4(
     tilt,
     tilt_unit,
     fused_softmax=False,
+    prescale_q=False,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -123,7 +124,7 @@ def build_mha_v4(
     RANGE_COLS = range_cols
     TILT = tilt
     PRE_SCALE = FUSED_SOFTMAX or SCALED_QK or SOL or scale <= 0.0
-    SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
+    SM_SCALE_LOG2E = 1.0 if prescale_q else (LOG2E if PRE_SCALE else scale * LOG2E)
     LN2 = math.log(2.0)
 
     @fx.struct
@@ -505,9 +506,14 @@ def build_mha_v4(
         q_b_packs = []
         safe_q = q_in_bounds.select(q_offset, fx.Uint64(0))
         for ks in range_constexpr(D_CHUNKS):
-            q_b_packs.append(
-                Vec(global_view(q_ptr, safe_q + ks * 16 + klane * 8, 8).load())
-            )
+            q_vec = Vec(global_view(q_ptr, safe_q + ks * 16 + klane * 8, 8).load())
+            if const_expr(prescale_q):
+                q_fp32 = q_vec.to(fx.Float32)
+                q_vec = Vec.from_elements(
+                    [q_fp32[r] * fx.Float32(scale * LOG2E) for r in range_constexpr(8)],
+                    fx.Float32,
+                ).to(elem_dtype)
+            q_b_packs.append(q_vec)
 
         cols = (fx.Int64(n64) + KV_TILE - 1) // KV_TILE
         if const_expr(SPARSE):
@@ -650,7 +656,12 @@ def build_mha_v4(
                     else fx.Int64(kv_block_start) == fx.Int64(0)
                 )
                 anchor = first_tile.select(c_zero_f, m_running)
-            if const_expr(FUSED_SOFTMAX and not int8_qk):
+            if const_expr(prescale_q):
+                # Q already carries the log2 scale. Seed WMMA in those units.
+                init = fx.Float32(126.94202) - anchor
+                seed = Vec.from_elements([init], fx.Float32).broadcast_to(8)
+                s_raw = scores(q_b_packs, SCALED_QK, seed)
+            elif const_expr(FUSED_SOFTMAX and not int8_qk):
                 den = (
                     _fmax(score_scale, c_zero_f - score_scale) < fx.Float32(1.0e-20)
                 ).select(c_one_f, score_scale)

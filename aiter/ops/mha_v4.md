@@ -17,6 +17,13 @@ one KV split, no per-batch key lengths, E4M3 V and BF16, E4M3 or INT8 Q/K.
 It accepts MHA and GQA with 2, 4, 8 or 16 query heads per KV head. Other
 cases keep their existing kernels.
 
+For dense fused BF16 Q/K and E4M3 V with equal query and key lengths,
+the default scale is folded into Q once per query tile for at least 6,144 tokens and a partial final 64-key tile.
+The log2-scaled Q is rounded to BF16 before WMMA. This saves score
+multiplications but can increase output and LSE error. Custom scales
+keep the original Q. See [#10165](https://github.com/ROCm/aiter/pull/10165)
+for the corresponding gfx942 optimization.
+
 For block-sparse BSHD, use `AITER_MHA_V4_SPARSE_FUSED_SOFTMAX=1` separately.
 The same operand and head restrictions apply. Each mask row starts at its
 first selected key block. Empty rows return zero output and negative infinite
@@ -33,7 +40,7 @@ ranges retain online softmax.
 The first tile seeds a frozen log2 reference. When a tile exceeds it by more
 than 32 bits, both running sums are rescaled by the same power of two.
 For floating-point Q/K, the WMMA accumulator carries the exponential bias and
-row offset. Unlike MX MFMA, ordinary WMMA still needs a separate scale. INT8
+row offset. Unlike MX MFMA, ordinary WMMA needs software scaling. INT8
 applies both after the integer dot. A BF16 Schraudolph proxy is narrowed to
 E4M3 with a power-of-two scale per row per tile. WMMA consumes the rounded P
 for both PV and the row sum. Only the reference adjustment is exact. Both
