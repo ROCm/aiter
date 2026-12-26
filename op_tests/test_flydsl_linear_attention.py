@@ -1127,6 +1127,361 @@ def test_flydsl_gdn_fused(batch, tps, num_k_heads, num_v_heads, pad, verify=None
 test_flydsl_gdn_fused.__test__ = False
 
 
+def ref_gdn_replay(ckpt, records, slot, n):
+    """State [HV, V, K] of ``slot``: its checkpoint with the first ``n`` records folded in."""
+    k, u, g = (r[slot, :, :n].double() for r in records)
+    c = g.cumsum(-1)
+    total = c[:, -1:] if n else torch.zeros(g.shape[0], 1, dtype=torch.float64)
+    w = torch.exp(total - c)
+    state = ckpt[slot].double() * torch.exp(total)[..., None]
+    return (state + torch.einsum("hjv,hj,hjk->hvk", u, w, k)).float()
+
+
+@benchmark()
+def test_flydsl_gdn_fused_replay(
+    batch, tps, num_k_heads, num_v_heads, pad, capacity=16, steps=6
+):
+    """Fused verify on replay records, through ``steps`` verify + commit rounds with
+    random accept lengths. Requests start at different fill levels, some as a prefill
+    leaves them (length -1)."""
+    H, HV, D, T = num_k_heads, num_v_heads, GDN_HEAD_K_DIM, tps
+    C = 2 * H * D + HV * D
+    slots, rows_n = 2 * batch + 3, batch + 2
+    torch.manual_seed(batch * 31 + T * 7 + H)
+    conv_w = (torch.randn(C, 4, dtype=dtypes.fp32) * 0.5).to(dtypes.bf16)
+    conv = torch.randn(slots, C, 3, dtype=dtypes.fp32).to(dtypes.bf16)
+    ckpt = torch.randn(slots, HV, D, D, dtype=dtypes.fp32) * 0.1
+    k, u = (torch.empty(slots, HV, capacity, D, dtype=dtypes.bf16) for _ in range(2))
+    g = torch.empty(slots, HV, capacity, dtype=dtypes.fp32)
+    lengths = torch.full((slots,), -1, dtype=torch.int32)
+    lengths[1::2] = torch.arange(1, slots, 2, dtype=torch.int32) % (capacity - T + 1)
+    records = (k, u, g, lengths)
+    idx = (torch.randperm(slots - 1)[:batch] + 1).to(torch.int32)
+    if pad:
+        idx[-pad:] = -1
+    irow = torch.randperm(rows_n)[:batch].to(torch.int32)
+    A_log = torch.rand(HV, dtype=dtypes.fp32) * 2 - 1
+    dt_bias = torch.rand(HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    phys = torch.zeros(rows_n, C, T + 2, dtype=dtypes.bf16)
+    st = phys.stride()
+    win = phys.as_strided((rows_n, T, C, 3), (st[0], st[2], st[1], st[2]))
+    out = torch.empty(batch * T, HV, D, dtype=dtypes.bf16)
+    z = torch.empty_like(out)
+    x = {}
+
+    def draw():
+        x["qkvz"] = torch.randn(batch * T, C + HV * D, dtype=dtypes.bf16)
+        x["ba"] = torch.randn(batch * T, 2 * HV, dtype=dtypes.bf16)
+
+    def run():
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            x["qkvz"],
+            x["ba"],
+            conv,
+            conv_w,
+            A_log,
+            dt_bias,
+            ckpt,
+            out,
+            idx,
+            None,
+            irow,
+            win,
+            H,
+            T,
+            z,
+            qkvz_layout="flat",
+            replay_records=records,
+        )
+
+    def fill_records():
+        k.normal_()
+        u.normal_()
+        g.uniform_(-1, 0)
+
+    def poison_dead_rows():
+        """An earlier request may leave anything past the length, NaN included."""
+        dead = torch.arange(capacity) >= lengths[:, None]
+        for r in (k, u, g):
+            r.transpose(1, 2)[dead] = float("nan")
+
+    draw()
+    fill_records()
+    assert gdn_fused_decode_supported(
+        x["qkvz"],
+        x["ba"],
+        conv,
+        conv_w,
+        A_log,
+        dt_bias,
+        ckpt,
+        H,
+        qkvz_layout="flat",
+        replay_records=records,
+        num_draft_tokens=T,
+    )
+    live = (idx >= 0).repeat_interleave(T)
+    live_slots = idx[idx >= 0].tolist()
+    worst, flushes = 0.0, 0
+
+    def _close(ref, got, rtol, atol, what):
+        nonlocal worst
+        got, ref = got.float(), ref.float()
+        worst = max(worst, checkAllclose(ref, got, rtol=rtol, atol=atol, msg=what))
+        assert worst <= _TOL_ERR_RATIO, what
+        loose = torch.isclose(got, ref, rtol=_LOOSE * rtol, atol=_LOOSE * atol)
+        assert loose.all(), f"{what}: {int((~loose).sum())} elements beyond {_LOOSE}x"
+
+    for step in range(steps):
+        draw()
+        if step == steps // 2:
+            fill_records()
+            # next to this decay an fp32 prefix sum loses the later ones
+            g[:, ::2, 0] = -(2.0**25)
+            lengths.fill_(capacity - T)  # full: every request flushes
+        poison_dead_rows()
+        before = [t.clone() for t in (ckpt, k, u, g, lengths)]
+        start = ckpt.clone()
+        for s in live_slots:
+            start[s] = ref_gdn_replay(ckpt, (k, u, g), s, max(int(lengths[s]), 0))
+        # a nonzero sentinel: rows of no live request must not be written, even with 0
+        conv_ref, win_ref = conv.clone(), torch.full((rows_n, T, C, 3), 7.0)
+        inter_ref = torch.zeros(rows_n, T, HV, D, D)
+        out_ref = ref_gdn_fused(
+            x["qkvz"],
+            x["ba"],
+            conv_w,
+            conv_ref,
+            start,
+            idx,
+            irow,
+            win_ref,
+            inter_ref,
+            A_log,
+            dt_bias,
+            H,
+            HV,
+            T,
+            verify=True,
+        )
+        out.fill_(float("nan"))
+        phys.fill_(7.0)
+        run()
+        _close(out_ref[live], out[live], 2e-2, 1e-4, "replay verify output")
+        assert (out[~live] == 0).all(), "pad rows are zero"
+        assert torch.equal(z.reshape(batch * T, -1), x["qkvz"][:, C:]), "z"
+        assert torch.equal(conv_ref, conv), "conv state"
+        assert torch.equal(win_ref, win.float()), "conv windows"
+        assert torch.equal(lengths, before[4]), "the lengths are read only"
+        # what the step may write, then everything else bit for bit
+        want = [t.clone() for t in before[:4]]
+        after, after_ref = [], []
+        for n, s in enumerate(idx.tolist()):
+            if s < 0:
+                continue
+            held = max(int(lengths[s]), 0)
+            flush = held + 2 * T > capacity
+            base = 0 if flush else held
+            flushes += flush
+            if flush:
+                _close(start[s], ckpt[s], 1e-4, 1e-4, "flushed checkpoint")
+                want[0][s] = ckpt[s]
+            for w, r in zip(want[1:], (k, u, g)):
+                w[s, :, base : base + T] = r[s, :, base : base + T]
+            # the state after each token is the checkpoint plus the records so far
+            for t in range(T):
+                after.append(ref_gdn_replay(ckpt, (k, u, g), s, base + t + 1))
+                after_ref.append(inter_ref[irow[n], t])
+            # commit: keep 1..T tokens
+            keep = int(torch.randint(1, T + 1, (1,)))
+            lengths[s] = base + keep
+            conv[s] = win[irow[n], keep - 1]
+        # the records round k and u to bf16: up to 2**-8 of |u k|, which reaches ~1
+        after, after_ref = torch.stack(after), torch.stack(after_ref)
+        _close(after_ref, after, 1e-2, 2e-3, "state after a token")
+        for w, r, what in zip(want, (ckpt, k, u, g), ("checkpoint", "k", "u", "g")):
+            same = torch.equal(w.nan_to_num(7.0), r.nan_to_num(7.0))
+            assert same, f"{what} written outside its slots or rows"
+
+    fill_records()
+    result = {"gfx": get_gfx_runtime(), "flushes": flushes, "flydsl err": worst}
+    for what, held in (("append", capacity - 2 * T), ("flush", capacity - T)):
+        lengths.fill_(held)
+        _, result[f"{what} us"] = run_perftest(run)
+    return result
+
+
+test_flydsl_gdn_fused_replay.__test__ = False
+
+
+@_gdn_fused_only
+@pytest.mark.parametrize("batch,pad", [(1, 0), (8, 1)])
+@pytest.mark.parametrize(
+    "tps,capacity",
+    [(1, 16), (2, 8), (3, 16), (4, 16), (4, 27), (5, 16), (6, 16), (7, 16), (8, 16)],
+)
+@pytest.mark.parametrize("num_k_heads,num_v_heads", [(16, 48), (8, 24), (4, 12)])
+def test_flydsl_gdn_fused_replay_matches_reference(
+    batch, pad, tps, capacity, num_k_heads, num_v_heads
+):
+    """(4, 27) is the longest capacity the op takes at 4 draft tokens."""
+    result = test_flydsl_gdn_fused_replay(
+        batch, tps, num_k_heads, num_v_heads, pad, capacity
+    )
+    assert result["flushes"] >= batch - pad
+
+
+@_gdn_fused_only
+def test_gdn_fused_replay_graph_follows_the_lengths():
+    """One captured graph appends or flushes as the lengths say at replay."""
+    H, HV, D, B, T, cap = 8, 24, GDN_HEAD_K_DIM, 2, 4, 16
+    C = 2 * H * D + HV * D
+    torch.manual_seed(3)
+    qkvz = torch.randn(B * T, C + HV * D, dtype=dtypes.bf16)
+    ba = torch.randn(B * T, 2 * HV, dtype=dtypes.bf16)
+    conv_w = (torch.randn(C, 4, dtype=dtypes.fp32) * 0.5).to(dtypes.bf16)
+    A_log = torch.rand(HV, dtype=dtypes.fp32) * 2 - 1
+    dt_bias = torch.rand(HV, dtype=dtypes.fp32).to(dtypes.bf16)
+    idx = torch.arange(B, dtype=torch.int32)
+    fresh = [
+        torch.randn(B, C, 3, dtype=dtypes.bf16),
+        torch.randn(B, HV, D, D, dtype=dtypes.fp32) * 0.1,
+        torch.randn(B, HV, cap, D, dtype=dtypes.bf16) * 0.1,
+        torch.randn(B, HV, cap, D, dtype=dtypes.bf16) * 0.1,
+        -torch.rand(B, HV, cap, dtype=dtypes.fp32),
+        torch.zeros(B, dtype=torch.int32),
+    ]
+    live = [t.clone() for t in fresh]
+    win = torch.zeros(B, T, C, 3, dtype=dtypes.bf16)
+    out, z = (torch.empty(B * T, HV, D, dtype=dtypes.bf16) for _ in range(2))
+
+    def run():
+        conv, ckpt, *records = live
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            qkvz,
+            ba,
+            conv,
+            conv_w,
+            A_log,
+            dt_bias,
+            ckpt,
+            out,
+            idx,
+            None,
+            idx,
+            win,
+            H,
+            T,
+            z,
+            qkvz_layout="flat",
+            replay_records=tuple(records),
+        )
+
+    def outcome(step, lengths):
+        for t, f in zip(live, fresh):
+            t.copy_(f)
+        live[-1].copy_(torch.tensor(lengths, dtype=torch.int32))
+        step()
+        torch.cuda.synchronize()
+        return [t.clone() for t in (out, win, *live)]
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for lengths in ([0, 8], [9, 12], [4, 9]):
+        eager, replayed = outcome(run, lengths), outcome(graph.replay, lengths)
+        for a, b in zip(eager, replayed):
+            assert torch.equal(a, b), f"replay differs at lengths {lengths}"
+        for row, n in enumerate(lengths):
+            flushed = not torch.equal(replayed[3][row], fresh[1][row])
+            assert flushed == (n + 2 * T > cap)
+
+
+@_gdn_fused_only
+def test_gdn_fused_replay_rejects_bad_records():
+    H, HV, D, B, T, slots = 8, 24, GDN_HEAD_K_DIM, 2, 4, 3
+    C = 2 * H * D + HV * D
+    qkvz = torch.zeros(B * T, C + HV * D, dtype=dtypes.bf16)
+    ba = torch.zeros(B * T, 2 * HV, dtype=dtypes.bf16)
+    conv = torch.zeros(slots, C, 3, dtype=dtypes.bf16)
+    conv_w = torch.zeros(C, 4, dtype=dtypes.bf16)
+    gates = torch.zeros(HV, dtype=dtypes.fp32), torch.zeros(HV, dtype=dtypes.bf16)
+    ckpt = torch.zeros(slots, HV, D, D, dtype=dtypes.fp32)
+    idx = torch.arange(B, dtype=torch.int32)
+    win = torch.zeros(B, T, C, 3, dtype=dtypes.bf16)
+    out, z = (torch.empty(B * T, HV, D, dtype=dtypes.bf16) for _ in range(2))
+
+    def make(cap, slots=slots, dtype=dtypes.bf16):
+        k, u = (torch.zeros(slots, HV, cap, D, dtype=dtype) for _ in range(2))
+        g = torch.zeros(slots, HV, cap, dtype=dtypes.fp32)
+        return k, u, g, torch.zeros(slots, dtype=torch.int32)
+
+    def probe(records, num_draft_tokens=T):
+        return gdn_fused_decode_supported(
+            qkvz,
+            ba,
+            conv,
+            conv_w,
+            *gates,
+            ckpt,
+            H,
+            qkvz_layout="flat",
+            replay_records=records,
+            num_draft_tokens=num_draft_tokens,
+        )
+
+    def verify(inter, records):
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            qkvz,
+            ba,
+            conv,
+            conv_w,
+            *gates,
+            ckpt,
+            out,
+            idx,
+            inter,
+            idx,
+            win,
+            H,
+            T,
+            z,
+            qkvz_layout="flat",
+            replay_records=records,
+        )
+
+    good = make(16)
+    assert probe(good)
+    assert probe(None, 8) and not probe(None, 9) and not probe(make(24), 9)
+    with pytest.raises(ValueError, match="need num_draft_tokens"):
+        probe(good, None)
+    k, u, g, n = good
+    odd_k = torch.zeros(k.numel() + 1, dtype=k.dtype)[1:].view_as(k)
+    for bad, match in (
+        (make(2 * T - 1), "capacity >="),
+        (make(28), "no LDS for a second"),
+        (make(16, slots=slots - 1), "k must be contiguous"),
+        (make(16, dtype=dtypes.fp16), "k must be contiguous"),
+        ((k[:, :, :8], u, g, n), "k must be contiguous"),
+        ((k, u[..., :64], g, n), "u must be contiguous"),
+        ((k, u, g.double(), n), "g must be contiguous"),
+        ((k, u, g, n[:-1]), "lengths must be contiguous"),
+        ((k, u, g, n.long()), "lengths must be contiguous"),
+        ((k, u.transpose(2, 3).contiguous().mT, g, n), "u must be contiguous"),
+        ((odd_k, u, g, n), "8-byte aligned"),
+        ((k, u, g, n.cpu()), "lengths is on cpu"),
+        ((k, u, g), r"\(k, u, g, lengths\)"),
+    ):
+        assert not probe(bad)
+        with pytest.raises(ValueError, match=match):
+            verify(None, bad)
+    inter = torch.zeros(B, T, HV, D, D, dtype=dtypes.fp32)
+    for args in ((None, None), (inter, good)):
+        with pytest.raises(ValueError, match="exactly one of"):
+            verify(*args)
+
+
 @_gdn_fused_only
 @pytest.mark.parametrize("batch,pad", [(1, 0), (8, 1), (32, 0)])
 @pytest.mark.parametrize("tps", [1, 2, 4])
@@ -1355,24 +1710,34 @@ def test_gdn_fused_tensor_placement_and_empty_batch():
         H,
         qkvz_layout="flat",
     )
-    fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
-        qkvz,
-        ba,
-        no_conv,
-        conv_weights,
-        A_log,
-        dt_bias,
-        no_state,
-        torch.empty(0, HV, D, dtype=dtypes.bf16),
+    no_records = (
+        *(torch.empty(0, HV, 16, D, dtype=dtypes.bf16) for _ in range(2)),
+        torch.empty(0, HV, 16, dtype=dtypes.fp32),
         idx,
-        torch.zeros(0, T, HV, D, D, dtype=dtypes.fp32),
-        idx,
-        torch.zeros(0, T, C, 3, dtype=dtypes.bf16),
-        H,
-        T,
-        torch.empty(0, HV, D, dtype=dtypes.bf16),
-        qkvz_layout="flat",
     )
+    for states, records in (
+        (torch.zeros(0, T, HV, D, D, dtype=dtypes.fp32), None),
+        (None, no_records),
+    ):
+        fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
+            qkvz,
+            ba,
+            no_conv,
+            conv_weights,
+            A_log,
+            dt_bias,
+            no_state,
+            torch.empty(0, HV, D, dtype=dtypes.bf16),
+            idx,
+            states,
+            idx,
+            torch.zeros(0, T, C, 3, dtype=dtypes.bf16),
+            H,
+            T,
+            torch.empty(0, HV, D, dtype=dtypes.bf16),
+            qkvz_layout="flat",
+            replay_records=records,
+        )
 
 
 @_gdn_fused_only
@@ -1969,6 +2334,17 @@ def main():
         ]
         aiter.logger.info(
             "FlyDSL GDN fused decode/verify summary (markdown):\n%s",
+            pd.DataFrame(rows).to_markdown(index=False),
+        )
+        rows = [
+            test_flydsl_gdn_fused_replay(batch, tps, *heads, 0)
+            for batch, tps, heads in itertools.product(
+                args.batch, args.tps, args.gdn_fused_heads
+            )
+            if tps > 1
+        ]
+        aiter.logger.info(
+            "FlyDSL GDN fused verify on replay records summary (markdown):\n%s",
             pd.DataFrame(rows).to_markdown(index=False),
         )
 

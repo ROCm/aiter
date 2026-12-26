@@ -19,6 +19,17 @@ Per workgroup, in issue order:
   5. output: o (bf16) and, with WRITE_Z, a contiguous z for the caller's gated norm.
 Pad slots (index < 0) write a zero output and leave every cache untouched.
 
+Verify with ``record_cap`` (ReplaySSM) keeps no per-step state. The SSM pool holds a
+checkpoint S_0 and each (slot, v-head) a list of rank-1 records (k, u, g) of the tokens
+committed since. The state is rebuilt before step 3 as
+    S = exp(C) S_0 + sum_j exp(C - C_j) u_j k_j^T,  C_j = g_0 + .. + g_j,  C = C_last
+and step 4 appends one record per token instead. A step that would leave no room for the
+next one flushes: it writes S to the SSM pool and puts its records at row 0.
+The records go through LDS: every thread needs all K channels of k and its own rows of u,
+and holding them in VGPRs leaves one wave per SIMD. A flush needs no atomic. One workgroup
+owns a (slot, v-head); its record loads are consumed into LDS before the barrier that its
+stores follow, and each lane stores only the checkpoint slices it loaded itself.
+
 beta = sigmoid(b) is rounded to bf16 in decode, as the gfx950 Gluon decode does
 (``_dynamics`` in ``fused_gdn_decode_qkvz_ratio.py``), and kept fp32 in verify, as
 the Triton verify does (``fused_sigmoid_gating_delta_rule_update``). The gfx942
@@ -117,6 +128,13 @@ def _conv_silu(svals, xv, w):
     return (acc * _sigmoid(acc)).to(fx.BFloat16).to(fx.Float32)
 
 
+def replay_lds_bytes(num_steps: int, record_cap: int, head_dim: int = 128) -> int:
+    """LDS of one workgroup of a ``record_cap`` build: ``SharedStorage`` below."""
+    conv_outputs = 2 * num_steps * 2 * head_dim
+    records = (record_cap - num_steps) * 2 * head_dim
+    return 4 * (conv_outputs + 4 + records)
+
+
 @per_device_cache
 def create_gdn_fused_kernel(
     num_k_heads: int,
@@ -127,14 +145,22 @@ def create_gdn_fused_kernel(
     dt_bias_dtype: str = "bf16",
     warp_threads_k: int = 8,
     write_z: bool = False,
+    record_cap: int = 0,
     softplus_threshold: float = 20.0,
 ):
     """Fused decode (``verify=False``, ``num_steps=1``) or chain verify (``verify=True``,
     ``num_steps`` draft tokens) launcher. Both share one kernel body; the mode picks the
-    state destination, the beta rounding, the conv-window cache and the output store."""
+    state destination, the beta rounding, the conv-window cache and the output store.
+    ``record_cap`` > 0 builds verify on ReplaySSM records, ``record_cap`` per
+    (slot, v-head), in place of the per-step state cache."""
     H, HV, D, TS = num_k_heads, num_v_heads, head_dim, num_steps
     RATIO = HV // H
     assert HV % H == 0 and D == 128 and TS >= 1 and (verify or TS == 1)
+    replay = record_cap > 0
+    assert not replay or (verify and record_cap >= 2 * TS)
+    # a step flushes unless it leaves room for the next one: at most this many
+    # records are committed when it starts
+    MAX_REC = record_cap - TS
     VPT = 4  # f32 values per lane per state transaction (16 B)
     num_warps = 4  # one thread per q/v channel plus one per k channel: NT = 2 * D
     NT = num_warps * _WARP
@@ -151,15 +177,18 @@ def create_gdn_fused_kernel(
 
     if verify:
         name = f"gdn_verify_fused_h{H}x{HV}_d{D}_t{TS}_{num_warps}w{WTV}x{WTK}"
+        name += f"_rec{record_cap}" if replay else ""
     else:
         name = f"gdn_decode_fused_h{H}x{HV}_d{D}_{num_warps}w{WTV}x{WTK}"
     name += "_z" if write_z else ""
 
     @fx.struct
-    class SharedStorage:
+    class SharedStorage:  # keep replay_lds_bytes in step
         qk: fx.Array[fx.Float32, TS * 2 * D, 16]
         v: fx.Array[fx.Float32, TS * 2 * D, 16]
         flag: fx.Array[fx.Int32, 4, 16]
+        if replay:
+            rec: fx.Array[fx.Float32, MAX_REC * 2 * D, 16]  # [record, u | k, D]
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -190,6 +219,12 @@ def create_gdn_fused_kernel(
         stride_win_w: fx.Int32,
         stride_inter_row: fx.Int64,
         stride_inter_step: fx.Int32,
+        # ReplaySSM records, contiguous: device addresses, 0 in the other builds. A
+        # tensor argument costs the host far more per launch than an integer.
+        rec_k_addr: fx.Int64,  # bf16 [slot, HV, record_cap, K]
+        rec_u_addr: fx.Int64,  # bf16 [slot, HV, record_cap, V]
+        rec_g_addr: fx.Int64,  # fp32 [slot, HV, record_cap]
+        rec_len_addr: fx.Int64,  # int32 [slot] committed records
     ):
         x = ptr_buf_tensor(x_mem, fx.BFloat16)
         conv_w = ptr_buf_tensor(conv_w_mem, fx.BFloat16, unit_elems=4)
@@ -280,6 +315,44 @@ def create_gdn_fused_kernel(
                     )
                 )
 
+        # ---- records: thread t < D stages u channel t, scaled by its replay weight,
+        # and thread t >= D k channel t - D --------------------------------------------
+        if fx.const_expr(replay):
+            rec_lds = shared.rec.ptr
+            rec_hv = slot64 * fx.Int64(HV) + fx.Int64(hv)
+            k_addr = rec_k_addr + rec_hv * fx.Int64(record_cap * D * 2)
+            u_addr = rec_u_addr + rec_hv * fx.Int64(record_cap * D * 2)
+            g_addr = rec_g_addr + rec_hv * fx.Int64(record_cap * 4)
+            rec_k = ptr_buf_tensor(k_addr, fx.BFloat16)
+            rec_k_vec = ptr_buf_tensor(k_addr, fx.BFloat16, unit_elems=VPT)
+            rec_u = ptr_buf_tensor(u_addr, fx.BFloat16)
+            rec_g = ptr_buf_tensor(g_addr, fx.Float32)
+            # a negative length marks a slot whose full state was just written
+            n_raw = sload_i32(rec_len_addr, fx.Int32(slot64))
+            n_rec = (n_raw > fx.Int32(0)).select(n_raw, fx.Int32(0))
+            flush = (n_rec + fx.Int32(2 * TS)) > fx.Int32(record_cap)
+            rec_base = flush.select(fx.Int32(0), n_rec)
+            live_rec, g_rec = [], []
+            for j in range_constexpr(MAX_REC):
+                live_rec.append(fx.Int32(j) < n_rec)
+                g_j = _sload_f32(g_addr, fx.Int32(j))
+                g_rec.append(live_rec[j].select(g_j, fx.Float32(0.0)))
+            # C - C_j summed from the last record back: C minus a prefix sum would
+            # lose the small decays that follow a large one
+            c_after, c_all = [None] * MAX_REC, fx.Float32(0.0)
+            for i in range_constexpr(MAX_REC):
+                j = MAX_REC - 1 - i
+                c_after[j] = c_all
+                c_all = c_all + g_rec[j]
+            ckpt_decay = fx.math.exp2(c_all * fx.Float32(LOG2E))
+            for j in range_constexpr(MAX_REC):
+                w_j = fx.math.exp2(c_after[j] * fx.Float32(LOG2E))
+                r = fx.Int32(j * D) + ch_local
+                x_j = is_qv.select(fx.Float32(rec_u[r]) * w_j, fx.Float32(rec_k[r]))
+                # a dead row may hold NaN, which a weight of 0 would let through
+                x_j = live_rec[j].select(x_j, fx.Float32(0.0))
+                fx.ptr_store(x_j, rec_lds + fx.Int32(j * 2 * D) + tid)
+
         # ---- conv of the T tokens (and verify's conv windows), LDS exchange ----------
         if fx.const_expr(verify):
             win = ptr_buf_tensor(
@@ -340,7 +413,37 @@ def create_gdn_fused_kernel(
         # ---- per-step gating, q/k L2 norm, recurrence ------------------------------
         neg_A = -fx.math.exp2(r_A_log * fx.Float32(LOG2E))
         vec_f32 = T.vec(VPT, T.f32)
-        if fx.const_expr(verify):
+        if fx.const_expr(replay):
+            for p in range_constexpr(V_ITERS * K_ITERS):
+                state_vecs[p] = state_vecs[p] * fx.Float32(ckpt_decay)
+            for j in range_constexpr(MAX_REC):
+                u_lds = rec_lds + fx.Int32(j * 2 * D)
+                k_j = [
+                    fx.ptr_load(
+                        u_lds + fx.Int32(D + ki * TILE_K) + k_vec_start,
+                        result_type=vec_f32,
+                    )
+                    for ki in range(K_ITERS)
+                ]
+                for vi in range_constexpr(V_ITERS):
+                    u_j = fx.ptr_load(u_lds + fx.Int32(vi * V_GROUP) + v_start)
+                    u_vec = fx.Vector.filled(VPT, fx.Float32(u_j), fx.Float32)
+                    for ki in range_constexpr(K_ITERS):
+                        p = vi * K_ITERS + ki
+                        state_vecs[p] = _fma(k_j[ki], u_vec, state_vecs[p])
+            if flush & valid:
+                for vi in range_constexpr(V_ITERS):
+                    gv = v_start + fx.Int32(vi * V_GROUP)
+                    for ki in range_constexpr(K_ITERS):
+                        buf_copy_store(
+                            st_buf,
+                            gv * fx.Int32(D) + k_vec_start + fx.Int32(ki * TILE_K),
+                            state_vecs[vi * K_ITERS + ki],
+                            fx.Float32,
+                            VPT,
+                            cache_modifier=_STATE_CACHE_POLICY,
+                        )
+        if fx.const_expr(verify and not replay):
             # Branch-free intermediate-state stores: a pad request gets a zero-sized
             # buffer descriptor, so the hardware drops its stores and they schedule
             # with the math.
@@ -384,6 +487,21 @@ def create_gdn_fused_kernel(
             for ki in range_constexpr(K_ITERS):
                 q_vecs[ki] = q_vecs[ki] * fx.Float32(inv_q) * fx.Float32(SCALE)
                 k_vecs[ki] = k_vecs[ki] * fx.Float32(inv_k)
+            if fx.const_expr(replay):
+                rec_t = rec_base + fx.Int32(t)
+                if (v_start == fx.Int32(0)) & valid:
+                    for ki in range_constexpr(K_ITERS):
+                        buf_copy_store(
+                            rec_k_vec,
+                            rec_t * fx.Int32(D // VPT)
+                            + lane_k
+                            + fx.Int32(ki * TILE_K // VPT),
+                            k_vecs[ki].to(fx.BFloat16),
+                            fx.BFloat16,
+                            VPT,
+                        )
+                if (tid == fx.Int32(0)) & valid:
+                    rec_g[rec_t] = neg_A * softplus
             dkq = fx.full(VPT, 0.0, fx.Float32)
             for ki in range_constexpr(K_ITERS):
                 dkq = _fma(k_vecs[ki], q_vecs[ki], dkq)
@@ -411,16 +529,20 @@ def create_gdn_fused_kernel(
                     for ki in range_constexpr(K_ITERS):
                         p = vi * K_ITERS + ki
                         state_vecs[p] = _fma(k_vecs[ki], v_new_vec, state_vecs[p])
-                    for ki in range_constexpr(K_ITERS):
-                        kb = k_vec_start + fx.Int32(ki * TILE_K)
-                        buf_copy_store(
-                            ist_buf,
-                            fx.Int32(t) * stride_inter_step + gv * fx.Int32(D) + kb,
-                            state_vecs[vi * K_ITERS + ki],
-                            fx.Float32,
-                            VPT,
-                            cache_modifier=_STATE_CACHE_POLICY,
-                        )
+                    if fx.const_expr(replay):
+                        if (lane_k == fx.Int32(0)) & valid:
+                            rec_u[rec_t * fx.Int32(D) + gv] = v_new.to(fx.BFloat16)
+                    else:
+                        for ki in range_constexpr(K_ITERS):
+                            kb = k_vec_start + fx.Int32(ki * TILE_K)
+                            buf_copy_store(
+                                ist_buf,
+                                fx.Int32(t) * stride_inter_step + gv * fx.Int32(D) + kb,
+                                state_vecs[vi * K_ITERS + ki],
+                                fx.Float32,
+                                VPT,
+                                cache_modifier=_STATE_CACHE_POLICY,
+                            )
                     o_vals.append(o_val)
                 else:
                     # decode: the updated state goes back to the SSM pool in place
@@ -492,6 +614,10 @@ def create_gdn_fused_kernel(
         stride_win_w: fx.Int32,
         stride_inter_row: fx.Int64,
         stride_inter_step: fx.Int32,
+        rec_k_addr: fx.Int64,
+        rec_u_addr: fx.Int64,
+        rec_g_addr: fx.Int64,
+        rec_len_addr: fx.Int64,
         batch_size: fx.Int32,
         stream: fx.Stream = _DEFAULT_STREAM,
     ):
@@ -523,6 +649,10 @@ def create_gdn_fused_kernel(
             stride_win_w,
             stride_inter_row,
             stride_inter_step,
+            rec_k_addr,
+            rec_u_addr,
+            rec_g_addr,
+            rec_len_addr,
         ).launch(
             grid=(batch_size * fx.Int32(HV), 1, 1),
             block=(NT, 1, 1),
@@ -540,4 +670,4 @@ def create_gdn_fused_kernel(
     return set_kernarg_preload(launch, count=16)
 
 
-__all__ = ["create_gdn_fused_kernel"]
+__all__ = ["create_gdn_fused_kernel", "replay_lds_bytes"]

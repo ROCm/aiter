@@ -16,21 +16,23 @@ fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl
     o [B, 1, HV, V] and, if given, a contiguous z [B, HV, V] for the gated norm.
 fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl
     Chain MTP target verify (T draft tokens per request, topk 1). Writes each step's
-    output, conv window and state to the intermediate caches that the rollback reads.
-    The SSM state is only read.
+    output, conv window and state to the intermediate caches that the rollback reads,
+    and only reads the SSM state. Given ``replay_records`` instead of an intermediate
+    state cache, it serves a ReplaySSM state, a checkpoint plus rank-1 records: it
+    appends a record per step and sometimes rewrites the checkpoint.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ...jit.utils.chip_info import get_gfx_runtime
+from ...jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
 from ...utility.graph_alloc import (
     ROUTES_INSIDE_CAPTURE,
     capture_scoped_cache,
     persistent_alloc,
 )
-from .kernels.gdn.decode_fused import create_gdn_fused_kernel
+from .kernels.gdn.decode_fused import create_gdn_fused_kernel, replay_lds_bytes
 from .kernels.tensor_shim import _run_compiled, span_bytes
 
 __all__ = [
@@ -185,6 +187,45 @@ def _check_devices(name: str, device: torch.device, **tensors):
             raise ValueError(f"{name}: {arg} is on {t.device}, expected {device}")
 
 
+def _replay_unsupported_reason(
+    records, ssm_states: torch.Tensor, num_draft_tokens: int
+) -> str | None:
+    """Why verify cannot replay ``records``, or None when it can. ``ssm_states`` has
+    passed :func:`_unsupported_reason`, and ``num_draft_tokens`` its range check."""
+    T = num_draft_tokens
+    if len(records) != 4:
+        return "replay_records must be (k, u, g, lengths)"
+    k, u, g, lengths = records
+    bf16, D = torch.bfloat16, _HEAD_DIM
+    cap = g.shape[-1] if g.dim() else 0
+    slots_hv_cap = (*ssm_states.shape[:2], cap)
+    for name, t, dtype, shape in (
+        ("k", k, bf16, (*slots_hv_cap, D)),
+        ("u", u, bf16, (*slots_hv_cap, D)),
+        ("g", g, torch.float32, slots_hv_cap),
+        ("lengths", lengths, torch.int32, ssm_states.shape[:1]),
+    ):
+        if t.device != ssm_states.device:
+            return f"replay_records {name} is on {t.device}, not {ssm_states.device}"
+        if t.dtype != dtype or t.shape != shape or not t.is_contiguous():
+            return (
+                f"replay_records {name} must be contiguous {dtype} {tuple(shape)}, "
+                f"got {t.dtype} {tuple(t.shape)} with strides {t.stride()}"
+            )
+    # k is written as 4 x bf16
+    if k.data_ptr() % 8:
+        return "replay_records k must be 8-byte aligned"
+    if cap < 2 * T:
+        return f"replaying needs a capacity >= {2 * T} for {T} draft tokens, got {cap}"
+    # one workgroup per CU is slower than the unfused verify
+    if 2 * replay_lds_bytes(T, cap) > get_lds_capacity_bytes(get_gfx_runtime()):
+        return (
+            f"a capacity of {cap} at {T} draft tokens leaves no LDS for a second "
+            "workgroup"
+        )
+    return None
+
+
 def _require_supported(name: str, *probe_args, qkvz_layout: str):
     # The ops run the probe's checks, so nothing reaches the kernels off gfx942 or
     # off the Qwen3.8 shapes even when a caller skips gdn_fused_decode_supported().
@@ -204,6 +245,8 @@ def gdn_fused_decode_supported(
     num_k_heads: int,
     *,
     qkvz_layout: str,
+    replay_records: tuple[torch.Tensor, ...] | None = None,
+    num_draft_tokens: int | None = None,
 ) -> bool:
     """True when the fused decode / verify kernels can serve these tensors.
 
@@ -217,21 +260,30 @@ def gdn_fused_decode_supported(
     state pool with at least ``conv_dim`` channels, as many ``ba`` rows as ``qkvz``
     rows, non-empty pools when there are rows, base addresses aligned to their load width, all on
     one GPU. Verify takes at most 8 draft tokens. Callers keep their unfused path when this returns False.
+
+    A verify caller may pass its ``num_draft_tokens`` to have it checked. A ReplaySSM
+    caller must, together with the ``replay_records`` it will give verify.
     """
-    return (
-        _unsupported_reason(
-            projected_qkvz,
-            projected_ba,
-            conv_states,
-            conv_weights,
-            A_log,
-            dt_bias,
-            ssm_states,
-            num_k_heads,
-            qkvz_layout=qkvz_layout,
-        )
-        is None
+    if replay_records is not None and num_draft_tokens is None:
+        raise ValueError("replay_records need num_draft_tokens")
+    if num_draft_tokens is not None and not 1 <= num_draft_tokens <= _MAX_DRAFT_TOKENS:
+        return False
+    reason = _unsupported_reason(
+        projected_qkvz,
+        projected_ba,
+        conv_states,
+        conv_weights,
+        A_log,
+        dt_bias,
+        ssm_states,
+        num_k_heads,
+        qkvz_layout=qkvz_layout,
     )
+    if reason is None and replay_records is not None:
+        reason = _replay_unsupported_reason(
+            replay_records, ssm_states, num_draft_tokens
+        )
+    return reason is None
 
 
 def _unsupported_reason(
@@ -479,9 +531,50 @@ def fused_qkvzba_conv1d_gated_delta_rule_decode_flydsl(
         0,
         0,
         0,
+        # verify-only record addresses: not read in decode
+        0,
+        0,
+        0,
+        0,
         B,
     )
     return out, initial_state
+
+
+def _check_intermediate_states(
+    name: str, states: torch.Tensor, B: int, T: int, HV: int
+):
+    """The per-step state cache of a verify that does not replay."""
+    V = K = _HEAD_DIM
+    _check(states.dtype == torch.float32, "intermediate_states.dtype == torch.float32")
+    _check(
+        states.dim() == 5 and states.shape[1] >= T,
+        "intermediate_states.dim() == 5 and intermediate_states.shape[1] >= T",
+    )
+    _check(
+        states.shape[2:] == (HV, V, K), "intermediate_states.shape[2:] == (HV, V, K)"
+    )
+    _check(
+        states.stride()[2:] == (V * K, K, 1),
+        "intermediate_states.stride()[2:] == (V * K, K, 1)",
+    )
+    # read and written as dwordx4 from each row's base
+    _check(states.data_ptr() % 16 == 0, "intermediate_states.data_ptr() % 16 == 0")
+    _check(
+        states.stride(0) % 4 == 0 and states.stride(1) % 4 == 0,
+        "intermediate_states.stride(0) % 4 == 0 and intermediate_states.stride(1) % 4 == 0",
+    )
+    if B > 0 and states.shape[0] == 0:
+        raise ValueError(f"{name}: empty intermediate caches for {B} requests")
+    # one request's T steps are addressed from its row with 32-bit offsets
+    if span_bytes(states[:, :T], range(1, 5)) >= 2**31:
+        raise ValueError(
+            f"{name}: the T steps of an intermediate_states row span 2 GiB"
+        )
+    # each (row, step) gets its own state snapshot
+    dims = ((states.shape[0], states.stride(0)), (T, states.stride(1)))
+    if _extent(dims, HV * V * K) is None:
+        raise ValueError(f"{name}: intermediate_states rows or steps overlap")
 
 
 def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
@@ -494,7 +587,7 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
     initial_state: torch.Tensor,
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
-    intermediate_states: torch.Tensor,
+    intermediate_states: torch.Tensor | None,
     intermediate_state_indices: torch.Tensor,
     intermediate_conv_window: torch.Tensor,
     num_k_heads: int,
@@ -502,12 +595,43 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
     z_out: torch.Tensor,
     *,
     qkvz_layout: str,
+    replay_records: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Chain target verify, rows ordered [request, draft token]. ``ssm_state_indices``
     indexes the SSM and conv state pools (-1 = pad); ``intermediate_state_indices``
     indexes the rows of ``intermediate_states`` [row, step, HV, V, K] and
-    ``intermediate_conv_window`` [row, step, conv_dim, 3]. The SSM state is read only.
+    ``intermediate_conv_window`` [row, step, conv_dim, 3]. The SSM state is read only,
+    unless ``replay_records`` flush.
+
+    Pass exactly one of ``intermediate_states`` and ``replay_records``. The latter
+    serves a ReplaySSM state, where ``initial_state`` holds a checkpoint S_0 per slot
+    and ``replay_records`` = (k, u, g, lengths) what came after it: k [slot, HV,
+    capacity, K] and u [slot, HV, capacity, V] in bf16, g [slot, HV, capacity] in fp32
+    and int32 lengths [slot], the committed records (negative counts as 0). With
+    n = lengths[slot], the state verify starts from is
+    ``exp(C) S_0 + sum_{j < n} exp(C - C_j) u_j k_j^T``, C_j = g_0 + .. + g_j and
+    C = C_{n-1}. Each token appends the record of its update instead of a full state:
+    k after the L2 norm, u = beta * (v - exp(g) S k), g = log(decay), with S the state
+    before the token.
+
+    - When n + 2 * num_draft_tokens > capacity, the step flushes: ``initial_state`` is
+      overwritten by the state above and the records go to rows 0 .. T-1. Otherwise
+      they go to rows n .. n+T-1 and ``initial_state`` is only read.
+    - ``lengths`` is never written. Once it knows how many tokens a request keeps, the
+      caller sets it to that count plus 0 after a flush or n otherwise, so it must
+      evaluate the same flush condition.
+    - The kernel folds rows below capacity - num_draft_tokens, the most a step can leave
+      behind, so ``lengths`` must not exceed that: keep num_draft_tokens the same for as
+      long as the records live.
+    - A longer capacity flushes less often but replays more. It is tuned at 16, and
+      rejected once two workgroups no longer fit in the LDS of a CU (over 27 with 4 draft
+      tokens), where one launch is slower than separate conv, gating and recurrence.
     """
+    if (intermediate_states is None) == (replay_records is None):
+        raise ValueError(
+            "fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl: pass exactly one of "
+            "intermediate_states and replay_records"
+        )
     T = num_draft_tokens
     if not 1 <= T <= _MAX_DRAFT_TOKENS:
         raise ValueError(
@@ -549,58 +673,19 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         1 in intermediate_conv_window.stride()[1:],
         "1 in intermediate_conv_window.stride()[1:]",
     )
-    _check(
-        intermediate_states.dtype == torch.float32,
-        "intermediate_states.dtype == torch.float32",
-    )
-    _check(
-        intermediate_states.dim() == 5 and intermediate_states.shape[1] >= T,
-        "intermediate_states.dim() == 5 and intermediate_states.shape[1] >= T",
-    )
-    _check(
-        intermediate_states.shape[2:] == (HV, V, K),
-        "intermediate_states.shape[2:] == (HV, V, K)",
-    )
-    _check(
-        intermediate_states.stride()[2:] == (V * K, K, 1),
-        "intermediate_states.stride()[2:] == (V * K, K, 1)",
-    )
-    # read and written as dwordx4 from each row's base
-    _check(
-        intermediate_states.data_ptr() % 16 == 0,
-        "intermediate_states.data_ptr() % 16 == 0",
-    )
-    _check(
-        intermediate_states.stride(0) % 4 == 0
-        and intermediate_states.stride(1) % 4 == 0,
-        "intermediate_states.stride(0) % 4 == 0 and intermediate_states.stride(1) % 4 == 0",
-    )
-    # one request's T steps of state and of conv window are addressed from its row
-    # with 32-bit offsets
     name = "fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl"
-    if (
-        B > 0
-        and min(intermediate_states.shape[0], intermediate_conv_window.shape[0]) == 0
-    ):
+    if replay_records is not None:
+        reason = _replay_unsupported_reason(replay_records, initial_state, T)
+        if reason is not None:
+            raise ValueError(f"{name}: {reason}")
+    else:
+        _check_intermediate_states(name, intermediate_states, B, T, HV)
+    if B > 0 and intermediate_conv_window.shape[0] == 0:
         raise ValueError(f"{name}: empty intermediate caches for {B} requests")
-    if span_bytes(intermediate_states[:, :T], range(1, 5)) >= 2**31:
-        raise ValueError(
-            f"{name}: the T steps of an intermediate_states row span 2 GiB"
-        )
+    # one request's T steps are addressed from its row with 32-bit offsets
     if span_bytes(intermediate_conv_window[:, :T], range(1, 4)) >= 2**31:
         raise ValueError(f"{name}: the T steps of a conv window row span 2 GiB")
-    # each (row, step) gets its own state snapshot, and each row its own windows
-    if (
-        _extent(
-            (
-                (intermediate_states.shape[0], intermediate_states.stride(0)),
-                (T, intermediate_states.stride(1)),
-            ),
-            HV * V * K,
-        )
-        is None
-    ):
-        raise ValueError(f"{name}: intermediate_states rows or steps overlap")
+    # each row gets its own windows
     row = _conv_window_row_extent(intermediate_conv_window, T)
     if row is None or (
         intermediate_conv_window.shape[0] > 1
@@ -631,9 +716,13 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         out=out,
         z_out=z_out,
         ssm_state_indices=ssm_state_indices,
-        intermediate_states=intermediate_states,
         intermediate_state_indices=intermediate_state_indices,
         intermediate_conv_window=intermediate_conv_window,
+        **(
+            {"intermediate_states": intermediate_states}
+            if replay_records is None
+            else {}
+        ),
     )
     _check_outputs_fit(
         "fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl", out=out, z_out=z_out
@@ -641,11 +730,20 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
     if B == 0:
         return out
     w = intermediate_conv_window
+    config = (H, HV, T, True, K, _dt(dt_bias), _WARP_THREADS_K, True)
+    if replay_records is not None:
+        config += (replay_records[2].shape[2],)
+        records = tuple(t.data_ptr() for t in replay_records)
+        # not written: the records stand in for the per-step states
+        inter, inter_strides = initial_state, (0, 0)
+    else:
+        records = (0, 0, 0, 0)
+        inter, inter_strides = intermediate_states, intermediate_states.stride()[:2]
     _launch(
         create_gdn_fused_kernel,
         # num_k_heads, num_v_heads, num_steps, verify, head_dim, dt_bias_dtype,
-        # warp_threads_k, write_z
-        (H, HV, T, True, K, _dt(dt_bias), _WARP_THREADS_K, True),
+        # warp_threads_k, write_z, and record_cap when it replays
+        config,
         device,
         _layout_key(
             projected_qkvz,
@@ -666,7 +764,7 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         out.view(-1),
         z_out.view(-1),
         w,
-        intermediate_states,
+        inter,
         intermediate_state_indices,
         projected_qkvz.stride(0),
         projected_ba.stride(0),
@@ -679,8 +777,8 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         w.stride(1),
         w.stride(2),
         w.stride(3),
-        intermediate_states.stride(0),
-        intermediate_states.stride(1),
+        *inter_strides,
+        *records,
         B,
     )
     return out
