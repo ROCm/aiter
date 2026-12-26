@@ -689,7 +689,7 @@ inline constexpr WarpSizeValue WARP_SIZE{};
 static inline int get_pci_chip_id_from_kfd_topology(int domain, int bus, int device)
 {
     // location_id[15:0] is the PCI BDF (bus << 8 | device << 3 | function);
-    // partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    // a partition sets its index in the function bits.
     const long location = (static_cast<long>(bus) << 8) | (device << 3);
     std::error_code ec;
     for(std::filesystem::directory_iterator it("/sys/class/kfd/kfd/topology/nodes", ec), end;

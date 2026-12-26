@@ -462,6 +462,64 @@ def get_gfx_runtime_device(device_index: int) -> str:
     return get_gfx_runtime_for_device(device_index)
 
 
+_SYSFS_PCI_DEVICES = "/sys/bus/pci/devices"
+_PARTITION_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
+
+
+@functools.lru_cache(maxsize=1)
+@assume_constant_result
+def get_num_compute_partitions() -> int | None:
+    """Number of compute partitions of each GPU whose KFD nodes this process
+    can read, from the amdgpu driver. Unless CU_NUM is set, the full chip has
+    get_cu_num() (or get_cu_num_device(d)) times this many CUs.
+
+    The mode is current_compute_partition of the PCI device of each of these
+    GPUs. All these GPUs must give one count. The driver makes one KFD node per
+    partition. Thus a GPU shows at most as many nodes as its mode has
+    partitions. It shows all of them when no node is hidden. In CPX, each node
+    has one XCC. The count is then the node count. Only a process that reads
+    every node knows it. None when the process reads no GPU node, or when a
+    mode is missing, unreadable or unknown. None also when these facts
+    disagree, and in an AOT replay. An AOT replay describes no GPU of this
+    node. Does not start HIP.
+    """
+    if os.getenv("AITER_AOT_REPLAY") == "1":
+        return None
+    gpus: dict[str, list[int]] = {}  # num_xcc of each KFD node, by PCI device
+    hidden = False
+    for path in glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*", "properties")):
+        # KFD fails the read of a node of a GPU outside the device cgroup.
+        try:
+            with open(path) as f:
+                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
+            if not int(props["simd_count"]):
+                continue
+            location, domain = int(props["location_id"]), int(props["domain"])
+            num_xcc = int(props["num_xcc"])
+        except (OSError, KeyError, ValueError):
+            hidden = True
+            continue
+        # location_id[15:0] is the PCI BDF. A partition sets its index in the
+        # function bits; the GPU is .0.
+        pci = f"{domain:04x}:{location >> 8 & 0xFF:02x}:{location >> 3 & 0x1F:02x}.0"
+        gpus.setdefault(pci, []).append(num_xcc)
+    counts = set()
+    for pci, xccs in gpus.items():
+        path = os.path.join(_SYSFS_PCI_DEVICES, pci, "current_compute_partition")
+        try:
+            with open(path) as f:
+                mode = f.read().strip()
+        except (OSError, ValueError):
+            return None
+        count = _PARTITION_COUNTS.get(mode)
+        if mode == "CPX" and not hidden and set(xccs) == {1}:
+            count = len(xccs)
+        if count is None or len(xccs) > count or not hidden and len(xccs) < count:
+            return None
+        counts.add(count)
+    return counts.pop() if len(counts) == 1 else None
+
+
 def get_build_targets() -> list[tuple[str, int]]:
     """Return (gfx, cu_num) pairs to compile kernels for.
 
@@ -744,7 +802,7 @@ def _pci_chip_id_from_kfd_topology(device_id):
             f"hipDeviceGetPCIBusId failed with error {err} for device {device_id}"
         )
     # "dddd:bb:dd.f". KFD location_id[15:0] is the BDF (bus << 8 | device << 3 |
-    # function); partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    # function); a partition sets its index in the function bits.
     domain, bus, dev_fn = bus_id.value.decode().split(":")
     domain = int(domain, 16)
     location = (int(bus, 16) << 8) | (int(dev_fn.split(".")[0], 16) << 3)
