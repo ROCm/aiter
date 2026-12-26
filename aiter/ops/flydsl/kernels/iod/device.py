@@ -15,8 +15,8 @@ def launch_rotation():
     """Rotation c of the running launch: workgroup b is on IOD domain ((b + c) & 7) >= 4.
 
     The dispatch of a launch starts on the XCC its hardware queue slot selects:
-    c = 4 - PIPE_ID - 4 QUEUE_ID mod 8, up to one constant common to all slots,
-    which the probe's phase absorbs. Read from HW_ID2, it is the same for every
+    c = 4 - PIPE_ID - 4 QUEUE_ID mod 8. Domain d runs on home d ^ 1
+    (``compact_math.origin_half``). Read from HW_ID2, it is the same for every
     workgroup of a launch.
     """
     # Raw: neither fx nor the ROCDL dialect of the pinned FlyDSL has s_getreg.
@@ -26,17 +26,32 @@ def launch_rotation():
 
 
 def loc_sel(c, a, b):
-    """``a if c else b`` for ``iod_locality.domain_tile`` on traced or Python ints."""
+    """``a if c else b`` on traced or Python ints (``iod_locality.domain_tile``,
+    ``compact_math``)."""
     if isinstance(c, bool):
         return a if c else b
     return c.select(fx.Int32(a), fx.Int32(b))
+
+
+def unit_offsets(plan, a, ka):
+    """Byte offsets (B, scale) of k-block ``a`` of a column, ``plan`` its
+    ``compact_math.column_plan``, in the placed weight and scale."""
+    from .compact_math import compact_units, origin_half
+
+    d, q, u = compact_units(plan, a, ka, loc_sel)
+    qs = u >> 4
+    b_off = (fx.Int64(q) << 15) + fx.Int64(origin_half(q, d) << 14)
+    s_off = (fx.Int64(qs) << 15) + fx.Int64(
+        (origin_half(qs, d) << 14) + ((u & 15) << 10)
+    )
+    return b_off, s_off
 
 
 def _u64(lo, hi):
     return (fx.Int64(lo) & 0xFFFFFFFF) | (fx.Int64(hi) << 32)
 
 
-def unit_offsets(w, a):
+def loc1_offsets(w, a):
     """Byte offsets (B, scale) of k-block ``a`` of a column in the placed weight
     and scale, from words 0..9 of the column's phase-table entry ``w``
     (``iod_locality.unit_offsets`` on the host)."""

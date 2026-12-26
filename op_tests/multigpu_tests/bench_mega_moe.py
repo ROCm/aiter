@@ -295,7 +295,7 @@ def raw_quant_weights(w1, w2):
     return w1_qt, w1_s, w2_qt, w2_s
 
 
-def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
+def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts, allow_relayout=True):
     """Layout-shuffle a group of `n_experts` quantized experts for the kernel.
 
     Both mxfp4 keys share the grouped gfx1250 layout (GUGU-interleaved w1 + the
@@ -303,6 +303,8 @@ def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
     ``fused_moe``: it keys off ``w1.dtype`` to pick the activation dtype, so
     uint8 selects the fp8-activation (a8w4) kernel and fp4x2 the fp4-activation
     (a4w4) one. See ``grouped_moe_gfx1250._grouped_a8w4_tdm_moe``.
+    ``allow_relayout=False`` keeps the stock layout where gfx1250 would place
+    the weights IOD-local (``moe_shuffle_weight_scale``).
     """
     w1_a, w1_ss = moe_shuffle_weight_scale(
         w1_qt.view(torch.uint8),
@@ -310,9 +312,13 @@ def shuffle_group(w1_qt, w1_s, w2_qt, w2_s, spec, n_experts):
         n_experts,
         is_guinterleave=True,
         gate_up=True,
+        allow_relayout=allow_relayout,
     )
     w2_a, w2_ss = moe_shuffle_weight_scale(
-        w2_qt.view(torch.uint8), w2_s.contiguous(), n_experts
+        w2_qt.view(torch.uint8),
+        w2_s.contiguous(),
+        n_experts,
+        allow_relayout=allow_relayout,
     )
     if spec["key"] == "a4w4_mxfp4":
         w1_a = w1_a.view(dtypes.fp4x2)
@@ -719,6 +725,11 @@ class DeviceMoEPipeline:
         self.dev = torch.device("cuda", dist_ctx.local_rank)
         self.comm = None
         self.mega = None
+        # layer -> (w1, w2, sw1, sw2) bf16 weights of that layer (layer 0 is
+        # the constructor's); None shares layer 0's weights.
+        self.layer_factory = None
+        # gfx1250: place the weights IOD-local (moe_shuffle_weight_scale).
+        self.iod_placement = True
         self.graph = None
         self.x0_static = None
         self.out_static = None
@@ -731,15 +742,41 @@ class DeviceMoEPipeline:
         torch.cuda.set_device(self.dist_ctx.local_rank)
         r = self.dist_ctx.rank
 
-        # this rank's LOCAL expert weights (quant + layout shuffle), a8w4.
-        w1_g = self.w1_bf[r * self.EPR : (r + 1) * self.EPR]
-        w2_g = self.w2_bf[r * self.EPR : (r + 1) * self.EPR]
-        if self.n_shared:
-            w1_g = torch.cat((w1_g, self.sw1))
-            w2_g = torch.cat((w2_g, self.sw2))
-        q1, gs1, q2, gs2 = raw_quant_weights(w1_g.contiguous(), w2_g.contiguous())
-        self.w1_a, self.w2_a, self.w1_s, self.w2_s = shuffle_group(
-            q1, gs1, q2, gs2, self.spec, self.EPR + self.n_shared
+        # This rank's LOCAL expert weights, per layer with --independent-weights:
+        # quantize, then time the layout shuffle (or IOD placement).
+        self.packed_layers = []
+        self.pack_times_ms = []
+        for layer in range(self.n_layers if self.layer_factory else 1):
+            w1, w2, sw1, sw2 = (
+                self.layer_factory(layer)
+                if layer
+                else (self.w1_bf, self.w2_bf, self.sw1, self.sw2)
+            )
+            w1_g = w1[r * self.EPR : (r + 1) * self.EPR]
+            w2_g = w2[r * self.EPR : (r + 1) * self.EPR]
+            if self.n_shared:
+                w1_g = torch.cat((w1_g, sw1))
+                w2_g = torch.cat((w2_g, sw2))
+            q1, gs1, q2, gs2 = raw_quant_weights(w1_g.contiguous(), w2_g.contiguous())
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            packed = shuffle_group(
+                q1,
+                gs1,
+                q2,
+                gs2,
+                self.spec,
+                self.EPR + self.n_shared,
+                allow_relayout=self.iod_placement,
+            )
+            torch.cuda.synchronize()
+            self.pack_times_ms.append((time.perf_counter() - start) * 1000)
+            self.packed_layers.append(packed)
+            del w1, w2, sw1, sw2, q1, gs1, q2, gs2
+        print(
+            f"[rank {r}] weight preparation ms per layer: "
+            + json.dumps([round(t, 3) for t in self.pack_times_ms]),
+            flush=True,
         )
 
         from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
@@ -791,14 +828,15 @@ class DeviceMoEPipeline:
             if _PLAN_PREFETCH and layer_idx + 1 < self.n_layers
             else None
         )
+        w1, w2, s1, s2 = self.packed_layers[layer_idx if self.layer_factory else 0]
         y = self.mega(
             xn,
             wts,
             ids,
-            w1=self.w1_a,
-            w2=self.w2_a,
-            w1_scale=self.w1_s,
-            w2_scale=self.w2_s,
+            w1=w1,
+            w2=w2,
+            w1_scale=s1,
+            w2_scale=s2,
             next_topk_ids=next_ids,
             # Named per step, not inherited from construction: building the
             # reduce and running it are separate decisions now.
@@ -1351,16 +1389,19 @@ def main(argv=None):
     # --data-init picks how the weights and the layer-0 tokens are filled; the
     # routing stays random in every mode, since a zero/constant routing would
     # collapse every token onto expert 0 and stop measuring dispatch/combine.
-    w1_bf, w2_bf, sw1, sw2 = make_shared_weights(
-        E,
-        hdim,
-        idim,
-        dtypes.bf16,
-        dev,
-        n_shared=n_shared,
-        seed=_WEIGHT_SEED + args.seed,
-        data_dist=data_dist,
-    )
+    def layer_weights(layer):
+        return make_shared_weights(
+            E,
+            hdim,
+            idim,
+            dtypes.bf16,
+            dev,
+            n_shared=n_shared,
+            seed=_WEIGHT_SEED + args.seed + layer,
+            data_dist=data_dist,
+        )
+
+    w1_bf, w2_bf, sw1, sw2 = layer_weights(0)
     x0 = fill(
         (ct, hdim),
         data_dist,
@@ -1446,6 +1487,9 @@ def main(argv=None):
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
         )
+        if args.independent_weights:
+            pipe.layer_factory = layer_weights
+        pipe.iod_placement = args.iod_placement == "on"
         pipe.setup(x0)
         pipe.capture(x0)
         if not profile_pass:
@@ -1564,7 +1608,16 @@ def main(argv=None):
     if args.acc_verify:
         auto_tol = args.logits_tol is None
         ref = RefModel(w1_bf, w2_bf, sw1, sw2, spec, dev)
-        ref_out = ref.run(x0, ref_routings).float()
+        if args.independent_weights:
+            x_ref = x0.float()
+            for index, (ids, wts) in enumerate(ref_routings):
+                if index:
+                    ref = RefModel(*layer_weights(index), spec, dev)
+                x_ref = x_ref + ref.layer(x_ref, ids, wts)
+                del ref
+            ref_out = x_ref.to(dtypes.bf16).float()
+        else:
+            ref_out = ref.run(x0, ref_routings).float()
         for row in summary_rows:
             label = mode_label(row["stage1_fused"], row["stage2_fused"])
             tol = (
@@ -1765,6 +1818,19 @@ def _parse_args(argv=None):
         "(fp4 e2m1 payload), both with a per-1x32 e8m0 scale plane. The mori "
         "combine (stage2_fused=false) has no mxfp8 and runs those rows on bf16. "
         "Falls back to $COMBINE_QUANT.",
+    )
+    p.add_argument(
+        "--iod_placement",
+        choices=("on", "off"),
+        default="on",
+        help="gfx1250: place the MoE weights IOD-local (on, where the GPU and "
+        "runtime allow it) or keep the stock layout (off, the baseline)",
+    )
+    p.add_argument(
+        "--independent-weights",
+        action="store_true",
+        help="give every layer its own seeded weights (and reference weights) "
+        "instead of sharing layer 0's",
     )
     args = p.parse_args(argv)
     if args.shared_experts is not None:

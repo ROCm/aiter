@@ -1354,7 +1354,6 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     fusion.launch_keys = {(64, 2, 0, 0), (128, 4, 1, 0)}
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: fx.Stream(0))
     monkeypatch.setattr(fusion, "_variant", lambda n: (4, 8 if n == 3502 else 2))
-    monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: 0)
     monkeypatch.setattr(s1f_ctl, "gemm1_requant_disabled", lambda: False)
     handles = {}
 
@@ -1391,13 +1390,13 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(s1f_ctl, "s1f_prefill_tile", lambda *args: 0)
     data = torch.empty(16, dtype=torch.uint8)
-    phase = torch.empty(4, dtype=torch.int32)
-    placed = (phase, 1, iod.GROUP)
-    unplaced = (None, 0, 0)
+    placed = (1, iod.GROUP)
+    unplaced = (0, 0)
     builds, launches, barriers = [], [], []
 
     def compile_only(launch, *args):
         builds.append(launch.loc)
+        assert len(args) == 20 and args[5].dtype == torch.uint8
         assert args[6].dtype == (torch.int32 if launch.loc else torch.uint8)
         return lambda *live: launches.append((launch.loc, live[17]))
 
@@ -1406,7 +1405,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     def run_rank(first, second):
         comm = NS(barrier=lambda: barriers.append(len(launches)))
         dispatch = NS(
-            config=NS(),
+            config=NS(geometry=NS(world_size=4, rank=0), experts_per_rank=96),
             compact=NS(wire_row=16),
             _step=NS(align_m=64, recv_bound=8, g1_tdm_b_th=0, g1_tdm_as_in_prologue=0),
             _slot_bufs=lambda slot: {"send_list": data, "runs": data, "tile_src": data},
@@ -1422,7 +1421,6 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
 
         monkeypatch.setattr(fusion, "_launcher", launcher)
         monkeypatch.setattr(fusion, "_variant_tokens", lambda: [8])
-        monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
         for layout in (first, second):
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
             fusion.step = {
@@ -1449,12 +1447,23 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
             )
 
     # Only one rank changes layout between layers, in either direction.
+    loc1 = (2, iod.GROUP)
+    monkeypatch.setattr(
+        iod, "phase_table", lambda w: torch.zeros(16, dtype=torch.int32)
+    )
     run_rank(placed, placed)
     run_rank(placed, unplaced)
     run_rank(unplaced, placed)
-    assert barriers == [0, 2, 4]  # exactly once per rank, before its first GEMM
-    assert builds == [0, iod.GROUP] * 6
-    assert launches == [(iod.GROUP, 8)] * 3 + [(0, 8)] * 2 + [(iod.GROUP, 8)]
+    run_rank(loc1, placed)
+    run_rank(unplaced, loc1)
+    assert barriers == [0, 2, 4, 6, 8]  # exactly once per rank, before its first GEMM
+    assert builds == [-iod.GROUP, 0, iod.GROUP] * 10
+    assert launches == [(iod.GROUP, 8)] * 3 + [(0, 8)] * 2 + [(iod.GROUP, 8)] + [
+        (-iod.GROUP, 8),
+        (iod.GROUP, 8),
+        (0, 8),
+        (-iod.GROUP, 8),
+    ]
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1506,3 +1515,64 @@ def test_recv_bounds_include_a_non_power_of_two_capacity():
 
     config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 4096, 8)
     assert int(config.max_recv) in warmup.recv_bounds(config)
+
+
+@pytest.mark.parametrize(
+    "layers, masks, want",
+    [
+        (["stock"], None, (0,)),
+        (["compact", "stock"], None, (0, 4)),
+        (["stock", "loc1"], None, (0, -4)),
+        (["loc1", "compact"], None, (0, 4, -4)),
+        (["stock"], [0, 0, 0, 0], (0,)),
+        (["stock"], [0, 1, 0, 1], (0, 4)),
+        (["loc1"], [2, 0, 2, 0], (0, -4)),
+        (["compact"], [1, 0, 2, 0], (0, 4, -4)),
+    ],
+)
+def test_s1f_layout_union(layers, masks, want):
+    calls = []
+
+    def gather(local):
+        calls.append(local)
+        return masks
+
+    mask = int("compact" in layers) | (2 * int("loc1" in layers))
+    plan = s1f_ctl._s1f_layout_groups(mask, 4 if masks else 1, gather)
+    assert plan == want
+    assert calls == ([masks[0]] if masks else [])
+
+
+def test_s1f_layout_union_unknown_peers():
+    plan = s1f_ctl._s1f_layout_groups
+    assert plan(0, 4) == (0, 4, -4)
+    with pytest.raises(ValueError):
+        plan(0, 4, lambda local: [0, 1])
+    with pytest.raises(ValueError):
+        plan(0, 4, lambda local: [0, 1, 2, 7])
+
+
+def test_s1f_uses_bound_ep_group_only(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from aiter.ops.flydsl import iod_locality as il
+
+    cfg = NS(geometry=NS(world_size=2, rank=0), experts_per_rank=96)
+    group = object()
+    comm = NS(_aiter_ep_cpu_group=group)
+    calls = []
+
+    def gather(out, local, group):
+        calls.append((local, group))
+        out[:] = [local, 2]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(il, "live_layout_mask", lambda *a: 1)
+    auto = s1f_ctl._live_s1f_groups
+    weight = torch.empty(1)
+    assert auto(cfg, comm, weight, 4608, 5120, 0) == (0, 4, -4)
+    assert auto(cfg, NS(), weight, 4608, 5120, 0) == (0, 4, -4)
+    assert calls == [(1, group)]
+    cfg.geometry.world_size = 1
+    assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
+    assert calls == [(1, group)]

@@ -671,7 +671,7 @@ def make_s1f_stage1(
     # is on IOD domain ((x + c) % 8) >= 4, c the launch's rotation, which
     # holds its n-tiles in the order of iod_locality.domain_tile. With
     # loc_queues and without xcc_queues, one queue per domain.
-    LOC_GROUP = int(iod_loc) or 1
+    LOC_GROUP = abs(int(iod_loc)) or 1
     assert not LOC or tile_n == 256, "iod_loc needs 256-column n-tiles"
     assert not LOCQ or s1f_domain_queues_fit(
         inter_dim, tile_n
@@ -830,7 +830,7 @@ def make_s1f_stage1(
             defer_c_wait=tile_m > 32 and g1_buffers > 2 and not lds_soa,
             tdm_snop=True,
             out_preshuffled=out_preshuffled,
-            b_placed=LOC,
+            b_placed=2 if iod_loc < 0 else LOC,
             loc_group=LOC_GROUP,
         )
 
@@ -900,6 +900,7 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + ("_xq" if XQ else "")
+            + ("_table" if iod_loc < 0 else "")
             + ("_locs" if LOCS else ("_loc" if LOCQ else ("_locg" if LOC else "")))
             + f"_{g1_name}"
         )
