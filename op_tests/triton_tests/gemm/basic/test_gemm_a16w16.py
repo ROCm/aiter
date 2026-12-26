@@ -384,3 +384,35 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
     )
+
+
+@pytest.mark.parametrize(
+    "M, N",
+    [
+        (m, n)
+        for n, batches in (
+            (256, (8, 16, 32, 64, 80, 96, 128, 192, 256)),
+            (384, (1, 4, 7, 8, 15, 16, 32, 64, 79, 80, 96, 128, 192, 256)),
+            (512, (1, 4, 8, 16)),
+            (2112, (1, 2, 4, 8, 10, 12, 16, 24, 32)),
+        )
+        for m in batches
+    ],
+)
+def test_gemm_a16w16_gfx1250_cluster_decode(M, N):
+    """Exercise the installed BF16 TN schedules and neighboring untuned M."""
+    if (
+        not is_gluon_supported()
+        or torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+        != 96
+    ):
+        pytest.skip("Requires a 96-CU gfx1250 partition")
+    x, w, _, _, y = generate_gemm_a16w16_inputs(M, N, 7168, torch.bfloat16)
+    w.div_(w.shape[1] ** 0.5)
+    out = gemm_a16w16(x, w, y=y, backend="gluon")
+    assert out is y
+    torch.testing.assert_close(
+        out.float(), F.linear(x.float(), w.float()), atol=1e-2, rtol=1e-2
+    )

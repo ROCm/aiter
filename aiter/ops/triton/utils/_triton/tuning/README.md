@@ -52,8 +52,9 @@ The keys are the union of the bucket keys in the kernel family's `DEFAULT.json`
 (`configs/<arch>/<backend>/gemm/<family>/DEFAULT.json`, read through the normal config loader).
 Every key must have an entry in `SEARCH_SPACE`; otherwise the run stops with
 `Unknown config key 'X' in ...: add it to SEARCH_SPACE in space.py first`. A key that only a
-specialized file carries is not tunable until it is in `DEFAULT.json`; the installed baseline
-is timed with such keys stripped (the record lists them as `dropped_keys`).
+specialized file carries is not tunable until it is in `DEFAULT.json`. For kernel types in the
+sweep, the installed baseline is timed with such keys stripped (recorded as `dropped_keys`).
+Installed kernel types outside the sweep are timed with their full config.
 
 ## The search space
 
