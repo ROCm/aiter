@@ -4592,6 +4592,69 @@ def test_mha_v4_mx_hd256_kv_splits_rejects_what_it_cannot_slice(kwargs, error, m
         mha_v4(q, k, k, *(AttentionFormat.MXFP4,) * 3, **kwargs)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize("splits", [2, "auto"])
+@parametrize("key_length", [4096, 4001])
+def test_mha_v4_packed_bf16_hd256_kv_splits_match_the_unsplit_call(splits, key_length):
+    """mha_v4 folds BF16's key ranges into the batch, so only mha_v4_packed slices a dense
+    BF16 call on its causal row."""
+    torch.manual_seed(48)
+    q = torch.randn((1, 512, 2, 256), device="cuda", dtype=torch.bfloat16)
+    ramp = torch.linspace(1.0, 4.0, key_length, device="cuda").view(1, -1, 1, 1)
+    k = (torch.randn((1, key_length, 1, 256), device="cuda") * ramp).to(torch.bfloat16)
+    v = torch.randn_like(k)
+    formats = (AttentionFormat.BF16,) * 3
+    args = (q, k, v, q, k, v, *formats, *scale_modes_for_formats(*formats))
+    count = splits
+    if splits == "auto":
+        count = mha_v4_kv_splits(
+            1,
+            512,
+            2,
+            key_length,
+            q.device,
+            q_format=AttentionFormat.BF16,
+            causal=True,
+            causal_block=key_length,
+        )
+        assert count > 1, count
+
+    out, lse = mha_v4_packed(*args, kv_splits=splits, return_lse=True)
+    torch.cuda.synchronize()
+
+    expected = mha_v4_packed(*args, kv_splits=count, return_lse=True)
+    assert torch.equal(out, expected[0]) and torch.equal(lse, expected[1])
+    plain, plain_lse = mha_v4_packed(*args, return_lse=True)
+    assert not torch.equal(out, plain), "the call did not slice"
+    min_cosine, max_lse_error = _CAUSAL_BOUNDS["bf16"]
+    cosine = torch.nn.functional.cosine_similarity(out.float(), plain.float(), dim=-1)
+    assert cosine.min().item() > min_cosine, cosine.min().item()
+    assert (lse - plain_lse).abs().max().item() < max_lse_error
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize(
+    ("query_length", "key_lengths", "match"),
+    [
+        param(768, False, "at least as many keys as queries", id="more-queries"),
+        param(512, True, "seqlens_k", id="seqlens-k"),
+    ],
+)
+def test_mha_v4_packed_bf16_hd256_kv_splits_rejects_what_it_cannot_slice(
+    query_length, key_lengths, match
+):
+    q = torch.randn((1, query_length, 2, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 512, 2, 256), device="cuda", dtype=torch.bfloat16)
+    formats = (AttentionFormat.BF16,) * 3
+    args = (q, k, k, q, k, k, *formats, *scale_modes_for_formats(*formats))
+    seqlens_k = None
+    if key_lengths:
+        seqlens_k = torch.tensor([500], dtype=torch.int32, device="cuda")
+
+    with expect_raises(NotImplementedError, match=match):
+        mha_v4_packed(*args, kv_splits=2, seqlens_k=seqlens_k)
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 validation")
 def test_mha_v4_packed_kv_splits_without_a_slicing_row():
     """A dense FP8 hd128 launch does not slice its keys: a count raises and "auto", or the 0 a

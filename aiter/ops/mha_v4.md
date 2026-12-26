@@ -184,13 +184,15 @@ of the keys (of each batch's `seqlens_k`, when given), so query `i` stands at ke
 first key outputs 0 with an LSE of `-inf`. The manifest's `mode` 0 rows with `mask` 1 serve it.
 They start their heaviest query tiles first, and `kv_splits` slices each work-group's key walk
 inside the one launch on rows declaring `kv_range`, never folded into the batch as the dense
-per-tensor recipes' key ranges are: MX operands are packed per tile. The partials are BF16.
+per-tensor recipes' key ranges are (MX operands, packed per tile, could not be). The partials are
+BF16.
 
 Without `causal`, `kv_splits` slices a dense call of the head-dimension-256 MX operands the same
-way: on the causal row, under a block holding every key, which masks nothing. That needs `Sq <= Sk`
-and neither `seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not hold. A key length
-that is not whole KV tiles then ends on a tile of the approximate softmax, where the unsplit call
-runs the exact one.
+way: on the causal row, under a block holding every key, which masks nothing. BF16 at that head
+dimension does so through `mha_v4_packed`, while `mha_v4` folds its key ranges into the batch. That
+needs `Sq <= Sk` and neither `seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not
+hold. A key length that is not whole KV tiles then ends on a tile of the approximate softmax, where
+the unsplit call runs the exact one.
 
 ## Packed Layouts
 
