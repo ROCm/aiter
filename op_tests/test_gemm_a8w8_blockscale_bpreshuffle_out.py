@@ -132,5 +132,36 @@ def test_fp16_output_on_asm_row_uses_ck(monkeypatch):
     torch.testing.assert_close(y.float(), ref.float(), atol=0.5, rtol=0.02)
 
 
+@pytest.mark.skipif(gemm_mod.get_gfx() != "gfx942", reason="gfx942 tuned rows")
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        (1, 4096, 4096),
+        (32, 4096, 4096),
+        (16, 5120, 5120),
+        (8, 7168, 5120),
+        (64, 7168, 5120),
+    ],
+)
+def test_tuned_rows_repeat_bitwise(m, n, k):
+    torch.manual_seed(0)
+    x = (torch.randn(m, k, device="cuda") * 0.5).to(dtypes.fp8)
+    w = (torch.randn(n, k, device="cuda") * 0.5).to(dtypes.fp8)
+    x_scale = (
+        (torch.rand(m, k // 128, device="cuda") + 0.5).t().contiguous().view(m, -1)
+    )
+    w_scale = torch.rand(n // 128, k // 128, device="cuda") + 0.5
+    w = shuffle_weight(w, layout=(16, 16))
+    ref = aiter.gemm_a8w8_blockscale_bpreshuffle(x, w, x_scale, w_scale, dtypes.bf16)
+    changed = sum(
+        not torch.equal(
+            aiter.gemm_a8w8_blockscale_bpreshuffle(x, w, x_scale, w_scale, dtypes.bf16),
+            ref,
+        )
+        for _ in range(20)
+    )
+    assert changed == 0, f"{changed} of 20 repeated calls differ from the first"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
