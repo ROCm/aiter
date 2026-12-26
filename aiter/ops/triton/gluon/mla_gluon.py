@@ -145,6 +145,8 @@ def _mla_gluon(
     HAS_PE: gl.constexpr,
     HAS_ATTN_SINK: gl.constexpr,
     SPLIT_REBALANCE: gl.constexpr,  # read each work item's KV range from Split_work
+    ZERO_SCALE: gl.constexpr,  # bh32bn64 only: sm_scale is 0, every key weighs 1
+    IDX_64: gl.constexpr,  # bh32bn64 only: 64-bit arithmetic over the index list
     # fp8 query: max of the fp8 dtype. p <= 1 is scaled into the fp8 range before the
     # cast, and acc is scaled back. 1.0 for a bf16 query.
     P_SCALE: gl.constexpr,
@@ -157,6 +159,7 @@ def _mla_gluon(
             Q_nope, Kv_c_cache, Req_to_tokens, B_seq_len, Attn_sink, O,
             stride_q_nope_bs, stride_q_nope_h, stride_kv_c_bs, stride_o_b, stride_o_h, stride_attn_sink,
             sm_scale, BLOCK_H, NHEAD // BLOCK_H, NUM_XCDS, BLOCK_N, HAS_ATTN_SINK,
+            ZERO_SCALE, IDX_64,
         )
     else:
         # Grid mapping: bh64 uses 3-D XCD-aware multi-batch; bh16bn64 and bh16bn128
@@ -1641,6 +1644,12 @@ def _mla_gluon_launch(
         # with several KV splits, the reduce adds the sink once for each sequence
         HAS_ATTN_SINK=has_attn_sink and NUM_KV_SPLITS == 1,
         SPLIT_REBALANCE=split_rebalance,
+        # The launch rounds sm_scale to fp32, which is 0 up to 2^-150 (the
+        # selection admits sm_scale >= 0 only).
+        ZERO_SCALE=REGIME == "bh32bn64" and sm_scale <= 2.0**-150,
+        # A row has at most numel() slots, and the tile arithmetic over n slots
+        # stays at or below n + 2 * BLOCK_N - 2: below 2^31 up to this count.
+        IDX_64=REGIME == "bh32bn64" and page_table.numel() > 2**31 - 2 * BLOCK_N + 1,
         P_SCALE=get_dtype_max(q_nope.dtype) if fp8_query else 1.0,
     )
 

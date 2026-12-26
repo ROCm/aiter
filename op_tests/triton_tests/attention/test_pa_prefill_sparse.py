@@ -647,6 +647,36 @@ def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
     _check_gfx950_single_source(T, 32, with_sink, -(512**-0.5))
 
 
+# At softmax_scale=0 every key weighs exactly 1, whatever its score: each row's
+# output is the sum of its two KV rows divided by 2 (plus e^sink with a sink).
+# The first key's score is 2^63 * 2^63 = 2^126; a scale raised to 2^-126
+# instead of 0 makes it weigh 2 against the second key's 1. bh32bn64 serves
+# both shapes.
+@pytest.mark.parametrize("with_sink", [False, True])
+@pytest.mark.parametrize("H", [32, 64])
+def test_pa_prefill_sparse_gfx950_zero_scale_exact(H, with_sink):
+    _gfx950_only()
+    T, D, dev = (_bh32_min_rows() if H == 32 else 300), 512, "cuda"
+    torch.manual_seed(0)
+    q = torch.zeros(T, H, D, dtype=torch.bfloat16, device=dev)
+    q[..., 0] = 2.0**63
+    kv = torch.zeros(2, D, dtype=torch.bfloat16, device=dev)
+    kv[0] = torch.randn(D, device=dev)
+    kv[0, 0] = 2.0**63
+    indices = torch.tensor([0, 1], dtype=torch.int32, device=dev).repeat(T)
+    indptr = torch.arange(0, 2 * T + 1, 2, dtype=torch.int32, device=dev)
+    sink = None
+    denom = torch.full((H, 1), 2.0, dtype=torch.float64, device=dev)
+    if with_sink:
+        sink = torch.linspace(-2.0, 2.0, H, dtype=torch.float32, device=dev)
+        denom += sink.double().exp()[:, None]
+    expected = (kv[0].double() / denom).expand(T, H, D)
+    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, 0.0)
+    # the exact result to a relative tolerance of 2^-7; with the scale raised
+    # to 2^-126 the output is about 4/3 of it without a sink, more with one
+    torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
+
+
 # Both sides of each bound of bh32bn64: at H=32 it takes T from
 # _bh32_min_rows() (the gfx950 config's query rows per CU), at H=64 a T that
 # bh64 cannot run (not a multiple of 64). Rows of 256 slots keep bh64 within
