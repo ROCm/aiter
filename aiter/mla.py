@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 
 import aiter
-from aiter import dtypes
+from aiter import dtypes, mla_fast
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
@@ -1791,6 +1791,23 @@ def _mla_decode_fwd_native(
             assert False, f"{nhead=} and {max_seqlen_q=} not supported"
 
         split_rows = reduce_partial_map.size(0) * max_seqlen_q if has_partials else 0
+        # Opt-in fast gfx942 decode: its own work table and its two kernels.
+        fast_tab = None
+        if not return_lse and not return_logits and g_kv_indptr is None:
+            fast_tab = mla_fast.table(
+                work_info_set,
+                q,
+                kv_buffer,
+                o,
+                nhead,
+                nhead_kv,
+                max_seqlen_q,
+                page_size,
+                kv_scale,
+                cp_world_size,
+            )
+        if fast_tab is not None:
+            split_rows = fast_tab.num_partials
         logits = torch.empty(
             (split_rows, 1, nhead, v_head_dim),
             dtype=dtypes.fp32,
@@ -1811,7 +1828,18 @@ def _mla_decode_fwd_native(
 
         use_opus = head_plan.backend == _MlaBackendId.OPUS
 
-        if use_ps1_asm:
+        if fast_tab is not None:
+            mla_fast.stage1(
+                fast_tab,
+                q,
+                kv_buffer,
+                kv_indices,
+                sm_scale,
+                kv_scale,
+                logits,
+                attn_lse,
+            )
+        elif use_ps1_asm:
             aiter.mla_ps1_fp8_asm_fwd(
                 logits.view(-1, nhead, v_head_dim),
                 attn_lse.view(-1, nhead),
@@ -1949,7 +1977,9 @@ def _mla_decode_fwd_native(
                 causal,
             )
 
-        if has_partials:
+        if fast_tab is not None:
+            mla_fast.reduce(fast_tab, logits, attn_lse, o)
+        elif has_partials:
             _mla_decode_reduce_v1_dispatch(
                 logits,
                 attn_lse,
