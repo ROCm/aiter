@@ -1006,9 +1006,28 @@ def _register_all_configs():
 _register_all_configs()
 
 
-# Expanded as keyword arguments only. Plain per-token calls share the
-# same compile key as before the decode specializations.
-_PT_DEFAULT_KWARGS = {"per_token": True}
+# Only immutable schedule parameters are cached. Callers expand the result
+# into fresh keyword arguments so no tensor or storage address is retained.
+@functools.lru_cache(maxsize=32)
+def _pt_stage1_options(n16, split_tokens, k128, prefetch):
+    options = {"per_token": True}
+    if n16:
+        options["_pt_n16"] = True
+        if split_tokens:
+            options["_pt_split_tokens"] = split_tokens
+    elif k128:
+        options["_pt_k128"] = True
+    elif prefetch:
+        options["_pt_prefetch"] = True
+    return options
+
+
+@functools.lru_cache(maxsize=4)
+def _pt_stage2_options(reduce_tokens):
+    options = {"per_token": True}
+    if reduce_tokens:
+        options["_pt_reduce_tokens"] = reduce_tokens
+    return options
 
 
 def compile_flydsl_moe_stage1(
@@ -1088,17 +1107,6 @@ def compile_flydsl_moe_stage1(
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
 
-        pt_args = _PT_DEFAULT_KWARGS if per_token else {}
-        if per_token:
-            if _pt_n16:
-                pt_args = {"per_token": True, "_pt_n16": True}
-                if _pt_split_tokens:
-                    pt_args["_pt_split_tokens"] = _pt_split_tokens
-            elif _pt_k128:
-                pt_args = {"per_token": True, "_pt_k128": True}
-            elif _pt_prefetch:
-                pt_args = {"per_token": True, "_pt_prefetch": True}
-
         return compile_mixed_moe_gemm1(
             model_dim=model_dim,
             inter_dim=inter_dim,
@@ -1128,7 +1136,11 @@ def compile_flydsl_moe_stage1(
             v2_output_layout=v2_output_layout,
             # Only the per_Token kernels carry the key (cache entries of the
             # others are unchanged).
-            **pt_args,
+            **(
+                _pt_stage1_options(_pt_n16, _pt_split_tokens, _pt_k128, _pt_prefetch)
+                if per_token
+                else {}
+            ),
         )
     else:
         raise ValueError(
@@ -1198,10 +1210,6 @@ def compile_flydsl_moe_stage2(
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
 
-        pt_args = _PT_DEFAULT_KWARGS if per_token else {}
-        if per_token and _pt_reduce_tokens:
-            pt_args = {"per_token": True, "_pt_reduce_tokens": _pt_reduce_tokens}
-
         return compile_mixed_moe_gemm2(
             model_dim=model_dim,
             inter_dim=inter_dim,
@@ -1233,7 +1241,7 @@ def compile_flydsl_moe_stage2(
             enable_bias=enable_bias,
             # Only the per_Token kernels carry the key, so every other
             # kernel's cache entry is unchanged.
-            **pt_args,
+            **(_pt_stage2_options(_pt_reduce_tokens) if per_token else {}),
         )
     else:
         raise ValueError(
@@ -2335,29 +2343,30 @@ def _flydsl_moe_stage1_impl(
     kernel_bias = None if _is_splitk else bias
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
-    pt_k_tail = per_token and model_dim % tile_k != 0
-    if pt_k_tail:
-        from .kernels.mixed_moe_gemm_2stage_common import _pt_direct_k128
+    if per_token:
+        pt_k_tail = model_dim % tile_k != 0
+        if pt_k_tail:
+            from .kernels.mixed_moe_gemm_2stage_common import _pt_direct_k128
 
-        # A K128 step covers two complete shuffled K64 cells at the original
-        # row stride of both operands.
-        pt_k128 = (
-            use_async_copy
-            and k_wave == 1
-            and not model_dim_pad
-            and _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k)
-            and _pt_vector_inputs(a, w1)
-            and w1.shape == (E, 2 * inter_dim, model_dim)
-            and _pt_gfx950_256(dev)
-        )
-        if not pt_k128:
-            # Storage may be reused, so rebuild the padded operands on each call.
-            _k_delta = tile_k - model_dim % tile_k
-            a = _mxscale_zero_pad_last(a, _k_delta)
-            w1 = _mxscale_pad_weight_k(
-                w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
+            # A K128 step covers two complete shuffled K64 cells at the original
+            # row stride of both operands.
+            pt_k128 = (
+                use_async_copy
+                and k_wave == 1
+                and not model_dim_pad
+                and _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k)
+                and _pt_vector_inputs(a, w1)
+                and w1.shape == (E, 2 * inter_dim, model_dim)
+                and _pt_gfx950_256(dev)
             )
-            model_dim += _k_delta
+            if not pt_k128:
+                # Storage may be reused, so rebuild the padded operands on each call.
+                _k_delta = tile_k - model_dim % tile_k
+                a = _mxscale_zero_pad_last(a, _k_delta)
+                w1 = _mxscale_pad_weight_k(
+                    w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
+                )
+                model_dim += _k_delta
     _n_in = inter_dim * 2 if use_mx_gemm else inter_dim
     _k_in = model_dim
     _swiglu_limit_val = runtime_swiglu_limit(swiglu_limit, act)
@@ -3210,9 +3219,6 @@ def _flydsl_moe_stage2_impl(
         )
 
     num_xcds = get_num_xcds(device_index=inter_states.device.index)
-    pt_args = _PT_DEFAULT_KWARGS if per_token else {}
-    if pt_fused:
-        pt_args = {"per_token": True, "_pt_reduce_tokens": int(token_num)}
     exe = _compile_kernel(
         num_xcds=num_xcds,
         model_dim=model_dim,
@@ -3238,13 +3244,17 @@ def _flydsl_moe_stage2_impl(
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
-        **pt_args,
+        **(
+            _pt_stage2_options(int(token_num) if pt_fused else 0)
+            if per_token
+            else {}
+        ),
     )
     _run_compiled(exe, args)
 
-    if pt_fused:
-        return out
     if not accumulate:
+        if pt_fused:
+            return out
         use_mask = expert_mask is not None
         if use_mask and topk_ids is None:
             raise ValueError(
