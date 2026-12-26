@@ -305,6 +305,20 @@ jobs:
           fi
           echo "CK commit: $(git -C 3rdparty/composable_kernel rev-parse HEAD)"
 
+      - name: Restore sccache
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: restore_sccache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: .aiter-sccache/cache
+          key: ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-
+            ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-
+
       - name: Docker login
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         env:
@@ -353,6 +367,10 @@ jobs:
             --network=host \
             -e GPU_ARCHS="${GPU_ARCH_LIST}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
+            -e AITER_USE_SCCACHE=1 \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${WORKSPACE}:/workspace" \
             -w /workspace \
             "${DOCKER_IMAGE}" \
@@ -361,6 +379,7 @@ jobs:
               # The checkout and its submodules belong to the runner user.
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
+              . .github/scripts/aiter_sccache_env.sh
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
               python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
               python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
@@ -411,7 +430,11 @@ jobs:
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
             -e AITER_CI_CHECK_CODEGEN="${BUILD_INPUT_HASH:+1}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
+            -e AITER_USE_SCCACHE="${AITER_CI_PREBUILD_KERNELS}" \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${WORKSPACE}:/workspace" \
             -w /workspace \
             "${DOCKER_IMAGE}" \
@@ -596,6 +619,27 @@ jobs:
           mkdir -p aiter_wheels
           cp dist/*.whl aiter_wheels/
           ls -lh aiter_wheels
+
+      - name: Inspect sccache before save
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          if [ ! -d .aiter-sccache ]; then
+            echo "No .aiter-sccache directory was created."
+            exit 0
+          fi
+          du -sh .aiter-sccache .aiter-sccache/cache 2>/dev/null || true
+          find .aiter-sccache -maxdepth 4 -printf '%M %u:%g %p\n' 2>/dev/null | head -300 || true
+          find .aiter-sccache ! -readable -print 2>/dev/null | head -100 || true
+          find .aiter-sccache \( -type s -o -type p \) -print 2>/dev/null || true
+
+      - name: Save sccache
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .aiter-sccache/cache
+          key: ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-${{ github.run_id }}
 
       - name: Save Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}

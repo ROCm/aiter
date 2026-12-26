@@ -327,6 +327,38 @@ def get_cxx_compiler():
     return "c++"
 
 
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _use_sccache_for_hip() -> bool:
+    return not IS_WINDOWS and _truthy_env("AITER_USE_SCCACHE")
+
+
+def _sccache_hip_compiler_command(compiler: str) -> str:
+    if not _use_sccache_for_hip():
+        return _posix_path(compiler)
+    sccache = os.environ.get("SCCACHE", "sccache")
+    return f"{_posix_path(sccache)} {_posix_path(compiler)}"
+
+
+def _get_rocm_clang_path() -> str:
+    """Compiler path for sccache's native ROCm clang HIP mode.
+
+    sccache does not treat hipcc's .cu wrapper path the same as hipcc itself:
+    it may run CUDA preprocessing before hipcc has a chance to select HIP.
+    Route cached HIP compiles through ROCm's clang driver directly, with
+    explicit `-x hip --rocm-path=...` flags added to the rule below.
+    """
+    for path in (
+        _join_rocm_home("bin", "amdclang++"),
+        _join_rocm_home("llvm", "bin", "clang++"),
+    ):
+        if os.path.exists(path):
+            return path
+    return _get_hipcc_path()
+
+
 def _is_binary_build() -> bool:
     import torch
 
@@ -1989,11 +2021,17 @@ def _write_ninja_file(
     config = ["ninja_required_version = 1.3"]
     config.append(f"cxx = {_posix_path(compiler)}")
     if with_cuda or cuda_dlink_post_cflags:
-        nvcc = _get_hipcc_path()
-        config.append(f"nvcc = {_posix_path(nvcc)}")
+        nvcc = _get_rocm_clang_path() if _use_sccache_for_hip() else _get_hipcc_path()
+        config.append(f"nvcc = {_sccache_hip_compiler_command(nvcc)}")
 
     if IS_HIP_EXTENSION:
         post_cflags = COMMON_HIP_FLAGS + post_cflags
+    if with_cuda and IS_HIP_EXTENSION and _use_sccache_for_hip():
+        cuda_cflags = [
+            "-x",
+            "hip",
+            f"--rocm-path={shlex.quote(_posix_path(ROCM_HOME))}",
+        ] + cuda_cflags
     flags = [f'cflags = {" ".join(cflags)}']
     flags.append(f'post_cflags = {" ".join(post_cflags)}')
     if with_cuda:

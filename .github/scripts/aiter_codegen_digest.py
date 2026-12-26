@@ -52,7 +52,9 @@ def copy_repo(repo, dst):
     def ignore(path, names):
         rel = os.path.relpath(path, repo)
         if rel == ".":
-            return {".git", "aiter_meta", "build", "dist"} & set(names)
+            return {".git", ".aiter-sccache", "aiter_meta", "build", "dist"} & set(
+                names
+            )
         if rel == os.path.join("aiter", "jit"):
             return {n for n in names if n == "build" or n.endswith(".so")}
         return set()
@@ -104,7 +106,21 @@ def without_root(data, root):
     # The path comes first in the pattern, which makes the search fast.
     start = rb"(?:(?<![\w./-]" + root + rb")|(?<=-[IL]" + root + rb"))"
     path = root + start + rb"(?![\w-]|\.\w)"
-    return re.sub(path, b"@REPO@", data)
+    data = re.sub(path, b"@REPO@", data)
+
+    # sccache only affects how object files are reached; its checkout-local
+    # binary/cache path must not make the generated compile-command digest
+    # differ between the temporary codegen copy and the real /workspace build.
+    for value in (b"/workspace/.aiter-sccache", b"@REPO@/.aiter-sccache"):
+        data = data.replace(value, b"@SCCACHE_ROOT@")
+    for env_name, marker in (
+        ("AITER_SCCACHE_ROOT", b"@SCCACHE_ROOT@"),
+        ("SCCACHE", b"@SCCACHE@"),
+    ):
+        value = os.environ.get(env_name)
+        if value:
+            data = data.replace(os.fsencode(value), marker)
+    return data
 
 
 def digests(repo):
