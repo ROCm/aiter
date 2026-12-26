@@ -35,7 +35,9 @@ a8w8_blockscale_gemm instance gen for cktile
 
 
 class gemm_a8w8_blockscale_codegen:
-    def __init__(self, working_path: str, istune=False, tune_file=None):
+    def __init__(
+        self, working_path: str, istune=False, tune_file=None, *, output_dtype=None
+    ):
         self.working_path = working_path
         if not os.path.exists(working_path):
             os.makedirs(working_path)
@@ -43,6 +45,7 @@ class gemm_a8w8_blockscale_codegen:
         self.impl_path = os.path.join(working_path, "impl")
         self.instances_path = os.path.join(working_path, "instances")
         self.istune = istune
+        self.output_dtype = None if istune else output_dtype
         self.tune_file = tune_file
 
     def get_tune_dict(self, tune_dict_csv: str):
@@ -57,7 +60,7 @@ class gemm_a8w8_blockscale_codegen:
                 libtype="cktile",
                 kernels_by_name=candidate_kernels_by_name,
             )
-        return default_kernels_cktile_dict
+        return dict(default_kernels_cktile_dict)
 
     def gen_cktile_instance(self, k: TileKernelInstance):
         """
@@ -140,12 +143,14 @@ template torch::Tensor
         )
         # TODO: dFP8_eFP8
 
-        Path(os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")).write_text(
-            INSTANCE_dFP32_eBF16
-        )
-        Path(os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")).write_text(
-            INSTANCE_dFP32_eFP16
-        )
+        if self.output_dtype != "fp16":
+            Path(
+                os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")
+            ).write_text(INSTANCE_dFP32_eBF16)
+        if self.output_dtype != "bf16":
+            Path(
+                os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")
+            ).write_text(INSTANCE_dFP32_eFP16)
 
     def gen_lookup_dict(self, kernels_dict: dict):
         """
@@ -272,7 +277,7 @@ torch::Tensor
         # generate manifest header for kernel instances
         self.gen_manifest_head(kernels_dict)
 
-    def run(self):
+    def run(self, bpreshuffle_tune_file=None):
         """
         Run codegen and generate all the files together
         """
@@ -295,6 +300,13 @@ torch::Tensor
             # cannot reference a valid candidate that is absent from the .so.
             runtime_kernels = self.get_tune_dict(self.tune_file)
             runtime_kernels.update(candidate_kernels_cktile_dict)
+            if bpreshuffle_tune_file:
+                # Layouts can have different kernels for the same shape.
+                # Preserve both by name, including any cross-arch candidates.
+                extra = self.get_tune_dict(bpreshuffle_tune_file)
+                runtime_kernels.update(
+                    {k.name: k for key, k in extra.items() if isinstance(key, tuple)}
+                )
             self.gen_code(runtime_kernels)
 
 
@@ -327,6 +339,10 @@ if __name__ == "__main__":
         "--tune", action="store_true", required=False, help="generated tune instances"
     )
 
+    parser.add_argument("--output-dtype", choices=("bf16", "fp16"))
+    parser.add_argument("--bpreshuffle-tune-file")
     args = parser.parse_args()
-    codegen = gemm_a8w8_blockscale_codegen(args.working_path, args.tune, args.tune_file)
-    codegen.run()
+    codegen = gemm_a8w8_blockscale_codegen(
+        args.working_path, args.tune, args.tune_file, output_dtype=args.output_dtype
+    )
+    codegen.run(args.bpreshuffle_tune_file)

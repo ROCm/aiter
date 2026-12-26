@@ -933,6 +933,9 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
             "CK_3RDPARTY_DIR": os.path.join(self.root, "absent_ck"),
             "HIP_KITTENS_DIR": os.path.join(self.root, "absent_kittens"),
             "get_user_jit_dir": lambda: self.root,
+            "_is_current_build": lambda _name, _dir: None,
+            "_is_read_only_install": lambda: False,
+            "_stamp_build": lambda _name: None,
             "get_hip_version": lambda: "7.0.0",
             "parse": version,
             "Version": version,
@@ -1000,6 +1003,27 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
                 self.sidecar, self.artifact, self.keys(1, 7, 9)
             )
         )
+
+    def test_build_discards_objects_of_another_package(self):
+        stamped = []
+        self.core["_stamp_build"] = stamped.append
+        cached = Path(self.op_dir) / "cached.o"
+        for read_only, current, kept in (
+            (False, None, True),
+            (False, True, True),
+            (False, False, False),
+            (True, None, False),
+            (True, True, True),
+            (True, False, False),
+        ):
+            with self.subTest(read_only=read_only, current=current):
+                self.core["_is_read_only_install"] = lambda ro=read_only: ro
+                self.core["_is_current_build"] = lambda _name, _dir, c=current: c
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.touch()
+                self.build(7)
+                self.assertEqual(cached.exists(), kept)
+        self.assertEqual(stamped, ["module_deepgemm_opus"] * 6)
 
     def test_repeated_build_installs_new_kids_under_stable_target_name(self):
         self.build(7)

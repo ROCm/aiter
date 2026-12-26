@@ -28,6 +28,7 @@ from ..jit.utils.chip_info import get_cu_num
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..ops.gemm_op_common import (
+    _ck_gemm_prebuilt,
     find_padded_m_row,
     get_padded_m,
     mxscale_w_scale_block,
@@ -84,7 +85,10 @@ def gen_gemm_a8w8_ck_fake_tensors(
 
 
 @compile_ops(
-    "module_gemm_a8w8", fc_name="gemm_a8w8", gen_fake=gen_gemm_a8w8_ck_fake_tensors
+    "module_gemm_a8w8",
+    gen_func=_ck_gemm_prebuilt("module_gemm_a8w8"),
+    fc_name="gemm_a8w8",
+    gen_fake=gen_gemm_a8w8_ck_fake_tensors,
 )
 def gemm_a8w8_ck(
     XQ: torch.Tensor,
@@ -707,6 +711,7 @@ def gen_gemm_a8w8_blockscale_ck_fake_tensors(
 
 @compile_ops(
     "module_gemm_a8w8_blockscale",
+    gen_func=_ck_gemm_prebuilt("module_gemm_a8w8_blockscale"),
     fc_name="gemm_a8w8_blockscale",
     gen_fake=gen_gemm_a8w8_blockscale_ck_fake_tensors,
 )
@@ -736,6 +741,7 @@ def gen_gemm_a8w8_blockscale_cktile_fake_tensors(
 
 @compile_ops(
     "module_gemm_a8w8_blockscale_cktile",
+    gen_func=_ck_gemm_prebuilt("module_gemm_a8w8_blockscale_cktile"),
     fc_name="gemm_a8w8_blockscale_cktile",
     gen_fake=gen_gemm_a8w8_blockscale_cktile_fake_tensors,
 )
@@ -764,6 +770,7 @@ def gen_gemm_a8w8_blockscale_bpreshuffle_ck_fake_tensors(
 
 @compile_ops(
     "module_gemm_a8w8_blockscale_bpreshuffle",
+    gen_func=_ck_gemm_prebuilt("module_gemm_a8w8_blockscale_bpreshuffle"),
     fc_name="gemm_a8w8_blockscale_bpreshuffle",
     gen_fake=gen_gemm_a8w8_blockscale_bpreshuffle_ck_fake_tensors,
 )
@@ -791,6 +798,10 @@ def gen_gemm_a8w8_blockscale_bpreshuffle_cktile_fake_tensors(
 
 @compile_ops(
     "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
+    gen_func=_ck_gemm_prebuilt(
+        "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
+        registry="module_gemm_a8w8_blockscale_cktile",
+    ),
     fc_name="gemm_a8w8_blockscale_bpreshuffle_cktile",
     gen_fake=gen_gemm_a8w8_blockscale_bpreshuffle_cktile_fake_tensors,
 )

@@ -62,7 +62,13 @@ CUSTOM_OPS = (
 )
 CK = {"libtype": "ck", "splitK": 0}
 CKTILE = {"libtype": "cktile", "splitK": 0}
-CONFIGS = {"ck row": CK, "no row": None}
+# The single-target gfx950 PR wheel ships CKTile. Keep checking direct
+# dispatch, logging and profiling against a real compiled entry without
+# building plain CK in either the parent or the fresh child processes.
+SKIP_CK = os.getenv("AITER_CI_SKIP_CK_GEMM_JIT") == "true"
+CONFIGS = {"no row": None} if SKIP_CK else {"ck row": CK, "no row": None}
+EAGER_ROW = CKTILE if SKIP_CK else CK
+INNER_OP = "gemm_a8w8_bpreshuffle_" + EAGER_ROW["libtype"]
 
 
 def _rand(*shape, dtype=BF16, scale=1.0):
@@ -386,7 +392,7 @@ def check_error_comparison():
 
 def _first_calls():
     """`check_first_calls`'s child: the first GEMMs of a process are an XQ with
-    no rows and a CKTile row, then a CK row three times, then a quant. The
+    no rows and a CKTile row, then optionally CK, then a quant. The
     inputs' own quant is the process's first quant."""
     xq, wq, x_scale, w_scale, _ = _inputs(64, 256, 512)
     tq, twq, tx_scale, tw_scale, _ = _inputs(2112, 2560, 3072)
@@ -394,13 +400,14 @@ def _first_calls():
         ("an XQ with no rows", lambda: _gemm(xq[:0], wq, x_scale[:0], w_scale)),
         ("a CKTile row", lambda: _gemm(tq, twq, tx_scale, tw_scale)),
     ]
-    calls += [
-        (f"a CK row, call {i}", lambda: _gemm(xq, wq, x_scale, w_scale))
-        for i in range(1, 4)
-    ]
+    if not SKIP_CK:
+        calls += [
+            (f"a CK row, call {i}", lambda: _gemm(xq, wq, x_scale, w_scale))
+            for i in range(1, 4)
+        ]
     calls += [("a quant", lambda: _quant(_rand(64, 512))[0])]
     steps = []
-    with _routed({(64, 256, 512): CK, (2112, 2560, 3072): CKTILE}):
+    with _routed({(64, 256, 512): EAGER_ROW, (2112, 2560, 3072): CKTILE}):
         for case, fn in calls:
             y, n = _custom_op_calls(fn)
             assert not isinstance(y, Exception), f"{case}: {y}"
@@ -434,7 +441,7 @@ def _child(entry, env=None):
 def check_first_calls():
     """In a new process every call is direct from the first one on, while the
     modules are still to be loaded: an XQ with no rows (answered before any
-    kernel), a CKTile row, CK rows and a quant."""
+    kernel), a CKTile row, optional CK rows and a quant."""
     steps, _ = _child("_first_calls")
     assert steps[0]["shape"] == [0, 256], steps[0]
     return [
@@ -447,7 +454,7 @@ def _logged_calls():
     xq, wq, x_scale, w_scale, _ = _inputs(64, 256, 512)
     x = _rand(64, 512)
     calls = []
-    with _routed({(64, 256, 512): CK}):
+    with _routed({(64, 256, 512): EAGER_ROW}):
         for _ in range(3):
             calls.append(_custom_op_calls(lambda: _quant(x))[1])
             calls.append(_custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))[1])
@@ -458,7 +465,7 @@ def check_argument_logging():
     """With AITER_LOG_MORE=2 set at start, which logs the arguments of every
     bound C++ call, the direct calls still log them, every time."""
     calls, output = _child("_logged_calls", env={**os.environ, "AITER_LOG_MORE": "2"})
-    gemm_logs = output.count("calling gemm_a8w8_bpreshuffle_ck(")
+    gemm_logs = output.count(f"calling {INNER_OP}(")
     quant_logs = output.count("calling dynamic_per_token_scaled_quant(")
     # _inputs' own quant logs once more.
     assert gemm_logs == 3 and quant_logs == 4, (gemm_logs, quant_logs)
@@ -477,7 +484,7 @@ def check_gemm_args():
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     rows = []
-    with _routed({(m, n, k): CK}):
+    with _routed({(m, n, k): EAGER_ROW}):
         cases = [
             ("FP8 bias", lambda: _gemm(xq, wq, x_scale, w_scale, bias=w_scale[:, 0])),
             (
@@ -503,7 +510,7 @@ def check_gemm_args():
 
     # The op body zero-pads XQ to a K-padded weight's K.
     wq_pad, w_scale_pad, _ = _weight(n, k + 128)
-    with _routed({(m, n, k): CK}):
+    with _routed({(m, n, k): EAGER_ROW}):
         calls, exact = _same_outcome(
             lambda: _gemm(xq, wq_pad, x_scale, w_scale_pad), "K-padded weight"
         )
@@ -585,7 +592,7 @@ def check_modes():
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     x = _rand(m, k)
     rows = []
-    with _routed({(m, n, k): CK}):
+    with _routed({(m, n, k): EAGER_ROW}):
         seen = []
 
         class Record(TorchDispatchMode):
@@ -645,7 +652,7 @@ def check_replaced_lookup():
 
     def lookup(M, N, K, q_dtype_w, tuned_file=None):
         asked.append((M, N, K))
-        return dict(CK)
+        return dict(EAGER_ROW)
 
     real = gop.get_GEMM_config_with_quant_type
     gop.get_GEMM_config_with_quant_type = lookup
@@ -668,27 +675,27 @@ def check_rebound_ops():
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     x = _rand(m, k)
-    ck, dq = gop.gemm_a8w8_bpreshuffle_ck, quant.dynamic_per_token_scaled_quant
+    inner, dq = getattr(gop, INNER_OP), quant.dynamic_per_token_scaled_quant
     called = []
 
-    def ck_spy(*args, **kwargs):
-        called.append("ck")
-        return ck(*args, **kwargs)
+    def inner_spy(*args, **kwargs):
+        called.append(INNER_OP)
+        return inner(*args, **kwargs)
 
     def dq_spy(*args, **kwargs):
         called.append("quant")
         return dq(*args, **kwargs)
 
-    gop.gemm_a8w8_bpreshuffle_ck = ck_spy
+    setattr(gop, INNER_OP, inner_spy)
     quant.dynamic_per_token_scaled_quant = dq_spy
     try:
-        with _routed({(m, n, k): CK}):
+        with _routed({(m, n, k): EAGER_ROW}):
             _, quant_calls = _custom_op_calls(lambda: _quant(x))
             _, gemm_calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
     finally:
-        gop.gemm_a8w8_bpreshuffle_ck = ck
+        setattr(gop, INNER_OP, inner)
         quant.dynamic_per_token_scaled_quant = dq
-    assert called == ["quant", "ck"], called
+    assert called == ["quant", INNER_OP], called
     return [
         _row("quant, inner op replaced", quant_calls, False),
         _row("GEMM, inner op replaced", gemm_calls, False),
@@ -696,20 +703,20 @@ def check_rebound_ops():
 
 
 def check_profiler_inputs():
-    """With record_shapes, a direct GEMM records the op and its CK entry as
+    """With record_shapes, a direct GEMM records the op and its inner entry as
     the dispatch does, with the same input shapes, marked direct_eager. With
-    the direct calls turned off, the CK entry, which `compile_ops` registers,
+    the direct calls turned off, the inner entry, which `compile_ops` registers,
     dispatches as well."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     with (
-        _routed({(m, n, k): CK}),
+        _routed({(m, n, k): EAGER_ROW}),
         profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof,
     ):
         _gemm(xq, wq, x_scale, w_scale)
         _dispatched(lambda: _gemm(xq, wq, x_scale, w_scale))
     shapes = {}
-    for op in CUSTOM_OPS[:2]:
+    for op in (CUSTOM_OPS[0], f"aiter::{INNER_OP}"):
         events = [e for e in prof.events() if e.name == op]
         direct = [e for e in events if is_direct_call_event(e)]
         dispatched = [e for e in events if not is_direct_call_event(e)]
@@ -843,7 +850,7 @@ def check_plugin_route():
     plugin._reset_for_testing()
     rows = []
     try:
-        with _routed({(m, n, k): CK}):
+        with _routed({(m, n, k): EAGER_ROW}):
             plugin.configure(enable=(Provider.name,), source="test_a8w8_eager")
             y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
             assert bool((y == 7).all()), "the provider did not run"
@@ -884,7 +891,7 @@ def check_compile():
         return _gemm(xq, wq, x_scale, w_scale)
 
     torch._dynamo.reset()
-    with _routed({(m, n, k): CK}):
+    with _routed({(m, n, k): EAGER_ROW}):
         y = torch.compile(fn, backend=backend, fullgraph=True)(x, wq, w_scale)
         assert torch.equal(y, _dispatched(lambda: fn(x, wq, w_scale)))
     ops = sum(
@@ -907,7 +914,7 @@ def check_no_recompile():
         return _gemm(xq, wq, x_scale, w_scale)
 
     torch._dynamo.reset()
-    with _routed({(m, n, k): CK}):
+    with _routed({(m, n, k): EAGER_ROW}):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         compiled(x, wq, w_scale)
         with (
@@ -926,7 +933,7 @@ def check_cuda_graph():
     x = _rand(m, k)
     wq, w_scale, _ = _weight(n, k)
     rows = []
-    with _routed({(m, n, k): CK}):
+    with _routed({(m, n, k): EAGER_ROW}):
         xq, x_scale = _quant(x)  # load both modules outside the capture
         _gemm(xq, wq, x_scale, w_scale)
         stream = torch.cuda.Stream()

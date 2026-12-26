@@ -24,6 +24,17 @@ token; it cannot publish a later generation on behalf of the earlier build.
 These checks detect overlapping codegen; they do not replace the module lock
 or protect against external edits that bypass the generation markers.
 
+## Package upgrades and read-only installs
+
+JIT-built binaries survive package upgrades, in the package directory or, when
+that is not writable, in `~/.aiter/jit`. Each build writes
+`{bd_dir}/{module}.package` with a hash of the wheel's `RECORD` and the Python
+and torch versions. If the installed package no longer matches, the module is rebuilt from
+an empty build directory. A read-only install loads only matching builds from
+`~/.aiter/jit` and otherwise uses the packaged module. Without a `RECORD`, as in
+a source tree, use `AITER_REBUILD=1` after changing sources. `AITER_JIT_DIR`
+turns these checks off.
+
 ## Opus compiled-kid metadata
 
 The tuner reads `{bd_dir}/compiled_kids_opus.json`. Normal runtime dispatch

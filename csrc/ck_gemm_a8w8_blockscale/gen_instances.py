@@ -36,7 +36,9 @@ a8w8_blockscale_gemm instance gen for ck
 
 
 class gemm_a8w8_blockscale_codegen:
-    def __init__(self, working_path: str, istune=False, tune_file=None):
+    def __init__(
+        self, working_path: str, istune=False, tune_file=None, *, output_dtype=None
+    ):
         self.working_path = working_path
         if not os.path.exists(working_path):
             os.makedirs(working_path)
@@ -44,6 +46,7 @@ class gemm_a8w8_blockscale_codegen:
         self.impl_path = os.path.join(working_path, "impl")
         self.instances_path = os.path.join(working_path, "instances")
         self.istune = istune
+        self.output_dtype = None if istune else output_dtype
         self.tune_file = tune_file
 
     def get_tune_dict(self, tune_dict_csv: str):
@@ -196,12 +199,14 @@ template torch::Tensor
         )
         # TODO: dFP8_eFP8
 
-        Path(os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")).write_text(
-            INSTANCE_dFP32_eBF16
-        )
-        Path(os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")).write_text(
-            INSTANCE_dFP32_eFP16
-        )
+        if self.output_dtype != "fp16":
+            Path(
+                os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")
+            ).write_text(INSTANCE_dFP32_eBF16)
+        if self.output_dtype != "bf16":
+            Path(
+                os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")
+            ).write_text(INSTANCE_dFP32_eFP16)
 
     def gen_lookup_dict(self, kernels_dict):
         """
@@ -380,6 +385,9 @@ if __name__ == "__main__":
         "--tune", action="store_true", required=False, help="generated tune instances"
     )
 
+    parser.add_argument("--output-dtype", choices=("bf16", "fp16"))
     args = parser.parse_args()
-    codegen = gemm_a8w8_blockscale_codegen(args.working_path, args.tune, args.tune_file)
+    codegen = gemm_a8w8_blockscale_codegen(
+        args.working_path, args.tune, args.tune_file, output_dtype=args.output_dtype
+    )
     codegen.run()

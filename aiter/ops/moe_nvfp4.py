@@ -50,12 +50,11 @@ from ..jit.core import (
     AITER_CONFIG_MOE_NVFP4,
     AITER_CSRC_DIR,
     AITER_REBUILD,
-    JIT_LIB_EXT,
+    _module_path,
     _needs_arch_rebuild,
     build_module,
     compile_ops,
     get_args_of_build,
-    get_user_jit_dir,
 )
 from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from .moe_nvfp4_common import (
@@ -210,8 +209,7 @@ def _jit_module(name: str) -> str:
     """JIT module of one kernel outside module_moe_nvfp4 (module_moe_nvfp4 sources,
     instances of that kernel only), built on first use, then cached on disk."""
     md = f"module_moe_nvfp4_k_{name}"
-    so = os.path.join(get_user_jit_dir(), f"{md}{JIT_LIB_EXT}")
-    if AITER_REBUILD or not os.path.exists(so) or _needs_arch_rebuild(md):
+    if AITER_REBUILD or not os.path.exists(_module_path(md)) or _needs_arch_rebuild(md):
         d = get_args_of_build(MD_NAME)
         gen = f"{AITER_CSRC_DIR}/kernels/nvfp4_moe/gen_instances.py"
         with _gfx950_archs():

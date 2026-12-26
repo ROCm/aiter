@@ -50,6 +50,7 @@ jobs:
     outputs:
       run_tests: ${{ steps.detect.outputs.run_tests }}
       run_multigpu_tests: ${{ steps.detect.outputs.run_multigpu_tests }}
+      skip_ck_gemm_jit: ${{ steps.detect.outputs.skip_ck_gemm_jit }}
       reason: ${{ steps.detect.outputs.reason }}
     steps:
       - name: Detect whether Aiter tests are required
@@ -58,6 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref }}
@@ -131,6 +133,29 @@ jobs:
               --jq '.[].filename'
           )
 
+          # Single-target gfx950 wheels build CK BMM and plain CK preshuffle
+          # on demand. Exercise them on main, nightly and PRs touching their
+          # dedicated kernels, bindings, tuning tables or shared CK sources.
+          # Keep full coverage if the API returned a partial file list.
+          skip_ck_gemm_jit=false
+          if [[ "$GPU_ARCH_LIST" == gfx950 && ${#changed_files[@]} -gt 0 && ${#changed_files[@]} == "$PR_CHANGED_FILES" ]]; then
+            skip_ck_gemm_jit=true
+            for file in "${changed_files[@]}"; do
+              case "$file" in
+                3rdparty/composable_kernel|aiter/jit/optCompilerConfig.json|\
+                csrc/include/gemm_common.h|csrc/include/gemm_dispatch_utils.h|csrc/py_itfs_cu/gemm_common.cu|\
+                csrc/ck_batched_gemm_bf16/*|csrc/ck_batched_gemm_a8w8/*|csrc/ck_gemm_a8w8_bpreshuffle/*|\
+                csrc/pybind/batched_gemm_bf16_*|csrc/pybind/batched_gemm_a8w8_*|csrc/pybind/gemm_a8w8_bpreshuffle_*|\
+                aiter/ops/batched_gemm_op_bf16.py|aiter/ops/batched_gemm_op_a8w8.py|aiter/jit/utils/torch_guard.py|\
+                op_tests/test_batched_gemm_a8w8.py|aiter/configs/*_batched_gemm.csv|aiter/configs/*a8w8_bpreshuffle_*gemm*.csv)
+                  skip_ck_gemm_jit=false
+                  break
+                  ;;
+              esac
+            done
+          fi
+          echo "skip_ck_gemm_jit=${skip_ck_gemm_jit}" >> "$GITHUB_OUTPUT"
+
           run_tests=false
           run_multigpu_tests="${HAS_MULTIGPU_LABEL}"
           reason=only_ignored_changed_files
@@ -169,6 +194,7 @@ jobs:
             echo
             echo "- Changed files: ${#changed_files[@]}"
             echo "- Aiter tests required: ${run_tests}"
+            echo "- Skip JIT-only CK BMM and preshuffle cases: ${skip_ck_gemm_jit}"
             echo "- Aiter multi-GPU tests required: ${run_multigpu_tests}"
             echo "- Reason: ${reason}"
             if [ "${run_tests}" = "true" ]; then
@@ -1441,6 +1467,10 @@ jobs:
       - name: Tests
         timeout-minutes: 120
         env:
+          AITER_CI_SKIP_CK_GEMM_JIT: >-
+            ${{ needs.detect_aiter_test_scope.outputs.skip_ck_gemm_jit == 'true'
+              && matrix.label == 'MI35X'
+              && 'true' || 'false' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
@@ -1449,6 +1479,7 @@ jobs:
           set -ex
           docker exec \
           -w /workspace \
+          -e AITER_CI_SKIP_CK_GEMM_JIT \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"

@@ -10,14 +10,15 @@ from aiter.jit.core import _so_offload_archs
 
 
 def _patch_jit_dir(tmpdir):
-    """Point the arch helpers at an isolated jit dir."""
-    orig = core.get_user_jit_dir
+    """Point the arch helpers at an isolated, writable jit dir."""
+    orig = core.get_user_jit_dir, core.this_dir
     core.get_user_jit_dir = lambda: tmpdir
+    core.this_dir = tmpdir
     return orig
 
 
 def _restore_jit_dir(orig):
-    core.get_user_jit_dir = orig
+    core.get_user_jit_dir, core.this_dir = orig
 
 
 def test_parse_offload_archs():
