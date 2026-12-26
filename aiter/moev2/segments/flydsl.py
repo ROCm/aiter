@@ -320,6 +320,8 @@ def _flydsl_stage1_wrapper(
     shared_inter_bf16=None,
     block_m: int | None = None,
     gate_mode: str | None = None,
+    k_batch: int | None = None,
+    pre_act_hook=None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -374,7 +376,8 @@ def _flydsl_stage1_wrapper(
         a1_scale=a1_scale,
         sorted_weights=sorted_weights,
         use_async_copy=True,
-        k_batch=parsed.get("k_batch", 1),
+        k_batch=parsed.get("k_batch", 1) if k_batch is None else k_batch,
+        pre_act_hook=pre_act_hook,
         # None, matching stage 2: the int4 registry emits no waves_per_eu key.
         waves_per_eu=parsed.get("waves_per_eu", None),
         b_nt=parsed.get("b_nt", 2),
