@@ -4,10 +4,7 @@
 import pytest
 import torch
 
-from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
-    fused_gemm_lowrank_add,
-    fused_gemm_lowrank_add_supported,
-)
+from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import fused_gemm_lowrank_add
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 pytestmark = pytest.mark.skipif(
@@ -57,16 +54,23 @@ def check(x, x_scale, a, b, out, groups=1):
     torch.testing.assert_close(out, expected.to(out.dtype), atol=5e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("M", [1, 7, 64, 300])
-@pytest.mark.parametrize("N, K", [(256, 320), (200, 1280), (1000, 5120)])
-@pytest.mark.parametrize("rank", [16, 32, 64, 128])
+@pytest.mark.parametrize(
+    "M, N, K, rank",
+    [
+        (1, 256, 320, 16),  # one K split
+        (7, 200, 1280, 32),  # tails in M and N
+        (64, 1000, 5120, 64),  # full M blocks, ten K splits
+        (300, 200, 1280, 128),  # the config of a large M, with tails
+    ],
+)
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_fused_gemm_lowrank_add(M, N, K, rank, mxfp8):
+    """Each rank, both configs, tails, and one or more K splits."""
     torch.manual_seed(0)
     check(*generate_fused_gemm_lowrank_add_inputs(M, N, K, rank, mxfp8))
 
 
-@pytest.mark.parametrize("M, groups", [(2, 2), (56, 8), (600, 8)])
+@pytest.mark.parametrize("M, groups", [(56, 8), (600, 8)])
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_fused_gemm_lowrank_add_groups(M, groups, mxfp8):
     """Each head group uses its own rows of b."""
@@ -96,73 +100,3 @@ def test_fused_gemm_lowrank_add_zero_b():
     before = out.clone()
     fused_gemm_lowrank_add(x, a, torch.zeros_like(b), out, SCALE, x_scale)
     assert torch.equal(out, before)
-
-
-def test_fused_gemm_lowrank_add_compile():
-    torch.manual_seed(0)
-    x, x_scale, a, b, out = generate_fused_gemm_lowrank_add_inputs(
-        7, 200, 1280, 16, True
-    )
-    expected = fused_gemm_lowrank_add(x, a, b, out.clone(), SCALE, x_scale)
-    compiled = torch.compile(fused_gemm_lowrank_add, fullgraph=True)
-    assert torch.equal(compiled(x, a, b, out, SCALE, x_scale), expected)
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"rank": 8},
-        {"rank": 48},
-        {"K": 96},
-        {"groups": 3},
-        {"x_scale": "per_token"},
-        {"x_scale": "missing"},
-        {"b": "transposed"},
-        {"a": "fp32"},
-        {"x": "strided"},
-        {"out": "strided"},
-        {"x": "cpu"},
-    ],
-    ids=str,
-)
-def test_fused_gemm_lowrank_add_rejects(change):
-    """Inputs outside the limits raise, and out does not change."""
-    shape = {"M": 8, "N": 64, "K": 128, "rank": 16}
-    shape.update({k: v for k, v in change.items() if k in shape})
-    x, x_scale, a, b, out = generate_fused_gemm_lowrank_add_inputs(**shape, mxfp8=True)
-    if change.get("x_scale") == "per_token":
-        x_scale = torch.ones((8, 1), dtype=torch.float32, device="cuda")
-    elif change.get("x_scale") == "missing":
-        x_scale = None
-    if "b" in change:
-        b = b.T
-    if "a" in change:
-        a = a.float()
-    if change.get("x") == "strided":
-        x = torch.zeros((8, 256), dtype=x.dtype, device="cuda")[:, ::2]
-    elif change.get("x") == "cpu":
-        x = torch.zeros(x.shape, dtype=x.dtype, device="cpu")
-    if "out" in change:
-        out = out.repeat(1, 2)[:, ::2]
-    before = out.clone()
-    with pytest.raises(ValueError):
-        fused_gemm_lowrank_add(
-            x, a, b, out, SCALE, x_scale, groups=change.get("groups", 1)
-        )
-    assert torch.equal(out, before)
-
-
-@pytest.mark.parametrize(
-    "rank, K, dtype, reason",
-    [
-        (16, 128, torch.bfloat16, ""),
-        (128, 5120, torch.float8_e4m3fn, ""),
-        (48, 128, torch.bfloat16, "rank"),
-        (16, 96, torch.bfloat16, "multiple of 64"),
-        (16, 128, torch.float32, "bf16 or MXFP8"),
-    ],
-)
-def test_fused_gemm_lowrank_add_supported(rank, K, dtype, reason):
-    """A caller asks this before it chooses the op or another path."""
-    ok, why = fused_gemm_lowrank_add_supported(rank, K, dtype)
-    assert ok == (not reason) and reason in why

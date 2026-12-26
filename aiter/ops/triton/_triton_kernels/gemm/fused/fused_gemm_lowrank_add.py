@@ -38,9 +38,9 @@ def _fused_gemm_lowrank_add_down_kernel(
     split = tl.program_id(1)
     offs_m = tl.program_id(0) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     m_mask = offs_m[:, None] < M
-    # M * stride can be larger than 2^31 in a long prefill.
+    # The offsets can be larger than 2^31, for example M * stride in a long prefill.
     offs_m = offs_m.to(tl.int64)
-    offs_r = tl.arange(0, RANK)
+    offs_r = tl.arange(0, RANK).to(tl.int64)
 
     acc = tl.zeros((BLOCK_SIZE_M, RANK), dtype=tl.float32)
     for k in range(split * SPLITK_SIZE, (split + 1) * SPLITK_SIZE, BLOCK_SIZE_K):
@@ -84,11 +84,10 @@ def _fused_gemm_lowrank_add_up_kernel(
 ):
     """out += scale * (sum of the partials) @ B^T. Row m is in group m % GROUPS.
     Group g uses rows [g * N, (g + 1) * N) of B."""
-    group = tl.program_id(1)
+    group = tl.program_id(1).to(tl.int64)
     offs_m = tl.program_id(0) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_m = offs_m * GROUPS + group
     m_mask = offs_m[:, None] < M
-    offs_m = offs_m.to(tl.int64)
     offs_n = tl.program_id(2) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     n_mask = offs_n[None, :] < N
     offs_r = tl.arange(0, RANK)

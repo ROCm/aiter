@@ -29,14 +29,6 @@ def _num_ksplit(K: int, block_k: int, min_split: int) -> int:
     return max(n for n in range(1, blocks // min_blocks + 1) if blocks % n == 0)
 
 
-def _size_refusal(rank: int, K: int) -> str | None:
-    if rank not in _RANKS:
-        return f"the rank must be one of {_RANKS}, got {rank}"
-    if K == 0 or K % _K_ALIGN:
-        return f"K must be a multiple of {_K_ALIGN}, got {K}"
-    return None
-
-
 def fused_gemm_lowrank_add_supported(
     rank: int, K: int, x_dtype: torch.dtype
 ) -> tuple[bool, str]:
@@ -44,12 +36,15 @@ def fused_gemm_lowrank_add_supported(
     Whether fused_gemm_lowrank_add can run on this GPU for this rank, K and dtype of
     x. FP8 E4M3 means MXFP8. The second value is the reason if it cannot.
     """
-    reason = _size_refusal(rank, K)
-    if reason is None and x_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        reason = f"x must be bf16 or MXFP8, got {x_dtype}"
-    if reason is None and get_arch() != "gfx950":
-        reason = f"it runs on gfx950 only, not on {get_arch()}"
-    return reason is None, reason or ""
+    if rank not in _RANKS:
+        return False, f"the rank must be one of {_RANKS}, got {rank}"
+    if K == 0 or K % _K_ALIGN:
+        return False, f"K must be a multiple of {_K_ALIGN}, got {K}"
+    if x_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        return False, f"x must be bf16 or MXFP8, got {x_dtype}"
+    if get_arch() != "gfx950":
+        return False, f"it runs on gfx950 only, not on {get_arch()}"
+    return True, ""
 
 
 @torch_compile_guard(mutates_args=["out"], gen_fake=lambda *args, **kwargs: None)
@@ -146,13 +141,15 @@ def fused_gemm_lowrank_add(
     Limits: gfx950 only. R is 16, 32, 64 or 128. K is a multiple of 64. M is a
     multiple of groups. a, b and out are contiguous. X @ A^T is accumulated in
     FP32 and rounded to BF16 before the second product. Code 0 in x_scale is read
-    as 0, not as 2^-127. Other inputs raise ValueError and out does not change.
+    as 0, not as 2^-127, and code 255 as inf, not as NaN. Other inputs raise
+    ValueError and out does not change. b and out must not overlap; this is not
+    checked.
     """
     if any(t.dim() != 2 for t in (x, a, b, out)):
         raise ValueError("x, a, b and out must have two dimensions")
     (M, K), (rank, _), N = x.shape, a.shape, out.shape[1]
-    reason = _size_refusal(rank, K)
-    if reason is not None:
+    ok, reason = fused_gemm_lowrank_add_supported(rank, K, x.dtype)
+    if not ok:
         raise ValueError(reason)
     if groups < 1 or M % groups:
         raise ValueError(f"M={M} must be a multiple of groups={groups}")
