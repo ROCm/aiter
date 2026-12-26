@@ -17,6 +17,8 @@
 #include "aiter_tensor.h"
 #include "aiter_stream.h"
 #include "custom.h"
+#include <hip/hip_runtime.h>
+#include <string>
 
 namespace aiter {
 
@@ -103,6 +105,62 @@ void wvSpltK(aiter_tensor_t& in_a,
               aiter::getCurrentHIPStream(),
               CuCount,
               in_b.dtype());
+}
+
+bool skinny_small_m_bf16_supported(const int M, const int N, const int K);
+void skinny_small_m_bf16(const void* in_w,
+                         const void* in_x,
+                         void* out_y,
+                         const int N,
+                         const int K,
+                         const int M,
+                         hipStream_t stream);
+
+static bool skinny_small_m_device_ok(int device_id)
+{
+    static int state[64] = {};
+    if(device_id < 0 || device_id >= 64)
+        return false;
+    if(state[device_id] == 0)
+    {
+        hipDeviceProp_t prop;
+        bool ok = hipGetDeviceProperties(&prop, device_id) == hipSuccess &&
+                  std::string(prop.gcnArchName).rfind("gfx942", 0) == 0;
+        state[device_id] = ok ? 1 : 2;
+    }
+    return state[device_id] == 1;
+}
+
+void skinny_small_m_bf16_wrapper(aiter_tensor_t& in_w, aiter_tensor_t& in_x, aiter_tensor_t& out_y)
+{
+    aiter_detail::AiterThrowGuard throw_guard;
+    AITER_CHECK(in_w.dim() == 2 && in_x.dim() == 2 && out_y.dim() == 2, "2D tensors expected");
+    AITER_CHECK(in_w.dtype() == AITER_DTYPE_bf16 && in_x.dtype() == AITER_DTYPE_bf16 &&
+                    out_y.dtype() == AITER_DTYPE_bf16,
+                "bf16 expected");
+    AITER_CHECK(in_w.is_gpu() && in_x.device_id == in_w.device_id &&
+                    out_y.device_id == in_w.device_id,
+                "tensors on one GPU expected");
+    AITER_CHECK(in_w.is_contiguous() && in_x.is_contiguous() && out_y.is_contiguous(),
+                "contiguous tensors expected");
+    const int N = in_w.size(0);
+    const int K = in_w.size(1);
+    const int M = in_x.size(0);
+    AITER_CHECK(in_x.size(1) == K && out_y.size(0) == M && out_y.size(1) == N, "shape mismatch");
+    AITER_CHECK(skinny_small_m_bf16_supported(M, N, K),
+                "unsupported shape M=", M, " N=", N, " K=", K);
+    AITER_CHECK(reinterpret_cast<uintptr_t>(in_w.data_ptr()) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(in_x.data_ptr()) % 16 == 0,
+                "16-byte aligned inputs expected");
+    AITER_CHECK(skinny_small_m_device_ok(in_w.device_id), "gfx942 device expected");
+    HipDeviceGuard device_guard(in_w.device_id);
+    skinny_small_m_bf16(in_w.data_ptr(),
+                        in_x.data_ptr(),
+                        out_y.data_ptr(),
+                        N,
+                        K,
+                        M,
+                        aiter::getCurrentHIPStream());
 }
 
 void wv_splitk_small_fp16_bf16(void* in_a,
