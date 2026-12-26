@@ -404,8 +404,9 @@ def _ep_gate_prep_scan_kernel(
     ExptData stage1 -- all in one launch.
 
     Gating replaces ~9 elementwise launches that all share the G = M*topk axis:
-        ids   = dispatch_ids.long().clamp_(0, E_map-1)
-        local = expert_map[ids]
+        ids   = dispatch_ids.long()
+        local = where((ids >= 0) & (ids < E_map),   # padding ids (-1) stay dead
+                      expert_map[ids.clamp(0, E_map-1)], -1)
         local = where(row < R, local, -1)   # only when NumLocalTokens is given
         gate_valid = (local >= 0).reshape(-1).int()
         expt_indx  = where(local < 0, SENTINEL, local).reshape(-1).int()
@@ -435,9 +436,12 @@ def _ep_gate_prep_scan_kernel(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_gates
 
-    ids = tl.load(DispatchIds + offs, mask=mask, other=0)
-    ids = tl.minimum(tl.maximum(ids, 0), e_map_numel - 1)
-    local = tl.load(ExpertMap + ids, mask=mask, other=-1)
+    raw_ids = tl.load(DispatchIds + offs, mask=mask, other=-1)
+    # Padding rows carry id -1. The clamp only bounds the address; an id outside
+    # [0, E_map) must not alias expert 0 (or the last expert) and come back live.
+    in_range = (raw_ids >= 0) & (raw_ids < e_map_numel)
+    ids = tl.minimum(tl.maximum(raw_ids, 0), e_map_numel - 1)
+    local = tl.load(ExpertMap + ids, mask=mask & in_range, other=-1)
     valid = (local >= 0) & mask
     if NumLocalTokens is not None:
         row = offs // TOPK
