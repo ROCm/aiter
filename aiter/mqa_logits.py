@@ -31,6 +31,9 @@ the row with the largest tuned ``seq_len_kv`` not above its own, then among
 those the largest tuned ``seq_len`` not above its own; a length below every
 tuned one uses the smallest. A shape with no row at all uses the Triton/Gluon
 ``fp8_mqa_logits``, as callers get today.
+
+A FlyDSL row names a kernel variant tag, or ``auto`` (``AUTO_VARIANT``) to let
+the FlyDSL op pick the variant from the call shape.
 """
 
 from __future__ import annotations
@@ -48,6 +51,8 @@ __all__ = ["get_mqa_logits_config", "mqa_logits"]
 
 BACKENDS = ("triton", "flydsl")
 DEFAULT_CONFIG = {"backend": "triton", "variant": ""}
+# FlyDSL variant that defers the choice to the FlyDSL op's shape router.
+AUTO_VARIANT = "auto"
 
 
 @functools.lru_cache(maxsize=1)
@@ -133,9 +138,17 @@ def flydsl_supports(Q, KV, variant: str) -> bool:
     if gfx not in ("gfx942", "gfx950"):
         return False
     mod = _flydsl_kernels()
-    if mod is None or variant not in mod.KERNEL_VARIANTS:
+    if mod is None:
         return False
     if Q.dim() != 3 or KV.dim() != 2 or Q.shape[-1] not in (64, 128):
+        return False
+    heads, head_dim = Q.shape[1], Q.shape[2]
+    if variant == AUTO_VARIANT:
+        try:
+            variant = mod._auto_variant(Q.shape[0], KV.shape[0], heads, head_dim)
+        except NotImplementedError:
+            return False
+    if not mod.variant_supported(variant, heads, head_dim):
         return False
     if gfx == "gfx950":
         return Q.dtype == KV.dtype == torch.float8_e4m3fn
@@ -185,7 +198,7 @@ def run_mqa_logits(
             cu_starts,
             cu_ends,
             clean_logits=clean_logits,
-            variant=config["variant"],
+            variant=None if config["variant"] == AUTO_VARIANT else config["variant"],
         )
 
     from aiter.ops.triton.attention.fp8_mqa_logits import fp8_mqa_logits
