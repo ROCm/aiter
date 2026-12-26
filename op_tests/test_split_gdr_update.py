@@ -446,6 +446,60 @@ def test_split_gdr_update_bk256_unit_stride() -> None:
 test_split_gdr_update_bk256_unit_stride.__test__ = False
 
 
+def test_split_gdr_update_head_dim_tail() -> None:
+    """head_dim that is not a multiple of the 16 value columns of a workgroup: the
+    columns past head_dim must not touch the state, including unused slots, or the
+    output."""
+    batch_size, num_heads_qk, num_heads_v = 4, 2, 4
+    for head_dim, seqlen in itertools.product((40, 100), (1, 2)):
+        seed_everything(42)
+        inputs = create_inputs(
+            batch_size=batch_size,
+            seqlen=seqlen,
+            num_heads_qk=num_heads_qk,
+            num_heads_v=num_heads_v,
+            head_dim=head_dim,
+            dtype=dtypes.bf16,
+            extra_state_slots=2,
+        )
+        common = {
+            "mixed_qkv": inputs["mixed_qkv"],
+            "A_log": inputs["A_log"],
+            "a": inputs["a"],
+            "dt_bias": inputs["dt_bias"],
+            "initial_state_indices": inputs["ssm_state_indices"],
+            "key_dim": int(inputs["key_dim"]),
+            "value_dim": int(inputs["value_dim"]),
+            "num_heads_qk": num_heads_qk,
+            "num_heads_v": num_heads_v,
+            "head_dim": head_dim,
+            "scale": head_dim**-0.5,
+        }
+        state_ref = inputs["ssm_state"].clone()
+        out_ref = split_gdr_reference(
+            b=inputs["b"], initial_state_source=state_ref, **common
+        )
+        state = to_swizzled_layout(inputs["ssm_state"].clone())
+        out = aiter.fused_split_gdr_update(
+            b_gate=inputs["b"], initial_state_source=state, **common
+        )
+
+        msg = f"head_dim={head_dim} T={seqlen}"
+        assertAllclose(
+            out_ref.float(), out.float(), rtol=1e-2, atol=5e-2, msg=f"{msg} output"
+        )
+        assertAllclose(
+            state_ref,
+            from_swizzled_layout(state),
+            rtol=1e-2,
+            atol=5e-2,
+            msg=f"{msg} state",
+        )
+
+
+test_split_gdr_update_head_dim_tail.__test__ = False
+
+
 def _str2bool(value: str) -> bool:
     value = value.lower()
     if value not in ("true", "false"):
@@ -525,6 +579,7 @@ def main():
     args = parser.parse_args()
 
     test_split_gdr_update_bk256_unit_stride()
+    test_split_gdr_update_head_dim_tail()
 
     rows = []
     for (
