@@ -34,7 +34,8 @@ here. Update this file in the same change as any behaviour change.
    `should_skip(config)`. Every rule returns True to reject; `build_space` reads as separate
    `if ...: continue` checks. When the kernel rejects every tile that fits the shape, `build_space`
    allows block sizes above the shape for that M (`oversized_tiles_allowed` in the plan). `gluon_candidates` is only for a key whose meaning differs under
-   gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2).
+   gluon (gfx950 a8w8 blockscale `num_stages` is `NUM_STAGES`, at least 2; gfx950 a16w16
+   `BLOCK_SIZE_M/N/K` are the tiles of its small-M kernel, below 16 rows).
 4. Results always install into the plain folder, `resolve_config_dir(..., cu_num=None)`, or with
    `--cu-dir` into the `<cu_num>cu/` tree of the device's CU count (`space.config_tree`), which
    must already have its own `DEFAULT.json`; the tuner never writes one. No export directory, no
