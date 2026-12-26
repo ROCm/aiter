@@ -4744,3 +4744,223 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+def _run_hd512_short_query(
+    seq_lens,
+    block_size,
+    seed,
+    q_dtype=torch.bfloat16,
+    kv_dtype=torch.bfloat16,
+    shuffled_kv_cache=False,
+):
+    """Run an hd512 GQA 8 batch through unified_attention and check it against
+    the paged reference. FP8 inputs get the descales of generate_data and the
+    suite's FP8 tolerance."""
+    batch = len(seq_lens)
+    max_ctx = max(k for _, k in seq_lens)
+    torch.manual_seed(seed)
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        _sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_seqlen_q,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _maybe_quant_query,
+        _query_scales,
+        q_descale,
+        k_descale,
+        v_descale,
+        _output_scale,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=batch * (max_ctx // block_size + 1) + 64,
+        block_size=block_size,
+        head_size=512,
+        num_heads=(16, 2),
+        sliding_window=None,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
+        device="cuda",
+    )
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sinks=None,
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=[q for q, _ in seq_lens],
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=None,
+        soft_cap=None,
+        sinks=None,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    assert not output.isnan().any()
+    is_fp8 = q_dtype.itemsize == 1 or kv_dtype.itemsize == 1
+    atol, rtol = (1.5e-1, 1.5e-1) if is_fp8 else (1.5e-2, 1e-2)
+    output = output.to(torch.float32)
+    ref_output = ref_output.to(torch.float32)
+    torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
+    # Averages over many keys are far below atol. The relative error norm also
+    # catches a lost descale or a wrong cache layout (FP8 Q: about 2.6%).
+    rel_err = ((output - ref_output).norm() / ref_output.norm()).item()
+    assert rel_err < (6e-2 if is_fp8 else 1e-2), f"relative error {rel_err}"
+
+
+@pytest.mark.parametrize("max_query_len", [2, 4, 8, 9])
+@pytest.mark.parametrize(
+    "batch, seed, long_ctx", [(7, 0, 0), (35, 1, 0), (4, 2, 40000)]
+)
+@pytest.mark.parametrize("block_size", [16, 64])
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query(
+    max_query_len: int,
+    batch: int,
+    seed: int,
+    long_ctx: int,
+    block_size: int,
+) -> None:
+    """hd512 GQA 8 multi-token queries with different lengths, compared with
+    the PyTorch paged-attention reference."""
+    seq_lens = _spec_verify_seq_lens(batch, max_query_len, seed)
+    if long_ctx:
+        seq_lens = [(q, long_ctx + 97 * i) for i, (q, _) in enumerate(seq_lens)]
+    seq_lens[0] = (max_query_len, seq_lens[0][1])
+    _run_hd512_short_query(seq_lens, block_size, seed)
+
+
+@pytest.mark.skipif(
+    DEVICE_ARCH != "gfx942", reason="the short-query cutoff is in the gfx942 config"
+)
+@pytest.mark.parametrize("max_query_len", [2, 8])
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize(
+    "q_dtype, kv_dtype, shuffled_kv_cache",
+    [
+        (torch.bfloat16, e4m3_dtype, False),
+        (e4m3_dtype, e4m3_dtype, False),
+        (torch.bfloat16, torch.bfloat16, True),
+        (torch.bfloat16, e4m3_dtype, True),
+        (e4m3_dtype, e4m3_dtype, True),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query_quant_shuffled(
+    q_dtype, kv_dtype, shuffled_kv_cache, block_size, max_query_len
+) -> None:
+    """FP8 KV (with K/V descales), FP8 Q and KV (with Q/K/V descales) and
+    shuffled KV caches on hd512 short queries, compared with the dequantized
+    reference."""
+    seq_lens = _spec_verify_seq_lens(4, max_query_len, 2)
+    seq_lens = [(q, 40000 + 97 * i) for i, (q, _) in enumerate(seq_lens)]
+    seq_lens[0] = (max_query_len, seq_lens[0][1])
+    _run_hd512_short_query(
+        seq_lens,
+        block_size,
+        2,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+
+
+@pytest.mark.parametrize(
+    "query_len, kv_len",
+    [
+        # the last 64-key tile holds only key 1024: row 0 (key 1023) sees none
+        (2, 1025),
+        # no tile beyond row 0's last key
+        (2, 1024),
+        (3, 1026),
+        (8, 1031),
+        # 64 segments: reduce_segments merges them in SEGMENT_BLOCK steps
+        (2, 2113),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query_masked_segment(
+    query_len, kv_len
+) -> None:
+    """One request whose last KV segment lies past the causal horizon of the
+    first query rows. All scores are very negative (Q=1, K=-16) and V=1, so
+    every output is exactly 1."""
+    num_query_heads, num_kv_heads, head_size, block_size = 16, 2, 512, 64
+    num_blocks = triton.cdiv(kv_len, block_size)
+    query = torch.ones(
+        query_len, num_query_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    key_cache = torch.full(
+        (num_blocks, block_size, num_kv_heads, head_size),
+        -16.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    value_cache = torch.ones_like(key_cache)
+    output = torch.empty_like(query)
+    block_table = torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None]
+    scale = head_size**-0.5
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=query_len,
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_k=kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[query_len],
+        kv_lens=[kv_len],
+        block_tables=block_table,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+    )
+    assert output[0, 0, 0].item() == 1.0
+    torch.testing.assert_close(output, torch.ones_like(output), atol=0, rtol=0)
+    torch.testing.assert_close(output, ref_output, atol=0, rtol=0)
