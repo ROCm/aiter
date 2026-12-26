@@ -40,6 +40,7 @@ from .kernels.gemm_common_gfx1250 import (
     cluster_dims_valid,
     compute_kernel_k_pair,
     gemm_a8w8_k_pipe_valid,
+    gemm_a8w8_pipelined_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -67,10 +68,12 @@ _BMM_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}(?P<preload>_pre)?$"
 )
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
-# (n32k4 B) the mxfp8_128 ones.
+# (n32k4 B) the mxfp8_128 ones. A trailing ``_pl`` selects the software-
+# pipelined K loop (see check_pipelined_k_loop); without it the kernel keeps
+# the single-fence loop. ``_pl`` takes no cluster, ``_pd`` or ``_bnt``.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
-    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?$"
+    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?(?P<pipelined>_pl)?$"
 )
 
 _run_compiled = None
@@ -116,10 +119,12 @@ def _parse_bmm_mx32_kernel_name_cached(
     groups = match.groupdict()
     k_pipe = groups.pop("k_pipe")
     b_nt = groups.pop("b_nt")
+    pipelined = groups.pop("pipelined")
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["preload"] = 0
     cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
     cfg["b_nt"] = int(b_nt is not None)
+    cfg["pipelined"] = int(pipelined is not None)
     if cfg["split_k"] != 1:
         return (
             cfg,
@@ -161,6 +166,18 @@ def _parse_bmm_mx32_kernel_name_cached(
         return (
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
+        )
+    if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
+        cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
+        cfg["k_pipe"],
+        cfg["b_nt"],
+    ):
+        return (
+            cfg,
+            (
+                "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
+                f"no cluster and neither _pd nor _bnt, got {name!r}"
+            ),
         )
     return cfg, None
 
@@ -709,6 +726,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
+        cfg["pipelined"],
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -748,6 +766,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
+        cfg["pipelined"],
         specialization_key=bmm_spec,
     )
     return Out
