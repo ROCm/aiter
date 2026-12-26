@@ -1529,6 +1529,52 @@ def test_flash_attn_kvcache_paged_graph(mha_type):
     assert diff < 1e-5, f"Paged graph replay vs eager max diff {diff:.6e} exceeds 1e-5"
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "batch,sq,sk,heads,dim,packed",
+    [
+        (2, 256, 256, 8, 160, False),
+        (2, 257, 257, 8, 160, False),
+        (1, 4250, 4250, 24, 64, True),
+        (2, 1024, 1024, 20, 64, False),
+        (1, 1537, 1537, 24, 64, False),
+        (2, 1024, 77, 8, 160, False),
+        (2, 1024, 77, 8, 80, False),
+        (2, 1024, 77, 16, 64, False),
+        (1, 1088, 1088, 24, 128, False),
+        (1, 2048, 2048, 16, 128, False),
+        (1, 4095, 256, 40, 128, False),
+        (1, 4095, 257, 40, 128, False),
+        (2, 4176, 4176, 24, 128, False),
+        (1, 8160, 8160, 32, 128, False),
+        (1, 4032, 8128, 32, 128, False),
+    ],
+)
+def test_flash_attn_dense_prefill(batch, sq, sk, heads, dim, packed, dtype):
+    """Check dense prefill with packed QKV, unequal lengths and tail blocks."""
+    torch.manual_seed(SEED)
+    if packed:
+        q, k, v = torch.randn(
+            batch, sq, 3, heads, dim, device="cuda", dtype=dtype
+        ).unbind(2)
+    else:
+        q, k, v = (
+            torch.randn(batch, length, heads, dim, device="cuda", dtype=dtype)
+            for length in (sq, sk, sk)
+        )
+
+    out = flash_attn_func(q, k, v, causal=False)
+    # Include both ends of the sequence without allocating a full score matrix.
+    rows = [0, sq // 2, sq - 1]
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q[:, rows].transpose(1, 2).float(),
+        k.transpose(1, 2).float(),
+        v.transpose(1, 2).float(),
+    ).transpose(1, 2)
+    tol = 1e-2 if dtype == torch.bfloat16 else 5e-3
+    torch.testing.assert_close(out[:, rows].float(), ref, rtol=tol, atol=tol)
+
+
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
 def test_flash_attn_func_graph(mha_type):
     """graph capture for flash_attn_func (basic forward)."""
