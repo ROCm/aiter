@@ -33,7 +33,11 @@ _fused_clamp_silu_mul_repr = make_kernel_repr(
 )
 
 
-@triton.jit(repr=_fused_clamp_silu_mul_repr)
+# M only sizes the grid (one program per row) and is never read here, so specializing
+# it would recompile identical code whenever the token count changes divisibility class.
+# A quantized call with transpose_scale=True still passes M as scale_stride_n
+# (scale.stride(0)), so that layout compiles once per row-count class.
+@triton.jit(repr=_fused_clamp_silu_mul_repr, do_not_specialize=["M"])
 def _fused_clamp_silu_mul_kernel(
     inp_ptr,
     out_ptr,
