@@ -256,6 +256,37 @@ def test_q_quant_weights_dtype(num_tokens, num_heads, weights_dtype, project):
     torch.testing.assert_close(w_out, w_ref.to(weights_dtype), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "num_tokens, pad",
+    [(8, 0), (128, 0), (128, 8), (129, 0)],
+)
+@pytest.mark.skipif(arch_info.get_arch() != "gfx1250", reason="gfx1250 only")
+def test_q_quant_tuned_bf16_projection(num_tokens, pad):
+    torch.manual_seed(466)
+    q = torch.randn(num_tokens, 32, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+    hidden = torch.randn(num_tokens, 5120 + pad, device="cuda", dtype=torch.bfloat16)
+    weights_proj = torch.randn(32, 5120 + pad, device="cuda", dtype=torch.bfloat16) / 64
+    hidden = hidden[:, :5120]
+    weights_proj = weights_proj[:, :5120]
+    positions = torch.arange(num_tokens, device="cuda")
+    cos_sin = _cos_sin(num_tokens)
+    kwargs = {
+        "hidden": hidden,
+        "weights_proj": weights_proj,
+        "weights_dtype": torch.bfloat16,
+    }
+    q_ref, scale_ref, weights_ref = q_rope_mxfp4_quant(
+        q, positions, cos_sin, proj_block_k=256, **kwargs
+    )
+    q_out, scale_out, weights = q_rope_mxfp4_quant(q, positions, cos_sin, **kwargs)
+    assert torch.equal(q_out, q_ref)
+    assert torch.equal(scale_out, scale_ref)
+    ref = (hidden.float() @ weights_proj.float().T).bfloat16()
+    torch.testing.assert_close(weights, ref, rtol=0.008, atol=2e-5)
+    if num_tokens == 129:
+        assert torch.equal(weights, weights_ref)
+
+
 def test_q_quant_rejects_an_unsupported_weights_dtype():
     q = torch.zeros(1, 4, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="weights_dtype"):
