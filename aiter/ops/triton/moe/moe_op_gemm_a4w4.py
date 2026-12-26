@@ -12,6 +12,11 @@ from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a4w4 import (
     get_moe_a4w4_layouts_decode,
     get_moe_a4w4_layouts_prefill,
 )
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a4w4_fused import (
+    fused_mlp_a4w4_decode_unsupported_reason,
+    launch_fused_mlp_a4w4_decode,
+    reduce_fused_partials,
+)
 from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a4w4 import _moe_gemm_a4w4
 from aiter.ops.triton.moe.moe_routing.routing import RoutingData
 from aiter.ops.triton.moe.reduce import (
@@ -316,6 +321,21 @@ def moe_gemm_a4w4(
     # directly and that separate launch over the intermediate disappears.
     # GEMM1-style only -- requires split_k == 1 and no scatter_indx.
     out_mx_quant: bool = False,
+    # Fused MLP. Giving `w2` turns the call into the whole expert MLP: `x`, `w`,
+    # `x_scales`, `w_scales` and `bias` are GEMM1 (gathered, swiglu), and
+    #   w2 / w2_scales / bias2 / swizzle_mx_scale2   are GEMM2 (scattered, `gammas`).
+    # moe1, the swiglu, the MXFP4 requant of the intermediate and moe2 run in ONE
+    # gfx1250 gluon launch when the shape allows (block_m == 16 decode, preshuffled
+    # weights, GFX1250_SCALE scales); the grouped reduce then returns the final
+    # [tokens, N2] rows, exactly what moe_gemm_torch(moe1) -> mxfp4 -> moe_gemm_torch
+    # (moe2) computes. Any other case runs the same math as two launches
+    # (moe1 with out_mx_quant, then moe2), so the result does not depend on the path.
+    # `fuse_mlp=False` forces the two launches, to A/B the fused kernel.
+    w2=None,
+    w2_scales=None,
+    bias2=None,
+    swizzle_mx_scale2=None,
+    fuse_mlp: bool = True,
 ):
     """
     Y[:, :] = 0.
@@ -324,6 +344,34 @@ def moe_gemm_a4w4(
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
+    if w2 is not None:
+        return _moe_mlp_a4w4(
+            x,
+            w,
+            x_scales,
+            w_scales,
+            bias,
+            w2,
+            w2_scales,
+            bias2,
+            routing_data,
+            gather_indx,
+            scatter_indx,
+            gammas,
+            swizzle_mx_scale,
+            swizzle_mx_scale2,
+            preshuffle_weights,
+            out_dtype,
+            apply_swiglu,
+            alpha,
+            limit,
+            swiglu_add_residual,
+            backend,
+            gate_valid,
+            y_out,
+            ep_scatter,
+            fuse_mlp,
+        )
     assert backend in ("triton", "gluon"), f"Invalid backend: {backend}"
     if backend == "gluon":
         assert get_arch() in (
@@ -767,6 +815,139 @@ def moe_gemm_a4w4(
     )
 
     return y_final
+
+
+def _moe_mlp_a4w4(
+    x,
+    w1,
+    x_scales,
+    w1_scales,
+    bias1,
+    w2,
+    w2_scales,
+    bias2,
+    routing_data,
+    gather_indx,
+    scatter_indx,
+    gammas,
+    swizzle_mx_scale1,
+    swizzle_mx_scale2,
+    preshuffle_weights,
+    out_dtype,
+    apply_swiglu,
+    alpha,
+    limit,
+    swiglu_add_residual,
+    backend,
+    gate_valid,
+    y_out,
+    ep_scatter,
+    fuse_mlp,
+):
+    """moe1 + swiglu + MXFP4 requant + moe2 + grouped reduce; see `moe_gemm_a4w4`."""
+    assert apply_swiglu, "the fused MLP needs the swiglu between the two GEMMs"
+    assert gather_indx is not None, "GEMM1 of the fused MLP gathers its rows"
+
+    reason = None
+    if not fuse_mlp:
+        reason = "fuse_mlp=False"
+    elif backend != "gluon" or get_arch() not in ("gfx1250", "gfx1250-strict"):
+        reason = "needs the gfx1250 gluon backend"
+    elif gate_valid is not None or ep_scatter is not None:
+        reason = "gate_valid / ep_scatter are not supported by the fused kernel"
+    else:
+        reason = fused_mlp_a4w4_decode_unsupported_reason(
+            x,
+            w1,
+            w2,
+            routing_data,
+            gather_indx,
+            scatter_indx,
+            swizzle_mx_scale1,
+            swizzle_mx_scale2,
+            preshuffle_weights,
+            apply_swiglu,
+        )
+
+    if reason is None:
+        y = launch_fused_mlp_a4w4_decode(
+            x,
+            w1,
+            x_scales,
+            w1_scales,
+            bias1,
+            w2,
+            w2_scales,
+            bias2,
+            routing_data,
+            gather_indx,
+            gammas,
+            alpha,
+            limit,
+            swiglu_add_residual,
+            out_dtype,
+        )
+        group_indx = scatter_indx.view(-1, routing_data.n_expts_act)
+        y_final = validate_reduce_out(
+            y_out, (group_indx.shape[0], y.shape[-1]), out_dtype, x.device
+        )
+        return reduce_fused_partials(y, group_indx, y_final)
+
+    # Two launches, same math: GEMM1 (+ swiglu) emits MXFP4, GEMM2 consumes it.
+    if backend == "gluon":
+        y1_q, y1_s = moe_gemm_a4w4(
+            x,
+            w1,
+            x_scales,
+            w1_scales,
+            bias1,
+            routing_data,
+            gather_indx=gather_indx,
+            swizzle_mx_scale=swizzle_mx_scale1,
+            preshuffle_weights=preshuffle_weights,
+            apply_swiglu=True,
+            alpha=alpha,
+            limit=limit,
+            swiglu_add_residual=swiglu_add_residual,
+            backend=backend,
+            out_mx_quant=True,
+        )
+    else:
+        y1 = moe_gemm_a4w4(
+            x,
+            w1,
+            x_scales,
+            w1_scales,
+            bias1,
+            routing_data,
+            gather_indx=gather_indx,
+            swizzle_mx_scale=swizzle_mx_scale1,
+            preshuffle_weights=preshuffle_weights,
+            out_dtype=torch.bfloat16,
+            apply_swiglu=True,
+            alpha=alpha,
+            limit=limit,
+            swiglu_add_residual=swiglu_add_residual,
+            backend=backend,
+        )
+        y1_q, y1_s = mxfp4_quant(y1)
+    return moe_gemm_a4w4(
+        y1_q,
+        w2,
+        y1_s,
+        w2_scales,
+        bias2,
+        routing_data,
+        scatter_indx=scatter_indx,
+        gammas=gammas,
+        swizzle_mx_scale=swizzle_mx_scale2,
+        preshuffle_weights=preshuffle_weights,
+        out_dtype=out_dtype,
+        backend=backend,
+        gate_valid=gate_valid,
+        y_out=y_out,
+        ep_scatter=ep_scatter,
+    )
 
 
 # -----------------------------------------------------------------------------

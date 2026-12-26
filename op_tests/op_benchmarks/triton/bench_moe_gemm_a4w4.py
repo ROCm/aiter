@@ -9,6 +9,9 @@ column:
   moe1   the gathered up projection alone   (N = dim2 / TP, K = dim1, + swiglu)
   moe2   the scattered down projection alone (N = dim1, K = dim2 / TP / 2)
   total  both back to back, i.e. the whole MLP
+  fused  the whole MLP in ONE moe_gemm_a4w4 call (w2=...): moe1, swiglu, MXFP4
+         requant of the intermediate and moe2 in a single gluon launch, plus the
+         grouped reduce. Same math and same inputs as `total`.
 
 `total` is not `moe1 + moe2`: an isolated projection replays the same kernel
 over and over, so its weights stay cache-resident in a way the real layer does
@@ -72,6 +75,9 @@ import triton
 
 from aiter.ops.shuffle import moe_shuffle_weight
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a4w4_fused import (
+    fused_mlp_a4w4_decode_unsupported_reason,
+)
 from aiter.ops.triton.moe.moe_op_gemm_a4w4 import (
     moe_gemm_a4w4,
     mxfp4_quant,
@@ -98,7 +104,7 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 
 # measurable layers, in report order; see the module docstring. "combine" only
 # exists under --multi-gpu, where there is a real mori combine to measure.
-LAYERS = ("moe1", "moe2", "total")
+LAYERS = ("moe1", "moe2", "total", "fused")
 MG_LAYERS = ("moe1", "moe2", "combine", "total")
 
 
@@ -690,6 +696,45 @@ def _layer2_fn(preshuffle, backend):
     return _fn
 
 
+def _fused_fn(preshuffle, backend):
+    def _fn(
+        x1,
+        w1,
+        x1_scale,
+        w1_scale,
+        b1,
+        rdata,
+        gather_indx,
+        swizzle_mx_scale1,
+        w2,
+        w2_scale,
+        b2,
+        scatter_indx,
+        swizzle_mx_scale2,
+        **_,
+    ):
+        return moe_gemm_a4w4(
+            x1,
+            w1,
+            x1_scale,
+            w1_scale,
+            b1,
+            rdata,
+            gather_indx=gather_indx,
+            scatter_indx=scatter_indx,
+            swizzle_mx_scale=swizzle_mx_scale1,
+            preshuffle_weights=preshuffle,
+            apply_swiglu=True,
+            backend=backend,
+            w2=w2,
+            w2_scales=w2_scale,
+            bias2=b2,
+            swizzle_mx_scale2=swizzle_mx_scale2,
+        )
+
+    return _fn
+
+
 def _combine_fn(mori, mega_routing):
     """mori's combine reads whatever moe2's ep_scatter epilogue just wrote
     into mori.view, so this takes no pool-entry fields itself -- **_ absorbs
@@ -832,6 +877,7 @@ def bench_mlp(
         torch.cuda.synchronize()
 
     both_fn = _both_fn(layer1_fn, layer2_fn, combine_fn)
+    fused_fn = _fused_fn(preshuffle, backend)
 
     # -- analytic FLOPs / bytes, matching run_moe_a4w4.py and the proton metadata
     # the kernel itself reports: 2*M*N*K per GEMM, and activations + routed-expert
@@ -881,6 +927,34 @@ def bench_mlp(
         mtpr = batch // mori.world
         to_bench["combine"] = (combine_fn, 0, mtpr * (n_expts_act + 1) * dim1 * 2)
     to_bench["total"] = (both_fn, moe1_flops + moe2_flops, moe1_bytes + moe2_bytes)
+    if mori is None:
+        # the fused call never writes or reads the intermediate (y1 / x2)
+        fused_bytes = (
+            moe1_bytes
+            + moe2_bytes
+            - y1_bytes
+            - int(x2.numel() * x2.element_size() * live_frac)
+        )
+        to_bench["fused"] = (fused_fn, moe1_flops + moe2_flops, fused_bytes)
+        if "fused" in layers:
+            why = fused_mlp_a4w4_decode_unsupported_reason(
+                sample["x1"],
+                sample["w1"],
+                sample["w2"],
+                sample["rdata"],
+                sample["gather_indx"],
+                sample["scatter_indx"],
+                sample["swizzle_mx_scale1"],
+                sample["swizzle_mx_scale2"],
+                preshuffle,
+                True,
+            )
+            if why is not None:
+                print(
+                    f"warning: the fused kernel cannot run this shape ({why}); "
+                    "the `fused` layer measures the two-launch fallback",
+                    flush=True,
+                )
 
     measured = {}
     for name, (f, flops, byts) in to_bench.items():
@@ -1089,12 +1163,13 @@ def parse_args(args: list[str] | None = None):
     parser.add_argument(
         "--layers",
         nargs="+",
-        choices=MG_LAYERS,
+        choices=(*MG_LAYERS, "fused"),
         default=None,
         help="Which layers to measure: moe1 (up projection), moe2 (down "
-        "projection), total (both back to back). E.g. '--layers moe1 moe2' to "
-        "skip the back-to-back run, or '--layers moe1' for one projection "
-        "alone. combine needs --multi-gpu. Default: all of them.",
+        "projection), total (both back to back), fused (both in one fused "
+        "launch). E.g. '--layers moe1 moe2' to skip the back-to-back run, or "
+        "'--layers moe1' for one projection alone. combine needs --multi-gpu; "
+        "fused does not work with it. Default: all of them.",
     )
     parser.add_argument(
         "--num-weight-inits",
