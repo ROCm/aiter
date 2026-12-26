@@ -2848,7 +2848,7 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
 @parametrize(
     "recipe, causal",
     [(r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
-    + [(r, True) for r in ("mxfp4", "mxfp6", "mxfp8")],
+    + [(r, True) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")],
 )
 def test_mha_v4_hd256_addresses_batches_past_4gib(recipe, causal):
     # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB. Shared K/V keep the
@@ -2890,6 +2890,7 @@ def test_mha_v4_hd256_addresses_batches_past_4gib(recipe, causal):
         ("mxfp4", 1 << 20, False),
         ("mxfp6", 3 << 18, False),
         ("mxfp8", 1 << 19, False),
+        ("bf16", 1 << 18, True),
         ("mxfp4", 1 << 20, True),
         ("mxfp6", 3 << 18, True),
         ("mxfp8", 1 << 19, True),
@@ -3233,12 +3234,6 @@ def test_mha_v4_bf16_hd256_thd_compile_parity(causal):
 @parametrize(
     "kwargs,error,match",
     [
-        param(
-            {"cu_seqlens": None, "max_seqlen": None, "layout": "bshd"},
-            NotImplementedError,
-            "mask causally in THD",
-            id="bshd",
-        ),
         param(
             {"cu_seqlens": None, "causal": False},
             ValueError,
@@ -4129,8 +4124,8 @@ _CAUSAL_SHAPES = [
     param([520], 900, 2, 2, id="queries_before_the_first_key"),
     param([1100, 517, 64], 300, 4, 4, id="per_batch_key_lengths"),
 ]
-_MX_CAUSAL_ROW_COSINE = 0.8
-_MX_CAUSAL_LSE_NATS = 2.0
+# (worst row cosine, LSE error in nats) each recipe's causal rows must beat.
+_CAUSAL_BOUNDS = {"bf16": (0.99, 0.05), "mx": (0.8, 2.0)}
 # A dense call's slices against the unsplit call, as factors on its output and LSE errors. Each
 # slice's LSE carries the recipe's own error, so the worst row's moves with the count: up to
 # 1.24x measured (MXFP8), either way.
@@ -4138,6 +4133,7 @@ _MX_DENSE_SLICE_ERROR = 1.1
 _MX_DENSE_SLICE_LSE_ERROR = 1.5
 # (head dimension, recipe) of every dense causal row.
 _CAUSAL_ROWS = [
+    param(256, "bf16", id="hd256-bf16"),
     *(
         param(256, recipe, id=f"hd256-{recipe}")
         for recipe in ("mxfp4", "mxfp6", "mxfp8")
@@ -4152,6 +4148,8 @@ _CAUSAL_ROWS = [
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
     if recipe == "fp8":
         return (fp8,) * 3, {}
     if recipe == "i8fp8":
@@ -4195,11 +4193,12 @@ def test_mha_v4_causal_matches_attention(
     blind = borders == 0
     assert not out[blind].any(), "a query that sees no key must output 0"
     assert torch.isneginf(lse.transpose(1, 2)[blind]).all()
+    min_cosine, max_lse_error = _CAUSAL_BOUNDS["bf16" if recipe == "bf16" else "mx"]
     cosine = torch.nn.functional.cosine_similarity(out.float(), reference, dim=-1)
     worst = cosine[~blind].min().item()
-    assert worst > _MX_CAUSAL_ROW_COSINE, f"worst row cosine {worst:.4f}"
+    assert worst > min_cosine, f"worst row cosine {worst:.4f}"
     error = (lse - reference_lse).transpose(1, 2)[~blind].abs().max().item()
-    assert error < _MX_CAUSAL_LSE_NATS, f"LSE off by {error:.3f} nats"
+    assert error < max_lse_error, f"LSE off by {error:.3f} nats"
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
@@ -4262,35 +4261,44 @@ def test_mha_v4_causal_compile_parity(head_dim, recipe):
 def test_mha_v4_causal_kv_splits_auto_follows_the_grid(
     batch, query_length, heads, key_length, splits
 ):
-    """The counts measured best, or within a few percent of it, on a 256-CU GPU."""
+    """The MXFP4 counts measured best, or within a few percent of it, on a 256-CU GPU."""
     with _patched_cu_count(256):
-        picked = mha_v4_kv_splits(batch, query_length, heads, key_length, causal=True)
+        picked = mha_v4_kv_splits(
+            batch,
+            query_length,
+            heads,
+            key_length,
+            q_format=AttentionFormat.MXFP4,
+            causal=True,
+        )
     assert picked == splits, picked
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize(
-    ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8"),
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8", "bf16"),
     [
-        param(2, 4096, 5, 4096, 1, 2, id="160_work_groups"),
-        param(1, 4096, 8, 4096, 2, 3, id="128_work_groups"),
-        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
-        param(1, 4096, 6, 4096, 2, 3, id="96_work_groups"),
-        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
-        param(1, 4096, 5, 4096, 3, 3, id="80_work_groups"),
+        param(2, 4096, 5, 4096, 1, 2, 3, id="160_work_groups"),
+        param(1, 4096, 8, 4096, 2, 3, 3, id="128_work_groups"),
+        param(1, 8192, 8, 8192, 1, 2, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 6, 4096, 2, 3, 4, id="96_work_groups"),
+        param(1, 4096, 16, 4096, 1, 1, 2, id="one_wave"),
+        param(1, 4096, 5, 4096, 3, 3, 5, id="80_work_groups"),
     ],
 )
-def test_mha_v4_causal_kv_splits_auto_slices_mxfp8_sooner(
-    batch, query_length, heads, key_length, mxfp4, mxfp8
+def test_mha_v4_causal_kv_splits_auto_slices_slower_rows_sooner(
+    batch, query_length, heads, key_length, mxfp4, mxfp8, bf16
 ):
-    """MXFP8 keys are slower, so a merge pays for itself on grids where MXFP4's does not."""
+    """MXFP8 and, more so, BF16 keys are slower, so a merge pays for itself on grids where
+    MXFP4's does not."""
     shape = (batch, query_length, heads, key_length)
+    formats = (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3, AttentionFormat.BF16)
     with _patched_cu_count(256):
         picked = [
             mha_v4_kv_splits(*shape, q_format=q_format, causal=True)
-            for q_format in (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3)
+            for q_format in formats
         ]
-    assert picked == [mxfp4, mxfp8], picked
+    assert picked == [mxfp4, mxfp8, bf16], picked
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
@@ -4388,12 +4396,6 @@ def test_mha_v4_causal_kv_splits_auto_at_head_dim_128(
             ValueError,
             "at most 8 for key length 512",
             id="slice-under-a-tile",
-        ),
-        param(
-            {"formats": (AttentionFormat.BF16,) * 3},
-            NotImplementedError,
-            "mask causally in THD",
-            id="bf16",
         ),
         param(
             {
@@ -4588,6 +4590,69 @@ def test_mha_v4_mx_hd256_kv_splits_rejects_what_it_cannot_slice(kwargs, error, m
         kwargs["seqlens_k"] = kwargs["seqlens_k"].cuda()
     with expect_raises(error, match=match):
         mha_v4(q, k, k, *(AttentionFormat.MXFP4,) * 3, **kwargs)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize("splits", [2, "auto"])
+@parametrize("key_length", [4096, 4001])
+def test_mha_v4_packed_bf16_hd256_kv_splits_match_the_unsplit_call(splits, key_length):
+    """mha_v4 folds BF16's key ranges into the batch, so only mha_v4_packed slices a dense
+    BF16 call on its causal row."""
+    torch.manual_seed(48)
+    q = torch.randn((1, 512, 2, 256), device="cuda", dtype=torch.bfloat16)
+    ramp = torch.linspace(1.0, 4.0, key_length, device="cuda").view(1, -1, 1, 1)
+    k = (torch.randn((1, key_length, 1, 256), device="cuda") * ramp).to(torch.bfloat16)
+    v = torch.randn_like(k)
+    formats = (AttentionFormat.BF16,) * 3
+    args = (q, k, v, q, k, v, *formats, *scale_modes_for_formats(*formats))
+    count = splits
+    if splits == "auto":
+        count = mha_v4_kv_splits(
+            1,
+            512,
+            2,
+            key_length,
+            q.device,
+            q_format=AttentionFormat.BF16,
+            causal=True,
+            causal_block=key_length,
+        )
+        assert count > 1, count
+
+    out, lse = mha_v4_packed(*args, kv_splits=splits, return_lse=True)
+    torch.cuda.synchronize()
+
+    expected = mha_v4_packed(*args, kv_splits=count, return_lse=True)
+    assert torch.equal(out, expected[0]) and torch.equal(lse, expected[1])
+    plain, plain_lse = mha_v4_packed(*args, return_lse=True)
+    assert not torch.equal(out, plain), "the call did not slice"
+    min_cosine, max_lse_error = _CAUSAL_BOUNDS["bf16"]
+    cosine = torch.nn.functional.cosine_similarity(out.float(), plain.float(), dim=-1)
+    assert cosine.min().item() > min_cosine, cosine.min().item()
+    assert (lse - plain_lse).abs().max().item() < max_lse_error
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize(
+    ("query_length", "key_lengths", "match"),
+    [
+        param(768, False, "at least as many keys as queries", id="more-queries"),
+        param(512, True, "seqlens_k", id="seqlens-k"),
+    ],
+)
+def test_mha_v4_packed_bf16_hd256_kv_splits_rejects_what_it_cannot_slice(
+    query_length, key_lengths, match
+):
+    q = torch.randn((1, query_length, 2, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 512, 2, 256), device="cuda", dtype=torch.bfloat16)
+    formats = (AttentionFormat.BF16,) * 3
+    args = (q, k, k, q, k, k, *formats, *scale_modes_for_formats(*formats))
+    seqlens_k = None
+    if key_lengths:
+        seqlens_k = torch.tensor([500], dtype=torch.int32, device="cuda")
+
+    with expect_raises(NotImplementedError, match=match):
+        mha_v4_packed(*args, kv_splits=2, seqlens_k=seqlens_k)
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 validation")

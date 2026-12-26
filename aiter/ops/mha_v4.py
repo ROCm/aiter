@@ -408,6 +408,10 @@ _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.03
 _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME = 1.5
 _MHA_V4_CAUSAL_8BIT_Q_FORMATS = (AttentionFormat.INT8, *_FP8_FORMATS)
 _MHA_V4_CAUSAL_HD256_KEY_TIME = 1.25
+# A BF16 key is slower than an 8-bit one: 4 times MXFP4's with hd256's factor, the one head
+# dimension with a BF16 row. On MI355X (graph replay, 32 shapes of 8 to 1024 work-groups) the
+# pick is 0.9% above the best measured count on average, 8.7% at most, and never above unsplit.
+_MHA_V4_CAUSAL_BF16_Q_KEY_TIME = 3.2
 # A block holding every key masks nothing: a dense call's slices. Their own rule, in keys of
 # an MXFP4 hd256 walk, every query tile walking every key. With it the pick is never slower
 # than the dense row on MI355X (graph replay, hd256 MXFP4/6/8, 32 shapes of 8 to 1024
@@ -417,6 +421,9 @@ _MHA_V4_DENSE_SLICE_ROUND_KEYS = 500
 _MHA_V4_DENSE_SLICE_MERGE_KEYS = 500
 _MHA_V4_DENSE_SLICE_MERGE_KEYS_PER_ROW = 0.015
 _MHA_V4_DENSE_SLICE_FP8_KEY_TIME = 1.5
+# BF16 dense slices, on the causal row. On MI355X (32 shapes of 8 to 1024 work-groups) the pick is
+# 1.7% above the best measured count on average, 18.2% at most, and never above unsplit.
+_MHA_V4_DENSE_SLICE_BF16_KEY_TIME = 4.0
 
 
 def native_fp8_format() -> AttentionFormat:
@@ -1772,8 +1779,7 @@ def _causal_kv_tile(
     if kv_tile == 0:
         raise NotImplementedError(
             f"{get_gfx()} has no causal dense MHA v4 row for Q={q_format.name} "
-            f"K={k_format.name} V={v_format.name} at head dimension {head_dim}; BF16 "
-            "operands mask causally in THD (cu_seqlens)"
+            f"K={k_format.name} V={v_format.name} at head dimension {head_dim}"
         )
     return kv_tile
 
@@ -2665,9 +2671,9 @@ def mha_v4_kv_splits(
 
     `causal` answers for a causal BSHD launch of `causal_block` at `head_dim` (both read only
     here), whose row slices each work-group's key walk itself: a count has nothing to divide and
-    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, whose slower keys
-    (as hd256's) make the same rounds and merge cheaper next to its walk. A grid that fits the
-    CUs takes as long as its heaviest work-group, and n slices cut that walk n times, down to
+    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit or BF16 Q, whose
+    slower keys (as hd256's) make the same rounds and merge cheaper next to its walk. A grid that
+    fits the CUs takes as long as its heaviest work-group, and n slices cut that walk n times, down to
     the time the CUs need for all the work together. Slices past the CU count wait for a later
     round: a whole walk more when the walks are equal, as when a few queries see a long key
     cache or one causal block holds them all. The count with the least walk plus rounds plus
@@ -2687,9 +2693,11 @@ def mha_v4_kv_splits(
                 key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS,
             )
             shared = _MHA_V4_DENSE_SLICE_LOAD * work_groups * key_length / cus
-            key_time = (
-                _MHA_V4_DENSE_SLICE_FP8_KEY_TIME if q_format in _FP8_FORMATS else 1.0
-            )
+            key_time = 1.0
+            if q_format in _FP8_FORMATS:
+                key_time = _MHA_V4_DENSE_SLICE_FP8_KEY_TIME
+            elif q_format == AttentionFormat.BF16:
+                key_time = _MHA_V4_DENSE_SLICE_BF16_KEY_TIME
             best, best_cost = 1, max(float(key_length), shared)
             for n in range(2, most + 1):
                 cost = (
@@ -2708,6 +2716,8 @@ def mha_v4_kv_splits(
         key_time = 1.0
         if q_format in _MHA_V4_CAUSAL_8BIT_Q_FORMATS:
             key_time *= _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME
+        if q_format == AttentionFormat.BF16:
+            key_time *= _MHA_V4_CAUSAL_BF16_Q_KEY_TIME
         if head_dim == MHA_V4_HD256:
             key_time *= _MHA_V4_CAUSAL_HD256_KEY_TIME
         return _causal_kv_splits(
@@ -3426,9 +3436,9 @@ def mha_v4(
     keys [0, p]. ``causal_block`` widens that to whole blocks of that many tokens, keys
     [0, (p // causal_block + 1) * causal_block): a query sees all of its own block, as
     block-wise (chunked) causal models need. With ``seqlens_k``, Sk is each batch's own length.
-    A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
-    MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8
-    at head dimension 128, on gfx950, without ``block_mask``.
+    A query before the first key sees nothing: its output is 0 and its LSE -inf. For BF16,
+    MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and
+    INT8/FP8 at head dimension 128, on gfx950, without ``block_mask``.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
     of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.
