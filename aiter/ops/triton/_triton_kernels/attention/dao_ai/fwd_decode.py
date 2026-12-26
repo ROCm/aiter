@@ -506,7 +506,12 @@ def _fwd_kernel_splitK(
 
     # load q: it will stay in SRAM throughout
     q = tl.load(q_ptrs, mask=q_mask, other=0.0)
-    q = (q * qk_scale).to(q.dtype)
+    if IS_FP8:
+        # q * qk_scale rounded back to e4m3 would quantize Q a second time; the
+        # scores take the factor instead, with q_descale.
+        q_descale = q_descale * qk_scale
+    else:
+        q = (q * qk_scale).to(q.dtype)
 
     # load ALiBi slope if enabled
     if USE_ALIBI:
