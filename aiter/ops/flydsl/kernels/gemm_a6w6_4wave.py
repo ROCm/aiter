@@ -33,6 +33,11 @@ carries its result, which LLVM may copy before the load lands.
 
 The weights are the MFMA's first operand, so lane ``l`` of output tile (i, j)
 holds four adjacent columns ``16 j + 4 (l // 16) + r`` of row ``16 i + l % 16``.
+
+Split K (``split_k > 1``): a launch has one workgroup per 256x256 output block, which
+leaves most CUs idle when the output is small. ``split_k`` workgroups then share a
+block, each accumulating its own range of K tiles into an FP32 partial, and
+``mxscale_preshuffle.launch_splitk_reduce`` sums the partials into the BF16 output.
 """
 
 import flydsl.compiler as flyc
@@ -50,6 +55,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import _xcd_swizzle_any
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
+from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_store, ptr_buf_tensor
 
 BLOCK_M = 256
 BLOCK_N = 256
@@ -347,16 +353,19 @@ def compile_a6w6_gemm_4w(
     num_xcds: int = 8,
     mblk_n: int = 2,
     bar: int | None = 8,
+    split_k: int = 1,
 ):
     """``K`` is the padded contraction dimension, a positive multiple of 128.
 
     ``xcd_swizzle`` is the M-tile group of the tile order; ``mblk_n`` and ``bar``
-    select the K tile's schedule (``Schedule``).
+    select the K tile's schedule (``Schedule``). With ``split_k > 1``, which must
+    divide K's tiles, C is the FP32 workspace of ``launch_splitk_reduce``:
+    ``[M block][N block][split][256][256]``.
     """
-    assert K % BLOCK_K == 0 and K >= BLOCK_K
+    assert split_k >= 1 and K % (BLOCK_K * split_k) == 0 and K >= BLOCK_K
     sched = Schedule(mblk_n, bar)
-    K_TILES = K // BLOCK_K
-    NK_PAD = K_TILES + PADK
+    K_TILES = K // BLOCK_K // split_k  # a workgroup's
+    NK_PAD = K // BLOCK_K + PADK
     # Tiles 0 .. LOADING - 1 load the tile three ahead.
     LOADING = K_TILES - STAGES
     # Tile 0 starts the accumulators; the next loading tiles run in trips of three,
@@ -366,6 +375,7 @@ def compile_a6w6_gemm_4w(
 
     _kname = (
         f"flydsl_a6w6_4w_{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_{sched.tag}_1x{xcd_swizzle}_k{K}"
+        + (f"_sk{split_k}" if split_k > 1 else "")
     )
 
     @fx.struct
@@ -396,6 +406,9 @@ def compile_a6w6_gemm_4w(
         wave_n = wave_id % 2
 
         block = fx.Int32(fx.block_idx.x)
+        if const_expr(split_k > 1):
+            split = block // (m_blocks * n_blocks)
+            block = block % (m_blocks * n_blocks)
         if const_expr(xcd_swizzle > 0):
             block_m, block_n = _xcd_swizzle_any(
                 m_blocks, n_blocks, xcd_swizzle, block, num_xcds
@@ -404,6 +417,9 @@ def compile_a6w6_gemm_4w(
             block_m, block_n = block // n_blocks, block % n_blocks
         a_row = fx.Int32(block_m) * NK_PAD
         b_row = fx.Int32(block_n) * NK_PAD
+        if const_expr(split_k > 1):
+            a_row = a_row + split * K_TILES
+            b_row = b_row + split * K_TILES
 
         g2s = (
             G2SOperand(A, wave_id, stage_ptrs, 0, a_row * TILE_BYTES, lane_id),
@@ -472,6 +488,27 @@ def compile_a6w6_gemm_4w(
             fx.memref_store_vec(row, out_reg)
             index = (row0 + i * TILE) * c_n + col0 + g * 2 * TILE
             fx.copy(out_atom, out_reg, fx.slice(c_div, (None, fx.Int32(index))))
+
+        def store_partial_pair(accs, i, g):
+            """``store_pair`` of a split: four FP32 columns of a row per lane and tile."""
+            pair = _mfma_drain([accs[i][2 * g], accs[i][2 * g + 1]])
+            row = wave_m * WAVE_ROWS + i * TILE + lane_id % 16
+            for j, acc in enumerate(pair, 2 * g):
+                col = wave_n * WAVE_ROWS + j * TILE + group * 4
+                buf_copy_store(partial, (row * BLOCK_N + col) // 4, acc, fx.Float32, 4)
+
+        if const_expr(split_k > 1):
+            # The descriptor covers this workgroup's partial only, so its offsets stay
+            # small however large the workspace is.
+            slot = (fx.Int32(block_m) * n_blocks + fx.Int32(block_n)) * split_k + split
+            partial_bytes = BLOCK_M * BLOCK_N * 4
+            partial = ptr_buf_tensor(
+                fx.Int64(fx.ptrtoint(fx.get_iter(C))) + fx.Int64(slot) * partial_bytes,
+                fx.Float32,
+                unit_elems=4,
+                num_records_bytes=fx.Int64(partial_bytes),
+            )
+            store_pair = store_partial_pair
 
         def k_tile(
             accs, a_ops, b_ops, scales, stage, has_next, vmem_wait, prefetch, epilogue
@@ -633,7 +670,7 @@ def compile_a6w6_gemm_4w(
         c_n: fx.Int32,
         stream: fx.Stream,
     ):
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N) * split_k
         kernel_gemm(
             A,
             B,

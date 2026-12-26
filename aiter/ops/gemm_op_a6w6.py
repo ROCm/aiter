@@ -3,6 +3,7 @@
 
 import functools
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -39,7 +40,9 @@ _BATCHED_PACK_BLOCK_M = 64
 _BATCHED_PACK_K_BLOCKS = _K_TILE // _SCALE_GROUP_SIZE
 # Kernel names of the FlyDSL 4-wave kernel (aiter/ops/flydsl/gemm_a6w6_4wave.py),
 # which reads the same packed operands as the ASM kernels and is bit-exact with them.
+# A name ending in _sk<n> splits K over n workgroups, which only reorders the sums.
 _FLYDSL_KERNEL_PREFIX = "flydsl_a6w6_"
+_FLYDSL_SPLIT_K_RE = re.compile(rf"^{_FLYDSL_KERNEL_PREFIX}.*_sk(\d+)$")
 
 
 def _normalize_default_backend(value: str) -> str:
@@ -736,8 +739,12 @@ def _load_gemm_a6w6_configs(
 
     if (configs["gfx"] == "").any() or (configs["kernelName"] == "").any():
         raise ValueError(f"{tuned_file} contains an empty gfx or kernelName")
-    if (configs["splitK"] != 0).any():
-        raise ValueError("A6W6 tuned configs must use splitK=0")
+    split_k = configs["kernelName"].map(a6w6_split_k)
+    if (configs["splitK"] != split_k).any():
+        raise ValueError(
+            "A6W6 tuned configs must repeat the kernelName's _sk<n> in splitK, and "
+            "use splitK=0 without one"
+        )
 
     key_columns = list(_TUNED_CONFIG_KEY_COLUMNS)
     duplicate_rows = configs[configs.duplicated(key_columns, keep=False)]
@@ -754,6 +761,12 @@ def clear_gemm_a6w6_config_cache() -> None:
     _load_gemm_a6w6_configs.cache_clear()
     get_GEMM_A6W6_config.cache_clear()
     _get_device_gfx_cu.cache_clear()
+
+
+def a6w6_split_k(kernelName: str) -> int:
+    """The splitK of a tuned row: the n of a FlyDSL name's ``_sk<n>``, else 0."""
+    match = _FLYDSL_SPLIT_K_RE.search(kernelName)
+    return int(match.group(1)) if match else 0
 
 
 @torch.compiler.assume_constant_result
