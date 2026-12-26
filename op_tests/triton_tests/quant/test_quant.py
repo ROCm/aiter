@@ -170,3 +170,45 @@ def test_dynamic_per_token_quant(M: int, N: int, dtype_in, dtype_quant):
         atol=1e-01,
         rtol=1e-01,
     )
+
+
+@pytest.mark.parametrize("dtype_quant", [torch.int8, get_fp8_e4m3_dtype()])
+def test_dynamic_per_tensor_first_row_tail_max(dtype_quant):
+    x = torch.zeros((3, 257), dtype=torch.bfloat16, device="cuda")
+    x[0, -1] = 1
+    out = torch.empty_like(x, dtype=dtype_quant)
+    scale = torch.zeros(1, device=x.device, dtype=torch.float32)
+    dynamic_per_tensor_quant_fp8_i8(out, x, scale)
+    expected, expected_scale = torch_dynamic_per_tensor_quant_fp8_i8(x, dtype_quant)
+    assert torch.equal(scale, expected_scale)
+    assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_per_tensor_first_program_in_interpreter():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from textwrap import dedent
+
+    # Select the interpreter before Triton imports its @jit reduction helpers.
+    # Native codegen can tolerate the invalid assumption on the first program.
+    script = dedent("""
+        import torch
+        from aiter.ops.triton._triton_kernels.quant.quant import (
+            _dynamic_per_tensor_quant_fp8_i8_kernel,
+        )
+
+        x = torch.zeros((3, 257), device="cpu")
+        x[0, -1] = -127
+        x[1, 0] = 32
+        scale = torch.zeros(1, device="cpu")
+        _dynamic_per_tensor_quant_fp8_i8_kernel[(3,)](x, scale, 257, 257, 512, 127.0)
+        torch.testing.assert_close(scale, x.abs().max().reshape(1) / 127, rtol=0, atol=0)
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[3],
+        env={**os.environ, "TRITON_INTERPRET": "1"},
+        check=True,
+    )
