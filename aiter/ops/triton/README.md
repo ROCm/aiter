@@ -204,6 +204,10 @@ first tries the three-dtype key `DT_<q>_<k>_<v>`, then `DT_<q>_<k>`,
 `DT_<q>_any`, `DT_any_<k>` and `"any"`. See
 [Unified attention](configs/AGENTS.md#unified-attention).
 
+A QSA config may omit a kernel or case entry (`stacked_decode`, `gqa_fp8`, or
+one of their cases). The kernel then uses its heuristic. See
+[QSA](configs/AGENTS.md#qsa).
+
 The gated delta rule `chunk_fwd_kernel_o_opt_vk` entry has a `"dispatch"`
 list of exact-shape rules: `H`, `Hg`, `K`, `V`, `BT`, an optional
 `min_programs` and a `config`. The rules are read once, at the first launch.
