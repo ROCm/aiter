@@ -293,14 +293,123 @@ class TestRuntimeArchitecture(unittest.TestCase):
         # used only at explicitly validated dispatch sites.
         self.chip_info._detect_native.cache_clear()
         try:
-            with mock.patch.object(
-                self.chip_info,
-                "_gpu_info_output",
-                return_value="  Name: gfx1250-strict\n",
+            with (
+                mock.patch.object(self.chip_info, "_hip_visible_gpus", return_value=[]),
+                mock.patch.object(
+                    self.chip_info,
+                    "_gpu_info_output",
+                    return_value="  Name: gfx1250-strict\n",
+                ),
             ):
                 self.assertEqual(self.chip_info._detect_native(), ["gfx1250-strict"])
         finally:
             self.chip_info._detect_native.cache_clear()
+
+    def test_native_detection_asks_this_process_gpus_before_rocminfo(self):
+        self.chip_info._detect_native.cache_clear()
+        try:
+            with (
+                mock.patch.object(
+                    self.chip_info,
+                    "_hip_visible_gpus",
+                    return_value=[("gfx1250-strict", 256), ("gfx1250-strict", 256)],
+                ),
+                mock.patch.object(
+                    self.chip_info,
+                    "_gpu_info_output",
+                    side_effect=AssertionError("rocminfo started"),
+                ),
+            ):
+                self.assertEqual(self.chip_info._detect_native(), ["gfx1250-strict"])
+        finally:
+            self.chip_info._detect_native.cache_clear()
+
+    def test_hip_visible_gpus_are_read_in_process(self):
+        properties = (
+            type(
+                "Properties",
+                (),
+                {"gcnArchName": "gfx1250-strict:xnack-", "multi_processor_count": 256},
+            )(),
+            type(
+                "Properties",
+                (),
+                {"gcnArchName": "gfx1201", "multi_processor_count": 32},
+            )(),
+        )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.torch.version, "hip", "7.1"),
+            mock.patch.object(self.torch.cuda, "device_count", return_value=2),
+            mock.patch.object(
+                self.torch.cuda,
+                "get_device_properties",
+                side_effect=lambda index: properties[index],
+            ),
+        ):
+            self.assertEqual(
+                self.chip_info._hip_visible_gpus(),
+                [("gfx1250-strict", 256), ("gfx1201", 64)],
+            )
+
+    def test_hip_visible_gpus_leave_an_aot_replay_process_off_the_device(self):
+        with (
+            mock.patch.dict(
+                os.environ, {"AITER_AOT_REPLAY": "1", "GPU_ARCHS": "gfx950"}, clear=True
+            ),
+            mock.patch.object(
+                self.torch.cuda,
+                "device_count",
+                side_effect=AssertionError("device runtime asked"),
+            ),
+        ):
+            self.assertEqual(self.chip_info._hip_visible_gpus(), [])
+
+    def test_hip_visible_gpus_need_a_loaded_torch(self):
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            self.assertEqual(self.chip_info._hip_visible_gpus(), [])
+
+    def _cu_num_body(self):
+        # chip_info also loads by bare name (aiter/jit/utils is on sys.path),
+        # and the op registered under this name runs the body of whichever
+        # copy registered first, which these patches may not reach; call this
+        # module's own.
+        return self.chip_info.get_cu_num_custom_op.__wrapped__()
+
+    def test_cu_num_asks_this_process_gpus_before_rocminfo(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.chip_info, "IS_WINDOWS", False),
+            mock.patch.object(
+                self.chip_info,
+                "_hip_visible_gpus",
+                return_value=[("gfx950", 256), ("gfx950", 256)],
+            ),
+            mock.patch.object(
+                self.chip_info,
+                "_gpu_info_output",
+                side_effect=AssertionError("rocminfo started"),
+            ),
+        ):
+            self.assertEqual(self._cu_num_body(), 256)
+
+    def test_cu_num_falls_back_to_rocminfo_without_a_process_gpu(self):
+        rocminfo = """Agent 1
+  Device Type: CPU
+  Compute Unit: 128
+Agent 2
+  Device Type: GPU
+  Compute Unit: 256
+"""
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.chip_info, "IS_WINDOWS", False),
+            mock.patch.object(self.chip_info, "_hip_visible_gpus", return_value=[]),
+            mock.patch.object(
+                self.chip_info, "_gpu_info_output", return_value=rocminfo
+            ),
+        ):
+            self.assertEqual(self._cu_num_body(), 256)
 
     def test_agent_parsers_preserve_strict_variant(self):
         rocminfo = """Agent 1
@@ -457,6 +566,28 @@ asicRevision: 0
                     ),
                 ):
                     self.chip_info.get_gfx_runtime()
+
+
+class TestTritonArchProbe(unittest.TestCase):
+    """arch_info's probe follows the AOT replay rule get_gfx_runtime does."""
+
+    def setUp(self):
+        from aiter.ops.triton.utils._triton import arch_info
+
+        self.arch_info = arch_info
+
+    def test_aot_replay_answers_its_gpu_archs_target_without_a_driver(self):
+        class NoDriver:
+            def __getattr__(self, name):
+                raise AssertionError("triton driver started")
+
+        with (
+            mock.patch.dict(
+                os.environ, {"AITER_AOT_REPLAY": "1", "GPU_ARCHS": "gfx942"}
+            ),
+            mock.patch.object(self.arch_info.triton.runtime, "driver", NoDriver()),
+        ):
+            self.assertEqual(self.arch_info._probe_arch(), "gfx942")
 
 
 class TestGfxFamilyHelper(unittest.TestCase):

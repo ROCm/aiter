@@ -44,6 +44,7 @@ def load_chip_parsers(output):
         "_GPU_INFO_TOOL": "rocminfo",
         "_gpu_info_output": lambda: output,
         "get_gfx_runtime": lambda: "gfx1250",
+        "aot_replay_arch": lambda: None,
     }
     exec(  # noqa: S102 - trusted checkout AST, with injected CPU dependencies
         compile(tree, str(source), "exec"), namespace
