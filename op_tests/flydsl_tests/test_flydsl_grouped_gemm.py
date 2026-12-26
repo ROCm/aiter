@@ -85,6 +85,8 @@ _ACT_BY_NAME = {
 
 VERIFY_TOL_A4W4 = 0.02
 VERIFY_TOL_A8W4 = 0.02
+# a8w8 is FP8 activations x MXFP8 weights (fp8 bytes with a 1x32 e8m0 scale).
+DATA_FORMATS = ("a4w4", "a8w4", "a8w8")
 # Production MoE accuracy gate (matches op_tests/test_moe_2stage.py calc_diff):
 # logits_diff = ||x-y||^2 / (||x||^2 + ||y||^2).  rel_l2 is kept as an
 # informational print only; logits_diff < 0.01 is the actual pass/fail gate.
@@ -155,8 +157,8 @@ def _torch_moe_ref(
     post_gemm2_rms_zero_centered: bool = False,
 ) -> torch.Tensor:
     """Two-stage MoE reference reusing ``aiter.fused_moe.torch_moe_stage{1,2}``."""
-    if data_format not in ("a4w4", "a8w4"):
-        raise ValueError(f"data_format must be a4w4 or a8w4, got {data_format!r}")
+    if data_format not in DATA_FORMATS:
+        raise ValueError(f"data_format must be in {DATA_FORMATS}, got {data_format!r}")
 
     def _per_1x32_fp8_dequant(x: torch.Tensor) -> torch.Tensor:
         """Mirror grouped a8w4's per-block-32 MXFP8 input quant, then dequant."""
@@ -251,8 +253,15 @@ def _pattern_packed(
     *,
     data_init: str,
     generator: torch.Generator,
+    fp8: bool = False,
 ) -> torch.Tensor:
-    """Build packed MXFP4 weights with the shared benchmark initializer."""
+    """Build packed MXFP4 weights with the shared benchmark initializer.
+
+    With ``fp8`` the weights are MXFP8: ``k_pack`` fp8 elements in each row.
+    """
+    if fp8:
+        w = bench_init.fill_fp8((experts * rows, k_pack), data_init, generator)
+        return w.view(experts, rows, k_pack)
     if data_init == "zero":
         return torch.zeros((experts, rows, k_pack), dtype=torch.uint8)
     if data_init == "constant":
@@ -376,7 +385,7 @@ def _run_grouped_via_fused_moe(
     topk: int,
     model_dim: int,
     inter_dim: int,
-    data_format: str,  # "a4w4" | "a8w4"
+    data_format: str,  # "a4w4" | "a8w4" | "a8w8"
     activation: ActivationType = ActivationType.Swiglu,
     swiglu_limit: float = 7.0,
     situ_beta: float = 4.0,
@@ -416,13 +425,14 @@ def _run_grouped_via_fused_moe(
     (looping each launch alone) and returns their per-kernel us in ``kernel_us``.
     Returns ``(out, ref, us_or_None, kernel_us_or_None)``.
     """
-    if data_format not in ("a4w4", "a8w4"):
-        raise ValueError(f"data_format must be a4w4 or a8w4, got {data_format!r}")
+    if data_format not in DATA_FORMATS:
+        raise ValueError(f"data_format must be in {DATA_FORMATS}, got {data_format!r}")
 
     K = model_dim
     inter = inter_dim
-    K_pack = K // 2
-    inter_pack = inter // 2
+    w_is_fp8 = data_format == "a8w8"
+    K_pack = K if w_is_fp8 else K // 2
+    inter_pack = inter if w_is_fp8 else inter // 2
 
     # Logical weights/scale/bias: always GGUU (gate rows then up rows).
     torch.manual_seed(seed)
@@ -433,6 +443,7 @@ def _run_grouped_via_fused_moe(
         K_pack,
         data_init=data_init,
         generator=generator,
+        fp8=w_is_fp8,
     )
     w2_logical = _pattern_packed(
         experts,
@@ -440,6 +451,7 @@ def _run_grouped_via_fused_moe(
         inter_pack,
         data_init=data_init,
         generator=generator,
+        fp8=w_is_fp8,
     )
     w1_scale_raw = init_weight_scales(
         experts,
@@ -522,6 +534,9 @@ def _run_grouped_via_fused_moe(
     if data_format == "a4w4":
         w1_arg = w1_grouped.view(dtypes.fp4x2)
         w2_arg = w2_grouped.view(dtypes.fp4x2)
+    elif data_format == "a8w8":
+        w1_arg = w1_grouped.view(dtypes.fp8)
+        w2_arg = w2_grouped.view(dtypes.fp8)
     else:  # a8w4
         w1_arg = w1_grouped  # uint8 -> grouped helper sets q_dtype_a=fp8
         w2_arg = w2_grouped
@@ -1287,6 +1302,209 @@ def test_grouped_swiglu_m3_tp_decode(tokens):
     )
 
 
+def _count_a8w8_gemms(monkeypatch, fields=("tile_m", "m_warp", "n_warp")) -> list:
+    """Record ``fields`` of each a8w8 GEMM launch of the grouped pipeline."""
+    from aiter.ops.flydsl import grouped_gemm_a8w8_gfx1250 as a8w8
+
+    original = a8w8.flydsl_grouped_gemm_a8w8_masked
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(tuple(kwargs[name] for name in fields))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(a8w8, "flydsl_grouped_gemm_a8w8_masked", counted)
+    return calls
+
+
+@pytest.mark.parametrize("tokens", [1, 77, 1024])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+def test_grouped_a8w8_swiglu_matches_torch_ref(tokens, bias_dtype, monkeypatch):
+    """MXFP8 weights take the a8w8 GEMMs: ragged experts, empty experts, bias."""
+    calls = _count_a8w8_gemms(monkeypatch)
+    run_moe(
+        "a8w8",
+        experts=64,
+        tokens=tokens,
+        topk=4,
+        bias_dtype=bias_dtype,
+        bias_column_pattern=True,
+    )
+    assert len(calls) == 2
+
+
+def test_grouped_a8w8_swiglu_limit_clamps(monkeypatch):
+    calls = _count_a8w8_gemms(monkeypatch)
+    run_moe("a8w8", swiglu_limit=1.0)
+    assert len(calls) == 2
+
+
+def test_grouped_a8w8_compute_bound_tile(monkeypatch):
+    """2x2 waves select the compute-bound a8w8 kernel."""
+    calls = _count_a8w8_gemms(monkeypatch)
+    for name, value in (
+        ("TILE_M", 128),
+        ("TILE_N", 256),
+        ("TILE_K", 128),
+        ("NUM_BUFFERS", 4),
+        ("M_WARP", 2),
+        ("N_WARP", 2),
+    ):
+        monkeypatch.setenv(f"AITER_TDM_{name}", str(value))
+    run_moe("a8w8", experts=16, tokens=2048, topk=4)
+    assert calls == [(128, 2, 2)] * 2
+
+
+def test_grouped_a8w8_gptoss_row_selects_persistent_workers(monkeypatch):
+    """The tuned GPT-OSS decode row launches both a8w8 GEMMs with 96 programs."""
+    calls = _count_a8w8_gemms(
+        monkeypatch, ("tile_m", "tile_n", "num_buffers", "persistent_workers")
+    )
+    run_moe("a8w8", experts=64, tokens=77, topk=4, model_dim=3072, inter_dim=3072)
+    assert calls == [(32, 512, 4, 96)] * 2
+
+
+def test_grouped_a8w8_gate_names_what_a_call_does_not_meet():
+    """MXFP8 weights out of the a8w8 gate: the reasons are named. No GPU."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_a8w8_gate_misses
+    from aiter.utility import dtypes
+
+    swiglu = ActivationType.Swiglu
+    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 3072, 3072) == ()
+    # GPT-OSS without padding.
+    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 2880, 2880) == (
+        "model_dim 2880 is not a multiple of 128",
+        "inter_dim 2880 is not a multiple of 128",
+    )
+    (silu,) = grouped_a8w8_gate_misses(dtypes.fp8, ActivationType.Silu, 512, 512)
+    assert "need SwiGLU" in silu
+    misses = grouped_a8w8_gate_misses(
+        dtypes.fp4x2, swiglu, 512, 512, True, True, True, True, True
+    )
+    assert len(misses) == 6 and misses[0].endswith("need fp8")
+    (weighted,) = grouped_a8w8_gate_misses(
+        dtypes.fp8, swiglu, 512, 512, has_doweight_stage1=True
+    )
+    assert weighted.startswith("doweight_stage1")
+
+
+def _a8w8_entry(monkeypatch, **overrides):
+    """Call the grouped entry with MXFP8 weights. Returns its result and the
+    arguments that the a8w8 gate got."""
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    gate_args = []
+    gate = gm.grouped_a8w8_gate_misses
+
+    def recorded(*args):
+        gate_args.append(args)
+        return gate(*args) or ("stop before the launch",)
+
+    monkeypatch.setattr(gm, "grouped_a8w8_gate_misses", recorded)
+    monkeypatch.setattr(gm, "_warn_a8w8_gate_miss", lambda reasons: None)
+    monkeypatch.setenv("AITER_USE_GROUPED_GEMM", "1")
+    experts, dim, tokens, topk = 4, 128, 8, 2
+    fp8 = dtypes.fp8
+    kwargs = {
+        "E": experts,
+        "model_dim": dim,
+        "inter_dim": dim,
+        "dtype": torch.bfloat16,
+        "activation": ActivationType.Swiglu,
+        "quant_type": QuantType.per_1x32,
+        "q_dtype_a": fp8,
+        "q_dtype_w": fp8,
+        "isG1U1": True,
+        "doweight_stage1": False,
+        "w1_scale": torch.zeros((experts, 2 * dim, dim // 32), dtype=torch.uint8),
+        "w2_scale": torch.zeros((experts, dim, dim // 32), dtype=torch.uint8),
+        "expert_mask": None,
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+        "bias1": None,
+        "bias2": None,
+    }
+    kwargs.update(overrides)
+    out = gm.grouped_gemm_gfx1250_a8w4(
+        torch.zeros((tokens, dim), dtype=torch.bfloat16),
+        torch.zeros((experts, 2 * dim, dim), dtype=fp8),
+        torch.zeros((experts, dim, dim), dtype=fp8),
+        torch.rand((tokens, topk), dtype=torch.float32),
+        torch.zeros((tokens, topk), dtype=torch.int32),
+        **kwargs,
+    )
+    return out, gate_args[0]
+
+
+def test_grouped_a8w8_gate_reads_the_context_of_the_call(monkeypatch):
+    """The gate gets the dispatch context that the pipeline uses. No GPU."""
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    has_context = 5  # position of has_dispatch_context
+    monkeypatch.setattr(gm._MEGA_DISPATCH_TLS, "ctx", None, raising=False)
+    out, args = _a8w8_entry(monkeypatch, dispatch_context=object())
+    assert out is None and args[has_context] is True
+    out, args = _a8w8_entry(monkeypatch)
+    assert out is None and args[has_context] is False
+    # A context of the thread: the default reads it, an explicit None does not.
+    monkeypatch.setattr(gm._MEGA_DISPATCH_TLS, "ctx", object(), raising=False)
+    assert _a8w8_entry(monkeypatch)[1][has_context] is True
+    assert _a8w8_entry(monkeypatch, dispatch_context=None)[1][has_context] is False
+
+
+def test_grouped_a8w8_gates_out_doweight_stage1(monkeypatch):
+    """GEMM1 does not apply route weights: the call leaves the a8w8 path. No GPU."""
+    out, args = _a8w8_entry(monkeypatch, doweight_stage1=True)
+    assert out is None and args[-1] is True
+    assert _a8w8_entry(monkeypatch)[1][-1] is False
+
+
+def test_grouped_a8w8_num_buffers_fit_the_k_tiles():
+    """No GPU."""
+    from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import grouped_a8w8_num_buffers
+
+    assert grouped_a8w8_num_buffers(3, 128) == 2
+    assert grouped_a8w8_num_buffers(4, 384) == 3
+    assert grouped_a8w8_num_buffers(4, 3072) == 4
+
+
+def test_grouped_a8w8_short_k_matches_torch_ref(monkeypatch):
+    """An untuned shape with one K tile in GEMM2 runs with two buffers."""
+    calls = _count_a8w8_gemms(monkeypatch, ("K", "num_buffers"))
+    run_moe("a8w8", experts=16, tokens=77, topk=4, model_dim=512, inter_dim=128)
+    assert calls == [(512, 3), (128, 2)]
+
+
+def test_grouped_a8w8_gptoss_row_mixes_kernels(monkeypatch):
+    """The tuned GPT-OSS row at 8192 tokens: the memory-bound kernel with the
+    fused quant for GEMM1, the compute-bound kernel for GEMM2."""
+    calls = _count_a8w8_gemms(
+        monkeypatch, ("tile_m", "m_warp", "n_warp", "a_scale_m16k4")
+    )
+    run_moe("a8w8", experts=64, tokens=8192, topk=4, model_dim=3072, inter_dim=3072)
+    assert calls == [(128, 1, 4, True), (256, 2, 2, False)]
+
+
+def test_grouped_a8w8_kernel_bench_times_the_a8w8_gemms(monkeypatch):
+    """The per-kernel bench replays the a8w8 GEMMs, not the a8w4 GEMM."""
+    from aiter.ops.flydsl import grouped_gemm_mxfp4
+
+    def a8w4_gemm(*args, **kwargs):
+        raise AssertionError("the a8w4 GEMM ran on a8w8 operands")
+
+    monkeypatch.setattr(
+        grouped_gemm_mxfp4, "flydsl_grouped_gemm_a8w4_masked", a8w4_gemm
+    )
+    calls = _count_a8w8_gemms(monkeypatch)
+    metrics = run_moe("a8w8", kernel_bench=True, warmup=1, iters=3)
+    # The pipeline call, then the warm-up and the timed calls of each GEMM.
+    assert len(calls) > 2 and len(calls) % 2 == 0
+    assert calls[2:] == [calls[0]] * (len(calls) // 2 - 1) + [calls[1]] * (
+        len(calls) // 2 - 1
+    )
+    assert metrics["passed"]
+
+
 @pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
 def test_grouped_a4w4_swiglu_limit_clamps(activation):
     run_moe("a4w4", activation=activation, swiglu_limit=1.0)
@@ -1473,15 +1691,16 @@ DEFAULT_CSV_PATHS = [
 ]
 
 
-def _csv_data_format(q_dtype_a: str) -> str:
-    """Map the CSV ``q_dtype_a`` column to this test's data_format tag.
+def _csv_data_format(q_dtype_a: str, q_dtype_w: str = "") -> str:
+    """Map the CSV ``q_dtype_a`` and ``q_dtype_w`` columns to a data_format tag.
 
-    fp8 activations -> a8w4 (MXFP8 x MXFP4); fp4 activations -> a4w4
-    (MXFP4 x MXFP4). Weights are MXFP4 either way.
+    fp8 activations -> a8w4 (MXFP8 x MXFP4), or a8w8 with fp8 weights; fp4
+    activations -> a4w4 (MXFP4 x MXFP4).
     """
     a = q_dtype_a.strip()
-    if a in ("torch.float8_e4m3fn", "torch.float8_e4m3fnuz"):
-        return "a8w4"
+    fp8 = ("torch.float8_e4m3fn", "torch.float8_e4m3fnuz")
+    if a in fp8:
+        return "a8w8" if q_dtype_w.strip() in fp8 else "a8w4"
     if a in ("torch.float4_e2m1fn_x2",):
         return "a4w4"
     raise ValueError(f"unsupported q_dtype_a in CSV: {q_dtype_a!r}")
@@ -1551,7 +1770,7 @@ def _run_csv_file(args, csv_path: str) -> None:
             inter_dim = int(rec["inter_dim"])
             experts = int(rec["expert"])
             topk = int(rec["topk"])
-            data_format = _csv_data_format(rec["q_dtype_a"])
+            data_format = _csv_data_format(rec["q_dtype_a"], rec.get("q_dtype_w", ""))
             activation = activation_override or _csv_activation(rec["act_type"])
         except (KeyError, ValueError) as exc:
             print(f"[csv] row {idx}: skipped ({exc})", flush=True)
@@ -1716,7 +1935,7 @@ def main() -> None:
         help="CSV of grouped-MoE settings to sweep with --scenario csv "
         "(default: all tuned gfx1250 TP CSVs). Each TP row is one case.",
     )
-    parser.add_argument("--data-format", choices=("a4w4", "a8w4"), default="a8w4")
+    parser.add_argument("--data-format", choices=DATA_FORMATS, default="a8w4")
     parser.add_argument("--experts", type=int, default=256)
     parser.add_argument(
         "--tokens",
