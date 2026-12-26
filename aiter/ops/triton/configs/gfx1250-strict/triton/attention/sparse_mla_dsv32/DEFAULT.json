@@ -1,0 +1,8 @@
+{
+    "BLOCK_H": 16,
+    "BLOCK_K": 16,
+    "attention_num_warps": 4,
+    "merge_num_warps": 4,
+    "split_max_rows": 128,
+    "decode_splits": 4
+}

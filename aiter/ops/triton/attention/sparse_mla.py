@@ -6,6 +6,7 @@ import math
 import torch
 import triton
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla import (
     _sparse_mla as _sparse_mla_gfx950,
 )
@@ -92,6 +93,115 @@ FNUZ_DSV32_ARCHS = ("gfx942",)
 # run outside PACKED_ARCHS. An fp8_scalar two-loop would launch the kernel below
 # rather than pa_decode_sparse, so sparse_mla_fwd rejects extra_kv first.
 PACKED_ARCHS = ("gfx950",)
+
+
+def is_gfx1250_strict_fp8_dsv32_mla_supported(device=None) -> bool:
+    """Whether the selected device can launch the 656-byte packed A0 kernel."""
+    return get_gfx_runtime_for_device(device) == "gfx1250-strict"
+
+
+def _forward_gfx1250_strict_dsv32(q, kv, out, scale, indptr, indices, *, return_lse):
+    from aiter.ops.triton._triton_kernels.attention.gfx1250_fp8_sparse_mla import (
+        _packed_attention,
+        _packed_merge,
+    )
+
+    rows, heads, _ = q.shape
+    if kv.device != q.device:
+        raise ValueError(f"kv_buffer is on {kv.device}, q is on {q.device}")
+    if kv.ndim != 3 or kv.shape[-1] != 656 or kv.shape[1] == 0:
+        raise ValueError(
+            "gfx1250-strict kv_buffer must have shape [blocks, block_size, 656] "
+            f"with block_size > 0, got {tuple(kv.shape)}"
+        )
+    if kv.element_size() != 1 or kv.stride(-1) != 1:
+        raise ValueError(
+            "gfx1250-strict kv_buffer needs one-byte elements and a contiguous "
+            f"record, got dtype {kv.dtype} and last stride {kv.stride(-1)}"
+        )
+    if any(s % 4 for s in (*kv.stride()[:2], kv.storage_offset())):
+        raise ValueError(
+            "gfx1250-strict kv_buffer requires 4-byte-aligned block and row "
+            f"strides and storage offset, got {kv.stride()} and {kv.storage_offset()}"
+        )
+    if out is not None and (
+        out.ndim != 3
+        or out.shape[:2] != (rows, heads)
+        or out.shape[2] < 512
+        or out.stride(-1) != 1
+        or out.dtype != torch.bfloat16
+        or out.device != q.device
+    ):
+        raise ValueError(
+            f"gfx1250-strict out must be BF16 [{rows}, {heads}, >=512] on "
+            f"{q.device} with unit last stride; got shape {tuple(out.shape)}, "
+            f"dtype {out.dtype}, device {out.device}, strides {out.stride()}"
+        )
+
+    with torch.cuda.device(q.device):
+        out = _check_out(out, q, 512)
+        lse = (
+            torch.empty((rows, heads), device=q.device, dtype=torch.float32)
+            if return_lse
+            else None
+        )
+        if not rows or not heads:
+            return out, lse
+        cfg_dir = resolve_config_dir(
+            "attention", "SPARSE_MLA_DSV32", arch="gfx1250-strict"
+        )
+        cfg = load_config_json(f"{cfg_dir}/DEFAULT.json")
+        block_h, block_k = cfg["BLOCK_H"], cfg["BLOCK_K"]
+        splits = cfg["decode_splits"] if rows <= cfg["split_max_rows"] else 1
+        part = maxes = sums = None
+        if splits > 1:
+            part = torch.empty(
+                (rows, heads, splits, 512), device=q.device, dtype=torch.float32
+            )
+            maxes = torch.empty(
+                (rows, heads, splits), device=q.device, dtype=torch.float32
+            )
+            sums = torch.empty_like(maxes)
+        kv = kv.view(torch.uint8)
+        _packed_attention[(rows, triton.cdiv(heads, block_h), splits)](
+            q,
+            kv,
+            kv.view(torch.float32),
+            kv.view(torch.bfloat16),
+            _as_int32_contiguous_1d(indptr),
+            _as_int32_contiguous_1d(indices),
+            out,
+            part,
+            maxes,
+            sums,
+            lse,
+            *q.stride(),
+            *kv.stride()[:2],
+            kv.size(1),
+            kv.size(0) * kv.size(1),
+            heads,
+            *out.stride(),
+            scale,
+            splits,
+            return_lse,
+            block_h,
+            block_k,
+            num_warps=cfg["attention_num_warps"],
+        )
+        if splits > 1:
+            _packed_merge[(rows, heads)](
+                part,
+                maxes,
+                sums,
+                out,
+                lse,
+                heads,
+                splits,
+                *out.stride(),
+                return_lse,
+                num_warps=cfg["merge_num_warps"],
+            )
+    return out, lse
 
 
 def _get_config(arch: str | None = None, fp8_dots: bool = False) -> dict:
@@ -752,8 +862,9 @@ def sparse_mla_fwd(
     Supported KV cache formats. The format is inferred from kv_buffer's shape,
     dtype and kv_scale; each row gives what the caller has to pass. R is the
     QK width, kv_lora_rank + qk_rope_head_dim. fp8 is read in the arch's native
-    encoding: e4m3fnuz on gfx942, OCP e4m3 on gfx950. gfx942 takes fp8_scalar
-    under either dot precision and fp8_dsv32_mla under bf16 dots. fp8 q and the
+    encoding: e4m3fnuz on gfx942, OCP e4m3 on gfx950 and gfx1250-strict.
+    gfx942 takes fp8_scalar under either dot precision and fp8_dsv32_mla
+    under bf16 dots. fp8 q and the
     other fp8 formats are gfx950-only.
 
         format         kv_buffer                     kv_scale        geometry args
@@ -767,7 +878,8 @@ def sparse_mla_fwd(
         fp8_dsv32_mla  [nb, block, 656] uint8        None            512 / 64
                        (DeepSeek-V3.2, Kimi-K3; vLLM
                        fp8_ds_mla: 512 fp8 | 4 f32
-                       per-128 | 64 bf16 rope)
+                       per-128 | 64 bf16 rope;
+                       gfx942/gfx950/gfx1250-strict)
         fp8_dsv4_mla   [nb, block, 584] uint8        None            ignored
                        (DeepSeek-V4; vLLM fp8_ds_mla:
                        448 fp8 | 64 bf16 rope + 8 B
@@ -782,6 +894,14 @@ def sparse_mla_fwd(
     read for it. A bf16 pool carries no rope information, so a rope-inside or
     rope-free model on a bf16 cache must pass qk_rope_head_dim=0.
 
+    gfx1250-strict (A0) takes only OCP fp8_dsv32_mla with 512+64 geometry,
+    BF16 queries and dots, and automatic splits (kv_splits=None). The
+    selected device must report the exact gfx1250-strict runtime target;
+    plain gfx1250 does not take this path. q_scale is ignored for BF16.
+    skip_reduce, attn_sink, extra segments, inverse RoPE, and out_mxfp8
+    are not supported. Negative and out-of-pool slot IDs are masked;
+    CSR offsets must be nondecreasing and within the index stream.
+
     Args:
         q: [C, H, kv_lora_rank + qk_rope_head_dim] queries, one row per
             query token (prefill and decode alike).
@@ -789,7 +909,8 @@ def sparse_mla_fwd(
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
         kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indices: flat int32 GLOBAL slot ids into the pool. Both CSR tensors
+            also accept int64 inputs whose values are representable as int32.
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
@@ -869,6 +990,39 @@ def sparse_mla_fwd(
     has_extra = all(a is not None for a in extra)
     if any(a is not None for a in extra) and not has_extra:
         raise ValueError("extra_kv, extra_indptr and extra_indices go together")
+    if fmt == "fp8_dsv32_mla" and is_gfx1250_strict_fp8_dsv32_mla_supported(q.device):
+        unsupported = [
+            requirement
+            for enabled, requirement in (
+                (
+                    (kv_lora_rank, qk_rope_head_dim) != (512, 64),
+                    "kv_lora_rank=512 and qk_rope_head_dim=64",
+                ),
+                (q.dtype != torch.bfloat16, "q.dtype=torch.bfloat16"),
+                (dot_precision != "bf16", "dot_precision='bf16'"),
+                (kv_splits is not None, "kv_splits=None"),
+                (skip_reduce, "skip_reduce=False"),
+                (has_extra, "no extra_kv segment"),
+                (attn_sink is not None, "attn_sink=None"),
+                (inv_rope_positions is not None, "inv_rope_positions=None"),
+                (inv_rope_cos_sin_cache is not None, "inv_rope_cos_sin_cache=None"),
+                (out_mxfp8 is not None, "out_mxfp8=None"),
+            )
+            if enabled
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "gfx1250-strict fp8_dsv32_mla requires " + ", ".join(unsupported)
+            )
+        return _forward_gfx1250_strict_dsv32(
+            q,
+            kv_buffer,
+            out,
+            softmax_scale,
+            kv_indptr,
+            kv_indices,
+            return_lse=return_lse,
+        )
     if has_extra and arch_info.get_arch() not in PACKED_ARCHS:
         # fp8_scalar extra never reaches _forward_paged and would launch the
         # kernel below. The two-loop stays gfx950-only for every cache format.
