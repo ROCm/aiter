@@ -18,6 +18,28 @@ if not hasattr(gl.shared_memory_descriptor, "reinterpret"):
 
 
 @gluon.constexpr_function
+def offset_bases_to_blocked(offset_bases, contiguity, num_warps, warp_size, shape):
+    """The global-load layout in which each warp writes contiguous offsets of the shared layout.
+    As Triton's CoalesceAsyncCopy does, it gives the bases to registers, lanes and warps in turn,
+    and the remaining bases to registers."""
+    bases = [list(b) for b in offset_bases]
+    rank = len(shape)
+    n_reg = contiguity.bit_length() - 1
+    n_lane = warp_size.bit_length() - 1
+    n_warp = num_warps.bit_length() - 1
+    lane = bases[n_reg : n_reg + n_lane]
+    warp = bases[n_reg + n_lane : n_reg + n_lane + n_warp]
+    warp += [[0] * rank] * (n_warp - len(warp))  # broadcast when no bases are left
+    return gl.DistributedLinearLayout(
+        reg_bases=bases[:n_reg] + bases[n_reg + n_lane + n_warp :],
+        lane_bases=lane,
+        warp_bases=warp,
+        block_bases=[],
+        shape=list(shape),
+    )
+
+
+@gluon.constexpr_function
 def _use_scaled_fp8_wmma(a_dtype, b_dtype, acc_layout):
     # gfx1250-strict has no unscaled fp8/bf8 16x16x128 WMMA, so use v_wmma_scale_f32_16x16x128_f8f6f4.
     target = current_target()

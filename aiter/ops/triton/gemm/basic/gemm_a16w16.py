@@ -93,6 +93,10 @@ def gemm_a16w16_(
 
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
+    On gfx950, ``backend="gluon"`` runs the compute-bound Gluon kernel. It needs
+    the TN layout, N and K that are multiples of 8, K of at least 256, and row
+    strides below approximately 4.2M FP16/BF16 elements. It has no activation and
+    no split-K.
 
     Args:
         x (torch.Tensor): Input matrix with shape (M, K).
@@ -200,6 +204,127 @@ def _gemm_a16w16_routed(
     )
 
 
+def _gluon_gfx950_unsupported_reason(M, N, K, x=None, w=None, y=None, activation=None):
+    """Why the gfx950 Gluon kernel cannot run the problem, or None if it can."""
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
+        BLOCK_M_SIDES,
+        BLOCK_N_SIDES,
+    )
+
+    if activation:
+        return "no activation support yet"
+    if M < 1:
+        return f"M must be at least 1 (got M={M})"
+    if N % 8:
+        return f"N must be a multiple of 8 (got N={N})"
+    if K % 8 or K < 256:
+        return f"K must be a multiple of 8 and at least 256 (got K={K})"
+    for name, t in (("x", x), ("w", w), ("y", y)):
+        if t is not None and (t.stride(1) != 1 or t.stride(0) % 8):
+            return f"{name} must be row-major with a row stride that is a multiple of 8"
+    if x is not None and w is not None and x.dtype != w.dtype:
+        return f"x and w must have the same dtype (got {x.dtype} and {w.dtype})"
+    # The kernel adds 32-bit byte offsets in a tile to a 64-bit tile pointer.
+    tile = max(BLOCK_M_SIDES + BLOCK_N_SIDES)
+    for name, t, row_stride in (("x", x, K), ("w", w, K), ("y", y, N)):
+        size = 2 if t is None else t.element_size()
+        row_stride = row_stride if t is None else t.stride(0)
+        if ((tile - 1) * row_stride + tile) * size > 2**31:
+            return f"a {tile}-row tile of {name} spans more than 2 GiB"
+    return None
+
+
+def _gemm_a16w16_gluon_gfx950(
+    x, w, bias, dtype, y, config, activation, skip_reduce, kernel_type
+):
+    """Runs the gfx950 Gluon kernel with the tile of its Gluon config."""
+    from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_a16w16 import (
+        _KERNEL_MAP,
+        BLOCK_M_SIDES,
+        BLOCK_N_SIDES,
+    )
+    from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+        pid_grid_magic_number,
+    )
+
+    M, K = x.shape
+    N, _ = w.shape
+    if config is None:
+        config, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+    kernel_type = config.pop("kernel_type", kernel_type)
+    if kernel_type not in _KERNEL_MAP:
+        raise ValueError(
+            f"gfx950 gluon a16w16: kernel_type must be one of {list(_KERNEL_MAP)}, "
+            f"got '{kernel_type}'"
+        )
+    if skip_reduce:
+        raise ValueError("gfx950 gluon a16w16: there is no split-K (skip_reduce)")
+    BLOCK_M, BLOCK_N, BLOCK_K = config["BLOCK_M"], config["BLOCK_N"], config["BLOCK_K"]
+    if y is None:
+        y = torch.empty((M, N), dtype=dtype, device=x.device)
+    reason = _gluon_gfx950_unsupported_reason(M, N, K, x, w, y, activation)
+    if BLOCK_M not in BLOCK_M_SIDES or BLOCK_N not in BLOCK_N_SIDES:
+        reason = f"BLOCK_M must be in {BLOCK_M_SIDES} and BLOCK_N in {BLOCK_N_SIDES}"
+    elif BLOCK_K != 64 or config["num_warps"] != 4:
+        reason = "the kernel needs BLOCK_K=64 and num_warps=4"
+    if reason is not None:
+        raise ValueError(f"gfx950 gluon a16w16: {reason}")
+    _LOGGER.info(
+        "GEMM_A16W16 [gluon/gfx950]: x=%s w=%s kernel=%s tile=%sx%s",
+        x.shape,
+        w.shape,
+        kernel_type,
+        BLOCK_M,
+        BLOCK_N,
+    )
+
+    b = w.T  # the kernel loads B as (K, N) with K contiguous
+    num_pid_m, num_pid_n = triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N)
+    grid_mn = num_pid_m * num_pid_n
+    # The tile mapping has no runtime division when each group of M tiles is full.
+    magic = pid_grid_magic_number(num_pid_m, num_pid_n, config["GROUP_SIZE_M"])
+    # Write-through C stores are faster only when each C row starts on a 128-byte line.
+    write_through = (
+        y.stride(0) * y.element_size()
+    ) % 128 == 0 and y.data_ptr() % 128 == 0
+    # AITER_MFMA_SCHED=0 turns off the MFMA scheduler, for A/B runs.
+    schedule_hint = (
+        "" if os.environ.get("AITER_MFMA_SCHED", "1") == "0" else "mfma-schedule"
+    )
+    _KERNEL_MAP[kernel_type][(grid_mn, 1)](
+        x,
+        b,
+        y,
+        bias,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        b.stride(0),
+        b.stride(1),
+        y.stride(0),
+        y.stride(1),
+        bias.stride(0) if bias is not None else 0,
+        magic or 0,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        GRID_MN=grid_mn,
+        NUM_XCDS=get_num_xcds(),
+        GROUP_SIZE_M=config["GROUP_SIZE_M"],
+        ADD_BIAS=bias is not None,
+        EVEN_M=M % BLOCK_M == 0,
+        EVEN_N=N % BLOCK_N == 0,
+        EVEN_K=K % (2 * BLOCK_K) == 0,
+        USE_MAGIC=magic is not None,
+        WRITE_THROUGH=write_through,
+        num_warps=config["num_warps"],
+        schedule_hint=schedule_hint,
+    )
+    return y
+
+
 def _gemm_a16w16_native(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -237,6 +362,11 @@ def _gemm_a16w16_native(
         torch.float16,
         torch.bfloat16,
     ), f"Weights (w) must be fp16 or bf16, got {w.dtype}"
+
+    if backend == "gluon" and not persistent and "gfx950" in get_arch():
+        return _gemm_a16w16_gluon_gfx950(
+            x, w, bias, dtype, y, config, activation, skip_reduce, kernel_type
+        )
 
     if persistent:
         assert not skip_reduce, (
@@ -722,6 +852,10 @@ def gemm_a16w16(
 
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
+    On gfx950, ``backend="gluon"`` runs the compute-bound Gluon kernel. It needs
+    the TN layout, N and K that are multiples of 8, K of at least 256, and row
+    strides below approximately 4.2M FP16/BF16 elements. It has no activation and
+    no split-K.
     See ``gemm_a16w16_`` for the full argument description; ``config`` is a dict
     here and is serialized before dispatch so the op is torch.compile-traceable.
     """
