@@ -27,14 +27,14 @@ def convert_int8_to_uint32_int4(tensor: torch.Tensor) -> torch.Tensor:
     tensor_reshaped = tensor.reshape(*tensor.shape[:-1], tensor.shape[-1] // 8, 8)
     high_bits = tensor_reshaped & 0x0F
     merged = (
-        (high_bits[:, :, :, 7].to(dtypes.i32) << 28)
-        | (high_bits[:, :, :, 6].to(dtypes.i32) << 24)
-        | (high_bits[:, :, :, 5].to(dtypes.i32) << 20)
-        | (high_bits[:, :, :, 4].to(dtypes.i32) << 16)
-        | (high_bits[:, :, :, 3].to(dtypes.i32) << 12)
-        | (high_bits[:, :, :, 2].to(dtypes.i32) << 8)
-        | (high_bits[:, :, :, 1].to(dtypes.i32) << 4)
-        | high_bits[:, :, :, 0].to(dtypes.i32)
+        (high_bits[..., 7].to(dtypes.i32) << 28)
+        | (high_bits[..., 6].to(dtypes.i32) << 24)
+        | (high_bits[..., 5].to(dtypes.i32) << 20)
+        | (high_bits[..., 4].to(dtypes.i32) << 16)
+        | (high_bits[..., 3].to(dtypes.i32) << 12)
+        | (high_bits[..., 2].to(dtypes.i32) << 8)
+        | (high_bits[..., 1].to(dtypes.i32) << 4)
+        | high_bits[..., 0].to(dtypes.i32)
     )
     return merged.view(dtype=torch.uint32)
 
