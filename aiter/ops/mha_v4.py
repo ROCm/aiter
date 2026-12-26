@@ -19,7 +19,7 @@ import math
 import os
 from collections.abc import Callable
 from enum import IntEnum
-from typing import NamedTuple, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 
 import torch
 from torch import Tensor
@@ -64,7 +64,21 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
     rotate_activation_mxfp6_quant,
 )
+from aiter.ops.triton.attention.sol_attn_pool_mx import (
+    packed_kv_records,
+    sol_attn_pool_mx_qkv,
+)
 from aiter.ops.triton.attention.utils import (
+    SOL_ATTN_PACKED_K_FORMATS,
+    SOL_ATTN_PACKED_V_FORMATS,
+    SOL_ATTN_TS_KV,
+    SOL_ATTN_TS_QO,
+    _sol_attn_pack_fp6_p_v,
+    _sol_attn_pack_k,
+    _sol_attn_pool_q,
+    _sol_attn_pool_reuse_descale,
+    _sol_attn_route,
+    _sol_attn_selection_tables,
     block_attn_mask_to_ragged_lut,
     lse_merge,
     sol_prepare,
@@ -75,6 +89,7 @@ __all__ = (
     "MHA_V4_BLOCK_SPARSE_MODES",
     "MHA_V4_LOG2E",
     "MHA_V4_SOL_MODE",
+    "MHA_V4_SOL_PREQUANTIZED_RECIPES",
     "MHA_V4_SPARSE_MODE",
     "AttentionFormat",
     "AttentionPack",
@@ -92,6 +107,7 @@ __all__ = (
     "mha_v4_q_multiplier",
     "mha_v4_ragged_kv",
     "mha_v4_sol",
+    "mha_v4_sol_prequantized",
     "mha_v4_sparse_work_table",
     "mxfp4_k_view",
     "mxfp4_v_view",
@@ -4044,6 +4060,285 @@ def _mha_v4_sol_mx(
         mean_k_scale=plan["mean_k_scale"],
         mean_v_scale=plan["mean_v_scale"],
         block_tile=block_tile,
+        kv_range_tokens=kv_range_tokens,
+        sorted_dispatch=sorted_dispatch,
+        v_pack=v_pack,
+    )
+
+
+def sol_prepare_pooled(
+    q_mean: Tensor,
+    k_mean: Tensor,
+    v_mean: Tensor,
+    seqlen_k: int,
+    beta: Union[float, Tensor],  # noqa: UP007
+    BLOCK_M: int = SOL_ATTN_TS_QO,
+    BLOCK_N: int = SOL_ATTN_TS_KV,
+    k_packed_format: Optional[str] = "mxfp4",  # noqa: UP045
+    v_packed_format: Optional[str] = "mxfp4_fp6_p",  # noqa: UP045
+    k_rotated: bool = True,
+    force_block_mask: Optional[Tensor] = None,  # noqa: UP045
+) -> dict[str, Any]:
+    """
+    :func:`sol_prepare` for a call whose pooled operands are already taken: the Q tile means and the
+    K/V block means, as a receiver that never holds the BF16 tensors takes them from the codes (the
+    sol_attn_pool_mx kernels for a packed operand, the block mean of the stored codes for an
+    addressable one). Routes on q_mean . k_mean, packs a packed operand's mean for the kernel as
+    sol_prepare packs the mean of its source, and hands an addressable one's on as it is; returns
+    the same dict, without the variance entries.
+
+    Means of the dequantized codes carry the operands' rounding, which means of the BF16 sources do
+    not. Measured on Wan2.2 I2V's MXFP4 Sol-Attn calls, the selection then differs in 0.3-0.6 % of
+    the (tile, block) pairs and the output moves 0.3-0.9 % (relative L2), while its error against
+    dense attention stays where sol_prepare's leaves it.
+
+    q_mean: (batch, num_q_tiles, nheads_q, d) fp32, in any positive scale and in K's basis.
+    k_mean, v_mean: (batch, num_kv_blocks, nheads_kv, d), a short last block taken over its real
+        tokens; num_kv_blocks = ceil(seqlen_k / BLOCK_N). fp32 for an operand with a packed format;
+        for one without (None, an addressable FP8 operand), the block mean of its stored codes in
+        their own dtype, as _sol_attn_pool_reuse_descale takes it, which keeps the source's
+        per-tensor or per-channel descale.
+    k_rotated: a packed K's k_mean is in the basis K's packer rotates to, as when pooled from K's
+        codes. It is rotated back first, so the packer's rotation lands it where the kernel reads
+        it; routing is invariant to the rotation shared with Q.
+    """
+    if k_packed_format is not None and k_packed_format not in SOL_ATTN_PACKED_K_FORMATS:
+        raise ValueError(
+            f"k_packed_format must be one of {SOL_ATTN_PACKED_K_FORMATS} or None, got "
+            f"{k_packed_format!r}"
+        )
+    if v_packed_format is not None and v_packed_format not in SOL_ATTN_PACKED_V_FORMATS:
+        raise ValueError(
+            f"v_packed_format must be one of {SOL_ATTN_PACKED_V_FORMATS} or None, got "
+            f"{v_packed_format!r}"
+        )
+    batch, num_q_tiles, nhead_q, d = q_mean.shape
+    num_kv_blocks = (seqlen_k + BLOCK_N - 1) // BLOCK_N
+    expected = (batch, num_kv_blocks, k_mean.shape[2], d)
+    if tuple(k_mean.shape) != expected or tuple(v_mean.shape) != expected:
+        raise ValueError(
+            f"k_mean and v_mean must be {expected} (batch, ceil(seqlen_k / BLOCK_N), nheads_kv, "
+            f"d), got {tuple(k_mean.shape)} and {tuple(v_mean.shape)}"
+        )
+    if nhead_q % k_mean.shape[2] != 0:
+        raise ValueError("nheads_q must be a multiple of nheads_kv")
+
+    if k_packed_format is None:
+        # The kernel reads the pooled codes under K's own descale, and routing scores them as
+        # sol_prepare scores an addressable K.
+        mean_k, mean_k_scale, pooled_k = k_mean, None, None
+        k_routing = k_mean
+    else:
+        # Rounded as sol_prepare rounds a packed K's pooled source, and routed on that.
+        k_routing = k_mean.to(torch.bfloat16)
+        pooled_k = k_routing
+        if k_rotated:
+            # The normalized Hadamard is its own inverse.
+            pooled_k = torch.empty_like(k_routing)
+            rotate_activation_hd128(pooled_k, k_routing.contiguous())
+        mean_k, mean_k_scale = _sol_attn_pack_k(pooled_k, k_packed_format, BLOCK_N)
+    if v_packed_format is None:
+        mean_v, mean_v_scale, pooled_v = v_mean, None, None
+    else:
+        pooled_v = v_mean.to(torch.bfloat16)
+        mean_v, mean_v_scale = _sol_attn_pack_fp6_p_v(
+            pooled_v, v_packed_format, BLOCK_N
+        )
+
+    block_attn_mask = _sol_attn_route(
+        q_mean, k_routing, beta, partial_tail=seqlen_k % BLOCK_N != 0
+    )
+    block_attn_mask, kv_block_indices, lut_start, lut_count, block_bitmap, bitmap_Ds = (
+        _sol_attn_selection_tables(block_attn_mask, force_block_mask, BLOCK_N)
+    )
+    return {
+        "mean_k": mean_k,
+        "mean_v": mean_v,
+        "mean_k_scale": mean_k_scale,
+        "mean_v_scale": mean_v_scale,
+        "mean_k_pooled": pooled_k,
+        "mean_v_pooled": pooled_v,
+        "block_bitmap": block_bitmap,
+        "kv_block_indices": kv_block_indices,
+        "lut_start": lut_start,
+        "lut_count": lut_count,
+        "num_kv_blocks": num_kv_blocks,
+        "bitmap_Ds": bitmap_Ds,
+        "num_q_tiles": num_q_tiles,
+        "block_attn_mask": block_attn_mask,
+    }
+
+
+# The (Q, K, V) formats mha_v4_sol_prequantized serves, and the packed formats sol_prepare_pooled
+# packs K's and V's means in: None for an FP8 operand, whose codes are element addressable.
+_SOL_PREQUANTIZED_PACKED = {
+    (AttentionFormat.MXFP4, AttentionFormat.MXFP4, AttentionFormat.MXFP4): (
+        "mxfp4",
+        "mxfp4_fp6_p",
+    ),
+    (AttentionFormat.MXFP6, AttentionFormat.MXFP6, AttentionFormat.MXFP6): (
+        "mxfp6",
+        "mxfp6_fp6_p",
+    ),
+    (AttentionFormat.MXFP6, AttentionFormat.MXFP6, AttentionFormat.MXFP4): (
+        "mxfp6",
+        "mxfp4_fp6_p",
+    ),
+    (AttentionFormat.FP8, AttentionFormat.FP8, AttentionFormat.MXFP6): (
+        None,
+        "mxfp6_fp6_p",
+    ),
+    **{
+        (AttentionFormat.MXFP6, AttentionFormat.MXFP6, fp8): ("mxfp6", None)
+        for fp8 in _FP8_FORMATS
+    },
+}
+MHA_V4_SOL_PREQUANTIZED_RECIPES = tuple(_SOL_PREQUANTIZED_PACKED)
+# The formats sol_attn_pool_mx_qkv pools from the codes; the others are FP8, pooled as stored.
+_SOL_POOL_FORMATS = {AttentionFormat.MXFP4: "mxfp4", AttentionFormat.MXFP6: "mxfp6"}
+
+
+def _sol_prequantized_means(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    q_format: AttentionFormat,
+    v_format: AttentionFormat,
+    tile: tuple[int, int],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """mha_v4_sol_prequantized's Q tile means and K/V block means: an MX operand's from its codes
+    (sol_attn_pool_mx_qkv), an FP8 one's as stored."""
+    qk_pooled = _SOL_POOL_FORMATS.get(q_format)
+    v_pooled = _SOL_POOL_FORMATS.get(v_format)
+    q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
+        q,
+        packed_kv_records(k, "k", qk_pooled) if qk_pooled else None,
+        packed_kv_records(v, "v", v_pooled) if v_pooled else None,
+        q_descale,
+        k_descale,
+        v_descale,
+        *tile,
+        kv_shape=tuple(k.shape[:3]),
+        q_format=qk_pooled,
+        k_format=qk_pooled,
+        v_format=v_pooled,
+    )
+    if qk_pooled is None:
+        q_mean = _sol_attn_pool_q(q, tile[0])
+        k_mean = _sol_attn_pool_reuse_descale(k, tile[1])
+    if v_pooled is None:
+        v_mean = _sol_attn_pool_reuse_descale(v, tile[1])
+    return q_mean, k_mean, v_mean
+
+
+def mha_v4_sol_prequantized(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    q_format: AttentionFormat,
+    k_format: AttentionFormat,
+    v_format: AttentionFormat,
+    beta: float = 0.4,
+    softmax_scale: Optional[float] = None,  # noqa: UP045
+    out: Optional[Tensor] = None,  # noqa: UP045
+    return_lse: bool = False,
+    block_tile: Optional[tuple[int, int]] = None,  # noqa: UP045
+    kv_range_tokens: int = 0,
+    sorted_dispatch: Optional[bool] = None,  # noqa: UP045
+) -> Union[Tensor, tuple[Tensor, Tensor]]:  # noqa: UP007
+    """Non-causal Sol-Attn MHA v4 over operands quantized beforehand, as Attention A2A's input hop
+    delivers them: no BF16 Q/K/V is needed.
+
+    The recipes of mha_v4_sol with an MX operand (MHA_V4_SOL_PREQUANTIZED_RECIPES: MXFP4, MXFP6,
+    f6f4, f6f8 and f8f6), their operands as mha_v4_sol's quantizers pack them, K and V at the call's
+    real key length:
+
+    - an MXFP4 Q and K by quantize_mxfp4_q (with mha_v4_q_multiplier(softmax_scale) folded in) and
+      quantize_mxfp4_k, K viewed through mxfp4_k_view;
+    - an MXFP6 Q and K by quantize_mxfp6_q (the multiplier folded in) and quantize_mxfp6_k, K
+      viewed through mxfp6_k_view (k_descale its scale image);
+    - f8f6's FP8 Q and K by quantize_fp8_rotated, per-tensor descales;
+    - an MX V by quantize_v_mxfp4_fp6_p, viewed through mxfp4_v_view, or quantize_v_mxfp6_fp6_p;
+    - f6f8's FP8 V by quantize_v_fp8, per-channel descales.
+
+    mha_v4_sol routes and pools a packed MX operand on its BF16 input; here the Q tile means and
+    the K/V block means are taken from the codes instead (sol_attn_pool_mx_qkv) and handed to
+    sol_prepare_pooled. They carry the codes' rounding, so the selection and the pooled correction
+    differ slightly from mha_v4_sol's on the same inputs (see sol_prepare_pooled). An FP8 operand
+    routes and pools on its codes, as in mha_v4_sol.
+
+    K must arrive unsmoothed, as Attention A2A's sender quantizes it: mha_v4_sol's gated K-mean
+    centering adds q . k_mean back into the LSE, which takes the BF16 Q a receiver does not hold.
+    return_lse is then exact. A smoothed K gives the same output but the LSE of the smoothed K.
+
+    CUDA-graph trees (torch.compile's "reduce-overhead") are not supported: they copy only a graph
+    input's view extent, and the MX K and V views end before their last tile record, which both
+    the pooling and mha_v4_packed's launch read.
+
+    beta, softmax_scale, out, return_lse, block_tile, kv_range_tokens and sorted_dispatch as for
+    mha_v4_sol.
+    """
+    packed = _SOL_PREQUANTIZED_PACKED.get((q_format, k_format, v_format))
+    if packed is None:
+        raise NotImplementedError(
+            "mha_v4_sol_prequantized serves the Sol-Attn recipes with an MX operand (MXFP4, MXFP6, "
+            f"f6f4, f6f8, f8f6); got Q={q_format.name}, K={k_format.name}, V={v_format.name}"
+        )
+    k_packed_format, v_packed_format = packed
+    if return_lse:
+        _check_lse_capable(q_format, v_format)
+    scale_modes = scale_modes_for_formats(q_format, k_format, v_format)
+    v_pack = (
+        AttentionPack.DEFAULT if v_packed_format is None else AttentionPack.V_FOR_FP6_P
+    )
+    operands = mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack)
+    tile = (
+        mha_v4_block_tile(operands, MHA_V4_SOL_MODE)
+        if block_tile is None
+        else tuple(block_tile)
+    )
+    _check_block_tile(q_format, k_format, v_format, operands, MHA_V4_SOL_MODE, tile)
+    if softmax_scale is None:
+        softmax_scale = 128**-0.5
+    plan = sol_prepare_pooled(
+        *_sol_prequantized_means(
+            q, k, v, q_descale, k_descale, v_descale, q_format, v_format, tile
+        ),
+        k.shape[1],
+        beta,
+        *tile,
+        k_packed_format=k_packed_format,
+        v_packed_format=v_packed_format,
+    )
+    return mha_v4_packed(
+        q,
+        k,
+        v,
+        q_descale,
+        k_descale,
+        v_descale,
+        q_format,
+        k_format,
+        v_format,
+        *scale_modes,
+        softmax_scale=softmax_scale,
+        out=out,
+        return_lse=return_lse,
+        kv_block_indices=plan["kv_block_indices"],
+        lut_start=plan["lut_start"],
+        lut_count=plan["lut_count"],
+        mean_k=plan["mean_k"],
+        mean_v=plan["mean_v"],
+        block_bitmap=plan["block_bitmap"],
+        mean_k_scale=plan["mean_k_scale"],
+        mean_v_scale=plan["mean_v_scale"],
+        block_tile=tile,
         kv_range_tokens=kv_range_tokens,
         sorted_dispatch=sorted_dispatch,
         v_pack=v_pack,
