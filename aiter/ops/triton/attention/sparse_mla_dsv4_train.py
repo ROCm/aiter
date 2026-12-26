@@ -121,13 +121,62 @@ def sparse_mla_fwd(q, kv, attn_sink, indices, scale=None):
 # =====================================================================
 
 
-def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
+def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None, query_chunk=None):
+    """Gradients of ``sparse_mla_fwd``, without atomics.
+
+    Args:
+        q, o, do: [N, H, D], the queries, the output and its gradient
+        kv: [N_kv, D], same dtype as q
+        indices: [N, topk] int32, -1 = empty slot
+        lse: [N, H] fp32 from ``sparse_mla_fwd``
+        attn_sink: [H] or None
+        scale: score scale, default 1 / sqrt(D)
+        query_chunk: queries per pass, default all N. A smaller value needs less
+            memory for the [query_chunk, topk, D] fp32 kv gradients. It changes only
+            the rounding of dkv.
+
+    Returns:
+        dq [N, H, D], dkv [N_kv, D] and d_sink [H] (None without a sink), all fp32
+    """
     N, H, D = q.shape
-    N_kv = kv.shape[0]
-    topk = indices.shape[1]
+    if query_chunk is None:
+        query_chunk = max(N, 1)
+    if query_chunk < 1:
+        raise ValueError(f"query_chunk must be positive, got {query_chunk}")
 
     if scale is None:
         scale = 1.0 / (D**0.5)
+
+    dq = torch.zeros(N, H, D, device=q.device, dtype=torch.float32)
+    dkv = torch.zeros(kv.shape[0], D, device=q.device, dtype=torch.float32)
+    d_sink = torch.empty(N, H, device=q.device, dtype=torch.float32)
+
+    for start in range(0, N, query_chunk):
+        chunk = slice(start, start + query_chunk)
+        _sparse_mla_bwd_chunk(
+            q[chunk],
+            kv,
+            o[chunk],
+            do[chunk],
+            indices[chunk],
+            lse[chunk],
+            attn_sink,
+            scale,
+            dq[chunk],
+            dkv,
+            d_sink[chunk],
+        )
+
+    return dq, dkv, d_sink.sum(dim=0) if attn_sink is not None else None
+
+
+def _sparse_mla_bwd_chunk(
+    q, kv, o, do, indices, lse, attn_sink, scale, dq, dkv, d_sink
+):
+    """Write the dq and d_sink rows of these queries and add their share to dkv."""
+    N, H, D = q.shape
+    N_kv = kv.shape[0]
+    topk = indices.shape[1]
 
     bwd_cfg = get_tuned_kernel_config(
         "attention", "SPARSE_MLA_DSV4_TRAIN", "_bwd_kernels", _BWD_FALLBACK
@@ -146,15 +195,9 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
     # Pre-compute delta = sum_d(O * dO) — avoids loading O in the dQ kernel
     delta = (o.float() * do.float()).sum(dim=-1)  # [N, H] fp32
 
-    dq = torch.zeros(N, H, D, device=q.device, dtype=torch.float32)
-    d_sink = torch.zeros(H, device=q.device, dtype=torch.float32) if has_sink else None
-    d_sink_buf = (
-        d_sink if has_sink else torch.empty(1, device=q.device, dtype=torch.float32)
-    )
-
-    # P/dP buffers for kernel 2  [N, H, topk] bf16
-    p_buf = torch.empty(N, H, topk, device=q.device, dtype=torch.bfloat16)
-    dp_buf = torch.empty(N, H, topk, device=q.device, dtype=torch.bfloat16)
+    # P/dP buffers for kernel 2  [N, H, topk]
+    p_buf = torch.empty(N, H, topk, device=q.device, dtype=q.dtype)
+    dp_buf = torch.empty(N, H, topk, device=q.device, dtype=q.dtype)
 
     # Kernel 1: dQ + store P/dP — grid (N, num_hg)
     _bwd_dq_store_dp_kernel[(N, num_hg)](
@@ -166,7 +209,7 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
         delta,
         attn_sink,
         dq,
-        d_sink_buf,
+        d_sink,
         p_buf,
         dp_buf,
         q.stride(0),
@@ -177,6 +220,7 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
         indices.stride(0),
         lse.stride(0),
         delta.stride(0),
+        d_sink.stride(0),
         dq.stride(0),
         dq.stride(1),
         p_buf.stride(0),
@@ -221,7 +265,6 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
 
     # CSR gather into dkv
     inv_ptr, inv_data = _build_inverted_topk(indices, N_kv)
-    dkv = torch.zeros(N_kv, D, device=q.device, dtype=torch.float32)
 
     BLOCK_G = 64
     _bwd_dkv_gather_kernel[(N_kv,)](
@@ -240,8 +283,6 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
         num_warps=num_warps,
     )
 
-    return dq, dkv, d_sink
-
 
 # =====================================================================
 # Autograd Function
@@ -250,12 +291,13 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, attn_sink, scale=None):
 
 class SparseMLADSV4Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, kv, attn_sink, indices, scale):
+    def forward(ctx, q, kv, attn_sink, indices, scale, query_chunk=None):
         out, lse = sparse_mla_fwd(q, kv, attn_sink, indices, scale)
         if attn_sink is None:
             attn_sink = torch.empty(0, device=q.device, dtype=torch.float32)
         ctx.save_for_backward(q, kv, out, indices, lse, attn_sink)
         ctx.scale = scale
+        ctx.query_chunk = query_chunk
         return out
 
     @staticmethod
@@ -272,11 +314,27 @@ class SparseMLADSV4Function(torch.autograd.Function):
             lse,
             attn_sink if has_sink else None,
             ctx.scale,
+            ctx.query_chunk,
         )
-        return dq.to(q.dtype), dkv.to(kv.dtype), d_sink, None, None
+        return dq.to(q.dtype), dkv.to(kv.dtype), d_sink, None, None, None
 
 
-def sparse_mla_dsv4_train(q, kv, attn_sink, indices, scale=None):
+def sparse_mla_dsv4_train(q, kv, attn_sink, indices, scale=None, query_chunk=None):
+    """DSV4 sparse attention with autograd.
+
+    Each query attends to the kv rows that its row of ``indices`` names, and to the sink.
+
+    Args:
+        q: [N, H, D]
+        kv: [N_kv, D], each row is both key and value
+        attn_sink: [H] logits, not scaled, or None
+        indices: [N, topk] int32, -1 = empty slot; a repeated row counts each time
+        scale: score scale, default 1 / sqrt(D)
+        query_chunk: queries per backward pass, default all N; see ``sparse_mla_bwd``
+
+    Returns:
+        [N, H, D] in the dtype of q, 0 for a query with no valid slot
+    """
     if scale is None:
         scale = 1.0 / (q.shape[-1] ** 0.5)
-    return SparseMLADSV4Function.apply(q, kv, attn_sink, indices, scale)
+    return SparseMLADSV4Function.apply(q, kv, attn_sink, indices, scale, query_chunk)

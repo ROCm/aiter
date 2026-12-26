@@ -137,6 +137,7 @@ def _sparse_mla_fwd_kernel(
 # =====================================================================
 # Grid: (N, num_hg). One CTA per (token, head-group).
 # Reads pre-computed delta. Stores P and dP to buffers for kernel 2.
+# Each query writes its own d_sink row, so no atomics.
 
 
 _bwd_dq_store_dp_kernel_repr = make_kernel_repr(
@@ -166,6 +167,7 @@ def _bwd_dq_store_dp_kernel(
     idx_stride_t: tl.int64,
     lse_stride_t: tl.int64,
     delta_stride_t: tl.int64,
+    d_sink_stride_t: tl.int64,
     dq_stride_t: tl.int64,
     dq_stride_h: tl.int64,
     p_stride_t: tl.int64,
@@ -239,11 +241,11 @@ def _bwd_dq_store_dp_kernel(
 
         acc_dq += tl.dot(dp.to(kv.dtype), kv)
 
-        # Store P and dP for kernel 2
+        # Store P and dP for kernel 2, in the dtype of its dots
         p_base = tok_idx * p_stride_t + h_offsets[:, None] * p_stride_h + k_pos[None, :]
         p_mask = h_mask[:, None] & in_range[None, :]
-        tl.store(p_buf_ptr + p_base, p.to(tl.bfloat16), mask=p_mask)
-        tl.store(dp_buf_ptr + p_base, dp.to(tl.bfloat16), mask=p_mask)
+        tl.store(p_buf_ptr + p_base, p.to(p_buf_ptr.dtype.element_ty), mask=p_mask)
+        tl.store(dp_buf_ptr + p_base, dp.to(dp_buf_ptr.dtype.element_ty), mask=p_mask)
 
     tl.store(
         dq_ptr
@@ -258,7 +260,9 @@ def _bwd_dq_store_dp_kernel(
         sink = tl.load(attn_sink_ptr + h_offsets, mask=h_mask, other=0.0).to(tl.float32)
         d_sink_val = -delta * tl.exp(sink - lse)
         d_sink_val = tl.where(h_mask, d_sink_val, 0.0)
-        tl.atomic_add(d_sink_ptr + h_offsets, d_sink_val, mask=h_mask)
+        tl.store(
+            d_sink_ptr + tok_idx * d_sink_stride_t + h_offsets, d_sink_val, mask=h_mask
+        )
 
 
 # =====================================================================
@@ -382,7 +386,9 @@ def _bwd_dkv_gather_kernel(
     start = tl.load(inv_ptr_ptr + kv_idx)
     end = tl.load(inv_ptr_ptr + kv_idx + 1)
 
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    # Add to the sum of the earlier query chunks
+    dkv_row = dkv_ptr + kv_idx * dkv_stride_n + d_offsets
+    acc = tl.load(dkv_row, mask=d_mask, other=0.0)
 
     for g_start in tl.range(0, end - start, BLOCK_G):
         g_offsets = tl.arange(0, BLOCK_G)
@@ -401,4 +407,4 @@ def _bwd_dkv_gather_kernel(
         ).to(tl.float32)
         acc += tl.sum(rows, axis=0)
 
-    tl.store(dkv_ptr + kv_idx * dkv_stride_n + d_offsets, acc, mask=d_mask)
+    tl.store(dkv_row, acc, mask=d_mask)

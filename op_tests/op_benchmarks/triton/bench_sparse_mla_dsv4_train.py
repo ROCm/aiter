@@ -6,6 +6,7 @@
 Usage:
     python bench_sparse_mla_dsv4_train.py
     python bench_sparse_mla_dsv4_train.py --op bwd
+    python bench_sparse_mla_dsv4_train.py --op bwd --query-chunk 1024
     python bench_sparse_mla_dsv4_train.py --metric bandwidth
 """
 
@@ -19,6 +20,7 @@ from aiter.ops.triton.attention.sparse_mla_dsv4_train import (
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_parser,
     override_parser_action,
+    positive_int,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_no_ext
 
@@ -29,6 +31,7 @@ _SHAPES = [
     (2048, 16, 512, 4096, 128),
     (4096, 16, 512, 8192, 128),
     (8192, 16, 512, 8192, 256),
+    (4096, 64, 512, 8192, 640),
 ]
 
 
@@ -81,7 +84,7 @@ def benchmark(args):
             do = torch.randn_like(o)
 
             fn = lambda: sparse_mla_bwd(
-                q_g, kv_g, o, do, indices, lse, attn_sink, scale
+                q_g, kv_g, o, do, indices, lse, attn_sink, scale, args.query_chunk
             )
             mem = (
                 N * H * D * elem  # q
@@ -109,6 +112,12 @@ def parse_args():
         choices=["fwd", "bwd"],
         default="fwd",
         help="Which op to benchmark (default: fwd)",
+    )
+    parser.add_argument(
+        "--query-chunk",
+        type=positive_int,
+        default=None,
+        help="Queries per backward pass (default: all)",
     )
 
     override_parser_action(
