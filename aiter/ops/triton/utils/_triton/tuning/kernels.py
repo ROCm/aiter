@@ -1018,6 +1018,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
     )
 
     M, N, K = shape["M"], shape["N"], shape["K"]
+    # The quant kernels give shuffle_scale (n8k0) scales, the layout callers pass.
+    scale_mode = "n8k0"
     x, _, w, _, _, x_scales, w_scales, _, y = generate_gemm_afp4wfp4_inputs(
         M,
         N,
@@ -1026,10 +1028,20 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
         output=True,
         shuffle_scales_fg=True,
         shuffle_weight_fg=True,
+        scale_mode=scale_mode,
     )
 
     def call(config, x, w, x_scales, w_scales, y):
-        return gemm(x, w, x_scales, w_scales, dtype=torch.bfloat16, y=y, config=config)
+        return gemm(
+            x,
+            w,
+            x_scales,
+            w_scales,
+            dtype=torch.bfloat16,
+            y=y,
+            config=config,
+            scale_mode=scale_mode,
+        )
 
     def should_skip(config):
         block_m, block_n, block_k = (
@@ -1050,12 +1062,21 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # w_scales come in 32-row stripes per CTA
         if backend == "triton":
             return block_k < 128  # the triton wrapper raises it to 128 anyway
-        if block_k % 256 or K % block_k:
-            return True  # the TDM kernel needs 256-wide K tiles that divide K
+        if block_k % 256:
+            return True  # the TDM kernel needs 256-wide K tiles
         if config["num_warps"] not in (2, 4, 8):
             return True  # the only warp layouts the kernel has
-        k_tiles = K // block_k
-        return config["NUM_BUFFERS"] > k_tiles  # the wrapper clamps it there anyway
+        if config["SCALE_MODE"] != scale_mode:
+            return True  # the wrapper takes only the layout of the inputs
+        num_ksplit = config["NUM_KSPLIT"]
+        if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+            return True  # the coalesced store runs on one CTA
+        # The K tiles of one split, rounded up as the wrapper does.
+        k_tiles = cdiv(cdiv(K, num_ksplit), block_k)
+        if cdiv(K, k_tiles * block_k) < num_ksplit:
+            return True  # the wrapper runs fewer splits: the same kernel as a smaller NUM_KSPLIT
+        # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
+        return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
     return call, (x, w, x_scales, w_scales, y), should_skip
 

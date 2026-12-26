@@ -32,6 +32,12 @@ SEARCH_SPACE = {
     "kernel_type": ["bandwidth_bound", "compute_bound"],
     # gfx1250 gluon gemm_a16w16 compute_bound epilogue: 0 LDS + TDM store, 1 register store, 2 coalesced register store
     "REGISTER_STORE": [0, 1, 2],
+    # gfx1250 gluon TDM: 1 fuses the copies of a K tile into one TDM op, 0 issues one op per copy
+    "TDM_FUSION": [1, 0],
+    # gfx1250 gluon MXFP4 scale layouts (n8k0: shuffle_scale, n32k4, 128row)
+    "SCALE_MODE": ["n8k0", "n32k4", "128row"],
+    # gfx1250 back-to-back WMMA issue (HW_REG_WAVE_SCHED_MODE)
+    "B2B_WMMA": [0, 1],
     "num_ctas": [1, 2, 4, 8, 16],
     "CTAS_M": [1, 2, 4],
     "CTAS_N": [1, 2, 4],
