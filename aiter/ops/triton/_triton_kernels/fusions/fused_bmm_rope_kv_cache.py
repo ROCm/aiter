@@ -5,6 +5,9 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
+from aiter.ops.triton._triton_kernels.fusions.fused_reduce_qk_norm_rope_swa_write import (
+    _batched_unit_rope,
+)
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 from aiter.ops.triton.rope.rope import _get_gptj_rotated_x_1D, _get_neox_rotated_x_1D
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -65,6 +68,9 @@ _fused_fp8_bmm_rope_cat_and_cache_mla_repr = make_kernel_repr(
         "OUTPUT_Q_NOPE_ZEROS",
         "HAVE_K_SCALE",
         "EVEN_K",
+        "N_CHUNKS",
+        "K_TAIL",
+        "ROPE_BLOCK_T",
     ],
 )
 
@@ -95,6 +101,30 @@ def _unit_rope(
 
     x_pe = x_pe * cos + x_pe_rotated * sin
     return x_pe
+
+
+@triton.jit
+def _rope_freq_offs(
+    d_pe_offs,
+    REUSE_FREQS_FRONT_PART: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    BLOCK_D_pe: tl.constexpr,
+    BLOCK_D_HALF_pe: tl.constexpr,
+):
+    """Return the columns of the cos and sin tables for the RoPE columns d_pe_offs."""
+    if REUSE_FREQS_FRONT_PART:
+        if IS_NEOX:
+            d_cos_offs = d_pe_offs
+            d_cos_offs = tl.where(
+                (d_cos_offs >= BLOCK_D_HALF_pe) & (d_cos_offs < BLOCK_D_pe),
+                d_cos_offs - BLOCK_D_HALF_pe,
+                d_cos_offs,
+            ).to(d_cos_offs.dtype)
+        else:
+            d_cos_offs = d_pe_offs // 2
+    else:
+        d_cos_offs = d_pe_offs
+    return d_cos_offs
 
 
 @triton.heuristics(
@@ -624,6 +654,16 @@ def _fused_fp4_bmm_reduce_kernel(
     tl.store(c_out_ptrs, c, mask=c_mask)
 
 
+@triton.jit
+def _fp8_quant_group(a, DTYPE_MAX: tl.constexpr, b_ptr):
+    """Quantize each row of a K group to the type of b. Return values and row scales."""
+    m = tl.maximum(tl.max(tl.abs(a), axis=-1), 1e-10)[:, None]
+    a_scale = m.to(tl.float32) * (1.0 / DTYPE_MAX)
+    a_scale_recip = 1.0 / a_scale
+    a = tl.clamp(a * a_scale_recip, -DTYPE_MAX, DTYPE_MAX).to(b_ptr.dtype.element_ty)
+    return a, a_scale
+
+
 @triton.heuristics(
     {
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
@@ -711,6 +751,9 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
     DTYPE_MAX: tl.constexpr,
     EVEN_K: tl.constexpr,
     cache_modifier: tl.constexpr = ".ca",
+    N_CHUNKS: tl.constexpr = 0,
+    K_TAIL: tl.constexpr = 0,
+    ROPE_BLOCK_T: tl.constexpr = 0,
 ):
     """
     Fused kernel for FP8 BMM + RoPE + KV cache write.
@@ -725,6 +768,14 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
     - Phase 1: pid < bmm_programs → BMM (tiled over heads, M, N)
     - Phase 2: pid in [bmm_programs, bmm_programs + B*QH) → RoPE + KV cache for decode
     - Phase 3: pid >= bmm_programs + B*QH → KV cache only for prefill tokens
+
+    Modes for pure-prefill calls. The default values turn them off.
+    - N_CHUNKS > 0: a BMM program quantizes its two query K groups one time. It
+      uses them for N_CHUNKS chunks of BLOCK_SIZE_N output columns. K_TAIL is
+      the size of the second K group.
+    - ROPE_BLOCK_T > 0: a RoPE program handles ROPE_BLOCK_T tokens and all query
+      heads. Phase 2 then has cdiv(B, ROPE_BLOCK_T) programs. This mode needs
+      KH == 1, B == B_slot and no decode outputs.
     """
 
     pid = tl.program_id(0)
@@ -733,7 +784,88 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
     rope_start = bmm_programs
     prefill_start = bmm_programs + B * QH
 
-    if pid < bmm_programs:
+    if ROPE_BLOCK_T > 0:
+        prefill_start = bmm_programs + tl.cdiv(B, ROPE_BLOCK_T)
+
+    if N_CHUNKS > 0 and pid < bmm_programs:
+        # Prefill BMM: quantize the two K groups of the query rows one time. Then
+        # multiply them by N_CHUNKS chunks of BLOCK_SIZE_N weight columns.
+        tl.static_assert(K_TAIL > 0, "N_CHUNKS needs K in two groups")
+        pid_head = (pid // grid_mn).to(tl.int64)
+        pid_m, pid_n = pid_grid(pid % grid_mn, num_pid_m, num_pid_n, GROUP_SIZE_M)
+        m_start = pid_m * BLOCK_SIZE_M
+        m_start_i64 = m_start.to(tl.int64)
+        n_start_i64 = (pid_n * (BLOCK_SIZE_N * N_CHUNKS)).to(tl.int64)
+
+        offs_k = tl.arange(0, BLOCK_SIZE_K)
+        offs_kt = tl.arange(0, K_TAIL) + BLOCK_SIZE_K
+        # The last row tile reads the last row again. The store mask drops it.
+        offs_am = tl.minimum(tl.arange(0, BLOCK_SIZE_M), M - 1 - m_start)
+        # Read the weight columns in the order that the store permutation expects.
+        tl.static_assert(
+            BLOCK_SIZE_N % 64 == 0, "BLOCK_SIZE_N must be a multiple of 64"
+        )
+        ph = tl.arange(0, BLOCK_SIZE_N // 64)[:, None, None, None] * 64
+        pj = tl.arange(0, 4)[None, :, None, None] * 4
+        pg = tl.arange(0, 4)[None, None, :, None] * 16
+        pe = tl.arange(0, 4)[None, None, None, :]
+        offs_bn = tl.reshape(ph + pj + pg + pe, (BLOCK_SIZE_N,))
+
+        a_ptrs = (
+            a_ptr
+            + pid_head * stride_ab
+            + m_start_i64 * stride_am
+            + offs_am[:, None] * stride_am
+        )
+        b_ptrs = (
+            b_ptr
+            + pid_head * stride_bb
+            + n_start_i64 * stride_bn
+            + offs_bn[None, :] * stride_bn
+        )
+        b_step = BLOCK_SIZE_N * tl.cast(stride_bn, tl.int64)
+
+        offs_cm = tl.arange(0, BLOCK_SIZE_M)
+        offs_cn = tl.arange(0, BLOCK_SIZE_N)
+        c_ptrs = (
+            c_ptr
+            + pid_head * stride_cb
+            + m_start_i64 * stride_cm
+            + n_start_i64 * stride_cn
+            + (offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn)
+        )
+        c_mask = offs_cm[:, None] < M - m_start
+        c_step = BLOCK_SIZE_N * tl.cast(stride_cn, tl.int64)
+
+        a0 = tl.load(a_ptrs + offs_k[None, :] * stride_ak, cache_modifier=".cg")
+        a1 = tl.load(a_ptrs + offs_kt[None, :] * stride_ak, cache_modifier=".cg")
+        a0, a0_scale = _fp8_quant_group(a0, DTYPE_MAX, b_ptr)
+        a1, a1_scale = _fp8_quant_group(a1, DTYPE_MAX, b_ptr)
+        b_scale = tl.load(b_scale_ptr)
+        for n_i in range(N_CHUNKS):
+            b0 = tl.load(
+                b_ptrs + n_i * b_step + offs_k[:, None] * stride_bk,
+                cache_modifier=cache_modifier,
+            )
+            b1 = tl.load(
+                b_ptrs + n_i * b_step + offs_kt[:, None] * stride_bk,
+                cache_modifier=cache_modifier,
+            )
+            acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            acc = tl.fma(tl.dot(a0, b0), a0_scale, acc)
+            acc = tl.fma(tl.dot(a1, b1), a1_scale, acc)
+            c = (acc * b_scale).to(c_ptr.type.element_ty)
+            # The weight chunk is in permuted column order. Put the columns back.
+            c = tl.reshape(
+                tl.permute(
+                    tl.reshape(c, (BLOCK_SIZE_M, BLOCK_SIZE_N // 64, 4, 4, 4)),
+                    (0, 1, 3, 2, 4),
+                ),
+                (BLOCK_SIZE_M, BLOCK_SIZE_N),
+            )
+            tl.store(c_ptrs + n_i * c_step, c, mask=c_mask)
+
+    elif N_CHUNKS == 0 and pid < bmm_programs:
         stride_ab_i64 = tl.cast(stride_ab, tl.int64)
         stride_am_i64 = tl.cast(stride_am, tl.int64)
         stride_ak_i64 = tl.cast(stride_ak, tl.int64)
@@ -793,7 +925,6 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
             + offs_bn[None, :] * stride_bn_i64
         )
 
-        one_over_DTYPE_MAX = 1.0 / DTYPE_MAX
         b_scale = tl.load(b_scale_ptr)
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -811,12 +942,7 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
                 )
 
             # Per-token group quantization
-            m = tl.maximum(tl.max(tl.abs(a), axis=-1), 1e-10)[:, None]
-            a_scale = m.to(tl.float32) * one_over_DTYPE_MAX
-            a_scale_recip = 1.0 / a_scale
-            a = tl.clamp(a * a_scale_recip, -DTYPE_MAX, DTYPE_MAX).to(
-                b_ptr.dtype.element_ty
-            )
+            a, a_scale = _fp8_quant_group(a, DTYPE_MAX, b_ptr)
 
             accumulator += tl.dot(a, b) * a_scale
 
@@ -840,7 +966,125 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
         tl.store(c_ptrs, c, mask=c_mask)
 
-    elif pid < prefill_start:
+    elif ROPE_BLOCK_T > 0 and pid < prefill_start:
+        # Prefill RoPE: ROPE_BLOCK_T tokens with all their query heads and the KV
+        # head. With one KV head, QH_PER_KH is the number of query heads.
+        QROWS: tl.constexpr = ROPE_BLOCK_T * QH_PER_KH
+        offs_t = (pid - rope_start) * ROPE_BLOCK_T + tl.arange(0, ROPE_BLOCK_T)
+        t_mask = offs_t < B
+        offs_t = offs_t.to(tl.int64)
+        offs_h = tl.arange(0, QH_PER_KH).to(tl.int64)
+        dk_nope_offs = tl.arange(0, BLOCK_DK_nope).to(tl.int64)
+        d_pe_offs = tl.arange(0, BLOCK_D_pe).to(tl.int64)
+        d_cos_offs = _rope_freq_offs(
+            d_pe_offs, REUSE_FREQS_FRONT_PART, IS_NEOX, BLOCK_D_pe, BLOCK_D_HALF_pe
+        )
+
+        pos = tl.load(pos_ptr + offs_t * pos_stride_b, mask=t_mask, other=0)
+        cos_offs = pos[:, None] * cos_stride_b + d_cos_offs[None, :] * cos_stride_d
+        cos = tl.load(
+            cos_ptr + cos_offs, mask=t_mask[:, None], other=0.0, cache_modifier=".cg"
+        )
+        sin = tl.load(
+            sin_ptr + cos_offs, mask=t_mask[:, None], other=0.0, cache_modifier=".cg"
+        )
+
+        # Query rows: the RoPE part of ROPE_BLOCK_T x QH_PER_KH rows of q_out.
+        q_mask = t_mask[:, None, None]
+        q_pe = tl.load(
+            q_pe_ptr
+            + offs_t[:, None, None] * q_pe_stride_b
+            + offs_h[None, :, None] * q_pe_stride_h
+            + d_pe_offs[None, None, :] * q_pe_stride_d,
+            mask=q_mask,
+            other=0.0,
+            cache_modifier=".cg",
+        )
+        q_pe = _batched_unit_rope(
+            tl.reshape(q_pe, (QROWS, BLOCK_D_pe)),
+            tl.reshape(
+                tl.broadcast_to(cos[:, None, :], (ROPE_BLOCK_T, QH_PER_KH, BLOCK_D_pe)),
+                (QROWS, BLOCK_D_pe),
+            ),
+            tl.reshape(
+                tl.broadcast_to(sin[:, None, :], (ROPE_BLOCK_T, QH_PER_KH, BLOCK_D_pe)),
+                (QROWS, BLOCK_D_pe),
+            ),
+            d_pe_offs,
+            IS_NEOX,
+            QROWS,
+            BLOCK_D_pe,
+            BLOCK_D_HALF_pe,
+        )
+        tl.store(
+            c_ptr
+            + offs_t[:, None, None] * q_out_stride_b
+            + offs_h[None, :, None] * q_out_stride_h
+            + (d_pe_offs[None, None, :] + BLOCK_D_nope) * q_out_stride_d,
+            tl.reshape(q_pe, (ROPE_BLOCK_T, QH_PER_KH, BLOCK_D_pe)).to(
+                c_ptr.dtype.element_ty
+            ),
+            mask=q_mask,
+        )
+
+        # KV rows: k_pe_out and the cache rows of the tokens that have a slot.
+        pid_slot = tl.load(slot_mapping_ptr + offs_t, mask=t_mask, other=-1).to(
+            tl.int64
+        )
+        kv_mask = (t_mask & (pid_slot >= 0))[:, None]
+        k_nope = tl.load(
+            k_nope_ptr
+            + offs_t[:, None] * k_nope_stride_b
+            + dk_nope_offs[None, :] * k_nope_stride_d,
+            mask=t_mask[:, None],
+            other=0.0,
+            cache_modifier=".cg",
+        )
+        k_pe = tl.load(
+            k_pe_ptr
+            + offs_t[:, None] * k_pe_stride_b
+            + d_pe_offs[None, :] * k_pe_stride_d,
+            mask=t_mask[:, None],
+            other=0.0,
+            cache_modifier=".cg",
+        )
+        k_pe = _batched_unit_rope(
+            k_pe,
+            cos,
+            sin,
+            d_pe_offs,
+            IS_NEOX,
+            ROPE_BLOCK_T,
+            BLOCK_D_pe,
+            BLOCK_D_HALF_pe,
+        )
+        tl.store(
+            k_pe_out_ptr
+            + offs_t[:, None] * k_pe_out_stride_b
+            + d_pe_offs[None, :] * k_pe_out_stride_d,
+            k_pe.to(k_pe_out_ptr.dtype.element_ty),
+            mask=kv_mask,
+        )
+
+        if HAVE_K_SCALE:
+            k_scale_rcprl = (1 / tl.load(k_scale_ptr)).to(tl.float32)
+        else:
+            k_scale_rcprl = 1.0
+        kv_cache_ptrs = kv_cache_ptr + pid_slot[:, None] * kv_cache_stride_b
+        tl.store(
+            kv_cache_ptrs + dk_nope_offs[None, :] * kv_cache_stride_d,
+            (k_nope.to(tl.float32) * k_scale_rcprl).to(kv_cache_ptr.dtype.element_ty),
+            mask=kv_mask,
+            cache_modifier=".cs",
+        )
+        tl.store(
+            kv_cache_ptrs + (d_pe_offs[None, :] + BLOCK_DK_nope) * kv_cache_stride_d,
+            (k_pe.to(tl.float32) * k_scale_rcprl).to(kv_cache_ptr.dtype.element_ty),
+            mask=kv_mask,
+            cache_modifier=".cs",
+        )
+
+    elif ROPE_BLOCK_T == 0 and pid < prefill_start:
         pid_adjusted = pid - rope_start
         pid_b = pid_adjusted // QH
         pid_hq = pid_adjusted % QH
@@ -851,18 +1095,9 @@ def _fused_fp8_bmm_rope_cat_and_cache_mla_kernel(
         dk_nope_offs = tl.arange(0, BLOCK_DK_nope).to(tl.int64)
         d_pe_offs = tl.arange(0, BLOCK_D_pe).to(tl.int64)
 
-        if REUSE_FREQS_FRONT_PART:
-            if IS_NEOX:
-                d_cos_offs = d_pe_offs
-                d_cos_offs = tl.where(
-                    (d_cos_offs >= BLOCK_D_HALF_pe) & (d_cos_offs < BLOCK_D_pe),
-                    d_cos_offs - BLOCK_D_HALF_pe,
-                    d_cos_offs,
-                ).to(d_cos_offs.dtype)
-            else:
-                d_cos_offs = d_pe_offs // 2
-        else:
-            d_cos_offs = d_pe_offs
+        d_cos_offs = _rope_freq_offs(
+            d_pe_offs, REUSE_FREQS_FRONT_PART, IS_NEOX, BLOCK_D_pe, BLOCK_D_HALF_pe
+        )
 
         pos = tl.load(pos_ptr + pid_b * pos_stride_b)
         cos_offs = pos * cos_stride_b + d_cos_offs * cos_stride_d
@@ -1067,4 +1302,16 @@ def _get_fp8_config(
         M,
         N,
         K,
+    )
+
+
+def _get_fp8_prefill_config(M: int, N: int, K: int, QH: int, D_pe: int):
+    # Config family of the prefill modes: the file name has the tuned head count
+    # and RoPE dim. The untuned M_LEQ_511 bucket keeps short calls in the default mode.
+    return get_gemm_config(
+        "FUSED-FP8-BMM-ROPE-PREFILL",
+        M,
+        N,
+        K,
+        specialized_filename=f"QH={QH}-N={N}-K={K}-PE={D_pe}",
     )
