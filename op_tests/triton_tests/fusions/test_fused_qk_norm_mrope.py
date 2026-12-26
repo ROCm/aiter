@@ -23,8 +23,12 @@ BLOCK = 16
 X = 8  # bf16 values in 16 bytes
 
 
-def make_inputs(num_tokens, q_heads, k_heads):
+@pytest.fixture(autouse=True)
+def seed():
     torch.manual_seed(0)
+
+
+def make_inputs(num_tokens, q_heads, k_heads):
     # Q and K are column slices of one [T, gate | q | k | v] projection output.
     qkv = torch.randn(
         (num_tokens, 2 * (q_heads + k_heads) * HEAD_DIM),
@@ -88,6 +92,15 @@ def test_fused_qk_norm_mrope_strided_weight():
     weights = torch.randn(2 * HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     inputs["k_weight"] = weights[::2]
     with pytest.raises(AssertionError):
+        fused_qk_norm_mrope(**inputs)
+
+
+def test_fused_qk_norm_mrope_unaligned_base():
+    # 20480 rows select the TDM kernel. A base 2 bytes past a 16-byte boundary must raise.
+    inputs = make_inputs(4096, 4, 1)
+    rows = torch.randn((4096, 1032), dtype=torch.bfloat16, device="cuda")
+    inputs["q"] = rows[:, 1:1025]
+    with pytest.raises(AssertionError, match="16-byte aligned"):
         fused_qk_norm_mrope(**inputs)
 
 

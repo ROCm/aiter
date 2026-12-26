@@ -1,13 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
 import torch
 import triton
 
-from aiter.ops.triton._gluon_kernels.gfx1250.fusions.fused_qk_norm_mrope import (
-    HEAD_DIM,
-    ROPE_HALF,
-    fused_qk_norm_mrope_gfx1250,
-    fused_qk_norm_mrope_tdm_gfx1250,
-    get_fused_qk_norm_mrope_layouts,
-)
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
@@ -45,6 +41,15 @@ def _launch(
     cache,
 ):
     assert arch_info.get_arch() in ("gfx1250", "gfx1250-strict")
+    # Import after the arch check: other GPUs can have a Triton without Gluon.
+    from aiter.ops.triton._gluon_kernels.gfx1250.fusions.fused_qk_norm_mrope import (
+        HEAD_DIM,
+        ROPE_HALF,
+        fused_qk_norm_mrope_gfx1250,
+        fused_qk_norm_mrope_tdm_gfx1250,
+        get_fused_qk_norm_mrope_layouts,
+    )
+
     num_tokens = q.shape[0]
     q_heads = q.shape[1] // HEAD_DIM.value
     k_heads = k.shape[1] // HEAD_DIM.value
@@ -56,6 +61,16 @@ def _launch(
     assert sin.stride() == cos.stride()
     assert q_weight.shape == k_weight.shape == (HEAD_DIM.value,)
     assert q_weight.stride(0) == 1 and k_weight.stride(0) == 1
+    if cache:
+        num_blocks, _, _, block, x = k_cache.shape
+        assert k_cache.shape == (num_blocks, k_heads, HEAD_DIM.value // x, block, x)
+        assert v_cache.shape == (num_blocks, k_heads, block // x, HEAD_DIM.value, x)
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
+        assert k_cache.dtype == v_cache.dtype == q.dtype
+        assert x * k_cache.element_size() == 16
+        assert block > 0 and block % x == 0
+        assert v.shape == k.shape and v.stride(1) == 1
+        assert slot_mapping.dim() == 1 and slot_mapping.stride(0) == 1
     num_rows = num_tokens * (q_heads + k_heads)
     config = _get_config(_CACHE_CONFIG_NAME if cache else _CONFIG_NAME, num_rows)
 
@@ -78,7 +93,9 @@ def _launch(
     if tdm:
         # A program does block_m tokens, so that the K tile has one row a wave.
         assert q_heads & (q_heads - 1) == 0 and k_heads & (k_heads - 1) == 0
-        assert q.stride(0) % 8 == 0 and k.stride(0) % 8 == 0 and v.stride(0) % 8 == 0
+        assert all(
+            t.data_ptr() % 16 == 0 and t.stride(0) % 8 == 0 for t in (q, k, v)
+        ), "the TDM kernel needs 16-byte aligned base pointers and row strides"
         kernel, num = fused_qk_norm_mrope_tdm_gfx1250, num_tokens
         block_m = max(1, num_warps // k_heads)
     else:
@@ -133,8 +150,8 @@ def fused_qk_norm_mrope(
         q_out [T, Hq * 256] and k_out [T, Hk * 256], contiguous.
 
     Above the row count of the smallest config bucket, a TDM kernel moves the Q and K rows
-    of several tokens as tiles. It needs head counts that are powers of 2 and row strides
-    that are multiples of 16 bytes.
+    of several tokens as tiles. It needs head counts that are powers of 2, and base
+    pointers and row strides that are multiples of 16 bytes.
     """
     # Without the cache write the kernel does not read v, the caches or the slots.
     return _launch(
@@ -189,20 +206,9 @@ def fused_qk_norm_mrope_cache(
         q_out [T, Hq * 256] and k_out [T, Hk * 256], contiguous.
 
     The TDM kernel also does the cache write, above a larger row count than in
-    ``fused_qk_norm_mrope``. The V rows then also need a stride that is a multiple of
-    16 bytes.
+    ``fused_qk_norm_mrope``. The V base pointer and row stride then also need to be
+    multiples of 16 bytes.
     """
-    num_blocks, k_heads, _, block, x = k_cache.shape
-    assert k_cache.shape == (num_blocks, k_heads, HEAD_DIM.value // x, block, x)
-    assert v_cache.shape == (num_blocks, k_heads, block // x, HEAD_DIM.value, x)
-    assert k_cache.is_contiguous() and v_cache.is_contiguous()
-    assert (
-        k_cache.dtype == v_cache.dtype == q.dtype and x * k_cache.element_size() == 16
-    )
-    assert k.shape[1] == k_heads * HEAD_DIM.value
-    assert block > 0 and block % x == 0
-    assert v.shape == k.shape and v.stride(1) == 1
-    assert slot_mapping.dim() == 1 and slot_mapping.stride(0) == 1
     return _launch(
         q,
         k,

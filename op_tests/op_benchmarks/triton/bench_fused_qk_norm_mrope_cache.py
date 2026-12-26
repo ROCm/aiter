@@ -3,6 +3,7 @@
 
 """Time of fused_qk_norm_mrope_cache for 4 Q + 1 K heads and 16 Q + 2 K heads."""
 
+import torch
 import triton
 
 from aiter.ops.triton.fusions.fused_qk_norm_mrope import fused_qk_norm_mrope_cache
@@ -22,6 +23,8 @@ from op_tests.triton_tests.fusions.test_fused_qk_norm_mrope import (
 
 TOKEN_COUNTS = [1, 16, 64, 256, 1024, 4096, 16384]
 HEAD_COUNTS = [(4, 1), (16, 2)]
+# A call reads a few rows of cos and sin: all calls share one table.
+TABLE_KEYS = ["cos", "sin"]
 KEYS = [
     "q",
     "k",
@@ -29,8 +32,6 @@ KEYS = [
     "k_weight",
     "eps",
     "positions",
-    "cos",
-    "sin",
     "mrope_section",
     "v",
     "slot_mapping",
@@ -66,7 +67,12 @@ def run_benchmark(args):
             inputs = make_cache_inputs(T, Hq, Hk)
             return tuple(inputs[key] for key in KEYS)
 
-        bencher.build_pool([gen], [KEYS])
+        def gen_tables():
+            inputs = make_cache_inputs(1, Hq, Hk)
+            return tuple(inputs[key] for key in TABLE_KEYS)
+
+        torch.manual_seed(0)
+        bencher.build_pool([gen], [KEYS], [gen_tables], [TABLE_KEYS])
         ms = bencher.bench(fused_qk_norm_mrope_cache)
         if metric == "time":
             return ms * 1e3
