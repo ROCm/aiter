@@ -754,22 +754,21 @@ def build_mha_v4(
                 # at -48 keeps the previous numerator in FP32 range even
                 # for 2**31 keys, 32 bits of growth and |V| up to 448.
                 log_tile = _fmax(
-                    fx.Float32(-40.0), fx.Float32(fx.math.ceil(top - shift_m))
+                    fx.Float32(-40.0), fx.Float32(fx.math.ceil(top)) - shift_m
                 ) - fx.Float32(8.0)
-                gain_p = fx.exp2(c_zero_f - log_tile, fastmath="fast")
                 prior = state[SHIFT_INDEX]
                 corr = fx.exp2(
                     prior - log_tile - _fmax(c_zero_f, shift_m), fastmath="fast"
                 )
-                # Form a BF16 proxy in the top 16 bits, then narrow to FP8.
+                # A whole bit of log2 scale is 128 BF16 codes. Combine the
+                # tile scale and rollback before rounding the BF16 proxy.
+                adjust = fx.Float32(0.5) - (shift_m + log_tile) * fx.Float32(128.0)
+                factor = c_sm_scale_log2e * fx.Float32(128.0)
                 p_vals = []
                 for r in range_constexpr(NUM_S_VALS):
-                    diff = fx.math.fma(s_raw[r], c_sm_scale_log2e, c_zero_f - shift_m)
-                    bits = fx.Int32(
-                        _fmax(c_zero_f, diff * fx.Float32(128.0) + fx.Float32(0.5))
-                    )
-                    p = (bits << fx.Int32(16)).bitcast(fx.Float32)
-                    p_vals.append(p * gain_p)
+                    code = fx.math.fma(s_raw[r], factor, adjust)
+                    bits = fx.Int32(_fmax(c_zero_f, code))
+                    p_vals.append((bits << fx.Int32(16)).bitcast(fx.Float32))
                 # Multiply the same rounded P by ones for the denominator.
                 sums = c_zero_v8f32
                 ones = Vec.filled(8, 1.0, fx.Float32).to(fx.Float8E4M3FN)
