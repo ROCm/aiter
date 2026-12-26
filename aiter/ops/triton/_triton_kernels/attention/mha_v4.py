@@ -8,6 +8,60 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
 @triton.jit
+def _fused_softmax_step(
+    q, K, V, offsets, n, scale, acc, maximum, denom, prior, N, MASK: tl.constexpr
+):
+    if MASK:
+        k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
+    else:
+        k = tl.load(K + offsets)
+    # The first nonempty tile seeds a base-2 row reference. Only
+    # raise it by whole bits, so rollback scales both sums exactly.
+    initial = denom == 0.0
+    ref = tl.where(initial, 0.0, maximum)
+    # Schraudolph bias in log2 units (arXiv:2611.09225, Sec. 4).
+    # WMMA can seed a float accumulator, but cannot absorb descales
+    # into the operands like MX MFMA. INT8 has an integer accumulator.
+    bias_log2 = 126.94202 - ref
+    if q.dtype == tl.int8:
+        dot = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32)
+        x = dot * scale + bias_log2[:, None]
+    else:
+        tiny = tl.abs(scale) < 1.0e-20
+        seed = bias_log2 / tl.where(tiny, 1.0, scale)
+        init = tl.broadcast_to(seed[:, None], (q.shape[0], k.shape[0]))
+        dot = tl.dot(q, tl.trans(k), acc=init)
+        x = tl.where(tiny, bias_log2[:, None], dot * scale)
+    if MASK:
+        x = tl.where(n[None, :] < N, x, -float("inf"))
+        v = tl.load(V + offsets, mask=n[:, None] < N, other=0.0)
+    else:
+        v = tl.load(V + offsets)
+    top = tl.max(x, 1) - 126.94202
+    inc = tl.where(initial | (top > 32.0), tl.ceil(top), 0.0)
+    peak = ref + inc
+    # Reinterpret the U16 proxy as BF16, then narrow to E4M3.
+    # One power-of-two scale per row and tile keeps max(P) near 256.
+    # Keep both running sums in this tile's FP8 units. A lower bound of
+    # -48 on shift keeps even 2**31 terms with logit delta 32 and |V| <= 448
+    # within FP32 range. Rescaling the previous sums lets PV accumulate
+    # directly into O instead of materializing a second output fragment.
+    shift = tl.maximum(-40.0, tl.ceil(top - inc)) - 8.0
+    rescale = tl.exp2(prior - shift - tl.maximum(0.0, inc))
+    z = x - inc[:, None]
+    bits = tl.maximum(0.0, z * 128.0 + 0.5).to(tl.uint16)
+    p = bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    packed = (p * tl.exp2(-shift)[:, None]).to(v.dtype)
+    # All 16 columns of P @ ones hold the same sum. Normalize with
+    # the exact same rounded probabilities that feed P @ V.
+    ones = tl.full((packed.shape[1], 16), 1.0, v.dtype)
+    row = tl.max(tl.dot(packed, ones), 1)
+    denom = denom * rescale + row
+    acc = tl.dot(packed, v, acc * rescale[:, None])
+    return acc, peak, denom, shift
+
+
+@triton.jit
 def _attention_step(
     q,
     K,
@@ -27,55 +81,11 @@ def _attention_step(
     tilt_gain=None,
     rank=0,
     plane_stride=0,
-    FUSED_SOFTMAX: tl.constexpr = False,
 ):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
     else:
         k = tl.load(K + offsets)
-    if FUSED_SOFTMAX:
-        # The first nonempty tile seeds a base-2 row reference. Only
-        # raise it by whole bits, so rollback scales both sums exactly.
-        initial = denom == 0.0
-        ref = tl.where(initial, 0.0, maximum)
-        # Schraudolph bias in log2 units (arXiv:2611.09225, Sec. 4).
-        # WMMA can seed a float accumulator, but cannot absorb descales
-        # into the operands like MX MFMA. INT8 has an integer accumulator.
-        bias_log2 = 126.94202 - ref
-        if q.dtype == tl.int8:
-            dot = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32)
-            x = dot * scale + bias_log2[:, None]
-        else:
-            tiny = tl.abs(scale) < 1.0e-20
-            seed = bias_log2 / tl.where(tiny, 1.0, scale)
-            init = tl.broadcast_to(seed[:, None], (q.shape[0], k.shape[0]))
-            dot = tl.dot(q, tl.trans(k), acc=init)
-            x = tl.where(tiny, bias_log2[:, None], dot * scale)
-        if MASK:
-            x = tl.where(n[None, :] < N, x, -float("inf"))
-            v = tl.load(V + offsets, mask=n[:, None] < N, other=0.0)
-        else:
-            v = tl.load(V + offsets)
-        top = tl.max(x, 1) - 126.94202
-        inc = tl.where(initial | (top > 32.0), tl.ceil(top), 0.0)
-        peak = ref + inc
-        rescale = tl.exp2(-tl.maximum(0.0, inc))
-        # Reinterpret the U16 proxy as BF16, then narrow to E4M3.
-        # One power-of-two scale per row and tile keeps max(P) near 256.
-        shift = tl.maximum(-96.0, tl.ceil(top - inc)) - 8.0
-        inv = tl.exp2(shift)
-        z = x - inc[:, None]
-        bits = tl.maximum(0.0, z * 128.0 + 0.5).to(tl.uint16)
-        p = bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
-        packed = (p * tl.exp2(-shift)[:, None]).to(v.dtype)
-        # All 16 columns of P @ ones hold the same sum. Normalize with
-        # the exact same rounded probabilities that feed P @ V.
-        ones = tl.full((packed.shape[1], 16), 1.0, v.dtype)
-        row = tl.max(tl.dot(packed, ones), 1) * inv
-        denom = denom * rescale + row
-        update = tl.dot(packed, v)
-        acc = acc * rescale[:, None] + update * inv[:, None]
-        return acc, peak, denom
     if q.dtype == tl.int8:
         scores = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32) * scale
     else:
@@ -350,6 +360,43 @@ def _mha_v4_bf16_fwd(
                 acc, maximum, denom = local_acc, local_max, local_sum
         # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)
+    elif FUSED_SOFTMAX:
+        end = N if FULL_N else N // BLOCK_N * BLOCK_N
+        shift = tl.zeros((BLOCK_M,), tl.float32)
+        for start in range(0, end, BLOCK_N):
+            kv = ki + start.to(index_ty) * hk * D
+            acc, maximum, denom, shift = _fused_softmax_step(
+                q,
+                K,
+                V,
+                kv[:, None] + d[None, :],
+                n,
+                scale,
+                acc,
+                maximum,
+                denom,
+                shift,
+                N,
+                False,
+            )
+        if not FULL_N:
+            kv = ki + tl.cast(end, index_ty) * hk * D
+            acc, maximum, denom, shift = _fused_softmax_step(
+                q,
+                K,
+                V,
+                kv[:, None] + d[None, :],
+                end + n,
+                scale,
+                acc,
+                maximum,
+                denom,
+                shift,
+                N,
+                True,
+            )
+        # The common factor cancels in O / denom, but not in logsumexp.
+        maximum += shift
     else:
         # Keep complete key tiles before the diagonal on the unmasked path.
         length = q_len if THD else N
@@ -406,7 +453,6 @@ def _mha_v4_bf16_fwd(
                 denom,
                 N,
                 False,
-                FUSED_SOFTMAX=FUSED_SOFTMAX,
             )
         if CAUSAL_BLOCK:
             for start in range(end, length, BLOCK_N):
@@ -439,7 +485,6 @@ def _mha_v4_bf16_fwd(
                 denom,
                 length,
                 True,
-                FUSED_SOFTMAX=FUSED_SOFTMAX,
             )
         if CAUSAL_BLOCK and (not THD or SPLITS > 1):
             empty = empty_split if SPLITS > 1 else pos < 0
