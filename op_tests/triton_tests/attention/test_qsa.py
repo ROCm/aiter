@@ -796,6 +796,56 @@ def test_qsa_stacked_scorer_respects_max_columns():
     )
 
 
+def test_qsa_stacked_scorer_variant_ignores_batch_shape(monkeypatch):
+    """New row counts, request counts and unaligned per-row vectors give the
+    same Triton specialization. No kernel runs, so this needs no GPU."""
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import make_backend
+    from triton.runtime.jit import create_function_from_signature
+
+    from aiter.ops.triton.attention import qsa
+    from aiter.ops.triton.utils.config_utils import resolve_config_dir
+
+    kernel = qsa._qsa_paged_mqa_logits_stacked_kernel
+    backend = make_backend(GPUTarget("hip", "gfx950", 64))
+    specialize = create_function_from_signature(
+        kernel.signature, kernel.params, backend
+    )
+    seen = []
+
+    class Recorder:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                seen.append(specialize(*args, **kwargs)[1])
+
+            return launch
+
+    monkeypatch.setattr(qsa, "_qsa_paged_mqa_logits_stacked_kernel", Recorder())
+    monkeypatch.setattr(
+        qsa, "resolve_config_dir", functools.partial(resolve_config_dir, arch="gfx950")
+    )
+    # Read the gfx950 tile outside the cache of `_tuned_tile`.
+    monkeypatch.setattr(qsa, "_tuned_tile", qsa._tuned_tile.__wrapped__)
+
+    def vector(length, offset):
+        return torch.zeros(length + offset, dtype=torch.int32, device="cpu")[offset:]
+
+    shapes = [(1, 1, 0), (16, 16, 0), (30, 3, 1), (256, 2, 3)]
+    for rows, requests, offset in shapes:
+        qsa.qsa_paged_mqa_logits(
+            torch.zeros((rows, 8, 128), dtype=torch.bfloat16, device="cpu"),
+            torch.zeros((4, 16, 1, 128), dtype=torch.bfloat16, device="cpu"),
+            torch.zeros((requests, 8), dtype=torch.int32, device="cpu"),
+            vector(rows, offset),  # token_to_request
+            vector(rows, offset),  # query_positions
+            vector(requests, offset),  # context_lens
+            row_starts=vector(rows, offset),
+            stacked_decode=True,
+        )
+    assert len(seen) == len(shapes)
+    assert all(specialization == seen[0] for specialization in seen), seen
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_qsa_takes_unquantized_fp16_and_fp32_caches(dtype):
     from aiter.ops.qsa import qsa_paged_mqa_logits, qsa_sparse_paged_gqa
