@@ -13,6 +13,7 @@ from aiter.ops.triton._triton_kernels.common.splitk_reduce import (
 )
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16 import (
     _gemm_a16_w16_kernel,
+    _gemm_a16_w16_load_b_nk_kernel,
 )
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16 import (
     _get_config as _get_triton_config,
@@ -637,6 +638,11 @@ def _gemm_a16w16_native(
     else:
         y_pp = None
 
+    kernel = _gemm_a16_w16_kernel
+    if config.pop("LOAD_B_NK", False):
+        kernel = _gemm_a16_w16_load_b_nk_kernel
+        config["EVEN_N"] = N % config["BLOCK_SIZE_N"] == 0
+
     grid = lambda META: (
         (
             META["NUM_KSPLIT"]
@@ -644,7 +650,7 @@ def _gemm_a16w16_native(
             * triton.cdiv(N, META["BLOCK_SIZE_N"])
         ),
     )
-    _gemm_a16_w16_kernel[grid](
+    kernel[grid](
         x,
         w,
         bias,

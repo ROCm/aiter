@@ -17,40 +17,37 @@ _FP16_MAX = tl.constexpr(65504.0)
 _BF16_MAX = tl.constexpr(3.3895313892515355e38)
 _FP32_MAX = tl.constexpr(3.4028234663852886e38)
 
-_gemm_a16w16_repr = make_kernel_repr(
-    "_gemm_a16_w16_kernel",
-    [
-        "BLOCK_SIZE_M",
-        "BLOCK_SIZE_N",
-        "BLOCK_SIZE_K",
-        "GROUP_SIZE_M",
-        "NUM_KSPLIT",
-        "SPLITK_BLOCK_SIZE",
-        "EVEN_K",
-        "EVEN_MN",
-        "cache_modifier",
-        "activation",
-        "use_activation",
-        "ADD_BIAS",
-        "SKIP_REDUCE",
-        "ROUND_BEFORE_ACT",
-    ],
+_REPR_KEYS = [
+    "BLOCK_SIZE_M",
+    "BLOCK_SIZE_N",
+    "BLOCK_SIZE_K",
+    "GROUP_SIZE_M",
+    "NUM_KSPLIT",
+    "SPLITK_BLOCK_SIZE",
+    "EVEN_K",
+    "EVEN_MN",
+    "cache_modifier",
+    "activation",
+    "use_activation",
+    "ADD_BIAS",
+    "SKIP_REDUCE",
+    "ROUND_BEFORE_ACT",
+]
+_gemm_a16w16_repr = make_kernel_repr("_gemm_a16_w16_kernel", _REPR_KEYS)
+_gemm_a16w16_load_b_nk_repr = make_kernel_repr(
+    "_gemm_a16_w16_load_b_nk_kernel", [*_REPR_KEYS, "EVEN_N"]
 )
 
+_EVEN_HEURISTICS = {
+    "EVEN_K": lambda args: (args["K"] % (args["SPLITK_BLOCK_SIZE"]) == 0)
+    and (args["SPLITK_BLOCK_SIZE"] % args["BLOCK_SIZE_K"] == 0),
+    "EVEN_MN": lambda args: (args["M"] % args["BLOCK_SIZE_M"] == 0)
+    and (args["N"] % args["BLOCK_SIZE_N"] == 0),
+}
 
-@triton.heuristics(
-    {
-        "EVEN_K": lambda args: (args["K"] % (args["SPLITK_BLOCK_SIZE"]) == 0)
-        and (args["SPLITK_BLOCK_SIZE"] % args["BLOCK_SIZE_K"] == 0),
-        "EVEN_MN": lambda args: (args["M"] % args["BLOCK_SIZE_M"] == 0)
-        and (args["N"] % args["BLOCK_SIZE_N"] == 0),
-    }
-)
-@triton.jit(
-    repr=_gemm_a16w16_repr,
-    do_not_specialize=["M", "N"],
-)
-def _gemm_a16_w16_kernel(
+
+@triton.jit
+def _gemm_a16_w16_body(
     a_ptr,
     b_ptr,
     bias_ptr,
@@ -81,9 +78,16 @@ def _gemm_a16_w16_kernel(
     SKIP_REDUCE: tl.constexpr,
     NUM_XCDS: tl.constexpr,
     ROUND_BEFORE_ACT: tl.constexpr,
+    LOAD_B_NK: tl.constexpr,
+    EVEN_N: tl.constexpr,
 ):
-    """Kernel for computing the matmul C = A x B.
+    """The matmul C = A x B of the two kernels below.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
+
+    LOAD_B_NK loads the tile of B as [N, K], the order in which a row-major weight is
+    stored, and transposes it in registers. This is faster for few rows of A against a
+    large weight, where the read of B sets the run time. Only this mode reads EVEN_N, which
+    says that BLOCK_SIZE_N divides N.
     """
 
     tl.assume(stride_am > 0)
@@ -135,6 +139,11 @@ def _gemm_a16_w16_kernel(
             offs_k_split[:, None] * stride_bk + offs_bn[None, :] * stride_bn
         )
 
+        if LOAD_B_NK:
+            # The base is 64-bit: a row of a large B with padded rows can start past int32.
+            offs_n = tl.arange(0, BLOCK_SIZE_N)
+            b_tile_ptr = b_ptr + pid_n.to(tl.int64) * BLOCK_SIZE_N * stride_bn
+
         acc_dtype = tl.float32 if c_ptr.type.element_ty != tl.int8 else tl.int32
         if ADD_BIAS:
             if NUM_KSPLIT == 1 or (SKIP_REDUCE and pid_k == 0):
@@ -154,7 +163,31 @@ def _gemm_a16_w16_kernel(
         for k in range(num_k_iter):
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
-            if EVEN_K:
+            if LOAD_B_NK:
+                # New offsets in each step are faster here than pointers that advance.
+                offs_ks = offs_k_split + k * BLOCK_SIZE_K
+                k_mask = offs_k[None, :] < k_span - k * BLOCK_SIZE_K
+                a_ptrs_k = a_ptr + (
+                    offs_am[:, None] * stride_am + offs_ks[None, :] * stride_ak
+                )
+                b_ptrs_nk = b_tile_ptr + (
+                    offs_n[:, None] * stride_bn + offs_ks[None, :] * stride_bk
+                )
+                if EVEN_K:
+                    a = tl.load(a_ptrs_k)
+                else:
+                    a = tl.load(a_ptrs_k, mask=k_mask, other=0.0)
+                if EVEN_K and EVEN_N:
+                    b = tl.load(b_ptrs_nk, cache_modifier=cache_modifier)
+                else:
+                    b = tl.load(
+                        b_ptrs_nk,
+                        mask=k_mask & (offs_n[:, None] < N - pid_n * BLOCK_SIZE_N),
+                        other=0.0,
+                        cache_modifier=cache_modifier,
+                    )
+                b = tl.trans(b)
+            elif EVEN_K:
                 a = tl.load(a_ptrs)
                 b = tl.load(b_ptrs, cache_modifier=cache_modifier)
             else:
@@ -168,9 +201,10 @@ def _gemm_a16_w16_kernel(
                     cache_modifier=cache_modifier,
                 )
             accumulator = tl.dot(a, b, acc=accumulator)
-            # Advance the ptrs to the next K block.
-            a_ptrs += BLOCK_SIZE_K * stride_ak
-            b_ptrs += BLOCK_SIZE_K * stride_bk
+            if not LOAD_B_NK:
+                # Advance the ptrs to the next K block.
+                a_ptrs += BLOCK_SIZE_K * stride_ak
+                b_ptrs += BLOCK_SIZE_K * stride_bk
 
         if use_activation and NUM_KSPLIT == 1:
             # Cast to the 16-bit output type to reduce the gfx1151 epilogue spills.
@@ -202,9 +236,162 @@ def _gemm_a16_w16_kernel(
         )
         if EVEN_MN:
             tl.store(c_ptrs, c)
+        elif LOAD_B_NK and EVEN_N:
+            tl.store(c_ptrs, c, mask=offs_cm[:, None] < M)
         else:
             c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
             tl.store(c_ptrs, c, mask=c_mask)
+
+
+@triton.heuristics(_EVEN_HEURISTICS)
+@triton.jit(
+    repr=_gemm_a16w16_repr,
+    do_not_specialize=["M", "N"],
+)
+def _gemm_a16_w16_kernel(
+    a_ptr,
+    b_ptr,
+    bias_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_ck,
+    stride_cm,
+    stride_cn,
+    # Meta-parameters
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    NUM_KSPLIT: tl.constexpr,
+    SPLITK_BLOCK_SIZE: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_MN: tl.constexpr,
+    cache_modifier: tl.constexpr,
+    activation: tl.constexpr,
+    use_activation: tl.constexpr,
+    ADD_BIAS: tl.constexpr,
+    SKIP_REDUCE: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    ROUND_BEFORE_ACT: tl.constexpr,
+):
+    """Kernel for computing the matmul C = A x B.
+    A has shape (M, K), B has shape (K, N) and C has shape (M, N)
+    """
+    _gemm_a16_w16_body(
+        a_ptr,
+        b_ptr,
+        bias_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_ck,
+        stride_cm,
+        stride_cn,
+        BLOCK_SIZE_M=BLOCK_SIZE_M,
+        BLOCK_SIZE_N=BLOCK_SIZE_N,
+        BLOCK_SIZE_K=BLOCK_SIZE_K,
+        GROUP_SIZE_M=GROUP_SIZE_M,
+        NUM_KSPLIT=NUM_KSPLIT,
+        SPLITK_BLOCK_SIZE=SPLITK_BLOCK_SIZE,
+        EVEN_K=EVEN_K,
+        EVEN_MN=EVEN_MN,
+        cache_modifier=cache_modifier,
+        activation=activation,
+        use_activation=use_activation,
+        ADD_BIAS=ADD_BIAS,
+        SKIP_REDUCE=SKIP_REDUCE,
+        NUM_XCDS=NUM_XCDS,
+        ROUND_BEFORE_ACT=ROUND_BEFORE_ACT,
+        LOAD_B_NK=False,
+        EVEN_N=False,
+    )
+
+
+@triton.heuristics(_EVEN_HEURISTICS)
+@triton.jit(
+    repr=_gemm_a16w16_load_b_nk_repr,
+    do_not_specialize=["M", "N"],
+)
+def _gemm_a16_w16_load_b_nk_kernel(
+    a_ptr,
+    b_ptr,
+    bias_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_ck,
+    stride_cm,
+    stride_cn,
+    # Meta-parameters
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    NUM_KSPLIT: tl.constexpr,
+    SPLITK_BLOCK_SIZE: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_MN: tl.constexpr,
+    cache_modifier: tl.constexpr,
+    activation: tl.constexpr,
+    use_activation: tl.constexpr,
+    ADD_BIAS: tl.constexpr,
+    SKIP_REDUCE: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    ROUND_BEFORE_ACT: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    """_gemm_a16_w16_kernel with LOAD_B_NK. It is a separate kernel because each parameter
+    of a kernel costs host time at each launch, even one that is off.
+    """
+    _gemm_a16_w16_body(
+        a_ptr,
+        b_ptr,
+        bias_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_ck,
+        stride_cm,
+        stride_cn,
+        BLOCK_SIZE_M=BLOCK_SIZE_M,
+        BLOCK_SIZE_N=BLOCK_SIZE_N,
+        BLOCK_SIZE_K=BLOCK_SIZE_K,
+        GROUP_SIZE_M=GROUP_SIZE_M,
+        NUM_KSPLIT=NUM_KSPLIT,
+        SPLITK_BLOCK_SIZE=SPLITK_BLOCK_SIZE,
+        EVEN_K=EVEN_K,
+        EVEN_MN=EVEN_MN,
+        cache_modifier=cache_modifier,
+        activation=activation,
+        use_activation=use_activation,
+        ADD_BIAS=ADD_BIAS,
+        SKIP_REDUCE=SKIP_REDUCE,
+        NUM_XCDS=NUM_XCDS,
+        ROUND_BEFORE_ACT=ROUND_BEFORE_ACT,
+        LOAD_B_NK=True,
+        EVEN_N=EVEN_N,
+    )
 
 
 def _get_config(

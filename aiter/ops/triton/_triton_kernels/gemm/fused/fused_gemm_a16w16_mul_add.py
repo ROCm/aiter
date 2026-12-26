@@ -185,4 +185,6 @@ def _get_config(
     # Other arches use the base GEMM-A16W16 family.
     if arch_info.get_arch() == "gfx1151":
         return get_gemm_config("FUSED-GEMM-A16W16-MUL_ADD", M, N, K, backend="triton")
-    return get_gemm_config("GEMM-A16W16", M, N, K, backend="triton")
+    config, is_tuned = get_gemm_config("GEMM-A16W16", M, N, K, backend="triton")
+    config.pop("LOAD_B_NK", None)  # a mode of gemm_a16w16 only
+    return config, is_tuned
