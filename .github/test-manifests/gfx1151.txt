@@ -1,0 +1,389 @@
+# gfx1151 (Strix Halo, RDNA3.5) operator selectors: 315 nodes.
+#
+# The ops with a gfx1151 code path: tuned Triton configs under
+# aiter/ops/triton/configs/gfx1151/ and the Triton kernels with RDNA branches,
+# including the W4A16 GEMM. Exact node IDs, a few cheap ones per test function,
+# each of which passed on gfx1151 with torch 2.14.0+rocm10.1.0, ROCm 10.1.0
+# and aiter's pinned Triton 3.9.0. Run by .github/workflows/gfx1151-test.yaml.
+#
+# Left out, and why:
+#   test_topk_per_row.py: radix_topk_one_block_kernel needs 66824 B of LDS, more
+#     than the 64 KiB of gfx11, so module_top_k_per_row does not build.
+#   test_qsa.py: its top-k cases need that module; its stacked-scorer and
+#     fp16/fp32-cache cases fail on gfx1151.
+#   test_gated_delta_rule.py HIP path (test_chunk_opt_hip, *_varlen_hip): uses an
+#     MFMA builtin, does not build for gfx11; the FlyDSL vk_indice path aborts in
+#     the FlyDSL compiler. The Triton path is selected.
+#   test_gemm_a16w16.py atomic and persistent-output variants: no gfx1151 config.
+#   test_rmsnorm.py::test_fused_add_rmsnorm_gemma_norm: wrong results on gfx1151.
+#   test_gemm_a8w8_blockscale.py: some Triton cases have no gfx1151 config.
+#   test_flydsl_fmha.py, Gluon, TDM and FP8-matrix-core cases: gfx950, gfx1201 or
+#     gfx1250 only; they skip on gfx1151.
+#   test_hipb_w4a16.py (hipBLASLt W4A16): hipb_w4a16_is_supported() is False on
+#     gfx1151 with ROCm 10.1.0 and 10.2.0, so the tests skip; they pass with the
+#     ROCm 10.4 nightly. Add them when the ROCm this job installs supports it.
+#   test_mha.py::test_mha_varlen_backward_int64_doc_offset: skips on boards with
+#     less than about 39 GB of GPU memory.
+#   Dispatch tests parametrized for other archs (gfx942, gfx950, gfx1100,
+#     gfx1201, gfx1250): they do not run gfx1151 kernels.
+#   The FlyDSL W4A16 MoE for gfx11 (ROCm/aiter#8608) is not merged; add
+#     op_tests/test_flydsl_moe_w4a16_rdna.py here when it is.
+
+# Triton MHA / flash-attention forward (dao_ai fwd_prefill, gfx1151 tile)
+op_tests/triton_tests/attention/test_mha.py::test_mha[triton-False-64-1-1-1-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha[triton-True-128-1-1-1-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha[triton-True-33-1-1-1-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_forward_out_dtype[False-True-False-128-OUT_DTYPE5]
+op_tests/triton_tests/attention/test_mha.py::test_mha_forward_out_dtype[False-False-True-128-None]
+op_tests/triton_tests/attention/test_mha.py::test_mha_with_dropout[False-0.2-True-True-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_with_dropout[False-0.2-True-True-8-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_with_dropout[True-0.2-True-True-8-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_return_lse_softmax[False-True-False-triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_return_lse_softmax[True-True-False-triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_return_lse_softmax[False-True-True-triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_int64_strides[triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen[triton-False-32-8-1-128-128-30]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen[triton-True-8-1-1-1-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen[triton-True-33-16-16-64-128-4]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen_with_dropout[False-0.2-True-True-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen_with_dropout[True-0.2-True-True-1-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen_with_dropout[True-0.2-True-True-8-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen_return_lse_softmax[False-True-False-triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen_return_lse_softmax[False-True-True-triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_varlen_return_lse_softmax[True-True-True-triton]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward[True-0.0-False-128-8-32-2048-512-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward[False-0.0-False-128-8-32-2048-512-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward[False-0.0-True-128-8-32-512-512-1]
+op_tests/triton_tests/attention/test_mha.py::test_mha_dao_ai_backward_head_size[True-113-97-False-64]
+op_tests/triton_tests/attention/test_mha.py::test_mha_dao_ai_backward_head_size[True-97-113-True-53]
+op_tests/triton_tests/attention/test_mha.py::test_mha_dao_ai_backward_head_size[True-97-113-False-33]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_sbhd_do[True-False-128-8-32-256-512-2]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_sbhd_do[False-False-128-8-32-256-512-2]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_sbhd_do[True-False-128-8-32-512-256-4]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_varlen[True-0.0-False-32-2048-512]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_varlen[False-0.0-False-32-2048-512]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_varlen[False-0.0-True-32-512-512]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_varlen_very_negative_logits[dao_ai]
+op_tests/triton_tests/attention/test_mha.py::test_mha_backward_varlen_very_negative_logits[default]
+
+# Triton paged-attention decode
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn[dtype4-kv_cache_dtype4-compute_type4-output_type4-4-57-1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn[dtype2-kv_cache_dtype2-compute_type2-output_type2-16-1-1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn[dtype3-kv_cache_dtype3-compute_type3-output_type3-4-1024-1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_v2[dtype0-kv_cache_dtype0-compute_type0-output_type0-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_v2[dtype0-kv_cache_dtype0-compute_type0-output_type0-1-1-4]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_v2[dtype1-kv_cache_dtype1-compute_type1-output_type1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_multi_partition_dispatch[dtype0-2048-1-8-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_multi_partition_dispatch[dtype1-2048-1-8-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_multi_partition_dispatch[dtype0-8192-4-16-16]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_per_token_quant[dtype0-kv_cache_dtype0-compute_type0-output_type0-32-32-512-1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_per_token_quant[dtype0-kv_cache_dtype0-compute_type0-output_type0-32-1-1-1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_per_token_quant[dtype0-kv_cache_dtype0-compute_type0-output_type0-32-512-4-1-1-1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_pa_decode_config_is_valid[gfx1151-None]
+op_tests/triton_tests/attention/test_pa_decode.py::test_tensor_desc_is_only_set_on_w_dot_launch[gfx1151-None]
+op_tests/triton_tests/attention/test_pa_decode.py::test_checked_launch_drops_tensor_desc_when_misaligned
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_gqa_split_output[dtype1-512-16-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_gqa_split_output[dtype0-512-16-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_paged_attn_gqa_split_output[dtype1-4096-16-4]
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_uses_tdm_when_enabled
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_skips_tdm_when_unsupported[disabled]
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_skips_tdm_when_unsupported[k_scale]
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_skips_tdm_when_unsupported[alibi]
+op_tests/triton_tests/attention/test_pa_decode.py::test_tdm_partition_size_follows_rule[1-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_tdm_partition_size_follows_rule[8-1]
+op_tests/triton_tests/attention/test_pa_decode.py::test_tdm_partition_size_follows_rule[100-256]
+op_tests/triton_tests/attention/test_pa_decode.py::test_tdm_partition_size_is_off_without_target
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_passes_tdm_partition_size
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_page128_busy_v1_limits[dtype0-busy_at_limit]
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_page128_busy_v1_limits[dtype0-over_partition_limit]
+op_tests/triton_tests/attention/test_pa_decode.py::test_dispatch_page128_busy_v1_limits[dtype0-below_program_limit]
+
+# Triton unified attention
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_decode_page_size_1[50.0-None-256-num_heads1-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_decode_page_size_1[50.0-None-64-num_heads0-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_decode_page_size_1[50.0-256-128-num_heads0-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn[triton-False-q_dtype1-kv_dtype1-out_dtype1-False-True-False-2048-50.0-None-64-128-num_heads0-seq_lens2]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_qq_bias_padded_query_rows[num_heads4-5-256]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_qq_bias_padded_query_rows[num_heads1-4-4096]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_qq_bias_padded_query_rows[num_heads3-3-256]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_3d_padded_query_rows_deterministic[seq_lens1]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_3d_padded_query_rows_deterministic[seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_asym_head[triton-q_dtype0-kv_dtype0-16-192-128-num_heads0-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_asym_head[triton-q_dtype0-kv_dtype0-64-128-128-num_heads0-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_asym_head[triton-q_dtype1-kv_dtype1-16-128-192-num_heads0-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_prefill_head_sizes[q_dtype0-kv_dtype0-None-160-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_prefill_head_sizes[q_dtype0-kv_dtype0-512-160-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_prefill_head_sizes[q_dtype1-kv_dtype1-None-160-seq_lens0]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_packed_kv_over_2gib[triton]
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_deterministic_rejects_unverified_arch
+op_tests/triton_tests/attention/test_unified_attention.py::test_triton_unified_attn_deterministic_rejects_extend
+
+# Triton sparse MLA (DSV4 train)
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_fwd[32-8-64-64-32-False]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_fwd[64-16-128-128-64-True]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_fwd[128-8-512-160-64-False]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_bwd[32-8-64-64-32-False]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_bwd[64-16-128-128-64-False]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_bwd[64-16-128-128-64-True]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_autograd[32-8-64-64-32-False]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_autograd[64-16-128-128-64-True]
+op_tests/triton_tests/attention/test_sparse_mla_dsv4_train.py::test_sparse_mla_autograd[64-16-128-128-64-False]
+
+# Triton block-paged MQA logits (#9438)
+op_tests/triton_tests/attention/test_pa_mqa_logits_block_paged.py::test_pa_mqa_logits_block_paged_gfx1151_matches_ref
+op_tests/triton_tests/attention/test_pa_mqa_logits_block_paged.py::test_pa_mqa_logits_block_paged_gfx1151_noncontiguous_pages_match_ref
+
+# Triton causal conv1d update
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_causal_conv1d_update_single_token_matches_ref[b1-d1024-w2-s1-siluFalse-biasFalse-fp32]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_causal_conv1d_update_single_token_matches_ref[b1-d1024-w2-s1-siluFalse-biasTrue-bf16]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_causal_conv1d_update_single_token_matches_ref[b1-d1024-w4-s1-siluFalse-biasFalse-bf16]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_fused_reshape_causal_conv1d_update_single_token_matches_ref[2-2-8-8-4-2-3-flat]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_fused_reshape_causal_conv1d_update_single_token_matches_ref[2-2-8-8-4-2-3-interleaved]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_fused_reshape_causal_conv1d_update_single_token_matches_ref[2-4-16-8-6-3-4-flat]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_causal_conv1d_update_single_token_conv_state_layout[DS]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_causal_conv1d_update_single_token_conv_state_layout[SD]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_fused_reshape_causal_conv1d_update_single_token_conv_state_layout[DS]
+op_tests/triton_tests/conv/test_causal_conv1d_update_single_token.py::test_fused_reshape_causal_conv1d_update_single_token_conv_state_layout[SD]
+
+# Triton conv2d (RDNA direct kernels)
+op_tests/triton_tests/conv/test_conv2d.py::test_edge[bf16_nchw_winograd_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_edge[fp16_nchw_winograd_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_edge[bf16_nchw_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_fuzz[fp16_nchw_winograd_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_fuzz[bf16_nchw_winograd_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_fuzz[bf16_nchw_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_no_bias[bf16_nchw_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_no_bias[fp16_nchw_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_no_bias[bf16_nchw_winograd_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_activations[fp16_nchw_default-relu]
+op_tests/triton_tests/conv/test_conv2d.py::test_activations[bf16_nchw_default-relu]
+op_tests/triton_tests/conv/test_conv2d.py::test_activations[fp16_nchw_winograd_f4x3_cblocked-relu]
+op_tests/triton_tests/conv/test_conv2d.py::test_cross_method[fp16]
+op_tests/triton_tests/conv/test_conv2d.py::test_cross_method[bf16]
+op_tests/triton_tests/conv/test_conv2d.py::test_scalar_parameters_and_noncontiguous_input[nhwc]
+op_tests/triton_tests/conv/test_conv2d.py::test_scalar_parameters_and_noncontiguous_input[nchw]
+op_tests/triton_tests/conv/test_conv2d.py::test_conv2d_weight_pack_cache_clear_is_scoped
+op_tests/triton_tests/conv/test_conv2d.py::test_inference_weight_bypasses_pack_cache_and_observes_updates
+op_tests/triton_tests/conv/test_conv2d.py::test_conv2d_inference_weight_observes_updates
+op_tests/triton_tests/conv/test_conv2d.py::test_exact_nchw_pin_selects_direct[gfx1151-shape1]
+op_tests/triton_tests/conv/test_conv2d.py::test_unpinned_nchw_shape_falls_back_to_cblocked[gfx1151]
+op_tests/triton_tests/conv/test_conv2d.py::test_exact_nchw_pin_uses_complete_shape_key[padding]
+op_tests/triton_tests/conv/test_conv2d.py::test_exact_nchw_pin_uses_complete_shape_key[stride]
+op_tests/triton_tests/conv/test_conv2d.py::test_conv_config_layout_variant_precedence
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_delegates_to_pytorch[circular-nhwc-fp16]
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_delegates_to_pytorch[replicate-nhwc-bf16]
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_delegates_to_pytorch[reflect-nchw-fp16]
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_accepts_boundary_amounts[reflect-limit]
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_accepts_boundary_amounts[reflect-singleton-axis]
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_accepts_boundary_amounts[replicate-beyond-size-scalar]
+op_tests/triton_tests/conv/test_conv2d.py::test_prepared_padding_handles_empty_batch
+op_tests/triton_tests/conv/test_conv2d.py::test_padding_matches_reference[conv2d_nchw-nchw-GENERAL-filter_shape1-stride1-dilation1-circular-dtype1-routed]
+op_tests/triton_tests/conv/test_conv2d.py::test_padding_matches_reference[conv2d_nhwc-nhwc-ONE_X_ONE-filter_shape0-stride0-dilation0-replicate-dtype0-routed]
+op_tests/triton_tests/conv/test_conv2d.py::test_padding_matches_reference[conv2d-nchw-WF4X3_CBLOCKED-filter_shape5-stride5-dilation5-replicate-dtype5-specialized]
+op_tests/triton_tests/conv/test_conv2d.py::test_routed_padding_noop_preserves_zero_path
+op_tests/triton_tests/conv/test_conv2d.py::test_specialized_padding_prepacked_input[conv2d_winograd_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv2d.py::test_specialized_padding_prepacked_input[conv2d_nchw_cblocked]
+
+# Triton conv3d
+op_tests/triton_tests/conv/test_conv3d.py::test_vae_shapes[vae_384_3x46x51-bf16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_vae_shapes[vae_192_6x178x198-bf16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_vae_shapes[vae_384_3x46x51-fp16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_bias_and_activation[relu6-fp16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_bias_and_activation[relu6-bf16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_bias_and_activation[gelu-fp16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_scalar_parameters_and_noncontiguous_input[ndhwc]
+op_tests/triton_tests/conv/test_conv3d.py::test_scalar_parameters_and_noncontiguous_input[ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_ncdhw_to_cblocked_mapping_and_zero_padding
+op_tests/triton_tests/conv/test_conv3d.py::test_oidhw_to_kmajor_prepack_mapping_and_zero_padding
+op_tests/triton_tests/conv/test_conv3d.py::test_oidhw_to_3x3x3_prepack_mapping_and_zero_padding
+op_tests/triton_tests/conv/test_conv3d.py::test_weight_prepack_cache_reuses_and_invalidates
+op_tests/triton_tests/conv/test_conv3d.py::test_conv3d_inference_weight_observes_updates
+op_tests/triton_tests/conv/test_conv3d.py::test_weight_prepack_cache_uses_lru_eviction
+op_tests/triton_tests/conv/test_conv3d.py::test_general_masks_weight_tail_when_block_k_exceeds_pack_granularity
+op_tests/triton_tests/conv/test_conv3d.py::test_invalid_spatial_parameters[stride-length]
+op_tests/triton_tests/conv/test_conv3d.py::test_invalid_spatial_parameters[stride-zero]
+op_tests/triton_tests/conv/test_conv3d.py::test_invalid_spatial_parameters[padding-negative]
+op_tests/triton_tests/conv/test_conv3d.py::test_conv3d_dims_supports_cpu_tensors
+op_tests/triton_tests/conv/test_conv3d.py::test_prepared_padding_handles_empty_batch
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_matches_reference[conv3d_ndhwc-ndhwc-ONE_X_ONE_X_ONE-circular-dtype3-filter_shape3-stride3-dilation3-padding3-none-routed]
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_matches_reference[conv3d-ncdhw-GENERAL-reflect-dtype4-filter_shape4-stride4-dilation4-padding4-none-specialized]
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_matches_reference[conv3d_ncdhw-ncdhw-GENERAL-replicate-dtype1-filter_shape1-stride1-dilation1-padding1-none-specialized]
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_noop_preserves_zero_path[ndhwc]
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_noop_preserves_zero_path[ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_prepacked_input[conv3d_winograd_hw_f4x3_cblocked]
+op_tests/triton_tests/conv/test_conv3d.py::test_padding_prepacked_input[conv3d_ncdhw_cblocked]
+op_tests/triton_tests/conv/test_conv3d.py::test_extra_shapes[k1x1x1-fp16-ndhwc]
+op_tests/triton_tests/conv/test_conv3d.py::test_extra_shapes[k1x1x1_s2-bf16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_extra_shapes[stride2-fp16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_adversarial_shapes[asymmetric_general_n2_c5_k7-fp16-ndhwc]
+op_tests/triton_tests/conv/test_conv3d.py::test_adversarial_shapes[asymmetric_general_n2_c5_k7-fp16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_adversarial_shapes[asymmetric_general_n2_c5_k7-bf16-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_direct_methods_support_bias_and_activations[general-fp16-no-bias-none]
+op_tests/triton_tests/conv/test_conv3d.py::test_direct_methods_support_bias_and_activations[1x1x1-fp16-no-bias-none]
+op_tests/triton_tests/conv/test_conv3d.py::test_direct_methods_support_bias_and_activations[winograd-cblocked-fp16-no-bias-none]
+op_tests/triton_tests/conv/test_conv3d.py::test_winograd_variants[bf16-cblocked]
+op_tests/triton_tests/conv/test_conv3d.py::test_winograd_variants[fp16-cblocked]
+op_tests/triton_tests/conv/test_conv3d.py::test_winograd_variants[bf16-plain]
+op_tests/triton_tests/conv/test_conv3d.py::test_bf16_winograd_uses_fp16_transform_storage
+op_tests/triton_tests/conv/test_conv3d.py::test_routing
+op_tests/triton_tests/conv/test_conv3d.py::test_route_and_run_dispatches_to_selected_wrapper[Route3D.ONE_X_ONE_X_ONE-conv3d_1x1x1-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_route_and_run_dispatches_to_selected_wrapper[Route3D.WINOGRAD_HW-conv3d_winograd_hw_f4x3-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_route_and_run_dispatches_to_selected_wrapper[Route3D.WINOGRAD_HW_CBLOCKED-conv3d_winograd_hw_f4x3_cblocked-ncdhw]
+op_tests/triton_tests/conv/test_conv3d.py::test_conv3d_config_layout_variant_precedence
+
+# Triton fused indexed gated residual
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_matches_gathered_gate_then_add[False-128-5376-9-False]
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_matches_gathered_gate_then_add[False-333-320-4-True]
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_matches_gathered_gate_then_add[False-1-5376-3-False]
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_round_intermediate_changes_the_result
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_uniform_and_scattered_indices_agree
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_every_index_is_honoured
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_out_parameter_and_in_place_update
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_strided_rows
+op_tests/triton_tests/fusions/test_fused_indexed_gated_residual.py::test_int32_indices_are_accepted
+
+# Triton fused sigmoid-mul
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul[True-dtype1-shape0]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul[True-dtype2-shape0]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul[True-dtype0-shape0]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_k3_mla_gate_shapes[tokens2]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_k3_mla_gate_shapes[tokens8]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_k3_mla_gate_shapes[tokens32]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_matches_eager_within_dtype_noise
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_empty
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_row_strided[False-contiguous-dtype0-tokens1]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_row_strided[False-contiguous-dtype2-tokens1]
+op_tests/triton_tests/fusions/test_fused_sigmoid_mul.py::test_fused_sigmoid_mul_row_strided[False-padded_heads-dtype1-tokens1]
+
+# Triton W4A16 dense GEMM (gemm_a16w4)
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4[dtype0-1-256-7168]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4[dtype1-1-256-7168]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4[dtype1-17-200-384]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_quant_modes[dtype1-False-False--1-1-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_quant_modes[dtype0-False-False--1-1-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_quant_modes[dtype1-True-False-64-300-1024-2048]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_bias_and_output[out_dtype1-scales_dtype0-1-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_bias_and_output[out_dtype1-None-64-3584-18944]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_bias_and_output[out_dtype0-scales_dtype0-2048-640-768]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_strided_perm_and_bias
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_tuning_entry[1-64-320]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_tuning_entry[16-256-512]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gemm_a16w4_tuning_entry[33-72-200]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gptq_to_gemm_a16w4[gptq_v2-False-False-32-96-4608-3584]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gptq_to_gemm_a16w4[gptq-False-False-32-96-4608-3584]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_gptq_to_gemm_a16w4[gptq-True-True-128-1-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_awq_to_gemm_a16w4[128-1-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_awq_to_gemm_a16w4[64-1-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w4.py::test_awq_to_gemm_a16w4[64-96-4608-3584]
+
+# Triton A16W16 GEMM
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py::test_gemm_a16_w16[bandwidth_bound-triton-1-512-128]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py::test_gemm_a16_w16[bandwidth_bound-triton-1-1-1]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py::test_gemm_a16_w16_activation[bandwidth_bound-triton-True-dtype0-1-1-1-gelu]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py::test_gemm_a16_w16_activation[bandwidth_bound-triton-False-dtype0-1-512-128-gelu]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py::test_gemm_a16_w16_layout[bandwidth_bound-triton-NT-1-1-1]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py::test_gemm_a16_w16_layout[bandwidth_bound-triton-TT-1-1-1]
+
+# Triton gated A16W16 GEMM
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16_gated.py::test_gemm_a16_w16_gated_bias_gate_side[False-False-dtype0-1-2-1-gelu]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16_gated.py::test_gemm_a16_w16_gated_bias_gate_side[False-True-dtype0-333-2560-640-gelu_tanh]
+op_tests/triton_tests/gemm/basic/test_gemm_a16w16_gated.py::test_gemm_a16_w16_gated_bias_gate_side[True-True-dtype0-333-2560-640-gelu_tanh]
+
+# Triton fused A16W16 GEMM + mul_add
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_2d[True-scalar-scalar-dtype0-1-1-1]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_2d[True-full-channel-dtype0-1-1-1]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_2d[False-full-channel-dtype0-1-1-1]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_strided_bias[3-dtype1-128-256-256]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_strided_bias[3-dtype0-128-256-256]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_strided_bias[3-dtype0-1024-1152-1152]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_gated_residual[True-False-full-dtype0-1-1-512-128]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_gated_residual[True-True-gate-dtype1-2-16-128-1120]
+op_tests/triton_tests/gemm/fused/test_fused_gemm_a16w16_mul_add.py::test_fused_gemm_a16w16_mul_add_gated_residual[True-False-gate-dtype0-1-1-1-1]
+
+# Triton batched BF16 GEMM
+op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py::test_batched_gemm_bf16[triton-bf16-16-1-1-1-True]
+op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py::test_batched_gemm_bf16[triton-bf16-8-1-1-1-True]
+op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py::test_batched_gemm_bf16[triton-bf16-4-1-1-1-True]
+op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py::test_batched_gemm_bf16_layout[triton-bf16-4-1-1-1-TT-True]
+op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py::test_batched_gemm_bf16_layout[triton-bf16-8-1-1-1-TT-True]
+op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py::test_batched_gemm_bf16_layout[triton-bf16-16-1-1-1-TT-True]
+
+# Triton A8W8 GEMM (int8/fp8, the RDNA route of gemm_a8w8)
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_fp8[triton-fp8e5m2-16-128-1120]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_fp8[triton_shuffle-fp8e4m3-1-512-128]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_fp8[triton-fp8e4m3-1-1-1]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_int8[triton-int32-1-1-1-TN-True]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_int8[triton-fp16-1-1-1-TN-True]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_splitk[False-True-8-fp8e4m3-bf16-1-1-1]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_splitk[False-True-2-fp8e4m3-bf16-1-1-1]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_splitk[False-False-4-fp8e4m3-bf16-1-1-1]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_splitk_skip_reduce[False-2-fp8e4m3-bf16-1024-4096-4096]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_splitk_skip_reduce[False-2-fp8e4m3-bf16-64-1280-8192]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_gemm_splitk_skip_reduce[False-4-fp8e4m3-bf16-128-1280-8192]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py::test_legacy_gluon_import_path_warns
+
+# Triton A8W8 block-scale GEMM
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8_blockscale.py::test_gemm[False-triton-bf16-1795-4096-12288-TN-True]
+op_tests/triton_tests/gemm/basic/test_gemm_a8w8_blockscale.py::test_legacy_gluon_import_path_warns
+
+# Triton MXFP4 GEMM, unshuffled path
+op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[triton-True-False-True-32-512-128]
+op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4_fake_tensor_bf16_splitk_output_dtype[None]
+op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4_fake_tensor_bf16_splitk_output_dtype[y_dtype1]
+
+# Triton SonicMoE grouped GEMM
+op_tests/triton_tests/moe/test_sonicmoe.py::test_sonicmoe_topk_forward_backward[dtype1-reglu]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_sonicmoe_topk_forward_backward[dtype0-reglu]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_sonicmoe_topk_forward_backward[dtype0-relu]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_sonicmoe_pre_routed_forward_backward[relu]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_sonicmoe_pre_routed_forward_backward[gelu_tanh_approx]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_sonicmoe_pre_routed_forward_backward[reglu]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_grouped_wgrad_validates_scale_rows_per_expert
+op_tests/triton_tests/moe/test_sonicmoe.py::test_general_routing_grouped_weights_match_legacy_layout[True]
+op_tests/triton_tests/moe/test_sonicmoe.py::test_general_routing_grouped_weights_match_legacy_layout[False]
+
+# Triton INT8 smoothquant MoE
+op_tests/triton_tests/moe/test_moe_gemm_int8_smoothquant.py::test_op[True-False-False-False-16-256-256-8-2-False]
+op_tests/triton_tests/moe/test_moe_gemm_int8_smoothquant.py::test_op[True-False-False-True-512-2560-4096-128-6-False]
+op_tests/triton_tests/moe/test_moe_gemm_int8_smoothquant.py::test_op[True-True-True-False-1024-7168-4096-64-8-False]
+
+# Triton RMSNorm and fused quant
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm[4096-5120-bf16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm[32768-64-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm[256-1024-fp16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_non_default_layouts[padded_row_stride-fp16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_non_default_layouts[unaligned_row_stride-fp16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_non_default_layouts[weight_offset-fp16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_non_contiguous
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_fused_add_rmsnorm[4096-5120-bf16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_fused_add_rmsnorm[32768-64-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_fused_add_rmsnorm[1-4-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_smoothquant[4096-5120-fp32-bf16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_smoothquant[1-4-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_smoothquant[32768-64-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_dynamicquant[4096-5120-fp32-bf16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_dynamicquant[32768-64-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_dynamicquant[1-4-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_fused_add_smoothquant[4096-5120-fp32-bf16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_fused_add_smoothquant[32768-64-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_fused_add_smoothquant[1-4-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_fused_add_dynamicquant[4096-5120-fp32-bf16]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_fused_add_dynamicquant[1-4-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rmsnorm_fused_add_dynamicquant[32768-64-fp32-fp32]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rms_norm_dynamic_per_token_fp8_quant[dtype0-64-2048-1]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rms_norm_dynamic_per_token_fp8_quant[dtype1-64-2048-1]
+op_tests/triton_tests/normalization/test_rmsnorm.py::test_rms_norm_dynamic_per_token_fp8_quant[dtype0-64-128-1]
+
+# Triton gated delta rule (GDN)
+op_tests/test_gated_delta_rule.py::test_fused_recurrent[B2-T500-H4-HV4-D60-scale1-gate_logit_normalizer1-torch.float32]
+op_tests/test_gated_delta_rule.py::test_fused_recurrent[B2-T1024-H4-HV8-D128-scale1-gate_logit_normalizer1-torch.bfloat16]
+op_tests/test_gated_delta_rule.py::test_fused_recurrent[B3-T1024-H2-HV2-D128-scale0.1-gate_logit_normalizer1-torch.float32]
+op_tests/test_gated_delta_rule.py::test_chunk[B1-T63-H1-D64-scale1-gate_logit_normalizer1-mask_p0-use_qk_l2norm_in_kernelFalse-torch.float16]
+op_tests/test_gated_delta_rule.py::test_chunk[B2-T500-H3-D60-scale1-gate_logit_normalizer1-mask_p0-use_qk_l2norm_in_kernelFalse-torch.bfloat16]
+op_tests/test_gated_delta_rule.py::test_chunk[B2-T1000-H3-D64-scale0.1-gate_logit_normalizer1-mask_p0.5-use_qk_l2norm_in_kernelFalse-torch.float16]
+op_tests/test_gated_delta_rule.py::test_fused_sigmoid_gating_delta_rule_update[B1-T63-H1-HV1-D64-scale1-gate_logit_normalizer1-torch.float32]
+op_tests/test_gated_delta_rule.py::test_fused_sigmoid_gating_delta_rule_update[B2-T500-H4-HV4-D60-scale1-gate_logit_normalizer1-torch.float32]
+op_tests/test_gated_delta_rule.py::test_fused_sigmoid_gating_delta_rule_update[B2-T1024-H4-HV8-D128-scale1-gate_logit_normalizer1-torch.bfloat16]
+op_tests/test_gated_delta_rule.py::test_chunk_opt[B2-T1500-H4-D128-scale0.1-gate_logit_normalizer10-mask_p0-use_qk_l2norm_in_kernelFalse-torch.float16]
+op_tests/test_gated_delta_rule.py::test_chunk_opt[B1-T63-H1-D64-scale1-gate_logit_normalizer1-mask_p0-use_qk_l2norm_in_kernelFalse-torch.float16]
+op_tests/test_gated_delta_rule.py::test_chunk_opt[B2-T1000-H3-D64-scale0.1-gate_logit_normalizer1-mask_p0.5-use_qk_l2norm_in_kernelFalse-torch.float16]

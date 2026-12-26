@@ -1,0 +1,255 @@
+name: gfx1151 Test
+
+# gfx1151 (Strix Halo, RDNA3.5) coverage for the AITER ops that have a gfx1151
+# code path: tuned Triton configs under aiter/ops/triton/configs/gfx1151/ and
+# the Triton kernels with RDNA branches. The tests run from the curated
+# manifest .github/test-manifests/gfx1151.txt (run_pytest_manifest.py), so a
+# new gfx1151 test is one manifest line.
+#
+# Runs nightly and on manual dispatch. A PR runs it with the ci:gfx1151 or
+# ci:all label, or when it changes a gfx1151-only file (configs, manifest,
+# this workflow), and in all cases only after run-ci authorizes heavy CI.
+# It never blocks a PR: on PRs the test job is continue-on-error, as the RDNA3
+# (aiter-gfx1100) flash-attention job is. A nightly failure fails the run.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    branches: [main]
+    paths:
+      - 'aiter/**'
+      - 'csrc/**'
+      - 'op_tests/**'
+      - 'requirements.txt'
+      - 'setup.py'
+      - '.github/scripts/run_pytest_manifest.py'
+      - '.github/test-manifests/gfx1151.txt'
+      - '.github/workflows/gfx1151-test.yaml'
+  schedule:
+    # 04:41 UTC. Not on the hour: GitHub delays scheduled runs at the start of
+    # each hour.
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  # Labels other than run-ci, ci:gfx1151 and ci:all change nothing here: such a
+  # run gets a group of its own, so it cannot cancel the run in progress.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci", "ci:gfx1151", "ci:all"]'), github.event.label.name) && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci-gate:
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:gfx1151", "ci:all"]'), github.event.label.name)
+    uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      paths-ignore: |
+        **/*.md
+        docs/**
+        LICENSE
+        .gitignore
+      duplicate-job-patterns: |
+        gfx1151 Tests (
+
+  prechecks:
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      (github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:gfx1151", "ci:all"]'), github.event.label.name))
+    runs-on: ubuntu-latest
+    outputs:
+      run_gfx1151: ${{ steps.gate.outputs.run_gfx1151 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          filters: |
+            gfx1151:
+              - 'aiter/ops/triton/configs/gfx1151/**'
+              - '.github/test-manifests/gfx1151.txt'
+              - '.github/workflows/gfx1151-test.yaml'
+      - name: Compute job gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GFX1151_PATHS: ${{ steps.filter.outputs.gfx1151 }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:gfx1151') || contains(github.event.pull_request.labels.*.name, 'ci:all') }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$HAS_LABEL" = "true" ] || [ "$GFX1151_PATHS" = "true" ]; then
+            echo "run_gfx1151=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # A manual dispatch has no Checks run of its own to wait for.
+  check-signal:
+    if: >-
+      github.event_name != 'workflow_dispatch' &&
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.prechecks.outputs.run_gfx1151 == 'true'
+    needs: [ci-gate, prechecks]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Wait for Checks workflow
+        run: ./.github/scripts/check_signal.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_SIGNAL_EVENT_NAME: ${{ github.event.pull_request && 'pull_request' || github.event_name }}
+          CHECK_SIGNAL_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref || github.ref_name }}
+          CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  # The ROCm fleet's gfx1151 pool. Its jobs run as GitHub `container:` jobs on a
+  # host without ROCm, as in TheRock's test workflows: no nested Docker, and ROCm
+  # and PyTorch come from the ROCm pip index (the recipe of windows-smoke-test).
+  gfx1151:
+    if: >-
+      !cancelled() &&
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.prechecks.outputs.run_gfx1151 == 'true' &&
+      (needs.check-signal.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && needs.check-signal.result == 'skipped'))
+    name: gfx1151 Tests (Strix Halo)
+    needs: [ci-gate, prechecks, check-signal]
+    runs-on: linux-gfx1151-gpu-rocm
+    # Never blocks a PR; a nightly or dispatched failure fails the run.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    container:
+      # TheRock's ROCm-less test image, pinned as TheRock's test_component.yml pins it.
+      image: ghcr.io/rocm/no_rocm_image_ubuntu24_04@sha256:a13e8370a2d1d33a910e47669cdf075dbe9554685e78592f22935ec7c7c35e39
+      options: >-
+        --user 0:0 --ipc host --shm-size 16g
+        --device /dev/kfd --device /dev/dri
+        --group-add video --group-add 992 --group-add 993 --group-add 110
+        --ulimit memlock=-1:-1 --security-opt seccomp=unconfined
+        --env-file /etc/podinfo/gha-gpu-isolation-settings
+    env:
+      GFX: gfx1151
+      ROCM_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+      ROCM_VERSION: 10.1.0
+      TORCH_VERSION: 2.14.0+rocm10.1.0
+      GPU_ARCHS: gfx1151
+      PREBUILD_KERNELS: "0"
+      # Inside the job container, outside the checkout.
+      VENV: /opt/venv-gfx1151
+    steps:
+      - name: Checkout aiter repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Mark the checkout safe for git
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # github.workspace is the host path in a container job; use the container's.
+          echo "TRITON_CACHE_DIR=$GITHUB_WORKSPACE/.triton-cache" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Triton JIT cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .triton-cache
+          # Triton keys each kernel by its content, so a stale entry is only unused.
+          key: triton-gfx1151-${{ hashFiles('aiter/ops/triton/**', '.github/test-manifests/gfx1151.txt', 'requirements.txt') }}
+          restore-keys: |
+            triton-gfx1151-
+
+      - name: Install ROCm and PyTorch from the ROCm pip index
+        timeout-minutes: 20
+        run: |
+          python -m venv "$VENV"
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          "$VENV/bin/python" -m pip install --upgrade pip
+          "$VENV/bin/python" -m pip install \
+            --index-url "$ROCM_INDEX" \
+            "torch[device-$GFX]==$TORCH_VERSION" \
+            "rocm[devel,device-$GFX]==$ROCM_VERSION"
+          "$VENV/bin/rocm-sdk" init
+          # FlyDSL and the JIT find rocm_agent_enumerator, hipcc and clang here.
+          "$VENV/bin/rocm-sdk" path --bin >> "$GITHUB_PATH"
+          echo "ROCM_PATH=$("$VENV/bin/rocm-sdk" path --root)" >> "$GITHUB_ENV"
+
+      - name: Install aiter
+        timeout-minutes: 20
+        run: |
+          python -m pip install -r requirements.txt numpy packaging pytest-timeout "setuptools_scm<10" wheel
+          # aiter's pinned Triton in place of torch's; setup.py would swallow a failure.
+          bash .github/scripts/install_triton.sh
+          AITER_USE_SYSTEM_TRITON=1 python -m pip install --no-build-isolation -e .
+          python -c "from importlib.metadata import distribution; d = distribution('amd-aiter'); loc = d.read_text('direct_url.json'); assert '${GITHUB_WORKSPACE}' in loc, f'aiter not from PR branch: {loc}'"
+          python -m pip list | grep -E '^(torch|triton|rocm|flydsl|amd-aiter) '
+
+      - name: Run the gfx1151 manifest
+        # 6-14 minutes with a cold Triton cache on a local gfx1151. --timeout
+        # bounds all pytest processes together; the environment probe before
+        # them has its own 20 minutes.
+        timeout-minutes: 65
+        run: |
+          mkdir -p "$TRITON_CACHE_DIR"
+          python .github/scripts/run_pytest_manifest.py \
+            --manifest .github/test-manifests/gfx1151.txt \
+            --require-gfx gfx1151 \
+            --artifact-dir test-reports/gfx1151 \
+            --timeout 2400
+
+      - name: Summarize
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          path = pathlib.Path("test-reports/gfx1151/contract-summary.json")
+          print("## gfx1151 manifest")
+          if not path.is_file():
+              print("No contract summary was written.")
+              raise SystemExit
+          s = json.loads(path.read_text())
+          print(f"Contract passed: {s['strict_contract_passed']}, "
+                f"collected {s['collected']} of {s['expected']}, outcomes {s['outcomes']}\n")
+          print("| Group | rc | Collected | Problems | Seconds |")
+          print("| --- | ---: | ---: | ---: | ---: |")
+          for g in s["groups"]:
+              print(f"| {g['group']} | {g['returncode']} | {g['collected']} | {g['problems']} | {g['seconds']} |")
+          for p in s["problems"][:50]:
+              print(f"- {p}")
+          PY
+
+      - name: Upload test reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gfx1151-test-reports
+          path: test-reports/gfx1151/
+          if-no-files-found: warn
+          retention-days: 14
