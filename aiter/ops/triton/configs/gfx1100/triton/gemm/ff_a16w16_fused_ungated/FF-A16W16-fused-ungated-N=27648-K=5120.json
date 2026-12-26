@@ -31,9 +31,9 @@
         "GROUP_SIZE_M": 32,
         "num_warps": 8,
         "num_stages": 1,
-        "waves_per_eu": 0,
+        "waves_per_eu": 6,
         "matrix_instr_nonkdim": 16,
-        "cache_modifier": ".cg",
+        "cache_modifier": null,
         "NUM_KSPLIT": 1
     }
 }
