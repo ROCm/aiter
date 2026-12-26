@@ -10,7 +10,6 @@ import importlib.util
 import json
 import logging
 import os
-import runpy
 import shutil
 import sys
 import tempfile
@@ -118,27 +117,26 @@ class TestPrebuildSourceFlags(unittest.TestCase):
 
 
 class TestGfx950GemmPrebuild(unittest.TestCase):
+    TILE = "module_gemm_a8w8_blockscale_cktile"
+    SHUFFLED = "module_gemm_a8w8_blockscale_bpreshuffle_cktile"
+    SHARED = TILE + "_shared"
+
     def setUp(self):
-        self.recipes = runpy.run_path(
-            str(REPO_ROOT / "aiter/jit/utils/gemm_recipes.py")
-        )
-        self.plan = load_function(
-            REPO_ROOT / "setup.py", "_gfx950_gemm_prebuild", self.recipes
-        )
+        self.plan = load_function(REPO_ROOT / "setup.py", "_gfx950_gemm_prebuild", {})
         self.config = SimpleNamespace(
             AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE="preshuffle.csv"
         )
-        recipes = json.loads(
+        self.recipes = json.loads(
             (REPO_ROOT / "aiter/jit/optCompilerConfig.json").read_text(encoding="utf-8")
         )
         self.modules = [
             {
                 "md_name": name,
-                "srcs": [src.rstrip("'") for src in recipe.get("srcs", [])],
+                "srcs": recipe.get("srcs", []),
                 "flags_extra_cc": recipe.get("flags_extra_cc", []),
                 "blob_gen_cmd": recipe.get("blob_gen_cmd", ""),
             }
-            for name, recipe in recipes.items()
+            for name, recipe in self.recipes.items()
         ]
 
     def test_other_targets(self):
@@ -149,44 +147,47 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
         before = {m["md_name"]: m for m in self.modules}
         result = self.plan(self.modules, ["gfx950"], self.config)
         after = {m["md_name"]: m for m in result}
-        self.assertEqual(len(after), len(before) - 6)
         self.assertEqual(len(result), len(after))
-        for name in (
-            "module_gemm_a8w8_bpreshuffle",
-            "module_gemm_a8w8_bpreshuffle_fused_quant",
-            "module_batched_gemm_a8w8",
-            "module_batched_gemm_bf16",
-            "module_deepgemm",
-            "module_gemm_a8w8_blockscale_bpreshuffle_cktile",
-        ):
-            self.assertIn(name, before)
-            self.assertNotIn(name, after)
-        tile = "module_gemm_a8w8_bpreshuffle_cktile"
-        self.assertEqual(after[tile], before[tile])
-        self.assertEqual(after["module_deepgemm_opus"], before["module_deepgemm_opus"])
+        # A public op, the default dispatch or a tuner can reach every other
+        # module, so dropping one would move its build to first use.
         self.assertEqual(
-            after["module_batched_gemm_bf16_tune"],
-            before["module_batched_gemm_bf16_tune"],
+            before.keys() - after.keys(),
+            {
+                "module_gemm_a8w8_bpreshuffle",
+                "module_gemm_a8w8_bpreshuffle_fused_quant",
+                self.TILE,
+                self.SHUFFLED,
+            },
         )
-        variants = after.keys() - before.keys()
-        self.assertEqual(len(variants), 5)
-        for name in variants:
-            self.assertTrue(name.endswith("_bf16"))
-            original = before[name.removesuffix("_bf16")]
-            self.assertNotIn("--output-dtype bf16", original["blob_gen_cmd"])
-            self.assertIn("--output-dtype bf16", after[name]["blob_gen_cmd"])
-            self.assertIn("-DAITER_CK_GEMM_BF16_ONLY", after[name]["flags_extra_cc"])
-            self.assertFalse(any("lookup_fp16" in src for src in after[name]["srcs"]))
-        self.assertIn(
-            '--bpreshuffle-tune-file "preshuffle.csv"',
-            after["module_gemm_a8w8_blockscale_cktile_bf16"]["blob_gen_cmd"],
+        self.assertEqual(after.keys() - before.keys(), {self.SHARED})
+        for name in after.keys() & before.keys():
+            self.assertIs(after[name], before[name])
+        shared, tile = after[self.SHARED], before[self.TILE]
+        self.assertEqual(shared["srcs"], tile["srcs"])
+        self.assertEqual(
+            shared["blob_gen_cmd"],
+            tile["blob_gen_cmd"] + ' --bpreshuffle-tune-file "preshuffle.csv"',
+        )
+        self.assertIn("-DAITER_CKTILE_BOTH_LAYOUTS", shared["flags_extra_cc"])
+
+    def test_layouts_differ_only_in_binding_and_table(self):
+        """One module can replace both only while their recipes match."""
+        tile, shuffled = self.recipes[self.TILE], self.recipes[self.SHUFFLED]
+        self.assertEqual(tile["srcs"][1:], shuffled["srcs"][1:])
+        ignored = ("srcs", "blob_gen_cmd")
+        self.assertEqual(
+            {k: v for k, v in tile.items() if k not in ignored},
+            {k: v for k, v in shuffled.items() if k not in ignored},
+        )
+        self.assertEqual(
+            tile["blob_gen_cmd"].replace(
+                "BLOCKSCALE_FILE", "BLOCKSCALE_BPRESHUFFLE_FILE"
+            ),
+            shuffled["blob_gen_cmd"],
         )
 
-    def test_runtime_pairs_fp16_jit_with_bf16_prebuild(self):
-        recipes = {m["md_name"]: m for m in self.modules}
-        built = {m["md_name"] for m in self.plan(self.modules, ["gfx950"], self.config)}
-
-        rebuilt = set()
+    def test_runtime_selects_shared_module(self):
+        built, rebuilt = {self.SHARED}, set()
 
         def load(name):
             if name not in built:
@@ -197,74 +198,37 @@ class TestGfx950GemmPrebuild(unittest.TestCase):
             rebuilded_list=[],
             get_module=mock.Mock(side_effect=load),
             _is_current_build=lambda name: name in rebuilt,
-            AITER_CONFIGS=self.config,
-            get_args_of_build=mock.Mock(side_effect=recipes.__getitem__),
         )
-        torch = SimpleNamespace(bfloat16=object(), float16=object())
-        with mock.patch.dict(
-            "sys.modules",
-            {"torch": torch, "aiter.jit": SimpleNamespace(core=core)},
-        ):
+        with mock.patch.dict("sys.modules", {"aiter.jit": SimpleNamespace(core=core)}):
             factory = load_function(
-                REPO_ROOT / "aiter/ops/gemm_op_common.py",
-                "_ck_gemm_prebuilt",
-                {**self.recipes, "__package__": "aiter.ops", "functools": functools},
+                REPO_ROOT / "aiter/ops/gemm_op_a8w8.py",
+                "_shared_cktile",
+                {"__package__": "aiter.ops", "functools": functools},
             )
-            out = SimpleNamespace(dtype=torch.float16)
-            for module in self.plan(self.modules, ["gfx950"], self.config):
-                if module["md_name"] in recipes:
-                    continue
-                name = module["md_name"].removesuffix("_bf16")
-                select = factory(name)
-                # FP16 may be requested before the first BF16 call.
-                fp16 = select(None, None, None, None, out)
-                self.assertEqual(fp16["md_name"], name + "_fp16")
-                self.assertIn("--output-dtype fp16", fp16["blob_gen_cmd"])
-                self.assertIn("-DAITER_CK_GEMM_FP16_ONLY", fp16["flags_extra_cc"])
-                self.assertFalse(any("lookup_bf16" in src for src in fp16["srcs"]))
-                self.assertEqual(
-                    set(fp16["srcs"]) | set(module["srcs"]), set(recipes[name]["srcs"])
-                )
-                if name.endswith("_cktile"):
-                    self.assertIn(
-                        '--bpreshuffle-tune-file "preshuffle.csv"', fp16["blob_gen_cmd"]
-                    )
-                out.dtype = torch.bfloat16
-                self.assertEqual(
-                    select(None, None, None, None, Out=out), {"md_name": name + "_bf16"}
-                )
-                out.dtype = torch.float16
-                self.assertEqual(select(None, None, None, None, out), fp16)
-                core.get_module.assert_called_once_with(name + "_bf16")
-                core.get_args_of_build.assert_called_once_with(name)
+            shared = {"md_name": self.SHARED}
+            for module in (self.TILE, self.SHUFFLED):
+                select = factory(module)
+                self.assertEqual(select(None, Out=None), shared)
+                self.assertEqual(select(None, Out=None), shared)
+                core.get_module.assert_called_once_with(self.SHARED)
                 core.get_module.reset_mock()
-                core.get_args_of_build.reset_mock()
 
-            tile = "module_gemm_a8w8_blockscale_cktile"
-            shuffled = "module_gemm_a8w8_blockscale_bpreshuffle_cktile"
-
-            def names(select):
-                result = []
-                for out.dtype in (torch.float16, torch.bfloat16, object()):
-                    args = select(None, None, None, None, out)
-                    result.append(args and args["md_name"])
-                return result
-
-            variants = [tile + "_fp16", tile + "_bf16", tile + "_bf16"]
-            select = factory(shuffled, registry=tile)
-            self.assertEqual(names(select), variants)
-            self.assertEqual(names(factory("no_variants")), [None] * 3)
+            select = factory(self.SHUFFLED)
+            self.assertEqual(select(), shared)
             # A tuner turns rebuilds on after import and off after its run.
             core.AITER_REBUILD = 2
-            self.assertEqual(names(select), [None] * 3)
-            core.rebuilded_list.append(shuffled)
+            self.assertIsNone(select())
+            core.rebuilded_list.append(self.SHUFFLED)
             core.AITER_REBUILD = 0
-            self.assertEqual(names(select), [None] * 3)
+            self.assertIsNone(select())
             # Later processes keep using the rebuilt module, for its layout only.
             core.rebuilded_list.clear()
-            rebuilt.add(shuffled)
-            self.assertEqual(names(factory(shuffled, registry=tile)), [None] * 3)
-            self.assertEqual(names(factory(tile)), variants)
+            rebuilt.add(self.SHUFFLED)
+            self.assertIsNone(factory(self.SHUFFLED)())
+            self.assertEqual(factory(self.TILE)(), shared)
+            # Wheels for other targets have no shared module.
+            built.clear()
+            self.assertIsNone(factory(self.TILE)())
 
 
 class TestReadOnlyInstall(unittest.TestCase):

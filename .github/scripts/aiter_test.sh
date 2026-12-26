@@ -99,12 +99,6 @@ skip_tests=(
     # the rank harness the monokernel tests import, not a test
     "op_tests/multigpu_tests/monokernel_rank_harness.py"
 )
-# This file only calls CK. The BF16 BMM and eager suites also exercise
-# other backends, so they select the cases to run themselves.
-if [[ "${AITER_CI_SKIP_CK_GEMM_JIT:-false}" == true ]]; then
-    skip_tests+=("op_tests/test_batched_gemm_a8w8.py")
-fi
-
 # Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
 # group per file (aiter.test_common.add_multigpu_args). Do not pass --full or a list of
 # world sizes from this script; the job runs the files one after another under a

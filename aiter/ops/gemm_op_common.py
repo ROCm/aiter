@@ -1,49 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import functools
 
 from aiter import logger
 
 from ..jit.core import compile_ops
-from ..jit.utils.gemm_recipes import ck_gemm_variant
-
-
-def _ck_gemm_prebuilt(module, registry=None):
-    """Use the wheel's BF16-only build and its FP16-only JIT counterpart.
-
-    registry names the recipe both variants come from, by default module. The
-    selector returns None to use the full module, which a wheel with variants
-    omits. If this package has built it anyway, a rebuild replaced the variants.
-    """
-    import torch
-
-    from ..jit import core
-
-    registry = registry or module
-
-    @functools.cache
-    def has_variants():
-        try:
-            core.get_module(registry + "_bf16")
-        except ModuleNotFoundError:
-            return False
-        return not core._is_current_build(module)
-
-    @functools.cache
-    def fp16_recipe():
-        return ck_gemm_variant(
-            registry, core.get_args_of_build(registry), "fp16", core.AITER_CONFIGS
-        )
-
-    def select(XQ, WQ, x_scale, w_scale, Out, *args, **kwargs):
-        if core.AITER_REBUILD or module in core.rebuilded_list or not has_variants():
-            return None
-        if Out.dtype == torch.float16:
-            return fp16_recipe()
-        return {"md_name": registry + "_bf16"}
-
-    return select
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")

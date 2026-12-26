@@ -37,12 +37,11 @@ a4w4_blockscale_gemm instance gen
 
 
 class gemm_a4w4_blockscale_codegen:
-    def __init__(self, working_path, istune=False, *, output_dtype=None):
+    def __init__(self, working_path, istune=False):
         self.working_path = working_path
         self.impl_path = os.path.join(working_path, "impl")
         self.instances_path = os.path.join(working_path, "instances")
         self.istune = istune
-        self.output_dtype = None if istune else output_dtype
 
     def gen_instance(self, k: kernelInstance):
         INSTANCE_IMPL = f"""// SPDX-License-Identifier: MIT
@@ -146,14 +145,12 @@ template aiter_tensor_t&
                 os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")
             ).write_text(INSTANCE_dFP32_eFP16)
         else:
-            if self.output_dtype != "fp16":
-                Path(
-                    os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")
-                ).write_text(INSTANCE_dFP32_eBF16)
-            if self.output_dtype != "bf16":
-                Path(
-                    os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")
-                ).write_text(INSTANCE_dFP32_eFP16)
+            Path(
+                os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")
+            ).write_text(INSTANCE_dFP32_eBF16)
+            Path(
+                os.path.join(self.instances_path, f"{k.name}_dFP32_eFP16.cpp")
+            ).write_text(INSTANCE_dFP32_eFP16)
 
     def gen_lookup_dict(self, kernels_dict):
         """Generate the dispatch lookup header.
@@ -352,11 +349,8 @@ if __name__ == "__main__":
     #         same: [same as out]"
     # )
 
-    parser.add_argument("--output-dtype", choices=("bf16", "fp16"))
     args = parser.parse_args()
-    codegen = gemm_a4w4_blockscale_codegen(
-        args.working_path, args.tune, output_dtype=args.output_dtype
-    )
+    codegen = gemm_a4w4_blockscale_codegen(args.working_path, args.tune)
 
     if args.tune:
         codegen.gen_instances(kernels_list)

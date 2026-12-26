@@ -83,21 +83,18 @@ aiter_tensor_t& gemm_a4w4_blockscale(aiter_tensor_t& XQ,
     AITER_CHECK(XQ.dtype() == WQ.dtype(), "Weights and activations should have the same dtype!");
     AITER_CHECK(x_scale.dtype() == w_scale.dtype(), "Scales should have the same dtype!");
 
-#ifndef AITER_CK_GEMM_FP16_ONLY
-    if(Y.dtype() == AITER_DTYPE_bf16)
-    {
-        blockscale_dispatch<B16>(kernelName)(XQ, WQ, x_scale, w_scale, Y, splitK, stream);
-        return Y;
-    }
-#endif
-#ifndef AITER_CK_GEMM_BF16_ONLY
     if(Y.dtype() == AITER_DTYPE_fp16)
     {
         blockscale_dispatch<F16>(kernelName)(XQ, WQ, x_scale, w_scale, Y, splitK, stream);
-        return Y;
     }
-#endif
-    AITER_CHECK(false, "Unsupported scales/output dtype!");
+    else if(Y.dtype() == AITER_DTYPE_bf16)
+    {
+        blockscale_dispatch<B16>(kernelName)(XQ, WQ, x_scale, w_scale, Y, splitK, stream);
+    }
+    else
+    {
+        AITER_CHECK(false, "Unsupported scales/output dtype!");
+    }
     return Y;
 }
 
