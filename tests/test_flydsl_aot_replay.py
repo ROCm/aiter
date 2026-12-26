@@ -33,6 +33,65 @@ from aiter.aot.flydsl.dry_run import dry_run
 _JOB = {"kernel_name": "launch", "gfx": "gfx950", "cu_num": 256, "m": 64}
 
 
+@pytest.mark.parametrize("limit", [7.0, 3.0])
+def test_step5_moe_replay_covers_tp_shards(monkeypatch, limit):
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.aot.flydsl import moe
+
+    table = (
+        _REPO_ROOT / "aiter/configs/model_configs/step5_fp8_blockscale_tuned_fmoe.csv"
+    )
+    jobs = moe.parse_csv(str(table), step_limit=limit)
+    # All sixteen token buckets per shard, including their lower edges and
+    # the ABI with num_local_tokens. The refined TP8 grid is the default.
+    expected = {
+        (inter, token, m, block, local, not local and block == blocks[0])
+        for inter, blocks in ((192, (64, 128)), (384, (128, 64)))
+        for block in blocks
+        for token in (1 << i for i in range(16))
+        for m in {token, token // 2 + 1}
+        for local in (False, True)
+    }
+    assert {
+        (
+            int(j["inter_dim"]),
+            int(j["token"]),
+            j["m"],
+            j["weight_scale_block"],
+            j["local_tokens"],
+            j["primary"],
+        )
+        for j in jobs
+    } == expected
+
+    # Capture the actual inputs at the runtime boundary. No model allocation
+    # or GPU is needed; the replay process normally imports dtypes for gfx942.
+    monkeypatch.setattr(dtypes, "fp8", torch.float8_e4m3fnuz)
+    fused = importlib.import_module("aiter.fused_moe")
+    grids = {
+        (192, 64): ((352, 6, 64), (352, 64, 3)),
+        (192, 128): ((352, 4, 32), (352, 32, 2)),
+        (384, 128): ((352, 6, 32), (352, 32, 3)),
+        (384, 64): ((352, 12, 64), (352, 64, 6)),
+    }
+    with dry_run("gfx942", 304), mock.patch.object(fused, "_fused_moe_impl") as call:
+        for job in (j for j in jobs if j["token"] == "1" and not j["local_tokens"]):
+            with moe._runtime_reads(job):
+                assert os.environ["AITER_CONFIG_FMOE"] == str(table)
+                moe._replay(job)
+            args = call.call_args.kwargs
+            inter = int(job["inter_dim"])
+            s1, s2 = args["w1_scale"], args["w2_scale"]
+            assert s1.dtype == s2.dtype == torch.float32
+            assert (s1.shape, s2.shape) == grids[inter, job["weight_scale_block"]]
+            assert args["w1"].is_shuffled and args["w2"].is_shuffled
+            assert args["activation"] == ActivationType.SwigluStep.value
+            assert args["quant_type"] == QuantType.per_1x128.value
+            assert "quant_dtype_a" not in args
+            assert args["swiglu_limit"] == limit
+    assert call.call_count == len(grids)
+
+
 @pytest.fixture
 def run_only(tmp_path, monkeypatch):
     """An empty cache that every launch must hit: a real launch derives its
