@@ -26,6 +26,8 @@ _gemm_a16w8_blockscale_repr = make_kernel_repr(
         "EVEN_K",
         "EVEN_SPLITK",
         "PREQUANT",
+        "ADD_BIAS",
+        "SKIP_REDUCE",
     ],
 )
 
@@ -44,6 +46,7 @@ def _gemm_a16w8_blockscale_kernel(
     b_ptr,
     c_ptr,
     b_scale_ptr,
+    bias_ptr,
     # Matrix dimensions
     M,
     N,
@@ -80,6 +83,8 @@ def _gemm_a16w8_blockscale_kernel(
     waves_per_eu: tl.constexpr,
     matrix_instr_nonkdim: tl.constexpr,
     cache_modifier: tl.constexpr,
+    ADD_BIAS: tl.constexpr = False,
+    SKIP_REDUCE: tl.constexpr = False,
 ):
     """
     Note: this is Triton jited function and not meant to be called directly. Call gemm_a8w8_blockscale function
@@ -102,10 +107,10 @@ def _gemm_a16w8_blockscale_kernel(
     tl.assume(stride_ak > 0)
     tl.assume(stride_bk > 0)
     tl.assume(stride_bn > 0)
-    tl.assume(stride_ck > 0)
+    tl.assume(stride_ck >= 0)
     tl.assume(stride_cm > 0)
     tl.assume(stride_cn > 0)
-    tl.assume(stride_bscale_k > 0)
+    tl.assume(stride_bscale_k >= 0)
     tl.assume(stride_bscale_n > 0)
 
     # -----------------------------------------------------------
@@ -134,9 +139,9 @@ def _gemm_a16w8_blockscale_kernel(
 
         # Create pointers for first block of A and B input matrices
         offs_k = tl.arange(0, BLOCK_SIZE_K)
-        offs_k_split = pid_k * SPLITK_BLOCK_SIZE + offs_k
-        offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-        offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        offs_k_split = (pid_k * SPLITK_BLOCK_SIZE + offs_k).to(tl.int64)
+        offs_am = ((pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M).to(tl.int64)
+        offs_bn = ((pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N).to(tl.int64)
         a_ptrs = a_ptr + (
             offs_am[:, None] * stride_am + offs_k_split[None, :] * stride_ak
         )
@@ -144,60 +149,103 @@ def _gemm_a16w8_blockscale_kernel(
             offs_k_split[:, None] * stride_bk + offs_bn[None, :] * stride_bn
         )
 
-        # Create pointers for the scales
-        offs_ks = (pid_k * SPLITK_BLOCK_SIZE) // GROUP_K
+        # Scale column indices
         offs_bsn = offs_bn // GROUP_N
-        b_scale_ptrs = (
-            b_scale_ptr + offs_ks * stride_bscale_k + offs_bsn * stride_bscale_n
-        )
-        offs_ks_step = BLOCK_SIZE_K // GROUP_K
 
         acc_dtype = tl.float32 if c_ptr.type.element_ty != tl.int8 else tl.int32
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
 
+        k_start = pid_k * num_k_iter
         k_end = (pid_k + 1) * num_k_iter
         if not EVEN_SPLITK:
             # SPLITK_BLOCK_SIZE is rounded up, so the last split can run past K
             k_end = tl.minimum(k_end, tl.cdiv(K, BLOCK_SIZE_K))
-        for k in tl.range(pid_k * num_k_iter, k_end, num_stages=num_stages):
-            # Load the next block of A and B, generate a mask by checking the K dimension.
-            # If it is out of bounds, set it to 0.
-            if EVEN_K:
-                a = tl.load(a_ptrs)
-                b = tl.load(b_ptrs, cache_modifier=cache_modifier)
-            else:
-                a = tl.load(
-                    a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0
-                )
-                b = tl.load(
-                    b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0
-                )
 
-            b_scale = tl.load(b_scale_ptrs)
+        b_other: tl.constexpr = 0 if b_ptr.type.element_ty == tl.int8 else 0.0
 
-            if PREQUANT:
-                a, a_scale = _fp8_quant_op(
-                    a, BLOCK_SIZE_M, BLOCK_SIZE_K, BLOCK_SIZE_K, DTYPE_MAX, DTYPE_MIN
-                )
-                a = a.to(b_ptr.type.element_ty).reshape(BLOCK_SIZE_M, BLOCK_SIZE_K)
-                a_scale = a_scale.reshape(BLOCK_SIZE_M)
-                # Use an explicit FMA. Triton 3.9 does not fuse mul and add by default.
-                accumulator = tl.fma(
-                    tl.dot(a, b), a_scale[:, None] * b_scale[None, :], accumulator
-                )
-            else:
-                b = b.to(a_ptr.type.element_ty)
-                # Use an explicit FMA. Triton 3.9 does not fuse mul and add by default.
-                accumulator = tl.fma(tl.dot(a, b), b_scale[None, :], accumulator)
+        if GROUP_K >= BLOCK_SIZE_K and GROUP_K % BLOCK_SIZE_K == 0:
+            for k in tl.range(k_start, k_end, num_stages=num_stages):
+                # Load the next block of A and B, generate a mask by checking the K dimension.
+                # If it is out of bounds, set it to 0.
+                if EVEN_K:
+                    a = tl.load(a_ptrs)
+                    b = tl.load(b_ptrs, cache_modifier=cache_modifier)
+                else:
+                    k_mask = offs_k < K - k * BLOCK_SIZE_K
+                    a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+                    b = tl.load(
+                        b_ptrs,
+                        mask=k_mask[:, None],
+                        other=b_other,
+                        cache_modifier=cache_modifier,
+                    )
 
-            # Advance the ptrs to the next K block.
-            a_ptrs += BLOCK_SIZE_K * stride_ak
-            b_ptrs += BLOCK_SIZE_K * stride_bk
+                k_group = tl.cast((k * BLOCK_SIZE_K) // GROUP_K, tl.int64)
+                b_scale = tl.load(
+                    b_scale_ptr + k_group * stride_bscale_k + offs_bsn * stride_bscale_n
+                ).to(tl.float32)
 
-            # k_cur = k * BLOCK_SIZE_K // GROUP_K
-            # k_nxt = (k + 1) * BLOCK_SIZE_K // GROUP_K
-            # offs_ks = k_nxt - k_cur
-            b_scale_ptrs += offs_ks_step * stride_bscale_k
+                if PREQUANT:
+                    a, a_scale = _fp8_quant_op(
+                        a,
+                        BLOCK_SIZE_M,
+                        BLOCK_SIZE_K,
+                        BLOCK_SIZE_K,
+                        DTYPE_MAX,
+                        DTYPE_MIN,
+                    )
+                    a = a.to(b_ptr.type.element_ty).reshape(BLOCK_SIZE_M, BLOCK_SIZE_K)
+                    a_scale = a_scale.reshape(BLOCK_SIZE_M)
+                    # Use an explicit FMA. Triton 3.9 does not fuse mul and add by default.
+                    accumulator = tl.fma(
+                        tl.dot(a, b), a_scale[:, None] * b_scale[None, :], accumulator
+                    )
+                else:
+                    b = b.to(a_ptr.type.element_ty)
+                    # Use an explicit FMA. Triton 3.9 does not fuse mul and add by default.
+                    accumulator = tl.fma(tl.dot(a, b), b_scale[None, :], accumulator)
+
+                # Advance the ptrs to the next K block.
+                a_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_ak
+                b_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_bk
+        else:
+            for k in tl.range(k_start, k_end, num_stages=num_stages):
+                k_offs = k * BLOCK_SIZE_K + offs_k
+                if EVEN_K:
+                    a = tl.load(a_ptrs)
+                    b = tl.load(b_ptrs, cache_modifier=cache_modifier)
+                    k_group = (k_offs // GROUP_K).to(tl.int64)
+                    b_scale = tl.load(
+                        b_scale_ptr
+                        + k_group[:, None] * stride_bscale_k
+                        + offs_bsn[None, :] * stride_bscale_n
+                    )
+                else:
+                    k_mask = k_offs < K
+                    a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+                    b = tl.load(
+                        b_ptrs,
+                        mask=k_mask[:, None],
+                        other=b_other,
+                        cache_modifier=cache_modifier,
+                    )
+                    k_group = (tl.minimum(k_offs, K - 1) // GROUP_K).to(tl.int64)
+                    b_scale = tl.load(
+                        b_scale_ptr
+                        + k_group[:, None] * stride_bscale_k
+                        + offs_bsn[None, :] * stride_bscale_n,
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                # Apply per-element group scales in FP32 to prevent FP16 overflow.
+                b_deq = b.to(tl.float32) * b_scale.to(tl.float32)
+                accumulator += tl.dot(a.to(tl.float32), b_deq)
+                a_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_ak
+                b_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_bk
+
+        if ADD_BIAS and (NUM_KSPLIT == 1 or (SKIP_REDUCE and pid_k == 0)):
+            bias = tl.load(bias_ptr + offs_bn).to(tl.float32)
+            accumulator = accumulator + bias[None, :]
 
         c = accumulator.to(c_ptr.type.element_ty)
 
