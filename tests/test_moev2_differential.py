@@ -301,6 +301,8 @@ def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
     "path, shape, options",
     [
         ("a4w4", (2, 7168, 2048, 32, 8), {}),
+        # Above the size the sort zeroes, the row check clears the slots.
+        ("a4w4", (64, 7168, 2048, 32, 8), {}),
         ("a8w4", (8, 7168, 384, 384, 6), {"q_a": "fp8", "interleave": True}),
     ],
 )

@@ -2256,10 +2256,10 @@ def _fused_moe_impl(
         if (
             runtime_stage2_reduce
             and _stage2_override is None
-            and q_dtype_a == dtypes.fp8
+            and q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
             and w1.dtype == dtypes.fp4x2
         ):
-            scratch = moev2_sort.a8w4_sort_scratch(
+            scratch = moev2_sort.fp4_sort_scratch(
                 metadata.stage2, topk_ids, model_dim, dtype, num_local_tokens
             )
         if asm_mode is AsmMoeMode.POST_REDUCE:

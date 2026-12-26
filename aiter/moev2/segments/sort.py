@@ -1006,14 +1006,14 @@ def _empty_bf16(device):
     return torch.empty((0,), dtype=dtypes.bf16, device=device)
 
 
-def a8w4_sort_scratch(
+def fp4_sort_scratch(
     stage2: Callable,
     ids: torch.Tensor,
     model_dim: int,
     dtype: torch.dtype,
     num_local_tokens: torch.Tensor | None,
 ) -> torch.Tensor | None:
-    """Let the ordinary Opus sort zero a small A8W4 reduction buffer in parallel.
+    """Let the ordinary Opus sort zero a small A4W4 or A8W4 reduction buffer.
 
     A separate route check costs more than the writes up to 1 MiB on gfx950.
     The sort clears only local tokens, so leave padded calls to the row check.
@@ -1042,8 +1042,8 @@ class Sorted(NamedTuple):
     (the rank-local ones where the sort wrote them); `moe_buf`: the sort's output buffer
     (empty where no stage accumulates into it); `m_indices`, `reverse_sorted`: the
     auxiliary outputs of `sort.aux`; `out`: the buffer the plan writes its output into
-    (`_sorted` sets it). For small A8W4 reductions `moe_buf` holds `zeroed_routes`
-    instead of the final output."""
+    (`_sorted` sets it). For small A4W4 and A8W4 reductions `moe_buf` holds
+    `zeroed_routes` instead of the final output."""
 
     ids: torch.Tensor
     weights: torch.Tensor
@@ -1162,11 +1162,11 @@ class Sort(Segment):
         scratch = None
         if (
             route_reduce
-            and run.q_dtype_a == dtypes.fp8
+            and run.q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
             and c["w1"].dtype == dtypes.fp4x2
             and c.args.get("comm_fused") is None
         ):
-            scratch = a8w4_sort_scratch(
+            scratch = fp4_sort_scratch(
                 run.metadata.stage2,
                 c["topk_ids"],
                 c.model_dim,

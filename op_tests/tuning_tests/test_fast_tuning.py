@@ -180,7 +180,10 @@ class TestMxfp4ActivationPrecision(unittest.TestCase):
             "multiple of 32",
             self.tuner._unsupported_row_reason(dict(situv2, token=48)),
         )
-        self.assertIn("SiTUv2", self.tuner._unsupported_row_reason(self.row))
+        # The runtime limits only A4W4 to SiTUv2 under EP.
+        self.assertIsNone(self.tuner._unsupported_row_reason(self.row))
+        a4w4 = dict(self.row, q_dtype_a=str(self.moe.dtypes.fp4x2))
+        self.assertIn("SiTUv2", self.tuner._unsupported_row_reason(a4w4))
         self.assertEqual(self.moe.Mxfp4FlydslTuner._stage2_ep_args({}), {})
         ep_data = {"expert_mask": "mask", "topk_ids": "ids"}
         self.assertEqual(
