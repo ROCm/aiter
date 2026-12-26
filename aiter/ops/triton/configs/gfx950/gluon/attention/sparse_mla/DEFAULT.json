@@ -2,5 +2,19 @@
   "_sparse_mla": {
     "BLOCK_K": 64,
     "num_warps": 4
+  },
+  "_sparse_mla_dsv4_prefill": {
+    "BLOCK_M": 64,
+    "BLOCK_K": 64,
+    "num_warps": 8,
+    "M_WARPS": 2,
+    "QK_K_WIDTH": 8,
+    "KV_PAD_2_INTERVAL": 4096,
+    "KV_PAD_2": 16,
+    "KV_PAD_3_INTERVAL": 8192,
+    "KV_PAD_3": 16,
+    "Q_PAD_2_INTERVAL": 4096,
+    "Q_PAD_2": 16,
+    "llvm_fn_attrs": "amdgpu-sched-strategy=max-ilp"
   }
 }
