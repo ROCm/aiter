@@ -98,7 +98,7 @@ def l2norm_bwd_kernel1(
     tl.store(dx + cols, b_dx, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def l2norm_fwd_kernel(
     X,
     Y,
@@ -122,6 +122,10 @@ def l2norm_fwd_kernel(
     ``_L2NORM_FWD_BT=32`` / ``_L2NORM_FWD_NUM_WARPS=4``) rather than
     autotuned: the autotune dispatch + per-NB specialization overhead
     outweighs any tile-size gains for this small kernel.
+
+    ``T`` is in ``do_not_specialize`` because only the row masks use it.
+    Without this, a row count that is not a multiple of 16 (for example
+    8 heads x an odd token count) compiles a second variant during serving.
     """
     xoffset = tl.program_id(0) * BT
     row_idx = xoffset + tl.arange(0, BT)[:, None]
