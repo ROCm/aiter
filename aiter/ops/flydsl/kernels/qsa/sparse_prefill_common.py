@@ -350,7 +350,25 @@ PLATFORMS = {
         max_packed_kv_bytes=64 * 1024 * 1024,
         pack_tokens_per_row=32,
     ),
+    # MI300X: the 80-CU entry with the union/direct routing re-tuned on 304 CUs (BF16 K/V).
+    ("gfx942", 304): Platform(
+        union_fixed=10.0,
+        union_step=3.2,
+        row_step=0.7,
+        route_margin=0.05,
+        direct_fixed=41.0,
+        pack_block=0.0041,
+        direct_cu_step=0.304,
+        union_ratio=4.0,
+        union_min_rows=4096,
+        union_min_rows_per_head=64,
+        wide_tiles_per_cu=1.0,
+        max_packed_kv_bytes=64 * 1024 * 1024,
+        pack_tokens_per_row=0,
+    ),
 }
+# Entries used only by their own CU count, never as the nearest entry of another.
+EXACT_ONLY = {("gfx942", 304)}
 # FP8 K/V (sparse_prefill_*_fp8, by K/V scale layout): route terms fitted on the FP8 kernels'
 # phase timings, synthetic and SGLang-captured selections (median error 3%); the per-tile
 # ratio is the sweep's best with the global route on. Past the packed-KV budget, FP8 direct
@@ -380,15 +398,27 @@ FP8_ROUTES = {
         },
     },
 }
+# MI300X FP8 K/V is not re-tuned: the 80-CU terms, and the 80-CU minimum rows, so FP8
+# routing is as before.
+FP8_ROUTES[("gfx942", 304)] = {
+    scales: {**terms, "union_min_rows": 384}
+    for scales, terms in FP8_ROUTES[("gfx942", 80)].items()
+}
+
 OVERRIDE = "AITER_QSA_PLATFORM"
 
 
 @functools.cache
 def _calibrated() -> tuple:
-    """The PLATFORMS key of this GPU (nearest calibrated CU count of its gfx model); warns
-    once per process for a CU count without its own entry."""
+    """The PLATFORMS key of this GPU (nearest calibrated CU count of its gfx model, an
+    EXACT_ONLY entry only for its own CU count); warns once per process for a CU count
+    without its own entry."""
     gfx, cus = get_gfx_runtime(), get_cu_num()
-    keys = [key for key in PLATFORMS if key[0] == gfx]
+    keys = [
+        key
+        for key in PLATFORMS
+        if key[0] == gfx and (key not in EXACT_ONLY or key[1] == cus)
+    ]
     if not keys:
         raise ValueError(f"QSA sparse attention has no calibration for {gfx}")
     key = min(keys, key=lambda key: abs(key[1] - cus))

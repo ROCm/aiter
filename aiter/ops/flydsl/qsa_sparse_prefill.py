@@ -420,8 +420,9 @@ def flydsl_qsa_sparse_prefill(
     whose union scratch would exceed 4 GiB (millions of rows) runs direct only, so its
     requests may differ from their runs alone. Whether direct reads packed or raw K/V
     (a call-wide budget) does not change the bits. Tuning targets MI308X (gfx942,
-    80 CUs) only: other gfx942 parts log a warning and reuse the 80-CU MI308X
-    settings; plans and routes follow the CU count, performance may not be optimal.
+    80 CUs) and, for BF16 K/V routing, 304-CU gfx942 (MI300X): other gfx942 parts log
+    a warning and reuse the 80-CU MI308X settings; plans and routes follow the CU
+    count, performance may not be optimal.
 
     K/V may also be FP8 (gfx942's E4M3FNUZ, torch.float8_e4m3fnuz: aiter's dtypes.fp8)
     with FP32 dequantization scales k_scale / v_scale, both per token and KV head
