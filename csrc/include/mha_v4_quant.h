@@ -86,12 +86,16 @@ void k_smooth_mean(aiter_tensor_t& out,
 // `has_amax` it already holds maxima that cover the input, as rotate_activation_hd128 writes them,
 // and the scale is the maximum times fp32(1 / dtype_max): the FlyDSL attention all-to-all computes
 // the same scale and must match it bit for bit.
+// A one-element `fold` raises the scale by less than 2x until scale * fold * fold_slope is a power
+// of two; pass an empty tensor to skip it.
 void quantize_per_tensor(aiter_tensor_t& out,
                          aiter_tensor_t& scale,
                          aiter_tensor_t& partial_amax,
                          const aiter_tensor_t& input,
                          bool has_amax,
-                         double dtype_max);
+                         double dtype_max,
+                         const aiter_tensor_t& fold,
+                         double fold_slope);
 
 // Quantize contiguous hd128 BSHD V to native FP8 with one fp32 scale per (batch, head, channel).
 // `partial_amax` (batch * heads, ceil(S / 128), 128) fp32 is the workspace.

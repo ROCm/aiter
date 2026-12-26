@@ -1132,13 +1132,16 @@ __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_amax_kernel(
         partial[blockIdx.x] = local;
 }
 
-// Pass 2, one block: the largest magnitude over dtype_max, or 1 for an all-zero tensor.
+// Pass 2, one block: the largest magnitude over dtype_max, or 1 for an all-zero tensor. `fold`
+// raises it until scale * fold * fold_slope is a power of two, unless that product is not normal.
 __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_scale_kernel(
     float* __restrict__ scale,
     float const* __restrict__ partial,
     const int64_t partials,
     const float dtype_max,
-    const bool by_reciprocal)
+    const bool by_reciprocal,
+    float const* __restrict__ fold,
+    const float fold_slope)
 {
     // The rotation leaves one partial per 8 rows, so whole passes use 16-byte loads.
     constexpr int32_t kUnroll = 8;
@@ -1174,6 +1177,13 @@ __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_scale_kernel(
     float value = by_reciprocal ? local * (1.0f / dtype_max) : local / dtype_max;
     if(!(value > 0.0f))
         value = 1.0f;
+    if(fold != nullptr)
+    {
+        const float factor  = value * *fold * fold_slope;
+        const uint32_t bits = __builtin_bit_cast(uint32_t, factor);
+        if(bits >= 0x00800000u && bits <= 0x7F000000u)
+            value *= __builtin_bit_cast(float, (bits + 0x7FFFFFu) & 0x7F800000u) / factor;
+    }
     *scale = value;
 }
 
@@ -1848,7 +1858,9 @@ void quantize_per_tensor(aiter_tensor_t& out,
                          aiter_tensor_t& partial_amax,
                          const aiter_tensor_t& input,
                          const bool has_amax,
-                         const double dtype_max)
+                         const double dtype_max,
+                         const aiter_tensor_t& fold,
+                         const double fold_slope)
 {
     AITER_CHECK(input.is_gpu(), "input must be on a GPU");
     HipDeviceGuard device_guard(input.device_id);
@@ -1872,6 +1884,14 @@ void quantize_per_tensor(aiter_tensor_t& out,
     AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id &&
                     partial_amax.device_id == input.device_id,
                 "input, out, scale and partial amax must be on the same device");
+    float const* fold_ptr = nullptr;
+    if(fold.numel() > 0)
+    {
+        AITER_CHECK(fold.dtype() == AITER_DTYPE_fp32 && fold.numel() == 1 &&
+                        fold.device_id == input.device_id,
+                    "fold must be one fp32 element on the input's device");
+        fold_ptr = reinterpret_cast<float const*>(fold.data_ptr());
+    }
 
     const hipStream_t stream = aiter::getCurrentHIPStream();
     float* scale_ptr         = reinterpret_cast<float*>(scale.data_ptr());
@@ -1888,7 +1908,9 @@ void quantize_per_tensor(aiter_tensor_t& out,
             partial_ptr,
             static_cast<int64_t>(partial_amax.numel()),
             static_cast<float>(dtype_max),
-            has_amax);
+            has_amax,
+            fold_ptr,
+            static_cast<float>(fold_slope));
         if(blocks == 0)
             return;
         if(out.dtype() == AITER_DTYPE_i8)
