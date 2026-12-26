@@ -78,11 +78,33 @@ EP16_SPLIT_AFTER = 2048
 # collective: a layer can fail to place one of its weights on just one rank.
 # The compact X1 exchange, not a host-side lookup, decides whether that
 # layer may move work to another rank. Plain weights retain the stock
-# selection below the staged cutoff. Placed weights use slots followed by
+# selection below the staged cutoff, unless all ranks opt in to the skewed M64
+# schedule before arena sizing. Placed weights use slots followed by
 # the two-CTA STREAM schedule, including uneven DP prefill steps.
 EP4_MAX_TOKENS = 32768
 EP4_SLOTS_TOKENS = 128
 EP4_PREFILL_TOKENS = 8192
+EP4_SKEWED_MIN_TOKENS = 256
+EP4_COMPACT_SMALL_MAX = 512
+EP4_COMPACT_SMALL = dict(  # noqa: C408 - the builder's keyword names
+    tile_m=64,
+    tile_n=256,
+    tile_k=256,
+    num_buffers=2,
+    tile_n2=256,
+    tile_k2=256,
+    num_buffers2=2,
+)
+
+
+def _ep4_skewed(config) -> bool:
+    """Offline hint, not a runtime skew detector. Keep intermediate capacities
+    on their original path: enabling EP4 there would also change M128."""
+    cap = config.geometry.max_tokens_per_rank
+    return os.environ.get("AITER_EP4_SKEWED") == "1" and (
+        EP4_SKEWED_MIN_TOKENS <= cap <= EP4_COMPACT_SMALL_MAX
+        or cap >= EP4_PREFILL_TOKENS
+    )
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -119,9 +141,14 @@ def _dsv_recipe(config, *worlds) -> bool:
 
 
 def _dsv_ep4(config) -> bool:
-    """DSV4.1 Flash at EP4. Plain weights take it from EP4_PREFILL_TOKENS on."""
+    """DSV4.1 Flash at EP4. Plain weights take it from EP4_PREFILL_TOKENS on,
+    or with the skewed-routing hint."""
     loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
-    if loc == "0" and config.geometry.max_tokens_per_rank < EP4_PREFILL_TOKENS:
+    if (
+        loc == "0"
+        and config.geometry.max_tokens_per_rank < EP4_PREFILL_TOKENS
+        and not _ep4_skewed(config)
+    ):
         return False
     return _dsv_recipe(config, 4)
 
@@ -525,6 +552,9 @@ def _compact_tiles(config):
         # prefill. The generic small tile cannot read placed weights. Use
         # the M128 reader on every rank; never dispatch on local row counts.
         return (COMPACT_TILES[-1],)
+    if _dsv_ep4(config) and _ep4_skewed(config):
+        # Two K256 stages of both GEMMs fit beside the producer at three CTAs/CU.
+        return ((EP4_COMPACT_SMALL_MAX, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
     if config.world_size == 16 and _dsv_stream(config):
@@ -607,6 +637,11 @@ def slots_tokens(config) -> int:
             (config.hidden_dim, config.geometry.inter_dim, config.world_size),
             SLOTS_RECV,
         )
+        if _ep4_skewed(config) and _dsv_ep4(config):
+            # Plain EP4: compact M64 (3 CTAs/CU) beats slots at 256-512
+            # tokens/rank for Zipf(1), but not uniform. The shared receive
+            # bound selects the path; never inspect local routing in forward.
+            recv = min(recv, config.world_size * (EP4_SKEWED_MIN_TOKENS - 1))
     else:
         recv = by_shape(
             SLOTS_RECV_PLACED,
@@ -819,6 +854,15 @@ def compact_variants(config) -> list:
         layout = "plain" if iod_placement_reason() is None else "iod"
         for _, _, tile, ctas in out:
             if stream_reason(config, tile, ctas) is None:
+                # Reuse only the M64 tile, not the placed EP4 close protocol.
+                # The generic STREAM path retains its all-peer reduce gate.
+                if (
+                    ep4
+                    and layout == "plain"
+                    and tile["tile_m"] == 64
+                    and _ep4_skewed(config)
+                ):
+                    continue
                 tile["ep4"] = layout
                 if (
                     ep4
@@ -1190,6 +1234,16 @@ def compact_row_regions() -> tuple:
     return "disp_out", "ep_rowmap"
 
 
+def slots_row_regions(config) -> tuple:
+    """slots' wire rows and rowmap: compact's when the instance has it, else
+    its own. A rank writes a peer's rows only after its own previous launch
+    ended, which needed that peer's close (the staged combine: its GEMM2),
+    past the peer's last read of them, whichever layout that launch had."""
+    if compact_reason(config) is None:
+        return compact_row_regions()
+    return "slots_rows", "slots_rowmap"
+
+
 def wire_row(config) -> int:
     h = config.hidden_dim
     return (h // 2 + h // 32 + 127) // 128 * 128
@@ -1200,9 +1254,10 @@ def slots_regions(config) -> dict:
     if slots_reason(config) is not None:
         return {}
     epr, cap = config.experts_per_rank, slots_cap(config)
+    rows, rowmap = slots_row_regions(config)
     regions = {
-        "slots_rows": epr * cap * wire_row(config),
-        "slots_rowmap": epr * cap * 8,
+        rows: epr * cap * wire_row(config),
+        rowmap: epr * cap * 8,
     }
     for i in range(len(slots_variants(config))):
         regions[slots_ctl_region(i)] = ctl_arena_bytes(

@@ -112,6 +112,7 @@ def make_megakernel(
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
+    next_eps=None,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -140,6 +141,10 @@ def make_megakernel(
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
     ``external_add``: read one already-ready BF16 plane from ``sh_out``.
     It participates only in the reduce, never in shared task scheduling.
+    ``next_eps`` (compile-time; None = off): the reduce also adds the residual
+    ``sh_x`` and RMS-normalizes with the weight ``sh_x_scale``, writing the new
+    residual to ``sh_w1`` and the normalized rows to ``sh_w1_scale`` instead of
+    ``addr_out`` (protocol.reduce_norm). Not with shared_experts.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
     A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
@@ -342,6 +347,8 @@ def make_megakernel(
     )
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
+    if next_eps is not None and (SE or H % 1024):
+        raise ValueError("next_eps needs hidden % 1024 == 0 and no shared_experts")
     sh_kw = {"SE": SE, "RED_SHARED": SE + int(external_add)}
     if SE:
         SH_TM, SH_TN = SH_TILE[0], SH_TILE[1]
@@ -485,6 +492,17 @@ def make_megakernel(
         or GATE_S + 256 * protocol.GATE_STRIDE + DEST_STRIDE > GATE_R
     ):
         raise ValueError("EP4 reservations exceed the unused slots send gates")
+    # Unplaced DSV4.1 EP4 slots: one remote reservation per hot expert run
+    # (dispatch_slots.reserve_runs).
+    RUN_RESERVE = bool(
+        (npes, H, I, E, EPR, K) == (4, 5120, 2304, 384, 96, 6)
+        and not (COMPACT or EP4 or SE)
+        and G % 128 == 0
+        and G >= 256
+        and 256 <= CAP
+        and CAP * K
+        <= dispatch_slots.RESERVE_ROUNDS * (G - dispatch_slots.RESERVE_CTAS) * 4
+    )
     PHASE = bool(
         EP4
         and ep4_predecoded
@@ -609,6 +627,7 @@ def make_megakernel(
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
             ("ep", EARLY, 1),
+            ("rr", int(RUN_RESERVE), 0),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
             ("li", int(lds_interleave2), 0),
@@ -623,6 +642,8 @@ def make_megakernel(
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
         GROUP_RESERVE=GROUP_RESERVE,
+        RUN_RESERVE=RUN_RESERVE,
+        NEXT_EPS=None if next_eps is None else float(next_eps),
         PHASE=PHASE,
         HALF=HALF,
         SHORT=SHORT,
@@ -879,10 +900,14 @@ def make_megakernel(
         # STREAM: a producer's ring, mailboxes and segment table share the
         # GEMM arena, which grows to hold them.
         ARENA_LDS = max(ARENA, PROD_LDS) if STREAM else ARENA
+        if RUN_RESERVE:
+            ARENA_LDS = max(ARENA_LDS, dispatch_slots.reserve_lds(E, CAP * K))
         if SPLIT:
             ARENA_LDS = max(ARENA_LDS, shard["lds"])
         sh_up = sh_down = None
         sh_sfx = "_shadd" if external_add else ""
+        if next_eps is not None:
+            sh_sfx += "_norm"
         if SE:
             sh_up, sh_down, sh_sfx, sh_arena = shared.build_shared_tasks(
                 experts=SE,
@@ -1067,7 +1092,11 @@ def make_megakernel(
             )
             tok = fx.Int32(i32_tok)
             kc.rsrc_ctl, kc.rsrc_actl, kc.tok = rsrc_ctl, rsrc_actl, tok
+            if const_expr(RUN_RESERVE):
+                sample = dispatch_slots.load_sample(kc, addr_ids)
             kc.gen, kc.par, kc.tag16 = protocol.start(kc)
+            if const_expr(RUN_RESERVE):
+                dispatch_slots.count_sample(kc, sample)
             protocol.bind_protocol(kc)
             if const_expr(SE):
                 shared.bind(kc)
@@ -1093,6 +1122,8 @@ def make_megakernel(
             else:
                 if const_expr(GROUP_RESERVE):
                     dispatch_slots.reserve_grouped(kc, n_routes)
+                if const_expr(RUN_RESERVE):
+                    dispatch_slots.reserve_runs(kc, n_routes)
                 n_mine, n_routes = dispatch_slots.produce(kc, n_mine)
             if const_expr(EARLY and not GROUP_RESERVE):
                 dispatch_slots.signal_reserved(kc, n_mine, n_routes)
