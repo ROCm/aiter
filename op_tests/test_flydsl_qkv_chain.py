@@ -488,6 +488,13 @@ def _insert(qkv, aux, cs, pos, slot, kv, ix, m, ks, vs):
     q = torch.empty(m, 2048, dtype=torch.bfloat16, device="cuda")
     iq = torch.empty(m, 128, dtype=dtypes.fp8, device="cuda")
     pages = kv.view(NB, -1)
+    parked = getattr(front._STATE, "deferred", None)
+    # the capability query takes the call and leaves a parked front parked
+    assert aiter.fused_qknorm_idxrqknorm_supports(
+        qkv, aux[0], aux[1], cs, pos, 16, 1, 64, 1e-6, aux[2], aux[3], 1, slot, pages, pages, ix, 128,
+        q, iq, slot, kv_cache_dtype="nvfp4", index_cache_dtype="nvfp4", k_scale=ks, v_scale=vs,
+    )  # fmt: skip
+    assert getattr(front._STATE, "deferred", None) is parked
     aiter.fused_qknorm_idxrqknorm(
         qkv, aux[0], aux[1], cs, pos, 16, 1, 64, 1e-6, aux[2], aux[3], 1, slot, pages, pages, ix, 128,
         q, iq, slot, kv_cache_dtype="nvfp4", index_cache_dtype="nvfp4", k_scale=ks, v_scale=vs,
