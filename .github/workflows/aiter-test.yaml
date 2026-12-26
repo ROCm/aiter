@@ -330,6 +330,45 @@ jobs:
         with:
           image: ${{ matrix.docker_image }}
 
+      - name: Restore pip cache
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: restore_pip_cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: .aiter-pip-cache
+          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-
+            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-
+
+      - name: Start Aiter build container
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: build_container
+        env:
+          DOCKER_IMAGE: ${{ matrix.docker_image }}
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          container="aiter_wheel_build_${{ matrix.python_version }}"
+          image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
+          echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
+          echo "container=${container}" >> "$GITHUB_OUTPUT"
+          docker rm -f "${container}" >/dev/null 2>&1 || true
+          mkdir -p "${WORKSPACE}/.aiter-pip-cache"
+          rm -f "${WORKSPACE}/.aiter-build-deps-ready"
+          docker run -dt --pull=never \
+            --network=host \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
+            -v "${WORKSPACE}:/workspace" \
+            -v "${WORKSPACE}/.aiter-pip-cache:/root/.cache/pip" \
+            -w /workspace \
+            --name "${container}" \
+            "${DOCKER_IMAGE}" \
+            sleep infinity
+
       # Hash what the compiled modules are built from: the sources the prebuild
       # generates and its compile commands (a fresh copy for each target
       # list), the files the compiler may read, and the build container
@@ -344,27 +383,27 @@ jobs:
         env:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
           WORKSPACE: ${{ github.workspace }}
+          CONTAINER: ${{ steps.build_container.outputs.container }}
+          IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
         run: |
           set -euo pipefail
           rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash .aiter-codegen.json
-          image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
-          echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
-          docker run --rm --pull=never \
-            --network=host \
+          docker exec \
             -e GPU_ARCHS="${GPU_ARCH_LIST}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
-            -v "${WORKSPACE}:/workspace" \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
-            "${DOCKER_IMAGE}" \
+            "${CONTAINER}" \
             bash -lc '
               set -euo pipefail
               # The checkout and its submodules belong to the runner user.
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
+              touch .aiter-build-deps-ready
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
               python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
               python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
-            ' _ "${DOCKER_IMAGE}" "${image_id}"
+            ' _ "${DOCKER_IMAGE}" "${IMAGE_ID}"
           hash="$(cat .aiter-build-input.hash)"
           if ! [[ "${hash}" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::warning::No build-input hash: ${hash}"
@@ -397,24 +436,29 @@ jobs:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
           GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           WORKSPACE: ${{ github.workspace }}
-          IMAGE_ID: ${{ steps.build_inputs.outputs.image_id }}
+          IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
+          CONTAINER: ${{ steps.build_container.outputs.container }}
           # 0 when the compiled modules were taken from a main wheel: package only.
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
-          docker run --rm --pull=never \
-            --network=host \
+          skip_build_deps=0
+          if [ -f .aiter-build-deps-ready ]; then
+            skip_build_deps=1
+          fi
+          docker exec \
             -e AITER_PREBUILD_MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
             -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
+            -e AITER_CI_SKIP_BUILD_DEPS="${skip_build_deps}" \
             -e AITER_CI_IMAGE="${DOCKER_IMAGE}" \
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
             -e AITER_CI_CHECK_CODEGEN="${BUILD_INPUT_HASH:+1}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
-            -v "${WORKSPACE}:/workspace" \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
-            "${DOCKER_IMAGE}" \
+            "${CONTAINER}" \
             bash -lc '
               git config --global --add safe.directory /workspace &&
               bash .github/scripts/aiter_wheel_build.sh
@@ -597,6 +641,20 @@ jobs:
           cp dist/*.whl aiter_wheels/
           ls -lh aiter_wheels
 
+      - name: Normalize pip cache permissions
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        run: |
+          docker exec "${{ steps.build_container.outputs.container }}" \
+            bash -lc 'chmod -R a+rwX /workspace/.aiter-pip-cache || true' || true
+
+      - name: Save pip cache
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .aiter-pip-cache
+          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
+
       - name: Save Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
@@ -661,6 +719,10 @@ jobs:
           # written by the "Docker login" step so they do not outlive this job
           # (SEC-00837 / ROCM-26712).
           docker logout || true
+
+      - name: Cleanup Aiter build container
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        run: docker rm -f "${{ steps.build_container.outputs.container }}" || true
 
   upload_s3_manifest:
     if: ${{ always() && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && needs.build_aiter_wheels.result == 'success' }}
