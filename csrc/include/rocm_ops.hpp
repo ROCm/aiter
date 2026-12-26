@@ -139,7 +139,9 @@ namespace py = pybind11;
           py::arg("out"),                                \
           py::arg("input"),                              \
           py::arg("scale"),                              \
-          py::arg("limit") = 0.0f);                      \
+          py::arg("limit") = 0.0f,                       \
+          py::arg("double_bf16_round") = false,          \
+          py::arg("floor_1e30") = false);                \
     m.def("silu_and_mul_quant",                          \
           &aiter::silu_and_mul_quant,                    \
           "Fused silu_and_mul with per-group "           \
@@ -2912,7 +2914,10 @@ namespace py = pybind11;
           py::arg("group_size")    = 0,      \
           py::arg("shuffle_scale") = false,  \
           py::arg("gemma_norm") = false,     \
-          py::arg("scale_layout_m32k4") = false); \
+          py::arg("scale_layout_m32k4") = false, \
+          py::arg("out_unquantized") = std::nullopt, \
+          py::arg("bf16_input_quant") = false, \
+          py::arg("floor_1e30") = false); \
     m.def("add_rmsnorm",                     \
           &aiter::add_rmsnorm,               \
           py::arg("out"),                    \

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "aiter_tensor.h"
+#include <optional>
 
 namespace aiter {
 
@@ -15,8 +16,11 @@ void add_rmsnorm_quant(aiter_tensor_t& out,
                        double epsilon,
                        int group_size          = 0,
                        bool shuffle_scale      = false,
-                       bool gemma_norm         = false,
-                       bool scale_layout_m32k4 = false);
+                       bool gemma_norm                               = false,
+                       bool scale_layout_m32k4                       = false,
+                       std::optional<aiter_tensor_t> out_unquantized = std::nullopt,
+                       bool bf16_input_quant                         = false,
+                       bool floor_1e30                               = false);
 
 void add_rmsnorm(aiter_tensor_t& out,
                  aiter_tensor_t& input,

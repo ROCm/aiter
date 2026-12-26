@@ -11,9 +11,11 @@
 #include "aiter_stream.h"
 #include "aiter_tensor.h"
 #include "mx_quant_utils.h"
+#include "mxfp8_group32_store.h"
 #include "quant_amax_floor.h"
 #include "rocprim/rocprim.hpp"
 #include <limits>
+#include <optional>
 
 namespace aiter {
 
@@ -323,7 +325,7 @@ inline void launch(void* out, const void* x, const void* w, float eps, int64_t m
 // MXFP8 ASM GEMM A-scale layout (shuffle_mxfp8fp4_scale bytes),
 //     scale[(row / 32) * n + (g / 4) * 128 + (row % 32) * 4 + g % 4],
 // and the grid is padded to a multiple of 32 rows whose blocks only write the pad scales (0x7F).
-template <typename DTYPE_I, typename DTYPE_O, int BlockSize, int thread_data_size, bool ADD_RESIDUAL=true, bool FUSE_QUANT=true, bool interleave = false, int num_row = 1, bool scale_m32k4 = false>
+template <typename DTYPE_I, typename DTYPE_O, int BlockSize, int thread_data_size, bool ADD_RESIDUAL=true, bool FUSE_QUANT=true, bool interleave = false, int num_row = 1, bool scale_m32k4 = false, bool OUTPUT_UNQUANT = false, bool BF16_INPUT_QUANT = false, bool FLOOR_1E30 = false>
 __global__ void add_rmsnorm_quant_kernel(
     DTYPE_O* out,
     DTYPE_I* residual_out,
@@ -341,7 +343,9 @@ __global__ void add_rmsnorm_quant_kernel(
     int out_stride,
     int group_size,
     bool shuffle_scale=false,
-    bool emit_e8m0_scale=false)
+    bool emit_e8m0_scale=false,
+    DTYPE_I* out_unquantized=nullptr,
+    int64_t out_unquantized_stride=0)
     {
         static constexpr int32_t load_chunk_bytes = sizeof(DTYPE_I) * thread_data_size % 16 == 0 ? 16 : 8;
         static_assert(thread_data_size * sizeof(DTYPE_I) % load_chunk_bytes == 0, "thread_data_size * sizeof(DTYPE_I) must be a multiple of load_chunk_bytes");
@@ -521,7 +525,71 @@ __global__ void add_rmsnorm_quant_kernel(
 
             if constexpr(FUSE_QUANT)
             {
-                float thread_max = aiter::kAmaxFloor;
+                bool handled_bf16_group32 = false;
+                if constexpr(BF16_INPUT_QUANT)
+                {
+                    vec_i rounded_i;
+                    #pragma unroll
+                    for(int i = 0; i < thread_data_size; i++)
+                    {
+                        rounded_i[i] = opus::cast<DTYPE_I>(thread_data_float[i]);
+                    }
+                    if constexpr(OUTPUT_UNQUANT)
+                    {
+                        DTYPE_I* out_u_ptr = out_unquantized + idx * static_cast<int64_t>(out_unquantized_stride);
+                        auto buffer_out_u = opus::make_gmem<DTYPE_I>(out_u_ptr, oob_i * sizeof(DTYPE_I));
+                        store_vector<DTYPE_I, DTYPE_I, thread_data_size, load_aux, interleave, interleave_size, num_load_inst, DTYPE_I>(buffer_out_u, rounded_i, row_offset);
+                    }
+#if defined(__gfx950__)
+                    if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t> &&
+                                 std::is_same_v<DTYPE_O, opus::fp8_t> &&
+                                 thread_data_size == 8 && !scale_m32k4 && !interleave)
+                    {
+                        static_assert(num_load_inst == 1, "store_mxfp8_group32 expects one 8-elem chunk per lane");
+                        const int scaleN = n / 32;
+                        auto codes = opus::make_gmem<uint8_t>(
+                            reinterpret_cast<uint8_t*>(out_ptr), oob_o * sizeof(uint8_t));
+                        auto scales = opus::make_gmem<uint8_t>(
+                            reinterpret_cast<uint8_t*>(scale) + idx * static_cast<int64_t>(scaleN),
+                            scaleN * sizeof(uint8_t));
+                        aiter::store_mxfp8_group32<1, FLOOR_1E30>(codes, scales, rounded_i, row_offset, n);
+                        handled_bf16_group32 = true;
+                    }
+#endif
+                    if(!handled_bf16_group32)
+                    {
+                        if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t> &&
+                                     (thread_data_size % 2 == 0))
+                        {
+                            // Bit-cast whole vector via uint32 pairs (avoids HIP-Clang
+                            // ext_vector subscript bit_cast bug and blocks -ffast-math
+                            // from eliding the float->bf16->float round-trip).
+                            using u32_vec_t = opus::vector_t<unsigned, thread_data_size / 2>;
+                            const auto words = __builtin_bit_cast(u32_vec_t, rounded_i);
+                            #pragma unroll
+                            for(int k = 0; k < thread_data_size / 2; k++)
+                            {
+                                const unsigned w = words[k];
+                                float lo = __uint_as_float(w << 16);
+                                float hi = __uint_as_float(w & 0xffff0000u);
+                                asm volatile("" : "+v"(lo), "+v"(hi));
+                                thread_data_float[2 * k]     = lo;
+                                thread_data_float[2 * k + 1] = hi;
+                            }
+                        }
+                        else
+                        {
+                            #pragma unroll
+                            for(int i = 0; i < thread_data_size; i++)
+                            {
+                                thread_data_float[i] = static_cast<float>(rounded_i[i]);
+                            }
+                        }
+                    }
+                }
+                if(!handled_bf16_group32)
+                {
+                float thread_max = (BF16_INPUT_QUANT && FLOOR_1E30) ? 1e-30f : aiter::kAmaxFloor;
                 if constexpr(thread_data_size % 2 == 0)
                 {
                     for(int i = 0; i < thread_data_size; i += 2)
@@ -560,8 +628,12 @@ __global__ void add_rmsnorm_quant_kernel(
                     {
                         constexpr aiter::MxDtype kMxDtype =
                             is_fp4_out ? aiter::MxDtype::FP4_E2M1 : aiter::kHwFp8MxDtype;
-                        quant_scale =
-                            aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, kMxDtype>(max);
+                        if constexpr(BF16_INPUT_QUANT)
+                            quant_scale = aiter::mxfp8_cap_scale(
+                                aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, kMxDtype>(max));
+                        else
+                            quant_scale =
+                                aiter::fp_f32_to_e8m0_scale<aiter::kDefaultMxScaleRoundMode, kMxDtype>(max);
                     }
                     else
                     {
@@ -612,7 +684,9 @@ __global__ void add_rmsnorm_quant_kernel(
                         }
                     }
                 }
-                if constexpr(!std::is_same_v<DTYPE_O, opus::fp4_t>)
+                constexpr bool use_divisor = BF16_INPUT_QUANT;
+                constexpr bool fp8_noclamp = BF16_INPUT_QUANT && !FLOOR_1E30;
+                if constexpr(!std::is_same_v<DTYPE_O, opus::fp4_t> && !use_divisor)
                 {
                     asm volatile("v_rcp_f32 %0, %1" : "=v"(quant_scale) : "v"(quant_scale));
                     // quant_scale = 1.0f / quant_scale;
@@ -620,7 +694,8 @@ __global__ void add_rmsnorm_quant_kernel(
                 float& inverted_scale = quant_scale;
                 
                 int store_row_offset = std::is_same_v<DTYPE_O, opus::fp4_t>? row_offset / 2 : row_offset;
-                store_vector<DTYPE_O_STORE, float, thread_data_size, RT, interleave, interleave_size, num_load_inst, DTYPE_O>(buffer_out, thread_data_float, store_row_offset, inverted_scale);
+                store_vector<DTYPE_O_STORE, float, thread_data_size, RT, interleave, interleave_size, num_load_inst, DTYPE_O, use_divisor, fp8_noclamp>(buffer_out, thread_data_float, store_row_offset, inverted_scale);
+                }
             }
             else
             {
@@ -797,6 +872,42 @@ __global__ void add_rmsnorm_quant_kernel(
         return t;
     }
 
+    template <int BlockSize, int thread_data_size, bool OUTPUT_UNQUANT, bool FLOOR_1E30>
+    static inline void launch_add_rmsnorm_quant_bf16_g32(
+        aiter_tensor_t& out,
+        aiter_tensor_t& residual_out,
+        aiter_tensor_t& scale,
+        aiter_tensor_t& input,
+        aiter_tensor_t& residual_in,
+        aiter_tensor_t& weight,
+        double epsilon,
+        bool gemma_norm,
+        int m,
+        int n,
+        int input_stride,
+        int residual_in_stride,
+        int residual_out_stride,
+        int out_stride,
+        opus::bf16_t* out_unquantized,
+        int64_t out_unquantized_stride,
+        hipStream_t stream)
+    {
+        dim3 grid(m);
+        dim3 block(BlockSize);
+        add_rmsnorm_quant_kernel<opus::bf16_t, opus::fp8_t, BlockSize, thread_data_size,
+                                 true, true, false, 1, false,
+                                 OUTPUT_UNQUANT, true, FLOOR_1E30><<<grid, block, 0, stream>>>(
+            reinterpret_cast<opus::fp8_t*>(out.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(residual_out.data_ptr()),
+            reinterpret_cast<float*>(scale.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(input.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(residual_in.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(weight.data_ptr()),
+            epsilon, gemma_norm, m, n,
+            input_stride, residual_in_stride, residual_out_stride, out_stride,
+            32, false, true, out_unquantized, out_unquantized_stride);
+    }
+
     void add_rmsnorm_quant(
         aiter_tensor_t& out,
         aiter_tensor_t& input,
@@ -808,19 +919,30 @@ __global__ void add_rmsnorm_quant_kernel(
         int group_size = 0,
         bool shuffle_scale = false,
         bool gemma_norm = false,
-        bool scale_layout_m32k4 = false
+        bool scale_layout_m32k4 = false,
+        std::optional<aiter_tensor_t> out_unquantized_opt = std::nullopt,
+        bool bf16_input_quant = false,
+        bool floor_1e30 = false
     )
     {
         // A failed check has to reach Python as an exception, not abort() the
         // interpreter: this is the binding boundary, so flip throw mode here.
         aiter_detail::AiterThrowGuard throw_guard;
-        int n = input.size(1);
-        int m = input.numel() / n;
-        check_row_words(__func__, input, out, n);
-        int input_stride = input.stride(0);
-        int residual_in_stride = residual_in.stride(0);
-        int residual_out_stride = residual_out.stride(0);
-        int out_stride = out.stride(0);
+        AITER_CHECK(input.is_gpu(), __func__, " input must be on a GPU");
+        AITER_CHECK(input.dim() == 2 && input.size(1) > 0, __func__,
+                    " input must be 2D with positive hidden size");
+        AITER_CHECK(out.is_gpu() && out.device_id == input.device_id &&
+                        residual_in.is_gpu() && residual_in.device_id == input.device_id &&
+                        residual_out.is_gpu() && residual_out.device_id == input.device_id &&
+                        weight.is_gpu() && weight.device_id == input.device_id &&
+                        scale.is_gpu() && scale.device_id == input.device_id,
+                    __func__, " all tensors must be on the input GPU");
+        const int64_t n64 = input.size(1);
+        const int64_t m64 = input.size(0);
+        const int64_t input_stride64 = input.stride(0);
+        const int64_t residual_in_stride64 = residual_in.stride(0);
+        const int64_t residual_out_stride64 = residual_out.stride(0);
+        const int64_t out_stride64 = out.stride(0);
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -829,6 +951,246 @@ __global__ void add_rmsnorm_quant_kernel(
         const bool emit_e8m0_scale = scale.element_size() == 1;
         AITER_CHECK(!emit_e8m0_scale || group_size != 0, __func__,
                     " e8m0 byte scale requires group_size != 0");
+        if(out_unquantized_opt.has_value() || bf16_input_quant || floor_1e30)
+        {
+            const bool output_unquant = out_unquantized_opt.has_value();
+            AITER_CHECK(!floor_1e30 || bf16_input_quant, __func__,
+                        " floor_1e30 requires bf16_input_quant=true");
+            AITER_CHECK(!output_unquant || bf16_input_quant, __func__,
+                        " out_unquantized requires bf16_input_quant=true");
+            // Cached per device: get_gpu_arch() re-queries the driver on every call.
+            static SynchronizedCache<int, bool> is_gfx950_cache;
+            const bool is_gfx950 = is_gfx950_cache.get_or_create(
+                input.device_id, []() { return get_gpu_arch() == "gfx950"; });
+            AITER_CHECK(is_gfx950, __func__, " bf16_input_quant requires gfx950");
+            constexpr int64_t max_int = std::numeric_limits<int>::max();
+            AITER_CHECK(m64 >= 0 && m64 <= max_int, __func__,
+                        " row count must fit in non-negative int");
+            AITER_CHECK(n64 > 0 && n64 <= max_int && n64 % 32 == 0 && n64 <= 8192, __func__,
+                        " bf16_input_quant requires 0 < n <= 8192 and n % 32 == 0");
+            AITER_CHECK(input.dtype() == AITER_DTYPE_bf16, __func__,
+                        " bf16_input_quant requires bf16 input");
+            AITER_CHECK(out.dtype() == AITER_DTYPE_fp8, __func__,
+                        " bf16_input_quant requires fp8 out");
+            AITER_CHECK(residual_in.dtype() == AITER_DTYPE_bf16 &&
+                            residual_out.dtype() == AITER_DTYPE_bf16 &&
+                            weight.dtype() == AITER_DTYPE_bf16,
+                        __func__, " bf16_input_quant requires bf16 residual_in, residual_out, and weight");
+            AITER_CHECK(scale.dtype() == AITER_DTYPE_fp8_e8m0 || scale.dtype() == AITER_DTYPE_u8,
+                        __func__, " bf16_input_quant requires e8m0 or uint8 scale");
+            AITER_CHECK(group_size == 32, __func__,
+                        " bf16_input_quant requires group_size == 32");
+            AITER_CHECK(!shuffle_scale, __func__,
+                        " bf16_input_quant does not support shuffle_scale=true");
+            AITER_CHECK(!scale_layout_m32k4, __func__,
+                        " bf16_input_quant does not support scale_layout_m32k4=true");
+            AITER_CHECK(out.dim() == 2 && out.size(0) == m64 && out.size(1) == n64 &&
+                            residual_in.dim() == 2 && residual_in.size(0) == m64 &&
+                            residual_in.size(1) == n64 &&
+                            residual_out.dim() == 2 && residual_out.size(0) == m64 &&
+                            residual_out.size(1) == n64 &&
+                            weight.dim() == 1 && weight.size(0) == n64 &&
+                            scale.dim() == 2 && scale.size(0) == m64 && scale.size(1) == n64 / 32,
+                        __func__, " operand shape mismatch");
+            AITER_CHECK((m64 == 0 || (input.stride(1) == 1 && out.stride(1) == 1 &&
+                                      residual_in.stride(1) == 1 && residual_out.stride(1) == 1)) &&
+                            weight.is_contiguous() && scale.is_contiguous(),
+                        __func__, " operands must be last-dim contiguous (weight and scale contiguous)");
+            AITER_CHECK(m64 <= 1 || (out_stride64 >= n64 && residual_out_stride64 >= n64),
+                        __func__, " output row stride must be >= n");
+            AITER_CHECK(m64 <= 1 || (input_stride64 >= 0 && input_stride64 <= max_int &&
+                                     out_stride64 <= max_int &&
+                                     residual_in_stride64 >= 0 && residual_in_stride64 <= max_int &&
+                                     residual_out_stride64 <= max_int),
+                        __func__, " row strides must fit in non-negative int");
+            if(m64 > 0)
+            {
+                auto is_dword_aligned_ptr = [](const void* ptr) -> bool {
+                    return (reinterpret_cast<uintptr_t>(ptr) % 4) == 0;
+                };
+                auto is_dword_aligned_stride = [&](const aiter_tensor_t& t) -> bool {
+                    return m64 <= 1 || ((t.stride(0) * t.element_size()) % 4) == 0;
+                };
+                AITER_CHECK(is_dword_aligned_ptr(input.data_ptr()) &&
+                                is_dword_aligned_ptr(residual_in.data_ptr()) &&
+                                is_dword_aligned_ptr(weight.data_ptr()) &&
+                                is_dword_aligned_ptr(residual_out.data_ptr()) &&
+                                is_dword_aligned_ptr(out.data_ptr()) &&
+                                is_dword_aligned_stride(input) &&
+                                is_dword_aligned_stride(residual_in) &&
+                                is_dword_aligned_stride(residual_out) &&
+                                is_dword_aligned_stride(out),
+                            __func__, " operands must be 4-byte aligned");
+            }
+            auto byte_span_checked = [&](const aiter_tensor_t& t, const char* name) -> size_t {
+                const int64_t cols = (t.dim() == 1) ? t.size(0) : t.size(1);
+                const int64_t elem = t.element_size();
+                AITER_CHECK(cols >= 0 && elem > 0, __func__, " invalid shape for ", name);
+                const size_t max_bytes = std::numeric_limits<size_t>::max();
+                const size_t ucols = static_cast<size_t>(cols);
+                const size_t uelem = static_cast<size_t>(elem);
+                size_t elems = ucols;
+                if(t.dim() == 2 && m64 > 1)
+                {
+                    const int64_t rs = t.stride(0);
+                    AITER_CHECK(rs >= 0, __func__, " negative row stride for ", name);
+                    const size_t um = static_cast<size_t>(m64 - 1);
+                    const size_t urs = static_cast<size_t>(rs);
+                    AITER_CHECK(urs == 0 || um <= max_bytes / urs, __func__,
+                                " byte span overflow for ", name);
+                    const size_t row_off = um * urs;
+                    AITER_CHECK(row_off <= max_bytes - ucols, __func__,
+                                " byte span overflow for ", name);
+                    elems = row_off + ucols;
+                }
+                AITER_CHECK(elems <= max_bytes / uelem, __func__,
+                            " byte span overflow for ", name);
+                const size_t bytes = elems * uelem;
+                const size_t base = static_cast<size_t>(reinterpret_cast<uintptr_t>(t.data_ptr()));
+                AITER_CHECK(bytes <= max_bytes - base, __func__,
+                            " address range overflow for ", name);
+                return bytes;
+            };
+            auto ranges_overlap = [](const void* a_ptr, size_t a_bytes,
+                                     const void* b_ptr, size_t b_bytes) -> bool {
+                if(a_bytes == 0 || b_bytes == 0)
+                    return false;
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(a_ptr);
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(b_ptr);
+                return (a0 <= b0) ? (b0 - a0 < a_bytes) : (a0 - b0 < b_bytes);
+            };
+            auto is_exact_self_alias = [&](const aiter_tensor_t& out_t,
+                                           const aiter_tensor_t& in_t) -> bool {
+                return out_t.data_ptr() == in_t.data_ptr() &&
+                       out_t.dtype() == in_t.dtype() &&
+                       out_t.size(0) == in_t.size(0) &&
+                       out_t.size(1) == in_t.size(1) &&
+                       (m64 == 1 || (out_t.stride(0) == in_t.stride(0) && out_t.stride(0) >= n64));
+            };
+            opus::bf16_t* out_u_ptr = nullptr;
+            int64_t out_u_stride = 0;
+            if(output_unquant)
+            {
+                auto& out_u = out_unquantized_opt.value();
+                AITER_CHECK(out_u.is_gpu() && out_u.device_id == input.device_id,
+                            __func__, " out_unquantized must be on input GPU");
+                AITER_CHECK(out_u.dtype() == AITER_DTYPE_bf16, __func__,
+                            " out_unquantized must be bf16");
+                AITER_CHECK(out_u.dim() == 2 && out_u.size(0) == m64 && out_u.size(1) == n64,
+                            __func__, " out_unquantized shape mismatch");
+                AITER_CHECK(m64 == 0 || out_u.stride(1) == 1, __func__,
+                            " out_unquantized must be last-dim contiguous");
+                AITER_CHECK(m64 <= 1 || (out_u.stride(0) >= n64 && out_u.stride(0) <= max_int),
+                            __func__, " out_unquantized row stride must be in [n, INT_MAX]");
+                if(m64 > 0)
+                {
+                    AITER_CHECK((reinterpret_cast<uintptr_t>(out_u.data_ptr()) % 4) == 0 &&
+                                    (m64 <= 1 || (out_u.stride(0) * out_u.element_size()) % 4 == 0),
+                                __func__, " out_unquantized must be 4-byte aligned");
+                }
+                out_u_ptr = reinterpret_cast<opus::bf16_t*>(out_u.data_ptr());
+                out_u_stride = out_u.stride(0);
+            }
+            if(m64 > 0)
+            {
+                const size_t in_bytes = byte_span_checked(input, "input");
+                const size_t ri_bytes = byte_span_checked(residual_in, "residual_in");
+                const size_t w_bytes = byte_span_checked(weight, "weight");
+                const size_t ro_bytes = byte_span_checked(residual_out, "residual_out");
+                const size_t o_bytes = byte_span_checked(out, "out");
+                const size_t s_bytes = byte_span_checked(scale, "scale");
+                AITER_CHECK(!ranges_overlap(residual_out.data_ptr(), ro_bytes, out.data_ptr(), o_bytes) &&
+                                !ranges_overlap(residual_out.data_ptr(), ro_bytes, scale.data_ptr(), s_bytes) &&
+                                !ranges_overlap(out.data_ptr(), o_bytes, scale.data_ptr(), s_bytes),
+                            __func__, " output tensors must not overlap");
+                AITER_CHECK(!ranges_overlap(residual_out.data_ptr(), ro_bytes, weight.data_ptr(), w_bytes) &&
+                                !ranges_overlap(out.data_ptr(), o_bytes, weight.data_ptr(), w_bytes) &&
+                                !ranges_overlap(scale.data_ptr(), s_bytes, weight.data_ptr(), w_bytes),
+                            __func__, " output tensors must not overlap weight");
+                auto check_out_vs_in = [&](const aiter_tensor_t& out_t, size_t out_bytes,
+                                           const aiter_tensor_t& in_t, size_t in_t_bytes,
+                                           const char* msg) {
+                    AITER_CHECK(!ranges_overlap(out_t.data_ptr(), out_bytes, in_t.data_ptr(), in_t_bytes) ||
+                                    is_exact_self_alias(out_t, in_t),
+                                __func__, msg);
+                };
+                check_out_vs_in(residual_out, ro_bytes, input, in_bytes,
+                                " residual_out must not partially overlap input");
+                check_out_vs_in(residual_out, ro_bytes, residual_in, ri_bytes,
+                                " residual_out must not partially overlap residual_in");
+                check_out_vs_in(out, o_bytes, input, in_bytes, " out must not overlap input");
+                check_out_vs_in(out, o_bytes, residual_in, ri_bytes, " out must not overlap residual_in");
+                check_out_vs_in(scale, s_bytes, input, in_bytes, " scale must not overlap input");
+                check_out_vs_in(scale, s_bytes, residual_in, ri_bytes, " scale must not overlap residual_in");
+                if(output_unquant)
+                {
+                    auto& out_u = out_unquantized_opt.value();
+                    const size_t u_bytes = byte_span_checked(out_u, "out_unquantized");
+                    AITER_CHECK(!ranges_overlap(out_u.data_ptr(), u_bytes, input.data_ptr(), in_bytes) &&
+                                    !ranges_overlap(out_u.data_ptr(), u_bytes, residual_in.data_ptr(), ri_bytes) &&
+                                    !ranges_overlap(out_u.data_ptr(), u_bytes, weight.data_ptr(), w_bytes) &&
+                                    !ranges_overlap(out_u.data_ptr(), u_bytes, residual_out.data_ptr(), ro_bytes) &&
+                                    !ranges_overlap(out_u.data_ptr(), u_bytes, out.data_ptr(), o_bytes) &&
+                                    !ranges_overlap(out_u.data_ptr(), u_bytes, scale.data_ptr(), s_bytes),
+                                __func__,
+                                " out_unquantized must not overlap input, residual_in, weight, residual_out, out, or scale");
+                }
+            }
+            if(m64 == 0)
+                return;
+            const int m = static_cast<int>(m64);
+            const int n = static_cast<int>(n64);
+            const int input_stride = static_cast<int>(input_stride64);
+            const int residual_in_stride = static_cast<int>(residual_in_stride64);
+            const int residual_out_stride = static_cast<int>(residual_out_stride64);
+            const int out_stride = static_cast<int>(out_stride64);
+            auto dispatch_cfg = [&](auto bs_tag, auto tds_tag) {
+                constexpr int BS = decltype(bs_tag)::value;
+                constexpr int TDS = decltype(tds_tag)::value;
+                if(output_unquant)
+                {
+                    if(floor_1e30)
+                        launch_add_rmsnorm_quant_bf16_g32<BS, TDS, true, true>(
+                            out, residual_out, scale, input, residual_in, weight, epsilon, gemma_norm,
+                            m, n, input_stride, residual_in_stride, residual_out_stride, out_stride,
+                            out_u_ptr, out_u_stride, stream);
+                    else
+                        launch_add_rmsnorm_quant_bf16_g32<BS, TDS, true, false>(
+                            out, residual_out, scale, input, residual_in, weight, epsilon, gemma_norm,
+                            m, n, input_stride, residual_in_stride, residual_out_stride, out_stride,
+                            out_u_ptr, out_u_stride, stream);
+                }
+                else
+                {
+                    if(floor_1e30)
+                        launch_add_rmsnorm_quant_bf16_g32<BS, TDS, false, true>(
+                            out, residual_out, scale, input, residual_in, weight, epsilon, gemma_norm,
+                            m, n, input_stride, residual_in_stride, residual_out_stride, out_stride,
+                            out_u_ptr, out_u_stride, stream);
+                    else
+                        launch_add_rmsnorm_quant_bf16_g32<BS, TDS, false, false>(
+                            out, residual_out, scale, input, residual_in, weight, epsilon, gemma_norm,
+                            m, n, input_stride, residual_in_stride, residual_out_stride, out_stride,
+                            out_u_ptr, out_u_stride, stream);
+                }
+            };
+            if(n <= 512)       dispatch_cfg(std::integral_constant<int, 64>{},   std::integral_constant<int, 8>{});
+            else if(n <= 1024) dispatch_cfg(std::integral_constant<int, 128>{},  std::integral_constant<int, 8>{});
+            else if(n <= 2048) dispatch_cfg(std::integral_constant<int, 256>{},  std::integral_constant<int, 8>{});
+            else if(n <= 4096) dispatch_cfg(std::integral_constant<int, 256>{},  std::integral_constant<int, 16>{});
+            else if(n <= 8192) {
+                if(cu_num < 160) dispatch_cfg(std::integral_constant<int, 512>{},  std::integral_constant<int, 16>{});
+                else             dispatch_cfg(std::integral_constant<int, 1024>{}, std::integral_constant<int, 8>{});
+            }
+            return;
+        }
+        int n = n64;
+        int m = m64;
+        check_row_words(__func__, input, out, n);
+        int input_stride = input_stride64;
+        int residual_in_stride = residual_in_stride64;
+        int residual_out_stride = residual_out_stride64;
+        int out_stride = out_stride64;
         if(scale_layout_m32k4)
         {
             check_scale_m32k4(out, scale, group_size, m, n, emit_e8m0_scale);
