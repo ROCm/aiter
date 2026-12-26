@@ -4740,8 +4740,11 @@ def test_mha_v4_gfx1201_sol_tilt(kf, vf, tile, rank):
             sol_tilt=t,
         )
 
-    out, lse = run(tilt)
-    plain, plain_lse = run(None)
+    # Tilt must retain online softmax even when plain Sol-Attn opts into fusion.
+    with mock.patch.dict(os.environ, AITER_MHA_V4_SOL_FUSED_SOFTMAX="1"):
+        out, lse = run(tilt)
+    with mock.patch.dict(os.environ, AITER_MHA_V4_SOL_FUSED_SOFTMAX="0"):
+        plain, plain_lse = run(None)
     torch.testing.assert_close(lse, plain_lse, atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(out[:, :tm, 1], plain[:, :tm, 1], atol=0, rtol=0)
     assert not torch.equal(out[:, :tm, 0], plain[:, :tm, 0])
@@ -4788,6 +4791,96 @@ def test_mha_v4_gfx1201_rotation():
         actual, descale = quantize_fp8_rotated(x, mean)
         assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
         assert torch.equal(descale, scale)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 fused Sol-Attn")
+@parametrize(
+    "tile,fmt,jensen",
+    [
+        ((64, 64), FP8, True),
+        ((64, 64), AttentionFormat.BF16, False),
+        ((256, 64), AttentionFormat.INT8, True),
+        ((256, 128), FP8, False),
+    ],
+)
+def test_mha_v4_gfx1201_fused_sol(tile, fmt, jensen):
+    # Include pooled-only and exact-only rows. One row skips a complete
+    # 64-column bitmap span before the final pooled column.
+    tm, tn = tile
+    torch.manual_seed(119)
+    dtype = {
+        AttentionFormat.BF16: torch.bfloat16,
+        AttentionFormat.INT8: torch.int8,
+        FP8: torch.float8_e4m3fn,
+    }[fmt]
+    q, k, v = [
+        torch.randint(-2, 3, (2, length, 1, 128), device="cuda").to(t)
+        for length, t in (
+            (tm + 1, dtype),
+            (65 * tn, dtype),
+            (65 * tn, torch.float8_e4m3fn),
+        )
+    ]
+    mask = torch.zeros((2, 1, 2, 65), dtype=torch.bool, device=q.device)
+    mask[0, 0, 1] = True
+    mask[1, 0, 0, :64] = True
+    mask[1, 0, 1, 1::3] = True
+    plan = sol_prepare(
+        q,
+        k,
+        v,
+        BLOCK_M=tm,
+        BLOCK_N=tn,
+        num_heads=1,
+        block_attn_mask=mask,
+        k_variance=jensen,
+    )
+    unit = torch.ones(1, device=q.device)
+    per_tensor = AttentionScaleMode.F32_PER_TENSOR
+    mode = AttentionScaleMode.NONE if fmt == AttentionFormat.BF16 else per_tensor
+    scale = 1 / 32
+
+    def run(ordered):
+        return mha_v4_packed(
+            q,
+            k,
+            v,
+            unit,
+            unit,
+            unit,
+            fmt,
+            fmt,
+            FP8,
+            mode,
+            mode,
+            per_tensor,
+            block_tile=tile,
+            softmax_scale=scale,
+            return_lse=True,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            block_bitmap=plan["block_bitmap"],
+            mean_k=plan["mean_k"],
+            mean_v=plan["mean_v"],
+            mean_k_var=plan["mean_k_var"],
+            sorted_dispatch=ordered,
+        )
+
+    with mock.patch.dict(os.environ, AITER_MHA_V4_SOL_FUSED_SOFTMAX="1"):
+        out, lse = run(False)
+        torch.testing.assert_close(run(True), (out, lse), atol=0, rtol=0)
+
+    var = torch.zeros_like(plan["mean_k"], dtype=torch.float32)
+    if jensen:
+        var = plan["mean_k_var"].float() * SOL_ATTN_FP8_VAR_DIVISOR
+    ref, ref_lse = _sol_attn_jensen_ref(
+        q, k, v, mask, plan["mean_k"], plan["mean_v"], tile, scale, (q, var)
+    )
+    # The fused path approximates the exponential and rounds P to E4M3.
+    for actual, expected in zip(out.float(), ref):
+        assert (actual - expected).norm() < 0.06 * expected.norm()
+    torch.testing.assert_close(lse, ref_lse, atol=0.09, rtol=0)
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 sparse fused softmax")

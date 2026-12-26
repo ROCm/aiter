@@ -102,7 +102,9 @@ def build_mha_v4(
     LDS_ELEMS = TILE_ELEMS + V_BASE
     # The transposed E4M3 tile uses byte offsets in a BF16 allocation.
     if FUSED_SOFTMAX:
-        V_BASE = TILE_ELEMS // 2 if SCALED_QK else TILE_ELEMS
+        # The Jensen pass stages BF16 variance even when K is one byte.
+        # Its last wave may still read the tile when the first stages V.
+        V_BASE = TILE_ELEMS // 2 if SCALED_QK and not jensen else TILE_ELEMS
         LDS_ELEMS = V_BASE + (BLOCK_N + 8) * head_dim // 2
     # Each wave loads 16x16 E4M3 fragments, eight bytes per lane.
     NUM_V = BLOCK_N * head_dim // (BLOCK_SIZE * 8)
@@ -432,7 +434,7 @@ def build_mha_v4(
                     )
             return pieces
 
-        def fetch_v(start):
+        def fetch_v(start, pooled=False):
             if const_expr(FUSED_SOFTMAX):
                 result = []
                 for i in range_constexpr(NUM_V):
@@ -446,15 +448,23 @@ def build_mha_v4(
                         + (lane16 // 4 % 2) * 8
                         + (lane16 // 8) * 4
                     )
-                    if const_expr(TAIL_MASK):
-                        tok = (tok < n64).select(tok, fx.Uint64(0))
+                    if const_expr(pooled):
+                        # A pooled row holds one V vector per logical KV block.
+                        tok = (tok < fx.Uint64(cols)).select(tok, fx.Uint64(0))
+                        base = (batch * cols * kv_heads + head // GROUP) * head_dim
+                        src = global_ptr(MeanV, V_DTYPE)
+                    else:
+                        if const_expr(TAIL_MASK):
+                            tok = (tok < n64).select(tok, fx.Uint64(0))
+                        base = kv_base
+                        src = v_ptr
                     addr = (
-                        kv_base
+                        base
                         + tok * (kv_heads * head_dim)
                         + (frag % D_CHUNKS) * 16
                         + klane * 8
                     )
-                    ptr = fx.to_llvm_ptr(fx.add_offset(v_ptr, fx.Int64(addr)))
+                    ptr = fx.to_llvm_ptr(fx.add_offset(src, fx.Int64(addr)))
                     # The LLVM intrinsic returns two packed dwords per lane.
                     result.append(
                         Vec(
@@ -615,7 +625,9 @@ def build_mha_v4(
             else:
                 stage(pieces, 0, VEC_WIDTH, 1, SCALED_QK)
             gpu.barrier()
-            if const_expr(pooled):
+            if const_expr(pooled and FUSED_SOFTMAX):
+                v_pieces = fetch_v(kv_block_start, True)
+            elif const_expr(pooled):
                 v_pieces = fetch(global_ptr(MeanV, V_DTYPE), kv_block_start, True)
             elif const_expr(SPARSE):
                 v_pieces = fetch_v(kv_block_start)
@@ -901,7 +913,7 @@ def build_mha_v4(
                 result = yield advance(state, kv_block_start, False)
 
             if const_expr(SOL):
-                # The second pass continues the exact pass's online softmax.
+                # The second pass continues the exact pass's row state.
                 end = (valid & (count == cols)).select(fx.Int64(0), cols)
                 for start, state in range(
                     fx.Int64(0), end, fx.Int64(BLOCK_N), init=result

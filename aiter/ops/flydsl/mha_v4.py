@@ -200,15 +200,16 @@ def _launch_mha_v4_bf16(
         or (not fp8_v and 1536 <= n <= 75600)
         or (q_tile == 64 and 4096 <= n <= 8192)
     )
-    # Keep the dense opt-in independent of the sparse accuracy tradeoff.
-    fused_flag = (
-        "AITER_MHA_V4_SPARSE_FUSED_SOFTMAX"
-        if lut is not None
-        else "AITER_MHA_V4_FUSED_SOFTMAX"
-    )
+    # Opt in per mode because their approximation errors differ.
+    if pooled is not None:
+        fused_flag = "AITER_MHA_V4_SOL_FUSED_SOFTMAX"
+    elif lut is not None:
+        fused_flag = "AITER_MHA_V4_SPARSE_FUSED_SOFTMAX"
+    else:
+        fused_flag = "AITER_MHA_V4_FUSED_SOFTMAX"
     fused_softmax = (
         fp8_v
-        and pooled is None
+        and tilt_shift is None
         and not range_cols
         and kv_splits == 1
         and seqlens_k is None
@@ -220,7 +221,12 @@ def _launch_mha_v4_bf16(
     # smaller workgroups can reuse LDS for both K and V.
     if fused_softmax and lut is not None:
         # A workgroup must not span two logical mask rows.
-        width = 32 if q_tile == 64 and (not scaled_qk or n >= 24576) else 64
+        width = (
+            32
+            if mean_k_var is not None
+            or (q_tile == 64 and (not scaled_qk or n >= 24576))
+            else 64
+        )
         tile = (min(q_tile, 128 if n % 64 else 256), width, 16, 2)
     elif fused_softmax:
         tile = (128 if n % 64 else 256, 64, 16, 2)

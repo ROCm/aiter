@@ -20,8 +20,15 @@ cases keep their existing kernels.
 For block-sparse BSHD, use `AITER_MHA_V4_SPARSE_FUSED_SOFTMAX=1` separately.
 The same operand and head restrictions apply. Each mask row starts at its
 first selected key block. Empty rows return zero output and negative infinite
-LSE. The 64x64, 256x64 and 256x128 masks are supported. Sol-Attn keeps
-online softmax.
+LSE. The 64x64, 256x64 and 256x128 masks are supported. The sparse flag does
+not change Sol-Attn.
+
+Set `AITER_MHA_V4_SOL_FUSED_SOFTMAX=1` separately for Sol-Attn with
+the same formats and block sizes. The selected tokens and pooled columns
+share a single running softmax. Each pooled column contributes the mass
+of the block it represents. The bitmap excludes blocks already processed.
+The fused path supports optional Jensen correction. Tilt and multiple KV
+ranges retain online softmax.
 
 The first tile seeds a frozen log2 reference. When a tile exceeds it by more
 than 32 bits, both running sums are rescaled by the same power of two.
