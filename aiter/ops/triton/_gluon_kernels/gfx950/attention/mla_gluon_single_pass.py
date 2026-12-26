@@ -7,13 +7,19 @@ sparse prefill over one KV pool, on gfx950 (CDNA4).
 The attention is absorbed MLA without RoPE: K = V = the 512-wide row of the
 pool. For query row t, its slots ``idx[indptr[t]:indptr[t + 1]]`` and head h:
 
-    O_th = sum_j p_tj kv[slot_j] / l_th,  p_tj = 2^(c s_tj - m_th),  s_tj = q_th . kv[slot_j]
+    O_th = sum_j p_tj kv[slot_j] / l_th,  p_tj = e^(s_tj - m_th),  s_tj = sm_scale q_th . kv[slot_j]
 
-with c = fp32(sm_scale) * fp32(log2(e)). The softmax is online over BLOCK_K-key
-tiles, m starts at -FLT_MAX, p is rounded to bf16 for the PV product and l sums
-the fp32 p. The optional sink is one more key with value zero, added after the last
-tile. A row with no slots writes zeros. A negative slot is not valid input; the
-gather reads row 0 for it, so that no load falls before the pool.
+with m the largest logit s of the row so far. As in the other regimes, log2(e)
+multiplies s - m, not s: log2(e) s can overflow fp32 where s does not. The softmax
+is online over BLOCK_K-key tiles, m starts at -FLT_MAX, p is rounded to bf16 for
+the PV product and l sums the fp32 p. The optional sink is one more key with that
+logit and value zero, added after the last tile. A row with no slots writes zeros.
+A negative slot is not valid input; the gather reads row 0 for it, so that no load
+falls before the pool.
+
+IDX_64 (an index list of more than 2^31 - 2 * BLOCK_K + 1 entries) runs the
+tile arithmetic over a row's slots in 64 bits; with fewer entries it stays
+below 2^31.
 
 One program computes one query row for H heads, the last rows first; with
 HEAD_GROUPS > 1, HEAD_GROUPS programs share a row, H heads each. Each
@@ -96,12 +102,13 @@ def _mla_gluon_single_pass(
     stride_ot,
     stride_oh,
     stride_sink,
-    sm_scale,  # >= 0
+    sm_scale,
     H: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     BLOCK_K: gl.constexpr,
     HAS_SINK: gl.constexpr,
+    IDX_64: gl.constexpr,  # more than 2^31 - 2 * BLOCK_K + 1 index entries
 ):
     D: gl.constexpr = 512
     DC: gl.constexpr = 128
@@ -132,10 +139,7 @@ def _mla_gluon_single_pass(
     kv_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[D, 8]], [BLOCK_K, D], [1, 0]
     )
-    # The scores past a row's last key are -inf before they are scaled, and
-    # -inf * 0 is NaN: a scale below the smallest normal fp32 becomes that value,
-    # so each key weighs 1, as at 0.
-    qk_scale = gl.maximum(sm_scale * 1.44269504089, 1.1754943508222875e-38)
+    LOG2E: gl.constexpr = 1.4426950408889634
 
     tile = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_K, D], kv_sl)
     if HEAD_GROUPS == 1:
@@ -146,8 +150,11 @@ def _mla_gluon_single_pass(
         q_ptr += hg.to(gl.int64) * H * stride_qh
         o_ptr += hg.to(gl.int64) * H * stride_oh
         if HAS_SINK:
-            sink_ptr += hg * H * stride_sink
+            sink_ptr += hg.to(gl.int64) * H * stride_sink
     beg = gl.load(indptr_ptr + r)
+    if IDX_64:
+        # n, the tile count and the slot positions follow beg's type
+        beg = beg.to(gl.int64)
     n = gl.load(indptr_ptr + r + 1) - beg
     last = gl.maximum(n - 1, 0)
     # An empty row runs no tile. Its one prologue read is from indptr, which is
@@ -189,10 +196,11 @@ def _mla_gluon_single_pass(
         # up to 5 % slower with Triton 3.8 on some index lists (no difference
         # with Triton 3.7).
         cols_c = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, mfma_l))
-        s = gl.where((j * BLOCK_K + cols_c < n)[None, :], s, float("-inf"))
-        m_new = gl.maximum(m, gl.max(s, axis=1) * qk_scale)
-        p = gl.exp2(s * qk_scale - m_new[:, None])
-        alpha = gl.exp2(m - m_new)
+        # Scaled, then masked: at sm_scale 0, -inf * 0 would be NaN.
+        s = gl.where((j * BLOCK_K + cols_c < n)[None, :], s * sm_scale, float("-inf"))
+        m_new = gl.maximum(m, gl.max(s, axis=1))
+        p = gl.exp2((s - m_new[:, None]) * LOG2E)
+        alpha = gl.exp2((m - m_new) * LOG2E)
         l = l * alpha + gl.sum(p, axis=1)
         m = m_new
         p_dot = gl.convert_layout(p.to(gl.bfloat16), dot_a)
@@ -204,10 +212,10 @@ def _mla_gluon_single_pass(
         gl.barrier()  # all reads of the tile end before the next copy
     h = gl.arange(0, H, layout=gl.SliceLayout(1, mfma_l))
     if HAS_SINK:
-        sink_l2 = gl.load(sink_ptr + h * stride_sink).to(gl.float32) * 1.44269504089
-        m_f = gl.maximum(m, sink_l2)
-        alpha_f = gl.exp2(m - m_f)
-        l_f = l * alpha_f + gl.exp2(sink_l2 - m_f)
+        sink = gl.load(sink_ptr + h.to(gl.int64) * stride_sink).to(gl.float32)
+        m_f = gl.maximum(m, sink)
+        alpha_f = gl.exp2((m - m_f) * LOG2E)
+        l_f = l * alpha_f + gl.exp2((sink - m_f) * LOG2E)
         o_scale = gl.where(l_f > 0.0, alpha_f / l_f, 0.0)
     else:
         o_scale = gl.where(l > 0.0, 1.0 / l, 0.0)

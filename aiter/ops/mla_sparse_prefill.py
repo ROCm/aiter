@@ -820,7 +820,6 @@ def _triton_unsupported(
         attn_sink=attn_sink,
         return_lse=False,
         kv_split_info=None,
-        sm_scale=float(softmax_scale),
         kv_scale=1.0,
         min_kv_seq_len=float("inf"),
         num_sms=mla_gluon.get_num_sms(),

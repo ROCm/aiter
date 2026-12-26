@@ -129,8 +129,6 @@ def _rejected_call(case):
     if case == "3d-kv":
         kv = inputs["unified_kv"].unsqueeze(1)
         return dict(inputs, unified_kv=kv), _SCALE, _REGIME
-    if case == "negative-scale":
-        return inputs, -_SCALE, _REGIME
     if case == "empty-pool":
         return dict(inputs, unified_kv=inputs["unified_kv"][:0]), _SCALE, _REGIME
     if case == "h32-below-cus":
@@ -146,7 +144,6 @@ def _rejected_call(case):
         "q-4d",
         "strided-q",
         "3d-kv",
-        "negative-scale",
         "empty-pool",
         "h32-below-cus",
         "h64-bh64-rows",
@@ -155,7 +152,7 @@ def _rejected_call(case):
 def test_triton_backend_rejects(case):
     """backend="triton" raises for a q that is not [T, H, 512], and for a call
     that pa_prefill_sparse would not run in mla_gluon's single-pass regime: q
-    with inner stride 2, a unified_kv that is not 2-D, a negative scale, an
+    with inner stride 2, a unified_kv that is not 2-D, an
     empty pool, H=32 below the CU count, and H=64 at a row count bh64 runs (a
     multiple of 64 and of the XCDs)."""
     _require_triton_backend()

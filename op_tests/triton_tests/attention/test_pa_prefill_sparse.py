@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
+from aiter.ops.triton.gluon.mla_gluon import _bh32bn64_min_rows
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.device_info import get_num_sms
 
@@ -575,6 +576,12 @@ def _gfx950_only():
         pytest.skip("covers the gfx950 single-source branch")
 
 
+def _bh32_min_rows():
+    """The fewest query rows of an H=32 call that mla_gluon runs as bh32bn64 on
+    this GPU: the gfx950 config's query rows per CU, times the CUs."""
+    return _bh32bn64_min_rows(get_num_sms())
+
+
 def _check_gfx950_single_source(T, H, with_sink, scale, row_len=None, sink_row=False):
     """Rows against the reference, written into a NaN-filled out: ragged rows
     (partial last tiles, short and empty rows), or row_len slots in each row.
@@ -614,9 +621,9 @@ def _check_gfx950_single_source(T, H, with_sink, scale, row_len=None, sink_row=F
 
 
 # Ragged rows, also at softmax_scale=0, where a masked score times the scale
-# must not become NaN. On 256 CUs mla_gluon runs H=32 at T=300, and H=64 at
-# both T (not multiples of 64), as bh32bn64; H=32 at T=48 as bh16bn64 with
-# several KV splits.
+# must not become NaN. On 256 CUs, with the gfx950 config as shipped,
+# mla_gluon runs H=32 at T=300, and H=64 at both T (not multiples of 64), as
+# bh32bn64; H=32 at T=48 as bh16bn64 with several KV splits.
 @pytest.mark.parametrize("scale", [512**-0.5, 0.0], ids=["scaled", "zero-scale"])
 @pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("H", [32, 64])
@@ -632,33 +639,102 @@ def test_pa_prefill_sparse_gfx950_one_slot(H, with_sink):
     _check_gfx950_single_source(300, H, with_sink, 512**-0.5, row_len=1)
 
 
-# bh32bn64 masks scores to -inf before scaling them, so mla_gluon runs a
-# negative scale as bh16bn64, at any T.
+# A negative scale, in bh32bn64 (T=300 on 256 CUs, with the gfx950 config as
+# shipped) and bh16bn64 (T=48).
 @pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("T", [300, 48])
 def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
     _check_gfx950_single_source(T, 32, with_sink, -(512**-0.5))
 
 
-# Both sides of each bound of bh32bn64: at H=32 it takes T of at least the CUs
-# (one program per row then fills the GPU), at H=64 a T that bh64 cannot run
-# (not a multiple of 64). Rows of 256 slots keep bh64 within its
-# row-length bound.
+# At softmax_scale=0 every key weighs exactly 1, whatever its score: each row's
+# output is the sum of its two KV rows divided by 2 (plus e^sink with a sink).
+# The first key's score is 2^63 * 2^63 = 2^126. bh32bn64 serves both shapes.
+@pytest.mark.parametrize("with_sink", [False, True])
+@pytest.mark.parametrize("H", [32, 64])
+def test_pa_prefill_sparse_gfx950_zero_scale_exact(H, with_sink):
+    _gfx950_only()
+    T, D, dev = (_bh32_min_rows() if H == 32 else 300), 512, "cuda"
+    torch.manual_seed(0)
+    q = torch.zeros(T, H, D, dtype=torch.bfloat16, device=dev)
+    q[..., 0] = 2.0**63
+    kv = torch.zeros(2, D, dtype=torch.bfloat16, device=dev)
+    kv[0] = torch.randn(D, device=dev)
+    kv[0, 0] = 2.0**63
+    indices = torch.tensor([0, 1], dtype=torch.int32, device=dev).repeat(T)
+    indptr = torch.arange(0, 2 * T + 1, 2, dtype=torch.int32, device=dev)
+    sink = None
+    denom = torch.full((H, 1), 2.0, dtype=torch.float64, device=dev)
+    if with_sink:
+        sink = torch.linspace(-2.0, 2.0, H, dtype=torch.float32, device=dev)
+        denom += sink.double().exp()[:, None]
+    expected = (kv[0].double() / denom).expand(T, H, D)
+    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, 0.0)
+    torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
+
+
+# Two-key rows with scales, scores or logits near the ends of the fp32 range,
+# against the exact softmax. bh32bn64 serves them at H=32 and
+# T = _bh32_min_rows(). They pin its order: the score 2^63 * kv0 times
+# sm_scale, minus the row's largest logit, times log2(e).
+# - spread fails where the largest score is subtracted before it is scaled: the
+#   scores +-2^127 differ by 2^128, their logits by 4.
+# - The others fail where log2(e) is folded into the scale and that product kept
+#   at or above the smallest normal fp32. tiny is below it, huge overflows, and
+#   the logits +-3 * 2^126 of high, low and sink overflow only times log2(e).
+#   The sink equals the first key's logit.
+@pytest.mark.parametrize(
+    "sm_scale, kv0, sink",
+    [
+        (2.0**-130, (2.0**63, 0.0), None),
+        (3e38, (0.0, 0.0), None),
+        (2.0**-126, (2.0**64, -(2.0**64)), None),
+        (3.0, (2.0**63, 0.0), None),
+        (3.0, (-(2.0**63), -(2.0**63)), None),
+        (3.0, (2.0**63, 0.0), 3 * 2.0**126),
+    ],
+    ids=["tiny", "huge", "spread", "high", "low", "sink"],
+)
+def test_pa_prefill_sparse_gfx950_fp32_range_exact(sm_scale, kv0, sink):
+    _gfx950_only()
+    T, H, D, dev = _bh32_min_rows(), 32, 512, "cuda"
+    torch.manual_seed(0)
+    q = torch.zeros(T, H, D, dtype=torch.bfloat16, device=dev)
+    q[..., 0] = 2.0**63
+    kv = torch.zeros(2, D, dtype=torch.bfloat16, device=dev)
+    kv[0] = torch.randn(D, device=dev)
+    kv[:, 0] = torch.tensor(kv0, device=dev)
+    indices = torch.tensor([0, 1], dtype=torch.int32, device=dev).repeat(T)
+    indptr = torch.arange(0, 2 * T + 1, 2, dtype=torch.int32, device=dev)
+    logits = [2.0**63 * k * sm_scale for k in kv0]
+    if sink is not None:
+        logits.append(sink)
+        sink = torch.full((H,), sink, dtype=torch.float32, device=dev)
+    w = torch.tensor(logits, dtype=torch.float64, device=dev).softmax(0)[:2]
+    expected = (w @ kv.double()).expand(T, H, D)
+    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, sm_scale)
+    torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
+
+
+# Both sides of each bound of bh32bn64: at H=32 it takes T from
+# _bh32_min_rows() (the gfx950 config's query rows per CU), at H=64 a T that
+# bh64 cannot run (not a multiple of 64). Rows of 256 slots keep bh64 within
+# its row-length bound.
 @pytest.mark.parametrize("side", ["outside", "inside"])
 @pytest.mark.parametrize("H", [32, 64])
 def test_pa_prefill_sparse_gfx950_regime_bounds(H, side):
     _gfx950_only()
-    T = (get_num_sms() - 1 if H == 32 else 256) + (side == "inside")
+    T = (_bh32_min_rows() - 1 if H == 32 else 256) + (side == "inside")
     _check_gfx950_single_source(T, H, True, 512**-0.5, row_len=256)
 
 
 # attn_sink is [H]; a [1, H] view of it must give the same result. The view is
 # the first row of a buffer whose other rows are NaN, so a read at its row
-# stride gives heads 1 to H-1 NaN sinks. H=32 at T = CUs is a call that
-# bh32bn64 serves with an [H] sink.
+# stride gives heads 1 to H-1 NaN sinks. H=32 at T = _bh32_min_rows() is a
+# call that bh32bn64 serves with an [H] sink.
 def test_pa_prefill_sparse_gfx950_sink_row_view():
     _gfx950_only()
-    _check_gfx950_single_source(get_num_sms(), 32, True, 512**-0.5, sink_row=True)
+    _check_gfx950_single_source(_bh32_min_rows(), 32, True, 512**-0.5, sink_row=True)
 
 
 # gfx950 does not define the result of a negative slot, but no load may fall
@@ -669,7 +745,7 @@ def test_pa_prefill_sparse_gfx950_sink_row_view():
 @pytest.mark.parametrize("H", [32, 64])
 def test_pa_prefill_sparse_gfx950_negative_slots_read_in_pool(H, has_invalid):
     _gfx950_only()
-    T = get_num_sms() if H == 32 else 300
+    T = _bh32_min_rows() if H == 32 else 300
     D, num_kv, guard, row_len, dev = 512, 4096, 4, 200, "cuda"
     torch.manual_seed(0)
     q = torch.randn(T, H, D, dtype=torch.bfloat16, device=dev)
@@ -681,7 +757,7 @@ def test_pa_prefill_sparse_gfx950_negative_slots_read_in_pool(H, has_invalid):
     bad = torch.arange(T, device=dev) % 2 == 0
     starts = indptr[:-1][bad]
     indices[starts + 3] = -1
-    indices[starts + 130] = -guard  # in the third 64-key tile
+    indices[starts + 130] = -guard  # in a later KV tile than key 3
     scale = D**-0.5
 
     ref = _sparse_prefill_attn_torch(
@@ -709,7 +785,7 @@ def test_pa_prefill_sparse_gfx950_negative_slots_read_in_pool(H, has_invalid):
 # so another regime serves the call. The empty pool sits between NaN rows.
 def test_pa_prefill_sparse_gfx950_empty_pool_slots():
     _gfx950_only()
-    T, H, D, guard, row_len, dev = get_num_sms(), 32, 512, 4, 8, "cuda"
+    T, H, D, guard, row_len, dev = _bh32_min_rows(), 32, 512, 4, 8, "cuda"
     q = torch.randn(T, H, D, dtype=torch.bfloat16, device=dev)
     rows = torch.full((2 * guard, D), float("nan"), dtype=torch.bfloat16, device=dev)
     kv = rows[guard:guard]
