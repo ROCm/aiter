@@ -30,8 +30,8 @@ The ``prec`` axis picks both the input format and the backends that run:
 ``triton`` is the ``pa_prefill_sparse`` dispatcher. On gfx1250 it runs as is, a
 gluon kernel that takes both KV sources natively. On gfx950 it runs as
 ``mla_sparse_prefill(backend="triton")``, which serves the calls with no extend
-rows (``--window 0``) that ``mla_gluon`` runs single-pass: ``H_Q`` 32 from as
-many rows as CUs, and ``H_Q`` 64 where ``bh64`` cannot run. The v4 ``asm``
+rows (``--window 0``) that ``mla_gluon`` runs single-pass: ``H_Q`` 32 from its
+config's rows per CU, and ``H_Q`` 64 where ``bh64`` cannot run. The v4 ``asm``
 needs ``H_Q == 128``; the v4.1 ``asm`` needs ``H_Q == 64``; both are
 gfx1250-only. Each drops out of the sweep elsewhere.
 
@@ -979,7 +979,6 @@ def run_mla_sparse_prefill(
                     kernel_inputs["unified_kv"],
                     kernel_inputs["kv_indices_extend"],
                     kernel_inputs["attn_sink"],
-                    softmax_scale,
                     None,
                     num_kv_splits,
                 )

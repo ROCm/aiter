@@ -38,12 +38,14 @@ def _require_triton_backend():
         pytest.skip("the triton backend needs gfx950 and Triton >= 3.6")
 
 
-def _cus():
-    """The CU count mla_gluon reads: H=32 takes its single-pass regime from
-    this many query rows."""
+def _h32_min_rows():
+    """The fewest query rows of an H=32 call that mla_gluon runs in its
+    single-pass regime on this GPU: its gfx950 config's rows per CU, times the
+    CUs."""
+    from aiter.ops.triton.gluon.mla_gluon import _bh32bn64_min_rows
     from aiter.ops.triton.utils.device_info import get_num_sms
 
-    return get_num_sms()
+    return _bh32bn64_min_rows(get_num_sms())
 
 
 def _triton_inputs(h=32, n=_MIN_ROWS):
@@ -62,11 +64,11 @@ def _triton_inputs(h=32, n=_MIN_ROWS):
 
 @pytest.mark.parametrize("h", [32, 64])
 def test_triton_backend(h):
-    """backend="triton" against the op test's reference, at the H=32 bound (as
-    many rows as CUs) and at H=64 with a row count bh64 cannot run."""
+    """backend="triton" against the op test's reference, at the H=32 bound
+    (_h32_min_rows()) and at H=64 with a row count bh64 cannot run."""
     _require_triton_backend()
     row = run_mla_sparse_prefill(
-        n=_cus() if h == 32 else _H64_ROWS,
+        n=_h32_min_rows() if h == 32 else _H64_ROWS,
         h=h,
         d=512,
         total_pages=2048,
@@ -85,7 +87,6 @@ def _named_backend(inputs):
         inputs["unified_kv"],
         inputs["kv_indices_extend"],
         inputs["attn_sink"],
-        _SCALE,
     )
 
 
@@ -96,7 +97,7 @@ def test_default_backend_gfx950(case, h):
     least _TRITON_MIN_ROWS query rows, else opus: with a sink, with one row fewer
     ("short") or at H=64. get_mla_sparse_prefill_backend names the same one."""
     _require_triton_backend()
-    rows = max(_MIN_ROWS, _cus())
+    rows = max(_MIN_ROWS, _h32_min_rows())
     inputs = _triton_inputs(h, _MIN_ROWS - 1 if case == "short" else rows)
     if case != "sink":
         inputs["attn_sink"] = None
@@ -110,31 +111,31 @@ _REGIME = "single-pass regime bh32bn64"
 
 
 def _rejected_call(case):
-    """A call the triton backend refuses, its scale, and the refusal's text:
+    """A call the triton backend refuses, and the refusal's text:
     q not of [T, H, 512], or a call pa_prefill_sparse would not run in
     mla_gluon's single-pass regime."""
-    inputs = _triton_inputs(n=_cus())
+    inputs = _triton_inputs(n=_h32_min_rows())
     q = inputs["q"]
     if case == "q-d576":
         wide = torch.empty(*q.shape[:2], 576, dtype=q.dtype, device=q.device)
-        return dict(inputs, q=wide), _SCALE, "needs q of"
+        return dict(inputs, q=wide), "needs q of"
     if case == "q-4d":
-        return dict(inputs, q=q.unsqueeze(1)), _SCALE, "needs q of"
+        return dict(inputs, q=q.unsqueeze(1)), "needs q of"
     if case == "strided-q":
         strided_q = torch.empty(
             *q.shape[:2], 2 * q.shape[2], dtype=q.dtype, device=q.device
         )[..., ::2]
         strided_q.copy_(q)
-        return dict(inputs, q=strided_q), _SCALE, _REGIME
+        return dict(inputs, q=strided_q), _REGIME
     if case == "3d-kv":
         kv = inputs["unified_kv"].unsqueeze(1)
-        return dict(inputs, unified_kv=kv), _SCALE, _REGIME
+        return dict(inputs, unified_kv=kv), _REGIME
     if case == "empty-pool":
-        return dict(inputs, unified_kv=inputs["unified_kv"][:0]), _SCALE, _REGIME
-    if case == "h32-below-cus":
-        return _triton_inputs(n=8), _SCALE, _REGIME
+        return dict(inputs, unified_kv=inputs["unified_kv"][:0]), _REGIME
+    if case == "h32-few-rows":
+        return _triton_inputs(n=_h32_min_rows() - 1), _REGIME
     assert case == "h64-bh64-rows"
-    return _triton_inputs(h=64, n=256), _SCALE, _REGIME
+    return _triton_inputs(h=64, n=256), _REGIME
 
 
 @pytest.mark.parametrize(
@@ -145,20 +146,20 @@ def _rejected_call(case):
         "strided-q",
         "3d-kv",
         "empty-pool",
-        "h32-below-cus",
+        "h32-few-rows",
         "h64-bh64-rows",
     ],
 )
 def test_triton_backend_rejects(case):
     """backend="triton" raises for a q that is not [T, H, 512], and for a call
     that pa_prefill_sparse would not run in mla_gluon's single-pass regime: q
-    with inner stride 2, a unified_kv that is not 2-D, an
-    empty pool, H=32 below the CU count, and H=64 at a row count bh64 runs (a
-    multiple of 64 and of the XCDs)."""
+    with inner stride 2, a unified_kv that is not 2-D, an empty pool, H=32 one row
+    below the bound, and H=64 at a row count bh64 runs (a multiple of 64 and of
+    the XCDs)."""
     _require_triton_backend()
-    call, scale, match = _rejected_call(case)
+    call, match = _rejected_call(case)
     with pytest.raises(RuntimeError, match=match):
-        mla_sparse_prefill(**call, softmax_scale=scale, backend="triton")
+        mla_sparse_prefill(**call, softmax_scale=_SCALE, backend="triton")
 
 
 def test_default_backend_without_gluon(monkeypatch):
@@ -166,7 +167,9 @@ def test_default_backend_without_gluon(monkeypatch):
     get_mla_sparse_prefill_backend says so."""
     if _get_gpu_arch() != "gfx950":
         pytest.skip("the triton backend serves gfx950 only")
-    inputs = _triton_inputs()
+    # enough rows for triton where it is available, so that opus is the fallback
+    rows = _MIN_ROWS if pa_prefill_sparse is None else max(_MIN_ROWS, _h32_min_rows())
+    inputs = _triton_inputs(n=rows)
     inputs["attn_sink"] = None
     expected = mla_sparse_prefill(**inputs, softmax_scale=_SCALE, backend="opus")
     # A None entry in sys.modules makes the import raise ImportError.
