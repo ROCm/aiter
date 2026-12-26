@@ -753,3 +753,35 @@ def launch_fused_allreduce_mhc_post_split(
         reg_ptr=reg_ptr,
         reg_bytes=reg_bytes,
     )
+
+
+# ---- gfx1250 pushed two-shot all-reduce + residual add + RMSNorm (prefill sizes) ----
+# Every rank allocates one buffer (cached, IPC; a fixed ring whose size does not
+# bound the input), maps every rank's buffer, calls init_ar2s_rms_gfx1250 once
+# and barriers before the first call.
+AR2S_MD_NAME = "module_ar_2shot_rms_gfx1250"
+
+
+@compile_ops(AR2S_MD_NAME, fc_name="init_ar2s_rms", develop=True)
+def init_ar2s_rms_gfx1250(
+    rank: int, buf_ptrs: list[int], buffer_bytes: int, grid: int
+) -> int: ...
+
+
+@compile_ops(AR2S_MD_NAME, fc_name="ar2s_rms_max_rows", develop=True)
+def ar2s_rms_max_rows_gfx1250(ctx: int, hidden: int) -> int: ...
+
+
+@compile_ops(AR2S_MD_NAME, fc_name="ar2s_rms", develop=True)
+def ar2s_rms_gfx1250(
+    ctx: int,
+    inp: int,
+    res_inp: int,
+    w: int,
+    out: int,
+    res_out: int,
+    rows: int,
+    hidden: int,
+    eps: float,
+    gemma_norm: bool,
+) -> None: ...
