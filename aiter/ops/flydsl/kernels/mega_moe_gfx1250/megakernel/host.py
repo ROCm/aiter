@@ -212,7 +212,7 @@ class MegaKernel:
             placed = (*placed, ready)
         return (tab1, tab2), placed
 
-    def _shared_spec(self, se, tokens):
+    def _shared_spec(self, se, tokens, recv_token_bound):
         if se is None:
             return ()
         n_sh, m_sh, _ = se.output.shape
@@ -224,6 +224,27 @@ class MegaKernel:
         inter = int(se.a2.shape[-1])
         sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
         tile = self._shared_tile(self.config.hidden_dim, inter, tokens)
+        # Key warmup and replay on the same global bound, even when
+        # local token counts differ. LDS fallback preserves the last field.
+        cfg = self.config
+        flash = (
+            self.layout == "compact"
+            and not self.stream
+            and self.tile["tile_m"] == 64
+            and cfg.world_size == 16
+            and cfg.hidden_dim == 5120
+            and cfg.geometry.inter_dim == 2304
+            and cfg.geometry.experts == 400
+            and cfg.topk == 6
+        )
+        # Keep just three launchers for the compact M64 range.
+        band = 0
+        if flash:
+            bound = self._bound(recv_token_bound)
+            if bound <= 256 * cfg.world_size:
+                band = 256
+            elif bound > 384 * cfg.world_size:
+                band = 512
         return (
             int(n_sh),
             inter,
@@ -239,13 +260,15 @@ class MegaKernel:
                 tile,
             ),
             bool(getattr(se, "w_scale_1x32", False)),
+            band,
         )
 
     def _launcher(
         self, stage1_act, placed, shared, args, routed_scale=1.0, external_add=False
     ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
-        tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
+        tile, swiglu_oai, set CTAs, by place, 1x32 weight scales,
+        Flash receive band), or ().
         ``routed_scale``: the reduce's compile-time routed scale. A tile that does not
         fit the CU's LDS beside this kernel's arena falls back to the first of
         ``SH_FALLBACK_TILES`` that does, on the plain shared set (the set was
@@ -456,7 +479,7 @@ class MegaKernel:
                 _grouped_weight_uint8(w1), w1_scale, _grouped_weight_uint8(w2), w2_scale
             )
         tokens = int(shared_experts.x.shape[0]) if shared_experts is not None else 0
-        shared = self._shared_spec(shared_experts, tokens)
+        shared = self._shared_spec(shared_experts, tokens, recv_token_bound)
         if shared and shared_add:
             raise ValueError("shared_add and shared_experts are mutually exclusive")
         key = (stage1_act, placed, shared, self._rung, float(routed_scale), shared_add)
@@ -564,7 +587,7 @@ class MegaKernel:
         w1_u8 = _grouped_weight_uint8(w1)
         w2_u8 = _grouped_weight_uint8(w2)
         (tab1, tab2), placed = self._placement(w1_u8, w1_scale, w2_u8, w2_scale)
-        shared = self._shared_spec(shared_experts, tokens)
+        shared = self._shared_spec(shared_experts, tokens, recv_token_bound)
         if shared_experts is None:
             sh_ptrs = [self.ctl.data_ptr()] * 9
             if shared_add is not None:

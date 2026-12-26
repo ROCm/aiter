@@ -600,6 +600,20 @@ def make_megakernel(
         and not (b_placed1 or b_placed2 or STREAM)
         and (COMPACT, TM, G) in ((False, 32, 512), (True, 64, 1024))
     )
+    # Compact Flash with EP16-sized bounds. At 512 tokens/rank
+    # the original prefetch is faster. At 192/256 the dedicated
+    # shared workers suffice and a second claim after close costs time.
+    band = int(shared_experts[8]) if len(shared_experts or ()) > 8 else 0
+    if COMPACT and band == 512:
+        POST_G2 = 0
+    SH_DRAIN = int(
+        POST_G2
+        and COMPACT
+        and band == 256
+        and SH_NCTA == 128
+        and not SH_PLACE
+        and SH_TILE == (64, 128, 128, 3, 1)
+    )
     knob_sfx = f"_wpe{WPE}" + "".join(
         f"_{name}{val}"
         for name, val, default in (
@@ -620,6 +634,7 @@ def make_megakernel(
             ("cl", CLOC, 0),
             ("ep", EARLY, 1),
             ("postg2", POST_G2, 0),
+            ("shdrain", SH_DRAIN, 0),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
             ("li", int(lds_interleave2), 0),
@@ -1134,8 +1149,10 @@ def make_megakernel(
                 dispatch_compact.copy_shard(kc)
             n2_done, total_units = protocol.gemm_queue(kc, n_mt)
             protocol.close(kc, n2_done, total_units)
-            if const_expr(SE):
-                # The shared items left once this CTA's GEMM units closed.
+            # With SH_DRAIN each XCC has dedicated workers that exhaust
+            # its queue before joining the routed work. CTA 0 still waits
+            # for every shared down tile in reduce().
+            if const_expr(SE and not SH_DRAIN):
                 sh_work(False)
             protocol.reduce(kc)
 
