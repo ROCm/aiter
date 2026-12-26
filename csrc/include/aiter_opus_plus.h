@@ -1010,8 +1010,11 @@ __device__ void store_vector(opus::gmem<T>& buffer,
 // the given number of outstanding entries. A negative count means "don't wait"
 // on that queue: on split-counter archs the corresponding instruction is not
 // emitted, and on the combined-vmcnt arch it is treated as 0 in the sum.
-// gfx9 only has the combined vmcnt, which covers both, so wait on the sum.
-// Other archs (e.g. gfx1250) have split counters, so wait on loadcnt and asynccnt independently.
+// gfx94x/gfx950 use buffer_load_lds (tracked by combined vmcnt); gfx1250 uses
+// global_load_async_to_lds (tracked by split loadcnt/asynccnt); other targets
+// emulate opus::gmem::_async_load as buffer_load + ds_store into LDS, so the
+// LDS writes must be drained with a workgroup release fence before a raw
+// __builtin_amdgcn_s_barrier().
 template <index_t load_cnt, index_t async_load_cnt>
 OPUS_D void s_wait_all_loadcnt(number<load_cnt> = {}, number<async_load_cnt> = {})
 {
@@ -1020,9 +1023,22 @@ OPUS_D void s_wait_all_loadcnt(number<load_cnt> = {}, number<async_load_cnt> = {
         s_wait_loadcnt(number<load_cnt>{});
     if constexpr(async_load_cnt >= 0)
         s_wait_asynccnt(number<async_load_cnt>{});
-#else
+#elif defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__)
     constexpr index_t vmcnt = (load_cnt < 0 ? 0 : load_cnt) + (async_load_cnt < 0 ? 0 : async_load_cnt);
     s_waitcnt_vmcnt(number<vmcnt>{});
+#else
+    if constexpr(load_cnt >= 0)
+        s_waitcnt_vmcnt(number<load_cnt>{});
+    if constexpr(async_load_cnt >= 0)
+    {
+#if __clang_major__ >= 20
+        // "local" restricts the release fence to LDS (avoids stalling global
+        // stores with s_waitcnt_vscnt / s_wait_storecnt_dscnt); requires Clang 20+ (ROCm 7.0+).
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#else
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+#endif
+    }
 #endif
 }
 
