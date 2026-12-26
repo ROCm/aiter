@@ -12,7 +12,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -197,6 +197,176 @@ def test_tp_route_capacity_rejects_invalid_experts():
     for experts in (-1, 0, 4097):
         with pytest.raises(ValueError, match="bucket count out of range"):
             tp_route_bucket_capacity(experts)
+
+
+def _exact_experts(experts, hidden, intermediate):
+    """MXFP4 experts whose slot output is exact: (w1, w2, s1, s2, pattern).
+
+    With ``_exact_input`` rows, expert e's output is
+    ``32 * x[:, 32] * pattern[e]`` in BF16.
+    """
+    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+    device = "cuda"
+    expert = torch.arange(experts, device=device)[:, None]
+    column = torch.arange(hidden, device=device)[None, :]
+    # In E2M1, low nibble 2 represents +1 and 10 represents -1.
+    # Only X[:, 0], X[:, 32] and intermediate[:, 0] enter the contractions.
+    # Those two input columns have independent MX blocks and exact powers of two.
+    gate_up = torch.zeros(
+        (experts, 2 * intermediate, hidden // 2), device=device, dtype=torch.uint8
+    )
+    gate_up[:, :intermediate, 0] = 2
+    gate_up[:, intermediate:, 16] = 2
+    down = torch.zeros(
+        (experts, hidden, intermediate // 2), device=device, dtype=torch.uint8
+    )
+    positive = ((column >> expert) & 1) == 0
+    down[:, :, 0] = torch.where(positive, 2, 10).to(torch.uint8)
+    exponent = (expert + column // 8) % 3 - 1
+    scale1 = torch.full(
+        (experts * 2 * intermediate, hidden // 32),
+        127,
+        dtype=torch.uint8,
+        device=device,
+    )
+    scale2 = (
+        (127 + exponent)
+        .to(torch.uint8)
+        .reshape(-1, 1)
+        .expand(-1, intermediate // 32)
+        .contiguous()
+    )
+    w1 = moe_shuffle_weight(gate_up, experts, is_guinterleave=True, gate_up=True)
+    w2 = moe_shuffle_weight(down, experts, is_guinterleave=True, gate_up=False)
+    s1 = moe_shuffle_scale(scale1, experts, is_guinterleave=True, gate_up=True)
+    s2 = moe_shuffle_scale(scale2, experts, is_guinterleave=True, gate_up=False)
+
+    # SiLU(32) rounds to exactly 32 in BF16. Each expert's down projection
+    # signs and scales its first intermediate channel differently.
+    pattern = torch.where(positive, 1.0, -1.0) * torch.exp2(exponent.float())
+    return w1, w2, s1, s2, pattern
+
+
+def _exact_input(tokens, hidden):
+    token = torch.arange(tokens, device="cuda")
+    x = torch.zeros((tokens, hidden), device="cuda", dtype=dtypes.bf16)
+    x[:, 0] = 32
+    x[:, 32] = torch.exp2((token % 4).float() - 1)
+    return x
+
+
+@pytest.mark.parametrize("tokens", [1, 17, 300, 2500])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_grouped_ep_slot_contract(tokens, rank):
+    """Plain EP: global ids, this rank's experts, zero slots for the others."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("requires the gfx1250 grouped MoE backend")
+    from aiter import ActivationType, QuantType
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
+
+    device = "cuda"
+    ranks, local, hidden, intermediate, topk = 4, 8, 4096, 1024, 8
+    w1, w2, s1, s2, pattern = _exact_experts(local, hidden, intermediate)
+    x = _exact_input(tokens, hidden)
+    token = torch.arange(tokens, device=device)
+    ids = (
+        (3 * torch.arange(topk, device=device)[None, :] + 5 * token[:, None])
+        % (ranks * local)
+    ).int()
+    mask = torch.zeros(ranks * local, dtype=torch.int32, device=device)
+    mask[rank * local : (rank + 1) * local] = 1
+    owned = mask[ids.long()].bool()
+    local_ids = (ids - rank * local).clamp(0, local - 1).long()
+    expected = (32 * x[:, 32].float()[:, None, None] * pattern[local_ids]).to(
+        dtypes.bf16
+    ) * owned[:, :, None]
+    expected = expected.reshape(-1, hidden)
+
+    def launch(expert_mask=mask, **kwargs):
+        # The route weights are ignored: slots are unweighted.
+        junk = torch.full((tokens, topk), 3.0, device=device)
+        return grouped_gemm_gfx1250_a8w4(
+            x, w1, w2, junk, ids, E=local, model_dim=hidden,
+            inter_dim=intermediate, dtype=dtypes.bf16,
+            activation=ActivationType.Silu, quant_type=QuantType.per_1x32,
+            q_dtype_a=dtypes.fp4x2, q_dtype_w=dtypes.fp4x2, isG1U1=True,
+            doweight_stage1=False, w1_scale=s1, w2_scale=s2, expert_mask=expert_mask,
+            hidden_pad=0, intermediate_pad=0, bias1=None, bias2=None,
+            return_slots=True, **kwargs,
+        )  # fmt: skip
+
+    slots = launch()
+    assert torch.equal(slots, expected)
+
+    rows, route_rows = launch(return_slot_rows=True)
+    assert route_rows.shape == (tokens * topk,) and route_rows.dtype == torch.int32
+    assert torch.equal(route_rows < 0, ~owned.reshape(-1))
+    # A remote route's index is -1: its slot is zero, whatever row 0 holds.
+    gathered = torch.where(
+        owned.reshape(-1, 1), rows[route_rows.clamp_min(0).long()], 0
+    )
+    assert torch.equal(gathered, expected)
+
+    # Past num_local_tokens nothing is written; the rows before it are exact.
+    valid = max(1, tokens - tokens // 5)
+    count = torch.tensor([valid], dtype=torch.int32, device=device)
+    tail = launch(num_local_tokens=count)
+    assert torch.equal(tail[: valid * topk], expected[: valid * topk])
+    rows, route_rows = launch(return_slot_rows=True, num_local_tokens=count)
+    route_rows = route_rows[: valid * topk]
+    keep = owned.reshape(-1)[: valid * topk]
+    assert torch.equal(route_rows < 0, ~keep)
+    gathered = torch.where(keep.reshape(-1, 1), rows[route_rows.clamp_min(0).long()], 0)
+    assert torch.equal(gathered, expected[: valid * topk])
+
+    with pytest.raises(ValueError, match="plain EP"):
+        launch(return_slot_rows=True, expert_mask=None)
+
+
+@pytest.mark.parametrize("tokens", [1, 75, 9000])
+@pytest.mark.parametrize("limited", [False, True])
+def test_ep_route_fills_row_to_token(tokens, limited):
+    """The plain-EP route kernel -1-fills row_to_token and routes as without it."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("requires the gfx1250 FlyDSL route kernels")
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _build_g2l_lut, _token_count
+
+    experts_global, experts, topk = 256, 64, 8
+    ids = (
+        torch.rand((tokens, experts_global), device="cuda").topk(topk, 1).indices.int()
+    )
+    mask = torch.zeros(experts_global, dtype=torch.int32, device="cuda")
+    mask[experts : 2 * experts] = 1
+    valid = max(1, tokens - tokens // 7) if limited else tokens
+    nvt = (
+        torch.tensor([valid], dtype=torch.int32, device="cuda")
+        if limited
+        else _token_count(tokens, "cuda")
+    )
+    weights = torch.ones((tokens, topk), dtype=torch.float32, device="cuda")
+    outs = []
+    for fill in (False, True):
+        lut, counter, nvr = _build_g2l_lut(mask, experts, "cuda", nvt=nvt, topk=topk)
+        gather_w = torch.empty((tokens, topk), dtype=torch.bfloat16, device="cuda")
+        r2t = torch.full(
+            (tokens * topk + 4096,), 12345, dtype=torch.int32, device="cuda"
+        )
+        counts, rows = flydsl_moe_topids_to_rows(
+            ids, experts, tokens * topk, g2l_lut=lut, gather_w=gather_w,
+            weight_in=weights, counter=counter, num_valid_routes=nvr,
+            row_to_token=r2t if fill else None,
+        )  # fmt: skip
+        n = valid * topk
+        outs.append((counts, rows.reshape(-1)[:n], gather_w.reshape(-1)[:n], r2t))
+    (c0, r0, w0, _), (c1, r1, w1, r2t) = outs
+    assert (r2t == -1).all()
+    assert torch.equal(c0, c1) and torch.equal(w0, w1)
+    # Within an expert, atomics order the rows: compare each route's expert
+    # and the set of rows.
+    assert torch.equal(r0 < 0, r1 < 0)
+    assert torch.equal(r0 // (tokens * topk), r1 // (tokens * topk))
+    assert torch.equal(r0.sort().values, r1.sort().values)
 
 
 def main():
