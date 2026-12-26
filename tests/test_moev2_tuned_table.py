@@ -655,6 +655,11 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):
         assert resolver._selected(_limit_problem(5.0), []) == found
         seven = tuned_table.limit_lookup(_limit_problem(7.0)).cells
         assert seven is not None and seven != found.cells
+        # A tuned tier (`tuned.tuned_token`) is a row of the main table only: the
+        # swiglu_limit table is read at the call's bucket, as legacy reads it.
+        at_bucket = tuned_table.limit_lookup(_limit_problem(5.0, token=8192))
+        assert at_bucket.cells is not None
+        assert tuned_table.limit_lookup(_limit_problem(5.0, token=6000)) == at_bucket
         # A limit without rows reads none, and the main table's row is the one found.
         assert tuned_table.limit_lookup(_limit_problem(9.0)) == tuned_table.Found()
         unclamped = tuned_table.lookup(_limit_problem(None))
