@@ -1008,6 +1008,45 @@ def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
     assert MM.MegaMoEGfx1250.m_tile(moe) == 64
 
 
+@pytest.mark.parametrize(
+    "max_tpr, bound, tiles, expected_m",
+    [
+        (2048, 512, (16, 16), 16),
+        (2048, 8192, (128, 64), 128),
+        (2048, 16384, (128, 128), 128),
+        (2048, 16384, (96, 32), 96),
+        (2048, 16384, (128, 96), 64),  # incompatible GEMM tiles
+        (2047, 16384, (128, 128), 64),  # arena not aligned to 128
+        (2048, 32513, (128, 128), 128),  # exact fit after padding
+        (2048, 32514, (128, 128), 64),  # one more token needs another tile
+    ],
+)
+def test_compact_step_fits_arena(monkeypatch, max_tpr, bound, tiles, expected_m):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import dispatch_compact as dc
+
+    def by_bound(config, recv_bound=None):
+        m1, m2 = (64, 64) if recv_bound is None else tiles
+        return m1, m2, 1, 0, 0
+
+    monkeypatch.setattr(dc, "_compact_gemm_tiles", by_bound)
+    config = _config(
+        D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 16, 5120, 6, max_tpr, 24
+    )
+    dispatch = dc._CompactDispatch(config)
+    step = dispatch.step_geometry(bound)
+
+    assert dispatch.compact.tile_m == 64
+    assert step.align_m == step.g1_tile_m == expected_m
+    assert step.quant_wmma_rep == min(tiles[1], expected_m) // 16
+    assert step.rows == compact_row_capacity(
+        max_recv=bound,
+        topk=config.topk,
+        experts_per_rank=config.experts_per_rank,
+        tile_m=expected_m,
+    )
+    assert step.rows <= dispatch.compact.cap
+
+
 # -- m_tile() parity with the GEMM forward() runs -------------------------------
 class _AlignSeen(Exception):
     pass
