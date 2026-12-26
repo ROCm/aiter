@@ -74,6 +74,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_dispatch_verification.py" \
                 "$TEST_DIR/tuning_tests/test_compare_logic.py" \
                 "$TEST_DIR/tuning_tests/test_mp_tuner_logic.py" \
+                "$TEST_DIR/tuning_tests/test_run_config_no_untuned.py" \
                 "$TEST_DIR/tuning_tests/test_tuner_infra.py" \
                 "$TEST_DIR/tuning_tests/test_a16w16_tuned_config_lookup.py" \
                 "$TEST_DIR/tuning_tests/test_perftest_rotation.py" \
