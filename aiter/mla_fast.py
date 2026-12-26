@@ -21,10 +21,14 @@ from aiter.ops.asm.asm_utils import (
 _CO = os.path.join(
     AITER_ASM_DIR, "gfx942", "mla", "mla_decode_a16w8_qh16_gfx942_fast.co"
 )
+_B64_CO = os.path.join(
+    AITER_ASM_DIR, "gfx942", "mla", "mla_decode_a16w8_qh16_b64_gfx942_fast.co"
+)
 _PLAN_CO = os.path.join(
     AITER_ASM_DIR, "gfx942", "mla", "mla_decode_plan_gfx942_fast.co"
 )
 NHEAD, NUM_CU, MIN_BATCH, MAX_BATCH = 16, 304, 24, 128
+SLOT_BATCH, SLOTS = 64, 6
 MAX_KV_BYTES = (1 << 32) - (1 << 16)
 _on = os.environ.get("AITER_MLA_DECODE_GFX942_FAST", "0") == "1"
 _tables = {}
@@ -39,6 +43,7 @@ class _PlanArgs(ctypes.Structure):
         ("merge", ctypes.c_void_p),
         ("batch", ctypes.c_int32),
         ("num_cu", ctypes.c_int32),
+        ("slots", ctypes.c_int32),
     ]
 
 
@@ -72,7 +77,8 @@ class _Table:
     def __init__(self, batch, device):
         self.batch = batch
         self.captured = False
-        self.num_partials = 2 * NUM_CU
+        self.slots = SLOTS if batch == SLOT_BATCH else 0
+        self.num_partials = max(2 * NUM_CU, NUM_CU + batch * (self.slots + 1))
         self.work = torch.empty((NUM_CU, 16), dtype=torch.int32, device=device)
         self.merge = torch.empty((batch, 16), dtype=torch.int32, device=device)
 
@@ -123,7 +129,12 @@ def plan(kv_indptr, work_info_set, qualifies, topk=None):
     if qualifies:
         _live[key] = tab
     args = _PlanArgs(
-        kv_indptr.data_ptr(), tab.work.data_ptr(), tab.merge.data_ptr(), batch, NUM_CU
+        kv_indptr.data_ptr(),
+        tab.work.data_ptr(),
+        tab.merge.data_ptr(),
+        batch,
+        NUM_CU,
+        tab.slots,
     )
     _launch(_PLAN_CO, "dplan", work_info_set.device.index, 1, NUM_CU, args)
 
@@ -183,11 +194,21 @@ def stage1(tab, q, kv, kv_indices, sm_scale, kv_scale, logits, attn_lse):
         0.0,
         kv_scale.data_ptr(),
     )
-    _launch(_CO, "mla_decode_a16w8_qh16_fast", q.device.index, NUM_CU, 256, args)
+    co, symbol = (
+        (_B64_CO, "mla_decode_a16w8_qh16_b64_fast")
+        if tab.slots
+        else (_CO, "mla_decode_a16w8_qh16_fast")
+    )
+    _launch(co, symbol, q.device.index, NUM_CU, 256, args)
 
 
 def reduce(tab, logits, attn_lse, o):
     args = _ReduceArgs(
         logits.data_ptr(), attn_lse.data_ptr(), tab.merge.data_ptr(), o.data_ptr()
     )
-    _launch(_CO, "mla_reduce_qh16_fast", o.device.index, NHEAD * tab.batch, 64, args)
+    co, symbol = (
+        (_B64_CO, "mla_reduce_qh16_b64_fast")
+        if tab.slots
+        else (_CO, "mla_reduce_qh16_fast")
+    )
+    _launch(co, symbol, o.device.index, NHEAD * tab.batch, 64, args)

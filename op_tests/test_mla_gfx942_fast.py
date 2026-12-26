@@ -246,6 +246,46 @@ def check_long_requests():
         assert blocks == sum((n + 15) // 16 for n in kv_lens), "long requests"
 
 
+def check_batch_kernels(decode):
+    scale, launch, seen = 1.0 / math.sqrt(192), mla_fast._launch, []
+
+    def spy(co, symbol, *args):
+        seen.append(symbol)
+        return launch(co, symbol, *args)
+
+    mla_fast.set_enabled(True)
+    mla_fast._launch = spy
+    try:
+        for kv_lens in ([300] * 63, [300] * 64, [300] * 65, [300] * 128):
+            q, kv_indices = random_inputs(kv_lens)
+            plan = make_plan(kv_lens, 1)
+            seen.clear()
+            decode(q, indptrs(kv_lens), kv_indices, 1, scale, plan)
+            b64 = [symbol.endswith("_b64_fast") for symbol in seen]
+            assert b64 == [len(kv_lens) == 64] * 2, (len(kv_lens), seen)
+    finally:
+        mla_fast._launch = launch
+    most = 0
+    for kv_lens in (
+        [8192] * 64,
+        [60000] + [16] * 63,
+        [9000, 40] * 32,
+        [90000] * 3 + [500] * 61,
+    ):
+        plan = make_plan(kv_lens, 1)
+        tab = mla_fast._live[plan["work_info_set"].data_ptr()]
+        rows = [row[1 : 1 + row[0]] for row in tab.merge.tolist()]
+        places = sum(rows, [])
+        assert len(set(places)) == len(places), "two partials in one place"
+        assert max(places) < tab.num_partials, "partial out of the buffer"
+        for b, row in enumerate(rows):
+            if len(row) <= mla_fast.SLOTS:
+                first = b * mla_fast.SLOTS
+                assert row == list(range(first, first + len(row))), "slot"
+        most = max(most, *(len(row) for row in rows))
+    assert most > mla_fast.SLOTS, "no request with more partials than slots"
+
+
 def check_declined(decode):
     kv_lens, scale = [300] * 64, 1.0 / math.sqrt(192)
     q, kv_indices = random_inputs(kv_lens)
@@ -355,6 +395,7 @@ def main():
         check_graph(decode)
         check_routes_and_error(decode)
         check_pool_limit(decode)
+        check_batch_kernels(decode)
         check_declined(decode)
         check_empty_requests(decode)
         check_long_requests()
