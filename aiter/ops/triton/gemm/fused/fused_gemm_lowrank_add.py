@@ -11,6 +11,7 @@ from aiter.ops.triton._triton_kernels.gemm.fused.fused_gemm_lowrank_add import (
     _get_config,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -56,6 +57,7 @@ def fused_gemm_lowrank_add_(
     scale: float,
     x_scale: torch.Tensor | None = None,
     groups: int = 1,
+    config: str | None = None,
 ) -> None:
     """Launch the two kernels of fused_gemm_lowrank_add, which checks the inputs."""
     _LOGGER.info(
@@ -68,7 +70,7 @@ def fused_gemm_lowrank_add_(
     )
     M, K = x.shape
     N, rank = out.shape[1], a.shape[0]
-    config, _ = _get_config(M, N, K)
+    config = deserialize_str(config) if config else _get_config(M, N, K)[0]
     block_m = config.pop("BLOCK_SIZE_M")
     block_n = config.pop("BLOCK_SIZE_N")
     block_k = config.pop("BLOCK_SIZE_K")
@@ -116,6 +118,7 @@ def fused_gemm_lowrank_add(
     scale: float,
     x_scale: torch.Tensor | None = None,
     groups: int = 1,
+    config: dict | None = None,
 ) -> torch.Tensor:
     """
     Computes out += scale * (X @ A^T) @ B^T in place, in two launches.
@@ -134,6 +137,7 @@ def fused_gemm_lowrank_add(
             as float8_e8m0fnu or as uint8 codes. One scale is for 32 columns.
         groups (int): Row m of x is in group m % groups. Group g uses rows
             [g * N, (g + 1) * N) of b. All groups use the same a.
+        config (Optional[dict]): Used instead of the tuned config.
 
     Returns:
         torch.Tensor: out.
@@ -184,5 +188,6 @@ def fused_gemm_lowrank_add(
         raise ValueError("all tensors must be on the same GPU")
 
     if out.numel():
-        fused_gemm_lowrank_add_(x, a, b, out, float(scale), x_scale, groups)
+        config_str = None if config is None else serialize_dict(config)
+        fused_gemm_lowrank_add_(x, a, b, out, float(scale), x_scale, groups, config_str)
     return out
