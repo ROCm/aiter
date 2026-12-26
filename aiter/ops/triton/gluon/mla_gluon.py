@@ -66,6 +66,7 @@
 # formatting-disabled region. black is the one CI enforces, so it wins.
 import functools  # noqa: I001
 import math
+import struct
 
 import torch
 import triton
@@ -1022,6 +1023,34 @@ def _bh32bn64_min_rows(num_sms):
     return math.ceil(_bh32bn64_config()["h32_min_rows_per_cu"] * num_sms)
 
 
+# fp32 of the log2(e) literal that bh32bn64 multiplies fp32(sm_scale) by
+# (qk_scale in mla_gluon_single_pass.py).
+_LOG2E_FP32 = struct.unpack("f", struct.pack("f", 1.44269504089))[0]
+
+
+def _fp32(x):
+    """x >= 0 rounded to fp32 as Triton's launcher passes an fp32 argument,
+    (float)x in C: inf past the fp32 range, where struct.pack raises."""
+    try:
+        return struct.unpack("f", struct.pack("f", x))[0]
+    except OverflowError:
+        return math.inf
+
+
+def _bh32bn64_scale_ok(sm_scale):
+    """Whether bh32bn64 computes the softmax at this sm_scale as given:
+    sm_scale >= 0, and either 0 in fp32 (sm_scale <= 2^-150, run as ZERO_SCALE)
+    or c = fp32(fp32(sm_scale) * fp32(log2(e))), the kernel's product, a finite
+    fp32 of at least 2^-126. Below that the kernel raises c to 2^-126, which
+    reweighs the keys; past the fp32 range c is inf, and a zero score gives NaN."""
+    # 0 <= sm_scale is also False for NaN: the scores past a row's last key are
+    # -inf before they are scaled
+    return 0 <= sm_scale and (
+        sm_scale <= 2.0**-150
+        or 2.0**-126 <= _fp32(_fp32(sm_scale) * _LOG2E_FP32) < math.inf
+    )
+
+
 def _mla_gluon_single_pass_groups(
     q_nope,
     kv_c,
@@ -1043,8 +1072,10 @@ def _mla_gluon_single_pass_groups(
 
     bh32bn64 serves a prefill call with at least one query row, a 3-D bf16
     q_nope (no MTP), a bf16 o, a bf16 [N, 512] kv_c with N > 0, unit inner
-    strides of q_nope and kv_c, no lse, no kv_split_info, kv_scale 1 and
-    sm_scale >= 0, with no sink or a 1-D one:
+    strides of q_nope and kv_c, no lse, no kv_split_info, kv_scale 1, no sink
+    or a 1-D one, and an sm_scale that _bh32bn64_scale_ok accepts (>= 0, and
+    either 0 in fp32 or with an fp32 product with log2(e) that is a finite
+    normal fp32):
     - nhead 32, from _bh32bn64_min_rows(num_sms) query rows: the
       h32_min_rows_per_cu of the gfx950 config for each CU (_bh32bn64_config);
     - nhead 64 (two programs per row), when the bh64 checks in
@@ -1083,12 +1114,10 @@ def _mla_gluon_single_pass_groups(
         and q_nope.stride(2) == 1
         and kv_c.stride(1) == 1
         and kv_scale == 1.0
-        # also False for NaN: the scores past a row's last key are -inf before
-        # they are scaled
-        and sm_scale >= 0
         # the kernel reads the sink at attn_sink.stride(0): a [1, H] view
         # would be read past its end
         and (attn_sink is None or attn_sink.dim() == 1)
+        and _bh32bn64_scale_ok(sm_scale)
     ):
         return 0
     return groups

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import math
+
 import pytest
 import torch
 
@@ -674,6 +676,34 @@ def test_pa_prefill_sparse_gfx950_zero_scale_exact(H, with_sink):
     out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, 0.0)
     # the exact result to a relative tolerance of 2^-7; with the scale raised
     # to 2^-126 the output is about 4/3 of it without a sink, more with one
+    torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
+
+
+# Two scales that bh32bn64 would not compute as given, at H=32 and
+# T = _bh32_min_rows(), where it serves other scales. At 2^-130,
+# fp32(sm_scale) * fp32(log2(e)) is below the smallest normal fp32, which the
+# kernel raises it to: the first key (score 2^126) would weigh 2 against the
+# second key's 1, not e^(1/16). At 3e38 that product overflows to inf, and the
+# zero scores would give NaN. Each row's output is its first KV row times the
+# first key's softmax weight (the second KV row is 0).
+@pytest.mark.parametrize("sm_scale", [2.0**-130, 3e38], ids=["2^-130", "3e38"])
+def test_pa_prefill_sparse_gfx950_extreme_scale_exact(sm_scale):
+    _gfx950_only()
+    T, H, D, dev = _bh32_min_rows(), 32, 512, "cuda"
+    torch.manual_seed(0)
+    q = torch.zeros(T, H, D, dtype=torch.bfloat16, device=dev)
+    kv = torch.zeros(2, D, dtype=torch.bfloat16, device=dev)
+    kv[0] = torch.randn(D, device=dev)
+    if sm_scale < 1:  # scores 2^126 and 0
+        q[..., 0] = 2.0**63
+        kv[0, 0] = 2.0**63
+        w0 = 1 / (1 + math.exp(-(2.0**126) * sm_scale))
+    else:  # q is 0: both scores are 0
+        w0 = 0.5
+    indices = torch.tensor([0, 1], dtype=torch.int32, device=dev).repeat(T)
+    indptr = torch.arange(0, 2 * T + 1, 2, dtype=torch.int32, device=dev)
+    expected = (w0 * kv[0].double()).expand(T, H, D)
+    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, None, sm_scale)
     torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
 
 

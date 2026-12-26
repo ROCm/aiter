@@ -144,10 +144,10 @@ def _mla_gluon_single_pass(
     kv_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[D, 8]], [BLOCK_K, D], [1, 0]
     )
-    # The scores past a row's last key are -inf before they are scaled, and
-    # -inf * 0 is NaN, so c is raised to at least the smallest normal fp32. Only
-    # a positive sm_scale below about 8e-39 is raised (0 runs as ZERO_SCALE): a
-    # key with score s then weighs 2^(s * 2^-126), not 2^(c s).
+    # A guard only: the host selects this regime where c is a finite normal fp32
+    # or sm_scale is 0 (mla_gluon.py, _bh32bn64_scale_ok), and ZERO_SCALE uses no
+    # qk_scale. Without it, a c of 0 would turn the scores past a row's last key,
+    # -inf before they are scaled, into NaN (-inf * 0).
     qk_scale = gl.maximum(sm_scale * 1.44269504089, 1.1754943508222875e-38)
 
     tile = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_K, D], kv_sl)
