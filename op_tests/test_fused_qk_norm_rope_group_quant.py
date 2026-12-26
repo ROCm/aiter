@@ -38,7 +38,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl import flydsl_qk_norm_rope_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility.fp4_utils import f32_to_mx_e8m0_scale
@@ -1053,10 +1053,12 @@ def main():
         )
 
     # --- gfx1250: multi-row kernel vs coarse and K-only kernels, byte-exact ---
-    if get_gfx() == "gfx1250" and q_fp8:
+    # The multi-row kernel takes only head counts that are a multiple of 4.
+    path_H = [H for H in args.H if H % 4 == 0]
+    if get_gfx_runtime() == "gfx1250" and q_fp8 and path_H:
         path_rows = [
             test_fused_qk_norm_rope_group_quant_paths(T, H, eps)
-            for T, H, eps in itertools.product(args.T, args.H, (1e-6, 0.0))
+            for T, H, eps in itertools.product(args.T, path_H, (1e-6, 0.0))
         ]
         aiter.logger.info(
             "fused_qk_norm_rope_group_quant gfx1250 path differential (markdown):\n%s",
