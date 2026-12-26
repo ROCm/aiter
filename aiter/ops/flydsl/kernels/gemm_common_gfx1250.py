@@ -545,6 +545,35 @@ def gemm_a8w8_k_pipe_valid(
     )
 
 
+def gemm_a8w8_pipelined_valid(
+    tile_k: int,
+    use_cluster: bool,
+    k_pipe: int = 0,
+    b_nt: bool = False,
+    *,
+    mx32: bool = True,
+    preload: bool = False,
+    split_k: int = 1,
+) -> bool:
+    """Whether ``launch_gemm_a8w8`` can take its software-pipelined K loop
+    (kernelName suffix ``_pl``).
+
+    The loop needs mxfp8_32, no scale preload, no cluster, split_k 1 and
+    tile_k >= 256 (two 128-deep k-steps per K-tile). It is a K-step schedule
+    of its own, so it does not combine with K-substep pipelining (``_pd``),
+    and it has not been run with non-temporal B loads (``_bnt``).
+    """
+    return bool(
+        mx32
+        and not preload
+        and not use_cluster
+        and split_k == 1
+        and tile_k >= 256
+        and not k_pipe
+        and not b_nt
+    )
+
+
 def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     """K-tiles the compute-bound kernel stages per TDM super."""
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
@@ -593,6 +622,7 @@ __all__ = [
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
     "gemm_a8w8_k_pipe_valid",
+    "gemm_a8w8_pipelined_valid",
     "gemm_a8w8_use_quadrant",
     "k_zigzag_quad_schedule",
     "lds_load_b32_raw",
