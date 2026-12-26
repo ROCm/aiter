@@ -997,6 +997,24 @@ class TestGroupedFmoeResultToCsv(unittest.TestCase):
         )
         self.assertEqual(len(written), len(table))
 
+    def test_e2e_tune_keeps_the_ck_pair_it_replaces(self):
+        """A FlyDSL row that beats an untagged CK pair keeps it as flydsl_fallback;
+        a key that has one keeps that one, and another FlyDSL row is not kept."""
+        module, table, keys, _ = self._model_table("glm5_ptpc_tuned_fmoe.csv")
+        kept = table[table["_tag"] == "flydsl_fallback"]
+        pairs = kept.assign(_tag=float("nan"))
+        flydsl = table[table["kernelName1"].str.startswith("impl__flydsl_")]
+        flydsl = flydsl[flydsl["gfx"] == "gfx950"]
+        got = module._keep_replaced_ck_pairs(pairs, flydsl, keys)
+        self.assertEqual(set(got["_tag"]), {"flydsl_fallback"})
+        self.assertEqual(len(got), len(kept))
+        for rows in (table, flydsl):
+            got = module._keep_replaced_ck_pairs(rows, flydsl, keys)
+            self.assertEqual(
+                int((got["_tag"] == "flydsl_fallback").sum()),
+                int((rows["_tag"] == "flydsl_fallback").sum()),
+            )
+
     def test_mxfp4_tune_keeps_the_replaced_rows(self):
         """The MXFP4 tuner writes and sorts a table without losing or updating its
         flydsl_fallback rows."""

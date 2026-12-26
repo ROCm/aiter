@@ -1025,6 +1025,29 @@ def _flydsl_fallback_rows(tunedf: "pd.DataFrame") -> "pd.Series":
     return tags.str.endswith(FLYDSL_FALLBACK_TAG).astype(bool)
 
 
+def _keep_replaced_ck_pairs(existing, new, keys) -> "pd.DataFrame":
+    """`existing` with the untagged gfx950 pairs that end in a CK stage 2 and that a
+    whole-graph FlyDSL row of `new` replaces tagged flydsl_fallback: dispatch runs them
+    for the calls the FlyDSL row cannot. A key that has such a row keeps it."""
+    if "gfx" not in keys:
+        return existing
+    flydsl = new[
+        (new["gfx"].astype(str) == "gfx950")
+        & new["kernelName1"].astype(str).str.startswith("impl__flydsl_")
+    ]
+    row_keys = existing[keys].apply(tuple, axis=1)
+    kept = set(row_keys[_flydsl_fallback_rows(existing)])
+    tags = existing.get("_tag", pd.Series("", index=existing.index)).map(row_tag)
+    replaced = (
+        row_keys.isin(set(flydsl[keys].apply(tuple, axis=1)) - kept)
+        & (tags == "")
+        & existing["kernelName2"].astype(str).str.startswith("moe_ck2stages_")
+    )
+    if not replaced.any():
+        return existing
+    return existing.assign(_tag=tags.mask(replaced, FLYDSL_FALLBACK_TAG))
+
+
 class FmoeTuner(TunerCommon):
     SUPPORTS_FAST_SCAN = False
     SUPPORTS_POWER_SELECT = True
@@ -7635,9 +7658,12 @@ class FmoeTuner(TunerCommon):
                     if c in new_tunedf.columns and c in existing_df.columns
                 ]
                 if key_cols:
-                    # Remove from existing any rows that will be replaced by new results
-                    new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
+                    # Remove from existing any rows that will be replaced by new results,
                     # but keep the pairs their FlyDSL rows fall back to.
+                    existing_df = _keep_replaced_ck_pairs(
+                        existing_df, new_tunedf, key_cols
+                    )
+                    new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
                     keep_mask = ~existing_df[key_cols].apply(tuple, axis=1).isin(
                         new_keys
                     ) | _flydsl_fallback_rows(existing_df)
