@@ -111,7 +111,10 @@ def _grouped_gemm_kernel(
 
     M_expert = expert_end - expert_start
     num_pid_m = tl.cdiv(M_expert, BLOCK_M)
-    num_pid_n: tl.constexpr = tl.cdiv(N, BLOCK_N)
+    # Triton 3.6 does not fold a @triton.jit call such as tl.cdiv into a
+    # tl.constexpr; Python operators on constexpr operands fold on every
+    # version. Revert to tl.cdiv once 3.6 is no longer supported.
+    num_pid_n: tl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
 
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     group_id = local_pid // num_pid_in_group
@@ -233,8 +236,10 @@ def _grouped_gemm_dw_kernel(
     HAS_GATHER_IDX: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    num_k_blocks: tl.constexpr = tl.cdiv(K, BLOCK_K)
-    num_n_blocks: tl.constexpr = tl.cdiv(N, BLOCK_N)
+    # Plain ceil-div for the Triton 3.6 constexpr folding limit, see
+    # _grouped_gemm_kernel above.
+    num_k_blocks: tl.constexpr = (K + BLOCK_K - 1) // BLOCK_K
+    num_n_blocks: tl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
     blocks_per_expert: tl.constexpr = num_k_blocks * num_n_blocks
 
     expert_id = pid // blocks_per_expert
