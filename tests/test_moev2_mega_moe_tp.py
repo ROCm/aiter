@@ -763,6 +763,22 @@ def test_engine_health_reset_release():
     assert reason.index("big-M wait on a peer gave up") < reason.index("timed out")
 
 
+def test_clear_errors_is_deprecated_and_clears_nothing():
+    """Legacy's `clear_errors()` warns at the caller and leaves every error word set:
+    only `reset()` (collective) clears them."""
+    mtp = _Fake(tp=1)
+    flags = torch.zeros(legacy_engine.FLAG_INTS, dtype=torch.int32)
+    mtp.engine._flag = types.SimpleNamespace(local=flags)
+    mtp.engine.error_flag().fill_(legacy_engine.ERR_FLAG)
+    mtp._bigm = legacy.MegaMoeTPBigM.__new__(legacy.MegaMoeTPBigM)
+    mtp._bigm._err = torch.ones(1, dtype=torch.int32)
+    with pytest.warns(DeprecationWarning, match=r"only reset\(\)") as record:
+        mtp.clear_errors()
+    assert record[0].filename == __file__
+    assert int(mtp.error_flag().item()) == legacy_engine.ERR_FLAG | legacy.ERR_BIGM
+    assert mtp.log == []
+
+
 def test_a_failed_capture_warmup_runs_again():
     mtp = _Fake(tp=1, bigm_m=40, small_max=39)
     template = path.MegaMoeTPTemplate(mtp)

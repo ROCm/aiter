@@ -28,12 +28,13 @@ from .common import (
     AUX_SYS,
     MAX_TP,
     V4I,
-    alive,
     amax,
     before,
+    before_end,
     bf16x8_to_f32,
     bld,
     bst,
+    entry_error,
     f32_bits_add,
     f32_bits_max,
     fp4_pack,
@@ -54,6 +55,8 @@ from .common import (
     make_trace,
     now,
     pack_bf16x8,
+    peer_deadline,
+    post_error,
     rsrc,
     sum_live,
     trace_ptr,
@@ -66,7 +69,6 @@ from .gemm import build_bigm_unit, build_gemm
 from .mega_moe_tp_config import (
     C_ECNT,
     C_EPOCH,
-    C_ERR,
     C_FILL,
     C_OFF,
     C_PH,
@@ -77,6 +79,7 @@ from .mega_moe_tp_config import (
     C_TURN,
     C_UN,
     C_XW,
+    C_YL,
     CTRL_TNC,
     ERR_YAG,
     FLAG_TN,
@@ -201,6 +204,7 @@ def compile_mega_moe_tp(
     a_loader, ag8_convert, ag_send = kc.get("a_loader ag8_convert ag_send")
     _ag_send_meta, _ag_send_meta_ll = kc.get("_ag_send_meta _ag_send_meta_ll")
     claim_addr, comm_help, comm_wave = kc.get("claim_addr comm_help comm_wave")
+    (err_words,) = kc.get("err_words")
     compute_units, const_expr, ctrl_at = kc.get("compute_units const_expr ctrl_at")
     (TNL,) = kc.get("TNL")
     _drop_stale, _dyn_zero, fin_key = kc.get("_drop_stale _dyn_zero fin_key")
@@ -209,7 +213,7 @@ def compile_mega_moe_tp(
     init_lds, layout_tag, lb_finish = kc.get("init_lds layout_tag lb_finish")
     lb_g2_prefetch, name, peer_rs = kc.get("lb_g2_prefetch name peer_rs")
     peer_sel, poll_loop, poll_zero = kc.get("peer_sel poll_loop poll_zero")
-    push_dll, quant_chunks, signal_loop = kc.get("push_dll quant_chunks signal_loop")
+    push_dll, quant_chunks = kc.get("push_dll quant_chunks")
     yag_flush, yag_wait, zero_masked = kc.get("yag_flush yag_wait zero_masked")
 
     TN_V = H // 8
@@ -428,7 +432,6 @@ def compile_mega_moe_tp(
                     lb_g2_prefetch(L, tid % i32(64), a)
                 if const_expr(DLL):
                     push_dll(L, tid, a, 1)
-                    signal_loop(L, tid, a, epoch)
                 comm_help(L, tid, a, epoch)
             else:
                 if const_expr(DLL):
@@ -490,6 +493,7 @@ def compile_mega_moe_tp(
         tn_w: fx.Int64,
         off_qall: fx.Int64,
         off_sall: fx.Int64,
+        wait_ticks: fx.Int64,
     ):
         a = dict(locals())
         tid = fx.Int32(gpu.thread_id("x"))
@@ -502,6 +506,15 @@ def compile_mega_moe_tp(
             mine = (rank == i32(j)).select(peers[j], mine)
         a.update(peer=peers, mine=fx.Int64(mine), ttot=tp * m)
         tr(tid, 0)
+        words, own = err_words(a)
+        err = entry_error(own)
+        a["skip"] = err != i32(0)
+        a["wait_end"] = peer_deadline(a["skip"], wait_ticks)
+        # a launch after a timeout: the word again into every rank's, before this CTA
+        # pushes anything (the barrier after init_lds), so no peer reads the data this
+        # launch pushes with its word still clear
+        if a["skip"] & (tid == i32(0)):
+            post_error(words, err)
         _dyn_zero(L, tid)
         init_lds(L, tid, a)
         gpu.barrier()
@@ -600,6 +613,7 @@ def compile_mega_moe_tp(
         tn_w: fx.Int64,
         off_qall: fx.Int64,
         off_sall: fx.Int64,
+        wait_ticks: fx.Int64,
         i32_grid: fx.Int32,
         stream: fx.Stream,
     ):
@@ -1122,7 +1136,7 @@ def compile_bigm_kernel(
         dc: fx.Int64,  # MORI device communicator
         consumed: fx.Int64,  # [tp][NQ] int32 puts awaited before this launch (persistent;
         # the next launch's at consumed ^ (tp * NQ * 4): two buffers in turn)
-        offs: fx.Int64,  # [8] int64 arena region offsets
+        offs: fx.Int64,  # [9] int64 arena region offsets
         xin: fx.Int64,  # [m, H] bf16 own rows
         ids: fx.Int64,  # [m, K1] int32
         tw: fx.Int64,  # [m, K1] f32
@@ -1148,6 +1162,7 @@ def compile_bigm_kernel(
         rank: fx.Int32,
         m: fx.Int32,
         ucap: fx.Int32,
+        wait_ticks: fx.Int64,
     ):
         sa = fx.SharedAllocator()
         st = sa.allocate(Shared).peek()
@@ -1179,15 +1194,19 @@ def compile_bigm_kernel(
             "off_erecv": off_of(5),
             "off_q": off_of(6),
             "off_qs": off_of(7),
+            "off_err": off_of(8),
         }
 
         def ca(i):
             return ctrl + fx.Int64(i * i32(4))
 
+        own_err = wb + a["off_err"]
+        skip = entry_error(own_err) != i32(0)
+        wait_end = peer_deadline(skip, wait_ticks)
         if const_expr(YDS):
             # (YDS) this launch's number: the persistent count (read before any item; the GW
             # item stores it + 1 at the end) + 1
-            a["yl"] = g_ld_sys(ca(i32(C_ERR + 20))) + i32(1)
+            a["yl"] = g_ld_sys(ca(i32(C_YL))) + i32(1)
 
         def yflag_v():
             return (a["yl"] & i32(0xFFFFFF)) | i32(0x5A000000)
@@ -1251,6 +1270,12 @@ def compile_bigm_kernel(
 
         rpb = rsrc(pbases)
 
+        def err_words():  # every rank's error word as mapped here
+            return [
+                fx.Int64(bld(rpb, i32(p * 8), 0, T.i64)) + a["off_err"]
+                for p in range(tp)
+            ]
+
         def put(peer, dst_region, dst_off, src_region, src_off, nbytes, q):
             # region + offset of the peer's arena <- the same of ours (remote-signalled)
             dst = (
@@ -1273,14 +1298,13 @@ def compile_bigm_kernel(
                     slot = fx.Int64(sig_slot(dc, p, i32(q)))
                     tgt = sig_base(p, q) + n
                     cur = g_ld_sys(slot)
-                    t0 = now()
-                    while before(cur, tgt) & alive(t0):
+                    while before(cur, tgt) & before_end(wait_end):
                         rocdl.s_sleep(2)
                         cur = g_ld_sys(slot)
                     if before(
                         cur, tgt
                     ):  # gave up on a peer: flag it (the results are not valid)
-                        g_st_sys(ca(i32(C_ERR)), i32(1))
+                        post_error(err_words(), i32(1), own_err, skip)
 
         def ph(k, kind):
             return ca(i32(C_PH) + (k * i32(NKIND) + i32(kind)) * i32(32))
@@ -2394,13 +2418,13 @@ def compile_bigm_kernel(
                     fo = ((p * i32(C) + k) * i32(NSB) + b) * i32(4)
                     fa = wp("qs") + fx.Int64(fo)
                     want = yflag_v()
-                    t0 = now()
                     cur = g_ld_sys(fa)
-                    while (cur != want) & alive(t0):
+                    while (cur != want) & before_end(wait_end):
                         rocdl.s_sleep(2)
                         cur = g_ld_sys(fa)
+                    # gave up on a peer: flag it (the results are not valid)
                     if cur != want:
-                        g_st_sys(ca(i32(C_ERR)), i32(1))
+                        post_error(err_words(), i32(1), own_err, skip)
                 gpu.barrier()
             else:
                 wait_puts_n(QY, k * i32(NSB) + b + i32(1))
@@ -2489,7 +2513,7 @@ def compile_bigm_kernel(
                 wait_puts(QY, NSB, i32(C - 1))
             if const_expr(YDS):  # noqa: SIM102 - preserve FlyDSL branches
                 if tid == i32(0):
-                    g_st_sys(ca(i32(C_ERR + 20)), a["yl"])
+                    g_st_sys(ca(i32(C_YL)), a["yl"])
             if const_expr(tailq == 1):
                 wait_puts(QS, NSB, i32(C - 1))
             gpu.barrier()
@@ -2520,6 +2544,10 @@ def compile_bigm_kernel(
 
         rf_item = item_rf_y if tailq in (0, 3) else item_rf
 
+        # a launch after a timeout: the word again into every rank's, before this CTA puts
+        # anything (claim's barrier)
+        if skip & (tid == i32(0)):
+            post_error(err_words(), i32(1))
         t = claim()
         alive_ = t < nall
         while alive_:
@@ -2597,6 +2625,7 @@ def compile_bigm_kernel(
         rank: fx.Int32,
         m: fx.Int32,
         ucap: fx.Int32,
+        wait_ticks: fx.Int64,
         grid: fx.Int32,
         stream: fx.Stream,
     ):

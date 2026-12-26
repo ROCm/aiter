@@ -23,7 +23,6 @@ from .gemm import bigm_lds
 from .mega_moe_tp import LDS_LIMIT
 from .mega_moe_tp_config import (
     BIGM_CTRL_INTS,
-    C_ERR,
     CMAX,
     NQ,
     PAD,
@@ -108,7 +107,7 @@ class MegaMoeTPBigM:
     Per batch the chunk plan and options come from the tuned csv, else defaults.
     """
 
-    REGIONS = ("xq", "xs", "ids", "tw", "eq", "erecv", "q", "qs")
+    REGIONS = ("xq", "xs", "ids", "tw", "eq", "erecv", "q", "qs", "err")
 
     def __init__(
         self,
@@ -132,12 +131,14 @@ class MegaMoeTPBigM:
         ygather=False,
         situ=(1.0, 1.0),
         shared=None,
+        wait_ticks,
     ):
         """shared: the shared expert's (index experts) MXFP8 (w1, w1_scale, w2, w2_scale)
         (mega_moe_tp.shuffle_weight_mega_fp8 + e8m0_shuffle); w1 / w2 then the routed ones
         only (experts)"""
         self.sh8 = shared is not None
         self.H, self.I, self.E, self.K = hidden, inter, experts, topk
+        self.wait_ticks = wait_ticks  # the waits' limit (s_memrealtime ticks)
         self.K1, self.NE = topk + 1, experts + 1
         self.tp = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
@@ -178,6 +179,7 @@ class MegaMoeTPBigM:
             "erecv": T * RB,
             "q": T * H * (2 if self.ygather else 1),
             "qs": T * 4,
+            "err": 4,  # the error word: written by every rank's timeouts
         }
         # (ar, YG8: the y gather as int8 rows) every rank's dequantized rows land here
         self.yg8 = self.ygather and dict(self.opts).get("AITER_BIGM_YG8") == "1"
@@ -210,6 +212,7 @@ class MegaMoeTPBigM:
         self.offs = torch.tensor(
             [sd.offset(r_) for r_ in self.REGIONS], dtype=torch.int64, device=dev
         )
+        self._err = sd.view("err", (1,), torch.int32)
         m = T // tp
         bf = torch.bfloat16
         self.normed = torch.empty((m, H), dtype=bf, device=dev)
@@ -225,6 +228,7 @@ class MegaMoeTPBigM:
             -(-self.NE // 8) + UQ + 2
         )
         self.utab = torch.zeros(8 * self.uslots * 4, dtype=torch.int32, device=dev)
+        # the per-launch block, then persistent ints (C_YL)
         self.ctrl = torch.zeros(BIGM_CTRL_INTS + 32, dtype=torch.int32, device=dev)
         self.chunks_t = {}
         # moe()'s padding buffers (m not a multiple of PAD), the largest padded size
@@ -340,22 +344,18 @@ class MegaMoeTPBigM:
         return dst[self.rank][:T]
 
     def poll_errors(self) -> int:
-        """Nonzero if a wait on a peer inside the kernel gave up since the last clear."""
-        return int(self.ctrl[C_ERR].item())
-
-    def clear_errors(self) -> None:
-        # (the watchdog word only: the words after it persist across launches, e.g. the
-        # YDS launch number at C_ERR + 20 -- every rank's must stay in step)
-        self.ctrl[C_ERR].zero_()
+        """Nonzero if a wait on a peer inside the kernel, on any rank, gave up since the
+        last reset()."""
+        return int(self._err.item())
 
     def error_flag(self):
-        """The sticky watchdog word as a 1-element device tensor (no sync): 1 if a wait gave
-        up since the last clear."""
-        return self.ctrl[C_ERR : C_ERR + 1]
+        """The error word as a 1-element device tensor (no sync): 1 if a wait, on any rank,
+        gave up since the last reset()."""
+        return self._err
 
     def reset(self) -> None:
         """Collective: re-base the per-(peer, queue) signal bases on the received signals and
-        clear the watchdog word -- after a wait gave up the bases may be out of step with the
+        clear the error word -- after a wait gave up the bases may be out of step with the
         peers' puts (every later wait on that queue would time out)."""
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.sd.group)
@@ -369,6 +369,7 @@ class MegaMoeTPBigM:
         )
         self.sd.consumed[self._cpar].copy_(got)
         self.ctrl.zero_()
+        self._err.zero_()
         # (ctrl holds the YDS launch count too: it restarts, so the y gather's flags of the
         # earlier launches -- the "qs" region, compared with that count -- must go as well)
         self.sd.view("qs", (self.Tmax,), torch.int32).zero_()
@@ -515,8 +516,9 @@ class MegaMoeTPBigM:
 
     def _run(self, launch, args):
         if launch not in self._ready:
-            # compile (or load) on every rank first: the kernel's waits on peers have a 2 s
-            # watchdog, a launch must not start while a peer is still compiling
+            # compile (or load) on every rank first: the kernel's waits on peers give up
+            # wait_ticks after the launch starts, a launch must not start while a peer is
+            # still compiling
             _bigm_cached(launch, args)
             torch.cuda.synchronize()
             dist.barrier(group=self.sd.group)
@@ -751,6 +753,7 @@ class MegaMoeTPBigM:
                 self.rank,
                 m,
                 self._ucap(T),
+                self.wait_ticks,
                 self.cu,
                 torch.cuda.current_stream(),
             ),
