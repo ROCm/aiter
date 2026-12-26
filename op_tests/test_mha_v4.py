@@ -1378,16 +1378,20 @@ def test_mha_v4_rejects_unsupported_contracts():
 
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 validation")
 @parametrize(
-    ("batch", "kv_splits"),
+    ("batch", "rows", "kv_splits"),
     [
-        param(9, 1, id="output_past_4gib"),
-        param(1, 16, id="kv_split_partials_past_4gib"),
+        # gfx950's hd128 BF16 row adds its batch offsets in 64 bits: only one batch must fit.
+        param(9, 16384, 1, skip=get_gfx() == "gfx950", id="output_past_4gib"),
+        param(
+            1, 16384, 16, skip=get_gfx() == "gfx950", id="kv_split_partials_past_4gib"
+        ),
+        param(1, 9 * 16384, 1, id="one_batch_past_4gib"),
     ],
 )
-def test_mha_v4_rejects_buffers_past_4gib(batch, kv_splits):
-    # 512 MiB of BF16 per batch: the ninth batch, or the ninth slice of one, starts at 4 GiB.
-    q = torch.empty((batch, 16384, 128, 128), device="cuda", dtype=torch.bfloat16)
-    k = torch.empty((batch, 16384, 8, 128), device="cuda", dtype=torch.bfloat16)
+def test_mha_v4_rejects_buffers_past_4gib(batch, rows, kv_splits):
+    # 512 MiB of BF16 per 16384 rows: the ninth batch, slice or run of rows starts at 4 GiB.
+    q = torch.empty((batch, rows, 128, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.empty((batch, rows, 8, 128), device="cuda", dtype=torch.bfloat16)
     with expect_raises(RuntimeError, match="past the 4 GiB"):
         mha_v4(q, k, k, *(AttentionFormat.BF16,) * 3, kv_splits=kv_splits)
 
@@ -1665,6 +1669,13 @@ _KV_SPLIT_FORMATS = [
     (AttentionFormat.INT8, AttentionFormat.INT8, native_fp8_format()),
     (native_fp8_format(),) * 3,
 ]
+# Absolute LSE slack past the relative bound, by Q format: over 60 seeds on gfx950 the split
+# needed up to 0.016 nats with BF16 Q/K, 0.022 with FP8 and 0.058 with INT8.
+_KV_SPLIT_LSE_SLACK = {
+    AttentionFormat.BF16: 2e-2,
+    native_fp8_format(): 4e-2,
+    AttentionFormat.INT8: 8e-2,
+}
 
 
 def _patched_cu_count(cus):
@@ -1746,7 +1757,8 @@ def test_mha_v4_kv_splits_match_the_unsplit_call(
     assert split[0] < unsplit[0] * 1.1 + 1e-3, (split, unsplit)
     # The split moves the LSE error by noise on the order of the recipe's own quantization error
     # (~0.003 nats for BF16, 0.2-0.6 for INT8 and FP8 Q/K), so it is bounded relative to it.
-    assert split[1] < unsplit[1] * 1.1 + 2e-2, (split, unsplit)
+    slack = _KV_SPLIT_LSE_SLACK[formats[0]]
+    assert split[1] < unsplit[1] * 1.1 + slack, (split, unsplit)
 
 
 def test_mha_v4_kv_splits_auto_fills_one_wave():
@@ -2911,6 +2923,109 @@ def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal)
         formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
     else:
         formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1],
+            k[b : b + 1],
+            v[b : b + 1],
+            *formats,
+            causal=causal,
+            **scale_modes,
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
+_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
+# (recipe, causal) of every hd128 row that adds its offsets in 64 bits.
+_HD128_ROWS_64 = [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)] + [
+    ("bf16", False),
+    ("bf16fp8", False),
+]
+
+
+def _hd128_recipe_args(recipe):
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
+    if recipe == "bf16fp8":
+        return (AttentionFormat.BF16, AttentionFormat.BF16, native_fp8_format()), {}
+    return _causal_recipe_args(recipe)
+
+
+def _pin_per_tensor_scale(x, channel=0):
+    """Make row (b, 0, 0) of every batch 128 * e_channel: the largest value of each batch, also
+    after FP8's Hadamard rotation (11.3 in every lane), so per-tensor scales are one batch's.
+    """
+    x[:, 0, 0] = 0
+    x[:, 0, 0, channel] = 128.0
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 validation")
+@parametrize("recipe, causal", _HD128_ROWS_64)
+def test_mha_v4_hd128_addresses_batches_past_4gib(recipe, causal):
+    # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB.
+    torch.manual_seed(56)
+    batch = 5
+    q = torch.randn((batch, 32768, 128, 128), device="cuda", dtype=torch.bfloat16)
+    _pin_per_tensor_scale(q)
+    keys = 32768 if causal else 256
+    k = torch.randn((1, keys, 8, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    formats, scale_modes = _hd128_recipe_args(recipe)
+
+    out = mha_v4(
+        q,
+        k.repeat(batch, 1, 1, 1),
+        v.repeat(batch, 1, 1, 1),
+        *formats,
+        causal=causal,
+        **scale_modes,
+    )
+    assert out.nbytes > 2**32
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1], k, v, *formats, causal=causal, **scale_modes
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 validation")
+@parametrize(
+    "recipe, sequence_k, causal",
+    [
+        (r, n, c)
+        for r, n in (
+            ("mxfp4", 1 << 21),
+            ("mxfp6", 3 << 19),
+            ("mxfp8", 1 << 20),
+            ("fp8", 1 << 20),
+            ("i8fp8", 1 << 20),
+        )
+        for c in (False, True)
+    ]
+    + [("bf16", 1 << 19, False), ("bf16fp8", 1 << 20, False)],
+)
+def test_mha_v4_hd128_addresses_kv_batches_past_4gib(recipe, sequence_k, causal):
+    # At least 1 GiB of packed K and of packed V per batch: batch 4 starts past 4 GiB in both.
+    torch.manual_seed(57)
+    batch, heads = 5, 8
+    q = torch.randn((batch, 256, heads, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        (batch, sequence_k, heads, 128), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    # No query reads channel 0, so the pinned key, which every batch shares, draws no more
+    # attention than any other and the output stays each batch's own.
+    q[..., 0] = 0
+    _pin_per_tensor_scale(q, channel=1)
+    _pin_per_tensor_scale(k)
+    _pin_per_tensor_scale(v)
+    # One KV range: "auto" would split one batch more than five, which FP8 does not repeat.
+    formats, scale_modes = _hd128_recipe_args(recipe)
+    scale_modes = {**scale_modes, "kv_splits": 1}
 
     out = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
     for b in (0, batch - 1):
