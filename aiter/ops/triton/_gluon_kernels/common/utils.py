@@ -202,3 +202,16 @@ def consume_k_block(
         a_cur = a_nxt
         b_cur = b_nxt
     return gl.amd.gfx1250.wmma(a_cur, b_cur, acc)
+
+
+@gluon.jit
+def scale_to_fp16_range(x, AXIS: gl.constexpr):
+    """``x`` scaled so that it cannot overflow an fp16 cast, and the exponent ``e``.
+
+    Each slice along AXIS is divided by 2^e, the smallest power of two with
+    max |x| <= 2^15 (``e`` holds one value per slice, reduced over AXIS); multiply
+    the product back by 2^e. Slices with max |x| <= 2^15 get e = 0 and stay
+    bit-exact. In a scaled slice, values under 2^-40 to 2^-39 of the slice max,
+    depending on the max, flush to zero."""
+    e = gl.maximum(gl.ceil(gl.log2(gl.max(gl.abs(x), axis=AXIS))) - 15.0, 0.0)
+    return x * gl.exp2(-gl.expand_dims(e, AXIS)), e

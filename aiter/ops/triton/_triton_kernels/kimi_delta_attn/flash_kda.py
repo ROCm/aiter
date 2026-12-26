@@ -62,6 +62,7 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton._triton_kernels.common.fp16_range import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils import (
     CHUNK_DELTA_ATTN_TRITON_AUTOTUNE,
@@ -522,97 +523,130 @@ def _flash_kda_segment_kernel(
     o_w = i_w * BW + tl.arange(0, BW)
     m_w = o_w < W
 
-    # The state is [K, W]; K is split into two 64-row halves so each tile is a
-    # [64, BW] fp32 register block.
-    if INIT_IDENTITY:
-        b_h1 = tl.where(o_k1[:, None] == o_w[None, :], 1.0, 0.0)
-        b_h2 = tl.where(o_k2[:, None] == o_w[None, :], 1.0, 0.0)
-    elif HAS_H_IN:
-        if PAGED_H_IN:
-            i_n = tl.load(seg_seq + i_seg).to(tl.int64)
-            slot = tl.load(state_indices + i_n).to(tl.int64)
-            # A zero-start sequence's slot may hold a previous owner's state:
-            # mask the load so it is never read, not read and then discarded.
-            take = tl.load(has_initial_state + i_n).to(tl.int1)
-            m_h = m_w[None, :] & take
-            f_off = slot * cache_stride + i_h * V * K + o_w[None, :] * K
-            b_h1 = tl.load(state_cache + f_off + o_k1[:, None], mask=m_h, other=0.0).to(
-                tl.float32
-            )
-            b_h2 = tl.load(state_cache + f_off + o_k2[:, None], mask=m_h, other=0.0).to(
-                tl.float32
-            )
-        else:
-            s_off = (i_seg * H + i_h) * K * W + o_w[None, :]
-            b_h1 = tl.load(
-                h_in + s_off + o_k1[:, None] * W, mask=m_w[None, :], other=0.0
-            )
-            b_h2 = tl.load(
-                h_in + s_off + o_k2[:, None] * W, mask=m_w[None, :], other=0.0
-            )
-            b_h1 = b_h1.to(tl.float32)
-            b_h2 = b_h2.to(tl.float32)
-    else:
-        b_h1 = tl.zeros([64, BW], dtype=tl.float32)
-        b_h2 = tl.zeros([64, BW], dtype=tl.float32)
+    # A large incoming state takes u or U past fp16 range: inf, then NaN.
+    # The first attempt runs main's chunk step. Only when the segment ends
+    # with a non-finite state does a second attempt redo it from the incoming
+    # state, with u and U scaled into range every chunk. Scaling every chunk
+    # costs this serial loop 20-30% (each column max is a cross-warp
+    # reduction), and checking every chunk up to 7%. x * 0 is NaN for x inf
+    # or NaN and 0 otherwise. A non-finite U poisons the fp32 state for the
+    # rest of the segment, and the output pass adds o * 0 to U, since a finite
+    # U can still overflow the fp16 cast of the output product. Without v (the
+    # A_seg chain, h starting at I) |u| <= 1: keys are unit norm, beta <= 1
+    # and the decay <= 1, so that launch makes one attempt and checks nothing.
+    redo = False
+    for attempt in tl.static_range(2):
+        if attempt == 0 or redo:
+            # The state is [K, W]; K is split into two 64-row halves so each tile
+            # is a [64, BW] fp32 register block.
+            if INIT_IDENTITY:
+                b_h1 = tl.where(o_k1[:, None] == o_w[None, :], 1.0, 0.0)
+                b_h2 = tl.where(o_k2[:, None] == o_w[None, :], 1.0, 0.0)
+            elif HAS_H_IN:
+                if PAGED_H_IN:
+                    i_n = tl.load(seg_seq + i_seg).to(tl.int64)
+                    slot = tl.load(state_indices + i_n).to(tl.int64)
+                    # A zero-start sequence's slot may hold a previous owner's state:
+                    # mask the load so it is never read, not read and then discarded.
+                    take = tl.load(has_initial_state + i_n).to(tl.int1)
+                    m_h = m_w[None, :] & take
+                    f_off = slot * cache_stride + i_h * V * K + o_w[None, :] * K
+                    b_h1 = tl.load(
+                        state_cache + f_off + o_k1[:, None], mask=m_h, other=0.0
+                    ).to(tl.float32)
+                    b_h2 = tl.load(
+                        state_cache + f_off + o_k2[:, None], mask=m_h, other=0.0
+                    ).to(tl.float32)
+                else:
+                    s_off = (i_seg * H + i_h) * K * W + o_w[None, :]
+                    b_h1 = tl.load(
+                        h_in + s_off + o_k1[:, None] * W, mask=m_w[None, :], other=0.0
+                    )
+                    b_h2 = tl.load(
+                        h_in + s_off + o_k2[:, None] * W, mask=m_w[None, :], other=0.0
+                    )
+                    b_h1 = b_h1.to(tl.float32)
+                    b_h2 = b_h2.to(tl.float32)
+            else:
+                b_h1 = tl.zeros([64, BW], dtype=tl.float32)
+                b_h2 = tl.zeros([64, BW], dtype=tl.float32)
 
-    for j in range(n_chunks):
-        ws_idx = i_h * TOTAL_TILES + chunk_base + j
-        ck = ws_idx * C * K
-        t0 = tok_base + j * C
-        m_c = (t0 + o_c) < tok_end
-        m_cw = m_c[:, None] & m_w[None, :]
+            for j in range(n_chunks):
+                ws_idx = i_h * TOTAL_TILES + chunk_base + j
+                ck = ws_idx * C * K
+                t0 = tok_base + j * C
+                m_c = (t0 + o_c) < tok_end
+                m_cw = m_c[:, None] & m_w[None, :]
 
-        b_h1_bf = b_h1.to(tl.bfloat16)
-        b_h2_bf = b_h2.to(tl.bfloat16)
+                b_h1_bf = b_h1.to(tl.bfloat16)
+                b_h2_bf = b_h2.to(tl.bfloat16)
 
-        b_kd1 = tl.load(ws_kd + ck + o_c[:, None] * K + o_k1[None, :])
-        b_kd2 = tl.load(ws_kd + ck + o_c[:, None] * K + o_k2[None, :])
-        b_tmp = tl.dot(b_kd1, b_h1_bf) + tl.dot(b_kd2, b_h2_bf)
+                b_kd1 = tl.load(ws_kd + ck + o_c[:, None] * K + o_k1[None, :])
+                b_kd2 = tl.load(ws_kd + ck + o_c[:, None] * K + o_k2[None, :])
+                b_tmp = tl.dot(b_kd1, b_h1_bf) + tl.dot(b_kd2, b_h2_bf)
 
-        vo_off = t0 * H * V + i_h * V + o_c[:, None] * (H * V) + o_w[None, :]
-        if HAS_V:
-            b_v = tl.load(v_input + vo_off, mask=m_cw, other=0.0).to(tl.float32)
-        else:
-            b_v = tl.zeros([C, BW], dtype=tl.float32)
+                vo_off = t0 * H * V + i_h * V + o_c[:, None] * (H * V) + o_w[None, :]
+                if HAS_V:
+                    b_v = tl.load(v_input + vo_off, mask=m_cw, other=0.0).to(tl.float32)
+                else:
+                    b_v = tl.zeros([C, BW], dtype=tl.float32)
 
-        p_beta = beta_raw + t0 * H + i_h + o_c * H
-        b_beta = tl.sigmoid(tl.load(p_beta, mask=m_c, other=0.0).to(tl.float32))
+                p_beta = beta_raw + t0 * H + i_h + o_c * H
+                b_beta = tl.sigmoid(tl.load(p_beta, mask=m_c, other=0.0).to(tl.float32))
 
-        # Tail rows must stay zero: U feeds the state update, which sums over all
-        # C rows regardless of how many are real.
-        b_u = tl.where(m_c[:, None], (b_v - b_tmp) * b_beta[:, None], 0.0)
+                # Tail rows must stay zero: U feeds the state update, which sums
+                # over all C rows regardless of how many are real.
+                b_u = tl.where(m_c[:, None], (b_v - b_tmp) * b_beta[:, None], 0.0)
 
-        cc = ws_idx * 2 * C * C + o_c[:, None] * C + o_c[None, :]
-        b_inv = tl.load(ws_inv_mqk + cc)
-        b_U = tl.dot(b_inv, b_u.to(ws_inv_mqk.dtype.element_ty))
+                cc = ws_idx * 2 * C * C + o_c[:, None] * C + o_c[None, :]
+                b_inv = tl.load(ws_inv_mqk + cc)
+                if COMPUTE_OUTPUT:
+                    b_mqk = tl.load(ws_inv_mqk + cc + C * C)
+                    b_qd1 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k1[None, :])
+                    b_qd2 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k2[None, :])
+                    b_o = tl.dot(b_qd1, b_h1_bf) + tl.dot(b_qd2, b_h2_bf)
+                if attempt == 0:
+                    b_U = tl.dot(b_inv, b_u.to(ws_inv_mqk.dtype.element_ty))
+                    if COMPUTE_OUTPUT:
+                        b_o += tl.dot(b_mqk, b_U.to(b_mqk.dtype))
+                else:
+                    b_us, b_e = scale_to_fp16_range(b_u, 0)
+                    b_U = tl.dot(b_inv, b_us.to(ws_inv_mqk.dtype.element_ty))
+                    b_U *= tl.exp2(b_e)[None, :]
+                    if COMPUTE_OUTPUT:
+                        b_Us, b_e = scale_to_fp16_range(b_U, 0)
+                        b_o = tl.dot(
+                            b_mqk, b_Us.to(b_mqk.dtype), b_o * tl.exp2(-b_e)[None, :]
+                        )
+                        b_o *= tl.exp2(b_e)[None, :]
 
-        if COMPUTE_OUTPUT:
-            b_mqk = tl.load(ws_inv_mqk + cc + C * C)
-            b_qd1 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k1[None, :])
-            b_qd2 = tl.load(ws_qd + ck + o_c[:, None] * K + o_k2[None, :])
-            b_o = tl.dot(b_qd1, b_h1_bf) + tl.dot(b_qd2, b_h2_bf)
-            b_o += tl.dot(b_mqk, b_U.to(b_mqk.dtype))
-            tl.store(
-                out + vo_off,
-                b_o.to(out.dtype.element_ty),
-                mask=m_cw,
-                cache_modifier=CM_OUT,
-            )
+                if COMPUTE_OUTPUT:
+                    tl.store(
+                        out + vo_off,
+                        b_o.to(out.dtype.element_ty),
+                        mask=m_cw,
+                        cache_modifier=CM_OUT,
+                    )
+                    if attempt == 0 and HAS_V:
+                        # A non-finite output marks the state, which the check reads.
+                        b_U += b_o * 0.0
 
-        b_gt1 = tl.load(ws_gt + ws_idx * K + o_k1).to(tl.float32)
-        b_gt2 = tl.load(ws_gt + ws_idx * K + o_k2).to(tl.float32)
+                b_gt1 = tl.load(ws_gt + ws_idx * K + o_k1).to(tl.float32)
+                b_gt2 = tl.load(ws_gt + ws_idx * K + o_k2).to(tl.float32)
 
-        # The recurrence's own matmuls stay in bf16: widening them costs about
-        # 40% of the kernel and moved no error bound measurably, since the state
-        # they feed is accumulated in fp32 either way and U already carries
-        # whatever the inverse above lost.
-        b_U_bf = b_U.to(tl.bfloat16)
-        b_kr1_t = tl.load(ws_kr + ck + o_k1[:, None] + o_c[None, :] * K)
-        b_kr2_t = tl.load(ws_kr + ck + o_k2[:, None] + o_c[None, :] * K)
+                # The recurrence's own matmuls stay in bf16: widening them costs about
+                # 40% of the kernel and moved no error bound measurably, since the state
+                # they feed is accumulated in fp32 either way and U already carries
+                # whatever the inverse above lost.
+                b_U_bf = b_U.to(tl.bfloat16)
+                b_kr1_t = tl.load(ws_kr + ck + o_k1[:, None] + o_c[None, :] * K)
+                b_kr2_t = tl.load(ws_kr + ck + o_k2[:, None] + o_c[None, :] * K)
 
-        b_h1 = b_h1 * b_gt1[:, None] + tl.dot(b_kr1_t, b_U_bf).to(tl.float32)
-        b_h2 = b_h2 * b_gt2[:, None] + tl.dot(b_kr2_t, b_U_bf).to(tl.float32)
+                b_h1 = b_h1 * b_gt1[:, None] + tl.dot(b_kr1_t, b_U_bf).to(tl.float32)
+                b_h2 = b_h2 * b_gt2[:, None] + tl.dot(b_kr2_t, b_U_bf).to(tl.float32)
+
+            if attempt == 0 and HAS_V:
+                redo = tl.sum(tl.sum(b_h1 * 0.0 + b_h2 * 0.0, axis=1), axis=0) != 0.0
 
     if STORE_H_OUT:
         s_off = (i_seg * H + i_h) * K * W + o_w[None, :]

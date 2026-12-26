@@ -5,6 +5,7 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.common.utils import scale_to_fp16_range
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.device_info import get_num_xcds
@@ -105,8 +106,17 @@ def _solve_u(h, kd_a, inv_a, v, MMA: gl.constexpr, HAS_V: gl.constexpr):
     h_op = gl.convert_layout(_prow(h.to(gl.bfloat16)), gl.DotOperandLayout(1, MMA, 8))
     tmp = gl.amd.cdna4.mfma(kd_a, h_op, z)
     u = v - tmp if HAS_V else -tmp
+    if HAS_V:
+        # beta is folded into inv, so u is not scaled by it: with a large state
+        # it leaves fp16 range (inf, then NaN output) unless scaled down first.
+        # Without v (the A_seg chain, h starting at I) |u| <= 1: keys are unit
+        # norm, beta <= 1 and the decay <= 1, so no token step grows a column.
+        u, e = scale_to_fp16_range(u, 0)
     u_op = gl.convert_layout(_prow(u.to(inv_a.dtype)), gl.DotOperandLayout(1, MMA, 8))
-    return gl.amd.cdna4.mfma(inv_a, u_op, z), h_op
+    big_u = gl.amd.cdna4.mfma(inv_a, u_op, z)
+    if HAS_V:
+        big_u = big_u * gl.exp2(e)[None, :]
+    return big_u, h_op
 
 
 @gluon.jit
@@ -127,10 +137,21 @@ def _output(h_op, big_u, qd_a, mqk_a, MMA: gl.constexpr):
     o = gl.amd.cdna4.mfma(
         qd_t, gl.convert_layout(h_op, gl.DotOperandLayout(1, MT, 8)), z
     )
+    big_u, e = scale_to_fp16_range(big_u, 0)
     u_t = gl.convert_layout(_prow(big_u.to(mqk_a.dtype)), gl.DotOperandLayout(1, MT, 8))
-    return gl.amd.cdna4.mfma(
-        gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8)), u_t, o
+    # e reaches o's layout as ones @ (e / C in every row), exact in bf16. Converting
+    # e's layout instead goes through LDS and a barrier, which the copier waves of
+    # _cw_walk never reach.
+    C: gl.constexpr = big_u.shape[0]
+    e_t = _prow((big_u * 0 + e[None, :] * (1.0 / C)).to(gl.bfloat16))
+    ones = gl.full(mqk_a.shape, 1.0, gl.bfloat16, gl.DotOperandLayout(0, MT, 8))
+    e = gl.amd.cdna4.mfma(
+        ones, gl.convert_layout(e_t, gl.DotOperandLayout(1, MT, 8)), z
     )
+    o = gl.amd.cdna4.mfma(
+        gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8)), u_t, o * gl.exp2(-e)
+    )
+    return o * gl.exp2(e)
 
 
 @gluon.jit
