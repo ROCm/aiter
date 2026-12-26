@@ -9,6 +9,11 @@ import triton
 
 from aiter.ops.triton._triton_kernels.fusions import (
     _mhc_asymmetric_sinkhorn_kernel,
+    _mhc_dsv4_mix_bwd_kernel,
+    _mhc_dsv4_mix_kernel,
+    _mhc_dsv4_post_bwd_kernel,
+    _mhc_dsv4_pre_bwd_kernel,
+    _mhc_dsv4_project_kernel,
     _mhc_fused_kernel,
     _mhc_fused_split_kernel,
     _mhc_head_kernel,
@@ -32,12 +37,18 @@ _HEAD_FALLBACK = triton.Config(
     {"BLOCK_M": 16, "BLOCK_K": 64, "BLOCK_C": 128}, num_warps=4, num_stages=1
 )
 
+_DSV4_STREAM_FALLBACK = triton.Config(
+    {"BLOCK_M": 32, "BLOCK_C": 64, "NUM_CSPLIT": 5}, num_warps=2, num_stages=2
+)
+_DSV4_MIX_FALLBACK = triton.Config({"BLOCK_M": 16}, num_warps=4, num_stages=2)
+_DSV4_POST_BWD_FALLBACK = triton.Config({"BLOCK_C": 512}, num_warps=1, num_stages=2)
+
 DEVICE_ARCH = arch_info.get_arch()
 
 _LOGGER = AiterTritonLogger()
 
-# DSV4 forward paths below are Triton. Backward deliberately recomputes the
-# formulas with PyTorch until dedicated Triton backward kernels are available.
+# mhc_head_dsv4's backward recomputes the formula with PyTorch until it has a
+# Triton kernel. mhc_pre_dsv4 and mhc_post_dsv4 have backward kernels.
 MHC_DSV4_BACKWARD_FALLBACK = "pytorch_recompute"
 
 
@@ -1358,46 +1369,6 @@ def mhc_post_pre(
     return h_post, h_res, layer_input_out, residual_out
 
 
-def _mhc_pre_dsv4_torch(
-    residual: torch.Tensor,
-    fn: torch.Tensor,
-    scale: torch.Tensor,
-    base: torch.Tensor,
-    eps: float,
-    pre_eps: float,
-    sinkhorn_eps: float,
-    post_multiplier: float,
-    sinkhorn_iters: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Differentiable correctness fallback used only by DSV4 backward."""
-    M, n, C = residual.shape
-    x = residual.float().reshape(M, n * C)
-    rms = torch.sqrt(torch.mean(x.square(), dim=-1, keepdim=True) + eps)
-    phi = fn.T.to(residual.dtype)
-    logits = (x / rms) @ phi.float()
-    stream_scale = torch.cat(
-        (
-            scale[0].expand(n),
-            scale[1].expand(n),
-            scale[2].expand(n * n),
-        )
-    )
-    logits = logits * stream_scale + base.float()
-    pre = torch.sigmoid(logits[:, :n]) + pre_eps
-    post = (post_multiplier * torch.sigmoid(logits[:, n : 2 * n])).unsqueeze(-1)
-    comb = logits[:, 2 * n :].reshape(M, n, n)
-    if sinkhorn_iters > 0:
-        row_max = comb.amax(dim=-1, keepdim=True)
-        comb = torch.exp(comb - row_max)
-        comb = comb / comb.sum(dim=-1, keepdim=True) + sinkhorn_eps
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + sinkhorn_eps)
-        for _ in range(sinkhorn_iters - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + sinkhorn_eps)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + sinkhorn_eps)
-    layer_input = torch.einsum("mn,mnc->mc", pre, residual.float())
-    return post, comb, layer_input.to(residual.dtype)
-
-
 def _mhc_head_dsv4_torch(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1465,6 +1436,129 @@ def _validate_dsv4_parameters(
     return M, n, C
 
 
+def _mhc_dsv4_sinkhorn(
+    raw_comb: torch.Tensor, sinkhorn_iters: int, sinkhorn_eps: float
+) -> torch.Tensor:
+    """Doubly stochastic ``[M,n,n]`` mix of the ``[M,n,n]`` logits."""
+    M, n, _ = raw_comb.shape
+    raw_comb_flat = raw_comb.view(M, n * n)
+    comb = torch.empty((M, n, n), dtype=raw_comb.dtype, device=raw_comb.device)
+    comb_flat = comb.view(M, n * n)
+    sink_cfg = get_tuned_kernel_config(
+        "fusions", "MHC_DSV4", "_mhc_asymmetric_sinkhorn_kernel", _SINKHORN_FALLBACK
+    )
+    _mhc_asymmetric_sinkhorn_kernel[(M,)](
+        raw_comb_flat,
+        comb_flat,
+        M=M,
+        stride_logits_m=raw_comb_flat.stride(0),
+        stride_logits_n=raw_comb_flat.stride(1),
+        stride_out_m=comb_flat.stride(0),
+        stride_out_n=comb_flat.stride(1),
+        n=n,
+        N_POW2_RES=triton.next_power_of_2(n * n),
+        NUM_SINKHORN_ITERS=sinkhorn_iters,
+        eps=sinkhorn_eps,
+        num_warps=sink_cfg.num_warps,
+    )
+    return comb
+
+
+def _mhc_dsv4_config(
+    kernel_name: str, fallback: triton.Config, config: dict | None = None
+) -> dict:
+    """Launch arguments of a DSV4 kernel: its tuned entry, then ``config``."""
+    cfg = get_tuned_kernel_config(
+        "fusions", "MHC_DSV4", kernel_name, fallback, warn_on_miss=False
+    )
+    return {
+        **cfg.kwargs,
+        "num_warps": cfg.num_warps,
+        "num_stages": cfg.num_stages,
+        **(config or {}),
+    }
+
+
+def _mhc_dsv4_stream_config(
+    kernel_name: str, C: int, config: dict | None = None
+) -> tuple[int, dict]:
+    """``(splits of C, launch arguments)`` of a kernel that streams the residual."""
+    tile = _mhc_dsv4_config(kernel_name, _DSV4_STREAM_FALLBACK, config)
+    BLOCK_C = max(16, min(tile["BLOCK_C"], triton.next_power_of_2(C)))
+    SPLIT_C = triton.cdiv(C, tile.pop("NUM_CSPLIT") * BLOCK_C) * BLOCK_C
+    return triton.cdiv(C, SPLIT_C), {**tile, "BLOCK_C": BLOCK_C, "SPLIT_C": SPLIT_C}
+
+
+def _mhc_pre_dsv4_mixes(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    layer: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    params: tuple,
+    config: dict | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Project ``residual`` and activate its mixes.
+
+    With ``pre_mix``, writes ``layer_input`` to ``layer``. Without it, ``layer``
+    is the gradient of ``layer_input`` and the partial ``d(pre)`` is returned.
+    Returns ``(mixes, rsigma, pre, post, raw_comb, partial d(pre) or None)``.
+    """
+    M, n, C = residual.shape
+    N = fn.shape[0]
+    eps, pre_eps, _, post_multiplier, _ = params
+    kw = {"dtype": torch.float32, "device": residual.device}
+    splits, tile = _mhc_dsv4_stream_config("_mhc_dsv4_project_kernel", C, config)
+    acc = torch.empty((splits, M, N), **kw)
+    acc_sq = torch.empty((splits, M), **kw)
+    dpre = torch.empty((splits, M, n), **kw) if pre_mix is None else None
+    N_POW2 = max(16, triton.next_power_of_2(N))
+    _mhc_dsv4_project_kernel[(triton.cdiv(M, tile["BLOCK_M"]), splits)](
+        residual,
+        fn,
+        layer,
+        dpre if pre_mix is None else pre_mix,
+        acc,
+        acc_sq,
+        M,
+        C=C,
+        n=n,
+        N=N,
+        N_POW2=N_POW2,
+        CARRIED=pre_mix is not None,
+        **tile,
+    )
+    mixes = torch.empty((M, N), **kw)
+    rsigma = torch.empty((M,), **kw)
+    pre = torch.empty((M, n), **kw)
+    post = torch.empty((M, n, 1), **kw)
+    raw_comb = torch.empty((M, n, n), **kw)
+    tile = _mhc_dsv4_config("_mhc_dsv4_mix_kernel", _DSV4_MIX_FALLBACK)
+    _mhc_dsv4_mix_kernel[(triton.cdiv(M, tile["BLOCK_M"]),)](
+        acc,
+        acc_sq,
+        scale,
+        base,
+        mixes,
+        rsigma,
+        pre,
+        post,
+        raw_comb,
+        M,
+        eps,
+        pre_eps,
+        post_multiplier,
+        K=n * C,
+        n=n,
+        N=N,
+        N_POW2=N_POW2,
+        NUM_SPLITS=splits,
+        **tile,
+    )
+    return mixes, rsigma, pre, post, raw_comb, dpre
+
+
 def _mhc_pre_dsv4_forward(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1502,26 +1596,7 @@ def _mhc_pre_dsv4_forward(
         alphas=scale,
         phi_transposed=True,
     )
-    raw_comb_flat = raw_comb.view(M, n * n)
-    comb = torch.empty((M, n, n), dtype=raw_comb.dtype, device=raw_comb.device)
-    comb_flat = comb.view(M, n * n)
-    sink_cfg = get_tuned_kernel_config(
-        "fusions", "MHC_DSV4", "_mhc_asymmetric_sinkhorn_kernel", _SINKHORN_FALLBACK
-    )
-    _mhc_asymmetric_sinkhorn_kernel[(M,)](
-        raw_comb_flat,
-        comb_flat,
-        M=M,
-        stride_logits_m=raw_comb_flat.stride(0),
-        stride_logits_n=raw_comb_flat.stride(1),
-        stride_out_m=comb_flat.stride(0),
-        stride_out_n=comb_flat.stride(1),
-        n=n,
-        N_POW2_RES=triton.next_power_of_2(n * n),
-        NUM_SINKHORN_ITERS=sinkhorn_iters,
-        eps=sinkhorn_eps,
-        num_warps=sink_cfg.num_warps,
-    )
+    comb = _mhc_dsv4_sinkhorn(raw_comb, sinkhorn_iters, sinkhorn_eps)
     return post, comb, layer_input
 
 
@@ -1533,6 +1608,7 @@ class _MHCPreDSV4(torch.autograd.Function):
         fn,
         scale,
         base,
+        pre_mix,
         eps,
         pre_eps,
         sinkhorn_eps,
@@ -1540,35 +1616,121 @@ class _MHCPreDSV4(torch.autograd.Function):
         sinkhorn_iters,
         config,
     ):
-        ctx.save_for_backward(residual, fn, scale, base)
         ctx.params = (eps, pre_eps, sinkhorn_eps, post_multiplier, sinkhorn_iters)
-        return _mhc_pre_dsv4_forward(
+        if pre_mix is None:
+            ctx.save_for_backward(residual, fn, scale, base)
+            return _mhc_pre_dsv4_forward(residual, fn, scale, base, *ctx.params, config)
+        M, n, C = _validate_dsv4_parameters(residual, fn, scale, base, head=False)
+        if (
+            pre_mix.shape != (M, n)
+            or pre_mix.dtype != torch.float32
+            or pre_mix.device != residual.device
+            or not pre_mix.is_contiguous()
+        ):
+            raise ValueError(
+                f"pre_mix must be a contiguous float32 [{M},{n}] on the residual's "
+                f"device, got {pre_mix.dtype} {tuple(pre_mix.shape)}"
+            )
+        layer_input = torch.empty((M, C), dtype=residual.dtype, device=residual.device)
+        if M == 0:
+            mixes = torch.empty((0, fn.shape[0]), dtype=fn.dtype, device=fn.device)
+            rsigma, pre = mixes[:, 0], mixes[:, :n]
+            post, comb = pre.reshape(0, n, 1), mixes[:, 2 * n :].reshape(0, n, n)
+        else:
+            mixes, rsigma, pre, post, raw_comb, _ = _mhc_pre_dsv4_mixes(
+                residual, fn, scale, base, layer_input, pre_mix, ctx.params, config
+            )
+            comb = _mhc_dsv4_sinkhorn(raw_comb, sinkhorn_iters, sinkhorn_eps)
+        ctx.save_for_backward(residual, fn, scale, base, pre_mix, mixes, rsigma)
+        return post, comb, layer_input, pre
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_post, grad_comb, grad_layer, grad_pre=None):
+        residual, fn, scale, base, *carried = ctx.saved_tensors
+        M, n, C = residual.shape
+        N = fn.shape[0]
+        no_grads = (None,) * 6
+        if M == 0:
+            zeros = [torch.zeros_like(t) for t in (residual, fn, scale, base)]
+            zeros.append(torch.zeros_like(carried[0]) if carried else None)
+            return (*zeros, *no_grads)
+        _, _, sinkhorn_eps, post_multiplier, sinkhorn_iters = ctx.params
+        grad_layer = grad_layer.contiguous()
+        if carried:
+            pre_mix, mixes, rsigma = carried
+        else:
+            mixes, rsigma, pre_mix, _, _, grad_pre = _mhc_pre_dsv4_mixes(
+                residual, fn, scale, base, grad_layer, None, ctx.params
+            )
+            grad_pre = grad_pre.sum(0)
+
+        dlogits = torch.empty_like(mixes)
+        tile = _mhc_dsv4_config("_mhc_dsv4_mix_bwd_kernel", _DSV4_MIX_FALLBACK)
+        _mhc_dsv4_mix_bwd_kernel[(triton.cdiv(M, tile["BLOCK_M"]),)](
+            mixes,
+            scale,
+            base,
+            grad_pre.contiguous(),
+            grad_post.contiguous(),
+            grad_comb.contiguous(),
+            dlogits,
+            M,
+            post_multiplier,
+            sinkhorn_eps,
+            n=n,
+            N=N,
+            NUM_SINKHORN_ITERS=sinkhorn_iters,
+            **tile,
+        )
+
+        splits, tile = _mhc_dsv4_stream_config("_mhc_dsv4_pre_bwd_kernel", C)
+        dresidual = torch.empty_like(residual)
+        dpre = (
+            torch.empty((splits, M, n), dtype=torch.float32, device=residual.device)
+            if carried
+            else None
+        )
+        _mhc_dsv4_pre_bwd_kernel[(triton.cdiv(M, tile["BLOCK_M"]), splits)](
             residual,
             fn,
             scale,
-            base,
-            eps,
-            pre_eps,
-            sinkhorn_eps,
-            post_multiplier,
-            sinkhorn_iters,
-            config,
+            pre_mix,
+            mixes,
+            rsigma,
+            dlogits,
+            grad_layer,
+            dresidual,
+            dpre,
+            M,
+            C=C,
+            n=n,
+            N=N,
+            N_POW2=max(16, triton.next_power_of_2(N)),
+            CARRIED=bool(carried),
+            **tile,
         )
 
-    @staticmethod
-    def backward(ctx, grad_post, grad_comb, grad_layer):
-        residual, fn, scale, base = ctx.saved_tensors
-        inputs = tuple(
-            t.detach().requires_grad_(True) for t in (residual, fn, scale, base)
+        # Reductions over the rows, only for the parameters that are trained.
+        dfn = dscale = dbase = None
+        streams = (n, n, n * n)
+        if ctx.needs_input_grad[1]:
+            column_scale = torch.cat([s.expand(k) for s, k in zip(scale, streams)])
+            dproj = dlogits * column_scale * rsigma[:, None]
+            dfn = dproj.t() @ residual.view(M, n * C).float()
+        if ctx.needs_input_grad[2]:
+            parts = (dlogits * mixes).split(streams, dim=1)
+            dscale = torch.stack([part.sum() for part in parts])
+        if ctx.needs_input_grad[3]:
+            dbase = dlogits.sum(0)
+        return (
+            dresidual,
+            dfn,
+            dscale,
+            dbase,
+            dpre.sum(0) if carried else None,
+            *no_grads,
         )
-        with torch.enable_grad():
-            outputs = _mhc_pre_dsv4_torch(*inputs, *ctx.params)
-        grad_outputs = tuple(
-            torch.zeros_like(output) if grad is None else grad
-            for output, grad in zip(outputs, (grad_post, grad_comb, grad_layer))
-        )
-        grads = torch.autograd.grad(outputs, inputs, grad_outputs)
-        return (*grads, None, None, None, None, None, None)
 
 
 def mhc_pre_dsv4(
@@ -1583,14 +1745,23 @@ def mhc_pre_dsv4(
     hc_post_mult_value: float = 2.0,
     sinkhorn_repeat: int = 20,
     config: dict | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run DSV4 MHC pre-processing with a pure-Triton production forward.
+    pre_mix: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Run DSV4 MHC pre-processing with Triton forward and backward kernels.
 
     ``residual`` is ``[M,n,C]`` in fp16/bf16; ``fn`` is
     ``[2n+n²,n*C]`` FP32; ``scale`` is ``[3]`` FP32; and ``base`` is
     ``[2n+n²]`` FP32. Returns ``(post_mix, comb_mix, layer_input)`` with
     shapes ``[M,n,1]``, ``[M,n,n]``, and ``[M,C]``. The mixes are FP32.
-    Backward is the documented ``pytorch_recompute`` correctness fallback.
+
+    ``pre_mix`` (DSV4.1) is the ``[M,n]`` FP32 pre-mix of the sublayer before.
+    With it, ``layer_input`` is ``sum_i pre_mix[:,i] * residual[:,i]``, the
+    projection uses ``fn`` in FP32 instead of rounding it to the residual's
+    dtype, and the pre-mix of this residual is returned as a fourth output,
+    ``[M,n]`` FP32, for the next sublayer.
+
+    ``config`` overrides the tile of the forward projection. Backward is not
+    differentiable again.
     """
     if sinkhorn_repeat < 0:
         raise ValueError("sinkhorn_repeat must be non-negative")
@@ -1599,6 +1770,7 @@ def mhc_pre_dsv4(
         fn,
         scale,
         base,
+        pre_mix,
         rms_eps,
         hc_pre_eps,
         hc_sinkhorn_eps,
@@ -1615,19 +1787,16 @@ class _MHCPostDSV4(torch.autograd.Function):
         return mhc_post(None, layer_input, residual, post_mix, comb_mix, config)
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):
-        layer_input, residual, post_mix, comb_mix = ctx.saved_tensors
-        inputs = tuple(
-            t.detach().requires_grad_(True)
-            for t in (layer_input, residual, post_mix, comb_mix)
+        inputs = [t.contiguous() for t in ctx.saved_tensors]
+        grads = [torch.empty_like(t) for t in inputs]
+        M, n, C = inputs[1].shape
+        tile = _mhc_dsv4_config("_mhc_dsv4_post_bwd_kernel", _DSV4_POST_BWD_FALLBACK)
+        tile["BLOCK_C"] = min(tile["BLOCK_C"], triton.next_power_of_2(C))
+        _mhc_dsv4_post_bwd_kernel[(M,)](
+            *inputs, grad_out.contiguous(), *grads, C=C, n=n, **tile
         )
-        with torch.enable_grad():
-            x, res, post, comb = inputs
-            post_2d = post.squeeze(-1) if post.ndim == 3 else post
-            out = post_2d[:, :, None] * x.float()[:, None, :]
-            out = out + torch.einsum("mhc,mhj->mjc", res.float(), comb.float())
-            out = out.to(x.dtype)
-        grads = torch.autograd.grad(out, inputs, grad_out)
         return (*grads, None)
 
 
@@ -1639,7 +1808,7 @@ def mhc_post_dsv4(
     *,
     config: dict | None = None,
 ) -> torch.Tensor:
-    """Apply DSV4 post mixing with Triton forward and recomputation backward.
+    """Apply DSV4 post mixing with Triton forward and backward kernels.
 
     Shapes are ``layer_input=[M,C]``, ``residual=[M,n,C]``,
     ``post_mix=[M,n,1]`` (or ``[M,n]``), and ``comb_mix=[M,n,n]``.

@@ -1503,3 +1503,373 @@ def _mhc_post_pre_reduce_apply_kernel(
             ASYMMETRIC_EXP_DOMAIN,
             hc_sinkhorn_eps,
         )
+
+
+# ---- DSv4 training: mixes with a carried pre-mix, and the backward kernels ----
+
+
+@triton.jit
+def _mhc_dsv4_stream_scale(scale_ptr, rn, n: tl.constexpr):
+    """Scale of each mix column, layout [pre | post | comb]."""
+    return tl.load(scale_ptr + tl.where(rn < n, 0, tl.where(rn < 2 * n, 1, 2)))
+
+
+_mhc_dsv4_project_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_project_kernel",
+    ["n", "C", "BLOCK_M", "BLOCK_C", "SPLIT_C", "CARRIED"],
+)
+
+
+@triton.jit(repr=_mhc_dsv4_project_kernel_repr)
+def _mhc_dsv4_project_kernel(
+    x_ptr,  # (M, n, C)
+    fn_ptr,  # (N, n * C) fp32
+    layer_ptr,  # (M, C): layer_input, written if CARRIED, else its gradient, read
+    pre_ptr,  # CARRIED: (M, n), the carried pre-mix. Else (splits, M, n): d(pre)
+    acc_ptr,  # (splits, M, N) fp32: partial x @ fn.T
+    acc_sq_ptr,  # (splits, M) fp32: partial sum of x^2
+    M,
+    C: tl.constexpr,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    N_POW2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    SPLIT_C: tl.constexpr,
+    CARRIED: tl.constexpr,
+):
+    """Projection of the residual and one contraction over its streams, in one pass.
+
+    CARRIED (forward) keeps fn in fp32 and writes ``sum_h pre[h] * x[h]``.
+    Otherwise (backward) fn is rounded to x's dtype, as the DSv4 forward does,
+    and the contraction is ``d(pre)[h] = sum_c d(layer)[c] * x[h, c]``.
+    """
+    rm = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    split = tl.program_id(1)
+    rn = tl.arange(0, N_POW2)
+    i_n = tl.arange(0, n)
+    m_mask = rm < M
+    acc = tl.zeros([BLOCK_M, N_POW2], dtype=tl.float32)
+    acc_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
+    dpre = tl.zeros([BLOCK_M, n], dtype=tl.float32)
+    c_start = split * SPLIT_C
+    for c0 in range(c_start, tl.minimum(c_start + SPLIT_C, C), BLOCK_C):
+        rc = c0 + tl.arange(0, BLOCK_C)
+        c_mask = rc < C
+        tile_mask = m_mask[:, None] & c_mask[None, :]
+        layer_ptrs = layer_ptr + rm[:, None] * C + rc[None, :]
+        if CARRIED:
+            layer = tl.zeros([BLOCK_M, BLOCK_C], dtype=tl.float32)
+        else:
+            layer = tl.load(layer_ptrs, mask=tile_mask, other=0.0).to(tl.float32)
+        for h in tl.static_range(n):
+            rk = h * C + rc
+            x = tl.load(
+                x_ptr + rm[:, None] * (n * C) + rk[None, :], mask=tile_mask, other=0.0
+            ).to(tl.float32)
+            fn = tl.load(
+                fn_ptr + rn[None, :] * (n * C) + rk[:, None],
+                mask=(rn[None, :] < N) & c_mask[:, None],
+                other=0.0,
+            )
+            if not CARRIED:
+                fn = fn.to(x_ptr.dtype.element_ty).to(tl.float32)
+            acc += tl.dot(x, fn, input_precision="ieee")
+            acc_sq += tl.sum(x * x, axis=1)
+            if CARRIED:
+                pre_h = tl.load(pre_ptr + rm * n + h, mask=m_mask, other=0.0)
+                layer += pre_h[:, None] * x
+            else:
+                dpre_h = tl.sum(layer * x, axis=1)
+                dpre += tl.where(i_n[None, :] == h, dpre_h[:, None], 0.0)
+        if CARRIED:
+            tl.store(layer_ptrs, layer.to(layer_ptr.dtype.element_ty), mask=tile_mask)
+    row = split * M + rm
+    tl.store(
+        acc_ptr + row[:, None] * N + rn[None, :],
+        acc,
+        mask=m_mask[:, None] & (rn[None, :] < N),
+    )
+    tl.store(acc_sq_ptr + row, acc_sq, mask=m_mask)
+    if not CARRIED:
+        tl.store(pre_ptr + row[:, None] * n + i_n[None, :], dpre, mask=m_mask[:, None])
+
+
+_mhc_dsv4_mix_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_mix_kernel", ["n", "K", "BLOCK_M", "NUM_SPLITS"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_mix_kernel_repr)
+def _mhc_dsv4_mix_kernel(
+    acc_ptr,  # (NUM_SPLITS, M, N) fp32
+    acc_sq_ptr,  # (NUM_SPLITS, M) fp32
+    scale_ptr,  # (3,) fp32
+    base_ptr,  # (N,) fp32
+    mixes_ptr,  # (M, N) fp32, written: x @ fn.T / RMS(x)
+    rsigma_ptr,  # (M,) fp32, written: 1 / RMS(x)
+    pre_ptr,  # (M, n) fp32, written
+    post_ptr,  # (M, n) fp32, written
+    comb_ptr,  # (M, n * n) fp32, written: logits, before the Sinkhorn
+    M,
+    eps,
+    pre_eps,
+    post_mult,
+    K: tl.constexpr,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    N_POW2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """Reduce the partial projections in split order and activate the pre and post mixes."""
+    rm = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = tl.arange(0, N_POW2)
+    m_mask = rm < M
+    mask = m_mask[:, None] & (rn[None, :] < N)
+    mixes = tl.zeros([BLOCK_M, N_POW2], dtype=tl.float32)
+    acc_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
+    for split in tl.static_range(NUM_SPLITS):
+        row = split * M + rm
+        mixes += tl.load(acc_ptr + row[:, None] * N + rn[None, :], mask=mask, other=0.0)
+        acc_sq += tl.load(acc_sq_ptr + row, mask=m_mask, other=0.0)
+    rsigma = tl.math.rsqrt(acc_sq / K + eps)
+    mixes = mixes * rsigma[:, None]
+    tl.store(mixes_ptr + rm[:, None] * N + rn[None, :], mixes, mask=mask)
+    tl.store(rsigma_ptr + rm, rsigma, mask=m_mask)
+
+    base = tl.load(base_ptr + rn, mask=rn < N, other=0.0)
+    logits = mixes * _mhc_dsv4_stream_scale(scale_ptr, rn, n)[None, :] + base[None, :]
+    act = tl.sigmoid(logits)
+    is_pre = rn < n
+    is_post = (rn >= n) & (rn < 2 * n)
+    tl.store(
+        pre_ptr + rm[:, None] * n + rn[None, :],
+        act + pre_eps,
+        mask=m_mask[:, None] & is_pre[None, :],
+    )
+    tl.store(
+        post_ptr + rm[:, None] * n + (rn[None, :] - n),
+        act * post_mult,
+        mask=m_mask[:, None] & is_post[None, :],
+    )
+    tl.store(
+        comb_ptr + rm[:, None] * (n * n) + (rn[None, :] - 2 * n),
+        logits,
+        mask=mask & (rn[None, :] >= 2 * n),
+    )
+
+
+@triton.jit
+def _mhc_asymmetric_sinkhorn_grad(logits, grad, NUM_ITERS: tl.constexpr, eps):
+    """Gradient of ``_mhc_asymmetric_sinkhorn_kernel`` for (BLOCK_M, n, n) logits.
+
+    Each normalization's input is computed again from the softmax, so that the
+    program keeps one tile and not one per step.
+    """
+    soft = tl.exp(logits - tl.max(logits, axis=2)[:, :, None])
+    soft = soft / tl.sum(soft, axis=2)[:, :, None]
+    # Even steps normalize the columns and odd steps the rows.
+    for back in range(2 * NUM_ITERS - 1):
+        step = 2 * NUM_ITERS - 2 - back
+        comb = soft + eps
+        for t in range(step):
+            if t % 2 == 0:
+                comb = comb / (tl.sum(comb, axis=1)[:, None, :] + eps)
+            else:
+                comb = comb / (tl.sum(comb, axis=2)[:, :, None] + eps)
+        if step % 2 == 0:
+            col = tl.sum(comb, axis=1)[:, None, :] + eps
+            grad = grad / col - tl.sum(grad * comb, axis=1)[:, None, :] / (col * col)
+        else:
+            row = tl.sum(comb, axis=2)[:, :, None] + eps
+            grad = grad / row - tl.sum(grad * comb, axis=2)[:, :, None] / (row * row)
+    return soft * (grad - tl.sum(grad * soft, axis=2)[:, :, None])
+
+
+_mhc_dsv4_mix_bwd_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_mix_bwd_kernel", ["n", "BLOCK_M", "NUM_SINKHORN_ITERS"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_mix_bwd_kernel_repr)
+def _mhc_dsv4_mix_bwd_kernel(
+    mixes_ptr,  # (M, N) fp32
+    scale_ptr,  # (3,) fp32
+    base_ptr,  # (N,) fp32
+    dpre_ptr,  # (M, n) fp32
+    dpost_ptr,  # (M, n) fp32
+    dcomb_ptr,  # (M, n, n) fp32
+    dlogits_ptr,  # (M, N) fp32, written
+    M,
+    post_mult,
+    sinkhorn_eps,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    NUM_SINKHORN_ITERS: tl.constexpr,
+):
+    """Gradient of the logits from the gradients of the pre, post and comb mixes."""
+    rm = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    i_n = tl.arange(0, n)
+    m_mask = rm < M
+    grad_ptrs = (dpre_ptr, dpost_ptr)
+    for s in tl.static_range(2):
+        cols = rm[:, None] * N + s * n + i_n[None, :]
+        z = tl.load(mixes_ptr + cols, mask=m_mask[:, None], other=0.0)
+        z = z * tl.load(scale_ptr + s) + tl.load(base_ptr + s * n + i_n)[None, :]
+        act = tl.sigmoid(z)
+        grad = tl.load(
+            grad_ptrs[s] + rm[:, None] * n + i_n[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        )
+        if s == 1:
+            grad = grad * post_mult
+        tl.store(dlogits_ptr + cols, grad * act * (1 - act), mask=m_mask[:, None])
+
+    ij = i_n[:, None] * n + i_n[None, :]
+    mask = m_mask[:, None, None]
+    cols = rm[:, None, None] * N + 2 * n + ij[None, :, :]
+    grad = tl.load(
+        dcomb_ptr + rm[:, None, None] * (n * n) + ij[None, :, :], mask=mask, other=0.0
+    )
+    if NUM_SINKHORN_ITERS > 0:
+        z = tl.load(mixes_ptr + cols, mask=mask, other=0.0) * tl.load(scale_ptr + 2)
+        z = z + tl.load(base_ptr + 2 * n + ij)[None, :, :]
+        grad = _mhc_asymmetric_sinkhorn_grad(z, grad, NUM_SINKHORN_ITERS, sinkhorn_eps)
+    tl.store(dlogits_ptr + cols, grad, mask=mask)
+
+
+_mhc_dsv4_pre_bwd_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_pre_bwd_kernel",
+    ["n", "C", "BLOCK_M", "BLOCK_C", "SPLIT_C", "CARRIED"],
+)
+
+
+@triton.jit(repr=_mhc_dsv4_pre_bwd_kernel_repr)
+def _mhc_dsv4_pre_bwd_kernel(
+    x_ptr,  # (M, n, C)
+    fn_ptr,  # (N, n * C) fp32
+    scale_ptr,  # (3,) fp32
+    pre_ptr,  # (M, n) fp32: the pre-mix that made layer_input
+    mixes_ptr,  # (M, N) fp32
+    rsigma_ptr,  # (M,) fp32
+    dlogits_ptr,  # (M, N) fp32
+    dlayer_ptr,  # (M, C)
+    dx_ptr,  # (M, n, C), written
+    dpre_ptr,  # CARRIED: (splits, M, n) fp32, written: partial d(pre)
+    M,
+    C: tl.constexpr,
+    n: tl.constexpr,
+    N: tl.constexpr,
+    N_POW2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    SPLIT_C: tl.constexpr,
+    CARRIED: tl.constexpr,
+):
+    """Gradient of the residual, rounded once, and of a carried pre-mix."""
+    rm = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    split = tl.program_id(1)
+    rn = tl.arange(0, N_POW2)
+    i_n = tl.arange(0, n)
+    m_mask = rm < M
+    n_mask = rn < N
+    mix_ptrs = rm[:, None] * N + rn[None, :]
+    mix_mask = m_mask[:, None] & n_mask[None, :]
+    dmix = tl.load(dlogits_ptr + mix_ptrs, mask=mix_mask, other=0.0)
+    dmix = dmix * _mhc_dsv4_stream_scale(scale_ptr, rn, n)[None, :]
+    mixes = tl.load(mixes_ptr + mix_ptrs, mask=mix_mask, other=0.0)
+    rsigma = tl.load(rsigma_ptr + rm, mask=m_mask, other=0.0)
+    # mixes = (x @ fn.T) * rsigma, and d(rsigma)/dx = -rsigma^3 * x / (n * C).
+    radial = rsigma * rsigma / (n * C) * tl.sum(dmix * mixes, axis=1)
+    dproj = dmix * rsigma[:, None]
+    dpre = tl.zeros([BLOCK_M, n], dtype=tl.float32)
+    c_start = split * SPLIT_C
+    for c0 in range(c_start, tl.minimum(c_start + SPLIT_C, C), BLOCK_C):
+        rc = c0 + tl.arange(0, BLOCK_C)
+        c_mask = rc < C
+        tile_mask = m_mask[:, None] & c_mask[None, :]
+        dlayer = tl.load(
+            dlayer_ptr + rm[:, None] * C + rc[None, :], mask=tile_mask, other=0.0
+        ).to(tl.float32)
+        for h in tl.static_range(n):
+            rk = h * C + rc
+            x_offs = rm[:, None] * (n * C) + rk[None, :]
+            x = tl.load(x_ptr + x_offs, mask=tile_mask, other=0.0).to(tl.float32)
+            fn = tl.load(
+                fn_ptr + rn[:, None] * (n * C) + rk[None, :],
+                mask=n_mask[:, None] & c_mask[None, :],
+                other=0.0,
+            )
+            if not CARRIED:
+                fn = fn.to(x_ptr.dtype.element_ty).to(tl.float32)
+            pre_h = tl.load(pre_ptr + rm * n + h, mask=m_mask, other=0.0)
+            dx = (
+                tl.dot(dproj, fn, input_precision="ieee")
+                - radial[:, None] * x
+                + pre_h[:, None] * dlayer
+            )
+            tl.store(dx_ptr + x_offs, dx.to(dx_ptr.dtype.element_ty), mask=tile_mask)
+            if CARRIED:
+                dpre_h = tl.sum(dlayer * x, axis=1)
+                dpre += tl.where(i_n[None, :] == h, dpre_h[:, None], 0.0)
+    if CARRIED:
+        tl.store(
+            dpre_ptr + (split * M + rm[:, None]) * n + i_n[None, :],
+            dpre,
+            mask=m_mask[:, None],
+        )
+
+
+_mhc_dsv4_post_bwd_kernel_repr = make_kernel_repr(
+    "_mhc_dsv4_post_bwd_kernel", ["n", "C", "BLOCK_C"]
+)
+
+
+@triton.jit(repr=_mhc_dsv4_post_bwd_kernel_repr)
+def _mhc_dsv4_post_bwd_kernel(
+    x_ptr,  # (M, C)
+    res_ptr,  # (M, n, C)
+    post_ptr,  # (M, n)
+    comb_ptr,  # (M, n, n)  [src, dst]
+    dout_ptr,  # (M, n, C)
+    dx_ptr,  # (M, C), written
+    dres_ptr,  # (M, n, C), written
+    dpost_ptr,  # (M, n), written
+    dcomb_ptr,  # (M, n, n), written
+    C: tl.constexpr,
+    n: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Backward of ``_mhc_post_kernel``, one row a program."""
+    row = tl.program_id(0).to(tl.int64)
+    i_n = tl.arange(0, n)
+    post = tl.load(post_ptr + row * n + i_n)
+    dpost = tl.zeros([n], dtype=tl.float32)
+    dcomb = tl.zeros([n, n], dtype=tl.float32)
+    for c0 in range(0, C, BLOCK_C):
+        rc = c0 + tl.arange(0, BLOCK_C)
+        c_mask = rc < C
+        dout = tl.load(
+            dout_ptr + (row * n + i_n[:, None]) * C + rc[None, :],
+            mask=c_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        x = tl.load(x_ptr + row * C + rc, mask=c_mask, other=0.0).to(tl.float32)
+        dpost += tl.sum(dout * x[None, :], axis=1)
+        dx = tl.sum(post[:, None] * dout, axis=0)
+        tl.store(dx_ptr + row * C + rc, dx.to(dx_ptr.dtype.element_ty), mask=c_mask)
+        for h in tl.static_range(n):
+            res_offs = (row * n + h) * C + rc
+            res_h = tl.load(res_ptr + res_offs, mask=c_mask, other=0.0).to(tl.float32)
+            dcomb_h = tl.sum(dout * res_h[None, :], axis=1)
+            dcomb += tl.where(i_n[:, None] == h, dcomb_h[None, :], 0.0)
+            comb_h = tl.load(comb_ptr + (row * n + h) * n + i_n)
+            dres = tl.sum(comb_h[:, None] * dout, axis=0)
+            tl.store(
+                dres_ptr + res_offs, dres.to(dres_ptr.dtype.element_ty), mask=c_mask
+            )
+    tl.store(dpost_ptr + row * n + i_n, dpost)
+    tl.store(dcomb_ptr + (row * n + i_n[:, None]) * n + i_n[None, :], dcomb)

@@ -6,6 +6,11 @@ from aiter.ops.triton._triton_kernels.fusions.attn_res import (
 )
 from aiter.ops.triton._triton_kernels.fusions.mhc import (
     _mhc_asymmetric_sinkhorn_kernel,
+    _mhc_dsv4_mix_bwd_kernel,
+    _mhc_dsv4_mix_kernel,
+    _mhc_dsv4_post_bwd_kernel,
+    _mhc_dsv4_pre_bwd_kernel,
+    _mhc_dsv4_project_kernel,
     _mhc_fused_kernel,
     _mhc_fused_split_kernel,
     _mhc_head_kernel,
@@ -21,6 +26,11 @@ from aiter.ops.triton._triton_kernels.fusions.mhc_fused_post_pre_delayed_rmsnorm
 
 __all__ = [
     "_mhc_asymmetric_sinkhorn_kernel",
+    "_mhc_dsv4_mix_bwd_kernel",
+    "_mhc_dsv4_mix_kernel",
+    "_mhc_dsv4_post_bwd_kernel",
+    "_mhc_dsv4_pre_bwd_kernel",
+    "_mhc_dsv4_project_kernel",
     "_mhc_fused_kernel",
     "_mhc_fused_post_pre_delayed_rmsnorm_main_kernel",
     "_mhc_fused_post_pre_delayed_rmsnorm_reduce_kernel",

@@ -8,5 +8,34 @@
         "BLOCK_C": 128,
         "num_warps": 4,
         "num_stages": 1
+    },
+    "_mhc_dsv4_project_kernel": {
+        "BLOCK_M": 32,
+        "BLOCK_C": 64,
+        "NUM_CSPLIT": 5,
+        "num_warps": 2,
+        "num_stages": 2
+    },
+    "_mhc_dsv4_mix_kernel": {
+        "BLOCK_M": 16,
+        "num_warps": 4,
+        "num_stages": 2
+    },
+    "_mhc_dsv4_mix_bwd_kernel": {
+        "BLOCK_M": 16,
+        "num_warps": 4,
+        "num_stages": 2
+    },
+    "_mhc_dsv4_pre_bwd_kernel": {
+        "BLOCK_M": 32,
+        "BLOCK_C": 64,
+        "NUM_CSPLIT": 5,
+        "num_warps": 2,
+        "num_stages": 2
+    },
+    "_mhc_dsv4_post_bwd_kernel": {
+        "BLOCK_C": 512,
+        "num_warps": 1,
+        "num_stages": 2
     }
 }

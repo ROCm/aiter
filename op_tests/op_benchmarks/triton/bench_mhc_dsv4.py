@@ -7,6 +7,7 @@ Usage:
     python bench_mhc_dsv4.py
     python bench_mhc_dsv4.py --op head
     python bench_mhc_dsv4.py --op post
+    python bench_mhc_dsv4.py --op pre_carried --backward
     python bench_mhc_dsv4.py --metric bandwidth
 """
 
@@ -36,6 +37,7 @@ _SHAPES = [
     (16384, 4, 1024),
     (64, 4, 512),
     (1024, 4, 512),
+    (9236, 4, 5120),
 ]
 
 
@@ -46,6 +48,11 @@ def _make_pre_inputs(M, n, C, dtype, device="cuda"):
     scale = torch.ones(3, dtype=torch.float32, device=device)
     base = torch.zeros(rows, dtype=torch.float32, device=device)
     return residual, fn, scale, base
+
+
+def _make_pre_carried_inputs(M, n, C, dtype, device="cuda"):
+    pre_mix = torch.rand((M, n), dtype=torch.float32, device=device)
+    return (*_make_pre_inputs(M, n, C, dtype, device), pre_mix)
 
 
 def _make_head_inputs(M, n, C, dtype, device="cuda"):
@@ -62,6 +69,19 @@ def _make_post_inputs(M, n, C, dtype, device="cuda"):
     comb_mix = torch.randn(M, n, n, dtype=torch.float32, device=device)
     layer_input = torch.randn(M, C, dtype=dtype, device=device)
     return layer_input, residual, post_mix, comb_mix
+
+
+def _with_backward(kernel_fn):
+    """Forward, then the gradients of all the inputs with the outputs as cotangents."""
+
+    def run(**inputs):
+        inputs = {k: t.detach().requires_grad_() for k, t in inputs.items()}
+        outputs = kernel_fn(**inputs)
+        outputs = outputs if isinstance(outputs, tuple) else (outputs,)
+        cotangents = [t.detach() for t in outputs]
+        return torch.autograd.grad(outputs, list(inputs.values()), cotangents)
+
+    return run
 
 
 def benchmark(args):
@@ -89,9 +109,12 @@ def benchmark(args):
     @triton.testing.perf_report([config])
     def _run(M, n, C, provider):
         hp = dtype.itemsize
-        if op == "pre":
-            _p_gen = functools.partial(_make_pre_inputs, M, n, C, dtype)
+        if op in ("pre", "pre_carried"):
+            carried = op == "pre_carried"
+            make_inputs = _make_pre_carried_inputs if carried else _make_pre_inputs
+            _p_gen = functools.partial(make_inputs, M, n, C, dtype)
             _out_val_keys = ["residual", "fn", "scale", "base"]
+            _out_val_keys += ["pre_mix"] if carried else []
             kernel_fn = mhc_pre_dsv4
             rows = 2 * n + n * n
             # reads: residual + fn + scale + base; writes: post_mix + comb_mix + layer_input
@@ -103,6 +126,7 @@ def benchmark(args):
                 + M * n * 4  # post_mix fp32
                 + M * n * n * 4  # comb_mix fp32
                 + M * C * hp  # layer_input
+                + (2 * M * n * 4 if carried else 0)  # pre_mix in and out
             )
         elif op == "post":
             _p_gen = functools.partial(_make_post_inputs, M, n, C, dtype)
@@ -120,7 +144,7 @@ def benchmark(args):
             mem = M * n * C * hp + n * n * C * 4 + 1 * 4 + n * 4 + M * C * hp
 
         bencher.build_pool([_p_gen], [_out_val_keys])
-        ms = bencher.bench(kernel_fn)
+        ms = bencher.bench(_with_backward(kernel_fn) if args.backward else kernel_fn)
         if args.metric == "time":
             return ms
         return mem * 1e-9 / (ms * 1e-3)
@@ -132,7 +156,7 @@ def parse_args():
     parser = get_parser(kernel_name="MHC DSV4 kernels")
     parser.add_argument(
         "--op",
-        choices=["pre", "post", "head"],
+        choices=["pre", "pre_carried", "post", "head"],
         default="pre",
         help="Which DSV4 op to benchmark (default: pre)",
     )
@@ -145,7 +169,16 @@ def parse_args():
         parser, action="--metric", choices=["time", "bandwidth"], default="time"
     )
     parser.add_argument("-o", action="store_true", default=False)
-    return parser.parse_args()
+    parser.add_argument(
+        "--backward",
+        action="store_true",
+        default=False,
+        help="Time forward and backward together (--metric time only)",
+    )
+    args = parser.parse_args()
+    if args.backward and args.metric != "time":
+        parser.error("--backward needs --metric time")
+    return args
 
 
 def main():
