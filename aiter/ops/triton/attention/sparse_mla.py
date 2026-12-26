@@ -718,6 +718,71 @@ def _sparse_mla_fwd_gfx950_fp8(
     return out, lse
 
 
+def _sparse_mla_fwd_gfx942_pp(
+    q,
+    kv_buffer,
+    kv_indptr,
+    kv_indices,
+    softmax_scale,
+    out,
+    attn_sink,
+    *,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    routable,
+):
+    """(out, None) from the FlyDSL ping-pong kernel (aiter/ops/flydsl/sparse_mla_pp.py),
+    or None to stay on the Gluon kernel. It takes rope-free bf16 H=16 D=512 calls with a
+    uniform top-k (kv_indptr[t] == t * topk, topk % 32 == 0), a finite positive
+    softmax_scale, every tensor on q's device, no split-K, LSE, sentinel or epilogue
+    request, and a (tokens, top-k) where it is at least 1.1x faster
+    (sparse_mla_pp_preferred). Proving the CSR uniform syncs on the device, so it is
+    skipped under CUDA graph capture."""
+    if not routable or kv_lora_rank != 512 or qk_rope_head_dim != 0:
+        return None
+    try:
+        from aiter.ops.flydsl.sparse_mla_pp import (
+            same_device,
+            scale_ok,
+            sparse_mla_pp_fwd_flydsl,
+            sparse_mla_pp_preferred,
+            sparse_mla_pp_supported,
+        )
+    except ImportError:  # no FlyDSL in this environment
+        return None
+    num_queries = q.shape[0]
+    n_idx = kv_indices.numel()
+    topk = n_idx // num_queries if num_queries else 0
+    if not sparse_mla_pp_preferred(num_queries, topk) or not kv_buffer.is_contiguous():
+        return None
+    kv = kv_buffer.view(-1, kv_buffer.shape[-1])
+    if not sparse_mla_pp_supported(q, kv, n_idx, out):
+        return None
+    # the Gluon kernel takes what this one refuses (e.g. a zero scale): decline, not raise
+    if not scale_ok(float(softmax_scale)):
+        return None
+    if not same_device(q, kv, kv_indptr, kv_indices, out, attn_sink):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    expected = torch.arange(
+        0,
+        (num_queries + 1) * topk,
+        topk,
+        device=kv_indptr.device,
+        dtype=kv_indptr.dtype,
+    )
+    if kv_indptr.numel() != num_queries + 1 or not torch.equal(kv_indptr, expected):
+        return None
+    _LOGGER.info(
+        "SPARSE_MLA_FWD: gfx942 FlyDSL ping-pong, T=%d topk=%d", num_queries, topk
+    )
+    out = sparse_mla_pp_fwd_flydsl(
+        q, kv, kv_indices, out, softmax_scale=softmax_scale, attn_sink=attn_sink
+    )
+    return out, None
+
+
 def sparse_mla_fwd(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
@@ -748,6 +813,13 @@ def sparse_mla_fwd(
 
     Everything after softmax_scale is keyword-only: kv_indptr and kv_indices are
     both flat int32, so a positional mix-up would type-check and return garbage.
+
+    On gfx942, rope-free bf16 calls with H=16, D=512 and a uniform top-k (multiple
+    of 32) run the FlyDSL ping-pong kernel (aiter/ops/flydsl/sparse_mla_pp.py)
+    where it is at least 1.1x faster: from 320 queries at top-k >= 1536, 512 at
+    1024-1535, 640 at 256-1023 and 1024 at 128-255, and only when no split-K,
+    LSE, -1 sentinel or epilogue is requested. Everything else runs the Gluon
+    kernel.
 
     Supported KV cache formats. The format is inferred from kv_buffer's shape,
     dtype and kv_scale; each row gives what the caller has to pass. R is the
@@ -935,6 +1007,27 @@ def sparse_mla_fwd(
     arch = arch_info.get_arch()
     assert arch in SUPPORTED_ARCHS, f"sparse_mla_fwd does not support {arch}"
     _check_fp8_arch(arch, fmt, q.dtype)
+    if arch == "gfx942" and fmt == "bf16" and dot_precision == "bf16":
+        # Prefill-sized rope-free calls go to the FlyDSL ping-pong kernel.
+        res = _sparse_mla_fwd_gfx942_pp(
+            q,
+            kv_buffer,
+            kv_indptr,
+            kv_indices,
+            softmax_scale,
+            out,
+            attn_sink,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            routable=(
+                kv_splits is None
+                and not (skip_reduce or has_invalid or return_lse or has_extra)
+                and inv_rope_positions is None
+                and out_mxfp8 is None
+            ),
+        )
+        if res is not None:
+            return res
     q_is_fp8 = q.dtype == torch.float8_e4m3fn
     if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise ValueError(
