@@ -91,7 +91,8 @@ class IpcCommBuffers:
         err = rt.hipMemset(own, self._fill, ctypes.c_size_t(self._fill_bytes))
         err = err or rt.hipMemset(own, 0, ctypes.c_size_t(ERROR_BYTES))
         assert err == 0, f"hipMemset failed: {err}"
-        self.colors.zero_()
+        if self.colors.numel():
+            self.colors.zero_()
         torch.cuda.synchronize(self.device)
 
     def error(self):
