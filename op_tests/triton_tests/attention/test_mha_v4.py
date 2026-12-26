@@ -28,23 +28,29 @@ def make_inputs(batch, m, n, heads, kv_heads, head_dim=128):
 
 
 @pytest.mark.parametrize("qk_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
-def test_mha_v4_gfx1201_fused_rollback(qk_dtype):
+@pytest.mark.parametrize("group", [1, 2])
+def test_mha_v4_gfx1201_fused_rollback(qk_dtype, group):
     from unittest.mock import patch
 
     # With scale 1/D the first query sees logits 0, 20, 24, 44, 48.
     # The peaks at 24 and 48 each cross the 32-bit log2 gate. The last
     # key competes with 64 keys from the preceding tile, so stale sums
     # or unmasked padding have a visible effect on the answer.
-    q = torch.ones((1, 3, 1, 128), device="cuda")
+    q = torch.ones((1, 3, 2 * group, 128), device="cuda", dtype=torch.float32)
     q[:, 1].zero_()
     q[:, 2].neg_()
-    k = torch.zeros((1, 257, 1, 128), device="cuda")
+    k = torch.zeros((1, 257, 2, 128), device="cuda", dtype=torch.float32)
     for i, level in enumerate((0, 20, 24, 44, 48)):
         k[:, 64 * i : 64 * (i + 1)].fill_(level)
     v = torch.ones_like(k)
     v[:, -1].neg_()
-    score = (q.transpose(1, 2) @ k.transpose(1, 2).transpose(-2, -1)) / 128
-    ref = (score.softmax(-1) @ v.transpose(1, 2)).transpose(1, 2)
+    # Distinct KV heads expose an incorrect GQA head index.
+    k[:, :, 1].neg_()
+    v[:, :, 1].neg_()
+    keys = k.transpose(1, 2).repeat_interleave(group, dim=1)
+    values = v.transpose(1, 2).repeat_interleave(group, dim=1)
+    score = (q.transpose(1, 2) @ keys.transpose(-2, -1)) / 128
+    ref = (score.softmax(-1) @ values).transpose(1, 2)
     unit = torch.ones(1, device="cuda")
     fp8 = AttentionFormat.FP8_E4M3
     fmt = {
@@ -170,11 +176,12 @@ def test_mha_v4_bf16_seqlens_k(head_dim):
 
 
 @pytest.mark.parametrize("block", [1, 100, 512])
-def test_mha_v4_gfx1201_block_causal(block):
+@pytest.mark.parametrize("dim", [128, 256])
+def test_mha_v4_gfx1201_block_causal(block, dim):
     torch.manual_seed(61)
     m, n = 139, 217
     lens = torch.tensor([n, 106, 1, 0], device="cuda", dtype=torch.int32)
-    q, k, v = make_inputs(4, m, n, 4, 2, 256)
+    q, k, v = make_inputs(4, m, n, 4, 2, dim)
     kw = {"causal": True, "causal_block": block, "seqlens_k": lens, "return_lse": True}
     out, lse = mha_v4(q, k, v, *_FORMATS, **kw)
     packed, packed_lse = mha_v4_packed(q, k, v, q, k, v, *_FORMATS, *_MODES, **kw)
@@ -195,9 +202,24 @@ def test_mha_v4_gfx1201_block_causal(block):
     assert torch.count_nonzero(out[pos < 0]) == 0
 
 
-@pytest.mark.parametrize("splits", [1, 3])
+def test_mha_v4_gfx1201_rotation_tail_scale():
+    # An impulse in column zero rotates to a constant row. The last
+    # partial block sets the scale for every row, including the first.
+    x = torch.zeros((1, 17, 1, 128), device="cuda", dtype=torch.bfloat16)
+    x[:, 0, :, 0] = 1
+    x[:, -1, :, 0] = -4
+    codes, scale = quantize_fp8_rotated(x)
+    expected = torch.zeros_like(x, dtype=torch.float32)
+    expected[:, 0] = 112
+    expected[:, -1] = -448
+    peak = x[:, -1, 0, 0].abs().float().div(128**0.5).bfloat16()
+    torch.testing.assert_close(scale, peak.float() / 448, atol=0, rtol=2e-7)
+    torch.testing.assert_close(codes.float(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("splits,causal", [(1, False), (3, False), (3, True)])
 @pytest.mark.parametrize("fp8_qk", [False, True])
-def test_mha_v4_gfx1201_quantized_qk(splits, fp8_qk):
+def test_mha_v4_gfx1201_quantized_qk(splits, causal, fp8_qk):
     torch.manual_seed(356)
     q, k, v = make_inputs(3, 71, 257, 4, 2)
     # Only the first batch has a large common component. The others retain K.
@@ -215,7 +237,12 @@ def test_mha_v4_gfx1201_quantized_qk(splits, fp8_qk):
     vi, vs = quantize_fp8(v)
     modes = (AttentionScaleMode.F32_PER_TENSOR,) * 3
     lengths = torch.tensor([257, 103, 0], dtype=torch.int32, device=q.device)
-    kwargs = {"return_lse": True, "seqlens_k": lengths, "kv_splits": splits}
+    kwargs = {
+        "return_lse": True,
+        "seqlens_k": lengths,
+        "kv_splits": splits,
+        "causal": causal,
+    }
     out, lse = mha_v4(q, k, v, *formats, **kwargs)
 
     def packed(qscale, kscale):
@@ -227,7 +254,11 @@ def test_mha_v4_gfx1201_quantized_qk(splits, fp8_qk):
         "bmhd,bnhd->bhmn", qi.float(), ki.float().repeat_interleave(2, 2)
     ) * (qs * ks * 128**-0.5)
     cols = torch.arange(257, device=q.device, dtype=torch.int32)
-    scores.masked_fill_(cols >= lengths[:, None, None, None], -torch.inf)
+    limit = lengths[:, None]
+    if causal:
+        rows = torch.arange(q.shape[1], device=q.device, dtype=torch.int32)
+        limit = limit - q.shape[1] + rows + 1
+    scores.masked_fill_(cols >= limit[:, None, :, None], -torch.inf)
     ref = torch.einsum(
         "bhmn,bnhd->bmhd",
         scores.softmax(-1).nan_to_num(0.0),
@@ -286,7 +317,7 @@ def test_mha_v4_gfx1201_kv_splits(dim):
     torch.manual_seed(13)
     q, k, v = make_inputs(4, 137, 521, 4, 2, dim)
     lens = torch.tensor([521, 93, 1, 0], dtype=torch.int32, device=q.device)
-    for causal in ([False, True] if dim == 256 else [False]):
+    for causal in (False, True):
         kw = {
             "seqlens_k": lens,
             "causal": causal,
@@ -399,8 +430,6 @@ def test_mha_v4_bf16_thd_rejects_invalid_inputs():
 
 def test_mha_v4_bf16_unsupported():
     q, k, v = make_inputs(1, 9, 11, 2, 1)
-    with pytest.raises(NotImplementedError, match="gfx1201"):
-        mha_v4(q, k, v, *_FORMATS, causal=True)
     with pytest.raises(ValueError, match="kv_splits"):
         mha_v4(q, k, v, *_FORMATS, kv_splits=2)
     with pytest.raises(NotImplementedError, match="gfx1201"):

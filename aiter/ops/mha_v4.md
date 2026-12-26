@@ -13,8 +13,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 On gfx1201 the default uses online softmax and BF16 probabilities. To experiment
 with the RDNA4 adaptation of Section 4, set `AITER_MHA_V4_FUSED_SOFTMAX=1` before
 the forward call or graph capture. This selects dense unmasked BSHD with D=128,
-equal head counts, one KV split, E4M3 V and BF16, E4M3 or INT8 Q/K. Other cases
-keep their existing kernels.
+one KV split, no per-batch key lengths, E4M3 V and BF16, E4M3 or INT8 Q/K.
+It accepts MHA and GQA with 2, 4, 8 or 16 query heads per KV head. Other
+cases keep their existing kernels.
 
 The first tile seeds a frozen log2 reference. When a tile exceeds it by more
 than 32 bits, both running sums are rescaled by the same power of two.
@@ -55,7 +56,7 @@ the output and the returned LSE can incur additional approximation error.
 
 Pass contiguous BF16 Q, K and V in BSHD order. Dense attention supports
 head dimensions 128 and 256. Block-sparse attention and Sol-Attn require 128.
-The Triton kernel supports noncausal attention, GQA, different query and
+The Triton kernel supports causal and noncausal attention, GQA, different query and
 key lengths, a BF16 output buffer and optional FP32 LSE. It defaults to one KV split.
 For dense attention, you can pass `seqlens_k` as a contiguous GPU int32 tensor with
 one length per batch item. Each length is clamped to the padded K/V extent.
@@ -69,8 +70,9 @@ out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
 ```
 
 For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
-values. For dense BF16 BSHD at head dimension 256, pass `causal=True` for a
-bottom-right mask. Set `causal_block` to a positive number of tokens (default 1)
+values. For dense BSHD, pass `causal=True` for a bottom-right mask. This works
+with BF16 at D=128 or D=256 and with the FP8 V formats below at D=128.
+Causal calls use online softmax. Set `causal_block` to a positive number of tokens (default 1)
 to let queries see their entire block. Positions before the first valid key
 produce zero output and `-inf` LSE.
 
