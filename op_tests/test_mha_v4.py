@@ -4131,27 +4131,55 @@ _CAUSAL_SHAPES = [
 ]
 _MX_CAUSAL_ROW_COSINE = 0.8
 _MX_CAUSAL_LSE_NATS = 2.0
+# gfx942's (row cosine, LSE nats) bounds: each recipe's dense error on these operands, with margin.
+_GFX942_CAUSAL_BOUNDS = {
+    "bf16": (0.999, 0.01),
+    "bf16fp8": (0.99, 0.1),
+    "fp8": (0.99, 0.5),
+    "i8fp8": (0.99, 0.2),
+}
 # A dense call's slices against the unsplit call, as factors on its output and LSE errors. Each
 # slice's LSE carries the recipe's own error, so the worst row's moves with the count: up to
 # 1.24x measured (MXFP8), either way.
 _MX_DENSE_SLICE_ERROR = 1.1
 _MX_DENSE_SLICE_LSE_ERROR = 1.5
-# (head dimension, recipe) of every dense causal row.
+# (head dimension, recipe) of every dense causal row of this GPU.
 _CAUSAL_ROWS = [
-    *(
-        param(256, recipe, id=f"hd256-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8")
-    ),
-    *(
-        param(128, recipe, id=f"hd128-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
-    ),
+    param(head_dim, recipe, id=f"hd{head_dim}-{recipe}")
+    for head_dim, recipes in (
+        [(128, ("bf16", "bf16fp8", "fp8", "i8fp8"))]
+        if get_gfx() == "gfx942"
+        else [
+            (256, ("mxfp4", "mxfp6", "mxfp8")),
+            (128, ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")),
+        ]
+    )
+    for recipe in recipes
 ]
+
+
+def _causal_cases():
+    for row in _CAUSAL_ROWS:
+        head_dim, recipe = row.values
+        for shape in _CAUSAL_SHAPES:
+            # gfx942's FP8/FP8 and INT8/FP8 rows do not read per-batch key lengths.
+            skip = (
+                get_gfx() == "gfx942"
+                and recipe in ("fp8", "i8fp8")
+                and len(set(shape.values[0])) > 1
+            )
+            yield param(
+                head_dim, recipe, *shape.values, skip=skip, id=f"{row.id}-{shape.id}"
+            )
 
 
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
+    if recipe == "bf16fp8":
+        return (AttentionFormat.BF16, AttentionFormat.BF16, fp8), {}
     if recipe == "fp8":
         return (fp8,) * 3, {}
     if recipe == "i8fp8":
@@ -4159,11 +4187,17 @@ def _causal_recipe_args(recipe):
     return _mx_recipe_args(recipe)
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
-@parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
-@parametrize(("lengths", "sequence_q", "heads_q", "heads_kv"), _CAUSAL_SHAPES)
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
+@parametrize(
+    ("head_dim", "recipe", "lengths", "sequence_q", "heads_q", "heads_kv"),
+    list(_causal_cases()),
+)
 @parametrize("block", [1, 100])
-@parametrize("kv_splits", [1, 3])
+# gfx942 only: 8 slices leave the first Q tile's slices one KV tile each.
+@parametrize(
+    "kv_splits",
+    [1, 3, *(param(n, skip=get_gfx() != "gfx942") for n in (8, "auto"))],
+)
 def test_mha_v4_causal_matches_attention(
     head_dim, recipe, lengths, sequence_q, heads_q, heads_kv, block, kv_splits
 ):
@@ -4195,14 +4229,19 @@ def test_mha_v4_causal_matches_attention(
     blind = borders == 0
     assert not out[blind].any(), "a query that sees no key must output 0"
     assert torch.isneginf(lse.transpose(1, 2)[blind]).all()
+    min_cosine, max_lse = (
+        _GFX942_CAUSAL_BOUNDS[recipe]
+        if get_gfx() == "gfx942"
+        else (_MX_CAUSAL_ROW_COSINE, _MX_CAUSAL_LSE_NATS)
+    )
     cosine = torch.nn.functional.cosine_similarity(out.float(), reference, dim=-1)
     worst = cosine[~blind].min().item()
-    assert worst > _MX_CAUSAL_ROW_COSINE, f"worst row cosine {worst:.4f}"
+    assert worst > min_cosine, f"worst row cosine {worst:.4f}"
     error = (lse - reference_lse).transpose(1, 2)[~blind].abs().max().item()
-    assert error < _MX_CAUSAL_LSE_NATS, f"LSE off by {error:.3f} nats"
+    assert error < max_lse, f"LSE off by {error:.3f} nats"
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
 @parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
 def test_mha_v4_causal_block_past_the_keys_is_dense(head_dim, recipe):
     """A block holding every key hides none, so the causal row must give the dense one's
@@ -4221,7 +4260,7 @@ def test_mha_v4_causal_block_past_the_keys_is_dense(head_dim, recipe):
     assert torch.equal(dense, causal)
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
 @parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
 def test_mha_v4_causal_compile_parity(head_dim, recipe):
     torch._dynamo.reset()
@@ -4612,7 +4651,8 @@ def test_mha_v4_launcher_refuses_causal_blocks_past_int32():
 
 
 @skipif(_llvm_objdump() is None, reason="llvm-objdump not available")
-def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"):
+@parametrize("arch", ["gfx942", "gfx950"])
+def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch):
     """The launcher hands a dense causal row its block size (0x1F0) and, when the row declares
     kv_range, a slice count (0x1E0) with a grid and outputs sized for it. An object that reads
     neither still answers plausibly: token-causal, and one slice's output per Q tile."""
@@ -4643,7 +4683,10 @@ def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"
         listing = re.sub(r"//.*", "", listing)
         slots = ["0x1f0"] + (["0x1e0"] if row[range_at] == "1" else [])
         for slot in slots:
-            if not re.search(rf"s_load_dword\s+s\d+, s\[0:1\], {slot}\b", listing):
+            if not re.search(
+                rf"s_load_dword(x\d)?\s+(s\d+|s\[\d+:\d+\]), s\[0:1\], {slot}\b",
+                listing,
+            ):
                 silent.append((row[co_at], slot))
     assert not silent, f"{arch} dense causal rows never load {silent}"
 

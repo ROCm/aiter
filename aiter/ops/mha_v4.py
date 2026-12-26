@@ -3357,7 +3357,8 @@ def mha_v4(
     block-wise (chunked) causal models need. With ``seqlens_k``, Sk is each batch's own length.
     A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
     MXFP6 and MXFP8 operands at head dimension 256, and MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8
-    at head dimension 128, on gfx950, without ``block_mask``.
+    at head dimension 128, on gfx950, and BF16, BF16/FP8, INT8/FP8 and FP8/FP8 operands at head
+    dimension 128 on gfx942, without ``block_mask``.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
     of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.
