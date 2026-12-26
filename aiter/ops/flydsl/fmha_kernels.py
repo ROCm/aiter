@@ -5,8 +5,8 @@
 
 ``flydsl_flash_attn_batch_fwd`` / ``flydsl_flash_attn_varlen_fwd`` dispatch by
 arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
-m32x8 prefill kernel, anything else ``None`` so the caller falls through to
-CK/Triton.
+m32x8 prefill kernel, and supported packed varlen calls on gfx1151.
+Unsupported calls fall through to CK/Triton.
 
 ``flydsl_mha_varlen_fwd`` is the gfx942/gfx950 fallback after the specialized kernels.
 Both architectures use ``kernels/fmha_varlen_fwd.py`` with their own K/V pipeline.
@@ -26,7 +26,9 @@ for bf16/f16 and fp8 linear and vectorized KV (``kernels/fmha_batch_prefill_fwd.
     flash-attention layout.
   - Exact masking of padded non-causal K/V columns.
   - Non-causal cross-attention with independent Q and KV sequence lengths.
-On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``.
+On gfx11 (RDNA3 / RDNA3.5) it hands the call to ``fmha_gfx11.flash_attn_func_gfx11``;
+``flydsl_flash_attn_varlen_func`` and ``flydsl_flash_attn_varlen_qkv_rope_fwd`` are
+the explicit gfx11 varlen and ViT entry points. They share the gfx11 varlen AOT cache.
 """
 
 from __future__ import annotations
@@ -95,7 +97,9 @@ __all__ = [
     "flydsl_flash_attn_batch_fwd",
     "flydsl_flash_attn_func",
     "flydsl_flash_attn_varlen_bwd",
+    "flydsl_flash_attn_varlen_func",
     "flydsl_flash_attn_varlen_fwd",
+    "flydsl_flash_attn_varlen_qkv_rope_fwd",
     "flydsl_mha_batch_prefill",
     "flydsl_mha_fwd",
     "flydsl_mha_varlen_fwd",
@@ -612,6 +616,70 @@ def flydsl_flash_attn_func(
     return result
 
 
+@cache
+def _gfx11_varlen_ops():
+    # Keep the kernel import lazy and off the hot path on subsequent calls.
+    from .kernels.fmha_gfx1100 import fmha_gfx11
+
+    return fmha_gfx11
+
+
+def flydsl_flash_attn_varlen_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    out: torch.Tensor | None = None,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """FlyDSL varlen attention on gfx11 (RDNA3 / RDNA3.5): packed THD
+    ``[total, heads, head_dim]`` q / k / v with int32 ``cu_seqlens_q`` /
+    ``cu_seqlens_k`` (flash-attn's varlen convention), bf16 / f16,
+    ``head_dim % 8 == 0``, GQA / MQA, bottom-right aligned causal mask (row r of
+    a sequence sees keys up to ``r + seq_k - seq_q``), ``softmax_scale``,
+    a non-overlapping ``out=`` and an optional fp32 LSE of ``[heads, total]``.
+
+    The caller must supply non-decreasing int32 offsets starting at zero
+    and ending at the total token count for Q and K/V respectively. Each
+    max_seqlen_q / max_seqlen_k must cover the longest corresponding sequence.
+    Values are not checked on the host to avoid synchronizing the device.
+    Each sequence must span less than 2 GiB per tensor, the K/V tile must fit
+    in 64 KiB of LDS and softmax_scale must be finite and at least 1e-28.
+    Broadcast or overlapping output storage is unsupported.
+
+    This explicit entry raises ValueError for unsupported calls. On gfx11,
+    ``flash_attn_varlen_func`` selects this kernel only on gfx1151.
+    With the gfx1151 tiles, this kernel ran slower than PyTorch SDPA on
+    gfx1100 for a single 840-token BF16 image (16 heads, head dim 64).
+    """
+    arch_base = chip_info.get_gfx_runtime() if torch.is_tensor(q) and q.is_cuda else ""
+    if not arch_base.startswith(("gfx110", "gfx115")):
+        raise ValueError(
+            "flydsl_flash_attn_varlen_func requires gfx110x / gfx115x, "
+            f"got {arch_base or 'no CUDA device'!r}"
+        )
+    return _gfx11_varlen_ops().flash_attn_varlen_func_gfx11(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        out=out,
+        return_lse=return_lse,
+        arch=arch_base,
+    )
+
+
 def _check_out(out, q, v_hdim, out_dtype=None):
     """Validate a caller-provided ``out`` tensor. ``out_dtype`` defaults to q's -- the
     8-bit gfx1250 kernel writes bf16 output, so it passes its own."""
@@ -897,7 +965,90 @@ def flydsl_flash_attn_varlen_fwd(
             ),
         )
 
+    elif gfxip.startswith(("gfx110", "gfx115")) and q.is_cuda:
+        from ...jit.utils.chip_info import get_gfx_runtime_for_device
+
+        arch = get_gfx_runtime_for_device(q.device)
+        if arch != "gfx1151":
+            return None
+        if (
+            dropout_p != 0.0
+            or any(w >= 0 for w in window_size[:2])
+            or bias is not None
+            or alibi_slopes is not None
+            or sink is not None
+            or block_table is not None
+            or return_attn_probs
+            or any(d is not None for d in (q_descale, k_descale, v_descale))
+        ):
+            return None
+        return _gfx11_varlen_ops().flash_attn_varlen_func_gfx11(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            out=out,
+            return_lse=return_lse,
+            arch=arch,
+            allow_fallback=True,
+        )
     return None
+
+
+def flydsl_flash_attn_varlen_qkv_rope_fwd(
+    qkv: torch.Tensor,
+    num_heads: int,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    softmax_scale: float | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Vision-encoder attention from the packed qkv projection, RoPE included.
+
+    For ViT blocks such as the Qwen2.5-VL / Qwen3-VL vision attention: ``qkv`` is
+    the qkv linear output, one row ``[q (H*D) | k (H*D) | v (H*D)]`` per packed
+    token, as ``[total, 3*H*D]``, ``[total, 1, 3*H*D]`` or ``[total, 3, H, D]``
+    (inner dims contiguous, 16-byte aligned rows at least H*D elements apart).
+    Q and K are rotated with NeoX RoPE
+    over the whole head (``x[d] * cos[d] - x[d + D/2] * sin[d]``,
+    ``x[d + D/2] * cos[d] + x[d] * sin[d]``) using ``cos`` / ``sin`` of shape
+    ``[total, D/2]`` (matching bf16, f16 or fp32 tables, one row per token),
+    then attend within each ``cu_seqlens`` sequence (self-attention, non-causal).
+    Equivalent to separate rotary + ``flydsl_flash_attn_varlen_func``, without
+    writing the rotated Q / K to memory.
+
+    The caller must supply non-decreasing int32 cu_seqlens starting at zero
+    and ending at total, with max_seqlen at least the longest sequence.
+    Values are not checked on the host to avoid synchronizing the device.
+    Each sequence must span less than 2 GiB per tensor, including row strides.
+    softmax_scale must be finite and at least 1e-28.
+
+    Returns ``[total, H, D]`` (``out`` if given), or None when the call is not
+    supported here, so the caller falls back to the unfused path. gfx110x /
+    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``. The selected K/V tile must
+    fit in 64 KiB of LDS and ``out`` must not overlap itself or any input.
+    """
+    if not (torch.is_tensor(qkv) and qkv.is_cuda):
+        return None
+    if not chip_info.get_gfx_runtime().startswith(("gfx110", "gfx115")):
+        return None
+    return _gfx11_varlen_ops().flash_attn_varlen_qkv_rope_fwd_gfx11(
+        qkv,
+        num_heads,
+        cos,
+        sin,
+        cu_seqlens,
+        max_seqlen,
+        softmax_scale=softmax_scale,
+        out=out,
+    )
 
 
 def flydsl_flash_attn_paged_fwd(

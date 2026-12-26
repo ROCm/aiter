@@ -271,6 +271,11 @@ defined with `@replayed_entry(name, tokens=..., ...)` (a class:
 beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, and the FlyDSL
 GEMM entries beneath their routed custom ops.
 
+- **Packed gfx11 attention.** Varlen and fused RoPE use the same
+  `variants` interface. After the exact call, replay varies batch size,
+  padding and sequence bounds together, retaining head geometry, layout
+  and dtype. The runtime selector chooses the tile for each shape.
+
 - **Coupled attention shapes.** The gfx942 and gfx950 FlyDSL forward
   wrappers declare `variants` in place of `tokens`. Their signature retains
   all dimensions, including total Q and both maximum sequence lengths.
@@ -891,6 +896,7 @@ and gfx950:
 | `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdn/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
 | `conv` | gfx950 | `conv3d_transpose_ncdhw_ndhwc` | `kernels/conv/conv3d_transpose.py:compile_transpose_ncdhw_ndhwc` | `bind_aot` under `(n, c, BIG)`: `s` is a launch argument, and the kernel bakes only whether `n*c*s` needs 64-bit offsets; rerouted |
+| call replay | gfx11 | `fmha_varlen_gfx11` | `kernels/fmha_gfx1100/fmha_gfx11.py:_get_varlen_kernel_gfx11` | Varlen and fused RoPE share a lazy launcher keyed by head geometry, dtype, scale, tile, token strides, causal mask, idle guard, LSE, RoPE, LDS skew and prefetch. |
 | `fmha` | gfx942, gfx950 | `fmha_dense_fwd` | `kernels/fmha_dense_fwd.py:build_dense_fwd` | `aot_factory` + `.lazy`, including the selected tile, layout and feature flags |
 | `fmha` | gfx950 | `fmha_dense_long_gfx950` | `kernels/fmha_dense_long_gfx950.py:build_long_fwd` | `aot_factory` + `.lazy` for aligned unmasked long BF16 |
 | `fmha` | gfx942, gfx950 | `fmha_varlen_fwd` | `kernels/fmha_varlen_fwd.py:build_varlen_fwd` | `aot_factory` + `.lazy`, including KV layout, tile, split count and flags |

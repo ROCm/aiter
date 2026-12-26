@@ -8,9 +8,15 @@
 no padding, self- and cross-attention, causal, GQA / MQA, ``head_dim % 8 ==
 0``, packed QKV and fused projection views read in place, ``softmax_scale``,
 ``out=`` and an optional fp32 LSE. ``fmha_kernels.flydsl_flash_attn_func``
-hands gfx11 devices here; its gfx1201 path is unchanged. gfx117x is not
-served: its WMMA operands follow the gfx12 layout although the target is
-gfx11.
+hands gfx11 devices here; its gfx1201 path is unchanged.
+
+``flash_attn_varlen_func_gfx11`` is the varlen form (packed THD +
+``cu_seqlens``, bottom-right causal, GQA, LSE) behind
+``fmha_kernels.flydsl_flash_attn_varlen_func``, and
+``flash_attn_varlen_qkv_rope_fwd_gfx11`` the ViT attention from the packed
+qkv projection with RoPE in the kernel. The generic varlen hook can also select
+the first kernel on gfx1151. gfx117x is not served because its WMMA operands
+follow the gfx12 layout although the target is gfx11.
 """
 
 from __future__ import annotations
@@ -22,20 +28,33 @@ from functools import lru_cache
 
 import torch
 
+from aiter.aot.flydsl import call_warm_up
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from ...fmha_kernels import (
     _FP8_DTYPES,
     _has_unsupported_internal_overlap,
     _storage_overlaps,
     _torch_dtype_to_str,
 )
-from .flash_attn_func_gfx11 import build_flash_attn_func_module_gfx11
+from .flash_attn_func_gfx11 import (
+    LDS_LIMIT_BYTES,
+    build_flash_attn_func_module_gfx11,
+    lds_bytes,
+)
+from .flash_attn_varlen_func_gfx11 import launch_varlen
 
-__all__ = ["flash_attn_func_gfx11"]
+__all__ = [
+    "flash_attn_func_gfx11",
+    "flash_attn_varlen_func_gfx11",
+    "flash_attn_varlen_qkv_rope_fwd_gfx11",
+]
 
 # The kernel masks causal / tail keys at -1e30 in raw score units and applies
 # softmax_scale afterwards; exp2 of their scaled, max-shifted score must be 0,
 # which needs 1e30 * scale * log2(e) >= 128. 1e-28 gives 144.
 _MIN_SOFTMAX_SCALE = 1e-28
+_BUFFER_LIMIT_BYTES = 2**31  # signed 32-bit offsets within a buffer descriptor
 
 
 @lru_cache(maxsize=64)
@@ -77,11 +96,18 @@ def _get_kernel_gfx11(
 def _gfx11_direct(t: torch.Tensor) -> bool:
     """True if the gfx11 kernel reads ``t`` in place: head_dim and heads packed
     (strides 1 and head_dim), token / batch strides multiples of 8 elements and a
-    16-byte aligned start. Covers plain BSHD and views of a packed tensor such as
+    16-byte aligned start. Covers THD, BSHD and views of a packed tensor such as
     ``qkv[:, :, i]`` of ``[B, S, 3, H, D]``. Strides of size-1 dims are ignored
     (PyTorch leaves them arbitrary, e.g. a ``[B, H, 1, D]`` transpose)."""
-    batch, seq, num_heads, head_dim = t.shape
-    s_b, s_t, s_h, s_d = t.stride()
+    if t.is_contiguous() and t.stride(-1) == 1:
+        return t.data_ptr() % 16 == 0
+    if t.ndim == 3:
+        seq, num_heads, head_dim = t.shape
+        s_t, s_h, s_d = t.stride()
+        batch, s_b = 1, 0
+    else:
+        batch, seq, num_heads, head_dim = t.shape
+        s_b, s_t, s_h, s_d = t.stride()
     return (
         s_d == 1
         and (num_heads == 1 or s_h == head_dim)
@@ -89,6 +115,14 @@ def _gfx11_direct(t: torch.Tensor) -> bool:
         and (batch == 1 or (s_b % 8 == 0 and 0 <= s_b < 2**31))
         and t.data_ptr() % 16 == 0
     )
+
+
+def _readable(t):
+    if _gfx11_direct(t):
+        return t
+    c = t.contiguous()
+    # A contiguous view can still start at a misaligned address.
+    return c if _gfx11_direct(c) else t.clone(memory_format=torch.contiguous_format)
 
 
 def _gfx11_strides(t: torch.Tensor) -> tuple[int, int]:
@@ -284,16 +318,6 @@ def flash_attn_func_gfx11(
             # Plain BSHD and packed views (e.g. qkv[:, :, i] of [B, S, 3, H, D])
             # are read in place; anything else is copied. .contiguous() returns
             # an already-contiguous tensor as is, so a misaligned one is cloned.
-            def _readable(t):
-                if _gfx11_direct(t):
-                    return t
-                c = t.contiguous()
-                return (
-                    c
-                    if _gfx11_direct(c)
-                    else t.clone(memory_format=torch.contiguous_format)
-                )
-
             q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
             strides = [_gfx11_strides(t) for t in (q_c, k_c, v_c)]
             # Per-batch buffer descriptors address with 32-bit byte offsets. The
@@ -306,7 +330,7 @@ def flash_attn_func_gfx11(
                 (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), blocks, strides
             ):
                 rows = (-(-seq // block) * block - 1) * tok + t.shape[2] * head_dim
-                if rows * t.element_size() >= 2**31:
+                if rows * t.element_size() >= _BUFFER_LIMIT_BYTES:
                     raise ValueError(
                         "one batch slice of q/k/v, padded to the kernel's query / "
                         "key block, must be smaller than 2 GiB"
@@ -362,3 +386,677 @@ def flash_attn_func_gfx11(
                 out.copy_(o)
                 o = out
     return (o, lse) if return_lse else o
+
+
+# ---------------------------------------------------------------------------
+# Varlen (packed THD + cu_seqlens) and the ViT qkv + RoPE + attention kernel.
+# The generic hook selects supported varlen calls on gfx1151 only.
+# Fused QKV + RoPE remains an explicit entry point.
+# ---------------------------------------------------------------------------
+
+
+@aot_factory("fmha_varlen_gfx11")
+@lru_cache(maxsize=64)
+def _get_varlen_kernel_gfx11(
+    device: torch.device,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    causal: bool,
+    dtype_str: str,
+    softmax_scale: float | None,
+    num_waves: int,
+    block_n: int,
+    vt_rows: int,
+    head_group: int | None,
+    token_strides: tuple[int, int, int],
+    return_lse: bool,
+    guard_idle: bool,
+    rope: str | None = None,
+    skew_v: bool = False,
+    prefetch: bool = False,
+):
+    # Separate JIT launchers by device while sharing the exported object on disk.
+    from .flash_attn_varlen_func_gfx11 import (
+        build_flash_attn_varlen_func_module_gfx11,
+    )
+
+    return build_flash_attn_varlen_func_module_gfx11(
+        rope=rope,
+        skew_v=skew_v,
+        prefetch=prefetch,
+        guard_idle=guard_idle,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        causal=causal,
+        dtype_str=dtype_str,
+        sm_scale=softmax_scale,
+        num_waves=num_waves,
+        block_n=block_n,
+        vt_rows=vt_rows,
+        head_group=head_group,
+        q_token_stride=token_strides[0],
+        k_token_stride=token_strides[1],
+        v_token_stride=token_strides[2],
+        num_kv_heads=num_kv_heads,
+        return_lse=return_lse,
+    )
+
+
+# Non-causal ViT bands measured on gfx1151. Each row gives the inclusive
+# maximum Q length, then tiles for <= 4 and > 4 sequences. A tile specifies
+# (waves, KV columns, transpose rows). Tuples of wave counts minimize padding.
+_ALL_WAVES = (8, 12, 16)
+_VIT_D64 = (
+    (192, (_ALL_WAVES, 32, 2), (_ALL_WAVES, 32, 2)),
+    (255, (8, 32, 2), (8, 32, 2)),
+    (383, (8, 32, 2), (_ALL_WAVES, 32, 2)),
+    (511, (8, 32, 2), (8, 32, 2)),
+    (639, (_ALL_WAVES, 64, 4), (_ALL_WAVES, 32, 2)),
+    (767, (8, 64, 2), (8, 64, 2)),
+    (1023, (_ALL_WAVES, 64, 4), (_ALL_WAVES, 32, 2)),
+    (None, (8, 64, 2), (8, 64, 2)),
+)
+# The padded K/V rows at D=72 favor 12 waves in more length bands.
+_VIT_D72 = (
+    (192, (_ALL_WAVES, 32, 2), (_ALL_WAVES, 32, 2)),
+    (383, (8, 32, 2), (8, 32, 2)),
+    (511, (_ALL_WAVES, 32, 2), (_ALL_WAVES, 32, 2)),
+    (639, ((8, 12), 64, 2), (_ALL_WAVES, 32, 2)),
+    (767, ((8, 12), 64, 2), (16, 32, 2)),
+    (1023, ((12, 16), 64, 2), (16, 32, 2)),
+    (1279, (_ALL_WAVES, 64, 2), (_ALL_WAVES, 32, 2)),
+    (1535, (12, 64, 2), (12, 64, 2)),
+    (2047, (12, 64, 2), ((12, 16), 64, 2)),
+    (None, ((12, 16), 64, 2), ((12, 16), 64, 2)),
+)
+
+
+def _vit_tile(bands, max_q, batch):
+    for limit, small, large in bands:
+        if limit is None or max_q <= limit:
+            waves, block_n, vt_rows = small if batch <= 4 else large
+            if isinstance(waves, tuple):
+                # Each wave computes 16 rows. Prefer more waves on a tie.
+                waves = min(waves, key=lambda n: (-max_q % (16 * n), -n))
+            return waves, block_n, None, vt_rows
+
+
+def _gfx1151_vit_tile(dim, batch, length, dtype):
+    """H16 self-attention with uniform lengths and contiguous Q/K/V on gfx1151."""
+    if dim == 64:
+        if batch == 1:
+            if length == 264 and dtype == torch.bfloat16:
+                return 4, 16
+            if 512 <= length <= 768:
+                return (7 if length == 512 else 8), 32
+        elif 5 <= batch <= 16 and 257 <= length <= 320:
+            return 4, 32
+    elif dim == 72 and (
+        (batch == 1 and length == 768) or (5 <= batch <= 16 and 897 <= length <= 960)
+    ):
+        return 12, 64
+    return None
+
+
+def _causal_tile(max_q, max_k, head_dim):
+    # Smaller Q blocks balance work across the diagonal. A long prefill
+    # or a large query chunk over a long prefix benefits from 256 rows.
+    if head_dim <= 64:
+        return 8, 64, None, 2
+    if head_dim > 128:
+        # A 64-key tile no longer fits in LDS at D=256.
+        return 8, 32, None, 8
+    chunk = max_k >= 2 * max_q
+    if max_k >= 4096 and (max_q >= 6144 or (chunk and max_q >= 512)):
+        return 16, 64, None, 8
+    if chunk:
+        return 8, 64, None, 8
+    return 8, 32, None, 2
+
+
+@lru_cache(maxsize=256)
+def _gfx11_varlen_config(
+    arch: str,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads: int,
+    head_dim: int,
+    batch: int,
+    causal: bool,
+) -> tuple[int, int, int | None, int]:
+    """Return (waves, block_n, head_group, vt_rows) for general varlen calls.
+
+    The causal and ViT rules were selected on gfx1151 and are shared across
+    gfx11. ViT bands use Q length even for cross-attention. The dense fallback
+    is architecture-specific. Only that fallback can group heads, on gfx1151
+    at D=128 with both lengths at least 4096.
+    """
+    if causal:
+        return _causal_tile(max_seqlen_q, max_seqlen_k, head_dim)
+    if head_dim <= 64:
+        return _vit_tile(_VIT_D64, max_seqlen_q, batch)
+    if head_dim <= 72:
+        return _vit_tile(_VIT_D72, max_seqlen_q, batch)
+    waves, block_n, head_group = _gfx11_config(
+        arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch=batch, causal=False
+    )
+    return waves, block_n, head_group, 2
+
+
+def _gfx11_varlen_rope_config(
+    max_seqlen: int, num_heads: int, batch: int
+) -> tuple[int, int]:
+    """(num_waves, block_n) for the gfx11 varlen kernel with RoPE in the kernel.
+
+    Every query block rotates the K tiles it walks, so fewer, larger query
+    blocks pay less for it than in the plain varlen kernel. Measured on gfx1151
+    with 16-head and 12-head head_dim-64 ViTs on the 863 cu_seqlens patterns of
+    a recorded vLLM video workload (1-16 images of 144-8160 tokens), weighted by
+    call count:
+
+    - query tile: 128 rows (8 waves) for sequences under 512 tokens (192 and
+      256 rows lost 1-7% there). Longer ones take 512 rows (32 waves) when that
+      pads the longest sequence at most 3% more than 192 rows (12 waves) and
+      still gives at least 64 workgroups; otherwise 256 rows (16 waves) from
+      3000 tokens, which gained 2% over 192 rows, and 192 rows below.
+    - KV tile: 64 keys (4-12% faster than 32) unless there are more than four
+      sequences of under 512 tokens, where 32 keys keep more blocks resident.
+
+    The default uses two keys per V transpose write. The caller adjusts
+    the tiles for single-image RoPE on gfx1151.
+    """
+    block_n = 32 if max_seqlen < 512 and batch > 4 else 64
+    if max_seqlen < 512:
+        return 8, block_n
+
+    def padded(rows: int) -> int:
+        return -(-max_seqlen // rows) * rows
+
+    big_blocks = -(-max_seqlen // 512) * num_heads * batch
+    if padded(512) <= 1.03 * padded(192) and big_blocks >= 64:
+        return 32, block_n
+    return (16 if max_seqlen >= 3000 else 12), block_n
+
+
+def _valid_cu_seqlens(cu, device):
+    return (
+        torch.is_tensor(cu)
+        and cu.dtype == torch.int32
+        and cu.dim() == 1
+        and cu.numel() >= 2
+        and cu.device == device
+    )
+
+
+def _varlen_output(out, shape, source):
+    if out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0:
+        return out
+    return source.new_empty(shape)
+
+
+def _gfx11_varlen_unsupported_reason(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    *,
+    softmax_scale=None,
+    out=None,
+) -> str | None:
+    """Check the input contract before tile selection and buffer checks. Accept
+    packed THD bf16 / f16 with ``head_dim % 8 == 0``, GQA by head ratio, int32
+    ``cu_seqlens`` of equal length on the device, a float ``softmax_scale`` of at
+    least 1e-28 and an ``out`` of q's shape, dtype and device. Causal takes
+    separate tables: the mask is bottom-right aligned, as in flash-attn."""
+    if not (torch.is_tensor(q) and q.is_cuda):
+        return "q must be a CUDA tensor"
+    device = q.device
+    if not (k.device == device and v.device == device):
+        return "q / k / v must be on one device"
+    if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
+        return "q / k / v must be packed [total, heads, head_dim]"
+    if k.shape != v.shape:
+        return f"k / v shapes differ: {tuple(k.shape)} / {tuple(v.shape)}"
+    if q.dtype not in (torch.bfloat16, torch.float16):
+        return f"dtype {q.dtype} (bf16 / f16 only)"
+    if not (q.dtype == k.dtype == v.dtype):
+        return f"q / k / v dtype must match: {q.dtype} / {k.dtype} / {v.dtype}"
+    _, num_heads, head_dim = q.shape
+    _, num_kv_heads, kv_dim = k.shape
+    if head_dim != kv_dim or head_dim % 8 != 0 or head_dim == 0:
+        return f"head_dim {head_dim} / {k.shape[2]} (must match and be a multiple of 8)"
+    if num_kv_heads < 1 or num_heads % num_kv_heads != 0:
+        return f"{num_heads} heads over {num_kv_heads} K/V heads"
+    if not _valid_cu_seqlens(cu_seqlens_q, device):
+        return f"cu_seqlens_q must be a 1-D int32 tensor of 2+ entries on {device}"
+    if cu_seqlens_k is not cu_seqlens_q and not _valid_cu_seqlens(cu_seqlens_k, device):
+        return f"cu_seqlens_k must be a 1-D int32 tensor of 2+ entries on {device}"
+    if cu_seqlens_q.numel() != cu_seqlens_k.numel():
+        return "cu_seqlens_q / cu_seqlens_k lengths differ"
+    try:
+        max_q, max_k = int(max_seqlen_q), int(max_seqlen_k)
+    except (TypeError, ValueError):
+        return "max_seqlen_q / max_seqlen_k must be ints"
+    if max_q < 1 or max_k < 0:
+        return "max_seqlen_q must be at least 1 and max_seqlen_k at least 0"
+    if softmax_scale is not None and (
+        torch.is_tensor(softmax_scale) or not (0 < float(softmax_scale) < float("inf"))
+    ):
+        return "softmax_scale must be a positive finite float"
+    if softmax_scale is not None and float(softmax_scale) < _MIN_SOFTMAX_SCALE:
+        return (
+            f"softmax_scale must be at least {_MIN_SOFTMAX_SCALE:g}: the kernel "
+            "masks keys at -1e30 in raw score units and applies the scale "
+            "afterwards, so a smaller scale lets masked keys leak probability"
+        )
+    if out is not None:
+        if out.shape != q.shape or out.dtype != q.dtype or out.device != device:
+            return "out must have q's shape, dtype and device"
+        if _has_unsupported_internal_overlap(out):
+            return "out must not have internal overlap or unsupported striding"
+        # Other query blocks can still be reading K/V when this block writes O.
+        if any(
+            _storage_overlaps(out, t) for t in (q, k, v, cu_seqlens_q, cu_seqlens_k)
+        ):
+            return "out must not overlap an input"
+    return None
+
+
+@call_warm_up.replayed_entry(
+    "flydsl_flash_attn_varlen_func",
+    variants=f"{__package__}.varlen_replay:variants",
+)
+def flash_attn_varlen_func_gfx11(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    *,
+    softmax_scale=None,
+    causal=False,
+    out=None,
+    return_lse=False,
+    arch="",
+    allow_fallback=False,
+):
+    """``flydsl_flash_attn_varlen_func`` for a gfx11 device. Raises ValueError
+    for unsupported calls unless the dispatch hook requests a None fallback.
+    Returns ``out``
+    (``[total_q, H, D]``), or ``(out, lse)`` with ``return_lse`` (lse fp32
+    ``[H, total_q]``, flash-attn's varlen convention)."""
+    why = _gfx11_varlen_unsupported_reason(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale=softmax_scale,
+        out=out,
+    )
+    if why is not None:
+        if allow_fallback:
+            return None
+        raise ValueError(
+            f"flydsl_flash_attn_varlen_func (gfx11) does not take this call: {why}"
+        )
+    max_seqlen_q, max_seqlen_k = int(max_seqlen_q), int(max_seqlen_k)
+    softmax_scale = None if softmax_scale is None else float(softmax_scale)
+    causal = bool(causal)
+    total_q, num_heads, head_dim = q.shape
+    total_k, num_kv_heads, _ = k.shape
+    batch = cu_seqlens_q.numel() - 1
+    tile = None
+    if (
+        arch == "gfx1151"
+        and not causal
+        and not return_lse
+        and num_heads == num_kv_heads == 16
+        and head_dim in (64, 72)
+        and max_seqlen_q == max_seqlen_k
+        and total_q == total_k == batch * max_seqlen_q
+    ):
+        tile = _gfx1151_vit_tile(head_dim, batch, max_seqlen_q, q.dtype)
+    if (
+        tile is not None
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        num_waves, block_n = tile
+        head_group, vt_rows = None, 2
+    elif (
+        causal
+        and arch == "gfx1151"
+        and (num_heads, num_kv_heads, head_dim) == (8, 2, 128)
+        and max_seqlen_q <= 16
+        and 1 <= batch <= 64
+        and 1024 <= max_seqlen_k <= 4096
+        and total_q == batch * max_seqlen_q
+        and total_k == batch * max_seqlen_k
+        and q.dtype == torch.bfloat16
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        # Short speculative decode uses one query block per head. Smaller
+        # batches benefit from wider KV tiles on gfx1151.
+        if batch <= 2:
+            num_waves, block_n = 4, 48
+        elif batch < 8:
+            num_waves, block_n = 2, 32
+        else:
+            # One wave won with both fixed and rotating inputs at batches 24-30.
+            num_waves = 1 if 24 <= batch <= 30 else 2
+            block_n = 16
+        head_group, vt_rows = None, 8
+    else:
+        num_waves, block_n, head_group, vt_rows = _gfx11_varlen_config(
+            arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch, causal
+        )
+    if allow_fallback and lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+        return None
+    # Switching the current device costs several microseconds; a 208-token ViT
+    # image takes 13. Only do it when q lives on another device.
+    device = q.device
+    device_ctx = (
+        nullcontext()
+        if device.index == torch.cuda.current_device()
+        else torch.cuda.device(device.index)
+    )
+    with device_ctx:
+        stream = torch.cuda.current_stream(device.index)
+        # Inputs may have been allocated on a different stream.
+        for tensor in (q, k, v, cu_seqlens_q):
+            tensor.record_stream(stream)
+        if cu_seqlens_k is not cu_seqlens_q:
+            cu_seqlens_k.record_stream(stream)
+        if out is not None:
+            out.record_stream(stream)
+        q_c, k_c, v_c = _readable(q), _readable(k), _readable(v)
+        cu_q, cu_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
+        # Size-one token dimensions can have arbitrary strides. K and V
+        # share a shape and dtype, but their packed row strides may differ.
+        q_width = num_heads * head_dim
+        kv_width = num_kv_heads * head_dim
+        q_stride = q_c.stride(0) if total_q > 1 else q_width
+        k_stride = k_c.stride(0) if total_k > 1 else kv_width
+        v_stride = v_c.stride(0) if total_k > 1 else kv_width
+        q_span = (max_seqlen_q - 1) * q_stride + q_width
+        kv_span = (max_seqlen_k - 1) * max(k_stride, v_stride) + kv_width
+        if max(q_span, kv_span) * q.element_size() >= _BUFFER_LIMIT_BYTES:
+            if allow_fallback:
+                return None
+            raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
+        o = _varlen_output(out, q.shape, q)
+        if (
+            q_c is not q
+            or k_c is not k
+            or v_c is not v
+            or (out is not None and o is not out)
+        ):
+            warnings.warn(
+                "flydsl_flash_attn_varlen_func copies Q/K/V or out. "
+                "Use aligned packed inputs and a contiguous, aligned output.",
+                stacklevel=3,
+            )
+        lse = (
+            torch.empty(num_heads, total_q, dtype=torch.float32, device=device)
+            if return_lse
+            else None
+        )
+        exe = _get_varlen_kernel_gfx11.lazy(
+            device=device,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            causal=causal,
+            dtype_str=_torch_dtype_to_str(q.dtype),
+            softmax_scale=softmax_scale,
+            num_waves=num_waves,
+            block_n=block_n,
+            vt_rows=vt_rows,
+            head_group=head_group,
+            # The skew paid off on gfx1151 for plain varlen, not fused RoPE.
+            skew_v=arch == "gfx1151" and head_dim in (64, 128, 256),
+            # Only the longer causal D128 chunk tile benefits from the extra
+            # live K/V operands. Keep the original order for LSE and short KV.
+            prefetch=(
+                arch == "gfx1151"
+                and causal
+                and not return_lse
+                and head_dim == 128
+                and (num_waves, block_n, vt_rows) == (8, 64, 8)
+                and max_seqlen_k >= 128
+            ),
+            # Skip idle blocks when padding accounts for most of the grid.
+            # Causal blocks may have no visible keys even with little padding.
+            guard_idle=(
+                total_q < batch * max_seqlen_q
+                if causal
+                else 2 * total_q < batch * max_seqlen_q
+            ),
+            token_strides=(q_stride, k_stride, v_stride),
+            return_lse=return_lse,
+        )
+        launch_varlen(
+            exe,
+            q_c,
+            k_c,
+            v_c,
+            o,
+            cu_q,
+            cu_k,
+            batch,
+            max_seqlen_q,
+            stream=stream,
+            lse=lse,
+        )
+        if out is not None and o is not out:
+            out.copy_(o)
+            o = out
+    return (o, lse) if return_lse else o
+
+
+# Single-image H16 D64 on gfx1151, with matching QKV and RoPE dtypes.
+# Inclusive token ranges and (waves, KV columns, transpose rows).
+_GFX1151_ROPE_TILES = {
+    "f16": ((1281, 1536, (12, 48, 2)),),
+    "bf16": (
+        (1345, 1408, (8, 64, 4)),
+        (1409, 1440, (18, 96, 2)),
+        (1441, 1536, (8, 64, 4)),
+        (1537, 1600, (20, 80, 4)),
+    ),
+}
+
+
+_ROPE_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+
+
+@call_warm_up.replayed_entry(
+    "flydsl_flash_attn_varlen_qkv_rope_fwd",
+    variants=f"{__package__}.varlen_replay:variants",
+)
+def flash_attn_varlen_qkv_rope_fwd_gfx11(
+    qkv: torch.Tensor,
+    num_heads: int,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    softmax_scale: float | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """``flydsl_flash_attn_varlen_qkv_rope_fwd`` for a gfx11 device: the caller
+    has checked the arch. Returns ``[total, H, D]`` (``out`` if given), or None
+    when the call is not supported here, so the caller keeps its unfused path:
+    bf16 / f16 qkv, ``head_dim % 16 == 0``, int32 ``cu_seqlens``, bf16, f16 or fp32
+    ``cos`` / ``sin`` of ``[total, D/2]``, a float ``softmax_scale`` of at least
+    1e-28."""
+    if not (torch.is_tensor(qkv) and qkv.is_cuda) or num_heads < 1:
+        return None
+    if qkv.dim() == 0 or qkv.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    device = qkv.device
+    shape = qkv.shape
+    total = shape[0]
+    if len(shape) == 4:
+        if shape[1] != 3 or shape[2] != num_heads:
+            return None
+        head_dim = shape[3]
+        inner_ok = qkv.stride()[1:] == (num_heads * head_dim, head_dim, 1)
+    elif qkv.dim() in (2, 3):
+        if qkv.dim() == 3 and qkv.shape[1] != 1:
+            return None
+        width = qkv.shape[-1]
+        if width % (3 * num_heads):
+            return None
+        head_dim = width // (3 * num_heads)
+        inner_ok = qkv.stride(-1) == 1
+    else:
+        return None
+    if not inner_ok or head_dim < 1 or head_dim % 16 != 0 or total < 1:
+        return None
+    tok = qkv.stride(0) if total > 1 else 3 * num_heads * head_dim
+    if tok < num_heads * head_dim or tok % 8 != 0 or qkv.data_ptr() % 16 != 0:
+        return None
+    for t in (cos, sin):
+        if (
+            not torch.is_tensor(t)
+            or t.dim() != 2
+            or t.shape != (total, head_dim // 2)
+            or t.dtype not in _ROPE_DTYPES
+            or t.device != device
+            or t.stride(1) != 1
+            or (t.stride(0) * t.element_size()) % 16 != 0
+            or t.data_ptr() % 16 != 0
+        ):
+            return None
+    if cos.dtype != sin.dtype or cos.stride(0) != sin.stride(0):
+        return None
+    if not _valid_cu_seqlens(cu_seqlens, device):
+        return None
+    try:
+        max_seqlen = int(max_seqlen)
+    except (TypeError, ValueError):
+        return None
+    if max_seqlen < 1:
+        return None
+    if softmax_scale is not None:
+        # Below the floor masked tail keys would leak probability.
+        if torch.is_tensor(softmax_scale) or not (
+            _MIN_SOFTMAX_SCALE <= float(softmax_scale) < float("inf")
+        ):
+            return None
+        softmax_scale = float(softmax_scale)
+    if out is not None and (
+        out.shape != (total, num_heads, head_dim)
+        or out.dtype != qkv.dtype
+        or out.device != device
+        or _has_unsupported_internal_overlap(out)
+        or any(_storage_overlaps(out, t) for t in (qkv, cos, sin, cu_seqlens))
+    ):
+        return None
+    # Per-sequence buffer descriptors address with 32-bit byte offsets.
+    if ((max_seqlen - 1) * tok + 3 * num_heads * head_dim) * 2 >= _BUFFER_LIMIT_BYTES:
+        return None
+    if (
+        (max_seqlen - 1) * cos.stride(0) + head_dim // 2
+    ) * cos.element_size() >= _BUFFER_LIMIT_BYTES:
+        return None
+
+    batch = cu_seqlens.numel() - 1
+    num_waves, block_n = _gfx11_varlen_rope_config(max_seqlen, num_heads, batch)
+    rope = _ROPE_DTYPES[cos.dtype]
+    vt_rows = 2
+    if (
+        num_waves == 12
+        and batch == 1
+        and num_heads == 16
+        and head_dim == 64
+        and rope in _GFX1151_ROPE_TILES
+    ):
+        from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+        if get_gfx_runtime_for_device(device) == "gfx1151":
+            if rope == "f16":
+                # Fit up to five query blocks per head with at most 16 waves.
+                vt_rows = 4
+                if max_seqlen <= 5 * 16 * 16:
+                    num_waves = max(8, -(-max_seqlen // (5 * 16)))
+            if (
+                qkv.dtype == cos.dtype
+                and total == max_seqlen
+                and qkv.is_contiguous()
+                and cos.is_contiguous()
+                and sin.is_contiguous()
+            ):
+                for lo, hi, tile in _GFX1151_ROPE_TILES[rope]:
+                    if lo <= total <= hi:
+                        num_waves, block_n, vt_rows = tile
+                        break
+    # Wide heads can fit a single 32-key tile even when 64 keys exceed LDS.
+    if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+        block_n = 32
+        if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+            return None
+    head_group = None
+    # All three accepted layouts have the same contiguous inner projection.
+    q, k, v = qkv.view(total, 3, num_heads, head_dim).unbind(1)
+    device_ctx = (
+        nullcontext()
+        if device.index == torch.cuda.current_device()
+        else torch.cuda.device(device.index)
+    )
+    with device_ctx:
+        stream = torch.cuda.current_stream(device.index)
+        for tensor in (qkv, cu_seqlens, cos, sin):
+            tensor.record_stream(stream)
+        if out is not None:
+            out.record_stream(stream)
+        o = _varlen_output(out, (total, num_heads, head_dim), qkv)
+        exe = _get_varlen_kernel_gfx11.lazy(
+            device=device,
+            num_heads=num_heads,
+            num_kv_heads=num_heads,
+            head_dim=head_dim,
+            causal=False,
+            dtype_str=_torch_dtype_to_str(qkv.dtype),
+            softmax_scale=softmax_scale,
+            num_waves=num_waves,
+            block_n=block_n,
+            vt_rows=vt_rows,
+            head_group=head_group,
+            guard_idle=2 * total < batch * max_seqlen,
+            token_strides=(tok, tok, tok),
+            return_lse=False,
+            rope=rope,
+        )
+        cu = cu_seqlens.contiguous()
+        launch_varlen(
+            exe,
+            q,
+            k,
+            v,
+            o,
+            cu,
+            cu,
+            batch,
+            max_seqlen,
+            stream=stream,
+            cos=cos,
+            sin=sin,
+        )
+        if out is not None and o is not out:
+            out.copy_(o)
+            o = out
+    return o
