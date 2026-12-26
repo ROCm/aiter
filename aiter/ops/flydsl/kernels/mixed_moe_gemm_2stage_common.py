@@ -199,7 +199,7 @@ def compile_mixed_moe_gemm1_common(
     _pt_n16: bool = False,
     _pt_split_tokens: int = 0,
     _pt_k128: bool = False,
-    ptpc_k_padded: bool = False,
+    _pt_prefetch: bool = False,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
 
@@ -249,7 +249,12 @@ def compile_mixed_moe_gemm1_common(
     is_f8_b = b_dtype == "fp8"
     sort_block_m = tile_m
     pt_async = False
-    if per_token and gpu_arch == "gfx950" and use_async_copy and not ptpc_k_padded:
+    if (
+        per_token
+        and (_pt_n16 or _pt_k128 or _pt_prefetch)
+        and gpu_arch == "gfx950"
+        and use_async_copy
+    ):
         from aiter.jit.utils.chip_info import get_cu_num
 
         pt_async = get_cu_num() == 256
@@ -477,7 +482,7 @@ def compile_mixed_moe_gemm1_common(
             module_name += f"_pair{_pt_split_tokens}x{model_dim}"
 
     ptpc_pipeline = False
-    if pt_async and not pt_lookahead:
+    if pt_async and _pt_prefetch and not pt_lookahead:
         # With two waves per block, a third resident block can use the
         # registers freed by interleaving the last pair of tiles.
         ptpc_pipeline = (

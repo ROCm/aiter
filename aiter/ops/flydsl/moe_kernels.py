@@ -1039,7 +1039,7 @@ def compile_flydsl_moe_stage1(
     _pt_n16: bool = False,
     _pt_split_tokens: int = 0,
     _pt_k128: bool = False,
-    ptpc_k_padded: bool = False,
+    _pt_prefetch: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1113,7 +1113,7 @@ def compile_flydsl_moe_stage1(
             # Only the per_Token kernels carry the key (cache entries of the
             # others are unchanged).
             **({"per_token": True} if per_token else {}),
-            **({"ptpc_k_padded": True} if per_token and ptpc_k_padded else {}),
+            **({"_pt_prefetch": True} if per_token and _pt_prefetch else {}),
             **({"_pt_n16": True} if per_token and _pt_n16 else {}),
             **(
                 {"_pt_split_tokens": _pt_split_tokens}
@@ -2470,8 +2470,6 @@ def _flydsl_moe_stage1_impl(
         if pt_k_tail:
             if pt_k128:
                 compile_kwargs["_pt_k128"] = True
-            else:
-                compile_kwargs["ptpc_k_padded"] = True
         elif (
             use_async_copy
             and out_dtype == "bf16"
@@ -2512,6 +2510,16 @@ def _flydsl_moe_stage1_impl(
                     )
                 ):
                     compile_kwargs["_pt_split_tokens"] = int(token_num)
+            elif (
+                grid >= 256
+                and 0 < token_num <= 16
+                and tile_n == 64
+                and model_dim % (2 * tile_k) == 0
+                and _pt_gfx950_256(dev)
+            ):
+                # The two-wave weight lookahead helps short decode batches.
+                # Prefill keeps the original pipeline and its own cache key.
+                compile_kwargs["_pt_prefetch"] = True
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True

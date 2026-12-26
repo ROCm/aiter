@@ -62,7 +62,7 @@ def compile_mixed_moe_gemm1(
     _pt_n16: bool = False,
     _pt_split_tokens: int = 0,
     _pt_k128: bool = False,
-    ptpc_k_padded: bool = False,
+    _pt_prefetch: bool = False,
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -97,7 +97,7 @@ def compile_mixed_moe_gemm1(
         _pt_n16=_pt_n16,
         _pt_split_tokens=_pt_split_tokens,
         _pt_k128=_pt_k128,
-        ptpc_k_padded=ptpc_k_padded,
+        _pt_prefetch=_pt_prefetch,
     )
 
 
