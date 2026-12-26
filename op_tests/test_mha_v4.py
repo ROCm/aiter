@@ -2856,6 +2856,72 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
     assert torch.equal(gqa, mha)
 
 
+def _any_gqa_recipe_args(head_dim, recipe):
+    """(formats, scale-mode keywords) of a row marked any_gqa."""
+    if head_dim == 128:
+        return _hd128_recipe_args(recipe)
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
+    return _mx_recipe_args(recipe)
+
+
+_ANY_GQA_ROWS = [
+    (128, r, c)
+    for r in ("bf16", "bf16fp8", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")
+    for c in (False, True)
+]
+_ANY_GQA_ROWS += [(256, r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
+_ANY_GQA_ROWS += [(256, r, True) for r in ("mxfp4", "mxfp6", "mxfp8")]
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 any-ratio GQA")
+@parametrize(
+    "head_dim, recipe, causal",
+    [
+        param(d, r, c, id=f"hd{d}-{r}{'-causal' if c else ''}")
+        for d, r, c in _ANY_GQA_ROWS
+    ],
+)
+@parametrize("ratio", [3, 5, 6, 12, 20])
+def test_mha_v4_any_gqa_matches_repeated_kv(head_dim, recipe, causal, ratio):
+    # A ratio that is not a power of two takes the divide; a wrong KV head would differ here.
+    torch.manual_seed(45 + ratio)
+    q = torch.randn((2, 257, 2 * ratio, head_dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, 320, 2, head_dim), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    formats, scale_modes = _any_gqa_recipe_args(head_dim, recipe)
+
+    gqa = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
+    mha = mha_v4(
+        q,
+        k.repeat_interleave(ratio, dim=2),
+        v.repeat_interleave(ratio, dim=2),
+        *formats,
+        causal=causal,
+        **scale_modes,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(gqa, mha)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 rows without any_gqa")
+def test_mha_v4_row_without_any_gqa_rejects_ratio_3():
+    q = torch.randn((1, 256, 6, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 256, 2, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    # The MXFP6 Q/K, FP8 V row finds the KV head by a shift.
+    with expect_raises(RuntimeError, match="power-of-two GQA ratios up to 16, got 3"):
+        mha_v4(
+            q,
+            k,
+            v,
+            AttentionFormat.MXFP6,
+            AttentionFormat.MXFP6,
+            native_fp8_format(),
+        )
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
 @parametrize(
     "recipe, causal",
@@ -2938,12 +3004,9 @@ def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal)
         assert error < 1e-2, (b, error.item())
 
 
-_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
+_HD128_RECIPES_64 = ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16", "bf16fp8")
 # (recipe, causal) of every hd128 row that adds its offsets in 64 bits.
-_HD128_ROWS_64 = [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)] + [
-    ("bf16", False),
-    ("bf16fp8", False),
-]
+_HD128_ROWS_64 = [(r, c) for r in _HD128_RECIPES_64 for c in (False, True)]
 
 
 def _hd128_recipe_args(recipe):
@@ -4259,7 +4322,7 @@ _CAUSAL_ROWS = [
     ),
     *(
         param(128, recipe, id=f"hd128-{recipe}")
-        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8")
+        for recipe in ("mxfp4", "mxfp6", "mxfp8", "fp8", "i8fp8", "bf16", "bf16fp8")
     ),
 ]
 
@@ -4267,6 +4330,10 @@ _CAUSAL_ROWS = [
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
+    if recipe == "bf16fp8":
+        return (AttentionFormat.BF16, AttentionFormat.BF16, fp8), {}
     if recipe == "fp8":
         return (fp8,) * 3, {}
     if recipe == "i8fp8":
@@ -4475,6 +4542,33 @@ def test_mha_v4_causal_kv_splits_auto_at_head_dim_128(
             )
         ]
     assert picked == [mxfp4, eight_bit, eight_bit], picked
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "bf16"),
+    [
+        param(4, 2048, 2, 2048, 1, 3, id="64_work_groups"),
+        param(2, 4096, 3, 4096, 2, 3, id="96_work_groups"),
+        param(1, 4096, 8, 4096, 1, 3, id="128_work_groups"),
+        param(1, 2048, 16, 2048, 1, 2, id="128_work_groups_of_short_keys"),
+        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_bf16_at_head_dim_128(
+    batch, query_length, heads, key_length, mxfp4, bf16
+):
+    """A BF16 Q walks its hd128 keys about twice as slowly as an MXFP4 one, so its merge pays
+    for itself on smaller grids. The counts measured best, or within 3% of it, for both the BF16
+    and the BF16/FP8 rows on a 256-CU GPU."""
+    shape = (batch, query_length, heads, key_length)
+    with _patched_cu_count(256):
+        picked = [
+            mha_v4_kv_splits(*shape, q_format=q_format, causal=True, head_dim=128)
+            for q_format in (AttentionFormat.MXFP4, AttentionFormat.BF16)
+        ]
+    assert picked == [mxfp4, bf16], picked
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
@@ -4782,6 +4876,9 @@ def test_mha_v4_launcher_refuses_dense_slices_it_cannot_merge():
         _launch_bf16_dense(q, torch.empty_like(q), None, lse, 0, 2)
     with expect_raises(RuntimeError, match="no in-kernel KV split"):
         _launch_bf16_dense(q, sliced, None, lse, 0, 2)
+    # hd256 BF16 masks causally only in THD, so no dense row answers mask=1.
+    q = torch.randn((2, 256, 4, 256), device="cuda", dtype=torch.bfloat16)
+    sliced = torch.empty((4, 256, 4, 256), device="cuda", dtype=torch.bfloat16)
     with expect_raises(RuntimeError, match="mask=1"):
         _launch_bf16_dense(q, sliced, None, lse, 1, 2)
 

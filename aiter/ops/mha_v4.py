@@ -408,6 +408,10 @@ _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.03
 _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME = 1.5
 _MHA_V4_CAUSAL_8BIT_Q_FORMATS = (AttentionFormat.INT8, *_FP8_FORMATS)
 _MHA_V4_CAUSAL_HD256_KEY_TIME = 1.25
+# A BF16 Q at head dimension 128 on gfx950 (the BF16 and BF16/FP8 rows), fit on MI350X and MI355X
+# (graph replay, both rows, 32 shapes of 8 to 1024 work-groups): the pick is 0.4-1.1% above the
+# best measured count on average, 8.8% at most.
+_MHA_V4_CAUSAL_HD128_BF16_Q_KEY_TIME = 2.1
 # A block holding every key masks nothing: a dense call's slices. Their own rule, in keys of
 # an MXFP4 hd256 walk, every query tile walking every key. With it the pick is never slower
 # than the dense row on MI355X (graph replay, hd256 MXFP4/6/8, 32 shapes of 8 to 1024
@@ -1857,16 +1861,14 @@ def _empty_lse(q: Tensor, return_lse: bool) -> Optional[Tensor]:  # noqa: UP045
 
 
 def _validate_gqa_heads(query_heads: int, kv_heads: int, operation: str) -> None:
-    """K and V may carry fewer heads than Q; the kernel addresses them through the ratio."""
+    """K and V may carry fewer heads than Q; the kernel addresses them through the ratio. Which
+    ratios a row takes is its manifest's any_gqa, which the launcher checks."""
     if kv_heads == 0:
         raise ValueError(f"{operation} requires non-empty KV heads")
     if query_heads % kv_heads != 0:
         raise ValueError(
             f"{operation} requires query heads to be divisible by KV heads"
         )
-    gqa_ratio = query_heads // kv_heads
-    if gqa_ratio > 16 or gqa_ratio & (gqa_ratio - 1):
-        raise ValueError(f"{operation} supports power-of-two GQA ratios up to 16")
 
 
 def _check_block_tile(
@@ -2665,13 +2667,14 @@ def mha_v4_kv_splits(
 
     `causal` answers for a causal BSHD launch of `causal_block` at `head_dim` (both read only
     here), whose row slices each work-group's key walk itself: a count has nothing to divide and
-    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, whose slower keys
-    (as hd256's) make the same rounds and merge cheaper next to its walk. A grid that fits the
-    CUs takes as long as its heaviest work-group, and n slices cut that walk n times, down to
-    the time the CUs need for all the work together. Slices past the CU count wait for a later
-    round: a whole walk more when the walks are equal, as when a few queries see a long key
-    cache or one causal block holds them all. The count with the least walk plus rounds plus
-    merge wins (_causal_kv_splits), so a grid that already loads the GPU stays whole. A
+    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, or a BF16 one at
+    head dimension 128 on gfx950, whose slower keys (as hd256's) make the same rounds and merge
+    cheaper next to its walk. A grid that fits the CUs takes as long as its heaviest work-group,
+    and n slices cut that walk n times, down to the time the CUs need for all the work together.
+    Slices past the CU count wait for a later round: a whole walk more when the walks are equal,
+    as when a few queries see a long key cache or one causal block holds them all. The count
+    with the least walk plus rounds plus merge wins (_causal_kv_splits), so a grid that already
+    loads the GPU stays whole. A
     `causal_block` of at least the key length masks nothing, which is how a dense call of
     those operands slices: that has its own rule, in which every query tile walks every key.
     """
@@ -2710,6 +2713,8 @@ def mha_v4_kv_splits(
             key_time *= _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME
         if head_dim == MHA_V4_HD256:
             key_time *= _MHA_V4_CAUSAL_HD256_KEY_TIME
+        elif q_format == AttentionFormat.BF16 and get_gfx() == "gfx950":
+            key_time *= _MHA_V4_CAUSAL_HD128_BF16_Q_KEY_TIME
         return _causal_kv_splits(
             batch, query_length, query_heads, key_length, causal_block, cus, key_time
         )
@@ -3363,8 +3368,9 @@ def mha_v4(
     Q and K formats must match. Formats select the canonical quantizers and
     scale modes unless all three scale-mode arguments select another supported
     recipe.
-    K and V may have fewer heads than Q for GQA. The Q-to-KV head ratio must
-    be a power of two no greater than 16; output retains Q's head count.
+    K and V may have fewer heads than Q for GQA. The GFX950 dense rows marked
+    ``any_gqa`` in the manifest take any Q-to-KV head ratio; the others take a
+    power of two no greater than 16. Output retains Q's head count.
     ``block_mask`` is optional boolean tile metadata: ``[B, H, Qtiles, KVtiles]``
     or ``[B, Qtiles, KVtiles]`` (broadcast heads). Its geometry is ``block_tile``,
     defaulting to the geometry this call's own operands dispatch at: 256x64 on

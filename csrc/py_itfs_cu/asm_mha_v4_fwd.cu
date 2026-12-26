@@ -347,6 +347,17 @@ int workgroup_size_for(const fmha_v4_fwdConfig& cfg)
     return cfg.ts_qo / kQueryRowsPerWave * 64;
 }
 
+// A row without any_gqa finds a query head's KV head by a shift: a power-of-two ratio up to 16.
+void check_gqa_ratio(const fmha_v4_fwdConfig& cfg, int64_t gqa_ratio, const char* mode_name)
+{
+    TORCH_CHECK(cfg.any_gqa != 0 || (gqa_ratio <= 16 && (gqa_ratio & (gqa_ratio - 1)) == 0),
+                mode_name,
+                " MHA v4 row ",
+                cfg.knl_name,
+                " supports power-of-two GQA ratios up to 16, got ",
+                gqa_ratio);
+}
+
 // A row stages its LUT in a fixed-capacity region -- lut_max in the manifest -- and overrunning
 // it reads back whatever follows rather than faulting, so the ceiling is checked here. The bound
 // is the shape's, not the row's actual count: a row may legitimately select every block, and
@@ -1348,8 +1359,6 @@ PackedMhaV4Shapes validate_packed_mha_v4(const at::Tensor& q,
     TORCH_CHECK(shapes.nhead_q % shapes.nhead_k == 0,
                 "MHA v4 requires query heads to be divisible by KV heads");
     shapes.gqa_ratio = shapes.nhead_q / shapes.nhead_k;
-    TORCH_CHECK(shapes.gqa_ratio <= 16 && (shapes.gqa_ratio & (shapes.gqa_ratio - 1)) == 0,
-                "MHA v4 supports power-of-two GQA ratios up to 16");
     TORCH_CHECK(k.size(1) == v.size(1), "K and V sequence lengths must match");
     TORCH_CHECK(q.size(3) == packed_width && k.size(3) == packed_width,
                 "Q/K packed width does not match the explicit format");
@@ -1572,6 +1581,7 @@ void fmha_v4_fwd(const at::Tensor& q,
                                   /*ts_qo=*/0,
                                   /*ts_kv=*/0,
                                   causal_block > 0 ? 1 : 0);
+    check_gqa_ratio(cfg, shapes.gqa_ratio, "dense");
     TORCH_CHECK(kv_splits == 1 || cfg.kv_range != 0,
                 "dense MHA v4 row ",
                 cfg.knl_name,
@@ -1814,6 +1824,7 @@ void fmha_v4_fwd_sparse(const at::Tensor& q,
 
     const auto arch = get_gpu_arch();
     const auto& cfg = find_config(arch, recipe, /*mode=*/1, shapes.head_dim, q_tile, kv_tile);
+    check_gqa_ratio(cfg, shapes.gqa_ratio, "sorted-sparse");
     check_mx_v_scale_backing_storage(cfg, recipe, v_descale);
     TORCH_CHECK(cfg.ragged_kv != 0 || shapes.seqlen_k % cfg.ts_kv == 0,
                 "sorted-sparse MHA v4 row ",
@@ -1952,6 +1963,7 @@ void fmha_v4_fwd_sol(const at::Tensor& q,
 
     const auto arch = get_gpu_arch();
     const auto& cfg = find_config(arch, recipe, /*mode=*/2, shapes.head_dim, q_tile, kv_tile);
+    check_gqa_ratio(cfg, shapes.gqa_ratio, "Sol-Attn");
     check_mx_v_scale_backing_storage(cfg, recipe, v_descale);
     // Matches the sorted-sparse sibling, whose LUT machinery Sol-Attn reuses verbatim for its exact
     // pass. A short last block is only ever computed there: sol_prepare() forces it exact,
