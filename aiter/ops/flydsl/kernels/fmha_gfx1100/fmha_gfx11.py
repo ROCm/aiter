@@ -668,8 +668,6 @@ def _gfx11_varlen_unsupported_reason(
 
 @call_warm_up.replayed_entry(
     "flydsl_flash_attn_varlen_func",
-    tokens=("q",),
-    maybe_tokens=("out",),
     variants=f"{__package__}.varlen_replay:variants",
 )
 def flash_attn_varlen_func_gfx11(
@@ -886,8 +884,6 @@ _ROPE_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f3
 
 @call_warm_up.replayed_entry(
     "flydsl_flash_attn_varlen_qkv_rope_fwd",
-    tokens=("qkv", "cos", "sin"),
-    maybe_tokens=("out",),
     variants=f"{__package__}.varlen_replay:variants",
 )
 def flash_attn_varlen_qkv_rope_fwd_gfx11(

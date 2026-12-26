@@ -81,8 +81,9 @@ class Entry:
     ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
     every tile edge; ``edges``: ``module:fn`` of extra replay points
     (``fn(signature, arch, cu_num)``); ``archs``: archs with a replay
-    (empty: all); ``variants``: ``module:fn`` yielding additional fake calls
-    from the captured kwargs instead of sweeping a single token dimension;
+    (empty: all). For coupled shapes, ``variants`` is a ``module:fn`` yielding
+    additional zero-argument calls from (signature, arch, cu_num) instead of
+    varying a single token dimension.
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -99,13 +100,13 @@ class Entry:
     stand_ins: tuple = ()
     opaque_when_set: tuple = ()
     edges: str | None = None
+    variants: str | None = None
     tiles: bool = False
     archs: tuple = ()
     prepare: str | None = None
     context: str | None = None
     load: str | None = None
     probes: str | None = None
-    variants: str | None = None
 
     def parameters(self) -> tuple:
         return (
@@ -151,8 +152,14 @@ def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
     unknown = [p for p in entry.parameters() if p not in parameters]
     if unknown:
         raise TypeError(f"the entry {name!r} declares unknown {', '.join(unknown)}")
-    if kind == "call" and not entry.tokens:
+    if kind == "call" and not (entry.tokens or entry.variants):
         raise TypeError(f"the entry {name!r} declares no token parameter")
+    if entry.variants and (
+        kind != "call" or entry.tokens or entry.tiles or entry.edges
+    ):
+        raise TypeError(
+            f"the entry {name!r} must use only one shape expansion strategy"
+        )
     if any(p not in entry.tokens for p, _ in entry.pads):
         raise TypeError(f"the entry {name!r} pads a non-token parameter")
     known = ENTRIES.get(name)
@@ -615,7 +622,7 @@ def _call_device(entry: Entry, bound: dict) -> int | None:
     the current device."""
     import torch
 
-    for arg in entry.tokens:
+    for arg in (bound if entry.variants else entry.tokens):
         value = bound.get(arg)
         if isinstance(value, torch.Tensor) and value.device.type == "cuda":
             return value.device.index
@@ -651,7 +658,8 @@ def _unlock_in_child() -> None:
     _active_lock, _watch_lock = threading.Lock(), threading.Lock()
 
 
-os.register_at_fork(after_in_child=_unlock_in_child)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_unlock_in_child)
 
 
 def _activate() -> bool:
@@ -663,7 +671,7 @@ def _activate() -> bool:
     with _active_lock:
         if _ACTIVE is None:
             # No FlyDSL (optional on some installs): no kernel to warm up.
-            _ACTIVE = _enabled() and importlib.util.find_spec("flydsl") is not None
+            _ACTIVE = importlib.util.find_spec("flydsl") is not None and _enabled()
             if _ACTIVE:
                 problem = watch_flydsl()
                 if problem and strict():

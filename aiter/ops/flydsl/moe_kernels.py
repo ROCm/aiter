@@ -9,6 +9,7 @@ import re
 
 import torch
 
+from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled as _dispatch_compiled,
 )
@@ -302,7 +303,9 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
             if m.group("fp4"):
                 extra["out_dtype"] = "fp4"
             if m.group("fp8"):
-                extra["out_dtype"] = "fp8"
+                # Stage 2 reduces the FP8 route rows back to out_dtype.
+                key = "route_out_dtype" if params.get("stage") == 2 else "out_dtype"
+                extra[key] = "fp8"
             if m.group("sbm") is not None:
                 extra["sort_block_m"] = int(m.group("sbm"))
             if m.group("shm") is not None:
@@ -537,6 +540,9 @@ def get_flydsl_stage2_v2_kernels(
                     else ("atomic", "reduce")
                 )
                 for epilog in epilogs:
+                    # out_dtype is the route-row dtype; only reduce has route rows.
+                    if out_dtype == "fp8" and epilog != "reduce":
+                        continue
                     if epilog == "scatter" and out_dtype != "bf16":
                         continue
                     for use_nt in (True, False):
@@ -972,6 +978,7 @@ def compile_flydsl_moe_stage1(
     enable_bias: bool = False,
     a_scale_one: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
@@ -1003,6 +1010,7 @@ def compile_flydsl_moe_stage1(
             act=act,
             b_cache_mod=b_nt,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
             w_layout="standard",
@@ -1039,6 +1047,7 @@ def compile_flydsl_moe_stage1(
             enable_bias=enable_bias,
             a_scale_one=a_scale_one,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
         )
@@ -1070,6 +1079,7 @@ def compile_flydsl_moe_stage2(
     model_dim_pad: int = 0,
     inter_dim_pad: int = 0,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
@@ -1091,6 +1101,7 @@ def compile_flydsl_moe_stage2(
             TILE_N=tile_n,
             TILE_K=tile_k,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             b_cache_mod=b_nt,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
@@ -1122,13 +1133,13 @@ def compile_flydsl_moe_stage2(
             use_async_copy=use_async_copy,
             use_global_a=use_global_a,
             cu_num_mul=cu_num_mul,
-            # API parity (reviewer #3): forward `b_nt` and `xcd_swizzle`
-            # from the kernel-name parser. They are accepted as ignored
-            # kwargs on the fp4xfp4 path so callers parsing the
-            # `_bnt{N}` / `_xcd{N}` registry suffixes don't need
-            # per-dtype special cases.
+            # Forward `b_nt` and `xcd_swizzle` from the kernel-name parser
+            # so callers parsing the `_bnt{N}` / `_xcd{N}` registry suffixes
+            # don't need per-dtype special cases. This builder ignores
+            # `b_nt`; `xcd_swizzle` selects the XCD workgroup remap.
             b_nt=b_nt,
             xcd_swizzle=xcd_swizzle,
+            num_xcds=num_xcds,
             model_dim_pad=model_dim_pad,
             inter_dim_pad=inter_dim_pad,
             enable_bias=enable_bias,
@@ -2177,6 +2188,7 @@ def _flydsl_moe_stage1_impl(
             _grid_y,
         )
 
+    num_xcds = get_num_xcds(device_index=a.device.index)
     compile_kwargs = {
         "model_dim": model_dim,
         "inter_dim": inter_dim,
@@ -2201,6 +2213,7 @@ def _flydsl_moe_stage1_impl(
         "enable_bias": kernel_bias is not None,
         "a_scale_one": a_scale_one,
         "xcd_swizzle": xcd_swizzle,
+        "num_xcds": num_xcds,
         "k_wave": k_wave,
     }
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
@@ -2495,6 +2508,7 @@ def _flydsl_moe_stage2_impl(
     topk_ids: torch.Tensor | None = None,
     skip_dropped_routes: bool = False,
     use_valid_token_count: bool = False,
+    fp8_route_out: bool = False,
     fused_shared_w2: torch.Tensor | None = None,
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
@@ -2506,6 +2520,18 @@ def _flydsl_moe_stage2_impl(
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
     """Run stage2 with injectable compiler and launch-argument builders."""
+
+    if fp8_route_out and (
+        mode != "reduce"
+        or return_per_slot
+        or a_dtype == "bf16"
+        or b_dtype not in ("fp4", "fp8")
+    ):
+        raise ValueError(
+            "FP8 route output requires a reduce-mode stage2 kernel with "
+            f"fp4/fp8 weights, got mode={mode!r} a_dtype={a_dtype!r} "
+            f"b_dtype={b_dtype!r} return_per_slot={return_per_slot}"
+        )
 
     _shared = fused_shared_w2 is not None or shared_inter_bf16 is not None
     if _shared and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16")):
@@ -2698,7 +2724,10 @@ def _flydsl_moe_stage2_impl(
 
     target = out
     _s2_fp8_inter = (
-        (not accumulate) and (not return_per_slot) and use_mx_gemm and stage2_fp8
+        (not accumulate)
+        and (not return_per_slot)
+        and use_mx_gemm
+        and (fp8_route_out or stage2_fp8)
     )
     _s2_gemm_out_dtype = "fp8" if _s2_fp8_inter else out_dtype
 
@@ -2762,7 +2791,9 @@ def _flydsl_moe_stage2_impl(
             m_blocks,
         )
 
+    num_xcds = get_num_xcds(device_index=inter_states.device.index)
     exe = _compile_kernel(
+        num_xcds=num_xcds,
         model_dim=model_dim,
         inter_dim=inter_dim,
         experts=E,
@@ -2846,6 +2877,7 @@ def flydsl_moe_stage2(
     topk_ids: torch.Tensor | None = None,
     skip_dropped_routes: bool = False,
     use_valid_token_count: bool = False,
+    fp8_route_out: bool = False,
     fused_shared_w2: torch.Tensor | None = None,
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
@@ -2879,6 +2911,11 @@ def flydsl_moe_stage2(
         negative (dropped routes), whose per-slot rows the GEMM never writes.
     use_valid_token_count: atomic a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
+
+    fp8_route_out: reduce mode with fp4/fp8 weights only; write the per-route
+        rows as FP8 with e8m0 scales (the ``_fp8`` kernel-name suffix).
+        ``stage2_fp8`` (AITER_FLYDSL_STAGE2_FP8=1) enables this for every
+        eligible kernel.
 
     force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
@@ -2918,6 +2955,7 @@ def flydsl_moe_stage2(
         topk_ids=topk_ids,
         skip_dropped_routes=skip_dropped_routes,
         use_valid_token_count=use_valid_token_count,
+        fp8_route_out=fp8_route_out,
         fused_shared_w2=fused_shared_w2,
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,

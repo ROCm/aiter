@@ -1892,6 +1892,60 @@ def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
         )
 
 
+@_gfx11_only
+@pytest.mark.parametrize("fused", [False, True])
+def test_flydsl_fmha_gfx11_varlen_replay(monkeypatch, fused):
+    """The exact call and coupled variants must agree on the packed layout."""
+    from aiter.aot.flydsl import call_replay, call_signature, call_warm_up
+
+    cu = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
+    qkv = torch.empty((8, 3 * 16 * 64), dtype=torch.float16, device="cuda")
+    if fused:
+        name = "flydsl_flash_attn_varlen_qkv_rope_fwd"
+        cos = qkv.new_empty((8, 32))
+        args = dict(
+            qkv=qkv, num_heads=16, cos=cos, sin=cos, cu_seqlens=cu, max_seqlen=8
+        )
+    else:
+        name = "flydsl_flash_attn_varlen_func"
+        q, k, v = qkv.view(8, 3, 16, 64).unbind(1)
+        args = dict(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=8,
+            max_seqlen_k=8,
+            causal=False,
+            arch="gfx1151",
+        )
+
+    entry = call_warm_up.ENTRIES[name]
+    signature = call_signature.capture(name, entry, args, (), 4096)
+    assert signature.m is None
+    variants = call_signature.resolve(entry.variants)
+    seen = []
+    monkeypatch.setitem(call_warm_up._wrapped, name, lambda **kw: seen.append(kw))
+    calls = tuple(variants(signature, "gfx1151", 40))
+    monkeypatch.setattr(call_replay, "_VARIANTS", calls)
+    with torch._subclasses.fake_tensor.FakeTensorMode():
+        call_replay._run(signature, None)
+        for index in range(len(calls)):
+            call_replay._run(signature, index)
+    key = "qkv" if fused else "q"
+    assert seen[0][key].shape == args[key].shape
+    assert any(row[key].shape[0] != 8 for row in seen[1:])
+    for row in seen:
+        assert row[key].stride() == args[key].stride()
+        assert row[key].dtype == args[key].dtype
+        if fused:
+            assert row["cos"].shape[0] == row["sin"].shape[0] == row[key].shape[0]
+        else:
+            batch = row["cu_seqlens_k"].numel() - 1
+            assert row["k"].shape[0] == row["v"].shape[0] == batch * row["max_seqlen_k"]
+
+
 def test_flydsl_fmha_gfx11_varlen_config():
     """ViT bands for D <= 64 and D = 72, dense fallback and causal tiles."""
     config = flydsl_fmha_gfx11._gfx11_varlen_config

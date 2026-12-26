@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-from functools import cache
+from functools import cache, partial
 
 import torch
 
@@ -20,14 +20,16 @@ def _vit_lengths(dim):
 
 
 def _shapes(args):
+    from aiter.aot.flydsl.call_signature import remake, resolve
+
     # (batch, longest Q, longest K). The ordinary selector picks the tile.
     if "qkv" in args:
         from .fmha_gfx11 import _GFX1151_ROPE_TILES, _ROPE_DTYPES
 
         for batch, n in ((6, 128), (3, 128), (3, 576), (3, 3073), (64, 512)):
             yield batch, n, n
-        rope = _ROPE_DTYPES[args["cos"].dtype]
-        if args["num_heads"] == 16 and args["cos"].shape[-1] == 32:
+        rope = _ROPE_DTYPES[resolve(args["cos"].dtype.replace(".", ":", 1))]
+        if remake(args["num_heads"]) == 16 and args["cos"].shape[-1] == 32:
             if rope == "f16":
                 for waves in range(8, 17):
                     yield 1, 80 * waves, 80 * waves
@@ -61,12 +63,19 @@ def _shapes(args):
                 yield 64, 4096, 4097
 
 
-def variants(args):
-    """Replay packed lengths together, preserving dtype, row strides and heads.
+def variants(signature, arch, cu_num):
+    """Keep the captured layout and build tensors only in the dry-run worker."""
+    for batch, nq, nk in _shapes(dict(signature.args)):
+        # Uniform and padded batches select different idle-block guards.
+        for rows in (batch * nq, nq) if batch > 1 else (nq,):
+            yield partial(_run, signature, batch, nq, nk, rows)
 
-    Only FakeTensors reach here. Varying total Q alone leaves max_seqlen
-    fixed and misses tiles selected by batch, padding or KV length.
-    """
+
+def _run(signature, batch, nq, nk, rows):
+    from aiter.aot.flydsl.call_signature import remake_call
+    from aiter.aot.flydsl.call_warm_up import target_of
+
+    args = remake_call(signature, None)
 
     def resize(t, rows):
         return torch.empty_strided(
@@ -75,28 +84,24 @@ def variants(args):
 
     fused = "qkv" in args
     cu = args["cu_seqlens" if fused else "cu_seqlens_q"]
-    for batch, nq, nk in _shapes(args):
-        table = cu.new_empty(batch + 1)
-        # Uniform and heavily padded batches select different idle-block guards.
-        for rows in (batch * nq, nq) if batch > 1 else (nq,):
-            if fused:
-                yield dict(
-                    args,
-                    **{key: resize(args[key], rows) for key in ("qkv", "cos", "sin")},
-                    cu_seqlens=table,
-                    max_seqlen=nq,
-                    out=None,
-                )
-            else:
-                yield dict(
-                    args,
-                    q=resize(args["q"], rows),
-                    k=resize(args["k"], batch * nk),
-                    v=resize(args["v"], batch * nk),
-                    cu_seqlens_q=table,
-                    cu_seqlens_k=table,
-                    max_seqlen_q=nq,
-                    max_seqlen_k=nk,
-                    out=None,
-                    allow_fallback=True,
-                )
+    table = cu.new_empty(batch + 1)
+    if fused:
+        args.update(
+            **{key: resize(args[key], rows) for key in ("qkv", "cos", "sin")},
+            cu_seqlens=table,
+            max_seqlen=nq,
+            out=None,
+        )
+    else:
+        args.update(
+            q=resize(args["q"], rows),
+            k=resize(args["k"], batch * nk),
+            v=resize(args["v"], batch * nk),
+            cu_seqlens_q=table,
+            cu_seqlens_k=table,
+            max_seqlen_q=nq,
+            max_seqlen_k=nk,
+            out=None,
+            allow_fallback=True,
+        )
+    target_of(signature.entry)(**args)
