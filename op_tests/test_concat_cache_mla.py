@@ -1038,6 +1038,28 @@ if "fused_qk" in args.case:
                                         max_position,
                                     )
                                     df.append(ret)
+    # Per-head decode kernel with fewer than 32 vectors of kv_lora_rank: every RoPE
+    # channel must still be written.
+    for kv_lora_rank in (64, 136, 192):
+        for is_neox in (True, False):
+            ret = test_fused_rope_concat_and_cache_mla(
+                kv_lora_rank,
+                64,
+                4,
+                1,
+                4,
+                2,
+                1,
+                torch.bfloat16,
+                args.device,
+                "auto",
+                "auto",
+                is_neox,
+            )
+            assert (
+                max(ret["hip_kv_err"], ret["hip_q_err"]) <= 0.05
+            ), f"per-head MLA kernel is wrong for {kv_lora_rank=} {is_neox=}"
+            df.append(ret)
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
     arch = arch.split(":")[0]
     if arch in ("gfx1250", "gfx950"):
