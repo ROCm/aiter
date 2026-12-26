@@ -9,6 +9,7 @@ log-sum-exp.
 import triton
 import triton.language as tl
 
+from aiter.ops.triton._triton_kernels.common.arrival_wait import wait_counters
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _lse_merge_kernel_repr = make_kernel_repr(
@@ -18,6 +19,7 @@ _lse_merge_kernel_repr = make_kernel_repr(
         "BLOCK_M",
         "HEAD_DIM",
         "WRITE_LSE",
+        "WAIT",
     ],
 )
 
@@ -39,15 +41,25 @@ def _lse_merge_kernel(
     stride_o_h,
     stride_l_b,
     stride_l_h,
+    wait_addr_ptr,
+    wait_count,
+    wait_target,
+    wait_err_ptr,
     SPLITS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     WRITE_LSE: tl.constexpr,
+    WAIT: tl.constexpr,
+    WAIT_BLOCK: tl.constexpr,
 ):
     """
     Each program merges BLOCK_M query rows of one (batch, head). Partial batch
     batch * SPLITS + i holds key range i, as BSHD output and [batch, head, Sq] LSE.
+    With WAIT, each program first waits for the arrival counters of partials that remote
+    ranks put into the inputs.
     """
+    if WAIT:
+        wait_counters(wait_addr_ptr, wait_count, wait_target, wait_err_ptr, WAIT_BLOCK)
     pid_m = tl.program_id(0)
     # Offsets are 64-bit: one partial, or the splits ahead of the last, can pass 2^31 elements.
     # Each split is reached by stepping the pointer rather than by i * stride, which would be
