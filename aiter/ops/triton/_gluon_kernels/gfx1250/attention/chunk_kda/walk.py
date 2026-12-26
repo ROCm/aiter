@@ -221,15 +221,125 @@ def _store_o(
     gl.amd.gfx1250.buffer_store(o, o_p, r * stride_o_token + c, mask=r < rem)
 
 
+@gluon.jit
+def _walk_chunks(
+    S,
+    lo,
+    hi,
+    dw,
+    dq,
+    dk,
+    du,
+    da,
+    dd,
+    w_s,
+    q_s,
+    k_s,
+    u_s,
+    a_s,
+    o_s,
+    d_s,
+    d_1,
+    o_p,
+    og_p,
+    nw,
+    T_n,
+    norm_eps,
+    stride_o_token: gl.constexpr,
+    stride_og_token: gl.constexpr,
+    scale: gl.constexpr,
+    H: gl.constexpr,
+    K: gl.constexpr,
+    MMA: gl.constexpr,
+    A_OP: gl.constexpr,
+    B_OP: gl.constexpr,
+    BV: gl.constexpr,
+    BT: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    STAGE_OPS: gl.constexpr,
+    FUSE_NORM: gl.constexpr,
+    PREFETCH: gl.constexpr,
+):
+    # chunks [lo, hi): PREFETCH loads chunk i + NUM_STAGES - 1 before each step, else the
+    # chunks are already in flight (the last NUM_STAGES - 1)
+    P: gl.constexpr = NUM_STAGES - 1
+    for i in range(lo, hi):
+        if PREFETCH:
+            _load_chunk(
+                dw,
+                dq,
+                dk,
+                du,
+                da,
+                dd,
+                w_s,
+                q_s,
+                k_s,
+                u_s,
+                a_s,
+                d_s,
+                i + P,
+                H,
+                K,
+                BT,
+                NUM_STAGES,
+                NUM_WARPS,
+            )
+            gl.amd.gfx1250.tdm.async_wait(P * STAGE_OPS)
+        else:
+            gl.amd.gfx1250.tdm.async_wait(0)
+        S = _step(
+            S,
+            i,
+            d_1,
+            w_s,
+            q_s,
+            k_s,
+            u_s,
+            a_s,
+            o_s,
+            o_p,
+            og_p,
+            nw,
+            T_n,
+            norm_eps,
+            stride_o_token,
+            stride_og_token,
+            scale,
+            MMA,
+            A_OP,
+            B_OP,
+            BV,
+            BT,
+            NUM_STAGES,
+            FUSE_NORM,
+        )
+    return S
+
+
 _chunk_kda_walk_repr = make_kernel_repr(
     "chunk_kda_walk_kernel",
-    ["BV", "NUM_WARPS", "NUM_STAGES", "IS_PAGED", "USE_INITIAL_STATE", "FUSE_NORM"],
+    [
+        "BV",
+        "NUM_WARPS",
+        "NUM_STAGES",
+        "IS_PAGED",
+        "USE_INITIAL_STATE",
+        "FUSE_NORM",
+        "STORE_CHECKPOINT",
+    ],
 )
 
 
 @gluon.jit(
-    do_not_specialize=["num_slots"],
-    do_not_specialize_on_alignment=["state_indices_ptr", "has_initial_state_ptr"],
+    do_not_specialize=["num_slots", "num_checkpoint_rows"],
+    do_not_specialize_on_alignment=[
+        "state_indices_ptr",
+        "has_initial_state_ptr",
+        "checkpoint_offsets_ptr",
+        "checkpoint_state_indices_ptr",
+    ],
     repr=_chunk_kda_walk_repr,
 )
 def chunk_kda_walk_kernel(
@@ -252,6 +362,11 @@ def chunk_kda_walk_kernel(
     stride_state_n,
     stride_state_out_n,
     num_slots,
+    checkpoint_ptr,
+    checkpoint_offsets_ptr,
+    checkpoint_state_indices_ptr,
+    stride_checkpoint_n,
+    num_checkpoint_rows,
     stride_o_token: gl.constexpr,
     stride_og_token: gl.constexpr,
     scale: gl.constexpr,
@@ -266,10 +381,12 @@ def chunk_kda_walk_kernel(
     USE_INITIAL_STATE: gl.constexpr,
     STORE_FINAL_STATE: gl.constexpr,
     FUSE_NORM: gl.constexpr,
+    STORE_CHECKPOINT: gl.constexpr,
 ):
     """One (sequence, head, BV rows of V) per program: the [BV, K] state stays in WMMA
     accumulators across the chunks, fed by a NUM_STAGES-deep TDM ring. A bf16 state is
-    widened to fp32 on load and rounded to nearest even on store."""
+    widened to fp32 on load and rounded to nearest even on store. STORE_CHECKPOINT also
+    stores the state that enters chunk checkpoint_offsets[n] / BT."""
     gl.static_assert(
         BT == 64 and K == 128 and V == 128, "specialised to BT=64, K=V=128"
     )
@@ -320,6 +437,19 @@ def chunk_kda_walk_kernel(
         S = S.to(gl.float32)
     else:
         S = gl.zeros([BV, K], gl.float32, MMA)
+    if STORE_CHECKPOINT:
+        # int64 until the bounds check, so a large offset cannot wrap into range
+        c_off = gl.load(checkpoint_offsets_ptr + i_n).to(gl.int64)
+        if checkpoint_state_indices_ptr is not None:
+            c_row = gl.load(checkpoint_state_indices_ptr + i_n).to(gl.int64)
+        else:
+            c_row = i_n.to(gl.int64)
+        # only a chunk boundary strictly inside the sequence, into a row of the buffer
+        c_ok = (c_off > 0) & (c_off % BT == 0) & (c_off < T_n)
+        c_ok = c_ok & (c_row >= 0) & (c_row < num_checkpoint_rows)
+        # the chunk the checkpoint state enters; nc (after the last) without a checkpoint
+        i_c = nc + c_ok.to(gl.int32) * ((c_off // BT).to(gl.int32) - nc)
+        c_p = checkpoint_ptr + c_row * stride_checkpoint_n + s_head
 
     SL_K: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[K, 8]], [BT, K], [1, 0]
@@ -428,8 +558,15 @@ def chunk_kda_walk_kernel(
                 NUM_WARPS,
             )
 
-    for i in range(nc - P):
-        _load_chunk(
+    s_end = nc - P
+    if STORE_CHECKPOINT:
+        # the chunks before i_c (prefetch part, then drain part), the store, the rest:
+        # no step tests for the checkpoint
+        e_c = gl.minimum(i_c, s_end)
+        S = _walk_chunks(
+            S,
+            0,
+            e_c,
             dw,
             dq,
             dk,
@@ -441,25 +578,48 @@ def chunk_kda_walk_kernel(
             k_s,
             u_s,
             a_s,
+            o_s,
             d_s,
-            i + P,
+            d_1,
+            o_p,
+            og_p,
+            nw,
+            T_n,
+            norm_eps,
+            stride_o_token,
+            stride_og_token,
+            scale,
             H,
             K,
+            MMA,
+            A_OP,
+            B_OP,
+            BV,
             BT,
             NUM_STAGES,
             NUM_WARPS,
+            STAGE_OPS,
+            FUSE_NORM,
+            True,
         )
-        gl.amd.gfx1250.tdm.async_wait(P * STAGE_OPS)
-        S = _step(
+        S = _walk_chunks(
             S,
-            i,
-            d_1,
+            gl.maximum(s_end, 0),
+            i_c,
+            dw,
+            dq,
+            dk,
+            du,
+            da,
+            dd,
             w_s,
             q_s,
             k_s,
             u_s,
             a_s,
             o_s,
+            d_s,
+            d_1,
             o_p,
             og_p,
             nw,
@@ -468,26 +628,40 @@ def chunk_kda_walk_kernel(
             stride_o_token,
             stride_og_token,
             scale,
+            H,
+            K,
             MMA,
             A_OP,
             B_OP,
             BV,
             BT,
             NUM_STAGES,
+            NUM_WARPS,
+            STAGE_OPS,
             FUSE_NORM,
+            False,
         )
-    for i in range(gl.maximum(nc - P, 0), nc):
-        gl.amd.gfx1250.tdm.async_wait(0)
-        S = _step(
+        gl.amd.gfx1250.buffer_store(
+            S.to(c_p.dtype.element_ty), c_p, s_off, mask=(s_off >= 0) & c_ok
+        )
+        S = _walk_chunks(
             S,
-            i,
-            d_1,
+            e_c,
+            s_end,
+            dw,
+            dq,
+            dk,
+            du,
+            da,
+            dd,
             w_s,
             q_s,
             k_s,
             u_s,
             a_s,
             o_s,
+            d_s,
+            d_1,
             o_p,
             og_p,
             nw,
@@ -496,13 +670,136 @@ def chunk_kda_walk_kernel(
             stride_o_token,
             stride_og_token,
             scale,
+            H,
+            K,
             MMA,
             A_OP,
             B_OP,
             BV,
             BT,
             NUM_STAGES,
+            NUM_WARPS,
+            STAGE_OPS,
             FUSE_NORM,
+            True,
+        )
+        S = _walk_chunks(
+            S,
+            gl.maximum(s_end, i_c),
+            nc,
+            dw,
+            dq,
+            dk,
+            du,
+            da,
+            dd,
+            w_s,
+            q_s,
+            k_s,
+            u_s,
+            a_s,
+            o_s,
+            d_s,
+            d_1,
+            o_p,
+            og_p,
+            nw,
+            T_n,
+            norm_eps,
+            stride_o_token,
+            stride_og_token,
+            scale,
+            H,
+            K,
+            MMA,
+            A_OP,
+            B_OP,
+            BV,
+            BT,
+            NUM_STAGES,
+            NUM_WARPS,
+            STAGE_OPS,
+            FUSE_NORM,
+            False,
+        )
+    else:
+        S = _walk_chunks(
+            S,
+            0,
+            s_end,
+            dw,
+            dq,
+            dk,
+            du,
+            da,
+            dd,
+            w_s,
+            q_s,
+            k_s,
+            u_s,
+            a_s,
+            o_s,
+            d_s,
+            d_1,
+            o_p,
+            og_p,
+            nw,
+            T_n,
+            norm_eps,
+            stride_o_token,
+            stride_og_token,
+            scale,
+            H,
+            K,
+            MMA,
+            A_OP,
+            B_OP,
+            BV,
+            BT,
+            NUM_STAGES,
+            NUM_WARPS,
+            STAGE_OPS,
+            FUSE_NORM,
+            True,
+        )
+        S = _walk_chunks(
+            S,
+            gl.maximum(s_end, 0),
+            nc,
+            dw,
+            dq,
+            dk,
+            du,
+            da,
+            dd,
+            w_s,
+            q_s,
+            k_s,
+            u_s,
+            a_s,
+            o_s,
+            d_s,
+            d_1,
+            o_p,
+            og_p,
+            nw,
+            T_n,
+            norm_eps,
+            stride_o_token,
+            stride_og_token,
+            scale,
+            H,
+            K,
+            MMA,
+            A_OP,
+            B_OP,
+            BV,
+            BT,
+            NUM_STAGES,
+            NUM_WARPS,
+            STAGE_OPS,
+            FUSE_NORM,
+            False,
         )
 
     if STORE_FINAL_STATE:

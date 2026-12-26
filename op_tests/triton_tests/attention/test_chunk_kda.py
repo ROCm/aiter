@@ -344,6 +344,175 @@ def test_chunk_kda_bf16_state(paged):
     assert_close("final_state", s_ref, s[torch.bfloat16])
 
 
+def prefix_inputs(inp, lens):
+    """The first lens[n] tokens of each sequence of inp, as a new batch."""
+    cu = inp["cu_seqlens"].tolist()
+    idx = torch.cat(
+        [torch.arange(cu[n], cu[n] + t, device=DEVICE) for n, t in enumerate(lens)]
+    )
+    part = {n: inp[n].index_select(1, idx) for n in ("q", "k", "v", "g", "beta")}
+    part.update(
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        cu_seqlens=torch.tensor(
+            [0, *itertools.accumulate(lens)], dtype=torch.int32, device=DEVICE
+        ),
+    )
+    return part
+
+
+# With two stages the walk runs the last chunk in its drain part: checkpoints that enter
+# it (256 of 300, 64 of 65) are stored between the parts, the others (512, 64 of 130,
+# 128 of 193) inside the prefetch part. Not stored: 64 of 64 (the final state), 0, and
+# 100 (not a chunk boundary).
+CKPT_SEQLENS = [300, 64, 1000, 130, 65, 1, 193, 129]
+CKPT_OFFSETS = [256, 64, 512, 64, 64, 0, 128, 100]
+
+
+@pytest.mark.skipif(
+    ARCH not in ("gfx1250", "gfx1250-strict"),
+    reason="the prefill checkpoint needs gfx1250",
+)
+@pytest.mark.parametrize("indexed", [False, True], ids=["dense", "paged"])
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+def test_chunk_kda_checkpoint(indexed, state_dtype):
+    """A checkpoint is bit-exact against the final state of a walk over the first offset
+    tokens: the same full chunks and the same rounding. It does not change o or the
+    final state, and no other row is written."""
+    seqlens, H = CKPT_SEQLENS, H_TEST
+    N, HDD = len(seqlens), H_TEST * D * D
+    inp = make_inputs(seqlens, H, seed=9)
+    offsets = torch.tensor(CKPT_OFFSETS, dtype=torch.int32, device=DEVICE)
+    stored = [0 < c < t and c % CHUNK_SIZE == 0 for t, c in zip(seqlens, CKPT_OFFSETS)]
+    h0 = torch.randn(N, H, D, D, dtype=state_dtype, device=DEVICE)
+    if indexed:
+        # states and checkpoints in one pool of padded pages, as a prefix cache has them
+        raw = torch.full((3 * N, HDD + 1024), POISON, dtype=state_dtype, device=DEVICE)
+        pool = raw[:, :HDD].view(3 * N, H, D, D)
+        rows = torch.randperm(3 * N, device=DEVICE).int()
+        slots, dest = rows[:N], rows[N : 2 * N].clone()
+        dest[6] = -1
+        stored[6] = False
+        has_init = torch.arange(N, device=DEVICE) % 3 != 2
+        pool[slots.long()] = h0
+        h0 = torch.where(has_init[:, None, None, None], h0, 0.0)
+        paged = {"state_indices": slots, "has_initial_state": has_init}
+        pool_plain = raw.clone()[:, :HDD].view(pool.shape)
+        o_plain, _ = run_kernel(inp, state_cache=pool_plain, **paged)
+        s_plain = pool_plain[slots.long()]
+        o, _ = run_kernel(
+            inp,
+            state_cache=pool,
+            checkpoint_state=pool,
+            checkpoint_offsets=offsets,
+            checkpoint_state_indices=dest,
+            **paged,
+        )
+        s = pool[slots.long()]
+        ckpt = pool[dest.clamp(min=0).long()]
+        written = torch.zeros(3 * N, dtype=torch.bool, device=DEVICE)
+        written[slots.long()] = True
+        written[dest[torch.tensor(stored, device=DEVICE)].long()] = True
+        assert (
+            raw[~written] == POISON
+        ).all(), "a row outside the used ones was written"
+        assert (raw[:, HDD:] == POISON).all(), "a page tail was written"
+    else:
+        dense = {"initial_state": h0, "output_final_state": True}
+        o_plain, s_plain = run_kernel(inp, **dense)
+        ckpt = torch.full_like(h0, float("nan"))
+        o, s = run_kernel(
+            inp, **dense, checkpoint_state=ckpt, checkpoint_offsets=offsets
+        )
+
+    st = torch.tensor(stored, device=DEVICE)
+    if not indexed:
+        assert torch.isnan(ckpt[~st]).all(), "a row without a checkpoint was written"
+    assert torch.equal(o, o_plain) and torch.equal(s, s_plain), "the walk changed"
+    lens = [c if ok else 0 for c, ok in zip(CKPT_OFFSETS, stored)]
+    prefix = prefix_inputs(inp, lens)
+    _, s_prefix = run_kernel(prefix, initial_state=h0, output_final_state=True)
+    assert torch.equal(ckpt[st], s_prefix[st]), "not the state after the prefix"
+    _, s_ref = run_ref(prefix, h0)
+    assert_close("checkpoint", s_ref[st], ckpt[st])
+
+
+@pytest.mark.skipif(
+    ARCH not in ("gfx1250", "gfx1250-strict"),
+    reason="the prefill checkpoint needs gfx1250",
+)
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("T", [65, 128, 4097])
+def test_chunk_kda_checkpoint_boundaries(T, state_dtype):
+    """One sequence of T tokens with a checkpoint at the first chunk boundary, the middle
+    one and the last one (the store before, inside and after the prefetch part)."""
+    inp = make_inputs([T], H_TEST, seed=10)
+    h0 = torch.randn(1, H_TEST, D, D, dtype=state_dtype, device=DEVICE)
+    dense = {"initial_state": h0, "output_final_state": True}
+    o_plain, s_plain = run_kernel(inp, **dense)
+    last = (T - 1) // CHUNK_SIZE * CHUNK_SIZE
+    cuts = {CHUNK_SIZE, T // 2 // CHUNK_SIZE * CHUNK_SIZE, last}
+    cuts = sorted(c for c in cuts if 0 < c < T)
+    assert cuts, "T needs at least two chunks"
+    for c in cuts:
+        ckpt = torch.full_like(h0, float("nan"))
+        offset = torch.tensor([c], dtype=torch.int32, device=DEVICE)
+        o, s = run_kernel(
+            inp, **dense, checkpoint_state=ckpt, checkpoint_offsets=offset
+        )
+        assert torch.equal(o, o_plain) and torch.equal(s, s_plain), f"{c}: walk changed"
+        _, s_prefix = run_kernel(
+            prefix_inputs(inp, [c]), initial_state=h0, output_final_state=True
+        )
+        assert torch.equal(ckpt, s_prefix), f"{c}: not the state after the prefix"
+
+
+@pytest.mark.parametrize("arch", ["gfx950", "gfx942"])
+def test_chunk_kda_checkpoint_needs_gfx1250(arch, monkeypatch):
+    """The other walks reject a checkpoint instead of ignoring it."""
+    monkeypatch.setattr(chunk_kda_module, "_ARCH", arch)
+    inp = make_inputs([128], 4)
+    with pytest.raises(AssertionError, match="needs gfx1250"):
+        run_kernel(
+            inp,
+            checkpoint_state=torch.zeros(
+                1, 4, D, D, dtype=torch.float32, device=DEVICE
+            ),
+            checkpoint_offsets=torch.tensor([64], dtype=torch.int32, device=DEVICE),
+        )
+
+
+@pytest.mark.skipif(
+    ARCH not in ("gfx1250", "gfx1250-strict"),
+    reason="the prefill checkpoint needs gfx1250",
+)
+def test_chunk_kda_checkpoint_arguments():
+    """int64 offsets that wrap into range as int32 are skipped, and strided
+    destination rows are accepted."""
+    inp = make_inputs([128, 128], H_TEST, seed=11)
+    h0 = torch.randn(2, H_TEST, D, D, device=DEVICE)
+    dense = {"initial_state": h0, "output_final_state": True}
+    offsets = torch.tensor([4294967360, -4294967232], dtype=torch.int64, device=DEVICE)
+    ckpt = torch.full_like(h0, float("nan"))
+    run_kernel(inp, **dense, checkpoint_state=ckpt, checkpoint_offsets=offsets)
+    assert torch.isnan(ckpt).all(), "an out-of-range int64 offset was stored"
+
+    offsets = torch.tensor([64, 64], dtype=torch.int32, device=DEVICE)
+    rows = torch.tensor([[1, 9], [0, 9]], dtype=torch.int32, device=DEVICE)[:, 0]
+    ckpt = torch.full_like(h0, float("nan"))
+    run_kernel(
+        inp,
+        **dense,
+        checkpoint_state=ckpt,
+        checkpoint_offsets=offsets,
+        checkpoint_state_indices=rows,
+    )
+    _, s_prefix = run_kernel(
+        prefix_inputs(inp, [64, 64]), initial_state=h0, output_final_state=True
+    )
+    assert torch.equal(ckpt, s_prefix.flip(0)), "strided rows: wrong destination"
+
+
 def test_chunk_kda_fused_norm():
     """Fused output norm; the resolved config must give it BV = V."""
     seqlens, H = [200, 70], 4
