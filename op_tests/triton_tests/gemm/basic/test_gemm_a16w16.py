@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import _is_gluon_available, gemm_a16w16
 from aiter.ops.triton.gemm.basic.gemm_a16w16_atomic import gemm_a16w16_atomic
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 from op_tests.triton_tests.utils.types import str_to_torch_dtype
 
@@ -178,6 +179,44 @@ def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend, kernel_typ
     )
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
+
+
+# num_buffers None runs the tuned config, which must pick compute_bound_cluster.
+@pytest.mark.parametrize(
+    "M, N, K, num_buffers",
+    [
+        (257, 2048, 7168, None),  # tuned bucket, partial cluster tile
+        (257, 1024, 7168, None),  # tuned bucket for N=1024
+        (257, 384, 7168, None),  # tuned bucket for N=384
+        (300, 2112, 7000, 9),  # partial M and N tiles, odd K-tile count, K tail
+        (512, 2048, 128, 9),  # short K: stages past K read zeros
+        (512, 2048, 7168, 8),  # even NUM_BUFFERS
+    ],
+)
+@pytest.mark.parametrize("layout", ["TN", "TT", "NN", "NT"])
+def test_gemm_a16w16_compute_bound_cluster(M, N, K, num_buffers, layout):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    if num_buffers is None:
+        config = None
+        tuned, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+        assert tuned["kernel_type"] == "compute_bound_cluster"
+    else:
+        config = {
+            "BLOCK_M": 64,
+            "BLOCK_N": 64,
+            "BLOCK_K": 128,
+            "NUM_BUFFERS": num_buffers,
+            "num_warps": 4,
+            "kernel_type": "compute_bound_cluster",
+            "CLUSTER_M": 4,
+            "CLUSTER_N": 2,
+        }
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, layout=layout, output=False
+    )
+    out = gemm_a16w16(x, w, None, out_dtype, backend="gluon", config=config)
+    torch.testing.assert_close(out, F.linear(x, w, bias=None), atol=1e-1, rtol=1e-2)
 
 
 @pytest.mark.parametrize("M, N, K", get_shapes())
@@ -384,3 +423,72 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
     )
+
+
+# compute_bound SPLIT_TAIL: the tiles past the last whole wave are cut into 2 or 4 sub-tiles.
+# M is chosen so the tail is split 2x2, 2x1 / 1x2 or not at all on 256 CUs; partial M and N tiles.
+@pytest.mark.parametrize(
+    "M, N, K",
+    [
+        (5565, 7168, 3072),  # 616 tiles: 2 waves + 104 tail tiles, split 2x1
+        (
+            4200,
+            3584,
+            1536,
+        ),  # 17x14 = 238 tiles < 1 wave, split 1x1 (tail > half a wave)
+        (1000, 3584, 512),  # 4x14 = 56 tiles, split 2x2
+        (6000, 2000, 1024),  # partial last M and N tiles in the tail
+    ],
+)
+@pytest.mark.parametrize("layout", ["TN", "NT"])
+@pytest.mark.parametrize("register_store", [0, 2])
+def test_gemm_a16w16_split_tail(M, N, K, layout, register_store):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    config = {
+        "BLOCK_M": 256,
+        "BLOCK_N": 256,
+        "BLOCK_K": 64,
+        "NUM_BUFFERS": 4,
+        "num_warps": 4,
+        "kernel_type": "compute_bound",
+        "GROUP_SIZE_M": 8,
+        "SPLIT_TAIL": 1,
+        "REGISTER_STORE": register_store,
+    }
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, layout=layout, output=False
+    )
+    out = gemm_a16w16(x, w, None, out_dtype, backend="gluon", config=config)
+    torch.testing.assert_close(out, F.linear(x, w, bias=None), atol=1e-1, rtol=1e-2)
+
+
+@pytest.mark.parametrize("activation", ["silu", None])
+def test_gemm_a16w16_split_tail_bias_activation(activation):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    M, N, K = 1300, 3072, 1024
+    config = {
+        "BLOCK_M": 256,
+        "BLOCK_N": 256,
+        "BLOCK_K": 64,
+        "NUM_BUFFERS": 4,
+        "num_warps": 4,
+        "kernel_type": "compute_bound",
+        "SPLIT_TAIL": 1,
+    }
+    x, w, _, _, _ = generate_gemm_a16w16_inputs(M, N, K, torch.bfloat16, output=False)
+    bias = torch.randn((N,), dtype=torch.bfloat16, device="cuda")
+    out = gemm_a16w16(
+        x,
+        w,
+        bias,
+        torch.bfloat16,
+        backend="gluon",
+        config=config,
+        activation=activation,
+    )
+    ref = F.linear(x.float(), w.float(), bias.float())
+    if activation == "silu":
+        ref = F.silu(ref)
+    torch.testing.assert_close(out.float(), ref, atol=1e-1, rtol=1e-2)

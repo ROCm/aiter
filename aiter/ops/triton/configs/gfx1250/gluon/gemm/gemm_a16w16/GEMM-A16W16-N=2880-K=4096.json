@@ -99,22 +99,28 @@
         "waves_per_eu": 1
     },
     "M_LEQ_4096": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 128,
-        "BLOCK_K": 128,
+        "B2B_WMMA": 0,
+        "BLOCK_K": 64,
+        "BLOCK_M": 512,
+        "BLOCK_N": 512,
+        "GROUP_SIZE_M": 0,
         "NUM_BUFFERS": 4,
-        "num_warps": 4,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 0
+        "num_ctas": 4,
+        "num_warps": 4,
+        "waves_per_eu": 1
     },
     "M_LEQ_8192": {
-        "BLOCK_M": 256,
-        "BLOCK_N": 128,
-        "BLOCK_K": 64,
-        "NUM_BUFFERS": 5,
-        "num_warps": 4,
+        "B2B_WMMA": 1,
+        "BLOCK_K": 128,
+        "BLOCK_M": 512,
+        "BLOCK_N": 256,
+        "GROUP_SIZE_M": 8,
+        "NUM_BUFFERS": 3,
         "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "num_ctas": 4,
+        "num_warps": 4,
+        "waves_per_eu": 0
     },
     "any": {
         "BLOCK_M": 256,
