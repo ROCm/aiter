@@ -264,6 +264,73 @@ def check_decode_cross_part_tie():
     return ok
 
 
+def check_ballot_decode(card):
+    """Exercise public routing, including rows that need the lowest NaN key."""
+    if card[0] not in ("gfx942", "gfx950"):
+        return
+    k, rows = 512, 8
+    for width in (16_384, 50_000, 100_000):
+        logits = make_logits(rows, width, "heavy", seed=51)
+        lens = torch.tensor(
+            [0, 511, 512, 513, width - 3, width - 1, width, width],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        idx = torch.full((rows, k), -7, device="cuda", dtype=torch.int32)
+        call = (logits, 1, lens, idx, rows, width, 1, k, True)
+        routed = topk.decode_backend_for_call(*call) == topk.BACKEND_BALLOT
+        expected = card == ("gfx942", 80) or (
+            card == ("gfx950", 256) and width != 16_384
+        )
+        assert routed == expected, (card, width)
+        if not routed:
+            continue
+
+        # Keep packed planes, explicit bounds, value writes, and misaligned
+        # views on their original path even at a measured width.
+        shifted = torch.empty(rows * width + 1, device="cuda")[1:].view_as(logits)
+        for args, kwargs in (
+            (call, {"width": width}),
+            (call, {"max_row_len": width}),
+            (call, {"values": torch.empty_like(idx, dtype=torch.float32)}),
+            ((shifted, *call[1:]), {}),
+            ((*call[:-1], False), {}),
+            ((logits, 2, lens[:4], *call[3:]), {}),
+        ):
+            assert topk.decode_backend_for_call(*args, **kwargs) != topk.BACKEND_BALLOT
+
+        logits[4].zero_()
+        # 0xffffffff has sortable key zero, also used for inactive lanes.
+        logits[5:7].view(torch.int32).fill_(-1)
+        logits[6, ::401] = 1
+        logits[6, -1] = 2
+        ref = torch.full_like(idx, -1)
+        for r, length in enumerate(lens.tolist()):
+            expected_idx = ref_stable_topk(logits[r, :length], k)
+            ref[r, : len(expected_idx)] = torch.tensor(
+                expected_idx, device="cuda", dtype=torch.int32
+            )
+        top_k_per_row_decode(*call)
+        assert torch.equal(idx, ref), f"ballot eager width={width}"
+        if width == 100_000:
+            # Binding errors must reach Python, not abort the serving process.
+            tiny = torch.empty(8, dtype=torch.uint8, device="cuda")
+            try:
+                topk._top_k_per_row_decode_ballot(logits, 1, lens, idx, None, 8, tiny)
+            except RuntimeError as exc:
+                assert "invalid split workspace" in str(exc)
+            else:
+                raise AssertionError("ballot accepted undersized split workspace")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            top_k_per_row_decode(*call)
+        for _ in range(3):
+            idx.fill_(-7)
+            graph.replay()
+            assert torch.equal(idx, ref), f"ballot replay width={width}"
+        print(f"[ballot decode width={width}] stable order, ragged rows and replay OK")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-k", type=int, default=None, help="top-k (default: sweep)")
@@ -271,6 +338,8 @@ def main():
 
     ks = [args.k] if args.k else [512, 1024, 2048]
     card = (get_gfx_runtime(), get_cu_num_device(torch.cuda.current_device()))
+    if 512 in ks:
+        check_ballot_decode(card)
     adaptive_ks = topk._ADAPTIVE_BANDS.get(card, {}).get(True, {})
     all_ok = True
     for tie in ("none", "mild", "heavy"):

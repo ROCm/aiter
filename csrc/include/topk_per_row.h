@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 #include "aiter_tensor.h"
 #include <cstdint>
 #include <optional>
@@ -27,6 +27,17 @@ void top_k_per_row_decode(const aiter_tensor_t& logits,
                           std::optional<aiter_tensor_t> workspace = std::nullopt,
                           bool stable                             = false,
                           std::optional<aiter_tensor_t> values    = std::nullopt);
+
+// Stable FP32 decode selector, k=512. Split launches initialize the counters
+// in caller-provided scratch on the current stream.
+int64_t topk_ballot_workspace_size(int64_t rows, int64_t parts);
+void top_k_per_row_decode_ballot(const aiter_tensor_t& logits,
+                                 int64_t next_n,
+                                 const aiter_tensor_t& seq_lens,
+                                 aiter_tensor_t& indices,
+                                 std::optional<aiter_tensor_t> values,
+                                 int64_t parts,
+                                 std::optional<aiter_tensor_t> workspace);
 
 // Sampled fp32 prefill selector (csrc/kernels/topk_per_row_sampled_kernels.cu).
 // Same call shape as top_k_per_row_prefill, so the two are interchangeable at
