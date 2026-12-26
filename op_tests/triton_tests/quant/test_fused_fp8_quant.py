@@ -253,28 +253,80 @@ def test_rmsnorm_quant_fuse(m, n):
     assertAllclose(fp8_x.to(torch.float32), fp8_x_ref.to(torch.float32))
 
 
-@pytest.mark.parametrize("m, n", [(1, 4096), (256, 4096)])
-def test_rmsnorm_quant_fuse_torch_compile(m, n):
-    # Inductor passes the Python float eps to the kernel as fp64. The kernel must
-    # keep the norm in fp32: on gfx942 Triton cannot convert fp64 to fp8 e4m3fnuz.
+# Inductor passes a Python float epsilon to a user Triton kernel as fp64. Before the
+# fix that promoted the norm to fp64, which fails to compile on the base for these
+# calls (Triton cannot convert fp64 to fp8 e4m3fnuz on gfx942) or diverges from the
+# reference. Each call is compiled and checked against the PyTorch reference.
+_COMPILE_EPS = 1e-5
+
+
+def _compile_inputs(M=256, N=4096, dtype=torch.bfloat16):
     torch._dynamo.reset()
     torch.manual_seed(0)
-    eps = 1e-5
-    x = torch.randn((m, n), dtype=torch.bfloat16, device="cuda")
-    w = torch.randn(n, dtype=torch.bfloat16, device="cuda")
-    x_scale = torch.tensor(0.05, dtype=torch.float32, device="cuda")
+    x = torch.randn((M, N), dtype=dtype, device="cuda") / 10
+    w = torch.randn((N,), dtype=torch.float32, device="cuda")
+    res = torch.randn((M, N), dtype=dtype, device="cuda") / 10
+    return x, w, res
 
-    def fn(x, w, x_scale):
-        return triton_rmsnorm_fp8_quantization_fuse(
-            x, w, x_scale, eps, rocm_aiter_fp8_dtype
+
+def test_fused_rms_fp8_per_tensor_static_quant_torch_compile():
+    dtype_quant = aiter.dtypes.fp8
+    x, w, res = _compile_inputs()
+    scale = torch.tensor([0.01], dtype=torch.float32, device="cuda")
+
+    def fn(x, w, res, scale):
+        q, y, _, s = fused_rms_fp8_per_tensor_static_quant(
+            x,
+            w,
+            _COMPILE_EPS,
+            scale,
+            dtype_quant=dtype_quant,
+            res1=res,
+            output_unquantized_inp1=True,
         )
+        return q, y, s
 
-    fp8_eager, rms_eager = fn(x, w, x_scale)
-    fp8_compiled, rms_compiled = torch.compile(fn, fullgraph=True)(x, w, x_scale)
+    q, y, s = torch.compile(fn, fullgraph=True)(x, w, res, scale)
+    q_ref, y_ref, _, s_ref = run_torch_rms_fp8_per_tensor_static_quant(
+        x, w, _COMPILE_EPS, x, w, _COMPILE_EPS, res, dtype_quant, scale
+    )
 
-    torch.testing.assert_close(rms_compiled, rms_eager, atol=0, rtol=0)
+    torch.testing.assert_close(y, y_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(s, s_ref, atol=0.1, rtol=0.1)
     torch.testing.assert_close(
-        fp8_compiled.to(torch.float32), fp8_eager.to(torch.float32), atol=0, rtol=0
+        q.to(torch.float32) * scale, q_ref.to(torch.float32) * scale, atol=0.1, rtol=0.1
+    )
+
+
+def test_fused_rms_fp8_group_quant_torch_compile():
+    group_size = 128
+    dtype_quant = aiter.dtypes.fp8
+    x, w, res = _compile_inputs()
+
+    def fn(x, w, res):
+        (q, qs), y, _, s = fused_rms_fp8_group_quant(
+            x,
+            w,
+            _COMPILE_EPS,
+            group_size=group_size,
+            dtype_quant=dtype_quant,
+            res1=res,
+            output_unquantized_inp1=True,
+        )
+        return q, qs, y, s
+
+    q, qs, y, s = torch.compile(fn, fullgraph=True)(x, w, res)
+    (q_ref, qs_ref), y_ref, _, s_ref = run_torch_rms_fp8_group_quant(
+        x, w, _COMPILE_EPS, x, w, _COMPILE_EPS, res, dtype_quant, group_size
+    )
+
+    torch.testing.assert_close(y, y_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(s, s_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(
+        upcast(q, qs, dtype=torch.float32, group_size=group_size),
+        upcast(q_ref, qs_ref, dtype=torch.float32, group_size=group_size),
+        atol=0.1,
+        rtol=0.1,
     )
 
 
