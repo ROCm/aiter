@@ -4,6 +4,9 @@ from dataclasses import dataclass, field
 import torch
 import triton
 
+from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_routing.routing import (
+    _ep_sort_routing_gluon_kernel,
+)
 from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _combined_routing,
     _combined_routing_fused,
@@ -11,7 +14,9 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _ep_scatter_atomic_expt_data_kernel,
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
-from aiter.ops.triton.utils._triton.arch_info import is_tdm_avail
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
+from aiter.ops.triton.utils.config_utils import select_leq_config
+from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -555,6 +560,86 @@ def _ep_sort_scratch(device, n_bins):
     return bufs
 
 
+_EP_SORT_GLUON_ARCHS = ("gfx1250", "gfx1250-strict")
+
+
+def _ep_sort_routing_gluon(
+    dispatch_weights,
+    dispatch_ids,
+    expert_map,
+    num_local_experts,
+    num_local_tokens,
+    topk,
+    n_gates,
+    expt_data_bufs,
+    ep_scatter_geometry,
+    config,
+):
+    """The gluon backend of ``ep_sort_routing``: one launch, no persistent state."""
+    assert dispatch_ids.dtype in (
+        torch.int32,
+        torch.int64,
+    ), f"dispatch_ids must be int32 or int64, got {dispatch_ids.dtype}"
+    assert (
+        dispatch_ids.is_contiguous() and dispatch_weights.is_contiguous()
+    ), "dispatch_ids and dispatch_weights must be contiguous"
+    assert (
+        expert_map.dtype == torch.int32 and expert_map.is_contiguous()
+    ), "expert_map must be contiguous int32"
+    device = dispatch_ids.device
+    token_offs_raw, token_offs_pad, block_pid_map, _, _, block_m_log2 = expt_data_bufs
+    n_bins = triton.next_power_of_2(num_local_experts + 1)
+    gate_valid = torch.empty(n_gates, dtype=torch.int32, device=device)
+    hist = torch.empty(n_bins, dtype=torch.int32, device=device)
+    topk_indx = torch.empty(n_gates, dtype=torch.int32, device=device)
+    gate_indx = torch.empty(n_gates, dtype=torch.int32, device=device)
+    gate_scal = torch.empty(n_gates, dtype=torch.float32, device=device)
+    if ep_scatter_geometry is None:
+        dst_row = src_token_map = None
+        max_tok = peer_rows = 0
+    else:
+        dst_row = torch.empty(n_gates, dtype=torch.int32, device=device)
+        src_token_map = ep_scatter_geometry.src_token_map
+        max_tok = ep_scatter_geometry.max_tokens_per_rank
+        peer_rows = ep_scatter_geometry.peer_rows
+    slice_size = config["slice_size"]
+    _ep_sort_routing_gluon_kernel[(triton.cdiv(n_gates, slice_size),)](
+        dispatch_ids,
+        dispatch_weights,
+        expert_map,
+        num_local_tokens,
+        gate_valid,
+        hist,
+        topk_indx,
+        gate_indx,
+        gate_scal,
+        token_offs_raw,
+        token_offs_pad,
+        block_pid_map,
+        dst_row,
+        src_token_map,
+        n_gates,
+        expert_map.numel(),
+        block_pid_map.shape[0],
+        N_EXPTS=num_local_experts,
+        COUNT_BINS=triton.next_power_of_2(num_local_experts),
+        HIST_BINS=n_bins,
+        BLOCK_EMAP=triton.next_power_of_2(expert_map.numel()),
+        TOPK=topk,
+        SLICE_SIZE=slice_size,
+        BLOCK_COUNT=config["block_count"],
+        BLOCK_RANK=config["block_rank"],
+        BLOCK_TILE=config["block_tile"],
+        tile_dim_log2=block_m_log2,
+        HAS_ROWMASK=num_local_tokens is not None,
+        HAS_DST_ROW=dst_row is not None,
+        MAX_TOK=max_tok,
+        PEER_ROWS=peer_rows,
+        num_warps=config["num_warps"],
+    )
+    return hist, topk_indx, gate_indx, gate_scal, gate_valid, dst_row
+
+
 def ep_sort_routing(
     dispatch_weights,
     dispatch_ids,
@@ -566,6 +651,7 @@ def ep_sort_routing(
     n_gates,
     expt_data_bufs,
     ep_scatter_geometry=None,
+    backend: str | None = None,
 ):
     """Expert-sort rows that an expert-parallel all-to-all has already dispatched.
 
@@ -575,18 +661,20 @@ def ep_sort_routing(
     belong to this rank. Non-local entries go to a sentinel bin that the caller
     slices off the histogram, so the matmul schedules no block for them.
 
-    Atomic-cursor prep+sort, 2 kernels and no memset:
+    Two backends:
 
-    A  : gating + histogram + (last CTA) scan + ExptData stage1  (grid: n_ctas)
-    B  : atomic-cursor scatter | ExptData stage2                 (grid: E + n_ctas)
+    * ``"triton"``: 2 kernels with atomic cursors and no memset.
 
-    ``expt_data_bufs`` is what ``_compute_expt_data_internal`` returns; the caller
-    allocates it so kernel A can fill it in the same launch as the histogram
-    scan. Returns ``(hist, topk_indx, gate_indx, gate_scal, gate_valid,
-    dst_row)`` with
-    the ExptData buffers filled in place. ``hist`` has ``next_pow2(E + 1)``
-    entries -- the caller wants ``hist[:num_local_experts]``, since the tail
-    holds the sentinel (non-local) count.
+      A : gating + histogram + (last CTA) scan + ExptData stage1  (grid: n_ctas)
+      B : atomic-cursor scatter | ExptData stage2                 (grid: E + n_ctas)
+
+      The order of the gates inside an expert changes from run to run.
+    * ``"gluon"`` (gfx1250): 1 kernel. Each CTA counts the full histogram, so no
+      CTA waits for another CTA. The order inside an expert is ascending gate
+      index, so the result is deterministic.
+
+    Both backends give the same histogram, ExptData, ``gate_valid`` and
+    ``dst_row`` content. Only the order of the rows inside an expert can differ.
 
     ``gate_valid`` is the piece ``routing()`` has no need for: it marks which
     gate slots this rank actually owns, in flat gate order (``row * topk +
@@ -596,11 +684,12 @@ def ep_sort_routing(
     gains a sixth entry, ``dst_row``: where each sorted row must be delivered for
     a scatter-fused combine. It is None otherwise.
 
-    SINGLE STREAM ONLY. The histogram and join counter are process-persistent and
-    re-armed by the kernel that drains them, so two concurrent calls sharing a
-    device would interleave into the same counters. Cheap escape hatch if that is
-    ever needed: key _EP_SORT_SCRATCH on the current stream as well as the
-    device.
+    The triton backend is SINGLE STREAM ONLY. The histogram and join counter are
+    process-persistent and re-armed by the kernel that drains them, so two
+    concurrent calls sharing a device would interleave into the same counters.
+    Cheap escape hatch if that is ever needed: key _EP_SORT_SCRATCH on the
+    current stream as well as the device. The gluon backend keeps no state
+    between calls.
     """
     device = dispatch_ids.device
     sentinel = num_local_experts
@@ -615,6 +704,37 @@ def ep_sort_routing(
     # The fused grid recovers the gate CTA as pid - N_EXPTS, so the expt_data
     # half must be exactly num_local_experts CTAs wide.
     assert blocks1 == num_local_experts, f"{blocks1} != {num_local_experts}"
+
+    if backend is not None:
+        backend = backend.lower()
+        assert backend in (
+            "triton",
+            "gluon",
+        ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
+    assert (
+        backend != "gluon" or get_arch() in _EP_SORT_GLUON_ARCHS
+    ), f"the gluon ep_sort_routing needs one of {_EP_SORT_GLUON_ARCHS}, got {get_arch()}"
+    if backend is None:
+        use_gluon = get_arch() == "gfx1250" and num_local_experts <= 512
+    else:
+        use_gluon = backend == "gluon"
+    if use_gluon:
+        return _ep_sort_routing_gluon(
+            dispatch_weights,
+            dispatch_ids,
+            expert_map,
+            num_local_experts,
+            num_local_tokens,
+            topk,
+            n_gates,
+            expt_data_bufs,
+            ep_scatter_geometry,
+            select_leq_config(
+                get_moe_dispatch("EP-SORT-ROUTING", get_arch(), "gluon"),
+                n_gates,
+                prefix="G_LEQ_",
+            ),
+        )
 
     hist_atomic, ticket = _ep_sort_scratch(device, n_bins)
     gate_valid = torch.empty(n_gates, dtype=torch.int32, device=device)
