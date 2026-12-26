@@ -27,6 +27,8 @@ from codegen.common import (
 from opus_gemm_common import (
     A4W4_BPRESHUFFLE_TAGS,
     A4W4_TAGS,
+    A8W8_MXFP8_BPRESHUFFLE_TAGS,
+    A8W8_MXFP8_TAGS,
     KERNEL_REGISTRY,
     KernelKey,
     OpusGemmInstance,
@@ -303,6 +305,9 @@ INPUT_DTYPE_MAP = {
     "a4w4_mxfp4_nt_small": ("fp4_t", "fp4_t"),
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": ("fp8_t", "fp8_t"),
     "a8w8_blockscale_mxfp8": ("fp8_t", "fp8_t"),
+    **{
+        tag: ("fp8_t", "fp8_t") for tag in A8W8_MXFP8_TAGS | A8W8_MXFP8_BPRESHUFFLE_TAGS
+    },
     **{tag: ("bf16_t", "bf16_t") for tag in _A16W16_TAGS},
 }
 
@@ -906,6 +911,18 @@ class opus_gemm_codegen:
                 _rows("gfx950", {"a8w8_scale"}, "fp32_t"),
                 "fp32_t",
             )
+            _emit_map(
+                f,
+                "GENERATE_A8W8_MXFP8_KID_DISPATCH_GFX950",
+                _rows("gfx950", A8W8_MXFP8_TAGS, "bf16_t"),
+                "bf16_t",
+            )
+            _emit_map(
+                f,
+                "GENERATE_A8W8_MXFP8_BPRESHUFFLE_KID_DISPATCH_GFX950",
+                _rows("gfx950", A8W8_MXFP8_BPRESHUFFLE_TAGS, "bf16_t"),
+                "bf16_t",
+            )
             for arch in SPLITK_REDUCE_ARCHES:
                 for ctype, dtype_suffix in (
                     ("bf16_t", "BF16"),
@@ -1117,9 +1134,11 @@ void
 """
         parts = [MANIFEST_HEAD]
         for k in kernels_dict.values():
-            # A4W4 launchers take the same arguments as the MXFP8 BMM ones.
+            # A8W8 MXFP8 and A4W4 launchers take the same arguments as the MXFP8 BMM ones.
             if (
                 k.kernel_tag.startswith("a8w8_mxscale_bmm_")
+                or k.kernel_tag in A8W8_MXFP8_TAGS
+                or k.kernel_tag in A8W8_MXFP8_BPRESHUFFLE_TAGS
                 or k.kernel_tag in A4W4_BPRESHUFFLE_TAGS
                 or k.kernel_tag in A4W4_TAGS
             ):
