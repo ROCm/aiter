@@ -120,11 +120,8 @@ def _pa_decode_sparse(
         mask=h_mask[:, None] & d_mask[None, :],
         other=0.0,
     )
-    # Fold log2(e) into q so QK scores land in the base-2 domain and the
-    # per-element softmax uses the bare exp2 HW instruction.
     LOG2E = 1.4426950408889634
     qk_scale = softmax_scale * LOG2E
-    q = (q.to(tl.float32) * qk_scale).to(q_ptr.dtype.element_ty)
 
     kv_start = tl.load(kv_indptr_ptr + t)
     kv_end = tl.load(kv_indptr_ptr + t + 1)
@@ -197,7 +194,18 @@ def _pa_decode_sparse(
             other=0.0,
         )
 
-        scores = tl.dot(q, tl.trans(kv))
+        # Scale the FP32 dot product to avoid rounding the scaled query
+        # back to FP16/BF16 before accumulation.
+        raw = tl.dot(q, tl.trans(kv))
+        scores = raw * qk_scale
+        if q_ptr.dtype.element_ty == tl.bfloat16:
+            # The dot or the subsequent base-2 scaling can overflow FP32.
+            # Preserve finite scores in the tile when retrying with scaled Q.
+            failed = ~(tl.abs(scores) < float("inf"))
+            if tl.max(failed.to(tl.int32), axis=None):
+                scaled_q = (q.to(tl.float32) * qk_scale).to(tl.bfloat16)
+                retry = tl.dot(scaled_q, tl.trans(kv))
+                scores = tl.where(failed, retry, scores)
         scores = tl.where(h_mask[:, None] & valid[None, :], scores, float("-inf"))
 
         m_block = tl.max(scores, axis=1)
