@@ -3,16 +3,17 @@
         "BLOCK_SIZE_M": 32,
         "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 128,
-        "CTAS_M": 1,
-        "CTAS_N": 1,
+        "num_ctas": 1,
         "GROUP_SIZE_M": 1,
         "NUM_KSPLIT": 1,
         "num_warps": 4,
         "waves_per_eu": 1,
         "NUM_BUFFERS": 3,
         "cache_modifier": null,
-        "B_SCALE_TDM": true,
-        "kernel_type": "bandwidth_bound",
-        "LOOP_UNROLL_FACTOR": 1
+        "LOOP_UNROLL_FACTOR": 1,
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "SCALE_MODE": "block",
+        "B2B_WMMA": 0
     }
 }

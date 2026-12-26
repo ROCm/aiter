@@ -3,8 +3,7 @@
         "BLOCK_SIZE_M": 16,
         "BLOCK_SIZE_N": 32,
         "BLOCK_SIZE_K": 256,
-        "CTAS_M": 1,
-        "CTAS_N": 1,
+        "num_ctas": 1,
         "GROUP_SIZE_M": 1,
         "NUM_KSPLIT": 7,
         "num_warps": 2,
@@ -12,15 +11,16 @@
         "NUM_BUFFERS": 4,
         "cache_modifier": null,
         "LOOP_UNROLL_FACTOR": 1,
-        "B_SCALE_TDM": true,
-        "kernel_type": "bandwidth_bound"
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "SCALE_MODE": "block",
+        "B2B_WMMA": 0
     },
     "M_LEQ_64": {
         "BLOCK_SIZE_M": 64,
         "BLOCK_SIZE_N": 64,
         "BLOCK_SIZE_K": 256,
-        "CTAS_M": 1,
-        "CTAS_N": 1,
+        "num_ctas": 1,
         "GROUP_SIZE_M": 1,
         "NUM_KSPLIT": 8,
         "num_warps": 4,
@@ -28,15 +28,16 @@
         "NUM_BUFFERS": 4,
         "cache_modifier": null,
         "LOOP_UNROLL_FACTOR": 1,
-        "B_SCALE_TDM": true,
-        "kernel_type": "bandwidth_bound"
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "SCALE_MODE": "block",
+        "B2B_WMMA": 0
     },
     "M_LEQ_512": {
         "BLOCK_SIZE_M": 128,
         "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 256,
-        "CTAS_M": 1,
-        "CTAS_N": 1,
+        "num_ctas": 1,
         "GROUP_SIZE_M": 1,
         "NUM_KSPLIT": 4,
         "num_warps": 2,
@@ -44,15 +45,16 @@
         "NUM_BUFFERS": 4,
         "cache_modifier": ".cg",
         "LOOP_UNROLL_FACTOR": 2,
-        "B_SCALE_TDM": true,
-        "kernel_type": "bandwidth_bound"
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "SCALE_MODE": "block",
+        "B2B_WMMA": 0
     },
     "any": {
         "BLOCK_SIZE_M": 256,
         "BLOCK_SIZE_N": 256,
         "BLOCK_SIZE_K": 128,
-        "CTAS_M": 1,
-        "CTAS_N": 1,
+        "num_ctas": 1,
         "GROUP_SIZE_M": 1,
         "NUM_KSPLIT": 1,
         "num_warps": 4,
@@ -60,7 +62,9 @@
         "NUM_BUFFERS": 4,
         "cache_modifier": null,
         "LOOP_UNROLL_FACTOR": 2,
-        "B_SCALE_TDM": true,
-        "kernel_type": "bandwidth_bound"
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "SCALE_MODE": "block",
+        "B2B_WMMA": 0
     }
 }
