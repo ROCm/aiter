@@ -15,8 +15,11 @@ fused_fp8_bmm_rope_cat_and_cache_mla.
   - fused_sigmoid_mul also keeps `"strided"`.
   - afp4wfp4 preshuffled also keeps the small-M entries, needed for M < 32.
   - Gluon quant also keeps one bucket key, because the loader reads the axis
-    order from the bucket keys.
-- Triton MoE a8w4 is `{}`: the kernel uses its built-in defaults.
+    order from the bucket keys. MXFP4 also has `N_LEQ_2048` and MXFP8 `K_LEQ_1024` /
+    `K_LEQ_2048` (copies of `"any"`), so the `SCALE_TDM` and grid-padding keys keep the
+    N and K cuts of gfx1250.
+- Triton MoE a8w4, ep_sort and downcast_mxfp are `{}`: the kernels use their
+  built-in defaults.
 - Tables keyed by kernel variant (attention, KDA, grouped GEMM,
   block_cat_fused) are exact copies, because the kernels look up every key by
   name.

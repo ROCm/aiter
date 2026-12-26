@@ -5,7 +5,32 @@
         "NUM_ITER": 2,
         "NUM_WARPS": 2,
         "NUM_BUFFERS": 1,
-        "waves_per_eu": 4
+        "waves_per_eu": 4,
+        "NO_PAD_MIN_GRID_M": null,
+        "NO_PAD_GRID_M_MOD_8": []
+    },
+    "K_LEQ_1024": {
+        "BLOCK_SIZE_M": 32,
+        "BLOCK_SIZE_N": 256,
+        "NUM_ITER": 2,
+        "NUM_WARPS": 2,
+        "NUM_BUFFERS": 1,
+        "waves_per_eu": 4,
+        "NO_PAD_MIN_GRID_M": null,
+        "NO_PAD_GRID_M_MOD_8": []
+    },
+    "K_LEQ_2048": {
+        "BLOCK_SIZE_M": 32,
+        "BLOCK_SIZE_N": 256,
+        "NUM_ITER": 2,
+        "NUM_WARPS": 2,
+        "NUM_BUFFERS": 1,
+        "waves_per_eu": 4,
+        "NO_PAD_MIN_GRID_M": 600,
+        "NO_PAD_GRID_M_MOD_8": [
+            1,
+            7
+        ]
     },
     "any": {
         "BLOCK_SIZE_M": 32,
@@ -13,6 +38,8 @@
         "NUM_ITER": 2,
         "NUM_WARPS": 2,
         "NUM_BUFFERS": 1,
-        "waves_per_eu": 4
+        "waves_per_eu": 4,
+        "NO_PAD_MIN_GRID_M": null,
+        "NO_PAD_GRID_M_MOD_8": []
     }
 }

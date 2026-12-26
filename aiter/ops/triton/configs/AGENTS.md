@@ -102,7 +102,7 @@ configs/gfx1250/96cu/gluon/moe/a8w4/DEFAULT.json
 | `utils/conv_config_utils.py` | `get_conv_config` and the shape-key helpers |
 | `utils/mhc_config_utils.py` | `get_mhc_config`, `get_mhc_post_config` and the other MHC loaders |
 | `utils/tuned_config_utils.py` | `get_tuned_kernel_config`, `autotune_configs` |
-| `utils/quant_config_utils.py` | `get_quant_config` (Gluon quant) |
+| `utils/quant_config_utils.py` | `get_quant_config` (Gluon quant; gfx1250 MXFP4 entries also have `SCALE_TDM`, MXFP8 entries `NO_PAD_MIN_GRID_M` / `NO_PAD_GRID_M_MOD_8`) |
 | `utils/normalization_config_utils.py` | `get_normalization_config` |
 | `utils/unified_attention_utils.py` | `get_unified_attention_config` (see [Unified attention](#unified-attention)) |
 
@@ -227,16 +227,35 @@ there is no file. Do not change the returned dict.
 | Family | Backend | Keys | Entry keys |
 | ------ | ------- | ---- | ---------- |
 | `A8W4` | `triton` | `bm<block_m>_n<N>_k<K>` | `BLOCK_SIZE_N`, `BLOCK_SIZE_K`, `num_warps`, `num_stages`, `waves_per_eu`, `matrix_instr_nonkdim` |
-| `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
-| `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps` |
+| `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters`, `xcd_swizzle` |
+| `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `xcd_swizzle`, optional `x_scales_tdm_min_m` |
+| `EP-SORT` | `triton` | `GATES_LEQ_<n>`, then `any` (n = gate slots) | `path` (`one_cta`, `two_kernel` or `two_kernel_join`), `num_warps`; the two-kernel paths also `block_gates` |
+| `DOWNCAST-MXFP` | `triton` | `N_LEQ_<n>` and `M_GEQ_<n>` (N = quantized axis, M = rows), then `any` | `block_out`, `block_quant`, `num_warps`, `grid_out_multiple` |
 | `MOE-MXFP4-BI` | `gluon` | one key per kernel: `block_m`, `route`, `gemm`, `gu_bm<block_m>`, `w2_bm<block_m>`, `combine`, `tree8` | `block_n`, `block_k`, `num_buffers`, `n_first`, `w_swz`, `mma_k`, `zero_rows`, `num_warps`, `num_stages` and the kernel's tile sizes (`bh`, `br`, `bn`, `bs`, `blk`); `block_m`: `block_m_small`, `block_m_large`, `rows_small`, `token_block` |
 
 - `block_m` is the key. Do not put `BLOCK_SIZE_M` or `block_m` in an entry.
 - `<bucket>` comes from `m2bucket()`: `tiny` (M ≤ 8), `small` (M ≤ 32),
-  `medium` (M ≤ 128), `medium2` (M ≤ 256), `large` (M ≤ 512) and `xlarge`
-  (M > 512). Give each new Gluon shape all six buckets. A missing bucket
-  falls back to `bm<block_m>_any`.
+  `medium` (M ≤ 128), `medium2` (M ≤ 256), `large` (M ≤ 512), `xlarge`
+  (M ≤ 65536) and `xxlarge` (M > 65536). Give each new Gluon shape the six
+  buckets `tiny` to `xlarge`. A missing bucket falls back to
+  `bm<block_m>_any`.
+- `xxlarge` is optional. Add it only where a tile is faster than the
+  `xlarge` one at every M in the bucket. A missing `xxlarge` key falls back
+  to the `xlarge` key, then to `bm<block_m>_any`. M is the number of gathered
+  rows: under EP it counts every gate slot of the received tokens (tokens x
+  top-k), so decode steps are in `xlarge` and prefill steps are in `xxlarge`.
 - Each Gluon file has a `bm<block_m>_any` entry for each `block_m`.
+- A4W4 `x_scales_tdm_min_m`: from this many gathered rows (M) up, and when K has more
+  than one `block_k` step, the x scales load by TDM instead of the async copy. No key:
+  never (unless a TDM limit forces it).
+- `REDUCE-GROUPED-VALID` (`gluon`, op `moe`): the Gluon valid-gate reduce of
+  `reduce_grouped`. `max_block_n` (columns a program), `max_num_warps`,
+  `loads_per_thread` (16-byte loads per lane and row) and `max_loads_per_lane` (above
+  it, `reduce_grouped` uses the Triton kernel).
+- `EP-SORT` (`ep_sort_routing`) and `DOWNCAST-MXFP` (`downcast_to_mxfp`) run
+  on every arch. An arch without a table, or with `{}`, runs the untuned
+  launch of the wrapper (`two_kernel_join` with 256 gates a CTA; 128x32
+  tiles, 8 warps).
 
 ## Conv
 

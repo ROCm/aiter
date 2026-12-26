@@ -1,0 +1,7 @@
+{
+  "N_LEQ_255": { "block_out": 128, "block_quant": 32, "num_warps": 8, "grid_out_multiple": 1 },
+  "N_LEQ_1024": { "block_out": 32, "block_quant": 128, "num_warps": 4, "grid_out_multiple": 8 },
+  "N_LEQ_2048.M_GEQ_4096": { "block_out": 32, "block_quant": 128, "num_warps": 4, "grid_out_multiple": 8 },
+  "N_LEQ_2048": { "block_out": 16, "block_quant": 256, "num_warps": 4, "grid_out_multiple": 8 },
+  "any": { "block_out": 16, "block_quant": 256, "num_warps": 4, "grid_out_multiple": 8 }
+}
