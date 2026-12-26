@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "validation_report",
-  "description": "Machine-readable output of validate-kernel-pr. review-pr consumes this as the evidence base for any finding that asserts runtime behaviour. Fields that describe coverage are required precisely so a report cannot overclaim by omission.",
+  "description": "Machine-readable output of validate-kernel-pr. A person runs the tool; a review-pr review cites the report like any other report of a run, only when repo.head matches the PR head. Fields that describe coverage are required precisely so a report cannot overclaim by omission.",
   "type": "object",
   "required": [
     "label",
@@ -860,7 +860,7 @@
     },
     "findings": {
       "type": "array",
-      "description": "Machine-generated findings from the stages above. These are evidence, not review prose; review-pr turns them into reviewer-facing findings.",
+      "description": "Machine-generated findings from the stages above. These are evidence, not review prose; a reviewer decides what to file from them.",
       "items": {
         "type": "object",
         "required": [

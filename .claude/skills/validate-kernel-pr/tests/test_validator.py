@@ -1,7 +1,6 @@
 import fcntl
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -20,16 +19,6 @@ VALIDATOR = SKILL_DIR / "validate_pr.sh"
 SCANNER = SKILL_DIR / "scan_index_width.py"
 SHIPPED_PICKER = SKILL_DIR / "pick-idle-gpu.py"
 REPORT_SCHEMA = json.loads((SKILL_DIR / "report_schema.json").read_text())
-REVIEW_DIR = SKILL_DIR.parent / "review-pr"
-
-
-def review_skill_text():
-    """The review-pr skill's text: SKILL.md AND fetch.sh.
-
-    Step 1 moved out of the document into a program, so a contract test that reads only
-    SKILL.md now sees the prose and none of the implementation it is asserting about. The
-    seam between the two skills is the code, wherever it lives."""
-    return (REVIEW_DIR / "SKILL.md").read_text() + "\n" + (REVIEW_DIR / "fetch.sh").read_text()
 REQUIRED_STAGES = {
     "merge_sim",
     "gpu_claim",
@@ -1162,121 +1151,6 @@ class ValidateKernelPrTests(unittest.TestCase):
         self.assertNotEqual("NEEDS_WORK", report["verdict"])
         self.assertNotEqual(1, result.returncode)
 
-    def run_review_gate(self, report, patch, head_override=None):
-        """Feed a report through review-pr's real identity gate.
-
-        The gate is the seam between the two skills, and it is the only place that can
-        catch a report whose perf fields do not hang together. Extracting the block from
-        SKILL.md rather than restating it means the two cannot drift apart silently.
-        """
-        skill = review_skill_text()
-        # fetch.sh redirects the gate's stderr on the heredoc line (<<'PY' 2>...), so
-        # the opener may carry text after the delimiter.
-        blocks = [b for b in re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\n", skill, re.DOTALL)
-                  if "expected_verdict" in b]
-        # Selected by what the block IS, not by its position. Indexing into the heredocs
-        # made this test depend on how many unrelated Python blocks happened to precede
-        # the gate, which is not a property anyone maintains.
-        self.assertEqual(1, len(blocks), "expected exactly one identity-gate PY block")
-        gate = self.fixture.root / "gate.py"
-        gate.write_text(blocks[0])
-        meta = self.fixture.root / "gate-meta.json"
-        meta.write_text(json.dumps(
-            {"headRefOid": head_override or report["repo"]["head"]}))
-        base = self.fixture.root / "gate-base.txt"
-        base.write_text(report["repo"]["base"] + "\n")
-        target = self.fixture.root / "gate-report.json"
-        target.write_text(json.dumps(report))
-        return run(
-            [
-                sys.executable,
-                str(gate),
-                str(meta),
-                str(base),
-                str(patch),
-                str(SKILL_DIR / "report_schema.json"),
-                str(target),
-                str(self.fixture.root / "gate-out.json"),
-            ],
-            check=False,
-        )
-
-    def test_review_gate_rejects_a_report_for_another_head(self):
-        """The gate's stated purpose: "reports that do not name this exact head are
-        rejected". Every existing test fed it `headRefOid` copied from the report under
-        test, so the comparison was never exercised -- replacing it with `if False` left
-        the suite green. A stale report from the previous push is the exact artifact this
-        is supposed to stop, and it is worse than no report at all.
-        """
-        patch = self.fixture.make_patch(
-            self.fixture.rewrite_bench(self.bench_body("1.25")), "stale-head.patch"
-        )
-        _, report = self.fixture.validate(
-            patch,
-            tests=self.fixture.BENCH_TARGET,
-            grid=False,
-            expected_route="test_bench:run_kernel",
-        )
-        other_head = "0" * 40
-        self.assertNotEqual(other_head, report["repo"]["head"])
-        result = self.run_review_gate(report, patch, head_override=other_head)
-        self.assertNotEqual(0, result.returncode,
-                            "gate accepted a report naming a different head")
-        combined = (result.stdout or "") + (result.stderr or "")
-        self.assertIn("stale or for another checkout", combined)
-
-    def test_perf_report_survives_the_review_identity_gate(self):
-        patch = self.fixture.make_patch(
-            self.fixture.rewrite_bench(self.bench_body("1.25")), "perf-gate.patch"
-        )
-        _, report = self.fixture.validate(
-            patch,
-            tests=self.fixture.BENCH_TARGET,
-            grid=False,
-            expected_route="test_bench:run_kernel",
-        )
-        self.assertEqual("fail", report["stages"]["perf"]["status"])
-
-        accepted = self.run_review_gate(report, patch)
-        self.assertEqual(0, accepted.returncode, accepted.stdout + accepted.stderr)
-        self.assertIn("perf stage: fail", accepted.stdout)
-        self.assertIn("median_ratio", accepted.stdout)
-
-    def test_review_gate_rejects_a_perf_result_that_contradicts_itself(self):
-        patch = self.fixture.make_patch(
-            self.fixture.rewrite_bench(self.bench_body("1.25")), "perf-launder.patch"
-        )
-        _, report = self.fixture.validate(
-            patch,
-            tests=self.fixture.BENCH_TARGET,
-            grid=False,
-            expected_route="test_bench:run_kernel",
-        )
-
-        # Every individual field stays well-formed; only the status is flipped. Without a
-        # cross-check the card would print "NO REGRESSION" over a measured 20% regression.
-        laundered = json.loads(json.dumps(report))
-        laundered["stages"]["perf"]["status"] = "pass"
-        laundered["findings"] = [
-            item for item in laundered["findings"] if item["stage"] != "perf"
-        ]
-        laundered["verdict"] = "INCONCLUSIVE"
-        laundered["process_exit_code"] = 2
-        rejected = self.run_review_gate(laundered, patch)
-        self.assertNotEqual(0, rejected.returncode)
-        self.assertIn("contradicts its own numbers", rejected.stdout + rejected.stderr)
-
-        # A perf failure must also keep its finding: drop it and the report is refused.
-        stripped = json.loads(json.dumps(report))
-        stripped["findings"] = [
-            item for item in stripped["findings"] if item["stage"] != "perf"
-        ]
-        stripped["verdict"] = "INCONCLUSIVE"
-        stripped["process_exit_code"] = 2
-        refused = self.run_review_gate(stripped, patch)
-        self.assertNotEqual(0, refused.returncode)
-        self.assertIn("no should-fix finding", refused.stdout + refused.stderr)
-
     def test_timing_run_does_not_dirty_the_worktree(self):
         """A bench harness that writes results must not disable correctness validation.
 
@@ -2082,7 +1956,7 @@ class ValidateKernelPrTests(unittest.TestCase):
         # The process exit code used to be read back out of `--out` AFTER finish_report, so
         # `--out` was a fallback source of truth. A run that died before finish_report copied
         # its own report over the file left the PREVIOUS run's report sitting there, and the
-        # caller -- `review-pr`'s identity gate included -- read a stale `PASS` as this PR's
+        # caller read a stale `PASS` as this PR's
         # result. A run owns its output path.
         patch = self._axis_patch("stale-verdict.patch")
         report_path = self.fixture.root / "stale-report.json"
@@ -3339,79 +3213,6 @@ class ShapeGridPluginTests(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("3 passed", result.stdout)
-
-
-class ReviewSkillContractTests(unittest.TestCase):
-    def test_review_skill_is_advisory_and_has_no_dead_scanner_paths(self):
-        review_skill = review_skill_text()
-
-        self.assertTrue((SKILL_DIR / "validate_evidence.py").is_file())
-        self.assertTrue((SKILL_DIR / "validation_probe.py").is_file())
-        self.assertTrue(SHIPPED_PICKER.is_file())
-        self.assertIn("advisory tier", review_skill)
-        self.assertIn("required scanner is missing or not executable", review_skill)
-        self.assertIn("Validation (deterministic)", review_skill)
-        self.assertIn("baseRefName", review_skill)
-        self.assertIn("base_head.txt", review_skill)
-        self.assertIn("expected_verdict", review_skill)
-        self.assertIn("if stats is not None", review_skill)
-        self.assertNotIn("downstream-impact-check", review_skill)
-        self.assertNotIn("review-flydsl-kernel/scan_", review_skill)
-
-    def test_review_fetch_snippet_parses_as_bash(self):
-        """Step 1 is fetch.sh now. Parsing the three-line call site proves nothing, so
-        parse the program, and check the document still reaches it."""
-        fetch = REVIEW_DIR / "fetch.sh"
-        self.assertTrue(fetch.is_file(), "review-pr/fetch.sh is missing")
-        result = subprocess.run(
-            ["bash", "-n", str(fetch)], capture_output=True, text=True, check=False
-        )
-        self.assertEqual(0, result.returncode, result.stderr)
-
-        review_skill = (REVIEW_DIR / "SKILL.md").read_text()
-        match = re.search(r"## Step 1 — Fetch.*?```bash\n(.*?)\n```", review_skill, re.DOTALL)
-        self.assertIsNotNone(match, "Step 1 no longer carries a bash block")
-        # A comment mentioning fetch.sh satisfied `assertIn` on the whole block, so
-        # breaking the call site left this test green. Require an executable line.
-        invocations = [ln for ln in match.group(1).split("\n")
-                       if "fetch.sh" in ln and not ln.lstrip().startswith("#")]
-        self.assertTrue(invocations, "Step 1 mentions fetch.sh but never calls it")
-        called = subprocess.run(
-            ["bash", "-n"], input=match.group(1), capture_output=True, text=True, check=False
-        )
-        self.assertEqual(0, called.returncode, called.stderr)
-
-    def test_perf_harness_detection_agrees_across_both_skills(self):
-        """review-pr and the validator must classify a target identically.
-
-        Each file carries a comment telling the next reader to keep the two in step. A
-        comment cannot enforce that. If they drift, review-pr prints a manual recipe for a
-        harness the validator declined to use -- or, worse, prints "no benchmark entry
-        point" for a target the validator happily timed.
-        """
-        review_skill = review_skill_text()
-        validator = VALIDATOR.read_text()
-
-        review_body = re.search(
-            r"def perf_command\(path\):(.*?)\n\n", review_skill, re.DOTALL
-        )
-        validator_body = re.search(
-            r"perf_detect\(\).*?<<'PY'\n(.*?)\nPY", validator, re.DOTALL
-        )
-        self.assertIsNotNone(review_body)
-        self.assertIsNotNone(validator_body)
-
-        for name, body in (
-            ("review-pr", review_body.group(1)),
-            ("validate_pr.sh", validator_body.group(1)),
-        ):
-            self.assertIn('"--scenario" in text', body, name)
-            self.assertIn('"bench" in text', body, name)
-            self.assertIn('"perftest" in text', body, name)
-            # `run_perftest` is a strict subset of `perftest`, so testing the longer name
-            # only narrows coverage. It missed 12 of aiter's 123 op_tests/ targets, every
-            # one of which does have a timing harness.
-            self.assertNotIn('"run_perftest" in text', body, name)
 
 
 if __name__ == "__main__":
