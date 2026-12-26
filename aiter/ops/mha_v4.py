@@ -426,12 +426,14 @@ class _CausalModel(NamedTuple):
     merge_keys: float
     merge_keys_per_row: float
     eight_bit_q_key_time: float
+    walk_share: float = 0.0
 
 
-# The constants above are MI355X's. On gfx942 the same model was refit on MI325X (graph replay,
-# hd128 BF16, BF16/FP8, FP8 and INT8/FP8, 173 shapes and causal blocks of 4 to 2048 work-groups):
-# its rounds and merge cost no keys beyond the merge's rows, and an 8-bit Q walks a key as fast
-# as BF16's. Other architectures take MI355X's.
+# The constants above are MI355X's. On gfx942 the model was refit on MI325X (graph replay, hd128
+# BF16, BF16/FP8, FP8 and INT8/FP8, 173 shapes and causal blocks of 4 to 2048 work-groups). There
+# an 8-bit Q walks a key nearly twice as fast as BF16's, so the merge is worth more of its keys,
+# and the longest walk still shows once the CUs share more work than it: walk_share of it adds to
+# the shared work. Other architectures take MI355X's.
 _MHA_V4_CAUSAL_MODELS = {
     "gfx950": _CausalModel(
         _MHA_V4_CAUSAL_LOAD,
@@ -441,7 +443,7 @@ _MHA_V4_CAUSAL_MODELS = {
         _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW,
         _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME,
     ),
-    "gfx942": _CausalModel(1.15, 1.15, 0.0, 0.0, 0.015, 1.0),
+    "gfx942": _CausalModel(1.05, 1.1, 50.0, 0.0, 0.0075, 0.55, walk_share=0.2),
 }
 
 
@@ -2614,8 +2616,9 @@ def _causal_kv_splits(
 
     The launch runs one work-group per (batch, head, 256-row query tile, slice), and a tile's
     slices each walk an n-th of the keys its last row sees. Its time is at least the longest
-    walk, the walks shared by the CUs, and, when more than k rounds of work-groups wait for the
-    CUs, k + 1 walks of the first work-group of the last round. Cached: it sorts the tiles.
+    walk (or, when more than k rounds of work-groups wait for the CUs, k + 1 walks of the first
+    work-group of the last round) and the walks shared by the CUs plus the model's walk_share of
+    that longest walk. Cached: it sorts the tiles.
     """
     first_key = key_length - query_length
     ends = sorted(
@@ -2640,12 +2643,13 @@ def _causal_kv_splits(
     for n in range(1, max(most, 1) + 1):
         per_tile = heads * n
         rounds = -(-len(ends) * per_tile // cus)
-        cost = max(ends[0] / n, shared)
+        walk = ends[0] / n
         for k in range(1, rounds):
-            cost = max(
-                cost,
+            walk = max(
+                walk,
                 model.round_load * (k + 1) * ends[k * cus // per_tile] / n,
             )
+        cost = max(walk, model.walk_share * walk + shared)
         if n > 1:
             cost += (
                 model.round_keys * (rounds - 1)
@@ -2692,8 +2696,9 @@ def mha_v4_kv_splits(
 
     `causal` answers for a causal BSHD launch of `causal_block` at `head_dim` (both read only
     here), whose row slices each work-group's key walk itself: a count has nothing to divide and
-    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, whose slower keys
-    (as hd256's) make the same rounds and merge cheaper next to its walk. A grid that fits the
+    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, whose key time
+    (slower on gfx950, as hd256's, and faster on gfx942) sets what the same rounds and merge are
+    worth next to its walk. A grid that fits the
     CUs takes as long as its heaviest work-group, and n slices cut that walk n times, down to
     the time the CUs need for all the work together. Slices past the CU count wait for a later
     round: a whole walk more when the walks are equal, as when a few queries see a long key
