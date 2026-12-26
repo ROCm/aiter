@@ -21,6 +21,10 @@ def wv_splitk_small_fp16_bf16(
 
 
 @compile_ops("module_custom", develop=True)
+def skinny_small_m_bf16(in_w: Tensor, in_x: Tensor, out_y: Tensor) -> None: ...
+
+
+@compile_ops("module_custom", develop=True)
 def LLMM1(in_a: Tensor, in_b: Tensor, out_c: Tensor, rows_per_block: int) -> None: ...
 
 
