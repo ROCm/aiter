@@ -38,7 +38,15 @@ _qsa_paged_mqa_logits_mfma_repr = make_kernel_repr(
 
 _qsa_paged_mqa_logits_stacked_repr = make_kernel_repr(
     "_qsa_paged_mqa_logits_stacked",
-    ["NUM_HEADS", "HEAD_DIM", "COMPRESS_RATIO", "BMT", "BN", "KEY_FMT"],
+    [
+        "NUM_HEADS",
+        "HEAD_DIM",
+        "COMPRESS_RATIO",
+        "BMT",
+        "BN",
+        "KEY_FMT",
+        "COALESCE_K",
+    ],
 )
 
 _expand_selected_groups_repr = make_kernel_repr(
@@ -58,6 +66,9 @@ _qsa_sparse_paged_gqa_repr = make_kernel_repr(
         "BLOCK_D",
         "KV_SPLITS",
         "KV_FP8",
+        "COALESCE_KV",
+        "FLAT_KV_STRIDE",
+        "SCAN_BLOCK",
     ],
 )
 
@@ -529,6 +540,7 @@ def _qsa_paged_mqa_logits_stacked_kernel(
     BN: tl.constexpr,
     KEY_FMT: tl.constexpr,
     GROUP: tl.constexpr,
+    COALESCE_K: tl.constexpr = False,
 ) -> None:
     """`_qsa_paged_mqa_logits_mfma_kernel` with the heads stacked into M.
 
@@ -575,6 +587,8 @@ def _qsa_paged_mqa_logits_stacked_kernel(
     active = visible > 0
     req_lo = tl.min(tl.where(active, safe_request, num_requests), axis=0)
     req_hi = tl.max(tl.where(active, safe_request, -1), axis=0)
+    if COALESCE_K:
+        inv_divisor = 1.0 / score_divisor
     for tile in range(pid_n, num_tiles, tile_step):
         columns = tile * BN + tl.arange(0, BN)
         logical_page = columns // PAGE_SIZE
@@ -607,6 +621,11 @@ def _qsa_paged_mqa_logits_stacked_kernel(
                     k_rows, scale_rows, key_ok, q_ptr.dtype.element_ty, HEAD_DIM, GROUP
                 )
                 keys_t = tl.trans(keys)
+            elif COALESCE_K:
+                keys = tl.load(
+                    k_rows[:, None] + dims[None, :], mask=key_ok[:, None], other=0.0
+                ).to(q_ptr.dtype.element_ty)
+                keys_t = tl.trans(keys)
             else:
                 keys_t = tl.load(
                     k_rows[None, :] + dims[:, None], mask=key_ok[None, :], other=0.0
@@ -616,7 +635,10 @@ def _qsa_paged_mqa_logits_stacked_kernel(
             if KEY_FMT == 1:
                 s *= tl.load(scale_rows, mask=key_ok, other=0.0)[None, :]
             score = tl.where((safe_request == req)[:, None], s, score)
-        score = score / score_divisor
+        if COALESCE_K:
+            score = score * inv_divisor
+        else:
+            score = score / score_divisor
         tl.store(
             logits_ptr
             + rows[:, None].to(tl.int64) * stride_logits_token
@@ -714,6 +736,7 @@ def _qsa_sparse_paged_gqa_kernel(
     num_cache_pages,
     num_requests,
     softmax_scale,
+    page_table_width,
     TOPK: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PAGE_TABLE_WIDTH: tl.constexpr,
@@ -726,6 +749,9 @@ def _qsa_sparse_paged_gqa_kernel(
     KV_SPLITS: tl.constexpr = 1,
     SUB_GROUP: tl.constexpr = 0,
     KV_FP8: tl.constexpr = False,
+    COALESCE_KV: tl.constexpr = False,
+    FLAT_KV_STRIDE: tl.constexpr = 0,
+    SCAN_BLOCK: tl.constexpr = 0,
 ) -> None:
     """Apply GQA over arbitrary logical tokens in separate paged K/V, unquantized
     or FP8.
@@ -733,8 +759,16 @@ def _qsa_sparse_paged_gqa_kernel(
     FP8 K/V have one FP32 scale per (token, KV head). The key scale multiplies
     the scores. The value scale multiplies the probabilities before PV.
     """
-    token = tl.program_id(0)
-    part = tl.program_id(2)
+    tl.static_assert(not (KV_FP8 and FLAT_KV_STRIDE))
+    # COALESCE_KV bundles the memory-coalesced attention path: contiguous K
+    # loads, delayed V loads, default cache policy, split-first grid, and
+    # runtime page_table_width bounds.
+    if COALESCE_KV:
+        part = tl.program_id(0)
+        token = tl.program_id(2)
+    else:
+        token = tl.program_id(0)
+        part = tl.program_id(2)
     ACTIVE_SUB: tl.constexpr = SUB_GROUP if SUB_GROUP > 0 else GROUP_SIZE
     NUM_HEAD_GROUPS: tl.constexpr = (GROUP_SIZE + ACTIVE_SUB - 1) // ACTIVE_SUB
     TAIL: tl.constexpr = GROUP_SIZE % ACTIVE_SUB
@@ -772,9 +806,23 @@ def _qsa_sparse_paged_gqa_kernel(
     partition_size = tl.cdiv(TOPK, KV_SPLITS * BLOCK_N) * BLOCK_N
     if part * partition_size >= TOPK:
         return
-    for start in tl.range(
-        part * partition_size, tl.minimum((part + 1) * partition_size, TOPK), BLOCK_N
-    ):
+    begin = part * partition_size
+    end = tl.minimum((part + 1) * partition_size, TOPK)
+    if SCAN_BLOCK:
+        # Trim only trailing padding. A valid selection can follow a gap.
+        last = begin
+        for pos in range(begin, end, SCAN_BLOCK):
+            cols = pos + tl.arange(0, SCAN_BLOCK)
+            indices = tl.load(
+                logical_indices_ptr
+                + token * stride_indices_token
+                + cols * stride_indices_column,
+                mask=cols < end,
+                other=-1,
+            )
+            last = tl.maximum(last, tl.max(tl.where(indices >= 0, cols + 1, 0), 0))
+        end = last
+    for start in tl.range(begin, end, BLOCK_N):
         columns = start + column_offsets
         logical_token = tl.load(
             logical_indices_ptr
@@ -786,44 +834,83 @@ def _qsa_sparse_paged_gqa_kernel(
         safe_logical_token = tl.maximum(logical_token, 0)
         logical_page = safe_logical_token // PAGE_SIZE
         page_offset = safe_logical_token % PAGE_SIZE
+        table_width = page_table_width if COALESCE_KV else PAGE_TABLE_WIDTH
         valid = (
             (token < num_tokens)
             & request_valid
             & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
+            & (logical_page < table_width)
         )
         physical_page = tl.load(
             block_table_ptr
             + safe_request * stride_table_request
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1) * stride_table_page,
+            + tl.minimum(logical_page, table_width - 1) * stride_table_page,
             mask=valid,
             other=-1,
         )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_pages)
-        safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
 
-        keys = tl.load(
-            k_cache_ptr
-            + safe_physical_page[None, :] * stride_k_page
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None] * stride_k_dim,
-            mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
-            other=0.0,
-            cache_modifier=".cg",
-        )
-        values = tl.load(
-            v_cache_ptr
-            + safe_physical_page[:, None] * stride_v_page
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :] * stride_v_dim,
-            mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
-            other=0.0,
-            cache_modifier=".cg",
-        )
+        if COALESCE_KV:
+            dim_mask = dim_offsets[None, :] < HEAD_DIM
+            page_valid = (physical_page >= 0) & (physical_page < num_cache_pages)
+            if FLAT_KV_STRIDE:
+                # A masked table lookup returns -1. Gather a single token ID per
+                # column so the page lookup does not inherit the K/V dot layout.
+                location = tl.where(
+                    page_valid, physical_page * FLAT_KV_STRIDE + page_offset, -1
+                )
+                location = tl.gather(location, column_offsets, axis=0)
+                valid = location >= 0
+                # Load V from token zero for padding. Clear it before PV so that
+                # even a NaN in an unselected slot cannot enter the dot product.
+                safe_token = tl.maximum(location, 0).to(tl.int64)
+                k_offsets = safe_token * stride_k_token
+                v_offsets = safe_token * stride_v_token
+                v_mask = dim_mask
+            else:
+                valid &= page_valid
+                safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
+                k_offsets = (
+                    safe_physical_page * stride_k_page + page_offset * stride_k_token
+                )
+                v_offsets = (
+                    safe_physical_page * stride_v_page + page_offset * stride_v_token
+                )
+                v_mask = valid[:, None] & dim_mask
+            keys = tl.load(
+                k_cache_ptr
+                + k_offsets[:, None]
+                + kv_head * stride_k_head
+                + dim_offsets[None, :] * stride_k_dim,
+                mask=valid[:, None] & dim_mask,
+                other=0.0,
+            )
+            qk = tl.dot(query, tl.trans(keys).to(query.dtype))
+        else:
+            valid &= (physical_page >= 0) & (physical_page < num_cache_pages)
+            safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
 
-        qk = tl.dot(query, keys.to(query.dtype))
+            keys = tl.load(
+                k_cache_ptr
+                + safe_physical_page[None, :] * stride_k_page
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None] * stride_k_dim,
+                mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
+                other=0.0,
+                cache_modifier=".cg",
+            )
+            values = tl.load(
+                v_cache_ptr
+                + safe_physical_page[:, None] * stride_v_page
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :] * stride_v_dim,
+                mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
+                other=0.0,
+                cache_modifier=".cg",
+            )
+
+            qk = tl.dot(query, keys.to(query.dtype))
         if KV_FP8:
             scale_offset = (
                 safe_physical_page * stride_scale_page
@@ -841,6 +928,17 @@ def _qsa_sparse_paged_gqa_kernel(
             0.0,
         )
         weights = probabilities * value_scale[None, :] if KV_FP8 else probabilities
+        if COALESCE_KV:
+            values = tl.load(
+                v_cache_ptr
+                + v_offsets[:, None]
+                + kv_head * stride_v_head
+                + dim_offsets[None, :] * stride_v_dim,
+                mask=v_mask,
+                other=0.0,
+            )
+            if FLAT_KV_STRIDE:
+                values = tl.where(valid[:, None], values, 0.0)
         accumulator = tl.dot(
             weights.to(query.dtype),
             values.to(query.dtype),
