@@ -66,7 +66,100 @@ static opus_mla_prefill_split_args opus_mla_prefill_split_buffers(aiter_tensor_t
             num_splits};
 }
 
-// A token is a batch row of the reduce, a head a one-query "kv head", a thread one of 512 columns.
+// One block per (token, head), kOpusMlaPrefillReduceCols columns a thread.
+// pa_decode_ps_reduce_hip_kernel's arithmetic in its order, but every load (the S partial rows,
+// max, sum and sink) goes out first: the fold waits one memory round trip, not three.
+static constexpr int kOpusMlaPrefillReduceCols    = 4;
+static constexpr int kOpusMlaPrefillReduceThreads = 512 / kOpusMlaPrefillReduceCols;
+
+template <class D_OUT, int S>
+__global__
+__launch_bounds__(kOpusMlaPrefillReduceThreads) void opus_mla_prefill_split_reduce_kernel(
+    D_OUT* __restrict__ out,
+    const float* __restrict__ partial_sum,
+    const float* __restrict__ partial_max,
+    const float* __restrict__ partial_o,
+    const float* __restrict__ attn_sink,
+    int stride_out_n,
+    int stride_out_h,
+    int H)
+{
+    static_assert(sizeof(D_OUT) == 2, "the store packs 16-bit outputs");
+    using f32x4                = float __attribute__((ext_vector_type(4)));
+    constexpr int COLS         = kOpusMlaPrefillReduceCols;
+    constexpr int reduce_width = aiter::pa_ps_next_power_of_2(S);
+    const int tid              = static_cast<int>(threadIdx.x);
+    const int head             = static_cast<int>(blockIdx.y);
+    const int lane             = tid & (__builtin_amdgcn_wavefrontsize() - 1);
+    // Split p of (token, head) is row row0 + p * H of partial_max / partial_sum, and of partial_o
+    // by 512.
+    const int row0 = static_cast<int>(blockIdx.x) * S * H + head;
+
+    const auto o_rsrc = aiter::pa_ps_make_buffer_rsrc(partial_o);
+    f32x4 part_o[S];
+#pragma unroll
+    for(int p = 0; p < S; ++p)
+        part_o[p] = __builtin_bit_cast(f32x4,
+                                       __builtin_amdgcn_raw_buffer_load_b128(
+                                           o_rsrc, ((row0 + p * H) * 512 + tid * COLS) * 4, 0, 0));
+    const bool lane_in_range = lane < S;
+    const int part_byte = (row0 + (lane_in_range ? lane : 0) * H) * static_cast<int>(sizeof(float));
+    const float loaded_sum =
+        aiter::pa_ps_buffer_load<float>(aiter::pa_ps_make_buffer_rsrc(partial_sum), part_byte);
+    const float loaded_max =
+        aiter::pa_ps_buffer_load<float>(aiter::pa_ps_make_buffer_rsrc(partial_max), part_byte);
+    const float sink_value = attn_sink != nullptr ? attn_sink[head] : 0.0f;
+
+    const float part_sum             = lane_in_range ? loaded_sum : 0.0f;
+    const float part_max             = lane_in_range ? loaded_max : -INFINITY;
+    const float global_max           = aiter::pa_ps_wave_reduce_max<reduce_width>(part_max);
+    const bool has_finite_global_max = global_max > -FLT_MAX;
+    const float safe_global_max      = has_finite_global_max ? global_max : 0.0f;
+    const bool valid_part            = lane_in_range && part_max > -FLT_MAX;
+    const float part_scale =
+        valid_part ? exp2f((part_max - safe_global_max) * aiter::kPaPsReduceLog2E) : 0.0f;
+    const float scaled_sum = part_sum * part_scale;
+
+    float global_exp_sum = aiter::pa_ps_wave_reduce_sum<reduce_width>(scaled_sum);
+    // The sink is in hand early here; keep -ffast-math from folding it into the butterfly, so the
+    // sum rounds as pa_decode_ps_reduce_hip_kernel's does.
+    asm volatile("" : "+v"(global_exp_sum));
+    if(attn_sink != nullptr && has_finite_global_max)
+        global_exp_sum += exp2f((sink_value - safe_global_max) * aiter::kPaPsReduceLog2E);
+    const float safe_global_exp_sum = (global_exp_sum > 0.0f) ? global_exp_sum : 1.0f;
+    const float weight_local        = scaled_sum / safe_global_exp_sum;
+
+    f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for(int p = 0; p < S; ++p)
+    {
+        const float weight = __builtin_bit_cast(
+            float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, weight_local), p));
+#pragma unroll
+        for(int c = 0; c < COLS; ++c)
+            acc[c] = fmaf(part_o[p][c], weight, acc[c]);
+    }
+
+    uint32_t packed[COLS / 2];
+#pragma unroll
+    for(int c = 0; c < COLS; c += 2)
+        packed[c / 2] = __builtin_bit_cast(uint16_t, aiter::pa_ps_from_float<D_OUT>(acc[c])) |
+                        static_cast<uint32_t>(__builtin_bit_cast(
+                            uint16_t, aiter::pa_ps_from_float<D_OUT>(acc[c + 1])))
+                            << 16;
+    const int out_offset =
+        static_cast<int>(blockIdx.x) * stride_out_n + head * stride_out_h + tid * COLS;
+    using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+    __builtin_amdgcn_raw_buffer_store_b64(u32x2{packed[0], packed[1]},
+                                          aiter::pa_ps_make_buffer_rsrc(out),
+                                          out_offset * static_cast<int>(sizeof(D_OUT)),
+                                          0,
+                                          0);
+}
+
+// opus_mla_prefill_split_reduce_kernel; an output whose rows don't take 8 B stores falls back to
+// pa_decode_ps_reduce_hip_kernel: a token is a batch row, a head a one-query "kv head", a thread
+// one of 512 columns.
 template <class D_OUT>
 static void opus_mla_prefill_split_reduce(const opus_mla_prefill_split_args& split,
                                           const void* attn_sink,
@@ -76,7 +169,27 @@ static void opus_mla_prefill_split_reduce(const opus_mla_prefill_split_args& spl
                                           hipStream_t stream)
 {
     const int S = split.num_splits;
+    // The packed 8 B stores need 4-element aligned output rows.
+    const bool packed_out = out->stride(2) == 1 &&
+                            out->stride(0) % kOpusMlaPrefillReduceCols == 0 &&
+                            out->stride(1) % kOpusMlaPrefillReduceCols == 0 &&
+                            reinterpret_cast<uintptr_t>(out->data_ptr()) % 8 == 0;
     auto reduce = [&](auto parts) {
+        if(packed_out)
+        {
+            opus_mla_prefill_split_reduce_kernel<D_OUT, decltype(parts)::value>
+                <<<dim3(N, H, 1), kOpusMlaPrefillReduceThreads, 0, stream>>>(
+                    reinterpret_cast<D_OUT*>(out->data_ptr()),
+                    split.partial_sum,
+                    split.partial_max,
+                    split.partial_o,
+                    static_cast<const float*>(attn_sink),
+                    static_cast<int>(out->stride(0)),
+                    static_cast<int>(out->stride(1)),
+                    H);
+            HIP_CALL_LAUNCH(hipGetLastError());
+            return;
+        }
         constexpr int PARTS = decltype(parts)::value;
         aiter::pa_decode_ps_reduce_hip_kernel<D_OUT, float, float, true, false, 512, 1, PARTS>
             <<<dim3(N, H, 1), 512, 0, stream>>>(reinterpret_cast<D_OUT*>(out->data_ptr()),
