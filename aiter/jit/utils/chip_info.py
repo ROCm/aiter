@@ -8,24 +8,38 @@ import re
 import subprocess
 import sys
 
-# The siblings below are imported as top-level modules, which only resolves once
-# this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
-# imported without jit.core (AITER_TRITON_ONLY=1, aiter.ops.triton).
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_targets import (
-    GFX_MAP,
-    _parse_gpu_archs_env,
-    filter_tune_df,
-    get_build_targets_env,
-    torch_processor_count_to_cu,
-)
-from cpp_extension import executable_path
-from hip_runtime import (
-    get_current_hip_device,
-    get_hip_runtime_version,
-    load_hip_runtime,
-)
-from torch_guard import torch_compile_guard
+if __package__:
+    from .build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        aot_replay_arch,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from .hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from .rocm_tools import executable_path
+    from .torch_guard import torch_compile_guard
+else:  # Standalone build scripts load these modules directly.
+    from build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        aot_replay_arch,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from rocm_tools import executable_path
+    from torch_guard import torch_compile_guard
 
 # These utilities are also imported by build tools without PyTorch installed.
 try:
@@ -57,8 +71,34 @@ def _gpu_info_output() -> str:
     return result.stdout
 
 
+def _hip_visible_gpus() -> list[tuple[str, int]]:
+    """(arch, cu_num) of each GPU HIP shows this process, in device order.
+
+    Read through the torch the process has loaded, from the HIP runtime it runs
+    its kernels on: that runtime opens /dev/kfd once and holds it until the
+    process ends, so the query starts no process and closes nothing. A
+    rocminfo run is a KFD process of its own, whose exit preempts every queue
+    on the node. Empty where the process has loaded no ROCm torch or HIP shows
+    it no device, and in an AOT replay process, which has no GPU of its own.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None or torch.version.hip is None or aot_replay_arch() is not None:
+        return []
+    gpus = []
+    for index in range(torch.cuda.device_count()):
+        gfx = get_gfx_runtime_for_device(index)
+        processor_count = torch.cuda.get_device_properties(index).multi_processor_count
+        gpus.append((gfx, torch_processor_count_to_cu(gfx, processor_count)))
+    return gpus
+
+
 @functools.lru_cache(maxsize=1)
 def _detect_native() -> list[str]:
+    """Arch of the GPU this process runs on: device 0 of those HIP shows it,
+    else the node's first GPU agent rocminfo / hipinfo reports."""
+    gpus = _hip_visible_gpus()
+    if gpus:
+        return [gpus[0][0]]
     try:
         # rocminfo: "Name: gfx942"; hipinfo: "gcnArchName: gfx1200"
         for line in _gpu_info_output().splitlines():
@@ -126,16 +166,18 @@ def get_lds_capacity_bytes(gfx: str | None = None) -> int:
 @functools.lru_cache(maxsize=1)
 @assume_constant_result
 def get_gfx_runtime() -> str:
-    """Return the live GPU arch, using Torch if Windows hipinfo is unavailable.
+    """Return the arch of the GPU this process runs on (_detect_native).
 
-    Unlike get_gfx(), ignores GPU_ARCHS -- always detects the actual running
-    GPU.  Use for runtime dispatch decisions (selecting tuned kernels, picking
-    code paths).  Use get_gfx() for build-time codegen paths (gen_instances,
-    csrc module-level arch selection) where no GPU may be available.
+    Unlike get_gfx(), ignores GPU_ARCHS: the answer is device 0 of those HIP
+    shows this process, or, where the process has loaded no ROCm torch or HIP
+    shows it no device, the node's first GPU agent rocminfo reports (hipinfo,
+    then Torch, on Windows).  Use for runtime dispatch decisions (selecting
+    tuned kernels, picking code paths).  Use get_gfx() for build-time codegen
+    paths (gen_instances, csrc module-level arch selection) where no GPU may
+    be available.
 
-    The exception is an AOT replay process (AITER_AOT_REPLAY=1, started by
-    aiter.aot.flydsl.common.replay_env): it runs the runtime without a GPU for
-    the one arch GPU_ARCHS names, which stands in for the live GPU there.
+    The exception is an AOT replay process (build_targets.aot_replay_arch):
+    the one arch GPU_ARCHS names stands in for the live GPU there.
 
     During tracing, Torch inserts this result as a constant without an
     architecture guard, so later cache_clear() calls or architecture changes
@@ -143,15 +185,8 @@ def get_gfx_runtime() -> str:
     Dynamo can emit a one-time warning about the lru_cache wrapper during
     tracing; this warning is expected.
     """
-    if os.getenv("AITER_AOT_REPLAY") == "1":
-        targets = _parse_gpu_archs_env(os.getenv("GPU_ARCHS", ""))
-        if len(targets) != 1:
-            raise RuntimeError(
-                "AITER_AOT_REPLAY=1 needs GPU_ARCHS to name the one arch the "
-                f"process compiles for, got {os.getenv('GPU_ARCHS')!r}"
-            )
-        gfx_arch = targets[0]
-    else:
+    gfx_arch = aot_replay_arch()
+    if gfx_arch is None:
         try:
             gfx_arch = _detect_native()[0]
         except RuntimeError:
@@ -175,7 +210,7 @@ def get_gfx_runtime_for_device(device=None) -> str:
     """Return the selected Torch device's exact runtime architecture.
 
     None (or an unindexed CUDA device) follows the current device each call,
-    so this query must not use the node-wide get_gfx_runtime cache. Device
+    so this query must not use the process-wide get_gfx_runtime cache. Device
     errors propagate. Build-time GPU_ARCHS does not affect this query.
     """
     import torch
@@ -250,9 +285,17 @@ def get_asic_revision() -> int:
     Node-wide, not per-device: rocminfo enumerates HSA agents, which
     HIP_VISIBLE_DEVICES does not filter, so agent index and HIP device index
     can disagree. The lowest stepping is reported, so the asm gate on a
-    mixed-stepping node fails closed. Raises when nothing can be read.
+    mixed-stepping node fails closed. Raises when nothing can be read, and in
+    an AOT replay process (build_targets.aot_replay_arch), which has no device
+    to read a stepping from.
     hipinfo on Windows lists only the devices HIP_VISIBLE_DEVICES leaves.
     """
+    replay_arch = aot_replay_arch()
+    if replay_arch is not None:
+        raise RuntimeError(
+            f"an AOT replay process for {replay_arch} has no device to read an "
+            "ASIC Revision from"
+        )
     agents = _hipinfo_gpu_agents() if IS_WINDOWS else _rocminfo_gpu_agents()
     arch = get_gfx_runtime()
     revs = [rev for name, rev in agents if name == arch]
@@ -342,13 +385,16 @@ def get_cu_num_custom_op() -> int:
             props = torch.cuda.get_device_properties(0)
             gfx = props.gcnArchName.split(":", 1)[0]
             return torch_processor_count_to_cu(gfx, props.multi_processor_count)
-        try:
-            output = _gpu_info_output()
-            gpu_compute_units = _parse_cu_num_rocminfo(output)
-        except Exception as e:  # noqa: BLE001  blanket catch is intentional here
-            raise RuntimeError(
-                f"Get GPU Compute Unit from {_GPU_INFO_TOOL} failed {e!s}"
-            )
+        # The GPUs HIP shows this process, else the node's GPU agents.
+        gpu_compute_units = [cu for _, cu in _hip_visible_gpus()]
+        if not gpu_compute_units:
+            try:
+                output = _gpu_info_output()
+                gpu_compute_units = _parse_cu_num_rocminfo(output)
+            except Exception as e:  # noqa: BLE001  blanket catch is intentional here
+                raise RuntimeError(
+                    f"Get GPU Compute Unit from {_GPU_INFO_TOOL} failed {e!s}"
+                )
         if not gpu_compute_units:
             raise RuntimeError(f"No GPU Compute Unit found in {_GPU_INFO_TOOL} output.")
         assert len(set(gpu_compute_units)) == 1
@@ -397,8 +443,8 @@ def get_cdna4_num_xcds(cu_num: int | None = None) -> int:
 def get_cu_num_device(device_index: int) -> int:
     """CU count of one GPU, which `CU_NUM` may lower but never raise past the card.
 
-    Unlike `get_cu_num()`, it does not assert when the node's GPUs differ, e.g. an
-    iGPU beside the card.
+    Unlike `get_cu_num()`, it does not assert when the GPUs differ, e.g. an iGPU
+    beside the card.
     """
     import torch
 
@@ -427,9 +473,9 @@ def get_build_targets() -> list[tuple[str, int]]:
          get_build_targets_env() (no GPU needed), which pairs each arch with
          every CU count in GFX_CU_NUMS_MAP unless CU_NUM is set.
       2. GPU_ARCHS unset, empty/whitespace, or "native" -> call get_gfx()
-         (GPU_ARCHS-aware; falls back to rocminfo/hipinfo when GPU_ARCHS is
-         unset) and get_cu_num(), which correctly reflect partition mode and
-         binned variants.
+         (GPU_ARCHS-aware; falls back to detecting the GPU, _detect_native,
+         when GPU_ARCHS is unset) and get_cu_num(), which correctly reflect
+         partition mode and binned variants.
       3. Neither -> raise RuntimeError with a clear message.
     """
     gpu_archs = os.getenv("GPU_ARCHS")
@@ -872,8 +918,10 @@ def _warn_xcd_fallback(reason: str, default: int) -> None:
     )
 
 
-def get_num_xcds(default: int | None = 8) -> int:
-    """XCD (accelerator die) count of the device this thread is bound to.
+def get_num_xcds(default: int | None = 8, device_index: int | None = None) -> int:
+    """XCD (accelerator die) count of ``device_index``, or of the device this
+    thread is bound to. A per-launch caller that knows its device passes the
+    index, which skips the current-device query.
 
     Only the first successful lookup per device id is cached; a failed one is
     retried on the next call. On failure, the default is returned and the
@@ -888,7 +936,7 @@ def get_num_xcds(default: int | None = 8) -> int:
     if faked:
         return int(faked)
     try:
-        device_id = get_current_hip_device()
+        device_id = get_current_hip_device() if device_index is None else device_index
         if device_id is None:
             raise RuntimeError(
                 "hipGetDevice failed, so there is no current device to read the "

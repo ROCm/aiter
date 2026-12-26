@@ -8,7 +8,11 @@ from dataclasses import dataclass
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import (
+    get_cu_num,
+    get_gfx_runtime,
+    get_lds_capacity_bytes,
+)
 
 from .gemm_a16w16_band import band_stream_config
 from .gemm_a16w16_cat_x_ring import ring_splitk_config, ring_splitk_tilings
@@ -17,10 +21,22 @@ from .kernels.gemm_a16w16_gfx950 import (
     GEMM_A16W16_DTYPE_BF16,
     GEMM_A16W16_DTYPE_FP16,
     GEMM_A16W16_DTYPE_FP32,
+    SPLIT_K_WORKSPACE_MAX_ELEMS,
+    split_k_workspace_supported,
     validate_gemm_a16w16_candidate,
 )
 from .kernels.gemm_a16w16_kernel_gfx1250 import LDS_PAD_A, LDS_PAD_B
 from .kernels.gemm_a16w16_skinny_gfx950 import skinny_config_error
+from .kernels.gemm_a16w16_small_m import (
+    SMALL_M_ARCHS,
+    SMALL_M_BLOCK_MFMA_POLICY,
+    SMALL_M_FIELDS,
+    SMALL_M_MAX_M,
+    SMALL_M_STAGES,
+    SMALL_M_WAVE_POLICY,
+    small_m_config_error,
+    small_m_shape_error,
+)
 
 __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
 
@@ -155,22 +171,32 @@ class GemmConfigPruner:
                 config["k_waves"],
             ) == (256, 256, 64, 2, 2, 4, 1)
             # HTI tiles validated on Kimi-K3 shapes: 256x256 with no split-K,
-            # and 192x128x128 with Group-M 4.
+            # 256x256 with a workspace split-K, and 192x128x128 with Group-M 4.
             validated_half_tile = (
-                hti_256
-                and config["split_k"] == 1
-                and config["group_m"] in (0, 1, 2, 4, 8, 16)
-            ) or (
-                hti
-                and config["group_m"] == 4
-                and (
-                    config["block_m"],
-                    config["block_n"],
-                    config["block_k"],
-                    config["m_waves"],
-                    config["n_waves"],
+                (
+                    hti_256
+                    and config["split_k"] == 1
+                    and config["group_m"] in (0, 1, 2, 4, 8, 16)
                 )
-                == (192, 128, 128, 2, 4)
+                or (
+                    hti_256
+                    and config["split_k"] > 1
+                    and config["group_m"] in (0, 4, 8, 16)
+                    and config["split_k"] * self.m * self.n
+                    <= SPLIT_K_WORKSPACE_MAX_ELEMS
+                )
+                or (
+                    hti
+                    and config["group_m"] == 4
+                    and (
+                        config["block_m"],
+                        config["block_n"],
+                        config["block_k"],
+                        config["m_waves"],
+                        config["n_waves"],
+                    )
+                    == (192, 128, 128, 2, 4)
+                )
             )
             near_cu_count = (
                 iou >= 0.90 and tiles * 4 >= num_cus * 3 and tiles * 4 <= num_cus * 5
@@ -419,12 +445,142 @@ def get_flydsl_a16w16_configs(
     out_dtype: torch.dtype,
     has_bias: bool,
 ):
-    """Generate and validate the shape-aware policy catalog used by tuning."""
+    """Generate and validate the shape-aware policy catalog used by tuning: the
+    hgemm policies of this arch, and the small-M policies (gfx942, gfx950) after
+    them, whatever else the arch has."""
 
     if dtype not in (torch.float16, torch.bfloat16):
         return []
     if out_dtype not in (dtype, torch.float32):
         return []
+    small_m_configs = (
+        get_flydsl_small_m_configs(m, n, k)
+        if dtype == out_dtype == torch.bfloat16
+        else []
+    )
+    return _hgemm_policy_configs(m, n, k, dtype, out_dtype, has_bias) + small_m_configs
+
+
+# B of at least this size is also tried with non-temporal loads (_bnt).
+_SMALL_M_NON_TEMPORAL_BYTES = 8 * 1024 * 1024
+# smbm (n_waves, block_n) tiles, from the measured 4/8/12/16-wave families.
+# The default sweep leaves out smw block_k 4 and the smbm (16 waves, block_n 4) tile: neither won a shipped row
+# (0 of 26 smw and 0 of 71 smbm rows), and (16, 4) spills. Both stay valid names for an explicit config.
+_SMW_SWEEP_BLOCK_K = (2, 8)
+_SMBM_TILES = ((4, 1), (8, 1), (8, 2), (12, 1), (16, 1), (16, 2))
+
+
+def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
+    """The small-M (smw, smbm) catalog of an exact M of 1 to 5, bf16 in and out.
+
+    Every exact-M smw tile; smbm tiles with A read directly or staged in LDS,
+    and persistent over N where N needs more workgroups than there are CUs
+    (with fewer, _pn is the same kernel) and the last turn idles at most a
+    quarter of the CUs. smw stages 2 only on gfx950 at K >= 512; non-temporal
+    B only for a weight of at least 8 MiB.
+    """
+    arch = get_gfx_runtime()
+    if (
+        not 1 <= m <= SMALL_M_MAX_M
+        or arch not in SMALL_M_ARCHS
+        or small_m_shape_error(m, n, k) is not None
+    ):
+        return []
+    configs = []
+
+    def add(**fields):
+        config = {
+            "split_k": 1,
+            "m_waves": 1,
+            "k_stagger": 0,
+            "use_half_tile_interleaved": False,
+            "a_lds": False,
+            "persistent_n": False,
+            **fields,
+        }
+        if small_m_config_error(m, n, k, arch, config) is None:
+            configs.append(config)
+
+    non_temporal = (
+        (False, True) if n * k * 2 >= _SMALL_M_NON_TEMPORAL_BYTES else (False,)
+    )
+    smw = SMALL_M_FIELDS[SMALL_M_WAVE_POLICY]
+    # two K tiles in flight only where K has at least two of the widest
+    wave_stages = [
+        s for s in SMALL_M_STAGES[SMALL_M_WAVE_POLICY, arch] if s < 2 or k >= 512
+    ]
+    for block_m, block_k, block_n, stages, eu, bnt in itertools.product(
+        [d for d in range(1, m + 1) if m % d == 0],
+        _SMW_SWEEP_BLOCK_K,
+        [d for d in smw["block_n"] if n % d == 0],
+        wave_stages,
+        smw["waves_per_eu"],
+        non_temporal,
+    ):
+        add(
+            policy=SMALL_M_WAVE_POLICY,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            stages=stages,
+            n_waves=1,
+            k_waves=1,
+            group_m=0,
+            waves_per_eu=eu,
+            b_non_temporal=bnt,
+        )
+
+    # (block_k, k_waves): B load width, K unroll; stages is fixed by the arch
+    pipelines = ((4, 1), (8, 1), (8, 2))
+    (stages,) = SMALL_M_STAGES[SMALL_M_BLOCK_MFMA_POLICY, arch]
+    smbm_eu = SMALL_M_FIELDS[SMALL_M_BLOCK_MFMA_POLICY]["waves_per_eu"]
+
+    def smbm(waves, block_n, pipeline, eu, **fields):
+        add(
+            policy=SMALL_M_BLOCK_MFMA_POLICY,
+            block_m=4,
+            block_n=block_n,
+            block_k=pipeline[0],
+            stages=stages,
+            n_waves=waves,
+            k_waves=pipeline[1],
+            group_m=1,
+            waves_per_eu=eu,
+            **fields,
+        )
+
+    for (waves, block_n), a_lds, pipeline, eu, bnt in itertools.product(
+        _SMBM_TILES, (False, True), pipelines, smbm_eu, non_temporal
+    ):
+        smbm(waves, block_n, pipeline, eu, b_non_temporal=bnt, a_lds=a_lds)
+    num_cus = get_cu_num()
+    for (waves, block_n), pipeline, eu in itertools.product(
+        _SMBM_TILES, (pipelines[0], pipelines[-1]), smbm_eu
+    ):
+        workgroups = -(-n // (waves * block_n))
+        turns = -(-workgroups // num_cus)
+        if turns > 1 and num_cus * turns - workgroups <= num_cus // 4:
+            smbm(
+                waves,
+                block_n,
+                pipeline,
+                eu,
+                b_non_temporal=False,
+                a_lds=True,
+                persistent_n=True,
+            )
+    return configs
+
+
+def _hgemm_policy_configs(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    has_bias: bool,
+):
+    """The catalog of the hgemm policies of this arch, the small-M ones aside."""
     if get_gfx_runtime() == "gfx1250" and out_dtype == dtype:
         # Re-add the original gfx1250 FT/HT backend to the tuner race next to
         # TDM. Their split-K partials and K-tail handling differ, so each
@@ -464,15 +620,34 @@ def get_flydsl_a16w16_configs(
         if config["block_m"] not in _WIDE_GRID_BLOCK_M
     }
 
+    def fits_workspace(split_k):
+        return split_k * m * n <= SPLIT_K_WORKSPACE_MAX_ELEMS
+
     # Tiles outside the grid: (block_m, block_n, stages, split_k, m_waves,
     # n_waves, k_waves, group_m, use_half_tile_interleaved), block_k 64.
     added = [(256, 256, 2, 1, 2, 4, 1, group_m, True) for group_m in (1, 2, 8, 16)]
+    added += [
+        (256, 256, 2, split_k, 2, 4, 1, group_m, True)
+        for split_k in split_k_candidates[1:]
+        if fits_workspace(split_k)
+        for group_m in (8, 16)
+    ]
     if m <= 320 and k % 5 == 0:
         added.append((320, 192, 2, 5, 4, 2, 1, 0, False))
+    added += [
+        (320, 192, 2, split_k, 4, 4, 1, 0, False)
+        for split_k in (2, 4)
+        if k % split_k == 0 and fits_workspace(split_k)
+    ]
     if 384 < m <= 400 and k % 4 == 0:
         added.append((400, 128, 2, 4, 5, 2, 1, 0, False))
     if m <= 320 and k % 7 == 0:
         added.append((320, 192, 2, 7, 4, 4, 1, 0, False))
+    if k % 7 == 0 and fits_workspace(7):
+        added += [
+            (256, 256, 2, 7, 4, 2, 1, 0, False),
+            (256, 256, 2, 7, 2, 4, 1, 0, False),
+        ]
     if 320 < m <= 384 and k % 7 == 0:
         added.append((384, 192, 2, 7, 8, 1, 1, 0, False))
     added += [
@@ -578,6 +753,15 @@ def get_flydsl_a16w16_configs(
                     for nt in (False, True)
                     if stride or nt
                 )
+
+        # Atomic and workspace reductions trade launch count for traffic.
+        # Validate workspace independently because an unsafe HTI atomic base
+        # can still have a safe workspace reduction.
+        workspace_config = {**validation_config, "use_split_k_workspace": True}
+        if split_k_workspace_supported(
+            m, n, config["split_k"], out_dtype_id, has_bias
+        ) and validate_gemm_a16w16_candidate(m, n, k, workspace_config):
+            valid_configs.append({**config, "use_split_k_workspace": True})
     skinny_configs = []
     if dtype == out_dtype == torch.bfloat16 and not has_bias and 0 < m <= 128:
         # The public wrapper and tuned-name parser already support skinny,

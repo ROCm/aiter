@@ -34,6 +34,7 @@ from aiter.aot.flydsl.common import (
 # tuned tables / aiter sources its processes read so far.
 _SIG = None
 _ENTRY = None
+_VARIANTS = ()
 _ARCH = None
 _CU = None
 _READS: dict = {}
@@ -309,6 +310,9 @@ def _run(signature, m) -> None:
     from aiter.aot.flydsl.call_warm_up import ENTRIES, target_of
 
     entry = ENTRIES[signature.entry]
+    if entry.variants and m is not None:
+        _VARIANTS[m]()
+        return
     target = target_of(signature.entry)
     kwargs = remake_call(signature, m)
     if entry.kind == "instance":
@@ -590,6 +594,9 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
 
 
 def _replay(signature, entry) -> bool:
+    global _VARIANTS
+    from .call_signature import resolve
+
     # The captured M first (an instance has none), here: workers inherit
     # what it loaded. Then, for a function, every M the runtime may tell
     # apart, until no new table is read.
@@ -598,9 +605,14 @@ def _replay(signature, entry) -> bool:
     named = {captured_m: _replay_point(captured_m)}
     _note_deps()
     capped = False
-    if entry.kind != "instance":
-        from .call_signature import resolve
-
+    variants = entry.kind != "instance" and entry.variants
+    if variants:
+        # The original call retains every dimension. Forked workers use
+        # indices into the same list for discovery and for building misses.
+        _VARIANTS = tuple(resolve(variants)(signature, _ARCH, _CU))
+        if _VARIANTS:
+            named.update(_name_points(list(range(len(_VARIANTS)))))
+    elif entry.kind != "instance":
         extra_edges = resolve(entry.edges)(signature, _ARCH, _CU) if entry.edges else ()
         tables: set = set()
         while True:
@@ -639,7 +651,7 @@ def _replay(signature, entry) -> bool:
     covered = {tuple(e) for r in named.values() for e in r.get("entries", ())}
     absent = _absent(named)
     print(
-        f"[aiter] FlyDSL call replay: {len(named)} token counts, "
+        f"[aiter] FlyDSL call replay: {len(named)} {'shapes' if variants else 'token counts'}, "
         f"{len(covered)} entries, {len(absent)} to build "
         f"({time.time() - started:.1f} s)",
         flush=True,

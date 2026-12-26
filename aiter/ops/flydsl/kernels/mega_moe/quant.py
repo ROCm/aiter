@@ -53,28 +53,26 @@ def _store_i32x4(buffer, index, value):
     fx.copy(buf_copy_atom(16), fragment, fx.slice(buffer, (index, None)))
 
 
-def emit_per_1x32_mx_fp8_group(in_buf, out_buf, scale_buf, group_id):
-    """Quantize one contiguous 32-BF16 group to FP8 plus one E8M0 scale."""
-    in_vec = group_id * fx.Int32(GROUP * 2 // 16)
+def _mx_group_values_and_scale(chunks, dtype):
+    """Unpack the four i32x4 loads of a BF16 group and compute its E8M0 scale."""
     act = []
     local_max = fx.Float32(1e-10)
-    for chunk in range_constexpr(GROUP // 8):
-        raw = _load_i32x4(in_buf, in_vec + fx.Int32(chunk))
+    for raw in chunks:
         values = fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
         local_max = local_max.maximumf(fmath.absf(values).reduce(ReductionOp.MAX))
         for elem in range_constexpr(8):
             act.append(values[elem])
 
-    e8m0 = fx.Int32(
-        emit_mx_e8m0_scale(
-            local_max, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
-        )
-    )
-    scale_buf[group_id] = e8m0.to(fx.Uint8)
+    scale = emit_mx_e8m0_scale(local_max, mode=MxScaleRoundModeInt.RoundUp, dtype=dtype)
+    return act, fx.Int32(scale)
 
+
+def pack_mx_fp8_group(chunks):
+    """Return the E8M0 scale and two i32x4 vectors of MXFP8 values."""
+    act, e8m0 = _mx_group_values_and_scale(chunks, MxDtypeInt.FP8_E4M3)
     quant_scale = ((fx.Int32(254) - e8m0) << fx.Int32(23)).bitcast(fx.Float32)
-    out_vec = group_id * fx.Int32(GROUP // 16)
     scaled = [act[k] * quant_scale for k in range_constexpr(GROUP)]
+    halves = []
     for half in range_constexpr(2):
         words = []
         for word in range_constexpr(4):
@@ -86,32 +84,42 @@ def emit_per_1x32_mx_fp8_group(in_buf, out_buf, scale_buf, group_id):
                 T.i32, scaled[base + 2], scaled[base + 3], packed, 1
             )
             words.append(packed)
-        _store_i32x4(
-            out_buf, out_vec + fx.Int32(half), fx.Vector.from_elements(words, fx.Int32)
-        )
+        halves.append(fx.Vector.from_elements(words, fx.Int32))
+    return e8m0, halves
+
+
+def emit_per_1x32_mx_fp8_group(in_buf, out_buf, scale_buf, group_id):
+    """Quantize one contiguous 32-BF16 group to FP8 plus one E8M0 scale."""
+    in_vec = group_id * fx.Int32(GROUP * 2 // 16)
+    e8m0, halves = pack_mx_fp8_group(
+        [
+            _load_i32x4(in_buf, in_vec + fx.Int32(chunk))
+            for chunk in range_constexpr(GROUP // 8)
+        ]
+    )
+    scale_buf[group_id] = e8m0.to(fx.Uint8)
+    out_vec = group_id * fx.Int32(GROUP // 16)
+    for half in range_constexpr(2):
+        _store_i32x4(out_buf, out_vec + fx.Int32(half), halves[half])
+
+
+def pack_mx_fp4_group(chunks):
+    """Return the E8M0 scale and one i32x4 vector of packed MXFP4 values."""
+    act, e8m0 = _mx_group_values_and_scale(chunks, MxDtypeInt.FP4_E2M1)
+    return e8m0, fx.Vector.from_elements(pack_mx_fp4_words(act, e8m0), fx.Int32)
 
 
 def emit_per_1x32_mx_fp4_group(in_buf, out_buf, scale_buf, group_id):
     """Quantize one contiguous 32-BF16 group to packed FP4 plus E8M0 scale."""
     in_vec = group_id * fx.Int32(GROUP * 2 // 16)
-    act = []
-    local_max = fx.Float32(1e-10)
-    for chunk in range_constexpr(GROUP // 8):
-        raw = _load_i32x4(in_buf, in_vec + fx.Int32(chunk))
-        values = fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
-        local_max = local_max.maximumf(fmath.absf(values).reduce(ReductionOp.MAX))
-        for elem in range_constexpr(8):
-            act.append(values[elem])
-
-    e8m0 = fx.Int32(
-        emit_mx_e8m0_scale(
-            local_max, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP4_E2M1
-        )
+    e8m0, words = pack_mx_fp4_group(
+        [
+            _load_i32x4(in_buf, in_vec + fx.Int32(chunk))
+            for chunk in range_constexpr(GROUP // 8)
+        ]
     )
     scale_buf[group_id] = e8m0.to(fx.Uint8)
-
-    words = pack_mx_fp4_words(act, e8m0)
-    _store_i32x4(out_buf, group_id, fx.Vector.from_elements(words, fx.Int32))
+    _store_i32x4(out_buf, group_id, words)
 
 
 def build_per_1x32_mx_quant_module(n: int, quant_mode: str):

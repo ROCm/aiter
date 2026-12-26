@@ -1426,6 +1426,10 @@ class FlyDSLAotCache:
             return False
         from . import aot_warm_up
 
+        shapes_env = _WARM_UP_MODULES.get(self._warm_up_module, {}).get("shapes_env")
+        if shapes_env and not os.getenv(shapes_env, "").strip():
+            # Build just this entry, not a different model's default suite.
+            return False
         outcome = aot_warm_up.warm_up_module(self._warm_up_module)
         self._warmed_up = outcome is not None  # None: COMPILE_ONLY, ask again
         return True
