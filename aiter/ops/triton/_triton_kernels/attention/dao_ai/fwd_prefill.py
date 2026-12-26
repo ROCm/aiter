@@ -21,7 +21,10 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     remap_xcd,
 )
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+)
 
 FWD_PREFILL_AUTOTUNE_KEYS = [
     "IS_CAUSAL",
@@ -1394,6 +1397,73 @@ def attn_fwd(
     tl.store(o_ptrs, acc.to(Out.dtype.element_ty), mask=o_ptrs_mask)
 
 
+def _dense_prefill_tile(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    """Select a workload group for dense, contiguous Dao-AI prefill."""
+    if (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or not (q.dtype == k.dtype == v.dtype)
+        or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+    ):
+        return None
+
+    batch, length, heads, dim = q.shape
+    kv_length = k.shape[1]
+    if batch > 4 or k.shape != (batch, kv_length, heads, dim) or v.shape != k.shape:
+        return None
+
+    bf16 = q.dtype == torch.bfloat16
+    group = None
+    if length == kv_length:
+        if (
+            dim == 64
+            and not bf16
+            and 512 <= length <= 1536
+            and 20 <= batch * heads <= 96
+        ):
+            group = "short_self_fp16"
+        elif (
+            dim == 160
+            and not bf16
+            and heads == 8
+            and batch >= 2
+            and 256 <= length <= 512
+            and length % 128 == 0
+        ):
+            group = "large_self"
+        elif (
+            bf16
+            and dim in (72, 80, 96, 128)
+            and 1024 <= length <= 8512
+            and 16 <= heads <= 32
+            and length % 64 == 0
+        ):
+            group = "aligned_bf16"
+    elif (
+        bf16
+        and dim == 128
+        and 4095 <= length <= 75600
+        and 256 <= kv_length <= 512
+        and 20 <= heads <= 40
+        and kv_length % 64 == 0
+    ):
+        group = "aligned_bf16"
+    elif kv_length == 77 and batch >= 2:
+        if dim in (40, 64) and 1024 <= length <= 9216 and 5 <= heads <= 20:
+            group = "small_cross"
+        elif dim == 80 and 256 <= length <= 4096 and heads == 8:
+            group = "medium_cross"
+        elif dim == 160 and 64 <= length <= 1024 and heads == 8:
+            group = "large_cross"
+
+    if group is None:
+        return None
+    default = fwd_prefill_autotune_configs[0]
+    tile = get_tuned_kernel_config(
+        "attention", "MHA_V3", group, fallback=default, warn_on_miss=False
+    )
+    return None if tile is default else tile
+
+
 def attention_forward_prefill_triton_impl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1806,7 +1876,28 @@ def attention_forward_prefill_triton_impl(
     def grid(META):
         return (nheads_q, triton.cdiv(max_seqlens_q, META["BLOCK_M"]), batch)
 
-    attn_fwd[grid](
+    tile = None
+    if (
+        arch.name == "gfx1100"
+        and AUTOTUNE == "off"
+        and FWD_CONF_OVERRIDE is None
+        and layout == "bshd"
+        and not causal
+        and not use_sliding_window
+        and dropout_p == 0.0
+        and not return_scores
+        and alibi_slopes is None
+        and bias is None
+        and seqused_q is None
+        and seqused_k is None
+        and rotary_cos is None
+        and rotary_sin is None
+    ):
+        tile = _dense_prefill_tile(q, k, v)
+
+    # A pinned tile supplies the launch arguments for this call only.
+    kernel = attn_fwd if tile is None else attn_fwd.fn
+    kernel[grid](
         q,
         k,
         v,
@@ -1890,4 +1981,5 @@ def attention_forward_prefill_triton_impl(
         NUM_XCD=num_xcd,
         HEAD_STRIDE_ALIGNED_8=head_stride_aligned_8,
         enable_fp_fusion=True,
+        **({} if tile is None else tile.all_kwargs()),
     )
