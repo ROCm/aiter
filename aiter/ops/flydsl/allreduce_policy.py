@@ -215,6 +215,18 @@ INBOX_MEMORY_MODES = ("auto", "uncached", "finegrained")
 #   lds_bufs     2: the reduce-scatter and all-gather packs stage in separate
 #                LDS buffers, which drops one workgroup join per pack.
 #   prio         ``s_setprio`` level raised around the fanout and the poll.
+#   atoms        16 B atoms a thread carries per tile (default 8). 4 halves each
+#                wave's serial work; it tiles like the default at twice the
+#                block (``block=256, atoms=4`` reduces as ``block=128``).
+#   one_tile     1: one tile per workgroup, no tile loop, input loads issued
+#                first. The host checks that every payload of the rung fits
+#                the grid. Needs super_tile=1.
+#   stagger      Workgroup ``b`` of ``n`` sleeps ``8 * stagger * b / n``
+#                ``s_sleep 1`` before its reduce-scatter push, so the pushes
+#                spread over the launch. Needs one_tile=1.
+#   rs_stream    1: push the reduce-scatter one destination at a time, each as
+#                soon as it is packed, in an order rotated by block. Needs
+#                one_tile=1.
 MESH_KNOB_VALUES = {
     "stripe": ("cap8", "full"),
     "fanout": ("policy", "sector", "peer"),
@@ -222,6 +234,10 @@ MESH_KNOB_VALUES = {
     "recv_order": ("batch", "per_source"),
     "lds_bufs": (1, 2),
     "prio": (0, 1, 2),
+    "atoms": (8, 4),
+    "one_tile": (0, 1),
+    "stagger": tuple(range(65)),
+    "rs_stream": (0, 1),
 }
 # Short key and value spellings of ``MeshKnobs.tag``.
 _KNOB_TAG_KEY = {
@@ -231,6 +247,10 @@ _KNOB_TAG_KEY = {
     "recv_order": "ord",
     "lds_bufs": "lds",
     "prio": "prio",
+    "atoms": "atoms",
+    "one_tile": "one",
+    "stagger": "stg",
+    "rs_stream": "rss",
 }
 _KNOB_TAG_VALUE = {"per_source": "src"}
 
@@ -250,6 +270,10 @@ class MeshKnobs:
     recv_order: str = "batch"
     lds_bufs: int = 1
     prio: int = 0
+    atoms: int = 8
+    one_tile: int = 0
+    stagger: int = 0
+    rs_stream: int = 0
 
     def __post_init__(self) -> None:
         for f in dataclasses.fields(self):
@@ -316,7 +340,7 @@ class MeshKnobs:
             values[key] = raw
         return cls(**values)
 
-    def check(self, *, handshake: str, where: str = "knobs") -> None:
+    def check(self, *, handshake: str, super_tile: int, where: str = "knobs") -> None:
         """Reject a combination the kernel cannot build. The defaults pass on
         every rung."""
         if self.is_default():
@@ -325,6 +349,14 @@ class MeshKnobs:
             raise ValueError(
                 f"{where}: mesh knobs ({self}) need handshake='lamport', got "
                 f"{handshake!r}"
+            )
+        if self.stagger and not self.one_tile:
+            raise ValueError(f"{where}: stagger needs one_tile=1")
+        if self.rs_stream and not self.one_tile:
+            raise ValueError(f"{where}: rs_stream=1 needs one_tile=1")
+        if self.one_tile and super_tile != 1:
+            raise ValueError(
+                f"{where}: one_tile=1 needs super_tile=1, got {super_tile}"
             )
 
 
@@ -462,6 +494,7 @@ class TwoShotRung:
     def __post_init__(self) -> None:
         self.knobs.check(
             handshake=self.handshake,
+            super_tile=self.super_tile,
             where="TwoShotRung.knobs",
         )
 
@@ -580,6 +613,7 @@ class FusedTwoShotRung:
     def __post_init__(self) -> None:
         self.knobs.check(
             handshake=self.handshake,
+            super_tile=self.super_tile,
             where="FusedTwoShotRung.knobs",
         )
 
@@ -1024,7 +1058,8 @@ ONESHOT_LADDER: dict[tuple[str, str, int], tuple[OneShotRung, ...]] = {
     ),
 }
 
-# The one knob the TP2/TP4 Lamport rungs set: one fanout stripe per rank-tile.
+# The TP2/TP4 Lamport rungs above the low-latency ones: one fanout stripe per
+# rank-tile.
 _STRIPE_FULL = MeshKnobs(stripe="full")
 
 # Mesh, ``TwoShotRung``. A rung's super-tile only takes effect once the tiles
@@ -1043,7 +1078,12 @@ _STRIPE_FULL = MeshKnobs(stripe="full")
 #     No rung sets ST>1 below TP8: without publish batching the super-tile
 #     only runs once the tiles outnumber the grid, and no payload of the TP2
 #     and TP4 rungs does, so an ST>1 engine would be built and never selected.
-#     TP8  ST=1 to 4 MiB, then ST=2 with fanout=peer and prio=1.
+#     TP8  ST=1 to 14 MiB, then ST=2 with fanout=peer and prio=1.
+#
+#     Below 4 MiB (TP2), 8 MiB (TP4) and 14 MiB (TP8) the rungs add one_tile,
+#     lds_bufs=2, fanout=peer, rs_stream (TP8 from 1.25 MiB) and a stagger;
+#     TP2 and TP4 use atoms=4 at twice the block. int5/int6/fp16 fit 8 MiB
+#     in one_tile's grid at block 512, hence the TP4 cut.
 #
 #     Block 128 at the small end of each ladder, block 256 at the large end.
 #
@@ -1072,10 +1112,18 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
         TwoShotRung(
             min_bytes=0,
             super_tile=1,
-            grid_cap=256,
-            block=128,
+            grid_cap=384,
+            block=256,
             handshake="lamport",
-            knobs=_STRIPE_FULL,
+            knobs=MeshKnobs(
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=4,
+                lds_bufs=2,
+                fanout="peer",
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB,
@@ -1098,12 +1146,36 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
             min_bytes=0,
             super_tile=1,
             grid_cap=1024,
-            block=128,
+            block=256,
             handshake="lamport",
-            knobs=_STRIPE_FULL,
+            knobs=MeshKnobs(
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=8,
+                lds_bufs=2,
+                fanout="peer",
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB + 512 * KiB,
+            super_tile=1,
+            grid_cap=512,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=24,
+                lds_bufs=2,
+                fanout="peer",
+            ),
+        ),
+        TwoShotRung(
+            min_bytes=8 * MiB,
             super_tile=1,
             grid_cap=768,
             block=256,
@@ -1128,10 +1200,40 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     ),
     ("gfx950", "xgmi", 8): (
         TwoShotRung(
-            min_bytes=0, super_tile=1, grid_cap=384, block=128, handshake="lamport"
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=384,
+            block=128,
+            handshake="lamport",
+            knobs=MeshKnobs(stripe="full", one_tile=1, lds_bufs=2, fanout="peer"),
+        ),
+        TwoShotRung(
+            min_bytes=MiB + 256 * KiB,
+            super_tile=1,
+            grid_cap=384,
+            block=128,
+            handshake="lamport",
+            knobs=MeshKnobs(
+                stripe="full", one_tile=1, rs_stream=1, lds_bufs=2, fanout="peer"
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB,
+            super_tile=1,
+            grid_cap=512,
+            block=256,
+            handshake="lamport",
+            knobs=MeshKnobs(
+                stripe="full",
+                one_tile=1,
+                rs_stream=1,
+                stagger=8,
+                lds_bufs=2,
+                fanout="peer",
+            ),
+        ),
+        TwoShotRung(
+            min_bytes=14 * MiB,
             super_tile=2,
             grid_cap=384,
             block=256,
