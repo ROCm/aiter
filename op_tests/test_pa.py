@@ -10,6 +10,7 @@ import torch
 import aiter
 from aiter import dtypes, pertoken_quant
 from aiter import paged_attn as ops
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops import attention
 from aiter.test_common import (
     benchmark,
@@ -973,10 +974,14 @@ def test_paged_attention(
 
 
 def test_paged_attn_decode(
-    seq_lens: list[int], num_kv_heads: int, queries_per_kv: int
+    seq_lens: list[int],
+    num_kv_heads: int,
+    queries_per_kv: int,
+    name: str = "paged_attn_decode",
 ) -> None:
-    from aiter.ops.asm.paged_attn_decode import paged_attn_decode
+    from aiter.ops.asm import paged_attn_decode as decode
 
+    op = getattr(decode, name)
     gen = torch.Generator("cuda").manual_seed(0)
     num_seqs, num_heads = len(seq_lens), num_kv_heads * queries_per_kv
     blocks = -(-max(seq_lens) // 16)
@@ -994,9 +999,7 @@ def test_paged_attn_decode(
     k_scale, v_scale = torch.tensor([[0.75], [1.25]], device="cuda")
     lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
     scale = 128**-0.5
-    out = paged_attn_decode(
-        q, k, v, table, lens, max(seq_lens), scale, k_scale, v_scale
-    )
+    out = op(q, k, v, table, lens, max(seq_lens), scale, k_scale, v_scale)
 
     ref = torch.empty(num_seqs, num_kv_heads, queries_per_kv, 128, device="cuda")
     keys, values = k.float() * k_scale, v.float() * v_scale
@@ -1009,7 +1012,7 @@ def test_paged_attn_decode(
     ref = ref.view(num_seqs, num_heads, 128)
     err = ((out.float() - ref).norm(dim=-1) / ref.norm(dim=-1)).max().item()
     assert err < 5e-3, f"{seq_lens=} {num_kv_heads=} {queries_per_kv=} {err=}"
-    print(f"paged_attn_decode {num_kv_heads=} {queries_per_kv=} {err=:.2e}")
+    print(f"{name} {num_seqs=} {num_kv_heads=} {queries_per_kv=} {err=:.2e}")
 
 
 df = []
@@ -1055,9 +1058,16 @@ for num_heads in args.num_heads:
             )
             df.append(ret)
 gpu = torch.cuda.get_device_properties(0)
-if gpu.gcnArchName.startswith("gfx942") and gpu.multi_processor_count == 304:
+if get_gfx_runtime() == "gfx942" and gpu.multi_processor_count == 304:
     for num_kv_heads, queries_per_kv in [(1, 8), (4, 8), (1, 16), (4, 16)]:
         test_paged_attn_decode(args.ctx_len, num_kv_heads, queries_per_kv)
+    for longest in (9000, 20000, 70001, 140000):
+        test_paged_attn_decode([longest], 1, 8)
+    for num_seqs, longest in [(1, 70001), (4, 131073), (16, 65600), (64, 16500)]:
+        lens = [random.randint(1, longest) for _ in range(num_seqs - 1)] + [longest]
+        test_paged_attn_decode(lens, 4, 16, "paged_attn_decode_long")
+else:
+    print("paged_attn_decode skipped: not a gfx942 with 304 CUs")
 
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)

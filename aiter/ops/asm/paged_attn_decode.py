@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""GQA decode, one token per sequence, FP8 FNUZ cache. paged_attn_decode_long is not bit-identical to paged_attn_decode."""
 
 import ctypes
 import functools
 import os
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import torch
 
@@ -25,6 +26,22 @@ _PARTITION_SIZE = 256
 _QUERIES_PER_KV = (8, 16)
 _REDUCE_PARTITIONS = (24, 64, 128, 512, 1024)
 _GROUPS_PER_SLOT = 2
+_LONG_REDUCE_PARTITIONS = (8, 32, 128, 512)
+_LONG_HEADS = (64, 4)
+_LONG_MAX_SEQ_LEN = 131073
+
+
+class _Long(NamedTuple):
+    groups: int
+    default_up_to: int
+
+
+_LONG = {
+    1: _Long(912, 65536),
+    4: _Long(912, 131072),
+    16: _Long(1824, 65536),
+    64: _Long(1824, 16384),
+}
 
 
 class _MainArgs(ctypes.Structure):
@@ -162,7 +179,6 @@ def paged_attn_decode(
     v_scale: torch.Tensor,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """One token per sequence, rows of any stride; FNUZ E4M3 KV cache, one scale per tensor."""
     out = torch.empty_like(q) if out is None else out
     if not (
         paged_attn_decode_supports(
@@ -220,4 +236,119 @@ def paged_attn_decode(
         grid = (kv_heads, seqs, splits)
         _launch(f"g{ratio}.co", f"g{ratio}", grid, 256, main, dev)
         _launch("reduce.co", f"reduce_{size}", (2 * heads, seqs, 1), 64, reduce, dev)
+    return out
+
+
+def paged_attn_decode_long_supports(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+) -> bool:
+    if q.dim() != 3 or (q.shape[1], key_cache.shape[1]) != _LONG_HEADS:
+        return False
+    seqs = q.shape[0]
+    if (
+        seqs not in _LONG
+        or max_seq_len <= _LONG[seqs].default_up_to
+        or max_seq_len > _LONG_MAX_SEQ_LEN
+    ):
+        return False
+    return paged_attn_decode_supports(
+        q,
+        key_cache,
+        value_cache,
+        block_table,
+        seq_lens,
+        max_seq_len,
+        k_scale,
+        v_scale,
+    )
+
+
+def paged_attn_decode_long(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    scale: float,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    out = torch.empty_like(q) if out is None else out
+    if not (
+        paged_attn_decode_long_supports(
+            q,
+            key_cache,
+            value_cache,
+            block_table,
+            seq_lens,
+            max_seq_len,
+            k_scale,
+            v_scale,
+        )
+        and _dense(_layout(out), q.shape, q.dtype, q.device)
+    ):
+        raise ValueError(
+            "paged_attn_decode_long: operand shape, dtype or layout not supported"
+        )
+    seqs, heads = q.shape[:2]
+    kv_heads = key_cache.shape[1]
+    dev = q.device.index
+    partitions = -(-max_seq_len // _PARTITION_SIZE)
+    splits = min(partitions, -(-_LONG[seqs].groups // (seqs * kv_heads)))
+    count = seqs * heads * splits
+    scratch = torch.empty(count * (_HEAD_DIM + 2), dtype=torch.float32, device=q.device)
+    part_out = scratch.data_ptr()
+    part_sum = part_out + count * _HEAD_DIM * 4
+    part_max = part_sum + count * 4
+    main = _MainArgs(
+        *(t.data_ptr() for t in (q, key_cache, value_cache, block_table, seq_lens)),
+        part_out,
+        part_sum,
+        part_max,
+        k_scale.data_ptr(),
+        v_scale.data_ptr(),
+        key_cache.stride(0),
+        key_cache.stride(1),
+        seqs,
+        kv_heads,
+        block_table.shape[1],
+        splits,
+        scale,
+        -(-(1 << 21) // splits),
+        q.stride(0),
+    )
+
+    def _launch_long(co, name, grid, threads, args):
+        launch_co(
+            get_function(os.path.join(_DIR, co), name, dev),
+            grid,
+            (threads, 1, 1),
+            args,
+            stream=current_raw_stream(dev),
+        )
+
+    with device_guard(dev):
+        _launch_long("long.co", "gql_main", (kv_heads, seqs, splits), 256, main)
+        size = next(n for n in _LONG_REDUCE_PARTITIONS if splits <= n)
+        reduce = _ReduceArgs(
+            part_sum,
+            part_max,
+            part_out,
+            out.data_ptr(),
+            seq_lens.data_ptr(),
+            heads,
+            splits,
+        )
+        _launch_long(
+            "long_reduce.co", f"gql_red{size}", (2 * heads, seqs, 1), 64, reduce
+        )
     return out
