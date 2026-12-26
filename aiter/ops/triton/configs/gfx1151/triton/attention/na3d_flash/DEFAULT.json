@@ -1,0 +1,46 @@
+{
+    "HD_LEQ_64.KT_LEQ_3.KH_LEQ_5.KW_LEQ_5": {
+        "BT": 2,
+        "BH": 4,
+        "BW": 4,
+        "BLOCK_KV": 32,
+        "SWIZZLE_T": 4,
+        "SWIZZLE_H": 2,
+        "num_warps": 2,
+        "num_stages": 1,
+        "waves_per_eu": 2
+    },
+    "HD_LEQ_64.KT_LEQ_5": {
+        "BT": 2,
+        "BH": 2,
+        "BW": 4,
+        "BLOCK_KV": 16,
+        "SWIZZLE_T": 4,
+        "SWIZZLE_H": 4,
+        "num_warps": 1,
+        "num_stages": 2,
+        "waves_per_eu": 0
+    },
+    "HD_LEQ_64": {
+        "BT": 4,
+        "BH": 2,
+        "BW": 2,
+        "BLOCK_KV": 16,
+        "SWIZZLE_T": 1,
+        "SWIZZLE_H": 4,
+        "num_warps": 1,
+        "num_stages": 2,
+        "waves_per_eu": 0
+    },
+    "any": {
+        "BT": 4,
+        "BH": 2,
+        "BW": 2,
+        "BLOCK_KV": 16,
+        "SWIZZLE_T": 1,
+        "SWIZZLE_H": 4,
+        "num_warps": 1,
+        "num_stages": 1,
+        "waves_per_eu": 0
+    }
+}
