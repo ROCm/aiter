@@ -528,12 +528,12 @@ def _gemm_mxfp4_preshuffle_gfx1250(
 ):
     # Checks the gfx1250 Gluon config against the inputs, launches the kernel and, with
     # split-K, the reduce. Returns y, or the fp32 (splits, M, N) partials with skip_reduce.
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
-        SCALE_LAYOUTS,
-        cluster_shape,
         gemm_mxfp4_preshuffle_gfx1250,
         get_gemm_afp4wfp4_preshuffle_layouts,
     )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import SCALE_LAYOUTS
 
     M, K_bytes = x_fp4.shape
     N = w_preshuf.shape[0] * 16
