@@ -591,6 +591,7 @@ _rope_kernel_sbhd_cached_fwd_repr = make_kernel_repr(
         "HAVE_POS",
         "HAVE_OFFS",
         "BLOCK_S",
+        "BLOCK_H",
         "BLOCK_D",
         "BLOCK_D_HALF",
     ],
@@ -620,6 +621,7 @@ def _rope_kernel_sbhd_cached_fwd(
     stride_out_h,
     stride_out_d,
     S,
+    H,
     HAVE_NOPE: tl.constexpr,
     NOPE_FIRST: tl.constexpr,
     INPLACE: tl.constexpr,
@@ -628,15 +630,21 @@ def _rope_kernel_sbhd_cached_fwd(
     HAVE_POS: tl.constexpr,
     HAVE_OFFS: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_D_HALF: tl.constexpr,
 ):
+    """One program rotates BLOCK_S tokens of BLOCK_H heads.
+
+    The program loads cos and sin once and uses them for all its heads. The
+    GPT-J style loads the even and the odd elements as two half-width vectors,
+    so it needs no register shuffle.
+    """
     b = tl.program_id(0)
-    h = tl.program_id(1)
+    h0 = tl.program_id(1) * BLOCK_H
     pid_s = tl.program_id(2)
 
     s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
-    d_offs = tl.arange(0, BLOCK_D)
     s_mask = s_offs < S
 
     if HAVE_POS:
@@ -650,74 +658,103 @@ def _rope_kernel_sbhd_cached_fwd(
     else:
         s_cos_offs = s_offs
 
-    if REUSE_FREQS_FRONT_PART:
-        if IS_NEOX:
-            d_cos_offs = d_offs
-            d_cos_offs = tl.where(
-                (d_cos_offs >= BLOCK_D_HALF) & (d_cos_offs < BLOCK_D),
-                d_cos_offs - BLOCK_D_HALF,
-                d_cos_offs,
-            ).to(d_cos_offs.dtype)
-            d_cos_mask = d_cos_offs < BLOCK_D
-        else:
-            d_cos_offs = d_offs // 2
-            d_cos_mask = d_cos_offs < BLOCK_D_HALF
-    else:
-        d_cos_offs = d_offs
-        d_cos_mask = d_cos_offs < BLOCK_D
-
-    cos_mask = s_mask[:, None] & d_cos_mask[None, :]
-    cos_offs = s_cos_offs[:, None] * stride_cos_s + d_cos_offs[None, :] * stride_cos_d
-    cos = tl.load(cos_ptr + cos_offs, mask=cos_mask)
-    sin = tl.load(sin_ptr + cos_offs, mask=cos_mask)
-
     nope_offs = 0
     if HAVE_NOPE and NOPE_FIRST:
         nope_offs = BLOCK_D
 
+    d_offs = tl.arange(0, BLOCK_D)
     x_mask = s_mask[:, None] & (d_offs < BLOCK_D)[None, :]
 
     if IS_NEOX:
+        if REUSE_FREQS_FRONT_PART:
+            d_cos_offs = tl.where(
+                (d_offs >= BLOCK_D_HALF) & (d_offs < BLOCK_D),
+                d_offs - BLOCK_D_HALF,
+                d_offs,
+            ).to(d_offs.dtype)
+        else:
+            d_cos_offs = d_offs
+        cos_offs = (
+            s_cos_offs[:, None] * stride_cos_s + d_cos_offs[None, :] * stride_cos_d
+        )
+        cos_mask = s_mask[:, None] & (d_cos_offs < BLOCK_D)[None, :]
+        cos = tl.load(cos_ptr + cos_offs, mask=cos_mask)
+        sin = tl.load(sin_ptr + cos_offs, mask=cos_mask)
         x_rotated_mask = (d_offs < BLOCK_D_HALF)[None, :]
     else:
-        x_rotated_mask = (d_offs % 2 == 0)[None, :]
-
-    d_offs += nope_offs
-    x_offs = (
-        b * stride_x_b
-        + s_offs[:, None] * stride_x_s
-        + h * stride_x_h
-        + d_offs[None, :] * stride_x_d
-    )
-    x = tl.load(x_ptr + x_offs, mask=x_mask)
-
-    if IS_NEOX:
-        x_rotated = _get_neox_rotated_x(
-            x, x_rotated_mask, BLOCK_S, BLOCK_D, BLOCK_D_HALF
-        )
-    else:
-        x_rotated = _get_gptj_rotated_x(
-            x, x_rotated_mask, BLOCK_S, BLOCK_D, BLOCK_D_HALF
-        )
-
-    out_x = x * cos + x_rotated * sin
-    out_x = out_x.to(x_ptr.dtype.element_ty)
-    x_out_offs = (
-        b * stride_out_b
-        + s_offs[:, None] * stride_out_s
-        + h * stride_out_h
-        + d_offs[None, :] * stride_out_d
-    )
-
-    tl.store(out_ptr + x_out_offs, out_x, mask=x_mask)
-
-    if HAVE_NOPE and not INPLACE:
-        if NOPE_FIRST:
-            x = tl.load(x_ptr + x_offs - BLOCK_D * stride_x_d, mask=x_mask)
-            tl.store(out_ptr + x_out_offs - BLOCK_D * stride_out_d, x, mask=x_mask)
+        p_offs = tl.arange(0, BLOCK_D_HALF)
+        p_mask = s_mask[:, None] & (p_offs < BLOCK_D_HALF)[None, :]
+        if REUSE_FREQS_FRONT_PART:
+            c_even_offs = p_offs
+            c_odd_offs = p_offs
         else:
-            x = tl.load(x_ptr + x_offs + BLOCK_D * stride_x_d, mask=x_mask)
-            tl.store(out_ptr + x_out_offs + BLOCK_D * stride_out_d, x, mask=x_mask)
+            c_even_offs = 2 * p_offs
+            c_odd_offs = 2 * p_offs + 1
+        c_row = s_cos_offs[:, None] * stride_cos_s
+        cos_e = tl.load(cos_ptr + c_row + c_even_offs[None, :] * stride_cos_d, p_mask)
+        sin_e = tl.load(sin_ptr + c_row + c_even_offs[None, :] * stride_cos_d, p_mask)
+        if REUSE_FREQS_FRONT_PART:
+            cos_o = cos_e
+            sin_o = sin_e
+        else:
+            cos_o = tl.load(
+                cos_ptr + c_row + c_odd_offs[None, :] * stride_cos_d, p_mask
+            )
+            sin_o = tl.load(
+                sin_ptr + c_row + c_odd_offs[None, :] * stride_cos_d, p_mask
+            )
+
+    for hh in tl.static_range(BLOCK_H):
+        h = h0 + hh
+        h_ok = (s_offs * 0 + h < H)[:, None]
+        x_base = b * stride_x_b + s_offs[:, None] * stride_x_s + h * stride_x_h
+        out_base = b * stride_out_b + s_offs[:, None] * stride_out_s + h * stride_out_h
+        if IS_NEOX:
+            x_offs = x_base + (d_offs + nope_offs)[None, :] * stride_x_d
+            x = tl.load(x_ptr + x_offs, mask=x_mask & h_ok)
+            x_rotated = _get_neox_rotated_x(
+                x, x_rotated_mask, BLOCK_S, BLOCK_D, BLOCK_D_HALF
+            )
+            out_x = x * cos + x_rotated * sin
+            out_offs = out_base + (d_offs + nope_offs)[None, :] * stride_out_d
+            tl.store(
+                out_ptr + out_offs,
+                out_x.to(x_ptr.dtype.element_ty),
+                mask=x_mask & h_ok,
+            )
+        else:
+            e_offs = (2 * p_offs + nope_offs)[None, :]
+            m = p_mask & h_ok
+            x_e = tl.load(x_ptr + x_base + e_offs * stride_x_d, mask=m)
+            x_o = tl.load(x_ptr + x_base + (e_offs + 1) * stride_x_d, mask=m)
+            # Same terms as x * cos + rotate(x) * sin, where rotate(x) puts
+            # -x_odd at the even positions and x_even at the odd positions.
+            out_e = x_e * cos_e + (-x_o) * sin_e
+            out_o = x_o * cos_o + x_e * sin_o
+            tl.store(
+                out_ptr + out_base + e_offs * stride_out_d,
+                out_e.to(x_ptr.dtype.element_ty),
+                mask=m,
+            )
+            tl.store(
+                out_ptr + out_base + (e_offs + 1) * stride_out_d,
+                out_o.to(x_ptr.dtype.element_ty),
+                mask=m,
+            )
+
+        if HAVE_NOPE and not INPLACE:
+            if NOPE_FIRST:
+                nope_d = d_offs
+            else:
+                nope_d = d_offs + BLOCK_D
+            x = tl.load(
+                x_ptr + x_base + nope_d[None, :] * stride_x_d, mask=x_mask & h_ok
+            )
+            tl.store(
+                out_ptr + out_base + nope_d[None, :] * stride_out_d,
+                x,
+                mask=x_mask & h_ok,
+            )
 
 
 _rope_kernel_sbhd_cached_bwd_repr = make_kernel_repr(
