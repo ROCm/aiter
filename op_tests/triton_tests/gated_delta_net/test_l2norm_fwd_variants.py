@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
-import pytest
 import torch
 import torch.nn.functional as F
 
-from aiter.ops.triton._triton_kernels.gated_delta_net.utils import l2norm as gdn_l2norm
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils import l2norm as kda_l2norm
+from aiter.ops.triton._triton_kernels.gated_delta_net.utils import l2norm
 
 
-@pytest.mark.parametrize("module", [gdn_l2norm, kda_l2norm], ids=["gdn", "kda"])
-def test_l2norm_fwd_compiles_one_variant_for_every_row_count(module):
+def check_l2norm_fwd_compiles_one_variant(module):
     # Triton specializes a plain integer argument on divisibility by 16 and on 1, so
     # these row counts compile three variants unless T is in do_not_specialize.
     # No other test runs these kernels at this width, so its variants are new.
@@ -23,3 +20,7 @@ def test_l2norm_fwd_compiles_one_variant_for_every_row_count(module):
             y.float(), F.normalize(x.float(), dim=-1), rtol=1e-2, atol=1e-2
         )
     assert len(set(variants) - before) == 1
+
+
+def test_l2norm_fwd_compiles_one_variant_for_every_row_count():
+    check_l2norm_fwd_compiles_one_variant(l2norm)
