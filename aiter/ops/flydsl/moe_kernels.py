@@ -1139,8 +1139,6 @@ def compile_flydsl_moe_stage1(
             num_xcds=num_xcds,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
-            # Only the per_Token kernels carry the key (cache entries of the
-            # others are unchanged).
             **(
                 _pt_stage1_options(_pt_n16, _pt_split_tokens, _pt_k128, _pt_prefetch)
                 if per_token
@@ -1244,8 +1242,6 @@ def compile_flydsl_moe_stage2(
             model_dim_pad=model_dim_pad,
             inter_dim_pad=inter_dim_pad,
             enable_bias=enable_bias,
-            # Only the per_Token kernels carry the key, so every other
-            # kernel's cache entry is unchanged.
             **(_pt_stage2_options(_pt_reduce_tokens) if per_token else {}),
         )
     else:

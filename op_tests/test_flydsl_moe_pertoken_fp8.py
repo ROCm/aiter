@@ -415,7 +415,7 @@ def test_per_token_stage2_matches_reference(
     ref = _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights)
     got = out.to(torch.float32)
     assert torch.isfinite(got).all()
-    # bf16 output: 8 bits of mantissa, and the routes of a token are summed in bf16.
+    # Atomic output accumulates in BF16. Reduction sums rounded routes in FP32.
     err = (got - ref).abs().max() / ref.abs().max()
     assert err < 2e-2, f"max error {err:.3e} of the largest reference value"
     cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0)
@@ -536,7 +536,7 @@ def test_untuned_default_accepts_tiled_shapes(model_dim, inter_dim, block_size_M
 def test_untuned_default_names_follow_output_dtype():
     from aiter.fused_moe import _pt_fp8_untuned_kernels
 
-    shape = (4, 8, 128, 4096, 512)
+    shape = (4, 8, 128, 512)
     bf16 = _pt_fp8_untuned_kernels(*shape)
     fp16 = _pt_fp8_untuned_kernels(*shape, dtype=dtypes.fp16)
     assert bf16[:2] == (

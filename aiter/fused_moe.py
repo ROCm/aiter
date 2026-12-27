@@ -4265,7 +4265,7 @@ def _can_reroute_bf16_to_a16wmix(
 
 
 # Larger batches reach the pair when no single-stage kernel applies or a
-# SiLU clamp is requested. Size their M tiles by the sorted rows per expert.
+# SiLU clamp is requested. Size M tiles by the mean routes per expert.
 _PT_FP8_FEW_TOKENS = 16
 
 
@@ -4275,17 +4275,15 @@ _PT_FP8_TILE_M = (32, 64, 128)
 
 
 def _pt_fp8_untuned_kernels(
-    token, topk, expert, model_dim, inter_dim, block_size_M=None, dtype=dtypes.bf16
+    token, topk, expert, inter_dim, block_size_M=None, dtype=dtypes.bf16
 ):
     """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call.
 
-    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 scatters with atomics
-    (one launch, no reduction pass), on the widest K tile that divides
-    ``inter_dim``. Up to ``_PT_FP8_FEW_TOKENS`` tokens stage 1 widens its N
-    tile with ``inter_dim``, as the tuned single- and two-token rows do; above,
-    the M tile follows the sorted rows per expert, as the tuned rows do. A
-    caller ``block_size_M`` sizes the sort, so it is the M tile. Both stages
-    write the call's ``dtype`` (the buffer between them is allocated with it).
+    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 defaults to atomic
+    scatter with the widest K tile dividing ``inter_dim``. For small batches
+    stage 1 widens its N tile with ``inter_dim``. Larger batches size the M
+    tile by the mean number of routes per expert. An explicit ``block_size_M``
+    pins that tile and the sort block. Both stages write the call's ``dtype``.
     """
     tile_k = 256 if inter_dim % 256 == 0 else 128
     out = "f16" if dtype == dtypes.fp16 else "bf16"
@@ -5923,7 +5921,7 @@ def get_2stage_cfgs(
         # The pair's tile_m sizes moe_sorting and both projections.
         _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
         kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(
-            token, topk, expert, model_dim, inter_dim, block_size_M, dtype
+            token, topk, expert, inter_dim, block_size_M, dtype
         )
         _warn_untuned_flydsl(
             keys, f"the per_Token fp8 untuned default (kn1={kn1}, kn2={kn2})"

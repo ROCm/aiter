@@ -71,9 +71,9 @@ def swiglu_mul_batch(gs, us, neg_clamp_limit):
 
 
 def gelu_f32(g):
-    """Exact GELU, ``g * Phi(g)``, with Phi from erfc(|g| / sqrt(2)) so the negative
-    tail has no 1 + erf cancellation. erfc is Abramowitz & Stegun 7.1.26 (absolute
-    error <= 1.5e-7); the gfx942 fp8 gemm1 formulation."""
+    """Evaluate GELU as ``g * Phi(g)`` using the erfc approximation from
+    Abramowitz & Stegun 7.1.26. This avoids cancellation in the negative tail.
+    """
     z = fx.max(g, -g) * fx.Float32(0.7071067811865476)
     t = fx.Float32(rocdl.rcp(T.f32, _raw(fx.Float32(1.0) + z * fx.Float32(0.3275911))))
     poly = t * fx.Float32(1.061405429) - fx.Float32(1.453152027)

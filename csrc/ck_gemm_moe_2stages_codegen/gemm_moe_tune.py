@@ -1555,7 +1555,7 @@ class FmoeTuner(TunerCommon):
             k_wave=kparams.get("k_wave", 1),
             in_dtype=kparams.get("in_dtype"),
             x_layout=kparams.get("x_layout"),
-            **({"per_token": True} if kparams.get("per_token") else {}),
+            per_token=kparams.get("per_token", False),
         )
         if isinstance(result, tuple):
             out_raw = result[0]
@@ -1666,7 +1666,7 @@ class FmoeTuner(TunerCommon):
             xcd_swizzle=kparams.get("xcd_swizzle", 0),
             bias=bias,
             fp8_route_out=kparams.get("route_out_dtype") == "fp8",
-            **({"per_token": True} if kparams.get("per_token") else {}),
+            per_token=kparams.get("per_token", False),
         )
 
     @staticmethod
@@ -4670,7 +4670,7 @@ class FmoeTuner(TunerCommon):
                                 "sorted_weights",
                                 "num_valid_ids",
                                 "w2_scale_aiter",
-                                "a2_scale_mxfp4_sort",
+                                "a2_scale",
                                 "moe_buf",
                                 "bias",
                             ],
