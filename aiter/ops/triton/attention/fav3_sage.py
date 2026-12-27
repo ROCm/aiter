@@ -8,7 +8,6 @@ import os
 import torch
 import triton
 
-import aiter
 from aiter.ops.triton._triton_kernels.attention.fav3_sage_attention import (
     map_dims,
     sage_fwd,
@@ -20,6 +19,7 @@ from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
 )
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 
 _CONFIG_NAME = "FAV3_SAGE"
 # Arches with no tuned fav3_sage table of their own read the gfx942 file
@@ -177,7 +177,9 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
         if v_dtype is None:
             # Without FP8 matrix cores (RDNA3), Triton converts FP8 V to FP16
             # in software. Keep V in FP16 there: it is faster and more accurate.
-            v_dtype = aiter.dtypes.fp8 if arch_info.is_fp8_avail() else torch.float16
+            v_dtype = (
+                get_fp8_e4m3_dtype() if arch_info.is_fp8_avail() else torch.float16
+            )
         if v_dtype in (torch.float16, torch.bfloat16):
             v_dtype_max = None  # V is passed through, not scaled
         elif v_dtype.is_floating_point and v_dtype.itemsize == 1:
@@ -343,7 +345,7 @@ def fav3_sage_wrapper_func(
         hadamard_rotation: Apply normalized Hadamard rotation to Q/K before INT8 quant
         R: Optional pre-built Hadamard matrix (BLOCK_R x BLOCK_R)
         BLOCK_R: Hadamard tile size when hadamard_rotation=True and R is None
-        v_dtype: Type of V in the P*V product. With FP8 (``aiter.dtypes.fp8``)
+        v_dtype: Type of V in the P*V product. With FP8 (``get_fp8_e4m3_dtype()``)
                 V is quantized with a per-channel scale. With FP16 or BF16, V
                 is passed through without scaling (cast if needed). Default
                 None: FP8 when the arch has FP8 (``arch_info.is_fp8_avail()``),

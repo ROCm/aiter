@@ -35,7 +35,7 @@ from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..problem import GROUP_1X32
 from ..segments.asm import _retarget_asm_activation, stage2_block_m
 from ..segments.base import NO_OPTIONS, Params, UntunedFallback
-from ..segments.ck import _require_shuffled_gfx950_fp8
+from ..segments.ck import _require_shuffled_gfx950_fp8, ck_moe_stage1
 from ..segments.ck_tile import cktile_moe_stage1
 from ..segments.defaults import (
     BLOCK_SIZE_M,
@@ -49,7 +49,14 @@ from ..segments.flydsl import (
     _stage2_runtime_uses_route_reduce,
 )
 from ..segments.mxfp4 import mx_token
-from ..segments.sort import AUX_SORT_OPUS, SORT_QUANT_A1, fused_decode_config
+from ..segments.sort import (
+    AUX_SORT_OPUS,
+    SORT_QUANT_A1,
+    SORT_QUANT_A1_FP8,
+    fused_decode_config,
+    fused_decode_fp8_config,
+    fused_decode_fp8_route,
+)
 from ..segments.whole_graph import (
     FusedMoeImplResolutionError,
     gfx942_blockscale,
@@ -1125,22 +1132,74 @@ def _resolve(
     return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
 
 
+def _with_fused_decode_fp8(problem, plan, metadata):
+    """`plan` with `sort.quant_a1_fp8` in place of `sort` and `quant.a1`, as legacy's
+    `fused_decode_fp8_route` and `_is_fused_decode_sort_quant_fp8_enabled` decide for a
+    `per_1x128` call (its one caller, `for_call`, tests the quant type); `plan`
+    unchanged where that gate fails."""
+    if (
+        plan is None
+        or metadata.run_1stage
+        or metadata.full_impl is not None
+        or metadata.output_aux
+        or not problem.call.decode_inputs_fp8
+    ):
+        return plan
+    block_m = problem.extras.get("block_size_M", metadata.block_m)
+    if block_m is None or not fused_decode_fp8_route(
+        problem.shape.experts,
+        problem.shape.topk,
+        problem.shape.model_dim,
+        int(block_m),
+        problem.arch,
+    ):
+        return plan
+    if not fused_decode_fp8_config(
+        q_dtype_a=problem.act_in.dtype,
+        q_dtype_w=problem.w1.dtype,
+        has_a1_scale="a1_scale" in problem.features,
+        is_ep=problem.is_ep,
+        run_1stage=metadata.run_1stage,
+        stage1_is_ck=getattr(metadata.stage1, "func", metadata.stage1) is ck_moe_stage1,
+        hidden_pad=problem.layout.hidden_pad,
+        ksplit=metadata.ksplit,
+    ):
+        return plan
+    return _fuse_sort_and_quant(problem, plan, SORT_QUANT_A1_FP8)
+
+
+def _fuse_sort_and_quant(problem, plan, segment):
+    """`plan` with the fused decode sort `segment` in place of its leading `sort` and
+    `quant.a1`."""
+    names = tuple(c.segment.name for c in plan.segments[:2])
+    if names != ("sort", "quant.a1"):
+        raise AssertionError(f"{segment.name} replaces {names}")
+    segments = (SegmentChoice(segment, Params()), *plan.segments[2:])
+    boundaries, sides = _handed_on(problem, segments, plan.params)
+    return replace(plan, segments=segments, boundaries=boundaries, side_outputs=sides)
+
+
 def for_call(problem, resolution):
     """The plan of `resolution` (of `problem` with the call facts its segments'
-    capabilities name, `LocalDispatch.call_plan`) as a `per_1x32` 2-stage call of
-    `problem` runs it: what legacy's `_fused_moe_impl` decides on every call, from
-    `problem.call` and the plan.
+    capabilities name, `LocalDispatch.call_plan`) as a 2-stage call of `problem` runs
+    it: what legacy's `_fused_moe_impl` decides on every call, from `problem.call` and
+    the plan. For a `per_1x32` call:
 
     - Plan parameter `route_reduce`: stage 2 writes a row per route and reduces them
       (its kernel's mode, AITER_FLYDSL_FORCE_REDUCE, AITER_FLYDSL_STAGE2_FP8, or an
       output over 4 GiB), so the sort hands it no zeroed output to accumulate into.
     - Plan parameter `local_topk_ids`: the sort also writes the topk ids local to the
       rank, which a split-K stage 1 with bias reads under expert parallelism.
-    - `sort.quant_a1` in place of `sort` and `quant.a1` where the fused decode sort's
-      gate passes.
+    - `sort.quant_a1` (the MXFP4 fused decode sort) in place of `sort` and `quant.a1`
+      where its gate passes.
+
+    For a `per_1x128` call, `sort.quant_a1_fp8` (the fp8 per-1x128 fused decode sort)
+    in place of `sort` and `quant.a1` where its gate passes (`_with_fused_decode_fp8`).
 
     Other plans are returned unchanged."""
     plan, metadata = resolution.plan, resolution.metadata
+    if problem.quant_type == QuantType.per_1x128:
+        return _with_fused_decode_fp8(problem, plan, metadata)
     if (
         problem.quant_type != QuantType.per_1x32
         or metadata.run_1stage
@@ -1192,12 +1251,7 @@ def for_call(problem, resolution):
         )
     ):
         return plan
-    names = tuple(c.segment.name for c in plan.segments[:2])
-    if names != ("sort", "quant.a1"):
-        raise AssertionError(f"the fused decode sort replaces {names}")
-    segments = (SegmentChoice(SORT_QUANT_A1, Params()), *plan.segments[2:])
-    boundaries, sides = _handed_on(problem, segments, plan.params)
-    return replace(plan, segments=segments, boundaries=boundaries, side_outputs=sides)
+    return _fuse_sort_and_quant(problem, plan, SORT_QUANT_A1)
 
 
 # The `param_space` fields a candidate may set; each is a tuned-row column.
