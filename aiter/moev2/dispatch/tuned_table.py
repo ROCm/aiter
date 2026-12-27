@@ -70,7 +70,7 @@ from aiter.utility.tune_result import row_tag
 
 from .. import envs
 from ..shapes import _PADDED_M_TIERS
-from . import power, tuned, tuned_plans
+from . import power, table_sources, tuned, tuned_plans
 from .tuned import _ACT_TYPE_DISABLED_KEY, cached
 
 CONFIGS = pathlib.Path(__file__).resolve().parents[2] / "configs"
@@ -78,7 +78,7 @@ CONFIGS = pathlib.Path(__file__).resolve().parents[2] / "configs"
 # `SOURCES` (columns source, sha256: each legacy file, relative to `CONFIGS`, and its
 # sha256).
 CONVERTED = CONFIGS / "moev2"
-SOURCES = "sources.csv"
+SOURCES = table_sources.SOURCE_MANIFEST
 # The dedicated table a call of the FHMoE path names (`MoeProblem.extras`); which rows
 # it has is this module's.
 FHMOE_TABLE = str(CONFIGS / "tuned_fhmoe.csv")
@@ -117,26 +117,15 @@ _BOOL_COLUMNS = frozenset({"use_g1u1", "doweight_stage1"})
 MAIN, FHMOE, STAGE2_FP8, SWIGLU_LIMIT = "main", "fhmoe", "stage2_fp8", "swiglu_limit"
 
 
-def _merged_sources(name) -> list:
-    """The legacy files the table `name` merges (`name.csv`, then the `model_configs/`
-    tables `get_config_file` globs, here sorted)."""
-    models = sorted(
-        p
-        for p in (CONFIGS / "model_configs").glob(f"*{name}*.csv")
-        if p.is_file() and "untuned" not in p.name
-    )
-    return [CONFIGS / f"{name}.csv", *models]
-
-
 def shipped_sources():
     """`(main, fhmoe)`: the legacy files the default table merges and the FHMoE
     table."""
-    return _merged_sources("tuned_fmoe"), CONFIGS / "tuned_fhmoe.csv"
+    return table_sources.shipped_sources(CONFIGS)
 
 
 def stage2_fp8_sources():
     """The legacy files the stage-2 FP8 table merges."""
-    return _merged_sources("tuned_stage2_fp8_fmoe")
+    return table_sources.stage2_fp8_sources(CONFIGS)
 
 
 def stage2_fp8_read() -> bool:
@@ -149,7 +138,7 @@ def swiglu_limit_sources():
     """The legacy files the swiglu_limit table merges: the rows
     `gemm_moe_tune.py --swiglu_limit` tuned, each tagged with its limit
     (`limit_tag`)."""
-    return _merged_sources(power.SWIGLU_LIMIT)
+    return table_sources.swiglu_limit_sources(CONFIGS)
 
 
 def _model_fhmoe_tables() -> list:
@@ -640,7 +629,7 @@ def _group_files(group) -> list:
 
 def _merges(source, name) -> bool:
     """Whether the table `name` merges legacy file `source` (relative to `CONFIGS`), by
-    the name `_merged_sources` globs for, whether or not the file is there."""
+    the legacy table's source glob, whether or not the file is there."""
     path = pathlib.PurePosixPath(source)
     if path.parent == pathlib.PurePosixPath("model_configs"):
         return name in path.name and "untuned" not in path.name

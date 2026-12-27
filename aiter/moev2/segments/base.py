@@ -15,7 +15,9 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, MoeProblem
@@ -46,6 +48,27 @@ def _short(dtype):
     return str(dtype).removeprefix("torch.")
 
 
+# `Cap.clamps` values. RUNTIME: the kernel clamps at whatever value the call sets, or
+# not at all.
+RUNTIME = "runtime"
+# SiLU and Swiglu at the call's clamp.
+RUNTIME_CLAMPS = FrozenMap(
+    {"silu": frozenset({RUNTIME}), "swiglu": frozenset({RUNTIME})}
+)
+# Swiglu only at the clamp the kernels build in (7.0, never unclamped); SiLU
+# unclamped only.
+FIXED_SWIGLU = FrozenMap({"swiglu": frozenset({SWIGLU_DEFAULT_LIMIT})})
+# FIXED_SWIGLU's Swiglu, and SiLU at the call's clamp.
+RUNTIME_SILU = FrozenMap(
+    {"silu": frozenset({RUNTIME}), "swiglu": frozenset({SWIGLU_DEFAULT_LIMIT})}
+)
+
+
+def with_clamps(caps, clamps) -> tuple:
+    """`caps` with `Cap.clamps` set to `clamps`."""
+    return tuple(replace(cap, clamps=clamps) for cap in caps)
+
+
 # Extras every segment takes at launch anyway (the caller's block size). They key the
 # problem for the tuned-row checks that read them, so no capability has to list them.
 LAUNCH_EXTRAS = frozenset({"block_size_M"})
@@ -57,7 +80,10 @@ class Cap:
 
     How each kind of field matches (closed for features and extras, open for facts):
     `MoeProblem`. `features`: every feature the problem uses. `extras`: every extra it
-    sets. `facts`: `CallFacts` field -> the value the call must have. A segment whose
+    sets. `facts`: `CallFacts` field -> the value the call must have. `clamps`, read
+    only for a segment that covers `Op.ACT`: activation kind -> every clamp its kernels
+    apply to that activation (`RUNTIME`: any value, or none), closed: a kind it does
+    not list runs unclamped only (`applies_clamp`). A segment whose
     `Cap`s name a fact usually has a fallback structure for the same tuned row: with
     the fact, the row runs the fewer segments (`resolver.match_row`); without it, the
     fallback.
@@ -79,9 +105,20 @@ class Cap:
     parallel: bool = False
     tail: bool = False
     facts: FrozenMap = field(default_factory=FrozenMap)
+    clamps: FrozenMap = field(default_factory=FrozenMap)
 
-    def reject_reason(self, p: MoeProblem) -> str | None:
-        """Why this capability does not cover `p`, or None if it does."""
+    def applies_clamp(self, activation) -> bool:
+        """The kernels apply `activation`'s clamp (an `ActSpec`): one `clamps` lists
+        for its kind (`RUNTIME`: any, unclamped too), or none for a kind it does not
+        list."""
+        values = self.clamps.get(activation.kind)
+        if values is None:
+            return activation.swiglu_limit is None
+        return RUNTIME in values or activation.swiglu_limit in values
+
+    def reject_reason(self, p: MoeProblem, act: bool = False) -> str | None:
+        """Why this capability does not cover `p`, or None if it does. `act`: the
+        segment covers `Op.ACT`, so `clamps` applies."""
         layout = p.layout
         checks = (
             ("arch", self.arch, p.arch, str),
@@ -115,6 +152,10 @@ class Cap:
         for fact, required in self.facts.items():
             if getattr(p.call, fact) != required:
                 return f"call fact {fact} is not {required}"
+        if act and not self.applies_clamp(p.activation):
+            clamp = p.activation.swiglu_limit
+            shown = "unclamped" if clamp is None else f"clamped at {clamp:g}"
+            return f"{p.activation.kind} {shown} not supported"
         return None
 
 
@@ -338,7 +379,7 @@ class Segment:
             return "no capabilities declared"
         reasons = []
         for cap in self.capabilities:
-            reason = cap.reject_reason(p)
+            reason = cap.reject_reason(p, self.applies_activation)
             if reason is None:
                 return None
             reasons.append(reason)
@@ -346,6 +387,11 @@ class Segment:
 
     def accepts(self, p: MoeProblem) -> bool:
         return self.reject_reason(p) is None
+
+    @property
+    def applies_activation(self) -> bool:
+        """It covers `Op.ACT`, so its capabilities say which clamps it applies."""
+        return self.covers[0] <= Op.ACT <= self.covers[1]
 
     def default_params(self, p: MoeProblem) -> Params | None:
         """The params it runs at without a tuned row, or None (see the class)."""

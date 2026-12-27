@@ -351,6 +351,67 @@ namespace py = pybind11;
           py::arg("kid"),                                     \
           py::arg("workspace") = std::nullopt);
 
+#define OPUS_GEMM_A8W8_BLOCKSCALE_MXFP8_LAUNCH_PYBIND \
+    m.def("opus_gemm_a8w8_blockscale_mxfp8_launch",   \
+          &opus_gemm_a8w8_blockscale_mxfp8_launch,    \
+          "opus_gemm_a8w8_blockscale_mxfp8_launch",   \
+          py::arg("XQ"),                              \
+          py::arg("WQ"),                              \
+          py::arg("x_scale"),                         \
+          py::arg("w_scale"),                         \
+          py::arg("Y"),                               \
+          py::arg("kid"));
+
+#define OPUS_GEMM_A8W8_MXFP8_LAUNCH_PYBIND               \
+    m.def("opus_gemm_a8w8_mxfp8_launch",                 \
+          &opus_gemm_a8w8_mxfp8_launch,                  \
+          "opus_gemm_a8w8_mxfp8_launch",                 \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));                           \
+    m.def("opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          &opus_gemm_a8w8_mxfp8_bpreshuffle_launch,      \
+          "opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));
+
+#define OPUS_GEMM_A4W4_LAUNCH_PYBIND     \
+    m.def("opus_gemm_a4w4_launch",       \
+          &opus_gemm_a4w4_launch,        \
+          "opus_gemm_a4w4_launch",       \
+          py::arg("XQ"),                 \
+          py::arg("WQ"),                 \
+          py::arg("Y"),                  \
+          py::arg("x_scale"),            \
+          py::arg("w_scale"),            \
+          py::arg("workspace"),          \
+          py::arg("kid"),                \
+          py::arg("split_k"));
+
+#define OPUS_GEMM_A4W4_BPRESHUFFLE_LAUNCH_PYBIND     \
+    m.def("opus_gemm_a4w4_bpreshuffle_launch",       \
+          &opus_gemm_a4w4_bpreshuffle_launch,        \
+          "opus_gemm_a4w4_bpreshuffle_launch",       \
+          py::arg("XQ"),                 \
+          py::arg("WQ"),                 \
+          py::arg("Y"),                  \
+          py::arg("x_scale"),            \
+          py::arg("w_scale"),            \
+          py::arg("workspace"),          \
+          py::arg("kid"),                \
+          py::arg("split_k"));
+
 #define OPUS_GEMM_A4W4_K_GROUPED_LAUNCH_PYBIND \
     m.def("opus_gemm_a4w4_k_grouped_launch",   \
           &opus_gemm_a4w4_k_grouped_launch,    \
@@ -1665,6 +1726,21 @@ namespace py = pybind11;
           py::arg("activation_quant"),                 \
           py::arg("activation_scale_token"),           \
           py::arg("num_experts"),                      \
+          py::arg("num_local_tokens") = std::nullopt); \
+    m.def("fp8_1x128_moe_sort_quant_fwd",              \
+          &fp8_1x128_moe_sort_quant_fwd,               \
+          py::arg("hidden_states"),                    \
+          py::arg("topk_ids"),                         \
+          py::arg("topk_weights"),                     \
+          py::arg("sorted_token_ids"),                 \
+          py::arg("sorted_weights"),                   \
+          py::arg("sorted_expert_ids"),                \
+          py::arg("num_valid_ids"),                    \
+          py::arg("moe_buf"),                          \
+          py::arg("activation_quant"),                 \
+          py::arg("activation_scale"),                 \
+          py::arg("num_experts"),                      \
+          py::arg("block_m"),                          \
           py::arg("num_local_tokens") = std::nullopt);
 
 #define MQA_LOGITS_MXFP4_PYBIND                          \
@@ -1775,67 +1851,6 @@ namespace py = pybind11;
           py::arg("max_seqlen_k")     = 0,            \
           py::arg("window_size_left") = -1,           \
           py::arg("sink")             = std::nullopt);
-
-#define NORM_PYBIND                                \
-    m.def("layernorm2d_fwd",                       \
-          &layernorm2d,                            \
-          py::arg("input"),                        \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon") = 1e-5f,              \
-          py::arg("x_bias")  = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_add",              \
-          &layernorm2d_with_add,                   \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("residual_in"),                  \
-          py::arg("residual_out"),                 \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_smoothquant",      \
-          &layernorm2d_with_smoothquant,           \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("xscale"),                       \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_add_smoothquant",  \
-          &layernorm2d_with_add_smoothquant,       \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("residual_in"),                  \
-          py::arg("residual_out"),                 \
-          py::arg("xscale"),                       \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_dynamicquant",     \
-          &layernorm2d_with_dynamicquant,          \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_add_dynamicquant", \
-          &layernorm2d_with_add_dynamicquant,      \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("residual_in"),                  \
-          py::arg("residual_out"),                 \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);
 
 #define POS_ENCODING_PYBIND                                               \
     m.def("rotary_embedding_fwd", &rotary_embedding, "rotary_embedding"); \
@@ -2482,10 +2497,6 @@ namespace py = pybind11;
           py::arg("valid_tokens"),                   \
           py::arg("kv_nope"),                        \
           py::arg("kv_aux"));
-
-#define SMOOTHQUANT_PYBIND                      \
-    m.def("smoothquant_fwd", &smoothquant_fwd); \
-    m.def("moe_smoothquant_fwd", &moe_smoothquant_fwd);
 
 #define SAMPLE_PYBIND                                                                \
     AITER_SET_STREAM_PYBIND;                                                         \

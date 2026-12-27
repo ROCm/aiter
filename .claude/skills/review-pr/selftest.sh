@@ -74,9 +74,8 @@ budget_guard() {
 }
 t "an attempt that cannot fit the budget reports a timeout" "$(budget_guard)" "124"
 
-# Out-of-budget and ran-out-of-clock both return 124 so neither gets retried, but they have
-# opposite fixes. Telling someone to raise AITER_AGENT_TIMEOUT for a budget refusal makes the
-# refusal fire sooner -- the message must name the knob that actually helps.
+# Both cases return 124. Tell the owner whether the budget blocked a launch or a running
+# agent hit its time limit. Only the latter has an agent transcript to inspect.
 fail_message() {  # <DEADLINE> <AITER_AGENT_TIMEOUT> <cmd...> -> the text the owner is paged with
   { echo 'set -uo pipefail'
     echo 'say() { :; }'; echo 'PROJ=/tmp'
@@ -93,10 +92,14 @@ budget_msg=$(fail_message 0 2400 true)
 clock_msg=$(fail_message "$(( $(date +%s) + 3600 ))" 1 sh -c '"sleep 5"')
 t "a budget refusal names the run budget" \
   "$(printf '%s' "$budget_msg" | grep -c AITER_RUN_BUDGET)" "1"
-t "a budget refusal does not blame the agent timeout" \
-  "$(printf '%s' "$budget_msg" | grep -c 'raise it in the runner .env')" "0"
-t "a real timeout still names the agent timeout" \
+t "a budget refusal does not point to an agent transcript" \
+  "$(printf '%s' "$budget_msg" | grep -c 'agent transcript')" "0"
+t "a real timeout names the agent timeout" \
   "$(printf '%s' "$clock_msg" | grep -c AITER_AGENT_TIMEOUT)" "1"
+t "a real timeout points to the agent transcript" \
+  "$(printf '%s' "$clock_msg" | grep -c 'agent transcript')" "1"
+t "a real timeout leaves backend health and timeout tuning to diagnosis" \
+  "$(printf '%s' "$clock_msg" | grep -Ec 'backend answered normally|raise it')" "0"
 
 echo "[gates call site]"
 # Same bug as the refuter had: `python3 _gates.py ...` bare under `set -euo pipefail` exits the
