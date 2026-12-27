@@ -4742,8 +4742,8 @@ class FmoeTuner(TunerCommon):
             and not doweight_stage1
             and str(_gfx) in ("gfx942", "gfx950")
         )
-        # per_Token fp8 (a8w8) on gfx950: the afp8_wfp8 kernels with `_pt` scales.
-        # Either stage also pairs with the ASM kernel of the other stage.
+        # The per-token FP8 candidates target 256-CU gfx950. SiTUv2 has no
+        # matching per-token FlyDSL dispatch.
         if (
             q_type == QuantType.per_Token
             and q_dtype_a == dtypes.fp8
@@ -4751,7 +4751,8 @@ class FmoeTuner(TunerCommon):
             and dtype == dtypes.bf16
             and use_g1u1
             and not doweight_stage1
-            and str(_gfx) == "gfx950"
+            and (str(_gfx), _cu_num) == ("gfx950", 256)
+            and act_type in (ActivationType.Silu, ActivationType.Swiglu)
         ):
             return self._gen_flydsl_pt_stage1_task(
                 info, blockMs
@@ -6451,7 +6452,7 @@ class FmoeTuner(TunerCommon):
                         "--swiglu_limit supports only FP8 per_1x128 / per_Token / "
                         f"per_Tensor SiLU, got {line}"
                     )
-                # ASM, FlyDSL and Opus SiLU kernels for these quant types have no clamp.
+                # Only the CK tuning tasks pass the requested limit to stage 1.
                 print(f"--swiglu_limit={self.swiglu_limit:g}: tuning CK 2-stage only")
                 _opus_only, _tune_only = False, {"cktile"}
 

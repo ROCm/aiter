@@ -930,6 +930,7 @@ def known_difference(family, info, raised, legacy):
     if (
         family == "flydsl"
         and (gfx, info[1]) == ("gfx950", 256)
+        and info[7] in (aiter.ActivationType.Silu, aiter.ActivationType.Swiglu)
         and q_type == QuantType.per_Token
         and q_a == q_w == torch.float8_e4m3fn
         and info[8] == torch.bfloat16
