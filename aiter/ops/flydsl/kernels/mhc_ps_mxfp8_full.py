@@ -8698,6 +8698,16 @@ def _kernarg_pointer():
     owner = ir.InsertionPoint.current.block.owner
     assert owner.operation.name == "gpu.func"
     assert len(owner.regions[0].blocks[0].arguments) == 29
+    # Match the native preload: 16 visible fields occupy DWORD0..29.
+    # Keep the remaining 13 fields in their original kernarg offsets.
+    owner.attributes['arg_attrs'] = ir.ArrayAttr.get([
+        ir.DictAttr.get({'llvm.inreg': ir.UnitAttr.get()}) if i < 16
+        else ir.DictAttr.get({}) for i in range(29)])
+    # Select the native denormal mode in the compiler descriptor.
+    owner.attributes['llvm.denormal_fpenv'] = ir.Attribute.parse(
+        '#llvm.denormal_fpenv<default_output_mode = preservesign, '
+        'default_input_mode = preservesign, float_output_mode = preservesign, '
+        'float_input_mode = preservesign>')
     # Preserve the stock pipeline and all existing target options.
     gpu_module = owner.operation.parent
     assert gpu_module.name == 'gpu.module'
@@ -8718,30 +8728,38 @@ def _kernarg_pointer():
 # prevent a compiler value from being assumed unchanged. High-bank scratch has
 # no live SSA value after the ASM; its fixed output reserves the native bank.
 CONSTRAINTS = ",".join(
-    ["=&{s[0:1]}", "=&{v0}", "=&{s104}", "=&{V[924:927]}", "0", "1", "2"]
-    + ["~{s" + str(register) + "}" for register in range(2, 104)]
-    + ["~{v" + str(register) + "}" for register in range(1, 256)]
+    ["=&{s[0:1]}", "=&{v0}"]
+    + ["=&{s["+str(x)+":"+str(x+1)+"]}" for x in range(2, 14, 2)]
+    + ["=&{s14}", "=&{s15}"]
+    + ["=&{s["+str(x)+":"+str(x+1)+"]}" for x in range(16, 32, 2)]
+    + ["=&{s104}", "=&{V[924:927]}"]
+    + [str(x) for x in range(19)]
+    + ["~{s"+str(x)+"}" for x in range(32, 104)]
+    + ["~{v"+str(x)+"}" for x in range(1, 256)]
     + ["~{scc}", "~{vcc}", "~{exec}", "~{memory}"]
 )
+RESULT_TYPE = '!llvm.struct<(i64, i32, i64, i64, i64, i64, i64, i64, i32, i32, i64, i64, i64, i64, i64, i64, i64, i64, i32, vector<4xi32>)>'
+
+
+def _pointer_bits(value):
+    return fx.Int64(fx.ptrtoint(value)).ir_value()
+
 
 # Native PS has FP_ROUND=0/FP_DENORM=0. Explicit state initialization avoids
 # inheriting a different compiler descriptor float mode. These are ISA state
 # instructions, not descriptor-byte patches (CDNA5 ISA7.2.4).
-# Normalize the real kernarg pointer before every explicit preload.
-# Retain the original complete body, including its idempotent mask.
-PREFIX_LINES = ["s_round_mode 0", "s_denorm_mode 0",
-                "s_and_b32 s1, s1, 0x1ffffff"]
+# The intact native body normalizes s1 before its first explicit load.
+# The state-only prefix does not read s1, so it needs no duplicate mask.
+PREFIX_LINES = []
 # Hardware native kernarg preload maps raw DWORD0..29 into s2..31. Rebuild that
 # exact live-in map from the actual kernarg pointer; no field is reinterpreted.
-PREFIX_LINES += ["s_load_b64 s[" + str(2 + 2 * pair) + ":" + str(3 + 2 * pair)
-                 + "], s[0:1], " + hex(8 * pair) for pair in range(15)]
 # REPLAY_MODE may change after S_WAIT_IDLE (SH#65 section6.9). Keep
 # a separate NOP before bank reset (CDNA5 ISA5.7.2). Alignment adds
 # only non-memory NOPs after the reset; the full native body is intact.
-PREFIX_LINES += ["s_wait_kmcnt 0", "s_wait_idle",
+PREFIX_LINES += ["s_wait_idle",
                  "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 0",
                  "s_nop 0", "s_set_vgpr_msb 0"]
-ASM_PREFIX = "\n".join(PREFIX_LINES) + "\n.p2align 7\n"
+ASM_PREFIX = "\n".join(PREFIX_LINES) + "\n"
 # The largest native prefetch ends at body+61568; the intact body is
 # 60988B. This suffix supplies the required580B after its S_ENDPGM.
 ASM_SUFFIX = ".rept 145\ns_code_end\n.endr\n"
@@ -8755,6 +8773,7 @@ def build_main_full_physical29(device, width=HIDDEN, repeats=20,
     assert width == HIDDEN and repeats == 20
     assert quantize and has_post and not identity_pre and not native_hip
     assert max_clusters == 16
+    assert 's_clause' not in ASM_BODY
 
     @fx.struct
     class Scratch:
@@ -8800,8 +8819,14 @@ def build_main_full_physical29(device, width=HIDDEN, repeats=20,
         shared_address = llvm.PtrToIntOp(T.i32, pointer).result
         # The fixed high output preserves the native 928-VGPR allocation.
         llvm.inline_asm(
-            ir.Type.parse("!llvm.struct<(i64, i32, i32, vector<4xi32>)>"),
-            [raw_kernarg, thread_x, shared_address],
+            ir.Type.parse(RESULT_TYPE),
+            [raw_kernarg, thread_x,
+             _pointer_bits(residual), _pointer_bits(sublayer), _pointer_bits(post_mix),
+             _pointer_bits(comb_mix), _pointer_bits(pre_mix), _pointer_bits(fn_packed),
+             tokens.ir_value(), split_arg.ir_value(), _pointer_bits(residual_out),
+             _pointer_bits(post_out), _pointer_bits(comb_out), _pointer_bits(layer_input),
+             _pointer_bits(next_pre), _pointer_bits(hc_scale), _pointer_bits(hc_base),
+             _pointer_bits(norm_weight), shared_address],
             ASM_PREFIX + ASM_BODY + "\n" + ASM_SUFFIX,
             CONSTRAINTS,
             has_side_effects=True,
