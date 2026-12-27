@@ -62,9 +62,11 @@ def build_ns16_main_abi(device, mxfp8, has_post):
     key = ('mxfp8' if mxfp8 else 'bf16', bool(has_post))
     assert key in BODY
     source = BODY[key]
-    # Match the native body alignment and branch over unexecuted padding.
-    if mxfp8:
-        source = ('s_branch .L_ns16_body_r6\n.p2align 8\n.L_ns16_body_r6:\n' + source)
+    # Keep native instruction prefetch addresses on a 128-byte boundary.
+    # Skip only alignment padding after the required entry mitigation.
+    source = 's_branch .L_p046_native_body\n.p2align 7\n.L_p046_native_body:\n' + source
+    # The complete body immediately follows the required stock prologue.
+    # Keep its relative branches and all synchronization unchanged.
 
     @fx.struct
     class Staging:
