@@ -33,6 +33,7 @@
 #include "pa_decode_bf16_ps_meta.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>   // offsetof (preload kernarg ABI static_asserts)
 #include <cstdint>
@@ -371,11 +372,16 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 // cache with contiguous KV heads, optionally fusing out = head_RMSNorm(o) * sigmoid(gate) into the
 // output stores.
 //
-// Kernels (pa_decode_bf16.csv rows with head_major 1, selected by knl_name, see kHmMain ...):
+// Kernels (pa_decode_bf16.csv rows with head_major 1, selected by variant):
 //   main / q8 / h2: persistent, split merge fused into the launch; metadata from
 //       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
 //       Entry pa_decode_bf16_hm_asm.
-//   swa_plain / swa_rs / swa_rv: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
+//   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
+//
+// SP3 release sources (SHA-256 prefixes) and generator settings for these objects:
+//   main / h2: PS17  (239cad902cea), build_ps17.sh final
+//   q8:        PS37  (8f8b90409fa7), build_ps37.sh release
+//   all SWA:   PS30W (3c75703766b3), build_ps30.sh release
 //
 // Contract:
 //   Q    [batch * q_len, kv_heads * 8, 64] fp8 e4m3fn, contiguous
@@ -553,30 +559,25 @@ bool stream_all_cus(hipStream_t stream)
     return bits >= (int64_t)get_num_cu_func();
 }
 
-// head_major code objects by role (csv knl_name; csv rows with head_major 1). Persistent: main
-// (decode and verify), q8 (Hkv 4 verify), h2 (Hkv 2 verify). Sliding-window verify: swa_plain,
-// swa_rs (row split), swa_rv (row split, 256 VGPRs).
-constexpr const char* kHmMain     = "_ZN5aiter50pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_mtp_msk1_psE";
-constexpr const char* kHmQ8       = "_ZN5aiter55pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_psE";
-constexpr const char* kHmH2       = "_ZN5aiter60pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_kvh2_psE";
-constexpr const char* kHmSwaPlain = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swaE";
-constexpr const char* kHmSwaRs    = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swaE";
-constexpr const char* kHmSwaRv    = "_ZN5aiter61pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256E";
-
-// A head_major object of the csv for this arch, cached by object path.
-AiterAsmKernel* load_ps_kernel(const std::string& arch_id, const char* knl_name)
+// Resolve the generated manifest only on a cache miss. All head_major variants share the same
+// dtype and geometry but have different launch contracts, so a match must be unique.
+AiterAsmKernel* load_hm_kernel(const std::string& arch_id, const char* variant)
 {
-    static SynchronizedCache<std::string_view, AiterAsmKernel> ps_kernels;
-    const auto it = cfg_pa_decode_bf16.find(arch_id + knl_name);
-    AITER_CHECK(it != cfg_pa_decode_bf16.end() && it->second.head_major == 1 &&
-                    it->second.hdim == kHeadDim && it->second.page_size == kKvPage &&
-                    it->second.gqa == kGqa,
-                "pa_decode_bf16_hm: no head_major kernel ", knl_name, " for arch ", arch_id);
-    const pa_decode_bf16Config* cfg = &it->second;
-    const char* name    = cfg->knl_name.c_str();
-    const char* co_name = cfg->co_name.c_str();
-    return &ps_kernels.get_or_create(std::string_view(cfg->co_name),
-                                     [&]() { return AiterAsmKernel(name, co_name); });
+    static SynchronizedCache<std::string, AiterAsmKernel> kernels;
+    return &kernels.get_or_create(arch_id + ":" + variant, [&]() {
+        const pa_decode_bf16Config* match = nullptr;
+        for(const auto& [key, cfg] : cfg_pa_decode_bf16)
+        {
+            if(cfg.arch != arch_id || cfg.head_major != 1 || cfg.variant != variant ||
+               cfg.qdtype != "fp8" || cfg.kvdtype != "fp8" || cfg.hdim != kHeadDim ||
+               cfg.page_size != kKvPage || cfg.gqa != kGqa)
+                continue;
+            AITER_CHECK(!match, "pa_decode_bf16_hm: duplicate variant ", variant, " for ", arch_id);
+            match = &cfg;
+        }
+        AITER_CHECK(match, "pa_decode_bf16_hm: missing variant ", variant, " for ", arch_id);
+        return AiterAsmKernel(match->knl_name.c_str(), match->co_name.c_str());
+    });
 }
 
 // Workgroups of `kernel` resident on the device at once (occupancy per CU x CUs), cached.
@@ -1229,15 +1230,18 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
 // No host work, no allocation, no sync: capture it in a CUDA graph (or launch it before the graph) once per step;
 // every PA launch of the step reads the same tables.
 //   context_lens : device int32 [capacity <= max_batch]; the first entry <= 0 ends the batch (CUDA-graph padding
-//                  with zero lengths), num_requests (nullable device int32 [1]) bounds it too. Every length of the
-//                  batch must be >= q_len (else: an empty schedule, info[0] != 0).
+//                  must use length 0), num_requests (nullable device int32 [1]) bounds it too. A request of the
+//                  batch the kernels cannot run (length in [1, q_len), or above row_stride pages) is dropped: no
+//                  work (its rows are not written), the others scheduled; info[0] = 6. The host generator raises.
 //   workers      : metadata workers; the grid is grid_workers = round_up(workers, pad) (pad = cluster size).
 //   item_pages   : integral charge per extra item (16 verify, 12 decode; <= 0: aiter's serial generator only).
 //   row_stride   : 0: kv_indptr = 4 x cumsum(ceil(len / 256)) (flattened page table, like the host generator);
 //                  > 0: kv_indptr[b] = 4 b row_stride (kv_indices is a [capacity, row_stride] block table;
-//                  a request above row_stride pages gives an empty schedule, status 1).
-// info (device, dst[info..]): {status (0 ok; else the kernel wrote an empty schedule: 1 bad lengths / arguments,
-// 4 capacity), split rows, items, groups, largest items per worker, cost-aware fill chosen, K*, flags, clocks}.
+//                  a request above row_stride pages is dropped).
+// info (device, dst[info..]): {status (0 ok; 6 requests dropped, the rest scheduled; else the kernel wrote an empty
+// schedule: 1 invalid arguments or overlong request, 2 no feasible cap, 4 work-item capacity exceeded), split
+// rows, items, groups, largest items per worker, cost-aware fill chosen, K*, flags, clocks, ..., [18] dropped
+// requests, [19] first dropped request (-1)}.
 AITER_CTYPES_DEFINE_ENTRYPOINT(
     pa_decode_bf16_hm_metadata_gpu,
     (aiter_tensor_t* dst,
@@ -1289,9 +1293,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
         std::lock_guard<std::mutex> guard(lock);
         if(std::find(ready.begin(), ready.end(), device) == ready.end())
         {
-            HIP_CALL(hipFuncSetAttribute(reinterpret_cast<const void*>(pm::meta_kernel),
-                                         hipFuncAttributeMaxDynamicSharedMemorySize,
-                                         int(pm::lds_bytes())));
+            for(auto kernel : {pm::meta_kernel<false>, pm::meta_kernel<true>})
+                HIP_CALL(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                                             hipFuncAttributeMaxDynamicSharedMemorySize,
+                                             int(pm::lds_bytes())));
             ready.push_back(device);
         }
     }
@@ -1318,8 +1323,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     a.request_table      = base + L.request_table;
     a.records            = base + L.records;
     a.info               = base + L.info;
-    hipLaunchKernelGGL(pm::meta_kernel, dim3(1), dim3(pm::kThreads), uint32_t(pm::lds_bytes()), stream,
-                       a.context_lens, a);
+    // Capacity is fixed at capture; the device still determines the active batch on every replay.
+    if(capacity <= pm::kSmallBatch)
+        hipLaunchKernelGGL(pm::meta_kernel<true>, dim3(1), dim3(pm::kThreads),
+                           uint32_t(pm::lds_bytes()), stream, a.context_lens, a);
+    else
+        hipLaunchKernelGGL(pm::meta_kernel<false>, dim3(1), dim3(pm::kThreads),
+                           uint32_t(pm::lds_bytes()), stream, a.context_lens, a);
     HIP_CALL(hipGetLastError());
     return 0;
 }
@@ -1432,8 +1442,7 @@ PsShape ps_check(const char* fn,
 }
 
 // Object choice, schedule-dependent kernel arguments and the launch. `args`
-// holds every pointer / stride / scale. Objects: main, q8 and h2 (kHmMain / kHmQ8 / kHmH2;
-// q8_slots: the q8 object's ring). Returns the launch code of pa_decode_bf16_hm_asm.
+// holds every pointer / stride / scale. Returns the launch code of pa_decode_bf16_hm_asm.
 int ps_launch(const std::string& arch_id,
               HmPsKernelArgs& args,
               int64_t workers,
@@ -1457,7 +1466,7 @@ int ps_launch(const std::string& arch_id,
     const int threads     = q8 ? int(32 * kPsQ8Waves) : 32 * q_len * kv_heads / 2;
     const int slots       = q8 && q8_slots ? q8_slots : ring_slots;
     const size_t lds_bytes = size_t(slots) * 2 * kPageSize * (kv_heads * kHeadDim + 16);
-    AiterAsmKernel* kernel = load_ps_kernel(arch_id, q8 ? kHmQ8 : kHmMain);
+    AiterAsmKernel* kernel = load_hm_kernel(arch_id, q8 ? "q8" : "main");
     uint32_t mode          = uint32_t(fuse_mode);
     if(mode == 1 && workers > (int64_t)resident_workgroups(kernel, threads, lds_bytes))
         mode = 0;
@@ -1472,7 +1481,7 @@ int ps_launch(const std::string& arch_id,
     if(use_h2 != 0 && kv_heads == 2 && q_len == 8 && workers > 0 &&
        (fuse_mode == 1 || fuse_mode == 2 || split_rows <= 1))
     {
-        h2_kernel = load_ps_kernel(arch_id, kHmH2);
+        h2_kernel = load_hm_kernel(arch_id, "h2");
         h2 = h2_groups <= (int64_t)resident_workgroups(h2_kernel, int(32 * kPsH2Waves), h2_lds);
     }
     if(h2)
@@ -1686,16 +1695,18 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
 }
 
 // ---------------------------------------------------------------------------------------
-// Sliding-window verify (objects swa_plain / swa_rs / swa_rv), no metadata.
-// One workgroup per (request b, KV head h), or two with the row split (rs / rv: query rows 0-3 and 4-7,
-// no merge between them). Each workgroup reads context_lens[b] / kv_indptr[b] and computes its window's
+// Sliding-window verify (objects swa_plain / swa_rs / swa_rv / swa_q4), no metadata.
+// One workgroup per (request b, KV head h), or several with the row split (rs / rv: two, query rows 0-3
+// and 4-7; q4: four, query rows 2r and 2r+1 for r = 0..3; no merge between them; workgroup id =
+// r N + item). Each workgroup reads context_lens[b] / kv_indptr[b] and computes its window's
 // 64-token chunks [max(0, len - q_len - window_left) / 64, ceil(len / 64)); its 8 waves stream
 // contiguous sub-ranges into private LDS rings (no barrier in the loop) and one LDS merge writes the
 // rows. Kernel arguments 0x00-0x5f are hardware-preloaded into SGPRs (the launch is an ordinary kernarg
 // buffer); the epilogue fields sit after a 128-byte block.
 // Objects: plain (512 VGPRs, 3-slot rings, B * Hkv workgroups), rs (row split, 2 * B * Hkv workgroups,
-// one per CU), rv (row split, 256 VGPRs, 2-slot rings, two per CU). Default (N = B * Hkv):
-// 2 N <= CUs: rs; 8 N <= 5 CUs: rv; else plain (Hkv 4 on 256 CUs: B <= 32 rs, 33..40 rv, >= 41 plain).
+// one per CU), rv (row split, 256 VGPRs, 2-slot rings, two per CU), q4 (4 * B * Hkv workgroups, one
+// per CU). Default (N = B * Hkv): 4 N <= CUs: q4; 2 N <= CUs: rs; N < CUs: rv; else plain (Hkv 4 on
+// 256 CUs: B <= 16 q4, 17..32 rs, 33..63 rv, >= 64 plain).
 // Every object gives the same output bitwise and repeated launches are bitwise stable; rows do not
 // equal the persistent kernels' rows bitwise (the split between waves depends on the window).
 // ---------------------------------------------------------------------------------------
@@ -1733,12 +1744,12 @@ static_assert(offsetof(HmSwaKernelArgs, page_stride) == 0x30 && offsetof(HmSwaKe
 
 struct HmSwaObject
 {
-    const char* knl_name;
-    bool row_split;
-    uint32_t slots; // LDS ring slots per wave (8 KiB each)
+    const char* variant;
+    uint32_t row_groups; // workgroups per (request, KV head): 1 plain, 2 rs / rv, 4 q4
+    uint32_t slots;      // LDS ring slots per wave (8 KiB each)
 };
-constexpr HmSwaObject kHmSwaObjects[3] = {
-    {kHmSwaPlain, false, 3}, {kHmSwaRs, true, 3}, {kHmSwaRv, true, 2}};
+constexpr HmSwaObject kHmSwaObjects[4] = {
+    {"swa_plain", 1, 3}, {"swa_rs", 2, 3}, {"swa_rv", 2, 2}, {"swa_q4", 4, 3}};
 constexpr uint32_t kSwaWaves = 8;
 
 size_t swa_lds_bytes(uint32_t slots)
@@ -1746,17 +1757,55 @@ size_t swa_lds_bytes(uint32_t slots)
     return size_t(kSwaWaves) * std::max<size_t>(size_t(slots) * 8192, 64 * 272 + 256);
 }
 
+// The default object for `batch` requests on a device with `cus` CUs (rule above); the only copy
+// of the rule (pa_decode_bf16_swa_kernel asks pa_decode_bf16_hm_swa_object).
+int hm_swa_default_object(int64_t batch, int64_t kv_heads, int64_t cus)
+{
+    const int64_t n = batch * kv_heads;
+    return 4 * n <= cus ? 3 : 2 * n <= cus ? 1 : n < cus ? 2 : 0;
+}
+
+int64_t device_cus(int device)
+{
+    constexpr int kCachedDevices = 64;
+    static std::atomic<int> cache[kCachedDevices]{};
+    const bool cacheable = device >= 0 && device < kCachedDevices;
+    int cus = cacheable ? cache[device].load(std::memory_order_relaxed) : 0;
+    if(cus == 0)
+    {
+        HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+        if(cacheable)
+            cache[device].store(cus, std::memory_order_relaxed);
+    }
+    return cus;
+}
+
 } // namespace
 
+// The sliding-window object pa_decode_bf16_hm_swa_asm(object = -1) runs for `batch` requests:
+// 0 plain, 1 rs, 2 rv, 3 q4. num_cu <= 0: the CU count of the current device.
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_swa_object,
+                               (int batch, int kv_heads, int num_cu, hipStream_t stream),
+                               (batch, kv_heads, num_cu, stream))
+{
+    (void)stream;
+    AITER_CHECK(batch >= 0 && (kv_heads == 2 || kv_heads == 4), "pa_decode_bf16_hm_swa_object: bad batch ",
+                batch, " / kv_heads ", kv_heads);
+    int device = 0;
+    if(num_cu <= 0)
+        HIP_CALL(hipGetDevice(&device));
+    return hm_swa_default_object(batch, kv_heads, num_cu > 0 ? num_cu : device_cus(device));
+}
+
 // Sliding-window verify attention (+ the fused epilogue), one launch, no metadata. Returns the object used
-// (0 plain, 1 rs, 2 rv).
+// (0 plain, 1 rs, 2 rv, 3 q4).
 //   context_lens : int32 [B] (B = Q rows / q_len): every request is computed (CUDA-graph padding requests need a
 //                  length >= q_len and valid page-table entries, or length 0: no KV read, rows not meaningful).
 //   kv_indptr    : int32 [>= B]: request b's pages at kv_indices[kv_indptr[b] ..] (256-token page units: the
 //                  cumsum of ceil(len / 256), or b x row_stride of a block table); only the pages a window
 //                  touches are read.
 //   window_left  : 0 .. 2047 (2047: a 2048-token window incl. the query).
-//   object       : -1 auto (rule above), 0 plain, 1 rs, 2 rv.
+//   object       : -1 auto (rule above), 0 plain, 1 rs, 2 rv, 3 q4.
 //   gate / eps   : the fused epilogue as in pa_decode_bf16_hm_asm (null gate: plain output).
 AITER_CTYPES_DEFINE_ENTRYPOINT(
     pa_decode_bf16_hm_swa_asm,
@@ -1792,7 +1841,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     AITER_CHECK(kv_heads == 2 || kv_heads == 4, fn, ": kv_heads must be 2 or 4, got ", kv_heads);
     AITER_CHECK(window_left >= 0 && window_left <= 2047, fn, ": window_left must be in [0, 2047], got ",
                 window_left);
-    AITER_CHECK(object >= -1 && object <= 2, fn, ": object must be -1 (auto), 0, 1 or 2, got ", object);
+    AITER_CHECK(object >= -1 && object <= 3, fn, ": object must be -1 (auto), 0, 1, 2 or 3, got ", object);
     const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
     for(const float sc : scales)
         AITER_CHECK(std::isfinite(sc) && sc >= 0.0f, fn,
@@ -1813,11 +1862,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     check_dev_i32(kv_indptr, "kv_indptr", device, batch);
     check_dev_i32(kv_indices, "kv_indices", device, 1);
     const int64_t n   = batch * kv_heads;
-    const int64_t cus = (int64_t)get_num_cu_func();
     if(object < 0)
-        object = 2 * n <= cus ? 1 : 8 * n <= 5 * cus ? 2 : 0;
+        object = hm_swa_default_object(batch, kv_heads, device_cus(device));
     const HmSwaObject& obj = kHmSwaObjects[object];
-    const int64_t grid   = obj.row_split ? 2 * n : n;
+    const int64_t grid   = int64_t(obj.row_groups) * n;
     AITER_CHECK(grid <= INT32_MAX, fn, ": batch too large");
 
     HmSwaKernelArgs args{};
@@ -1841,7 +1889,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     args.gate          = gate ? gate->data_ptr() : nullptr;
     args.eps           = eps;
 
-    AiterAsmKernel* kernel = load_ps_kernel(arch_id, obj.knl_name);
+    AiterAsmKernel* kernel = load_hm_kernel(arch_id, obj.variant);
     size_t arg_size        = sizeof(args);
     AiterAsmKernelArgs launch{&args, &arg_size, int(grid), 1, 1, int(32 * kSwaWaves), 1, 1, stream};
     launch.smem = (unsigned int)swa_lds_bytes(obj.slots);

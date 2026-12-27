@@ -79,6 +79,9 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # iod_locality.mode(): whether MoE weights are placed at load time; a
+        # GEMM reading a placed weight is keyed by its b_placed argument.
+        "AITER_IOD_PLACE",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -396,8 +399,10 @@ AOT_CACHES = {
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
+            "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
@@ -477,6 +482,12 @@ AOT_CACHES = {
         "env": ("FLYDSL_K5_OPT_BV",),
     },
     "gdn_fused_prefill": {},
+    "fmha_dense_fwd": {"sources": ("kernels/fmha_dense",)},
+    "fmha_dense_long_gfx950": {},
+    "fmha_varlen_fwd": {"sources": ("kernels/fmha_varlen",)},
+    "fmha_batch_prefill_fwd": {
+        "sources": ("kernels/fmha_batch_prefill", "kernels/fmha_dense"),
+    },
     "flash_attn_fp8_gfx950": {
         "sources": ("kernels/fmha_gfx950",),
     },
@@ -545,6 +556,22 @@ AOT_CACHES = {
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
     },
+    # Muse fp8_extend: D64 shuffled page 16/64, full/SW, gate.
+    "muse_attn_fp8_d64": {
+        "sources": (
+            "kernels/fp8_extend_muse.py",
+            "kernels/muse_extend_reduce.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
+    "muse_balanced_verify": {
+        "sources": (
+            "kernels/muse_balanced_verify.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
 }
 
 # The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
@@ -558,6 +585,8 @@ AOT_CACHES = {
 # * ``table``: the ``AITER_CONFIGS`` attribute naming the tuned table it
 #   replays the rows of. Without one it replays its own job list, which has
 #   jobs for ``archs`` (kernel families) only.
+# * ``shapes_env``: only replay automatically on a miss when the model
+#   supplies shapes. Explicit warm-up can still build the module defaults.
 # * ``jit``: it fills FlyDSL's own cache, for an op that has no AOT cache; the
 #   op asks for it itself.
 WARM_UP_MODULES = {
@@ -574,6 +603,16 @@ WARM_UP_MODULES = {
         "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
     },
     "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},
+    "fmha": {
+        "caches": (
+            "fmha_dense_fwd",
+            "fmha_dense_long_gfx950",
+            "fmha_varlen_fwd",
+            "fmha_batch_prefill_fwd",
+        ),
+        "archs": ("gfx942", "gfx950"),
+        "shapes_env": "AITER_FLYDSL_AOT_FMHA_SHAPES",
+    },
     "fmha_fp8": {"caches": ("flash_attn_fp8_gfx950",), "archs": ("gfx950",)},
     "conv": {
         "caches": (
@@ -592,4 +631,8 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "muse_attention": {
+        "caches": ("muse_attn_fp8_d64", "muse_balanced_verify"),
+        "archs": ("gfx950",),
+    },
 }

@@ -150,6 +150,16 @@ def test_mxfp4_swiglu_does_not_reroute_to_unsupported_a16w4(kwargs):
     ],
 )
 def test_mxfp4_swiglu_fallback_matches_weight_layout(q_dtype_a, gate_mode, want):
+    if (
+        q_dtype_a == dtypes.fp8
+        and gate_mode == GateMode.SEPARATED
+        and fused_moe_module.get_gfx_runtime() == "gfx950"
+    ):
+        # FlyDSL's fp8 stage 1 reads gate/up interleaved only, and CK-Tile builds
+        # no fp8 split-K.
+        with pytest.raises(ValueError, match="gate/up-interleaved preshuffled w1"):
+            _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
+        return
     meta = _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
     assert _stage_backend(meta.stage2) == want
 
@@ -369,6 +379,10 @@ def test_padded_stage1_writes_the_columns_stage2_reads(
             0,
             pad,
             is_shuffled=True,
+            # The fp8 stage 1s here read gate and up interleaved only.
+            gate_mode=(
+                GateMode.INTERLEAVE if q_dtype_a == dtypes.fp8 else GateMode.SEPARATED
+            ),
             opus_weights_shuffled=True,
         )
     finally:
