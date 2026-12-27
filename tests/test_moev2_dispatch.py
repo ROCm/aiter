@@ -6931,9 +6931,18 @@ def test_asm_1stage_param_space_lists_the_tables_legacy_does_not_time(monkeypatc
         _fmoe_problem(quant=QuantType.per_1x128, arch="gfx942")
     )
     a16 = "_ZN5aiter60fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_flat_pf3E"
+    emsort = (
+        "_ZN5aiter62fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_emsort_16x128_pf3E"
+    )
     bf16_only = "_ZN5aiter55fmoe_bf16_a16_blockscaleFp8_g1u1_vs_silu_1tg_16x128_pf3E"
     listed = {(p["kernel"], p["block_m"], p["xbf16"], p["flat"]) for p in gfx942}
-    assert {(a16, 1, False, 1), (a16, 1, True, 1), (bf16_only, 16, True, 0)} <= listed
+    assert {
+        (a16, 1, True, 1),
+        (emsort, 16, True, 2),
+        (bf16_only, 16, True, 0),
+    } <= listed
+    # The fp8 table lists the two FLAT ones too, but they read bf16 X.
+    assert not {(a16, 1, False, 1), (emsort, 16, False, 2)} & listed
     assert (bf16_only, 16, False, 0) not in listed
     fp4_in = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, input_dtype=dtypes.fp4x2)
     assert {p["flat"] for p in one_stage.param_space(fp4_in)} == {0, post_reduce}
