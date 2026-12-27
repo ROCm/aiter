@@ -974,6 +974,12 @@ class _CompactDispatch(_Dispatch):
                 if blocks == 6 and 0 < int(token_count) <= 8192:
                     # Preserve the accepted K010 b6 staging specialization.
                     route_bound = 6 * 8192
+                elif (blocks == 11 and self.compact.max_routes == 98304
+                      and 10 * 8192 < int(token_count) * 6 <= 11 * 8192):
+                    # K020: actual b11 dispatch bounds all active routes by
+                    # 90112. Keep external capacity, packed tok_map scratch,
+                    # plan/barrier owners and the complete 15-field ABI.
+                    route_bound = 11 * 8192
                 elif blocks == 2 and int(token_count) in (1408, 1536, 2304):
                     # K031's complete real-shape set has <=13824 routes.
                     # Only LDS staging is bounded; all external capacities,
