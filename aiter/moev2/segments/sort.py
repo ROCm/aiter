@@ -33,6 +33,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 
 import functools
 import os
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -1005,12 +1006,44 @@ def _empty_bf16(device):
     return torch.empty((0,), dtype=dtypes.bf16, device=device)
 
 
+def fp4_sort_scratch(
+    stage2: Callable,
+    ids: torch.Tensor,
+    model_dim: int,
+    dtype: torch.dtype,
+    num_local_tokens: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Let the ordinary Opus sort zero a small A4W4 or A8W4 reduction buffer.
+
+    A separate route check costs more than the writes up to 1 MiB on gfx950.
+    The sort clears only local tokens, so leave padded calls to the row check.
+    """
+    if (
+        _USE_CK_MOE_SORTING
+        or _USE_FLYDSL_MOE_SORTING
+        or num_local_tokens is not None
+        or not 0 < ids.numel() * model_dim * dtype.itemsize <= 1 << 20
+    ):
+        return None
+    from .flydsl import _flydsl_stage2_wrapper, _flydsl_v2_stage2_wrapper
+
+    if getattr(stage2, "func", stage2) not in (
+        _flydsl_stage2_wrapper,
+        _flydsl_v2_stage2_wrapper,
+    ):
+        return None
+    return torch.empty(
+        (ids.shape[0], ids.shape[1] * model_dim), dtype=dtype, device=ids.device
+    )
+
+
 class Sorted(NamedTuple):
     """`run.values["sorted"]`: the sort's routing. `topk_ids`: the ids the stages read
     (the rank-local ones where the sort wrote them); `moe_buf`: the sort's output buffer
     (empty where no stage accumulates into it); `m_indices`, `reverse_sorted`: the
     auxiliary outputs of `sort.aux`; `out`: the buffer the plan writes its output into
-    (`_sorted` sets it)."""
+    (`_sorted` sets it). For small A4W4 and A8W4 reductions `moe_buf` holds
+    `zeroed_routes` instead of the final output."""
 
     ids: torch.Tensor
     weights: torch.Tensor
@@ -1021,6 +1054,7 @@ class Sorted(NamedTuple):
     m_indices: torch.Tensor | None = None
     reverse_sorted: torch.Tensor | None = None
     out: torch.Tensor | None = None
+    zeroed_routes: torch.Tensor | None = None
 
 
 def call_params(run) -> tuple[bool, bool]:
@@ -1044,7 +1078,7 @@ def _sorted(run, routing):
     if run.after_sort is not None and not run.done:
         run.after_sort()
     out = routing.moe_buf
-    if two_stage and out.numel() == 0:
+    if two_stage and (out.numel() == 0 or routing.zeroed_routes is not None):
         out = (
             c["output"]
             if c["output"] is not None
@@ -1125,6 +1159,20 @@ class Sort(Segment):
     def execute(self, run, params):
         c = run.c
         route_reduce, local_topk_ids = call_params(run)
+        scratch = None
+        if (
+            route_reduce
+            and run.q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
+            and c["w1"].dtype == dtypes.fp4x2
+            and c.args.get("comm_fused") is None
+        ):
+            scratch = fp4_sort_scratch(
+                run.metadata.stage2,
+                c["topk_ids"],
+                c.model_dim,
+                c.dtype,
+                c["num_local_tokens"],
+            )
         sorting_ret = self.run(
             c["topk_ids"],
             c["topk_weight"],
@@ -1135,8 +1183,8 @@ class Sort(Segment):
             c["expert_mask"],
             c["num_local_tokens"],
             c["moe_sorting_dispatch_policy"],
-            c["output"],
-            accumulate=not route_reduce,
+            scratch if scratch is not None else c["output"],
+            accumulate=not route_reduce or scratch is not None,
             return_local_topk_ids=local_topk_ids,
         )
         sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
@@ -1151,6 +1199,7 @@ class Sort(Segment):
                 num_valid_ids,
                 sorting_ret[5] if local_topk_ids else c["topk_ids"],
                 moe_buf,
+                zeroed_routes=scratch,
             ),
         )
 
