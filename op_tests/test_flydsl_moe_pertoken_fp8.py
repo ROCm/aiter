@@ -11,7 +11,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import moe_sorting
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_kernels import (
     flydsl_moe_stage1,
     flydsl_moe_stage2,
@@ -20,8 +20,10 @@ from aiter.ops.flydsl.moe_kernels import (
 from aiter.ops.shuffle import shuffle_weight
 
 _GFX950 = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_gfx_runtime() != "gfx950",
-    reason="the per_Token fp8 kernels target gfx950",
+    not torch.cuda.is_available()
+    or get_gfx_runtime() != "gfx950"
+    or get_cu_num() != 256,
+    reason="the per_Token fp8 kernels target gfx950 with 256 CUs",
 )
 
 
@@ -155,7 +157,23 @@ def _strided_scale(scale):
     return torch.stack((scale, torch.zeros_like(scale)), -1)[..., 0]
 
 
-def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None):
+def _record_compile(monkeypatch, stage):
+    """Observe the actual specialization while running the real kernel."""
+    from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage as kernels
+
+    name = f"compile_mixed_moe_gemm{stage}"
+    compile_kernel = getattr(kernels, name)
+    options = {}
+
+    def record(**kwargs):
+        options.update(kwargs)
+        return compile_kernel(**kwargs)
+
+    monkeypatch.setattr(kernels, name, record)
+    return options
+
+
+def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None, weights=None):
     """silu(X @ W_gate.T) * (X @ W_up.T) of each route, in fp32; `limit` bounds the
     gate from above and the up value on both sides first (runtime swiglu_limit)."""
     a = a1.to(torch.float32) * a1_scale.view(-1, 1)
@@ -164,6 +182,8 @@ def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None):
     out = torch.empty(a1.shape[0], topk_ids.shape[1], inter, device=a1.device)
     for s in range(topk_ids.shape[1]):
         y = torch.einsum("tk,tnk->tn", a, w[topk_ids[:, s].long()])
+        if weights is not None:
+            y *= weights[:, s, None]
         gate, up = y[:, :inter], y[:, inter:]
         if limit is not None:
             gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
@@ -173,18 +193,33 @@ def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None):
 
 @_GFX950
 @pytest.mark.parametrize(
-    "token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave",
+    "token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave, schedule",
     [
-        (5, 1024, 256, 16, 4, 32, 64, 1),
-        (37, 1024, 384, 16, 4, 32, 128, 1),  # partial last M tile, 128-aligned N
-        (160, 768, 256, 8, 3, 64, 128, 1),
-        (300, 1024, 512, 16, 4, 32, 64, 2),  # K split across waves
+        (5, 1024, 256, 16, 4, 32, 64, 1, "_pt_n16"),
+        (37, 1024, 384, 16, 4, 32, 128, 1, None),
+        (160, 768, 256, 8, 3, 64, 128, 1, None),
+        (300, 1024, 512, 16, 4, 32, 64, 2, None),
+        (2, 1024, 512, 24, 9, 32, 64, 1, "_pt_split_tokens"),
+        (4, 1024, 512, 40, 9, 32, 64, 1, "_pt_prefetch"),
+        (3, 896, 384, 8, 2, 32, 64, 1, "_pt_k128"),
+        (5, 384, 256, 16, 4, 32, 64, 2, None),  # pad K to 512 before splitting
     ],
 )
 @pytest.mark.parametrize("swiglu_limit", [None, 1.0])
 def test_per_token_stage1_matches_reference(
-    token, model_dim, inter_dim, experts, topk, tile_m, tile_n, k_wave, swiglu_limit
+    monkeypatch,
+    token,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    tile_m,
+    tile_n,
+    k_wave,
+    schedule,
+    swiglu_limit,
 ):
+    options = _record_compile(monkeypatch, 1)
     torch.manual_seed(0)
     dev = "cuda"
     a1_f = torch.randn(token, model_dim, device=dev)
@@ -199,10 +234,12 @@ def test_per_token_stage1_matches_reference(
     topk_weights, topk_ids = torch.topk(torch.softmax(score, -1), topk, dim=-1)
     topk_ids = topk_ids.to(dtypes.i32)
     topk_weights = topk_weights.to(dtypes.fp32)
-    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
-        topk_ids, topk_weights, experts, model_dim, dtypes.bf16, tile_m
+    weighted = schedule == "_pt_k128"
+    dtype = dtypes.fp16 if weighted else dtypes.bf16
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+        topk_ids, topk_weights, experts, model_dim, dtype, tile_m
     )
-    out = torch.zeros(token, topk, inter_dim, dtype=dtypes.bf16, device=dev)
+    out = torch.full((token, topk, inter_dim), torch.nan, dtype=dtype, device=dev)
     flydsl_moe_stage1(
         a=a1,
         w1=shuffle_weight(w1, (16, 16)),
@@ -216,8 +253,9 @@ def test_per_token_stage1_matches_reference(
         tile_k=256,
         a_dtype="fp8",
         b_dtype="fp8",
-        out_dtype="bf16",
+        out_dtype="f16" if dtype == dtypes.fp16 else "bf16",
         act="silu",
+        sorted_weights=sorted_weights if weighted else None,
         w1_scale=w1_scale,
         a1_scale=a1_scale,
         use_async_copy=True,
@@ -225,10 +263,18 @@ def test_per_token_stage1_matches_reference(
         swiglu_limit=swiglu_limit,
         per_token=True,
     )
-    ref = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, swiglu_limit)
+    assert options["per_token"]
+    if schedule:
+        assert options.get(schedule), options
+    if model_dim % 256 and k_wave > 1:
+        assert options["model_dim"] == 512
+    weights = topk_weights if weighted else None
+    ref = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, swiglu_limit, weights)
     if swiglu_limit is not None:
         # The limit binds: without it the largest output is well above it.
-        unclamped = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids)
+        unclamped = _reference_stage1(
+            a1, a1_scale, w1, w1_scale, topk_ids, weights=weights
+        )
         assert unclamped.abs().max() > 2 * ref.abs().max()
     got = out.to(torch.float32)
     assert torch.isfinite(got).all()
@@ -254,6 +300,7 @@ def _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):
 @pytest.mark.parametrize(
     "token, model_dim, inter_dim, experts, topk, tile_m, tile_k, sort_block_m",
     [
+        (2, 3072, 256, 16, 8, 32, 256, 0),  # fused route reduction
         (5, 1024, 384, 16, 4, 32, 128, 0),  # inter_dim only 128-aligned
         (37, 1024, 512, 16, 4, 32, 256, 0),  # partial last M tile
         (160, 768, 256, 8, 3, 64, 256, 0),
@@ -272,6 +319,8 @@ def test_per_token_stage2_matches_reference(
     tile_k,
     sort_block_m,
 ):
+    options = _record_compile(monkeypatch, 2)
+    monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", "0")
     if tile_k == 128:
         monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     torch.manual_seed(0)
@@ -290,11 +339,16 @@ def test_per_token_stage2_matches_reference(
     topk_weights, topk_ids = torch.topk(torch.softmax(score, -1), topk, dim=-1)
     topk_ids = topk_ids.to(dtypes.i32)
     topk_weights = topk_weights.to(dtypes.fp32)
+    if token == 2:
+        # One token repeats an expert, the other keeps every slot.
+        topk_ids[0, 1] = topk_ids[0, 0]
 
     block_m = sort_block_m or tile_m
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, out = moe_sorting(
         topk_ids, topk_weights, experts, model_dim, dtypes.bf16, block_m
     )
+    if mode == "reduce":
+        out.fill_(torch.nan)
     flydsl_moe_stage2(
         inter_states=a2,
         w2=shuffle_weight(w2, (16, 16)),
@@ -316,6 +370,19 @@ def test_per_token_stage2_matches_reference(
         sort_block_m=sort_block_m,
         per_token=True,
     )
+    assert options["per_token"]
+    assert options.get("_pt_reduce_tokens", 0) == (
+        2 if mode == "reduce" and token == 2 else 0
+    )
+    if token == 2:
+        # Opus sorting keeps one of the two routes. Either slot can win.
+        encoded = torch.arange(token, device=dev)[:, None] | (
+            torch.arange(topk, device=dev) << 24
+        )
+        live_ids = sorted_ids[: num_valid_ids[0].item()]
+        live = (encoded[..., None] == live_ids).any(-1)
+        assert live[0, :2].sum() == 1 and live[0, 2:].all() and live[1].all()
+        topk_weights = topk_weights * live
     ref = _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights)
     got = out.to(torch.float32)
     assert torch.isfinite(got).all()
@@ -401,3 +468,7 @@ def test_untuned_default_names_follow_output_dtype():
     assert fp16[:2] == tuple(name.replace("_bf16_", "_f16_") for name in bf16[:2])
     for name in fp16[:2]:
         assert get_flydsl_kernel_params(name)["out_dtype"] == "f16"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
