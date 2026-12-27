@@ -471,12 +471,10 @@ def inspect_ci(api: GitHub, head_sha: str) -> dict[str, str]:
     return states
 
 
-def inspect_heavy_ci(api: GitHub, number: int, head_sha: str) -> str:
-    state, description, _, evaluated_sha = heavy_ci.evaluate_status(api, number)
-    # The evaluator reads the pull request again; a push in between is a new head
-    # with its own review run, so nothing is concluded for this one.
-    if evaluated_sha != head_sha:
-        return "pending"
+def inspect_heavy_ci(
+    api: GitHub, number: int, pr: dict[str, Any], files: list[dict[str, Any]]
+) -> str:
+    state, description, _, _ = heavy_ci.evaluate_pull(api, number, pr, files)
     if state == "success":
         return "passed"
     if state == "failure":
@@ -530,8 +528,8 @@ def evaluate(
         ci = {name: "unavailable" for name in REQUIRED_CHECKS}
         ci_unavailable = True
     try:
-        ci[HEAVY_CI] = inspect_heavy_ci(heavy_ci_api or api, number, head_sha)
-    except APIError:
+        ci[HEAVY_CI] = inspect_heavy_ci(heavy_ci_api or api, number, pr, files)
+    except (APIError, heavy_ci.APIError):
         ci[HEAVY_CI] = "unavailable"
         ci_unavailable = True
     result = Result(

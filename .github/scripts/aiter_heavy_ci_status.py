@@ -294,6 +294,13 @@ def evaluate_triton_runs(
 def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     pr = api.request(f"pulls/{number}")
     files = api.pages(f"pulls/{number}/files")
+    return evaluate_pull(api, number, pr, files)
+
+
+def evaluate_pull(
+    api: GitHub, number: int, pr: dict[str, Any], files: list[dict[str, Any]]
+) -> tuple[str, str, str, str]:
+    """The status of a pull request the caller already read, with its files."""
     paths = [item.get("filename") or "" for item in files]
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
     pr_url = pr.get("html_url") or ""
