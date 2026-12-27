@@ -15,13 +15,14 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections import defaultdict
 
 import flydsl.expr as fx
 import torch
 
 from aiter import ActivationType
 
-from ..tensor_shim import NULL_PTR, _run_compiled, ptr_arg
+from ..tensor_shim import _run_compiled, ptr_arg
 from .arena import _align_up
 from .config import _WAVE_SIZE
 
@@ -387,8 +388,8 @@ class _Stage1Fusion:
         self.ctl = None
         self.ticket_span = 0
         self.launches: dict = {}
-        self.precompiled: set = set()
-        self.precompiled_shared: dict = {}
+        self.precompiled = defaultdict(set)  # Local step keys per shared W1 shape.
+        self._synchronized = set()  # Common step keys across all ranks.
         self._packed_sc = None
 
     def arm(self) -> None:
@@ -644,7 +645,6 @@ class _Stage1Fusion:
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
         producers, block_runs = self._variant(tokens)
-        shared_up = self._shared_spec(shared_experts, tile_m, producers)
         # The domain queues hand each IOD domain half the n-tiles; with an odd
         # count a placed W1 is still read placed, in the global order.
         inter = self.d.config.geometry.inter_dim
@@ -664,13 +664,19 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
-            shared_up,
             tdm_as_in_prologue,
             xcc_queues,
             iod_loc,
             loc_queues,
             loc_static,
         )
+        shared_up = ()
+        if shared_experts is not None:
+            occupancy = _S1F_VARIANTS[tile_m][1]
+            shared_up = shared_experts.gate_up_spec(
+                occupancy, workers=occupancy * self.cu - producers, tokens=tokens
+            )
+            key += (shared_up,)
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
@@ -731,13 +737,12 @@ class _Stage1Fusion:
             ).view(torch.int32)
         return self._packed_sc
 
-    def _variant_tokens(self):
-        """One token count per distinct launch, in the same order for startup
-        and the first collective: the producer variant and, for a placed W1,
-        the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
+    def _variant_tokens(self, shared_experts=None):
+        """Cover producer, placed W1 and gate/up variants for the full capacity."""
+        compact_rows = shared_experts.compact_rows if shared_experts is not None else -1
         reps = {}
         for n in range(self.d.config.max_tokens_per_rank + 1):
-            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS, n <= compact_rows)
             reps.setdefault(key, n)
         return sorted(reps.values())
 
@@ -754,15 +759,7 @@ class _Stage1Fusion:
         placed = il.mode() and il.supported(n, k) and il.fits(e, n, k)
         return il.GROUP if placed else 0
 
-    def _shared_spec(self, shared_experts, tile, producers):
-        if shared_experts is None:
-            return ()
-        occupancy = _S1F_VARIANTS[tile][1]
-        return shared_experts.spec(
-            1, occupancy, workers=occupancy * self.cu - producers
-        )
-
-    def preload(self, shared_experts=None):
+    def preload(self):
         """Compile each reachable launch locally, without touching peer memory.
 
         The first eager collective still runs on every rank. Keeping it separate
@@ -802,23 +799,18 @@ class _Stage1Fusion:
             1,
             0,
             7.0,
-            *(
-                (NULL_PTR,) * 6
-                if shared_experts is None
-                else tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
-            ),
             fx.Stream(torch.cuda.current_stream()),
         )
         stage1_act = 2 if act == ActivationType.Swiglu else 1
         keys = {(t, stage1_act, q, b, ap, loc) for t, q, b, ap in self.launch_keys}
-        self._precompile(keys, lambda tile, group: args, shared_experts)
+        self._precompile(keys, lambda tile, group: args)
 
     def _precompile(self, keys, launch_args, shared_experts=None):
         """Compile locally. Even a zero-token S1F launch advances the peer
         generation, so a rank-local cache miss must never launch or barrier."""
         from ..tensor_shim import _compile_only
 
-        tokens = self._variant_tokens()
+        tokens = self._variant_tokens(shared_experts)
         for tile, act, q, b, ap, loc in sorted(keys):
             args = launch_args(tile, loc)
             spec = self._spec(args)
@@ -960,6 +952,17 @@ class _Stage1Fusion:
 
         loc_phase, _, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
 
+        shared_ptrs = ()
+        if shared_experts is not None:
+            shared_ptrs = (
+                ptr_arg(shared_experts.a2),
+                ptr_arg(shared_experts.x),
+                ptr_arg(shared_experts.w1),
+                ptr_arg(shared_experts.x_scale),
+                ptr_arg(shared_experts.w1_scale),
+                ptr_arg(shared_experts.a2_scale),
+            )
+
         def launch_args(tile, iod_group):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
             # Only compile-only can ask for the placed variant without a
@@ -985,11 +988,7 @@ class _Stage1Fusion:
                 int(contiguous_m),
                 tokens,
                 float(swiglu_limit),
-                *(
-                    tuple(ptr_arg(tensor) for tensor in shared_experts.buffers(1))
-                    if shared_experts is not None
-                    else (NULL_PTR,) * 6
-                ),
+                *shared_ptrs,
                 fx.Stream(stream),
             )
 
@@ -1004,11 +1003,9 @@ class _Stage1Fusion:
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
-        precompiled = self.precompiled
-        if shared_experts is not None:
-            shared_key = (shared_experts.w1.shape, shared_experts.x.shape[0] <= 64)
-            precompiled = self.precompiled_shared.setdefault(shared_key, set())
-        if not keys <= precompiled and (not torch.cuda.is_current_stream_capturing()):
+        shape = shared_experts.w1.shape if shared_experts is not None else None
+        precompiled = self.precompiled[shape]
+        if not keys <= precompiled and not torch.cuda.is_current_stream_capturing():
             groups = (0, GROUP) if loc or self._w1_placed_guess() else (0,)
             missing = keys - precompiled
             self._precompile(
@@ -1016,7 +1013,11 @@ class _Stage1Fusion:
                 launch_args,
                 shared_experts,
             )
-            self.d.res.arena._communicator.barrier()
+            # A local shape change can require compilation on just one rank.
+            # Only common step keys may introduce a collective.
+            if not keys <= self._synchronized:
+                self.d.res.arena._communicator.barrier()
+                self._synchronized.update(keys)
             precompiled.update(keys)
         launch = self._launcher(
             tile_m=align_m,

@@ -235,7 +235,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         has_bias = _BIAS_MODE[bias.dtype]
     else:
         raise TypeError(f"bias must be bf16, fp32 or fp16, got {bias.dtype}")
-    bias_ptr = ptr_arg(bias) if bias is not None else ptr_arg(a)
     # These arguments only supply base addresses. Pass pointers below so large
     # buffers do not cross the C ABI with signed 32-bit tensor dimensions.
     quant_scale_tensor = out if quant_scale is None else quant_scale
@@ -266,12 +265,6 @@ def flydsl_grouped_gemm_a8w4_masked(
     persistent_workers = resolve_persistent_workers(stage, persistent_workers)
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
-    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
-    sync = (
-        stage2_scatter.gemm2_combine_sync
-        if shared is not None and persistent_workers
-        else None
-    )
     defer_output_store_wait = int(defer_output_store_wait)
     mma_prio = int(mma_prio)
     if any(
@@ -366,7 +359,6 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"{stage2_scatter.combine_quant_bits} needs N % {n_align} == 0 to "
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
-    ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
@@ -413,25 +405,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         b_placed,
         loc_sched,
     )
-    # GEMM2 knows its routed LDS budget only while building the kernel.
-    shared_spec = (
-        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
-        if shared is not None
-        else ()
-    )
-    shared_args = (
-        tuple(ptr_arg(tensor) for tensor in shared.buffers(2)[:5])
-        if shared is not None
-        else (NULL_PTR,) * 5
-    )
-    sync_spec = ()
-    sync_args = (NULL_PTR, NULL_PTR)
-    if sync is not None:
-        sync_spec = (int(sync.rank), int(sync.barrier_offset))
-        sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
-    expert_tile_map_ptr = ptr_arg(
-        m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
-    )
     moe_spec = (
         int(expert_tile_m or tile_m),
         int(m_expert_tile_map is not None),
@@ -442,39 +415,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    launcher = launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
-    launch_args = (
-        ptr_arg(out, out_dtype),
-        ptr_arg(a),
-        ptr_arg(w),
-        ptr_arg(a_scales, fx.Int32),
-        ptr_arg(w_scales, fx.Int32),
-        contiguous_m,
-        stream,
-        N,
-        *gemm_spec,
-        ptr_arg(m_tile_map),
-        *route_spec,
-        bias_ptr,
-        float(swiglu_limit),
-        *quant_spec,
-        ptr_arg(quant_scale_tensor),
-        *tdm_spec,
-        *ep_spec,
-        ptr_arg(ep_row_map_tensor, fx.Int32),
-        float(situ_beta),
-        float(situ_linear_beta),
-        *layout_spec,
-        ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
-        loc_group or 1,
-        expert_tile_map_ptr,
-        *moe_spec,
-        shared_spec,
-        *shared_args,
-        fx.Int32(shared.x.shape[0] if shared is not None else 0),
-        sync_spec,
-        *sync_args,
-    )
     specialization_key = (
         gemm_spec,
         route_spec,
@@ -484,10 +424,74 @@ def flydsl_grouped_gemm_a8w4_masked(
         layout_spec,
         loc_group,
         moe_spec,
-        shared_spec,
-        sync_spec,
     )
-    _run_compiled(launcher, *launch_args, specialization_key=specialization_key)
+    shared_args = ()
+    sync = None
+    if enable_ep_scatter and stage2_scatter.shared_gemm2 is not None:
+        from .kernels.shared_expert_gfx1250 import launch_shared_gemm2_ep
+
+        launcher = launch_shared_gemm2_ep()
+        shared, sync = stage2_scatter.shared_gemm2
+        if not persistent_workers or cluster_m != 1:
+            sync = None
+        if sync is not None:
+            sync_spec = (int(sync.rank), int(sync.barrier_offset))
+            sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
+        else:
+            sync_spec = ()
+            sync_args = (NULL_PTR, NULL_PTR)
+        shared_args = (
+            shared.down_specs,
+            ptr_arg(shared.output),
+            ptr_arg(shared.a2),
+            ptr_arg(shared.w2),
+            ptr_arg(shared.a2_scale),
+            ptr_arg(shared.w2_scale),
+            shared.x.shape[0],
+            sync_spec,
+            *sync_args,
+        )
+        specialization_key += (shared.down_specs, sync_spec)
+    else:
+        launcher = (
+            launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
+        )
+    # Optional buffers can alias existing arguments within this launch.
+    a_ptr = ptr_arg(a)
+    tile_map_ptr = ptr_arg(m_tile_map)
+    row_map = out if ep_row_map is None else ep_row_map
+    phase = out if loc_phase is None else loc_phase
+    row_map_ptr = ptr_arg(row_map, fx.Int32)
+    _run_compiled(
+        launcher,
+        ptr_arg(out, out_dtype),
+        a_ptr,
+        ptr_arg(w),
+        ptr_arg(a_scales, fx.Int32),
+        ptr_arg(w_scales, fx.Int32),
+        contiguous_m,
+        stream,
+        N,
+        *gemm_spec,
+        tile_map_ptr,
+        *route_spec,
+        a_ptr if bias is None else ptr_arg(bias),
+        float(swiglu_limit),
+        *quant_spec,
+        ptr_arg(quant_scale_tensor),
+        *tdm_spec,
+        *ep_spec,
+        row_map_ptr,
+        float(situ_beta),
+        float(situ_linear_beta),
+        *layout_spec,
+        row_map_ptr if phase is row_map else ptr_arg(phase, fx.Int32),
+        loc_group or 1,
+        tile_map_ptr if m_expert_tile_map is None else ptr_arg(m_expert_tile_map),
+        *moe_spec,
+        *shared_args,
+        specialization_key=specialization_key,
+    )
     if sync is not None:
         sync.consumed = True
     return out

@@ -6,6 +6,8 @@
 import functools
 import os
 from collections import namedtuple
+from collections.abc import Callable
+from copy import deepcopy
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -23,6 +25,7 @@ from ..iod_locality import domain_tile, schedule_run
 from .buffer_ops import buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
+    SCOPE_SYS,
     batched_silu_swiglu,
     batched_situv2,
     flush_lds_store,
@@ -56,7 +59,7 @@ from .quant_utils import (
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
-    NULL_PTR,
+    specialize,
 )
 
 # Toggle for the amdgpu-expert-scheduling-mode compile hint of this kernel
@@ -66,8 +69,15 @@ AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE = bool(
     int(os.environ.get("AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE", "1"))
 )
 
+GEMM_COMPILE_HINTS = {
+    "llvm_options": {
+        "amdgpu-expert-scheduling-mode": AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE,
+        "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
+        "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+    }
+}
+
 # FlyDSL 0.5 moved the register-placement API into rocdl.experimental.
-SCOPE_SYS = 3 << 3
 sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
@@ -3367,8 +3377,26 @@ def build_gemm_a8w4_tdm_task(
     return gemm_task, block, _kname, cluster_m, layout
 
 
+@specialize(
+    compile_hints=GEMM_COMPILE_HINTS,
+    routed={
+        "shared_down": (),
+        "arg_shared_out": None,
+        "arg_shared_a": None,
+        "arg_shared_b": None,
+        "arg_shared_sa": None,
+        "arg_shared_sb": None,
+        "shared_rows": 0,
+        "gemm2_combine_sync": (),
+        "arg_sync_state": None,
+        "arg_sync_phase": None,
+        "build_shared_task": None,
+        "shared_occupancy_for_routed": None,
+        "combine_sync": None,
+    },
+)
 @flyc.jit
-def launch_gemm_a8w4_tdm(
+def _launch_gemm_a8w4_tdm(
     arg_c: fx.Pointer,
     arg_a: fx.Pointer,
     arg_b: fx.Pointer,
@@ -3435,31 +3463,24 @@ def launch_gemm_a8w4_tdm(
     ds_first_n: Constexpr[int] = -1,  # -1: per-shape HYPER_PARAMS default
     mma_prio: Constexpr[int] = 0,
     shared_down: Constexpr[tuple] = (),
-    arg_shared_out: fx.Pointer = NULL_PTR,
-    arg_shared_a: fx.Pointer = NULL_PTR,
-    arg_shared_b: fx.Pointer = NULL_PTR,
-    arg_shared_sa: fx.Pointer = NULL_PTR,
-    arg_shared_sb: fx.Pointer = NULL_PTR,
+    arg_shared_out: fx.Pointer = None,
+    arg_shared_a: fx.Pointer = None,
+    arg_shared_b: fx.Pointer = None,
+    arg_shared_sa: fx.Pointer = None,
+    arg_shared_sb: fx.Pointer = None,
     shared_rows: fx.Int32 = 0,
     gemm2_combine_sync: Constexpr[tuple] = (),
-    arg_sync_state: fx.Pointer = NULL_PTR,
-    arg_sync_phase: fx.Pointer = NULL_PTR,
+    arg_sync_state: fx.Pointer = None,
+    arg_sync_phase: fx.Pointer = None,
+    *,
+    build_shared_task: Callable | None,
+    shared_occupancy_for_routed: Callable | None,
+    combine_sync: Callable | None,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
-    Optional ``shared_down`` appends local FP8 down tasks. Pass an explicit
-    ``(M, N, K, tile_m, tile_n, tile_k, nb[, experts])``, or three such specs
-    prepared by SharedExperts for occupancy 1, 2 and 4. The routed LDS budget
-    selects which prepared spec to use. Supply all five
-    ``arg_shared_*`` buffers: BF16 output, row-major FP8 input, 16x16
-    preshuffled FP8 weights, row-major 1x32 input scales and raw 32x32 weight
-    scales (both E8M0 byte pointers). Both regular and persistent grids support
-    shared down with k_waves=1 and split-K=1 for shared.
-    The shared expert count must be >= 1. All
-    five buffers then have a contiguous leading expert dimension; each expert
-    receives its own FP8 activation from its gate/up stage, without dispatch.
-    M=0 in the spec takes the row count from the runtime ``shared_rows``
-    argument, reusing the same specialization across token counts.
+    ``shared_down`` holds the three occupancy specs from SharedExperts.
+    A zero M selects the live ``shared_rows`` on each graph replay.
     ``loc_sched`` (persistent, IOD-placed B): every workgroup of cluster b
     (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
     c the launch's rotation (``launch_rotation``); the cluster visits only
@@ -3557,24 +3578,18 @@ def launch_gemm_a8w4_tdm(
         assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
     # The cache key follows only this body's globals, not the kernel's below.
     _ = launch_rotation, domain_tile, loc_sel, unit_offsets
-    defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     if const_expr(bool(shared_down)):
-        from .shared_expert_gfx1250 import (
-            build_shared_task,
-            shared_occupancy_for_routed,
-        )
-
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
         shared_spec = shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
-        sm, sn, sk = shared_spec[:3]
+        spec_rows, shared_columns, shared_inner = shared_spec[:3]
         shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
             build_shared_task(
                 shared_spec,
-                m_warp=2 if shared_spec[3] == shared_spec[4] else m_warp,
-                n_warp=2 if shared_spec[3] == shared_spec[4] else n_warp,
+                m_warp=m_warp,
+                n_warp=n_warp,
                 lds_base=shared_lds,
                 occupancy=shared_occupancy,
             )
@@ -3583,44 +3598,52 @@ def launch_gemm_a8w4_tdm(
         _kname += f"_{shared_name}"
 
     if const_expr(gemm2_combine_sync):
-        from .mega_moe_gfx1250 import combine as combine_ops
-
-        if not enable_ep_scatter or not persistent_workers or cluster_m != 1:
+        if (
+            not shared_down
+            or not enable_ep_scatter
+            or not persistent_workers
+            or cluster_m != 1
+        ):
             raise ValueError(
-                "gemm2_combine_sync requires persistent EP scatter, cluster_m=1"
+                "gemm2_combine_sync requires persistent EP shared down with cluster_m=1"
             )
         _kname += "_combine_sync"
 
-    # Only the two entry points define the device ABI. Both inline this body.
-    def kernel_body(
-        arg_c,
-        arg_a,
-        arg_b,
-        arg_scale_a,
-        arg_scale_b,
-        arg_m_tile_map,
-        arg_bias,
-        arg_quant_scale,
-        arg_ep_row_map,
-        arg_loc_phase,
-        i32_m,
-        i32_n,
-        f32_swiglu_limit,
-        f32_situ_beta,
-        f32_situ_linear_beta,
-        arg_m_expert_tile_map,
-        arg_shared_out=None,
-        arg_shared_a=None,
-        arg_shared_b=None,
-        arg_shared_sa=None,
-        arg_shared_sb=None,
-        shared_m=None,
-        shared_n=None,
-        shared_k=None,
-        arg_sync_state=None,
-        arg_sync_phase=None,
+    # FlyDSL flattens tuples into device arguments. The routed path's
+    # empty tuple contributes no kernel parameters.
+    @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
+    def kernel(
+        arg_c: fx.Pointer,
+        arg_a: fx.Pointer,
+        arg_b: fx.Pointer,
+        arg_scale_a: fx.Pointer,
+        arg_scale_b: fx.Pointer,
+        arg_m_tile_map: fx.Pointer,
+        arg_bias: fx.Pointer,
+        arg_quant_scale: fx.Pointer,
+        arg_ep_row_map: fx.Pointer,
+        arg_loc_phase: fx.Pointer,
+        i32_m: fx.Int32,
+        i32_n: Constexpr[int],
+        f32_swiglu_limit: fx.Float32,
+        f32_situ_beta: fx.Float32,
+        f32_situ_linear_beta: fx.Float32,
+        arg_m_expert_tile_map: fx.Pointer,
+        shared_args,
     ):
         if const_expr(shared_down):
+            (
+                arg_shared_out,
+                arg_shared_a,
+                arg_shared_b,
+                arg_shared_sa,
+                arg_shared_sb,
+                shared_m,
+                shared_n,
+                shared_k,
+                arg_sync_state,
+                arg_sync_phase,
+            ) = shared_args
             arena = fx.SharedAllocator(static=False)
             arena.allocate(max(layout["arena"], shared_layout["arena"]))
             shared_lds[0] = arena.base_ptr
@@ -3652,17 +3675,26 @@ def launch_gemm_a8w4_tdm(
                 arg_m_expert_tile_map if direct_expert_map else 0,
             )
 
-        if const_expr(persistent_workers > 0):
-            # Read the live route extent on every graph replay. The grid is
-            # fixed, but workers only visit populated tiles. The stride is a
-            # multiple of cluster_n so multicast peers remain in lockstep.
-            map_ptr_type = fx.PointerType.get(
-                elem_ty=fx.Int32.ir_type,
-                address_space=fx.AddressSpace.Global,
-                alignment=4,
+        def run_shared(task_id):
+            shared_task(
+                arg_shared_out,
+                arg_shared_a,
+                arg_shared_b,
+                arg_shared_sa,
+                arg_shared_sb,
+                arg_shared_out,  # BF16 down has no output scale.
+                shared_m,
+                shared_n,
+                shared_k,
+                task_id,
             )
-            tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
-            rows = tile_map[n_experts - 1]
+
+        # Plain routed grids launch gemm_task directly. Both schedules here
+        # need the live row count on replay, not the capacity in i32_m.
+        map_ptr_type = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4)
+        tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
+        rows = tile_map[n_experts - 1]
+        if const_expr(persistent_workers > 0):
             if const_expr(loc_sched):
                 cid = fx.Int32(fx.block_idx.x) // cluster_n
                 xr = (cid + launch_rotation()) & 7
@@ -3681,8 +3713,10 @@ def launch_gemm_a8w4_tdm(
                         t, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
                     )
                     run_task(mu, nt, t != crank)
-                if const_expr(defer_output_store_wait_on):
-                    tdm_ops.tensor_wait(0)
+                if const_expr(shared_down):
+                    # An odd tail can give the domains different task counts.
+                    # All workers must agree on one coordinator and rotation.
+                    tasks = n_mu * n_nt // (2 * cluster_n)
             elif const_expr(persistent_contiguous_chunks):
                 tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
                 assert cluster_m == 1 and cluster_n == 1
@@ -3697,40 +3731,42 @@ def launch_gemm_a8w4_tdm(
                 worker_end = worker_start + worker_count
                 for task_id in range(worker_start, worker_end, 1):
                     run_task(task_id, rows, task_id != worker_start)
-                if const_expr(defer_output_store_wait_on):
-                    tdm_ops.tensor_wait(0)
             else:
                 tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
                 for task_id in range(fx.block_idx.x, tasks, persistent_workers):
                     run_task(task_id, rows, task_id != fx.block_idx.x)
-                if const_expr(defer_output_store_wait_on):
-                    tdm_ops.tensor_wait(0)
+            if const_expr(defer_output_store_wait):
+                tdm_ops.tensor_wait(0)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
-            if const_expr(gemm2_combine_sync):
-                combine_ops.combine_sync(
-                    fx.Int64(fx.ptrtoint(arg_sync_state)),
-                    persistent_workers,
-                    fx.Int64(ep_arena_handle),
-                    fx.Int64(fx.ptrtoint(arg_sync_phase)),
-                    gemm2_combine_sync[0],
-                    ep_world_size,
-                    gemm2_combine_sync[1],
-                    tasks % persistent_workers,
-                    block,
-                )
             if const_expr(shared_down):
-                # Routed output may outlive its task when waits are deferred.
-                # The waits above drain it; every wave must rendezvous before
-                # the FP8 task reuses the same arena with a different layout.
-                shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 # Start shared work at the first worker with fewer routed tiles.
                 shared_offset = tasks % persistent_workers
+                if const_expr(gemm2_combine_sync):
+                    combine_sync(
+                        fx.Int64(fx.ptrtoint(arg_sync_state)),
+                        persistent_workers,
+                        fx.Int64(ep_arena_handle),
+                        fx.Int64(fx.ptrtoint(arg_sync_phase)),
+                        gemm2_combine_sync[0],
+                        ep_world_size,
+                        gemm2_combine_sync[1],
+                        shared_offset,
+                        block,
+                    )
+                else:
+                    # Without combine_sync, fence the shared LDS arena here.
+                    workgroup_barrier()
+                shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 shared_worker = (
                     fx.block_idx.x + persistent_workers - shared_offset
                 ) % persistent_workers
                 shared_stride = persistent_workers
-                if const_expr(gemm2_combine_sync and persistent_workers > 1):
+                if const_expr(cluster_m > 1):
+                    # The IOD grid has cluster_m workers per x coordinate.
+                    shared_worker = shared_worker * cluster_m + fx.block_idx.y
+                    shared_stride *= cluster_m
+                if const_expr(bool(gemm2_combine_sync) and persistent_workers > 1):
                     # One light worker joins routed arrivals and handles peers.
                     # Other workers start local FP8 work as soon as their own
                     # routed stores finish. Kernel completion joins both paths.
@@ -3738,32 +3774,10 @@ def launch_gemm_a8w4_tdm(
                         shared_tasks, shared_worker - 1
                     )
                     shared_stride = persistent_workers - 1
-                elif const_expr(not gemm2_combine_sync):
-                    workgroup_barrier()
                 for shared_task_id in range(shared_worker, shared_tasks, shared_stride):
-                    shared_task(
-                        arg_shared_out,
-                        arg_shared_a,
-                        arg_shared_b,
-                        arg_shared_sa,
-                        arg_shared_sb,
-                        arg_shared_out,
-                        shared_m,
-                        shared_n,
-                        shared_k,
-                        shared_task_id,
-                    )
-        elif const_expr(shared_down):
-            # Place shared work after populated routed tiles, so padding CTAs
-            # do not delay it past the last routed scatters. Keep i32_m as the
-            # descriptor capacity and read the live extent on every replay.
-            map_ptr_type = fx.PointerType.get(
-                elem_ty=fx.Int32.ir_type,
-                address_space=fx.AddressSpace.Global,
-                alignment=4,
-            )
-            tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
-            rows = tile_map[n_experts - 1]
+                    run_shared(shared_task_id)
+        else:
+            # Append shared tiles to the populated routed grid, before padding.
             routed_x = ceildiv(ceildiv(rows, tile_m), cluster_m) * ceildiv(
                 i32_n, tile_n
             )
@@ -3778,116 +3792,7 @@ def launch_gemm_a8w4_tdm(
                 slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
                 shared_tiles = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 if slab < shared_tiles:
-                    shared_task(
-                        arg_shared_out,
-                        arg_shared_a,
-                        arg_shared_b,
-                        arg_shared_sa,
-                        arg_shared_sb,
-                        arg_shared_out,
-                        shared_m,
-                        shared_n,
-                        shared_k,
-                        slab,
-                    )
-        else:
-            run_task(fx.block_idx.x, i32_m, 0)
-
-    @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
-    def kernel_routed(
-        arg_c: fx.Pointer,
-        arg_a: fx.Pointer,
-        arg_b: fx.Pointer,
-        arg_scale_a: fx.Pointer,
-        arg_scale_b: fx.Pointer,
-        arg_m_tile_map: fx.Pointer,
-        arg_bias: fx.Pointer,
-        arg_quant_scale: fx.Pointer,
-        arg_ep_row_map: fx.Pointer,
-        arg_loc_phase: fx.Pointer,
-        i32_m: fx.Int32,
-        i32_n: Constexpr[int],
-        f32_swiglu_limit: fx.Float32,
-        f32_situ_beta: fx.Float32,
-        f32_situ_linear_beta: fx.Float32,
-        arg_m_expert_tile_map: fx.Pointer,
-    ):
-        kernel_body(
-            arg_c,
-            arg_a,
-            arg_b,
-            arg_scale_a,
-            arg_scale_b,
-            arg_m_tile_map,
-            arg_bias,
-            arg_quant_scale,
-            arg_ep_row_map,
-            arg_loc_phase,
-            i32_m,
-            i32_n,
-            f32_swiglu_limit,
-            f32_situ_beta,
-            f32_situ_linear_beta,
-            arg_m_expert_tile_map,
-        )
-
-    @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
-    def kernel_shared(
-        arg_c: fx.Pointer,
-        arg_a: fx.Pointer,
-        arg_b: fx.Pointer,
-        arg_scale_a: fx.Pointer,
-        arg_scale_b: fx.Pointer,
-        arg_m_tile_map: fx.Pointer,
-        arg_bias: fx.Pointer,
-        arg_quant_scale: fx.Pointer,
-        arg_ep_row_map: fx.Pointer,
-        arg_loc_phase: fx.Pointer,
-        i32_m: fx.Int32,
-        i32_n: Constexpr[int],
-        f32_swiglu_limit: fx.Float32,
-        f32_situ_beta: fx.Float32,
-        f32_situ_linear_beta: fx.Float32,
-        arg_m_expert_tile_map: fx.Pointer,
-        arg_shared_out: fx.Pointer,
-        arg_shared_a: fx.Pointer,
-        arg_shared_b: fx.Pointer,
-        arg_shared_sa: fx.Pointer,
-        arg_shared_sb: fx.Pointer,
-        shared_m: fx.Int32,
-        shared_n: fx.Int32,
-        shared_k: fx.Int32,
-        arg_sync_state: fx.Pointer,
-        arg_sync_phase: fx.Pointer,
-    ):
-        kernel_body(
-            arg_c,
-            arg_a,
-            arg_b,
-            arg_scale_a,
-            arg_scale_b,
-            arg_m_tile_map,
-            arg_bias,
-            arg_quant_scale,
-            arg_ep_row_map,
-            arg_loc_phase,
-            i32_m,
-            i32_n,
-            f32_swiglu_limit,
-            f32_situ_beta,
-            f32_situ_linear_beta,
-            arg_m_expert_tile_map,
-            arg_shared_out,
-            arg_shared_a,
-            arg_shared_b,
-            arg_shared_sa,
-            arg_shared_sb,
-            shared_m,
-            shared_n,
-            shared_k,
-            arg_sync_state,
-            arg_sync_phase,
-        )
+                    run_shared(slab)
 
     m_tiles = ceildiv(i32_m, tile_m)
     n_tiles = ceildiv(N, tile_n)
@@ -3926,30 +3831,28 @@ def launch_gemm_a8w4_tdm(
         cluster_m,
         1,
     )
+    shared_args = ()
     if const_expr(bool(shared_down)):
-        shared_rows = shared_rows if sm == 0 else fx.Int32(sm)
+        shared_rows = shared_rows if spec_rows == 0 else fx.Int32(spec_rows)
         if const_expr(not persistent_workers):
             shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
             shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
             grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
-    if const_expr(bool(shared_down) or bool(gemm2_combine_sync)):
-        launch_kernel = kernel_shared
-        launch_args = kargs + (
-            expert_map_ptr,
-            arg_shared_out if shared_down else arg_c,
-            arg_shared_a if shared_down else arg_c,
-            arg_shared_b if shared_down else arg_c,
-            arg_shared_sa if shared_down else arg_c,
-            arg_shared_sb if shared_down else arg_c,
-            shared_rows if shared_down else fx.Int32(0),
-            fx.Int32(sn if shared_down else 0),
-            fx.Int32(sk if shared_down else 0),
+        shared_args = (
+            arg_shared_out,
+            arg_shared_a,
+            arg_shared_b,
+            arg_shared_sa,
+            arg_shared_sb,
+            shared_rows,
+            fx.Int32(shared_columns),
+            fx.Int32(shared_inner),
             arg_sync_state if gemm2_combine_sync else arg_c,
             arg_sync_phase if gemm2_combine_sync else arg_c,
         )
-    elif const_expr(persistent_workers):
-        launch_kernel = kernel_routed
-        launch_args = kargs + (expert_map_ptr,)
+    if const_expr(bool(shared_down) or persistent_workers):
+        launch_kernel = kernel
+        launch_args = kargs + (expert_map_ptr, shared_args)
     else:
         launch_kernel = gemm_task
         launch_args = kargs + (0, 0, 0, expert_map_ptr if direct_expert_map else 0)
@@ -3974,13 +3877,7 @@ def launch_gemm_a8w4_tdm(
         )
 
 
-launch_gemm_a8w4_tdm.compile_hints["llvm_options"] = {
-    "amdgpu-expert-scheduling-mode": AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE,
-    "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
-    "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
-}
-# One launcher for every config: each launch passes its constexprs as the
-# specialization key (grouped_gemm_mxfp4).
+launch_gemm_a8w4_tdm = _launch_gemm_a8w4_tdm.routed
 bind_aot(launch_gemm_a8w4_tdm, FlyDSLAotCache("grouped_gemm_a8w4_tdm_gfx1250"), ())
 
 
@@ -3991,5 +3888,5 @@ bind_aot(launch_gemm_a8w4_tdm, FlyDSLAotCache("grouped_gemm_a8w4_tdm_gfx1250"), 
 @functools.cache
 def launch_gemm_a8w4_tdm_ep():
     exe = flyc.jit(launch_gemm_a8w4_tdm.func)
-    exe.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
+    exe.compile_hints = deepcopy(launch_gemm_a8w4_tdm.compile_hints)
     return exe

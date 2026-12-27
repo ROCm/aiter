@@ -172,6 +172,15 @@ In unified attention configs, flag:
   `DT_<q>_any`, `DT_any_<k>`, `any`) without an update to
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
 
+In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
+
+- A rule without `H`, `Hg`, `K`, `V`, `BT` and `config`, or a `config` without
+  `BK`, `BV`, `num_warps` and `num_stages`.
+- A rule in a tree whose CU count was not measured. The rules match exact
+  shapes and apply only on that tree's devices.
+- A change to the matching (exact shape, `min_programs`, autotuning off only)
+  without an update to `configs/AGENTS.md` and `aiter/ops/triton/README.md`.
+
 ## Configs: Python code
 
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.

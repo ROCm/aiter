@@ -10,15 +10,22 @@ from aiter.ops.enum import ActivationType
 from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
+from .kernels.gemm_common_gfx1250 import shared_buffer_limit
 from .mxfp8_bpreshuffle_gemm_gfx1250 import run_shared_gate_up_gfx1250
 
-# (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
-# Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
-_TILES_BY_OCCUPANCY = {
-    1: (128, 256, 256, 3),
-    2: (64, 128, 256, 3),
-    4: (64, 128, 128, 3),
-}
+# S1F runs one or two CTAs per CU. Tiles are (M, N, K, buffers).
+_GATE_UP_TILES = {1: (128, 256, 256, 3), 2: (64, 128, 256, 3)}
+_COMPACT_UP_TILE = (64, 64, 256, 4)
+_STANDALONE_TILE = (64, 128, 128, 3)
+# EP4 TPR64 favored a smaller down tile at four CTAs per CU.
+_DOWN_TILES = (_GATE_UP_TILES[1], _GATE_UP_TILES[2], (32, 32, 256, 3))
+
+
+def _shared_spec(n, k, experts, tile):
+    """M is a runtime argument so different token counts share the same kernel."""
+    tm, tn, tk, buffers = tile
+    buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
+    return (0, n, k, tm, tn, tk, buffers, experts)
 
 
 class SharedExperts:
@@ -32,6 +39,8 @@ class SharedExperts:
     ``shuffle_weight(..., layout=(16,16))``. Update x/scales in place before
     each forward; outputs and workspaces are allocated once for graph replay.
     """
+
+    compact_rows = _COMPACT_UP_TILE[0]
 
     def __init__(
         self,
@@ -96,50 +105,31 @@ class SharedExperts:
             (experts, m, hidden), dtype=torch.bfloat16, device=x.device
         )
 
-    @staticmethod
-    def shared_spec_for_occupancy(shape: tuple, occupancy: int) -> tuple:
-        """Expand the shape into a token-independent spec (M=0 means runtime)."""
-        _, n, k, experts = shape
-        tm, tn, tk, nb = _TILES_BY_OCCUPANCY[occupancy]
-        nb = min(nb, (k + tk - 1) // tk + 1)
-        return (0, n, k, tm, tn, tk, nb, experts)
-
-    def spec(self, stage: int, occupancy: int, *, workers: int = 0) -> tuple:
-        """Select shared-down by occupancy; only gate/up uses a worker budget."""
-        if stage not in (1, 2):
-            raise ValueError("shared expert stage must be 1 (gate/up) or 2 (down)")
-        experts, m, hidden = self.output.shape
-        inter = self.a2.shape[-1]
-        n, k = (2 * inter, hidden) if stage == 1 else (hidden, inter)
-        # EP4 TPR64 benchmarks favored 32x32x256 for shared-down. Keep this
-        # hard-coded until a general tiling policy replaces it.
-        if stage == 2 and occupancy == 4:
-            return (0, n, k, 32, 32, 256, min(3, (k + 255) // 256 + 1), experts)
-        if stage == 1 and m <= 64 and experts * (n // 64) <= workers:
-            tile_k, buffers = (256, 4) if occupancy <= 2 else (128, 3)
-            buffers = min(buffers, (k + tile_k - 1) // tile_k + 1)
-            return (0, n, k, 64, 64, tile_k, buffers, experts)
-        return self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
-
-    def buffers(self, stage: int) -> tuple[torch.Tensor, ...]:
-        """Output, activation, weight, input/weight scales, output scales."""
-        if stage == 1:
-            return (
-                self.a2,
-                self.x,
-                self.w1,
-                self.x_scale,
-                self.w1_scale,
-                self.a2_scale,
-            )
-        return (
-            self.output,
-            self.a2,
-            self.w2,
-            self.a2_scale,
-            self.w2_scale,
-            self.output,
+        self.down_specs = tuple(
+            _shared_spec(hidden, inter, experts, tile) for tile in _DOWN_TILES
         )
+        self._up_specs = {
+            occ: _shared_spec(2 * inter, hidden, experts, tile)
+            for occ, tile in _GATE_UP_TILES.items()
+        }
+        self._compact_up_spec = _shared_spec(
+            2 * inter, hidden, experts, _COMPACT_UP_TILE
+        )
+        self._compact_workers = experts * (2 * inter // _COMPACT_UP_TILE[1])
+
+        tm, tn, tk, nb = _STANDALONE_TILE
+        self._standalone_tile = (
+            tm,
+            tn,
+            tk,
+            min(nb, shared_buffer_limit(hidden, tk, inline=False)),
+        )
+
+    def gate_up_spec(self, occupancy: int, workers: int, tokens: int) -> tuple:
+        """Warm-up and live launches select the same tile for a given token count."""
+        if tokens <= self.compact_rows and workers >= self._compact_workers:
+            return self._compact_up_spec
+        return self._up_specs[occupancy]
 
     def forward(
         self,
@@ -157,8 +147,6 @@ class SharedExperts:
         or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses runtime betas
         (default 4 and 25) without clamping.
         """
-        _, _, hidden, tm, tn, tk, buffers, _ = self.spec(1, 4)
-        buffers = min(buffers, hidden // tk)
         for expert in range(self.output.shape[0]):
             run_shared_gate_up_gfx1250(
                 self.x,
@@ -166,7 +154,7 @@ class SharedExperts:
                 self.x_scale.view(dtypes.fp8_e8m0),
                 self.w1_scale[expert].view(dtypes.fp8_e8m0),
                 self.a2[expert],
-                (tm, tn, tk, buffers),
+                self._standalone_tile,
                 y_scale_out=self.a2_scale[expert],
                 swiglu_limit=swiglu_limit,
                 activation=activation,

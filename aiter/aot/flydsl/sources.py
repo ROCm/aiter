@@ -403,19 +403,12 @@ AOT_CACHES = {
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
-            "shared_expert.py",
-            "kernels/shared_expert_gfx1250.py",
-            "kernels/gemm_a8w8_gfx1250.py",
-            "kernels/gfx1250_cluster.py",
             "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
             "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
-            "kernels/mega_moe_gfx1250/combine.py",
-            "kernels/mega_moe_gfx1250/config.py",
-            "kernels/communication_ops_utils.py",
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
         ),
@@ -561,6 +554,22 @@ AOT_CACHES = {
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
     },
+    # Muse fp8_extend: D64 shuffled page 16/64, full/SW, gate.
+    "muse_attn_fp8_d64": {
+        "sources": (
+            "kernels/fp8_extend_muse.py",
+            "kernels/muse_extend_reduce.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
+    "muse_balanced_verify": {
+        "sources": (
+            "kernels/muse_balanced_verify.py",
+            "kernels/muse_v_layout.py",
+        ),
+        "env": (),
+    },
 }
 
 # The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
@@ -608,4 +617,8 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "muse_attention": {
+        "caches": ("muse_attn_fp8_d64", "muse_balanced_verify"),
+        "archs": ("gfx950",),
+    },
 }

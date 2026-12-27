@@ -952,7 +952,9 @@ class DeviceMoEPipeline:
     def _pipeline(self, x0):
         x = x0
         if _PLAN_PREFETCH:
-            self.mega.prefetch_compact_plan(self.routings[0][0])
+            self.mega.prefetch_compact_plan(
+                self.routings[0][0], recv_token_bound=self.recv_token_bound
+            )
         for layer_idx in range(self.n_layers):
             x = self._layer_step(x, layer_idx)
         return x

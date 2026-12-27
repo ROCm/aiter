@@ -126,8 +126,7 @@ class Stage2ScatterContext:
     # dispatch + GEMM1 stage-1 kernel instead. None keeps the default GEMM1.
     stage1_gemm1: object = None
     # Prepared local FP8 shared FFNs: gate/up in S1F, down beside GEMM2.
-    shared_experts: object = None
-    gemm2_combine_sync: Stage2SyncContext | None = None
+    shared_gemm2: tuple[object, Stage2SyncContext] | None = None
 
     def __post_init__(self):
         if self.combine_quant_bits not in (0, 8, 4):

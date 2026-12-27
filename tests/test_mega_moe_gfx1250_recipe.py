@@ -10,6 +10,7 @@ the recv-token bound both dispatches check.
 """
 
 import dataclasses
+import inspect
 import itertools
 import sys
 import types
@@ -1008,6 +1009,31 @@ def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
     assert MM.MegaMoEGfx1250.m_tile(moe) == 64
 
 
+def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
+    from unittest.mock import Mock, patch
+
+    # Importing the benchmark sets defaults for its standalone process.
+    with patch.dict("os.environ"):
+        from op_tests.multigpu_tests import bench_mega_moe as bench
+
+    monkeypatch.setattr(bench, "_PLAN_PREFETCH", True)
+    pipeline = object.__new__(bench.DeviceMoEPipeline)
+    pipeline.mega = Mock()
+    pipeline.moe_only = True
+    pipeline.n_layers = 1
+    pipeline.routings = [(object(), object())]
+    pipeline.w1_a = pipeline.w2_a = pipeline.w1_s = pipeline.w2_s = None
+    pipeline.fp8_shared = None
+    pipeline.combine_quant = "none"
+    # EP4 capacity is 2048, but 515 tokens can select a different tile.
+    pipeline.recv_token_bound = sum((512, 1, 1, 1))
+    pipeline._pipeline(object())
+    pipeline.mega.prefetch_compact_plan.assert_called_once_with(
+        pipeline.routings[0][0], recv_token_bound=515
+    )
+    assert pipeline.mega.call_args.kwargs["recv_token_bound"] == 515
+
+
 # -- m_tile() parity with the GEMM forward() runs -------------------------------
 class _AlignSeen(Exception):
     pass
@@ -1322,8 +1348,7 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     def collect(exe, *args, specialization_key=None):
         assert ts._preload_scope.get()
         if specialization_key is not None:
-            gemm, _, _, _, ep, *_, shared_spec, sync_spec = specialization_key
-            assert shared_spec == sync_spec == ()
+            gemm, _, _, _, ep, _, _, _ = specialization_key
             if ep[0]:
                 seen.add((gemm[1], ep[1], ep[-1]))
 
@@ -1377,19 +1402,26 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     monkeypatch.setattr(fusion, "_launcher", launcher)
     fusion.preload()
     fusion.preload()
+    assert all(len(args) == 20 for args in built)
     assert len(built) == 4 and not ran and not fusion.precompiled
     assert set(handles) == {(64, 2), (64, 8), (128, 2), (128, 8)}
     fusion._run(handles[64, 2], built[0])
     assert len(ran) == 1
 
 
-def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_s1f_rank_local_tokens_and_iod_keep_collectives_in_step(
+    monkeypatch, with_shared
+):
     from types import SimpleNamespace as NS
-
-    import flydsl.expr as fx
 
     from aiter.ops.flydsl import iod_locality as iod
     from aiter.ops.flydsl.kernels import tensor_shim as ts
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_stage1
+    from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
+        launch_gemm_a8w4_tdm,
+    )
+    from aiter.ops.flydsl.shared_expert import SharedExperts
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(s1f_ctl, "s1f_prefill_tile", lambda *args: 0)
@@ -1397,39 +1429,86 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     phase = torch.empty(4, dtype=torch.int32)
     placed = (phase, 1, iod.GROUP)
     unplaced = (None, 0, 0)
-    builds, launches, barriers = [], [], []
+    builds, launches = [], []
+
+    make_stage1 = s1f_stage1.make_s1f_stage1
+    variants = {}
+
+    def make_launcher(**kwargs):
+        launch = make_stage1(**kwargs)
+        variants[launch] = (kwargs["iod_loc"], kwargs["shared_up"])
+        return launch
 
     def compile_only(launch, *args):
-        builds.append(launch.loc)
-        assert args[6].dtype == (torch.int32 if launch.loc else torch.uint8)
-        return lambda *live: launches.append((launch.loc, live[17]))
+        names = tuple(inspect.signature(launch.func).parameters)
+        assert len(names) == len(args) == (26 if with_shared else 20)
+        assert names[-1] == "stream"
+        assert args[-1].value == 12345
+        assert launch.compile_hints == launch_gemm_a8w4_tdm.compile_hints
+        loc, up = variants[launch]
+        builds.append((loc, up))
+        assert args[6].dtype == (torch.int32 if loc else torch.uint8)
+
+        def run(*live):
+            tokens = live[17]
+            assert live[-1].value == 12345
+            if with_shared:
+                assert up[4] == (64 if tokens <= 64 else 128)
+            launches.append((loc, tokens))
+
+        return run
 
     monkeypatch.setattr(ts, "_compile_only", compile_only)
+    monkeypatch.setattr(s1f_stage1, "make_s1f_stage1", make_launcher)
 
-    def run_rank(first, second):
+    def prepare_shared(tokens, experts):
+        # Exercise tile selection and host pointer packing with CPU storage.
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "is_cuda", True)
+            return SharedExperts(
+                torch.empty(tokens, 256, dtype=torch.float8_e4m3fn),
+                torch.empty(tokens, 8, dtype=torch.uint8),
+                torch.empty(experts, 512, 256, dtype=torch.float8_e4m3fn),
+                torch.empty(experts, 16, 8, dtype=torch.uint8),
+                torch.empty(experts, 256, 256, dtype=torch.float8_e4m3fn),
+                torch.empty(experts, 8, 8, dtype=torch.uint8),
+            )
+
+    def run_rank(first, second, next_tokens, next_experts=1):
+        barriers = []
+        builds.clear()
+        launches.clear()
         comm = NS(barrier=lambda: barriers.append(len(launches)))
+        config = _config(
+            D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 2, 5120, 6, 65, 96
+        )
+        wire_row = s1f_ctl._wire_row(config)
         dispatch = NS(
-            config=NS(),
-            compact=NS(wire_row=16),
-            _step=NS(align_m=64, recv_bound=8, g1_tdm_b_th=0, g1_tdm_as_in_prologue=0),
+            config=config,
+            compact=NS(wire_row=wire_row, cap=1024, max_routes=1024),
+            _step=NS(
+                align_m=64, recv_bound=128, g1_tdm_b_th=0, g1_tdm_as_in_prologue=0
+            ),
             _slot_bufs=lambda slot: {"send_list": data, "runs": data, "tile_src": data},
-            res=NS(arena=NS(handle=77, _communicator=comm)),
+            res=NS(arena=NS(handle=77, offset=lambda _: 0, _communicator=comm)),
         )
         fusion = s1f_ctl._Stage1Fusion(dispatch)
+        fusion.cu = 256
+        fusion.ticket_span = 512
         fusion.ctl = torch.zeros(16, dtype=torch.int32)
         fusion.launch_keys = {(64, 1, 0, 0), (96, 1, 1, 1)}
-        handles = {}
-
-        def launcher(*, tile_m, iod_loc, **kw):
-            return handles.setdefault((tile_m, iod_loc), NS(loc=iod_loc))
-
-        monkeypatch.setattr(fusion, "_launcher", launcher)
-        monkeypatch.setattr(fusion, "_variant_tokens", lambda: [8])
         monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
-        for layout in (first, second):
+        shapes = set()
+        for layout, tokens, experts in (
+            (first, 64, 1),
+            (second, next_tokens, next_experts),
+        ):
+            shared = prepare_shared(tokens, experts) if with_shared else None
+            if with_shared:
+                shapes.add(shared.w1.shape)
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
             fusion.step = {
-                "token_count": 8,
+                "token_count": tokens,
                 "slot": 0,
                 "payload_ptr": 0,
                 "scale_ptr": 0,
@@ -1446,18 +1525,21 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
                 stage1_quant_out=1,
                 quant_scale=data,
                 row_major_ascale=1,
-                a_row_stride_bytes=16,
-                a_scale_row_stride_bytes=16,
-                stream=fx.Stream(0),
+                a_row_stride_bytes=wire_row,
+                a_scale_row_stride_bytes=wire_row,
+                stream=12345,
+                shared_experts=shared,
             )
+            # Two GEMM tiles and both IOD layouts, with both gate/up tiles per shape.
+            assert len(builds) == (8 * len(shapes) if with_shared else 4)
+        assert barriers == [0]
+        assert launches == [(first[2], 64), (second[2], next_tokens)]
 
-    # Only one rank changes layout between layers, in either direction.
-    run_rank(placed, placed)
-    run_rank(placed, unplaced)
-    run_rank(unplaced, placed)
-    assert barriers == [0, 2, 4]  # exactly once per rank, before its first GEMM
-    assert builds == [0, iod.GROUP] * 6
-    assert launches == [(iod.GROUP, 8)] * 3 + [(0, 8)] * 2 + [(iod.GROUP, 8)]
+    # Only one rank crosses the compact tile limit, with a fixed global bound.
+    run_rank(placed, placed, 65)
+    run_rank(placed, unplaced, 63)
+    # A rank-local shape miss must not introduce another collective.
+    run_rank(unplaced, placed, 65, next_experts=2)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1509,3 +1591,88 @@ def test_recv_bounds_include_a_non_power_of_two_capacity():
 
     config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 4096, 8)
     assert int(config.max_recv) in warmup.recv_bounds(config)
+
+
+def test_shared_combine_preload_is_per_expert_count(monkeypatch):
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
+        _FusedScatterCombine,
+    )
+
+    combine = object.__new__(_FusedScatterCombine)
+    combine._tiles = {0: 64, 8: 64}
+    combine._reduces = {}
+    combine._post_norm = False
+    calls = []
+
+    def preload(counts):
+        calls.append(counts)
+        for count in counts:
+            for bits in combine._tiles:
+                combine._reduces[bits, count] = object()
+
+    monkeypatch.setattr(combine, "_preload", preload)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
+    combine.preload_shared(2)
+    assert not calls
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: True)
+    for count in (1, 2, 2, 3):
+        combine.preload_shared(count)
+    assert calls == [(2,), (3,)]
+
+    def fail(counts):
+        raise RuntimeError("preload failed")
+
+    monkeypatch.setattr(combine, "_preload", fail)
+    monkeypatch.setattr(call_warm_up, "_logged", set())
+    monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
+    combine.preload_shared(4)
+    monkeypatch.setenv(call_warm_up.STRICT_ENV, "1")
+    with pytest.raises(RuntimeError, match="preload failed"):
+        combine.preload_shared(4)
+
+
+@pytest.mark.parametrize("bits", [0, 8])
+def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch, bits):
+    from types import SimpleNamespace as NS
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import combine_fused as mod
+
+    config = _config(
+        D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16", "fp8"), 4, 7168, 8, 16, 8
+    )
+    combine = mod._FusedScatterCombine(config)
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: 0)
+    monkeypatch.setattr(mod, "_make_combine_fused_sync", lambda **kw: "sync")
+    monkeypatch.setattr(combine, "_make_reduce", lambda bits, count: (bits, count))
+    calls = []
+    monkeypatch.setattr(mod, "_run_compiled", lambda exe, *args: calls.append(exe))
+    combine.build(
+        NS(
+            arena=NS(handle=1, offset=lambda _: 0, local_ptr=lambda _: 0),
+            total_recv=torch.empty(1),
+            combine_output=torch.empty(1),
+            output=lambda n: None,
+        )
+    )
+    assert set(combine._reduces) == {(b, c) for b in (0, 8) for c in (0, 1)}
+    routing = NS(token_count=2)
+    hidden = config.hidden_dim
+    for shape, count in [
+        (None, 0),
+        ((3, hidden), 1),
+        ((1, 2, hidden), 1),
+        ((2, 2, hidden), 2),
+    ]:
+        shared = None if shape is None else torch.empty(shape, dtype=torch.bfloat16)
+        combine.finish(routing, bits, shared_add=shared)
+        assert calls[-2:] == ["sync", (bits, count)]
+    assert (bits, 2) in combine._reduces
+    for shape in [(1, hidden), (0, 2, hidden), (1, 3, hidden), (2, 2, hidden - 1)]:
+        with pytest.raises(ValueError, match="shared_add"):
+            combine.finish(
+                routing, bits, shared_add=torch.empty(shape, dtype=torch.bfloat16)
+            )

@@ -1843,7 +1843,14 @@ def test_cu_num_selects_the_jobs_of_a_device(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "name", ["qkv_front", "gdn_fused_prefill", "fmha_fp8", "unified_attention"]
+    "name",
+    [
+        "qkv_front",
+        "gdn_fused_prefill",
+        "fmha_fp8",
+        "unified_attention",
+        "muse_attention",
+    ],
 )
 def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     """Else ``--cu-num`` would drop every job, and a device with another CU
@@ -1855,6 +1862,68 @@ def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     largest = module.collect_jobs([], None)
     assert len(largest) == len(jobs)
     assert {job["cu_num"] for job in largest} == {module._CU_NUM}
+
+
+def test_muse_attention_jobs_cover_the_27_jobs():
+    from aiter.aot.flydsl import muse_attention as m
+
+    jobs = m.default_jobs(256)
+    assert len(jobs) == 27
+    main_jobs = [j for j in jobs if not j.get("reduce") and not j.get("balanced")]
+    red_jobs = [j for j in jobs if j.get("reduce")]
+    bal_jobs = [j for j in jobs if j.get("balanced")]
+    assert len(main_jobs) == 16 and len(red_jobs) == 2 and len(bal_jobs) == 9
+    assert {
+        (j["num_kv_heads"], j["page"], j["window"], j["gate"]) for j in main_jobs
+    } == {
+        (h, p, w, g)
+        for h in (4, 2)
+        for p in (16, 64)
+        for w in (0, 2048)
+        for g in (False, True)
+    }
+    assert {j["has_gate"] for j in red_jobs} == {False, True}
+    assert len({j["kernel_name"] for j in jobs}) == 27
+    assert all(
+        j["cu_num"] == 256
+        and j["gfx"] == "gfx950"
+        and j["group"] == 8
+        and j["softmax_scale"] == 0.125
+        and j["num_seqs"] == (8 if j.get("reduce") else 2)
+        and j["max_seqlen_q"] == 8
+        and j["max_seqlen_k"] == 4096
+        for j in jobs
+    )
+
+
+def test_muse_attention_replay_calls_the_public_router(monkeypatch):
+    import torch
+
+    import aiter.ops.unified_attention as public_ua
+    from aiter.aot.flydsl import muse_attention as m
+
+    calls = []
+    orig_empty = torch.empty
+
+    def cpu_empty(*shape, dtype=None, device=None, **kw):
+        return orig_empty(*shape, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(
+        public_ua,
+        "unified_attention",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    m.replay(m.default_jobs(256)[0])
+    assert len(calls) == 1
+    args, kw = calls[0]
+    # positional order: q,k,v,out,cuq,max_q,seqused,max_k,softmax_scale,...
+    assert args[7] == 4096  # max_seqlen_k
+    assert args[8] == 0.125  # softmax_scale
+    assert args[12] == 0.0 and args[13] is None  # softcap, q_descale
+    assert args[14] is not None and args[15] is not None  # k/v descales
+    assert kw["shuffled_kv_cache"] is True and kw["backend"] == "flydsl"
+    assert kw["segments"] == 1
 
 
 def test_the_planner_s_jobs_follow_the_cu_count():

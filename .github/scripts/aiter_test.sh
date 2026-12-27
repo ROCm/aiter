@@ -186,7 +186,7 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/flydsl_tests/test_iod_layout.py|op_tests/test_mha_varlen_batch_invariance.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/tuning_tests/test_grouped_gemm_launch_abi.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/flydsl_tests/test_iod_layout.py|op_tests/test_mha_varlen_batch_invariance.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
@@ -221,15 +221,16 @@ for file in "${sharded_files[@]}"; do
                     set -euo pipefail
                     test_file=$1
                     arch=$(python3 -c \
-                        "from aiter.jit.utils.chip_info import get_gfx; print(get_gfx())")
+                        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
                     if [[ "$arch" != "gfx1250" ]]; then
                         echo "Skipping $test_file: requires gfx1250, got $arch"
                         exit 0
                     fi
-                    exec env MORI_SHMEM_HEAP_SIZE=40G \
-                        torchrun --standalone --nproc_per_node=8 "$test_file" \
-                        --stage1_fused false --stage2_fused true \
-                        --layers 2 --acc_verify 1 --fp8_shared_experts 2
+                    export MORI_SHMEM_HEAP_SIZE=40G
+                    check=(torchrun --standalone --nproc_per_node=8 "$test_file"
+                           --stage2_fused true --layers 2 --acc_verify 1 --profile_table 0)
+                    "${check[@]}" --stage1_fused false
+                    exec "${check[@]}" --stage1_fused true --fp8_shared_experts 2
                 '
                 _ "$file"
             )

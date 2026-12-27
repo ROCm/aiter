@@ -11,6 +11,7 @@ The rest of the package: ``recipe`` (what runs, at what shape), ``transport``
 import dataclasses
 import os
 import warnings
+from functools import partial
 
 import torch
 
@@ -19,7 +20,7 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import paths as moev2_paths
-from aiter.moev2.policy import _normalize_mxfp4_activation_params
+from aiter.moev2.policy import normalize_mxfp4_activation_params
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.shared_expert import SharedExperts
 
@@ -287,11 +288,9 @@ class MegaMoEGfx1250:
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
         self.geometry = geometry
-        self.situ_beta, self.situ_linear_beta, _ = _normalize_mxfp4_activation_params(
+        self.situ_beta, self.situ_linear_beta, _ = normalize_mxfp4_activation_params(
             recipe.compute.activation, situ_beta, situ_linear_beta, None
         )
-        if not (self.situ_beta > 0 and self.situ_linear_beta > 0):
-            raise ValueError("SiTUv2 betas must be positive")
 
         device = torch.device("cuda", torch.cuda.current_device())
         self.expert_mask = torch.zeros(
@@ -423,7 +422,6 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
-        fuse_shared = s1f
         if shared_experts is not None:
             if not ep.adds_shared or shared_add is not None or shared_ready is not None:
                 raise ValueError(
@@ -452,11 +450,14 @@ class MegaMoEGfx1250:
             # The grouped GEMM reads the hook off dispatch_context (the same
             # scatter object on the compact path), so swap both: replacing
             # target.scatter alone leaves the probe / stage-1 hook unreachable.
-            hooked = dataclasses.replace(
-                target.scatter,
-                stage1_gemm1=hook,
-                shared_experts=shared_experts if fuse_shared else None,
-            )
+            if shared_experts is None:
+                hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
+            else:
+                hooked = dataclasses.replace(
+                    target.scatter,
+                    stage1_gemm1=partial(hook, shared_experts=shared_experts),
+                    shared_gemm2=(shared_experts, ep._combine._gemm2_sync),
+                )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
             target.scatter = hooked
@@ -476,7 +477,7 @@ class MegaMoEGfx1250:
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
-        if shared_experts is not None and not fuse_shared:
+        if shared_experts is not None and not s1f:
             shared_experts.forward(
                 self.recipe.compute.swiglu_limit,
                 activation=self.recipe.compute.activation,
