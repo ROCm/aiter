@@ -402,7 +402,8 @@ def test_pull_export_failure_raises_on_every_rank(monkeypatch):
     # (allocated while expandable_segments were on); rank 1's view of it is 2
     # bytes off, so rank 1 records its copy, which can be exported. At capture
     # exit every rank must raise: a rank that raised alone would leave its
-    # peers waiting in the exchange.
+    # peers waiting in the exchange. Every rank must also drop the capture's
+    # rows, so that a retry with exportable inputs registers.
     import threading
 
     from aiter.ops.flydsl import pull_allreduce_rmsnorm as pull
@@ -438,25 +439,38 @@ def test_pull_export_failure_raises_on_every_rank(monkeypatch):
         x = buf[rank : rank + rows * hidden].view(rows, hidden)
         assert aligned(x) == (rank == 0)
         eng.allreduce_rmsnorm(x, res, w, 1e-6)
-        eng._inputs.append(eng.launches[-1][0].data_ptr())  # what _launch records
+        eng.device = CPU
+        eng._table = torch.zeros((4, pull.WORLD), dtype=torch.int64)
         engines.append(eng)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     outcome = [None, None]
 
-    def capture_exit(rank):
+    def capture(rank, x):
         try:
-            engines[rank].register_graph_buffers()
+            with engines[rank].capture():
+                engines[rank]._inputs.append(x.data_ptr())  # what _launch records
             outcome[rank] = "registered"
         except threading.BrokenBarrierError:  # a RuntimeError: caught first
             outcome[rank] = "waited for a peer"
         except RuntimeError:
             outcome[rank] = "raised"
 
-    threads = [threading.Thread(target=capture_exit, args=(r,)) for r in (0, 1)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert outcome == ["raised", "raised"]
+    def capture_on_both(inputs):
+        threads = [
+            threading.Thread(target=capture, args=(r, x)) for r, x in enumerate(inputs)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return outcome
+
+    captured = [eng.launches[-1][0] for eng in engines]
+    assert capture_on_both(captured) == ["raised", "raised"]
+    assert [eng._inputs for eng in engines] == [[], []]
+    exportable = [torch.zeros(rows, hidden, dtype=torch.bfloat16) for _ in engines]
+    assert capture_on_both(exportable) == ["registered", "registered"]
+    assert [eng._filled for eng in engines] == [1, 1]
 
 
 @needs_flydsl

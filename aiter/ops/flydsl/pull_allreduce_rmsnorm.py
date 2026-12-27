@@ -252,14 +252,17 @@ class PullAllReduceRMSNorm:
         """
         self._capturing = True
         try:
-            yield
+            try:
+                yield
+            finally:
+                self._capturing = False
+            self.register_graph_buffers()
         except BaseException:
-            # a failed capture is discarded: its rows would never be filled
+            # a capture that failed, in its body or at registration, is discarded:
+            # its rows would never be filled, and the next capture would try to
+            # register them again
             del self._inputs[self._filled :]
             raise
-        finally:
-            self._capturing = False
-        self.register_graph_buffers()
 
     @property
     def capturing(self) -> bool:
