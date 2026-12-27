@@ -98,7 +98,10 @@ def build_ns16_main_abi(device, mxfp8, has_post):
     source = "\n".join(lines[:terminal + 1] + ["s_code_end"] * 128) + "\n"
     # Keep native instruction prefetch addresses on a 128-byte boundary.
     # Skip only alignment padding after the required entry mitigation.
-    source = 's_branch .L_p046_native_body\n.p2align 7\n.L_p046_native_body:\n' + source
+    # BF16-post starts directly after the intact stock/state prologue.
+    # Its prefetch may include the allocated entry line before the body.
+    if key != ('bf16', True):
+        source = 's_branch .L_p046_native_body\n.p2align 7\n.L_p046_native_body:\n' + source
     # The complete body immediately follows the required stock prologue.
     # Keep its relative branches and all synchronization unchanged.
 
