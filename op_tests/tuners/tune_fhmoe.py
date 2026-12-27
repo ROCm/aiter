@@ -66,6 +66,9 @@ from aiter.ops.shuffle import (
 from aiter.utility import fp4_utils
 from aiter.utility.mx_types import MxDtypeInt
 
+# Candidate configs are not worth keeping in the FlyDSL AOT cache.
+os.environ.setdefault("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+
 HY4_FHMOE_MAX_TOKENS = max_fhmoe_reduce_tokens(9, 6144, 2)
 
 

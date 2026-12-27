@@ -49,6 +49,7 @@ from aiter.ops.mha_v4 import (
     scale_modes_for_formats,
 )
 from aiter.ops.mha_v4_quant import (
+    MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
     MHA_V4_LOG2E,
     mha_v4_q_multiplier,
     mxfp4_k_view,
@@ -67,6 +68,11 @@ from aiter.ops.mha_v4_quant import (
     quantize_v_mxfp4_fp6_p,
     quantize_v_mxfp6_fp6_p,
     rotate_activation_hd128,
+)
+from aiter.ops.triton.attention.sol_tilt import (
+    sol_q_abs_max,
+    sol_tilt_planes,
+    sol_tilt_scaled_params,
 )
 from aiter.ops.triton.attention.utils import (
     SOL_ATTN_TS_KV,
@@ -624,7 +630,7 @@ def test_mha_v4_sparse_all_true_mask_matches_dense(
     _assert_sparse_matches_dense(sparse, dense)
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 rows are ragged")
+@skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 rows are ragged")
 @parametrize("tail", [44, 5])
 @parametrize(
     ("q_format", "v_format", "kwargs", "block_tile"), _sparse_recipe_tile_params()
@@ -695,7 +701,7 @@ def _sparse_lse_format_params(names, *extra):
     ]
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 LSE")
+@skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 manifest")
 @parametrize(
     ("q_format", "v_format", "tol"),
     [
@@ -760,7 +766,7 @@ def test_mha_v4_sparse_lse_matches_logsumexp_over_selected_blocks(
     assert error < tol, f"sparse LSE off by {error:.4f} nats for tiles {kept}"
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 LSE")
+@skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 manifest")
 @parametrize(
     ("q_format", "v_format"),
     _sparse_lse_format_params(["bf16", "bf16fp8", "fp8", "mxfp6"]),
@@ -806,7 +812,7 @@ def test_mha_v4_sparse_lse_is_neg_inf_where_the_row_selects_nothing(q_format, v_
     assert torch.isfinite(lse[:, 1:].float()).all()
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 LSE")
+@skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 manifest")
 @parametrize(
     ("q_format", "v_format"), _sparse_lse_format_params(["bf16", "fp8", "mxfp6"])
 )
@@ -1354,7 +1360,7 @@ def test_mha_v4_sparse_rejects_ragged_key_length_on_a_padded_row():
 
 
 def test_mha_v4_sparse_rejects_per_batch_key_lengths():
-    """BF16 Q/V so the varlen capability gate cannot fire; only the sparse guard can raise."""
+    """BF16 Q/V so the key-length capability gate cannot fire; only the sparse guard can raise."""
     q = torch.zeros((1, 256, 2, 128), dtype=torch.bfloat16)
     # A literal tile count, not _default_kv_tile(): the guard runs before mask geometry is
     # checked, and the manifest read would raise here on an architecture with no sparse row.
@@ -1379,7 +1385,7 @@ def test_mha_v4_packed_sparse_rejects_per_batch_key_lengths():
     """mha_v4 guards this too, but the MX recipes return through launchers it never reaches.
 
     Matching "sorted-sparse" rather than the shared "per-batch key lengths" phrase is what keeps
-    this pinned to the sparse guard: FP8 is not varlen-capable, so _check_varlen_capable would
+    this pinned to the sparse guard: FP8 takes no key lengths, so _check_key_lengths_capable would
     otherwise raise NotImplementedError here too and the test would pass with the guard removed.
     """
     heads = 2
@@ -1412,9 +1418,9 @@ def test_mha_v4_packed_sparse_rejects_per_batch_key_lengths():
         )
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 BF16 sparse")
+@skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 BF16 sparse")
 def test_mha_v4_sparse_bf16_rejects_lut_beyond_lds_capacity():
-    max_tiles = 8192
+    max_tiles = 7871 if get_gfx() == "gfx942" else 8192
     bf16 = AttentionFormat.BF16
     kv_tile = _default_kv_tile(bf16, bf16)
     q = torch.zeros((1, 1, 1, 128), device="cuda", dtype=torch.bfloat16)
@@ -1423,7 +1429,7 @@ def test_mha_v4_sparse_bf16_rejects_lut_beyond_lds_capacity():
     indices = torch.zeros(1, device="cuda", dtype=torch.int32)
     row = torch.zeros(1, device="cuda", dtype=torch.int32)
 
-    with expect_raises(RuntimeError, match="holds 8192 LUT entries"):
+    with expect_raises(RuntimeError, match=f"holds {max_tiles} LUT entries"):
         mha_v4_packed(
             q,
             kv,
@@ -1617,12 +1623,15 @@ def test_mha_v4_sparse_skipping_lut_holds_as_tile_count_grows(recipe_name):
         ), f"{recipe_name}: all-zero output at {tiles} tiles"
 
 
-# Skipped explicitly: the gfx950 i8fp8 and mxfp8 dense objects are the #6841 rebuild while their
-# sparse objects predate it, and the two builds no longer agree bitwise (cosine 0.9999986 and
-# 0.9999999 at 2 tiles; the pre-rebuild dense objects still match exactly).
-# test_mha_v4_sparse_all_true_mask_matches_dense keeps comparing them by cosine. Drop this once the
-# sparse objects are rebuilt from the same source.
-_BITWISE_STALE_SPARSE = frozenset({"i8fp8", "mxfp8"} if get_gfx() == "gfx950" else ())
+# Skipped explicitly: these dense objects were rebuilt from a source their sparse objects do not
+# share, and the two builds no longer agree bitwise. On gfx950, i8fp8 and mxfp8 are the #6841
+# rebuild (cosine 0.9999986 and 0.9999999 at 2 tiles); on gfx942, i8fp8 is the #9603 rebuild
+# (cosine 0.9999967 at 2 tiles). The pre-rebuild dense objects still match exactly.
+# test_mha_v4_sparse_all_true_mask_matches_dense keeps comparing them by cosine. Drop an entry once
+# its sparse objects are rebuilt from the same source.
+_BITWISE_STALE_SPARSE = frozenset(
+    {"gfx950": ("i8fp8", "mxfp8"), "gfx942": ("i8fp8",)}.get(get_gfx(), ())
+)
 
 
 @parametrize(
@@ -2088,8 +2097,8 @@ _SOL_ATTN_RAW_RECIPES = [
 ]
 
 
-# gfx942 carries no mode-2 rows, so every recipe skips itself there on the per-recipe manifest
-# check below. Everything else in this section reads its geometry from
+# gfx942 carries mode-2 rows for the per-tensor and BF16 Q/K recipes only; the MX ones skip
+# themselves on the per-recipe manifest check below. Everything else in this section reads its geometry from
 # its recipe's own geometry, so it retiles from 256x128 to 256x64 without further arch branching.
 _MHA_V4_SOL_ATTN_ARCH = get_gfx() in ("gfx942", "gfx950")
 
@@ -2133,11 +2142,12 @@ def _sol_attn_launch(
     sorted_dispatch=None,
     kv_range_tokens=0,
     jensen=False,
+    sol_tilt=None,
 ):
     """Launch the Sol-Attn row over a sol_prepare() plan, overriding tensors if asked.
 
     jensen passes the plan's mean_k_var (and its scale), so the plan must have been prepared with
-    k_variance=True.
+    k_variance=True. sol_tilt is passed through.
     """
     recipe = _FP8_SOL_ATTN_RECIPE if recipe is None else recipe
     block_tile = recipe.block_tile() if block_tile is None else block_tile
@@ -2169,6 +2179,7 @@ def _sol_attn_launch(
         mean_k_var=plan["mean_k_var"] if jensen else None,
         mean_k_var_scale=plan["mean_k_var_scale"] if jensen else None,
         v_pack=recipe.v_pack,
+        sol_tilt=sol_tilt,
     )
 
 
@@ -2982,6 +2993,267 @@ def test_mha_v4_mx_scales_must_be_producer_contiguous(recipe, block_tile, mode):
             _mx_k_scale_launch(recipe, *launched.values(), plan, block_tile, mode)
 
 
+_SOL_ATTN_MXFP8 = next(r for r in _SOL_ATTN_RECIPES if r.id == "mxfp8")
+# 8 pooled rows leave most of the 128-row scale tile as padding; 128 fill it.
+_POOLED_K_SCALE_ROWS = [
+    param(8, id="padded-tile"),
+    param(SOL_ATTN_TS_KV, id="full-tile"),
+]
+
+
+def _mxfp8_64x64_plan(kv_blocks, compiled=False, heads=2):
+    """MXFP8 operands over kv_blocks 64-key blocks, and their sol_prepare plan at 64x64 with the
+    Jensen variance, traced under torch.compile if asked."""
+    recipe = _SOL_ATTN_MXFP8
+    operands = recipe.operands(sequence_k=kv_blocks * _MHA_V4_FINE_TILE[1], heads=heads)
+    args, kwargs = recipe.prepare_args(
+        *operands, block_tile=_MHA_V4_FINE_TILE, k_variance=True
+    )
+
+    def prepare():
+        return sol_prepare(*args, beta=0.4, num_heads=heads, **kwargs)
+
+    return operands, (torch.compile(prepare, fullgraph=True) if compiled else prepare)()
+
+
+def _mxfp8_64x64_tilt(operands, plan, rank):
+    """sol_tilt_planes' rank-`rank` planes over the plan, and the plan with their pooled tensors."""
+    q, k, v = operands
+
+    def dequantized(x):
+        scale = torch.exp2(x.descale.float() - 127).repeat_interleave(32, -1)
+        return (x.quantized.float() * scale).to(torch.bfloat16)
+
+    planes = sol_tilt_planes(
+        dequantized(k),
+        v.quantized,
+        sol_q_abs_max(dequantized(q), _MHA_V4_FINE_TILE[0]),
+        plan["mean_k"],
+        plan["mean_v"],
+        _SOL_ATTN_MXFP8.ref_softmax_scale,
+        rank,
+        _MHA_V4_FINE_TILE[1],
+        k_format="mxfp8",
+        v_format="e4m3",
+        v_descale=v.descale,
+        mean_k_scale=plan["mean_k_scale"],
+        mean_v_scale=plan["mean_v_scale"],
+    )
+    stacked = {
+        **plan,
+        **{key: getattr(planes, key) for key in ("mean_k", "mean_v")},
+        **{key: getattr(planes, key) for key in ("mean_k_scale", "mean_v_scale")},
+    }
+    return planes, stacked
+
+
+def _mxfp8_64x64_launch(operands, plan, planes=None, jensen=False, kv_range_tokens=0):
+    tilt = None
+    if planes is not None:
+        params = sol_tilt_scaled_params(planes, planes.k_scale_plane_stride)
+        tilt = (planes.rank, planes.k_plane_stride, params)
+    return _sol_attn_launch(
+        *operands,
+        plan,
+        recipe=_SOL_ATTN_MXFP8,
+        block_tile=_MHA_V4_FINE_TILE,
+        kv_range_tokens=kv_range_tokens,
+        jensen=jensen,
+        sol_tilt=tilt,
+    )
+
+
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+@parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@parametrize("kv_blocks", _POOLED_K_SCALE_ROWS)
+def test_mha_v4_mxfp8_sol_64x64_pooled_k_scales_carry_lookahead_rows(
+    kv_blocks, compiled
+):
+    """The 64x64 MXFP8 row reads its pooled K scales, and the Jensen variance's, past their last
+    128-row tile, as it reads K's own. So sol_prepare backs both with the zeroed lookahead rows
+    AITER's own K scales carry, under torch.compile too, and the launch takes them as they are.
+    """
+    operands, plan = _mxfp8_64x64_plan(kv_blocks, compiled)
+    out = _mxfp8_64x64_launch(operands, plan, jensen=True)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+
+    for name in ("mean_k_scale", "mean_k_var_scale"):
+        scale = plan[name]
+        assert scale.is_contiguous(), name
+        row_bytes = scale[0, 0].numel()
+        tile_rows = -(-scale.shape[1] // SOL_ATTN_TS_KV) * SOL_ATTN_TS_KV
+        padding = tile_rows - scale.shape[1] + MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
+        backed = padding * row_bytes
+        end = (scale.storage_offset() + scale.numel()) * scale.element_size()
+        tail = _uint8_storage(scale)[end:]
+        assert (
+            tail.numel() >= backed
+        ), f"{name}: {tail.numel()} of {backed} bytes backed"
+        assert not tail[:backed].any(), f"{name}: backing past its tile is not zeroed"
+
+
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+def test_mha_v4_mxfp8_sol_64x64_refuses_pooled_k_scales_without_lookahead_rows():
+    """A pooled K scale without the lookahead rows is refused rather than read past. A clone keeps
+    the values and drops the backing."""
+    operands, plan = _mxfp8_64x64_plan(SOL_ATTN_TS_KV)
+    for name in ("mean_k_scale", "mean_k_var_scale"):
+        bare = {**plan, name: plan[name].clone()}
+        with expect_raises(RuntimeError, match=f"{name} needs .* mapped bytes"):
+            _mxfp8_64x64_launch(operands, bare, jensen=True)
+
+
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+@parametrize("rank", [2, 8])
+@parametrize("kv_blocks", _POOLED_K_SCALE_ROWS)
+def test_mha_v4_mxfp8_sol_64x64_tilt_reads_its_k_scale_planes(kv_blocks, rank):
+    """With the tilt, mean_k_scale is plane 0 of sol_tilt_planes' stack, planes 1..rank a byte
+    stride behind it, and the row reads every plane. The launch passes the stack through as it is,
+    so the tilt moves the output, and stays finite, at every rank."""
+    operands, plan = _mxfp8_64x64_plan(kv_blocks)
+    planes, stacked = _mxfp8_64x64_tilt(operands, plan, rank)
+    plain = _mxfp8_64x64_launch(operands, stacked)
+    tilted = _mxfp8_64x64_launch(operands, stacked, planes)
+    torch.cuda.synchronize()
+    assert torch.isfinite(tilted).all()
+    assert not torch.equal(tilted, plain), "the tilt planes did not reach the row"
+
+
+class _DeviceBytes:
+    """A raw device range in the form torch.as_tensor takes."""
+
+    def __init__(self, pointer, nbytes):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (pointer, False),
+            "version": 2,
+        }
+
+
+def _hip_vmm_available():
+    try:
+        from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+        return hasattr(load_hip_runtime(), "hipMemAddressReserve")
+    except (ImportError, OSError):
+        return False
+
+
+_END_OF_MAPPING_KEEP = []
+
+
+def _at_end_of_mapping(x, image_bytes):
+    """A copy of x's first image_bytes from its first element, ending at the last mapped byte of
+    a VMM mapping whose next granule is reserved and unmapped, so any read past it faults.
+    """
+    import ctypes
+
+    from aiter.dist.device_communicators import vmm_allocator as vmm
+    from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+    hip = load_hip_runtime()
+    device = x.device.index or 0
+    granule = vmm._get_granularity(device)
+    size = -(-image_bytes // granule) * granule
+    physical, address = ctypes.c_void_p(), ctypes.c_void_p()
+    prop = vmm._make_prop(device)
+    vmm._check(hip.hipMemCreate(ctypes.byref(physical), size, ctypes.byref(prop), 0))
+    vmm._check(
+        hip.hipMemAddressReserve(
+            ctypes.byref(address), size + granule, granule, ctypes.c_void_p(0), 0
+        )
+    )
+    vmm._check(hip.hipMemMap(address, size, 0, physical, 0))
+    access = vmm._hipMemAccessDesc(vmm._DEVICE, device, vmm._READ_WRITE)
+    vmm._check(hip.hipMemSetAccess(address, size, ctypes.byref(access), 1))
+    # Left mapped: the child process exits after its last launch.
+    _END_OF_MAPPING_KEEP.append((physical, address))
+    source = torch.empty(0, dtype=torch.uint8, device=x.device)
+    source.set_(x.untyped_storage(), 0, (x.untyped_storage().nbytes(),))
+    start = x.storage_offset() * x.element_size()
+    placed = torch.as_tensor(
+        _DeviceBytes(address.value + size - image_bytes, image_bytes), device=x.device
+    )
+    placed.copy_(source[start : start + image_bytes])
+    out = torch.empty(0, dtype=x.dtype, device=x.device)
+    out.set_(placed.untyped_storage(), 0, x.shape, x.stride())
+    return out
+
+
+def _mxfp8_64x64_end_of_mapping_child(cases):
+    """For each (kv_blocks, kv_range_tokens) of cases, launch the 64x64 MXFP8 row with each pooled
+    K scale's whole allocation ending at the last mapped byte: sol_prepare's two with Jensen on,
+    then sol_tilt_planes' K-scale stack with the tilt. Prints `placed ...` before each launch, and
+    `done` after the last; a read past an allocation is a fault, which ends the process.
+    """
+    for kv_blocks, kv_range_tokens in cases:
+        operands, plan = _mxfp8_64x64_plan(kv_blocks)
+        planes, stacked = _mxfp8_64x64_tilt(operands, plan, rank=2)
+        launches = {
+            "mean_k_scale": (plan, None),
+            "mean_k_var_scale": (plan, None),
+            "tilt mean_k_scale": (stacked, planes),
+        }
+        for label, (tensors, tilt) in launches.items():
+            name = label.split()[-1]
+            launch = functools.partial(
+                _mxfp8_64x64_launch,
+                operands,
+                planes=tilt,
+                jensen=tilt is None,
+                kv_range_tokens=kv_range_tokens,
+            )
+            reference = launch(tensors)
+            torch.cuda.synchronize()
+            x = tensors[name]
+            whole = x.untyped_storage().nbytes() - x.storage_offset() * x.element_size()
+            print(
+                f"placed {label} at {kv_blocks} blocks, range {kv_range_tokens}",
+                flush=True,
+            )
+            out = launch({**tensors, name: _at_end_of_mapping(x, whole)})
+            torch.cuda.synchronize()
+            assert torch.equal(
+                out, reference
+            ), f"{label} changed the output where placed"
+    print("done", flush=True)
+
+
+@skipif(not _hip_vmm_available(), reason="HIP virtual memory management")
+@_requires_sol_row(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE)
+def test_mha_v4_mxfp8_sol_64x64_pooled_k_scale_reads_stay_in_their_allocation():
+    """The 64x64 MXFP8 row's pooled K-scale reads end inside what their producers allocate: each
+    allocation, placed whole at the end of a mapping, leaves the output as it was. A ragged, a
+    whole and a long last scale tile, and KV ranges where the row has them; a read past the
+    mapping faults, which ends the process, so the cases run in one child."""
+    cases = [
+        (8, 0),
+        (SOL_ATTN_TS_KV, 0),
+        (SOL_ATTN_TS_KV + 8, 0),
+        (8 * SOL_ATTN_TS_KV, 0),
+    ]
+    if _sol_attn_row_declares(_SOL_ATTN_MXFP8, _MHA_V4_FINE_TILE, "kv_range"):
+        cases.append((SOL_ATTN_TS_KV, 32 * _MHA_V4_FINE_TILE[1]))
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = (
+        "from op_tests.test_mha_v4_sparse import _mxfp8_64x64_end_of_mapping_child; "
+        f"_mxfp8_64x64_end_of_mapping_child({cases!r})"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    placed = [line for line in result.stdout.splitlines() if line.startswith("placed")]
+    assert (
+        result.returncode == 0 and "done" in result.stdout.splitlines()
+    ), f"stopped with {placed[-1:]} at the end of a mapping:\n{result.stderr[-3000:]}"
+
+
 def test_mha_v4_sol_rejects_recipes_without_a_manifest_row():
     """A missing mode-2 row is a Python error, including on an arch whose MX quantizer aborts.
 
@@ -3009,6 +3281,47 @@ def test_mha_v4_sol_rejects_recipes_without_a_manifest_row():
                 mha_v4_sol(
                     dummy, dummy, dummy, mxfp4, mxfp4, mxfp4, block_tile=block_tile
                 )
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@_requires_sol_row(_SOL_ATTN_FP8)
+@parametrize("head_dim", [96, 192])
+def test_mha_v4_sol_rejects_unsupported_head_dims(head_dim):
+    """K smoothing sees K before the head dimension is checked, so it has to raise, not abort."""
+    fp8 = native_fp8_format()
+    dummy = torch.zeros((1, 256, 1, head_dim), device="cuda", dtype=torch.bfloat16)
+    with expect_raises(ValueError, match="head dimension 64, 128 or 256"):
+        mha_v4_sol(dummy, dummy, dummy, fp8, fp8, fp8)
+
+
+@skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
+@_requires_sol_row(_SOL_ATTN_FP8)
+@parametrize("pooled", ["mean_k", "mean_v"])
+def test_mha_v4_sol_rejects_pooled_operands_past_4gib(pooled):
+    # Batches 2 GiB apart: the third starts at 4 GiB, where a 32-bit offset wraps onto the first.
+    heads, batch, kv_tiles = 2, 3, 4
+    kv_tile = _default_kv_tile(mode=MHA_V4_SOL_MODE)
+    q, k, v = _sparse_fp8_operands(
+        sequence_k=kv_tiles * kv_tile, heads=heads, batch=batch
+    )
+    plan = sol_prepare(
+        q.quantized,
+        k.quantized,
+        v.quantized,
+        beta=0.4,
+        num_heads=heads,
+        BLOCK_N=kv_tile,
+    )
+    compact = plan[pooled]
+    batch_stride = 1 << 31
+    strides = (batch_stride, *compact.stride()[1:])
+    extent = 1 + sum((n - 1) * s for n, s in zip(compact.shape, strides))
+    storage = torch.empty(extent, device=compact.device, dtype=torch.uint8)
+    wide = storage.view(compact.dtype).as_strided(compact.shape, strides)
+    wide.copy_(compact)
+    operand = "K" if pooled == "mean_k" else "V"
+    with expect_raises(RuntimeError, match=f"pooled {operand} spans .* past the 4 GiB"):
+        _sol_attn_launch(q, k, v, plan, **{pooled: wide})
 
 
 def _e8m0_operand(batch, seqlen, heads, head_dim, decades=12.0, seed=0):
@@ -3195,21 +3508,26 @@ _LSE_FP6_P_IDS = ("mxfp4_fp6p", "mxfp6_fp6p", "f8f6_fp6p", "f6f4_fp6p")
 _LSE_SPARSE_IDS = ("bf16", "bf16fp8", "fp8", "i8fp8", "mxfp8", "f6f8", *_LSE_FP6_P_IDS)
 
 
-_LSE_OFF_ARCH = get_gfx() != "gfx950"
+# gfx942 has no MX rows; every row it does have carries the store, as every gfx950 row does.
+_LSE_GFX942_IDS = ("bf16", "bf16fp8", "fp8", "i8fp8")
+
+
+def _lse_off_arch(row_id, block_tile=None):
+    stored = row_id in _LSE_GFX942_IDS or block_tile == _MHA_V4_FINE_TILE
+    return get_gfx() != "gfx950" and not (get_gfx() == "gfx942" and stored)
 
 
 def _lse_ids(ids):
-    """MHA v4 exports a validated LSE on gfx950 only."""
-    return [param(i, skip=_LSE_OFF_ARCH, id=i) for i in ids]
+    return [param(i, skip=_lse_off_arch(i), id=i) for i in ids]
 
 
 def _lse_sparse_tile_params():
     """(row id, block_tile) for every sparse LSE row: None for its default tile, then 64x64."""
-    return [param(i, None, skip=_LSE_OFF_ARCH, id=i) for i in _LSE_SPARSE_IDS] + [
+    return [param(i, None, skip=_lse_off_arch(i), id=i) for i in _LSE_SPARSE_IDS] + [
         param(
             i,
             _MHA_V4_FINE_TILE,
-            skip=_LSE_OFF_ARCH
+            skip=_lse_off_arch(i, _MHA_V4_FINE_TILE)
             or _lacks_sparse_row(i.removesuffix("_fp6p"), _MHA_V4_FINE_TILE),
             id=f"{i}-64x64",
         )
@@ -3340,13 +3658,45 @@ def test_mha_v4_sparse_lse_covers_only_the_selected_blocks(row_id, block_tile):
     assert (torch.logsumexp(scores, dim=-1) - lse).min() > 0.1
 
 
+def _sol_attn_row_declares(recipe, block_tile, capability: str) -> bool:
+    """Whether the Sol-Attn row `recipe` dispatches at `block_tile` declares a manifest column.
+
+    Read from the CSV for the reason _mha_v4_lut_capacity gives: the launcher enforces these
+    capabilities, and there is no Python accessor to ask.
+    """
+    q_tile, kv_tile = recipe.block_tile() if block_tile is None else block_tile
+    asm_dir = os.environ.get("AITER_ASM_DIR", os.path.join(AITER_ROOT_DIR, "hsa"))
+    manifest = os.path.join(asm_dir, get_gfx(), "fmha_v4_fwd", "fmha_v4_fwd.csv")
+    wanted = {
+        "q_format": recipe.qk_format,
+        "k_format": recipe.qk_format,
+        "v_format": recipe.v_format,
+        "v_pack": recipe.v_pack,
+        "q_scale_mode": recipe.qk_scale_mode,
+        "k_scale_mode": recipe.qk_scale_mode,
+        "v_scale_mode": recipe.v_scale_mode,
+        "mode": MHA_V4_SOL_MODE,
+        "ts_qo": q_tile,
+        "ts_kv": kv_tile,
+    }
+    with open(manifest, newline="") as handle:
+        for row in csv.DictReader(
+            filter(lambda line: not line.startswith("#"), handle)
+        ):
+            if all(int(row[column]) == int(value) for column, value in wanted.items()):
+                return bool(int(row[capability]))
+    raise LookupError(f"no Sol-Attn row for {recipe.id} at {q_tile}x{kv_tile}")
+
+
 def _sol_attn_lse_param(recipe_id, tolerance, gfx950_only=False):
     recipe = next(r for r in _SOL_ATTN_RECIPES if r.id == recipe_id)
     missing = _sol_attn_row_missing(recipe) is not None
     return param(
         recipe_id,
         tolerance,
-        skip=missing or (gfx950_only and get_gfx() != "gfx950"),
+        skip=missing
+        or (gfx950_only and get_gfx() != "gfx950")
+        or not _sol_attn_row_declares(recipe, None, "lse"),
         id=recipe_id,
     )
 
@@ -3408,7 +3758,7 @@ def test_mha_v4_sol_lse_is_the_joint_softmax_denominator(recipe_id, tolerance):
     assert (lse - reference.float()).abs().max() < tolerance
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 rows declare sorted")
+@skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 rows declare sorted")
 @parametrize(("recipe", "block_tile"), _sol_attn_geometry_params())
 def test_mha_v4_sol_sorted_dispatch_is_bitwise_raster(recipe, block_tile):
     """Heavy-first dispatch reorders the workgroups, never their work.
@@ -3451,41 +3801,9 @@ def test_mha_v4_sol_sorted_dispatch_is_bitwise_raster(recipe, block_tile):
         assert torch.equal(launched[1], raster[1])
 
 
-# Every gfx950 Sol row declares the Jensen term, and all but the BF16 ones take KV ranges.
-_SOL_ATTN_GFX950_PARAMS = [
-    param(*p.values, skip=p.skip or get_gfx() != "gfx950", id=p.id)
-    for p in _sol_attn_geometry_params()
-]
-
-
-def _sol_attn_row_declares(recipe, block_tile, capability: str) -> bool:
-    """Whether the Sol-Attn row `recipe` dispatches at `block_tile` declares a manifest column.
-
-    Read from the CSV for the reason _mha_v4_lut_capacity gives: the launcher enforces these
-    capabilities, and there is no Python accessor to ask.
-    """
-    q_tile, kv_tile = recipe.block_tile() if block_tile is None else block_tile
-    asm_dir = os.environ.get("AITER_ASM_DIR", os.path.join(AITER_ROOT_DIR, "hsa"))
-    manifest = os.path.join(asm_dir, get_gfx(), "fmha_v4_fwd", "fmha_v4_fwd.csv")
-    wanted = {
-        "q_format": recipe.qk_format,
-        "k_format": recipe.qk_format,
-        "v_format": recipe.v_format,
-        "v_pack": recipe.v_pack,
-        "q_scale_mode": recipe.qk_scale_mode,
-        "k_scale_mode": recipe.qk_scale_mode,
-        "v_scale_mode": recipe.v_scale_mode,
-        "mode": MHA_V4_SOL_MODE,
-        "ts_qo": q_tile,
-        "ts_kv": kv_tile,
-    }
-    with open(manifest, newline="") as handle:
-        for row in csv.DictReader(
-            filter(lambda line: not line.startswith("#"), handle)
-        ):
-            if all(int(row[column]) == int(value) for column, value in wanted.items()):
-                return bool(int(row[capability]))
-    raise LookupError(f"no Sol-Attn row for {recipe.id} at {q_tile}x{kv_tile}")
+# Capability tests select deployed rows below, so they cover gfx942's Sol-Attn rows as well as
+# gfx950's larger set without teaching the tests an architecture-specific recipe list.
+_SOL_ATTN_CAPABILITY_PARAMS = _sol_attn_geometry_params()
 
 
 def _rotated(x):
@@ -3529,7 +3847,7 @@ def _sol_attn_jensen_ref(
     return out, torch.logsumexp(joint, dim=-1)
 
 
-@parametrize(("recipe", "block_tile"), _SOL_ATTN_GFX950_PARAMS)
+@parametrize(("recipe", "block_tile"), _SOL_ATTN_CAPABILITY_PARAMS)
 def test_mha_v4_sol_kv_ranges_merge_to_the_one_range_answer(recipe, block_tile):
     """KV ranges split the softmax, not the result: each range's exact and pooled columns are
     normalized on their own and merged by LSE, which is the joint softmax again. So the ranged
@@ -3539,8 +3857,9 @@ def test_mha_v4_sol_kv_ranges_merge_to_the_one_range_answer(recipe, block_tile):
 
     heads = 2
     q_tile, kv_tile = recipe.block_tile() if block_tile is None else block_tile
+    tail = 37 if _sol_attn_row_declares(recipe, block_tile, "ragged_kv") else 0
     operands = recipe.operands(
-        sequence_k=80 * kv_tile + 37, heads=heads, sequence_q=512, seed=3
+        sequence_k=80 * kv_tile + tail, heads=heads, sequence_q=512, seed=3
     )
     plan = recipe.prepare(*operands, beta=1.0, heads=heads, block_tile=block_tile)
     launch = functools.partial(
@@ -3571,7 +3890,7 @@ def test_mha_v4_sol_kv_ranges_merge_to_the_one_range_answer(recipe, block_tile):
     assert (ranged_lse - reference_lse.float()).abs().max() < 0.2
 
 
-@parametrize(("recipe", "block_tile"), _SOL_ATTN_GFX950_PARAMS)
+@parametrize(("recipe", "block_tile"), _SOL_ATTN_CAPABILITY_PARAMS)
 def test_mha_v4_sol_jensen_term_is_the_block_k_variance(recipe, block_tile):
     """sol_prepare(k_variance=True) hands the kernel the block variance of K in the basis the
     kernel holds K in: rotated for the FP8 and MX recipes, as stored for BF16 and INT8. The kernel
@@ -3595,6 +3914,10 @@ def test_mha_v4_sol_jensen_term_is_the_block_k_variance(recipe, block_tile):
     launch = functools.partial(
         _sol_attn_launch, *operands, plan, recipe=recipe, block_tile=block_tile
     )
+    if not _sol_attn_row_declares(recipe, block_tile, "jensen"):
+        with expect_raises(RuntimeError, match="has no second-order pooled correction"):
+            launch(jensen=True)
+        return
 
     plain = launch()
     corrected, corrected_lse = launch(jensen=True, return_lse=True)
@@ -3640,11 +3963,12 @@ def test_mha_v4_sol_jensen_term_is_the_block_k_variance(recipe, block_tile):
     everything = {"jensen": True, "return_lse": True}
     if _sol_attn_row_declares(recipe, block_tile, "kv_range"):
         everything["kv_range_tokens"] = 32 * kv_tile
-    raster = launch(sorted_dispatch=False, **everything)
-    ordered = launch(sorted_dispatch=True, **everything)
-    torch.cuda.synchronize()
-    assert torch.equal(raster[0], ordered[0]) and torch.equal(raster[1], ordered[1])
-    assert _cosine(ordered[0], corrected) > 0.999
+    if _sol_attn_row_declares(recipe, block_tile, "sorted"):
+        raster = launch(sorted_dispatch=False, **everything)
+        ordered = launch(sorted_dispatch=True, **everything)
+        torch.cuda.synchronize()
+        assert torch.equal(raster[0], ordered[0]) and torch.equal(raster[1], ordered[1])
+        assert _cosine(ordered[0], corrected) > 0.999
 
 
 def _sol_attn_far_pooled_inputs(kv_tile, kv_tiles, heads=2, sequence_q=512, seed=0):
@@ -3678,7 +4002,11 @@ def _sol_attn_far_pooled_inputs(kv_tile, kv_tiles, heads=2, sequence_q=512, seed
 
 @parametrize(
     ("recipe", "block_tile"),
-    [p for p in _SOL_ATTN_GFX950_PARAMS if p.values[0].v_format == native_fp8_format()],
+    [
+        p
+        for p in _sol_attn_geometry_params()
+        if p.values[0].v_format == native_fp8_format()
+    ],
 )
 def test_mha_v4_sol_fp8_p_keeps_pooled_mass_far_below_the_exact_max(recipe, block_tile):
     """FP8-V rows quantize P to e4m3 against the exact pass's max. A pooled block's P carries the
@@ -3720,7 +4048,7 @@ def test_mha_v4_sol_fp8_p_keeps_pooled_mass_far_below_the_exact_max(recipe, bloc
 def test_mha_v4_sol_sorted_dispatch_needs_a_row_that_declares_it():
     """Insisting on sorted dispatch fails loudly where it cannot be honoured.
 
-    Every gfx950 Sol row declares it, so only a non-Sol launch has none to honour.
+    Every gfx942 and gfx950 Sol row declares it, so only a non-Sol launch has none to honour.
     """
     q = torch.randn((1, 512, 2, 128), device="cuda", dtype=torch.bfloat16)
     bf16, none = AttentionFormat.BF16, AttentionScaleMode.NONE
@@ -3791,11 +4119,20 @@ def test_mha_v4_ragged_kv_answers_per_row(q_format, k_format, v_format, mode, ex
 
 
 @skipif(get_gfx() != "gfx942", reason="gfx942 manifest")
-def test_mha_v4_ragged_kv_is_false_on_gfx942():
+def test_mha_v4_ragged_kv_on_gfx942_is_every_block_sparse_row():
     fp8 = native_fp8_format()
     per_tensor = AttentionScaleMode.F32_PER_TENSOR
     operands = mha_v4_operands(fp8, fp8, fp8, per_tensor, per_tensor, per_tensor)
-    assert not mha_v4_ragged_kv(operands, MHA_V4_SOL_MODE)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SOL_MODE)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SPARSE_MODE)
+    none = AttentionScaleMode.NONE
+    bf16 = AttentionFormat.BF16
+    operands = mha_v4_operands(bf16, bf16, bf16, none, none, none)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SOL_MODE)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SPARSE_MODE)
+    operands = mha_v4_operands(bf16, bf16, fp8, none, none, per_tensor)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SOL_MODE)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SPARSE_MODE)
 
 
 @skipif(not _MHA_V4_SPARSE_ARCH, reason="gfx942/gfx950 manifest")
@@ -3863,9 +4200,25 @@ def test_mha_v4_sparse_64x64_follows_the_lut():
             assert not torch.equal(out, outs[j]), f"blocks {i} and {j} gave one result"
 
 
-@_requires_sparse_row("fp8", _MHA_V4_FINE_TILE)
+@parametrize(
+    ("qkv_format", "floor"),
+    [
+        param(
+            fmt,
+            floor,
+            skip=_lacks_sparse_row(name, _MHA_V4_FINE_TILE),
+            id=name,
+        )
+        for name, fmt, floor in (
+            ("bf16", AttentionFormat.BF16, 0.999),
+            ("fp8", FP8, 0.995),
+        )
+    ],
+)
 @parametrize("reversed_order", [False, True])
-def test_mha_v4_sparse_64x64_honours_a_mask_that_varies_per_query_tile(reversed_order):
+def test_mha_v4_sparse_64x64_honours_a_mask_that_varies_per_query_tile(
+    reversed_order, qkv_format, floor
+):
     """Every other sparse case here names one block set and gives it to every query tile, which
     is the one shape of mask that cannot separate the two KV pointers: if K ignored the LUT and
     stayed on block 0 while V followed it, a mask whose blocks are all block 0 still reads the
@@ -3891,9 +4244,9 @@ def test_mha_v4_sparse_64x64_honours_a_mask_that_varies_per_query_tile(reversed_
         q,
         k,
         v,
-        AttentionFormat.BF16,
-        AttentionFormat.BF16,
-        AttentionFormat.BF16,
+        qkv_format,
+        qkv_format,
+        qkv_format,
         block_mask=mask,
         block_tile=_MHA_V4_FINE_TILE,
     )
@@ -3906,7 +4259,7 @@ def test_mha_v4_sparse_64x64_honours_a_mask_that_varies_per_query_tile(reversed_
     reference = torch.einsum("bhqk,bhkd->bhqd", weights, vf).transpose(1, 2)
 
     assert torch.isfinite(out).all()
-    assert _cosine(out, reference) > 0.999
+    assert _cosine(out, reference) > floor
 
 
 @_requires_sol_row(_SOL_ATTN_FP8, _MHA_V4_FINE_TILE)
