@@ -964,7 +964,17 @@ class _CompactDispatch(_Dispatch):
                 else int(token_count) * int(self.config.topk)
             )
             blocks = compact_plan_blocks(routes)
-            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb)
+            route_bound = None
+            if (plan_s1f and not write_tok_map and qb == 128 and align_m == 256
+                    and self.config.world_size == 4 and self.config.topk == 6
+                    and self.config.hidden_dim == 5120 and self.config.experts_per_rank == 96
+                    and blocks == 6 and waves == 32 and token_count is not None
+                    and 0 < int(token_count) <= 8192):
+                # A full b6 token bucket has <=8192 routes per block. Keep
+                # the complete arena/max_routes ABI while staging that chunk
+                # in LDS and copying the send list in coalesced segments.
+                route_bound = 6 * 8192
+            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_bound)
         else:
             waves, blocks = None, None
             key = (align_m, slot)
@@ -992,6 +1002,8 @@ class _CompactDispatch(_Dispatch):
                 }
                 if plan_s1f:
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
+                    if route_bound is not None:
+                        extra["route_bound"] = route_bound
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
             tile_m = align_m

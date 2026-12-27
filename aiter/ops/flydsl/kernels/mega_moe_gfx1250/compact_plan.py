@@ -110,6 +110,7 @@ def compact_plan_lds_bytes(
     emit_runs: bool = True,
     s1f: bool = True,
     use_sparse: bool = False,
+    route_bound: int | None = None,
 ) -> int:
     """Upper bound on the dynamic LDS (bytes) ``compile_tdm_compact_plan``
     allocates for these parameters. Mirrors its ``smem.allocate`` calls and
@@ -127,7 +128,12 @@ def compact_plan_lds_bytes(
     max_routes = max(1, int(max_routes))
     route_vec = 4 if max_routes % 4 == 0 else (2 if max_routes % 2 == 0 else 1)
     plan_blocks = max(1, int(plan_blocks))
-    per_block = -(-max_routes // plan_blocks)
+    # The external capacity still sizes every buffer and histogram. Only
+    # this compilation's proven active route bound sizes the LDS chunk.
+    active_routes = max_routes if route_bound is None else int(route_bound)
+    if not 1 <= active_routes <= max_routes:
+        raise ValueError(f"route_bound={active_routes} exceeds max_routes={max_routes}")
+    per_block = -(-active_routes // plan_blocks)
     chunk_cap = -(-per_block // route_vec) * route_vec
     merge_routes = chunk_cap <= _LDS_ROUTE_CAP
     stage_send = emit_runs and merge_routes
@@ -381,6 +387,7 @@ def compile_tdm_compact_plan(
     s1f: bool = False,
     write_tok_map: bool = True,
     align_m: int | None = None,
+    route_bound: int | None = None,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -502,6 +509,8 @@ def compile_tdm_compact_plan(
         if max_routes >= (1 << 27):
             raise ValueError(f"max_routes={max_routes} overflows the run send offset")
     run_hdr = compact_run_header_dwords(npes=npes, experts_per_rank=epr)
+    if route_bound is not None:
+        kernel_name += f"_rb{int(route_bound)}"
     run_cap = compact_run_capacity(max_routes=max_routes)
     run_buf_bytes = 4 * (run_hdr + (3 if s1f else 2) * run_cap)
     tile_cap = compact_tile_capacity(compact_cap=compact_cap, tile_m=tile_m)
@@ -543,7 +552,12 @@ def compile_tdm_compact_plan(
         route_vec = 1
     # Upper bound on one block's chunk; chunks stay route_vec aligned so the
     # vector loads of every block start on an aligned route.
-    per_block = -(-max_routes // plan_blocks)
+    # The external capacity still sizes every buffer and histogram. Only
+    # this compilation's proven active route bound sizes the LDS chunk.
+    active_routes = max_routes if route_bound is None else int(route_bound)
+    if not 1 <= active_routes <= max_routes:
+        raise ValueError(f"route_bound={active_routes} exceeds max_routes={max_routes}")
+    per_block = -(-active_routes // plan_blocks)
     chunk_cap = -(-per_block // route_vec) * route_vec
     merge_routes = chunk_cap <= _LDS_ROUTE_CAP
     dropped = -1
@@ -563,7 +577,11 @@ def compile_tdm_compact_plan(
     stage_send = emit_runs and merge_routes
     # S1F without tok_map: the other blocks need only the send offsets, which
     # block 0 has before X1, so they are released then (barrier[3]).
-    early_release = emit_runs and stage_send and not write_tok_map and plan_blocks > 1
+    # Bounded staging must retain the original externally visible barrier
+    # words: the non-staged main publishes generation through barrier[1]
+    # and leaves barrier[3] untouched. Keep that release protocol here.
+    early_release = (emit_runs and stage_send and not write_tok_map
+                     and plan_blocks > 1 and route_bound is None)
     # Per-wave ranges of run-order positions (le outer, destination rotated
     # inner) or segments for the send offsets / copies: each wave owns
     # pos_per_wave consecutive ones and sums the prefix before them itself
@@ -900,6 +918,11 @@ def compile_tdm_compact_plan(
                 comm_ops.store_i32_lds(
                     lds_routes + fx.Int64(local) * fx.Int64(4), packed
                 )
+                if const_expr(route_bound is not None and not write_tok_map):
+                    # Main leaves the atomic-packed intermediate in tok_map
+                    # on this path, even though S1F only consumes send_list.
+                    # Preserve that observable side effect and its inverse.
+                    buffer_store(packed, rsrc_map, route)
             else:
                 buffer_store(packed, rsrc_map, route)
 
