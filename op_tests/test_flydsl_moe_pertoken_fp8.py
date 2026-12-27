@@ -198,9 +198,17 @@ def _record_compile(monkeypatch, stage):
     return options
 
 
-def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None, weights=None):
-    """silu(X @ W_gate.T) * (X @ W_up.T) of each route, in fp32; `limit` bounds the
-    gate from above and the up value on both sides first (runtime swiglu_limit)."""
+def _reference_stage1(
+    a1,
+    a1_scale,
+    w1,
+    w1_scale,
+    topk_ids,
+    limit=None,
+    weights=None,
+    act=ActivationType.Silu,
+):
+    """Evaluate the routed gate and up projections and activation in FP32."""
     a = a1.to(torch.float32) * a1_scale.view(-1, 1)
     w = w1.to(torch.float32) * w1_scale.view(*w1.shape[:2], 1)
     inter = w1.shape[1] // 2
@@ -212,7 +220,13 @@ def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None, weights=
         gate, up = y[:, :inter], y[:, inter:]
         if limit is not None:
             gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
-        out[:, s] = torch.nn.functional.silu(gate) * up
+        if act == ActivationType.Silu:
+            out[:, s] = torch.nn.functional.silu(gate) * up
+        elif act == ActivationType.Swiglu:
+            out[:, s] = gate * torch.sigmoid(1.702 * gate) * (up + 1)
+        else:
+            approx = "tanh" if act == ActivationType.GeluTanh else "none"
+            out[:, s] = torch.nn.functional.gelu(gate, approximate=approx) * up
     return out
 
 
@@ -322,6 +336,86 @@ def _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):
         we = w[topk_ids[:, s].long()]  # [T, model_dim, inter_dim]
         out += topk_weights[:, s, None] * torch.einsum("tk,tnk->tn", a[:, s], we)
     return out
+
+
+@_GFX950
+@pytest.mark.parametrize(
+    "act,dtype,doweight",
+    [
+        (ActivationType.Silu, dtypes.fp16, True),
+        (ActivationType.Swiglu, dtypes.bf16, False),
+        (ActivationType.Gelu, dtypes.fp16, False),
+        (ActivationType.GeluTanh, dtypes.bf16, True),
+    ],
+)
+def test_per_token_fused_moe(monkeypatch, act, dtype, doweight):
+    """The public v2 entry hands both stages to legacy, including EP and padding."""
+    from aiter.fused_moe import fused_moe, get_2stage_cfgs
+
+    torch.manual_seed(7)
+    dev = "cuda"
+    t, h, i, e, k = 3, 896, 384, 4, 2
+    pad = 128
+    limit = 1.75 if act in (ActivationType.Silu, ActivationType.Swiglu) else None
+    x = torch.randn(t, h, device=dev)
+    g = torch.randn(e, 2 * i, h, device=dev) / h**0.5
+    w = torch.randn(e, h, i, device=dev) / i**0.5
+    x[:, -pad:] = 0
+    g[:, :, -pad:] = 0
+    g.view(e, 2, i, h)[:, :, -pad:, :] = 0
+    w[:, -pad:, :] = 0
+    w[:, :, -pad:] = 0
+    a1, sx = aiter.pertoken_quant(x, quant_dtype=dtypes.fp8)
+    w1, s1 = aiter.pertoken_quant(g, quant_dtype=dtypes.fp8)
+    w2, s2 = aiter.pertoken_quant(w, quant_dtype=dtypes.fp8)
+    weights = torch.rand(t, k, device=dev)
+    ids = torch.tensor([[0, 1], [2, 4], [4, 6]], device=dev, dtype=dtypes.i32)
+    mask = (torch.arange(2 * e, device=dev) % 2 == 0).int()
+    local = torch.tensor([t - 1], device=dev, dtype=dtypes.i32)
+    out = torch.full((t, h), torch.nan, device=dev, dtype=dtype)
+    with monkeypatch.context() as patch:
+        patch.setenv("AITER_MOEV2", "on")
+        patch.setenv("AITER_FLYDSL_FORCE_REDUCE", "1")
+        patch.setenv("AITER_ONLINE_TUNE", "0")
+        options = [_record_compile(patch, stage) for stage in (1, 2)]
+        get_2stage_cfgs.cache_clear()
+        result = fused_moe(
+            a1,
+            shuffle_weight(w1, (16, 16)),
+            shuffle_weight(w2, (16, 16)),
+            weights,
+            ids,
+            expert_mask=mask,
+            num_local_tokens=local,
+            hidden_pad=pad,
+            intermediate_pad=pad,
+            activation=act,
+            quant_type=QuantType.per_Token,
+            doweight_stage1=doweight,
+            dtype=dtype,
+            swiglu_limit=limit,
+            a1_scale=sx,
+            w1_scale=s1,
+            w2_scale=s2,
+            output=out,
+        )
+    get_2stage_cfgs.cache_clear()
+    assert all(p["per_token"] for p in options) and not options[1]["accumulate"]
+    assert result.data_ptr() == out.data_ptr() and torch.isfinite(out).all()
+
+    # Only even-numbered experts are local. Ignore remote slots and the
+    # final token when reducing. A route weight belongs to just one stage.
+    local_ids = ids // 2
+    mid = _reference_stage1(
+        a1, sx, w1, s1, local_ids, limit, weights if doweight else None, act
+    )
+    a2, sa = aiter.pertoken_quant(mid.to(dtype), quant_dtype=dtypes.fp8)
+    live = mask[ids.long()].float()
+    live[-1] = 0
+    ref = _reference(a2, sa, w2, s2, local_ids, live if doweight else weights * live)
+    got = out.float()
+    diff = (ref - got).square().sum() / (ref.square() + got.square()).sum()
+    assert diff < 1e-3 and not out[-1].count_nonzero()
 
 
 @_GFX950
