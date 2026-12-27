@@ -37,6 +37,7 @@ import ast
 import csv
 import errno
 import os
+import pathlib
 import shutil
 import sys
 import tempfile
@@ -464,6 +465,30 @@ class TestConfigShapeCollision(unittest.TestCase):
         self.assertIn("duplicate shape", (err or "").lower())
         self.assertNotIn("10.5", canonical)
         self.assertIn("9.5", model)
+
+    def test_model_tables_merge_in_name_order(self):
+        """The model tables merge in name order, whatever order the filesystem
+        lists them in: readers keep the first of a repeated key, and the merged
+        columns follow the files' order (ROCm/aiter#9865)."""
+        tmp = tempfile.mkdtemp(prefix="aiter_cfg_order_")
+        try:
+            model_dir = os.path.join(tmp, "aiter", "configs", "model_configs")
+            os.makedirs(model_dir)
+            names = [f"{m}_a8w8_tuned_gemm.csv" for m in ("b", "c", "a")]
+            for name in names:
+                open(os.path.join(model_dir, name), "w").close()
+            core.AITER_ROOT_DIR = tmp
+            real_glob = pathlib.Path.glob
+
+            def reversed_glob(path, *args, **kwargs):
+                return iter(sorted(real_glob(path, *args, **kwargs), reverse=True))
+
+            with mock.patch.object(pathlib.Path, "glob", reversed_glob):
+                found = core.model_config_files("a8w8_tuned_gemm")
+            self.assertEqual([os.path.basename(p) for p in found], sorted(names))
+        finally:
+            core.AITER_ROOT_DIR = self._tmp
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_a4w4_blockscale(self):
         self._check_family("AITER_CONFIG_GEMM_A4W4", "a4w4_blockscale_tuned_gemm")

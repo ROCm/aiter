@@ -6,7 +6,7 @@ import functools
 
 import torch
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 
 @aot_factory("gemm_a16w16_tdm_gfx1250")

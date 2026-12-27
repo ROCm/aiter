@@ -8,7 +8,9 @@ device custom ops dispatch to their fakes, and ``COMPILE_ONLY=1`` makes each
 ``@flyc.jit`` call compile and persist its artifact instead of launching. The
 host code that picks kernels, sizes buffers and derives compile-time
 parameters is the runtime's own, so the cache keys it produces are the ones
-the runtime will look up. Any attempt to reach the GPU runtime raises.
+the runtime will look up. Initializing CUDA or loading a FlyDSL engine
+raises; a device named without its index still reaches HIP
+(:func:`dry_run`).
 """
 
 from __future__ import annotations
@@ -67,6 +69,11 @@ class GpuRuntimeReached(RuntimeError):
     """Host code under :func:`dry_run` reached the GPU runtime."""
 
 
+class OtherBackend(RuntimeError):
+    """Host code under :func:`dry_run` reached Triton's driver, which the dry
+    run does not carry out (a launch, unless ``skip_triton``)."""
+
+
 def _forbid(*_args, **_kwargs):
     raise GpuRuntimeReached("FlyDSL AOT dry run reached the GPU runtime")
 
@@ -92,7 +99,7 @@ class _TritonDriver:
         return 0
 
     def __getattr__(self, name):
-        raise RuntimeError(f"Triton {name} is outside the FlyDSL AOT dry run")
+        raise OtherBackend(f"Triton {name} is outside the FlyDSL AOT dry run")
 
 
 def _triton_driver_patches(arch: str) -> list:
@@ -101,6 +108,25 @@ def _triton_driver_patches(arch: str) -> list:
     except ImportError:
         return []
     return [(driver, "_active", _TritonDriver(arch))]
+
+
+def _skip_triton_launch(*_args, **_kwargs):
+    return None
+
+
+def _triton_launch_patches() -> list:
+    """A Triton launch (``kernel[grid](...)``, autotuned or not) does nothing:
+    its outputs are FakeTensors whose shapes the caller made, and the FlyDSL
+    launches after it in the same call are still reached."""
+    try:
+        from triton.runtime.autotuner import Autotuner
+        from triton.runtime.jit import JITFunction
+    except ImportError:
+        return []
+    return [
+        (JITFunction, "run", _skip_triton_launch),
+        (Autotuner, "run", _skip_triton_launch),
+    ]
 
 
 def _raw_stream_patches() -> list:
@@ -115,8 +141,13 @@ def _raw_stream_patches() -> list:
 
 
 def _torch_guard_modules() -> list:
-    # jit/core.py imports torch_guard through its own sys.path entry, so the
-    # module is loaded twice and each copy decorates its own ops.
+    # After `import aiter`, jit/core.py registers aiter.jit.utils.torch_guard
+    # as the top-level torch_guard, so both names are one module. Imported as
+    # jit.core with aiter/ on sys.path (setup.py's AOT build,
+    # aiter/utility/pretune.py, op_tests/cpp/mha/compile.py,
+    # op_tests/tuning_tests/test_fast_tuning.py), core.py aliases
+    # jit.utils.torch_guard instead while the op modules use
+    # aiter.jit.utils.torch_guard: two copies, each decorating its own ops.
     modules = []
     for name in ("torch_guard", "aiter.jit.utils.torch_guard"):
         module = sys.modules.get(name)
@@ -202,19 +233,39 @@ def _mm_dtype_meta() -> Iterator[None]:
 
 @contextmanager
 def dry_run(
-    arch: str, cu_num: int, name: str | None = None, *, python_ops: bool = False
+    arch: str,
+    cu_num: int,
+    name: str | None = None,
+    *,
+    python_ops: bool = False,
+    skip_triton: bool = False,
+    num_xcds: int | None = None,
 ) -> Iterator[None]:
-    """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs.
+    """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
+    and ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``; the count is
+    a device property, not derivable from the arch, so it defaults to the known
+    part with that arch and CU count).
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
-    replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``)."""
+    replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``). With
+    ``skip_triton``, Triton launches do nothing instead of raising
+    :class:`OtherBackend`, so a call that runs a Triton op before its FlyDSL
+    kernels reaches them.
+
+    Inside, ``torch.cuda.is_available()`` answers False, as in a replay
+    process whose GPUs are hidden, and initializing CUDA or loading a FlyDSL
+    engine raises :class:`GpuRuntimeReached`. Code run inside names a device
+    with its index (``"cuda:0"``): HIP itself resolves the index of
+    ``.to("cuda")`` and ``torch.tensor(data, device="cuda")``."""
     import torch
     from flydsl.compiler.jit_executor import CompiledArtifact
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
     from aiter.jit import core as jit_core
     from aiter.jit.utils import chip_info
+    from aiter.jit.utils.build_targets import target_num_xcds
+    from aiter.ops import moe_sorting_opus
     from aiter.utility import graph_alloc
 
     _register_stream_stub()
@@ -318,24 +369,44 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        chip_info.get_cu_num_device,
+        moe_sorting_opus._kept_workspace_bytes,
     )
+
+    # Varlen caches its CU count by device. A replay can import it for the
+    # first time inside the context, so look it up again when leaving.
+    def clear_varlen_cus():
+        fmha = sys.modules.get("aiter.ops.flydsl.fmha_kernels")
+        if fmha is not None:
+            fmha._varlen_cus.cache_clear()
+
     env = {
         "COMPILE_ONLY": "1",
         "FLYDSL_GPU_ARCH": arch,
         "GPU_ARCHS": arch,
         "CU_NUM": str(cu_num),
     }
+    env["AITER_NUM_XCDS"] = str(num_xcds or target_num_xcds(arch, cu_num))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env))
+        clear_varlen_cus()
+        stack.callback(clear_varlen_cus)
         for function in cached:
             function.cache_clear()
             stack.callback(function.cache_clear)
         for owner, attribute, value in (
             (torch.cuda, "_lazy_init", _forbid),
+            # FakeTensorMode asks it as it is entered, as it moves a tensor to
+            # a device and as it makes its first CUDA tensor; HIP's answer
+            # would open the driver.
+            (torch.cuda, "is_available", lambda: False),
             # Without a GPU an engine loads its kernels with nothing but a
             # printed HIP error, so this is what makes the dry run fail.
             (CompiledArtifact, "_ensure_engine", _forbid),
             (torch.cuda, "current_stream", lambda *_a, **_k: stream),
+            # TDM GEMM allocates split-K scratch under torch.cuda.stream().
+            # A FakeTensor allocation needs no switch to a real device stream.
+            (torch.cuda, "stream", lambda *_a, **_k: nullcontext()),
             (torch.cuda, "Stream", _Stream),
             (torch.cuda, "Event", _Event),
             (torch.cuda, "current_device", lambda: 0),
@@ -368,6 +439,7 @@ def dry_run(
             (jit_core, "_needs_arch_rebuild", lambda _md_name: False),
             *_raw_stream_patches(),
             *_triton_driver_patches(arch),
+            *(_triton_launch_patches() if skip_triton else ()),
         ):
             stack.enter_context(mock.patch.object(owner, attribute, value))
         for module in _torch_guard_modules():
