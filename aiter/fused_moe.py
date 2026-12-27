@@ -4987,6 +4987,23 @@ def get_2stage_cfgs(
                 f"[fused_moe] discarding FlyDSL tuned config for unsupported "
                 f"activation {activation}; using default heuristics"
             )
+        elif (
+            q_type == QuantType.per_Token
+            and q_dtype_a == q_dtype_w == dtypes.fp8
+            and (kn1.endswith("_pt") or kn2.endswith("_pt"))
+            and (
+                activation == ActivationType.Situv2
+                or (activation == ActivationType.Swiglu and not kn1.endswith("_pt"))
+            )
+        ):
+            # A SiLU row can match through the activation-agnostic lookup.
+            # Only the _pt first stage handles a runtime SwiGLU clamp.
+            # SiTUv2 is outside the per-token FlyDSL path.
+            logger.warning(
+                f"[fused_moe] discarding per-token FP8 config for {activation}; "
+                "using default heuristics"
+            )
+            cfg = None
         elif kn1.startswith("flydsl_moe1_abf16_") and (
             gate_mode == GateMode.INTERLEAVE
             or gate_up_interleave is True
@@ -6020,6 +6037,21 @@ def get_2stage_cfgs(
             f"quantization ({q_type}, {q_dtype_a} x {q_dtype_w}): per_Token fp8 "
             "needs a `_pt` afp8_wfp8 kernel and only that call can use one"
         )
+    if is_flydsl1_pt or is_flydsl2_pt:
+        if not weights_shuffled:
+            raise RuntimeError(
+                "per_Token fp8 FlyDSL MoE requires the shuffle_weight() layout "
+                "on both w1 and w2"
+            )
+        # Check before sorting. The first stage reads one expert per sort block.
+        if block_size_M is not None and int(block_size_M) != int(block_m):
+            raise ValueError(
+                f"fused_moe: per_Token fp8 block_size_M={block_size_M} does not "
+                f"match the tuned sort block {block_m}"
+            )
+        # Inter-stage quantization reads the entire row, including padded
+        # columns. Compute the full stored widths just as in the untuned path.
+        hidden_pad = intermediate_pad = 0
     if is_opus1 or is_flydsl1 or is_flydsl2:
         enable_bias = (
             activation == ActivationType.Swiglu

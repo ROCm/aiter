@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL MoE stage 2 for QuantType.per_Token fp8 (the `_pt` afp8_wfp8 kernels)."""
+"""FlyDSL MoE dispatch and both stages for per-token FP8 (`_pt` kernels)."""
+
+import sys
 
 import pytest
 import torch
 
 import aiter
-from aiter import dtypes
+from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import moe_sorting
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_kernels import (
@@ -19,8 +21,72 @@ from aiter.ops.shuffle import shuffle_weight
 
 _GFX950 = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx_runtime() != "gfx950",
-    reason="the per_Token fp8 stage 2 is tuned and tested on gfx950",
+    reason="the per_Token fp8 kernels target gfx950",
 )
+
+
+@pytest.fixture
+def tuned_pt(monkeypatch):
+    """Inject a SiLU row into both the exact and activation-agnostic tables."""
+    moe = sys.modules["aiter.fused_moe"]
+    monkeypatch.setattr(moe, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(moe, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(moe, "get_cu_num", lambda: 256)
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "0")
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "0")
+    monkeypatch.setenv("AITER_ONLINE_TUNE", "0")
+    shape = (4, 1024, 512, 16, 4)
+    types = (dtypes.bf16, dtypes.fp8, dtypes.fp8, QuantType.per_Token)
+    key = ("gfx950", 256, *shape)
+    flags = (*map(str, types), True, False)
+    row = dict(
+        kernelName1="flydsl_moe1_afp8_wfp8_bf16_t32x32x256_w3_pt",
+        kernelName2="flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic_pt",
+        block_m=32,
+        ksplit=0,
+        run_1stage=False,
+    )
+    exact = {(*key, str(ActivationType.Silu), *flags): row}
+    fallback = {(*key, moe._ACT_TYPE_DISABLED_KEY, *flags): row}
+    monkeypatch.setattr(moe, "cfg_2stages", (exact, fallback))
+
+    def resolve(act=ActivationType.Silu, *, asm=False, **kw):
+        if asm:
+            row["kernelName1"] = (
+                "_ZN5aiter47fmoe_stage1_bf16_pertokenFp8_g1u1_32x64_4tg_pf3E"
+            )
+        return moe.get_2stage_cfgs.__wrapped__(
+            *shape, *types, True, act, False, 128, 128, **kw
+        )
+
+    return resolve
+
+
+@pytest.mark.parametrize("asm", [False, True])
+def test_tuned_pt_checks_layout_before_sorting(tuned_pt, asm):
+    md = tuned_pt(asm=asm, block_size_M=32)
+    assert md.stage2.keywords["kernelName"].endswith("_pt")
+    assert (md.stage1.func.__name__ == "asm_stage1") == asm
+    for stage in (md.stage2,) if asm else (md.stage1, md.stage2):
+        assert stage.keywords["inter_dim_pad"] == stage.keywords["model_dim_pad"] == 0
+    for pin in (16, 64):
+        with pytest.raises(ValueError, match="block_size_M"):
+            tuned_pt(asm=asm, block_size_M=pin)
+    for weights in ({"is_shuffled": False}, {"opus_weights_shuffled": False}):
+        with pytest.raises(RuntimeError, match="both w1 and w2"):
+            tuned_pt(asm=asm, **weights)
+
+
+def test_tuned_pt_does_not_reuse_asm_for_swiglu(tuned_pt):
+    md = tuned_pt(ActivationType.Swiglu, asm=True, swiglu_limit=1.0)
+    assert md.stage1.keywords["kernelName"].endswith("_pt")
+    assert md.stage1.keywords["activation"] == ActivationType.Swiglu
+
+
+@pytest.mark.parametrize("asm", [False, True])
+def test_situ_does_not_inherit_a_silu_pt_row(tuned_pt, asm):
+    md = tuned_pt(ActivationType.Situv2, asm=asm)
+    assert md.stage1.func.__name__ == "ck_moe_stage1"
 
 
 def test_pt_name_selects_per_token_scales():

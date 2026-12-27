@@ -317,10 +317,10 @@ def _flydsl_stage1_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
-    # A16W4 stage 1 reads one expert ID per M tile. A different sort
+    # A16W4 and per-token FP8 stage 1 read one expert ID per M tile. A different sort
     # block can make it read the wrong expert's weights and bias.
     if (
-        kernelName.startswith("flydsl_moe1_abf16_wfp4_")
+        (kernelName.startswith("flydsl_moe1_abf16_wfp4_") or parsed.get("per_token"))
         and block_m is not None
         and int(block_m) != parsed["tile_m"]
     ):
