@@ -87,4 +87,7 @@ def _fused_qk_norm_rope_cached_kernel(
 
         rotated = normed * cos[None, :] + sign[None, :] * normed_p * sin[None, :]
         out = tl.where(rotate[None, :], rotated, normed)
+        # The update is in place, and Triton can split a row over warps: all warps
+        # must read their partners before one of them stores.
+        tl.debug_barrier()
         tl.store(base + offs, out.to(base.dtype.element_ty), mask=mask)
