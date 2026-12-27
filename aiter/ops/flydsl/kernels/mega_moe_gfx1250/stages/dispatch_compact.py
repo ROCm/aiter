@@ -979,6 +979,11 @@ class _CompactDispatch(_Dispatch):
                     # Only LDS staging is bounded; all external capacities,
                     # maps, flags and the 15-field kernel ABI stay unchanged.
                     route_bound = 2 * 8192
+                elif blocks == 10 and int(token_count) in (
+                        12416, 12544, 12672, 12800, 13056, 13440, 13568):
+                    # At most 81408 active routes in the captured b10 buckets.
+                    # Bound LDS staging only; keep the full arena and GPU ABI.
+                    route_bound = 10 * 8192
             if (plan_s1f and not write_tok_map and qb == 128 and align_m == 256
                     and self.config.world_size == 4 and self.config.topk == 6
                     and self.config.hidden_dim == 5120 and self.config.experts_per_rank == 96
