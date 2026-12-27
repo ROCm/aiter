@@ -1711,11 +1711,12 @@ def compile_mixed_moe_gemm1_common(
                         return (a0, a1)
 
                 single_b_pipe = mock_gate_only or gate_up_interleave
-                # Must equal the VMEM loads interleaved_half issues after its async
-                # A copy (A and B scales, then one load per B cell): a larger count
-                # lets its barrier pass with the copy still in flight.
+                # Count only VMEM issued after the async A copy. All per-token
+                # paths use immediate block scales. Counting them as loads can
+                # let the barrier pass with the copy still in flight.
+                scale_phases = 0 if per_token else sum(pp_has_scale)
                 async_loads_after_copy = (
-                    (0 if pt_lookahead or ptpc_pipeline else sum(pp_has_scale))
+                    scale_phases
                     * k_unroll_packed
                     * (
                         (0 if a_scale_one else m_repeat_packed)
@@ -3592,9 +3593,9 @@ def _compile_pt_gemm2_reduce(
         expert = fx.Int32(-1)
         weight = fx.Float32(1.0)
         if tid < count:
-            encoded = ptr_buf_tensor(
-                arg_sorted_token_ids, num_records_bytes=count * 4
-            )[tid]
+            encoded = ptr_buf_tensor(arg_sorted_token_ids, num_records_bytes=count * 4)[
+                tid
+            ]
             expert = ptr_buf_tensor(
                 arg_expert_ids, num_records_bytes=((count + 31) >> 5) * 4
             )[tid >> 5]
