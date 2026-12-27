@@ -11,7 +11,7 @@ import torch
 
 from aiter import dtypes, logger
 
-from ...tensor_shim import _preload_compiled, _run_compiled
+from ...tensor_shim import _preload_compiled, _run_compiled, current_stream_arg
 from ..arena import _align_up
 from ..config import (
     _COMPACT_ROUTE_SPEC,
@@ -471,6 +471,7 @@ class _CompactDispatch(_Dispatch):
 
     def build(self, res: _EpResources) -> None:
         self._plan_owned_pointer_cache = {}
+        self._plan_call_launches = {}
         super().build(res)
         from ..compact_plan import compact_plan_blocks
 
@@ -1069,7 +1070,7 @@ class _CompactDispatch(_Dispatch):
         args = (pointers[0], topk_ids_ptr, *pointers[1:7], self.config.rank, token_count)
         if plan_s1f:
             args += (*pointers[7:], int(quant_src_ptr), int(wire_ptr))
-        return args + (fx.Stream(torch.cuda.current_stream()),)
+        return args + (current_stream_arg(),)
 
     def _launch_plan(
         self,
@@ -1081,25 +1082,28 @@ class _CompactDispatch(_Dispatch):
         tok_map: bool = True,
         quant_src: torch.Tensor | None = None,
     ) -> None:
-        plan_s1f = self.fusion.plan_mode(align_m) and not self.fusion.step_off()
+        step_off = self.fusion.step_off()
+        plan_s1f = self.fusion.plan_mode(align_m) and not step_off
         qb = _QUANT_FUSE_BLOCKS if plan_s1f and quant_src is not None else 0
+        # Reuse only this dispatcher's already compiled launch. The exact
+        # public scalar arguments, current fusion verdict and live experiment
+        # overrides identify it; a new build starts with an empty cache.
+        key = (align_m, slot, token_count, bool(tok_map), qb,
+               self.fusion.enabled, step_off, plan_s1f,
+               os.environ.get("AITER_TDM_COMPACT_PLAN_BLOCKS"),
+               os.environ.get("AITER_TDM_COMPACT_PLAN_WAVES"))
+        launch = self._plan_call_launches.get(key)
+        if launch is None:
+            launch = self._plan_for(align_m, slot, token_count,
+                                    tok_map=tok_map, quant_blocks=qb)
+            self._plan_call_launches[key] = launch
         quant_ptr = 0 if quant_src is None else quant_src.data_ptr()
         wire_ptr = 0 if self.fusion.wire is None else self.fusion.wire.data_ptr()
         _run_compiled(
-            self._plan_for(
-                align_m,
-                slot,
-                token_count,
-                tok_map=tok_map,
-                quant_blocks=qb,
-            ),
+            launch,
             *self._plan_args(
-                topk_ids.data_ptr(),
-                token_count,
-                slot,
-                plan_s1f=plan_s1f,
-                quant_src_ptr=quant_ptr,
-                wire_ptr=wire_ptr,
+                topk_ids.data_ptr(), token_count, slot, plan_s1f=plan_s1f,
+                quant_src_ptr=quant_ptr, wire_ptr=wire_ptr,
             ),
         )
         self._plan_pending = True

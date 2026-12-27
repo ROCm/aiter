@@ -431,6 +431,13 @@ class _Stage1Fusion:
     def tile_reasons(self, align_m: int) -> list:
         """Why a step aligned to ``align_m`` cannot run the stage-1 kernel."""
         reasons = []
+        config = self.d.config
+        if (int(align_m) == 96 and
+                (config.world_size, config.experts_per_rank,
+                 config.topk, config.hidden_dim) == (4, 96, 6, 5120)):
+            # Preserve the complete non-S1F dispatch/GEMM1 boundary for
+            # DSV4.1-Flash EP4's 96-row step; its plan has the 10-field ABI.
+            reasons.append("EP4/96-row step keeps separate dispatch and GEMM1")
         if int(align_m) not in _S1F_VARIANTS:
             reasons.append(f"step tile_m {align_m} not in {sorted(_S1F_VARIANTS)}")
         elif int(align_m) not in self.tiles:
