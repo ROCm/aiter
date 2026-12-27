@@ -1004,6 +1004,15 @@ class _CompactDispatch(_Dispatch):
                 # At most 39936 active routes in these two captured buckets.
                 # Bound only LDS staging; preserve arena, outputs and GPU ABI.
                 route_bound = 5 * 8192
+            if (plan_s1f and not write_tok_map and qb == 128 and align_m == 128
+                    and self.config.world_size == 4 and self.config.topk == 6
+                    and self.config.hidden_dim == 5120 and self.config.experts_per_rank == 96
+                    and self.compact.max_routes == 98304 and blocks == 1 and waves == 32
+                    and token_count in (768, 1024)):
+                # K026 has at most 6144 active routes. Bound internal LDS
+                # staging only; retain the full arena, fused wire quantization,
+                # packed map scratch and the complete 15-field GPU interface.
+                route_bound = 8192
             key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_bound)
         else:
             waves, blocks = None, None
