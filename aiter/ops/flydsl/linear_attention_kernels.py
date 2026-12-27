@@ -15,8 +15,8 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.ops.triton.utils.device_info import get_num_sms
 
-from .kernels.gdn_decode_verify import create_gdn_decode_verify_kernel
-from .kernels.gdr_decode import (
+from .kernels.gdn.gdn_decode_verify import create_gdn_decode_verify_kernel
+from .kernels.gdn.gdr_decode import (
     MTP_MODE_CHAIN,
     MTP_MODE_SNAPSHOT,
     create_vk_gdr_decode_kernel,

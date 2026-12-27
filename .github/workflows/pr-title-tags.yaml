@@ -28,7 +28,7 @@ name: PR Title Tags & Labels
 # PR code — it only reads the changed-file list from the API.
 
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [opened, ready_for_review, synchronize, reopened, labeled, unlabeled]
     branches: [main]
 
@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Sync component tags in PR title
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             // The component labels this workflow owns (name -> color). Only
