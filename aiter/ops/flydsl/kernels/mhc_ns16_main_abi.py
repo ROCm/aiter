@@ -10,6 +10,7 @@ typed FlyDSL operation. See the source manifest and CDNA5 ISA sections 5.6.6,
 7.12 and 10 for the required complete schedule and resource/ABI audit.
 """
 from functools import cache
+import re
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -62,6 +63,39 @@ def build_ns16_main_abi(device, mxfp8, has_post):
     key = ('mxfp8' if mxfp8 else 'bf16', bool(has_post))
     assert key in BODY
     source = BODY[key]
+    # Preserve every executable instruction size and relative branch. Only
+    # S_PREFETCH_INST address/length immediates are bounded to useful code.
+    # CDNA5 ISA 15.6 defines 128-byte aligned, 1..32-line instruction prefetch.
+    lines = source.splitlines()
+    terminal = next(i for i, line in enumerate(lines)
+                    if line.strip() == "s_endpgm")
+    assert all(line.strip() in ("s_nop 0", "s_code_end")
+               for line in lines[terminal + 1:])
+    expected = {("bf16", True): (2997, 20372),
+                ("mxfp8", False): (2478, 15452),
+                ("mxfp8", True): (3303, 22152)}
+    instruction_count, code_bytes = expected[key]
+    assert terminal + 1 == instruction_count
+    # Include the mandated 256-byte post-shader margin in the fetch envelope.
+    fetch_limit = ((code_bytes + 256 + 127) // 128) * 128
+    prefetches = [i for i, line in enumerate(lines[:terminal + 1])
+                  if line.startswith("s_prefetch_inst ")]
+    assert len(prefetches) == 7
+    for ordinal, index in enumerate(prefetches):
+        match = re.fullmatch(r"s_prefetch_inst s\[80:81\], (-?0x[0-9a-f]+), null, (\d+)", lines[index])
+        assert match, lines[index]
+        native_start = ordinal * 4096
+        native_length = (int(match[2]) + 1) * 128
+        assert native_length == (4096 if ordinal < 6 else 2048)
+        bounded_start = min(native_start, fetch_limit - 128)
+        bounded_bytes = min(native_length, fetch_limit - bounded_start)
+        assert bounded_start % 128 == bounded_bytes % 128 == 0
+        offset = int(match[1], 0) + bounded_start - native_start
+        offset_text = ("-0x%x" % -offset) if offset < 0 else ("0x%x" % offset)
+        lines[index] = "s_prefetch_inst s[80:81], %s, null, %d" % (offset_text, bounded_bytes // 128 - 1)
+    # 512-byte allocation padding also covers the alignment-dependent 316-byte
+    # terminal lookahead. Actual emitted prefetch is checked before GPU launch.
+    source = "\n".join(lines[:terminal + 1] + ["s_code_end"] * 128) + "\n"
     # Keep native instruction prefetch addresses on a 128-byte boundary.
     # Skip only alignment padding after the required entry mitigation.
     source = 's_branch .L_p046_native_body\n.p2align 7\n.L_p046_native_body:\n' + source
