@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import itertools
 import json
 import sys
 
@@ -33,9 +34,25 @@ K3_NUM_HEADS = [24, 12]  # 96 heads sharded tp4 / tp8
 K3_LOWER_BOUND = -5.0
 
 
-def make_inputs(B, T, H, device):
-    """B sequences of T tokens in vLLM's layout: dense q/k/v/g, beta a column of in_proj."""
-    D, total = K3_HEAD_DIM, B * T
+def parse_seqlens(spec):
+    """Sequence lengths from "L" items joined by commas; "LxN" repeats L N times."""
+    lens = []
+    for item in spec.split(","):
+        length, _, count = item.partition("x")
+        lens += [int(length)] * int(count or 1)
+    return lens
+
+
+def make_cu_seqlens(lens, device):
+    return torch.tensor(
+        [0, *itertools.accumulate(lens)], dtype=torch.int32, device=device
+    )
+
+
+def make_inputs(lens, H, device):
+    """Sequences of lens tokens in the serving layout: dense q/k/v/g, beta a column of
+    in_proj."""
+    D, total = K3_HEAD_DIM, sum(lens)
     width = 4 * H * D + D + H
     width += -width % 16
     in_proj = torch.randn(1, total, width, dtype=torch.bfloat16, device=device)
@@ -53,42 +70,36 @@ def make_inputs(B, T, H, device):
             torch.empty(H, dtype=torch.float32, device=device).uniform_(1, 16)
         ),
         "dt_bias": torch.randn(H * D, dtype=torch.float32, device=device),
-        "cu_seqlens": torch.arange(0, total + 1, T, dtype=torch.int32, device=device),
+        "cu_seqlens": make_cu_seqlens(lens, device),
     }
 
 
-def traffic_bytes(B, T, H, stage, device, state_dtype=torch.float32):
+def traffic_bytes(lens, H, stage, state_dtype=torch.float32):
     D = K3_HEAD_DIM
-    tok = B * T * H * D * 2  # one [T, H, 128] bf16 tensor
-    nt = B * triton.cdiv(T, CHUNK_SIZE) * H
+    tok = sum(lens) * H * D * 2  # one [T, H, 128] bf16 tensor
+    nt = sum(triton.cdiv(t, CHUNK_SIZE) for t in lens) * H
     ws = (
         3 * tok + tok // 2 + nt * D * (CHUNK_SIZE * 2 + 4)
     )  # qg, w, u, aqk, kg_t, decay
-    state = (
-        B
-        * H
-        * D
-        * D
-        * torch.tensor([], dtype=state_dtype, device=device).element_size()
-    )
-    prepare = 4 * tok + B * T * H * 2 + ws
+    state = len(lens) * H * D * D * state_dtype.itemsize
+    prepare = 4 * tok + sum(lens) * H * 2 + ws
     walk = ws + tok + 2 * state
     return {"prepare": prepare, "walk": walk, "total": prepare + walk}[stage]
 
 
-def _generate_kda_pool_inputs(B, T, H, device, state_dtype):
+def _generate_kda_pool_inputs(lens, H, device, state_dtype):
     """Build one dense q/k/v/g/beta/state/out set.
 
     Pure setup, not measured. Each call is one rotating-buffer pool entry:
     independent random projections and state, so replaying through the pool
     during timing defeats cache residency instead of timing one fixed buffer
     repeatedly. cu_seqlens/chunk_indices/chunk_offsets stay fixed outside the
-    pool -- they are deterministic given (B, T), and prepare_chunk_kda_metadata
+    pool -- they are deterministic given lens, and prepare_chunk_kda_metadata
     syncs the host, which a graph capture rejects.
     """
-    inp = make_inputs(B, T, H, device)
+    inp = make_inputs(lens, H, device)
     state = torch.randn(
-        B, H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
+        len(lens), H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
     )
     out = torch.empty_like(inp["v"])
     return (
@@ -107,7 +118,7 @@ def _generate_kda_pool_inputs(B, T, H, device, state_dtype):
 _KDA_POOL_FIELDS = ["q", "k", "v", "g", "beta", "A_log", "dt_bias", "state", "out"]
 
 
-def _generate_kda_prepare_pool_inputs(B, T, H, device):
+def _generate_kda_prepare_pool_inputs(lens, H, device):
     """Build one dense q/k/v/g/beta set for chunk_kda_prepare, no state/out.
 
     chunk_kda_prepare never reads state or out, so leaving them out of the
@@ -115,7 +126,7 @@ def _generate_kda_prepare_pool_inputs(B, T, H, device):
     tensors actually touched during replay; counting unused tensors would
     undersize the active footprint relative to the requested target.
     """
-    inp = make_inputs(B, T, H, device)
+    inp = make_inputs(lens, H, device)
     return (
         inp["q"],
         inp["k"],
@@ -131,10 +142,10 @@ _KDA_PREPARE_POOL_FIELDS = ["q", "k", "v", "g", "beta", "A_log", "dt_bias"]
 
 
 def _generate_kda_walk_pool_inputs(
-    B, T, H, device, cu_seqlens, chunk_indices, state_dtype
+    lens, H, device, cu_seqlens, chunk_indices, state_dtype
 ):
     """Build one walk workspace via an untimed chunk_kda_prepare call."""
-    inp = make_inputs(B, T, H, device)
+    inp = make_inputs(lens, H, device)
     ws = chunk_kda_prepare(
         q=inp["q"],
         k=inp["k"],
@@ -148,7 +159,7 @@ def _generate_kda_walk_pool_inputs(
         chunk_indices=chunk_indices,
     )
     state = torch.randn(
-        B, H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
+        len(lens), H, K3_HEAD_DIM, K3_HEAD_DIM, dtype=state_dtype, device=device
     )
     out = torch.empty_like(ws["u"])
     return ws["qg"], ws["w"], ws["u"], ws["kg_t"], ws["aqk"], ws["decay"], state, out
@@ -255,15 +266,21 @@ def benchmark(args):
     lines = ["gluon", "gluon_prepare"] + [f"gluon_walk:{c}" for c in args.walk_configs]
     if "triton" in args.backends:
         lines.append("triton")
+    if args.seqlens:
+        x_names = ["H", "seqlens"]
+        x_vals = [(h, s) for h in args.num_heads for s in args.seqlens]
+    else:
+        x_names = ["H", "B", "T"]
+        x_vals = [
+            (h, b, t)
+            for h in args.num_heads
+            for b in args.batch_sizes
+            for t in args.seq_lens
+        ]
     configs = [
         triton.testing.Benchmark(
-            x_names=["H", "B", "T"],
-            x_vals=[
-                (h, b, t)
-                for h in args.num_heads
-                for b in args.batch_sizes
-                for t in args.seq_lens
-            ],
+            x_names=x_names,
+            x_vals=x_vals,
             line_arg="provider",
             line_vals=lines,
             line_names=lines,
@@ -279,22 +296,22 @@ def benchmark(args):
     )
 
     @triton.testing.perf_report(configs)
-    def bench_chunk_kda(H, B, T, provider):
+    def bench_chunk_kda(H, provider, B=None, T=None, seqlens=None):
         torch.manual_seed(0)
         device = args.device
-        total = B * T
-        # Deterministic given (B, T), so computed once and shared by every
+        lens = parse_seqlens(seqlens) if seqlens else [T] * B
+        # Deterministic given lens, so computed once and shared by every
         # pool entry rather than rotated.
-        cu_seqlens = torch.arange(0, total + 1, T, dtype=torch.int32, device=device)
-        state_indices = torch.arange(B, dtype=torch.int32, device=device)
-        has_initial_state = torch.ones(B, dtype=torch.bool, device=device)
+        cu_seqlens = make_cu_seqlens(lens, device)
+        state_indices = torch.arange(len(lens), dtype=torch.int32, device=device)
+        has_initial_state = torch.ones(len(lens), dtype=torch.bool, device=device)
         # built once: the metadata syncs the host, which a graph capture rejects
         ci, co = prepare_chunk_kda_metadata(cu_seqlens)
         stage = "total"
 
         if provider == "gluon":
             pool_gen = functools.partial(
-                _generate_kda_pool_inputs, B, T, H, device, state_dtype
+                _generate_kda_pool_inputs, lens, H, device, state_dtype
             )
             bencher.build_pool([pool_gen], [_KDA_POOL_FIELDS])
             kernel_fn = _make_gluon_kernel_fn(
@@ -303,7 +320,7 @@ def benchmark(args):
         elif provider == "gluon_prepare":
             stage = "prepare"
             pool_gen = functools.partial(
-                _generate_kda_prepare_pool_inputs, B, T, H, device
+                _generate_kda_prepare_pool_inputs, lens, H, device
             )
             bencher.build_pool([pool_gen], [_KDA_PREPARE_POOL_FIELDS])
             kernel_fn = _make_prepare_kernel_fn(cu_seqlens, ci)
@@ -313,8 +330,7 @@ def benchmark(args):
             walk_config = {**args.config, "BV": bv, "num_warps": nw}
             pool_gen = functools.partial(
                 _generate_kda_walk_pool_inputs,
-                B,
-                T,
+                lens,
                 H,
                 device,
                 cu_seqlens,
@@ -326,7 +342,7 @@ def benchmark(args):
                 cu_seqlens, co, state_indices, has_initial_state, walk_config
             )
         else:
-            pool_gen = functools.partial(_generate_kda_pool_inputs, B, T, H, device)
+            pool_gen = functools.partial(_generate_kda_pool_inputs, lens, H, device)
             bencher.build_pool([pool_gen], [_KDA_POOL_FIELDS])
             kernel_fn = _make_triton_kernel_fn(
                 cu_seqlens, state_indices, has_initial_state
@@ -335,7 +351,7 @@ def benchmark(args):
         ms = bencher.bench(kernel_fn)
         if args.metric == "time":
             return ms * 1e3
-        return traffic_bytes(B, T, H, stage, args.device, state_dtype) / ms * 1e-9
+        return traffic_bytes(lens, H, stage, state_dtype) / ms * 1e-9
 
     bench_chunk_kda.run(
         save_path="." if args.o else None, print_data=True, show_plots=False
@@ -349,6 +365,13 @@ def parse_args():
     )
     parser.add_argument("--batch_sizes", type=int, nargs="+", default=[1, 3, 8])
     parser.add_argument("--seq_lens", type=int, nargs="+", default=[1024, 4096])
+    parser.add_argument(
+        "--seqlens",
+        nargs="+",
+        default=None,
+        help="varlen batches in place of the batch_sizes x seq_lens grid, each a "
+        "comma list of lengths where LxN repeats L N times, e.g. 4096x8 8191,4097,65",
+    )
     parser.add_argument("--num_heads", type=int, nargs="+", default=K3_NUM_HEADS)
     parser.add_argument("--state_dtype", default="fp32", choices=["fp32", "bf16"])
     parser.add_argument(

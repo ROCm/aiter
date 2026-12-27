@@ -108,7 +108,8 @@ def sort_impl(default):
 
 @contextlib.contextmanager
 def disable_fused_decode_sort_quant(disabled: bool = True):
-    """Run the generic sort and MXFP4 quant where the fused decode kernel would run."""
+    """Run the generic sort and activation quant where a fused decode sort+quant
+    kernel (MXFP4 per-1x32 or fp8 per-1x128) would run."""
     global _fused_decode_sort_quant_off
     previous, _fused_decode_sort_quant_off = _fused_decode_sort_quant_off, disabled
     try:
