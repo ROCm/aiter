@@ -23,9 +23,11 @@ Constraint: ONLY supports head_dim=128 and num_heads <= 128.
 from torch import Tensor
 
 from aiter.jit.core import compile_ops
+from aiter.utility import dtypes
 
 
 # Shares the same JIT-compiled module as gated_rmsnorm_fp8_group_quant.
+@dtypes.guard_fp8_args("gated_rmsnorm_fp8_per_token_quant", always=True)
 @compile_ops("module_gated_rmsnorm_quant", develop=True)
 def gated_rmsnorm_fp8_per_token_quant(
     out: Tensor,

@@ -404,8 +404,14 @@ def test_refused_layouts():
     host check's message. A failed check in this module ends the process, so
     each call runs in a child process. A case that is not refused fails the
     script, so a regression in the host checks cannot exit 0."""
+    has_fp8 = dtypes.has_hw_fp8_cvt()
     rets, not_refused = [], []
     for case, call, message in _REFUSE_CASES:
+        expected = (
+            message
+            if has_fp8 or case != "rope_fp8_out_last_dim"
+            else "requires hardware fp8 conversion"
+        )
         child = subprocess.run(
             [sys.executable, "-c", _REFUSE_SETUP + call],
             capture_output=True,
@@ -413,7 +419,7 @@ def test_refused_layouts():
             timeout=600,
             check=False,
         )
-        refused = child.returncode != 0 and message in child.stderr
+        refused = child.returncode != 0 and expected in child.stderr
         if refused:
             aiter.logger.info(f"{case}: refused as expected")
         else:

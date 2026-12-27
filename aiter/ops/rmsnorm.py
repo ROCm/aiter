@@ -8,6 +8,7 @@ from ..jit.core import compile_ops
 from ..jit.utils.chip_info import get_gfx_runtime
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
+from ..utility import dtypes
 from .quant import get_dtype_max
 
 # opus is the sole rmsnorm backend (fp16/bf16/fp32, any hidden). Only group_size/
@@ -246,6 +247,8 @@ def _quant(
     # in the kernel -- no host staging copy. In-place when residual_out is None.
     _check(input, weight)
     qmax, out_code = _qmax_outcode(out.dtype)
+    if out_code == 1:
+        dtypes.require_hw_fp8_cvt("rms_norm_quant_opus", out)
     hidden = input.shape[-1]
     rows = input.numel() // hidden
     _rms_norm_quant_opus_raw(
@@ -660,6 +663,7 @@ def rmsnorm2d_fwd_with_add_dynamicquant(
         )
 
 
+@dtypes.guard_fp8_args("add_rmsnorm_quant", tensor_args=("out",))
 @compile_ops("module_rmsnorm_quant", develop=True)
 def add_rmsnorm_quant(
     out: Tensor,
@@ -688,6 +692,7 @@ def add_rmsnorm(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("rmsnorm_quant", tensor_args=("out",))
 @compile_ops("module_rmsnorm_quant", develop=True)
 def rmsnorm_quant(
     out: Tensor,

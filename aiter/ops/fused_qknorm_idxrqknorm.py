@@ -7,26 +7,17 @@ from torch import Tensor
 
 from ..jit.core import compile_ops
 from ..jit.utils.chip_info import get_gfx_runtime
+from ..utility import dtypes
 
 FUSED_QKNORM_IDXRQKNORM_SUPPORTS_PACKED_SHUFFLE = True
 FUSED_QKNORM_IDXRQKNORM_SUPPORTS_FP8_INDEX_Q = True
 
-_FP8_E4M3_DTYPES = tuple(
-    dt
-    for dt in (
-        getattr(torch, "float8_e4m3fn", None),
-        getattr(torch, "float8_e4m3fnuz", None),
-    )
-    if dt is not None
-)
-
-
-# Targets with opus::fp32_to_fp8 (opus.hpp).
-_FP8_CVT_GFX = ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250")
+# Targets with opus::fp32_to_fp8 (shared with aiter.utility.dtypes).
+_FP8_CVT_GFX = tuple(sorted(dtypes._FP8_CVT_ARCHS))
 
 
 def _is_fp8_e4m3_tensor(t: Tensor | None) -> bool:
-    return t is not None and t.dtype in _FP8_E4M3_DTYPES
+    return t is not None and dtypes.is_fp8_e4m3_dtype(t.dtype)
 
 
 @compile_ops(
@@ -449,8 +440,8 @@ def fused_qknorm_idxrqknorm(
     ):
         return
 
-    # opus has no fp4 conversion off gfx950 and no fp8 conversion on gfx1100/gfx115x: the
-    # stores would silently write zeros.
+    # opus has no fp4 conversion off gfx950 and no fp8 conversion on non-FP8 targets:
+    # the stores would silently write zeros.
     fp4_dtypes = {"mxfp4", "nvfp4"} & {kv_cache_dtype, index_cache_dtype}
     if fp4_dtypes and get_gfx_runtime() != "gfx950":
         raise RuntimeError("fused_qknorm_idxrqknorm mxfp4/nvfp4 caches require gfx950")
@@ -466,6 +457,26 @@ def fused_qknorm_idxrqknorm(
         and isinstance(kv_cache_dtype, str)
         and kv_cache_dtype.startswith("fp8")
     )
+    use_fp8_index_cache = (
+        kv_cache_k is not None
+        and not skip_index_branch
+        and num_index_heads > 0
+        and index_cache is not None
+        and isinstance(index_cache_dtype, str)
+        and index_cache_dtype.startswith("fp8")
+    )
+    use_fp8_index = not skip_index_branch and (
+        _is_fp8_e4m3_tensor(index_q_out)
+        or (index_q_out is not None and index_q_out.dtype == torch.uint8)
+        or use_fp8_index_cache
+    )
+    if (
+        use_fp8_index
+        or use_fp8_kv_cache
+        or _is_fp8_e4m3_tensor(kv_cache_k)
+        or _is_fp8_e4m3_tensor(kv_cache_v)
+    ):
+        dtypes.require_hw_fp8_cvt("fused_qknorm_idxrqknorm", qkv)
     use_per_token_kv_scale = use_fp8_kv_cache and kv_cache_dtype in (
         "fp8",
         "fp8_e4m3",

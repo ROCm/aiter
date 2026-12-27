@@ -98,6 +98,8 @@ def fused_qk_rmsnorm_group_quant(
                 "fused_qk_rmsnorm_group_quant currently supports fp8/fp4x2 output quant only; "
                 f"got {q_out_quantized.dtype}"
             )
+        if dtypes.is_fp8_e4m3_dtype(q_out_quantized.dtype):
+            dtypes.require_hw_fp8_cvt("fused_qk_rmsnorm_group_quant", q_out_quantized)
         if q_out_quantized.dtype == dtypes.fp4x2:
             if transpose_scale:
                 raise ValueError(
@@ -161,6 +163,8 @@ def fused_qk_rmsnorm_per_token_quant(
             "fused_qk_rmsnorm_per_token_quant currently supports fp8 output quant only; "
             f"got {q_out_quantized.dtype}"
         )
+    if dtypes.is_fp8_e4m3_dtype(q_out_quantized.dtype):
+        dtypes.require_hw_fp8_cvt("fused_qk_rmsnorm_per_token_quant", q_out_quantized)
     if q_out_scale.dim() != 2 or q_out_scale.size(1) != 1:
         raise ValueError(
             "fused_qk_rmsnorm_per_token_quant expects q_out_scale with shape [m, 1]"

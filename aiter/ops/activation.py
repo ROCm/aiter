@@ -4,6 +4,7 @@
 from torch import Tensor
 
 from ..jit.core import compile_ops
+from ..utility import dtypes
 
 MD_NAME = "module_activation"
 
@@ -34,6 +35,7 @@ def gelu_and_mul_bias(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("scaled_silu_and_mul", tensor_args=("out",))
 @compile_ops("module_activation", develop=True)
 def scaled_silu_and_mul(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
@@ -56,6 +58,7 @@ def silu_and_mul_mxfp8(
     """
 
 
+@dtypes.guard_fp8_args("silu_and_mul_quant", tensor_args=("out",))
 @compile_ops("module_activation", develop=True)
 def silu_and_mul_quant(
     out: Tensor,
@@ -67,6 +70,7 @@ def silu_and_mul_quant(
 ) -> None: ...
 
 
+@dtypes.guard_fp8_args("situv2_and_mul_quant", always=True)
 @compile_ops("module_activation", develop=True)
 def situv2_and_mul_quant(
     out: Tensor,

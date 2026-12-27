@@ -110,6 +110,8 @@ def test_fused_qk_rmsnorm_group_quant_compiles_with_an_e8m0_scale(monkeypatch):
         "_fused_qk_rmsnorm_group_quant_kernel",
         lambda _out, scale, *_a, **_kw: _write_scale(scale),
     )
+    # No kernel runs here, so the FP8 output needs no FP8 conversion hardware.
+    monkeypatch.setattr(dtypes, "require_hw_fp8_cvt", lambda *_a, **_kw: None)
 
     def model(x):
         scale = torch.empty((2, 2), dtype=dtypes.fp8_e8m0)
@@ -134,6 +136,8 @@ def test_inverse_rope_group_quant_compiles_with_an_e8m0_scale(monkeypatch):
         "_inverse_rope_group_quant_kernel",
         lambda _o, _out, scale, *_a, **_kw: _write_scale(scale),
     )
+    # No kernel runs here, so the FP8 output needs no FP8 conversion hardware.
+    monkeypatch.setattr(dtypes, "require_hw_fp8_cvt", lambda *_a, **_kw: None)
 
     def model(o, positions, cos, sin):
         # Pass the buffers explicitly: omitting them routes to the v2 contract,

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import argparse
+import functools
+import inspect
 import os
 
 import torch
@@ -68,6 +70,169 @@ def normalize_fp8_dtype(dtype):
     if dtype in _E4M3_FLAVORS and fp8 in _E4M3_FLAVORS and dtype is not fp8:
         return fp8
     return dtype
+
+
+# GPUs whose device code compiles hardware FP8 conversion instructions
+# (opus.hpp::fp32_to_fp8 / fp8_to_fp32 and aiter_opus_plus.h::fp32_to_fp8_*).
+# On any other target those helpers fall back to compile-only zero stubs.
+_FP8_CVT_ARCHS = frozenset(
+    ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250", "gfx1250-strict")
+)
+_E4M3_FLAVORS_SET = frozenset(_E4M3_FLAVORS)
+
+try:
+    from torch.compiler import assume_constant_result as _assume_constant_result
+except ImportError:
+
+    def _assume_constant_result(fn):
+        return fn
+
+
+def _cuda_device_index(device) -> int | None:
+    if device is None:
+        return None
+    if isinstance(device, int) and not isinstance(device, bool):
+        return device if device >= 0 else None
+    if isinstance(device, torch.Tensor):
+        return device.device.index if device.is_cuda else None
+    if getattr(device, "type", None) == "cuda":
+        return getattr(device, "index", None)
+    return None
+
+
+@functools.cache
+def _hw_fp8_cvt(device_index: int | None) -> bool | str:
+    """True with hardware FP8 conversion, else the arch name; detected once per device."""
+    from ..jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_device
+
+    # Fake CUDA tensors carry an index in a process without a visible GPU: like an
+    # AOT replay process, it gets the arch of get_gfx_runtime().
+    if (
+        device_index is not None
+        and os.getenv("AITER_AOT_REPLAY") != "1"
+        and torch.version.hip is not None
+        and torch.cuda.is_available()
+    ):
+        gfx = get_gfx_runtime_device(device_index)
+    else:
+        gfx = get_gfx_runtime()
+    return True if gfx in _FP8_CVT_ARCHS else gfx
+
+
+@_assume_constant_result
+def _probe_hw_fp8_cvt(device_index: int | None) -> bool | str:
+    """_hw_fp8_cvt() for code that Dynamo traces: it keeps the answer as a constant.
+
+    Without the decorator it traces into _hw_fp8_cvt() and warns about its cache.
+    """
+    return _hw_fp8_cvt(device_index)
+
+
+def has_hw_fp8_cvt(device=None) -> bool:
+    """Whether ``device`` (or process runtime GPU) has hardware FP8 conversion."""
+    return _probe_hw_fp8_cvt(_cuda_device_index(device)) is True
+
+
+def require_hw_fp8_cvt(op_name: str, device=None) -> None:
+    """Raise RuntimeError on targets without hardware FP8 conversion instructions."""
+    gfx = _probe_hw_fp8_cvt(_cuda_device_index(device))
+    if gfx is not True:
+        raise RuntimeError(
+            f"{op_name}: fp8 requires hardware fp8 conversion "
+            f"({', '.join(sorted(_FP8_CVT_ARCHS))}), got {gfx}"
+        )
+
+
+def is_fp8_e4m3_dtype(dtype) -> bool:
+    """True for torch.float8_e4m3fn or torch.float8_e4m3fnuz (never uint8)."""
+    return dtype in _E4M3_FLAVORS_SET
+
+
+def guard_fp8_args(
+    op_name: str,
+    *,
+    tensor_args: tuple[str, ...] = (),
+    dtype_str_args: tuple[str, ...] = (),
+    always: bool = False,
+):
+    """Wrap a @compile_ops entry point without changing its torch.ops.aiter name."""
+    e4m3 = _E4M3_FLAVORS_SET
+
+    def decorator(fn):
+        params = list(inspect.signature(fn).parameters.values())
+        names = [p.name for p in params]
+
+        def _slot(arg_name: str):
+            idx = names.index(arg_name)
+            p = params[idx]
+            default = None if p.default is inspect.Parameter.empty else p.default
+            return (idx, arg_name, default)
+
+        t_slots = tuple(_slot(n) for n in tensor_args)
+        s_slots = tuple(_slot(n) for n in dtype_str_args)
+
+        if always:
+            dev_idx = next(
+                (i for i, p in enumerate(params) if "Tensor" in str(p.annotation)),
+                0 if params else None,
+            )
+            dev_name = names[dev_idx] if dev_idx is not None else None
+
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                val = (
+                    (args[dev_idx] if dev_idx < len(args) else kwargs.get(dev_name))
+                    if dev_idx is not None
+                    else None
+                )
+                dev = val.device.index if getattr(val, "is_cuda", False) else None
+                if _probe_hw_fp8_cvt(dev) is not True:
+                    require_hw_fp8_cvt(op_name, dev)
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        if len(t_slots) == 1 and not s_slots:
+            idx0, name0, default0 = t_slots[0]
+
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                val = args[idx0] if idx0 < len(args) else kwargs.get(name0, default0)
+                if val is not None and getattr(val, "dtype", None) in e4m3:
+                    dev = val.device.index if getattr(val, "is_cuda", False) else None
+                    if _probe_hw_fp8_cvt(dev) is not True:
+                        require_hw_fp8_cvt(op_name, dev)
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        dev_slot = t_slots[0] if t_slots else None
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            for idx, name, default in t_slots:
+                val = args[idx] if idx < len(args) else kwargs.get(name, default)
+                if val is not None and getattr(val, "dtype", None) in e4m3:
+                    dev = val.device.index if getattr(val, "is_cuda", False) else None
+                    if _probe_hw_fp8_cvt(dev) is not True:
+                        require_hw_fp8_cvt(op_name, dev)
+                    return fn(*args, **kwargs)
+            for idx, name, default in s_slots:
+                val = args[idx] if idx < len(args) else kwargs.get(name, default)
+                if isinstance(val, str) and val.startswith("fp8"):
+                    ref = None
+                    if dev_slot is not None:
+                        di, dn, dd = dev_slot
+                        ref = args[di] if di < len(args) else kwargs.get(dn, dd)
+                    dev = ref.device.index if getattr(ref, "is_cuda", False) else None
+                    if _probe_hw_fp8_cvt(dev) is not True:
+                        require_hw_fp8_cvt(op_name, dev)
+                    return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 i4x2 = getattr(torch, "int4", _8bit_fallback)
