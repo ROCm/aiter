@@ -213,11 +213,6 @@ def _pt_fp8_flydsl_default(p) -> bool:
         cu_num=p.cu_num,
         has_tuned_row=False,
         run_1stage=run_1stage,
-        token=s.m_bucket,
-        topk=s.topk,
-        expert=s.experts,
-        model_dim=s.model_dim,
-        inter_dim=s.inter_dim,
         dtype=p.out_dtype,
         q_dtype_a=p.act_in.dtype,
         q_dtype_w=p.w1.dtype,
@@ -225,16 +220,6 @@ def _pt_fp8_flydsl_default(p) -> bool:
         activation=p.activation.activation,
         is_shuffled=p.fully_shuffled,
         use_g1u1=p.layout.g1u1,
-        doweight_stage1="doweight_stage1" in p.features,
-        has_bias="bias1" in p.features or "bias2" in p.features,
-        hidden_pad=p.layout.hidden_pad,
-        intermediate_pad=p.layout.intermediate_pad,
-        is_ep=p.is_ep,
-        block_size_M=p.extras.get("block_size_M"),
-        has_stage2_scatter="scatter" in p.features,
-        has_num_local_tokens="num_local_tokens" in p.features,
-        gate_mode=p.gate_mode,
-        gate_up_interleave=p.layout.gate_up_interleave,
     )
 
 

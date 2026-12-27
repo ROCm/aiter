@@ -4256,10 +4256,8 @@ def _can_reroute_bf16_to_a16wmix(
     return _swiglu_limit_is_active(swiglu_limit)
 
 
-# Where the untuned per_Token fp8 pair changes its tile rule. Up to this many
-# tokens the default runs 2-stage with or without a swiglu_limit; more tokens
-# reach the pair only under one, and pick their tiles by the sorted rows per
-# expert.
+# Larger batches reach the pair when no single-stage kernel applies or a
+# SiLU clamp is requested. Size their M tiles by the sorted rows per expert.
 _PT_FP8_FEW_TOKENS = 16
 
 
@@ -4318,11 +4316,6 @@ def _pt_fp8_flydsl_is_default(
     cu_num,
     has_tuned_row,
     run_1stage,
-    token,
-    topk,
-    expert,
-    model_dim,
-    inter_dim,
     dtype,
     q_dtype_a,
     q_dtype_w,
@@ -4330,16 +4323,6 @@ def _pt_fp8_flydsl_is_default(
     activation,
     is_shuffled,
     use_g1u1,
-    doweight_stage1,
-    has_bias,
-    hidden_pad,
-    intermediate_pad,
-    is_ep,
-    block_size_M,
-    has_stage2_scatter,
-    has_num_local_tokens,
-    gate_mode,
-    gate_up_interleave,
 ):
     """Whether an untuned per_Token fp8 call defaults to the FlyDSL `_pt` pair
     instead of CK 2-stage.
@@ -4374,8 +4357,8 @@ def _pt_fp8_flydsl_is_default(
 def _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M):
     """Raise for a call the per_Token fp8 `_pt` pair has no tiles for.
 
-    Stage 1 zero-pads K (model_dim) to its 256 tile; stage 2 reads inter_dim in
-    whole 128-wide K tiles and writes model_dim in whole 128-column N tiles. A
+    Stage 1 can read a K128 tail directly or zero-pad it to K256. Stage 2
+    needs whole 128-wide K tiles and whole 128-column output tiles. A
     caller ``block_size_M`` sizes the sort, so it has to be an M tile.
     """
     if model_dim % 128 or inter_dim % 128:
@@ -5566,7 +5549,8 @@ def get_2stage_cfgs(
             ksplit,
             full_impl=full_impl,
         )
-    # No FlyDSL backend took the clamp, so CK stage 1 must.
+    # The remaining two-stage SiLU clamp paths require FP8 and an aligned K
+    # dimension in stage 2. This also applies to a tuned _pt pair.
     if clamp_silu_limit and q_type != QuantType.per_1x128:
         if q_dtype_w != dtypes.fp8 or q_dtype_a != dtypes.fp8:
             raise NotImplementedError(
@@ -5920,11 +5904,6 @@ def get_2stage_cfgs(
         cu_num=cu_num,
         has_tuned_row=cfg is not None,
         run_1stage=run_1stage,
-        token=token,
-        topk=topk,
-        expert=expert,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
         dtype=dtype,
         q_dtype_a=q_dtype_a,
         q_dtype_w=q_dtype_w,
@@ -5932,19 +5911,8 @@ def get_2stage_cfgs(
         activation=activation,
         is_shuffled=bool(weights_shuffled),
         use_g1u1=use_g1u1,
-        doweight_stage1=doweight_stage1,
-        has_bias=has_stage1_bias or has_stage2_bias,
-        hidden_pad=hidden_pad,
-        intermediate_pad=intermediate_pad,
-        is_ep=is_ep,
-        block_size_M=block_size_M,
-        has_stage2_scatter=has_stage2_scatter,
-        has_num_local_tokens=has_num_local_tokens,
-        gate_mode=gate_mode,
-        gate_up_interleave=gate_up_interleave,
     ):
-        # Untuned per_Token fp8 with few tokens: the FlyDSL `_pt` pair instead of
-        # CK 2-stage. block_m is the pair's tile_m: it sizes moe_sorting.
+        # The pair's tile_m sizes moe_sorting and both projections.
         _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M)
         kn1, kn2, _tile_m = _pt_fp8_untuned_kernels(
             token, topk, expert, model_dim, inter_dim, block_size_M, dtype
