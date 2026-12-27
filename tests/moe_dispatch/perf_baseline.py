@@ -2,10 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """End-to-end MoE performance baseline for a fixed shape set.
 
-    python tests/moe_dispatch/perf_baseline.py --record           # golden/perf_<gfx>.json
-    python tests/moe_dispatch/perf_baseline.py --check
-    python tests/moe_dispatch/perf_baseline.py --record --case dsv3_tp8_pt  # add one case
+    python tests/moe_dispatch/perf_baseline.py --record /tmp/perf.json   # base commit
+    python tests/moe_dispatch/perf_baseline.py --check /tmp/perf.json    # with the change
+    python tests/moe_dispatch/perf_baseline.py --record /tmp/perf.json --case dsv3_tp8_pt
 
+The baseline is a local file, not committed: timings of another machine, driver or ROCm
+release are no reference. `--record --case` adds a case to the file.
 An arch has a baseline only once a case in `CASES` lists it; without one, both modes
 refuse to run rather than record or check an empty set.
 
@@ -16,10 +18,6 @@ the numbers are compared across runs, and contention makes them meaningless.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import argparse
@@ -31,7 +29,6 @@ import sys
 
 _HERE = pathlib.Path(__file__).resolve().parent
 _REPO = _HERE.parents[1]
-GOLDEN_DIR = _HERE / "golden"
 
 DECODE_M = (1, 16, 64, 256)
 PREFILL_M = (1024, 4096, 16384)
@@ -151,21 +148,24 @@ def _check_baseline(path, gfx, names=None):
     compare them: no baseline file, or a case with no recorded timings."""
     wanted = names or [case[0] for case in CASES if gfx in case[-1]]
     if not path.exists():
-        return {}, [f"no baseline {path}; record one first with --record"]
-    recorded = json.loads(path.read_text())["us"]
+        return {}, [f"no baseline {path}; record one first with --record {path}"]
+    baseline = json.loads(path.read_text())
+    if baseline["gfx"] != gfx:
+        return {}, [f"{path} is a baseline of {baseline['gfx']}, not {gfx}"]
+    recorded = baseline["us"]
     unrecorded = [name for name in wanted if name not in recorded]
     if unrecorded:
         cases = " ".join(f"--case {name}" for name in unrecorded)
         message = f"no baseline in {path} for {unrecorded}"
-        return {}, [f"{message}; record them first with --record {cases}"]
+        return {}, [f"{message}; record them first with --record {path} {cases}"]
     return {name: recorded[name] for name in wanted}, []
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--record", action="store_true")
-    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--record", metavar="FILE", help="measure and write FILE")
+    mode.add_argument("--check", metavar="FILE", help="measure and compare with FILE")
     parser.add_argument(
         "--tolerance",
         type=float,
@@ -184,7 +184,7 @@ def main(argv=None):
     # even one earlier on the path.
     sys.path[:] = [str(_REPO)] + [p for p in sys.path if p != str(_REPO)]
     gfx = _gfx()
-    path = GOLDEN_DIR / f"perf_{gfx}.json"
+    path = pathlib.Path(args.record or args.check)
     problem = _cases_problem(gfx, args.case)
     if problem:
         print(problem)
@@ -202,7 +202,11 @@ def main(argv=None):
             print(f"not writing {path}: cases failed: {errors}")
             return 1
         if args.case and path.exists():
-            results = {**json.loads(path.read_text())["us"], **results}
+            recorded = json.loads(path.read_text())
+            if recorded["gfx"] != gfx:
+                print(f"{path} is a baseline of {recorded['gfx']}, not {gfx}")
+                return 1
+            results = {**recorded["us"], **results}
         path.write_text(
             json.dumps({"gfx": gfx, "us": results}, indent=1, sort_keys=True) + "\n"
         )

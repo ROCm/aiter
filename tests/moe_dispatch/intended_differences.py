@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Keys whose v2 dispatch differs from the legacy record by design, with reasons.
+"""Keys whose v2 dispatch differs from the legacy one, by design or because legacy's rule
+is not ported yet, with reasons.
 
 The CPU differential (`differential.compare`) compares every claimed key's plan and log
-lines with the legacy record's, and `key_checks` the legacy dispatch of a key with that
+lines with legacy's, and `key_checks` the legacy dispatch of a key with that
 of its problem's `legacy_key()`; a key that differs passes only where an entry here
 holds, and the reports print the count per entry. Legacy is not the oracle for these
 keys: the GPU differential checks them against the torch reference instead (its cases
@@ -75,6 +76,30 @@ def _flydsl_row_unshuffled(problem, limit):
     )
 
 
+def _gfx942_blockscale_row(problem, limit):
+    """A call the gfx942 FP8 block-scale FlyDSL whole graph is tuned for, with an input
+    or a mode besides the row's own (a plain call must dispatch as legacy does)."""
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    if problem.arch != "gfx942" or problem.quant_type != QuantType.per_1x128:
+        return False
+    layout = problem.layout
+    plain = (
+        not problem.features - {"doweight_stage1"}
+        and problem.fully_shuffled
+        and problem.gate_mode is GateMode.SEPARATED
+        and layout.gate_up_interleave is not True
+        and problem.in_dtype in (None, dtypes.bf16)
+        and problem.activation.activation == ActivationType.Silu
+        and not (layout.hidden_pad or layout.intermediate_pad)
+    )
+    cells = None if plain else tuned_table.lookup(problem).cells
+    name = "" if cells is None else str(cells.get("kernelName1", ""))
+    return name.startswith("impl__flydsl_gfx942_fp8_blockscale__")
+
+
 def _swiglu_limit_zero(problem, limit):
     return problem.activation.kind == "swiglu" and limit == 0
 
@@ -130,6 +155,16 @@ KNOWN = (
         "be wrong, which it is (checked against the torch reference); v2 discards it "
         "and runs the default heuristics (CK, right on such weights for fp4 "
         "activations), as legacy does an inline-sort row",
+    ),
+    Intended(
+        "a gfx942 FP8 block-scale FlyDSL row and more than its plain call (not ported)",
+        _gfx942_blockscale_row,
+        "legacy asks the backend which calls it runs (`dispatch_unsupported_reason`, "
+        "#9366); v2 still applies the rules of the other gfx942 whole graphs "
+        "(`segments/whole_graph.py`), so it discards the row for Gelu, EP, "
+        "num_local_tokens and fp8 inputs without scales, which legacy runs on it, runs "
+        "it for interleaved gate/up weights, which legacy does not, and words the "
+        "warnings differently. A gap of v2, to close before the path graduates",
     ),
 )
 

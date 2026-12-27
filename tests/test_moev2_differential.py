@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """aiter.moev2 against the legacy MoE code.
 
-The CPU test compares dispatch plans and log lines on every snapshot key a v2 path
+The CPU test compares dispatch plans and log lines on every dispatch key a v2 path
 claims. The GPU test runs tests/moe_dispatch/gpu_differential.py for each registered
 path: same kernels on the same inputs, same outputs and log lines as legacy (for
 `comm_fused`, the TP8 tests/moe_dispatch/comm_fused_differential.py, on 8 GPUs; for
@@ -14,10 +14,6 @@ skips it.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import json
@@ -959,15 +955,14 @@ def perf_check(monkeypatch, tmp_path, capsys):
         return dict(measured)
 
     monkeypatch.setattr(perf_baseline, "_gfx", lambda: "gfx942")
-    monkeypatch.setattr(perf_baseline, "GOLDEN_DIR", tmp_path)
     monkeypatch.setattr(perf_baseline, "measure", measure)
 
-    def check(*argv, baseline=None):
+    path = tmp_path / "perf.json"
+
+    def check(*argv, baseline=None, gfx="gfx942"):
         if baseline is not None:
-            (tmp_path / "perf_gfx942.json").write_text(
-                json.dumps({"gfx": "gfx942", "us": baseline})
-            )
-        code = perf_baseline.main(["--check", *argv])
+            path.write_text(json.dumps({"gfx": gfx, "us": baseline}))
+        code = perf_baseline.main(["--check", str(path), *argv])
         return code, capsys.readouterr().out
 
     return SimpleNamespace(check=check, measured=measured, asked=asked)
@@ -979,7 +974,7 @@ def test_perf_check_rejects_requested_cases_without_a_baseline(perf_check):
     )
     assert code == 1 and perf_check.asked == []
     assert "['qwen3_235b_tp8_bf16']" in out
-    assert "--record --case qwen3_235b_tp8_bf16" in out
+    assert "perf.json --case qwen3_235b_tp8_bf16" in out
 
 
 def test_perf_baseline_refuses_an_arch_without_cases(
@@ -990,12 +985,13 @@ def test_perf_baseline_refuses_an_arch_without_cases(
     assert not any("gfx1250" in case[-1] for case in perf_baseline.CASES)
     monkeypatch.setattr(perf_baseline, "_gfx", lambda: "gfx1250")
     for mode in ("--record", "--check"):
-        assert perf_baseline.main([mode]) == 1
+        assert perf_baseline.main([mode, str(tmp_path / "perf.json")]) == 1
         assert "no perf case runs on gfx1250" in capsys.readouterr().out
     assert perf_check.asked == [] and not list(tmp_path.iterdir())
 
     monkeypatch.setattr(perf_baseline, "_gfx", lambda: "gfx942")
-    assert perf_baseline.main(["--record", "--case", "dsv3_tp8_a4w4"]) == 1
+    argv = ["--record", str(tmp_path / "perf.json"), "--case", "dsv3_tp8_a4w4"]
+    assert perf_baseline.main(argv) == 1
     assert "do not run on gfx942" in capsys.readouterr().out
     assert perf_check.asked == [] and not list(tmp_path.iterdir())
 
@@ -1005,6 +1001,8 @@ def test_perf_check_rejects_a_missing_file_and_other_arch_cases(perf_check):
     assert code == 1 and "record one first" in out
     code, out = perf_check.check("--case", "dsv3_tp8_a4w4", baseline={})
     assert code == 1 and "do not run on gfx942" in out
+    code, out = perf_check.check(baseline={}, gfx="gfx950")
+    assert code == 1 and "a baseline of gfx950, not gfx942" in out
     assert perf_check.asked == []
 
 

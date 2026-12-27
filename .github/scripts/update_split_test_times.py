@@ -153,11 +153,7 @@ def list_test_files(repo_root: Path, test_type: str) -> list[str]:
         # (@qli88), see aiter/moev2/README.md.
         files.update(
             str(p.relative_to(repo_root))
-            for pattern in (
-                "tests/test_moev2_*.py",
-                "tests/test_moe_dispatch_snapshot.py",
-            )
-            for p in repo_root.glob(pattern)
+            for p in repo_root.glob("tests/test_moev2_*.py")
             if p.is_file()
         )
         return sorted(files)

@@ -13,11 +13,9 @@ path under `aiter/configs/moev2/`, each arch's rows in table order, the archs in
 order the file first has them. `sources.csv` there records each legacy file's sha256.
 A row of a gfx and CU count no simulated arch has is an error. `--check` fails when a
 converted file or `sources.csv` differs from the committed one, a committed file is not
-produced, or the rows given no plan differ from `golden/convert_skipped.json` (counts
-per legacy file and reason; "(cells kept)": held as their cells), or the snapshot's
-frozen converted inputs
-(`snapshot.FROZEN_CONVERTED`, what v2 dispatch reads in the CPU harness) differ from a
-conversion of its frozen legacy inputs; `--update` rewrites them all.
+produced, or a row is given no plan for a reason that loses it (`_loses_nothing`). It
+prints the counts of the rows given no plan per legacy file and reason. `--update`
+rewrites the converted files.
 
     python tests/moe_dispatch/convert_tables.py --check [-v]
     python tests/moe_dispatch/convert_tables.py --update
@@ -27,14 +25,11 @@ import argparse
 import csv
 import hashlib
 import io
-import json
 import pathlib
 import sys
-import tempfile
 from collections import Counter
 
 _HERE = pathlib.Path(__file__).resolve().parent
-SKIPPED = _HERE / "golden" / "convert_skipped.json"
 
 
 def _csv(columns, rows) -> str:
@@ -158,43 +153,12 @@ def convert_all():
     return files, skipped
 
 
-def convert_frozen(inputs) -> dict:
-    """`{name: text}`: the converted copies (`snapshot.FROZEN_CONVERTED` names) of the
-    snapshot's frozen legacy tables, which are in the directory `inputs`."""
-    from moe_dispatch import snapshot
-
-    main = inputs / snapshot.FROZEN_TABLES["fmoe"]
-    fhmoe = inputs / snapshot.FROZEN_TABLES["fhmoe"]
-    files, _ = convert([main], fhmoe, inputs)
-    return {
-        snapshot.FROZEN_CONVERTED[k]: files[snapshot.FROZEN_TABLES[k]]
-        for k in snapshot.FROZEN_TABLES
-    }
-
-
-def _frozen_problems(update) -> list:
-    """Converts the snapshot's frozen inputs; rewrites their converted copies with
-    `update`, else the problems with them."""
-    from moe_dispatch import snapshot
-
-    with tempfile.TemporaryDirectory() as scratch:
-        inputs = pathlib.Path(scratch)
-        for name in snapshot.FROZEN_TABLES.values():
-            (inputs / name).write_bytes(snapshot.read_input(name))
-        texts = convert_frozen(inputs)
-    if update:
-        for name, text in texts.items():
-            snapshot.write_input(name, text.encode())
-        return []
-    problems = []
-    for name, text in texts.items():
-        try:
-            frozen = snapshot.read_input(name).decode()
-        except FileNotFoundError:
-            frozen = None
-        if frozen != text:
-            problems.append(f"differs from the frozen inputs' conversion: {name}")
-    return problems
+def _loses_nothing(reason) -> bool:
+    """Whether a row given no plan for `reason` (`convert.convert_table`) still runs as
+    legacy runs it: no path takes its key, so its calls stay on the legacy code, or v2
+    holds the cells legacy reads."""
+    reason = reason.removesuffix(" (a replaced row)")
+    return reason == "no path takes the key" or reason.endswith("(cells kept)")
 
 
 def main(argv=None):
@@ -208,7 +172,7 @@ def main(argv=None):
     sys.path.insert(0, str(_HERE.parent))
     from moe_dispatch import arch_sim
 
-    arch_sim.prepare_process(None)
+    arch_sim.prepare_process()
     from aiter.moev2.dispatch import convert
 
     if not convert.CONFIGS.is_relative_to(_HERE.parents[1]):
@@ -235,9 +199,7 @@ def main(argv=None):
             path = convert.CONVERTED / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        SKIPPED.write_text(json.dumps(counts, indent=1) + "\n")
-        _frozen_problems(update=True)
-        print(f"wrote {convert.CONVERTED}, {SKIPPED} and the frozen converted inputs")
+        print(f"wrote {convert.CONVERTED}")
         return 0
     committed = {
         p.relative_to(convert.CONVERTED).as_posix(): p.read_text()
@@ -250,10 +212,12 @@ def main(argv=None):
         for n in sorted(files.keys() & committed.keys())
         if files[n] != committed[n]
     ]
-    expected = json.loads(SKIPPED.read_text()) if SKIPPED.exists() else {}
-    if counts != expected:
-        problems.append(f"the rows given no plan differ from {SKIPPED.name}")
-    problems += _frozen_problems(update=False)
+    problems += [
+        f"no plan: {source}: {reason}"
+        for source, by_reason in counts.items()
+        for reason in by_reason
+        if not _loses_nothing(reason)
+    ]
     for problem in problems:
         print(problem)
     print(f"{len(problems)} problems")
@@ -276,12 +240,12 @@ To fix it, from the aiter checkout (CPU only, about 20 seconds):
 
 then commit what it rewrites along with the legacy table change:
 
-    git add aiter/configs/moev2/ tests/moe_dispatch/golden/
+    git add aiter/configs/moev2/
 
-Each "no plan" line above counts legacy rows v2 gives no plan, by reason: v2 never
-reads the row (its key is never looked up, or no v2 path takes it, so legacy keeps
-serving it), or "(cells kept)", the row held as the cells legacy reads. If the update
-adds a line or raises a count, say why in the PR (-v lists the rows).
+Each "no plan" line above counts legacy rows v2 gives no plan, by reason: no v2 path
+takes the key, so legacy keeps serving it, or "(cells kept)", the row held as the cells
+legacy reads. A "no plan" line among the problems gives another reason: v2 would drop
+the row, so fix the row or its conversion (-v lists the rows).
 """
 
 

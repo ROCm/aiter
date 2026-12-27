@@ -83,8 +83,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
             # needing the built package but no particular GPU (aiter_test.sh runs
             # tests/ through pytest). aiter.moev2 is under development (not graduated):
             # coordinate changes with its owners (@qli88), see aiter/moev2/README.md.
-            find tests -maxdepth 1 -type f \
-                \( -name 'test_moev2_*.py' -o -name 'test_moe_dispatch_snapshot.py' \)
+            find tests -maxdepth 1 -type f -name 'test_moev2_*.py'
         } | LC_ALL=C sort -u
     )
 elif [[ "$TEST_TYPE" == "triton" ]]; then

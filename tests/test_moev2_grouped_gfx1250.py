@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Path `grouped_gfx1250` against legacy's grouped gfx1250 branch, call by call.
 
-The branch runs before `get_2stage_cfgs`, so the dispatch snapshot cannot see it. On
+The branch runs before `get_2stage_cfgs`, so the dispatch keys cannot see it. On
 CPU, as gfx1250 (`arch_sim`), each call runs through legacy `fused_moe` and through v2
 with the TDM kernel entry (`_grouped_a8w4_tdm_moe`) stubbed and `get_2stage_cfgs`
 raising: the same outcome (output, exception, or the fall-through to the 2-stage

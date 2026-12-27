@@ -4,7 +4,7 @@
 
 `prepare_process()` must run before torch or aiter is imported: it hides the GPUs and
 removes environment variables that change dispatch, so results depend only on the code
-and the tuned tables (the shipped ones, or those it is given).
+and the shipped tuned tables.
 
 `simulated_arch(name)` then patches, for the duration of the block:
 - the chip-info functions (`get_gfx`, `get_gfx_runtime`, `get_cu_num`) in every loaded
@@ -15,15 +15,11 @@ and the tuned tables (the shipped ones, or those it is given).
 - `FLYDSL_GPU_ARCH`, the arch FlyDSL reads itself (with the GPUs hidden, it may raise
   without it).
 
-Probe stubs are a documented approximation: they answer from the shape alone, so a
-snapshot records dispatch logic, not the contents of each arch's kernel tables.
+Probe stubs are a documented approximation: they answer from the shape alone, so the
+checks see dispatch logic, not the contents of each arch's kernel tables.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import contextlib
@@ -38,14 +34,14 @@ ARCHS = {
     "gfx950": ("gfx950", 256),
     "gfx1201": ("gfx1201", 32),
 }
-# Archs `simulated_arch` takes that the dispatch snapshot does not cover: their MoE
+# Archs `simulated_arch` takes that the dispatch keys do not cover: their MoE
 # branches run before `get_2stage_cfgs` (the grouped gfx1250 kernel), so the tests
 # compare whole calls instead (tests/test_moev2_grouped_gfx1250.py).
 CALL_ONLY_ARCHS = {
     "gfx1250": ("gfx1250", 256),
 }
 # Archs only shipped tuned rows name (MI300A, gfx950 with 128 CUs): `convert_tables.py`
-# converts their rows, and the dispatch snapshot does not cover them.
+# converts their rows, and the dispatch keys do not cover them.
 TABLE_ONLY_ARCHS = {
     "gfx942_cu228": ("gfx942", 228),
     "gfx950_cu128": ("gfx950", 128),
@@ -62,15 +58,10 @@ _EXTRA_SCRUB_ENV = {"GPU_ARCHS", "GPTOSS_SWIGLU_MXFP4_BF16_BOUND"}
 _CHIP_FUNCS = ("get_gfx", "get_gfx_runtime", "get_cu_num")
 
 
-def prepare_process(legacy_tables=None, v2_tables=None, env=()):
+def prepare_process(env=()):
     """Hide GPUs and drop dispatch-affecting env vars. Call before importing torch.
 
-    `legacy_tables` (`{"fmoe": path, "fhmoe": path}`, either optional) gives legacy
-    dispatch these CSVs instead of the shipped tables (`use_legacy_tables`, which
-    imports aiter), and `v2_tables` (paths) v2 dispatch these instead of its shipped
-    tables (`AITER_MOEV2_TUNED_TABLE`, mode replace): the snapshot freezes its inputs
-    this way. `env` (`NAME=VALUE` items) is set after the variables are dropped and
-    before aiter is imported.
+    `env` (`NAME=VALUE` items) is set after the variables are dropped.
     """
     if "torch" in sys.modules:
         raise RuntimeError("prepare_process() must run before torch is imported")
@@ -86,11 +77,6 @@ def prepare_process(legacy_tables=None, v2_tables=None, env=()):
     for item in env:
         name, _, value = item.partition("=")
         os.environ[name] = value
-    if v2_tables is not None:
-        os.environ["AITER_MOEV2_TUNED_TABLE"] = os.pathsep.join(map(str, v2_tables))
-        os.environ["AITER_MOEV2_TUNED_TABLE_MODE"] = "replace"
-    if legacy_tables:
-        use_legacy_tables(legacy_tables)
 
 
 _LEGACY_TABLE_FILES = {
@@ -229,7 +215,7 @@ def simulated_arch(name):
     # simulated arch's flavor (a gfx942 host would otherwise dispatch e4m3fnuz
     # over a wire gfx1250 does not have). Only a real e4m3 encoding is re-pointed:
     # with no GPU the import-time flavor is the uint8 fallback, which the fp4 wire's
-    # recv_dtype also uses, and the no-GPU snapshot has always frozen it that way.
+    # recv_dtype also uses, and dispatch without a GPU has always run it that way.
     e4m3 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     mega_wires = {
         wire: dataclasses.replace(

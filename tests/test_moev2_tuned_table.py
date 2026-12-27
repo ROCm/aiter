@@ -6,7 +6,6 @@
 import csv
 import dataclasses
 import hashlib
-import json
 import logging
 import math
 import os
@@ -23,7 +22,6 @@ from aiter.utility.tune_result import row_tag
 
 _HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
-_SKIPPED = _HERE / "moe_dispatch" / "golden" / "convert_skipped.json"
 
 _HEADER = (
     "gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,"
@@ -512,8 +510,9 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
 def test_the_converted_shipped_tables_are_the_legacy_ones():
     """Every row and activation-agnostic row of the shipped tables as legacy reads them
     (its merge of the default table) has its cells in the converted tables under its
-    key, and nothing else is there, but for the rows no path takes
-    (`golden/convert_skipped.json`)."""
+    key, and nothing else is there, but for the rows no path takes."""
+    from moe_dispatch import arch_sim
+
     from aiter.jit.core import AITER_CONFIGS
 
     def text_keys(columns, rows):
@@ -537,14 +536,16 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
     want = text_keys(main_columns, primary.items())
     want |= text_keys(dedicated_columns, dedicated.items())
     skipped = want.keys() - shipped.cells.keys()
-    untaken = json.loads(_SKIPPED.read_text())
-    untaken = sum(
-        n
-        for by_reason in untaken.values()
-        for reason, n in by_reason.items()
-        if reason == "no path takes the key"
-    )
-    assert len(skipped) == untaken == 68
+    simulated = {**arch_sim.ARCHS, **arch_sim.TABLE_ONLY_ARCHS}
+    untaken = {tuned_table.legacy_key(main_columns, k): k for k in primary}
+    assert skipped <= untaken.keys()
+    for key in map(untaken.get, skipped):
+        row = dict(zip(main_columns, key))
+        gfx, cu_num = row["gfx"], int(row["cu_num"])
+        arch = next(name for name, v in simulated.items() if v == (gfx, cu_num))
+        with arch_sim.simulated_arch(arch):
+            problem = convert.problem_of(row, gfx, cu_num)
+            assert not convert.paths_taking(problem), key
     # A row some path gets no plan for is held as its cells, as the reader gives them.
     held = {k: convert.cells(v) for k, v in shipped.cells.items()}
     assert held == {k: v for k, v in want.items() if k not in skipped}
