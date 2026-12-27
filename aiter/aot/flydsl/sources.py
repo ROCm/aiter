@@ -90,6 +90,12 @@ ENV_NOT_CODE = frozenset(
 )
 
 # Lists that several caches share.
+_MOE_REDUCTION = (
+    "kernels/mxfp4_gemm_common.py",
+    "kernels/act.py",
+    "kernels/dpp_utils.py",
+    "kernels/layout_utils.py",
+)
 _A16WMIX_MOE = (
     "kernels/moe_2stage_a16wmix",
     "kernels/act.py",
@@ -380,14 +386,8 @@ AOT_CACHES = {
             "MXFP4_G2_SPART",
         ),
     },
-    "moe_reduction": {
-        "sources": (
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/act.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-        ),
-    },
+    "moe_clear_incomplete_rows": {"sources": _MOE_REDUCTION},
+    "moe_reduction": {"sources": _MOE_REDUCTION},
     "moe_silu_and_mul_fq": {
         "sources": (
             "kernels/act.py",
