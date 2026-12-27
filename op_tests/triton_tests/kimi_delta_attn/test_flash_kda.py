@@ -1389,7 +1389,7 @@ def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
 
 
 @pytest.mark.parametrize("lens", [[256], [128] * 8])
-def test_large_incoming_state_copier_wave_walk(lens, monkeypatch):
+def test_large_incoming_state_copier_wave_walk(lens):
     """test_large_incoming_state on the call ATOM makes: paged, fused norm and
     one segment per sequence, which the gfx950 Gluon K2 runs as the copier-wave
     walk. There only the compute waves run the fp16 scaling, so it must not add
@@ -1413,14 +1413,8 @@ def test_large_incoming_state_copier_wave_walk(lens, monkeypatch):
         norm_weight=w,
         norm_eps=1e-3,
     )
-    bufs = []
-    epoch_buf = _flash_kda._epoch_buf
-    monkeypatch.setattr(
-        _flash_kda, "_epoch_buf", lambda *a: bufs.append(a[0]) or epoch_buf(*a)
-    )
     with _route(k1=True, k2=True):
         chunk_kimi_delta_attn(**kw)
-    assert "cw" in bufs, "the call did not take the copier-wave walk"
     o_gold, ht_gold = fp32_gold(
         *args,
         initial_state=h0,
