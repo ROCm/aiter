@@ -1173,7 +1173,7 @@ def mega_mhc(
             if tile == 16 and flydsl_ns16_main:
                 from .flydsl.mhc_ns16_main_abi import main_asm_launch as launch_asm
             elif (
-                use_full_main and has_post and mxfp8
+                (use_full_main or flydsl_ns32_main) and has_post and mxfp8
                 and scale_row_major is True and _ASM_CS == 2
                 and type(residual).__name__ != "FakeTensor"
                 and _flydsl_split3_device_supported(device.index)
