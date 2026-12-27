@@ -968,12 +968,15 @@ class _CompactDispatch(_Dispatch):
             if (plan_s1f and not write_tok_map and qb == 128 and align_m == 256
                     and self.config.world_size == 4 and self.config.topk == 6
                     and self.config.hidden_dim == 5120 and self.config.experts_per_rank == 96
-                    and blocks == 6 and waves == 32 and token_count is not None
-                    and 0 < int(token_count) <= 8192):
-                # A full b6 token bucket has <=8192 routes per block. Keep
-                # the complete arena/max_routes ABI while staging that chunk
-                # in LDS and copying the send list in coalesced segments.
-                route_bound = 6 * 8192
+                    and waves == 32 and token_count is not None):
+                if blocks == 6 and 0 < int(token_count) <= 8192:
+                    # Preserve the accepted K010 b6 staging specialization.
+                    route_bound = 6 * 8192
+                elif blocks == 2 and int(token_count) in (1408, 1536, 2304):
+                    # K031's complete real-shape set has <=13824 routes.
+                    # Only LDS staging is bounded; all external capacities,
+                    # maps, flags and the 15-field kernel ABI stay unchanged.
+                    route_bound = 2 * 8192
             key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_bound)
         else:
             waves, blocks = None, None
