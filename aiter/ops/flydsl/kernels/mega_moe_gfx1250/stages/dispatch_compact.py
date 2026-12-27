@@ -470,6 +470,7 @@ class _CompactDispatch(_Dispatch):
         return regions
 
     def build(self, res: _EpResources) -> None:
+        self._plan_owned_pointer_cache = {}
         super().build(res)
         from ..compact_plan import compact_plan_blocks
 
@@ -1050,27 +1051,24 @@ class _CompactDispatch(_Dispatch):
         quant_src_ptr: int = 0,
         wire_ptr: int = 0,
     ) -> tuple:
-        bufs = self._slot_bufs(slot)
-        args = (
-            self.res.arena.handle,
-            topk_ids_ptr,
-            bufs["tok_map"].data_ptr(),
-            bufs["block_hist"].data_ptr(),
-            bufs["send_base"].data_ptr(),
-            bufs["masked_m"].data_ptr(),
-            bufs["psum"].data_ptr(),
-            bufs["barrier"].data_ptr(),
-            self.config.rank,
-            token_count,
-        )
+        # These buffers and the window are owned by this built dispatcher.
+        # Reread the input address and stream for each call; never cache a
+        # caller Tensor or cross a build/window lifetime.
+        cache = getattr(self, "_plan_owned_pointer_cache", None)
+        if cache is None:
+            cache = self._plan_owned_pointer_cache = {}
+        key = (int(slot), bool(plan_s1f))
+        pointers = cache.get(key)
+        if pointers is None:
+            bufs = self._slot_bufs(slot)
+            names = ("tok_map", "block_hist", "send_base", "masked_m", "psum", "barrier")
+            if plan_s1f:
+                names += ("send_list", "runs", "tile_src")
+            pointers = (self.res.arena.handle, *(bufs[n].data_ptr() for n in names))
+            cache[key] = pointers
+        args = (pointers[0], topk_ids_ptr, *pointers[1:7], self.config.rank, token_count)
         if plan_s1f:
-            args += (
-                bufs["send_list"].data_ptr(),
-                bufs["runs"].data_ptr(),
-                bufs["tile_src"].data_ptr(),
-                int(quant_src_ptr),
-                int(wire_ptr),
-            )
+            args += (*pointers[7:], int(quant_src_ptr), int(wire_ptr))
         return args + (fx.Stream(torch.cuda.current_stream()),)
 
     def _launch_plan(
