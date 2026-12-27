@@ -13,7 +13,7 @@ import torch
 
 import aiter
 from aiter import dtypes, get_hip_quant, get_torch_quant, get_triton_quant
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.quant import (
     dynamic_per_group_scaled_quant,
     fused_dynamic_mx_quant_moe_sort,
@@ -74,6 +74,87 @@ def test_quant(m, n, q_type, q_dtype, h_dtype):
             ret[f"{name} sq"] = us2
             ret[f"{name} sq err"] = err2
 
+    return ret
+
+
+def run_torch_rowwise_fp8(inputs):
+    """E4M3/FP32-scale oracle with native numeric-median NaN semantics."""
+    x = inputs.float()
+    peak = torch.fmax(x.abs(), torch.full_like(x, 1e-10)).amax(dim=1, keepdim=True)
+    scale = peak * (1.0 / 448.0)
+    normalized = x * scale.reciprocal()
+    clipped = torch.fmin(
+        torch.fmax(normalized, torch.full_like(x, -448.0)),
+        torch.full_like(x, 448.0),
+    )
+    return clipped.to(torch.float8_e4m3fn), scale
+
+
+@benchmark()
+def test_flydsl_rowwise_fp8(m, n, pattern):
+    from aiter.ops.flydsl.rowwise_fp8_quant import try_rowwise_fp8_quant
+
+    if pattern == "nonfinite":
+        inputs, _ = _per_token_input(m, n, dtypes.bf16, 20261228)
+    else:
+        generator = torch.Generator(device="cuda").manual_seed(20261228)
+        inputs = torch.randn((m, n), generator=generator, dtype=dtypes.bf16)
+        inputs *= torch.linspace(0.125, 3.0, m).view(m, 1)
+        inputs[0].zero_()
+    original = inputs.clone()
+    ref, ref_scale = run_torch_rowwise_fp8(inputs)
+    buffers = {}
+    for name in ("hip", "flydsl"):
+        values = torch.full((m * n + 128,), 0x3A, dtype=torch.uint8)
+        scales = torch.full((m + 4,), -123.0, dtype=dtypes.fp32)
+        buffers[name] = (
+            values,
+            scales,
+            values[64:-64].view(torch.float8_e4m3fn).view(m, n),
+            scales[2:-2].view(m, 1),
+        )
+
+    def candidate(name):
+        _, _, values, scales = buffers[name]
+        if name == "hip":
+            aiter.dynamic_per_token_scaled_quant(values, inputs, scales)
+        else:
+            assert try_rowwise_fp8_quant(values, inputs, scales) is True
+        return values, scales
+
+    candidates = {name: (lambda name=name: candidate(name)) for name in buffers}
+    # Three scalar FP operations per output (normalization and clipping),
+    # plus scale multiplication and reciprocal per row; integer amax is excluded.
+    flops = 3 * m * n + 2 * m
+    nbytes = 3 * m * n + 4 * m
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        (out, scale), us = run_perftest(fn)
+        err = checkAllclose(
+            ref.float(), out.float(), rtol=0, atol=0, msg=f"{name}: rowwise FP8"
+        )
+        assert err == 0
+        finite = torch.isfinite(ref_scale)
+        scale_err = checkAllclose(
+            ref_scale[finite],
+            scale[finite],
+            rtol=0,
+            atol=0,
+            msg=f"{name}: rowwise FP32 scales",
+        )
+        assert scale_err == 0
+        assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(scale.view(torch.uint8), ref_scale.view(torch.uint8))
+        values, scales, _, _ = buffers[name]
+        assert bool((values[:64] == 0x3A).all())
+        assert bool((values[-64:] == 0x3A).all())
+        assert bool((scales[:2] == -123.0).all())
+        assert bool((scales[-2:] == -123.0).all())
+        assert torch.equal(original.view(torch.uint8), inputs.view(torch.uint8))
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
     return ret
 
 
@@ -590,218 +671,252 @@ def test_mx_quant_moe_sort_threshold(m, n, h_dtype, q_dtype, pattern=None):
     ), f"{m=} {n=} {h_dtype=} {q_dtype=} {pattern=} {scale_err=} {out_err=}"
 
 
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawTextHelpFormatter,
-    description="config input of test",
-)
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=dtypes.str2Dtype,
-    nargs="*",
-    default=[dtypes.d_dtypes["fp16"], dtypes.d_dtypes["bf16"]],
-    help="""Data type.
-    e.g.: -d bf16""",
-)
-parser.add_argument(
-    "-n",
-    "--n",
-    type=int,
-    nargs="*",
-    default=None,
-    help="""N of mnk (default 4096 8192; *_e8m0: see E8M0_SHAPES).
-    e.g.: -n 1024""",
-)
-parser.add_argument(
-    "-m",
-    "--m",
-    type=int,
-    nargs="*",
-    default=None,
-    help="""M of mnk (default 1 .. 163840; *_e8m0: see E8M0_SHAPES).
-    e.g.: -m 32""",
-)
-d_quant = {
-    "fp8_tensor": (aiter.QuantType.per_Tensor, dtypes.fp8),
-    "fp8_token": (aiter.QuantType.per_Token, dtypes.fp8),
-    "fp8_1x128": (aiter.QuantType.per_1x128, dtypes.fp8),
-    "i8_token": (aiter.QuantType.per_Token, dtypes.i8),
-    # 'fp4x2-1x32': (aiter.QuantType.per_1x32, dtypes.fp4x2),
-}
-d_quant_e8m0 = {
-    "fp8_1x128_e8m0": dtypes.fp8,
-    "fp4_1x128_e8m0": dtypes.fp4x2,
-}
-d_quant_special = ["fp8_mx_nonfinite"]
-# Odd M, the paired-store and TDM tile paths.
-E8M0_SHAPES = [
-    (1, 7168),
-    (100, 1536),
-    (1535, 7168),
-    (1536, 1152),
-    (1536, 7168),
-    (1536, 16384),
-    (1528, 16384),
-    (2048, 12288),
-    (16384, 7168),
-]
-parser.add_argument(
-    "-q",
-    "--quant",
-    type=str,
-    choices=list(d_quant) + list(d_quant_e8m0) + d_quant_special,
-    nargs="*",
-    default=list(d_quant) + list(d_quant_e8m0) + d_quant_special,
-    help="""Quantization type.
-    e.g.: -q fp8_tensor""",
-)
-
-args = parser.parse_args()
-list_quant = [d_quant[key] for key in args.quant if key in d_quant]
-list_n = args.n or [4096, 8192]
-list_m = args.m or [1, 2, 16, 32, 64, 128, 192, 256, 512, 1024, 16384, 163840]
-
-for (q_type, q_dtype), h_dtype in itertools.product(list_quant, args.dtype):
-    if q_type == aiter.QuantType.per_Token:
-        test_per_token_quant_multirow(h_dtype, q_dtype)
-
-for (
-    (q_type, q_dtype),
-    h_dtype,
-) in itertools.product(list_quant, args.dtype):
-    df = []
-    for n in list_n:
-        for m in list_m:
-            ret = test_quant(m, n, q_type, q_dtype, h_dtype)
-            df.append(ret)
-    df = pd.DataFrame(df)
-    df_md = df.to_markdown(index=False)
-    aiter.logger.info("quant summary (markdown):\n%s", df_md)
-
-e8m0_shapes = (
-    list(itertools.product(args.m or [1536], args.n or [7168]))
-    if args.m or args.n
-    else E8M0_SHAPES
-)
-_skip_fp4_e8m0 = get_gfx() not in ("gfx950", "gfx1250", "gfx1250-strict")
-for key in [k for k in args.quant if k in d_quant_e8m0]:
-    if _skip_fp4_e8m0 and d_quant_e8m0[key] == dtypes.fp4x2:
-        aiter.logger.info("Skipping %s on %s (no HW fp4 convert)", key, get_gfx())
-        continue
-    df = []
-    for h_dtype, (m, n), shuffle, strided in itertools.product(
-        args.dtype, e8m0_shapes, [True, False], [False, True]
-    ):
-        df.append(
-            test_quant_1x128_e8m0(m, n, d_quant_e8m0[key], h_dtype, shuffle, strided)
-        )
-    df = pd.DataFrame(df)
-    aiter.logger.info("%s summary (markdown):\n%s", key, df.to_markdown(index=False))
-
-if "fp8_mx_nonfinite" in args.quant and get_gfx() in (
-    "gfx950",
-    "gfx1250",
-    "gfx1250-strict",
-):
-    # Group-32 shapes on both sides of the tile-path gates, odd fp4 tile counts per
-    # row band for both mx32 block shapes (4096, 2304) and (8192, 2304), padded TDM
-    # bands for one and two steps (1056, 7168) and (3104, 7168), and narrow rows.
-    g32_shapes = (
-        (32, 256),
-        (64, 768),
-        (128, 7168),
-        (40, 320),
-        (32, 160),
-        (1024, 7168),
-        (1056, 7168),
-        (3104, 7168),
-        (4096, 7168),
-        (4096, 1536),
-        (4096, 2304),
-        (8192, 2304),
-        (16384, 1536),
-        (32768, 1024),
+def main():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="config input of test",
     )
-    g128_shapes = ((4096, 7168), (2048, 12288), (1536, 7168))
-    _assert_tiled_paths_covered(g32_shapes, g128_shapes)
-    for m, n in g32_shapes:
-        for q_dtype, h_dtype, shuffle, strided in itertools.product(
-            [dtypes.fp8, dtypes.fp4x2],
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=dtypes.str2Dtype,
+        nargs="*",
+        default=[dtypes.d_dtypes["fp16"], dtypes.d_dtypes["bf16"]],
+        help="""Data type.
+        e.g.: -d bf16""",
+    )
+    parser.add_argument(
+        "-n",
+        "--n",
+        type=int,
+        nargs="*",
+        default=None,
+        help="""N of mnk (default 4096 8192; *_e8m0: see E8M0_SHAPES).
+        e.g.: -n 1024""",
+    )
+    parser.add_argument(
+        "-m",
+        "--m",
+        type=int,
+        nargs="*",
+        default=None,
+        help="""M of mnk (default 1 .. 163840; *_e8m0: see E8M0_SHAPES).
+        e.g.: -m 32""",
+    )
+    d_quant = {
+        "fp8_tensor": (aiter.QuantType.per_Tensor, dtypes.fp8),
+        "fp8_token": (aiter.QuantType.per_Token, dtypes.fp8),
+        "fp8_1x128": (aiter.QuantType.per_1x128, dtypes.fp8),
+        "i8_token": (aiter.QuantType.per_Token, dtypes.i8),
+        # 'fp4x2-1x32': (aiter.QuantType.per_1x32, dtypes.fp4x2),
+    }
+    d_quant_e8m0 = {
+        "fp8_1x128_e8m0": dtypes.fp8,
+        "fp4_1x128_e8m0": dtypes.fp4x2,
+    }
+    d_quant_special = ["fp8_mx_nonfinite", "flydsl_rowwise_fp8"]
+    # Odd M, the paired-store and TDM tile paths.
+    E8M0_SHAPES = [
+        (1, 7168),
+        (100, 1536),
+        (1535, 7168),
+        (1536, 1152),
+        (1536, 7168),
+        (1536, 16384),
+        (1528, 16384),
+        (2048, 12288),
+        (16384, 7168),
+    ]
+    parser.add_argument(
+        "-q",
+        "--quant",
+        type=str,
+        choices=list(d_quant) + list(d_quant_e8m0) + d_quant_special,
+        nargs="*",
+        default=list(d_quant) + list(d_quant_e8m0) + d_quant_special,
+        help="""Quantization type.
+        e.g.: -q fp8_tensor""",
+    )
+
+    args = parser.parse_args()
+
+    if "flydsl_rowwise_fp8" in args.quant:
+        if get_gfx_runtime() == "gfx1250":
+            rows = []
+            for m, n, pattern in itertools.product(
+                args.m or [17, 32, 65536], args.n or [128], ["finite", "nonfinite"]
+            ):
+                if n in (32, 64, 128):
+                    rows.append(test_flydsl_rowwise_fp8(m, n, pattern))
+            aiter.logger.info(
+                "rowwise FP8 summary (markdown):\n%s",
+                pd.DataFrame(rows).to_markdown(index=False),
+            )
+        else:
+            aiter.logger.warning(
+                "rowwise FP8 unsupported on %s; skipping", get_gfx_runtime()
+            )
+    list_quant = [d_quant[key] for key in args.quant if key in d_quant]
+    list_n = args.n or [4096, 8192]
+    list_m = args.m or [1, 2, 16, 32, 64, 128, 192, 256, 512, 1024, 16384, 163840]
+
+    for (q_type, q_dtype), h_dtype in itertools.product(list_quant, args.dtype):
+        if q_type == aiter.QuantType.per_Token:
+            test_per_token_quant_multirow(h_dtype, q_dtype)
+
+    for (
+        (q_type, q_dtype),
+        h_dtype,
+    ) in itertools.product(list_quant, args.dtype):
+        df = []
+        for n in list_n:
+            for m in list_m:
+                ret = test_quant(m, n, q_type, q_dtype, h_dtype)
+                df.append(ret)
+        df = pd.DataFrame(df)
+        df_md = df.to_markdown(index=False)
+        aiter.logger.info("quant summary (markdown):\n%s", df_md)
+
+    e8m0_shapes = (
+        list(itertools.product(args.m or [1536], args.n or [7168]))
+        if args.m or args.n
+        else E8M0_SHAPES
+    )
+    _skip_fp4_e8m0 = get_gfx() not in ("gfx950", "gfx1250", "gfx1250-strict")
+    for key in [k for k in args.quant if k in d_quant_e8m0]:
+        if _skip_fp4_e8m0 and d_quant_e8m0[key] == dtypes.fp4x2:
+            aiter.logger.info("Skipping %s on %s (no HW fp4 convert)", key, get_gfx())
+            continue
+        df = []
+        for h_dtype, (m, n), shuffle, strided in itertools.product(
+            args.dtype, e8m0_shapes, [True, False], [False, True]
+        ):
+            df.append(
+                test_quant_1x128_e8m0(
+                    m, n, d_quant_e8m0[key], h_dtype, shuffle, strided
+                )
+            )
+        df = pd.DataFrame(df)
+        aiter.logger.info(
+            "%s summary (markdown):\n%s", key, df.to_markdown(index=False)
+        )
+
+    if "fp8_mx_nonfinite" in args.quant and get_gfx() in (
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        # Group-32 shapes on both sides of the tile-path gates, odd fp4 tile counts per
+        # row band for both mx32 block shapes (4096, 2304) and (8192, 2304), padded TDM
+        # bands for one and two steps (1056, 7168) and (3104, 7168), and narrow rows.
+        g32_shapes = (
+            (32, 256),
+            (64, 768),
+            (128, 7168),
+            (40, 320),
+            (32, 160),
+            (1024, 7168),
+            (1056, 7168),
+            (3104, 7168),
+            (4096, 7168),
+            (4096, 1536),
+            (4096, 2304),
+            (8192, 2304),
+            (16384, 1536),
+            (32768, 1024),
+        )
+        g128_shapes = ((4096, 7168), (2048, 12288), (1536, 7168))
+        _assert_tiled_paths_covered(g32_shapes, g128_shapes)
+        for m, n in g32_shapes:
+            for q_dtype, h_dtype, shuffle, strided in itertools.product(
+                [dtypes.fp8, dtypes.fp4x2],
+                [dtypes.bf16, dtypes.fp16],
+                [True, False],
+                [False, True],
+            ):
+                test_quant_1x32_e8m0(m, n, q_dtype, h_dtype, shuffle, strided)
+        for (m, n), h_dtype, shuffle, pattern in itertools.product(
+            ((1024, 7168), (40, 320)),
             [dtypes.bf16, dtypes.fp16],
             [True, False],
-            [False, True],
+            ["nan", "posinf", "neginf", "mixed"],
         ):
-            test_quant_1x32_e8m0(m, n, q_dtype, h_dtype, shuffle, strided)
-    for (m, n), h_dtype, shuffle, pattern in itertools.product(
-        ((1024, 7168), (40, 320)),
-        [dtypes.bf16, dtypes.fp16],
-        [True, False],
-        ["nan", "posinf", "neginf", "mixed"],
-    ):
-        test_quant_1x32_e8m0(m, n, dtypes.fp8, h_dtype, shuffle, False, pattern)
-    for (m, n), h_dtype, shuffle, pattern in itertools.product(
-        g128_shapes,
-        [dtypes.bf16, dtypes.fp16],
-        [True, False],
-        ["nan", "posinf", "neginf", "mixed"],
-    ):
-        test_mxfp8_nonfinite_g128(m, n, h_dtype, shuffle, pattern)
-    # Largest M: the tiled grids would need grid.y > 65535 (2^21 + 32 rows / 32,
-    # 2^20 rows / 16), so these take the generic kernel.
-    for shuffle in (True, False):
-        test_quant_1x32_e8m0(
-            (1 << 21) + 32, 512, dtypes.fp8, dtypes.bf16, shuffle, False, "mixed"
-        )
-        test_quant_1x32_e8m0(
-            (1 << 21) + 32, 512, dtypes.fp4x2, dtypes.bf16, shuffle, False
-        )
-        test_mxfp8_nonfinite_g128(1 << 20, 512, dtypes.bf16, shuffle, "mixed")
-    aiter.logger.info("fp8_1x32_e8m0 passed")
-if "fp8_mx_nonfinite" in args.quant and get_gfx() in (
-    "gfx942",
-    "gfx950",
-    "gfx1250",
-    "gfx1250-strict",
-):
-    for gs, shuffle in itertools.product([32, 64, 128], [True, False]):
-        for h_dtype, pattern in itertools.product(
-            [dtypes.bf16, dtypes.fp16],
-            ["nan", "posinf", "neginf", "nan_inf", "all_nan", "snan"],
-        ):
-            test_mxfp8_nonfinite(gs, shuffle, h_dtype, pattern)
-        for amax_bits in [0x7F60, 0x7F61, 0x7F69, 0x7F7F]:
-            test_mxfp8_large_finite(gs, shuffle, amax_bits)
-    for (m, n), h_dtype, pattern in itertools.product(
-        ((40, 256), (1024, 7168)),
-        [dtypes.bf16, dtypes.fp16],
-        [None, "nan", "posinf", "neginf", "mixed"],
-    ):
-        test_mxfp8_m32k4(m, n, h_dtype, pattern)
-    # Stage-1 MoE quant + sort at topk 8: M = 256 is the last fused size, 288 splits.
-    for m, h_dtype, pattern in itertools.product(
-        (256, 288),
-        [dtypes.bf16, dtypes.fp16],
-        [None, "nan", "posinf", "neginf", "mixed", "snan"],
-    ):
-        test_mx_quant_moe_sort_threshold(m, 7168, h_dtype, dtypes.fp8, pattern)
-        if pattern in (None, "snan") and get_gfx() != "gfx942":
-            test_mx_quant_moe_sort_threshold(m, 7168, h_dtype, dtypes.fp4x2, pattern)
-    # A BF16 Inf beside the finite 2^127 on the generic (group 32 and 128), m32k4 and
-    # fused-MoE paths: the scale is 2^127 and the finite value must come out as 1.
-    for (m, n), shuffle in itertools.product(((40, 256), (1024, 7168)), [True, False]):
-        test_quant_1x32_e8m0(m, n, dtypes.fp8, dtypes.bf16, shuffle, False, "inf_max")
-        test_mxfp8_nonfinite_g128(m, n, dtypes.bf16, shuffle, "inf_max")
-    for m, n in ((40, 256), (1024, 7168)):
-        test_mxfp8_m32k4(m, n, dtypes.bf16, "inf_max")
-    for m in (256, 288):
-        test_mx_quant_moe_sort_threshold(m, 7168, dtypes.bf16, dtypes.fp8, "inf_max")
-    if get_gfx() != "gfx942":
-        # A large value then an sNaN, on the generic kernel and the gfx1250 tile paths.
-        for (m, n), q_dtype, h_dtype, shuffle in itertools.product(
-            ((40, 320), (1024, 7168)),
-            [dtypes.fp4x2, dtypes.fp8],
+            test_quant_1x32_e8m0(m, n, dtypes.fp8, h_dtype, shuffle, False, pattern)
+        for (m, n), h_dtype, shuffle, pattern in itertools.product(
+            g128_shapes,
             [dtypes.bf16, dtypes.fp16],
             [True, False],
+            ["nan", "posinf", "neginf", "mixed"],
         ):
-            test_quant_1x32_e8m0(m, n, q_dtype, h_dtype, shuffle, False, "snan")
-    aiter.logger.info("fp8_mx_nonfinite passed")
+            test_mxfp8_nonfinite_g128(m, n, h_dtype, shuffle, pattern)
+        # Largest M: the tiled grids would need grid.y > 65535 (2^21 + 32 rows / 32,
+        # 2^20 rows / 16), so these take the generic kernel.
+        for shuffle in (True, False):
+            test_quant_1x32_e8m0(
+                (1 << 21) + 32, 512, dtypes.fp8, dtypes.bf16, shuffle, False, "mixed"
+            )
+            test_quant_1x32_e8m0(
+                (1 << 21) + 32, 512, dtypes.fp4x2, dtypes.bf16, shuffle, False
+            )
+            test_mxfp8_nonfinite_g128(1 << 20, 512, dtypes.bf16, shuffle, "mixed")
+        aiter.logger.info("fp8_1x32_e8m0 passed")
+    if "fp8_mx_nonfinite" in args.quant and get_gfx() in (
+        "gfx942",
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        for gs, shuffle in itertools.product([32, 64, 128], [True, False]):
+            for h_dtype, pattern in itertools.product(
+                [dtypes.bf16, dtypes.fp16],
+                ["nan", "posinf", "neginf", "nan_inf", "all_nan", "snan"],
+            ):
+                test_mxfp8_nonfinite(gs, shuffle, h_dtype, pattern)
+            for amax_bits in [0x7F60, 0x7F61, 0x7F69, 0x7F7F]:
+                test_mxfp8_large_finite(gs, shuffle, amax_bits)
+        for (m, n), h_dtype, pattern in itertools.product(
+            ((40, 256), (1024, 7168)),
+            [dtypes.bf16, dtypes.fp16],
+            [None, "nan", "posinf", "neginf", "mixed"],
+        ):
+            test_mxfp8_m32k4(m, n, h_dtype, pattern)
+        # Stage-1 MoE quant + sort at topk 8: M = 256 is the last fused size, 288 splits.
+        for m, h_dtype, pattern in itertools.product(
+            (256, 288),
+            [dtypes.bf16, dtypes.fp16],
+            [None, "nan", "posinf", "neginf", "mixed", "snan"],
+        ):
+            test_mx_quant_moe_sort_threshold(m, 7168, h_dtype, dtypes.fp8, pattern)
+            if pattern in (None, "snan") and get_gfx() != "gfx942":
+                test_mx_quant_moe_sort_threshold(
+                    m, 7168, h_dtype, dtypes.fp4x2, pattern
+                )
+        # A BF16 Inf beside the finite 2^127 on the generic (group 32 and 128), m32k4 and
+        # fused-MoE paths: the scale is 2^127 and the finite value must come out as 1.
+        for (m, n), shuffle in itertools.product(
+            ((40, 256), (1024, 7168)), [True, False]
+        ):
+            test_quant_1x32_e8m0(
+                m, n, dtypes.fp8, dtypes.bf16, shuffle, False, "inf_max"
+            )
+            test_mxfp8_nonfinite_g128(m, n, dtypes.bf16, shuffle, "inf_max")
+        for m, n in ((40, 256), (1024, 7168)):
+            test_mxfp8_m32k4(m, n, dtypes.bf16, "inf_max")
+        for m in (256, 288):
+            test_mx_quant_moe_sort_threshold(
+                m, 7168, dtypes.bf16, dtypes.fp8, "inf_max"
+            )
+        if get_gfx() != "gfx942":
+            # A large value then an sNaN, on the generic kernel and the gfx1250 tile paths.
+            for (m, n), q_dtype, h_dtype, shuffle in itertools.product(
+                ((40, 320), (1024, 7168)),
+                [dtypes.fp4x2, dtypes.fp8],
+                [dtypes.bf16, dtypes.fp16],
+                [True, False],
+            ):
+                test_quant_1x32_e8m0(m, n, q_dtype, h_dtype, shuffle, False, "snan")
+        aiter.logger.info("fp8_mx_nonfinite passed")
+
+
+if __name__ == "__main__":
+    main()
