@@ -4,6 +4,7 @@
 """The FlyDSL compact plan and its TDM dispatch as a dispatch stage."""
 
 import os
+from functools import lru_cache
 from dataclasses import dataclass
 
 import flydsl.expr as fx
@@ -11,7 +12,7 @@ import torch
 
 from aiter import dtypes, logger
 
-from ...tensor_shim import _preload_compiled, _run_compiled, current_stream_arg
+from ...tensor_shim import _preload_compiled, _run_compiled, current_raw_stream
 from ..arena import _align_up
 from ..config import (
     _COMPACT_ROUTE_SPEC,
@@ -334,6 +335,13 @@ class _CompactStep:
     g1_tile_m: int = 0
     quant_wmma_rep: int = 0
     g1_tdm_b_th: int = 0  # GEMM1's weight TDM temporal hint
+
+
+@lru_cache(maxsize=128)
+def _compact_stream_wrapper(raw_stream: int):
+    # Retain only the integer stream ABI wrapper. Query the caller's current
+    # stream on every call; no Tensor, arena, dispatcher or stream is owned.
+    return fx.Stream(raw_stream)
 
 
 class _CompactDispatch(_Dispatch):
@@ -1104,7 +1112,7 @@ class _CompactDispatch(_Dispatch):
         args = (pointers[0], topk_ids_ptr, *pointers[1:7], self.config.rank, token_count)
         if plan_s1f:
             args += (*pointers[7:], int(quant_src_ptr), int(wire_ptr))
-        return args + (current_stream_arg(),)
+        return args + (_compact_stream_wrapper(current_raw_stream()),)
 
     def _launch_plan(
         self,
