@@ -1000,37 +1000,39 @@ def _conv3d_impl(
         dyn_hw = _dyn_hw_ok(
             n, groups * _pad_channels(c_in // groups), d, h, w, k, npq, the_tile
         )
-        exe = compile_conv3d_implicit(
-            _implicit_param_from_problem(
-                n,
-                c_in,
-                d,
-                h,
-                w,
-                k,
-                kt,
-                kh,
-                kw,
-                st,
-                sh,
-                sw,
-                pt,
-                ph,
-                pw,
-                dt,
-                dh,
-                dw,
-                groups,
-                has_bias,
-                sk,
-                the_tile,
-                the_wgm,
-                out_ndhwc,
-                pad_mode,
-                dyn_hw,
-                block_rows=the_block_rows,
+        # compile_conv3d_implicit reads the XCD count of the current device.
+        with torch.cuda.device(x.device):
+            exe = compile_conv3d_implicit(
+                _implicit_param_from_problem(
+                    n,
+                    c_in,
+                    d,
+                    h,
+                    w,
+                    k,
+                    kt,
+                    kh,
+                    kw,
+                    st,
+                    sh,
+                    sw,
+                    pt,
+                    ph,
+                    pw,
+                    dt,
+                    dh,
+                    dw,
+                    groups,
+                    has_bias,
+                    sk,
+                    the_tile,
+                    the_wgm,
+                    out_ndhwc,
+                    pad_mode,
+                    dyn_hw,
+                    block_rows=the_block_rows,
+                )
             )
-        )
         _dispatch(exe, y, x_ndhwc, w_packed, bias_arg, stream=launch_stream)
         return y, sk
 
