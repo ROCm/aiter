@@ -70,7 +70,7 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.aot.flydsl.dry_run import dry_run
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, get_num_xcds
 from aiter.ops.flydsl import (
     Mxfp6MoeWeights,
     flydsl_mxfp6_moe,
@@ -551,6 +551,7 @@ def _config(st, tokens, topk, **kw):
         w1_bytes=st.w1_bytes,
         w2_bytes=st.w2_bytes,
         cu_num=get_cu_num(),
+        num_xcds=get_num_xcds(),
         **kw,
     )
 
@@ -1365,12 +1366,15 @@ def main():
         help="hidden,inter,experts,topk,tokens of the AGPR form (no GPU): both stages\n"
         "in 256x256 tiles",
     )
+    cu = get_cu_num() if torch.cuda.is_available() else DRY_RUN_CU
     parser.add_argument(
         "--paths",
         nargs="*",
         default=[
             "1408,3072,8,2,4096,e2m3,padded_rows",
-            "10496,1024,8,2,1024,e4m3,half_tiles",
+            # half tiles need the grid to fill at most half the CUs: experts and
+            # tokens scale with the CU count (8 and 1024 on 256 CUs)
+            f"10496,1024,{cu // 32},2,{4 * cu},e4m3,half_tiles",
             "128,768,8,2,4096,e2m3,hidden128",
         ],
         help="hidden,inter,experts,topk,tokens,afmt,reach with reach one of\n"
