@@ -130,6 +130,22 @@ def test_the_dry_run_answers_a_launch_s_raw_stream_query(monkeypatch):
         assert isinstance(tensor_shim.current_stream_arg(), fx.Stream)
 
 
+def test_the_dry_run_never_asks_hip_whether_cuda_is_available(monkeypatch):
+    """FakeTensorMode asks ``torch.cuda.is_available()`` as it is entered, as it
+    moves a tensor to a device and as it makes its first CUDA tensor; HIP's
+    answer opens the driver."""
+
+    def no_hip():
+        raise RuntimeError("HIP reached: hipGetDeviceCount")
+
+    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", no_hip)
+    with dry_run("gfx950", 256):
+        assert torch.cuda.is_available() is False
+        moved = torch.tensor([1, 2]).to("cuda:0")
+        built = torch.tensor([1, 2], device="cuda:0")
+    assert moved.device.type == built.device.type == "cuda"
+
+
 def test_a_replay_batch_holds_one_cu_count(monkeypatch):
     monkeypatch.setattr(replay, "_JOBS_PER_WORKER", 4)
     jobs = [
@@ -1532,6 +1548,222 @@ def test_a_build_s_replay_bisects_by_replaying(monkeypatch):
     assert sizes[:2] == [64, 1] and 2 in sizes
 
 
+@pytest.mark.parametrize("arch,cu", [("gfx942", 80), ("gfx950", 256)])
+def test_fmha_forward_requests_the_runtime_entries(arch, cu, monkeypatch):
+    from aiter.aot.flydsl import aot_cache, fmha
+
+    monkeypatch.delenv(fmha.SHAPES_ENV, raising=False)
+    jobs = fmha.collect_jobs([], SimpleNamespace(cu_num=cu, suite="examples"))
+    jobs = [job for job in jobs if job["gfx"] == arch]
+    assert {job["cu_num"] for job in jobs} == {cu}
+    with dry_run(arch, cu), aot_cache.requested_entries() as entries:
+        for job in jobs:
+            fmha.replay(job)
+    assert {name for name, _ in entries} == {
+        "fmha_dense_fwd",
+        "fmha_varlen_fwd",
+        "fmha_batch_prefill_fwd",
+    }
+    if arch == "gfx942":
+        # The short queries need two different split-KV launchers.
+        assert sum(name == "fmha_batch_prefill_fwd" for name, _ in entries) >= 3
+    else:
+        args = SimpleNamespace(
+            shape=["dense:1:16:4:128:128:4096:4096"], non_causal=True
+        )
+        job = next(j for j in fmha.collect_jobs([], args) if j["gfx"] == arch)
+        with dry_run(arch, cu), aot_cache.requested_entries() as entries:
+            fmha.replay(job)
+        assert {name for name, _ in entries} == {"fmha_dense_long_gfx950"}
+
+
+@pytest.mark.parametrize(
+    "arch,cu,expected",
+    [("gfx942", 80, (36, 20)), ("gfx942", 304, (36, 24)), ("gfx950", 256, (33, 22))],
+)
+def test_fmha_model_suite(arch, cu, expected):
+    from aiter.aot.flydsl import aot_cache, fmha
+
+    args = SimpleNamespace(cu_num=cu, suite="models")
+    jobs = [j for j in fmha.collect_jobs([], args) if j["gfx"] == arch]
+    assert [j["op"] for j in jobs] == ["varlen"] * 111 + ["prefill"] * 141
+    assert sum(j["dtype"] == "fp8" for j in jobs) == 14
+    assert sum(j.get("big_pool", False) for j in jobs) == 2
+    assert max(j["k"] for j in jobs) == 1048576
+    keys = {"varlen": set(), "prefill": set()}
+    with dry_run(arch, cu):
+        for job in jobs:
+            with aot_cache.requested_entries() as entries:
+                fmha.replay(job)
+            assert entries, job
+            keys[job["op"]].update(entries)
+    assert tuple(map(len, keys.values())) == expected
+    fmha.prepare(jobs)
+    assert len(jobs) == sum(expected)
+
+
+@pytest.mark.parametrize(
+    "arch,cu,d,dtype",
+    [("gfx942", 80, 256, "bf16"), ("gfx950", 256, 128, "fp16")],
+)
+def test_fmha_mixed_varlen_matches_public_call(arch, cu, d, dtype, monkeypatch):
+    from aiter.aot.flydsl import aot_cache, fmha
+    from aiter.ops import mha
+
+    monkeypatch.setattr(mha, "_FMHA_ARCH", arch)
+    lengths = (4096, 2048, 1024)
+    spec = f"varlen:3:8:2:{d}:{d}:4096,2048,1024:4096,2048,1024"
+    with dry_run(arch, cu, python_ops=True), torch.inference_mode():
+        dt = torch.float16 if dtype == "fp16" else torch.bfloat16
+        q, k, v = [
+            torch.empty(sum(lengths), heads, d, device="cuda", dtype=dt)
+            for heads in (8, 2, 2)
+        ]
+        cu_q = torch.empty(4, device="cuda", dtype=torch.int32)
+        with aot_cache.requested_entries() as actual:
+            mha.flash_attn_varlen_func(q, k, v, cu_q, cu_q, 4096, 4096, causal=True)
+        with aot_cache.requested_entries() as mixed:
+            fmha.replay(
+                dict(fmha.parse_shape(spec), dtype=dtype, causal=True, return_lse=False)
+            )
+        with aot_cache.requested_entries() as uniform:
+            fmha.replay(
+                dict(
+                    fmha.parse_shape(spec.replace("4096,2048,1024", "4096")),
+                    dtype=dtype,
+                    causal=True,
+                    return_lse=False,
+                )
+            )
+    assert actual and actual == mixed and actual != uniform
+
+
+@pytest.mark.parametrize("arch,cu", [("gfx942", 80), ("gfx950", 256)])
+def test_fmha_single_token_expands_vllm_calls(arch, cu, monkeypatch):
+    import inspect
+
+    from aiter.aot.flydsl import aot_cache, call_signature, call_warm_up, fmha
+    from aiter.ops import mha
+    from aiter.ops.flydsl import fmha_kernels
+
+    monkeypatch.setattr(mha, "_FMHA_ARCH", arch)
+    with dry_run(arch, cu, python_ops=True), torch.inference_mode():
+
+        def indices(*dims):
+            return torch.empty(*dims, device="cuda", dtype=torch.int32)
+
+        def call(b, q, k):
+            pages = k // 128
+            x = torch.empty(b * q, 8, 128, device="cuda", dtype=torch.bfloat16)
+            kv = x.new_empty((b * pages, 128, 2, 128))
+            args = (x, kv, kv, indices(b + 1), None, None, q, k)
+            kw = {
+                "block_table": indices(b, pages),
+                "seqlen_k": indices(b),
+                "causal": True,
+                "softmax_scale": 128**-0.5,
+            }
+            return args, kw
+
+        args, kw = call(1, 1, 512)
+        fn = fmha_kernels.flydsl_mha_batch_prefill
+        entry = call_warm_up.ENTRIES["fmha_prefill"]
+        bound = call_signature.bind(inspect.signature(fn), args, kw)
+        signature = call_signature.capture(entry.name, entry, bound, (), 32768)
+        with aot_cache.requested_entries() as expanded:
+            for run in fmha.variants(signature, arch, cu):
+                run()
+        options = SimpleNamespace(
+            shape=["vllm:1:8:2:128:128:1:512:128"], expand=True, cu_num=cu
+        )
+        with aot_cache.requested_entries() as prebuilt:
+            for job in fmha.collect_jobs([], options):
+                if job["gfx"] == arch:
+                    fmha.replay(job)
+        assert prebuilt == expanded
+        seen = set()
+        for b, q, k in [
+            (1, 1, 128),
+            (1, 1, 512),
+            (1, 1, 4096),
+            (32, 1, 4096),
+            (1, 8, 4096),
+            (1, 4096, 32768),
+        ]:
+            args, kw = call(b, q, k)
+            with aot_cache.requested_entries() as actual:
+                mha.mha_batch_prefill_func(*args, **kw)
+            with aot_cache.requested_entries() as offline:
+                spec = f"vllm:{b}:8:2:128:128:{q}:{k}:128"
+                fmha.replay(
+                    dict(
+                        fmha.parse_shape(spec),
+                        gfx=arch,
+                        dtype="bf16",
+                        causal=True,
+                        return_lse=False,
+                    )
+                )
+            assert actual and actual == offline and actual <= expanded
+            if q == 1:
+                seen.update(actual)
+        assert len(seen) == (3 if arch == "gfx942" else 2)
+        if arch == "gfx950":
+            # The flat page-128 call goes to ASM, the following vLLM call must still preload.
+            from aiter.ops.flydsl.kernels import tensor_shim
+
+            with mock.patch.object(tensor_shim, "_preload_launch") as preload:
+                fmha.warmup(
+                    [
+                        "prefill:1:8:2:128:128:8:4096:128",
+                        "vllm:1:8:2:128:128:8:4096:128",
+                    ]
+                )
+            assert preload.call_count == 1
+
+
+def test_fmha_worker_preloads_without_executing_attention():
+    from aiter.aot.flydsl import aot_cache, fmha
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    shapes = [
+        "dense:1:8:2:128:128:512:512",
+        "varlen:1:8:2:128:64:8:1024",
+        "prefill:1:8:2:128:128:8:129:16",
+    ]
+    with (
+        dry_run("gfx942", 80),
+        aot_cache.requested_entries() as launches,
+        mock.patch.object(tensor_shim, "_preload_launch") as preload,
+    ):
+        fmha.warmup(shapes, dtype="fp16", causal=False, return_lse=True)
+    assert preload.call_count == len(shapes)
+    assert not launches  # The temporary page indices have no values.
+
+
+def test_fmha_model_shapes_and_cli_override(monkeypatch):
+    from aiter.aot.flydsl import fmha
+
+    spec = "varlen:2:32:8:128:64:8:1024"
+    monkeypatch.setenv(fmha.SHAPES_ENV, f"{spec} {spec}")
+    jobs = fmha.collect_jobs([], None)
+    assert [(j["gfx"], j["cu_num"]) for j in jobs] == list(fmha.AOT_ARCHS.items())
+    assert all(j["op"] == "varlen" and j["dv"] == 64 for j in jobs)
+    args = SimpleNamespace(shape=["prefill:2:8:2:128:128:64:129:16"], dtype="fp16")
+    jobs = fmha.collect_jobs([], args)
+    assert all(j["page"] == 16 and j["dtype"] == "fp16" for j in jobs)
+    for bad in (
+        "dense:1:8",
+        "varlen:1:8:3:64:64:1:1",
+        "prefill:1:8:2:64:64:1:1:0",
+        "packed:1:8:2:64:64:8:128",
+        "varlen:3:8:2:64:64:8,4:128",
+        "dense:2:8:2:64:64:8,4:128",
+    ):
+        with pytest.raises(ValueError):
+            fmha.parse_shape(bad)
+
+
 def test_requested_entries_names_an_entry_without_building_it(monkeypatch, tmp_path):
     from aiter.aot.flydsl import aot_cache
 
@@ -1666,6 +1898,25 @@ def test_a_warm_up_replays_its_module_once_and_stamps_it(
     warm_up_env.new_process()
     aot_warm_up.warm_up_module("pa_decode_plan")
     assert warm_up_env.commands[-1][0][-2:] == ["--cu-num", "80"]
+
+
+def test_fmha_only_replays_configured_model_on_miss(warm_up_env, monkeypatch):
+    from aiter.aot.flydsl import aot_cache, fmha
+
+    def miss():
+        cache = aot_cache.FlyDSLAotCache("test_fmha_warm_up")
+        cache._warm_up_module = "fmha"
+        return cache._warm_up()
+
+    monkeypatch.delenv(fmha.SHAPES_ENV, raising=False)
+    assert not miss() and not warm_up_env.commands
+    for length, expected in ((128, 1), (128, 1), (1024, 2)):
+        warm_up_env.new_process()
+        spec = f"dense:1:8:2:128:128:{length}:{length}"
+        monkeypatch.setenv(fmha.SHAPES_ENV, spec)
+        assert miss()
+        assert len(warm_up_env.commands) == expected
+        assert warm_up_env.commands[-1][1][fmha.SHAPES_ENV] == spec
 
 
 def test_a_module_with_a_tuned_table_replays_the_one_the_runtime_reads(warm_up_env):
@@ -1843,7 +2094,14 @@ def test_cu_num_selects_the_jobs_of_a_device(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "name", ["qkv_front", "gdn_fused_prefill", "fmha_fp8", "unified_attention"]
+    "name",
+    [
+        "qkv_front",
+        "gdn_fused_prefill",
+        "fmha_fp8",
+        "unified_attention",
+        "muse_attention",
+    ],
 )
 def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     """Else ``--cu-num`` would drop every job, and a device with another CU
@@ -1855,6 +2113,68 @@ def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     largest = module.collect_jobs([], None)
     assert len(largest) == len(jobs)
     assert {job["cu_num"] for job in largest} == {module._CU_NUM}
+
+
+def test_muse_attention_jobs_cover_the_27_jobs():
+    from aiter.aot.flydsl import muse_attention as m
+
+    jobs = m.default_jobs(256)
+    assert len(jobs) == 27
+    main_jobs = [j for j in jobs if not j.get("reduce") and not j.get("balanced")]
+    red_jobs = [j for j in jobs if j.get("reduce")]
+    bal_jobs = [j for j in jobs if j.get("balanced")]
+    assert len(main_jobs) == 16 and len(red_jobs) == 2 and len(bal_jobs) == 9
+    assert {
+        (j["num_kv_heads"], j["page"], j["window"], j["gate"]) for j in main_jobs
+    } == {
+        (h, p, w, g)
+        for h in (4, 2)
+        for p in (16, 64)
+        for w in (0, 2048)
+        for g in (False, True)
+    }
+    assert {j["has_gate"] for j in red_jobs} == {False, True}
+    assert len({j["kernel_name"] for j in jobs}) == 27
+    assert all(
+        j["cu_num"] == 256
+        and j["gfx"] == "gfx950"
+        and j["group"] == 8
+        and j["softmax_scale"] == 0.125
+        and j["num_seqs"] == (8 if j.get("reduce") else 2)
+        and j["max_seqlen_q"] == 8
+        and j["max_seqlen_k"] == 4096
+        for j in jobs
+    )
+
+
+def test_muse_attention_replay_calls_the_public_router(monkeypatch):
+    import torch
+
+    import aiter.ops.unified_attention as public_ua
+    from aiter.aot.flydsl import muse_attention as m
+
+    calls = []
+    orig_empty = torch.empty
+
+    def cpu_empty(*shape, dtype=None, device=None, **kw):
+        return orig_empty(*shape, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(
+        public_ua,
+        "unified_attention",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    m.replay(m.default_jobs(256)[0])
+    assert len(calls) == 1
+    args, kw = calls[0]
+    # positional order: q,k,v,out,cuq,max_q,seqused,max_k,softmax_scale,...
+    assert args[7] == 4096  # max_seqlen_k
+    assert args[8] == 0.125  # softmax_scale
+    assert args[12] == 0.0 and args[13] is None  # softcap, q_descale
+    assert args[14] is not None and args[15] is not None  # k/v descales
+    assert kw["shuffled_kv_cache"] is True and kw["backend"] == "flydsl"
+    assert kw["segments"] == 1
 
 
 def test_the_planner_s_jobs_follow_the_cu_count():
@@ -2035,6 +2355,7 @@ def test_every_replay_module_is_built_by_a_build_or_a_warm_up():
     assert aot_cache._WARM_UP_OF_CACHE["conv3d_implicit_gfx950"] == "conv"
     for name, spec in WARM_UP_MODULES.items():
         module = importlib.import_module(f"aiter.aot.flydsl.{name}")
+        assert callable(module.main), name  # aot_warm_up_child calls it directly
         table = spec.get("table")
         tables = [getattr(AITER_CONFIGS, table)] if table else []
         assert list(module.DEFAULT_CSVS) == tables, name

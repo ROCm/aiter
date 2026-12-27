@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
-"""A8W4/A4W4 GEMM utilities for MegaMoE v2 Stage1."""
+"""A8W4/A4W4 GEMM1 utilities of the fused MegaMoEV2 kernels."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -266,8 +266,8 @@ class ATileLoader:
             fragment.store(Vec(v))
             fx.copy(fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32), fragment, dst)
 
-    def prefetch_to_lds(self, k_step_byte_off, lds_dst, base_i32=0):
-        """Issue swizzled direct global-to-LDS copies with a wave-uniform LDS base."""
+    def prefetch_to_lds(self, k_step_byte_off, lds_dst, base_i32=0, rounds=None):
+        """Issue all DMA rounds or the half-open interval ``rounds`` of them."""
         koff = fx.Int32(k_step_byte_off)
         base_bytes = fx.Int32(base_i32) * 4
         lds_elem = fx.recast_iter(
@@ -277,8 +277,8 @@ class ATileLoader:
         chunks_per_row = self._k_step_bytes // 16
         total_chunks = self._sort_block_m * chunks_per_row
         for round_base in range_constexpr(
-            0,
-            total_chunks,
+            0 if rounds is None else rounds[0] * self._total_threads,
+            total_chunks if rounds is None else rounds[1] * self._total_threads,
             self._total_threads,
         ):
             # A partial round (fewer chunks left than threads) runs on its leading waves only.
@@ -413,8 +413,8 @@ class BWeightLoader:
 
         The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). With
         ``w1_gate_up_separated``, W1 is AITER's 16x16 ``shuffle_weight`` of the
-        loaded ``[gate; up]`` rows instead (the staged MoE kernels' layout): the same
-        stripes, with gate stripe j at j and up stripe j at inter_dim // 16 + j.
+        loaded ``[gate; up]`` rows instead: the same stripes, with gate stripe j at j
+        and up stripe j at inter_dim // 16 + j.
         """
         n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
         if const_expr(self._separated_inter is None):
@@ -869,7 +869,9 @@ class MfmaScaleGU:
                     )
         return acc, b_next
 
-    def call_pipe_am(self, a_load, b_prev, acc, sa, sb, load_next, groups=None):
+    def call_pipe_am(
+        self, a_load, b_prev, acc, sa, sb, load_next, groups=None, refill=None
+    ):
         """A-major pipe: lazy-A per (mi,ksub) overlaps next A ds_read with MFMA; next-B loads spread over groups.
 
         ``groups``: only the first ``groups`` 16-row groups run (the others hold padding rows; their accumulators
@@ -885,6 +887,8 @@ class MfmaScaleGU:
             ia = mi % _PACK
             sa_v = sa[mi // _PACK]
             for ksub in range_constexpr(_PACK):
+                if const_expr(refill is not None and g == 2):
+                    refill()
                 if const_expr(self._a_look):
                     a_op = a_ahead
                     if const_expr(g + 1 < ngrp):
@@ -913,6 +917,34 @@ class MfmaScaleGU:
             b_next[nb] = load_next(nb)
             nb += 1
         return acc, b_next
+
+    def split_a_step(
+        self, a_load, b_prev, acc, sa, sb, load_next, issue_a, load_scales, young=10
+    ):
+        """Interleave the next 128x256 tile's DMA rounds (FP8: four, FP4: two) with the current K step.
+
+        Issue half of them up front, the others after the first row group's two K halves.
+        The first B prefetch is in group 3, so all eight B loads and both B-scale loads
+        are still younger than the final DMA. Keep the same single CTA barrier.
+        """
+        assert self._m_repeat == 8 and self._num_acc_n == 4 and self._a_look
+        half = 1 if self._is_fp4 else 2
+        scales = []
+
+        def refill():
+            rocdl.sched_barrier(0)
+            issue_a((half, 2 * half))
+            rocdl.sched_barrier(0)
+            scales.extend(load_scales())
+
+        rocdl.sched_barrier(0)
+        issue_a((0, half))
+        rocdl.sched_barrier(0)
+        acc, b_next = self.call_pipe_am(
+            a_load, b_prev, acc, sa, sb, load_next, refill=refill
+        )
+        wait_lds_barrier(young)
+        return list(acc) + [h for pair in b_next for h in pair] + scales
 
     def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
         """K-half-major pipe: every row group of K-half 0, then every row group of K-half 1.
@@ -948,8 +980,13 @@ class MfmaScaleGU:
                     b_next[ni][ksub] = load_next_k(ni, ksub)
         return acc, b_next
 
-    def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb, groups=None):
-        """Consume the final prefetched B step without redundant loads (``groups`` as call_pipe_am)."""
+    def call_pipe_am_final(
+        self, a_load, b_prev, acc, sa, sb, groups=None, on_half=None
+    ):
+        """Consume the final prefetched B step without redundant loads (``groups`` as call_pipe_am).
+
+        ``on_half(mi, half, accs)``: called for row group mi's accumulators, already final, in two halves between the
+        MFMAs of the group after it."""
         g = 0
         m_rep = self._m_repeat if groups is None else int(groups)
         ngrp = m_rep * _PACK
@@ -978,6 +1015,20 @@ class MfmaScaleGU:
                         ia,
                         ni % _PACK,
                     )
+                if const_expr(on_half is not None):  # noqa: SIM102
+                    if const_expr(mi > 0):
+                        on_half(
+                            mi - 1,
+                            ksub,
+                            acc[(mi - 1) * self._num_acc_n : mi * self._num_acc_n],
+                        )
+        if const_expr(on_half is not None):
+            for half in range_constexpr(2):
+                on_half(
+                    m_rep - 1,
+                    half,
+                    acc[(m_rep - 1) * self._num_acc_n : m_rep * self._num_acc_n],
+                )
         return acc
 
 
@@ -1020,7 +1071,8 @@ def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
 def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
     """SiTUv2 (Kimi-K3 hidden_act="situ") of gate g and up u, with compile-time beta / linear_beta:
     beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta). No hard clamp (tanh
-    self-saturates). The staged GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the fused kernels share it.
+    self-saturates). The large-input GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the ring GEMM1
+    (gated_act_f32) share it.
     """
     return situ_mul(
         g,
@@ -1060,10 +1112,11 @@ class SiluQuantEpilogue:
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, evec, swiglu_limit=0.0, always_valid=False,
         out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0,
-        out_cache_modifier=0, tile_rows=None, lean=0, fused_v8=False, under=None):
+        out_cache_modifier=0, tile_rows=None, lean=0, fused_v8=False, under=None, published_scale_pairs=None):
     # fmt: on
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
+        self._published_scale_pairs = published_scale_pairs
         self._sorted_rsrc = sorted_rsrc
         self._tokens = tokens
         self._inter_dim = inter_dim
@@ -1096,7 +1149,7 @@ class SiluQuantEpilogue:
         assert evec in (2, 8)
         # FP4 output is only implemented in the evec==2 store branch; the evec==8
         # vectorized store (_store_quant_vec8) is FP8-only.  Force evec=2 for FP4
-        # so Stage1's evec=8 never routes FP4 to the FP8 store path (which would
+        # so GEMM1's evec=8 never routes FP4 to the FP8 store path (which would
         # write FP8 words into the Int8 FP4 buffer).
         self._evec = 2 if self._is_fp4 else evec
         # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: a store cache policy, tile_rows);
@@ -1104,7 +1157,7 @@ class SiluQuantEpilogue:
         assert not (fused_v8 and self._evec == 8) or out_tensor is not None
         assert not lean or (fused_v8 and self._evec == 8)
         self._fused_v8 = fused_v8
-        # under: (..., thread 0's call before the staging pass's barrier), see FusedStage1Knobs.claim_under.
+        # under: (..., thread 0's call before the staging pass's barrier), see Gemm1Knobs.claim_under.
         self._under = under
         self._lean = bool(lean & 1)
         self._fast_silu = bool(lean & 2)
@@ -1119,13 +1172,13 @@ class SiluQuantEpilogue:
         self._lane = fx.thread_idx.x % 64
         self._sorted_scale_cols_i32 = (inter_dim // 32 + 7) // 8 * 8
 
-    def _combine(self, acc):
+    def _combine(self, acc, staged=()):
         gui_n = self._num_acc_n // _PACK
         out = []
         for mi in range_constexpr(self._m_repeat):
             for ni in range_constexpr(gui_n):
                 g_idx = mi * self._num_acc_n + ni * _PACK
-                out.append(self._act_mul(acc[g_idx], acc[g_idx + 1]))
+                out.append(None if mi in staged else self._act_mul(acc[g_idx], acc[g_idx + 1]))
         return out
 
     def _act_mul(self, gate_v4, up_v4):
@@ -1177,10 +1230,24 @@ class SiluQuantEpilogue:
             out_row_base = slot * fx.Int32(self._inter_dim)
         return row_g, valid, out_row_base
 
-    def store(self, acc, tile_i32, tile_row_base_i32, n_tile_base_i32):
-        """Quantize and store one tile."""
+    def stage_half(self, mi, half, accs, tile_i32):
+        """store()'s activation and LDS staging of one gate/up column pair of row group mi."""
+        assert self._num_acc_n == 4
+        v4 = Vec(self._act_mul(accs[half * _PACK], accs[half * _PACK + 1]))
+        tile_zero = (tile_i32 < fx.Int32(0)).select(tile_i32, fx.Int32(0))
+        tx = (fx.thread_idx.x + tile_zero) & fx.Int32(self._num_waves * 64 - 1)
+        lane = tx % fx.Int32(64)
+        cs_tile_n = self._tile_n // 2
+        col = (tx // fx.Int32(64)) * fx.Int32(cs_tile_n // self._num_waves) + fx.Int32(half * 16) + lane % fx.Int32(16)
+        for ii in range_constexpr(4):
+            row = fx.Int32(mi * 16 + ii) + (lane // fx.Int32(16)) * fx.Int32(4)
+            fx.ptr_store(Vec.from_elements([v4[ii]], fx.Float32),
+                fx.add_offset(self._lds_out.ptr, fx.make_int_tuple(row * fx.Int32(cs_tile_n) + col)))
+
+    def store(self, acc, tile_i32, tile_row_base_i32, n_tile_base_i32, staged=()):
+        """Quantize and store one tile. ``staged``: the row groups stage_half already put in LDS."""
         store_cm = self._out_cache_modifier
-        combined = self._combine(acc)
+        combined = self._combine(acc, staged)
         n_per = len(combined) // self._m_repeat
         out_elem = fx.Int8 if const_expr(self._is_fp4) else fx.Int16
         if self._out_tensor is not None:
@@ -1211,7 +1278,7 @@ class SiluQuantEpilogue:
         cptr = self._lds_out.ptr
 
         for mi in range_constexpr(self._m_repeat):
-            for nj in range_constexpr(n_per):
+            for nj in range_constexpr(0 if mi in staged else n_per):
                 v4 = Vec(combined[mi * n_per + nj])
                 col = cbase + fx.Int32(nj * 16) + l16
                 for ii in range_constexpr(4):
@@ -1392,6 +1459,8 @@ class SiluQuantEpilogue:
         NLANE = cs_tile_n // 8
         rows_per_iter = self._num_waves * 64 // NLANE
         assert self._tile_rows % rows_per_iter == 0
+        pairs = self._published_scale_pairs
+        assert pairs is None or (rows_per_iter == 16 and self._tile_rows == self._sort_block_m == 128)
         mlane = tx // fx.Int32(NLANE)
         nlane = tx % fx.Int32(NLANE)
         # 8-byte groups of the tile's output rows.
@@ -1417,6 +1486,7 @@ class SiluQuantEpilogue:
             return fx.make_view(f32_iter, fx.make_layout(8, 1)).load()
 
         frags = [load_row(mr) for mr in range_constexpr(n_iter)] if const_expr(self._lean) else None
+        low = None
         for mr in range_constexpr(n_iter):
             row = fx.Int32(mr * rows_per_iter) + mlane
             row_g = tile_i32 * fx.Int32(self._sort_block_m) + row
@@ -1455,6 +1525,19 @@ class SiluQuantEpilogue:
             d4 = (col_s >> fx.Int32(2)) & fx.Int32(1)
             d5 = col_s & fx.Int32(3)
             byte_off = d0 * n32 + d3 * fx.Int32(256) + d5 * fx.Int32(64) + d2 * fx.Int32(4) + d4 * fx.Int32(2) + d1
-            byte_off = is_writer.select(byte_off, fx.Int32(0x40000000))
-            buf_copy_store(self._out_scale_rsrc, byte_off, e8m0_v.to(fx.Int8), fx.Int8, cache_modifier=self._out_cache_modifier)
-        wait_lds_barrier()
+            if const_expr(pairs is not None):
+                # Two iterations cover rows r and r+16. Only d1 changes, so
+                # they occupy the low and high bytes of the same halfword.
+                if const_expr(mr % 2 == 0):
+                    low = e8m0_v
+                else:
+                    pair = (e8m0_v << fx.Int32(8)) | low
+                    dst = is_writer.select(byte_off >> fx.Int32(1), fx.Int32(0x20000000))
+                    buf_copy_store(pairs, dst, pair.to(fx.Int16), fx.Int16, cache_modifier=self._out_cache_modifier)
+            else:
+                byte_off = is_writer.select(byte_off, fx.Int32(0x40000000))
+                buf_copy_store(self._out_scale_rsrc, byte_off, e8m0_v.to(fx.Int8), fx.Int8, cache_modifier=self._out_cache_modifier)
+        # Paired stripes return directly to the persistent loop's drain and
+        # publication barrier. All other paths must finish the LDS reads here.
+        if const_expr(pairs is None):
+            wait_lds_barrier()

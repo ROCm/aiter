@@ -11,32 +11,23 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import traceback
 import types
 import typing
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Optional
 
 from packaging.version import Version, parse
 
-this_dir = os.path.dirname(os.path.abspath(__file__))
-if __package__:
-    # The op modules import aiter.jit.utils.torch_guard and the imports below
-    # (chip_info's too) the top-level torch_guard: make both names one module,
-    # so its state (the switches, aiter_lib) exists once. That holds only when
-    # this file is aiter.jit.core: imported as jit.core with aiter/ on sys.path
-    # (setup.py and a few tools), the alias is jit.utils.torch_guard and the op
-    # modules still load their own copy (see aiter/aot/flydsl/dry_run.py).
-    from .utils import torch_guard as _torch_guard
-
-    sys.modules.setdefault("torch_guard", _torch_guard)
-sys.path.insert(0, f"{this_dir}/utils/")
-from build_targets import base_gfx_arch
-from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
-from cpp_extension import _jit_compile, executable_path, get_hip_version
-from file_baton import FileBaton
-from jit_cache import (
+from .utils import torch_guard as _torch_guard
+from .utils.build_targets import base_gfx_arch
+from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
+from .utils.file_baton import FileBaton
+from .utils.jit_cache import (
     atomic_copy,
     publish_blob_sources,
     publish_compiled_kids,
@@ -44,7 +35,10 @@ from jit_cache import (
     snapshot_compiled_kids,
     stage_blob_sources,
 )
-from torch_guard import torch_compile_guard
+from .utils.torch_guard import torch_compile_guard
+
+# Keep the top-level alias for tools that share the eager dispatch switches.
+sys.modules.setdefault("torch_guard", _torch_guard)
 
 AITER_REBUILD = int(os.environ.get("AITER_REBUILD", "0"))
 ENABLE_CK = int(os.environ.get("ENABLE_CK", "1")) != 0
@@ -349,6 +343,143 @@ def model_config_files(tuned_file_name: str) -> list[str]:
 
 
 class AITER_CONFIG:
+    # Process-level model scope, shared by AITER_CONFIGS and subclasses.
+    _model_key: str | None = None
+    _cache_clearers: list[tuple[str, Callable]] = []  # noqa: RUF012
+
+    @property
+    def model_key(self) -> str | None:
+        return AITER_CONFIG._model_key
+
+    def register_cache_clearer(self, name: str, fn: Callable) -> None:
+        self._cache_clearers[:] = [(n, f) for n, f in self._cache_clearers if n != name]
+        self._cache_clearers.append((name, fn))
+
+    def set_model_key(self, key: str | None) -> list[str]:
+        normalized = key.strip() if isinstance(key, str) else None
+        if key is not None and (
+            not normalized
+            or normalized in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", normalized)
+        ):
+            raise ValueError(f"invalid model_key {key!r}")
+        AITER_CONFIG._model_key = normalized
+        self.get_config_file.cache_clear()
+        cleared = [f"{__name__}.AITER_CONFIGS.get_config_file"]
+        first_error = None
+        for name, fn in list(self._cache_clearers):
+            try:
+                fn()
+                cleared.append(name)
+            except Exception as exc:  # noqa: BLE001 - finish invalidating other caches
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        return cleared
+
+    def _model_overlay_files(self, model_key: str, tuned_file_name: str) -> list[str]:
+        model_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/models")
+        model_dir = model_dir / model_key
+        if not model_dir.is_dir():
+            return []
+        return sorted(
+            str(p)
+            for p in model_dir.glob(f"*{tuned_file_name}*.csv")
+            if p.is_file() and "untuned" not in p.name
+        )
+
+    def _apply_model_overlay(
+        self,
+        base_file: str,
+        overlay_files: list[str],
+        tuned_file_name: str,
+        env_name: str | None,
+        model_key: str,
+    ) -> str:
+        import pandas as pd
+
+        fill_defaults = {"xbf16": 0, "run_1stage": 0, "ksplit": 0}
+        valid_overlays = [
+            path
+            for path in overlay_files
+            if os.path.exists(path) and os.path.getsize(path) > 0
+        ]
+        overlay_pairs = [
+            (path, pd.read_csv(path, dtype=str, keep_default_na=False))
+            for path in valid_overlays
+        ]
+        if not overlay_pairs:
+            return base_file
+        base_df = None
+        has_base = bool(
+            base_file and os.path.exists(base_file) and os.path.getsize(base_file) > 0
+        )
+        if has_base:
+            base_df = pd.read_csv(base_file, dtype=str, keep_default_na=False)
+        frames = [df for _, df in overlay_pairs]
+        if base_df is not None:
+            frames.append(base_df)
+        all_cols = list(frames[0].columns)
+        for df in frames:
+            for column in df.columns:
+                if column not in all_cols:
+                    insert_before = "tflops" if "tflops" in all_cols else all_cols[-1]
+                    all_cols.insert(all_cols.index(insert_before), column)
+
+        def align(df):
+            for column in all_cols:
+                if column not in df.columns:
+                    if column == "gfx" and "cu_num" in df.columns:
+                        from aiter.jit.utils.chip_info import gfx_from_cu_num
+
+                        cu_num = pd.to_numeric(df["cu_num"], errors="coerce")
+                        df[column] = cu_num.map(gfx_from_cu_num)
+                    elif tuned_file_name == "tuned_grouped_fmoe":
+                        df[column] = ""
+                    else:
+                        df[column] = str(fill_defaults.get(column, 0))
+            return df[all_cols]
+
+        aligned = [(path, align(df)) for path, df in overlay_pairs]
+        non_empty = [(path, df) for path, df in aligned if not df.empty]
+        overlay_df = (
+            pd.concat([df for _, df in non_empty], ignore_index=True)
+            if non_empty
+            else aligned[0][1].iloc[0:0].copy()
+        )
+        self._raise_on_duplicate_shapes(
+            overlay_df, non_empty, tuned_file_name, env_name
+        )
+        if base_df is not None:
+            merged = pd.concat([overlay_df, align(base_df)], ignore_index=True)
+        else:
+            merged = overlay_df
+        dedup_keys = self._shape_dedup_keys(merged, tuned_file_name)
+        if dedup_keys:
+            merged = merged.drop_duplicates(dedup_keys, keep="first")
+            merged = merged.reset_index(drop=True)
+        hasher = hashlib.sha256()
+        if has_base:
+            hasher.update(b"base\0")
+            hasher.update(Path(base_file).read_bytes())
+        for path in valid_overlays:
+            hasher.update(b"\0overlay\0")
+            hasher.update(Path(path).read_bytes())
+        digest = hasher.hexdigest()[:12]
+        config_path = Path(tempfile.gettempdir()) / "aiter_configs/models" / model_key
+        config_path.mkdir(parents=True, exist_ok=True)
+        new_file_path = str(config_path / f"{tuned_file_name}_{digest}.csv")
+        lock_path = f"{new_file_path}.lock"
+        tmp_file_path = f"{new_file_path}.tmp"
+
+        def write_config():
+            merged.to_csv(tmp_file_path, index=False)
+            os.replace(tmp_file_path, new_file_path)
+
+        mp_lock(lock_path, write_config)
+        return new_file_path
+
     @property
     def AITER_CONFIG_GEMM_A4W4_FILE(self):
         return self.get_config_file(
@@ -924,6 +1055,17 @@ class AITER_CONFIG:
                 config_file = self.update_config_files(
                     tuned_files, tuned_file_name, env_name
                 )
+            model_key = self.model_key
+            if model_key:
+                overlay_files = self._model_overlay_files(model_key, tuned_file_name)
+                if overlay_files:
+                    config_file = self._apply_model_overlay(
+                        config_file,
+                        overlay_files,
+                        tuned_file_name,
+                        env_name,
+                        model_key,
+                    )
             # Overlay only at runtime. The wheel build evaluates these
             # properties from ``jit.core`` with the aiter package not yet
             # imported, and apply_power_overlay is a no-op unless
@@ -1362,8 +1504,10 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     # only bites when an aiter_tensor_t has to cross, and a develop op called
     # with none would otherwise still work.
     keys = _pybind11_abi_keys(md_name, so_path, core_so_path)
-    if keys is None or not has_tensor_arg():
-        return
+    if keys is None:
+        return True
+    if not has_tensor_arg():
+        return False
     mod_key, core_key = keys
     raise RuntimeError(
         f"[{md_name}] was built against a different pybind11 ABI than "
@@ -2450,6 +2594,26 @@ def _pybind_develop_hooks():
     return _pybind_develop_hooks_cache
 
 
+def _develop_device(args, kwargs, tensor_cls):
+    """Device of the first GPU tensor argument (list elements included), or -1.
+
+    develop=True C++ entries must guard to that device; the op gets that
+    device's current stream, as a torch op on those tensors would.
+    """
+    for a in (*args, *kwargs.values()) if kwargs else args:
+        if isinstance(a, tensor_cls):
+            device = a.get_device()
+            if device >= 0:
+                return device
+        elif isinstance(a, (list, tuple)):
+            for x in a:
+                if isinstance(x, tensor_cls):
+                    device = x.get_device()
+                    if device >= 0:
+                        return device
+    return -1
+
+
 def _develop_arg(a, convert, tensor_cls):
     """`a` as a develop=True pybind op takes it: a tensor converted, and so is
     every tensor of a list (a std::vector<aiter_tensor_t> argument)."""
@@ -2493,11 +2657,6 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
-
-            # A direct_eager op keeps (module, bound entry) once loaded without
-            # build arguments, reused while that module is still the registered
-            # one, so a rebuild or a tuner clearing the registry looks the entry
-            # up again. Every other op takes main's path: bound stays None.
             cacheable = direct_eager and gen_func is None
             bound = None
 
@@ -2508,10 +2667,41 @@ def compile_ops(
                     bound is not None
                     and custom_build_args is None
                     and not AITER_REBUILD
+                    and AITER_LOG_MORE != 2
                     and __mds.get(_md_name) is bound[0]
+                    and (not develop or __mds.get("module_aiter_core") is bound[2])
                 ):
-                    module, op = bound
-                    md_name = _md_name
+                    if not develop:
+                        return bound[1](*args, **kwargs)
+                    (
+                        _mod,
+                        op,
+                        _core,
+                        set_stream,
+                        convert,
+                        tensor_cls,
+                        raw_stream,
+                    ) = bound
+                    device = _develop_device(args, kwargs, tensor_cls)
+                    args = [
+                        (
+                            convert(a)
+                            if type(a) is tensor_cls or isinstance(a, tensor_cls)
+                            else (
+                                _develop_arg(a, convert, tensor_cls)
+                                if isinstance(a, (list, tuple))
+                                else a
+                            )
+                        )
+                        for a in args
+                    ]
+                    if kwargs:
+                        kwargs = {
+                            k: _develop_arg(v, convert, tensor_cls)
+                            for k, v in kwargs.items()
+                        }
+                    set_stream(raw_stream(device))
+                    return op(*args, **kwargs)
                 else:
                     if custom_build_args is None:
                         custom_build_args = {}
@@ -2587,8 +2777,6 @@ def compile_ops(
                         op = getattr(module, loadName)
                     else:
                         return None
-                    if cacheable and not custom_build_args:
-                        bound = (module, op)
 
                 def check_args():
                     import inspect
@@ -2770,9 +2958,7 @@ def compile_ops(
                     log_args(func, *args, **kwargs)
                 # develop=True: torch.Tensor -> pybind aiter_tensor_t before C++ (activation, CAR, ...).
                 if develop:
-                    convert, tensor_cls, raw_stream, current_device = (
-                        _pybind_develop_hooks()
-                    )
+                    convert, tensor_cls, raw_stream, _ = _pybind_develop_hooks()
 
                     # Both .so files are loaded by now, so their real paths are
                     # known (a prebuilt module lives in the package dir, a JIT
@@ -2781,7 +2967,7 @@ def compile_ops(
                     # tensor-argument sweep is passed as a thunk so it only runs
                     # on the broken path.
                     core_mod = __mds.get("module_aiter_core")
-                    if core_mod is not None:
+                    abi_ok = (
                         _raise_on_pybind11_abi_split(
                             md_name,
                             getattr(module, "__file__", "") or "",
@@ -2791,7 +2977,11 @@ def compile_ops(
                                 for a in (*args, *kwargs.values())
                             ),
                         )
+                        if core_mod is not None
+                        else False
+                    )
 
+                    device = _develop_device(args, kwargs, tensor_cls)
                     args = tuple(_develop_arg(a, convert, tensor_cls) for a in args)
                     if kwargs:
                         kwargs = {
@@ -2799,7 +2989,25 @@ def compile_ops(
                             for k, v in kwargs.items()
                         }
 
-                    module._set_current_hip_stream(raw_stream(current_device()))
+                    # -1 (no GPU tensor) selects the current device's stream.
+                    module._set_current_hip_stream(raw_stream(device))
+                    if (
+                        cacheable
+                        and not custom_build_args
+                        and func.arg_checked
+                        and abi_ok
+                    ):
+                        bound = (
+                            module,
+                            op,
+                            core_mod,
+                            module._set_current_hip_stream,
+                            convert,
+                            tensor_cls,
+                            raw_stream,
+                        )
+                elif cacheable and not custom_build_args and func.arg_checked:
+                    bound = (module, op)
                 return op(*args, **kwargs)
 
             @torch_compile_guard(
