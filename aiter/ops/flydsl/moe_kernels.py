@@ -310,8 +310,9 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
         base_name = name[: m.start()]
         params = _KERNEL_PARAMS.get(base_name)
         if params is None and m.group("pt"):
-            # per_Token stage 1: the separated-weight form of an afp8_wfp8 kernel.
-            params = _PT_STAGE1_PARAMS.get(base_name)
+            # Match the whole stage-1 name. Stripping _kw here would admit
+            # K-wave counts excluded by the tile registry.
+            return _PT_STAGE1_PARAMS.get(name)
         if params is not None:
             extra: dict = {}
             if m.group("kw") is not None:
@@ -328,10 +329,12 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
                 if not (
                     params.get("a_dtype") == "fp8"
                     and params.get("b_dtype") == "fp8"
-                    and not (m.group("fp4") or m.group("fp8") or m.group("shm"))
-                    and (
-                        params.get("stage") == 2
-                        or params.get("gate_mode") == "separated"
+                    and params.get("stage") == 2
+                    and not (
+                        m.group("kw")
+                        or m.group("fp4")
+                        or m.group("fp8")
+                        or m.group("shm")
                     )
                 ):
                     return None
@@ -978,7 +981,8 @@ _PT_STAGE1_PARAMS: dict[str, dict] = {}
 def _register_all_configs():
     """Pre-populate _KERNEL_PARAMS with all supported configs at import time."""
     for out in ("bf16", "f16"):
-        _PT_STAGE1_PARAMS.update(get_flydsl_stage1_kernels_pt(out))
+        for name, params in get_flydsl_stage1_kernels_pt(out).items():
+            _PT_STAGE1_PARAMS[name + "_pt"] = {**params, "per_token": True}
     for a in ("fp8", "fp4", "fp16", "bf16"):
         for b in ("fp4",):
             for out in ("bf16", "f16"):
@@ -1001,6 +1005,10 @@ def _register_all_configs():
 
 
 _register_all_configs()
+_PT_STAGE1_TILES = frozenset(
+    (p["tile_m"], p["tile_n"], p["tile_k"], p["k_wave"])
+    for p in _PT_STAGE1_PARAMS.values()
+)
 
 
 # Only immutable schedule parameters are cached. Callers expand the result
@@ -2130,6 +2138,19 @@ def _flydsl_moe_stage1_impl(
             raise NotImplementedError(
                 "per_token stage1 supports neither bias, split-K nor interleaved weights"
             )
+        if (tile_m, tile_n, tile_k, k_wave) not in _PT_STAGE1_TILES:
+            raise ValueError(
+                f"unsupported per_token stage1 tile {tile_m}x{tile_n}x{tile_k} "
+                f"with k_wave={k_wave}"
+            )
+        if inter_dim % tile_n:
+            raise ValueError(
+                f"per_token stage1 needs inter_dim={inter_dim} divisible by tile_n={tile_n}"
+            )
+        if w1.shape != (E, 2 * inter_dim, model_dim):
+            raise ValueError(
+                f"per_token stage1 needs [{E}, {2 * inter_dim}, {model_dim}] weights"
+            )
         a1_scale = _pt_scale(a1_scale, "a1_scale", token_num, dev)
         w1_scale = _pt_scale(w1_scale, "w1_scale", E * inter_dim * 2, dev)
 
@@ -2372,7 +2393,9 @@ def _flydsl_moe_stage1_impl(
     # fp4 and fp8 weights both use the MX gemm kernel (bias/out_scale arg builder).
     use_mx_gemm = b_dtype in ("fp4", "fp8")
     if per_token:
-        pt_k_tail = model_dim % tile_k != 0
+        # Each K-wave must receive a whole number of tiles.
+        pt_k_step = tile_k * k_wave
+        pt_k_tail = model_dim % pt_k_step != 0
         if pt_k_tail:
             from .kernels.mixed_moe_gemm_2stage_common import _pt_direct_k128
 
@@ -2384,12 +2407,11 @@ def _flydsl_moe_stage1_impl(
                 and not model_dim_pad
                 and _pt_direct_k128(model_dim, inter_dim, tile_m, tile_n, tile_k)
                 and _pt_vector_inputs(a, w1)
-                and w1.shape == (E, 2 * inter_dim, model_dim)
                 and _pt_gfx950_256(dev)
             )
             if not pt_k128:
                 # Storage may be reused, so rebuild the padded operands on each call.
-                _k_delta = tile_k - model_dim % tile_k
+                _k_delta = pt_k_step - model_dim % pt_k_step
                 a = _mxscale_zero_pad_last(a, _k_delta)
                 w1 = _mxscale_pad_weight_k(
                     w1.view(E, inter_dim * 2, -1), _k_delta, True, cache=False
@@ -2519,7 +2541,6 @@ def _flydsl_moe_stage1_impl(
                     and inter_dim % tile_n == 0
                     and _persist_m == 1
                     and sorted_weights is None
-                    and w1.shape == (E, 2 * inter_dim, model_dim)
                     and out.numel() == token_num * topk * inter_dim
                     and out.storage_offset() % 4 == 0
                     and _pt_dense_buffers(
@@ -3113,8 +3134,6 @@ def _flydsl_moe_stage2_impl(
     if pt_fused:
         pt_fused = (
             _s2_gemm_out_dtype == "bf16"
-            and inter_states.shape[1] == topk
-            and w2.shape == (E, model_dim, inter_dim)
             and out.numel() == token_num * model_dim
             and sw.dtype == torch.float32
             and sw.device == dev

@@ -148,8 +148,33 @@ def test_pt_name_on_separated_stage1():
     for name in (
         "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_gui_pt",
         "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_fp8_pt",
+        "flydsl_moe1_afp8_wfp8_bf16_t32x32x256_kw2_pt",
+        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_kw0_pt",
+        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_sbm64_pt",
+        "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_reduce_kw2_pt",
     ):
         assert get_flydsl_kernel_params(name) is None, name
+
+
+def test_per_token_stage1_rejects_partial_gate_tile():
+    # The final N tile would cross from gate channels into up channels.
+    ids = torch.zeros(64, dtype=dtypes.i32, device="cpu")
+    with pytest.raises(ValueError, match="inter_dim=384.*tile_n=256"):
+        flydsl_moe_stage1(
+            a=torch.empty(1, 1024, dtype=dtypes.fp8, device="cpu"),
+            w1=torch.empty(1, 768, 1024, dtype=dtypes.fp8, device="cpu"),
+            sorted_token_ids=ids,
+            sorted_expert_ids=ids[:1],
+            num_valid_ids=ids[:2],
+            topk=1,
+            tile_m=64,
+            tile_n=256,
+            tile_k=256,
+            a_dtype="fp8",
+            b_dtype="fp8",
+            out_dtype="bf16",
+            per_token=True,
+        )
 
 
 def _strided_scale(scale):
@@ -203,6 +228,8 @@ def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None, weights=
         (4, 1024, 512, 40, 9, 32, 64, 1, "_pt_prefetch"),
         (3, 896, 384, 8, 2, 32, 64, 1, "_pt_k128"),
         (5, 384, 256, 16, 4, 32, 64, 2, None),  # pad K to 512 before splitting
+        (5, 640, 384, 16, 4, 32, 64, 2, None),  # each K-wave needs full K256 tiles
+        (2, 1024, 512, 16, 4, 32, 128, 1, "_pt_n16"),
     ],
 )
 @pytest.mark.parametrize("swiglu_limit", [None, 1.0])
@@ -266,8 +293,10 @@ def test_per_token_stage1_matches_reference(
     assert options["per_token"]
     if schedule:
         assert options.get(schedule), options
-    if model_dim % 256 and k_wave > 1:
-        assert options["model_dim"] == 512
+    if k_wave > 1:
+        assert options["model_dim"] % (256 * k_wave) == 0
+    if tile_n == 128 and schedule == "_pt_n16":
+        assert options["tile_n"] == 64
     weights = topk_weights if weighted else None
     ref = _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, swiglu_limit, weights)
     if swiglu_limit is not None:
