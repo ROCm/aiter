@@ -1163,12 +1163,13 @@ def mega_mhc(
             # scratch as with the caller's reusable scratch. The native tile
             # already enforces device, layout, repeat and output eligibility.
             flydsl_ns32_main = (
-                tile == 32 and t == 512 and has_post and pre_mix is not None
+                tile == 32 and t == 512 and pre_mix is not None
                 and arch == "gfx1250" and h == 5120 and _ASM_CS == 2
                 and w_preshuffle_bf16 and not res_preshuffle
                 and type(residual).__name__ != "FakeTensor"
                 and os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") != "0"
                 and (not mxfp8 or scale_row_major)
+                and (has_post or (mxfp8 and scale_row_major))
             )
             if tile == 16 and flydsl_ns16_main:
                 from .flydsl.mhc_ns16_main_abi import main_asm_launch as launch_asm
@@ -1201,6 +1202,10 @@ def mega_mhc(
                     from .flydsl.mhc_pre_ps_bf16_post import main_asm_packed_launch
 
                 launch_asm = main_asm_packed_launch
+            elif flydsl_ns32_main and not has_post and mxfp8:
+                # The captured N512 nopost call has the same complete ASM29
+                # inputs, native scratch, alias and quantized output contract.
+                from .flydsl.mhc_pre_asm import main_asm_packed_launch as launch_asm
             elif use_full_main:
                 from .flydsl.mhc_full_main import main_asm_packed_launch
 
