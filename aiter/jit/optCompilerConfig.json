@@ -874,6 +874,7 @@
         "flags_extra_cc": [],
         "flags_extra_hip": [
             "'-ffast-math'",
+            "'-fno-finite-math-only'",
             "'-mllvm -enable-post-misched=1'"
         ],
         "flags_extra_hip_per_source": {

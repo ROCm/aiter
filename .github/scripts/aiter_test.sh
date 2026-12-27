@@ -201,6 +201,15 @@ for file in "${sharded_files[@]}"; do
             # Use pytest to run these alongside the numerical regression cases.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
+        op_tests/test_mla_sparse_prefill.py)
+            # The script entry point sweeps inputs with a sink; the cases without
+            # one are pytest functions. Run both.
+            test_cmd=(
+                timeout 60m
+                bash -c 'python3 -m pytest -q "$1" && exec python3 "$1"'
+                _ "$file"
+            )
+            ;;
         op_tests/test_mla_v4_nm.py)
             # The test cases are pytest functions; the script entry point is an
             # opt-in perf sweep that exits 0 without running anything by default.
