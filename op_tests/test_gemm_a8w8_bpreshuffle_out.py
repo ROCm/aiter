@@ -56,10 +56,12 @@ def _backend(m, n, k):
     )
     if config is None:
         return None
-    if "_8w_" in str(config.get("kernelName", "")):
+    name = str(config.get("kernelName", ""))
+    if "_8w_" in name:
         return "flydsl-8w"
+    xtile = "-xtile" if "_xp" in name else ""
     split = "-splitk" if int(config["splitK"]) > 0 else ""
-    return config["libtype"] + split
+    return config["libtype"] + xtile + split
 
 
 def test_out_op_declares_only_out_mutable():
@@ -71,14 +73,14 @@ def test_out_op_declares_only_out_mutable():
     assert len(schema.returns) == 0
 
 
-# One gfx950 tuned row per backend family the op can dispatch to.
+# One gfx950 tuned row per backend family the op can dispatch to. gfx950 FP8
+# runs FlyDSL only; its families are the preshuffle kernel (with split-K, with
+# cross-tile A prefetch) and the 8-wave kernel.
 _GFX950_ROWS = [
-    ("ck", 1, 64, 4096),
-    ("ck-splitk", 4, 64, 4096),
-    ("cktile", 1, 1536, 128),
     ("flydsl", 1, 2048, 512),
     ("flydsl-splitk", 1, 576, 7168),
     ("flydsl-8w", 1856, 7168, 768),
+    ("flydsl-xtile-splitk", 72, 4096, 4096),
 ]
 
 
