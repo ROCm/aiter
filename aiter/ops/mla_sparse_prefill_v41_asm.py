@@ -330,7 +330,10 @@ def _run_qo(
         body_clusters = 0
         if splits is None and partial_r is None and partial_lse is None:
             body_clusters, splits = _auto_v41_plan(
-                n, kv_indices_prefix.numel(), kv_indices_extend.numel(), unified_kv.size(0)
+                n,
+                kv_indices_prefix.numel(),
+                kv_indices_extend.numel(),
+                unified_kv.size(0),
             )
         # Preallocated scratch retains the original uniform auto contract.
         if splits is None:
@@ -354,10 +357,18 @@ def _run_qo(
                     (work_rows, splits, 64), dtype=torch.float32, device=device
                 )
             _check_tensor(
-                "partial_r", partial_r, (work_rows, splits, 65, 512), (torch.float32,), device
+                "partial_r",
+                partial_r,
+                (work_rows, splits, 65, 512),
+                (torch.float32,),
+                device,
             )
             _check_tensor(
-                "partial_lse", partial_lse, (work_rows, splits, 64), (torch.float32,), device
+                "partial_lse",
+                partial_lse,
+                (work_rows, splits, 64),
+                (torch.float32,),
+                device,
             )
             _check_disjoint(
                 reads,

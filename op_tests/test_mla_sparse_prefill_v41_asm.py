@@ -1073,13 +1073,13 @@ def test_tail_dispatch_policy():
     for (k, win, n), s in native._V41_TAIL.items():
         body = n // 256 * 256
         assert 0 < n - body < 256 and (n - body) * s <= 256
-        assert native._auto_v41_plan(n, k*n, win*n, 325720576) == (body//s, s)
+        assert native._auto_v41_plan(n, k * n, win * n, 325720576) == (body // s, s)
     for (pool, k, nnz, n), s in native._V41_SMALL.items():
-        assert native._auto_v41_plan(n, n*k, nnz, pool) == (0, s)
+        assert native._auto_v41_plan(n, n * k, nnz, pool) == (0, s)
     for n in [256, 512, 768, 1024, 65535]:
-        assert native._auto_v41_plan(n, 512*n, 128*n, 65536) == (0, 1)
-    assert native._auto_v41_plan(264, 512*264+1, 128*264, 65536) == (0, 1)
-    assert native._auto_v41_plan(264, 512*264, 128*264-1, 65536) == (32, 8)
+        assert native._auto_v41_plan(n, 512 * n, 128 * n, 65536) == (0, 1)
+    assert native._auto_v41_plan(264, 512 * 264 + 1, 128 * 264, 65536) == (0, 1)
+    assert native._auto_v41_plan(264, 512 * 264, 128 * 264 - 1, 65536) == (32, 8)
 
 
 def test_topk512_ranges():
@@ -1126,7 +1126,7 @@ def test_auto_small_table_and_scratch_contract(k):
         for a, b in zip(auto, expected):
             _equal(a, b)
         old_width = native._auto_v41_asm_splits(
-            n, n*k + nnz, prefix_nnz=n*k, prefix_rows=pool
+            n, n * k + nnz, prefix_nnz=n * k, prefix_rows=pool
         )
         r = torch.empty((n, old_width, 65, 512), dtype=torch.float32, device=dev)
         lse = torch.empty((n, old_width, 64), dtype=torch.float32, device=dev)
