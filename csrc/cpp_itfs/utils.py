@@ -258,9 +258,7 @@ def validate_and_update_archs():
 
 def compile_lib(src_file, folder, includes=None, sources=None, cxxflags=None):
     sub_build_dir = os.path.join(BUILD_DIR, folder)
-    include_dir = f"{sub_build_dir}/include"
-    if not os.path.exists(include_dir):
-        os.makedirs(include_dir, exist_ok=True)
+    os.makedirs(sub_build_dir, exist_ok=True)
     lock_path = f"{sub_build_dir}/lock"
     start_ts = time.perf_counter()
 
@@ -273,11 +271,11 @@ def compile_lib(src_file, folder, includes=None, sources=None, cxxflags=None):
         if cxxflags is None:
             cxxflags = []
 
-        for include in includes + [f"{CK_DIR}/include"]:
-            if os.path.isdir(include):
-                shutil.copytree(include, include_dir, dirs_exist_ok=True)
-            else:
-                shutil.copy(include, include_dir)
+        # Read the headers in place. A header file adds its directory.
+        include_dirs = dict.fromkeys(
+            os.path.dirname(path) if os.path.isfile(path) else path
+            for path in map(os.path.abspath, includes + [f"{CK_DIR}/include"])
+        )
         for source in sources:
             if os.path.isdir(source):
                 shutil.copytree(source, sub_build_dir, dirs_exist_ok=True)
@@ -339,7 +337,7 @@ def compile_lib(src_file, folder, includes=None, sources=None, cxxflags=None):
             hipcc = _rocm_executable("hipcc") or "hipcc"
             ninja_file = _WINDOWS_NINJA_TEMPLATE.render(
                 cxx=hipcc.replace("\\", "/").replace("$", "$$"),
-                includes=[f"-I{_ninja_path(include_dir)}"],
+                includes=[f'-I"{_ninja_path(d)}"' for d in include_dirs],
                 sources=[_ninja_path(s) for s in sources],
                 cxxflags=cxxflags,
                 target=LIB_BASENAME,
@@ -348,7 +346,9 @@ def compile_lib(src_file, folder, includes=None, sources=None, cxxflags=None):
                 f.write(ninja_file)
         else:
             makefile_file = makefile_template.render(
-                includes=[f"-I{include_dir}"], sources=sources, cxxflags=cxxflags
+                includes=[f'-I"{d}"' for d in include_dirs],
+                sources=sources,
+                cxxflags=cxxflags,
             )
             with open(f"{sub_build_dir}/Makefile", "w") as f:
                 f.write(makefile_file)
