@@ -101,6 +101,8 @@ class FMoeKernel
     uint32_t max_tokens      = 0;
     uint32_t max_assignments = 0;
     uint32_t max_experts     = 0;
+    // EMSORT binary that takes its slice and expert owner from a 1D grid index.
+    bool grid_1d = false;
 
     public:
     FMoeKernel(const char* name,
@@ -111,7 +113,8 @@ class FMoeKernel
                uint32_t tgs_align          = 1,
                uint32_t max_tokens         = 0,
                uint32_t max_assignments    = 0,
-               uint32_t max_experts        = 0) : kernel(name, hsaco)
+               uint32_t max_experts        = 0,
+               bool grid_1d                = false) : kernel(name, hsaco)
     {
         this->sub_GU             = sub_GU;
         this->num_persistent_tgs = num_persistent_tgs;
@@ -121,6 +124,7 @@ class FMoeKernel
         this->max_tokens         = max_tokens;
         this->max_assignments    = max_assignments;
         this->max_experts        = max_experts;
+        this->grid_1d            = grid_1d;
     };
 
     const char* get_name() const { return name; }
@@ -255,6 +259,7 @@ class FMoeKernel
         // EMSORT consumes raw topk and uses the configured persistent
         // TG pool as a 2D grid: hidden slices on X, expert owners on Y. The shader
         // derives expert ownership from tgy and loops over its compacted queue.
+        // A grid_1d binary derives both from tgx and gets the same pool as a 1D grid.
         if(this->flat_mode == AsmMoeMode::NO_SORT)
         {
             bdx = 256;
@@ -268,8 +273,8 @@ class FMoeKernel
             // (max_tokens, max_assignments, max_experts). A zero max_tokens
             // means that binary has no separate token cap.
             //
-            // The producer is the last Y workgroup. Every other workgroup spins
-            // on its ready flag, so this launch assumes the whole grid is
+            // One workgroup is the producer (the last Y one on the 2D grid). Every
+            // other workgroup spins on its ready flag, so this launch assumes the whole grid is
             // resident together. num_persistent_tgs is tg_num_perCU * num_cu,
             // rounded down to lcm(ps_deno, tgs_align), and the grid below is
             // exactly that pool. Occupancy (whether tg_num_perCU fits in a CU)
@@ -333,6 +338,14 @@ class FMoeKernel
                         launched,
                         " workgroups, dispatcher pool ",
                         this->num_persistent_tgs);
+            // Such a binary replaces tgid_y by tgid_x / ps_deno and tgid_x by
+            // tgid_x % ps_deno, so on the 2D grid every workgroup would work on the
+            // same queue entries and add the same experts to the output repeatedly.
+            if(this->grid_1d)
+            {
+                gdx = emsort_tgs;
+                gdy = 1;
+            }
         }
         else if(this->num_persistent_tgs != 0 && args.total_tgs > 0 &&
                 (args.total_tgs % args.ps_deno) == 0) // ps
@@ -555,7 +568,8 @@ FMoeKernel* get_heuristic_kernel(int inter_dim,
                 cfg.tgs_align,
                 static_cast<uint32_t>(std::max(cfg.max_tokens, 0)),
                 static_cast<uint32_t>(std::max(cfg.max_assignments, 0)),
-                static_cast<uint32_t>(std::max(cfg.max_experts, 0)));
+                static_cast<uint32_t>(std::max(cfg.max_experts, 0)),
+                cfg.grid_1d != 0);
         });
     }
     else
