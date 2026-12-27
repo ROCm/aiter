@@ -18,8 +18,13 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.kernels.act import gelu_tanh
 from aiter.ops.flydsl.kernels.qk_prep import HEAD_DIM, _max_abs, _row_max, _vector
-from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_store, ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 
 TILE = 16  # MFMA output tile
 WAVE_ROWS = 128  # rows (and columns) of C per wave
@@ -184,6 +189,13 @@ class StoreCRows:
     ``[2, M, N // 128]``: the row-factor op's per-head partials, then per-head maxima of
     the stored output. A prep and ``amax`` need N % 128 == 0. ``planar_cols`` stores C
     planar, ``[N // planar_cols, M, planar_cols]``.
+
+    ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
+    ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
+    next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store. ``residual`` (the
+    Int64 address of BF16 ``[M, N]``, which may be C; FP32 sources only) stores
+    ``C = bf16(res + gate * y)``, ``y`` the output as stored in BF16 and ``gate`` the Int64
+    address of an FP32 column vector, or None for a unit gate.
     """
 
     def __init__(
@@ -200,7 +212,18 @@ class StoreCRows:
         partials=None,
         amax=False,
         planar_cols=0,
+        gelu=False,
+        a_out=None,
+        c_out=True,
+        residual=None,
+        gate=None,
     ):
+        # The gate loads are stable copies, which only a host that issues its epilogue
+        # loads after its LDS-DMA loads can take (``Fp32Source``).
+        if residual is not None and not isinstance(source, Fp32Source):
+            raise ValueError("residual needs an Fp32Source")
+        if gate is not None and residual is None:
+            raise ValueError("gate needs residual")
         self.source = source
         self.c_rows = c_rows
         self.c_cols = c_cols
@@ -209,6 +232,26 @@ class StoreCRows:
         self.spec = prep
         self.amax = prep is not None or amax
         self.planar_cols = planar_cols
+        self.gelu = gelu
+        self.a_out = a_out
+        self.c_out = c_out
+        self.residual = residual is not None
+        if residual is not None:
+            self.res_view = ptr_buf_tensor(
+                residual,
+                fx.BFloat16,
+                unit_elems=8,
+                unit_stride=1,
+                num_records_bytes=fx.Int64(c_rows) * fx.Int64(c_cols) * 2,
+            )
+        self.gate = gate is not None
+        if gate is not None:
+            self.gate_div = fx.logical_divide(
+                ptr_buf_tensor(
+                    gate, fx.Float32, num_records_bytes=fx.Int64(c_cols) * 4
+                ),
+                fx.make_layout(1, 1),
+            )
         self.vectors = (
             (("scale",) if source.column_scales else ())
             + (("bias",) if bias else ())
@@ -266,8 +309,9 @@ class StoreCRows:
 
     def load_ops(self, tile, apply_prep=None):
         """The tile's loads, as ops that issue them: the source's row scales, then two per
-        column vector the tile uses, those of the prep only when it applies the prep.
-        ``store_tiles`` takes their results, in order, as ``scales``."""
+        column vector the tile uses, those of the prep only when it applies the prep, then
+        two for a residual's gate. ``store_tiles`` takes their results, in order, as
+        ``scales``."""
         apply_prep = self.spec is not None if apply_prep is None else apply_prep
         ops = self.source.row_loads(tile)
         for name in self._tile_vectors(apply_prep):
@@ -281,6 +325,11 @@ class StoreCRows:
                     return (self.c_cols if k == 1 else k * self.c_cols) + column
 
                 ops.append(self.source.column_load(self, element))
+        if self.gate:
+            ops += [
+                lambda half=half: self._load_vec4(self.gate_div, tile.column(half))
+                for half in range(VECTOR_LOADS)
+            ]
         return ops
 
     def _store_bf16x8(self, values, c_index):
@@ -358,6 +407,17 @@ class StoreCRows:
         self._store_row_max(result, tile, row)
         return result
 
+    def _load_residual_rows(self, tile, i):
+        """The residual's 8 BF16 values at the lane's columns of MFMA tile row ``i``'s four
+        rows; rows past M read row 0."""
+        col = tile.column()
+        out = []
+        for r in range(4):
+            row = tile.row(i, r)
+            index = (row < self.c_rows).select(row * self.c_cols + col, fx.Int32(0))
+            out.append(buf_copy_load(self.res_view, index, fx.BFloat16, 8))
+        return out
+
     def _c_index(self, tile, row, oob):
         """Element index in C of the lane's 8 columns of ``row``, or ``oob``, past C, where
         the store is dropped."""
@@ -392,6 +452,13 @@ class StoreCRows:
         column_scales = vector("scale") if self.source.column_scales else None
         if const_expr(self.bias):
             biases = vector("bias")
+        pending = None
+        if const_expr(self.gate):
+            index = self.source.ROW_LOADS + VECTOR_LOADS * len(vectors)
+            lo, hi = (Vec(s) for s in scales[index : index + VECTOR_LOADS])
+            gates = [lo[j] for j in range(4)] + [hi[j] for j in range(4)]
+        if const_expr(self.residual):
+            pending = self._load_residual_rows(tile, 0)
         ops = self.spec.ops if apply_prep else ()
         ctx = None
         if const_expr(apply_prep):
@@ -402,6 +469,12 @@ class StoreCRows:
         peaks = [fx.Float32(0.0) for _ in range(8)]
         loads = any(op.tables for op in ops)
         for i in range_constexpr(WAVE_TILES):
+            res_rows = None
+            if const_expr(self.residual):
+                # The next tile row's residual loads go out before this one's math.
+                res_rows = pending
+                if const_expr(i + 1 < WAVE_TILES):
+                    pending = self._load_residual_rows(tile, i + 1)
             tile_data = [[None] * len(ops)] * 4
             if const_expr(loads):
                 # One wait for the tile's four rows rather than one per row.
@@ -417,7 +490,24 @@ class StoreCRows:
                     )
                 elif const_expr(self.amax):
                     self._store_row_max(scaled, tile, row)
+                if const_expr(self.gelu):
+                    scaled = Vec.from_elements(
+                        gelu_tanh([scaled[k] for k in range(8)]), fx.Float32
+                    )
                 scaled = scaled.to(fx.BFloat16)
+                if const_expr(self.residual):
+                    y = scaled.to(fx.Float32)
+                    res = res_rows[r].to(fx.Float32)
+                    if const_expr(self.gate):
+                        summed = [res[k] + y[k] * gates[k] for k in range(8)]
+                    else:
+                        summed = [res[k] + y[k] for k in range(8)]
+                    scaled = Vec.from_elements(summed, fx.Float32).to(fx.BFloat16)
+                if const_expr(self.a_out is not None):
+                    stored = scaled.to(fx.Float32)
+                    self.a_out.store_row(
+                        [stored[k] for k in range(8)], row, tile.column()
+                    )
                 if const_expr(col_max is not None):
                     stored = scaled.to(fx.Float32)
                     row_valid = row < self.c_rows
@@ -429,7 +519,8 @@ class StoreCRows:
                         )
                         for k in range(8)
                     ]
-                self._store_bf16x8(scaled, self._c_index(tile, row, oob))
+                if const_expr(self.c_out):
+                    self._store_bf16x8(scaled, self._c_index(tile, row, oob))
         if const_expr(col_max is not None):
             # Lanes l, l + 16, l + 32 and l + 48 hold the same columns of different rows.
             for shift in (16, 32):

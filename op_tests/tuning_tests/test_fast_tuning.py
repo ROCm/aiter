@@ -180,7 +180,10 @@ class TestMxfp4ActivationPrecision(unittest.TestCase):
             "multiple of 32",
             self.tuner._unsupported_row_reason(dict(situv2, token=48)),
         )
-        self.assertIn("SiTUv2", self.tuner._unsupported_row_reason(self.row))
+        # The runtime limits only A4W4 to SiTUv2 under EP.
+        self.assertIsNone(self.tuner._unsupported_row_reason(self.row))
+        a4w4 = dict(self.row, q_dtype_a=str(self.moe.dtypes.fp4x2))
+        self.assertIn("SiTUv2", self.tuner._unsupported_row_reason(a4w4))
         self.assertEqual(self.moe.Mxfp4FlydslTuner._stage2_ep_args({}), {})
         ep_data = {"expert_mask": "mask", "topk_ids": "ids"}
         self.assertEqual(
@@ -675,9 +678,11 @@ class TestMxfp4AccuracyFunnel(unittest.TestCase):
             self.assertFalse(kwargs.get("use_cuda_event", False))
             self.assertEqual(kwargs["profile_warm_iters"], 0)
             self.assertEqual(kwargs["num_rotate_args"], 1)
+            self.assertIsNone(kwargs.get("working_set_bytes"))
             return operation(*inputs), 7.0
 
         with (
+            mock.patch.object(tuner, "_working_set") as working_set,
             mock.patch.object(
                 tuner, "_port_e2e", side_effect=["warm", "timed"]
             ) as port,
@@ -700,6 +705,7 @@ class TestMxfp4AccuracyFunnel(unittest.TestCase):
                 num_iters=10,
             )
 
+        working_set.assert_not_called()
         self.assertEqual(port.call_count, 2)
         self.assertEqual(compare.call_count, 2)
         # err1/err2 keep the upstream percent-string display format; the raw
@@ -796,6 +802,7 @@ class TestMxfp4AccuracyFunnel(unittest.TestCase):
             mock.patch.dict(os.environ, {"AITER_MXFP4_TUNE_SWIGLU_LIMIT": "3.5"}),
             mock.patch.object(tuner, "_port_e2e", side_effect=port_e2e),
             mock.patch.object(tuner, "_torch_ref", return_value="ref") as torch_ref,
+            mock.patch.object(tuner, "_working_set", return_value=512) as working_set,
             mock.patch.object(gemm_moe_tune, "cosine_diff_compare", return_value=0.01),
             mock.patch.object(tuner, "calculate", return_value=(0.0, 0.0)),
             mock.patch(
@@ -804,12 +811,15 @@ class TestMxfp4AccuracyFunnel(unittest.TestCase):
                     operation(*inputs),
                     5.0,
                 ),
-            ),
+            ) as timed,
         ):
             candidate = self._candidate("accurate")
             candidate.update(block_m=16)
             tuner._run_candidate(row, candidate, args, data=self._pipeline_data())
 
+        working_set.assert_called_once()
+        self.assertEqual(timed.call_args.kwargs["working_set_bytes"], 512)
+        self.assertEqual(timed.call_args.kwargs["num_rotate_args"], 0)
         # Kernel launch and reference must clamp identically, otherwise the
         # accuracy gate compares two different functions.
         self.assertEqual(limits, [3.5, 3.5])
