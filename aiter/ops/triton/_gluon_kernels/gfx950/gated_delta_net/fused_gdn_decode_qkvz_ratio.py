@@ -21,7 +21,18 @@ from .fused_gdn_decode_qkvz import _exp, _quantization_scale, _sigmoid
 
 _ratio_repr = make_kernel_repr(
     "_decode_group_ratio",
-    ["RATIO", "NW", "KL", "KS", "HAS_FP8", "FLAT", "NUM_BUFFERS", "BA_KSPLIT"],
+    [
+        "RATIO",
+        "NW",
+        "KL",
+        "KS",
+        "HAS_FP8",
+        "FLAT",
+        "NUM_BUFFERS",
+        "BA_KSPLIT",
+        "GATE_SIGMOID",
+        "ZERO_PADDED",
+    ],
 )
 
 

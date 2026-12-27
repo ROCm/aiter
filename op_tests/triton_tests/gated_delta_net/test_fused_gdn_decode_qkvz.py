@@ -968,15 +968,24 @@ def test_fused_gdn_decode_gate_activation(
 
 @pytest.mark.parametrize("padding", ["pad_slot", "query_start_loc"])
 @pytest.mark.parametrize(
-    "num_k_heads,ratio,qkvz_layout",
-    [(16, 3, "flat"), (4, 2, "interleaved"), (8, 1, "flat"), (4, 4, "flat")],
+    "num_k_heads,ratio,qkvz_layout,gate_activation",
+    [
+        (16, 3, "flat", "silu"),
+        (4, 2, "interleaved", "silu"),
+        (8, 1, "flat", "silu"),
+        (4, 4, "flat", "silu"),
+        (16, 3, "flat", "sigmoid"),
+    ],
 )
-def test_fused_gdn_decode_zero_padded_rows(num_k_heads, ratio, qkvz_layout, padding):
+def test_fused_gdn_decode_zero_padded_rows(
+    num_k_heads, ratio, qkvz_layout, gate_activation, padding
+):
     """With ``zero_padded_rows`` the output rows of padded rows (``PAD_SLOT_ID``
     or an empty ``query_start_loc`` segment) are zero, so the caller does not
     have to clear ``out``; without it they keep what ``out`` held. Live rows and
     the state pools are the same either way, and nothing is written past
-    ``out``."""
+    ``out``. The sigmoid case runs both epilogue options in one launch, as
+    Qwen4-Exp checkpoints do."""
     fused_gdn_decode_qkvz = _import_op()
     _requires_gfx950()
 
@@ -990,7 +999,9 @@ def test_fused_gdn_decode_zero_padded_rows(num_k_heads, ratio, qkvz_layout, padd
         k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in inp.items()
     }
     ref_inp["ssm_state_indices"][pad] = -1
-    ref_norm, _, _ = ref_gdn_decode(**ref_inp, quant_dtype=None)
+    ref_norm, _, _ = ref_gdn_decode(
+        **ref_inp, quant_dtype=None, gate_activation=gate_activation
+    )
     if padding == "pad_slot":
         indices, qsl = ref_inp["ssm_state_indices"], None
     else:
@@ -1028,6 +1039,7 @@ def test_fused_gdn_decode_zero_padded_rows(num_k_heads, ratio, qkvz_layout, padd
             qkvz_layout=qkvz_layout,
             query_start_loc=qsl,
             out=out,
+            gate_activation=gate_activation,
             zero_padded_rows=zero_padded_rows,
         )
         torch.testing.assert_close(
