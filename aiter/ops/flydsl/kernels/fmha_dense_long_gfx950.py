@@ -16,11 +16,14 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from .tensor_shim import ptr_buf_tensor
 
 
+@aot_factory("fmha_dense_long_gfx950")
 @functools.lru_cache(maxsize=128)
-def build_long_fwd(heads, kv_heads, d, dv, scale, device_index):
+def build_long_fwd(heads, kv_heads, d, dv, scale, device):
     assert (d, dv) in ((64, 64), (128, 128), (192, 128))
     elem = fx.BFloat16
     D, DV = d, dv

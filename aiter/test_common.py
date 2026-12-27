@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import contextlib
 import copy
+import inspect
+import math
 import multiprocessing as mp
 import os
 from functools import wraps
@@ -11,6 +14,7 @@ import torch
 import torch.profiler as tpf
 
 from aiter import logger
+from aiter.utility.benchmark_cache import flush_llc, llc_bytes
 
 pd.set_option("display.max_rows", 200)
 ## debug ##
@@ -175,30 +179,64 @@ def perftest(
     needTrace=False,
     use_cuda_event=False,
     profile_warm_iters=1,
+    working_set_bytes=None,
 ):
     def decorator(func):
         def wrapper(*args, **kwargs):
-            num = num_rotate_args
-            if num < 1:
-                gpu_id = torch.cuda.current_device()
-                iter_used_memory, inputSize, _, _ = device_memory_profiling(
-                    func, *args, **kwargs
-                )
+            copy_pool = []
+            try:
+                return timed(copy_pool, *args, **kwargs)
+            finally:
+                if copy_pool:
+                    copy_pool.clear()
+                    torch.cuda.empty_cache()
 
-                properties = torch.cuda.get_device_properties(gpu_id)
-                free_memory = torch.cuda.mem_get_info(gpu_id)[0]
-                cache_size = min(
-                    getattr(properties, "L2_cache_size", 4096 * 1024) * 64 * 128,
-                    (free_memory - iter_used_memory + inputSize) * 0.9,
+        def timed(copy_pool, *args, **kwargs):
+            _cold_fallback.clear()
+            num = num_rotate_args
+            cold = num < 1
+            pristine = None
+            if cold:
+                warn_if_unrotatable(func, args, kwargs)
+                gpu_id = torch.cuda.current_device()
+                passed = _device_tensor_bytes(args, kwargs, gpu_id) + 1
+                # The flush colds the first pass; a ring that reads 2 x LLC keeps later
+                # passes cold. A sparse call reads less than it is passed (a MoE reads
+                # only its routed experts), so the ring is sized by what one call reads.
+                read = passed
+                if working_set_bytes is not None:
+                    read = max(1, min(int(working_set_bytes), passed))
+                flush_bytes = 2 * llc_bytes(gpu_id)
+                wanted = min(math.ceil(flush_bytes / read), num_iters)
+                num, pristine = _size_rotation(
+                    func, args, kwargs, gpu_id, wanted, flush_bytes
                 )
-                cache_size = max(cache_size, 0)
-                num = int((cache_size + inputSize - 1) // inputSize)
             num = min(num, num_iters)
 
-            rotate_args = [
-                (copy.deepcopy(args), copy.deepcopy(kwargs)) for _ in range(num - 1)
-            ] + [(args, kwargs)]
-            run_iters(num_warmup, func, *args, **kwargs)
+            # Keep copies out of the cached blocks the candidate needs again.
+            pool = contextlib.nullcontext()
+            if cold:
+                copy_pool.append(torch.cuda.MemPool())
+                pool = torch.cuda.use_mem_pool(copy_pool[-1])
+            with pool:
+                rotate_args = input_copies(
+                    args, kwargs, num, pristine, num_iters, allow_partial=cold
+                )
+            del pristine
+            if cold:
+                warn_if_memory_capped(func, len(rotate_args), wanted)
+            # Warm up on every copy so none is first used inside the timed loop, then
+            # (auto mode) flush_llc below re-colds the cache before timing:
+            #
+            #   warm-up   c0 c1 .. cN    every copy pays its first-use cost here
+            #   flush                    evicts what the warm-up left in the LLC
+            #   timed     c0 c1 .. cN    no first use, cold cache
+            #
+            # Warming only the caller's inputs would time each copy's first use.
+            num_warmup_calls = num_warmup
+            if cold or len(rotate_args) > 1:
+                num_warmup_calls = max(num_warmup, len(rotate_args))
+            run_iters_rotate(num_warmup_calls, func, rotate_args)
             torch.cuda.synchronize()
             if int(os.environ.get("AITER_LOG_MORE", "0")) or use_cuda_event:
                 latencies = []
@@ -215,6 +253,8 @@ def perftest(
                 if use_cuda_event:
                     return data, avg
 
+            if cold:
+                _flush_before_timing(func, gpu_id)
             with tpf.profile(
                 activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA],
                 profile_memory=False,
@@ -236,6 +276,8 @@ def perftest(
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     data = run_iters_rotate(num_iters, func, rotate_args)
+                if cold:
+                    _flush_before_timing(func, gpu_id)
                 with tpf.profile(
                     activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA],
                     profile_memory=True,
@@ -303,18 +345,63 @@ def benchmark():
     return decorator
 
 
+def _size_rotation(func, args, kwargs, gpu_id, wanted, flush_bytes):
+    """Keep the old positional memory cap separate from the unique bytes read."""
+    if wanted <= 1:
+        return 1, None
+    free_memory = torch.cuda.mem_get_info(gpu_id)[0]
+    positional = sum(
+        t.nbytes
+        for t in args
+        if isinstance(t, torch.Tensor) and t.is_cuda and t.device.index == gpu_id
+    )
+    stored = _device_storage_bytes(args, kwargs, gpu_id)
+    slot_bytes = max(positional, stored) + 1
+    # A transient HIP workspace can abort the worker before Python can retry.
+    # If only the caller fits, do not allocate a snapshot or run a sizing call.
+    if free_memory * 0.9 <= slot_bytes:
+        return 1, None
+
+    pristine = None
+    if 2 * (stored + 1) <= free_memory:
+        reserved = torch.cuda.memory_reserved(gpu_id)
+        try:
+            pristine = copy.deepcopy((args, kwargs))
+        except torch.cuda.OutOfMemoryError:
+            # No candidate has run yet. Warm up on the untouched caller's inputs.
+            return 1, None
+        # Reusing a cached block does not reduce driver free memory.
+        growth = torch.cuda.memory_reserved(gpu_id) - reserved
+        snapshot_credit = min(stored, max(0, growth))
+    profile = None
+    try:
+        profile = device_memory_profiling(func, *args, **kwargs)
+    except RuntimeError as e:
+        if pristine is None or not _is_oom(e):
+            raise
+    # Restore before retrying; leave the except block to release failed frames.
+    if profile is None:
+        restore_from_snapshot(args, kwargs, pristine)
+        pristine = None
+        torch.cuda.empty_cache()
+        profile = device_memory_profiling(func, *args, **kwargs)
+    iter_used_memory, input_size, _, _ = profile
+    if pristine is not None:
+        restore_from_snapshot(args, kwargs, pristine)
+
+    # Budget the flush without holding it across a transient HIP workspace.
+    free_memory = torch.cuda.mem_get_info(gpu_id)[0]
+    if free_memory >= flush_bytes:
+        free_memory -= flush_bytes
+    if pristine is not None:
+        free_memory += snapshot_credit
+    copies_fit = (free_memory - iter_used_memory + input_size) * 0.9 / slot_bytes
+    return max(1, min(wanted, math.ceil(copies_fit))), pristine
+
+
 def device_memory_profiling(func, *args, **kwargs):
     gpu_id = torch.cuda.current_device()
-    inputSize = (
-        sum(
-            [
-                el.nbytes
-                for el in args
-                if isinstance(el, torch.Tensor) and el.device.index == gpu_id
-            ]
-        )
-        + 1
-    )
+    inputSize = _device_tensor_bytes(args, kwargs, gpu_id) + 1
     torch.cuda.reset_peak_memory_stats(gpu_id)
     cuda_memory_before = (
         torch.cuda.mem_get_info(gpu_id)[1] - torch.cuda.mem_get_info(gpu_id)[0]
@@ -351,6 +438,194 @@ def run_iters(num_iters, func, *args, **kwargs):
     return data
 
 
+def _device_tensors(args, kwargs, device_index):
+    """Visit each GPU tensor once, including the containers restored by `_tensor_pairs`."""
+    pending = [*args, *kwargs.values()]
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, torch.Tensor):
+            if value.is_cuda and device_index in (None, value.device.index):
+                yield value
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            pending.extend(value.values())
+
+
+def _device_tensor_bytes(args, kwargs, device_index=None):
+    """Count each GPU tensor once, across all devices if `device_index` is None."""
+    return sum(t.nbytes for t in _device_tensors(args, kwargs, device_index))
+
+
+def _device_storage_bytes(args, kwargs, device_index=None):
+    """GPU bytes a deep copy of `args` and `kwargs` allocates: each storage once, whole."""
+    storages = {}
+    for t in _device_tensors(args, kwargs, device_index):
+        if t.layout != torch.strided:
+            storages[id(t)] = t.nbytes
+            continue
+        storage = t.untyped_storage()
+        storages[storage.data_ptr()] = storage.nbytes()
+    return sum(storages.values())
+
+
+_warned_unrotatable = set()
+_warned_memory_capped = set()
+_warned_no_flush = set()
+_cold_fallback = []
+
+
+def perftest_cold_fallback():
+    """Why the last `perftest` call in this process could not time cold, or "" if it did."""
+    return "; ".join(_cold_fallback)
+
+
+def _is_oom(exc):
+    """The test `mp_tuner` uses to label a candidate `oom_runtime`."""
+    return isinstance(exc, torch.cuda.OutOfMemoryError) or (
+        "out of memory" in str(exc).lower()
+    )
+
+
+def _func_label(func):
+    """Name of `func` for a log line, and the key that makes a warning fire once per function."""
+    func = inspect.unwrap(func)
+    code = getattr(func, "__code__", None)
+    name = getattr(func, "__qualname__", type(func).__name__)
+    if code is not None:
+        name = f"{name} ({code.co_filename}:{code.co_firstlineno})"
+    return name, name if code is None else code
+
+
+def warn_if_unrotatable(func, args, kwargs):
+    """Warn once per function when it gets no GPU tensors, since perftest cannot copy them."""
+    if _device_tensor_bytes(args, kwargs):
+        return
+    name, key = _func_label(func)
+    if key in _warned_unrotatable:
+        return
+    _warned_unrotatable.add(key)
+    logger.warning(
+        f"perftest: {name} takes no GPU tensors, so its inputs cannot be rotated "
+        "and are timed warm. Pass the tensors as arguments, or num_rotate_args=1 "
+        "to time without rotation."
+    )
+
+
+def warn_if_memory_capped(func, num, wanted):
+    """Warn once per function when free memory leaves fewer copies than keep its inputs cold."""
+    num = max(num, 1)
+    if num >= wanted:
+        return
+    _cold_fallback.append(f"free memory fits {num} of {wanted} input copies")
+    name, key = _func_label(func)
+    if key in _warned_memory_capped:
+        return
+    _warned_memory_capped.add(key)
+    logger.warning(
+        f"perftest: free memory fits {num} of the {wanted} input copies {name} "
+        "needs, so later timed passes may read its inputs from the LLC and time warm."
+    )
+
+
+def _flush_before_timing(func, device):
+    """Keep the private flush pool alive only until eviction has completed."""
+    held = []
+    if not take_flush_buffer(func, device, held):
+        return
+    try:
+        # Partials must not split the cached workspace or survive the flush.
+        with torch.cuda.use_mem_pool(held[0]):
+            flush_llc(held[-1])
+    except RuntimeError as e:
+        if not _is_oom(e):
+            raise
+        _warn_no_flush(func)
+    else:
+        torch.cuda.synchronize()
+    finally:
+        held.clear()
+
+
+def take_flush_buffer(func, device, held):
+    """Keep the pool and buffer in `held` until the flush has synchronized."""
+    size = 2 * llc_bytes(device)
+    # Device memory the driver has free, never blocks torch cached for the candidate:
+    # its workspace is in them, and the default pool would split them for the buffer.
+    if torch.cuda.mem_get_info(device)[0] >= size:
+        pool = torch.cuda.MemPool()
+        try:
+            with torch.cuda.use_mem_pool(pool):
+                buf = torch.empty(size // 8, dtype=torch.int64, device=device)
+            held[:] = [pool, buf]
+            return True
+        except RuntimeError as e:
+            if not _is_oom(e):
+                raise
+    _warn_no_flush(func)
+    return False
+
+
+def _warn_no_flush(func):
+    _cold_fallback.append("the LLC flush buffer does not fit in free memory")
+    name, key = _func_label(func)
+    if key not in _warned_no_flush:
+        _warned_no_flush.add(key)
+        logger.warning(
+            f"perftest: the LLC flush buffer does not fit beside {name}, "
+            "so it is timed without a flush and may read its inputs from cache."
+        )
+
+
+def _tensor_pairs(dst, src):
+    """Tensors of `dst` with their counterparts in `src`, a deep copy of it."""
+    if isinstance(dst, torch.Tensor):
+        yield dst, src
+    elif isinstance(dst, (list, tuple)):
+        for d, s in zip(dst, src):
+            yield from _tensor_pairs(d, s)
+    elif isinstance(dst, dict):
+        for key, d in dst.items():
+            yield from _tensor_pairs(d, src[key])
+
+
+def restore_from_snapshot(args, kwargs, pristine):
+    """Copy the snapshot's bytes back into the caller's tensors, one copy per storage."""
+    done = set()
+    for dst, src in _tensor_pairs((args, kwargs), pristine):
+        if dst.layout != torch.strided:
+            continue
+        storage = dst.untyped_storage()
+        if storage.data_ptr() not in done:
+            done.add(storage.data_ptr())
+            storage.copy_(src.untyped_storage())
+
+
+def input_copies(
+    args, kwargs, num, pristine=None, num_iters=None, *, allow_partial=False
+):
+    """Rotate whole input sets, keeping the caller's tensors for the last timed call."""
+    if num < 2:
+        return [(args, kwargs)]
+    source = (args, kwargs) if pristine is None else pristine
+    copies = [] if pristine is None else [pristine]
+    while len(copies) < num - 1:
+        try:
+            copies.append(copy.deepcopy(source))
+        except torch.cuda.OutOfMemoryError:
+            # Driver free memory can exceed the private pool's allocation limit.
+            if not allow_partial:
+                raise
+            break
+    slot = len(copies) if num_iters is None else (num_iters - 1) % (len(copies) + 1)
+    copies.insert(slot, (args, kwargs))
+    return copies
+
+
 def run_iters_rotate(num_iters, func, rotate_args):
     data = None
     num_rotate_args = len(rotate_args)
@@ -371,8 +646,15 @@ def run_perftest(
     needTrace=False,
     use_cuda_event=False,
     profile_warm_iters=1,
+    working_set_bytes=None,
     **kwargs,
 ):
+    """Time `func(*args, **kwargs)` on rotated input copies.
+
+    Pass `working_set_bytes` when one call reads much less than it is passed, so the
+    copies are sized by what it reads; it is ignored when `num_rotate_args` is set.
+    """
+
     @perftest(
         num_iters=num_iters,
         num_warmup=num_warmup,
@@ -381,6 +663,7 @@ def run_perftest(
         needTrace=needTrace,
         use_cuda_event=use_cuda_event,
         profile_warm_iters=profile_warm_iters,
+        working_set_bytes=working_set_bytes,
     )
     @wraps(func)
     def worker(*args, **kwargs):

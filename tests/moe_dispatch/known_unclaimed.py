@@ -77,7 +77,7 @@ FEATURES = (
     (
         "stage-2 scatter",
         lambda p: "scatter" in p.features,
-        _ALL,
+        _ALL - {"mxfp8"},
         (
             "legacy ignores stage2_scatter outside gfx1250 and deterministic=True: "
             "stage 2 writes the local output, not the peers' combine buffers"
@@ -108,7 +108,7 @@ FEATURES = (
     (
         "g1u0 with a gated activation",
         lambda p: not p.layout.g1u1 and p.activation.kind != "relu2",
-        _ALL - {"a16w16"},
+        _ALL - {"a16w16", "a8w4", "mxfp8"},
         (
             "legacy reads a gate-only w1 as gate and up halves: CK and FlyDSL take "
             "N = w1.size(1) / 2, the ASM stage 1 is g1u1 only, CK-Tile is gate-only "
@@ -121,17 +121,6 @@ FEATURES = (
         lambda p: p.activation.kind == "gelu",
         {"a16wi4"},
         "legacy's FlyDSL stage 1 raises for it at launch (Silu, Swiglu, SiTUv2 only)",
-        "legacy bug",
-    ),
-    (
-        "GELU",
-        lambda p: p.activation.kind == "gelu",
-        {"a8w4", "mxfp8"},
-        (
-            "legacy's kernels raise at launch (a GPU probe): CK finds no a8w4 "
-            "heuristic kernel and its mxfp8 module fails to build, CK-Tile has no "
-            "GELU instance"
-        ),
         "legacy bug",
     ),
     (
