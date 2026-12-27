@@ -10,6 +10,8 @@ The ordinary FlyDSL compiler builds the complete measured mnemonic schedule.
 from functools import cache
 from typing import TYPE_CHECKING
 
+import torch
+
 if TYPE_CHECKING:
     from torch import Tensor
 
@@ -36,7 +38,6 @@ def main_asm_packed_launch(
     norm_eps: float, sinkhorn_repeat: int, tile_tokens: int, mxfp8: bool,
     scale_row_major: bool, has_post: bool, identity_pre: bool, cs: int,
 ) -> None:
-    import torch
     assert (tile_tokens, mxfp8, has_post, identity_pre, cs, sinkhorn_repeat) == (64, False, True, False, 2, 20)
     rows, hc, hidden = residual.shape
     assert 384 <= rows <= 16384 and rows % 128 == 0 and hc == 4 and hidden == 5120

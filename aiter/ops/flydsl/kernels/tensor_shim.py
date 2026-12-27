@@ -319,8 +319,13 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     """Wrap a torch.Tensor as an fx.Pointer (PointerJitArg) for kernel launch."""
     if dtype is None:
         dtype = fx.Uint8
-    type_name = type(t).__name__
-    module_name = type(t).__module__
+    # Exact Tensor and Parameter instances are live runtime tensors. Keep
+    # subclass/FakeTensor handling below, and always read the current pointer.
+    tensor_type = type(t)
+    if tensor_type is torch.Tensor or tensor_type is torch.nn.Parameter:
+        return flyc.from_c_void_p(dtype, t.data_ptr())
+    type_name = tensor_type.__name__
+    module_name = tensor_type.__module__
     if type_name == "FakeTensor" or "fake_tensor" in module_name:
         return flyc.from_c_void_p(dtype, 0)
     return flyc.from_c_void_p(dtype, t.data_ptr())
