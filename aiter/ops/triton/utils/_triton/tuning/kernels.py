@@ -391,10 +391,8 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
     return call, inputs, should_skip
 
 
-@kernel("FUSED-GEMM-LOWRANK_ADD", backend_kwarg=False)
-def fused_gemm_lowrank_add(shape, backend):
-    """A rank-32 adapter on an MXFP8 input. Configs have no rank key, and smaller ranks
-    take less time in both kernels."""
+def _lowrank_add(shape, rank):
+    """An adapter of this rank on an MXFP8 input."""
     from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
         _num_ksplit,
     )
@@ -406,7 +404,7 @@ def fused_gemm_lowrank_add(shape, backend):
     )
 
     M, N, K = shape["M"], shape["N"], shape["K"]
-    inputs = generate_fused_gemm_lowrank_add_inputs(M, N, K, 32, True)
+    inputs = generate_fused_gemm_lowrank_add_inputs(M, N, K, rank, True)
 
     # The calls add to out. A scale near zero keeps the values finite.
     def call(config, x, x_scale, a, b, out):
@@ -421,6 +419,22 @@ def fused_gemm_lowrank_add(shape, backend):
         return min_split < 4096 and splits == _num_ksplit(K, block_k, 2 * min_split)
 
     return call, inputs, should_skip
+
+
+@kernel("FUSED-GEMM-LOWRANK_ADD", backend_kwarg=False)
+def fused_gemm_lowrank_add(shape, backend):
+    """Rank 32. Rank 16 uses the same configs and takes less time in both kernels."""
+    return _lowrank_add(shape, 32)
+
+
+@kernel("FUSED-GEMM-LOWRANK_ADD_R64", backend_kwarg=False)
+def fused_gemm_lowrank_add_r64(shape, backend):
+    return _lowrank_add(shape, 64)
+
+
+@kernel("FUSED-GEMM-LOWRANK_ADD_R128", backend_kwarg=False)
+def fused_gemm_lowrank_add_r128(shape, backend):
+    return _lowrank_add(shape, 128)
 
 
 @kernel(

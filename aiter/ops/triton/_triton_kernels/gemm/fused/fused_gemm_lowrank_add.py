@@ -115,15 +115,8 @@ def _fused_gemm_lowrank_add_up_kernel(
     tl.store(out_ptrs, out, mask=m_mask & n_mask)
 
 
-# The rank that the shape-specific configs were tuned with.
-_TUNED_RANK = 32
-
-
-def _get_config(M: int, N: int, K: int, rank: int = _TUNED_RANK):
-    """The tuned config. Above the tuned rank it gets smaller K blocks, because the
-    down kernel holds BLOCK_SIZE_K * RANK values of A in LDS, for each stage."""
-    config, tuned = get_gemm_config("FUSED-GEMM-LOWRANK_ADD", M, N, K)
-    if rank > _TUNED_RANK:
-        block_k = config["BLOCK_SIZE_K"] * _TUNED_RANK // rank
-        config["BLOCK_SIZE_K"] = max(block_k, min(config["BLOCK_SIZE_K"], 64))
-    return config, tuned
+def _get_config(M: int, N: int, K: int, rank: int = 32):
+    """Ranks 64 and 128 have their own files, because the down kernel holds
+    BLOCK_SIZE_K * RANK values of A in LDS for each stage. Ranks 16 and 32 share one."""
+    suffix = f"_R{rank}" if rank > 32 else ""
+    return get_gemm_config(f"FUSED-GEMM-LOWRANK_ADD{suffix}", M, N, K)
