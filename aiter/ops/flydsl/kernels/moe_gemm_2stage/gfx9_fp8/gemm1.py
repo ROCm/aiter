@@ -39,6 +39,7 @@ def compile_moe_gemm1(
     mul_routed_weight=False,
     fuse_quant=False,
     weight_nt=False,
+    mfma_k128=False,
 ):
     TILE_K = 64
     act_quant_type, swiglu_limit = validate_gemm_options(
@@ -68,6 +69,12 @@ def compile_moe_gemm1(
         or (alg == "batch1" and weight_quant_type == "per_1x128")
     ), "weight_nt is a prefill or block-scaled batch-1 option"
     w_cache_modifier = fxh.STREAM_LOAD_CACHE_MODIFIER if weight_nt else 0
+    # mfma_k128: one K=128 F8F6F4 MFMA in place of four K=32 FP8 ones.
+    assert not mfma_k128 or (
+        alg == "prefill_1x4"
+        and weight_quant_type == "ptpc"
+        and fxh.get_gfx_runtime() == "gfx950"
+    ), "mfma_k128 is an option of the gfx950 per-token prefill"
 
     if alg == "splitk":
         assert (
@@ -716,6 +723,36 @@ def compile_moe_gemm1(
             if const_expr(mfma_cnt - used > 0):
                 rocdl.sched_mfma(mfma_cnt - used)
 
+        def mma_stage_k128(read_i):
+            for kp in range_constexpr(k_iters // 2):
+                for ki in range_constexpr(2 * kp, 2 * kp + 2):
+                    fx.copy(
+                        uni_cp_atom,
+                        a_lds_r[read_i][None, None, ki],
+                        a_frag_retile[None, None, ki],
+                    )
+                ks = [
+                    (k, 2 * kp + j)
+                    for j in range_constexpr(2)
+                    for k in range_constexpr(2)
+                ]
+                op_a = [
+                    fxh.join_k128([a_frag[None, n, k] for k in ks])
+                    for n in range_constexpr(_n_reps)
+                ]
+                op_gate = [
+                    fxh.join_k128([bl_frag_st[read_i][None, m, k] for k in ks])
+                    for m in range_constexpr(_m_reps)
+                ]
+                op_up = [
+                    fxh.join_k128([br_frag_st[read_i][None, m, k] for k in ks])
+                    for m in range_constexpr(_m_reps)
+                ]
+                for n in range_constexpr(_n_reps):
+                    for m in range_constexpr(_m_reps):
+                        fxh.gemm_k128(c_gate[None, m, n], op_gate[m], op_a[n])
+                        fxh.gemm_k128(c_up[None, m, n], op_up[m], op_a[n])
+
         def pipeline_stage(read_i, k_next, do_prefetch):
             write_i = read_i ^ 1
             if const_expr(block_scales is not None):
@@ -730,7 +767,9 @@ def compile_moe_gemm1(
                 fx.copy(
                     buf_cp_atom_b, br_g2r[None, None, None, k_next], br_ret_st[write_i]
                 )
-            for ki in range_constexpr(k_iters):
+            if const_expr(mfma_k128):
+                mma_stage_k128(read_i)
+            for ki in range_constexpr(0 if mfma_k128 else k_iters):
                 if const_expr(
                     block_scales is not None
                     and ki > 0
@@ -761,7 +800,9 @@ def compile_moe_gemm1(
                             )
             if const_expr(do_prefetch):
                 fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[write_i])
-                hot_loop_scheduler()
+                # Its groups count K=32 MFMAs; the K=128 build runs unhinted.
+                if const_expr(not mfma_k128):
+                    hot_loop_scheduler()
             rocdl.sched_barrier(0)
             gpu.barrier()
 

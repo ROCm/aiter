@@ -2667,8 +2667,9 @@ def test_reduce_with_local_tokens_clears_unwritten_slots(monkeypatch):
     "token,inter,interleave,shuffled,expected",
     [
         (32, 3072, False, True, "flydsl"),
-        (32, 3072, True, True, "cktile"),
-        (8, 3072, True, True, "flydsl"),
+        (4, 3072, True, True, "flydsl"),
+        (32, 3072, True, True, "flydsl"),
+        (128, 1536, True, True, "flydsl"),
         (8, 512, False, False, "cktile"),
     ],
 )
@@ -2697,6 +2698,51 @@ def test_gptoss_a16w4_layout_dispatch(token, inter, interleave, shuffled, expect
     )
     for stage in (meta.stage1, meta.stage2):
         assert expected in stage.func.__name__
+
+
+@_GPTOSS_SKIP
+@pytest.mark.parametrize("interleave", [False, True])
+def test_gptoss_a16w4_zero_pad_dispatch(interleave):
+    """Only a padded interleaved call asks both stages to drop the padding's loads."""
+    from aiter.fused_moe import get_2stage_cfgs
+
+    for pads in ((0, 0), (192, 96)):
+        meta = get_2stage_cfgs(
+            64,
+            3072,
+            1536,
+            128,
+            4,
+            dtypes.bf16,
+            dtypes.bf16,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Swiglu,
+            False,
+            *pads,
+            True,
+            GateMode.INTERLEAVE if interleave else GateMode.SEPARATED,
+            gate_up_interleave=interleave,
+        )
+        expected = pads if interleave and any(pads) else None
+        for stage in (meta.stage1, meta.stage2):
+            assert stage.keywords.get("gptoss_zero_pad") == expected
+
+
+def test_a16w4_zero_pad_rounding():
+    """Pads round down like CK Tile; whole tiles already skipped need no clamp."""
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import _zero_pad_kw
+
+    assert _zero_pad_kw(None) == {}
+    assert _zero_pad_kw((32, 64)) == {}
+    assert _zero_pad_kw((96, 192)) == {"zero_pad_n": 64, "zero_pad_k": 128}
+    assert _zero_pad_kw((152, 192), 128) == {"zero_pad_k": 128}
+    assert _zero_pad_kw((192, 192), 128) == {
+        "zero_pad_n": 192,
+        "zero_pad_k": 128,
+    }
+    assert _zero_pad_kw((192, 0)) == {"zero_pad_n": 192}
 
 
 @_GPTOSS_SKIP

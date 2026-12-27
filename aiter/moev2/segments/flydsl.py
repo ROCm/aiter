@@ -309,6 +309,7 @@ def _flydsl_stage1_wrapper(
     shared_inter_bf16=None,
     a16w4_gate_mode=None,
     gptoss_pad=None,
+    gptoss_zero_pad=None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -356,12 +357,14 @@ def _flydsl_stage1_wrapper(
         b_nt=parsed.get("b_nt", 2),
         gate_mode=a16w4_gate_mode or parsed.get("gate_mode", "separated"),
         gptoss_pad=gptoss_pad,
+        gptoss_zero_pad=gptoss_zero_pad,
         inter_dim_pad=inter_dim_pad,
         model_dim_pad=model_dim_pad,
         bias=_normalize_bias_for_kernel(bias1),
         topk_ids=topk_ids,
         a_scale_one=_a_scale_one,
         xcd_swizzle=parsed.get("xcd_swizzle", 0),
+        a_read_barrier=parsed.get("a_read_barrier", False),
         swiglu_limit=swiglu_limit,
         k_wave=parsed.get("k_wave", 1),
         v2_output_layout=v2_output_layout,
@@ -404,6 +407,7 @@ def _flydsl_stage2_wrapper(
     stage2_fp8=None,
     requires_reduce=None,
     gptoss_pad=None,
+    gptoss_zero_pad=None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -456,10 +460,12 @@ def _flydsl_stage2_wrapper(
         b_nt=parsed.get("b_nt", 0),
         persist=parsed.get("persist", None),
         gptoss_pad=gptoss_pad,
+        gptoss_zero_pad=gptoss_zero_pad,
         inter_dim_pad=inter_dim_pad,
         model_dim_pad=model_dim_pad,
         bias=bias2,
         xcd_swizzle=parsed.get("xcd_swizzle", 0),
+        a_read_barrier=parsed.get("a_read_barrier", False),
         return_per_slot=per_slot_out is not None,
         expert_mask=expert_mask,
         topk_ids=topk_ids,

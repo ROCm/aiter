@@ -550,6 +550,28 @@ def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
     return v4i32.bitcast(fx.BFloat16)
 
 
+# dwordx4 tile index past any W buffer: its byte offset is 0xFFFFFFF0.
+_W_TILE_OOB = 0x0FFFFFFF
+
+
+def check_zero_pad(zero_pad_n, zero_pad_k, *, N, K, NE, N_OUT, w_dtype, rocm_arch):
+    """Validate the zero-weight padding clamp of a routed a16w4 GEMM.
+
+    ``zero_pad_n`` / ``zero_pad_k``: the last columns / contraction elements whose
+    weights are 0. Their weight loads go out of range instead of to memory. ``N`` is
+    the width the columns are cut from (inter_dim for each of gate and up).
+    """
+    if w_dtype != "fp4" or not str(rocm_arch).startswith("gfx950"):
+        raise ValueError("the zero-weight padding clamp is gfx950 MXFP4 only")
+    if zero_pad_n % 16 or not 0 <= zero_pad_n < N:
+        raise ValueError(f"zero_pad_n must be a multiple of 16 below {N}")
+    if zero_pad_k % 32 or not 0 <= zero_pad_k < K:
+        raise ValueError(f"zero_pad_k must be a multiple of 32 below {K}")
+    # A clamped column points at the two 16-row blocks after the whole W tensor.
+    if (NE * N_OUT + 32) * (K // 2) > 0x7FFFFFFF:
+        raise ValueError("the zero-weight padding clamp needs W below 2 GiB")
+
+
 def make_b_loader(
     arg_bq,
     arg_bscale,
@@ -564,6 +586,7 @@ def make_b_loader(
     w_dtype,
     b_cache_mod,
     rocm_arch,
+    k_valid=None,
 ):
     """Build the shared B (weight) operand path for gemm1 and gemm2.
 
@@ -585,6 +608,9 @@ def make_b_loader(
 
     ``expert_off``/``inter``-style N arithmetic stays with the caller: it hands ``col``
     the 16-wide N block base and gets back everything the loaders need.
+
+    ``k_valid`` (mxfp4): ``load_raw(..., k_tail=True)`` reads 0 for the weights at
+    K >= ``k_valid``, by an out-of-range load that never reaches memory.
 
     Returns a :class:`_BLoader`. The closures emit no IR until called, so building them
     here rather than inline in the kernel body does not perturb instruction order.
@@ -766,7 +792,7 @@ def make_b_loader(
         )
 
     # ---- B (mxfp4 W) raw load: dwordx4 -> v4i32 (8 fp4 per i32) ----------------
-    def load_b_raw(base_k, n_blk, n_intra):
+    def load_b_raw(base_k, n_blk, n_intra, k_tail=False):
         # raw[k0][j] = i32 holding 8 fp4 for K micro-step (k0*4 + j).
         raw = []
         for k0i in range_constexpr(_k0_count):
@@ -785,7 +811,14 @@ def make_b_loader(
             )
             # idx_pack is a fp4-byte offset; dwordx4 tile index = (idx_pack/4 dwords)/4.
             r = fx.make_rmem_tensor(w_reg_lay, fx.Int32)
-            fx.copy(w_copy_atom, fx.slice(w_tiles, (None, idx_pack // 16)), r)
+            w_tile = idx_pack // 16
+            if const_expr(k_tail):
+                # This lane's 32 K start here. A padded lane loads out of range (0).
+                k_pos = base_k + fx.Int32(k0i * 128) + lane_div_16 * fx.Int32(32)
+                w_tile = (k_pos >= fx.Int32(k_valid)).select(
+                    fx.Int32(_W_TILE_OOB), w_tile
+                )
+            fx.copy(w_copy_atom, fx.slice(w_tiles, (None, w_tile)), r)
             v4 = fx.Vector(fx.memref_load_vec(r))
             raw.append([v4[j] for j in range(4)])
         return raw
@@ -974,7 +1007,9 @@ def make_b_loader(
     else:
         _load_raw = load_b_raw
 
-    def load_raw(base_k, col):
+    def load_raw(base_k, col, k_tail=False):
+        if const_expr(k_tail):
+            return load_b_raw(base_k, col.n_blk, col.n_intra, k_tail=True)
         return _load_raw(base_k, col.n_blk, col.n_intra)
 
     def load_scale(base_k, col):

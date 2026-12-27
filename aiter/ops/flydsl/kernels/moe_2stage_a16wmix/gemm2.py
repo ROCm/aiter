@@ -23,6 +23,7 @@ from .utils import (
     _raw,
     _udiv,
     _umod,
+    check_zero_pad,
     make_a_loader,
     make_b_loader,
 )
@@ -290,6 +291,8 @@ def _gemm2_body_a16w4(
     arg_bias=None,
     inter_pad=0,
     pipe_bf16=False,
+    zero_pad_n=0,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -389,6 +392,17 @@ def _gemm2_body_a16w4(
         b_loader.col(by_n, n_tile_base, fx.Int32(ni * 16))
         for ni in range_constexpr(num_acc_n)
     ]
+    if const_expr(zero_pad_n):
+        # Padded output columns load past the whole W tensor (0) and are still written.
+        cols = [
+            c._replace(
+                n_blk=(
+                    by_n + n_tile_base + fx.Int32(ni * 16)
+                    >= fx.Int32(N_OUT - zero_pad_n)
+                ).select(fx.Int32(NE * N_OUT // 16), c.n_blk)
+            )
+            for ni, c in enumerate(cols)
+        ]
 
     # ---- accumulators: accm[mi][ni] f32[4] (layout the atomic epilog expects) --
     acc_layout = fx.make_layout(4, 1)
@@ -422,6 +436,8 @@ def _gemm2_body_a16w4(
                 [a_loader.load(mi, ku, slot=kt % 2) for ku in range_constexpr(k_unroll)]
                 for mi in range_constexpr(m_repeat)
             ]
+            if const_expr(a_read_barrier):
+                rocdl.sched_barrier(0)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 kn = fx.Int32((kt + 1) * TILE_K)
                 a_loader.store_tile(kn, slot=(kt + 1) % 2)
@@ -545,6 +561,8 @@ def compile_gemm2_a16w4_port(
     shared_w_dtype="bf16",
     has_bias=False,
     inter_pad=0,
+    zero_pad_n=0,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 intermediate A x mxfp4/int4/bf16 W2) stage2 builder.
 
@@ -558,6 +576,9 @@ def compile_gemm2_a16w4_port(
     With ``has_bias=True``, pass a contiguous FP32 [NE, N_OUT] bias pointer
     after ``arg_out``. The bias is added before multiplying by the routing weight.
 
+    ``zero_pad_n`` (gfx950 MXFP4): the last model_dim columns are padding with weight
+    0; only their weight loads are dropped (see gemm1). ``inter_pad`` covers K.
+
     The epilog stages its f32 scratch at LDS offset 0, over the A tile, after the
     K-loop barrier. ``reuse_lds`` sizes the atomic-epilog LDS to that overlap,
     max(A tile, f32 scratch), instead of their sum; the code and the result are the
@@ -567,6 +588,10 @@ def compile_gemm2_a16w4_port(
 
     The gfx950 BF16 double-buffered XCD path always overlaps the two A
     slots with the atomic scratch after the barrier.
+
+    ``a_read_barrier=True`` (gfx950 BF16 only) puts a scheduling barrier between the A
+    LDS reads of a K tile and the loads of the next tile, as in gemm1. Only the
+    double-buffered path has such loads; the other paths ignore it.
 
     The launch index always round-robins across ``num_xcds`` XCDs.
     ``xcd_swizzle`` (>0) also groups M blocks for L2 locality.
@@ -611,6 +636,19 @@ def compile_gemm2_a16w4_port(
         inter_pad % TILE_K or not 0 < inter_pad < D_INTER or shared_tile_n is not None
     ):
         raise ValueError("inter_pad must skip whole routed GEMM2 tiles")
+    if zero_pad_n:
+        if shared_tile_n is not None:
+            raise ValueError("zero_pad does not support a shared expert")
+        check_zero_pad(
+            zero_pad_n,
+            0,
+            N=N_OUT,
+            K=D_INTER,
+            NE=NE,
+            N_OUT=N_OUT,
+            w_dtype=w_dtype,
+            rocm_arch=rocm_arch,
+        )
     _topk = int(topk) if _use_reduce else 1
     if _use_reduce and _topk < 1:
         raise ValueError(f"reduce epilog requires topk>=1, got {_topk}")
@@ -645,6 +683,11 @@ def compile_gemm2_a16w4_port(
         and shared_tile_n is None
         and not _use_reduce
     )
+    if a_read_barrier and not (
+        w_dtype == "bf16" and str(rocm_arch).startswith("gfx950")
+    ):
+        raise ValueError("a_read_barrier requires bf16 W on gfx950")
+    a_read_barrier = a_read_barrier and pipe_bf16
     if pipe_bf16:
         _a_bytes *= 2
     _reuse_bytes = max(_a_bytes, BM * TILE_N * 4)
@@ -713,8 +756,12 @@ def compile_gemm2_a16w4_port(
         _name += "_valid_tokens"
     if inter_pad:
         _name += f"_pad{inter_pad}"
+    if zero_pad_n:
+        _name += f"_zn{zero_pad_n}"
     if has_bias:
         _name += "_bias"
+    if a_read_barrier:
+        _name += "_sb"
     BiasArg = fx.Int64 if has_bias else fx.Constexpr[int]
 
     @fx.struct
@@ -803,9 +850,11 @@ def compile_gemm2_a16w4_port(
                 rocm_arch=rocm_arch,
                 use_reduce=_use_reduce,
                 pipe_bf16=pipe_bf16,
+                a_read_barrier=a_read_barrier,
                 topk=_topk,
                 arg_bias=arg_bias if const_expr(has_bias) else None,
                 inter_pad=inter_pad,
+                zero_pad_n=zero_pad_n,
             )
 
         if const_expr(persist):

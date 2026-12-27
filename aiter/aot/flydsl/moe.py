@@ -226,7 +226,6 @@ def _variants(row: dict) -> list[dict]:
         DEFAULT_SITUV2_BETA,
         DEFAULT_SITUV2_LINEAR_BETA,
         GateMode,
-        gptoss_interleave_faster,
         supports_gptoss_a16w4,
     )
     from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
@@ -242,7 +241,6 @@ def _variants(row: dict) -> list[dict]:
         gate_modes = [_caller_gate_mode(row)]
         if _is_mxfp4_kname(row["kernelName1"]) or (
             _name(row["act_type"]) == "Swiglu"
-            and gptoss_interleave_faster(_int(row["inter_dim"]), _int(row["token"]))
             and supports_gptoss_a16w4(
                 job_arch(row),
                 _int(row["model_dim"]),
@@ -287,6 +285,26 @@ def _variants(row: dict) -> list[dict]:
         for bias in biases
         for beta, linear_beta in betas
         for clamp_shared in clamps
+    ]
+
+
+def _gptoss_zero_pad_variants(shape: dict, variants: list[dict]) -> list[dict]:
+    """Interleaved GPT-OSS calls with the pads of the real checkpoint (2880 wide,
+    split over TP1, TP2 and TP8). Their kernels drop the padding's weight loads."""
+    from aiter.ops.flydsl.moe_common import GateMode, supports_gptoss_a16w4
+
+    if _name(shape["act_type"]) != "Swiglu" or not supports_gptoss_a16w4(
+        job_arch(shape),
+        *(_int(shape[key]) for key in ("model_dim", "inter_dim", "expert", "topk")),
+        shape["kernelName1"],
+        shape["kernelName2"],
+    ):
+        return []
+    inter_pad = {3072: "192", 1536: "96", 512: "152"}[_int(shape["inter_dim"])]
+    return [
+        dict(v, hidden_pad="192", intermediate_pad=inter_pad)
+        for v in variants
+        if v["gate_mode"] == GateMode.INTERLEAVE.value and "intermediate_pad" not in v
     ]
 
 
@@ -337,6 +355,7 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
                 and not _int(shape["intermediate_pad"])
             ):
                 variants += [dict(v, intermediate_pad="128") for v in variants]
+            variants += _gptoss_zero_pad_variants(shape, variants)
             for index, variant in enumerate(variants):
                 for m in _token_points(_int(shape["token"]), edges):
                     jobs.append(

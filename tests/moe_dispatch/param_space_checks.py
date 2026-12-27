@@ -636,7 +636,7 @@ def _legacy_e2e(tuner, info, call):
     probe keeps for a key without doweight, less those whose timing fails
     (`run_flydsl_moe_gfx942` raises: hidden states other than bf16, an activation it
     has no kernel for, weights other than bf16 unquantized or fp8 fnuz with a quant
-    type it plans or gfx950 OCP block scales, g1u0 (its gate-up check), a config its
+    type it plans or gfx950 OCP per-token or block scales, g1u0 (its gate-up check), a config its
     plan rejects for the key's quant type, per-1x128 Swiglu off the prefill pipeline; the decode configs over 256
     tokens, or with `model_dim` not a multiple of 256 or `inter_dim` of 64 (their
     split-K and batch-1 asserts)), and `QuantType.No` keys with weights other than bf16
@@ -669,7 +669,7 @@ def _legacy_e2e(tuner, info, call):
     ) or (
         info[0] == "gfx950"
         and q_w == torch.float8_e4m3fn
-        and q_type == QuantType.per_1x128
+        and q_type in (QuantType.per_Token, QuantType.per_1x128)
     )
     if (
         dtype != torch.bfloat16

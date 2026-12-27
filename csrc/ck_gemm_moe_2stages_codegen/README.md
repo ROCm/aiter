@@ -70,7 +70,9 @@ shape it times the call with the rows of the output file, then each
 configuration of the whole-graph FlyDSL backends that supports the shape, and
 writes a row `impl__<backend>__<config>` only where a backend is faster:
 
-- `flydsl_gfx942`: gfx942 BF16 and FP8 MoE;
+- `flydsl_gfx942`: gfx942 BF16 and FP8 MoE, gfx950 FP8 `per_Token` MoE. On gfx950
+  the CK stage 2 pair a row replaces stays, tagged `flydsl_fallback`, for the calls
+  FlyDSL cannot run (expert-parallel, staged, bias);
 - `flydsl_gfx942_fp8_blockscale`: gfx942 FP8 block-scale MoE (`per_1x128`, SiLU
   or GELU, BF16 output, `model_dim` a multiple of 256, `inter_dim` a multiple
   of 128 up to 8192), FlyDSL GateUp + Down in 256-row sorted blocks. Its configs choose

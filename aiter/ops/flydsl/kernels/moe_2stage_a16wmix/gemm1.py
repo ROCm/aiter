@@ -30,6 +30,7 @@ from .utils import (
     _mma_bf16,
     _udiv,
     _umod,
+    check_zero_pad,
     make_a_loader,
     make_b_loader,
     xcd_tile_map,
@@ -74,6 +75,9 @@ def _gemm1_body_a16w4(
     arg_bias=None,
     inter_pad=0,
     swizzle_a=False,
+    zero_pad_n=0,
+    zero_pad_k=0,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W) fused stage1 gemm1 body.
 
@@ -152,6 +156,7 @@ def _gemm1_body_a16w4(
         w_dtype=w_dtype,
         b_cache_mod=b_cache_mod,
         rocm_arch=rocm_arch,
+        k_valid=K - zero_pad_k,
     )
     # Intermediate [sorted_size, inter] bf16: num_records = cumsum0*inter*2, so masked
     # (clamped) stores land OOB. KEPT RAW: the output resource + masked buffer_store need a
@@ -231,6 +236,11 @@ def _gemm1_body_a16w4(
                 blk_gate = n0_local * fx.Int32(2)
             else:
                 blk_gate = e * fx.Int32(N_OUT // 16) + n0_local * fx.Int32(2)
+                if const_expr(zero_pad_n):
+                    # Padded gate/up columns load past the whole W tensor (0).
+                    blk_gate = (col_blk >= fx.Int32(INTER - zero_pad_n)).select(
+                        fx.Int32(NE * N_OUT // 16), blk_gate
+                    )
             scale_mni = e * fx.Int32(N_OUT // 32) + n0_local
             cols_gate.append(
                 _BCol(blk_gate, lane_mod_16, sc_blk=scale_mni, sc_pack=fx.Int32(0))
@@ -285,11 +295,13 @@ def _gemm1_body_a16w4(
     # ---- B tile load + compute helpers ----------------------------------------
     # One K tile of BOTH operands as a single value: the software pipeline below keeps
     # tile kt+1 in flight while kt runs its MFMAs, so it has to carry them together.
-    def load_b_tile(base_k):
+    def load_b_tile(base_k, kt=0):
+        # Only the tiles that the last K wave can take into the padding are clamped.
+        k_tail = zero_pad_k > klen - (kt + 1) * TILE_K
         g_sc = [b_loader.load_scale(base_k, c) for c in cols_gate]
         u_sc = [b_loader.load_scale(base_k, c) for c in cols_up]
-        g_raw = [b_loader.load_raw(base_k, c) for c in cols_gate]
-        u_raw = [b_loader.load_raw(base_k, c) for c in cols_up]
+        g_raw = [b_loader.load_raw(base_k, c, k_tail) for c in cols_gate]
+        u_raw = [b_loader.load_raw(base_k, c, k_tail) for c in cols_up]
         return g_raw, u_raw, g_sc, u_sc
 
     def preload_a(read_slot):
@@ -338,11 +350,13 @@ def _gemm1_body_a16w4(
             # Phase-separated: read resident A-LDS, THEN issue kt+1's A-DMA + B/B-scale
             # so they overlap the MFMA cluster.
             a_frags = preload_a(cur_slot)
+            if const_expr(a_read_barrier):
+                rocdl.sched_barrier(0)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 a_loader.store_tile(
                     k_base + fx.Int32((kt + 1) * TILE_K), slot=(kt + 1) % A_LDS_STAGES
                 )
-                b_nxt = load_b_tile(k_base + fx.Int32((kt + 1) * TILE_K))
+                b_nxt = load_b_tile(k_base + fx.Int32((kt + 1) * TILE_K), kt + 1)
             compute_tile(b_cur, a_frags)
             if const_expr(kt + 1 < K_TILES_TOTAL):
                 b_cur = b_nxt
@@ -538,6 +552,9 @@ def compile_gemm1_a16w4_port(
     shared_w_dtype="bf16",
     has_bias=False,
     inter_pad=0,
+    zero_pad_n=0,
+    zero_pad_k=0,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W1) fused stage1 builder.
 
@@ -556,6 +573,10 @@ def compile_gemm1_a16w4_port(
     ``has_bias=True`` adds an fp32 bias pointer after the output pointer.
     Bias is in separated gate/up order and is applied before SwiGLU.
 
+    ``zero_pad_n`` / ``zero_pad_k`` (gfx950 ``"guinterleave"``): the last inter_dim /
+    model_dim elements are padding with weight 0. Every tile still runs and is written;
+    only the padding's weight loads go out of range, where they read 0.
+
     ``k_wave`` (aiter slice-K, default 1): repartition 4 waves into (4/k_wave) N-waves x
     k_wave K-waves; partials LDS-reduced. k_wave in {1,2,4}; requires 4 % k_wave == 0 and
     D_HIDDEN % (k_wave*TILE_K) == 0.
@@ -564,6 +585,12 @@ def compile_gemm1_a16w4_port(
     or up offset. ``activation_bf16=True`` rounds GEMM accumulators to bf16
     before that activation, matching a separate bf16 gate/up GEMM. Defaults
     preserve the existing fused f32 activation path.
+
+    ``a_read_barrier=True`` (gfx950 BF16 only) puts a scheduling barrier between the A
+    LDS reads of a K tile and the loads of the next tile. Without it the compiler issues
+    all of them in one burst just before the next workgroup barrier. With it they spread
+    over the MFMAs and fewer registers are live. The result is the same. The
+    shared-expert kernel ignores it.
 
     ``shared_tile_n`` adds the optional shared-expert prologue. ``None`` (the default)
     keeps the kernel, its name and its launch signature. With a value, the launch takes
@@ -631,7 +658,25 @@ def compile_gemm1_a16w4_port(
         inter_pad % TILE_N or not 0 < inter_pad < _INTER or shared_tile_n is not None
     ):
         raise ValueError("inter_pad must skip whole routed GEMM1 tiles")
+    if a_read_barrier and not (
+        w_dtype == "bf16" and str(rocm_arch).startswith("gfx950")
+    ):
+        raise ValueError("a_read_barrier requires bf16 W on gfx950")
+    a_read_barrier = a_read_barrier and shared_tile_n is None
     NUM_N_BLOCKS = (_INTER - inter_pad) // TILE_N
+    if zero_pad_n or zero_pad_k:
+        if w_layout != "guinterleave" or shared_tile_n is not None:
+            raise ValueError("zero_pad needs interleaved W1 without a shared expert")
+        check_zero_pad(
+            zero_pad_n,
+            zero_pad_k,
+            N=_INTER,
+            K=_K,
+            NE=NE,
+            N_OUT=_N_OUT,
+            w_dtype=w_dtype,
+            rocm_arch=rocm_arch,
+        )
 
     # A-LDS tile BM x TILE_K bf16, double-buffered (must match A_LDS_STAGES in the body).
     # k_wave>1 gives each K-wave its own region (x k_wave).
@@ -663,6 +708,8 @@ def compile_gemm1_a16w4_port(
         _act_tag += "_bias"
     if inter_pad:
         _act_tag += f"_pad{inter_pad}"
+    if zero_pad_n or zero_pad_k:
+        _act_tag += f"_zn{zero_pad_n}k{zero_pad_k}"
     if activation_bf16:
         _act_tag += "_abf16"
     _bcm_tag = "" if b_cache_mod == 2 else f"_bcm{b_cache_mod}"
@@ -674,6 +721,7 @@ def compile_gemm1_a16w4_port(
     _wl_tag = "" if w_layout == "standard" else f"_{w_layout}"
     _kw_tag = f"_kw{k_wave}" if k_wave > 1 else ""
     _kw_tag += f"_pf{prefetch}" if prefetch > 1 else ""
+    _kw_tag += "_sb" if a_read_barrier else ""
     name_suffix = f"a16w4{_wd_tag}{_wl_tag}_h{_K}_i{_INTER}_ne{NE}_bm{BM}_tn{TILE_N}{_act_tag}{_bcm_tag}{_xcd_tag}{_wpe_tag}{_kw_tag}"
     if shared_tile_n is not None:
         SH_BM = shared_tile_m or BM
@@ -795,9 +843,12 @@ def compile_gemm1_a16w4_port(
                 prefetch=prefetch,
                 arg_bias=arg_bias if const_expr(has_bias) else None,
                 inter_pad=inter_pad,
+                zero_pad_n=zero_pad_n,
+                zero_pad_k=zero_pad_k,
                 swizzle_a=w_dtype == "bf16"
                 and xcd_swizzle == 8
                 and str(rocm_arch).startswith("gfx950"),
+                a_read_barrier=a_read_barrier,
             )
 
     @flyc.jit

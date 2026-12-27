@@ -120,8 +120,8 @@ def launch_compiled(exe, stream, *args):
 
 
 def get_down_device_config():
-    if get_gfx_runtime() != "gfx942":
-        raise RuntimeError("specialized Down kernels require gfx942")
+    if get_gfx_runtime() not in ("gfx942", "gfx950"):
+        raise RuntimeError("specialized Down kernels require gfx942 or gfx950")
     is_mi308 = get_cu_num() == 80
     return is_mi308, 4 if is_mi308 else 8
 
@@ -1474,3 +1474,25 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         return c_frag_reduce
 
     return TensorWithIndex, _read_sorted_index, gemm_splitk
+
+
+def join_k128(frags):
+    """One 8-VGPR K=128 MFMA operand from the four 2-VGPR operands of the K=32
+    MFMAs it replaces, in K order: the registers and lanes are the same."""
+    words = []
+    for frag in frags:
+        pair = frag.load().bitcast(fx.Int32)
+        words += [pair[0], pair[1]]
+    operand = fx.make_rmem_tensor(8, fx.Int32)
+    operand.store(Vec.from_elements(words, fx.Int32))
+    return operand
+
+
+def gemm_k128(frag_c, frag_a, frag_b):
+    """frag_c += A * B over 128 of K (gfx950, OCP FP8). The atom's scales stay at
+    their default, which compiles to the unscaled v_mfma_f32_16x16x128_f8f6f4."""
+    atom = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float8E4M3FN))
+    acc = fx.make_rmem_tensor(4, fx.Float32)
+    acc.store(frag_c.load())
+    fx.gemm(atom, acc, frag_a, frag_b, acc)
+    frag_c.store(acc.load())

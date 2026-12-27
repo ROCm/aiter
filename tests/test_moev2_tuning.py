@@ -882,9 +882,9 @@ def test_the_search_finds_the_fastest_plan_of_every_structure():
     outcomes = search.tune(problem, "a8w8_ptok", fake, settings)
     expected = _best_by_brute_force(problem, fake)
     ranked = [o for o in outcomes if o.rank is not None]
-    assert len(expected) == 3 and len(ranked) == 3
+    assert len(expected) == 4 and len(ranked) == 4
     assert {o.structure: o.e2e.median_us for o in ranked} == pytest.approx(expected)
-    assert [o.rank for o in ranked] == [1, 2, 3]
+    assert [o.rank for o in ranked] == [1, 2, 3, 4]
     assert ranked[0].e2e.median_us == min(expected.values())
     found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
     by_names = {tuple(s.name for s in sc.structure): sc.structure for sc in found}
@@ -1005,7 +1005,7 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     runs = [t for t in fake.tasks if getattr(t, "e2e", False)]
     assert len(rivals) == 1 and len(rivals[0].plans) == len(runs)
     ranked = [o for o in outcomes if o.rank is not None]
-    assert len(ranked) == 3
+    assert len(ranked) == 4
     assert [len(o.structure) for o in ranked] == sorted(
         len(o.structure) for o in ranked
     )
@@ -1045,7 +1045,7 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
         )
         assert [o.structure for o in again] == [o.structure for o in outcomes]
         ranked = [o for o in again if o.rank is not None]
-        assert len(ranked) == 3
+        assert len(ranked) == 4
         note = f"{search.UNCONFIRMED_NOTE}: timing again in turn failed for all"
         assert all(note in o.notes and why in o.notes for o in ranked), why
         (warning,) = [line for line in lines if line.startswith("WARNING")]
@@ -1091,7 +1091,7 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     wrong_one = next(o for o in mixed if o.structure == rivals.plans[0][0])
     assert wrong_one.rank is None and wrong_one.reason == "timed again: mismatch: wrong"
     ranked = [o for o in mixed if o.rank is not None]
-    assert len(ranked) == 2
+    assert len(ranked) == 3
     assert all("worker died" in o.notes and "mismatch" not in o.notes for o in ranked)
 
     def first_fails(task):
@@ -1137,7 +1137,7 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     assert dropped.rank is None and dropped.reason == "timed again: mismatch: fake"
     assert dropped.candidates == dict(rivals.plans[0][1]) and dropped.notes == ""
     assert dropped.e2e.median_us == 100.0
-    assert [o.rank for o in again if o.rank is not None] == [1, 2]
+    assert [o.rank for o in again if o.rank is not None] == [1, 2, 3]
 
 
 def test_the_search_times_near_ties_of_one_structure_again():
@@ -1175,17 +1175,22 @@ def test_the_search_times_near_ties_of_one_structure_again():
 def test_the_search_runs_the_current_plan_besides_the_finalists(monkeypatch):
     import re
 
+    from aiter.moev2.dispatch import tuned_table
     from aiter.moev2.tuning import search
     from aiter.moev2.tuning.measure import Result, Timing
 
     monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
     _use_tables(monkeypatch)
-    # A key with a shipped tuned row on a two-stage CK plan.
+    # A key whose shipped row FlyDSL took from a two-stage CK plan, on that CK row.
     args = (1, 5120, 1536, 40, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
     args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
     problem = MoeProblem.from_legacy_key(
         *args, input_dtype=dtypes.bf16, arch="gfx950", cu_num=256
     )
+    pair = tuned_table.Found(
+        cells=dict(tuned_table.lookup(problem).replaced[0]), tier=1, exact=True
+    )
+    monkeypatch.setattr(tuned_table, "lookup", lambda p: pair)
     found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
     (i, today), why = search.current(problem, "a8w8_ptok", found)
     names = tuple(s.name for s in found[i].structure)
