@@ -1159,6 +1159,17 @@ def mega_mhc(
         )
         if tile is not None:
             mxfp8 = out_dtype == "mxfp8"
+            # N512 uses the same complete ASM29 contract with private ASM
+            # scratch as with the caller's reusable scratch. The native tile
+            # already enforces device, layout, repeat and output eligibility.
+            flydsl_ns32_main = (
+                tile == 32 and t == 512 and has_post and pre_mix is not None
+                and arch == "gfx1250" and h == 5120 and _ASM_CS == 2
+                and w_preshuffle_bf16 and not res_preshuffle
+                and type(residual).__name__ != "FakeTensor"
+                and os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") != "0"
+                and (not mxfp8 or scale_row_major)
+            )
             if tile == 16 and flydsl_ns16_main:
                 from .flydsl.mhc_ns16_main_abi import main_asm_launch as launch_asm
             elif (
@@ -1176,7 +1187,7 @@ def mega_mhc(
                 else:
                     from .flydsl.mhc_ps_mxfp8_full import main_asm_physical29_launch as launch_asm
             elif (
-                use_full_main and has_post and not mxfp8
+                (use_full_main or flydsl_ns32_main) and has_post and not mxfp8
                 and scale_row_major is False and _ASM_CS == 2
                 and type(residual).__name__ != "FakeTensor"
                 and (
