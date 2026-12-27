@@ -23,6 +23,7 @@ from .utils import (
     _raw,
     _udiv,
     _umod,
+    check_zero_pad,
     make_a_loader,
     make_b_loader,
 )
@@ -287,6 +288,11 @@ def _gemm2_body_a16w4(
     topk=1,
     dense=False,
     a_rows=None,
+    arg_bias=None,
+    inter_pad=0,
+    pipe_bf16=False,
+    zero_pad_n=0,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -302,7 +308,7 @@ def _gemm2_body_a16w4(
     KH_TILE_BYTES = TILE_K * elem_bytes
     LDS_STRIDE = TILE_K
     K = INTER
-    K_TILES_TOTAL = K // TILE_K
+    K_TILES_TOTAL = (K - inter_pad) // TILE_K
     m_repeat = BM // 16
     k_unroll = KH_TILE_BYTES // 64
     # 4 waves split the TILE_N tile (matches the atomic-epilog wave-split).
@@ -346,12 +352,11 @@ def _gemm2_body_a16w4(
 
     # ---- A path (shared with gemm1, see utils.make_a_loader) -------------------
     # A row = SORTED position m_row + row_local; the whole block (256 threads) stages one
-    # BM x TILE_K tile. stage2 has a single unslotted A region and XOR-swizzles it to
-    # kill LDS bank conflicts.
+    # BM x TILE_K tile. The BF16 pipeline alternates two XOR-swizzled slots.
     c_k_div4 = (K * elem_bytes) // 4
     a_loader = make_a_loader(
         lds_raw_ptr,
-        num_i32=BM * LDS_STRIDE // 2,
+        num_i32=BM * LDS_STRIDE // 2 * (2 if pipe_bf16 else 1),
         BM=BM,
         TILE_K=TILE_K,
         KH_TILE_BYTES=KH_TILE_BYTES,
@@ -369,14 +374,35 @@ def _gemm2_body_a16w4(
         row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
         dma_via_vgpr=_is_gfx942,
+        k_grp_base_bytes=fx.Int32(0) if const_expr(pipe_bf16) else None,
+        A_SLOT_BYTES=BM * KH_TILE_BYTES,
     )
 
     # ---- N-column addressing (W2 cols of model_dim; wave owns _n_per_wave) ------
     n_tile_base = wave * fx.Int32(_n_per_wave)
+    if const_expr(arg_bias is not None):
+        # Fetch each column's bias ahead of the K loop, add before weighting.
+        bias = global_typed_ptr(arg_bias, T.f32)
+        col = e * fx.Int32(N_OUT) + by_n + n_tile_base + lane_mod_16
+        bias_cols = [
+            fx.Float32(bias[col + fx.Int32(ni * 16)])
+            for ni in range_constexpr(num_acc_n)
+        ]
     cols = [
         b_loader.col(by_n, n_tile_base, fx.Int32(ni * 16))
         for ni in range_constexpr(num_acc_n)
     ]
+    if const_expr(zero_pad_n):
+        # Padded output columns load past the whole W tensor (0) and are still written.
+        cols = [
+            c._replace(
+                n_blk=(
+                    by_n + n_tile_base + fx.Int32(ni * 16)
+                    >= fx.Int32(N_OUT - zero_pad_n)
+                ).select(fx.Int32(NE * N_OUT // 16), c.n_blk)
+            )
+            for ni, c in enumerate(cols)
+        ]
 
     # ---- accumulators: accm[mi][ni] f32[4] (layout the atomic epilog expects) --
     acc_layout = fx.make_layout(4, 1)
@@ -398,21 +424,51 @@ def _gemm2_body_a16w4(
 
     _mma = functools.partial(_mma_bf16, mma_atom, _is_gfx942)
 
-    for kt in range_constexpr(K_TILES_TOTAL):
-        base_k = fx.Int32(kt * TILE_K)
-        a_loader.store_tile(base_k)
-        b_raw = [b_loader.load_raw(base_k, c) for c in cols]
-        b_sc = [b_loader.load_scale(base_k, c) for c in cols]
-        gpu.barrier()
-        for ni in range_constexpr(num_acc_n):
+    if const_expr(pipe_bf16):
+        # Stage the next K tile while MFMA consumes the current one.
+        # The BF16 loader supplies each eight-element MFMA fragment directly.
+        a_loader.store_tile(fx.Int32(0), slot=0)
+        b_cur = [b_loader.load_raw(fx.Int32(0), c) for c in cols]
+        for kt in range_constexpr(K_TILES_TOTAL):
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+            aa = [
+                [a_loader.load(mi, ku, slot=kt % 2) for ku in range_constexpr(k_unroll)]
+                for mi in range_constexpr(m_repeat)
+            ]
+            if const_expr(a_read_barrier):
+                rocdl.sched_barrier(0)
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                kn = fx.Int32((kt + 1) * TILE_K)
+                a_loader.store_tile(kn, slot=(kt + 1) % 2)
+                b_next = [b_loader.load_raw(kn, c) for c in cols]
             for ku in range_constexpr(k_unroll):
-                bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
-                for mi in range_constexpr(m_repeat):
-                    a8 = a_loader.load(mi, ku)
-                    _mma(accm[mi][ni], a8, bb)
-        gpu.barrier()
+                for ni in range_constexpr(num_acc_n):
+                    for mi in range_constexpr(m_repeat):
+                        _mma(accm[mi][ni], aa[mi][ku], b_cur[ni][ku])
+            if const_expr(kt + 1 < K_TILES_TOTAL):
+                b_cur = b_next
+    else:
+        for kt in range_constexpr(K_TILES_TOTAL):
+            base_k = fx.Int32(kt * TILE_K)
+            a_loader.store_tile(base_k)
+            b_raw = [b_loader.load_raw(base_k, c) for c in cols]
+            b_sc = [b_loader.load_scale(base_k, c) for c in cols]
+            gpu.barrier()
+            for ni in range_constexpr(num_acc_n):
+                for ku in range_constexpr(k_unroll):
+                    bb = b_loader.upconvert(b_raw[ni], ku, b_sc[ni][ku])
+                    for mi in range_constexpr(m_repeat):
+                        a8 = a_loader.load(mi, ku)
+                        _mma(accm[mi][ni], a8, bb)
+            gpu.barrier()
 
     gpu.barrier()
+    if const_expr(arg_bias is not None):
+        for ni in range_constexpr(num_acc_n):
+            b = fx.full(4, bias_cols[ni], fx.Float32)
+            for mi in range_constexpr(m_repeat):
+                accm[mi][ni].store(accm[mi][ni].load() + b)
     lds_acc_base_i32 = fx.Int32(fx.ptrtoint(lds_raw_ptr))
     accm_v = [
         [accm[i][J].load().ir_value() for J in range(num_acc_n)]
@@ -503,15 +559,25 @@ def compile_gemm2_a16w4_port(
     shared_tile_m=None,
     shared_tile_k=None,
     shared_w_dtype="bf16",
+    has_bias=False,
+    inter_pad=0,
+    zero_pad_n=0,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 (bf16 intermediate A x mxfp4/int4/bf16 W2) stage2 builder.
 
     N_OUT = model_dim (down-proj output). D_INTER = inter_dim (contraction).
     ``epilog="atomic"``: routing-weighted scatter into [tokens, model_dim].
     ``epilog="reduce"``: unique [token*topk+slot, N] rows (caller runs moe_reduce).
-    ``use_valid_token_count`` (atomic only): bound scatter rows by
+    ``use_valid_token_count``: bound scatter rows by
     min(cumsum[1], M) -- a LocalToken sort pads with token id = real count, which
     is still < M when M is a padded (cudagraph) row count.
+
+    With ``has_bias=True``, pass a contiguous FP32 [NE, N_OUT] bias pointer
+    after ``arg_out``. The bias is added before multiplying by the routing weight.
+
+    ``zero_pad_n`` (gfx950 MXFP4): the last model_dim columns are padding with weight
+    0; only their weight loads are dropped (see gemm1). ``inter_pad`` covers K.
 
     The epilog stages its f32 scratch at LDS offset 0, over the A tile, after the
     K-loop barrier. ``reuse_lds`` sizes the atomic-epilog LDS to that overlap,
@@ -519,6 +585,13 @@ def compile_gemm2_a16w4_port(
     same, only the occupancy changes. ``None`` (the default) does so on gfx942 for
     fp4 W2 with the atomic epilog and no shared expert, when it fits the LDS;
     ``True`` requires it (gfx942 fp4 atomic only); ``False`` keeps the sum.
+
+    The gfx950 BF16 double-buffered XCD path always overlaps the two A
+    slots with the atomic scratch after the barrier.
+
+    ``a_read_barrier=True`` (gfx950 BF16 only) puts a scheduling barrier between the A
+    LDS reads of a K tile and the loads of the next tile, as in gemm1. Only the
+    double-buffered path has such loads; the other paths ignore it.
 
     The launch index always round-robins across ``num_xcds`` XCDs.
     ``xcd_swizzle`` (>0) also groups M blocks for L2 locality.
@@ -545,6 +618,8 @@ def compile_gemm2_a16w4_port(
         raise ValueError(
             f"{w_dtype} TILE_K must be a positive multiple of 128, got {TILE_K}"
         )
+    if has_bias and (w_dtype != "fp4" or shared_tile_n is not None):
+        raise ValueError("bias requires MXFP4 without a shared expert")
     if epilog not in ("atomic", "reduce"):
         raise ValueError(f"epilog must be 'atomic' or 'reduce', got {epilog!r}")
     _reuse_qualified = (
@@ -557,7 +632,23 @@ def compile_gemm2_a16w4_port(
             "LDS reuse is validated only for gfx942 fp4 atomic stage2"
         )
     _use_reduce = epilog == "reduce"
-    use_valid_token_count = bool(use_valid_token_count and not _use_reduce)
+    if inter_pad and (
+        inter_pad % TILE_K or not 0 < inter_pad < D_INTER or shared_tile_n is not None
+    ):
+        raise ValueError("inter_pad must skip whole routed GEMM2 tiles")
+    if zero_pad_n:
+        if shared_tile_n is not None:
+            raise ValueError("zero_pad does not support a shared expert")
+        check_zero_pad(
+            zero_pad_n,
+            0,
+            N=N_OUT,
+            K=D_INTER,
+            NE=NE,
+            N_OUT=N_OUT,
+            w_dtype=w_dtype,
+            rocm_arch=rocm_arch,
+        )
     _topk = int(topk) if _use_reduce else 1
     if _use_reduce and _topk < 1:
         raise ValueError(f"reduce epilog requires topk>=1, got {_topk}")
@@ -582,6 +673,23 @@ def compile_gemm2_a16w4_port(
     KH_TILE_BYTES = TILE_K * 2
 
     _a_bytes = BM * KH_TILE_BYTES
+    pipe_bf16 = (
+        w_dtype == "bf16"
+        and str(rocm_arch).startswith("gfx950")
+        and TILE_K == 128
+        and xcd_swizzle == 8
+        and TILE_N == 128
+        and BM in (64, 128)
+        and shared_tile_n is None
+        and not _use_reduce
+    )
+    if a_read_barrier and not (
+        w_dtype == "bf16" and str(rocm_arch).startswith("gfx950")
+    ):
+        raise ValueError("a_read_barrier requires bf16 W on gfx950")
+    a_read_barrier = a_read_barrier and pipe_bf16
+    if pipe_bf16:
+        _a_bytes *= 2
     _reuse_bytes = max(_a_bytes, BM * TILE_N * 4)
     if reuse_lds or (reuse_lds is None and _reuse_qualified and shared_tile_n is None):
         from aiter.jit.utils.chip_info import get_lds_capacity_bytes
@@ -597,7 +705,8 @@ def compile_gemm2_a16w4_port(
     reuse_lds = bool(reuse_lds)
     if _use_reduce:
         _lds_bytes = max(_a_bytes, BM * TILE_N * 2)
-    elif reuse_lds:
+    elif reuse_lds or pipe_bf16:
+        # The barrier before the scatter epilogue releases both A slots.
         _lds_bytes = _reuse_bytes
     else:
         _lds_bytes = _a_bytes + BM * TILE_N * 4
@@ -645,6 +754,15 @@ def compile_gemm2_a16w4_port(
         _name += f"_reduce_tk{_topk}"
     if use_valid_token_count:
         _name += "_valid_tokens"
+    if inter_pad:
+        _name += f"_pad{inter_pad}"
+    if zero_pad_n:
+        _name += f"_zn{zero_pad_n}"
+    if has_bias:
+        _name += "_bias"
+    if a_read_barrier:
+        _name += "_sb"
+    BiasArg = fx.Int64 if has_bias else fx.Constexpr[int]
 
     @fx.struct
     class SharedStorage:
@@ -662,6 +780,7 @@ def compile_gemm2_a16w4_port(
         i32_M: fx.Int32,
         i32_max_m_blocks: fx.Int32,
         arg_out: fx.Int64,
+        arg_bias: BiasArg,
     ):
         if const_expr(reuse_lds):
             lds_raw_ptr = (
@@ -730,7 +849,12 @@ def compile_gemm2_a16w4_port(
                 w_dtype=w_dtype,
                 rocm_arch=rocm_arch,
                 use_reduce=_use_reduce,
+                pipe_bf16=pipe_bf16,
+                a_read_barrier=a_read_barrier,
                 topk=_topk,
+                arg_bias=arg_bias if const_expr(has_bias) else None,
+                inter_pad=inter_pad,
+                zero_pad_n=zero_pad_n,
             )
 
         if const_expr(persist):
@@ -775,11 +899,44 @@ def compile_gemm2_a16w4_port(
             i32_M,
             i32_max_m_blocks,
             arg_out,
+            0,
+            value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
+        ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_gemm2_bias(
+        arg_a: fx.Int64,
+        arg_bq: fx.Int64,
+        arg_bscale: fx.Int64,
+        arg_eids: fx.Int64,
+        arg_cumsum: fx.Int64,
+        arg_stids: fx.Int64,
+        arg_sweights: fx.Int64,
+        i32_M: fx.Int32,
+        i32_max_m_blocks: fx.Int32,
+        i32_grid: fx.Int32,
+        arg_out: fx.Int64,
+        arg_bias: fx.Int64,
+        stream: fx.Stream,
+    ):
+        grid_x = fx.Int64(i32_grid)
+        gemm2_kernel(
+            arg_a,
+            arg_bq,
+            arg_bscale,
+            arg_eids,
+            arg_cumsum,
+            arg_stids,
+            arg_sweights,
+            i32_M,
+            i32_max_m_blocks,
+            arg_out,
+            arg_bias,
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
     if shared_tile_n is None:
-        return launch_gemm2
+        return launch_gemm2_bias if has_bias else launch_gemm2
 
     SH_TN = shared_tile_n
     SH_NB = N_OUT // SH_TN

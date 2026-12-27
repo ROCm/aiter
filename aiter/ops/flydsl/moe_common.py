@@ -81,6 +81,35 @@ class GateMode(str, Enum):
     INTERLEAVE = "interleave"
 
 
+def gptoss_zero_pad(gate_mode, hidden_pad, intermediate_pad):
+    """``(hidden_pad, intermediate_pad)`` of an interleaved GPT-OSS call, None without.
+
+    The kernels take the padding's weights as 0 and drop their loads, rounded down
+    exactly as CK Tile rounds the pads. None keeps the unpadded kernels.
+    """
+    if gate_mode != GateMode.INTERLEAVE or not (hidden_pad or intermediate_pad):
+        return None
+    return hidden_pad, intermediate_pad
+
+
+def supports_gptoss_a16w4(arch, model_dim, inter_dim, experts, topk, kn1, kn2):
+    """Paired GPT-OSS tiles validated with expert biases and both W1 layouts."""
+    return (
+        arch == "gfx950"
+        and (model_dim, experts, topk) == (3072, 128, 4)
+        and inter_dim in (512, 1536, 3072)
+        and (kn1 or "").startswith("flydsl_moe1_abf16_wfp4_bf16_t16x")
+        and (kn2 or "").startswith("flydsl_moe2_abf16_wfp4_bf16_t16x")
+    )
+
+
+def gptoss_a16w4_layout_ok(shuffled, gate_mode, gate_up_interleave):
+    """The tuning key omits the W1 layout; one row serves both preshuffled layouts."""
+    if not shuffled or gate_mode not in (GateMode.SEPARATED, GateMode.INTERLEAVE):
+        return False
+    return gate_up_interleave in (None, gate_mode == GateMode.INTERLEAVE)
+
+
 def apply_gate_up(
     gate: torch.Tensor,
     up: torch.Tensor,

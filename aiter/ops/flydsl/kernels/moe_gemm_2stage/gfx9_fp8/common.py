@@ -120,8 +120,8 @@ def launch_compiled(exe, stream, *args):
 
 
 def get_down_device_config():
-    if get_gfx_runtime() != "gfx942":
-        raise RuntimeError("specialized Down kernels require gfx942")
+    if get_gfx_runtime() not in ("gfx942", "gfx950"):
+        raise RuntimeError("specialized Down kernels require gfx942 or gfx950")
     is_mi308 = get_cu_num() == 80
     return is_mi308, 4 if is_mi308 else 8
 
@@ -795,8 +795,6 @@ def _cvt_fp8_bf16(src_tensor: fx.Tensor, dst_tensor: fx.Tensor):
 
 
 BLOCK_SCALE_K = 128
-# Largest float8_e4m3fnuz value (the gfx942 FP8 format).
-_E4M3_MAX = 240.0
 # Floor of a group's absmax, as in the HIP per-group quant (csrc quant_amax_floor.h).
 _AMAX_FLOOR = 1e-10
 
@@ -840,7 +838,7 @@ def block_scale_lds_sizes(K, num_threads, prefetch_k=256):
 def block_quant_to_lds(row, K, scale_lds, a_lds, lane, num_threads):
     """Per-1x128 FP8 quantization of one BF16 row, kept in LDS.
 
-    scale_lds[g] = max(max|row[128 g : 128 g + 128]|, floor) / 240 and a_lds
+    scale_lds[g] = max(max|row[128 g : 128 g + 128]|, floor) / e4m3_max() and a_lds
     holds each value of the row rounded to the e4m3 grid at its group's scale,
     as BF16. `lane` in [0, num_threads) splits the row among the threads that
     share it; the whole workgroup must reach this call (it has barriers)."""
@@ -898,17 +896,22 @@ def block_quant_to_lds(row, K, scale_lds, a_lds, lane, num_threads):
     gpu.barrier()
 
 
+def e4m3_max():
+    # OCP E4M3 on gfx950, E4M3FNUZ on gfx942.
+    return 448.0 if get_gfx_runtime() == "gfx950" else 240.0
+
+
 def block_scale_of(amax):
     """The per-1x128 scale of a group whose absmax is ``amax``, as the HIP
     per-group quant computes it."""
-    return amax.maximumf(fx.Float32(_AMAX_FLOOR)) * fx.Float32(1.0 / _E4M3_MAX)
+    return amax.maximumf(fx.Float32(_AMAX_FLOOR)) * fx.Float32(1.0 / e4m3_max())
 
 
 def pack_e4m3(values, inv_scale):
     """Four Float32 values times ``inv_scale``, each rounded to the nearest
-    e4m3fnuz value, as the four bytes of one Int32 (the first in the low byte)."""
-    lo = fx.Float32(-_E4M3_MAX)
-    hi = fx.Float32(_E4M3_MAX)
+    e4m3 value, as the four bytes of one Int32 (the first in the low byte)."""
+    lo = fx.Float32(-e4m3_max())
+    hi = fx.Float32(e4m3_max())
     fm_fast = fx.arith.FastMathFlags.fast
     vals = [
         fx.math.clampf(values[i] * inv_scale, lo, hi, fastmath=fm_fast)
@@ -923,7 +926,7 @@ def pack_e4m3(values, inv_scale):
 
 
 def _round_bf16_to_e4m3(frag: fx.Tensor, inv_scale):
-    """Replace each BF16 value x by the e4m3fnuz value nearest x * inv_scale."""
+    """Replace each BF16 value x by the e4m3 value nearest x * inv_scale."""
     layout = fx.get_layout(frag)
     count = fx.size(fx.get_shape(frag)).to_py_value()
     assert count % 4 == 0
@@ -1471,3 +1474,25 @@ def make_gemm_helpers(K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK):
         return c_frag_reduce
 
     return TensorWithIndex, _read_sorted_index, gemm_splitk
+
+
+def join_k128(frags):
+    """One 8-VGPR K=128 MFMA operand from the four 2-VGPR operands of the K=32
+    MFMAs it replaces, in K order: the registers and lanes are the same."""
+    words = []
+    for frag in frags:
+        pair = frag.load().bitcast(fx.Int32)
+        words += [pair[0], pair[1]]
+    operand = fx.make_rmem_tensor(8, fx.Int32)
+    operand.store(Vec.from_elements(words, fx.Int32))
+    return operand
+
+
+def gemm_k128(frag_c, frag_a, frag_b):
+    """frag_c += A * B over 128 of K (gfx950, OCP FP8). The atom's scales stay at
+    their default, which compiles to the unscaled v_mfma_f32_16x16x128_f8f6f4."""
+    atom = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float8E4M3FN))
+    acc = fx.make_rmem_tensor(4, fx.Float32)
+    acc.store(frag_c.load())
+    fx.gemm(atom, acc, frag_a, frag_b, acc)
+    frag_c.store(acc.load())

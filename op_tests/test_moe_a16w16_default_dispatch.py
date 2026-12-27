@@ -615,6 +615,114 @@ def test_a16w16_flydsl_names_are_bf16_only():
     assert get_flydsl_stage2_kernels_a16w16("f16") == {}
 
 
+def test_a16w16_read_barrier_names():
+    """A ``_sb`` name is its plain kernel plus a_read_barrier, on gfx950 bf16 W only."""
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+        compile_gemm1_a16w4_port,
+        compile_gemm2_a16w4_port,
+    )
+    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+
+    for name in (
+        "flydsl_moe1_abf16_wbf16_bf16_t128x128x128_bnt0_xcd8",
+        "flydsl_moe2_abf16_wbf16_bf16_t128x128x128_atomic_xcd8",
+    ):
+        plain = get_flydsl_kernel_params(name)
+        assert "a_read_barrier" not in plain
+        assert get_flydsl_kernel_params(name + "_sb") == {
+            **plain,
+            "a_read_barrier": True,
+        }
+    dims = {"BM": 128, "D_INTER": 512, "NE": 4, "TILE_N": 128, "TILE_K": 128}
+    for w_dtype, arch in (("bf16", "gfx942"), ("fp4", "gfx950")):
+        kw = {**dims, "w_dtype": w_dtype, "rocm_arch": arch, "a_read_barrier": True}
+        with pytest.raises(ValueError, match="a_read_barrier"):
+            compile_gemm1_a16w4_port(D_HIDDEN=2048, TOPK=2, **kw)
+        with pytest.raises(ValueError, match="a_read_barrier"):
+            compile_gemm2_a16w4_port(N_OUT=2048, **kw)
+
+
+@pytest.mark.skipif(not _GFX950, reason="gfx950 tuned BF16 MoE")
+@pytest.mark.parametrize("tile", ["64x128x64", "64x128x128_xcd8"])
+def test_a16w16_tuned_layout_guards(monkeypatch, tile):
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "0")
+    args = _a16w16_cfg_kwargs(token=16, limit=None)
+    args.update(inter_dim=256)
+    bf = str(torch.bfloat16)
+    key = (
+        get_gfx_runtime(),
+        fused_moe_module.get_cu_num(),
+        16,
+        256,
+        256,
+        4,
+        2,
+        str(ActivationType.Silu),
+        bf,
+        bf,
+        bf,
+        str(QuantType.No),
+        True,
+        False,
+    )
+    row = {
+        "block_m": 64,
+        "ksplit": 0,
+        "run_1stage": False,
+        "kernelName1": f"flydsl_moe1_abf16_wbf16_bf16_t{tile}",
+        "kernelName2": "flydsl_moe2_abf16_wbf16_bf16_t64x128x128_atomic_xcd8",
+    }
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({key: row}, {}))
+    _clear_dispatch_caches()
+    md = get_2stage_cfgs(**args)
+    assert md.stage1.keywords["kernelName"] == row["kernelName1"]
+    assert md.stage2.keywords["kernelName"] == row["kernelName2"]
+    _check_moe(16, 256, 256, 4, 2, 64, torch.bfloat16)
+    assert _stage1(get_2stage_cfgs(**args, block_size_M=32)) is not _stage1(md)
+    args.update(opus_weights_shuffled=False)
+    assert _stage1(get_2stage_cfgs(**args)) is not _stage1(md)
+
+
+@pytest.mark.skipif(
+    not _GFX950 or fused_moe_module.get_cu_num() != 256,
+    reason="gfx950 cu_num 256 tuned BF16 MoE",
+)
+@pytest.mark.parametrize(
+    "token,shape",
+    [
+        (8192, (6144, 512, 192, 8)),
+        (32768, (6144, 256, 192, 8)),
+        (2048, (2048, 512, 257, 9)),
+    ],
+)
+def test_a16w16_unmarked_call_keeps_the_replaced_ck_pair(monkeypatch, token, shape):
+    """The FlyDSL kernels run weights marked is_shuffled only. Without it the call
+    runs the tuned CK pair its row replaced, not the untuned default."""
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "0")
+    monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", None)
+    bf = torch.bfloat16
+    args = (token, *shape, bf, bf, bf, QuantType.No, True, ActivationType.Silu)
+    args += (False, 0, 0)
+
+    def names(**options):
+        options = {"is_shuffled": True, "opus_weights_shuffled": True, **options}
+        md = get_2stage_cfgs(*args, **options)
+        return [s.keywords["kernelName"] for s in (md.stage1, md.stage2)], md.block_m
+
+    _clear_dispatch_caches()
+    row, block_m = names()
+    assert all(n.startswith("flydsl_") and n.endswith("_sb") for n in row)
+    assert block_m == 128 and names(block_size_M=128)[0] == row
+    for options in (
+        {"is_shuffled": False, "opus_weights_shuffled": False},
+        {"is_shuffled": False, "opus_weights_shuffled": False, "block_size_M": 128},
+    ):
+        pair, block_m = names(**options)
+        assert all(n.startswith("moe_ck2stages_") for n in pair), options
+        assert block_m == 128, options
+
+
 def test_a16w16_force_reduce_stays_atomic(monkeypatch):
     import functools
 

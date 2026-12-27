@@ -194,7 +194,7 @@ def _a16w4_swizzle_xor16(row, col_bytes, k_blocks16, *, enable=False):
     """A-LDS bank-conflict XOR swizzle (aiter swizzle_xor16: col ^ ((row&(kb16-1))*16)).
 
     Both the DMA write and the LDS read go through this helper so the physical layout
-    stays consistent. gemm1 keeps linear (enable=False); gemm2 enables it.
+    stays consistent. GEMM2 and the gfx950 BF16 XCD tiles enable it.
     """
     if not enable:
         return col_bytes
@@ -284,12 +284,12 @@ def make_a_loader(
       * ``swizzle``          gemm2 XOR-swizzles A to kill LDS bank conflicts: the GMEM
                              source column is swizzled on the write (buffer_load_lds
                              ignores an arbitrary swizzled per-lane LDS dest -> NaN) and
-                             ``load`` applies the SAME swizzle on the read. gemm1 is
-                             linear -- its DMA source is already conflict-free.
-      * ``k_grp_base_bytes`` gemm1 only: base of this wave's k_wave group. Combined with
+                             ``load`` applies the SAME swizzle on the read. The BF16
+                             XCD GEMM1 uses the same mapping.
+      * ``k_grp_base_bytes`` base of this wave's k_wave group. Combined with
                              ``A_SLOT_BYTES`` and the per-call ``slot`` it selects the
-                             double-buffer ping/pong slot. None (gemm2) omits the term
-                             entirely -- stage2 has a single, unslotted A region.
+                             double-buffer ping/pong slot. Unpipelined GEMM2 passes None
+                             to use a single slot.
       * ``a_load_threads``   threads cooperating on one tile (< 256 when k_wave > 1
                              splits the block into per-k-group loader sets).
       * ``dma_via_vgpr``     gfx942 staging fallback, see below.
@@ -375,7 +375,13 @@ def make_a_loader(
         # Same XOR swizzle as the DMA write (16 B-multiple cols/mask keep alignment).
         col_swz_bytes = _a16w4_swizzle_xor16(
             row,
-            _a_col_bytes_for_ku(col_base_bytes_L, ku),
+            # BF16 K=64 visits two contiguous K32 groups. Match the
+            # quarter-wave and K-step order used by load_b_raw_bf16.
+            (
+                (lane_div_16 * fx.Int32(16) + fx.Int32(ku * 64))
+                if const_expr(TILE_K == 64)
+                else _a_col_bytes_for_ku(col_base_bytes_L, ku)
+            ),
             fx.Int32(k_blocks16),
             enable=swizzle,
         )
@@ -544,6 +550,28 @@ def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
     return v4i32.bitcast(fx.BFloat16)
 
 
+# dwordx4 tile index past any W buffer: its byte offset is 0xFFFFFFF0.
+_W_TILE_OOB = 0x0FFFFFFF
+
+
+def check_zero_pad(zero_pad_n, zero_pad_k, *, N, K, NE, N_OUT, w_dtype, rocm_arch):
+    """Validate the zero-weight padding clamp of a routed a16w4 GEMM.
+
+    ``zero_pad_n`` / ``zero_pad_k``: the last columns / contraction elements whose
+    weights are 0. Their weight loads go out of range instead of to memory. ``N`` is
+    the width the columns are cut from (inter_dim for each of gate and up).
+    """
+    if w_dtype != "fp4" or not str(rocm_arch).startswith("gfx950"):
+        raise ValueError("the zero-weight padding clamp is gfx950 MXFP4 only")
+    if zero_pad_n % 16 or not 0 <= zero_pad_n < N:
+        raise ValueError(f"zero_pad_n must be a multiple of 16 below {N}")
+    if zero_pad_k % 32 or not 0 <= zero_pad_k < K:
+        raise ValueError(f"zero_pad_k must be a multiple of 32 below {K}")
+    # A clamped column points at the two 16-row blocks after the whole W tensor.
+    if (NE * N_OUT + 32) * (K // 2) > 0x7FFFFFFF:
+        raise ValueError("the zero-weight padding clamp needs W below 2 GiB")
+
+
 def make_b_loader(
     arg_bq,
     arg_bscale,
@@ -558,6 +586,7 @@ def make_b_loader(
     w_dtype,
     b_cache_mod,
     rocm_arch,
+    k_valid=None,
 ):
     """Build the shared B (weight) operand path for gemm1 and gemm2.
 
@@ -579,6 +608,9 @@ def make_b_loader(
 
     ``expert_off``/``inter``-style N arithmetic stays with the caller: it hands ``col``
     the 16-wide N block base and gets back everything the loaders need.
+
+    ``k_valid`` (mxfp4): ``load_raw(..., k_tail=True)`` reads 0 for the weights at
+    K >= ``k_valid``, by an out-of-range load that never reaches memory.
 
     Returns a :class:`_BLoader`. The closures emit no IR until called, so building them
     here rather than inline in the kernel body does not perturb instruction order.
@@ -760,7 +792,7 @@ def make_b_loader(
         )
 
     # ---- B (mxfp4 W) raw load: dwordx4 -> v4i32 (8 fp4 per i32) ----------------
-    def load_b_raw(base_k, n_blk, n_intra):
+    def load_b_raw(base_k, n_blk, n_intra, k_tail=False):
         # raw[k0][j] = i32 holding 8 fp4 for K micro-step (k0*4 + j).
         raw = []
         for k0i in range_constexpr(_k0_count):
@@ -779,7 +811,14 @@ def make_b_loader(
             )
             # idx_pack is a fp4-byte offset; dwordx4 tile index = (idx_pack/4 dwords)/4.
             r = fx.make_rmem_tensor(w_reg_lay, fx.Int32)
-            fx.copy(w_copy_atom, fx.slice(w_tiles, (None, idx_pack // 16)), r)
+            w_tile = idx_pack // 16
+            if const_expr(k_tail):
+                # This lane's 32 K start here. A padded lane loads out of range (0).
+                k_pos = base_k + fx.Int32(k0i * 128) + lane_div_16 * fx.Int32(32)
+                w_tile = (k_pos >= fx.Int32(k_valid)).select(
+                    fx.Int32(_W_TILE_OOB), w_tile
+                )
+            fx.copy(w_copy_atom, fx.slice(w_tiles, (None, w_tile)), r)
             v4 = fx.Vector(fx.memref_load_vec(r))
             raw.append([v4[j] for j in range(4)])
         return raw
@@ -820,14 +859,17 @@ def make_b_loader(
 
     def load_b_raw_bf16(base_k, n_blk, n_intra):
         # Raw bf16 W: one dwordx4 (8 bf16) per ku = one MFMA K32 B fragment (v8bf16,
-        # the MMA operand directly). K map matches fp4: bf_k0 = base_k//32 + (ku//4)*4
-        # + klane_hw, bf_klane = ku%4.
+        # the MMA operand directly). For K tiles of at least 128 the map matches fp4.
         raw = []
         base_k0 = base_k // fx.Int32(32)
         for ku in range_constexpr(k_unroll):
             _k0_blk = ku // 4
-            bf_k0 = base_k0 + fx.Int32(_k0_blk * 4) + lane_div_16
-            bf_klane = fx.Int32(ku % 4)
+            if const_expr(TILE_K == 64):
+                bf_k0 = base_k0 + fx.Int32(ku)
+                bf_klane = lane_div_16
+            else:
+                bf_k0 = base_k0 + fx.Int32(_k0_blk * 4) + lane_div_16
+                bf_klane = fx.Int32(ku % 4)
             elem_idx = fx.Int32(
                 crd2idx(
                     [
@@ -965,7 +1007,9 @@ def make_b_loader(
     else:
         _load_raw = load_b_raw
 
-    def load_raw(base_k, col):
+    def load_raw(base_k, col, k_tail=False):
+        if const_expr(k_tail):
+            return load_b_raw(base_k, col.n_blk, col.n_intra, k_tail=True)
         return _load_raw(base_k, col.n_blk, col.n_intra)
 
     def load_scale(base_k, col):

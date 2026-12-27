@@ -34,6 +34,7 @@ from aiter import (
     dtypes,
 )
 from aiter.fused_moe import (
+    FLYDSL_FALLBACK_TAG,
     AsmMoeMode,
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2_fw,
@@ -1014,6 +1015,45 @@ _GEN_DATA_1STAGE_KEYS = [
     "w1_scale_shuffled",  # 19
     "w2_scale_shuffled",  # 20
 ]
+
+
+def _flydsl_fallback_rows(tunedf: "pd.DataFrame") -> "pd.Series":
+    """Mask of the rows kept for the calls a FlyDSL row of the same key cannot run."""
+    if "_tag" not in tunedf.columns:
+        return pd.Series(False, index=tunedf.index, dtype=bool)
+    tags = tunedf["_tag"].map(row_tag).astype(str)
+    return tags.str.endswith(FLYDSL_FALLBACK_TAG).astype(bool)
+
+
+def _tagged_rows(tunedf: "pd.DataFrame") -> "pd.Series":
+    """Mask of the flydsl_fallback and swiglu_limit rows."""
+    if "_tag" not in tunedf.columns:
+        return pd.Series(False, index=tunedf.index, dtype=bool)
+    tags = tunedf["_tag"].map(row_tag).astype(str)
+    return tags.str.contains(f"{FLYDSL_FALLBACK_TAG}|swiglu_limit=").astype(bool)
+
+
+def _keep_replaced_ck_pairs(existing, new, keys) -> "pd.DataFrame":
+    """`existing` with the untagged gfx950 pairs that end in a CK stage 2 and that a
+    whole-graph FlyDSL row of `new` replaces tagged flydsl_fallback: dispatch runs them
+    for the calls the FlyDSL row cannot. A key that has such a row keeps it."""
+    if "gfx" not in keys:
+        return existing
+    flydsl = new[
+        (new["gfx"].astype(str) == "gfx950")
+        & new["kernelName1"].astype(str).str.startswith("impl__flydsl_")
+    ]
+    row_keys = existing[keys].apply(tuple, axis=1)
+    tags = existing.get("_tag", pd.Series("", index=existing.index)).map(row_tag)
+    kept = set(row_keys[tags == FLYDSL_FALLBACK_TAG])
+    replaced = (
+        row_keys.isin(set(flydsl[keys].apply(tuple, axis=1)) - kept)
+        & (tags == "")
+        & existing["kernelName2"].astype(str).str.startswith("moe_ck2stages_")
+    )
+    if not replaced.any():
+        return existing
+    return existing.assign(_tag=tags.mask(replaced, FLYDSL_FALLBACK_TAG))
 
 
 class FmoeTuner(TunerCommon):
@@ -6381,7 +6421,12 @@ class FmoeTuner(TunerCommon):
         # all mean no tag (tune_result.row_tag). So a power tune written without
         # the column replaces every shipped row of its shapes under
         # AITER_SELECT=power, and one with it the shipped rows of its own tag.
+        # The pairs FlyDSL rows replaced (flydsl_fallback) share the keys of those
+        # rows and serve the calls FlyDSL cannot run: keep them.
         if "_tag" in old_tunedf.columns and not self.swiglu_limit_tag:
+            other_tag_df = old_tunedf[
+                old_tunedf["_tag"].map(row_tag) == FLYDSL_FALLBACK_TAG
+            ]
             old_tunedf = old_tunedf[old_tunedf["_tag"].map(row_tag) == ""].drop(
                 columns=["_tag"]
             )
@@ -7613,7 +7658,8 @@ class FmoeTuner(TunerCommon):
             # where the new kernel doesn't beat the baseline.
             key_cols = []
             if os.path.exists(output_file):
-                existing_df = pd.read_csv(output_file)
+                # Fill a missing gfx, so the rows of older tables match by key.
+                existing_df = self._normalize_tuned_identity(pd.read_csv(output_file))
                 # Build key for dedup: use the untuned input columns
                 key_cols = [
                     c
@@ -7621,11 +7667,16 @@ class FmoeTuner(TunerCommon):
                     if c in new_tunedf.columns and c in existing_df.columns
                 ]
                 if key_cols:
-                    # Remove from existing any rows that will be replaced by new results
-                    new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
-                    keep_mask = (
-                        ~existing_df[key_cols].apply(tuple, axis=1).isin(new_keys)
+                    # Remove from existing any rows that will be replaced by new results,
+                    # but keep the pairs their FlyDSL rows fall back to and the rows
+                    # of a swiglu_limit, which this tune does not time.
+                    existing_df = _keep_replaced_ck_pairs(
+                        existing_df, new_tunedf, key_cols
                     )
+                    new_keys = set(new_tunedf[key_cols].apply(tuple, axis=1))
+                    keep_mask = ~existing_df[key_cols].apply(tuple, axis=1).isin(
+                        new_keys
+                    ) | _tagged_rows(existing_df)
                     merged_df = pd.concat(
                         [existing_df[keep_mask], new_tunedf], ignore_index=True
                     )
@@ -8227,14 +8278,17 @@ class Mxfp4FlydslTuner(FmoeTuner):
         get_cfg_2stages uses the first row per key, and a later one only as an
         activation fallback, which skips MXFP4 and CK 2-stage kernels. A row
         without a kernel is dropped when a configured row has its key, since the
-        runtime would otherwise serve whichever of the two comes first.
+        runtime would otherwise serve whichever of the two comes first. A
+        flydsl_fallback row serves the calls its FlyDSL row cannot run: it stays,
+        and supersedes no other row.
         """
         del dedup_keys
-        configured = self._names_kernel(tunedf)
+        fallback = _flydsl_fallback_rows(tunedf)
+        configured = self._names_kernel(tunedf) & ~fallback
         keys = tunedf.loc[configured, self.keys].astype(str)
         later = keys.duplicated(keep="first").reindex(tunedf.index, fill_value=False)
         configured_keys = set(keys.itertuples(index=False, name=None))
-        placeholder = ~configured & pd.Series(
+        placeholder = ~(configured | fallback) & pd.Series(
             [
                 key in configured_keys
                 for key in tunedf[self.keys]
@@ -8254,7 +8308,9 @@ class Mxfp4FlydslTuner(FmoeTuner):
         return tunedf[~(later & no_fallback) & ~placeholder]
 
     def _already_tuned_mask(self, dedup_cols: "list[str]") -> "pd.Series":
-        configured = self.tunedf[self._names_kernel(self.tunedf)]
+        configured = self.tunedf[
+            self._names_kernel(self.tunedf) & ~_flydsl_fallback_rows(self.tunedf)
+        ]
         mask = (
             self.untunedf[dedup_cols]
             .apply(tuple, axis=1)
@@ -8311,10 +8367,6 @@ class Mxfp4FlydslTuner(FmoeTuner):
 
     def _normalize_tuned_csv(self, tunedf: "pd.DataFrame") -> "pd.DataFrame":
         tunedf = super()._normalize_tuned_csv(tunedf)
-        # Runtime ignores only flydsl_fallback rows; every other tag is live.
-        if "_tag" in tunedf:
-            tags = tunedf["_tag"].fillna("").astype(str).str.strip()
-            tunedf = tunedf[tags.ne("flydsl_fallback")]
         for column in self.columns:
             if column not in tunedf:
                 tunedf[column] = "" if column.startswith("kernelName") else 0
@@ -10025,7 +10077,12 @@ class Mxfp4FlydslTuner(FmoeTuner):
         valid = results[(times > 0) & (times < self.INF_TIME)]
         invalid = results[~results.index.isin(valid.index)]
         self.failed = pd.concat([self.failed, invalid], ignore_index=True)
+        # The rows FlyDSL falls back to share the keys of the rows tuned here.
+        fallback = _flydsl_fallback_rows(old_tunedf)
+        kept, old_tunedf = old_tunedf[fallback], old_tunedf[~fallback]
         resultdf = self._normalize_tuned_csv(self.update_tunedf(old_tunedf, valid))
+        if not kept.empty:
+            resultdf = pd.concat([resultdf, kept], ignore_index=True)
         # The updated row is the first per key; drop rows it made unreachable.
         self._drop_superseded_rows(resultdf, self.keys).to_csv(file, index=False)
         self._write_v2_power_copy(file)

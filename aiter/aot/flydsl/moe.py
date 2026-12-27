@@ -226,6 +226,7 @@ def _variants(row: dict) -> list[dict]:
         DEFAULT_SITUV2_BETA,
         DEFAULT_SITUV2_LINEAR_BETA,
         GateMode,
+        supports_gptoss_a16w4,
     )
     from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
 
@@ -238,7 +239,18 @@ def _variants(row: dict) -> list[dict]:
             clamps.append(False)
     else:
         gate_modes = [_caller_gate_mode(row)]
-        if _is_mxfp4_kname(row["kernelName1"]):
+        if _is_mxfp4_kname(row["kernelName1"]) or (
+            _name(row["act_type"]) == "Swiglu"
+            and supports_gptoss_a16w4(
+                job_arch(row),
+                _int(row["model_dim"]),
+                _int(row["inter_dim"]),
+                _int(row["expert"]),
+                _int(row["topk"]),
+                row["kernelName1"],
+                row["kernelName2"],
+            )
+        ):
             layouts = (GateMode.SEPARATED, GateMode.INTERLEAVE)
             gate_modes += [mode for mode in layouts if mode not in gate_modes]
         biases = ["none"]
@@ -276,6 +288,26 @@ def _variants(row: dict) -> list[dict]:
     ]
 
 
+def _gptoss_zero_pad_variants(shape: dict, variants: list[dict]) -> list[dict]:
+    """Interleaved GPT-OSS calls with the pads of the real checkpoint (2880 wide,
+    split over TP1, TP2 and TP8). Their kernels drop the padding's weight loads."""
+    from aiter.ops.flydsl.moe_common import GateMode, supports_gptoss_a16w4
+
+    if _name(shape["act_type"]) != "Swiglu" or not supports_gptoss_a16w4(
+        job_arch(shape),
+        *(_int(shape[key]) for key in ("model_dim", "inter_dim", "expert", "topk")),
+        shape["kernelName1"],
+        shape["kernelName2"],
+    ):
+        return []
+    inter_pad = {3072: "192", 1536: "96", 512: "152"}[_int(shape["inter_dim"])]
+    return [
+        dict(v, hidden_pad="192", intermediate_pad=inter_pad)
+        for v in variants
+        if v["gate_mode"] == GateMode.INTERLEAVE.value and "intermediate_pad" not in v
+    ]
+
+
 def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
     """One job per (row, replayed token count, caller-side variant)."""
     csv_path = os.path.abspath(csv_path)
@@ -283,10 +315,17 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
             tag = (row.get("_tag") or "").strip()
-            # The runtime drops these rows when it loads the table (a replaced
-            # row of the swiglu_limit table is `swiglu_limit=N;flydsl_fallback`).
-            if tag == "flydsl_fallback" or tag.endswith(";flydsl_fallback"):
+            # A replaced A4W4 pair still runs its FlyDSL first stage when
+            # the caller requests the old sort tile. CK-only pairs need no replay.
+            sort_tile = -1
+            if tag.endswith(";flydsl_fallback"):
                 continue
+            if tag == "flydsl_fallback":
+                if not (row.get("kernelName1") or "").startswith(
+                    "flydsl_moe1_afp4_wfp4_"
+                ):
+                    continue
+                sort_tile = _int(row["block_m"])
             if not _reaches_flydsl(row):
                 continue
             # A row tuned with a swiglu_limit serves only callers that pass it.
@@ -306,13 +345,25 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
                 continue
             shape = {field: (row.get(field) or "").strip() for field in _ROW_FIELDS}
             label = f"{shape['kernelName1'] or '-'} | {shape['kernelName2'] or '-'}"
-            for index, variant in enumerate(_variants(shape)):
+            variants = _variants(shape)
+            # TP8 and TP1 keep whole 128-column padding blocks. Compile
+            # their shortened GEMM1 and GEMM2 loops as well.
+            if (
+                shape["kernelName1"].startswith("flydsl_moe1_abf16_wfp4_bf16_")
+                and _name(shape["act_type"]) == "Swiglu"
+                and _int(shape["inter_dim"]) in (512, 3072)
+                and not _int(shape["intermediate_pad"])
+            ):
+                variants += [dict(v, intermediate_pad="128") for v in variants]
+            variants += _gptoss_zero_pad_variants(shape, variants)
+            for index, variant in enumerate(variants):
                 for m in _token_points(_int(shape["token"]), edges):
                     jobs.append(
                         {
                             **shape,
                             **variant,
                             "csv_path": csv_path,
+                            "block_size_M": sort_tile,
                             "swiglu_limit": swiglu_limit,
                             "m": m,
                             "primary": index == 0,
@@ -386,7 +437,9 @@ def _caller_inputs(job: dict) -> dict:
         w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
         if q_dtype_a in (dtypes.bf16, dtypes.fp16, dtypes.fp8):
             a8w4_gfx942 = _is_a8w4_gfx942(job)
-            gate_up = q_dtype_a == dtypes.fp8 and not a8w4_gfx942
+            gate_up = (q_dtype_a == dtypes.fp8 and not a8w4_gfx942) or (
+                q_dtype_a == dtypes.bf16 and job["gate_mode"] == "interleave"
+            )
             w1 = shuffle_weight_a16w4(w1, 16, gate_up)
             w1_scale = shuffle_scale_a16w4(w1_scale, experts, gate_up)
             w2 = shuffle_weight_a16w4(w2, 16, False)
@@ -518,6 +571,7 @@ def _replay(job: dict) -> None:
     # opt-in env modes, and every tuned row must stay reachable.
     _fused_moe_impl(
         **common,
+        block_size_M=job.get("block_size_M", -1),
         beta=job["beta"],
         linear_beta=job["linear_beta"],
         swiglu_limit=job.get("swiglu_limit"),

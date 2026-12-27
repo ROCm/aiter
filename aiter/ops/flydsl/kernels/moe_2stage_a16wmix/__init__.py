@@ -142,6 +142,33 @@ def _check_shared(device, **tensors):
 # compile with moe_kernels.py's AOT/runtime direct calls.
 
 
+def _bias_ptr(bias, shape, device):
+    if bias is None:
+        return ()
+    if (
+        bias.shape != shape
+        or bias.dtype != torch.float32
+        or bias.device != device
+        or not bias.is_contiguous()
+    ):
+        raise ValueError(f"expected contiguous FP32 expert bias {shape} on {device}")
+    return (bias.data_ptr(),)
+
+
+def _zero_pad_kw(zero_pad, skipped_n=0):
+    """Compile arguments of the ``(n, k)`` zero-weight padding, rounded down like CK
+    Tile (64 columns, 128 K): the weights of the remainder are still read.
+    A whole-tile skip already drops the last ``skipped_n`` columns."""
+    if not zero_pad:
+        return {}
+    pad_n, pad_k = zero_pad[0] // 64 * 64, zero_pad[1] // 128 * 128
+    kw = {
+        "zero_pad_n": pad_n if pad_n > skipped_n else 0,
+        "zero_pad_k": pad_k,
+    }
+    return {name: pad for name, pad in kw.items() if pad}
+
+
 def flydsl_a16w4_gemm1(
     *,
     a_bf16,
@@ -175,6 +202,9 @@ def flydsl_a16w4_gemm1(
     activation_bf16=False,
     prefetch=1,
     stream=None,
+    bias=None,
+    inter_pad=0,
+    zero_pad=None,
     fused_shared_w1=None,
     shared_inter_bf16=None,
     shared_tile_n=None,
@@ -182,6 +212,7 @@ def flydsl_a16w4_gemm1(
     shared_tile_k=None,
     shared_k_wave=None,
     fused_shared_w1_scale=None,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 fused stage1: gate+up GEMM + SiLU -> bf16 intermediate.
 
@@ -201,6 +232,7 @@ def flydsl_a16w4_gemm1(
     Tile config: ``tile_m/n/k`` -> BM/TILE_N/TILE_K, ``waves_per_eu`` ->
     rocdl.waves_per_eu, ``b_nt`` -> W-load cache modifier (0=cached, 2=nt),
     ``xcd_swizzle`` -> XCD/HBM grid remap, ``k_wave`` -> intra-block slice-K ({1,2,4}).
+    ``a_read_barrier`` -> the scheduling barrier after the A LDS reads (gfx950 bf16 W).
     ``k_batch``/``gate_mode`` accepted for parity (only k_batch=1/separated supported).
     Tiles are CSV/registry-driven and always supplied by the caller; ``b_nt`` is
     the W-load cache modifier (0=cached, 2=nt), taken as-is (nt when unset).
@@ -277,6 +309,7 @@ def flydsl_a16w4_gemm1(
         shared_tiles = a16w4_shared_tiles(
             shared_tile_m or BM, n_tokens=n_tokens, N=D_INTER, shared_tile_n=sh_tn
         )
+    bias_ptr = _bias_ptr(bias, (NE, 2 * D_INTER), a_bf16.device)
     launch = compile_gemm1_a16w4_port(
         BM=BM,
         D_HIDDEN=D_HIDDEN,
@@ -296,6 +329,10 @@ def flydsl_a16w4_gemm1(
         activation_bf16=activation_bf16,
         rocm_arch=str(get_rocm_arch()),
         prefetch=prefetch,
+        **({"has_bias": True} if bias_ptr else {}),
+        **({"inter_pad": inter_pad} if inter_pad else {}),
+        **_zero_pad_kw(zero_pad, inter_pad),
+        **({"a_read_barrier": True} if a_read_barrier else {}),
         **_shared_kw(
             sh_tn,
             shared_tile_m=shared_tile_m,
@@ -307,7 +344,7 @@ def flydsl_a16w4_gemm1(
     max_m_blocks = int(sorted_expert_ids.numel())
     grid = gemm1_a16w4_grid(
         BM,
-        INTER=D_INTER,
+        INTER=D_INTER - inter_pad,
         TILE_N=TILE_N,
         max_m_blocks=max_m_blocks,
         shared_tiles=shared_tiles,
@@ -349,6 +386,7 @@ def flydsl_a16w4_gemm1(
         float(swiglu_limit),
         inter_sorted_bf16.data_ptr(),
         *shared_ptrs,
+        *bias_ptr,
         torch.cuda.current_stream() if stream is None else stream,
     )
     return inter_sorted_bf16
@@ -383,6 +421,9 @@ def flydsl_a16w4_gemm2(
     epilog="atomic",
     use_valid_token_count=False,
     stream=None,
+    bias=None,
+    inter_pad=0,
+    zero_pad=None,
     reuse_lds=None,
     shared_inter_bf16=None,
     fused_shared_w2=None,
@@ -390,6 +431,7 @@ def flydsl_a16w4_gemm2(
     shared_tile_m=None,
     shared_tile_k=None,
     fused_shared_w2_scale=None,
+    a_read_barrier=False,
 ):
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
     D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
@@ -397,7 +439,8 @@ def flydsl_a16w4_gemm2(
     Tile config: ``tile_m/n/k`` -> BM/TILE_N/TILE_K, ``waves_per_eu`` ->
     rocdl.waves_per_eu, ``b_nt`` -> W-load cache modifier, ``xcd_swizzle`` -> XCD/HBM
     grid remap. ``k_batch`` for parity (must be 1). ``b_nt`` is the W-load cache
-    modifier (0=cached, 2=nt), taken as-is (cached when unset).
+    modifier (0=cached, 2=nt), taken as-is (cached when unset). ``a_read_barrier`` ->
+    the scheduling barrier after the A LDS reads (gfx950 bf16 W).
 
     ``reuse_lds`` sizes the atomic-epilogue LDS as max(A tile, f32 scratch), which
     the kernel already overlaps after the K-loop barrier, instead of their sum.
@@ -462,6 +505,7 @@ def flydsl_a16w4_gemm2(
         shared_tiles = a16w4_shared_tiles(
             shared_tile_m or BM, n_tokens=M_logical, N=D_HIDDEN, shared_tile_n=sh_tn
         )
+    bias_ptr = _bias_ptr(bias, (NE, D_HIDDEN), inter_sorted_bf16.device)
     launch = compile_gemm2_a16w4_port(
         BM=BM,
         NE=NE,
@@ -480,6 +524,11 @@ def flydsl_a16w4_gemm2(
         topk=topk,
         reuse_lds=reuse_lds,
         use_valid_token_count=use_valid_token_count,
+        **({"has_bias": True} if bias_ptr else {}),
+        **({"inter_pad": inter_pad} if inter_pad else {}),
+        # inter_pad already skips the K blocks that CK Tile drops.
+        **_zero_pad_kw(zero_pad and (zero_pad[0], 0)),
+        **({"a_read_barrier": True} if a_read_barrier else {}),
         **_shared_kw(
             sh_tn,
             shared_tile_m=shared_tile_m,
@@ -519,6 +568,7 @@ def flydsl_a16w4_gemm2(
         int(grid),
         flat_out.data_ptr(),
         *shared_ptrs,
+        *bias_ptr,
         torch.cuda.current_stream() if stream is None else stream,
     )
     return flat_out
