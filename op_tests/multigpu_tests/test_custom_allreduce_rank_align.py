@@ -39,7 +39,8 @@ A route whose path is not built on this GPU or world size is skipped with a
 warning (for example fly_pull off gfx950 TP4).
 
 Arguments:
-  default  One world size, the largest that fits (8 on gfx9), every route.
+  default  One world size, the largest that fits (8 on gfx9), every route;
+           the pull routes at 4, the only size their engine takes.
   --full   Every world size of 2, 4 and 8 that fits.
   -t / -r  The world sizes and routes to run.
 """
@@ -377,6 +378,9 @@ ROUTES = {
     "fly_pull": (FLY, route_fly_pull),
     "fly_pull_stream": (FLY, route_fly_pull_stream),
 }
+# The only world size these routes' engine takes. The default run uses it for them:
+# at the largest size that fits (8 on the CI runner) they would always skip.
+ONLY_TP = {"fly_pull": 4, "fly_pull_stream": 4}
 
 
 def _worker(route, tp, rank):
@@ -443,6 +447,8 @@ if __name__ == "__main__":
     parser.add_argument("-r", "--route", nargs="+", choices=list(ROUTES))
     args = parser.parse_args()
     tps, _ = resolve_multigpu_args(args, gfx)
+    default = not (args.tp or args.full)
     for tp in tps:
         for route in args.route or list(ROUTES):
-            print(f"{route} TP{tp}: {test_rank_align(route, tp)}", flush=True)
+            size = min(tp, ONLY_TP.get(route, tp)) if default else tp
+            print(f"{route} TP{size}: {test_rank_align(route, size)}", flush=True)
