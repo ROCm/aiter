@@ -40,6 +40,18 @@ from .base import (
 )
 
 
+def _padded_rows(config: MegaMoEConfig, recv_bound: int, tile_m: int) -> int:
+    """Row budget including per-expert padding, for either the arena or a step."""
+    from ..compact_plan import compact_row_capacity
+
+    return compact_row_capacity(
+        max_recv=recv_bound,
+        topk=config.topk,
+        experts_per_rank=config.experts_per_rank,
+        tile_m=tile_m,
+    )
+
+
 def _compact_gemm_align_m(
     config: "MegaMoEConfig", recv_bound: int | None = None
 ) -> int:
@@ -191,7 +203,6 @@ def _s1f_plan_lds_tile(
         compact_plan_blocks,
         compact_plan_lds_bytes,
         compact_plan_lds_limit,
-        compact_row_capacity,
     )
     from ..s1f_ctl import _S1F_VARIANTS, read_s1f_mode
     from ..s1f_stage1 import s1f_flag_m
@@ -209,12 +220,7 @@ def _s1f_plan_lds_tile(
     # rank capacity both bound; the plan runs compact_plan_blocks(routes) groups.
     step_tokens = max(1, min(int(config.max_tokens_per_rank), int(bound)))
     max_blocks = compact_plan_blocks(step_tokens * topk)
-    cap = compact_row_capacity(
-        max_recv=config.max_recv,
-        topk=topk,
-        experts_per_rank=epr,
-        tile_m=max(_S1F_VARIANTS),
-    )
+    cap = _padded_rows(config, config.max_recv, max(_S1F_VARIANTS))
     limit = compact_plan_lds_limit()
     need = 0
     tile_m = int(tile_m)
@@ -266,7 +272,7 @@ _MAX_PLAN_THREADS = 1024
 class _CompactGeometry:
     """The compact dispatch's row geometry, sized for the arena's capacity bucket."""
 
-    tile_m: int  # the capacity bucket's GEMM tile; each step clamps to it
+    tile_m: int  # alignment used to size the arena; fallback for wider steps
     cap: int  # recv rows the arena holds
     wire_row: int  # payload, then its e8m0 row, 128 B aligned
     hist_stride: int
@@ -274,18 +280,13 @@ class _CompactGeometry:
 
     @classmethod
     def of(cls, config: MegaMoEConfig, tile_m: int | None = None):
-        from ..compact_plan import compact_hist_stride, compact_row_capacity
+        from ..compact_plan import compact_hist_stride
 
         tile = _compact_gemm_align_m(config) if tile_m is None else tile_m
         max_routes = config.max_tokens_per_rank * config.topk
         return cls(
             tile_m=tile,
-            cap=compact_row_capacity(
-                max_recv=config.max_recv,
-                topk=config.topk,
-                experts_per_rank=config.experts_per_rank,
-                tile_m=tile,
-            ),
+            cap=_padded_rows(config, config.max_recv, tile),
             wire_row=_align_up(
                 config.dispatch_token_nbytes + config.dispatch_scale_nbytes, 128
             ),
@@ -813,23 +814,22 @@ class _CompactDispatch(_Dispatch):
         return int(recv_token_bound)
 
     def _step_for(self, recv_bound: int) -> _CompactStep:
-        from ..compact_plan import compact_row_capacity
-
         config, geo = self.config, self.compact
         bound = max(1, min(int(recv_bound), config.max_recv))
         tile_m, tile_m2, m_warp2, b_th, as_pro = _compact_gemm_tiles(
             config, recv_bound=bound
         )
-        # The arena holds rows for the capacity tile, and the CSV tiles are not
-        # monotonic in the token bucket, so a smaller bound can still name a
-        # wider tile. Clamping keeps every step inside the allocated rows.
-        align_m = min(max(tile_m, tile_m2), geo.tile_m)
-        rows = compact_row_capacity(
-            max_recv=bound,
-            topk=config.topk,
-            experts_per_rank=config.experts_per_rank,
-            tile_m=align_m,
-        )
+
+        # A smaller batch can use a wider tile without growing the arena.
+        align_m = max(tile_m, tile_m2)
+        rows = _padded_rows(config, bound, align_m)
+        if align_m > geo.tile_m:
+            fits_arena = rows <= geo.cap and geo.cap % align_m == 0
+            tiles_compatible = align_m % min(tile_m, tile_m2) == 0
+            if not (fits_arena and tiles_compatible):
+                align_m = geo.tile_m
+                rows = _padded_rows(config, bound, align_m)
+
         # fused_moe clamps both GEMM tiles to the plan alignment.
         tile_m2 = min(tile_m2, align_m)
         return _CompactStep(

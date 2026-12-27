@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Default stream handle selection must preserve explicit streams and ordering."""
+"""Grouped GEMM stream ordering and graph replay."""
 
 import ctypes
 import importlib
@@ -98,6 +98,122 @@ def test_device_and_thread_local_handles():
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert all(pool.map(worker, range(2)))
+
+
+def test_fold_m128_graph_rebuilds_pairs_from_live_ends():
+    """Replay both projections without recapture, including an odd physical start."""
+    _gpu()
+    from aiter.test_common import checkAllclose
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(47)
+    capacity, experts, width, pitch = 2048, 5, 1024, 768
+
+    def random_bytes(shape, lo=0, hi=256):
+        return torch.randint(
+            lo, hi, shape, dtype=torch.uint8, device=device, generator=gen
+        )
+
+    # Generate bytes directly in the packed layout. Vary every scale, including
+    # those in the pitched A1 view, so a shifted M128 group cannot go unnoticed.
+    wire = random_bytes((capacity, pitch))
+    a1 = wire[:, : width // 2]
+    sa1 = wire[:, width // 2 : width // 2 + width // 32]
+    sa1.copy_(random_bytes(sa1.shape, 123, 126))
+    w1, w2 = [random_bytes((experts, n, width // 2)) for n in (2 * width, width)]
+    sw1, sw2 = [
+        random_bytes((experts, n, width // 32), 120, 123) for n in (2 * width, width)
+    ]
+    ends = torch.zeros(experts, device=device, dtype=torch.int32)
+
+    def buffers():
+        return (
+            torch.empty_like(a1, memory_format=torch.contiguous_format),
+            torch.empty((capacity, width // 32), device=device, dtype=torch.uint8),
+            torch.empty((capacity, width), device=device, dtype=torch.bfloat16),
+        )
+
+    def project(dst, fold):
+        mid, scales, out = dst
+        options = {
+            "n_experts": experts,
+            "contiguous_m": capacity,
+            "K": width,
+            "tile_m": 128,
+            "a_is_fp4": 1,
+            "persistent_workers": 8,
+            "waves_per_tensor_tdm": 4,
+            "next_stage_prefetch": 1,
+            "fold_m128": fold,
+        }
+        gm.flydsl_grouped_gemm_a8w4_masked(
+            mid,
+            a1,
+            w1,
+            sa1,
+            sw1,
+            ends,
+            N=2 * width,
+            stage1_act=1,
+            stage1_quant_out=1,
+            quant_scale=scales,
+            quant_wmma_rep=8,
+            row_major_ascale=1,
+            a_row_stride_bytes=pitch,
+            a_scale_row_stride_bytes=pitch,
+            swiglu_limit=10.0,
+            **options,
+        )
+        gm.flydsl_grouped_gemm_a8w4_masked(
+            out,
+            mid,
+            w2,
+            scales,
+            sw2,
+            ends,
+            N=width,
+            **options,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        reference, actual = buffers(), buffers()
+        project(reference, False)
+        project(actual, True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            project(actual, True)
+        for counts in (
+            (1, 0, 257, 129, 128),
+            (256, 0, 129, 256, 0),
+            (0, 17, 1, 0, 128),
+            (0, 0, 0, 0, 0),
+        ):
+            pos, limits = 0, []
+            for count in counts:
+                limits.append(pos + count)
+                pos += (count + 127) // 128 * 128
+            ends.copy_(torch.tensor(limits, device=device, dtype=torch.int32))
+            for mid, scales, out in (reference, actual):
+                mid.fill_(0xA5)
+                scales.fill_(0xA5)
+                out.fill_(float("nan"))
+            project(reference, False)
+            graph.replay()
+            # Check the full capacity, including untouched padding and scale bytes.
+            assert torch.isfinite(actual[2][:, 0]).sum().item() == sum(counts)
+            for result, expected in zip(actual, reference):
+                assert (
+                    checkAllclose(
+                        result.view(torch.uint8),
+                        expected.view(torch.uint8),
+                        atol=0,
+                        rtol=0,
+                    )
+                    == 0
+                )
+    torch.cuda.current_stream().wait_stream(stream)
 
 
 @pytest.mark.parametrize("data_format", ["a4w4", "a8w4"])
