@@ -27,6 +27,7 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
         "HAS_WEIGHT",
         "HAS_BIAS",
         "RMS_NORM",
+        "BROADCAST_GATE",
         "num_warps",
         "waves_per_eu",
     ],
@@ -64,6 +65,7 @@ def _store_residual_tile(
     BLOCK_N: tl.constexpr,
     HAS_GATE: tl.constexpr,
     ROUND_INTERMEDIATE: tl.constexpr,
+    BROADCAST_GATE: tl.constexpr,
 ):
     mask = row_mask[:, None] & col_mask[None, :]
     residual = tl.load(
@@ -77,18 +79,23 @@ def _store_residual_tile(
         other=0.0,
     ).to(tl.float32)
     if HAS_GATE:
-        gate = _gather_indexed_rows(
-            gate_ptr,
-            stride_gate_row,
-            idx,
-            first,
-            uniform,
-            cols,
-            row_mask,
-            col_mask,
-            BLOCK_M,
-            BLOCK_N,
-        )
+        if BROADCAST_GATE:
+            gate = tl.load(gate_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)[
+                None, :
+            ]
+        else:
+            gate = _gather_indexed_rows(
+                gate_ptr,
+                stride_gate_row,
+                idx,
+                first,
+                uniform,
+                cols,
+                row_mask,
+                col_mask,
+                BLOCK_M,
+                BLOCK_N,
+            )
         x = gate * x
         if ROUND_INTERMEDIATE:
             # The eager `residual + gate[idx] * x` stores the product before
@@ -126,6 +133,7 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
     SINGLE_TILE: tl.constexpr,
     HAS_GATE: tl.constexpr,
     ROUND_INTERMEDIATE: tl.constexpr,
+    BROADCAST_GATE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     RMS_NORM: tl.constexpr,
@@ -133,6 +141,7 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
     """h[m]   = residual[m] + gate[idx[m]] * x[m]          (gate = 1 without HAS_GATE)
     out[m] = norm(h[m]) * (1 + scale[idx[m]]) + shift[idx[m]]
 
+    With BROADCAST_GATE, all rows use the same gate vector and skip modulation.
     One program owns BLOCK_M rows. The first pass computes h tile by tile,
     stores it (rounded to the output dtype, as the unfused residual stream is)
     and accumulates the LayerNorm or RMSNorm statistics of the stored values. The second
@@ -146,9 +155,12 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
     # M * N can exceed the int32 range for long sequences.
     rows64 = rows.to(tl.int64)
 
-    idx, first, uniform = _load_block_indices(
-        idx_ptr, row_block, rows, row_mask, BLOCK_M
-    )
+    if BROADCAST_GATE:
+        idx, first, uniform = None, None, None
+    else:
+        idx, first, uniform = _load_block_indices(
+            idx_ptr, row_block, rows, row_mask, BLOCK_M
+        )
 
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < N
@@ -172,6 +184,7 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
         BLOCK_N,
         HAS_GATE,
         ROUND_INTERMEDIATE,
+        BROADCAST_GATE,
     )
     h0 = h.to(tl.float32)
     if RMS_NORM:
@@ -214,6 +227,7 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
                 BLOCK_N,
                 HAS_GATE,
                 ROUND_INTERMEDIATE,
+                BROADCAST_GATE,
             )
             if RMS_NORM:
                 # Masked columns are zero in the stored residual tile.
@@ -255,31 +269,34 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
         if HAS_BIAS:
             b = tl.load(b_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
             normed = normed + b[None, :]
-        scale = _gather_indexed_rows(
-            scale_ptr,
-            stride_scale_row,
-            idx,
-            first,
-            uniform,
-            cols,
-            row_mask,
-            col_mask,
-            BLOCK_M,
-            BLOCK_N,
-        )
-        shift = _gather_indexed_rows(
-            shift_ptr,
-            stride_shift_row,
-            idx,
-            first,
-            uniform,
-            cols,
-            row_mask,
-            col_mask,
-            BLOCK_M,
-            BLOCK_N,
-        )
-        out = normed * (1.0 + scale) + shift
+        if BROADCAST_GATE:
+            out = normed
+        else:
+            scale = _gather_indexed_rows(
+                scale_ptr,
+                stride_scale_row,
+                idx,
+                first,
+                uniform,
+                cols,
+                row_mask,
+                col_mask,
+                BLOCK_M,
+                BLOCK_N,
+            )
+            shift = _gather_indexed_rows(
+                shift_ptr,
+                stride_shift_row,
+                idx,
+                first,
+                uniform,
+                cols,
+                row_mask,
+                col_mask,
+                BLOCK_M,
+                BLOCK_N,
+            )
+            out = normed * (1.0 + scale) + shift
         tl.store(
             out_ptr + rows64[:, None] * stride_out_row + cols[None, :],
             out.to(out_ptr.dtype.element_ty),

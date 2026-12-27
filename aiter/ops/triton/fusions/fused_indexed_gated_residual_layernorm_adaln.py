@@ -17,9 +17,9 @@ def fused_indexed_gated_residual_layernorm_adaln(
     residual: torch.Tensor,
     x: torch.Tensor,
     gate: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
+    shift: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+    indices: torch.Tensor | None = None,
     eps: float = 1e-6,
     weight: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
@@ -45,12 +45,16 @@ def fused_indexed_gated_residual_layernorm_adaln(
     ``indices[m]`` to the sample of token m; for a per-frame one [B, F, 1, N],
     flatten it to [B * F, N] and index the frame of token m.
 
+    For LayerScale, pass a vector gate [N] and omit indices, shift and scale.
+    The kernel uses that gate for all rows and returns norm(h) without adaLN.
+
     Key parameters:
-    - residual: [M, N] residual stream, bf16 or fp16
-    - x: [M, N] branch output, same dtype as residual
-    - gate: [G, N] gate table, one row per index value, or None for a gate of 1
-    - shift, scale: [G, N] modulation tables, same dtype as residual
-    - indices: [M] int32/int64, one table row per token
+    - residual: [M, N] residual stream, bf16, fp16 or fp32
+    - x: [M, N] branch output, same dtype as residual or fp16/bf16 for fp32 residual
+    - gate: [G, N] table, None for a gate of 1, or a contiguous [N] LayerScale
+      vector. The gate has the same dtype as residual.
+    - shift, scale: [G, N] tables in the residual dtype. Omit both for LayerScale.
+    - indices: [M] int32/int64, one table row per token. Omit for LayerScale.
     - eps: normalization epsilon
     - weight: optional [N] gain for either norm
     - bias: optional [N] offset for LayerNorm only
@@ -58,8 +62,8 @@ def fused_indexed_gated_residual_layernorm_adaln(
     - out: optional [M, N] destination of the modulated output
     - h_out: optional [M, N] destination of the new residual stream; may be
       ``residual`` (in-place update)
-    - round_intermediate: round ``gate * x`` to the output dtype before the add,
-      like the unfused expression does, trading accuracy for bit-comparability
+    - round_intermediate: round the gated product to the residual dtype before
+      the add and disable fused multiply-add.
 
     h is rounded to the output dtype, as the unfused residual stream is, and the
     normalization statistics are of the rounded values, in fp32.
@@ -73,31 +77,46 @@ def fused_indexed_gated_residual_layernorm_adaln(
     _LOGGER.info(
         "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN: residual=%s table=%s idx=%s",
         tuple(residual.shape),
-        tuple(scale.shape),
-        tuple(indices.shape),
+        tuple(scale.shape) if scale is not None else None,
+        tuple(indices.shape) if indices is not None else None,
     )
     assert not rms_norm or bias is None, "RMSNorm does not use bias"
     assert residual.ndim == 2, f"residual must be 2-D, got {tuple(residual.shape)}"
     assert residual.dtype in (
         torch.bfloat16,
         torch.float16,
+        torch.float32,
     ), f"unsupported dtype: {residual.dtype}"
     M, N = residual.shape
     assert x.shape == residual.shape, f"x must be [{M}, {N}], got {tuple(x.shape)}"
-    tables = [("shift", shift), ("scale", scale)]
-    if gate is not None:
-        tables.append(("gate", gate))
-    for name, t in tables:
+    broadcast_gate = indices is None
+    if broadcast_gate:
+        assert shift is None and scale is None, "LayerScale has no modulation tables"
+        assert gate is not None and gate.shape == (N,), "expected gate [N]"
+        assert gate.device == residual.device and gate.dtype == residual.dtype
+        assert gate.is_contiguous()
+        tables = []
+    else:
+        assert shift is not None and scale is not None
+        tables = [("shift", shift), ("scale", scale)]
+        if gate is not None:
+            tables.append(("gate", gate))
+        for name, t in tables:
+            assert (
+                t.ndim == 2 and t.shape[1] == N
+            ), f"{name} table must be [G, {N}], got {tuple(t.shape)}"
+        assert shift.shape == scale.shape, "shift and scale must have the same shape"
         assert (
-            t.ndim == 2 and t.shape[1] == N
-        ), f"{name} table must be [G, {N}], got {tuple(t.shape)}"
-    assert shift.shape == scale.shape, "shift and scale must have the same shape"
-    assert (
-        gate is None or gate.shape == shift.shape
-    ), "gate and shift must have the same shape"
-    assert indices.shape == (M,), f"indices must be [{M}], got {tuple(indices.shape)}"
-    assert indices.dtype in (torch.int32, torch.int64), "indices must be int32/int64"
-    assert indices.is_contiguous(), "indices must be contiguous"
+            gate is None or gate.shape == shift.shape
+        ), "gate and shift must have the same shape"
+        assert indices.shape == (
+            M,
+        ), f"indices must be [{M}], got {tuple(indices.shape)}"
+        assert indices.dtype in (
+            torch.int32,
+            torch.int64,
+        ), "indices must be int32/int64"
+        assert indices.is_contiguous(), "indices must be contiguous"
     for name, p in (("weight", weight), ("bias", bias)):
         assert p is None or p.shape == (
             N,
@@ -112,13 +131,20 @@ def fused_indexed_gated_residual_layernorm_adaln(
         out = torch.empty_like(residual)
     if h_out is None:
         h_out = torch.empty_like(residual)
-    operands = [("x", x), ("out", out), ("h_out", h_out)] + tables
-    for name, t in operands:
+    if residual.dtype == torch.float32:
+        assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    else:
+        assert x.dtype == residual.dtype, f"x must be {residual.dtype}"
+    outputs = [("out", out), ("h_out", h_out)]
+    for name, t in outputs + tables:
         assert t.dtype == residual.dtype, f"{name} must be {residual.dtype}"
-    for name, t in (("out", out), ("h_out", h_out)):
+    operands = [("x", x)] + outputs + tables
+    for name, t in outputs:
         assert t.shape == residual.shape, f"{name} must be [{M}, {N}]"
     assert residual.is_cuda, "residual must be a CUDA tensor"
-    for name, t in operands + [("indices", indices)]:
+    if indices is not None:
+        assert indices.device == residual.device
+    for name, t in operands:
         assert t.device == residual.device, f"{name} must be on {residual.device}"
     for name, t in [("residual", residual)] + operands:
         assert N <= 1 or t.stride(1) == 1, f"{name} must have unit stride along N"
@@ -159,8 +185,8 @@ def fused_indexed_gated_residual_layernorm_adaln(
         h_out.stride(0),
         out.stride(0),
         0 if gate is None else gate.stride(0),
-        shift.stride(0),
-        scale.stride(0),
+        0 if shift is None else shift.stride(0),
+        0 if scale is None else scale.stride(0),
         eps,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
@@ -170,6 +196,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
         HAS_WEIGHT=weight is not None,
         HAS_BIAS=bias is not None,
         RMS_NORM=rms_norm,
+        BROADCAST_GATE=broadcast_gate,
         **config,
         # With fusion the compiler may contract the rounded product back into an
         # fma, which silently drops round_intermediate.

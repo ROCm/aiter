@@ -5,6 +5,8 @@
 Time the fused DiT block transition against two Triton calls where available.
 Use --rms-norm -G 9 -M 4144 -N 5376 for MiniMax-H3. --round-intermediate rounds the
 gated product before the residual add in both providers.
+Use --layer-scale --rms-norm -M 7710 -N 2048 for the H3 VAE. Compare with
+compiled PyTorch on an fp32 residual and an fp16 branch.
 """
 
 import functools
@@ -36,7 +38,9 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
 from op_tests.triton_tests.fusions.test_fused_indexed_gated_residual_layernorm_adaln import (
+    layer_scale_reference,
     make,
+    make_layer_scale,
 )
 
 try:
@@ -47,7 +51,9 @@ except ImportError:
     fused_layernorm_indexed_adaln = None
 
 
-def _providers(rms_norm):
+def _providers(rms_norm, layer_scale=False):
+    if layer_scale:
+        return ("fused", "compiled")
     if rms_norm or fused_layernorm_indexed_adaln is not None:
         return ("fused", "two_kernels")
     return ("fused",)
@@ -108,15 +114,39 @@ def _two_kernels_fn(residual, x, gate, shift, scale, indices, *, weight=None, ro
 _FNS = {"fused": _fused_fn, "two_kernels": _two_kernels_fn}
 
 
-def bench_fn_impl(bencher, M, N, provider, metric, args):
-    gen = functools.partial(_generate_pool_inputs, M, N, args)
-    keys = _OUT_VAL_KEYS + (["weight"] if args.rms_norm else [])
-    rot_bufs = bencher.build_pool([gen], [keys])
-    mem = _ARRAYS[provider] * M * N * rot_bufs[0]["residual"].element_size()
-
-    ms = bencher.bench(
-        functools.partial(_FNS[provider], rounded=args.round_intermediate)
+def _layer_scale_fn(residual, x, gate, weight, *, rms_norm):
+    return fused_indexed_gated_residual_layernorm_adaln(
+        residual, x, gate, weight=weight, rms_norm=rms_norm, eps=1e-5
     )
+
+
+def bench_fn_impl(bencher, M, N, provider, metric, args):
+    if args.layer_scale:
+        gen = functools.partial(make_layer_scale, M, N, torch.float16, "cuda")
+        keys = ["residual", "x", "gate", "weight"]
+        rot_bufs = bencher.build_pool([gen], [keys])
+        fn = (
+            _layer_scale_fn
+            if provider == "fused"
+            else torch.compile(layer_scale_reference, fullgraph=True)
+        )
+        call = functools.partial(fn, rms_norm=args.rms_norm)
+        # Count the branch, the residual and the two outputs.
+        mem = (
+            M
+            * N
+            * (
+                rot_bufs[0]["x"].element_size()
+                + 3 * rot_bufs[0]["residual"].element_size()
+            )
+        )
+    else:
+        gen = functools.partial(_generate_pool_inputs, M, N, args)
+        keys = _OUT_VAL_KEYS + (["weight"] if args.rms_norm else [])
+        rot_bufs = bencher.build_pool([gen], [keys])
+        mem = _ARRAYS[provider] * M * N * rot_bufs[0]["residual"].element_size()
+        call = functools.partial(_FNS[provider], rounded=args.round_intermediate)
+    ms = bencher.bench(call)
     if metric == "time":
         return ms * 1000  # us
     if metric == "bandwidth":
@@ -126,12 +156,16 @@ def bench_fn_impl(bencher, M, N, provider, metric, args):
 
 def run_benchmark(args):
     providers = (
-        _providers(args.rms_norm) if args.provider == "all" else (args.provider,)
+        _providers(args.rms_norm, args.layer_scale)
+        if args.provider == "all"
+        else (args.provider,)
     )
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
     line_vals = [f"{p}_{m}" for m in metrics for p in providers]
     if args.M:
         x_vals = [(args.M, args.N)]
+    elif args.layer_scale:
+        x_vals = [(m, args.N or 2048) for m in (1285, 7710, 10280)]
     elif args.N:
         x_vals = [(m, args.N) for m, _ in _SHAPES]
     else:
@@ -155,7 +189,11 @@ def run_benchmark(args):
         plot_name=get_caller_name_no_ext()
         + ("_rms" if args.rms_norm else "")
         + ("_rounded" if args.round_intermediate else "")
-        + ("_scattered" if args.scattered else "_runs"),
+        + (
+            "_layer_scale"
+            if args.layer_scale
+            else "_scattered" if args.scattered else "_runs"
+        ),
         args={},
     )
 
@@ -173,6 +211,11 @@ def run_benchmark(args):
 
 def parse_args():
     parser = get_parser(kernel_name="fused indexed gated residual layernorm adaln")
+    parser.add_argument(
+        "--layer-scale",
+        action="store_true",
+        help="Use a channel gate, fp16 branch and fp32 residual",
+    )
     parser.add_argument("--rms-norm", action="store_true", help="Use weighted RMSNorm")
     parser.add_argument(
         "--round-intermediate",
@@ -191,8 +234,8 @@ def parse_args():
         "--provider",
         type=str,
         default="all",
-        choices=["fused", "two_kernels", "all"],
-        help="fused kernel, two-kernel path, or all",
+        choices=["fused", "two_kernels", "compiled", "all"],
+        help="compiled PyTorch is available only for --layer-scale",
     )
     override_parser_action(
         parser,
@@ -229,10 +272,12 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.provider == "two_kernels" and args.provider not in _providers(
-        args.rms_norm
+    if args.layer_scale and (args.G != 1 or args.scattered or args.round_intermediate):
+        raise SystemExit("--layer-scale uses one vector and the default rounding mode")
+    if args.provider != "all" and args.provider not in _providers(
+        args.rms_norm, args.layer_scale
     ):
-        raise SystemExit("The two-kernel LayerNorm provider is unavailable")
+        raise SystemExit(f"Provider {args.provider} is unavailable for this mode")
     if args.M and not args.N:
         raise SystemExit("-M needs -N")
     if args.print_vgpr:
