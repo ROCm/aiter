@@ -182,6 +182,44 @@ CASES = [
           % (r["posts"][0]["body"][:80] if r["posts"] else "")),
      ]),
 
+    # The box serves one review per registered runner agent (RUNNER-SETUP.md section 7), so a
+    # pool of four starts the third in line as soon as ONE lane frees: the wait is one review,
+    # not three. A repo that never set the var keeps today's arithmetic and wording.
+    ("divides the wait by the lanes",
+     dict(busy(1, 2), env={"AITER_REVIEW_LANES": "4"}),
+     lambda r: [
+         (r["ok"] is True, "refused a request a 4-lane box starts within one review"),
+         (len(r["posts"]) == 1 and "50 min" in r["posts"][0]["body"],
+          "did not divide the wait by the lanes: %s"
+          % (r["posts"][0]["body"][:80] if r["posts"] else "")),
+         (len(r["posts"]) == 1 and "up to 4 PRs at a time" in r["posts"][0]["body"],
+          "did not say the box serves 4 at a time: %s"
+          % (r["posts"][0]["body"][:80] if r["posts"] else "")),
+     ]),
+
+    # Ten deep was past the 8 h limit on one lane; on four it is an afternoon, and refusing it
+    # would turn capacity the box has into a queue nobody may ask about.
+    ("a queue the lanes can work through is accepted",
+     dict(busy(1, 9), env={"AITER_REVIEW_LANES": "4"}),
+     lambda r: [
+         (r["ok"] is True, "refused a queue 4 lanes work through in an afternoon"),
+         (len(r["posts"]) == 1 and "queued behind 10" in r["posts"][0]["body"],
+          "did not say how many are ahead: %s"
+          % (r["posts"][0]["body"][:80] if r["posts"] else "")),
+     ]),
+
+    # A repo var is a text box. A typo in the lane count must price the queue as one lane --
+    # the box's real configuration -- rather than as zero lanes, a crash, or a silent refusal.
+    ("falls back to one lane when the lane count is unusable",
+     dict(busy(1, 2), env={"AITER_REVIEW_LANES": "abc"}),
+     lambda r: [
+         (r["ok"] is True, "a typo in the lane count stopped an authorized review"),
+         (len(r["posts"]) == 1 and "2.5 h" in r["posts"][0]["body"],
+          "a typo in the lane count changed the wait: %s"
+          % (r["posts"][0]["body"][:80] if r["posts"] else "")),
+         (any("AITER_REVIEW_LANES" in w for w in r["warnings"]), "swapped the default in silence"),
+     ]),
+
     # A request stuck at the hosted runner says nothing about the box: its gate job never ran,
     # so paging the runner's owner over it would send someone to a healthy box, and refusing
     # it would drop a valid request over a queue the box never saw.
@@ -354,6 +392,14 @@ MUTANTS = [
     ("the wait limit",
      'if eta >= cfg["max_wait_minutes"]:', "if False:",
      "refuses rather than accept a queue it cannot work through"),
+    ("dividing the wait by the lanes",
+     'eta = math.ceil(ahead / cfg["lanes"]) * cfg["avg_minutes"]',
+     'eta = ahead * cfg["avg_minutes"]',
+     "divides the wait by the lanes"),
+    ("reading the lane count",
+     '"lanes": tunable(env, "AITER_REVIEW_LANES", LANES)',
+     '"lanes": 1',
+     "divides the wait by the lanes"),
     ("skipping its own run",
      'if run["id"] == own_run_id:', "if False:",
      "does not count its own run"),

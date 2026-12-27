@@ -17,8 +17,10 @@ import contextlib
 import os
 import io
 import sys
+import time
 import types
 import urllib.parse
+from http.client import HTTPException
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -118,6 +120,18 @@ CASES = [
          (r["polls"] > 1, "stopped watching the moment it saw the box busy"),
      ]),
 
+    # A pool serves one review per registered agent, so a queued job behind a FULL pool is the
+    # normal state the queue gate already quoted an ETA for -- not a dead box.
+    ("stays silent while every lane is busy",
+     {"self_status": QUEUED_FOREVER,
+      "live_runs": [{"id": 220 + i} for i in range(4)],
+      "other_jobs": {220 + i: [{"name": "review", "status": "in_progress"}] for i in range(4)}},
+     lambda r: [
+         (not r["posts"], "paged someone for queueing behind a full pool"),
+         (r["rc"] == 0, "failed the job for queueing behind a full pool"),
+         (any("busy" in m for m in r["notices"]), "did not recognise a full pool as busy"),
+     ]),
+
     # Seeing another review is not a reason to stop watching: the runner can die a minute later,
     # and then this PR sits `queued` with nobody left alive to notice.
     ("alarms when the busy runner dies mid-wait",
@@ -212,6 +226,17 @@ MUTANTS = [
      "pages the override owner when the repo sets one"),
 ]
 
+# The retry lives below the _get/_post seam the behaviour fakes replace, so its guards bite at
+# the transport level: break it in the source and a real-socket check must go red.
+TRANSPORT_MUTANTS = [
+    ("the read retry",
+     "attempts = RETRY_ATTEMPTS if method == \"GET\" else 1", "attempts = 1",
+     "a stalled read is retried, not fatal"),
+    ("the truncated-body catch",
+     "except (OSError, http.client.HTTPException) as e:", "except OSError as e:",
+     "a truncated body is retried, not fatal"),
+]
+
 
 def transport_checks(mod):
     """_get/_post are the one seam the fake above replaces -- and they are hand-written, where
@@ -222,6 +247,7 @@ def transport_checks(mod):
     import threading
 
     seen = []
+    stalls = {"stall-once": 0, "stall-forever": 0, "truncate": 0}
 
     def _lower(headers):   # urllib normalises header names; compare case-insensitively
         return {k.lower(): v for k, v in headers.items()}
@@ -236,21 +262,61 @@ def transport_checks(mod):
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass        # a client that timed out and went away; its thread stays quiet
+
+        def _stall(self, key, every=False):
+            # Sleep past the client's socket timeout (patched small below), so the read the
+            # watchdog is making dies mid-transport -- the exact shape of the 2026-12-04 crash.
+            stalls[key] += 1
+            if every or stalls[key] == 1:
+                time.sleep(1.0)
 
         def do_GET(self):
             seen.append(("GET", self.path, _lower(self.headers), None))
             if self.path.endswith("/boom"):
                 return self._reply(404, {"message": "nope"})
+            if self.path.endswith("/truncate"):
+                # Promise more body than we send, then close: the client's read dies
+                # mid-body with http.client.IncompleteRead -- an HTTPException, not an
+                # OSError -- the same bare-traceback crash as a stall, one layer up.
+                stalls["truncate"] += 1
+                partial = b'{"jobs": [{"name"'
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(partial) + 60))
+                self.end_headers()
+                self.wfile.write(partial)
+                return
+            if self.path.endswith("/stall-once"):
+                self._stall("stall-once")
+            elif self.path.endswith("/stall-forever"):
+                self._stall("stall-forever", every=True)
             self._reply(200, {"jobs": [{"name": "review", "status": "queued"}]})
 
         def do_POST(self):
             n = int(self.headers.get("content-length", 0))
-            seen.append(("POST", self.path, _lower(self.headers),
-                         _json.loads(self.rfile.read(n) or b"{}")))
+            body = _json.loads(self.rfile.read(n) or b"{}")
+            seen.append(("POST", self.path, _lower(self.headers), body))
+            if body.get("body") == "truncate":
+                # A response to a POST can die mid-body too, and _post's guard must
+                # degrade that to 0 rather than let it escape as a bare traceback.
+                partial = b'{"id"'
+                self.send_response(201)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(partial) + 40))
+                self.end_headers()
+                self.wfile.write(partial)
+                return
             self._reply(201, {"id": 1})
 
-    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    # The retry lives below the _get/_post seam, so only a real socket exercises it. Shrink the
+    # socket timeout and the backoff so a stall is provable in tenths of a second.
+    mod.SOCKET_TIMEOUT = 0.3
+    mod.RETRY_BACKOFF = 0.05
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     api = mod.GitHub("read-token", "bot-token")
     api.API = "http://127.0.0.1:%d" % srv.server_address[1]
@@ -274,6 +340,42 @@ def transport_checks(mod):
             out.append(("a failed read raises rather than returning None", False))
         except RuntimeError:
             out.append(("a failed read raises rather than returning None", True))
+        # A 30s socket stall killed the watchdog live (2026-12-04, PR#9178): TimeoutError
+        # straight through _get, the job failed, and the run read as a failure while the
+        # review it was watching published a green card. A stalled read must be retried, and
+        # a read that never comes back must fail as an error that names the path -- not a bare
+        # stack trace.
+        try:
+            data = api._get("/stall-once")
+            out.append(("a stalled read is retried, not fatal",
+                        data == {"jobs": [{"name": "review", "status": "queued"}]}
+                        and stalls["stall-once"] == 2))
+        except RuntimeError:
+            out.append(("a stalled read is retried, not fatal", False))
+        try:
+            api._get("/stall-forever")
+            out.append(("a read that never returns fails as a named error", False))
+        except RuntimeError as e:
+            out.append(("a read that never returns fails as a named error",
+                        "stall-forever" in str(e)))
+        except TimeoutError:
+            out.append(("a read that never returns fails as a named error", False))
+        # A response that dies mid-body raises http.client.IncompleteRead -- an
+        # HTTPException, not an OSError -- so an OSError-only net lets it escape
+        # unretried and unnamed, and _post's RuntimeError guard cannot degrade it.
+        try:
+            api._get("/truncate")
+            out.append(("a truncated body is retried, not fatal", False))
+        except RuntimeError as e:
+            out.append(("a truncated body is retried, not fatal",
+                        "truncate" in str(e) and stalls["truncate"] == mod.RETRY_ATTEMPTS))
+        except HTTPException:
+            out.append(("a truncated body is retried, not fatal", False))
+        try:
+            status = api.comment(REPO, 42, "truncate")
+            out.append(("a truncated POST degrades to 0 rather than crashing", status == 0))
+        except Exception:                              # noqa: BLE001 - report, not raise
+            out.append(("a truncated POST degrades to 0 rather than crashing", False))
     finally:
         srv.shutdown()
     return out
@@ -350,6 +452,15 @@ def main():
         t('breaking %s turns "%s" red' % (why, breaks),
           None if suite(src.replace(find, repl, 1))[breaks]
           else "it stayed green, so that check proves nothing")
+
+    print("[watchdog transport guards bite]")
+    for why, find, repl, breaks in TRANSPORT_MUTANTS:
+        if find not in src:            # the script drifted; the mutation would test nothing
+            t("breaking %s is caught" % why, "watchdog.py no longer contains `%s`" % find)
+            continue
+        results = dict(transport_checks(load(src.replace(find, repl, 1))))
+        t('breaking %s turns "%s" red' % (why, breaks),
+          None if results.get(breaks) is False else "it stayed green, so that check proves nothing")
 
     print("[entry point]")
     try:
