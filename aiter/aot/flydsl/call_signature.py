@@ -294,7 +294,9 @@ def replayable(spec) -> bool:
 @dataclasses.dataclass(frozen=True)
 class CallSignature:
     """An entry call: bound argument specs, the captured M (where the replay
-    starts; not part of the digest unless past ``max_m``), the device."""
+    starts; not part of the digest unless past ``max_m``), the device, and an
+    instance entry's instance state (sorted (name, value) pairs the replay
+    passes its ``load``; call_warm_up.note_instance_state)."""
 
     entry: str
     module: str
@@ -302,14 +304,16 @@ class CallSignature:
     m: int | None
     device: tuple
     max_m: int
+    state: tuple = ()
 
     def key(self) -> tuple:
         # A call past max_m is replayed at its own M: a signature of its own.
         beyond = self.m if self.m is not None and self.m > self.max_m else None
-        return (self.entry, self.args, self.device, self.max_m, beyond)
+        state = (self.state,) if self.state else ()
+        return (self.entry, self.args, self.device, self.max_m, *state, beyond)
 
     def to_json(self) -> dict:
-        return {
+        data = {
             "format": FORMAT,
             "entry": self.entry,
             "module": self.module,
@@ -318,6 +322,9 @@ class CallSignature:
             "device": dict(self.device),
             "max_m": self.max_m,
         }
+        if self.state:
+            data["state"] = [list(pair) for pair in self.state]
+        return data
 
     @classmethod
     def from_json(cls, data: dict) -> CallSignature:
@@ -330,6 +337,7 @@ class CallSignature:
             m=data["m"],
             device=tuple(data["device"].items()),
             max_m=int(data["max_m"]),
+            state=tuple(tuple(pair) for pair in data.get("state", ())),
         )
 
     @functools.cached_property
@@ -345,7 +353,8 @@ class CallSignature:
     def describe(self) -> str:
         args = ", ".join(f"{name}={value!r}" for name, value in self.args)
         device = ", ".join(f"{k}={v}" for k, v in self.device)
-        return f"{self.entry}({args}) [M={self.m}; {device}]"
+        state = "".join(f"; {k}={v!r}" for k, v in self.state)
+        return f"{self.entry}({args}) [M={self.m}; {device}{state}]"
 
 
 def bind(signature: inspect.Signature, args, kwargs) -> dict:
