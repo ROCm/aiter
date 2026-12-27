@@ -1312,7 +1312,7 @@ def _make_dsv4_grad_inputs(M, n, C, dtype, carried):
     return [t.requires_grad_() for t in inputs]
 
 
-def _dsv4_pre(inputs, sinkhorn_repeat, config=None):
+def _dsv4_pre(inputs, sinkhorn_repeat):
     """``mhc_pre_dsv4`` at DeepSeek-V4.1's epsilons."""
     from aiter.ops.triton.fusions.mhc import mhc_pre_dsv4
 
@@ -1321,7 +1321,6 @@ def _dsv4_pre(inputs, sinkhorn_repeat, config=None):
         *inputs[:4],
         rms_eps=1e-20,
         sinkhorn_repeat=sinkhorn_repeat,
-        config=config,
         **carried,
     )
 
@@ -1355,16 +1354,6 @@ def test_mhc_pre_dsv4_carried_pre_mix(M, n, C, dtype):
     _, want = _dsv4_pre_fp64(inputs, sinkhorn_repeat=20)
     for name, g, w in zip(("post", "comb", "layer_input", "pre"), got, want):
         assert g.dtype == (dtype if name == "layer_input" else torch.float32)
-        _assert_rounded_once(g, w, name)
-
-
-def test_mhc_pre_dsv4_carried_config():
-    """With pre_mix, config takes the split-K keys that it takes without it."""
-    inputs = _make_dsv4_grad_inputs(20, 2, 100, torch.bfloat16, carried=True)
-    config = {"BLOCK_M": 16, "BLOCK_K": 32, "BLOCK_C": 32, "NUM_KSPLIT": 3}
-    got = _dsv4_pre(inputs, sinkhorn_repeat=20, config=config)
-    _, want = _dsv4_pre_fp64(inputs, sinkhorn_repeat=20)
-    for name, g, w in zip(("post", "comb", "layer_input", "pre"), got, want):
         _assert_rounded_once(g, w, name)
 
 
