@@ -39,13 +39,13 @@ def tuned_pt(monkeypatch):
     types = (dtypes.bf16, dtypes.fp8, dtypes.fp8, QuantType.per_Token)
     key = ("gfx950", 256, *shape)
     flags = (*map(str, types), True, False)
-    row = dict(
-        kernelName1="flydsl_moe1_afp8_wfp8_bf16_t32x32x256_w3_pt",
-        kernelName2="flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic_pt",
-        block_m=32,
-        ksplit=0,
-        run_1stage=False,
-    )
+    row = {
+        "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x32x256_w3_pt",
+        "kernelName2": "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic_pt",
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": False,
+    }
     exact = {(*key, str(ActivationType.Silu), *flags): row}
     fallback = {(*key, moe._ACT_TYPE_DISABLED_KEY, *flags): row}
     monkeypatch.setattr(moe, "cfg_2stages", (exact, fallback))
@@ -89,6 +89,20 @@ def test_situ_does_not_inherit_a_silu_pt_row(tuned_pt, asm):
     assert md.stage1.func.__name__ == "ck_moe_stage1"
 
 
+def test_pt_route_output_agrees_with_sorting(monkeypatch, tuned_pt):
+    from aiter.moev2.segments.flydsl import (
+        _stage2_runtime_uses_route_reduce,
+        _stage2_uses_fp8_route_output,
+    )
+
+    stage = tuned_pt().stage2
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", "0")
+    assert not _stage2_runtime_uses_route_reduce(stage, 4, 1024)
+    assert not _stage2_uses_fp8_route_output(stage)
+    assert _stage2_runtime_uses_route_reduce(stage, 4, 1024, force_reduce=True)
+
+
 def test_pt_name_selects_per_token_scales():
     base = "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic"
     assert "per_token" not in get_flydsl_kernel_params(base)
@@ -110,9 +124,11 @@ def test_pt_name_selects_per_token_scales():
         "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_pt",  # fp4 x fp4
         "flydsl_moe2_afp8_wfp4_bf16_t32x128x256_atomic_pt",  # fp8 x fp4
         "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_pt",  # an fp8 x fp4 stage 1
+        "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_reduce_fp8_pt",
+        "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_reduce_fp4_pt",
     ],
 )
-def test_pt_name_only_on_fp8_stage2(name):
+def test_pt_name_rejects_incompatible_formats(name):
     assert get_flydsl_kernel_params(name) is None
 
 
@@ -245,8 +261,19 @@ def _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):
     ],
 )
 def test_per_token_stage2_matches_reference(
-    mode, token, model_dim, inter_dim, experts, topk, tile_m, tile_k, sort_block_m
+    monkeypatch,
+    mode,
+    token,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    tile_m,
+    tile_k,
+    sort_block_m,
 ):
+    if tile_k == 128:
+        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     torch.manual_seed(0)
     dev = "cuda"
     a2_f = torch.randn(token, topk, inter_dim, device=dev)

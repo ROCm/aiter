@@ -296,10 +296,9 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
     """Lookup kernel params by name.
 
     Strips ``_kw{N}`` / ``_fp4`` / ``_fp8`` / ``_sbm{N}`` suffixes transparently.
-    ``_pt`` on an afp8_wfp8 kernel selects QuantType.per_Token scales (fp32: one a
-    token or route and one an output channel) instead of MX block scales
-    (``per_token``); a stage 1 takes it only with separated gate/up weights, no
-    split-K and bf16 or f16 output.
+    ``_pt`` on an afp8_wfp8 kernel selects FP32 scales per token or route and
+    per output channel. Both stages write BF16 or FP16. Stage 1 requires
+    separated gate/up weights and no split-K.
     ``_sh{M}x{N}x{K}[kw{W}]`` gives the a16w4 shared-expert tile (``shared_tile_m/n/k``,
     ``shared_k_wave``). The kernel uses it only when the call gives shared weights.
     """
@@ -329,12 +328,10 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
                 if not (
                     params.get("a_dtype") == "fp8"
                     and params.get("b_dtype") == "fp8"
+                    and not (m.group("fp4") or m.group("fp8") or m.group("shm"))
                     and (
                         params.get("stage") == 2
-                        or (
-                            params.get("gate_mode") == "separated"
-                            and not (m.group("fp4") or m.group("fp8"))
-                        )
+                        or params.get("gate_mode") == "separated"
                     )
                 ):
                     return None
@@ -2864,6 +2861,11 @@ def _flydsl_moe_stage2_impl(
             raise NotImplementedError(
                 "per_token stage2 supports neither bias nor return_per_slot"
             )
+        if fp8_route_out:
+            raise ValueError("per_token stage2 does not support FP8 route output")
+        # Keep the mode in sync with the sort. Only the MX epilogue can
+        # pack FP8 route rows when AITER_FLYDSL_STAGE2_FP8 is enabled.
+        stage2_fp8 = False
 
     if fp8_route_out and (
         mode != "reduce"
@@ -3244,11 +3246,7 @@ def _flydsl_moe_stage2_impl(
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
-        **(
-            _pt_stage2_options(int(token_num) if pt_fused else 0)
-            if per_token
-            else {}
-        ),
+        **(_pt_stage2_options(int(token_num) if pt_fused else 0) if per_token else {}),
     )
     _run_compiled(exe, args)
 
@@ -3350,7 +3348,8 @@ def flydsl_moe_stage2(
     fp8_route_out: reduce mode with fp4/fp8 weights only; write the per-route
         rows as FP8 with e8m0 scales (the ``_fp8`` kernel-name suffix).
         ``stage2_fp8`` (AITER_FLYDSL_STAGE2_FP8=1) enables this for every
-        eligible kernel.
+        eligible kernel. Per-token FP8 uses BF16 or FP16 route output and
+        ignores this switch. It still honors ``force_reduce``.
 
     force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8

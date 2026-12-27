@@ -180,7 +180,9 @@ def _stage2_runtime_uses_route_reduce(
         parsed.get("b_dtype", ""),
         False,
         force_reduce=force_reduce,
-        stage2_fp8=stage2_fp8,
+        # The per-token launcher has no packed FP8 route output. Its atomic
+        # mode still needs the sort to clear the output when this switch is on.
+        stage2_fp8=False if parsed.get("per_token") else stage2_fp8,
         requires_reduce=requires_reduce,
     )
     return mode == "reduce"
@@ -202,7 +204,7 @@ def _stage2_uses_fp8_route_output(
     assert parsed is not None
     if not stage2_fp8 and parsed.get("route_out_dtype") != "fp8":
         return False
-    return parsed.get("b_dtype") in ("fp4", "fp8")
+    return not parsed.get("per_token") and parsed.get("b_dtype") in ("fp4", "fp8")
 
 
 def _flydsl_v2_stage2_fp8_route_out(
