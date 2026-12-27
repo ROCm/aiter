@@ -380,6 +380,7 @@ AOT_CACHES = {
             "shared_expert.py",
             "kernels/shared_expert_gfx1250.py",
             "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/splitk_fused_epilogue_gfx1250.py",
             "kernels/gfx1250_cluster.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
@@ -393,6 +394,7 @@ AOT_CACHES = {
         ),
         "env": (
             *_GFX1250_GEMM_ENV,
+            "AITER_GROUPED_ENTRY_ONE_TRIP",
             "AITER_FLYDSL_EP_DEFER_C_WAIT",
             "AITER_FLYDSL_INTERLEAVED_LDS_LOAD",
             "AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE",
