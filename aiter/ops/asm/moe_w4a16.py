@@ -5,6 +5,7 @@ import ctypes
 import functools
 import math
 import os
+import struct
 from typing import NamedTuple
 
 import torch
@@ -19,10 +20,10 @@ from aiter.ops.asm.asm_utils import (
 )
 
 _DIR = os.path.join(AITER_ASM_DIR, "gfx942", "moe_w4a16")
-_HIDDEN = 7168
+_HIDDEN = {384: 7168, 768: 7168, 3072: 7168, 2304: 5120}
 _TOPK = 6
 _EXPERTS = 384
-_SPREAD_MIN_ROWS = {384: 12288, 768: 12288, 3072: 6144}
+_SPREAD_MIN_ROWS = {384: 12288, 768: 12288, 3072: 6144, 2304: 6144}
 
 
 class _Set(NamedTuple):
@@ -46,6 +47,7 @@ _SETS = {
         (384, 8, 3, 7, 28),
         (768, 8, 6, 28, 56),
         (3072, 3, 24, 28, 56),
+        (2304, 1, 18, 20, 40),
     )
 }
 
@@ -54,8 +56,8 @@ def moe_w4a16_supports(
     hidden: int, inter: int, topk: int, experts: int, act_limit: float | None
 ) -> bool:
     return (
-        hidden == _HIDDEN
-        and inter in _SETS
+        inter in _SETS
+        and hidden == _HIDDEN[inter]
         and topk == _TOPK
         and experts == _EXPERTS
         and act_limit == 10.0
@@ -147,7 +149,7 @@ def _layout_down_f16(w: torch.Tensor, s: torch.Tensor):
 
 
 def _use_f16(experts: int, inter: int) -> bool:
-    return experts == _EXPERTS and inter == 3072
+    return experts == _EXPERTS and inter in (2304, 3072)
 
 
 def moe_w4a16_prepare(
@@ -155,6 +157,8 @@ def moe_w4a16_prepare(
 ) -> bool:
     pairs = ((w1, w1_scale), (w2, w2_scale))
     f16 = _use_f16(w1.shape[0], w2.shape[2] * 2)
+    if w2.shape[2] * 2 == 2304 and not f16:
+        return False
     lo, hi = (114, 128) if f16 else (2, 252)
     scales = []
     for w, s in pairs:
@@ -202,16 +206,23 @@ def _launch(co: str, name: str, groups: int, threads: int, *args):
 _main = functools.partial(_launch, "moe_w4a16.co")
 _main_f32 = functools.partial(_launch, "moe_w4a16_f32.co")
 _aux = functools.partial(_launch, "moe_w4a16_aux.co")
-_main_f16 = functools.partial(_launch, "moe_w4a16_f16.co")
-_aux_f16 = functools.partial(_launch, "moe_w4a16_aux_f16.co")
+
+
+def _f16_launchers(hidden: int):
+    tag = "" if hidden == 7168 else f"_h{hidden}"
+    return tuple(
+        functools.partial(_launch, f"moe_w4a16_{part}f16{tag}.co")
+        for part in ("", "aux_")
+    )
 
 
 def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
     m, e, n = x.shape[0], w1.shape[0], 2 * w2.shape[2]
-    want = [(t, (m, _HIDDEN), torch.bfloat16) for t in (x, out)]
+    hidden = _HIDDEN.get(n, 0)
+    want = [(t, (m, hidden), torch.bfloat16) for t in (x, out)]
     for w, s, rows, cols in (
-        (w1, w1_scale, 2 * n, _HIDDEN),
-        (w2, w2_scale, _HIDDEN, n),
+        (w1, w1_scale, 2 * n, hidden),
+        (w2, w2_scale, hidden, n),
     ):
         want += [(w, (e, rows, cols // 2), torch.uint8)]
         want += [(s, (e, rows, cols // 32), torch.uint8)]
@@ -223,9 +234,11 @@ def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
         and t.data_ptr() % 4 == 0
         for t, shape, dtype in want
     )
-    ok &= ids.shape == gates.shape == (m, _TOPK)
+    ok &= n != 2304 or e == _EXPERTS
+    if ids is not None:
+        ok &= ids.shape == gates.shape == (m, _TOPK)
     ok &= (e,) == (_EXPERTS,) if expert_map is None else expert_map.shape == (_EXPERTS,)
-    if not (ok and moe_w4a16_supports(_HIDDEN, n, _TOPK, _EXPERTS, 10.0)):
+    if not (ok and moe_w4a16_supports(hidden, n, _TOPK, _EXPERTS, 10.0)):
         raise ValueError("moe_w4a16: operand shape, dtype or layout not supported")
 
 
@@ -241,7 +254,7 @@ def moe_w4a16(
     out: torch.Tensor | None = None,
     use_index_add: bool = False,
 ) -> torch.Tensor:
-    """Weights as rewritten by `moe_w4a16_prepare`; `use_index_add` has no effect at 384 x 3072."""
+    """Weights as rewritten by `moe_w4a16_prepare`; `use_index_add` has no effect at 384 x 2304 or 3072."""
     out = torch.empty_like(x) if out is None else out
     _check_operands(
         x, w1, w1_scale, w2, w2_scale, topk_weights, topk_ids, expert_map, out
@@ -258,6 +271,8 @@ def moe_w4a16(
         return torch.empty(shape, dtype=dtype, device=x.device)
 
     f16 = _use_f16(w1.shape[0], inter)
+    if f16:
+        main_f16, aux_f16 = _f16_launchers(hidden)
     use_index_add = use_index_add and not f16
     direct = f16 or (use_index_add and emap is None)
     parts = buf(slots, hidden, dtype=torch.float32 if direct else x.dtype)
@@ -290,19 +305,19 @@ def moe_w4a16(
             place = (ids, gates, emap, hist, *rows, m, segs, seg)
             _aux(f"count{order}", segs, 256, ids, emap, hist, m, segs, seg)
             if f16 and kset.name == "m":
-                _aux_f16("plan2", 1, 512, hist, up, down, ends, *tail[:-1])
+                aux_f16("plan2", 1, 512, hist, up, down, ends, *tail[:-1])
             else:
                 _aux("plan", 1, 512, hist, up, down, ends, *tail)
             _aux(f"place{order}", segs, 256, *place)
         elif f16 and m <= 4:
             tail = (m, kset.rows, kset.up, kset.down)
             args = (x, act, ids, gates, emap, *rows, up, down, ends, *tail)
-            _aux_f16("route_f16", 1 + (m + 3) // 4, 256, *args)
+            aux_f16("route_f16", 1 + (m + 3) // 4, 256, *args)
         elif f16:
-            _aux_f16("to_f16", (m + 3) // 4, 256, x, act, drop, m)
+            aux_f16("to_f16", (m + 3) // 4, 256, x, act, drop, m)
             tail = (m, kset.rows, kset.up, kset.down)
             args = (drop, ids, gates, emap, *rows, up, down, ends, *tail)
-            _aux_f16("route2", 1, 1024, *args)
+            aux_f16("route2", 1, 1024, *args)
         else:
             name, threads = ("route_few", 256) if m <= 16 else ("route", 1024)
             tail = (m, kset.rows, kset.up, kset.down)
@@ -310,16 +325,17 @@ def moe_w4a16(
             _aux(name + order, 1, threads, *args)
         if f16:
             if wide:
-                _aux_f16("to_f16", (m + 3) // 4, 256, x, act, drop, m)
+                aux_f16("to_f16", (m + 3) // 4, 256, x, act, drop, m)
                 tasks = up.shape[0]
-                _aux_f16("mark", (tasks + 3) // 4, 256, up, row_token, drop, ends)
+                aux_f16("mark", (tasks + 3) // 4, 256, up, row_token, drop, ends)
             name = f"up_i{inter}_{kset.name}"
             args = (act, w1, w1_scale, up, row_token, mid, ends, x)
-            _main_f16(name, *grid, *args)
+            main_f16(name, *grid, *args)
             name = f"down_i{inter}_{kset.name}"
             args = (mid, w2, w2_scale, down, row_gate, parts, ends[8:], 0)
-            _main_f16(name, *grid, *args)
-            _aux_f16("sum_f32", (7 * m + 1) // 2, 256, parts, slot_row, out, m)
+            main_f16(name, *grid, *args)
+            groups = (hidden // 1024 * m + 1) // 2
+            aux_f16("sum_f32", groups, 256, parts, slot_row, out, m)
             return out
         name = f"up_i{inter}_{kset.name}"
         _main(name, *grid, x, w1, w1_scale, up, row_token, mid, ends, 0)
@@ -339,3 +355,59 @@ def moe_w4a16(
             _aux("widen", *grid, parts, source_row, source, slots)
     acc = torch.zeros((m, hidden), dtype=torch.float32, device=x.device)
     return out.copy_(acc.index_add_(0, index, source))
+
+
+def moe_w4a16_takes_logits(hidden: int, inter: int, rows: int) -> bool:
+    return (hidden, inter) == (5120, 2304) and 0 < rows <= 16
+
+
+def moe_w4a16_from_logits(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scale: float = 1.0,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    _check_operands(x, w1, w1_scale, w2, w2_scale, None, None, None, out)
+    m, hidden = x.shape
+    inter = w2.shape[2] * 2
+    for t, shape in ((logits, (m, _EXPERTS)), (bias, (_EXPERTS,))):
+        ok = t.shape == shape and t.dtype == torch.float32 and t.device == x.device
+        ok &= t.is_contiguous() and moe_w4a16_takes_logits(hidden, inter, m)
+        if not ok:
+            raise ValueError("moe_w4a16: logits or bias not supported")
+
+    def buf(*shape, dtype=torch.int32):
+        return torch.empty(shape, dtype=dtype, device=x.device)
+
+    kset = next(k for k in _SETS[inter] if m <= k.max_tokens)
+    main_f16, aux_f16 = _f16_launchers(hidden)
+    select = functools.partial(_launch, f"moe_w4a16_select_h{hidden}.co")
+    slots = m * _TOPK
+    parts = buf(slots, hidden, dtype=torch.float32)
+    blocks = 2 * _EXPERTS + 8 * (slots // kset.rows) + 64
+    row_token = buf(slots + 144)
+    row_gate = buf(slots + 144, dtype=torch.float32)
+    slot_row = buf(slots)
+    up = buf(blocks * kset.up, 4)
+    down = buf(blocks * kset.down, 4)
+    ends = buf(32)
+    mid = buf(slots, inter, dtype=x.dtype)
+    act = buf(m, hidden, dtype=torch.float16)
+    grid = (kset.groups, kset.threads)
+    groups = (hidden // 1024 * m + 1) // 2
+    scale = struct.unpack("i", struct.pack("f", routed_scale))[0]
+    with device_guard(x.device.index):
+        args = (x, act, logits, bias, row_token, row_gate, slot_row, up, down, ends)
+        tail = (m, kset.rows, kset.up, kset.down, scale)
+        select("select_f16", 2, 1024, *args, *tail)
+        args = (act, w1, w1_scale, up, row_token, mid, ends, x)
+        main_f16(f"up_i{inter}_{kset.name}", *grid, *args)
+        args = (mid, w2, w2_scale, down, row_gate, parts, ends[8:], 0)
+        main_f16(f"down_i{inter}_{kset.name}", *grid, *args)
+        aux_f16("sum_f32", groups, 256, parts, slot_row, out, m)
+    return out

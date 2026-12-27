@@ -14,7 +14,13 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.aot.flydsl.common import override_env
 from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
-from aiter.ops.asm.moe_w4a16 import moe_w4a16, moe_w4a16_prepare, moe_w4a16_supports
+from aiter.ops.asm.gemm_w8a16 import gemm_w8a16, gemm_w8a16_supports
+from aiter.ops.asm.moe_w4a16 import (
+    moe_w4a16,
+    moe_w4a16_from_logits,
+    moe_w4a16_prepare,
+    moe_w4a16_supports,
+)
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant
 from aiter.ops.shuffle import (
@@ -182,9 +188,10 @@ def test_fmoe_asm_mxfp4fp8(token, model_dim, inter_dim, dtype=dtypes.bf16):
     return ret
 
 
-def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
-    """MXFP4 x BF16 SiLU experts (DeepSeek-V4-Pro) against torch; `experts` < 384: an EP rank."""
-    hidden, total, topk, limit = 7168, 384, 6, 10.0
+def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=False):
+    """MXFP4 x BF16 SiLU experts (DeepSeek-V4-Pro, V4.1-Flash) against torch; `experts` < 384: an EP rank."""
+    hidden = 5120 if inter_dim == 2304 else 7168
+    total, topk, limit = 384, 6, 10.0
     assert moe_w4a16_supports(hidden, inter_dim, topk, total, limit)
     torch.manual_seed(token)
     fp4 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
@@ -207,6 +214,14 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
     ids[1::8] = ids[1::8, :1]
     if one_expert:
         ids[:] = total - 1
+    logits, bias = torch.randn(token, total), torch.randn(total) / 8
+    if from_logits:
+        if one_expert:
+            logits[:] = 0
+        scores = torch.nn.functional.softplus(logits).sqrt()
+        ids = (scores + bias).topk(topk, -1).indices
+        gates = scores.gather(1, ids)
+        gates = 1.5 * gates / gates.sum(-1, keepdim=True)
     expert_map = torch.full((total,), -1, dtype=torch.int32)
     expert_map[-experts:] = torch.arange(experts, dtype=torch.int32)
     ref = torch.zeros(token, hidden)
@@ -218,13 +233,35 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
         ref.index_add_(0, row, mid @ dense(w2[e], s2[e]).T * gates[row, slot, None])
     assert moe_w4a16_prepare(w1, w2, s1, s2)
     expert_map = None if experts == total else expert_map
-    msg = f"moe_w4a16 {inter_dim=} {experts=} {token=} {one_expert=}"
+    msg = f"moe_w4a16 {inter_dim=} {experts=} {token=} {one_expert=} {from_logits=}"
     for use_index_add in (False, True):
         out = moe_w4a16(
             x, w1, s1, w2, s2, gates, ids, expert_map, use_index_add=use_index_add
         )
         assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), msg
+    if from_logits:
+        out = moe_w4a16_from_logits(x, w1, s1, w2, s2, logits, bias, 1.5)
+        assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), msg
     aiter.logger.info("%s: passed", msg)
+
+
+def check_gemm_w8a16(n, k):
+    assert gemm_w8a16_supports(n, k)
+    torch.manual_seed(n)
+    w = torch.randint(0, 256, (n, k), dtype=torch.uint8)
+    w[(w & 127) == 127] = 0
+    scale = torch.randint(112, 125, (n // 32, k // 32), dtype=torch.uint8)
+    scale = scale.repeat_interleave(32, 0)
+    a, b = torch.randperm(k // 32).view(2, -1)
+    w.view(n, -1, 32)[:, b], scale[:, b] = w.view(n, -1, 32)[:, a], scale[:, a]
+    exp = torch.exp2(scale.float() - 127).repeat_interleave(32, 1)
+    dense = (w.view(torch.float8_e4m3fn).float() * exp).bfloat16()
+    for token in (*range(1, 1025, 13), 1024, 1500, 3853, 4000, 4096):
+        x = torch.randn(token, k, dtype=dtypes.bf16)
+        x.view(token, -1, 32)[:, b] = -x.view(token, -1, 32)[:, a]
+        out, ref = gemm_w8a16(x, w, scale), torch.nn.functional.linear(x, dense)
+        assert out.view(torch.int16).equal(ref.view(torch.int16)), (n, k, token)
+    aiter.logger.info("gemm_w8a16 n=%d k=%d: passed", n, k)
 
 
 def main():
@@ -268,6 +305,14 @@ def main():
             check_moe_w4a16(inter_dim, experts, token, one_expert=True)
     for token in (64, 1024):
         check_moe_w4a16(3072, 384, token, one_expert=True)
+    for token in (1, 3, 16):
+        check_moe_w4a16(2304, 384, token, from_logits=True)
+        check_moe_w4a16(2304, 384, token, one_expert=True)
+        check_moe_w4a16(2304, 384, token, one_expert=True, from_logits=True)
+    for token in (17, 256, 1024, 8192):
+        check_moe_w4a16(2304, 384, token)
+    check_gemm_w8a16(4608, 5120)
+    check_gemm_w8a16(5120, 2304)
     for model_dim, inter_dim in args.dim:
         check_dispatch(model_dim, inter_dim)
     df = pd.DataFrame(
