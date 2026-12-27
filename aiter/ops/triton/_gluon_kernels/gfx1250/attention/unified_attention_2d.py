@@ -2479,6 +2479,11 @@ def attention_loop_reordered(pgm, kv_loader, q, M, L, acc):
     return M, L, acc
 
 
+# LOOP_VARIANT 3 feeds fp8 P to the PV WMMA as P * 256 (FOLD_FP8_P below)
+_P_FP8_SCALE = gl.constexpr(256.0)
+_P_FP8_LOG2 = gl.constexpr(8.0)  # log2(_P_FP8_SCALE)
+
+
 @gluon.jit
 def attention_loop_tensor_subtile_split(
     pgm,
@@ -2488,8 +2493,13 @@ def attention_loop_tensor_subtile_split(
     L,
     acc0,
     acc1,
+    FOLD_FP8_P: gl.constexpr,
 ):
     """Reordered pipeline with tensor-register K/V subtile splitting.
+
+    FOLD_FP8_P (LOOP_VARIANT 3, fp8 Q only): P is computed as 256 * P, so that small P are not flushed to
+    zero by the cast to e4m3. The scale costs no multiply: 8 is subtracted from the row-max offset, because
+    exp2(x + 8) = 256 * exp2(x). L is scaled by 256 at entry, so acc / L does not change. 256 * P <= 256 < 448.
 
     Per iter (one WMMA + one softmax slice per stage):
         stage 1: QK-0 + SM1-A
@@ -2502,6 +2512,8 @@ def attention_loop_tensor_subtile_split(
     MERGE_EPI_TDM_WAITS: gl.constexpr = cfg.NUM_BUFFERS == 3
 
     QK_scale = pgm.QK_scale
+    if FOLD_FP8_P:
+        L = L * _P_FP8_SCALE  # the sink term, in the units of the scaled P
 
     # Buffer rotation: tile m lives in slot m%N (K and V use disjoint LDS regions).
     #   buf_tile_cur   -> tile j     ( j   %N)
@@ -2555,6 +2567,8 @@ def attention_loop_tensor_subtile_split(
     m_diff_scaled = M * QK_scale - m_ij_scaled
     M = m_ij
     alpha = gl.exp2(m_diff_scaled)
+    if FOLD_FP8_P:
+        m_ij_scaled = m_ij_scaled - _P_FP8_LOG2
 
     k = kv_loader.load_k_from_shared(
         later="VKV", wait_count=3, buffer_id=buf_tile_next, target_dtype=q.dtype
@@ -2643,6 +2657,8 @@ def attention_loop_tensor_subtile_split(
         m_diff_scaled = M * QK_scale - m_ij_scaled
         M = m_ij
         alpha = gl.exp2(m_diff_scaled)
+        if FOLD_FP8_P:
+            m_ij_scaled = m_ij_scaled - _P_FP8_LOG2
         if not MERGE_LOOP_TDM_WAITS or cfg.NUM_BUFFERS == 2:
             kv_loader.load_v_to_shared(
                 next2_physical_block_idx, buffer_id=buf_tile_next2
@@ -2741,6 +2757,8 @@ def attention_loop_tensor_subtile_split(
     m_diff_scaled = M * QK_scale - m_ij_scaled
     M = m_ij
     alpha = gl.exp2(m_diff_scaled)
+    if FOLD_FP8_P:
+        m_ij_scaled = m_ij_scaled - _P_FP8_LOG2
 
     # --- S4: PV sub 1 for L + SM0-B for L+1 ---
     acc1 = _pv_half(pgm, p, v1_s, acc1, p_scales)
@@ -2799,6 +2817,8 @@ def attention_loop_tensor_subtile_split(
     m_diff_scaled = M * QK_scale - m_ij_scaled
     M = m_ij
     alpha = gl.exp2(m_diff_scaled)
+    if FOLD_FP8_P:
+        m_ij_scaled = m_ij_scaled - _P_FP8_LOG2
 
     v = kv_loader.load_v_from_shared(
         later="",
@@ -3314,10 +3334,10 @@ def _unified_attention_gluon_kernel_2d(
         acc = gl.zeros([BLOCK_M, HEAD_SIZE], dtype=gl.float32, layout=cfg.pv_layout)
         M, L, acc = attention_loop_reordered(pgm, kv_loader, q, M, L, acc)
 
-    else:
+    elif LOOP_VARIANT == 2:
         gl.static_assert(
             (NUM_BUFFERS == 2) | (NUM_BUFFERS == 3),
-            "For loop variant 3, NUM_BUFFERS should be 2 or 3",
+            "For loop variant 2, NUM_BUFFERS should be 2 or 3",
         )
         # Variants 1/2 only mask the last 2 tiles; anything needing more must
         # route to variant 0. Only matters for the causal prefill path.
@@ -3340,6 +3360,37 @@ def _unified_attention_gluon_kernel_2d(
             L,
             acc0,
             acc1,
+            False,
+        )
+
+    else:
+        gl.static_assert(LOOP_VARIANT == 3, "LOOP_VARIANT must be 0, 1, 2 or 3")
+        gl.static_assert(
+            (NUM_BUFFERS == 2) | (NUM_BUFFERS == 3),
+            "For loop variant 3, NUM_BUFFERS should be 2 or 3",
+        )
+        # Variant 3 is variant 2 with the fp8 P scaled by 256, so it has the same masking limits.
+        if cfg.CAUSAL and not cfg.ALL_DECODE:
+            gl.static_assert(
+                cfg.NUM_MASKED_TILES <= 2,
+                "loop variant 3 handles <=2 masked tiles; use loop variant 0",
+            )
+        acc0 = gl.zeros(
+            [BLOCK_M, HEAD_SIZE // 2], dtype=gl.float32, layout=cfg.pv_layout
+        )
+        acc1 = gl.zeros(
+            [BLOCK_M, HEAD_SIZE // 2], dtype=gl.float32, layout=cfg.pv_layout
+        )
+        FOLD_FP8_P: gl.constexpr = q.dtype.is_fp8()
+        M, L, acc = attention_loop_tensor_subtile_split(
+            pgm,
+            kv_loader,
+            q,
+            M,
+            L,
+            acc0,
+            acc1,
+            FOLD_FP8_P,
         )
 
     if NUM_SPLITS > 1:

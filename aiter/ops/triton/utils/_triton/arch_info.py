@@ -2,6 +2,13 @@ import triton
 
 
 def _probe_arch():
+    from aiter.jit.utils.build_targets import aot_replay_arch
+
+    # An AOT replay process answers its GPU_ARCHS arch and starts no driver:
+    # triton's would initialize HIP to ask a device.
+    replay_arch = aot_replay_arch()
+    if replay_arch is not None:
+        return replay_arch
     try:
         return triton.runtime.driver.active.get_current_target().arch
     except RuntimeError:

@@ -471,31 +471,100 @@ def test_small_m_capacities_pruned_to_reachable():
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
+    """EP8 V4.1-Flash at capacity 1024: first large-input call at 384 rows with A8W4, 256 with A4W4."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
     )
 
-    assert SMALL_M_ROUTE_MAX_TOKENS == {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+    assert SMALL_M_ROUTE_MAX_TOKENS == {
+        (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+        (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 255,
+        (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+    }
     assert V41_FLASH_EP8_LAYOUT == (8, 48, 5120, 2304)
 
-    def plan(mtpr, epr=48):
-        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr))
+    def plan(mtpr, epr, quant, topk=6):
+        return _plan(mtpr, dict(V41_FLASH_EP8, experts=8 * epr, quant=quant, topk=topk))
 
-    flash = plan(1024)
-    assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
-    assert flash.route_for(408) == (ROUTE_SMALL_M, 512)
-    assert flash.route_for(409) == (ROUTE_LARGE_M, 1024)
-    assert flash.route_for(512) == (ROUTE_LARGE_M, 1024)
-    # Other capacities, other layouts and an instance without the large-input kernel keep 512.
-    assert plan(4096).route_for(512) == (ROUTE_SMALL_M, 512)
-    for epr in (49, 50, 52):
-        eplb = plan(1024, epr)
-        assert eplb.route_for(408) == (ROUTE_SMALL_M, 512)
-        assert eplb.route_for(409) == (ROUTE_LARGE_M, 1024)
-    assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
+    for epr in (48, 49, 50, 52, 56):
+        for quant, last_small, capacity in (("a8w4", 383, 512), ("a4w4", 255, 256)):
+            flash = plan(1024, epr, quant)
+            assert flash.route_for(last_small) == (ROUTE_SMALL_M, capacity)
+            if quant == "a8w4":
+                assert flash.route_for(256) == (ROUTE_SMALL_M, 256)
+            for rows in (last_small + 1, 408, 512, 630, 648, 720):
+                assert flash.route_for(rows) == (ROUTE_LARGE_M, 1024)
+            assert plan(4096, epr, quant).route_for(512) == (ROUTE_SMALL_M, 512)
+            assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
+        # Same dimensions but no tuned decode kernel: keep the previous cutoff.
+        for topk in (4, 8):
+            other = plan(1024, epr, "a4w4", topk)
+            assert other.route_for(408) == (ROUTE_SMALL_M, 512)
+            assert other.route_for(409) == (ROUTE_LARGE_M, 1024)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
+
+
+@pytest.mark.parametrize("epr,last", [(48, 304), (49, 384)])
+def test_v41_ep8_a4w4_small_512_window(epr, last):
+    """The 512-row runtime wins again just above 256, but only when built."""
+    layout = dict(V41_FLASH_EP8, experts=8 * epr, quant="a4w4")
+    plan = _plan(1024, layout)
+    assert plan.route_for(255) == (ROUTE_SMALL_M, 256)
+    assert plan.route_for(256) == (ROUTE_LARGE_M, 1024)
+    for rows in range(257, 409):
+        expected = (ROUTE_SMALL_M, 512) if rows <= last else (ROUTE_LARGE_M, 1024)
+        assert plan.route_for(rows) == expected, rows
+    assert plan.route_for(409) == (ROUTE_LARGE_M, 1024)
+    for capacities in ((), (256,)):
+        limited = _plan(1024, layout, small=capacities)
+        for rows in (256, 257, 264, last):
+            assert limited.route_for(rows) == (ROUTE_LARGE_M, 1024)
+    assert _plan(1024, layout, small=(512,)).route_for(257) == (ROUTE_SMALL_M, 512)
+    assert _plan(2048, layout).route_for(408) == (ROUTE_SMALL_M, 512)
+    assert _plan(1024, dict(layout, topk=4)).route_for(408) == (ROUTE_SMALL_M, 512)
+    assert _plan(1024, dict(layout, quant="a8w4")).route_for(384) == (
+        ROUTE_LARGE_M,
+        1024,
+    )
+    assert _plan(1024, dict(layout, experts=400)).route_for(264) == (
+        ROUTE_LARGE_M,
+        1024,
+    )
+    partition = instance_bundle_plan(1024, num_cu=192, **layout)
+    assert partition.route_for(264) == (ROUTE_LARGE_M, 1024)
+
+
+# Gemm1Knobs of the decode schedule at their defaults.
+_NO_DECODE = {"decode": False, "decode_shared": (), "skew_den": 0}
+
+
+@pytest.mark.parametrize("epr", (48, 50))
+@pytest.mark.parametrize("quant", FUSED_QUANTS)
+def test_v41_ep8_decode_schedule(epr, quant):
+    """Only capacity 1024 uses the decode schedule. Sort and GEMM2 block sizes stay unchanged."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import large_m_kernel_specs
+
+    shape = {**V41_FLASH_EP8_SHAPE, "experts_per_rank": epr}
+    for capacity in (1024, 2048):
+        config = select_fused_config(720, capacity, quant=quant, **shape)
+        spec = dict(
+            large_m_kernel_specs(
+                config,
+                model_dim=5120,
+                inter_dim=2304,
+                topk=6,
+                npes=8,
+                mtpr=capacity,
+                experts_per_rank=epr,
+                num_valid_max=8 * capacity * 6 + epr * 128,
+            )[0]
+        )
+        decode = capacity == 1024
+        assert ("decode" in spec) == decode
+        assert bool(config.gemm1_knobs.decode_shared) == decode
+        assert config.gemm1_knobs.skew_den == (16 if decode else 0)
+        assert (spec["SBM"], spec["BM"]) == (128, 64)
 
 
 def test_route_exclusions():
@@ -613,6 +682,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         a4w4.gemm2_knobs,
                         early_p=5,
                         early_p_base=reference.gemm2_knobs.early_p_base,
+                        m_group_base=0,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -624,6 +694,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                     small,
                     gemm1_knobs=replace(
                         small.gemm1_knobs,
+                        **_NO_DECODE,
                         free_launch=False,
                         early_counts=False,
                         fast_gate=False,
@@ -640,6 +711,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         comb_split=2,
                         early_p=5,
                         early_p_base=reference.gemm2_knobs.early_p_base,
+                        m_group_base=0,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -670,10 +742,10 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
                 # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
                 assert config.gemm1_knobs.presend_order == (40, 2, 8)
-                # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it on either schedule.
-                assert (
-                    config.gemm2_knobs.early_p == config.gemm2_knobs.early_p_base == 4
-                )
+                # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it, 5/16 on the base schedule, whose
+                # GEMM2 claims walk groups of 2 m-blocks.
+                k2 = config.gemm2_knobs
+                assert (k2.early_p, k2.early_p_base, k2.m_group_base) == (4, 5, 2)
                 assert config.gemm2_knobs.comb_tok_wait
                 assert not reference.gemm2_knobs.comb_tok_wait
                 assert config.gemm1_knobs.free_launch
@@ -685,6 +757,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                     config,
                     gemm1_knobs=replace(
                         config.gemm1_knobs,
+                        **_NO_DECODE,
                         fast_gate=False,
                         free_launch=False,
                         early_counts=False,
@@ -708,6 +781,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit_fresh=False,
                         early_p=reference.gemm2_knobs.early_p,
                         early_p_base=reference.gemm2_knobs.early_p_base,
+                        m_group_base=0,
                     ),
                 )
             if layout == "v41_flash_ep2" and bucket == LARGE_M_MTPRS[-1]:
@@ -1104,9 +1178,8 @@ def _shape_of(net):
 
 @pytest.mark.parametrize("name", sorted(_BORROWED_TUNES))
 def test_borrowed_tune_layouts(name):
-    """Fused with both quants; every config is the borrowed tune's (V4-Pro's with its shared expert fused without
-    skip_pad at A4W4 MTPR 32768: _SKIP_PAD_MAX_MTPR). Each on 2 ranks or with another top-k is untuned: fused on the
-    default configs."""
+    """Fused with both quants; every config is the borrowed tune's. Each on 2 ranks or with another top-k is
+    untuned: fused on the default configs."""
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
@@ -1140,12 +1213,6 @@ def test_borrowed_tune_layouts(name):
                         gemm1=replace(expected.gemm1, sort_block_m=block_m),
                         gemm2=replace(expected.gemm2, block_m=block_m),
                     )
-                elif (name, quant) == ("v4_pro_shared", "a4w4") and mtpr > 16384:
-                    # Its top-7 routes give more m-blocks than skip_pad's class bytes hold there.
-                    expected = replace(
-                        expected,
-                        gemm2_knobs=replace(expected.gemm2_knobs, skip_pad=False),
-                    )
                 assert (
                     select_fused_config(
                         bucket, mtpr, quant=quant, topk=net["topk"], **shape
@@ -1170,6 +1237,9 @@ _LATE_KNOBS = (
     "free_launch",
     "early_counts",
     "early_presend",
+    "decode",
+    "decode_shared",
+    "decode_short",
     "source_plan",
     "exact_chunks",
     "wave_tasks",
@@ -1214,6 +1284,8 @@ _LATE_KNOBS = (
     "shared_in_only",
     "m31_rows",
     "m31_prepacked",
+    "plan_tokens",
+    "m_group_base",
 )
 
 
@@ -1919,7 +1991,9 @@ def test_routed_instance_routes(layout, quant, mtpr):
         if max_tokens > mtpr:
             continue
         route, capacity = moe._route(min(max_tokens, 1), max_tokens)
-        if max_tokens <= min(small[-1], plan.small_m_max_tokens):
+        if max_tokens <= small[-1] and (
+            max_tokens <= plan.small_m_max_tokens or max_tokens in plan.small_m_window
+        ):
             assert route == ROUTE_SMALL_M, max_tokens
             assert capacity == min(m for m in small if m >= max_tokens)
         else:
@@ -1949,7 +2023,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
 def test_every_call_takes_a_built_route():
     """Every production profile (aiter.aot.flydsl.mega_moe), borrowed-tune, routed and untuned layout, routed as ATOM
     builds it at every power-of-two capacity up to 32768: each call takes a route the instance built -- the small-input
-    route up to its capacities (and small_m_max_tokens), the large-input route for the rest -- launching a config its
+    route within its configured intervals and capacities, the large-input route for the rest -- launching a config its
     kernel has. Without the small-input route (small_m_mtprs=()) the large-input route takes every call (at its first
     capacity on an instance of a smaller one). Route and token bucket change only at the probed edges.
     """
@@ -2007,10 +2081,13 @@ def test_every_call_takes_a_built_route():
                     continue
                 raise
             small = plan.small_m_mtprs
+            route_edges = (
+                plan.small_m_max_tokens,
+                plan.small_m_window.start,
+                plan.small_m_window.stop,
+            )
             probes = {
-                e + d
-                for e in (*edges, *small, plan.small_m_max_tokens, mtpr)
-                for d in (-1, 0, 1)
+                e + d for e in (*edges, *small, *route_edges, mtpr) for d in (-1, 0, 1)
             }
             probes = sorted(p for p in probes if 0 <= p <= mtpr)
             launched = set()
@@ -2019,7 +2096,11 @@ def test_every_call_takes_a_built_route():
                 if (
                     small
                     and t <= small[-1]
-                    and (t <= plan.small_m_max_tokens or not plan.large_m)
+                    and (
+                        t <= plan.small_m_max_tokens
+                        or t in plan.small_m_window
+                        or not plan.large_m
+                    )
                 ):
                     capacity = min(m for m in small if m >= t)
                     assert route == (ROUTE_SMALL_M, capacity), (net, mtpr, t)
@@ -2260,8 +2341,8 @@ _DIGEST_LARGE_MTPRS = {
     "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "99e79009208f15ca624957bb9dfb35d47b382017be5cb4c3a12871b5207ca6fe",
-    "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
+    "v4_pro_ep8": "2954446fc96c0733332020bca2985bec111f014732c750aaa39fa1407cdb6a5c",
+    "v41_flash_ep8": "f64cd56efd5dd097dceccb5a2951f2509786b9241e4f4137742e0648ee4a9597",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
@@ -2349,30 +2430,21 @@ def test_muse_spark_fused_configs_unchanged(world):
 )
 def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
     """EP8 V4.1-Flash A4W4 at the large-input capacity of 1024 (with EPLB replicas too): every bucket's early GEMM2
-    workgroups leave GEMM1 after 4/16 of it on either schedule (early_p 3 -> 4, early_p_base 16 -> 4 from the
-    previous values). A8W4 and the larger capacities keep 5 / 16.
+    workgroups leave GEMM1 after 4/16 of it, after 5/16 on the base schedule, where GEMM2 claims walk groups of 2
+    m-blocks. A8W4 and the larger capacities keep 5 / 16 and one group size.
     """
     shape = _ROUTED_LAYOUTS[layout]
     for bucket in large_m_buckets(1024):
         config = select_fused_config(bucket, 1024, quant="a4w4", **shape)
-        assert (config.gemm2_knobs.early_p, config.gemm2_knobs.early_p_base) == (
-            4,
-            4,
-        ), bucket
-        a8w4 = select_fused_config(bucket, 1024, quant="a8w4", **shape)
-        assert (a8w4.gemm2_knobs.early_p, a8w4.gemm2_knobs.early_p_base) == (5, 16)
-        for mtpr in (2048, 16384):
-            other = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
-            assert (other.gemm2_knobs.early_p, other.gemm2_knobs.early_p_base) == (
-                5,
-                16,
-            )
+        k2 = config.gemm2_knobs
+        assert (k2.early_p, k2.early_p_base, k2.m_group_base) == (4, 5, 2), bucket
+        for quant, mtpr in (("a8w4", 1024), ("a4w4", 2048), ("a4w4", 16384)):
+            k2 = select_fused_config(bucket, mtpr, quant=quant, **shape).gemm2_knobs
+            assert (k2.early_p, k2.early_p_base, k2.m_group_base) == (5, 16, 0)
 
 
-def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
-    """Setting the two hand-over knobs of the A4W4 MTPR-1024 configs back to the previous literals (early_p 3,
-    early_p_base 16) reproduces the previous v41_flash_ep8 A4W4 digest: nothing else in the table changed.
-    """
+def test_v41ep8_a4w4_large_1024_only_decode_and_hand_over_changed():
+    """Undoing the decode schedule and GEMM2 hand-over must reproduce the original A4W4 table."""
     shape = _ROUTED_LAYOUTS["v41_flash_ep8"]
     table = {}
     for mtpr in (256, 512):
@@ -2384,9 +2456,13 @@ def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
             if mtpr == 1024:
+                assert config.gemm1_knobs.decode
                 config = replace(
                     config,
-                    gemm2_knobs=replace(config.gemm2_knobs, early_p=3, early_p_base=16),
+                    gemm1_knobs=replace(config.gemm1_knobs, **_NO_DECODE),
+                    gemm2_knobs=replace(
+                        config.gemm2_knobs, early_p=3, early_p_base=16, m_group_base=0
+                    ),
                 )
             table[(mtpr, bucket)] = _knob_table(config)
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
@@ -2747,6 +2823,55 @@ def _large_m_kernels(moe):
     return rt.mtpr, rt._g1_cap, rt._bucket_configs, specs
 
 
+def test_v41_ep8_a4w4_short_decode():
+    """R=8 adds one AOT variant, selected by the padded EP maximum, not this rank's rows."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
+
+    moe = _offline_moe(8, 49, 5120, 2304, quant="a4w4", topk=6, max_tok_per_rank=1024)
+    rt = moe._large_m
+    normal = select_fused_config(
+        LARGE_M_MIN_TOKENS, 1024, quant="a4w4", **_v41_flash_shape(8, 8)
+    )
+    short = rt.launch_config(408)
+    assert short.gemm1_knobs.decode and short.gemm1_knobs.decode_short
+    assert large_m_runtime_knobs(short) == large_m_runtime_knobs(normal)
+    assert short.gemm1.num_dispatch_cu == 64
+    assert short.gemm1_knobs.skew_min_tiles == 3
+    assert (short.gemm2_knobs.m_group, short.gemm2_knobs.xcd_chunk) == (8, 16)
+    assert short.gemm1_knobs.decode_shared[10] == 2
+    _, _, configs, specs = _large_m_kernels(moe)
+    assert configs == (normal, short)
+    assert "decode_short" not in dict(specs[0][0])
+    assert dict(specs[1][0])["decode_short"] == 1
+    for maximum in (*range(256, 410), 512, 630, 648, 720, 1024):
+        expected = (
+            (ROUTE_SMALL_M, 512) if 256 < maximum <= 384 else (ROUTE_LARGE_M, 1024)
+        )
+        for local in (0, 256, maximum):
+            assert moe._route(local, maximum) == expected
+        # A large-only instance still needs the short kernel for the whole original window.
+        assert rt.launch_config(maximum) == (short if 256 < maximum <= 408 else normal)
+
+
+@pytest.mark.parametrize(
+    "epr,quant,topk,mtpr,cus",
+    [
+        (48, "a4w4", 6, 1024, 256),
+        (50, "a4w4", 6, 1024, 256),
+        (49, "a8w4", 6, 1024, 256),
+        (49, "a4w4", 8, 1024, 256),
+        (49, "a4w4", 6, 2048, 256),
+        (49, "a4w4", 6, 1024, 192),
+    ],
+)
+def test_v41_ep8_short_decode_exclusions(epr, quant, topk, mtpr, cus):
+    rt = _offline_moe(
+        8, epr, 5120, 2304, quant=quant, topk=topk, max_tok_per_rank=mtpr, num_cu=cus
+    )._large_m
+    assert not any(c.gemm1_knobs.decode_short for c in rt._bucket_configs)
+    assert rt.launch_config(320) == rt.launch_config(LARGE_M_MIN_TOKENS)
+
+
 def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):
     """An instance whose small-input capacities (none with the norm or separated W1) end below its capacity builds the
     large-input kernel at the layout's first capacity: the kernels an instance of that capacity
@@ -2787,6 +2912,8 @@ def _cu_fit_violations(config, num_cu, mtpr, shape):
     )
     g1, k1, k2 = fit.gemm1, fit.gemm1_knobs, fit.gemm2_knobs
     counts = ("ordered_senders", "presend_order", "shared_fused", "shared_fused_skew")
+    # The decode schedule is laid out for a whole GPU: off on a part.
+    counts += ("decode",)
     restored = replace(
         fit,
         gemm1=replace(g1, num_dispatch_cu=config.gemm1.num_dispatch_cu),
@@ -2797,6 +2924,7 @@ def _cu_fit_violations(config, num_cu, mtpr, shape):
     sh, skew = k1.shared_fused, k1.shared_fused_skew
     checks = {
         "counts only": restored == config,
+        "decode": not k1.decode,
         "runtime knobs": large_m_runtime_knobs(fit) == large_m_runtime_knobs(config),
         "producers": 0 < producers < num_cu and not producers % world_size,
         "consumers": consumers > 0,
@@ -3001,3 +3129,24 @@ def test_norm_reaches_the_large_input_route(monkeypatch):
     moe._forward_route(route, x, wts, ids, max_tokens=2048)
     assert large.forward.calls[0][1]["post_norm"] == (weight, 1e-5)
     assert "post_norm" not in large.forward.calls[1][1]
+
+
+def test_v4_pro_a4w4_takes_the_a8w4_tune():
+    """EP8 V4-Pro A4W4 runs its A8W4 configs, the large-input ones with _with_v4_pro_a4w4_large on top."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    shape = _ROUTED_LAYOUTS["v4_pro_ep8"]
+    for mtpr in (256, 512, *LARGE_M_MTPRS):
+        large = mtpr in LARGE_M_MTPRS
+        assert large_m_layout_mtpr(mtpr, **shape) == large
+        for bucket in (
+            large_m_buckets(mtpr)
+            if large
+            else [b for b in FUSED_TOKEN_BUCKETS if b <= mtpr]
+        ):
+            expected = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
+            if large:
+                expected = cfg._with_v4_pro_a4w4_large(expected, bucket)
+            assert (
+                select_fused_config(bucket, mtpr, quant="a4w4", **shape) == expected
+            ), (mtpr, bucket)
