@@ -89,6 +89,8 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
+        "HEAD_SIZE_LO",
+        "HEAD_SIZE_HI",
     ],
 )
 
@@ -110,6 +112,8 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "HEAD_SIZE_LO",
+        "HEAD_SIZE_HI",
     ],
 )
 
@@ -147,10 +151,13 @@ class AttentionConfig:
     SLOT_SIZE: tl.constexpr
     NUM_SLOTS: tl.constexpr
     NUM_SEGMENTS_PER_SEQ: tl.constexpr
+    GRID_3D: tl.constexpr
     RCP_LN2: tl.constexpr
     KV_CACHE_MODIFIER: tl.constexpr
     stride_k_cache_3: tl.constexpr
     stride_v_cache_3: tl.constexpr
+    HEAD_SIZE_LO: tl.constexpr
+    HEAD_SIZE_HI: tl.constexpr
 
     @triton.constexpr_function
     def __init__(
@@ -174,8 +181,11 @@ class AttentionConfig:
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
         NUM_SEGMENTS_PER_SEQ,
+        GRID_3D,
         stride_k_cache_3,
         stride_v_cache_3,
+        HEAD_SIZE_LO,
+        HEAD_SIZE_HI,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -199,11 +209,16 @@ class AttentionConfig:
         self.SLOT_SIZE = tl.constexpr(min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SLOTS = tl.constexpr(TILE_SIZE // min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SEGMENTS_PER_SEQ = tl.constexpr(NUM_SEGMENTS_PER_SEQ)
+        self.GRID_3D = tl.constexpr(GRID_3D)
         # needed to use exp2 (exp2 -> exp conversion)
         self.RCP_LN2 = tl.constexpr(1.4426950408889634)
         self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
         self.stride_k_cache_3 = tl.constexpr(stride_k_cache_3)
         self.stride_v_cache_3 = tl.constexpr(stride_v_cache_3)
+        # Q.K as two dots, over HEAD_SIZE_LO and HEAD_SIZE_HI columns, instead of
+        # one over HEAD_SIZE_PADDED; 0 = one dot (plain KV cache only)
+        self.HEAD_SIZE_LO = tl.constexpr(HEAD_SIZE_LO)
+        self.HEAD_SIZE_HI = tl.constexpr(HEAD_SIZE_HI)
 
 
 @triton.constexpr_function
@@ -320,6 +335,17 @@ class KVLoader:
         return mask
 
     @triton.jit
+    def value_mask(self, seq_offset, tile_mask, MASKED: tl.constexpr):
+        # In the 2d kernel, V past the sequence end loads as 0: its weight is 0,
+        # but 0 * NaN from an unused page slot would still reach the output. The
+        # 3d kernel keeps the key mask: with this one, Triton hits an LLVM
+        # assertion when it compiles some of its variants.
+        mask = tile_mask
+        if MASKED and not self.cfg.SHUFFLED_KV_CACHE and not self.cfg.GRID_3D:
+            mask = seq_offset < self.max_seq_prefix_len
+        return mask
+
+    @triton.jit
     def slot_start(self, j):
         cfg = self.cfg
         return j * cfg.TILE_SIZE + tl.arange(0, cfg.NUM_SLOTS) * cfg.SLOT_SIZE
@@ -410,6 +436,23 @@ class KVLoader:
                     cfg.BLOCK_SIZE * cfg.K_WIDTH,
                 ),
             ).reshape(cfg.TILE_SIZE * cfg.HEAD_SIZE_PADDED)
+        return TileLoad(offset, mask)
+
+    @triton.jit
+    def prepare_k_hi_load(self, seq_offset, block_idx, tile_mask):
+        """Columns [HEAD_SIZE_LO, HEAD_SIZE) of a K tile; prepare_k_load covers
+        the first HEAD_SIZE_LO (offs_d). Plain cache only."""
+        cfg = self.cfg
+        offs_d_hi = cfg.HEAD_SIZE_LO + tl.arange(0, cfg.HEAD_SIZE_HI)
+        offset = (
+            block_idx[None, :] * self.stride_k_cache_0
+            + self.kv_head_idx * self.stride_k_cache_2
+            + offs_d_hi[:, None] * cfg.stride_k_cache_3
+            + (seq_offset % cfg.BLOCK_SIZE)[None, :] * self.stride_k_cache_1
+        )
+        mask = None
+        if tile_mask is not None:
+            mask = tile_mask[None, :]
         return TileLoad(offset, mask)
 
     @triton.jit
@@ -521,6 +564,7 @@ class AttentionProgram:
     cfg: AttentionConfig
 
     q: tl.tensor
+    q_hi: tl.tensor | tl.constexpr  # Q[:, HEAD_SIZE_LO:], None without the split
     query_pos: tl.tensor
     query_offset_0: tl.tensor
     query_offset_1: tl.tensor
@@ -545,6 +589,7 @@ class AttentionProgram:
         self,
         cfg,
         q,
+        q_hi,
         query_pos,
         query_offset_0,
         query_offset_1,
@@ -566,6 +611,7 @@ class AttentionProgram:
     ):
         self.cfg = cfg
         self.q = q
+        self.q_hi = _as_field(q_hi)
         self.query_pos = query_pos
         self.query_offset_0 = query_offset_0
         self.query_offset_1 = query_offset_1
@@ -589,6 +635,7 @@ class AttentionProgram:
     def initialize(
         cfg,
         q,
+        q_hi,
         query_pos,
         query_offset_0,
         query_offset_1,
@@ -708,6 +755,7 @@ class AttentionProgram:
         return AttentionProgram(
             cfg,
             q,
+            q_hi,
             query_pos,
             query_offset_0,
             query_offset_1,
@@ -729,9 +777,12 @@ class AttentionProgram:
         )
 
     @triton.jit
-    def compute_qk(self, K):
+    def compute_qk(self, K, K_hi):
         # S : (BLOCK_M, TILE_SIZE)
-        S = self.qk_scale * tl.dot(self.q, K)
+        S = tl.dot(self.q, K)
+        if self.cfg.HEAD_SIZE_LO > 0:
+            S = tl.dot(self.q_hi, K_hi, acc=S)
+        S = self.qk_scale * S
 
         if self.cfg.USE_SOFTCAP:
             # softcap here uses exp2 and consumes RCP_LN2 conversion.
@@ -793,18 +844,18 @@ class AttentionProgram:
         # m_j : (BLOCK_M,)
         m_j = tl.maximum(M, tl.max(S, axis=1))
 
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        # A sliding window can mask all keys of a row in a tile. Subtract 0 to avoid
+        # NaN, but keep the max at -inf so that the masked tile changes no state.
+        m_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
 
         # P : (BLOCK_M, TILE_SIZE)
-        P = tl.math.exp2(S - m_j[:, None])
+        P = tl.math.exp2(S - m_safe[:, None])
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
 
         # alpha : (BLOCK_M, )
-        alpha = tl.math.exp2(M - m_j)
+        alpha = tl.math.exp2(M - m_safe)
 
         # acc : (BLOCK_M, HEAD_SIZE_PADDED)
         acc = acc * alpha[:, None]
@@ -898,6 +949,8 @@ class AttentionProgram:
             + segm_idx
         )
         row_mask = self.query_mask_0 & self.query_mask_1
+        # a row with no visible key here must not set the row max in reduce_segments
+        M = tl.where(L > 0.0, M, float("-inf"))
         tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
@@ -930,13 +983,24 @@ def attention_loop(
         block_idx = kv_loader.block_ids(j, seq_offset)
         tile_mask = kv_loader.tile_mask(seq_offset, MASKED)
         k_load = kv_loader.prepare_k_load(j, seq_offset, block_idx, tile_mask)
-        v_load = kv_loader.prepare_v_load(j, seq_offset, block_idx, tile_mask)
+        k_hi_load = None
+        if cfg.HEAD_SIZE_LO > 0:
+            k_hi_load = kv_loader.prepare_k_hi_load(seq_offset, block_idx, tile_mask)
+        v_load = kv_loader.prepare_v_load(
+            j,
+            seq_offset,
+            block_idx,
+            kv_loader.value_mask(seq_offset, tile_mask, MASKED),
+        )
         K = kv_loader.load_k(k_load, pgm.q.dtype)
+        K_hi = None
+        if cfg.HEAD_SIZE_LO > 0:
+            K_hi = kv_loader.load_k(k_hi_load, pgm.q.dtype)
         V = kv_loader.load_v(v_load, pgm.q.dtype)
         # position-only, so it can overlap the QK dot
         if MASKED:
             seq_mask = pgm.causal_mask(seq_offset)
-        S = pgm.compute_qk(K)
+        S = pgm.compute_qk(K, K_hi)
         if MASKED:
             S = pgm.apply_mask_qk(S, seq_offset, seq_mask)
         S = pgm.apply_score_bias(S, seq_offset)
@@ -1013,6 +1077,8 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    HEAD_SIZE_LO: tl.constexpr = 0,  # int, first QK head chunk; 0 = one padded chunk
+    HEAD_SIZE_HI: tl.constexpr = 0,  # int, HEAD_SIZE - HEAD_SIZE_LO
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1037,6 +1103,22 @@ def kernel_unified_attention(
         not SHUFFLED_KV_CACHE
         or (TILE_SIZE % K_WIDTH == 0 and BLOCK_SIZE % K_WIDTH == 0),
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
+    )
+    tl.static_assert(
+        not (HEAD_SIZE_LO > 0 and SHUFFLED_KV_CACHE),
+        "HEAD_SIZE_LO is incompatible with SHUFFLED_KV_CACHE",
+    )
+    tl.static_assert(
+        HEAD_SIZE_LO == 0 or HEAD_SIZE_LO + HEAD_SIZE_HI == HEAD_SIZE,
+        "HEAD_SIZE_LO + HEAD_SIZE_HI must equal HEAD_SIZE",
+    )
+    tl.static_assert(
+        HEAD_SIZE_LO == 0
+        or (
+            (HEAD_SIZE_LO & (HEAD_SIZE_LO - 1)) == 0
+            and (HEAD_SIZE_HI & (HEAD_SIZE_HI - 1)) == 0
+        ),
+        "HEAD_SIZE_LO and HEAD_SIZE_HI must be powers of 2",
     )
 
     if GRID_3D:
@@ -1068,8 +1150,11 @@ def kernel_unified_attention(
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
         NUM_SEGMENTS_PER_SEQ,
+        GRID_3D,
         stride_k_cache_3,
         stride_v_cache_3,
+        HEAD_SIZE_LO,
+        HEAD_SIZE_HI,
     )
 
     if ALL_DECODE:
@@ -1120,7 +1205,11 @@ def kernel_unified_attention(
             return
 
     offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
+    # with the head split, offs_d is the first chunk only
+    if HEAD_SIZE_LO > 0:
+        offs_d = tl.arange(0, HEAD_SIZE_LO)
+    else:
+        offs_d = tl.arange(0, HEAD_SIZE_PADDED)
     offs_vd = tl.arange(0, V_HEAD_SIZE_PADDED)
     offs_t = tl.arange(0, TILE_SIZE)
     query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
@@ -1137,7 +1226,7 @@ def kernel_unified_attention(
         + offs_d[None, :]
     )
 
-    if HEAD_SIZE_PADDED != HEAD_SIZE:
+    if HEAD_SIZE_PADDED != HEAD_SIZE and HEAD_SIZE_LO == 0:
         dim_mask = offs_d < HEAD_SIZE
     else:
         dim_mask = tl.full((1,), 1, dtype=tl.int1)
@@ -1156,13 +1245,26 @@ def kernel_unified_attention(
         Q_cache_modifier: tl.constexpr = ".cg"
     else:
         Q_cache_modifier: tl.constexpr = ""
-    # Q : (BLOCK_M, HEAD_SIZE_PADDED)
+    # Q : (BLOCK_M, HEAD_SIZE_PADDED), or (BLOCK_M, HEAD_SIZE_LO) with the split
     Q = tl.load(
         query_ptr + query_offset,
         mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
         other=0.0,
         cache_modifier=Q_cache_modifier,
     )
+    Q_hi = None
+    if HEAD_SIZE_LO > 0:
+        # Q_hi : (BLOCK_M, HEAD_SIZE_HI)
+        offs_d_hi = HEAD_SIZE_LO + tl.arange(0, HEAD_SIZE_HI)
+        Q_hi = tl.load(
+            query_ptr
+            + query_offset_0[:, None] * query_stride_0
+            + query_offset_1[:, None] * query_stride_1
+            + offs_d_hi[None, :],
+            mask=query_mask_0[:, None] & query_mask_1[:, None],
+            other=0.0,
+            cache_modifier=Q_cache_modifier,
+        )
 
     block_table_offset = seq_idx * block_table_stride
 
@@ -1177,6 +1279,7 @@ def kernel_unified_attention(
     pgm = AttentionProgram.initialize(
         cfg,
         Q,
+        Q_hi,
         query_pos,
         query_offset_0,
         query_offset_1,
@@ -1382,6 +1485,8 @@ def reduce_segments(
             segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf")
         )
         overall_max = tl.max(segm_max)
+        # a row with no visible key keeps sum 0, so its output stays 0, not NaN
+        overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
 
         # load and rescale segment exp sums
         segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
@@ -1420,6 +1525,8 @@ def reduce_segments(
             segm_max_ptr + segm_base + offs_all, mask=all_mask, other=float("-inf")
         )
         overall_max = tl.max(segm_max_all)
+        # a row with no visible key keeps sum 0, so its output stays 0, not NaN
+        overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
         segm_expsum_all = tl.load(
             segm_expsum_ptr + segm_base + offs_all, mask=all_mask, other=0.0
         )

@@ -84,7 +84,8 @@ this_dir = os.path.dirname(os.path.abspath(__file__))
 base_dir = os.path.basename(this_dir)
 archs = [el for el in os.environ["AITER_GPU_ARCHS"].split(";")]
 archs_supported = [
-    os.path.basename(os.path.normpath(path)) for path in glob.glob(f"{this_dir}/*/")
+    os.path.basename(os.path.normpath(path))
+    for path in sorted(glob.glob(f"{this_dir}/*/"))
 ]
 
 
@@ -120,8 +121,10 @@ if __name__ == "__main__":
 
     csv_groups = defaultdict(list)
     for arch in archs_supported:
-        for el in glob.glob(
-            f"{this_dir}/{arch}/{args.module}/**/*.csv", recursive=True
+        # Sorted: directory order differs between file systems, and it would
+        # order the generated tables and struct members.
+        for el in sorted(
+            glob.glob(f"{this_dir}/{arch}/{args.module}/**/*.csv", recursive=True)
         ):
             cfgname = os.path.basename(el).split(".")[0]
             csv_groups[cfgname].append({"file_path": el, "arch": arch})

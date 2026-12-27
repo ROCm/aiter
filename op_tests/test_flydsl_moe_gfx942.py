@@ -371,6 +371,24 @@ def test_config_strings():
         assert not m32.unsupported_reason(
             _Problem(2048, 513, 768, 2560, 2560, 384, 11, quant)
         )
+    # The FP8 Down holds BLOCK_M rows of the whole inter_dim: at M64 up to 1024.
+    for quant in ("", "ptpc", "per_tensor", "per_1x128"):
+        m64 = Config.from_string("64_128_128_True")
+        assert m64.unsupported_reason(
+            _Problem(512, 256, 4096, 7168, 7168, 2048, 8, quant)
+        )
+        assert not m64.unsupported_reason(
+            _Problem(512, 256, 2048, 7168, 7168, 1024, 8, quant)
+        )
+    # The 16-row block-scale tile loops K (`k_outer`) only where K is a multiple of
+    # 512 and its Down parts are narrow: at inter_dim 4352 it holds the whole K.
+    m16 = Config.from_string("16_256_256_True")
+    assert m16.unsupported_reason(
+        _Problem(512, 256, 8704, 7168, 7168, 4352, 8, "per_1x128")
+    )
+    assert not m16.unsupported_reason(
+        _Problem(512, 256, 8192, 7168, 7168, 4096, 8, "per_1x128")
+    )
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):

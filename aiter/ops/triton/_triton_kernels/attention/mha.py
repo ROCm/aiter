@@ -702,7 +702,7 @@ def _attn_fwd(
     else:
         q_pe = None
     q = tl.load(q_ptrs, mask=q_mask, other=0.0, cache_modifier=q_cache_mod)
-    if IS_FP8:
+    if IS_FP8 and descale_q_ptr is not None:
         descale_q = tl.load(descale_q_ptr + off_z * stride_descale_q_z + off_q_head)
         descale_k = tl.load(descale_k_ptr + off_z * stride_descale_k_z + off_k_head)
         descale_v = tl.load(descale_v_ptr + off_z * stride_descale_v_z + off_k_head)
