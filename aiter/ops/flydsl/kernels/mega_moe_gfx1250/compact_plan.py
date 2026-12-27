@@ -1690,27 +1690,67 @@ def compile_tdm_compact_plan(
                     )
                     amax = fx.Float32(0.0)
                     chunks = []
-                    for c in range_constexpr(4):
-                        raw = buffer_load(
-                            rsrc_in,
-                            in_dw + fx.Int32(4 * c),
-                            vec_width=4,
-                            dtype=T.i32,
-                        )
-                        bf = fx.Vector(raw).bitcast(fx.BFloat16)
-                        chunks.append(bf)
-                        f32x8 = bf.to(fx.Float32)
-                        for j in range_constexpr(8):
-                            amax = fx.max(amax, abs(f32x8[j]))
+                    if const_expr(
+                        plan_blocks == 12 and npes == 4 and epr == 96
+                        and topk == 6 and align_m == 256
+                        and quant_model_dim == 5120 and quant_blocks == 128
+                    ):
+                        # Keep BF16 values and the existing scale conversion.
+                        # Independent short maxima avoid a 32-value serial chain.
+                        for c in range_constexpr(4):
+                            raw = buffer_load(
+                                rsrc_in, in_dw + fx.Int32(4 * c),
+                                vec_width=4, dtype=T.i32,
+                            )
+                            bf = fx.Vector(raw).bitcast(fx.BFloat16)
+                            chunks.append(bf)
+                            values = bf.to(fx.Float32)
+                            pairs = []
+                            for j in range_constexpr(4):
+                                pairs.append(fx.max(abs(values[2 * j]), abs(values[2 * j + 1])))
+                            left = fx.max(pairs[0], pairs[1])
+                            right = fx.max(pairs[2], pairs[3])
+                            amax = fx.max(amax, fx.max(left, right))
+                    else:
+                        for c in range_constexpr(4):
+                            raw = buffer_load(
+                                rsrc_in,
+                                in_dw + fx.Int32(4 * c),
+                                vec_width=4,
+                                dtype=T.i32,
+                            )
+                            bf = fx.Vector(raw).bitcast(fx.BFloat16)
+                            chunks.append(bf)
+                            f32x8 = bf.to(fx.Float32)
+                            for j in range_constexpr(8):
+                                amax = fx.max(amax, abs(f32x8[j]))
                     e8m0 = emit_mx_e8m0_scale(
                         amax, mode=_MX_ROUND_UP, dtype=_MX_FP4_E2M1
                     )
                     scale_f32 = (fx.Int32(e8m0) << fx.Int32(23)).bitcast(fx.Float32)
-                    for c in range_constexpr(4):
-                        packed = emit_cvt_scalef32_pk8_fp4_bf16(
-                            chunks[c], scale_f32, i32_ty=T.i32
+                    if const_expr(
+                        plan_blocks == 12 and npes == 4 and epr == 96
+                        and topk == 6 and align_m == 256
+                        and quant_model_dim == 5120 and quant_blocks == 128
+                    ):
+                        # Preserve each FP4 word and its normal wire position.
+                        # One aligned b128 store replaces four adjacent b32 stores.
+                        words = []
+                        for c in range_constexpr(4):
+                            packed = emit_cvt_scalef32_pk8_fp4_bf16(
+                                chunks[c], scale_f32, i32_ty=T.i32
+                            )
+                            words.append(fx.Int32(packed))
+                        buffer_store(
+                            fx.Vector.from_elements(words, dtype=fx.Int32),
+                            rsrc_out, out_dw,
                         )
-                        buffer_store(fx.Int32(packed), rsrc_out, out_dw + fx.Int32(c))
+                    else:
+                        for c in range_constexpr(4):
+                            packed = emit_cvt_scalef32_pk8_fp4_bf16(
+                                chunks[c], scale_f32, i32_ty=T.i32
+                            )
+                            buffer_store(fx.Int32(packed), rsrc_out, out_dw + fx.Int32(c))
                     buffer_store(
                         fx.Int8(fx.Int32(e8m0) & fx.Int32(0xFF)), rsrc_out, sc_b
                     )
