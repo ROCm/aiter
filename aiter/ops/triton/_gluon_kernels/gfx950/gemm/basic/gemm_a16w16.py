@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Compute-bound Gluon BF16/FP16 GEMM for gfx950, from ROCm/gfx950-gluon-tutorials (a16w16 v9,
-with the epilogue and the tile mapping of ROCm/gfx950-gluon-tutorials#71).
+with the epilogue, the tile mapping and the start halves of ROCm/gfx950-gluon-tutorials#71).
 
 The wrapper launches it with the MFMA scheduler of Triton (``schedule_hint``).
 """
@@ -16,6 +16,7 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     pid_grid_magic,
     remap_xcd,
+    tile_half_starts,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -159,6 +160,11 @@ def _gemm_a16w16_compute_bound_kernel(
         pid_m, pid_n = pid_grid(
             pid, gl.cdiv(M, BLOCK_M), gl.cdiv(N, BLOCK_N), GROUP_SIZE_M=GROUP_SIZE_M
         )
+    # The half of A and of B that this workgroup loads first. Below, "top" and "left"
+    # mean that half, which is the second half of the tile for some workgroups.
+    m_top, m_bot, n_left, n_right = tile_half_starts(
+        gl.program_id(axis=0) % NUM_XCDS, pid_m, pid_n, BLOCK_M, BLOCK_N
+    )
 
     # The shared layouts come from the dot-operand layouts, and the global-load
     # layouts come from the shared layouts.
@@ -218,13 +224,13 @@ def _gemm_a16w16_compute_bound_kernel(
 
     # On a ragged last tile, clamp the rows and columns to the matrix edge.
     # The masked stores drop the duplicate rows and columns.
-    rows_top = offs_am
-    rows_bot = offs_am + BLOCK_M // 2
+    rows_top = offs_am + m_top
+    rows_bot = offs_am + m_bot
     if not EVEN_M:
         rows_top = gl.minimum(rows_top, M - 1 - pid_m * BLOCK_M)
         rows_bot = gl.minimum(rows_bot, M - 1 - pid_m * BLOCK_M)
-    cols_left = offs_bn
-    cols_right = offs_bn + BLOCK_N // 2
+    cols_left = offs_bn + n_left
+    cols_right = offs_bn + n_right
     if not EVEN_N:
         cols_left = gl.minimum(cols_left, N - 1 - pid_n * BLOCK_N)
         cols_right = gl.minimum(cols_right, N - 1 - pid_n * BLOCK_N)
@@ -462,32 +468,31 @@ def _gemm_a16w16_compute_bound_kernel(
         + (pid_m * BLOCK_M).to(gl.int64) * stride_cm
         + (pid_n * BLOCK_N).to(gl.int64) * stride_cn
     )
+    # One offset tensor in a quadrant. Each quadrant pointer is computed just before
+    # its store: four offset tensors here compile to more register copies.
     c_rows = gl.multiple_of(offs_cm * stride_cm, 8)  # same alignment hint as the loads
-    c_tl_offsets = c_rows[:, None] + stride_cn * offs_cn[None, :]
-    c_tr_offsets = c_tl_offsets + BLOCK_N * stride_cn // 2
-    c_bl_offsets = c_tl_offsets + BLOCK_M * stride_cm // 2
-    c_br_offsets = c_bl_offsets + BLOCK_N * stride_cn // 2
+    c_offsets = c_rows[:, None] + stride_cn * offs_cn[None, :]
     if not EVEN_N:
         # The columns left in C are a multiple of 8. The hint keeps one 16-byte
         # store per thread; it cannot go on N, because Triton drops argument hints.
-        n_left = gl.multiple_of(N - pid_n * BLOCK_N, 8)
+        n_in_c = gl.multiple_of(N - pid_n * BLOCK_N, 8)
     mask_tl = None
     mask_tr = None
     mask_bl = None
     mask_br = None
     if not (EVEN_M and EVEN_N):
         # The ragged last tile stores only the rows and columns inside C.
-        m_left = M - pid_m * BLOCK_M
-        in_top = offs_cm[:, None] < m_left
-        in_bot = offs_cm[:, None] + BLOCK_M // 2 < m_left
+        m_in_c = M - pid_m * BLOCK_M
+        in_top = offs_cm[:, None] + m_top < m_in_c
+        in_bot = offs_cm[:, None] + m_bot < m_in_c
         if EVEN_N:
             in_left = (
                 offs_cn[None, :] < BLOCK_N
             )  # no column limit; gives the mask its shape
             in_right = in_left
         else:
-            in_left = offs_cn[None, :] < n_left
-            in_right = offs_cn[None, :] + BLOCK_N // 2 < n_left
+            in_left = offs_cn[None, :] + n_left < n_in_c
+            in_right = offs_cn[None, :] + n_right < n_in_c
         mask_tl = in_top & in_left
         mask_tr = in_top & in_right
         mask_bl = in_bot & in_left
@@ -498,20 +503,17 @@ def _gemm_a16w16_compute_bound_kernel(
     if ADD_BIAS:
         # The kernel adds bias[N] in fp32 before the downcast. It loads the bias
         # here, so that the load latency overlaps the last MFMAs.
-        bias_l_ptrs = (
-            bias_ptr
-            + (pid_n * BLOCK_N).to(gl.int64) * stride_bias
-            + offs_cn * stride_bias
-        )
-        bias_r_ptrs = bias_l_ptrs + BLOCK_N // 2 * stride_bias
+        bias_base = bias_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bias
+        bias_l_ptrs = bias_base + (offs_cn + n_left) * stride_bias
+        bias_r_ptrs = bias_base + (offs_cn + n_right) * stride_bias
         if EVEN_N:
             bias_l = gl.load(bias_l_ptrs).to(gl.float32)
             bias_r = gl.load(bias_r_ptrs).to(gl.float32)
         else:
-            bias_l = gl.load(bias_l_ptrs, mask=offs_cn < n_left, other=0).to(gl.float32)
-            bias_r = gl.load(
-                bias_r_ptrs, mask=offs_cn + BLOCK_N // 2 < n_left, other=0
-            ).to(gl.float32)
+            mask_l = offs_cn + n_left < n_in_c
+            mask_r = offs_cn + n_right < n_in_c
+            bias_l = gl.load(bias_l_ptrs, mask=mask_l, other=0).to(gl.float32)
+            bias_r = gl.load(bias_r_ptrs, mask=mask_r, other=0).to(gl.float32)
 
     # Iterations iterMax - 2 and iterMax - 1, one quadrant at a time (tl, tr, bl, br).
     # Each quadrant is stored before the next one starts, so the stores overlap the
@@ -526,8 +528,9 @@ def _gemm_a16w16_compute_bound_kernel(
     b_left_g = smemB_left.index(g_idx).load(dotOpLayoutB)
     acc_tl = gl.amd.cdna3.mfma(a_top_g, b_left_g, acc_tl, cd_regclass=LAST_CD)
     b_right = smemB_right.index(l_idx).load(dotOpLayoutB)
+    c_tl = c_base + (m_top * stride_cm + n_left * stride_cn)
     _store_quadrant(
-        acc_tl, bias_l, c_base, c_tl_offsets, mask_tl, gStoreLayoutC, WRITE_THROUGH
+        acc_tl, bias_l, c_tl, c_offsets, mask_tl, gStoreLayoutC, WRITE_THROUGH
     )
 
     acc_tr = gl.amd.cdna3.mfma(a_top, b_right, acc_tr, cd_regclass="a")
@@ -535,21 +538,24 @@ def _gemm_a16w16_compute_bound_kernel(
     b_right_g = smemB_right.index(g_idx).load(dotOpLayoutB)
     acc_tr = gl.amd.cdna3.mfma(a_top_g, b_right_g, acc_tr, cd_regclass=LAST_CD)
     a_bot = smemA_bot.index(l_idx).load(dotOpLayoutA)
+    c_tr = c_base + (m_top * stride_cm + n_right * stride_cn)
     _store_quadrant(
-        acc_tr, bias_r, c_base, c_tr_offsets, mask_tr, gStoreLayoutC, WRITE_THROUGH
+        acc_tr, bias_r, c_tr, c_offsets, mask_tr, gStoreLayoutC, WRITE_THROUGH
     )
 
     acc_bl = gl.amd.cdna3.mfma(a_bot, b_left, acc_bl, cd_regclass="a")
     a_bot_g = smemA_bot.index(g_idx).load(dotOpLayoutA)
     acc_bl = gl.amd.cdna3.mfma(a_bot_g, b_left_g, acc_bl, cd_regclass=LAST_CD)
+    c_bl = c_base + (m_bot * stride_cm + n_left * stride_cn)
     _store_quadrant(
-        acc_bl, bias_l, c_base, c_bl_offsets, mask_bl, gStoreLayoutC, WRITE_THROUGH
+        acc_bl, bias_l, c_bl, c_offsets, mask_bl, gStoreLayoutC, WRITE_THROUGH
     )
 
     acc_br = gl.amd.cdna3.mfma(a_bot, b_right, acc_br, cd_regclass="a")
     acc_br = gl.amd.cdna3.mfma(a_bot_g, b_right_g, acc_br, cd_regclass=LAST_CD)
+    c_br = c_base + (m_bot * stride_cm + n_right * stride_cn)
     _store_quadrant(
-        acc_br, bias_r, c_base, c_br_offsets, mask_br, gStoreLayoutC, WRITE_THROUGH
+        acc_br, bias_r, c_br, c_offsets, mask_br, gStoreLayoutC, WRITE_THROUGH
     )
 
 
