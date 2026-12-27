@@ -4,7 +4,7 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, arith
 
 
 @flyc.jit
@@ -39,6 +39,31 @@ def _lookback(
         else:
             source = fx.Int64(history[row * history_stride + NGRAM - 1 + back])
     return source
+
+
+@flyc.jit
+def _fold32_remainder(value: fx.Int64, size: fx.Int64):
+    # In this exact domain, 2**32 == 268 * size + factor, 0 <= factor < size.
+    # Five folds cover even an unsigned 64-bit input. The signed non-negative
+    # domain is smaller. The final bound is below 2**32 + size, so one size
+    # subtraction is sufficient before the unsigned 32-bit remainder.
+    result = fx.Int64(0)
+    if (value >= 0) & (size >= 15966422) & (size <= 16025997):
+        divisor = fx.Uint64(size)
+        factor = fx.Uint64(4294967296) - divisor * 268
+        reduced = fx.Uint64(value)
+        for digit in range_constexpr(5):
+            low = fx.Uint64(fx.Uint32(reduced))
+            high = fx.Uint64(fx.Uint32(reduced >> 32))
+            reduced = low + high * factor
+        reduced = fx.Uint64(arith.select(
+            reduced >= fx.Uint64(4294967296), reduced - divisor, reduced,
+        ))
+        result = fx.Int64(fx.Uint32(reduced) % fx.Uint32(size))
+    else:
+        # All other signed values and divisor sizes retain the original rule.
+        result = value % size
+    return result
 
 
 @flyc.kernel
@@ -89,8 +114,19 @@ def engram_snapshot_kernel(
     tid = fx.thread_idx.x
     layer = fx.block_idx.y
     if const_expr(LAYERS > 0):
-        token_lane = tid // BLOCK_H
-        head = tid % BLOCK_H
+        if const_expr(BLOCK_H % 4 == 0 and BLOCK % 8 == 0):
+            group = tid // 32
+            token_lane = (
+                (group // (BLOCK_H // 4)) * 8
+                + (tid % 32) // 4
+            )
+            head = (
+                (group % (BLOCK_H // 4)) * 4
+                + tid % 4
+            )
+        else:
+            token_lane = tid // BLOCK_H
+            head = tid % BLOCK_H
     else:
         token_lane = tid
         head = fx.Int32(0)
@@ -159,7 +195,7 @@ def engram_snapshot_kernel(
                     if live != 0:
                         size = fx.Int64(head_sizes[layer * head_stride + column])
                         offset = fx.Int64(head_offsets[layer * head_stride + column])
-                        result = rolling % size + offset
+                        result = _fold32_remainder(rolling, size) + offset
                     row_ids[
                         layer * row_layer_stride + token * row_token_stride + column
                     ] = result
