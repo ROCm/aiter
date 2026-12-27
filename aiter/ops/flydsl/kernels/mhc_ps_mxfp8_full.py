@@ -8827,7 +8827,8 @@ def build_main_full_physical29(device, width=HIDDEN, repeats=20,
              _pointer_bits(post_out), _pointer_bits(comb_out), _pointer_bits(layer_input),
              _pointer_bits(next_pre), _pointer_bits(hc_scale), _pointer_bits(hc_base),
              _pointer_bits(norm_weight), shared_address],
-            ASM_PREFIX + ASM_BODY + "\n" + ASM_SUFFIX,
+            ASM_PREFIX + "s_branch .L_p046_ps_body\n.p2align 7\n"
+            ".L_p046_ps_body:\n" + ASM_BODY + "\n" + ASM_SUFFIX,
             CONSTRAINTS,
             has_side_effects=True,
         )
