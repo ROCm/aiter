@@ -7,13 +7,52 @@ Pointer order, unread BF16 dummy pointers and runtime scalars match that caller.
 The ordinary FlyDSL compiler builds the complete measured mnemonic schedule.
 """
 
-from functools import cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 import torch
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+@lru_cache(maxsize=4096)
+def _pointer_value(dtype, address):
+    # PointerJitArg contains only this address, element type and alignment.
+    # No Tensor, storage or stream lifetime is retained in the cache.
+    from flydsl.compiler import from_c_void_p
+
+    return from_c_void_p(dtype, address)
+
+
+def _live_pointer(tensor, dtype):
+    tensor_type = type(tensor)
+    if tensor_type is torch.Tensor or tensor_type is torch.nn.Parameter:
+        return _pointer_value(dtype, tensor.data_ptr())
+    from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg
+
+    return ptr_arg(tensor, dtype)
+
+
+@lru_cache(maxsize=128)
+def _stream_value(raw_stream):
+    import flydsl.expr as fx
+
+    return fx.Stream(raw_stream)
+
+
+@lru_cache(maxsize=1024)
+def _pointer_tuple(dtype, addresses):
+    # Only scalar addresses and their element type identify cached wrappers.
+    # A later call rereads every Tensor's address; no Tensor/storage is retained.
+    return tuple(_pointer_value(dtype, address) for address in addresses)
+
+
+def _runtime_pointer_tuple(tensors, dtype):
+    if all(type(t) is torch.Tensor or type(t) is torch.nn.Parameter for t in tensors):
+        return _pointer_tuple(dtype, tuple(t.data_ptr() for t in tensors))
+    # Preserve subclass and FakeTensor validation/pointer extraction.
+    return tuple(_live_pointer(t, dtype) for t in tensors)
 
 
 @cache
@@ -46,16 +85,18 @@ def main_asm_packed_launch(
     assert partials.dtype == torch.float32 and partials.is_contiguous()
     assert partials.storage_offset() == 0 and partials.numel() == 16 * rows * 33
     launcher, shim, byte = launch_plan(residual.device.index)
-    ptr = shim.ptr_arg
-    dummy = ptr(hc_base, byte)
+    pointers = _runtime_pointer_tuple((
+        residual, sublayer_out, post_mix, comb_mix, pre_mix, fn_packed,
+        residual_out, post_out, comb_out, layer_input, next_pre, hc_scale,
+        hc_base, norm_weight, partials,
+    ), byte)
+    dummy = pointers[12]
     ordered = (
-        ptr(residual, byte), ptr(sublayer_out, byte), ptr(post_mix, byte),
-        ptr(comb_mix, byte), ptr(pre_mix, byte), ptr(fn_packed, byte), rows, 16,
-        ptr(residual_out, byte), ptr(post_out, byte), ptr(comb_out, byte),
-        ptr(layer_input, byte), ptr(next_pre, byte), ptr(hc_scale, byte), dummy,
-        ptr(norm_weight, byte), ptr(partials, byte), dummy, hidden,
+        pointers[0], pointers[1], pointers[2], pointers[3], pointers[4], pointers[5], rows, 16,
+        pointers[6], pointers[7], pointers[8], pointers[9], pointers[10], pointers[11], dummy,
+        pointers[13], pointers[14], dummy, hidden,
         float(rms_eps), float(hc_pre_eps), float(hc_sinkhorn_eps), float(hc_post_mult),
         float(norm_eps), sinkhorn_repeat, rows, dummy, dummy, 0,
     )
-    stream = shim.current_stream_arg(residual.device)
+    stream = _stream_value(shim.current_raw_stream(residual.device))
     shim._run_compiled(launcher, *ordered, stream)

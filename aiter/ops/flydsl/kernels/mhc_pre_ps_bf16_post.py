@@ -8087,6 +8087,14 @@ def _kernarg_pointer():
     owner = ir.InsertionPoint.current.block.owner
     assert owner.operation.name == "gpu.func"
     assert len(owner.regions[0].blocks[0].arguments) == 29
+    # LLVM's inreg kernel arguments request SPI kernarg preloading. The first
+    # sixteen natural-layout arguments occupy DWORD0..29 (120 bytes), matching
+    # the native descriptor. Keep the full 29-argument visible interface.
+    attributes = []
+    for index in range(29):
+        attributes.append(ir.DictAttr.get({"llvm.inreg": ir.UnitAttr.get()})
+                          if index < 16 else ir.DictAttr.get({}))
+    owner.attributes["arg_attrs"] = ir.ArrayAttr.get(attributes)
     # Preserve the stock pipeline and all existing target options.
     gpu_module = owner.operation.parent
     assert gpu_module.name == 'gpu.module'
@@ -8113,15 +8121,22 @@ CONSTRAINTS = ",".join(
 )
 
 # Native BF16 PS descriptor: FP_ROUND=0 and FP_DENORM=0. Native hardware
-# kernarg preload puts raw DWORD0..29 in s2..31. Rebuild those live-ins from
-# the actual compiler kernarg pointer before the uniformly relocated body.
-PREFIX_LINES = ["s_round_mode 0", "s_denorm_mode 0"]
-PREFIX_LINES += [
-    "s_load_b64 s[" + str(2 + 2 * pair) + ":" + str(3 + 2 * pair)
-    + "], s[0:1], " + hex(8 * pair)
-    for pair in range(15)
+# kernarg preload puts raw DWORD0..29 in s2..31, requested by the inreg
+# annotations. Preserve those live-ins before the uniformly relocated body.
+# LLVM SIInsertWaitcnts keeps its required initial unclaused VMEM sequence.
+# MI400 Shader Programming Guide 6.9.5 (page 258) requires REPLAY_MODE changes
+# after already-issued memory instructions to immediately follow S_WAIT_IDLE.
+# Preserve that full idle barrier, not only XCNT, before restoring native mode.
+# CDNA5 ISA 3.4.3 defines zero as single-VMEM-group mode. The complete native
+# schedule retains its explicit memory waits and all calculation instructions.
+PREFIX_LINES = [
+    "s_wait_idle",
+    "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 0",
+    "s_round_mode 0", "s_denorm_mode 0",
 ]
-PREFIX_LINES += ["s_wait_kmcnt 0", "s_set_vgpr_msb 0"]
+# The actual descriptor preloads DWORD0..29 directly into s2..31. No entry
+# SMEM reload is required; the compile-only descriptor gate verifies length30.
+PREFIX_LINES += ["s_set_vgpr_msb 0"]
 ASM_PREFIX = "\n".join(PREFIX_LINES) + "\n"
 
 
