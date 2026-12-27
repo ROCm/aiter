@@ -1979,6 +1979,21 @@ def _pt_vector_inputs(x, w):
     )
 
 
+def _pt_scale(scale, name, count, device):
+    """The kernel indexes FP32 scales linearly, with no stride argument."""
+    if (
+        scale is None
+        or scale.dtype != torch.float32
+        or scale.numel() != count
+        or scale.device != device
+    ):
+        got = None if scale is None else (scale.dtype, tuple(scale.shape), scale.device)
+        raise ValueError(
+            f"per_token needs {name} as fp32 with {count} values on {device}, got {got}"
+        )
+    return scale.contiguous()
+
+
 def _pt_dense_buffers(x, w, sx, sw, out, ids, experts, valid):
     # The compact kernels use vector loads for X/W and flat descriptors
     # for the scales and routing metadata. Keep these checks capture-safe.
@@ -2105,6 +2120,22 @@ def _flydsl_moe_stage1_impl(
     _v2_output_layout = _fuse_any_quant and not _is_splitk and v2_output_layout
 
     dev = a.device
+    if per_token:
+        if not (a_dtype == "fp8" and b_dtype == "fp8") or out_dtype not in (
+            "bf16",
+            "f16",
+        ):
+            raise NotImplementedError(
+                "per_token stage1 is fp8 x fp8 with bf16 or f16 output, got "
+                f"{a_dtype} x {b_dtype} -> {out_dtype}"
+            )
+        if bias is not None or _is_splitk or gate_mode != "separated":
+            raise NotImplementedError(
+                "per_token stage1 supports neither bias, split-K nor interleaved weights"
+            )
+        a1_scale = _pt_scale(a1_scale, "a1_scale", token_num, dev)
+        w1_scale = _pt_scale(w1_scale, "w1_scale", E * inter_dim * 2, dev)
+
     # a16w-mix ported gemm1: bf16 A x {mxfp4 (a16w4), int4 (a16wi4), bf16 (a16w16)}
     # W -> bf16 sorted intermediate, threaded to stage2 unchanged. Tiles from the
     # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle;
@@ -2450,38 +2481,6 @@ def _flydsl_moe_stage1_impl(
         "k_wave": k_wave,
     }
     if per_token:
-        # QuantType.per_Token: fp32 scales, one a token and one a gate / up
-        # channel of each expert; applied in the kernel before the activation.
-        if not (a_dtype == "fp8" and b_dtype == "fp8") or out_dtype not in (
-            "bf16",
-            "f16",
-        ):
-            raise NotImplementedError(
-                "per_token stage1 is fp8 x fp8 with bf16 or f16 output, got "
-                f"{a_dtype} x {b_dtype} -> {out_dtype}"
-            )
-        if bias is not None or _is_splitk or gate_mode != "separated":
-            raise NotImplementedError(
-                "per_token stage1 supports neither bias, split-K nor interleaved weights"
-            )
-        if (
-            a1_scale is None
-            or a1_scale.dtype != torch.float32
-            or a1_scale.numel() != token_num
-        ):
-            raise ValueError(
-                "per_token stage1 needs a1_scale as fp32 with one value a token "
-                f"({token_num}), got {None if a1_scale is None else (a1_scale.dtype, tuple(a1_scale.shape))}"
-            )
-        if (
-            w1_scale is None
-            or w1_scale.dtype != torch.float32
-            or w1_scale.numel() != E * inter_dim * 2
-        ):
-            raise ValueError(
-                "per_token stage1 needs w1_scale as fp32 [experts, 2 * inter_dim], got "
-                f"{None if w1_scale is None else (w1_scale.dtype, tuple(w1_scale.shape))}"
-            )
         compile_kwargs["per_token"] = True
         if pt_k_tail:
             if pt_k128:
@@ -2856,6 +2855,16 @@ def _flydsl_moe_stage2_impl(
 ) -> torch.Tensor:
     """Run stage2 with injectable compiler and launch-argument builders."""
 
+    if per_token:
+        if not (a_dtype == "fp8" and b_dtype == "fp8"):
+            raise NotImplementedError(
+                f"per_token stage2 is fp8 x fp8 only, got {a_dtype} x {b_dtype}"
+            )
+        if bias is not None or return_per_slot:
+            raise NotImplementedError(
+                "per_token stage2 supports neither bias nor return_per_slot"
+            )
+
     if fp8_route_out and (
         mode != "reduce"
         or return_per_slot
@@ -2965,36 +2974,6 @@ def _flydsl_moe_stage2_impl(
             )
         return out
 
-    if per_token:
-        # QuantType.per_Token: fp32 scales, one a route (A2 row order) and one
-        # an output channel of each expert; applied in the kernel's epilogue.
-        if not (a_dtype == "fp8" and b_dtype == "fp8"):
-            raise NotImplementedError(
-                f"per_token stage2 is fp8 x fp8 only, got {a_dtype} x {b_dtype}"
-            )
-        if bias is not None or return_per_slot:
-            raise NotImplementedError(
-                "per_token stage2 supports neither bias nor return_per_slot"
-            )
-        _rows = inter_states.shape[0] * inter_states.shape[1]
-        if (
-            a2_scale is None
-            or a2_scale.dtype != torch.float32
-            or a2_scale.numel() != _rows
-        ):
-            raise ValueError(
-                "per_token stage2 needs a2_scale as fp32 with one value a route "
-                f"({_rows}), got {None if a2_scale is None else (a2_scale.dtype, tuple(a2_scale.shape))}"
-            )
-        if (
-            w2_scale is None
-            or w2_scale.dtype != torch.float32
-            or w2_scale.numel() != w2.shape[0] * w2.shape[1]
-        ):
-            raise ValueError(
-                "per_token stage2 needs w2_scale as fp32 [experts, model_dim], got "
-                f"{None if w2_scale is None else (w2_scale.dtype, tuple(w2_scale.shape))}"
-            )
     if inter_states.ndim != 3:
         raise ValueError(
             "stage2 intermediate must be 3D "
@@ -3005,6 +2984,15 @@ def _flydsl_moe_stage2_impl(
     E = w2.shape[0]
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[2]
+
+    if per_token:
+        if inter_states.shape[1] != topk or w2.shape != (E, model_dim, inter_dim):
+            raise ValueError(
+                f"per_token stage2 needs [tokens, {topk}, {inter_dim}] activations "
+                f"and [{E}, {model_dim}, {inter_dim}] weights"
+            )
+        a2_scale = _pt_scale(a2_scale, "a2_scale", x_rows, inter_states.device)
+        w2_scale = _pt_scale(w2_scale, "w2_scale", E * model_dim, inter_states.device)
 
     # Check the requested mode and K tile before applying runtime overrides.
     pt_fused = False

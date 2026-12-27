@@ -134,6 +134,11 @@ def test_pt_name_on_separated_stage1():
         assert get_flydsl_kernel_params(name) is None, name
 
 
+def _strided_scale(scale):
+    # A paired scale buffer can leave a stride of two even after view(-1).
+    return torch.stack((scale, torch.zeros_like(scale)), -1)[..., 0]
+
+
 def _reference_stage1(a1, a1_scale, w1, w1_scale, topk_ids, limit=None):
     """silu(X @ W_gate.T) * (X @ W_up.T) of each route, in fp32; `limit` bounds the
     gate from above and the up value on both sides first (runtime swiglu_limit)."""
@@ -172,6 +177,8 @@ def test_per_token_stage1_matches_reference(
     w1_f *= torch.rand(experts, 2 * inter_dim, 1, device=dev) * 2 + 0.1
     a1, a1_scale = aiter.pertoken_quant(a1_f, quant_dtype=dtypes.fp8)
     w1, w1_scale = aiter.pertoken_quant(w1_f, quant_dtype=dtypes.fp8)
+    if k_wave > 1:
+        a1_scale, w1_scale = _strided_scale(a1_scale), _strided_scale(w1_scale)
     score = torch.randn(token, experts, device=dev)
     topk_weights, topk_ids = torch.topk(torch.softmax(score, -1), topk, dim=-1)
     topk_ids = topk_ids.to(dtypes.i32)
@@ -250,6 +257,8 @@ def test_per_token_stage2_matches_reference(
     w2_f *= torch.rand(experts, model_dim, 1, device=dev) * 4 + 0.1
     a2, a2_scale = aiter.pertoken_quant(a2_f, quant_dtype=dtypes.fp8)
     w2, w2_scale = aiter.pertoken_quant(w2_f, quant_dtype=dtypes.fp8)
+    if sort_block_m:
+        a2_scale, w2_scale = _strided_scale(a2_scale), _strided_scale(w2_scale)
     score = torch.randn(token, experts, device=dev)
     topk_weights, topk_ids = torch.topk(torch.softmax(score, -1), topk, dim=-1)
     topk_ids = topk_ids.to(dtypes.i32)
