@@ -478,6 +478,16 @@ def compile_tdm_compact_plan(
     if plan_blocks != 1:
         kernel_name += f"_b{plan_blocks}"
     quant_blocks = int(quant_blocks)
+    _p046_b12_wire = (
+        plan_blocks == 12 and npes == 4 and epr == 96 and topk == 6
+        and align_m == 256 and quant_model_dim == 5120 and quant_blocks == 128
+        and s1f
+    )
+    if _p046_b12_wire:
+        # Preserve exactly twelve plan/barrier owners. The remaining workgroups
+        # only execute the original disjoint grid-stride wire quantization.
+        # 12+244 workgroups cover the 256-CU gfx1250 test environment.
+        quant_blocks = 244
     if quant_blocks:
         if not (s1f and quant_model_dim and quant_row_stride):
             raise ValueError("fused quant needs s1f and the wire geometry")
@@ -1690,11 +1700,7 @@ def compile_tdm_compact_plan(
                     )
                     amax = fx.Float32(0.0)
                     chunks = []
-                    if const_expr(
-                        plan_blocks == 12 and npes == 4 and epr == 96
-                        and topk == 6 and align_m == 256
-                        and quant_model_dim == 5120 and quant_blocks == 128
-                    ):
+                    if const_expr(_p046_b12_wire):
                         # Keep BF16 values and the existing scale conversion.
                         # Independent short maxima avoid a 32-value serial chain.
                         for c in range_constexpr(4):
@@ -1728,11 +1734,7 @@ def compile_tdm_compact_plan(
                         amax, mode=_MX_ROUND_UP, dtype=_MX_FP4_E2M1
                     )
                     scale_f32 = (fx.Int32(e8m0) << fx.Int32(23)).bitcast(fx.Float32)
-                    if const_expr(
-                        plan_blocks == 12 and npes == 4 and epr == 96
-                        and topk == 6 and align_m == 256
-                        and quant_model_dim == 5120 and quant_blocks == 128
-                    ):
+                    if const_expr(_p046_b12_wire):
                         # Preserve each FP4 word and its normal wire position.
                         # One aligned b128 store replaces four adjacent b32 stores.
                         words = []
