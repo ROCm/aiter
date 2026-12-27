@@ -979,6 +979,13 @@ class _CompactDispatch(_Dispatch):
                     # Only LDS staging is bounded; all external capacities,
                     # maps, flags and the 15-field kernel ABI stay unchanged.
                     route_bound = 2 * 8192
+            if (plan_s1f and not write_tok_map and qb == 128 and align_m == 256
+                    and self.config.world_size == 4 and self.config.topk == 6
+                    and self.config.hidden_dim == 5120 and self.config.experts_per_rank == 96
+                    and blocks == 1 and waves == 16 and token_count == 1):
+                # Six active routes in the captured decode bucket. Preserve
+                # the full arena, wire quantization and 15-field GPU ABI.
+                route_bound = 128
             key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_bound)
         else:
             waves, blocks = None, None
