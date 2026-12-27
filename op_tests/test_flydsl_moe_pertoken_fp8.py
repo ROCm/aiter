@@ -394,6 +394,55 @@ def test_per_token_stage2_matches_reference(
 
 
 @_GFX950
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_per_token_reduce_skips_unwritten_slots(monkeypatch, with_ids):
+    """Exercise the non-fused reduce path with duplicate and nonlocal routes."""
+    dev = "cuda"
+    t, h, i, e, k = 3, 512, 128, 4, 2
+    ids = torch.tensor([[0, 0], [2, 1], [2, 3]], dtype=dtypes.i32, device=dev)
+    weights = torch.ones((t, k), device=dev)
+    local = torch.tensor([2], dtype=dtypes.i32, device=dev)
+    sid, sw, experts, valid, out = moe_sorting(
+        ids, weights, e, h, dtypes.fp16, 32, num_local_tokens=local
+    )
+    # Poison the per-slot scratch to make a missing write deterministic.
+    empty = torch.empty
+
+    def poison(*args, **kwargs):
+        buf = empty(*args, **kwargs)
+        if buf.shape == (t * k * h,) and buf.dtype == dtypes.fp16:
+            buf.fill_(torch.nan)
+        return buf
+
+    monkeypatch.setattr(torch, "empty", poison)
+    flydsl_moe_stage2(
+        inter_states=torch.ones(t, k, i, device=dev).to(dtypes.fp8),
+        w2=shuffle_weight(torch.ones(e, h, i, device=dev).to(dtypes.fp8), (16, 16)),
+        sorted_token_ids=sid,
+        sorted_expert_ids=experts,
+        num_valid_ids=valid,
+        out=out,
+        topk=k,
+        tile_m=32,
+        tile_n=128,
+        tile_k=128,
+        a_dtype="fp8",
+        b_dtype="fp8",
+        out_dtype="f16",
+        mode="reduce",
+        w2_scale=torch.ones(e, h, device=dev),
+        a2_scale=torch.ones(t, k, device=dev),
+        sorted_weights=sw,
+        per_token=True,
+        topk_ids=ids if with_ids else None,
+        use_valid_token_count=True,
+    )
+    # The sort keeps one copy of expert 0. Token 2 is outside the local prefix.
+    expected = torch.tensor([i, 2 * i, 0], dtype=dtypes.fp16, device=dev)
+    torch.testing.assert_close(out, expected[:, None].expand_as(out), rtol=0, atol=0)
+
+
+@_GFX950
 def test_per_token_stage2_rejects_block_scales():
     dev = "cuda"
     a2 = torch.zeros(4, 2, 256, dtype=dtypes.fp8, device=dev)

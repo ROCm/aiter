@@ -1478,7 +1478,7 @@ def _clear_incomplete_rows(
     experts: int,
     use_valid_token_count: bool,
 ) -> None:
-    """Prepare A4W4 and A8W4 reduction scratch without a full write for ordinary routes."""
+    """Prepare reduction scratch without a full write for ordinary routes."""
     if not tokens:
         return
     # Only inspect the same packed IDs the sort read. A presorted call
@@ -3160,12 +3160,17 @@ def _flydsl_moe_stage2_impl(
                 if zeroed_routes is not None
                 else torch.empty(shape, device=out.device, dtype=dtype)
             )
-            # A8W4 fused_moe forwards the original IDs. Leave other callers
-            # of this launcher (e.g. FHMoE) on their own scratch contract.
-            if (
-                zeroed_routes is None
-                and b_dtype == "fp4"
-                and (a_dtype == "fp4" or (a_dtype == "fp8" and topk_ids is not None))
+            # Sorting can omit duplicate or dropped slots. The ordinary
+            # per-token reduction reads every slot, including omitted ones.
+            # Presorted calls without the original IDs clear the whole buffer.
+            if zeroed_routes is None and (
+                per_token
+                or (
+                    b_dtype == "fp4"
+                    and (
+                        a_dtype == "fp4" or (a_dtype == "fp8" and topk_ids is not None)
+                    )
+                )
             ):
                 # GEMM2 skips whole N tiles of padding. For A8W4 EP, the
                 # reduction masks remote experts and the IDs are global.

@@ -2256,8 +2256,16 @@ def _fused_moe_impl(
         if (
             runtime_stage2_reduce
             and _stage2_override is None
-            and q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
-            and w1.dtype == dtypes.fp4x2
+            and (
+                (q_dtype_a in (dtypes.fp4x2, dtypes.fp8) and w1.dtype == dtypes.fp4x2)
+                or (
+                    quant_type == QuantType.per_Token
+                    and q_dtype_a == w1.dtype == dtypes.fp8
+                    # Avoid allocating scratch for potential fused reductions.
+                    # If fusion declines, the launcher checks the route IDs.
+                    and (M > 2 or inter_dim > 512)
+                )
+            )
         ):
             scratch = moev2_sort.fp4_sort_scratch(
                 metadata.stage2, topk_ids, model_dim, dtype, num_local_tokens
@@ -7036,13 +7044,14 @@ def fused_moe_2stages(
         _flydsl_v2_stage2_wrapper,
         _mxfp4_a4w4_stage2_fw,
     ):
-        # EP can omit remote routes. A4W4 and A8W4 also check for incomplete rows
-        # before GEMM2 writes the per-route reduction scratch.
+        # EP can omit remote routes. The reduction scratch also needs a
+        # check for dropped and duplicate routes before GEMM2 writes it.
         if expert_mask is not None:
             extra_stage2_args["expert_mask"] = expert_mask
         if (
             expert_mask is not None
             or check_routes
+            or (quant_type == QuantType.per_Token and w1.dtype == dtypes.fp8)
             or stage2_keywords.get("skip_dropped_routes")
         ):
             extra_stage2_args["topk_ids"] = topk_ids
