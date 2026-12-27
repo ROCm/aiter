@@ -10,7 +10,7 @@ from ..jit.core import AITER_CSRC_DIR, compile_ops
 from ..jit.utils.moe_recipes import MOE_MODULE_ABI_TAG
 from ..utility import dtypes
 from .enum import ActivationType, QuantType
-from .moe_limits import normalize_swiglu_limit
+from .moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 torch.int4 = getattr(torch, "int4", torch.uint32)
 
@@ -188,6 +188,21 @@ def fmoe(
 ) -> None: ...
 
 
+@compile_ops("module_moe_g1u1_bf16_small_m", ffi_type="ctypes")
+def fmoe_g1u1_bf16_small_m(
+    out: Tensor,
+    input: Tensor,
+    gate: Tensor,
+    down: Tensor,
+    topk_ids: Tensor,
+    topk_weights: Tensor,
+    act_workspace: Tensor,
+    topk: int,
+    gate_is_shuffled: bool,
+    down_is_shuffled: bool,
+) -> None: ...
+
+
 @compile_ops("module_moe_fmoe_asm", ffi_type="ctypes")
 def fmoe_int8_g1u0(
     out: Tensor,
@@ -224,6 +239,7 @@ def fmoe_g1u1(
     kernelName: str | None = "",
     fc2_smooth_scale: Tensor | None = None,
     activation: int | None = ActivationType.Silu.value,
+    intermediate_pad: int = 0,
 ) -> None: ...
 
 
@@ -646,11 +662,12 @@ def get_moe_stage_module(
         Adtype != "f8"
         or Bdtype != "f8"
         or act != "silu"
-        or quant_type != QuantType.per_1x128
+        or quant_type not in RUNTIME_SILU_LIMIT_QUANT_TYPES
         or is_splitk
     ):
         raise ValueError(
-            "Runtime SwiGLU limit requires non-split FP8 per_1x128 CK SiLU"
+            "Runtime SwiGLU limit requires non-split FP8 per_1x128 / per_Token / "
+            "per_Tensor CK SiLU"
         )
     quant_type = str(quant_type).split(".")[-1].lower()
 
@@ -699,12 +716,34 @@ def ck_moe_stage1_fwd(
     dst_type: torch.dtype | None = None,
     swiglu_limit: float | None = None,
 ):
+    if activation == ActivationType.Relu2:
+        if sorted_weights is not None:
+            raise ValueError(
+                "ck_moe_stage1_fwd: ActivationType.Relu2 does not support "
+                "sorted_weights at this entry point; CK applies the routed "
+                "weight before squaring (relu(r*x)**2 instead of "
+                "r*relu(x)**2). Apply routed weights in stage 2 instead."
+            )
+        expected_n = w1.shape[1]
+        if out.shape[-1] != expected_n:
+            raise ValueError(
+                "ck_moe_stage1_fwd: ActivationType.Relu2 is gate-only, so "
+                f"out must be w1.shape[1]={expected_n} wide; got "
+                f"out.shape[-1]={out.shape[-1]}. A narrower (gated-style "
+                "half-width) output buffer would let CK write beyond the "
+                "allocation."
+            )
     limit = normalize_swiglu_limit(swiglu_limit) if swiglu_limit else None
     if limit is not None:
         if quant_type == QuantType.per_128x128:
             quant_type = QuantType.per_1x128
-        if activation != ActivationType.Silu or quant_type != QuantType.per_1x128:
-            raise ValueError("Runtime clamp requires per_1x128 CK SiLU")
+        if (
+            activation != ActivationType.Silu
+            or quant_type not in RUNTIME_SILU_LIMIT_QUANT_TYPES
+        ):
+            raise ValueError(
+                "Runtime clamp requires per_1x128 / per_Token / per_Tensor CK SiLU"
+            )
         if kernelName and ("Splitk" in kernelName or "_silu_" not in kernelName):
             raise ValueError("Runtime clamp requires a non-split CK SiLU kernel")
         splitk = 0

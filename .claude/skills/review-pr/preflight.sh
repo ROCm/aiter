@@ -59,20 +59,37 @@ else
 fi
 
 echo "[persistence]"
-# Match the runner registered for THIS repo. A box registered for several repos lists several
-# units, and checking whichever sorts first can report green for someone else's runner -- or red
-# for a correctly installed one. Fall back to the user scope, where svc.sh puts it without sudo.
+# Match the runner(s) registered for THIS repo. A box registered for several repos lists
+# several units, and a box running several lanes registers one agent each -- so checking
+# whichever sorts first can report green for someone else's runner, or vouch for one lane
+# while another is a hand-started agent that dies on the next reboot, quietly taking the box
+# below the lane count the queue gate quotes. Check EVERY unit. Fall back to the user scope,
+# where svc.sh puts it without sudo.
 # `show -p Restart` is parsed rather than `--value`, which needs systemd >= 230.
 scope=""
-svc=$(systemctl list-unit-files 'actions.runner.*aiter*' --no-legend 2>/dev/null | awk '{print $1; exit}')
-if [ -z "$svc" ]; then
-  svc=$(systemctl --user list-unit-files 'actions.runner.*aiter*' --no-legend 2>/dev/null | awk '{print $1; exit}')
-  [ -n "$svc" ] && scope="--user"
+svcs=$(systemctl list-unit-files 'actions.runner.*aiter*' --no-legend 2>/dev/null | awk '{print $1}')
+if [ -z "$svcs" ]; then
+  svcs=$(systemctl --user list-unit-files 'actions.runner.*aiter*' --no-legend 2>/dev/null | awk '{print $1}')
+  [ -n "$svcs" ] && scope="--user"
 fi
-[ -n "$svc" ] && echo "     unit: $svc${scope:+ (user scope)}"
-chk "runner is a systemd service (survives reboot and crash)" \
-    "[ -n \"$svc\" ] && systemctl $scope is-enabled \"$svc\" >/dev/null 2>&1 && [ \"\$(systemctl $scope show -p Restart \"$svc\" 2>/dev/null | cut -d= -f2)\" = always ]" \
-    "a hand-started runner dies on the next reboot; the job then sits in 'queued' with no failure and no notification -- install it (sudo ./svc.sh install <user>) and add the Restart=always drop-in (RUNNER-SETUP.md section 5)"
+if [ -z "$svcs" ]; then
+  echo "  ❌ no runner service for this repo — a hand-started runner dies on the next reboot; the job then sits in 'queued' with no failure and no notification -- install it (sudo ./svc.sh install <user>) and add the Restart=always drop-in (RUNNER-SETUP.md section 5)"
+  bad=$((bad+1))
+else
+  n=0
+  for svc in $svcs; do
+    n=$((n+1)); echo "     unit: $svc${scope:+ (user scope)}"
+    if systemctl $scope is-enabled "$svc" >/dev/null 2>&1 \
+       && [ "$(systemctl $scope show -p Restart "$svc" 2>/dev/null | cut -d= -f2)" = "always" ]; then
+      echo "  ✅ $svc survives reboot and crash"
+      ok=$((ok+1))
+    else
+      echo "  ❌ $svc — a hand-started runner dies on the next reboot; the job then sits in 'queued' with no failure and no notification -- install it (sudo ./svc.sh install <user>) and add the Restart=always drop-in (RUNNER-SETUP.md section 5)"
+      bad=$((bad+1))
+    fi
+  done
+  echo "  runner pool: $n agent(s) registered for this repo"
+fi
 
 echo "[publish identity]"
 tok=""

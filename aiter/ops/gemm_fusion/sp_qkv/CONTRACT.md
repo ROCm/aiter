@@ -1,4 +1,10 @@
-# `sp_qkv_fused` v1 — AITER contract sheet
+# `sp_qkv_fused` v2 — AITER contract sheet
+
+(Registered contract version 2. v1 is superseded: it had no type annotations for
+`infer_schema` to build a schema from and could not be registered at all. v2 adds
+annotations and `mutates_args=`, drops `group`/`stream` from the registered contract, and
+renames the registered `mode` keyword to `op_mode` -- see the naming note in section 2
+and the public/registered split it documents.)
 
 Status: **contract + reference native.** AITER owns this sheet and the public op
 signature. The tuned kernel implementation, profile/config data and GPU evidence live in
@@ -41,6 +47,17 @@ The routed wrapper preserves this signature; the 15 required parameters arrive a
 provider as a positional tuple with defaults applied, and the keyword-only tail as a
 read-only mapping. No `*args`/`**kwargs` in the public contract.
 
+**Naming note for providers:** the public function above takes `mode=` and callers are
+unaffected. The *registered/routed* contract a provider's `select()`/`run()` receives in
+`kwargs`, however, renames this parameter to `op_mode` -- a mutating custom op named
+`mode` collides with a `torch.compile` internal (`auto_functionalized_v2`'s fake handler
+receives a positional `mode` plus a `**kwargs` that would also contain a key literally
+named `mode`). `group`/`stream` are also absent from the registered contract (see the
+row below); they are native-reference-only knobs no custom-op schema can express, and
+`sp_qkv_fused` bypasses routing and calls the native reference directly whenever either
+is given a non-`None` value. In short: write `mode=` when calling `sp_qkv_fused`; read
+`kwargs["op_mode"]` (never `kwargs["mode"]`) inside `select()`/`run()`.
+
 | parameter | meaning |
 |---|---|
 | `q` | bf16 `[T, 16, 128]`, in-place output |
@@ -53,7 +70,7 @@ read-only mapping. No `*args`/`**kwargs` in the public contract.
 | `positions`, `slot_mapping` | int64 `[>= T]`; pad rows are position 0 / slot `-1` |
 | `k_cache`, `v_cache` | fp8 golden-shuffle KV caches; page 128 dense, page 16 indexer/reuse |
 | `k_scale`, `v_scale` | fp32 KV cache scales |
-| `mode` | keyword-only required: `"dense"` \| `"indexer"` \| `"reuse"` |
+| `mode` | keyword-only required: `"dense"` \| `"indexer"` \| `"reuse"`. Named `mode` in the public signature above; the registered/routed contract a provider's `select()`/`run()` sees in `kwargs` carries this same value under the key `op_mode` instead (see the naming note above) |
 | `k`, `v` | bf16 `[T, 1, 128]` outputs, required for dense/reuse |
 | `index_q` | bf16 `[T, 1, 128]` output, required for indexer |
 | `index_q_norm_w`, `index_k_norm_w` | fp32 `[128]`, required for indexer |
@@ -110,7 +127,7 @@ behaviour belong to the provider repo.
 
 | condition | behaviour |
 |---|---|
-| `mode` not in `{"dense","indexer","reuse"}` | `ValueError` from the public op before dispatch |
+| `mode` not in `{"dense","indexer","reuse"}` (checked on the native reference regardless of whether it is reached via `mode=` on the public op or `op_mode` in the routed contract) | `ValueError` from the public op before dispatch |
 | mode-specific required tensors missing | `ValueError` from the public op |
 | tensor dtype/shape/layout violation in the native reference | `ValueError` naming the tensor (before any write) |
 | valid contract but unsupported native case (e.g. non-4 SP world) | `NotImplementedError` naming the case |
