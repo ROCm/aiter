@@ -1131,6 +1131,37 @@ def test_opus_csr_without_sink():
     _check_opus_csr_case(65, 24, 129, 129, 65, torch.bfloat16, 1, has_sink=False)
 
 
+@pytest.mark.parametrize("prec", ["v4_fp8", "v41_fp8", "v41_fp4"])
+def test_opus_csr_without_sink_quantized(prec):
+    if _get_gpu_arch() != "gfx950":
+        pytest.skip("the source-compiled OPUS paths require gfx950")
+    # One key per query: a stray sink takes about half its weight. Among many keys
+    # the same sink can stay within the tolerance.
+    shape = {"n": 65, "h": 16, "total_pages": 1, "total_tokens": 0, "topk": 1}
+    if prec == "v4_fp8":
+        prefill = mla_sparse_prefill_v4
+        data = _make_inputs_fp8(**shape, seed=42)
+    else:
+        prefill = mla_sparse_prefill_v41
+        data = _make_inputs_v41(**shape, seed=42, prefix_fp4=prec == "v41_fp4")
+    softmax_scale = 1.0 / math.sqrt(512)
+    # An explicit -inf sink contributes zero to the unchanged FP32 reference.
+    data["ref"]["attn_sink"].fill_(-math.inf)
+    expected = _ref_mla_sparse_prefill_fp8(**data["ref"], softmax_scale=softmax_scale)
+    data["kernel"]["attn_sink"] = None
+    actual = prefill(
+        **data["kernel"],
+        softmax_scale=softmax_scale,
+        num_kv_splits=1,
+        backend="opus",
+    )
+    err = checkAllclose(
+        actual, expected, rtol=_RTOL, atol=_ATOL, tol_err_ratio=_ERR_TOL
+    )
+    assert err <= _ERR_TOL
+    assert torch.isfinite(actual).all()
+
+
 @pytest.mark.parametrize("has_sink", [False, True], ids=["no-sink", "lower-sink"])
 def test_opus_csr_negative_logits(has_sink):
     if _get_gpu_arch() != "gfx950":
