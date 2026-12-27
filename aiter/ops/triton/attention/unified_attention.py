@@ -334,7 +334,7 @@ class _UAParams(NamedTuple):
     deterministic: bool = (
         False  # batch-invariant decode and prefill, see unified_attention
     )
-    # relative-position bias (gfx950 Gluon kernel only)
+    # relative-position bias (gfx950 Gluon kernel, gfx1250 Gluon 2d kernel)
     rel_bias_r: torch.Tensor | None = None
     rel_bias_proj: torch.Tensor | None = None
     # output gate the gfx950 kernel applies itself when it does not split the KV
@@ -351,21 +351,33 @@ def rel_bias_supported(
     dtype: torch.dtype = torch.bfloat16,
 ) -> bool:
     """Return True if `unified_attention` takes `rel_bias_r` / `rel_bias_proj` for
-    these shapes on this device: the gfx950 Gluon kernel with bf16 q and KV cache,
-    a head size of at most 128 (LDS holds the bias tiles next to K and V), d_rel 16
-    (one MFMA) and 2 to 32 query heads per KV head."""
-    return (
+    these shapes on this device: bf16 q and KV cache, a head size of at most 128 (LDS
+    holds the bias tiles next to K and V), d_rel 16 (one MFMA / WMMA) and up to 32
+    query heads per KV head, on
+      - gfx950: the Gluon kernel;
+      - gfx1250: the Gluon 2d kernel (decode included), with a power-of-2 head size
+        and page size, pages of at most 256 tokens;
+    with 2 or more query heads per KV head on both."""
+    if not (
         d_rel == 16
         and head_size <= 128
         and num_query_heads % num_kv_heads == 0
         and 2 <= num_query_heads // num_kv_heads <= 32
         and dtype == torch.bfloat16
-        and gfx950_gluon_supported(
-            q_dtype=dtype,
-            kv_cache_dtype=dtype,
-            head_size=head_size,
-            block_size=block_size,
+    ):
+        return False
+    if IS_DEVICE_ARCH_GFX12:
+        return (
+            _unified_attention_kernel_2d_gfx1250 is not None
+            and triton.next_power_of_2(head_size) == head_size
+            and triton.next_power_of_2(block_size) == block_size
+            and block_size <= 256
         )
+    return gfx950_gluon_supported(
+        q_dtype=dtype,
+        kv_cache_dtype=dtype,
+        head_size=head_size,
+        block_size=block_size,
     )
 
 
@@ -838,7 +850,7 @@ def unified_attention(
     output_scale=None,
     qq_bias=None,
     # Optional sink logits, [num_query_heads], or per token [num_tokens, num_query_heads]
-    # (gfx950 Gluon kernel only)
+    # (per token: gfx950 Gluon kernel, gfx1250 Gluon 2d kernel)
     sinks=None,
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
@@ -1102,12 +1114,17 @@ def unified_attention(
         deterministic=deterministic,
         rel_bias_r=rel_bias_r,
         rel_bias_proj=rel_bias_proj,
-        # only with the bias: elsewhere the gate keeps the unfused roundings
-        fused_gate=output_gate if use_rel_bias and output_rows is None else None,
+        # only with the bias on gfx950: elsewhere the gate keeps the unfused roundings
+        fused_gate=(
+            output_gate
+            if use_rel_bias and output_rows is None and DEVICE_ARCH == "gfx950"
+            else None
+        ),
     )
 
-    if use_rel_bias or (sinks is not None and sinks.dim() == 2):
-        _check_gfx950_only_inputs(params, backend)
+    rel_bias_inputs = use_rel_bias or (sinks is not None and sinks.dim() == 2)
+    if rel_bias_inputs:
+        _check_rel_bias_inputs(params, backend)
 
     if _is_fp4pt_v(params.v_cache_dtype):
         _check_fp4pt(params, backend)
@@ -1116,6 +1133,10 @@ def unified_attention(
         use_2d = _deterministic_use_2d(params, backend)
     else:
         use_2d = use_2d_kernel(params, backend)
+    if rel_bias_inputs and IS_DEVICE_ARCH_GFX12:
+        # the bias and per-token sinks are in the gfx1250 Gluon 2d kernel only,
+        # which also runs decode
+        use_2d = True
 
     # if batch contains a prefill
     if use_2d:
@@ -1295,17 +1316,21 @@ def unified_attention(
     return final_out
 
 
-def _check_gfx950_only_inputs(params: _UAParams, backend: str):
-    """The relative bias and per-token sinks exist only in the gfx950 Gluon kernel:
-    raise where another kernel would run and drop or misread them."""
-    if not (
-        DEVICE_ARCH == "gfx950"
-        and backend == "gluon"
-        and _gfx950_gluon_supported(params)
-    ):
+def _check_rel_bias_inputs(params: _UAParams, backend: str):
+    """The relative bias and per-token sinks exist only in the gfx950 Gluon kernel
+    and the gfx1250 Gluon 2d kernel: raise where another kernel would run and drop
+    or misread them."""
+    if DEVICE_ARCH == "gfx950":
+        supported = backend == "gluon" and _gfx950_gluon_supported(params)
+    elif IS_DEVICE_ARCH_GFX12:
+        supported = is_2d_gluon_available(params, backend)
+    else:
+        supported = False
+    if not supported:
         raise NotImplementedError(
             "rel_bias_r / rel_bias_proj and per-token sinks need the gfx950 Gluon "
-            f"kernel (arch {DEVICE_ARCH}, backend {backend})"
+            f"kernel or the gfx1250 Gluon 2d kernel (arch {DEVICE_ARCH}, backend "
+            f"{backend})"
         )
     if params.rel_bias_r is None:
         return
@@ -1360,6 +1385,22 @@ def _check_fp4pt(params: _UAParams, backend: str):
     assert v.stride(1) == v.shape[2] * v.shape[3] and v.stride(0) == v.shape[
         1
     ] * v.stride(1)
+
+
+def _check_gfx1250_kv_layout(cache: torch.Tensor, block_size: int, num_kv_heads: int):
+    """The gfx1250 2d kernel's TDM loads of a non-shuffled [num_blocks, block_size,
+    num_kv_heads, head] cache: pages either token-major (a token's row holds every
+    head at stride(2): stride(0) == block_size * stride(1)) or head-major (each
+    (block, head) page block_size rows of stride(1): stride(2) == block_size *
+    stride(1), stride(0) == num_kv_heads * stride(2))."""
+    s0, s1, s2, s3 = cache.stride()
+    head = cache.shape[-1]
+    token_major = s0 == block_size * s1 and (num_kv_heads - 1) * s2 + head <= s1
+    head_major = s2 == block_size * s1 and s0 == num_kv_heads * s2
+    assert s3 == 1 and (token_major or head_major), (
+        "gfx1250 2d attention: unsupported KV cache layout, shape "
+        f"{tuple(cache.shape)} strides {cache.stride()}"
+    )
 
 
 def _2d_gate_fusable(params: _UAParams, output_rows) -> bool:
@@ -1499,12 +1540,25 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
         )
 
 
+def _gfx12_triton_num_stages(config: dict) -> dict:
+    """gfx1250: run the Triton fallback kernels unpipelined. Their software-pipelined
+    KV loop (num_stages 2) gives wrong outputs there at 1-2 warps: the 3d split with a
+    value head wider than the qk head (run to run different, a race), and the 2d
+    kernel with softcap on a KV cache past 2 GiB. num_stages 1 measured no slower on
+    gfx1250 for decode, prefill and chunked prefill."""
+    if IS_DEVICE_ARCH_GFX12 and config.get("num_stages", 1) > 1:
+        config["num_stages"] = 1
+    return config
+
+
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     op = "attn_2d"
     if params.deterministic and not params.all_decode:
         op = "attn_2d_deterministic"
-    config = get_unified_attention_config(op, params, backend="triton")
+    config = _gfx12_triton_num_stages(
+        get_unified_attention_config(op, params, backend="triton")
+    )
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
@@ -1593,7 +1647,9 @@ def _unified_attention_3d_triton(
     TILE_SIZE,
 ):
     _reject_nvfp4_kv_on_triton(params)
-    config = get_unified_attention_config("attn_3d", params, backend="triton")
+    config = _gfx12_triton_num_stages(
+        get_unified_attention_config("attn_3d", params, backend="triton")
+    )
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
@@ -1752,6 +1808,10 @@ _reduce_segments_{arch}(
 """
 
 
+# LDS per workgroup on gfx1250
+_GFX1250_LDS_BYTES = 320 * 1024
+
+
 def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
     """
     Internal wrapper for the gfx1250 gluon kernel.
@@ -1825,13 +1885,48 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         # the NVFP4 path (packed K, scale layouts; the V upcast for an NVFP4 V) needs the whole VGPR file:
         # one wave per SIMD (2 is 28x slower for A8K4V8 prefill, ~20x for A8W4 decode)
         waves_per_eu = 1
+    rel_r, rel_proj = params.rel_bias_r, params.rel_bias_proj
+    if rel_r is not None:
+        # the bias loop is loop variant 0's, double-buffered
+        loop_variant = 0
+        num_buffers = 2
+        # LDS: the double-buffered K/V tiles (padded rows) and the bias's
+        # [BLOCK_M, next_pow2(TILE_SIZE + query span - 1)] bf16 G, plus ~160 B a row
+        # of other staging. A one-page tile of a 256-token page overflows at
+        # BLOCK_M 64: halve the block (one 16-row WMMA tile per warp) until it fits.
+        kv_bytes = (
+            num_buffers
+            * TILE_SIZE
+            * (params.head_size + params.head_size_v)
+            * params.k.element_size()
+            * 17
+            // 16
+        )
+
+        def _rel_lds(block_m):
+            span = (block_m - 1) // params.num_queries_per_kv + 1
+            g_cols = triton.next_power_of_2(TILE_SIZE + span - 1)
+            return kv_bytes + block_m * (2 * g_cols + 160)
+
+        min_block_m = max(16, triton.next_power_of_2(params.num_queries_per_kv))
+        while BLOCK_M > min_block_m and _rel_lds(BLOCK_M) > _GFX1250_LDS_BYTES:
+            BLOCK_M //= 2
+        num_warps = min(num_warps, BLOCK_M // 16)
+    per_token_sinks = params.sinks is not None and params.sinks.dim() == 2
 
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
+    # TDM moves a block's [BLOCK_Q, GQA group x head size] rows as its BLOCK_M rows:
+    # a group that does not divide BLOCK_M loads and stores through registers
+    USE_TDM_LOAD = BLOCK_M % params.num_queries_per_kv == 0
+    if not USE_TDM_LOAD:
+        USE_TDM_STORE = False
     # spec decode launches the exact block count, so the kernel needs no search
     SEQLEN_Q = int(params.max_seqlen_q) if params.spec_decode else 1
     if params.all_decode:
-        total_query_blocks = NUM_SEQS
+        # seq i's query is q row i: trailing pad seqs past the last row (e.g. a
+        # decode launch over a padded batch's trailing requests) get no program
+        total_query_blocks = min(NUM_SEQS, params.num_tokens)
     elif params.spec_decode:
         # only the seqs with q rows behind them; the trailing pad seqs of a
         # DP-padded batch have none (and seqused_k == 0)
@@ -1841,6 +1936,8 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
     else:
         total_query_blocks = params.num_tokens // BLOCK_Q + NUM_SEQS
 
+    if total_query_blocks == 0:
+        return
     # buffer ops need the tensor to fit a 32-bit offset; gfx1250 loads through TDM
     MAX_INT32 = 2**31 - 1
     USE_STORE_BUFFER_OP = params.out.nelement() * params.out.element_size() <= MAX_INT32
@@ -1848,6 +1945,9 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         USE_STORE_BUFFER_OP = False  # gl.store, not the CDNA4 buffer_store, on gfx1250
     # A8K4V4PT: the kernel reads the fp4pt V cache as bytes; V_FP4PT says how
     v_cache = params.v.view(torch.uint8) if v_fp4pt else params.v
+    if not params.shuffled_kv_cache and not kv_nvfp4:
+        for cache in (params.k, v_cache):
+            _check_gfx1250_kv_layout(cache, params.block_size, params.num_kv_heads)
     _unified_attention_kernel_2d_gfx1250[(params.num_kv_heads, total_query_blocks)](
         query_ptr=params.q,
         key_cache_ptr=params.k,
@@ -1915,6 +2015,15 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         gate_ptr=output_gate,
         gate_stride_0=output_gate.stride(0) if output_gate is not None else None,
         GATE=output_gate is not None,
+        USE_TDM_LOAD=USE_TDM_LOAD,
+        SINK_PER_TOKEN=per_token_sinks,
+        sink_stride_0=params.sinks.stride(0) if per_token_sinks else 0,
+        rel_r_ptr=rel_r,
+        rel_r_stride_0=rel_r.stride(0) if rel_r is not None else 0,
+        rel_r_stride_1=rel_r.stride(1) if rel_r is not None else 0,
+        rel_proj_ptr=rel_proj,
+        D_REL=rel_r.shape[-1] if rel_r is not None else 0,
+        REL_EXTENT=rel_proj.shape[0] if rel_proj is not None else 0,
         enable_fp_fusion=True,
     )
 

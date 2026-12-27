@@ -1,6 +1,7 @@
 {
   "schema": {
     "attn_2d": [
+      "RB",
       "D",
       "G",
       "Q",
@@ -27,6 +28,24 @@
     ]
   },
   "attn_2d": {
+    "RB.Q_LEQ_1": {
+      "BLOCK_M": 16,
+      "num_warps": 1,
+      "waves_per_eu": 2,
+      "LOOP_VARIANT": 0,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "RB": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 2,
+      "LOOP_VARIANT": 0,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
     "D_EQ_64.Q_LEQ_1.DT_any_nvfp4.BS_EQ_64.G_EQ_8": {
       "BLOCK_M": 16,
       "num_warps": 1,

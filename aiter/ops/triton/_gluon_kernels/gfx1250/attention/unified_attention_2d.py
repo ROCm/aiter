@@ -93,6 +93,22 @@ def reduce_max_prop_nan(input, axis=None, keep_dims=False):
     return gl.reduce(input, axis, elementwise_max_prop_nan, keep_dims=keep_dims)
 
 
+@gluon.constexpr_function
+def _head_major_pages(shuffled, num_kv_heads, block_size, s0, s1, s2):
+    """Whether a non-shuffled [num_blocks, block_size, num_kv_heads, head] cache with
+    strides (s0, s1, s2, 1) keeps each block's pages head-major (see AttentionConfig).
+    """
+    shuffled, num_kv_heads, block_size, s0, s1, s2 = (
+        getattr(x, "value", x) for x in (shuffled, num_kv_heads, block_size, s0, s1, s2)
+    )
+    return bool(
+        not shuffled
+        and num_kv_heads > 1
+        and s2 == block_size * s1
+        and s0 == num_kv_heads * s2
+    )
+
+
 @aggregate
 @strip_annotate
 class AttentionConfig:
@@ -166,6 +182,7 @@ class AttentionConfig:
     NUM_MASKED_TILES: gl.constexpr
     NUM_BUFFERS: gl.constexpr
     LOOP_VARIANT: gl.constexpr
+    USE_REL_BIAS: gl.constexpr
 
     num_blocks: gl.constexpr
     stride_k_cache_0: gl.constexpr
@@ -176,6 +193,8 @@ class AttentionConfig:
     stride_v_cache_1: gl.constexpr
     stride_v_cache_2: gl.constexpr
     stride_v_cache_3: gl.constexpr
+    K_HEAD_MAJOR: gl.constexpr
+    V_HEAD_MAJOR: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -215,6 +234,7 @@ class AttentionConfig:
         KV_NVFP4=False,
         V_NVFP4=None,
         V_FP4PT=False,
+        USE_REL_BIAS=False,
     ):
         self.HEAD_SIZE = gl.constexpr(HEAD_SIZE)
         self.BLOCK_SIZE = gl.constexpr(BLOCK_SIZE)
@@ -247,6 +267,7 @@ class AttentionConfig:
         self.NUM_BUFFERS = gl.constexpr(NUM_BUFFERS)
         self.LOOP_VARIANT = gl.constexpr(LOOP_VARIANT)
         self.USE_SINKS = gl.constexpr(USE_SINKS)
+        self.USE_REL_BIAS = gl.constexpr(USE_REL_BIAS)
 
         # Upper bound on masked tiles. +1 because the causal diagonal isnt
         # tile-aligned, the query_span-wide band sits at an arbitrary key offset
@@ -501,6 +522,31 @@ class AttentionConfig:
         self.stride_v_cache_1 = gl.constexpr(stride_v_cache_1)
         self.stride_v_cache_2 = gl.constexpr(stride_v_cache_2)
         self.stride_v_cache_3 = gl.constexpr(stride_v_cache_3)
+        # A non-shuffled [num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE] cache whose
+        # pages are head-major in memory ([num_blocks, NUM_KV_HEADS, BLOCK_SIZE, row],
+        # e.g. Inkling2's transposed [num_blocks, NUM_KV_HEADS, BLOCK_SIZE, K | V]):
+        # a (block, head) page is BLOCK_SIZE evenly strided rows, addressed by row
+        # rather than by a head column offset. With one KV head the layouts coincide.
+        self.K_HEAD_MAJOR = gl.constexpr(
+            _head_major_pages(
+                SHUFFLED_KV_CACHE,
+                NUM_KV_HEADS,
+                BLOCK_SIZE,
+                stride_k_cache_0,
+                stride_k_cache_1,
+                stride_k_cache_2,
+            )
+        )
+        self.V_HEAD_MAJOR = gl.constexpr(
+            _head_major_pages(
+                SHUFFLED_KV_CACHE,
+                NUM_KV_HEADS,
+                BLOCK_SIZE,
+                stride_v_cache_0,
+                stride_v_cache_1,
+                stride_v_cache_2,
+            )
+        )
 
 
 @aggregate
@@ -632,8 +678,19 @@ class TDMKVLoader:
                     (cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
                     if cfg.SHUFFLED_KV_CACHE
                     else (
-                        cfg.num_blocks * cfg.BLOCK_SIZE,
-                        cfg.NUM_KV_HEADS * cfg.HEAD_SIZE,
+                        (
+                            cfg.num_blocks * cfg.NUM_KV_HEADS * cfg.BLOCK_SIZE,
+                            cfg.HEAD_SIZE,
+                        )
+                        if cfg.K_HEAD_MAJOR
+                        else (
+                            cfg.num_blocks * cfg.BLOCK_SIZE,
+                            # head h's columns start at h * stride(2), which is
+                            # HEAD_SIZE only for a packed row (not, e.g., K | V
+                            # interleaved per token and head)
+                            (cfg.NUM_KV_HEADS - 1) * cfg.stride_k_cache_2
+                            + cfg.HEAD_SIZE,
+                        )
                     )
                 ),
                 strides=(cfg.stride_k_cache_1, 1),
@@ -650,8 +707,19 @@ class TDMKVLoader:
                     (cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
                     if cfg.SHUFFLED_KV_CACHE
                     else (
-                        cfg.num_blocks * cfg.BLOCK_SIZE,
-                        cfg.NUM_KV_HEADS * cfg.HEAD_SIZE,
+                        (
+                            cfg.num_blocks * cfg.NUM_KV_HEADS * cfg.BLOCK_SIZE,
+                            cfg.HEAD_SIZE,
+                        )
+                        if cfg.V_HEAD_MAJOR
+                        else (
+                            cfg.num_blocks * cfg.BLOCK_SIZE,
+                            # head h's columns start at h * stride(2), which is
+                            # HEAD_SIZE only for a packed row (not, e.g., K | V
+                            # interleaved per token and head)
+                            (cfg.NUM_KV_HEADS - 1) * cfg.stride_v_cache_2
+                            + cfg.HEAD_SIZE,
+                        )
                     )
                 ),
                 strides=(cfg.stride_v_cache_1, 1),
@@ -828,6 +896,14 @@ class TDMKVLoader:
                 (k_offset * self.cfg.NUM_KV_HEADS + self.kv_head_idx).to(gl.int32),
                 0,
             ]
+        elif self.cfg.K_HEAD_MAJOR:
+            offsets = [
+                (
+                    (k_offset * self.cfg.NUM_KV_HEADS + self.kv_head_idx)
+                    * self.cfg.BLOCK_SIZE
+                ).to(gl.int32),
+                0,
+            ]
         else:
             offsets = [
                 (k_offset * (self.cfg.BLOCK_SIZE)).to(gl.int32),
@@ -846,6 +922,14 @@ class TDMKVLoader:
         if self.cfg.SHUFFLED_KV_CACHE:
             offsets = [
                 (v_offset * self.cfg.NUM_KV_HEADS + self.kv_head_idx).to(gl.int32),
+                0,
+            ]
+        elif self.cfg.V_HEAD_MAJOR:
+            offsets = [
+                (
+                    (v_offset * self.cfg.NUM_KV_HEADS + self.kv_head_idx)
+                    * self.cfg.BLOCK_SIZE
+                ).to(gl.int32),
                 0,
             ]
         else:
@@ -1692,6 +1776,10 @@ class AttentionProgram:
             pass
         elif target_dtype != gl.bfloat16 and not self.cfg.V_NVFP4:
             p = p.to(target_dtype)
+        elif self.cfg.USE_REL_BIAS:
+            # nearest, as the gfx950 kernel with the bias: truncating P costs ~3e-3
+            # relative error in the output
+            p = p.to(gl.bfloat16)
         else:
             # NVFP4 V: the PV WMMA is BF16 whatever the Q dtype
             p = p.to(gl.bfloat16, fp_downcast_rounding="rtz")
@@ -1837,6 +1925,12 @@ class AttentionProgram:
                 + offs_d_out[None, :]
             )
             query_mask_0_out = query_pos_out < cur_batch_query_len
+            if self.cfg.BLOCK_M % self.cfg.NUM_QUERIES_PER_KV != 0:
+                # a GQA group that does not divide BLOCK_M: the last rows are the
+                # next query block's, which stores them itself
+                query_mask_0_out = query_mask_0_out & (
+                    offs_m_out // self.cfg.NUM_QUERIES_PER_KV < self.cfg.BLOCK_Q
+                )
             query_mask_1_out = query_offset_1_out < self.cfg.NUM_QUERY_HEADS
             o_mask = query_mask_0_out[:, None] & query_mask_1_out[:, None]
             if self.cfg.USE_STORE_BUFFER_OP:
@@ -2271,6 +2365,264 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
     # the last tile: the only one with keys past kv_end
     acc = pgm.pv_tile(p, v, vs, ve, acc)
 
+    return M, L, acc
+
+
+@gluon.constexpr_function
+def _next_pow2(x):
+    x = int(getattr(x, "value", x))
+    return 1 << (x - 1).bit_length()
+
+
+# K of the bias WMMA: d_rel zero-padded to the bf16 16x16x32 instruction's K
+_REL_KD = gl.constexpr(32)
+
+
+@aggregate
+@strip_annotate
+class RelBias:
+    """Relative-position bias r . proj[distance] of each (query, key) score.
+
+    A key tile's bias comes from G = r @ proj[distances]^T, one WMMA with d_rel
+    zero-padded to K = 32. For a block of one query position (decode) G's columns
+    are the tile's keys and G is the bias. Otherwise G has one column per
+    query-key distance the tile can have (TILE_SIZE + the block's query span - 1,
+    to a power of 2) and each row gathers its keys' columns from LDS. Distances
+    outside [0, EXTENT) contribute 0.
+    """
+
+    g_smem: gl.shared_memory_descriptor
+    g_idx: gl.tensor  # G column of each (row, tile key)
+    r: gl.tensor  # [BLOCK_M, _REL_KD], WMMA A operand
+    proj_ptr: gl.tensor  # [EXTENT, D_REL]
+    first_q: gl.tensor  # position of the block's first query
+    near_tile: gl.tensor  # first key tile within EXTENT of the block
+    D_REL: gl.constexpr
+    EXTENT: gl.constexpr
+    DIRECT: gl.constexpr
+    GU: gl.constexpr
+
+    @gluon.constexpr_function
+    def __init__(
+        self, g_smem, g_idx, r, proj_ptr, first_q, near_tile, D_REL, EXTENT, DIRECT, GU
+    ):
+        self.g_smem = g_smem
+        self.g_idx = g_idx
+        self.r = r
+        self.proj_ptr = proj_ptr
+        self.first_q = first_q
+        self.near_tile = near_tile
+        self.D_REL = gl.constexpr(D_REL)
+        self.EXTENT = gl.constexpr(EXTENT)
+        self.DIRECT = gl.constexpr(DIRECT)
+        self.GU = gl.constexpr(GU)
+
+    @gluon.jit
+    def initialize(
+        cfg,
+        r_ptr,
+        r_stride_0,
+        r_stride_1,
+        proj_ptr,
+        D_REL: gl.constexpr,
+        EXTENT: gl.constexpr,
+        context_len,
+        q_block_local_idx,
+        cur_batch_query_len,
+        cur_batch_in_all_start_index,
+        kv_head_idx,
+    ):
+        gl.static_assert(D_REL <= _REL_KD, "d_rel must fit one WMMA K")
+        gl.static_assert(
+            not cfg.FP8_DOT and not cfg.KV_NVFP4, "the bias runs on bf16 Q and KV"
+        )
+        NQ: gl.constexpr = cfg.NUM_QUERIES_PER_KV
+        # query positions a block's rows span, the padding rows of a GQA group that
+        # does not divide BLOCK_M included
+        QSPAN: gl.constexpr = (cfg.BLOCK_M - 1) // NQ + 1
+        GU: gl.constexpr = _next_pow2(cfg.TILE_SIZE + QSPAN - 1)
+        DIRECT: gl.constexpr = cfg.ALL_DECODE or cfg.BLOCK_Q == 1
+        load_r: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [8, 4], [cfg.NUM_WARPS, 1], [1, 0]
+        )
+        offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, load_r))
+        # clamped, not masked: rows past the sequence's queries are never stored
+        qpos = gl.minimum(
+            q_block_local_idx * cfg.BLOCK_Q + offs_m // NQ, cur_batch_query_len - 1
+        )
+        head = kv_head_idx * NQ + offs_m % NQ
+        token = (cur_batch_in_all_start_index + gl.maximum(qpos, 0)).to(gl.int64)
+        offs_d = gl.arange(0, _REL_KD, layout=gl.SliceLayout(0, load_r))
+        r = gl.load(
+            r_ptr + (token * r_stride_0 + head * r_stride_1)[:, None] + offs_d[None, :],
+            mask=(offs_d < D_REL)[None, :],
+            other=0.0,
+        )
+        r = gl.convert_layout(r, gl.DotOperandLayout(0, cfg.qk_layout, cfg.K_WIDTH_QK))
+        first_q = context_len + q_block_local_idx * cfg.BLOCK_Q
+        near_tile = gl.maximum((first_q - EXTENT + 1) // cfg.TILE_SIZE, 0)
+        row = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout))
+        key = gl.arange(0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.qk_layout))
+        # G column u holds distance first_q - (TILE_SIZE - 1) - j * TILE_SIZE + u
+        g_idx = (row // NQ)[:, None] + (cfg.TILE_SIZE - 1) - key[None, :]
+        if DIRECT:
+            # unused: the decode bias skips LDS
+            g_smem = gl.allocate_shared_memory(
+                gl.bfloat16,
+                [16, 16],
+                layout=gl.SwizzledSharedLayout(
+                    vec=1, per_phase=1, max_phase=1, order=[1, 0]
+                ),
+            )
+        else:
+            g_smem = gl.allocate_shared_memory(
+                gl.bfloat16,
+                [cfg.BLOCK_M, GU],
+                # swizzled: G is stored by row and gathered across rows
+                layout=gl.SwizzledSharedLayout(
+                    vec=4, per_phase=1, max_phase=8, order=[1, 0]
+                ),
+            )
+        return RelBias(
+            g_smem, g_idx, r, proj_ptr, first_q, near_tile, D_REL, EXTENT, DIRECT, GU
+        )
+
+    @gluon.jit
+    def bias(self, j, cfg):
+        """Key tile j's bias, [BLOCK_M, TILE_SIZE] fp32 in the QK layout."""
+        load_w: gl.constexpr = gl.BlockedLayout(
+            [8, 1], [4, 8], [1, cfg.NUM_WARPS], [0, 1]
+        )
+        offs_d = gl.arange(0, _REL_KD, layout=gl.SliceLayout(1, load_w))
+        if self.DIRECT:
+            # one query position: column c is key c, at distance first_q - key
+            N: gl.constexpr = cfg.TILE_SIZE
+            distance = (
+                self.first_q
+                - j * cfg.TILE_SIZE
+                - gl.arange(0, N, layout=gl.SliceLayout(0, load_w))
+            )
+        else:
+            N: gl.constexpr = self.GU
+            distance = (
+                self.first_q
+                - (cfg.TILE_SIZE - 1)
+                - j * cfg.TILE_SIZE
+                + gl.arange(0, N, layout=gl.SliceLayout(0, load_w))
+            )
+        w = gl.load(
+            self.proj_ptr + distance[None, :] * self.D_REL + offs_d[:, None],
+            mask=((distance >= 0) & (distance < self.EXTENT))[None, :]
+            & (offs_d < self.D_REL)[:, None],
+            other=0.0,
+        )
+        w = gl.convert_layout(w, gl.DotOperandLayout(1, cfg.qk_layout, cfg.K_WIDTH_QK))
+        g = gl.amd.gfx1250.wmma(
+            self.r, w, gl.zeros([cfg.BLOCK_M, N], gl.float32, layout=cfg.qk_layout)
+        )
+        if self.DIRECT:
+            return g
+        else:
+            # one G buffer: the previous tile's gather is done before it is
+            # overwritten, and the store is done before this tile's gather
+            gl.barrier()
+            self.g_smem.store(g.to(gl.bfloat16))
+            gl.barrier()
+            return self.g_smem.gather(self.g_idx, axis=1).to(gl.float32)
+
+
+@gluon.jit
+def _rel_bias_scores(pgm, rel, k, j, HAS_BIAS: gl.constexpr, MASKED: gl.constexpr):
+    """Key tile j's scores, masked, in the PV layout. S is in q.k units (softmax_part0
+    scales it by QK_scale), so the bias, added after softmax_scale, is divided by it."""
+    S = pgm.compute_qk(k)
+    if HAS_BIAS:
+        S = S + rel.bias(j, pgm.cfg) * (pgm.cfg.RCP_LN2 / pgm.QK_scale)
+    if MASKED or pgm.cfg.SLIDING_WINDOW > 0:
+        S = pgm.apply_mask_qk(S, j)
+    return gl.convert_layout(S, pgm.cfg.pv_layout, assert_trivial=True)
+
+
+@gluon.jit
+def _rel_bias_tile(
+    pgm,
+    kv_loader,
+    rel,
+    q,
+    M,
+    L,
+    acc,
+    j,
+    buffer_id,
+    next_block,
+    HAS_BIAS: gl.constexpr,
+    MASKED: gl.constexpr,
+):
+    """One tile of attention_loop_standard (same staging and waits) with the bias."""
+    next2_block = kv_loader.load_block_ids(j + 2)
+    k = kv_loader.load_k_from_shared(
+        later="V", wait_count=1, target_dtype=q.dtype, buffer_id=buffer_id
+    )
+    kv_loader.load_k_to_shared(next_block, buffer_id=1 - buffer_id)
+    kv_loader.load_v_to_shared(next_block, buffer_id=1 - buffer_id)
+
+    S = _rel_bias_scores(pgm, rel, k, j, HAS_BIAS, MASKED)
+    p, alpha, M = pgm.softmax_part0(S, M)
+    p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
+
+    v = kv_loader.load_v_from_shared(
+        later="KV", wait_count=2, target_dtype=q.dtype, buffer_id=buffer_id
+    )
+    acc = pgm.compute_pv(p, v, acc)
+    return M, L, acc, next2_block
+
+
+@gluon.jit
+def attention_loop_rel_bias(pgm, kv_loader, rel, q, M, L, acc):
+    """attention_loop_standard with a relative-position bias. Key tiles beyond the
+    bias extent run first, without the bias code."""
+    block = kv_loader.load_block_ids(pgm.tile_start)
+    next_block = kv_loader.load_block_ids(pgm.tile_start + 1)
+    buffer_id: gl.int32 = 0
+    kv_loader.load_k_to_shared(block, buffer_id=buffer_id)
+    kv_loader.load_v_to_shared(block, buffer_id=buffer_id)
+    # if all decode, we only have one masked tile, no need for double loop
+    if pgm.cfg.ALL_DECODE:
+        end = pgm.tile_end - 1
+    else:
+        end = pgm.safe_tile_end
+    far_end = gl.maximum(pgm.tile_start, gl.minimum(rel.near_tile, end))
+    for j in range(pgm.tile_start, far_end):
+        M, L, acc, next2_block = _rel_bias_tile(
+            pgm, kv_loader, rel, q, M, L, acc, j, buffer_id, next_block, False, False
+        )
+        buffer_id = 1 - buffer_id
+        next_block = next2_block
+    for j in range(far_end, end):
+        M, L, acc, next2_block = _rel_bias_tile(
+            pgm, kv_loader, rel, q, M, L, acc, j, buffer_id, next_block, True, False
+        )
+        buffer_id = 1 - buffer_id
+        next_block = next2_block
+    if not pgm.cfg.ALL_DECODE:
+        for j in range(pgm.safe_tile_end, pgm.tile_end - 1):
+            M, L, acc, next2_block = _rel_bias_tile(
+                pgm, kv_loader, rel, q, M, L, acc, j, buffer_id, next_block, True, True
+            )
+            buffer_id = 1 - buffer_id
+            next_block = next2_block
+
+    # Last tile is always masked
+    k = kv_loader.load_k_from_shared(
+        later="V", wait_count=1, target_dtype=q.dtype, buffer_id=buffer_id
+    )
+    S = _rel_bias_scores(pgm, rel, k, pgm.tile_end - 1, True, True)
+    p, alpha, M = pgm.softmax_part0(S, M)
+    p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
+    v = kv_loader.load_v_from_shared(
+        later="", wait_count=0, target_dtype=q.dtype, buffer_id=buffer_id
+    )
+    acc = pgm.compute_pv(p, v, acc)
     return M, L, acc
 
 
@@ -2936,6 +3288,8 @@ def unified_attention_gluon_kernel_2d_repr(specialization):
     constants = specialization.constants
     if constants.get("V_FP4PT"):
         name += "_V_FP4PT"
+    if constants.get("D_REL"):
+        name += "_RB"
     return name
 
 
@@ -2947,7 +3301,7 @@ def _unified_attention_gluon_kernel_2d(
     query_ptr,  # [num_tokens, num_query_heads, head_size]
     key_cache_ptr,  # [num_blks, blk_size, num_kv_heads, head_size]
     value_cache_ptr,  # [num_blks, blk_size, num_kv_heads, head_size]
-    sink_ptr,  # [num_query_heads]
+    sink_ptr,  # [num_query_heads], or [num_tokens, num_query_heads] with SINK_PER_TOKEN
     output_ptr,  # [num_tokens, num_query_heads, head_size]
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     seq_lens_ptr,  # [num_seqs]
@@ -3018,6 +3372,16 @@ def _unified_attention_gluon_kernel_2d(
     gate_ptr=None,
     gate_stride_0=None,
     GATE: gl.constexpr = False,
+    SINK_PER_TOKEN: gl.constexpr = False,
+    sink_stride_0=0,
+    # Relative-position bias: r [num_tokens, num_query_heads, D_REL] times
+    # proj [REL_EXTENT, D_REL] at each query-key distance. Off with D_REL 0.
+    rel_r_ptr=None,
+    rel_r_stride_0=0,
+    rel_r_stride_1=0,
+    rel_proj_ptr=None,
+    D_REL: gl.constexpr = 0,
+    REL_EXTENT: gl.constexpr = 0,
 ):
     NUM_WARPS: gl.constexpr = gl.num_warps()
     kv_head_idx = gl.program_id(0)
@@ -3064,6 +3428,7 @@ def _unified_attention_gluon_kernel_2d(
         KV_NVFP4,
         V_NVFP4,
         V_FP4PT,
+        USE_REL_BIAS=D_REL > 0,
     )
     if KV_NVFP4:
         # the wait sites of loop variants 0, 1 and 2 (two buffers) name their later loads
@@ -3271,10 +3636,19 @@ def _unified_attention_gluon_kernel_2d(
             kv_head_idx * cfg.NUM_QUERIES_PER_KV + offs_m_pv % cfg.NUM_QUERIES_PER_KV
         )
         query_mask_1_pv = query_offset_1_pv < NUM_QUERY_HEADS
+        sink_offs_pv = query_offset_1_pv
+        if SINK_PER_TOKEN:
+            qpos_pv = (
+                q_block_local_idx * cfg.BLOCK_Q + offs_m_pv // cfg.NUM_QUERIES_PER_KV
+            )
+            query_mask_1_pv = query_mask_1_pv & (qpos_pv < cur_batch_query_len)
+            sink_offs_pv = (
+                sink_offs_pv + (cur_batch_in_all_start_index + qpos_pv) * sink_stride_0
+            )
         if NUM_SPLITS == 1 or split_idx == 0:
             M = gl.amd.cdna4.buffer_load(
                 ptr=sink_ptr,
-                offsets=query_offset_1_pv,
+                offsets=sink_offs_pv,
                 mask=query_mask_1_pv,
                 other=float("-inf"),
             ).to(dtype=gl.float32)
@@ -3292,7 +3666,26 @@ def _unified_attention_gluon_kernel_2d(
         [BLOCK_M], 1.0, dtype=gl.float32, layout=gl.SliceLayout(1, cfg.pv_layout)
     )
 
-    if LOOP_VARIANT == 0:
+    if D_REL > 0:
+        gl.static_assert(NUM_BUFFERS == 2, "the bias loop is double-buffered")
+        rel = RelBias.initialize(
+            cfg,
+            rel_r_ptr,
+            rel_r_stride_0,
+            rel_r_stride_1,
+            rel_proj_ptr,
+            D_REL,
+            REL_EXTENT,
+            context_len,
+            q_block_local_idx,
+            cur_batch_query_len,
+            cur_batch_in_all_start_index,
+            kv_head_idx,
+        )
+        acc = gl.zeros([BLOCK_M, HEAD_SIZE], dtype=gl.float32, layout=cfg.pv_layout)
+        M, L, acc = attention_loop_rel_bias(pgm, kv_loader, rel, q, M, L, acc)
+
+    elif LOOP_VARIANT == 0:
         gl.static_assert(
             NUM_BUFFERS == 2, "For loop variant 0, NUM_BUFFERS should be 2"
         )

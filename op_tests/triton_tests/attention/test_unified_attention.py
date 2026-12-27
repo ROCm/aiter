@@ -4208,7 +4208,7 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
 
 # ---------------------------------------------------------------------------
 # Relative-position bias (rel_bias_r / rel_bias_proj), per-token sinks and the
-# fused output gate: gfx950 Gluon kernel only.
+# output gate: the gfx950 Gluon kernel and the gfx1250 Gluon 2d kernel.
 # ---------------------------------------------------------------------------
 
 _REL_D = 16  # d_rel: rel_bias_supported takes only one MFMA's worth
@@ -4334,10 +4334,23 @@ def ref_rel_bias_attn(data, window=None):
     return torch.cat(out)
 
 
+_REL_ARCHS = ("gfx950", "gfx1250", "gfx1250-strict")
+
+
+def _skip_rel_route(batch, route):
+    """gfx1250 runs the bias and per-token sinks on its 2d kernel only, decode
+    included; gfx950 has no 2d launch for decode."""
+    if IS_DEVICE_ARCH_GFX12 and route not in ("2d", "natural"):
+        pytest.skip("gfx1250 runs the relative bias on the 2d kernel only")
+    if not IS_DEVICE_ARCH_GFX12 and (batch, route) == ("decode", "2d"):
+        pytest.skip("gfx950 decode always takes the split grid")
+
+
 def _force_gfx950_route(monkeypatch, route):
     """Pin the gfx950 Gluon launch: "2d" (prefill grid), "3d" (split grid, one
     segment: the kernel applies the gate) or "split" (four segments: the Triton
-    reduce_segments merges them and applies the gate). Returns the launches seen."""
+    reduce_segments merges them and applies the gate). Returns the launches seen.
+    On gfx1250 only "2d" (and "natural") exist: its 2d kernel is spied on."""
     module = sys.modules[unified_attention.__module__]
     seen = []
     if route == "natural":
@@ -4356,6 +4369,7 @@ def _force_gfx950_route(monkeypatch, route):
         monkeypatch.setattr(module, "get_unified_attention_config", _config)
     for name, tag in (
         ("_unified_attention_2d_gfx950", lambda a: "2d"),
+        ("_unified_attention_2d_gfx1250", lambda a: "2d"),
         ("_unified_attention_3d_gfx950", lambda a: "split" if a[4] > 1 else "3d"),
         ("_reduce_segments_triton", lambda a: "reduce"),
     ):
@@ -4408,8 +4422,10 @@ def _expected_launches(route):
 # a chunk over a short context, a fresh prefill (no context) and long contexts.
 _REL_DECODE = [(1, 1328), (1, 37), (1, 700), (1, 1), (1, 64)]
 _REL_PREFILL = [(1, 1328), (17, 37), (37, 37), (64, 2011), (5, 523)]
-# (batch, launch): decode always takes the split grid, so it has no 2d launch
+# (batch, launch): gfx950 decode always takes the split grid, so it has no 2d
+# launch there; gfx1250 runs every batch on the 2d kernel
 _REL_ROUTES = [
+    ("decode", "2d"),
     ("decode", "3d"),
     ("decode", "split"),
     ("prefill", "2d"),
@@ -4425,13 +4441,14 @@ _REL_LAYERS = {
 }
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.skipif(DEVICE_ARCH not in _REL_ARCHS, reason="requires gfx950 or gfx1250")
 @pytest.mark.parametrize("batch,route", _REL_ROUTES)
 @pytest.mark.parametrize("layer", list(_REL_LAYERS))
 @pytest.mark.parametrize("gate", [False, True])
 @pytest.mark.parametrize("sinks", ["head", "token"])
 @torch.inference_mode()
 def test_unified_attention_rel_bias(monkeypatch, batch, route, layer, gate, sinks):
+    _skip_rel_route(batch, route)
     heads, head_size, block_size, window, extent = _REL_LAYERS[layer]
     seq_lens = _REL_DECODE if batch == "decode" else _REL_PREFILL
     data = _rel_bias_data(
@@ -4444,13 +4461,16 @@ def test_unified_attention_rel_bias(monkeypatch, batch, route, layer, gate, sink
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
-@pytest.mark.parametrize("batch,route", [("decode", "split"), ("prefill", "2d")])
+@pytest.mark.skipif(DEVICE_ARCH not in _REL_ARCHS, reason="requires gfx950 or gfx1250")
+@pytest.mark.parametrize(
+    "batch,route", [("decode", "split"), ("decode", "2d"), ("prefill", "2d")]
+)
 # around the 64-key tile: one distance, a tile less one, a tile, a tile plus one,
 # two tiles plus one, and past every context
 @pytest.mark.parametrize("extent", [1, 63, 64, 65, 129, 512])
 @torch.inference_mode()
 def test_unified_attention_rel_bias_extent_boundary(monkeypatch, batch, route, extent):
+    _skip_rel_route(batch, route)
     if batch == "decode":
         seq_lens = [(1, 300), (1, 65), (1, 64), (1, 130)]
     else:
@@ -4463,11 +4483,12 @@ def test_unified_attention_rel_bias_extent_boundary(monkeypatch, batch, route, e
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.skipif(DEVICE_ARCH not in _REL_ARCHS, reason="requires gfx950 or gfx1250")
 @pytest.mark.parametrize("batch,route", _REL_ROUTES)
 @torch.inference_mode()
 def test_unified_attention_per_token_sinks(monkeypatch, batch, route):
     """Per-token sinks without the bias: each row reads its own token's sink."""
+    _skip_rel_route(batch, route)
     seq_lens = _REL_DECODE if batch == "decode" else _REL_PREFILL
     data = _rel_bias_data(
         seq_lens, (8, 2), 128, 64, 0, sinks="token", gate=True, rel_bias=False
@@ -4479,7 +4500,7 @@ def test_unified_attention_per_token_sinks(monkeypatch, batch, route):
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.skipif(DEVICE_ARCH not in _REL_ARCHS, reason="requires gfx950 or gfx1250")
 @torch.inference_mode()
 def test_unified_attention_rel_bias_short_query_2d_config(monkeypatch):
     """A short windowed chunk with GQA 2 routes to the 2d grid. The non-bias
@@ -4491,3 +4512,104 @@ def test_unified_attention_rel_bias_short_query_2d_config(monkeypatch):
     assert seen == ["2d"]
     ref = ref_rel_bias_attn(data, window=64)
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+def _inkling2_kv_cache(data, layout="head_major"):
+    """data.k / data.v rewritten as the K | V halves of one interleaved cache, as
+    Inkling2's vLLM attention passes them: same values, other addresses.
+      head_major:  [num_blocks, num_kv_heads, block_size, 2 * head] viewed [num_blocks,
+                   block_size, num_kv_heads, head], strides (H * B * 2D, 2D, B * 2D, 1)
+      token_major: [num_blocks, block_size, num_kv_heads, 2 * head], strides
+                   (B * H * 2D, H * 2D, 2D, 1): a token row's heads 2D apart"""
+    num_blocks, block_size, num_kv_heads, head_size = data.k.shape
+    shape = (num_blocks, block_size, num_kv_heads, 2 * head_size)
+    if layout == "head_major":
+        kv = torch.empty(
+            num_blocks,
+            num_kv_heads,
+            block_size,
+            2 * head_size,
+            dtype=data.k.dtype,
+            device=data.k.device,
+        ).transpose(1, 2)
+    else:
+        kv = torch.empty(shape, dtype=data.k.dtype, device=data.k.device)
+    kv[..., :head_size] = data.k
+    kv[..., head_size:] = data.v
+    data.k, data.v = kv.split(head_size, dim=-1)
+    return data
+
+
+@pytest.mark.skipif(not IS_DEVICE_ARCH_GFX12, reason="the gfx1250 2d kernel")
+@pytest.mark.parametrize("heads", [(24, 4), (12, 2)])
+@pytest.mark.parametrize("block_size", [64, 256])
+@pytest.mark.parametrize("window", [1024, None])
+@pytest.mark.parametrize("batch", ["decode", "prefill"])
+@pytest.mark.parametrize("layout", ["head_major", "token_major"])
+@torch.inference_mode()
+def test_unified_attention_rel_bias_gfx1250_inkling2_cache(
+    heads, block_size, window, batch, layout
+):
+    """Inkling2 at TP2 / TP4 (GQA 6 over several KV heads, extent 1024, local and
+    full layers) on its interleaved K | V caches: a head-major page is found by row,
+    not by a head column offset; a token-major row's heads lie 2 * head apart. A
+    256-token page also takes a smaller query block for the bias's LDS."""
+    seq_lens = _REL_DECODE if batch == "decode" else _REL_PREFILL
+    data = _rel_bias_data(
+        seq_lens, heads, 128, block_size, 1024, sinks="token", gate=True
+    )
+    data = _inkling2_kv_cache(data, layout)
+    out = _run_rel_bias(data, window)
+    ref = ref_rel_bias_attn(data, window)
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not IS_DEVICE_ARCH_GFX12, reason="the gfx1250 2d kernel")
+@torch.inference_mode()
+def test_unified_attention_rel_bias_gfx1250_trailing_pad_seqs():
+    """A decode launch (max_seqlen_q 1) over a padded batch: trailing requests with
+    no keys and no q / out rows behind them, as vLLM launches a mixed batch's
+    trailing requests, down to no tokens at all. The rows it has are attended;
+    nothing past `out` is read or written."""
+    real = [(1, 1328), (1, 37), (1, 700)]
+    data = _rel_bias_data(real + [(0, 0)] * 3, (24, 4), 128, 64, 1024)
+    data = _inkling2_kv_cache(data)
+    ref = ref_rel_bias_attn(data, 1024)
+    num_seqs = len(data.kv_lens)
+    # every request, the pads' rows absent; then the pads alone, on no rows
+    for seqs in (slice(0, num_seqs), slice(len(real), num_seqs)):
+        num_rows = len(real) if seqs.start == 0 else 0
+        # out is a view at the front of a buffer whose remaining rows must stay NaN
+        buf = torch.full(
+            (len(real) + 3, *data.q.shape[1:]),
+            float("nan"),
+            dtype=data.q.dtype,
+            device="cuda",
+        )
+        out = buf[:num_rows]
+        cu = data.cu_seqlens_q[seqs.start : seqs.stop + 1]
+        unified_attention(
+            data.q[:num_rows],
+            data.k,
+            data.v,
+            out,
+            cu_seqlens_q=cu - cu[0],
+            max_seqlen_q=1,
+            seqused_k=data.seqused_k[seqs],
+            max_seqlen_k=1 << 20,
+            softmax_scale=data.scale,
+            causal=True,
+            window_size=(1023, 0),
+            block_table=data.block_table[seqs],
+            softcap=0.0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            sinks=data.sinks[:num_rows],
+            rel_bias_r=data.r[:num_rows],
+            rel_bias_proj=data.proj,
+            backend="gluon",
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.float(), ref[:num_rows], atol=1.5e-2, rtol=1e-2)
+        assert buf[num_rows:].isnan().all()
