@@ -5902,7 +5902,7 @@ def get_2stage_cfgs(
     if not kernelName1 and _pt_fp8_flydsl_is_default(
         gfx=gfx,
         cu_num=cu_num,
-        has_tuned_row=cfg is not None,
+        has_tuned_row=cfg is not None and not bypass_tuned_config,
         run_1stage=run_1stage,
         dtype=dtype,
         q_dtype_a=q_dtype_a,

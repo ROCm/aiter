@@ -126,7 +126,6 @@ RANKING = (
             Region(
                 when(flydsl_clamps_by_default=False, pt_fp8_flydsl_default=True),
                 legacy="FlyDSL per_Token fp8 untuned default",
-                untuned_only=True,
             ),
             Region(
                 when(

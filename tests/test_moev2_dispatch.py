@@ -1242,6 +1242,26 @@ def _assert_pt_fp8_fallback(problem, resolution):
         assert stage.keywords["kernelName"].endswith("_pt")
 
 
+def test_bypassed_per_token_row_uses_the_same_default_as_a_miss(monkeypatch):
+    from aiter.moev2.migration import a8w8_ptok
+
+    p = _problem(token=2, quant=QuantType.per_Token)
+    # A recognized row reaches ranking on bypass. A tuned _pt row would
+    # already be handed to legacy at match_row, before ranking.
+    row = {
+        **_ROW_1STAGE,
+        "kernelName1": "_ZN5aiter45fmoe_bf16_pertokenFp8_g1u1_vs_silu_1tg_32x192E",
+    }
+    _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    _assert_pt_fp8_fallback(p, resolver.resolve(p, a8w8_ptok.SEGMENTS))
+    args, kwargs = p.legacy_key()
+    md = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+    assert md.stage1.keywords["kernelName"] != row["kernelName1"]
+    with pytest.raises(ValueError, match="block_size_M"):
+        legacy.get_2stage_cfgs.__wrapped__(*args, **{**kwargs, "block_size_M": 16})
+
+
 def test_swiglu_and_gelutanh_defaults_run_two_stages_with_the_activation(
     monkeypatch,
 ):
