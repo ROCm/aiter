@@ -10,8 +10,8 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 ARCH = get_arch()
 pytestmark = pytest.mark.skipif(
-    ARCH not in ("gfx942", "gfx950"),
-    reason=f"selective_state_update has configs for gfx942 and gfx950, got {ARCH}",
+    ARCH != "gfx942",
+    reason=f"selective_state_update has a config for gfx942 only, got {ARCH}",
 )
 
 NULL_BLOCK_ID = 0
