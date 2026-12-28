@@ -98,6 +98,8 @@ class QsaPagedMqaLogitsFlydsl:
     integer input vectors of the matching row/request lengths on Q's device.
     Columns must fit the page table. Only visible logits are defined. Q itself
     is never retained. Buffer byte limits remain checked before each launch.
+    Empty logits return False without changing visibility or row-start metadata;
+    the caller's fallback owns those outputs.
     """
 
     def __init__(self, q, cache, ratio):
@@ -179,8 +181,11 @@ class QsaPagedMqaLogitsFlydsl:
         row_starts,
     ) -> bool:
         """Enforce backend byte limits and launch with caller-validated buffers."""
+        columns = logits.shape[1]
+        if columns == 0:
+            return False
         rows = q.shape[0]
-        _flydsl_check_buffers(self.cache, rows, logits.shape[1])
+        _flydsl_check_buffers(self.cache, rows, columns)
         if q.device.type != "cuda":
             raise ValueError("FlyDSL scorer launch requires CUDA Q")
         _flydsl_launch(

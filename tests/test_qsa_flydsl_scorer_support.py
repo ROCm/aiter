@@ -363,3 +363,33 @@ def test_valid_host_metadata_never_enters_gpu_launch(
                 rows,
                 rows,
             )
+
+
+@pytest.mark.parametrize("table_columns", [0, 4])
+def test_binding_refuses_empty_outputs_without_touching_metadata(
+    dispatcher, table_columns
+):
+    q, cache, _, ratio = _geometry()
+    table = torch.empty(1, table_columns, dtype=torch.int32)
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    requests = torch.zeros(ROWS, dtype=torch.int32)
+    positions = torch.arange(ROWS, dtype=torch.int32)
+    contexts = torch.tensor([ROWS], dtype=torch.int32)
+    visible = torch.full((ROWS,), -7, dtype=torch.int32)
+    starts = torch.full((ROWS,), -11, dtype=torch.int32)
+    assert (
+        scorer(
+            q,
+            table,
+            requests,
+            positions,
+            contexts,
+            7.0,
+            torch.empty(ROWS, 0, dtype=torch.float32),
+            visible,
+            starts,
+        )
+        is False
+    )
+    assert torch.equal(visible, torch.full_like(visible, -7))
+    assert torch.equal(starts, torch.full_like(starts, -11))

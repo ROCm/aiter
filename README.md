@@ -121,6 +121,8 @@ checks live ABI metadata; calling it as
 fills preallocated outputs and returns True, or returns False without launching
 when the ABI is not served. The caller then retains its own fallback. Callers
 choose the prefill row threshold; binding itself is independent of that policy.
+Zero-column logits are refused without a launch or changes to visibility and
+row-start outputs; the caller's fallback initializes those outputs.
 As with the backend launcher, the caller supplies contiguous FP32 logits
 `[rows, columns]`, contiguous int32 output vectors `[rows]`, and integer input
 vectors with matching row/request lengths on Q's device. Columns must fit the
