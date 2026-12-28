@@ -584,6 +584,44 @@ def test_only_big_u_leaves_fp16_range(gluon):
     assert rel_err(ht, ht_gold) < 2e-2
 
 
+@pytest.mark.parametrize("lens", [[256], [128] * 8])
+def test_large_incoming_state_in_place_triton(lens):
+    """The Triton K2 on a paged cache it reads and writes in place. The scaled
+    redo is a second launch that starts from the incoming state, so the first
+    launch must leave that state in the cache when it overflows."""
+    H, n = 12, len(lens)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), H, seed=3)
+    args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    out = torch.empty_like(v)
+    call = {
+        "lower_bound": LOWER_BOUND,
+        "state_v_first": True,
+        "cu_seqlens": _varlen(lens).to(torch.int32),
+        "chunks_per_seg": 0,
+        "out": out,
+        "state_cache": cache,
+        "state_indices": indices,
+        "has_initial_state": torch.ones(n, device=device, dtype=torch.bool),
+    }
+    with _route(k1=False, k2=False):
+        # The first call may autotune, which reruns the kernel in place.
+        flash_kda_fwd(*args, **call)
+        cache[indices] = h0
+        flash_kda_fwd(*args, **call)
+    o_gold, ht_gold = fp32_gold(
+        *args,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+        cu_seqlens=_varlen(lens),
+    )
+    assert out.isfinite().all()
+    assert rel_err(out, o_gold) < 2e-2
+    assert rel_err(cache[indices], ht_gold) < 2e-2
+
+
 def test_segmented_agrees_with_unsegmented():
     """The segment count is a scheduling choice and must not change the result."""
     args = make_inputs(1, 1024, 4)
@@ -676,7 +714,8 @@ def test_unpublished_gluon_schedules_fall_back_to_triton(monkeypatch):
         _count_launches(_flash_kda, ["_prepare_fast", "_segment_fast"]) as calls,
     ):
         o, _ = run_flash(*args, chunks_per_seg=4)
-    assert calls == {"_prepare_fast": 1, "_segment_fast": 3}
+    # b_seg, A_seg and pass C; the two with v launch twice (attempt 0, the redo).
+    assert calls == {"_prepare_fast": 1, "_segment_fast": 5}
     assert rel_err(o, o_ref) < 2e-2
 
 
