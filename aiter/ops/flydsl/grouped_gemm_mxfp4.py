@@ -170,6 +170,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     m_expert_tile_map=None,
     expert_tile_m=0,
     packed_expert_map=0,
+    iod_m_strip=0,
+    iod_tdm_waves=0,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -254,7 +256,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     from .iod_locality import lookup, phase_table, schedule_fits
     from .iod_locality import mode as iod_mode
 
-    b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
+    b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k, grouped=True)
     iod_loc = 0
     if b_placed and schedule_fits(tile_n, cluster_n, loc_group):
         iod_loc = iod_mode()
@@ -299,6 +301,25 @@ def flydsl_grouped_gemm_a8w4_masked(
             f"tdm_as_in_prologue={tdm_as_in_prologue}"
         )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
+    loc_rows = 0
+    if a_is_fp4 and iod_loc:
+        if iod_m_strip not in (
+            -16,
+            -8,
+            -4,
+            -2,
+            0,
+            1,
+            2,
+            4,
+            8,
+            16,
+        ) or iod_tdm_waves not in (0, 1, 2, 4):
+            raise ValueError(f"invalid IOD strip/waves: {iod_m_strip}/{iod_tdm_waves}")
+        loc_rows = abs(iod_m_strip)
+        nw = m_warp * n_warp
+        if iod_tdm_waves and iod_tdm_waves <= nw and 4 * iod_tdm_waves % nw == 0:
+            waves_per_tensor_tdm = iod_tdm_waves
     if b_placed:
         # Placed B's unit boxes must keep every owner wave at the fences'
         # per-stage count; one wave per tensor always does.
@@ -331,7 +352,13 @@ def flydsl_grouped_gemm_a8w4_masked(
         # The grid's x extent, whole groups of 8 clusters.
         step = 8 * cluster_n
         persistent_workers = max(step, pw // cluster_m // step * step)
-        if cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW"):
+        single = loc_rows or (
+            a_is_fp4 and tile_m == tile_n == 256 and os.getenv("EXP_LOC_SINGLE") == "1"
+        )
+        if single:
+            # Odd/even encodes local/remote; each additional pair doubles the strip.
+            loc_sched = iod_loc + 2 * max(1, loc_rows).bit_length()
+        if single or (cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW")):
             # An M x N cluster waits for cluster_m * cluster_n free CUs: give
             # each at most one task, enough clusters for the busier domain's
             # worst case, so the dispatcher balances them (persistent 4x4 ran
@@ -340,6 +367,11 @@ def flydsl_grouped_gemm_a8w4_masked(
 
             m_tiles = -(-int(contiguous_m) // tile_m)
             n_mu = -(-m_tiles // cluster_m)
+            # Negative strips schedule the shared N tail with its M peers.
+            # The last strip can be partial at capture or replay.
+            if loc_rows and iod_m_strip < 0:
+                loc_sched |= 16
+                n_mu = -(-n_mu // loc_rows) * loc_rows
             _, _, busiest = domain_tile(
                 0,
                 0,
@@ -456,7 +488,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
-        ptr_arg(phase_table(w) if b_placed == 2 else out, fx.Int32),
+        ptr_arg(phase_table(w) if b_placed >= 2 else out, fx.Int32),
         loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,

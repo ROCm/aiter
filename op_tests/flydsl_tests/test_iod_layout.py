@@ -297,6 +297,74 @@ def test_schedule_covers_every_task_once(N):
                     assert local == len(seen)
 
 
+@pytest.mark.parametrize("N,K", [(4608, 5120), (5120, 2304)])
+@pytest.mark.parametrize("experts", [24, 48, 96])
+def test_k4_prefill_offsets(N, K, experts):
+    from aiter.ops.flydsl import iod_loc1 as loc
+
+    lay = loc.Layout(experts, N, K)
+    rng = np.random.default_rng(experts + K)
+    ph = rng.integers(0, 2, size=lay.per_domain // 64 + 2)
+    sh = rng.integers(0, 2, size=lay.per_domain // 1024 + 2)
+    tab, order = loc._interleave(
+        lay, 8, False, ph, 31, loc.table(lay, ph, 31, sh, 9), True
+    )
+    assert np.array_equal(np.sort(order.ravel()), np.arange(order.size))
+    bpair = np.empty_like(lay.lu)
+    bpair.reshape(-1)[order] = np.arange(lay.per_domain)
+    w = tab.transpose(2, 0, 1).astype(np.int64)
+    for a in range(lay.KA):
+        q = w[0] + a * 8
+        g = (q & ~27) | ((q & 3) << 3) | ((q >> 3) & 3)
+        b = (g << 1) | ((w[3 + a // 32] >> (a % 32)) & 1)
+        slot = w[1] + a
+        sg = slot >> 4
+        s = (sg << 5) + (((w[2] >> (sg - (w[1] >> 4))) & 1) << 4) + (slot & 15)
+        d, p, u = lay.dom[..., a], bpair[..., a], lay.lu[..., a]
+        assert np.array_equal(b, 2 * p + loc.granule_bit(d, p, ph, 31))
+        assert np.array_equal(
+            s, (2 * (u >> 4) + loc.granule_bit(d, u >> 4, sh, 9)) * 16 + u % 16
+        )
+
+
+@pytest.mark.parametrize("strip", (1, 2, 4, 8, 16))
+def test_strip_preserves_domain_and_tail(strip):
+    for nt, cn in ((1, 1), (9, 1), (18, 2), (20, 4), (36, 4), (20, 1)):
+        own = nt // cn // 2
+        for n_mu in (0, 1, 7, 8, 15, 16, 17, 35):
+            for d in (0, 1):
+                _, _, count = il.domain_tile(0, d, n_mu, nt, 4, cn, _ternary)
+                order = [
+                    il.strip_task(t, n_mu, own, strip, _ternary) for t in range(count)
+                ]
+                assert sorted(order) == list(range(count))
+                tail = n_mu // strip * strip * own
+                assert order[tail:] == list(range(tail, count))
+                if tail:
+                    assert order[:strip] == [m * own for m in range(strip)]
+
+
+@pytest.mark.parametrize("strip", (2, 4, 8, 16))
+def test_striped_grid_replay(strip):
+    for nt, cn in ((1, 1), (18, 1), (18, 2), (20, 2), (20, 4), (36, 4)):
+        capacity = 35
+        rounded = -(-capacity // strip) * strip
+        count = rounded * (nt // cn) // 2
+        grid = -(-count // 4) * 4
+        for d in (0, 1):
+            slots = [
+                il.striped_domain_tile(t, d, nt, 4, cn, strip, _ternary)
+                for t in range(grid)
+            ]
+            for live in (0, 1, 3, 8, 9, 17, 31, 32, 34, capacity):
+                expected = il.domain_tile(0, d, live, nt, 4, cn, _ternary)[2]
+                tasks = sorted(
+                    il.domain_tile(t, d, live, nt, 4, cn, _ternary)[:2]
+                    for t in range(expected)
+                )
+                assert sorted((m, n) for m, n in slots if m < live) == tasks
+
+
 def test_production_expert_counts_fit():
     # EP4 per-rank expert counts of the tuned models.
     for (N, K), E in [

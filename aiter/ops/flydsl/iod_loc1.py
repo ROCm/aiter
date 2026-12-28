@@ -7,6 +7,7 @@ All staging is private until successful registration.
 """
 
 import logging
+import os
 
 import numpy as np
 import torch
@@ -180,7 +181,36 @@ def _scatter(dst: torch.Tensor, units: torch.Tensor, phase, q0) -> None:
         dg[ids.to(dst.device)] = units[d]
 
 
-def _place(w, w_scales, E, N, K):
+def _interleave(lay, stride, pair_k, b_phase, qb, scale_table, k4=False):
+    """Interleave K panels of same-domain columns; scales retain their order."""
+    panel = 2 if pair_k else 1
+    if (lay.cdom < 0).any() or lay.KA % panel or (lay.per_domain // lay.KA) % stride:
+        raise ValueError("incomplete K panels or split columns")
+    start = lay.lu[:, :, 0]
+    col = start // lay.KA
+    base = (col // stride) * (stride * lay.KA) + (col % stride) * panel
+    a = np.arange(lay.KA)
+    phys = base[..., None] + (a // panel) * (stride * panel) + a % panel
+    if k4:
+        if lay.per_domain % 32 or pair_k:
+            raise ValueError("K4 transpose needs complete 32-pair slabs")
+        # 9939 transpose_k4: swap the two N and K lane bits within each MiB.
+        phys = (phys & ~27) | ((phys & 3) << 3) | ((phys >> 3) & 3)
+    d = lay.dom[:, :, 0]
+    bits = granule_bit(d[..., None], phys, b_phase, qb)
+    mask = (bits.astype(np.uint64) << a.astype(np.uint64)).sum(-1, dtype=np.uint64)
+    tab = np.zeros_like(scale_table)
+    tab[..., 0] = base
+    tab[..., 1] = start
+    tab[..., 2] = np.where(d == 0, scale_table[..., 8], scale_table[..., 9])
+    tab[..., 3] = mask.astype(np.uint32).view(np.int32)
+    tab[..., 4] = (mask >> np.uint64(32)).astype(np.int32)
+    order = np.empty((2, lay.per_domain), dtype=np.int64)
+    order[lay.dom.ravel(), phys.ravel()] = np.arange(phys.size)
+    return tab, order
+
+
+def _place(w, w_scales, E, N, K, *, stride=0, pair_k=False, group=GROUP, k4=False):
     """Re-lay ``w`` / ``w_scales`` (contiguous uint8) in place; their phase
     table, or None."""
     probes = []
@@ -196,26 +226,32 @@ def _place(w, w_scales, E, N, K):
             )
             return None
         probes.append((phase, weak, agree, rotations))
-    lay = Layout(E, N, K)
+    lay = Layout(E, N, K, group=group)
     qb, qs = ((t.data_ptr() % PAGE) // (2 * GRAN) for t in (w, w_scales))
     # Units (e, c, a) of each domain in local order, gathered from the
     # [e, c, row, a, row bytes] views into one temporary, which w takes back.
     order = lay.order()
-    idx = [
-        [torch.from_numpy(i).to(w.device) for i in np.unravel_index(o, lay.dom.shape)]
-        for o in order
-    ]
+    tab = table(lay, probes[0][0], qb, probes[1][0], qs)
+    b_order = order
+    if stride:
+        tab, b_order = _interleave(lay, stride, pair_k, probes[0][0], qb, tab, k4)
     for t, rows, row_b, q, ph in (
         (w, ROWS, ROW_B, qb, probes[0][0]),
         (w_scales, SUPERS, SC_ROW_B, qs, probes[1][0]),
     ):
         v = t.view(E, lay.NC, rows, lay.KA, row_b)
+        idx = [
+            [
+                torch.from_numpy(i).to(w.device)
+                for i in np.unravel_index(o, lay.dom.shape)
+            ]
+            for o in (b_order if t is w else order)
+        ]
         units = t.new_empty((2, order.shape[1], rows, row_b))
         for d, (e, c, a) in enumerate(idx):
             units[d] = v[e, c, :, a, :]
         _scatter(t, units.view(2, -1, GRAN), ph, q)
         del units
-    tab = table(lay, probes[0][0], qb, probes[1][0], qs)
     torch.cuda.synchronize()
     logger.info(
         "[iod_locality] placed weight %s in place: %d + %d pages, weak %d + %d, "
@@ -228,7 +264,10 @@ def _place(w, w_scales, E, N, K):
         min(p[2].min() for p in probes),
         probes[0][3],
     )
-    return torch.from_numpy(np.ascontiguousarray(tab).reshape(-1)).to(w.device)
+    result = torch.from_numpy(np.ascontiguousarray(tab).reshape(-1)).to(w.device)
+    result.iod_code = 2 + stride + (128 if k4 else 64 if pair_k else 0)
+    result.iod_group = group
+    return result
 
 
 def try_place(raw_w, raw_s, e, interleave):
@@ -246,7 +285,20 @@ def try_place(raw_w, raw_s, e, interleave):
     n, k = raw_w.shape[1], 2 * raw_w.shape[2]
     if _storage_unfit(w) or _storage_unfit(scale):
         return None
-    tab = _place(w.view(torch.uint8), scale.view(torch.uint8), e, n, k)
+    opts = {}
+    if (n, k) in ((4608, 5120), (5120, 2304), (1280, 5120), (5120, 640)):
+        key = "EXP_W13" if interleave else "EXP_W2"
+        stride, panel, group = map(int, os.getenv(key, "0:1:4").split(":"))
+        if not (0 <= stride <= 32 and panel in (1, 2, 4) and group in (1, 2, 4)):
+            raise ValueError(f"invalid experimental layout for {key}")
+        opts = {
+            "stride": stride,
+            "pair_k": stride > 0 and panel == 2,
+            "group": group,
+            "k4": stride > 0 and panel == 4,
+        }
+        logger.info("Experimental LOC1 %s: %s", key, opts)
+    tab = _place(w.view(torch.uint8), scale.view(torch.uint8), e, n, k, **opts)
     if tab is None:
         return None
     register(w, scale, n, k, phase=tab, w13=interleave)

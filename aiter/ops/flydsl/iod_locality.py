@@ -160,6 +160,43 @@ def domain_tile(t, d, n_mu, nt, run, cn, sel):
     return mu, n, tasks
 
 
+def strip_task(t, n_mu, own, strip, sel):
+    """Visit M first within complete strips of locally owned N clusters.
+
+    ``own`` excludes a possibly shared last cluster. Only the prefix of
+    complete strips is transposed; partial strips and shared tasks keep their
+    original indices, including when a replay changes the live row count.
+    """
+    if own == 0 or strip == 1:
+        return t
+    span = own * strip
+    first = t // span * span
+    lane = t - first
+    reordered = first + (lane % strip) * own + lane // strip
+    return sel(first + span <= n_mu * own, reordered, t)
+
+
+def striped_domain_tile(t, d, nt, run, cn, strip, sel):
+    """M-first order within a fixed-height strip, including shared columns.
+
+    Each domain gets exactly half a strip's work: split the last odd
+    cluster on alternating M units. The grid rounds capacity up to a full
+    strip; the caller discards rows outside the current route on replay.
+    """
+    clusters = nt // cn
+    span = clusters * (strip // 2)
+    block = t // span
+    lane = t - block * span
+    col = lane // strip
+    row = lane - col * strip
+    own = clusters // 2
+    # A normal column belongs to one domain. The final shared column
+    # follows the private columns in domain_tile's enumeration.
+    rank = sel(col < own, row * own + col, strip * own + row)
+    mu, n, _ = domain_tile(rank, d, strip, nt, run, cn, sel)
+    return block * strip + mu, n
+
+
 def schedule_run(tile_n, cn, group=GROUP):
     """n-tiles per domain run of a tile_n-wide, cn-cluster schedule."""
     return max(max(1, group * UNIT_N // tile_n), cn)
@@ -600,7 +637,7 @@ def is_placed(w) -> bool:
     return bool(_PLACED) and w.data_ptr() in _PLACED
 
 
-def lookup(w, w_scales, N, K, tile_n, tile_k):
+def lookup(w, w_scales, N, K, tile_n, tile_k, *, grouped=False):
     """(1 for Compact or 2 for LOC1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
     (0, 0) when ``w`` was not placed. Raises when ``w`` was placed but this
     GEMM cannot read it."""
@@ -626,4 +663,10 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
             f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
             f"GEMM cannot read it: {why}"
         )
-    return (2 if phase is not None else 1), GROUP
+    if phase is None:
+        return 1, GROUP
+    code = getattr(phase, "iod_code", 2)
+    group = getattr(phase, "iod_group", GROUP)
+    if not grouped and (code != 2 or group != GROUP):
+        raise ValueError("Experimental LOC1 layouts require the grouped GEMM reader")
+    return code, group

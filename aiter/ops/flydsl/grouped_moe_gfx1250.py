@@ -931,6 +931,8 @@ def _grouped_a8w4_tdm_moe(
     herd_routed_scaling_factor=1.0,
     output=None,
     dispatch_context=_THREAD_CONTEXT,
+    iod_m_strip=0,
+    iod_tdm_waves=0,
 ):
     import functools
 
@@ -943,6 +945,13 @@ def _grouped_a8w4_tdm_moe(
         flydsl_moe_topids_to_rows,
     )
 
+    # The same scheduling hints must reach both graph and isolated launches.
+    if iod_m_strip or iod_tdm_waves:
+        flydsl_grouped_gemm_a8w4_masked = functools.partial(
+            flydsl_grouped_gemm_a8w4_masked,
+            iod_m_strip=iod_m_strip,
+            iod_tdm_waves=iod_tdm_waves,
+        )
     device = hidden_states.device
     token_num, topk = topk_ids.shape
     if herd_topk:
@@ -2500,7 +2509,11 @@ def grouped_gemm_gfx1250_a8w4(
                 stage2_scatter is None or not stage2_scatter.combine_quant_bits
             ),
         )
-        q_dtype_a, cfg_row, _tdm_kw = tiles.q_dtype_a, tiles.cfg_row, tiles.tdm_kw
+        q_dtype_a, cfg_row, _tdm_kw = (
+            tiles.q_dtype_a,
+            tiles.cfg_row,
+            tiles.tdm_kw.copy(),
+        )
         # A weight placed by moe_shuffle_weight_scale reads by whole 256 x 128
         # units or one unit's rows, in tiles that divide its N and K: each GEMM
         # keeps its tuned config, or the default without a CSV row, when its
@@ -2557,6 +2570,11 @@ def grouped_gemm_gfx1250_a8w4(
                 _tdm_kw.get("n_warp", TDM_N_WARP),
                 _tdm_kw.get("num_buffers", TDM_NUM_BUFFERS),
             )
+        # Optional schedule-only columns; never select the weight layout by M.
+        if tiles.is_grouped_a4w4 and cfg_row is not None:
+            for key in ("iod_m_strip", "iod_tdm_waves"):
+                if value := _as_int(cfg_row.get(key), 0):
+                    _tdm_kw[key] = value
         return _grouped_a8w4_tdm_moe(
             hidden_states,
             w1,
