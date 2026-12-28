@@ -1008,13 +1008,13 @@ __device__ void store_vector(opus::gmem<T>& buffer,
 
 // Wait until both the regular load queue and the async-load queue have at most
 // the given number of outstanding entries. A negative count means "don't wait"
-// on that queue: on split-counter archs the corresponding instruction is not
-// emitted, and on the combined-vmcnt arch it is treated as 0 in the sum.
-// gfx94x/gfx950 use buffer_load_lds (tracked by combined vmcnt); gfx1250 uses
-// global_load_async_to_lds (tracked by split loadcnt/asynccnt); other targets
-// emulate opus::gmem::_async_load as buffer_load + ds_store into LDS, so the
-// LDS writes must be drained with a workgroup release fence before a raw
-// __builtin_amdgcn_s_barrier().
+// on that queue. gfx1250 (global_load_async_to_lds, split loadcnt/asynccnt) emits
+// one wait per queue and none for a negative count. gfx94x/gfx950 (buffer_load_lds,
+// combined vmcnt) wait on the sum of the counts, with a negative count as 0.
+// Other targets emulate opus::gmem::_async_load as buffer_load + ds_store into
+// LDS. vmcnt does not track those LDS stores, so before a raw
+// __builtin_amdgcn_s_barrier() they need another wait: any async_load_cnt >= 0
+// drains all of them with a workgroup release fence, a negative count none.
 template <index_t load_cnt, index_t async_load_cnt>
 OPUS_D void s_wait_all_loadcnt(number<load_cnt> = {}, number<async_load_cnt> = {})
 {

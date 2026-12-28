@@ -3432,8 +3432,8 @@ namespace aiter {
         // gfx9 only: x and residual share the async counter, so the "leave in flight"
         // count is one stage's worth of async loads. On gfx1250 both x and residual
         // are TDM (TENSORcnt), there are no async loads, and these are unused.
-        // Leave (n_stages - 1) stages' worth of async loads in flight, matching
-        // MHC_TDM_KEEP(n_stages - 1) on the TDM side.
+        // Leave (n_stages - 1) stages' worth of async loads in flight, matching MHC_TDM_KEEP(n_stages - 1)
+        // on the TDM side. Where async_load is emulated, s_wait_all_loadcnt drains all stages instead.
         [[maybe_unused]] static constexpr int x_async_wait = mhc_async_load_oob_guard ? 0 : (n_stages - 1) * (x_load_waitcnt + residual_load_waitcnt);
         [[maybe_unused]] static constexpr int r_async_wait = mhc_async_load_oob_guard ? 0 : (n_stages - 1) * residual_load_waitcnt;
 #if defined(__gfx1250__) || defined(__gfx1250_strict__)
@@ -3453,7 +3453,7 @@ namespace aiter {
 #else
         auto wait_load_cnt = [&]() {
             // Ensure the current residual TDM stage is resident before the barrier
-            // below publishes it to all warps; leave the next prefetched stage in flight.
+            // below publishes it to all warps; leave the next prefetched stage in flight (not where async_load is emulated).
             MHC_TDM_KEEP(n_stages - 1);
             if(threadIdx.x < x_async_load_threads) {
                 s_wait_all_loadcnt(opus::number<fn_load_waitcnt*2>{}, opus::number<x_async_wait>{});
