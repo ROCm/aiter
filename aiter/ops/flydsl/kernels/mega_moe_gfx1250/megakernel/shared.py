@@ -39,7 +39,7 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
+from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import build_shared_projection
 
 from ..s1f_stage1 import SCOPE_DEV, _uniform
 from .protocol import (
@@ -191,29 +191,19 @@ def build_shared_tasks(
     if (2 * SI) % tn or H % tn or tn % 64 or SI % 32 or H % 32:
         raise ValueError(f"shared tile_n={tn} must divide 2*{SI} and {H}")
     tasks, arena = [], 0
-    for gate_up, k in ((True, H), (False, SI)):
-        task, block, _name, lay = build_gemm_a8w8_task(
-            tile_m=tm,
-            tile_n=tn,
-            tile_k=tk,
+    for gate_up, n, k in ((True, 2 * SI, H), (False, H, SI)):
+        task, block, _name, lay = build_shared_projection(
+            n,
+            k,
+            tile=(tm, tn, tk, nb),
             m_warp=mw,
             n_warp=4 // mw,
-            out_is_f16=0,
-            num_buffers=min(nb, (k + tk - 1) // tk + 1),
-            cluster_m=1,
-            cluster_n=1,
-            is_mxscale=True,
-            block_size=32,
-            # raw 32x32 block scales, or (w_scale_1x32) the n32k4 1x32 ones
-            b_scale_32x32=not w_scale_1x32,
-            k_tail=bool(k % tk),
-            fuse_quant_out=gate_up,
-            gate_up=gate_up,
-            inline_task=True,
             lds_base=lds_holder,
+            w_scale_1x32=w_scale_1x32,
+            gate_up=gate_up,
             c_cache_modifier=SCOPE_DEV,
-            swiglu_limit=float(swiglu_limit) if gate_up else 0.0,
-            swiglu_oai=bool(swiglu_oai) and gate_up,
+            swiglu_limit=swiglu_limit,
+            swiglu_oai=swiglu_oai,
         )
         if block != 128:
             raise ValueError(f"expected a 4-wave shared GEMM block, got {block}")
@@ -225,8 +215,6 @@ def build_shared_tasks(
     if swiglu_oai:
         sfx += "oai"
     if w_scale_1x32:
-        if H % tk or SI % tk:
-            raise ValueError("1x32 shared weight scales need K divisible by tile_k")
         sfx += "s1"
     return tasks[0], tasks[1], sfx, arena
 
@@ -248,9 +236,9 @@ def bind(kc):
     is_t0, par, rsrc_ctl, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.tok
     spin_end, spin_fail = kc.spin_end, kc.spin_fail
     up_task, down_task = kc.sh_up, kc.sh_down
-    # weight elements one scale byte covers: a 32x32 block, or 32 of a row
-    W_SC = 32 if kc.SH_W1X32 else 1024
     a_x, a_xs, a_w1, a_w1s, a_w2, a_w2s, a_a2, a_a2s, a_out = kc.sh_args
+    up_buffers = (a_a2, a_x, a_w1, a_xs, a_w1s, a_a2s)
+    down_buffers = (a_out, a_a2, a_w2, a_a2s, a_w2s, a_out)
 
     sh_va = addr_ctl + fx.Int64(SH_BASE * 4)
     rsrc_sh = create_buffer_resource_from_addr(sh_va, num_records_bytes=4 * SH_WORDS)
@@ -266,7 +254,6 @@ def bind(kc):
     total = n_up + fx.Int32(SE) * njd * mt
     head_va = addr_ctl + fx.Int64(shared_head_word(xcc, par) * 4)
     bc_claim = fx.Int64(bc + fx.Int32(BC_CLAIM))
-    m64 = fx.Int64(tok)
 
     def plan_out():
         """t0: whether this CTA's plan replica tag or gate is set (a hint:
@@ -305,7 +292,7 @@ def bind(kc):
         return _uniform(comm_ops.load_i32_lds(bc_claim))
 
     def decode(c):
-        """(gate/up?, (expert, m-tile) step e * mt + m, n-tile) of item c."""
+        """(gate/up?, expert, m-tile, n-tile) of item c."""
         is_up = c < n_up
         v = fx.Int32(is_up.select(c, c - n_up))
         nj = fx.Int32(is_up.select(nju, njd))
@@ -315,29 +302,10 @@ def bind(kc):
         r = v - e * per_e
         j = r // mt
         m = r - j * mt
-        return is_up, e * mt + m, xcc + j * fx.Int32(NXCC)
+        return is_up, e, m, xcc + j * fx.Int32(NXCC)
 
-    def up_item(q, n):
-        e = q // mt
-        m = q - e * mt
-        e64 = fx.Int64(e)
-        up_task(
-            fx.recast_iter(fx.Int8, a_a2) + e64 * m64 * fx.Int64(SI),
-            fx.recast_iter(fx.Int8, a_x),
-            fx.recast_iter(fx.Int8, a_w1) + e64 * fx.Int64(2 * SI * H),
-            fx.recast_iter(fx.Int8, a_xs),
-            fx.recast_iter(fx.Int8, a_w1s) + e64 * fx.Int64(2 * SI * H // W_SC),
-            tok,
-            fx.Int32(2 * SI),
-            fx.Int32(H),
-            fx.Int32(H // 32),
-            fx.Int32(H),
-            fx.Int32(SI),
-            fx.recast_iter(fx.Int8, a_a2s) + e64 * m64 * fx.Int64(SI // 32),
-            m,
-            n,
-            fx.Int32(0),
-        )
+    def up_item(e, m, n):
+        up_task(up_buffers, tok, fx.Int32(2 * SI), fx.Int32(H), e, m, n)
         # Every wave's a2 / e8m0 stores (SCOPE_DEV) retired: count it.
         rocdl.s_wait_storecnt(0)
         rocdl.s_barrier_signal(-1)
@@ -355,10 +323,7 @@ def bind(kc):
                 )
                 comm_ops.atomic_add_agent(cnt_va, fx.Int32(-NTU))
 
-    def down_item(q, n):
-        e = q // mt
-        m = q - e * mt
-        e64 = fx.Int64(e)
+    def down_item(e, m, n):
         rdy_w = (fx.Int32(SU_LINE0) + e * fx.Int32(MTS) + m) * fx.Int32(
             SH_LINE
         ) + fx.Int32(SH_READY)
@@ -371,24 +336,7 @@ def bind(kc):
             live = alive(t_end)
         if cur != gen:
             spin_fail(SH_SITE)
-        out_e = fx.recast_iter(fx.Int8, a_out) + e64 * m64 * fx.Int64(H * 2)
-        down_task(
-            out_e,
-            fx.recast_iter(fx.Int8, a_a2) + e64 * m64 * fx.Int64(SI),
-            fx.recast_iter(fx.Int8, a_w2) + e64 * fx.Int64(H * SI),
-            fx.recast_iter(fx.Int8, a_a2s) + e64 * m64 * fx.Int64(SI // 32),
-            fx.recast_iter(fx.Int8, a_w2s) + e64 * fx.Int64(H * SI // W_SC),
-            tok,
-            fx.Int32(H),
-            fx.Int32(SI),
-            fx.Int32(SI // 32),
-            fx.Int32(SI),
-            fx.Int32(H),
-            out_e,
-            m,
-            n,
-            fx.Int32(0),
-        )
+        down_task(down_buffers, tok, fx.Int32(H), fx.Int32(SI), e, m, n)
         # The task waited its TDM output store before its closing barrier.
         if is_t0:
             old = fx.Int32(comm_ops.atomic_add_agent(sh_va, fx.Int32(1)))
@@ -401,11 +349,11 @@ def bind(kc):
         plan is out); returns 1 if it stopped for the plan."""
         c = claim(pre, first=True)
         while (c >= fx.Int32(0)) & (c < total):
-            is_up, q, n = decode(c)
+            is_up, e, m, n = decode(c)
             if is_up:
-                up_item(q, n)
+                up_item(e, m, n)
             else:
-                down_item(q, n)
+                down_item(e, m, n)
             c = claim(pre)
         return fx.Int32((c < fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
 

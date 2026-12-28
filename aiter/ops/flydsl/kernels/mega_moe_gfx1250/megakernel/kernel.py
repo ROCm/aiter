@@ -357,7 +357,6 @@ def make_megakernel(
             ),
             SH_CTAS=SH_NCTA,
             SH_PLACE=SH_PLACE,
-            SH_W1X32=SH_W1X32,
         )
         P_ = int(producers) if (bool(stream) and COMPACT) else 0
         if SH_NCTA % shared.NXCC or SH_NCTA > G - P_ - 2:
