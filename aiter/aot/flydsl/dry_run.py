@@ -8,7 +8,9 @@ device custom ops dispatch to their fakes, and ``COMPILE_ONLY=1`` makes each
 ``@flyc.jit`` call compile and persist its artifact instead of launching. The
 host code that picks kernels, sizes buffers and derives compile-time
 parameters is the runtime's own, so the cache keys it produces are the ones
-the runtime will look up. Any attempt to reach the GPU runtime raises.
+the runtime will look up. Initializing CUDA or loading a FlyDSL engine
+raises; a device named without its index still reaches HIP
+(:func:`dry_run`).
 """
 
 from __future__ import annotations
@@ -249,7 +251,13 @@ def dry_run(
     replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``). With
     ``skip_triton``, Triton launches do nothing instead of raising
     :class:`OtherBackend`, so a call that runs a Triton op before its FlyDSL
-    kernels reaches them."""
+    kernels reaches them.
+
+    Inside, ``torch.cuda.is_available()`` answers False, as in a replay
+    process whose GPUs are hidden, and initializing CUDA or loading a FlyDSL
+    engine raises :class:`GpuRuntimeReached`. Code run inside names a device
+    with its index (``"cuda:0"``): HIP itself resolves the index of
+    ``.to("cuda")`` and ``torch.tensor(data, device="cuda")``."""
     import torch
     from flydsl.compiler.jit_executor import CompiledArtifact
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
@@ -388,6 +396,10 @@ def dry_run(
             stack.callback(function.cache_clear)
         for owner, attribute, value in (
             (torch.cuda, "_lazy_init", _forbid),
+            # FakeTensorMode asks it as it is entered, as it moves a tensor to
+            # a device and as it makes its first CUDA tensor; HIP's answer
+            # would open the driver.
+            (torch.cuda, "is_available", lambda: False),
             # Without a GPU an engine loads its kernels with nothing but a
             # printed HIP error, so this is what makes the dry run fail.
             (CompiledArtifact, "_ensure_engine", _forbid),
