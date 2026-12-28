@@ -807,11 +807,32 @@ def mega_mhc(
             raise ValueError("Mega-MHC mxfp8 on gfx1250 requires H divisible by 128")
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
+        # Complete FlyDSL API NS32 replacement for the five captured N512 modes.
+        # Public validation, native scratch and the raw29 lower interface remain.
+        # R03 has only a captured graph mode; its ordinary eager call stays native.
+        flydsl_ns32_api_b = (
+            os.environ.get("AITER_FLYDSL_MHC_WAVE32", "1") != "0"
+            and arch == "gfx1250" and t == 512 and h == 5120
+            and workspace is None and w_preshuffle_bf16 is True
+            and res_preshuffle is False and pre_mix is not None
+            and type(sinkhorn_repeat) is int and sinkhorn_repeat == 20
+            and _ASM_CS == 2
+            and rms_eps == norm_eps == 1e-20
+            and hc_pre_eps == hc_sinkhorn_eps == 1e-6
+            and hc_post_mult_value == 2.0
+            and ((has_post and out_dtype == "bf16" and scale_row_major is False)
+                 or (out_dtype == "mxfp8" and scale_row_major is True))
+            and type(residual).__name__ != "FakeTensor"
+            and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+            and (has_post or torch.cuda.is_current_stream_capturing())
+            and _asm_tile(arch, t, h, out_dtype, has_post, False,
+                          scale_row_major, res_preshuffle, sinkhorn_repeat) == 32
+        )
         # Complete historical HIP30, including the three former aggregate rows.
         from .flydsl.mhc_hip_contract import supports_metadata as _hip_contract_scope
         from .flydsl.main_contract_device import device_attributes as _hip_contract_attributes
-        _hip_xccs, _hip_cus, _ = _hip_contract_attributes(device.index) if arch == "gfx1250" else (0, 0, 0)
-        use_flydsl_hip_contract = _hip_contract_scope(
+        _hip_xccs, _hip_cus, _ = _hip_contract_attributes(device.index) if arch == "gfx1250" and not flydsl_ns32_api_b else (0, 0, 0)
+        use_flydsl_hip_contract = not flydsl_ns32_api_b and _hip_contract_scope(
             rows=t, hidden=h, arch=arch, cus=_hip_cus, xccs=_hip_xccs,
             has_post=has_post, identity_pre=pre_mix is None,
             mxfp8=out_dtype == "mxfp8", scale_row_major=scale_row_major,
@@ -929,7 +950,8 @@ def mega_mhc(
             and not torch.cuda.is_current_stream_capturing()
         )
         use_full_main = (
-            not use_flydsl_hip_contract
+            not flydsl_ns32_api_b
+            and not use_flydsl_hip_contract
             and arch == "gfx1250"
             and 384 <= t <= 16384 and t % 128 == 0
             and h == 5120 and sinkhorn_repeat == 20
@@ -1000,6 +1022,7 @@ def mega_mhc(
 
         if (
             os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
+            and not flydsl_ns32_api_b
             and not flydsl_ns16_main
             and not use_native_three
             and not use_full_main
@@ -1159,35 +1182,28 @@ def mega_mhc(
         )
         if tile is not None:
             mxfp8 = out_dtype == "mxfp8"
-            if tile == 16 and flydsl_ns16_main:
+            if tile == 32 and flydsl_ns32_api_b:
+                from .flydsl.mhc_ns32_api_b import main_api29_launch as launch_asm
+            elif tile == 32:
+                # Removed copied-ASM NS32 modules are never a fallback.
+                launch_asm = _mega_mhc_gfx1250_asm_launch
+            elif tile == 16 and flydsl_ns16_main:
                 from .flydsl.mhc_ns16_main_abi import main_asm_launch as launch_asm
             elif (
                 use_full_main and has_post and mxfp8
                 and scale_row_major is True and _ASM_CS == 2
                 and type(residual).__name__ != "FakeTensor"
                 and _flydsl_split3_device_supported(device.index)
-                and (
-                    (tile == 32 and t in (384, 512))
-                    or (tile == 64 and t in _FLYDSL_MXFP8_POST_PS_TOKENS)
-                )
+                and tile == 64 and t in _FLYDSL_MXFP8_POST_PS_TOKENS
             ):
-                if tile == 32:
-                    from .flydsl.mhc_ns32_mxfp8_full import main_asm_packed_launch as launch_asm
-                else:
-                    from .flydsl.mhc_ps_mxfp8_full import main_asm_physical29_launch as launch_asm
+                from .flydsl.mhc_ps_mxfp8_full import main_asm_physical29_launch as launch_asm
             elif (
                 use_full_main and has_post and not mxfp8
                 and scale_row_major is False and _ASM_CS == 2
                 and type(residual).__name__ != "FakeTensor"
-                and (
-                    (tile == 32 and t in (384, 512))
-                    or (tile == 64 and t in _FLYDSL_BF16_POST_PS_TOKENS)
-                )
+                and tile == 64 and t in _FLYDSL_BF16_POST_PS_TOKENS
             ):
-                if tile == 32:
-                    from .flydsl.mhc_pre_ns32_bf16_post import main_asm_packed_launch
-                else:
-                    from .flydsl.mhc_pre_ps_bf16_post import main_asm_packed_launch
+                from .flydsl.mhc_pre_ps_bf16_post import main_asm_packed_launch
 
                 launch_asm = main_asm_packed_launch
             elif use_full_main:
