@@ -5,6 +5,7 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import sys
 
 # from ..dist.utils import get_open_port, get_distributed_init_method, get_ip
@@ -135,6 +136,38 @@ def _mori():
         from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements, Communicator
 
     return Communicator, CCODevCommRequirements, GDA_CONNECTION_NONE
+
+
+# The values of MORI_ENABLE_SDMA that MORI reads as off.
+_SDMA_OFF = ("", "0", "false", "no", "off")
+# The first HIP runtime that keeps MORI's uncached VMM allocations out of the cached pool.
+_UNCACHED_WINDOW_HIP = (7, 14)
+
+
+def sdma_env_refusal():
+    """Why the environment would leave a monokernel session's MORI communicator without SDMA
+    queues or give it a cached window, or None.
+
+    The sessions' transfers need an uncached window (stores bypass L2). MORI's window is
+    cached with ``CCO_UNCACHED_WINDOW=0``, and on HIP runtimes before 7.14, which place its
+    uncached VMM allocations in the cached pool (MORI's known issue 3). The amdgpu driver's
+    side cannot be checked from here."""
+    sdma = os.environ.get("MORI_ENABLE_SDMA")
+    if sdma is not None and sdma.strip().lower() in _SDMA_OFF:
+        return (
+            f"MORI_ENABLE_SDMA={sdma!r} gives the communicator no SDMA queue, so the "
+            "session's puts would move no bytes"
+        )
+    if os.environ.get("CCO_UNCACHED_WINDOW", "1") == "0":
+        return "CCO_UNCACHED_WINDOW=0 makes MORI's window cached; the session needs it uncached"
+    hip = torch.version.hip or ""
+    version = tuple(int(v) for v in re.findall(r"\d+", hip)[:2])
+    if version and version < _UNCACHED_WINDOW_HIP:
+        return (
+            f"HIP runtime {hip} places MORI's uncached window in the cached pool; the "
+            "session needs HIP 7.14 or later"
+        )
+    return None
 
 
 # the MORI device functions the big-M kernel and compile_signal_read link
@@ -273,6 +306,110 @@ class SdmaComm:
         n = torch.Size(shape).numel() * dtype.itemsize
         assert n <= sl.nbytes, (name, n, sl.nbytes)
         return self.storage[sl.offset : sl.offset + n].view(dtype).view(shape)
+
+
+# ---- MORI CCO window (the monokernel sessions' transfers) ----
+
+
+class _DeviceBytes:
+    """``nbytes`` of device memory at ``ptr``, for ``torch.as_tensor``."""
+
+    def __init__(self, ptr, nbytes):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
+class SdmaWindow:
+    """A MORI CCO communicator of one single-node ``group``, with one window of ``nbytes``
+    and one SDMA queue per peer: what a monokernel session (``PreAttentionMonokernel``,
+    ``PostAttentionMonokernel``) moves its data with. Kernels put into a peer's window on
+    the copy engines (``mori.cco.device.flydsl``'s ``Sdma.put``, with ``dev_comm.ptr`` and
+    ``win.handle``) and store to it by load/store (``Window.lsa_ptr``).
+
+    The window is MORI's memory, zeroed on construction; ``bytes`` is all of it and
+    ``buffer`` a part as a tensor of its own. Like every MORI window it is a VMM allocation
+    (see the note above ``_mori_env``). It is uncached (stores bypass L2) unless MORI falls
+    back to its cached pool, which the sessions refuse where it is known to
+    (``sdma_env_refusal``); a session that writes what the copy engines read still writes
+    the L2s back first, for the cases that cannot be checked.
+
+    Every rank of ``group`` constructs it with the same ``nbytes``, in the same order;
+    ``owner`` names the session in errors. A construction that fails releases this rank's
+    communicator alone, since the other ranks may be in a later collective. ``close`` is
+    collective."""
+
+    def __init__(self, *, group, rank, world_size, nbytes, owner):
+        Communicator, Reqs, gda_none = _mori()
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.comm = self.dev_comm = None
+        uid = [Communicator.get_unique_id() if rank == 0 else None]
+        dist.broadcast_object_list(uid, src=dist.get_global_rank(group, 0), group=group)
+        try:
+            # MORI builds the SDMA queues at communicator creation. Enabling SDMA
+            # process-wide would also make MORI shmem (the A2A op) take queues and
+            # exhaust them.
+            with _mori_env():
+                per_rank_vmm = max(1 << 30, -(-nbytes // (1 << 30)) << 30)
+                self.comm = Communicator.init(
+                    world_size, rank, uid[0], per_rank_vmm=per_rank_vmm
+                )
+                self.mem = self.comm.alloc_mem(nbytes)
+                self.win = self.comm.register_window(self.mem.ptr, self.mem.size)
+                reqs = Reqs()
+                reqs.gda_connection_type = gda_none
+                reqs.gda_signal_count = 0
+                reqs.gda_counter_count = 0
+                reqs.sdma_queue_count = 1
+                self.dev_comm = self.comm.create_dev_comm(reqs)
+            # Only MORI versions that report the queue count are checked here; with
+            # the others, the sessions' eligibility checks refuse MORI_ENABLE_SDMA off.
+            if getattr(self.dev_comm, "sdma_num_queue", None) == 0:
+                raise ValueError(
+                    f"{owner}: the communicator has no SDMA queue, so the session's "
+                    "puts would move no bytes"
+                )
+            if self.dev_comm.lsa_size != world_size:
+                raise ValueError(
+                    f"{owner}: the group must be on one node; MORI reaches "
+                    f"{self.dev_comm.lsa_size} of its {world_size} ranks by load/store"
+                )
+            self.bytes = self.buffer(0, nbytes)
+            self.bytes.zero_()
+        except BaseException:
+            self.release()
+            raise
+
+    def buffer(self, offset, nbytes):
+        """``nbytes`` of the window from ``offset`` as a uint8 tensor of its own: consumers
+        that address a buffer from the start of its storage get this one's."""
+        return torch.as_tensor(
+            _DeviceBytes(self.win.local_ptr + offset, nbytes), device=self.device
+        )
+
+    def barrier(self):
+        self.comm.barrier()
+
+    def close(self):
+        """Collective: every rank calls it after its last use. A second call does nothing."""
+        if self.comm is None:
+            return
+        torch.cuda.synchronize()
+        self.comm.barrier()
+        self.release()
+
+    def release(self):
+        """This rank's communicator and what it holds, without meeting the other ranks."""
+        comm, self.comm = self.comm, None
+        if comm is None:
+            return
+        dev_comm, self.dev_comm = self.dev_comm, None
+        if dev_comm is not None:
+            dev_comm.close()
+        comm.destroy()
 
 
 @functools.cache

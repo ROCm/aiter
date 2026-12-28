@@ -21,6 +21,17 @@ from aiter.ops.flydsl.iod_linear import (
 from aiter.ops.shuffle import shuffle_weight
 
 
+def test_iod_row_pipeline_guards():
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import gemm_a8w8_k_pipe_valid
+
+    # M=512, N=4096, K=1280: the IOD panel uses rows on a quadrant tile.
+    tile = (64, 128, 256, 2, 2)
+    assert not gemm_a8w8_k_pipe_valid(*tile, 2)
+    assert gemm_a8w8_k_pipe_valid(*tile, 2, force_row=True)
+    assert not gemm_a8w8_k_pipe_valid(*tile, 3, force_row=True)
+    assert not gemm_a8w8_k_pipe_valid(*tile, 2, is_mxscale=False, force_row=True)
+
+
 @pytest.mark.parametrize("unit", [128, 256])
 def test_pack_preserves_storage(unit):
     # More than one slab, unoccupied granules and cycles crossing slab boundaries.

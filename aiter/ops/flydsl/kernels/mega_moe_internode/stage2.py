@@ -1774,8 +1774,9 @@ def compile_stage2_node_combine(
     # at the end but does not wait for the peers'; a sender instead checks the
     # peer's g-2 credit (same parity slot) right before overwriting that slot.
     CREDIT_ASYNC = not token_ready
-    # Phase1 / Phase3 entry acquires drop only L1: within a launch no CU reads an
-    # inbox, rail or accumulator line before its ready flag, and the launch acquire
+    # Phase1 / Phase3 entry acquires are invalidate_l1 only. It does not drop lines
+    # this CU already holds, which suffices because within a launch no CU reads an
+    # inbox, rail or accumulator line before its ready flag; the launch acquire
     # already dropped older L2 lines, so a whole-L2 buffer_inv per CTA / chunk only
     # costs time.
     # With CREDIT_ASYNC the kernel no longer waits for its own credit puts to land:

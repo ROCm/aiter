@@ -42,7 +42,13 @@ from ..segments.mxmoe import (
     _mxfp4_inline_sort_unsupported,
 )
 from ..segments.opus import _opus_stage2_fp8_enabled
-from ..segments.sort import fused_decode_inputs, unsorted_routes_inputs
+from ..segments.sort import (
+    FUSED_DECODE_FP8_QUANT_TYPES,
+    fused_decode_fp8_inputs,
+    fused_decode_fp8_route,
+    fused_decode_inputs,
+    unsorted_routes_inputs,
+)
 from ..shapes import get_inter_dim, get_padded_M
 
 # After sorting, fused_moe_2stages looks the key up again without these, on the
@@ -112,6 +118,15 @@ def call_facts(call) -> CallFacts:
         *call_cache.environment().stage2,
         fused_decode_inputs(hidden_states, topk_ids, call["topk_weight"]),
         unsorted_routes_inputs(topk_ids, call["topk_weight"], global_experts),
+        # read for the calls legacy runs as per_1x128 (the quant type it remaps them
+        # to), on the kernel's route and arch only, before any tensor is read
+        call["quant_type"] in FUSED_DECODE_FP8_QUANT_TYPES
+        and fused_decode_fp8_route(
+            global_experts,
+            topk_ids.shape[1] if topk_ids.ndim == 2 else 0,
+            model_dim,
+        )
+        and fused_decode_fp8_inputs(hidden_states, topk_ids, call["topk_weight"]),
     )
 
 
