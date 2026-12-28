@@ -11,7 +11,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-
 SENTINEL = "AITER_HIPCC_COMPILE_FLAGS_APPEND_SELFTEST"
 
 
@@ -62,9 +61,7 @@ def main() -> int:
     arch = first_arch()
     append_flags = shlex.split(os.environ.get("HIPCC_COMPILE_FLAGS_APPEND", ""))
     if not any(flag == f"-D{SENTINEL}=1" for flag in append_flags):
-        raise RuntimeError(
-            f"HIPCC_COMPILE_FLAGS_APPEND must include -D{SENTINEL}=1"
-        )
+        raise RuntimeError(f"HIPCC_COMPILE_FLAGS_APPEND must include -D{SENTINEL}=1")
 
     source = f"""
 #include <hip/hip_runtime.h>
@@ -128,7 +125,9 @@ extern "C" __global__ void aiter_hipcc_driver_selftest_kernel() {{}}
             check=False,
         )
 
-    print(f"hipcc and direct ROCm clang accepted {arch} with HIPCC_COMPILE_FLAGS_APPEND")
+    print(
+        f"hipcc and direct ROCm clang accepted {arch} with HIPCC_COMPILE_FLAGS_APPEND"
+    )
     return 0
 
 
