@@ -81,6 +81,10 @@ Environment Variables
    * - ``PREBUILD_KERNELS``
      - ``0`` = JIT only, ``1`` = core kernels, ``2`` = inference kernels, ``3`` = MHA only
      - ``0``
+   * - ``AITER_PREBUILD_CK_MHA_FWD``
+     - Set to ``1`` to restore the CK MHA forward prebuilds for modes ``1`` and
+       ``2`` when all targets are gfx942 or gfx950 and CK is enabled.
+     - ``0``
    * - ``AITER_MAX_JOBS``
      - Optional worker ceiling, bounded by live CPU/memory limits for
        compilation or the device allowance for GPU-executing pools.
@@ -91,6 +95,17 @@ Environment Variables
        CPU-only compilation ignores this knob.
      - ``8``
 
+Linux wheels targeting only gfx942, gfx950 or both skip CK MHA forward
+precompilation by default. Mode ``1`` skips the BF16 varlen variants and
+mode ``2`` skips the generic dense, varlen, batch prefill and C++ forward
+modules. Other architectures and backward builds keep their previous settings.
+
+For training, build with ``PREBUILD_KERNELS=1`` and
+``AITER_PREBUILD_CK_MHA_FWD=1`` to include the existing BF16 varlen forward
+variants, including masked and unmasked D64 with LSE and no dropout.
+With CK enabled, the wheel still ships CK sources. Calls that need a missing
+variant require a ROCm compiler and a writable JIT cache on first use.
+
 For sizing, legacy ``MAX_JOBS`` compatibility, nested builds, and GPU assignment,
 see `Build parallelism <https://github.com/ROCm/aiter#build-parallelism>`_
 in the repository README.
@@ -100,8 +115,11 @@ Example Configurations
 
 .. code-block:: bash
 
-   # For MI300X with full precompilation
+   # MI300X inference
    PREBUILD_KERNELS=2 GPU_ARCHS="gfx942" python3 setup.py install
+
+   # Training wheel with the existing CK varlen forward prebuilds
+   PREBUILD_KERNELS=1 AITER_PREBUILD_CK_MHA_FWD=1 GPU_ARCHS="gfx942;gfx950" python3 setup.py bdist_wheel
 
    # For MI250X + MI300X multi-arch
    GPU_ARCHS="gfx90a;gfx942" python3 setup.py install

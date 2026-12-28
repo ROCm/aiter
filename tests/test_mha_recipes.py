@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""CPU-only tests for the CK FMHA generate.py targets in mha_recipes."""
+"""CPU-only tests for CK FMHA prebuild selection and generate.py targets."""
 
 import sys
 import types
@@ -11,6 +11,47 @@ import pytest
 # Import the utilities directly, without importing GPU-dependent aiter ops.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aiter" / "jit" / "utils"))
 import mha_recipes
+
+
+@pytest.mark.parametrize("archs", [["gfx942"], ["gfx950"], ["gfx942", "gfx950"]])
+def test_flydsl_targets_skip_ck_mha_forward_prebuild(archs):
+    # The core build already skips generic CK MHA, but used to add back
+    # individual varlen variants. Inference builds select generic modules.
+    assert mha_recipes.ck_mha_fwd_prebuild(1, archs) == ((), [])
+    excluded, extra = mha_recipes.ck_mha_fwd_prebuild(2, archs)
+    assert set(excluded) == {
+        "module_mha_fwd",
+        "module_mha_varlen_fwd",
+        "module_mha_batch_prefill",
+        "libmha_fwd",
+    }
+    assert not extra
+
+
+@pytest.mark.parametrize(
+    "archs,force,fixed",
+    [
+        (["gfx942"], True, True),
+        (["gfx950"], True, False),
+        (["gfx942", "gfx950"], True, True),
+        (["gfx942", "gfx90a"], False, True),
+        (["gfx90a", "gfx950"], False, False),
+        (["cpu"], False, False),
+        ([], False, False),
+    ],
+)
+def test_ck_mha_forward_prebuild_compatibility(archs, force, fixed):
+    excluded, extra = mha_recipes.ck_mha_fwd_prebuild(1, archs, force=force)
+    assert not excluded
+    expected = {
+        f"mha_varlen_fwd_bf16_nlogits_nbias_{mask}_{lse}_ndropout_nskip_nqscale"
+        for mask in ("mask", "nmask")
+        for lse in ("lse", "nlse")
+    }
+    if fixed:
+        expected |= {name + "_fixed_d128" for name in expected}
+    assert sorted(extra) == sorted(expected)
+    assert mha_recipes.ck_mha_fwd_prebuild(2, archs, force=force) == ((), [])
 
 
 def _stub_chip_info(monkeypatch, gfx, build_archs):

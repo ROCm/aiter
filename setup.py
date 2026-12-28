@@ -313,12 +313,24 @@ if PREBUILD_KERNELS != 0:
             "skip precompilation in this environment"
         )
     else:
+        from jit.utils.chip_info import get_gfx_list
         from jit.utils.mha_recipes import (
+            ck_mha_fwd_prebuild,
             get_mha_varlen_prebuild_variants_by_names,
         )
         from jit.utils.moe_recipes import get_moe_ck2stages_prebuild_variants
 
         exclude_ops = get_exclude_ops()
+        varlen_prebuilds = []
+        if ENABLE_CK and PREBUILD_KERNELS in (1, 2):
+            # Training wheels can keep the CK forward modules. Windows has no
+            # FlyDSL wheel, so keep the original module list there too.
+            skip_fwd, varlen_prebuilds = ck_mha_fwd_prebuild(
+                PREBUILD_KERNELS,
+                get_gfx_list(),
+                force=IS_WINDOWS or os.getenv("AITER_PREBUILD_CK_MHA_FWD") == "1",
+            )
+            exclude_ops.extend(skip_fwd)
         all_opts_args_build, _ = core.get_args_of_build("all", exclude=exclude_ops)
 
         moe_base_args = None
@@ -345,25 +357,15 @@ if PREBUILD_KERNELS != 0:
                     }
                 )
 
-        if PREBUILD_KERNELS == 1 and ENABLE_CK:
-            extra_args_build = []
-
-            from jit.utils.chip_info import get_gfx_list
-
-            req_md_names = [
-                "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",
-            ]
-            if "gfx942" in get_gfx_list():
-                req_md_names += [name + "_fixed_d128" for name in req_md_names]
-            variants = get_mha_varlen_prebuild_variants_by_names(req_md_names, ck_dir)
+        if varlen_prebuilds:
+            variants = get_mha_varlen_prebuild_variants_by_names(
+                varlen_prebuilds, ck_dir
+            )
             base_args = core.get_args_of_build("module_mha_varlen_fwd")
             for v in variants:
                 if not isinstance(base_args, dict) or not base_args.get("srcs"):
                     continue
-                extra_args_build.append(
+                all_opts_args_build.append(
                     {
                         "md_name": v["md_name"],
                         "srcs": base_args["srcs"],
@@ -374,7 +376,6 @@ if PREBUILD_KERNELS != 0:
                         "third_party": base_args["third_party"],
                     }
                 )
-            all_opts_args_build.extend(extra_args_build)
 
         bd = f"{core.get_user_jit_dir()}/build"
 

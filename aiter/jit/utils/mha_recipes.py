@@ -7,6 +7,37 @@ _CK_FMHA_GFX9_TARGETS = {
 }
 
 
+def ck_mha_fwd_prebuild(
+    mode: int, archs: list[str], *, force: bool = False
+) -> tuple[tuple[str, ...], list[str]]:
+    """Return generic modules to exclude and extra varlen variants to build.
+
+    Mode 1 already excludes generic CK MHA. Mode 2 includes all forward
+    modules. Keep the existing recipes for any target without FlyDSL FMHA.
+    """
+    if not force and archs and set(archs) <= {"gfx942", "gfx950"}:
+        if mode == 2:
+            return (
+                "module_mha_fwd",
+                "module_mha_varlen_fwd",
+                "module_mha_batch_prefill",
+                "libmha_fwd",
+            ), []
+        return (), []
+
+    if mode != 1:
+        return (), []
+    names = [
+        "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",
+        "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
+        "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",
+        "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",
+    ]
+    if "gfx942" in archs:
+        names += [name + "_fixed_d128" for name in names]
+    return (), names
+
+
 def _ck_targets_flag() -> str:
     """Return the ``--targets`` option for ck-tile's fmha ``generate.py``.
 
