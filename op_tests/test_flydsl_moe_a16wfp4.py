@@ -1048,10 +1048,14 @@ def _call_fused(case, gate_mode):
 
 @_SKIP
 def test_a16w4_situv2_rejects_interleave_gate_mode():
-    """GGUU bytes with gate_mode=INTERLEAVE is the layout the port does not read."""
+    """The port ignores gate_mode, so INTERLEAVE contradicts the GGUU it reads.
+
+    The w1 here is GGUU and would compute correctly; the call is rejected because
+    gate_mode asks for a layout the port does not read, and the message says so.
+    """
     case = _layout_case(gate_up=False)
     assert case["w1"].gate_up_interleave is False
-    with pytest.raises(NotImplementedError, match="gate/up-interleaved"):
+    with pytest.raises(NotImplementedError, match="pass gate_mode=SEPARATED"):
         _call_fused(case, GateMode.INTERLEAVE.value)
 
 
@@ -1060,7 +1064,22 @@ def test_a16w4_situv2_rejects_tagged_gugu_w1():
     """shuffle_weight_a16w4(..., True) tags GUGU; SEPARATED does not make it readable."""
     case = _layout_case(gate_up=True)
     assert case["w1"].gate_up_interleave is True
-    with pytest.raises(NotImplementedError, match="gate/up-interleaved"):
+    with pytest.raises(NotImplementedError, match="w1 is tagged gate_up_interleave"):
+        _call_fused(case, GateMode.SEPARATED.value)
+
+
+@_SKIP
+def test_a16w4_situv2_rejects_tagged_gugu_w1_scale():
+    """A GGUU w1 with a w1_scale from shuffle_scale_a16w4(..., True) is rejected."""
+    case = _layout_case(gate_up=False)
+    scale = case["w1_scale_e"]
+    case["w1_scale"] = shuffle_scale_a16w4(
+        scale.reshape(-1, scale.shape[-1]), scale.shape[0], True
+    )
+    assert case["w1_scale"].gate_up_interleave is True
+    with pytest.raises(
+        NotImplementedError, match="w1_scale is tagged gate_up_interleave"
+    ):
         _call_fused(case, GateMode.SEPARATED.value)
 
 
@@ -1112,16 +1131,18 @@ def test_a16w4_situv2_2stages_rejects_unsupported_layout(gate_up, gate_mode):
 
 @_SKIP
 def test_a16w4_situv2_untagged_gugu_runs_and_disagrees():
-    """Dropping the tag hides GUGU bytes. The port then runs and the output is wrong.
+    """Dropping the tags hides GUGU bytes. The port then runs and the output is wrong.
 
     Layout errors are not detectable from the bytes, which is why callers have
-    to keep the tag. logits_diff > 0.5 is the observed near-orthogonal result.
+    to keep the tags. logits_diff > 0.5 is the observed near-orthogonal result.
     """
     case = _layout_case(gate_up=True)
     w1 = case["w1"].detach().clone()
     w1.is_shuffled = True
     assert getattr(w1, "gate_up_interleave", None) is None
     case["w1"] = w1
+    case["w1_scale"] = case["w1_scale"].detach().clone()
+    assert getattr(case["w1_scale"], "gate_up_interleave", None) is None
 
     ref_dtype = case["dtype"]
     o1 = torch_moe_stage1(

@@ -234,6 +234,64 @@ def test_a16w4_situv2_predicates_match_the_legacy_expressions():
                 )
 
 
+def test_a16w4_unsupported_rejects_situv2_w1_layouts_the_port_does_not_read(
+    monkeypatch,
+):
+    from aiter.moev2.execute import executor
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    monkeypatch.setattr(executor, "get_gfx_runtime", lambda: "gfx950")
+
+    def why(gate_mode, w1_tag=False, scale_tag=False):
+        w1 = torch.empty(4, 512, 32, dtype=dtypes.fp4x2)
+        w2 = torch.empty(4, 64, 128, dtype=dtypes.fp4x2)
+        w1_scale = torch.empty(4 * 512, 2, dtype=dtypes.fp8_e8m0)
+        w1.is_shuffled = w2.is_shuffled = True
+        w1.gate_up_interleave, w1_scale.gate_up_interleave = w1_tag, scale_tag
+        c = executor.Call(
+            {
+                "w1": w1,
+                "w2": w2,
+                "w1_scale": w1_scale,
+                "bias1": None,
+                "bias2": None,
+                "expert_mask": None,
+                "doweight_stage1": False,
+            },
+            ActivationType.Situv2,
+            QuantType.per_1x32,
+            gate_mode,
+            None,
+            2,
+            2,
+            4,
+            64,
+            256,
+            True,
+            4,
+            dtypes.bf16,
+        )
+        return executor.a16w4_unsupported(c, dtypes.bf16)
+
+    assert why(GateMode.SEPARATED) is None
+    assert "pass gate_mode=SEPARATED" in why(GateMode.INTERLEAVE)
+    assert "w1 is tagged gate_up_interleave=True" in why(GateMode.SEPARATED, True)
+    assert "w1_scale is tagged" in why(GateMode.SEPARATED, scale_tag=True)
+
+
+def test_call_cache_keys_the_w1_scale_gate_up_tag():
+    """A cache hit skips the a16w4 guard, so a GUGU-tagged w1_scale needs its own key."""
+    from aiter.moev2.dispatch import call_cache
+
+    def key(tag):
+        scale = torch.empty(4 * 32, 2, dtype=dtypes.fp8_e8m0)
+        scale.gate_up_interleave = tag
+        return call_cache.signature({**_a4w4_op_call(), "w1_scale": scale}, "op")
+
+    assert key(False) is not None
+    assert key(True) != key(False)
+
+
 def test_scale_spec_keeps_the_group_of_unquantized_dtypes():
     assert scale_spec(QuantType.per_1x32, dtypes.bf16).group != ()
     assert scale_spec(QuantType.per_1x32, dtypes.fp4x2).scale_dtype == dtypes.fp8_e8m0

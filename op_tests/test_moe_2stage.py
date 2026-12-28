@@ -1755,6 +1755,21 @@ def _iter_legacy_cases():
             **over,
         )
 
+    def _situv2_mode_mismatch(act_type, quant_type, aq_dtype, wq_dtype):
+        # As in _iter_csv_cases: fused_moe picks SiTUv2's q_dtype_a from the
+        # runtime mode, so a case prepared for another mode would not run as built.
+        if act_type != aiter.ActivationType.Situv2:
+            return False
+        expected = _runtime_situv2_mxfp4_q_dtype_a(quant_type, wq_dtype)
+        if expected is None or expected == aq_dtype:
+            return False
+        aiter.logger.info(
+            "skip SiTUv2 q_dtype_a=%s: current SiTUv2 MXFP4 runtime mode expects %s",
+            aq_dtype,
+            expected,
+        )
+        return True
+
     for (
         dtype,
         (quant_type, aq_dtype, wq_dtype),
@@ -1804,6 +1819,8 @@ def _iter_legacy_cases():
                 (192, 128)
             ]:
                 for act_type in args.act:
+                    if _situv2_mode_mismatch(act_type, *triple):
+                        continue
                     for m in args.tokenNum:
                         yield _kw(
                             dtype,
@@ -1827,6 +1844,8 @@ def _iter_legacy_cases():
             ):
                 for act_type in args.act:
                     if act_type == aiter.ActivationType.Relu2:
+                        continue
+                    if _situv2_mode_mismatch(act_type, *triple):
                         continue
                     for m in args.tokenNum:
                         yield (

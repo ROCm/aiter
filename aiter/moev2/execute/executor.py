@@ -304,7 +304,10 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     layout_why = (
         _a16w4_w1_layout_unsupported(
-            c.activation, c.gate_mode, getattr(w1, "gate_up_interleave", None)
+            c.activation,
+            c.gate_mode,
+            getattr(w1, "gate_up_interleave", None),
+            getattr(c["w1_scale"], "gate_up_interleave", None),
         )
         if is_situv2
         else None

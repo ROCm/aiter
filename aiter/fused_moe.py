@@ -1665,6 +1665,7 @@ def _fused_moe_impl(
                 activation,
                 gate_mode,
                 getattr(w1, "gate_up_interleave", None),
+                getattr(w1_scale, "gate_up_interleave", None),
             )
             if _is_a16w4_situv2
             else None
@@ -6467,6 +6468,7 @@ def fused_moe_2stages(
             activation,
             gate_mode,
             getattr(w1, "gate_up_interleave", None),
+            getattr(w1_scale, "gate_up_interleave", None),
         )
         if _layout_why is not None:
             raise NotImplementedError(

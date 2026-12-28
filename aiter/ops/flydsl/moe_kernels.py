@@ -1924,12 +1924,15 @@ def _flydsl_moe_stage1_impl(
       `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
       `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
       ignores `gate_mode`; on the SiTUv2 route `fused_moe` raises for a
-      gate/up-interleaved w1 before it gets here.
+      gate/up-interleaved w1 or w1_scale before it gets here.
     - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
       preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
       `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
-    - Other fp4 stage1 (fp8 or fp4 activations) read the layout of
-      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    - Other fp4 stage1 read the layout `gate_mode` names:
+      `shuffle_weight_a16w4(w1, 16, gate_up)` and
+      `shuffle_scale_a16w4(w1_scale, E, gate_up)` with `gate_up=True` for
+      INTERLEAVE (the fp8-activation default) and `gate_up=False` for SEPARATED
+      (the fp4-activation default).
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -2508,12 +2511,15 @@ def flydsl_moe_stage1(
       `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
       `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
       ignores `gate_mode`; on the SiTUv2 route `fused_moe` raises for a
-      gate/up-interleaved w1 before it gets here.
+      gate/up-interleaved w1 or w1_scale before it gets here.
     - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
       preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
       `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
-    - Other fp4 stage1 (fp8 or fp4 activations) read the layout of
-      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    - Other fp4 stage1 read the layout `gate_mode` names:
+      `shuffle_weight_a16w4(w1, 16, gate_up)` and
+      `shuffle_scale_a16w4(w1_scale, E, gate_up)` with `gate_up=True` for
+      INTERLEAVE (the fp8-activation default) and `gate_up=False` for SEPARATED
+      (the fp4-activation default).
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
