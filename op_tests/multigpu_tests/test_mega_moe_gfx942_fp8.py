@@ -29,7 +29,8 @@ qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
              are refused, explicit / default streams, eager calls alternating over two
              streams with no host sync in between, the two layers give different
              outputs; the symmetric heap is uncached (and a plain allocation reads as
-             cached), a cached heap is refused (mori settings / flags);
+             cached), a cached heap is refused (mori settings / flags), and a refusal
+             after the heap allocation frees it;
   [XCD]      calls on 12 streams (workgroup 0 lands on different XCDs): same bits;
   [ALT]      layer rebinding over many slots interleaved with stock calls, bit-identical
              to the first call;
@@ -866,17 +867,44 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                         del os.environ[var]
                     else:
                         os.environ[var] = old
-            flags_of = mm._allocation_flags
-            mm._allocation_flags = lambda ptr: 0  # a heap that reads as cached
+
+            # refusals after shmem_malloc (a heap that reads as cached, a flags check
+            # that raises, a peer without P2P) must free the heap they took
+            def failing_flags(ptr):
+                raise OSError("injected hipPointerGetAttributes failure")
+
+            after_malloc = (
+                ("cached heap", mm, "_allocation_flags", lambda p: 0, "flags are 0x0"),
+                ("flags raise", mm, "_allocation_flags", failing_flags, "injected"),
+                ("no P2P", ms, "shmem_ptr_p2p", lambda *a: 0, "p2p returned 0"),
+            )
+            malloc, free, held = ms.shmem_malloc, ms.shmem_free, []
+
+            def held_malloc(size):
+                held.append(malloc(size))
+                return held[-1]
+
+            def held_free(ptr):
+                held.remove(ptr)
+                free(ptr)
+
+            ms.shmem_malloc, ms.shmem_free = held_malloc, held_free
             try:
-                MegaMoEGfx942Fp8(**same)
-                wrong.append("cached heap")
-            except RuntimeError as exc:
-                (refused if "allocation flags are 0x0" in str(exc) else wrong).append(
-                    "cached heap"
-                )
+                for name, mod, attr, fake, msg in after_malloc:
+                    real_attr = getattr(mod, attr)
+                    setattr(mod, attr, fake)
+                    try:
+                        MegaMoEGfx942Fp8(**same)
+                        wrong.append(name)
+                    except (RuntimeError, OSError) as exc:
+                        (refused if msg in str(exc) else wrong).append(name)
+                    finally:
+                        setattr(mod, attr, real_attr)
             finally:
-                mm._allocation_flags = flags_of
+                ms.shmem_malloc, ms.shmem_free = malloc, free
+            leaked = len(held)
+            for ptr in held:  # a leaked heap (the check fails): free it
+                free(ptr)
             mism = _mismatched_rows(
                 moe(xi, wi, ii)[:real], expect[:real]
             )  # still the w0 binding
@@ -920,7 +948,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 or real == 0
             )
             ok = not wrong and _all_true(
-                mism == 0 and two_streams == 0 and differ and heap_ok, device
+                mism == 0 and two_streams == 0 and differ and heap_ok and not leaked,
+                device,
             )
             if rank == 0:
                 print(
@@ -929,6 +958,7 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                     f"binding_kept+streams_mismatched_rows={mism} "
                     f"two_streams_mismatched_rows={two_streams} "
                     f"layers_differ={differ} heap_uncached={heap_ok} "
+                    f"heaps_leaked_by_refusals={leaked} "
                     f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )

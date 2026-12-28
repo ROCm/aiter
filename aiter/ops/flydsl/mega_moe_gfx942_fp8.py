@@ -711,52 +711,61 @@ class MegaMoEGfx942Fp8:
                 f"mori shmem_malloc({lay.HEAP_BYTES}) failed; raise "
                 f"MORI_SHMEM_HEAP_SIZE"
             )
-        # Every rank checks its own heap, which its peers map: an uncached allocation is
-        # uncached in every mapping.
-        flags = _allocation_flags(self._heap_ptr)
-        if flags != _HIP_DEVICE_MALLOC_UNCACHED:
+        # Any failure from here on frees the heap before it propagates (every refusal
+        # below happens on every rank alike, before the barrier).
+        try:
+            # Every rank checks its own heap, which its peers map: an uncached
+            # allocation is uncached in every mapping.
+            flags = _allocation_flags(self._heap_ptr)
+            if flags != _HIP_DEVICE_MALLOC_UNCACHED:
+                got = (
+                    "HIP has no record of the heap (hipPointerGetAttributes "
+                    "failed), so it cannot be checked"
+                    if flags is None
+                    else f"its allocation flags are {flags:#x}"
+                )
+                raise RuntimeError(
+                    f"MegaMoEGfx942Fp8 needs mori's uncached symmetric heap "
+                    f"(hipDeviceMallocUncached); {got}: use "
+                    "mori's default static heap (unset MORI_SHMEM_MODE and "
+                    "MORI_SHMEM_HEAP_TYPE)"
+                )
+            self._heap = torch.as_tensor(
+                ms.MoriShmemBuffer(self._heap_ptr, lay.HEAP_BYTES, torch.uint8),
+                device=dev,
+            )
+            self._heap.zero_()
+            torch.cuda.synchronize()
+            peers = [
+                (
+                    self._heap_ptr
+                    if p == self.rank
+                    else ms.shmem_ptr_p2p(self._heap_ptr, self.rank, p)
+                )
+                for p in range(self.world_size)
+            ]
+            if not all(peers):
+                raise RuntimeError(
+                    "mori shmem_ptr_p2p returned 0: the EP ranks must share one node "
+                    "with P2P access"
+                )
+            self._peers = torch.tensor(peers, dtype=torch.int64, device=dev)
+            self._loc = torch.zeros(lay.LOC_BYTES, dtype=torch.uint8, device=dev)
+            self._out = torch.empty(
+                self.mtpr, cfg.model_dim, dtype=torch.bfloat16, device=dev
+            )
+            self._bound = None
+            # the stream of the last eager launch and an event recorded after it
+            # (forward)
+            self._last_stream = None
+            self._last_launch = torch.cuda.Event()
+            ms.shmem_barrier_all()
+            torch.cuda.synchronize()
+        except BaseException:
+            self._heap = None
             ms.shmem_free(self._heap_ptr)
-            got = (
-                "HIP has no record of the heap (hipPointerGetAttributes failed), so it "
-                "cannot be checked"
-                if flags is None
-                else f"its allocation flags are {flags:#x}"
-            )
-            raise RuntimeError(
-                f"MegaMoEGfx942Fp8 needs mori's uncached symmetric heap "
-                f"(hipDeviceMallocUncached); {got}: use "
-                "mori's default static heap (unset MORI_SHMEM_MODE and "
-                "MORI_SHMEM_HEAP_TYPE)"
-            )
-        self._heap = torch.as_tensor(
-            ms.MoriShmemBuffer(self._heap_ptr, lay.HEAP_BYTES, torch.uint8), device=dev
-        )
-        self._heap.zero_()
-        torch.cuda.synchronize()
-        peers = [
-            (
-                self._heap_ptr
-                if p == self.rank
-                else ms.shmem_ptr_p2p(self._heap_ptr, self.rank, p)
-            )
-            for p in range(self.world_size)
-        ]
-        if not all(peers):
-            raise RuntimeError(
-                "mori shmem_ptr_p2p returned 0: the EP ranks must share one node with "
-                "P2P access"
-            )
-        self._peers = torch.tensor(peers, dtype=torch.int64, device=dev)
-        self._loc = torch.zeros(lay.LOC_BYTES, dtype=torch.uint8, device=dev)
-        self._out = torch.empty(
-            self.mtpr, cfg.model_dim, dtype=torch.bfloat16, device=dev
-        )
-        self._bound = None
-        # the stream of the last eager launch and an event recorded after it (forward)
-        self._last_stream = None
-        self._last_launch = torch.cuda.Event()
-        ms.shmem_barrier_all()
-        torch.cuda.synchronize()
+            self._heap_ptr = 0
+            raise
 
     # ---------------------------------------------------------------- weights
     def prepare_weights(
