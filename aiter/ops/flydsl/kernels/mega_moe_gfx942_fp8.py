@@ -151,8 +151,8 @@ def mkrs(addr, nrec=0x7FFFFFFF):
     """Raw buffer resource over a wave-uniform base address (made scalar with readfirstlane). nrec may be a runtime
     (wave-uniform) value: 0 turns every load into an out-of-range no-op returning 0."""
     v = fx.Uint64(fx.Int64(addr))
-    lo = rocdl.readfirstlane(T.i32, fx.Uint32(v))
-    hi = rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))
+    lo = rfl(fx.Uint32(v), fx.Uint32)
+    hi = rfl(fx.Uint32(v >> 32), fx.Uint32)
     u = (fx.Uint64(hi) << 32) | fx.Uint64(lo)
     base = fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Global, 1), fx.Int64(u))
     # word 3 0x20000 (DATA_FORMAT 32), not rocdl.make_buffer_ptr's 0x27000: a buffer-load soffset of 0x20000 shares
@@ -219,6 +219,25 @@ def cbar():
     fx.memory_fence(ordering=fx.AtomicOrdering.SeqCst, syncscope="singlethread")
 
 
+# Raw ROCDL operations with no stable wrapper in aiter's pinned FlyDSL 0.6.0: fx.rocdl.__all__ exports none of
+# sched_barrier, s_sleep or readfirstlane (its stable sched_mfma / sched_vmem / sched_dsrd / sched_dswr are
+# sched_group_barrier, which orders one instruction class, not every instruction). Each is used only through the
+# helper below.
+def sched_fence():
+    """Scheduling fence: the compiler moves no instruction across this point (sched_barrier, mask 0)."""
+    rocdl.sched_barrier(0)
+
+
+def backoff():
+    """One s_sleep 1 (about 64 clocks) between the polls of a spin-wait."""
+    rocdl.s_sleep(1)
+
+
+def rfl(v, dt=fx.Int32):
+    """v of lane 0 for the whole wave, in an SGPR (readfirstlane); dt is the DSL type of the result."""
+    return dt(rocdl.readfirstlane(T.i32, dt(v)))
+
+
 def sink(vals):
     """Keep pre-touch loads alive: xor them and feed the result to an empty asm statement.
 
@@ -283,7 +302,7 @@ def add_agt(addr, v):
 def spin_sys(addr, tgt):
     cur = ld_sys(addr)
     while (cur - tgt) < fx.Int32(0):
-        rocdl.s_sleep(1)
+        backoff()
         cur = ld_sys(addr)
 
 
@@ -291,7 +310,7 @@ def spin_sys(addr, tgt):
 def spin_agt(addr, tgt):
     cur = ld_agt(addr)
     while (cur - tgt) < fx.Int32(0):
-        rocdl.s_sleep(1)
+        backoff()
         cur = ld_agt(addr)
 
 
@@ -851,7 +870,7 @@ def build(H, INTER):
             ca_f = my + HEAP_OFF["cntw"] + fx.Int64((par * 8 + tid) * 16 + ew) * 8
             cv_f = ld64_sys(ca_f)
             while (fx.Int32(cv_f) - tgt) < fx.Int32(0):
-                rocdl.s_sleep(1)
+                backoff()
                 cv_f = ld64_sys(ca_f)
             w_f = fx.Int32(cv_f >> fx.Int64(32))
             sst(L + L_PLAN + (ew * 8 + tid) * 4, w_f & fx.Int32(0xFFFF))
@@ -862,10 +881,6 @@ def build(H, INTER):
         sk_f = sld(L + L_SCAN)
         for r in range_constexpr(1, 8):
             sk_f = sk_f + sld(L + L_SCAN + r * 4)
-
-        def rfl(v):
-            return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v)))
-
         lst = a_list + fx.Int64(b * 1024) * 4
         lwb = a_lw + fx.Int64(b * 1024) * 4
 
@@ -900,7 +915,7 @@ def build(H, INTER):
             ea_l = ent_b + fx.Int64(sg_l) * 8
             ev_l = ld64_sys(ea_l)
             while (fx.Int32(ev_l) - tgt) < fx.Int32(0):
-                rocdl.s_sleep(1)
+                backoff()
                 ev_l = ld64_sys(ea_l)
             acq_xcd()
             cd_l = fx.Int32(ev_l >> fx.Int64(32))
@@ -1073,20 +1088,20 @@ def build(H, INTER):
                         sb = L + L_STG + (d_ & 1) * STG_SZ
                         for i in range_constexpr(NLI):
                             sst(sb + xlo[i], xsl[d_][i], fx.Int32, 4)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         xsl[d_] = g1_ldx(vxi, NLI, kn)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         fx.barrier()
                         acc = g1_kb(acc, wsl[d_], sb, kb, NG, GC)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         wsl[d_] = g1_ldw(kn)
                     return acc
 
                 xsl = []
                 for d_ in range_constexpr(D1):
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     xsl.append(g1_ldx(vxi, NLI, fx.Int32(d_)))
-                rocdl.sched_barrier(0)
+                sched_fence()
                 g1_sxs(scv)
                 wsl = [pw1v[6 * d_ : 6 * d_ + 6] for d_ in range(D1)]
                 acc = g1_steps([zero4() for _ in range(NA)], xsl, wsl, fx.Int32(0))
@@ -1123,10 +1138,10 @@ def build(H, INTER):
                     sb = L + L_STG + (d_ & 1) * STG_SZ
                     for i in range_constexpr(NLI):
                         sst(sb + xlo[i], xsl[d_][i], fx.Int32, 4)
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     fx.barrier()
                     acc = g1_kb(acc, wsl[d_], sb, kb, NG, GC)
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                 g1_epi(acc, NG)
 
             def g1_pass_ss(NG, vxi, xlo, scv, pw1v):
@@ -1142,22 +1157,22 @@ def build(H, INTER):
                         for i in range_constexpr(NLI):
                             sst(stg + xlo[i], xs2[i], fx.Int32, 4)
                             sst(stg + 64 * STG_LD + xlo[i], xs2[NLI + i], fx.Int32, 4)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         xs2 = g1_ldx(vxi, NLI, kb0 + fx.Int32(2)) + g1_ldx(
                             vxi, NLI, kb0 + fx.Int32(3)
                         )
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         fx.barrier()
                         for h in range_constexpr(2):
                             kb = kb0 + fx.Int32(h)
                             acc = g1_kb(acc, wsl[h], stg + h * 64 * STG_LD, kb, NG, GC)
-                            rocdl.sched_barrier(0)
+                            sched_fence()
                             wsl[h] = g1_ldw(kb + fx.Int32(2))
                     return acc, xs2
 
-                rocdl.sched_barrier(0)
+                sched_fence()
                 xs2 = g1_ldx(vxi, NLI, fx.Int32(0)) + g1_ldx(vxi, NLI, fx.Int32(1))
-                rocdl.sched_barrier(0)
+                sched_fence()
                 g1_sxs(scv)
                 wsl = [pw1v[0:6], pw1v[6:12]]
                 acc, xs2 = g1_four([zero4() for _ in range(NA)], xs2, wsl, fx.Int32(0))
@@ -1188,29 +1203,29 @@ def build(H, INTER):
                 for i in range_constexpr(NLI):
                     sst(stg + xlo[i], xs2[i], fx.Int32, 4)
                     sst(stg + 64 * STG_LD + xlo[i], xs2[NLI + i], fx.Int32, 4)
-                rocdl.sched_barrier(0)
+                sched_fence()
                 xs2 = g1_ldx(vxi, NLI, fx.Int32(K1 - 2)) + g1_ldx(
                     vxi, NLI, fx.Int32(K1 - 1)
                 )
-                rocdl.sched_barrier(0)
+                sched_fence()
                 fx.barrier()
                 for h in range_constexpr(2):
                     acc = g1_kb(
                         acc, wsl[h], stg + h * 64 * STG_LD, fx.Int32(K1 - 4 + h), NG, GC
                     )
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     wsl[h] = g1_ldw(fx.Int32(K1 - 2 + h))
                 stg = L + L_STG + STG_SZ
                 for i in range_constexpr(NLI):
                     sst(stg + xlo[i], xs2[i], fx.Int32, 4)
                     sst(stg + 64 * STG_LD + xlo[i], xs2[NLI + i], fx.Int32, 4)
-                rocdl.sched_barrier(0)
+                sched_fence()
                 fx.barrier()
                 for h in range_constexpr(2):
                     acc = g1_kb(
                         acc, wsl[h], stg + h * 64 * STG_LD, fx.Int32(K1 - 2 + h), NG, GC
                     )
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                 g1_epi(acc, NG)
 
             rem_1 = R - pb
@@ -1314,9 +1329,9 @@ def build(H, INTER):
                 SL = NLA + 4
                 init = [zero4() for _ in range(NA)]
                 for d_ in range_constexpr(D2):
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     init += lda(fx.Int32(d_)) + ldw2(fx.Int32(d_))
-                rocdl.sched_barrier(0)
+                sched_fence()
 
                 def g2_six(acc, asl, wsl, n6, last):
                     for ph in range_constexpr(6):
@@ -1327,9 +1342,9 @@ def build(H, INTER):
                         sb = L + L_STG + (ph & 1) * STG_SZ
                         for i in range_constexpr(NLA):
                             sst(sb + alo[i], asl[d_][i], fx.Int32, 4)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         asl[d_] = pick(ld, lambda: lda(kn), asl[d_])
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         fx.barrier()
                         bq = [
                             Vec(sld(sb + lba + g * 16 * STG_LD, fx.Int32, 4)).bitcast(
@@ -1346,7 +1361,7 @@ def build(H, INTER):
                                     acc[t * NG + g] = mfma(
                                         wv[t][hh], bq[g][hh], acc[t * NG + g]
                                     )
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         wsl[d_] = pick(ld, lambda: ldw2(kn), wsl[d_])
                     return acc
 
@@ -1535,7 +1550,7 @@ def build(H, INTER):
                 )
                 cv_p = ld64_sys(ca_p)
                 while (fx.Int32(cv_p) - tgt) < fx.Int32(0):
-                    rocdl.s_sleep(1)
+                    backoff()
                     cv_p = ld64_sys(ca_p)
                 sst(
                     L + L_PLAN + ((tid & fx.Int32(15)) * 8 + (tid >> fx.Int32(4))) * 4,
@@ -1595,7 +1610,7 @@ def build(H, INTER):
                 ea_l = my + HEAP_OFF["ent"] + fx.Int64(sg_l) * 8
                 ev_l = ld64_sys(ea_l)
                 while (fx.Int32(ev_l) - tgt) < fx.Int32(0):
-                    rocdl.s_sleep(1)
+                    backoff()
                     ev_l = ld64_sys(ea_l)
                 acq_xcd()
                 cd_l = fx.Int32(ev_l >> fx.Int64(32))
@@ -1762,20 +1777,20 @@ def build(H, INTER):
                         sb = L + L_STG + (d_ & 1) * STG_SZ
                         for i in range_constexpr(NLI):
                             sst(sb + xlo[i], xsl[d_][i], fx.Int32, 4)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         xsl[d_] = g1_ldx(vxi, NLI, kn)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         fx.barrier()
                         acc = g1_kb(acc, wsl[d_], sb, kb, NG, GC)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         wsl[d_] = g1_ldw(kn)
                     return acc
 
                 xsl = []
                 for d_ in range_constexpr(D1):
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     xsl.append(g1_ldx(vxi, NLI, fx.Int32(d_)))
-                rocdl.sched_barrier(0)
+                sched_fence()
                 g1_sxs(scv)
                 wsl = [pw1v[6 * d_ : 6 * d_ + 6] for d_ in range(D1)]
                 acc = g1_steps([zero4() for _ in range(NA)], xsl, wsl, fx.Int32(0))
@@ -1812,10 +1827,10 @@ def build(H, INTER):
                     sb = L + L_STG + (d_ & 1) * STG_SZ
                     for i in range_constexpr(NLI):
                         sst(sb + xlo[i], xsl[d_][i], fx.Int32, 4)
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     fx.barrier()
                     acc = g1_kb(acc, wsl[d_], sb, kb, NG, GC)
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                 g1_epi(acc, NG)
 
             def g1_pass_ss(NG, vxi, xlo, scv):
@@ -1831,22 +1846,22 @@ def build(H, INTER):
                         for i in range_constexpr(NLI):
                             sst(stg + xlo[i], xs2[i], fx.Int32, 4)
                             sst(stg + 64 * STG_LD + xlo[i], xs2[NLI + i], fx.Int32, 4)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         xs2 = g1_ldx(vxi, NLI, kb0 + fx.Int32(2)) + g1_ldx(
                             vxi, NLI, kb0 + fx.Int32(3)
                         )
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         fx.barrier()
                         for h in range_constexpr(2):
                             kb = kb0 + fx.Int32(h)
                             acc = g1_kb(acc, wsl[h], stg + h * 64 * STG_LD, kb, NG, GC)
-                            rocdl.sched_barrier(0)
+                            sched_fence()
                             wsl[h] = g1_ldw(kb + fx.Int32(2))
                     return acc, xs2
 
-                rocdl.sched_barrier(0)
+                sched_fence()
                 xs2 = g1_ldx(vxi, NLI, fx.Int32(0)) + g1_ldx(vxi, NLI, fx.Int32(1))
-                rocdl.sched_barrier(0)
+                sched_fence()
                 g1_sxs(scv)
                 wsl = [pw1v[0:6], pw1v[6:12]]
                 acc, xs2 = g1_four([zero4() for _ in range(NA)], xs2, wsl, fx.Int32(0))
@@ -1877,29 +1892,29 @@ def build(H, INTER):
                 for i in range_constexpr(NLI):
                     sst(stg + xlo[i], xs2[i], fx.Int32, 4)
                     sst(stg + 64 * STG_LD + xlo[i], xs2[NLI + i], fx.Int32, 4)
-                rocdl.sched_barrier(0)
+                sched_fence()
                 xs2 = g1_ldx(vxi, NLI, fx.Int32(K1 - 2)) + g1_ldx(
                     vxi, NLI, fx.Int32(K1 - 1)
                 )
-                rocdl.sched_barrier(0)
+                sched_fence()
                 fx.barrier()
                 for h in range_constexpr(2):
                     acc = g1_kb(
                         acc, wsl[h], stg + h * 64 * STG_LD, fx.Int32(K1 - 4 + h), NG, GC
                     )
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     wsl[h] = g1_ldw(fx.Int32(K1 - 2 + h))
                 stg = L + L_STG + STG_SZ
                 for i in range_constexpr(NLI):
                     sst(stg + xlo[i], xs2[i], fx.Int32, 4)
                     sst(stg + 64 * STG_LD + xlo[i], xs2[NLI + i], fx.Int32, 4)
-                rocdl.sched_barrier(0)
+                sched_fence()
                 fx.barrier()
                 for h in range_constexpr(2):
                     acc = g1_kb(
                         acc, wsl[h], stg + h * 64 * STG_LD, fx.Int32(K1 - 2 + h), NG, GC
                     )
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                 g1_epi(acc, NG)
 
             vxi = []
@@ -2007,9 +2022,9 @@ def build(H, INTER):
                 SL = NLA + 4
                 init = [zero4() for _ in range(NA)]
                 for d_ in range_constexpr(D2):
-                    rocdl.sched_barrier(0)
+                    sched_fence()
                     init += lda(fx.Int32(d_)) + pw2v[4 * d_ : 4 * d_ + 4]
-                rocdl.sched_barrier(0)
+                sched_fence()
 
                 def g2_six(acc, asl, wsl, n6, last):
                     for ph in range_constexpr(6):
@@ -2020,9 +2035,9 @@ def build(H, INTER):
                         sb = L + L_STG + (ph & 1) * STG_SZ
                         for i in range_constexpr(NLA):
                             sst(sb + alo[i], asl[d_][i], fx.Int32, 4)
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         asl[d_] = pick(ld, lambda: lda(kn), asl[d_])
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         fx.barrier()
                         bq = [
                             Vec(sld(sb + lba + g * 16 * STG_LD, fx.Int32, 4)).bitcast(
@@ -2039,7 +2054,7 @@ def build(H, INTER):
                                     acc[t * NG + g] = mfma(
                                         wv[t][hh], bq[g][hh], acc[t * NG + g]
                                     )
-                        rocdl.sched_barrier(0)
+                        sched_fence()
                         wsl[d_] = pick(ld, lambda: ldw2(kn), wsl[d_])
                     return acc
 
