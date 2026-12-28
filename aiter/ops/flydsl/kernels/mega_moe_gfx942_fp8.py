@@ -453,7 +453,19 @@ def g2_rescale(acc, NG, cp, L, nblk, n6, l16, NKB2):
 
 
 def mfma(a64, b64, acc):
-    return Vec(rocdl.mfma_f32_16x16x32_fp8_fp8(T.f32x4, [a64, b64, acc, 0, 0, 0]))
+    """acc + a * b on one 16x16x32 fp8 (e4m3fnuz) MFMA tile: a64 / b64 are this lane's 8
+    fp8 bytes of A / B as an int64, acc its 4 fp32 accumulators."""
+    atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
+    fa = fx.make_rmem_tensor(8, fx.Float8E4M3FNUZ)
+    fb = fx.make_rmem_tensor(8, fx.Float8E4M3FNUZ)
+    fc = fx.make_rmem_tensor(4, fx.Float32)
+    for frag, v in ((fa, a64), (fb, b64)):
+        fx.memref_store_vec(
+            Vec.from_elements([fx.Int64(v)], fx.Int64).bitcast(fx.Float8E4M3FNUZ), frag
+        )
+    fx.memref_store_vec(Vec(acc), fc)
+    fx.gemm(atom, fc, fa, fb, fc)
+    return Vec(fx.memref_load_vec(fc))
 
 
 def zero4():
