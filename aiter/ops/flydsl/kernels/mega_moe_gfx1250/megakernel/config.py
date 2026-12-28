@@ -96,8 +96,8 @@ EP4_PREFILL_TOKENS = 8192
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
-def _m31_plain(config) -> bool:
-    """M3.1 with the unplaced FP4 reader.
+def _m31_recipe(config) -> bool:
+    """M3.1 with the FP4 compact dispatch and fused scatter.
 
     Use only collective configuration here. In particular, a rank with
     no local input still serves the same receive bound as its peers.
@@ -107,7 +107,6 @@ def _m31_plain(config) -> bool:
         (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
         != (6144, 3072, 128, 4)
         or config.combine_quant != "none"
-        or (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") != "0"
     ):
         return False
     from aiter import ActivationType
@@ -124,12 +123,17 @@ def _m31_prefill(config) -> bool:
         and COMPACT_MAX_TOKENS
         <= config.geometry.max_tokens_per_rank
         <= M31_PREFILL_TOKENS
-        and _m31_plain(config)
+        and _m31_recipe(config)
+        and (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") in ("0", "1")
     )
 
 
 def _m31_decode(config) -> bool:
-    return config.world_size == 8 and _m31_plain(config)
+    return (
+        config.world_size == 8
+        and _m31_recipe(config)
+        and (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") == "0"
+    )
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -883,7 +887,7 @@ def compact_variants(config) -> list:
     # instance with ordinary STREAM even without a specialized protocol
     # (EP2 or a smaller expert set), keeping helper selection separate.
     placed = iod_placement_reason() is not None
-    m31 = not placed and _m31_prefill(config)
+    m31 = _m31_prefill(config)
     # M3.1 X1 counts one source's rows per expert (<= 16384). The plan
     # keeps 32-bit totals, including the EP4 all-to-one count 65536.
     if (
@@ -922,6 +926,18 @@ def compact_variants(config) -> list:
         )
         if m31:
             out[-1][2]["m31_prefill"] = True
+            if placed:
+                # W2's 512x128 layout requires the 256x256 reader.
+                out[-1][2].update(tile_k2=256, num_buffers2=3, lds_interleave2=0)
+            # Split on the collective bound. A full step reuses each
+            # expert's weights across 8 (EP2) or 16 (EP4) M128 tiles.
+            lo, hi, tile, ctas = out[-1]
+            cut = config.world_size * (COMPACT_MAX_TOKENS - 1)
+            if hi > cut:
+                if lo < cut:
+                    out[-1] = (lo, cut, tile, ctas)
+                    out.append((cut, hi, dict(tile), ctas))
+                out[-1][2].update(producers=64, m31_wide=True)
     if ep4 or ep8:
         layout = "iod" if placed else "plain"
         for _, _, tile, ctas in out:
@@ -1010,6 +1026,10 @@ def _split_g2_early(config, variants) -> list:
             cuts = []
         for edge in [*cuts, hi]:
             t = dict(tile, g2_early=ke_at(edge), g2_early_after=G2_EARLY_AFTER)
+            if t.get("m31_wide"):
+                # Each early CTA switches queues after its own 18th
+                # gate/up item. Other CTAs keep serving gate/up.
+                t.update(g2_early=4, g2_early_after=18)
             out.append((lo, edge, t, ctas))
             lo = edge
     return out

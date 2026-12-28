@@ -111,6 +111,7 @@ def make_megakernel(
     ep4=None,
     ep4_predecoded=False,
     m31_prefill=False,
+    m31_wide=False,
     m31_decode=False,
     ctl_capacity=0,
     routed_scale=1.0,
@@ -282,11 +283,14 @@ def make_megakernel(
         from .config import GEMM1_XCC_BY_MTILE, by_shape
 
         XM = int(
-            by_shape(GEMM1_XCC_BY_MTILE, H, I, npes)
+            not m31_wide
+            and by_shape(GEMM1_XCC_BY_MTILE, H, I, npes)
             and NT1 % NXCC == 0
             and not (b_placed1 or b_placed2)
         )
-        XQ = int(NT1 == 2 * NXCC or XM)
+        # On M3.1 full prefill, give a weight column to one XCC and
+        # process up to 16 consecutive M tiles before switching columns.
+        XQ = int(NT1 == 2 * NXCC or XM or m31_wide)
         # IOD-placed W1 and W2: n-tiles come in runs of R alternating IOD
         # domains (an odd last run split in halves). Under XQ, each CTA then
         # takes the n-tiles of its own domain (protocol.gemm_queue).
@@ -307,9 +311,9 @@ def make_megakernel(
             LOC=LOC,
             R1=R1 or 1,
             R2=R2 or 1,
-            GMX=32,
+            GMX=16 if m31_wide else 32,
             GM1=32,
-            GM2=32,
+            GM2=16 if m31_wide else 32,
             FM=FM,
             FSH=FM.bit_length() - 1,
             SUB=SUB,

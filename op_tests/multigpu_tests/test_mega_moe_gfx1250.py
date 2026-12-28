@@ -622,6 +622,12 @@ def _check_m31_variants(ctx):
                     _, hi, tile, ctas = variants[-1]
                     check(tile.get("m31_prefill"), f"EP{world} missed large tile")
                     check(mk.stream_reason(cfg, tile, ctas) is None, "STREAM")
+                    check(tile.get("m31_wide"), f"EP{world} missing XCC schedule")
+                    check(tile["g2_early"] == 4, f"EP{world} early GEMM2")
+                    check(
+                        not variants[0][2].get("m31_wide"),
+                        "small steps keep the original queue",
+                    )
                     rows = mk.compact_caps(cfg, hi, tile["tile_m"])
                     check(rows >= 4 * hi, f"EP{world} all routes to one rank")
             other = config(world, 16384, experts=256)
@@ -655,6 +661,15 @@ def _check_m31_variants(ctx):
             not sh.shared_set(6144, 3072, 8, 64, 2, tile, m31_decode=True)[1],
             "paired schedule needs exactly one shared expert",
         )
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="1"):
+        for world in (2, 4):
+            cfg = config(world, 16384)
+            variants = mk.compact_variants(cfg)
+            check(mk.compact_reason(cfg) is None, f"EP{world} IOD reader")
+            check(variants[-1][1] == 16384 * world, f"EP{world} IOD receive cap")
+            for _, _, tile, _ in variants:
+                check(mk._reads_placed(tile, cfg), f"EP{world} incompatible tile")
+        check(not mk._m31_decode(config(8, 16384)), "EP8 keeps its IOD variants")
     check.settle()
 
 
