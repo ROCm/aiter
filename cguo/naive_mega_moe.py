@@ -261,10 +261,11 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 else:  # GEMM1: the received token row (row 0 for an empty row)
                     a_rows[tid] = ok.select(info & 0xFFFFFF, 0)
             if const_expr(a_is_a2 and not local_gemms):
-                # Only this M tile's N1 columns must be visible before the first A2 DMA.
+                # Both stages use the same XCD's L2. Keep all A2 and scale loads
+                # after this wait. Cross-XCD consumers would need an agent acquire.
                 if tid == 0:
                     comm.spin_until_eq_i32(g1_count_addr(m_tile), fx.Int32(N1))
-                    comm.fence_agent_acquire()
+                    comm.invalidate_l1()
             fx.barrier()
             return e, half_height
 
@@ -516,9 +517,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 fx.barrier()
                 if const_expr(not use_a2 and not local_gemms):
-                    # Publish A2 and its scales before counting the completed unit.
+                    # All waves have finished their stores to the shared XCD L2.
                     if tid == 0:
-                        comm.fence_agent_release()
                         comm.atomic_add_agent(g1_count_addr(m_tile), fx.Int32(1))
                 ktrace.range_pop()
                 unit = unit + grid if const_expr(local_gemms) else _uniform(word[2]) - start

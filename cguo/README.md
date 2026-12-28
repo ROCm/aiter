@@ -57,7 +57,9 @@
 
 八卡路径中，[每个 XCD 负责一个连续的 M tile 区间](naive_mega_moe.py#L468)。同一 M tile 的所有 N 列都在同一 XCD 上计算。线程 0 在 [claim](naive_mega_moe.py#L356) 中原子递增本 XCD 的队列头，将旧值写入 LDS 的 `word[2]`。首次领取在 plan 开头，之后每做完一块再领一次，复用 plan 和单元末尾的工作组同步来广播编号。
 
-本例每个 XCD 负责 6 个 M tile。队列编号 0–107 对应 GEMM1，108–227 对应 GEMM2，达到 228 时退出。工作组领到 108 后，直接用它进入 GEMM2，减去 108 得到局部编号 0。此时仍须等待目标 M tile 的 18 份写回。GEMM1 发布前保留 `fence_agent_release()`，GEMM2 等待后保留 `fence_agent_acquire()`。单卡隔离测试的两段 GEMM 仍按工作组编号静态轮转。
+本例每个 XCD 负责 6 个 M tile。队列编号 0–107 对应 GEMM1，108–227 对应 GEMM2，达到 228 时退出。工作组领到 108 后，直接用它进入 GEMM2，减去 108 得到局部编号 0。单卡隔离测试的两段 GEMM 仍按工作组编号静态轮转。
+
+八卡路径通过同一 XCD 的共享 L2 交接 A2 和 scale。GEMM1 各 wave 等待写回完成，工作组同步后由线程 0 增加计数。GEMM2 的线程 0 等齐该 M tile 的 18 份写回，再执行 `invalidate_l1()`。整个工作组同步后才首次读取该 tile 的 A2 和 scale。若改成跨 XCD 分配或允许跨 XCD 领取任务，需要为跨 XCD 的交接恢复 agent release 和 acquire。
 
 两段 GEMM 都要求 K 为 256 的正整数倍。每个 K tile 固定处理 256 个元素，包含两个 128-K 的 MFMA 步。
 
