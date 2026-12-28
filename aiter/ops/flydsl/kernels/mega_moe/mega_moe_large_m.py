@@ -3889,7 +3889,7 @@ def large_m_kernel_specs(
         g2_spec += (("g1_ord_claim", 1),)
     if k1.skew_gate and k1.ordered_rows and k1.xcd_n:
         assert k1.skew_min_tiles > 0 and k1.big_tokens > 0 and k1.parallel_plan
-        # On BF16 decode a zero threshold moves early CTAs to GEMM2 after their first stripe.
+        # On BF16 decode zero is a threshold too: the early CTAs move to GEMM2 after their first stripe.
         base_p = k2.early_p_base if k1.decode and p2p_quant == "none" else (k2.early_p_base or k2.early_p)
         g2_spec += (("sched_gate", (int(k1.skew_min_tiles), int(k1.big_tokens), int(base_p))
             + ((int(k1.skew_den),) if k1.skew_den else ())),)
@@ -4068,6 +4068,8 @@ def compile_mega_moe_large_m(
     DECODE_SHORT = bool(_g2.get("decode_short", 0))
     DECODE_QUANT = _decode_quantizes(DECODE, a_dtype, shared_add=shared_add)
     BF16_DECODE = DECODE and _g2["p2p_quant_type"] == "none"
+    # The most tokens of a rank that takes early_p_base there: past them the later switch gained nothing.
+    BF16_BASE_TOKENS = 640
     if DECODE:
         assert not SH or (SH_FRONT + _DECODE_SENDERS < launch_grid_x - dispatch_blocks and not SH_PROD
             and not SH_SKEW and SH_COMB_TILE)
@@ -5725,6 +5727,12 @@ def compile_mega_moe_large_m(
                         early_cta = early_cta & (~hot | (xcd_index < fx.Int32(26)))
                         early_p = dense.select(fx.Int32(1), early_p)
                         early_p = hot.select(fx.Int32(0), early_p)
+                        # A rank with few tokens and about one tile an expert: early_p_base. Its GEMM1 is short, and
+                        # an early switch only delays the rows its peers wait for.
+                        small = (~skewed) & (num_m_tiles <= fx.Int32(fz_epr + 1)) & (
+                            i32_cur_tok <= fx.Int32(BF16_BASE_TOKENS))
+                        early_p = (skewed | dense | small).select(early_p, fx.Int32(0))
+                        early_p = small.select(fx.Int32(GATE_EARLY_P), early_p)
                 if const_expr(G2_EARLY_P_MID):
                     early_p = (i32_cur_tok <= fx.Int32(G2_EARLY_MID_TOK)).select(fx.Int32(G2_EARLY_P_MID), early_p)
                 early_thr = early_cta.select(total_work * early_p // fx.Int32(16), total_work)

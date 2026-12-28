@@ -792,6 +792,8 @@ class Gemm2Knobs:
     # early_p/16 of the GEMM1 work. Small-input kernel: the same, per XCD slice of the GEMM1 work.
     early_k: int = 0
     early_p: int = 8
+    # The early_p of a rank whose plan kept the base schedule (0: early_p). BF16 decode kernel: only of such a rank with
+    # few tokens and about one m-tile an expert, 0 there is no wait.
     early_p_base: int = 0
     # Large-input fused kernel (with early_k and a GEMM1 mid_tail_rows): when the rank's tokens give its experts at
     # most mid_tail_rows rows on average, the early CTAs leave after early_p_mid/16 instead (0: off).
@@ -3207,8 +3209,10 @@ def large_m_bf16_wire(
             m_group=4 * chunk if decode else k2.m_group,
             # Without the A4W4 tune's smaller base group: 1-2% a layer with BF16 rows, uniform routing.
             m_group_base=0,
-            early_p=3 if decode else k2.early_p,
-            early_p_base=0 if decode else k2.early_p_base,
+            # A rank of up to 640 tokens and one tile an expert keeps its early CTAs on GEMM1 to the end: 0-6% a layer
+            # at 256-512 rows, uniform routing.
+            early_p=2 if decode else k2.early_p,
+            early_p_base=16 if decode else k2.early_p_base,
             fold_tail=k2.fold_tail if decode else 0,
             unit128=k2.unit128 if decode else 0,
             unit128_a_look=k2.unit128_a_look if decode else 0,

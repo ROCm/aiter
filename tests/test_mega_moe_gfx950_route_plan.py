@@ -2992,7 +2992,7 @@ def test_v41_ep8_decode_combine_wire(epr, wire, quant):
             assert spec["p2p_quant_type"] == "none"
             chunk = 8 if epr == 48 else 6
             assert (spec["g2_xcd_chunk"], spec["g2_m_group"]) == (chunk, 4 * chunk)
-            assert spec["g2_early"] == (2, 3) and spec["sched_gate"][2] == 0
+            assert spec["g2_early"] == (2, 2) and spec["sched_gate"][2] == 16
             assert configs[0].gemm1.num_dispatch_cu == 8 * ((epr + 7) // 8)
             front = 143 if epr == 48 else 127
             assert configs[0].gemm1_knobs.decode_shared[3:5] == (front, 1)
