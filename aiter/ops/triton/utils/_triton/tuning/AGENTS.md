@@ -129,7 +129,6 @@ Add it to `SEARCH_SPACE`; add an alias if a family spells it differently. Nothin
     export PYTHONPATH=/path/to/aiter
     python3 -c "import _utils, kernels, space, sys; assert 'torch' not in sys.modules"
     black --check . && ruff check .
-    pytest $PYTHONPATH/op_tests/triton_tests/utils/test_tuning_space.py  # needs no GPU
     # every in-scope DEFAULT.json key is in SEARCH_SPACE
     python3 - <<'PY'
     import glob, json, kernels, space
