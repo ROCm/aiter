@@ -13,6 +13,8 @@
 #   AITER_CI_IMAGE, AITER_CI_IMAGE_ID
 #                              when set, record the build environment in
 #                              .aiter-build-env.build.json (aiter_build_env.py)
+#   AITER_CI_SKIP_BUILD_DEPS   1 when this long-lived build container already
+#                              installed build dependencies during input hashing
 #   AITER_CI_CHECK_CODEGEN     1: after a full build, check that it compiled
 #                              what .aiter-codegen.json digests and that its
 #                              compile commands name only hashed paths; on

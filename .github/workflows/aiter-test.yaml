@@ -338,7 +338,7 @@ jobs:
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
-          path: .aiter-pip-cache
+          path: ${{ runner.temp }}/aiter-pip-cache
           key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-
@@ -349,6 +349,7 @@ jobs:
         id: build_container
         env:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
+          PIP_CACHE_HOST_DIR: ${{ runner.temp }}/aiter-pip-cache
           WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
@@ -357,17 +358,19 @@ jobs:
           echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
           echo "container=${container}" >> "$GITHUB_OUTPUT"
           docker rm -f "${container}" >/dev/null 2>&1 || true
-          mkdir -p "${WORKSPACE}/.aiter-pip-cache"
+          mkdir -p "${PIP_CACHE_HOST_DIR}"
           rm -f "${WORKSPACE}/.aiter-build-deps-ready"
           docker run -dt --pull=never \
             --network=host \
             -e PIP_CACHE_DIR=/root/.cache/pip \
             -v "${WORKSPACE}:/workspace" \
-            -v "${WORKSPACE}/.aiter-pip-cache:/root/.cache/pip" \
+            -v "${PIP_CACHE_HOST_DIR}:/root/.cache/pip" \
             -w /workspace \
             --name "${container}" \
             "${DOCKER_IMAGE}" \
             sleep infinity
+          docker exec "${container}" \
+            bash -lc 'mkdir -p /root/.cache/pip && chown -R root:root /root/.cache/pip'
 
       # Hash what the compiled modules are built from: the sources the prebuild
       # generates and its compile commands (a fresh copy for each target
@@ -645,14 +648,14 @@ jobs:
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         run: |
           docker exec "${{ steps.build_container.outputs.container }}" \
-            bash -lc 'chmod -R a+rwX /workspace/.aiter-pip-cache || true' || true
+            bash -lc 'chmod -R a+rwX /root/.cache/pip || true' || true
 
       - name: Save pip cache
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: .aiter-pip-cache
+          path: ${{ runner.temp }}/aiter-pip-cache
           key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
 
       - name: Save Aiter wheel cache
