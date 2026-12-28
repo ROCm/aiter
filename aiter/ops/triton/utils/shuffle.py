@@ -1,5 +1,6 @@
 import torch
 
+from aiter.ops.shuffle import shuffle_mxfp8fp4_scale, shuffle_scale
 from aiter.ops.shuffle import shuffle_weight as _shuffle_weight_base
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
@@ -276,6 +277,40 @@ def shuffle_scale_gemm_128row(scales: torch.Tensor) -> torch.Tensor:
     )
     shuffled = shuffle_scale_batched(padded, scale_k_width=4, preshuffle_factor=128)
     return shuffled.view(scales.dtype)
+
+
+def shuffle_scale_gemm_gfx1250(scales: torch.Tensor, scale_mode: str) -> torch.Tensor:
+    """Shuffle (rows, K//32) e8m0 GEMM scales into the gfx1250 Gluon layout scale_mode.
+
+    Returns: (padded rows // stripe rows, (K//32) * stripe rows), the dtype of scales.
+    """
+    shuffle = {
+        "n8k0": shuffle_scale,
+        "n32k4": shuffle_mxfp8fp4_scale,
+        "128row": shuffle_scale_gemm_128row,
+    }[scale_mode]
+    stripe_rows = 128 if scale_mode == "128row" else 32
+    groups = scales.shape[1]
+    # The shuffles pad K groups to a whole chunk; the reshape below needs no padding.
+    chunk_groups = 8 if scale_mode == "n8k0" else 4
+    assert (
+        groups % chunk_groups == 0
+    ), f"scale_mode {scale_mode} needs K // 32 to be a multiple of {chunk_groups}, got {groups}"
+    return shuffle(scales.contiguous()).reshape(-1, groups * stripe_rows)
+
+
+def expand_block_scales(
+    scales: torch.Tensor, rows: int, cols: int, block_rows: int, block_cols: int
+) -> torch.Tensor:
+    """Expand (ceil(rows / block_rows), cols // block_cols) block scales to one scale
+    per row and per 32 columns: (rows, cols // 32). block_cols must be a multiple of 32.
+    """
+    assert block_cols % 32 == 0, f"block_cols={block_cols} must be a multiple of 32"
+    return (
+        scales.repeat_interleave(block_rows, dim=0)[:rows]
+        .repeat_interleave(block_cols // 32, dim=1)[:, : cols // 32]
+        .contiguous()
+    )
 
 
 # --- MoE MX scales (a8w4 / a8w8 / a16w4 / a4w4) ---

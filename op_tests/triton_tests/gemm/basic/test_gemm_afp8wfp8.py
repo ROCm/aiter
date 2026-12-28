@@ -29,6 +29,7 @@ from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.test_common import checkAllclose
 from aiter.utility.graph_alloc import capture_scoped_cache
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
+from op_tests.triton_tests.utils.mxfp8_scales import shuffle_scales_for_gluon
 
 SCALE_GROUP_SIZE = 32  # A: 1x32 e8m0 scale group
 W_SCALE_K_GROUP = 128  # B: 128 in K direction
@@ -269,8 +270,9 @@ def test_gemm_afp8wfp8_preshuffle(
 def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
     """CTA-cluster (CGA) operand multicast reproduces the single-CTA result.
 
-    BLOCK_SIZE_M / BLOCK_SIZE_N become the cluster tile, so a CTAS_M x CTAS_N
-    cluster covers the same output tile with the same per-CTA footprint and each
+    BLOCK_SIZE_M / BLOCK_SIZE_N are the cluster tile, so a cluster of num_ctas CTAs
+    (split CTAS_M x CTAS_N by cluster_shape) covers it with the per-CTA footprint of
+    the single-CTA config, and each
     operand fetch multicast to the CTAs that share it. The result must be
     bit-identical to CTAS 1x1: multicast changes who reads a byte, never which
     byte or the order it is accumulated in.
@@ -280,6 +282,7 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
 
     from triton._C.libtriton.gluon_ir import make_cga_layout
 
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp8 import (
         cga_bases,
     )
@@ -295,6 +298,9 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
     config, _ = get_gemm_config(
         "GEMM-AFP8WFP8_PRESHUFFLED", 1024, 1024, 1536, backend="gluon"
     )
+    # A square 128x128 CTA tile, so that cluster_shape splits the cluster tile as
+    # asked and N covers whole 128-row weight-scale blocks.
+    config.update(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, num_ctas=1)
     # Enough tiles that the cluster grid has more than one entry in both dims.
     M = config["BLOCK_SIZE_M"] * ctas_m * 2
     N = config["BLOCK_SIZE_N"] * ctas_n * 2
@@ -316,9 +322,17 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
         transpose_x_scale=transpose_x_scale,
     )
 
+    assert cluster_shape(
+        ctas_m * ctas_n,
+        config["BLOCK_SIZE_M"] * ctas_m,
+        config["BLOCK_SIZE_N"] * ctas_n,
+    ) == (ctas_m, ctas_n)
+
     def run(cm, cn):
         cfg = copy.deepcopy(config)
-        cfg["CTAS_M"], cfg["CTAS_N"] = cm, cn
+        cfg["BLOCK_SIZE_M"] *= cm
+        cfg["BLOCK_SIZE_N"] *= cn
+        cfg["num_ctas"] = cm * cn
         return gemm_afp8wfp8_preshuffle(
             x_fp8,
             w_kernel,
@@ -1015,3 +1029,99 @@ def test_fused_split_k_concurrent_streams(variant):
     torch.cuda.synchronize()
     for want, got in zip(expected, outputs):
         assert all(torch.equal(want, y) for y in got)
+
+
+def _gfx1250_base_config(M):
+    # The default of every key, with a tile that fits M.
+    return {
+        "BLOCK_SIZE_M": 16 if M < 32 else 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "num_ctas": 1,
+        "GROUP_SIZE_M": 1,
+        "NUM_KSPLIT": 1,
+        "num_warps": 4,
+        "waves_per_eu": 1,
+        "NUM_BUFFERS": 3,
+        "cache_modifier": None,
+        "LOOP_UNROLL_FACTOR": 1,
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "SCALE_MODE": "block",
+        "B2B_WMMA": 0,
+    }
+
+
+# One key changed at a time from a base config that uses every path's default.
+# skip_reduce changes the output only with split-K.
+_GFX1250_KEY_CASES = [
+    {},
+    {"NUM_KSPLIT": 4},
+    {"NUM_KSPLIT": 4, "skip_reduce": True},
+    {"NUM_KSPLIT": 4, "BLOCK_SIZE_N": 512},
+    {"NUM_KSPLIT": 4, "TDM_FUSION": 1},
+    {"NUM_KSPLIT": 4, "TDM_FUSION": 1, "skip_reduce": True},
+    {"GROUP_SIZE_M": 4},
+    {"REGISTER_STORE": 1},
+    {"REGISTER_STORE": 2},
+    {"TDM_FUSION": 1},
+    {"B2B_WMMA": 1},
+    {"LOOP_UNROLL_FACTOR": 2},
+    {"num_ctas": 2},
+    {"num_ctas": 4, "REGISTER_STORE": 1},
+    {"num_warps": 2},
+    {"num_warps": 8},
+    {"BLOCK_SIZE_K": 256, "NUM_BUFFERS": 2},
+    {"SCALE_MODE": "n8k0", "BLOCK_SIZE_K": 256},
+    {"SCALE_MODE": "n32k4"},
+    {"SCALE_MODE": "n32k4", "TDM_FUSION": 1, "NUM_KSPLIT": 4},
+    {"SCALE_MODE": "n32k4", "TDM_FUSION": 1, "NUM_KSPLIT": 4, "skip_reduce": True},
+    {"SCALE_MODE": "128row", "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128},
+]
+
+
+@pytest.mark.parametrize("M", [16, 256])
+@pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
+def test_gemm_afp8wfp8_preshuffle_gfx1250_keys(M: int, keys: dict):
+    if not _gluon_available():
+        pytest.skip("Gluon MXFP8 preshuffle requires gfx1250")
+    if keys.get("SCALE_MODE") == "128row" and M < 32:
+        pytest.skip("SCALE_MODE 128row needs a 128-row CTA tile, so M >= 32")
+    torch.manual_seed(0)
+    N, K, dtype = 2048, 4096, torch.bfloat16
+    config = _gfx1250_base_config(M)
+    config.update(keys)
+    skip_reduce = config.pop("skip_reduce", False)
+    scale_mode = config["SCALE_MODE"]
+    # "block" takes 128-element activation scales, a shuffled layout 32-element ones.
+    group = 128 if scale_mode == "block" else 32
+    x_fp8, w_fp8, w_kernel, x_scales, x_scales_kernel, w_scales = generate_inputs(
+        M, N, K, shuffle=True, x_scale_group_size=group
+    )
+    torch_out = run_torch_gemm_afp8wfp8(x_fp8, w_fp8, x_scales, w_scales, dtype, group)
+    xs, ws = shuffle_scales_for_gluon(x_scales_kernel, w_scales, M, N, K, scale_mode)
+
+    out = gemm_afp8wfp8_preshuffle(
+        x_fp8,
+        w_kernel,
+        xs,
+        ws,
+        dtype=dtype,
+        config=config,
+        skip_reduce=skip_reduce,
+        x_scale_group_size=group,
+        backend="gluon",
+        scale_mode=scale_mode,
+    )
+    if skip_reduce:
+        assert out.dim() == 3 and out.dtype == torch.float32
+        out = out.sum(dim=0).to(dtype)
+    err = checkAllclose(
+        torch_out,
+        out,
+        atol=1e-2,
+        rtol=1e-2,
+        msg=f"afp8wfp8 preshuffle gfx1250 M={M} keys={keys}",
+        catastrophic_check=True,
+    )
+    assert err < TOL_ERR_RATIO, f"{err:.2%} of elements mismatch"
