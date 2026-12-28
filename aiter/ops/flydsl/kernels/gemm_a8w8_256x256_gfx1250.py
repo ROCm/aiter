@@ -14,6 +14,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
+from .. import iod_gemm as iod
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
     SCHED_BARRIER_LOCK_WMMA,
@@ -169,6 +170,18 @@ def launch_gemm_a8w8_256x256(
     xcd_swizzle: Constexpr[int] = 0,
     rotate_n: Constexpr[bool] = False,
     n_major: Constexpr[bool] = False,
+    iod_width: Constexpr[int] = 0,
+    phases: Constexpr[int] = 0,
+    iod_k: Constexpr[int] = 0,
+    iod_cm: Constexpr[int] = 1,
+    iod_unit: Constexpr[int] = 0,
+    iod_high: Constexpr[int] = 0,
+    iod_stripe: Constexpr[int] = 0,
+    iod_rows: Constexpr[int] = 0,
+    iod_run: Constexpr[int] = 1,
+    iod_k4: Constexpr[bool] = False,
+    iod_rotate: Constexpr[bool] = False,
+    iod_tail_first: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -241,7 +254,10 @@ def launch_gemm_a8w8_256x256(
     assert (
         use_cluster or cluster_n * cluster_k == 1
     ), "a plain launch has no cluster_n or K splits"
-    cluster_sync_revs = 8
+    # Keep multicast peers together through the 6144-K loop and the
+    # four-buffer short-K grid. The two-buffer persistent grid runs ahead.
+    short_ring = iod_k == 1280 and num_buffers == 4 and persistent_n_tiles == 1
+    cluster_sync_revs = 1 if iod_k == 6144 or short_ring else 8
     m_run_max, m_run_min = m_run_cap, min(8, m_run_cap)
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
@@ -318,6 +334,12 @@ def launch_gemm_a8w8_256x256(
     elif square and num_buffers == 4 and k_tiles_class == -1:
         # Small grids and single-panel K lose throughput with 32-byte loads.
         SA_PANEL_STAGES = 8
+    if iod_k == 1280 and num_buffers == 2 and persistent_n_tiles > 1:
+        # Release the scale slot with its data so the drain can prefetch
+        # the next N tile while this tile writes C.
+        SA_PANEL_STAGES = 1
+    elif short_ring:
+        SA_PANEL_STAGES = 2
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
@@ -335,6 +357,8 @@ def launch_gemm_a8w8_256x256(
     A_LDS_ROW = A_TDM_ROW + LDS_PAD_A
     C_LDS_ROW = tile_n + 8
     B_LDS_ROW = PACK_TK * 16 * KPAIR
+    B_READ_ROW = 2048 if iod_unit == 128 else B_LDS_ROW
+    B_READ_STEP = tile_n * 128 if iod_unit == 128 else PACK_TK * 16
     STAGE_A = A_LDS_ROWS * A_LDS_ROW
     STAGE_B = (tile_n // 16) * B_LDS_ROW
     SC_K = K_WS * KPAIR
@@ -475,6 +499,7 @@ def launch_gemm_a8w8_256x256(
         + ("_cv" if c_vmem_store else "")
         + ("_rn" if rotate_n else "")
         + ("_nm" if n_major else "")
+        + ("_iod" if iod_width else "")
     )
 
     def _run_tile(
@@ -497,6 +522,8 @@ def launch_gemm_a8w8_256x256(
         # GEMMs already set this; omitting it leaves a stall between MFMA waves.
         rocdl.disable_xdl_arb_stall()
         K_TILES = i32_k // (tile_k * split_k)
+        if const_expr(iod_k == 1280):
+            K_TILES = fx.Int32(10)
         k64 = fx.Int64(i32_k)
         lda64 = fx.Int64(i32_lda)
         ldc64 = fx.Int64(i32_ldc)
@@ -504,6 +531,23 @@ def launch_gemm_a8w8_256x256(
 
         tid = fx.Int32(fx.thread_idx.x)
         bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(iod_width and not n_major and split_k == 1):
+            bid_x, bid_y, bid_z = iod.remap(
+                bid_x,
+                bid_y,
+                bid_z,
+                iod_cm,
+                cluster_n,
+                1,
+                tile_n,
+                iod_width,
+                0,
+                False,
+                iod_stripe,
+                iod_rows,
+                iod_run,
+                iod_tail_first,
+            )
         cm_rt = i32_cm if const_expr(use_cluster) else fx.Int32(1)
         if const_expr(n_major):
             n_cx = fx.Int32(fx.grid_dim.x) // cm_rt
@@ -643,6 +687,45 @@ def launch_gemm_a8w8_256x256(
         k_elem0 = kt_base * tile_k
         a_off0 = blk_m64 * lda64 + k_elem0 * A_PAIR
         b_off0 = (blk_n64_ld // 16) * Kp16 + k_elem0 * 16
+        if const_expr(iod_unit):
+            col = fx.Int32(blk_n_ld)
+            if const_expr(batched):
+                # The phase mask covers the entire packed [batch*N, K].
+                col = col + fx.Int32(bid_z) * i32_n
+            domain = (col // iod_stripe) & 1
+            q_base = iod.extra_q(col, iod_k, iod_unit, iod_stripe)
+            if const_expr(iod_k4):
+                q_base = iod.transpose_k4(q_base)
+            b_off0 = fx.Int64(q_base) * 32768
+            if const_expr(batched and iod_k == 4096):
+                # One 256-column panel spans exactly one 2 MiB page.
+                # Both 128-column tiles start at q % 64 in {0, 1}.
+                batch_phase = (fx.Int32(phases) >> (q_base >> 6)) ^ domain
+            if const_expr(iod_rotate):
+                b_off0 = b_off0 + fx.Int64(
+                    iod.half_offset(q_base, domain, fx.Int64(phases))
+                )
+            if const_expr(iod_unit == 256):
+                # A 512-column panel starts at a page boundary. Each K pair
+                # advances eight granule pairs; q[2] is fixed by the column.
+                b_off0 = b_off0 + (k_elem0 // 256) * iod.PITCH
+                panel_bits = fx.Int32(phases) >> (fx.Int32(b_off0) >> 21)
+                panel_bits = panel_bits ^ (fx.Int32(0) - (domain ^ ((q_base >> 2) & 1)))
+            if const_expr(iod_k == 6144 and persistent_n_tiles == 1):
+                # A 256x6144 panel occupies exactly three 1 MiB half-pages.
+                # Extract both page phases once, including the 63/64 crossing.
+                page = fx.Int32(b_off0) >> 21
+                lo = fx.Int32(fx.Int64(phases) >> fx.Int64(page & 63))
+                hi = fx.Int32(iod_high) >> (page & 31)
+                pair = (page >= 64).select(hi, lo)
+                pair = (page == 63).select(
+                    fx.Int32((iod_high << 1 | ((phases >> 63) & 1)) & 3), pair
+                )
+                start = (fx.Int32(b_off0) >> 20) & 1
+                panel_phase = (
+                    (pair & 1) | ((pair >> start) << 1 & 2) | ((pair & 2) << 1)
+                ) ^ 2
+                panel_phase = panel_phase ^ (fx.Int32(0) - (domain ^ start))
         if const_expr(mx32):
             sa_row64 = (
                 fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
@@ -664,7 +747,8 @@ def launch_gemm_a8w8_256x256(
             bat = fx.Int64(bid_z)
             n64 = fx.Int64(i32_n)
             a_off0 = a_off0 + bat * k64
-            b_off0 = b_off0 + bat * n64 * k64
+            if const_expr(not iod_unit):
+                b_off0 = b_off0 + bat * n64 * k64
             sa_off0 = sa_off0 + bat * (k64 // 32)
             sb_off0 = sb_off0 + bat * (n64 // 32) * sb_k64
         b_tile_shift = sb_tile_shift = fx.Int32(0)
@@ -739,6 +823,14 @@ def launch_gemm_a8w8_256x256(
                 tensor, offset = gB, PLANAR_B_BASE
                 shape, lds_stride = (tile_n // 16, B_LDS_ROW), B_LDS_ROW
                 stride, mask, bound, pad = i32_k * 16, b_mask, b_oob, 0
+                if const_expr(iod_unit):
+                    shape, lds_stride = (STAGE_B // iod.GRAN, iod.GRAN), iod.GRAN
+                    stride, bound = fx.Int32(32768), None
+                    if const_expr(iod_k4):
+                        stride = fx.Int32(iod.PITCH)
+                    if const_expr(iod_unit == 128 and tile_n == 128):
+                        # Two K panels from the same half of a 256-column group.
+                        stride = fx.Int32(65536)
             elif const_expr(owner == 2):
                 tensor, offset, shape, lds_stride = (
                     gSA,
@@ -782,6 +874,10 @@ def launch_gemm_a8w8_256x256(
             global_step = shape[1]
             if const_expr(not mx32 and owner > 1):
                 global_step = sa_step if const_expr(owner == 2) else sb_step
+            if const_expr(iod_unit and owner == 1):
+                global_step = (
+                    iod.PITCH if const_expr(iod_unit == 256) else 512 * KPAIR * 128
+                )
             tile_shift = (
                 b_tile_shift
                 if const_expr(owner == 1)
@@ -828,6 +924,46 @@ def launch_gemm_a8w8_256x256(
                 panel_wave = (wave >= 2) if const_expr(SB_PANEL) else (wave == 2)
                 slot = panel_wave.select(sa_panel % SA_RING, fx.Int32(slot))
                 tile_delta = panel_wave.select(sa_panel * SA_PANEL_WIDTH, tile_delta)
+            if const_expr(iod_unit == 256 and not iod_rotate):
+                delta = fx.Int32(tile_delta)
+                bit = (panel_bits >> (delta >> 21)) ^ (delta >> 20)
+                if const_expr(iod_k4):
+                    low = (delta & (3 << 18)) & (wave == 1).select(
+                        fx.Int32(-1), fx.Int32(0)
+                    )
+                    delta = delta - low + (low >> 3)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(batched and iod_k == 4096):
+                delta = fx.Int32(tile_delta)
+                bit = batch_phase ^ (delta >> 17) ^ (delta >> 20)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(iod_k == 6144 and persistent_n_tiles == 1):
+                delta = fx.Int32(tile_delta)
+                bit = (panel_phase >> (delta >> 20)) ^ (delta >> 17)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(iod_width and not iod_rotate):
+                q = (fx.Int32(b_off0) + fx.Int32(tile_delta)) >> 15
+                if const_expr(iod_unit and iod_k == 1280):
+                    # 40 MiB spans just 20 pages. Fold the IOD domain into
+                    # every phase bit once, outside the stage loop.
+                    bits = fx.Int32(phases) ^ (fx.Int32(0) - domain)
+                    half = (((bits >> (q >> 6)) ^ (q >> 2) ^ (q >> 5)) & 1) << 14
+                elif const_expr(iod_unit and iod_k == 6144):
+                    page = q >> 6
+                    low = fx.Int32(fx.Int64(phases) >> fx.Int64(page & 63))
+                    phase = (page >= 64).select(fx.Int32(iod_high) >> (page & 31), low)
+                    half = ((phase ^ domain ^ (q >> 2) ^ (q >> 5)) & 1) << 14
+                else:
+                    half = iod.half_offset(q, domain, fx.Int64(phases))
+                tile_delta = fx.Int32(tile_delta) + (wave == 1).select(
+                    half, fx.Int32(0)
+                )
             desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
                 tdm_desc,
                 tdm_base_lds + tdm_lds_step * fx.Int32(slot),
@@ -962,7 +1098,7 @@ def launch_gemm_a8w8_256x256(
             a_par_step, a_frag_row_step = tile_k, 16 * A_LDS_ROW
         b_byte = fx.index_cast(
             T.index,
-            (wnb // 16) * B_LDS_ROW + kgrp * 256 + lane16 * 16,
+            (wnb // 16) * B_READ_ROW + kgrp * 256 + lane16 * 16,
         )
         if const_expr(mx32):
             sa_byte = fx.index_cast(
@@ -1008,7 +1144,7 @@ def launch_gemm_a8w8_256x256(
                 _planar_base(PLANAR_A_BASE, STAGE_A, slot) + a_byte + par * a_par_step
             )
             stage_b_addr.append(
-                _planar_base(PLANAR_B_BASE, STAGE_B, slot) + b_byte + par * PACK_TK * 16
+                _planar_base(PLANAR_B_BASE, STAGE_B, slot) + b_byte + par * B_READ_STEP
             )
             stage_sa_addr.append(
                 _planar_base(PLANAR_SA_BASE, STAGE_SA, slot) + sa_byte + par * sc_par_a
@@ -1075,7 +1211,7 @@ def launch_gemm_a8w8_256x256(
         def _frag_geom(kind, stage):
             if const_expr(kind == "a"):
                 return stage_a_addr[stage], a_frag_row_step, 32
-            return stage_b_addr[stage], B_LDS_ROW, 512
+            return stage_b_addr[stage], B_READ_ROW, 512
 
         def _join(v):
             return (
@@ -1568,7 +1704,7 @@ def launch_gemm_a8w8_256x256(
             # Long K keeps a single seed bank. Start the Q2 refill
             # wait earlier to overlap the LDS reads with more WMMAs.
             early_wait = square and num_buffers == 4 and k_tiles_class == 2
-            SLACK = 1 if early_wait else n_slots // 4
+            SLACK = 1 if early_wait or iod_tail_first else n_slots // 4
             early, tail = (
                 _seed_thunks(
                     next_stage,

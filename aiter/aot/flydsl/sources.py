@@ -130,6 +130,8 @@ _GFX1250_GEMM = (
 )
 _GFX1250_A8W8_GEMM = (
     *_GFX1250_GEMM,
+    "iod_gemm.py",
+    "kernels/iod/device.py",
     "kernels/quant_utils.py",
     "../../utility/mx_types.py",
 )

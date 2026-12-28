@@ -525,8 +525,10 @@ def gemm_a8w8_k_pipe_valid(
     n_warp: int,
     k_pipe: int,
     is_mxscale: bool = True,
+    *,
+    force_row: bool = False,
 ) -> bool:
-    """Whether ``k_pipe`` is valid for ``launch_gemm_a8w8``'s mxscale row path."""
+    """Validate the mxscale pipeline, including panels that force row execution."""
     if not k_pipe:
         return True
     if (
@@ -540,8 +542,8 @@ def gemm_a8w8_k_pipe_valid(
     wmma_n_rep = tile_n // (n_warp * 16)
     if wmma_m_rep <= 0 or wmma_n_rep <= 0:
         return False
-    return (
-        not gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep) and k_pipe <= tile_k // 128
+    return k_pipe <= tile_k // 128 and (
+        force_row or not gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep)
     )
 
 
