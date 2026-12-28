@@ -94,6 +94,33 @@ python3 op_tests/test_rmsnorm2d.py
 ls op_tests/test_*.py
 ```
 
+### QSA scorer dispatch
+
+Import QSA operators from `aiter.ops.qsa`, not backend kernel modules. Consumers
+choosing a scorer can call the metadata-only public query
+`qsa_paged_mqa_logits_supports_flydsl(q, compressed_k_cache, page_table, compress_ratio)`.
+It includes FlyDSL availability, the dispatcher's unit-column-stride page-table
+policy, and the backend's own geometry predicate. It does not launch a kernel,
+read tensor values, or duplicate geometry rules. CPU tensors can query geometry.
+
+The query does not include call options, output-buffer limits, or the prefill
+batch threshold. `qsa_paged_mqa_logits(..., allow_flydsl=True)` applies those
+dispatch decisions, using FlyDSL for eligible BF16 calls with more than 256 rows
+and falling back to Triton otherwise. In particular, page tables with
+`stride(1) != 1` continue to use Triton; dispatch does not introduce a FlyDSL
+page-table copy for those inputs. The kernel's buffer-size validation remains
+in force. Only scores in each row's `[0, visible_groups[row])` range are defined.
+
+CPU metadata and validation coverage runs with
+`python3 -m pytest -q tests/test_qsa_flydsl_scorer_support.py`. For real 257-row
+FlyDSL/native numerical and public-dispatch coverage on a supported GPU, run
+`python3 op_tests/test_flydsl_qsa_paged_mqa_logits.py -c --dispatch-case supported strided_page_table 8_heads dim_64 ratio_2`.
+These checks cover a custom divisor, capped output columns, and `row_starts`,
+as well as the strided-page-table fallback. Downstream consumers of the query
+need an AITER build containing this API; no older-build compatibility shim is
+provided, and this source change does not imply a released wheel.
+
+
 ## Release Plan
 
 AITER publishes a scheduled release every week. Each scheduled release uses a release branch named after the target version, such as `release/v0.1.20`, and a matching release tag, such as `v0.1.20`. The normal version progression moves from one scheduled release tag to the next, for example `v0.1.19` to `v0.1.20`.

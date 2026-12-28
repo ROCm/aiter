@@ -65,6 +65,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
     o_staged=None,
     o_store_nt=None,
     kv_strides=None,
+    kv_page_size=None,
 ):
     """Build the gfx950 dual-wave fp8 launcher (dense, packed varlen, or split-K).
 
@@ -72,7 +73,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
     ``interleaved`` orders a uniform causal batch's q-blocks rank-major; both are compile-time. ``o_staged`` (None:
     on wherever it applies) stages O through LDS for 1 KB contiguous stores; ``o_store_nt`` (None: follows
     ``o_staged``) makes O stores non-temporal. ``kv_strides`` (paged linear) is the compile-time
-    (page, token, head) element stride of K and V; None is the dense layout.
+    (page, token, head) element stride of K and V; None is the dense layout. ``kv_page_size`` is the cache's
+    tokens per page (None: BLOCK_N); pipeline.KV_SUBPAGE_SIZES are paged linear conventional_bn64 only.
     """
     gpu_arch = get_hip_arch()
 
@@ -122,6 +124,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         o_staged=o_staged,
         o_store_nt=o_store_nt,
         kv_strides=kv_strides,
+        kv_page_size=kv_page_size,
     )
     # Builder-level aliases used by SharedStorage and the launch/compile wrappers.
     SPLITK = traits.SPLITK
@@ -427,12 +430,13 @@ def build_flash_attn_dualwave_swp_fp8_module(
         t0 = fx.Int64(ctx.split_t0)
         t_end = fx.Int64(ctx.split_t_end)
 
-        # Tile 0's page came with the sequence lookup; each later page is one scalar load ahead of its DMA.
-        page = fx.Int64(ctx.page0)
+        # A tile's page list (ctx.page_ids) rides the loop carry as SGPRs. Tile 0's came with the sequence
+        # lookup; each later list is scalar loads one tile ahead of its DMA.
+        page = ctx.page0
         # Tile 0's K/V DMAs ahead of Q's global loads: the first barrier's vmcnt(0) waits on the slowest of them.
         kv_gmem_to_lds.load_k(t0 * BN, fx.Int32(0), page)
         kv_gmem_to_lds.load_v(t0 * BN, fx.Int32(0), page)
-        next_page = ctx.page_id_smem(t0 + fx.Int64(1))
+        next_page = ctx.page_ids(t0 + fx.Int64(1))
         # Q comes straight from global (no LDS stage) so 3 WGs fit per CU.
         ctx.init_q_row()
         q_row = ctx.q_row
@@ -448,8 +452,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
         nsm = softmax_helper.nsm_init()
         l_row = ctx.c_zero_f
         v_o = [ctx.c_zero_v16f32 for _ in range_constexpr(D_CHUNKS)]
-        # The next tile's page rides the loop carry as an SGPR.
-        init_args = [nsm, l_row] + v_o + [next_page]
+        init_args = [nsm, l_row] + v_o + next_page
         loop_results = init_args
 
         def _bn64_prio(v):
@@ -575,7 +578,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             # pf <= t_main < t_end: a real tile, so no prefetch branch. pf < t_main is full; pf == t_main may be
             # partial (or causal-masked) only in its K tail, which the general loop masks, so K skips the tail sentinel.
             pf = j + fx.Int64(1)
-            page = fx.Int64(loop_args[2 + D_CHUNKS])
+            page = list(loop_args[2 + D_CHUNKS :])
             kv_gmem_to_lds.load_k(pf * BN, next_buf, page, real_tile=True, full=True)
             kv_gmem_to_lds.load_v(pf * BN, next_buf, page, real_tile=True)
             # As the general loop's prefetch branch: keep the DMA address math out of QK.
@@ -586,13 +589,13 @@ def build_flash_attn_dualwave_swp_fp8_module(
             rocdl.sched_barrier(0)
             # The page two tiles ahead after QK, so K's LDS-read waits do not also wait on it; it lands in the
             # softmax. j + 2 >= 2 needs no lower clamp.
-            pf_page = ctx.page_id_smem(j + fx.Int64(2), lower_clamp=False)
+            pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
             _bn64_prio(0)
             if const_expr(BN64_MAX_FREE):
                 out = _fast_softmax_pv(j, loop_args, buf, v_s, first)
             else:
                 out = _tile_softmax_pv(j, loop_args, buf, v_s, False)
-            return out + [pf_page]
+            return out + pf_page
 
         # Unrolled by two over a unit-step pair counter: t0 is 0 (bn64 has no split-K), so pair halves read the
         # fixed LDS buffers 0 and 1. An odd leftover tile runs the dynamic body once.
@@ -622,7 +625,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             next_buf = fx.Int32(1) - buf
             _tile_top()
             pf = j + fx.Int64(1)
-            prefetch_page = fx.Int64(loop_args[2 + D_CHUNKS])
+            prefetch_page = list(loop_args[2 + D_CHUNKS :])
             if pf < t_end:
                 prefetch_loader = kv_gmem_to_lds
                 prefetch_loader.load_k(pf * BN, next_buf, prefetch_page)
@@ -647,11 +650,11 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 hi_vis = None
                 v_k = kv_lds_to_regs.load_k(buf)
                 v_s = gemm_helper.qk(v_k, q_wide)
-            pf_page = ctx.page_id_smem(j + fx.Int64(2), lower_clamp=False)
+            pf_page = ctx.page_ids(j + fx.Int64(2), lower_clamp=False)
             _bn64_prio(0)
-            loop_results = yield _tile_softmax_pv(
-                j, loop_args, buf, v_s, True, hi_vis
-            ) + [pf_page]
+            loop_results = (
+                yield _tile_softmax_pv(j, loop_args, buf, v_s, True, hi_vis) + pf_page
+            )
         l_row = softmax_helper.finish_half_row_sum(loop_results[1])
         v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]
         _bn64_prio(0)
@@ -767,6 +770,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                     if traits.KV_STRIDED
                     else ""
                 )
+                + (f"_ps{traits.KV_PAGE_SIZE}" if traits.KV_SUBPAGES > 1 else "")
             ),
             known_block_size=[BLOCK_SIZE, 1, 1],
         )

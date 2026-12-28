@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The support query of the FlyDSL QSA scorer -- no GPU needed.
+"""Metadata-only support checks for the FlyDSL QSA scorer -- no GPU needed.
 
-`qsa_paged_mqa_logits` picks the FlyDSL scorer for >256-row prefill calls, but
-the kernel also hard-codes 4 x 128 index heads, a compress ratio of 4 and a
-16-group page, and raises on anything else. Callers now ask
-`qsa_flydsl_layout.supports` instead of restating those constants, so the
-query has to answer exactly what the kernel accepts.
+The real backend geometry query and kernel validation share one authority.
+The public capability query adds the dispatcher's page-table stride policy,
+not another copy of the geometry rules. Optional GPU imports are isolated to
+private module instances, never installed in ``sys.modules``.
 
-The checks below use CPU tensors: `supports` reads shapes, dtypes, strides and
-the page-table row count, never data. The dispatcher tests use the real support
-query and replace only backend execution. Optional GPU imports are isolated to
-private module instances, never installed in `sys.modules`.
-op_tests/test_flydsl_qsa_paged_mqa_logits.py exercises the kernel itself.
+These CPU tests do not claim numerical or GPU dispatch correctness. Real
+public-dispatch/backend comparisons, including strided page-table fallback,
+live in ``op_tests/test_flydsl_qsa_paged_mqa_logits.py``.
 """
 
 import builtins
@@ -172,75 +169,57 @@ def test_a_non_contiguous_q_is_refused(layout):
 
 
 @pytest.mark.parametrize(
-    "geometry, expected_backend",
-    [
-        ({}, "flydsl"),
-        ({"heads": 8}, "triton"),
-        ({"dim": 64}, "triton"),
-        ({"ratio": 2}, "triton"),
-    ],
-    ids=["supported", "8-heads", "dim-64", "ratio-2"],
+    "geometry",
+    [{}, {"heads": 8}, {"dim": 64}, {"ratio": 2}, {"page": 8}],
+    ids=["supported", "8-heads", "dim-64", "ratio-2", "page-8"],
 )
-def test_dispatches_large_prefill_by_kernel_support(
-    dispatcher, monkeypatch, geometry, expected_backend
-):
-    """Exercise the public dispatcher, not just its support-query helper.
+def test_public_capability_uses_backend_geometry(dispatcher, layout, geometry):
+    inputs = _geometry(**geometry)
+    supported = dispatcher.qsa_paged_mqa_logits_supports_flydsl(*inputs)
+    assert supported == layout.supports(*inputs)
 
-    At 257 rows, removing only the _flydsl_scores gate must route the unsupported
-    calls to the wrong backend and fail, while served geometries stay accelerated.
-    """
-    q, cache, _, ratio = _geometry(**geometry)
-    table = torch.zeros(2, TABLE_WIDTH, dtype=torch.int32)
-    token_to_request = torch.zeros(ROWS, dtype=torch.int32)
-    query_positions = torch.arange(ROWS, dtype=torch.int32)
-    context_lens = torch.full((2,), ROWS, dtype=torch.int32)
-    columns = TABLE_WIDTH * cache.shape[1]
-    called = []
 
-    def flydsl_kernel(
-        q,
-        cache,
-        table,
-        requests,
-        positions,
-        contexts,
-        ratio,
-        divisor,
-        logits,
-        visible_groups,
-        row_starts,
-    ):
-        called.append("flydsl")
-        logits.fill_(7)
-        visible_groups.fill_(2)
+def test_public_capability_keeps_strided_page_tables_on_triton(dispatcher, layout):
+    q, cache, table, ratio = _geometry()
+    wider = torch.zeros(table.shape[0], table.shape[1] * 2, dtype=table.dtype)
+    strided = wider[:, ::2]
+    assert strided.shape == table.shape and strided.stride(1) == 2
+    # The backend itself can copy this layout, but the public dispatcher must
+    # retain its narrower policy rather than introducing an implicit copy.
+    assert layout.supports(q, cache, strided, ratio)
+    supported = dispatcher.qsa_paged_mqa_logits_supports_flydsl(
+        q, cache, strided, ratio
+    )
+    assert not supported
 
-    def triton_kernel(*args, **kwargs):
-        called.append("triton")
-        return (
-            torch.full((ROWS, columns), -7.0, dtype=torch.float32),
-            torch.full((ROWS,), 3, dtype=torch.int32),
+
+def test_public_capability_reports_missing_backend(dispatcher, monkeypatch):
+    monkeypatch.setattr(dispatcher, "_HAS_FLYDSL", False)
+    assert not dispatcher.qsa_paged_mqa_logits_supports_flydsl(*_geometry())
+
+
+def test_public_capability_is_not_the_large_prefill_policy(dispatcher):
+    q, cache, table, ratio = _geometry()
+    assert dispatcher.qsa_paged_mqa_logits_supports_flydsl(q[:1], cache, table, ratio)
+
+
+def test_public_dispatch_preserves_backend_buffer_validation(dispatcher):
+    """Meta tensors enter the real wrapper and backend validation without
+    allocating a multi-GiB output or executing a GPU kernel."""
+    q, cache, _, ratio = _geometry()
+    columns = (2**31 - 1) // (ROWS * 4) + 1
+    table = torch.empty(
+        1, -(-columns // cache.shape[1]), dtype=torch.int32, device="meta"
+    )
+    with pytest.raises(ValueError, match="logits exceed"):
+        dispatcher.qsa_paged_mqa_logits(
+            q.to("meta"),
+            cache.to("meta"),
+            table,
+            torch.empty(ROWS, dtype=torch.int32, device="meta"),
+            torch.empty(ROWS, dtype=torch.int32, device="meta"),
+            torch.empty(1, dtype=torch.int32, device="meta"),
+            compress_ratio=ratio,
+            max_columns=columns,
+            allow_flydsl=True,
         )
-
-    monkeypatch.setattr(dispatcher, "qsa_paged_mqa_logits_flydsl", flydsl_kernel)
-    monkeypatch.setattr(dispatcher, "_triton_qsa_paged_mqa_logits", triton_kernel)
-    logits, visible_groups = dispatcher.qsa_paged_mqa_logits(
-        q,
-        cache,
-        table,
-        token_to_request,
-        query_positions,
-        context_lens,
-        compress_ratio=ratio,
-        allow_flydsl=True,
-    )
-
-    assert called == [expected_backend]
-    assert logits.shape == (ROWS, columns)
-    assert logits.dtype == torch.float32
-    assert visible_groups.shape == (ROWS,)
-    assert visible_groups.dtype == torch.int32
-    expected_logit, expected_visible = (
-        (7, 2) if expected_backend == "flydsl" else (-7, 3)
-    )
-    assert torch.all(logits == expected_logit)
-    assert torch.all(visible_groups == expected_visible)

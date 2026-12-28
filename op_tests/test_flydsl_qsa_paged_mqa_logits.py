@@ -17,20 +17,25 @@ Cases cover prefill-sized inputs (the kernel serves > 256 query rows): a fresh
 prefill, chunked prefill against a long cached context, unaligned multi-request
 batches with padded rows, a column count that is not a tile multiple, and int64
 metadata.
+Public-dispatch cases additionally compare real FlyDSL/Triton execution on
+257 rows, including unsupported geometries and a strided page-table view.
 
 Usage:
     python op_tests/test_flydsl_qsa_paged_mqa_logits.py
     python op_tests/test_flydsl_qsa_paged_mqa_logits.py -c chunked_8192
+    python op_tests/test_flydsl_qsa_paged_mqa_logits.py -c --dispatch-case supported strided_page_table
 """
 
 import argparse
+from unittest.mock import patch
 
 import pandas as pd
 import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops import qsa as qsa_ops
 from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
     COMPRESS_RATIO,
     HDIMS,
@@ -58,6 +63,15 @@ CASES = {
     ),
     "multi_req_4x2048": ([(0, 2048)] * 4, 0, 0, False),
     "int64_metadata": ([(1000, 777), (0, 513)], 0, 0, True),
+}
+
+# heads, head dimension, compression ratio, strided page table, expected backend.
+DISPATCH_CASES = {
+    "supported": (4, 128, 4, False, "flydsl"),
+    "strided_page_table": (4, 128, 4, True, "triton"),
+    "8_heads": (8, 128, 4, False, "triton"),
+    "dim_64": (4, 64, 4, False, "triton"),
+    "ratio_2": (4, 128, 2, False, "triton"),
 }
 
 
@@ -116,10 +130,10 @@ def run_torch(q, k, page_table, token_to_request, columns, divisor):
         if rows.numel() == 0:
             continue
         pages = page_table[r].long().clamp(min=0)
-        kr = k[pages, :, 0, :].reshape(-1, HDIMS)[:columns].float()
+        kr = k[pages, :, 0, :].reshape(-1, q.shape[2])[:columns].float()
         qr = q[rows].float()
         acc = torch.zeros(rows.numel(), columns, dtype=dtypes.fp32)
-        for h in range(Q_HEADS):
+        for h in range(q.shape[1]):
             acc += (qr[:, h, :] @ kr.T).relu()
         out[rows] = acc / divisor
     return out
@@ -176,7 +190,7 @@ def test_qsa_paged_mqa_logits(case):
 
     live = int(ref_visible.sum().item())
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "rows": rows,
         "columns": columns,
         "flydsl us": us,
@@ -186,10 +200,116 @@ def test_qsa_paged_mqa_logits(case):
     }
 
 
+@benchmark()
+def test_public_scorer_dispatch(case):
+    """Real 257-row public calls, including the consumer-visible stride policy.
+
+    Route observation wraps the real backends; no output is fabricated. Timing
+    runs without instrumentation and both candidates are checked against torch.
+    """
+    heads, dim, ratio, strided_table, expected_backend = DISPATCH_CASES[case]
+    torch.manual_seed(42)
+    rows, context, page = 257, 385, 16
+    width = -(-(context // ratio) // page) + 1
+    q = torch.randn(rows, heads, dim, dtype=dtypes.bf16)
+    k = torch.randn(width, page, 1, dim, dtype=dtypes.bf16)
+    page_table = torch.arange(width, dtype=dtypes.i32)[None, :]
+    if strided_table:
+        backing = torch.full((1, 2 * width), -1, dtype=dtypes.i32)
+        backing[:, ::2] = page_table
+        page_table = backing[:, ::2]
+        assert page_table.stride(1) == 2
+    token_to_request = torch.zeros(rows, dtype=dtypes.i32)
+    query_positions = torch.arange(context - rows, context, dtype=dtypes.i32)
+    context_lens = torch.tensor([context], dtype=dtypes.i32)
+    ref_visible = (query_positions + 1) // ratio
+    columns = int(ref_visible.max().item()) + 3
+    # Deliberately not sqrt(dim): cover the caller's custom divisor contract.
+    divisor = 7.0
+    row_starts = torch.full((rows,), -7, dtype=dtypes.i32)
+
+    assert qsa_ops.qsa_paged_mqa_logits_supports_flydsl(q, k, page_table, ratio) == (
+        expected_backend == "flydsl"
+    )
+
+    def launch(allow_flydsl):
+        return qsa_ops.qsa_paged_mqa_logits(
+            q,
+            k,
+            page_table,
+            token_to_request,
+            query_positions,
+            context_lens,
+            compress_ratio=ratio,
+            score_divisor=divisor,
+            max_columns=columns,
+            row_starts=row_starts,
+            allow_flydsl=allow_flydsl,
+        )
+
+    with (
+        patch.object(
+            qsa_ops,
+            "qsa_paged_mqa_logits_flydsl",
+            wraps=qsa_ops.qsa_paged_mqa_logits_flydsl,
+        ) as flydsl,
+        patch.object(
+            qsa_ops,
+            "_triton_qsa_paged_mqa_logits",
+            wraps=qsa_ops._triton_qsa_paged_mqa_logits,
+        ) as triton,
+    ):
+        launch(True)
+        assert flydsl.call_count == int(expected_backend == "flydsl")
+        assert triton.call_count == int(expected_backend == "triton")
+
+    ref = run_torch(q, k, page_table, token_to_request, columns, divisor)
+    mask = torch.arange(columns)[None, :] < ref_visible[:, None]
+    live = int(ref_visible.sum().item())
+    flops = 2 * heads * dim * live
+    nbytes = (q.numel() + k.numel()) * q.element_size() + rows * columns * 4
+    ret = {"gfx": get_gfx_runtime(), "rows": rows, "columns": columns}
+    candidates = {
+        "native": lambda: launch(False),
+        "dispatch": lambda: launch(True),
+    }
+    native_logits = None
+    for name, candidate in candidates.items():
+        row_starts.fill_(-7)
+        (logits, visible), us = run_perftest(candidate)
+        assert logits.shape == (rows, columns) and logits.dtype == dtypes.fp32
+        assert torch.equal(visible, ref_visible), f"{case}/{name}: visibility"
+        assert bool((row_starts == 0).all()), f"{case}/{name}: row_starts"
+        err = checkAllclose(
+            ref, logits, rtol=1e-3, atol=1e-3, mask=mask, msg=f"{case}/{name}"
+        )
+        assert err == 0, f"{case}/{name}: logits mismatch ratio {err}"
+        if name == "native":
+            native_logits = logits
+        else:
+            backend_err = checkAllclose(
+                native_logits,
+                logits,
+                rtol=1e-3,
+                atol=1e-3,
+                mask=mask,
+                msg=f"{case}: dispatch vs native",
+            )
+            assert backend_err == 0, f"{case}: dispatch differs from native"
+            ret["dispatch vs native max abs"] = float(
+                (logits[mask] - native_logits[mask]).abs().max().item()
+            )
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "qsa_paged_mqa_logits_flydsl unsupported on %s; skipping", get_gfx()
+            "qsa_paged_mqa_logits_flydsl unsupported on %s; skipping", get_gfx_runtime()
         )
         return
 
@@ -206,12 +326,27 @@ def main():
         default=list(CASES),
         help="input cases to run",
     )
+    parser.add_argument(
+        "--dispatch-case",
+        type=str,
+        nargs="*",
+        choices=list(DISPATCH_CASES),
+        default=list(DISPATCH_CASES),
+        help="257-row public-dispatch layouts to compare with native Triton",
+    )
     args = parser.parse_args()
 
     df = pd.DataFrame([test_qsa_paged_mqa_logits(case) for case in args.case])
     aiter.logger.info(
         "qsa_paged_mqa_logits_flydsl summary (markdown):\n%s",
         df.to_markdown(index=False),
+    )
+    dispatch_df = pd.DataFrame(
+        [test_public_scorer_dispatch(case) for case in args.dispatch_case]
+    )
+    aiter.logger.info(
+        "qsa public dispatch summary (markdown):\n%s",
+        dispatch_df.to_markdown(index=False),
     )
 
 

@@ -53,6 +53,28 @@ except ImportError:
 DEFAULT_LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
+def qsa_paged_mqa_logits_supports_flydsl(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    compress_ratio: int,
+) -> bool:
+    """Whether the public scorer can use FlyDSL for this input layout.
+
+    This metadata-only query includes backend availability and the dispatcher's
+    unit-column-stride page-table policy. Kernel geometry remains owned by the
+    backend's ``supports`` query and launch validation. It does not check buffer
+    sizes, ``allow_flydsl``, the large-prefill row threshold, or call options
+    such as quantized-key scales and stacked decode, which remain dispatch
+    decisions. CPU tensors may be used to query geometry without a launch.
+    """
+    return (
+        _HAS_FLYDSL
+        and page_table.stride(1) == 1
+        and _flydsl_scores(q, compressed_k_cache, page_table, compress_ratio)
+    )
+
+
 def qsa_paged_mqa_logits(
     q: torch.Tensor,
     compressed_k_cache: torch.Tensor,
@@ -71,18 +93,20 @@ def qsa_paged_mqa_logits(
     """Score compressed key groups.
 
     Dispatches to the FlyDSL MFMA scorer for large prefill batches when
-    ``allow_flydsl`` is set and FlyDSL is available, otherwise falls through
-    to the triton wrapper.
+    ``allow_flydsl`` is set and the public capability query accepts the layout,
+    otherwise falls through to the triton wrapper. Non-unit column strides in
+    ``page_table`` retain their Triton fallback rather than adding a FlyDSL copy.
 
     FP8 / MXFP4 keys (with ``compressed_k_scale``) and ``stacked_decode`` are
     triton only.
     """
     if (
         allow_flydsl
-        and _HAS_FLYDSL
         and compressed_k_scale is None
         and q.shape[0] > 256
-        and _flydsl_scores(q, compressed_k_cache, page_table, compress_ratio)
+        and qsa_paged_mqa_logits_supports_flydsl(
+            q, compressed_k_cache, page_table, compress_ratio
+        )
     ):
         divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
         columns = page_table.shape[1] * compressed_k_cache.shape[1]
@@ -282,6 +306,7 @@ __all__ = [
     "qsa_cache_row_layout",
     "qsa_expand_block_indices",
     "qsa_paged_mqa_logits",
+    "qsa_paged_mqa_logits_supports_flydsl",
     "qsa_select_paged_tokens",
     "qsa_sparse_paged_gqa",
     "qsa_sparse_prefill",
