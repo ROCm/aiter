@@ -119,10 +119,11 @@ class MegaKernel:
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
         if t.get("m31_decode"):
-            # Leave one 64-CTA ticket group free on the 256-CU part.
-            # The full resident grid can stall when another stream runs.
-            # Size all gates and generation counters for the launch grid.
-            self.workers = min(self.workers, 448)
+            # The shared projections use the last CTAs of the grid.
+            # At 448 CTAs a concurrent attention/FFN stream could delay
+            # some of them past the shared and reduce waits. Leave two
+            # 64-CTA ticket groups free on the 256-CU part.
+            self.workers = min(self.workers, 384)
         # Per-call switch for in-process A/B against the staged path. All
         # ranks must flip it together (the paths share no protocol state).
         self.enabled = True
@@ -169,7 +170,7 @@ class MegaKernel:
         a step of ``tokens`` local tokens."""
         n_sh, m_sh, hidden = shared_experts.output.shape
         inter = shared_experts.a2.shape[-1]
-        tn = self._shared_tile(hidden, inter, tokens)[1]
+        tn = self._shared_tile(hidden, inter, tokens, n_sh)[1]
         return (
             1 <= n_sh <= SH_MAX_EXPERTS
             and m_sh == tokens
@@ -179,11 +180,15 @@ class MegaKernel:
             and hidden % tn == 0
         )
 
-    def _shared_tile(self, hidden, inter, tokens) -> tuple:
+    def _shared_tile(self, hidden, inter, tokens, experts) -> tuple:
         """The shared GEMMs' tile for a step of ``tokens`` local tokens."""
         slots_tokens = 0 if self.layout == "compact" else max(1, int(tokens))
         return shared_tile(
-            int(hidden), int(inter), slots_tokens, self.config.experts_per_rank
+            int(hidden),
+            int(inter),
+            slots_tokens,
+            self.config.experts_per_rank,
+            m31_decode=bool(self.tile.get("m31_decode") and experts == 1),
         )
 
     def _bound(self, recv_token_bound) -> int:
@@ -228,7 +233,7 @@ class MegaKernel:
             )
         inter = int(se.a2.shape[-1])
         sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
-        tile = self._shared_tile(self.config.hidden_dim, inter, tokens)
+        tile = self._shared_tile(self.config.hidden_dim, inter, tokens, n_sh)
         return (
             int(n_sh),
             inter,

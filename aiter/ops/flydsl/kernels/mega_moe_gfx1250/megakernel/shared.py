@@ -119,7 +119,12 @@ SU_LINE0 = 1
 
 
 def shared_tile(
-    hidden: int, inter: int, slots_tokens: int = 0, experts_per_rank: int = 0
+    hidden: int,
+    inter: int,
+    slots_tokens: int = 0,
+    experts_per_rank: int = 0,
+    *,
+    m31_decode: bool = False,
 ) -> tuple:
     """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp); for a
     slots step of ``slots_tokens`` tokens (0: not slots) beside
@@ -132,6 +137,12 @@ def shared_tile(
     Against the old tile, 128 x 256 x 128 x 3 x 2 is 1-3 us a layer faster at
     32..512 tokens a rank (DSV4.1 Flash, Kimi-K3), within run-to-run noise.
     """
+    if m31_decode and (hidden, inter) == (6144, 3072) and 0 < slots_tokens <= 128:
+        # One M tile per local FFN. Spread a short step over 48 CTAs.
+        # On longer steps give the routed queue 24 of those CTAs back.
+        if slots_tokens <= 64:
+            return (64, 128, 128, 3, 1)
+        return (128, 128 if slots_tokens <= 92 else 256, 128, 3, 2)
     epr, (lo, hi), tile = SH_SLOTS_TILE.get((hidden, inter), (0, (0, 0), None))
     if lo < slots_tokens <= hi and 0 < experts_per_rank <= epr:
         return tile

@@ -638,7 +638,7 @@ def _check_m31_variants(ctx):
             )
         variants = mk.slots_variants(config(8, 16384))
         check(len(variants) == 4, "EP8 decode interval count")
-        for n, m in ((48, 16), (52, 16), (53, 32), (92, 32), (93, 64), (120, 64)):
+        for n, m in ((44, 16), (45, 32), (48, 32), (92, 32), (93, 64), (120, 64)):
             (t,) = [t for lo, hi, t in variants if lo < n * 8 <= hi]
             check(t["tile_m"] == m and t.get("m31_decode"), f"EP8 at {n}")
             check((t["tile_n2"], t["tile_k2"]) == (256, 256), "EP8 GEMM2")
@@ -646,12 +646,15 @@ def _check_m31_variants(ctx):
         # A receive bound of 8 * 120 can be concentrated on one rank.
         # The direct shared schedule must cover both projections, even
         # when the local tile changes at 64 or 256 tokens.
-        for tokens in (1, 48, 64, 65, 120, 256, 257, 480, 960):
-            tile = sh.shared_tile(6144, 3072, tokens, 16)
+        for tokens in (1, 48, 64, 65, 92, 93, 120, 128, 129, 256, 257, 480, 960):
+            tile = sh.shared_tile(6144, 3072, tokens, 16, m31_decode=True)
             ctas, direct = sh.shared_set(
                 6144, 3072, 8, tokens, 1, tile, m31_decode=True
             )
             items = -(-tokens // tile[0]) * (6144 // tile[1])
+            if tokens <= 128:
+                check(tile[0] >= tokens, "shared weights should be read once")
+                check(ctas == (48 if tokens <= 92 else 24), "shared CTA count")
             if direct:
                 check(ctas >= items, f"missing shared tiles at {tokens}")
                 check(ctas % sh.NXCC == 0, "partial shared CTA group")

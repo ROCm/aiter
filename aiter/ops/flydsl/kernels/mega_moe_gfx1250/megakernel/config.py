@@ -103,11 +103,8 @@ def _m31_recipe(config) -> bool:
     no local input still serves the same receive bound as its peers.
     """
     geo = config.geometry
-    if (
-        (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
-        != (6144, 3072, 128, 4)
-        or config.combine_quant != "none"
-    ):
+    shape = (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+    if shape != (6144, 3072, 128, 4) or config.combine_quant != "none":
         return False
     from aiter import ActivationType
 
@@ -514,7 +511,7 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         tile["weight_th"] = (1, 1)
     if not placed and max_tokens_per_rank <= M31_DECODE_TOKENS and _m31_decode(config):
         # With 16 experts per rank, 24 down tiles per expert keep more
-        # CTAs busy than 12 wide tiles. Keep the existing M16/32/64 cuts.
+        # CTAs busy than 12 wide tiles.
         tile.update(tile_n2=256, tile_k2=256, num_buffers2=3, m31_decode=True)
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
@@ -745,10 +742,11 @@ def slots_variants(config) -> list:
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
     if not placed and _m31_decode(config):
-        # Split the last M64 interval at 120 tokens per rank. The
-        # application can construct one instance for a much larger max.
+        # At 48 tokens per rank a hot expert can already fill an M16
+        # tile twice. Switch to M32 above 11 mean rows per expert.
+        # Split M64 at 120 tokens per rank even on a larger instance.
         rows = M31_DECODE_TOKENS * config.topk // config.experts_per_rank
-        steps = (*steps[:-1], (rows, 64), steps[-1])
+        steps = ((11, 16), (23, 32), (rows, 64), (None, 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.
