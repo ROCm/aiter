@@ -360,18 +360,14 @@ def drop_shallow_buffers(shape, configs, spec, backend):
 
 
 def num_tiles(shape, config, spec, backend):
-    """Workgroups that do work: batch x M tiles x N tiles x CTAs per tile x K splits."""
+    """Workgroups that do work: batch x M tiles x N tiles x K splits, with the tiles of one CTA."""
     block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M", 1))
     block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N", 1))
-    ctas_m, ctas_n = 1, 1
     if spec.cta_split is not None:
-        # BLOCK_SIZE_M/N is the tile of a cluster of CTAs
+        # BLOCK_SIZE_M/N is the tile of a cluster of CTAs. With CTAS_M/N it is the tile of one CTA.
         ctas_m, ctas_n = spec.cta_split(config)
-    elif backend == "gluon" and "CTAS_M" in config:
-        # BLOCK_SIZE_M/N is the tile of one CTA: the wrapper multiplies it by CTAS_M/N
-        ctas_m, ctas_n = config["CTAS_M"], config.get("CTAS_N", 1)
-        block_m, block_n = block_m * ctas_m, block_n * ctas_n
-    tiles = cdiv(shape["M"], block_m) * cdiv(shape["N"], block_n) * ctas_m * ctas_n
+        block_m, block_n = block_m // ctas_m, block_n // ctas_n
+    tiles = cdiv(shape["M"], block_m) * cdiv(shape["N"], block_n)
     return shape.get("B", 1) * tiles * split_count(shape, config, spec, backend)
 
 
