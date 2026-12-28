@@ -194,6 +194,18 @@ KNOWN = (
         triage="port",
     ),
     Known(
+        "FHMoE on FlyDSL rows under another block_size_M (5.28)",
+        frozenset({"fhmoe"}),
+        r"^no segments run kernelName1=flydsl_moe1_"
+        r"(afp4_wfp4|afp8_wfp4|afp8_wfp8)_\S+, "
+        r"kernelName2=(flydsl_moe2_layout_|moe_ck2stages_|opus_moe2_|cktile_)",
+        lambda p: p.shared is not None and p.extras.get("block_size_M") is not None,
+        "legacy discards the row (the caller's block_size_M differs from its block_m) "
+        "and runs the FlyDSL heuristic; path fhmoe has no segment for the row's layout, "
+        "CK, Opus or CK-Tile stage 2 to apply the discard checks",
+        triage="port",
+    ),
+    Known(
         "padded a8w4 keys on Opus rows (1h.2)",
         frozenset({"a8w4"}),
         r"^no segments run kernelName1=\S+, kernelName2=opus_moe2_",

@@ -12,8 +12,9 @@ declares (raising where legacy raises), then the `_fused_moe_impl` dispatch with
 FHMoE stages and the selected block size enforced. Legacy runs only FlyDSL 2-stage plans
 and raises on any other; v2 has no other plan for these keys, so it declines them and
 legacy raises. v2 also declines keys legacy runs with the FlyDSL heuristic after
-discarding the tuned row: MXMOE rows, and rows of other families under
-AITER_BYPASS_TUNE_CONFIG (todo 5.28).
+discarding the tuned row: MXMOE rows, a4w4, a8w4 and mxfp8 FlyDSL rows with a
+layout, CK, Opus or CK-Tile stage 2 under another `block_size_M`, and rows of other
+families under AITER_BYPASS_TUNE_CONFIG (todo 5.28).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See

@@ -58,6 +58,7 @@ from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
     _check_reduction_routes,
     _flydsl_mxfp4_layout_is_compatible,
+    _flydsl_sort_bound_family,
     _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
@@ -338,20 +339,6 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
             f"activation {activation}: the bf16 operand preparation "
             "supports only Swiglu and SiTUv2; using default heuristics"
         )
-    # The sort runs with the caller's block size, which is not in the row key; stage 2
-    # rejects a sorting layout other than the row's.
-    block_size_M = p.extras.get("block_size_M")
-    row_block_m = row.get("block_m", BLOCK_SIZE_M)
-    if (
-        kn1.startswith("flydsl_moe1_abf16_wfp4_")
-        and block_size_M is not None
-        and int(block_size_M) != int(row_block_m)
-    ):
-        return RowRejection(
-            f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
-            f"{block_size_M} differs from the row's block_m={row_block_m}; "
-            "using default heuristics"
-        )
     # The row key has no gate_mode: a row tuned for one gate/up layout would read the
     # other's w1 rows. fp8 activations only, as in legacy.
     layout_family, layout_mismatch = None, None
@@ -369,6 +356,23 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
         return RowRejection(
             f"[fused_moe] discarding {layout_family} tuned config for "
             f"{p.log_keys()}: {layout_mismatch}; using default heuristics"
+        )
+    # The sort runs with the caller's block size, which is not in the row key, while
+    # the kernels take their tile from the row's names. A dedicated table keeps its
+    # exact-row check.
+    sort_family = _flydsl_sort_bound_family(kn1)
+    block_size_M = p.extras.get("block_size_M")
+    row_block_m = row.get("block_m", BLOCK_SIZE_M)
+    if (
+        sort_family
+        and p.extras.get("tuned_table") is None
+        and block_size_M is not None
+        and int(block_size_M) != int(row_block_m)
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding {sort_family} FlyDSL tuned config: block_size_M="
+            f"{block_size_M} differs from the row's block_m={row_block_m}; "
+            "using default heuristics"
         )
     if p.extras.get("disable_inline_sort") and inline:
         return RowRejection("[fused_moe] discarding tuned inline-sort config")

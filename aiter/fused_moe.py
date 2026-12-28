@@ -115,6 +115,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
+    _flydsl_sort_bound_family,
     _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
@@ -4821,6 +4822,7 @@ def get_2stage_cfgs(
                 layout_mismatch = _opus_a8w4_stage1_layout_mismatch(
                     gate_mode, gate_up_interleave
                 )
+        sort_family = _flydsl_sort_bound_family(kn1)
         if opus_weights_shuffled is None:
             opus_weights_shuffled = is_shuffled
         if has_opus and not opus_weights_shuffled:
@@ -4895,28 +4897,31 @@ def get_2stage_cfgs(
                 f"activation {activation}: the bf16 operand preparation "
                 "supports only Swiglu and SiTUv2; using default heuristics"
             )
-        elif (
-            kn1.startswith("flydsl_moe1_abf16_wfp4_")
-            and block_size_M is not None
-            and int(block_size_M) != int(cfg["block_m"])
-        ):
-            # moe_sorting runs with the caller's block_size_M, which is not part of
-            # the row key. Stage 1 takes its tile from the kernel name and checks
-            # nothing; stage 2 then raises "sorting layout mismatch". CK-Tile gets
-            # block_m at call time, so these calls keep the route they had without
-            # a row. The a16w4 prefix leaves a16w16 rows to their ValueError guard.
-            logger.warning(
-                f"[fused_moe] discarding a16w4 FlyDSL tuned config: block_size_M="
-                f"{block_size_M} differs from the row's block_m={cfg['block_m']}; "
-                "using default heuristics"
-            )
-            cfg = None
         elif layout_mismatch:
             # The row key has no gate_mode: a row tuned for one gate/up layout
             # would read the other's w1 rows.
             logger.warning(
                 f"[fused_moe] discarding {layout_family} tuned config for {keys}: "
                 f"{layout_mismatch}; using default heuristics"
+            )
+            cfg = None
+        elif (
+            sort_family
+            and config_file is None
+            and block_size_M is not None
+            and int(block_size_M) != int(cfg["block_m"])
+        ):
+            # moe_sorting runs with the caller's block_size_M, which is not part of
+            # the row key, while the FlyDSL kernels take their tile from the kernel
+            # name: a16w4 stage 1 and FlyDSL stage 2 raise "sorting layout
+            # mismatch", an Opus stage 2 launches with the row's sort block, and the
+            # other stage 1 kernels check nothing. These calls keep the route they
+            # had without a row. The dedicated FHMoE table (config_file) keeps its
+            # exact-row check.
+            logger.warning(
+                f"[fused_moe] discarding {sort_family} FlyDSL tuned config: block_size_M="
+                f"{block_size_M} differs from the row's block_m={cfg['block_m']}; "
+                "using default heuristics"
             )
             cfg = None
         elif _disable_inline_sort and _is_inline_sort_cfg(kn1, kn2):

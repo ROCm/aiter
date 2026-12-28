@@ -2925,6 +2925,238 @@ def test_a16w4_flydsl_rows_discarded_as_legacy(monkeypatch):
         assert warning in warnings[0], (kwargs, warnings)
 
 
+def _sort_bound_row(block_m, kernel1, kernel2):
+    return {
+        "block_m": block_m,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": kernel1,
+        "kernelName2": kernel2,
+    }
+
+
+def _sort_bound_discard(family, block_size_M, block_m):
+    return (
+        f"[fused_moe] discarding {family} FlyDSL tuned config: block_size_M="
+        f"{block_size_M} differs from the row's block_m={block_m}; using default "
+        "heuristics"
+    )
+
+
+@pytest.mark.parametrize("name", ["a4w4", "a8w4", "a8w4-opus", "a16wi4", "mxfp8"])
+def test_flydsl_sort_bound_rows_discarded_as_legacy(monkeypatch, name):
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a4w4, a8w4, a16wi4, mxfp8
+    from aiter.moev2.segments import base
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    # Shipped rows whose kernels take their tile from the name, the path and problem of
+    # the call that reads them, and the untuned tile an M=8192 call sorts with without
+    # the row: an override equal to it runs as it did before the row. The mxfp8 row
+    # spells its fp8 output in the stage-1 name, as v2's table does.
+    interleaved = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
+    path, problem, row, tile = {
+        "a4w4": (
+            a4w4,
+            functools.partial(
+                _a4w4_problem, shape=(2048, 512, 256, 8), is_shuffled=True
+            ),
+            _sort_bound_row(
+                64,
+                "flydsl_moe1_afp4_wfp4_bf16_t64x128x256_w4_bnt0_fp4",
+                "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x256_reduce_sbm64",
+            ),
+            128,
+        ),
+        "a8w4": (
+            a8w4,
+            functools.partial(_a8w4_problem, **interleaved),
+            _sort_bound_row(
+                64,
+                "flydsl_moe1_afp8_wfp4_bf16_t64x256x256_w3_gui_fp8",
+                "flydsl_moe2_afp8_wfp4_bf16_t64x256x256_atomic_bnt2_persist",
+            ),
+            128,
+        ),
+        "a8w4-opus": (
+            a8w4,
+            functools.partial(_a8w4_problem, **interleaved),
+            _sort_bound_row(
+                32,
+                "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_fp8",
+                "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b3_ws2",
+            ),
+            128,
+        ),
+        "a16wi4": (
+            a16wi4,
+            _a16wi4_problem,
+            _sort_bound_row(
+                64,
+                "flydsl_moe1_abf16_wint4_bf16_t64x128x128_bnt0",
+                "flydsl_moe2_abf16_wint4_bf16_t64x128x128_atomic",
+            ),
+            32,
+        ),
+        "mxfp8": (
+            mxfp8,
+            functools.partial(_mxfp8_problem, **interleaved),
+            _sort_bound_row(
+                64,
+                "flydsl_moe1_afp8_wfp8_bf16_t64x128x256_w4_gui_fp8",
+                "flydsl_moe2_layout_afp8_wfp8_bf16_t64x128x128_atomic_nt_sbm64",
+            ),
+            128,
+        ),
+    }[name]
+    family = name.split("-")[0]
+    other = next(b for b in (32, 64, 128) if b not in (row["block_m"], tile))
+    monkeypatch.setattr(legacy, "_untuned_flydsl_reported", set())
+    monkeypatch.setattr(base, "_untuned_reported", set())
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+
+        def resolve(block_size_M, with_row=True):
+            args, kwargs = problem(token=8192, block_size_M=block_size_M).legacy_key()
+            p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+            _both_read(monkeypatch, ({tuned.exact_key(p): row} if with_row else {}, {}))
+            return _legacy_and_v2(path, args, kwargs)
+
+        for block_size_M in (None, row["block_m"], tile, other):
+            (ref, logs), (v2, v2_logs) = resolve(block_size_M)
+            assert (v2, v2_logs) == (ref, logs), block_size_M
+            discard = _sort_bound_discard(family, block_size_M, row["block_m"])
+            discarded = [m for _, m in logs if "block_size_M=" in m]
+            if block_size_M in (None, row["block_m"]):
+                assert not discarded, block_size_M
+                stage1 = ref["stage1"]["kw"]["kernelName"]
+                assert (stage1, ref["block_m"]) == (row["kernelName1"], row["block_m"])
+            else:
+                assert discarded == [discard], block_size_M
+                (no_row, _), _ = resolve(block_size_M, with_row=False)
+                assert ref == no_row, block_size_M
+                assert ref["block_m"] == tile, block_size_M
+
+
+def test_flydsl_sort_bound_discard_leaves_other_rows_as_legacy(monkeypatch):
+    """The dedicated FHMoE table keeps its exact-row check (FHMoE raises at the call),
+    a main-table FHMoE call discards as a `fused_moe` call does (path fhmoe declines
+    rows of a stage 2 it has no segment for, a known decline), the gfx942 a8w4
+    ("_g942") rows keep their stage-2 error, and a call with the other gate/up layout
+    logs the layout discard alone."""
+    from moe_dispatch import arch_sim, keys, known_declines
+    from moe_dispatch.differential import compare_fhmoe, legacy_fhmoe, v2_decline
+
+    from aiter.moev2 import paths
+    from aiter.moev2.segments.flydsl import _flydsl_sort_bound_family
+    from aiter.moev2.segments.mxfp4 import mxfp4_row_rejection
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    (fhmoe,) = [p for p in paths.registered().values() if p.entry == "fhmoe"]
+    interleaved = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        # The dedicated table's a8w4 row at M=1 (block_m 32) under block_size_M=64.
+        key = next(
+            k
+            for k in keys.fhmoe_keys(gfx, cu_num, dtypes.fp8)
+            if k.args[:2] == (1, 7168)
+        )
+        key = dataclasses.replace(
+            key, kwargs=tuple(sorted({**key.call_kwargs(), "block_size_M": 64}.items()))
+        )
+        assert compare_fhmoe(fhmoe, key) == ("claimed", None)
+        ref, logs = legacy_fhmoe(key)
+        assert ref["block_m"] == 32 and not [m for _, m in logs if "block_size_M=" in m]
+        # A main-table FHMoE call: the row of a plain FlyDSL stage 2 is discarded.
+        row = _sort_bound_row(
+            32,
+            "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w4_gui_kw4_fp8",
+            "flydsl_moe2_afp8_wfp4_bf16_t32x256x128_atomic",
+        )
+        for block_size_M in (32, 128):
+            p = _a8w4_problem(token=8192, block_size_M=block_size_M, **interleaved)
+            args, kwargs = p.legacy_key()
+            _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+            key = keys.Key("fhmoe", "base", args, tuple(sorted(kwargs.items())))
+            assert compare_fhmoe(fhmoe, key) == ("claimed", None), block_size_M
+            ref, logs = legacy_fhmoe(key)
+            discarded = [m for _, m in logs if "block_size_M=" in m]
+            assert discarded == (
+                [_sort_bound_discard("a8w4", 128, 32)] if block_size_M == 128 else []
+            )
+            assert ref["block_m"] == block_size_M
+        # Rows with a stage 2 no fhmoe segment takes (layout, Opus, CK-Tile): legacy
+        # discards and runs the FlyDSL heuristic, path fhmoe hands the call back.
+        for problem, kernel1, kernel2 in (
+            (
+                _a8w4_problem,
+                "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w3_gui_kw2_fp8",
+                "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x256_atomic_nt_sbm32",
+            ),
+            (
+                _a8w4_problem,
+                "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_fp8",
+                "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b3_ws2",
+            ),
+            (
+                _a8w4_problem,
+                "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8",
+                "cktile_a8w4_bm32",
+            ),
+            (
+                _mxfp8_problem,
+                "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_gui_xcd4_kw2_fp8",
+                "flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_reduce_sbm32",
+            ),
+        ):
+            p = problem(token=8192, block_size_M=128, **interleaved)
+            args, kwargs = p.legacy_key()
+            other_row = _sort_bound_row(32, kernel1, kernel2)
+            _both_read(monkeypatch, ({tuned.exact_key(p): other_row}, {}))
+            key = keys.Key("fhmoe", "base", args, tuple(sorted(kwargs.items())))
+            assert compare_fhmoe(fhmoe, key) == ("declined", None), kernel2
+            ref, logs = legacy_fhmoe(key)
+            family = _flydsl_sort_bound_family(kernel1)
+            assert [m for _, m in logs if "block_size_M=" in m] == [
+                _sort_bound_discard(family, 128, 32)
+            ], kernel2
+            assert ref["block_m"] == 128, kernel2
+            declined, reason = v2_decline(fhmoe, key, fhmoe=True)
+            entry = known_declines.find("fhmoe", declined, reason or "")
+            assert entry is not None, reason
+            assert (
+                entry.name == "FHMoE on FlyDSL rows under another block_size_M (5.28)"
+            )
+        # Gate and up separated: the layout discard comes first, alone (legacy then
+        # raises, having no kernel for these weights).
+        p = _a8w4_problem(token=8192, block_size_M=128)
+        args, kwargs = p.legacy_key()
+        _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+        legacy.get_2stage_cfgs.cache_clear()
+        ref, logs = _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+        discards = [m for _, m in logs if "discarding" in m]
+        assert len(discards) == 1 and "gate/up weights" in discards[0], discards
+        assert "error" in ref
+        assert "gate/up weights" in mxfp4_row_rejection(p, row).warning
+    g942 = _sort_bound_row(
+        16,
+        "flydsl_moe1_afp8_wfp4_bf16_t16x32x256_g942_kw2_qi",
+        "flydsl_moe2_abf16_wfp4_bf16_t16x256x128_atomic_bnt2_persist",
+    )
+    assert _flydsl_sort_bound_family(g942["kernelName1"]) is None
+    assert _flydsl_sort_bound_family(row["kernelName1"]) == "a8w4"
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        p = _a8w4_problem(ActivationType.Situv2, arch=gfx, block_size_M=32, token=1)
+        assert mxfp4_row_rejection(p, g942) is None
+        args, kwargs = p.legacy_key()
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        _both_read(monkeypatch, ({tuned.exact_key(p): g942}, {}))
+        legacy.get_2stage_cfgs.cache_clear()
+        ref, logs = _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+        assert not [m for _, m in logs if "discarding" in m], logs
+        assert ref["stage1"]["kw"]["kernelName"] == g942["kernelName1"], ref
+
+
 def test_a4w4_cktile_alias_rows_follow_the_legacy_branch_order(monkeypatch):
     silu = functools.partial(_a4w4_problem, shape=(7168, 512, 256, 8), is_shuffled=True)
     row = {"block_m": 16, "ksplit": 2, "run_1stage": 0}
