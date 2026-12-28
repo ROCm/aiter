@@ -274,9 +274,8 @@ def shuffle_scale_gemm_128row(scales: torch.Tensor) -> torch.Tensor:
     padded = torch.nn.functional.pad(
         scales.view(torch.uint8), (0, 0, 0, (-rows) % 128), value=0x7F
     )
-    stripes = padded.shape[0] // 128
-    shuffled = padded.view(stripes, 4, 32, groups // 4, 4).permute(0, 3, 2, 1, 4)
-    return shuffled.reshape(stripes, groups * 128).view(scales.dtype)
+    shuffled = shuffle_scale_batched(padded, scale_k_width=4, preshuffle_factor=128)
+    return shuffled.view(scales.dtype)
 
 
 # --- MoE MX scales (a8w4 / a8w8 / a16w4 / a4w4) ---

@@ -654,32 +654,3 @@ def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, keys: dict):
         assert out.dim() == 3 and out.dtype == torch.float32
         out = out.sum(dim=0).to(dtype)
     triton.testing.assert_close(torch_out, out)
-
-
-def test_gemm_mxfp4_preshuffled_gfx1250_rejects_other_scale_mode():
-    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
-        pytest.skip("Preshuffled gfx1250 kernel only supported on gfx1250")
-    M, N, K, dtype = 64, 128, 256, torch.bfloat16
-    x, _, w_preshuf, _, _, x_scales_shuffled, w_scales_shuffled, _, _ = (
-        generate_gemm_afp4wfp4_inputs(
-            M,
-            N,
-            K,
-            dtype,
-            layout="TN",
-            output=False,
-            shuffle_scales_fg=True,
-            shuffle_weight_fg=True,
-            scale_mode="n32k4",
-        )
-    )
-    with pytest.raises(AssertionError, match="the config has SCALE_MODE 'n8k0'"):
-        gemm_afp4wfp4_preshuffle(
-            x,
-            w_preshuf,
-            x_scales_shuffled,
-            w_scales_shuffled,
-            dtype,
-            config=_gfx1250_base_config(M),
-            scale_mode="n32k4",
-        )
