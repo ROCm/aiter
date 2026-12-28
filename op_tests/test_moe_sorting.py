@@ -1408,6 +1408,14 @@ def test_moe_sorting_flydsl_concurrent_graph_replay(
             )
         attempt += 1
         torch.cuda.synchronize()
+        # Poison every captured output before each replay, as the contention
+        # test does: each block of the multiphase sort writes only its own range,
+        # so without this a replay that dropped writes would leave the previous
+        # attempt's correct values in place and still pass the exact compare.
+        for outs in captured_outs:
+            for out in outs:
+                for t in out:
+                    t.fill_(-7) if t.dtype == dtypes.i32 else t.fill_(float("nan"))
         torch.cuda._sleep(spin_cycles)  # keeps the gate pending while both queue
         gate.record()
         for stream, graph in zip(streams, graphs):
