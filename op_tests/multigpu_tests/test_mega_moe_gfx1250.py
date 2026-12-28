@@ -586,6 +586,7 @@ def _check_m31_variants(ctx):
 
     from aiter import ActivationType
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import shared as sh
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import (
         MegaMoEConfig,
         MegaMoEGeometry,
@@ -636,6 +637,24 @@ def _check_m31_variants(ctx):
             check(t["tile_m"] == m and t.get("m31_decode"), f"EP8 at {n}")
             check((t["tile_n2"], t["tile_k2"]) == (256, 256), "EP8 GEMM2")
         check(not variants[-1][2].get("m31_decode"), "EP8 above 120")
+        # A receive bound of 8 * 120 can be concentrated on one rank.
+        # The direct shared schedule must cover both projections, even
+        # when the local tile changes at 64 or 256 tokens.
+        for tokens in (1, 48, 64, 65, 120, 256, 257, 480, 960):
+            tile = sh.shared_tile(6144, 3072, tokens, 16)
+            ctas, direct = sh.shared_set(
+                6144, 3072, 8, tokens, 1, tile, m31_decode=True
+            )
+            items = -(-tokens // tile[0]) * (6144 // tile[1])
+            if direct:
+                check(ctas >= items, f"missing shared tiles at {tokens}")
+                check(ctas % sh.NXCC == 0, "partial shared CTA group")
+            else:
+                check(items > sh.SH_CTAS, f"unnecessary claims at {tokens}")
+        check(
+            not sh.shared_set(6144, 3072, 8, 64, 2, tile, m31_decode=True)[1],
+            "paired schedule needs exactly one shared expert",
+        )
     check.settle()
 
 

@@ -14,7 +14,10 @@ dispatch, until its plan is out
 (slots: its plan replica or gate; compact: the rows-landed gate; STREAM has
 no such signal and runs them all) or none is left. Whatever is left the CTAs
 claim once their GEMM items closed: their GEMM2 rows feed the peers, the
-shared outputs only this rank's reduce. A down tile of (expert, m-tile)
+shared outputs only this rank's reduce. For a single M3.1 shared expert
+in decode the reserved CTAs can cover every gate/up tile. Each runs the
+down tile at the same coordinates without either claim loop.
+A down tile of (expert, m-tile)
 waits for that m-tile's gate/up tiles, which every group's CTAs claim before
 any down tile of theirs, and a gate/up tile waits on nothing, so no claim
 order deadlocks. The reduce adds each
@@ -348,6 +351,20 @@ def bind(kc):
                 buffer_store(gen, rsrc_sh, fx.Int32(SH_READY), cache_modifier=SCOPE_DEV)
                 comm_ops.atomic_add_agent(sh_va, fx.Int32(0) - n_sd)
 
+    def pair():
+        """One gate/up tile and the matching down tile per reserved CTA.
+
+        The row's down tiles still wait for all its gate/up columns. Leave
+        extra CTAs free to join the routed queue on a partial last group
+        or an empty source rank.
+        """
+        item = bid - fx.Int32(kc.G - kc.SH_CTAS)
+        if item < n_sd:
+            m = item // fx.Int32(NTU)
+            n = item - m * fx.Int32(NTU)
+            up_item(fx.Int32(0), m, n)
+            down_item(fx.Int32(0), m, n)
+
     def work(pre):
         """Claim and run shared items until none is left (or, ``pre``, the
         plan is out); returns 1 if it stopped for the plan."""
@@ -375,4 +392,5 @@ def bind(kc):
             if cur != gen:
                 spin_fail(SH_SITE)
 
+    kc.sh_pair = pair
     kc.sh_work, kc.sh_wait_done = work, wait_done

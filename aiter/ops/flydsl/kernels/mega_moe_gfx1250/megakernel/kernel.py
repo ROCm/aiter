@@ -346,6 +346,10 @@ def make_megakernel(
     )
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
+    # A single M3.1 shared expert has the same number of gate/up and
+    # down columns. shared_set reserves a resident CTA per gate/up tile.
+    # Keep its matching down tile on the same CTA and skip both claim loops.
+    SH_PAIRED = bool(m31_decode and SE == 1 and SH_PLACE and SH_NCTA and H == 2 * SI)
     sh_kw = {"SE": SE, "RED_SHARED": SE + int(external_add)}
     if SE:
         SH_TM, SH_TN = SH_TILE[0], SH_TILE[1]
@@ -636,6 +640,7 @@ def make_megakernel(
             ("n24", int(NARROW_24), 0),
             ("m31p", int(m31_prefill), 0),
             ("m31d", int(m31_decode), 0),
+            ("shpair", int(SH_PAIRED), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -1142,13 +1147,16 @@ def make_megakernel(
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)
             if const_expr(SE):
-                sh_work = kc.sh_work
+                sh_work, sh_pair = kc.sh_work, kc.sh_pair
                 planned = fx.Int32(0)
                 if const_expr(SH_NCTA):
                     # The shared CTA set runs them first, beside the GEMM
                     # items of the others.
                     if bid >= fx.Int32(G - SH_NCTA):
-                        sh_work(False)
+                        if const_expr(SH_PAIRED):
+                            sh_pair()
+                        else:
+                            sh_work(False)
                         planned = fx.Int32(1)
                 else:
                     # Every CTA but 0 (it lays the plan out) while the plan
@@ -1165,7 +1173,7 @@ def make_megakernel(
                 dispatch_compact.copy_shard(kc)
             n2_done, total_units = protocol.gemm_queue(kc, n_mt)
             protocol.close(kc, n2_done, total_units)
-            if const_expr(SE):
+            if const_expr(SE and not SH_PAIRED):
                 # The shared items left once this CTA's GEMM units closed.
                 sh_work(False)
             protocol.reduce(kc)
