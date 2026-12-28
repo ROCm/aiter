@@ -211,6 +211,28 @@ def test_gemm_ragged_scale_prefetch(M, N, K):
         torch.testing.assert_close(actual, expected, atol=0.01, rtol=1e-2)
 
 
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_gemm_x_offset_past_int32(shuffle):
+    """Read the rows of x that start past 2^31 elements (M * K > 2^31)."""
+    M, N, K = 131073, 256, 16384
+    if torch.cuda.mem_get_info()[0] < 16 * 2**30:
+        pytest.skip("Needs 16 GiB of free device memory.")
+    torch.cuda.empty_cache()
+    x, weight, weight_triton, x_scale, x_scale_shuffled, w_scale, _ = (
+        generate_gemm_a8w8_blockscale_inputs(
+            M, N, K, block_shape[0], block_shape[1], shuffle=shuffle
+        )
+    )
+    impl = gemm_a8w8_blockscale_preshuffle if shuffle else gemm_a8w8_blockscale
+    out = impl(
+        x, weight_triton, x_scale_shuffled, w_scale, torch.bfloat16, backend="triton"
+    )
+    # Row 131072 is the first row whose offset needs more than 31 bits.
+    for rows in (slice(0, 128), slice(M - 256, M)):
+        expected = run_torch(x[rows], weight, x_scale[rows], w_scale)
+        torch.testing.assert_close(out[rows], expected, atol=0.01, rtol=1e-2)
+
+
 def test_legacy_gluon_import_path_warns():
     """The pre-move path still resolves here, but tells callers to move on."""
     legacy = "aiter.ops.triton.gluon.gemm_a8w8_blockscale"
