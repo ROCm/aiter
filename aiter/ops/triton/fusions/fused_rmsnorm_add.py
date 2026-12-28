@@ -15,7 +15,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.fusions.fused_rmsnorm_add import (
 from aiter.ops.triton._triton_kernels.fusions.fused_rmsnorm_add import (
     _triton_fused_rms_kernel,
 )
-from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
 from aiter.ops.triton.utils.config_utils import (
     USE_LRU_CACHE,
     get_config_cu_num,
@@ -76,7 +76,7 @@ def _fused_rmsnorm_add_core(x, weight, epsilon, res1, gemma_norm):
         strides = tuple(t.stride(0) for t in rows)
     BLOCK_N = max(triton.next_power_of_2(N), 32)
 
-    if get_arch() in ("gfx1250", "gfx1250-strict"):
+    if is_tdm_avail():
         config = _get_config(get_arch(), get_config_cu_num(), M, N)
         BLOCK_M, WARPS_N = config["BLOCK_M"], config["WARPS_N"]
         kernel = _gluon_fused_rms_kernel
