@@ -406,15 +406,16 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                     normalized = folded * row_inverse * weights
                     rounded = _bf16_rne_pairs(normalized)
                     store_ps_layer_output(output, offset // 2, rounded.bitcast(fx.Uint32))
-                    rounded_f32 = rounded.to(fx.Float32)
-                    # Independent groups shorten the peak dependency tree.
-                    # The unchanged final positive floor also handles an
-                    # all-NaN group exactly as the previous zero seed.
-                    magnitudes = [fx.absf(rounded_f32[e]) for e in range_constexpr(8)]
+                    # Main Mxfp8Out::exponent rounds the unrounded maximum
+                    # once. Nonnegative BF16 RNE is monotone (CDNA5 ISA
+                    # 7.6), preserving the maximum of rounded magnitudes.
+                    # maxnumf and the final floor retain all-NaN behavior.
+                    magnitudes = [fx.absf(normalized[e]) for e in range_constexpr(8)]
                     peak0 = fx.maxnumf(fx.maxnumf(magnitudes[0], magnitudes[1]), magnitudes[2])
                     peak1 = fx.maxnumf(fx.maxnumf(magnitudes[3], magnitudes[4]), magnitudes[5])
                     peak2 = fx.maxnumf(magnitudes[6], magnitudes[7])
                     peak = fx.maxnumf(fx.maxnumf(peak0, peak1), peak2)
+                    peak = peak.to(fx.BFloat16).to(fx.Float32)
                     peak = fx.maxnumf(peak, peak.shuffle_xor(1, 32))
                     peak = fx.maxnumf(peak, peak.shuffle_xor(2, 32))
                     peak = fx.maxnumf(peak, fx.Float32(1e-10))
