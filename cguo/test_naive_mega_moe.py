@@ -20,7 +20,7 @@ import torch.distributed as dist
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "op_tests", "multigpu_tests"))
 import test_mega_moe_v2 as repo  # noqa: E402
 
-from naive_mega_moe import NaiveMegaMoE  # noqa: E402
+from naive_mega_moe import ST_G2_HEAD, NaiveMegaMoE  # noqa: E402
 
 def network():
     return repo.NETWORKS["v41_flash"]
@@ -115,6 +115,8 @@ def main():
                 again = moe(x, w, ids)
             torch.cuda.synchronize()
             repo._barrier()
+            # A stale queue head can skip work and leave a matching output from a prior call.
+            assert repo._all_ranks(moe.state[ST_G2_HEAD] == 0, device), "GEMM2 queue head was not reset"
             rel_again = repo._rel_l2(again, ref)
             same = repo._all_ranks(torch.equal(again, out), device)
             # 同一参考，但把输入和 GEMM1 输出按 MXFP8 舍入：剩下的差异才是 kernel 自己的误差

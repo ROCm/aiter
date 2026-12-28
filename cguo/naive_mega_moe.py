@@ -15,7 +15,7 @@ combine -- in the phases of small_m::
     GEMM1     864 units (48 M tiles x 18 N tiles),     864 units, workgroup c takes
               per-XCD queues, prefetch + LDS DMA ring   c, c + grid, ...; naive_gemm.gemm
     1 -> 2    one ready count per M tile               same, except in the isolated GEMM benchmark
-    GEMM2     960 units (48 x 20), the epilogue        960 units, naive_gemm.gemm,
+    GEMM2     960 units (48 x 20), the epilogue        960 units, dynamic work queue,
               writes rows back to their source ranks    same epilogue
     combine   ticket; the last workgroup flags every   same protocol (timed to match)
               rank; the last 256 sum the top-k rows
@@ -80,6 +80,7 @@ ST_EPOCH = 0  # the last finished launch; its last workgroup writes it
 ST_PRODUCED = 1  # producer workgroups whose sends have landed
 ST_G1_DONE = 2  # grid barrier for the isolated GEMM benchmark only
 ST_TICKET = 3  # combine tickets
+ST_G2_HEAD = 4  # next GEMM2 unit to claim
 STATE_WORDS = 16
 
 
@@ -160,7 +161,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         incl: fx.Array[fx.Int32, WAVE, 16]  # plan: M tiles of local experts 0..e
         before: fx.Array[fx.Int32, WAVE * npes, 16]  # plan: rows of expert e from source ranks < s
         peer_base: fx.Array[fx.Int64, npes, 16]  # GEMM2 scatter: comb_inp address on each source rank
-        word: fx.Array[fx.Int32, 4, 16]  # one value for the whole workgroup
+        word: fx.Array[fx.Int32, 4, 16]  # M tile count, combine ticket, claimed GEMM2 unit
 
     # Cross-workgroup waits require both workgroups on each gfx950 CU to be resident.
     lds_bytes = dsl_size_of(SharedStorage)
@@ -436,8 +437,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     _store_global_128(dst, value)
 
         def run_gemm(num_tiles, use_a2, a_rows, route, route_wt, a2, a2s):
-            # Each workgroup takes the same round-robin walk over (M tile, N tile).
-            # Specialize the inputs and epilogue for the two GEMM stages.
+            # GEMM1 and the isolated benchmark keep their static round-robin assignment.
             if const_expr(use_a2):
                 n_tiles = N2
                 k = I
@@ -453,7 +453,16 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 a2_t = ptr_buf_tensor(a2, fx.Int32, unit_elems=4)
                 a2s_t = ptr_buf_tensor(a2s, fx.Int8)
 
-            for unit in range(bid, num_tiles * n_tiles, fx.Int32(grid)):
+            def claim_g2(word):
+                # One atomic per workgroup. All waves use the same unit and exit together.
+                if tid == 0:
+                    word[2] = fx.Int32(comm.atomic_add_agent(addr(state) + ST_G2_HEAD * 4, fx.Int32(1)))
+                fx.barrier()
+                return _uniform(word[2])
+
+            dynamic = use_a2 and not local_gemms
+            unit = claim_g2(word) if const_expr(dynamic) else bid
+            while unit < num_tiles * n_tiles:
                 if const_expr(use_a2):
                     ktrace.range_push("g2_unit")
                     if const_expr(local_gemms):
@@ -501,6 +510,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                         comm.fence_agent_release()
                         comm.atomic_add_agent(g1_count_addr(m_tile), fx.Int32(1))
                 ktrace.range_pop()
+                unit = claim_g2(word) if const_expr(dynamic) else unit + grid
 
             if const_expr(use_a2):
                 ktrace.mark("p5_g2_done")
@@ -546,10 +556,11 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     idx = tid + i * BLOCK
                     if idx < E:
                         buf_copy_store(send_cnt_t, idx, fx.Int32(0), cache_modifier=BYPASS)
-                # All GEMM2 readers have retired. Reset every tile used by this plan.
+                # All GEMM2 readers have retired. Reset the tile counts and queue for replay.
                 for m in range(tid, num_tiles, fx.Int32(BLOCK)):
                     buf_copy_store(state_t, STATE_WORDS + m, fx.Int32(0), cache_modifier=BYPASS)
                 if tid == 0:
+                    buf_copy_store(state_t, ST_G2_HEAD, fx.Int32(0), cache_modifier=BYPASS)
                     buf_copy_store(state_t, ST_EPOCH, epoch, cache_modifier=BYPASS)
             first_reducer = grid - reducers
             if ticket >= first_reducer:
