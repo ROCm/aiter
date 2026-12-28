@@ -1503,6 +1503,22 @@ namespace py = pybind11;
           py::arg("cu_seqlens_k_padded") = std::nullopt, \
           py::arg("sink_ptr")            = std::nullopt);
 
+#define MHA_VARLEN_FWD_GFX1201_PYBIND                                                  \
+    m.def("mha_varlen_fwd_gfx1201",                                                    \
+          &aiter::mha_varlen_fwd_gfx1201,                                              \
+          "gfx1201 packed variable-length attention forward, BF16, head size 128.",    \
+          py::arg("q"),                                                                \
+          py::arg("k"),                                                                \
+          py::arg("v"),                                                                \
+          py::arg("out"),                                                              \
+          py::arg("cu_seqlens_q"),                                                     \
+          py::arg("cu_seqlens_k"),                                                     \
+          py::arg("max_seqlen_q"),                                                     \
+          py::arg("max_seqlen_k"),                                                     \
+          py::arg("softmax_scale"),                                                    \
+          py::arg("causal"),                                                           \
+          py::arg("kernel"));
+
 #define MHA_BATCH_PREFILL_PYBIND                       \
     m.def("mha_batch_prefill",                         \
           &aiter::torch_itfs::mha_batch_prefill,       \
