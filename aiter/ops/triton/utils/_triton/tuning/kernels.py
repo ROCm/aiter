@@ -828,7 +828,6 @@ def gemm_a8w8_preshuffle(shape, backend):
     ),
     gluon_candidates={
         "num_stages": [2, 3, 4, 6],  # gfx950 gluon reads it as NUM_STAGES, at least 2
-        "BLOCK_SIZE_K": [128],  # the scale block is 128 wide
     },
     cta_split=num_ctas_cta_split,
 )
