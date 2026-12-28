@@ -420,6 +420,69 @@ def test_splitk_concurrent_graphs(m, n, k, splitK, kernel_name, calls=8, replays
     )
 
 
+def test_blockscale_batch_invariance(n, k):
+    """Check shared FP8 GEMM rows for bitwise equality as M varies at fixed N and K."""
+    torch.manual_seed(352)
+    max_m = 2048
+
+    def quantize(rows, block_rows):
+        blocks = torch.randn(
+            rows // block_rows, block_rows, k // 128, 128, device="cuda"
+        )
+        # Heavy tails expose 16x16 vs 32x32 MFMA rounding differences even
+        # in the 64 rows shared across the tile switch.
+        blocks = blocks * torch.exp(2 * torch.randn_like(blocks))
+        scales = blocks.abs().amax((1, 3)) / torch.finfo(dtypes.fp8).max
+        q = (blocks / scales[:, None, :, None]).to(dtypes.fp8)
+        return q.reshape(rows, k), scales
+
+    x, xs = quantize(max_m, 1)
+    weight, ws = quantize(n, 128)
+
+    def run(m):
+        return aiter.gemm_a8w8_blockscale(
+            x[:m], weight, xs[:m], ws, dtypes.bf16, deterministic=True
+        )
+
+    # Include both sides of the BM=16 -> 32 crossover and partial tiles.
+    full = run(max_m)
+    for m in (1, 8, 16, 24, 64, 65, 96, 128, 144, 145, 152, 256, 512, 1024, 2047):
+        assert torch.equal(
+            run(m).view(torch.int16), full[:m].view(torch.int16)
+        ), f"batch-dependent output: M={m} vs {max_m}, N={n}, K={k}"
+
+    # Keep the same values but give CK non-unit inner strides on both
+    # matrices and scales. The raw weight bytes still encode native FNUZ.
+    def strided(t):
+        buf = torch.empty((*t.shape, 2), device=t.device, dtype=t.dtype)
+        return buf[..., 0].copy_(t)
+
+    actual = aiter.gemm_a8w8_blockscale(
+        strided(x),
+        strided(weight.view(torch.uint8)),
+        strided(xs),
+        strided(ws),
+        deterministic=True,
+    )
+    assert torch.equal(actual.view(torch.int16), full.view(torch.int16))
+
+    # Compare to an independent FP64 reference, without first rounding to BF16.
+    x64 = x.float().double() * xs.double().repeat_interleave(128, 1)
+    w64 = weight.float().double() * ws.double().repeat_interleave(
+        128, 0
+    ).repeat_interleave(128, 1)
+    ref = x64 @ w64.T
+    unsplit = gemm_a8w8_blockscale_ck(
+        x, weight, xs, ws, torch.empty_like(full), splitK=0
+    )
+    err = (full - ref).square().mean().sqrt()
+    baseline = (unsplit - ref).square().mean().sqrt()
+    print(
+        f"batch invariance N={n} K={k}: FP64 RMSE={err.item():.8g}, splitK=0 RMSE={baseline.item():.8g}"
+    )
+    assert err <= baseline
+
+
 def test_splitk_correctness(m=4, n=2112, k=7168, dtype=dtypes.bf16, splitK=1):
     """Verify that splitK > 0 produces the same output as splitK=0 (within fp tolerance).
 
@@ -730,8 +793,12 @@ def main():
     for m, n, k, splitK in [(8, 256, 512, 1), (8, 256, 1024, 2), (32, 512, 2048, 3)]:
         test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
 
+    if get_gfx() == "gfx942":
+        for n, k in ((2048, 3072), (5120, 2048), (1024, 1024)):
+            test_blockscale_batch_invariance(n, k)
+
     if is_mi308x():
-        # Native 80-CU builds have no tuned CK rows, only the default tile.
+        # Native 80-CU builds have no tuned split-K rows; test the default tile.
         test_splitk_deterministic(16, 4096, 2048, 2, "ck", "")
         test_splitk_concurrent_graphs(16, 4096, 2048, 2, "")
     elif get_gfx() in ("gfx942", "gfx950"):

@@ -35,6 +35,44 @@ launches a separate reduction. The workspace must fit in `INT32_MAX` bytes
 (`4 * (1 << splitK) * M * N`). Unsupported CK launches and oversized
 workspaces retain the original atomic path.
 
+## Opt-in batch invariance on gfx942
+
+Repeatability at a fixed M does not guarantee the same bits across M: the
+tuner may change both the number of partitions and the MFMA instruction shape.
+For batch-invariant execution on gfx942, pass the flag on the call itself:
+
+```python
+y = aiter.gemm_a8w8_blockscale(x, weight, x_scale, w_scale, deterministic=True)
+```
+
+This mode requires gfx942, plain weights, FP32 scales with 128x128 weight
+blocks, BF16 output and no `split_k` override. Unsupported configurations
+raise `NotImplementedError`. Both matrices must use `torch.float8_e4m3fnuz`
+or `uint8` views of native FNUZ bytes. Other dtypes raise `TypeError`.
+The op packs strided scales and matrices with non-unit inner strides.
+
+This mode bypasses providers and tuning tables and uses CK with `splitK=0`.
+For every `(N, K)`, it selects the 16x64x256 tile (ID 8) for `M <= 64` and
+the 32x64x256 tile (ID 13) for `M > 64`. Both use 16x16 MFMA and the same
+K accumulation order.
+
+The default `deterministic=False` keeps normal M-dependent dispatch
+regardless of PyTorch's global deterministic setting.
+
+**Performance cost:** Enable `deterministic=True` only when you need bitwise
+equality across batch sizes. On MI300X at `M=16384`, we measured the following
+latencies relative to the default tuned FlyDSL dispatch (median of five runs):
+
+- `(N, K) = (5120, 2048)`: 2.0×
+- `(N, K) = (7168, 2048)`: 2.2×
+- `(N, K) = (2112, 7168)`: 2.1×
+
+The cost depends on the shape and the tuned backend. Benchmark your workload
+before enabling this mode.
+
+Run the split-K and batch-invariance checks without the benchmark sweep:
+`python3 op_tests/test_gemm_a8w8_blockscale.py -m`.
+
 ## More Options
 
 ### FlyDSL blockscale (gfx950, gfx942)
