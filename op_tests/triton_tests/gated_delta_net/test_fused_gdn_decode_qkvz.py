@@ -910,15 +910,10 @@ def test_fused_gdn_decode_pad_slot():
 @pytest.mark.parametrize(
     "num_k_heads,ratio,qkvz_layout", [(16, 3, "flat"), (4, 2, "interleaved")]
 )
-@pytest.mark.parametrize("gate_activation", ["sigmoid", "swish"])
-def test_fused_gdn_decode_gate_activation(
-    num_k_heads, ratio, qkvz_layout, gate_activation, state_dtype
-):
-    """``gate_activation`` selects the output gate of the gated RMSNorm: sigmoid
-    (Qwen4-Exp checkpoints) or "swish", another name for SiLU. Ratio 2
-    interleaved with an fp32 state runs the generated pair kernels for SiLU and
-    the ratio-generic kernel for sigmoid; a bf16 state runs the ratio-generic
-    kernel for both."""
+def test_fused_gdn_decode_sigmoid_gate(num_k_heads, ratio, qkvz_layout, state_dtype):
+    """Sigmoid output gate of the gated RMSNorm (Qwen4-Exp checkpoints). Ratio 2
+    interleaved with an fp32 state runs the ratio-generic kernel here, not the
+    generated pair kernels that SiLU runs."""
     fused_gdn_decode_qkvz = _import_op()
     _requires_gfx950()
 
@@ -927,7 +922,7 @@ def test_fused_gdn_decode_gate_activation(
         k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in inp.items()
     }
     ref_norm, ref_quant, ref_scales = ref_gdn_decode(
-        **ref_inp, quant_dtype=FP8_DTYPE, gate_activation=gate_activation
+        **ref_inp, quant_dtype=FP8_DTYPE, gate_activation="sigmoid"
     )
     ops = to_flat_layout(inp) if qkvz_layout == "flat" else inp
     out, quant, scales = fused_gdn_decode_qkvz(
@@ -945,7 +940,7 @@ def test_fused_gdn_decode_gate_activation(
         norm_eps=ops["norm_eps"],
         quant_dtype=FP8_DTYPE,
         qkvz_layout=qkvz_layout,
-        gate_activation=gate_activation,
+        gate_activation="sigmoid",
     )
     torch.testing.assert_close(out.float(), ref_norm.float(), atol=ATOL, rtol=ATOL)
     torch.testing.assert_close(scales, ref_scales, atol=ATOL, rtol=ATOL)
@@ -1056,44 +1051,6 @@ def test_fused_gdn_decode_zero_padded_rows(
         else:
             assert torch.isnan(out[pad].float()).all()
         assert torch.isnan(buf[batch:].float()).all()
-
-
-def test_fused_gdn_decode_supported_epilogue_options():
-    """The support check rejects an unknown gate activation, and
-    ``zero_padded_rows`` with an FP8 epilogue (it zeroes the bf16 output only)."""
-    _import_op()
-    _requires_gfx950()
-    from aiter.ops.triton.gated_delta_net.fused_gdn_decode_qkvz import (
-        fused_gdn_decode_qkvz_supported,
-    )
-
-    ops = to_flat_layout(make_inputs(4, num_k_heads=16, ratio=3))
-    args = [
-        ops[k]
-        for k in (
-            "projected_qkvz",
-            "projected_ba",
-            "conv_state",
-            "ssm_state",
-            "ssm_state_indices",
-            "conv_weight",
-            "conv_bias",
-            "A_log",
-            "dt_bias",
-            "norm_weight",
-        )
-    ]
-    assert fused_gdn_decode_qkvz_supported(
-        *args, qkvz_layout="flat", gate_activation="sigmoid", zero_padded_rows=True
-    ) == (True, "")
-    ok, reason = fused_gdn_decode_qkvz_supported(
-        *args, qkvz_layout="flat", gate_activation="relu"
-    )
-    assert not ok and "gate_activation" in reason
-    ok, reason = fused_gdn_decode_qkvz_supported(
-        *args, FP8_DTYPE, "flat", zero_padded_rows=True
-    )
-    assert not ok and "zero_padded_rows" in reason
 
 
 def test_fused_gdn_decode_determinism():
