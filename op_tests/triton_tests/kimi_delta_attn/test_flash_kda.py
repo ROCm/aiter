@@ -588,11 +588,14 @@ def test_only_big_u_leaves_fp16_range(gluon):
 def test_large_incoming_state_in_place_triton(lens):
     """The Triton K2 on a paged cache it reads and writes in place. The scaled
     redo is a second launch that starts from the incoming state, so the first
-    launch must leave that state in the cache when it overflows."""
+    launch must leave that state in the cache when it overflows. Half the heads
+    start small, so each launch has programs it redoes and programs it skips."""
     H, n = 12, len(lens)
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), H, seed=3)
     args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
-    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+    h0[:, : H // 2] *= 1e6
+    h0[:, H // 2 :] *= 0.1
     cache, indices, _storage = _paged_pool(n, H, h0)
     out = torch.empty_like(v)
     call = {
@@ -618,8 +621,10 @@ def test_large_incoming_state_in_place_triton(lens):
         cu_seqlens=_varlen(lens),
     )
     assert out.isfinite().all()
-    assert rel_err(out, o_gold) < 2e-2
-    assert rel_err(cache[indices], ht_gold) < 2e-2
+    # Each half on its own: the large heads' error would hide the small ones'.
+    for heads in (slice(0, H // 2), slice(H // 2, H)):
+        assert rel_err(out[:, :, heads], o_gold[:, :, heads]) < 2e-2
+        assert rel_err(cache[indices][:, heads], ht_gold[:, heads]) < 2e-2
 
 
 def test_segmented_agrees_with_unsegmented():

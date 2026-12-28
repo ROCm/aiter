@@ -516,11 +516,6 @@ def _flash_kda_segment_kernel(
     i_sh = (pid // n_w).to(tl.int64)
     i_seg, i_h = i_sh // H, i_sh % H
 
-    chunk_base = tl.load(seg_chunk_base + i_seg).to(tl.int64)
-    n_chunks = tl.load(seg_nchunks + i_seg)
-    tok_base = tl.load(seg_tok_base + i_seg).to(tl.int64)
-    tok_end = tl.load(seg_tok_end + i_seg).to(tl.int64)
-
     o_c = tl.arange(0, C)
     o_k1 = tl.arange(0, 64)
     o_k2 = 64 + tl.arange(0, 64)
@@ -538,6 +533,11 @@ def _flash_kda_segment_kernel(
     if ATTEMPT == 1:
         run = tl.load(redo_flags + i_run) != 0
     if run:
+        chunk_base = tl.load(seg_chunk_base + i_seg).to(tl.int64)
+        n_chunks = tl.load(seg_nchunks + i_seg)
+        tok_base = tl.load(seg_tok_base + i_seg).to(tl.int64)
+        tok_end = tl.load(seg_tok_end + i_seg).to(tl.int64)
+
         # The state is [K, W]; K is split into two 64-row halves so each tile
         # is a [64, BW] fp32 register block.
         if INIT_IDENTITY:
