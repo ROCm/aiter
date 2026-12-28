@@ -35,19 +35,27 @@ Per model:
     CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc-per-node 4 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
     CUDA_VISIBLE_DEVICES=4,5 torchrun --nproc-per-node 2 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
     torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py --nb 10   # MI308X-sized grid
-    torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py --models qwen3.5-397b-a17b --time-only
+    torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py --models qwen3.5-397b-a17b --checks time
+
+Every check is graded per row against the fp32 reference (cast back to bf16): each row's relative L2 error must be
+within --row-tol (checkAllclose on the per-row errors), besides the pooled relative L2 within --rtol. A summary
+table (markdown) closes the run.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 
 import mori.shmem as ms
+import pandas as pd
 import torch
 import torch.distributed as dist
 
+import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import checkAllclose
 
 # routed-expert geometries of the Qwen3 / Qwen3.5 MoE families: (model_dim, inter_dim, experts, topk)
 MODELS = {
@@ -67,8 +75,14 @@ def use_model(name):
     MODEL_DIM, INTER_DIM, EXPERTS, TOPK = MODELS[name]
 
 
-BLOCK, FP8_MAX = 128, 240.0
 FP8 = torch.float8_e4m3fnuz
+BLOCK, FP8_MAX = 128, torch.finfo(FP8).max
+CHECKS = ("acc", "edge", "contract", "xcd", "scen", "alt", "wrap", "graph", "time")
+# per-row relative L2 error bound against the fp32 reference: fp8 e4m3 activations and
+# intermediate (2^-4 relative rounding) and the int8 combine give 0.04-0.06 per row (largest
+# 0.056 over EP 4 / 2, all six models); a row missing one of its experts or left unwritten
+# is 0.3-1.0
+ROW_TOL = 0.10
 
 
 # ----------------------------------------------------------------------------- distributed helpers
@@ -122,6 +136,31 @@ def _rel_l2(out, ref):
 
 def _mismatched_rows(a, b):
     return int((a.view(torch.int16) != b.view(torch.int16)).any(dim=-1).sum().item())
+
+
+def _row_check(out, ref, tol, msg):
+    """Grade every row on its own: the relative L2 error of each of this rank's rows against the reference, checked
+    with checkAllclose to be within tol (a pooled error barely moves when one row is wrong). A row whose reference is
+    zero (every slot masked) must be exactly zero. Returns (largest row error over all ranks, every row within tol on
+    every rank)."""
+    err = (out.float() - ref.float()).norm(dim=-1) / ref.float().norm(dim=-1).clamp_min(
+        1e-30
+    )
+    bad = 0
+    if err.numel():
+        bad = checkAllclose(
+            err,
+            torch.zeros_like(err),
+            rtol=0,
+            atol=tol,
+            tol_err_ratio=0,
+            msg=msg,
+            printLog=False,
+        )
+    worst = float(err.max().item()) if err.numel() else 0.0
+    return _reduce_float(worst, out.device, dist.ReduceOp.MAX), _all_true(
+        bad == 0, out.device
+    )
 
 
 # ----------------------------------------------------------------------------- weights, inputs, reference
@@ -283,8 +322,8 @@ def _dist_route(dist_name, n, rank, world, seed, device):
 
 
 def _reference(x, w, ids, ws):
-    """fp32 on the dequantised weights; slots outside [0, experts) and repeats of an earlier slot's expert in the
-    same row contribute nothing."""
+    """fp32 on the dequantised weights, cast back to the operator's bf16; slots outside [0, experts) and repeats of
+    an earlier slot's expert in the same row contribute nothing."""
     w1, s1, w2, s2 = ws
     xf = x.float()
     y = torch.zeros_like(xf)
@@ -307,7 +346,7 @@ def _reference(x, w, ids, ws):
             rows,
             w[rows, slot, None].float() * (a @ _dequant_128x128(w2[e], s2[e]).t()),
         )
-    return y
+    return y.to(torch.bfloat16)
 
 
 def _max_tile_rows(world, nblk):
@@ -423,15 +462,17 @@ def _case(tpr, rank, x, w, ids, pad=0, mask_odd=False, seed=0):
     return xi, wi, ii, real
 
 
-def run_model(args, model, rank, world, device):
-    """The whole suite on one geometry; returns the failed checks."""
+def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
+    """The whole suite on one geometry and operator configuration (token capacity mtpr, kernel family "auto" or
+    "ag35", nb CUs per XCD or None for the device's); appends one summary row per check to results and returns the
+    failed checks."""
     from aiter.ops.flydsl.mega_moe_gfx942_fp8 import MegaMoEGfx942Fp8
 
     use_model(model)
     failures = []
     moe = None
     try:
-        mtpr = args.mtpr
+        kernel = None if kernel == "auto" else kernel
         sets = [_weight_set(args.seed + 17 * i, device) for i in range(2)]
         locs = [_local(ws, rank, world) for ws in sets]
         try:
@@ -443,15 +484,30 @@ def run_model(args, model, rank, world, device):
                 experts=EXPERTS,
                 topk=TOPK,
                 max_tok_per_rank=mtpr,
-                nb=args.nb,
-                kernel=args.kernel,
+                nb=nb,
+                kernel=kernel,
             )
         except ValueError as exc:  # refused on every rank before any collective
             if rank == 0:
                 print(f"[SKIP] {model} EP{world} mtpr={mtpr}: {exc}", flush=True)
             return []
         packs = [moe.prepare_weights(*loc) for loc in locs]
-        stock = _Stock(rank, world, mtpr, device) if not args.no_stock else None
+        stock = _Stock(rank, world, mtpr, device) if "stock" in args.paths else None
+        gfx = get_gfx_runtime()
+
+        def note(tag, label, ok, **metrics):
+            """One row of the summary table; a failed check is also recorded."""
+            row = {
+                "model": model,
+                "EP": world,
+                "mtpr": mtpr,
+                "kernel": moe.config.kernel,
+            }
+            row.update(gfx=gfx, check=tag, case=label, **metrics)
+            row["result"] = "PASS" if ok else "FAIL"
+            results.append(row)
+            if not ok:
+                failures.append(f"{tag} {label}")
 
         def bind(slot, which):
             moe.bind_layer(slot, *packs[which])
@@ -500,7 +556,7 @@ def run_model(args, model, rank, world, device):
         ]
         cases = [c for c in cases if max(c[1]) <= mtpr]
         cache = {}
-        for name, tpr, pad in [] if args.time_only else cases:
+        for name, tpr, pad in cases if "acc" in args.checks else []:
             for which in range(2):
                 bind(which, which)
                 xi, wi, ii, real = _case(tpr, rank, x, w, ids, pad)
@@ -509,6 +565,9 @@ def run_model(args, model, rank, world, device):
                 rows = slice(0, real)
                 ref = _reference(xi[rows], wi[rows], ii[rows], sets[which])
                 rel_ref = _rel_l2(out[rows], ref) if max(tpr) else 0.0
+                row_err, rows_ok = _row_check(
+                    out[rows], ref, args.row_tol, f"[ACC] {name} w{which}"
+                )
                 rel_stock = None
                 # the stock path cannot run a rank with 0 tokens (empty launch grid): compare only when all ranks have rows
                 if stock is not None and not pad and min(tpr) > 0:
@@ -519,6 +578,7 @@ def run_model(args, model, rank, world, device):
                 cache[(name, which)] = (xi, wi, ii, out, real)
                 ok = (
                     rel_ref < args.rtol
+                    and rows_ok
                     and (rel_stock is None or rel_stock < args.rtol)
                     and finite
                 )
@@ -526,14 +586,21 @@ def run_model(args, model, rank, world, device):
                 if rank == 0:
                     print(
                         f"[ACC] {name:10s} w{which} tpr={tpr} pad={pad} relL2_vs_ref={rel_ref:.6f} "
-                        f"relL2_vs_stock={stock_txt} finite={finite} {'PASS' if ok else 'FAIL'}",
+                        f"max_row_err={row_err:.6f} relL2_vs_stock={stock_txt} finite={finite} "
+                        f"{'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
-                if not ok:
-                    failures.append(f"acc {name} w{which}")
+                note(
+                    "ACC",
+                    f"{name} w{which}",
+                    ok,
+                    relL2_ref=rel_ref,
+                    max_row_err=row_err,
+                    relL2_stock=rel_stock,
+                )
 
         # ---- 1b. empty ranks + rank-local -1 slots; skewed routes
-        if not args.time_only:
+        if "edge" in args.checks:
             bind(0, 0)
             edge = [
                 ("empty_ranks+masked", [0, 64, 0, 13, 64, 0, 40, 0][:world], None, True)
@@ -572,24 +639,25 @@ def run_model(args, model, rank, world, device):
                 _barrier()
                 ref = _reference(xi, wi, ii, sets[0])
                 rel_ref = _rel_l2(o1, ref)
+                row_err, rows_ok = _row_check(o1, ref, args.row_tol, f"[EDGE] {name}")
                 same = _all_true(_mismatched_rows(o1, o2) == 0, device)
                 ok = (
                     rel_ref < args.rtol
+                    and rows_ok
                     and same
                     and _all_true(bool(torch.isfinite(o1.float()).all()), device)
                 )
                 if rank == 0:
                     print(
-                        f"[EDGE] {name:20s} tpr={tpr} relL2_vs_ref={rel_ref:.6f} repeat_identical={same} "
-                        f"{'PASS' if ok else 'FAIL'}",
+                        f"[EDGE] {name:20s} tpr={tpr} relL2_vs_ref={rel_ref:.6f} max_row_err={row_err:.6f} "
+                        f"repeat_identical={same} {'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
-                if not ok:
-                    failures.append(f"edge {name}")
+                note("EDGE", name, ok, relL2_ref=rel_ref, max_row_err=row_err)
 
         # real checkpoints hold weight blocks with scales ~1e-30 next to normal ones (Qwen3.5-122B / 397B): the GEMM2
         # running rescale must stay finite
-        if not args.time_only:
+        if "edge" in args.checks:
             w1t, s1t, w2t, s2t = sets[0]
             gt = torch.Generator(device=device).manual_seed(args.seed + 99)
             s1t, s2t = s1t.clone(), s2t.clone()
@@ -600,21 +668,22 @@ def run_model(args, model, rank, world, device):
             xi, wi, ii = _make_inputs(min(64, mtpr), rank, args.seed + 98, device)
             out = moe(xi, wi, ii).clone()
             _barrier()
-            rel_ref = _rel_l2(out, _reference(xi, wi, ii, tiny))
+            ref = _reference(xi, wi, ii, tiny)
+            rel_ref = _rel_l2(out, ref)
+            row_err, rows_ok = _row_check(out, ref, args.row_tol, "[EDGE] tiny_scales")
             finite = _all_true(bool(torch.isfinite(out.float()).all()), device)
-            ok = finite and rel_ref < args.rtol
+            ok = finite and rel_ref < args.rtol and rows_ok
             if rank == 0:
                 print(
-                    f"[EDGE] tiny_scales          relL2_vs_ref={rel_ref:.6f} finite={finite} "
-                    f"{'PASS' if ok else 'FAIL'}",
+                    f"[EDGE] tiny_scales          relL2_vs_ref={rel_ref:.6f} max_row_err={row_err:.6f} "
+                    f"finite={finite} {'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
-            if not ok:
-                failures.append("edge tiny_scales")
+            note("EDGE", "tiny_scales", ok, relL2_ref=rel_ref, max_row_err=row_err)
             bind(0, 0)
 
         # ---- 1c. API contract: refusals leave the binding unchanged, streams, the two layers differ
-        if not args.time_only:
+        if "contract" in args.checks:
             xi, wi, ii, expect, real = cache[("uneven", 0)]
             bind(0, 0)
             refused, wrong = [], []
@@ -661,8 +730,8 @@ def run_model(args, model, rank, world, device):
                 "experts": EXPERTS,
                 "topk": TOPK,
                 "max_tok_per_rank": mtpr,
-                "nb": args.nb,
-                "kernel": args.kernel,
+                "nb": nb,
+                "kernel": kernel,
             }
             # control: a plain hipMalloc (not torch's allocator, which may back memory with VMM) reads as 0
             import ctypes
@@ -739,14 +808,13 @@ def run_model(args, model, rank, world, device):
                     f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
-            if not ok:
-                failures.append("contract")
+            note("CONTRACT", "refusals, streams, layers", ok)
             _barrier()
 
         # ---- 1d. which XCD the dispatcher hands workgroup 0 depends on the hardware queue (stream) and on what ran
         # before; the kernels only need workgroups b, b' with b % 8 == b' % 8 on one XCD. Run on many streams, read
         # the start XCD of each with a probe launch, and require the same bits whatever the rotation
-        if not args.time_only:
+        if "xcd" in args.checks:
             from aiter.ops.flydsl.mega_moe_gfx942_fp8 import _probe_xcc
 
             xi, wi, ii, expect, real = cache[("uneven", 0)]
@@ -770,13 +838,12 @@ def run_model(args, model, rank, world, device):
                     f"[XCD] start XCDs seen={sorted(seen)} mismatched_rows={mism} {'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
-            if not ok:
-                failures.append("xcd rotation")
+            note("XCD", "12 streams", ok, mismatched_rows=mism)
             _barrier()
 
         # ---- 1e. routing scenarios of test_mega_moe_v2 (#6881): pad tail, burst, skewed route switch, Zipf
         # imbalance, paired fanout to expert boundaries
-        if not args.time_only:
+        if "scen" in args.checks:
             bind(0, 0)
             n = mtpr
 
@@ -787,6 +854,9 @@ def run_model(args, model, rank, world, device):
                 _barrier()
                 ref = _reference(xi[:real], wi[:real], ii[:real], sets[0])
                 rel_ref = _rel_l2(o1[:real], ref)
+                row_err, rows_ok = _row_check(
+                    o1[:real], ref, args.row_tol, f"[{tag}] {label}"
+                )
                 rel_stock = None
                 if stock is not None and with_stock and xi.shape[0]:
                     out_s = stock(xi, wi, ii).clone()
@@ -796,6 +866,7 @@ def run_model(args, model, rank, world, device):
                 finite = _all_true(bool(torch.isfinite(o1.float()).all()), device)
                 ok = (
                     rel_ref < args.rtol
+                    and rows_ok
                     and (rel_stock is None or rel_stock < args.rtol)
                     and same
                     and finite
@@ -803,12 +874,18 @@ def run_model(args, model, rank, world, device):
                 if rank == 0:
                     st = "n/a" if rel_stock is None else f"{rel_stock:.6f}"
                     print(
-                        f"[{tag}] {label:24s} relL2_vs_ref={rel_ref:.6f} relL2_vs_stock={st} "
-                        f"repeat_identical={same} {'PASS' if ok else 'FAIL'}",
+                        f"[{tag}] {label:24s} relL2_vs_ref={rel_ref:.6f} max_row_err={row_err:.6f} "
+                        f"relL2_vs_stock={st} repeat_identical={same} {'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
-                if not ok:
-                    failures.append(f"scenario {label}")
+                note(
+                    tag,
+                    label,
+                    ok,
+                    relL2_ref=rel_ref,
+                    max_row_err=row_err,
+                    relL2_stock=rel_stock,
+                )
                 return o1
 
             # pad tail: whole -1 rows must come out exactly zero, real rows intact; run right after unmasked calls so
@@ -823,11 +900,11 @@ def run_model(args, model, rank, world, device):
                 out = moe(xi, wi, ii).clone()
                 _barrier()
                 zero = _all_true(bool((out[real:] == 0).all()), device)
-                rel_ref = 0.0
-                if real:
-                    rel_ref = _rel_l2(
-                        out[:real], _reference(xi[:real], wi[:real], ii[:real], sets[0])
-                    )
+                ref = _reference(xi[:real], wi[:real], ii[:real], sets[0])
+                rel_ref = _rel_l2(out[:real], ref) if real else 0.0
+                row_err, rows_ok = _row_check(
+                    out[:real], ref, args.row_tol, f"[PADTAIL] pad={pad}"
+                )
                 gout = []
                 g = torch.cuda.CUDAGraph()
                 cs = torch.cuda.Stream()
@@ -839,15 +916,20 @@ def run_model(args, model, rank, world, device):
                 gsame = _all_true(_mismatched_rows(gout[0].clone(), out) == 0, device)
                 del g
                 _barrier()
-                ok = zero and gsame and rel_ref < args.rtol
+                ok = zero and gsame and rel_ref < args.rtol and rows_ok
                 if rank == 0:
                     print(
                         f"[PADTAIL] pad={pad:3d}/{n} pad_rows_zero={zero} relL2_vs_ref={rel_ref:.6f} "
-                        f"graph_identical={gsame} {'PASS' if ok else 'FAIL'}",
+                        f"max_row_err={row_err:.6f} graph_identical={gsame} {'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
-                if not ok:
-                    failures.append(f"pad tail {pad}")
+                note(
+                    "PADTAIL",
+                    f"pad={pad}/{n}",
+                    ok,
+                    relL2_ref=rel_ref,
+                    max_row_err=row_err,
+                )
 
             # burst: back-to-back calls with alternating inputs and no host sync in between
             ins = [_make_inputs(n, rank, args.seed + 800 + k, device) for k in range(2)]
@@ -862,8 +944,7 @@ def run_model(args, model, rank, world, device):
                     f"[BURST] depth=64 mismatched_rows={bm} {'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
-            if not ok:
-                failures.append("burst")
+            note("BURST", "depth=64", ok, mismatched_rows=bm)
             _barrier()
 
             # skewed route switch: the hot source rank and its five hot experts move every launch
@@ -894,7 +975,7 @@ def run_model(args, model, rank, world, device):
             _barrier()
 
         # ---- 2. layer rebinding over many slots, interleaved with stock calls
-        steps = 0 if args.time_only else args.alt_steps
+        steps = args.alt_steps if "alt" in args.checks else 0
         gen = torch.Generator().manual_seed(args.seed)
         keys = [k for k in cache if k[0] != "all_idle"]
         mism, stock_calls = 0, 0
@@ -919,12 +1000,12 @@ def run_model(args, model, rank, world, device):
                 f"mismatched_rows_vs_first_call={int(t.item())} {'PASS' if ok else 'FAIL'}",
                 flush=True,
             )
-        if not ok:
-            failures.append("alternation")
+        if steps:
+            note("ALT", f"steps={steps}", ok, mismatched_rows=int(t.item()))
         _barrier()
 
         # ---- 2b. zero rows on every rank; 32-bit epochs wrapping
-        if not args.time_only:
+        if "wrap" in args.checks:
             bind(0, 0)
             mism = 0
             empty = moe(x[:0], w[:0], ids[:0])
@@ -944,11 +1025,10 @@ def run_model(args, model, rank, world, device):
                     f"[WRAP] zero_rows+epoch_wrap mismatched_rows={int(t.item())} {'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
-            if not ok:
-                failures.append("epoch wrap")
+            note("WRAP", "zero rows + epoch wrap", ok, mismatched_rows=int(t.item()))
 
         # ---- 3. multi-layer CUDA graph, bind_layer inside the capture
-        if not args.time_only:
+        if "graph" in args.checks:
             n = args.graph_bs
             sx, sw, si = x[:n].clone(), w[:n].clone(), ids[:n].clone()
             graph_out = []
@@ -987,8 +1067,12 @@ def run_model(args, model, rank, world, device):
                     f"replay_vs_eager_mismatched_rows={int(t.item())} {'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
-            if not ok:
-                failures.append("graph")
+            note(
+                "GRAPH",
+                f"layers={args.graph_layers}",
+                ok,
+                mismatched_rows=int(t.item()),
+            )
             del g
             _barrier()
 
@@ -996,8 +1080,9 @@ def run_model(args, model, rank, world, device):
         # every batch
         cs = torch.cuda.Stream()
         speedup = {}
-        for dist_name in args.time_dists:
-            for n in args.time_bs:
+        time_bs = args.time_bs or [1 << i for i in range(10) if 1 << i <= mtpr]
+        for dist_name in args.time_dists if "time" in args.checks else ():
+            for n in time_bs:
                 tx, _, _ = _make_inputs(n, rank, args.seed + 500, device)
                 tw, ti = _dist_route(dist_name, n, rank, world, args.seed + 500, device)
                 bind(0, 0)
@@ -1044,16 +1129,20 @@ def run_model(args, model, rank, world, device):
                         flush=True,
                     )
         if rank == 0 and speedup:
-            print(
-                "[TIME] speedup vs stock\n| tokens/rank | "
-                + " | ".join(args.time_dists)
-                + " |\n|---:|"
-                + "---:|" * len(args.time_dists),
-                flush=True,
+            table = pd.DataFrame(
+                [
+                    {"tokens/rank": n}
+                    | {d: f"{speedup[(d, n)]:.2f}x" for d in args.time_dists}
+                    for n in time_bs
+                ]
             )
-            for n in args.time_bs:
-                cells = " | ".join(f"{speedup[(d, n)]:.2f}x" for d in args.time_dists)
-                print(f"| {n} | {cells} |", flush=True)
+            aiter.logger.info(
+                "[TIME] %s EP%d mtpr=%d speedup vs stock (markdown):\n%s",
+                model,
+                world,
+                mtpr,
+                table.to_markdown(index=False),
+            )
 
         _barrier()
     finally:
@@ -1066,21 +1155,45 @@ def run_model(args, model, rank, world, device):
 def run(args):
     rank, world, device = _setup_dist()
     try:
-        failures = []
-        for model in args.models:
+        failures, results = [], []
+        for model, mtpr, kernel, nb in itertools.product(
+            args.models, args.mtpr, args.kernels, args.nb
+        ):
             if rank == 0:
                 print(
                     f"[MODEL] {model} (model_dim, inter_dim, experts, topk) = {MODELS[model]}",
                     flush=True,
                 )
-            failures += run_model(args, model, rank, world, device)
+            failures += run_model(
+                args, model, rank, world, device, mtpr, kernel, nb, results
+            )
         _barrier()
+        if rank == 0 and results:
+            aiter.logger.info(
+                "MegaMoEGfx942Fp8 summary (markdown):\n%s",
+                pd.DataFrame(results).to_markdown(index=False, floatfmt=".6f"),
+            )
         if failures:
             raise AssertionError("FAILED: " + ", ".join(failures))
         if rank == 0:
             print("[RESULT] ALL PASS", flush=True)
     finally:
         _cleanup()
+
+
+def _ints(s):
+    return [None if v.strip() == "device" else int(v) for v in s.split(",")]
+
+
+def _names(choices):
+    def parse(s):
+        names = [v.strip().lower() for v in s.split(",") if v.strip()]
+        bad = [v for v in names if v not in choices]
+        if bad:
+            raise argparse.ArgumentTypeError(f"{bad} not in {list(choices)}")
+        return names
+
+    return parse
 
 
 def main():
@@ -1090,12 +1203,24 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument(
         "--models",
-        type=lambda s: [v.strip().lower() for v in s.split(",")],
+        type=_names(MODELS),
         default=list(MODELS),
         help="comma list of " + ", ".join(MODELS),
     )
+    p.add_argument(
+        "--checks",
+        type=_names(CHECKS),
+        default=list(CHECKS),
+        help="comma list of the checks to run, of " + ", ".join(CHECKS),
+    )
     p.add_argument("--seed", type=int, default=7)
-    p.add_argument("--rtol", type=float, default=0.06)
+    p.add_argument("--rtol", type=float, default=0.06, help="pooled relative L2 bound")
+    p.add_argument(
+        "--row-tol",
+        type=float,
+        default=ROW_TOL,
+        help="per-row relative L2 bound against the fp32 reference",
+    )
     p.add_argument("--slots", type=int, default=61)
     p.add_argument("--alt-steps", type=int, default=300)
     p.add_argument("--graph-layers", type=int, default=8)
@@ -1109,39 +1234,45 @@ def main():
     )
     p.add_argument(
         "--time-dists",
-        type=lambda s: [v.strip() for v in s.split(",")],
+        type=_names(DISTS),
         default=list(DISTS),
         help="routing distributions to time: " + ", ".join(DISTS),
     )
-    p.add_argument("--time-only", action="store_true")
     p.add_argument(
         "--mtpr",
-        type=int,
-        default=128,
-        help="max_tok_per_rank of the operator (<= 512); ACC / DIST / TIME use batches up to it",
+        type=_ints,
+        default=[128],
+        help="comma list of max_tok_per_rank values of the operator (<= 512); ACC / DIST / TIME use batches up "
+        "to it",
     )
     p.add_argument(
-        "--kernel",
-        default=None,
-        choices=[None, "ag35"],
-        help="force the generic ag35 kernel family (default: automatic)",
+        "--kernels",
+        type=_names(("auto", "ag35")),
+        default=["auto"],
+        help="comma list of kernel families: auto (the operator's choice), ag35 (the generic family forced)",
     )
     p.add_argument(
         "--nb",
-        type=int,
-        default=None,
-        help="CUs per XCD the launch uses (default: the device's; 10 runs an MI308X-sized grid)",
+        type=_ints,
+        default=[None],
+        help="comma list of CUs per XCD the launch uses (default: the device's; 10 runs an MI308X-sized grid)",
     )
     p.add_argument("--time-calls", type=int, default=50)
     p.add_argument("--time-trials", type=int, default=15)
     p.add_argument(
-        "--no-stock",
-        action="store_true",
-        help="skip the stock-path comparison and timing",
+        "--paths",
+        type=_names(("megamoe", "stock")),
+        default=["megamoe", "stock"],
+        help="comma list of the paths to run: megamoe (always), stock (the comparison and timing baseline)",
     )
     args = p.parse_args()
-    if args.time_bs is None:
-        args.time_bs = [1 << i for i in range(10) if 1 << i <= args.mtpr]
+    if (
+        set(args.checks) & {"contract", "xcd", "alt", "wrap"}
+        and "acc" not in args.checks
+    ):
+        args.checks.append(
+            "acc"
+        )  # they replay the acc cases and compare with their outputs
     run(args)
 
 
