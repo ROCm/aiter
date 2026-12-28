@@ -253,6 +253,10 @@ def simulated_arch(name):
         for probe, stub in PROBE_STUBS.items():
             stack.enter_context(_patched(aiter, probe, stub))
         stack.enter_context(_env("FLYDSL_GPU_ARCH", gfx))
+        # The simulated arch is not the device the call is on: keep the FlyDSL
+        # warm-ups (a call replay, or gfx1250 MegaMoE's compile at construction)
+        # out of simulated dispatch, whose kernels are never launched for it.
+        stack.enter_context(_env("AITER_FLYDSL_AOT_WARM_UP_SHAPES", "0"))
         clear_dispatch_caches()
         try:
             yield gfx, cu_num
