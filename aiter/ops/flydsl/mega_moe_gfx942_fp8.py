@@ -165,25 +165,35 @@ def _launcher(kernel: str, build_args: tuple):
     return _module(kernel).build(*build_args)
 
 
-def _launch(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int, stream):
-    from .kernels.tensor_shim import _run_compiled
-
+def _launch_args(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int) -> list:
     args = [*ptrs, int(m), int(rank), int(peers), int(loc)]
     if cfg.kernel == "q3":
         args.append(0)  # no phase-timestamp buffer
+    return args
+
+
+def _launch(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int, stream):
+    from .kernels.tensor_shim import _run_compiled
+
+    args = _launch_args(cfg, ptrs, m, rank, peers, loc)
     _run_compiled(_launcher.lazy(cfg.kernel, cfg.build_args()), *args, stream)
 
 
 def precompile(
     model_dim, inter_dim, experts, topk, world_size=8, max_tok_per_rank=128, nb=38
 ) -> None:
-    """Compile (and, under COMPILE_ONLY / an AOT prebuild, persist) the kernel of one configuration without
-    launching it on real buffers: the launch arguments are runtime values, so any pointers do. Used by the AOT replay
+    """Compile the kernel of one configuration without launching it (an AOT prebuild also persists it): the launch
+    arguments are runtime values, so placeholder pointers do. Used by the AOT replay
     (aiter/aot/flydsl/mega_moe_gfx942_fp8.py)."""
-    from .kernels.tensor_shim import current_stream_arg
+    from .kernels.tensor_shim import _preload_compiled, current_stream_arg
 
     cfg = _config(model_dim, inter_dim, experts, topk, world_size, max_tok_per_rank, nb)
-    _launch(cfg, (0,) * 8, 0, 0, 0, 0, current_stream_arg())
+    args = _launch_args(cfg, (0,) * 8, 0, 0, 0, 0)
+    # _preload_compiled never dispatches: in a prebuild (COMPILE_ONLY) it is _run_compiled, elsewhere a
+    # compile-only preload, so the placeholder pointers are never launched on
+    _preload_compiled(
+        _launcher.lazy(cfg.kernel, cfg.build_args()), *args, current_stream_arg()
+    )
 
 
 def _config(
@@ -436,9 +446,15 @@ def weight_layout(
 
 def _nb(device=None) -> int:
     """CUs per XCD of the device (8 XCDs on the supported gfx942 parts)."""
-    cus = torch.cuda.get_device_properties(
-        device or torch.cuda.current_device()
-    ).multi_processor_count
+    from aiter.jit.utils.chip_info import get_cu_num_device
+
+    if device is None:
+        index = torch.cuda.current_device()
+    else:
+        device = torch.device("cuda", device) if isinstance(device, int) else device
+        index = torch.device(device).index
+        index = torch.cuda.current_device() if index is None else index
+    cus = get_cu_num_device(index)
     return cus // 8 if cus % 8 == 0 else 0
 
 
@@ -680,9 +696,13 @@ class MegaMoEGfx942Fp8:
                 raise ValueError(
                     f"{name} is on {t.device}, the operator runs on {self.device}"
                 )
-        s = stream if stream is not None else torch.cuda.current_stream()
+        s = stream if stream is not None else torch.cuda.current_stream(self.device)
+        if s.device != self.device:
+            raise ValueError(
+                f"stream is on {s.device}, the operator runs on {self.device}"
+            )
         ptrs = (x, topk_ids, topk_weights, self._out, w1p, w1s, w2p, w2s)
-        _launch(
+        args = (
             self.config,
             tuple(t.data_ptr() for t in ptrs),
             m,
@@ -691,6 +711,11 @@ class MegaMoEGfx942Fp8:
             self._loc.data_ptr(),
             self._k.fx.Stream(s.cuda_stream),
         )
+        if torch.cuda.current_device() == self.device.index:
+            _launch(*args)
+        else:  # the kernel module is loaded for the current device
+            with torch.cuda.device(self.device):
+                _launch(*args)
         return self._out[:m]
 
     def close(self) -> None:
