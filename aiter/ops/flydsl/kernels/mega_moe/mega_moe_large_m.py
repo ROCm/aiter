@@ -2359,17 +2359,22 @@ def emit_ordered_rows(
             _put(4, fx.Int32(0))
 
 
-def _ret_merge_bits(addr_in_idx, source_token, topk_slot, expert, rank, rows, *, fz_k, fz_epr, fz_total_experts):
+def _ret_merge_bits(
+    addr_in_idx, source_token, topk_slot, expert, rank, rows, *, fz_k, fz_epr, fz_total_experts, routes=None
+):
     """Bits 27..31 of a route's id (ret_merge): the other routes its row is merged with, the first `rows` top-k slots
     of its token routed to the same remote rank, slot j as bit j below this route's slot and bit j - 1 above it.
-    0: the route's row is returned on its own."""
+    0: the route's row is returned on its own. ``routes``: the token's experts, where already loaded."""
     assert fz_k <= 6
     destination = expert // fx.Int32(fz_epr)
     bits = fx.Int32(0)
     before = fx.Int32(0)
     mine = fx.Int32(0) != fx.Int32(0)
     for j in range_constexpr(fz_k):
-        other = load_at(AddrBuffer(addr_in_idx), source_token * fx.Int32(fz_k) + fx.Int32(j), fx.Int32, 1)
+        if const_expr(routes is None):
+            other = load_at(AddrBuffer(addr_in_idx), source_token * fx.Int32(fz_k) + fx.Int32(j), fx.Int32, 1)
+        else:
+            other = routes[j]
         same = (other >= fx.Int32(0)) & (other < fx.Int32(fz_total_experts)) & (
             other // fx.Int32(fz_epr) == destination)
         member = same & (before < fx.Int32(rows))
@@ -2400,7 +2405,7 @@ def _first_route_to(addr_in_idx, source_token, topk_slot, expert, *, fz_k, fz_ep
 # fmt: off
 @flyc.jit
 def emit_decode_headers(*, num_waves, fz_npes, fz_epr, fz_k, fz_mtpr, rank, addr_disp, addr_in_wts,
-    producer_slot, parity, expected, chunk, tile_m, route_ids, tokens_i32):
+    producer_slot, parity, expected, chunk, tile_m, route_ids, tokens_i32, ret_merge=0):
 # fmt: on
     """One wave per (destination, expert) sends its headers. Activations left at the epoch gate."""
     disp = ptr_buf_tensor(addr_disp, fx.Int64)
@@ -2463,15 +2468,23 @@ def emit_decode_headers(*, num_waves, fz_npes, fz_epr, fz_k, fz_mtpr, rank, addr
                 for b in range_constexpr(blocks):
                     hit, pick, place, weight = picks[b]
                     if hit:
+                        source = (rank * fx.Int32(fz_mtpr) + fx.Int32(b * 64) + lane) | (pick << fx.Int32(24))
+                        if const_expr(ret_merge):
+                            _, w4, w2 = words[b]
+                            source = source | _ret_merge_bits(None, None, pick, expert, rank, ret_merge, fz_k=fz_k,
+                                fz_epr=fz_epr, fz_total_experts=fz_npes * fz_epr,
+                                routes=[w4[s] if s < 4 else w2[s - 4] for s in range(fz_k)])
                         store_at(weight, wts, base + place)
-                        store_at((rank * fx.Int32(fz_mtpr) + fx.Int32(b * 64) + lane) | (pick << fx.Int32(24)),
-                            srcmap, base + place)
+                        store_at(source, srcmap, base + place)
             if use_pairs:
                 for row in range(lane, count, fx.Int32(64)):
                     route = load_at(pairs, expert * fx.Int32(fz_mtpr) + row, fx.Int32, 1)
                     token = route // fx.Int32(fz_k)
                     slot = route - token * fx.Int32(fz_k)
                     source = (rank * fx.Int32(fz_mtpr) + token) | (slot << fx.Int32(24))
+                    if const_expr(ret_merge):
+                        source = source | _ret_merge_bits(route_ids, token, slot, expert, rank, ret_merge, fz_k=fz_k,
+                            fz_epr=fz_epr, fz_total_experts=fz_npes * fz_epr)
                     store_at(load_at(weights, route, fx.Int32, 1), wts, base + row)
                     store_at(source, srcmap, base + row)
 
@@ -3139,7 +3152,7 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
     num_n_blocks_c = N_OUT // BN
     mg = None
     if ret_merge:
-        assert scale_stage_nbytes and epi_lean and route_i8 and topk <= 6
+        assert topk <= 6 and (scatter_lean == 3 or (scale_stage_nbytes and epi_lean and route_i8))
         assert scale_stage_nbytes <= int(ret_merge[0])
         mg = RetMerge.at(ret_merge, npes=npes, mtpr=max_tok, model_dim=N_OUT, bn=BN)
 
@@ -3316,8 +3329,20 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
                 dest_lid = t & fx.Int32(mask_max_tok)
                 valid = (t < fx.Int32(_recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
                 if const_expr(mg is not None):
-                    # A merged row's arrival goes with its pair's scales.
+                    # A merged row's arrival goes with its pair's scales, or below without them.
+                    mg_row = (t < fx.Int32(_recv_cap)) & (p.shrui(fx.Int32(27)) != fx.Int32(0))
                     valid = valid & (p.shrui(fx.Int32(27)) == fx.Int32(0))
+                    if const_expr(not scale_stage_nbytes):  # noqa: SIM102
+                        # BF16 rows: the pair's last m-block to close sends the arrival of all its routes.
+                        if mg_row:
+                            mg_ntot, _ = _mg_pair(p)
+                            mg_closed = addr_scale_stage + fx.Int64(mg.off_closed) + fx.Int64(
+                                _mg_index(t, rank)) * fx.Int64(4)
+                            mg_prev = fx.Int32(comm_ops.atomic_add_agent(mg_closed, fx.Int32(1)))
+                            if mg_prev == mg_ntot - fx.Int32(1):
+                                comm_ops.atomic_add_agent(mg_closed, fx.Int32(0) - mg_ntot)
+                                comm_ops.atomic_add_system(ptr_buf_tensor(addr_p2p_tok_ready, fx.Int64)[dest_pe]
+                                    + fx.Int64(dest_lid) * fx.Int64(4), mg_ntot)
                 if valid:
                     peer_ready = ptr_buf_tensor(addr_p2p_tok_ready, fx.Int64)[dest_pe]
                     comm_ops.atomic_add_system(
@@ -3690,9 +3715,12 @@ def large_m_kernel_specs(
     if k2.meta_batch:
         g2_spec += (("meta_batch", True),)
     if k2.ret_merge:
-        assert k2.scale_stage and k2.epi_lean and k2.route_i8 and k2.comb_tok_wait and k1.batch_rows and topk <= 6
-        assert 2 <= int(k2.ret_merge) <= topk
-        g2_spec += (("ret_merge", (ret_merge_offset(model_dim, g2_bn, num_valid_max), int(k2.ret_merge))),)
+        assert k2.comb_tok_wait and k1.batch_rows and topk <= 6 and 2 <= int(k2.ret_merge) <= topk
+        bf16_decode = k1.decode and p2p_quant == "none"
+        assert bf16_decode or (k2.scale_stage and k2.epi_lean and k2.route_i8)
+        # BF16 rows stage no scales: the arena starts the buffer.
+        merge_off = 0 if bf16_decode else ret_merge_offset(model_dim, g2_bn, num_valid_max)
+        g2_spec += (("ret_merge", (merge_off, int(k2.ret_merge))),)
     if k2.unit_fresh:
         g2_spec += (("g2_fresh", 1),)
     if k2.fast_next:
@@ -3745,7 +3773,7 @@ def large_m_kernel_specs(
         assert k1.short_tail_rows == 32 and k1.fold_tail == k2.fold_tail == 16
         assert k2.unit128_gate and k2.unit128_a_look and not (k2.unit128_w_groups or k2.unit128_pre)
         assert k2.xcd_chunk and k2.early_xcd and k2.early_k == 2 and k2.skip_pad and k2.nt_single
-        assert not (k2.a_ahead or k2.fast_next or k2.xcd_n or k2.ret_merge)
+        assert not (k2.a_ahead or k2.fast_next or k2.xcd_n) and (p2p_quant == "none" or not k2.ret_merge)
         # The word of the per-slot counters where the quantizing workgroups' flags start (_allocate_fused_counters).
         g2_spec += (("decode", quant_flags_offset(num_valid_max)),)
         if k1.decode_short:
@@ -5352,7 +5380,7 @@ def compile_mega_moe_large_m(
                         fz_k=fz_k, fz_mtpr=fz_mtpr, rank=i32_rank, addr_disp=addr_disp,
                         addr_in_wts=addr_in_wts, producer_slot=producer_slot, parity=payload_parity,
                         expected=payload_expected, chunk=payload_chunk_rows, tile_m=fz_tile_m,
-                        route_ids=addr_in_idx, tokens_i32=i32_cur_tok)
+                        route_ids=addr_in_idx, tokens_i32=i32_cur_tok, ret_merge=RET_MERGE)
             elif payload_active:
                 emit_dispatch_payload(
                     num_waves=NUM_WAVES, fz_epr=fz_epr, fz_k=fz_k, fz_mtpr=fz_mtpr, rank=i32_rank,
@@ -7782,10 +7810,11 @@ class LargeMRuntime:
         self._fused_comb_mtile_ctr_arena = _zeroed_sym(
             (self.state_slots, self._fused_max_blocks + 16), torch.int32
         )
-        # Rank-local FP8 row scales of the GEMM2 m-blocks (Gemm2Knobs.scale_stage), rewritten by every
-        # launch before it reads them: one buffer serves every state slot.
+        # Rank-local FP8 row scales of the GEMM2 m-blocks (Gemm2Knobs.scale_stage) and the return-merge arena
+        # (ret_merge), rewritten by every launch before it reads them: one buffer serves every state slot.
         self._fused_scale_stage = None
-        if self._select_config(self.mtpr).gemm2_knobs.scale_stage:
+        k2 = self._select_config(self.mtpr).gemm2_knobs
+        if k2.scale_stage or k2.ret_merge:
             specs = [
                 dict(large_m_kernel_specs(
                     config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
@@ -7793,7 +7822,11 @@ class LargeMRuntime:
                 )[0])
                 for config in self._bucket_configs
             ]
-            nbytes = max(spec["max_g2_m_blocks"] * (self.model_dim // spec["BN"]) * spec["BM"] * 16 for spec in specs)
+            nbytes = 0
+            if k2.scale_stage:
+                nbytes = max(
+                    spec["max_g2_m_blocks"] * (self.model_dim // spec["BN"]) * spec["BM"] * 16 for spec in specs
+                )
             if nbytes >= _BUFFER_OFFSET_ABI_BYTES:
                 raise ValueError("the GEMM2 scale staging buffer exceeds the 32-bit buffer-resource ABI")
             merge = [RetMerge.at(spec["ret_merge"], npes=self.world_size, mtpr=self.mtpr,
@@ -7848,7 +7881,7 @@ class LargeMRuntime:
         assert len(g2_args) == 13
         row_nbytes = int(dict(g2_spec)["comb_inp_nbytes"]) // (int(inv["max_tok"]) * int(inv["topk"]))
         scale_stage = 0
-        if config.gemm2_knobs.scale_stage:
+        if config.gemm2_knobs.scale_stage or config.gemm2_knobs.ret_merge:
             scale_stage = self._fused_scale_stage.data_ptr()
         c_args = (
             comb_op.shmem_comb_inp_tok.data_ptr(), comb_op.shmem_comb_out_tok.data_ptr(),

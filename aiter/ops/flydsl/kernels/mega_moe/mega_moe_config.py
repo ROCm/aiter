@@ -850,13 +850,14 @@ class Gemm2Knobs:
     # With unit128 1: a unit runs only the 16-row groups up to its m-tile's last real row, rounded up to one of these
     # counts (ascending, even) or to all 8.
     unit128_trim: tuple = ()
-    # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
-    # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
-    # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
+    # Large-input fused kernel (scale_stage, epi_lean and route_i8, or the BF16 decode kernel; comb_tok_wait;
+    # top-k <= 6): the first ret_merge routes (in slot order) of a token to one remote rank return as one row
+    # (0: off). Each such route's GEMM2 rows are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
     # the sum and stores it to the lowest of the routes' slots, and the last of their m-blocks to close sends the
     # row's scales and the routes' arrival. The sources mark such routes in the route ids and the combine reads one
     # row for them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks
-    # exchange: every rank of a launch must agree. Outputs differ from the per-route return in rounding only.
+    # exchange: every rank of a launch must agree. Outputs differ from the per-route return in rounding only. BF16
+    # combine rows: the sum is stored as BF16 and has no scales, the last close sends the arrival alone.
     ret_merge: int = 0
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
@@ -3217,7 +3218,10 @@ def large_m_bf16_wire(
             epi_lean=False,
             epi_vec=False,
             route_i8=False,
-            ret_merge=0,
+            # A token's first three routes to a remote rank return as one row: 27% (uniform) to 45% (Zipf) fewer bytes
+            # on the busiest link at 720 rows. 8-18% a layer on Zipf routing; uniform routing below 1024 rows pays
+            # up to 6%. Merging two or all six rows, or only on busy links, was no faster.
+            ret_merge=3 if decode else 0,
             row_align=0,
         ),
     )

@@ -2966,6 +2966,8 @@ def test_v41_ep8_short_decode_exclusions(epr, quant, topk, mtpr, cus):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 def test_v41_ep8_decode_combine_wire(epr, wire, quant):
     """Both wires keep the decode schedule. Only blockwise returns need row scales."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_post_norm
+
     moe = _offline_moe(
         8,
         epr,
@@ -3001,6 +3003,11 @@ def test_v41_ep8_decode_combine_wire(epr, wire, quant):
                 moe._large_m.launch_config(1025)
             assert spec["comb_inp_nbytes"] == 1024 * 6 * 5120 * 2
             assert "route_i8" not in spec and "p2p_row_nbytes" not in spec
+            # Three rows of a token merge, in an arena without scales ahead of it. The norm needs every route's row.
+            assert spec["ret_merge"] == (0, 3)
+            assert not large_m_post_norm(configs[0]).gemm2_knobs.ret_merge
+        else:
+            assert "ret_merge" not in spec
 
 
 @pytest.mark.parametrize("num_cu", (64, 128))
