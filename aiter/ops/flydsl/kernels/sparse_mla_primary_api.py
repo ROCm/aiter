@@ -20,6 +20,7 @@ from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import T
 
+from .buffer_ops import buffer_load
 from .mega_moe_gfx1250.tdm_gather_shim import make_tensor_gather_descriptor
 from .mega_moe_gfx1250.tdm_prims import tdm_group0
 from .sparse_mla_primary_args import MainPrimaryArguments, MainSplitArguments
@@ -155,34 +156,69 @@ def build_primary_api(
         """Gather a full KV tile with legal tail masks and the captured stride."""
         lane = fx.Int32(gpu.thread_id("x")) % 32
         masks = []
-        for phase in range_constexpr(probability_blocks):
-            index = position + phase * 32 + lane
-            row = indices[(index < stop).select(index, position)]
-            # Native attn_mask_oob_score masks the CSR segment tail only.
-            # TDM zero-fills an out-of-domain row, which still contributes a
-            # zero-key score to the denominator. Do not drop -1 sentinels.
-            live = index < stop
-            # FlyDSL 0.5.5 has no typed gpu.ballot; use its ROCDL API wrapper.
-            masks.append(fx.Int32(fx.rocdl.ballot(T.i32, live)))
+        if fx.const_expr(split_output):
+            for phase in range_constexpr(probability_blocks):
+                index = position + phase * 32 + lane
+                row = indices[(index < stop).select(index, position)]
+                # Native attn_mask_oob_score masks the CSR segment tail only.
+                # TDM zero-fills an out-of-domain row, which still contributes a
+                # zero-key score to the denominator. Do not drop -1 sentinels.
+                live = index < stop
+                # FlyDSL 0.5.5 has no typed gpu.ballot; use its ROCDL API wrapper.
+                masks.append(fx.Int32(fx.rocdl.ballot(T.i32, live)))
+        else:
+            # One uniform CSR bound replaces the per-lane ballots.
+            # The second zero keeps the unchanged template result shape.
+            masks = [stop - position, fx.Int32(0)]
         first_row = wave * (kv_tile // waves)
-        index = position + (first_row // 32) * 32 + lane
-        row = indices[(index < stop).select(index, position)]
-        in_pool = (row >= 0) & (row < pool_rows)
-        safe = ((index < stop) & in_pool).select(row, pool_rows)
-        for phase in range_constexpr(kv_tile // (8 * waves)):
-            # gpu.shuffle_idx lowers to LDS bpermute in stock 0.5.5.
-            # The descriptor requires wave-uniform row IDs, so use the
-            # supported readlane API instead (r10 ISA: 64 bpermutes).
-            rows = [
-                fx.Int32(
-                    fx.rocdl.readlane(
-                        T.i32,
-                        safe.ir_value(),
-                        fx.Int32(first_row % 32 + phase * 8 + i).ir_value(),
-                    )
+        if fx.const_expr(not split_output):
+            # Keep the hardware byte bound even though a full wave uses its
+            # raw IDs directly. Partial SMEM loads return zero per DWORD.
+            scalar_ids = fx.get_iter(
+                fx.rocdl.make_buffer_tensor(
+                    indices, num_records_bytes=fx.Int64(stop) * 4
                 )
-                for i in range_constexpr(8)
-            ]
+            )
+            wave_offset = fx.Int32(
+                fx.rocdl.readfirstlane(T.i32, (position + first_row).ir_value())
+            )
+            # The vendored FlyDSL buffer API supports a uniform 16-DWORD
+            # intrinsic. Keep the complete source helper pinned in this packet.
+            wave_ids = fx.Vector(
+                buffer_load(
+                    fx.rocdl.get_buffer_rsrc(scalar_ids),
+                    wave_offset,
+                    vec_width=kv_tile // waves,
+                    is_scalar=True,
+                )
+            )
+            fixed_ids = [wave_ids[i] for i in range_constexpr(kv_tile // waves)]
+            # Match the main's one uniform tail branch. Raw out-of-domain IDs
+            # are zero-filled by tensor_dim1 and still contribute zero scores.
+            if wave_offset + kv_tile // waves > stop:
+                fixed_ids = [
+                    (wave_offset + i < stop).select(fixed_ids[i], pool_rows)
+                    for i in range_constexpr(kv_tile // waves)
+                ]
+        else:
+            index = position + (first_row // 32) * 32 + lane
+            row = indices[(index < stop).select(index, position)]
+            in_pool = (row >= 0) & (row < pool_rows)
+            safe = ((index < stop) & in_pool).select(row, pool_rows)
+        for phase in range_constexpr(kv_tile // (8 * waves)):
+            if fx.const_expr(not split_output):
+                rows = fixed_ids[phase * 8 : (phase + 1) * 8]
+            else:
+                rows = [
+                    fx.Int32(
+                        fx.rocdl.readlane(
+                            T.i32,
+                            safe.ir_value(),
+                            fx.Int32(first_row % 32 + phase * 8 + i).ir_value(),
+                        )
+                    )
+                    for i in range_constexpr(8)
+                ]
             # The stock 0.5.5 gather descriptor rejects a fly shared view at
             # memref.extract_aligned_pointer_as_index (CPU verification r1).
             # Reuse aiter's API compatibility shim without patching FlyDSL.
@@ -213,8 +249,8 @@ def build_primary_api(
         tokens: fx.Int32,
         num_splits: fx.Int32,
     ):
-        token = fx.Int32(gpu.block_id("x"))
-        split = fx.Int32(gpu.block_id("z"))
+        token = fx.Int32(gpu.block_id("z" if split_output else "x"))
+        split = fx.Int32(gpu.block_id("x" if split_output else "z"))
         pre_pointers = fx.make_view(pre_indptr, fx.make_layout(tokens + 1, 1))
         ext_pointers = fx.make_view(ext_indptr, fx.make_layout(tokens + 1, 1))
         pre_begin, ext_begin = pre_pointers[token], ext_pointers[token]
@@ -247,8 +283,8 @@ def build_primary_api(
         qo_h: fx.Int32,
         num_splits: fx.Int32,
     ):
-        token = fx.Int32(gpu.block_id("x"))
-        split = fx.Int32(gpu.block_id("z"))
+        token = fx.Int32(gpu.block_id("z" if split_output else "x"))
+        split = fx.Int32(gpu.block_id("x" if split_output else "z"))
         thread = fx.Int32(gpu.thread_id("x"))
         lane = thread % 32
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, (thread // 32).ir_value()))
@@ -319,8 +355,8 @@ def build_primary_api(
         ext_stop: fx.Int32,
     ):
         _enable_xdl_coexecution()
-        token = fx.Int32(gpu.block_id("x"))
-        split = fx.Int32(gpu.block_id("z"))
+        token = fx.Int32(gpu.block_id("z" if split_output else "x"))
+        split = fx.Int32(gpu.block_id("x" if split_output else "z"))
         thread = fx.Int32(gpu.thread_id("x"))
         lane = thread % 32
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, (thread // 32).ir_value()))
@@ -367,70 +403,110 @@ def build_primary_api(
             for _ in range_constexpr(chunks)
         ]
         results += [lowest.ir_value(), fx.Float32(0.0).ir_value()]
-        for source in range_constexpr(2):
-            pool = (prefix, extend)[source]
-            pool_rows = (prefix_rows, extend_rows)[source]
-            indices = (pre_ids, ext_ids)[source]
-            start, stop = (pre_start, ext_start)[source], (pre_stop, ext_stop)[source]
-            masks = [fx.Int32(0) for _ in range_constexpr(probability_blocks)]
+        # Each segment keeps its independent KV64 padding boundary.
+        # Keep each CSR segment's native KV64 padding boundary. One common
+        # math loop avoids duplicating QK, softmax and PV instructions.
+        prefix_tiles = fx.ceildiv(pre_stop - pre_start, kv_tile)
+        extend_tiles = fx.ceildiv(ext_stop - ext_start, kv_tile)
+        tile_count = prefix_tiles + extend_tiles
+        masks = [fx.Int32(0) for _ in range_constexpr(probability_blocks)]
+        gpu.barrier()
+        if prefix_tiles > 0:
+            masks = gather(
+                prefix,
+                prefix_rows,
+                pre_ids,
+                pre_start,
+                pre_stop,
+                tile,
+                fx.Int32(0),
+                wave,
+            )
+        else:
+            masks = gather(
+                extend,
+                extend_rows,
+                ext_ids,
+                ext_start,
+                ext_stop,
+                tile,
+                fx.Int32(0),
+                wave,
+            )
+        carried = results + [x.ir_value() for x in masks]
+        for tile_index, state in range(
+            fx.Int32(0), tile_count, fx.Int32(1), init=carried
+        ):
+            tile_base = (fx.Int32(tile_index) % 2) * tile_size
+            live_masks = [
+                fx.Int32(state[chunks + 2 + i])
+                for i in range_constexpr(probability_blocks)
+            ]
+            next_masks = [fx.Int32(0) for _ in range_constexpr(probability_blocks)]
+            tdm_ops.tensor_wait(0)
             gpu.barrier()
-            if start < stop:
-                masks = gather(
-                    pool, pool_rows, indices, start, stop, tile, fx.Int32(0), wave
-                )
-            carried = results + [x.ir_value() for x in masks]
-            for position, state in range(start, stop, fx.Int32(kv_tile), init=carried):
-                tile_base = ((fx.Int32(position) - start) // kv_tile % 2) * tile_size
-                live_masks = [
-                    fx.Int32(state[chunks + 2 + i])
-                    for i in range_constexpr(probability_blocks)
-                ]
-                next_masks = [fx.Int32(0) for _ in range_constexpr(probability_blocks)]
-                tdm_ops.tensor_wait(0)
-                gpu.barrier()
-                following = fx.Int32(position) + kv_tile
-                if following < stop:
+            following = fx.Int32(tile_index) + 1
+            if following < tile_count:
+                if following < prefix_tiles:
                     next_masks = gather(
-                        pool,
-                        pool_rows,
-                        indices,
-                        following,
-                        stop,
+                        prefix,
+                        prefix_rows,
+                        pre_ids,
+                        pre_start + following * kv_tile,
+                        pre_stop,
                         tile,
                         tile_size - tile_base,
                         wave,
                     )
-                # Rotate odd waves by one LDS half, as in the main template.
-                # Native masking applies to the CSR tail, not invalid row IDs.
-                scores = [
-                    _registers(fx.Vector.filled(8, 0.0, fx.Float32), 8, fx.Float32)
-                    for _ in range_constexpr(score_blocks)
+                else:
+                    next_masks = gather(
+                        extend,
+                        extend_rows,
+                        ext_ids,
+                        ext_start + (following - prefix_tiles) * kv_tile,
+                        ext_stop,
+                        tile,
+                        tile_size - tile_base,
+                        wave,
+                    )
+            # Rotate odd waves by one LDS half, as in the main template.
+            # Native masking applies to the CSR tail, not invalid row IDs.
+            scores = [
+                _registers(fx.Vector.filled(8, 0.0, fx.Float32), 8, fx.Float32)
+                for _ in range_constexpr(score_blocks)
+            ]
+            # Four independent QK accumulators are visited before returning
+            # to one destination. Each block keeps the original K32 sum
+            # order; only the independent block scheduling changes.
+            for step in range_constexpr(width // 32):
+                keys = [
+                    _pair(
+                        tile,
+                        tile_base
+                        + kv_row_offset((lane % 16 + block * 16 + rotation) % kv_tile)
+                        + half * 8
+                        + step * 32,
+                    )
+                    for block in range_constexpr(score_blocks)
                 ]
-                # Four independent QK accumulators are visited before returning
-                # to one destination. Each block keeps the original K32 sum
-                # order; only the independent block scheduling changes.
-                for step in range_constexpr(width // 32):
-                    keys = [
-                        _pair(
-                            tile,
-                            tile_base
-                            + kv_row_offset(
-                                (lane % 16 + block * 16 + rotation) % kv_tile
-                            )
-                            + half * 8
-                            + step * 32,
-                        )
-                        for block in range_constexpr(score_blocks)
-                    ]
-                    for block in range_constexpr(score_blocks):
-                        fx.gemm(
-                            atom,
-                            scores[block],
-                            keys[block],
-                            queries[step],
-                            scores[block],
-                        )
-                logits = []
+                for block in range_constexpr(score_blocks):
+                    fx.gemm(
+                        atom,
+                        scores[block],
+                        keys[block],
+                        queries[step],
+                        scores[block],
+                    )
+            logits = []
+            if fx.const_expr(not split_output):
+                for block in range_constexpr(score_blocks):
+                    score = fx.Vector(scores[block].load())
+                    for i in range_constexpr(8):
+                        row = (block * 16 + half * 8 + i + rotation) % kv_tile
+                        live = row < live_masks[0]
+                        logits.append(live.select(score[i], lowest))
+            else:
+                # Preserve split's original rotated ballot mask and QK order.
                 for block in range_constexpr(score_blocks):
                     score = fx.Vector(scores[block].load())
                     mask = live_masks[block // 2]
@@ -439,93 +515,88 @@ def build_primary_api(
                     for i in range_constexpr(8):
                         live = ((mask >> ((block % 2) * 16 + half * 8 + i)) & 1) != 0
                         logits.append(live.select(score[i], lowest))
-                maxima = logits
-                for level in range_constexpr(reduce_levels):
-                    maxima = [
-                        fx.maxnumf(maxima[2 * i], maxima[2 * i + 1])
-                        for i in range_constexpr((kv_tile // 2) >> (level + 1))
-                    ]
-                previous = fx.Float32(state[chunks])
-                peak = fx.maxnumf(previous, maxima[0] * temperature)
-                peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
-                needs_rescale = (
-                    fx.Int32(fx.rocdl.ballot(T.i32, peak - previous > 8.0)) != 0
-                )
-                peak = needs_rescale.select(peak, previous)
-                accumulators = [
-                    fx.Vector(state[chunk]) for chunk in range_constexpr(chunks)
+            maxima = logits
+            for level in range_constexpr(reduce_levels):
+                maxima = [
+                    fx.maxnumf(maxima[2 * i], maxima[2 * i + 1])
+                    for i in range_constexpr((kv_tile // 2) >> (level + 1))
                 ]
-                previous_total = fx.Float32(state[chunks + 1])
-                # The main kernel rescales only when a wave advances its max
-                # by more than eight. Avoid multiplying the complete O tile
-                # by one at every KV iteration.
-                if needs_rescale:
-                    factor = _exp2(previous - peak)
-                    accumulators = [value * factor for value in accumulators]
-                    previous_total = previous_total * factor
-                probabilities = [_exp2(fx.fma(x, temperature, -peak)) for x in logits]
-                sums = probabilities
-                for level in range_constexpr(reduce_levels):
-                    sums = [
-                        sums[2 * i] + sums[2 * i + 1]
-                        for i in range_constexpr((kv_tile // 2) >> (level + 1))
-                    ]
-                total = sums[0] + sums[0].shuffle_xor(16, 32) + previous_total
-                weights = [
-                    _registers(
-                        fx.Vector.from_elements(
-                            [
-                                p.to(fx.BFloat16)
-                                for p in probabilities[b * 16 : (b + 1) * 16]
-                            ],
-                            fx.BFloat16,
-                        ),
+            previous = fx.Float32(state[chunks])
+            peak = fx.maxnumf(previous, maxima[0] * temperature)
+            peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
+            needs_rescale = fx.Int32(fx.rocdl.ballot(T.i32, peak - previous > 8.0)) != 0
+            peak = needs_rescale.select(peak, previous)
+            accumulators = [
+                fx.Vector(state[chunk]) for chunk in range_constexpr(chunks)
+            ]
+            previous_total = fx.Float32(state[chunks + 1])
+            # The main kernel rescales only when a wave advances its max
+            # by more than eight. Avoid multiplying the complete O tile
+            # by one at every KV iteration.
+            if needs_rescale:
+                factor = _exp2(previous - peak)
+                accumulators = [value * factor for value in accumulators]
+                previous_total = previous_total * factor
+            probabilities = [_exp2(fx.fma(x, temperature, -peak)) for x in logits]
+            sums = probabilities
+            for level in range_constexpr(reduce_levels):
+                sums = [
+                    sums[2 * i] + sums[2 * i + 1]
+                    for i in range_constexpr((kv_tile // 2) >> (level + 1))
+                ]
+            total = sums[0] + sums[0].shuffle_xor(16, 32) + previous_total
+            weights = [
+                _registers(
+                    fx.Vector.from_elements(
+                        [
+                            p.to(fx.BFloat16)
+                            for p in probabilities[b * 16 : (b + 1) * 16]
+                        ],
+                        fx.BFloat16,
+                    ),
+                    16,
+                    fx.BFloat16,
+                )
+                for b in range_constexpr(probability_blocks)
+            ]
+            updated = []
+            for chunk in range_constexpr(chunks):
+                accum = _registers(accumulators[chunk], 8, fx.Float32)
+                for phase in range_constexpr(probability_blocks):
+                    transposed = []
+                    for block in range_constexpr(2):
+                        row = (
+                            phase * 32 + block * 16 + half * 8 + lane % 8 + rotation
+                        ) % kv_tile
+                        address = (
+                            tile_base
+                            + kv_row_offset(row)
+                            + chunk * 16
+                            + (lane % 16 // 8) * 8
+                        )
+                        pointer = fx.to_llvm_ptr(
+                            fx.add_offset(fx.get_iter(tile), address)
+                        )
+                        # No fx.copy transpose atom for this WMMA fragment
+                        # exists in 0.5.5; use the supported ROCDL API.
+                        transposed.append(
+                            fx.Vector(
+                                fx.rocdl.ds_load_tr16_b128(T.vec(8, T.bf16), pointer)
+                            )
+                        )
+                    value = _registers(
+                        transposed[0].shuffle(transposed[1], list(range(16))),
                         16,
                         fx.BFloat16,
                     )
-                    for b in range_constexpr(probability_blocks)
-                ]
-                updated = []
-                for chunk in range_constexpr(chunks):
-                    accum = _registers(accumulators[chunk], 8, fx.Float32)
-                    for phase in range_constexpr(probability_blocks):
-                        transposed = []
-                        for block in range_constexpr(2):
-                            row = (
-                                phase * 32 + block * 16 + half * 8 + lane % 8 + rotation
-                            ) % kv_tile
-                            address = (
-                                tile_base
-                                + kv_row_offset(row)
-                                + chunk * 16
-                                + (lane % 16 // 8) * 8
-                            )
-                            pointer = fx.to_llvm_ptr(
-                                fx.add_offset(fx.get_iter(tile), address)
-                            )
-                            # No fx.copy transpose atom for this WMMA fragment
-                            # exists in 0.5.5; use the supported ROCDL API.
-                            transposed.append(
-                                fx.Vector(
-                                    fx.rocdl.ds_load_tr16_b128(
-                                        T.vec(8, T.bf16), pointer
-                                    )
-                                )
-                            )
-                        value = _registers(
-                            transposed[0].shuffle(transposed[1], list(range(16))),
-                            16,
-                            fx.BFloat16,
-                        )
-                        fx.gemm(atom, accum, value, weights[phase], accum)
-                    updated.append(accum.load().ir_value())
-                carried = (
-                    yield updated
-                    + [peak.ir_value(), total.ir_value()]
-                    + [x.ir_value() for x in next_masks]
-                )
-            results = carried[: chunks + 2]
-
+                    fx.gemm(atom, accum, value, weights[phase], accum)
+                updated.append(accum.load().ir_value())
+            carried = (
+                yield updated
+                + [peak.ir_value(), total.ir_value()]
+                + [x.ir_value() for x in next_masks]
+            )
+        results = carried[: chunks + 2]
         total, peak = fx.Float32(results[chunks + 1]), fx.Float32(results[chunks])
         if fx.const_expr(split_output):
             inverse = _positive_reciprocal(total)
