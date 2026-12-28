@@ -37,7 +37,10 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops, pipeline_fence
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    make_lds_copy_ops,
+    pipeline_fence,
+)
 from aiter.ops.flydsl.kernels.mxfp8_decode_gemm_gfx1250 import (
     A_KC,
     A_PAD,
@@ -228,7 +231,7 @@ def launch_oproj_ar(
         )
 
         def stamp(slot):
-            if const_expr(tl):
+            if const_expr(tl):  # noqa: SIM102
                 if tid == 0:
                     fx.ptr_store(_now32(), tlp + (bid * 4 + slot))
 

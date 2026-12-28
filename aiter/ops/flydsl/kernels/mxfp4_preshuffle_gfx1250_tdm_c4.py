@@ -29,7 +29,6 @@ from .gemm_common_gfx1250 import (
     workgroup_barrier,
 )
 from .kernels_common import ceildiv
-from .topk.topk_common import _warp_inclusive_prefix_i32
 from .mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
     tensor_store_gather,
@@ -50,6 +49,7 @@ from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
+from .topk.topk_common import _warp_inclusive_prefix_i32
 
 # mm31: this file is ROCm/aiter branch xiaobingsuper/m31-c4-gfx1250-opt (bbd61bd52)
 # aiter/ops/flydsl/kernels/mxfp4_preshuffle_gfx1250_tdm.py, added beside the December-main
@@ -635,7 +635,7 @@ def build_gemm_a8w4_tdm_task(
     TP_NCH = 0
     if psum_one_trip and (tp_gather or tile_meta is not None or dense_rows or m_align or cluster_m > 1):
         raise ValueError("psum_one_trip: the plain tile-map lookup (no m_align, no M cluster)")
-    if tp_lite:
+    if tp_lite:  # noqa: SIM102
         if not tp_gather or tile_m != tp_align or tp_align != 16 or tp_row_route or tp_lite > 16:
             raise ValueError("tp_lite: a tp_gather GEMM1 with tile_m == align == 16, <= 16 tokens, no row map")
     if tp_lite and tp_plan:
@@ -2361,7 +2361,7 @@ def build_gemm_a8w4_tdm_task(
                 def ga_store(stage, vals):
                     for q, (in_q, _, _, off) in enumerate(ga_items):
                         v = Vec.from_elements(vals[4 * q : 4 * q + 4], fx.Int32)
-                        if const_expr(GA_N % GA_BLOCK == 0):
+                        if const_expr(GA_N % GA_BLOCK == 0):  # noqa: SIM114
                             lds_store_b128(
                                 stC_idx, off + fx.Int32(stage) * A_LDS_STAGE, v.ir_value()
                             )
@@ -3954,7 +3954,7 @@ def launch_gemm_a8w4_tdm_shared_fold(
     ``sh_tile_m`` and of the e8m0 output tile); the dense A rows and A scales
     must be readable up to it.
     """
-    common = dict(
+    common = dict(  # noqa: C408
         K=K,
         out_is_f16=out_is_f16,
         stage1_act=stage1_act,

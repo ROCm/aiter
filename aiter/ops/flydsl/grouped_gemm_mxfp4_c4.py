@@ -205,7 +205,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     rolled_drain=0,
     m_align=0,
     k_waves=1,
-    shared_fold: "SharedFoldTiles | None" = None,
+    shared_fold: SharedFoldTiles | None = None,
     tp_gather: dict | None = None,
     psum_one_trip: int = 0,
     tile_order=0,
@@ -573,7 +573,7 @@ class SharedFoldTiles:
     the e8m0 tile ``16 * quant_wmma_rep``.
     """
 
-    __slots__ = (
+    __slots__ = (  # noqa: RUF023
         "out",
         "a",
         "w",
@@ -645,7 +645,9 @@ def _grouped_gemm_shared_fold(
     k_waves,
     tp_gather=None,
 ):
-    from .kernels.mxfp4_preshuffle_gfx1250_tdm_c4 import launch_gemm_a8w4_tdm_shared_fold
+    from .kernels.mxfp4_preshuffle_gfx1250_tdm_c4 import (
+        launch_gemm_a8w4_tdm_shared_fold,
+    )
 
     n_tiles = (N + tile_n - 1) // tile_n
     if (
