@@ -363,18 +363,11 @@ def _combined_routing_fused(
 
 
 # -----------------------------------------------------------------------------
-# expert-parallel sort: routing over ALREADY-DISPATCHED rows
+# expert-parallel sort: routing over ALREADY-DISPATCHED rows (`ep_sort_routing`)
 #
-# The kernels below serve `ep_sort_routing`, which starts from the output of
-# an expert-parallel all-to-all instead of from router logits. The top-k choice
-# is already made and the rows have been permuted across ranks, so there is no
-# bitmatrix to reduce and only *some* gates of a given row belong to this rank.
-#
-# A CTA owns BLOCK consecutive gates. It counts them per expert (one histogram
-# per CTA, no per-gate atomics) and ranks them by a sort of (expert, gate) keys.
-# Each expert's first row comes from the per-CTA counts. So each expert's rows
-# are in ascending gate order, and the result does not depend on the CTA
-# schedule.
+# A CTA owns BLOCK consecutive gates: it counts them per expert and sorts
+# (expert, gate) keys. The per-CTA counts give each expert's first row, so its
+# rows are in ascending gate order for any CTA schedule.
 # -----------------------------------------------------------------------------
 
 
@@ -604,16 +597,9 @@ def _ep_gate_prep_scan_kernel(
     HAS_DST_ROW: tl.constexpr,
     JOIN: tl.constexpr,
 ):
-    """EP sort kernel A: gating + per-CTA histogram (CtaHist).
-
-    Without JOIN that is all: each CTA of kernel B sums CtaHist itself.
-
-    With JOIN (very large grids) each CTA also adds its histogram to HistAtomic
-    with one atomic per non-empty expert, then takes a ticket. The CTA that draws
-    the last ticket owns the scan and ExptData stage1. No CTA waits for another,
-    so any occupancy is safe. HistAtomic and Ticket are left zeroed for the next
-    call.
-    """
+    """EP sort kernel A: gating + per-CTA histogram (CtaHist). With JOIN the CTA that
+    draws the last ticket also does the scan and ExptData stage1, then zeroes the
+    scratch (HistAtomic, Ticket) for the next call."""
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_gates
@@ -702,13 +688,9 @@ def _ep_scatter_expt_data_kernel(
     MAX_TOK: tl.constexpr,
     PEER_ROWS: tl.constexpr,
 ):
-    """EP sort kernel B: sorted scatter | ExptData stage2, split by CTA index.
-
-    The first N_EXPTS CTAs write MDTileInfo. A scatter CTA ranks its gates by a
-    sort; each expert's first row is its offset plus the counts of the CTAs in
-    front (rows in ascending gate order). Without JOIN every CTA sums CtaHist
-    itself, and also writes the ExptData stage1 outputs of kernel A.
-    """
+    """EP sort kernel B: the first N_EXPTS CTAs write MDTileInfo, the others sort and
+    scatter their gates behind the rows of the CTAs in front. Without JOIN every CTA
+    sums CtaHist itself, and the scatter CTAs write the ExptData stage1 outputs."""
     pid = tl.program_id(0)
     bins = tl.arange(0, N_BINS)
     if not JOIN:

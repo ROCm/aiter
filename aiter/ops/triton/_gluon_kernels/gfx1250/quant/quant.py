@@ -4,8 +4,10 @@
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._gluon_kernels.common.utils import mx_e8m0_scale
-from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_ceil_scale_from_amax
+from aiter.ops.triton._gluon_kernels.common.utils import (
+    mx_e8m0_scale,
+    mxfp4_downcast_gfx1250,
+)
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _gluon_dynamic_mxfp4_quant_kernel_gfx1250_repr = make_kernel_repr(
@@ -22,31 +24,6 @@ _gluon_dynamic_mxfp4_quant_kernel_gfx1250_repr = make_kernel_repr(
         "NUM_BUFFERS",
     ],
 )
-
-
-@gluon.jit
-def _mxfp4_downcast_op(
-    x,
-    BLOCK_SIZE_N: gl.constexpr,
-    BLOCK_SIZE_M: gl.constexpr,
-    MXFP4_QUANT_BLOCK_SIZE: gl.constexpr,
-    SCALING_MODE: gl.constexpr,
-):
-    """x (fp32) -> packed mxfp4 via scaled_downcast, plus its e8m0 scale.
-    SCALING_MODE: 0 is "even" (mx_e8m0_scale), 1 is "ceil"
-    (_mxfp4_ceil_scale_from_amax)."""
-    NUM_QUANT_BLOCKS: gl.constexpr = BLOCK_SIZE_N // MXFP4_QUANT_BLOCK_SIZE
-    x_grouped = x.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS, MXFP4_QUANT_BLOCK_SIZE)
-    amax = gl.max(gl.abs(x_grouped), axis=-1, keep_dims=True)
-    if SCALING_MODE == 0:
-        bs_e8m0 = mx_e8m0_scale(amax, 2)
-    else:
-        bs_e8m0, _ = _mxfp4_ceil_scale_from_amax(amax)
-    bs_e8m0 = bs_e8m0.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS)
-
-    x_fp4 = gl.amd.cdna5.scaled_downcast(x, bs_e8m0, "e2m1", axis=1)
-
-    return x_fp4, bs_e8m0
 
 
 @gluon.jit
@@ -89,7 +66,7 @@ def _mxfp4_quant_tile(
             pid_n * BLOCK_SIZE_N + gl.arange(0, BLOCK_SIZE_N, layout=gLayoutN)
         ) < N
         x_reg = gl.where(col_valid[None, :], x_reg, 0.0)
-    out_fp4, bs_e8m0 = _mxfp4_downcast_op(
+    out_fp4, bs_e8m0 = mxfp4_downcast_gfx1250(
         x_reg, BLOCK_SIZE_N, BLOCK_SIZE_M, MXFP4_QUANT_BLOCK_SIZE, SCALING_MODE=0
     )
 

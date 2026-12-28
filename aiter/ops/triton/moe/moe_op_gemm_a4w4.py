@@ -178,7 +178,7 @@ def m2bucket(m):
     return "xxlarge"
 
 
-def get_kernel_config_gluon(m, n, k, routing_data):
+def get_kernel_config_gluon(m, n, k, routing_data, preshuffled):
     block_m = routing_data.block_m
 
     arch = get_arch()
@@ -203,6 +203,9 @@ def get_kernel_config_gluon(m, n, k, routing_data):
     )
 
     num_buffers = min(num_buffers, triton.cdiv(k, block_k))
+    if not preshuffled:
+        # unshuffled W tiles are padded in LDS: some tuned tiles need fewer buffers
+        num_buffers = min(num_buffers, cfg.get("unshuffled_num_buffers", num_buffers))
 
     ret = {
         "block_m": block_m,
@@ -289,10 +292,6 @@ def moe_gemm_a4w4(
     # reduction to actually run, i.e. scatter_indx is not None or split_k > 1.
     # Mirrors moe_gemm_a8w4.
     y_out=None,
-    # With gate_valid: (1,) int32 live-row count. The grouped reduce may then leave
-    # the rows past it unwritten instead of zero (their gates are all dead). Only for
-    # consumers that never read those rows. Mirrors moe_gemm_a8w4.
-    reduce_num_rows=None,
     # Deliver GEMM2's un-reduced rows into an EP combine staging window instead
     # of reducing them locally. Same contract as moe_gemm_a8w4's `ep_scatter`.
     # Folded into the gluon epilogue when `ep_scatter.fused`; otherwise (and
@@ -305,6 +304,10 @@ def moe_gemm_a4w4(
     # directly and that separate launch over the intermediate disappears.
     # GEMM1-style only -- requires split_k == 1 and no scatter_indx.
     out_mx_quant: bool = False,
+    # With gate_valid: (1,) int32 live-row count. The grouped reduce may then leave
+    # the rows past it unwritten instead of zero (their gates are all dead). Only for
+    # consumers that never read those rows. Mirrors moe_gemm_a8w4.
+    reduce_num_rows=None,
 ):
     """
     Y[:, :] = 0.
@@ -362,7 +365,7 @@ def moe_gemm_a4w4(
 
     # compute optimization flags
     if use_gluon:
-        config = get_kernel_config_gluon(M, N, K, routing_data)
+        config = get_kernel_config_gluon(M, N, K, routing_data, preshuffle_weights)
         split_k = 1
     else:
         config = get_kernel_config_triton(M, N, K, routing_data)

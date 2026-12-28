@@ -903,12 +903,34 @@ def _ep_sort_torch(ids, weights, expert_map, n_local, live_rows, src_map, max_to
     return hist, rows, pos, weights.flatten()[rows], valid, dst
 
 
-# (rows, topk, live rows): one CTA, two kernels, two kernels with the join (gfx1250 table)
+def ep_sort_inputs(n_rows, topk, live_rows, n_global, n_local, max_tok):
+    """Rows one rank (the second) receives from an EP all-to-all, and its expert map."""
+    # global expert -> local id on this rank, -1 elsewhere; the last entry takes clamped pad ids
+    expert_map = torch.full((n_global + 1,), -1, dtype=torch.int32, device="cuda")
+    expert_map[n_local : 2 * n_local] = torch.arange(
+        n_local, dtype=torch.int32, device="cuda"
+    )
+    ids = torch.randint(0, n_global, (n_rows, topk), device="cuda").int()
+    weights = torch.rand((n_rows, topk), dtype=torch.float32, device="cuda")
+    num_local_tokens = torch.tensor([live_rows], dtype=torch.int32, device="cuda")
+    origin = torch.randint(0, n_global // n_local, (n_rows,), device="cuda")
+    src_map = (
+        origin * max_tok + torch.randint(0, max_tok, (n_rows,), device="cuda")
+    ).int()
+    n_gates = n_rows * topk
+    block_m = max(16, min(triton.next_power_of_2(max(1, n_gates // n_global)), 128))
+    bufs = _compute_expt_data_internal(n_local, n_gates, block_m, "cuda")
+    return weights, ids, expert_map, num_local_tokens, src_map, bufs, block_m
+
+
+# (rows, topk, live rows): one CTA (1024 gates: gfx950 only), two kernels, two kernels with
+# the join (gfx950: from 8000 gates)
 @pytest.mark.parametrize(
     "n_rows, topk, live_rows, geometry",
     [
         (40, 8, 33, True),
         (24, 8, 24, False),
+        (128, 8, 120, True),
         (1000, 8, 937, True),
         (262208, 8, 262200, True),
     ],
@@ -917,26 +939,12 @@ def test_ep_sort_routing(n_rows, topk, live_rows, geometry):
     if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
         pytest.skip("MOE stack not fully implemented on non-CDNA4 arch yet.")
     torch.manual_seed(0)
-    n_global, ep = 256, 4
-    n_local = n_global // ep
-    rank = 1
-    # global expert -> local id on this rank, -1 elsewhere; the last entry takes clamped pad ids
-    expert_map = torch.full((n_global + 1,), -1, dtype=torch.int32, device="cuda")
-    expert_map[rank * n_local : (rank + 1) * n_local] = torch.arange(
-        n_local, dtype=torch.int32, device="cuda"
-    )
-    ids = torch.randint(0, n_global, (n_rows, topk), device="cuda").int()
-    weights = torch.rand((n_rows, topk), dtype=torch.float32, device="cuda")
-    num_local_tokens = torch.tensor([live_rows], dtype=torch.int32, device="cuda")
-    max_tok = 4096
-    origin = torch.randint(0, ep, (n_rows,), device="cuda")
-    src_map = (
-        origin * max_tok + torch.randint(0, max_tok, (n_rows,), device="cuda")
-    ).int()
-    geom = EpScatterGeometry(src_map, max_tok, max_tok * topk) if geometry else None
+    n_local, max_tok = 64, 4096
     n_gates = n_rows * topk
-    block_m = max(16, min(triton.next_power_of_2(max(1, n_gates // n_global)), 128))
-    bufs = _compute_expt_data_internal(n_local, n_gates, block_m, "cuda")
+    weights, ids, expert_map, num_local_tokens, src_map, bufs, block_m = ep_sort_inputs(
+        n_rows, topk, live_rows, 256, n_local, max_tok
+    )
+    geom = EpScatterGeometry(src_map, max_tok, max_tok * topk) if geometry else None
     hist, gather, scatter, scal, valid, dst = ep_sort_routing(
         weights,
         ids,

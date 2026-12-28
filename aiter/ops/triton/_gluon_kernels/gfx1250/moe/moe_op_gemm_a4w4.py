@@ -5,7 +5,7 @@ import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
-from aiter.ops.triton._gluon_kernels.common.utils import mx_e8m0_scale
+from aiter.ops.triton._gluon_kernels.common.utils import mxfp4_downcast_gfx1250
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     remap_xcd,
@@ -1086,7 +1086,7 @@ def _moe_gemm_a4w4_prefill(
         # MXFP4 emit. The consuming GEMM reads ACTIVATION scales unswizzled in
         # every branch -- SWIZZLE_MX_SCALE gates only w_scales -- so plain
         # row-major [M, yN/32] e8m0 is exactly the layout it wants. And
-        # mx_e8m0_scale + scaled_downcast are what `mxfp4_quant` runs on gfx1250
+        # mxfp4_downcast_gfx1250 is what `mxfp4_quant` runs on gfx1250
         # (gluon_dynamic_mxfp4_quant_kernel_gfx1250), so the bytes are identical
         # to the standalone launch this replaces.
         gl.static_assert(
@@ -1096,16 +1096,10 @@ def _moe_gemm_a4w4_prefill(
         # Quant groups are 32 wide along N and OUT_BLOCK_N % 32 == 0, so every
         # group lies inside this tile: no cross-program reduction, and the
         # amax of a padding row can only ever affect that same padding row.
-        # e8m0 scale: the same amax rounding as _mxfp4_quant_op; e2m1 payload: the
-        # hardware v_cvt_scalef32_pk8_fp4 (8 values a lane, divides by 2^(e8m0 - 127)).
         xq = out.to(gl.bfloat16).to(gl.float32)
-        amax = gl.max(
-            gl.abs(xq.reshape(BLOCK_M, NUM_QB, 32)),
-            axis=-1,
-            keep_dims=True,
+        packed, bs_e8m0 = mxfp4_downcast_gfx1250(
+            xq, OUT_BLOCK_N, BLOCK_M, 32, SCALING_MODE=0
         )
-        bs_e8m0 = mx_e8m0_scale(amax, 2).reshape(BLOCK_M, NUM_QB)
-        packed = gl.amd.cdna5.scaled_downcast(xq, bs_e8m0, "e2m1", axis=1)
         # The two stores get their own row offsets rather than sharing one. The
         # values and the scales come off different tails of the reshape/split
         # chain and so carry different layouts; a shared offset tensor would have
@@ -1925,7 +1919,7 @@ def _moe_gemm_a4w4_decode(
         # MXFP4 emit. The consuming GEMM reads ACTIVATION scales unswizzled in
         # every branch -- SWIZZLE_MX_SCALE gates only w_scales -- so plain
         # row-major [M, yN/32] e8m0 is exactly the layout it wants. And
-        # mx_e8m0_scale + scaled_downcast are what `mxfp4_quant` runs on gfx1250
+        # mxfp4_downcast_gfx1250 is what `mxfp4_quant` runs on gfx1250
         # (gluon_dynamic_mxfp4_quant_kernel_gfx1250), so the bytes are identical
         # to the standalone launch this replaces.
         gl.static_assert(
@@ -1935,16 +1929,10 @@ def _moe_gemm_a4w4_decode(
         # Quant groups are 32 wide along N and OUT_BLOCK_N % 32 == 0, so every
         # group lies inside this tile: no cross-program reduction, and the
         # amax of a padding row can only ever affect that same padding row.
-        # e8m0 scale: the same amax rounding as _mxfp4_quant_op; e2m1 payload: the
-        # hardware v_cvt_scalef32_pk8_fp4 (8 values a lane, divides by 2^(e8m0 - 127)).
         xq = out.to(gl.bfloat16).to(gl.float32)
-        amax = gl.max(
-            gl.abs(xq.reshape(BLOCK_M, NUM_QB, 32)),
-            axis=-1,
-            keep_dims=True,
+        packed, bs_e8m0 = mxfp4_downcast_gfx1250(
+            xq, OUT_BLOCK_N, BLOCK_M, 32, SCALING_MODE=0
         )
-        bs_e8m0 = mx_e8m0_scale(amax, 2).reshape(BLOCK_M, NUM_QB)
-        packed = gl.amd.cdna5.scaled_downcast(xq, bs_e8m0, "e2m1", axis=1)
         # The two stores get their own row offsets rather than sharing one. The
         # values and the scales come off different tails of the reshape/split
         # chain and so carry different layouts; a shared offset tensor would have

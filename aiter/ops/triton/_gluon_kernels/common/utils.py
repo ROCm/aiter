@@ -8,6 +8,7 @@ from triton.experimental.gluon import language as gl
 from triton.language.extra.hip import libdevice
 from triton.language.target_info import current_target
 
+from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_ceil_scale_from_amax
 from aiter.ops.triton._triton_kernels.rope.rope import _get_gptj_rotated_x
 
 # Triton main renamed shared_memory_descriptor._reinterpret to reinterpret
@@ -102,6 +103,31 @@ def mx_e8m0_scale(amax, EXP_OFFSET: gl.constexpr):
     # +inf and values below -0 (log2 is +inf or NaN) give 254. +0 and -0 give 0.
     sat = (r >= 0x7F800000) & (e != 0)
     return gl.where(sat, 254, scale).to(gl.uint8)
+
+
+@gluon.jit
+def mxfp4_downcast_gfx1250(
+    x,
+    BLOCK_SIZE_N: gl.constexpr,
+    BLOCK_SIZE_M: gl.constexpr,
+    MXFP4_QUANT_BLOCK_SIZE: gl.constexpr,
+    SCALING_MODE: gl.constexpr,
+):
+    """x (fp32) -> packed mxfp4 via scaled_downcast, plus its e8m0 scale.
+    SCALING_MODE: 0 is "even" (mx_e8m0_scale), 1 is "ceil"
+    (_mxfp4_ceil_scale_from_amax)."""
+    NUM_QUANT_BLOCKS: gl.constexpr = BLOCK_SIZE_N // MXFP4_QUANT_BLOCK_SIZE
+    x_grouped = x.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS, MXFP4_QUANT_BLOCK_SIZE)
+    amax = gl.max(gl.abs(x_grouped), axis=-1, keep_dims=True)
+    if SCALING_MODE == 0:
+        bs_e8m0 = mx_e8m0_scale(amax, 2)
+    else:
+        bs_e8m0, _ = _mxfp4_ceil_scale_from_amax(amax)
+    bs_e8m0 = bs_e8m0.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS)
+
+    x_fp4 = gl.amd.cdna5.scaled_downcast(x, bs_e8m0, "e2m1", axis=1)
+
+    return x_fp4, bs_e8m0
 
 
 @gluon.jit

@@ -11,6 +11,13 @@ external residual fold-in.
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+
+_reduce_grouped_valid_gluon_repr = make_kernel_repr(
+    "reduce_grouped_valid_gluon",
+    ["N", "BLOCK_N", "B", "K", "VEC", "NUM_WARPS", "HAS_EXT_RESIDUAL"],
+)
+
 
 @gluon.jit
 def reduce_grouped_gluon(
@@ -73,7 +80,7 @@ def reduce_grouped_gluon(
     gl.amd.gfx1250.buffer_store(acc.to(Out.dtype.element_ty), Out, o_offs, mask=o_mask)
 
 
-@gluon.jit
+@gluon.jit(repr=_reduce_grouped_valid_gluon_repr)
 def reduce_grouped_valid_gluon(
     X,  # [B, M, N], unit stride along N
     Out,  # [num_groups, N], unit stride along N

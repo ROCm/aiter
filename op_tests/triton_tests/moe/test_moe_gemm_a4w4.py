@@ -329,6 +329,29 @@ def test_op_qwen35(m, n, k, do_gather, do_scatter, apply_swiglu):
     )
 
 
+# Unshuffled weights with the two "large" tiles that need fewer LDS buffers for them:
+# bm32_n1024_k2048_large and bm128_n1024_k2048_large.
+@pytest.mark.parametrize("n_expts_tot", [16, 4])
+@pytest.mark.parametrize("hbm_swizzling", [False, True])
+def test_op_unshuffled_large_tiles(n_expts_tot, hbm_swizzling):
+    if get_arch() != "gfx1250":
+        pytest.skip("The tuned tiles are gfx1250 Gluon configs.")
+    test_op(
+        512,
+        1024,
+        2048,
+        True,
+        False,
+        False,
+        True,
+        n_expts_tot,
+        1,
+        hbm_swizzling,
+        False,
+        "gluon",
+    )
+
+
 # ---------------------------------------------
 # GEMM1 with the MXFP4 output fused (gfx1250)
 # ---------------------------------------------

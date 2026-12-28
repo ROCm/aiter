@@ -14,21 +14,11 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import select_leq_config
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
-# Launch of an arch without a DOWNCAST-MXFP table.
-_DOWNCAST_MXFP_UNTUNED = {
-    "block_out": 128,
-    "block_quant": 32,
-    "num_warps": 8,
-    "grid_out_multiple": 1,
-}
-
 
 @functools.lru_cache(maxsize=4096)
 def _downcast_mxfp_launch(arch, rows, cols):
     """Tile, num_warps and grid multiple for a rows x cols source (shared dict, read only)."""
     table = get_moe_dispatch("DOWNCAST-MXFP", arch, "triton")
-    if not table:
-        return _DOWNCAST_MXFP_UNTUNED
     return select_leq_config(table, axes=("N", "M"), N=cols, M=rows)
 
 

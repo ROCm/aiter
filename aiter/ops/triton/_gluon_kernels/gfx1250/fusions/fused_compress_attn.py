@@ -12,8 +12,8 @@ from aiter.ops.triton._gluon_kernels.common.utils import (
     exp_scaled,
     interleaved_rope,
     load_interleaved_cos_sin,
+    mxfp4_downcast_gfx1250,
 )
-from aiter.ops.triton._gluon_kernels.gfx1250.quant.quant import _mxfp4_downcast_op
 from aiter.ops.triton._triton_kernels.common.rmsnorm import _rmsnorm_op
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -174,7 +174,7 @@ def fused_compress_attn_fp4_gfx1250(
 
         # --- MXFP4 ---
         # SCALING_MODE=1 rounds each scale up, as the torch reference does.
-        packed, scales = _mxfp4_downcast_op(
+        packed, scales = mxfp4_downcast_gfx1250(
             rotated,
             BLOCK_SIZE_N=HEAD_DIM,
             BLOCK_SIZE_M=1,

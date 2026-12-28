@@ -546,17 +546,11 @@ class EpScatterGeometry:
 # below is paid once per process rather than once per layer per step.
 _EP_SORT_SCRATCH = {}
 
-# Sort launch of an arch without an EP-SORT table: the two kernels with the
-# grid-wide join, which is correct for any number of gates.
-_EP_SORT_UNTUNED = {"path": "two_kernel_join", "block_gates": 256, "num_warps": 4}
-
 
 @functools.lru_cache(maxsize=4096)
 def _ep_sort_launch(arch, n_gates):
     """Sort path, gates per CTA and num_warps for n_gates (shared dict, read only)."""
     table = get_moe_dispatch("EP-SORT", arch, "triton")
-    if not table:
-        return _EP_SORT_UNTUNED
     return select_leq_config(table, n_gates, prefix="GATES_LEQ_")
 
 
