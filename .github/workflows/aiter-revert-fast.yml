@@ -281,6 +281,15 @@ jobs:
           ref: ${{ needs.resolve.outputs.ref }}
           persist-credentials: false
 
+      # The target ref can predate the job container support in this script.
+      - name: Checkout validation script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .revert-fast
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Sync submodules
         run: |
           set -ex
@@ -289,7 +298,7 @@ jobs:
           echo "CK commit: $(git -C 3rdparty/composable_kernel rev-parse HEAD)"
 
       - name: Run focused validation
-        run: python3 .github/scripts/aiter_revert_fast.py
+        run: python3 .revert-fast/.github/scripts/aiter_revert_fast.py
 
       - name: Upload focused validation log
         if: always()
