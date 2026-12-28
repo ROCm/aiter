@@ -160,7 +160,14 @@ def _gmm_gluon(lhs, rhs, group_sizes, bias, out, trans_rhs, config):
     num_warps = cfg["num_warps"]
     wmma_layout, operand_a, operand_b = create_wmma_layouts(num_warps)
     shared_a, shared_b = create_shared_layouts(
-        BM, BN, BK, layout, lhs.element_size() * 8
+        BM,
+        BN,
+        BK,
+        layout,
+        elem_bits_a=lhs.element_size() * 8,
+        elem_bits_b=rhs.element_size() * 8,
+        CTAS_M=1,
+        CTAS_N=1,
     )
     # Upper bound on the number of tiles; surplus programs exit immediately.
     grid = ((triton.cdiv(M, BM) + G) * triton.cdiv(N, BN),)

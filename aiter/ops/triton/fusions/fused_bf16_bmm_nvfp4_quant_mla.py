@@ -125,7 +125,16 @@ def fused_bf16_bmm_nvfp4_quant_mla(
         splits = max(1, get_num_sms() // heads)
         tiles = triton.cdiv(triton.cdiv(batch, block_m), splits)
         wmma, op_a, op_b = create_wmma_layouts(num_warps, warp_bases)
-        sh_a, sh_b = create_shared_layouts(block_m, block_n, D_NOPE, "TN", 16)
+        sh_a, sh_b = create_shared_layouts(
+            block_m,
+            block_n,
+            D_NOPE,
+            "TN",
+            elem_bits_a=16,
+            elem_bits_b=16,
+            CTAS_M=1,
+            CTAS_N=1,
+        )
         grid = (heads, triton.cdiv(triton.cdiv(batch, block_m), tiles))
         _fused_bf16_bmm_nvfp4_quant_mla_kernel[grid](
             q_nope,

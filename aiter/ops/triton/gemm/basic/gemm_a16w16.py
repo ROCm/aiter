@@ -558,8 +558,13 @@ def _gemm_a16w16_native(
             REGISTER_STORE=config["REGISTER_STORE"],
             B2B_WMMA=config["B2B_WMMA"],
             READ_AHEAD=read_ahead,
-            coalesced_store_layout=create_store_layout(
-                config["BLOCK_N"], num_warps, elem_bits=y.element_size() * 8
+            # Only REGISTER_STORE 2 reads it.
+            coalesced_store_layout=(
+                create_store_layout(
+                    config["BLOCK_N"], num_warps, elem_bits=y.element_size() * 8
+                )
+                if config["REGISTER_STORE"] == 2
+                else None
             ),
             activation=_get_activation_from_str(activation) if activation else None,
             USE_ACTIVATION=activation is not None,

@@ -117,8 +117,10 @@ def batched_gemm_a16w8(
         BN,
         BK,
         "TN",
-        X.element_size() * 8,
+        elem_bits_a=X.element_size() * 8,
         elem_bits_b=WQ.element_size() * 8,
+        CTAS_M=1,
+        CTAS_N=1,
     )
     shared_c = gl.PaddedSharedLayout.with_identity_for(
         [[_pad_interval(BN, Y.element_size() * 8), config.get("C_PAD", 16)]],

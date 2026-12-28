@@ -46,7 +46,7 @@ def _pad_interval(extent, elem_bits):
 
 
 @gluon.constexpr_function
-def create_cluster_shared_layouts(
+def create_shared_layouts(
     BLOCK_M, BLOCK_N, BLOCK_K, LAYOUT, elem_bits_a, elem_bits_b, CTAS_M, CTAS_N
 ):
     """LDS layouts of the A and B tiles of a CTAS_M x CTAS_N cluster, padded after each row of a CTA's tile."""
@@ -74,22 +74,6 @@ def create_cluster_shared_layouts(
             [[pad_k_b, 8]], [BLOCK_N, BLOCK_K], [1, 0], cga_swap(cga_b)
         )
     return layout_a, layout_b
-
-
-def create_shared_layouts(
-    BLOCK_M: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    BLOCK_K: gl.constexpr,
-    LAYOUT: gl.constexpr,
-    elem_bits: int = 16,
-    elem_bits_b: int | None = None,
-):
-    """elem_bits sizes A's pad interval; elem_bits_b sizes B's (defaults to elem_bits)."""
-    if elem_bits_b is None:
-        elem_bits_b = elem_bits
-    return create_cluster_shared_layouts(
-        BLOCK_M, BLOCK_N, BLOCK_K, LAYOUT, elem_bits, elem_bits_b, 1, 1
-    )
 
 
 def create_warp_bases(num_warps):
@@ -262,7 +246,7 @@ def gemm_a16w16_gfx1250(
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=wmma_layout, k_width=8
     )
-    SHARED_LAYOUTS: gl.constexpr = create_cluster_shared_layouts(
+    SHARED_LAYOUTS: gl.constexpr = create_shared_layouts(
         BLOCK_M, BLOCK_N, BLOCK_K, LAYOUT, 16, 16, CTAS_M, CTAS_N
     )
     shared_a: gl.constexpr = SHARED_LAYOUTS[0]
