@@ -42,6 +42,7 @@ from .protocol import (
     CTL_ERR,
     CTL_TALLY,
     FLAG_STRIDE,
+    GATE_SLEEP,
     GATE_STRIDE,
     PREF_DEPTH,
     RUN_STRIDE,
@@ -153,13 +154,129 @@ def reserve_grouped(kc, n_routes):
 
 
 @device_fn
+def reserve_batches(kc, n_routes):
+    """One CTA per 512 routes reserves one run per nonempty expert.
+
+    Each route has one producer and one consuming wave. Slots never opens
+    the compact send gates, so use them as zero-initialized mailboxes.
+    A very uneven source exceeding that space uses direct atomics instead.
+    """
+    ar, bid, tid, wave, lane = kc.ar, kc.bid, kc.tid, kc.wave, kc.lane
+    npes, epr, experts = kc.npes, kc.EPR, kc.E
+    peer_va, par, ctl = kc.peer_va, kc.par, kc.rsrc_ctl
+    first = bid * fx.Int32(512)
+    if (first < n_routes) & (n_routes <= fx.Int32(kc.G * GATE_STRIDE)):
+        bases = ar + fx.Int32(experts * 4)
+        for j in range_constexpr((experts + 127) // 128):
+            comm_ops.store_i32_lds(
+                fx.Int64(ar + (tid + fx.Int32(128 * j)) * fx.Int32(4)), 0
+            )
+        _rawbar()
+        positions = []
+        for j in range_constexpr(4):
+            r = first + tid + fx.Int32(j * 128)
+            # The ordinary ids descriptor spans 4 GiB, so a masked
+            # 0x7fffffff load is not necessarily out of bounds.
+            idx = fx.Int32((r < n_routes).select(r, fx.Int32(0)))
+            v = fx.Int32(buffer_load(kc.rsrc_ids, idx, vec_width=1, dtype=T.i32))
+            live = (r < n_routes) & (v >= fx.Int32(0)) & (v < fx.Int32(experts))
+            e = fx.Int32(live.select(v, fx.Int32(0)))
+            local = fx.Int32(
+                comm_ops.atomic_add_lds(
+                    fx.Int64(ar + e * fx.Int32(4)),
+                    fx.Int32(live.select(fx.Int32(1), fx.Int32(0))),
+                )
+            )
+            positions.append((e, local))
+        _rawbar()
+        # Each wave owns a destination at EP4, half a destination at
+        # EP2, or two at EP8. Mask the padded lanes of 24/48-expert ranks.
+        pending = []
+        for d in range_constexpr((npes + 3) // 4):
+            dst = wave // fx.Int32(4 // min(npes, 4)) + fx.Int32(d * 4)
+            remote = create_buffer_resource_from_addr(
+                peer_va(dst, kc.off_ctl), num_records_bytes=kc.SRC_OFF
+            )
+            for j in range_constexpr((min(epr, 96) + 31) // 32):
+                le = lane + fx.Int32(j * 32)
+                if const_expr(npes == 2):
+                    le = le + (wave & fx.Int32(1)) * fx.Int32(96)
+                e = dst * fx.Int32(epr) + le
+                valid = le < fx.Int32(epr)
+                safe = fx.Int32(valid.select(e, fx.Int32(0)))
+                n = fx.Int32(comm_ops.load_i32_lds(fx.Int64(ar + safe * fx.Int32(4))))
+                addr = (par * fx.Int32(kc.EPR_PAD) + le) * fx.Int32(RUN_STRIDE * 4)
+                old = _buffer_atomic_add_ret(
+                    remote,
+                    fx.Int32((valid & (n != fx.Int32(0))).select(addr, fx.Int32(_OOB))),
+                    n,
+                    SCOPE_SYS,
+                )
+                pending.append((e, old, valid))
+        for j in range_constexpr(len(pending)):
+            e, old, valid = pending[j]
+            if valid:
+                comm_ops.store_i32_lds(fx.Int64(bases + e * fx.Int32(4)), old)
+        _rawbar()
+        # Every reservation has returned. Count once per batch so the
+        # destination can plan while the payload waves are still working.
+        if wave == fx.Int32(0):
+            left = n_routes - first
+            count = fx.Int32((left < fx.Int32(512)).select(left, fx.Int32(512)))
+            signal_reserved(kc, count, n_routes)
+        for j in range_constexpr(4):
+            e, local = positions[j]
+            base = fx.Int32(comm_ops.load_i32_lds(fx.Int64(bases + e * fx.Int32(4))))
+            r = first + tid + fx.Int32(j * 128)
+            buffer_store(
+                base + local + fx.Int32(1),
+                ctl,
+                fx.Int32(kc.GATE_S) + r,
+                mask=r < n_routes,
+                cache_modifier=SCOPE_DEV,
+            )
+
+
+@device_fn
+def batch_offset(kc, r):
+    ctl, lane = kc.rsrc_ctl, kc.lane
+    spin_end, alive, spin_fail = kc.spin_end, kc.alive, kc.spin_fail
+    word = fx.Int32(kc.GATE_S) + r
+    off = _uniform(_load_i32_dev(ctl, word))
+    end = spin_end()
+    live = fx.Int32(1)
+    while (off == fx.Int32(0)) & (live != fx.Int32(0)):
+        fx.rocdl.s_sleep(GATE_SLEEP)
+        off = _uniform(_load_i32_dev(ctl, word))
+        live = alive(end)
+    if off == fx.Int32(0):
+        spin_fail(1)
+    # publish_produced drains this store before the step can close. No
+    # generation tag can alias a route dormant across a counter wrap.
+    buffer_store(
+        fx.Int32(0), ctl, word, mask=lane == fx.Int32(0), cache_modifier=SCOPE_DEV
+    )
+    return off - fx.Int32(1)
+
+
+def _reserve_one(kc, dst, le, live0):
+    remote = create_buffer_resource_from_addr(
+        kc.peer_va(dst, kc.off_ctl), num_records_bytes=kc.SRC_OFF
+    )
+    addr = (kc.par * fx.Int32(kc.EPR_PAD) + le) * fx.Int32(RUN_STRIDE * 4)
+    return _buffer_atomic_add_ret(
+        remote, fx.Int32(live0.select(addr, fx.Int32(_OOB))), 1, SCOPE_SYS
+    )
+
+
+@device_fn
 def produce(kc, n_mine):
     """1. DISPATCH; returns (routes this wave produced, this rank's routes)."""
-    CAP, DEST_STRIDE, E, EPR, EPR_PAD = kc.CAP, kc.DEST_STRIDE, kc.E, kc.EPR, kc.EPR_PAD
+    CAP, DEST_STRIDE, E, EPR = kc.CAP, kc.DEST_STRIDE, kc.E, kc.EPR
     G, H, K, NG = kc.G, kc.H, kc.K, kc.NG
     NGL = kc.NGL
     PAYLOAD, ROW = kc.PAYLOAD, kc.ROW
-    SRC_OFF, addr_ctl, lane = kc.SRC_OFF, kc.addr_ctl, kc.lane
+    addr_ctl, lane = kc.addr_ctl, kc.lane
 
     # A lane quantizes NG 32-column groups; with hidden % 1024 the last slab
     # holds NGL < WAVE groups. Its idle lanes reread a group of the previous
@@ -180,7 +297,7 @@ def produce(kc, n_mine):
     def _slanes(jj):
         return NGL // 4 if (PART and jj == NG - 1) else 8
 
-    off_ctl, off_disp, off_rowmap, par = kc.off_ctl, kc.off_disp, kc.off_rowmap, kc.par
+    off_disp, off_rowmap = kc.off_disp, kc.off_rowmap
     peer_va, rank, rsrc_ids, rsrc_wts = kc.peer_va, kc.rank, kc.rsrc_ids, kc.rsrc_wts
     rsrc_x, tok = kc.rsrc_x, kc.tok
     wave_gid = kc.wave_gid
@@ -232,23 +349,12 @@ def produce(kc, n_mine):
         live0 = valid & (lane == fx.Int32(0))
         if const_expr(not kc.PEER_CLOSE):
             raws = load_token(t)
-        if const_expr(not kc.GROUP_RESERVE):
-            rsrc_run = create_buffer_resource_from_addr(
-                peer_va(dst, off_ctl), num_records_bytes=SRC_OFF
-            )
-            # Branch-free buffer atomic: idle lanes address past the resource
-            # and touch no memory; the return is waited on only at its first use.
-            off_l = _buffer_atomic_add_ret(
-                rsrc_run,
-                fx.Int32(
-                    live0.select(
-                        (par * fx.Int32(EPR_PAD) + le) * fx.Int32(RUN_STRIDE * 4),
-                        fx.Int32(_OOB),
-                    )
-                ),
-                1,
-                SCOPE_SYS,
-            )
+        if const_expr(kc.BATCH_RESERVE):
+            off_l = fx.Int32(0)
+            if n_routes > fx.Int32(G * GATE_STRIDE):
+                off_l = _reserve_one(kc, dst, le, live0)
+        elif const_expr(not kc.GROUP_RESERVE):
+            off_l = _reserve_one(kc, dst, le, live0)
         # Lane l owns 32-column groups l + 32 * jj: 64 B of bf16 in,
         # 16 B of fp4 and one e8m0 byte out (compact_plan._wire_quant).
         packed = []
@@ -296,6 +402,9 @@ def produce(kc, n_mine):
                 kc.rsrc_ctl, fx.Int32(kc.GATE_S + 256 * GATE_STRIDE) + r
             )
         off = _uniform(readlane(T.i32, arith.unwrap(off_l), 0))
+        if const_expr(kc.BATCH_RESERVE):  # noqa: SIM102 - preserve DSL staging
+            if n_routes <= fx.Int32(G * GATE_STRIDE):
+                off = batch_offset(kc, r)
         if valid & (off < fx.Int32(CAP)):
             row = le * fx.Int32(CAP) + off
             # Sized resources: a masked buffer store sends its idle

@@ -71,10 +71,11 @@ COMPACT_MAX_TOKENS = 8192
 # on the host during forward/capture. The profile is peak / mean rank rows
 # from a representative batch, not the local rank's load.
 DSV_BALANCED_MAX = 1.25
-DSV_BALANCED_TOKENS = 384
-# Real EP8 at 384 tokens/rank, slots -> STREAM (us/layer): Zipf(1)
-# 250.7 -> 185.2, uniform 144.8 -> 169.8. Keep slots for balanced profiles.
-EP8_SLOTS_TOKENS = 320
+DSV_BALANCED_TOKENS = 384  # EP16, placed weights
+# With batched reservations the M64 slots tile handles skewed steps too.
+# Real EP8, 384 tokens/rank, Zipf(1), plain weights: 255 -> 188 us/layer.
+EP8_SLOTS_TOKENS = 512
+EP8_SKEWED_SLOTS_TOKENS = 416
 EP16_SPLIT_AFTER = 2048
 
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
@@ -85,9 +86,9 @@ EP16_SPLIT_AFTER = 2048
 # the two-CTA STREAM schedule, including uneven DP prefill steps.
 EP4_MAX_TOKENS = 32768
 EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
-# A larger instance can still run ordinary M32 slots through 16 rows/expert.
-# At 192 tokens/rank this avoids paying the M128 STREAM startup cost.
-EP4_PLACED_SLOTS_TOKENS = 256
+# Larger instances use ordinary M32 slots through 16 rows/expert, then
+# M64 with batched reservations through 32 rows/expert.
+EP4_PLACED_SLOTS_TOKENS = 512
 EP4_PREFILL_TOKENS = 8192
 
 
@@ -140,6 +141,15 @@ def _dsv_ep4(config) -> bool:
 def _dsv_stream(config) -> bool:
     """DSV4.1 Flash at EP8 / EP16."""
     return _dsv_recipe(config, 8, 16)
+
+
+def _dsv_24_local(config) -> bool:
+    """The four-rank DSV4.1 shard with EP16's 24 experts per rank."""
+    return (
+        config.world_size == 4
+        and config.experts_per_rank == 24
+        and _dsv_stream_compatible(config)
+    )
 
 
 def ep4_shard(layout):
@@ -444,7 +454,19 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
                 tile_k=128,
                 num_buffers=SLOTS_N512_K128_BUFFERS[tile["tile_m"]],
             )
-    if max_tokens_per_rank <= by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape):
+    stream_until = by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape)
+    if tile["tile_m"] == 64 and _dsv_24_local(config):
+        # With one m-tile per expert, 9 W1 columns only fill 216 of 512
+        # CTAs. The plain reader can prefetch those wide tiles on small
+        # steps; otherwise spread W1/W2 over 18/20 columns.
+        if not placed and max_tokens_per_rank <= 192:
+            tile.update(tile_k2=256, num_buffers2=2)
+        else:
+            tile.update(tile_n=256, tile_k=256, num_buffers=3)
+            tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
+        if placed:
+            stream_until = 256
+    if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
@@ -454,6 +476,10 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     elif _dsv_stream(config):
         if config.world_size == 8:
             tile["ep4"] = "iod" if placed else "plain"
+            if max_tokens_per_rank > stream_until:
+                # Hot experts span multiple M64 tiles. Reuse the weights
+                # through L2 and split W2 into 20 columns on both layouts.
+                tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
         else:
             # EP16: stream the weights on small steps. The placed W2
             # layout also serves 256x256 (b_placed=2).
@@ -611,7 +637,8 @@ def slots_tokens(config) -> int:
     rows an expert and the instance's ``max_tokens_per_rank``."""
     from ..s1f_ctl import iod_placement_reason
 
-    if iod_placement_reason() is None:
+    placed = iod_placement_reason() is not None
+    if not placed:
         recv = SLOTS_RECV_BY_SHAPE.get(
             (config.hidden_dim, config.geometry.inter_dim, config.world_size),
             SLOTS_RECV,
@@ -625,12 +652,17 @@ def slots_tokens(config) -> int:
         )
         if _dsv_ep4(config):
             recv = config.world_size * EP4_PLACED_SLOTS_TOKENS
-        elif _dsv_stream(config):
-            profile = os.environ.get(f"AITER_EP{config.world_size}_RANK_LOAD")
-            if profile and 1 <= float(profile) <= DSV_BALANCED_MAX:
-                recv = config.world_size * DSV_BALANCED_TOKENS
-            elif config.world_size == 8:
-                recv = config.world_size * EP8_SLOTS_TOKENS
+    if _dsv_stream(config):
+        profile = os.environ.get(f"AITER_EP{config.world_size}_RANK_LOAD")
+        if config.world_size == 8:
+            # Keep the earlier compact crossover for known rank skew.
+            # No routing hint is required for a full 4096-row slots step.
+            skewed = profile and float(profile) > DSV_BALANCED_MAX
+            recv = config.world_size * (
+                EP8_SKEWED_SLOTS_TOKENS if skewed else EP8_SLOTS_TOKENS
+            )
+        elif placed and profile and 1 <= float(profile) <= DSV_BALANCED_MAX:
+            recv = config.world_size * DSV_BALANCED_TOKENS
     per_rank = max(1, recv // config.world_size)
     rows = SLOTS_ROWS_MAX.get(
         (config.hidden_dim, config.geometry.inter_dim, config.experts_per_rank),
@@ -664,6 +696,14 @@ def slots_variants(config) -> list:
     placed = iod_placement_reason() is not None
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
+    if _dsv_24_local(config):
+        # The two M16 ranges use identical tiles here. Use the spare
+        # variant for the M64 streaming (placed) or width (plain) cut.
+        steps = ((8, 16), (16, 32), (64 if placed else 48, 64), (None, 64))
+    if config.world_size == 8 and _dsv_stream(config):
+        # At 192 tokens/rank, M64 avoids repeat weight loads for hot experts.
+        # Split M64 at 48 rows/expert (SLOTS_WEIGHT_TDM_TOKENS, 384).
+        steps = ((8, 16), (20, 32), (48, 64), (None, 64))
     if placed and config.world_size == 16 and _dsv_stream(config):
         # 24 rows/expert = 96 tokens/rank. Default to the 192-token cap:
         # at 256, Zipf(1) already favours compact over fixed slots.

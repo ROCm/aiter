@@ -475,10 +475,27 @@ def make_megakernel(
             and IS_EP4
             and (TM not in (16, 32) or int(max_tok_per_rank) > EP4_SLOTS_TOKENS)
         )
-        or (not COMPACT and IS_EP8 and (TM not in (16, 32, 64) or int(cap) >= 4096))
+        or (not COMPACT and IS_EP8 and TM not in (16, 32, 64))
     ):
         raise ValueError("unexpected DSV4.1 EP4/EP8/EP16 geometry")
     GROUP_RESERVE = IS_EP4 and not COMPACT and TM == 32 and G > 256
+    # Aggregate slots atomics for DSV4.1. EP4's shorter M32 decode stays
+    # on its existing path; the independent small-instance protocol above
+    # owns the same send gates. The E=96 case has 24 experts per rank.
+    BATCH_RESERVE = (
+        not COMPACT
+        and not GROUP_RESERVE
+        and not SE
+        and (H, I, K, stage1_act) == (5120, 2304, 6, 1)
+        and (npes, E) in ((2, 384), (4, 384), (4, 96), (8, 384))
+        and (TM == 64 or (TM == 32 and npes in (2, 8)))
+        and G == 512
+    )
+    # The 24-expert batched plan fits in one wave, independently of
+    # the peer-close protocol used by the 48/96-expert kernels.
+    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
+    if SLOT_DECODE and MT_CAP >= 1 << 15:
+        raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
     if GROUP_RESERVE and (
         2 + (DEST_STRIDE + 3) // 4 > min(256, G)
         or GATE_S + 256 * protocol.GATE_STRIDE + DEST_STRIDE > GATE_R
@@ -604,6 +621,7 @@ def make_megakernel(
             ("plain", int(ep4 == "plain"), 0),
             ("veto", int(SPLIT and not COPY_OK), 0),
             ("e8o", EP8_OPT, 0),
+            ("batch", int(BATCH_RESERVE), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -622,6 +640,8 @@ def make_megakernel(
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
         GROUP_RESERVE=GROUP_RESERVE,
+        BATCH_RESERVE=BATCH_RESERVE,
+        SLOT_DECODE=SLOT_DECODE,
         PHASE=PHASE,
         HALF=HALF,
         SHORT=SHORT,
@@ -1092,8 +1112,17 @@ def make_megakernel(
             else:
                 if const_expr(GROUP_RESERVE):
                     dispatch_slots.reserve_grouped(kc, n_routes)
+                elif const_expr(BATCH_RESERVE):
+                    dispatch_slots.reserve_batches(kc, n_routes)
                 n_mine, n_routes = dispatch_slots.produce(kc, n_mine)
-            if const_expr(EARLY and not GROUP_RESERVE):
+            if const_expr(BATCH_RESERVE):
+                # Nonempty batches already signalled from their histogram
+                # CTAs. Idle and oversized sources use the ordinary fence.
+                if (n_routes == fx.Int32(0)) | (
+                    n_routes > fx.Int32(G * protocol.GATE_STRIDE)
+                ):
+                    dispatch_slots.signal_reserved(kc, n_mine, n_routes)
+            elif const_expr(EARLY and not GROUP_RESERVE):
                 dispatch_slots.signal_reserved(kc, n_mine, n_routes)
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)

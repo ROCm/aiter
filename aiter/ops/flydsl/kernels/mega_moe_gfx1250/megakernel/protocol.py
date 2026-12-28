@@ -865,18 +865,19 @@ def gemm_queue(kc, n_mt):
     SPLIT, HALF = kc.SPLIT, kc.HALF
     CERTIFY = 4 if HALF else 0
     rsrc_actl = kc.rsrc_actl
-    SLOT_DECODE = bool(kc.PEER_CLOSE and not COMPACT)
+    SLOT_DECODE = kc.SLOT_DECODE
     if const_expr(SLOT_DECODE):
-        # Register lookups cover all local experts (3 chunks for EPR=96,
-        # 2 chunks for EPR=48). A count fits in 12 bits (< 4096) and the
-        # endpoint in the upper 20 bits.
+        # Register lookups cover all local experts (1/2/3 chunks for
+        # EPR=24/48/96). Keep the plan's full 16-bit row count:
+        # at EP8 x 512 a single expert can receive all 4096 rows.
+        # The upper half holds a nonnegative signed m-tile endpoint.
         slot_ch = (EPR + WAVE - 1) // WAVE
         slot_ends = []
         for j in range_constexpr(slot_ch):
             p = (lane + fx.Int32(j * WAVE)) * fx.Int32(4)
             end = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_end + p)))
             count = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_rows + p)))
-            slot_ends.append((end << fx.Int32(12)) | count)
+            slot_ends.append((end << fx.Int32(16)) | count)
     if const_expr(HALF):
         # Invariant packed endpoints per lane (4 chunks for EP4 including the
         # helper at 96; 2 chunks for EP8 EPR=48). No plan location changes
@@ -962,10 +963,12 @@ def gemm_queue(kc, n_mt):
         if const_expr(SLOT_DECODE):
             for j in range_constexpr(slot_ch):
                 e_j = lane + fx.Int32(j * WAVE)
-                passed = (e_j < fx.Int32(EPR)) & ((slot_ends[j] >> fx.Int32(12)) <= i)
+                passed = (e_j < fx.Int32(EPR)) & ((slot_ends[j] >> fx.Int32(16)) <= i)
                 e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
             e_ = _uniform(e_)
-            if const_expr(slot_ch == 2):
+            if const_expr(slot_ch == 1):
+                word = slot_ends[0]
+            elif const_expr(slot_ch == 2):
                 word = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
             else:
                 low = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
@@ -973,8 +976,8 @@ def gemm_queue(kc, n_mt):
             pk = fx.Int32(
                 readlane(T.i32, arith.unwrap(word), arith.unwrap(e_ & fx.Int32(31)))
             )
-            count = pk & fx.Int32(4095)
-            end = pk >> fx.Int32(12)
+            count = pk & fx.Int32(0xFFFF)
+            end = pk >> fx.Int32(16)
             num = (count + fx.Int32(TM - 1)) // fx.Int32(TM)
             tile = e_ * fx.Int32(MT_PER_E) + i + num - end
             last = i + fx.Int32(1) == end
