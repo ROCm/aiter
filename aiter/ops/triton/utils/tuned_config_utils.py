@@ -146,11 +146,12 @@ def get_tuned_kernel_config_by_leq(
     prefix: str = "N_LEQ_",
     fallback_key: str = "any",
     backend: str = "triton",
-) -> tuple[str, triton.Config, list[triton.Config]] | None:
+) -> tuple[triton.Config, list[triton.Config]] | None:
     """Select a bucketed ``triton.Config`` from ``DEFAULT.json`` by an upper-bound key.
 
-    Returns ``(bucket_key, selected_config, all_bucket_configs)`` when this device
-    publishes a bucket table for ``kernel_name``, or ``None`` otherwise.
+    Returns ``(selected_config, all_bucket_configs)`` when this device publishes a
+    bucket table for ``kernel_name``, or ``None`` otherwise. The bucket is chosen
+    only by ``select_leq_config()``.
     """
     try:
         _, table = _get_tuned_kernel_entry(op, config_name, kernel_name, backend)
@@ -161,15 +162,6 @@ def get_tuned_kernel_config_by_leq(
     selected_dict = select_leq_config(
         table, value, prefix=prefix, fallback_key=fallback_key
     )
-    threshold_keys = sorted(
-        (k for k in table if k.startswith(prefix)),
-        key=lambda k: int(k[len(prefix) :]),
-    )
-    bucket_key = fallback_key
-    for k in threshold_keys:
-        if value <= int(k[len(prefix) :]):
-            bucket_key = k
-            break
     selected_cfg = config_from_entry(selected_dict)
     all_cfgs = [config_from_entry(v) for v in table.values()]
-    return bucket_key, selected_cfg, all_cfgs
+    return selected_cfg, all_cfgs

@@ -2538,7 +2538,7 @@ DEBUG_TRITON: bool = DEBUG >= 1
 DEBUG_TRITON_DETAIL: bool = DEBUG >= 2
 
 
-_TUNED_BWD_KERNELS: dict[tuple[bool, str], object] = {}
+_TUNED_BWD_KERNELS: dict[tuple, object] = {}
 
 
 def _select_bwd_kernel(causal: bool, head_dim: int):
@@ -2552,8 +2552,9 @@ def _select_bwd_kernel(causal: bool, head_dim: int):
     )
     if entry is None:
         return bwd_kernel_fused_causal if causal else bwd_kernel_fused_noncausal
-    bucket_key, selected_cfg, all_cfgs = entry
-    cache_key = (causal, bucket_key)
+    selected_cfg, all_cfgs = entry
+    # triton.Config compares by identity, so key the cache on the selected tile's values.
+    cache_key = (causal, tuple(sorted(selected_cfg.all_kwargs().items())))
     kernel = _TUNED_BWD_KERNELS.get(cache_key)
     if kernel is None:
         base = bwd_kernel_fused_causal if causal else bwd_kernel_fused_noncausal
