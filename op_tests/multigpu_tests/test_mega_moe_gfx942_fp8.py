@@ -50,6 +50,9 @@ qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
     torchrun --nproc-per-node 8 $T --nb 10   # MI308X-sized grid
     torchrun --nproc-per-node 8 $T --models qwen3.5-397b-a17b --checks time
 
+[TIME] uses neither run_perftest, whose call count per rank depends on free memory (the
+collective calls would hang), nor @benchmark; see the comment at the timing code.
+
 Every check is graded per row against the fp32 reference (cast back to bf16): each row's
 relative L2 error must be within --row-tol (checkAllclose on the per-row errors),
 besides the pooled relative L2 within --rtol. A summary table (markdown) closes the run.
@@ -1211,7 +1214,15 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             _barrier()
 
         # ---- 4. paired timing vs the stock path: every routing distribution of #6881's
-        # skewed-routing table at every batch
+        # skewed-routing table at every batch. Not run_perftest: it sizes its input
+        # rotation (and so its call count) per rank from free memory, and the ranks
+        # would issue different numbers of these collective calls and hang; with
+        # num_rotate_args=1 the counts agree, but it then times eager calls by the
+        # profiler's kernel device time, which leaves out the stock path's launch gaps
+        # and counts the persistent kernel's wait for the last rank's launch. So each
+        # path is a CUDA graph of --time-calls calls, replayed after a barrier and timed
+        # with events (median over trials, max over ranks). The rows are built here, not
+        # by @benchmark, whose row holds the timed function's arguments (the operators).
         cs = torch.cuda.Stream()
         speedup = {}
         time_bs = args.time_bs or [1 << i for i in range(10) if 1 << i <= mtpr]
