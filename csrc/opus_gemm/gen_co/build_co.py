@@ -5,8 +5,8 @@
 
 ``--arch gfx1250`` (default) builds the gfx1250 4-wave CO families described
 below. With ``--arch gfx950``, ``--family`` selects ``a8w8_blockscale_bpreshuffle``
-(default), ``a8w8_blockscale_mxfp8``, ``a16w16``, ``a4w4``, or ``a4w4_grouped``. The
-a16w16 4-wave family
+(default), ``a8w8_blockscale_mxfp8``, ``a16w16``, ``a4w4``, ``a4w4_bpreshuffle``,
+or ``a4w4_grouped``. The a16w16 4-wave family
 (``gen_co/co_kernels_gfx950_a16w16.json``, kernel tags ``a16w16_4wave`` and
 ``a16w16_4wave_ws``) builds an image for each kid and layout (NT/NN/TT/TN).
 See ``_build_a16w16_gfx950``.
@@ -48,6 +48,10 @@ own kid space; select it with --family) are declared in
 ``gen_co/gfx950/a8w8_blockscale_mxfp8/``. Without --out-dir, a build goes to the
 family's directory.
 The a16w16 4-wave images live in ``gen_co/gfx950/a16w16/``.
+``--family a8w8_mxfp8`` / ``a8w8_mxfp8_bpreshuffle`` build an MXFP8 1x32 family
+instead (``co_kernels_gfx950_<family>.json``: a8w8_mxfp8 one image per layout,
+a8w8_mxfp8_bpreshuffle the NT one, into ``gen_co/gfx950/<family>/``) with the pin toolchain's
+``clang++ --cuda-device-only`` (``-cuid`` pinned, so rebuilds are byte-reproducible).
 The gfx950 MXFP4 K-grouped family uses ``co_kernels_gfx950_a4w4_grouped.json``
 and writes its images to ``gen_co/gfx950/a4w4_grouped/``.
 The gfx1250 manifest is ``gen_co/co_kernels_gfx1250.json``.
@@ -78,22 +82,28 @@ gfx950 a16w16::
     python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a16w16 \\
         --llvm-bin /path/to/amdgpu-pin-llvm/bin --fail-on-spill
 
-gfx950 a4w4 (``--arch gfx950 --family a4w4``)
----------------------------------------------
-The a4w4_mxfp4_nt pipeline pins its A / B / C fragments with
-``[[clang::amdgpu_pin_agpr/vgpr]]``; only a pin toolchain compiles it. Its
-entries are ``co_kernels_gfx950_a4w4.json`` and land in
-``gen_co/gfx950/a4w4/``. The stub calls the pipeline's ``__device__`` body and is
+gfx950 a4w4 (``--arch gfx950 --family a4w4`` / ``a4w4_bpreshuffle``)
+-----------------------------------------------------------------
+One family per input layout: ``a4w4`` is ``layout="plain"`` (row-major, the
+a4w4_mxfp4_nt pipeline), ``a4w4_bpreshuffle`` is ``layout="bpreshuffle"`` (the
+a4w4_mxfp4_nt_bpreshuffle pipeline). Both pipelines pin their A / B / C fragments
+with ``[[clang::amdgpu_pin_agpr/vgpr]]``; only a pin toolchain compiles them. The
+entries are ``co_kernels_gfx950_<family>.json`` and land in
+``gen_co/gfx950/<family>/``; ``a4w4_bpreshuffle`` builds every kid twice, ``<name>.co``
+(bf16 output) and ``<name>_fp16.co`` (fp16 output). The stub calls the pipeline's ``__device__`` body and is
 compiled with that toolchain's ``clang++ --cuda-device-only`` (``-cuid`` pinned,
 so a rebuild reproduces the device code; only ``.comment``, which names the
 toolchain and ROCm install, differs between machines); ``--opus-include`` selects the opus headers
-it builds against (default: this tree's ``csrc/include``). ``build_info.json``
+it builds against (default: this tree's ``csrc/include``). For ``a4w4``,
+``build_info.json``
 records ``source_sha256``, the comment- and whitespace-insensitive hash of the
 pipeline header and the headers it includes by quotes, i.e. which headers the
 images were built from; ``op_tests/test_gemm_a4w4.py`` recomputes it, so a header
 change without a rebuild fails the test::
 
     python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a4w4 \\
+        --llvm-bin /path/to/pin-toolchain/bin --opus-include /path/to/csrc/include
+    python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a4w4_bpreshuffle \\
         --llvm-bin /path/to/pin-toolchain/bin --opus-include /path/to/csrc/include
 """
 
@@ -130,10 +140,18 @@ from codegen.gen_instances_gfx1250 import (
 # whose .co is not on disk (so nothing downstream can register an unlaunchable
 # kid), and this script exists to create exactly those files.
 from opus_gemm_common import (
+    A4W4_BPRESHUFFLE_FP16_SUFFIX,
     A4W4_CO_PIPELINE_HEADER,
+    A8W8_MXFP8_KARGS_BYTES,
     A16W16_4WAVE_FP32_SUFFIX,
+    a4w4_bpreshuffle_co_kernels_declared,
+    a4w4_bpreshuffle_co_traits_args,
     a4w4_co_kernels_declared,
     a4w4_co_traits_args,
+    a8w8_mxfp8_bpreshuffle_co_kernels_declared,
+    a8w8_mxfp8_co_images,
+    a8w8_mxfp8_co_kernels_declared,
+    a8w8_mxfp8_co_traits_args,
     a16w16_4wave_co_images,
     a16w16_co_kernels_declared,
     co_source_sha256,
@@ -905,10 +923,37 @@ def build_one(k, args, llvm_bin, workdir):
     return info
 
 
-# Device-only clang++ flags of every gfx950 entry (build_one_gfx950, recorded in build_info.json).
+# Device-only clang++ flags of every gfx950 a4w4 entry (build_one_a4w4, recorded in build_info.json).
 _A4W4_FLAGS = ["--cuda-device-only", "-D__HIPCC_RTC__", "-O3", "-std=c++17"]
-# sizeof(opus_gemm_mxfp4_kargs_gfx950).
-_A4W4_KERNARG_BYTES = 128
+
+
+class A4W4Family(NamedTuple):
+    """What differs between the gfx950 a4w4 .co families (one per input layout)."""
+
+    kids_declared: dict  # kid -> instance, with or without an image on disk
+    traits_args: Callable  # instance -> template arguments of its traits
+    kernarg_bytes: int  # sizeof of the pipeline's kargs struct
+    # Pipeline header build_info.json records the source hash of (None: not recorded).
+    hashed_header: str | None
+    # The images of every kid: (symbol suffix, traits arguments appended).
+    images: tuple = (("", ""),)
+
+
+A4W4_FAMILIES = {
+    # sizeof(opus_gemm_mxfp4_kargs_gfx950).
+    "a4w4": A4W4Family(
+        a4w4_co_kernels_declared, a4w4_co_traits_args, 128, A4W4_CO_PIPELINE_HEADER
+    ),
+    # sizeof(opus_gemm_mxfp4_bpreshuffle_kargs_gfx950).
+    # Every kid twice: bf16 output and fp16 output.
+    "a4w4_bpreshuffle": A4W4Family(
+        a4w4_bpreshuffle_co_kernels_declared,
+        a4w4_bpreshuffle_co_traits_args,
+        136,
+        None,
+        (("", ""), (A4W4_BPRESHUFFLE_FP16_SUFFIX, ", opus::fp16_t")),
+    ),
+}
 
 _A4W4_STUB_TEMPLATE = """// generated by build_co.py -- do not edit
 #include <opus/hip_minimal.hpp>
@@ -919,11 +964,15 @@ extern "C" __global__ __launch_bounds__({lb_threads}, {lb_waves}) void {symbol}(
 """
 
 
-def build_one_a4w4(k, args, llvm_bin, workdir):
-    """Build one gfx950 a4w4 entry: device-only clang++ on the pin toolchain."""
+def build_one_a4w4(job, args, llvm_bin, workdir):
+    """Build one gfx950 a4w4 / a4w4_bpreshuffle image: device-only clang++ on the pin toolchain."""
     from codegen import gen_instances_gfx950 as gfx950
 
-    symbol = k.name
+    family = A4W4_FAMILIES[args.family]
+    k, (suffix, extra_traits) = job
+    traits_args = family.traits_args(k) + extra_traits
+
+    symbol = k.name + suffix
     stub_path = os.path.join(workdir, f"{symbol}.cc")
     with open(stub_path, "w") as f:
         f.write(
@@ -935,7 +984,7 @@ def build_one_a4w4(k, args, llvm_bin, workdir):
                 kargs_name=gfx950.KARGS_NAME_MAP[k.kernel_tag],
                 body_func=gfx950.KERNEL_FUNC_MAP[k.kernel_tag],
                 traits_name=gfx950.TRAITS_NAME_MAP[k.kernel_tag],
-                traits_args=a4w4_co_traits_args(k),
+                traits_args=traits_args,
             )
         )
     out_path = os.path.join(args.out_dir, f"{symbol}.co")
@@ -967,10 +1016,10 @@ def build_one_a4w4(k, args, llvm_bin, workdir):
     md = _kernel_metadata(readelf, out_path, symbol)
     target_md = _elf_target_metadata(out_path, "gfx950")
     target_md.update(_device_link_metadata(readelf, out_path))
-    if md["kernarg_segment_size"] != _A4W4_KERNARG_BYTES:
+    if md["kernarg_segment_size"] != family.kernarg_bytes:
         raise SystemExit(
             f"build_co: {symbol} kernarg mismatch: .co says "
-            f"{md['kernarg_segment_size']}, host ABI requires {_A4W4_KERNARG_BYTES}"
+            f"{md['kernarg_segment_size']}, host ABI requires {family.kernarg_bytes}"
         )
     if md["vgpr_spill_count"]:
         msg = f"{symbol} spills {md['vgpr_spill_count']} VGPRs"
@@ -994,12 +1043,12 @@ def build_one_a4w4(k, args, llvm_bin, workdir):
         "symbol": symbol,
         "status": "ready",
         "co_sha256": co_sha256,
-        "kid": next(kid for kid, v in a4w4_co_kernels_declared.items() if v is k),
+        "kid": next(kid for kid, v in family.kids_declared.items() if v is k),
         "tile": [k.B_M, k.B_N, k.B_K],
         "variant": k.co_variant,
         "launch_bounds": [k.BLOCK_SIZE, k.co_min_waves_per_eu],
         "device_flags": device_flags,
-        "traits_args": a4w4_co_traits_args(k),
+        "traits_args": traits_args,
         **target_md,
         **md,
     }
@@ -1010,6 +1059,109 @@ _GFX950_CO_FAMILIES = {
     "a8w8_blockscale_bpreshuffle": gfx950_co_kernels_declared,
     "a8w8_blockscale_mxfp8": gfx950_mxfp8_co_kernels_declared,
 }
+# --family -> declared kids of the MXFP8 1x32 families.
+_A8W8_MXFP8_FAMILIES = {
+    "a8w8_mxfp8": a8w8_mxfp8_co_kernels_declared,
+    "a8w8_mxfp8_bpreshuffle": a8w8_mxfp8_bpreshuffle_co_kernels_declared,
+}
+# Device-only clang++ flags of every a8w8_mxfp8 image (recorded in build_info.json).
+_A8W8_MXFP8_FLAGS = ["--cuda-device-only", "-D__HIPCC_RTC__", "-O3", "-std=c++17"]
+
+_A8W8_MXFP8_STUB_TEMPLATE = """// generated by build_co.py -- do not edit
+#include <opus/hip_minimal.hpp>
+#include "{pipeline_header}"
+extern "C" __global__ __launch_bounds__({lb_threads}, {lb_waves}) void {symbol}({kargs_name} kargs) {{
+    {body_func}<{traits_name}<{traits_args}>>(kargs);
+}}
+"""
+
+
+def build_one_a8w8_mxfp8(item, args, llvm_bin, workdir):
+    """Build one a8w8_mxfp8 image (kid, layout): device-only clang++ on the pin toolchain."""
+    from codegen import gen_instances_gfx950 as gfx950
+
+    kid, k, layout, symbol = item
+    traits_args = a8w8_mxfp8_co_traits_args(k, layout)
+    stub_path = os.path.join(workdir, f"{symbol}.cc")
+    with open(stub_path, "w") as f:
+        f.write(
+            _A8W8_MXFP8_STUB_TEMPLATE.format(
+                pipeline_header=gfx950.PIPELINE_HEADER_MAP[k.kernel_tag],
+                lb_threads=k.BLOCK_SIZE,
+                lb_waves=k.co_min_waves_per_eu,
+                symbol=symbol,
+                kargs_name=gfx950.KARGS_NAME_MAP[k.kernel_tag],
+                body_func=gfx950.KERNEL_FUNC_MAP[k.kernel_tag],
+                traits_name=gfx950.TRAITS_NAME_MAP[k.kernel_tag],
+                traits_args=traits_args,
+            )
+        )
+    out_path = os.path.join(args.out_dir, f"{symbol}.co")
+    device_flags = list(k.co_device_flags) + list(args.device_flag)
+    include = os.path.join(_OPUS_GEMM_DIR, "include")
+    cmd = [
+        _tool(llvm_bin, "clang++"),
+        "-x",
+        "hip",
+        stub_path,
+        "--offload-arch=gfx950",
+        *_A8W8_MXFP8_FLAGS,
+        # Reproducible: the default CUID derives from the (temporary) path.
+        f"-cuid={symbol}",
+        f"-I{include}",
+        f"-I{os.path.join(include, 'gfx950')}",
+        f"-I{os.path.join(_CSRC_DIR, 'include')}",
+        *device_flags,
+        "-o",
+        out_path,
+    ]
+    print(f"[build_co] compiling {symbol}")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        raise SystemExit(f"build_co: clang++ failed for {symbol}")
+    unbundled = _unbundle_if_needed(out_path, llvm_bin, "gfx950")
+    readelf = _tool(llvm_bin, "llvm-readelf")
+    md = _kernel_metadata(readelf, out_path, symbol)
+    target_md = _elf_target_metadata(out_path, "gfx950")
+    target_md.update(_device_link_metadata(readelf, out_path))
+    if md["kernarg_segment_size"] != A8W8_MXFP8_KARGS_BYTES:
+        raise SystemExit(
+            f"build_co: {symbol} kernarg mismatch: .co says "
+            f"{md['kernarg_segment_size']}, host ABI requires {A8W8_MXFP8_KARGS_BYTES}"
+        )
+    if md["vgpr_spill_count"]:
+        msg = f"{symbol} spills {md['vgpr_spill_count']} VGPRs"
+        if args.fail_on_spill:
+            raise SystemExit(f"build_co: {msg} and --fail-on-spill is set")
+        print(f"[build_co]   WARNING: {msg}", file=sys.stderr)
+    with open(out_path, "rb") as f:
+        co_sha256 = hashlib.sha256(f.read()).hexdigest()
+    if not args.no_asm:
+        asm_dir = os.path.join(args.out_dir, "asm")
+        os.makedirs(asm_dir, exist_ok=True)
+        objdump = _tool(llvm_bin, "llvm-objdump")
+        with open(os.path.join(asm_dir, f"{symbol}.dis"), "w") as f:
+            f.write(_run([objdump, "-d", "--mcpu=gfx950", out_path]).stdout)
+    print(
+        f"[build_co]   {symbol}: VGPR={md['vgpr_count']} SGPR={md['sgpr_count']} "
+        f"LDS={md['group_segment_fixed_size']} kernarg={md['kernarg_segment_size']} "
+        f"{'(unbundled)' if unbundled else '(bare ELF)'}"
+    )
+    return {
+        "symbol": symbol,
+        "status": "ready",
+        "co_sha256": co_sha256,
+        "kid": kid,
+        "layout": layout,
+        "tile": [k.B_M, k.B_N, k.B_K],
+        "variant": k.co_variant,
+        "launch_bounds": [k.BLOCK_SIZE, k.co_min_waves_per_eu],
+        "device_flags": device_flags,
+        "traits_args": traits_args,
+        **target_md,
+        **md,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1437,12 +1589,21 @@ def main():
     )
     p.add_argument(
         "--family",
-        choices=sorted([*_GFX950_CO_FAMILIES, "a16w16", "a4w4", *GROUPED_FAMILIES]),
+        choices=sorted(
+            [
+                *_GFX950_CO_FAMILIES,
+                *_A8W8_MXFP8_FAMILIES,
+                "a16w16",
+                *A4W4_FAMILIES,
+                *GROUPED_FAMILIES,
+            ]
+        ),
         default="a8w8_blockscale_bpreshuffle",
         help="gfx950 CO family (manifest) the --kids refer to; each has its own kid "
         "space and image directory. a16w16 builds the 4-wave family of "
-        "co_kernels_gfx950_a16w16.json; a4w4 builds gen_co/gfx950/a4w4 on the pin "
-        "toolchain",
+        "co_kernels_gfx950_a16w16.json; a4w4 / a4w4_bpreshuffle / a8w8_mxfp8 / "
+        "a8w8_mxfp8_bpreshuffle build co_kernels_gfx950_<family>.json into "
+        "gen_co/gfx950/<family> (pin toolchain)",
     )
     p.add_argument(
         "--opus-include",
@@ -1524,10 +1685,13 @@ def main():
         _build_a16w16_gfx950(p, args, llvm_bin)
         return
 
-    a4w4 = args.arch == "gfx950" and args.family == "a4w4"
+    mxfp8 = args.arch == "gfx950" and args.family in _A8W8_MXFP8_FAMILIES
+    a4w4 = A4W4_FAMILIES.get(args.family) if args.arch == "gfx950" else None
     grouped = GROUPED_FAMILIES.get(args.family) if args.arch == "gfx950" else None
-    if a4w4:
-        table = a4w4_co_kernels_declared
+    if mxfp8:
+        table = _A8W8_MXFP8_FAMILIES[args.family]
+    elif a4w4:
+        table = a4w4.kids_declared
     elif grouped:
         table = grouped.kids_declared
     else:
@@ -1553,9 +1717,20 @@ def main():
         if kid in selected
         and (args.arch == "gfx950" or entry.kernel_tag in _PIPELINE_HEADERS)
     ]
+    if mxfp8:
+        # One build item per image: (kid, instance, layout, symbol).
+        instances = [
+            (kid, k, layout, symbol)
+            for kid, k in table.items()
+            if kid in selected
+            for layout, symbol in a8w8_mxfp8_co_images(k)
+        ]
     if not instances:
         raise SystemExit(f"build_co: no pre-compiled entries for {args.arch}")
-    if a4w4:
+    if mxfp8:
+        build = build_one_a8w8_mxfp8
+    elif a4w4:
+        instances = [(k, image) for k in instances for image in a4w4.images]
         build = build_one_a4w4
     elif grouped:
         instances = _grouped_jobs(grouped, instances)
@@ -1617,13 +1792,18 @@ def main():
         "common_flags": common_flags,
         "kernels": built,
     }
+    if mxfp8:
+        # clang++ device-only, not hipcc (build_one_a8w8_mxfp8).
+        del info["hipcc"]
+        info["common_flags"] = [*_A8W8_MXFP8_FLAGS, "-cuid=<symbol>"]
     if a4w4:
         # clang++ device-only, not hipcc (build_one_a4w4).
         del info["hipcc"]
         info["common_flags"] = [*_A4W4_FLAGS, "-cuid=<symbol>"]
         info["opus_include"] = os.path.abspath(args.opus_include)
-        # op_tests/test_gemm_a4w4.py fails once the headers no longer hash to this.
-        info["source_sha256"] = co_source_sha256(A4W4_CO_PIPELINE_HEADER)
+        if a4w4.hashed_header:
+            # op_tests/test_gemm_a4w4.py fails once the headers no longer hash to this.
+            info["source_sha256"] = co_source_sha256(a4w4.hashed_header)
     info_path = os.path.join(args.out_dir, "build_info.json")
     with open(info_path, "w") as f:
         json.dump(info, f, indent=2, sort_keys=True)

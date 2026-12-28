@@ -44,6 +44,7 @@ TRITON_PATH_PREFIXES = (
 )
 TRITON_PATHS = {
     ".github/requirements/triton-test.txt",
+    ".github/split-test-times/triton.tsv",
     ".github/scripts/build_aiter_triton.sh",
     ".github/scripts/download_triton_wheel.sh",
     ".github/scripts/ensure_zstd.sh",

@@ -45,7 +45,7 @@ from aiter.fused_moe import (
 )
 from aiter.ops.flydsl.moe_common import GateMode, apply_gate_up
 from aiter.ops.quant import per_1x32_f4_quant
-from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+from aiter.ops.shuffle import moe_shuffle_weight_scale
 from aiter.utility import dtypes, fp4_utils
 
 # Build every tensor straight on the device (like op_tests/test_moe_2stage.py) so
@@ -504,26 +504,20 @@ def _run_grouped_via_fused_moe(
     bias1_phys = _gguu_to_gugu_rows(bias1)
     gate_mode = GateMode.INTERLEAVE
 
-    # moe_shuffle_weight interleaves gate/up rows internally, so it takes the
-    # logical GGUU weight.
-    w1_grouped = moe_shuffle_weight(
+    # Built the production way from the logical GGUU weight and RAW GGUU
+    # scale: moe_shuffle_weight_scale(is_guinterleave=True) interleaves the
+    # gate/up rows of both, then WMMA-shuffles the weight and folds the scale
+    # n32k4 (aiter.ops.shuffle.shuffle_scale_n32k4 end to end).
+    w1_grouped, w1_scale = moe_shuffle_weight_scale(
         w1_logical,
-        experts_cnt=experts,
-        is_guinterleave=True,
-        gate_up=True,
-    )
-    w2_grouped = moe_shuffle_weight(w2_logical, experts_cnt=experts)
-    # GUGU B-scale is built the production way: feed the RAW GGUU scale to
-    # moe_shuffle_scale(is_guinterleave=True), which interleaves gate/up rows
-    # then folds n32k4 (aiter.ops.shuffle.shuffle_scale_n32k4 end to end) --
-    # the weights/bias are row-interleaved above.
-    w1_scale = moe_shuffle_scale(
         w1_scale_raw.contiguous(),
-        experts_cnt=experts,
+        experts,
         is_guinterleave=True,
         gate_up=True,
     )
-    w2_scale = moe_shuffle_scale(w2_scale_raw.contiguous(), experts_cnt=experts)
+    w2_grouped, w2_scale = moe_shuffle_weight_scale(
+        w2_logical, w2_scale_raw.contiguous(), experts
+    )
 
     if data_format == "a4w4":
         w1_arg = w1_grouped.view(dtypes.fp4x2)
@@ -1249,7 +1243,20 @@ def test_kimi_tp_route_histogram_public_path(data_format, monkeypatch):
 # for both GEMMs, which GEMM2 clamps to its k-tile count anyway.
 @pytest.mark.parametrize("tile_k2", [256, 512])
 def test_grouped_a4w4_situv2_kimi_k3_tp8_k_tail_matches_torch_ref(tile_k2, monkeypatch):
+    from aiter.ops.flydsl import grouped_gemm_mxfp4 as gemm
+
+    # Placed B requires whole tiles and would silently narrow both cases to 128.
+    monkeypatch.setenv("AITER_IOD_PLACE", "0")
     monkeypatch.setenv("AITER_TDM_TILE_K2", str(tile_k2))
+    launch = gemm.flydsl_grouped_gemm_a8w4_masked
+    seen = []
+
+    def record_tile(*args, **kwargs):
+        if kwargs["stage1_act"] == 0:
+            seen.append((kwargs["K"], kwargs["tile_k"]))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(gemm, "flydsl_grouped_gemm_a8w4_masked", record_tile)
     run_moe(
         "a4w4",
         experts=896,
@@ -1261,6 +1268,7 @@ def test_grouped_a4w4_situv2_kimi_k3_tp8_k_tail_matches_torch_ref(tile_k2, monke
         use_bias=False,
         check_aot_cache=False,
     )
+    assert set(seen) == {(384, tile_k2)}
 
 
 @pytest.mark.parametrize("tokens", [1, 16])

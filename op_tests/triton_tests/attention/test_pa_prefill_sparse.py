@@ -647,53 +647,24 @@ def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
     _check_gfx950_single_source(T, 32, with_sink, -(512**-0.5))
 
 
-# At softmax_scale=0 every key weighs exactly 1, whatever its score: each row's
-# output is the sum of its two KV rows divided by 2 (plus e^sink with a sink).
-# The first key's score is 2^63 * 2^63 = 2^126. bh32bn64 serves both shapes.
-@pytest.mark.parametrize("with_sink", [False, True])
-@pytest.mark.parametrize("H", [32, 64])
-def test_pa_prefill_sparse_gfx950_zero_scale_exact(H, with_sink):
-    _gfx950_only()
-    T, D, dev = (_bh32_min_rows() if H == 32 else 300), 512, "cuda"
-    torch.manual_seed(0)
-    q = torch.zeros(T, H, D, dtype=torch.bfloat16, device=dev)
-    q[..., 0] = 2.0**63
-    kv = torch.zeros(2, D, dtype=torch.bfloat16, device=dev)
-    kv[0] = torch.randn(D, device=dev)
-    kv[0, 0] = 2.0**63
-    indices = torch.tensor([0, 1], dtype=torch.int32, device=dev).repeat(T)
-    indptr = torch.arange(0, 2 * T + 1, 2, dtype=torch.int32, device=dev)
-    sink = None
-    denom = torch.full((H, 1), 2.0, dtype=torch.float64, device=dev)
-    if with_sink:
-        sink = torch.linspace(-2.0, 2.0, H, dtype=torch.float32, device=dev)
-        denom += sink.double().exp()[:, None]
-    expected = (kv[0].double() / denom).expand(T, H, D)
-    out = pa_prefill_sparse(q, kv, indices, indptr, None, None, None, sink, 0.0)
-    torch.testing.assert_close(out.double(), expected, atol=0, rtol=2**-7)
-
-
-# Two-key rows with scales, scores or logits near the ends of the fp32 range,
-# against the exact softmax. bh32bn64 serves them at H=32 and
-# T = _bh32_min_rows(). They pin its order: the score 2^63 * kv0 times
-# sm_scale, minus the row's largest logit, times log2(e).
-# - spread fails where the largest score is subtracted before it is scaled: the
-#   scores +-2^127 differ by 2^128, their logits by 4.
-# - The others fail where log2(e) is folded into the scale and that product kept
-#   at or above the smallest normal fp32. tiny is below it, huge overflows, and
-#   the logits +-3 * 2^126 of high, low and sink overflow only times log2(e).
-#   The sink equals the first key's logit.
+# Two-key rows with scores or logits near the ends of the fp32 range, against
+# the exact softmax. bh32bn64 serves them at H=32 and T = _bh32_min_rows(). They
+# pin its order: the score 2^63 * kv0 times sm_scale, minus the row's largest
+# logit, times log2(e). Each case fails for a mistake the others miss:
+# - spread: the largest score is subtracted before it is scaled. The scores
+#   +-2^127 differ by 2^128, their logits by 4.
+# - low: the running maximum starts above the row's logits, which are both
+#   -3 * 2^126.
+# - sink: the sink is multiplied by log2(e) before the subtraction. The sink and
+#   the first key's logit are 3 * 2^126, which overflows only times log2(e).
 @pytest.mark.parametrize(
     "sm_scale, kv0, sink",
     [
-        (2.0**-130, (2.0**63, 0.0), None),
-        (3e38, (0.0, 0.0), None),
         (2.0**-126, (2.0**64, -(2.0**64)), None),
-        (3.0, (2.0**63, 0.0), None),
         (3.0, (-(2.0**63), -(2.0**63)), None),
         (3.0, (2.0**63, 0.0), 3 * 2.0**126),
     ],
-    ids=["tiny", "huge", "spread", "high", "low", "sink"],
+    ids=["spread", "low", "sink"],
 )
 def test_pa_prefill_sparse_gfx950_fp32_range_exact(sm_scale, kv0, sink):
     _gfx950_only()

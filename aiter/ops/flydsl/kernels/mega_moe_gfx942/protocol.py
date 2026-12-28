@@ -7,7 +7,11 @@
 EP_SIZES = (4, 8)
 # (H, I) -> (routed experts, top-k values): DeepSeek-V4-Flash (top-6), MiMo-V2.6-Flash
 # (top-8), DeepSeek-V4.1-Flash; any layer of these dimensions and top-k runs.
-LAYERS = {(4096, 2048): (256, (6, 8)), (5120, 2304): (384, (6,))}
+LAYERS = {
+    (4096, 2048): (256, (6, 8)),
+    (5120, 2304): (384, (6,)),
+    (4096, 4096): (256, (8,)),
+}
 
 
 def layer_takes(model_dim, inter_dim, experts, topk):
