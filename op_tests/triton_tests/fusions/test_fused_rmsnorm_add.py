@@ -4,7 +4,9 @@
 import pytest
 import torch
 
+from aiter.ops.triton.fusions import fused_rmsnorm_add as fused_rmsnorm_add_module
 from aiter.ops.triton.fusions.fused_rmsnorm_add import fused_rmsnorm_add
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.types import str_to_torch_dtype
 
 
@@ -119,6 +121,31 @@ def test_fused_rmsnorm_add_fp16(M, N, has_res):
 @pytest.mark.parametrize("M, N", KERNEL_SHAPES)
 def test_fused_rmsnorm_add_gemma(M, N, has_res):
     check_fused_rmsnorm_add(M, N, has_res, True, "bf16")
+
+
+# The register kernel also runs for a config with TDM when the row stride is not a multiple of
+# 16 bytes (N=2881), the tiles do not fit in LDS (N=65536) or a base pointer is not aligned.
+@pytest.mark.parametrize(
+    "M, N, weight_offset, use_tdm",
+    [
+        (2048, 4096, 0, True),
+        (769, 2048, 0, False),
+        (9, 2881, 0, False),
+        (1, 65536, 0, False),
+        (2048, 4096, 1, False),
+    ],
+)
+def test_fused_rmsnorm_add_kernel(monkeypatch, M, N, weight_offset, use_tdm):
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("Only gfx1250 has the TDM and the register kernel.")
+    # A launch of the other kernel fails.
+    other = "_gluon_fused_rms_kernel" if use_tdm else "_gluon_fused_rms_tdm_kernel"
+    monkeypatch.setattr(fused_rmsnorm_add_module, other, None)
+    x, weight, res1 = generate_fused_rmsnorm_add_inputs(M, N, torch.bfloat16, True)
+    weight = torch.cat([weight, weight])[weight_offset : weight_offset + N]
+    out, _ = run_triton(x, weight, 1e-5, res1, False)
+    expected, _ = run_torch(x, weight, 1e-5, res1, False)
+    torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("has_res", [True, False])
