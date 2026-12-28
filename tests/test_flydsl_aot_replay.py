@@ -2152,6 +2152,7 @@ def test_cu_num_selects_the_jobs_of_a_device(monkeypatch):
     [
         "qkv_front",
         "gdn_fused_prefill",
+        "gdn_two_pass_prefill",
         "fmha_fp8",
         "unified_attention",
         "muse_attention",

@@ -71,7 +71,9 @@ def _load():
     return gdn_fused_prefill_fwd, gdn_fused_prefill_supported
 
 
-def _opt_vk_candidate(q, k, v, g, beta, cu, seq_lens, idx, backend):
+def _opt_vk_candidate(
+    q, k, v, g, beta, cu, seq_lens, idx, backend, state_dtype=torch.bfloat16
+):
     """The multi-kernel path serving stacks run today, on the same operands.
 
     ``backend`` picks the hidden-state stage: "triton", "flydsl" or "hip".
@@ -100,7 +102,7 @@ def _opt_vk_candidate(q, k, v, g, beta, cu, seq_lens, idx, backend):
             use_chunk_flydsl=backend == "flydsl",
             use_chunk_hip=backend == "hip",
             use_prepare_flydsl=True,
-            state_dtype=torch.bfloat16,
+            state_dtype=state_dtype,
             prefill_metadata=meta,
         )
         return o

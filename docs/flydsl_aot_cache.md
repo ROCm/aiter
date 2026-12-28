@@ -890,6 +890,7 @@ and gfx950:
 | `chunk_gdn_h` | gfx942 | `chunk_gated_delta_h` | `linear_attention_prefill_kernels._get_or_compile_opt` | `aot_factory` + `.lazy`; the flags the caller passes are coerced with `bool()` |
 | `chunk_gdn_blocked` | gfx950 | `chunk_gdn_carry` | `linear_attention_prefill_kernels._get_or_compile_chunk_gdn_carry` | `aot_factory` + `.lazy`, keyed by heads, `use_initial_state`, `state_bf16` and `num_xcds` |
 | `gdn_fused_prefill` | gfx950 | `gdn_fused_prefill` | `kernels/gdn/gdn_fused_prefill.py:compile_gdn_fused_prefill` | `aot_factory` + `.lazy` |
+| `gdn_two_pass_prefill` | gfx950 | `gdn_two_pass_prefill` | `kernels/gdn/gdn_two_pass_prefill.py:compile_gdn_two_pass_prefill` | `aot_factory` + `.lazy`; `specialization_key` is the device |
 | `conv` | gfx950 | `conv3d_implicit_gfx950` | `kernels/conv/conv3d_implicit_gfx950.py:compile_conv3d_implicit` | `bind_aot`, keyed by the fields of its `Conv3dImplicitParam`; a variable-resolution kernel leaves `d`/`h`/`w` out and keys the constants it closes over (`_dyn_hw_closure_key`); rerouted |
 | `conv` | gfx950 | `conv3d_transpose_ncdhw_ndhwc` | `kernels/conv/conv3d_transpose.py:compile_transpose_ncdhw_ndhwc` | `bind_aot` under `(n, c, BIG)`: `s` is a launch argument, and the kernel bakes only whether `n*c*s` needs 64-bit offsets; rerouted |
 | `fmha` | gfx942, gfx950 | `fmha_dense_fwd` | `kernels/fmha_dense_fwd.py:build_dense_fwd` | `aot_factory` + `.lazy`, including the selected tile, layout and feature flags |
@@ -949,6 +950,10 @@ the HIP backend, which fails intermittently in every mode), and
 the GDN hidden-state kernel bitwise across mode `0`, a miss and a hit. The
 gfx950-only kernels are validated compile-only; their runtime on gfx950 is
 still to be checked.
+
+The `gdn_two_pass_prefill` replay came later. It writes 200 entries.
+Compile-only without a device (FlyDSL 0.6.0), a second run builds none, `--check`
+and `verify` pass, and mode `0` leaves the same 200 FlyDSL artifacts.
 
 Host time of one launch on MI308X, minimum of five fresh-process runs, the
 arguments built on every call (the gfx950 rows are empty kernels of the

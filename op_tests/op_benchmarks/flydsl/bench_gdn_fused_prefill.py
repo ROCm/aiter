@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Benchmark the single-kernel FlyDSL GDN prefill against the multi-kernel path.
+"""Benchmark the fused FlyDSL GDN prefills against the multi-kernel path.
 
 Per shape, one GDN prefill layer on the same GPU and operands:
 
-  fused    ``gdn_fused_prefill_fwd`` (one launch)
+  fused    ``gdn_fused_prefill_fwd`` (one launch), or with ``--op two_pass``
+           ``gdn_two_pass_prefill_fwd`` (two), which also takes ``--pool fp32``
   opt_vk   ``chunk_gated_delta_rule_opt_vk`` with the FlyDSL prepare stage and
            each hidden-state backend in ``--backends``; the table reports the
            fastest one
 
 Both run the serving layout: q/k/v as strided views of one packed
-projection, l2norm in-op, and a bf16 state pool updated in place through
-``cache_indices``. Sequences are equal length (T / N) and packed varlen.
+projection, l2norm in-op, and a bf16 (or ``--pool`` fp32) state pool updated in
+place through ``cache_indices``. Sequences are equal length (T / N) and packed
+varlen.
 
 Shapes default to the (H, Hg) x (T, N) grid of the Qwen3.5 tables in
 ``aiter/configs/model_configs/qwen3_5_*_chunk_gdn_h_opt_tuned.csv`` plus
@@ -23,7 +25,8 @@ Shapes default to the (H, Hg) x (T, N) grid of the Qwen3.5 tables in
   rel_l2   worst sequence's o and final-state error against an fp32 chunked
            recurrence (checked against the token-by-token reference of
            op_tests/test_gdn_fused_prefill.py at startup)
-  gate     ``gdn_fused_prefill_supported(..., max_seqlen=T / N)``
+  gate     ``gdn_fused_prefill_supported(..., max_seqlen=T / N)``, or
+           ``gdn_two_pass_prefill_supported``
 
 Usage, from the repo root (the ``op_tests`` import needs it on sys.path):
 
@@ -158,26 +161,35 @@ def check_reference():
     assert err < 1e-4, f"chunked reference drifts from the recurrence: {err:.2e}"
 
 
-def bench_shape(h, hg, t, n, backends):
-    from aiter.ops.flydsl.gdn_fused_prefill import (
-        _pick_bv,
-        gdn_fused_prefill_fwd,
-        gdn_fused_prefill_supported,
-    )
-
+def bench_shape(h, hg, t, n, backends, op_name="fused", pool_dtype="bf16"):
     with torch.device("cuda"):
         q, k, v, g, beta, cu, seq_lens, pool0, idx = make_inputs(h, hg, t, n)
         o_ref, final_ref = chunked_reference(q, k, v, g, beta, cu, pool0, idx)
 
-    def fused(pool):
-        return gdn_fused_prefill_fwd(
-            q, k, v, g, beta, ssm_states=pool, cache_indices=idx, cu_seqlens=cu
+    if pool_dtype == "fp32":
+        pool0 = pool0.float()
+    if op_name == "two_pass":
+        from aiter.ops.flydsl import gdn_two_pass_prefill as op
+
+        bv, _ = op._pick_walk(t, n, h, hg, None, q.device)
+        fwd = op.gdn_two_pass_prefill_fwd
+        gate = op.gdn_two_pass_prefill_supported(q, k, v, g, beta, pool0)
+    else:
+        from aiter.ops.flydsl import gdn_fused_prefill as op
+
+        bv = op._pick_bv(n, h, q.device)
+        fwd = op.gdn_fused_prefill_fwd
+        gate = op.gdn_fused_prefill_supported(
+            q, k, v, g, beta, pool0, max_seqlen=t // n
         )
+
+    def fused(pool):
+        return fwd(q, k, v, g, beta, ssm_states=pool, cache_indices=idx, cu_seqlens=cu)
 
     candidates = {"fused": fused}
     for backend in backends:
         candidates[backend] = _opt_vk_candidate(
-            q, k, v, g, beta, cu, seq_lens, idx, backend
+            q, k, v, g, beta, cu, seq_lens, idx, backend, pool0.dtype
         )
 
     res = {}
@@ -199,8 +211,8 @@ def bench_shape(h, hg, t, n, backends):
         "Hg": hg,
         "N": n,
         "T": t,
-        "fused WGs": (V // _pick_bv(n, h, q.device)) * n * h,
-        "gate": gdn_fused_prefill_supported(q, k, v, g, beta, pool0, max_seqlen=t // n),
+        "fused WGs": (V // bv) * n * h,
+        "gate": gate,
         "fused us": fu[0],
         "opt_vk us": bu[0],
         "opt_vk h": best,
@@ -239,8 +251,16 @@ def main():
         default=["triton", "flydsl", "hip"],
         help="opt_vk hidden-state backends; the fastest is reported",
     )
+    parser.add_argument(
+        "--op", choices=["fused", "two_pass"], default="fused", help="kernel to time"
+    )
+    parser.add_argument(
+        "--pool", choices=["bf16", "fp32"], default="bf16", help="state pool dtype"
+    )
     parser.add_argument("-o", "--output", help="also write the table to this CSV")
     args = parser.parse_args()
+    if args.op == "fused" and args.pool == "fp32":
+        parser.error("--pool fp32 needs --op two_pass")
 
     # The test module sets a default device on import, which routes every torch
     # call through a Python hook and inflates host time (hence wall us) by up
@@ -254,7 +274,7 @@ def main():
         shapes = tracked_shapes()
     rows = []
     for h, hg, t, n in shapes:
-        rows.append(bench_shape(h, hg, t, n, args.backends))
+        rows.append(bench_shape(h, hg, t, n, args.backends, args.op, args.pool))
         aiter.logger.info("done %s", rows[-1])
     df = pd.DataFrame(rows)
     if args.output:
