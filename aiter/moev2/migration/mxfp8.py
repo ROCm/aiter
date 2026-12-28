@@ -91,6 +91,7 @@ def takes(problem) -> bool:
             act_params=True,
             bias=True,
             pads=True,
+            tuned_table=True,
         )
         and problem.quant_type == QuantType.per_1x32
         and problem.w1 == mxfp8()

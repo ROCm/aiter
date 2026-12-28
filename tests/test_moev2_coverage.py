@@ -81,8 +81,11 @@ def test_takes_rejects_the_keys_claims_rejects():
     assert not takes(_problem(QuantType.per_1x32, fp4, has_stage2_scatter=True))
     takes, base = fhmoe.PATH.takes, api.fhmoe_problem(_problem(QuantType.per_1x32, fp4))
     assert takes(base)
-    for feature in ("act_scales", "num_local_tokens", "doweight_stage1"):
-        assert not takes(replace(base, features=base.features | {feature}))
+    assert takes(replace(base, features=base.features | {"num_local_tokens"}))
+    # Scales no kernel reads (an a2_scale, an a1_scale of bf16 activations), and the
+    # routing weights in stage 1.
+    for features in ({"act_scales"}, {"act_scales", "a1_scale"}, {"doweight_stage1"}):
+        assert not takes(replace(base, features=base.features | features))
 
 
 def _reach_errors(reach, *, ranked=False, used=None, tested=()):

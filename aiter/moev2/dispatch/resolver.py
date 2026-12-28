@@ -472,6 +472,19 @@ def _runs_at_another_clamp(problem, segments, row) -> bool:
     return False
 
 
+# `match_row`'s reasons for a 1-stage or 2-stage row whose kernels no segment runs.
+_UNOWNED_ROW = ("no segment runs 1-stage ", "no segments run kernelName1=")
+
+
+def _unowned_row_checker(segments, matched):
+    """The segment of `segments` that checks a tuned row whose kernels none of them
+    runs (`Segment.check_unowned_row`), where `matched` (`match_row`'s) is such a row;
+    else None."""
+    if not isinstance(matched, str) or not matched.startswith(_UNOWNED_ROW):
+        return None
+    return next((s for s in segments if s.checks_unowned_rows), None)
+
+
 def match_row(problem, plans, row):
     """The plan structure that runs tuned `row` for `problem`, or a decline reason
     (str). Where several 2-stage structures run it, the one with the fewest segments:
@@ -909,7 +922,21 @@ def _resolve(
         matched = None
         if cfg is not None:
             matched = match_row(problem, plans, cfg)
-            if isinstance(matched, str):
+            checker = _unowned_row_checker(segments, matched)
+            if checker is not None:
+                rejection = checker.check_unowned_row(problem, cfg)
+                if isinstance(rejection, str):
+                    return declined(rejection)
+                if rejection is not None:
+                    logs.append((WARNING, rejection.warning))
+                    note(f"tuned row discarded: {rejection.warning}")
+                    cfg = None
+                elif row is not None or not overrides.bypass_tuned():
+                    return declined(matched)
+                else:
+                    note(f"tuned row bypassed: {matched}")
+                matched = None
+            elif isinstance(matched, str):
                 if not _runs_at_another_clamp(problem, segments, cfg):
                     return declined(matched)
                 clamp = problem.activation.swiglu_limit

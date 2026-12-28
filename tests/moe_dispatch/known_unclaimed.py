@@ -65,6 +65,12 @@ def family(problem) -> str:
     return {dtypes.fp4x2: "a4w4", dtypes.fp8: "a8w4"}.get(act, "a16w4")
 
 
+def _fp8():
+    from aiter import dtypes
+
+    return dtypes.fp8
+
+
 def _int8_doweight(problem):
     from aiter import dtypes
 
@@ -164,13 +170,6 @@ FEATURES = (
         ),
         "legacy bug",
     ),
-    (
-        "a dedicated tuned table without the shared expert",
-        lambda p: p.extras.get("tuned_table") is not None and p.shared is None,
-        {"a8w4", "mxfp8"},
-        "a config_file= table comes only with fhmoe_",
-        "port",
-    ),
 )
 
 
@@ -223,11 +222,23 @@ KNOWN = (
         "legacy bug",
     ),
     Unclaimed(
-        "the shared expert (fhmoe_) outside path fhmoe (5.28)",
-        lambda p: p.shared is not None,
-        "path fhmoe takes MXFP4 weights with MXFP4 (or interleaved MXFP8) activations "
-        "on gfx950, without the features it refuses",
-        "port",
+        "the shared expert with fp8 hidden states and no activation scales (5.28)",
+        lambda p: p.shared is not None
+        and p.in_dtype == _fp8()
+        and "act_scales" not in p.features,
+        "legacy aborts the process: the FlyDSL FHMoE plan quantizes the activations "
+        "with MX quant kernels that take no fp8 input (a GPU probe: SIGABRT, "
+        "fused_mx_quant_moe_sort_kernel or dynamic_per_group_scaled_quant_kernel not "
+        "implemented for dtype fp8, both gate layouts, M 1 to 2048)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "the shared expert with activation scales no kernel reads (5.28, 5.103)",
+        lambda p: p.shared is not None and _per_1x32_scales_ignored(p),
+        "fhmoe_ ignores an a2_scale (it quantizes the intermediate dynamically) and "
+        "the a1_scale of activations it quantizes itself, as the per_1x32 paths do "
+        "(5.103); GPU probe: the output is the call's without the scale",
+        "legacy bug",
     ),
     *(
         Unclaimed(

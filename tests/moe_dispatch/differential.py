@@ -273,13 +273,53 @@ def _relu2_raises_not_ck(problem) -> bool:
     )
 
 
+def fhmoe_refusal(key):
+    """Why `fhmoe_` raises for `key` before its dispatch, or None: a check of
+    `_validate_fhmoe_contract` the key decides (gfx950, per_1x32, SiLU, no expert mask
+    or bias, MXFP4 or MXFP8 weights, MXFP8 ones interleaved, gate and up), or a key it
+    never dispatches: a stage 2 scatter, which it takes no argument for, activations of
+    another format than the one it picks from the gate layout (fp8 interleaved, fp4
+    separated), or the lookup without MXMOE rows, which follows an MXMOE first lookup
+    (`_use_fhmoe_wrappers` raises on that one)."""
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    kw = key.call_kwargs()
+    q_dtype_a, q_dtype_w, q_type, g1u1, activation = key.args[6:11]
+    interleave = (
+        GateMode(kw.get("gate_mode", GateMode.SEPARATED)) == GateMode.INTERLEAVE
+    )
+    checks = (
+        (kw.get("has_stage2_scatter"), "a stage 2 scatter"),
+        (kw.get("_exclude_mxmoe"), "a lookup without MXMOE rows"),
+        (get_gfx_runtime() != "gfx950", "an arch other than gfx950"),
+        (q_type != QuantType.per_1x32, "a quant type other than per_1x32"),
+        (activation != ActivationType.Silu, "an activation other than SiLU"),
+        (kw.get("is_ep"), "an expert mask"),
+        (kw.get("has_stage1_bias") or kw.get("has_stage2_bias"), "expert biases"),
+        (q_dtype_w not in (dtypes.fp4x2, dtypes.fp8), "weights not MXFP4 or MXFP8"),
+        (q_dtype_w == dtypes.fp8 and not interleave, "MXFP8 weights not interleaved"),
+        (not g1u1, "a gate-only w1"),
+        (
+            q_dtype_a != (dtypes.fp8 if interleave else dtypes.fp4x2),
+            "activations of another format than the gate layout's",
+        ),
+    )
+    return next((why for holds, why in checks if holds), None)
+
+
 def legacy_fhmoe(key):
     """`(record, logs)` of `key` as `fhmoe_` dispatches it: `get_2stage_cfgs`, then
-    `_use_fhmoe_wrappers` (an error record where either raises)."""
+    `_use_fhmoe_wrappers` (an error record where either raises, or where `fhmoe_`
+    raises before its dispatch: `fhmoe_refusal`)."""
     import aiter.fused_moe as fm
     from aiter.fhmoe import _use_fhmoe_wrappers
     from moe_dispatch import record
 
+    refusal = fhmoe_refusal(key)
+    if refusal is not None:
+        return record.error_record(ValueError(f"fhmoe_ refuses {refusal}")), []
     with captured_logs() as logs:
         try:
             metadata = fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())

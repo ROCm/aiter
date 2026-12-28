@@ -46,12 +46,6 @@ def _g1u0_outside_fmoe_1stage(problem):
     return not problem.layout.g1u1 and not _fmoe_1stage(problem)
 
 
-def _bypass_tuned():
-    from aiter.moev2.dispatch.overrides import bypass_tuned
-
-    return bypass_tuned() != 0
-
-
 def _no_1stage_kernel_for(problem):
     return bool(
         problem.features & {"bias1", "bias2"}
@@ -193,24 +187,6 @@ KNOWN = (
         "kernel: the wrong activation (a legacy bug); the CK-Tile segments take no "
         "GELU",
         triage="legacy bug",
-    ),
-    Known(
-        "FHMoE on MXMOE rows (5.28)",
-        frozenset({"fhmoe"}),
-        r"^no segments run kernelName1=flydsl_mxmoe_",
-        lambda p: p.shared is not None,
-        "legacy discards the row (MXMOE rows the aux kernels do not cover) and runs the "
-        "FlyDSL heuristic; path fhmoe has no MXMOE segment to apply the discard checks",
-        triage="port",
-    ),
-    Known(
-        "FHMoE under AITER_BYPASS_TUNE_CONFIG (5.28)",
-        frozenset({"fhmoe"}),
-        r"^no segments? runs? ",
-        lambda p: p.shared is not None and _bypass_tuned(),
-        "legacy ignores the row after its discard checks and runs the FlyDSL "
-        "heuristic; path fhmoe has no segment of the row's family to apply them",
-        triage="port",
     ),
     Known(
         "1-stage rows for calls the 1-stage kernels cannot serve (5.101)",

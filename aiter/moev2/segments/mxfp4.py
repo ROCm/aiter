@@ -140,7 +140,8 @@ def a4w4_caps(pads=False, interleave=False):
 
 def a8w4_caps(pads=False):
     """mxfp8 activations into MXFP4 weights. The FlyDSL heuristic runs them with gate
-    and up interleaved; tuned rows run on either layout. `pads`: as `a4w4_caps`."""
+    and up interleaved; tuned rows run on either layout, from the dedicated FHMoE table
+    too. `pads`: as `a4w4_caps`."""
     return (
         Cap(
             arch=frozenset({"gfx950"}),
@@ -153,7 +154,7 @@ def a8w4_caps(pads=False):
             g1u1=frozenset({True}),
             features=_PREQUANT_FEATURES,
             pads=pads,
-            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe", "tuned_table"}),
         ),
     )
 
@@ -242,8 +243,8 @@ def swiglu_bias(p, tuned=True) -> bool:
 
 
 def mxfp8_caps(pads=False):
-    """mxfp8 activations and weights: the FlyDSL kernels on gfx950, Silu and Swiglu.
-    `pads`: as `a4w4_caps`."""
+    """mxfp8 activations and weights: the FlyDSL kernels on gfx950, Silu and Swiglu,
+    their tuned rows from the dedicated FHMoE table too. `pads`: as `a4w4_caps`."""
     return (
         Cap(
             arch=frozenset({"gfx950"}),
@@ -256,7 +257,7 @@ def mxfp8_caps(pads=False):
             g1u1=frozenset({True}),
             features=_PREQUANT_FEATURES,
             pads=pads,
-            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe", "tuned_table"}),
         ),
     )
 

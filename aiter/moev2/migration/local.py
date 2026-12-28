@@ -344,18 +344,24 @@ def key_args_supported(
     pads=False,
     g1u0=False,
     shared=None,
+    tuned_table=False,
 ) -> bool:
     """False for keys with arguments or a layout the path does not support (see
     `why_not`, whose `archs`, `bias`, `pads` and scatter rules it checks too; which
     bias, padding and activation clamp run is left to the segments' `Cap`s). `shared`:
-    the placement of the shared expert the path runs (None: no shared expert)."""
+    the placement of the shared expert the path runs (None: no shared expert).
+    `tuned_table`: it also runs keys with a dedicated tuned table without the shared
+    expert (`get_2stage_cfgs(config_file=...)`, whose rows it has segments for)."""
     activation = problem.activation
     placement = None if problem.shared is None else problem.shared.placement
     return (
         problem.arch in archs
         and placement == shared
-        # A dedicated tuned table comes only with `fhmoe_`.
-        and (shared is not None or problem.extras.get("tuned_table") is None)
+        and (
+            shared is not None
+            or tuned_table
+            or problem.extras.get("tuned_table") is None
+        )
         and "scatter" not in problem.features
         and (bias or not problem.features & {"bias1", "bias2"})
         and (pads or not (problem.layout.hidden_pad or problem.layout.intermediate_pad))

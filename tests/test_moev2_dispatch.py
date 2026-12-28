@@ -6246,6 +6246,7 @@ def test_only_the_fhmoe_path_takes_shared_expert_keys():
     from aiter.ops.flydsl.moe_common import GateMode
 
     interleave = {"gate_mode": GateMode.INTERLEAVE}
+    a1_scale = {"has_activation_scales": True, "_has_input_activation_scales": True}
     taken = (
         _a4w4_problem(),
         _a8w4_problem(**interleave),
@@ -6257,8 +6258,13 @@ def test_only_the_fhmoe_path_takes_shared_expert_keys():
                 _a4w4_problem().layout, hidden_pad=64, intermediate_pad=64
             ),
         ),
+        _a4w4_problem(has_num_local_tokens=True),
+        _a8w4_problem(input_dtype=dtypes.fp8, **a1_scale, **interleave),
+        _mxfp8_problem(input_dtype=dtypes.fp8, **a1_scale, **interleave),
+        _a4w4_problem(input_dtype=dtypes.fp4x2, **a1_scale),
     )
-    # Outside the `fhmoe_` contract or its activation formats.
+    # Outside the `fhmoe_` contract or its activation formats, with scales no kernel
+    # reads, or fp8 hidden states without activation scales (legacy aborts).
     not_taken = (
         _a8w4_problem(),
         _mxfp8_problem(),
@@ -6266,6 +6272,11 @@ def test_only_the_fhmoe_path_takes_shared_expert_keys():
         _a4w4_problem(is_ep=True),
         _a4w4_problem(has_stage1_bias=True),
         _problem(quant=QuantType.per_Token),
+        _a4w4_problem(input_dtype=dtypes.fp8),
+        _a4w4_problem(has_activation_scales=True),
+        _a4w4_problem(**a1_scale),
+        _a4w4_problem(input_dtype=dtypes.fp8, **a1_scale),
+        _a4w4_problem(doweight=True),
     )
     modules = _local_path_modules() + [fhmoe]
     for p in taken:
@@ -6381,6 +6392,152 @@ def test_fhmoe_lookups_need_stage_tiles_equal_to_block_m():
     a4w4.LOCAL._check_fhmoe(resolution(64))
 
 
+_FLAT_ROW = {
+    "block_m": 16,
+    "ksplit": 0,
+    "run_1stage": 1,
+    "flat": 1,
+    "xbf16": 1,
+    "kernelName1": "_ZN5aiter49fmoe_bf16_pertokenMXfp4_g1u1_flat_novs_silu_16x32E",
+    "kernelName2": "",
+}
+
+
+@pytest.mark.parametrize(
+    "row,shape,bypass,outcome",
+    [
+        # MXMOE rows: legacy discards one whose block_m is not its kernels', else runs
+        # it and raises.
+        ({**_MXMOE_ROW, "block_m": 32}, (4096, 256, 288, 8), "0", "claimed"),
+        (_MXMOE_ROW, (4096, 256, 288, 8), "0", "raises"),
+        (_MXMOE_ROW, (4096, 256, 288, 8), "1", "claimed"),
+        (_FLAT_ROW, (2560, 160, 512, 10), "0", "raises"),
+        (_FLAT_ROW, (2560, 160, 512, 10), "1", "claimed"),
+    ],
+)
+def test_fhmoe_checks_main_table_rows_of_kernels_it_does_not_run(
+    monkeypatch, row, shape, bypass, outcome
+):
+    """A main-table row of kernels no FHMoE stage runs: where legacy discards it, or
+    ignores it under AITER_BYPASS_TUNE_CONFIG, path fhmoe runs the FlyDSL heuristic as
+    legacy does (the plan and the log lines); where legacy keeps it, it raises on that
+    row's plan and the path declines."""
+    from moe_dispatch import arch_sim, keys
+    from moe_dispatch.differential import captured_logs, compare_fhmoe, legacy_fhmoe
+
+    from aiter.moev2.migration import fhmoe
+
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", bypass)
+    with arch_sim.simulated_arch("gfx950"):
+        p = _a4w4_problem(token=1, shape=shape, is_shuffled=True)
+        _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+        legacy.get_2stage_cfgs.cache_clear()
+        args, kw = p.legacy_key()
+        key = keys.Key("tuned", "base", args, tuple(sorted(kw.items())))
+        with captured_logs():
+            legacy_fhmoe(key)  # legacy logs its first read of the tables
+            assert compare_fhmoe(fhmoe.PATH, key) == (outcome, None)
+        res = resolver.resolve(api.fhmoe_problem(p), fhmoe.SEGMENTS)
+    if outcome == "claimed":
+        assert res.plan.structure()[0][2] == "flydsl_fhmoe.gemm1"
+        discards = [text for _, text in res.logs if "discarding" in text]
+        assert bool(discards) == (bypass == "0"), discards
+    else:
+        assert res.plan is None and res.declined.startswith("no segment")
+
+
+def test_fhmoe_declines_where_legacy_raises_on_a_bypassed_opus_row(monkeypatch):
+    from aiter.moev2.segments import flydsl_fhmoe
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    row = {
+        "block_m": 128,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": "opus_moe1_afp8_wfp4_bf16_t128x128x256",
+        "kernelName2": "opus_moe2_a8w4_bf16_t32x128x256",
+    }
+    p = api.fhmoe_problem(
+        _a8w4_problem(token=2048, gate_mode=GateMode.INTERLEAVE, is_shuffled=True)
+    )
+    checked = []
+
+    def declines_row(problem, cells):
+        checked.append(cells)
+        return "legacy raises for the bypassed Opus row: requires sort block_m=32"
+
+    monkeypatch.setattr(flydsl_fhmoe, "_legacy_row_rejection", lambda *a: None)
+    monkeypatch.setattr(flydsl_fhmoe._OPUS_GEMM2, "check_row", lambda *a: None)
+    monkeypatch.setattr(flydsl_fhmoe._OPUS_GEMM2, "declines_row", declines_row)
+    assert flydsl_fhmoe.unowned_row_check(p, row).startswith("legacy raises")
+    assert checked == [row]
+    # Not an Opus stage 2: kept, nothing to parse.
+    assert flydsl_fhmoe.unowned_row_check(p, {**row, "kernelName2": ""}) is None
+    assert checked == [row]
+
+
+def test_fhmoe_refuses_the_keys_fhmoe_never_dispatches():
+    """The legacy reference of the `fhmoe` entry raises where `fhmoe_` raises before
+    its dispatch, and path fhmoe takes none of those keys."""
+    from moe_dispatch import arch_sim, keys
+    from moe_dispatch.differential import fhmoe_refusal
+
+    from aiter.moev2.migration import fhmoe
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    def key(arch="gfx950", **kwargs):
+        with arch_sim.simulated_arch(arch):
+            args, kw = _a4w4_problem(is_shuffled=True, **kwargs).legacy_key()
+            refusal = fhmoe_refusal(keys.Key("grid", "base", args, tuple(kw.items())))
+            return refusal, fhmoe.takes(api.problem_from_key(args, kw, fhmoe=True))
+
+    assert key() == (None, True)
+    for kwargs, refusal in (
+        ({"arch": "gfx942"}, "an arch other than gfx950"),
+        ({"activation": ActivationType.Swiglu}, "an activation other than SiLU"),
+        ({"is_ep": True}, "an expert mask"),
+        ({"has_stage2_bias": True}, "expert biases"),
+        ({"has_stage2_scatter": True}, "a stage 2 scatter"),
+        ({"_exclude_mxmoe": True}, "a lookup without MXMOE rows"),
+        (
+            {"gate_mode": GateMode.INTERLEAVE},
+            "activations of another format than the gate layout's",
+        ),
+    ):
+        assert key(**kwargs) == (refusal, False), kwargs
+
+
+def test_a8w4_and_mxfp8_run_the_dedicated_table_without_the_shared_expert():
+    """`get_2stage_cfgs(config_file=...)` without the shared expert: the a8w4 and
+    mxfp8 paths take every key of the shipped dedicated table, and run its exact rows
+    (or decline where legacy raises without one) as legacy does."""
+    from moe_dispatch import arch_sim, keys
+    from moe_dispatch.differential import as_v2_record, forget_untuned_reports
+
+    from aiter.moev2.migration import a8w4, mxfp8
+
+    owners = {dtypes.fp4x2: a8w4, dtypes.fp8: mxfp8}
+    checked = collections.Counter()
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        for key in keys.fhmoe_keys(gfx, cu_num, dtypes.fp8):
+            args, kwargs = key.args, key.call_kwargs()
+            path = owners[args[7]]
+            p = api.problem_from_key(args, kwargs)
+            assert path.takes(p) and p.shared is None, key.label()
+            forget_untuned_reports()
+            want, want_logs = _outcome(
+                legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
+            )
+            out, logs = _outcome(path.LOCAL.dispatch_record, args, kwargs)
+            if "error" in want:
+                assert out is None and logs == [], key.label()
+            else:
+                assert (out, logs) == (as_v2_record(want), want_logs), key.label()
+            checked[path.NAME, "error" in want] += 1
+    assert {name for name, _ in checked} == {"a8w4", "mxfp8"}
+    assert checked["a8w4", False] and checked["mxfp8", False]
+
+
 def test_fhmoe_call_raises_the_legacy_api_errors():
     import re
 
@@ -6435,6 +6592,7 @@ def _fhmoe_claims_call(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     return {
+        "hidden_states": torch.empty(1, dtype=torch.bfloat16),
         "w1": torch.empty(1, dtype=dtypes.fp4x2),
         "gate_mode": GateMode.INTERLEAVE.value,
         "w1_scale": torch.empty(1),
@@ -6515,9 +6673,26 @@ def test_fhmoe_dispatches_a_full_fhmoe_call(monkeypatch):
     )
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx950")
     assert fhmoe.why_not(call) is None
-    for name in ("a1_scale", "a2_scale", "num_local_tokens"):
-        assert fhmoe.why_not({**call, name: torch.empty(1)}) == f"{name} is set"
+    scale = torch.empty(1)
+    assert fhmoe.why_not({**call, "num_local_tokens": scale}) is None
     assert fhmoe.why_not({**call, "doweight_stage1": True}) == "doweight_stage1"
+    # Activations quantized to the gate layout's format with their a1_scale run; the
+    # scales no kernel reads are refused, as on the per_1x32 paths.
+    fp8_hidden = torch.empty(token, model_dim, dtype=dtypes.fp8)
+    fp4_hidden = torch.empty(token, model_dim // 2, dtype=dtypes.fp4x2)
+    separated = {"gate_mode": GateMode.SEPARATED.value}
+    for change in (
+        {"hidden_states": fp8_hidden, "a1_scale": scale},
+        {"hidden_states": fp4_hidden, "a1_scale": scale, **separated},
+    ):
+        assert fhmoe.why_not({**call, **change}) is None, change
+    for change, why in (
+        ({"a2_scale": scale}, "a2_scale"),
+        ({"a1_scale": scale}, "a1_scale with torch.bfloat16 activations into"),
+        ({"hidden_states": fp8_hidden, "a1_scale": scale, **separated}, "a1_scale"),
+        ({"hidden_states": fp8_hidden}, "fp8 hidden_states without a1_scale"),
+    ):
+        assert fhmoe.why_not({**call, **change}).startswith(why), change
 
 
 def test_fhmoe_leaves_calls_with_a_registered_presort_to_legacy(monkeypatch):

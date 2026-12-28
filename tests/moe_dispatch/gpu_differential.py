@@ -625,7 +625,8 @@ _MXFP8 = (
 
 # gfx950, FHMoE (calls with the shared expert, as op_tests/test_fhmoe.py builds them;
 # `E` counts the shared row, `topk` does not): options "interleave" (default True),
-# "clamp_shared", "block_size_M".
+# "clamp_shared", "block_size_M", "variant" (`_VARIANTS`, "mx_input" in the format
+# `fhmoe_` picks).
 _SEPARATED = {"interleave": False}
 _UNCLAMPED = {"clamp_shared": False}
 _FHMOE = (
@@ -640,6 +641,21 @@ _FHMOE = (
     *((m, 6144, 256, 257, 8, "Silu", False, "bf16", False, "mxfp8", _UNCLAMPED) for m in (4, 512)),
     *((m, 6144, 256, 257, 8, "Silu", False, "bf16", False, "mxfp8") for m in (16,)),
     *((m, 2048, 256, 65, 4, "Silu", False, "bf16", False, "mxfp8") for m in (8,)),
+    # num_local_tokens, and activations passed quantized to the gate layout's format
+    # with their a1_scale (`mx_input`): the heuristic, the DSV4 table, MXFP8 routed
+    # weights (num_local_tokens only: `fused_moe` refuses their activation scales,
+    # which only a direct `fhmoe_` call passes). The scales no kernel reads stay with
+    # legacy (todo 5.103).
+    *((m, 256, 128, 9, 2, "Silu", False, "bf16", False, "fp4", {"variant": v})
+      for v in _MX_VARIANTS for m in (4, 64)),
+    *((64, 256, 128, 9, 2, "Silu", False, "bf16", False, "fp4",
+       {**_SEPARATED, "variant": v})
+      for v in _MX_VARIANTS),
+    *((128, 7168, 384, 385, 6, "Silu", False, "bf16", False, "fp4", {"variant": v})
+      for v in _MX_VARIANTS),
+    (8, 2048, 256, 65, 4, "Silu", False, "bf16", False, "mxfp8", _NLT),
+    *((4, 256, 128, 9, 2, "Silu", False, "bf16", False, "fp4", _MX_IGNORED[v])
+      for v in _MX_IGNORED),
     # Both raise: a block size other than the selected kernel's, an unclamped shared
     # expert with MXFP4 routed weights.
     (4, 256, 128, 9, 2, "Silu", False, "bf16", False, "fp4", {"block_size_M": 64}),
@@ -1070,11 +1086,25 @@ def _set_mx_input(call):
     `quant_dtype_a` or weights, else fp4) with their e8m0 scales as `a1_scale`, as a
     quantizing dispatch emits them."""
     from aiter import dtypes
+
+    _quantize_input(call, dtypes.fp8 in (call.get("quant_dtype_a"), call["w1"].dtype))
+
+
+def _set_fhmoe_mx_input(call):
+    """`_set_mx_input` for FHMoE: the format `fhmoe_` picks from the gate layout (fp8
+    interleaved, fp4 separated)."""
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    _quantize_input(call, GateMode(call["gate_mode"]) == GateMode.INTERLEAVE)
+
+
+def _quantize_input(call, fp8):
+    from aiter import dtypes
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
     hidden = call["hidden_states"]
     call["dtype"] = hidden.dtype
-    if dtypes.fp8 in (call.get("quant_dtype_a"), call["w1"].dtype):
+    if fp8:
         quantized = per_1x32_mx_quant_hip(
             hidden, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
         )
@@ -1168,6 +1198,9 @@ def _make_fhmoe_call(case):
     for name in ("clamp_shared", "block_size_M"):
         if name in options:
             call[name] = options[name]
+    variant = options.get("variant")
+    if variant is not None:
+        {**_VARIANTS, "mx_input": _set_fhmoe_mx_input}[variant](call)
     return call
 
 
