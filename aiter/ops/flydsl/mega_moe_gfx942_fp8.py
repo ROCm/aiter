@@ -870,31 +870,3 @@ class MegaMoEGfx942Fp8:
             self._heap = None
             ms.shmem_free(self._heap_ptr)
             self._heap_ptr = 0
-
-    # ---------------------------------------------------------------- tests
-    def _preset_epoch(self, base: int) -> None:
-        """Test hook: put every epoch-carrying word of this rank as if `base` launches
-        had completed, so the next launches run with epochs base + 1, ... and cross the
-        32-bit wrap. Every rank must call it between the same two calls with all ranks
-        idle (synchronise before and after)."""
-        k = self._lay
-        i32 = (base & 0xFFFFFFFF) - (1 << 32 if base & 0x80000000 else 0)
-
-        def view(buf, sizes, offs, name, dt):
-            return buf[offs[name] : offs[name] + sizes[name]].view(dt)
-
-        ls, hs = k._LSIZES, k._SIZES
-        view(self._loc, ls, k.LOC_OFF, "st", torch.int32).fill_(
-            i32
-        )  # per-block launch epoch
-        view(
-            self._loc, ls, k.LOC_OFF, "sync", torch.int32
-        ).zero_()  # pool counters (parity, zeroed a call ahead)
-        # tagged 64-bit words: count / entry code in the high half, epoch in the low
-        # half
-        view(self._heap, hs, k.HEAP_OFF, "cntw", torch.int64).fill_(base & 0xFFFFFFFF)
-        view(self._heap, hs, k.HEAP_OFF, "ent", torch.int64).fill_(base & 0xFFFFFFFF)
-        view(self._heap, hs, k.HEAP_OFF, "cflag", torch.int32).fill_(
-            i32
-        )  # per-(token, k) combine flags
-        torch.cuda.synchronize()

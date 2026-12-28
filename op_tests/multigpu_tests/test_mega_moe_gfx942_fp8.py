@@ -171,6 +171,30 @@ def _roofline(n, ids, world, device):
     return flops / world, nbytes / world
 
 
+def _preset_epoch(moe, base):
+    """Put every epoch-carrying word of this rank of `moe` as if `base` launches had
+    completed, so the next launches run with epochs base + 1, ... and cross the 32-bit
+    wrap. Every rank must call it between the same two calls with all ranks idle
+    (synchronise before and after)."""
+    k = moe._lay
+    i32 = (base & 0xFFFFFFFF) - (1 << 32 if base & 0x80000000 else 0)
+
+    def view(buf, sizes, offs, name, dt):
+        return buf[offs[name] : offs[name] + sizes[name]].view(dt)
+
+    ls, hs = k._LSIZES, k._SIZES
+    # per-block launch epoch
+    view(moe._loc, ls, k.LOC_OFF, "st", torch.int32).fill_(i32)
+    # pool counters (parity, zeroed a call ahead)
+    view(moe._loc, ls, k.LOC_OFF, "sync", torch.int32).zero_()
+    # tagged 64-bit words: count / entry code in the high half, epoch in the low half
+    view(moe._heap, hs, k.HEAP_OFF, "cntw", torch.int64).fill_(base & 0xFFFFFFFF)
+    view(moe._heap, hs, k.HEAP_OFF, "ent", torch.int64).fill_(base & 0xFFFFFFFF)
+    # per-(token, k) combine flags
+    view(moe._heap, hs, k.HEAP_OFF, "cflag", torch.int32).fill_(i32)
+    torch.cuda.synchronize()
+
+
 def _row_check(out, ref, tol, msg):
     """Grade every row on its own: the relative L2 error of each of this rank's rows
     against the reference, checked with checkAllclose to be within tol (a pooled error
@@ -1088,7 +1112,7 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             xi, wi, ii, expect, real = cache[("uneven", 0)]
             for base in (2**31 - 2, 2**32 - 2):
                 _barrier()
-                moe._preset_epoch(base)
+                _preset_epoch(moe, base)
                 _barrier()
                 for _ in range(4):
                     mism += _mismatched_rows(moe(xi, wi, ii)[:real], expect[:real])
