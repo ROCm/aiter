@@ -405,12 +405,16 @@ AOT_CACHES = {
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
             "iod_locality.py",
-            *_GFX1250_A8W8_GEMM,
-            "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/act.py",
+            "kernels/gemm_common_gfx1250.py",
             "kernels/iod/compact_math.py",
             "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+            "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/gfx1250_cluster.py",
             "kernels/shared_expert_gfx1250.py",
         ),
         "env": (
