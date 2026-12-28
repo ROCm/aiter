@@ -133,8 +133,21 @@ def _gemm_a16wfp4_kernel(
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-        for k in range(pid_k * num_k_iter, (pid_k + 1) * num_k_iter):
-            b_scales = tl.load(b_scale_ptrs)
+        # LICM slowed some partial tiles by up to 14% with Triton 3.9.
+        for k in tl.range(
+            pid_k * num_k_iter, (pid_k + 1) * num_k_iter, disable_licm=not EVEN_K
+        ):
+            if EVEN_K:
+                b_scales = tl.load(b_scale_ptrs)
+            else:
+                offs_scale = tl.arange(0, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                b_scales = tl.load(
+                    b_scale_ptrs,
+                    mask=offs_scale[None, :]
+                    < tl.cdiv(2 * K, SCALE_GROUP_SIZE)
+                    - k * (BLOCK_SIZE_K // SCALE_GROUP_SIZE),
+                    other=0,
+                )
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
             if EVEN_K:
