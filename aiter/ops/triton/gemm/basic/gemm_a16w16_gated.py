@@ -42,7 +42,7 @@ def gemm_a16w16_gated(
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N//2).
         config (Optional[dict]): Kernel tuning parameters (BLOCK_SIZE_M, BLOCK_SIZE_N,
             BLOCK_SIZE_K, GROUP_SIZE_M). On gfx1151 an optional PACKED_DOT
-            entry selects a contiguous SwiGLU tile for a matching M, dtype
+            entry selects a contiguous SwiGLU tile for a matching M range, dtype
             and bias with gate_first=False. Other calls use the ordinary tile.
         activation (Optional[str]): Activation function applied to gate ("gelu", "gelu_tanh",
             "silu", "silu_exp2", "relu").
@@ -85,8 +85,7 @@ def gemm_a16w16_gated(
         config = config.copy()
         packed = config.pop("PACKED_DOT")
         if (
-            M == packed["M"]
-            and activation == "silu"
+            activation == "silu"
             and not gate_first
             and x.dtype == w.dtype == y.dtype == getattr(torch, packed["dtype"])
             and (bias is not None) == packed["bias"]

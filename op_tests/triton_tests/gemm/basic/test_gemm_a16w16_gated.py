@@ -145,6 +145,9 @@ def test_gemm_a16_w16_gated_bias_gate_side(
 @pytest.mark.parametrize(
     "M,N,K,dtype,bias",
     [
+        # First packed row after the ordinary tile, plus the original FFNs.
+        (513, 28672, 5376, torch.bfloat16, False),
+        (2049, 16384, 2048, torch.float16, True),
         (9763, 28672, 5376, torch.bfloat16, False),
         (10782, 16384, 2048, torch.float16, True),
     ],
