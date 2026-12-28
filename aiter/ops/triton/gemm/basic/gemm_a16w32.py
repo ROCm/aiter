@@ -201,13 +201,14 @@ def gemm_a16w32_(
     Returns:
         y (torch.Tensor): FP32 output with shape (M, N).
 
-    Limits: configs exist for gfx950 only. Split-K launches use counters of the
-    current stream, and graphs captured on a stream can share its counters. So
-    do not run one graph on two streams at the same time, or two graphs captured
-    on one stream at the same time on different streams. With torch < 2.10, a
-    first split-K call on a stream inside a graph capture uses the reduce kernel.
-    Without w_bf16x3, the limits of split_bf16x3 apply to w in the bf16x3 kernel:
-    |w| >= 2**128 - 2**119 gives inf or NaN, and bits under 2**-133 are lost.
+    Limits: configs exist for gfx950 and gfx1250. Split-K launches use counters
+    of the current stream, and graphs captured on a stream can share its
+    counters. So do not run one graph on two streams at the same time, or two
+    graphs captured on one stream at the same time on different streams. With
+    torch < 2.10, a first split-K call on a stream inside a graph capture uses
+    the reduce kernel. Without w_bf16x3, the limits of split_bf16x3 apply to w in
+    the bf16x3 kernel: |w| >= 2**128 - 2**119 gives inf or NaN, and bits under
+    2**-133 are lost.
     """
     _LOGGER.info("GEMM_A16W32: x.shape=%s, w.shape=%s", tuple(x.shape), tuple(w.shape))
     assert x.dtype == torch.bfloat16 and x.dim() == 2, "bf16 (M, K) x"

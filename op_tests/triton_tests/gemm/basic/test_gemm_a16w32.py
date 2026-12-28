@@ -10,7 +10,8 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.utility.graph_alloc import ROUTES_INSIDE_CAPTURE, capture_scoped_cache
 
 pytestmark = pytest.mark.skipif(
-    "gfx950" not in get_arch(), reason="gemm_a16w32 has configs for gfx950 only"
+    get_arch() not in ("gfx950", "gfx1250"),
+    reason="gemm_a16w32 has configs for gfx950 and gfx1250 only",
 )
 
 
