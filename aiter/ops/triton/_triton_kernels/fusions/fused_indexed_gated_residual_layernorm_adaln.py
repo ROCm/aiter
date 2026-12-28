@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import functools
 from bisect import bisect_right
+from itertools import product
 
 import triton
 import triton.language as tl
@@ -12,9 +12,10 @@ from aiter.ops.triton._triton_kernels.fusions.indexed_table import (
     _gather_indexed_rows,
     _load_block_indices,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.config_utils import (
-    USE_LRU_CACHE,
+    get_config_cu_num,
     load_config_json,
     resolve_config_dir,
     select_leq_config,
@@ -50,42 +51,36 @@ def _interval_starts(table: dict, axis: str) -> list[int]:
     return sorted(starts)
 
 
-@functools.lru_cache(maxsize=None if USE_LRU_CACHE else 0)
-def _config_index(config_dir: str):
-    """Keep the interval boundaries and cached decisions tied to one JSON table."""
+_LUTS = {}
+_AXES = ("N", "M", "RESBITS", "LAYERSCALE", "RMS", "ROUND")
+
+
+def _build_lut():
+    """Resolve each interval once using the shared selector's precedence."""
+    config_dir = resolve_config_dir(
+        "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
+    )
     path = f"{config_dir}/DEFAULT.json"
-    table = load_config_json(path)
+    table = load_config_json(path, required=False)
+    if table is None:
+        raise FileNotFoundError(f"Required config file doesn't exist: {path}")
     rows = _interval_starts(table, "M")
     widths = _interval_starts(table, "N")
-
-    @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
-    def select(row, width, residual_bits, broadcast_gate, rms_norm, round_intermediate):
-        # The shared selector gives the same answer anywhere in an interval.
-        return select_leq_config(
-            table,
-            axes=("N", "M", "RESBITS", "LAYERSCALE", "RMS", "ROUND"),
-            N=widths[width - 1],
-            M=rows[row - 1],
-            RESBITS=residual_bits,
-            LAYERSCALE=broadcast_gate,
-            RMS=rms_norm,
-            ROUND=round_intermediate,
-        )
-
-    # Repeated shapes skip both searches. A miss still shares the interval
-    # decision with other shapes, even when the exact-shape cache churns.
-    @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
-    def lookup(M, N, residual_bits, broadcast_gate, rms_norm, round_intermediate):
-        return select(
-            bisect_right(rows, M),
-            bisect_right(widths, N),
-            residual_bits,
-            broadcast_gate,
-            rms_norm,
-            round_intermediate,
-        )
-
-    return path, table, lookup
+    by_mode = any(len(_interval_starts(table, axis)) > 1 for axis in _AXES[2:])
+    flags = (False, True)
+    modes = (
+        product((16, 32), flags, flags, flags)
+        if by_mode
+        else [(16, False, False, False)]
+    )
+    lut = {}
+    for mode in modes:
+        values = dict(zip(_AXES[2:], mode))
+        lut[mode if by_mode else None] = [
+            [select_leq_config(table, axes=_AXES, M=m, N=n, **values) for n in widths]
+            for m in rows
+        ]
+    return path, table, rows, widths, by_mode, lut
 
 
 def _get_config(
@@ -101,16 +96,18 @@ def _get_config(
     LAYERSCALE, RMS and ROUND are boolean axes. Unqualified buckets match
     both values, so a table can specialize just one mode at a given shape.
     """
-    config_dir = resolve_config_dir(
-        "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
+    device = (arch_info.get_arch(), get_config_cu_num())
+    entry = _LUTS.get(device)
+    # Re-resolve the CU tree if the shared JSON loader was cleared.
+    if entry is None or load_config_json(entry[0], required=False) is not entry[1]:
+        entry = _LUTS[device] = _build_lut()
+    _, _, rows, widths, by_mode, lut = entry
+    mode = (
+        (residual_bits, broadcast_gate, rms_norm, round_intermediate)
+        if by_mode
+        else None
     )
-    path, table, lookup = _config_index(config_dir)
-    if USE_LRU_CACHE and table is not load_config_json(path):
-        _config_index.cache_clear()
-        _, _, lookup = _config_index(config_dir)
-    return lookup(
-        M, N, residual_bits, broadcast_gate, rms_norm, round_intermediate
-    ).copy()
+    return lut[mode][bisect_right(rows, M) - 1][bisect_right(widths, N) - 1].copy()
 
 
 @triton.jit

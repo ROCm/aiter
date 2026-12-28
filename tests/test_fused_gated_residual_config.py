@@ -19,9 +19,9 @@ def op():
         fused_indexed_gated_residual_layernorm_adaln as module,
     )
 
-    module._config_index.cache_clear()
+    module._LUTS.clear()
     yield module
-    module._config_index.cache_clear()
+    module._LUTS.clear()
 
 
 def use_table(op, monkeypatch, arch):
@@ -34,7 +34,7 @@ def use_table(op, monkeypatch, arch):
         cu_num=None,
     )
     monkeypatch.setattr(op, "resolve_config_dir", lambda *_: directory)
-    return op.load_config_json(f"{directory}/DEFAULT.json")
+    return op.load_config_json(f"{directory}/DEFAULT.json", required=False)
 
 
 def test_width_and_row_cutoffs(op, monkeypatch):
@@ -73,33 +73,53 @@ def test_shared_intervals_and_caller_mutation(op, monkeypatch):
     select = Mock(wraps=op.select_leq_config)
     monkeypatch.setattr(op, "select_leq_config", select)
     first = op._get_config(320, 2048, 32, True, True, False)
+    select.reset_mock()
     first.pop("BLOCK_M")
     assert op._get_config(320, 2048, 32, True, True, False) == expected
     for m in range(320, 1345):
         n = 1025 + m % 1024
         assert op._get_config(m, n, 32, True, True, False) == expected
     assert op._get_config(320, 2048, 32, True, True, False) == expected
-    select.assert_called_once()
+    assert (
+        op._get_config(253, 3072, 16, False, False, True)
+        == table["N_LEQ_3072.M_LEQ_256"]
+    )
+    select.assert_not_called()
 
 
-def test_eviction_and_reload(op, monkeypatch, tmp_path):
+def test_interval_table_and_reload(op, monkeypatch, tmp_path):
     monkeypatch.setattr(op, "resolve_config_dir", lambda *_: str(tmp_path))
     path = tmp_path / "DEFAULT.json"
-    # A synthetic table with more interval pairs than the bounded cache.
+    # Cross 1024 distinct intervals and revisit the first one.
     table = {f"M_LEQ_{i}": {"value": i} for i in range(1, 34)}
     table.update({f"N_GEQ_{i}": {"value": -i} for i in range(2, 35)})
     table["any"] = {"value": 0}
     path.write_text(json.dumps(table))
-    select = op._config_index(str(tmp_path))[-1]
     for m, n in itertools.product(range(1, 34), repeat=2):
         got = op._get_config(m, n, 16, True, False, False)
         assert got["value"] == (m if n == 1 else -n)
-    before = select.cache_info()
-    assert before.currsize == before.maxsize
     assert op._get_config(1, 1, 16, True, False, False)["value"] == 1
-    assert select.cache_info().misses == before.misses + 1
 
     path.write_text(json.dumps({"N_GEQ_3": {"value": 4}, "any": {"value": 5}}))
     op.load_config_json.cache_clear()
     assert op._get_config(1, 1, 16, True, False, False)["value"] == 5
     assert op._get_config(1, 3, 16, True, False, False)["value"] == 4
+
+
+def test_cu_tree_and_fallback_after_reload(op, monkeypatch, tmp_path):
+    from aiter.ops.triton.utils import config_utils
+
+    monkeypatch.setattr(config_utils, "AITER_TRITON_CONFIGS_PATH", str(tmp_path))
+    monkeypatch.setattr(op.arch_info, "get_arch", lambda: "gfx1201")
+    monkeypatch.setattr(config_utils, "_CU_NUM_READ", True)
+    family = "triton/fusions/fused_indexed_gated_residual_layernorm_adaln"
+    for directory, value in (("gfx1201", 1), ("gfx1201/64cu", 2)):
+        path = tmp_path / directory / family / "DEFAULT.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"any": {"value": value}}))
+    for cu, expected in ((64, 2), (32, 1), (64, 2)):
+        monkeypatch.setattr(config_utils, "_CU_NUM", cu)
+        assert op._get_config(1, 1, 16, False, False, False)["value"] == expected
+    path.unlink()
+    op.load_config_json.cache_clear()
+    assert op._get_config(1, 1, 16, False, False, False)["value"] == 1
