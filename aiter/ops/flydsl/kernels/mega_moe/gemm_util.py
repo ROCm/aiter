@@ -1198,8 +1198,9 @@ class SiluQuantEpilogue:
         self._acc_fresh = bool(lean & 4)
         # bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
         self._tight = bool(lean & 16)
-        # bit 5: SiTUv2 with one reciprocal a value (situv2_mul_1rcp_f32).
-        self._situ_1rcp = bool(lean & 32)
+        # bit 5: SiTUv2 with one reciprocal a value (situv2_mul_1rcp_f32, of beta 4 only; another beta keeps
+        # situv2_mul_f32).
+        self._situ_1rcp = bool(lean & 32) and act == "situv2" and self._situ_beta == 4.0
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to
         # consumers on other CUs of the same kernel.
         self._out_cache_modifier = int(out_cache_modifier)
@@ -1218,7 +1219,7 @@ class SiluQuantEpilogue:
     def _act_mul(self, gate_v4, up_v4):
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
-        if const_expr(self._act == "situv2" and self._situ_1rcp):
+        if const_expr(self._situ_1rcp):
             return Vec(situv2_mul_1rcp_f32([gv[i] for i in range(4)], [uv[i] for i in range(4)],
                 self._situ_beta, self._situ_linear_beta))
         if const_expr(self._act == "situv2"):

@@ -592,7 +592,8 @@ class Gemm1Knobs:
     # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
     # Bit 3: bit 2 in the kernels without the in-kernel shared expert, and with decode in every kernel.
     # Bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
-    # Bit 5: SiTUv2 with two exponentials and one reciprocal a value; its last bits round differently.
+    # Bit 5: SiTUv2 of beta 4 with two exponentials and one reciprocal a value; its last bits round differently
+    # (another beta or act: no effect).
     epi_lean: int = 0
     xcd_n: bool = False
     # With xcd_n (12 GEMM1 n-tiles): each XCD claims its n-tile for 16-m-tile groups and one of n-tiles 8..11 for
@@ -3169,6 +3170,21 @@ def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
             row_align=0,
         ),
     )
+
+
+def large_m_bf16_fit_skip_pad(
+    config: MegaMoEConfig, *, model_dim: int, num_valid_max: int
+) -> MegaMoEConfig:
+    """A large_m_bf16_wire ``config`` without skip_pad where its class bytes do not fit the A-scale LDS bytes: without
+    unit128 they are one a GEMM2 m-block of the ``num_valid_max`` received rows, past 32 bytes of claim words.
+    """
+    k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+    assert not k2.unit128
+    rows = config.gemm1.sort_block_m + (k1.short_tail_rows if k1.fold_tail else 0)
+    m_blocks = -(-num_valid_max // config.gemm2.block_m)
+    if not k2.skip_pad or 32 + m_blocks <= rows * (model_dim // 32):
+        return config
+    return replace(config, gemm2_knobs=replace(k2, skip_pad=False))
 
 
 def large_m_post_norm(config: MegaMoEConfig) -> MegaMoEConfig:

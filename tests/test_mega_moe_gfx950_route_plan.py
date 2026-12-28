@@ -401,6 +401,55 @@ def test_skip_pad_fits_ascale_lds():
     assert packed == {(8, 112, 3584, 32768)}
 
 
+@pytest.mark.parametrize("quant", FUSED_QUANTS)
+@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
+def test_kimi_k3_bf16_wire_skip_pad_fits(mtpr, quant):
+    """An EP8 Kimi-K3 instance with combine_wire="bf16" runs no 128-row GEMM2 units, so skip_pad needs a class byte a
+    GEMM2 m-block: its configs keep skip_pad only at the capacities where those fit the A-scale LDS bytes. At 32768
+    its BF16 combine rows are past the 32-bit buffer offsets."""
+
+    def build():
+        return _offline_moe(
+            8, 112, 3584, 3072, topk=16, quant=quant, max_tok_per_rank=mtpr, act="situv2",
+            situ_beta=4.0, situ_linear_beta=25.0, combine_wire="bf16",
+        )  # fmt: skip
+
+    if mtpr == 32768:
+        with pytest.raises(ValueError, match="32-bit buffer-resource ABI"):
+            build()
+        return
+    runtime = build()._large_m
+    for config in runtime._bucket_configs:
+        k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+        assert config.p2p_quant == "none" and not k2.unit128
+        rows = 128 + (k1.short_tail_rows if k1.fold_tail else 0)
+        fits = 32 + -(-runtime._g1_nvm // 64) <= rows * 3584 // 32
+        assert k2.skip_pad == fits == (mtpr <= 8192)
+    # What the configs were fitted to is what the dispatch was built with.
+    assert runtime._num_valid_max == runtime._g1_nvm
+
+
+@pytest.mark.parametrize(
+    "act, beta, one_rcp",
+    [("situv2", 4.0, True), ("situv2", 1.0, False), ("situv2", 2.0, False), ("silu", 1.0, False)],
+)  # fmt: skip
+def test_one_reciprocal_situv2_is_of_beta_4(monkeypatch, act, beta, one_rcp):
+    """epi_lean bit 5 (EP8 Kimi-K3's tune, set from the layout alone) computes SiTUv2 of beta 4 only: the GEMM1
+    epilogue of an instance with another beta keeps the general form."""
+    from unittest import mock
+
+    from aiter.ops.flydsl.kernels.mega_moe import gemm_util
+
+    # The constructor reads the thread index, which only exists in a kernel.
+    monkeypatch.setattr(gemm_util, "fx", mock.MagicMock())
+    epilogue = gemm_util.SiluQuantEpilogue(
+        out_rsrc=None, out_scale_rsrc=None, sorted_rsrc=None, tokens=None, inter_dim=3072, m_repeat=1,
+        num_acc_n=8, sort_block_m=128, tile_n=512, num_waves=8, lds_out=None, evec=8, out_tensor=object(),
+        act=act, situ_beta=beta, lean=32, fused_v8=True,
+    )  # fmt: skip
+    assert epilogue._situ_1rcp == one_rcp
+
+
 # DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts of ATOM's profiles.
 V41_FLASH_REDUNDANT = {8: (8, 16, 32), 4: (8, 16, 32, 64), 2: (8, 16, 32)}
 _V41_FLASH = {

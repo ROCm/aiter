@@ -81,6 +81,7 @@ from .mega_moe_config import (
     MegaMoEConfig,
     fused_limit_violation,
     fused_quant,
+    large_m_bf16_fit_skip_pad,
     large_m_bf16_wire,
     large_m_buckets,
     large_m_cu_fit,
@@ -1361,7 +1362,7 @@ def emit_dispatch_plan(
                 ready_index = parity * fx.Int32(fz_npes) + rank
                 comm_ops.store_i32_system(remote_ready, ready_index, expected)
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-    elif warp == fx.Int32(1):
+    elif warp == fx.Int32(1):  # noqa: SIM102
         if const_expr(not early_counts):
             if const_expr(dispatch_blocks > 32 and lean_plan):
                 # Only the producers read the payload geometry, after pair_ready (released below): warp 1 sizes it
@@ -4890,7 +4891,7 @@ def compile_mega_moe_large_m(
                     i32_cur_tok=i32_cur_tok, worker=ticket - fx.Int32(first_sender), senders=_DECODE_SENDERS,
                     epoch_gate=_send_epoch, lds_pool_ptr=lds.pool.ptr, fz_unit_i32=fz_unit_i32)
                 # fmt: on
-        elif const_expr(EARLY_PRESEND):
+        elif const_expr(EARLY_PRESEND):  # noqa: SIM102
             # A rank of at most DISP_PRESEND_ALL tokens never takes the ordered senders (emit_ordered_choice), so the
             # rows of its first presend experts go by the presend whatever the choice: the consumers send them from
             # the epoch gate (tok_ready is clear, the stamps' epoch is known), and the rest after the launch gate when
@@ -7094,6 +7095,11 @@ class LargeMRuntime:
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
         self._quant_dtype = torch.uint8 if self._a_dtype == "fp4" else torch.float8_e4m3fn
+        # The received rows of the dispatch built below.
+        self._num_valid_max = self.payload_capacity(
+            world_size=self.world_size, model_dim=self.model_dim, inter_dim=self.inter_dim, experts=self.experts,
+            topk=self.topk, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype,
+        )[0]
         # A call launches the config of its EP-wide max_tokens; the buffers below are
         # sized by the capacity's, so every bucket keeps its runtime-level knobs.
         runtime_knobs = large_m_runtime_knobs(self._select_config(self.mtpr))
@@ -7405,7 +7411,9 @@ class LargeMRuntime:
             combine_wire=self._combine_wire,
         )
         if self._combine_wire == "bf16":
-            config = large_m_bf16_wire(config)
+            config = large_m_bf16_fit_skip_pad(
+                large_m_bf16_wire(config), model_dim=self.model_dim, num_valid_max=self._num_valid_max
+            )
         if self.post_gemm2_rmsnorm:
             config = large_m_post_norm(config)
         if self._g1_num_cu != GFX950_CUS:
