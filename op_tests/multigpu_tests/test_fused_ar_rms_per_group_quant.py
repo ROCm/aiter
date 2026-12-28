@@ -25,8 +25,15 @@ It covers three layers:
      reference, proving each group's scale landed in the correct slot.
 
 Usage:
-    # default: full-shape sweep at group_size=128, TP=8, both scale layouts
+    # default (what CI runs): one process group at the largest of TP 2/4/8
+    # that fits (TP8 with 8 GPUs), bf16, group_size=128, CUDA graph only, one
+    # shape per kernel path (CI_SHAPES: 1-stage, 2-stage, split), every
+    # emit_bf16 x transpose_scale x gemma_norm combination
     python test_fused_ar_rms_per_group_quant.py
+
+    # --full: the full-shape sweep (l_shape), eager and graph, at every TP of
+    # 2/4/8 that fits, bf16 and fp16 (one process group per TP and dtype)
+    python test_fused_ar_rms_per_group_quant.py --full
 
     # single-shape check with a specific group_size / TP
     python test_fused_ar_rms_per_group_quant.py -t 8 -s 64,4096
@@ -63,8 +70,10 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.test_common import (
+    add_multigpu_args,
     checkAllclose,
     perftest,
+    resolve_multigpu_args,
 )
 
 logger = logging.getLogger("aiter")
@@ -499,7 +508,14 @@ def test_fused_ar_rmsnorm_per_group_quant(tp_size, pp_size, dtype, cases):
     ]
 
 
-l_dtype = ["bf16"]
+# The default run's shapes, one per kernel path: CudaCommunicator's
+# fused_allreduce_rmsnorm_quant_per_group runs 1-stage up to 128 KB of input,
+# then the custom all-reduce 2-stage up to 512 KB, then split.
+CI_SHAPES = [
+    (13, 4096),  # 104 KB: 1-stage, and an unaligned token count
+    (32, 6144),  # 384 KB: 2-stage
+    (128, 7168),  # 1.75 MB: split
+]
 # Default matrix covers:
 #   * Unaligned token counts (13, 17) that exercise the thread-padding path.
 #   * Decode-scale batches (1, 32, 128, 512).
@@ -536,7 +552,6 @@ l_shape = [
     (128, 8192),
     (512, 8192),
 ]
-l_tp = [8]
 l_pp = [1]
 # Eager calls and a CUDA-graph capture + replay of the same call: the capture
 # path takes the custom all-reduce's registered-buffer branch.
@@ -554,16 +569,15 @@ l_transpose_scale = [False, True]
 l_gemma_norm = [False, True]
 
 parser = argparse.ArgumentParser(
-    description="Test fused AR+RMSNorm+per-group FP8 quant"
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
 )
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=["fp16", "bf16"],
-    nargs="?",
-    const=None,
-    default=None,
+# -t/--tp, -d/--dtype and --full; read with resolve_multigpu_args.
+add_multigpu_args(
+    parser,
+    tp_choices=(2, 4, 8),
+    dtypes=("bf16", "fp16"),
+    tp_flags=("-t", "--tp"),
+    dtype_flags=("-d", "--dtype"),
 )
 parser.add_argument(
     "-s",
@@ -572,14 +586,6 @@ parser.add_argument(
     nargs="*",
     default=None,
     help="shape(s). e.g. -s 128,4096 64,4096",
-)
-parser.add_argument(
-    "-t",
-    "--tp",
-    type=int,
-    nargs="?",
-    const=None,
-    default=None,
 )
 parser.add_argument(
     "-p",
@@ -653,18 +659,20 @@ if __name__ == "__main__":
     if not args.skip_python_check:
         test_group_size_validation_python_check()
 
-    if args.dtype is None:
-        l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
-    else:
-        l_dtype = [dtypes.d_dtypes[args.dtype]]
+    l_tp, l_dtype = resolve_multigpu_args(args)
+    if not l_tp:
+        logger.warning("fused AR+RMSNorm+per-group quant needs 2 or more GPUs")
+        raise SystemExit(0)
     if args.shape is not None:
         l_shape = args.shape
-    if args.tp is not None:
-        l_tp = [args.tp]
+    elif not args.full:
+        l_shape = CI_SHAPES
     if args.pp is not None:
         l_pp = [args.pp]
     if args.graphon is not None:
         l_graph = [args.graphon]
+    elif not args.full:
+        l_graph = [True]
     if args.group_size is not None:
         l_group_size = [args.group_size]
     if args.transpose_scale is not None:

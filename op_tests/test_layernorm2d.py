@@ -37,7 +37,7 @@ def run_torch(input, weight, bias, eps, residual=None, x_bias=None):
 
 
 @perftest()
-def run_ck(input, weight, bias, eps, residual=None, x_bias=None):
+def run_aiter(input, weight, bias, eps, residual=None, x_bias=None):
     if residual is None:
         residual_out = None
         output = aiter.layer_norm(input, weight, bias, eps, x_bias)
@@ -67,8 +67,8 @@ def test_layernorm2d(dtype, m, n):
     _q, k, _v = torch.split(hidden_stats, [6 * n, n, n], dim=1)
     input = k
     (a, *_), avg_a = run_torch(input, weight, bias, 1e-5)
-    (b, *_), avg_b = run_ck(input, weight, bias, 1e-5)
-    msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, ck avg: {avg_b:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
+    (b, *_), avg_b = run_aiter(input, weight, bias, 1e-5)
+    msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, aiter avg: {avg_b:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
     checkAllclose(a, b, msg=msg)
 
 
@@ -84,9 +84,9 @@ def test_layernorm2d_fuseAdd(dtype, m, n):
     _q, _k, _v = torch.split(hidden_stats, [6 * n, n, n], dim=1)
     # input = k
     (a, res_a, *_), avg_a = run_torch(input, weight, bias, 1e-5, residual=res)
-    (b, res_b, *_), avg_b = run_ck(input, weight, bias, 1e-5, residual=res)
+    (b, res_b, *_), avg_b = run_aiter(input, weight, bias, 1e-5, residual=res)
 
-    msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, ck avg: {avg_b:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
+    msg = f"[perf] dim: {dim!s:<20}, dtype: {dtype}, torch avg: {avg_a:<8.2f} us, aiter avg: {avg_b:<8.2f} us, uplift: {avg_a/avg_b-1:<5.1%}"
     checkAllclose(a, b, atol=0.03, msg=msg)
     checkAllclose(res_a, res_b, msg="res check")
 

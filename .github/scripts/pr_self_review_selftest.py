@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import re
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("pr_self_review.py")
 WORKFLOWS = SCRIPT.parent.parent / "workflows"
@@ -294,6 +297,85 @@ class PRSelfReviewSelftest(unittest.TestCase):
 
         failed = gate.Result(**common, ci={**passed, "Ruff": "failed"})
         self.assertTrue(gate.render(failed).startswith("# NOT READY FOR HUMAN REVIEW"))
+
+        incomplete = gate.Result(
+            **common, ci={**passed, "Ruff": "failed", "Aiter Test Gate": "missing"}
+        )
+        self.assertTrue(gate.render(incomplete).startswith("# CI IN PROGRESS"))
+
+    def test_pending_ci_refreshes_a_stale_author_warning_in_place(self) -> None:
+        result = gate.Result(
+            head_sha="a" * 40,
+            pr_url="https://example/pr/1",
+            draft=False,
+            mode="enforce",
+            question="Why?",
+            ci={"Black": "missing"},
+        )
+        warning = f"# WAITING ON AUTHOR\n\n{gate.MARKER}"
+        verdict = f"# READY FOR HUMAN REVIEW\n\n{gate.MARKER}"
+        progress = gate.render(result)
+        url = "https://example/comment"
+        cases = (
+            ("stale warning", "aiter-bot", warning, True, True),
+            ("status retry", "aiter-bot", progress, False, True),
+            ("author comment", "contributor", warning, False, False),
+            ("existing verdict", "aiter-bot", verdict, False, False),
+            ("no comment", "", "", False, False),
+        )
+        env = {
+            "PR_NUMBER": "1",
+            "GITHUB_EVENT_NAME": "pull_request_target",
+            "PR_EVENT_ACTION": "edited",
+            "SELF_REVIEW_MODE": "enforce",
+        }
+        for label, login, body, patch_comment, post_status in cases:
+            with self.subTest(label=label):
+                api = RequestAPI(
+                    {
+                        "issues/1/comments": (
+                            [
+                                {
+                                    "id": 10,
+                                    "body": body,
+                                    "html_url": url,
+                                    "user": {"login": login},
+                                }
+                            ]
+                            if login
+                            else []
+                        ),
+                        "issues/comments/10": {"html_url": url},
+                        f"commits/{result.head_sha}/statuses?per_page=100": [],
+                        "graphql": {"viewer": {"login": "aiter-bot"}},
+                    }
+                )
+                with (
+                    patch.dict(gate.os.environ, env),
+                    patch.object(gate, "GitHub", return_value=api),
+                    patch.object(gate, "evaluate", return_value=result),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(gate.main(["--apply"]), 0)
+
+                writes = [request for request in api.requests if request[1] != "GET"]
+                expected = []
+                if patch_comment:
+                    expected.append(("issues/comments/10", "PATCH", {"body": progress}))
+                if post_status:
+                    expected.append(
+                        (
+                            f"statuses/{result.head_sha}",
+                            "POST",
+                            {
+                                "state": "pending",
+                                "context": gate.STATUS_CONTEXT,
+                                "description": "waiting for required CI",
+                                "target_url": url,
+                            },
+                        )
+                    )
+                self.assertEqual(writes, expected)
 
     def test_drafts_stay_silent_except_the_conversion_gray_out(self) -> None:
         note = gate.render_draft_note("b" * 40, "shadow")

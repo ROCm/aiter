@@ -1202,6 +1202,12 @@ def derive(files, title="", raw_diff=""):
         hit("nth-variant", "HK5")
     if uncollectable_test_file(raw_diff):
         hit("uncollectable-test", "HK12b")
+    # A multi-GPU test added or changed: its default run (what CI runs) must start one
+    # process group, and the PR description must carry its --full result. multigpu_test_
+    # evidence writes mgpu_tests.txt; see MGPU_DIR for why these two rules exist.
+    if any(p.startswith(MGPU_DIR) and p.endswith(".py") and not p.endswith("__init__.py")
+           and f["add"] for p, f in files.items()):
+        hit("multigpu-test", "M1 M2")
 
     if any(p.startswith(("aiter/ops/triton/",)) or "/triton/" in p or
            "_triton_kernels/" in p or "_gluon_kernels/" in p or "/gluon/" in p
@@ -1230,7 +1236,7 @@ UNREACHABLE_BY_DESIGN = {
 ALL_RULES = ("A1 A2 A3 A4 B1 B2 B3 B4 B5 B6 B7 B8 C1 C2 C3 C4 C5 D1 D1b D2 D3 D4 D5 D6 D7 "
              "D8 D10 D10b D13 D14 E1 E2 E3 E4 E5 F1 G1 G1b P1 P2 P3 P4 P5 P6 HK1 HK2 HK3 "
              "T1 T2 T3 T4 T5 T6 T8 D11 D12 HK12 HK12b HK20 HK10 HK11 HK4 HK5 HK6 HK7 HK8 "
-             "HK9 STEP4")
+             "HK9 M1 M2 STEP4")
 
 GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
 str bool tuple list dict set all any isinstance type return raise sizeof static_assert
@@ -1934,6 +1940,240 @@ def uncovered_test_paths(diff_text, root):
                           "maxdepth 1 and op_tests/triton_tests recursively, nothing else"))
     return out
 
+
+
+# --------------------------------------------------------------- multi-GPU tests
+# M1 / M2. CI runs op_tests/multigpu_tests/ one file after another in a single 8-GPU job
+# with a 120-minute step timeout, and the job timed out on every run of 2026-12-07 and
+# 2026-12-08 (13 of 13 hit 120.2 min). The time went into process groups: aiter#5799's test
+# starts 29 of them and aiter#5461's 27, one per world size, dtype or scenario, where the
+# default run needs one. A launch inside a loop is a property of the head file's call graph
+# (the loop is in main, the Pool three functions down), not of any `+` line, so this reads
+# the head image and joins it back to the diff by line number.
+MGPU_DIR = "op_tests/multigpu_tests/"
+MGPU_HELPER = ("add_multigpu_args", "resolve_multigpu_args")
+MGPU_INIT = re.compile(r"\b(init_dist_env|init_distributed_environment|init_process_group)\s*\(")
+MGPU_LAUNCH = frozenset(("Pool", "spawn", "start_processes", "Process", "ProcessPoolExecutor"))
+
+
+def _mgpu_name(call):
+    f = call.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+
+def _mgpu_is_full(test):
+    """An `if` whose test reads a `full` flag: what it guards runs under --full only."""
+    return any((isinstance(n, ast.Attribute) and n.attr == "full")
+               or (isinstance(n, ast.Name) and n.id == "full") for n in ast.walk(test))
+
+
+def mgpu_launches(src):
+    """Process launches reachable from a multi-GPU test's entry points.
+
+    Returns [(entry, line, kind, loops, full_only, chain)], loops being [(line, header)] from
+    the entry point inward and chain the functions called on the way, or None when the file does not parse. The entry points are the
+    `if __name__ == "__main__":` block, or each `test_*` function when there is none, and a
+    `pytest.mark.parametrize` on it counts as a loop. A `Process(...)` in a loop of its own
+    function starts one rank per iteration, not one group, so that innermost loop is dropped.
+    A loop or launch under `if args.full:` is marked full_only: it is not in the default run.
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    funcs = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs.setdefault(n.name, n)
+
+    def refs(node):
+        out = set()
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call):
+                out.add(_mgpu_name(c))
+                for a in list(c.args) + [k.value for k in c.keywords]:
+                    if isinstance(a, ast.Name):
+                        out.add(a.id)
+        out.discard(None)
+        return out
+
+    memo = {}
+
+    def reaches(name, stack=()):
+        if name in memo:
+            return memo[name]
+        if name not in funcs or name in stack:
+            return False
+        f = funcs[name]
+        hit = any(isinstance(c, ast.Call) and _mgpu_name(c) in MGPU_LAUNCH for c in ast.walk(f)) \
+            or any(reaches(n, stack + (name,)) for n in refs(f) if n != name)
+        memo[name] = hit
+        return hit
+
+    found = []
+
+    def scan(node, loops, fn, entry, seen, full, chain):
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call) and _mgpu_name(c) in MGPU_LAUNCH:
+                lp = list(loops)
+                if _mgpu_name(c) == "Process" and lp and lp[-1][0] == fn:
+                    lp = lp[:-1]
+                found.append((entry, c.lineno, _mgpu_name(c), [(l, h) for _, l, h in lp], full,
+                              chain))
+        for n in sorted(refs(node)):
+            if n in funcs and n not in seen and reaches(n):
+                walk(funcs[n].body, loops, n, entry, seen | {n}, full, chain + (n,))
+
+    def walk(stmts, loops, fn, entry, seen, full, chain=()):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                head = ("while " + ast.unparse(st.test)) if isinstance(st, ast.While) else \
+                    f"for {ast.unparse(st.target)} in {ast.unparse(st.iter)}"
+                scan(st.iter if not isinstance(st, ast.While) else st.test,
+                     loops, fn, entry, seen, full, chain)
+                walk(st.body, loops + [(fn, st.lineno, head[:70])], fn, entry, seen, full, chain)
+                walk(st.orelse, loops, fn, entry, seen, full, chain)
+            elif isinstance(st, ast.If):
+                scan(st.test, loops, fn, entry, seen, full, chain)
+                walk(st.body, loops, fn, entry, seen, full or _mgpu_is_full(st.test), chain)
+                walk(st.orelse, loops, fn, entry, seen, full, chain)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    scan(item.context_expr, loops, fn, entry, seen, full, chain)
+                walk(st.body, loops, fn, entry, seen, full, chain)
+            elif isinstance(st, ast.Try):
+                for block in [st.body, st.orelse, st.finalbody] + [h.body for h in st.handlers]:
+                    walk(block, loops, fn, entry, seen, full, chain)
+            else:
+                scan(st, loops, fn, entry, seen, full, chain)
+
+    mains = [n for n in tree.body if isinstance(n, ast.If) and "__main__" in ast.unparse(n.test)]
+    if mains:
+        walk(mains[0].body, [], "<main>", "__main__", frozenset(), False)
+    else:
+        for name, f in funcs.items():
+            if not name.startswith("test_") or not reaches(name):
+                continue
+            par = [(d.lineno, "pytest.mark.parametrize") for d in f.decorator_list
+                   if "parametrize" in ast.unparse(d)]
+            walk(f.body, [(name, l, h) for l, h in par], name, name, frozenset({name}), False)
+    return found
+
+
+def _mgpu_one_item_names(src):
+    """Names bound from resolve_multigpu_args(...): a loop over one of them has one item in
+    the default run."""
+    names = set()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return names
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) \
+                and _mgpu_name(n.value) == "resolve_multigpu_args":
+            for t in n.targets:
+                for e in (t.elts if isinstance(t, ast.Tuple) else [t]):
+                    if isinstance(e, ast.Name):
+                        names.add(e.id)
+    return names
+
+
+def multigpu_test_evidence(diff_text, head_root, body):
+    """The M1 / M2 evidence, as text: per changed multi-GPU test file, the argument helper,
+    the dist-init call sites and every process launch of the default run with the loops
+    around it; then the `--full` lines of the PR description and the CI-script lines this
+    diff adds for multi-GPU tests."""
+    files = parse(diff_text)
+    added = added_line_numbers(diff_text)
+    paths = [p for p, f in files.items() if p.startswith(MGPU_DIR) and p.endswith(".py")
+             and not p.endswith("__init__.py") and f["add"]]
+    if not paths:
+        return "no multi-GPU test file (op_tests/multigpu_tests/*.py) is added or changed; " \
+               "M1 and M2 do not apply\n"
+    out, need_full = [], []
+    for p in paths:
+        head = pathlib.Path(head_root) / p
+        out.append(f"{p} ({'added' if files[p]['new'] else 'changed'})")
+        if not head.is_file():
+            out.append("  SKIPPED: no head image of this file; not checked")
+            continue
+        src = head.read_text(errors="replace")
+        mine = added.get(p, set())
+        out.append("  argument helper: " + (
+            "uses " + "/".join(h for h in MGPU_HELPER if h in src) if any(h in src for h in MGPU_HELPER)
+            else "NOT USED -- no add_multigpu_args / resolve_multigpu_args (aiter/test_common.py)"))
+        if any(h in src for h in MGPU_HELPER):
+            out.append("  full mode: `--full` (add_multigpu_args) -- M2 applies")
+            need_full.append(p)
+        elif re.search(r"""["']--full["']""", src):
+            out.append("  full mode: `--full`, defined by the test itself -- M2 applies")
+            need_full.append(p)
+        else:
+            out.append("  full mode: none -- the default run is this test's only run, so CI "
+                       "runs its whole sweep; M2 does not apply to this file")
+        inits = [i for i, l in enumerate(src.splitlines(), 1)
+                 if MGPU_INIT.search(l) and not l.lstrip().startswith("#")]
+        out.append(f"  dist-init call sites: {len(inits)}"
+                   + (" (L" + ", L".join(map(str, inits[:8])) + (", ..." if len(inits) > 8 else "") + ")"
+                      if inits else ""))
+        launches = mgpu_launches(src)
+        if launches is None:
+            out.append("  SKIPPED: the head file does not parse; launches not checked")
+            continue
+        one = _mgpu_one_item_names(src)
+        default = [x for x in launches if not x[4]]
+        if not launches:
+            out.append("  no process launch reachable from the entry points (torchrun, or a "
+                       "launcher this does not recognise): count the groups by hand")
+            continue
+        looped = 0
+        out.append(f"  launches in the default run: {len(default)}"
+                   + (f" (+{len(launches) - len(default)} under --full only)"
+                      if len(default) < len(launches) else ""))
+        for k, (entry, line, kind, loops, full, chain) in enumerate(launches):
+            tags, unbounded = [], False
+            for l, h in loops:
+                one_item = any(re.search(rf"\b{re.escape(n)}\b", h) for n in one)
+                tags.append(f"in loop L{l} `{h}`" + (" (resolve_multigpu_args: one item by default)"
+                                                     if one_item else ""))
+                unbounded = unbounded or not one_item
+            looped += unbounded and not full
+            if k >= 12:
+                continue
+            new = "+" if line in mine or any(l in mine for l, _ in loops) else "pre-existing"
+            via = " > ".join(chain[:3]) + (" > ..." if len(chain) > 3 else "")
+            out.append(f"    L{line} {kind} from {entry}" + (f" via {via}" if via else "")
+                       + (" [--full only]" if full else "")
+                       + ("; " + "; ".join(tags) if tags else "") + f"  [{new}]")
+        if len(launches) > 12:
+            out.append(f"    ... {len(launches) - 12} more launch(es) not listed")
+        if len(default) > 1 or looped:
+            out.append(f"  -> the default run starts more than one process group: {len(default)} "
+                       f"launch(es), {looped} of them inside a loop over more than one item")
+        else:
+            out.append("  -> the default run starts one process group")
+    hits = [l.strip() for l in (body or "").splitlines() if "--full" in l]
+    if not need_full:
+        out.append("PR description: not checked -- no changed multi-GPU test has a --full "
+                   "mode, so M2 does not apply")
+    elif hits:
+        out.append(f"PR description: `--full` appears on {len(hits)} line(s); check that one "
+                   "of them carries the full run's result, not only the command:")
+        out.extend("  | " + h[:140] for h in hits[:6])
+    else:
+        out.append("PR description: never mentions `--full` -- no full-run result for "
+                   + ", ".join(need_full))
+    ci = [l for l in files.get(".github/scripts/aiter_test.sh", {}).get("add", [])
+          if "multigpu" in l or "--full" in l or re.search(r"\s-[tw]\s+\d+\s+\d+", l)]
+    if ci:
+        out.append("CI script: .github/scripts/aiter_test.sh adds multi-GPU lines; the CI run "
+                   "must stay the default run:")
+        out.extend("  | " + l.strip()[:140] for l in ci[:8])
+    else:
+        out.append("CI script: this diff adds no multi-GPU line to .github/scripts/aiter_test.sh")
+    return "\n".join(out) + "\n"
 
 
 # --------------------------------------------------------------- perf claims
@@ -2769,7 +3009,7 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode not in ("rules", "evidence", "symbols", "ledger", "expand", "answers",
                         "mapping", "diagnostic", "testquality", "flydslbounds", "aotpair",
-                        "twins", "citest", "perfclaims",
+                        "twins", "citest", "perfclaims", "mgputest",
                         "structabi", "commentonly", "card", "corefiles",
                         "kerneltest", "siblings", "guards", "refutations",
                         "independent", "design", "reviewers"):
@@ -2787,6 +3027,7 @@ if __name__ == "__main__":
               "       triage.py twins <diff> <root>\n"
               "       triage.py citest <diff> <root>\n"
               "       triage.py perfclaims <pr_meta.json>\n"
+              "       triage.py mgputest <diff> <head-root> <pr_meta.json>\n"
               "       triage.py structabi <diff> <root>\n"
               "       triage.py commentonly <diff>\n"
               "       triage.py corefiles <core_files.txt> <diff> [root]\n"
@@ -2998,6 +3239,16 @@ if __name__ == "__main__":
         except Exception:
             body = ""
         sys.stdout.write(render_perf_claims(perf_claims(body)))
+        raise SystemExit(0)
+
+    if mode == "mgputest":
+        import json as _json
+        try:
+            body = _json.load(open(sys.argv[4])).get("body") or ""
+        except Exception:
+            body = ""
+        sys.stdout.write(multigpu_test_evidence(open(sys.argv[2], errors="replace").read(),
+                                                sys.argv[3], body))
         raise SystemExit(0)
 
     if mode == "citest":
