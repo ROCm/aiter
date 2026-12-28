@@ -487,6 +487,7 @@ def gemm_a16w16(shape, backend):
         if backend != "gluon":
             return False
         from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+        from aiter.ops.triton.utils.gemm_config_utils import _padded_size_pow2
 
         block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
         block_k, num_buffers = config["BLOCK_K"], config["NUM_BUFFERS"]
@@ -514,9 +515,7 @@ def gemm_a16w16(shape, backend):
         num_buffers = min(num_buffers, k_tiles - 2 if config["READ_AHEAD"] else k_tiles)
 
         def padded_bytes(buffers, rows, cols, interval, pad):
-            # The kernel's PaddedSharedLayout: pad elements after each interval but the last.
-            elements = buffers * rows * cols
-            return 2 * (elements + pad * (elements // interval - 1))
+            return 2 * _padded_size_pow2(buffers * rows * cols, interval, pad)
 
         # LDS of one CTA. One config file serves all four layouts, so take the worst one:
         # A stored (M, K) or (K, M), B stored (N, K) or (K, N). The wrapper reads an A of
