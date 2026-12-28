@@ -178,26 +178,34 @@ def atomic_bf16_epilog(
 
 
 def repack_w1s(w1s):
-    """MX scales of w1 [E, 2I, D/32] -> [E, C, wave 4, lane (g, r16), gate|up, ni, ks] bytes (D = 256, 128-wide
-    chunks): lane (g, r16) of wave w at chunk c needs row c*128 + w*32 + ni*16 + r16 (gate, and + I for up), K
-    block ks*4 + g. One dwordx2 per lane per chunk, byte ni*2 + ks the MFMA's opsel_a.
+    """MX scales of w1 [E, 2I, D/32] -> [E, C, wave NW, lane (g, r16), gate|up, ni, ks] bytes, NW = D / 64 waves
+    and chunks of TILE_I = 32 * NW (128 at D 256, 256 at D 512): lane (g, r16) of wave w at chunk c needs row
+    c*TILE_I + w*32 + ni*16 + r16 (gate, and + I for up), K block ks*4 + g. 2 * 2 * KS1 bytes per lane per
+    chunk (KS1 = D / 128), byte ni*KS1 + ks of the gate (then up) dwords the MFMA's opsel_a.
     """
     E, two_i, nb = w1s.shape
-    assert nb == 8 and two_i % 256 == 0
-    C = two_i // 256
-    t = w1s.reshape(E, 2, C, 4, 2, 16, 2, 4)  # E, gu, c, w, ni, r16, ks, g
+    D = nb * 32
+    assert D in (256, 512)
+    NW, KS1 = D // 64, D // 128
+    tile_i = 32 * NW
+    assert two_i % (2 * tile_i) == 0
+    C = two_i // (2 * tile_i)
+    t = w1s.reshape(E, 2, C, NW, 2, 16, KS1, 4)  # E, gu, c, w, ni, r16, ks, g
     return t.permute(0, 2, 3, 7, 5, 1, 4, 6).contiguous()
 
 
 def repack_w2s(w2s):
-    """MX scales of w2 [E, D, I/32] -> [E, C, wave 4, lane (g, r16), ni] bytes (D = 256): lane (g, r16) of wave
-    w at chunk c needs row w*64 + ni*16 + r16, K block c*4 + g. One dword per lane per chunk, byte ni the
-    MFMA's opsel_b."""
+    """MX scales of w2 [E, D, I/32] -> [E, C, wave NW, k2, lane (g, r16), ni] bytes, NW = D / 64 waves, chunks of
+    TILE_I = 32 * NW, KS2 = TILE_I / 128 K steps per chunk: lane (g, r16) of wave w at chunk c, step k2 needs
+    row w*64 + ni*16 + r16, K block (c*KS2 + k2)*4 + g. One dword per lane per step, byte ni the MFMA's opsel_b."""
     E, D, nb = w2s.shape
-    assert D == 256 and nb % 4 == 0
-    C = nb // 4
-    t = w2s.reshape(E, 4, 4, 16, C, 4)  # E, w, ni, r16, c, g
-    return t.permute(0, 4, 1, 5, 3, 2).contiguous()
+    assert D in (256, 512)
+    NW = D // 64
+    KS2 = 32 * NW // 128
+    assert nb % (4 * KS2) == 0
+    C = nb // (4 * KS2)
+    t = w2s.reshape(E, NW, 4, 16, C, KS2, 4)  # E, w, ni, r16, c, k2, g
+    return t.permute(0, 4, 1, 5, 6, 3, 2).contiguous()
 
 
 SORT_R = 16  # routes per thread in the count kernel

@@ -3,17 +3,17 @@
 
 """One-stage fused MoE with MXFP8 experts (FlyDSL, gfx950); op: aiter.ops.flydsl.fused_moe_onestage.
 
-One workgroup (4 waves) per 64-row block of one expert, rows in routing-sort order, on gfx950's scaled MFMA
+One workgroup (D / 64 waves) per 64-row block of one expert, rows in routing-sort order, on gfx950's scaled MFMA
 (v_mfma_scale_f32_16x16x128_f8f6f4):
 
     X  [64, D]  bf16 rows gathered by token and quantized to MXFP8 in the kernel (fp8 E4M3 + one E8M0
                 scale per 32 values, quant_mx8's rule), into an XOR-swizzled LDS tile
-    for each 128-wide chunk c of the expert dim, the next chunk's W1 and scales prefetched:
-        G, U = X @ W1[c]                 scaled MFMA, K = D = 256 in two 128-steps
+    for each chunk c (D / 2 wide) of the expert dim, the next chunk's W1 and scales prefetched:
+        G, U = X @ W1[c]                 scaled MFMA, K = D in 128-steps (2 at D 256, 4 at D 512)
         H    = swiglu(G, U)              f32 registers
         H    -> MXFP8 in registers       per row and 32 columns: block amax over 16 lanes, E8M0 scale
                                           2^ceil(log2(amax / 448)), fp8 to LDS
-        Y   += H @ W2[c]                 scaled MFMA, K = 128
+        Y   += H @ W2[c]                 scaled MFMA, K = D / 2 in 128-steps
     out[token] += routing_weight * Y     bf16 atomic scatter
 
 Operand layout of the 16x16x128 fp8 MFMA: lane l, g = l // 16, holds row l % 16 and K bytes [16g, 16g+16)
@@ -83,13 +83,19 @@ def _body(
     NE,
     TILE_I,
 ):
+    NW = D // 64  # waves: 4 at D 256, 8 at D 512 (TILE_I = 32 * NW)
+    NTHR = 64 * NW
     m_repeat = BM // 16
     KS1 = D // 128  # stage-1 K steps
-    n1_per_wave = TILE_I // 4  # gate (and up) columns of a chunk per wave
+    KS2 = TILE_I // 128  # stage-2 K steps per chunk
+    NKB2 = INTER // 128  # W2 K blocks
+    n1_per_wave = TILE_I // NW  # gate (and up) columns of a chunk per wave
     num_acc_1 = n1_per_wave // 16
-    ny_per_wave = D // 4
+    ny_per_wave = D // NW
     num_acc_y = ny_per_wave // 16
     n_chunks = INTER // TILE_I
+    WS1 = 2 * num_acc_1 * KS1 // 4  # W1 scale dwords per lane per chunk: gate then up, byte ni * KS1 + ks
+    GW = WS1 // 2
     assert (
         n1_per_wave == 32 and m_repeat == 4
     ), "H scale blocks are one wave's 32 columns"
@@ -117,12 +123,12 @@ def _body(
     w1 = ptr_buf_tensor(
         arg_w1q, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(NE * 2 * INTER * D)
     )
-    # repacked scales (prepare): w1s one dwordx2 per lane per chunk [gate, up], byte ni*2+ks (MFMA opsel_a);
-    # w2s one dword per lane per chunk, byte ni (MFMA opsel_b)
+    # repacked scales (prepare): w1s WS1 dwords per lane per chunk [gate.., up..], byte ni*KS1+ks (MFMA opsel_a);
+    # w2s one dword per lane per chunk and K step, byte ni (MFMA opsel_b)
     w1s = ptr_buf_tensor(
         arg_w1s,
         fx.Int32,
-        unit_elems=2,
+        unit_elems=WS1,
         num_records_bytes=fx.Int64(NE * 2 * INTER * (D // 32)),
     )
     w2 = ptr_buf_tensor(
@@ -140,16 +146,16 @@ def _body(
     # ---- X: bf16 rows gathered and quantized to MXFP8 here (quant_mx8's rule), a thread per 32-element block.
     # Padding rows (token >= ntok) load row 0; never stored out.
     NBR = D // 32  # blocks per row
-    n_b = BM * NBR // 256
+    n_b = BM * NBR // NTHR
     SW = D // 128  # X scale words per row
     toks = []
     for i in range_constexpr(n_b):
-        c = tx + fx.Int32(i * 256)
+        c = tx + fx.Int32(i * NTHR)
         t = token(c // fx.Int32(NBR))
         toks.append((t < i32_ntok).select(t, fx.Int32(0)))
     raw = []
     for i in range_constexpr(n_b):
-        c = tx + fx.Int32(i * 256)
+        c = tx + fx.Int32(i * NTHR)
         b = c % fx.Int32(NBR)
         words = []
         for j in range_constexpr(4):
@@ -163,7 +169,7 @@ def _body(
         raw.append(words)
     v2i16 = T.vec(2, T.i16)
     for i in range_constexpr(n_b):
-        c = tx + fx.Int32(i * 256)
+        c = tx + fx.Int32(i * NTHR)
         row, b = c // fx.Int32(NBR), c % fx.Int32(NBR)
         vals = []
         for w in raw[i]:
@@ -264,12 +270,12 @@ def _body(
     ]
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    # X scales for the whole kernel in two dwords: xsw[mi // 2] byte (mi % 2) * 2 + ks (MFMA opsel_b)
+    # X scales for the whole kernel in m_repeat * KS1 / 4 dwords: byte mi * KS1 + ks (MFMA opsel_b)
     xsw = []
-    for h in range_constexpr(m_repeat // 2):
+    for h in range_constexpr(m_repeat * KS1 // 4):
         wv = fx.Int32(0)
         for j in range_constexpr(4):
-            mi, ks = 2 * h + j // 2, j % 2
+            mi, ks = (4 * h + j) // KS1, (4 * h + j) % KS1
             row = fx.Int32(mi * 16) + r16
             b = (
                 fx.Int32(
@@ -298,11 +304,11 @@ def _body(
     def load_w1s(cc):
         return buf_copy_load(
             w1s,
-            (e * fx.Int32(n_chunks) + fx.Int32(cc)) * fx.Int32(256)
+            (e * fx.Int32(n_chunks) + fx.Int32(cc)) * fx.Int32(NTHR)
             + wave * fx.Int32(64)
             + lane,
             fx.Int32,
-            2,
+            WS1,
         )
 
     # chunk c+1's first K step of W1 (and its scales) is issued at the end of chunk c's quantize
@@ -315,12 +321,14 @@ def _body(
                 acc_g[mi][ni].store(zero4)
                 acc_u[mi][ni].store(zero4)
         w1s_c = pre_w1s
-        sgw = fx.Int32(w1s_c[0])
-        suw = fx.Int32(w1s_c[1])
+        sgw = [fx.Int32(w1s_c[i]) for i in range(GW)]
+        suw = [fx.Int32(w1s_c[GW + i]) for i in range(GW)]
         hs_all, amaxes = [], []
-        w1_ks1 = load_w1(c, 1)
+        # K steps software-pipelined: step ks + 1's W1 is issued before step ks's MFMAs
+        w1_cur = pre_w1
         for ks in range_constexpr(KS1):
-            bg, bu = pre_w1 if ks == 0 else w1_ks1
+            w1_nxt = load_w1(c, ks + 1) if ks + 1 < KS1 else None
+            bg, bu = w1_cur
             for mi in range_constexpr(m_repeat):
                 row = fx.Int32(mi * 16) + r16
                 xrow = row * fx.Int32(D)
@@ -330,46 +338,56 @@ def _body(
                 )
                 # transposed: A = W1 rows (expert columns), B = X rows (tokens), so a lane's 4 accumulators
                 # are 4 consecutive expert columns of one token (packs to one fp8 dword for H)
+                xb = mi * KS1 + ks
                 for ni in range_constexpr(num_acc_1):
-                    ob = (mi % 2) * 2 + ks
+                    wb = ni * KS1 + ks
                     fx.gemm(
-                        atom_at(ni * 2 + ks, ob),
+                        atom_at(wb % 4, xb % 4),
                         acc_g[mi][ni],
                         bg[ni],
                         a,
                         acc_g[mi][ni],
-                        scale_a=sgw,
-                        scale_b=xsw[mi // 2],
+                        scale_a=sgw[wb // 4],
+                        scale_b=xsw[xb // 4],
                     )
                     fx.gemm(
-                        atom_at(ni * 2 + ks, ob),
+                        atom_at(wb % 4, xb % 4),
                         acc_u[mi][ni],
                         bu[ni],
                         a,
                         acc_u[mi][ni],
-                        scale_a=suw,
-                        scale_b=xsw[mi // 2],
+                        scale_a=suw[wb // 4],
+                        scale_b=xsw[xb // 4],
                     )
+            w1_cur = w1_nxt
         # W2[c] for stage 2, issued before the H quantize so its latency hides under it
-        bys = []
-        for ni in range_constexpr(num_acc_y):
-            ngrp = (
-                e * fx.Int32(D // 16)
-                + wave * fx.Int32(ny_per_wave // 16)
-                + fx.Int32(ni)
-            )
-            bys.append(
-                glob_frag(
-                    w2, (ngrp * fx.Int32(n_chunks) + fx.Int32(c)) * fx.Int32(128) + lane
+        bys = [[None] * num_acc_y for _ in range(KS2)]
+        for k2 in range_constexpr(KS2):
+            for ni in range_constexpr(num_acc_y):
+                ngrp = (
+                    e * fx.Int32(D // 16)
+                    + wave * fx.Int32(ny_per_wave // 16)
+                    + fx.Int32(ni)
                 )
+                bys[k2][ni] = glob_frag(
+                    w2,
+                    (ngrp * fx.Int32(NKB2) + fx.Int32(c * KS2 + k2)) * fx.Int32(128)
+                    + lane,
+                )
+        sbw = [
+            fx.Int32(
+                w2s[
+                    (
+                        ((e * fx.Int32(n_chunks) + fx.Int32(c)) * fx.Int32(NW) + wave)
+                        * fx.Int32(KS2)
+                        + fx.Int32(k2)
+                    )
+                    * fx.Int32(64)
+                    + lane
+                ]
             )
-        sbw = fx.Int32(
-            w2s[
-                ((e * fx.Int32(n_chunks) + fx.Int32(c)) * fx.Int32(4) + wave)
-                * fx.Int32(64)
-                + lane
-            ]
-        )
+            for k2 in range(KS2)
+        ]
         # ---- H = swiglu7(G, U) -> MXFP8 in LDS (transposed stage 1: lane (g, r16) holds token row
         # 16mi + r16, columns 32*wave + 16ni + 4g + i; a 32-column scale block is one wave's two tiles).
         hb = (
@@ -466,25 +484,27 @@ def _body(
             pre_w1s = load_w1s(c + 1)
             pre_w1 = load_w1(c + 1, 0)
         gpu.barrier()
-        # ---- stage 2: Y += H @ W2[c] for this wave's 64 output columns (K = 128, one step)
-        hsw = fx.Int32(ldsw[fx.Int32((HS_OFF + hb) // 4) + lane])
-        for mi in range_constexpr(m_repeat):
-            row = fx.Int32(mi * 16) + r16
-            hrow = fx.Int32(H_OFF + hb) + row * fx.Int32(TILE_I)
-            a = lds_frag(
-                hrow + (g ^ hrow_sw) * fx.Int32(16),
-                hrow + ((g + fx.Int32(4)) ^ hrow_sw) * fx.Int32(16),
-            )
-            for ni in range_constexpr(num_acc_y):
-                fx.gemm(
-                    atom_at(mi, ni),
-                    acc_y[mi][ni],
-                    a,
-                    bys[ni],
-                    acc_y[mi][ni],
-                    scale_a=hsw,
-                    scale_b=sbw,
+        # ---- stage 2: Y += H @ W2[c] for this wave's 64 output columns (K = TILE_I, KS2 steps of 128)
+        for k2 in range_constexpr(KS2):
+            # H scale block k2 * 4 + g of row 16mi + r16: word (block, r16), byte mi
+            hsw = fx.Int32(ldsw[fx.Int32((HS_OFF + hb) // 4 + k2 * 64) + lane])
+            for mi in range_constexpr(m_repeat):
+                row = fx.Int32(mi * 16) + r16
+                hrow = fx.Int32(H_OFF + hb) + row * fx.Int32(TILE_I)
+                a = lds_frag(
+                    hrow + ((fx.Int32(k2 * 8) + g) ^ hrow_sw) * fx.Int32(16),
+                    hrow + ((fx.Int32(k2 * 8 + 4) + g) ^ hrow_sw) * fx.Int32(16),
                 )
+                for ni in range_constexpr(num_acc_y):
+                    fx.gemm(
+                        atom_at(mi, ni),
+                        acc_y[mi][ni],
+                        a,
+                        bys[k2][ni],
+                        acc_y[mi][ni],
+                        scale_a=hsw,
+                        scale_b=sbw[k2],
+                    )
 
     gpu.barrier()
     accm = [
@@ -508,7 +528,8 @@ def _body(
 
 @functools.cache
 def compile_mx8(*, BM, D, INTER, NE, TILE_I):
-    assert D == 256 and INTER % TILE_I == 0 and TILE_I == 128 and BM == 64
+    assert D in (256, 512) and TILE_I == D // 2 and INTER % TILE_I == 0 and BM == 64
+    NTHR = 64 * (D // 64)
     lds_bytes = max(
         BM * D + BM * (D // 32) + 2 * (BM * TILE_I + BM * (TILE_I // 32)),
         epilog_lds_bytes(BM, D),
@@ -520,7 +541,7 @@ def compile_mx8(*, BM, D, INTER, NE, TILE_I):
 
     @flyc.kernel(
         name=f"fused_moe_onestage_mxfp8_bm{BM}_d{D}_i{INTER}_ne{NE}_ti{TILE_I}",
-        known_block_size=[256, 1, 1],
+        known_block_size=[NTHR, 1, 1],
     )
     def kernel(
         arg_xq: fx.Int64,
@@ -608,7 +629,7 @@ def compile_mx8(*, BM, D, INTER, NE, TILE_I):
             f32_limit,
             arg_out,
             value_attrs={"rocdl.waves_per_eu": 2},
-        ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(NTHR, 1, 1), stream=stream)
 
     # SLP off: keep the swiglu VOP2 (packed f32 does not issue beside the other wave's MFMAs)
     launch.compile_hints = {
@@ -619,6 +640,11 @@ def compile_mx8(*, BM, D, INTER, NE, TILE_I):
 
 
 CONFIG = {"BM": 64, "TILE_I": 128}
+
+
+def config(D):
+    """TILE_I = 32 columns (one H scale block) per wave: 128 at D 256, 256 at D 512."""
+    return {**CONFIG, "TILE_I": D // 2}
 
 
 def quant_mx8(x: torch.Tensor):
@@ -673,7 +699,7 @@ def moe(rows, prepared, topk_weight, topk_ids, out, swiglu_limit, stream) -> Non
         topk_ids, topk_weight, E, CONFIG["BM"], out, stream
     )
     _run_compiled(
-        compile_mx8(D=D, INTER=two_i // 2, NE=E, **CONFIG),
+        compile_mx8(D=D, INTER=two_i // 2, NE=E, **config(D)),
         rows.data_ptr(),
         w1q.data_ptr(),
         w1s.data_ptr(),

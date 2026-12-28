@@ -166,7 +166,7 @@ def test_edge_cases(fmt, dim=D):
     SwiGLU limit, expert ids outside [0, E) (dropped), no tokens, and the shapes the op refuses.
     """
     D = dim
-    tokens, experts, inter, topk, limit = 257, 1025, 128, 4, 5.0
+    tokens, experts, inter, topk, limit = 257, 1025, 128 if D == 256 else 256, 4, 5.0
     x, w1, w2, topk_weight, topk_ids = make_inputs(
         tokens, experts, inter, topk, seed=1, dim=D
     )
