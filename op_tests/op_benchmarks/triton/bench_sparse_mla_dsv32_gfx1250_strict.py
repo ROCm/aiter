@@ -66,10 +66,18 @@ def make_inputs(rows, requests, topk):
 def main():
     parser = get_parser(kernel_name="gfx1250-strict packed FP8 sparse MLA")
     parser.set_defaults(metric="time", graph_kernels_per_graph=10)
+    parser.add_argument(
+        "--rot-bufs-max-pool-len",
+        type=int,
+        default=1024,
+        help="Cap rotating sets independently of the minimum graph call count.",
+    )
     parser.epilog = "Use --shape QUERY_ROWS REQUESTS TOPK to override the TP4 sweep."
     args = parser.parse_args()
     if args.metric != "time":
         parser.error("this benchmark reports --metric time only")
+    if args.rot_bufs_max_pool_len < args.rot_bufs_min_pool_len:
+        parser.error("--rot-bufs-max-pool-len must be at least the minimum pool length")
     shapes = [args.shape] if args.shape is not None else CASES
     for shape in shapes:
         if len(shape) != 3 or min(shape) <= 0 or shape[0] % shape[1]:
@@ -86,16 +94,25 @@ def main():
         x_names=["rows", "requests", "topk"],
     )
     config.x_vals = shapes
+    pool_kwargs = get_rot_bufs_kwargs(args)
+    # Small decode inputs need many sets to approach the cache target.
+    # The harness grows capture to fit; large cases keep short graphs.
+    pool_kwargs["max_pool_len"] = args.rot_bufs_max_pool_len
     bencher = RotatingBufferBench.from_dict(
-        get_rot_bufs_kwargs(args) | get_do_bench_graph_kwargs(args)
+        pool_kwargs | get_do_bench_graph_kwargs(args)
     )
     op = partial(sparse_mla_fwd, softmax_scale=SCALE)
 
     @triton.testing.perf_report(config)
     def benchmark(rows, requests, topk, unit, metric):
-        bencher.build_pool(
+        pool = bencher.build_pool(
             [partial(make_inputs, rows, requests, topk)],
             [["q", "kv_buffer", "kv_indptr", "kv_indices", "out"]],
+        )
+        pool_bytes = sum(t.nbytes for entry in pool for t in entry.values())
+        print(
+            f"rows={rows} requests={requests} topk={topk}: "
+            f"{len(pool)} rotating sets, {pool_bytes / 2**20:.1f} MiB allocated"
         )
         # One timed call includes attention and the split-K merge, if selected.
         return bencher.bench(op)

@@ -129,9 +129,14 @@ def test_gfx1250_strict_attention_uses_64bit_query_offsets():
     q = torch.empty_strided(
         (129, 1, 576), (1 << 24, 576, 1), device="cuda", dtype=torch.bfloat16
     ).zero_()
+    # A single key makes the output query-independent, but its LSE is the
+    # scaled dot product. Only the overflow-sensitive row should have LSE 1.
+    q[-1, 0, 0] = 24
     _, cache, _, _ = _single_key_inputs("cuda")
     offsets = torch.arange(130, device="cuda", dtype=torch.int32)
     indices = torch.zeros(129, device="cuda", dtype=torch.int32)
     out, lse = smd.sparse_mla_fwd(q, cache, offsets, indices, SCALE, return_lse=True)
     torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
-    torch.testing.assert_close(lse, torch.zeros_like(lse), rtol=0, atol=0)
+    expected_lse = torch.zeros_like(lse)
+    expected_lse[-1, 0] = 24 * SCALE
+    torch.testing.assert_close(lse, expected_lse, rtol=0, atol=0)
