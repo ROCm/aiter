@@ -105,6 +105,7 @@ def make_megakernel(
     g2_early_after=1,
     lds_interleave2=0,
     weight_th=None,
+    short_rows=None,
     shared_experts=(),
     seg_cols=4,
     ep4=None,
@@ -170,6 +171,7 @@ def make_megakernel(
     ``weight_th``: the weight TDM loads' (GEMM1, GEMM2) temporal hint; None
     takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
     size).
+    ``short_rows``: override GEMM_SHORT_ROWS for this step's tile only.
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -491,9 +493,11 @@ def make_megakernel(
         and (TM == 64 or (TM == 32 and npes in (2, 8)))
         and G == 512
     )
-    # The 24-expert batched plan fits in one wave, independently of
-    # the peer-close protocol used by the 48/96-expert kernels.
+    # The 24-expert batched plan fits in one wave. Its narrow W1 tile
+    # uses peer close with two 512-wide chunks per reducing wave. Select
+    # this collectively from the tile, never from local IOD placement.
     SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
+    NARROW_24 = BATCH_RESERVE and EPR == 24 and NT1 == 18
     if SLOT_DECODE and MT_CAP >= 1 << 15:
         raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
     if GROUP_RESERVE and (
@@ -568,19 +572,21 @@ def make_megakernel(
         # The helper runs last. Eight monotone queues own BOTH GEMMs.
         st_kw["SF"] = 0
         CLOC = 0
-    if EP4 and (
+    if (EP4 or NARROW_24) and (
         protocol.PEER_OFFSET + protocol.PEER_LINES * 128 > SRC_OFF
         or protocol.SENT_OFFSET + 128 * 128 > protocol.PEER_OFFSET
     ):
-        raise ValueError("EP4 completion flags overlap the peer control region")
+        raise ValueError("completion flags overlap the peer control region")
     # slots: while the plan is pending, a step of at least PREF_MIN_TOK tokens
-    # (SLOTS_PREFETCH_MIN_TOK) has every CTA but 0 read the first 256 KB of
-    # the W1 slice its first item most likely needs.
+    # (SLOTS_PREFETCH_MIN_TOK) has every CTA but 0 read up to 256 KiB of
+    # its likely first W1 slice. With 18 rather than 9 CTAs per expert,
+    # limit speculative traffic so loads do not delay the first GEMM.
     # (Off on a placed W1, whose slice is not at the unplaced address.)
     from .config import SLOTS_PREFETCH_MIN_TOK, by_shape
 
     PREF_MIN_TOK = by_shape(SLOTS_PREFETCH_MIN_TOK, H, I, npes)
-    PREF_B = 0 if (COMPACT or b_placed1) else min(256 * 1024, int(tile_n) * (H // 2))
+    pref_limit = (96 if NARROW_24 else 256) * 1024
+    PREF_B = 0 if (COMPACT or b_placed1) else min(pref_limit, int(tile_n) * (H // 2))
     # Every CTA of the grid must be resident: a 4-wave CTA puts one wave on
     # each SIMD, so ctas_per_cu CTAs need that many waves per EU, which caps
     # the VGPRs.
@@ -600,7 +606,7 @@ def make_megakernel(
     # The short mainloop keeps the first half of the tile's row groups.
     MV1, MV2 = (
         int(r) // 16 if 0 < int(r) < TM and int(r) % 16 == 0 and 2 * int(r) > TM else 0
-        for r in by_shape(GEMM_SHORT_ROWS, H, I, npes)
+        for r in (short_rows or by_shape(GEMM_SHORT_ROWS, H, I, npes))
     )
     # The reduce reads comb_inp through one resource and i32 offsets while the
     # region fits them, else through a 64-bit base per token.
@@ -622,6 +628,7 @@ def make_megakernel(
             ("veto", int(SPLIT and not COPY_OK), 0),
             ("e8o", EP8_OPT, 0),
             ("batch", int(BATCH_RESERVE), 0),
+            ("n24", int(NARROW_24), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -653,8 +660,8 @@ def make_megakernel(
         SPLIT_EPLB=SPLIT_EPLB,
         SPLIT_SPEC=shard,
         PLAN_EPR=EPR + int(SPLIT),
-        PEER_CLOSE=(2 if SPLIT else 1) if EP4 and not IS_EP16 else 0,
-        RED_GROUP=2 if COMPACT else 10,
+        PEER_CLOSE=(2 if SPLIT else 1) if (EP4 and not IS_EP16) or NARROW_24 else 0,
+        RED_GROUP=2 if COMPACT else (5 if NARROW_24 else 10),
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,

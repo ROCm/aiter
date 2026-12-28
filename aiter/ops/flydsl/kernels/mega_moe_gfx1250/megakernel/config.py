@@ -76,6 +76,7 @@ DSV_BALANCED_TOKENS = 384  # EP16, placed weights
 # Real EP8, 384 tokens/rank, Zipf(1), plain weights: 255 -> 188 us/layer.
 EP8_SLOTS_TOKENS = 512
 EP8_SKEWED_SLOTS_TOKENS = 416
+EP8_SPLIT_AFTER = 896
 EP16_SPLIT_AFTER = 2048
 
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
@@ -90,6 +91,7 @@ EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 # M64 with batched reservations through 32 rows/expert.
 EP4_PLACED_SLOTS_TOKENS = 512
 EP4_PREFILL_TOKENS = 8192
+DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -457,9 +459,9 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     stream_until = by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape)
     if tile["tile_m"] == 64 and _dsv_24_local(config):
         # With one m-tile per expert, 9 W1 columns only fill 216 of 512
-        # CTAs. The plain reader can prefetch those wide tiles on small
-        # steps; otherwise spread W1/W2 over 18/20 columns.
-        if not placed and max_tokens_per_rank <= 192:
+        # CTAs. Keep the wide plain reader through 40 rows/expert.
+        # Above that, spread W1/W2 over 18/20 columns on both layouts.
+        if not placed and max_tokens_per_rank <= DSV_24_WIDE_TOKENS:
             tile.update(tile_k2=256, num_buffers2=2)
         else:
             tile.update(tile_n=256, tile_k=256, num_buffers=3)
@@ -699,7 +701,8 @@ def slots_variants(config) -> list:
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.
-        steps = ((8, 16), (16, 32), (64 if placed else 48, 64), (None, 64))
+        cut = 64 if placed else DSV_24_WIDE_TOKENS // 4
+        steps = ((8, 16), (16, 32), (cut, 64), (None, 64))
     if config.world_size == 8 and _dsv_stream(config):
         # At 192 tokens/rank, M64 avoids repeat weight loads for hot experts.
         # Split M64 at 48 rows/expert (SLOTS_WEIGHT_TDM_TOKENS, 384).
@@ -877,6 +880,19 @@ def compact_variants(config) -> list:
                 ):
                     # Leave more consumers on the initial GEMM1 wave.
                     tile["producers"] = 64
+        if ep8 and out and "AITER_EP8_OPT" not in os.environ:
+            # At 64–112 rows/expert, ordinary STREAM with 48 producers
+            # leaves more CTAs for W1 and avoids the helper exchange.
+            # Use the 80-row W1 loop on short tiles. Keep the helper
+            # for explicit skew and for larger steps.
+            lo, hi, tile, ctas = out[-1]
+            cut = EP8_SPLIT_AFTER * config.world_size
+            if lo == EP8_SLOTS_TOKENS * config.world_size and "ep4" in tile:
+                direct = dict(tile, producers=48, short_rows=(80, 0))
+                del direct["ep4"]
+                out[-1] = (lo, min(hi, cut), direct, ctas)
+                if hi > cut:
+                    out.append((cut, hi, tile, ctas))
     elif dsv_stream and out and os.environ.get("AITER_EP16_EPLB") == "1":
         # Separate control generations for the two protocols. Only a long
         # M128 STREAM step can amortize the copy of a complete expert.
