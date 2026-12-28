@@ -637,6 +637,23 @@ def _gemm_a16w16(
             )
             return result.view(*A.shape[:-1], n)
         if (
+            gfx == "gfx1250" and cu_num == 256
+            and m in (1, 2, 4, 8, 16, 32, 64, 4224, 4352, 4480, 4608, 4736, 5248, 6016, 6400, 6656, 7040, 7168, 7296, 7424, 7680, 7936, 8064, 8192)
+            and n in (32, 512) and k == 5120
+            and not batched and tuple(B.shape) == (n, k)
+            and not bpreshuffle and not use_bias
+            and scale_a is None and scale_b is None and scale_c is None
+            and inp_view.dtype == B.dtype == otype == torch.bfloat16
+            and inp_view.is_contiguous() and B.is_contiguous()
+            and (out is None or out.is_contiguous())
+        ):
+            from aiter.ops.flydsl.gemm_a16w16_main_gluon_narrow_gfx1250 import gemm_a16w16
+
+            result = gemm_a16w16(
+                inp_view, B, y=None if out is None else out.view(m, n),
+            )
+            return result.view(*A.shape[:-1], n)
+        if (
             _PREFER_FLYDSL_BF16
             and gfx == "gfx1250"
             and not bpreshuffle
