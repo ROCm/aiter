@@ -140,14 +140,23 @@ def _tp_gather_args(tp_gather, block_threads: int):
     rows = tp_gather["topids_to_rows"]
     tokens, topk = ids.shape
     assert topk == 4 and ids.dtype == torch.int32 and ids.is_contiguous()
-    assert rows.dtype == torch.int32 and rows.is_contiguous() and rows.numel() == ids.numel()
+    assert (
+        rows.dtype == torch.int32
+        and rows.is_contiguous()
+        and rows.numel() == ids.numel()
+    )
     # Tokens per thread, rounded up to a power of two so a few builds serve
     # every decode batch (the ids past ``tokens`` read as dropped).
     slots = 1
     while slots * block_threads < tokens:
         slots *= 2
     row_route = tp_gather.get("row_to_route")
-    spec = (1, slots, int(tp_gather["align"]), int(row_route is not None))  # gather, slots, align, row map
+    spec = (
+        1,
+        slots,
+        int(tp_gather["align"]),
+        int(row_route is not None),
+    )  # gather, slots, align, row map
     ptrs = (
         ptr_arg(ids),
         ptr_arg(rows),
@@ -463,12 +472,18 @@ def flydsl_grouped_gemm_a8w4_masked(
         from .kernels.mxfp4_preshuffle_gfx1250_tdm_c4 import launch_gemm_a8w4_tdm_tpg
 
         if tdm_spec[2] or tdm_spec[4] or out_is_f16 or bias is not None:
-            raise ValueError("tp_gather: no next-stage prefetch, As prologue, f16 out or bias")
+            raise ValueError(
+                "tp_gather: no next-stage prefetch, As prologue, f16 out or bias"
+            )
         if not stage1_quant_out or quant_scale is None:
             raise ValueError("tp_gather is the quantized stage-1 GEMM")
         tp_spec, tp_ptrs = _tp_gather_args(tp_gather, m_warp * n_warp * k_waves * 32)
         if g2_prefetch is not None:
-            g2_geo = (int(g2_prefetch["N"]), int(g2_prefetch["K"]), (N + tile_n - 1) // tile_n)
+            g2_geo = (
+                int(g2_prefetch["N"]),
+                int(g2_prefetch["K"]),
+                (N + tile_n - 1) // tile_n,
+            )
             g2_ptrs = (ptr_arg(g2_prefetch["w"]), ptr_arg(g2_prefetch["ws"]))
         else:
             g2_geo = (0, 0, 0)
@@ -478,9 +493,25 @@ def flydsl_grouped_gemm_a8w4_masked(
             assert tp_plan.numel() >= 8 + 8 * ((contiguous_m + tile_m - 1) // tile_m)
         p1_spec = (k_waves, int(tile_order)) + g2_geo + (int(tp_plan is not None),)
         tpg_spec = (
-            K, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, n_experts, stage1_act,
-            quant_wmma_rep, tdm_spec[3], tdm_spec[5], int(lds_soa_load_interleave), rolled_drain,
-        ) + tp_spec[1:] + p1_spec
+            (
+                K,
+                tile_m,
+                tile_n,
+                tile_k,
+                m_warp,
+                n_warp,
+                num_buffers,
+                n_experts,
+                stage1_act,
+                quant_wmma_rep,
+                tdm_spec[3],
+                tdm_spec[5],
+                int(lds_soa_load_interleave),
+                rolled_drain,
+            )
+            + tp_spec[1:]
+            + p1_spec
+        )
         lite = int(tp_gather.get("lite", 0) or 0)
         if tp_plan is not None:
             lite = 0  # the router's plan replaces the derived route
@@ -686,8 +717,20 @@ def _grouped_gemm_shared_fold(
         if not (stage1_act and a_is_fp4) or a_preshuffled or row_major_ascale:
             raise ValueError("tp_gather is the MXFP4 stage-1 GEMM on token-major rows")
         persistent_workers = 0
-    out_dtype = fx.Uint8 if stage1_quant_out else (fx.Float16 if out_is_f16 else fx.BFloat16)
-    gemm_spec = (K, tile_m, tile_n, tile_k, m_warp, n_warp, out_is_f16, num_buffers, a_is_fp4)
+    out_dtype = (
+        fx.Uint8 if stage1_quant_out else (fx.Float16 if out_is_f16 else fx.BFloat16)
+    )
+    gemm_spec = (
+        K,
+        tile_m,
+        tile_n,
+        tile_k,
+        m_warp,
+        n_warp,
+        out_is_f16,
+        num_buffers,
+        a_is_fp4,
+    )
     route_spec = (n_experts, stage1_act)
     quant_spec = (stage1_quant_out, quant_wmma_rep)
     tdm_spec = (
@@ -742,6 +785,13 @@ def _grouped_gemm_shared_fold(
         *sh_spec,
         *tp_spec,
         *tp_ptrs,
-        specialization_key=(gemm_spec, route_spec, quant_spec, tdm_spec, sh_spec, tp_spec),
+        specialization_key=(
+            gemm_spec,
+            route_spec,
+            quant_spec,
+            tdm_spec,
+            sh_spec,
+            tp_spec,
+        ),
     )
     return out

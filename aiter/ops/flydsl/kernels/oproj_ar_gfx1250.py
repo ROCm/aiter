@@ -107,16 +107,28 @@ def _rcp(v):
 def _mem_clobber():
     """Keeps the poll loop's loads inside the loop (k5: asm volatile("" ::: "memory"))."""
     _llvm.InlineAsmOp(
-        res=None, operands_=[], asm_string="", constraints="~{memory}", has_side_effects=True, is_align_stack=False
+        res=None,
+        operands_=[],
+        asm_string="",
+        constraints="~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
     )
 
 
 def _rsq(v):
-    return fx.Float32(_llvm.call_intrinsic(T.f32, "llvm.amdgcn.rsq.f32", [fx.Float32(v).ir_value()], [], []))
+    return fx.Float32(
+        _llvm.call_intrinsic(
+            T.f32, "llvm.amdgcn.rsq.f32", [fx.Float32(v).ir_value()], [], []
+        )
+    )
 
 
 def _now32():
-    return fx.Int32(fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], [])) & fx.Int64(0x7FFFFFFF))
+    return fx.Int32(
+        fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], []))
+        & fx.Int64(0x7FFFFFFF)
+    )
 
 
 def _lds_barrier():
@@ -166,13 +178,16 @@ def launch_oproj_ar(
 
     ``arg_ctr``: the k5 context's counters (send [max_rows * 8], receive [max_rows * 8], err), ``i64_in*``: the
     four ranks' k5 inboxes, ``i32_slot`` packs a sender a buffer (k5: max_rows * 768). Rows ``i32_m`` <= tile_m.
-    ``arg_out`` / ``arg_res_out``: bf16 [m, N] normed output and residual (k5's out / residual_out)."""
+    ``arg_out`` / ``arg_res_out``: bf16 [m, N] normed output and residual (k5's out / residual_out).
+    """
     ks = 1
     err = decode_gemm_config_error(N, K, tile_m, nb, ks, kw, wn, wdepth, atdm)
     if err is not None:
         raise ValueError(f"oproj_ar: {err}")
     if N != HIDDEN or kw * wn != 2 * RWAVES:
-        raise ValueError("oproj_ar: N 6144 and 16 waves (two receiver rows a workgroup)")
+        raise ValueError(
+            "oproj_ar: N 6144 and 16 waves (two receiver rows a workgroup)"
+        )
     steps = K // WMMA_K
     steps_w = steps // kw
     cols = nb * 16
@@ -227,7 +242,12 @@ def launch_oproj_ar(
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
         tlp = fx.recast_iter(
-            fx.PointerType.get(elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4), arg_tl
+            fx.PointerType.get(
+                elem_ty=fx.Int32.ir_type,
+                address_space=fx.AddressSpace.Global,
+                alignment=4,
+            ),
+            arg_tl,
         )
 
         def stamp(slot):
@@ -244,12 +264,19 @@ def launch_oproj_ar(
         lds_idx = fx.Int64(fx.ptrtoint(base_ptr))
         lds_load_b128, lds_store_b128 = make_lds_copy_ops(128)
         ctr = fx.recast_iter(
-            fx.PointerType.get(elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4),
+            fx.PointerType.get(
+                elem_ty=fx.Int32.ir_type,
+                address_space=fx.AddressSpace.Global,
+                alignment=4,
+            ),
             arg_ctr,
         )
         inbox_bytes = fx.Int32(BUFS * RANKS) * i32_slot * fx.Int32(16)
         ins = [i64_in0, i64_in1, i64_in2, i64_in3]
-        rsrc = [create_buffer_resource_from_addr(fx.Int64(p), num_records_bytes=inbox_bytes) for p in ins]
+        rsrc = [
+            create_buffer_resource_from_addr(fx.Int64(p), num_records_bytes=inbox_bytes)
+            for p in ins
+        ]
 
         if bid < n_gemv:
             # ---------------- the decode GEMM's tile (ks 1, rows <= tile_m) ----------------
@@ -265,10 +292,18 @@ def launch_oproj_ar(
                 if wave < (K // A_KC):
                     c_off = fx.Int64(wave * A_KC)
                     desc = tdm_ops.make_tensor_descriptor_2d(
-                        global_ptr=fx.Tensor(fx.make_view(fx.add_offset(gA_base, c_off),
-                                                          fx.make_layout((tile_m, A_KC), (A_KC, 1)))),
-                        lds_memref=fx.Tensor(fx.make_view(fx.add_offset(base_ptr, PLANES + wave * A_STAGE),
-                                                          fx.make_layout((tile_m, A_KC), (A_ROW, 1)))),
+                        global_ptr=fx.Tensor(
+                            fx.make_view(
+                                fx.add_offset(gA_base, c_off),
+                                fx.make_layout((tile_m, A_KC), (A_KC, 1)),
+                            )
+                        ),
+                        lds_memref=fx.Tensor(
+                            fx.make_view(
+                                fx.add_offset(base_ptr, PLANES + wave * A_STAGE),
+                                fx.make_layout((tile_m, A_KC), (A_ROW, 1)),
+                            )
+                        ),
                         global_offset=(0, 0),
                         tensor_shape=(tile_m, A_KC),
                         strides=(i32_lda, 1),
@@ -281,18 +316,28 @@ def launch_oproj_ar(
                         oob_outer_bound=i32_m,
                     )
                     tdm_ops.tensor_load_2d(desc)
-            a_buf = ptr_buf_tensor(arg_a, fx.Int32, unit_elems=4, num_records_bytes=i32_m * i32_lda)
-            sa_buf = ptr_buf_tensor(arg_as, fx.Int32, num_records_bytes=i32_m * (K // 32))
+            a_buf = ptr_buf_tensor(
+                arg_a, fx.Int32, unit_elems=4, num_records_bytes=i32_m * i32_lda
+            )
+            sa_buf = ptr_buf_tensor(
+                arg_as, fx.Int32, num_records_bytes=i32_m * (K // 32)
+            )
             b_buf = ptr_buf_tensor(arg_w, fx.Int32, unit_elems=4)
             sb_buf = ptr_buf_tensor(arg_ws, fx.Int32)
             lda16 = i32_lda // 16
-            a_row = [(m0 + mi * 16 + lane16) * lda16 + kgrp for mi in range_constexpr(mbt)]
+            a_row = [
+                (m0 + mi * 16 + lane16) * lda16 + kgrp for mi in range_constexpr(mbt)
+            ]
             nblk0 = ntile * nb + w_n * nbw
             b_base = [(nblk0 + j) * K + lane for j in range_constexpr(nbw)]
             sb_col = [(nblk0 + j) * 16 + lane16 for j in range_constexpr(nbw)]
             sb_base = [(c // 32) * (K // 4) + c % 32 for c in sb_col]
             sa_row = [
-                (m0 + (2 * p) * 16 + lane) if const_expr(sa_opsel) else (m0 + p * 16 + lane16)
+                (
+                    (m0 + (2 * p) * 16 + lane)
+                    if const_expr(sa_opsel)
+                    else (m0 + p * 16 + lane16)
+                )
                 for p in range_constexpr(sa_loads)
             ]
             sa_base = [r * KB4 for r in sa_row]
@@ -306,36 +351,71 @@ def launch_oproj_ar(
                 ksg = ks0 + i
                 bfr = [
                     [
-                        buf_copy_load(b_buf, b_base[j] + ksg * 128 + jj * 32, fx.Int32, 4, cache_modifier=wcpol)
+                        buf_copy_load(
+                            b_buf,
+                            b_base[j] + ksg * 128 + jj * 32,
+                            fx.Int32,
+                            4,
+                            cache_modifier=wcpol,
+                        )
                         for jj in range_constexpr(4)
                     ]
                     for j in range_constexpr(nbw)
                 ]
-                sb = [buf_copy_load(sb_buf, sb_base[j] + ksg * 32, fx.Int32) for j in range_constexpr(nbw)]
-                sa = [buf_copy_load(sa_buf, sa_base[p] + ksg, fx.Int32) for p in range_constexpr(sa_loads)]
+                sb = [
+                    buf_copy_load(sb_buf, sb_base[j] + ksg * 32, fx.Int32)
+                    for j in range_constexpr(nbw)
+                ]
+                sa = [
+                    buf_copy_load(sa_buf, sa_base[p] + ksg, fx.Int32)
+                    for p in range_constexpr(sa_loads)
+                ]
                 afr = None
                 if const_expr(not atdm):
                     afr = [
-                        [buf_copy_load(a_buf, a_row[mi] + ksg * 8 + jj * 2, fx.Int32, 4) for jj in range_constexpr(4)]
+                        [
+                            buf_copy_load(
+                                a_buf, a_row[mi] + ksg * 8 + jj * 2, fx.Int32, 4
+                            )
+                            for jj in range_constexpr(4)
+                        ]
                         for mi in range_constexpr(mbt)
                     ]
                 return bfr, sb, sa, afr
 
             def lds_a_frag(mi, i):
                 s_ = w_k * steps_w + i
-                base = PLANES + (s_ // 4) * A_STAGE + (mi * 16 + lane16) * A_ROW + (s_ % 4) * 128 + kgrp * 16
-                return [Vec(lds_load_b128(lds_idx, base + 32 * jj)) for jj in range_constexpr(4)]
+                base = (
+                    PLANES
+                    + (s_ // 4) * A_STAGE
+                    + (mi * 16 + lane16) * A_ROW
+                    + (s_ % 4) * 128
+                    + kgrp * 16
+                )
+                return [
+                    Vec(lds_load_b128(lds_idx, base + 32 * jj))
+                    for jj in range_constexpr(4)
+                ]
 
             atoms = [
                 fx.make_mma_atom(
                     fx.rocdl.WMMAScale(
-                        16, 16, WMMA_K, fx.Float8E4M3FN, fx.Float8E4M3FN, fx.Float32,
-                        opsel_a=0, opsel_b=sel,
+                        16,
+                        16,
+                        WMMA_K,
+                        fx.Float8E4M3FN,
+                        fx.Float8E4M3FN,
+                        fx.Float32,
+                        opsel_a=0,
+                        opsel_b=sel,
                     )
                 )
                 for sel in range_constexpr(2 if sa_opsel else 1)
             ]
-            acc = [[fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(nbw)] for _ in range_constexpr(mbt)]
+            acc = [
+                [fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(nbw)]
+                for _ in range_constexpr(mbt)
+            ]
             for row in acc:
                 for c in row:
                     c.store(fx.full(8, 0.0, fx.Float32))
@@ -380,14 +460,20 @@ def launch_oproj_ar(
                     col = (w_n * nbw + j) * 16 + kgrp * 8
                     v = Vec(acc[mi][j].load())
                     off = w_k * P_PLANE + row * P_ROW + col * 4
-                    lds_store_b128(lds_idx, off, v.shuffle(v, [0, 1, 2, 3]).bitcast(fx.Int32))
-                    lds_store_b128(lds_idx, off + 16, v.shuffle(v, [4, 5, 6, 7]).bitcast(fx.Int32))
+                    lds_store_b128(
+                        lds_idx, off, v.shuffle(v, [0, 1, 2, 3]).bitcast(fx.Int32)
+                    )
+                    lds_store_b128(
+                        lds_idx, off + 16, v.shuffle(v, [4, 5, 6, 7]).bitcast(fx.Int32)
+                    )
             _lds_barrier()
 
             def plane_sum(r, c4):
                 tot = None
                 for k in range_constexpr(kw):
-                    part = Vec(lds_load_b128(lds_idx, k * P_PLANE + r * P_ROW + c4 * 16)).bitcast(fx.Float32)
+                    part = Vec(
+                        lds_load_b128(lds_idx, k * P_PLANE + r * P_ROW + c4 * 16)
+                    ).bitcast(fx.Float32)
                     tot = part if tot is None else tot + part
                 return tot
 
@@ -415,7 +501,13 @@ def launch_oproj_ar(
                     rnd = fx.Int32(ctr[g])
                     off = ((rnd * RANKS + i32_rank) * i32_slot + p) * 16
                     for d in range_constexpr(RANKS):
-                        buffer_store(data.ir_value(), rsrc[d], off, offset_is_bytes=True, cache_modifier=SCOPE_SYS)
+                        buffer_store(
+                            data.ir_value(),
+                            rsrc[d],
+                            off,
+                            offset_is_bytes=True,
+                            cache_modifier=SCOPE_SYS,
+                        )
             if const_expr(tl):
                 rocdl.s_wait_storecnt(0)
                 _lds_barrier()
@@ -431,28 +523,65 @@ def launch_oproj_ar(
             srnd = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(ctr[g])))
             rrnd = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(ctr[ctr_recv + g])))
             p0 = rr * ROW_PACKS + w * SLAB + lane
-            res_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_res)), num_records_bytes=i32_m * HIDDEN * 2)
-            nw_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_nw)), num_records_bytes=HIDDEN * 2)
-            out_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_out)), num_records_bytes=i32_m * HIDDEN * 2)
-            ro_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_res_out)), num_records_bytes=i32_m * HIDDEN * 2)
+            res_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_res)), num_records_bytes=i32_m * HIDDEN * 2
+            )
+            nw_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_nw)), num_records_bytes=HIDDEN * 2
+            )
+            out_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_out)), num_records_bytes=i32_m * HIDDEN * 2
+            )
+            ro_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_res_out)), num_records_bytes=i32_m * HIDDEN * 2
+            )
             # this rank's own inbox, one resource
             my_base = fx.Int64(i64_in0)
             for d in range_constexpr(1, RANKS):
                 my_base = (i32_rank == d).select(fx.Int64(ins[d]), my_base)
-            my_rs = create_buffer_resource_from_addr(my_base, num_records_bytes=inbox_bytes)
+            my_rs = create_buffer_resource_from_addr(
+                my_base, num_records_bytes=inbox_bytes
+            )
             rs = []
             wt = []
             for j in range_constexpr(3):
-                rs.append(Vec(buffer_load(res_rs, (p0 + 32 * j) * 4, vec_width=4, dtype=T.i32)))
-                wt.append(Vec(buffer_load(nw_rs, (w * SLAB + 32 * j + lane) * 4, vec_width=4, dtype=T.i32)))
+                rs.append(
+                    Vec(
+                        buffer_load(res_rs, (p0 + 32 * j) * 4, vec_width=4, dtype=T.i32)
+                    )
+                )
+                wt.append(
+                    Vec(
+                        buffer_load(
+                            nw_rs,
+                            (w * SLAB + 32 * j + lane) * 4,
+                            vec_width=4,
+                            dtype=T.i32,
+                        )
+                    )
+                )
             sent = Vec.from_elements([fx.Int32(-1)] * 4, fx.Int32)
 
             def my_store(off, data):
-                buffer_store(data.ir_value(), my_rs, off, offset_is_bytes=True, cache_modifier=SCOPE_SYS)
+                buffer_store(
+                    data.ir_value(),
+                    my_rs,
+                    off,
+                    offset_is_bytes=True,
+                    cache_modifier=SCOPE_SYS,
+                )
 
             def my_load(off):
                 # buffer_load takes a dword offset; not volatile: one wait a poll round, not one a load
-                return Vec(buffer_load(my_rs, off // 4, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_SYS))
+                return Vec(
+                    buffer_load(
+                        my_rs,
+                        off // 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=SCOPE_SYS,
+                    )
+                )
 
             if live:
                 # re-arm the peers' slots of buffer (round + 2) % 3, as k5 does
@@ -460,14 +589,20 @@ def launch_oproj_ar(
                 for i in range_constexpr(1, RANKS):
                     s_ = (i32_rank + i) & (RANKS - 1)
                     for j in range_constexpr(3):
-                        my_store(((rearm * RANKS + s_) * i32_slot + p0 + 32 * j) * 16, sent)
+                        my_store(
+                            ((rearm * RANKS + s_) * i32_slot + p0 + 32 * j) * 16, sent
+                        )
 
             def offs(s_, j):
                 return ((rrnd * RANKS + s_) * i32_slot + p0 + 32 * j) * 16
 
             def load_all():
                 _mem_clobber()
-                return tuple(my_load(offs(s_, j)) for s_ in range_constexpr(RANKS) for j in range_constexpr(3))
+                return tuple(
+                    my_load(offs(s_, j))
+                    for s_ in range_constexpr(RANKS)
+                    for j in range_constexpr(3)
+                )
 
             def pending(vs):
                 m = fx.Int32(0)
@@ -477,12 +612,12 @@ def launch_oproj_ar(
                 return fx.Int32(rocdl.ballot(T.i32, m != 0)) != 0
 
             stamp(1)
-            (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) = load_all()
+            a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 = load_all()
             pend = live & pending((a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11))
             it = fx.Int32(0)
             while pend & (it < i32_maxit):
                 rocdl.s_sleep(1)
-                (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) = load_all()
+                a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 = load_all()
                 pend = pending((a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11))
                 it = it + 1
             if live & pend & (lane == 0):
@@ -515,19 +650,29 @@ def launch_oproj_ar(
                 for c in range_constexpr(4):
                     o.append(_f2bf2(s[j][2 * c], s[j][2 * c + 1]))
                 if live:
-                    buffer_store(Vec.from_elements(o, fx.Int32).ir_value(), ro_rs, (p0 + 32 * j) * 16,
-                                 offset_is_bytes=True)
+                    buffer_store(
+                        Vec.from_elements(o, fx.Int32).ir_value(),
+                        ro_rs,
+                        (p0 + 32 * j) * 16,
+                        offset_is_bytes=True,
+                    )
             for d_ in range_constexpr(5):
                 sq = sq + sq.shuffle_xor(fx.Int32(1 << d_), fx.Int32(WAVE))
             red = fx.recast_iter(
-                fx.PointerType.get(elem_ty=fx.Float32.ir_type, address_space=fx.AddressSpace.Shared, alignment=4),
+                fx.PointerType.get(
+                    elem_ty=fx.Float32.ir_type,
+                    address_space=fx.AddressSpace.Shared,
+                    alignment=4,
+                ),
                 base_ptr,
             ) + (RED_OFF // 4)
             if lane == 0:
                 fx.ptr_store(sq, red + wave)
             _lds_barrier()
             pr = [fx.Float32(red[half * RWAVES + i]) for i in range_constexpr(RWAVES)]
-            total = ((pr[0] + pr[1]) + (pr[2] + pr[3])) + ((pr[4] + pr[5]) + (pr[6] + pr[7]))
+            total = ((pr[0] + pr[1]) + (pr[2] + pr[3])) + (
+                (pr[4] + pr[5]) + (pr[6] + pr[7])
+            )
             mean = total * _rcp(fx.Float32(float(HIDDEN)))
             rstd = _rsq(fx.Float32(fx.Float64(mean) + f64_eps))
             for j in range_constexpr(3):
@@ -538,8 +683,12 @@ def launch_oproj_ar(
                     y1 = (s[j][2 * c + 1] * rstd) * (_bf_hi(wv) + fx.Float32(1.0))
                     o.append(_f2bf2(y0, y1))
                 if live:
-                    buffer_store(Vec.from_elements(o, fx.Int32).ir_value(), out_rs, (p0 + 32 * j) * 16,
-                                 offset_is_bytes=True)
+                    buffer_store(
+                        Vec.from_elements(o, fx.Int32).ir_value(),
+                        out_rs,
+                        (p0 + 32 * j) * 16,
+                        offset_is_bytes=True,
+                    )
             if live:
                 # this launch's own slot of buffer round: consumed, re-armed for the next o_proj launch
                 for j in range_constexpr(3):
@@ -556,8 +705,26 @@ def launch_oproj_ar(
     if arg_tl is None:
         arg_tl = arg_ctr
     kernel_oproj_ar(
-        arg_a, arg_as, arg_w, arg_ws, arg_res, arg_nw, arg_out, arg_res_out, arg_ctr,
-        i64_in0, i64_in1, i64_in2, i64_in3, i32_m, i32_lda, i32_slot, i32_rank, i32_maxit, f64_eps, arg_tl,
+        arg_a,
+        arg_as,
+        arg_w,
+        arg_ws,
+        arg_res,
+        arg_nw,
+        arg_out,
+        arg_res_out,
+        arg_ctr,
+        i64_in0,
+        i64_in1,
+        i64_in2,
+        i64_in3,
+        i32_m,
+        i32_lda,
+        i32_slot,
+        i32_rank,
+        i32_maxit,
+        f64_eps,
+        arg_tl,
     ).launch(grid=(n_gemv + mrecv, 1, 1), block=(block, 1, 1), stream=stream)
 
 
