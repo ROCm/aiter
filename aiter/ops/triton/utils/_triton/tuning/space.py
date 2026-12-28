@@ -249,6 +249,7 @@ def exceeds_registers(config, spec, arch):
 def exceeds_lds(config, spec, shape, arch, backend):
     """True when buffers x (A tile + B tile) cannot fit the LDS; such a config never compiles."""
     from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+    from aiter.ops.triton.utils.gemm_config_utils import clamp_num_buffers
 
     tile = cta_tile(config, spec)
     if tile is None:
@@ -262,7 +263,7 @@ def exceeds_lds(config, spec, shape, arch, backend):
     )
     if backend == "gluon" and spec.clamps_num_buffers:
         split_k = cdiv(shape["K"], config.get("NUM_KSPLIT", 1))
-        buffers = min(buffers, cdiv(split_k, block_k))
+        buffers = clamp_num_buffers(buffers, cdiv(split_k, block_k), prefetch_all=True)
     tile_bytes = (
         block_m * block_k * spec.bits[0] + block_n * block_k * spec.bits[1]
     ) / 8
