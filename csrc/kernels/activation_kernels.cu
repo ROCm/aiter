@@ -15,6 +15,7 @@
 #include "aiter_stream.h"
 #include "aiter_dispatch.h"
 #include "mx_quant_utils.h"
+#include "mxfp8_group32_store.h"
 #include "quant_amax_floor.h"
 #include <hip/hip_bf16.h>
 #include "rocprim/rocprim.hpp"
@@ -26,14 +27,87 @@ static constexpr int32_t max_wave_num = 8;
 
 namespace aiter {
 
+// Output epilogues of act_and_mul_kernel. The kernel's first argument is the
+// epilogue's out_t and its trailing arguments (EXTRA..., none by default) go to
+// the epilogue's constructor. One epilogue is built per row and stores the
+// VEC_SIZE_I results of one iteration, already rounded to DTYPE_O, at column idx.
+
+// Default: write the DTYPE_O results to out [..., d].
+template <typename DTYPE_O, int32_t VEC_SIZE_I>
+struct ActAndMulStore
+{
+    using out_t                                = DTYPE_O* __restrict__;
+    static constexpr int32_t total_store_bytes = sizeof(DTYPE_O) * VEC_SIZE_I;
+    static constexpr int32_t store_chunk_bytes = total_store_bytes % 16 == 0  ? 16
+                                                 : total_store_bytes % 8 == 0 ? 8
+                                                 : total_store_bytes % 4 == 0 ? 4
+                                                 : total_store_bytes % 2 == 0 ? 2
+                                                                              : 1;
+    static constexpr int32_t ooba_o            = 4 / sizeof(DTYPE_O);
+    opus::gmem<DTYPE_O> buffer_out;
+
+    __device__ ActAndMulStore(DTYPE_O* out, int64_t token_idx, int d)
+        : buffer_out(opus::make_gmem<DTYPE_O>(out + token_idx * d,
+                                              (d + ooba_o - 1) / ooba_o * ooba_o * sizeof(DTYPE_O)))
+    {
+    }
+
+    __device__ __forceinline__ void operator()(opus::vector_t<DTYPE_O, VEC_SIZE_I> r, int64_t idx)
+    {
+        store_vector_nbytes<DTYPE_O, DTYPE_O, VEC_SIZE_I, store_chunk_bytes, 0>(buffer_out, r, idx);
+    }
+};
+
+// Group-32 MXFP8 of the BF16-rounded results: E4M3 codes to out [..., d] and one
+// E8M0 exponent per 32 columns to scale [..., d / 32], the kernel's one EXTRA
+// argument (a plain pointer, not a struct, so the kernel arguments stay
+// preloaded). Bit for bit the default BF16 store followed by a group-32 MXFP8
+// quant of that BF16 tensor. A lane quad owns one group, so VEC_SIZE_I is 8,
+// blockDim.x a multiple of 4 and d of 32. gfx950 only (store_mxfp8_group32).
+template <typename DTYPE_O, int32_t VEC_SIZE_I>
+struct ActAndMulMxfp8Store
+{
+    static_assert(std::is_same_v<DTYPE_O, opus::bf16_t>, "MXFP8 output quantizes BF16 results");
+    static_assert(VEC_SIZE_I == 8, "four lanes of eight own one group of 32");
+    using out_t = uint8_t* __restrict__;
+    opus::gmem<uint8_t> codes;
+    opus::gmem<uint8_t> scales;
+    int d;
+
+    __device__ ActAndMulMxfp8Store(uint8_t* out, int64_t token_idx, int d_, uint8_t* scale)
+        : codes(opus::make_gmem<uint8_t>(out + token_idx * d_, d_)),
+          scales(opus::make_gmem<uint8_t>(scale + token_idx * (d_ / 32), d_ / 32)),
+          d(d_)
+    {
+    }
+
+    __device__ __forceinline__ void operator()(opus::vector_t<DTYPE_O, VEC_SIZE_I> r, int64_t idx)
+    {
+        // Every lane of a quad is in the same iteration: d and the block's
+        // columns are multiples of 32.
+        store_mxfp8_group32(codes, scales, r, static_cast<int>(idx), d);
+    }
+};
+
 // Activation and gating kernel template with flexible input/output types.
 // DTYPE_I: input type (fp32/bf16/fp16), DTYPE_O: output type (fp32/bf16/fp16)
-// Computes in float, converts to DTYPE_O on output.
-template <typename DTYPE_I, typename DTYPE_O, float (*ACT_FN)(const DTYPE_I&), int32_t VEC_SIZE_I, bool HAS_LIMIT = false, int AUX = 0>
-__global__ void act_and_mul_kernel(DTYPE_O* __restrict__ out,         // [..., d]
+// Computes in float, converts to DTYPE_O, then hands the result to EPILOGUE
+// (default: store it to out; ActAndMulMxfp8Store: group-32 MXFP8 of it).
+// The default instantiations have the same signature and code as before
+// EPILOGUE existed.
+template <typename DTYPE_I,
+          typename DTYPE_O,
+          float (*ACT_FN)(const DTYPE_I&),
+          int32_t VEC_SIZE_I,
+          bool HAS_LIMIT    = false,
+          int AUX           = 0,
+          typename EPILOGUE = ActAndMulStore<DTYPE_O, VEC_SIZE_I>,
+          typename... EXTRA>
+__global__ void act_and_mul_kernel(typename EPILOGUE::out_t out,      // [..., d]
                                    const DTYPE_I* __restrict__ input, // [..., 2, d]
                                    const int d,
-                                   const float limit = 0.0f)
+                                   const float limit = 0.0f,
+                                   EXTRA... extra)
 {
     const int64_t token_idx         = blockIdx.x;
     auto const* ptr_x               = (input + token_idx * 2 * d);
@@ -46,21 +120,12 @@ __global__ void act_and_mul_kernel(DTYPE_O* __restrict__ out,         // [..., d
                                                 : total_load_bytes % 4 == 0    ? 4
                                                 : total_load_bytes % 2 == 0    ? 2
                                                                                : 1;
-    static constexpr int32_t total_store_bytes = sizeof(DTYPE_O) * VEC_SIZE_I;
-    static constexpr int32_t store_chunk_bytes = total_store_bytes % 16 == 0   ? 16
-                                                 : total_store_bytes % 8 == 0    ? 8
-                                                 : total_store_bytes % 4 == 0    ? 4
-                                                 : total_store_bytes % 2 == 0    ? 2
-                                                                                 : 1;
     static constexpr int32_t ooba_i = 4 / sizeof(DTYPE_I);
     const int32_t oob_i             = (d + ooba_i - 1) / ooba_i * ooba_i;
     auto buffer_x = opus::make_gmem<DTYPE_I>(ptr_x, oob_i * sizeof(DTYPE_I));
     auto buffer_y = opus::make_gmem<DTYPE_I>(ptr_y, oob_i * sizeof(DTYPE_I));
 
-    DTYPE_O* __restrict__ out_base  = out + token_idx * d;
-    static constexpr int32_t ooba_o = 4 / sizeof(DTYPE_O);
-    const int32_t oob_o             = (d + ooba_o - 1) / ooba_o * ooba_o;
-    auto buffer_out = opus::make_gmem<DTYPE_O>(out_base, oob_o * sizeof(DTYPE_O));
+    EPILOGUE store_out(out, token_idx, d, extra...);
     for(int64_t idx = threadIdx.x * VEC_SIZE_I; idx < d; idx += blockDim.x * VEC_SIZE_I)
     {
         vec_i x{};
@@ -116,7 +181,7 @@ __global__ void act_and_mul_kernel(DTYPE_O* __restrict__ out,         // [..., d
             }
         }
 
-        store_vector_nbytes<DTYPE_O, DTYPE_O, VEC_SIZE_I, store_chunk_bytes, 0>(buffer_out, r, idx);
+        store_out(r, idx);
     }
 }
 
@@ -1439,6 +1504,23 @@ static int64_t scaled_act_row_stride(const aiter_tensor_t& t, const char* name)
 
 namespace aiter {
 
+// The gate kernels (act_and_mul_kernel and its swiglu and bias variants) bound every half row
+// with a buffer descriptor and move it in 4-byte words, and the bound is rounded up to a whole
+// word (ooba_i / ooba_o). A half row whose byte length is not a multiple of 4 therefore has its
+// last word reach past the row: with 16-bit elements an odd d reads element d of the gate and of
+// the up half, and a 16-bit output gets element d written. That is the first element of the next
+// row, which the block of that row writes too, or memory past the tensor. Refuse those widths.
+static inline void check_row_words(const char* func, const aiter_tensor_t& input,
+                                   const aiter_tensor_t& out)
+{
+    const int64_t d             = input.size(-1) / 2;
+    const int64_t in_row_bytes  = d * static_cast<int64_t>(input.element_size());
+    const int64_t out_row_bytes = d * static_cast<int64_t>(out.element_size());
+    AITER_CHECK(in_row_bytes % 4 == 0 && out_row_bytes % 4 == 0, func,
+                " needs half rows of whole 4-byte words, got d = ", d, " (", in_row_bytes,
+                " input bytes, ", out_row_bytes, " output bytes)");
+}
+
 // Flexible type conversion:
 // - fp32 input can output as fp32/bf16/fp16 (determined by out.dtype)
 // - bf16 input must output as bf16
@@ -1447,6 +1529,10 @@ void silu_and_mul(const aiter_tensor_t& out,   // [..., d]
                   const aiter_tensor_t& input, // [..., 2 * d]
                   float limit)
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     AITER_CHECK(limit >= 0.0f, "silu_and_mul: limit must be >= 0");
     if(limit > 0.0f)
     {
@@ -1458,9 +1544,86 @@ void silu_and_mul(const aiter_tensor_t& out,   // [..., d]
     }
 }
 
+// silu_and_mul with a group-32 MXFP8 output: act_and_mul_kernel<bf16, bf16, silu, 8>
+// with the ActAndMulMxfp8Store epilogue. The product is rounded to BF16 as
+// silu_and_mul does and the quant reads those BF16 bits, so q and scale are bit
+// for bit silu_and_mul followed by a group-32 MXFP8 quant of its BF16 output
+// (amax floor 1e-10, E8M0 = ceil_pow2(amax / 448), E4M3 RNE).
+void silu_and_mul_mxfp8(const aiter_tensor_t& out,   // [..., d] fp8 e4m3
+                        const aiter_tensor_t& input, // [..., 2 * d] bf16
+                        const aiter_tensor_t& scale, // [..., d / 32] e8m0 or u8
+                        float limit)
+{
+    aiter_detail::AiterThrowGuard throw_guard;
+    // Cached: get_gpu_arch() re-queries the driver on every call.
+    static const bool is_gfx950 = get_gpu_arch() == "gfx950";
+    AITER_CHECK(is_gfx950, "silu_and_mul_mxfp8 requires gfx950");
+    AITER_CHECK(limit >= 0.0f, "silu_and_mul_mxfp8: limit must be >= 0");
+    AITER_CHECK(input.is_gpu() && out.is_gpu() && scale.is_gpu(),
+                "silu_and_mul_mxfp8: all tensors must be on a GPU");
+    AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id,
+                "silu_and_mul_mxfp8: tensors must be on the same device");
+    AITER_CHECK(input.dtype() == AITER_DTYPE_bf16, "silu_and_mul_mxfp8: input must be BF16");
+    AITER_CHECK(out.dtype() == AITER_DTYPE_fp8, "silu_and_mul_mxfp8: out must be FP8");
+    AITER_CHECK(scale.dtype() == AITER_DTYPE_fp8_e8m0 || scale.dtype() == AITER_DTYPE_u8,
+                "silu_and_mul_mxfp8: scale dtype must be fp8_e8m0 or u8");
+    AITER_CHECK(input.dim() >= 1 && input.size(-1) > 0 && input.size(-1) % 64 == 0,
+                "silu_and_mul_mxfp8: input last dim must be 2 * d with d a multiple of 32");
+    AITER_CHECK(input.is_contiguous() && out.is_contiguous() && scale.is_contiguous(),
+                "silu_and_mul_mxfp8: tensors must be contiguous");
+    const int d              = input.size(-1) / 2;
+    const int64_t num_tokens = input.numel() / input.size(-1);
+    AITER_CHECK(out.dim() >= 1 && out.size(-1) == d &&
+                    static_cast<int64_t>(out.numel()) == num_tokens * d,
+                "silu_and_mul_mxfp8: out must be [..., d]");
+    AITER_CHECK(scale.dim() >= 1 && scale.size(-1) == d / 32 &&
+                    static_cast<int64_t>(scale.numel()) == num_tokens * (d / 32),
+                "silu_and_mul_mxfp8: scale must be [..., d / 32]");
+    if(num_tokens == 0)
+        return;
+    // vec_size 8 always (a lane quad owns a group of 32); the wave count is
+    // COMPUTE_ACTIVATION_KERNEL_PARAMS' at vec_size 8.
+    constexpr int32_t vec_size = 8;
+    const int warp_size        = static_cast<int>(WARP_SIZE);
+    int num_wave               = nextPow2(d / warp_size / vec_size);
+    num_wave                   = num_wave > max_wave_num ? max_wave_num : num_wave;
+    dim3 grid(num_tokens);
+    dim3 block(num_wave * warp_size);
+    HipDeviceGuard device_guard(input.device_id);
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    using bf16               = opus::bf16_t;
+    using epilogue           = ActAndMulMxfp8Store<bf16, vec_size>;
+    using scale_t            = uint8_t* __restrict__;
+    auto* q                  = reinterpret_cast<uint8_t*>(out.data_ptr());
+    auto* e                  = reinterpret_cast<uint8_t*>(scale.data_ptr());
+    auto* in                 = reinterpret_cast<const bf16*>(input.data_ptr());
+    if(limit > 0.0f)
+        act_and_mul_kernel<bf16,
+                           bf16,
+                           silu_kernel<bf16>,
+                           vec_size,
+                           true,
+                           GROUP_NT,
+                           epilogue,
+                           scale_t><<<grid, block, 0, stream>>>(q, in, d, limit, e);
+    else
+        act_and_mul_kernel<bf16,
+                           bf16,
+                           silu_kernel<bf16>,
+                           vec_size,
+                           false,
+                           GROUP_NT,
+                           epilogue,
+                           scale_t><<<grid, block, 0, stream>>>(q, in, d, 0.0f, e);
+}
+
 void swiglu_and_mul(const aiter_tensor_t& out,   // [..., d]
                     const aiter_tensor_t& input) // [..., 2 * d]
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     LAUNCH_SWIGLU_GATE_KERNEL();
 }
 
@@ -1469,6 +1632,10 @@ void silu_and_mul_bias(const aiter_tensor_t& out,        // [..., d]
                        const aiter_tensor_t& expert_ids, // [...]
                        const aiter_tensor_t& bias)       // [expert, 2 * d]
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     COMPUTE_ACTIVATION_KERNEL_PARAMS
     AITER_CHECK(input.size(-1) % 2 == 0, "silu_and_mul_bias expects an even last dimension");
     AITER_CHECK(out.numel() == num_tokens * d, "silu_and_mul_bias output shape mismatch");
@@ -1546,6 +1713,10 @@ void swiglu_and_mul_bias(const aiter_tensor_t& out,        // [..., d]
                          const aiter_tensor_t& expert_ids, // [...]
                          const aiter_tensor_t& bias)       // [expert, 2 * d]
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     COMPUTE_ACTIVATION_KERNEL_PARAMS
     AITER_CHECK(input.size(-1) % 2 == 0,
                 "swiglu_and_mul_bias expects an even last dimension");
@@ -1636,6 +1807,10 @@ void gelu_and_mul_bias(const aiter_tensor_t& out,        // [..., d]
                        const aiter_tensor_t& expert_ids, // [...]
                        const aiter_tensor_t& bias)       // [expert, 2 * d]
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     COMPUTE_ACTIVATION_KERNEL_PARAMS
     AITER_CHECK(input.size(-1) % 2 == 0, "gelu_and_mul_bias expects an even last dimension");
     AITER_CHECK(out.numel() == num_tokens * d, "gelu_and_mul_bias output shape mismatch");
@@ -2054,12 +2229,20 @@ void situv2_and_mul_quant(const aiter_tensor_t& out,
 void gelu_and_mul(const aiter_tensor_t& out,   // [..., d]
                   const aiter_tensor_t& input) // [..., 2 * d]
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     LAUNCH_ACTIVATION_GATE_KERNEL(aiter::gelu_kernel);
 }
 
 void gelu_tanh_and_mul(const aiter_tensor_t& out,   // [..., d]
                        const aiter_tensor_t& input) // [..., 2 * d]
 {
+    // A failed check has to reach Python as an exception, not abort() the
+    // interpreter: this is the binding boundary, so flip throw mode here.
+    aiter_detail::AiterThrowGuard throw_guard;
+    check_row_words(__func__, input, out);
     LAUNCH_ACTIVATION_GATE_KERNEL(aiter::gelu_tanh_kernel);
 }
 
@@ -2248,7 +2431,19 @@ __device__ __forceinline__ float gelu_fast_kernel(const T& x)
 void gelu_fast(const aiter_tensor_t& out,   // [..., d]
                const aiter_tensor_t& input) // [..., d]
 {
-    LAUNCH_ACTIVATION_KERNEL_VEC(aiter::gelu_fast_kernel);
+    // activation_kernel_vec loads and stores whole vectors, so a tensor that does not end on a
+    // vector pair is read and written up to VEC_SIZE - 1 elements past its end. Such a tensor
+    // takes the kernel that guards both vectors and finishes with a scalar tail (relu2 runs it
+    // for every size). A multiple of 2 * max_vec_size is a whole number of pairs for every
+    // vector size the launch picks, and keeps the kernel it had.
+    if(input.numel() % (2 * max_vec_size) == 0)
+    {
+        LAUNCH_ACTIVATION_KERNEL_VEC(aiter::gelu_fast_kernel);
+    }
+    else
+    {
+        LAUNCH_ACTIVATION_KERNEL_VEC_SAFE(aiter::gelu_fast_kernel);
+    }
 }
 
 // Float-returning plain ReLU^2 (no gating multiply): relu(x)^2.

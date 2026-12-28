@@ -5,11 +5,26 @@
 
 One row per (world_size, recipe, sequence, heads). Every row checks the transport
 against a torch/packer reference and then times the exchange with run_perftest.
+
+Arguments:
+  default  one world size, the largest of 2/4/8 that fits (8 on gfx9 with 8 GPUs),
+           heads 40 (what Wan2.2 deploys), the first sequence only (1184), every
+           recipe once, --inbox-memory auto: one process group (what CI runs).
+  --full   world sizes 2, 4 and 8 (those that fit) with heads 8 and 40, every
+           sequence (the FP6-P / tile-tail recipes at each modulus), the API and
+           failure checks (_run_rank's extras) and the oversubscribed grid; then,
+           with --inbox-memory auto, a second pass that forces the fine-grained
+           IPC buffers "auto" picks on PCIe hosts (first sequence and head count
+           only, 1184 / 8 by default), so an xGMI host covers that path too. One
+           process group per world size and pass.
+  -w, --heads, -s, --inbox-memory given explicitly override the above.
+  Example: python3 op_tests/multigpu_tests/test_attention_a2a.py -w 4 --heads 8 40
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import gc
 import itertools
@@ -19,6 +34,7 @@ import socket
 from multiprocessing import freeze_support, get_context
 from types import SimpleNamespace
 from typing import NamedTuple
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -26,8 +42,15 @@ import torch.distributed as dist
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.flydsl.comm_collectives_host_shared import INBOX_MEMORY_MODES
 from aiter.ops.mha_v4 import AttentionPack
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+    run_perftest,
+)
 from aiter.utility.fp4_utils import _f32_to_floatx_unpacked, e8m0_to_f32
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
@@ -40,6 +63,7 @@ class _PackedCase(NamedTuple):
     v_pack: AttentionPack = AttentionPack.DEFAULT
     valid_trim: int = 0
     force_sw_fp6: bool = False
+    row_scaled: bool = False
 
 
 _NATIVE_CASES = (
@@ -73,6 +97,10 @@ _PACKED_CASES = (
     _PackedCase(
         "mxfp4-mxfp6_p-valid", "mxfp4", "mxfp6_p", AttentionPack.V_FOR_FP6_P, 176
     ),
+    # row_scaled_qk: Q and K rows times an FP32 factor, without the op's Hadamard, as the
+    # pre-attention monokernel's test builds the op.
+    _PackedCase("int8-e4m3-row-scaled", "int8", "e4m3", row_scaled=True),
+    _PackedCase("e4m3-e4m3-row-scaled", "e4m3", "e4m3", row_scaled=True),
 )
 RECIPES = (
     "bf16",
@@ -87,6 +115,8 @@ RECIPES = (
     "v4-consumer-mxfp6_p",
     "v4-consumer-mxfp4",
 )
+# Per-rank sequence lengths of --full; the default run takes the first.
+SEQUENCES = [1184, 1888, 1152, 1200]
 _SEQUENCE_DEPENDENT = (
     "packed-mxfp6-mxfp4-fp6p",
     "packed-mxfp6-mxfp4-fp6p-valid",
@@ -168,11 +198,18 @@ def _input(rank, heads, sequence, device, salt=0, outliers=True):
     return value.contiguous()
 
 
-def _submit_roles(op, inputs):
+def _row_scale(rank, sequence, device):
+    """Positive FP32 factors per local row, like a Q/K norm's row factor."""
+    generator = torch.Generator(device="cpu").manual_seed(2207 + rank)
+    return (0.25 + 1.5 * torch.rand(sequence, generator=generator)).to(device)
+
+
+def _submit_roles(op, inputs, row_scales=None):
     parity = op._epoch % 2
     results = []
     for role, value in enumerate(inputs):
-        result = op.submit_role(role, value)
+        row_scale = row_scales[role] if row_scales is not None and role < 2 else None
+        result = op.submit_role(role, value, row_scale=row_scale)
         results.append(result)
     if not op.return_packed:
         return result
@@ -421,6 +458,19 @@ def _check_v4_fp6_k_bytes(actual, expected, scales, label):
     _exact(actual[~valid], torch.zeros_like(actual[~valid]), f"{label} padding")
 
 
+def _quantize_fp8_qk(value):
+    """Per-tensor E4M3 Q or K without the Hadamard: ``quantize_fp8``'s packing with the
+    scale the op computes for Q and K, amax * fp32(1/FP8_MAX). ``quantize_fp8`` divides
+    by FP8_MAX instead, which differs in the last bit for about half of the amaxes."""
+    from aiter import dtypes
+    from aiter.ops.mha_v4_quant import _quantize_per_tensor
+
+    partial = value.abs().amax().reshape(1).float()
+    return _quantize_per_tensor(
+        value, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0, partial
+    )
+
+
 def _packed_reference(codec, role, value, softmax_scale, packers):
     if role == 0:
         return (
@@ -486,9 +536,19 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
         "mxfp6": (quantize_mxfp6_q, quantize_mxfp6_k, None),
         "mxfp8": (quantize_mxfp8_q, quantize_mxfp8_k, quantize_fp8),
     }
+    row_scales = None
+    if case.row_scaled:
+        row_scales = tuple(
+            _row_scale(rank + 47 * role, sequence, device) for role in range(2)
+        )
+        # Without the Hadamard, E4M3 Q/K are quantized as V is, with the Q/K scale.
+        packers["e4m3"] = (_quantize_fp8_qk, _quantize_fp8_qk, quantize_fp8)
     codecs = (qk_codec, qk_codec, v_codec)
     references = []
     for role, (codec, value) in enumerate(zip(codecs, inputs, strict=True)):
+        if row_scales is not None and role < 2:
+            # The op multiplies the BF16 rows by their factors in FP32 before the amax.
+            value = value.float() * row_scales[role][None, :, None, None]
         full = _full_bshd(value, rank, world_size)
         if role:
             full = full[:, :valid_kv_len]
@@ -515,10 +575,11 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             v_pack=v_pack,
             return_packed=True,
             softmax_scale=softmax_scale,
-            hadamard=True,
+            hadamard=not case.row_scaled,
             valid_kv_len=valid_kv_len,
+            row_scaled_qk=case.row_scaled,
         )
-        payloads, scales = _submit_roles(op, inputs)
+        payloads, scales = _submit_roles(op, inputs, row_scales)
         torch.cuda.synchronize()
     finally:
         if saved_sw is None:
@@ -640,9 +701,10 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             sequence,
             device,
             inputs[2],
-            quantize_fp8_rotated,
+            packers["e4m3"][0],
+            case.row_scaled,
         )
-    return op, lambda: _submit_roles(op, inputs)
+    return op, lambda: _submit_roles(op, inputs, row_scales)
 
 
 def _check_valid_kv_rejections(rank, world_size, op_cls):
@@ -688,19 +750,23 @@ def _check_valid_kv_rejections(rank, world_size, op_cls):
 def _check_group_disagreement(rank, world_size, op_cls):
     """Differing configs must raise ValueError on every rank before any allocation."""
     failure = None
-    try:
-        op_cls(
-            rank=rank,
-            world_size=world_size,
-            shape=(1, 64, 8, 128),
-            block_num=64 if rank == 0 else _DEFAULT_BLOCKS,
-        )
-        failure = "accepted a config that differs across ranks"
-    except ValueError as exc:
-        if "disagree" not in str(exc):
-            failure = f"wrong ValueError: {exc}"
-    except Exception as exc:  # noqa: BLE001
-        failure = f"{type(exc).__name__}: {exc}"
+    # Each case differs on rank 0 only. The inbox_memory one must raise before
+    # the heap exists, even where one rank would fail its MoRI check.
+    cases = (
+        {"block_num": 64 if rank == 0 else _DEFAULT_BLOCKS},
+        {"inbox_memory": "uncached" if rank == 0 else "finegrained"},
+    )
+    for case in cases:
+        try:
+            op_cls(rank=rank, world_size=world_size, shape=(1, 64, 8, 128), **case)
+            failure = f"accepted a config that differs across ranks: {case}"
+        except ValueError as exc:
+            if "disagree" not in str(exc):
+                failure = f"wrong ValueError: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            failure = f"{type(exc).__name__}: {exc}"
+        if failure is not None:
+            break
     # Report cross-rank so one rank's failure is seen by all, not just itself.
     flags = torch.zeros(world_size, dtype=torch.int32)
     flags[rank] = failure is not None
@@ -785,17 +851,179 @@ def _check_negative_construction(rank, world_size, op_cls):
     )
     torch.cuda.synchronize()
     dist.barrier(group=_CTX.cpu_group)
+    op.close()
+
+
+def _agree(name, rank, world_size, failure):
+    """Raise on every rank if *failure* is set on any of them."""
+    flags = torch.zeros(world_size, dtype=torch.int32)
+    flags[rank] = failure is not None
+    dist.all_reduce(flags, group=_CTX.cpu_group)
+    failed = flags.nonzero().flatten().tolist()
+    if failed:
+        raise AssertionError(f"{name} failed on rank(s) {failed}: {failure}")
+    _STATS.checks += 1
+
+
+@contextlib.contextmanager
+def _counting_ipc_heap(fail_rank=None, fail_after=None):
+    """Record the IPC heap's allocations and frees; optionally make allocation
+    number *fail_after* (0-based) fail on *fail_rank* alone."""
+    from aiter.ops.flydsl.ipc_heap import IpcHeap
+
+    # freed: the addresses freed and not allocated again since. A freed
+    # address may be reused by a later allocation.
+    counts = {"alloc": [], "free": [], "freed": set()}
+    alloc, free = IpcHeap.alloc, IpcHeap.free_device_mem
+
+    def counting_alloc(*args, **kwargs):
+        if _CTX.rank == fail_rank and len(counts["alloc"]) == fail_after:
+            raise RuntimeError("injected allocation failure")
+        ptr = alloc(*args, **kwargs)
+        counts["alloc"].append(ptr)
+        counts["freed"].discard(ptr)
+        return ptr
+
+    def counting_free(ptr):
+        free(ptr)
+        counts["free"].append(ptr)
+        counts["freed"].add(ptr)
+
+    with (
+        mock.patch.object(IpcHeap, "alloc", counting_alloc),
+        mock.patch.object(IpcHeap, "free_device_mem", counting_free),
+    ):
+        yield counts
+
+
+def _trio_outputs_only(rank, world_size, inputs, op_cls, **kwargs):
+    """One trio's outputs, as from a helper that keeps no op: the op is closed
+    and dropped here. Also returns a copy of each output taken before."""
+    op = op_cls(rank=rank, world_size=world_size, shape=inputs[0].shape, **kwargs)
+    outputs = _submit_roles(op, inputs)
+    torch.cuda.synchronize()
+    flat = list(itertools.chain(*outputs)) if op.return_packed else list(outputs)
+    copies = [t.clone() for t in flat]
+    op.close()
+    try:
+        op.submit_role(0, inputs[0])
+    except RuntimeError as exc:
+        assert "closed" in str(exc), str(exc)
+    else:
+        raise AssertionError("a closed op accepted a submit")
+    return flat, copies
+
+
+def _check_outputs_outlive_op(rank, world_size, device, op_cls):
+    """Outputs, and views of them, stay valid after the op is closed and dropped
+    on every rank; a fine-grained op frees each buffer after the last of them."""
+    from aiter.ops.flydsl.ipc_heap import IpcHeap
+
+    heads, sequence = 8, 64
+    inputs = tuple(
+        _input(rank + 13 * role, heads, sequence, device) for role in range(3)
+    )
+    expected = tuple(_all_to_all(value, rank, world_size) for value in inputs)
+    finegrained = _CTX.inbox_memory == "finegrained"
+    alloc, free = IpcHeap.alloc, IpcHeap.free_device_mem
+    failure = None
+    try:
+        with _counting_ipc_heap() as counts:
+            bf16, bf16_copies = _trio_outputs_only(rank, world_size, inputs, op_cls)
+            packed, packed_copies = _trio_outputs_only(
+                rank,
+                world_size,
+                inputs,
+                op_cls,
+                quant="e4m3",
+                return_packed=True,
+                softmax_scale=0.125,
+                hadamard=True,
+            )
+            # Keep views only: their storage is all that holds the buffers.
+            # A per-tensor scale has one element, so it is kept whole.
+            kept = [t.view(-1)[int(t.numel() > 1) :] for t in bf16 + packed]
+            copies = [
+                t.view(-1)[int(t.numel() > 1) :] for t in bf16_copies + packed_copies
+            ]
+            backing = {t.untyped_storage().data_ptr() for t in kept}
+            sizes = [t.untyped_storage().nbytes() for t in kept]
+            del bf16, packed
+            gc.collect()
+            # The op's other buffers go with it; the ones under the views stay.
+            if finegrained and backing & counts["freed"]:
+                raise AssertionError("buffers freed under live views")
+            allocated = list(counts["alloc"])
+            # Fresh memory filled with 0xFF: if a buffer had been freed, it may
+            # land here and overwrite the views. Not counted.
+            churn = [
+                alloc(size, IpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED, 0xFF)
+                for size in sizes
+            ]
+            for ptr in churn:
+                free(ptr)
+            for i, (got, want) in enumerate(zip(kept, copies, strict=True)):
+                _exact(got, want, f"output {i} after close")
+            for role, (got, want) in enumerate(zip(kept, expected)):
+                _exact(got, want.reshape(-1)[1:], f"bf16 {'QKV'[role]} after close")
+            # The loop variables hold views too.
+            del kept, got, want
+            gc.collect()
+            if finegrained and (
+                not allocated or sorted(counts["free"]) != sorted(allocated)
+            ):
+                raise AssertionError(
+                    f"{len(allocated)} buffers allocated, "
+                    f"{len(counts['free'])} freed"
+                )
+    except Exception as exc:  # noqa: BLE001
+        failure = f"{type(exc).__name__}: {exc}"
+    _agree("outputs outlive the op", rank, world_size, failure)
+
+
+def _check_rank_local_alloc_failure(rank, world_size, op_cls):
+    """An allocation failing on one rank alone raises on every rank instead of
+    leaving the others in publish, and every rank frees what it allocated."""
+    if _CTX.inbox_memory != "finegrained":
+        return
+    failing = world_size - 1
+    # The first allocation leaves the failing rank's heap empty.
+    for fail_after in (0, 3):
+        failure = None
+        with _counting_ipc_heap(failing, fail_after) as counts:
+            try:
+                op_cls(rank=rank, world_size=world_size, shape=(1, 64, 8, 128))
+                failure = "did not raise"
+            except RuntimeError as exc:
+                # The others learn of it from the handle exchange or the vote.
+                want = "injected" if rank == failing else "failed to"
+                if want not in str(exc):
+                    failure = f"wrong RuntimeError: {exc}"
+            except Exception as exc:  # noqa: BLE001
+                failure = f"{type(exc).__name__}: {exc}"
+            gc.collect()
+            if failure is None and sorted(counts["free"]) != sorted(counts["alloc"]):
+                failure = (
+                    f"{len(counts['alloc'])} allocated, {len(counts['free'])} freed"
+                )
+        _agree(
+            f"allocation failure after {fail_after} on rank {failing}",
+            rank,
+            world_size,
+            failure,
+        )
 
 
 def _check_e4m3_scale_rounding(
-    op, rank, world_size, heads, sequence, device, v_input, quantize_fp8_rotated
+    op, rank, world_size, heads, sequence, device, v_input, reference, row_scaled
 ):
     """Per-tensor Q/K scale must be amax * fp32(1/FP8_MAX), not amax / FP8_MAX.
 
     One nonzero element c per row rotates to +-c/sqrt(128) everywhere, so the BF16
     rotated amax is exactly bf16(c * 0.0883883...). c = 5.75 (FP8_MAX 448) gives 0.5078125
     and c = 6.0 (FP8_MAX 240) gives 0.53125; for these division and reciprocal-multiply
-    differ by one fp32 ulp.
+    differ by one fp32 ulp. Without the Hadamard (``row_scaled``) the element is that
+    amax itself, with row factors of one.
     """
     fp8_max = _CTX.fp8_max
     c, target, recip_bits = (
@@ -804,14 +1032,18 @@ def _check_e4m3_scale_rounding(
         else (6.0, 0.53125, 0x3B111112)
     )
     qk = torch.zeros((1, sequence, heads, 128), dtype=torch.bfloat16, device=device)
-    qk[:, 1:, :, 5] = c
-    full = _full_bshd(qk, rank, world_size)
-    expected_payload, expected_scales = quantize_fp8_rotated(full)
+    qk[:, 1:, :, 5] = target if row_scaled else c
+    full = _full_bshd(qk.float() if row_scaled else qk, rank, world_size)
+    expected_payload, expected_scales = reference(full)
     assert expected_scales.view(torch.int32).item() == recip_bits, (
         f"e4m3 rounding case: reference scale {expected_scales.item()} is not the "
         f"reciprocal-multiply value for amax {target}"
     )
-    payloads, scales = _submit_roles(op, (qk, qk, v_input))
+    row_scales = None
+    if row_scaled:
+        ones = torch.ones(sequence, dtype=torch.float32, device=device)
+        row_scales = (ones, ones)
+    payloads, scales = _submit_roles(op, (qk, qk, v_input), row_scales)
     torch.cuda.synchronize()
     for role in (0, 1):
         label = f"e4m3 scale rounding {'QK'[role]}"
@@ -1336,24 +1568,43 @@ def test_a2a(world_size, recipe, sequence, heads, blocks):
     # arithmetic, so there is no TFLOPS column.
     nbytes = 3 * sequence * heads * 128 * 2
     out, us = run_perftest(exchange, num_iters=20, use_cuda_event=True)
+    # Every rank passed the check, so every rank closes, as close() requires.
+    for op in keep if isinstance(keep, tuple) else (keep,):
+        op.close()
     del keep, exchange, out
     gc.collect()
     return {
         "gfx": _CTX.gfx,
+        "inbox": _CTX.inbox_memory,
         "a2a us": us,
         "a2a TB/s": nbytes / us / 1e6,
         "a2a err": _STATS.err,
     }
 
 
-def _run_rank(rank, world_size, port, recipes, sequences, heads_list, valid_kv_len):
+def _run_rank(
+    rank,
+    world_size,
+    port,
+    recipes,
+    sequences,
+    heads_list,
+    valid_kv_len,
+    inbox_memory,
+    extras,
+):
     _CTX.valid_kv_len = valid_kv_len
     os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "12G")
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    import mori.shmem as ms
-
     from aiter.ops.flydsl.attention_a2a_intranode import AttentionA2AIntraNodeOp
+    from aiter.ops.flydsl.comm_collectives_host_shared import resolve_inbox_flags
+
+    # Only the uncached (MoRI heap) path needs MoRI.
+    _CTX.inbox_memory = resolve_inbox_flags(inbox_memory, world_size)[1]
+    ms = None
+    if _CTX.inbox_memory == "uncached":
+        import mori.shmem as ms
 
     dist.init_process_group(
         "cpu:gloo,cuda:nccl",
@@ -1364,8 +1615,9 @@ def _run_rank(rank, world_size, port, recipes, sequences, heads_list, valid_kv_l
     )
     try:
         cpu_group = dist.new_group(backend="gloo")
-        torch._C._distributed_c10d._register_process_group("mori", cpu_group)
-        ms.shmem_torch_process_group_init("mori")
+        if ms is not None:
+            torch._C._distributed_c10d._register_process_group("mori", cpu_group)
+            ms.shmem_torch_process_group_init("mori")
         gfx = get_gfx()
         _CTX.rank, _CTX.device, _CTX.gfx = rank, device, gfx
         _CTX.cpu_group = cpu_group
@@ -1375,10 +1627,18 @@ def _run_rank(rank, world_size, port, recipes, sequences, heads_list, valid_kv_l
             else (torch.float8_e4m3fn, 448.0)
         )
         rows = []
-        _CTX.op_cls = functools.partial(AttentionA2AIntraNodeOp, group=cpu_group)
-        _check_valid_kv_rejections(rank, world_size, _CTX.op_cls)
-        _check_group_disagreement(rank, world_size, _CTX.op_cls)
-        _check_negative_construction(rank, world_size, _CTX.op_cls)
+        _CTX.op_cls = functools.partial(
+            AttentionA2AIntraNodeOp, group=cpu_group, inbox_memory=inbox_memory
+        )
+        if extras:
+            # API and failure checks (--full): rejected inputs, ranks that
+            # disagree, bad construction, outputs outliving the op, one rank
+            # failing to allocate.
+            _check_valid_kv_rejections(rank, world_size, _CTX.op_cls)
+            _check_group_disagreement(rank, world_size, _CTX.op_cls)
+            _check_negative_construction(rank, world_size, _CTX.op_cls)
+            _check_outputs_outlive_op(rank, world_size, device, _CTX.op_cls)
+            _check_rank_local_alloc_failure(rank, world_size, _CTX.op_cls)
         for recipe, sequence, heads in itertools.product(
             recipes, sequences, heads_list
         ):
@@ -1386,20 +1646,25 @@ def _run_rank(rank, world_size, port, recipes, sequences, heads_list, valid_kv_l
                 rows.append(
                     test_a2a(world_size, recipe, sequence, heads, _DEFAULT_BLOCKS)
                 )
-        # Forward-progress coverage: waits only read flags from an earlier
-        # launch, so a grid far beyond co-residency (256 CUs on gfx950) must
-        # still finish. One cheap case; skipped when the sweep excludes bf16.
-        if _OVERSUBSCRIBED_RECIPE in recipes and _supported(
-            _OVERSUBSCRIBED_RECIPE,
-            world_size,
-            sequences[0],
-            heads_list[0],
-            gfx,
-            sequences[0],
+        # Forward-progress coverage (--full): waits only read flags from an
+        # earlier launch, so a grid far beyond co-residency (256 CUs on gfx950)
+        # must still finish. One cheap case; skipped when the sweep excludes bf16.
+        if (
+            extras
+            and _OVERSUBSCRIBED_RECIPE in recipes
+            and _supported(
+                _OVERSUBSCRIBED_RECIPE,
+                world_size,
+                sequences[0],
+                heads_list[0],
+                gfx,
+                sequences[0],
+            )
         ):
             _CTX.op_cls = functools.partial(
                 AttentionA2AIntraNodeOp,
                 group=cpu_group,
+                inbox_memory=inbox_memory,
                 block_num=_OVERSUBSCRIBED_BLOCKS,
             )
             rows.append(
@@ -1414,12 +1679,15 @@ def _run_rank(rank, world_size, port, recipes, sequences, heads_list, valid_kv_l
         return rows, _STATS.checks
     finally:
         try:
-            ms.shmem_finalize()
+            if ms is not None:
+                ms.shmem_finalize()
         finally:
             dist.destroy_process_group()
 
 
-def _run_world(world_size, recipes, sequences, heads_list, valid_kv_len):
+def _run_world(
+    world_size, recipes, sequences, heads_list, valid_kv_len, inbox_memory, extras
+):
     visible = torch.cuda.device_count()
     if visible < world_size:
         aiter.logger.warning(
@@ -1431,7 +1699,17 @@ def _run_world(world_size, recipes, sequences, heads_list, valid_kv_len):
         results = pool.starmap(
             _run_rank,
             [
-                (rank, world_size, port, recipes, sequences, heads_list, valid_kv_len)
+                (
+                    rank,
+                    world_size,
+                    port,
+                    recipes,
+                    sequences,
+                    heads_list,
+                    valid_kv_len,
+                    inbox_memory,
+                    extras,
+                )
                 for rank in range(world_size)
             ],
         )
@@ -1441,16 +1719,10 @@ def _run_world(world_size, recipes, sequences, heads_list, valid_kv_len):
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="Attention intranode A2A correctness and timing",
+        description=__doc__,
     )
-    parser.add_argument(
-        "-w",
-        "--world-sizes",
-        type=int,
-        nargs="*",
-        choices=(2, 4, 8),
-        default=[2],
-        help="ranks per run",
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("-w", "--world-sizes")
     )
     parser.add_argument(
         "-r",
@@ -1466,21 +1738,30 @@ def main():
         "--sequences",
         type=int,
         nargs="*",
-        default=[1184, 1888, 1152, 1200],
-        help="per-rank sequence lengths (FP6-P %%32: 1184, 1888; %%64 control: 1152; e4m3_pc tile tail: 1200)",
+        default=None,
+        help="per-rank sequence lengths. Default: 1184; with --full, "
+        f"{SEQUENCES} (FP6-P %%32: 1184, 1888; %%64 control: 1152; e4m3_pc tile "
+        "tail: 1200)",
     )
     parser.add_argument(
         "--heads",
         type=int,
         nargs="*",
-        default=[8],
-        help="total head counts (Wan2.2 deploys 40)",
+        default=None,
+        help="total head counts (Wan2.2 deploys 40). Default: 40; with --full, 8 and 40",
     )
     parser.add_argument(
         "--valid-kv-len",
         type=int,
         default=None,
         help="compact K/V length for v4-consumer recipes; Q retains the padded length",
+    )
+    parser.add_argument(
+        "--inbox-memory",
+        choices=INBOX_MEMORY_MODES,
+        default="auto",
+        help="memory type of the peer-written buffers (auto: uncached on xGMI,\n"
+        "fine-grained on PCIe); only uncached needs MoRI",
     )
     args = parser.parse_args()
     if args.valid_kv_len is not None and any(
@@ -1490,13 +1771,37 @@ def main():
     if not torch.cuda.is_available() or get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("attention A2A needs gfx942 or gfx950; skipping")
         return 0
+    tps, _ = resolve_multigpu_args(args)
+    heads = args.heads or ([8, 40] if args.full else [40])
+    sequences = args.sequences or (SEQUENCES if args.full else SEQUENCES[:1])
     rows, checks = [], 0
-    for world_size in args.world_sizes:
+    for world_size in tps:
         world_rows, world_checks = _run_world(
-            world_size, args.recipes, args.sequences, args.heads, args.valid_kv_len
+            world_size,
+            args.recipes,
+            sequences,
+            heads,
+            args.valid_kv_len,
+            args.inbox_memory,
+            args.full,
         )
         rows += world_rows
         checks += world_checks
+    if args.full and args.inbox_memory == "auto":
+        # Force the fine-grained IPC buffers that "auto" picks on PCIe hosts, so an
+        # xGMI host covers that path too; one sequence and head count is enough.
+        for world_size in tps:
+            world_rows, world_checks = _run_world(
+                world_size,
+                args.recipes,
+                sequences[:1],
+                heads[:1],
+                args.valid_kv_len,
+                "finegrained",
+                True,
+            )
+            rows += world_rows
+            checks += world_checks
     df = pd.DataFrame(rows)
     aiter.logger.info(
         "attention A2A summary (markdown):\n%s", df.to_markdown(index=False)

@@ -12,10 +12,11 @@ TP2), for a large prefill. They replace the FlyDSL scatter gemm2
 output bits. They read stage 1's output and AITER's sort as they are, with no
 host sync (CUDA-graph safe).
 
-``fused_moe._mxfp4_a4w4_stage2_fw`` calls :func:`moe_stage2_mxfp4_t1` when
-``AITER_MXFP4_MOE_STAGE2_T1=1``. Calls outside the shape or the token range
-below, and atomic ``kernelName2`` picks, return False and AITER's own stage 2
-serves them.
+``_mxfp4_a4w4_stage2_fw`` (``aiter/moev2/segments/mxmoe.py``) calls
+:func:`moe_stage2_mxfp4_t1` when ``AITER_MXFP4_MOE_STAGE2_T1=1`` (read when
+``aiter/moev2/segments/flydsl.py`` is imported). Calls outside the shape or the
+token range below, and atomic ``kernelName2`` picks, return False and AITER's own
+stage 2 serves them.
 """
 
 import ctypes
