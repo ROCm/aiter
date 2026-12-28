@@ -5,9 +5,7 @@
 
 import functools
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr
 
 from aiter.jit.utils.chip_info import gfx1250_lds_residency
 from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
@@ -30,38 +28,24 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
 def build_shared_task(
     spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
 ):
-    """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb,experts) spec.
-
-    Occupancy validates the LDS budget; it does not change the supplied tile.
-    Gate/up weights interleave gate and up columns. All shared experts read
-    the same local input in original token order, bypassing dispatch.
-    The gate/up activation and MXFP8 quantization produce separate per-expert
-    activations. Down reads these activations and writes BF16.
-    M=0 denotes a runtime row count. Task indexing and expert strides always
-    use the supplied runtime rows. Returns (task, block, name, layout,
-    tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
-    """
-    m, n, k, tm, tn, tk, nb, experts = spec
+    """Build an inline task. Runtime rows determine expert strides and tile counts."""
+    n, k, tm, tn, tk, nb, experts = spec
     if tm == tn:
         m_warp = n_warp = 2
     if activation not in ("silu", "swiglu"):
         raise ValueError("inline shared tasks support only SiLU and SwiGLU")
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
-    if (
-        m < 0
-        or min(n, k, tm, tn, tk) <= 0
-        or not all(
-            (
-                nb >= 2,
-                tm % (16 * m_warp) == 0,
-                tn % (16 * n_warp) == 0,
-                tn % (64 if gate_up else 32) == 0,
-                n % tn == 0,
-                tk % 128 == 0,
-                k % 32 == 0,
-                nb <= shared_buffer_limit(k, tk, inline=True),
-            )
+    if min(n, k, tm, tn, tk) <= 0 or not all(
+        (
+            nb >= 2,
+            tm % (16 * m_warp) == 0,
+            tn % (16 * n_warp) == 0,
+            tn % (64 if gate_up else 32) == 0,
+            n % tn == 0,
+            tk % 128 == 0,
+            k % 32 == 0,
+            nb <= shared_buffer_limit(k, tk, inline=True),
         )
     ):
         raise ValueError("Invalid shared task shape or pipeline configuration")
@@ -92,7 +76,6 @@ def build_shared_task(
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2
 
-    @flyc.jit
     def task(
         arg_out: fx.Pointer,
         arg_a: fx.Pointer,
@@ -107,23 +90,21 @@ def build_shared_task(
         swiglu_limit: fx.Float32 = float("inf"),
     ):
         mt = (rows + tm - 1) // tm
-        expert = (
-            fx.Int64(0) if const_expr(experts == 1) else fx.Int64(task_id // (mt * nt))
-        )
-        tile = task_id if const_expr(experts == 1) else task_id % (mt * nt)
+        expert = fx.Int64(0) if experts == 1 else fx.Int64(task_id // (mt * nt))
+        tile = task_id if experts == 1 else task_id % (mt * nt)
         row_count = fx.Int64(rows)
         out = fx.recast_iter(fx.Int8, arg_out) + expert * (
             row_count * width * output_bytes
         )
         a = fx.recast_iter(fx.Int8, arg_a)
         sa = fx.recast_iter(fx.Int8, arg_sa)
-        if const_expr(not gate_up):
+        if not gate_up:
             a = a + expert * (row_count * k)
             sa = sa + expert * ((row_count * (k // 32) + 7) // 8 * 8)
         b = fx.recast_iter(fx.Int8, arg_b) + expert * (n * k)
         sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // 1024)
         sc = fx.recast_iter(fx.Int8, arg_sc)
-        if const_expr(gate_up):
+        if gate_up:
             sc = sc + expert * ((row_count * (width // 32) + 7) // 8 * 8)
         gemm(
             out,

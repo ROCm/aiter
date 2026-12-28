@@ -455,10 +455,11 @@ def test_mxscale_fused_splitk_workspace_layout():
 def test_shared_gate_up():
     """Exercise staged activation, odd expert strides and every shared tile."""
     from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
     from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-        run_shared_gate_up_gfx1250,
+        prepare_shared_gate_up_gfx1250,
     )
-    from aiter.ops.flydsl.shared_expert import SharedExperts
+    from aiter.ops.flydsl.shared_expert import SharedExperts, _activation_args
 
     m, h, inter = 65, 1024, 384
     device = "cuda"
@@ -486,17 +487,17 @@ def test_shared_gate_up():
     )
     # The down launch reuses all three candidates. S1F must still switch
     # gate/up tiles at both the token and available-worker boundaries.
-    assert [spec[3:6] for spec in shared.down_specs] == [
-        (128, 256, 256),
-        (64, 128, 256),
-        (32, 32, 256),
-    ]
+    assert {occ: spec[2:5] for occ, spec in shared.down_specs} == {
+        1: (128, 256, 256),
+        2: (64, 128, 256),
+        4: (32, 32, 256),
+    }
     threshold = 2 * (2 * inter // 64)
     for occupancy in (1, 2):
         regular = shared.gate_up_spec(occupancy, threshold - 1, tokens=64)
         assert regular is shared.gate_up_spec(occupancy, threshold, tokens=65)
         compact = shared.gate_up_spec(occupancy, threshold, tokens=64)
-        assert compact[3:6] == (64, 64, 256)
+        assert compact[2:5] == (64, 64, 256)
         assert compact is shared.gate_up_spec(occupancy, threshold + 1, tokens=1)
 
     # Integer operands and power-of-two scales keep the fp32 dot products exact.
@@ -530,12 +531,9 @@ def test_shared_gate_up():
         expected = (
             (values / exponent.exp2().unsqueeze(-1)).to(dtypes.fp8).float().flatten(-2)
         )
-        options = {
-            "activation": act,
-            "swiglu_limit": limit if act == ActivationType.Swiglu else 0.0,
-            "situ_beta": beta,
-            "situ_linear_beta": linear,
-        }
+        args = _activation_args(
+            act, limit if act == ActivationType.Swiglu else 0.0, beta, linear
+        )
         for tile in (
             (128, 256, 256, 3),
             (64, 128, 256, 3),
@@ -546,7 +544,7 @@ def test_shared_gate_up():
             shared.a2.view(torch.uint8).fill_(127)
             shared.a2_scale.zero_()
             for expert in range(2):
-                run_shared_gate_up_gfx1250(
+                launch = prepare_shared_gate_up_gfx1250(
                     x,
                     shared.w1[expert],
                     xs.view(dtypes.fp8_e8m0),
@@ -554,8 +552,8 @@ def test_shared_gate_up():
                     shared.a2[expert],
                     tile,
                     y_scale_out=shared.a2_scale[expert],
-                    **options,
                 )
+                launch(current_stream_arg(x.device), *args)
             assert torch.equal(shared.a2_scale, expected_scale), (act, tile)
             assert (
                 checkAllclose(
@@ -630,7 +628,10 @@ def _check_shared_gate_up_guards(shared):
         )
         with mock.patch.object(mx, "_run_compiled", side_effect=AssertionError(label)):
             try:
-                mx.run_shared_gate_up_gfx1250(**(valid | change))
+                if label in ("limit", "beta", "linear"):
+                    shared.forward(**change)
+                else:
+                    mx.prepare_shared_gate_up_gfx1250(**(valid | change))
             except refusal:
                 continue
             raise AssertionError(f"accepted invalid gate/up {label}")

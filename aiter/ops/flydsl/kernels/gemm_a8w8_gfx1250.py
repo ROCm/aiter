@@ -14,9 +14,11 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+from aiter.ops.flydsl.kernels.act import silu_clamped_mul_batch, swiglu_mul_batch
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     DS_WAIT_LIMIT,
     INST_PREFETCH,
+    batched_situv2,
     flush_lds_store,
     gemm_a8w8_k_pipe_valid,
     gemm_a8w8_use_quadrant,
@@ -24,6 +26,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     make_lds_copy_ops,
     pipeline_fence,
     prefetch_kernel_code,
+    situv2_consts,
     workgroup_barrier,
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
@@ -1321,11 +1324,6 @@ def build_gemm_a8w8_task(
                 if (r < mn_oob) and in_tile:
                     if const_expr(gate_up):
                         lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 64
-                        from aiter.ops.flydsl.kernels.act import (
-                            silu_clamped_mul_batch,
-                            swiglu_mul_batch,
-                        )
-
                         gates = [
                             fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
                             for e in range_constexpr(32)
@@ -1335,11 +1333,6 @@ def build_gemm_a8w8_task(
                             for e in range_constexpr(32)
                         ]
                         if const_expr(activation == "situv2"):
-                            from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
-                                batched_situv2,
-                                situv2_consts,
-                            )
-
                             # Match routed gfx1250 SiTUv2: bounded without clamp.
                             activated = batched_situv2(
                                 list(zip(gates, ups)),
@@ -1516,14 +1509,7 @@ def launch_shared_gate_up(
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
     tile_k: Constexpr[int],
-    m_warp: Constexpr[int],
-    n_warp: Constexpr[int],
-    out_is_f16: Constexpr[int],
     num_buffers: Constexpr[int],
-    cluster_m: Constexpr[int],
-    cluster_n: Constexpr[int],
-    is_mxscale: Constexpr[bool],
-    b_scale_32x32: Constexpr[bool],
     arg_scale_out: fx.Pointer,
     activation: Constexpr[str],
     swiglu_limit: fx.Float32,
@@ -1534,23 +1520,20 @@ def launch_shared_gate_up(
         tile_m=tile_m,
         tile_n=tile_n,
         tile_k=tile_k,
-        m_warp=m_warp,
-        n_warp=n_warp,
-        out_is_f16=out_is_f16,
+        m_warp=2,
+        n_warp=2,
+        out_is_f16=0,
         num_buffers=num_buffers,
-        cluster_m=cluster_m,
-        cluster_n=cluster_n,
-        is_mxscale=is_mxscale,
+        cluster_m=1,
+        cluster_n=1,
+        is_mxscale=True,
         block_size=32,
-        b_scale_32x32=b_scale_32x32,
+        b_scale_32x32=True,
         fuse_quant_out=True,
         gate_up=True,
         activation=activation,
     )
-    clustered = cluster_m > 1 or cluster_n > 1
     m_tiles = (i32_m + tile_m - 1) // tile_m
-    if clustered:
-        m_tiles = ((m_tiles + cluster_m - 1) // cluster_m) * cluster_m
     kernel(
         arg_c,
         arg_a,
@@ -1570,17 +1553,13 @@ def launch_shared_gate_up(
         swiglu_limit,
         situ_beta,
         situ_linear_beta,
-        value_attrs={
-            "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if clustered else None
-        },
     ).launch(
         grid=(m_tiles, (N + tile_n - 1) // tile_n, 1),
         block=(block, 1, 1),
         stream=stream,
-        cluster=(cluster_m, cluster_n, 1) if clustered else None,
     )
 
 
 launch_shared_gate_up.compile_hints["llvm_options"] = launch_gemm_a8w8.compile_hints[
     "llvm_options"
-]
+].copy()
