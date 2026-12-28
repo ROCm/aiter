@@ -820,6 +820,7 @@ a8w8 and a4w4 caches also declare `AITER_FLYDSL_INST_PREFETCH`, which
 | `gemm_a8w8_splitk_reduce_gfx1250` | the first two wrappers above | `(split_k, out_dtype, partial_dtype)` |
 | `gemm_a4w4_gfx1250`, `gemm_a4w4_256x256_gfx1250` | `a4w4_mxscale_bpreshuffle_gemm_gfx1250` | `specialization_key`: the launcher's constexprs |
 | `gemm_a16w16_gfx1250` | `gemm_a16w16_gfx1250.gemm_a16w16` | the compile config (`N`, `K`, tiles, dtypes, ...) |
+| `gemm_a16w16_main_gluon_gfx1250` | `gemm_a16w16_main_gluon_gfx1250.gemm_a16w16` | `aot_factory` + `.lazy`, keyed by captured `(M, N, K, torch.device)`; the device separates live handles only. N128/K512 supports M=1,2,4,8,16,32,64,128,256,320,384,448,512,1024; each full body and the dispatch configuration are declared sources |
 | `gemm_a16w16_tdm_gfx1250` | `gemm_a16w16_tdm` | `build_gemm_gfx1250`'s arguments; the device keys the launcher in memory only, one entry on disk serves every device |
 
 The a8w8 and a4w4 kernel launchers are module-level `@flyc.jit` functions that
