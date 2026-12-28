@@ -246,6 +246,13 @@ AOT_CACHES = {
         "sources": ("kernels/gemm_a4w4_256x256_gfx1250.py", *_GFX1250_A4W4_GEMM),
         "env": _GFX1250_GEMM_ENV,
     },
+    "gemm_a16w16_native_m64_gfx1250": {
+        "sources": (
+            "kernels/gemm_a16w16_native_m64_gfx1250.py",
+            "kernels/gemm_a16w16_native_m64_body_gfx1250.py",
+            "kernels/tensor_shim.py",
+        ),
+    },
     "gemm_a16w16_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_kernel_gfx1250.py",
