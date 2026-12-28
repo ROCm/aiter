@@ -74,6 +74,7 @@ DEFAULT_QUANTS = ("a8w4", "a4w4")
 DEFAULT_EXPERTS_PER_RANKS = (48, 52, 56)
 # Kimi-K3 deployment profile (EP8 / epr112, topk16, d3584 / i3072).  Added to
 # the default AOT job set so K3 serving never falls back to an online compile.
+# Kimi-K3.1-Pro has the same MoE and runs these kernels.
 K3_EXPERTS_PER_RANKS = (112,)
 K3_TOPK = 16
 K3_MODEL_DIM = 3584

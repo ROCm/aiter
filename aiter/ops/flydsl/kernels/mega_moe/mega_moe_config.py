@@ -50,6 +50,7 @@ K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 R1_FUSED_LAYOUT = (8, R1_MODEL_DIM, R1_INTER_DIM, 8 * R1_EXPERTS_PER_RANK, 8)
 R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
 # Kimi-K3: 896 experts (112 per rank at EP8), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
+# Kimi-K3.1-Pro has the same MoE (shapes, activation constants, MXFP4 weights): every K3 layout and tune here is its too.
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 K3_FUSED_LAYOUT = (8, K3_MODEL_DIM, K3_INTER_DIM, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
 K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM)
@@ -2844,7 +2845,7 @@ _K3_EP8_SMALL_KNOBS = {
 
 
 def _tune_kimi_k3_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 Kimi-K3 small-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4: the EP8
+    """EP8 Kimi-K3 / K3.1 small-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4: the EP8
     V4.1-Flash tune with _K3_EP8_SMALL_KNOBS."""
     config = _tune_v41_flash_ep8_small(config, bucket)
     return _with_bucket_knobs(config, _K3_EP8_SMALL_KNOBS.get(bucket))
@@ -2853,7 +2854,7 @@ def _tune_kimi_k3_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig
 def _tune_kimi_k3_ep8_large(
     config: MegaMoEConfig, expert_waves: int, bucket: int, quant: str
 ) -> MegaMoEConfig:
-    """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4
+    """EP8 Kimi-K3 / K3.1 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4
     (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its
     expert_waves) with the two-column xcd_n schedule (xcd_n2: K3's GEMM1 has 12 n-tiles), the leaner epilogues
     (_epi_tight), the claims taken ahead (claim_under, unit128_pre) and GEMM2 units without their padding row groups

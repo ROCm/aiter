@@ -75,7 +75,7 @@ class MegaMoEV2:
         takes every call. ``w1_scale`` is always
         ``shuffle_scale_a16w4(..., gate_up=True)``; see ``_check_w1_tags``.
 
-        ``act="situv2"`` requires ``situ_beta`` and ``situ_linear_beta``, the checkpoint's (Kimi-K3: 4 and 25);
+        ``act="situv2"`` requires ``situ_beta`` and ``situ_linear_beta``, the checkpoint's (Kimi-K3 / K3.1: 4 and 25);
         the other activations do not read them.
 
         ``m31_full_a4w4`` opts M3.1 EP8 into MXFP4 for both routed GEMMs,
