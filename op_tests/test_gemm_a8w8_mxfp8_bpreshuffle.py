@@ -455,10 +455,7 @@ def test_mxscale_fused_splitk_workspace_layout():
 def test_shared_gate_up():
     """Exercise staged activation, odd expert strides and every shared tile."""
     from aiter import ActivationType
-    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-        run_shared_gate_up_gfx1250,
-    )
-    from aiter.ops.flydsl.shared_expert import SharedExperts
+    from aiter.ops.flydsl import shared_expert
 
     m, h, inter = 65, 1024, 384
     device = "cuda"
@@ -476,7 +473,7 @@ def test_shared_gate_up():
     xs = scales((m, h // 32))
     w = operand((2, 2 * inter, h))
     ws = scales((2, 2 * inter // 32, h // 32))
-    shared = SharedExperts(
+    inputs = (
         x,
         xs,
         shuffle_weight(w, layout=(16, 16)),
@@ -484,6 +481,7 @@ def test_shared_gate_up():
         shuffle_weight(operand((2, h, inter)), layout=(16, 16)),
         scales((2, h // 32, inter // 32)),
     )
+    shared = shared_expert.SharedExperts(*inputs)
     # The down launch reuses all three candidates. S1F must still switch
     # gate/up tiles at both the token and available-worker boundaries.
     assert [spec[3:6] for spec in shared.down_specs] == [
@@ -543,19 +541,12 @@ def test_shared_gate_up():
             (64, 64, 256, 4),
             (64, 64, 128, 3),
         ):
+            with mock.patch.object(shared_expert, "_STANDALONE_TILE", tile):
+                shared = shared_expert.SharedExperts(*inputs)
             shared.a2.view(torch.uint8).fill_(127)
             shared.a2_scale.zero_()
-            for expert in range(2):
-                run_shared_gate_up_gfx1250(
-                    x,
-                    shared.w1[expert],
-                    xs.view(dtypes.fp8_e8m0),
-                    ws[expert].view(dtypes.fp8_e8m0),
-                    shared.a2[expert],
-                    tile,
-                    y_scale_out=shared.a2_scale[expert],
-                    **options,
-                )
+            with mock.patch.object(shared_expert, "gemm_a8w8_blockscale_bpreshuffle"):
+                shared.forward(**options)
             assert torch.equal(shared.a2_scale, expected_scale), (act, tile)
             assert (
                 checkAllclose(
@@ -630,7 +621,10 @@ def _check_shared_gate_up_guards(shared):
         )
         with mock.patch.object(mx, "_run_compiled", side_effect=AssertionError(label)):
             try:
-                mx.run_shared_gate_up_gfx1250(**(valid | change))
+                if label in ("limit", "beta", "linear"):
+                    shared.forward(**change)
+                else:
+                    mx.prepare_shared_gate_up_gfx1250(**(valid | change))
             except refusal:
                 continue
             raise AssertionError(f"accepted invalid gate/up {label}")

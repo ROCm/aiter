@@ -2283,8 +2283,8 @@ def _parse_args(argv=None):
     args = p.parse_args(argv)
     if args.moe_only and args.layers != 1:
         p.error("--moe_only requires --layers 1")
-    if any(count <= 0 for count in args.token_per_rank):
-        p.error("-tpr counts must be positive")
+    if min(args.token_per_rank) < 0 or not any(args.token_per_rank):
+        p.error("-tpr requires nonnegative counts and at least one token")
     if args.fp8_shared_experts < 0:
         p.error("--fp8_shared_experts must be >= 0")
     if args.fp8_shared_experts:

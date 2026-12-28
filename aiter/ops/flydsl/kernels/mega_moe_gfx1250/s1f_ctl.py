@@ -432,8 +432,7 @@ class _Stage1Fusion:
         self.ctl = None
         self.ticket_span = 0
         self.launches: dict = {}
-        self.precompiled = defaultdict(set)  # Local step keys per shared W1 shape.
-        self._synchronized = set()  # Common step keys across all ranks.
+        self.precompiled = defaultdict(set)
         self.layout_groups = None
         self._packed_sc = None
 
@@ -792,11 +791,7 @@ class _Stage1Fusion:
         return sorted(reps.values())
 
     def preload(self):
-        """Compile each reachable launch locally, without touching peer memory.
-
-        The first eager collective still runs on every rank. Keeping it separate
-        prevents a local compilation failure from changing the barrier order.
-        """
+        """Compile each reachable launch locally, without touching peer memory."""
         act = self.d.config.recipe.compute.activation
         if (
             not self.enabled
@@ -1052,6 +1047,7 @@ class _Stage1Fusion:
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
+        # EP ranks agree on the weight shape. Local token counts may differ.
         shape = shared_experts.w1.shape if shared_experts is not None else None
         precompiled = self.precompiled[shape]
         if not keys <= precompiled and not torch.cuda.is_current_stream_capturing():
@@ -1068,11 +1064,7 @@ class _Stage1Fusion:
                 launch_args,
                 shared_experts,
             )
-            # A local shape change can require compilation on just one rank.
-            # Only common step keys may introduce a collective.
-            if not keys <= self._synchronized:
-                self.d.res.arena._communicator.barrier()
-                self._synchronized.update(keys)
+            self.d.res.arena._communicator.barrier()
             precompiled.update(keys)
         launch = self._launcher(
             tile_m=align_m,

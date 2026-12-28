@@ -6,12 +6,18 @@
 import torch
 
 from aiter import dtypes
+from aiter.moev2.policy import normalize_mxfp4_activation_params
 from aiter.ops.enum import ActivationType
-from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
+from aiter.ops.flydsl.moe_common import (
+    DEFAULT_SITUV2_BETA,
+    DEFAULT_SITUV2_LINEAR_BETA,
+    get_flydsl_activation_name,
+)
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
 from .kernels.gemm_common_gfx1250 import shared_buffer_limit
-from .mxfp8_bpreshuffle_gemm_gfx1250 import run_shared_gate_up_gfx1250
+from .kernels.tensor_shim import current_stream_arg
+from .mxfp8_bpreshuffle_gemm_gfx1250 import prepare_shared_gate_up_gfx1250
 
 # S1F runs one or two CTAs per CU. Tiles are (M, N, K, buffers).
 _GATE_UP_TILES = {1: (128, 256, 256, 3), 2: (64, 128, 256, 3)}
@@ -67,7 +73,6 @@ class SharedExperts:
         )
         if (
             experts < 1
-            or m <= 0
             or output_hidden != hidden
             or hidden % 256
             or inter % 128
@@ -118,12 +123,20 @@ class SharedExperts:
         self._compact_workers = experts * (2 * inter // _COMPACT_UP_TILE[1])
 
         tm, tn, tk, nb = _STANDALONE_TILE
-        self._standalone_tile = (
-            tm,
-            tn,
-            tk,
-            min(nb, shared_buffer_limit(hidden, tk, inline=False)),
-        )
+        tile = (tm, tn, tk, min(nb, shared_buffer_limit(hidden, tk, inline=False)))
+        self._gate_up = [
+            prepare_shared_gate_up_gfx1250(
+                x,
+                w1[i],
+                x_scale.view(dtypes.fp8_e8m0),
+                w1_scale[i].view(dtypes.fp8_e8m0),
+                self.a2[i],
+                tile,
+                y_scale_out=self.a2_scale[i],
+            )
+            for i in range(experts)
+            if m
+        ]
 
     def gate_up_spec(self, occupancy: int, workers: int, tokens: int) -> tuple:
         """Warm-up and live launches select the same tile for a given token count."""
@@ -147,20 +160,20 @@ class SharedExperts:
         or SwiGLU. SwiGLU defaults to limit 7; SiTUv2 uses runtime betas
         (default 4 and 25) without clamping.
         """
-        for expert in range(self.output.shape[0]):
-            run_shared_gate_up_gfx1250(
-                self.x,
-                self.w1[expert],
-                self.x_scale.view(dtypes.fp8_e8m0),
-                self.w1_scale[expert].view(dtypes.fp8_e8m0),
-                self.a2[expert],
-                self._standalone_tile,
-                y_scale_out=self.a2_scale[expert],
-                swiglu_limit=swiglu_limit,
-                activation=activation,
-                situ_beta=situ_beta,
-                situ_linear_beta=situ_linear_beta,
-            )
+        limit = float(swiglu_limit)
+        if not limit >= 0:
+            raise ValueError("swiglu_limit must be nonnegative")
+        activation = ActivationType(activation)
+        act = get_flydsl_activation_name(activation)
+        beta, linear_beta, _ = normalize_mxfp4_activation_params(
+            activation, situ_beta, situ_linear_beta, limit
+        )
+        limit = limit or (7.0 if act == "swiglu" else float("inf"))
+        if not self._gate_up:
+            return self.output
+        stream = current_stream_arg(self.x.device)
+        for expert, gate_up in enumerate(self._gate_up):
+            gate_up(stream, act, limit, beta, linear_beta)
             gemm_a8w8_blockscale_bpreshuffle(
                 self.a2[expert],
                 self.w2[expert],

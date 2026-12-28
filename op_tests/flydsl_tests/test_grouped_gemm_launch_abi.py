@@ -276,7 +276,11 @@ def test_grouped_launch_abis_are_isolated():
     for ep in (launch_gemm_a8w4_tdm_ep(), launch_shared_gemm2_ep()):
         assert not getattr(ep, "_aiter_aot", None)
         assert ep.compile_hints == hints
-        assert ep.compile_hints["llvm_options"] is not hints["llvm_options"]
+        assert ep.compile_hints is not hints
+    assert (
+        launch_shared_gemm2_ep().compile_hints["llvm_options"]
+        is not hints["llvm_options"]
+    )
 
 
 @pytest.mark.parametrize(

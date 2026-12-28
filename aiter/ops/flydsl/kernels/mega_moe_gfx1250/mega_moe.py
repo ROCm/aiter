@@ -340,14 +340,12 @@ class MegaMoEGfx1250:
 
         ``recv_token_bound`` caps how many recv slots the GEMM is shown. Dispatch
         always fills a world_size*max_tokens_per_rank arena, so a caller that
-        knows a tighter static bound (e.g. the global input token count before
-        top-k expansion) can shrink the GEMM's grid with it. It must be a Python int
+        knows a tighter static bound (e.g. graph_bs*topk*world_size for a uniform
+        decode batch) can shrink the GEMM's grid with it. It must be a python int
         so the shape stays static under graph capture, and must not cut below the
         received count -- the kernels skip the tail past the device-side count on
         their own. Every rank must pass the same bound: on the compact dispatch
         it picks the row alignment all senders lay their rows out with.
-        For unequal local token counts, use their global sum, not this rank's
-        count times world_size. Omitting the bound uses the common arena capacity.
 
         ``next_topk_ids`` (and optional ``next_recv_token_bound``) issue the next
         layer's compact plan right after this dispatch, on the same stream (the
@@ -371,21 +369,13 @@ class MegaMoEGfx1250:
         the current stream just before the combine: its producer may run on a
         side stream beside the dispatch and the expert GEMMs.
 
-        ``shared_experts`` runs prepared local MXFP8 gate/up in S1F and
-        down alongside GEMM2, then adds each shared output in combine.
-        It requires fused scatter; pass neither shared_add nor
-        shared_ready. Its input/scales describe the local hidden_states in
-        original token order and bypass dispatch. Fused shared down supports
-        regular and persistent GEMM2 grids with k_waves=1. Persistent workers
-        finish their routed tiles, retire pending stores, then process local
-        shared tiles using the same LDS arena. Shared experts use the same S1F
-        eligibility as routed-only execution, without a separate token limit.
-        Shared tiles follow the routed configuration selected by that common
-        receive bound; local shared input M only determines the local work size.
-        If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
-        before combine, using the same prepared inputs and output buffers.
-        Shared experts use the recipe's activation and swiglu_limit, including
-        clamped SiLU and SwiGLU in S1F. Shared SiTUv2 uses the routed betas.
+        For each step all EP ranks must either omit ``shared_experts`` or
+        supply matching shared weight shapes, even on ranks with zero tokens.
+        Local MXFP8 inputs bypass dispatch. S1F runs gate/up and GEMM2 runs
+        down when eligible. Otherwise standalone A8W8 runs both projections
+        before combine. Both paths require fused scatter, use the routed
+        activation parameters and exclude ``shared_add`` and ``shared_ready``.
+
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
