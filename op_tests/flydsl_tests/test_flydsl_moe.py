@@ -1453,7 +1453,7 @@ def test_flydsl_situv2_a8w4_kimi_csv_mxmoe_e2e():
 
     torch.set_default_device("cuda")
     torch.manual_seed(23)
-    token, model_dim, inter_dim, E, topk = 2048, 3584, 384, 896, 16
+    token, model_dim, inter_dim, E, topk = 4096, 3584, 384, 896, 16
     beta, linear_beta = 4.0, 25.0
 
     # Confirm the CSV resolves to the tuned 64x256x256 FP8-out stage1 kernel.
