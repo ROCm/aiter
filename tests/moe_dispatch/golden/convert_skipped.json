@@ -1,9 +1,4 @@
 {
- "model_configs/dsv4_fp8fp4_tuned_fmoe.csv": {
-  "a8w4: dispatch declines the row: no segments run kernelName1=flydsl_mxmoe_g1_a8w4_32x256x256_nt_fp8out_xcd4, kernelName2=opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm32_rbn3584 (cells kept)": 1,
-  "a8w4: dispatch declines the row: no segments run kernelName1=flydsl_mxmoe_g1_a8w4_64x256x256_fp8out_xcd2, kernelName2=opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3072 (cells kept)": 2,
-  "a8w4: dispatch declines the row: no segments run kernelName1=flydsl_mxmoe_g1_a8w4_64x256x256_fp8out_xcd2, kernelName2=opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3584 (cells kept)": 1
- },
  "model_configs/gptoss_fp8fp4_tuned_fmoe.csv": {
   "a8w4: dispatch declines the row: no segments run kernelName1=cktile_a8w4_bm32, kernelName2=cktile_a8w4_bm32 (cells kept) (a replaced row)": 14
  }

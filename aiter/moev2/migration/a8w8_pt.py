@@ -8,7 +8,7 @@ gfx950: ASM stage 1 has no gfx1201 kernels) with Silu, Gelu, Swiglu or GeluTanh,
 gate-only fp8 weights on gfx950 with Relu2 and without doweight_stage1 (CK, #9185);
 separated gate/up, padding (ignored: the padded weights are zero), no bias, beta or
 linear_beta, scatter, caller-chosen activation dtypes, HERD routing, deterministic mode
-or registered presort, outside AITER_ONLINE_TUNE. Today fp8 resolves to CK 2-stage
+or registered presort. Today fp8 resolves to CK 2-stage
 (default and most tuned rows), ASM stage 1 + CK stage 2, or the FlyDSL gfx942 whole
 graph; int8 to ASM stage 1 + CK stage 2 (default and tuned) or CK 2-stage (tuned). Any
 other tuned row is declined back to the legacy code, and so is a call whose second

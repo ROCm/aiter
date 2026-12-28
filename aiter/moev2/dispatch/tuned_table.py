@@ -44,10 +44,11 @@ v2 does not read legacy's `AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE` or
 `AITER_CONFIG_FMOE_STAGE2_FP8`: while one the legacy code reads for a call is set
 (`envs.legacy_tuned_tables`: for a call that names the FHMoE table only the FHMoE one;
 the stage-2 FP8 one while AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1), or
-a converted copy it would read is stale, the legacy entry points take the call back
-(`paths.route_to_v2`). A caller that has no legacy code to hand back to (`MoeEngine`,
-`aiter.moev2.api`) reads, for such a group of tables, the files the legacy code reads
-instead (`_live`).
+under AITER_SELECT=power a power table has no current v2 copy (`stale_power`), the
+legacy entry points raise for a call v2 takes; while a converted shipped copy it would
+read is stale, they take the call back (`paths.route_to_v2`). A caller that runs v2
+without them (`MoeEngine`, `aiter.moev2.api`) reads, for such a group of tables, the
+files the legacy code reads instead (`_live`).
 """
 
 import csv
@@ -721,6 +722,17 @@ def _listed(group) -> tuple:
     return listed
 
 
+def _read_groups(swiglu_limit, fhmoe) -> list:
+    """The groups of tables v2 reads for a call (`stale`)."""
+    files, mode = envs.tuned_table()
+    groups = [] if files and mode == "replace" else [FHMOE if fhmoe else MAIN]
+    if not fhmoe and stage2_fp8_read():
+        groups.append(STAGE2_FP8)
+    if swiglu_limit:
+        groups.append(SWIGLU_LIMIT)
+    return groups
+
+
 def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     """Each legacy file whose converted copy v2 would read is stale, with why (empty:
     none): the main tables, or for a call that names the FHMoE table (`fhmoe`) that
@@ -728,14 +740,27 @@ def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for such a call, the stage-2
     FP8 tables and theirs while legacy reads them (`stage2_fp8_read`); the swiglu_limit
     tables and theirs for a call that reads them (`swiglu_limit`: a `limit_tag`)."""
-    files, mode = envs.tuned_table()
-    group = FHMOE if fhmoe else MAIN
-    found = () if files and mode == "replace" else _group(group)[1] + _power(group)[1]
-    if not fhmoe and stage2_fp8_read():
-        found += _group(STAGE2_FP8)[1] + _power(STAGE2_FP8)[1]
-    if swiglu_limit:
-        found += _group(SWIGLU_LIMIT)[1] + _power(SWIGLU_LIMIT)[1]
-    return found
+    return tuple(
+        why
+        for group in _read_groups(swiglu_limit, fhmoe)
+        for why in _group(group)[1] + _power(group)[1]
+    )
+
+
+def stale_power(swiglu_limit=False, fhmoe=False) -> tuple:
+    """The power tables of `stale`: each legacy power table v2 would read under
+    AITER_SELECT=power without a current v2 copy, with why."""
+    return tuple(
+        why for group in _read_groups(swiglu_limit, fhmoe) for why in _power(group)[1]
+    )
+
+
+def power_stale_message(stale) -> str:
+    """Why v2 cannot read the power tables `stale` (`stale_power`)."""
+    return (
+        f"the power tables {', '.join(stale)} have no current v2 copy; convert "
+        f"them with {power.COMMAND} (the MoE tuner does after a power tune)"
+    )
 
 
 # The legacy variables naming each group's files.
@@ -751,8 +776,9 @@ def _live(group) -> tuple:
     """Why v2 reads the files the legacy code reads for a group of tables
     (`_live_tables`) instead of its converted copies (empty: it does not): a legacy
     variable naming them is set, or a copy, or a power copy under AITER_SELECT=power,
-    is stale. `paths.route_to_v2` hands such calls back to the legacy code, so only
-    callers that cannot (`MoeEngine`, `aiter.moev2.api`) read them."""
+    is stale. `paths.route_to_v2` raises for such calls or hands them back to the
+    legacy code, so only callers that run v2 without it (`MoeEngine`,
+    `aiter.moev2.api`) read them."""
     named = tuple(
         f"{n} set" for n in _GROUP_VARIABLES[group] if os.environ.get(n, "").strip()
     )
@@ -841,10 +867,7 @@ def _power_tables(group) -> dict:
     """`_power`'s tables; raises when one is stale."""
     tables, stale, _ = _power(group)
     if stale:
-        raise ValueError(
-            f"the power tables {', '.join(stale)} have no current v2 copy; convert "
-            f"them with {power.COMMAND} (the MoE tuner does after a power tune)"
-        )
+        raise ValueError(power_stale_message(stale))
     return tables
 
 
@@ -1132,14 +1155,31 @@ def _dedicated(problem) -> bool:
     return problem.extras.get("tuned_table") is not None
 
 
+@cached
+def _online() -> dict:
+    """`{"table": Table}`: the legacy main table as `read_online` last read it after an
+    online tune, else empty; a new one after `tuned.clear_cache()`."""
+    return {}
+
+
+def read_online(path) -> None:
+    """Read the legacy table `path` an online tune wrote into (`online.tune`): `lookup`
+    looks a problem without a dedicated table up in it after the other tables, as
+    legacy, which reads it again after a tune, finds the rows the tunes added."""
+    _online()["table"] = _legacy_table(path, _header(path))
+
+
 def lookup(problem) -> Found:
     """`problem`'s rows in the tables as one table (`_merged_cells`; the user's row of a
-    key wins in override mode), with the tuner's rows of the first table that has any
-    for the exact key. The tuner's rows are not looked up for a problem with a
-    collective or a tail (the tuner tunes neither) and leave out comm_fused rows.
-    Raises when a table cannot be read."""
+    key wins in override mode; the table online tunes wrote into last, `read_online`),
+    with the tuner's rows of the first table that has any for the exact key. The tuner's
+    rows are not looked up for a problem with a collective or a tail (the tuner tunes
+    neither) and leave out comm_fused rows. Raises when a table cannot be read."""
     key = tuned_plans.key_values(problem)
     tables = _active(_dedicated(problem))
+    online = _online().get("table")
+    if online is not None and not _dedicated(problem):
+        tables += (online,)
     tuner = ()
     if problem.parallel is None and problem.tail is None:
         for table in tables:

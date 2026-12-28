@@ -4,9 +4,9 @@
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950
 and gfx942 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu,
-Swiglu or SiTUv2, separated or interleaved gate/up (separated only on gfx942), outside
-AITER_ONLINE_TUNE, without global scales, scatter, HERD routing, deterministic mode or
-registered presort, with num_local_tokens, and caller activation scales only as fp8
+Swiglu or SiTUv2, separated or interleaved gate/up (separated only on gfx942), without
+global scales, scatter, HERD routing, deterministic mode or registered presort, with
+num_local_tokens, and caller activation scales only as fp8
 activations with their a1_scale (`local.per_1x32_scale_ignored`). On gfx950 these
 resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu), or
 a tuned FlyDSL, MXMOE or Opus row
@@ -64,7 +64,7 @@ from ..segments.mxfp4 import (
     mxfp4,
     mxfp8,
 )
-from ..segments.opus import OpusGemm1, OpusGemm1Layout, OpusGemm2
+from ..segments.opus import OpusGemm1, OpusGemm1Layout, OpusGemm2, OpusGemm2Mxmoe
 from ..segments.quant import QuantA1, QuantInter
 from ..segments.sort import Sort, SortAux
 from . import local
@@ -95,6 +95,7 @@ SEGMENTS = (
     FlydslLayoutGemm2Scatter(),
     MxmoeGemm2(),
     OpusGemm2(),
+    OpusGemm2Mxmoe(),
     AsmFmoe1Stage(),
 )
 

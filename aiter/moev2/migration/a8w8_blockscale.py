@@ -6,8 +6,8 @@ Claims `fused_moe_` calls with `QuantType.per_1x128` or `per_128x128` (which the
 code remaps to `per_1x128`) and g1u1 fp8 weights (the arch's fp8) on gfx942, gfx950 and
 gfx1201, Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: the padded
 weights are zero), no bias, scatter, caller-chosen activation dtypes, beta or
-linear_beta, HERD routing, deterministic mode or registered presort, outside
-AITER_ONLINE_TUNE. Today these resolve to 1-stage ASM `fmoe_fp8_blockscale_g1u1`
+linear_beta, HERD routing, deterministic mode or registered presort. Today these
+resolve to 1-stage ASM `fmoe_fp8_blockscale_g1u1`
 (default, in its region), CK 2-stage (default elsewhere, with the 1x128 block_m and
 split-K; most tuned rows), ASM stage 1 + CK stage 2, a tuned 1-stage row (FLAT too) or
 the FlyDSL gfx942 whole graph (tuned rows, with legacy's fallback to the CK block-scale

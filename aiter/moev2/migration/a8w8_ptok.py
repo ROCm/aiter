@@ -7,8 +7,8 @@ arch's fp8, g1u1), int8 (g1u1 or g1u0, without doweight_stage1, which no ASM sta
 runs; not on gfx1201, where the ASM kernels do not exist), or int4 packed in `uint32`
 (g1u1, with fp8 activations); Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding
 (ignored: the padded weights are zero), no bias, scatter, caller-chosen activation
-dtypes, beta or linear_beta, HERD routing, deterministic mode or registered presort,
-outside AITER_ONLINE_TUNE. Today fp8 resolves to 1-stage ASM `fmoe` or CK 2-stage
+dtypes, beta or linear_beta, HERD routing, deterministic mode or registered presort.
+Today fp8 resolves to 1-stage ASM `fmoe` or CK 2-stage
 (default; most tuned rows), ASM stage 1 + CK stage 2, or the FlyDSL gfx942 whole graph;
 g1u1 int8 to 1-stage ASM `fmoe` or ASM stage 1 + CK stage 2 (default) or CK 2-stage
 (tuned); int4 to CK 2-stage; g1u0 int8 to 1-stage ASM `fmoe_int8_g1u0` (gfx942, more

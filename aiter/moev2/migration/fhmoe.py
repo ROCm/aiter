@@ -3,7 +3,7 @@
 """Path `fhmoe`: FHMoE, the shared expert computed as the last routed row (`aiter.fhmoe`).
 
 Claims `fhmoe_` calls (the legacy `fused_moe` sends calls with shared-expert tensors
-there) on gfx950 outside AITER_ONLINE_TUNE and with no registered presort, except the
+there) on gfx950 with no registered presort, except the
 interleaved MXFP4 calls legacy's grouped gfx1250 branch takes and calls with activation
 scales, `num_local_tokens` or `doweight_stage1`, which no FHMoE stage takes. `run` follows `fhmoe_`:
 the contract checks, the activation format from the gate layout (fp8 interleaved, fp4
@@ -30,7 +30,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import paths
-from ..dispatch import overrides, tuned, tuned_table
+from ..dispatch import tuned, tuned_table
 from ..segments.flydsl import (
     _flydsl_route_output_nbytes,
     _stage2_runtime_uses_route_reduce,
@@ -86,8 +86,6 @@ _PROBE_ERRORS = (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueE
 
 def why_not(call):
     """Why this path does not claim the `fhmoe_` call, or None if it does."""
-    if overrides.online_tune():
-        return "AITER_ONLINE_TUNE=1"
     if local.presort_registered():
         return "a registered presort"
     arch = get_gfx_runtime()

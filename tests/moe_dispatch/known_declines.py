@@ -213,23 +213,6 @@ KNOWN = (
         triage="port",
     ),
     Known(
-        "padded a8w4 keys on Opus rows (1h.2)",
-        frozenset({"a8w4"}),
-        r"^no segments run kernelName1=\S+, kernelName2=opus_moe2_",
-        _padded,
-        "the Opus stages declare a8w4 caps without padding, which legacy passes to "
-        "the Opus kernels; not ported",
-        triage="port",
-    ),
-    Known(
-        "MXMOE a8w4 stage 1 with an Opus stage 2 (5.103)",
-        frozenset({"a8w4"}),
-        r"^no segments run kernelName1=flydsl_mxmoe_g1_a8w4_\S+, kernelName2=opus_moe2_",
-        lambda p: True,
-        "upstream dsv4 rows pair the two; no v2 plan joins them; not ported",
-        triage="port",
-    ),
-    Known(
         "1-stage rows for calls the 1-stage kernels cannot serve (5.101)",
         frozenset({"a4w4", "a16w4", "a8w4", "a8w8_ptok", "a8w8_blockscale"}),
         r"^no segment runs 1-stage ",

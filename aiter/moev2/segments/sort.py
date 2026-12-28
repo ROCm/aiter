@@ -1290,12 +1290,18 @@ class SortAux(Sort):
         kernel_name2 = stage2_kwargs.get("kernelName2") or stage2_kwargs.get(
             "kernelName", ""
         )
-        g2 = parse_g2_kname_any(kernel_name2)
-        if c["expert_mask"] is not None and not g2["v2"]:
+        is_opus = run.stage2_func is _opus_a8w4.opus_a8w4_stage2_wrapper
+        g2 = None if is_opus else parse_g2_kname_any(kernel_name2)
+        if c["expert_mask"] is not None and (is_opus or not g2["v2"]):
             raise NotImplementedError(
                 f"MXMOE GEMM2 {kernel_name2!r} does not support expert-parallel; "
                 "use a flydsl_moe2_layout_ GEMM2."
             )
+        atomic = (
+            not _opus_a8w4.stage2_uses_route_reduce(metadata.stage2)
+            if is_opus
+            else g2["atomic"]
+        )
         route_reduce, local_topk_ids = call_params(run)
         sorting_ret = self.run(
             c["topk_ids"],
@@ -1307,7 +1313,7 @@ class SortAux(Sort):
             c["expert_mask"],
             c["num_local_tokens"],
             output_aux=metadata.output_aux,
-            accumulate=g2["atomic"] and not route_reduce,
+            accumulate=atomic and not route_reduce,
             output=c["output"],
             return_local_topk_ids=local_topk_ids,
         )

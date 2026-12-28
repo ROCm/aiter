@@ -30,6 +30,7 @@ from aiter.ops.flydsl.moe_common import (
     _mxfp4_intermediate_enabled,
 )
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
+from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..problem import GROUP_1X32
@@ -62,7 +63,7 @@ from ..segments.whole_graph import (
     gfx942_blockscale,
     resolve_fused_moe_impl,
 )
-from . import kernel_names, overrides, ranking, tuned_table
+from . import kernel_names, online, overrides, ranking, tuned_table
 from .buf import CALL_INPUT
 from .ops import Op, chain
 from .plan import MoePlan, SegmentChoice
@@ -318,6 +319,11 @@ def _selected(problem, logs, found=None):
             )
             logs.append((INFO, line))
             selected = tuned_table.Found(cells=fp8_cfg, tier=fp8_tier, exact=True)
+    if selected.cells is None and overrides.online_tune():
+        online.tune(problem)
+        selected = tuned_table.lookup(problem)
+        if selected.cells is None:
+            logs.append((WARNING, f"Fmoe tuning not support for {keys}"))
     pad = problem.layout.intermediate_pad
     if (
         selected.cells is None
@@ -659,6 +665,22 @@ def _two_stage_plan(
         **fields,
     )
     return plan, metadata
+
+
+def _bypassed_row_route(cfg, structure) -> dict:
+    """The route bucket fields legacy adds to a plan it builds without tuned row `cfg`
+    (AITER_BYPASS_TUNE_CONFIG keeps the row past its checks) when the row names an Opus
+    a8w4 stage 2: to its 1-stage, CK and ASM plans, not to the others (CK-Tile, the
+    FlyDSL heuristic)."""
+    if not _opus_a8w4.is_opus_a8w4_stage2_kernel(cfg.get("kernelName2", "")):
+        return {}
+    gemm1 = next((s for s in structure if _stage1(s)), None)
+    if _one_stage(structure) is None and not (
+        gemm1 is not None
+        and {kernel_names.CK2STAGES, kernel_names.ASM} & set(gemm1.prefixes)
+    ):
+        return {}
+    return _opus_a8w4.route_bucket_metadata(cfg)
 
 
 def _require_shuffled_ck_fp8(problem, logs, explain, emit):
@@ -1100,6 +1122,8 @@ def _resolve(
         if isinstance(built, str):
             return declined(f"the chosen kernels disagree: {built}")
         plan, metadata = built
+        if source == "override":
+            metadata = replace(metadata, **_bypassed_row_route(cfg, structure))
         note(f"selected {plan.describe()}")
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
     gemm1 = next(s for s in structure if _stage1(s))
@@ -1140,6 +1164,8 @@ def _resolve(
     if isinstance(built, str):
         return declined(f"the chosen kernels disagree: {built}")
     plan, metadata = built
+    if source == "override":
+        metadata = replace(metadata, **_bypassed_row_route(cfg, structure))
     note(f"selected {plan.describe()}")
     return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
 

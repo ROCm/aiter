@@ -37,6 +37,7 @@ from aiter.ops.flydsl.mxfp4_kname import (
     parse_flydsl_v2_gemm2_kernel,
     parse_g2_kname_any,
 )
+from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import CALL_INPUT, Buf
@@ -75,6 +76,7 @@ from .mxmoe import (
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2_fw,
     _mxmoe_gemm2_sort_block_m,
+    _mxmoe_opus_cfg_unsupported,
 )
 from .sort import Sorted, _sorted, unsorted_routes
 from .stage import Stage1, Stage2
@@ -447,6 +449,35 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
         )
     elif p.extras.get("exclude_mxmoe"):
         reason = "excluded for this invocation"
+    elif _opus_a8w4.is_opus_a8w4_stage2_kernel(kn2):
+        reason = (
+            _mxmoe_opus_cfg_unsupported(
+                parsed_g1,
+                kn2,
+                row,
+                gfx=p.arch,
+                model_dim=s.model_dim,
+                inter_dim=s.inter_dim,
+                expert=s.experts,
+                topk=s.topk,
+                dtype=p.out_dtype,
+                q_dtype_a=p.act_in.dtype,
+                q_dtype_w=p.w1.dtype,
+                q_type=p.quant_type,
+                use_g1u1=p.layout.g1u1,
+                doweight_stage1="doweight_stage1" in p.features,
+                gate_mode=GateMode(p.gate_mode),
+                hidden_pad=p.layout.hidden_pad,
+                intermediate_pad=p.layout.intermediate_pad,
+                is_ep=p.is_ep,
+                has_stage2_bias="bias2" in p.features,
+                q_dtype_a2=None if p.inter is None else p.inter.dtype,
+                input_dtype=p.in_dtype,
+                has_stage2_scatter="scatter" in p.features,
+                has_num_local_tokens="num_local_tokens" in p.features,
+            )
+            or None
+        )
     elif parsed_g1["inline_quant"] and p.in_dtype not in (None, dtypes.bf16):
         reason = f"inline GEMM1 reads BF16 and cannot accept {p.in_dtype} input"
     elif not (

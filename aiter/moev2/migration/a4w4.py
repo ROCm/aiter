@@ -4,7 +4,7 @@
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950
 whose activations are fp4 (the `policy.py` choice or `quant_dtype_a`), Silu, Gelu,
-Swiglu or SiTUv2, separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without
+Swiglu or SiTUv2, separated or interleaved gate/up, without
 global scales, scatter, HERD routing, deterministic mode or registered presort; an fp8
 `quant_dtype_a2` renames an fp4 FlyDSL layout stage 2 to its fp8 twin, with
 num_local_tokens, and caller activation scales only as fp4 activations with their

@@ -38,8 +38,10 @@ from ..segments.flydsl import _flydsl_stage2_fp8_enabled, _mxfp4_intermediate_en
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
+    _is_mxmoe_opus_metadata,
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_inline_sort_unsupported,
+    _mxmoe_opus_call_unsupported,
 )
 from ..segments.opus import _opus_stage2_fp8_enabled
 from ..segments.small_m import small_m_inputs
@@ -186,7 +188,7 @@ def why_not(
     Cheap checks on the arguments; `run` may still decline a claimed call. Claimed: a
     quant type in `quant_types` (and the same `quant_type_a`, if given), an activation
     in `activations` and a gate mode in `gate_modes`, no global scales, scatter, HERD
-    routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE, on
+    routing, deterministic mode or registered presort, on
     `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not relaid for the gfx942
     a8w4 kernels (unless `gfx942_relaid`, on gfx942), and, unless `g1u0`, `w1`
     holding gate and up (g1u1); int8 weights only without doweight_stage1; per_1x32
@@ -199,8 +201,6 @@ def why_not(
     share a weight format split it by activation format). A `quant_dtype_a2` is taken
     everywhere and, as in legacy, read only by the segments that honor it.
     """
-    if overrides.online_tune():
-        return "AITER_ONLINE_TUNE=1"
     if call["herd_topk"]:
         return "HERD routing (herd_topk)"
     if call["deterministic"]:
@@ -438,6 +438,23 @@ def _mxmoe_block_overridden(metadata, block_size_M):
             f"block_size_M={block_size_M} differs from configured BM={metadata.block_m}"
         )
     return None
+
+
+def _mxmoe_opus_unsupported(metadata, c, block_size_M) -> str:
+    """Why the MXMOE stage 1 with an Opus stage 2 of `metadata` cannot run the
+    prepared call `c` (legacy's first MXFP4 fallback for these rows), or ""; raises
+    where legacy does."""
+    return _mxmoe_opus_call_unsupported(
+        metadata,
+        c["hidden_states"],
+        c["w1"],
+        c["w2"],
+        c["w1_scale"],
+        c["w2_scale"],
+        c["a1_scale"],
+        c["topk_ids"],
+        block_size_M=block_size_M,
+    )
 
 
 def _inline_sort_unsupported(metadata, c, block_size_M) -> str:
@@ -766,7 +783,10 @@ class LocalDispatch:
         if c.quant_type != QuantType.per_1x32:
             return None
         metadata, block_size_M = resolution.metadata, c.block_size_M
-        reason = _mxmoe_block_overridden(metadata, block_size_M)
+        if _is_mxmoe_opus_metadata(metadata):
+            reason = _mxmoe_opus_unsupported(metadata, c, block_size_M) or None
+        else:
+            reason = _mxmoe_block_overridden(metadata, block_size_M)
         if reason is None and _is_mxfp4_inline_sort(metadata):
             reason = _inline_sort_unsupported(metadata, c, block_size_M) or None
         return reason
@@ -793,7 +813,7 @@ class LocalDispatch:
             if not fallback_kwargs["_exclude_mxmoe"]:
                 continue
             block_m = dispatched[0].metadata.block_m
-            if int(block_m) != int(c.block_size_M):
+            if c.block_size_M is not None and int(block_m) != int(c.block_size_M):
                 raise NotImplementedError(
                     f"No fallback backend supports block_size_M={c.block_size_M}; "
                     f"resolved backend requires block_m={block_m}"
@@ -812,9 +832,10 @@ class LocalDispatch:
         self, args, kwargs_items, arch, cu_num, token, block_size_M, cells=None
     ):
         """`_fused_moe_impl`'s second resolutions, in its order, as `(kwargs, warning)`
-        pairs: an MXMOE row whose block size the caller (`block_size_M`) overrides,
-        then a tuned inline-sort row this call cannot run, are discarded and the key
-        resolved again. `warning(c)` gives the line to log for the prepared call, or ""
+        pairs: an MXMOE row with an Opus stage 2 this call cannot run, or else one
+        whose block size the caller (`block_size_M`) overrides, then a tuned
+        inline-sort row this call cannot run, are discarded and the key resolved again.
+        `warning(c)` gives the line to log for the prepared call, or ""
         where the row runs after all; `run` calls it after the first lookup has logged,
         as legacy checks then.
 
@@ -828,6 +849,25 @@ class LocalDispatch:
         if first is None or first is paths.DECLINED:
             return ()
         metadata = first.metadata
+        if _is_mxmoe_opus_metadata(metadata):
+            fallback_kwargs = {**kwargs, "_exclude_mxmoe": True}
+            if (
+                self._peek_key(args, fallback_kwargs, arch, cu_num, token, cells)
+                is paths.DECLINED
+            ):
+                return None
+
+            def mxmoe_opus_warning(c):
+                reason = _mxmoe_opus_unsupported(metadata, c, block_size_M)
+                if not reason:
+                    return ""
+                return (
+                    f"[fused_moe] MXMOE pair is unsupported ({reason}); "
+                    "using default heuristics"
+                )
+
+            # The fallback cannot be an inline-sort row: those are MXMOE rows too.
+            return ((fallback_kwargs, mxmoe_opus_warning),)
         reason = _mxmoe_block_overridden(metadata, block_size_M)
         if reason is not None:
             fallback_kwargs = {**kwargs, "_exclude_mxmoe": True}

@@ -5,7 +5,7 @@ scales).
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and `dtypes.i4x2` weights on gfx942
 and gfx950 whose activations stay bf16: Silu and SiTUv2, g1u1, separated gate/up,
-outside AITER_ONLINE_TUNE, without global scales, scatter, HERD
+without global scales, scatter, HERD
 routing, deterministic mode, registered presort or caller activation scales (no kernel
 reads them: `local.per_1x32_scale_ignored`), with num_local_tokens. These resolve to
 the legacy untuned a16wi4 FlyDSL fallback or a tuned FlyDSL `abf16_wint4` row; neither

@@ -575,6 +575,115 @@ def test_overrides_read_the_environment_at_call_time(monkeypatch):
     assert overrides.nt_override() == -1 and not overrides.online_tune()
 
 
+_TUNE_HEADER = (
+    "gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,"
+    "q_dtype_w,q_type,use_g1u1,doweight_stage1,block_m,ksplit,kernelName1,"
+    "kernelName2,run_1stage"
+)
+_CK_PER_TENSOR = (
+    (
+        "moe_ck2stages_gemm1_256x32x64x128_1x4_MulABScale_v1_Nswizzle0_Quant1_"
+        "MulRoutedWeight1_silu_F8_F8_B16"
+    ),
+    (
+        "moe_ck2stages_gemm2_256x32x64x128_1x4_MulABScaleExpertWeight_v1_Nswizzle0_"
+        "Quant1_MulRoutedWeight0_F8_F8_B16"
+    ),
+)
+
+
+def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_path):
+    """AITER_ONLINE_TUNE=1, a key without a row: v2 appends it to `untuned_fmoe.csv`
+    beside the main table and runs the legacy tuner on it under the legacy lock, with
+    legacy's files and command, then runs the row the tuner added, as legacy does (todo
+    1.3). The tuner launch (`os.system`) is faked: it appends the row."""
+    from moe_dispatch import arch_sim, record
+    from moe_dispatch.differential import captured_logs
+
+    import aiter.jit.core as jit_core
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import online
+    from aiter.moev2.migration import a8w8_pt
+
+    real_lock = jit_core.mp_lock
+    fp8 = dtypes.fp8
+    args = (64, 4096, 384, 128, 8, dtypes.bf16, fp8, fp8)
+    args += (QuantType.per_Tensor, True, ActivationType.Silu, True, 0, 0)
+    kwargs = {"is_shuffled": True}
+
+    def row(gfx, cu_num, model_dim):
+        dims = f"{args[0]},{model_dim},{','.join(map(str, args[2:5]))}"
+        key = f"{args[10]},{args[5]},{args[6]},{args[7]},{args[8]},1,1"
+        return f"{gfx},{cu_num},{dims},{key},32,0,{','.join(_CK_PER_TENSOR)},0\n"
+
+    def run(side, gfx, cu_num):
+        folder = tmp_path / side
+        folder.mkdir()
+        tune_file = folder / "tuned_fmoe.csv"
+        # A row of another shape, which no lookup of the key reaches.
+        tune_file.write_text(f"{_TUNE_HEADER}\n{row(gfx, cu_num, 7168)}")
+        monkeypatch.setattr(
+            type(AITER_CONFIGS),
+            "AITER_CONFIG_FMOE_FILE",
+            property(lambda self: str(tune_file)),
+        )
+        commands, locks = [], []
+
+        def tuner(command):
+            commands.append(command.replace(str(folder), "<dir>"))
+            with open(tune_file, "a") as f:
+                f.write(row(gfx, cu_num, args[1]))
+            return 0
+
+        def mp_lock(path, **funcs):
+            locks.append(path)
+            return real_lock(str(folder / "lock"), **funcs)
+
+        monkeypatch.setattr(online.os, "system", tuner)
+        monkeypatch.setattr(jit_core, "mp_lock", mp_lock)
+        monkeypatch.setattr(legacy, "mp_lock", mp_lock)
+        monkeypatch.setattr(legacy, "cfg_2stages", ({}, {}))
+        _v2_reads(monkeypatch, ({}, {}))
+        with captured_logs() as logs:
+            if side == "legacy":
+                legacy.get_2stage_cfgs.cache_clear()
+                got = legacy.get_2stage_cfgs.__wrapped__(*args, **kwargs)
+            else:
+                got = a8w8_pt.LOCAL.dispatch_record(args, kwargs)
+        untuned = (folder / "untuned_fmoe.csv").read_text()
+        hint = [m for _, m in logs if "[Hint]" in m]
+        logs = [line for line in logs if "[Hint]" not in line[1]]
+        return (record.normalize(got), logs, commands, locks, untuned), hint
+
+    monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
+    assert AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    try:
+        with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+            ref, _ = run("legacy", gfx, cu_num)
+            tuned.clear_cache()
+            v2, hint = run("v2", gfx, cu_num)
+            assert v2 == ref
+            got, _, commands, _, untuned = v2
+            assert got["stage1"]["kw"]["kernelName"] == _CK_PER_TENSOR[0]
+            assert len(commands) == 1
+            assert "gemm_moe_tune.py -i <dir>/untuned_fmoe.csv" in commands[0]
+            assert commands[0].endswith(
+                "-o <dir>/tuned_fmoe.csv -o2 <dir>/profile_fmoe.csv --last"
+            )
+            assert untuned.splitlines()[1] == (
+                f"64,4096,384,128,8,ActivationType.Silu,torch.bfloat16,{fp8},{fp8},"
+                "QuantType.per_Tensor,1,1"
+            )
+            assert len(hint) == 1 and "AITER_MOEV2_TUNED_TABLE" in hint[0]
+            # The tuned row is in the table v2 read after the tune: the key runs it
+            # without tuning again.
+            p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+            assert resolver.resolve(p, a8w8_pt.SEGMENTS).plan.source == "tuned"
+            assert len(commands) == 1
+    finally:
+        tuned.clear_cache()
+
+
 def _patch_lookup(monkeypatch, lookup):
     """Make the tuned table give `lookup(problem)` as a problem's row (None: none)."""
     from aiter.moev2.dispatch import tuned_table
@@ -869,10 +978,11 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     finally:
         register_presorted_moe(None)
     assert a8w8_pt.claims(call)
+    # v2 tunes a key online as legacy does (`dispatch.online`).
     monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
-    assert not a8w8_pt.claims(call)
-    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1250")
+    assert a8w8_pt.claims(call)
     monkeypatch.delenv("AITER_ONLINE_TUNE")
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1250")
     assert not a8w8_pt.claims(call)
     for arch in ("gfx942", "gfx1201"):
         monkeypatch.setattr(local, "get_gfx_runtime", lambda arch=arch: arch)
@@ -1448,7 +1558,7 @@ def test_claims_and_takes_agree_on_key_fields(monkeypatch, base):
     """A claimed call's key is taken by the same path, and only by it.
 
     Changes here are visible in the dispatch key; call-only checks (bias tensors,
-    padding, AITER_ONLINE_TUNE) are in `claims` alone.
+    padding) are in `claims` alone.
     """
     from aiter.moev2.migration import local
 
@@ -2051,6 +2161,64 @@ def test_the_bypass_ranks_a_problem_with_a_1stage_row(monkeypatch):
     assert res.plan.source == "override"
     assert res.plan.structure()[0][2] == "ck.gemm1"
     assert "(kernelName1='', kernelName2='')" in res.logs[-1][1]
+
+
+def test_the_bypass_keeps_an_opus_rows_route_fields_where_legacy_does(monkeypatch):
+    """Under AITER_BYPASS_TUNE_CONFIG legacy keeps a tuned row past its checks; one with
+    an Opus a8w4 stage 2 gives its route bucket fields to the 1-stage, CK and ASM plans
+    legacy builds without it, not to the CK-Tile or FlyDSL ones (todo 2.15)."""
+    from moe_dispatch import arch_sim
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.migration import a8w4, a8w8_ptok
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    fields = {
+        "route_bucket": "decode",
+        "expected_sorted_blocks": 12,
+        "min_sorted_blocks": 8,
+        "max_sorted_blocks": 16,
+    }
+    opus = {
+        "kernelName1": "opus_moe1_afp8_wfp4_bf16_t128x256_gs_qgb2_fp8",
+        "kernelName2": "opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm128_rbn3072",
+        "block_m": 128,
+        "ksplit": 0,
+        "run_1stage": 0,
+        **fields,
+    }
+    ptok, _ = resolver.feasible_plans(
+        _problem(token=16, quant=QuantType.per_Token), a8w8_ptok.SEGMENTS
+    )
+    interleaved = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
+    fp8_fp4, _ = resolver.feasible_plans(_a8w4_problem(**interleaved), a8w4.SEGMENTS)
+
+    def structure(plans, name):
+        return next(s for s in plans if name in [segment.name for segment in s])
+
+    for name in ("asm.fmoe_1stage", "ck.gemm1", "asm.stage1"):
+        assert resolver._bypassed_row_route(opus, structure(ptok, name)) == fields
+    ck_row = {**opus, "kernelName2": _CK_BLOCKSCALE[1]}
+    assert resolver._bypassed_row_route(ck_row, structure(ptok, "ck.gemm1")) == {}
+    for name in ("cktile.gemm1", "flydsl.gemm1"):
+        assert resolver._bypassed_row_route(opus, structure(fp8_fp4, name)) == {}
+    # The a8w4 path's default under the bypass is the FlyDSL heuristic: as legacy, no
+    # route fields.
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    assert AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    args = (2048, 7168, 512, 384, 6, dtypes.bf16, dtypes.fp8, dtypes.fp4x2)
+    args += (QuantType.per_1x32, True, ActivationType.Silu, False, 0, 0)
+    kwargs = {"is_shuffled": True, **interleaved}
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        # A converted table holds the route columns as cells (a user's legacy CSV
+        # with them raises).
+        rows = ({tuned.exact_key(p): opus}, {})
+        monkeypatch.setattr(legacy, "cfg_2stages", rows)
+        _v2_reads(monkeypatch, rows, raw=True)
+        (ref, logs), (v2, v2_logs) = _legacy_and_v2(a8w4, args, kwargs)
+    assert v2 is not None and (v2, v2_logs) == (ref, logs)
+    assert "route_bucket" not in v2
 
 
 def test_the_relookup_logs_a_1stage_choice(monkeypatch, caplog):
@@ -3642,6 +3810,82 @@ def test_consistency_flags_come_from_the_boundaries(monkeypatch):
     assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2_scatter"
     m = res.metadata
     assert m.output_aux == "opus" and m.skip_inter_quant and m.fuse_quant == "fp8"
+
+
+def test_a8w4_mxmoe_opus_and_padded_opus_rows_run_as_legacy(monkeypatch):
+    """An MXMOE a8w4 stage 1 with an Opus stage 2 (the dsv4 rows, 5.103) runs as
+    legacy builds it: the auxiliary sort, MXMOE's sorted fp8 intermediate into Opus,
+    which takes no padding; legacy raises before its row checks for a non-fp8
+    `q_dtype_a2` or fp8 input without its scales, and discards the row for separated
+    gate/up. An Opus row runs a padded call with the padding legacy hands both stages
+    (1h.2)."""
+    from moe_dispatch import arch_sim
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.migration import a8w4
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    # Merged here, so legacy logs no merge while the comparison captures its lines.
+    assert AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    mxmoe = {
+        "kernelName1": "flydsl_mxmoe_g1_a8w4_32x256x256_nt_fp8out_xcd4",
+        "kernelName2": "opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm32_rbn3584",
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+    }
+    opus = {
+        "kernelName1": "opus_moe1_afp8_wfp4_bf16_t128x256_gs_qgb2_fp8",
+        "kernelName2": "opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm128_rbn3072",
+        "block_m": 128,
+        "ksplit": 0,
+        "run_1stage": 0,
+    }
+    fp8 = (dtypes.bf16, dtypes.fp8, dtypes.fp4x2, QuantType.per_1x32, True)
+    interleaved = {"is_shuffled": True, "gate_mode": GateMode.INTERLEAVE}
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        cases = (
+            (mxmoe, (2048, 7168, 512, 384, 6, *fp8, ActivationType.Silu), (0, 0)),
+            (opus, (4096, 3584, 512, 896, 16, *fp8, ActivationType.Situv2), (0, 0)),
+            (opus, (4096, 3584, 512, 896, 16, *fp8, ActivationType.Situv2), (128, 128)),
+        )
+        for row, args, pads in cases:
+            args = (*args, False, *pads)
+            p = MoeProblem.from_legacy_key(
+                *args, **interleaved, arch=gfx, cu_num=cu_num
+            )
+            _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+            (ref, logs), (v2, v2_logs) = _legacy_and_v2(a8w4, args, interleaved)
+            assert (v2, v2_logs) == (ref, logs), (row, pads)
+            res = resolver.resolve(p, a8w4.SEGMENTS)
+            stage2 = res.metadata.stage2.keywords
+            if row is mxmoe:
+                assert res.plan.structure()[0] == (
+                    "sort.aux",
+                    "quant.a1",
+                    "mxmoe.gemm1",
+                    "opus.gemm2_mxmoe",
+                )
+                assert res.metadata.output_aux == "opus" and res.metadata.prequant
+                assert "inter_dim_pad" not in stage2
+            else:
+                assert stage2["inter_dim_pad"] == pads[1]
+        args = (2048, 7168, 512, 384, 6, *fp8, ActivationType.Silu, False, 0, 0)
+        p = MoeProblem.from_legacy_key(*args, **interleaved, arch=gfx, cu_num=cu_num)
+        _patch_lookup(monkeypatch, lambda problem: mxmoe)
+        for kwargs, reason in (
+            ({"q_dtype_a2": dtypes.bf16}, "q_dtype_a2 other than fp8"),
+            ({"input_dtype": dtypes.fp8}, "fp8 input without a1_scale"),
+        ):
+            declining = MoeProblem.from_legacy_key(
+                *args, **interleaved, **kwargs, arch=gfx, cu_num=cu_num
+            )
+            assert reason in resolver.resolve(declining, a8w4.SEGMENTS).declined
+        separated = MoeProblem.from_legacy_key(
+            *args, is_shuffled=True, arch=gfx, cu_num=cu_num
+        )
+        declined = resolver.resolve(separated, a8w4.SEGMENTS).declined
+        assert declined.endswith(f": {_FP8_SEPARATED} is not ported"), declined
 
 
 def test_quant_a1_variants_write_their_scales(monkeypatch):
@@ -5697,7 +5941,9 @@ def _stub_peeks(monkeypatch, local, peeks):
         if isinstance(result, int):
             stage1 = functools.partial(local._mxfp4_a4w4_stage1_fw)
             result = types.SimpleNamespace(
-                metadata=types.SimpleNamespace(stage1=stage1, block_m=result)
+                metadata=types.SimpleNamespace(
+                    stage1=stage1, stage2=None, block_m=result
+                )
             )
         return result
 
@@ -5739,6 +5985,46 @@ def test_a4w4_mxmoe_block_override_resolves_again_without_mxmoe(monkeypatch):
     _stub_peeks(monkeypatch, local, {None: 128, "_exclude_mxmoe": paths.DECLINED})
     got = a4w4.LOCAL._mxfp4_fallbacks((), tuple(kwargs.items()), "gfx950", 256, 32, 32)
     assert got is None
+
+
+def test_an_mxmoe_opus_row_the_call_cannot_run_resolves_again_without_mxmoe(
+    monkeypatch,
+):
+    """An MXMOE stage 1 with an Opus stage 2 is checked against the call first, as
+    legacy's `_mxmoe_opus_call_unsupported` checks it (its block size, weight tags,
+    scales, ...): where it cannot run, the key is resolved again without MXMOE, with or
+    without a caller's block size; otherwise the row runs."""
+    from aiter.moev2 import paths
+    from aiter.moev2.migration import a8w4, local
+    from aiter.ops.opus import moe_stage2_a8w4
+
+    kernel2 = "opus_moe2_afp8_wfp4_fp8_t64x256x256_sbm64_rbn3072"
+    opus = types.SimpleNamespace(
+        metadata=types.SimpleNamespace(
+            stage1=functools.partial(local._mxfp4_a4w4_stage1_fw),
+            stage2=functools.partial(
+                moe_stage2_a8w4.opus_a8w4_stage2_wrapper, kernelName=kernel2
+            ),
+            block_m=64,
+        )
+    )
+    reasons = iter(("both weights must be marked is_shuffled=True", ""))
+    monkeypatch.setattr(
+        local, "_mxmoe_opus_call_unsupported", lambda *a, **k: next(reasons)
+    )
+    for block_size_M in (None, 32):
+        _stub_peeks(monkeypatch, local, {None: opus, "_exclude_mxmoe": 32})
+        got = a8w4.LOCAL._mxfp4_fallbacks((), (), "gfx950", 256, 32, block_size_M)
+        assert [k for k, _ in got] == [{"_exclude_mxmoe": True}]
+    reasons = iter(("both weights must be marked is_shuffled=True", ""))
+    warning = got[0][1]
+    assert warning(_FallbackCall()) == (
+        "[fused_moe] MXMOE pair is unsupported (both weights must be marked "
+        "is_shuffled=True); using default heuristics"
+    )
+    assert warning(_FallbackCall()) == ""
+    _stub_peeks(monkeypatch, local, {None: opus, "_exclude_mxmoe": paths.DECLINED})
+    assert a8w4.LOCAL._mxfp4_fallbacks((), (), "gfx950", 256, 32, None) is None
 
 
 def test_a4w4_inline_sort_fallback_resolves_again_without_inline_sort(monkeypatch):
@@ -6246,7 +6532,7 @@ def test_fhmoe_leaves_calls_with_a_registered_presort_to_legacy(monkeypatch):
         register_presorted_moe(None)
     assert fhmoe.claims(call)
     monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
-    assert fhmoe.why_not(call) == "AITER_ONLINE_TUNE=1"
+    assert fhmoe.why_not(call) is None
     monkeypatch.delenv("AITER_ONLINE_TUNE")
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx942")
     assert fhmoe.why_not(call) == "arch gfx942"

@@ -6,9 +6,9 @@ Claims `fused_moe_` calls with `QuantType.per_1x32` and fp4x2 weights on gfx942 
 gfx950 whose activations are bf16 (the `policy.py` choice or `quant_dtype_a`): Swiglu
 and SiTUv2 (g1u1), GELU (g1u1, gfx950 only: legacy runs CK's fp4 x fp4 instances for
 it, which have no gfx942 code) and gate-only Relu2, separated or interleaved gate/up,
-outside AITER_ONLINE_TUNE, without global scales, scatter, HERD routing, deterministic
-mode, registered presort or caller activation scales (no kernel reads them:
-`local.per_1x32_scale_ignored`), with num_local_tokens. Today these resolve to CK-Tile
+without global scales, scatter, HERD routing, deterministic mode, registered presort or
+caller activation scales (no kernel reads them: `local.per_1x32_scale_ignored`), with
+num_local_tokens. Today these resolve to CK-Tile
 (Swiglu: interleaved, split-K, or without a kernelName1; Relu2), the FlyDSL a16w4
 heuristic (SiTUv2; Swiglu where CK-Tile is unsafe), CK 2-stage (GELU, whose
 activations `quant.a1` quantizes to MXFP4 as legacy does), or a tuned FlyDSL a16w4 row
