@@ -419,13 +419,26 @@ def _attn_fwd_inner(
         )
 
         # Compute scaled QK and softmax probabilities
-        if USE_EXP2:
+        if IS_FP8 and not FP8_P_DESCALE:
+            # The P.V dot casts P to e4m3, which rounds anything below 2**-11 (fnuz) or
+            # 2**-10 (fn) to zero. Carry p = 128 * P through the block instead, 128
+            # being the largest power of two under both FP8 maxima (240 and 448), and
+            # divide the factor out of l_ij, the stored scores and the dot below. The
+            # factor goes on after the row maximum is subtracted, so the peak is
+            # exactly 128 whatever the size of the scores.
+            if USE_EXP2:
+                p = tl.math.exp2(tl.fma(q_shifted, RCP_LN2, 7.0))
+            else:
+                p = tl.math.exp(q_shifted + 4.852030263919617)
+        elif USE_EXP2:
             p = tl.math.exp2(q_shifted * RCP_LN2)
         else:
             p = tl.math.exp(q_shifted)
 
         # CAVEAT: Must update l_ij before applying dropout
         l_ij = tl.sum(p, 1)
+        if IS_FP8 and not FP8_P_DESCALE:
+            l_ij = l_ij * (1.0 / 128.0)
         if ENABLE_DROPOUT:
             # Compute pointers for this block
             # The random numbers are indexed by the logical position, not by the score
@@ -451,6 +464,8 @@ def _attn_fwd_inner(
             sd_mask_value = p
 
         if RETURN_SCORES:
+            if IS_FP8 and not FP8_P_DESCALE:
+                sd_mask_value = sd_mask_value * (1.0 / 128.0)
             sd_mask_base = sd_mask + off_z * stride_sz + off_h_q * stride_sh
             sd_mask_ptrs = (
                 sd_mask_base
@@ -495,7 +510,10 @@ def _attn_fwd_inner(
                     * v_descale
                 )
             else:
-                acc += tl.dot(p.to(v.type.element_ty), v) * v_descale
+                # p is 128 * P here; in FP32, so a float16 v_descale cannot underflow
+                acc += tl.dot(p.to(v.type.element_ty), v) * (
+                    v_descale.to(tl.float32) * (1.0 / 128.0)
+                )
         else:
             acc = tl.dot(p.to(v.type.element_ty), v, acc=acc)
 
