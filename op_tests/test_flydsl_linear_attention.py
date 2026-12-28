@@ -1417,10 +1417,10 @@ def test_gdn_fused_replay_rejects_bad_records():
         g = torch.zeros(slots, HV, cap, dtype=dtypes.fp32)
         return k, u, g, torch.zeros(slots, dtype=torch.int32)
 
-    def probe(records, num_draft_tokens=T):
+    def probe(records, num_draft_tokens=T, rows=B * T):
         return gdn_fused_decode_supported(
-            qkvz,
-            ba,
+            qkvz[:rows],
+            ba[:rows],
             conv,
             conv_w,
             *gates,
@@ -1454,10 +1454,18 @@ def test_gdn_fused_replay_rejects_bad_records():
     good = make(16)
     assert probe(good)
     assert probe(None, 8) and not probe(None, 9) and not probe(make(24), 9)
+    # whole windows only; zero rows ask about the layout alone
+    for records in (good, None):
+        assert [probe(records, rows=r) for r in (0, 5, 8)] == [True, False, True]
     with pytest.raises(ValueError, match="need num_draft_tokens"):
         probe(good, None)
     k, u, g, n = good
     odd_k = torch.zeros(k.numel() + 1, dtype=k.dtype)[1:].view_as(k)
+    # k and u as slices of one allocation: side by side, then u starting in k's last row
+    both = torch.zeros(2 * k.numel(), dtype=k.dtype)
+    k0, u0 = (t.view_as(k) for t in both.chunk(2))
+    assert probe((k0, u0, g, n))
+    u_in_k = both[k.numel() - D : 2 * k.numel() - D].view_as(k)
     for bad, match in (
         (make(2 * T - 1), "capacity >="),
         (make(28), "no LDS for a second"),
@@ -1470,6 +1478,9 @@ def test_gdn_fused_replay_rejects_bad_records():
         ((k, u, g, n.long()), "lengths must be contiguous"),
         ((k, u.transpose(2, 3).contiguous().mT, g, n), "u must be contiguous"),
         ((odd_k, u, g, n), "8-byte aligned"),
+        ((k, k, g, n), "overlap"),
+        ((k0, u_in_k, g, n), "k and u overlap"),
+        ((k, u, g, g.view(torch.int32).flatten()[:slots]), "overlap"),
         ((k, u, g, n.cpu()), "lengths is on cpu"),
         ((k, u, g), r"\(k, u, g, lengths\)"),
     ):

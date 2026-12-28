@@ -24,6 +24,8 @@ fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl
 
 from __future__ import annotations
 
+import itertools
+
 import torch
 
 from ...jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
@@ -108,6 +110,9 @@ def _layout_key(*tensors) -> tuple:
 
 # the arrival counters are kernel argument 4, after qkvz, ba, conv weights and states
 _COUNTER_ARG = 4
+
+# the factory's default, spelled out where a later positional argument follows it
+_SOFTPLUS_THRESHOLD = 20.0
 
 
 def _launch(factory, config, device, layout_key, num_counters, *args):
@@ -212,6 +217,15 @@ def _replay_unsupported_reason(
                 f"replay_records {name} must be contiguous {dtype} {tuple(shape)}, "
                 f"got {t.dtype} {tuple(t.shape)} with strides {t.stride()}"
             )
+    # each is written on its own: a shared byte would hold two different values
+    spans = sorted(
+        (t.data_ptr(), t.data_ptr() + t.numel() * t.element_size(), name)
+        for name, t in (("k", k), ("u", u), ("g", g), ("lengths", lengths))
+        if t.numel()
+    )
+    for (_, end, a), (start, _, b) in itertools.pairwise(spans):
+        if start < end:
+            return f"replay_records {a} and {b} overlap"
     # k is written as 4 x bf16
     if k.data_ptr() % 8:
         return "replay_records k must be 8-byte aligned"
@@ -261,8 +275,10 @@ def gdn_fused_decode_supported(
     rows, non-empty pools when there are rows, base addresses aligned to their load width, all on
     one GPU. Verify takes at most 8 draft tokens. Callers keep their unfused path when this returns False.
 
-    A verify caller may pass its ``num_draft_tokens`` to have it checked. A ReplaySSM
-    caller must, together with the ``replay_records`` it will give verify.
+    A verify caller may pass its ``num_draft_tokens`` to have it checked: the rows must
+    then be whole windows of that many tokens (zero rows pass, for a caller that asks
+    before it has any). A ReplaySSM caller must, together with the ``replay_records`` it
+    will give verify.
     """
     if replay_records is not None and num_draft_tokens is None:
         raise ValueError("replay_records need num_draft_tokens")
@@ -279,7 +295,11 @@ def gdn_fused_decode_supported(
         num_k_heads,
         qkvz_layout=qkvz_layout,
     )
-    if reason is None and replay_records is not None:
+    if reason is not None:
+        return False
+    if num_draft_tokens is not None and projected_qkvz.shape[0] % num_draft_tokens:
+        return False
+    if replay_records is not None:
         reason = _replay_unsupported_reason(
             replay_records, ssm_states, num_draft_tokens
         )
@@ -732,7 +752,7 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
     w = intermediate_conv_window
     config = (H, HV, T, True, K, _dt(dt_bias), _WARP_THREADS_K, True)
     if replay_records is not None:
-        config += (replay_records[2].shape[2],)
+        config += (_SOFTPLUS_THRESHOLD, replay_records[2].shape[2])
         records = tuple(t.data_ptr() for t in replay_records)
         # not written: the records stand in for the per-step states
         inter, inter_strides = initial_state, (0, 0)
@@ -742,7 +762,7 @@ def fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
     _launch(
         create_gdn_fused_kernel,
         # num_k_heads, num_v_heads, num_steps, verify, head_dim, dt_bias_dtype,
-        # warp_threads_k, write_z, and record_cap when it replays
+        # warp_threads_k, write_z, and softplus_threshold, record_cap when it replays
         config,
         device,
         _layout_key(

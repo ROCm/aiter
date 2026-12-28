@@ -145,14 +145,18 @@ def create_gdn_fused_kernel(
     dt_bias_dtype: str = "bf16",
     warp_threads_k: int = 8,
     write_z: bool = False,
-    record_cap: int = 0,
     softplus_threshold: float = 20.0,
+    record_cap: int = 0,
 ):
     """Fused decode (``verify=False``, ``num_steps=1``) or chain verify (``verify=True``,
     ``num_steps`` draft tokens) launcher. Both share one kernel body; the mode picks the
     state destination, the beta rounding, the conv-window cache and the output store.
     ``record_cap`` > 0 builds verify on ReplaySSM records, ``record_cap`` per
-    (slot, v-head), in place of the per-step state cache."""
+    (slot, v-head), in place of the per-step state cache.
+
+    The launcher's arguments follow the kernel and may change with it (every build takes
+    the four record addresses). Only the ops in ``gdn_decode.py`` keep their signatures.
+    """
     H, HV, D, TS = num_k_heads, num_v_heads, head_dim, num_steps
     RATIO = HV // H
     assert HV % H == 0 and D == 128 and TS >= 1 and (verify or TS == 1)
