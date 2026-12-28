@@ -10,6 +10,7 @@ Usage:
   python test_moe_topk_gating.py --section softmax --topk 8
   python test_moe_topk_gating.py --section sigmoid,softmax --num-tokens 64,1024
   python test_moe_topk_gating.py --section ties,eplb
+  python test_moe_topk_gating.py --section rounded-grouped --num-tokens 1,2048,12288
   python test_moe_topk_gating.py --section biased-sigmoid --num-experts 896 \
       --num-tokens 1,8,32,128 --topk 16 --dtype bf16
 """
@@ -18,7 +19,11 @@ import argparse
 import itertools
 import math
 import os
+import signal
 import sys
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 
 import pandas as pd
 import torch
@@ -26,7 +31,10 @@ import torch
 import aiter
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.topk import (
+    biased_grouped_topk,
     biased_grouped_topk_hip,
+    biased_grouped_topk_torch,
+    grouped_topk,
     topk_gating_fwd,
 )
 from aiter.ops.triton.moe.moe_routing.topk_gating import exact_sigmoid_biased_topk
@@ -1647,9 +1655,271 @@ def check_flydsl_sqrtsoftplus_placement_rejects():
     return rows
 
 
+def _grouped_round_reference(x, bias, scale):
+    weights, ids = biased_grouped_topk_torch(x, bias, 8, True, 8, 4)
+    ids, order = ids.sort(dim=-1)
+    return weights.gather(1, order) * scale, ids
+
+
+def _grouped_round_inputs(rows, valid):
+    x = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+    # Separate group and expert cutoffs to keep the independent reference
+    # insensitive to ties. The unbiased scores still depend on the logits.
+    bias = torch.zeros(8, 32, device=x.device, dtype=x.dtype)
+    bias[:, :2] = (2 + 2 * torch.arange(8, device=x.device))[:, None]
+    count = torch.tensor([valid], device=x.device, dtype=torch.int32)
+    return x, bias.flatten(), count
+
+
+def _grouped_round_buffers(x, pitch):
+    shape = (x.shape[0], pitch)
+    weights = torch.full(shape, -0.1234567, device=x.device, dtype=torch.float32)
+    ids = torch.full(shape, -77, device=x.device, dtype=torch.int32)
+    return weights, ids
+
+
+def _grouped_round(x, bias, count, weights, ids, scale=2.5):
+    biased_grouped_topk(x, bias, weights[:, :8], ids[:, :8], 8, 4, True, scale, count)
+    return weights, ids
+
+
+@benchmark()
+def bench_grouped_round(rows, pitch):
+    # DeepSeek-R1 selects 8 of 256 experts in 4 of 8 groups. The views
+    # may be followed by a shared expert and an EP sentinel column.
+    torch.manual_seed(4567)
+    valid = rows - min(3, rows // 2)
+    x, bias, count = _grouped_round_inputs(rows, valid)
+    ref, selected = _grouped_round_reference(x[:valid], bias, 2.5)
+    buffers = _grouped_round_buffers(x, pitch)
+    rounded = os.environ.get("AITER_R1_TOPK_BF16_ROUND") == "1"
+    mode = "round" if rounded else "fp32"
+    (w, ids), us = run_perftest(lambda: _grouped_round(x, bias, count, *buffers))
+    actual, order = ids[:valid, :8].sort(dim=-1)
+    assert torch.equal(actual, selected)
+    got = w[:valid, :8].gather(1, order)
+    # BF16 has at most 2^-8 relative rounding error for normal values.
+    err = checkAllclose(ref, got, rtol=4e-3 if rounded else 1e-4, atol=5e-6, msg=mode)
+    assert err == 0, f"{mode}: {err:.2%} invalid routed weights"
+    assert torch.equal(got, got.bfloat16().float()) == rounded
+    assert (w[valid:, :8] == 0).all() and (ids[valid:, :8] == -1).all()
+    assert (w[:, 8:] == -0.1234567).all() and (ids[:, 8:] == -77).all()
+    nbytes = (
+        (valid + 1) * 256 * x.element_size()
+        + rows * 8 * (w.element_size() + ids.element_size())
+        + count.element_size()
+    )
+    # Logical sigmoid, bias, group sums and normalization / scaling.
+    flops = valid * (5 * 256 + 8 + 7 + 2 * 8)
+    return {
+        "gfx": get_gfx_runtime(),
+        f"{mode} us": us,
+        f"{mode} TFLOPS": flops / us / 1e6,
+        f"{mode} TB/s": nbytes / us / 1e6,
+        f"{mode} err": err,
+    }
+
+
+def _check_grouped_strides(x, bias):
+    # Compare independently pitched views with packed rows, including the
+    # pad-row stores. The extra row catches a write past a shorter pitch.
+    x = x[:4]
+    count = torch.tensor([2], device=x.device, dtype=torch.int32)
+
+    def check(logits, b, groups, selected):
+        def run(w, ids):
+            if b is None:
+                grouped_topk(logits, w, ids, groups, selected, True, True, 2.5, count)
+            else:
+                biased_grouped_topk_hip(
+                    logits, b, w, ids, groups, selected, True, 2.5, count
+                )
+
+        ref, indices = _grouped_round_buffers(logits, 8)
+        run(ref, indices)
+        assert (ref[2:] == 0).all() and (indices[2:] == -1).all()
+        for wp, ip in ((9, 8), (8, 9)):
+            w = ref.new_full((5, wp), -0.1234567)
+            ids = indices.new_full((5, ip), -77)
+            run(w[:4, :8], ids[:4, :8])
+            assert torch.equal(w[:4, :8], ref) and torch.equal(ids[:4, :8], indices)
+            assert (w[:, 8:] == -0.1234567).all() and (w[4] == -0.1234567).all()
+            assert (ids[:, 8:] == -77).all() and (ids[4] == -77).all()
+
+        return ref, indices
+
+    check(x, bias, 8, 4)  # wave64 opt-sort or wave32 register path
+    # Four BF16 elements of offset force the wave32 grouped fallback.
+    fallback = check(torch.nn.functional.pad(x, (4, 0))[:, 4:], bias, 8, 4)
+    check(x.repeat(1, 2), bias.repeat(2), 1, 1)  # wave32 multi-wave
+    check(x, None, 8, 4)  # unbiased grouped
+    check(x, None, 1, 1)  # unbiased register
+    # 256 tied scores exceed the 64-candidate limit in topk_reg_kernel.
+    # Row 1 takes the fallback at a nonzero offset, where the pitches differ.
+    tied = x.clone()
+    tied[1].zero_()
+    check(tied, None, 1, 1)
+    return tuple(t.cpu() for t in fallback)
+
+
+def _check_grouped_views(x, bias):
+    # Broadcast and overlapping logit rows are read-only. A single output
+    # row does not need a pitch. The trailing bias values are unused.
+    for logits, b, pitch in (
+        (x, bias[None, :], 8),
+        (x[:1].expand(4, -1), bias, 8),
+        (x.as_strided((4, 256), (128, 1)), bias, 8),
+        (x, torch.nn.functional.pad(bias, (0, 1)), 8),
+        (x[:1], bias, 9),
+        (x.as_strided((1, 256), (0, 1)), bias, 9),
+        (x[:0], bias, 9),
+    ):
+        ref, ids = _grouped_round_buffers(logits, 8)
+        _grouped_round(logits.contiguous(), bias, None, ref, ids)
+        w, _ = _grouped_round_buffers(logits, pitch)
+        out = torch.empty_like(ids)
+        _grouped_round(logits, b, None, w, out)
+        assert torch.equal(w[:, :8], ref) and torch.equal(ids, out)
+        assert (w[:, 8:] == -0.1234567).all()
+
+    ref, ids = _grouped_round_buffers(x[:2], 8)
+    _grouped_round(x[:2], bias, None, ref, ids)
+    packed = ref.new_empty((3, 16))
+    left, right = packed[:2, :8], packed.view(torch.int32)[:2, 8:]
+    _grouped_round(x[:2], bias, None, left, right)
+    assert torch.equal(left, ref) and torch.equal(right, ids)
+    w, idx = _grouped_round_buffers(x, 9)
+    gap = idx[0, 8:9].fill_(1)
+    _grouped_round(x, bias, gap, w, idx)
+    assert torch.equal(w[0, :8], ref[0]) and torch.equal(idx[0, :8], ids[0])
+    assert (w[1:, :8] == 0).all() and (idx[1:, :8] == -1).all() and gap.item() == 1
+
+    if torch.cuda.device_count() > 1:
+        other = (x.device.index + 1) % torch.cuda.device_count()
+        for route in (biased_grouped_topk, biased_grouped_topk_hip):
+            out, indices = _grouped_round_buffers(x[:2], 8)
+            with torch.cuda.device(other), torch.cuda.stream(
+                torch.cuda.default_stream(other)
+            ):
+                route(x[:2], bias, out, indices, 8, 4, True, 2.5)
+                assert torch.cuda.current_device() == other
+            assert torch.equal(out, ref) and torch.equal(indices, ids)
+
+
+def _grouped_round_samples(rounded):
+    torch.manual_seed(4567)
+    x, bias, count = _grouped_round_inputs(64, 64)
+    bias.normal_(std=0.01)
+    w, ids = _grouped_round_buffers(x, 9)
+    _grouped_round(x, bias, count, w, ids)
+    assert torch.equal(w[:, :8], w[:, :8].bfloat16().float()) == rounded
+    fallback = _check_grouped_strides(x, bias)
+    _check_grouped_views(x, bias)
+
+    y, idx = _grouped_round_buffers(x, 9)
+    torch.compile(_grouped_round, backend="inductor", fullgraph=True)(
+        x, bias, count, y, idx
+    )
+    assert torch.equal(y, w) and torch.equal(idx, ids)
+    samples = [(w[:, :8].cpu(), ids[:, :8].cpu()), fallback]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _grouped_round(x, bias, count, y, idx, 1.3125)
+    for valid in (64, 13, 0):
+        count.fill_(valid)
+        x.normal_()
+        graph.replay()
+        _grouped_round(x, bias, count, w, ids, 1.3125)
+        assert torch.equal(y, w) and torch.equal(idx, ids)
+        assert (y[:, 8] == -0.1234567).all() and (idx[:, 8] == -77).all()
+        assert (y[valid:, :8] == 0).all() and (idx[valid:, :8] == -1).all()
+        samples.append((w[:, :8].cpu(), ids[:, :8].cpu()))
+
+    # Supported controls stay FP32. Mixed dtypes are checked separately.
+    controls = []
+    for logits, b, groups, selected, norm, k, scale in (
+        (x.half(), bias.half(), 8, 4, True, 8, 2.5),
+        (x.repeat(1, 2), bias.repeat(2), 8, 4, True, 8, 2.5),
+        (x, bias, 8, 2, True, 8, 2.5),
+        (x, bias, 4, 4, True, 8, 2.5),
+        (x, bias, 8, 4, False, 8, 2.5),
+        (x, bias, 8, 4, True, 4, 2.5),
+        (x, bias, 8, 4, True, 8, -1.25),
+    ):
+        biased_grouped_topk(
+            logits, b, w[:, :k], ids[:, :k], groups, selected, norm, scale
+        )
+        assert not torch.equal(w[:, :k], w[:, :k].bfloat16().float())
+        controls.append((w[:, :k].cpu(), ids[:, :k].cpu()))
+    return samples, controls
+
+
+def _mixed_grouped_call(device, flag, logits_dtype, bias_dtype, error_path):
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with open(error_path, "w") as err:
+        os.dup2(err.fileno(), 2)
+    os.environ["AITER_R1_TOPK_BF16_ROUND"] = flag
+    torch.cuda.set_device(device)
+    x, bias, _ = _grouped_round_inputs(1, 1)
+    w, ids = _grouped_round_buffers(x, 8)
+    biased_grouped_topk_hip(
+        x.to(logits_dtype), bias.to(bias_dtype), w, ids, 8, 4, True, 2.5
+    )
+
+
+def _check_mixed_grouped_dtypes():
+    # The native grouped path aborts on mixed dtypes. Dropping either BF16
+    # check would let the rounded specialization bypass that rejection.
+    ctx = get_context("spawn")
+    pairs = ((torch.float16, torch.bfloat16), (torch.bfloat16, torch.float32))
+    for flag, (logits, bias) in itertools.product(("0", "1"), pairs):
+        with tempfile.NamedTemporaryFile() as err:
+            child = ctx.Process(
+                target=_mixed_grouped_call,
+                args=(torch.cuda.current_device(), flag, logits, bias, err.name),
+            )
+            child.start()
+            child.join(120)
+            if child.is_alive():
+                child.kill()
+                child.join()
+                raise TimeoutError(f"Mixed Top-K timed out: {flag}, {logits}, {bias}")
+            message = err.read().decode(errors="replace")
+            assert child.exitcode == -signal.SIGABRT and (
+                "Mixed bias dtype requires the register top-k path" in message
+            ), (flag, logits, bias, child.exitcode, message)
+
+
+def _other_grouped_mode(rounded, device):
+    os.environ["AITER_R1_TOPK_BF16_ROUND"] = "1" if rounded else "0"
+    torch.cuda.set_device(device)
+    return _grouped_round_samples(rounded)
+
+
+def check_grouped_round():
+    # HIP caches the selection on first use. Run the other precision in a
+    # fresh interpreter and compare identical inputs without changing this one.
+    enabled = os.environ.get("AITER_R1_TOPK_BF16_ROUND") == "1"
+    here = _grouped_round_samples(enabled)
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+        other = pool.submit(
+            _other_grouped_mode, not enabled, torch.cuda.current_device()
+        ).result()
+    (fp, control), (rounded, unchanged) = (other, here) if enabled else (here, other)
+    for (w, ids), (y, idx) in zip(fp, rounded):
+        assert torch.equal(y.view(torch.int32), w.bfloat16().float().view(torch.int32))
+        assert torch.equal(ids, idx)
+    for (w, ids), (y, idx) in zip(control, unchanged):
+        assert torch.equal(w, y) and torch.equal(ids, idx)
+    _check_mixed_grouped_dtypes()
+
+
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("topk_gating unsupported on %s; skipping", get_gfx())
+    arch = get_gfx_runtime()
+    if arch not in SUPPORTED_GFX:
+        aiter.logger.warning("topk_gating unsupported on %s; skipping", arch)
         return
 
     parser = argparse.ArgumentParser(
@@ -1691,6 +1961,7 @@ def main():
         type=lambda s: [x.strip() for x in s.split(",")],
         default=[
             "sigmoid",
+            "rounded-grouped",
             "softplus",
             "softmax",
             "nan",
@@ -1706,7 +1977,7 @@ def main():
             "flydsl-sqrtsoftplus-placement-rejects",
         ],
         help="Comma-separated list of sections to run: "
-        "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
+        "sigmoid,biased-sigmoid,rounded-grouped,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
         "unaligned,flydsl-sqrtsoftplus,flydsl-sqrtsoftplus-scale,"
         "flydsl-sqrtsoftplus-device,flydsl-sqrtsoftplus-placement,"
         "flydsl-sqrtsoftplus-placement-rejects "
@@ -1723,8 +1994,14 @@ def main():
     num_experts_list = to_list(args.num_experts)
     num_tokens_list = to_list(args.num_tokens)
     topk_list = to_list(args.topk)
-    dtype_list = to_list(args.dtype)
+    # str2Dtype returns a tuple for comma-separated values within one argument.
+    dtype_list = [dtype for value in args.dtype for dtype in to_list(value)]
     sections = args.section
+    if sections == ["rounded-grouped"] and torch.bfloat16 not in dtype_list:
+        parser.error("--section rounded-grouped requires bf16 in --dtype")
+    run_rounded = "rounded-grouped" in sections and torch.bfloat16 in dtype_list
+    if run_rounded and (not num_tokens_list or min(num_tokens_list) <= 0):
+        parser.error("--section rounded-grouped requires positive --num-tokens")
 
     failed_sections: list[str] = []
 
@@ -1746,6 +2023,17 @@ def main():
             print(f"\nERROR: {len(errors)} sigmoid config(s) had errors > 1%!")
             print(errors.to_string(index=False))
             failed_sections.append("sigmoid")
+
+    if run_rounded:
+        check_grouped_round()
+        results = [
+            bench_grouped_round(*case)
+            for case in itertools.product(num_tokens_list, (8, 9, 10))
+        ]
+        aiter.logger.info(
+            "Grouped Top-K weight precision (markdown):\n%s",
+            pd.DataFrame(results).to_markdown(index=False),
+        )
 
     # -- gfx1250 caller-owned biased sigmoid: Triton versus HIP -------------
     # The Triton kernel keeps the wave32 tie order, which wave64 HIP does not.

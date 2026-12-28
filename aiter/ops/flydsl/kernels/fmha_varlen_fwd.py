@@ -24,6 +24,7 @@ import torch
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from .fmha_varlen.fmha_varlen_config import PIPELINES, WAVE
@@ -33,6 +34,7 @@ from .tensor_shim import torch_to_fx_dtype
 LN2 = math.log(2.0)
 
 
+@aot_factory("fmha_varlen_fwd")
 @functools.cache
 def build_varlen_fwd(
     num_heads: int,

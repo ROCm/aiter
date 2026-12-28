@@ -362,10 +362,47 @@ namespace py = pybind11;
           py::arg("Y"),                               \
           py::arg("kid"));
 
+#define OPUS_GEMM_A8W8_MXFP8_LAUNCH_PYBIND               \
+    m.def("opus_gemm_a8w8_mxfp8_launch",                 \
+          &opus_gemm_a8w8_mxfp8_launch,                  \
+          "opus_gemm_a8w8_mxfp8_launch",                 \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));                           \
+    m.def("opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          &opus_gemm_a8w8_mxfp8_bpreshuffle_launch,      \
+          "opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));
+
 #define OPUS_GEMM_A4W4_LAUNCH_PYBIND     \
     m.def("opus_gemm_a4w4_launch",       \
           &opus_gemm_a4w4_launch,        \
           "opus_gemm_a4w4_launch",       \
+          py::arg("XQ"),                 \
+          py::arg("WQ"),                 \
+          py::arg("Y"),                  \
+          py::arg("x_scale"),            \
+          py::arg("w_scale"),            \
+          py::arg("workspace"),          \
+          py::arg("kid"),                \
+          py::arg("split_k"));
+
+#define OPUS_GEMM_A4W4_BPRESHUFFLE_LAUNCH_PYBIND     \
+    m.def("opus_gemm_a4w4_bpreshuffle_launch",       \
+          &opus_gemm_a4w4_bpreshuffle_launch,        \
+          "opus_gemm_a4w4_bpreshuffle_launch",       \
           py::arg("XQ"),                 \
           py::arg("WQ"),                 \
           py::arg("Y"),                  \
@@ -1815,67 +1852,6 @@ namespace py = pybind11;
           py::arg("window_size_left") = -1,           \
           py::arg("sink")             = std::nullopt);
 
-#define NORM_PYBIND                                \
-    m.def("layernorm2d_fwd",                       \
-          &layernorm2d,                            \
-          py::arg("input"),                        \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon") = 1e-5f,              \
-          py::arg("x_bias")  = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_add",              \
-          &layernorm2d_with_add,                   \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("residual_in"),                  \
-          py::arg("residual_out"),                 \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_smoothquant",      \
-          &layernorm2d_with_smoothquant,           \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("xscale"),                       \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_add_smoothquant",  \
-          &layernorm2d_with_add_smoothquant,       \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("residual_in"),                  \
-          py::arg("residual_out"),                 \
-          py::arg("xscale"),                       \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_dynamicquant",     \
-          &layernorm2d_with_dynamicquant,          \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);       \
-    m.def("layernorm2d_fwd_with_add_dynamicquant", \
-          &layernorm2d_with_add_dynamicquant,      \
-          py::arg("out"),                          \
-          py::arg("input"),                        \
-          py::arg("residual_in"),                  \
-          py::arg("residual_out"),                 \
-          py::arg("yscale"),                       \
-          py::arg("weight"),                       \
-          py::arg("bias"),                         \
-          py::arg("epsilon"),                      \
-          py::arg("x_bias") = std::nullopt);
-
 #define POS_ENCODING_PYBIND                                               \
     m.def("rotary_embedding_fwd", &rotary_embedding, "rotary_embedding"); \
     m.def("batched_rotary_embedding", &batched_rotary_embedding, "batched_rotary_embedding");
@@ -3119,6 +3095,41 @@ namespace py = pybind11;
           py::arg("scale"),                                           \
           py::arg("use_qk_l2norm_in_kernel"),                         \
           py::arg("output"));
+
+#define PAGED_PREFILL_GFX1201_PYBIND                               \
+    m.def("paged_prefill_gfx1201_fwd",                             \
+          &aiter::paged_prefill_gfx1201_fwd,                       \
+          "gfx1201 causal paged prefill attention (HIP).",         \
+          py::arg("q"),                                            \
+          py::arg("k_cache"),                                      \
+          py::arg("v_cache"),                                      \
+          py::arg("out"),                                          \
+          py::arg("cu_seqlens_q"),                                 \
+          py::arg("seqused_k"),                                    \
+          py::arg("block_table"),                                  \
+          py::arg("softmax_scale"),                                \
+          py::arg("q_scale"));                                     \
+    m.def("paged_prefill_gfx1201_dequant_kv",                      \
+          &aiter::paged_prefill_gfx1201_dequant_kv,                \
+          "gfx1201 INT8 KV cache to BF16 with per-channel scale.", \
+          py::arg("k_cache"),                                      \
+          py::arg("v_cache"),                                      \
+          py::arg("k_scale"),                                      \
+          py::arg("v_scale"),                                      \
+          py::arg("k_out"),                                        \
+          py::arg("v_out"));
+
+#define FLASH_ATTN_FWD_GFX1201_PYBIND                                   \
+    m.def("flash_attn_fwd_gfx1201",                                     \
+          &aiter::flash_attn_fwd_gfx1201,                               \
+          "gfx1201 dense flash-attention forward, BF16, head size 128.", \
+          py::arg("q"),                                                 \
+          py::arg("k"),                                                 \
+          py::arg("v"),                                                 \
+          py::arg("out"),                                               \
+          py::arg("softmax_lse"),                                       \
+          py::arg("softmax_scale"),                                     \
+          py::arg("causal"));
 
 #define GDR_DECODE_PACKED_BF16_PYBIND                  \
     m.def("gdr_decode_packed_bf16",                    \
