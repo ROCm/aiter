@@ -42,8 +42,8 @@ from ..triton._triton_kernels.gated_delta_net.utils import (
     prepare_num_chunks,
     prepare_rebased_cu_seqlens,
 )
-from .kernels.gdr_prefill import compile_gdn_prepare
-from .kernels.gdr_prefill.chunk_gated_delta_h import PHASE_BUILD_MAP, PHASE_EMIT
+from .kernels.gdn.chunk_gated_delta_h import PHASE_BUILD_MAP, PHASE_EMIT
+from .kernels.gdn.gdn_prepare import compile_gdn_prepare
 from .kernels.tensor_shim import _run_compiled
 
 # log2(e); g pre-scaled by this constant lets the kernel use exp2(g) in
@@ -578,7 +578,7 @@ def _get_or_compile_opt(
     The kernel module is imported lazily here, so importing this module for the
     prepare wrapper alone stays cheap.
     """
-    from .kernels.gdr_prefill import compile_chunk_gated_delta_h
+    from .kernels.gdn.chunk_gated_delta_h import compile_chunk_gated_delta_h
 
     return compile_chunk_gated_delta_h(
         K=K,
@@ -1186,7 +1186,7 @@ def _build_chunk_gdn_block_maps(
 def _get_or_compile_chunk_gdn_carry(
     heads: int, use_initial_state: bool, state_bf16: bool = False, num_xcds: int = 1
 ):
-    from .kernels.gdr_prefill.chunk_gdn_carry_gfx950 import compile_chunk_gdn_carry
+    from .kernels.gdn.chunk_gdn_carry_gfx950 import compile_chunk_gdn_carry
 
     return compile_chunk_gdn_carry(
         H=heads,

@@ -598,6 +598,15 @@ class AiterAsmKernel : private AiterAsmKernelFast
 
 } // namespace
 
+// The arch an asm kernel table is keyed by, for the gcnArchName prefix `arch`.
+static inline std::string asm_arch_id(std::string arch)
+{
+    // With the A0 opt-in, gfx1250-strict loads the gfx1250 asm code objects.
+    if(arch == "gfx1250-strict" && gfx1250_a0_asm_allowed())
+        return "gfx1250";
+    return arch;
+}
+
 static const std::string get_gpu_arch()
 {
     int device_count;
@@ -614,13 +623,16 @@ static const std::string get_gpu_arch()
 
     std::string arch_full = dev_prop.gcnArchName;
     size_t colon_pos      = arch_full.find(':');
-    std::string arch =
-        colon_pos != std::string::npos ? arch_full.substr(0, colon_pos) : arch_full;
-    // With the A0 opt-in, gfx1250-strict loads the gfx1250 asm code objects.
-    if(arch == "gfx1250-strict" && gfx1250_a0_asm_allowed())
-        return "gfx1250";
-    return arch;
+    return asm_arch_id(colon_pos != std::string::npos ? arch_full.substr(0, colon_pos) : arch_full);
 }
+
+// The arch an asm kernel table is keyed by, for the caller's arch `arch` (as
+// get_gfx_runtime() names it), or the device's when `arch` is null or empty. A
+// query that takes the arch from its caller runs without a device: an AOT
+// replay hides the GPUs and names the arch in GPU_ARCHS, and asking HIP there
+// aborts the process.
+static inline std::string asm_arch_id_or_device(const char* arch)
+{ return (arch == nullptr || arch[0] == '\0') ? get_gpu_arch() : asm_arch_id(arch); }
 
 static inline bool is_fp8_ocp_arch()
 {

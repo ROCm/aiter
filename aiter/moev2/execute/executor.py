@@ -12,16 +12,15 @@ Please do not modify this code without coordinating with the moev2 owners (@qli8
 aiter/moev2/README.md.
 """
 
-import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.moe_limits import normalize_swiglu_limit
+from aiter.ops.moe_limits import kernel_swiglu_limit
 
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
@@ -64,8 +63,10 @@ class Call:
 @dataclass(frozen=True)
 class Derived:
     """The part of `prologue` that reads only what `call_cache.signature` keys, so the
-    calls of one signature share it. `swiglu_limit`: the normalized SiLU limit the call
-    runs with, None where it keeps its own."""
+    calls of one signature share it. `swiglu_limit`: the limit the call runs with,
+    `moe_limits.kernel_swiglu_limit` of the caller's (a Swiglu one of None or 0 is 7.0,
+    a SiLU one of 0 or inf is None, any other activation's is None; a g1u0 call does
+    not clamp)."""
 
     activation: ActivationType
     swiglu_limit: float | None
@@ -83,15 +84,6 @@ class Derived:
 def derive(call, quant_remap) -> Derived:
     """The validation and derived values of `prologue` that read only keyed parts."""
     activation = ActivationType(call["activation"])
-    swiglu_limit = call["swiglu_limit"]
-    normalized = None
-    if (
-        activation == ActivationType.Silu
-        and swiglu_limit is not None
-        and swiglu_limit != 0
-        and swiglu_limit != math.inf
-    ):
-        normalized = normalize_swiglu_limit(swiglu_limit)
     quant_type = QuantType(call["quant_type"])
     gate_mode = GateMode(call["gate_mode"])
     block_size_M = call["block_size_M"]
@@ -106,6 +98,7 @@ def derive(call, quant_remap) -> Derived:
         inter_dim * 2,
     ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
     isG1U1 = inter_dim != w1.shape[1]
+    swiglu_limit = kernel_swiglu_limit(activation, call["swiglu_limit"], isG1U1)
     dtype = call["hidden_states"].dtype if call["dtype"] is None else call["dtype"]
     assert dtype in [
         dtypes.fp16,
@@ -113,7 +106,7 @@ def derive(call, quant_remap) -> Derived:
     ], f"Fused_moe unsupported out dtype: {dtype}"
     return Derived(
         activation,
-        normalized,
+        swiglu_limit,
         quant_remap.get(quant_type, quant_type),
         gate_mode,
         block_size_M,
@@ -137,8 +130,7 @@ def prologue(call, quant_remap, *, prepare=True, derived=None) -> Call:
     """
     if derived is None:
         derived = derive(call, quant_remap)
-    if derived.swiglu_limit is not None:
-        call = {**call, "swiglu_limit": derived.swiglu_limit}
+    call = {**call, "swiglu_limit": derived.swiglu_limit}
     hidden_states = call["hidden_states"]
     M = call["topk_ids"].shape[0]
     if (
@@ -308,13 +300,19 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     )
     if not (is_situv2 or is_swiglu_rerouted):
         return None
+    arch = get_gfx_runtime()
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     for bad, why in (
         (
-            get_gfx() not in ("gfx942", "gfx950"),
-            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={get_gfx()!r})",
+            arch not in ("gfx942", "gfx950"),
+            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
         ),
-        (c["bias1"] is not None or c["bias2"] is not None, "per-expert bias"),
+        # The largest biased SwiGLU default tile exceeds gfx942's LDS.
+        (
+            (arch != "gfx950" or is_situv2 or c.gate_mode != GateMode.SEPARATED)
+            and (c["bias1"] is not None or c["bias2"] is not None),
+            "per-expert bias",
+        ),
         (c["expert_mask"] is not None, "expert-parallel masking"),
         (
             not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),

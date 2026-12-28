@@ -33,11 +33,11 @@ on:
         default: false
 
 concurrency:
-  # Labels other than ci:triton-300x and ci:triton-355 change nothing here: such
-  # a run gets a group of its own, so it cannot cancel the run in progress, and
-  # all its jobs skip. Each push to main gets a group of its own, so no merge
-  # cancels the run of an earlier one.
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:triton-300x", "ci:triton-355"]'), github.event.label.name) && format('-{0}', github.run_id) || '' }}
+  # Labels other than run-ci, ci:triton-300x, and ci:triton-355 change nothing
+  # here: such a run gets a group of its own, so it cannot cancel the run in
+  # progress, and all its jobs skip. Each push to main gets a group of its own,
+  # so no merge cancels the run of an earlier one.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["run-ci", "ci:triton-300x", "ci:triton-355"]'), github.event.label.name) && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -91,8 +91,9 @@ jobs:
 
   # Step 1: split triton tests into 8 shards, output triton_shard_0.list ... triton_shard_7.list
   split_triton_tests:
-    # Not for drafts, nor for labels other than ci:triton-300x and ci:triton-355.
-    if: ${{ !github.event.pull_request.draft && (github.event.action != 'labeled' && github.event.action != 'unlabeled' || contains(fromJSON('["ci:triton-300x", "ci:triton-355"]'), github.event.label.name)) }}
+    # Not for drafts, nor for labels other than run-ci, ci:triton-300x, and
+    # ci:triton-355.
+    if: ${{ !github.event.pull_request.draft && (github.event.action != 'labeled' && github.event.action != 'unlabeled' || contains(fromJSON('["run-ci", "ci:triton-300x", "ci:triton-355"]'), github.event.label.name)) }}
     runs-on: ubuntu-latest
     outputs:
       shard_count: 8
@@ -288,6 +289,11 @@ jobs:
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
+      - name: Pull Triton test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         env:
           DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
@@ -302,7 +308,7 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
@@ -458,6 +464,11 @@ jobs:
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
+      - name: Pull Triton test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         env:
           DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
@@ -472,7 +483,7 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
