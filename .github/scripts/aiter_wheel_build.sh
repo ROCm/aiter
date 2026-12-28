@@ -27,6 +27,10 @@ bash .github/scripts/aiter_wheel_build_deps.sh
 if [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
   # shellcheck source=.github/scripts/aiter_sccache_env.sh
   . .github/scripts/aiter_sccache_env.sh
+  if [ "${AITER_USE_SCCACHE:-0}" = 1 ]; then
+    HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} -DAITER_HIPCC_COMPILE_FLAGS_APPEND_SELFTEST=1" \
+      python3 .github/scripts/aiter_hipcc_driver_selftest.py
+  fi
 fi
 if [ -n "${AITER_CI_IMAGE_ID:-}" ]; then
   python3 .github/scripts/aiter_build_env.py \

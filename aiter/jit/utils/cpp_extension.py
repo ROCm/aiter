@@ -342,6 +342,13 @@ def _sccache_hip_compiler_command(compiler: str) -> str:
     return f"{_posix_path(sccache)} {_posix_path(compiler)}"
 
 
+def _hipcc_compile_flags_append() -> list[str]:
+    value = os.environ.get("HIPCC_COMPILE_FLAGS_APPEND", "")
+    if not value.strip():
+        return []
+    return [shlex.quote(flag) for flag in shlex.split(value)]
+
+
 def _get_rocm_clang_path() -> str:
     """Compiler path for sccache's native ROCm clang HIP mode.
 
@@ -2032,6 +2039,7 @@ def _write_ninja_file(
             "hip",
             f"--rocm-path={shlex.quote(_posix_path(ROCM_HOME))}",
         ] + cuda_cflags
+        cuda_post_cflags += _hipcc_compile_flags_append()
     flags = [f'cflags = {" ".join(cflags)}']
     flags.append(f'post_cflags = {" ".join(post_cflags)}')
     if with_cuda:
