@@ -142,16 +142,16 @@ for file in "${sharded_files[@]}"; do
     fi
     # Persistent MLA op-tests always pass work_meta_data; disable the decode
     # batch gate so they exercise the persistent kernel at every batch size.
-    test_cmd=(timeout 240m python3 "$file")
+    test_cmd=(timeout 60m python3 "$file")
     case "$file" in
         op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py|op_tests/test_flydsl_mxmoe_gemm1_bf16q.py)
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_gemm_a8w8.py)
             # This suite checks correctness across thousands of tuned shapes.
             # Check every shape once; the suite also times one shape per CSV
             # kernel configuration. Dedicated runs can retain 100 iterations.
-            test_cmd=(timeout 240m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
+            test_cmd=(timeout 60m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
             ;;
         op_tests/test_gemm_group32_interface.py)
             # pytest-style with no __main__, so direct execution would only
@@ -160,7 +160,7 @@ for file in "${sharded_files[@]}"; do
             # so when skipping it elsewhere. A probe that fails fails the file:
             # it must not fall back to an import that runs no case.
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 bash -c '
                     set -euo pipefail
                     test_file=$1
@@ -184,39 +184,39 @@ for file in "${sharded_files[@]}"; do
             # __main__, so `python3 "$file"` would exit 0 without executing a
             # case. Dispatch it through pytest, which exits non-zero (5) when
             # no tests are collected, so an empty run cannot report success.
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/flydsl_tests/test_iod_layout.py|op_tests/test_mha_varlen_batch_invariance.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/cpp/test_pa_decode_gluon_aot.py)
             # Compile the Gluon PA AOT path (D256 and padded D192) and check its
             # width guards; the 144-case accuracy sweep stays a manual run.
-            test_cmd=(timeout 240m python3 -m pytest -q -k "not normal_accuracy" "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q -k "not normal_accuracy" "$file")
             ;;
         op_tests/test_moe_cktile_stage1_splitk.py)
             # The standalone benchmark omits selector and expected-error tests.
             # Use pytest to run these alongside the numerical regression cases.
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_mla_v4_nm.py)
             # The test cases are pytest functions; the script entry point is an
             # opt-in perf sweep that exits 0 without running anything by default.
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_mla_nvfp4.py|op_tests/test_mla_nvfp4_decode_prep.py)
             # The test cases are pytest functions; test_mla_nvfp4.py has no script
             # entry point and the decode prep's is a benchmark. Both skip off gfx1250.
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/multigpu_tests/bench_mega_moe.py)
             {
                 echo "Running MegaMoE fused-scatter accuracy on 8 GPUs when supported"
             } | tee -a latest_test.log
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 bash -c '
                     set -euo pipefail
                     test_file=$1
@@ -239,7 +239,7 @@ for file in "${sharded_files[@]}"; do
                 echo "Running comm-fused MoE production validation on 8 GPUs when supported"
             } | tee -a latest_test.log
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 torchrun
                 --standalone
                 --nproc_per_node=8
@@ -254,7 +254,7 @@ for file in "${sharded_files[@]}"; do
             # batches under CUDA graph replay and at m=0, the big-M kernel and the fused
             # tail. The full sweep (--models m3 glm5, every case) runs by hand.
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 bash -c '
                     set -euo pipefail
                     test_file=$1
@@ -287,7 +287,7 @@ for file in "${sharded_files[@]}"; do
             # and capacity, shared_in, edges, the norm), by hand. Needs an 8-XCD
             # gfx950 and mori.
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 bash -c '
                     set -euo pipefail
                     test_file=$1
@@ -314,7 +314,7 @@ for file in "${sharded_files[@]}"; do
             # 6 ranks has no gather / scatter kernels (NCCL fallback) and a
             # one-stage all-reduce whose 512 threads do not split evenly.
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 bash -c '
                     set -euo pipefail
                     test_file=$1
@@ -336,11 +336,11 @@ for file in "${sharded_files[@]}"; do
             {
                 echo "Using AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 for $file"
             } | tee -a latest_test.log
-            test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 240m python3 "$file")
+            test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
             ;;
         op_tests/test_mla_persistent_round_robin.py)
             test_cmd=(
-                env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 240m
+                env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m
                 bash -ec '
                     python3 "$1" --folded-fp8-regression
                     exec python3 "$1"
@@ -349,17 +349,17 @@ for file in "${sharded_files[@]}"; do
             )
             ;;
         op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
-            test_cmd=(timeout 240m python3 -m pytest -q "$file")
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_f4gemm.py)
-            test_cmd=(timeout 240m python3 "$file" --mode func)
+            test_cmd=(timeout 60m python3 "$file" --mode func)
             ;;
         op_tests/test_gemm_a6w6.py)
             {
                 echo "Running tuned dispatch plus every compatible A6W6 ASM kernel"
             } | tee -a latest_test.log
             test_cmd=(
-                timeout 240m
+                timeout 60m
                 bash -c '
                     set -euo pipefail
                     test_file=$1
@@ -373,19 +373,19 @@ for file in "${sharded_files[@]}"; do
             {
                 echo "Running tuned dispatch, independent Wan references, and every mixed ASM kernel on fully padded M/N/K tails"
             } | tee -a latest_test.log
-            test_cmd=(timeout 240m python3 "$file")
+            test_cmd=(timeout 60m python3 "$file")
             ;;
         op_tests/test_moe_2stage.py)
             if [[ "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
                 {
                     echo "Running $file with the FULL MoE CI profile (nightly/on-demand): entire dtype/quant/token/activation sweep"
                 } | tee -a latest_test.log
-                test_cmd=(timeout 240m env AITER_MOE_2STAGE_CI_PROFILE=full python3 "$file")
+                test_cmd=(timeout 75m env AITER_MOE_2STAGE_CI_PROFILE=full python3 "$file")
             else
                 {
                     echo "Running $file with the standard MoE CI profile: representative token sweep, every tuned CSV kernel validated once"
                 } | tee -a latest_test.log
-                test_cmd=(timeout 240m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
+                test_cmd=(timeout 60m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
             fi
             ;;
     esac

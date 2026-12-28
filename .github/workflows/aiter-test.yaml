@@ -962,10 +962,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Split Aiter Tests (8 shards)
-        run: |
-          ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
-          echo op_tests/test_mha.py > aiter_shard_0.list
-          echo op_tests/test_batch_prefill.py > aiter_shard_1.list
+        run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
 
       - name: Build standard test matrix
         id: standard_matrix
@@ -1012,7 +1009,7 @@ jobs:
                       "shard_idx": shard_idx,
                   }
                   for runner, label in selected
-                  for shard_idx in range(2)
+                  for shard_idx in range(8)
               ]
 
           # MI300 runners start the job as a container; the other runner
@@ -1461,7 +1458,7 @@ jobs:
           pip show amd-aiter || true
 
       - name: Tests
-        timeout-minutes: 330
+        timeout-minutes: 120
         env:
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
