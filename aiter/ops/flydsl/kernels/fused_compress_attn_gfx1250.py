@@ -2400,7 +2400,7 @@ def _build_kernel_fp4(
             # The block is needed only by the stores. Its load waits under the window
             # loads.
             block = block_tables[seq * stride_block_tables + entry // KPB]
-            cache_row = fx.Int64(block * KPB + entry % KPB)
+            cache_row = fx.Int64(block) * fx.Int64(KPB) + fx.Int64(entry % KPB)
 
             # --- 3. Softmax pool, RMSNorm, RoPE and MXFP4 ---
             pooled = _fp4_softmax_pool(values, scores)
