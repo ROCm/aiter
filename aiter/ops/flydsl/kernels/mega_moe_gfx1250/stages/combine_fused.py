@@ -289,13 +289,13 @@ class _FusedScatterCombine:
                 shared_add.dim() == 3
                 and shared_add.shape[0] >= 1
                 and shared_add.shape[1:] == (count, self.config.hidden_dim)
+                and shared_add.device == res.combine_output.device
             ):
                 shared_count = shared_add.shape[0]
             if (
                 not shared_count
                 or shared_add.dtype != torch.bfloat16
                 or not shared_add.is_contiguous()
-                or shared_add.device != res.combine_output.device
             ):
                 raise ValueError(
                     f"shared_add must be a contiguous bf16 [>={count}, "

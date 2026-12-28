@@ -1548,6 +1548,20 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     run_rank(unplaced, loc1, 65)
 
 
+@pytest.mark.parametrize("shape, device", [((1, 256), "cpu"), ((2, 256), "meta")])
+def test_prepare_shared_rejects_mismatched_input(shape, device):
+    from unittest.mock import Mock
+
+    ep = object.__new__(transport._EpDispatcher)
+    ep._combine = Mock()
+    shared = types.SimpleNamespace(
+        x=torch.empty(shape, device=device), output=torch.empty(1, 2, 256)
+    )
+    with pytest.raises(ValueError, match="shared expert input"):
+        ep.prepare_shared(shared, torch.empty(2, 256))
+    ep._combine.preload_shared.assert_not_called()
+
+
 @pytest.mark.parametrize("eligible", [True, False])
 def test_forward_runs_shared_experts_once(eligible):
     from types import SimpleNamespace as NS
@@ -1723,7 +1737,7 @@ def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch,
         combine.finish(
             routing,
             bits,
-            shared_add=torch.empty(2, hidden, dtype=torch.bfloat16, device="meta"),
+            shared_add=torch.empty(1, 2, hidden, dtype=torch.bfloat16, device="meta"),
         )
     for shape in [(1, hidden), (0, 2, hidden), (1, 3, hidden), (2, 2, hidden - 1)]:
         with pytest.raises(ValueError, match="shared_add"):

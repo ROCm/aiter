@@ -782,7 +782,8 @@ class _Stage1Fusion:
         return self._packed_sc
 
     def _variant_tokens(self, shared_experts=None):
-        """Cover producer, placed W1 and gate/up variants for the full capacity."""
+        """One token count per producer, placed W1 and gate/up variant,
+        in the same order for startup and the first collective."""
         compact_rows = shared_experts.compact_rows if shared_experts is not None else -1
         reps = {}
         for n in range(self.d.config.max_tokens_per_rank + 1):

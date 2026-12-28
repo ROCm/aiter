@@ -947,7 +947,7 @@ class DeviceMoEPipeline:
     # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
     def _layer_step(self, x, layer_idx):
         ids, wts = self.routings[layer_idx]
-        xn = _rmsnorm(x)
+        xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
         index = layer_idx if self.layer_factory else 0
         shared = self.shared_layers[index]
         if shared is not None and self.n_layers != 1:
@@ -974,7 +974,7 @@ class DeviceMoEPipeline:
             combine_quant=self.combine_quant,
             shared_experts=shared,
         )
-        return x + y
+        return x + y  # residual
 
     def _pipeline(self, x0):
         x = x0
