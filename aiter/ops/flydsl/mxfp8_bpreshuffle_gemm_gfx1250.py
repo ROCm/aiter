@@ -678,6 +678,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             xcd_swizzle,
             rotate_n,
             n_major,
+            False,  # fuse_act_mul
+            0.0,  # act_limit
             l2_prefetch,
         )
         _run_compiled(

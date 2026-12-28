@@ -654,6 +654,38 @@ def batched_gemm_a8w8_mxscale_bpreshuffle(
     )
 
 
+def _gate_up_silu_mxfp8_32_fake(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    swiglu_limit: float = 0.0,
+) -> tuple[Tensor, Tensor]:
+    m = XQ.shape[0]
+    inter = WQ.shape[0] // 2
+    act = torch.empty((m, inter), dtype=dtypes.fp8, device=XQ.device)
+    act_scale = torch.empty((m, inter // 32), dtype=dtypes.fp8_e8m0, device=XQ.device)
+    return act, act_scale
+
+
+@torch_compile_guard(mutates_args=[], gen_fake=_gate_up_silu_mxfp8_32_fake)
+def gate_up_silu_mxfp8_32(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    swiglu_limit: float = 0.0,
+) -> tuple[Tensor, Tensor]:
+    """gate_up GEMM with fused SwiGLU and group-32 MXFP8 quant on gfx1250."""
+    from .flydsl.batched_gemm_a8w8_gfx1250 import run_gate_up_silu_mxfp8_32_gfx1250
+
+    act, act_scale = _gate_up_silu_mxfp8_32_fake(XQ, WQ, x_scale, w_scale, 0.0)
+    run_gate_up_silu_mxfp8_32_gfx1250(
+        XQ, WQ, x_scale, w_scale, act, act_scale, swiglu_limit
+    )
+    return act, act_scale
+
+
 def gen_batched_gemm_a8w8_tune_fake_tensors(
     XQ: Tensor,
     WQ: Tensor,
