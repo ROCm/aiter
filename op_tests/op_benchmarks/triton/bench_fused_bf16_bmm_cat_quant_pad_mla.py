@@ -292,7 +292,9 @@ def print_kernels(M, args, cat_quant, calls=4):
     """Kernels each provider launches over a few calls, to compare with the
     kernel names in a model trace. Every kernel should show up once per call."""
     for provider in args.providers:
-        fn, rot_bufs = provider_case(make_bencher(args), M, provider, args, cat_quant)
+        bencher = make_bencher(args)
+        bencher.min_pool_len = bencher.max_pool_len = 1  # nothing is timed here
+        fn, rot_bufs = provider_case(bencher, M, provider, args, cat_quant)
         inputs = rot_bufs[0]
         fn(**inputs)
         torch.cuda.synchronize()
