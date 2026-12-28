@@ -262,7 +262,8 @@ def parse_args(args: list[str] | None = None):
         type=str,
         choices=["bandwidth_bound", "compute_bound"],
         default="bandwidth_bound",
-        help="Kernel variant to use (gluon only). Default: bandwidth_bound.",
+        help="Variant of the persistent gluon kernel (other runs ignore it). "
+        "Default: bandwidth_bound.",
     )
     return get_ff_args(parser, args=args)
 

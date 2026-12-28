@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import math
 
 import torch
 import triton
@@ -108,7 +107,8 @@ def gemm_a16w16_(
             "silu_exp2", "relu").
         skip_reduce (Optional[bool]): [triton only] Skip reduction of split-K partial
             results. Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
-        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound").
+        kernel_type (str): [gluon, persistent only] Kernel variant ("bandwidth_bound",
+            "compute_bound"). Other calls ignore it.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
@@ -184,7 +184,8 @@ def _gemm_a16w16_routed(
         activation (Optional[str]): "gelu", "gelu_tanh", "silu", "silu_exp2"
             or "relu", applied after the bias.
         skip_reduce (Optional[bool]): Return the split-K partials.
-        kernel_type (str): Gluon kernel variant. It sets the schedule, not the result.
+        kernel_type (str): Variant of the persistent Gluon kernel. It sets the schedule,
+            not the result. Other calls ignore it.
         persistent (bool): Use the persistent kernel. It sets the schedule,
             not the result. It does not support skip_reduce.
     """
@@ -263,6 +264,9 @@ def _gemm_a16w16_native(
             assert (
                 _is_gluon_available()
             ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+            from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+                create_warp_bases,
+            )
             from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16_persistent import (
                 _KERNEL_MAP as _GLUON_PERSISTENT_KERNEL_MAP,
             )
@@ -331,11 +335,6 @@ def _gemm_a16w16_native(
                     f"{w.stride()}"
                 )
 
-            warp_bases = tuple(
-                (0, 1) if i == 0 else (1 << (i - 1), 0)
-                for i in range(num_warps.bit_length() - 1)
-            )
-
             _LOGGER.info(
                 "GEMM_A16W16 [gluon, persistent]: x=%s w=%s",
                 x.shape,
@@ -372,7 +371,7 @@ def _gemm_a16w16_native(
                 NUM_BUFFERS=NUM_BUFFERS,
                 NUM_KSPLIT=NUM_KSPLIT,
                 SPLITK_BLOCK_SIZE=SPLITK_BLOCK_SIZE,
-                WARP_BASES=warp_bases,
+                WARP_BASES=create_warp_bases(num_warps),
                 TRANSPOSE=TRANSPOSE,
                 activation=_get_activation_from_str(activation) if activation else None,
                 USE_ACTIVATION=activation is not None,
@@ -470,6 +469,7 @@ def _gemm_a16w16_native(
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+            create_warp_bases,
             gemm_a16w16_gfx1250,
         )
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
@@ -527,12 +527,6 @@ def _gemm_a16w16_native(
         if y is None:
             y = torch.empty((M, N), dtype=dtype, device=x.device)
 
-        # The first warp bit walks N, the others walk M (none for one warp).
-        warp_bases = [
-            (0, 1) if i == 0 else (1 << (i - 1), 0)
-            for i in range(int(math.log2(num_warps)))
-        ]
-
         _LOGGER.info(
             "GEMM_A16W16 [gluon/gfx1250]: x=%s w=%s layout=%s", x.shape, w.shape, layout
         )
@@ -556,7 +550,7 @@ def _gemm_a16w16_native(
             BLOCK_K=config["BLOCK_K"],
             NUM_BUFFERS=num_buffers,
             LAYOUT=layout,
-            warp_bases=tuple(warp_bases),
+            warp_bases=create_warp_bases(num_warps),
             num_warps=num_warps,
             # num_ctas is the cluster size at launch; the kernel also reads it.
             num_ctas=num_ctas,

@@ -477,11 +477,8 @@ def _gfx1250_base_config():
     }
 
 
-# One key changed at a time from a base config that uses every path's default. K = 2880 is
-# 45 full K tiles; K = 2912 is not a multiple of BLOCK_K (a partial last tile); K = 64 has
-# one K tile, fewer than the NUM_BUFFERS - 1 tiles of the pipeline. The keys that change
-# the LDS tiles, the descriptors or the cluster layouts run in every layout; the others
-# only in TN.
+# One key changed at a time, with full (K = 2880), partial (K = 2912) and too few (K = 64)
+# K tiles. The keys that change the tile or cluster layouts run in every operand layout.
 _GFX1250_LAYOUT_KEY_CASES = [
     {},
     {"TDM_FUSION": 1},
