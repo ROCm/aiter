@@ -325,6 +325,30 @@ def check_digest(tmp: Path) -> None:
     )
     if without_root(sccache, "/workspace") != canonical:
         raise AssertionError("sccache ROCm clang flags were not canonicalized")
+    old_home = os.environ.get("ROCM_HOME")
+    old_path = os.environ.get("ROCM_PATH")
+    try:
+        os.environ["ROCM_HOME"] = "/opt/rocm-home"
+        os.environ["ROCM_PATH"] = "/opt/rocm-path"
+        sccache = (
+            b"nvcc = /workspace/.aiter-sccache/bin/v0.23.0/x86_64-unknown-linux-musl/"
+            b"sccache /opt/rocm-home/llvm/bin/clang++\n"
+            b"cuda_cflags = -x hip --rocm-path=/opt/rocm-home -I/workspace/csrc\n"
+        )
+        canonical = (
+            b"nvcc = /opt/rocm-home/bin/hipcc\n" b"cuda_cflags = -I@REPO@/csrc\n"
+        )
+        if without_root(sccache, "/workspace") != canonical:
+            raise AssertionError("ROCM_HOME sccache flags were not canonicalized")
+    finally:
+        if old_home is None:
+            os.environ.pop("ROCM_HOME", None)
+        else:
+            os.environ["ROCM_HOME"] = old_home
+        if old_path is None:
+            os.environ.pop("ROCM_PATH", None)
+        else:
+            os.environ["ROCM_PATH"] = old_path
     base = digest()
     if digest() != base:
         raise AssertionError("two runs gave different digests")

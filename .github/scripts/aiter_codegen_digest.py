@@ -48,6 +48,19 @@ TARGETS = ("gfx942;gfx950", "gfx950")
 ENV_IGNORED = {"_", "OLDPWD", "PWD", "SHLVL", "AITER_MAX_JOBS"}
 
 
+def rocm_roots():
+    """ROCm roots that may appear in generated Ninja files."""
+    roots = []
+    for root in (
+        os.environ.get("ROCM_HOME"),
+        os.environ.get("ROCM_PATH"),
+        "/opt/rocm",
+    ):
+        if root and root not in roots:
+            roots.append(root)
+    return roots
+
+
 def copy_repo(repo, dst):
     def ignore(path, names):
         rel = os.path.relpath(path, repo)
@@ -133,16 +146,17 @@ def without_root(data, root):
     # language flags. The build-input digest names the compiler inputs, not the
     # cache transport, so normalize the sccache rule back to the canonical hipcc
     # shape used by main and by non-sccache builds.
-    rocm = os.environ.get("ROCM_PATH") or "/opt/rocm"
-    hipcc = os.fsencode(os.path.join(rocm, "bin", "hipcc"))
     sccache = rb"(?:@SCCACHE@|@SCCACHE_ROOT@/bin/[^\s]+/sccache)"
-    for clang in (
-        os.path.join(rocm, "bin", "amdclang++"),
-        os.path.join(rocm, "llvm", "bin", "clang++"),
-    ):
-        data = re.sub(sccache + rb" " + re.escape(os.fsencode(clang)), hipcc, data)
+    for rocm in rocm_roots():
+        hipcc = os.fsencode(os.path.join(rocm, "bin", "hipcc"))
+        for clang in (
+            os.path.join(rocm, "bin", "amdclang++"),
+            os.path.join(rocm, "llvm", "bin", "clang++"),
+            os.path.join(rocm, "llvm", "bin", "amdclang++"),
+        ):
+            data = re.sub(sccache + rb" " + re.escape(os.fsencode(clang)), hipcc, data)
+        data = drop_flag(data, re.escape(os.fsencode(f"--rocm-path={rocm}")))
     data = drop_flag(data, rb"-x\s+hip")
-    data = drop_flag(data, re.escape(os.fsencode(f"--rocm-path={rocm}")))
     return data
 
 
