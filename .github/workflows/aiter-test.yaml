@@ -352,7 +352,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          container="aiter_wheel_build_${{ matrix.python_version }}"
+          container="aiter_wheel_build_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${GITHUB_JOB}_${{ matrix.python_version }}"
           image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
           echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
           echo "container=${container}" >> "$GITHUB_OUTPUT"
