@@ -241,6 +241,15 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
+        "a bf16 clamp on gfx1201 (5.157)",
+        frozenset({"a16w16"}),
+        r"^no feasible plan$",
+        lambda p: p.arch == "gfx1201" and _clamp_ck_skips(p),
+        "as above, on an arch without the FlyDSL kernels (their MFMA): legacy runs CK, "
+        "which raises for a SiLU clamp and runs a Swiglu one at 7.0 (a legacy bug)",
+        triage="legacy bug",
+    ),
+    Known(
         "a SiLU clamp CK stage 1 cannot apply (5.157)",
         frozenset({"a8w8_blockscale"}),
         r": ck\.gemm1: no default params",

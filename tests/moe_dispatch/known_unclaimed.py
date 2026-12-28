@@ -153,12 +153,30 @@ FEATURES = (
     ),
 )
 
+
+def _gfx1201_int8(problem):
+    from aiter import dtypes
+
+    return problem.arch == "gfx1201" and problem.w1.dtype == dtypes.i8
+
+
 KNOWN = (
     Unclaimed(
-        "gfx1201: no v2 path (1b.2)",
-        lambda p: p.arch == "gfx1201",
-        "no path lists gfx1201; porting it needs a gfx1201 GPU gate",
-        "port",
+        "per_1x32 on gfx1201 (1b.2)",
+        lambda p: p.arch == "gfx1201" and family(p) in _PER_1X32,
+        (
+            "legacy picks CK, CK-Tile, FlyDSL or MXMOE kernels none of which runs on "
+            "gfx1201: CK's MX MoE kernels build empty off gfx9 and gfx125, CK-Tile's "
+            "bf16 16x16x32 MFMA off gfx950 (no output written), the FlyDSL and MXMOE "
+            "kernels need MFMA (gfx1201 has WMMA only)"
+        ),
+        "legacy bug",
+    ),
+    Unclaimed(
+        "int8 on gfx1201 (1b.2)",
+        _gfx1201_int8,
+        "legacy runs ASM stage 1, which has no gfx1201 kernels (hsa/ has none)",
+        "legacy bug",
     ),
     Unclaimed(
         "per_1x32 MXFP4/MXFP8 activations on gfx942",

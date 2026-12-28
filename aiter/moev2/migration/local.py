@@ -42,6 +42,7 @@ from ..segments.mxmoe import (
     _mxfp4_inline_sort_unsupported,
 )
 from ..segments.opus import _opus_stage2_fp8_enabled
+from ..segments.small_m import small_m_inputs
 from ..segments.sort import (
     FUSED_DECODE_FP8_QUANT_TYPES,
     fused_decode_fp8_inputs,
@@ -135,6 +136,7 @@ def call_facts(call) -> CallFacts:
             call["moe_sorting_dispatch_policy"],
             expert_mask,
         ),
+        small_m_inputs(call),
     )
 
 
@@ -435,6 +437,7 @@ class LocalDispatch:
         self.fact_fields = frozenset(
             fact for s in self.segments for cap in s.capabilities for fact in cap.facts
         )
+        self.ahead = any(s.ahead_of_dispatch for s in self.segments)
         self.peek = tuned.cached(maxsize=2048)(self._peek)
         self.resolve = tuned.cached(maxsize=2048)(self._resolve)
         self.relookup = tuned.cached(maxsize=2048)(self._relookup)
@@ -602,7 +605,7 @@ class LocalDispatch:
         token = decision.where[-1]
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
-        if first:
+        if first and not self._ahead_of_dispatch(decision):
             dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
             if dispatched is None:
                 return paths.DECLINED
@@ -664,6 +667,22 @@ class LocalDispatch:
             facts=decision.facts,
             after_sort=after_sort,
         )
+
+    def _ahead_of_dispatch(self, decision) -> bool:
+        """The call runs a plan legacy runs before its dispatch, so its key's lookup
+        logs nothing (`Segment.ahead_of_dispatch`)."""
+        if not self.ahead or decision.dispatched is _UNRESOLVED:
+            return False
+        _, problem = decision.dispatched
+        if problem is None:
+            return False
+        try:
+            plan, _ = self.call_plan(
+                replace(problem, call=decision.facts), decision.cells
+            )
+        except Exception:  # noqa: BLE001 - `_execute` raises it after the lookup logs
+            return False
+        return any(choice.segment.ahead_of_dispatch for choice in plan.segments)
 
     def resolve_call(self, call, q_dtype_a=None, config_file=None, cells=None):
         """The resolution `run(call)` runs, MXFP4 fallbacks included, without running

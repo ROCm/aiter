@@ -166,8 +166,14 @@ def test_known_unclaimed_lists_features_and_reasons_not_new_combinations():
     )  # fmt: skip
     assert ku.find(relu2) is None and a8w8_pt.PATH.takes(relu2)
     assert not a8w8_pt.PATH.takes(replace(relu2, arch="gfx942"))
+    # gfx1201: the CK formats are taken; int8 and per_1x32 kernels do not run there.
     gfx1201 = replace(plain, arch="gfx1201")
-    assert ku.find(gfx1201).name == "gfx1201: no v2 path (1b.2)"
+    assert ku.find(gfx1201) is None and a8w8_pt.PATH.takes(gfx1201)
+    int8 = replace(_problem(w=dtypes.i8), arch="gfx1201")
+    assert ku.find(int8).name == "int8 on gfx1201 (1b.2)"
+    assert not a8w8_pt.PATH.takes(int8)
+    mxfp4 = replace(_problem(QuantType.per_1x32, dtypes.fp4x2), arch="gfx1201")
+    assert ku.find(mxfp4).name == "per_1x32 on gfx1201 (1b.2)"
 
 
 def test_known_declines_match_path_reason_and_problem():
@@ -198,6 +204,14 @@ def test_known_declines_match_path_reason_and_problem():
         False, ActivationType.Silu, False, 0, 0, arch="gfx942", cu_num=304,
     )  # fmt: skip
     assert known_declines.find("a16w16", one_stage, "no feasible plan") is None
+    # A bf16 clamp no kernel applies on gfx1201 (no FlyDSL kernel runs there).
+    plain = _problem(QuantType.No, dtypes.bf16)
+    activation = replace(plain.activation, swiglu_limit=3.0)
+    clamped = replace(plain, activation=activation, arch="gfx1201")
+    found = known_declines.find("a16w16", clamped, "no feasible plan")
+    assert found is not None and "gfx1201" in found.name
+    for other in (replace(clamped, arch="gfx950"), replace(plain, arch="gfx1201")):
+        assert known_declines.find("a16w16", other, "no feasible plan") is None
     bypassed = (
         "ranking a4w4_situv2[mxmoe_fallback]: the next branch (a tuned row is "
         "bypassed) is not ported"

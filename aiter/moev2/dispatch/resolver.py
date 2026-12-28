@@ -734,7 +734,9 @@ def _resolve(
     if not plans:
         return declined("no feasible plan")
     keys = problem.log_keys()
-    if row is not None or default_structure is not None:
+    # Legacy runs these before its dispatch, so it reads no tuned row for the call.
+    ahead = any(len(s) == 1 and s[0].ahead_of_dispatch for s in plans)
+    if row is not None or default_structure is not None or ahead:
         found = None
     elif cells is None:
         found = tuned_table.lookup(problem)
@@ -768,7 +770,7 @@ def _resolve(
     for _, message in file_logs:
         note(message)
     logs = list(file_logs)
-    if default_structure is not None:
+    if default_structure is not None or ahead:
         cfg = selected = None
     elif row is None:
         selected = _selected(problem, logs, found)

@@ -266,22 +266,31 @@ def mxfp8_caps():
     )
 
 
+def _with_gfx1201(caps):
+    """`caps` on gfx1201 too: CK's XDL MoE kernels run there on WMMA
+    (`is_xdl_wmma_supported`); its MX kernels (`gridwise_moe_mx_gemm*`) build empty
+    off gfx9 and gfx125."""
+    return tuple(replace(cap, arch=cap.arch | {"gfx1201"}) for cap in caps)
+
+
 def ck_2stage_caps():
     """The `gen_instances.py` build list: f8 and i8 (and f8 x i4) per-tensor/per-token,
     f8 1x128, fp4 1x32 (fp4 or fp8 activations), and unquantized f16/b16; the f8 1x32
-    calls legacy hands the CK branch, and gate-only Relu2 per-tensor fp8."""
+    calls legacy hands the CK branch, and gate-only Relu2 per-tensor fp8. On gfx1201
+    the f8, f8 x i4 and f16/b16 ones, which legacy runs there (int8 runs on ASM stage
+    1, which has no gfx1201 kernels)."""
     return (
-        a8w8_per_tensor_caps()
+        _with_gfx1201(a8w8_per_tensor_caps())
         + relu2_per_tensor_caps()
-        + a8w8_per_token_caps()
-        + a8w8_blockscale_caps()
+        + _with_gfx1201(a8w8_per_token_caps())
+        + _with_gfx1201(a8w8_blockscale_caps())
         + int8_per_tensor_caps()
         + int8_per_token_caps()
-        + int4_per_token_caps()
+        + _with_gfx1201(int4_per_token_caps())
         + a4w4_caps()
         + a8w4_caps()
         + mxfp8_caps()
-        + a16w16_caps()
+        + _with_gfx1201(a16w16_caps())
     )
 
 

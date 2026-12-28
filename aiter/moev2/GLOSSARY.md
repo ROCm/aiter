@@ -117,5 +117,8 @@ the moev2 docstrings and comments still exists.
 - **whole graph**: an implementation of the whole chain as one segment, named by a
   tuned row (or ranked: legacy's gfx942 default for a clamped SiLU).
   `whole_graph.WholeGraph`
+- **ahead of dispatch**: a segment legacy `_fused_moe_impl` runs before its dispatch,
+  from call facts: no tuned row is read and no lookup logged for the call.
+  `Segment.ahead_of_dispatch`, `small_m.SmallMBf16`
 - **coverage**: per taken problem, a plan, a gap, a legacy region, a declined row or a
   raise. `coverage.KINDS`

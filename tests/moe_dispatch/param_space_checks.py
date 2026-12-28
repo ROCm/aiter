@@ -924,7 +924,7 @@ def known_difference(family, info, raised):
             return Known("legacy raises: fp8 activations with separated gate/up")
         return None
     if gfx == "gfx1201":
-        return Known("gfx1201: no v2 path (todo 1b.2)")
+        return Known("gfx1201: kernels that do not run there (int8, per_1x32; 1b.2)")
     if family == "flydsl" and _is_a8w4_g942(info):
         return Known("gfx942 a8w4: no v2 segment runs the `_g942` stage 1")
     if family == "cktile" and info[4] % 256:

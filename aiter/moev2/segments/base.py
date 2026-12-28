@@ -260,6 +260,10 @@ class Segment:
       shipped tuned row runs it. "hibernating": in no ranking entry and run by no
       shipped row, only by a table passed with AITER_MOEV2_TUNED_TABLE or by a test; it
       needs a GPU test (tests/moe_dispatch/hibernating.py).
+    - `ahead_of_dispatch`: legacy `_fused_moe_impl` runs the segment before its
+      dispatch, from call facts the key does not have: where a whole-graph plan of it
+      is feasible, the resolver reads no tuned row, and `LocalDispatch` logs no lookup
+      for the call (`small_m.SmallMBf16`).
 
     Plan parameters (declared for the tuner and the engine):
 
@@ -364,6 +368,7 @@ class Segment:
     covers: tuple = (Op.SORT, Op.SORT)
     capabilities: tuple = ()
     reach: str = "ranked"
+    ahead_of_dispatch: bool = False
     structure_params: frozenset = frozenset()
     rank_local_params: bool = False
     stateful: bool = False

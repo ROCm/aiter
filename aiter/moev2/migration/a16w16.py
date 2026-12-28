@@ -2,10 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Path `a16w16`: bf16/fp16 activations and weights, unquantized (`QuantType.No`).
 
-Claims `fused_moe_` calls with bf16/fp16 weights (g1u1 or g1u0) on gfx942/gfx950, Silu,
-Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: the padded weights are
-zero), no bias, scatter, caller-chosen activation dtypes, beta or linear_beta, HERD
-routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today g1u1
+Claims `fused_moe_` calls with bf16/fp16 weights (g1u1 or g1u0) on gfx942, gfx950 and
+gfx1201, Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: the padded
+weights are zero), no bias, scatter, caller-chosen activation dtypes, beta or
+linear_beta, HERD routing, deterministic mode or registered presort, outside
+AITER_ONLINE_TUNE. On gfx1201 g1u1 resolves to CK 2-stage, or to gfx1201's bf16 small-M
+kernel (`hip.small_m`) for the calls legacy runs on it ahead of its dispatch. Today g1u1
 resolves to CK 2-stage (default and tuned rows), FlyDSL 2-stage (tuned rows, and its
 untuned kernels for the clamps CK does not apply) or the FlyDSL gfx942 whole graph
 (tuned rows), g1u0 to the 1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a
@@ -30,12 +32,13 @@ from ..segments.asm import AsmFmoe1Stage
 from ..segments.ck import CkGemm1, CkGemm2
 from ..segments.mxfp4 import FlydslGemm1, FlydslGemm2
 from ..segments.quant import QuantA1, QuantInter
+from ..segments.small_m import SmallMBf16
 from ..segments.sort import Sort
 from ..segments.whole_graph import WholeGraph
 from . import local
 
 NAME = "a16w16"
-ARCHS = ("gfx942", "gfx950")
+ARCHS = ("gfx942", "gfx950", "gfx1201")
 SEGMENTS = (
     Sort(),
     QuantA1(),
@@ -46,6 +49,7 @@ SEGMENTS = (
     FlydslGemm2(),
     WholeGraph(),
     AsmFmoe1Stage(),
+    SmallMBf16(),
 )
 
 

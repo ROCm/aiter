@@ -862,11 +862,12 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     assert a8w8_pt.claims(call)
     monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
     assert not a8w8_pt.claims(call)
-    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1201")
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1250")
     monkeypatch.delenv("AITER_ONLINE_TUNE")
     assert not a8w8_pt.claims(call)
-    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx942")
-    assert a8w8_pt.claims(call) and not a8w8_pt.claims(relu2)
+    for arch in ("gfx942", "gfx1201"):
+        monkeypatch.setattr(local, "get_gfx_runtime", lambda arch=arch: arch)
+        assert a8w8_pt.claims(call) and not a8w8_pt.claims(relu2), arch
 
 
 def _a16w16_op_call(dtype=dtypes.bf16):
@@ -946,6 +947,8 @@ def test_claims_only_unquantized_16_bit(monkeypatch):
     # g1u0: the ranking runs the 1-stage `fmoe` keys and declines the rest.
     assert a16w16.claims({**call, "w1": torch.empty(4, 16, 64, dtype=dtypes.bf16)})
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1201")
+    assert a16w16.claims(call)
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1250")
     assert not a16w16.claims(call)
 
 
@@ -1143,6 +1146,237 @@ def test_claims_int8_and_int4_weights(monkeypatch):
         i8 = _problem(quant=quant, fp8=dtypes.i8).with_features(add=doweight)
         assert not owner.takes(i8)
         assert owner.takes(_problem(quant=quant).with_features(add=doweight))
+
+
+def test_gfx1201_claims_the_ck_formats_legacy_runs_there(monkeypatch):
+    """gfx1201 (1b.2): the formats legacy runs there on CK's XDL kernels are claimed
+    and default to CK 2-stage; int8 (ASM stage 1) and per_1x32 (CK MX, CK-Tile, FlyDSL
+    and MXMOE kernels, none of which runs there) are not."""
+    from aiter.moev2.dispatch.ranking import _structure
+    from aiter.moev2.dispatch.ranking_table import CK_2STAGE
+    from aiter.moev2.migration import a8w8_pt, a8w8_ptok, local
+
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1201")
+    modules = {m.NAME: m for m in _local_path_modules()}
+    for base in ("a16w16", "a8w8_pt", "a8w8_ptok", "a8w8_blockscale", "a8w8_ptok_i4"):
+        claimed = [n for n, m in modules.items() if m.claims(_claimed_op_call(base))]
+        assert claimed == [base.removesuffix("_i4")], base
+    for base, owner in (("a8w8_pt_i8", a8w8_pt), ("a8w8_ptok_i8", a8w8_ptok)):
+        assert owner.why_not(_claimed_op_call(base)) == "int8 weights on gfx1201"
+    for base in ("a4w4", "a16w4", "a16wi4", "a8w4", "mxfp8"):
+        call = _claimed_op_call(base)
+        assert not any(m.claims(call) for m in modules.values()), base
+    _patch_lookup(monkeypatch, lambda problem: None)
+    i8, u32, bf16 = dtypes.i8, torch.uint32, dtypes.bf16
+    for name, quant, a, w in (
+        ("a16w16", QuantType.No, bf16, None),
+        ("a8w8_pt", QuantType.per_Tensor, None, None),
+        ("a8w8_ptok", QuantType.per_Token, None, None),
+        ("a8w8_ptok", QuantType.per_Token, None, u32),
+        ("a8w8_blockscale", QuantType.per_1x128, None, None),
+    ):
+        p = _problem(arch="gfx1201", cu_num=32, quant=quant, fp8=a, w=w)
+        assert [n for n, m in modules.items() if m.takes(p)] == [name], (name, w)
+        res = resolver.resolve(p, modules[name].SEGMENTS)
+        assert res.plan.structure()[0] == _structure(CK_2STAGE), (name, w)
+        assert res.metadata.stage1.func.__name__ == "ck_moe_stage1"
+    for quant in (QuantType.per_Tensor, QuantType.per_Token):
+        p = _problem(arch="gfx1201", cu_num=32, quant=quant, fp8=i8)
+        assert not any(m.takes(p) for m in modules.values()), quant
+    # No FlyDSL kernel applies a bf16 clamp CK does not apply (legacy runs CK).
+    clamped = _problem(arch="gfx1201", cu_num=32, quant=QuantType.No, fp8=bf16)
+    activation = dataclasses.replace(clamped.activation, swiglu_limit=3.0)
+    clamped = dataclasses.replace(clamped, activation=activation)
+    assert resolver.resolve(clamped, modules["a16w16"].SEGMENTS).plan is None
+
+
+def _small_m_call(token=4, inter_dim=128, device="cuda", **change):
+    """A `fused_moe_` call of legacy's gfx1201 bf16 small-M kernel shapes (expanded,
+    so the weights take no memory)."""
+
+    def tensor(*shape, dtype=dtypes.bf16):
+        return torch.empty(1, dtype=dtype, device=device).expand(*shape)
+
+    call = _a16w16_op_call()
+    call.update(
+        hidden_states=tensor(token, 2048),
+        w1=tensor(256, 2 * inter_dim, 2048),
+        w2=tensor(256, 2048, inter_dim),
+        topk_weight=tensor(token, 8, dtype=dtypes.fp32),
+        topk_ids=tensor(token, 8, dtype=dtypes.i32),
+        activation=ActivationType.Silu.value,
+    )
+    call.update(change)
+    return call
+
+
+def _legacy_small_m(call):
+    """`_fused_moe_impl`'s own check, as it calls it for `call`."""
+    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.moe_limits import normalize_swiglu_limit
+
+    names = inspect.signature(legacy._can_use_bf16_g1u1_small_m_direct).parameters
+    kwargs = {name: call.get(name) for name in names}
+    kwargs.update(
+        activation=ActivationType(call["activation"]),
+        quant_type=QuantType(call["quant_type"]),
+        dtype=call["dtype"] or call["hidden_states"].dtype,
+        swiglu_limit=normalize_swiglu_limit(call["swiglu_limit"]),
+        gate_mode=GateMode(call["gate_mode"]),
+        stage2_scatter=None,
+    )
+    return legacy._can_use_bf16_g1u1_small_m_direct(**kwargs)
+
+
+def _problem_of(call):
+    """The gfx1201 `MoeProblem` of a `fused_moe_` call, without call facts."""
+    return api.build_problem(call, arch="gfx1201", cu_num=32)
+
+
+def _small_m_plan(call):
+    """The structure path a16w16 runs `call` with (its call facts)."""
+    from aiter.moev2.migration import a16w16, local
+
+    problem = dataclasses.replace(_problem_of(call), call=local.call_facts(call))
+    plan, _ = a16w16.LOCAL.call_plan(problem, None)
+    return plan.structure()[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA tensors")
+def test_gfx1201_small_m_calls_run_the_small_m_kernel(monkeypatch):
+    """`_fused_moe_impl` runs `fmoe_g1u1_bf16_small_m` ahead of its dispatch on
+    gfx1201; path a16w16 runs exactly those calls on `hip.small_m` (the call fact
+    `bf16_small_m`), and the rest of a bucket on CK, as their key resolves."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2 import envs, paths
+    from aiter.moev2.migration import a16w16
+    from aiter.moev2.segments import small_m
+
+    shuffled = torch.empty(1, dtype=dtypes.bf16, device="cuda").expand(256, 256, 2048)
+    shuffled.is_shuffled, shuffled.aiter_shuffle_layout = True, (16, 16)
+    other = torch.empty(1, dtype=dtypes.bf16, device="cuda").expand(256, 256, 2048)
+    other.is_shuffled, other.aiter_shuffle_layout = True, (32, 16)
+    ck = ("sort", "quant.a1", "ck.gemm1", "quant.inter", "ck.gemm2")
+    with arch_sim.simulated_arch("gfx1201"):
+        for call, taken in (
+            (_small_m_call(), True),
+            (_small_m_call(token=16, inter_dim=256), True),
+            (_small_m_call(token=5), False),
+            (_small_m_call(inter_dim=192), False),
+            (_small_m_call(device="cpu"), False),
+            (_small_m_call(w1=shuffled), True),
+            (_small_m_call(w1=other), False),
+            (_small_m_call(swiglu_limit=0.0), True),
+            (_small_m_call(swiglu_limit=3.0), False),
+            (_small_m_call(activation=ActivationType.Gelu.value), False),
+            (_small_m_call(dtype=dtypes.fp16), False),
+            (_small_m_call(doweight_stage1=True), False),
+            (_small_m_call(splitk=2), False),
+            (_small_m_call(hidden_pad=64), False),
+            (_small_m_call(expert_mask=torch.ones(256, dtype=torch.int32)), False),
+        ):
+            assert small_m.small_m_inputs(call) is _legacy_small_m(call) is taken
+            assert a16w16.claims(call)
+            if taken:
+                assert _small_m_plan(call) == ("hip.small_m",)
+        for token in (5, 12):
+            assert _small_m_plan(_small_m_call(token=token)) == ck, token
+        # 12 and 16 tokens share a bucket: the call facts tell them apart.
+        monkeypatch.setenv(envs.AITER_MOEV2, "a16w16")
+        envs.reload()
+        call_cache.clear()
+        try:
+            twelve, sixteen = _small_m_call(token=12), _small_m_call(token=16)
+            assert paths.route_to_v2(twelve, "op") is a16w16.PATH
+            assert paths.route_to_v2(sixteen, "op") is a16w16.PATH
+            assert call_cache.signature(twelve, "op") != call_cache.signature(
+                sixteen, "op"
+            )
+        finally:
+            monkeypatch.delenv(envs.AITER_MOEV2)
+            envs.reload()
+            call_cache.clear()
+    with arch_sim.simulated_arch("gfx950"):
+        assert not small_m.small_m_inputs(_small_m_call())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA tensors")
+def test_the_small_m_segment_launches_the_kernel_as_legacy(monkeypatch):
+    """`hip.small_m` launches `fmoe_g1u1_bf16_small_m` (mocked: no gfx1201 here) with
+    the arguments legacy's `fused_moe_g1u1_bf16_small_m_direct` passes, logs nothing,
+    as legacy's branch ahead of its dispatch, and reads no tuned row."""
+    from moe_dispatch import arch_sim
+    from moe_dispatch.differential import captured_logs
+
+    import aiter
+    from aiter.moev2.migration import a16w16
+
+    launches = []
+    monkeypatch.setattr(aiter, "fmoe_g1u1_bf16_small_m", lambda *a: launches.append(a))
+
+    def call_of(token, output=None):
+        def tensor(*shape, dtype=dtypes.bf16):
+            return torch.empty(*shape, dtype=dtype, device="cuda")
+
+        call = _small_m_call(token=token)
+        call.update(
+            hidden_states=tensor(token, 2048),
+            w1=tensor(256, 256, 2048),
+            w2=tensor(256, 2048, 128),
+            topk_weight=tensor(token, 8, dtype=dtypes.fp32),
+            topk_ids=torch.zeros(token, 8, dtype=dtypes.i32, device="cuda"),
+            output=output,
+        )
+        return call
+
+    def legacy_launch(call):
+        legacy.fused_moe_g1u1_bf16_small_m_direct(
+            *(
+                call[n]
+                for n in ("hidden_states", "w1", "w2", "topk_weight", "topk_ids")
+            ),
+            dtype=dtypes.bf16,
+            output=call["output"],
+        )
+        return launches.pop()
+
+    def assert_same(v2, old, call):
+        # The inputs are the call's own tensors, contiguous; output and workspace
+        # are allocated alike (or the caller's output).
+        assert len(v2) == len(old) == 10
+        names = ("hidden_states", "w1", "w2", "topk_ids", "topk_weight")
+        assert all(a is b is call[n] for a, b, n in zip(v2[1:6], old[1:6], names))
+        for a, b in (v2[0], old[0]), (v2[6], old[6]):
+            assert (a.shape, a.dtype, a.device) == (b.shape, b.dtype, b.device)
+        assert v2[7:] == old[7:] == (8, False, False)
+
+    with arch_sim.simulated_arch("gfx1201"):
+        for token, output in (
+            (4, None),
+            (16, torch.empty(16, 2048, dtype=dtypes.bf16)),
+        ):
+            output = None if output is None else output.cuda()
+            call = call_of(token, output)
+            with captured_logs() as logs:
+                out = a16w16.LOCAL.run(dict(call))
+            assert logs == [], logs
+            v2 = launches.pop()
+            assert out is v2[0] and (output is None or out is output)
+            assert_same(v2, legacy_launch(call), call)
+    # A tuned row of the key (none ships at these token counts) is not read.
+    with arch_sim.simulated_arch("gfx1201"):
+        row = tuned_table.lookup(_problem_of(call_of(32))).cells
+        assert row is not None and "moe_ck2stages" in row["kernelName1"]
+        _patch_lookup(monkeypatch, lambda p: row)
+        call = call_of(8)
+        assert resolver.resolve(_problem_of(call), a16w16.SEGMENTS).plan.source == (
+            "tuned"
+        )
+        with captured_logs() as logs:
+            a16w16.LOCAL.run(dict(call))
+        assert logs == [], logs
+        assert_same(launches.pop(), legacy_launch(call), call)
 
 
 def test_a8w8_pt_runs_only_when_enabled(monkeypatch):
