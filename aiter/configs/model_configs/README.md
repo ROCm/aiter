@@ -37,6 +37,27 @@ Taking GEMM kernel in Llama-70B model for example, `aiter/configs/model_configs/
   Then refer to the steps in [CK gemm a4w4 blockscale tune](https://github.com/ROCm/aiter/tree/main/csrc/ck_gemm_a4w4_blockscale) for kernel performance tuning. 
 
 
+#### 3.4 gfx1250 MoE IOD tuning
+
+Set overrides before loading the model. On gfx1250 (SPX/NPS1), the default
+DSV4.1 Flash MXFP4 weights use the following two tables:
+
+- [Weight layout](../gfx1250_moe_iod.csv) (`AITER_CONFIG_MOE_IOD`):
+  one row per local expert count and logical `(N, K)`, separately for W13
+  and W2. The tuned `(k_stride, k_panel, group)` is `(8, 4, 4)` for 24, 48
+  and 96 local experts. All token counts reuse the same packed weights.
+- [A4W4 launch settings](../gfx1250_moe_iod_schedule.csv)
+  (`AITER_CONFIG_MOE_IOD_SCHEDULE`): exact token buckets for two K4-placed
+  weights, without fused EP scatter. For example, 960 tokens with 24 local
+  experts and an expert mask use the 1024 bucket with `topk=-1`. Its two
+  GEMMs use 128x256x256 tiles and `iod_workers=768` total workgroups per
+  launch. Zero keeps the automatic IOD grid; `AITER_MOE_LOC_PW` overrides
+  the CSV for experiments.
+  Unmatched buckets and fused scatter use the regular grouped MoE table.
+
+Set `AITER_CONFIG_MOE_IOD_SCHEDULE=''` to keep placement but disable the
+launch overrides, or `AITER_IOD_PLACE=0` to disable placement entirely.
+
 ## Model List
 The model list we have summarized including:
 - [Llama3.3-70B](https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct)

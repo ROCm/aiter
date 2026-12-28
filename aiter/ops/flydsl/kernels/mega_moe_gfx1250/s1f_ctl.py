@@ -974,11 +974,11 @@ class _Stage1Fusion:
             stream = torch.cuda.current_stream()
         # A W1 placed by moe_shuffle_weight_scale at load time is read placed,
         # the GEMM1 queues handing each XCC its IOD's n-tiles.
-        from aiter.ops.flydsl.iod_locality import lookup, phase_table
+        from aiter.ops.flydsl.iod_locality import GROUP, lookup, phase_table
 
         backend, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
 
-        loc_phase = phase_table(w) if backend == 2 else None
+        loc_phase = phase_table(w) if backend >= 2 else None
 
         def launch_args(tile, iod_group):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
@@ -1008,9 +1008,9 @@ class _Stage1Fusion:
                 fx.Stream(stream),
             )
 
-        # The placed W1's domain group; 0: not placed.
-        # Sign tags the cached launcher only. The actual group width is positive.
-        loc = -int(loc_group) if backend == 2 else int(loc_group)
+        # Keep one LOC1 planning tag across ranks. The builder resolves its
+        # exact phase-table reader and group width from the frozen W13 layout.
+        loc = -GROUP if backend >= 2 else int(loc_group)
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
         # not JIT-compile there. A failed probe can change loc on one rank

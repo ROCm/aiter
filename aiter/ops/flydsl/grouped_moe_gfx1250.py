@@ -234,6 +234,7 @@ def _find_grouped_config(
     quant_type,
     ep_fused: bool = False,
     split_m: int | None = None,
+    iod_k4: bool = False,
 ):
     """The tuned row for ``token_num`` (a ``_get_padded_m`` bucket).
 
@@ -260,6 +261,18 @@ def _find_grouped_config(
         # away from the plain-GEMM one. Rows leaving this blank serve both paths.
         "ep_fused": "1" if ep_fused else "0",
     }
+    # K4 recipes were measured locally, without a fused remote scatter.
+    # Keep them separate from ordinary rows and their relaxed bucket matching.
+    if iod_k4 and not ep_fused and split_m is None:
+        from .iod_locality import k4_schedules
+
+        matches = [
+            row for row in k4_schedules() if all(row[k] == v for k, v in keys.items())
+        ]
+        if len(matches) > 1:
+            raise ValueError(f"duplicate K4 schedule for {keys}")
+        if matches:
+            return matches[0]
     rows = _load_grouped_config_rows()
     # A0 bring-up: reuse gfx1250 family rows when strict has none of its own.
     if base_gfx_arch(keys["gfx"]) != keys["gfx"] and keys["gfx"] not in {
@@ -933,6 +946,8 @@ def _grouped_a8w4_tdm_moe(
     dispatch_context=_THREAD_CONTEXT,
     iod_m_strip=0,
     iod_tdm_waves=0,
+    iod_scale_multicast=0,
+    iod_workers=0,
 ):
     import functools
 
@@ -946,11 +961,13 @@ def _grouped_a8w4_tdm_moe(
     )
 
     # The same scheduling hints must reach both graph and isolated launches.
-    if iod_m_strip or iod_tdm_waves:
+    if iod_m_strip or iod_tdm_waves or iod_scale_multicast or iod_workers:
         flydsl_grouped_gemm_a8w4_masked = functools.partial(
             flydsl_grouped_gemm_a8w4_masked,
             iod_m_strip=iod_m_strip,
             iod_tdm_waves=iod_tdm_waves,
+            iod_scale_multicast=iod_scale_multicast,
+            iod_workers=iod_workers,
         )
     device = hidden_states.device
     token_num, topk = topk_ids.shape
@@ -2058,6 +2075,7 @@ def resolve_tdm_tiles(
     ep_fused: bool,
     is_grouped_a4w4: bool = False,
     persistent_workers2_eligible: bool = True,
+    iod_k4: bool = False,
 ) -> tuple[dict | None, dict]:
     """``(cfg_row, tdm_kw)``: the grouped-GEMM CSV row for this shape (``None``
     on a miss) and every TDM knob ``grouped_gemm_gfx1250_a8w4`` derives from it
@@ -2090,6 +2108,7 @@ def resolve_tdm_tiles(
         q_dtype_w=q_dtype_w,
         quant_type=quant_type,
         ep_fused=ep_fused,
+        iod_k4=iod_k4 and is_grouped_a4w4,
     )
     if cfg_row is not None:
         tile_m = _as_int(cfg_row.get("tile_m"), tile_m)
@@ -2255,6 +2274,7 @@ def resolve_grouped_tiles(
     quant_type: QuantType,
     ep_fused: bool,
     persistent_workers2_eligible: bool = True,
+    iod_k4: bool = False,
 ) -> GroupedTiles:
     """The grouped GEMM's activation dtype, CSV row, TDM knobs and row
     alignment, as `grouped_gemm_gfx1250_a8w4` resolves them for a call:
@@ -2281,6 +2301,7 @@ def resolve_grouped_tiles(
         ep_fused=ep_fused,
         is_grouped_a4w4=is_grouped_a4w4,
         persistent_workers2_eligible=persistent_workers2_eligible,
+        iod_k4=iod_k4,
     )
     tile_m = tdm_kw.get("tile_m", TDM_TILE_M)
     align_m = max(tile_m, tdm_kw.get("tile_m2", tile_m))
@@ -2486,9 +2507,12 @@ def grouped_gemm_gfx1250_a8w4(
         # target compiles into a matmul-less kernel (NaN output); the resolver
         # quantizes the activations to fp8 there instead (the a8w4 GEMM uses
         # the A0-legal 16x16x128 f8f6f4 scaled WMMA on the same mxfp4 weights).
+        from .iod_locality import is_k4_placed, is_placed, readable
+
         tiles = resolve_grouped_tiles(
             q_dtype_a=q_dtype_a,
             is_grouped_a4w4=is_grouped_a4w4,
+            iod_k4=is_grouped_a4w4 and is_k4_placed(w1) and is_k4_placed(w2),
             gfx=get_gfx(),
             a1_scale_given=a1_scale is not None
             and hidden_states.dtype in (dtypes.fp8, torch.uint8, dtypes.fp4x2),
@@ -2522,8 +2546,6 @@ def grouped_gemm_gfx1250_a8w4(
         # Placed B is laid out for one k_waves group, and two waves share each
         # tensor's TDM issues: one wave issuing a k-tile's units in turn ran
         # GEMM1 ~40 us slower (DSR1 EP4 tpr 8192).
-        from .iod_locality import is_placed, readable
-
         for _w, _sfx, _kw in ((w1, "", "k_waves1"), (w2, "2", "k_waves2")):
             if not is_placed(_w):
                 continue
@@ -2572,7 +2594,12 @@ def grouped_gemm_gfx1250_a8w4(
             )
         # Optional schedule-only columns; never select the weight layout by M.
         if tiles.is_grouped_a4w4 and cfg_row is not None:
-            for key in ("iod_m_strip", "iod_tdm_waves"):
+            for key in (
+                "iod_m_strip",
+                "iod_tdm_waves",
+                "iod_scale_multicast",
+                "iod_workers",
+            ):
                 if value := _as_int(cfg_row.get(key), 0):
                     _tdm_kw[key] = value
         return _grouped_a8w4_tdm_moe(

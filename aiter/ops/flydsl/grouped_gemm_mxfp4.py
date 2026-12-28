@@ -172,6 +172,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     packed_expert_map=0,
     iod_m_strip=0,
     iod_tdm_waves=0,
+    iod_scale_multicast=0,
+    iod_workers=0,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -253,7 +255,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     # gfx1250 only) holds only the placed layout, so it is always read placed;
     # iod_locality.mode picks the schedule, which a cluster width its domain
     # runs do not hold whole leaves to the stock grid.
-    from .iod_locality import lookup, phase_table, schedule_fits
+    from .iod_locality import K4_LAYOUT, lookup, phase_table, schedule_fits
     from .iod_locality import mode as iod_mode
 
     b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k, grouped=True)
@@ -344,7 +346,11 @@ def flydsl_grouped_gemm_a8w4_masked(
         # Workgroups in all, four per CU by default: fewer leave the tail
         # of the per-domain task list on too few CUs (measured on 256 CUs,
         # no cluster: 512 -> 73 us, 1024 -> 68.5 us, 2048 -> 68.5 us).
-        pw = int(os.environ.get("AITER_MOE_LOC_PW", "0"))
+        # An IOD-specific grid size is independent of the stock persistent
+        # schedule. Keep the tuning override and the default for untuned rows.
+        pw = int(os.environ.get("AITER_MOE_LOC_PW", iod_workers))
+        if pw < 0:
+            raise ValueError("IOD worker count must be nonnegative")
         if not pw:
             from aiter.jit.utils.chip_info import get_cu_num
 
@@ -358,7 +364,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         if single:
             # Odd/even encodes local/remote; each additional pair doubles the strip.
             loc_sched = iod_loc + 2 * max(1, loc_rows).bit_length()
-        if single or (cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW")):
+        if single or (
+            cluster_m > 1 and not os.environ.get("AITER_MOE_LOC_PW") and not iod_workers
+        ):
             # An M x N cluster waits for cluster_m * cluster_n free CUs: give
             # each at most one task, enough clusters for the busier domain's
             # worst case, so the dispatcher balances them (persistent 4x4 ran
@@ -382,6 +390,17 @@ def flydsl_grouped_gemm_a8w4_masked(
                 lambda c, a, b: a if c else b,
             )
             persistent_workers = step * max(1, -(-busiest // 4))
+        if (
+            iod_scale_multicast
+            and single
+            and a_is_fp4
+            and b_placed == K4_LAYOUT.code
+            and tile_m == tile_n == tile_k == 256
+            and waves_per_tensor_tdm == 2
+            and not as_pro
+        ):
+            # Include multicast in the existing launch specialization key.
+            loc_sched |= 32
     rolled_drain = int(rolled_drain)
     if rolled_drain not in (0, 1):
         raise ValueError("rolled_drain must be 0 or 1")

@@ -359,7 +359,7 @@ def build_gemm_a8w4_tdm_task(
       contiguous 16 KiB of B and 1 KiB of scales, so any tile of whole units
       or of one unit's rows reads it.
       ``loc_group`` columns come to a domain run.
-    - ``loc_sched``: only tags the kernel name (the launcher's schedule).
+    - ``loc_sched``: launch schedule; bit 5 also multicasts TDM scales.
     """
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
     # v_wmma_scale_f32_32x16x128_f4 is illegal there: LLVM only prints
@@ -482,7 +482,8 @@ def build_gemm_a8w4_tdm_task(
     # A tuned ds_first_n (>= 0) overrides the per-shape default.
     sched_ds_first = ds_first_n if ds_first_n >= 0 else hyper_params["ds_first_group"]
     sched_ds_group = hyper_params["ds_group"] if a_is_fp4 and KWS > 1 else 0
-    tdm_early_timeout = hyper_params["tdm_early_timeout"]
+    scale_multicast = bool(loc_sched & 32)
+    tdm_early_timeout = hyper_params["tdm_early_timeout"] and not scale_multicast
     ksl0_prefix_mma = hyper_params["ksl0_prefix_mma"]
     ksl0_fence_mma = hyper_params["ksl0_fence_mma"]
     ksl1_prefence_mma = hyper_params["ksl1_prefence_mma"]
@@ -1553,6 +1554,7 @@ def build_gemm_a8w4_tdm_task(
                 lds_row=AS_INNER,
                 k_adv=AS_INNER * 4,
                 wv=waves[2],
+                wg_mask=a_mcast_mask if scale_multicast else None,
             )
         add_tdm_loads(
             gSB_base,
@@ -1567,6 +1569,7 @@ def build_gemm_a8w4_tdm_task(
             lds_row=SC_INNER,
             k_adv=SC_INNER * 4,
             wv=waves[3],
+            wg_mask=b_mcast_mask if scale_multicast else None,
             loc="S" if b_placed else None,
             keep_resident=True,
         )
@@ -3484,7 +3487,8 @@ def launch_gemm_a8w4_tdm(
     n-tiles of that domain (1) or of the other one (2, the remote-only
     control), in the order of ``iod_locality.domain_tile``. Modes 3/4
     issue one task per cluster; each further pair doubles the M strip.
-    Bit 4 includes shared N clusters inside each strip.
+    Bit 4 includes shared N clusters inside each strip. Bit 5 shares scales
+    using the same row and expert-bounded column masks as A and B.
 
     ``cluster_m`` and ``cluster_n`` explicitly select the physical workgroup
     cluster. Peers along N share A, while expert-compatible peers along M can

@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""LOC1 fallback from ROCm/aiter f90d1388b4. Only loaded on fallback.
+"""LOC1 placement for tuned IOD weights and the Compact fallback.
 The phase table stores per-column start offsets and B/scale home bits.
 All staging is private until successful registration.
 """
 
 import logging
-import os
 
 import numpy as np
 import torch
 
-from .iod_locality import column_domains, fits, register, supported
+from .iod_locality import column_domains, fits, loc1_layout, register, supported
 
 logger = logging.getLogger("aiter")
 
@@ -285,20 +284,18 @@ def try_place(raw_w, raw_s, e, interleave):
     n, k = raw_w.shape[1], 2 * raw_w.shape[2]
     if _storage_unfit(w) or _storage_unfit(scale):
         return None
-    opts = {}
-    if (n, k) in ((4608, 5120), (5120, 2304), (1280, 5120), (5120, 640)):
-        key = "EXP_W13" if interleave else "EXP_W2"
-        stride, panel, group = map(int, os.getenv(key, "0:1:4").split(":"))
-        if not (0 <= stride <= 32 and panel in (1, 2, 4) and group in (1, 2, 4)):
-            raise ValueError(f"invalid experimental layout for {key}")
-        opts = {
-            "stride": stride,
-            "pair_k": stride > 0 and panel == 2,
-            "group": group,
-            "k4": stride > 0 and panel == 4,
-        }
-        logger.info("Experimental LOC1 %s: %s", key, opts)
-    tab = _place(w.view(torch.uint8), scale.view(torch.uint8), e, n, k, **opts)
+    layout = loc1_layout(e, n, k)
+    tab = _place(
+        w.view(torch.uint8),
+        scale.view(torch.uint8),
+        e,
+        n,
+        k,
+        stride=layout.stride,
+        pair_k=layout.panel == 2,
+        group=layout.group,
+        k4=layout.panel == 4,
+    )
     if tab is None:
         return None
     register(w, scale, n, k, phase=tab, w13=interleave)

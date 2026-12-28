@@ -41,11 +41,14 @@ a phase probe checks sampled pages of each allocation before packing. A
 failed check leaves the weight unplaced.
 """
 
+import csv
 import ctypes
 import functools
 import logging
 import os
 import weakref
+from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -61,6 +64,97 @@ SC_PER_GRAN = GRAN // SC_UNIT
 # Columns per domain run: a 1024-wide cluster span (512 x 2 or 256 x 4) reads
 # one domain.
 GROUP = 4
+_CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
+
+
+class Loc1Layout(NamedTuple):
+    stride: int = 0
+    panel: int = 1
+    group: int = GROUP
+
+    @property
+    def code(self):
+        return 2 + self.stride + {1: 0, 2: 64, 4: 128}[self.panel]
+
+
+K4_LAYOUT = Loc1Layout(8, 4, GROUP)
+
+
+@functools.cache
+def k4_schedules():
+    """Exact launch buckets only. Do not cap a miss at the largest tuned M."""
+    path = os.getenv(
+        "AITER_CONFIG_MOE_IOD_SCHEDULE",
+        str(_CONFIG_DIR / "gfx1250_moe_iod_schedule.csv"),
+    )
+    if not path:
+        return ()
+    with open(path, newline="") as f:
+        return tuple(csv.DictReader(f))
+
+
+def _check_layout(key, layout):
+    e, n, k = key
+    stride, panel, group = layout
+    if (
+        min(key) <= 0
+        or not supported(n, k)
+        or not fits(e, n, k)
+        or not 0 <= stride <= 32
+        or panel not in (1, 2, 4)
+        or group not in (1, 2, 4)
+        or (not stride and panel != 1)
+    ):
+        raise ValueError(f"invalid IOD layout {key}: {layout}")
+    columns = e * (n // UNIT_N) // 2
+    blocks = k // UNIT_K
+    if stride and (
+        (n // UNIT_N) % 2
+        or columns % stride
+        or (panel == 2 and blocks % 2)
+        or (panel == 4 and columns * blocks % 32)
+    ):
+        raise ValueError(f"incomplete IOD panels for {key}: {layout}")
+    return layout
+
+
+@functools.cache
+def _layout_rows(path):
+    rows = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            key = tuple(int(row[name]) for name in ("expert", "n", "k"))
+            if key in rows:
+                raise ValueError(f"duplicate IOD weight configuration {key} in {path}")
+            layout = Loc1Layout(
+                *(int(row[c]) for c in ("k_stride", "k_panel", "group"))
+            )
+            rows[key] = _check_layout(key, layout)
+    return rows
+
+
+@functools.cache
+def loc1_layout(experts, n, k):
+    """One physical layout per weight geometry, fixed before graph capture.
+
+    AITER_CONFIG_MOE_IOD replaces the built-in CSV. The old experiment
+    overrides are sampled only at first use, never per launch or per M.
+    """
+    path = os.environ.get("AITER_CONFIG_MOE_IOD") or _CONFIG_DIR / "gfx1250_moe_iod.csv"
+    key = experts, n, k
+    layout = _layout_rows(path).get(key, Loc1Layout())
+    if (n, k) in ((4608, 5120), (1280, 5120)):
+        override = os.getenv("EXP_W13")
+    elif (n, k) in ((5120, 2304), (5120, 640)):
+        override = os.getenv("EXP_W2")
+    else:
+        override = None
+    if override:
+        stride, panel, group = map(int, override.split(":"))
+        layout = _check_layout(key, Loc1Layout(stride, panel, group))
+    return layout
+
+
 # hipExtMallocWithFlags: physically contiguous; at least PERIOD bytes, so the
 # allocation starts on a home-hash period.
 _HIP_DEVICE_MALLOC_CONTIGUOUS = 0x4
@@ -392,7 +486,10 @@ def _fallback(w, s, e, interleave, reason):
         # Leave the except block before stock shuffling so temporary storage
         # held by the traceback can be freed.
         pass
+    if reason is None and result is not None:
+        return result
     target = "LOC1" if result is not None else "stock (LOC1 unavailable)"
+    reason = reason or "tuned LOC1 placement unavailable"
     message = f"{reason}, static fallback to {target}"
     if message not in _WARNED:
         _WARNED.add(message)
@@ -562,13 +659,14 @@ def place(
             K,
         )
         return None
-    if w.is_cuda:
+    if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
         from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
+        # A tuned LOC1 weight must not switch to Compact after a HIP upgrade.
+        if loc1_layout(E, N, K).stride:
+            return _fallback(weight, scale, E, interleave, None)
         version = get_hip_runtime_version()
-        if (version is None or tuple(version) < _MIN_HIP_RUNTIME) and partition(
-            w.device.index or 0
-        ) == _PARTITION:
+        if version is None or tuple(version) < _MIN_HIP_RUNTIME:
             return _fallback(
                 weight,
                 scale,
@@ -637,8 +735,22 @@ def is_placed(w) -> bool:
     return bool(_PLACED) and w.data_ptr() in _PLACED
 
 
+def is_k4_placed(w) -> bool:
+    """Check actual registered storage, not the requested packing policy."""
+    if not _PLACED:
+        return False
+    entry = _PLACED.get(w.data_ptr())
+    if entry is None:
+        return False
+    phase = entry[3]
+    return (
+        getattr(phase, "iod_code", None) == K4_LAYOUT.code
+        and getattr(phase, "iod_group", None) == K4_LAYOUT.group
+    )
+
+
 def lookup(w, w_scales, N, K, tile_n, tile_k, *, grouped=False):
-    """(1 for Compact or 2 for LOC1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
+    """(reader code, domain group) for a placed ``w`` read by a tile_n x tile_k GEMM, or
     (0, 0) when ``w`` was not placed. Raises when ``w`` was placed but this
     GEMM cannot read it."""
     if not _PLACED:
@@ -667,6 +779,9 @@ def lookup(w, w_scales, N, K, tile_n, tile_k, *, grouped=False):
         return 1, GROUP
     code = getattr(phase, "iod_code", 2)
     group = getattr(phase, "iod_group", GROUP)
-    if not grouped and (code != 2 or group != GROUP):
-        raise ValueError("Experimental LOC1 layouts require the grouped GEMM reader")
+    if not grouped:
+        # S1F precompiles one LOC1 reader per geometry across all live layers.
+        layout = loc1_layout(int(w.shape[0]), N, K)
+        if (code, group) != (layout.code, layout.group):
+            raise ValueError("S1F weight does not match its configured LOC1 reader")
     return code, group

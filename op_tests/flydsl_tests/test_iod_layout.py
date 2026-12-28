@@ -297,6 +297,82 @@ def test_schedule_covers_every_task_once(N):
                     assert local == len(seen)
 
 
+def test_layout_csv_is_unique_and_complete(tmp_path):
+    csv = tmp_path / "layouts.csv"
+    header = "expert,n,k,k_stride,k_panel,group\n"
+    row = "24,4608,5120,8,4,4\n"
+    csv.write_text(header + row + row)
+    with pytest.raises(ValueError, match="duplicate"):
+        il._layout_rows(csv)
+    csv.write_text(header + "24,4608,5120,7,4,4\n")
+    with pytest.raises(ValueError, match="incomplete"):
+        il._layout_rows(csv)
+
+
+def test_loc1_csv_default_and_reader_identity(monkeypatch):
+    monkeypatch.delenv("AITER_CONFIG_MOE_IOD", raising=False)
+    monkeypatch.delenv("EXP_W13", raising=False)
+    monkeypatch.delenv("EXP_W2", raising=False)
+    il.loc1_layout.cache_clear()
+    try:
+        assert il.loc1_layout(192, 4608, 5120) == il.Loc1Layout()
+        assert il.loc1_layout(96, 4096, 7168) == il.Loc1Layout()
+        for e in (24, 48, 96):
+            for n, k in ((4608, 5120), (5120, 2304)):
+                layout = il.loc1_layout(e, n, k)
+                assert layout == (8, 4, 4)
+                w, scale, phase = torch.empty(e), torch.empty(1), torch.empty(1)
+                phase.iod_code, phase.iod_group = layout.code, layout.group
+                il.register(w, scale, n, k, phase=phase, w13=n == 4608)
+                assert il.is_k4_placed(w)
+                for grouped in (True, False):
+                    assert il.lookup(w, scale, n, k, 256, 128, grouped=grouped) == (
+                        138,
+                        4,
+                    )
+        # A subsequent tuning override must not change an existing reader.
+        monkeypatch.setenv("EXP_W13", "0:1:4")
+        assert il.loc1_layout(24, 4608, 5120) == il.K4_LAYOUT
+    finally:
+        il.loc1_layout.cache_clear()
+
+
+def test_k4_schedule_is_exact_and_isolated(monkeypatch):
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    monkeypatch.setattr(gm, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(gm, "_load_grouped_config_rows", list)
+    monkeypatch.delenv("AITER_CONFIG_MOE_IOD_SCHEDULE", raising=False)
+    il.k4_schedules.cache_clear()
+    gm._find_grouped_config.cache_clear()
+    try:
+        for row in il.k4_schedules():
+            keys = {
+                "token_num": int(row["token"]),
+                "model_dim": 5120,
+                "inter_dim": 2304,
+                "experts": int(row["expert"]),
+                "topk": int(row["topk"]),
+                "activation": ActivationType.Silu,
+                "dtype": dtypes.bf16,
+                "q_dtype_a": dtypes.fp4x2,
+                "q_dtype_w": dtypes.fp4x2,
+                "quant_type": QuantType.per_1x32,
+            }
+            assert gm._find_grouped_config(**keys, iod_k4=True) == row
+            assert gm._find_grouped_config(**keys) is None
+            assert gm._find_grouped_config(**keys, iod_k4=True, ep_fused=True) is None
+            assert gm._find_grouped_config(**keys, iod_k4=True, split_m=1) is None
+            keys["token_num"] += 1
+            assert gm._find_grouped_config(**keys, iod_k4=True) is None
+    finally:
+        gm._find_grouped_config.cache_clear()
+        il.k4_schedules.cache_clear()
+
+
 @pytest.mark.parametrize("N,K", [(4608, 5120), (5120, 2304)])
 @pytest.mark.parametrize("experts", [24, 48, 96])
 def test_k4_prefill_offsets(N, K, experts):

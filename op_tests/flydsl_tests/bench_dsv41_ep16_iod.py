@@ -7,9 +7,10 @@ Run from the repository root on a LOC1 system:
     AITER_MOE_EXPERT_BALANCE=false python op_tests/flydsl_tests/bench_dsv41_ep16_iod.py
 
 Set balance=true for round-robin routing. Fake EP16 routes 960 inputs to
-six of the 24 local experts each. The second case models 960 already
-dispatched routes, using the EP CSV row but not the remote scatter.
-Each child process packs one W13/W2 pair and reuses it for both cases.
+six of the 24 local experts each. Compare the defaults and a control with
+the K4 launch recipe on both sides, without changing the off-side weights.
+The last case models 960 already dispatched routes, using the EP CSV row
+but not the remote scatter. Each child process packs just one W13/W2 pair.
 """
 
 import hashlib
@@ -67,7 +68,7 @@ def run_seed(seed):
             packed[key] = shuffle(w, scale, *args, **kwargs)
         return packed[key]
 
-    def case(k):
+    def case(k, *, matched=False):
         record = {}
         mask = torch.zeros(385, dtype=torch.int32, device="cuda")
         mask[:24] = 1
@@ -91,9 +92,15 @@ def run_seed(seed):
             assert keys["experts"] == 24 and "float4" in str(keys["q_dtype_a"])
             if k == 1:
                 keys["ep_fused"] = True
+            elif matched:
+                # Change only the CSV lookup, not the weight reader or IOD grid.
+                keys["iod_k4"] = True
             row = lookup(**keys)
             if k == 1:
                 assert row and row["token"] == "1024" and row["expert"] == "24"
+            elif enabled or matched:
+                assert keys["iod_k4"] and row in iod.k4_schedules()
+                record["iod_workers"] = int(row["iod_workers"])
             return row
 
         def bench(fn, **kwargs):
@@ -108,6 +115,10 @@ def run_seed(seed):
                 assert kernel.args[2].data_ptr() == w.data_ptr()
                 tm, tn, tk = (kernel.keywords["tile_" + x] for x in "mnk")
                 record["tiles"].append([tm, tn, tk])
+                if k == 6 and (enabled or matched):
+                    assert (
+                        kernel.keywords.get("iod_workers", 0) == record["iod_workers"]
+                    )
                 layout = iod.lookup(
                     w, scale, w.shape[1], w.shape[2] * 2, tn, tk, grouped=True
                 )
@@ -149,7 +160,12 @@ def run_seed(seed):
         return record
 
     with torch.cuda.stream(torch.cuda.Stream()):
-        return {"fake_ep16": case(6), "received_routes": case(1)}
+        default = case(6)
+        return {
+            "fake_ep16_defaults": default,
+            "fake_ep16_matched": default if enabled else case(6, matched=True),
+            "received_routes": case(1),
+        }
 
 
 def compare():
@@ -161,10 +177,17 @@ def compare():
         AITER_FLYDSL_AOT_WARM_UP="0",
         AITER_USE_GROUPED_GEMM="1",
         AITER_CONFIG_GROUPED_FMOE=str(cfg / "dsv41_flash_tuned_grouped_fmoe.csv"),
-        EXP_W13="8:4:4",
-        EXP_W2="8:4:4",
         FLYDSL_RUNTIME_RUN_ONLY="0",
     )
+    # Exercise the installed defaults, not a tuning shell's overrides.
+    for key in (
+        "EXP_W13",
+        "EXP_W2",
+        "AITER_MOE_LOC_PW",
+        "AITER_CONFIG_MOE_IOD",
+        "AITER_CONFIG_MOE_IOD_SCHEDULE",
+    ):
+        env.pop(key, None)
     trials = []
     with TemporaryDirectory() as temp:
         for seed, order in zip((51, 52, 53, 54), ("01", "10", "10", "01")):
@@ -178,11 +201,14 @@ def compare():
                 )
                 trial[iod] = json.loads(path.read_text())
             trials.append(trial)
-    for mode in ("fake_ep16", "received_routes"):
+    for mode in ("fake_ep16_defaults", "fake_ep16_matched", "received_routes"):
         for trial in trials:
             off, on = trial["0"][mode], trial["1"][mode]
-            for key in ("route_hash", "hash", "tiles"):
+            for key in ("route_hash", "hash"):
                 assert off[key] == on[key], (mode, key)
+            if mode != "fake_ep16_defaults":
+                assert off["tiles"] == on["tiles"], mode
+        print(mode, "tiles off/on:", off["tiles"], on["tiles"])
         print(mode, "expert loads:", [t["0"][mode]["load"] for t in trials])
         for metric in ("graph", "pair", "g1", "g2"):
             a, b = ([t[i][mode][metric] for t in trials] for i in "01")

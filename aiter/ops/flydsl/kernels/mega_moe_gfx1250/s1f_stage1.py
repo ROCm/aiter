@@ -76,7 +76,7 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import ballot, ds_bpermute, readfirstlane, readlane, s_nop
 from flydsl.expr.typing import T
 
-from aiter.ops.flydsl.iod_locality import domain_tile
+from aiter.ops.flydsl.iod_locality import domain_tile, loc1_layout
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
@@ -671,7 +671,9 @@ def make_s1f_stage1(
     # is on IOD domain ((x + c) % 8) >= 4, c the launch's rotation, which
     # holds its n-tiles in the order of iod_locality.domain_tile. With
     # loc_queues and without xcc_queues, one queue per domain.
-    LOC_GROUP = abs(int(iod_loc)) or 1
+    layout = loc1_layout(epr, N1, model_dim) if iod_loc < 0 else None
+    LOC_GROUP = layout.group if layout else (int(iod_loc) or 1)
+    LOC_READER = layout.code if layout else LOC
     assert not LOC or tile_n == 256, "iod_loc needs 256-column n-tiles"
     assert not LOCQ or s1f_domain_queues_fit(
         inter_dim, tile_n
@@ -830,7 +832,7 @@ def make_s1f_stage1(
             defer_c_wait=tile_m > 32 and g1_buffers > 2 and not lds_soa,
             tdm_snop=True,
             out_preshuffled=out_preshuffled,
-            b_placed=2 if iod_loc < 0 else LOC,
+            b_placed=LOC_READER,
             loc_group=LOC_GROUP,
         )
 
