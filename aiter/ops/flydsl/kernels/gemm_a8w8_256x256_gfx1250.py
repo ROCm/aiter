@@ -177,7 +177,6 @@ def launch_gemm_a8w8_256x256(
     iod_unit: Constexpr[int] = 0,
     iod_high: Constexpr[int] = 0,
     iod_stripe: Constexpr[int] = 0,
-    iod_rows: Constexpr[int] = 0,
     iod_run: Constexpr[int] = 1,
     iod_k4: Constexpr[bool] = False,
     iod_rotate: Constexpr[bool] = False,
@@ -544,9 +543,9 @@ def launch_gemm_a8w8_256x256(
                 0,
                 False,
                 iod_stripe,
-                iod_rows,
-                iod_run,
-                iod_tail_first,
+                run=iod_run,
+                tail_first=iod_tail_first,
+                flatten_m=not batched,
             )
         cm_rt = i32_cm if const_expr(use_cluster) else fx.Int32(1)
         if const_expr(n_major):

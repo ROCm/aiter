@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Single-allocation placement and dynamic dispatch, no GPU required."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -87,6 +89,88 @@ def test_reject_mismatched_layout(monkeypatch):
     monkeypatch.setitem(LAYOUT_KIND, nk, "rotate")
     with pytest.raises(ValueError, match="incompatible"):
         block_profile(576, b)
+
+
+@pytest.mark.parametrize(
+    "nk,m,tm",
+    [
+        ((5120, 8192), 95, 32),
+        ((5120, 8192), 191, 64),
+        ((5120, 8192), 193, 128),
+        ((5120, 8192), 480, 128),
+        ((5120, 8192), 672, 128),
+        ((5120, 8192), 768, 128),
+        ((5120, 8192), 769, 128),
+        ((1792, 5120), 383, 64),
+        ((1792, 5120), 768, 64),
+        ((1792, 5120), 1025, 128),
+        ((32768, 1280), 95, 96),
+        ((32768, 1280), 128, 128),
+        ((25600, 6144), 255, 128),
+    ],
+)
+def test_untuned_projection_tiles(monkeypatch, nk, m, tm):
+    # Exercise the fallback even if a later tuning run adds this exact M.
+    monkeypatch.delitem(_BLOCK_PROFILES, (m, *nk), raising=False)
+    unit, stripe = BLOCK_LAYOUTS[nk]
+    b = PlacedWeight(torch.empty(0), nk, 42, unit, stripe=stripe)
+    name, launch = block_profile(m, b)
+    assert f"_t{tm}x" in name
+    assert "_sk1_cm1_" in name and launch.order == 1
+    assert launch.storage is b.storage
+
+
+def test_exact_profile_precedes_projection_fallback():
+    nk = (5120, 8192)
+    unit, stripe = BLOCK_LAYOUTS[nk]
+    b = PlacedWeight(torch.empty(0), nk, 42, unit, stripe=stripe)
+    for m in (256, 512, 576):
+        name, launch = block_profile(m, b)
+        assert (name, launch.order, launch.fast) == _BLOCK_PROFILES[(m, *nk)]
+
+
+@pytest.mark.parametrize(
+    "nk,sizes",
+    [
+        ((32768, 1280), (1051, 3457, 8193, 16384)),
+        ((25600, 6144), (1051, 3457, 8193, 16384)),
+        # wo_b: include the 103, 84 and 121 cluster rows seen during drain.
+        ((5120, 8192), (1051, 103 * 128 - 1, 84 * 128, 121 * 128 - 7, 16383)),
+    ],
+)
+def test_prefill_cache_key_ignores_grid_rows(monkeypatch, nk, sizes):
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as gemm
+
+    # Exercise the real dispatch, stopping at the AOT boundary.
+    launches = []
+
+    def capture(launcher, *args, specialization_key):
+        launches.append((args[5], specialization_key))
+
+    monkeypatch.setattr(gemm, "_run_compiled", capture)
+    monkeypatch.setattr(gemm, "_ptr_arg", lambda t: t)
+    monkeypatch.setattr(gemm, "_fx", SimpleNamespace(Stream=lambda s: s))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    n, k = nk
+    unit, stripe = BLOCK_LAYOUTS[nk]
+    storage = torch.empty(n * k, device="meta", dtype=torch.uint8)
+    weight = PlacedWeight(storage, nk, 42, unit, stripe=stripe)
+    ws = torch.empty(n // 32, k // 32, device="meta", dtype=torch.float8_e8m0fnu)
+    for m in sizes:
+        # Isolate fallback launches from any exact profiles added later.
+        monkeypatch.delitem(_BLOCK_PROFILES, (m, n, k), raising=False)
+        name, placed = block_profile(m, weight)
+        gemm.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            torch.empty(m, k, device="meta", dtype=torch.float8_e4m3fn),
+            placed,
+            torch.empty(m, k // 32, device="meta", dtype=ws.dtype),
+            ws,
+            torch.empty(m, n, device="meta", dtype=torch.bfloat16),
+            name,
+            w_scale_32x32=True,
+        )
+    assert tuple(m for m, _ in launches) == sizes
+    assert len({key for _, key in launches}) == 1
 
 
 @pytest.mark.parametrize("nk", [(4096, 1280), (5120, 2048), (8192, 1280)])

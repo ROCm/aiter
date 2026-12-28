@@ -110,6 +110,32 @@ def block_profile(m, weight):
     profile = _BLOCK_PROFILES.get((m, n, k))
     if profile is not None:
         name, order, fast = profile
+    elif (
+        m > 32
+        and weight.unit == 256
+        and LAYOUT_KIND[n, k] == "v1"
+        and (n, k, weight.stripe) in ((5120, 8192, 512), (1792, 5120, 256))
+    ):
+        # A 16-row decode tile reloads B for every 16 tokens. Grow the M
+        # tile instead, without borrowing a tuned row's split-K or M run.
+        # Keep cm=1 and order=1 so a partial last tile needs no padding.
+        order, fast = 1, 1
+        if m <= 96:
+            name = "flydsl_bmm_mxfp8_32_wmma_t32x64x1024_mw2_nw2_nb3_sk1_cm1_cn1"
+        elif k == 8192 and m > 192:
+            # wo_b: each cluster reads a single 512-column IOD stripe.
+            if m <= 768:
+                name = "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn4"
+            else:
+                name = "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm1_cn2"
+            fast = 0
+        elif m <= 576:
+            name = "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1"
+        elif m <= 1024:
+            name = "flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1"
+        else:
+            name = "flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb4_sk1_cm1_cn1"
+            fast = 2
     elif weight.unit == 256 and k < 4096:
         # The decode tile below needs four complete 1024-K stages.
         name = "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
@@ -117,6 +143,13 @@ def block_profile(m, weight):
     elif weight.unit >= 256:
         name = "flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1"
         order, fast = 1, 1
+    elif (n, k) in ((32768, 1280), (25600, 6144)) and 32 < m < 256:
+        if m <= 96:
+            name = "flydsl_bmm_mxfp8_32_wmma_t96x128x128_mw2_nw2_nb4_sk1_cm1_cn1"
+            order, fast = 1, 4 if k == 1280 else 0
+        else:
+            name = "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb4_sk1_cm1_cn1"
+            order, fast = 1, 1
     elif m < 256:
         name = "flydsl_bmm_mxfp8_32_wmma_t16x128x128_mw1_nw4_nb3_sk1_cm1_cn1"
         order, fast = 1, 0
@@ -299,6 +332,7 @@ def remap(
     rows=0,
     run=1,
     tail_first=False,
+    flatten_m=False,
 ):
     import flydsl.expr as fx
 
@@ -309,10 +343,13 @@ def remap(
     cid = (fx.Int32(z) // ck * ny + fx.Int32(y) // cn) * nx + fx.Int32(x) // cm
     rot = launch_rotation()
     if tail_first:
-        assert rows == 1 and ny == 50 and stripe == 4 * tn * cn
+        assert flatten_m and ny == 50 and stripe == 4 * tn * cn
         col = tail_first_col(fx.Int32(y) // cn, rot, lambda c, a, b: c.select(a, b))
         return x, col * cn + fx.Int32(y) % cn, z
-    if rows:
+    if flatten_m or rows:
+        # The compute GEMM splits its M tiles exactly across grid.x and
+        # grid.z. BMM uses z for batches; its fixed row panels stay explicit.
+        rows = nx * nz if flatten_m else rows
         row, col = coords(
             cid, rows, ny, stripe // (tn * cn), rot, lambda c, a, b: c.select(a, b), run
         )

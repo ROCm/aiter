@@ -272,33 +272,24 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             and persistent_n_tiles > 1
         ):
             raise ValueError("incompatible block IOD launch")
-        iod = (n // (tile_n * cluster_n * persistent_n_tiles), WQ.phases, k)
-        if compute_bound:
-            iod += (cluster_m,)
-            if WQ.unit:
-                rows = (
-                    (XQ.shape[0] + tile_m - 1) // tile_m + cluster_m - 1
-                ) // cluster_m
-                run = WQ.order if WQ.order > 0 and rows % WQ.order == 0 else 1
-                # In a BMM grid.z indexes batches, not flattened M chunks.
-                iod += (
-                    WQ.unit,
-                    WQ.high,
-                    WQ.stripe,
-                    rows if batch == 1 else 0,
-                    run,
-                    WQ.k4,
-                    WQ.rotate,
-                )
-                # A single M cluster spans the grid; launch the two unmatched
-                # N clusters before the six complete octets of the 3x2 grid.
-                if (
-                    (XQ.shape[0], n, k) == (768, 25600, 6144)
-                    and (tile_m, cluster_m, cluster_n) == (256, 3, 2)
-                    and num_buffers == 4
-                    and persistent_n_tiles == 1
-                ):
-                    iod += (True,)
+        iod = (n // (tile_n * cluster_n * persistent_n_tiles), WQ.phases, k, cluster_m)
+        # Specialize only the traversal order. The kernel derives the number
+        # of M clusters from the launch grid, including partial final tiles.
+        run = 1
+        if WQ.order > 1:
+            span = tile_m * cluster_m
+            if ((XQ.shape[0] + span - 1) // span) % WQ.order == 0:
+                run = WQ.order
+        iod += (WQ.unit, WQ.high, WQ.stripe, run, WQ.k4, WQ.rotate)
+        # A single M cluster spans the grid; launch the two unmatched
+        # N clusters before the six complete octets of the 3x2 grid.
+        if (
+            (XQ.shape[0], n, k) == (768, 25600, 6144)
+            and (tile_m, cluster_m, cluster_n) == (256, 3, 2)
+            and num_buffers == 4
+            and persistent_n_tiles == 1
+        ):
+            iod += (True,)
         WQ = WQ.storage[: n * k].view(n, k)
     fuse_quant = y_scale_out is not None
     # Constexpr launch arguments: the AOT cache compares them by value, where
