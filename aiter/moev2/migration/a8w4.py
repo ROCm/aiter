@@ -10,7 +10,7 @@ resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swig
 or a tuned FlyDSL, MXMOE or Opus row
 (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus rows for weights not
 both preshuffled, with expert_mask or a stage 2 bias, and MXMOE rows under EP that are
-BM16, not SiTUv2, or without a layout GEMM2. Interleaved keys outside the FlyDSL
+BM16, or without an atomic or reduce layout GEMM2. Interleaved keys outside the FlyDSL
 heuristic and the CK-Tile interleaved Swiglu branch, the padded CK default (legacy's CK
 ignores the padding), Opus rows with padding, rows with a `cktile_*` kernelName1 (legacy
 passes them to its default branches, past which it runs ASM stage 1 under that name,
