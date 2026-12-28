@@ -313,6 +313,7 @@ def variants(signature, arch, cu_num):
     ) or any(
         remake(args.get(name))
         for name in (
+            "batch_invariant",
             "dropout_p",
             "logits_soft_cap",
             "sink_size",
