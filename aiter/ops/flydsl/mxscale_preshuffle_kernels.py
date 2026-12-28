@@ -17,7 +17,7 @@ Operand convention (the weight is preshuffled caller-side):
 
 ``run_gemm_a8w8_mxfp8_gfx950`` is the entry point that gemm_a8w8_mxfp8_bpreshuffle,
 gemm_a8w8_blockscale_bpreshuffle's "mxfp8" rows and the tuner share: raw scales,
-a tuned kernelName (mxpsh, 8-wave, 4-wave or K-wave) or the heuristic.
+a tuned kernelName (mxpsh, 8-wave, 4-wave, K-wave or decsk) or the heuristic.
 """
 
 from __future__ import annotations
@@ -29,7 +29,10 @@ import flydsl.expr as fx
 import torch
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+
+from . import gemm_a8w8_mxfp8_decode as _decode
 
 # gemm_a8w8_mxfp8_bpreshuffle's gfx950 scales per w_scale block (row-major 1x32
 # x_scale; 1x32 or 32x32 w_scale), defined next to its tune pipelines;
@@ -39,8 +42,14 @@ from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
 )
 
 _OUT_DTYPE_STR = {torch.bfloat16: "bf16", torch.float16: "fp16"}
-# 256 CUs over 8 XCDs: the fused split-K l2_reduce grid's per-XCD budget.
+# CUs per XCD on every gfx950 part: the fused split-K l2_reduce grid's per-XCD budget.
 _GFX950_CUS_PER_XCD = 32
+
+
+def _device_num_xcds(device: torch.device) -> int:
+    """get_num_xcds for ``device``; a compile-only build's CPU tensors have no
+    index and read the current device, which the AOT dry run sets to the target."""
+    return get_num_xcds(device_index=device.index)
 
 
 @functools.cache
@@ -70,8 +79,11 @@ def _reduce_exe():
 
 
 @functools.cache
-def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True):
-    """``_gemm_exe(fused, kernarg_preload)`` with its Constexpr tail bound.
+def _bound_gemm_exe(
+    fused: bool, constexprs: tuple, kernarg_preload: bool, num_xcds: int
+):
+    """``_gemm_exe(fused, kernarg_preload)`` with its Constexpr tail and
+    ``num_xcds`` bound.
 
     The bound launcher takes only the runtime arguments, which is all an
     exported launcher can take. The call inlines while tracing, and the
@@ -105,6 +117,7 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True
                 i32_n,
                 stream,
                 *constexprs,
+                num_xcds=num_xcds,
             )
 
     else:
@@ -130,6 +143,7 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True
                 i32_n,
                 stream,
                 *constexprs,
+                num_xcds=num_xcds,
             )
 
     launch.compile_hints.update(exe.compile_hints)
@@ -138,19 +152,19 @@ def _bound_gemm_exe(fused: bool, constexprs: tuple, kernarg_preload: bool = True
 
 @aot_factory("mxscale_preshuffle_gemm")
 @functools.cache
-def _gemm_launcher(constexprs: tuple, kernarg_preload: bool = True):
-    return _bound_gemm_exe(False, constexprs, kernarg_preload)
+def _gemm_launcher(constexprs: tuple, kernarg_preload: bool, num_xcds: int):
+    return _bound_gemm_exe(False, constexprs, kernarg_preload, num_xcds)
 
 
 @aot_factory("mxscale_preshuffle_gemm_fused")
 @functools.cache
-def _gemm_fused_launcher(constexprs: tuple, kernarg_preload: bool = True):
-    return _bound_gemm_exe(True, constexprs, kernarg_preload)
+def _gemm_fused_launcher(constexprs: tuple, kernarg_preload: bool, num_xcds: int):
+    return _bound_gemm_exe(True, constexprs, kernarg_preload, num_xcds)
 
 
 @aot_factory("mxscale_preshuffle_splitk_reduce")
 @functools.cache
-def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
+def _bound_reduce_exe(split_k: int, tile_m: int, tile_n: int, out_dtype: str):
     """``_reduce_exe()`` with its Constexprs bound; see ``_bound_gemm_exe``."""
     exe = _reduce_exe()
 
@@ -158,23 +172,22 @@ def _bound_reduce_exe(split_k: int, out_dtype: str, strided: bool):
     def launch(
         arg_tmp: fx.Pointer,
         arg_out: fx.Pointer,
-        n_out_dw: fx.Int32,
-        slab_stride_dw: fx.Int32,
-        row_dw: fx.Int32,
-        ldc_dw: fx.Int32,
+        m: fx.Int32,
+        n: fx.Int32,
+        ldc: fx.Int32,
         stream: fx.Stream,
     ):
         exe(
             arg_tmp,
             arg_out,
-            n_out_dw,
-            slab_stride_dw,
-            row_dw,
-            ldc_dw,
+            m,
+            n,
+            ldc,
             stream,
             split_k,
+            tile_m,
+            tile_n,
             out_dtype,
-            strided,
         )
 
     launch.compile_hints.update(exe.compile_hints)
@@ -406,6 +419,9 @@ def flydsl_mxscale_preshuffle_gemm(
     layouts = (a_scale_layout, b_scale_layout)  # launch_gemm's last Constexprs
     # launch_gemm's Constexpr tail but fused_split_k, which each launch appends.
     spec = (*cfg, multi_row, *layouts)
+    # The XCD swizzle remaps workgroups over the device's dies; unswizzled
+    # configs build one kernel for every die count.
+    num_xcds = _device_num_xcds(A.device) if int(xcd_swizzle) > 0 else 8
     if prefetch is True:
         from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import prefetch_depth
 
@@ -440,7 +456,7 @@ def flydsl_mxscale_preshuffle_gemm(
     if split_k == 1:
         constexprs = (*spec, False, *pf_tail)
         _run_compiled(
-            _gemm_launcher.lazy(constexprs, kernarg_preload),
+            _gemm_launcher.lazy(constexprs, kernarg_preload, num_xcds),
             out_ptr,
             a_ptr,
             b_ptr,
@@ -477,14 +493,17 @@ def flydsl_mxscale_preshuffle_gemm(
             semaphore = torch.zeros((num_tiles,), dtype=torch.int32, device=A.device)
 
         if l2_reduce is None:
-            l2_reduce = -(-num_tiles // 8) * split_k <= _GFX950_CUS_PER_XCD
+            # The l2_reduce grid pads the tiles to groups of 8 so a tile's splits
+            # share an XCD; it fits when each XCD's share is one workgroup per CU.
+            wgs = -(-num_tiles // 8) * 8 * split_k
+            l2_reduce = wgs <= _device_num_xcds(A.device) * _GFX950_CUS_PER_XCD
         if fused_f32 and l2_reduce:
             fused_tail = (depth, bool(b_nt), True, *sp_tail[1:])
         else:
             fused_tail = pf_tail
         constexprs = (*spec, fused_f32, *fused_tail)
         _run_compiled(
-            _gemm_fused_launcher.lazy(constexprs, kernarg_preload),
+            _gemm_fused_launcher.lazy(constexprs, kernarg_preload, num_xcds),
             ptr_arg(workspace),
             a_ptr,
             b_ptr,
@@ -499,14 +518,15 @@ def flydsl_mxscale_preshuffle_gemm(
         )
         return Out
 
-    # split-K: GEMM -> fp32 partial slabs tmp[split_k, M, N] -> fused fp32 reduce -> Out.
+    # Split-K uses the same allocation size as [split_k, M, N], but GEMM packs
+    # each output tile's splits contiguously for a tile-local reduce descriptor.
     tmp = torch.empty((split_k, M, N), dtype=torch.float32, device=A.device)
     if isinstance(st, torch.cuda.Stream):
         tmp.record_stream(st)
     tmp_ptr = ptr_arg(tmp)
     constexprs = (*spec, False, *pf_tail)
     _run_compiled(
-        _gemm_launcher.lazy(constexprs, kernarg_preload),
+        _gemm_launcher.lazy(constexprs, kernarg_preload, num_xcds),
         tmp_ptr,
         a_ptr,
         b_ptr,
@@ -518,13 +538,12 @@ def flydsl_mxscale_preshuffle_gemm(
         specialization_key=A.device,
     )
     _run_compiled(
-        _bound_reduce_exe.lazy(split_k, out_dtype, False),
+        _bound_reduce_exe.lazy(split_k, int(tile_m), int(tile_n), out_dtype),
         tmp_ptr,
         out_ptr,
-        (M * N) // 2,  # n_out_dw (2 out elems per dword)
-        M * N,  # slab_stride_dw (fp32: 1 dword/elem)
-        N // 2,  # row_dw
-        N // 2,  # ldc_dw (contiguous Out)
+        M,
+        N,
+        N,
         st_arg,
         specialization_key=A.device,
     )
@@ -598,12 +617,11 @@ def run_gemm_a8w8_mxfp8_gfx950(
     padding): the kernel stages them through LDS itself. w_scale is
     [N, K // 32] for a 1x32 ``w_scale_block`` or [N // 32, K // 32] for 32x32;
     None reads the block off its shape. ``kernel_name`` is a tuned
-    row's mxpsh, 8-wave, 4-wave or K-wave kernelName, else the heuristic picks an mxpsh tile.
+    row's mxpsh, 8-wave, 4-wave, K-wave or decsk kernelName, else the heuristic picks an mxpsh tile.
     """
     from ..gemm_op_common import mxscale_w_scale_block
     from .gemm_a8w8_mxfp8_4wave import NAME_PREFIX as MXFP8_4WAVE_PREFIX
     from .gemm_a8w8_mxfp8_8wave import NAME_PREFIX as MXFP8_8WAVE_PREFIX
-    from .gemm_a8w8_mxfp8_kwave import NAME_PREFIX as MXFP8_KWAVE_PREFIX
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import parse_kernel_name
 
     if w_scale_block is None:
@@ -617,14 +635,39 @@ def run_gemm_a8w8_mxfp8_gfx950(
             f"supported: {sorted(MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK)}"
         )
 
+    # a tuned row whose backend declines this call runs the heuristic tile, untuned or not
+    tuned = kernel_name is not None
     warn_untuned = False
-    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_KWAVE_PREFIX}_"):
-        from .gemm_a8w8_mxfp8_kwave import kwave_plan, run_gemm_a8w8_mxfp8_kwave
-
+    if kernel_name is not None and kernel_name.startswith(f"{_decode.DECSK_PREFIX}_"):
+        # The decode split-K kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M
+        # lookup can hand its row to an M it does not take: that call runs the heuristic tile.
+        # So does a CUDA-graph capture on torch < 2.10 whose stream ran no decsk call before:
+        # its counter set cannot be allocated inside the capture (``_decsk_counters``).
+        plan = _decode.decsk_plan(
+            kernel_name,
+            w_scale_block,
+            XQ.shape,
+            WQ.shape,
+            x_scale.shape,
+            w_scale.shape,
+            (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
+        )
+        counters = None
+        if plan is not None and Out.dtype == torch.bfloat16:
+            dev = XQ.device
+            counters = _decode._decsk_counters(
+                dev.index, torch.cuda.current_stream(dev).cuda_stream
+            )
+        if counters is not None:
+            return _decode.run_gemm_a8w8_mxfp8_decsk(
+                XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block, counters
+            )
+        kernel_name = None
+    if kernel_name is not None and kernel_name.startswith(f"{_decode.NAME_PREFIX}_"):
         # The K-wave kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M lookup
         # can hand its row to an M it does not take: that call runs the heuristic tile.
         # The (name, shape) check is cached, and the entry does not repeat it.
-        plan = kwave_plan(
+        plan = _decode.kwave_plan(
             kernel_name,
             w_scale_block,
             XQ.shape,
@@ -634,7 +677,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
             (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
         )
         if plan is not None and Out.dtype == torch.bfloat16:
-            return run_gemm_a8w8_mxfp8_kwave(
+            return _decode.run_gemm_a8w8_mxfp8_kwave(
                 XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block
             )
         kernel_name = None
@@ -668,7 +711,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         # heuristic tile for this (tuned) shape instead.
         kernel_name = None
     else:
-        warn_untuned = kernel_name is None
+        warn_untuned = not tuned
 
     for name, t in (("XQ", XQ), ("WQ", WQ), ("Out", Out)):
         if not t.is_contiguous():

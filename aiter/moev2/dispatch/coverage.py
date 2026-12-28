@@ -7,8 +7,9 @@ tests/moe_dispatch/coverage_checks.py):
 
 - `classify`: how the resolver serves a problem a path takes: a plan, a gap (no plan
   from the path's segments), a ranking region that hands it to a named legacy branch,
-  a decline caused by its tuned row or by the plan it resolves to (a 1-stage plan with a
-  SiLU limit, tuned or default), or a raise (where legacy raises).
+  a decline caused by its tuned row or by the plan it resolves to (a ranked structure
+  without default params, such as one whose kernels do not apply the call's clamp), or
+  a raise (where legacy raises).
 - `row_status`: what the resolver does with the problem's exact tuned row: used, or
   why not (legacy's discard warning, or the decline).
 - `param_reasons`: for a plan a tuned row gives, whether each kernel segment's params
@@ -163,7 +164,10 @@ def boundary_errors(problem, segment) -> list | None:
     """How `segment`'s boundaries for `problem` break the op chain's dependencies, or
     None where no capability covers `problem` (given the call facts it requires)."""
     if not any(
-        cap.reject_reason(replace(problem, call=replace(problem.call, **cap.facts)))
+        cap.reject_reason(
+            replace(problem, call=replace(problem.call, **cap.facts)),
+            segment.applies_activation,
+        )
         is None
         for cap in segment.capabilities
     ):

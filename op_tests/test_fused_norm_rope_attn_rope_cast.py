@@ -1471,6 +1471,7 @@ def _check_shared_kv_wave_boundary(
     splits=0,
     output_only=False,
     with_sink=True,
+    extend_capacity=None,
 ):
     kwargs, (expected, mx, lse) = two_source_inputs(
         heads, layout, mode, wide=True, valid_indices=valid_indices, with_sink=with_sink
@@ -1492,12 +1493,18 @@ def _check_shared_kv_wave_boundary(
         new_ids, new_ptr = csr(rows, torch.int32, 2**31 - 1)
         kwargs[f"kv_indices_{source}"] = new_ids
         kwargs[f"kv_indptr_{source}"] = new_ptr
-    ids = kwargs["kv_indices_prefix"]
-    total = tokens * capacity - kwargs["kv_indices_extend"].numel()
-    assert total >= ids.numel()
-    padded = torch.full((total,), 2**31 - 1, device="cuda", dtype=torch.int32)
-    padded[: ids.numel()] = ids
-    kwargs["kv_indices_prefix"] = padded
+
+    def pad_indices(source, total):
+        key = f"kv_indices_{source}"
+        ids = kwargs[key]
+        assert total >= ids.numel()
+        kwargs[key] = torch.nn.functional.pad(
+            ids, (0, total - ids.numel()), value=2**31 - 1
+        )
+
+    if extend_capacity is not None:
+        pad_indices("extend", tokens * extend_capacity)
+    pad_indices("prefix", tokens * capacity - kwargs["kv_indices_extend"].numel())
     expected, mx, lse = [x.index_select(0, selected) for x in (expected, mx, lse)]
     kwargs.update(max_logits=torch.empty_like(mx), lse=torch.empty_like(lse))
     kwargs["num_splits"] = splits
@@ -1592,6 +1599,7 @@ def _check_shared_kv_wave_boundary(
                     torch.testing.assert_close(
                         value.view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0
                     )
+    return out[:2], expected, lse
 
 
 def check_h64_common_prefill_contract(tokens, mode, layout, valid_indices):
@@ -1704,6 +1712,17 @@ def check_h64_large_prefill_capacity(tokens, capacity, mode, layout, valid_indic
     )
 
 
+def check_h128_normalized_decode(tokens, layout):
+    # Keep 512+128 slots per query while the actual CSR includes empty and ragged rows.
+    packed, expected, lse = _check_shared_kv_wave_boundary(
+        tokens, "norm", True, 128, capacity=640, layout=layout, extend_capacity=128
+    )
+    empty = torch.isposinf(lse).all(dim=-1)
+    assert empty.any()
+    empty_output = tuple(x.view(torch.uint8)[empty].view(x.dtype) for x in packed)
+    _assert_quantized_output(empty_output, expected[empty])
+
+
 def check_h128_large_shared_kv_capacity(tokens, capacity, mode, layout, valid_indices):
     # Check ragged rows and unused CSR capacity on both sides of the shared-KV threshold.
     _check_shared_kv_wave_boundary(
@@ -1768,6 +1787,12 @@ def check_wide_decode(heads, tokens, position_dtype):
     ]
     indices[: live.numel()].copy_(live)
     args["kv_indptr_prefix"][1:].copy_(lengths.cumsum(0))
+    if (tokens == 528 and heads in (32, 128)) or (tokens == 769 and heads == 64):
+        # Capacity per query is an average. Borrow from adjacent rows to
+        # exercise both live ranges beyond the 512/128 index cache limits.
+        ptr = args["kv_indptr_prefix"]
+        ptr[43] = ptr[42] + 513  # Rows 42 and 43 have 511 entries each.
+        args["kv_indptr_extend"][1] += 1
     expected = run_torch(args)
 
     prefix = args["kv_indptr_prefix"]
@@ -1806,7 +1831,29 @@ def check_wide_decode(heads, tokens, position_dtype):
     indices.add_(first_row)
     out, scales = public_v41(**args)[:2]
     _check_output(dequantize(out, scales), expected)
-    if 257 <= tokens <= 264 or 513 <= tokens <= 600:
+    if heads == 32 and tokens > 256 and tokens % 256:
+        workspace = torch.empty(tokens % 256, 4, heads, 516, device=device).fill_(
+            torch.nan
+        )
+        if tokens == 528:
+            for incompatible in (
+                {"q_is_rotated": True},
+                {
+                    "unified_kv": args["unified_kv"][:1024],
+                    "unified_kv_scale": args["unified_kv_scale"][:1024],
+                },
+            ):
+                with _raises(RuntimeError, match="compact input layout"):
+                    public_v41(
+                        **dict(args, **incompatible), num_splits=4, workspace=workspace
+                    )
+            with _raises(RuntimeError, match="workspace"):
+                public_v41(**args, num_splits=4, workspace=workspace[:-1])
+            full = torch.empty(tokens, 4, heads, 516, device=device)
+            full_out, full_scale = public_v41(**args, num_splits=4, workspace=full)[:2]
+            _check_output(dequantize(full_out, full_scale), expected)
+        args = dict(args, num_splits=4, workspace=workspace)
+    elif heads == 64 and (257 <= tokens <= 264 or 513 <= tokens <= 600):
         bulk = 512 if tokens > 512 else 256
         splits = 2 if tokens > 560 else 8 if 513 <= tokens <= 520 else 4
         workspace = torch.empty(tokens - bulk, splits, 64, 516, device=device)
@@ -1817,13 +1864,15 @@ def check_wide_decode(heads, tokens, position_dtype):
                 direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8)
             )
         _check_output(dequantize(split_out, split_scales)[bulk:], expected[bulk:])
-    elif tokens == 601:
+    elif heads == 64 and tokens == 601:
         workspace = torch.empty(tokens - 512, 2, 64, 516, device=device)
         with _raises(RuntimeError, match="workspace"):
             public_v41(**args, num_splits=2, workspace=workspace)
 
     plan = None
-    direct = heads == 64 and (144 <= tokens <= 256 or 265 <= tokens <= 512)
+    direct = heads == 64 and (
+        144 <= tokens <= 256 or 265 <= tokens <= 512 or tokens > 768
+    )
     if heads == 64:
         pool = (args["unified_kv"], args["unified_kv_scale"])
         ring = (args["kv"], args["kv_scale"])
@@ -1855,10 +1904,18 @@ def check_wide_decode(heads, tokens, position_dtype):
             assert tokens <= count <= 2 * workers
             records = plan.metadata[offset + 1 : offset + 1 + count].tolist()
             assert sorted(records[:workers]) == list(range(workers))
-            tail_queries = {
-                code if code >= 0 else (~code) // 8 for code in records[workers:]
-            }
-            assert tail_queries == set(range(workers, tokens))
+            # Workers with second jobs should start with the shortest buckets.
+            tiles = ((prefix.diff() + 31) // 32 + (extend.diff() + 31) // 32).tolist()
+            buckets = [min(7, tiles[q] // 3) for q in records[:workers]]
+            assert buckets == sorted(buckets)
+            # Check every part, including both sides of the 64-lane boundary.
+            expected_tail = []
+            for q in range(workers, tokens):
+                if tiles[q] < 6:
+                    expected_tail.append(q)
+                else:
+                    expected_tail.extend(~(q * 8 + part) for part in range(plan.splits))
+            assert records[workers:] == expected_tail
     replay = torch.cuda.CUDAGraph()
     with torch.cuda.graph(replay):
         if plan is not None:
@@ -3005,7 +3062,27 @@ def run_contract_checks():
             [
                 (
                     "heads,tokens",
-                    [(32, t) for t in (64, 65, 128, 129)]
+                    [
+                        (32, t)
+                        for t in (
+                            64,
+                            65,
+                            128,
+                            129,
+                            255,
+                            256,
+                            257,
+                            264,
+                            512,
+                            513,
+                            528,
+                            576,
+                            640,
+                            768,
+                            769,
+                        )
+                    ]
+                    + [(128, t) for t in (256, 257, 512, 513, 528, 576, 640, 641)]
                     + [
                         (64, t)
                         for t in (
@@ -3028,13 +3105,18 @@ def run_contract_checks():
                             560,
                             561,
                             564,
+                            575,
                             576,
                             577,
                             582,
                             600,
                             601,
+                            639,
+                            640,
                             641,
                             768,
+                            769,
+                            3072,
                         )
                     ],
                 ),
@@ -3564,6 +3646,13 @@ def run_contract_checks():
                 ("mode", ["raw", "rotated", "norm"]),
                 ("capacity", [1023, 1024, 1025]),
                 ("tokens", [2048, 4096, 8192, 16384]),
+            ],
+        ),
+        (
+            check_h128_normalized_decode,
+            [
+                ("layout", ["separate", "interleaved", "padded"]),
+                ("tokens", [256, 512]),
             ],
         ),
         (
