@@ -699,10 +699,6 @@ def _claims(name):
 def test_claims(h, monkeypatch):
     with simulated_arch("gfx1250"):
         assert _claims("mori fp8") and _claims("compact fp4")
-        mega, args, _, _ = _case("compact fp4")
-        assert not path.claims(
-            {"mega": mega, **_hook_call(args), "shared_experts": object()}
-        )
         assert _claims("situv2") and _claims("silu ignores the betas")
         assert _claims("situv2, tensor betas")
         assert not _claims("situv2, vector betas") and not _claims("eps vector")

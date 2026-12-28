@@ -178,7 +178,6 @@ def _sync_peer_phases(
             memory_order=fx.AtomicOrdering.Monotonic,
             syncscope=fx.rocdl.SyncScope.AgentOneAs,
         )
-    # A faster peer can overwrite its slot with a higher phase before we read it.
     if const_expr(split_waves):
         if poll:
             comm_ops.spin_until_ge_i64(local, phase)

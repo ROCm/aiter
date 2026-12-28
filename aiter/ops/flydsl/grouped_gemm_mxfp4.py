@@ -235,7 +235,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         has_bias = _BIAS_MODE[bias.dtype]
     else:
         raise TypeError(f"bias must be bf16, fp32 or fp16, got {bias.dtype}")
-    bias_ptr = ptr_arg(bias) if bias is not None else ptr_arg(a)
     # These arguments only supply base addresses. Pass pointers below so large
     # buffers do not cross the C ABI with signed 32-bit tensor dimensions.
     quant_scale_tensor = out if quant_scale is None else quant_scale
@@ -373,7 +372,6 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"{stage2_scatter.combine_quant_bits} needs N % {n_align} == 0 to "
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
-    ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
@@ -419,9 +417,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(bool(post_gemm2_rmsnorm)),
         b_placed,
         loc_sched,
-    )
-    expert_tile_map_ptr = ptr_arg(
-        m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
     )
     moe_spec = (
         int(expert_tile_m or tile_m),
@@ -474,10 +469,16 @@ def flydsl_grouped_gemm_a8w4_masked(
         launcher = (
             launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
         )
+    # Optional buffers can alias existing arguments within this launch.
+    a_ptr = ptr_arg(a)
+    tile_map_ptr = ptr_arg(m_tile_map)
+    row_map = out if ep_row_map is None else ep_row_map
+    phase = phase_table(w) if b_placed == 2 else out
+    row_map_ptr = ptr_arg(row_map, fx.Int32)
     _run_compiled(
         launcher,
         ptr_arg(out, out_dtype),
-        ptr_arg(a),
+        a_ptr,
         ptr_arg(w),
         ptr_arg(a_scales, fx.Int32),
         ptr_arg(w_scales, fx.Int32),
@@ -485,21 +486,21 @@ def flydsl_grouped_gemm_a8w4_masked(
         stream,
         N,
         *gemm_spec,
-        ptr_arg(m_tile_map),
+        tile_map_ptr,
         *route_spec,
-        bias_ptr,
+        a_ptr if bias is None else ptr_arg(bias),
         float(swiglu_limit),
         *quant_spec,
         ptr_arg(quant_scale_tensor),
         *tdm_spec,
         *ep_spec,
-        ptr_arg(ep_row_map_tensor, fx.Int32),
+        row_map_ptr,
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
-        ptr_arg(phase_table(w) if b_placed == 2 else out, fx.Int32),
+        row_map_ptr if phase is row_map else ptr_arg(phase, fx.Int32),
         loc_group or 1,
-        expert_tile_map_ptr,
+        tile_map_ptr if m_expert_tile_map is None else ptr_arg(m_expert_tile_map),
         *moe_spec,
         *shared_args,
         specialization_key=specialization_key,

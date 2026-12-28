@@ -325,7 +325,13 @@ def _stage_classes(recipe: MegaMoERecipe) -> tuple:
 
 @dataclass(frozen=True)
 class MegaMoEGeometry:
-    """The model and EP shape one MegaMoE serves; one per EP rank."""
+    """The model and EP shape one MegaMoE serves; one per EP rank.
+
+    Every field except ``rank`` must agree across the EP group.
+    ``max_tokens_per_rank`` is a common capacity covering every rank's local
+    token count, not the current rank's actual count. It sizes symmetric regions
+    and fixes their peer-visible offsets.
+    """
 
     rank: int
     world_size: int

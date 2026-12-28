@@ -1019,6 +1019,7 @@ def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
     monkeypatch.setattr(bench, "_PLAN_PREFETCH", True)
     pipeline = object.__new__(bench.DeviceMoEPipeline)
     pipeline.mega = Mock()
+    pipeline.moe_only = True
     pipeline.n_layers = 1
     pipeline.routings = [(object(), object())]
     pipeline.layer_factory = None
@@ -1027,8 +1028,7 @@ def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
     pipeline.combine_quant = "none"
     # EP4 capacity is 2048, but 515 tokens can select a different tile.
     pipeline.recv_token_bound = sum((512, 1, 1, 1))
-    pipeline.mega.return_value = torch.zeros(1)
-    pipeline._pipeline(torch.ones(1))
+    pipeline._pipeline(object())
     pipeline.mega.prefetch_compact_plan.assert_called_once_with(
         pipeline.routings[0][0], recv_token_bound=515
     )
@@ -1409,7 +1409,10 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     assert len(ran) == 1
 
 
-def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_s1f_rank_local_tokens_and_iod_keep_collectives_in_step(
+    monkeypatch, with_shared
+):
     from types import SimpleNamespace as NS
 
     from aiter.ops.flydsl import iod_locality as iod
@@ -1437,20 +1440,20 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
         return launch
 
     def compile_only(launch, *args):
-        loc, up = variants[launch]
         names = tuple(inspect.signature(launch.func).parameters)
-        assert len(names) == len(args) == (26 if up else 20)
+        assert len(names) == len(args) == (26 if with_shared else 20)
         assert names[-1] == "stream"
         assert args[-1].value == 12345
         assert launch.compile_hints == launch_gemm_a8w4_tdm.compile_hints
+        loc, up = variants[launch]
         builds.append((loc, up))
         assert args[6].dtype == (torch.int32 if loc else torch.uint8)
 
         def run(*live):
             tokens = live[17]
             assert live[-1].value == 12345
-            if up:
-                assert up[3] == (64 if tokens <= 64 else 128)
+            if with_shared:
+                assert up[4] == (64 if tokens <= 64 else 128)
             launches.append((loc, tokens))
 
         return run
@@ -1475,7 +1478,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
         backend, group = layout
         return -group if backend == 2 else group
 
-    def run_rank(first, second, next_tokens):
+    def run_rank(first, second, next_tokens, next_experts=1):
         barriers = []
         builds.clear()
         launches.clear()
@@ -1498,17 +1501,14 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
         fusion.ticket_span = 512
         fusion.ctl = torch.zeros(16, dtype=torch.int32)
         fusion.launch_keys = {(64, 1, 0, 0), (96, 1, 1, 1)}
-        # All ranks change shared weights together. Layout and M are local.
+        shapes = set()
         for layout, tokens, experts in (
-            (first, 64, 0),
-            (second, next_tokens, 0),
             (first, 64, 1),
-            (second, next_tokens, 1),
-            (second, next_tokens, 2),
+            (second, next_tokens, next_experts),
         ):
-            shared = prepare_shared(tokens, experts) if experts else None
-            if shared is not None and not tokens:
-                assert shared.forward() is shared.output
+            shared = prepare_shared(tokens, experts) if with_shared else None
+            if with_shared:
+                shapes.add(shared.w1.shape)
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
             fusion.step = {
                 "token_count": tokens,
@@ -1533,57 +1533,21 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
                 stream=12345,
                 shared_experts=shared,
             )
-        assert barriers == [0, 2, 4]
-        assert {loc for loc, _ in builds} == {-iod.GROUP, 0, iod.GROUP}
-        assert {up[-1] for _, up in builds if up} == {1, 2}
-        first_launch = (signed_group(first), 64)
-        second_launch = (signed_group(second), next_tokens)
-        assert launches == [first_launch, second_launch] * 2 + [second_launch]
+            # Two GEMM tiles and three IOD layouts, with both gate/up tiles per shape.
+            assert len(builds) == (12 * len(shapes) if with_shared else 6)
+        assert barriers == [0]
+        assert launches == [
+            (signed_group(first), 64),
+            (signed_group(second), next_tokens),
+        ]
 
+    # Only one rank crosses the compact tile limit, with a fixed global bound.
     run_rank(placed, placed, 65)
-    run_rank(placed, unplaced, 0)
-    run_rank(unplaced, placed, 63)
-    run_rank(loc1, placed, 0)
+    run_rank(placed, unplaced, 63)
+    run_rank(loc1, placed, 65)
     run_rank(unplaced, loc1, 65)
-
-
-@pytest.mark.parametrize("eligible", [True, False])
-def test_forward_runs_shared_experts_once(eligible):
-    from types import SimpleNamespace as NS
-    from unittest.mock import Mock
-
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-
-    x = torch.empty(2, 256)
-    ids = torch.empty(2, dtype=torch.int32)
-    shared = NS(x=x, output=x.unsqueeze(0), forward=Mock())
-    scatter = Stage2ScatterContext(77, 16, 16384, 8192, 4, ids)
-    target = NS(scatter=scatter, dispatch_context=scatter)
-    ep = Mock(adds_shared=True)
-    ep._dispatch = Mock(spec=MM._CompactDispatch, fusion=Mock())
-    fusion = ep._dispatch.fusion
-    fusion.eligible.return_value = eligible
-    ep.prepare.return_value = target
-    mega = object.__new__(MM.MegaMoEGfx1250)
-    mega._ep, mega._check_inputs, mega._compute = ep, Mock(), Mock()
-    mega.situ_beta, mega.situ_linear_beta = 3.0, 5.0
-    mega.recipe = NS(
-        compute=NS(activation=ActivationType.Swiglu, swiglu_limit=2.0),
-        post_expert_norm=False,
-    )
-    mega.forward(x, x, ids, w1=x, w2=x, w1_scale=x, w2_scale=x, shared_experts=shared)
-    assert target.dispatch_context is target.scatter
-    if eligible:
-        target.scatter.stage1_gemm1()
-        fusion.gemm1.assert_called_once_with(shared_experts=shared)
-        assert target.scatter.shared_gemm2 == (shared, ep.prepare_shared.return_value)
-        shared.forward.assert_not_called()
-    else:
-        assert target.scatter.stage1_gemm1 is target.scatter.shared_gemm2 is None
-        shared.forward.assert_called_once_with(
-            2.0, activation=ActivationType.Swiglu, situ_beta=3.0, situ_linear_beta=5.0
-        )
-    assert ep.combine.call_args.kwargs["shared_add"] is shared.output
+    # A rank-local shape miss must not introduce another collective.
+    run_rank(unplaced, placed, 65, next_experts=2)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1644,7 +1608,6 @@ def test_shared_combine_preload_is_per_expert_count(monkeypatch):
     )
 
     combine = object.__new__(_FusedScatterCombine)
-    combine._gemm2_sync = object()
     combine._tiles = {0: 64, 8: 64}
     combine._reduces = {}
     combine._post_norm = False
@@ -1659,11 +1622,11 @@ def test_shared_combine_preload_is_per_expert_count(monkeypatch):
     monkeypatch.setattr(combine, "_preload", preload)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
-    assert combine.prepare_shared(2) is combine._gemm2_sync
+    combine.preload_shared(2)
     assert not calls
     monkeypatch.setattr(call_warm_up, "_enabled", lambda: True)
     for count in (1, 2, 2, 3):
-        combine.prepare_shared(count)
+        combine.preload_shared(count)
     assert calls == [(2,), (3,)]
 
     def fail(counts):
@@ -1672,10 +1635,10 @@ def test_shared_combine_preload_is_per_expert_count(monkeypatch):
     monkeypatch.setattr(combine, "_preload", fail)
     monkeypatch.setattr(call_warm_up, "_logged", set())
     monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
-    combine.prepare_shared(4)
+    combine.preload_shared(4)
     monkeypatch.setenv(call_warm_up.STRICT_ENV, "1")
     with pytest.raises(RuntimeError, match="preload failed"):
-        combine.prepare_shared(4)
+        combine.preload_shared(4)
 
 
 @pytest.mark.parametrize("bits", [0, 8])

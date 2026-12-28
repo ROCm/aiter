@@ -125,9 +125,6 @@ class _EpDispatcher:
         out = self._combine.finish(routing, quant_bits, expert_out)
         return out + shared_add[: out.shape[0]]
 
-    def prepare_shared(self, count):
-        return self._combine.prepare_shared(count)
-
     @property
     def adds_shared(self) -> bool:
         return self._combine.adds_shared

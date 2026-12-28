@@ -45,10 +45,6 @@ def resolve_swiglu_limit(
     return limit, source
 
 
-def effective_swiglu_limit(limit, is_swiglu):
-    return float(limit) if limit else (7.0 if is_swiglu else float("inf"))
-
-
 def get_flydsl_activation_name(activation) -> str:
     # ActivationType is backed by module_aiter_core. Keep this import lazy because
     # wheel AOT job discovery imports moe_common before that extension is importable.

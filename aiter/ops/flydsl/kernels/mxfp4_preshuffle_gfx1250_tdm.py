@@ -7,6 +7,7 @@ import functools
 import os
 from collections import namedtuple
 from collections.abc import Callable
+from copy import deepcopy
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -3607,14 +3608,13 @@ def _launch_gemm_a8w4_tdm(
         assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
     # The cache key follows only this body's globals, not the kernel's below.
     _ = launch_rotation, domain_tile, loc_sel, unit_offsets, column_plan, loc1_offsets
-    defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     if const_expr(bool(shared_down)):
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
-        shared_spec = dict(shared_down)[shared_occupancy]
-        shared_columns, shared_inner, shared_tile_m = shared_spec[:3]
+        shared_spec = shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
+        spec_rows, shared_columns, shared_inner = shared_spec[:3]
         shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
             build_shared_task(
                 shared_spec,
@@ -3721,15 +3721,10 @@ def _launch_gemm_a8w4_tdm(
 
         # Plain routed grids launch gemm_task directly. Both schedules here
         # need the live row count on replay, not the capacity in i32_m.
-        map_ptr_type = fx.PointerType.get(
-            elem_ty=fx.Int32.ir_type,
-            address_space=fx.AddressSpace.Global,
-            alignment=4,
-        )
+        map_ptr_type = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4)
         tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
         rows = tile_map[n_experts - 1]
         if const_expr(persistent_workers > 0):
-            # A cluster_n-aligned stride keeps multicast peers in lockstep.
             if const_expr(loc_sched):
                 cid = fx.Int32(fx.block_idx.x) // cluster_n
                 xr = (cid + launch_rotation()) & 7
@@ -3748,8 +3743,6 @@ def _launch_gemm_a8w4_tdm(
                         t, dom, n_mu, n_nt, LOC_RUN, cluster_n, loc_sel
                     )
                     run_task(mu, nt, t != crank)
-                if const_expr(defer_output_store_wait_on):
-                    tdm_ops.tensor_wait(0)
                 if const_expr(shared_down):
                     # An odd tail can give the domains different task counts.
                     # All workers must agree on one coordinator and rotation.
@@ -3768,14 +3761,12 @@ def _launch_gemm_a8w4_tdm(
                 worker_end = worker_start + worker_count
                 for task_id in range(worker_start, worker_end, 1):
                     run_task(task_id, rows, task_id != worker_start)
-                if const_expr(defer_output_store_wait_on):
-                    tdm_ops.tensor_wait(0)
             else:
                 tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
                 for task_id in range(fx.block_idx.x, tasks, persistent_workers):
                     run_task(task_id, rows, task_id != fx.block_idx.x)
-                if const_expr(defer_output_store_wait_on):
-                    tdm_ops.tensor_wait(0)
+            if const_expr(defer_output_store_wait):
+                tdm_ops.tensor_wait(0)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
             if const_expr(shared_down):
@@ -3796,7 +3787,7 @@ def _launch_gemm_a8w4_tdm(
                 else:
                     # Without combine_sync, fence the shared LDS arena here.
                     workgroup_barrier()
-                shared_tasks = ceildiv(shared_m, shared_tile_m) * shared_n_tiles
+                shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 shared_worker = (
                     fx.block_idx.x + persistent_workers - shared_offset
                 ) % persistent_workers
@@ -3829,7 +3820,7 @@ def _launch_gemm_a8w4_tdm(
                 # Shared tasks use no multicast or cluster barrier, and each
                 # CTA owns one independent N slab in local token order.
                 slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
-                shared_tiles = ceildiv(shared_m, shared_tile_m) * shared_n_tiles
+                shared_tiles = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
                 if slab < shared_tiles:
                     run_shared(slab)
 
@@ -3872,8 +3863,9 @@ def _launch_gemm_a8w4_tdm(
     )
     shared_args = ()
     if const_expr(bool(shared_down)):
+        shared_rows = shared_rows if spec_rows == 0 else fx.Int32(spec_rows)
         if const_expr(not persistent_workers):
-            shared_tiles = ceildiv(shared_rows, shared_tile_m) * shared_n_tiles
+            shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
             shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
             grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
         shared_args = (
@@ -3888,14 +3880,12 @@ def _launch_gemm_a8w4_tdm(
             arg_sync_state if gemm2_combine_sync else arg_c,
             arg_sync_phase if gemm2_combine_sync else arg_c,
         )
-    # Ternaries, not if/else: @flyc.jit does not let branch-local names escape.
-    use_worker = bool(persistent_workers) or bool(shared_down)
-    launch_kernel = kernel if use_worker else gemm_task
-    launch_args = (
-        kargs + (expert_map_ptr, shared_args)
-        if use_worker
-        else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))
-    )
+    if const_expr(bool(shared_down) or persistent_workers):
+        launch_kernel = kernel
+        launch_args = kargs + (expert_map_ptr, shared_args)
+    else:
+        launch_kernel = gemm_task
+        launch_args = kargs + (0, 0, 0, expert_map_ptr if direct_expert_map else 0)
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the
         # cluster never forms and the TDM loads silently fall back to per-load.
@@ -3928,5 +3918,5 @@ bind_aot(launch_gemm_a8w4_tdm, FlyDSLAotCache("grouped_gemm_a8w4_tdm_gfx1250"), 
 @functools.cache
 def launch_gemm_a8w4_tdm_ep():
     exe = flyc.jit(launch_gemm_a8w4_tdm.func)
-    exe.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
+    exe.compile_hints = deepcopy(launch_gemm_a8w4_tdm.compile_hints)
     return exe

@@ -175,14 +175,13 @@ class _FusedScatterCombine:
         if _enabled():
             try_preload("the gfx1250 MegaMoE combine", self._preload, counts)
 
-    def prepare_shared(self, count) -> Stage2SyncContext:
+    def preload_shared(self, count):
         if (
             count > 1
             and not torch.cuda.is_current_stream_capturing()
             and any((bits, count) not in self._reduces for bits in self._tiles)
         ):
             self._try_preload((count,))
-        return self._gemm2_sync
 
     def _preload(self, shared_counts):
         """Compile the combine launchers locally: no barrier or peer writes."""
@@ -297,11 +296,12 @@ class _FusedScatterCombine:
                 not shared_count
                 or shared_add.dtype != torch.bfloat16
                 or not shared_add.is_contiguous()
+                or shared_add.device != res.combine_output.device
             ):
                 raise ValueError(
                     f"shared_add must be a contiguous bf16 [>={count}, "
                     f"{self.config.hidden_dim}] or [E >= 1, {count}, "
-                    f"{self.config.hidden_dim}], got "
+                    f"{self.config.hidden_dim}] on the combine device, got "
                     f"{tuple(shared_add.shape)} {shared_add.dtype}"
                 )
         stream = fx.Stream(torch.cuda.current_stream())

@@ -907,7 +907,6 @@ def make_s1f_stage1(
         if const_expr(bool(shared_up)):
             from ..shared_expert_gfx1250 import build_shared_task
 
-            shared_columns, shared_inner, shared_tile_m = shared_up[:3]
             shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
                 build_shared_task(
                     shared_up,
@@ -1752,14 +1751,14 @@ def make_s1f_stage1(
                 # tiles while producers dispatch, then join the routed queue.
                 if slot_id >= fx.Int32(P):
                     shared_tiles = (
-                        (inp_cur_tok + shared_tile_m - 1) // shared_tile_m
+                        (inp_cur_tok + shared_up[3] - 1) // shared_up[3]
                     ) * shared_n_tiles
                     for task_id in range(bid - fx.Int32(P), shared_tiles, G - P):
                         shared_task(
                             *shared_ptrs,
                             inp_cur_tok,
-                            fx.Int32(shared_columns),
-                            fx.Int32(shared_inner),
+                            fx.Int32(shared_up[1]),
+                            fx.Int32(shared_up[2]),
                             task_id,
                             f32_swiglu_limit,
                         )
