@@ -111,6 +111,8 @@ calls with more than 256 rows and Triton otherwise. Quantized keys and stacked
 decode remain Triton. Non-unit-column-stride page tables stay on Triton without
 a FlyDSL page-table copy. Ordinary calls query and launch directly without
 constructing a bound scorer. Only scores in `[0, visible_groups[row])` are defined.
+Empty page-table capacity stays on Triton so its empty-output metadata
+initialization is preserved for either value of `allow_flydsl`.
 
 Layers retaining their own fallback can cache
 `bind_qsa_paged_mqa_logits_flydsl(q, compressed_k_cache, compress_ratio)` once

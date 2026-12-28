@@ -254,6 +254,7 @@ def qsa_paged_mqa_logits(
         and qsa_paged_mqa_logits_supports_flydsl(
             q, compressed_k_cache, page_table, compress_ratio
         )
+        and page_table.shape[1] > 0
     ):
         divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
         columns = page_table.shape[1] * compressed_k_cache.shape[1]

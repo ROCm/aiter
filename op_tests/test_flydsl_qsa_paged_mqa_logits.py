@@ -334,6 +334,33 @@ def test_public_scorer_dispatch(case):
     return ret
 
 
+def test_public_empty_columns():
+    """Both allocating paths initialize empty-capacity metadata without scoring."""
+    rows = 257
+    q = torch.empty(rows, 4, 128, dtype=dtypes.bf16)
+    cache = torch.empty(8, 16, 1, 128, dtype=dtypes.bf16)
+    table = torch.empty(1, 0, dtype=dtypes.i32)
+    requests = torch.zeros(rows, dtype=dtypes.i32)
+    positions = torch.arange(rows, dtype=dtypes.i32)
+    contexts = torch.tensor([rows], dtype=dtypes.i32)
+    starts = torch.empty(rows, dtype=dtypes.i32)
+    for allow_flydsl in (False, True):
+        starts.fill_(-7)
+        logits, visible = qsa_ops.qsa_paged_mqa_logits(
+            q,
+            cache,
+            table,
+            requests,
+            positions,
+            contexts,
+            row_starts=starts,
+            allow_flydsl=allow_flydsl,
+        )
+        assert logits.shape == (rows, 0)
+        torch.testing.assert_close(visible, torch.zeros_like(visible), rtol=0, atol=0)
+        torch.testing.assert_close(starts, torch.zeros_like(starts), rtol=0, atol=0)
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -363,6 +390,7 @@ def main():
         help="257-row public-dispatch layouts to compare with native Triton",
     )
     args = parser.parse_args()
+    test_public_empty_columns()
 
     df = pd.DataFrame([test_qsa_paged_mqa_logits(case) for case in args.case])
     aiter.logger.info(
