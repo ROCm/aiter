@@ -554,6 +554,7 @@ def gemm_a8w8_pipelined_valid(
     mx32: bool = True,
     preload: bool = False,
     split_k: int = 1,
+    fuse_act_mul: bool = False,
 ) -> bool:
     """Whether ``launch_gemm_a8w8`` can take its software-pipelined K loop
     (kernelName suffix ``_pl``).
@@ -561,7 +562,8 @@ def gemm_a8w8_pipelined_valid(
     The loop needs mxfp8_32, no scale preload, no cluster, split_k 1 and
     tile_k >= 256 (two 128-deep k-steps per K-tile). It is a K-step schedule
     of its own, so it does not combine with K-substep pipelining (``_pd``),
-    and it has not been run with non-temporal B loads (``_bnt``).
+    and it has not been run with non-temporal B loads (``_bnt``) or with the
+    fused SwiGLU epilogue (``fuse_act_mul``).
     """
     return bool(
         mx32
@@ -571,6 +573,7 @@ def gemm_a8w8_pipelined_valid(
         and tile_k >= 256
         and not k_pipe
         and not b_nt
+        and not fuse_act_mul
     )
 
 

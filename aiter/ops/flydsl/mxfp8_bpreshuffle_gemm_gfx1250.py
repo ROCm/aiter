@@ -668,6 +668,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             False,  # fuse_quant_out
             0,  # k_pipe
             False,  # b_nt
+            False,  # fuse_act_mul
+            0.0,  # act_limit
             pipelined,
             specialization_key=specialization,
         )

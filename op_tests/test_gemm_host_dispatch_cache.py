@@ -24,6 +24,7 @@ numerical checks run on any GPU whose arch has the kernel and skip elsewhere.
 
 import itertools
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -215,12 +216,91 @@ def test_pipelined_k_loop_check():
         ("split_k", 2),
         ("k_pipe", 2),
         ("b_nt", True),
+        ("fuse_act_mul", True),
     ):
         with pytest.raises(ValueError, match="pipelined K loop needs"):
             check_pipelined_k_loop(1, **{**_PIPE_OK, key: value})
     for bad in (-1, 2):
         with pytest.raises(ValueError, match="must be 0 or 1"):
             check_pipelined_k_loop(bad, **_PIPE_OK)
+
+
+def _launcher_params():
+    import inspect
+
+    from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
+
+    return list(inspect.signature(launch_gemm_a8w8.func).parameters)
+
+
+@pytest.fixture
+def captured_launch(monkeypatch):
+    """The host runners end in ``_run_compiled``: keep the positional arguments
+    of the gemm_a8w8_launcher launch, which bind to launch_gemm_a8w8's
+    parameters by position."""
+    seen = []
+
+    def run_compiled(exe, *args, specialization_key=None):
+        seen.append(args)
+
+    monkeypatch.setattr(bmm, "_lazy_import", lambda: None)
+    monkeypatch.setattr(bmm, "_check_e8m0", lambda *a, **k: None)
+    monkeypatch.setattr(bmm, "_ptr_arg", lambda t: None)
+    monkeypatch.setattr(bmm, "_fx", SimpleNamespace(Stream=lambda s: None))
+    monkeypatch.setattr(bmm, "_run_compiled", run_compiled)
+    monkeypatch.setattr(bmm, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(bmm, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: None)
+    return seen
+
+
+def _bound(args):
+    """Parameter name -> positional argument; a launch may stop before the
+    trailing defaulted parameters."""
+    params = _launcher_params()
+    assert len(args) <= len(params), (len(args), params)
+    return dict(zip(params, args))
+
+
+@pytest.mark.parametrize("pl", [False, True])
+def test_bmm_mx32_launch_binds_pipelined(captured_launch, pl):
+    b, m, n, k = 1, 64, 256, 1024
+    name = bmm.bmm_mx32_kernel_name(64, 128, 256, 2, 2, 3) + ("_pl" if pl else "")
+    fp8 = torch.float8_e4m3fn
+    bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
+        torch.empty(m, b, k, dtype=fp8, device="meta"),
+        torch.empty(b, n, k, dtype=fp8, device="meta"),
+        torch.empty(m, b, k // 32, dtype=torch.uint8, device="meta"),
+        torch.empty(b, n // 32, k // 32, dtype=torch.uint8, device="meta"),
+        torch.empty(m, b, n, dtype=torch.bfloat16, device="meta"),
+        kernel_name=name,
+        w_scale_32x32=True,
+    )
+    bound = _bound(captured_launch[-1])
+    assert bound["pipelined"] == int(pl)  # passed, not left to the default
+    assert bound["fuse_act_mul"] is False and bound["act_limit"] == 0.0
+    assert (bound["k_pipe"], bound["b_nt"]) == (0, False)
+    assert (bound["tile_m"], bound["tile_n"], bound["tile_k"]) == (64, 128, 256)
+
+
+def test_gate_up_launch_binds_fuse_act_mul(captured_launch):
+    n2, k, m = 4608, 5120, 8
+    fp8 = torch.float8_e4m3fn
+    name = "flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1"
+    bmm._launch_gate_up_silu_mxfp8_32_kernel(
+        torch.empty(m, k, dtype=fp8, device="meta"),
+        torch.empty(n2, k, dtype=fp8, device="meta"),
+        torch.empty(m, k // 32, dtype=torch.uint8, device="meta"),
+        torch.empty(n2 // 32, k // 32, dtype=torch.uint8, device="meta"),
+        torch.empty(m, n2 // 2, dtype=fp8, device="meta"),
+        torch.empty(m, n2 // 64, dtype=torch.uint8, device="meta"),
+        10.0,
+        name,
+    )
+    bound = _bound(captured_launch[-1])
+    assert bound["fuse_act_mul"] is True and bound["act_limit"] == 10.0
+    assert bound["fuse_quant_out"] is True
+    assert "pipelined" not in bound  # the loop does not apply: left at 0
 
 
 @pytest.fixture
