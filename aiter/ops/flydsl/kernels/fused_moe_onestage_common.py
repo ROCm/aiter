@@ -78,18 +78,22 @@ def atomic_bf16_epilog(
 ):
     """out[token] += weight * Y for the BM rows of sorted block m_row / BM, as packed bf16 atomics.
 
-    accm[i][J]: the 4 f32 accumulators of wave `wave` for rows 16i + 4 * (lane / 16) .. + 3, column
-    wave * D / 4 + 16J + lane % 16. They are staged through LDS (pitch D + 4 dwords: rows four dwords apart
-    in bank, so neither the column writes nor the row reads conflict), then thread (m, n) of 8 x 32 takes
-    rows m * BM / 8 .. + BM / 8 and column pairs 2n + 64s. Its sorted ids and weights are contiguous and are
-    read as dwordx4 before any LDS read; every load is issued before the guarded atomics.
+    The workgroup has D / 64 waves (one per 64 output columns). accm[i][J]: the 4 f32 accumulators of
+    wave `wave` for rows 16i + 4 * (lane / 16) .. + 3, column 64 * wave + 16J + lane % 16. They are staged
+    through LDS (pitch D + 4 dwords: rows four dwords apart in bank, so neither the column writes nor the row
+    reads conflict), then thread (m, n) of (D / 32) x 32 takes rows m * BM / (D / 32) .. and column pairs
+    2n + 64s. Its sorted ids and weights are contiguous and are read as dwordx4 before any LDS read; every
+    load is issued before the guarded atomics.
     """
-    M_REPS = BM // 8
-    n_per_wave = D // 4
+    assert D % 64 == 0
+    m_groups = D // 32  # threads (64 per wave, D / 64 waves) in groups of 32 column-pair lanes
+    M_REPS = BM // m_groups
+    n_per_wave = 64
     num_acc_n = n_per_wave // 16
     s_count = D // 64
     pitch = D + 4
-    assert M_REPS % 4 == 0 and D % 64 == 0
+    U = min(4, M_REPS)  # ids / weights per load (dwordx4, or x2 for the D 512 half block)
+    assert M_REPS % U == 0 and U in (2, 4)
     lane_div_16 = lane // fx.Int32(16)
     lane_mod_16 = lane % fx.Int32(16)
     stage = lds_typed_ptr(lds_i32, T.f32)
@@ -100,10 +104,10 @@ def atomic_bf16_epilog(
     # ids / weights: rows m_row .. m_row + BM - 1 are always inside the sorted arrays (the kernels exit above
     # num_valid); out: its real extent, so a token id out of range drops the atomic
     sids4 = ptr_buf_tensor(
-        arg_sids, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFFF0)
+        arg_sids, fx.Int32, unit_elems=U, num_records_bytes=fx.Int64(0x7FFFFFF0)
     )
     sw4 = ptr_buf_tensor(
-        arg_sw, fx.Int32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFFF0)
+        arg_sw, fx.Int32, unit_elems=U, num_records_bytes=fx.Int64(0x7FFFFFF0)
     )
     out2 = ptr_buf_tensor(
         arg_out,
@@ -117,11 +121,11 @@ def atomic_bf16_epilog(
 
     packed = []
     weight = []
-    q0 = (m_row + m_lane * fx.Int32(M_REPS)) // fx.Int32(4)
-    for q in range_constexpr(M_REPS // 4):
-        pv = buf_copy_load(sids4, q0 + fx.Int32(q), fx.Int32, 4)
-        wv4 = buf_copy_load(sw4, q0 + fx.Int32(q), fx.Int32, 4)
-        for k in range_constexpr(4):
+    q0 = (m_row + m_lane * fx.Int32(M_REPS)) // fx.Int32(U)
+    for q in range_constexpr(M_REPS // U):
+        pv = buf_copy_load(sids4, q0 + fx.Int32(q), fx.Int32, U)
+        wv4 = buf_copy_load(sw4, q0 + fx.Int32(q), fx.Int32, U)
+        for k in range_constexpr(U):
             packed.append(fx.Int32(pv[k]))
             weight.append(fx.Int32(wv4[k]).bitcast(fx.Float32))
 

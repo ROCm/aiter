@@ -68,7 +68,7 @@ def run_torch(x, w1, w2, topk_weight, topk_ids, fmt, limit=SWIGLU_LIMIT):
     w1q = fake_mx(w1, fmt)
     w2q = fake_mx(w2, fmt)
     T, K = topk_ids.shape
-    out = torch.zeros(T, D)
+    out = torch.zeros(T, x.shape[1])
     flat = topk_ids.reshape(-1).long()
     rows = torch.arange(T).repeat_interleave(K)
     wts = topk_weight.reshape(-1).float()
@@ -105,8 +105,9 @@ def check_close(got, ref, fmt):
     return err, rel
 
 
-def make_inputs(tokens, experts, inter, topk, seed=0):
+def make_inputs(tokens, experts, inter, topk, seed=0, dim=D):
     g = torch.Generator(device="cuda").manual_seed(seed)
+    D = dim
     # per-row magnitudes over three decades: wrong-row or wrong-block scales show
     x = (
         torch.randn(tokens, D, generator=g)
@@ -131,8 +132,9 @@ def make_inputs(tokens, experts, inter, topk, seed=0):
 
 
 @benchmark()
-def test_fused_moe_onestage(tokens, experts, inter, topk, fmt):
-    x, w1, w2, topk_weight, topk_ids = make_inputs(tokens, experts, inter, topk)
+def test_fused_moe_onestage(tokens, experts, inter, topk, fmt, dim=D):
+    D = dim
+    x, w1, w2, topk_weight, topk_ids = make_inputs(tokens, experts, inter, topk, dim=D)
     ref = run_torch(x, w1, w2, topk_weight, topk_ids, fmt)
     weights = prepare_fused_moe_onestage_weights(w1, w2, fmt=fmt)
     out = torch.full((tokens, D), float("nan"), dtype=torch.bfloat16)
@@ -159,12 +161,15 @@ def test_fused_moe_onestage(tokens, experts, inter, topk, fmt):
     }
 
 
-def test_edge_cases(fmt):
+def test_edge_cases(fmt, dim=D):
     """The paths the sweep does not take: more than 1024 experts (aiter moe_sorting), out=None, a non-default
     SwiGLU limit, expert ids outside [0, E) (dropped), no tokens, and the shapes the op refuses.
     """
+    D = dim
     tokens, experts, inter, topk, limit = 257, 1025, 128, 4, 5.0
-    x, w1, w2, topk_weight, topk_ids = make_inputs(tokens, experts, inter, topk, seed=1)
+    x, w1, w2, topk_weight, topk_ids = make_inputs(
+        tokens, experts, inter, topk, seed=1, dim=D
+    )
     topk_ids[::7, 0] = -1
     topk_ids[3::11, 1] = experts
     weights = prepare_fused_moe_onestage_weights(w1, w2, fmt=fmt)
@@ -195,7 +200,7 @@ def test_edge_cases(fmt):
     refused(
         lambda: prepare_fused_moe_onestage_weights(w1[:, :128], w2[:, :, :64], fmt=fmt)
     )
-    aiter.logger.info("fused_moe_onestage %s: edge cases pass", fmt)
+    aiter.logger.info("fused_moe_onestage %s D %d: edge cases pass", fmt, D)
 
 
 def main():
@@ -225,21 +230,30 @@ def main():
     parser.add_argument("-i", "--inter", type=int, nargs="*", default=[1280])
     parser.add_argument("-k", "--topk", type=int, nargs="*", default=[6])
     parser.add_argument(
+        "-d",
+        "--dim",
+        type=int,
+        nargs="*",
+        default=[256],
+        help="model dim; 512 (bf16 only): MAGI-2's 16-head MoE, e.g. -d 512 -e 512 -i 2048 -k 8 -t 188000",
+    )
+    parser.add_argument(
         "--no-edge", action="store_true", help="skip the edge-case checks"
     )
     args = parser.parse_args()
-    for fmt in args.fmt:
+    for fmt, d in itertools.product(args.fmt, args.dim):
         if not args.no_edge:
-            test_edge_cases(fmt)
+            test_edge_cases(fmt, d)
         rows = [
-            test_fused_moe_onestage(t, e, i, k, fmt)
+            test_fused_moe_onestage(t, e, i, k, fmt, d)
             for t, e, i, k in itertools.product(
                 args.tokens, args.experts, args.inter, args.topk
             )
         ]
         aiter.logger.info(
-            "fused_moe_onestage %s:\n%s",
+            "fused_moe_onestage %s D %d:\n%s",
             fmt,
+            d,
             pd.DataFrame(rows).to_markdown(index=False),
         )
 

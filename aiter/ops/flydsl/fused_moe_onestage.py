@@ -18,8 +18,8 @@ Formats ("bf16", "mxfp8", "mxfp6"): the MX ones quantize weights, x and the SwiG
 each GEMM's K, E8M0 scale 2^ceil(log2(amax / max)) (448 for E4M3, 7.5 for E2M3), round-half-even. All three
 share one routing sort (kernels/fused_moe_onestage_common.py; aiter moe_sorting above 1024 experts).
 
-Constraints: gfx950; model dim 256; inter dim a multiple of 128; 1 <= topk <= min(E, 64); fewer than 2^22 tokens;
-every tensor on one GPU. Routes whose expert id is outside [0, E) are dropped.
+Constraints: gfx950; model dim 256 (bf16: 256 or 512); inter dim a multiple of 128; 1 <= topk <= min(E, 64);
+every tensor on one GPU; fewer than 2^22 tokens at D 256 (2^21 at D 512). Routes whose expert id is outside [0, E) are dropped.
 """
 
 from dataclasses import dataclass
@@ -27,12 +27,17 @@ from dataclasses import dataclass
 import torch
 
 FORMATS = ("bf16", "mxfp8", "mxfp6")
-MODEL_DIM = 256
+MODEL_DIMS = {"bf16": (256, 512), "mxfp8": (256,), "mxfp6": (256,)}
 PREPARE_CHUNK = 64  # experts quantized at a time: bounds the fp32 temporaries of the MX quantization
-# The kernels address with 32-bit offsets: weights below 2^31 elements, activations below 2^22 rows of D.
+# The kernels address with 32-bit offsets: weights below 2^31 elements, activations below 2 GiB (2^22 rows of
+# D 256, 2^21 of D 512).
 MAX_EXPERTS = 32766
 MAX_WEIGHT_ELEMS = 2**31
-MAX_TOKENS = 2**22
+MAX_TOKENS = 2**22  # at D 256; max_tokens(D) in general
+
+
+def max_tokens(D: int) -> int:
+    return MAX_TOKENS * 256 // D
 MAX_TOPK = 64
 
 
@@ -82,9 +87,9 @@ def prepare_fused_moe_onestage_weights(
         raise ValueError(
             f"w1 must be [E, 2I, D] and w2 [E, D, I], got {tuple(w1.shape)} and {tuple(w2.shape)}"
         )
-    if D != MODEL_DIM or inter < 128 or inter % 128:
+    if D not in MODEL_DIMS[fmt] or inter < 128 or inter % 128:
         raise ValueError(
-            f"model dim must be {MODEL_DIM} and inter dim a positive multiple of 128, got D {D}, I {inter}"
+            f"{fmt} model dim must be one of {MODEL_DIMS[fmt]} and inter dim a positive multiple of 128, got D {D}, I {inter}"
         )
     if not 1 <= E <= MAX_EXPERTS:
         raise ValueError(f"expert count must be in [1, {MAX_EXPERTS}], got {E}")
@@ -160,8 +165,10 @@ def flydsl_fused_moe_onestage(
             f"hidden_states must be contiguous bf16 [T, {weights.model_dim}], got {x.dtype} {tuple(x.shape)}"
         )
     T = x.shape[0]
-    if T >= MAX_TOKENS:
-        raise ValueError(f"hidden_states has {T} rows; at most {MAX_TOKENS - 1}")
+    if T >= max_tokens(weights.model_dim):
+        raise ValueError(
+            f"hidden_states has {T} rows; at most {max_tokens(weights.model_dim) - 1} at D {weights.model_dim}"
+        )
     if (
         topk_ids.dim() != 2
         or topk_ids.shape[0] != T

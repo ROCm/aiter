@@ -3,8 +3,9 @@
 
 """One-stage fused MoE with bf16 experts (FlyDSL, gfx950); op: aiter.ops.flydsl.fused_moe_onestage.
 
-One workgroup (4 waves) per 64-row block of one expert, rows in routing-sort order:
-    X  [64, D]   gathered once into LDS (D = 256)
+One workgroup (D / 64 waves: 4 at D 256, 8 at D 512) per 64-row block of one expert, rows in
+routing-sort order:
+    X  [64, D]   gathered once into LDS (D = 256 or 512)
     for each 128-wide chunk c of the expert dim, as two 64-wide sub-chunks:
         G, U = X @ W1[c]            MFMA 16x16x32 bf16, gate/up accumulators in registers
         H    = swiglu(G, U) -> bf16 written to LDS in the A-operand layout
@@ -140,13 +141,15 @@ def _fused_body(
     SUB=1,
     e_idx=None,
 ):
+    NW = D // 64  # waves; each owns 64 output columns and SUB_I / NW columns of a stage-1 sub-chunk
+    NTHR = 64 * NW
     m_repeat = BM // 16
     SUB_I = (
         TILE_I // SUB
     )  # stage 1 runs a chunk as SUB sub-chunks (fewer live accumulators)
-    n1_per_wave = SUB_I // 4  # gate (and up) columns of a sub-chunk per wave
+    n1_per_wave = SUB_I // NW  # gate (and up) columns of a sub-chunk per wave
     num_acc_1 = n1_per_wave // 16
-    ny_per_wave = D // 4  # output columns per wave
+    ny_per_wave = D // NW  # output columns per wave
     num_acc_y = ny_per_wave // 16
     k_unroll_2 = (TILE_I * 2) // 64  # K micro-steps over one H chunk
     n_chunks = INTER // TILE_I
@@ -171,8 +174,8 @@ def _fused_body(
     # ({0-3,12-15,20-23,24-27} etc.) then hits 16 distinct bank quads (34 alone was 2-way).
     PITCH16 = (D * 2) // 16 + 3  # row pitch in 16 B slots (35)
     X_SLOTS = BM * PITCH16
-    n_x_loads = (X_SLOTS + 255) // 256
-    H_OFF16 = n_x_loads * 256  # H region starts past the last DMA slot (16 B units)
+    n_x_loads = (X_SLOTS + NTHR - 1) // NTHR
+    H_OFF16 = n_x_loads * NTHR  # H region starts past the last DMA slot (16 B units)
     num_i32 = (H_OFF16 + BM * PITCH16) * 4
     chunks_per_row = (D * 2) // 16
     tx_i32 = fx.Int32(gpu.thread_id("x"))
@@ -189,12 +192,12 @@ def _fused_body(
         # All row-index loads first, so the DMAs wait on them once instead of one round trip each.
         row_dw = []
         for i in range_constexpr(n_x_loads):
-            slot = tx_i32 + fx.Int32(i * 256)
+            slot = tx_i32 + fx.Int32(i * NTHR)
             row = (slot // fx.Int32(PITCH16)) & fx.Int32(BM - 1)
             row_dw.append(_x_row_dwords(row))
         for i in range_constexpr(n_x_loads):
             slot = tx_i32 + fx.Int32(
-                i * 256
+                i * NTHR
             )  # contiguous LDS slots per DMA instruction
             chunk = slot % fx.Int32(PITCH16)
             row = (slot // fx.Int32(PITCH16)) & fx.Int32(BM - 1)
@@ -260,14 +263,15 @@ def _fused_body(
     ]
 
     wave_n1 = wave * fx.Int32(n1_per_wave)
-    # W1 is read in K halves (128 of D=256) so a prefetched unit is 64 VGPRs.
-    KH = D // 2
+    # W1 is read in 128-K units (K halves at D 256): 8 b128 loads per lane (gate and up).
+    KH = 128  # W1 K unit: one 128-K block of the shuffle_weight layout (the per-ku immediates stay inside it)
+    NKH = D // KH  # W1 units per sub-chunk; the W2 unit is u == NKH
     k_unroll_h = (KH * 2) // 64
     # Load units in compute order: per chunk, per sub-chunk the two W1 K halves, then W2.
     units = [
         x
         for c in range(n_chunks)
-        for x in [(c, sb, u) for sb in range(SUB) for u in range(2)] + [(c, None, 2)]
+        for x in [(c, sb, u) for sb in range(SUB) for u in range(NKH)] + [(c, None, NKH)]
     ]
 
     # Preshuffled bf16 W (shuffle_weight(16,16)): 16 B tile index of (row n, k) =
@@ -303,7 +307,7 @@ def _fused_body(
 
     def issue(unit):
         c, sb, u = unit
-        if u < 2:
+        if u < NKH:
             assert num_acc_1 == 1
             off = ((c * TILE_I + sb * SUB_I) // 16 * W1_N0 + (u * KH // 32) * 64) * 16
             rs = _rsrc(w1_e, W1_BYTES, off)
@@ -373,6 +377,11 @@ def _fused_body(
                 for ni in range_constexpr(num_acc_y):
                     _mma(acc_y[mi][ni], a8, bbs[ni])
 
+    # 16 load slots per unit (a W2 unit's loads; a W1 unit has 8), the MFMAs spread over them
+    SCHED_SLOTS = 16
+    mfma_1 = k_unroll_h * m_repeat * num_acc_1 * 2  # per W1 unit
+    mfma_2 = k_unroll_2 * m_repeat * num_acc_y  # per W2 unit
+
     # X tile -> LDS once; the first W1 unit is issued behind the X DMAs.
     x_store_tile()
     inflight = issue(units[0])
@@ -391,22 +400,21 @@ def _fused_body(
                     acc_g[mi][ni].store(zero4)
                     acc_u[mi][ni].store(zero4)
         nxt_loads = PIPELINE and k + 1 < len(units)
-        if const_expr(u < 2):
+        if const_expr(u < NKH):
             stage1_half(u, cur)
             if const_expr(nxt_loads):
-                for _j in range_constexpr(
-                    16
-                ):  # spread the next unit's 16 loads over the 32 MFMAs
+                # spread the next unit's loads over this half's MFMAs
+                for _j in range_constexpr(SCHED_SLOTS):
                     rocdl.sched_vmem(1)
-                    rocdl.sched_mfma(2)
-            if const_expr(u == 1):
+                    rocdl.sched_mfma(mfma_1 // SCHED_SLOTS)
+            if const_expr(u == NKH - 1):
                 write_h(sb, c % 2)
         else:
             stage2(cur, c % 2)
             if const_expr(nxt_loads):
-                for _j in range_constexpr(16):  # 16 loads over the 64 MFMAs
+                for _j in range_constexpr(SCHED_SLOTS):
                     rocdl.sched_vmem(1)
-                    rocdl.sched_mfma(4)
+                    rocdl.sched_mfma(mfma_2 // SCHED_SLOTS)
         if const_expr(not PIPELINE and k + 1 < len(units)):
             inflight = issue(units[k + 1])
 
@@ -435,10 +443,12 @@ def compile_fused_moe_onestage(
     *, BM, D, INTER, NE, TILE_I, XCD_REMAP=True, PIPELINE=True, SUB=1
 ):
     # BM 64: the X tile's row mask, the H writes' row pairs and the half-block path assume it
-    assert D == 256 and INTER % TILE_I == 0 and TILE_I == 128 and BM == 64
+    assert D in (256, 512) and INTER % TILE_I == 0 and TILE_I == 128 and BM == 64
+    assert TILE_I // SUB // (D // 64) == 16, "one 16-column MFMA tile of a sub-chunk per wave"
+    NTHR = 64 * (D // 64)
     pitch16 = (D * 2) // 16 + 3
     lds_bytes = max(
-        ((BM * pitch16 + 255) // 256 * 256 + BM * pitch16) * 16,
+        ((BM * pitch16 + NTHR - 1) // NTHR * NTHR + BM * pitch16) * 16,
         epilog_lds_bytes(BM, D),
     )
 
@@ -448,7 +458,7 @@ def compile_fused_moe_onestage(
 
     @flyc.kernel(
         name=f"fused_moe_onestage_bf16_bm{BM}_d{D}_i{INTER}_ne{NE}_ti{TILE_I}_x{int(XCD_REMAP)}_p{int(PIPELINE)}_s{SUB}",
-        known_block_size=[256, 1, 1],
+        known_block_size=[NTHR, 1, 1],
     )
     def kernel(
         arg_x: fx.Int64,
@@ -559,7 +569,7 @@ def compile_fused_moe_onestage(
             i32_ntok,
             f32_limit,
             arg_out,
-        ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(NTHR, 1, 1), stream=stream)
 
     launch.compile_hints = {
         **launch.compile_hints,
@@ -568,8 +578,13 @@ def compile_fused_moe_onestage(
     return launch
 
 
-# The tuned config (MI355X, D 256, I 1280, 768 experts, top-6).
+# The tuned config (MI355X, D 256, I 1280, 768 experts, top-6). D 512 runs each 128-wide chunk as one
+# sub-chunk over its 8 waves (16 columns each, as D 256's two sub-chunks over 4 waves).
 CONFIG = {"BM": 64, "TILE_I": 128, "XCD_REMAP": True, "PIPELINE": True, "SUB": 2}
+
+
+def config(D):
+    return {**CONFIG, "SUB": 2 * 256 // D}
 
 
 def prepare_w(w1: torch.Tensor, w2: torch.Tensor):
@@ -593,7 +608,7 @@ def moe(rows, prepared, topk_weight, topk_ids, out, swiglu_limit, stream) -> Non
         topk_ids, topk_weight, E, CONFIG["BM"], out, stream
     )
     _run_compiled(
-        compile_fused_moe_onestage(D=D, INTER=two_i // 2, NE=E, **CONFIG),
+        compile_fused_moe_onestage(D=D, INTER=two_i // 2, NE=E, **config(D)),
         rows.data_ptr(),
         w1.data_ptr(),
         w2.data_ptr(),
