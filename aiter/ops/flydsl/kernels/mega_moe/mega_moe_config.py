@@ -50,7 +50,7 @@ K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 R1_FUSED_LAYOUT = (8, R1_MODEL_DIM, R1_INTER_DIM, 8 * R1_EXPERTS_PER_RANK, 8)
 R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
 # Kimi-K3: 896 experts (112 per rank at EP8), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
-# Kimi-K3.1-Pro has the same MoE (shapes, activation constants, MXFP4 weights): every K3 layout and tune here is its too.
+# Kimi-K3.1-Pro has the same MoE: every K3 layout and tune here is its too.
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 K3_FUSED_LAYOUT = (8, K3_MODEL_DIM, K3_INTER_DIM, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
 K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM)
@@ -593,8 +593,7 @@ class Gemm1Knobs:
     # vectors otherwise live across the persistent loop; spilled, each is reloaded with its own wait per tile).
     # Bit 3: bit 2 in the kernels without the in-kernel shared expert, and with decode in every kernel.
     # Bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
-    # Bit 5: SiTUv2 of beta 4 with two exponentials and one reciprocal a value; its last bits round differently
-    # (another beta or act: no effect).
+    # Bit 5: SiTUv2 of beta 4 with one reciprocal a value; the last bits differ (another beta or act: no effect).
     epi_lean: int = 0
     xcd_n: bool = False
     # With xcd_n (12 GEMM1 n-tiles): each XCD claims its n-tile for 16-m-tile groups and one of n-tiles 8..11 for
@@ -649,8 +648,8 @@ class Gemm1Knobs:
     # n-tile, a full tile of an expert with more than one m-tile loads W1 cached, so the XCD's other tiles of that
     # expert reread the stripe from L2 (a hot expert's W1 otherwise comes from DRAM once per m-tile).
     multi_tile_cached_w: bool = False
-    # With multi_tile_cached_w and claim_batch: an expert's last m-tile of at most mid_tail_rows rows keeps cached W1
-    # too when it follows an m-tile of the expert (False: it streams).
+    # With multi_tile_cached_w and claim_batch: so does an expert's last m-tile of at most mid_tail_rows rows that
+    # follows another of its m-tiles.
     tail_cached_w: bool = False
     # Small-input fused kernel: the GEMM bodies stream their weights at any routed-row count; only a hot expert
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
@@ -842,8 +841,8 @@ class Gemm2Knobs:
     # peer bases into registers carried to the next unit), which then skips its GEMM1 wait. Outputs unchanged bit
     # for bit.
     unit128_pre: bool = False
-    # With unit128 1: a unit computes and scatters only the 16-row groups up to its m-tile's last real row, rounded up
-    # to one of these counts (ascending, even) or to all 8.
+    # With unit128 1: a unit runs only the 16-row groups up to its m-tile's last real row, rounded up to one of these
+    # counts (ascending, even) or to all 8.
     unit128_trim: tuple = ()
     # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
     # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
@@ -2393,8 +2392,8 @@ def _tune_a4w4_large(
     if layout == K26_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
-        # The K-half-major GEMM1 pipe; the FP4 GEMM1 is the shorter one, so GEMM2 starts earlier. Up to 1024 tokens a
-        # short tail runs in its expert's last full m-tile (its FP4 rows fit the LDS, FP8 rows would spill).
+        # The FP4 GEMM1 is the shorter one, so GEMM2 starts earlier. Up to 1024 tokens a short tail runs in its
+        # expert's last full m-tile (FP8 rows would not fit the LDS).
         return replace(
             config,
             gemm1_knobs=replace(
@@ -2855,18 +2854,14 @@ def _tune_kimi_k3_ep8_large(
     config: MegaMoEConfig, expert_waves: int, bucket: int, quant: str
 ) -> MegaMoEConfig:
     """EP8 Kimi-K3 / K3.1 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4
-    (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its
-    expert_waves) with the two-column xcd_n schedule (xcd_n2: K3's GEMM1 has 12 n-tiles), the leaner epilogues
-    (_epi_tight), the claims taken ahead (claim_under, unit128_pre) and GEMM2 units without their padding row groups
-    (unit128_trim). Up to 4096 tokens an expert has few m-tiles: its last GEMM1 one runs only the row groups it holds,
-    and from 1024 to 2048 every plan takes the skewed schedule. All but the one-reciprocal SiTUv2 (epi_lean bit 5)
-    leave the outputs bit for bit as they are.
-    Every bucket launches without the handshake (free_launch, early_counts): the count words of the two launch kinds
-    are not told apart, so no bucket of the instance may mix them. Up to 2048 tokens the dispatch is the long part:
-    more producers, only the payload rounds the counts need, every row by the presend, and two waves a reduce.
-    Up to 1024 tokens most experts have one m-tile, which streams W1; an expert with more keeps it cached.
-    A8W4 calls of 513 to 2048 tokens follow the routing recorded from a full network: a launch counts as skewed from
-    an expert of 1/4 of the m-tiles, and in the 2048 bucket a rank of more than 1024 tokens keeps the ordered senders.
+    (_tune_a4w4_large adds to it), every capacity: _tune_ep8_h7168_large with the two-column xcd_n schedule (xcd_n2:
+    12 GEMM1 n-tiles). Only the one-reciprocal SiTUv2 (epi_lean bit 5) changes the outputs, in their last bits.
+      - every bucket: no launch handshake (free_launch, early_counts). The count words of the two launch kinds are
+        not told apart, so no bucket of an instance may mix them.
+      - up to 4096 tokens: an expert's last GEMM1 m-tile runs only the row groups it holds.
+      - up to 2048 tokens the dispatch is the long part: more producers, no empty payload rounds, rows by the presend.
+      - up to 1024 tokens most experts have one m-tile, which streams W1; an expert with more keeps it cached.
+      - A8W4 at 1024 and 2048: skew_den and presend_all_tokens follow the routing recorded from a full network.
     """
     config = _epi_tight(_tune_ep8_h7168_large(config, expert_waves), True)
     trim = bucket <= 4096
@@ -3176,8 +3171,8 @@ def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
 def large_m_bf16_fit_skip_pad(
     config: MegaMoEConfig, *, model_dim: int, num_valid_max: int
 ) -> MegaMoEConfig:
-    """A large_m_bf16_wire ``config`` without skip_pad where its class bytes do not fit the A-scale LDS bytes: without
-    unit128 they are one a GEMM2 m-block of the ``num_valid_max`` received rows, past 32 bytes of claim words.
+    """A large_m_bf16_wire ``config`` without skip_pad where its class bytes (one a GEMM2 m-block of the
+    ``num_valid_max`` received rows, past 32 bytes of claim words) do not fit the A-scale LDS bytes.
     """
     k1, k2 = config.gemm1_knobs, config.gemm2_knobs
     assert not k2.unit128

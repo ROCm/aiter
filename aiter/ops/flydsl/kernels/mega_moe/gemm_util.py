@@ -1085,14 +1085,12 @@ def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
     )
 
 
-def situv2_mul_1rcp_f32(gs, us, situ_beta, situ_linear_beta):
-    """situv2_mul_f32 of beta 4 over lists, with two exponentials and one reciprocal a value: with y = exp(-g / 2) and
-    z = exp(-2 u / linear_beta), beta * linear_beta * (1 - y) (1 - z) / ((1 + y) (1 + y^2) (1 + z)). The exponents are
-    bounded where the result has saturated. Its last bits round differently from situv2_mul_f32's. Vector arithmetic
-    throughout, so the values pair up in packed FP32 instructions.
+def situv2_beta4_1rcp_f32(gs, us, situ_linear_beta):
+    """situv2_mul_f32 of beta 4 over lists, with one reciprocal a value: with y = exp(-g / 2) and
+    z = exp(-2 u / linear_beta), 4 linear_beta (1 - y) (1 - z) / ((1 + y) (1 + y^2) (1 + z)). The exponents are bounded
+    where the result has saturated; the last bits differ from situv2_mul_f32's. Vectors pair up in packed FP32.
     """
-    assert float(situ_beta) == 4.0
-    n, gain = len(gs), float(situ_beta) * float(situ_linear_beta)
+    n, gain = len(gs), 4.0 * float(situ_linear_beta)
 
     def full(x):
         return fx.Vector.filled(n, x, fx.Float32)
@@ -1198,8 +1196,7 @@ class SiluQuantEpilogue:
         self._acc_fresh = bool(lean & 4)
         # bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
         self._tight = bool(lean & 16)
-        # bit 5: SiTUv2 with one reciprocal a value (situv2_mul_1rcp_f32, of beta 4 only; another beta keeps
-        # situv2_mul_f32).
+        # bit 5: SiTUv2 of beta 4 with one reciprocal a value (another beta keeps situv2_mul_f32).
         self._situ_1rcp = bool(lean & 32) and act == "situv2" and self._situ_beta == 4.0
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to
         # consumers on other CUs of the same kernel.
@@ -1220,8 +1217,8 @@ class SiluQuantEpilogue:
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
         if const_expr(self._situ_1rcp):
-            return Vec(situv2_mul_1rcp_f32([gv[i] for i in range(4)], [uv[i] for i in range(4)],
-                self._situ_beta, self._situ_linear_beta))
+            return Vec(situv2_beta4_1rcp_f32([gv[i] for i in range(4)], [uv[i] for i in range(4)],
+                self._situ_linear_beta))
         if const_expr(self._act == "situv2"):
             # SiTUv2 (Kimi-K3 hidden_act="situ"), situv2_mul_f32: no hard clamp -- tanh self-saturates, matching
             # SGLang SituAndMul and the split-K silu_and_mul_fq situv2 path. beta/linear_beta are baked per network

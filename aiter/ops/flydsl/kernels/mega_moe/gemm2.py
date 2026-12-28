@@ -988,8 +988,8 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     ``k_ready = (wait, done)``: K-step k's activations are readable once bit k of the m-tile's GEMM1 word is set;
     ``done`` is the word the caller saw (bit 0 set), ``wait(done, k)`` returns one with bit k. The A scales are then
     read per K-step with the weights', not copied to LDS for every step at once.
-    ``trim = (counts, groups, body)``: only the first ``groups()`` row groups run, rounded up to one of ``counts`` (or
-    all), and ``body(accumulators, count)`` takes them (nothing is returned).
+    ``trim = (counts, groups, body)``: only the first ``groups()`` row groups run, rounded up to one of ``counts`` or
+    all; ``body(accumulators, count)`` takes them and nothing is returned.
     """
     M_REP = ROWS // 16
     NACC = (BN // NW) // 16
@@ -1079,7 +1079,7 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
 
     @flyc.jit
     def issue_a_groups(slot, kt, m_rep):
-        # The row groups past m_rep are padding: their waves copy nothing.
+        # The waves of the padding row groups copy nothing.
         if wave * fx.Int32(ROWS // NW) < fx.Int32(m_rep * 16):
             issue_a(slot, kt)
 
@@ -1152,7 +1152,6 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
 
         @flyc.jit
         def run_from(i):
-            # counts[i], or a later count, or all row groups.
             if const_expr(i == len(counts)):
                 run_groups(M_REP)
             else:

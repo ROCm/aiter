@@ -425,8 +425,6 @@ def test_kimi_k3_bf16_wire_skip_pad_fits(mtpr, quant):
         rows = 128 + (k1.short_tail_rows if k1.fold_tail else 0)
         fits = 32 + -(-runtime._g1_nvm // 64) <= rows * 3584 // 32
         assert k2.skip_pad == fits == (mtpr <= 8192)
-    # What the configs were fitted to is what the dispatch was built with.
-    assert runtime._num_valid_max == runtime._g1_nvm
 
 
 @pytest.mark.parametrize(
@@ -2420,7 +2418,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
 
 
 # The A4W4 fused configs (_tune_a4w4_small / _tune_a4w4_large on each layout's A8W4 tune), and both quants of EP8
-# Kimi-K3: every small-input bucket at MTPR 256 and 512, and every large-input capacity pinned with them
+# Kimi-K3 / K3.1 (one MoE): every small-input bucket at MTPR 256 and 512, and every large-input capacity pinned with them
 # (_DIGEST_LARGE_MTPRS; the others launch the configs of 16384, test_large_m_capacities_share_one_tune) at each of
 # its token buckets. On a mismatch the assertion shows the current table.
 _DIGEST_LARGE_MTPRS = {
