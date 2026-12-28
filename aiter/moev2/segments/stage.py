@@ -178,6 +178,8 @@ class Stage1(Segment):
         stage2 = run.plan.starting(Op.GEMM2)
         extra_stage1_args = {**self.routing_args(run), **self.call_args(c)}
         extra_stage2_args = stage2.segment.call_args(c)
+        if routing.zeroed_routes is not None:
+            extra_stage2_args["zeroed_routes"] = routing.zeroed_routes
         if _needs_swiglu_bias_support(dtype, c.quant_type):
             if metadata.has_bias:
                 extra_stage1_args["bias1"] = _normalize_bias_for_kernel(c["bias1"])
