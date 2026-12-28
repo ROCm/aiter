@@ -429,10 +429,14 @@ jobs:
         run: |
           set -euo pipefail
           rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash .aiter-codegen.json
+          use_sccache=0
+          if [ "${{ steps.sccache.outputs.compile }}" = "true" ]; then
+            use_sccache=1
+          fi
           docker exec \
             -e GPU_ARCHS="${GPU_ARCH_LIST}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
-            -e AITER_USE_SCCACHE=0 \
+            -e AITER_USE_SCCACHE="${use_sccache}" \
             -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
@@ -443,6 +447,9 @@ jobs:
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
               touch .aiter-build-deps-ready
+              if [ "${AITER_USE_SCCACHE:-0}" = 1 ]; then
+                AITER_SCCACHE_CONFIG_ONLY=1 . .github/scripts/aiter_sccache_env.sh
+              fi
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
               python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
               python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
