@@ -66,12 +66,15 @@ SLOTS_RECV_PLACED = {
 }
 COMPACT_MAX_TOKENS = 8192
 
-# Experimental EP16 policies. Set identically on all ranks before sizing the
+# AITER_EP8_RANK_LOAD / AITER_EP16_RANK_LOAD: set identically before sizing the
 # arena, placing weights or constructing a pipeline; never read device counts
 # on the host during forward/capture. The profile is peak / mean rank rows
 # from a representative batch, not the local rank's load.
-EP16_BALANCED_MAX = 1.25
-EP16_BALANCED_TOKENS = 384
+DSV_BALANCED_MAX = 1.25
+DSV_BALANCED_TOKENS = 384
+# Real EP8 at 384 tokens/rank, slots -> STREAM (us/layer): Zipf(1)
+# 250.7 -> 185.2, uniform 144.8 -> 169.8. Keep slots for balanced profiles.
+EP8_SLOTS_TOKENS = 320
 EP16_SPLIT_AFTER = 2048
 
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
@@ -81,20 +84,28 @@ EP16_SPLIT_AFTER = 2048
 # selection below the staged cutoff. Placed weights use slots followed by
 # the two-CTA STREAM schedule, including uneven DP prefill steps.
 EP4_MAX_TOKENS = 32768
-EP4_SLOTS_TOKENS = 128
+EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
+# A larger instance can still run ordinary M32 slots through 16 rows/expert.
+# At 192 tokens/rank this avoids paying the M128 STREAM startup cost.
+EP4_PLACED_SLOTS_TOKENS = 256
 EP4_PREFILL_TOKENS = 8192
 
 
 def _dsv_recipe(config, *worlds) -> bool:
-    """Whether this is DSV4.1 Flash at one of ``worlds`` ranks on a recipe the
-    STREAM kernels take: known at collective construction, before any rank's
-    weights exist."""
+    """The specialized protocols require the full 384 routed experts."""
+    return (
+        config.world_size in worlds
+        and config.geometry.experts == 384
+        and _dsv_stream_compatible(config)
+    )
+
+
+def _dsv_stream_compatible(config) -> bool:
+    """STREAM eligibility known collectively, before any rank's weights exist."""
     geo = config.geometry
     loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
     if (
-        config.world_size not in worlds
-        or (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
-        != (5120, 2304, 384, 6)
+        (config.hidden_dim, geo.inter_dim, config.topk) != (5120, 2304, 6)
         or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
         or not read_megakernel()
         or loc not in ("0", "1")
@@ -600,8 +611,6 @@ def slots_tokens(config) -> int:
     rows an expert and the instance's ``max_tokens_per_rank``."""
     from ..s1f_ctl import iod_placement_reason
 
-    if _dsv_ep4(config) and iod_placement_reason() is not None:
-        return min(EP4_SLOTS_TOKENS, int(config.geometry.max_tokens_per_rank))
     if iod_placement_reason() is None:
         recv = SLOTS_RECV_BY_SHAPE.get(
             (config.hidden_dim, config.geometry.inter_dim, config.world_size),
@@ -614,14 +623,14 @@ def slots_tokens(config) -> int:
             config.geometry.inter_dim,
             config.world_size,
         )
-        profile = os.environ.get("AITER_EP16_RANK_LOAD")
-        if (
-            profile
-            and config.world_size == 16
-            and _dsv_stream(config)
-            and 1 <= float(profile) <= EP16_BALANCED_MAX
-        ):
-            recv = config.world_size * EP16_BALANCED_TOKENS
+        if _dsv_ep4(config):
+            recv = config.world_size * EP4_PLACED_SLOTS_TOKENS
+        elif _dsv_stream(config):
+            profile = os.environ.get(f"AITER_EP{config.world_size}_RANK_LOAD")
+            if profile and 1 <= float(profile) <= DSV_BALANCED_MAX:
+                recv = config.world_size * DSV_BALANCED_TOKENS
+            elif config.world_size == 8:
+                recv = config.world_size * EP8_SLOTS_TOKENS
     per_rank = max(1, recv // config.world_size)
     rows = SLOTS_ROWS_MAX.get(
         (config.hidden_dim, config.geometry.inter_dim, config.experts_per_rank),
@@ -772,24 +781,27 @@ def compact_variants(config) -> list:
     slots' (or 0) to below COMPACT_MAX_TOKENS per rank, or through
     EP4_MAX_TOKENS for eligible DSV4.1 instances. A step runs the kernel
     whose (recv_lo, recv_hi] holds its bound."""
+    from ..s1f_ctl import iod_placement_reason
+
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
     top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
     ep4 = _dsv_ep4(config)
     dsv_stream = _dsv_stream(config)
     ep8 = config.world_size == 8 and dsv_stream
-    if ep4 or ep8:
+    # Staged grouped GEMM cannot read placed weights. Cover the full
+    # instance with ordinary STREAM even without a specialized protocol
+    # (EP2 or a smaller expert set), keeping helper selection separate.
+    placed = iod_placement_reason() is not None
+    if (
+        ep4
+        or ep8
+        or (placed and dsv_stream)
+        or (placed and config.world_size in (2, 4) and _dsv_stream_compatible(config))
+    ):
         top = config.max_recv
     elif dsv_stream:
-        from ..s1f_ctl import iod_placement_reason
-
-        # The staged grouped GEMM cannot read
-        # placed weights, so cover the full instance with ordinary STREAM.
-        # Plain weights keep the staged fallback beyond the measured 8192.
-        top = (
-            config.max_recv
-            if iod_placement_reason() is not None
-            else min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS)
-        )
+        # Plain EP16 keeps the staged fallback beyond the measured 8192.
+        top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS)
     out = []
     for upto, tile, ctas in _compact_tiles(config):
         if lo >= top:
@@ -814,9 +826,7 @@ def compact_variants(config) -> list:
             )
         )
     if ep4 or ep8:
-        from ..s1f_ctl import iod_placement_reason
-
-        layout = "plain" if iod_placement_reason() is None else "iod"
+        layout = "iod" if placed else "plain"
         for _, _, tile, ctas in out:
             if stream_reason(config, tile, ctas) is None:
                 tile["ep4"] = layout
@@ -840,8 +850,7 @@ def compact_variants(config) -> list:
             if lo < cut:
                 out[-1] = (lo, cut, tile, ctas)
                 out.append((cut, hi, dict(tile), ctas))
-            layout = "plain" if iod_placement_reason() is None else "iod"
-            out[-1][2]["ep4"] = layout
+            out[-1][2]["ep4"] = "iod" if placed else "plain"
     return _split_g2_early(config, out)
 
 
