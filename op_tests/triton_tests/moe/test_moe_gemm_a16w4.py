@@ -337,7 +337,7 @@ def test_op_expert_parallel(
 ):
     """Rank-local weights + global routing reproduce the local experts' output;
     non-local gates contribute exactly 0 to the top-k combine."""
-    if not arch_info.is_fp4_avail():
+    if not (arch_info.is_fp4_avail() or arch_info.get_arch() == _TUNED_ARCH):
         pytest.skip("MXFP4 not supported on this architecture")
 
     x, w_tri, w_scale_tri, bias, rdata, gindx, sindx, lo, hi, expert_map, gate_valid = (
