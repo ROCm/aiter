@@ -672,6 +672,65 @@ class PRSelfReviewSelftest(unittest.TestCase):
         failing = RequestAPI({"graphql": gate.APIError("viewer query failed")})
         self.assertEqual(gate.resolve_own_login(failing), "github-actions[bot]")
 
+    def test_ci_reads_every_page_of_check_runs(self) -> None:
+        """A commit with more than 100 check runs: a required check on page two is
+        read, not reported missing."""
+        filler = [
+            {"name": f"job {i}", "status": "completed", "conclusion": "success"}
+            for i in range(100)
+        ]
+        path = "commits/head/check-runs?filter=latest&per_page=100"
+        checks = RequestAPI(
+            {
+                path: {"total_count": 101, "check_runs": filler},
+                f"{path}&page=2": {
+                    "total_count": 101,
+                    "check_runs": [
+                        {"name": "Ruff", "status": "completed", "conclusion": "success"}
+                    ],
+                },
+            }
+        )
+        states = gate.inspect_ci(checks, "head", {"Ruff": {"Ruff"}})
+        self.assertEqual(states["Ruff"], "passed")
+        self.assertEqual([r[0] for r in checks.requests], [path, f"{path}&page=2"])
+
+    def test_skipped_aiter_test_gate_waits_and_other_skips_fail(self) -> None:
+        """The Aiter Test Gate is skipped until the heavy CI gate opens: WAIT, not FAIL.
+        Any other skipped required check did not run: still failed."""
+        checks = RequestAPI(
+            {
+                "commits/head/check-runs?filter=latest&per_page=100": {
+                    "check_runs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                        {
+                            "name": "Black",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                    ]
+                }
+            }
+        )
+        required = {"Aiter Test Gate": {"Aiter Test Gate"}, "Black": {"Black"}}
+        states = gate.inspect_ci(checks, "head", required)
+        self.assertEqual(states, {"Aiter Test Gate": "skipped", "Black": "failed"})
+        self.assertEqual(gate.icon("skipped"), "WAIT")
+        result = gate.Result(
+            head_sha="head",
+            pr_url="u",
+            draft=False,
+            mode="shadow",
+            question="q",
+            ci={"Aiter Test Gate": "skipped"},
+        )
+        self.assertTrue(result.ci_pending)
+        self.assertFalse(result.ci_failed)
+
     def test_writer_token_prefers_pat_but_falls_back_to_github_token(self) -> None:
         self.assertEqual(
             gate.writer_token({"AITER_BOT_TOKEN": "pat", "GH_TOKEN": "gh"}), "pat"
