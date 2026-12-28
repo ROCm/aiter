@@ -264,33 +264,6 @@ def test_binding_does_not_retain_query(dispatcher):
     assert scorer.cache is cache
 
 
-@pytest.mark.parametrize(
-    "buffer", ["logits", "visible_groups", "row_starts", "query_positions"]
-)
-def test_binding_rejects_unsafe_buffers_before_launch(dispatcher, buffer):
-    q, cache, table, ratio = _geometry()
-    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
-    buffers = {
-        "logits": torch.empty(ROWS, 16),
-        "visible_groups": torch.empty(ROWS, dtype=torch.int32),
-        "row_starts": torch.empty(ROWS, dtype=torch.int32),
-        "query_positions": torch.empty(ROWS, dtype=torch.int32),
-    }
-    buffers[buffer] = buffers[buffer][:-1]
-    with pytest.raises(ValueError, match=buffer):
-        scorer(
-            q,
-            table,
-            torch.zeros(ROWS, dtype=torch.int32),
-            buffers["query_positions"],
-            torch.ones(2, dtype=torch.int32),
-            7.0,
-            buffers["logits"],
-            buffers["visible_groups"],
-            buffers["row_starts"],
-        )
-
-
 def test_binding_preserves_cache_byte_limit(dispatcher):
     q = torch.empty(257, 4, 128, dtype=torch.bfloat16, device="meta")
     cache = torch.empty(524288, 16, 1, 128, dtype=q.dtype, device="meta")
@@ -306,24 +279,6 @@ def test_binding_preserves_cache_byte_limit(dispatcher):
             rows[:1],
             7.0,
             torch.empty(257, 16, device="meta"),
-            rows,
-            rows,
-        )
-
-
-def test_binding_rejects_columns_past_table_capacity(dispatcher):
-    q, cache, table, ratio = _geometry()
-    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
-    rows = torch.empty(ROWS, dtype=torch.int32)
-    with pytest.raises(ValueError, match="columns.*capacity"):
-        scorer(
-            q,
-            table,
-            rows,
-            rows,
-            rows[:2],
-            7.0,
-            torch.empty(ROWS, TABLE_WIDTH * cache.shape[1] + 1),
             rows,
             rows,
         )

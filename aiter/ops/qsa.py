@@ -81,9 +81,11 @@ class QsaPagedMqaLogitsFlydsl:
     Construct with ``bind_qsa_paged_mqa_logits_flydsl``. Rebind whenever the Q
     dtype/head geometry/device, cache tensor or compression ratio changes.
     Calls check the live Q/table ABI and return False without launching if it
-    is not served. Invalid output/index buffers raise. Outputs are contiguous
-    FP32 logits and int32 metadata on Q's device, one metadata element per row.
-    Only visible logits are defined. Q itself is never retained.
+    is not served. Output/index buffers follow the backend's caller contract:
+    contiguous FP32 logits [rows, columns], int32 output vectors [rows], and
+    integer input vectors of the matching row/request lengths on Q's device.
+    Columns must fit the page table. Only visible logits are defined. Q itself
+    is never retained. Buffer byte limits remain checked before each launch.
     """
 
     def __init__(self, q, cache, ratio):
@@ -164,45 +166,9 @@ class QsaPagedMqaLogitsFlydsl:
         visible_groups,
         row_starts,
     ) -> bool:
-        """Validate buffers and launch after this module has checked the ABI."""
+        """Enforce backend byte limits and launch with caller-validated buffers."""
         rows = q.shape[0]
-        if (
-            logits.ndim != 2
-            or logits.shape[0] != rows
-            or logits.dtype != torch.float32
-            or logits.device != self.device
-            or not logits.is_contiguous()
-        ):
-            raise ValueError(
-                "logits must be contiguous [rows, columns] fp32 on Q's device"
-            )
-        for name, tensor, length in (
-            ("token_to_request", token_to_request, rows),
-            ("query_positions", query_positions, rows),
-            ("context_lens", context_lens, page_table.shape[0]),
-            ("visible_groups", visible_groups, rows),
-        ):
-            if (
-                tensor.ndim != 1
-                or tensor.numel() != length
-                or tensor.device != self.device
-                or tensor.dtype not in (torch.int32, torch.int64)
-            ):
-                raise ValueError(
-                    f"{name} must contain {length} integer entries on Q's device"
-                )
-        if visible_groups.dtype != torch.int32 or not visible_groups.is_contiguous():
-            raise ValueError("visible_groups must be contiguous int32")
-        if row_starts is not None and (
-            row_starts.shape != visible_groups.shape
-            or row_starts.dtype != torch.int32
-            or row_starts.device != self.device
-            or not row_starts.is_contiguous()
-        ):
-            raise ValueError("row_starts must be contiguous [rows] int32 on Q's device")
         _flydsl_check_buffers(self.cache, rows, logits.shape[1])
-        if not 0 < logits.shape[1] <= page_table.shape[1] * self.cache.shape[1]:
-            raise ValueError("logits columns must fit the paged-cache table capacity")
         if q.device.type != "cuda":
             raise ValueError("FlyDSL scorer launch requires CUDA Q")
         _flydsl_launch(

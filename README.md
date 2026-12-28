@@ -119,10 +119,13 @@ checks live ABI metadata; calling it as
 fills preallocated outputs and returns True, or returns False without launching
 when the ABI is not served. The caller then retains its own fallback. Callers
 choose the prefill row threshold; binding itself is independent of that policy.
-Outputs must be contiguous FP32 logits `[rows, columns]` and int32 metadata
-`[rows]` on Q's device. Invalid buffers raise; the backend's 2 GiB addressing
-limits remain enforced on each launch. CPU/meta inputs remain useful for
-metadata queries and buffer-limit validation, but an otherwise valid launch
+As with the backend launcher, the caller supplies contiguous FP32 logits
+`[rows, columns]`, contiguous int32 output vectors `[rows]`, and integer input
+vectors with matching row/request lengths on Q's device. Columns must fit the
+page-table capacity. The bound path does not repeat caller buffer validation;
+the backend's 2 GiB addressing limits remain enforced on each launch. CPU/meta
+inputs remain useful for metadata queries and buffer-limit validation, but an
+otherwise valid launch
 requires CUDA Q. Invalid Q ranks report unsupported rather than indexing their
 dimensions. Prototype Q strides are not cached as static capability: a strided
 prototype can later serve contiguous Q without rebinding. No public redispatch
