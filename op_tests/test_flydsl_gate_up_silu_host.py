@@ -165,6 +165,8 @@ def test_kernel_ok_accepts(name):
         # tile_n not a multiple of 64
         "flydsl_bmm_mxfp8_32_wmma_t64x96x256_mw2_nw1_nb4_sk1_cm1_cn1",
         "flydsl_bmm_mxfp8_32_wmma_t64x32x1024_mw4_nw1_nb3_sk1_cm1_cn1",
+        # The gate/up gather does not use the GEMM prefetch layout.
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2_l2pf",
         # persistent compute kernel not supported with fuse_quant_out
         "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2_ps2",
         # the mxfp8_128 family

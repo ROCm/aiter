@@ -965,6 +965,7 @@ def _parse_gate_up_silu_kernel(name: str) -> tuple[bool, dict[str, int]] | None:
             and cfg["split_k"] == 1
             and cfg.get("persistent_n_tiles", 1) == 1
             and not cfg.get("a_preshuffle", False)
+            and not cfg["l2_prefetch"]
             and cfg["tile_n"] % 64 == 0
             and (
                 cfg["tile_m"],
