@@ -914,8 +914,8 @@ def test_gdn_prefill_front_accumulates_products_in_fp32():
 def test_gdn_prefill_front_silu_range():
     """Four channels share one reciprocal in the kernel's SiLU: large and tiny conv
     outputs next to each other must neither overflow it nor leak into each other, and a
-    NaN stays in its own channel. A q/k head whose values are all saturated stays near 0
-    after the L2 norm."""
+    NaN stays in its own channel. Large negative values do not weigh in the q/k L2 norm.
+    """
     from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
 
     H, HV, D = 8, 24, GDN_HEAD_DIM
@@ -933,6 +933,12 @@ def test_gdn_prefill_front_silu_range():
     qkvz[3, 2 * H * D + 5] = float("nan")  # v channel 5
     qkvz[10, D : 2 * D] = -100  # q head 1
     qkvz[20, (H + 2) * D : (H + 3) * D] = -100  # k head 2
+    # q head 3 and k head 4: one value of 1 next to a large negative one
+    lows = [-(2.0**32), -1e8, -1e4, -100.0]
+    for c0 in (3 * D, (H + 4) * D):
+        qkvz[30:34, c0 : c0 + D] = 0
+        qkvz[30:34, c0] = torch.tensor(lows, dtype=dtypes.bf16)
+        qkvz[30:34, c0 + 1] = 1
     w = torch.zeros(C, WIDTH, dtype=dtypes.bf16, device="cuda")
     w[:, -1] = 1  # y = silu(x) of the token itself
     cs = torch.zeros(1, C, STATE_LEN, dtype=dtypes.bf16, device="cuda")
@@ -941,19 +947,47 @@ def test_gdn_prefill_front_silu_range():
     q, k, v = flydsl_gdn_prefill_front(
         qkvz, w, cs, ci, None, qsl, H, HV, qkvz_layout="flat"
     )
-    # the exact value is 0; the kernel's is -100 * 2^-31 / sqrt(1e-6) = -4.7e-5
     for name, got in (("q", q[0, 10, 1]), ("k", k[0, 20, 2])):
-        assert got.abs().max() < 5e-5, f"saturated {name} head: {got.abs().max()}"
+        assert (got == 0).all(), f"all-negative {name} head: {got.abs().max()}"
+    unit = torch.zeros(4, D, dtype=dtypes.bf16, device="cuda")
+    unit[:, 1] = 1
+    for name, got in (("q", q[0, 30:34, 3]), ("k", k[0, 30:34, 4])):
+        assert torch.equal(got, unit), f"{name} head [low, 1, 0, ...]: {got[:, :2]}"
     v = v.view(T, HV * D)
     xv = qkvz[:, 2 * H * D : C].double()
     want = xv * torch.sigmoid(xv)
     is_nan = torch.zeros_like(v, dtype=torch.bool)
     is_nan[3 : 3 + WIDTH, 5] = True  # the taps carry it over WIDTH tokens
     assert torch.equal(v.isnan(), is_nan), "NaN spread to another channel"
-    # half a bf16 ulp plus fp32 error; below x = -21.5 the kernel returns x * 2^-31
-    bound = want.abs() * (2**-8 + 2**-16) + xv.abs() * 2.0**-30
+    # half a bf16 ulp plus fp32 error, and the 1 - e factor's |x| * 2^-31 above x = -21.5
+    bound = want.abs() * (2**-8 + 2**-16) + 2e-8
     excess = ((v.double() - want).abs() - bound)[~is_nan]
     assert excess.max() <= 0, f"SiLU error exceeds the bound by {excess.max():.3g}"
+
+
+@_gdn_front_only
+def test_gdn_prefill_front_one_row_with_a_large_stride():
+    """A one-row qkvz can have any row stride (``x[::step]`` gives one), so rows past
+    the sequence must be clamped before they are multiplied by it: in 32 bits token 2
+    of this stride wraps to 2 GiB past the row, and reading there is a GPU page fault.
+    """
+    from aiter.ops.flydsl.gdn_prefill import flydsl_gdn_prefill_front
+
+    H, HV, D = 8, 24, GDN_HEAD_DIM
+    C = (2 * H + HV) * D
+    dense, w, cs, ci, hi, qsl = make_gdn_front_inputs([0, 1], H, HV, True)
+    strided = dense.as_strided(dense.shape, (2**33 + 2**29, 1))
+    assert dense.shape == (1, C + HV * D)
+    outs = []
+    for qkvz in (dense, strided):
+        cs_work = cs.clone()
+        qkv = flydsl_gdn_prefill_front(
+            qkvz, w, cs_work, ci, hi, qsl, H, HV, qkvz_layout="flat"
+        )
+        torch.cuda.synchronize()
+        outs.append((*qkv, cs_work))
+    for a, b in zip(*outs):
+        assert torch.equal(a, b)
 
 
 @_gdn_front_only

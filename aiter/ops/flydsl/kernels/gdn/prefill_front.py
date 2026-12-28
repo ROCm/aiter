@@ -77,10 +77,10 @@ def _silu8(x):
 
     v_exp_f32 and v_rcp_f32 take about 4 times as long as other VALU ops, so 4 values
     share one reciprocal: 1/d0 = d1 * d2 * d3 / (d0 * d1 * d2 * d3). To keep the product
-    in range, the exponential is scaled by 2^-31 and saturates at 1 (output clamp): below
-    x = -21.5 the result is x * 2^-31 instead of x * exp(x). The q/k L2 norm divides by
-    at least sqrt(eps) = 1e-3, so in a head whose norm is near 0 such a value comes out
-    as up to x * 2^-31 * 1000 instead of about 0 (-4.7e-5 at x = -100)."""
+    in range, the exponential is scaled by 2^-31 and saturates at 1 (output clamp), which
+    it reaches at x = -21.5. The factor 1 - e then makes the result 0 from there down, so
+    a large negative x cannot weigh in the q/k L2 norm; above, it adds an error of at most
+    |x| * 2^-31 (1e-8)."""
     e = fx.exp2(
         fx.math.fma(
             x,
@@ -91,7 +91,8 @@ def _silu8(x):
     )
     zero, one = fx.Float32(0.0), fx.Float32(1.0)
     e = [fx.math.clampf(e[c], zero, one) for c in range(_OCT)]
-    d = fx.Vector.from_elements(e, fx.Float32) + fx.Float32(2.0**-31)
+    e = fx.Vector.from_elements(e, fx.Float32)
+    d = e + fx.Float32(2.0**-31)
     out = []
     for q in range(0, _OCT, 4):
         lo, hi = d.shuffle(d, [q, q + 1]), d.shuffle(d, [q + 2, q + 3])
@@ -100,8 +101,10 @@ def _silu8(x):
         r = fx.Float32(fx.rocdl.rcp(T.f32, _raw(p[0] * p[1]))) * fx.Float32(2.0**-31)
         inv = fx.Vector.from_elements([p[1] * r, p[0] * r], fx.Float32)
         for i, other in enumerate((hi, lo)):
-            xs = x.shuffle(x, [q + 2 * i, q + 2 * i + 1])
-            ys = xs * other * inv
+            pair = [q + 2 * i, q + 2 * i + 1]
+            sig = other * inv
+            sig = fx.math.fma(-e.shuffle(e, pair), sig, sig)
+            ys = x.shuffle(x, pair) * sig
             out += [ys[0], ys[1]]
     return fx.Vector.from_elements(out, fx.Float32)
 
@@ -200,17 +203,13 @@ def create_gdn_prefill_front_kernel(
                     sv += [has_init.select(u[c], fx.Float32(0.0)) for c in range(_OCT)]
                 return [sv[k::3] for k in range(_HALO)]
 
-            seq_row = start * x_row_units  # the sequence's first row
-            last_row = seq_row + (seqlen - fx.Int32(1)) * x_row_units
-
-            row0 = seq_row + (tok0 - fx.Int32(_HALO)) * x_row_units
-
             def load_row(r):
-                # rows past the sequence are read clamped and never stored
-                row = fx.min(row0 + fx.Int32(r) * x_row_units, last_row)
+                # rows past the sequence are read clamped and never stored. The clamp
+                # comes before the stride: a one-row qkvz may have any row stride
+                tok = fx.min(tok0 + fx.Int32(r - _HALO), seqlen - fx.Int32(1))
                 if const_expr(r < _HALO):
-                    row = fx.max(row, seq_row)
-                return _load8(x, row + ch_u)
+                    tok = fx.max(tok, fx.Int32(0))
+                return _load8(x, (start + tok) * x_row_units + ch_u)
 
             # rolling window: a wave holds a few raw rows instead of all _TG + 3
             rows = [load_row(r) for r in range(_HALO + _AHEAD)]
@@ -252,7 +251,7 @@ def create_gdn_prefill_front_kernel(
                 for k3 in range_constexpr(3):
                     ri = seqlen - fx.Int32(3 - k3)
                     rc = (ri < fx.Int32(0)).select(fx.Int32(0), ri)
-                    vals = _load8(x, seq_row + rc * x_row_units + ch_u).to(fx.Float32)
+                    vals = _load8(x, (start + rc) * x_row_units + ch_u).to(fx.Float32)
                     tail.append((ri, vals))
                 for c in range_constexpr(_OCT):
                     for k3 in range_constexpr(3):
