@@ -1293,6 +1293,7 @@ _sage_quant_repr = make_kernel_repr(
         "QUANTIZE_V",
         "INT8_MAX",
         "D",
+        "D_V",
         "BLK_Q",
         "BLK_K",
     ],
@@ -1354,6 +1355,7 @@ def sage_quant_kernel(
     QUANTIZE_V: tl.constexpr,
     INT8_MAX: tl.constexpr,
     D: tl.constexpr,
+    D_V: tl.constexpr,
     BLK_Q: tl.constexpr,
     BLK_K: tl.constexpr,
 ):
@@ -1361,7 +1363,8 @@ def sage_quant_kernel(
 
     offs_blk_q = tl.arange(0, BLK_Q)
     offs_blk_k = tl.arange(0, BLK_K)
-    offs_d = tl.arange(0, D)
+    BLOCK_D: tl.constexpr = triton.next_power_of_2(D)
+    offs_d = tl.arange(0, BLOCK_D)
 
     if pid < q_task_count:
         # here we do Q
@@ -1385,12 +1388,15 @@ def sage_quant_kernel(
         q_output_ptrs = Q_Output + q_out_offs
         q_scale_ptrs = Q_Scale + off_b * stride_qsz + off_h * stride_qsh + off_blk
 
+        q_mask = offs_qn[:, None] < SEQLEN_Q
+        if D != BLOCK_D:
+            q_mask = q_mask & (offs_d[None, :] < D)
         _general_quant_kernel(
             q_input_ptrs,
             q_output_ptrs,
             q_scale_ptrs,
             INT8_MAX,
-            offs_qn[:, None] < SEQLEN_Q,
+            q_mask,
             sm_scale=sm_scale,
         )
     elif pid >= q_task_count and pid < q_task_count + k_task_count:
@@ -1417,12 +1423,15 @@ def sage_quant_kernel(
         k_output_ptrs = K_Output + k_out_offs
         k_scale_ptrs = K_Scale + off_b * stride_ksz + off_h * stride_ksh + off_blk
 
+        k_mask = offs_kn[:, None] < SEQLEN_K
+        if D != BLOCK_D:
+            k_mask = k_mask & (offs_d[None, :] < D)
         _general_quant_kernel(
             k_input_ptrs,
             k_output_ptrs,
             k_scale_ptrs,
             INT8_MAX,
-            offs_kn[:, None] < SEQLEN_K,
+            k_mask,
         )
     elif QUANTIZE_V:
         # V, only when it is quantized (FP8). A 16-bit V is passed through by
@@ -1431,17 +1440,19 @@ def sage_quant_kernel(
         off_blk, off_h, off_b = pid_grid_3d(_pid, K_NUM_BLKS, K_HEAD, BATCH)
         offs_kn = off_blk * BLK_K + offs_blk_k
 
+        BLOCK_D_V: tl.constexpr = triton.next_power_of_2(D_V)
+        offs_vd = offs_d if BLOCK_D_V == BLOCK_D else tl.arange(0, BLOCK_D_V)
         v_offs = (
             off_b * stride_vz
             + off_h * stride_vh
             + offs_kn[:, None] * stride_vn
-            + offs_d[None, :] * stride_vd
+            + offs_vd[None, :] * stride_vd
         )
         v_out_offs = (
             off_b * stride_voz
             + off_h * stride_voh
             + offs_kn[:, None] * stride_von
-            + offs_d[None, :] * stride_vod
+            + offs_vd[None, :] * stride_vod
         )
 
         v_input_ptrs = V_Input + v_offs
@@ -1449,14 +1460,20 @@ def sage_quant_kernel(
 
         # just apply the per channel v_scales that have been computed outside
         v_scale_ptrs = (
-            V_Scale + off_b * stride_vsz + off_h * stride_vsh + offs_d[None, :]
+            V_Scale + off_b * stride_vsz + off_h * stride_vsh + offs_vd[None, :]
         )
-        v = tl.load(v_input_ptrs, mask=offs_kn[:, None] < SEQLEN_K, other=0.0)
-        v = v.to(tl.float32)
-        v_scales = tl.load(v_scale_ptrs)
+        v_mask = offs_kn[:, None] < SEQLEN_K
+        if D_V != BLOCK_D_V:
+            col_mask = offs_vd[None, :] < D_V
+            v_mask = v_mask & col_mask
+        v = tl.load(v_input_ptrs, mask=v_mask, other=0.0).to(tl.float32)
+        if D_V != BLOCK_D_V:
+            v_scales = tl.load(v_scale_ptrs, mask=col_mask, other=1.0)
+        else:
+            v_scales = tl.load(v_scale_ptrs)
         v_quant = v / v_scales
         v_quant = v_quant.to(v_output_ptrs.dtype.element_ty)
-        tl.store(v_output_ptrs, v_quant, mask=offs_kn[:, None] < SEQLEN_K)
+        tl.store(v_output_ptrs, v_quant, mask=v_mask)
 
 
 @triton.jit

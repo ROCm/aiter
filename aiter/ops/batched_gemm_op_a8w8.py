@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 
 from ..jit.core import (
     AITER_CONFIGS,
@@ -22,7 +23,6 @@ from ..utility import dtypes
 from .gemm_op_common import (
     mxscale_bmm_groups_of_block,
     mxscale_w_scale_block,
-    warm_up_tuned_shape,
 )
 from .opus.policy import (
     resolve_a8w8_mxscale_bmm_plan as _resolve_a8w8_mxscale_bmm_plan,
@@ -359,45 +359,10 @@ def _opus_bpreshuffle_kid(
     )
 
 
-# (B, N, K, w_scale_block, gfx, cu_num) whose warm-up is settled: the entries
-# below look their row up at every launch, which must not pay for the hook.
-_WARMED_BPRESHUFFLE_SHAPES: set = set()
-# The same for a shape the hook left open (the warm-up is off, or off for
-# now: a tuner, a preload under COMPILE_ONLY), with the launches left until
-# it is asked again: asking costs up to some microseconds.
-_OPEN_BPRESHUFFLE_SHAPES: dict = {}
-_ASK_AGAIN_AFTER = 1024
-
-
-def _warm_up_bpreshuffle_shape(
-    g: int, n: int, k: int, w_scale_block: str, gfx: str, cu_num: int
-) -> None:
-    """Build the FlyDSL AOT entries of a preshuffled shape's tuned rows, at
-    every M, the first time this process launches it
-    (``gemm_op_common.warm_up_tuned_shape``): both entries below, as the
-    replay of a row covers the bf16 and the fused-quant one."""
-    shape = (g, n, k, w_scale_block, gfx, cu_num)
-    if shape in _WARMED_BPRESHUFFLE_SHAPES:
-        return
-    left = _OPEN_BPRESHUFFLE_SHAPES.get(shape, 0)
-    if left:
-        _OPEN_BPRESHUFFLE_SHAPES[shape] = left - 1
-        return
-    _OPEN_BPRESHUFFLE_SHAPES[shape] = _ASK_AGAIN_AFTER
-    if warm_up_tuned_shape(
-        _mxscale_bmm_tuned_path(True),
-        n,
-        k,
-        gfx,
-        cu_num,
-        b=g,
-        w_scale_block=w_scale_block,
-    ):
-        _WARMED_BPRESHUFFLE_SHAPES.add(shape)
-        del _OPEN_BPRESHUFFLE_SHAPES[shape]
-
-
 # Same family, preshuffled weight.
+@replayed_entry(
+    "batched_gemm_a8w8_mxscale_bpreshuffle", tokens=("x", "x_scale"), **GEMM_REPLAY
+)
 def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     x: Tensor,
     wo_a: Tensor,
@@ -424,8 +389,6 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     from .opus._arch import _device_arch_and_cu
 
     gfx, cu_num = _device_arch_and_cu(x.device)
-
-    _warm_up_bpreshuffle_shape(g, n, k, w_scale_block, gfx, cu_num)
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -502,6 +465,11 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     )
 
 
+@replayed_entry(
+    "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant",
+    tokens=("x", "x_scale"),
+    **GEMM_REPLAY,
+)
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     x: Tensor,
     wo_a: Tensor,
@@ -520,9 +488,12 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     On gfx950 the shape's flydsl tuned row, the one the bf16 entry runs,
     picks the kernel; a ``flydsl_mxfp8_4w_*`` row runs the batched 4-wave GEMM
     (``gemm_a8w8_mxfp8_4wave.flydsl_mxfp8_4wave_bmm``), which writes the codes and
-    scales into one buffer, allocated here; an opus row or none leaves the
-    choice to the runner, as does every other arch. A gfx950 row the fused epilogue would run slower
-    (``_fused_quant_falls_back``) runs as bf16 plus the same quant instead.
+    scales into one buffer, allocated here. On gfx1250 the tuned row picks
+    the tile too when it is a batched mxfp8_32 kernel or a compute kernel the
+    MXFP8 epilogue can serve. An opus row, any other gfx1250 row or no row
+    leaves the choice to the runner. A gfx950 row the fused epilogue would run
+    slower (``_fused_quant_falls_back``) runs as bf16 plus the same quant
+    instead.
     The quant is exact for the bf16 output of the kernel the fused call runs.
     Where that kernel or its K split differs from the bf16 entry's (an opus
     row, a split-K row run unsplit, the runner's own tile), the GEMM may
@@ -544,7 +515,6 @@ def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     from .opus._arch import _device_arch_and_cu
 
     gfx, cu_num = _device_arch_and_cu(x.device)
-    _warm_up_bpreshuffle_shape(g, n, k, w_scale_block, gfx, cu_num)
     kernel_name = _fused_quant_tuned_kernel(g, m, n, k, w_scale_block, gfx, cu_num)
     if kernel_name is not None and gfx == "gfx950":
         from .flydsl.batched_gemm_a8w8_gfx950 import _fused_quant_falls_back
@@ -588,13 +558,12 @@ def _fused_quant_tuned_kernel(
     g: int, m: int, n: int, k: int, w_scale_block: str, gfx: str, cu_num: int
 ) -> str | None:
     """The kernelName of the preshuffle table's flydsl row for this shape, the
-    row the bf16 entry runs, so both entries share the tuned tile, on gfx950.
-    None (the runner's own choice) when there is no row or the row is not a
-    flydsl one, and on every other arch: a gfx1250 32x32 table row may name a
-    compute kernel, which has no fused epilogue, so that runner keeps its own
-    pick there."""
-    if gfx != "gfx950":
-        return None
+    row the bf16 entry runs, so both entries share the tuned tile. None (the
+    runner's own choice) when there is no row or the row is not a flydsl one.
+    gfx950 passes any flydsl name through (a name its runner does not accept
+    raises there, as it does for the bf16 entry). gfx1250 takes the name when
+    its runner's fused quant can run it (``fused_quant_kernel_ok``); any other
+    row returns None so the runner picks a fused-compatible kernel."""
     cfg = lookup_mxscale_bmm_config(
         g,
         m,
@@ -607,7 +576,12 @@ def _fused_quant_tuned_kernel(
     )
     if cfg is None or cfg["libtype"] != "flydsl":
         return None
-    return cfg["kernelName"]
+    name = cfg["kernelName"]
+    if gfx == "gfx950":
+        return name
+    from .flydsl.batched_gemm_a8w8_gfx1250 import fused_quant_kernel_ok
+
+    return name if fused_quant_kernel_ok(name) else None
 
 
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(
