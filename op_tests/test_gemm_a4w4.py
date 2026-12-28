@@ -2304,7 +2304,9 @@ def test_a4w4_decode_contract():
         short = call(M=33)
         short["A_scale"] = short["A_scale"][:32]
         declined = {
+            "no rows": call(M=0),
             "65 rows": call(M=65),
+            "an A without columns": call(A=empty(4, 0)),
             "an untuned N, K": call(K=8192),
             "a 1D A": call(A=empty(3072)),
             "a 3D A": call(A=empty(2, 2, 3072)),

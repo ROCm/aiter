@@ -10,6 +10,7 @@ its tuned table. None from :func:`try_gemm_a4w4_decode` leaves the call to
 """
 
 import functools
+import math
 
 import torch
 from torch import Tensor
@@ -105,7 +106,7 @@ def run_gemm_a4w4_decode(
     ``config`` None takes the table's configuration, so only its shapes, on the device
     it was measured on. An explicit one runs any shape ``config_ok`` accepts, on any
     gfx950."""
-    M, N, K = A.numel() // A.shape[-1], B.shape[0], A.shape[-1] * 2
+    M, N, K = math.prod(A.shape[:-1]), B.shape[0], A.shape[-1] * 2
     config = config or config_for(M, N, K)
     if config is None or not config_ok(M, N, K, *config) or get_gfx_runtime() != GFX:
         return None
