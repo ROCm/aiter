@@ -1106,6 +1106,7 @@ def test_the_paths_take_disjoint_keys():
         ("a16w4", _a16w4_problem()),
         ("a16w4", _a16w4_problem(activation=ActivationType.Swiglu)),
         ("a16w4", _a16w4_problem(activation=ActivationType.Relu2, g1u1=False)),
+        ("a16w4", _a16w4_problem(activation=ActivationType.Gelu)),
         ("a16wi4", _a16wi4_problem()),
         ("a16wi4", _a16wi4_problem(activation=ActivationType.Situv2)),
         ("a8w4", _a8w4_problem()),
@@ -3369,6 +3370,50 @@ def test_a16w4_defaults(monkeypatch):
     res = _a16w4_resolve(monkeypatch, fp16_out)
     assert res.metadata is None
     assert res.declined is not None
+
+
+def test_a16w4_gelu_runs_ck_on_mxfp4_activations(monkeypatch):
+    """Legacy quantizes GELU's bf16 activations to MXFP4 and runs CK's fp4 x fp4
+    instances; CK-Tile split-K, which has no instance for them, raises at launch:
+    declined. Those CK instances have no gfx942 code: the path leaves gfx942 GELU to
+    legacy. CK has no bf16 x fp4 instance for the activations that stay bf16."""
+    from aiter.moev2.dispatch.ranking_table import CK_2STAGE
+    from aiter.moev2.migration import a16w4, local
+
+    gelu = functools.partial(_a16w4_problem, activation=ActivationType.Gelu, token=16)
+    res = _a16w4_resolve(monkeypatch, gelu())
+    assert " | ".join(res.plan.structure()[0]) == CK_2STAGE
+    stage1 = res.metadata.stage1
+    assert stage1.func.__name__ == "ck_moe_stage1"
+    assert stage1.keywords["activation"] == ActivationType.Gelu
+    assert stage1.keywords["kernelName"] == ""
+    assert a16w4.takes(gelu()) and not a16w4.takes(gelu(arch="gfx942"))
+    call = {**_a4w4_op_call(), "activation": ActivationType.Gelu.value}
+    call["quant_dtype_a"] = dtypes.bf16
+    assert a16w4.why_not(call) is None
+    for module in (local, a16w4):
+        monkeypatch.setattr(module, "get_gfx_runtime", lambda: "gfx942")
+    assert (
+        a16w4.why_not(call) == "GELU on gfx942, where CK's fp4 instances have no code"
+    )
+    res = _a16w4_resolve(monkeypatch, gelu(token=1))
+    assert res.declined.endswith(": CK-Tile split-K GELU is not ported"), res.declined
+    # A FlyDSL a16w4 row the activation-agnostic lookup finds: discarded, then CK.
+    row = {
+        "block_m": 16,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": "flydsl_moe1_abf16_wfp4_bf16_t16x64x256_kw2",
+        "kernelName2": "flydsl_moe2_abf16_wfp4_bf16_t16x128x256_atomic_xcd4",
+    }
+    res = _a16w4_resolve(monkeypatch, gelu(), row)
+    assert res.metadata.stage1.func.__name__ == "ck_moe_stage1"
+    warnings = [text for level, text in res.logs if level == logging.WARNING]
+    assert "discarding FlyDSL tuned config for unsupported activation" in warnings[0]
+    # The Swiglu alias row, which legacy runs as ASM stage 1 (the wrong activation).
+    row.update(kernelName1=_ALIAS, kernelName2=_ALIAS)
+    res = _a16w4_resolve(monkeypatch, gelu(), row)
+    assert res.declined.startswith(f"no segments run kernelName1={_ALIAS}, ")
 
 
 def test_a8w4_defaults_and_tuned_rows(monkeypatch):

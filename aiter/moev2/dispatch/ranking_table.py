@@ -340,7 +340,8 @@ RANKING = (
         otherwise=[CKTILE_2STAGE, FLYDSL_2STAGE],
     ),
     # The same with SiTUv2: the FlyDSL a16w4 heuristic; else CK-Tile split-K; else the
-    # CK branch (fp4 weights, empty kernelName1).
+    # CK branch (fp4 weights, empty kernelName1), which has no bf16 x fp4 instance
+    # (legacy raises in its a16w4 SiTUv2 guard first).
     Entry(
         "a16w4_situv2",
         match(
@@ -361,7 +362,8 @@ RANKING = (
         ],
     ),
     # Gate-only Relu2: the CK-Tile Relu2 branch (gfx950, preshuffled); else CK-Tile
-    # split-K; else the CK branch.
+    # split-K; else the CK branch, which has no bf16 x fp4 instance (it raises at
+    # launch), nor fp4-weight code on gfx942.
     Entry(
         "a16w4_relu2",
         match(
@@ -380,6 +382,21 @@ RANKING = (
                 legacy="CK 2-stage a16w4",
             ),
         ],
+    ),
+    # The same with GELU: CK-Tile split-K, which raises (fused_moe_2stages quantizes
+    # GELU's activations to MXFP4, which CK-Tile has no instance for); else the CK
+    # branch, which runs its fp4 x fp4 GELU instances on them. gfx950 only: those
+    # instances have no gfx942 code, and the a16w4 path leaves gfx942 GELU to legacy.
+    Entry(
+        "a16w4_gelu",
+        match(
+            quant_type=QuantType.per_1x32,
+            act_dtype=dtypes.bf16,
+            w1_dtype=dtypes.fp4x2,
+            activation="gelu",
+        ),
+        regions=[Region(when(cktile_split_k=True), legacy="CK-Tile split-K GELU")],
+        otherwise=[CK_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations into MXFP4 weights (a8w4),
     # Silu or SiTUv2: the heuristic FlyDSL fallback (gate/up interleaved). The a8w4 path

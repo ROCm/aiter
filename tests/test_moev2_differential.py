@@ -279,6 +279,35 @@ def test_gptoss_swiglu_bias(gfx950_moe, monkeypatch):
     assert gfx950_moe.run_case("a16w4", case) is None
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        (16, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", {"q_a": "bf16"}),
+        (300, 4096, 512, 64, 4, "Gelu", False, "bf16", True, "fp4", {"q_a": "bf16"}),
+    ],
+)
+def test_a16w4_gelu_runs_ck_as_legacy_does(gfx950_moe, monkeypatch, case):
+    """GELU with bf16 activations into MXFP4 weights: CK on the activations quantized
+    to MXFP4, as legacy runs it. The output is within MXFP4's quantization error of
+    the torch reference, and closer to it than to the SiLU one."""
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter import ActivationType, dtypes
+
+    assert gfx950_moe.run_case("a16w4", case) is None
+    monkeypatch.setattr(gfx950_moe, "_REFERENCE_WEIGHTS", {})
+    call = gfx950_moe._make_call("a16w4", (*case[:10], {**case[10], "reference": True}))
+    gfx950_moe._clear_dispatch_caches()
+    with moev2_mode("a16w4"):
+        out = fm.fused_moe(**call).float()
+    want = gfx950_moe._reference(call, None)
+    silu = gfx950_moe._reference({**call, "activation": ActivationType.Silu}, None)
+    mismatch = gfx950_moe._reference_mismatch(out, want, None, dtypes.fp4x2, None, None)
+    assert mismatch is None, mismatch
+    assert (out - want).norm() < (out - silu).norm()
+
+
 def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
     import torch
 

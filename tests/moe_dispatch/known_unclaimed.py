@@ -124,15 +124,16 @@ FEATURES = (
         "legacy bug",
     ),
     (
-        "GELU",
-        lambda p: p.activation.kind == "gelu",
+        "GELU (gfx942)",
+        lambda p: p.activation.kind == "gelu" and p.arch == "gfx942",
         {"a16w4"},
         (
-            "CK runs it (a GPU probe: as close to a GELU reference as its SiLU to a "
-            "SiLU one), with the CK 2-stage a16w4 port (1f.2); legacy's ASM Swiglu "
-            "and 1-stage rows run the wrong activation, CK-Tile raises"
+            "legacy quantizes the activations to MXFP4 and runs CK's fp4 x fp4 "
+            "instances, which have no gfx942 code (gen_instances.py wraps every "
+            "fp4-weight instance in #ifndef __gfx942__), or CK-Tile split-K, which "
+            "raises for MXFP4 activations: no kernel runs it there"
         ),
-        "port",
+        "legacy bug",
     ),
     (
         "int8 with doweight_stage1",

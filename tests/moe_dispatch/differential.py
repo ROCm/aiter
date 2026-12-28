@@ -189,6 +189,7 @@ _LEGACY_2STAGE = {
     "CK-Tile split-K MXFP4 or CK 2-stage SiTUv2": (_CKTILE, "fused_moe.ck_moe_stage1"),
     "CK 2-stage, padding ignored": ("fused_moe.ck_moe_stage1",),
     "CK 2-stage a16w4": ("fused_moe.ck_moe_stage1",),
+    "CK-Tile split-K GELU": (_CKTILE,),
     "CK 2-stage g1u0": ("fused_moe.ck_moe_stage1",),
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),

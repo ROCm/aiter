@@ -428,8 +428,10 @@ _A4W4 = (
 )  # fmt: skip
 
 _G1U0 = {"g1u0": True}
+_BF16_A = {"q_a": "bf16"}
 
-# gfx950, bf16 activations into MXFP4 weights: Swiglu below 256 tokens, SiTUv2, Relu2.
+# gfx950, bf16 activations into MXFP4 weights: Swiglu below 256 tokens, SiTUv2, Relu2,
+# GELU.
 _A16W4 = (
     # Tuned: the `swiglu_mxfp4_bf16_cktile` rows (CK-Tile split-K with the row's ksplit),
     # FlyDSL Swiglu and SiTUv2 rows; a 1-stage SwiGLU OAI row legacy discards for bias.
@@ -466,6 +468,11 @@ _A16W4 = (
     *((m, 2048, 512, 64, 6, "Situv2", True, "bf16", False, "fp4") for m in (4,)),
     # Relu2 with a gate-only w1: CK-Tile.
     *((m, 7168, 256, 256, 8, "Relu2", False, "bf16", False, "fp4", _G1U0) for m in (1, 64, 512)),
+    # GELU (quant_dtype_a bf16): CK on the activations legacy quantizes to MXFP4, also
+    # with expert_mask; with a split-K (one token), CK-Tile, and both raise.
+    (1, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", _BF16_A),
+    (16, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", _BF16_A),
+    (300, 4096, 512, 64, 4, "Gelu", False, "bf16", True, "fp4", _BF16_A),
 )  # fmt: skip
 
 # gfx950 and gfx942, bf16 activations into int4 weights ("wi4"): the tuned rows (gfx950:

@@ -147,7 +147,9 @@ def a8w4_caps(pads=False):
 
 
 def a16w4_caps():
-    """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2, and Swiglu off CK-Tile."""
+    """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2, and Swiglu off CK-Tile. GELU
+    reaches them only as a tuned row dispatch discards (`mxfp4_row_rejection`): they
+    have no default for it."""
     return (
         Cap(
             arch=A16W4_ARCHS,
@@ -155,7 +157,7 @@ def a16w4_caps():
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
             out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
-            activation=frozenset({"swiglu", "situv2"}),
+            activation=frozenset({"swiglu", "situv2", "gelu"}),
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
             features=frozenset({"ep_mask", "bias1", "bias2"}),

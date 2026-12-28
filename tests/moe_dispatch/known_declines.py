@@ -127,8 +127,23 @@ KNOWN = (
         frozenset({"a16w4"}),
         r"CK 2-stage a16w4 is not ported$",
         lambda p: True,
-        "not ported: needs a16w4 caps on ck.gemm1/2 (bf16 x fp4 in their module key)",
-        triage="port",
+        "legacy runs CK on bf16 activations for SiTUv2 (routed weights in stage 1 or "
+        "weights not preshuffled) and gate-only Relu2 (gfx942); CK has no bf16 x fp4 "
+        "instance, so its dispatch raises at launch (a GPU probe), on gfx942 its "
+        "fp4-weight instances have no code at all (#ifndef __gfx942__ in "
+        "gen_instances.py), and SiTUv2 raises earlier in legacy's a16w4 guard: a "
+        "legacy bug",
+        triage="legacy bug",
+    ),
+    Known(
+        "a16w4 GELU on CK-Tile split-K (5.151)",
+        frozenset({"a16w4"}),
+        r"CK-Tile split-K GELU is not ported$",
+        lambda p: True,
+        "legacy hands CK-Tile split-K the MXFP4 activations it quantizes for GELU; "
+        "CK-Tile has no instance for them and raises at launch (a GPU probe): a "
+        "legacy bug",
+        triage="legacy bug",
     ),
     Known(
         "CK 2-stage, padding ignored (1e.2, 5.10)",
@@ -173,6 +188,17 @@ KNOWN = (
         lambda p: True,
         "legacy runs ASM stage 1 under the swiglu_mxfp4_bf16_cktile alias name on "
         "weights not preshuffled (it reads the alias by position)",
+        triage="legacy bug",
+    ),
+    Known(
+        "CK-Tile alias rows for a16w4 GELU (5.12, 5.151)",
+        frozenset({"a16w4"}),
+        r"^no segments run kernelName1=swiglu_mxfp4_bf16_cktile, ",
+        lambda p: p.activation.kind == "gelu",
+        "a GELU call reaches the Swiglu alias row through the activation-agnostic "
+        "lookup, and legacy runs ASM stage 1 under its name, which names no GELU "
+        "kernel: the wrong activation (a legacy bug); the CK-Tile segments take no "
+        "GELU",
         triage="legacy bug",
     ),
     Known(
