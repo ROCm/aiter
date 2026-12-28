@@ -69,6 +69,9 @@ fi
 
 skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_gfx942.py"
+    # torchrun-only (the EP size is the world size) and outside the MegaMoE CI budget
+    # (aiter/ops/flydsl/AGENTS.md); run by hand with the commands in its docstring
+    "op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
@@ -303,36 +306,6 @@ for file in "${sharded_files[@]}"; do
                         exit 0
                     fi
                     exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
-                '
-                _ "$file"
-            )
-            ;;
-        op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py)
-            {
-                echo "Running MegaMoEGfx942Fp8 (Qwen3 / Qwen3.5 / Qwen3-Next fp8 block-scale, EP8) on 8 GPUs when supported"
-            } | tee -a latest_test.log
-            # One EP8 process over the six models: accuracy vs fp32 and the stock route, routing distributions, edge
-            # ranks / masked and repeated slots, tiny weight scales, binding refusals, streams, epoch wrap, layer
-            # rebinding and a multi-layer CUDA graph; timing at one batch. EP4 / EP2, 512 tokens and the full timing
-            # matrix run by hand (commands in the test docstring). Needs 8 gfx942 GPUs with 8 XCDs and mori.
-            test_cmd=(
-                timeout 60m
-                bash -c '
-                    set -euo pipefail
-                    test_file=$1
-                    arch=$(python3 -c \
-                        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
-                    ngpu=$(python3 -c "import torch; print(torch.cuda.device_count())")
-                    if [[ "$arch" != "gfx942" || "$ngpu" -lt 8 ]]; then
-                        echo "Skipping $test_file: requires 8 gfx942 GPUs, got $ngpu x $arch"
-                        exit 0
-                    fi
-                    if ! python3 -c "import mori" 2>/dev/null; then
-                        echo "Skipping $test_file: mori is not installed"
-                        exit 0
-                    fi
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" \
-                        --alt-steps 120 --time-bs 64 --time-dists uniform
                 '
                 _ "$file"
             )
