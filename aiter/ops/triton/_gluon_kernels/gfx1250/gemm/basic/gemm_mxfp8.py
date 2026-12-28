@@ -23,6 +23,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     store_c_tile,
     tdm_load_pair,
     tdm_load_quad,
+    wait_tiles,
 )
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -750,12 +751,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
         )
         num_loads += 1
 
-    # cluster.arrive/wait keep the CTAs of a cluster in step, so their fetches multicast.
-    if num_ctas > 1:
-        gl.amd.gfx1250.cluster.arrive()
-    gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE)
-    if num_ctas > 1:
-        gl.amd.gfx1250.cluster.wait()
+    wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
 
     for _ in tl.range(0, NUM_K_ITER - (NUM_BUFFERS - 1), loop_unroll_factor=UNROLL):
         cur_a, cur_b, cur_as, cur_bs = _read_tile(
@@ -820,11 +816,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
             SHUFFLED_SCALES,
             TDM_FUSION,
         )
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.arrive()
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE)
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.wait()
+        wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
         num_loads += 1
         num_computes += 1
 
@@ -869,11 +861,7 @@ def gemm_mxfp8_preshuffle_gfx1250(
         acc = gl.amd.gfx1250.wmma_scaled(
             cur_a, cur_as, "e4m3", cur_b, cur_bs, "e4m3", acc
         )
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.arrive()
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE)
-        if num_ctas > 1:
-            gl.amd.gfx1250.cluster.wait()
+        wait_tiles((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE, num_ctas)
         num_computes += 1
 
     cur_a, cur_b, cur_as, cur_bs = _read_tile(

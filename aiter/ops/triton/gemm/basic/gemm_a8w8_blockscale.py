@@ -135,8 +135,13 @@ def _launch_gemm_a8w8_blockscale_gfx1250(
         TDM_FUSION=config["TDM_FUSION"],
         REGISTER_STORE=config["REGISTER_STORE"],
         B2B_WMMA=config["B2B_WMMA"],
-        coalesced_store_layout=create_store_layout(
-            config["BLOCK_SIZE_N"], num_warps, elem_bits=c.element_size() * 8
+        # Only REGISTER_STORE 2 reads it.
+        coalesced_store_layout=(
+            create_store_layout(
+                config["BLOCK_SIZE_N"], num_warps, elem_bits=c.element_size() * 8
+            )
+            if config["REGISTER_STORE"] == 2
+            else None
         ),
     )
 
@@ -498,7 +503,7 @@ def gemm_a8w8_blockscale_preshuffle(
         config["num_stages"] = 2
 
     # Older configs still name a kernel_type.
-    kernel_type = config.pop("kernel_type", kernel_type)
+    kernel_type = config.pop("kernel_type", None) or kernel_type
 
     # Normalizing can lower NUM_KSPLIT, so size the outputs afterwards.
     compute_splitk_params(config, K)
