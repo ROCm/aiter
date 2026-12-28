@@ -27,5 +27,8 @@
  },
  "model_configs/qwen3_8_flash_fp4_tuned_fmoe.csv": {
   "a4w4: dispatch declines the row: post-reduction tuned row (cells kept)": 2
+ },
+ "model_configs/step5_fp8_blockscale_tuned_fmoe.csv": {
+  "no path takes the key": 32
  }
 }

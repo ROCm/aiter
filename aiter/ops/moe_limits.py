@@ -26,6 +26,20 @@ def normalize_swiglu_limit(limit):
     return None if limit == 0 or math.isinf(limit) else limit
 
 
+def require_swiglustep_limit(limit: float | None) -> float:
+    """Step clamps after SiLU; unlike the CK override, it has no disabled limit."""
+    if (
+        not isinstance(limit, (int, float))
+        or isinstance(limit, bool)
+        or not math.isfinite(limit)
+        or limit <= 0
+    ):
+        raise ValueError(
+            f"SwigluStep requires a positive finite swiglu_limit, got {limit!r}"
+        )
+    return float(limit)
+
+
 # The clamp of a Swiglu call that sets no limit (None or 0).
 SWIGLU_DEFAULT_LIMIT = 7.0
 
