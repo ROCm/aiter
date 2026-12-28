@@ -136,6 +136,34 @@ def test_matches_unfused(M, N, G, runs, dtype):
     )
 
 
+@pytest.mark.parametrize(
+    "M,N",
+    [
+        (252, 1024),  # below the small-M bucket
+        (253, 513),  # first width after the narrowest bucket
+        (256, 1024),
+        (256, 1025),
+        (257, 2048),  # width-only fallback
+        (256, 3071),
+        (256, 3072),
+        (256, 3073),
+        (256, 4095),
+        (256, 4096),
+        (4096, 2047),  # narrower row
+        (4095, 2048),  # short sequence
+        (4096, 2048),  # first row count in the tuned bucket
+        (16384, 2048),  # last row count in the tuned bucket
+        (16385, 2048),  # width-only fallback
+        (4096, 2049),  # next width bucket
+    ],
+)
+@_requires_config
+def test_row_count_boundaries(M, N):
+    args = make(M, N, 9, torch.bfloat16, "cuda")
+    got = fused_indexed_gated_residual_layernorm_adaln(*args, round_intermediate=True)
+    check(got, reference(*args, round_intermediate=True))
+
+
 @pytest.mark.parametrize("has_weight", [False, True])
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("N", [1536, 5120, 12000])

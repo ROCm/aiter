@@ -1,4 +1,22 @@
 {
+    "N_LEQ_2047": {
+        "BLOCK_M": 1,
+        "BLOCK_N": 2048,
+        "num_warps": 2,
+        "waves_per_eu": 2
+    },
+    "N_LEQ_2048.M_LEQ_4095": {
+        "BLOCK_M": 1,
+        "BLOCK_N": 2048,
+        "num_warps": 2,
+        "waves_per_eu": 2
+    },
+    "N_LEQ_2048.M_LEQ_16384": {
+        "BLOCK_M": 1,
+        "BLOCK_N": 2048,
+        "num_warps": 16,
+        "waves_per_eu": 2
+    },
     "N_LEQ_2048": {
         "BLOCK_M": 1,
         "BLOCK_N": 2048,

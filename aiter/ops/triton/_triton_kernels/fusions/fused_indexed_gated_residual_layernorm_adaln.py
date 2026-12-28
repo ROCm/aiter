@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import triton
 import triton.language as tl
 
@@ -11,6 +13,7 @@ from aiter.ops.triton._triton_kernels.fusions.indexed_table import (
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.config_utils import (
+    USE_LRU_CACHE,
     load_config_json,
     resolve_config_dir,
     select_leq_config,
@@ -34,14 +37,24 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
 )
 
 
-def _get_config(N: int) -> dict:
-    """Launch config for rows of N elements: the first ``N_LEQ_<n>`` bucket that
-    holds N, else ``any``."""
+@functools.lru_cache(maxsize=256 if USE_LRU_CACHE else 0)
+def _select_config(path: str, M: int, N: int) -> tuple[dict, dict]:
+    table = load_config_json(path)
+    return table, select_leq_config(table, axes=("N", "M"), N=N, M=M)
+
+
+def _get_config(M: int, N: int) -> dict:
+    """Select by row width first, then row count within that width bucket."""
     config_dir = resolve_config_dir(
         "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
     )
-    table = load_config_json(f"{config_dir}/DEFAULT.json")
-    return select_leq_config(table, N)
+    path = f"{config_dir}/DEFAULT.json"
+    table, config = _select_config(path, M, N)
+    # Respect explicit reloads of the JSON table and keep caller mutations local.
+    if USE_LRU_CACHE and table is not load_config_json(path):
+        _select_config.cache_clear()
+        _, config = _select_config(path, M, N)
+    return config.copy()
 
 
 @triton.jit
