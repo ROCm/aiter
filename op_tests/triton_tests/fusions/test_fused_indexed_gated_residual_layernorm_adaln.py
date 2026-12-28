@@ -36,7 +36,7 @@ def reference(
     round_intermediate=False,
     rms_norm=False,
 ):
-    """The unfused expression, with h rounded to the output dtype as it is when
+    """The unfused expression, with h rounded to the residual dtype as it is when
     stored between the two steps."""
     gated = x.float()
     if gate is not None:
@@ -99,7 +99,7 @@ def affine(N, dtype, device, seed=1):
 def check(got, want):
     out, h = got
     want_out, want_h = want
-    # h is rounded once to the output dtype in both.
+    # h is rounded once to the residual dtype in both.
     torch.testing.assert_close(h, want_h, atol=0, rtol=0)
     # out differs by the summation order of the statistics and one rounding.
     torch.testing.assert_close(out.float(), want_out.float(), atol=3e-2, rtol=2e-2)
@@ -387,10 +387,11 @@ def make_layer_scale(M, N, dtype, device):
     return residual, x, gate, weight
 
 
-def layer_scale_reference(residual, x, gate, weight, *, rms_norm):
+def layer_scale_reference(residual, x, gate, weight, *, rms_norm, out_dtype=None):
     h = residual + x * gate
     norm = F.rms_norm if rms_norm else F.layer_norm
-    return norm(h, (h.shape[1],), weight, eps=1e-5), h
+    out = norm(h, (h.shape[1],), weight, eps=1e-5)
+    return out.to(out_dtype) if out_dtype is not None else out, h
 
 
 @pytest.mark.parametrize(
@@ -415,6 +416,45 @@ def test_layer_scale(M, N, dtype, rms_norm):
         residual, x, gate, weight=weight, eps=1e-5, rms_norm=rms_norm, h_out=residual
     )
     torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize(
+    "M,N,out_dtype,rms_norm",
+    [(8193, 2048, torch.float16, True), (17, 12000, torch.bfloat16, False)],
+)
+@_requires_config
+def test_layer_scale_narrow_output(M, N, out_dtype, rms_norm):
+    residual, x, gate, weight = make_layer_scale(M, N, torch.float16, "cuda")
+    want, h = layer_scale_reference(
+        residual, x, gate, weight, rms_norm=rms_norm, out_dtype=out_dtype
+    )
+    out, updated = fused_indexed_gated_residual_layernorm_adaln(
+        residual,
+        x,
+        gate,
+        weight=weight,
+        eps=1e-5,
+        rms_norm=rms_norm,
+        out_dtype=out_dtype,
+        h_out=residual,
+    )
+    torch.testing.assert_close(out, want)
+    torch.testing.assert_close(updated, h, atol=2e-5, rtol=2e-5)
+
+
+@_requires_config
+def test_indexed_narrow_output_buffers():
+    args = make(17, 383, 3, torch.float32, "cuda")
+    want, h = reference(*args, round_intermediate=True)
+    # Adjacent buffers share storage. Only the second one uses four bytes per element.
+    storage = torch.empty(17 * 384 * 3, device="cuda", dtype=torch.float16)
+    out = storage[: 17 * 384].view(17, 384)[:, :383]
+    h_out = storage[17 * 384 :].view(torch.float32).view(17, 384)[:, :383]
+    fused_indexed_gated_residual_layernorm_adaln(
+        *args, out=out, h_out=h_out, out_dtype=torch.float16, round_intermediate=True
+    )
+    torch.testing.assert_close(out, want.half())
+    torch.testing.assert_close(h_out, h, atol=2e-5, rtol=2e-5)
 
 
 @pytest.mark.parametrize("rms_norm", [False, True])
