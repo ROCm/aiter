@@ -182,6 +182,20 @@ def dynamic_per_token_quant_fp8_i8(
     rows = x_in.shape[0]
     cols = x_in.shape[1]
     NUM_COL_POW2 = triton.next_power_of_2(cols)
+    if qx.shape[-1] == cols or qx.numel() == rows * cols:
+        # per_token_quant_triton hands in a 2D x with an N-D qx: read the row stride
+        # from a 2D view. A qx of the shape of x_in needs no view.
+        q2d = qx if qx.shape == x_in.shape else qx.view(-1, cols)
+        qx_stride_r, fits = q2d.stride(0), q2d.shape[0] >= rows
+    else:
+        # A qx with another row length has the rows at the row stride of x_in.
+        qx_stride_r = x_in.stride(0)
+        fits = qx.is_contiguous() and (rows - 1) * qx_stride_r + cols <= qx.numel()
+    if not fits:
+        raise ValueError(
+            f"qx of shape {tuple(qx.shape)} and stride {qx.stride()} cannot hold "
+            f"{rows} rows of {cols} elements at row stride {qx_stride_r}"
+        )
     grid = (rows,)
     _dynamic_per_token_quant_fp8_i8_kernel[grid](
         qx,
@@ -189,12 +203,14 @@ def dynamic_per_token_quant_fp8_i8(
         x_in,
         cols,
         x_in.stride(0),
+        qx_stride_r,
         NUM_COL_POW2=NUM_COL_POW2,
         DTYPE_MAX=(
             torch.finfo(qx.dtype).max
             if torch.is_floating_point(qx)
             else torch.iinfo(qx.dtype).max
         ),
+        SAME_ROW_STRIDE=qx_stride_r == x_in.stride(0),
     )
 
     return qx, scale_out
