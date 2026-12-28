@@ -2439,7 +2439,7 @@ def _build_kernel_fp4(
         stride_kv_in: fx.Int32,
         stride_score_in: fx.Int32,
         plan_capacity: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        stream: fx.Stream,
     ):
         # cluster_dims 1,1,1 reads the block index from ttmp9, without the cluster
         # prologue.
@@ -2687,7 +2687,7 @@ def _fp4_kernel_fits(
     FP4 path runs."""
     tensors = (kv_in, score_in, kv_state, score_state, plan_gpu, state_slot_mapping)
     tensors += (ape, rms_weight, cos_2d, sin_2d, kv_cache, cache_scale, block_tables)
-    if any(t.data_ptr() % 16 != 0 for t in tensors):
+    if any(t.device != kv_in.device or t.data_ptr() % 16 != 0 for t in tensors):
         return False
     for rows in (kv_in, score_in):
         # 16-byte row loads; a window spans WINDOW rows from its rebased start.
@@ -2749,7 +2749,7 @@ def _launch_fp4(
         rebase_input=max(input_bytes) > _FP4_NUM_RECORDS,
     )
     if stream is None:
-        stream = torch.cuda.current_stream()
+        stream = torch.cuda.current_stream(kv_in.device)
     _run_compiled(
         launcher,
         _fp4_pointer(plan_gpu, fx.Int32),
