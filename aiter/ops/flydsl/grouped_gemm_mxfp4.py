@@ -251,12 +251,12 @@ def flydsl_grouped_gemm_a8w4_masked(
     # gfx1250 only) holds only the placed layout, so it is always read placed;
     # iod_locality.mode picks the schedule, which a cluster width its domain
     # runs do not hold whole leaves to the stock grid.
-    from .iod_locality import lookup, schedule_fits
+    from .iod_locality import lookup, phase_table, schedule_fits
     from .iod_locality import mode as iod_mode
 
-    loc_phase, b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
+    b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
     iod_loc = 0
-    if loc_phase is not None and schedule_fits(tile_n, cluster_n, loc_group):
+    if b_placed and schedule_fits(tile_n, cluster_n, loc_group):
         iod_loc = iod_mode()
     cluster_m = _select_cluster_m(cluster_m, cluster_n, stage == 1)
     if m_align:
@@ -299,6 +299,19 @@ def flydsl_grouped_gemm_a8w4_masked(
             f"tdm_as_in_prologue={tdm_as_in_prologue}"
         )
     waves_per_tensor_tdm = _select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)
+    if b_placed:
+        # Placed B's unit boxes must keep every owner wave at the fences'
+        # per-stage count; one wave per tensor always does.
+        from .kernels.mxfp4_preshuffle_gfx1250_tdm import placed_tdm_counts_fit
+
+        n_piece = max(1, tile_n // 256) * (tile_k // 128)
+        as_pro = _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)
+        waves_per_tensor_tdm = next(
+            nw
+            for nw in (waves_per_tensor_tdm, 2, 1)
+            if nw <= m_warp * n_warp
+            and placed_tdm_counts_fit(m_warp * n_warp, nw, as_pro, n_piece)
+        )
     loc_sched = 0
     # The schedule is persistent; the EP scatter serves it on every combine
     # wire (a quantized one retires each tile's gather-stores before the next).
@@ -443,7 +456,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
-        ptr_arg(out if loc_phase is None else loc_phase, fx.Int32),
+        ptr_arg(phase_table(w) if b_placed == 2 else out, fx.Int32),
         loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,
