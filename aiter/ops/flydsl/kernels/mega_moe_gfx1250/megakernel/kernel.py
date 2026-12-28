@@ -111,6 +111,7 @@ def make_megakernel(
     ep4=None,
     ep4_predecoded=False,
     m31_prefill=False,
+    m31_decode=False,
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
@@ -497,7 +498,7 @@ def make_megakernel(
     # The 24-expert batched plan fits in one wave. Its narrow W1 tile
     # uses peer close with two 512-wide chunks per reducing wave. Select
     # this collectively from the tile, never from local IOD placement.
-    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
+    SLOT_DECODE = not COMPACT and (m31_decode or EP4 or (BATCH_RESERVE and EPR == 24))
     NARROW_24 = BATCH_RESERVE and EPR == 24 and NT1 == 18
     if SLOT_DECODE and MT_CAP >= 1 << 15:
         raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
@@ -634,6 +635,7 @@ def make_megakernel(
             ("batch", int(BATCH_RESERVE), 0),
             ("n24", int(NARROW_24), 0),
             ("m31p", int(m31_prefill), 0),
+            ("m31d", int(m31_decode), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),

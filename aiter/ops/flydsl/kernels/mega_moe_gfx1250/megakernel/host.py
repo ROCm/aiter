@@ -118,6 +118,11 @@ class MegaKernel:
         )
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
+        if t.get("m31_decode"):
+            # Leave one 64-CTA ticket group free on the 256-CU part.
+            # The full resident grid can stall when another stream runs.
+            # Size all gates and generation counters for the launch grid.
+            self.workers = min(self.workers, 448)
         # Per-call switch for in-process A/B against the staged path. All
         # ranks must flip it together (the paths share no protocol state).
         self.enabled = True
@@ -237,6 +242,7 @@ class MegaKernel:
                 0 if self.layout == "compact" else max(1, int(tokens)),
                 int(n_sh),
                 tile,
+                m31_decode=bool(self.tile.get("m31_decode")),
             ),
             bool(getattr(se, "w_scale_1x32", False)),
         )

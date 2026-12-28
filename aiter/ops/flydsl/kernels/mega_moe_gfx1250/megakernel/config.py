@@ -66,6 +66,7 @@ SLOTS_RECV_PLACED = {
 }
 COMPACT_MAX_TOKENS = 8192
 M31_PREFILL_TOKENS = 16384
+M31_DECODE_TOKENS = 120
 
 # AITER_EP8_RANK_LOAD / AITER_EP16_RANK_LOAD: set identically before sizing the
 # arena, placing weights or constructing a pipeline; never read device counts
@@ -95,18 +96,16 @@ EP4_PREFILL_TOKENS = 8192
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
-def _m31_prefill(config) -> bool:
-    """M3.1 EP2/EP4 with the unplaced FP4 STREAM reader.
+def _m31_plain(config) -> bool:
+    """M3.1 with the unplaced FP4 reader.
 
     Use only collective configuration here. In particular, a rank with
     no local input still serves the same receive bound as its peers.
     """
     geo = config.geometry
     if (
-        config.world_size not in (2, 4)
-        or (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+        (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
         != (6144, 3072, 128, 4)
-        or not COMPACT_MAX_TOKENS <= geo.max_tokens_per_rank <= M31_PREFILL_TOKENS
         or config.combine_quant != "none"
         or (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") != "0"
     ):
@@ -117,6 +116,20 @@ def _m31_prefill(config) -> bool:
         config.recipe.compute.activation == ActivationType.Swiglu
         and _mega_reason(config, COMPACT_TILES[-1][1]) is None
     )
+
+
+def _m31_prefill(config) -> bool:
+    return (
+        config.world_size in (2, 4)
+        and COMPACT_MAX_TOKENS
+        <= config.geometry.max_tokens_per_rank
+        <= M31_PREFILL_TOKENS
+        and _m31_plain(config)
+    )
+
+
+def _m31_decode(config) -> bool:
+    return config.world_size == 8 and _m31_plain(config)
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -495,6 +508,10 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
+    if not placed and max_tokens_per_rank <= M31_DECODE_TOKENS and _m31_decode(config):
+        # With 16 experts per rank, 24 down tiles per expert keep more
+        # CTAs busy than 12 wide tiles. Keep the existing M16/32/64 cuts.
+        tile.update(tile_n2=256, tile_k2=256, num_buffers2=3, m31_decode=True)
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
         if max_tokens_per_rank > 64:
@@ -723,6 +740,11 @@ def slots_variants(config) -> list:
     placed = iod_placement_reason() is not None
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
+    if not placed and _m31_decode(config):
+        # Split the last M64 interval at 120 tokens per rank. The
+        # application can construct one instance for a much larger max.
+        rows = M31_DECODE_TOKENS * config.topk // config.experts_per_rank
+        steps = (*steps[:-1], (rows, 64), steps[-1])
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.

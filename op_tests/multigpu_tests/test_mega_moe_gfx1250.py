@@ -625,6 +625,17 @@ def _check_m31_variants(ctx):
                     check(rows >= 4 * hi, f"EP{world} all routes to one rank")
             other = config(world, 16384, experts=256)
             check(mk.compact_variants(other)[-1][1] < world * 8192, "other recipe")
+            check(
+                not any(t.get("m31_decode") for _, _, t in mk.slots_variants(other)),
+                "wrong decode geometry",
+            )
+        variants = mk.slots_variants(config(8, 16384))
+        check(len(variants) == 4, "EP8 decode interval count")
+        for n, m in ((48, 16), (52, 16), (53, 32), (92, 32), (93, 64), (120, 64)):
+            (t,) = [t for lo, hi, t in variants if lo < n * 8 <= hi]
+            check(t["tile_m"] == m and t.get("m31_decode"), f"EP8 at {n}")
+            check((t["tile_n2"], t["tile_k2"]) == (256, 256), "EP8 GEMM2")
+        check(not variants[-1][2].get("m31_decode"), "EP8 above 120")
     check.settle()
 
 

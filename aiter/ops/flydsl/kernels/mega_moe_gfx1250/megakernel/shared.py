@@ -143,6 +143,8 @@ def shared_set(
     slots_tokens: int = 0,
     experts: int = 1,
     tile: tuple = (),
+    *,
+    m31_decode: bool = False,
 ) -> tuple:
     """(CTAs of the shared set, whether they take shared items by place) for
     a slots step of ``slots_tokens`` tokens (0: not slots) running
@@ -151,6 +153,8 @@ def shared_set(
     plain set of SH_CTAS."""
     ctas, place = SH_CTAS, False
     hi = SH_SLOTS_SET.get((int(hidden), int(inter), int(world)), 0)
+    if m31_decode and experts == 1 and (hidden, inter) == (6144, 3072):
+        hi = int(slots_tokens)
     if 0 < int(slots_tokens) <= hi and len(tile) >= 2:
         items = int(experts) * (2 * int(inter) // int(tile[1]))
         items *= -(-int(slots_tokens) // int(tile[0]))
