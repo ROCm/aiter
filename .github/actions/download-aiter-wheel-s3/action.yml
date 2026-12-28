@@ -1,0 +1,46 @@
+name: Download Aiter Wheel from S3
+
+description: Download an Aiter wheel through a run-scoped S3 manifest.
+
+inputs:
+  manifest-url:
+    description: Public URL to the run-scoped wheel manifest.
+    required: true
+  output-dir:
+    description: Directory where the wheel should be downloaded.
+    required: false
+    default: aiter_wheels
+
+runs:
+  using: composite
+  steps:
+    - name: Download wheel from manifest
+      shell: bash
+      env:
+        MANIFEST_URL: ${{ inputs.manifest-url }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        rm -rf "${OUTPUT_DIR}"
+        mkdir -p "${OUTPUT_DIR}"
+
+        curl -fL --retry 3 --retry-all-errors --retry-delay 10 \
+          --connect-timeout 10 --max-time 60 \
+          -o aiter-wheel-ci-manifest.json "${MANIFEST_URL}"
+
+        mapfile -t wheel_info < <(python3 - <<'PY'
+        import json
+
+        with open("aiter-wheel-ci-manifest.json", encoding="utf-8") as f:
+            manifest = json.load(f)
+        print(manifest["wheel_name"])
+        print(manifest["wheel_url"])
+        PY
+        )
+
+        wheel_name="${wheel_info[0]}"
+        wheel_url="${wheel_info[1]}"
+        curl -fL --retry 3 --retry-all-errors --retry-delay 10 \
+          --connect-timeout 10 --max-time 600 \
+          -o "${OUTPUT_DIR}/${wheel_name}" "${wheel_url}"
+        ls -lh "${OUTPUT_DIR}"

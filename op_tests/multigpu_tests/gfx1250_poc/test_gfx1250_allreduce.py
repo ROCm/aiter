@@ -11,6 +11,21 @@
 #     silently (returns success but produces an unusable handle).
 #
 # This test wraps initialization in a timeout and provides clear diagnostics.
+"""Test gfx1250 (MI450) dedicated allreduce kernel (ar_gfx1250_naive_unroll4).
+
+On another arch the same cases exercise the generic allreduce path.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE TP size, the largest of
+{2, 4} that fits (TP4 on 4+ GPUs), and bf16: every shape at that size, eager.
+``--full`` runs both TP sizes of {2, 4} that fit, in fp16 and bf16. ``-t`` /
+``-d`` name TP sizes / dtypes instead; ``-g true`` captures a CUDA graph.
+
+    python3 test_gfx1250_allreduce.py              # TP4, bf16
+    python3 test_gfx1250_allreduce.py --full       # TP 2, 4 x fp16, bf16
+    python3 test_gfx1250_allreduce.py -t 2 -d fp16 -s 16,7168
+"""
 
 import argparse
 import os
@@ -38,7 +53,12 @@ import torch.distributed as dist
 
 from aiter import dtypes, logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.test_common import checkAllclose, perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    checkAllclose,
+    perftest,
+    resolve_multigpu_args,
+)
 
 set_start_method("spawn", force=True)
 
@@ -257,15 +277,16 @@ l_shape = [
 l_tp_size = [2, 4]
 
 parser = argparse.ArgumentParser(
-    description="Test gfx1250 (MI450) dedicated allreduce kernel"
+    formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
 )
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=["fp16", "bf16"],
-    default=None,
-    help="data type (default: test both fp16 and bf16)",
+# -t/--tp-size, -d/--dtype and --full; read with resolve_multigpu_args.
+add_multigpu_args(
+    parser,
+    tp_choices=l_tp_size,
+    dtypes=l_dtype,
+    default_dtype="bf16",
+    tp_flags=("-t", "--tp-size"),
+    dtype_flags=("-d", "--dtype"),
 )
 parser.add_argument(
     "-s",
@@ -274,14 +295,6 @@ parser.add_argument(
     action="append",
     default=None,
     help="shape (repeatable), e.g. -s 16,7168 -s 32,7168",
-)
-parser.add_argument(
-    "-t",
-    "--tp-size",
-    type=int,
-    choices=[2, 4],
-    default=None,
-    help="tensor parallel size (default: test both 2 and 4)",
 )
 parser.add_argument(
     "-g",
@@ -299,6 +312,9 @@ parser.add_argument(
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
+    bad = [tp for tp in args.tp or () if tp not in l_tp_size]
+    if bad:
+        parser.error(f"-t/--tp-size must be in {l_tp_size}, got {bad}")
 
     if args.check_arch:
         torch.cuda.set_device(0)
@@ -312,18 +328,11 @@ if __name__ == "__main__":
             )
 
     num_gpus = torch.cuda.device_count()
-    if args.dtype is None:
-        test_dtypes = [dtypes.d_dtypes[key] for key in l_dtype]
-    else:
-        test_dtypes = [dtypes.d_dtypes[args.dtype]]
+    test_tp_sizes, test_dtypes = resolve_multigpu_args(args)
     if args.shape is not None:
         test_shapes = args.shape
     else:
         test_shapes = l_shape
-    if args.tp_size is not None:
-        test_tp_sizes = [args.tp_size]
-    else:
-        test_tp_sizes = [tp for tp in l_tp_size if tp <= num_gpus]
 
     if not test_tp_sizes:
         logger.error("Not enough GPUs: need at least 2, have %d", num_gpus)

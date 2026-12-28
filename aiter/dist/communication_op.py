@@ -20,8 +20,7 @@ from typing import Any
 import torch
 import torch.distributed
 
-from aiter.ops.enum import QuantType
-
+from . import ar_rms_quant
 from .parallel_state import (
     get_custom_group,
     get_dp_group,
@@ -30,96 +29,6 @@ from .parallel_state import (
     get_tp_group,
     has_custom_group,
 )
-
-# quant_type aliases -> fused AR+RMSNorm+quant family. Single source of truth,
-# also imported by communicator_cuda.
-_FUSED_AR_RMS_QUANT_ALIASES = {
-    "fp8": "per_token",
-    "fp8_per_token": "per_token",
-    "per-token": "per_token",
-    "per_token": "per_token",
-    "per_token_fp8": "per_token",
-    "fp8_per_group": "per_group",
-    "per-group": "per_group",
-    "per_group": "per_group",
-    "per_group_fp8": "per_group",
-    "per_1x128": "per_group",
-    "fp4": "mxfp4",
-    "fp4_e2m1": "mxfp4",
-    "mx_fp4": "mxfp4",
-    "mxfp4": "mxfp4",
-    "per_1x32": "mxfp4",
-}
-
-
-def _normalize_fused_ar_rms_quant_type(quant_type):
-    if isinstance(quant_type, str):
-        normalized = _FUSED_AR_RMS_QUANT_ALIASES.get(quant_type.lower())
-        if normalized is not None:
-            return normalized
-    else:
-        if quant_type == QuantType.per_Token:
-            return "per_token"
-        if quant_type in (QuantType.per_1x128, getattr(QuantType, "per_128x128", None)):
-            return "per_group"
-        if quant_type == QuantType.per_1x32:
-            return "mxfp4"
-        try:
-            return _normalize_fused_ar_rms_quant_type(QuantType(quant_type))
-        except Exception:  # noqa: BLE001,S110
-            pass
-    raise ValueError(
-        "unsupported fused AR+RMSNorm quant_type="
-        f"{quant_type!r}; expected per_token, per_group/per_1x128, or mxfp4/per_1x32"
-    )
-
-
-# Lookup sets for trace-safe dispatch: `enum == enum` graph-breaks Dynamo, so
-# match on int `.value` / string membership instead.
-_PER_GROUP_QUANT_ALIASES = frozenset(
-    k for k, v in _FUSED_AR_RMS_QUANT_ALIASES.items() if v == "per_group"
-)
-_PER_GROUP_QUANT_VALUES = frozenset(
-    q.value
-    for q in (
-        getattr(QuantType, "per_1x128", None),
-        getattr(QuantType, "per_128x128", None),
-    )
-    if q is not None
-)
-_PER_TOKEN_QUANT_VALUES = frozenset(
-    q.value for q in (getattr(QuantType, "per_Token", None),) if q is not None
-)
-_MXFP4_QUANT_VALUES = frozenset(
-    q.value for q in (getattr(QuantType, "per_1x32", None),) if q is not None
-)
-
-
-def _is_per_group_quant(quant_type):
-    if isinstance(quant_type, str):
-        return quant_type.lower() in _PER_GROUP_QUANT_ALIASES
-    return getattr(quant_type, "value", quant_type) in _PER_GROUP_QUANT_VALUES
-
-
-def _canonical_fused_ar_rms_quant_type(quant_type):
-    """Trace-safe canonical string ("per_token"/"per_group"/"mxfp4").
-
-    Reduces the pybind enum via int ``.value`` (never ``enum == enum``, which
-    graph-breaks Dynamo) so downstream string guards match under torch.compile.
-    """
-    if isinstance(quant_type, str):
-        return _normalize_fused_ar_rms_quant_type(quant_type)
-    v = getattr(quant_type, "value", quant_type)
-    if v in _PER_GROUP_QUANT_VALUES:
-        return "per_group"
-    if v in _PER_TOKEN_QUANT_VALUES:
-        return "per_token"
-    if v in _MXFP4_QUANT_VALUES:
-        return "mxfp4"
-    raise ValueError(
-        "unsupported fused AR+RMSNorm quant_type="
-        f"{quant_type!r}; expected per_token, per_group/per_1x128, or mxfp4/per_1x32"
-    )
 
 
 def _assert_no_custom_group(op_name: str):
@@ -150,6 +59,22 @@ def tensor_model_parallel_all_reduce(
     """All-reduce the input tensor across model parallel group."""
     _assert_no_custom_group("tensor_model_parallel_all_reduce")
     return get_tp_group().all_reduce(input_, use_new, open_fp8_quant, prefill_support)
+
+
+def tensor_model_parallel_all_reduce_add(
+    input_: torch.Tensor,
+    other: torch.Tensor,
+    use_new: bool = True,
+    open_fp8_quant: bool = False,
+    prefill_support: bool = False,
+) -> torch.Tensor:
+    """All-reduce input_ + other across the model parallel group: the sum over
+    ranks of each rank's input_ + other, with the add fused into the all-reduce
+    where the device communicator can."""
+    _assert_no_custom_group("tensor_model_parallel_all_reduce_add")
+    return get_tp_group().all_reduce_add(
+        input_, other, use_new, open_fp8_quant, prefill_support
+    )
 
 
 def tensor_model_parallel_fused_allreduce_rmsnorm(
@@ -185,13 +110,23 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     transpose_scale: bool = False,
     gemma_norm: bool = False,
     hadamard_rotate: bool = False,
+    quant_dtype: torch.dtype | None = None,
 ):
     """Fused tensor-parallel all-reduce + RMSNorm + quantization.
 
-    ``quant_type`` selects the quantization epilogue:
-    ``"per_token"`` for existing FP8 per-token quantization,
-    ``"per_group"`` / ``"per_1x128"`` for FP8 per-group quantization, and
-    ``"mxfp4"`` / ``"per_1x32"`` for MXFP4 quantization.
+    The epilogue is the pair (``quant_type``, ``quant_dtype``): ``quant_type``
+    is the quant block, a ``QuantType`` or its name, and ``quant_dtype`` the
+    element type (``aiter.dtypes.fp8`` or ``fp4x2``):
+
+    - ``per_Token`` / ``"per_token"`` with FP8: one fp32 scale per token;
+    - ``per_1x128`` / ``"per_group"`` with FP8: one fp32 scale per ``group_size``
+      values;
+    - ``per_1x32`` with FP4 (MXFP4) or FP8 (MXFP8): one E8M0 scale per 32
+      values, row-major ``(tokens, hidden // 32)``.
+
+    ``quant_dtype=None`` keeps what ``quant_type`` meant before it: FP4 for
+    ``per_1x32``, FP8 otherwise. A format name gives both: ``"mxfp4"``,
+    ``"mxfp8"``, ``"fp8"`` (per-token). Other pairs raise ``ValueError``.
 
     ``group_size`` is the per-group quantization block size (per-group only).
 
@@ -209,13 +144,13 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
 
     # Enum -> string up front (trace-safe) so downstream string guards match
     # under torch.compile instead of falling to the untraced pybind path.
-    quant_type = _canonical_fused_ar_rms_quant_type(quant_type)
+    quant_type = ar_rms_quant.canonical_quant_type(quant_type, quant_dtype)
     if hadamard_rotate and quant_type != "mxfp4":
         raise ValueError("hadamard_rotate is MXFP4-only")
 
     # Per-group has its own traceable torch.library method; the generic path would
     # hit raw pybind and graph-break.
-    if _is_per_group_quant(quant_type):
+    if ar_rms_quant.is_per_group_quant(quant_type):
         return get_tp_group().fused_allreduce_rmsnorm_quant_per_group(
             input_,
             residual_inp_,
@@ -328,6 +263,24 @@ def tensor_model_parallel_all_gather(
     return get_tp_group().all_gather(input_, use_custom, dim)
 
 
+def tensor_model_parallel_all_to_all(
+    input_: torch.Tensor,
+    scatter_dim: int = 0,
+    gather_dim: int = -1,
+    scales: torch.Tensor | None = None,
+    use_custom: bool = True,
+    registered: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """All-to-all across the model parallel group: split `input_` into
+    world_size equal chunks along `scatter_dim`, send chunk j to rank j and
+    concatenate the chunks received from ranks 0..W-1 along `gather_dim`.
+    See `GroupCoordinator.all_to_all`."""
+    _assert_no_custom_group("tensor_model_parallel_all_to_all")
+    return get_tp_group().all_to_all(
+        input_, scatter_dim, gather_dim, scales, use_custom, registered
+    )
+
+
 def tensor_model_parallel_gather(
     input_: torch.Tensor, dst: int = 0, dim: int = -1
 ) -> torch.Tensor | None:
@@ -364,6 +317,22 @@ def expert_parallel_all_gather(
     """All-gather the input tensor across expert parallel group."""
     _assert_no_custom_group("expert_parallel_all_gather")
     return get_ep_group().all_gather(input_, use_custom, dim)
+
+
+def expert_parallel_all_to_all(
+    input_: torch.Tensor,
+    scatter_dim: int = 0,
+    gather_dim: int = -1,
+    scales: torch.Tensor | None = None,
+    use_custom: bool = True,
+    registered: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """All-to-all across the expert parallel group (tensor contract in
+    `GroupCoordinator.all_to_all`)."""
+    _assert_no_custom_group("expert_parallel_all_to_all")
+    return get_ep_group().all_to_all(
+        input_, scatter_dim, gather_dim, scales, use_custom, registered
+    )
 
 
 def expert_parallel_reduce_scatter(
@@ -558,3 +527,26 @@ def custom_reduce_scatter(
     """
     _assert_has_custom_group()
     return get_custom_group(group).reduce_scatter_tensor(input_, use_custom, dim)
+
+
+def custom_all_to_all(
+    input_: torch.Tensor,
+    scatter_dim: int = 0,
+    gather_dim: int = -1,
+    scales: torch.Tensor | None = None,
+    use_custom: bool = True,
+    registered: bool = False,
+    group: str | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """All-to-all across the user-specified custom group (tensor contract in
+    `GroupCoordinator.all_to_all`).
+
+    Args:
+        group: Name of the custom group. When only one custom group is
+            initialized this can be omitted. When multiple groups exist,
+            pass the group name to select which one to use.
+    """
+    _assert_has_custom_group()
+    return get_custom_group(group).all_to_all(
+        input_, scatter_dim, gather_dim, scales, use_custom, registered
+    )
