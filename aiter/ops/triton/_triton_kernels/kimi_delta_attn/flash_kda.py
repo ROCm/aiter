@@ -44,8 +44,11 @@ Restrictions (the caller is expected to check these and fall back):
       intra kernel, so it answers that request by a different route and has no
       unpivoted mode to offer a caller who declined it.
     * Forward only, and no intermediates for a backward pass.
-    * Paged ``state_cache`` is FlashKDA-only, V-first, and is not packed:
-      each slot is dense ``[H, V, K]`` while ``stride(0)`` may be padded.
+
+A paged ``state_cache`` is served on both routes of ``chunk_delta_attn_fwd``
+(here in place, off FlashKDA by gathering and writing back); both check the
+call with `_check_paged_call`. It is V-first and not packed: each slot is
+dense ``[H, V, K]`` while ``stride(0)`` may be padded.
 """
 
 import contextlib
@@ -971,6 +974,12 @@ def _published_gluon_schedule(name: str) -> triton.Config | None:
     return None if cfg is _UNPUBLISHED else cfg
 
 
+def _packed_gluon_schedule(kernel: str) -> triton.Config | None:
+    if _IS_GFX1250_FAMILY and kernel == "k2_c_gluon":
+        return _published_gluon_schedule(f"{kernel}_packed")
+    return None
+
+
 @functools.cache
 def _k2_gluon_schedule(
     W: int, num_segs: int, H: int, kernel: str = "k2_ab_fused_gluon", wide: bool = False
@@ -988,7 +997,7 @@ def _k2_gluon_schedule(
             and blocks >= cfg.kwargs["MIN_BLOCKS_PER_CU"] * cus
         )
 
-    packed = _published_gluon_schedule(f"{kernel}_packed")
+    packed = _packed_gluon_schedule(kernel)
     if packed is not None and fills(packed):
         return packed
     cfg = chunk_delta_attn_tuned_config(
@@ -1076,7 +1085,7 @@ def _choose_chunks_per_seg(n_chunks_max, n_seqs, H, V, nchs=None, one_wave=True)
     if override:
         val = int(override)
         return n_chunks_max if val <= 0 else val
-    wide = _published_gluon_schedule("k2_c_gluon_packed") if nchs is not None else None
+    wide = _packed_gluon_schedule("k2_c_gluon") if nchs is not None else None
     blocks = n_seqs * H * max(1, V // (wide.kwargs["BW"] if wide else 32))
     cus = get_num_sms()
     # There has to be idle capacity to absorb the extra passes, unless the longest
@@ -1450,6 +1459,68 @@ def _check_paged_state_cache(
         raise ValueError(f"state_indices and has_initial_state must have N={N} entries")
 
 
+def _check_paged_call(
+    q: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    out: torch.Tensor | None,
+    state_cache: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+) -> None:
+    """The ``out`` / paged ``state_cache`` contract every route serves, checked
+    before anything is written: ``out`` on ``q``'s device, contiguous and
+    shaped like ``v``; a cache, its ``state_indices`` and ``has_initial_state``
+    on ``q``'s device; a cache replaces ``initial_state``, comes with ``state_indices``,
+    ``has_initial_state`` and ``out``, is V-first, and has the layout
+    `_check_paged_state_cache` takes."""
+
+    def on_q(name, tensor):
+        if tensor is not None and tensor.device != q.device:
+            raise ValueError(f"{name} must be on {q.device}, got {tensor.device}")
+
+    on_q("out", out)
+    if out is not None:
+        if out.shape != v.shape:
+            raise ValueError(
+                f"out shape {tuple(out.shape)} does not match v {tuple(v.shape)}"
+            )
+        # K2 stores through packed [B, T, H, V] strides, and `out` is exempt
+        # from `input_guard` so the caller's buffer is what gets written. A
+        # strided view would need either its own strides in the kernel or a
+        # copy afterwards, and the point of taking `out` is to avoid the copy.
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
+    if state_cache is None:
+        return
+    for name, tensor in (
+        ("state_cache", state_cache),
+        ("state_indices", state_indices),
+        ("has_initial_state", has_initial_state),
+    ):
+        on_q(name, tensor)
+    if initial_state is not None:
+        raise ValueError("state_cache replaces initial_state")
+    if state_indices is None or has_initial_state is None:
+        raise ValueError("state_cache needs state_indices and has_initial_state")
+    if not state_v_first:
+        raise ValueError("paged state_cache is V-first")
+    if out is None:
+        raise ValueError("paged state_cache needs an explicit out buffer")
+    _check_paged_state_cache(
+        state_cache,
+        state_indices,
+        has_initial_state,
+        N=q.shape[0] if cu_seqlens is None else cu_seqlens.numel() - 1,
+        H=v.shape[2],
+        V=v.shape[-1],
+        K=q.shape[-1],
+    )
+
+
 @input_guard(
     skip=(
         "q",
@@ -1528,8 +1599,11 @@ def flash_kda_fwd(
                             writes the final state back to the same row.
         state_indices:      Int32 ``[N]`` cache row per sequence, each in
                             ``[0, slots)``. Not range-checked: that would
-                            need a host sync per call.
-        has_initial_state:  Bool ``[N]``; false starts that sequence from zero.
+                            need a host sync per call. A pad (``-1``) or
+                            out-of-range row may overwrite memory outside
+                            ``state_cache``.
+        has_initial_state:  Bool or integer ``[N]``; nonzero reads the slot, zero
+                            starts that sequence from zero.
         out_gate:           Optional ``[B, T, H, V]`` gate of the fused output
                             norm ``o = rmsnorm(o) * norm_weight * sigmoid(out_gate)``
                             (RMS over V, fp32 math). Head and element strides
@@ -1543,7 +1617,8 @@ def flash_kda_fwd(
         checkpoint_offsets: Integer ``[N]``: snapshot each sequence's state after
                             this many of its tokens. ``0``, an offset that is
                             not a multiple of ``C``, or one not less than the
-                            sequence length writes nothing. gfx950 Gluon only.
+                            sequence length writes nothing. gfx950 or gfx1250
+                            Gluon only.
         checkpoint_state_indices: Integer ``[N]`` destination row per sequence
                             (default: row ``n``); a negative row writes nothing.
         cu_seqlens_cpu:     CPU copy of ``cu_seqlens``: the plan is built from it,
@@ -1565,26 +1640,17 @@ def flash_kda_fwd(
         _capture_id(stream) if torch.cuda.is_current_stream_capturing() else None,
     )
     paged = state_cache is not None
-    if paged:
-        if initial_state is not None:
-            raise ValueError("state_cache replaces initial_state")
-        if state_indices is None or has_initial_state is None:
-            raise ValueError("state_cache needs state_indices and has_initial_state")
-        if not state_v_first:
-            raise ValueError("paged state_cache is V-first")
-        if out is None:
-            raise ValueError("paged state_cache needs an explicit out buffer")
-    if out is not None:
-        if out.shape != v.shape:
-            raise ValueError(
-                f"out shape {tuple(out.shape)} does not match v {tuple(v.shape)}"
-            )
-        # K2 stores through packed [B, T, H, V] strides, and `out` is exempt
-        # from `input_guard` so the caller's buffer is what gets written. A
-        # strided view would need either its own strides in the kernel or a
-        # copy afterwards, and the point of taking `out` is to avoid the copy.
-        if not out.is_contiguous():
-            raise ValueError("out must be contiguous")
+    _check_paged_call(
+        q,
+        v,
+        out=out,
+        state_cache=state_cache,
+        state_indices=state_indices,
+        has_initial_state=has_initial_state,
+        initial_state=initial_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+    )
 
     norm = out_gate is not None
     if norm:
@@ -1682,16 +1748,6 @@ def flash_kda_fwd(
     if checkpoint_offsets is not None:
         _check_checkpoints(
             checkpoint_state, checkpoint_offsets, checkpoint_state_indices, N, H, V, K
-        )
-    if paged:
-        _check_paged_state_cache(
-            state_cache,
-            state_indices,
-            has_initial_state,
-            N=N,
-            H=H,
-            V=V,
-            K=K,
         )
 
     if host_tiles is not None:
@@ -1947,11 +2003,11 @@ def flash_kda_fwd(
     if max_segs > 1:
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
         # parallel across segments. Neither writes outputs.
-        # The Gluon scan takes bf16 b and fp8 A.
+        # The gfx950 Gluon pass A stores A_seg - I, and its scan adds the I back
+        # in fp32: on heads that barely decay A_seg stays near I.
         b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
-        A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
-        A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
+        A_seg = scratch("A_seg", (num_segs, H, K, K), torch.bfloat16)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:
             seg_ids = _scanned_segs(seg_lens, dev, scope)
             sched = _k2_gluon_schedule(V, seg_ids.numel(), H)
@@ -2096,7 +2152,9 @@ def flash_kda_fwd(
                     tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
                 n_fl = rmax * (num_segs + N) * H * (V // bv) * sched.num_warps
                 sflags, ep = _epoch_buf("scf", dev, n_fl, torch.int32, scope)
-                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.bfloat16)
+                # fp32: pass C rebuilds a call's final state from it, so bf16 would
+                # round the state once per call of a chunked prefill.
+                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.float32)
                 arch_args["scf"] = {
                     "tab": tab,
                     "RMAX": rmax,

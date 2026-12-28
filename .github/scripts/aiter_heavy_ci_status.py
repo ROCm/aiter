@@ -23,6 +23,8 @@ from typing import Any
 from run_ci_label_gate import evaluate_run_ci_label
 
 CONTEXT = "Aiter Heavy CI Status"
+# Heavy CI waits for a maintainer: pr_self_review.py reads this prefix.
+RUN_CI_WAIT = "Waiting for authorized run-ci label"
 AITER_TEST_WORKFLOW = "Aiter Test"
 AITER_TEST_GATE_JOB = "Aiter Test Gate"
 TRITON_TEST_WORKFLOW = "Triton Test"
@@ -30,23 +32,29 @@ TRITON_TEST_RESULT_JOB = "Triton Test Results"
 HEAVY_SUCCESS_JOB_NAMES = {"Standard Test Results"}
 HEAVY_SUCCESS_JOB_PREFIXES = (
     "build_aiter_wheels",
+    "Build Aiter wheel",
     "Standard Tests (1 GPU)",
     "Multi-GPU Tests (8 GPU)",
 )
 TRITON_LABELS = {"ci:triton-300x", "ci:triton-355"}
 TRITON_PATH_PREFIXES = (
+    "aiter/aot/triton/",
     "aiter/ops/triton/",
+    "aiter/utility/triton/",
     "op_tests/triton_tests/",
     "op_tests/op_benchmarks/triton/",
 )
 TRITON_PATHS = {
     ".github/requirements/triton-test.txt",
+    ".github/split-test-times/triton.tsv",
     ".github/scripts/build_aiter_triton.sh",
     ".github/scripts/download_triton_wheel.sh",
+    ".github/scripts/ensure_zstd.sh",
     ".github/scripts/install_triton.sh",
     ".github/scripts/select_triton_tests.py",
     ".github/scripts/split_tests.sh",
     ".github/scripts/verify_triton_pin.py",
+    ".github/workflows/ci-config.yaml",
     ".github/workflows/prepare-triton-wheel.yaml",
     ".github/workflows/triton-test.yaml",
 }
@@ -286,6 +294,13 @@ def evaluate_triton_runs(
 def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     pr = api.request(f"pulls/{number}")
     files = api.pages(f"pulls/{number}/files")
+    return evaluate_pull(api, number, pr, files)
+
+
+def evaluate_pull(
+    api: GitHub, number: int, pr: dict[str, Any], files: list[dict[str, Any]]
+) -> tuple[str, str, str, str]:
+    """The status of a pull request the caller already read, with its files."""
     paths = [item.get("filename") or "" for item in files]
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
     pr_url = pr.get("html_url") or ""
@@ -311,7 +326,7 @@ def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     if not label_gate.authorized:
         return (
             "pending",
-            f"Waiting for authorized run-ci label ({label_gate.reason})",
+            f"{RUN_CI_WAIT} ({label_gate.reason})",
             pr_url,
             head_sha,
         )
@@ -357,18 +372,19 @@ def post_status(
 ) -> None:
     statuses = api.request(f"commits/{sha}/statuses?per_page=100")
     description = description[:140]
-    existing = next(
-        (
-            status
-            for status in statuses
-            if status.get("context") == CONTEXT
-            and status.get("state") == state
-            and status.get("description") == description
-            and status.get("target_url") == target_url
-        ),
-        None,
+    # The API lists statuses newest first, and only the newest one for a context
+    # counts. Skip the write only when that one already says the same thing: an
+    # identical older status (e.g. a success later overwritten by pending) must
+    # not stop the head from being set back to it.
+    latest = next(
+        (status for status in statuses if status.get("context") == CONTEXT), None
     )
-    if existing:
+    if (
+        latest
+        and latest.get("state") == state
+        and latest.get("description") == description
+        and latest.get("target_url") == target_url
+    ):
         return
     api.request(
         f"statuses/{sha}",

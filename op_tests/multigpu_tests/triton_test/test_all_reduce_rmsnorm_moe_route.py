@@ -1,6 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+"""Multi-GPU correctness of the fused all-reduce + RMSNorm + MoE routing (Triton).
+
+Arguments (script; pytest runs world sizes 2, 4 and 8, every check):
+  default  one world size, the largest of 2, 4 and 8 that fits (8 with 8 GPUs),
+           and the first shape of SHAPES only, every token count of it: one
+           process group (what CI runs).
+  --full   every world size of 2, 4 and 8 that fits, one process group each: at
+           2 and 4 ranks every shape and the time-out, scale, routing-edge and
+           max-token checks; at 8 ranks the first shape and the time-out check
+           (each kernel variant compiles on every rank).
+  -t given explicitly overrides the world sizes. Skips off gfx950.
+  Example:
+    python3 op_tests/multigpu_tests/triton_test/test_all_reduce_rmsnorm_moe_route.py \\
+        -t 2 4
+"""
+
 import argparse
 import multiprocessing as mp
 
@@ -18,7 +34,11 @@ from aiter.ops.triton.comms.fused.all_reduce_rmsnorm_moe_route import (
     fused_all_reduce_rmsnorm_moe_route,
 )
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.test_common import ensure_spawn_method
+from aiter.test_common import (
+    add_multigpu_args,
+    ensure_spawn_method,
+    resolve_multigpu_args,
+)
 
 WORLD_SIZES = [2, 4, 8]
 EPS = 1e-6
@@ -692,21 +712,23 @@ def _check_max_tokens(rank, device, tp, failures):
             comm.close()
 
 
-def _worker(rank, world_size, init_method):
+def _worker(rank, world_size, init_method, full):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     aiter.init_dist_env(world_size, rank, distributed_init_method=init_method)
     tp = get_tp_group()
     failures = []
-    # 8 ranks run only the first shape and the time-out check, which launches its kernel.
-    # Each other kernel variant compiles on all 8 ranks, which takes most of the CI time.
-    # 2 and 4 ranks run all checks.
-    full = world_size < 8
+    # Without full (CI): the first shape only. With full, 8 ranks run only the first
+    # shape and the time-out check, which launches its kernel: each other kernel
+    # variant compiles on all 8 ranks, which takes most of the time. 2 and 4 ranks
+    # run all checks.
+    every = full and world_size < 8
     try:
-        for shape in SHAPES if full else SHAPES[:1]:
+        for shape in SHAPES if every else SHAPES[:1]:
             _check_shape(rank, device, tp, shape, failures)
-        _check_timeout(rank, device, tp, failures)
         if full:
+            _check_timeout(rank, device, tp, failures)
+        if every:
             _check_scales(rank, device, tp, failures)
             _check_routing_edges(rank, device, tp, failures)
             _check_max_tokens(rank, device, tp, failures)
@@ -716,14 +738,14 @@ def _worker(rank, world_size, init_method):
 
 
 @pytest.mark.parametrize("world_size", WORLD_SIZES)
-def test_all_reduce_rmsnorm_moe_route(world_size):
+def test_all_reduce_rmsnorm_moe_route(world_size, full=True):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size} GPUs")
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=world_size) as pool:
         results = [
-            pool.apply_async(_worker, (rank, world_size, init_method))
+            pool.apply_async(_worker, (rank, world_size, init_method, full))
             for rank in range(world_size)
         ]
         failures = [f for r in results for f in r.get(timeout=1800)]
@@ -731,20 +753,21 @@ def test_all_reduce_rmsnorm_moe_route(world_size):
 
 
 if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "-t",
-        "--world-size",
-        type=int,
-        nargs="+",
-        default=[w for w in WORLD_SIZES if w <= torch.cuda.device_count()],
-        choices=WORLD_SIZES,
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add_multigpu_args(
+        parser,
+        tp_choices=WORLD_SIZES,
+        dtypes=None,
+        tp_flags=("-t", "--world-size"),
     )
     args = parser.parse_args()
-    if SKIP or not args.world_size:
+    tps, _ = resolve_multigpu_args(args)
+    if SKIP or not tps:
         logger.warning("test_all_reduce_rmsnorm_moe_route skipped: needs gfx950 GPUs")
-    for world_size in [] if SKIP else args.world_size:
-        test_all_reduce_rmsnorm_moe_route(world_size)
+    for world_size in [] if SKIP else tps:
+        test_all_reduce_rmsnorm_moe_route(world_size, full=args.full)
         logger.info(
             "test_all_reduce_rmsnorm_moe_route: world size %d passed", world_size
         )
