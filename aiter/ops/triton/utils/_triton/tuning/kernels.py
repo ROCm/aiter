@@ -433,7 +433,8 @@ def gemm_a16w16_persistent(shape, backend):
     return make_case, should_skip
 
 
-@kernel("GEMM-A16W16-ATOMIC", backend_kwarg=False)
+# The benchmark accumulates into an fp32 output.
+@kernel("GEMM-A16W16-ATOMIC", hbm_bits=(16, 16, 32), backend_kwarg=False)
 def gemm_a16w16_atomic(shape, backend):
     M, N, K = shape["M"], shape["N"], shape["K"]
     make_case = bench_case("bench_gemm_a16w16", M, N, K, "TN", backend, atomic=True)
