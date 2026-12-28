@@ -580,6 +580,54 @@ def _check_vmm_bound(ctx):
         check.settle()
 
 
+def _check_m31_variants(ctx):
+    """Check collective receive bounds without allocating full M3.1 weights."""
+    from unittest.mock import patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import (
+        MegaMoEConfig,
+        MegaMoEGeometry,
+        MegaMoERecipe,
+    )
+
+    check = _Checks("M3.1 receive bounds")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+
+    def config(world, limit, experts=128):
+        geo = MegaMoEGeometry(ctx.rank % world, world, 6144, 3072, experts, 4, limit)
+        return MegaMoEConfig(recipe, geo)
+
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="0"):
+        for world in (2, 4):
+            for limit in (8191, 8192, 16384, 16385):
+                cfg = config(world, limit)
+                variants = mk.compact_variants(cfg)
+                lo = mk.slots_recv_cap(cfg)
+                for start, end, _, _ in variants:
+                    check(start == lo < end, f"discontinuous EP{world} interval {lo}")
+                    lo = end
+                end = world * limit if limit <= 16384 else world * 8192 - 1
+                check(lo == end, f"EP{world} limit {limit}: {lo} != {end}")
+                if limit == 16384:
+                    _, hi, tile, ctas = variants[-1]
+                    check(tile.get("m31_prefill"), f"EP{world} missed large tile")
+                    check(mk.stream_reason(cfg, tile, ctas) is None, "STREAM")
+                    rows = mk.compact_caps(cfg, hi, tile["tile_m"])
+                    check(rows >= 4 * hi, f"EP{world} all routes to one rank")
+            other = config(world, 16384, experts=256)
+            check(mk.compact_variants(other)[-1][1] < world * 8192, "other recipe")
+    check.settle()
+
+
 CHECKS = (
     _check_pairings,
     _check_rejected_before_alloc,
@@ -591,6 +639,7 @@ CHECKS = (
     _check_a1_scale_refused,
     _check_m_tile,
     _check_vmm_bound,
+    _check_m31_variants,
 )
 
 

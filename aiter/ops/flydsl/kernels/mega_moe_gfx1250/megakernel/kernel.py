@@ -110,6 +110,7 @@ def make_megakernel(
     seg_cols=4,
     ep4=None,
     ep4_predecoded=False,
+    m31_prefill=False,
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
@@ -515,6 +516,9 @@ def make_megakernel(
     # EP16 retains the ordinary full-height GEMMs, single-chunk LDS decoder
     # and all-peer close. Its helper is the 25th packed endpoint.
     HALF = EP4 and STREAM and not IS_EP16
+    # Pack each 16-row by K32 slab once in GEMM1 so GEMM2 can read it
+    # directly. MiniMax keeps the full-height tasks and the ordinary queues.
+    PREPACK_A2 = HALF or m31_prefill
     EP8_OPT = int(os.environ.get("AITER_EP8_OPT", "2")) if IS_EP8 else 0
     SPLIT = (IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 1)) and STREAM and TM == 128
     SPLIT_EPLB = IS_EP4 or IS_EP16 or (IS_EP8 and EP8_OPT >= 2)
@@ -629,6 +633,7 @@ def make_megakernel(
             ("e8o", EP8_OPT, 0),
             ("batch", int(BATCH_RESERVE), 0),
             ("n24", int(NARROW_24), 0),
+            ("m31p", int(m31_prefill), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -648,6 +653,7 @@ def make_megakernel(
     static = KCtx(
         GROUP_RESERVE=GROUP_RESERVE,
         BATCH_RESERVE=BATCH_RESERVE,
+        M31_PREFILL=m31_prefill,
         SLOT_DECODE=SLOT_DECODE,
         PHASE=PHASE,
         HALF=HALF,
@@ -824,7 +830,7 @@ def make_megakernel(
                 c_cache_modifier=SCOPE_DEV,
                 **_placed_kw(b_placed1, loc_group1),
                 ep4_phase=2 if PHASE and SPLIT else int(PHASE),
-                out_preshuffled=int(HALF),
+                out_preshuffled=int(PREPACK_A2),
                 **dict(common, tdm_b_th=TH1, mma_m_groups=mv1),
             )
             second = build_gemm_a8w4_tdm_task(
@@ -862,7 +868,7 @@ def make_megakernel(
                     lds_soa_load_interleave=int(lds_interleave2),
                     tdm_b_th=TH2,
                     mma_m_groups=mv2,
-                    a_preshuffled=int(HALF),
+                    a_preshuffled=int(PREPACK_A2),
                 ),
             )
             return first, second

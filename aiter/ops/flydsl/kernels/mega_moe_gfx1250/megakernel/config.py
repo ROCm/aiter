@@ -25,8 +25,8 @@ from .protocol import (
 
 #: AITER_MEGAKERNEL=1 runs steps whose receive bound is at most SLOTS_RECV
 #: tokens on slots and larger steps below COMPACT_MAX_TOKENS per rank on
-#: compact; larger steps run the staged path except for eligible DSV4.1 Flash
-#: instances (see compact_variants).
+#: compact; eligible DSV4.1 Flash and MiniMax-M3.1 instances extend that
+#: range (see compact_variants). Larger steps run the staged path.
 #: A step's size is its receive
 #: bound per rank (``recv_token_bound``, else ``world * max_tokens_per_rank``),
 #: the same on every rank, so every rank picks the same path. The caps are
@@ -65,6 +65,7 @@ SLOTS_RECV_PLACED = {
     None: 1024,
 }
 COMPACT_MAX_TOKENS = 8192
+M31_PREFILL_TOKENS = 16384
 
 # AITER_EP8_RANK_LOAD / AITER_EP16_RANK_LOAD: set identically before sizing the
 # arena, placing weights or constructing a pipeline; never read device counts
@@ -92,6 +93,30 @@ EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 EP4_PLACED_SLOTS_TOKENS = 512
 EP4_PREFILL_TOKENS = 8192
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
+
+
+def _m31_prefill(config) -> bool:
+    """M3.1 EP2/EP4 with the unplaced FP4 STREAM reader.
+
+    Use only collective configuration here. In particular, a rank with
+    no local input still serves the same receive bound as its peers.
+    """
+    geo = config.geometry
+    if (
+        config.world_size not in (2, 4)
+        or (config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+        != (6144, 3072, 128, 4)
+        or not COMPACT_MAX_TOKENS <= geo.max_tokens_per_rank <= M31_PREFILL_TOKENS
+        or config.combine_quant != "none"
+        or (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") != "0"
+    ):
+        return False
+    from aiter import ActivationType
+
+    return (
+        config.recipe.compute.activation == ActivationType.Swiglu
+        and _mega_reason(config, COMPACT_TILES[-1][1]) is None
+    )
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -822,8 +847,9 @@ def compact_variants(config) -> list:
     """(recv_lo, recv_hi, tile, CTAs per CU) of each compact kernel: the rows
     of COMPACT_TILES cut to the receive bounds compact serves, from past
     slots' (or 0) to below COMPACT_MAX_TOKENS per rank, or through
-    EP4_MAX_TOKENS for eligible DSV4.1 instances. A step runs the kernel
-    whose (recv_lo, recv_hi] holds its bound."""
+    EP4_MAX_TOKENS for eligible DSV4.1 instances and M31_PREFILL_TOKENS
+    for M3.1 EP2/EP4. A step runs the kernel whose (recv_lo, recv_hi]
+    holds its bound."""
     from ..s1f_ctl import iod_placement_reason
 
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
@@ -835,9 +861,13 @@ def compact_variants(config) -> list:
     # instance with ordinary STREAM even without a specialized protocol
     # (EP2 or a smaller expert set), keeping helper selection separate.
     placed = iod_placement_reason() is not None
+    m31 = not placed and _m31_prefill(config)
+    # M3.1 X1 counts one source's rows per expert (<= 16384). The plan
+    # keeps 32-bit totals, including the EP4 all-to-one count 65536.
     if (
         ep4
         or ep8
+        or m31
         or (placed and dsv_stream)
         or (placed and config.world_size in (2, 4) and _dsv_stream_compatible(config))
     ):
@@ -868,6 +898,8 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
+        if m31:
+            out[-1][2]["m31_prefill"] = True
     if ep4 or ep8:
         layout = "iod" if placed else "plain"
         for _, _, tile, ctas in out:

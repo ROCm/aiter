@@ -1116,7 +1116,11 @@ def gemm_queue(kc, n_mt):
 
     n1 = fx.Int32(N1)
     n2 = fx.Int32(H)
-    rows_cap = i32_rows
+    # For M3.1 STREAM the A2 scale resource spans the variant's entire
+    # allocation. Keep the dynamic receive bound in dispatch and the
+    # per-tile valid rows in the plan. A runtime-sized scale descriptor
+    # can discard valid GEMM1 byte stores on gfx1250 at 16K tokens.
+    rows_cap = fx.Int32(kc.CAP) if kc.M31_PREFILL else i32_rows
 
     total_units = n_mt * fx.Int32(NT2) + fx.Int32(1)
 
