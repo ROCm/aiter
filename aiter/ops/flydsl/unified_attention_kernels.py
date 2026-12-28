@@ -2069,7 +2069,9 @@ def flydsl_unified_attention(
     split_feature = segments is not None or partials is not None
     if split_feature and not (q.dim() == 3 and q.shape[-1] == 64):
         return None
-    muse_try = q.dim() == 3 and q.shape[-1] == 64
+    # The Muse gate serves only rank-5 K/V and reads index dtypes without None
+    # checks, so rank-4 calls must not enter it.
+    muse_try = q.dim() == 3 and q.shape[-1] == 64 and k.dim() == 5
     # Full verify q8 (full window) routes to the balanced device-plan kernel
     # unless the caller explicitly requested extend split segments.
     balanced_try = (
