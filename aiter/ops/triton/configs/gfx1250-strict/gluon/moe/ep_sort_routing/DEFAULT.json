@@ -1,0 +1,9 @@
+{
+    "any": {
+        "slice_size": 512,
+        "num_warps": 16,
+        "block_count": 8192,
+        "block_rank": 256,
+        "block_tile": 64
+    }
+}

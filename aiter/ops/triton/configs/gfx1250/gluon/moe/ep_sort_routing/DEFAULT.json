@@ -1,0 +1,37 @@
+{
+    "G_LEQ_128": {
+        "slice_size": 256,
+        "num_warps": 8,
+        "block_count": 1024,
+        "block_rank": 128,
+        "block_tile": 64
+    },
+    "G_LEQ_1024": {
+        "slice_size": 256,
+        "num_warps": 8,
+        "block_count": 1024,
+        "block_rank": 256,
+        "block_tile": 64
+    },
+    "G_LEQ_4096": {
+        "slice_size": 256,
+        "num_warps": 8,
+        "block_count": 4096,
+        "block_rank": 256,
+        "block_tile": 64
+    },
+    "G_LEQ_65536": {
+        "slice_size": 256,
+        "num_warps": 16,
+        "block_count": 8192,
+        "block_rank": 256,
+        "block_tile": 64
+    },
+    "any": {
+        "slice_size": 512,
+        "num_warps": 16,
+        "block_count": 8192,
+        "block_rank": 256,
+        "block_tile": 64
+    }
+}
