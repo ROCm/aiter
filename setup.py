@@ -253,57 +253,10 @@ if not _is_metadata_only() and not AITER_TRITON_ONLY:
         )
 
 
-def _load_modules_from_config():
-    cfg_path = OPT_COMPILER_CONFIG
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:  # noqa: BLE001
-        return []
-    if isinstance(data, dict):
-        return list(data.keys())
-    return []
-
-
-def get_exclude_ops():
-    all_modules = _load_modules_from_config()
-    exclude_ops = []
-
-    # When CK is disabled, exclude all CK-dependent modules
-    if not ENABLE_CK:
-        exclude_ops.extend(sorted(core._get_ck_exclude_modules()))
-        return exclude_ops
-
-    for module in all_modules:
-        if PREBUILD_KERNELS == 1:
-            # Exclude tune modules; for MHA keep only fmha_v3 fwd variants
-            if "_tune" in module:
-                exclude_ops.append(module)
-            if "mha" in module and module not in [
-                "module_fmha_v3_fwd",
-                "module_fmha_v3_varlen_fwd",
-            ]:
-                exclude_ops.append(module)
-        elif PREBUILD_KERNELS == 2:
-            # Exclude _bwd and _tune
-            if "_bwd" in module or "_tune" in module:
-                exclude_ops.append(module)
-        elif PREBUILD_KERNELS == 3:
-            # Keep only module_fmha_v3*
-            if not module.startswith("module_fmha_v3"):
-                exclude_ops.append(module)
-        else:
-            # Default behavior: exclude tunes
-            if "_tune" in module:
-                exclude_ops.append(module)
-
-    return exclude_ops
-
-
 if PREBUILD_KERNELS != 0:
     has_torch = True
     try:
-        import torch as _
+        import torch  # noqa: F401
     except Exception:  # noqa: BLE001
         has_torch = False
 
@@ -313,103 +266,35 @@ if PREBUILD_KERNELS != 0:
             "skip precompilation in this environment"
         )
     else:
-        from jit.utils.mha_recipes import (
-            get_mha_varlen_prebuild_variants_by_names,
+        import traceback
+
+        from jit.utils import arch_fallback, device_kernels, prebuild
+
+        all_opts_args_build = prebuild.get_prebuild_args(
+            PREBUILD_KERNELS, ENABLE_CK, ck_dir
         )
-        from jit.utils.moe_recipes import get_moe_ck2stages_prebuild_variants
-
-        exclude_ops = get_exclude_ops()
-        all_opts_args_build, _ = core.get_args_of_build("all", exclude=exclude_ops)
-
-        moe_base_args = None
-        filtered_opts_args_build = []
-        for one_opt_args in all_opts_args_build:
-            if one_opt_args["md_name"] == "module_moe_ck2stages":
-                moe_base_args = one_opt_args
-                continue
-            filtered_opts_args_build.append(one_opt_args)
-        all_opts_args_build = filtered_opts_args_build
-
-        if ENABLE_CK and moe_base_args is not None:
-            moe_variants = get_moe_ck2stages_prebuild_variants(core.AITER_CSRC_DIR)
-            for v in moe_variants:
-                all_opts_args_build.append(
-                    {
-                        "md_name": v["md_name"],
-                        "srcs": moe_base_args["srcs"],
-                        "flags_extra_cc": moe_base_args["flags_extra_cc"],
-                        "flags_extra_hip": moe_base_args["flags_extra_hip"],
-                        "extra_include": moe_base_args["extra_include"],
-                        "blob_gen_cmd": v["blob_gen_cmd"],
-                        "third_party": moe_base_args["third_party"],
-                    }
-                )
-
-        if PREBUILD_KERNELS == 1 and ENABLE_CK:
-            extra_args_build = []
-
-            from jit.utils.chip_info import get_gfx_list
-
-            req_md_names = [
-                "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",
-            ]
-            if "gfx942" in get_gfx_list():
-                req_md_names += [name + "_fixed_d128" for name in req_md_names]
-            variants = get_mha_varlen_prebuild_variants_by_names(req_md_names, ck_dir)
-            base_args = core.get_args_of_build("module_mha_varlen_fwd")
-            for v in variants:
-                if not isinstance(base_args, dict) or not base_args.get("srcs"):
-                    continue
-                extra_args_build.append(
-                    {
-                        "md_name": v["md_name"],
-                        "srcs": base_args["srcs"],
-                        "flags_extra_cc": base_args["flags_extra_cc"],
-                        "flags_extra_hip": base_args["flags_extra_hip"],
-                        "extra_include": base_args["extra_include"],
-                        "blob_gen_cmd": v["blob_gen_cmd"],
-                        "third_party": base_args["third_party"],
-                    }
-                )
-            all_opts_args_build.extend(extra_args_build)
 
         bd = f"{core.get_user_jit_dir()}/build"
 
         shutil.rmtree(bd, ignore_errors=True)
-        for f in glob.glob(f"{core.get_user_jit_dir()}/*.so"):
+        for f in [
+            *glob.glob(f"{core.get_user_jit_dir()}/*.so"),
+            *glob.glob(f"{core.this_dir}/{arch_fallback.RECORD_NAME}"),
+        ]:
             try:
                 os.remove(f)
             except Exception:  # noqa: BLE001,S110
                 pass
 
         def build_one_module(one_opt_args):
-            flags_cc = list(one_opt_args["flags_extra_cc"]) + [
-                f"-DPREBUILD_KERNELS={PREBUILD_KERNELS}"
-            ]
-            flags_hip = list(one_opt_args["flags_extra_hip"]) + [
-                f"-DPREBUILD_KERNELS={PREBUILD_KERNELS}"
-            ]
+            prebuild.build_one_module(one_opt_args, PREBUILD_KERNELS)
 
-            core.build_module(
-                md_name=one_opt_args["md_name"],
-                srcs=one_opt_args["srcs"],
-                flags_extra_cc=flags_cc,
-                flags_extra_hip=flags_hip,
-                flags_extra_hip_per_source=one_opt_args.get(
-                    "flags_extra_hip_per_source", {}
-                ),
-                blob_gen_cmd=one_opt_args["blob_gen_cmd"],
-                extra_include=one_opt_args["extra_include"],
-                extra_ldflags=one_opt_args.get("extra_ldflags"),
-                verbose=False,
-                is_python_module=True,
-                is_standalone=False,
-                torch_exclude=one_opt_args.get("torch_exclude", False),
-                third_party=one_opt_args["third_party"],
-            )
+        def try_build(one_opt_args):
+            try:
+                build_one_module(one_opt_args)
+            except Exception:  # noqa: BLE001 -- retried per arch below
+                return traceback.format_exc()
+            return None
 
         # Split the *global* worker budget between the outer module pool and
         # each module's inner Ninja invocation. The work-capped budget is not
@@ -446,7 +331,67 @@ if PREBUILD_KERNELS != 0:
             worker_ceiling(inner_workers),
             ThreadPoolExecutor(max_workers=outer_workers) as executor,
         ):
-            list(executor.map(build_one_module, all_opts_args_build))
+            logs = list(executor.map(try_build, all_opts_args_build))
+        failures = {
+            args["md_name"]: log for args, log in zip(all_opts_args_build, logs) if log
+        }
+
+        # --- Rebuild modules without the archs they do not support ---
+        def working_kernels(so_path):
+            return sum(n for n, _ in device_kernels.count_kernels(so_path).values())
+
+        archs = arch_fallback.split_archs(os.environ.get("GPU_ARCHS", "native"))
+        if failures and len(archs) < 2:
+            raise RuntimeError(
+                f"[aiter] failed to build for {archs}: {sorted(failures)}"
+            )
+        empty = {}
+        if len(archs) > 1:
+            for args in all_opts_args_build:
+                name = args["md_name"]
+                if name in failures:
+                    continue
+                kernels = device_kernels.count_kernels(
+                    f"{core.get_user_jit_dir()}/{name}{core.JIT_LIB_EXT}"
+                )
+                without = device_kernels.archs_without_kernels(
+                    {a: kernels.get(a, (0, 0))[0] for a in archs}
+                )
+                if without:
+                    empty[name] = without
+        if failures or empty:
+            print(
+                f"[aiter] {len(failures)} module(s) failed to build for "
+                f"{';'.join(archs)}, {len(empty)} have only empty kernels for an "
+                "arch; rebuilding them for the archs they support",
+                flush=True,
+            )
+            outer_workers, inner_workers = split_worker_budget(
+                get_worker_count(), len(failures) * len(archs) + len(empty)
+            )
+            env = {
+                **os.environ,
+                "AITER_MAX_JOBS": str(inner_workers),
+                "AITER_META_DIR": core.AITER_META_DIR,
+                "CK_DIR": os.path.abspath(ck_dir),
+                "ENABLE_CK": str(int(ENABLE_CK)),
+                "PREBUILD_KERNELS": str(PREBUILD_KERNELS),
+            }
+            rebuilt = arch_fallback.rebuild_modules(
+                failures,
+                empty,
+                archs,
+                lambda *job: arch_fallback.build_in_subprocess(*job, env),
+                working_kernels,
+                core.get_user_jit_dir(),
+                core.JIT_LIB_EXT,
+                outer_workers,
+                required=arch_fallback.split_archs(
+                    os.environ.get("AITER_REQUIRED_ARCHS", "")
+                ),
+            )
+            arch_fallback.write_record(rebuilt, core.this_dir)
+            print(arch_fallback.format_summary(rebuilt, archs), flush=True)
 
         # Retune GEMM shapes on the live GPU after the main build phase.
         if PRETUNE_MODULES:

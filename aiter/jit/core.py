@@ -23,6 +23,7 @@ from typing import Any, Optional
 from packaging.version import Version, parse
 
 from .utils import torch_guard as _torch_guard
+from .utils.arch_fallback import RECORD_NAME as UNSUPPORTED_ARCHS_NAME
 from .utils.build_targets import base_gfx_arch
 from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
 from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
@@ -1527,25 +1528,74 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     )
 
 
-def _needs_arch_rebuild(md_name):
+def _missing_runtime_arch(md_name):
     # a prebuilt .so is a valid host extension on any GPU, so importing one
     # built for the wrong arch succeeds and only faults later at kernel launch.
-    # if the .so carries device code for other arches but NOT the running GPU,
-    # force a JIT rebuild for the native arch instead.
+    # return the running arch if the .so carries device code only for others.
     try:
         cur = get_gfx_runtime()
     except Exception:  # noqa: BLE001
         # running arch undetectable (e.g. no GPU) -> keep normal behaviour
-        return False
+        return None
     so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
     built = _so_offload_archs(so_path)
-    if not built or cur in built:
+    return cur if built and cur not in built else None
+
+
+def _needs_arch_rebuild(md_name):
+    # force a JIT rebuild for the native arch if the .so does not have it.
+    cur = _missing_runtime_arch(md_name)
+    if cur is None:
         return False
-    logger.warning(
-        f"[{md_name}] prebuilt .so targets {sorted(built)} but not the "
-        f"running arch {cur}; rebuilding for {cur}"
-    )
+    logger.warning(f"[{md_name}] prebuilt .so does not target the running arch {cur}")
     return True
+
+
+@functools.lru_cache(maxsize=1)
+def _unsupported_archs():
+    # {module: {arch: reason}}, written by the prebuild in setup.py.
+    try:
+        with open(os.path.join(this_dir, UNSUPPORTED_ARCHS_NAME)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+_failed_jit_builds = {}
+
+
+def _jit_build_module(md_name, *args, **kwargs):
+    """Build a module on first use, or say clearly why it cannot be used.
+
+    An arch that the prebuild found unsupported is rejected without compiling,
+    unless AITER_REBUILD is set. A failed build is not repeated in this process.
+    """
+    reasons = {} if AITER_REBUILD else _unsupported_archs().get(md_name, {})
+    if reasons:
+        cur = get_gfx_runtime()
+        if cur in reasons:
+            so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
+            built = ", ".join(sorted(_so_offload_archs(so_path))) or "none"
+            raise RuntimeError(
+                f"[aiter] {md_name} does not support {cur}: {reasons[cur]} for this "
+                f"arch (built for: {built}). Set AITER_REBUILD=1 to try to build it."
+            ) from None
+    if md_name in _failed_jit_builds:
+        raise RuntimeError(_failed_jit_builds[md_name]) from None
+    try:
+        build_module(md_name, *args, **kwargs)
+    except Exception as error:
+        _failed_jit_builds[md_name] = f"{error} (not retried in this process)"
+        raise
+    # If another process held the build lock, build_module() only waited for it.
+    # Its build may have failed, which leaves no .so or one without this arch.
+    so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
+    if not os.path.exists(so_path) or _missing_runtime_arch(md_name):
+        _failed_jit_builds[md_name] = (
+            f"[aiter] the JIT build of {md_name} failed in another process; "
+            "see the log of that process"
+        )
+        raise RuntimeError(_failed_jit_builds[md_name]) from None
 
 
 @functools.lru_cache(maxsize=1024)
@@ -2250,7 +2300,7 @@ def build_ctypes_module(md_name: str) -> str:
     if not os.path.exists(so_path) or _needs_arch_rebuild(md_name):
         d_args = get_args_of_build(md_name)
         d_args["torch_exclude"] = True
-        build_module(
+        _jit_build_module(
             md_name,
             d_args["srcs"],
             d_args["flags_extra_cc"],
@@ -2748,7 +2798,8 @@ def compile_ops(
                         flags_extra_hip_per_source = d_args.get(
                             "flags_extra_hip_per_source", {}
                         )
-                        build_module(
+                        build = _jit_build_module if is_python_module else build_module
+                        build(
                             md_name,
                             srcs,
                             flags_extra_cc,
