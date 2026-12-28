@@ -5,30 +5,21 @@
 Benchmark for fused_gemm_a16w16_rope_cache: the QKV GEMM, NeoX RoPE, the static
 FP8 Q quant and the FP8 K/V cache write in one launch.
 
---baseline times a chain that the kernel replaces, not the kernel:
-  triton     gemm_a16w16, fused_qk_rope_reshape_and_cache,
-             static_per_tensor_quant_fp8_i8.
-  hip-proxy  gemm_a16w16, then the HIP op fused_qk_norm_rope_cache_pts_quant_shuffle.
-             This is a timing proxy only. The HIP op applies RMSNorm to Q and K
-             (weights of 1 here), which gpt-oss does not have, and it also writes
-             a bf16 Q.
+--unfused times the chain that the kernel replaces, not the kernel:
+gemm_a16w16, fused_qk_rope_reshape_and_cache, static_per_tensor_quant_fp8_i8.
 
 Default shapes are the gpt-oss-120b attention layer at TP1 (K=2880,
 64 Q heads, 8 KV heads, head size 64) for decode and prefill batches.
 
 Usage Example:
     python bench_fused_gemm_a16w16_rope_cache.py -M 16
-    python bench_fused_gemm_a16w16_rope_cache.py -M 16 --baseline triton
-    python bench_fused_gemm_a16w16_rope_cache.py -M 16 --baseline hip-proxy
+    python bench_fused_gemm_a16w16_rope_cache.py -M 16 --unfused
 """
 
 import functools
 
 import torch
 
-from aiter.ops.fused_qk_norm_rope_cache_quant import (
-    fused_qk_norm_rope_cache_pts_quant_shuffle,
-)
 from aiter.ops.triton.fusions.fused_kv_cache import fused_qk_rope_reshape_and_cache
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
 from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_rope_cache import (
@@ -89,12 +80,9 @@ _TRITON_KEYS = [
     "k_scale",
     "v_scale",
 ]
-# The HIP op also reads the weights of its RMSNorm.
-_HIP_PROXY_KEYS = _FUSED_KEYS + ["norm_weight"]
-_KEYS = {None: _FUSED_KEYS, "triton": _TRITON_KEYS, "hip-proxy": _HIP_PROXY_KEYS}
 
 
-def _generate_pool_inputs(M, K, QH, KH, D, baseline):
+def _generate_pool_inputs(M, K, QH, KH, D, unfused):
     (
         x,
         w,
@@ -108,7 +96,7 @@ def _generate_pool_inputs(M, K, QH, KH, D, baseline):
         k_scale,
         v_scale,
     ) = generate_fused_gemm_a16w16_rope_cache_inputs(M, K, QH, KH, D)
-    if baseline is None:
+    if not unfused:
         return (
             x,
             w,
@@ -122,38 +110,21 @@ def _generate_pool_inputs(M, K, QH, KH, D, baseline):
             k_scale,
             v_scale,
         )
-    if baseline == "triton":
-        cos = cos_sin_cache[:, None, None, : D // 2].to(torch.bfloat16)
-        sin = cos_sin_cache[:, None, None, D // 2 :].to(torch.bfloat16)
-        return (
-            x,
-            w,
-            bias,
-            positions,
-            cos,
-            sin,
-            slot_mapping,
-            key_cache,
-            value_cache,
-            q_scale,
-            k_scale,
-            v_scale,
-        )
-    # The HIP op reads cos and sin in the model dtype and the K and V scales on the
-    # host. These scales keep the values in the FP8 range.
+    cos = cos_sin_cache[:, None, None, : D // 2].to(torch.bfloat16)
+    sin = cos_sin_cache[:, None, None, D // 2 :].to(torch.bfloat16)
     return (
         x,
         w,
         bias,
         positions,
-        cos_sin_cache.to(torch.bfloat16),
+        cos,
+        sin,
         slot_mapping,
         key_cache,
         value_cache,
-        torch.full_like(q_scale, 0.05),
-        torch.ones(1, dtype=torch.float32, device="cpu"),
-        torch.ones(1, dtype=torch.float32, device="cpu"),
-        torch.ones(D, dtype=torch.bfloat16, device="cuda"),
+        q_scale,
+        k_scale,
+        v_scale,
     )
 
 
@@ -197,61 +168,6 @@ def _triton_chain(
     return static_per_tensor_quant_fp8_i8(q_fp8, q.view(M, QH * D), q_scale)
 
 
-def _hip_proxy_chain(
-    x,
-    w,
-    bias,
-    positions,
-    cos_sin_cache,
-    slot_mapping,
-    key_cache,
-    value_cache,
-    q_scale,
-    k_scale,
-    v_scale,
-    norm_weight,
-    QH,
-    KH,
-    D,
-):
-    M = x.shape[0]
-    qkv = gemm_a16w16(x, w, bias, backend="triton")
-    q_bf16 = torch.empty((M, QH * D), dtype=torch.bfloat16, device=x.device)
-    q_fp8 = torch.empty((M, QH * D), dtype=e4m3_dtype, device=x.device)
-    fused_qk_norm_rope_cache_pts_quant_shuffle(
-        qkv=qkv,
-        qw=norm_weight,
-        kw=norm_weight,
-        cos_sin=cos_sin_cache,
-        positions=positions,
-        num_tokens=M,
-        num_heads_q=QH,
-        num_heads_k=KH,
-        num_heads_v=KH,
-        head_size=D,
-        is_neox_style=True,
-        eps=1e-6,
-        q_out=q_bf16,
-        k_cache=key_cache,
-        v_cache=value_cache,
-        slot_mapping=slot_mapping,
-        per_tensor_k_scale=k_scale,
-        per_tensor_v_scale=v_scale,
-        k_out=None,
-        v_out=None,
-        return_kv=False,
-        use_shuffle_layout=False,
-        block_size=key_cache.shape[1],
-        x=16,  # Vector width of the shuffle layout. Not used here.
-        q_out_fp8=q_fp8,
-        per_tensor_q_scale=q_scale,
-    )
-    return q_fp8
-
-
-_CHAINS = {"triton": _triton_chain, "hip-proxy": _hip_proxy_chain}
-
-
 def bench_fn(
     bencher: RotatingBufferBench,
     M: int,
@@ -260,11 +176,11 @@ def bench_fn(
     KH: int,
     D: int,
     metric: str,
-    baseline: str | None = None,
+    unfused: bool = False,
 ):
-    """Single-shape timing, fused or (with ``baseline``) a chain it replaces."""
-    _p_gen = functools.partial(_generate_pool_inputs, M, K, QH, KH, D, baseline)
-    bencher.build_pool([_p_gen], [_KEYS[baseline]])
+    """Single-shape timing, fused or (with ``unfused``) the chain it replaces."""
+    _p_gen = functools.partial(_generate_pool_inputs, M, K, QH, KH, D, unfused)
+    bencher.build_pool([_p_gen], [_TRITON_KEYS if unfused else _FUSED_KEYS])
 
     N = (QH + 2 * KH) * D
     flops = 2.0 * M * N * K
@@ -272,8 +188,8 @@ def bench_fn(
     # Q as FP8, and K and V as FP8 into the cache, out.
     mem = (M * K + N * K + N) * 2 + M * 8 + M * D * 4 + M * (QH + 2 * KH) * D
 
-    if baseline:
-        kernel_fn = functools.partial(_CHAINS[baseline], QH=QH, KH=KH, D=D)
+    if unfused:
+        kernel_fn = functools.partial(_triton_chain, QH=QH, KH=KH, D=D)
     else:
         kernel_fn = functools.partial(
             fused_gemm_a16w16_rope_cache,
@@ -295,12 +211,10 @@ def get_x_vals(args=None):
 def main(args: list[str] | None = None) -> None:
     parser = add_argparse_ff(get_parser(kernel_name=kernel_name))
     parser.add_argument(
-        "--baseline",
-        choices=["triton", "hip-proxy"],
-        help="Time a chain that the op replaces. triton: gemm_a16w16 + "
-        "fused_qk_rope_reshape_and_cache + FP8 Q quant. hip-proxy: gemm_a16w16 + HIP "
-        "fused_qk_norm_rope_cache_pts_quant_shuffle. This is a timing proxy only: "
-        "the HIP op applies RMSNorm (weights of 1 here) and also writes a bf16 Q.",
+        "--unfused",
+        action="store_true",
+        help="Time the chain that the op replaces: gemm_a16w16 + "
+        "fused_qk_rope_reshape_and_cache + FP8 Q quant.",
     )
     parsed_args, defaults = get_ff_args(parser, args=args)
     plot_name = get_caller_name_no_ext()
@@ -310,7 +224,7 @@ def main(args: list[str] | None = None) -> None:
         kernel_label,
         shape,
         dimension,
-        functools.partial(bench_fn, baseline=parsed_args.baseline),
+        functools.partial(bench_fn, unfused=parsed_args.unfused),
         get_x_vals,
         plot_name,
     )
