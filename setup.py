@@ -297,6 +297,7 @@ GFX1250_STRICT_UNSUPPORTED_MODULES = (
     "module_gemm_a8w8_bpreshuffle_cktile",  # wmma_f32_16x16x128_fp8_fp8
     "module_pa_mqa_logits_mxfp4_opus",  # wmma_scale_f32_32x16x128_f4: wmma-f4-insts
     "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",  # same fp8 WMMA
+    "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",  # same fp8 WMMA
     "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",  # same fp8 WMMA
     "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",  # same fp8 WMMA
 )
