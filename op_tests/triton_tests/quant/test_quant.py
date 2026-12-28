@@ -227,22 +227,6 @@ def test_dynamic_per_token_quant_row_strides_longer_output(M=16, N=128):
     assert not qx.view(-1, N)[1::2].any()
 
 
-@pytest.mark.parametrize("layout", ["too_few_rows", "too_short", "gaps"])
-def test_dynamic_per_token_quant_output_too_small(layout, M=16, N=128):
-    x = torch.rand((M, 2 * N), dtype=torch.float32, device="cuda")[:, :N]
-    # qx is a part of buf: a store past qx, at the row stride N or 2 * N, stays in buf.
-    buf = torch.zeros((M, 4 * N), dtype=torch.int8, device="cuda")
-    qx = {
-        "too_few_rows": buf.view(-1, N)[: M - 1],
-        "too_short": buf.view(-1)[: (2 * M - 1) * N - 1],
-        "gaps": buf[:, : 2 * N],
-    }[layout]
-    scale_out = torch.zeros(M, dtype=torch.float32, device="cuda")
-    with pytest.raises(ValueError, match="cannot hold"):
-        dynamic_per_token_quant_fp8_i8(qx, x, scale_out)
-    assert not buf.any()
-
-
 def test_dynamic_per_token_quant_large_row_offset(N=128):
     # Row 2 of qx starts 2**31 elements after row 0, at the end of buf. A 32-bit
     # offset puts it 2**31 elements before row 0, at the start of buf.

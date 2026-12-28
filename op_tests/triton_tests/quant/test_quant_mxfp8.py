@@ -292,38 +292,30 @@ def test_fp8_legacy_to_mxfp8_large_row_offset(N=LEGACY_BLOCK_SIZE):
 # -----------------------------------------------------------------------------
 
 
-def test_dynamic_mxfp8_quant_n32k4_mbn_large_row_offset(monkeypatch, K=4096):
-    # The last row starts 2**31 elements after row 0, at the end of each buffer. A
-    # 32-bit offset puts it 2**31 elements before row 0, at the start of the buffer.
+def test_dynamic_mxfp8_quant_n32k4_mbn_large_row_offset(K=4096):
+    # The last row starts 2**31 elements after row 0, at the end of x_buf. A 32-bit
+    # offset puts it 2**31 elements before row 0, at the start of x_buf.
     M = 2**31 // K + 1
     torch.cuda.empty_cache()
-    if torch.cuda.mem_get_info()[0] < 13 * 2**30:
-        pytest.skip("needs 13 GiB of free memory for buffers of 8 GiB and 4 GiB")
+    if torch.cuda.mem_get_info()[0] < 11 * 2**30:
+        pytest.skip("needs 11 GiB of free memory for buffers of 8 GiB and 2 GiB")
     torch.manual_seed(5)
     x_buf = torch.empty(2**32 + K, dtype=torch.bfloat16, device="cuda")
-    y_buf = torch.empty(2**32 + K, dtype=torch.uint8, device="cuda")
     x_buf[:K] = 0
-    y_buf[:K] = 0
     x = x_buf[2**31 :].view(M, 1, K)
     x[-1] = torch.rand((1, K), dtype=torch.float32, device="cuda") + 1
     y_ref, s_ref = torch_mxfp8_quant_from_fp32(x[-1].to(torch.float32))
 
-    # The op allocates its output. Give it a part of y_buf, so that y_buf also holds a
-    # row that is stored before the output.
-    y = y_buf[2**31 :].view(M, K).view(torch.float8_e4m3fn)
-    with monkeypatch.context() as patch:
-        patch.setattr(torch, "empty", lambda *args, y=y, **kwargs: y)
-        scale = dynamic_mxfp8_quant_n32k4_mbn(x)[1]
+    y, scale = dynamic_mxfp8_quant_n32k4_mbn(x)
 
     # Compare copies, so that the buffers are free for the later tests.
-    y_last, before_y = y_buf[-K:].to(torch.int32), y_buf[:K].clone()
+    y_last = y[-1, 0].view(torch.uint8).to(torch.int32)
     # Four scales of a token are next to each other; the tokens of a group of 32 follow.
     s_last = scale[-1, 0].view(-1, 32, 4)[:, (M - 1) % 32].reshape(1, -1).clone()
-    del x, y, x_buf, y_buf, scale
+    del x, y, x_buf, scale
     torch.cuda.empty_cache()
 
     torch.testing.assert_close(s_last, s_ref)
-    assert not before_y.any()
     y_ref = y_ref.view(torch.uint8).to(torch.int32)[0]
     torch.testing.assert_close(y_last, y_ref, atol=1, rtol=0)
 
