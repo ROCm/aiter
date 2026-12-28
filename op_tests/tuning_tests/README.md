@@ -20,16 +20,12 @@ Minimal test suite for validating the aiter tuning infrastructure.
 
 ## CI coverage
 
-Fast deterministic tuning validation is part of the normal pull-request test
-sharding through `.github/scripts/split_tests.sh`. That gate includes CSV
-validation, shape-collision checks, the mixed-MXFP tuner unit tests, the
-compare logic, the dispatch verification, and the one-GPU `mp_tuner` fault and
-worker-death tests.
-
-The full Level 0+1 workflow repeats the broader CPU suite on its daily/manual
-schedule. GPU tuner-pipeline and all-shape `--run_config` validation remain
-scheduled/manual because they require gfx950 and have substantially longer
-runtime budgets.
+The normal Aiter standard pull-request shard does not own tuning tests.
+Tuning validation belongs to the `Tuning Tests` workflow, which runs on a
+daily/manual schedule. Level 0+1 covers the CPU tuning checks, and the Level 2
+GPU job covers `mp_tuner` fault handling and tuner-pipeline smoke tests. The
+all-shape `--run_config` validation remains scheduled/manual because it
+requires gfx950 and has a substantially longer runtime budget.
 
 ## Tuner family coverage
 
@@ -75,7 +71,8 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
 python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v
 
 # Level 2: pipeline smoke (~10min)
-python3 -m unittest op_tests.tuning_tests.test_tune_pipeline -v
+python3 -m unittest op_tests.tuning_tests.test_mp_tuner_fault \
+  op_tests.tuning_tests.test_tune_pipeline -v
 
 # Level 2: run_config validation (~20min, all tuned CSVs)
 python3 -m unittest op_tests.tuning_tests.test_run_config -v

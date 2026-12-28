@@ -177,6 +177,15 @@ In unified attention configs, flag:
   `G_LEQ_4` key opts in every GQA group; that regressed GPT-OSS TP8 (8 Q / 1 KV
   heads) to 0.84x.
 
+In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
+
+- A rule without `H`, `Hg`, `K`, `V`, `BT` and `config`, or a `config` without
+  `BK`, `BV`, `num_warps` and `num_stages`.
+- A rule in a tree whose CU count was not measured. The rules match exact
+  shapes and apply only on that tree's devices.
+- A change to the matching (exact shape, `min_programs`, autotuning off only)
+  without an update to `configs/AGENTS.md` and `aiter/ops/triton/README.md`.
+
 ## Configs: Python code
 
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.
