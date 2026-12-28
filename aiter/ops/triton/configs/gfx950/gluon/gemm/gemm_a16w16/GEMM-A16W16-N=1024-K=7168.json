@@ -1,0 +1,27 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_LEQ_1": {
+        "BLOCK_SIZE_M": 1,
+        "BLOCK_SIZE_N": 4,
+        "BLOCK_SIZE_K": 8,
+        "NUM_BUFFERS": 4,
+        "num_warps": 4,
+        "kernel_type": "bandwidth_bound"
+    },
+    "M_LEQ_4": {
+        "BLOCK_SIZE_M": 4,
+        "BLOCK_SIZE_N": 4,
+        "BLOCK_SIZE_K": 32,
+        "NUM_BUFFERS": 8,
+        "num_warps": 4,
+        "kernel_type": "compute_bound"
+    },
+    "any": {
+        "BLOCK_SIZE_M": 1,
+        "BLOCK_SIZE_N": 1,
+        "BLOCK_SIZE_K": 8,
+        "NUM_BUFFERS": 2,
+        "num_warps": 1,
+        "kernel_type": "bandwidth_bound"
+    }
+}

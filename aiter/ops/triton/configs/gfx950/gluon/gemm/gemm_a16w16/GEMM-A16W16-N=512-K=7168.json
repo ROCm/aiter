@@ -1,0 +1,35 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_LEQ_1": {
+        "BLOCK_SIZE_M": 1,
+        "BLOCK_SIZE_N": 2,
+        "BLOCK_SIZE_K": 8,
+        "NUM_BUFFERS": 3,
+        "num_warps": 2,
+        "kernel_type": "bandwidth_bound"
+    },
+    "M_LEQ_4": {
+        "BLOCK_SIZE_M": 4,
+        "BLOCK_SIZE_N": 4,
+        "BLOCK_SIZE_K": 64,
+        "NUM_BUFFERS": 3,
+        "num_warps": 4,
+        "kernel_type": "compute_bound"
+    },
+    "M_LEQ_8": {
+        "BLOCK_SIZE_M": 4,
+        "BLOCK_SIZE_N": 4,
+        "BLOCK_SIZE_K": 64,
+        "NUM_BUFFERS": 2,
+        "num_warps": 4,
+        "kernel_type": "compute_bound"
+    },
+    "any": {
+        "BLOCK_SIZE_M": 1,
+        "BLOCK_SIZE_N": 1,
+        "BLOCK_SIZE_K": 8,
+        "NUM_BUFFERS": 2,
+        "num_warps": 1,
+        "kernel_type": "bandwidth_bound"
+    }
+}
