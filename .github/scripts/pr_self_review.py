@@ -508,9 +508,7 @@ def find_workflow_pr(
     return int(matches[0]["number"])
 
 
-def evaluate(
-    api: GitHub, number: int, mode: str, heavy_ci_api: GitHub | None = None
-) -> Result:
+def evaluate(api: GitHub, number: int, mode: str) -> Result:
     pr = api.request(f"pulls/{number}")
     files = api.pages(f"pulls/{number}/files")
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
@@ -528,7 +526,7 @@ def evaluate(
         ci = {name: "unavailable" for name in REQUIRED_CHECKS}
         ci_unavailable = True
     try:
-        ci[HEAVY_CI] = inspect_heavy_ci(heavy_ci_api or api, number, pr, files)
+        ci[HEAVY_CI] = inspect_heavy_ci(api, number, pr, files)
     except (APIError, heavy_ci.APIError):
         ci[HEAVY_CI] = "unavailable"
         ci_unavailable = True
@@ -927,10 +925,7 @@ def main(argv: list[str]) -> int:
             return 0
         # Marked ready again before this run started; fall through to evaluation.
 
-    # Heavy CI is read with the workflow token, as the Aiter Heavy CI Status
-    # workflow reads it, so both see the same runs.
-    heavy_ci_api = GitHub(repo, os.environ.get("GH_TOKEN", ""))
-    result = evaluate(api, number, mode, heavy_ci_api)
+    result = evaluate(api, number, mode)
     publish = should_write(event_name, result)
     if result.draft or (not publish and not args.apply):
         print(

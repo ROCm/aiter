@@ -53,6 +53,7 @@ class RequestAPI:
         return response
 
     def pages(self, path: str) -> list[Any]:
+        self.requests.append((path, "GET", None))
         return self.responses.get(path, [])
 
     def graphql(self, query: str, variables: dict[str, Any]) -> Any:
@@ -368,34 +369,23 @@ class PRSelfReviewSelftest(unittest.TestCase):
                 self.assertEqual("`run-ci`" in body, row == "awaiting run-ci")
 
     def test_heavy_ci_uses_the_pull_request_already_read(self) -> None:
-        # The workflow token's request budget is shared, so its client reads only
-        # what the review has not: this one has no pull request to return.
-        workflow = RequestAPI(
-            {
-                **run_ci_approved(1),
-                **aiter_test_runs(
-                    (
-                        701,
-                        "completed",
-                        [
-                            completed("Aiter Test Gate"),
-                            completed("Standard Test Results"),
-                        ],
-                    )
-                ),
-            }
+        api = heavy_ci_pr(
+            1,
+            ["aiter/ops/matmul.py"],
+            **run_ci_approved(1),
+            **aiter_test_runs(
+                (
+                    701,
+                    "completed",
+                    [completed("Aiter Test Gate"), completed("Standard Test Results")],
+                )
+            ),
         )
-        result = gate.evaluate(
-            heavy_ci_pr(1, ["aiter/ops/matmul.py"]), 1, "enforce", workflow
-        )
+        result = gate.evaluate(api, 1, "enforce")
         self.assertEqual(result.ci[HEAVY_CI], "passed")
-        self.assertEqual(
-            [path for path, _, _ in workflow.requests],
-            [
-                f"actions/runs?head_sha={HEAD}&per_page=100",
-                "actions/runs/701/jobs?per_page=100&page=1",
-            ],
-        )
+        paths = [path for path, _, _ in api.requests]
+        self.assertEqual(paths.count("pulls/1"), 1)
+        self.assertEqual(paths.count("pulls/1/files"), 1)
 
     def test_a_missing_head_sha_reads_as_unavailable(self) -> None:
         api = heavy_ci_pr(1, ["aiter/ops/matmul.py"])
@@ -428,7 +418,9 @@ class PRSelfReviewSelftest(unittest.TestCase):
                 self.assertEqual(body["state"], "success")
                 self.assertIn("maintainer's run-ci", body["description"])
 
-    def test_heavy_ci_is_read_with_the_workflow_token(self) -> None:
+    def test_every_read_uses_the_bot_token(self) -> None:
+        # The required Aiter Heavy CI Status shares the workflow token's hourly
+        # request limit, so the review must not spend it.
         clients: dict[str, RequestAPI] = {}
 
         def client(repo: str, token: str) -> RequestAPI:
@@ -455,7 +447,8 @@ class PRSelfReviewSelftest(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(gate.main([]), 0)
-        self.assertEqual(readers, [clients["workflow"]])
+        self.assertEqual(list(clients), ["pat"])
+        self.assertEqual(readers, [clients["pat"]])
 
     def test_workflows_follow_the_heavy_ci_evaluator(self) -> None:
         # The verdict changes when Aiter Test or Triton Test completes, so the
@@ -468,7 +461,6 @@ class PRSelfReviewSelftest(unittest.TestCase):
             gate.heavy_ci.TRITON_TEST_WORKFLOW,
         ):
             self.assertIn(workflow, triggers.group(1).split(", "))
-        self.assertRegex(privileged, r"(?m)^  actions: read$")
 
         # The selftest must run when a script the gate imports changes.
         selftest = (WORKFLOWS / "pr-self-review-selftest.yml").read_text()
@@ -867,7 +859,8 @@ class PRSelfReviewSelftest(unittest.TestCase):
             gate.upsert_comment(existing, 1, body, "github-actions[bot]"),
             "https://example/existing",
         )
-        self.assertEqual(existing.requests, [])
+        writes = [request for request in existing.requests if request[1] != "GET"]
+        self.assertEqual(writes, [])
 
     def test_pat_owned_comment_is_updated_not_reposted(self) -> None:
         body = "report v2 " + gate.MARKER
