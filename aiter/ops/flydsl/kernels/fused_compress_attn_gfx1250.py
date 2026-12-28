@@ -2304,9 +2304,10 @@ def _build_kernel_fp4(
         # with the plan row. Clamp, because a plan can have more rows than sequences.
         state_slot = state_slots[fx.min(plan_row, num_seqs - 1)]
 
-        # An empty plan row has a negative position. The slot test keeps the slot
-        # load next to the plan-row load.
-        if (last_pos >= 0) & ((state_slot >= 0) | (seq != plan_row)):
+        # An empty plan row has a negative position. The slot test is always true (a
+        # sequence without state has slot -1): it keeps the slot load next to the
+        # plan-row load.
+        if (last_pos >= 0) & (state_slot >= -1):
             # A row of another sequence loads its own slot.
             if seq != plan_row:
                 state_slot = state_slots[seq]

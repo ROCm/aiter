@@ -1050,36 +1050,42 @@ def test_flydsl_compress_attn_masked_nan(kind, k_split_num_waves=None):
     return {"gfx": get_gfx_runtime(), "err_pct": err}
 
 
-# gfx1250 FP4 cases: (label, rope_head_dim, state row step, last input row of seq 0).
+# gfx1250 FP4 cases: (label, rope_head_dim, state row step, last input row of seq 0,
+# state rows of seq 0).
 # state_history: decode rows that read real state-ring entries across the wrap.
 # strided_state: state rows every second backing row (general FP4 path).
 # rope32: a geometry outside the one-wave FP4 kernel (general FP4 path).
 # input_past_2gib: an input window that starts at byte 2**31 of kv_in.
+# no_state_slot: a row that reads only input rows, of a sequence with slot -1.
 FP4_CASES = [
-    ("state_history", 64, 1, 0),
-    ("strided_state", 64, 2, 0),
-    ("rope32", 32, 1, 0),
-    ("input_past_2gib", 64, 1, 4_194_311),
+    ("state_history", 64, 1, 0, 7),
+    ("strided_state", 64, 2, 0, 7),
+    ("rope32", 32, 1, 0, 7),
+    ("input_past_2gib", 64, 1, 4_194_311, 7),
+    ("no_state_slot", 64, 1, 7, 0),
 ]
 
 
-def _build_fp4_case_inputs(rope_head_dim, state_step, last_row):
+def _build_fp4_case_inputs(rope_head_dim, state_step, last_row, state_rows):
     """Two decode rows with history: seq 0 plan [last_row, 0, 11, 7] reads 7 ring
     entries (positions 4..10, ring 4..7 then 0..2) and one input row; seq 1 plan
     [last_row + 3, 1, 13, 5] reads 5 ring entries and 3 input rows. Every other
-    input row is NaN, so a read outside the window shows up in the output."""
+    input row is NaN, so a read outside the window shows up in the output.
+    With state_rows 0, seq 0 reads 8 input rows and has no state slot."""
     D, ratio, state_size, num_slots = 128, 4, 8, 6
     dim_full = 2 * D
-    rows = [[last_row, 0, 11, 7], [last_row + 3, 1, 13, 5]]
+    rows = [[last_row, 0, 11, state_rows], [last_row + 3, 1, 13, 5]]
+    first_row = last_row - (state_size - 1 - state_rows)
+    num_real = last_row + 4 - first_row
     num_tokens = last_row + 4 + CG_TOKEN_PAD
     g = torch.Generator(device="cuda").manual_seed(SEED)
     kv_in = torch.full((num_tokens, dim_full), float("nan"), dtype=torch.bfloat16)
     score_in = torch.full_like(kv_in, float("nan"))
-    kv_in[last_row : last_row + 4] = (
-        torch.randn(4, dim_full, dtype=torch.bfloat16, generator=g) * 0.1
+    kv_in[first_row : last_row + 4] = (
+        torch.randn(num_real, dim_full, dtype=torch.bfloat16, generator=g) * 0.1
     )
-    score_in[last_row : last_row + 4] = (
-        torch.randn(4, dim_full, dtype=torch.bfloat16, generator=g) * 0.5
+    score_in[first_row : last_row + 4] = (
+        torch.randn(num_real, dim_full, dtype=torch.bfloat16, generator=g) * 0.5
     )
     backing = torch.randn(2, num_slots, state_size * state_step, dim_full, generator=g)
     backing[0] *= 0.1
@@ -1094,7 +1100,9 @@ def _build_fp4_case_inputs(rope_head_dim, state_step, last_row):
         "score_in": score_in,
         "kv_state": kv_state,
         "score_state": score_state,
-        "state_slot_mapping": torch.tensor([2, 4], dtype=torch.int32),
+        "state_slot_mapping": torch.tensor(
+            [2 if state_rows else -1, 4], dtype=torch.int32
+        ),
         "plan_gpu": plan,
         "ape": torch.randn(ratio, dim_full, generator=g) * 0.1,
         "rms_weight": torch.rand(D, generator=g) * 0.5 + 0.5,
@@ -1117,8 +1125,8 @@ def test_flydsl_fp4_cases(case):
     indexer geometry and layouts it reads, the general FP4 path otherwise."""
     import aiter.ops.flydsl.kernels.fused_compress_attn_gfx1250 as fca_gfx1250
 
-    _, rope_head_dim, state_step, last_row = next(c for c in FP4_CASES if c[0] == case)
-    inp = _build_fp4_case_inputs(rope_head_dim, state_step, last_row)
+    case_args = next(c for c in FP4_CASES if c[0] == case)[1:]
+    inp = _build_fp4_case_inputs(*case_args)
     cache_scale = torch.zeros(2, K_PER_BLOCK, 4, dtype=torch.uint8)
     ref_cache = inp["kv_cache"].clone()
     ref_scale = cache_scale.clone()
@@ -1152,7 +1160,7 @@ def test_flydsl_fp4_cases(case):
         use_ue8m0=True,
         preshuffle=False,
     )
-    one_wave = case in ("state_history", "input_past_2gib")
+    one_wave = case in ("state_history", "input_past_2gib", "no_state_slot")
     assert len(launches) == int(one_wave), f"{case}: wrong FP4 kernel ran"
     # Row 2 of block 0 and row 3 of block 1: too few for the whole-cache tolerance.
     written = ([0, 1], [2, 3])
