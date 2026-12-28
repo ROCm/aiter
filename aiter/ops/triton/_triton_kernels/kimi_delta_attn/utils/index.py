@@ -26,16 +26,22 @@ def prepare_chunk_indices(
 
     Returns:
         Tensor of shape [num_chunks, 2] where each row is
-        [sequence_id, chunk_idx_in_seq]
+        [sequence_id, chunk_idx_in_seq]. An empty sequence has no rows and keeps
+        its place in the numbering.
 
     Building this reads ``cu_seqlens`` back to the host and ships a new tensor
     out, so it is cached on the argument identity; see ``tensor_cache``.
     """
-    lens = torch.diff(cu_seqlens)
-    indices = torch.cat(
-        [
-            torch.arange(n, dtype=cu_seqlens.dtype, device=cu_seqlens.device)
-            for n in triton.cdiv(lens, chunk_size).tolist()
-        ]
+    # Built on the host from one read of cu_seqlens and uploaded once, so no
+    # PyTorch kernel runs on the device. Each chunk takes the id of its own
+    # sequence. A cumulative count of first chunks would give the chunks after
+    # an empty sequence the id of the empty sequence.
+    counts = triton.cdiv(torch.diff(cu_seqlens.cpu()), chunk_size)
+    seq_ids = torch.repeat_interleave(
+        torch.arange(len(counts), device=counts.device), counts
     )
-    return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
+    firsts = torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+    chunk_ids = torch.arange(len(seq_ids), device=counts.device) - firsts
+    return torch.stack([seq_ids, chunk_ids], 1).to(
+        device=cu_seqlens.device, dtype=cu_seqlens.dtype
+    )

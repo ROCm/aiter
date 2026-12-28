@@ -126,9 +126,9 @@ def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
             f"kernel, got {kernel_name!r}"
         )
     # The a16w-mix launcher returns before the environment override.
-    # MXFP4 and INT4 follow only their configured kernel mode. BF16 has no
-    # reduce epilogue and stays atomic, so AITER_FLYDSL_FORCE_REDUCE must
-    # not skip the output zero-init (the atomic would add into stale memory).
+    # MXFP4, INT4 and BF16 follow only their configured kernel mode, so
+    # AITER_FLYDSL_FORCE_REDUCE must not skip the output zero-init of an
+    # atomic name (the atomic would add into stale memory).
     return not (
         parsed.get("a_dtype") == "bf16"
         and parsed.get("b_dtype") in ("fp4", "int4", "bf16")
@@ -144,7 +144,7 @@ def stage2_uses_route_reduce(stage2: Callable) -> bool:
         if parsed is None:
             return False
         # The a16w-mix launcher honors explicit atomic/reduce table modes for
-        # both MXFP4 and INT4; sorting must allocate the matching output layout.
+        # MXFP4, INT4 and BF16; sorting must allocate the matching output layout.
         return parsed.get("mode", "atomic") == "reduce"
     if func is _opus_a8w4.opus_a8w4_stage2_wrapper:
         return _opus_a8w4.stage2_uses_route_reduce(stage2)
@@ -521,6 +521,7 @@ def _stage2_scratch(slot, shape, dtype, device):
     buf = _STAGE2_SCRATCH.get(key)
     if buf is None or buf.numel() < nbytes:
         _STAGE2_SCRATCH.pop(key, None)
+        del buf  # Drop the local reference before allocating the larger buffer.
         buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
         _STAGE2_SCRATCH[key] = buf
     return buf[:nbytes].view(dtype).view(shape)
