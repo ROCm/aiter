@@ -25,7 +25,6 @@ import functools
 import math
 import os
 import struct
-from contextlib import nullcontext
 from numbers import Real
 from typing import NamedTuple
 
@@ -924,39 +923,6 @@ def _mla_sparse_prefill_routed(
     only; the buffered form runs AITER's own kernel, which is what naming the
     buffer asked for.
     """
-    # Preserve the actual original Opus split count before choosing a primary.
-    if (
-        os.getenv("AITER_FLYDSL_SPARSE_MLA", "1") == "1"
-        and q.is_cuda and q.ndim == 3 and (query_shape := q.shape)[0] >= 1
-        and query_shape[1:] == (64, 512)
-        and (query_dtype := q.dtype) == torch.bfloat16
-        and get_gfx_runtime() == "gfx1250"
-    ):
-        query_device = q.device
-        guard = (
-            torch.cuda.device(query_device)
-            if torch.cuda.current_device() != query_device.index
-            else nullcontext()
-        )
-        with guard:
-            nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
-            fit = _opus_split_fit("gfx1250", "v4_a16w16", 64)
-            selected_splits = _kv_splits(num_kv_splits, fit, query_shape[0], 64, nnz)
-            query_metadata = (query_shape, query_device, query_dtype)
-            if selected_splits == 1:
-                # The copied S1 instruction stream was removed. Preserve
-                # the original main path until an API kernel is validated.
-                result = None
-            else:
-                from .flydsl.sparse_mla_main144 import try_prefill
-                result = try_prefill(
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
-                    kv, kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    softmax_scale, selected_splits, query_metadata=query_metadata,
-                )
-            if result is not None:
-                return result
-
     if out is None:
         return _mla_sparse_prefill_contract(
             q,
