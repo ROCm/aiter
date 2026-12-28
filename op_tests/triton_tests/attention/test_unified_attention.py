@@ -1241,8 +1241,10 @@ def test_triton_unified_attn(
     use_kv_descale: bool,
     use_out_scale: bool,
     shuffled_kv_cache: bool,
-    backend: str,  # "triton" | "gluon"
+    backend: str | None,  # "triton" | "gluon" | None: the arch default
+    v_head_size: int | None = None,
 ) -> None:
+    v_head_size = head_size if v_head_size is None else v_head_size
     if backend == "gluon" and not _is_gluon_available():
         pytest.skip(f"skip gluon backend, not available on {DEVICE_ARCH}")
     use_gluon_2d = is_2d_gluon_available(
@@ -1254,10 +1256,11 @@ def test_triton_unified_attn(
             use_qq_bias=False,
             use_alibi_slopes=False,
             head_size=head_size,
-            head_size_v=head_size,
+            head_size_v=v_head_size,
             shuffled_kv_cache=shuffled_kv_cache,
             block_size=block_size,
             k_width=16 // kv_dtype.itemsize,
+            num_queries_per_kv=num_heads[0] // num_heads[1],
         ),
         backend,
     )
@@ -1320,6 +1323,7 @@ def test_triton_unified_attn(
         num_blocks=num_blocks,
         block_size=block_size,
         head_size=head_size,
+        v_head_size=v_head_size,
         num_heads=num_heads,
         sliding_window=sliding_window,
         q_dtype=q_dtype,
@@ -2111,6 +2115,87 @@ def test_triton_unified_attn_asym_head(
             msg=f"unified_attn asym head qk={head_size} v={v_head_size}",
         )
         <= tol_err_ratio
+    )
+
+
+# Query heads per KV head that are not a power of 2: 6 is Qwen2.5-1.5B, 7 is Qwen2.5-7B.
+@pytest.mark.parametrize("num_heads", [(12, 2), (28, 4)])
+@pytest.mark.parametrize("block_size", [1, 32])
+@pytest.mark.parametrize(
+    "seq_lens",
+    [[(512, 512)], [(700, 900), (1, 130), (34, 345)]],
+)
+@torch.inference_mode()
+def test_unified_attn_prefill_non_pow2_queries_per_kv_gfx1250(
+    seq_lens: list[tuple[int, int]],
+    block_size: int,
+    num_heads: tuple[int, int],
+    monkeypatch,
+) -> None:
+    """The gfx1250 2D Gluon kernel cannot compile these head counts, so a prefill
+    must run on the Triton 2D kernel and match the reference."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("gfx1250 Gluon kernels")
+    if not _is_gluon_available():
+        pytest.skip("skip gluon backend, not available")
+    module = sys.modules["aiter.ops.triton.attention.unified_attention"]
+    calls = []
+    for name in ("_unified_attention_2d_gfx1250", "_unified_attention_2d_triton"):
+        launch = getattr(module, name)
+
+        def _spy(*args, _name=name, _launch=launch, **kwargs):
+            calls.append(_name)
+            return _launch(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, _spy)
+
+    data = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=4096,
+        block_size=block_size,
+        head_size=128,
+        num_heads=num_heads,
+    )
+    query, key_cache, value_cache = data[:3]
+    output, cu_query_lens, kv_lens, max_query_len, max_kv_len, scale = data[6:12]
+    window_size, block_tables = data[12:14]
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="gluon",
+    )
+    assert calls == ["_unified_attention_2d_triton"]
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[x[0] for x in seq_lens],
+        kv_lens=[x[1] for x in seq_lens],
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+    )
+    torch.testing.assert_close(
+        output.to(torch.float32),
+        ref_output.to(torch.float32),
+        atol=1.5e-2,
+        rtol=1e-2,
     )
 
 
@@ -3191,7 +3276,8 @@ _K4V4PT_TOL = (0.04, 0.15)
 
 
 @pytest.mark.parametrize("head_size", [128, 256])
-@pytest.mark.parametrize("num_heads", [(16, 2), (4, 1)])
+# 12 / 2: 6 query heads per KV head, which the 2D kernel cannot run but the 3D kernel can
+@pytest.mark.parametrize("num_heads", [(16, 2), (4, 1), (12, 2)])
 @pytest.mark.parametrize(
     "seq_lens, equal_seqlen_q",
     [
@@ -3384,10 +3470,10 @@ def test_triton_unified_attn_k4v4pt_prefill(
 
 
 @torch.inference_mode()
-def test_unified_attn_k4v4pt_guards() -> None:
-    """A8K4V4PT runs only on the gfx1250 Gluon kernels: a sliding window or the Triton backend raises
-    NotImplementedError, and a plain uint8 V of the fp4pt shape is not taken for fp4pt (it is an NVFP4 V, whose
-    page size differs)."""
+def test_unified_attn_k4v4pt_guards(monkeypatch) -> None:
+    """A8K4V4PT runs only on the gfx1250 Gluon kernels: a sliding window, the Triton backend or a 2D call with a
+    non-power-of-2 number of query heads per KV head raises NotImplementedError, and a plain uint8 V of the
+    fp4pt shape is not taken for fp4pt (it is an NVFP4 V, whose page size differs)."""
     if DEVICE_ARCH != "gfx1250":
         pytest.skip("A8K4V4PT runs on the gfx1250 Gluon kernels")
     torch.manual_seed(0)
@@ -3428,6 +3514,35 @@ def test_unified_attn_k4v4pt_guards() -> None:
         unified_attention(v=inp["value_cache"], **{**kw, "backend": "triton"})
     with pytest.raises(AssertionError):
         unified_attention(v=inp["value_cache"].view(torch.uint8), **kw)
+
+    # 6 query heads per KV head: a prefill routed to the 2D kernel has no Gluon kernel
+    inp = _ua_kv_inputs(
+        seq_lens,
+        (12, 2),
+        head_size,
+        block_size,
+        num_blocks,
+        kv_format="k4v4pt",
+        ref=False,
+    )
+    kw.update(
+        q=inp["q_fp8"],
+        k=inp["k_nvfp4"],
+        out=inp["output"],
+        cu_seqlens_q=inp["cu_query_lens"],
+        seqused_k=inp["kv_lens"],
+        block_table=inp["block_tables"],
+        q_descale=inp["q_descale"],
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+    )
+    monkeypatch.setattr(
+        sys.modules[unified_attention.__module__],
+        "use_2d_kernel",
+        lambda params, backend="triton": True,
+    )
+    with pytest.raises(NotImplementedError, match="A8K4V4PT"):
+        unified_attention(v=inp["value_cache"], **kw)
 
 
 @triton.jit
@@ -4632,3 +4747,89 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+_DECODE_192 = [(1, 2049), (1, 517)]
+_VERIFY_192 = [(8, 8200), (8, 517), (1, 8193), (8, 64)]
+_VERIFY_192_LARGE = [(8, 600 + 7 * i) for i in range(128)]
+
+
+@pytest.mark.parametrize(
+    "seq_lens, v_head_size, dtype",
+    [
+        # decode, 3D split-KV
+        (_DECODE_192, 128, torch.bfloat16),
+        # spec-decode verify, 3D split-KV, next to a decode row; 4 * 8200 KV rows
+        # reach the KV_GEQ_32768 entries. Also fp16, and V head 192 (= Q/K head),
+        # which keeps the padded dot.
+        (_VERIFY_192, 128, torch.bfloat16),
+        (_VERIFY_192, 128, torch.float16),
+        (_VERIFY_192, None, torch.bfloat16),
+        # verify under 32768 KV rows (4 * 2049): the single padded dot
+        ([(16, 2049), (3, 517), (1, 1025), (16, 64)], 128, torch.bfloat16),
+        # a long prefill chunk, 2D
+        ([(2048, 2048)], 128, torch.bfloat16),
+    ],
+)
+def test_triton_unified_attn_split_head(seq_lens, v_head_size, dtype):
+    # Q/K head 192 with V head 128 on page-1 16-bit caches reaches the gfx950
+    # configs that set HEAD_SIZE_LO / HEAD_SIZE_HI; fp16 shares bf16's config tag.
+    # Only the pages the block table needs: test_triton_unified_attn skips queries
+    # over 1024 tokens with more than 2048 pages.
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=(16, 1),
+        head_size=192,
+        sliding_window=None,
+        block_size=1,
+        soft_cap=None,
+        num_blocks=len(seq_lens) * max(kv_len for _, kv_len in seq_lens),
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        out_dtype=dtype,
+        use_q_descale=False,
+        use_kv_descale=False,
+        use_out_scale=False,
+        shuffled_kv_cache=False,
+        backend="triton",
+        v_head_size=v_head_size,
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens, num_heads, head_size, v_head_size, sliding_window, backend",
+    [
+        # verify batches over 4 2D programs per CU at 256 CUs: 16 query heads on
+        # 1 KV head with no backend, which is the arch default, and on 16 KV heads
+        (_VERIFY_192_LARGE, (16, 1), 192, 128, None, None),
+        (_VERIFY_192_LARGE[:48], (16, 16), 192, 128, None, "triton"),
+        # a Q/K head under 192 with V head 192: verify and a prefill chunk
+        (_VERIFY_192, (16, 1), 128, 192, None, "triton"),
+        ([(2048, 2048)], (16, 1), 128, 192, None, "triton"),
+        # decode with a 128-key window
+        (_DECODE_192, (16, 1), 192, 128, 128, "triton"),
+    ],
+)
+def test_triton_unified_attn_head192_page1(
+    seq_lens, num_heads, head_size, v_head_size, sliding_window, backend
+):
+    # Page-1 bf16 calls at, and next to, the shape of the gfx950 head-192 configs:
+    # Q/K head 192 with V head 128.
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size=head_size,
+        sliding_window=sliding_window,
+        block_size=1,
+        soft_cap=None,
+        num_blocks=len(seq_lens) * max(kv_len for _, kv_len in seq_lens),
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        use_q_descale=False,
+        use_kv_descale=False,
+        use_out_scale=False,
+        shuffled_kv_cache=False,
+        backend=backend,
+        v_head_size=v_head_size,
+    )

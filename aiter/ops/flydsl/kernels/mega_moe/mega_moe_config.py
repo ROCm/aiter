@@ -196,12 +196,20 @@ GFX950_CUS = 256
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
-# (layout, instance capacity, quant) whose large-input kernel is faster than the small-input one from fewer rows a rank
-# than the layout's small_m_max_mtpr: the small-input route's last max_tokens there (measured on gfx950). Elsewhere
-# the small-input route takes every call its runtimes can.
+# First small-input cutoff on gfx950, keyed by (base layout, capacity, quant).
+# An optional top-k overrides the layout cutoff only for the tuned decode kernel.
 SMALL_M_ROUTE_MAX_TOKENS: dict = {
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4"): 408,
+    (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 255,
     (V41_FLASH_EP8_LAYOUT, 1024, "a8w4"): 383,
+}
+# At 256 rows large_m beats small_m@256. Above 256 the small runtime
+# changes to small_m@512. On gfx950 decode replay large_m wins again
+# from 385 with R=8 and earlier without replicas. Use the physical
+# layout here, not fused_base_layout, which folds all R into R=0.
+_SMALL_M_ROUTE_WINDOWS = {
+    (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): range(257, 305),
+    ((8, 49, 5120, 2304), 1024, "a4w4", 6): range(257, 385),
 }
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
@@ -540,11 +548,11 @@ class Gemm1Knobs:
     # complete while the later rows are in flight; the other consumers go to the plan wait. (): every consumer
     # sends its rows in token order. Rank-local.
     presend_order: tuple = ()
-    # Large-input kernel of EP8 V4.1-Flash A8W4 at capacity 1024: its decode schedule.
-    # - The workgroups that wait for the plan quantize the BF16 rows (the bits of per_1x32_mx_quant; a shared_in call
-    #   brings its rows quantized, and they take the shared expert's GEMM1 units: decode_shared), and the last 64
-    #   send them from the epoch gate, eight a destination in (lowest expert, token) order; a wave an expert publishes
-    #   the route headers in the same order. The m-tiles GEMM1 claims first are complete after their own rows.
+    # Large-input kernel of EP8 V4.1-Flash at capacity 1024: its decode schedule.
+    # - While the plan is built, workgroups quantize the routed rows before taking shared GEMM1 work.
+    #   A8W4 can reuse shared_in's MXFP8 rows; A4W4 needs its own packed rows and scales.
+    # - The last 64 workgroups send the rows from the epoch gate, eight per destination in (lowest expert, token)
+    #   order. One wave per expert publishes route headers in the same order.
     # - A tile's first W1 goes out before the wait for its rows. The hot 128-row bodies of both GEMMs issue half of the
     #   next activation copy after the first row group's MFMAs, and stage finished row groups under the last K-step's.
     # - A 128-row GEMM2 unit starts after GEMM1's first n-tile; each K-step waits for the n-tile that wrote its columns.
@@ -552,6 +560,8 @@ class Gemm1Knobs:
     decode: bool = False
     # shared_fused with decode (shared_fused itself serves the launches without it).
     decode_shared: tuple = ()
+    # Short EP8 decode: compact GEMM1 claim groups, with isolated 1..16-row experts last in both GEMMs.
+    decode_short: bool = False
     skew_gate: bool = False
     skew_min_tiles: int = 4
     big_tokens: int = 12288
@@ -759,6 +769,9 @@ class Gemm2Knobs:
     # Large-input fused kernel (with xcd_chunk): GEMM2 claims walk groups of this many m-blocks, all n-blocks of a
     # group before the next, instead of one n-block over every m-block.
     m_group: int = 0
+    # With unit128_gate: m_group of a rank whose plan kept the base schedule (0: m_group). Such a rank has no hot expert
+    # whose W2 a long group would reread from L2; short groups close m-blocks, and start their combines, earlier.
+    m_group_base: int = 0
     # Large-input fused kernel (with m_group): one CTA in early_k leaves GEMM1 for GEMM2 once its claims pass
     # early_p/16 of the GEMM1 work. Small-input kernel: the same, per XCD slice of the GEMM1 work.
     early_k: int = 0
@@ -861,13 +874,22 @@ class MegaMoEBundlePlan:
     mtpr: int
     small_m_mtprs: tuple[int, ...]
     large_m_mtpr: int
-    # Largest max_tokens the small-input route takes when the instance also has the large-input kernel.
+    # Initial small-input interval, and an optional second one for the next capacity.
     small_m_max_tokens: int = SMALL_M_MAX_MTPR
+    small_m_window: range = range(0)
 
     @property
     def large_m(self) -> bool:
         """Whether the instance builds the large-input kernel."""
         return self.large_m_mtpr > 0
+
+    def prefers_small_m(self, max_tokens: int) -> bool:
+        """Whether to use the small-input route if a built capacity covers the EP-wide maximum."""
+        return (
+            not self.large_m
+            or max_tokens <= self.small_m_max_tokens
+            or max_tokens in self.small_m_window
+        )
 
     def route_for(self, max_tokens: int) -> tuple[str, int]:
         """(route, capacity) of a call whose largest EP rank has ``max_tokens`` rows.
@@ -877,7 +899,7 @@ class MegaMoEBundlePlan:
         """
         if not 0 <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [0, {self.mtpr}]")
-        if max_tokens <= self.small_m_max_tokens or not self.large_m:
+        if self.prefers_small_m(max_tokens):
             for capacity in self.small_m_mtprs:
                 if max_tokens <= capacity:
                     return ROUTE_SMALL_M, capacity
@@ -1084,12 +1106,13 @@ def small_m_cu_supported(num_cu: int) -> bool:
     return num_cu == GFX950_CUS
 
 
-def small_m_route_max_tokens(mtpr: int, layout: tuple, quant: str) -> int:
-    """Largest max_tokens an instance gives the small-input route (the layout's small_m_max_mtpr unless
-    SMALL_M_ROUTE_MAX_TOKENS lists it); more rows launch the large-input kernel."""
-    return SMALL_M_ROUTE_MAX_TOKENS.get(
-        (fused_base_layout(*layout), mtpr, quant), small_m_max_mtpr(*layout)
-    )
+def small_m_route_max_tokens(
+    mtpr: int, layout: tuple, quant: str, *, topk: int | None = None
+) -> int:
+    """First cutoff: prefer a top-k-specific one, then the layout's, then the largest small-input capacity."""
+    key = (fused_base_layout(*layout), mtpr, quant)
+    default = SMALL_M_ROUTE_MAX_TOKENS.get(key, small_m_max_mtpr(*layout))
+    return SMALL_M_ROUTE_MAX_TOKENS.get((*key, topk), default)
 
 
 def small_m_mtprs_for(
@@ -1182,6 +1205,7 @@ def instance_bundle_plan(
     )
     if not small_m_cu_supported(num_cu):
         small = ()
+    window = _SMALL_M_ROUTE_WINDOWS.get((layout, mtpr, quant, topk), range(0))
     return MegaMoEBundlePlan(
         mtpr=mtpr,
         small_m_mtprs=small,
@@ -1193,7 +1217,8 @@ def instance_bundle_plan(
             model_dim=model_dim,
             inter_dim=inter_dim,
         ),
-        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout, quant),
+        small_m_max_tokens=small_m_route_max_tokens(mtpr, layout, quant, topk=topk),
+        small_m_window=window if 512 in small else range(0),
     )
 
 
@@ -2092,7 +2117,7 @@ def _tune_v41_flash_ep8_a4w4_large(
     # The smallest capacity alone starts the combine per token (a knob of the runtime) and launches without the
     # handshake and the count round, which the count-in-LDS launch gate needs. Every capacity: two waves share a
     # token's reduce and the payload task rounds follow the largest count.
-    free = mtpr <= 1024
+    free = mtpr == 1024
     senders = _ep8_decode_senders(mtpr, 40)
     config = replace(
         config,
@@ -2132,11 +2157,17 @@ def _tune_v41_flash_ep8_a4w4_large(
             unit_fresh=True,
             claim_under=1,
             fast_gate=free,
+            decode=free,
+            # On a full GPU, 256 - 1 owner - 96 producers - 64 senders leaves 95 workgroups for shared GEMM1.
+            decode_shared=(
+                (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0) if free else ()
+            ),
+            # Even with EPLB, an expert with 1/16 of a rank's m-tiles can reuse W2 across full 128-row units.
+            skew_den=16 if free else config.gemm1_knobs.skew_den,
         ),
         # Recorded decode routing (a few experts with dozens of full m-tiles on one rank): a rank whose plan takes
         # the skewed schedule runs those m-tiles as 128-row GEMM2 units (half the claims, closes and store drains
-        # per row), and its early workgroups leave GEMM1 for GEMM2 after 5/16 of it. Other ranks keep the 64-row
-        # walk.
+        # per row). Other ranks keep the 64-row walk.
         gemm2_knobs=replace(
             config.gemm2_knobs,
             comb_tok_wait=free,
@@ -2146,14 +2177,38 @@ def _tune_v41_flash_ep8_a4w4_large(
             unit128_a_look=1,
             unit128_gate=True,
             # FP4 GEMM1 units are short: at the decode capacity the early workgroups leave GEMM1 after 4/16 of it,
-            # also on a launch the gate leaves on the base schedule (measured on recorded DEP8 decode routing, R=8,
+            # not 5/16 (measured, with early_p_base 4 too, before the decode schedule on recorded DEP8 decode routing, R=8,
             # shared_in: 372.4 -> 365.8 us a layer at 1008 rows a rank, -1.8%; -1.9% at 720, -0.9% at 780 uniform).
             early_p=4 if free else 5,
-            early_p_base=4 if free else config.gemm2_knobs.early_p_base,
+            # The base schedule (balanced routing) with decode: 5/16, and GEMM2 groups of 2 m-blocks, so tokens complete
+            # earlier. Measured at 256..384 rows a rank on uniform routing: 4-7 us a layer; recorded routing unchanged.
+            early_p_base=5 if free else config.gemm2_knobs.early_p_base,
+            m_group_base=2 if free else 0,
             unit_fresh=True,
         ),
     )
     return config
+
+
+def v41_flash_ep8_short_decode(config: MegaMoEConfig) -> MegaMoEConfig:
+    """A4W4, R=8, 257..408 EP-wide rows on a full gfx950. Keep the decode wire and tile sizes."""
+    # Eight header CTAs per destination cover its 49 experts. The other 127 non-sender CTAs can
+    # quantize and start shared GEMM1. The workers staying in GEMM1 take a shared unit before GEMM2.
+    return replace(
+        config,
+        gemm1=replace(config.gemm1, num_dispatch_cu=64),
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
+            decode_short=True,
+            decode_shared=(128, 128, 256, 127, 2, 0, 0, 0, 0, 0, 2, 1, 0),
+            # EPLB spreads the hot experts across ranks, but a replica with three m-tiles
+            # still benefits from sharing W2 across both halves of each full tile.
+            skew_min_tiles=3,
+        ),
+        # The prefix ahead of GEMM2's shared tail is often only 80..160 units. Smaller
+        # chunks let more XCDs start on that prefix before the last GEMM1 tiles finish.
+        gemm2_knobs=replace(config.gemm2_knobs, m_group=8, xcd_chunk=16),
+    )
 
 
 def _tune_v41_flash_ep8_a8w4_large(
@@ -2165,7 +2220,7 @@ def _tune_v41_flash_ep8_a8w4_large(
     """
     if bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
-    # The A4W4 decode capacity's early_p_base is not measured with A8W4: keep the A8W4 base schedule's.
+    # The A4W4 decode capacity's early_p_base and m_group_base are not measured with A8W4: keep the A8W4 base schedule's.
     early_p_base = config.gemm2_knobs.early_p_base
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     senders = _ep8_decode_senders(mtpr, 48)
@@ -2179,15 +2234,6 @@ def _tune_v41_flash_ep8_a8w4_large(
             epi_lean=27,
             claim_under=2,
             presend_order=(senders, 1, 8) if senders else (),
-            decode=mtpr == 1024,
-            # The 95 workgroups that wait for the plan compute the shared GEMM1; the GEMM2 units follow the routed
-            # GEMM2, one a workgroup between the routed GEMMs where the routing looks even.
-            decode_shared=(
-                (128, 128, 256, 95, 2, 0, 0, 0, 0, 0, 3, 1, 0) if mtpr == 1024 else ()
-            ),
-            # Experts placed by load (EPLB) leave no rank an expert of 1/8 of its m-tiles, but full m-tiles all the same:
-            # from 1/16 a rank takes the skewed schedule, whose GEMM2 runs them as 128-row units.
-            skew_den=16 if mtpr == 1024 else config.gemm1_knobs.skew_den,
             # The workgroups that stay in GEMM1 take a unit between their routed GEMM1 and GEMM2 only on a rank
             # whose plan kept the base schedule.
             shared_fused=(
@@ -2207,7 +2253,9 @@ def _tune_v41_flash_ep8_a8w4_large(
             ),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
-        gemm2_knobs=replace(config.gemm2_knobs, early_p=5, early_p_base=early_p_base),
+        gemm2_knobs=replace(
+            config.gemm2_knobs, early_p=5, early_p_base=early_p_base, m_group_base=0
+        ),
     )
 
 

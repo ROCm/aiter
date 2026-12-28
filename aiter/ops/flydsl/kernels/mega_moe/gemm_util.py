@@ -921,28 +921,24 @@ class MfmaScaleGU:
     def split_a_step(
         self, a_load, b_prev, acc, sa, sb, load_next, issue_a, load_scales, young=10
     ):
-        """Interleave the next 128x256 FP8 tile's four DMA rounds with the current K step.
+        """Interleave the next 128x256 tile's DMA rounds (FP8: four, FP4: two) with the current K step.
 
-        Issue two rounds up front, then two after the first row group's two K halves.
+        Issue half of them up front, the others after the first row group's two K halves.
         The first B prefetch is in group 3, so all eight B loads and both B-scale loads
         are still younger than the final DMA. Keep the same single CTA barrier.
         """
-        assert (
-            self._m_repeat == 8
-            and self._num_acc_n == 4
-            and self._a_look
-            and not self._is_fp4
-        )
+        assert self._m_repeat == 8 and self._num_acc_n == 4 and self._a_look
+        half = 1 if self._is_fp4 else 2
         scales = []
 
         def refill():
             rocdl.sched_barrier(0)
-            issue_a((2, 4))
+            issue_a((half, 2 * half))
             rocdl.sched_barrier(0)
             scales.extend(load_scales())
 
         rocdl.sched_barrier(0)
-        issue_a((0, 2))
+        issue_a((0, half))
         rocdl.sched_barrier(0)
         acc, b_next = self.call_pipe_am(
             a_load, b_prev, acc, sa, sb, load_next, refill=refill
