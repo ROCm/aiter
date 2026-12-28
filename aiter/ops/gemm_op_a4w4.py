@@ -4,6 +4,7 @@
 import functools
 import importlib.util
 import math
+import os
 import re
 
 import pandas as pd
@@ -25,6 +26,12 @@ from ..utility import dtypes
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
 # Tuned kernelName prefixes served by the gfx950 preshuffle adapter, never CK/ASM.
 _A4W4_PRESHUFFLE_PREFIXES = ("triton_", "flydsl_", "opus_")
+# Opt-in: the FlyDSL decode kernels (.flydsl.gemm_a4w4_decode) take the calls they
+# support ahead of the tuned table. Read once, at import.
+_USE_FLYDSL_DECODE = (
+    _FLYDSL_AVAILABLE
+    and os.environ.get("AITER_USE_A4W4_DECODE_GEMM_FLYDSL", "0") == "1"
+)
 
 
 def _a4w4_fallback_config(row):
@@ -543,6 +550,10 @@ def gemm_a4w4(
     On gfx1250 the a4w4_mxscale_bpreshuffle table picks FlyDSL or the F4GEMM asm
     kernels per shape. MXFP4 vs NVFP4 is selected by the presence of ``global_A_scale``/
     ``global_B_scale`` (NVFP4 per-tensor global scales).
+
+    On a 256-CU gfx950 ``AITER_USE_A4W4_DECODE_GEMM_FLYDSL=1`` (off by default) runs a
+    FlyDSL decode kernel for M 1-64 at the (N, K) it was measured at, ahead of the tuned
+    table (``aiter/ops/flydsl/gemm_a4w4_decode.py``).
     """
     # Low-precision output has a different return arity/shape (mxfp8 is a
     # (data, scale) tuple), so it lives on a separate fixed-arity op.
@@ -597,6 +608,25 @@ def gemm_a4w4(
             beta=beta,
         )
         return out.view(*A.shape[:-1], out.shape[-1])
+    if _USE_FLYDSL_DECODE:
+        from .flydsl.gemm_a4w4_decode import try_gemm_a4w4_decode
+
+        result = try_gemm_a4w4_decode(
+            A,
+            B,
+            A_scale,
+            B_scale,
+            bias,
+            dtype,
+            alpha,
+            beta,
+            bpreshuffle,
+            apreshuffle,
+            global_A_scale,
+            global_B_scale,
+        )
+        if result is not None:
+            return result
     out = torch.empty(((m + 31) // 32 * 32, n), dtype=dtype, device=A.device)
     if gfx_arch in ["gfx942"]:
         raise RuntimeError(

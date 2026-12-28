@@ -5,11 +5,14 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -33,6 +36,7 @@ from aiter.test_common import (
     run_perftest,
 )
 from aiter.utility import fp4_utils
+from aiter.utility.cuda_graph import capture
 
 torch.set_default_device("cuda")
 torch.set_printoptions(sci_mode=False)
@@ -1932,6 +1936,485 @@ def check_bpreshuffle_large_offset(kids=(0, 10), M=65792, N=32768, K=256):
     del y
 
 
+# The opt-in FlyDSL decode kernels of gemm_a4w4 (aiter/ops/flydsl/gemm_a4w4_decode.py).
+# The checks take no arguments, so pytest collects them too: -k a4w4_decode.
+DECODE_SWITCH = "AITER_USE_A4W4_DECODE_GEMM_FLYDSL"
+DECODE_MODULE = "aiter.ops.flydsl.gemm_a4w4_decode"
+DECODE_SHAPES = (  # (N, K)
+    (34816, 5120),
+    (5120, 17408),
+    (5120, 6144),
+    (16384, 5120),
+    (14336, 5120),
+)
+# Both sides of the 16- and 32-row tiles, and every 8 rows past them.
+DECODE_ROWS = (1, 4, 8, 9, 16, 17, 24, 32, 33, 40, 48, 56, 64)
+
+
+def decode_seams():
+    """(M, N, K, configuration) at the edges of the kernels' loops."""
+
+    def steps(k_groups, depth):
+        """K256 steps: one, a ring of B per K group less one, exact and plus one, and
+        K groups of unequal length."""
+        full = k_groups * depth
+        return sorted({1, full - 1, full, full + 1, full + 2 * k_groups + 1})
+
+    seams = []
+    for config in ((32, 2, 4), (64, 1, 3), (32, 4, 3), (16, 8, 2)):
+        seams += [(4, 192, k * 256, config) for k in steps(*config[1:])]
+    # rows past M in either half of a 16-row tile; 9, 10 and 12 loads of A a lane, of
+    # which 10 go in one batch
+    seams += [(m, 192, 4352, (32, 2, 4)) for m in (2, 7, 8, 9, 15)]
+    seams += [(m, 192, 2560, (16, 1, 2)) for m in (7, 8, 9)]
+    for config in (
+        (32, 2, 4, "lds", 1),
+        (64, 1, 3, "lds", 1),
+        (32, 2, 4, "stream", 1),
+        (144, 1, 3, "stream", 1),  # does not divide N
+        (64, 1, 3, "stream", 3),
+        (48, 2, 2, "stream", 2),
+    ):
+        k_waves, depth, k_parts = config[1], config[2], config[4]
+        seams += [(40, 384, k * 256, config) for k in steps(k_waves * k_parts, depth)]
+        seams += [(m, 384, 2304, config) for m in (17, 25, 31, 49, 57)]
+    return seams
+
+
+# (builder, text of it, replacement, (M, N, K, configuration)): kernels that must fail.
+DECODE_FAULTS = {
+    "a K group is not added": (
+        "compile_decode_gemm",
+        "total = total + part.load()",
+        "total = total + part.load() * 0.0",
+        (9, 192, 4352, (32, 2, 4)),
+    ),
+    "B's scale of the wrong 16 columns": (
+        "compile_decode_gemm",
+        "s_shift = (col_group % 2) * 8",
+        "s_shift = (col_group % 2) * 0",
+        (9, 192, 4352, (32, 2, 4)),
+    ),
+    "A read with another swizzle than written": (
+        "compile_decode_gemm",
+        "(half * 4 + k32) ^ (live_row % 8)",
+        "(half * 4 + k32) ^ (live_row % 4)",
+        (9, 192, 4352, (32, 2, 4)),
+    ),
+    "A's scales of the wrong 32 rows": (
+        "compile_wide_gemm",
+        "slot * s_groups + r // 2",
+        "slot * s_groups",
+        (40, 384, 4352, (32, 2, 4, "lds")),
+    ),
+    "the window of A does not move": (
+        "compile_wide_gemm",
+        "slot = kg * 2 + t % 2 if",
+        "slot = kg * 2 if",
+        (40, 384, 4352, (32, 2, 3, "stream")),
+    ),
+    "a part of a split K is not added": (
+        "compile_wide_gemm",
+        "total = total + parts[p].load()",
+        "total = total + parts[p].load() * 0.0",
+        (40, 384, 4352, (64, 1, 3, "stream", 3)),
+    ),
+}
+
+
+@contextlib.contextmanager
+def decode_switch(on):
+    """gemm_a4w4 with the switch on or off; yields a spy on the kernels' launches. The
+    call warm-up is off: its replay process would not see the patched switch."""
+    from aiter.ops import gemm_op_a4w4
+    from aiter.ops.flydsl import gemm_a4w4_decode as decode
+
+    with (
+        mock.patch.dict(os.environ, AITER_FLYDSL_AOT_WARM_UP_SHAPES="0"),
+        mock.patch.object(gemm_op_a4w4, "_USE_FLYDSL_DECODE", on),
+        mock.patch.object(
+            decode, "_run_compiled", wraps=decode._run_compiled
+        ) as launches,
+    ):
+        yield launches
+
+
+def decode_operands(M, N, K, seed=0):
+    """(A, B, A_scale, B_scale) of gemm_a4w4 and the fp32 product as bf16. One channel
+    in 100 is 20 times larger and each weight row has its own power of two, so scales
+    differ along K and N."""
+    torch.manual_seed(seed)
+    x = torch.randn((M, K), dtype=dtypes.bf16)
+    x[:, torch.randperm(K)[: max(1, K // 100)]] *= 20
+    w = torch.randn((N, K), dtype=dtypes.bf16)
+    w *= torch.exp2(torch.randint(-3, 4, (N, 1)).float()).to(dtypes.bf16)
+    quant = aiter.get_torch_quant(aiter.QuantType.per_1x32)
+    xq, x_scale = quant(x, shuffle=False)
+    wq, w_scale = quant(w, shuffle=False)
+    ref = run_torch(
+        xq, wq, x_scale.view(torch.uint8), w_scale.view(torch.uint8), dtypes.bf16
+    )
+    scales = [fp4_utils.e8m0_shuffle(s.view(torch.uint8)) for s in (x_scale, w_scale)]
+    return (xq, shuffle_weight(wq, layout=(16, 16)), *scales), ref
+
+
+def decode_own_route(operands):
+    """The oracle: gemm_a4w4 without the switch."""
+    with decode_switch(False) as launches:
+        out = gemm_a4w4(*operands, dtype=dtypes.bf16)
+    assert not launches.called
+    return out
+
+
+def decode_errors(out, ref, own):
+    """Shares of elements that are off: more than 1 % (bf16 rounds within 0.4 %) from
+    the fp32 product, and more than 2 ulp of bf16 from gemm_a4w4's own route, plus as
+    much of the column's largest value, as each weight row has its own scale."""
+    out, ref, own = out.float(), ref.float(), own.float()
+    two_ulp = 2 * torch.finfo(dtypes.bf16).eps
+    limit = two_ulp * (own.abs() + own.abs().amax(0))
+    within = (out - own).abs() <= limit
+    return (
+        checkAllclose(ref, out, tol_err_ratio=0, printLog=False),
+        (~within).sum().item() / within.numel(),
+    )
+
+
+def check_decode(M, N, K, config=None, seed=0):
+    """One call into a NaN-filled output with a sentinel behind it. Returns the operands
+    and the row of its table."""
+    from aiter.ops.flydsl.gemm_a4w4_decode import run_gemm_a4w4_decode
+
+    operands, ref = decode_operands(M, N, K, seed)
+    own = decode_own_route(operands)
+    buffer = torch.full((M * N + 64,), float("nan"), dtype=dtypes.bf16)
+    buffer[M * N :] = 12288.0
+    out = run_gemm_a4w4_decode(*operands, config=config, out=buffer[: M * N].view(M, N))
+    case = f"M={M} N={N} K={K} config={config}"
+    assert out is not None, f"{case}: declined"
+    assert (buffer[M * N :] == 12288.0).all(), f"{case}: wrote past its output"
+    err, own_err = decode_errors(out, ref, own)
+    assert (err, own_err) == (0, 0), (
+        f"{case}: shares of elements off the fp32 product {err:.1e}, "
+        f"off gemm_a4w4's own route {own_err:.1e}"
+    )
+    return operands, {
+        "err": err,
+        "own route err": own_err,
+        "same bits as own route": (out == own).float().mean().item(),
+    }
+
+
+@benchmark()
+def test_gemm_decode(M, N, K):
+    """The tuned configuration, timed beside gemm_a4w4's own route."""
+    operands, row = check_decode(M, N, K)
+    for name, on in (("own route", False), ("flydsl", True)):
+        with decode_switch(on) as launches:
+            # as arguments, so that perftest rotates copies: B comes from memory
+            out, us = run_perftest(gemm_a4w4, *operands, dtype=dtypes.bf16)
+        assert launches.called == on
+        row[f"{name} us"] = us
+        row[f"{name} TFLOPS"] = M * N * K * 2 / us / 1e6
+        row[f"{name} TB/s"] = sum(t.nbytes for t in (*operands, out)) / us / 1e6
+    return row
+
+
+@benchmark()
+def test_gemm_decode_seam(M, N, K, config):
+    return check_decode(M, N, K, config)[1]
+
+
+def test_a4w4_decode_accuracy():
+    """Every tuned shape, then the edges of the kernels' loops."""
+    if get_cu_num() == 256:
+        rows = [test_gemm_decode(m, *nk) for nk in DECODE_SHAPES for m in DECODE_ROWS]
+        aiter.logger.info(
+            "gemm_a4w4 FlyDSL decode summary (markdown):\n%s",
+            pd.DataFrame(rows).to_markdown(index=False),
+        )
+    else:
+        aiter.logger.warning(
+            "skipping the tuned a4w4 decode shapes: they need 256 CUs, not %s",
+            get_cu_num(),
+        )
+    rows = [test_gemm_decode_seam(*seam) for seam in decode_seams()]
+    aiter.logger.info(
+        "gemm_a4w4 FlyDSL decode seams summary (markdown):\n%s",
+        pd.DataFrame(rows).to_markdown(index=False),
+    )
+
+
+def test_a4w4_decode_calls():
+    """Calls in a row and in a graph: operands rewritten in place give the new product.
+    A 3D A gives the same bits as its 2D view. Needs a 256-CU gfx950."""
+    from aiter.ops.flydsl.gemm_a4w4_decode import run_gemm_a4w4_decode
+
+    for M, N, K in ((4, 5120, 6144), (32, 5120, 6144), (64, 5120, 17408)):
+        operands, ref = decode_operands(M, N, K, seed=1)
+        others, other_ref = decode_operands(M, N, K, seed=2)
+        own, other_own = decode_own_route(operands), decode_own_route(others)
+        captured = []
+
+        def call():
+            captured.append(gemm_a4w4(*operands, dtype=dtypes.bf16))  # noqa: B023
+
+        A = operands[0].view(2, M // 2, K // 2)
+        with decode_switch(True) as launches:
+            first = gemm_a4w4(*operands, dtype=dtypes.bf16)
+            graph = capture(call)
+            assert launches.call_count == 3  # eager, capture's warm-up, captured
+            three_d = run_gemm_a4w4_decode(A, *operands[1:])
+            for tensor, other in zip(operands, others):
+                tensor.copy_(other)
+            second = gemm_a4w4(*operands, dtype=dtypes.bf16)
+            captured[-1].fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            launched = launches.call_count
+            # gemm_a4w4 keeps a 3D A on its own route
+            assert torch.equal(
+                gemm_a4w4(A, *operands[1:], dtype=dtypes.bf16).view(M, N), other_own
+            )
+            assert launches.call_count == launched
+        case = f"M={M} N={N} K={K}"
+        assert decode_errors(first, ref, own) == (0, 0), f"{case}: first call"
+        assert decode_errors(second, other_ref, other_own) == (0, 0), f"{case}: second"
+        assert not torch.equal(first, second), case
+        assert torch.equal(captured[-1], second), f"{case}: graph replay"
+        assert three_d.shape == (2, M // 2, N), case
+        assert torch.equal(three_d.view(M, N), first), f"{case}: 3D A"
+
+
+def test_a4w4_decode_first_call_in_capture():
+    """The first launch of a kernel may be inside a capture, its build and module load
+    included. No other test runs these M. Needs a 256-CU gfx950."""
+    for M, N, K in ((12, 5120, 6144), (62, 5120, 17408)):
+        operands, ref = decode_operands(M, N, K)
+        own = decode_own_route(operands)
+        captured = []
+
+        def call():
+            captured.append(gemm_a4w4(*operands, dtype=dtypes.bf16))  # noqa: B023
+
+        with decode_switch(True) as launches:
+            graph = capture(call, warmups=0)
+            assert launches.call_count == 1
+            captured[-1].fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            case = f"M={M} N={N} K={K}"
+            assert decode_errors(captured[-1], ref, own) == (0, 0), case
+            assert torch.equal(gemm_a4w4(*operands, dtype=dtypes.bf16), captured[-1])
+
+
+def test_a4w4_decode_planted_faults():
+    """The comparison passes the right kernel and fails each wrong one."""
+    from aiter.ops.flydsl import gemm_a4w4_decode as decode
+
+    for fault, (_, _, _, (M, N, K, config)) in DECODE_FAULTS.items():
+        operands, ref = decode_operands(M, N, K)
+        own = decode_own_route(operands)
+        right = decode.run_gemm_a4w4_decode(*operands, config=config)
+        assert decode_errors(right, ref, own) == (0, 0), f"{fault}: the right kernel"
+        with (
+            planted_decode_kernel(fault) as planted,
+            mock.patch.object(decode, "compile_a4w4_decode_gemm", planted),
+        ):
+            # A kernel that did not run would leave the NaNs.
+            wrong = torch.full((M, N), float("nan"), dtype=dtypes.bf16)
+            decode.run_gemm_a4w4_decode(*operands, config=config, out=wrong)
+        assert wrong.isfinite().all(), f"{fault}: the planted kernel did not run"
+        assert min(decode_errors(wrong, ref, own)) > 0, f"not caught: {fault}"
+
+
+@contextlib.contextmanager
+def planted_decode_kernel(fault):
+    """compile_a4w4_decode_gemm on the kernel file's text with a fault of DECODE_FAULTS,
+    outside the AOT cache. FlyDSL traces the text of the file a function is from, so the
+    planted text is a file until the kernel has run."""
+    from aiter.ops.flydsl.kernels import mxfp4_gemm_decode as kernels
+
+    builder, text, replacement, _ = DECODE_FAULTS[fault]
+    with open(kernels.__file__) as f:
+        before, define, after = f.read().partition(f"def {builder}(")
+    body, end, rest = after.partition("\n\n\n")
+    assert body.count(text) == 1, f"{fault}: {body.count(text)} places in {builder}"
+    namespace = {"__name__": "planted"}
+    source = before + define + body.replace(text, replacement) + end + rest
+    names = ("tile_n", "k_waves", "num_buffers", "a_mode", "k_parts")
+
+    def launcher(M, N, K, *config):
+        return namespace[builder](M=M, N=N, K=K, **dict(zip(names, config)))
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "planted.py")
+        with open(path, "w") as f:
+            f.write(source)
+        exec(compile(source, path, "exec"), namespace)  # noqa: S102
+        yield SimpleNamespace(lazy=launcher)
+
+
+def test_a4w4_decode_contract():
+    """The table, what the kernels decline and the switch. Needs no GPU."""
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops import gemm_op_a4w4
+    from aiter.ops.flydsl import gemm_a4w4_decode as decode
+    from aiter.ops.flydsl.kernels.mxfp4_gemm_decode import kernel_name
+
+    def empty(*shape, dtype=torch.uint8, device="cuda:0"):
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def shifted(rows, columns):
+        """A contiguous operand one byte off its alignment."""
+        return empty(rows * columns + 1)[1:].view(rows, columns)
+
+    def call(M=4, N=5120, K=6144, **changed):
+        """gemm_a4w4's arguments."""
+        return {
+            "A": empty(M, K // 2),
+            "B": empty(N, K // 2),
+            "A_scale": empty((M + 31) // 32 * 32, K // 32),
+            "B_scale": empty(N, K // 32),
+            **changed,
+        }
+
+    def launch_only():
+        return mock.patch.object(decode, "_run_compiled")
+
+    with dry_run("gfx950", 256, python_ops=True), launch_only() as launches:
+        # Every kernel of the table and of the seams has a name of its own.
+        assert set(decode.TUNED) == set(DECODE_SHAPES)
+        kernels = {
+            (m, n, k, decode.config_for(m, n, k))
+            for n, k in DECODE_SHAPES
+            for m in range(1, 65)
+        }
+        kernels.update(decode_seams())
+        names = {kernel_name(m, n, k, *config) for m, n, k, config in kernels}
+        assert len(names) == len(kernels)
+        for shape in ((0, 5120, 6144), (65, 5120, 6144), (4, 5120, 8192)):
+            assert decode.config_for(*shape) is None, shape
+
+        assert decode.try_gemm_a4w4_decode(**call()).shape == (4, 5120)
+        assert launches.call_count == 1
+        one = empty(1, dtype=torch.float32)
+        short = call(M=33)
+        short["A_scale"] = short["A_scale"][:32]
+        declined = {
+            "65 rows": call(M=65),
+            "an untuned N, K": call(K=8192),
+            "a 1D A": call(A=empty(3072)),
+            "a 3D A": call(A=empty(2, 2, 3072)),
+            "an fp16 output": call(dtype=dtypes.fp16),
+            "a row-major B": call(bpreshuffle=False),
+            "a shuffled A": call(apreshuffle=True),
+            "a bias": call(bias=empty(1, 5120, dtype=torch.float32)),
+            "alpha": call(alpha=0.5),
+            "beta": call(beta=1.0),
+            "NVFP4's scale of A": call(global_A_scale=one),
+            "NVFP4's scale of B": call(global_B_scale=one),
+            "a B with gaps": call(B=empty(5120, 3088)[:, :3072]),
+            "scales of A with gaps": call(A_scale=empty(32, 208)[:, :192]),
+            "scales of B with gaps": call(B_scale=empty(5120, 208)[:, :192]),
+            "an A off 16 bytes": call(A=empty(4 * 3072 + 8)[8:].view(4, 3072)),
+            "a B off 16 bytes": call(B=shifted(5120, 3072)),
+            "scales of A off 4 bytes": call(A_scale=shifted(32, 192)),
+            "scales of B off 4 bytes": call(B_scale=shifted(5120, 192)),
+            "a B of another K": call(B=empty(5120, 3056)),
+            "a scale of 32 rows for 33": short,
+            "too few scales of B": call(B_scale=empty(5088, 192)),
+            "a B of 2-byte elements": call(B=empty(5120, 3072, dtype=torch.int16)),
+            "a B on another device": call(B=empty(5120, 3072, device="cpu")),
+        }
+        for what, arguments in declined.items():
+            assert decode.try_gemm_a4w4_decode(**arguments) is None, what
+        # Configurations that do not fit their shape.
+        for m, n, k, config in (
+            (16, 5120, 6144, (32, 2, 4, "lds")),
+            (17, 5120, 6144, (32, 2, 4)),
+            (48, 5120, 6144, (32, 2, 4, "lds")),  # 162 KiB of LDS
+            (32, 5120, 6144, (64, 1, 3, "lds", 2)),  # only "stream" splits K
+            (4, 5120, 6272, (32, 2, 4)),
+            (4, 5136, 6144, (16, 2, 4)),
+        ):
+            arguments = call(m, n, k)
+            assert decode.run_gemm_a4w4_decode(**arguments, config=config) is None
+        assert launches.call_count == 1
+
+        # The switch: on, a declined call goes on with gemm_a4w4's own route; off, the
+        # module is not even imported.
+        with mock.patch.object(gemm_op_a4w4, "_USE_FLYDSL_DECODE", True):
+            assert gemm_a4w4(**call()).shape == (4, 5120)
+            assert launches.call_count == 2
+            assert gemm_a4w4(**call(M=65)).shape == (65, 5120)
+            # Every argument reaches the backend under its own name.
+            given = call(
+                bias=empty(1, 5120, dtype=torch.float32),
+                dtype=dtypes.fp16,
+                alpha=0.5,
+                beta=2.0,
+                bpreshuffle=False,
+                apreshuffle=True,
+                global_A_scale=one,
+                global_B_scale=empty(1, dtype=torch.float32),
+            )
+            with mock.patch.object(
+                decode, "try_gemm_a4w4_decode", autospec=True, return_value=one
+            ) as attempt:
+                assert gemm_a4w4(**given) is one
+            signature = inspect.signature(decode.try_gemm_a4w4_decode)
+            args, kwargs = attempt.call_args
+            passed = signature.bind(*args, **kwargs).arguments
+            assert passed.keys() == given.keys()
+            assert all(passed[name] is given[name] for name in given)
+        with (
+            mock.patch.object(gemm_op_a4w4, "_USE_FLYDSL_DECODE", False),
+            mock.patch.dict(sys.modules),
+        ):
+            del sys.modules[DECODE_MODULE]
+            assert gemm_a4w4(**call()).shape == (4, 5120)
+            assert DECODE_MODULE not in sys.modules
+        assert launches.call_count == 2
+
+    # The table holds for 256 CUs only; a configuration of the caller's for any gfx950.
+    for arch, cus, launched in (("gfx950", 128, 1), ("gfx942", 304, 0)):
+        with dry_run(arch, cus), launch_only() as launches:
+            assert decode.try_gemm_a4w4_decode(**call()) is None
+            assert decode.run_gemm_a4w4_decode(**call()) is None
+            assert not launches.called
+            decode.run_gemm_a4w4_decode(**call(), config=(32, 2, 4))
+            assert launches.call_count == launched, (arch, cus)
+
+    # The environment variable, read as aiter is imported.
+    code = (
+        "import sys; from aiter.ops import gemm_op_a4w4 as op; "
+        f"print(op._USE_FLYDSL_DECODE, {DECODE_MODULE!r} in sys.modules)"
+    )
+    environ = {k: v for k, v in os.environ.items() if k != DECODE_SWITCH}
+    for value, expected in ((None, "False False"), ("1", "True False")):
+        env = environ if value is None else {**environ, DECODE_SWITCH: value}
+        run = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.splitlines()[-1] == expected, (value, run.stdout)
+
+
+def check_decode_kernels():
+    """The checks above, on a gfx950 with FlyDSL."""
+    test_a4w4_decode_contract()
+    test_a4w4_decode_accuracy()
+    test_a4w4_decode_planted_faults()
+    if get_cu_num() == 256:  # these call gemm_a4w4 at the tuned shapes
+        test_a4w4_decode_calls()
+        test_a4w4_decode_first_call_in_capture()
+
+
 def main():
     # Whole-op arch gate: gate here, not inside the @benchmark fn (that would emit an
     # args-only row).
@@ -2148,6 +2631,8 @@ def main():
                 )
             check_opus_bmm(dtype=out_dtype)
         check_bpreshuffle_launch_limits()
+        if _FLYDSL_AVAILABLE:
+            check_decode_kernels()
         df = check_bpreshuffle_cu_enablement()
         aiter.logger.info(
             "gemm_a4w4 bpreshuffle kids by the CU table, no launch (markdown):\n%s",

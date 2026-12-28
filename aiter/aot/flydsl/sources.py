@@ -251,6 +251,8 @@ AOT_CACHES = {
     "gemm_a8w8_mxfp8_decsk": {
         "sources": ("kernels/mxfp8_gemm_decode.py", *_QKV_FRONT),
     },
+    # the MXFP4 decode GEMM of gemm_a4w4 (gemm_a4w4_decode.py)
+    "gemm_a4w4_decode": {"sources": ("kernels/mxfp4_gemm_decode.py",)},
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
         "sources": ("kernels/gemm_a16w16_ring_gfx950.py",),
