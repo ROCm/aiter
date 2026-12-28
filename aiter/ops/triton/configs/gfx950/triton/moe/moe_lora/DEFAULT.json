@@ -1,0 +1,14 @@
+{
+    "expand": {
+        "BLOCK_SIZE_N": 128,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 0
+    },
+    "shrink": {
+        "BLOCK_SIZE_K": 128,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 0
+    }
+}
