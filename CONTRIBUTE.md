@@ -418,7 +418,9 @@ PR titles carry two kinds of bracket tags.
 (`.github/workflows/pr-title-tags.yaml`) derives these from the files the PR
 changes and keeps them in sync on every push, so you don't need to add them
 yourself. The same components are also applied as PR labels (the title shows
-at most three; the labels carry the full set). Hand-written variants
+at most three; the labels carry the full set). Kernel-backend tags come first,
+ordered by how many lines the PR changes in each, so the first tag is the
+backend the PR is mostly about. Hand-written variants
 (`[TRITON]`, `[Gluon]`, `[CK_TILE]`, `[Doc]`, ...) are normalized to the
 canonical forms:
 
@@ -477,7 +479,8 @@ A pull request is ready for human review only when:
 * Every changed `op_tests/` file has a stated, non-redundant purpose.
 * Current Copilot findings have a substantive author reply. Resolving the
   conversation is recommended but does not block readiness.
-* Black, Ruff, repository dependency and Aiter Test Gate checks pass.
+* Black, Ruff and repository dependency checks pass, and Aiter Heavy CI Status
+  passes or waits for a maintainer's `run-ci` label.
 
 Any new push invalidates the previous self-review until the author updates the
 reviewed revision and answers for the new head.
@@ -496,7 +499,7 @@ reviewed revision and answers for the new head.
 * The latest push is approved. A new push dismisses earlier approvals, and the last push must be approved
   by someone other than its author, so batch your fixes instead of pushing one at a time.
 * Every review conversation is resolved.
-* Black, Ruff, repository dependency and Aiter Test Gate checks pass.
+* Black, Ruff, repository dependency and Aiter Heavy CI Status checks pass.
 
 The pull request title becomes the commit message, so keep it accurate when the scope changes.
 

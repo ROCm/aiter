@@ -289,6 +289,11 @@ jobs:
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
+      - name: Pull Triton test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         env:
           DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
@@ -303,7 +308,7 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
@@ -377,7 +382,7 @@ jobs:
   triton-mi300x:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.split_triton_tests.outputs.selected_count != '0' && needs.split_triton_tests.outputs.needs_mi300x == 'true' }}
     name: Triton Tests (MI300X) / Shard ${{ matrix.shard }}
-    runs-on: linux-aiter-oci-mi300x-1.no-dind-trial
+    runs-on: linux-aiter-oci-mi300x-1
     timeout-minutes: 90
     container:
       image: ${{ needs.ci_config.outputs.pytorch_py312_image }} # zizmor: ignore[unpinned-images]

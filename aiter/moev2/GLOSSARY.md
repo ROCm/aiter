@@ -114,7 +114,8 @@ the moev2 docstrings and comments still exists.
   legacy to v2. `paths.Path`, `paths.ENTRIES`, `paths.route_to_v2`, `paths.DECLINED`
 - **why_not**, **takes**: a local path's refusal reasons and the problems it runs.
   `local.why_not`, `migration/local.py`
-- **whole graph**: a tuned row's implementation of the whole chain as one segment.
+- **whole graph**: an implementation of the whole chain as one segment, named by a
+  tuned row (or ranked: legacy's gfx942 default for a clamped SiLU).
   `whole_graph.WholeGraph`
 - **coverage**: per taken problem, a plan, a gap, a legacy region, a declined row or a
   raise. `coverage.KINDS`

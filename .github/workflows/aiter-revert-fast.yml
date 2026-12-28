@@ -20,6 +20,7 @@ on:
         type: choice
         options:
           - linux-aiter-do-mi350x-dpx-1
+          - linux-aiter-oci-mi300x-1
           - linux-aiter-do-mi350x-8
           - linux-aiter-do-mi350x-dpx-8
       test_files:
@@ -71,6 +72,7 @@ jobs:
 
           ALLOWED_RUNNERS = {
               "linux-aiter-do-mi350x-dpx-1",
+              "linux-aiter-oci-mi300x-1",
               "linux-aiter-do-mi350x-8",
               "linux-aiter-do-mi350x-dpx-8",
           }
@@ -190,7 +192,7 @@ jobs:
   focused:
     name: Focused validation (${{ needs.resolve.outputs.runner }})
     needs: [resolve, ci_config]
-    if: ${{ needs.resolve.outputs.enabled == 'true' }}
+    if: ${{ needs.resolve.outputs.enabled == 'true' && needs.resolve.outputs.runner != 'linux-aiter-oci-mi300x-1' }}
     runs-on: ${{ needs.resolve.outputs.runner }}
     timeout-minutes: 120
     env:
@@ -200,7 +202,7 @@ jobs:
       FAILED_RUN_ID: ${{ needs.resolve.outputs.failed_run_id }}
     steps:
       - name: Checkout target ref
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.resolve.outputs.ref }}
           persist-credentials: false
@@ -249,3 +251,51 @@ jobs:
         run: |
           docker rm -f aiter_revert_fast_${GITHUB_RUN_ID} || true
           docker logout || true
+
+  # The MI300 runners start the image as the job container and have no Docker
+  # daemon, so aiter_revert_fast.py runs its commands directly there.
+  focused-container:
+    name: Focused validation (${{ needs.resolve.outputs.runner }})
+    needs: [resolve, ci_config]
+    if: ${{ needs.resolve.outputs.enabled == 'true' && needs.resolve.outputs.runner == 'linux-aiter-oci-mi300x-1' }}
+    runs-on: linux-aiter-oci-mi300x-1
+    timeout-minutes: 120
+    container:
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }} # zizmor: ignore[unpinned-images]
+      credentials:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    defaults:
+      run:
+        shell: bash
+    env:
+      IN_JOB_CONTAINER: "true"
+      TEST_FILES: ${{ needs.resolve.outputs.test_files }}
+      MORI_SMOKE: ${{ needs.resolve.outputs.mori_smoke }}
+      FAILED_RUN_ID: ${{ needs.resolve.outputs.failed_run_id }}
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+          persist-credentials: false
+
+      - name: Sync submodules
+        run: |
+          set -ex
+          git submodule sync
+          git submodule update --init --recursive --depth 1 --jobs 4
+          echo "CK commit: $(git -C 3rdparty/composable_kernel rev-parse HEAD)"
+
+      - name: Run focused validation
+        run: python3 .github/scripts/aiter_revert_fast.py
+
+      - name: Upload focused validation log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: aiter-revert-fast-${{ github.run_id }}
+          path: latest_test.log
+          if-no-files-found: warn
+          retention-days: 7

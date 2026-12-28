@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [linux-aiter-oci-mi300x-1.no-dind-trial] # TODO: add more runners
+        runner: [linux-aiter-oci-mi300x-1] # TODO: add more runners
     name: Operators tuning
     runs-on: ${{ matrix.runner }}
     needs: ci_config
@@ -42,7 +42,7 @@ jobs:
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Sync submodules
         run: |
@@ -68,19 +68,19 @@ jobs:
 
       - name: Test Performance before tuning
         env:
-          SHAPES: ${{ github.event.inputs.shapes }}
+          TUNING_SHAPES: ${{ github.event.inputs.shapes }}
         run: |
           set -ex
-          ./.github/scripts/op_tune.sh test "${SHAPES}"
+          ./.github/scripts/op_tune.sh test "${TUNING_SHAPES}"
 
       - name: Operators tuning Tests
         env:
-          SHAPES: ${{ github.event.inputs.shapes }}
-          ARGUMENTS: ${{ github.event.inputs.arguments }}
+          TUNING_SHAPES: ${{ github.event.inputs.shapes }}
+          TUNING_ARGUMENTS: ${{ github.event.inputs.arguments }}
         run: |
           set -ex
           echo "Running Operators tuning Tests..."
-          ./.github/scripts/op_tune.sh tune "${SHAPES}" "${ARGUMENTS}"
+          ./.github/scripts/op_tune.sh tune "${TUNING_SHAPES}" "${TUNING_ARGUMENTS}"
 
       - name: Show the difference after tuning
         run: |
@@ -89,10 +89,10 @@ jobs:
 
       - name: Test Performance after tuning
         env:
-          SHAPES: ${{ github.event.inputs.shapes }}
+          TUNING_SHAPES: ${{ github.event.inputs.shapes }}
         run: |
           set -ex
-          ./.github/scripts/op_tune.sh test "${SHAPES}"
+          ./.github/scripts/op_tune.sh test "${TUNING_SHAPES}"
 
       - name: Upload tuned CSVs
         if: always()

@@ -19,12 +19,12 @@ jobs:
       matrix:
         include:
           # Python 3.12 tests
-          - runner: linux-aiter-oci-mi300x-1.no-dind-trial
+          - runner: linux-aiter-oci-mi300x-1
             label: MI300X-py312
             python_version: "3.12"
             docker_image: rocm/pytorch:rocm7.2_ubuntu24.04_py3.12_pytorch_release_2.9.1
           # Python 3.10 tests
-          - runner: linux-aiter-oci-mi300x-1.no-dind-trial
+          - runner: linux-aiter-oci-mi300x-1
             label: MI300X-py310
             python_version: "3.10"
             docker_image: rocm/pytorch:rocm7.2_ubuntu22.04_py3.10_pytorch_release_2.9.1
@@ -40,7 +40,7 @@ jobs:
         shell: bash
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download wheel artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -70,10 +70,10 @@ jobs:
 
       - name: Determine wheel to test
         env:
-          PYTHON_VERSION: ${{ matrix.python_version }}
           WHEEL_NAMES: ${{ inputs.wheel_names }}
         run: |
           # Convert Python version to wheel format (e.g., 3.12 -> cp312)
+          PYTHON_VERSION="${{ matrix.python_version }}"
           CP_VERSION="cp${PYTHON_VERSION/./}"
 
           echo "Looking for wheel matching: ${CP_VERSION}"
@@ -200,7 +200,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download wheel artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -230,10 +230,10 @@ jobs:
 
       - name: Determine wheel to test
         env:
-          PYTHON_VERSION: ${{ matrix.python_version }}
           WHEEL_NAMES: ${{ inputs.wheel_names }}
         run: |
           # Convert Python version to wheel format (e.g., 3.12 -> cp312)
+          PYTHON_VERSION="${{ matrix.python_version }}"
           CP_VERSION="cp${PYTHON_VERSION/./}"
 
           echo "Looking for wheel matching: ${CP_VERSION}"
