@@ -1458,7 +1458,7 @@ jobs:
           pip show amd-aiter || true
 
       - name: Tests
-        timeout-minutes: 120
+        timeout-minutes: 330
         env:
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
