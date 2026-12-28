@@ -379,7 +379,7 @@ class MegaMoEGfx1250:
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
-        res = self._moev2(dict(locals())) if shared_experts is None else None
+        res = self._moev2(dict(locals()))
         if res is not None:
             return res
         if combine_wire is not None:
@@ -417,15 +417,8 @@ class MegaMoEGfx1250:
                 raise ValueError(
                     "shared_experts requires fused scatter without shared_add/ready"
                 )
-            if (
-                shared_experts.x.shape != hidden_states.shape
-                or shared_experts.x.device != hidden_states.device
-            ):
-                raise ValueError(
-                    "shared expert input must match local hidden_states shape/device"
-                )
             shared_add = shared_experts.output
-            ep._combine.preload_shared(shared_add.shape[0])
+            shared_sync = ep.prepare_shared(shared_experts, hidden_states)
         batch = ep.dispatch(
             hidden_states,
             topk_weights,
@@ -446,7 +439,7 @@ class MegaMoEGfx1250:
                 hooked = dataclasses.replace(
                     target.scatter,
                     stage1_gemm1=partial(hook, shared_experts=shared_experts),
-                    shared_gemm2=(shared_experts, ep._combine._gemm2_sync),
+                    shared_gemm2=(shared_experts, shared_sync),
                 )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked

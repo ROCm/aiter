@@ -97,6 +97,18 @@ class _EpDispatcher:
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         return self._combine.prepare(batch, quant_bits)
 
+    def prepare_shared(self, shared, hidden_states):
+        """Prepare the local shared reduction and return its GEMM2 sync state."""
+        if (
+            shared.x.shape != hidden_states.shape
+            or shared.x.device != hidden_states.device
+        ):
+            raise ValueError(
+                "shared expert input must match local hidden_states shape/device"
+            )
+        self._combine.preload_shared(shared.output.shape[0])
+        return self._combine._gemm2_sync
+
     def combine(
         self,
         routing: Routing,

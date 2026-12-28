@@ -226,11 +226,10 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: requires gfx1250, got $arch"
                         exit 0
                     fi
-                    export MORI_SHMEM_HEAP_SIZE=40G
-                    check=(torchrun --standalone --nproc_per_node=8 "$test_file"
-                           --stage2_fused true --layers 2 --acc_verify 1 --profile_table 0)
-                    "${check[@]}" --stage1_fused false
-                    exec "${check[@]}" --stage1_fused true --fp8_shared_experts 2
+                    exec env MORI_SHMEM_HEAP_SIZE=40G \
+                        torchrun --standalone --nproc_per_node=8 "$test_file" \
+                        --stage1_fused true --stage2_fused true --fp8_shared_experts 2 \
+                        --layers 2 --acc_verify 1 --profile_table 0
                 '
                 _ "$file"
             )

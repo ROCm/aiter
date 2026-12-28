@@ -11,6 +11,7 @@ from aiter.ops.enum import ActivationType
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
+    gate_up_limit,
     get_flydsl_activation_name,
 )
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
@@ -24,14 +25,14 @@ _GATE_UP_TILES = {1: (128, 256, 256, 3), 2: (64, 128, 256, 3)}
 _COMPACT_UP_TILE = (64, 64, 256, 4)
 _STANDALONE_TILE = (64, 128, 128, 3)
 # EP4 TPR64 favored a smaller down tile at four CTAs per CU.
-_DOWN_TILES = (_GATE_UP_TILES[1], _GATE_UP_TILES[2], (32, 32, 256, 3))
+_DOWN_TILES = {**_GATE_UP_TILES, 4: (32, 32, 256, 3)}
 
 
 def _shared_spec(n, k, experts, tile):
     """M is a runtime argument so different token counts share the same kernel."""
     tm, tn, tk, buffers = tile
     buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
-    return (0, n, k, tm, tn, tk, buffers, experts)
+    return (n, k, tm, tn, tk, buffers, experts)
 
 
 class SharedExperts:
@@ -111,7 +112,8 @@ class SharedExperts:
         )
 
         self.down_specs = tuple(
-            _shared_spec(hidden, inter, experts, tile) for tile in _DOWN_TILES
+            (occ, _shared_spec(hidden, inter, experts, tile))
+            for occ, tile in _DOWN_TILES.items()
         )
         self._up_specs = {
             occ: _shared_spec(2 * inter, hidden, experts, tile)
@@ -168,7 +170,7 @@ class SharedExperts:
         beta, linear_beta, _ = normalize_mxfp4_activation_params(
             activation, situ_beta, situ_linear_beta, limit
         )
-        limit = limit or (7.0 if act == "swiglu" else float("inf"))
+        limit = gate_up_limit(limit, swiglu=act == "swiglu")
         if not self._gate_up:
             return self.output
         stream = current_stream_arg(self.x.device)

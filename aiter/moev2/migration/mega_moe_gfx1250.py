@@ -155,7 +155,7 @@ def _supported_device() -> bool:
 
 
 def claims(call) -> bool:
-    if not _supported_device():
+    if call.get("shared_experts") is not None or not _supported_device():
         return False
     mega = call["mega"]
     if not _op_floats_ok(mega, call):

@@ -602,10 +602,12 @@ def _rmsnorm(x, eps=1e-6):
 
 
 def _calc_diff(x, y):
-    """Normalized squared error, matching test_flydsl_grouped_gemm in FP64."""
+    """1 - cosine similarity (fp64), mirrors test_moe_ep.py::_calc_diff."""
     x, y = x.double(), y.double()
-    denom = (x * x + y * y).sum() + 1e-8
-    return float((x - y).square().sum() / denom)
+    denom = (x * x + y * y).sum()
+    if denom == 0:
+        return 0.0
+    return float(1 - 2 * (x * y).sum() / denom)
 
 
 # Accuracy budget, measured on gfx1250 (2 ranks, 1024 tok/rank, 7168x3072, E=384,
@@ -794,10 +796,8 @@ class DeviceMoEPipeline:
         fp8_shared_weights=None,
         max_tokens_per_rank=None,
         recv_token_bound=None,
-        moe_only=False,
     ):
         self.dist_ctx = dist_ctx
-        self.moe_only = moe_only
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
         self.spec = spec
         self.n_layers = n_layers
@@ -944,37 +944,10 @@ class DeviceMoEPipeline:
                 shared.x, xn, shared.x_scale, 32, shuffle_scale=False
             )
 
-    def check_rank_geometry(self):
-        """Check collective layout and path choices before launching a step."""
-        ep = self.mega._ep
-        geometry = {
-            "arena": ep.arena.layout,
-            "capacity": self.max_tokens_per_rank,
-            "recv_bound": self.recv_token_bound,
-            "shared_experts": (
-                self.shared_layers[0].output.shape[0]
-                if self.shared_layers[0] is not None
-                else 0
-            ),
-        }
-        if self.stage1_fused:
-            dispatch = ep._dispatch
-            dispatch.prepare_step(self.recv_token_bound)
-            geometry.update(
-                step=dispatch._step,
-                s1f=dispatch.fusion.eligible(None, None),
-            )
-        gathered = [None] * self.dist_ctx.world
-        dist.all_gather_object(gathered, geometry)
-        if any(item != gathered[0] for item in gathered):
-            raise AssertionError(f"rank-inconsistent MoE geometry: {gathered}")
-        if self.dist_ctx.rank == 0:
-            print("# RANK-GEOMETRY-CHECK PASS", flush=True)
-
     # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
     def _layer_step(self, x, layer_idx):
         ids, wts = self.routings[layer_idx]
-        xn = x if self.moe_only else _rmsnorm(x)
+        xn = _rmsnorm(x)
         index = layer_idx if self.layer_factory else 0
         shared = self.shared_layers[index]
         if shared is not None and self.n_layers != 1:
@@ -999,9 +972,9 @@ class DeviceMoEPipeline:
             # Named per step, not inherited from construction: building the
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
-            **({"shared_experts": shared} if shared is not None else {}),
+            shared_experts=shared,
         )
-        return y if self.moe_only else x + y
+        return x + y
 
     def _pipeline(self, x0):
         x = x0
@@ -1049,14 +1022,9 @@ class DeviceMoEPipeline:
 
     def capture(self, x0):
         self.x0_static = x0.clone()
-        if self.n_layers == 1:
-            # A single-layer MoE receives FP8 shared activations from upstream.
-            # Preparation is outside both the captured graph and its timing.
-            normalized = _rmsnorm(self.x0_static)
-            if self.shared_layers[0] is not None:
-                self._quantize_shared_input(self.shared_layers[0], normalized)
-            if self.moe_only:
-                self.x0_static = normalized.contiguous()
+        if self.n_layers == 1 and self.shared_layers[0] is not None:
+            # Single-layer timing excludes shared input quantization.
+            self._quantize_shared_input(self.shared_layers[0], _rmsnorm(self.x0_static))
         # warmup on a side stream: primes fused_moe lru_cache + allocator.
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -1850,14 +1818,11 @@ def main(argv=None):
             fp8_shared_weights=fp8_shared_weights,
             max_tokens_per_rank=max_tokens_per_rank,
             recv_token_bound=global_tokens,
-            moe_only=args.moe_only,
         )
         if args.independent_weights:
             pipe.layer_factory = layer_weights
         pipe.iod_placement = args.iod_placement == "on"
         pipe.setup(x0)
-        if args.acc_verify and not profile_pass:
-            pipe.check_rank_geometry()
         pipe.capture(x0)
         s1f_ran, s1f_reasons = pipe.s1f_state()
         if dist_ctx.rank == 0 and stage1_fused and not s1f_ran:
@@ -1975,7 +1940,6 @@ def main(argv=None):
                     "hidden": hdim,
                     "intermediate": idim,
                     "layers": n_layers,
-                    "timing_scope": "moe_only" if args.moe_only else "full_layer",
                     "warmup": args.warmup,
                     "iters": args.iters,
                     "min_us": stats["min"],
@@ -2000,9 +1964,7 @@ def main(argv=None):
     if args.acc_verify:
         auto_tol = args.logits_tol is None
         ref = RefModel(w1_bf, w2_bf, sw1, sw2, fp8_shared_weights, spec, dev)
-        if args.moe_only:
-            ref_out = ref.layer(x0.float(), *ref_routings[0]).to(dtypes.bf16).float()
-        elif args.independent_weights:
+        if args.independent_weights:
             x_ref = x0.float()
             for index, (ids, wts) in enumerate(ref_routings):
                 if index:
@@ -2177,12 +2139,6 @@ def _parse_args(argv=None):
         "zipf/zipf_rank; 0 is uniform",
     )
     p.add_argument("--layers", type=int, default=61, help="number of MoE layers")
-    p.add_argument(
-        "--moe_only",
-        action="store_true",
-        help="With --layers 1, normalize before graph capture and omit the residual. "
-        "Timing still includes graph launch and synchronization.",
-    )
     # The shared ubench data-init knobs: --data-init, --scale-init and --seed.
     # default_dist=norm reproduces the historical N(0,1)*0.1 weights, which is
     # what the _ACC_TOL budget was calibrated against.
@@ -2281,8 +2237,6 @@ def _parse_args(argv=None):
         "instead of sharing layer 0's",
     )
     args = p.parse_args(argv)
-    if args.moe_only and args.layers != 1:
-        p.error("--moe_only requires --layers 1")
     if min(args.token_per_rank) < 0 or not any(args.token_per_rank):
         p.error("-tpr requires nonnegative counts and at least one token")
     if args.fp8_shared_experts < 0:

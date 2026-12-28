@@ -456,6 +456,7 @@ def test_shared_gate_up():
     """Exercise staged activation, odd expert strides and every shared tile."""
     from aiter import ActivationType
     from aiter.ops.flydsl import shared_expert
+    from aiter.ops.flydsl.moe_common import apply_gate_up
 
     m, h, inter = 65, 1024, 384
     device = "cuda"
@@ -484,17 +485,17 @@ def test_shared_gate_up():
     shared = shared_expert.SharedExperts(*inputs)
     # The down launch reuses all three candidates. S1F must still switch
     # gate/up tiles at both the token and available-worker boundaries.
-    assert [spec[3:6] for spec in shared.down_specs] == [
-        (128, 256, 256),
-        (64, 128, 256),
-        (32, 32, 256),
-    ]
+    assert {occ: spec[2:5] for occ, spec in shared.down_specs} == {
+        1: (128, 256, 256),
+        2: (64, 128, 256),
+        4: (32, 32, 256),
+    }
     threshold = 2 * (2 * inter // 64)
     for occupancy in (1, 2):
         regular = shared.gate_up_spec(occupancy, threshold - 1, tokens=64)
         assert regular is shared.gate_up_spec(occupancy, threshold, tokens=65)
         compact = shared.gate_up_spec(occupancy, threshold, tokens=64)
-        assert compact[3:6] == (64, 64, 256)
+        assert compact[2:5] == (64, 64, 256)
         assert compact is shared.gate_up_spec(occupancy, threshold + 1, tokens=1)
 
     # Integer operands and power-of-two scales keep the fp32 dot products exact.
@@ -504,24 +505,15 @@ def test_shared_gate_up():
     ).repeat_interleave(32, -1)
     pairs = (a @ b.transpose(-1, -2)).bfloat16().float()
     gate, up = pairs[..., ::2], pairs[..., 1::2]
-    limit, beta, linear = 2.0, 3.0, 5.0
-    clipped = gate.clamp(max=limit)
-    cases = (
-        (ActivationType.Silu, torch.nn.functional.silu(gate) * up),
-        (
-            ActivationType.Swiglu,
-            clipped * torch.sigmoid(1.702 * clipped) * (up.clamp(-limit, limit) + 1),
-        ),
-        (
-            ActivationType.Situv2,
-            beta
-            * torch.tanh(gate / beta)
-            * torch.sigmoid(gate)
-            * linear
-            * torch.tanh(up / linear),
-        ),
-    )
-    for act, values in cases:
+    beta, linear = 3.0, 5.0
+    for act, name, limit in (
+        (ActivationType.Silu, "silu", None),
+        (ActivationType.Silu, "silu", 2.0),
+        (ActivationType.Swiglu, "swiglu", None),
+        (ActivationType.Swiglu, "swiglu", 2.0),
+        (ActivationType.Situv2, "situv2", None),
+    ):
+        values = apply_gate_up(gate, up, name, limit, beta, linear)
         values = values.bfloat16().float().reshape(2, m, -1, 32)
         exponent = (values.abs().amax(-1).clamp_min(1e-10) / 448).log2().ceil()
         expected_scale = (exponent + 127).byte()
@@ -530,7 +522,7 @@ def test_shared_gate_up():
         )
         options = {
             "activation": act,
-            "swiglu_limit": limit if act == ActivationType.Swiglu else 0.0,
+            "swiglu_limit": limit or 0.0,
             "situ_beta": beta,
             "situ_linear_beta": linear,
         }
@@ -554,7 +546,7 @@ def test_shared_gate_up():
                     shared.a2.float(),
                     rtol=0.01,
                     atol=0.01,
-                    msg=f"gate/up {act} {tile}",
+                    msg=f"gate/up {act} {limit=} {tile}",
                 )
                 < 0.001
             )

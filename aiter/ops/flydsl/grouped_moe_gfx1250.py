@@ -37,6 +37,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     current_stream_arg,
     ptr_arg,
 )
+from aiter.ops.flydsl.moe_common import gate_up_limit
 
 # Opt-in switch for the gfx1250 FlyDSL grouped-GEMM path.
 _TRUTHY_ENV = ("1", "true", "True", "yes", "YES")
@@ -1366,13 +1367,7 @@ def _grouped_a8w4_tdm_moe(
         stage1_act = 3
     else:
         stage1_act = 1
-    # SiTUv2 is bounded by construction and takes no clamp, so the limit only
-    # ever applies to swiglu.
-    sl = (
-        float(swiglu_limit)
-        if swiglu_limit
-        else (7.0 if activation == ActivationType.Swiglu else float("inf"))
-    )
+    sl = gate_up_limit(swiglu_limit, swiglu=activation == ActivationType.Swiglu)
     _situ_kw = {"situ_beta": situ_beta, "situ_linear_beta": situ_linear_beta}
     disable_gemm1_act = _as_bool(
         os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_ACT"), False

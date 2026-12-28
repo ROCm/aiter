@@ -1018,8 +1018,8 @@ def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
 
     monkeypatch.setattr(bench, "_PLAN_PREFETCH", True)
     pipeline = object.__new__(bench.DeviceMoEPipeline)
-    pipeline.mega = Mock()
-    pipeline.moe_only = True
+    x = torch.ones(1, 256)
+    pipeline.mega = Mock(return_value=x)
     pipeline.n_layers = 1
     pipeline.routings = [(object(), object())]
     pipeline.layer_factory = None
@@ -1028,7 +1028,7 @@ def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
     pipeline.combine_quant = "none"
     # EP4 capacity is 2048, but 515 tokens can select a different tile.
     pipeline.recv_token_bound = sum((512, 1, 1, 1))
-    pipeline._pipeline(object())
+    pipeline._pipeline(x)
     pipeline.mega.prefetch_compact_plan.assert_called_once_with(
         pipeline.routings[0][0], recv_token_bound=515
     )
@@ -1450,7 +1450,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
             tokens = live[17]
             assert live[-1].value == 12345
             if up:
-                assert up[4] == (64 if tokens <= 64 else 128)
+                assert up[3] == (64 if tokens <= 64 else 128)
             launches.append((loc, tokens))
 
         return run
@@ -1560,7 +1560,9 @@ def test_forward_runs_shared_experts_once(eligible):
     shared = NS(x=x, output=x.unsqueeze(0), forward=Mock())
     scatter = Stage2ScatterContext(77, 16, 16384, 8192, 4, ids)
     target = NS(scatter=scatter, dispatch_context=scatter)
-    ep = Mock(adds_shared=True)
+    ep = object.__new__(transport._EpDispatcher)
+    ep._combine = Mock(adds_shared=True)
+    ep.dispatch, ep.prepare, ep.combine = Mock(), Mock(), Mock()
     ep._dispatch = Mock(spec=MM._CompactDispatch, fusion=Mock())
     fusion = ep._dispatch.fusion
     fusion.eligible.return_value = eligible

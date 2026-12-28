@@ -3509,7 +3509,6 @@ def _launch_gemm_a8w4_tdm(
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
     ``shared_down`` holds the three occupancy specs from SharedExperts.
-    A zero M selects the live ``shared_rows`` on each graph replay.
     ``loc_sched`` (persistent, IOD-placed B): every workgroup of cluster b
     (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
     c the launch's rotation (``launch_rotation``); the cluster visits only
@@ -3613,8 +3612,8 @@ def _launch_gemm_a8w4_tdm(
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
-        shared_spec = shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
-        spec_rows, shared_columns, shared_inner = shared_spec[:3]
+        shared_spec = dict(shared_down)[shared_occupancy]
+        shared_columns, shared_inner, shared_tile_m = shared_spec[:3]
         shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
             build_shared_task(
                 shared_spec,
@@ -3796,7 +3795,7 @@ def _launch_gemm_a8w4_tdm(
                 else:
                     # Without combine_sync, fence the shared LDS arena here.
                     workgroup_barrier()
-                shared_tasks = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
+                shared_tasks = ceildiv(shared_m, shared_tile_m) * shared_n_tiles
                 shared_worker = (
                     fx.block_idx.x + persistent_workers - shared_offset
                 ) % persistent_workers
@@ -3829,7 +3828,7 @@ def _launch_gemm_a8w4_tdm(
                 # Shared tasks use no multicast or cluster barrier, and each
                 # CTA owns one independent N slab in local token order.
                 slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
-                shared_tiles = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
+                shared_tiles = ceildiv(shared_m, shared_tile_m) * shared_n_tiles
                 if slab < shared_tiles:
                     run_shared(slab)
 
@@ -3872,9 +3871,8 @@ def _launch_gemm_a8w4_tdm(
     )
     shared_args = ()
     if const_expr(bool(shared_down)):
-        shared_rows = shared_rows if spec_rows == 0 else fx.Int32(spec_rows)
         if const_expr(not persistent_workers):
-            shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
+            shared_tiles = ceildiv(shared_rows, shared_tile_m) * shared_n_tiles
             shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
             grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
         shared_args = (

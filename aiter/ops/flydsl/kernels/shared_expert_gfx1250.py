@@ -30,38 +30,33 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
 def build_shared_task(
     spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
 ):
-    """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb,experts) spec.
+    """Build the supplied (N,K,tile_m,tile_n,tile_k,nb,experts) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
     Gate/up weights interleave gate and up columns. All shared experts read
     the same local input in original token order, bypassing dispatch.
     The gate/up activation and MXFP8 quantization produce separate per-expert
     activations. Down reads these activations and writes BF16.
-    M=0 denotes a runtime row count. Task indexing and expert strides always
-    use the supplied runtime rows. Returns (task, block, name, layout,
-    tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
+    Returns (task, block, name, layout, tiles_per_m_tile). Multiply the
+    last value by ceil(rows / tile_m) for the runtime task count.
     """
-    m, n, k, tm, tn, tk, nb, experts = spec
+    n, k, tm, tn, tk, nb, experts = spec
     if tm == tn:
         m_warp = n_warp = 2
     if activation not in ("silu", "swiglu"):
         raise ValueError("inline shared tasks support only SiLU and SwiGLU")
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
-    if (
-        m < 0
-        or min(n, k, tm, tn, tk) <= 0
-        or not all(
-            (
-                nb >= 2,
-                tm % (16 * m_warp) == 0,
-                tn % (16 * n_warp) == 0,
-                tn % (64 if gate_up else 32) == 0,
-                n % tn == 0,
-                tk % 128 == 0,
-                k % 32 == 0,
-                nb <= shared_buffer_limit(k, tk, inline=True),
-            )
+    if min(n, k, tm, tn, tk) <= 0 or not all(
+        (
+            nb >= 2,
+            tm % (16 * m_warp) == 0,
+            tn % (16 * n_warp) == 0,
+            tn % (64 if gate_up else 32) == 0,
+            n % tn == 0,
+            tk % 128 == 0,
+            k % 32 == 0,
+            nb <= shared_buffer_limit(k, tk, inline=True),
         )
     ):
         raise ValueError("Invalid shared task shape or pipeline configuration")
@@ -157,7 +152,7 @@ def launch_shared_gemm2_ep():
 
     def sync(*args):
         # Import mori only when tracing the fused synchronization path.
-        from .mega_moe_gfx1250.combine import combine_sync
+        from .mega_moe_gfx1250.combine_sync import combine_sync
 
         combine_sync(*args)
 

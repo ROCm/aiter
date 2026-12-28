@@ -273,6 +273,7 @@ def test_grouped_launch_abis_are_isolated():
     sources = set(AOT_CACHES["grouped_gemm_a8w4_tdm_gfx1250"]["sources"])
     assert "kernels/shared_expert_gfx1250.py" not in sources
     assert "kernels/mega_moe_gfx1250/combine.py" not in sources
+    assert "kernels/mega_moe_gfx1250/combine_sync.py" not in sources
     for ep in (launch_gemm_a8w4_tdm_ep(), launch_shared_gemm2_ep()):
         assert not getattr(ep, "_aiter_aot", None)
         assert ep.compile_hints == hints
@@ -313,7 +314,9 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
         monkeypatch.setenv("AITER_MOE_LOC_PW", "256")
     sync = Stage2SyncContext(1, 64, ids, ids)
     shared = object.__new__(SharedExperts)
-    shared.down_specs = ((0, 256, 256, 64, 128, 128, 2, 2),) * 3
+    shared.down_specs = tuple(
+        (occ, (256, 256, 64, 128, 128, 2, 2)) for occ in (4, 1, 2)
+    )
     scatter = Stage2ScatterContext(
         77, 16, 16384, 8192, 4, ids, shared_gemm2=(shared, sync)
     )
@@ -354,23 +357,22 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
 @pytest.mark.parametrize(
     "index,value",
     [
-        (0, -1),  # negative rows
-        (1, 0),  # empty dimension
-        (1, 320),  # incomplete N tile
-        (2, 511),  # incomplete scale group
-        (2, 256),  # one K tile cannot fill the two preload slots
-        (3, 48),  # fractional M warp tile
-        (4, 80),  # fractional N warp tile
-        (4, 32),  # a gate/up group needs 64 columns
-        (5, 192),  # incomplete WMMA K tile
-        (6, 1),  # no pipeline
-        (7, 0),  # no experts
+        (0, 0),  # empty dimension
+        (0, 320),  # incomplete N tile
+        (1, 511),  # incomplete scale group
+        (1, 256),  # one K tile cannot fill the two preload slots
+        (2, 48),  # fractional M warp tile
+        (3, 80),  # fractional N warp tile
+        (3, 32),  # a gate/up group needs 64 columns
+        (4, 192),  # incomplete WMMA K tile
+        (5, 1),  # no pipeline
+        (6, 0),  # no experts
     ],
 )
 def test_inline_shared_tile_guards(index, value, monkeypatch):
     from aiter.ops.flydsl.kernels import shared_expert_gfx1250 as shared
 
-    spec = [0, 640, 512, 64, 128, 256, 3, 2]
+    spec = [640, 512, 64, 128, 256, 3, 2]
     spec[index] = value
     monkeypatch.setattr(
         shared,
@@ -390,14 +392,15 @@ def test_shared_buffer_bound_and_square_warps(monkeypatch):
 
     assert shared_buffer_limit(256, 128, inline=False) == 2
     assert shared_buffer_limit(256, 128, inline=True) == 3
-    assert _shared_spec(512, 256, 2, (128, 256, 256, 3))[6] == 2
+    spec = _shared_spec(512, 256, 2, (128, 256, 256, 3))
+    assert spec == (512, 256, 128, 256, 256, 2, 2)
 
     def build(**kw):
         assert kw["m_warp"] == kw["n_warp"] == 2
         return None, 128, "test", {"arena": 81920}
 
     monkeypatch.setattr(shared, "build_gemm_a8w8_task", build)
-    spec = (0, 512, 256, 64, 64, 128, 3, 2)
+    spec = (512, 256, 64, 64, 128, 3, 2)
     with pytest.raises(ValueError, match="occupancy"):
         shared.build_shared_task(
             spec, m_warp=1, n_warp=4, lds_base=[None], occupancy=4, gate_up=True
@@ -425,7 +428,7 @@ def test_down_tile_must_cover_whole_n_warps(monkeypatch):
     )
     with pytest.raises(ValueError, match="Invalid shared task"):
         shared.build_shared_task(
-            (0, 576, 512, 64, 96, 256, 3, 2),
+            (576, 512, 64, 96, 256, 3, 2),
             m_warp=1,
             n_warp=4,
             lds_base=[None],

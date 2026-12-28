@@ -14,9 +14,11 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+from aiter.ops.flydsl.kernels.act import silu_clamped_mul_batch, swiglu_mul_batch
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     DS_WAIT_LIMIT,
     INST_PREFETCH,
+    batched_situv2,
     flush_lds_store,
     gemm_a8w8_k_pipe_valid,
     gemm_a8w8_use_quadrant,
@@ -24,6 +26,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     make_lds_copy_ops,
     pipeline_fence,
     prefetch_kernel_code,
+    situv2_consts,
     workgroup_barrier,
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
@@ -1321,11 +1324,6 @@ def build_gemm_a8w8_task(
                 if (r < mn_oob) and in_tile:
                     if const_expr(gate_up):
                         lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 64
-                        from aiter.ops.flydsl.kernels.act import (
-                            silu_clamped_mul_batch,
-                            swiglu_mul_batch,
-                        )
-
                         gates = [
                             fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
                             for e in range_constexpr(32)
@@ -1335,11 +1333,6 @@ def build_gemm_a8w8_task(
                             for e in range_constexpr(32)
                         ]
                         if const_expr(activation == "situv2"):
-                            from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
-                                batched_situv2,
-                                situv2_consts,
-                            )
-
                             # Match routed gfx1250 SiTUv2: bounded without clamp.
                             activated = batched_situv2(
                                 list(zip(gates, ups)),

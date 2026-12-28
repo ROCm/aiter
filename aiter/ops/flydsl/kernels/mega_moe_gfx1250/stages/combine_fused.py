@@ -11,14 +11,13 @@ from ..combine import (
     CHUNK_ELEMS as _COMBINE_CHUNK_ELEMS,
 )
 from ..combine import (
-    COMBINE_ARRIVAL_WORDS,
     COMBINE_LDS_BUDGET,
     _make_combine_direct_reduce,
     _make_combine_fused_reduce,
-    _make_combine_fused_sync,
     combine_direct_reduce_blocks,
     combine_reduce_lds_bytes,
 )
+from ..combine_sync import COMBINE_ARRIVAL_WORDS, _make_combine_fused_sync
 from ..config import _WAVE_SIZE
 from ..recipe import _COMBINE_WIRE_QUANT, MegaMoEConfig
 from ..types import Stage2ScatterContext, Stage2SyncContext, _from_gpu_ptr

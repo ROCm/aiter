@@ -918,6 +918,7 @@ def make_s1f_stage1(
                     activation="swiglu" if stage1_act == 2 else "silu",
                 )
             )
+            shared_columns, shared_inner, shared_tile_m = shared_up[:3]
             assert shared_block == block
             ARENA = max(ARENA, shared_layout["arena"])
         # The ring lives inside the GEMM arena, so a producer CTA's LDS
@@ -1751,14 +1752,14 @@ def make_s1f_stage1(
                 # tiles while producers dispatch, then join the routed queue.
                 if slot_id >= fx.Int32(P):
                     shared_tiles = (
-                        (inp_cur_tok + shared_up[3] - 1) // shared_up[3]
+                        (inp_cur_tok + shared_tile_m - 1) // shared_tile_m
                     ) * shared_n_tiles
                     for task_id in range(bid - fx.Int32(P), shared_tiles, G - P):
                         shared_task(
                             *shared_ptrs,
                             inp_cur_tok,
-                            fx.Int32(shared_up[1]),
-                            fx.Int32(shared_up[2]),
+                            fx.Int32(shared_columns),
+                            fx.Int32(shared_inner),
                             task_id,
                             f32_swiglu_limit,
                         )
