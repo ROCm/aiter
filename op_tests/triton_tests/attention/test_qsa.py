@@ -810,7 +810,8 @@ def test_qsa_scorer_variant_ignores_batch_shape(
     monkeypatch, kernel, heads, stacked_decode, rows
 ):
     """New row counts, request counts and unaligned per-row vectors give the
-    same Triton specialization. No kernel runs, so this needs no GPU."""
+    same Triton specialization, apart from a count of 1, which keeps its own.
+    No kernel runs, so this needs no GPU."""
     from triton.backends.compiler import GPUTarget
     from triton.compiler.compiler import make_backend
     from triton.runtime.jit import create_function_from_signature
@@ -850,7 +851,8 @@ def test_qsa_scorer_variant_ignores_batch_shape(
     def vector(length, offset):
         return torch.zeros(length + offset, dtype=torch.int32, device="cpu")[offset:]
 
-    for tokens, requests, offset in zip(rows, (1, 16, 3, 2), (0, 0, 1, 3)):
+    batches = list(zip(rows, (1, 16, 3, 2), (0, 0, 1, 3)))
+    for tokens, requests, offset in batches:
         qsa.qsa_paged_mqa_logits(
             torch.zeros((tokens, heads, 128), dtype=torch.bfloat16, device="cpu"),
             torch.zeros((4, 16, 1, 128), dtype=torch.bfloat16, device="cpu"),
@@ -862,7 +864,10 @@ def test_qsa_scorer_variant_ignores_batch_shape(
             stacked_decode=stacked_decode,
         )
     assert [name for name, _ in seen] == [kernel] * len(rows)
-    assert all(key == seen[0][1] for _, key in seen), seen
+    # One specialization for each (rows == 1, requests == 1) class.
+    first = {}
+    for (_, key), (tokens, requests, _) in zip(seen, batches):
+        assert first.setdefault((tokens == 1, requests == 1), key) == key, seen
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])

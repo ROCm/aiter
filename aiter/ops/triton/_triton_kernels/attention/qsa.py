@@ -43,9 +43,12 @@ _qsa_paged_mqa_logits_stacked_repr = make_kernel_repr(
 
 # The row and request counts change at every step, and the caller's vectors can
 # be unaligned slices. A specialization on them compiles new variants in serving.
+# Only the alignment class goes: a count of 1 keeps its own variant, which keeps
+# single-row and single-request calls as fast as before.
 _qsa_scorer_jit_kwargs = {
-    "do_not_specialize": ["num_tokens", "num_requests"],
     "do_not_specialize_on_alignment": [
+        "num_tokens",
+        "num_requests",
         "token_to_request_ptr",
         "query_positions_ptr",
         "context_lens_ptr",
