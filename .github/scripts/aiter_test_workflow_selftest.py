@@ -8,6 +8,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "aiter-test.yaml"
+WHEEL_BUILD = REPO_ROOT / ".github" / "scripts" / "aiter_wheel_build.sh"
 ALLOWED_LABELS = {"run-ci", "ci:mi300x", "ci:multi-gpu"}
 REJECTED_LABELS = {"ci:triton-300x", "ci:triton-355", "ci:vllm", "ci:sglang"}
 
@@ -56,11 +57,48 @@ def aiter_test_job_runs(action: str, label: str = "") -> bool:
     return action != "labeled" or label in ALLOWED_LABELS
 
 
+def assert_wheel_build_cache_and_deps_wiring(text: str) -> None:
+    build_job = job_body(text, "build_aiter_wheels")
+    if ".aiter-pip-cache" in build_job:
+        raise AssertionError("pip cache must stay outside the checkout")
+    required = [
+        "path: ${{ runner.temp }}/aiter-pip-cache",
+        "PIP_CACHE_HOST_DIR: ${{ runner.temp }}/aiter-pip-cache",
+        'mkdir -p "${PIP_CACHE_HOST_DIR}"',
+        '-v "${PIP_CACHE_HOST_DIR}:/root/.cache/pip"',
+        "chown -R root:root /root/.cache/pip",
+        'rm -f "${WORKSPACE}/.aiter-build-deps-ready"',
+        "touch .aiter-build-deps-ready",
+        "if [ -f .aiter-build-deps-ready ]; then",
+        '-e AITER_CI_SKIP_BUILD_DEPS="${skip_build_deps}"',
+        "chmod -R a+rwX /root/.cache/pip",
+    ]
+    missing = [needle for needle in required if needle not in build_job]
+    if missing:
+        raise AssertionError(
+            "build_aiter_wheels is missing cache/deps wiring: " + ", ".join(missing)
+        )
+
+    script = WHEEL_BUILD.read_text(encoding="utf-8")
+    script_required = [
+        "AITER_CI_SKIP_BUILD_DEPS",
+        'if [ "${AITER_CI_SKIP_BUILD_DEPS:-0}" = 1 ]; then',
+        "Skipping build dependency install",
+        "bash .github/scripts/aiter_wheel_build_deps.sh",
+    ]
+    missing = [needle for needle in script_required if needle not in script]
+    if missing:
+        raise AssertionError(
+            "aiter_wheel_build.sh is missing skip-deps behavior: " + ", ".join(missing)
+        )
+
+
 def main() -> int:
     text = WORKFLOW.read_text(encoding="utf-8")
 
     for job_name in ("detect_aiter_test_scope", "ci-gate"):
         assert_job_gates_non_aiter_labels(text, job_name)
+    assert_wheel_build_cache_and_deps_wiring(text)
 
     expected = {
         ("opened", ""): True,
