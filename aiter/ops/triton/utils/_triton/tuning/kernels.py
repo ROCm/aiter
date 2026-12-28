@@ -341,6 +341,7 @@ def batched_gemm_bf16(shape, backend):
 @kernel(
     "FUSED-BF16-BMM-CAT-QUANT-PAD-MLA",
     dims=("B", "M", "N", "K"),
+    hbm_bits=(16, 16, 8),  # an FP8 output
     backend_kwarg=False,
 )
 def fused_bf16_bmm_cat_quant_pad_mla(shape, backend):
@@ -390,6 +391,7 @@ def fused_bf16_bmm_cat_quant_pad_mla(shape, backend):
 @kernel(
     "FUSED-BF16-BMM-ROPE-CAT-QUANT-PAD-CACHE-MLA",
     dims=("B", "M", "N", "K"),
+    hbm_bits=(16, 16, 8),  # an FP8 output
     backend_kwarg=False,
 )
 def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
@@ -615,7 +617,12 @@ def gemm_a16w32(shape, backend):
     return call, (x, w, w_bf16x3, y), should_skip
 
 
-@kernel("GEMM-A16W16-gated", backend_kwarg=False, bounds=(64, 128, 256, 512, 2048))
+@kernel(
+    "GEMM-A16W16-gated",
+    hbm_bits=(16, 16, 8),  # the bf16 output has N // 2 columns
+    backend_kwarg=False,
+    bounds=(64, 128, 256, 512, 2048),
+)
 def gemm_a16w16_gated(shape, backend):
     import torch
 
