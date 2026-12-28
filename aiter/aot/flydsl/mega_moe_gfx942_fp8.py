@@ -3,19 +3,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""AOT pre-compilation for MegaMoEGfx942Fp8 (EP 2 / 4 / 8 Qwen3 / Qwen3.5 / Qwen3-Next routed-expert MoE, one FlyDSL
-launch per rank).
+"""AOT pre-compilation for MegaMoEGfx942Fp8 (EP 2 / 4 / 8 Qwen3 / Qwen3.5 / Qwen3-Next
+routed-expert MoE, one FlyDSL launch per rank).
 
-One kernel per (model geometry, EP size, token capacity 128 / 512) on the 38-CU-per-XCD parts (MI300X / MI325X):
-every launch argument (pointers, token count, rank) is a runtime value, so a configuration has exactly one cache
-entry, shared by every rank and every token count up to its capacity. Each job calls ``mega_moe_gfx942_fp8.precompile``
-inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``), i.e. the runtime's own launch path, so the AOT
-and runtime keys match. Other CU counts (e.g. MI308X) build their entry at the first launch. gfx942 only.
+One kernel per (model geometry, EP size, token capacity 128 / 512) on the 38-CU-per-XCD
+parts (MI300X / MI325X): every launch argument (pointers, token count, rank) is a
+runtime value, so a configuration has exactly one cache entry, shared by every rank and
+every token count up to its capacity. Each job calls ``mega_moe_gfx942_fp8.precompile``
+inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``), i.e. the runtime's
+own launch path, so the AOT and runtime keys match. Other CU counts (e.g. MI308X) build
+their entry at the first launch. gfx942 only.
 
-First use: this module is a ``WARM_UP_MODULES`` entry (``sources.py``), so with a cold cache the first
-MegaMoEGfx942Fp8 launch in a process runs this whole replay, all 36 entries (6 geometries x EP 2 / 4 / 8 x 128 / 512
-tokens), not only its own, and waits for it (41-110 s on an MI300X host). Prebuild them where the image is built (the
-command below), or set ``AITER_FLYDSL_AOT_WARM_UP=0`` to build only the instance's own entry at its first launch.
+First use: this module is a ``WARM_UP_MODULES`` entry (``sources.py``), so with a cold
+cache the first MegaMoEGfx942Fp8 launch in a process runs this whole replay, all 36
+entries (6 geometries x EP 2 / 4 / 8 x 128 / 512 tokens), not only its own, and waits
+for it (41-110 s on an MI300X host). Prebuild them where the image is built (the command
+below), or set ``AITER_FLYDSL_AOT_WARM_UP=0`` to build only the instance's own entry at
+its first launch.
 
 Usage:
     python -m aiter.aot.flydsl.mega_moe_gfx942_fp8
@@ -85,7 +89,8 @@ def collect_jobs(_csv_paths: list[str], _args: argparse.Namespace | None) -> lis
 def main() -> None:
     _replay.main(
         "aiter.aot.flydsl.mega_moe_gfx942_fp8",
-        "AOT pre-compile the gfx942 one-launch EP MegaMoE (Qwen3 / Qwen3.5 / Qwen3-Next)",
+        "AOT pre-compile the gfx942 one-launch EP MegaMoE (Qwen3 / Qwen3.5 / "
+        "Qwen3-Next)",
     )
 
 

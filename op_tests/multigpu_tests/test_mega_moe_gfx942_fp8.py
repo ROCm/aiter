@@ -1,45 +1,56 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEGfx942Fp8: the EP 2 / 4 / 8 fp8 block-scale MoE layer of the Qwen3 / Qwen3.5 / Qwen3-Next families as one
-FlyDSL kernel per rank (gfx942). The EP size is the torchrun world size.
+"""MegaMoEGfx942Fp8: the EP 2 / 4 / 8 fp8 block-scale MoE layer of the Qwen3 / Qwen3.5 /
+Qwen3-Next families as one FlyDSL kernel per rank (gfx942). The EP size is the torchrun
+world size.
 
-Models (routed experts, SiLU, fp8 e4m3fnuz weights with 128x128 block scales, up to --mtpr tokens per rank, 128 or
-512): qwen3-235b-a22b, qwen3-30b-a3b, qwen3.5-35b-a3b, qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b.
-Per model:
+Models (routed experts, SiLU, fp8 e4m3fnuz weights with 128x128 block scales, up to
+--mtpr tokens per rank, 128 or 512): qwen3-235b-a22b, qwen3-30b-a3b, qwen3.5-35b-a3b,
+qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
 
-  [ACC]      accuracy vs an fp32 reference and vs the stock path (mori EP dispatch/combine + aiter fused_moe) on
-             uniform, uneven, idle, all-idle and padded ranks, plus #6881's descending / broad-uneven rank loads with
-             idle and padded variants (dec_*, c384_*: scaled to 128 rows per rank, and #6881's own up to 448 rows
-             with --mtpr 512), two weight sets;
-  [EDGE]     empty ranks with rank-local -1 slots, skewed routes (hot experts, one rank, 1024 rows per expert),
-             the most 32-row tiles one rank plans;
-  [PADTAIL]  whole -1 rows exactly zero (13 rows, every row of every rank), real rows intact, graph replay identical;
+  [ACC]      accuracy vs an fp32 reference and vs the stock path (mori EP
+             dispatch/combine + aiter fused_moe) on uniform, uneven, idle, all-idle and
+             padded ranks, plus #6881's descending / broad-uneven rank loads with idle
+             and padded variants (dec_*, c384_*: scaled to 128 rows per rank, and
+             #6881's own up to 448 rows with --mtpr 512), two weight sets;
+  [EDGE]     empty ranks with rank-local -1 slots, skewed routes (hot experts, one rank,
+             1024 rows per expert), the most 32-row tiles one rank plans;
+  [PADTAIL]  whole -1 rows exactly zero (13 rows, every row of every rank), real rows
+             intact, graph replay identical;
   [BURST]    64 back-to-back calls with alternating inputs, no host sync in between;
-  [SCEN]     skewed route switch (the hot source rank and its 5 hot experts move every launch, 16 rounds), Zipf
-             expert popularity (0.8, 1.5), paired fanout to the last two experts of topk/2 ranks (1, 64, 128 rows);
-  [DIST]     the six routing distributions of #6881's skewed-routing table (uniform, hot60, Zipf 1.3, one_rank,
-             boundary, rank-balanced-hot) at 1 / 8 / 64 / 128 (/ --mtpr) rows per rank, vs reference and stock,
-             repeatable;
-  [CONTRACT] refused bindings leave the bound layer unchanged, inputs on another GPU and a non-SiLU activation are
-             refused, explicit / default streams, the two layers give different outputs; the symmetric heap is
-             uncached (and a plain allocation reads as cached), a cached heap is refused (mori settings / flags);
+  [SCEN]     skewed route switch (the hot source rank and its 5 hot experts move every
+             launch, 16 rounds), Zipf expert popularity (0.8, 1.5), paired fanout to the
+             last two experts of topk/2 ranks (1, 64, 128 rows);
+  [DIST]     the six routing distributions of #6881's skewed-routing table (uniform,
+             hot60, Zipf 1.3, one_rank, boundary, rank-balanced-hot) at 1 / 8 / 64 / 128
+             (/ --mtpr) rows per rank, vs reference and stock, repeatable;
+  [CONTRACT] refused bindings leave the bound layer unchanged, inputs on another GPU
+             and a non-SiLU activation are refused, explicit / default streams, the two
+             layers give different outputs; the symmetric heap is uncached (and a plain
+             allocation reads as cached), a cached heap is refused (mori settings /
+             flags);
   [XCD]      calls on 12 streams (workgroup 0 lands on different XCDs): same bits;
-  [ALT]      layer rebinding over many slots interleaved with stock calls, bit-identical to the first call;
-  [WRAP]     zero rows on every rank, then launches across the 32-bit epoch wraps, bit-identical;
-  [GRAPH]    multi-layer CUDA graph (bind_layer inside the capture), replays bit-identical to eager;
-  [TIME]     paired timing vs the stock path for every [DIST] distribution at 1, 2, 4, ... --mtpr rows per rank,
-             printed as a speedup table (graph of `--time-calls` calls, median, max over ranks).
+  [ALT]      layer rebinding over many slots interleaved with stock calls, bit-identical
+             to the first call;
+  [WRAP]     zero rows on every rank, then launches across the 32-bit epoch wraps,
+             bit-identical;
+  [GRAPH]    multi-layer CUDA graph (bind_layer inside the capture), replays
+             bit-identical to eager;
+  [TIME]     paired timing vs the stock path for every [DIST] distribution at 1, 2, 4,
+             ... --mtpr rows per rank, printed as a speedup table (graph of
+             `--time-calls` calls, median, max over ranks).
 
-    torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
-    torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py --mtpr 512
-    CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc-per-node 4 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
-    CUDA_VISIBLE_DEVICES=4,5 torchrun --nproc-per-node 2 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
-    torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py --nb 10   # MI308X-sized grid
-    torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py --models qwen3.5-397b-a17b --checks time
+    T=op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
+    torchrun --nproc-per-node 8 $T
+    torchrun --nproc-per-node 8 $T --mtpr 512
+    CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc-per-node 4 $T
+    CUDA_VISIBLE_DEVICES=4,5 torchrun --nproc-per-node 2 $T
+    torchrun --nproc-per-node 8 $T --nb 10   # MI308X-sized grid
+    torchrun --nproc-per-node 8 $T --models qwen3.5-397b-a17b --checks time
 
-Every check is graded per row against the fp32 reference (cast back to bf16): each row's relative L2 error must be
-within --row-tol (checkAllclose on the per-row errors), besides the pooled relative L2 within --rtol. A summary
-table (markdown) closes the run.
+Every check is graded per row against the fp32 reference (cast back to bf16): each row's
+relative L2 error must be within --row-tol (checkAllclose on the per-row errors),
+besides the pooled relative L2 within --rtol. A summary table (markdown) closes the run.
 """
 
 from __future__ import annotations
@@ -57,7 +68,8 @@ import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import checkAllclose
 
-# routed-expert geometries of the Qwen3 / Qwen3.5 MoE families: (model_dim, inter_dim, experts, topk)
+# routed-expert geometries of the Qwen3 / Qwen3.5 MoE families: (model_dim, inter_dim,
+# experts, topk)
 MODELS = {
     "qwen3-235b-a22b": (4096, 1536, 128, 8),
     "qwen3-30b-a3b": (2048, 768, 128, 8),
@@ -70,7 +82,8 @@ MODEL_DIM = INTER_DIM = EXPERTS = TOPK = None
 
 
 def use_model(name):
-    """Make `name` the current geometry (module globals read by the weight / input / reference helpers)."""
+    """Make `name` the current geometry (module globals read by the weight / input /
+    reference helpers)."""
     global MODEL_DIM, INTER_DIM, EXPERTS, TOPK
     MODEL_DIM, INTER_DIM, EXPERTS, TOPK = MODELS[name]
 
@@ -79,13 +92,14 @@ FP8 = torch.float8_e4m3fnuz
 BLOCK, FP8_MAX = 128, torch.finfo(FP8).max
 CHECKS = ("acc", "edge", "contract", "xcd", "scen", "alt", "wrap", "graph", "time")
 # per-row relative L2 error bound against the fp32 reference: fp8 e4m3 activations and
-# intermediate (2^-4 relative rounding) and the int8 combine give 0.04-0.06 per row (largest
-# 0.056 over EP 4 / 2, all six models); a row missing one of its experts or left unwritten
-# is 0.3-1.0
+# intermediate (2^-4 relative rounding) and the int8 combine give 0.04-0.06 per row
+# (largest 0.056 over EP 4 / 2, all six models); a row missing one of its experts or
+# left unwritten is 0.3-1.0
 ROW_TOL = 0.10
 
 
-# ----------------------------------------------------------------------------- distributed helpers
+# -----------------------------------------------------------------------------
+# distributed helpers
 def _setup_dist():
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
@@ -126,7 +140,8 @@ def _all_true(flag, device):
 
 
 def _rel_l2(out, ref):
-    """Relative L2 error pooled over all ranks (ranks without rows contribute nothing)."""
+    """Relative L2 error pooled over all ranks (ranks without rows contribute
+    nothing)."""
     err = torch.sum((out.float() - ref.float()) ** 2)
     den = torch.sum(ref.float() ** 2)
     dist.all_reduce(err)
@@ -139,10 +154,11 @@ def _mismatched_rows(a, b):
 
 
 def _row_check(out, ref, tol, msg):
-    """Grade every row on its own: the relative L2 error of each of this rank's rows against the reference, checked
-    with checkAllclose to be within tol (a pooled error barely moves when one row is wrong). A row whose reference is
-    zero (every slot masked) must be exactly zero. Returns (largest row error over all ranks, every row within tol on
-    every rank)."""
+    """Grade every row on its own: the relative L2 error of each of this rank's rows
+    against the reference, checked with checkAllclose to be within tol (a pooled error
+    barely moves when one row is wrong). A row whose reference is zero (every slot
+    masked) must be exactly zero. Returns (largest row error over all ranks, every row
+    within tol on every rank)."""
     err = (out.float() - ref.float()).norm(dim=-1) / ref.float().norm(dim=-1).clamp_min(
         1e-30
     )
@@ -163,7 +179,8 @@ def _row_check(out, ref, tol, msg):
     )
 
 
-# ----------------------------------------------------------------------------- weights, inputs, reference
+# ----------------------------------------------------------------------------- weights,
+# inputs, reference
 def _quant_128x128(w):
     n, k = w.shape
     wb = w.float().view(n // BLOCK, BLOCK, k // BLOCK, BLOCK)
@@ -180,8 +197,8 @@ def _dequant_128x128(q, scale):
 
 
 def _weight_set(seed, device):
-    """All 128 experts (identical on every rank): w1 [E, 3072, 4096], w1_scale [E, 24, 32], w2 [E, 4096, 1536],
-    w2_scale [E, 32, 12]."""
+    """All 128 experts (identical on every rank): w1 [E, 3072, 4096], w1_scale [E, 24,
+    32], w2 [E, 4096, 1536], w2_scale [E, 32, 12]."""
     w1, s1, w2, s2 = [], [], [], []
     for e in range(EXPERTS):
         g = torch.Generator(device=device).manual_seed(seed * 1009 + e)
@@ -222,8 +239,9 @@ def _route(scores, topk):
 
 
 def _zipf_route(n, rank, seed, zipf, device):
-    """Zipf expert popularity (realistic imbalance): scores biased by -zipf * ln(popularity rank + 1) over a
-    seed-fixed permutation shared by every rank, so a few experts (spread over the ranks) take most tokens.
+    """Zipf expert popularity (realistic imbalance): scores biased by -zipf *
+    ln(popularity rank + 1) over a seed-fixed permutation shared by every rank, so a few
+    experts (spread over the ranks) take most tokens.
     """
     g = torch.Generator(device=device).manual_seed(seed + 31 * rank)
     scores = torch.randn(n, EXPERTS, device=device, generator=g)
@@ -238,8 +256,9 @@ def _zipf_route(n, rank, seed, zipf, device):
 
 
 def _skewed_route(n, rank, world, round_idx, seed, device):
-    """One source rank (round_idx % world) sends three of every four rows to five hot experts on five different
-    destination ranks; its peers stay near uniform. The hot set moves every round."""
+    """One source rank (round_idx % world) sends three of every four rows to five hot
+    experts on five different destination ranks; its peers stay near uniform. The hot
+    set moves every round."""
     g = torch.Generator(device=device).manual_seed(seed + 7919 * (round_idx + 1) + rank)
     scores = torch.randn(n, EXPERTS, device=device, generator=g)
     if rank == round_idx % world:
@@ -260,7 +279,8 @@ def _skewed_route(n, rank, world, round_idx, seed, device):
 
 
 def _pair_fanout_route(n, rank, world, device):
-    """Slots in pairs to the LAST two experts of topk/2 distinct destination ranks (expert-boundary rows)."""
+    """Slots in pairs to the LAST two experts of topk/2 distinct destination ranks
+    (expert-boundary rows)."""
     nl = EXPERTS // world
     token = torch.arange(n, device=device)[:, None]
     slot = torch.arange(TOPK, device=device)[None, :]
@@ -270,8 +290,9 @@ def _pair_fanout_route(n, rank, world, device):
     return w, ids
 
 
-# the routing distributions of #6881's skewed-routing table (its expert 0-5 / 46-47 picks generalised to topk and
-# experts per rank); every one keeps the topk ids of a row distinct
+# the routing distributions of #6881's skewed-routing table (its expert 0-5 / 46-47
+# picks generalised to topk and experts per rank); every one keeps the topk ids of a row
+# distinct
 DISTS = ("uniform", "hot60", "zipf1.3", "one_rank", "boundary", "rank_bal_hot")
 
 
@@ -279,12 +300,14 @@ def _dist_route(dist_name, n, rank, world, seed, device):
     """(topk_weights, topk_ids) of `n` rows on `rank` under one routing distribution:
 
     uniform       random top-k;
-    hot60         floor(0.6 n) rows route to experts 0..topk-1 (all on rank 0), the rest uniform;
+    hot60         floor(0.6 n) rows route to experts 0..topk-1 (all on rank 0), the rest
+                  uniform;
     zipf1.3       Zipf expert popularity, exponent 1.3;
     one_rank      every route targets experts 0..topk-1 (rank 0);
     boundary      every route targets the first topk-2 and the last 2 experts of rank 0;
-    rank_bal_hot  each row picks min(topk, world) distinct destination ranks (slots past `world` revisit them);
-                  each slot is its rank's hot expert (the visit index) with probability 0.6, else a random cold one.
+    rank_bal_hot  each row picks min(topk, world) distinct destination ranks (slots past
+                  `world` revisit them); each slot is its rank's hot expert (the visit
+                  index) with probability 0.6, else a random cold one.
     """
     nl = EXPERTS // world
     g = torch.Generator(device=device).manual_seed(seed * 7919 + 131 * n + rank)
@@ -322,8 +345,9 @@ def _dist_route(dist_name, n, rank, world, seed, device):
 
 
 def _reference(x, w, ids, ws):
-    """fp32 on the dequantised weights, cast back to the operator's bf16; slots outside [0, experts) and repeats of
-    an earlier slot's expert in the same row contribute nothing."""
+    """fp32 on the dequantised weights, cast back to the operator's bf16; slots outside
+    [0, experts) and repeats of an earlier slot's expert in the same row contribute
+    nothing."""
     w1, s1, w2, s2 = ws
     xf = x.float()
     y = torch.zeros_like(xf)
@@ -350,11 +374,12 @@ def _reference(x, w, ids, ws):
 
 
 def _max_tile_rows(world, nblk):
-    """rows each of rank 0's experts receives in the max_32row_tiles case (grid of nblk blocks): 97 for the first
-    k = min(NL, (nblk - 1) // NC1) experts, none for the rest. 97 rows are 1 tile of 128 or of 64 rows, so the 64-row
-    plan has k * NC1 < nblk GEMM1 units and the plan takes 32-row tiles, 4 per expert: 4 k, the most one rank plans
-    when NL allows (Qwen3.5-35B EP8 / EP4, Qwen3-Next EP8 at 128 tokens: 128 / 148 / 148 tiles, where the ag35 plan
-    was once sized for 96 / 96 / 144).
+    """rows each of rank 0's experts receives in the max_32row_tiles case (grid of nblk
+    blocks): 97 for the first k = min(NL, (nblk - 1) // NC1) experts, none for the rest.
+    97 rows are 1 tile of 128 or of 64 rows, so the 64-row plan has k * NC1 < nblk GEMM1
+    units and the plan takes 32-row tiles, 4 per expert: 4 k, the most one rank plans
+    when NL allows (Qwen3.5-35B EP8 / EP4, Qwen3-Next EP8 at 128 tokens: 128 / 148 / 148
+    tiles, where the ag35 plan was once sized for 96 / 96 / 144).
     """
     nl, nc1 = EXPERTS // world, INTER_DIM // 64
     k = min(nl, (nblk - 1) // nc1)
@@ -362,14 +387,16 @@ def _max_tile_rows(world, nblk):
 
 
 def _max_tile_tokens(world, nblk):
-    """tokens per rank the max_32row_tiles case needs: every row has TOPK slots, every expert's rows are distinct"""
+    """tokens per rank the max_32row_tiles case needs: every row has TOPK slots, every
+    expert's rows are distinct"""
     rows = _max_tile_rows(world, nblk)
     return max(-(-sum(rows) // (TOPK * world)), -(-max(rows) // world))
 
 
 def _max_tile_ids(world, per, device, nblk):
-    """[world * per, TOPK] global ids, distinct within a row: rank 0's local expert e gets _max_tile_rows(...)[e] rows
-    (filled column by column, so no row repeats an expert); the slots left over go to other ranks' experts.
+    """[world * per, TOPK] global ids, distinct within a row: rank 0's local expert e
+    gets _max_tile_rows(...)[e] rows (filled column by column, so no row repeats an
+    expert); the slots left over go to other ranks' experts.
     """
     rows, nl = _max_tile_rows(world, nblk), EXPERTS // world
     n = world * per
@@ -382,9 +409,11 @@ def _max_tile_ids(world, per, device, nblk):
     return ids.to(device)
 
 
-# ----------------------------------------------------------------------------- stock path (8 kernels a rank)
+# ----------------------------------------------------------------------------- stock
+# path (8 kernels a rank)
 class _Stock:
-    """sglang's ROCm route: mori EP dispatch/combine + aiter fused_moe (1-stage ASM fp8 block-scale)."""
+    """sglang's ROCm route: mori EP dispatch/combine + aiter fused_moe (1-stage ASM fp8
+    block-scale)."""
 
     def __init__(self, rank, world, mtpr, device):
         import mori
@@ -463,9 +492,9 @@ def _case(tpr, rank, x, w, ids, pad=0, mask_odd=False, seed=0):
 
 
 def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
-    """The whole suite on one geometry and operator configuration (token capacity mtpr, kernel family "auto" or
-    "ag35", nb CUs per XCD or None for the device's); appends one summary row per check to results and returns the
-    failed checks."""
+    """The whole suite on one geometry and operator configuration (token capacity mtpr,
+    kernel family "auto" or "ag35", nb CUs per XCD or None for the device's); appends
+    one summary row per check to results and returns the failed checks."""
     from aiter.ops.flydsl.mega_moe_gfx942_fp8 import MegaMoEGfx942Fp8
 
     use_model(model)
@@ -517,7 +546,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
         x, w, ids = _make_inputs(mtpr, rank, args.seed, device)
         if rank == 0:
             print(
-                f"[SETUP] world={world} mtpr={mtpr} kernel={moe.config.kernel} nb={moe.config.nb} "
+                f"[SETUP] world={world} mtpr={mtpr} kernel={moe.config.kernel} "
+                f"nb={moe.config.nb} "
                 f"cus={torch.cuda.get_device_properties(device).multi_processor_count}",
                 flush=True,
             )
@@ -535,7 +565,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ("idle_ranks", [0, 64, 0, 13, 128, 0, 40, 0][:world], 0),
             ("padded", [64, 48, 64, 32, 56, 64, 24, 64][:world], 5),
             ("all_idle", [0] * world, 0),
-            # #6881's descending / broad-uneven / one-dominant-with-idle rank loads, scaled to 128 rows per rank
+            # #6881's descending / broad-uneven / one-dominant-with-idle rank loads,
+            # scaled to 128 rows per rank
             ("dec_uneven", [96, 72, 72, 48, 48, 40, 32, 1][:world], 0),
             ("dec_idle", [128, 0, 4, 0, 80, 0, 1, 0][:world], 0),
             ("dec_padded", [128] * world, 21),
@@ -569,7 +600,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                     out[rows], ref, args.row_tol, f"[ACC] {name} w{which}"
                 )
                 rel_stock = None
-                # the stock path cannot run a rank with 0 tokens (empty launch grid): compare only when all ranks have rows
+                # the stock path cannot run a rank with 0 tokens (empty launch grid):
+                # compare only when all ranks have rows
                 if stock is not None and not pad and min(tpr) > 0:
                     out_s = stock(xi, wi, ii).clone()
                     _barrier()
@@ -585,8 +617,10 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 stock_txt = "n/a" if rel_stock is None else f"{rel_stock:.6f}"
                 if rank == 0:
                     print(
-                        f"[ACC] {name:10s} w{which} tpr={tpr} pad={pad} relL2_vs_ref={rel_ref:.6f} "
-                        f"max_row_err={row_err:.6f} relL2_vs_stock={stock_txt} finite={finite} "
+                        f"[ACC] {name:10s} w{which} tpr={tpr} pad={pad} "
+                        f"relL2_vs_ref={rel_ref:.6f} "
+                        f"max_row_err={row_err:.6f} relL2_vs_stock={stock_txt} "
+                        f"finite={finite} "
                         f"{'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
@@ -609,11 +643,13 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             edge += [
                 ("one_rank", [64] * world, (EXPERTS // world, 5), False),
                 ("hot_all", [128] * world, (0, 5), False),
-                # rows that repeat an expert (stale / padded routing): each repeat is dropped, never deadlocks
+                # rows that repeat an expert (stale / padded routing): each repeat is
+                # dropped, never deadlocks
                 ("repeated_ids", [min(64, mtpr)] * world, "repeat", False),
                 ("all_one_expert", [min(16, mtpr)] * world, "one", False),
             ]
-            # the most 32-row tiles one rank plans (regression: the plan once overran its counters and hung)
+            # the most 32-row tiles one rank plans (regression: the plan once overran
+            # its counters and hung)
             nblk = 8 * moe.geometry.nb
             per_max = _max_tile_tokens(world, nblk)
             if 0 < per_max <= mtpr:
@@ -649,14 +685,15 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 )
                 if rank == 0:
                     print(
-                        f"[EDGE] {name:20s} tpr={tpr} relL2_vs_ref={rel_ref:.6f} max_row_err={row_err:.6f} "
+                        f"[EDGE] {name:20s} tpr={tpr} relL2_vs_ref={rel_ref:.6f} "
+                        f"max_row_err={row_err:.6f} "
                         f"repeat_identical={same} {'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
                 note("EDGE", name, ok, relL2_ref=rel_ref, max_row_err=row_err)
 
-        # real checkpoints hold weight blocks with scales ~1e-30 next to normal ones (Qwen3.5-122B / 397B): the GEMM2
-        # running rescale must stay finite
+        # real checkpoints hold weight blocks with scales ~1e-30 next to normal ones
+        # (Qwen3.5-122B / 397B): the GEMM2 running rescale must stay finite
         if "edge" in args.checks:
             w1t, s1t, w2t, s2t = sets[0]
             gt = torch.Generator(device=device).manual_seed(args.seed + 99)
@@ -675,14 +712,16 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ok = finite and rel_ref < args.rtol and rows_ok
             if rank == 0:
                 print(
-                    f"[EDGE] tiny_scales          relL2_vs_ref={rel_ref:.6f} max_row_err={row_err:.6f} "
+                    f"[EDGE] tiny_scales          relL2_vs_ref={rel_ref:.6f} "
+                    f"max_row_err={row_err:.6f} "
                     f"finite={finite} {'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
             note("EDGE", "tiny_scales", ok, relL2_ref=rel_ref, max_row_err=row_err)
             bind(0, 0)
 
-        # ---- 1c. API contract: refusals leave the binding unchanged, streams, the two layers differ
+        # ---- 1c. API contract: refusals leave the binding unchanged, streams, the two
+        # layers differ
         if "contract" in args.checks:
             xi, wi, ii, expect, real = cache[("uneven", 0)]
             bind(0, 0)
@@ -703,7 +742,9 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                     wrong.append(name)
                 except ValueError:
                     refused.append(name)
-            try:  # inputs on another GPU: every rank refuses before launching, so none is left waiting
+            # inputs on another GPU: every rank refuses before launching, so none is
+            # left waiting
+            try:
                 moe(xi.to(other), wi.to(other), ii.to(other))
                 wrong.append("x on another GPU")
             except ValueError:
@@ -718,8 +759,9 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 wrong.append("gelu")
             except ValueError:
                 refused.append("gelu")
-            # the kernels' unfenced cross-rank flags need an uncached heap: this one is, a plain allocation is not,
-            # and mori settings that give a cached heap, or a heap whose allocation flags are not uncached, are refused
+            # the kernels' unfenced cross-rank flags need an uncached heap: this one is,
+            # a plain allocation is not, and mori settings that give a cached heap, or a
+            # heap whose allocation flags are not uncached, are refused
             import aiter.ops.flydsl.mega_moe_gfx942_fp8 as mm
 
             same = {  # this instance's configuration
@@ -733,7 +775,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 "nb": nb,
                 "kernel": kernel,
             }
-            # control: a plain hipMalloc (not torch's allocator, which may back memory with VMM) reads as 0
+            # control: a plain hipMalloc (not torch's allocator, which may back memory
+            # with VMM) reads as 0
             import ctypes
 
             from aiter.ops.flydsl.ipc_heap import IpcHeap
@@ -789,7 +832,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ].clone()
             torch.cuda.synchronize()
             mism += _mismatched_rows(out_dflt, expect[:real])
-            # a null stream handle is the default stream, not a stream the persistent kernel never waits on
+            # a null stream handle is the default stream, not a stream the persistent
+            # kernel never waits on
             out_null = moe(xi, wi, ii, stream=torch.cuda.ExternalStream(0))[
                 :real
             ].clone()
@@ -803,17 +847,20 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ok = not wrong and _all_true(mism == 0 and differ and heap_ok, device)
             if rank == 0:
                 print(
-                    f"[CONTRACT] refused={len(refused)}/{len(refused) + len(wrong)} accepted_bad={wrong} "
-                    f"binding_kept+streams_mismatched_rows={mism} layers_differ={differ} heap_uncached={heap_ok} "
+                    f"[CONTRACT] refused={len(refused)}/{len(refused) + len(wrong)} "
+                    f"accepted_bad={wrong} "
+                    f"binding_kept+streams_mismatched_rows={mism} "
+                    f"layers_differ={differ} heap_uncached={heap_ok} "
                     f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
             note("CONTRACT", "refusals, streams, layers", ok)
             _barrier()
 
-        # ---- 1d. which XCD the dispatcher hands workgroup 0 depends on the hardware queue (stream) and on what ran
-        # before; the kernels only need workgroups b, b' with b % 8 == b' % 8 on one XCD. Run on many streams, read
-        # the start XCD of each with a probe launch, and require the same bits whatever the rotation
+        # ---- 1d. which XCD the dispatcher hands workgroup 0 depends on the hardware
+        # queue (stream) and on what ran before; the kernels only need workgroups b, b'
+        # with b % 8 == b' % 8 on one XCD. Run on many streams, read the start XCD of
+        # each with a probe launch, and require the same bits whatever the rotation
         if "xcd" in args.checks:
             from aiter.ops.flydsl.mega_moe_gfx942_fp8 import _probe_xcc
 
@@ -835,14 +882,15 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ok = _all_true(mism == 0, device)
             if rank == 0:
                 print(
-                    f"[XCD] start XCDs seen={sorted(seen)} mismatched_rows={mism} {'PASS' if ok else 'FAIL'}",
+                    f"[XCD] start XCDs seen={sorted(seen)} mismatched_rows={mism} "
+                    f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
             note("XCD", "12 streams", ok, mismatched_rows=mism)
             _barrier()
 
-        # ---- 1e. routing scenarios of test_mega_moe_v2 (#6881): pad tail, burst, skewed route switch, Zipf
-        # imbalance, paired fanout to expert boundaries
+        # ---- 1e. routing scenarios of test_mega_moe_v2 (#6881): pad tail, burst,
+        # skewed route switch, Zipf imbalance, paired fanout to expert boundaries
         if "scen" in args.checks:
             bind(0, 0)
             n = mtpr
@@ -874,8 +922,10 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 if rank == 0:
                     st = "n/a" if rel_stock is None else f"{rel_stock:.6f}"
                     print(
-                        f"[{tag}] {label:24s} relL2_vs_ref={rel_ref:.6f} max_row_err={row_err:.6f} "
-                        f"relL2_vs_stock={st} repeat_identical={same} {'PASS' if ok else 'FAIL'}",
+                        f"[{tag}] {label:24s} relL2_vs_ref={rel_ref:.6f} "
+                        f"max_row_err={row_err:.6f} "
+                        f"relL2_vs_stock={st} repeat_identical={same} "
+                        f"{'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
                 note(
@@ -888,9 +938,10 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 )
                 return o1
 
-            # pad tail: whole -1 rows must come out exactly zero, real rows intact; run right after unmasked calls so
-            # the combine slots still hold their rows (a masked slot that read one would show up). Then every row of
-            # every rank masked. Both replayed in a CUDA graph, bit-identical to eager.
+            # pad tail: whole -1 rows must come out exactly zero, real rows intact; run
+            # right after unmasked calls so the combine slots still hold their rows (a
+            # masked slot that read one would show up). Then every row of every rank
+            # masked. Both replayed in a CUDA graph, bit-identical to eager.
             for pad in (13, n):
                 xi, wi, ii = _make_inputs(n, rank, args.seed + 700, device)
                 moe(xi, wi, ii)
@@ -919,8 +970,10 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 ok = zero and gsame and rel_ref < args.rtol and rows_ok
                 if rank == 0:
                     print(
-                        f"[PADTAIL] pad={pad:3d}/{n} pad_rows_zero={zero} relL2_vs_ref={rel_ref:.6f} "
-                        f"max_row_err={row_err:.6f} graph_identical={gsame} {'PASS' if ok else 'FAIL'}",
+                        f"[PADTAIL] pad={pad:3d}/{n} pad_rows_zero={zero} "
+                        f"relL2_vs_ref={rel_ref:.6f} "
+                        f"max_row_err={row_err:.6f} graph_identical={gsame} "
+                        f"{'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
                 note(
@@ -931,7 +984,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                     max_row_err=row_err,
                 )
 
-            # burst: back-to-back calls with alternating inputs and no host sync in between
+            # burst: back-to-back calls with alternating inputs and no host sync in
+            # between
             ins = [_make_inputs(n, rank, args.seed + 800 + k, device) for k in range(2)]
             exp = [moe(*a).clone() for a in ins]
             _barrier()
@@ -947,7 +1001,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             note("BURST", "depth=64", ok, mismatched_rows=bm)
             _barrier()
 
-            # skewed route switch: the hot source rank and its five hot experts move every launch
+            # skewed route switch: the hot source rank and its five hot experts move
+            # every launch
             for r in range(16):
                 xi, _, _ = _make_inputs(n, rank, args.seed + 900 + r, device)
                 wi, ii = _skewed_route(n, rank, world, r, args.seed, device)
@@ -966,7 +1021,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 check(f"pair_fanout_{m_}", xi, wi, ii)
             _barrier()
 
-            # the six routing distributions of #6881's skewed-routing table at 1 / 8 / 64 / 128 rows per rank
+            # the six routing distributions of #6881's skewed-routing table at 1 / 8 /
+            # 64 / 128 rows per rank
             for dist_name in DISTS:
                 for m_ in sorted({1, 8, 64, min(128, n), n}):
                     xi, _, _ = _make_inputs(m_, rank, args.seed + 1100, device)
@@ -997,7 +1053,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
         if rank == 0:
             print(
                 f"[ALT] steps={steps} slots={args.slots} stock_calls={stock_calls} "
-                f"mismatched_rows_vs_first_call={int(t.item())} {'PASS' if ok else 'FAIL'}",
+                f"mismatched_rows_vs_first_call={int(t.item())} "
+                f"{'PASS' if ok else 'FAIL'}",
                 flush=True,
             )
         if steps:
@@ -1022,7 +1079,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ok = int(t.item()) == 0
             if rank == 0:
                 print(
-                    f"[WRAP] zero_rows+epoch_wrap mismatched_rows={int(t.item())} {'PASS' if ok else 'FAIL'}",
+                    f"[WRAP] zero_rows+epoch_wrap mismatched_rows={int(t.item())} "
+                    f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
             note("WRAP", "zero rows + epoch wrap", ok, mismatched_rows=int(t.item()))
@@ -1064,7 +1122,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             if rank == 0:
                 print(
                     f"[GRAPH] layers={args.graph_layers} reps={args.graph_reps} "
-                    f"replay_vs_eager_mismatched_rows={int(t.item())} {'PASS' if ok else 'FAIL'}",
+                    f"replay_vs_eager_mismatched_rows={int(t.item())} "
+                    f"{'PASS' if ok else 'FAIL'}",
                     flush=True,
                 )
             note(
@@ -1076,8 +1135,8 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             del g
             _barrier()
 
-        # ---- 4. paired timing vs the stock path: every routing distribution of #6881's skewed-routing table at
-        # every batch
+        # ---- 4. paired timing vs the stock path: every routing distribution of #6881's
+        # skewed-routing table at every batch
         cs = torch.cuda.Stream()
         speedup = {}
         time_bs = args.time_bs or [1 << i for i in range(10) if 1 << i <= mtpr]
@@ -1121,9 +1180,15 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 if "stock" in res:
                     speedup[(dist_name, n)] = res["stock"] / res["mega"]
                 if rank == 0:
-                    line = f"[TIME] {dist_name:12s} bs/rank={n:4d} mega={res['mega']:8.1f}us"
+                    line = (
+                        f"[TIME] {dist_name:12s} bs/rank={n:4d} "
+                        f"mega={res['mega']:8.1f}us"
+                    )
                     if "stock" in res:
-                        line += f" stock={res['stock']:8.1f}us speedup={speedup[(dist_name, n)]:.3f}x"
+                        line += (
+                            f" stock={res['stock']:8.1f}us "
+                            f"speedup={speedup[(dist_name, n)]:.3f}x"
+                        )
                     print(
                         line + f" (median of {args.time_trials}, max over ranks)",
                         flush=True,
@@ -1161,7 +1226,8 @@ def run(args):
         ):
             if rank == 0:
                 print(
-                    f"[MODEL] {model} (model_dim, inter_dim, experts, topk) = {MODELS[model]}",
+                    f"[MODEL] {model} (model_dim, inter_dim, experts, topk) = "
+                    f"{MODELS[model]}",
                     flush=True,
                 )
             failures += run_model(
@@ -1242,20 +1308,23 @@ def main():
         "--mtpr",
         type=_ints,
         default=[128],
-        help="comma list of max_tok_per_rank values of the operator (<= 512); ACC / DIST / TIME use batches up "
+        help="comma list of max_tok_per_rank values of the operator (<= 512); ACC / "
+        "DIST / TIME use batches up "
         "to it",
     )
     p.add_argument(
         "--kernels",
         type=_names(("auto", "ag35")),
         default=["auto"],
-        help="comma list of kernel families: auto (the operator's choice), ag35 (the generic family forced)",
+        help="comma list of kernel families: auto (the operator's choice), ag35 (the "
+        "generic family forced)",
     )
     p.add_argument(
         "--nb",
         type=_ints,
         default=[None],
-        help="comma list of CUs per XCD the launch uses (default: the device's; 10 runs an MI308X-sized grid)",
+        help="comma list of CUs per XCD the launch uses (default: the device's; 10 "
+        "runs an MI308X-sized grid)",
     )
     p.add_argument("--time-calls", type=int, default=50)
     p.add_argument("--time-trials", type=int, default=15)
@@ -1263,7 +1332,8 @@ def main():
         "--paths",
         type=_names(("megamoe", "stock")),
         default=["megamoe", "stock"],
-        help="comma list of the paths to run: megamoe (always), stock (the comparison and timing baseline)",
+        help="comma list of the paths to run: megamoe (always), stock (the comparison "
+        "and timing baseline)",
     )
     args = p.parse_args()
     if (

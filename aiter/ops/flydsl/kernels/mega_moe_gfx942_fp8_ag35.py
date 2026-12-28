@@ -1,18 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-# ruff: noqa: B023, SIM102 -- FlyDSL trace-time code: the lambdas handed to pick() run inside the same loop
-# iteration (no late binding), and every `if` on a traced value lowers to its own scf.if (not foldable into `and`).
-"""FlyDSL device code for the Qwen3.5 routed-expert MoE layers (EP8; 32 / 64 local experts, top-8 / top-10):
-the whole layer as ONE persistent kernel per rank (8 XCD x 38 blocks x 256 threads), generic over
-(hidden H, intermediate INTER, local experts NL, top-k TOPK, experts E) at compile time.
+# ruff: noqa: B023, SIM102
+# FlyDSL trace-time code: the lambdas handed to pick() run inside the same loop
+# iteration (no late binding), and every `if` on a traced value lowers to its own scf.if
+# (not foldable into `and`).
+"""FlyDSL device code for the generic routed-expert MoE family (EP 2 / 4 / 8, up to 128
+or 512 tokens per rank; the limits are in supports()): the whole layer as ONE persistent
+kernel per rank (8 XCD x NB blocks x 256 threads), generic over (hidden H, intermediate
+INTER, local experts NL, top-k TOPK, experts E, EP size W) at compile time.
 
-Same phases as mega_fly.py (front / plan / pool / combine), with:
-  * GEMM1 units of 64 gate + 64 up features (NC1 = INTER / 64 slices), act scale per (row, 64 features);
-  * GEMM2 units of 256 output features, k-loop in groups of 4 k-steps of 64 (any INTER % 256 == 0);
+Same phases as mega_moe_gfx942_fp8.py (front / plan / pool / combine), with:
+  * GEMM1 units of 64 gate + 64 up features (NC1 = INTER / 64 slices), act scale per
+    (row, 64 features);
+  * GEMM2 units of 256 output features, k-loop in groups of 4 k-steps of 64 (any INTER %
+    256 == 0);
   * an 8 x NL count matrix, [token][TOPK] combine slots, 4-bit k in the entry code;
-  * the plan built with one wave-wide scan (NL <= 64), units claimed XCD-major then from one ticket counter.
-Every unit's output region and k order are fixed by the counts, so results never depend on claim order.
+  * the plan built with one wave-wide scan (NL <= 64), units claimed XCD-major then from
+    one ticket counter.
+Every unit's output region and k order are fixed by the counts, so results never depend
+on claim order.
 """
 
 import flydsl.compiler as flyc
@@ -89,16 +96,18 @@ BH = NBLK - 1
 
 
 class Layout:
-    """heap (mori shmem, symmetric) and local scratch of one build: offsets / sizes in bytes, the max row tiles MT
-    and the pool-counter words S_*"""
+    """heap (mori shmem, symmetric) and local scratch of one build: offsets / sizes in
+    bytes, the max row tiles MT and the pool-counter words S_*"""
 
     def __init__(self, H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         self.NBLK = 8 * NB
         rpe = W * MAXT  # rows one expert can receive (every source rank's tokens once)
-        # max row tiles per call: 128-row tiles; 64-row tiles only when the 128-row ones give fewer GEMM1 units than
-        # blocks, and 32-row tiles only when the 64-row ones do too, i.e. at most (NBLK - 1) // NC1 of them. An
-        # expert's 32-row tiles are at most 4x its 64-row ones (97-127 rows: 1 tile of 64, 4 of 32), so at most
-        # 4 ((NBLK - 1) // NC1); a 64-row plan has at most 2x its 128-row tiles, below the same bound
+        # max row tiles per call: 128-row tiles; 64-row tiles only when the 128-row ones
+        # give fewer GEMM1 units than blocks, and 32-row tiles only when the 64-row ones
+        # do too, i.e. at most (NBLK - 1) // NC1 of them. An expert's 32-row tiles are
+        # at most 4x its 64-row ones (97-127 rows: 1 tile of 64, 4 of 32), so at most 4
+        # ((NBLK - 1) // NC1); a 64-row plan has at most 2x its 128-row tiles, below the
+        # same bound
         self.MT = max(
             NL + (W * MAXT * TOPK + 127) // 128,
             4 * ((self.NBLK - 1) // (INTER // 64)),
@@ -135,8 +144,8 @@ def _offsets(sizes):
     return off, t
 
 
-# plan in LDS (after the two staging buffers): packed counts [e][W / 2] (2 x u16), per expert (tile prefix | rows
-# << 16) [NL + 1], claimed unit
+# plan in LDS (after the two staging buffers): packed counts [e][W / 2] (2 x u16), per
+# expert (tile prefix | rows << 16) [NL + 1], claimed unit
 P_CNT = L_PLAN
 P_TR = L_PLAN + 1024
 P_CL = L_PLAN + 1024 + 4 * (NLMAX + 2)
@@ -159,7 +168,8 @@ _BUILT = {}
 
 
 def supports(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
-    """compile-time limits of this kernel family (64 gate + 64 up GEMM1 slices, 256-output GEMM2 slices)"""
+    """compile-time limits of this kernel family (64 gate + 64 up GEMM1 slices,
+    256-output GEMM2 slices)"""
     return (
         W in (2, 4, 8)
         and E == W * NL
@@ -181,8 +191,9 @@ def supports(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
 
 
 def g2_rescale(acc, NG, cp, nblk, n4, L, l16, NKB2, SAS=SAS_LD):
-    """running rescale of the unscaled GEMM2 accumulators before 32-k chunk c = 8 n4 + cp: at a w2 block boundary
-    (c % 4 == 0) by w2s[blk-1]/w2s[blk], at an act-scale boundary (c % 2 == 0, 64 features) by acts[i-1]/acts[i]
+    """running rescale of the unscaled GEMM2 accumulators before 32-k chunk c = 8 n4 +
+    cp: at a w2 block boundary (c % 4 == 0) by w2s[blk-1]/w2s[blk], at an act-scale
+    boundary (c % 2 == 0, 64 features) by acts[i-1]/acts[i]
     """
     if cp % 2 != 0:
         return acc
@@ -297,7 +308,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         opar = fx.Int32(1) - par
         fx.barrier()
 
-        # ---------------------------------------------------------------- zero the other parity's pool counters
+        # ---------------------------------------------------------------- zero the
+        # other parity's pool counters
         if b == fx.Int32(0):
             for i_z in range_constexpr((2 * MT + 255) // 256):
                 iz = tid + 256 * i_z
@@ -310,7 +322,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
                     )
             if tid == fx.Int32(0):
                 gst(a_sync + fx.Int64(S_TK + opar * 32) * 4, fx.Int32(0))
-        # ---------------------------------------------------------------- per-expert row counts -> every rank
+        # ---------------------------------------------------------------- per-expert
+        # row counts -> every rank
         if b == fx.Int32(BH):
             for c_h in range_constexpr((E + 255) // 256):
                 sst(L + L_STG + (tid + 256 * c_h) * 4, fx.Int32(0))
@@ -354,7 +367,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             fx.barrier()
 
         def front(t):
-            """token t: 1x128 fp8 quant, P2P push of the row to every rank owning one of its experts, entries"""
+            """token t: 1x128 fp8 quant, P2P push of the row to every rank owning one of
+            its experts, entries"""
             ids = []
             tws_f = []
             for k2 in range_constexpr(TOPK // 2):
@@ -367,7 +381,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             xa = a_x + (fx.Int64(t) * H + fx.Int64(tx) * 16) * 2
             r0 = gld(xa, fx.Int32, 4)
             r1 = gld(xa + 16, fx.Int32, 4)
-            # earlier tokens of this rank, 64 per chunk (lane + 64 c): their ids give this token's per-expert position
+            # earlier tokens of this rank, 64 per chunk (lane + 64 c): their ids give
+            # this token's per-expert position
             tv_c = []
             id_c = []
             for c in range_constexpr(NCH):
@@ -472,13 +487,15 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
                     tag64((t << fx.Int32(4)) | tid, tgt),
                 )
 
-        # ---------------------------------------------------------------- front (token t = b + NBLK j)
+        # ---------------------------------------------------------------- front (token
+        # t = b + NBLK j)
         for j_t in range_constexpr(NTB):
             t = b + fx.Int32(NBLK * j_t)
             if t < M:
                 front(t)
 
-        # ---------------------------------------------------------------- expert block scales -> LDS (cached)
+        # ---------------------------------------------------------------- expert block
+        # scales -> LDS (cached)
         def ld_sw1(e):
             for i_s in range_constexpr((NSW1 + 255) // 256):
                 ii_s = tid + 256 * i_s
@@ -509,7 +526,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
                         fx.Float32,
                     )
 
-        # ---------------------------------------------------------------- plan from the 8 x NL count matrix
+        # ---------------------------------------------------------------- plan from the
+        # 8 x NL count matrix
         if tid < fx.Int32(WH * NL):
             e_p = tid >> fx.Int32(LWH)
             rp_p = tid & fx.Int32(WH - 1)
@@ -531,8 +549,9 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         fx.barrier()
 
         def tiles(r, sh):
-            """row tiles of an expert with r rows at tile rows 2^sh (sh 7 / 6 / 5): ceil(r / 2^sh) when that gives at
-            least two full tiles, else ceil(r / 128) (smaller tiles of a small expert only re-read its weights)
+            """row tiles of an expert with r rows at tile rows 2^sh (sh 7 / 6 / 5):
+            ceil(r / 2^sh) when that gives at least two full tiles, else ceil(r / 128)
+            (smaller tiles of a small expert only re-read its weights)
             """
             big = r >= (fx.Int32(2) << sh)
             return big.select(
@@ -541,7 +560,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             )
 
         if wave == fx.Int32(0):
-            # lane owns experts NLC lane .. NLC lane + NLC - 1: rows R, tiles ceil(R / tile rows), tile prefix
+            # lane owns experts NLC lane .. NLC lane + NLC - 1: rows R, tiles ceil(R /
+            # tile rows), tile prefix
             rs_s = []
             t7 = fx.Int32(0)
             t6 = fx.Int32(0)
@@ -561,7 +581,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             for o_s in range_constexpr(6):
                 t7 = t7 + t7.shuffle_xor(fx.Int32(1 << o_s), fx.Int32(64))
                 t6 = t6 + t6.shuffle_xor(fx.Int32(1 << o_s), fx.Int32(64))
-            # tile rows 128; 64 / 32 when the 128 / 64-row tiles give fewer GEMM1 units than blocks (few hot experts)
+            # tile rows 128; 64 / 32 when the 128 / 64-row tiles give fewer GEMM1 units
+            # than blocks (few hot experts)
             sh_s = (t7 * fx.Int32(NC1) >= fx.Int32(NBLK)).select(
                 fx.Int32(7),
                 (t6 * fx.Int32(NC1) >= fx.Int32(NBLK)).select(fx.Int32(6), fx.Int32(5)),
@@ -609,8 +630,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
         ) >> fx.Int32(3)
         q1 = (q1 < fx.Int32(1)).select(fx.Int32(1), q1)
         a_tk = a_sync + fx.Int64(S_TK + par * 32) * 4
-        # static first units cover [0, min(8 q1, U1)); tickets continue from there (when U1 < 8 q1 the GEMM2 units
-        # right after U1 must still be claimed by tickets)
+        # static first units cover [0, min(8 q1, U1)); tickets continue from there (when
+        # U1 < 8 q1 the GEMM2 units right after U1 must still be claimed by tickets)
         tkb = (q1 * fx.Int32(8) < U1).select(q1 * fx.Int32(8), U1)
 
         def cnt_of(e, r):
@@ -618,7 +639,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             return (wd >> fx.Int32(16 * (r % 2))) & fx.Int32(0xFFFF)
 
         def build_list(e, pb, nrow):
-            """rows [pb, pb + nrow) of expert e's list (source rank, token order = deterministic) -> lst / lwb"""
+            """rows [pb, pb + nrow) of expert e's list (source rank, token order =
+            deterministic) -> lst / lwb"""
             cn = [cnt_of(e, r) for r in range(W)]
             offs = [fx.Int32(0)]
             for r in range_constexpr(W):
@@ -735,7 +757,8 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
                         mxr = mxr.maximumf(
                             sld(L + L_WAM + (w_ * 128 + lr) * 4, fx.Float32)
                         )
-                    # rows below ACT_MIN quantize to 0 with scale 1: keeps the GEMM2 act-scale ratios bounded (no fp32 overflow)
+                    # rows below ACT_MIN quantize to 0 with scale 1: keeps the GEMM2
+                    # act-scale ratios bounded (no fp32 overflow)
                     pos = mxr > f32(ACT_MIN)
                     inv = pos.select(f32(240.0) / mxr, f32(0.0))
                     a0 = ev[g]
@@ -1177,9 +1200,11 @@ def build(H, INTER, NL, TOPK, E, W=8, MAXT=128, NB=NB):
             nrow_c = d_n[3]
             ti_c = d_n[4]
 
-        # ---------------------------------------------------------------- combine (int8 slots, k order)
+        # ---------------------------------------------------------------- combine (int8
+        # slots, k order)
         def combine(t):
-            """token t: wait for its valid (token, k) slots, sum them in k order -> bf16 out"""
+            """token t: wait for its valid (token, k) slots, sum them in k order -> bf16
+            out"""
             idt_4 = [gld(a_ids + fx.Int64(t * TOPK + k_4) * 4) for k_4 in range(TOPK)]
             okt_4 = slot_ok(idt_4, TOPK, E)
             if tid < fx.Int32(TOPK):

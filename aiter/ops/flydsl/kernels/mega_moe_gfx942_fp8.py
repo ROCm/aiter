@@ -1,26 +1,36 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-# ruff: noqa: B023, SIM102 -- FlyDSL trace-time code: the lambdas handed to pick() run inside the same loop
-# iteration (no late binding), and every `if` on a traced value lowers to its own scf.if (not foldable into `and`).
-"""FlyDSL device code: the whole EP8 MoE layer as ONE persistent kernel per rank (8 XCD x 38 blocks x 256 threads),
-generic over the Qwen3 MoE geometry (hidden H, intermediate INTER; 128 experts, top-8, 16 experts per rank).
+# ruff: noqa: B023, SIM102
+# FlyDSL trace-time code: the lambdas handed to pick() run inside the same loop
+# iteration (no late binding), and every `if` on a traced value lowers to its own scf.if
+# (not foldable into `and`).
+"""FlyDSL device code: the whole EP8 MoE layer as ONE persistent kernel per rank (8 XCD
+x 38 blocks x 256 threads), generic over the Qwen3 MoE geometry (hidden H, intermediate
+INTER; 128 experts, top-8, 16 experts per rank).
 
 Phases per block b:
-  front    b < M: bf16 row -> 1x128 fp8 quant, P2P push of the row (+ scales) to every rank owning one of its
-           experts, (ids, weights) meta to every rank, per-token epoch flag; block BH publishes this rank's per-expert
-           row counts to every rank.
-  plan     every block reads the 8 x 16 count matrix of its rank and derives the same work list: ceil(R / 128)
-           equal row tiles (multiples of 16) per expert, units = GEMM1 (expert, 96-feature gate/up slice, tile) for every tile, then GEMM2
+  front    b < M: bf16 row -> 1x128 fp8 quant, P2P push of the row (+ scales) to every
+           rank owning one of its experts, (ids, weights) meta to every rank, per-token
+           epoch flag; block BH publishes this rank's per-expert row counts to every
+           rank.
+  plan     every block reads the 8 x 16 count matrix of its rank and derives the same
+           work list: ceil(R / 128) equal row tiles (multiples of 16) per expert, units
+           = GEMM1 (expert, 96-feature gate/up slice, tile) for every tile, then GEMM2
            (expert, 256-feature output slice, tile).
-  pool     a block's first unit is static (XCD-major), the rest come from one dynamic ticket counter. A GEMM1 unit
-           builds its tile's row list, runs fp8 MFMA 16x16x32 with 128x128 block scales, SiLU(gate)*up -> fp8 act
-           (one scale per (row, 96 features)) and counts the tile ready. A GEMM2 unit waits for its tile's GEMM1
-           slices (device-scope release/acquire), computes its 256 output features, pushes int8 + per-16 scale P2P
-           into the token owner's [token][k] slot; the tile's last GEMM2 unit publishes the (token, k) flags.
-           Every unit's output region and k order are fixed by the counts, so results never depend on claim order.
-  combine  b < M: waits for its valid (token, k) flags, sums the slots in k order -> bf16 out.
-Flags are epoch-tagged; pool counters are parity double-buffered and zeroed in-kernel one call ahead (graph safe).
+  pool     a block's first unit is static (XCD-major), the rest come from one dynamic
+           ticket counter. A GEMM1 unit builds its tile's row list, runs fp8 MFMA
+           16x16x32 with 128x128 block scales, SiLU(gate)*up -> fp8 act (one scale per
+           (row, 96 features)) and counts the tile ready. A GEMM2 unit waits for its
+           tile's GEMM1 slices (device-scope release/acquire), computes its 256 output
+           features, pushes int8 + per-16 scale P2P into the token owner's [token][k]
+           slot; the tile's last GEMM2 unit publishes the (token, k) flags. Every unit's
+           output region and k order are fixed by the counts, so results never depend on
+           claim order.
+  combine  b < M: waits for its valid (token, k) flags, sums the slots in k order ->
+           bf16 out.
+Flags are epoch-tagged; pool counters are parity double-buffered and zeroed in-kernel
+one call ahead (graph safe).
 """
 
 import flydsl.compiler as flyc
@@ -31,9 +41,10 @@ from flydsl.expr.typing import Vector as Vec
 
 from .act import sigmoid_f32
 
-# aiter's helpers for operations FlyDSL 0.6.0 has no stable API for: hw_xcc_id (s_getreg HW_REG_XCC_ID),
-# invalidate_l1 (buffer_inv sc0), memrealtime (s_memrealtime) and qsa's hold (an empty side-effecting asm that
-# uses a value; fx has no inline asm and no llvm.fake.use).
+# aiter's helpers for operations FlyDSL 0.6.0 has no stable API for: hw_xcc_id (s_getreg
+# HW_REG_XCC_ID), invalidate_l1 (buffer_inv sc0), memrealtime (s_memrealtime) and qsa's
+# hold (an empty side-effecting asm that uses a value; fx has no inline asm and no
+# llvm.fake.use).
 from .communication_ops_utils import hw_xcc_id, invalidate_l1, memrealtime
 from .qsa.sparse_prefill_common import hold
 
@@ -41,7 +52,8 @@ NB = 38
 TSN = 16  # timestamp slots per block (eager debug only)
 BH = 8 * NB - 1  # block that publishes this rank's per-expert row counts
 MAXT = 128
-HMAX = 4096  # largest supported hidden (heap / scratch are sized for it, shared by every geometry)
+# largest supported hidden (heap / scratch are sized for it, shared by every geometry)
+HMAX = 4096
 IMAX = 1536  # largest supported intermediate size
 
 # shmem heap layout (byte offsets, identical on every rank)
@@ -90,7 +102,8 @@ L_WAM = (
 L_SXS = 9472  # 128 x 33 fp32 x scales (GEMM1) / 128 x 17 act scale ratios (GEMM2)
 SXS_LD = 33
 SAS_LD = 17
-L_STG = 26368  # 2 x 128 x 144 B staged x / act k-slices; GEMM2 epilogue 64 x 528 B bf16 tile
+# 2 x 128 x 144 B staged x / act k-slices; GEMM2 epilogue 64 x 528 B bf16 tile
+L_STG = 26368
 STG_LD = 144
 STG_SZ = 128 * 144
 OROW = 528
@@ -101,10 +114,11 @@ L_PLAN = (
 LDS_BYTES = L_PLAN + 768
 
 SYS = "one-as"
-SC1 = 16  # buffer intrinsic aux bit 4: sc1 (device-scope load on gfx942: coherent across XCDs)
-VOL = (
-    -2147483648
-)  # buffer intrinsic aux bit 31: volatile (gfx942: sc0 sc1 and a wait after the load; an unused one is still dropped)
+# buffer intrinsic aux bit 4: sc1 (device-scope load on gfx942: coherent across XCDs)
+SC1 = 16
+# buffer intrinsic aux bit 31: volatile (gfx942: sc0 sc1 and a wait after the load; an
+# unused one is still dropped)
+VOL = -2147483648
 D1 = 2  # GEMM1 register ring depth (k-blocks of 128)
 D2 = 2  # GEMM2 register ring depth (k-steps of 64), divides 6
 AGT = fx.rocdl.SyncScope.Agent
@@ -152,17 +166,20 @@ def peer(L, i):
 
 
 def mkrs(addr, nrec=0x7FFFFFFF):
-    """Raw buffer resource over a wave-uniform base address (made scalar with readfirstlane). nrec may be a runtime
-    (wave-uniform) value: 0 turns every load into an out-of-range no-op returning 0."""
+    """Raw buffer resource over a wave-uniform base address (made scalar with
+    readfirstlane). nrec may be a runtime (wave-uniform) value: 0 turns every load into
+    an out-of-range no-op returning 0."""
     v = fx.Uint64(fx.Int64(addr))
     lo = rfl(fx.Uint32(v), fx.Uint32)
     hi = rfl(fx.Uint32(v >> 32), fx.Uint32)
     u = (fx.Uint64(hi) << 32) | fx.Uint64(lo)
     base = fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Global, 1), fx.Int64(u))
-    # Built by hand, not with the stable fx.rocdl.make_buffer_ptr: that one fixes word 3 to 0x27000, this uses
-    # 0x20000 (DATA_FORMAT 32), which a buffer-load soffset of 0x20000 shares as one SGPR; 0x27000 costs an s_mov
-    # and up to two SGPR spills (gfx942 compile-only, every AOT configuration). The BufferDesc address space of the
-    # descriptor pointer is only reachable through fx.rocdl.enum, which is not in fx.rocdl.__all__.
+    # Built by hand, not with the stable fx.rocdl.make_buffer_ptr: that one fixes word 3
+    # to 0x27000, this uses 0x20000 (DATA_FORMAT 32), which a buffer-load soffset of
+    # 0x20000 shares as one SGPR; 0x27000 costs an s_mov and up to two SGPR spills
+    # (gfx942 compile-only, every AOT configuration). The BufferDesc address space of
+    # the descriptor pointer is only reachable through fx.rocdl.enum, which is not in
+    # fx.rocdl.__all__.
     desc = fx.make_ptr(
         fx.PointerType.get(T.i8, rocdl.enum.TargetAddressSpace.BufferDesc, 1),
         [
@@ -176,11 +193,13 @@ def mkrs(addr, nrec=0x7FFFFFFF):
 
 
 def bld(rs, voff, n=4, aux=0, soff=0):
-    """n dwords at byte voff + soff of the buffer resource rs, with the buffer-intrinsic aux bits aux (SC1, VOL, nt).
+    """n dwords at byte voff + soff of the buffer resource rs, with the buffer-intrinsic
+    aux bits aux (SC1, VOL, nt).
 
-    The raw ROCDL raw_ptr_buffer_load (not in fx.rocdl.__all__): the stable fx.rocdl.BufferCopy atoms copy a
-    layout view of a make_buffer_tensor, whose descriptor is make_buffer_ptr's (see mkrs), and these loads are a
-    wave-uniform base plus a per-thread voffset, with no layout form.
+    The raw ROCDL raw_ptr_buffer_load (not in fx.rocdl.__all__): the stable
+    fx.rocdl.BufferCopy atoms copy a layout view of a make_buffer_tensor, whose
+    descriptor is make_buffer_ptr's (see mkrs), and these loads are a wave-uniform base
+    plus a per-thread voffset, with no layout form.
     """
     ty = T.i32 if n == 1 else T.vec(n, T.i32)
     r = rocdl.raw_ptr_buffer_load(
@@ -189,13 +208,15 @@ def bld(rs, voff, n=4, aux=0, soff=0):
     return fx.Int32(r) if n == 1 else Vec(r)
 
 
-# Cross-rank flags (ld_sys / st_sys / ld64_sys / st64_sys, monotonic one-as) carry no release / acquire fence. Invariant
-# that makes them sufficient: every cross-rank address is in mori's symmetric heap, which mori allocates uncached
-# (hipDeviceMallocUncached: its default static heap; the host checks the heap's allocation flags), so P2P stores and
-# loads bypass L2 on both ranks. A writer issues its payload stores, waits for their completion (rel_xcd: s_waitcnt vmcnt(0)) and
-# then stores the flag; the reader spins on the flag, drops its CU's L1 (acq_xcd) and its payload loads then read
-# memory, not a stale L2 line. On a cached heap a system-scope release / acquire (L2 writeback / invalidate) would be
-# needed around every flag.
+# Cross-rank flags (ld_sys / st_sys / ld64_sys / st64_sys, monotonic one-as) carry no
+# release / acquire fence. Invariant that makes them sufficient: every cross-rank
+# address is in mori's symmetric heap, which mori allocates uncached
+# (hipDeviceMallocUncached: its default static heap; the host checks the heap's
+# allocation flags), so P2P stores and loads bypass L2 on both ranks. A writer issues
+# its payload stores, waits for their completion (rel_xcd: s_waitcnt vmcnt(0)) and then
+# stores the flag; the reader spins on the flag, drops its CU's L1 (acq_xcd) and its
+# payload loads then read memory, not a stale L2 line. On a cached heap a system-scope
+# release / acquire (L2 writeback / invalidate) would be needed around every flag.
 def ld_sys(addr):
     return fx.generic_load(
         gp(addr),
@@ -227,16 +248,19 @@ def st_agt(addr, v):
 
 
 def cbar():
-    """Compiler-only memory barrier: no memory operation moves across it (a singlethread fence, no instruction)."""
+    """Compiler-only memory barrier: no memory operation moves across it (a singlethread
+    fence, no instruction)."""
     fx.memory_fence(ordering=fx.AtomicOrdering.SeqCst, syncscope="singlethread")
 
 
-# Raw ROCDL operations with no stable wrapper in aiter's pinned FlyDSL 0.6.0: fx.rocdl.__all__ exports none of
-# sched_barrier, s_sleep or readfirstlane (its stable sched_mfma / sched_vmem / sched_dsrd / sched_dswr are
-# sched_group_barrier, which orders one instruction class, not every instruction). Each is used only through the
+# Raw ROCDL operations with no stable wrapper in aiter's pinned FlyDSL 0.6.0:
+# fx.rocdl.__all__ exports none of sched_barrier, s_sleep or readfirstlane (its stable
+# sched_mfma / sched_vmem / sched_dsrd / sched_dswr are sched_group_barrier, which
+# orders one instruction class, not every instruction). Each is used only through the
 # helper below.
 def sched_fence():
-    """Scheduling fence: the compiler moves no instruction across this point (sched_barrier, mask 0)."""
+    """Scheduling fence: the compiler moves no instruction across this point
+    (sched_barrier, mask 0)."""
     rocdl.sched_barrier(0)
 
 
@@ -246,15 +270,18 @@ def backoff():
 
 
 def rfl(v, dt=fx.Int32):
-    """v of lane 0 for the whole wave, in an SGPR (readfirstlane); dt is the DSL type of the result."""
+    """v of lane 0 for the whole wave, in an SGPR (readfirstlane); dt is the DSL type of
+    the result."""
     return dt(rocdl.readfirstlane(T.i32, dt(v)))
 
 
 def sink(vals):
-    """Keep pre-touch loads alive: xor them and feed the result to an empty asm statement.
+    """Keep pre-touch loads alive: xor them and feed the result to an empty asm
+    statement.
 
-    qsa's hold: a register use with side effects, so the loads are waited for here and never dropped (an unused
-    buffer load is dropped even when volatile). FlyDSL 0.6.0 has no stable operation that keeps an unused value.
+    qsa's hold: a register use with side effects, so the loads are waited for here and
+    never dropped (an unused buffer load is dropped even when volatile). FlyDSL 0.6.0
+    has no stable operation that keeps an unused value.
     """
     x = vals[0]
     for v in vals[1:]:
@@ -263,10 +290,12 @@ def sink(vals):
 
 
 def rel_xcd():
-    """HIP xcd_release: every store of this wave has completed (L2 of this XCD / remote memory).
+    """HIP xcd_release: every store of this wave has completed (L2 of this XCD / remote
+    memory).
 
-    s_waitcnt vmcnt(0) between compiler barriers. Not an agent / system release fence: on gfx942 those add a
-    buffer_wbl2 (L2 write-back) that the uncached heap does not need (see the cross-rank flag invariant above).
+    s_waitcnt vmcnt(0) between compiler barriers. Not an agent / system release fence:
+    on gfx942 those add a buffer_wbl2 (L2 write-back) that the uncached heap does not
+    need (see the cross-rank flag invariant above).
     """
     cbar()
     rocdl.s_waitcnt(vmcnt=0)
@@ -274,10 +303,12 @@ def rel_xcd():
 
 
 def acq_xcd():
-    """HIP xcd_acquire: drop this CU's L1 so loads see the XCD's L2 (writers on the same XCD).
+    """HIP xcd_acquire: drop this CU's L1 so loads see the XCD's L2 (writers on the same
+    XCD).
 
-    invalidate_l1 (buffer_inv sc0, s_waitcnt vmcnt(0)) between compiler barriers. Not an agent acquire fence: on
-    gfx942 that is buffer_inv sc1, which also drops the XCD's L2 (the weights the pre-touch pulled in).
+    invalidate_l1 (buffer_inv sc0, s_waitcnt vmcnt(0)) between compiler barriers. Not an
+    agent acquire fence: on gfx942 that is buffer_inv sc1, which also drops the XCD's L2
+    (the weights the pre-touch pulled in).
     """
     cbar()
     invalidate_l1()
@@ -354,13 +385,15 @@ def c240(v):
 
 
 def pack4_fp8(a, b, c, d):
-    """fp8 e4m3fnuz bytes of a, b, c, d (each clamped to +-240), packed low to high in one int32."""
+    """fp8 e4m3fnuz bytes of a, b, c, d (each clamped to +-240), packed low to high in
+    one int32."""
     v = Vec.from_elements([c240(a), c240(b), c240(c), c240(d)], fx.Float32)
     return v.to(fx.Float8E4M3FNUZ).bitcast(fx.Int32)[0]
 
 
 def silu(g):
-    """g * sigmoid(g) with the native v_exp_f32 / v_rcp_f32 (HIP __expf-like; the act is fp8 afterwards)."""
+    """g * sigmoid(g) with the native v_exp_f32 / v_rcp_f32 (HIP __expf-like; the act is
+    fp8 afterwards)."""
     return g * sigmoid_f32(g)
 
 
@@ -391,8 +424,9 @@ def i8_to_f(w, i):
 
 
 def g2_rescale(acc, NG, cp, L, nblk, n6, l16, NKB2):
-    """Running rescale of the unscaled GEMM2 accumulators before 32-k chunk c = 12 n6 + cp: at a w2 block boundary
-    (c % 4 == 0) by w2s[blk-1]/w2s[blk], at an act-scale boundary (c % 3 == 0) by acts[i-1]/acts[i] of the row.
+    """Running rescale of the unscaled GEMM2 accumulators before 32-k chunk c = 12 n6 +
+    cp: at a w2 block boundary (c % 4 == 0) by w2s[blk-1]/w2s[blk], at an act-scale
+    boundary (c % 3 == 0) by acts[i-1]/acts[i] of the row.
     """
     b4 = cp % 4 == 0
     b3 = cp % 3 == 0
@@ -427,9 +461,10 @@ def zero4():
 
 
 NBLK = 8 * NB
-# per-rank pool counters in the local "sync" scratch (int32 words); each call uses parity par = ep & 1 and zeroes the
-# other parity (used by the previous call, next used by the following call; launches on a stream never overlap)
-# every counter has its own 128-byte line (stride 32 ints): counters of different tiles / experts are polled and
+# per-rank pool counters in the local "sync" scratch (int32 words); each call uses
+# parity par = ep & 1 and zeroes the other parity (used by the previous call, next used
+# by the following call; launches on a stream never overlap) every counter has its own
+# 128-byte line (stride 32 ints): counters of different tiles / experts are polled and
 # atomically updated from different XCDs, a shared line serializes them
 S_RDY = 0  # [2][128] (stride 32) GEMM1 slices done per row tile
 S_DONE = 8192  # [2][128] (stride 32) GEMM2 slices done per row tile
@@ -441,11 +476,13 @@ PRETOUCH_W1 = {
     (2048, 768): 1,
     (4096, 1536): 1,
 }  # idle-CTA w1 pre-touch before the count wait, per geometry
-# rank-uniform static path when S <= 128 (every expert <= 128 rows): per-expert CTA groups, baseline code / data flow
+# rank-uniform static path when S <= 128 (every expert <= 128 rows): per-expert CTA
+# groups, baseline code / data flow
 STATIC = {(2048, 768): True, (4096, 1536): True}
 
 
-# Qwen3 MoE family at EP8 (128 experts, top-8, 16 local experts): exactly two (hidden, inter) geometries
+# Qwen3 MoE family at EP8 (128 experts, top-8, 16 local experts): exactly two (hidden,
+# inter) geometries
 SUPPORTED = {
     (
         2048,
@@ -455,12 +492,14 @@ SUPPORTED = {
 }
 
 
-ACT_MIN = 2.4e-10  # max |act| of a (row, slice) below this counts as zero (act scale >= 1e-12)
+# max |act| of a (row, slice) below this counts as zero (act scale >= 1e-12)
+ACT_MIN = 2.4e-10
 
 
 def slot_ok(ids, K, E):
-    """valid top-k slots of a token: id in [0, E) and not a repeat of an earlier slot's id (a repeated expert is
-    computed once, for its first slot); a python-time helper over K traced ids"""
+    """valid top-k slots of a token: id in [0, E) and not a repeat of an earlier slot's
+    id (a repeated expert is computed once, for its first slot); a python-time helper
+    over K traced ids"""
     oks = []
     for k in range(K):
         ok = (ids[k] >= fx.Int32(0)) & (ids[k] < fx.Int32(E))
@@ -473,13 +512,14 @@ def slot_ok(ids, K, E):
 def check_geometry(H, INTER):
     if (H, INTER) not in SUPPORTED:
         raise NotImplementedError(
-            f"mega_fly: unsupported MoE geometry hidden={H} inter={INTER} "
+            f"mega_moe_gfx942_fp8: unsupported MoE geometry hidden={H} inter={INTER} "
             f"(supported: {sorted(SUPPORTED)})"
         )
 
 
 def build(H, INTER):
-    """One-launch kernel for the geometry (hidden H, intermediate INTER); cached per geometry."""
+    """One-launch kernel for the geometry (hidden H, intermediate INTER); cached per
+    geometry."""
     key = (H, INTER)
     if key in _BUILT:
         return _BUILT[key]
@@ -502,9 +542,9 @@ def build(H, INTER):
     )  # CTAs per XCD without a GEMM1 unit under uniform routing (pre-touch)
     PT1 = PRETOUCH_W1[(H, INTER)]
     ST = STATIC[(H, INTER)]
-    PWA = (
-        0 if ST else 2
-    )  # pool weight loads: no nt when the pool only serves skewed calls (tiles re-read slices)
+    # pool weight loads: no nt when the pool only serves skewed calls (tiles re-read
+    # slices)
+    PWA = 0 if ST else 2
     assert (
         NC1 == NC2
     )  # chain mode pairs GEMM1 unit u with GEMM2 unit U1 + u (same expert, slice, tile)
@@ -561,7 +601,8 @@ def build(H, INTER):
 
         if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
             gst(a_ts + fx.Int64(b * TSN + 0) * 8, memrealtime(), fx.Int64)
-        # ---------------------------------------------------------------- zero the other parity's pool counters
+        # ---------------------------------------------------------------- zero the
+        # other parity's pool counters
         if b == fx.Int32(0):
             gst(
                 a_sync
@@ -574,7 +615,8 @@ def build(H, INTER):
             )
             if tid == fx.Int32(0):
                 gst(a_sync + fx.Int64(S_TK + opar * 32) * 4, fx.Int32(0))
-        # ---------------------------------------------------------------- per-expert row counts of this rank -> every rank
+        # ---------------------------------------------------------------- per-expert
+        # row counts of this rank -> every rank
         if b == fx.Int32(BH):
             if tid < fx.Int32(128):
                 sst(L + L_SCAN + tid * 4, fx.Int32(0))
@@ -598,8 +640,9 @@ def build(H, INTER):
                             syncscope=fx.rocdl.SyncScope.Workgroup,
                         )
             fx.barrier()
-            # each count word also carries this source's max count over the destination's 16 experts (<< 16):
-            # S = sum over sources of those maxima bounds every expert's rows and is the same in every word of a rank
+            # each count word also carries this source's max count over the
+            # destination's 16 experts (<< 16): S = sum over sources of those maxima
+            # bounds every expert's rows and is the same in every word of a rank
             c_h = sld(L + L_SCAN + (tid & fx.Int32(127)) * 4)
             mx_h = c_h
             for o_h in range_constexpr(4):
@@ -743,8 +786,9 @@ def build(H, INTER):
         if (a_ts != fx.Int64(0)) & (tid == fx.Int32(0)):
             gst(a_ts + fx.Int64(b * TSN + 1) * 8, memrealtime(), fx.Int64)
 
-        # ---------------------------------------------------------------- expert block scales -> LDS (cached per expert:
-        # LDS words L_HDR + 20 / + 24 name the expert whose w1 / w2 scales are staged)
+        # ---------------------------------------------------------------- expert block
+        # scales -> LDS (cached per expert: LDS words L_HDR + 20 / + 24 name the expert
+        # whose w1 / w2 scales are staged)
         def ld_sw1(e):
             for i_s in range_constexpr((NSW1 + 255) // 256):
                 ii_s = tid + 256 * i_s
@@ -775,9 +819,10 @@ def build(H, INTER):
                         fx.Float32,
                     )
 
-        # speculation while the counts are in flight: under uniform routing (one tile per expert) this CTA's first
-        # unit is GEMM1 unit 2 NC1 x + j -> stage that expert's scales and pull the slab's first two w1 k-blocks
-        # into L2 (HIP order: scales + w1 ring before the count wait); a wrong guess only costs the loads
+        # speculation while the counts are in flight: under uniform routing (one tile
+        # per expert) this CTA's first unit is GEMM1 unit 2 NC1 x + j -> stage that
+        # expert's scales and pull the slab's first two w1 k-blocks into L2 (HIP order:
+        # scales + w1 ring before the count wait); a wrong guess only costs the loads
         jg = b >> fx.Int32(3)
         ug = (b & fx.Int32(7)) * fx.Int32(2 * NC1) + jg
         eg = (jg < fx.Int32(2 * NC1)).select(ug // fx.Int32(NC1), fx.Int32(-1))
@@ -816,12 +861,15 @@ def build(H, INTER):
         if tid == fx.Int32(0):
             sst(L + L_HDR + 20, eg)
             sst(L + L_HDR + 24, eg)
-        # static path: the guessed slice's first two w1 k-blocks go to registers before the count wait (baseline
-        # order); out-of-range no-op loads on CTAs without a guess. Consumed only by the static path.
+        # static path: the guessed slice's first two w1 k-blocks go to registers before
+        # the count wait (baseline order); out-of-range no-op loads on CTAs without a
+        # guess. Consumed only by the static path.
         pw1_s = pick(ST, lambda: st_prefetch_w1(), None)
-        # CTAs idle under the uniform guess (j >= 2 NC1) pull the XCD's guessed slabs (experts 2x, 2x + 1) into L2 /
-        # MALL while the dispatch is in flight (HIP pre-touch, before any wait): w1 k-blocks [2, 2 + KP) at M >= 64,
-        # w2 k-steps [1, 1 + INTER / 192) at M <= 32; volatile dword loads, one per 128 B line, results unused
+        # CTAs idle under the uniform guess (j >= 2 NC1) pull the XCD's guessed slabs
+        # (experts 2x, 2x + 1) into L2 / MALL while the dispatch is in flight (HIP
+        # pre-touch, before any wait): w1 k-blocks [2, 2 + KP) at M >= 64, w2 k-steps
+        # [1, 1 + INTER / 192) at M <= 32; volatile dword loads, one per 128 B line,
+        # results unused
         if jg >= fx.Int32(2 * NC1):
             h_t = jg - fx.Int32(2 * NC1)
             sl0_t = (b & fx.Int32(7)) * fx.Int32(2 * NC1)
@@ -872,12 +920,14 @@ def build(H, INTER):
                     )
                 sink(snk2)
 
-        # ---------------------------------------------------------------- work plan from the 8 x 16 count matrix
-        # (identical on every CTA, derived from the counts only): row tiles of 128 per expert, tile ti of expert e at
-        # [TP[e], TP[e+1]); units = GEMM1 (e, slice, tile) for all tiles, then GEMM2 (e, slice, tile)
-        # Fast front (baseline wait): first only the 8 count words of one expert (the uniform guess eg, or the XCD's
-        # first expert on an idle CTA). Their maxima give S >= every expert's rows; S <= 128 (rank-uniform) means one
-        # tile per expert, so the plan is the identity (tp[i] = i) and only the own expert's counts are needed.
+        # ---------------------------------------------------------------- work plan
+        # from the 8 x 16 count matrix (identical on every CTA, derived from the counts
+        # only): row tiles of 128 per expert, tile ti of expert e at [TP[e], TP[e+1]);
+        # units = GEMM1 (e, slice, tile) for all tiles, then GEMM2 (e, slice, tile) Fast
+        # front (baseline wait): first only the 8 count words of one expert (the uniform
+        # guess eg, or the XCD's first expert on an idle CTA). Their maxima give S >=
+        # every expert's rows; S <= 128 (rank-uniform) means one tile per expert, so the
+        # plan is the identity (tp[i] = i) and only the own expert's counts are needed.
         ew = (eg >= fx.Int32(0)).select(eg, (b & fx.Int32(7)) * fx.Int32(2))
         if tid < fx.Int32(8):
             ca_f = my + HEAP_OFF["cntw"] + fx.Int64((par * 8 + tid) * 16 + ew) * 8
@@ -897,10 +947,12 @@ def build(H, INTER):
         lst = a_list + fx.Int64(b * 1024) * 4
         lwb = a_lw + fx.Int64(b * 1024) * 4
 
-        # ---------------------------------------------------------------- static path (S <= 128, rank-uniform)
-        # Every expert has <= 128 rows: CTA j < 2 NC1 of XCD x runs expert 2x + j // NC1, GEMM1 slice / GEMM2 slice
-        # j % NC1 (baseline mapping and code: one list build, GEMM1 with the pre-wait w1 registers, XCD-local join,
-        # GEMM2, last CTA publishes the flags). Join / done counters: the pool's parity counters of tile e.
+        # ---------------------------------------------------------------- static path
+        # (S <= 128, rank-uniform) Every expert has <= 128 rows: CTA j < 2 NC1 of XCD x
+        # runs expert 2x + j // NC1, GEMM1 slice / GEMM2 slice j % NC1 (baseline mapping
+        # and code: one list build, GEMM1 with the pre-wait w1 registers, XCD-local
+        # join, GEMM2, last CTA publishes the flags). Join / done counters: the pool's
+        # parity counters of tile e.
         c8 = tid & fx.Int32(7)
         rq8 = tid >> fx.Int32(3)
         c4 = tid & fx.Int32(3)
@@ -912,7 +964,8 @@ def build(H, INTER):
         rs_base = my + HEAP_OFF["recv_s"] + fx.Int64(par * 8 * MAXT * 32) * 4
 
         def s_list_rows(e, i_l, cn=None, lofs=None):
-            """row i_l of expert e (segments in source order): wait for its tagged entry, -> own list / weights."""
+            """row i_l of expert e (segments in source order): wait for its tagged
+            entry, -> own list / weights."""
             if cn is None:
                 cn = [sld(L + L_SCAN + (r * 16 + e) * 4) for r in range(8)]
             offs = [fx.Int32(0)]
@@ -937,7 +990,8 @@ def build(H, INTER):
             gst(lwb + fx.Int64(il_l) * 4, ld_sys(ewt_b + fx.Int64(sg_l) * 4))
 
         def s_gemm1_tile(e, s, pb, R, pw1v, ngs, lofs=None, guard=False, waux=2):
-            """GEMM1 + SiLU*up of rows [pb, pb + 128) of expert e, slice s (rows from the own list at lst)."""
+            """GEMM1 + SiLU*up of rows [pb, pb + 128) of expert e, slice s (rows from
+            the own list at lst)."""
             w1_base = a_w1 + fx.Int64(e * NC1 + s) * W1C
             vw1 = (wave * 6 * 64 + lane) * 16
             rrx = mkrs(rx_base, 8 * MAXT * H)
@@ -1025,14 +1079,15 @@ def build(H, INTER):
                         mxr = mxr.maximumf(
                             sld(L + L_WAM + (w_ * 128 + lr) * 4, fx.Float32)
                         )
-                    # rows below ACT_MIN quantize to 0 with scale 1: keeps the GEMM2 act-scale ratios bounded (no fp32 overflow)
+                    # rows below ACT_MIN quantize to 0 with scale 1: keeps the GEMM2
+                    # act-scale ratios bounded (no fp32 overflow)
                     pos = mxr > f32(ACT_MIN)
                     inv = pos.select(f32(240.0) / mxr, f32(0.0))
                     a0, a2 = ev[g]
                     arow = a_act + fx.Int64(e * 1024 + pb + lr) * INTER
-                    if (
-                        guard
-                    ):  # plan tiles are not 128-aligned: rows past the tile belong to the next tile
+                    # plan tiles are not 128-aligned: rows past the tile belong to the
+                    # next tile
+                    if guard:
                         if lr < nrow:
                             gst(
                                 arow + pq0,
@@ -1281,7 +1336,8 @@ def build(H, INTER):
             s_chain(0)
 
         def s_gemm2_setup(e, pb2, nrow2, lofs=None):
-            """per-pass LDS: act-scale ratios, row weights (x last act scale), combine slot addresses."""
+            """per-pass LDS: act-scale ratios, row weights (x last act scale), combine
+            slot addresses."""
             if tid < fx.Int32(128):
                 ok_2 = tid < nrow2
                 rw_2 = ok_2.select(pb2 + tid, pb2)
@@ -1588,7 +1644,8 @@ def build(H, INTER):
             gst(a_ts + fx.Int64(b * TSN + 10) * 8, memrealtime(), fx.Int64)
 
         class _TP:
-            """tile prefix tp[i] read from LDS at each use (holding all 17 in SGPRs spills)"""
+            """tile prefix tp[i] read from LDS at each use (holding all 17 in SGPRs
+            spills)"""
 
             def __getitem__(self, i):
                 return rfl(sld(L + L_PLAN + 640 + 4 * i))
@@ -1606,7 +1663,8 @@ def build(H, INTER):
         tkb = chain.select(UT, q1 * fx.Int32(8))
 
         def build_list(e, pb, nrow):
-            """rows [pb, pb + nrow) of expert e's list (source rank, token order = deterministic) -> lst / lwb"""
+            """rows [pb, pb + nrow) of expert e's list (source rank, token order =
+            deterministic) -> lst / lwb"""
             cn = [rfl(sld(L + L_PLAN + (e * 8 + r) * 4)) for r in range(8)]
             offs = [fx.Int32(0)]
             for r in range_constexpr(8):
@@ -1742,7 +1800,8 @@ def build(H, INTER):
                         mxr = mxr.maximumf(
                             sld(L + L_WAM + (w_ * 128 + lr) * 4, fx.Float32)
                         )
-                    # rows below ACT_MIN quantize to 0 with scale 1: keeps the GEMM2 act-scale ratios bounded (no fp32 overflow)
+                    # rows below ACT_MIN quantize to 0 with scale 1: keeps the GEMM2
+                    # act-scale ratios bounded (no fp32 overflow)
                     pos = mxr > f32(ACT_MIN)
                     inv = pos.select(f32(240.0) / mxr, f32(0.0))
                     a0, a2 = ev[g]
@@ -1752,13 +1811,15 @@ def build(H, INTER):
                     asc = pos.select(mxr * f32(1.0 / 240.0), f32(1.0)).bitcast(fx.Int32)
                     aas = a_acts + (fx.Int64(e * 1024 + pb + lr) * 16 + fx.Int64(s)) * 4
                     if (xl & fx.Int32(1)) != fx.Int32(0):
-                        # XCD-local tile (chain mode): plain stores, GEMM2 reads them from this XCD's L2
+                        # XCD-local tile (chain mode): plain stores, GEMM2 reads them
+                        # from this XCD's L2
                         gst(arow + pq0, av0)
                         gst(arow + pq2, av2)
                         gst(aas, asc)
                     else:
-                        # device-scope (sc1) stores: GEMM2 units on any XCD read them with sc1 loads, so the
-                        # handoff needs no L2 writeback / invalidate
+                        # device-scope (sc1) stores: GEMM2 units on any XCD read them
+                        # with sc1 loads, so the handoff needs no L2 writeback /
+                        # invalidate
                         st_agt(arow + pq0, av0)
                         st_agt(arow + pq2, av2)
                         st_agt(aas, asc)
@@ -1970,7 +2031,8 @@ def build(H, INTER):
                                         g1_pass(7, vxi, xlo, scv)
                                     else:
                                         g1_pass(8, vxi, xlo, scv)
-            # act + act scales of this (tile, slice) visible device-wide (GEMM2 units may run on any XCD), then count
+            # act + act scales of this (tile, slice) visible device-wide (GEMM2 units
+            # may run on any XCD), then count
             rel_xcd()
             fx.barrier()
             if tid == fx.Int32(0):
@@ -1988,7 +2050,8 @@ def build(H, INTER):
                 for i in range(4)
             ]
             if xl < fx.Int32(2):
-                # chain mode (xl 2/3): this CTA ran the tile's GEMM1 slice s and its list is already in lst / lwb
+                # chain mode (xl 2/3): this CTA ran the tile's GEMM1 slice s and its
+                # list is already in lst / lwb
                 build_list(e, pb, nrow)
             a_rdy = a_sync + fx.Int64(S_RDY + (par * 128 + ti) * 32) * 4
             if (tid == fx.Int32(0)) & (xl < fx.Int32(2)):
@@ -1999,13 +2062,15 @@ def build(H, INTER):
                     L + L_HDR + 24, e
                 )  # every thread read the cached expert before the barrier above
             if (sld(L + L_HDR + 12) != fx.Int32(NC1)) & (xl < fx.Int32(2)):
-                # pool tile whose GEMM1 is still running: pull the rest of this slice's w2 into L2 meanwhile (not in
-                # chain mode: there the tile's slices finish together and the pre-touch only delays GEMM2 / competes
-                # with the GEMM1 stragglers for HBM)
+                # pool tile whose GEMM1 is still running: pull the rest of this slice's
+                # w2 into L2 meanwhile (not in chain mode: there the tile's slices
+                # finish together and the pre-touch only delays GEMM2 / competes with
+                # the GEMM1 stragglers for HBM)
                 for i_t in range_constexpr((W2C - D2 * 16384) // (256 * 128)):
                     snk_t = [bld(rw2, tid * 128, 1, VOL, D2 * 16384 + i_t * 256 * 128)]
                     sink(snk_t)
-            # wait for the tile's NC1 GEMM1 slices (count reset every call through the parity scheme)
+            # wait for the tile's NC1 GEMM1 slices (count reset every call through the
+            # parity scheme)
             if tid == fx.Int32(0):
                 spin_agt(a_rdy, fx.Int32(NC1))
             fx.barrier()
@@ -2220,10 +2285,12 @@ def build(H, INTER):
                                     else:
                                         g2_pass(8, aux)
 
-            # act loads: plain (this XCD's L2) for an XCD-local chain tile, device-scope sc1 otherwise. Static
-            # geometries: always plain - the tile's act lines were written this call with sc1 (write-through) stores
-            # and are first read after the tile's ready count, so no L2 holds a stale copy (the kernel-start acquire
-            # invalidates L2); the NC2 slice units of a tile then share the act tile in L2 instead of NC2 HBM reads
+            # act loads: plain (this XCD's L2) for an XCD-local chain tile, device-scope
+            # sc1 otherwise. Static geometries: always plain - the tile's act lines were
+            # written this call with sc1 (write-through) stores and are first read after
+            # the tile's ready count, so no L2 holds a stale copy (the kernel-start
+            # acquire invalidates L2); the NC2 slice units of a tile then share the act
+            # tile in L2 instead of NC2 HBM reads
             def g2_sel():
                 if (xl & fx.Int32(1)) != fx.Int32(0):
                     g2_body(0)
@@ -2258,11 +2325,13 @@ def build(H, INTER):
                     )
 
         def decode(u):
-            """unit u -> (expert, slice, first row, rows, tile, xl) from the LDS plan (pool / slow path only)"""
+            """unit u -> (expert, slice, first row, rows, tile, xl) from the LDS plan
+            (pool / slow path only)"""
             g1u = u < U1
             v = g1u.select(u, u - U1)
             ncx = g1u.select(fx.Int32(NC1), fx.Int32(NC2))
-            # expert of unit v = #{i in 1..15 : tp[i] * ncx <= v}: lane i tests tp[i], 16-lane shuffle sum
+            # expert of unit v = #{i in 1..15 : tp[i] * ncx <= v}: lane i tests tp[i],
+            # 16-lane shuffle sum
             lv = (lane >= fx.Int32(1)) & (lane < fx.Int32(16))
             tpl = sld(L + L_PLAN + 640 + lv.select(lane, fx.Int32(0)) * 4)
             cnt = (lv & ((tpl * ncx) <= v)).select(fx.Int32(1), fx.Int32(0))
@@ -2277,14 +2346,16 @@ def build(H, INTER):
             t = r - s * te
             ti = tpe + t
             re_ = rfl(sld(L + L_PLAN + 512 + e * 4))
-            # the expert's te = ceil(R / 128) tiles get equal row counts (multiples of 16, last one shorter):
-            # fewer MFMA row groups per unit than 128-row tiles + a short tail (count-derived -> deterministic)
+            # the expert's te = ceil(R / 128) tiles get equal row counts (multiples of
+            # 16, last one shorter): fewer MFMA row groups per unit than 128-row tiles +
+            # a short tail (count-derived -> deterministic)
             trow = ((re_ + te - fx.Int32(1)) // te + fx.Int32(15)) & fx.Int32(-16)
             pb = t * trow
             rem = re_ - pb
             nrow = (rem < trow).select(rem, trow)
-            # chain mode: GEMM1 unit v runs on XCD v // q1 and its CTA then runs GEMM2 unit U1 + v; the tile is
-            # XCD-local when its first and last GEMM1 units share an XCD -> XCD-scope handoff (no L2 flush)
+            # chain mode: GEMM1 unit v runs on XCD v // q1 and its CTA then runs GEMM2
+            # unit U1 + v; the tile is XCD-local when its first and last GEMM1 units
+            # share an XCD -> XCD-scope handoff (no L2 flush)
             v0 = tpe * fx.Int32(NC1) + t
             v1 = v0 + fx.Int32(NC1 - 1) * te
             xl = chain.select(
@@ -2292,11 +2363,12 @@ def build(H, INTER):
             )
             return [e, s, pb, nrow, ti, xl]
 
-        # first unit. Fast plan (identity, one tile per expert) on a CTA of the uniform guess: GEMM1 unit ug =
-        # (expert eg, slice jg % NC1, whole expert, XCD-local) without ticket, barrier or decode; its CTA then runs
-        # GEMM2 unit U1 + ug of the same tile (chain). Otherwise: XCD-major static first unit, then dynamic tickets
-        # (chain mode: tickets start past every unit, so idle CTAs leave at once).
-        # (static geometries: S <= 128 ran the static path above -> no pool unit)
+        # first unit. Fast plan (identity, one tile per expert) on a CTA of the uniform
+        # guess: GEMM1 unit ug = (expert eg, slice jg % NC1, whole expert, XCD-local)
+        # without ticket, barrier or decode; its CTA then runs GEMM2 unit U1 + ug of the
+        # same tile (chain). Otherwise: XCD-major static first unit, then dynamic
+        # tickets (chain mode: tickets start past every unit, so idle CTAs leave at
+        # once). (static geometries: S <= 128 ran the static path above -> no pool unit)
         u_c = pick(ST, lambda: UT, ug)
         e_c = pick(ST, lambda: fx.Int32(0), eg)
         s_c = pick(ST, lambda: fx.Int32(0), jg - (jg // fx.Int32(NC1)) * fx.Int32(NC1))
@@ -2328,7 +2400,8 @@ def build(H, INTER):
             xl_c = d_c[5]
         while u_c < UT:
             g1u = u_c < U1
-            # an expert without rows has a tile only under the fast (identity) plan: nothing to do
+            # an expert without rows has a tile only under the fast (identity) plan:
+            # nothing to do
             if nrow_c > fx.Int32(0):
                 if g1u:
                     g1_unit(e_c, s_c, pb_c, nrow_c, ti_c, xl_c)
@@ -2351,7 +2424,8 @@ def build(H, INTER):
                 ti_c = d_n[4]
                 xl_c = d_n[5]
 
-        # ---------------------------------------------------------------- combine (int8 slots, k order)
+        # ---------------------------------------------------------------- combine (int8
+        # slots, k order)
         if b < M:
             idt_4 = [gld(a_ids + fx.Int64(b * 8 + k_4) * 4) for k_4 in range(8)]
             okt_4 = slot_ok(idt_4, 8, 128)
@@ -2442,7 +2516,8 @@ def build(H, INTER):
 
 @flyc.kernel(name="mega_moe_xcc_probe", known_block_size=[64, 1, 1])
 def xcc_probe(a_out: fx.Int64):
-    """out[b] = XCC (die) index of workgroup b; the host checks the round-robin placement the kernel assumes."""
+    """out[b] = XCC (die) index of workgroup b; the host checks the round-robin
+    placement the kernel assumes."""
     if fx.thread_idx.x == fx.Int32(0):
         gst(a_out + fx.Int64(fx.block_idx.x) * 4, hw_xcc_id())
 
