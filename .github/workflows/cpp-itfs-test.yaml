@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-aiter-oci-mi300x-1
+          - runner: linux-aiter-oci-mi300x-1.no-dind-trial
             label: MI300X
     runs-on: ${{ matrix.runner }}
     container:
@@ -208,3 +208,12 @@ jobs:
         if: always()
         run: |
           docker rm -f aiter_cpp_itfs_test || true
+
+  wheel-test-trial:
+    uses: ./.github/workflows/test-whl.yaml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      release_type: devreleases
+      wheel_names: amd_aiter-0.1.1.dev1+g435819b19-cp312-cp312-linux_x86_64.whl

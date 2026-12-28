@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [linux-aiter-oci-mi300x-1] # TODO: add more runners
+        runner: [linux-aiter-oci-mi300x-1.no-dind-trial] # TODO: add more runners
     name: Operators tuning
     runs-on: ${{ matrix.runner }}
     needs: ci_config

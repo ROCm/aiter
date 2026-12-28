@@ -1,6 +1,7 @@
 self-hosted-runner:
   labels:
     - linux-aiter-oci-mi300x-1
+    - linux-aiter-oci-mi300x-1.no-dind-trial
     - linux-aiter-oci-mi300x-8
     - aiter-di-ci-spur-login
     - aiter-di-ci-spur-login-vllm

@@ -20,7 +20,7 @@ on:
         type: choice
         options:
           - linux-aiter-do-mi350x-dpx-1
-          - linux-aiter-oci-mi300x-1
+          - linux-aiter-oci-mi300x-1.no-dind-trial
           - linux-aiter-do-mi350x-8
           - linux-aiter-do-mi350x-dpx-8
       test_files:
@@ -72,7 +72,7 @@ jobs:
 
           ALLOWED_RUNNERS = {
               "linux-aiter-do-mi350x-dpx-1",
-              "linux-aiter-oci-mi300x-1",
+              "linux-aiter-oci-mi300x-1.no-dind-trial",
               "linux-aiter-do-mi350x-8",
               "linux-aiter-do-mi350x-dpx-8",
           }
@@ -192,7 +192,7 @@ jobs:
   focused:
     name: Focused validation (${{ needs.resolve.outputs.runner }})
     needs: [resolve, ci_config]
-    if: ${{ needs.resolve.outputs.enabled == 'true' && needs.resolve.outputs.runner != 'linux-aiter-oci-mi300x-1' }}
+    if: ${{ needs.resolve.outputs.enabled == 'true' && needs.resolve.outputs.runner != 'linux-aiter-oci-mi300x-1.no-dind-trial' }}
     runs-on: ${{ needs.resolve.outputs.runner }}
     timeout-minutes: 120
     env:
@@ -257,8 +257,8 @@ jobs:
   focused-container:
     name: Focused validation (${{ needs.resolve.outputs.runner }})
     needs: [resolve, ci_config]
-    if: ${{ needs.resolve.outputs.enabled == 'true' && needs.resolve.outputs.runner == 'linux-aiter-oci-mi300x-1' }}
-    runs-on: linux-aiter-oci-mi300x-1
+    if: ${{ needs.resolve.outputs.enabled == 'true' && needs.resolve.outputs.runner == 'linux-aiter-oci-mi300x-1.no-dind-trial' }}
+    runs-on: linux-aiter-oci-mi300x-1.no-dind-trial
     timeout-minutes: 120
     container:
       image: ${{ needs.ci_config.outputs.pytorch_py312_image }} # zizmor: ignore[unpinned-images]
