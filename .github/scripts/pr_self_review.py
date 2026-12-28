@@ -62,6 +62,11 @@ REQUIRED_CHECKS = {
     "Aiter Test Gate": {"Aiter Test Gate"},
 }
 PASS_CONCLUSIONS = {"success"}
+# Aiter Test Gate runs only once heavy-ci-gate.yaml opens (`if: always() &&
+# needs.ci-gate.outputs.should_run == 'true'`), and that waits for a non-author
+# approval: before it, the gate is skipped. That skip is "not started yet", never a
+# failure. Any other required check that is skipped did not run: failed.
+WAIT_WHEN_SKIPPED = {"Aiter Test Gate"}
 
 # Pure CI or documentation changes never trigger the Aiter Test workflow, so its gate
 # check-run structurally cannot exist on such PRs. Keeping it required there makes those
@@ -172,7 +177,8 @@ class Result:
     @property
     def ci_pending(self) -> bool:
         return any(
-            value in {"pending", "missing", "unavailable"} for value in self.ci.values()
+            value in {"pending", "missing", "unavailable", "skipped"}
+            for value in self.ci.values()
         )
 
     @property
@@ -462,8 +468,20 @@ def inspect_ci(
         required = REQUIRED_CHECKS
     if not head_sha:
         return {name: "missing" for name in required}
-    result = api.request(f"commits/{head_sha}/check-runs?filter=latest&per_page=100")
-    runs = result.get("check_runs") if isinstance(result, dict) else []
+    # One commit can carry more than 100 check runs (aiter's heavy CI does): read every
+    # page total_count promises, or a required check on page two reads as missing.
+    path = f"commits/{head_sha}/check-runs?filter=latest&per_page=100"
+    result = api.request(path)
+    runs = list(result.get("check_runs") or []) if isinstance(result, dict) else []
+    total = result.get("total_count", len(runs)) if isinstance(result, dict) else 0
+    page = 1
+    while len(runs) < total and page < MAX_PAGES:
+        page += 1
+        more = api.request(f"{path}&page={page}")
+        batch = more.get("check_runs") if isinstance(more, dict) else None
+        if not batch:
+            break
+        runs.extend(batch)
     states: dict[str, str] = {}
     for label, aliases in required.items():
         matches = [run for run in runs or [] if run.get("name") in aliases]
@@ -478,6 +496,8 @@ def inspect_ci(
             states[label] = "pending"
         elif run.get("conclusion") in PASS_CONCLUSIONS:
             states[label] = "passed"
+        elif run.get("conclusion") == "skipped" and label in WAIT_WHEN_SKIPPED:
+            states[label] = "skipped"
         else:
             states[label] = "failed"
     return states
@@ -549,6 +569,7 @@ def icon(state: str) -> str:
         "pending": "WAIT",
         "missing": "WAIT",
         "unavailable": "WAIT",
+        "skipped": "WAIT",
         "failed": "FAIL",
     }.get(state, state.upper())
 
@@ -668,6 +689,10 @@ def render(result: Result) -> str:
         lines.extend(["", "### Required CI"])
         for name, state in result.ci.items():
             lines.append(f"- {icon(state)} — {name}: `{state}`")
+            if state == "skipped":
+                lines.append(
+                    f"  - {name} starts once the heavy CI gate opens (a non-author approval)."
+                )
         if result.ci_unavailable:
             lines.append(
                 "- ADVISORY — GitHub check runs could not be read; this PR remains not ready."
