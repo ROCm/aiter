@@ -19,12 +19,13 @@ import itertools
 import math
 import os
 from functools import cache
+from statistics import median
 
+import aiter
+import aiter.ops.mega_mhc as mega_mhc_module
 import pandas as pd
 import pytest
 import torch
-
-import aiter.ops.mega_mhc as mega_mhc_module
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mega_mhc import (
     _STREAM_VARIANTS,
@@ -35,7 +36,12 @@ from aiter.ops.mega_mhc import (
     prepare_mega_mhc,
 )
 from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
-from aiter.test_common import benchmark, device_memory_profiling, run_perftest
+from aiter.test_common import (
+    benchmark,
+    checkAllclose,
+    device_memory_profiling,
+    run_perftest,
+)
 
 # rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sinkhorn_repeat
 ARGS = (1e-6, 1e-6, 1e-6, 2.0, 20)
@@ -66,8 +72,33 @@ DECODE_TOKEN_COUNTS = (
     2048,
 )
 # 16128 also covers the measured complete BF16 PS production replacement.
-PREFILL_TOKEN_COUNTS = (4096, 4097, 4160, 4224, 6000, 8192, 8200, 8320, 9000, 16128, 16384)
-TOKEN_COUNTS = DECODE_TOKEN_COUNTS + PREFILL_TOKEN_COUNTS
+PREFILL_TOKEN_COUNTS = (
+    4096,
+    4097,
+    4160,
+    4224,
+    6000,
+    8192,
+    8200,
+    8320,
+    9000,
+    16128,
+    16384,
+)
+# Captured PS nopost calls: T tokens, four streams, H=5120, MXFP8 row scales.
+PS_NOPOST_API_CASES = tuple(
+    (tokens, "eager")
+    for tokens in (768, 896, 1408, 1536, 1920, 2176, 2304, 2688, 2944, 3072)
+) + ((1024, "cudagraph"), (2048, "cudagraph"), (3072, "cudagraph"))
+TOKEN_COUNTS = tuple(
+    sorted(
+        {
+            *DECODE_TOKEN_COUNTS,
+            *PREFILL_TOKEN_COUNTS,
+            *(tokens for tokens, _ in PS_NOPOST_API_CASES),
+        }
+    )
+)
 HIDDEN_SIZES = (5120, 7168)
 # H=5120 post + pre calls of 9..128 tokens take the small_m launch on gfx950.
 SMALL_M_TOKEN_COUNTS = (9, 12, 16, 18, 24, 30, 36, 42, 48, 64, 72, 96, 127, 128)
@@ -534,17 +565,19 @@ def _asm_suite_inputs(t, hidden_size, mode, seed):
     return (args, kw, mega_mhc_shuffle_fn(args[1])), reference
 
 
-@pytest.mark.parametrize('tokens,width', [(1, 4096), (15, 5120), (16, 7168),
-                                          (17, 5120), (64, 8192), (65, 5120)])
-@pytest.mark.parametrize('out_dtype', OUT_DTYPES)
+@pytest.mark.parametrize(
+    "tokens,width",
+    [(1, 4096), (15, 5120), (16, 7168), (17, 5120), (64, 8192), (65, 5120)],
+)
+@pytest.mark.parametrize("out_dtype", OUT_DTYPES)
 def test_wave32_post_replay(monkeypatch, tokens, width, out_dtype):
     """Verify fused dispatch, tail stores and changed inputs on graph replay."""
-    if not torch.cuda.is_available() or get_gfx_runtime() != 'gfx1250':
-        pytest.skip('Wave32 Mega-MHC requires gfx1250')
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("Wave32 Mega-MHC requires gfx1250")
     from aiter.ops.flydsl.kernels import mhc_wave32
 
-    monkeypatch.setenv('AITER_FLYDSL_MHC_WAVE32', '1')
-    monkeypatch.setenv('AITER_FLYDSL_MHC_POST', '1')
+    monkeypatch.setenv("AITER_FLYDSL_MHC_WAVE32", "1")
+    monkeypatch.setenv("AITER_FLYDSL_MHC_POST", "1")
     build = mhc_wave32.build_mhc
     dispatches = []
 
@@ -552,11 +585,11 @@ def test_wave32_post_replay(monkeypatch, tokens, width, out_dtype):
         dispatches.append(fuse_post)
         return build(device, hidden, repeats, quantize, fuse_post, *options)
 
-    monkeypatch.setattr(mhc_wave32, 'build_mhc', record_build)
-    inputs, reference = _asm_suite_inputs(tokens, width, 'post', 10)
+    monkeypatch.setattr(mhc_wave32, "build_mhc", record_build)
+    inputs, reference = _asm_suite_inputs(tokens, width, "post", 10)
     args, kwargs, packed = inputs
     guarded = args[0].new_full((tokens + 2, 4, width), -17)
-    kwargs['residual_out'] = guarded[1:-1]
+    kwargs["residual_out"] = guarded[1:-1]
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -569,13 +602,13 @@ def test_wave32_post_replay(monkeypatch, tokens, width, out_dtype):
     assert dispatches == [tokens <= 64] * 2
     assert outputs[0].data_ptr() == guarded[1:-1].data_ptr()
     for seed in (11, 12):
-        updated, values, reference = case(tokens, width, 'post', seed)
+        updated, values, reference = case(tokens, width, "post", seed)
         for target, source in zip(args[:4], updated[:4]):
             target.copy_(source)
         packed.copy_(mega_mhc_shuffle_fn(updated[1]))
         for name, value in values.items():
             kwargs[name].copy_(value)
-        guarded[1:-1].fill_(float('nan'))
+        guarded[1:-1].fill_(float("nan"))
         graph.replay()
         check(outputs, reference, True)
         assert (guarded[[0, -1]] == -17).all().item()
@@ -656,6 +689,108 @@ def asm_suite(hidden_size, seed):
                 row["paths"] = ",".join(sorted(set(paths)))
             del graph, outs, static
     return rows
+
+
+@benchmark()
+def test_ps_nopost_api_default(tokens, execution_mode, seed=0, check_only=False):
+    """Default API dispatch, every output, and changed-input graph replay.
+
+    The untimed witness forwards the original launcher unchanged. It makes a
+    native fallback fail this regression test even when its numerics agree.
+    The witness is removed before the three steady-state measurements.
+    """
+    from aiter.ops.flydsl import mhc_pre_ps_nopost_api as api
+
+    inputs, reference = _asm_suite_inputs(tokens, 5120, "no_post", seed)
+    args, kwargs, packed = inputs
+    workspace = prepare_mega_mhc(args[0].device, tokens, 5120)
+
+    def invoke():
+        return _asm_suite_call(workspace, inputs, "mxfp8", True)
+
+    original = api._run_compiled
+    dispatches = []
+
+    def record(launcher, *arguments, **keywords):
+        assert len(arguments) == 30  # Complete main raw29 contract plus stream.
+        dispatches.append(len(arguments))
+        return original(launcher, *arguments, **keywords)
+
+    api._run_compiled = record
+    graph = None
+    try:
+        if execution_mode == "cudagraph":
+            stream = torch.cuda.Stream(device=args[0].device)
+            stream.wait_stream(torch.cuda.current_stream(args[0].device))
+            with torch.cuda.stream(stream):
+                workspace = prepare_mega_mhc(args[0].device, tokens, 5120)
+                outputs = invoke()
+                check(outputs, reference, True)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs = invoke()
+            torch.cuda.current_stream(args[0].device).wait_stream(stream)
+            graph.replay()
+        else:
+            outputs = invoke()
+        check(outputs, reference, True)
+        assert dispatches, "Default PS nopost call did not use the FlyDSL API"
+        assert outputs[0].data_ptr() == args[0].data_ptr()
+    finally:
+        api._run_compiled = original
+
+    # Distinct row data and norms expose stale pointers, scales and unwritten
+    # outputs; keep the same captured buffers and workspace between replays.
+    for replay_seed in (seed + 1, seed + 2):
+        updated, values, reference = case(tokens, 5120, "no_post", replay_seed)
+        for target, source in zip(args[:4], updated[:4]):
+            target.copy_(source)
+        packed.copy_(mega_mhc_shuffle_fn(updated[1]))
+        for name, target in kwargs.items():
+            if isinstance(target, torch.Tensor):
+                target.copy_(values[name])
+        if graph is None:
+            outputs = invoke()
+        else:
+            graph.replay()
+        check(outputs, reference, True)
+        assert _counter_state_ok(workspace)
+
+    def run():
+        if graph is None:
+            return invoke()
+        graph.replay()
+        return outputs
+
+    # Projection contributes 2*T*24*(4*H) FLOPs; bytes count the actual inputs
+    # and observable outputs, excluding repeated split reads and workspace.
+    flops = 2 * tokens * 24 * (4 * 5120)
+    nbytes = benchmark_bytes(tokens, 5120, "no_post", "mxfp8")
+    candidates = {"api": run}
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in candidates.items():
+        us = float("nan")
+        if not check_only:
+            samples = [
+                run_perftest(fn, num_iters=31, use_cuda_event=True)[1] for _ in range(3)
+            ]
+            us = median(samples)
+            assert math.isfinite(us) and us > 0
+        outputs = fn()
+        check(outputs, reference, True)
+        err = checkAllclose(
+            reference[4].float(),
+            outputs[4].float(),
+            rtol=1e-3,
+            atol=5e-4,
+            msg=f"{name}: PS nopost next_pre",
+        )
+        assert err == 0, f"{name}: {err:.2%} mismatching next_pre elements"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
 
 
 def main():
@@ -775,9 +910,16 @@ def main():
         name for name in backends if any(name in names for names in selected.values())
     )
     if "wave32" in backends:
-        if (arch != "gfx1250" or args.res_preshuffle or any("identity" in mode for mode in args.mode)
-                or min(args.tokens) < 1 or any(width % 256 or not 256 <= width <= 8192 for width in args.hidden)):
-            parser.error("wave32 needs plain gfx1250 inputs, learned pre-mix and supported widths")
+        if (
+            arch != "gfx1250"
+            or args.res_preshuffle
+            or any("identity" in mode for mode in args.mode)
+            or min(args.tokens) < 1
+            or any(width % 256 or not 256 <= width <= 8192 for width in args.hidden)
+        ):
+            parser.error(
+                "wave32 needs plain gfx1250 inputs, learned pre-mix and supported widths"
+            )
         os.environ["AITER_FLYDSL_MHC_WAVE32"] = "1"
     if "flydsl" in backends and arch != "gfx950":
         parser.error("FlyDSL Mega-MHC requires gfx950")
@@ -861,6 +1003,26 @@ def main():
     )
     if small_m_failures:
         raise SystemExit("small_m differs from the standard launch")
+    # Other architectures keep their existing tests. This specialization is
+    # gfx1250-only and optional when the FlyDSL runtime is not installed.
+    if arch == "gfx1250" and "wave32" not in backends:
+        try:
+            import flydsl  # noqa: F401
+        except ImportError:
+            aiter.logger.warning("PS nopost API tests require FlyDSL; skipping")
+        else:
+            api_rows = [
+                test_ps_nopost_api_default(
+                    tokens, execution_mode, args.seed, args.check_only
+                )
+                for tokens, execution_mode in PS_NOPOST_API_CASES
+                if tokens in args.tokens and 5120 in args.hidden
+            ]
+            if api_rows:
+                aiter.logger.info(
+                    "PS nopost default API summary (three medians):\n%s",
+                    pd.DataFrame(api_rows).to_markdown(index=False),
+                )
 
 
 if __name__ == "__main__":

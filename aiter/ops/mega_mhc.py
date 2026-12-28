@@ -1182,7 +1182,21 @@ def mega_mhc(
         )
         if tile is not None:
             mxfp8 = out_dtype == "mxfp8"
-            if tile == 32 and flydsl_ns32_api_b:
+            if (
+                tile == 64 and mxfp8 and not has_post and pre_mix is not None
+                and scale_row_major is True and _ASM_CS == 2
+                and type(residual).__name__ != "FakeTensor"
+            ):
+                from .flydsl.mhc_pre_ps_nopost_api import (
+                    supports_mhc_pre_ps_nopost_api, main_asm_packed_launch,
+                )
+                if supports_mhc_pre_ps_nopost_api(
+                    rows=t, tile_tokens=tile, partial_words=scratch.asm_partials.numel(),
+                ):
+                    launch_asm = main_asm_packed_launch
+                else:
+                    launch_asm = _mega_mhc_gfx1250_asm_launch
+            elif tile == 32 and flydsl_ns32_api_b:
                 from .flydsl.mhc_ns32_api_b import main_api29_launch as launch_asm
             elif tile == 32:
                 # Removed copied-ASM NS32 modules are never a fallback.
