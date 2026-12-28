@@ -56,6 +56,7 @@ import ctypes
 import functools
 import os
 from dataclasses import dataclass
+from types import ModuleType
 
 import torch
 
@@ -124,18 +125,35 @@ class _Config:
             return (self.model_dim, self.inter_dim)
         return (self.model_dim, self.inter_dim, self.experts, self.topk)
 
-    def layout(self):
+    def layout(self) -> object:
         k = _module(self.kernel)
         if self.kernel == "ag35":
             return k.Layout(*self.build_args())
         return k  # module-level layout (EP 8, 128 tokens, 38 CUs per XCD)
 
 
-def _legacy(model_dim, inter_dim, experts, topk, world, maxt, nb) -> bool:
+def _legacy(
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    world: int,
+    maxt: int,
+    nb: int,
+) -> bool:
     return (world, maxt, nb) == (8, 128, 38)
 
 
-def _select(model_dim, inter_dim, experts, topk, world, maxt, nb, kernel=None):
+def _select(
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    world: int,
+    maxt: int,
+    nb: int,
+    kernel: str | None = None,
+) -> _Config | None:
     """The kernel family for a geometry / EP size / capacity / device (kernel: "ag35"
     forces the generic family, e.g. so a decode and a larger capacity share one
     prepared-weight layout), or None.
@@ -165,7 +183,7 @@ def _select(model_dim, inter_dim, experts, topk, world, maxt, nb, kernel=None):
     return None
 
 
-def _module(kernel: str):
+def _module(kernel: str) -> ModuleType:
     if kernel == "q3":
         from .kernels import mega_moe_gfx942_fp8 as m
     elif kernel == "ag35":
@@ -177,20 +195,30 @@ def _module(kernel: str):
 
 @aot_factory("mega_moe_gfx942_fp8")
 @functools.cache
-def _launcher(kernel: str, build_args: tuple):
+def _launcher(kernel: str, build_args: tuple) -> object:
     """The FlyDSL launcher of one configuration (kernel family + compile-time
     arguments), through the AOT cache."""
     return _module(kernel).build(*build_args)
 
 
-def _launch_args(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int) -> list:
+def _launch_args(
+    cfg: _Config, ptrs: tuple[int, ...], m: int, rank: int, peers: int, loc: int
+) -> list[int]:
     args = [*ptrs, int(m), int(rank), int(peers), int(loc)]
     if cfg.kernel == "q3":
         args.append(0)  # no phase-timestamp buffer
     return args
 
 
-def _launch(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int, stream):
+def _launch(
+    cfg: _Config,
+    ptrs: tuple[int, ...],
+    m: int,
+    rank: int,
+    peers: int,
+    loc: int,
+    stream: object,
+) -> None:
     from .kernels.tensor_shim import _run_compiled
 
     args = _launch_args(cfg, ptrs, m, rank, peers, loc)
@@ -198,7 +226,13 @@ def _launch(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int, stream)
 
 
 def precompile(
-    model_dim, inter_dim, experts, topk, world_size=8, max_tok_per_rank=128, nb=38
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    world_size: int = 8,
+    max_tok_per_rank: int = 128,
+    nb: int = 38,
 ) -> None:
     """Compile the kernel of one configuration without launching it (an AOT prebuild
     also persists it): the launch arguments are runtime values, so placeholder pointers
@@ -216,7 +250,14 @@ def precompile(
 
 
 def _config(
-    model_dim, inter_dim, experts, topk, world, mtpr, nb, kernel=None
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    world: int,
+    mtpr: int,
+    nb: int,
+    kernel: str | None = None,
 ) -> _Config:
     if kernel not in (None, "ag35"):
         raise ValueError(
@@ -290,7 +331,7 @@ def _probe_xcc(out: torch.Tensor, n: int) -> None:
 
 # ----------------------------------------------------------------------------- weight
 # layouts (host, once per layer)
-def _shuffle_w1_96(w1):
+def _shuffle_w1_96(w1: torch.Tensor) -> torch.Tensor:
     """[NL, 2I, H] fp8 -> per (expert, CTA slice s of 96 gate + 96 up features, k-block,
     wave, tile, v, lane) 16-byte chunks (GEMM1 stream of the Qwen3 and 397B kernels)."""
     ne, n2, h = w1.shape
@@ -310,7 +351,7 @@ def _shuffle_w1_96(w1):
     )  # e s kb w t v q i b
 
 
-def _shuffle_w1_64(w1):
+def _shuffle_w1_64(w1: torch.Tensor) -> torch.Tensor:
     """[NL, 2I, H] fp8 -> per (expert, slice s of 64 gate + 64 up features, k-block,
     wave, tile, v, lane) 16-byte chunks (GEMM1 stream of the 35B / 122B kernel)."""
     ne, n2, h = w1.shape
@@ -329,7 +370,7 @@ def _shuffle_w1_64(w1):
     )  # e s kb w t v q i b
 
 
-def _shuffle_w2(w2):
+def _shuffle_w2(w2: torch.Tensor) -> torch.Tensor:
     """[NL, H, I] fp8 -> per (expert, slice s of 256 outputs, k-step 64, wave, tile,
     lane) 16-byte chunks; lane q's 16 bytes are k = 8q..8q+7 and 32+8q..32+8q+7 of the
     k-step (MFMA 16x16x32 operand order).
@@ -343,7 +384,9 @@ def _shuffle_w2(w2):
     )  # e s ks w t q i h bb
 
 
-def _pad_inter(w1, s1, w2, s2, ip):
+def _pad_inter(
+    w1: torch.Tensor, s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor, ip: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pad INTER to ip (zero weights, unit scales: padded features give act = 0) for the
     397B kernel, whose GEMM1 slices are 96 features and whose GEMM2 k-loop runs in
     groups of 384."""
@@ -364,7 +407,7 @@ def _pad_inter(w1, s1, w2, s2, ip):
     return p1.view(FP8), q1, p2.view(FP8), q2
 
 
-def _packed_spec(cfg: _Config):
+def _packed_spec(cfg: _Config) -> tuple[int, int, tuple, tuple]:
     """(numel of the w1 / w2 streams, w1_scale shape, w2_scale shape) of prepared
     weights."""
     nl, h, i = cfg.n_local, cfg.model_dim, cfg.inter_dim
@@ -378,7 +421,13 @@ def _packed_spec(cfg: _Config):
     )
 
 
-def _prepare(cfg: _Config, w1, w1_scale, w2, w2_scale):
+def _prepare(
+    cfg: _Config,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     nl, h, i = cfg.n_local, cfg.model_dim, cfg.inter_dim
     for name, t, shape, dt in (
         ("w1", w1, (nl, 2 * i, h), FP8),
@@ -413,17 +462,17 @@ def _prepare(cfg: _Config, w1, w1_scale, w2, w2_scale):
 
 
 def prepare_weights(
-    w1,
-    w1_scale,
-    w2,
-    w2_scale,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
     *,
-    experts,
-    topk,
-    max_tok_per_rank=128,
-    nb=None,
-    kernel=None,
-):
+    experts: int,
+    topk: int,
+    max_tok_per_rank: int = 128,
+    nb: int | None = None,
+    kernel: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """This rank's experts in the kernel layout: (w1 stream, w1_scale, w2 stream,
     w2_scale).
 
@@ -452,14 +501,14 @@ def prepare_weights(
 
 
 def weight_layout(
-    model_dim,
-    inter_dim,
-    experts,
-    topk,
-    world_size,
-    max_tok_per_rank=128,
-    nb=None,
-    kernel=None,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    world_size: int,
+    max_tok_per_rank: int = 128,
+    nb: int | None = None,
+    kernel: str | None = None,
 ) -> str:
     """Name of the prepared-weight layout an operator of this configuration binds (the
     kernel family): instances whose layouts match can bind the same prepare_weights()
@@ -477,7 +526,7 @@ def weight_layout(
     ).kernel
 
 
-def _nb(device=None) -> int:
+def _nb(device: torch.device | int | None = None) -> int:
     """CUs per XCD of the device (8 XCDs on the supported gfx942 parts)."""
     from aiter.jit.utils.chip_info import get_cu_num_device
 
@@ -491,7 +540,7 @@ def _nb(device=None) -> int:
     return cus // 8 if cus % 8 == 0 else 0
 
 
-def is_supported(world_size: int = 8, device=None) -> bool:
+def is_supported(world_size: int = 8, device: torch.device | int | None = None) -> bool:
     """Whether this device and EP size can run the operator (gfx942 with 8 XCDs, EP 2 /
     4 / 8)."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -666,12 +715,24 @@ class MegaMoEGfx942Fp8:
         torch.cuda.synchronize()
 
     # ---------------------------------------------------------------- weights
-    def prepare_weights(self, w1, w1_scale, w2, w2_scale):
+    def prepare_weights(
+        self,
+        w1: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2: torch.Tensor,
+        w2_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """This layer's weights in this instance's kernel layout (see the module-level
         prepare_weights)."""
         return _prepare(self.config, w1, w1_scale, w2, w2_scale)
 
-    def bind_weights(self, w1p, w1_scale, w2p, w2_scale) -> None:
+    def bind_weights(
+        self,
+        w1p: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2p: torch.Tensor,
+        w2_scale: torch.Tensor,
+    ) -> None:
         """Bind prepared weights. Keeps references only: no copy, no launch, so it may
         be called between calls inside a CUDA graph capture. Every check runs before the
         binding changes: a refused call leaves the previous weights bound."""
@@ -698,7 +759,14 @@ class MegaMoEGfx942Fp8:
                 )
         self._bound = (w1p, w1_scale, w2p, w2_scale)
 
-    def bind_layer(self, layer_slot: int, w1p, w1_scale, w2p, w2_scale) -> None:
+    def bind_layer(
+        self,
+        layer_slot: int,
+        w1p: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2p: torch.Tensor,
+        w2_scale: torch.Tensor,
+    ) -> None:
         """Bind a layer's prepared weights. The protocol state is shared by all layers
         (one call in flight per instance), so the slot only names the layer; it is
         accepted for API parity with MegaMoEV2.
@@ -707,10 +775,22 @@ class MegaMoEGfx942Fp8:
         self.bind_weights(w1p, w1_scale, w2p, w2_scale)
 
     # ---------------------------------------------------------------- forward
-    def __call__(self, x, topk_weights, topk_ids, stream=None):
+    def __call__(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
         return self.forward(x, topk_weights, topk_ids, stream=stream)
 
-    def forward(self, x, topk_weights, topk_ids, stream=None):
+    def forward(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
         """bf16 [M, model_dim] for this rank's M tokens (a view of an operator buffer,
         valid until the next call).
 
