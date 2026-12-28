@@ -600,20 +600,6 @@ def is_placed(w) -> bool:
     return bool(_PLACED) and w.data_ptr() in _PLACED
 
 
-# Older ATOM loaders use these names. Share the opt-in check and layout
-# selection with the current weight loader, not grouped MoE's default mode.
-def place_w13(w13, w13_scale, experts_cnt=None) -> bool:
-    from aiter.ops.shuffle import moe_shuffle_weight_iod
-
-    return moe_shuffle_weight_iod(w13, w13_scale, experts_cnt, gate_up=True)
-
-
-def place_w2(w2, w2_scale, experts_cnt=None) -> bool:
-    from aiter.ops.shuffle import moe_shuffle_weight_iod
-
-    return moe_shuffle_weight_iod(w2, w2_scale, experts_cnt)
-
-
 def lookup(w, w_scales, N, K, tile_n, tile_k):
     """(1 for Compact or 2 for LOC1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
     (0, 0) when ``w`` was not placed. Raises when ``w`` was placed but this
