@@ -86,6 +86,9 @@ def dispatcher(layout):
     return _load_cpu_module(
         "aiter/ops/qsa.py",
         {
+            "aiter.jit.utils.chip_info": SimpleNamespace(
+                get_gfx_runtime=lambda: "gfx942"
+            ),
             "aiter.ops.topk": SimpleNamespace(top_k_per_row_prefill=_unexpected_kernel),
             "aiter.ops.triton.attention.qsa": triton,
             "aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout": layout,
@@ -223,3 +226,175 @@ def test_public_dispatch_preserves_backend_buffer_validation(dispatcher):
             max_columns=columns,
             allow_flydsl=True,
         )
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
+def test_public_capability_includes_simulated_gpu(dispatcher, monkeypatch, arch):
+    monkeypatch.setattr(dispatcher, "get_gfx_runtime", lambda: arch)
+    assert dispatcher.qsa_paged_mqa_logits_supports_flydsl(*_geometry()) is (
+        arch != "gfx1250"
+    )
+
+
+def test_binding_reuses_static_geometry_and_rejects_changed_abi(
+    dispatcher, monkeypatch
+):
+    q, cache, table, ratio = _geometry()
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    monkeypatch.setattr(dispatcher, "_flydsl_geometry_problem", _unexpected_kernel)
+    assert scorer.supports(q[:1], table)
+    assert scorer.supports(q[:256], table)
+    assert not scorer.supports(q.float(), table)
+    assert not scorer.supports(q.to("meta"), table)
+    assert not scorer.supports(torch.empty(257, 8, 64, dtype=q.dtype), table)
+    assert not scorer.supports(q[::2], table)
+    assert not scorer.supports(q, torch.empty(2, 8, dtype=table.dtype)[:, ::2])
+    # A rejected ABI must not touch outputs or enter a backend, even when called.
+    assert scorer(q.float(), table, None, None, None, 1.0, None, None) is False
+
+
+def test_binding_does_not_retain_query(dispatcher):
+    import weakref
+
+    q, cache, _, ratio = _geometry()
+    query_ref = weakref.ref(q)
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    del q
+    assert query_ref() is None
+    assert scorer.cache is cache
+
+
+@pytest.mark.parametrize(
+    "buffer", ["logits", "visible_groups", "row_starts", "query_positions"]
+)
+def test_binding_rejects_unsafe_buffers_before_launch(dispatcher, buffer):
+    q, cache, table, ratio = _geometry()
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    buffers = {
+        "logits": torch.empty(ROWS, 16),
+        "visible_groups": torch.empty(ROWS, dtype=torch.int32),
+        "row_starts": torch.empty(ROWS, dtype=torch.int32),
+        "query_positions": torch.empty(ROWS, dtype=torch.int32),
+    }
+    buffers[buffer] = buffers[buffer][:-1]
+    with pytest.raises(ValueError, match=buffer):
+        scorer(
+            q,
+            table,
+            torch.zeros(ROWS, dtype=torch.int32),
+            buffers["query_positions"],
+            torch.ones(2, dtype=torch.int32),
+            7.0,
+            buffers["logits"],
+            buffers["visible_groups"],
+            buffers["row_starts"],
+        )
+
+
+def test_binding_preserves_cache_byte_limit(dispatcher):
+    q = torch.empty(257, 4, 128, dtype=torch.bfloat16, device="meta")
+    cache = torch.empty(524288, 16, 1, 128, dtype=q.dtype, device="meta")
+    table = torch.empty(1, 4, dtype=torch.int32, device="meta")
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, 4)
+    rows = torch.empty(257, dtype=torch.int32, device="meta")
+    with pytest.raises(ValueError, match="compressed_k_cache exceeds"):
+        scorer(
+            q,
+            table,
+            rows,
+            rows,
+            rows[:1],
+            7.0,
+            torch.empty(257, 16, device="meta"),
+            rows,
+            rows,
+        )
+
+
+def test_binding_rejects_columns_past_table_capacity(dispatcher):
+    q, cache, table, ratio = _geometry()
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    rows = torch.empty(ROWS, dtype=torch.int32)
+    with pytest.raises(ValueError, match="columns.*capacity"):
+        scorer(
+            q,
+            table,
+            rows,
+            rows,
+            rows[:2],
+            7.0,
+            torch.empty(ROWS, TABLE_WIDTH * cache.shape[1] + 1),
+            rows,
+            rows,
+        )
+
+
+def test_releasing_binding_releases_old_cache(dispatcher):
+    import weakref
+
+    q, cache, _, ratio = _geometry()
+    cache_ref = weakref.ref(cache)
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    del cache
+    assert cache_ref() is not None
+    del scorer
+    assert cache_ref() is None
+
+
+@pytest.mark.parametrize("shape", [(128,), (4, 128)])
+def test_public_query_and_binding_safely_refuse_invalid_q_rank(dispatcher, shape):
+    _, cache, table, ratio = _geometry()
+    q = torch.empty(shape, dtype=torch.bfloat16)
+    assert not dispatcher.qsa_paged_mqa_logits_supports_flydsl(q, cache, table, ratio)
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    assert not scorer.supports(q, table)
+    assert scorer(q, table, None, None, None, 7.0, None, None) is False
+
+
+def test_strided_prototype_does_not_cache_dynamic_layout_rejection(
+    dispatcher, monkeypatch
+):
+    q, cache, table, ratio = _geometry()
+    strided = q[::2]
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(strided, cache, ratio)
+    monkeypatch.setattr(dispatcher, "_flydsl_geometry_problem", _unexpected_kernel)
+    assert not scorer.supports(strided, table)
+    assert scorer.supports(q, table)
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+@pytest.mark.parametrize("public_dispatch", [False, True])
+def test_valid_host_metadata_never_enters_gpu_launch(
+    dispatcher, device, public_dispatch
+):
+    q, cache, table, ratio = _geometry()
+    q, cache, table = (tensor.to(device) for tensor in (q, cache, table))
+    rows = torch.empty(ROWS, dtype=torch.int32, device=device)
+    contexts = torch.empty(table.shape[0], dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="launch requires CUDA Q"):
+        if public_dispatch:
+            dispatcher.qsa_paged_mqa_logits(
+                q,
+                cache,
+                table,
+                rows,
+                rows,
+                contexts,
+                compress_ratio=ratio,
+                max_columns=16,
+                allow_flydsl=True,
+            )
+        else:
+            scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+            assert scorer.supports(q, table)
+            scorer(
+                q,
+                table,
+                rows,
+                rows,
+                contexts,
+                7.0,
+                torch.empty(ROWS, 16, device=device),
+                rows,
+                rows,
+            )

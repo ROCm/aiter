@@ -454,22 +454,22 @@ def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
 
-def _geometry_problem(
+def _static_geometry_problem(
     q: torch.Tensor,
     compressed_k_cache: torch.Tensor,
-    page_table: torch.Tensor,
     compress_ratio: int,
 ) -> str | None:
-    """The kernel hard-codes this geometry; anything else would be silently
-    mis-scored. One message per break, or None. `supports` and
-    `_check_supported` both read it, so a caller's dispatch and the kernel's
-    own refusal cannot drift apart."""
+    """Single authority for fixed geometry, independent of live Q strides.
+
+    Both the binding and full launch validation use these rules. A binding
+    may see a strided prototype Q and later serve contiguous rows.
+    """
     if compress_ratio != COMPRESS_RATIO:
         return f"compress_ratio must be {COMPRESS_RATIO}, got {compress_ratio}"
     if q.dtype != torch.bfloat16 or compressed_k_cache.dtype != torch.bfloat16:
         return "q and compressed_k_cache must be bf16"
-    if tuple(q.shape[1:]) != (Q_HEADS, HDIMS) or not q.is_contiguous():
-        return f"q must be a contiguous [tokens, {Q_HEADS}, {HDIMS}] tensor"
+    if tuple(q.shape[1:]) != (Q_HEADS, HDIMS):
+        return f"q must have shape [tokens, {Q_HEADS}, {HDIMS}]"
     if (
         tuple(compressed_k_cache.shape[1:]) != (PAGE_SIZE, K_HEADS, HDIMS)
         or not compressed_k_cache.is_contiguous()
@@ -478,8 +478,19 @@ def _geometry_problem(
             "compressed_k_cache must be a contiguous "
             f"[pages, {PAGE_SIZE}, {K_HEADS}, {HDIMS}] tensor"
         )
-    if page_table.shape[0] == 0:
-        return "page_table must have at least one request"
+    return None
+
+
+def _geometry_problem(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compress_ratio: int,
+) -> str | None:
+    problem = _static_geometry_problem(q, compressed_k_cache, compress_ratio)
+    if problem is not None:
+        return problem
+    if not q.is_contiguous():
+        return f"q must be a contiguous [tokens, {Q_HEADS}, {HDIMS}] tensor"
     return None
 
 
@@ -496,7 +507,10 @@ def supports(
     limits are not part of it: they depend on `columns`, which the caller
     sizes, and stay in `_check_supported` where the kernel refuses the call.
     """
-    return _geometry_problem(q, compressed_k_cache, page_table, compress_ratio) is None
+    return (
+        page_table.shape[0] > 0
+        and _geometry_problem(q, compressed_k_cache, compress_ratio) is None
+    )
 
 
 def _check_supported(
@@ -507,10 +521,16 @@ def _check_supported(
     columns: int,
 ) -> None:
     """The kernel hard-codes these; anything else would be silently mis-scored."""
-    problem = _geometry_problem(q, compressed_k_cache, page_table, compress_ratio)
+    problem = _geometry_problem(q, compressed_k_cache, compress_ratio)
     if problem is not None:
         raise ValueError(problem)
-    if q.shape[0] * columns * 4 > _MAX_BYTES:
+    if page_table.shape[0] == 0:
+        raise ValueError("page_table must have at least one request")
+    _check_buffers(compressed_k_cache, q.shape[0], columns)
+
+
+def _check_buffers(compressed_k_cache: torch.Tensor, rows: int, columns: int) -> None:
+    if rows * columns * 4 > _MAX_BYTES:
         raise ValueError("logits exceed the kernel's 2 GiB buffer addressing")
     if compressed_k_cache.numel() * 2 > _MAX_BYTES:
         raise ValueError(
@@ -533,8 +553,36 @@ def qsa_paged_mqa_logits_flydsl(
 ) -> None:
     """Fill `logits` [rows, columns] fp32 over each row's [0, visible) and
     `visible_groups` [rows] int32 in place."""
-    rows, columns = logits.shape
+    columns = logits.shape[1]
     _check_supported(q, compressed_k_cache, page_table, compress_ratio, columns)
+    _launch(
+        q,
+        compressed_k_cache,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        divisor,
+        logits,
+        visible_groups,
+        row_starts,
+    )
+
+
+def _launch(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    token_to_request: torch.Tensor,
+    query_positions: torch.Tensor,
+    context_lens: torch.Tensor,
+    divisor: float,
+    logits: torch.Tensor,
+    visible_groups: torch.Tensor,
+    row_starts: torch.Tensor | None,
+) -> None:
+    """Launch after geometry binding and per-call buffer validation."""
+    rows, columns = logits.shape
     if row_starts is None:
         row_starts = torch.empty(rows, dtype=torch.int32, device=q.device)
     # The kernel reads int32 indices and uses `width` as the page-table row stride.

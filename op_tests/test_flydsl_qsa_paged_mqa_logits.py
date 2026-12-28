@@ -250,8 +250,8 @@ def test_public_scorer_dispatch(case):
     with (
         patch.object(
             qsa_ops,
-            "qsa_paged_mqa_logits_flydsl",
-            wraps=qsa_ops.qsa_paged_mqa_logits_flydsl,
+            "_flydsl_launch",
+            wraps=qsa_ops._flydsl_launch,
         ) as flydsl,
         patch.object(
             qsa_ops,
@@ -273,6 +273,34 @@ def test_public_scorer_dispatch(case):
         "native": lambda: launch(False),
         "dispatch": lambda: launch(True),
     }
+    if expected_backend == "flydsl":
+        bound = qsa_ops.bind_qsa_paged_mqa_logits_flydsl(q[::2], k, ratio)
+        assert not bound.supports(q[::2], page_table)
+        assert bound.supports(q, page_table)
+        bound_logits = torch.empty(rows, columns, dtype=dtypes.fp32)
+        bound_visible = torch.empty(rows, dtype=dtypes.i32)
+
+        def launch_bound():
+            assert bound(
+                q,
+                page_table,
+                token_to_request,
+                query_positions,
+                context_lens,
+                divisor,
+                bound_logits,
+                bound_visible,
+                row_starts,
+            )
+            return bound_logits, bound_visible
+
+        with patch.object(
+            qsa_ops,
+            "_flydsl_geometry_problem",
+            side_effect=AssertionError("bound launch repeated static capability"),
+        ):
+            launch_bound()
+        candidates["bound"] = launch_bound
     native_logits = None
     for name, candidate in candidates.items():
         row_starts.fill_(-7)

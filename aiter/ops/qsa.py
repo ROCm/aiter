@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.attention.qsa import (
     FP4_GROUP,
@@ -28,10 +29,13 @@ from aiter.ops.triton.attention.qsa import (
 
 try:
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
-        qsa_paged_mqa_logits_flydsl,
+        _check_buffers as _flydsl_check_buffers,
     )
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
-        supports as _flydsl_scores,
+        _launch as _flydsl_launch,
+    )
+    from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
+        _static_geometry_problem as _flydsl_geometry_problem,
     )
 
     _HAS_FLYDSL = True
@@ -59,20 +63,177 @@ def qsa_paged_mqa_logits_supports_flydsl(
     page_table: torch.Tensor,
     compress_ratio: int,
 ) -> bool:
-    """Whether the public scorer can use FlyDSL for this input layout.
+    """Whether FlyDSL serves this layout on the live GPU (gfx942/gfx950).
 
-    This metadata-only query includes backend availability and the dispatcher's
-    unit-column-stride page-table policy. Kernel geometry remains owned by the
-    backend's ``supports`` query and launch validation. It does not check buffer
-    sizes, ``allow_flydsl``, the large-prefill row threshold, or call options
-    such as quantized-key scales and stacked decode, which remain dispatch
-    decisions. CPU tensors may be used to query geometry without a launch.
+    Includes backend availability and unit-column-stride page-table policy,
+    but not the >256-row dispatch threshold, call options or buffer limits.
+    CPU metadata tests must explicitly simulate ``get_gfx_runtime``; CPU tensor
+    placement alone does not select an architecture or bypass this check.
     """
-    return (
-        _HAS_FLYDSL
-        and page_table.stride(1) == 1
-        and _flydsl_scores(q, compressed_k_cache, page_table, compress_ratio)
-    )
+    return bind_qsa_paged_mqa_logits_flydsl(
+        q, compressed_k_cache, compress_ratio
+    ).supports(q, page_table)
+
+
+class QsaPagedMqaLogitsFlydsl:
+    """A layer-bound scorer with no per-call geometry query or output allocation.
+
+    Construct with ``bind_qsa_paged_mqa_logits_flydsl``. Rebind whenever the Q
+    dtype/head geometry/device, cache tensor or compression ratio changes.
+    Calls check the live Q/table ABI and return False without launching if it
+    is not served. Invalid output/index buffers raise. Outputs are contiguous
+    FP32 logits and int32 metadata on Q's device, one metadata element per row.
+    Only visible logits are defined. Q itself is never retained.
+    """
+
+    def __init__(self, q, cache, ratio):
+        self.cache = cache
+        self.compress_ratio = ratio
+        self.q_dtype = q.dtype
+        self.device = q.device
+        self.available = (
+            q.dtype == torch.bfloat16
+            and cache.dtype == torch.bfloat16
+            and q.device == cache.device
+            and _HAS_FLYDSL
+            and get_gfx_runtime() in ("gfx942", "gfx950")
+            and _flydsl_geometry_problem(q, cache, ratio) is None
+        )
+        if not self.available:
+            return
+        self.row_width = q.shape[1] * q.shape[2]
+        self.head_dim = q.shape[2]
+        self.q_heads = q.shape[1]
+
+    def supports(self, q, page_table) -> bool:
+        """Check live rows/strides; fixed metadata follows the binding contract."""
+        return (
+            self.available
+            and q.ndim == 3
+            and q.dtype == self.q_dtype
+            and q.device == self.device
+            and q.shape[1] == self.q_heads
+            and q.shape[2] == self.head_dim
+            and q.shape[0] > 0
+            and q.stride(2) == 1
+            and q.stride(1) == self.head_dim
+            and q.stride(0) == self.row_width
+            and page_table.ndim == 2
+            and page_table.device == self.device
+            and page_table.dtype in (torch.int32, torch.int64)
+            and page_table.shape[0] > 0
+            and page_table.stride(1) == 1
+        )
+
+    def __call__(
+        self,
+        q,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        divisor,
+        logits,
+        visible_groups,
+        row_starts=None,
+    ) -> bool:
+        """Fill outputs, or return False without a launch for an unsupported ABI."""
+        if not self.supports(q, page_table):
+            return False
+        return self._fill(
+            q,
+            page_table,
+            token_to_request,
+            query_positions,
+            context_lens,
+            divisor,
+            logits,
+            visible_groups,
+            row_starts,
+        )
+
+    def _fill(
+        self,
+        q,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        divisor,
+        logits,
+        visible_groups,
+        row_starts,
+    ) -> bool:
+        """Validate buffers and launch after this module has checked the ABI."""
+        rows = q.shape[0]
+        if (
+            logits.ndim != 2
+            or logits.shape[0] != rows
+            or logits.dtype != torch.float32
+            or logits.device != self.device
+            or not logits.is_contiguous()
+        ):
+            raise ValueError(
+                "logits must be contiguous [rows, columns] fp32 on Q's device"
+            )
+        for name, tensor, length in (
+            ("token_to_request", token_to_request, rows),
+            ("query_positions", query_positions, rows),
+            ("context_lens", context_lens, page_table.shape[0]),
+            ("visible_groups", visible_groups, rows),
+        ):
+            if (
+                tensor.ndim != 1
+                or tensor.numel() != length
+                or tensor.device != self.device
+                or tensor.dtype not in (torch.int32, torch.int64)
+            ):
+                raise ValueError(
+                    f"{name} must contain {length} integer entries on Q's device"
+                )
+        if visible_groups.dtype != torch.int32 or not visible_groups.is_contiguous():
+            raise ValueError("visible_groups must be contiguous int32")
+        if row_starts is not None and (
+            row_starts.shape != visible_groups.shape
+            or row_starts.dtype != torch.int32
+            or row_starts.device != self.device
+            or not row_starts.is_contiguous()
+        ):
+            raise ValueError("row_starts must be contiguous [rows] int32 on Q's device")
+        _flydsl_check_buffers(self.cache, rows, logits.shape[1])
+        if not 0 < logits.shape[1] <= page_table.shape[1] * self.cache.shape[1]:
+            raise ValueError("logits columns must fit the paged-cache table capacity")
+        if q.device.type != "cuda":
+            raise ValueError("FlyDSL scorer launch requires CUDA Q")
+        _flydsl_launch(
+            q,
+            self.cache,
+            page_table,
+            token_to_request,
+            query_positions,
+            context_lens,
+            divisor,
+            logits,
+            visible_groups,
+            row_starts,
+        )
+        return True
+
+
+def bind_qsa_paged_mqa_logits_flydsl(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    compress_ratio: int,
+) -> QsaPagedMqaLogitsFlydsl:
+    """Bind static capability once per layer/cache, including the live GPU.
+
+    Always returns a binding; unsupported geometry, including an invalid Q
+    rank, has ``supports(...) == False``. Q strides are checked on each use,
+    not cached from the prototype. Does not retain Q or allocate outputs.
+    CPU/meta tensors support metadata queries and buffer validation only;
+    an otherwise valid launch requires CUDA Q.
+    """
+    return QsaPagedMqaLogitsFlydsl(q, compressed_k_cache, compress_ratio)
 
 
 def qsa_paged_mqa_logits(
@@ -100,14 +261,17 @@ def qsa_paged_mqa_logits(
     FP8 / MXFP4 keys (with ``compressed_k_scale``) and ``stacked_decode`` are
     triton only.
     """
+    scorer = None
     if (
         allow_flydsl
+        and not stacked_decode
         and compressed_k_scale is None
+        and q.dtype == torch.bfloat16
+        and compressed_k_cache.dtype == torch.bfloat16
         and q.shape[0] > 256
-        and qsa_paged_mqa_logits_supports_flydsl(
-            q, compressed_k_cache, page_table, compress_ratio
-        )
     ):
+        scorer = bind_qsa_paged_mqa_logits_flydsl(q, compressed_k_cache, compress_ratio)
+    if scorer is not None and not stacked_decode and scorer.supports(q, page_table):
         divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
         columns = page_table.shape[1] * compressed_k_cache.shape[1]
         if max_columns is not None:
@@ -116,14 +280,12 @@ def qsa_paged_mqa_logits(
             (q.shape[0], columns), dtype=torch.float32, device=q.device
         )
         visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
-        qsa_paged_mqa_logits_flydsl(
+        scorer._fill(
             q,
-            compressed_k_cache,
             page_table,
             token_to_request,
             query_positions,
             context_lens,
-            compress_ratio,
             float(divisor),
             logits,
             visible_groups,

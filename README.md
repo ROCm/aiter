@@ -96,29 +96,45 @@ ls op_tests/test_*.py
 
 ### QSA scorer dispatch
 
-Import QSA operators from `aiter.ops.qsa`, not backend kernel modules. Consumers
-choosing a scorer can call the metadata-only public query
-`qsa_paged_mqa_logits_supports_flydsl(q, compressed_k_cache, page_table, compress_ratio)`.
-It includes FlyDSL availability, the dispatcher's unit-column-stride page-table
-policy, and the backend's own geometry predicate. It does not launch a kernel,
-read tensor values, or duplicate geometry rules. CPU tensors can query geometry.
+Import QSA operators from `aiter.ops.qsa`, not backend kernel modules. The public
+metadata query
+`qsa_paged_mqa_logits_supports_flydsl(q, compressed_k_cache, page_table, compress_ratio)`
+includes FlyDSL availability, the live GPU (gfx942/gfx950), unit-column-stride
+page-table policy, and the backend's geometry predicate. gfx1250 is not served
+by this wave64 BF16 MFMA scorer. It does not launch or read tensor values.
+CPU-metadata tests explicitly simulate `aiter.ops.qsa.get_gfx_runtime`; CPU
+tensor placement does not bypass the GPU requirement or prove GPU execution.
 
-The query does not include call options, output-buffer limits, or the prefill
-batch threshold. `qsa_paged_mqa_logits(..., allow_flydsl=True)` applies those
-dispatch decisions, using FlyDSL for eligible BF16 calls with more than 256 rows
-and falling back to Triton otherwise. In particular, page tables with
-`stride(1) != 1` continue to use Triton; dispatch does not introduce a FlyDSL
-page-table copy for those inputs. The kernel's buffer-size validation remains
-in force. Only scores in each row's `[0, visible_groups[row])` range are defined.
+`qsa_paged_mqa_logits(..., allow_flydsl=True)` uses FlyDSL for eligible BF16
+calls with more than 256 rows and Triton otherwise. Quantized keys and stacked
+decode remain Triton. Non-unit-column-stride page tables stay on Triton without
+a FlyDSL page-table copy. Only scores in `[0, visible_groups[row])` are defined.
 
-CPU metadata and validation coverage runs with
-`python3 -m pytest -q tests/test_qsa_flydsl_scorer_support.py`. For real 257-row
-FlyDSL/native numerical and public-dispatch coverage on a supported GPU, run
-`python3 op_tests/test_flydsl_qsa_paged_mqa_logits.py -c --dispatch-case supported strided_page_table 8_heads dim_64 ratio_2`.
-These checks cover a custom divisor, capped output columns, and `row_starts`,
-as well as the strided-page-table fallback. Downstream consumers of the query
-need an AITER build containing this API; no older-build compatibility shim is
-provided, and this source change does not imply a released wheel.
+Layers retaining their own fallback can cache
+`bind_qsa_paged_mqa_logits_flydsl(q, compressed_k_cache, compress_ratio)` once
+per Q dtype/head geometry/device and cache binding. The object retains the
+cache, not Q. Release it when rebinding the cache. Its `supports(q, page_table)`
+checks live ABI metadata; calling it as
+`scorer(q, page_table, token_to_request, query_positions, context_lens, divisor, logits, visible_groups, row_starts=None)`
+fills preallocated outputs and returns True, or returns False without launching
+when the ABI is not served. The caller then retains its own fallback. Callers
+choose the prefill row threshold; binding itself is independent of that policy.
+Outputs must be contiguous FP32 logits `[rows, columns]` and int32 metadata
+`[rows]` on Q's device. Invalid buffers raise; the backend's 2 GiB addressing
+limits remain enforced on each launch. CPU/meta inputs remain useful for
+metadata queries and buffer-limit validation, but an otherwise valid launch
+requires CUDA Q. Invalid Q ranks report unsupported rather than indexing their
+dimensions. Prototype Q strides are not cached as static capability: a strided
+prototype can later serve contiguous Q without rebinding. No public redispatch
+or second static geometry query is needed to use this bound path.
+
+CPU metadata, binding/ABI, and validation coverage runs with
+`python3 -m pytest -q tests/test_qsa_flydsl_scorer_support.py`.
+For real 257-row FlyDSL/native numerical and public-dispatch coverage, run
+`ROCPROFILER_REGISTER_ENABLED=1 python3 op_tests/test_flydsl_qsa_paged_mqa_logits.py -c --dispatch-case supported strided_page_table 8_heads dim_64 ratio_2`.
+These checks cover a custom divisor, capped columns, `row_starts`, and the
+strided-page-table fallback. Both gfx942 and gfx950 require real hardware runs;
+simulated architecture metadata is not numerical validation.
 
 
 ## Release Plan
