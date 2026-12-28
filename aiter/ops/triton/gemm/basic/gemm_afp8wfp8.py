@@ -484,8 +484,11 @@ def _launch_gemm_mxfp8_preshuffle_gfx1250(
         REGISTER_STORE=config["REGISTER_STORE"],
         SCALE_MODE=scale_mode,
         B2B_WMMA=config["B2B_WMMA"],
-        coalesced_store_layout=create_store_layout(
-            block_n, num_warps, elem_bits=c.element_size() * 8
+        # Only REGISTER_STORE 2 reads it.
+        coalesced_store_layout=(
+            create_store_layout(block_n, num_warps, elem_bits=c.element_size() * 8)
+            if config["REGISTER_STORE"] == 2
+            else None
         ),
     )
 
