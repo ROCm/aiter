@@ -204,6 +204,14 @@ first tries the three-dtype key `DT_<q>_<k>_<v>`, then `DT_<q>_<k>`,
 `DT_<q>_any`, `DT_any_<k>` and `"any"`. See
 [Unified attention](configs/AGENTS.md#unified-attention).
 
+The gated delta rule `chunk_fwd_kernel_o_opt_vk` entry has a `"dispatch"`
+list of exact-shape rules: `H`, `Hg`, `K`, `V`, `BT`, an optional
+`min_programs` and a `config`. The rules are read once, at the first launch.
+With autotuning off, a launch with exactly that shape and at least
+`min_programs` tile programs uses the `config` without the autotuner. Other
+launches use the autotuned kernel. With autotuning on, the rule configs are
+extra candidates.
+
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
 loaders, the JSON format and the steps to add a config. To tune a GEMM, use
 the scripts in [`utils/_triton/tuning/`](utils/_triton/tuning/README.md).
