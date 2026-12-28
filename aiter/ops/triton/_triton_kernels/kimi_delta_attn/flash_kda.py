@@ -523,17 +523,10 @@ def _flash_kda_segment_kernel(
     o_w = i_w * BW + tl.arange(0, BW)
     m_w = o_w < W
 
-    # A large incoming state takes u or U past fp16 range: inf, then NaN.
-    # The first attempt runs main's chunk step. Only when the segment ends
-    # with a non-finite state does a second attempt redo it from the incoming
-    # state, with u and U scaled into range every chunk. Scaling every chunk
-    # costs this serial loop 20-30% (each column max is a cross-warp
-    # reduction), and checking every chunk up to 7%. x * 0 is NaN for x inf
-    # or NaN and 0 otherwise. A non-finite U poisons the fp32 state for the
-    # rest of the segment, and the output pass adds o * 0 to U, since a finite
-    # U can still overflow the fp16 cast of the output product. Without v (the
-    # A_seg chain, h starting at I) |u| <= 1: keys are unit norm, beta <= 1
-    # and the decay <= 1, so that launch makes one attempt and checks nothing.
+    # Attempt 0 runs the segment unscaled, and only if it ends with a
+    # non-finite state does attempt 1 redo it from the incoming state with u
+    # and U scaled into fp16 range every chunk. Attempt 0 adds o * 0 to U
+    # because the output product can overflow its fp16 cast while U is finite.
     redo = False
     for attempt in tl.static_range(2):
         if attempt == 0 or redo:
@@ -1623,7 +1616,7 @@ def flash_kda_fwd(
                             value from the head count; <= 0 disables it.
         out:                Optional output buffer, same shape as ``v``, and
                             contiguous: it is written in place rather than
-                            packed by ``input_guard``.
+                            packed by ``input_guard``. It must not overlap ``v``.
         state_cache:        Optional paged fp32 V-first cache ``[slots, H, V, K]``.
                             Each slot's ``[H, V, K]`` plane must be dense;
                             ``stride(0)`` may be padded. This tensor is not
