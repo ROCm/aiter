@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 # Default forward-kernel tile config (MBLOCK=32, num_warps=4): a robust
 # choice across the supported head dimensions D in {64, 128, 256, 512}.
@@ -77,7 +78,11 @@ def l2norm_fwd_kernel(
 # a server runs. l2norm_fwd uses this one on gfx942 and gfx950 for 16-bit data at
 # D 64 and 128, where specializing on T % 16 == 0 changes no code. Elsewhere it can
 # shorten the code, so T stays specialized there.
-l2norm_fwd_kernel_any_t = triton.jit(l2norm_fwd_kernel.fn, do_not_specialize=["T"])
+l2norm_fwd_kernel_any_t = triton.jit(
+    l2norm_fwd_kernel.fn,
+    do_not_specialize=["T"],
+    repr=make_kernel_repr("l2norm_fwd_kernel_any_t", ["D", "BD", "BT", "STORE_RSTD"]),
+)
 
 
 def l2norm_fwd(
