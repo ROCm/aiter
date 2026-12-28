@@ -195,9 +195,11 @@ def _module(kernel: str) -> ModuleType:
 
 @aot_factory("mega_moe_gfx942_fp8")
 @functools.cache
-def _launcher(kernel: str, build_args: tuple) -> object:
+def _launcher(kernel: str, build_args: tuple, device: torch.device) -> object:
     """The FlyDSL launcher of one configuration (kernel family + compile-time
-    arguments), through the AOT cache."""
+    arguments) on one device, through the AOT cache. A JIT launcher keeps the compiled
+    function of the device it first ran on, so each device gets its own; on disk the
+    AOT cache keys a device by its type only, so every GPU shares one entry."""
     return _module(kernel).build(*build_args)
 
 
@@ -212,6 +214,7 @@ def _launch_args(
 
 def _launch(
     cfg: _Config,
+    device: torch.device,
     ptrs: tuple[int, ...],
     m: int,
     rank: int,
@@ -222,7 +225,7 @@ def _launch(
     from .kernels.tensor_shim import _run_compiled
 
     args = _launch_args(cfg, ptrs, m, rank, peers, loc)
-    _run_compiled(_launcher.lazy(cfg.kernel, cfg.build_args()), *args, stream)
+    _run_compiled(_launcher.lazy(cfg.kernel, cfg.build_args(), device), *args, stream)
 
 
 def precompile(
@@ -244,8 +247,11 @@ def precompile(
     # _preload_compiled never dispatches: in a prebuild (COMPILE_ONLY) it is
     # _run_compiled, elsewhere a compile-only preload, so the placeholder pointers are
     # never launched on
+    device = torch.device("cuda", torch.cuda.current_device())
     _preload_compiled(
-        _launcher.lazy(cfg.kernel, cfg.build_args()), *args, current_stream_arg()
+        _launcher.lazy(cfg.kernel, cfg.build_args(), device),
+        *args,
+        current_stream_arg(),
     )
 
 
@@ -908,6 +914,7 @@ class MegaMoEGfx942Fp8:
         ptrs = (x, topk_ids, topk_weights, self._out, w1p, w1s, w2p, w2s)
         args = (
             self.config,
+            self.device,
             tuple(t.data_ptr() for t in ptrs),
             m,
             self.rank,
