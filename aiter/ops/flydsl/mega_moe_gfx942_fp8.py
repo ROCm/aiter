@@ -797,6 +797,7 @@ class MegaMoEGfx942Fp8:
         max_tok_per_rank=512 runs ag35). A stream without the tag (prepared before it
         existed, or a view or copy, which drops it) is accepted unchecked, as before.
         """
+        self._check_open()
         n1, n2, s1, s2 = _packed_spec(self.config)
         spec = (
             ("w1", w1p, (n1,), torch.uint8),
@@ -876,6 +877,7 @@ class MegaMoEGfx942Fp8:
         and replays is the caller's job (capture them on one stream).
         """
         g = self.geometry
+        self._check_open()
         if self._bound is None:
             raise RuntimeError(
                 "no weights bound: call bind_layer()/bind_weights() first"
@@ -950,14 +952,23 @@ class MegaMoEGfx942Fp8:
         self._last_launch.record(s)
         self._last_stream = s
 
+    def _check_open(self) -> None:
+        if not self._heap_ptr:
+            raise RuntimeError(
+                "MegaMoEGfx942Fp8 is closed: its symmetric heap is freed"
+            )
+
     def close(self) -> None:
         """Free the symmetric heap (collective: every rank must call it; no call may be
-        in flight)."""
+        in flight). The operator is unusable afterwards: forward() and bind_weights()
+        raise."""
         import mori.shmem as ms
 
         if self._heap_ptr:
             torch.cuda.synchronize()
             ms.shmem_barrier_all()
-            self._heap = None
+            # drop every reference into the heap or tied to it before freeing it
+            self._heap = self._peers = self._out = self._bound = None
+            self._last_stream = None
             ms.shmem_free(self._heap_ptr)
             self._heap_ptr = 0

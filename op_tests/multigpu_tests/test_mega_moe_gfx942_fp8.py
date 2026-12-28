@@ -29,8 +29,9 @@ qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
              are refused, explicit / default streams, eager calls alternating over two
              streams with no host sync in between, the two layers give different
              outputs; the symmetric heap is uncached (and a plain allocation reads as
-             cached), a cached heap is refused (mori settings / flags), and a refusal
-             after the heap allocation frees it;
+             cached), a cached heap is refused (mori settings / flags), a refusal after
+             the heap allocation frees it, a closed operator refuses calls and
+             bindings;
   [XCD]      calls on 12 streams (workgroup 0 lands on different XCDs): same bits;
   [ALT]      layer rebinding over many slots interleaved with stock calls, bit-identical
              to the first call;
@@ -905,6 +906,20 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             leaked = len(held)
             for ptr in held:  # a leaked heap (the check fails): free it
                 free(ptr)
+            # a closed operator (its heap freed) refuses calls and bindings
+            closed = MegaMoEGfx942Fp8(**same)
+            closed.bind_weights(*packs[0])
+            closed.close()
+            for name, use in (
+                ("forward after close", lambda: closed(xi, wi, ii)),
+                ("bind after close", lambda: closed.bind_weights(*packs[0])),
+            ):
+                try:
+                    use()
+                    wrong.append(name)
+                except RuntimeError as exc:
+                    (refused if "closed" in str(exc) else wrong).append(name)
+            torch.cuda.synchronize()
             mism = _mismatched_rows(
                 moe(xi, wi, ii)[:real], expect[:real]
             )  # still the w0 binding
