@@ -56,18 +56,18 @@ def gemm1_grid(BM, *, INTER, TILE_N, max_m_blocks):
     return int(max_m_blocks) * (INTER // TILE_N)
 
 
-def xcd_tile_map(bound, total_m_blocks, num_n_blocks, swizzle):
+def xcd_tile_map(bound, total_m_blocks, num_n_blocks, swizzle, num_xcds=NUM_XCD):
     """``pid -> tile`` over the ``bound`` valid tiles of a flattened (m-block,
-    n-block) stage-1 grid: a bijective round-robin over the XCDs to balance
-    per-XCD / HBM weight-load traffic, then an M-group swizzle of ``swizzle``
-    m-blocks for per-XCD L2 locality. The divisions of ``bound`` happen here, where
-    the caller builds the map, as they did inline."""
-    xq = _udiv(bound, NUM_XCD)
-    xr = _umod(bound, NUM_XCD)
+    n-block) stage-1 grid: a bijective round-robin over the device's ``num_xcds``
+    XCDs to balance per-XCD / HBM weight-load traffic, then an M-group swizzle of
+    ``swizzle`` m-blocks for per-XCD L2 locality. The divisions of ``bound`` happen
+    here, where the caller builds the map, as they did inline."""
+    xq = _udiv(bound, num_xcds)
+    xr = _umod(bound, num_xcds)
 
     def tile(pid):
-        xc = _umod(pid, NUM_XCD)
-        wgid = xc * xq + fx.min(xc, xr) + _udiv(pid, NUM_XCD)
+        xc = _umod(pid, num_xcds)
+        wgid = xc * xq + fx.min(xc, xr) + _udiv(pid, num_xcds)
         ng = fx.Int32(swizzle * num_n_blocks)
         group_id = wgid // ng
         first_pid_m = group_id * fx.Int32(swizzle)

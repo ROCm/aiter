@@ -1749,6 +1749,12 @@ struct CsrRange
 {
     int begin, end;
 };
+__device__ __forceinline__ bool empty_decode_row(const FusedNormRopeAttnRopeCastParams& a, int token)
+{
+    return a.kv_indptr_prefix[token] == a.kv_indptr_prefix[token + 1] &&
+           a.kv_indptr_extend[token] == a.kv_indptr_extend[token + 1];
+}
+
 template <class T, bool Split>
 __device__ __forceinline__ CsrRange csr_range(const FusedNormRopeAttnRopeCastParams& a,
                                               bool extend,
@@ -2423,7 +2429,7 @@ __device__ __forceinline__ void pair_reduce(const FusedNormRopeAttnRopeCastParam
 // Shared device implementation for the source-compiled kernel specializations.
 template <class Traits, bool CHECKED, bool CONTINUOUS = false, bool Split = false>
 __device__ __forceinline__ void fused_norm_rope_attn_rope_cast_fwd_impl(
-    FusedNormRopeAttnRopeCastParams kargs, char* smem, int work_token = -1)
+    FusedNormRopeAttnRopeCastParams kargs, char* smem, int work_token = -1, int partial_base = 0)
 {
     using namespace opus;
     using namespace fused_norm_rope_attn_rope_cast_fwd;
@@ -2548,7 +2554,7 @@ __device__ __forceinline__ void fused_norm_rope_attn_rope_cast_fwd_impl(
         // Store FP32 O as coalesced vectors: [register chunk][thread][4].
         // The last four floats per head hold m, l, true max and padding.
         float* partial = kargs.partial_ptr +
-                         ((int64_t(q_token_idx) * kargs.num_splits + split_index<T>()) * kargs.H +
+                         ((int64_t(q_token_idx - partial_base) * kargs.num_splits + split_index<T>()) * kargs.H +
                           h_block_start) *
                              516;
         if constexpr(T::PAIR_FUSED)
