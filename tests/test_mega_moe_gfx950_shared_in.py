@@ -686,6 +686,65 @@ def test_large_route_takes_shared_in(
         )
 
 
+@pytest.mark.parametrize("a_dtype", ("fp4", "fp8"))
+@pytest.mark.parametrize("mtpr", (1024, 2048))
+def test_large_route_quant_input(monkeypatch, a_dtype, mtpr):
+    """Only an FP8 route can reuse shared_in. Empty ranks still join without a quant launch."""
+    monkeypatch.setattr(large, "torch_stream", lambda stream: None)
+    monkeypatch.setattr(large.torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    launches = []
+    monkeypatch.setattr(
+        large,
+        "per_1x32_mx_quant",
+        lambda x, quant_mode, out: launches.append(quant_mode),
+    )
+    cols = MODEL_DIM // 2 if a_dtype == "fp4" else MODEL_DIM
+    config = select_fused_config(
+        384,
+        mtpr,
+        model_dim=MODEL_DIM,
+        inter_dim=INTER_DIM,
+        quant="a4w4" if a_dtype == "fp4" else "a8w4",
+    )
+    stub = types.SimpleNamespace(
+        mtpr=mtpr,
+        topk=6,
+        dev=CPU,
+        model_dim=MODEL_DIM,
+        inter_dim=INTER_DIM,
+        act="silu",
+        swiglu_limit=10.0,
+        _a_dtype=a_dtype,
+        _g1_scale_dim=MODEL_DIM // 32,
+        _quant_x=torch.empty(
+            (3, cols), dtype=torch.uint8 if a_dtype == "fp4" else torch.float8_e4m3fn
+        ),
+        _quant_scale=torch.empty((3, MODEL_DIM // 32), dtype=torch.uint8),
+        launch_config=lambda _: config,
+        prepare_shared_in=lambda: None,
+        _run_joint=lambda x, scales, *args, shared=None, **kw: (x, scales, shared),
+    )
+    stub._shared_limits = types.MethodType(LargeMRuntime._shared_limits, stub)
+    for rows, shared_in in ((3, _shared(3)), (3, None), (0, _shared(0))):
+        launches.clear()
+        x, weights, ids = _inputs(rows)
+        inp, scales, shared = LargeMRuntime.forward(
+            stub, x, weights, ids, max_tokens=384, shared_in=shared_in
+        )
+        assert shared is (shared_in if rows else None)
+        if shared is not None and a_dtype == "fp8":
+            assert inp.data_ptr() == shared.x_fp8.data_ptr()
+            assert scales.data_ptr() == shared.x_scale.data_ptr()
+            assert not launches
+        else:
+            assert scales.shape == (rows, MODEL_DIM // 32)
+            if mtpr == 1024:
+                assert inp is x and not launches
+            else:
+                assert inp.shape == (rows, cols)
+                assert launches == ([a_dtype] if rows else [])
+
+
 def test_shared_in_is_prepared_on_first_use(monkeypatch):
     """A runtime holds no shared_in workspace and preloads no shared_in kernel until prepare_shared_in(), which the
     first forward with shared_in calls; it then points every dispatch table at the workspace, in place.

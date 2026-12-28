@@ -13,7 +13,7 @@ from torch import Tensor
 
 from aiter import logger
 from aiter.aot.flydsl.aot_launch import aot_factory
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime, get_num_xcds
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
@@ -1026,6 +1026,7 @@ def _flydsl_preshuffle_gemm_a8_block(
         Out.element_size(),
     )
 
+    num_xcds = get_num_xcds(device_index=XQ.device.index)
     compile_kwargs = {
         "N": n,
         "K": k,
@@ -1038,6 +1039,7 @@ def _flydsl_preshuffle_gemm_a8_block(
         "waves_per_eu": wpe,
         "enable_scheduler": bool(enable_scheduler),
         "xcd_swizzle": int(xcd_swizzle),
+        "num_xcds": num_xcds,
         "lds_stage": int(lds_stage),
         "split_k": int(split_k),
     }
