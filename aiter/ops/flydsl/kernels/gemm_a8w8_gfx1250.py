@@ -64,6 +64,8 @@ def build_gemm_a8w8_task(
     b_scale_32x32: Constexpr[bool] = False,
     k_tail: Constexpr[bool] = False,
     fuse_quant_out: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
     inline_task=False,
     lds_base=None,
     gate_up: Constexpr[bool] = False,
@@ -88,11 +90,9 @@ def build_gemm_a8w8_task(
     """
     if lds_base is not None and not inline_task:
         raise ValueError("An external LDS arena requires inline_task=True")
-    # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
-    # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
-    # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
-    # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
-    # quantize_fp8 after this GEMM is removed. MXFP8 group-32 only.
+    # Group-32 MXFP8 output: arg_c holds e4m3 values and arg_scale_out
+    # holds one row-major e8m0 scale per 32 output columns. Gate/up pairs
+    # produce a single activated value, halving both output widths.
     if fuse_quant_out and not (is_mxscale and block_size == 32 and split_k == 1):
         raise ValueError("[FlyDSL gfx1250] fuse_quant_out needs mxfp8_32, split_k==1")
     if gate_up and (not fuse_quant_out or batched or tile_n % 64):
@@ -232,11 +232,12 @@ def build_gemm_a8w8_task(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
-    # The fused quant quantizes from the accumulators when the warp tile holds
-    # an even number of 16-column WMMA tiles; an odd count keeps the LDS-staged
-    # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
-    # both test it.
-    acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
+    # The batched fast path pairs 16-column WMMA tiles. Gate/up needs
+    # activation before quantization, and only the LDS path honors a custom
+    # cache policy for both the values and their scales.
+    acc_quant = (
+        fuse_quant_out and batched and not c_cache_modifier and wmma_n_rep % 2 == 0
+    )
     # After the input fence, stage C at the tail and reuse the head for flush.
     # The fused quant from the accumulators also hands its staged e4m3 and
     # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
@@ -281,6 +282,9 @@ def build_gemm_a8w8_task(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + (f"_pd{k_pipe}" if k_pipe else "")
+        + ("_bnt" if b_nt else "")
+        + ("_ipf" if use_ipf else "")
         + (("_gateup_oai" if swiglu_oai else "_gateup") if gate_up else "")
         + (f"_cp{c_cache_modifier}" if c_cache_modifier else "")
     )
@@ -1188,13 +1192,13 @@ def build_gemm_a8w8_task(
             )
 
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
-            v2i32_ty = T.vec(2, T.i32)
-            GN = tile_n // 32  # quant groups per row (constexpr)
+            width_divisor = 2 if gate_up else 1
+            GN = tile_n // (32 * width_divisor)
             n32_64 = fx.Int64(i32_n) // 32
-            srow = ldc64 // 32  # scale row stride = (B*N)//32
+            srow = ldc64 // 32  # ldc already accounts for the gate/up contraction
             sbase_blk = (
                 bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // 32
+            ) + blk_n64 // (32 * width_divisor)
 
         if const_expr(not fuse_quant_out):
             _stage_c_tile()
@@ -1295,12 +1299,10 @@ def build_gemm_a8w8_task(
         else:
             _stage_c_tile()
             # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
-            # is already staged in LDS as bf16 (out_cls); re-read 32 contiguous
-            # columns per group in one thread -- no cross-lane reduction, since
-            # tile_n % 32 == 0 keeps each group inside this tile.
+            # is already staged in LDS as bf16 (out_cls). One thread reads
+            # 32 values or 32 interleaved gate/up pairs per output group.
             lds_bf = fx.recast_iter(out_cls, c_base_ptr)
             c8 = fx.recast_iter(fx.Int8, arg_c)
-            s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             if const_expr(c_cache_modifier):
                 from aiter.ops.flydsl.kernels.buffer_ops import (
                     buffer_store,
@@ -1310,15 +1312,8 @@ def build_gemm_a8w8_task(
                 rsrc_c8 = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(c8)))
                 rsrc_s8 = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(s8)))
             v2i32_ty = T.vec(2, T.i32)
-            width_divisor = 2 if gate_up else 1
-            GN = tile_n // (32 * width_divisor)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
-            n32_64 = fx.Int64(i32_n) // 32
-            srow = ldc64 // 32  # scale row stride = (B*N)//32
-            sbase_blk = (
-                bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-            ) + blk_n64 // (32 * width_divisor)
             cbase_blk = (
                 bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
             ) + blk_n64 // width_divisor
@@ -1450,6 +1445,8 @@ def launch_gemm_a8w8(
     k_tail: Constexpr[bool] = False,
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
     gate_up: Constexpr[bool] = False,
     swiglu_limit: Constexpr[float] = 0.0,
     swiglu_oai: Constexpr[bool] = False,
@@ -1474,6 +1471,8 @@ def launch_gemm_a8w8(
         b_scale_32x32=b_scale_32x32,
         k_tail=k_tail,
         fuse_quant_out=fuse_quant_out,
+        k_pipe=k_pipe,
+        b_nt=b_nt,
         gate_up=gate_up,
         swiglu_limit=swiglu_limit,
         swiglu_oai=swiglu_oai,

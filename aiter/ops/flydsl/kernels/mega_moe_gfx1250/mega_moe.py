@@ -440,7 +440,7 @@ class MegaMoEGfx1250:
         self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
         routed_scale = float(routed_scale)
         ep = self._ep
-        mk = ep.megakernel_for(recv_token_bound)
+        mk = self._megakernel_for(recv_token_bound)
         if (
             mk is not None
             and not quant_bits
@@ -563,19 +563,31 @@ class MegaMoEGfx1250:
             if post_gemm2_rms_weight is None
             else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
         )
+        if routed_scale != 1.0:
+            return ep.combine(
+                batch.routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                routed_scale=routed_scale,
+            )
         return ep.combine(
             batch.routing,
             quant_bits,
             expert_out,
             shared_add=shared_add,
             post_norm=post_norm,
-            routed_scale=routed_scale,
         )
 
     __call__ = forward
 
+    def _megakernel_for(self, bound):
+        """Staged-only dispatchers need not implement megakernel selection."""
+        select = getattr(self._ep, "megakernel_for", None)
+        return select(bound) if select is not None else None
+
     def _staged_routed_scale(self, weights, scale, quant_bits, post_norm_weight):
-        """Apply the scale exactly once on both legacy and moev2 staged paths."""
+        """Apply the scale exactly once on the staged path."""
         if scale != 1.0 and not (
             getattr(self._ep._combine, "scales_routed", False)
             and not quant_bits
@@ -588,6 +600,13 @@ class MegaMoEGfx1250:
         """The output of the moev2 path that claims this forward (`args`: its
         arguments by name), or None to run here."""
         if not moev2_paths.any_active("mega_gfx1250"):
+            return None
+        # The moev2 adapter handles a precomputed shared_add, but cannot
+        # execute a shared FFN or scale the routed sum before that add.
+        if (
+            args.get("shared_experts") is not None
+            or args.get("routed_scale", 1.0) != 1.0
+        ):
             return None
         call = {"mega": self, **{k: v for k, v in args.items() if k != "self"}}
         v2_path = moev2_paths.route_to_v2(call, "mega_gfx1250")
@@ -821,6 +840,9 @@ class MegaMoEGfx1250:
         Warm each distinct combination before capture; without any of them
         this compiles the unplaced, routed-only variant.
         """
+        if self._megakernel_for(recv_token_bound) is None:
+            self._ep.warmup(recv_token_bound, token_count)
+            return
         self._ep.warmup(
             recv_token_bound,
             token_count,
@@ -831,7 +853,7 @@ class MegaMoEGfx1250:
         )
         # Only a megakernel needs host scalars. Reading the staged path's
         # device betas would synchronize even when the megakernel is off.
-        if self._ep.megakernel_for(recv_token_bound) is not None:
+        if self._megakernel_for(recv_token_bound) is not None:
             self._situ_floats()
 
     def prefetch_compact_plan(
@@ -846,7 +868,7 @@ class MegaMoEGfx1250:
         megakernel serves (a side-stream plan must not hold CUs while it runs;
         a step that falls back to the staged path plans in its own forward).
         """
-        if self._ep.megakernel_for(recv_token_bound) is not None:
+        if self._megakernel_for(recv_token_bound) is not None:
             return
         self._ep.prefetch(topk_ids, recv_token_bound)
 

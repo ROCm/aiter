@@ -539,17 +539,54 @@ def moe_shuffle_weight_iod(
     graph capture. It probes the IOD home of their pages and re-lays the
     weight and its scale in their own storage, no memory added, so that each
     workgroup of that GEMM reads its own IOD's memory. From then on only the
-    gfx1250 MegaMoE GEMMs that read the placed layout (``iod_locality.lookup``)
+    gfx1250 MegaMoE GEMMs that read the placed layout (``mega_iod_locality.lookup``)
     may read them. Returns whether they were placed: False, leaving them
     untouched, also when a storage is not 64 KiB aligned; a no-op returning
     False unless ``AITER_MOE_LOC`` is set on gfx1250.
     """
-    from aiter.ops.flydsl import iod_locality
+    from aiter.ops.flydsl import mega_iod_locality
 
-    if not iod_locality.mode():
+    if not mega_iod_locality.mode():
         return False
-    place = iod_locality.place_w13 if gate_up else iod_locality.place_w2
+    place = mega_iod_locality.place_w13 if gate_up else mega_iod_locality.place_w2
     return place(weight, weight_scale, experts_cnt)
+
+
+def moe_shuffle_weight_scale(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    experts_cnt: int | None = None,
+    is_guinterleave: bool = False,
+    gate_up: bool = False,
+    allow_relayout: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's raw
+    weight and scale (same arguments): returns both, shuffled.
+
+    On gfx1250 it packs the pair (the GUGU stage1 weight, or the stage2 down
+    weight) IOD-placed instead (``aiter.ops.flydsl.iod_locality.place``), so
+    that each workgroup of that GEMM reads its own IOD's memory; from then on
+    only the gfx1250 grouped MoE reads them. A pair it cannot place gets the
+    shuffled layout. ``allow_relayout=False`` always does, for a caller that
+    also reads the weights another way (other kernels' views, expert
+    migration). Call at weight-load time, outside CUDA graph capture.
+    """
+    if allow_relayout and (is_guinterleave or not gate_up):
+        from aiter.ops.flydsl import iod_locality
+
+        if iod_locality.is_packed_weight(weight, experts_cnt) and iod_locality.mode():
+            placed = iod_locality.place(
+                weight, weight_scale, experts_cnt, interleave=gate_up
+            )
+            if placed is not None:
+                return placed
+    weight = moe_shuffle_weight(
+        weight, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
+    )
+    weight_scale = moe_shuffle_scale(
+        weight_scale, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
+    )
+    return weight, weight_scale
 
 
 def shuffle_scale_a16w4(

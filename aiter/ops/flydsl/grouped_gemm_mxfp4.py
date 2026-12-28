@@ -198,11 +198,11 @@ def flydsl_grouped_gemm_a8w4_masked(
             "preshuffled MXFP4 quant output requires N divisible by 256 "
             "and tile_n divisible by 64"
         )
-    from .iod_locality import placed_tile
     from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
         launch_gemm_a8w4_tdm,
         launch_gemm_a8w4_tdm_ep,
     )
+    from .mega_iod_locality import placed_tile
 
     if placed_tile(w) is not None:
         raise ValueError(
@@ -262,6 +262,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     from .iod_locality import mode as iod_mode
 
     b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
+    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
     iod_loc = 0
     if b_placed and schedule_fits(tile_n, cluster_n, loc_group):
         iod_loc = iod_mode()
@@ -271,6 +272,12 @@ def flydsl_grouped_gemm_a8w4_masked(
         # M-cluster barrier its peers wait in; cluster_m only buys B multicast.
         cluster_m = 1
     persistent_workers = resolve_persistent_workers(stage, persistent_workers)
+    if shared is not None:
+        # The FP8 down tasks are appended to the routed grid. Keep the
+        # placed weight reader but use the non-persistent grid for both.
+        iod_loc = persistent_workers = 0
+        persistent_contiguous_chunks = reuse_resident_b = 0
+        defer_output_store_wait = 0
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
     defer_output_store_wait = int(defer_output_store_wait)
@@ -440,7 +447,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
     # GEMM2 knows its routed LDS budget only while building the kernel.
     shared_spec = (
         tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))

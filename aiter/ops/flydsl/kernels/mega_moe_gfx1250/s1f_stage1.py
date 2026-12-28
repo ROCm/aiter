@@ -1302,6 +1302,8 @@ def make_s1f_stage1(
     lds_soa=0,
     out_preshuffled=0,
     a_preshuffled=0,
+    tdm_as_in_prologue=0,
+    grouped_layout=False,
     b_placed=0,
     loc_group=1,
     xcc_queues=0,
@@ -1319,11 +1321,11 @@ def make_s1f_stage1(
     Launcher arguments (positional): ``arg_a2`` (GEMM1 fp4 output, tensor),
     ``arg_a1`` (disp_out rows, pointer), ``arg_w1`` (pointer),
     ``arg_a1_scale`` / ``arg_w1_scale`` / ``arg_a2_scale`` (tensors),
-    ``arg_psum``, ``arg_loc`` (pointers; the last W1's IOD phase table when
-    ``b_placed`` reads it placed), then i64 addresses ``arena, inp_tok, inp_scale,
+    ``arg_loc`` (W1's phase table or a placeholder tensor), ``arg_psum``
+    (pointer), then i64 addresses ``arena, inp_tok, inp_scale,
     inp_wts, send_list, runs, tile_src, ctl``, then ``i32_m`` (GEMM1 rows
-    capacity), ``inp_cur_tok``, ``f32_swiglu_limit``, the six ``arg_shared_*`` pointers,
-    then ``stream``. Unused shared pointers may alias ``arg_a2``.
+    capacity), ``inp_cur_tok``, ``f32_swiglu_limit``, ``stream``, then the six
+    ``arg_shared_*`` pointers only for a fused shared projection.
 
     ``inp_tok`` holds whole ``row_stride`` wire rows (payload | e8m0 | pad,
     written by the sender quant), so one 16-bit-index TDM gather fetches an
@@ -1532,36 +1534,9 @@ def make_s1f_stage1(
     MB_END = s1f_producer_lds(run_rows=R, row_stride=row_stride)["end"]
     assert S & (S - 1) == 0, S
 
-    @flyc.jit
-    def launch(
-        arg_a2: fx.Tensor,
-        arg_a1: fx.Pointer,
-        arg_w1: fx.Pointer,
-        arg_a1_scale: fx.Tensor,
-        arg_w1_scale: fx.Tensor,
-        arg_a2_scale: fx.Tensor,
-        arg_psum: fx.Pointer,
-        arg_loc: fx.Pointer,
-        arena: fx.Int64,
-        inp_tok: fx.Int64,
-        inp_scale: fx.Int64,
-        inp_wts: fx.Int64,
-        addr_send: fx.Int64,
-        addr_runs: fx.Int64,
-        addr_tile_src: fx.Int64,
-        addr_ctl: fx.Int64,
-        i32_m: fx.Int32,
-        inp_cur_tok: fx.Int32,
-        f32_swiglu_limit: fx.Float32,
-        arg_shared_out: fx.Pointer,
-        arg_shared_a: fx.Pointer,
-        arg_shared_b: fx.Pointer,
-        arg_shared_sa: fx.Pointer,
-        arg_shared_sb: fx.Pointer,
-        arg_shared_sc: fx.Pointer,
-        stream: fx.Stream,
-    ):
-        g1_buffers = min(num_buffers, max(1, model_dim // tile_k))
+    g1_buffers = min(num_buffers, max(1, model_dim // tile_k))
+
+    def _build_g1(as_pro, lds_holder, ready_holder, meta_holder, hooks_holder):
         return build_gemm_a8w4_tdm_task(
             K=model_dim,
             tile_m=tile_m,
@@ -1581,7 +1556,8 @@ def make_s1f_stage1(
             cluster_m=1,
             next_stage_prefetch=next_stage_prefetch,
             num_waves_per_tensor_tdm=2,
-            tdm_as_in_prologue=asprol,
+            tdm_as_in_prologue=as_pro,
+            grouped_layout=grouped_layout,
             tdm_b_th=tdm_b_th,
             enable_ep_scatter=0,
             ep_arena_handle=0,
@@ -1609,6 +1585,56 @@ def make_s1f_stage1(
             tdm_snop=True,
             out_preshuffled=out_preshuffled,
             **_placed_kw(b_placed, loc_group),
+        )
+
+    def _g1_asprol():
+        # The resident A-scale region grows the arena; a variant whose CTAs
+        # would no longer share the CU keeps the rotating A-scale stages.
+        if not tdm_as_in_prologue or APRE:
+            return 0
+        try:
+            arena_ = int(_build_g1(1, [None], [None], [None], [None])[4]["arena"])
+        except AssertionError:
+            return 0
+        fits = int(ctas_per_cu) * (((arena_ + 256) + 2047) // 2048 * 2048) <= 327680
+        return int(MB_END <= arena_ and fits)
+
+    G1_ASPROL = _g1_asprol()
+
+    def launch_with_shared(
+        arg_a2: fx.Tensor,
+        arg_a1: fx.Pointer,
+        arg_w1: fx.Pointer,
+        arg_a1_scale: fx.Tensor,
+        arg_w1_scale: fx.Tensor,
+        arg_a2_scale: fx.Tensor,
+        arg_loc: fx.Tensor,
+        arg_psum: fx.Pointer,
+        arena: fx.Int64,
+        inp_tok: fx.Int64,
+        inp_scale: fx.Int64,
+        inp_wts: fx.Int64,
+        addr_send: fx.Int64,
+        addr_runs: fx.Int64,
+        addr_tile_src: fx.Int64,
+        addr_ctl: fx.Int64,
+        i32_m: fx.Int32,
+        inp_cur_tok: fx.Int32,
+        f32_swiglu_limit: fx.Float32,
+        stream: fx.Stream,
+        arg_shared_out: fx.Pointer,
+        arg_shared_a: fx.Pointer,
+        arg_shared_b: fx.Pointer,
+        arg_shared_sa: fx.Pointer,
+        arg_shared_sb: fx.Pointer,
+        arg_shared_sc: fx.Pointer,
+    ):
+        lds_holder = [None]
+        ready_holder = [None]
+        meta_holder = [None]
+        hooks_holder = [None]
+        g1_task, block, g1_name, _, lay = _build_g1(
+            G1_ASPROL, lds_holder, ready_holder, meta_holder, hooks_holder
         )
         if block != 4 * WAVE:
             raise ValueError(f"S1F expects the 4-wave GEMM1 block, got {block}")
@@ -1649,6 +1675,7 @@ def make_s1f_stage1(
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + ("_xq" if XQ else "")
+            + ("_table" if LOC and b_placed == 2 else "")
             + ("_locs" if LOCS else ("_loc" if LOCQ else ("_locg" if LOC else "")))
             + f"_{g1_name}"
             + (f"_{shared_name}" if shared_up else "")
@@ -1662,7 +1689,6 @@ def make_s1f_stage1(
             arg_a1_scale: fx.Pointer,
             arg_w1_scale: fx.Pointer,
             arg_a2_scale: fx.Pointer,
-            arg_loc_phase: fx.Pointer,
             arg_psum: fx.Pointer,
             arena: fx.Int64,
             inp_tok: fx.Int64,
@@ -2475,7 +2501,6 @@ def make_s1f_stage1(
             fx.get_iter(arg_a1_scale),
             fx.get_iter(arg_w1_scale),
             fx.get_iter(arg_a2_scale),
-            fx.get_iter(arg_loc_phase),
             arg_psum,
             arena,
             inp_tok,
@@ -2488,7 +2513,7 @@ def make_s1f_stage1(
             i32_m,
             inp_cur_tok,
             f32_swiglu_limit,
-            arg_loc,
+            fx.get_iter(arg_loc),
             arg_shared_out,
             arg_shared_a,
             arg_shared_b,
@@ -2498,5 +2523,54 @@ def make_s1f_stage1(
             value_attrs=lay["kernel_attrs"],
         ).launch(grid=(G, 1, 1), block=(block, 1, 1), stream=stream)
 
+    def launch_plain(
+        arg_a2: fx.Tensor,
+        arg_a1: fx.Pointer,
+        arg_w1: fx.Pointer,
+        arg_a1_scale: fx.Tensor,
+        arg_w1_scale: fx.Tensor,
+        arg_a2_scale: fx.Tensor,
+        arg_loc: fx.Tensor,
+        arg_psum: fx.Pointer,
+        arena: fx.Int64,
+        inp_tok: fx.Int64,
+        inp_scale: fx.Int64,
+        inp_wts: fx.Int64,
+        addr_send: fx.Int64,
+        addr_runs: fx.Int64,
+        addr_tile_src: fx.Int64,
+        addr_ctl: fx.Int64,
+        i32_m: fx.Int32,
+        inp_cur_tok: fx.Int32,
+        f32_swiglu_limit: fx.Float32,
+        stream: fx.Stream,
+    ):
+        # Keep the staged launcher ABI. FlyDSL needs valid pointers even
+        # for the shared arguments compiled out of the device code.
+        launch_with_shared(
+            arg_a2,
+            arg_a1,
+            arg_w1,
+            arg_a1_scale,
+            arg_w1_scale,
+            arg_a2_scale,
+            arg_loc,
+            arg_psum,
+            arena,
+            inp_tok,
+            inp_scale,
+            inp_wts,
+            addr_send,
+            addr_runs,
+            addr_tile_src,
+            addr_ctl,
+            i32_m,
+            inp_cur_tok,
+            f32_swiglu_limit,
+            stream,
+            *(arg_a1,) * 6,
+        )
+
+    launch = flyc.jit(launch_with_shared if shared_up else launch_plain)
     launch.compile_hints = dict(launch_gemm_a8w4_tdm.compile_hints)
     return launch

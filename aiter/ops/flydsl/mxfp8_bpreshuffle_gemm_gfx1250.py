@@ -187,6 +187,11 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
     swiglu_oai: bool = False,
+    m_run_cap: int = 32,
+    c_vmem_store: bool = False,
+    xcd_swizzle: int = 0,
+    rotate_n: bool = False,
+    n_major: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -218,6 +223,24 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``swiglu_oai=True`` (needs a positive limit) swaps the SiLU for SwiGLU-OAI,
     ``gate * sigmoid(1.702 * gate) * (up + 1)``, after the same clamp -- the
     activation of MiniMax-M3.1 and gpt-oss.
+
+    ``m_run_cap`` (compute kernels, kernelName ``_mr<n>``): the most M tiles
+    one launch-grid row spans; 32 by default.
+
+    ``c_vmem_store`` (kernelName ``_cv``; compute, nb2, ``_ps``, batch 1): the
+    persistent C store goes through VMEM instead of TDM.
+
+    ``xcd_swizzle`` (kernelName ``_xcd<n>``; compute, split_k 1, batch 1):
+    remap launch tiles onto XCDs in contiguous blocks. ``n==1`` is that order
+    only; ``n>=cluster_m`` (multiple of ``cluster_m``) also M-major-groups by
+    ``n``.
+
+    ``rotate_n`` (kernelName ``_rn``; compute, ``_ps``, batch 1): each cluster
+    row starts its persistent N strip at a different tile.
+
+    ``n_major`` (kernelName ``_nm``; compute, split_k 1, batch 1,
+    non-persistent): remap launch clusters to traverse N before M while
+    preserving each workgroup's intra-cluster position.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
@@ -344,14 +367,15 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
-    if Out.shape != (M, N) or Out.device != XQ.device:
+    out_n = N // 2 if gate_up else N
+    if Out.shape != (M, out_n) or Out.device != XQ.device:
         raise ValueError(
-            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {out_n}) on {XQ.device}, "
             f"got {tuple(Out.shape)} on {Out.device}"
         )
     # A one-row view may have an arbitrary unused row stride.
     ldc = N if M == batch == 1 and not fuse_quant else Out.stride(0)
-    if Out.stride(1) != 1 or not N <= ldc < 1 << 31:
+    if Out.stride(1) != 1 or not out_n <= ldc < 1 << 31:
         raise ValueError(
             f"[FlyDSL gfx1250 mxfp8] Out needs non-overlapping contiguous rows "
             f"and an int32 row stride, got strides={Out.stride()}"
@@ -419,25 +443,22 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             "gate_up needs FP8 A with unit column stride, contiguous FP8 B "
             "and Out[M,N//2], and scales[M,N//64] on the input GPU"
         )
-    if fuse_quant:
-        ldc_q = Out.stride(0)
-        if (
-            Out.element_size() != 1
-            or Out.stride(1) != 1
-            or ldc_q % 32
-            or y_scale_out.element_size() != 1
-            or not y_scale_out.is_contiguous()
-            or y_scale_out.numel() != M * (ldc_q // 32)
-            or y_scale_out.data_ptr() % 8
-        ):
-            raise RuntimeError(
-                "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
-                "with unit column stride and a row stride divisible by 32, and "
-                f"y_scale_out {M * (ldc_q // 32)} contiguous 8-byte-aligned e8m0 "
-                f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
-                f"stride={tuple(Out.stride())}, y_scale_out "
-                f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
-            )
+    if fuse_quant and (
+        Out.element_size() != 1
+        or ldc % 32
+        or y_scale_out.element_size() != 1
+        or not y_scale_out.is_contiguous()
+        or y_scale_out.numel() != M * (ldc // 32)
+        or y_scale_out.data_ptr() % 8
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
+            "with unit column stride and a row stride divisible by 32, and "
+            f"y_scale_out {M * (ldc // 32)} contiguous 8-byte-aligned e8m0 "
+            f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
+            f"stride={tuple(Out.stride())}, y_scale_out "
+            f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
+        )
     if out_dtype is None:
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] unsupported out dtype {Out.dtype}; "
@@ -671,6 +692,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
             False,  # k_tail
             fuse_quant,
+            0,  # k_pipe
+            False,  # b_nt
             gate_up,
             swiglu_limit,
             swiglu_oai,
@@ -689,6 +712,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             False,  # k_tail
             _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
             fuse_quant,
+            0,  # k_pipe
+            False,  # b_nt
             gate_up,
             swiglu_limit,
             swiglu_oai,

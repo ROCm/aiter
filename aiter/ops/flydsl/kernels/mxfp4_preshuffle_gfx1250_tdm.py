@@ -19,6 +19,7 @@ from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
 from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
+from ..iod_locality import domain_tile, schedule_run
 from .buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
@@ -295,6 +296,14 @@ def build_gemm_a8w4_tdm_task(
     c_cache_modifier=0,
     scatter_cache_policy=0,
     defer_ep_wait=0,
+    expert_tile_m=0,
+    direct_expert_map=0,
+    packed_expert_map=0,
+    persistent_contiguous_chunks=0,
+    reuse_resident_b=0,
+    defer_output_store_wait=0,
+    ds_first_n=-1,  # -1: per-shape HYPER_PARAMS default
+    mma_prio=0,
     out_preshuffled=None,
     mma_m_groups=0,
     inline_task=False,
@@ -303,6 +312,8 @@ def build_gemm_a8w4_tdm_task(
     ep4_phase=0,
     ep4_handoff=False,
     megakernel=False,
+    loc_sched=0,
+    grouped_layout=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -368,28 +379,33 @@ def build_gemm_a8w4_tdm_task(
       under the next tile's mainloop. The next tile's epilogue waits for them
       before it restages C; the caller must drain tensorcnt before it counts
       the scatter as done or exits.
-    - ``b_placed`` (inlined task only): ``arg_b`` / ``arg_scale_b`` hold the
-      IOD-placed layout (see ``iod_locality``) and ``arg_loc_phase`` their
+    - ``b_placed`` without ``grouped_layout`` (inlined task only): ``arg_b`` / ``arg_scale_b`` hold the
+      IOD-placed layout (see ``mega_iod_locality``) and ``arg_loc_phase`` their
       phase table. The layout tiling is (b_placed tile_n) x (tile_k /
       b_placed); its unit (expert e, n-tile n) lives on domain
       (n / loc_group) % 2, local index lu = e NT/2 + (n / (2 loc_group))
-      loc_group + n % loc_group (an odd NT as ``iod_locality`` lays it out),
+      loc_group + n % loc_group (an odd NT as ``mega_iod_locality`` lays it out),
       its B at local granules ``lu * 2 LOC_KT +
       j``, j = 4 (m / 2) + 2 h + m % 2 for half h of layout k-tile m, its
       scales at local byte ``(lu * LOC_KT + m) * 2 KiB``. With b_placed 2 a
       tile is one half and a k-tile one layout pair, loaded as a 3-D [rows,
-      pair, row] tensor. ``arg_loc_phase`` is a pointer argument of an
-      inlined task (any pointer when unplaced) and a constexpr placeholder
-      of the static kernel, whose ABI it leaves unchanged.
+      pair, row] tensor. Unplaced weights take a dummy pointer.
     - ``ep4_phase``: tile_meta[0][2] is this expert's predecoded row
-      (iod_locality._ep4_phase_rows); 1 for immutable local rows, 2 when a
+      (mega_iod_locality._ep4_phase_rows); 1 for immutable local rows, 2 when a
       helper could see a new row in peer scratch on every launch.
     - ``ep4_handoff``: overlap BF16 scatter with the next explicit tile,
       which can belong to either GEMM. Both use the same LDS boundary.
     - ``megakernel``: use the gfx1250 single-kernel SiTUv2 and advisory VGPR pins.
+    - ``grouped_layout`` with ``b_placed``: ``arg_b`` / ``arg_scale_b`` hold the IOD-placed layout of
+      256 x 128 units (``iod_locality``). Backend 1 computes offsets with
+      ``iod.compact_math``; backend 2 reads ``arg_loc_phase`` instead.
+      Each unit is a contiguous 16 KiB of B and 1 KiB
+      of scales, so any tile of whole units or of one unit's rows reads it.
+      ``loc_group`` columns come to a domain run.
+    - ``loc_sched``: only tags the kernel name (the launcher's schedule).
     """
     task_inline = bool(persistent_workers or inline_task)
-    if b_placed:
+    if b_placed and not grouped_layout:
         assert task_inline, "IOD-placed B reads its phase table in an inlined task"
     if ep4_phase:
         assert explicit_tile and tile_meta is not None and n_experts in (24, 48, 96)
@@ -557,7 +573,7 @@ def build_gemm_a8w4_tdm_task(
     LOC_NCOL = max(1, tile_n // 256)
     LOC_KB = tile_k // 128
     LOC_ROWS = min(tile_n, 256) // 16
-    if b_placed:
+    if grouped_layout:
         assert b_placed in (1, 2)
         assert tile_k % 128 == 0 and tile_n % 32 == 0
         assert tile_n in (256, 512) or 256 % tile_n == 0
@@ -575,7 +591,7 @@ def build_gemm_a8w4_tdm_task(
     LOC_TAB_WORDS = 8
     # The layout tiling is (b_placed tile_n) x (tile_k / b_placed).
     LOC_KT = K_TILES * max(b_placed, 1)
-    if b_placed:
+    if b_placed and not grouped_layout:
         # One wave's B half of a layout k-tile is one granule, a layout k-tile's
         # B scales one 2 KiB stage; a unit's B and its scales each span at most
         # two pages.
@@ -655,7 +671,13 @@ def build_gemm_a8w4_tdm_task(
     B_KHALF = (tile_n // 16) * B_ROW_STRIDE
     B_KSL_HALF = KWS // 2
 
+    B_KBLOCK = (tile_n // 16) * 1024
+    if grouped_layout:
+        B_ROW_STRIDE = 1024
+
     def b_ksl_off(ksl):
+        if const_expr(grouped_layout):
+            return ksl * B_KBLOCK
         if const_expr(b_placed == 2):
             return (ksl // B_KSL_HALF) * B_KHALF + (ksl % B_KSL_HALF) * 1024
         return ksl * 1024
@@ -670,7 +692,13 @@ def build_gemm_a8w4_tdm_task(
     SB_ROW_STRIDE = SC_INNER // 2 if b_placed == 2 else SC_INNER
     SB_KHALF = SB_SUPERS * SB_ROW_STRIDE
 
+    SB_KBLOCK = SB_SUPERS * 32
+    if grouped_layout:
+        SB_ROW_STRIDE = 32
+
     def sb_ksl_off(ksl):
+        if const_expr(grouped_layout):
+            return ksl * SB_KBLOCK
         if const_expr(b_placed == 2):
             return (ksl // B_KSL_HALF) * SB_KHALF + (ksl % B_KSL_HALF) * 32
         return ksl * 32
@@ -859,6 +887,10 @@ def build_gemm_a8w4_tdm_task(
             ARENA_B = max(ARENA_B, ceildiv(INPUT_LDS_B, 128) * 128 + C_STORE_B)
             C_OFF = ARENA_B - C_STORE_B
         GROUP_ARENA_B = ceildiv(max(ARENA_B, K_PARTIAL_B), 512) * 512
+        # The next tile's A-scale prologue lands while this C store is in flight.
+        assert (
+            not tdm_as_in_prologue or C_OFF >= AS_FULL_OFF + AS_FULL_B
+        ), "C staging overlaps the resident A-scale region"
 
     # Quant epilogue compile-time constants.
     QUANT_ROWS_PER_TILE = quant_wmma_rep * 16
@@ -943,11 +975,15 @@ def build_gemm_a8w4_tdm_task(
         f"{_contiguous_chunks}{_resident_b}{_drain}"
         f"_et{int(tdm_early_timeout)}{_wmma_2x4}"
         f"{_prefence}_earlyacc"
-        f"{_malign}{_kwaves}{_cpol}"
+        f"{_defer_output_store_wait}"
+        f"{_packed_expert_map}"
+        f"{_direct_expert_map}{_malign}{_kwaves}{_cpol}"
         f"{'_dew' if defer_ep_wait else ''}"
         f"{'_ipf' if INST_PREFETCH else ''}"
         f"{f'_bp{b_placed}g{loc_group}' if b_placed else ''}"
         f"{f'_ep4p{ep4_phase}' if ep4_phase else ''}{'_ep4h' if ep4_handoff else ''}"
+        f"{'_grouped' if grouped_layout else ''}"
+        f"{f'_ls{loc_sched}' if loc_sched else ''}"
     )
 
     # Compile the static path directly, preserving its launch ABI and the
@@ -963,7 +999,6 @@ def build_gemm_a8w4_tdm_task(
     # The direct expert map is a kernel argument only when it is read, so the
     # default kernel ABI (and its preloaded kernarg prefix) is unchanged.
     expert_map_arg_type = fx.Pointer if direct_expert_map else Constexpr[int]
-    loc_arg_type = fx.Pointer if task_inline else Constexpr[int]
     # N is compiled in for the grouped launcher; the S1F stage-1 kernel
     # (explicit_tile) passes a traced width, as on main.
     n_arg_type = fx.Int32 if explicit_tile else Constexpr[int]
@@ -983,7 +1018,7 @@ def build_gemm_a8w4_tdm_task(
         arg_bias: fx.Pointer,
         arg_quant_scale: fx.Pointer,
         arg_ep_row_map: fx.Pointer,
-        arg_loc_phase: loc_arg_type,
+        arg_loc_phase: fx.Pointer,
         i32_m: fx.Int32,
         i32_n: n_arg_type,
         f32_swiglu_limit: fx.Float32,
@@ -1309,7 +1344,34 @@ def build_gemm_a8w4_tdm_task(
         a_off0 = blk_m64 * A_GROW
         b_off0 = b_outer_row * Kp16
         sb_off0 = (blk_n64 // 32) * SB_OUTER_STRIDE + sb_batch_off
-        if const_expr(ep4_phase):
+        if const_expr(grouped_layout):
+            loc_e = (expert < n_experts).select(expert, 0)
+            loc_r0 = (blk_n & 255) >> 4
+            if const_expr(b_placed == 2):
+                loc_tab = fx.recast_iter(i32_ptr, arg_loc_phase)
+                loc_ti = (loc_e * (i32_n >> 8) + (blk_n >> 8)) * LOC_ENTRY
+                loc_ent = [
+                    [loc_tab[loc_ti + cp * LOC_ENTRY + i] for i in range_constexpr(10)]
+                    for cp in range_constexpr(LOC_NCOL)
+                ]
+
+                def loc_unit(cp, a):
+                    """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
+                    column cp (constexpr) of the tile, k-block a."""
+                    return loc1_offsets(loc_ent[cp], a)
+
+            else:
+                loc_plans = [
+                    column_plan(loc_e, (blk_n >> 8) + cp, i32_n >> 8, K // 128, loc_sel)
+                    for cp in range_constexpr(LOC_NCOL)
+                ]
+
+                def loc_unit(cp, a):
+                    """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
+                    column cp (constexpr) of the tile, k-block a."""
+                    return unit_offsets(loc_plans[cp], a, K // 128)
+
+        elif const_expr(ep4_phase):
             loc_nt = blk_n // tile_n
             loc_sub = loc_nt & (b_placed - 1)
             loc_nt = loc_nt >> (b_placed - 1)
@@ -1433,7 +1495,7 @@ def build_gemm_a8w4_tdm_task(
         waves, TDM_PER = tdm_wave_groups(
             num_waves, num_waves_per_tensor_tdm, tdm_as_in_prologue
         )
-        if const_expr(b_placed):
+        if const_expr(grouped_layout):
             assert placed_tdm_counts_fit(
                 num_waves,
                 num_waves_per_tensor_tdm,
@@ -1446,12 +1508,12 @@ def build_gemm_a8w4_tdm_task(
         # which the atom's own warp distribution decides, so the whole list
         # collapses to one atom: ``wv`` is the smallest unit needing its own code.
         # A placed job (``loc``) has no atom: its tile's global base comes from
-        # the phase table at issue time, so emit builds a one-tile view there.
+        # the unit's address at issue time, so emit builds a one-tile view there.
         Job = namedtuple(
             "Job",
             "atom blk on_i32 lds_off lds_stage lds_row inner outer waves nw "
             "keep_resident loc g_base g_stride pair cm mask",
-            defaults=(None, None, None, None, 0, None),
+            defaults=(False, None, None, None, None, 0, None),
         )
         jobs = []
         as_prologue_jobs = []
@@ -1474,8 +1536,6 @@ def build_gemm_a8w4_tdm_task(
             wg_mask=None,
             target_jobs=None,
             cache_modifier=0,
-            loc=None,
-            pair_stride=None,
             keep_resident=False,
             loc=None,
             pair_stride=None,
@@ -1633,7 +1693,6 @@ def build_gemm_a8w4_tdm_task(
             wv=waves[1],
             wg_mask=b_mcast_mask,
             cache_modifier=tdm_b_th,
-            loc="B" if b_placed else None,
             keep_resident=True,
             loc="B" if b_placed else None,
         )
@@ -1721,7 +1780,6 @@ def build_gemm_a8w4_tdm_task(
             lds_row=SC_INNER,
             k_adv=SC_INNER * 4,
             wv=waves[3],
-            loc="S" if b_placed else None,
             keep_resident=True,
             loc="S" if b_placed else None,
             pair_stride=LOC_STAGE // 4 if b_placed == 2 else None,
@@ -1809,6 +1867,63 @@ def build_gemm_a8w4_tdm_task(
                 if const_expr(tdm_snop):
                     rocdl.s_nop(0)
 
+            def emit_grouped(j, base):
+                # k-tile kt's units: LOC_NCOL x LOC_KB pieces the owners take
+                # in turn, each one contiguous box at its unit's address.
+                n_piece = LOC_NCOL * LOC_KB
+                n_round = ceildiv(n_piece, j.nw)
+                wl = wave - j.waves[0]
+                for i in range_constexpr(n_round):
+                    p = wl + i * j.nw
+                    cp = p // LOC_KB
+                    kb = p - cp * LOC_KB
+                    offs = loc_unit(0, fx.Int32(kt) * LOC_KB + kb)
+                    if const_expr(LOC_NCOL > 1):
+                        offs1 = loc_unit(1, fx.Int32(kt) * LOC_KB + kb)
+                        offs = [(cp == 1).select(y, x) for x, y in zip(offs, offs1)]
+                    lds0 = base + j.lds_off + s * j.lds_stage
+                    if const_expr(j.loc == "B"):
+                        g_ptr = j.g_base + offs[0] + fx.Int64(loc_r0 * 1024)
+                        tile = (LOC_ROWS, 1024)
+                        lds0 = lds0 + kb * B_KBLOCK + cp * (LOC_ROWS * 1024)
+                    else:
+                        # 128 B of scales per super-row (two row groups).
+                        g_ptr = j.g_base + ((offs[1] + fx.Int64(loc_r0 * 64)) >> 2)
+                        tile = (LOC_ROWS // 2, 32)
+                        lds0 = lds0 + kb * SB_KBLOCK + cp * (LOC_ROWS // 2 * 32)
+                    if const_expr(n_piece % j.nw and i == n_round - 1):
+                        if p < n_piece:
+                            issue_box(j, g_ptr, tile, lds0)
+                    else:
+                        issue_box(j, g_ptr, tile, lds0)
+
+            def issue_box(j, g_ptr, tile, lds0):
+                """One wave's TDM copy of a dense (rows, row) box."""
+                l_str = (tile[1], 1)
+                atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                    fx.rocdl.TensorLoad(cache_modifier=j.cm),
+                    tensor_view(g_ptr, tile, l_str),
+                    fx.make_layout(tile, l_str),
+                    tile,
+                    num_warps=1,
+                )
+                if const_expr(j.mask is not None):
+                    atom = fx.atom_set_value(atom, "workgroup_mask", fx.Int32(j.mask))
+                    atom = fx.atom_set_value(
+                        atom, "early_timeout", fx.Int32(int(tdm_early_timeout))
+                    )
+                dst = lds_view(lds0, (tile, 1), (l_str, tile[0] * tile[1]))
+                ts, tg = fx.rocdl.cdna5.tdm_partition(
+                    atom,
+                    0,
+                    fx.make_layout(1, 1),
+                    dst,
+                    fx.zipped_divide(coord, tile)[None, (0, None)],
+                )
+                fx.copy(atom, tg[None, 0], ts[None, 0])
+                if const_expr(tdm_snop):
+                    rocdl.s_nop(0)
+
             def emit_tiled(j, base):
                 dst = lds_view(
                     base + j.lds_off + s * j.lds_stage,
@@ -1830,7 +1945,9 @@ def build_gemm_a8w4_tdm_task(
 
             def emit(j):
                 base = base_i32 if j.on_i32 else base_i8
-                if const_expr(j.loc is not None):
+                if const_expr(j.loc is not None and grouped_layout):
+                    emit_grouped(j, base)
+                elif const_expr(j.loc is not None):
                     emit_placed(j, base)
                 else:
                     emit_tiled(j, base)
@@ -3697,6 +3814,11 @@ def launch_gemm_a8w4_tdm(
     receives its own FP8 activation from its gate/up stage, without dispatch.
     M=0 in the spec takes the row count from the runtime ``shared_rows``
     argument, reusing the same specialization across token counts.
+    ``loc_sched`` (persistent, IOD-placed B): every workgroup of cluster b
+    (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
+    c the launch's rotation (``launch_rotation``); the cluster visits only
+    n-tiles of that domain (1) or of the other one (2, the remote-only
+    control), in the order of ``iod_locality.domain_tile``.
 
     ``cluster_m`` and ``cluster_n`` explicitly select the physical workgroup
     cluster. Peers along N share A, while expert-compatible peers along M can
@@ -3769,6 +3891,11 @@ def launch_gemm_a8w4_tdm(
         k_waves=k_waves,
         lds_base=shared_lds,
         inline_task=bool(shared_down),
+        explicit_tile=1 if loc_sched else 0,
+        b_placed=b_placed,
+        loc_sched=loc_sched,
+        grouped_layout=bool(b_placed),
+        loc_group=loc_group,
         expert_tile_m=expert_tile_m,
         direct_expert_map=direct_expert_map,
         packed_expert_map=packed_expert_map,
@@ -3861,7 +3988,7 @@ def launch_gemm_a8w4_tdm(
                 arg_bias,
                 arg_quant_scale,
                 arg_ep_row_map,
-                arg_c,
+                arg_loc_phase,
                 i32_m,
                 i32_n,
                 f32_swiglu_limit,
@@ -4015,8 +4142,6 @@ def launch_gemm_a8w4_tdm(
     # compile-time zeros and the expert map is an argument only when read. A
     # persistent or shared-down launch goes through ``kernel`` instead.
     launch_kernel = kernel if persistent_workers or shared_down else gemm_task
-    # The static gemm_task takes arg_loc_phase as a constexpr placeholder.
-    static_kargs = kargs[:9] + (0,) + kargs[9:]
     launch_args = (
         kargs
         + (
@@ -4031,9 +4156,7 @@ def launch_gemm_a8w4_tdm(
             fx.Int32(sk if shared_down else 0),
         )
         if persistent_workers or shared_down
-        else static_kargs
-        + (0, 0, 0)
-        + ((expert_map_ptr,) if direct_expert_map else (0,))
+        else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))
     )
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the

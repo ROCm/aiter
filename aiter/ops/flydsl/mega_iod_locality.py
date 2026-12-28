@@ -116,7 +116,7 @@ def _span(t: torch.Tensor):
 
 def _storage_unfit(t: torch.Tensor):
     """Why ``t``'s bytes cannot be placed in place, or None."""
-    from .kernels.iod.probe import probe_windows
+    from .kernels.iod.probe_loc1 import probe_windows
 
     nbytes = t.numel() * t.element_size()
     if t.data_ptr() % (4 * GRAN):
@@ -129,7 +129,7 @@ def _storage_unfit(t: torch.Tensor):
 
 
 def _probe(t: torch.Tensor, npass: int = 4):
-    from .kernels.iod.probe import probe_phase
+    from .kernels.iod.probe_loc1 import probe_phase
 
     torch.cuda.synchronize()
     return probe_phase(t.view(torch.uint8).view(-1), npass, _span(t))

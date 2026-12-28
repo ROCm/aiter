@@ -616,6 +616,7 @@ __all__ = [
     "batched_silu_swiglu",
     "batched_situv2",
     "batched_situv2_gfx1250",
+    "cluster_dims_valid",
     "compute_kernel_k_pair",
     "fclamp_f32",
     "fmin_f32",
