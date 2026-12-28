@@ -31,9 +31,17 @@ from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params, runtime_swigl
 
 @functools.lru_cache(maxsize=1024)
 def _launchers(
-    kernel1, kernel2, model_dim, inter_dim, experts, topk, act, has_local_count
+    kernel1,
+    kernel2,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    act,
+    has_local_count,
+    device,
 ):
-    """The stage-1, stage-2 and reduction launchers of one shape.
+    """The stage-1, stage-2 and reduction launchers of one shape and device.
 
     The keyword arguments, in this order, are the ones flydsl_a16w4_gemm1,
     flydsl_a16w4_gemm2 and _run_moe_reduction pass, so both paths share one
@@ -94,6 +102,7 @@ def _launchers(
         scale_blk=None,
         pitch_align=None,
         streaming_loads=True,
+        device=device,
     )
     return gemm1, gemm2, reduction, p1["tile_n"], p2["tile_n"]
 
@@ -150,6 +159,7 @@ def deterministic_bf16_moe(request, *, kernel1, kernel2, act):
         topk,
         act,
         local_count is not None,
+        device,
     )
     stream = current_stream_arg(device)
     inter_ptr, routes_ptr = inter.data_ptr(), routes.data_ptr()

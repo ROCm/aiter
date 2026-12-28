@@ -367,9 +367,9 @@ RANKING = (
         ],
     ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations into MXFP4 weights (a8w4),
-    # Silu or SiTUv2: the heuristic FlyDSL fallback (gate/up interleaved); else CK-Tile
-    # split-K; else the CK branch (fp4 weights, empty kernelName1), which ignores the
-    # padding. A SiLU clamp falls to FlyDSL, as in a4w4.
+    # Silu or SiTUv2: the heuristic FlyDSL fallback (gate/up interleaved). The a8w4 path
+    # takes no other interleaved problem, and legacy raises for gate/up that FlyDSL's
+    # fp8 stage 1 does not read (CK has no kernel for it on gfx950).
     Entry(
         "a8w4",
         match(
@@ -381,20 +381,13 @@ RANKING = (
         regions=[
             Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE]),
             Region(
-                when(flydsl_mxfp4=False, cktile_split_k=True),
-                prefer=[CKTILE_2STAGE, FLYDSL_2STAGE],
-            ),
-            Region(
-                when(flydsl_mxfp4=False, cktile_split_k=False, padded=True),
-                legacy="CK 2-stage, padding ignored",
+                when(flydsl_mxfp4=False, fp8_gate_up_unsupported=True),
+                legacy="fp8 activations with separated gate/up (legacy raises)",
             ),
         ],
-        otherwise=[CK_2STAGE, FLYDSL_2STAGE],
     ),
-    # The same with Swiglu: CK-Tile for gate/up interleaved; the FlyDSL fallback (gate
-    # and up separated, w1 tagged `gate_up_interleave=False`); else CK-Tile split-K, or
-    # CK-Tile with a split-K of 2 or more (`cktile_default_kernels` tells them apart).
-    # FlyDSL there only for the clamps CK-Tile does not apply (a limit other than 7.0).
+    # The same with Swiglu: CK-Tile for gate/up interleaved, which it takes ahead of the
+    # FlyDSL fallback; legacy raises for gate/up FlyDSL's fp8 stage 1 does not read.
     Entry(
         "a8w4_swiglu",
         match(
@@ -406,35 +399,24 @@ RANKING = (
         regions=[
             Region(when(cktile_interleaved_swiglu=True), prefer=[CKTILE_2STAGE]),
             Region(
-                when(cktile_interleaved_swiglu=False, flydsl_mxfp4=True),
-                prefer=[FLYDSL_2STAGE],
-            ),
-            Region(
-                when(
-                    cktile_interleaved_swiglu=False,
-                    flydsl_mxfp4=False,
-                    swiglu_other_clamp=True,
-                ),
-                prefer=[FLYDSL_2STAGE],
+                when(cktile_interleaved_swiglu=False, fp8_gate_up_unsupported=True),
+                legacy="fp8 activations with separated gate/up (legacy raises)",
             ),
         ],
-        otherwise=[CKTILE_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations and weights: the heuristic
-    # FlyDSL fallback (gate/up interleaved, or w1 tagged `gate_up_interleave=False`);
-    # else the CK branch (fp8 weights, empty kernelName1), which ignores the padding.
-    # A SiLU clamp falls to FlyDSL, as in a4w4.
+    # FlyDSL fallback (gate/up interleaved); legacy raises for gate/up that FlyDSL's fp8
+    # stage 1 does not read (CK's MXFP8 module does not build).
     Entry(
         "mxfp8",
         match(quant_type=QuantType.per_1x32, act_dtype=FP8, w1_dtype=FP8),
         regions=[
             Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE]),
             Region(
-                when(flydsl_mxfp4=False, padded=True),
-                legacy="CK 2-stage, padding ignored",
+                when(flydsl_mxfp4=False, fp8_gate_up_unsupported=True),
+                legacy="fp8 activations with separated gate/up (legacy raises)",
             ),
         ],
-        otherwise=[CK_2STAGE, FLYDSL_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row, bf16 activations into int4 weights (a16wi4):
     # the untuned a16wi4 FlyDSL fallback, ahead of every other heuristic.
