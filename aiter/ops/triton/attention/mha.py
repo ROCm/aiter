@@ -135,7 +135,7 @@ def _fwd_offsets_fit_int32(
     k: torch.Tensor,
     v: torch.Tensor,
     o: torch.Tensor,
-    lse: torch.Tensor,
+    lse: torch.Tensor | None,
     batch: int,
     max_seqlen_q: int,
     max_seqlen_k: int,
@@ -632,7 +632,7 @@ def _flash_attn_forward(
     window_size_right: int,
     bias: torch.Tensor | None,
     alibi_slopes: torch.Tensor | None,
-    return_lse: bool,  # Not used
+    return_lse: bool,
     return_softmax: bool,
     max_seqlen_q: int,
     max_seqlen_k: int,
@@ -646,7 +646,12 @@ def _flash_attn_forward(
     out_dtype: torch.dtype | None = None,
     implementation: Literal["default", "dao_ai"] | None = None,
 ) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor | None, int, int, torch.Tensor | None
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    int,
+    int,
+    torch.Tensor | None,
 ]:
 
     implementation = _resolve_implementation(implementation)
@@ -671,7 +676,6 @@ def _flash_attn_forward(
         raise ValueError(
             f"out_dtype must be float32, bfloat16 or float16, got {out_dtype}"
         )
-    o = torch.zeros((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
     if is_varlen:
         # Layout is thd.
         # q and k are [total_tokens, num_head, head_dim_qk].
@@ -685,7 +689,6 @@ def _flash_attn_forward(
         q_strides = (0, q.stride(1), q.stride(0), q.stride(2))
         k_strides = (0, k.stride(1), k.stride(0), k.stride(2))
         v_strides = (0, v.stride(1), v.stride(0), v.stride(2))
-        o_strides = (0, o.stride(1), o.stride(0), o.stride(2))
     else:
         # Layout is bshd.
         # q and k are [batch, seq_len, num_head, head_dim_qk].
@@ -695,7 +698,6 @@ def _flash_attn_forward(
         q_strides = (q.stride(0), q.stride(2), q.stride(1), q.stride(3))
         k_strides = (k.stride(0), k.stride(2), k.stride(1), k.stride(3))
         v_strides = (v.stride(0), v.stride(2), v.stride(1), v.stride(3))
-        o_strides = (o.stride(0), o.stride(2), o.stride(1), o.stride(3))
 
     qk_head_dim = q.shape[-1]
     v_head_dim = v.shape[-1]
@@ -716,9 +718,58 @@ def _flash_attn_forward(
         sink is not None and sink.dim() == 1 and sink.shape[0] == num_q_heads
     ), "Sink must be 1D and have one element per query head."
 
+    enable_dropout = dropout_p > 0.0
+    dense_inference = (
+        not is_varlen
+        and q.shape == k.shape == v.shape
+        and window_size_left == -1
+        and alibi_slopes is None
+        and sink is None
+        and not return_softmax
+        and not any(tensor.requires_grad for tensor in (q, k, v))
+    )
+    if implementation == "default" and config is None:
+        with torch.cuda.device(q.get_device()):
+            config = _get_config(
+                enable_dropout,
+                q.dtype,
+                has_pe=pe_head_dim > 0,
+                head_dim_v=v_head_dim,
+                causal=bool(causal),
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                batch_heads=batch * num_q_heads,
+            )
+
+    can_skip_lse = (
+        implementation == "default"
+        and dense_inference
+        and q.dtype == k.dtype == v.dtype == out_dtype == torch.float16
+        and q.shape[-1] == 64
+        and max_seqlen_q == max_seqlen_k == q.shape[1]
+        and not causal
+        and dropout_p == 0
+        and not return_lse
+    )
+    # Consume the host option without changing the cached launch parameters.
+    mode = None
+    if config is not None and "INFERENCE_MODE" in config:
+        config = config.copy()
+        mode = config.pop("INFERENCE_MODE")
+    skip_lse = can_skip_lse and mode in ("omit_lse", "omit_lse_int32")
+    # Dense noncausal self-attention stores every output element.
+    allocate = torch.empty if skip_lse else torch.zeros
+    o = allocate((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
+    if is_varlen:
+        o_strides = (0, o.stride(1), o.stride(0), o.stride(2))
+    else:
+        o_strides = (o.stride(0), o.stride(2), o.stride(1), o.stride(3))
+
     # softmax_lse [batch, num_q_heads, seqlen_q]. Varlen: [total_q, num_q_heads], and
     # FA2's [num_q_heads, total_q] for dao_ai.
-    if is_varlen and implementation == "dao_ai":
+    if skip_lse:
+        softmax_lse = None
+    elif is_varlen and implementation == "dao_ai":
         softmax_lse = torch.zeros(
             (num_q_heads, q.shape[0]), device=q.device, dtype=torch.float32
         )
@@ -738,7 +789,6 @@ def _flash_attn_forward(
         stride_lse_z, stride_lse_h, stride_lse_m = softmax_lse.stride()
 
     # exp_scores [batch, num_q_heads, seqlen_q, seqlen_k]
-    enable_dropout = dropout_p > 0.0
     rng_state = None
     if enable_dropout and implementation != "dao_ai":
         # Make the seeds on the CPU. A GPU tensor would sync the device in .item().
@@ -821,118 +871,107 @@ def _flash_attn_forward(
                 sd_mask=s_dmask,
             )
     else:
-        if config is None:
-            config = _get_config(
-                enable_dropout,
-                q.dtype,
-                has_pe=pe_head_dim > 0,
-                head_dim_v=v_head_dim,
-                causal=bool(causal),
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_seqlen_k,
-                batch_heads=batch * num_q_heads,
+        with torch.cuda.device(q.get_device()):
+            use_int64_strides = _USE_INT64_STRIDES
+            if (use_int64_strides and skip_lse and mode == "omit_lse_int32") or (
+                use_int64_strides
+                and get_arch() == "gfx950"
+                and q.dtype == torch.bfloat16
+                and pe_head_dim > 0
+                and enable_dropout
+                and alibi_slopes is None
+                and sink is None
+            ):
+                use_int64_strides = not _fwd_offsets_fit_int32(
+                    q,
+                    k,
+                    v,
+                    o,
+                    softmax_lse,
+                    batch,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    config["BLOCK_M"],
+                    config["BLOCK_N"],
+                    philox_offset,
+                    config.get("num_stages", 1),
+                )
+
+            grid = lambda META: (
+                batch * num_q_heads * triton.cdiv(seqlen_q, META["BLOCK_M"]),
             )
 
-        use_int64_strides = _USE_INT64_STRIDES
-        if (
-            use_int64_strides
-            and get_arch() == "gfx950"
-            and q.dtype == torch.bfloat16
-            and pe_head_dim > 0
-            and enable_dropout
-            and alibi_slopes is None
-            and sink is None
-        ):
-            use_int64_strides = not _fwd_offsets_fit_int32(
+            _attn_fwd[grid](
                 q,
                 k,
                 v,
+                descale_q,
+                descale_k,
+                descale_v,
                 o,
+                alibi_slopes,
+                s_dmask,
                 softmax_lse,
-                batch,
-                max_seqlen_q,
-                max_seqlen_k,
-                config["BLOCK_M"],
-                config["BLOCK_N"],
+                sink,
+                *q_strides,
+                *k_strides,
+                *v_strides,
+                descale_q.stride(0) if descale_q is not None else 0,
+                descale_k.stride(0) if descale_k is not None else 0,
+                descale_v.stride(0) if descale_v is not None else 0,
+                *o_strides,
+                alibi_slopes.stride(0) if alibi_slopes is not None else 0,
+                alibi_slopes.stride(1) if alibi_slopes is not None else 0,
+                sd_strides[0],
+                sd_strides[1],
+                sd_strides[2],
+                sd_strides[3],
+                stride_lse_z if softmax_lse is not None else 0,
+                stride_lse_h if softmax_lse is not None else 0,
+                stride_lse_m if softmax_lse is not None else 0,
+                softmax_scale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                dropout_p,
+                philox_seed,
                 philox_offset,
-                config.get("num_stages", 1),
+                SEQLEN_Q=max_seqlen_q,
+                SEQLEN_K=max_seqlen_k,
+                IS_CAUSAL=causal,
+                NUM_Q_HEADS=num_q_heads,
+                NUM_K_HEADS=num_k_heads,
+                BLOCK_DMODEL=v_head_dim,
+                BLOCK_DMODEL_POW2=BLOCK_DMODEL_POW2,
+                BLOCK_DMODEL_PE=pe_head_dim,
+                RETURN_SCORES=return_softmax,
+                ENABLE_DROPOUT=enable_dropout,
+                IS_FP8=IS_FP8,
+                FP8_MAX=FP8_MAX,
+                VARLEN=is_varlen,
+                BATCH=batch,
+                NUM_XCD=get_num_xcds(),
+                SWIZZLE=_effective_swizzle(
+                    num_q_heads,
+                    num_k_heads,
+                    get_num_xcds(),
+                    triton.cdiv(seqlen_q, config["BLOCK_M"]),
+                    batch,
+                ),
+                USE_INT64_STRIDES=use_int64_strides,
+                ENABLE_SINK=sink is not None,
+                SLIDING_WINDOW=sliding_window,
+                # Soundness precondition: only set when every Q/K/V head-axis
+                # stride is a multiple of 8 elements. q_strides[1]/k_strides[1]/
+                # v_strides[1] are the head-axis strides in both thd and bshd
+                # layouts (see q_strides assembly above).
+                HEAD_STRIDE_ALIGNED_8=(
+                    q_strides[1] % 8 == 0
+                    and k_strides[1] % 8 == 0
+                    and v_strides[1] % 8 == 0
+                ),
+                **config,
+                enable_fp_fusion=True,
             )
-
-        grid = lambda META: (
-            batch * num_q_heads * triton.cdiv(seqlen_q, META["BLOCK_M"]),
-        )
-
-        _attn_fwd[grid](
-            q,
-            k,
-            v,
-            descale_q,
-            descale_k,
-            descale_v,
-            o,
-            alibi_slopes,
-            s_dmask,
-            softmax_lse,
-            sink,
-            *q_strides,
-            *k_strides,
-            *v_strides,
-            descale_q.stride(0) if descale_q is not None else 0,
-            descale_k.stride(0) if descale_k is not None else 0,
-            descale_v.stride(0) if descale_v is not None else 0,
-            *o_strides,
-            alibi_slopes.stride(0) if alibi_slopes is not None else 0,
-            alibi_slopes.stride(1) if alibi_slopes is not None else 0,
-            sd_strides[0],
-            sd_strides[1],
-            sd_strides[2],
-            sd_strides[3],
-            stride_lse_z if softmax_lse is not None else 0,
-            stride_lse_h if softmax_lse is not None else 0,
-            stride_lse_m if softmax_lse is not None else 0,
-            softmax_scale,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            dropout_p,
-            philox_seed,
-            philox_offset,
-            SEQLEN_Q=max_seqlen_q,
-            SEQLEN_K=max_seqlen_k,
-            IS_CAUSAL=causal,
-            NUM_Q_HEADS=num_q_heads,
-            NUM_K_HEADS=num_k_heads,
-            BLOCK_DMODEL=v_head_dim,
-            BLOCK_DMODEL_POW2=BLOCK_DMODEL_POW2,
-            BLOCK_DMODEL_PE=pe_head_dim,
-            RETURN_SCORES=return_softmax,
-            ENABLE_DROPOUT=enable_dropout,
-            IS_FP8=IS_FP8,
-            FP8_MAX=FP8_MAX,
-            VARLEN=is_varlen,
-            BATCH=batch,
-            NUM_XCD=get_num_xcds(),
-            SWIZZLE=_effective_swizzle(
-                num_q_heads,
-                num_k_heads,
-                get_num_xcds(),
-                triton.cdiv(seqlen_q, config["BLOCK_M"]),
-                batch,
-            ),
-            USE_INT64_STRIDES=use_int64_strides,
-            ENABLE_SINK=sink is not None,
-            SLIDING_WINDOW=sliding_window,
-            # Soundness precondition: only set when every Q/K/V head-axis
-            # stride is a multiple of 8 elements. q_strides[1]/k_strides[1]/
-            # v_strides[1] are the head-axis strides in both thd and bshd
-            # layouts (see q_strides assembly above).
-            HEAD_STRIDE_ALIGNED_8=(
-                q_strides[1] % 8 == 0
-                and k_strides[1] % 8 == 0
-                and v_strides[1] % 8 == 0
-            ),
-            **config,
-            enable_fp_fusion=True,
-        )
 
     return o, softmax_lse, s_dmask, philox_seed, philox_offset, rng_state
 
@@ -1022,64 +1061,67 @@ def _flash_attn_backward(
             rng_state=rng_state,
         )[3]
 
-    sliding_window = max(window_size_left, 0)
-    if _USE_FUSED_BWD_KERNEL:
-        if sliding_window > 0:
-            raise ValueError(
-                "Fused backward doesn't support sliding window attention. "
-                "Disable fused backward or use the one-kernel backward."
+    with torch.cuda.device(q.get_device()):
+        sliding_window = max(window_size_left, 0)
+        if _USE_FUSED_BWD_KERNEL:
+            if sliding_window > 0:
+                raise ValueError(
+                    "Fused backward doesn't support sliding window attention. "
+                    "Disable fused backward or use the one-kernel backward."
+                )
+            assert (
+                sink is None and dsink is None
+            ), "Fused backward doesn't support sinks."
+            flash_attn_fused_backward(
+                do,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                dq,
+                dk,
+                dv,
+                dbias,
+                softmax_scale,
+                alibi_slopes,
+                causal,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                dropout_p=dropout_p,
+                philox_seed=philox_seed,
+                philox_offset=philox_offset,
+                USE_INT64_STRIDES=_USE_INT64_STRIDES,
             )
-        assert sink is None and dsink is None, "Fused backward doesn't support sinks."
-        flash_attn_fused_backward(
-            do,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dq,
-            dk,
-            dv,
-            dbias,
-            softmax_scale,
-            alibi_slopes,
-            causal,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            dropout_p=dropout_p,
-            philox_seed=philox_seed,
-            philox_offset=philox_offset,
-            USE_INT64_STRIDES=_USE_INT64_STRIDES,
-        )
-    else:
-        flash_attn_onekernel_backward(
-            do,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dq,
-            dk,
-            dv,
-            dbias,
-            softmax_scale,
-            alibi_slopes,
-            causal,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            dropout_p=dropout_p,
-            philox_seed=philox_seed,
-            philox_offset=philox_offset,
-            USE_INT64_STRIDES=_USE_INT64_STRIDES,
-            sink=sink,
-            dsink=dsink,
-            sliding_window=sliding_window,
-        )
+        else:
+            flash_attn_onekernel_backward(
+                do,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                dq,
+                dk,
+                dv,
+                dbias,
+                softmax_scale,
+                alibi_slopes,
+                causal,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                dropout_p=dropout_p,
+                philox_seed=philox_seed,
+                philox_offset=philox_offset,
+                USE_INT64_STRIDES=_USE_INT64_STRIDES,
+                sink=sink,
+                dsink=dsink,
+                sliding_window=sliding_window,
+            )
     return None
 
 
@@ -1128,7 +1170,8 @@ class _FlashAttnFunc(torch.autograd.Function):
                 window_size_right=int(window_size[1]),
                 bias=bias,
                 alibi_slopes=alibi_slopes,
-                return_lse=return_lse,
+                # Padding inside autograd.Function.forward can clear requires_grad.
+                return_lse=return_lse or is_grad,
                 return_softmax=return_softmax and dropout_p > 0,
                 max_seqlen_q=q.shape[1],
                 max_seqlen_k=k.shape[1],
@@ -1325,6 +1368,11 @@ def flash_attn_func(
             backend="gluon". Leaving these arguments unset keeps the existing behavior.
         p_scale: keyword-only softmax-probability scale for the block-scale
             path. Defaults to 1.0. It is only used when the block scales are set.
+        config: optional Triton launch parameters. For dense FP16 D64 non-causal
+            inference, INFERENCE_MODE="omit_lse" skips the output clear and
+            unrequested log-sum-exp. "omit_lse_int32" also uses 32-bit offsets
+            when the padded address range fits. Both require equal Q/K/V shapes,
+            no dropout, window, bias, sink or gradient, and return_lse=False.
     Return:
         out: (batch_size, seqlen, nheads, headdim).
         softmax_lse [optional, if return_lse=True]: (batch_size, nheads, seqlen). The
@@ -1444,29 +1492,30 @@ def flash_attn_func(
     )
 
     if backend == "gluon":
-        check_gluon_forward_support(
-            dropout_p=dropout_p,
-            bias=bias,
-            alibi_slopes=alibi_slopes,
-        )
-        softmax_scale = _get_softmax_scale(q, softmax_scale)
-        out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
-            q,
-            k,
-            v,
-            softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            return_lse=return_lse,
-            return_softmax=return_attn_probs,
-            max_seqlen_q=q.shape[1],
-            max_seqlen_k=k.shape[1],
-            descale_q=q_descale,
-            descale_k=k_descale,
-            descale_v=v_descale,
-            sink=sink,
-            config=config,
-        )
+        with torch.cuda.device(q.get_device()):
+            check_gluon_forward_support(
+                dropout_p=dropout_p,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+            )
+            softmax_scale = _get_softmax_scale(q, softmax_scale)
+            out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
+                q,
+                k,
+                v,
+                softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                return_lse=return_lse,
+                return_softmax=return_attn_probs,
+                max_seqlen_q=q.shape[1],
+                max_seqlen_k=k.shape[1],
+                descale_q=q_descale,
+                descale_k=k_descale,
+                descale_v=v_descale,
+                sink=sink,
+                config=config,
+            )
         return _pack_attn_returns(
             out, softmax_lse, s_dmask, return_lse, return_attn_probs
         )
@@ -1762,33 +1811,34 @@ def flash_attn_varlen_func(
     )
 
     if backend == "gluon":
-        check_gluon_forward_support(
-            dropout_p=dropout_p,
-            bias=bias,
-            alibi_slopes=alibi_slopes,
-            block_table=block_table,
-        )
-        softmax_scale = _get_softmax_scale(q, softmax_scale)
-        attn_out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
-            q,
-            k,
-            v,
-            softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            return_lse=return_lse,
-            return_softmax=return_attn_probs,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            o=out,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            descale_q=q_descale,
-            descale_k=k_descale,
-            descale_v=v_descale,
-            sink=sink,
-            config=config,
-        )
+        with torch.cuda.device(q.get_device()):
+            check_gluon_forward_support(
+                dropout_p=dropout_p,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+                block_table=block_table,
+            )
+            softmax_scale = _get_softmax_scale(q, softmax_scale)
+            attn_out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
+                q,
+                k,
+                v,
+                softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                return_lse=return_lse,
+                return_softmax=return_attn_probs,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                o=out,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                descale_q=q_descale,
+                descale_k=k_descale,
+                descale_v=v_descale,
+                sink=sink,
+                config=config,
+            )
         return _pack_attn_returns(
             attn_out, softmax_lse, s_dmask, return_lse, return_attn_probs
         )

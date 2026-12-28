@@ -21,8 +21,10 @@ name: AITER-triton Kernels board
 # Nothing else removes anything, so items people add by hand stay put.
 #
 
+# The PR trigger syncs fork metadata through the API. It never checks out
+# or executes PR code.
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types:
       - opened
       - reopened
@@ -48,15 +50,19 @@ jobs:
     steps:
       - name: Mint an AITER CI App token
         id: app_token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.AITER_CI_APP_ID }}
           private-key: ${{ secrets.AITER_CI_APP_PRIVATE_KEY }}
           owner: ROCm
           repositories: aiter
+          permission-issues: read
+          permission-pull-requests: read
+          permission-members: read
+          permission-organization-projects: write
 
       - name: Sync the item with the board
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ steps.app_token.outputs.token }}
           script: |
