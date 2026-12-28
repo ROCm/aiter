@@ -11,6 +11,7 @@
 namespace fused_mla_h16 {
 using namespace opus;
 using namespace opus_mla_v41_prefill_a8w8_16mx1_16nx4;
+using fused_norm_rope_attn_rope_cast_fwd::load_dwords;
 
 // Keep the full-tile store paired with make_layout_rv's half-vector swizzle.
 template <class T, class S, class V, class U>
@@ -28,16 +29,6 @@ __device__ inline void store_v(S& s_kv, const V& v_kv, const U& u_sk, int lane_i
     });
 }
 
-// KV rows only guarantee 4-byte alignment. Load data and scales as four
-// dwords so clang 24 can assemble FP8 fragments without byte shuffles.
-template <class D>
-__device__ __forceinline__ auto load_dwords(const D* ptr)
-{
-    static_assert(sizeof(D) == 1);
-    typedef vector_t<uint32_t, 4> Words __attribute__((aligned(4), may_alias));
-    return *reinterpret_cast<const Words*>(ptr);
-}
-
 template <class T, class L>
 __device__ __forceinline__ auto load_values(const typename T::D_ATTN* ptr, const L& layout)
 {
@@ -45,8 +36,8 @@ __device__ __forceinline__ auto load_values(const typename T::D_ATTN* ptr, const
     const auto offsets = layout_to_offsets<16>(layout);
     vector_t<uint32_t, n * 4> out;
     static_for<n>([&](auto i) {
-        const auto w = load_dwords(ptr + offsets[i.value]);
-        set_slice(out, w, number<i.value * 4>{}, number<(i.value + 1) * 4>{});
+        const auto words = load_dwords<16>(ptr + offsets[i.value]);
+        set_slice(out, words, number<i.value * 4>{}, number<(i.value + 1) * 4>{});
     });
     return __builtin_bit_cast(vector_t<typename T::D_ATTN, n * 16>, out);
 }
@@ -86,8 +77,7 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
     const auto* cs      = static_cast<const bf16_t*>(a.cos_ptr) + pos * 32;
     const auto* sn      = static_cast<const bf16_t*>(a.sin_ptr) + pos * 32;
     unsigned scale_word = 0;
-    // Build q through a dword view: clang 24 lowers 16-byte set_slice into a
-    // byte vector as per-byte v_perm/v_bitop3 sequences.
+    // Assemble q from dwords; see load_dwords for the clang 24 reason.
     vector_t<uint32_t, sizeof(V) / 4> qw;
     static_for<Cooperative ? 1 : 4>([&](auto ek) {
         const int chunk = Cooperative ? warp : ek.value;
@@ -126,10 +116,13 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
                 *reinterpret_cast<vector_t<opus::fp8_t, 16>*>(
                     smem + ((warp * 2 + piece.value) * 64 + lane) * 16) = quant;
             else
+            {
+                constexpr int w = ek.value * 8 + piece.value * 4;
                 set_slice(qw,
                           __builtin_bit_cast(vector_t<uint32_t, 4>, quant),
-                          number<(ek.value * 32 + piece.value * 16) / 4>{},
-                          number<(ek.value * 32 + (piece.value + 1) * 16) / 4>{});
+                          number<w>{},
+                          number<w + 4>{});
+            }
             codes[piece.value] = e + 127;
         });
         const unsigned pair = codes[0] | (codes[1] << 8);
@@ -147,12 +140,10 @@ __device__ __forceinline__ int prepare_q(const FusedNormRopeAttnRopeCastParams& 
         __builtin_amdgcn_s_barrier();
         static_for<4>([&](auto ek) {
             static_for<2>([&](auto piece) {
+                constexpr int w  = ek.value * 8 + piece.value * 4;
                 const auto value = *reinterpret_cast<const vector_t<uint32_t, 4>*>(
                     smem + ((ek.value * 2 + piece.value) * 64 + lane) * 16);
-                set_slice(qw,
-                          value,
-                          number<(ek.value * 32 + piece.value * 16) / 4>{},
-                          number<(ek.value * 32 + (piece.value + 1) * 16) / 4>{});
+                set_slice(qw, value, number<w>{}, number<w + 4>{});
             });
         });
         scale_word = reinterpret_cast<const unsigned*>(smem + 8192)[lane];
@@ -306,7 +297,7 @@ accumulate(const FusedNormRopeAttnRopeCastParams& a,
     int live     = is_live(kv_page);
     s_waitcnt_vmcnt(0_I);
     auto v_k   = load_values<T>(data(kv_page), u_rk);
-    auto v_scl = load_dwords(scales(kv_page));
+    auto v_scl = load_dwords<T::D_SCALE_SIZE>(scales(kv_page));
     kv_page    = load_kv_page(1);
 
     for(int tile_idx = 0; tile_idx < num_kv_tiles; ++tile_idx)
@@ -346,7 +337,7 @@ accumulate(const FusedNormRopeAttnRopeCastParams& a,
 
         const int next_live = is_live(kv_page);
         v_k                 = load_values<T>(data(kv_page), u_rk);
-        v_scl               = load_dwords(scales(kv_page));
+        v_scl               = load_dwords<T::D_SCALE_SIZE>(scales(kv_page));
         kv_page             = load_kv_page(tile_idx + 2);
 
         constexpr D_ACC RESCALE_THRESHOLD = D_ACC(8.0f);
