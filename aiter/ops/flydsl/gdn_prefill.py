@@ -36,9 +36,8 @@ _HEAD_DIM = 128
 _CONV_WIDTH = 4
 _QKVZ_LAYOUT = "flat"
 # Per-rank (k heads, v heads) of Qwen3.8 GDN (16/48 heads) at TP1 and TP2: the only
-# head counts this kernel is tested and timed for. TP4 (4/12) is left out on purpose:
-# with its 8 KiB qkvz rows the time is 133 or 210 us on MI308X depending on where
-# qkvz and q/k/v sit relative to each other; 16 and 32 KiB rows (TP2, TP1) are stable.
+# head counts this kernel is tested and timed for. TP4 (4/12) is left out: a workgroup
+# runs 8 heads of one output.
 _QWEN38_HEADS = ((16, 48), (8, 24))
 # HIP grid limit of the y dimension (one row per 128-token chunk of the batch)
 _MAX_GRID_Y = 65535
