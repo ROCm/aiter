@@ -568,8 +568,11 @@ def weight_layout(
 
 
 def _nb(device: torch.device | int | None = None) -> int:
-    """CUs per XCD of the device (8 XCDs on the supported gfx942 parts)."""
-    from aiter.jit.utils.chip_info import get_cu_num_device
+    """CUs per XCD of the device (8 XCDs on the supported gfx942 parts), from its
+    physical CU count: the kernels run one block per CU, so CU_NUM (which
+    get_cu_num_device honours) must not change the grid or the kernel family. The
+    operator's nb argument is the hook for a smaller grid."""
+    from aiter.jit.utils.chip_info import torch_processor_count_to_cu
 
     if device is None:
         index = torch.cuda.current_device()
@@ -577,7 +580,8 @@ def _nb(device: torch.device | int | None = None) -> int:
         device = torch.device("cuda", device) if isinstance(device, int) else device
         index = torch.device(device).index
         index = torch.cuda.current_device() if index is None else index
-    cus = get_cu_num_device(index)
+    props = torch.cuda.get_device_properties(index)
+    cus = torch_processor_count_to_cu(props.gcnArchName, props.multi_processor_count)
     return cus // 8 if cus % 8 == 0 else 0
 
 
