@@ -1389,6 +1389,47 @@ def test_triton_unified_attn_3d_length_aware_decode(
     )
 
 
+@torch.inference_mode()
+def test_triton_unified_attn_3d_length_aware_masked_segments() -> None:
+    """A long request's first merge blocks have only -inf maxima and its last segment's
+    finite maximum is far below 0. The merge must keep it, not output 0."""
+    kv_lens, query_len, block_size = [120000] + [256] * 7, 4, 128
+    heads, kv_heads, head_size, num_seqs = 8, 2, 64, len(kv_lens)
+    pages = triton.cdiv(max(kv_lens), block_size)
+    q = torch.ones(
+        num_seqs * query_len, heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    shape = (pages, block_size, kv_heads, head_size)
+    k = torch.full(shape, -1.0, device="cuda").to(e4m3_dtype)
+    v = torch.ones(shape, device="cuda").to(e4m3_dtype)
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    out = torch.full_like(q, float("nan"))
+    int32 = {"dtype": torch.int32, "device": "cuda"}
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=torch.arange(num_seqs + 1, **int32) * query_len,
+        seqused_k=torch.tensor(kv_lens, **int32),
+        max_seqlen_q=query_len,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=2.0,  # each score is -64 * 2 = -128 before the ALiBi bias
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.arange(pages, **int32).repeat(num_seqs, 1),
+        softcap=0,
+        q_descale=None,
+        k_descale=one,
+        v_descale=one,
+        # -1e37 per key of distance: all but the nearest ~34 keys score -inf
+        alibi_slopes=torch.full((heads,), 1e37, device="cuda"),
+        backend="triton",
+    )
+    # every value is 1, so any weighting of the visible keys gives 1
+    torch.testing.assert_close(out, torch.ones_like(out))
+
+
 def _check_split_outputs(
     seq_lens, num_heads, option, seqused_k_dtype, captured_max_seqlen_k, pad_table=False
 ):

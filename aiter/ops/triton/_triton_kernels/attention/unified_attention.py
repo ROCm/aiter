@@ -1801,9 +1801,11 @@ def reduce_segments(
                 other=0.0,
             )
             block_max = tl.maximum(overall_max, tl.max(segm_max))
-            block_max = tl.where(block_max > float("-inf"), block_max, 0.0)
-            rescale = tl.math.exp2(overall_max - block_max)
-            weight = tl.math.exp2(segm_max - block_max)
+            # subtract 0 for an all -inf block to avoid NaN, but keep the running max
+            # at -inf, or later finite maxima below 0 underflow against it
+            safe_max = tl.where(block_max > float("-inf"), block_max, 0.0)
+            rescale = tl.math.exp2(overall_max - safe_max)
+            weight = tl.math.exp2(segm_max - safe_max)
             overall_expsum = overall_expsum * rescale + tl.sum(segm_expsum * weight)
             acc_sum = acc_sum * rescale + tl.sum(segm_output * weight[:, None], axis=0)
             overall_max = block_max
