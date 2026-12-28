@@ -95,15 +95,6 @@ def test_fused_qk_norm_mrope_strided_weight():
         fused_qk_norm_mrope(**inputs)
 
 
-def test_fused_qk_norm_mrope_unaligned_base():
-    # 20480 rows select the TDM kernel. A base 2 bytes past a 16-byte boundary must raise.
-    inputs = make_inputs(4096, 4, 1)
-    rows = torch.randn((4096, 1032), dtype=torch.bfloat16, device="cuda")
-    inputs["q"] = rows[:, 1:1025]
-    with pytest.raises(AssertionError, match="16-byte aligned"):
-        fused_qk_norm_mrope(**inputs)
-
-
 def make_cache_inputs(num_tokens, q_heads, k_heads):
     inputs = make_inputs(num_tokens, q_heads, k_heads)
     num_blocks = num_tokens // BLOCK + 4

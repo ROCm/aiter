@@ -199,7 +199,8 @@ def fused_qk_norm_mrope_cache(
         v: [T, Hk * 256] bf16. Rows can be strided.
         k_cache: [blocks, Hk, 256 // x, block, x], contiguous, dtype of q, x values in 16 bytes.
         v_cache: [blocks, Hk, block // x, 256, x], contiguous, dtype of q.
-        slot_mapping: [S] int32 or int64. Token t < S goes to slot slot_mapping[t].
+        slot_mapping: [S] int32 or int64. Token t < S goes to slot slot_mapping[t],
+            which must be below num_blocks * block (not checked).
             Tokens with t >= S or a negative slot are padding: they are not written.
 
     Returns:

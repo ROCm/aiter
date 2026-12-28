@@ -65,6 +65,10 @@ def run_benchmark(args):
     def bench_fused_qk_norm_mrope_cache(T, Hq, Hk, metric, **kwargs):
         def gen():
             inputs = make_cache_inputs(T, Hq, Hk)
+            # Every token has a slot: the bandwidth counts one cache row per token.
+            num_blocks, _, _, block, _ = inputs["k_cache"].shape
+            slots = torch.randperm(num_blocks * block, device="cuda")
+            inputs["slot_mapping"] = slots[:T]
             return tuple(inputs[key] for key in KEYS)
 
         def gen_tables():
