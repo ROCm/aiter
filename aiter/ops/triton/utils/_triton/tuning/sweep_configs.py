@@ -209,8 +209,9 @@ def print_plan(plan_, shape):
     )
 
 
-def check_settings(out, cu_num, settings):
-    """Records can only be resumed on the same CU count and with the plan's timing settings.
+def check_settings(out, cu_num, settings, baseline):
+    """Records can only be resumed on the same CU count, with the plan's timing settings and
+    with the baseline that is installed now: an old one would rank its GPU's candidates wrong.
 
     The worker checks the settings too, but a shard whose candidates all have records starts
     no worker.
@@ -231,6 +232,12 @@ def check_settings(out, cu_num, settings):
             f"{out} was timed on {other} CUs, this device has {cu_num}; "
             "use another --runs-dir or --fresh"
         )
+    for record in read_records(out).values():
+        # a baseline that never finished has no config
+        if record.get("baseline") and record["config"] not in (None, baseline):
+            sys.exit(
+                f"{out} was timed against another installed config; rerun with --fresh"
+            )
 
 
 def discard(out):
@@ -491,7 +498,7 @@ def main(argv=None):
         out = results_path(args.runs_dir, plan_["arch"], backend, spec.name, shape)
         if args.fresh:
             discard(out)
-        check_settings(out, plan_.get("cu_num"), plan_["settings"])
+        check_settings(out, plan_.get("cu_num"), plan_["settings"], plan_["baseline"])
         print(f"  results: {out}", flush=True)
         candidates = [None] + plan_["configs"]  # None is the installed baseline
         sweep(spec, shape, backend, candidates, out, gpus, args)

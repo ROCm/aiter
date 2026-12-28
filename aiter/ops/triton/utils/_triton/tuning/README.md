@@ -168,7 +168,7 @@ driver restarts the worker on the remaining configs). Each GPU writes its own ba
 (key `baseline@<gpu>`), which carries `is_tuned`. The full field list is in the `harness.py`
 docstring. Re-running the same command skips configs that already have a record, provided the
 pool and `TUNE_*` settings are unchanged (otherwise the worker refuses) and no record was timed on
-another CU count (otherwise the driver refuses); `--fresh` discards them. The final round always
+another CU count or against another installed config (otherwise the driver refuses); `--fresh` discards them. The final round always
 runs again. The plan of each M is
 kept as `runs/plan-<arch>-<backend>-<kernel>-<shape>.json`, and only its candidates (plus the
 baseline) can win at install time. Ctrl-C kills the workers before the driver exits. `--batch` is the number of configs per worker process, `--stall` the

@@ -90,8 +90,9 @@ generator or launch to this directory: change the benchmark.
    `ready` and one line per candidate for the driver's watchdog; the plan is kept per (arch,
    backend, kernel, shape) in the runs dir and the installer only lets its candidates win; the
    plan carries the screen `settings` (`pool`, `timing`); the driver resumes a results file only
-   if every `ready` record has these settings and no record was timed on another CU count, and
-   the worker checks the settings again;
+   if every `ready` record has these settings, no record was timed on another CU count and every
+   baseline record has the plan's `baseline` (the installed config); the worker checks the
+   settings again;
    `write_best_configs.py --cu-dir` uses only records timed on this device's CU count (records
    without `cu_num` are skipped); `config` in a record is the raw
    candidate. Keys a wrapper derives or clamps (`SPLITK_BLOCK_SIZE`, clamped `NUM_BUFFERS`,

@@ -94,6 +94,8 @@ def plan(spec, shape, backend, arch, should_skip, space_out, cu_num=None):
     except UnknownConfigKey as e:
         print(e, file=sys.stderr)
         return 2
+    keys, _, _ = load_defaults(spec, backend, cu_num)
+    baseline, _, _, _ = installed_baseline(spec, shape, backend, keys, cu_num)
     plan_ = dict(
         report,
         arch=arch,
@@ -102,6 +104,7 @@ def plan(spec, shape, backend, arch, should_skip, space_out, cu_num=None):
         shape=shape,
         bounds=list(family_bounds(spec, backend, shape, cu_num)),
         configs=configs,
+        baseline=baseline,
         cu_num=get_config_cu_num(),
         cu_dir=cu_num is not None,
         settings=timing_settings(False),
