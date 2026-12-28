@@ -201,7 +201,8 @@ FLAG_STRIDE = 256
 SPIN_LIMIT = 1 << 22
 #: s_sleep units (64 clk) between flag polls. Polling faster costs everyone:
 #: tpr 768 stage 1 measured 118.5 / 115.1 / 114.1 us at 8 / 32 / 64. s_sleep
-#: takes a 7-bit immediate.
+#: takes a 7-bit immediate. A launch may take another (``poll_sleep``,
+#: s1f_ctl.s1f_poll_sleep: the decode bucket only).
 POLL_SLEEP = 64
 #: Cache scope of the flag poll: the flags are written by peer ranks.
 POLL_SCOPE = SCOPE_SYS
@@ -1303,6 +1304,8 @@ def make_s1f_stage1(
     loc_group=1,
     shared_up=(),
     shared_swiglu_limit=0.0,
+    poll_sleep=POLL_SLEEP,
+    stripe=0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1349,7 +1352,7 @@ def make_s1f_stage1(
     on item ``c`` with no claim atomic and no barrier; later items come from
     one agent claim each, issued when the k-loop drains and resolved after it,
     so most items find their tile already published. Wave 0 otherwise polls
-    the tile's source flags (per ``s_sleep POLL_SLEEP``: one
+    the tile's source flags (per ``s_sleep poll_sleep``: one
     ``buffer_load_b128`` of up to 4 sources per flag tile, lane j reading flag
     tile j; or, for one flag tile of more sources, one lane per source) while
     wave 1 waits on an LDS token and the B / B-scale waves run the weight
@@ -1358,7 +1361,19 @@ def make_s1f_stage1(
     ``ticket_span`` (default ``workers``): entry tickets per launch, the same
     for every variant sharing one control block. ``ctas_per_cu``: how many
     CTAs of this grid share a CU, for the LDS residency check.
+
+    ``poll_sleep``: s_sleep units between a consumer's flag polls past its
+    first four (``POLL_SLEEP`` by default; the kernel name carries it). Only
+    when a waiting item sees the last source flag changes, not what it reads.
     """
+    # stripe: a step whose items all fit the consumers' static range hands them
+    # out one per XCC per round and skips the queue. Off, consumer c takes item c:
+    # slots are XCC-major, so 384 items leave the last XCC without a GEMM1 item
+    # and every CTA still claims twice past the end.
+    STRIPE = int(bool(stripe))
+    PS = int(poll_sleep)
+    if not 1 <= PS <= 127:
+        raise ValueError(f"poll_sleep={PS} must fit s_sleep's 7-bit immediate (1..127)")
     if WAVE != 32:
         raise ValueError("S1F requires gfx1250 wave32")
     R, S, D = int(run_rows), S1F_SLOTS, int(depth)
@@ -1611,7 +1626,7 @@ def make_s1f_stage1(
                 f"{ctas_per_cu} CTAs of {ARENA_LDS + 256} B LDS do not fit one CU"
             )
         kname = (
-            f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{POLL_SLEEP}"
+            f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{PS}"
             + f"_mb{RBK}i{MB_ST_INFL}l{MB_LD_INFL}"
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
@@ -1620,7 +1635,7 @@ def make_s1f_stage1(
             + (f"_{shared_name}" if shared_up else "")
         )
 
-        @flyc.kernel(name=kname, known_block_size=[block, 1, 1])
+        @flyc.kernel(name=kname + "_bstripe" * STRIPE, known_block_size=[block, 1, 1])
         def kernel(
             arg_a2: fx.Pointer,
             arg_a1: fx.Pointer,
@@ -2160,6 +2175,17 @@ def make_s1f_stage1(
             # Consumers only: a producer's first item would wait for its own
             # runs, and those cover the earliest tiles.
             q0 = slot_id - fx.Int32(P)
+            has_tail = True
+            if const_expr(STRIPE):
+                # A permutation of [0, SQ): round r takes items 8r .. 8r+7. The
+                # rotation spreads each expert's n-tiles over the XCCs too.
+                has_tail = q_items(queue) > fx.Int32(SQ)
+                rnd = kq - fx.Int32(PB)
+                q0 = fx.Int32(
+                    has_tail.select(
+                        q0, rnd * fx.Int32(N_XCC) + ((xcc + rnd) & fx.Int32(N_XCC - 1))
+                    )
+                )
             static_ok = fx.Int32(
                 ((slot_id >= fx.Int32(P)) & (q0 < q_items(queue))).select(
                     fx.Int32(1), fx.Int32(0)
@@ -2168,7 +2194,10 @@ def make_s1f_stage1(
             code = fx.Int32(
                 (static_ok != fx.Int32(0)).select(q_code(queue, q0), fx.Int32(-1))
             )
-            if static_ok == fx.Int32(0):
+            claims = static_ok == fx.Int32(0)
+            if const_expr(STRIPE):
+                claims = claims & has_tail
+            if claims:
                 # Producers after their runs, and consumers past the queue's
                 # static range: claim (blocking) and broadcast.
                 if is_w0:
@@ -2213,7 +2242,7 @@ def make_s1f_stage1(
                                 while (ok == fx.Int32(0)) & (
                                     spent < fx.Int32(SPIN_LIMIT)
                                 ):
-                                    fx.rocdl.s_sleep(POLL_SLEEP)
+                                    fx.rocdl.s_sleep(PS)
                                     ok = ready_sub(flag_load_sub(m), ts)
                                     spent = spent + fx.Int32(1)
                             elif const_expr(POLL):
@@ -2221,7 +2250,7 @@ def make_s1f_stage1(
                                 bits = ready_bits(flag_load(m), mask)
                                 spent = fx.Int32(0)
                                 while (bits != full) & (spent < fx.Int32(SPIN_LIMIT)):
-                                    fx.rocdl.s_sleep(POLL_SLEEP)
+                                    fx.rocdl.s_sleep(PS)
                                     bits = ready_bits(flag_load(m), mask)
                                     spent = spent + fx.Int32(1)
                             else:
@@ -2239,7 +2268,7 @@ def make_s1f_stage1(
                                     lane,
                                     fx.Int32(npes - 1),
                                     fx.Int32(SPIN_LIMIT),
-                                    POLL_SLEEP,
+                                    PS,
                                 )
                             if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
                                 _trap()
@@ -2260,10 +2289,20 @@ def make_s1f_stage1(
                 nxt = {}
 
                 def drain_start(queue=queue, nxt=nxt):
-                    nxt["claim"] = claim_issue(queue)
+                    if const_expr(STRIPE):
+                        got_v = fx.Int32(0)
+                        if has_tail:
+                            got_v = claim_issue(queue)
+                        nxt["claim"] = got_v
+                    else:
+                        nxt["claim"] = claim_issue(queue)
 
                 def epi_start(queue=queue, nxt=nxt):
                     c = claim_resolve(queue, nxt["claim"])
+                    if const_expr(STRIPE):
+                        # No tail: this item was the CTA's last (-1 also skips
+                        # epi_end's retry of an exhausted claim, -2).
+                        c = fx.Int32(has_tail.select(c, fx.Int32(-1)))
                     live = c >= fx.Int32(0)
                     m_n = fx.Int32(
                         live.select(c >> fx.Int32(_ITEM_N_BITS), fx.Int32(0))

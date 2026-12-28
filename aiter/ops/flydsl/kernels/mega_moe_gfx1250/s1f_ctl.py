@@ -110,6 +110,56 @@ _S1F_MAX_RECV_BY_SHAPE: dict = {
 }
 
 
+#: One token count per s1f_stage1._tpr_bucket: the widths _precompile builds.
+_S1F_PRECOMPILE_TOKENS = (1, 129, 1025, 2049)
+
+
+def s1f_block_runs_override(tokens_per_rank: int) -> int | None:
+    """``AITER_S1F_BLOCK_RUNS``: runs a producer claims at a time for steps of
+    at most 128 tokens a rank (the decode bucket of ``S1F_BLOCK_RUNS``, 4 by
+    default), or None (unset, or a wider step). At MiniMax-M3.1-Flash decode a
+    rank sends ~30-100 runs of 1-2 rows, so 4 a claim leaves 8-25 of the 64
+    producers busy and each ships its runs in sequence; 1 or 2 spreads them.
+    Read on every launch (part of the launcher key)."""
+    env = os.environ.get("AITER_S1F_BLOCK_RUNS", "").strip()
+    if not env or int(tokens_per_rank) > 128:
+        return None
+    runs = int(env)
+    if not 1 <= runs <= 16:
+        raise ValueError(f"AITER_S1F_BLOCK_RUNS must be in [1, 16], got {runs}")
+    return runs
+
+
+def s1f_poll_sleep(tokens_per_rank: int) -> int:
+    """``AITER_S1F_POLL_SLEEP``: s_sleep units (64 clk each) between a GEMM1
+    consumer's polls of its tile's source flags, past the first four, for
+    steps of at most 128 tokens a rank (the decode bucket, as
+    ``AITER_S1F_BLOCK_RUNS``); unset, or a wider step: ``POLL_SLEEP`` (64,
+    ~1.7 us). The wait for the last source's rows is the stage's cross-rank
+    critical path at decode, and a 64-unit sleep sees that flag up to one sleep
+    late; the default stays for wide steps, where faster polling measured
+    slower (s1f_stage1.POLL_SLEEP). Changes only when a waiting item sees its
+    flags, not what it reads (bit-exact). Read on every launch (part of the
+    launcher key)."""
+    from .s1f_stage1 import POLL_SLEEP
+
+    env = os.environ.get("AITER_S1F_POLL_SLEEP", "").strip()
+    if not env or int(tokens_per_rank) > 128:
+        return POLL_SLEEP
+    sleep = int(env)
+    if not 1 <= sleep <= 127:
+        raise ValueError(f"AITER_S1F_POLL_SLEEP must be in [1, 127], got {sleep}")
+    return sleep
+
+
+def s1f_stripe(tokens_per_rank: int) -> int:
+    """``M3F_B_STRIPE=1`` (off by default): deal the static GEMM1 items one per
+    XCC per round, for steps of at most 128 tokens a rank. Read on every launch
+    (part of the launcher key)."""
+    on = os.environ.get("M3F_B_STRIPE", "0").strip() == "1"
+    return int(on and int(tokens_per_rank) <= 128)
+
+
 def s1f_max_recv(world_size: int, topk: int) -> int:
     """Widest receive bound a step can have and still run the stage-1 kernel.
 
@@ -597,7 +647,8 @@ class _Stage1Fusion:
     def _variant(self, tokens: int):
         from .s1f_stage1 import s1f_block_runs, s1f_producers
 
-        return s1f_producers(tokens), s1f_block_runs(tokens)
+        runs = s1f_block_runs_override(tokens)
+        return s1f_producers(tokens), (s1f_block_runs(tokens) if runs is None else runs)
 
     def _launcher(
         self,
@@ -612,9 +663,12 @@ class _Stage1Fusion:
         placed=(0, 1),
         shared_up=(),
         shared_swiglu_limit=0.0,
+        poll_sleep=None,
+        stripe=0,
     ):
-        from .s1f_stage1 import make_s1f_stage1
+        from .s1f_stage1 import POLL_SLEEP, make_s1f_stage1
 
+        poll_sleep = POLL_SLEEP if poll_sleep is None else int(poll_sleep)
         key = (
             tile_m,
             producers,
@@ -626,6 +680,8 @@ class _Stage1Fusion:
             placed,
             shared_up,
             shared_swiglu_limit,
+            poll_sleep,
+            stripe,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -665,6 +721,8 @@ class _Stage1Fusion:
                 loc_group=placed[1],
                 shared_up=shared_up,
                 shared_swiglu_limit=shared_swiglu_limit,
+                poll_sleep=poll_sleep,
+                stripe=stripe,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -734,7 +792,7 @@ class _Stage1Fusion:
             max(1, config.experts_per_rank), dtype=torch.int32, device=dev
         )
         seen = set()
-        for tok in (1, 129, 1025, 2049):
+        for tok in _S1F_PRECOMPILE_TOKENS:
             producers, block_runs = self._variant(tok)
             launch = self._launcher(
                 tile_m=tile_m,
@@ -745,6 +803,8 @@ class _Stage1Fusion:
                 block_runs=block_runs,
                 tdm_b_th=tdm_b_th,
                 placed=placed,
+                poll_sleep=s1f_poll_sleep(tok),
+                stripe=s1f_stripe(tok),
             )
             if id(launch) not in seen:
                 seen.add(id(launch))
@@ -886,13 +946,25 @@ class _Stage1Fusion:
         # can run the kernel, so a bucket first seen in a graph capture does
         # not JIT-compile there. The precompile launches are collective.
         b_th = int(self.d._step.g1_tdm_b_th)
-        keys = {(t, int(stage1_act), q, b, placed) for t, q, b in self.launch_keys}
-        keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, placed))
+        # The per-launch settings are launcher keys too, so a changed one
+        # precompiles here, not inside a graph capture. Every token width's are in
+        # the key, not this rank's own: _precompile builds all widths and ends in
+        # a group barrier, so every rank must miss the same keys.
+        poll = s1f_poll_sleep(tokens)
+        strp = s1f_stripe(tokens)
+        act = int(stage1_act)
+        knobs = tuple(
+            (s1f_block_runs_override(t), s1f_poll_sleep(t), s1f_stripe(t))
+            for t in _S1F_PRECOMPILE_TOKENS
+        )
+        keys = {(t, act, q, b, placed, knobs) for t, q, b in self.launch_keys}
+        keys.add((align_m, act, int(quant_wmma_rep), b_th, placed, knobs))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            for t, act, q, b, pl in sorted(keys - self.precompiled):
-                self.precompiled.add((t, act, q, b, pl))
+            for key in sorted(keys - self.precompiled, key=repr):
+                t, _, q, b, pl = key[:5]
+                self.precompiled.add(key)
                 self._precompile(
                     launch_args,
                     tile_m=t,
@@ -919,6 +991,8 @@ class _Stage1Fusion:
             shared_swiglu_limit=(
                 float(shared_swiglu_limit) if shared_experts is not None else 0.0
             ),
+            poll_sleep=poll,
+            stripe=strp,
         )
         self._run(
             launch,

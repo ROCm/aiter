@@ -729,7 +729,7 @@ class _CompactDispatch(_Dispatch):
         """
         if not self.fusion.enabled:
             return
-        from ..compact_plan import compact_plan_blocks
+        from ..compact_plan import CompactPlanLdsError, compact_plan_blocks
         from ..s1f_ctl import _QUANT_FUSE_BLOCKS as _qfb
 
         config = self.config
@@ -755,14 +755,19 @@ class _CompactDispatch(_Dispatch):
                 self._step = st
                 if not self.fusion.plan_mode(align_m):
                     continue
-                for tok in sorted(widths.values()):
-                    for slot in range(self._PLAN_SLOTS):
-                        self._plan_for(align_m, slot, tok)
-                        self._plan_for(align_m, slot, tok, tok_map=False)
-                        if _qfb:
-                            self._plan_for(
-                                align_m, slot, tok, tok_map=False, quant_blocks=_qfb
-                            )
+                try:
+                    for tok in sorted(widths.values()):
+                        for slot in range(self._PLAN_SLOTS):
+                            self._plan_for(align_m, slot, tok)
+                            self._plan_for(align_m, slot, tok, tok_map=False)
+                            if _qfb:
+                                self._plan_for(
+                                    align_m, slot, tok, tok_map=False, quant_blocks=_qfb
+                                )
+                except CompactPlanLdsError as e:
+                    # Nothing runs on it yet: a step that maps to this tile
+                    # raises the same error before its launch.
+                    logger.error("[MegaMoEGfx1250] tile %d is unusable: %s", align_m, e)
         finally:
             self._step = saved
 

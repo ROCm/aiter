@@ -734,6 +734,10 @@ def _find_grouped_config(
 
     matches.sort(key=_by_measured_us)
     chosen = matches[0]
+    # A row that names no tile stops the cap above: its tokens, and every wider
+    # one without a row, keep the caller's defaults, as if the table had no row.
+    if not _cell(chosen, "tile_m"):
+        return None
     # Once per shape: lru_cache runs this body a single time for each key, and
     # a serving step looks the same bucket up on every forward.
     logger.info(

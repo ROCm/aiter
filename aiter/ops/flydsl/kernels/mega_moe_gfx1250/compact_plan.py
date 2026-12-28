@@ -261,6 +261,51 @@ def compact_run_buffer_dwords(
     ) + words * compact_run_capacity(max_routes=max_routes)
 
 
+#: gfx1250 LDS per workgroup; a launch asking for more is refused by HIP.
+PLAN_LDS_LIMIT = 327680
+
+
+class CompactPlanLdsError(ValueError):
+    """A compact-plan build whose workgroup needs more LDS than there is."""
+
+
+def compact_plan_lds_bytes(
+    *,
+    npes: int,
+    segs: int,
+    hist_dwords: int,
+    tile_cap: int,
+    chunk_cap: int,
+    row_dwords: int,
+    merge_routes: bool,
+    use_sparse: bool,
+    emit_runs: bool,
+    s1f: bool,
+    stage_send: bool,
+    plan_blocks: int,
+) -> int:
+    """Upper bound (alignment padding included) of the plan's LDS tables, in
+    the order ``plan_body`` allocates them."""
+    epr = segs // npes
+    sizes = [(hist_dwords, 128), (segs, 16), (segs, 16), (npes * hist_dwords, 128)]
+    if merge_routes:
+        sizes.append((chunk_cap, 16))
+    if use_sparse:
+        sizes += [(row_dwords, 128), (npes * row_dwords, 128)]
+    if emit_runs:
+        sizes += [(segs, 16)] * 4 + [((segs + WAVE - 1) // WAVE, 16), (4, 16)]
+        if s1f:
+            sizes += [(tile_cap, 16), (epr * (npes + 1), 16)]
+        if stage_send:
+            sizes.append((chunk_cap, 16))
+            if plan_blocks > 1:
+                sizes += [(segs, 16)] * 2
+    end = 0
+    for dwords, align in sizes:
+        end = (end + align - 1) // align * align + 4 * int(dwords)
+    return end
+
+
 def compact_tile_capacity(*, compact_cap: int, tile_m: int) -> int:
     """Destination m-tiles a compact layout of ``compact_cap`` rows can hold."""
     return (int(compact_cap) + int(tile_m) - 1) // int(tile_m)
@@ -483,6 +528,27 @@ def compile_tdm_compact_plan(
     # S1F without tok_map: the other blocks need only the send offsets, which
     # block 0 has before X1, so they are released then (barrier[3]).
     early_release = emit_runs and stage_send and not write_tok_map and plan_blocks > 1
+    lds_bytes = compact_plan_lds_bytes(
+        npes=int(npes),
+        segs=segs,
+        hist_dwords=hist_dwords,
+        tile_cap=tile_cap,
+        chunk_cap=chunk_cap,
+        row_dwords=row_dwords,
+        merge_routes=merge_routes,
+        use_sparse=use_sparse,
+        emit_runs=emit_runs,
+        s1f=s1f,
+        stage_send=stage_send,
+        plan_blocks=plan_blocks,
+    )
+    if lds_bytes > PLAN_LDS_LIMIT:
+        raise CompactPlanLdsError(
+            f"{kernel_name}: {npes} ranks with a {tile_m}-row tile need "
+            f"{lds_bytes} B of LDS per workgroup, over the {PLAN_LDS_LIMIT} B limit "
+            f"({tile_cap} tiles of a {compact_cap}-row receive buffer). Use a "
+            "larger tile for this row count in the grouped-MoE tuning table."
+        )
     # Per-wave ranges of run-order positions (le outer, destination rotated
     # inner) or segments for the send offsets / copies: each wave owns
     # pos_per_wave consecutive ones and sums the prefix before them itself
