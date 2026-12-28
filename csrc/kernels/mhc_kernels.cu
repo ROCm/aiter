@@ -2726,7 +2726,8 @@ namespace aiter {
         float norm_eps = 1e-6,
         float hc_post_mult_value = 1.0,
         int sinkhorn_repeat = 20,
-        int res_preshuffle = 0
+        int res_preshuffle = 0,
+        int fixed_rows = 0
     )
     {
         int m = residual.size(0);
@@ -2744,6 +2745,7 @@ namespace aiter {
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
         
+        AITER_CHECK(!(fixed_rows && res_preshuffle), "fixed_rows needs res_preshuffle 0");
         if (res_preshuffle) {
             if (hidden_size == 4096) {
                 MHC_PRE_BIG_FUSE_RM_SHUFFLED_DISPATCH(4096);
@@ -2755,7 +2757,12 @@ namespace aiter {
         }
         // Fall back to the default configuration, retaining res_preshuffle.
         // Both dispatches launch kernels that support the requested layout.
-        MHC_PRE_BIG_FUSE_RM_KERNEL_DISPATCH(m);
+        // The configuration (rows per block, norm block width) sets the order of
+        // the RMSNorm's sums, so a fixed choice keeps a row's bits independent of
+        // m: fixed_rows 1 or 2 takes that configuration at every m.
+        AITER_CHECK(fixed_rows >= 0 && fixed_rows <= 2, "fixed_rows must be 0, 1 or 2");
+        const int dispatch_m = fixed_rows == 1 ? 0 : fixed_rows == 2 ? 4 * cu_num : m;
+        MHC_PRE_BIG_FUSE_RM_KERNEL_DISPATCH(dispatch_m);
     }
 #undef MHC_PRE_BIG_FUSE_RM_SHUFFLED_DISPATCH
 

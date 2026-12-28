@@ -47,7 +47,9 @@ void mhc_pre_big_fuse_rmsnorm(aiter_tensor_t& post_mix,        // (m, hc_mult)
                               int sinkhorn_repeat      = 20,
                               // 1: residual is in the pre-shuffled
                               // resS[k/KS][head][row][k%KS] layout.
-                              int res_preshuffle       = 0);
+                              int res_preshuffle       = 0,
+                              // 1 or 2: rows per block at every m (deterministic).
+                              int fixed_rows           = 0);
 void mhc_post(aiter_tensor_t& out,            // (m, hc_mult, hidden_size)
               aiter_tensor_t& x,              // (m, hidden_size)
               aiter_tensor_t& residual,       // (m, hc_mult, hidden_size)

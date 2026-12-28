@@ -113,6 +113,7 @@ def mhc_pre_big_fuse_rmsnorm(
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     res_preshuffle: int = 0,
+    fixed_rows: int = 0,
 ) -> None: ...
 
 
@@ -352,6 +353,10 @@ def mhc_res_unshuffle(shuffled: torch.Tensor, ks: int | None = None) -> torch.Te
     if ks is None:
         ks = mhc_res_ks(shuffled.size(0), shuffled.size(-1))
     return mhc_res_unshuffle_flydsl(shuffled, ks)
+
+
+# Rows per block of the fused RMSNorm in deterministic mode (1: 1024-wide norm blocks).
+_DETERMINISTIC_FUSED_NORM_ROWS = 1
 
 
 @functools.lru_cache(maxsize=1024)
@@ -867,7 +872,6 @@ def mhc_pre(
         unsupported = [
             why
             for bad, why in (
-                (norm_weight is not None, "norm_weight (the fused RMSNorm)"),
                 (large_m_splitk, "large_m_splitk"),
                 (bool(w_preshuffle_bf16), "w_preshuffle_bf16"),
             )
@@ -878,9 +882,7 @@ def mhc_pre(
                 "mhc_pre(deterministic=True) does not support: "
                 + ", ".join(unsupported)
             )
-        selected_splitk, selected_tile_k = _mhc_pre_deterministic_splitk(
-            hc_hidden_size
-        )
+        selected_splitk, selected_tile_k = _mhc_pre_deterministic_splitk(hc_hidden_size)
     elif large_m_splitk:
         selected_splitk, selected_tile_k = get_mhc_pre_splitk_large_m(
             m, hc_hidden_size, w_preshuffle_bf16=packed_config
@@ -928,6 +930,9 @@ def mhc_pre(
             norm_eps,
             hc_post_mult_value,
             sinkhorn_repeat,
+            # The fused RMSNorm's configuration depends on m; deterministic mode
+            # keeps one at every token count.
+            fixed_rows=_DETERMINISTIC_FUSED_NORM_ROWS if deterministic else 0,
         )
     else:
         mhc_pre_big_fuse(
