@@ -9,6 +9,9 @@ from flydsl.expr import const_expr
 
 from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
 
+# (tile_m, tile_n, tile_k) by resident four-wave CTAs/CU.
+_TILES = {1: (128, 256, 256), 2: (128, 256, 128), 4: (64, 128, 128)}
+
 
 def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     """Conservative tier from routed LDS and explicit register placement.
@@ -28,58 +31,20 @@ def build_shared_task(
     m_warp,
     n_warp,
     lds_base,
+    occupancy,
     gate_up=False,
-    occupancy=None,
     swiglu_limit=0.0,
     swiglu_oai=False,
 ):
-    """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
-
-    Occupancy validates the LDS budget; it does not change the supplied tile.
-    A positive ``swiglu_limit`` makes the gate/up epilogue upper-clamp gate and
-    symmetrically clamp up before SiLU (compile-time; ignored by down).
-    ``swiglu_oai`` (needs a positive limit) swaps that SiLU for SwiGLU-OAI,
-    ``gate * sigmoid(1.702 * gate) * (up + 1)``: MiniMax-M3.1's activation.
-    Gate/up weights interleave gate and up columns. All shared experts read
-    the same local input in original token order, bypassing dispatch.
-    SiLU-times-up and MXFP8 quantization produce separate per-expert activations. Down reads these activations and writes BF16.
-    M=0 denotes a runtime row count. Task indexing and expert strides always
-    use the supplied runtime rows. Returns (task, block, name, layout,
-    tiles_per_m_tile); multiply the last value by ceil(rows / tile_m).
-    """
-    if len(spec) not in (7, 8, 9):
-        raise ValueError("shared task needs (M,N,K,tile_m,tile_n,tile_k,nb[,experts])")
-    m, n, k, tm, tn, tk, nb = spec[:7]
-    experts = spec[7] if len(spec) >= 8 else 1
-    # spec[8]: the weight scale is the 1x32 n32k4 one, not raw 32x32 blocks
-    b_1x32 = len(spec) == 9 and bool(spec[8])
-    if b_1x32 and spec[2] % spec[5]:
-        raise ValueError("a 1x32 weight scale needs K divisible by tile_k")
-    if experts < 1:
-        raise ValueError("shared tasks require a positive expert count")
+    """Fit one prepared shared projection into the routed CTA's LDS budget."""
+    experts, n, k, b_1x32 = spec
+    tm, tn, tk = _TILES[occupancy]
+    # 1x32 scales need whole K tiles. Down can have an odd number of K128s.
+    if b_1x32 and k % tk:
+        tk = 128
+    nb = min(3, (k + tk - 1) // tk + 1)
     if swiglu_limit < 0:
         raise ValueError("shared swiglu_limit must be >= 0")
-    limit = float(swiglu_limit) if gate_up else 0.0
-    oai = bool(swiglu_oai) and gate_up
-    if oai and limit <= 0:
-        raise ValueError("shared swiglu_oai needs a positive swiglu_limit")
-    if (
-        m < 0
-        or min(n, k, tm, tn, tk) <= 0
-        or not all(
-            (
-                nb >= 2,
-                tm % (16 * m_warp) == 0,
-                tn % (16 * n_warp) == 0,
-                tn % (64 if gate_up else 32) == 0,
-                n % tn == 0,
-                tk % 128 == 0,
-                k % 32 == 0,
-                (k + tk - 1) // tk >= nb - 1,
-            )
-        )
-    ):
-        raise ValueError("Invalid shared task shape or pipeline configuration")
     gemm, block, name, layout = build_gemm_a8w8_task(
         tile_m=tm,
         tile_n=tn,
@@ -98,16 +63,16 @@ def build_shared_task(
         gate_up=gate_up,
         inline_task=True,
         lds_base=lds_base,
-        swiglu_limit=limit,
-        swiglu_oai=oai,
+        swiglu_limit=swiglu_limit,
+        swiglu_oai=swiglu_oai,
     )
-    if occupancy is not None:
-        lds_bytes = layout["arena"] + (256 if gate_up else 0)
-        if occupancy * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
-            raise ValueError("shared spec exceeds the routed occupancy LDS budget")
+    lds_bytes = layout["arena"] + (256 if gate_up else 0)
+    if occupancy * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
+        raise ValueError("shared spec exceeds the routed occupancy LDS budget")
     nt = n // tn
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2
+    scale_bytes = n * k // (32 if b_1x32 else 1024)
 
     @flyc.jit
     def task(
@@ -137,7 +102,7 @@ def build_shared_task(
             a = a + expert * (row_count * k)
             sa = sa + expert * (row_count * (k // 32))
         b = fx.recast_iter(fx.Int8, arg_b) + expert * (n * k)
-        sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // 1024)
+        sb = fx.recast_iter(fx.Int8, arg_sb) + expert * scale_bytes
         sc = fx.recast_iter(fx.Int8, arg_sc)
         if const_expr(gate_up):
             sc = sc + expert * (row_count * (width // 32))
@@ -159,5 +124,5 @@ def build_shared_task(
             fx.Int32(0),
         )
 
-    sfx = f"_cl{limit:g}" if limit > 0 else ""
-    return task, block, f"shared_e{experts}_{name}{sfx}", layout, experts * nt
+    sfx = f"_cl{swiglu_limit:g}" if swiglu_limit > 0 else ""
+    return task, block, f"shared_e{experts}_{name}{sfx}", layout, tm, experts * nt

@@ -1257,13 +1257,6 @@ def s1f_produce(pc):
     _ring_barrier()
 
 
-def _placed_kw(b_placed, loc_group):
-    """The builder's placed-B keywords for GEMM1 (none when W1 is unplaced)."""
-    if not b_placed:
-        return {}
-    return {"b_placed": b_placed, "loc_group": loc_group}
-
-
 def make_s1f_stage1(
     *,
     rank,
@@ -1584,7 +1577,8 @@ def make_s1f_stage1(
             defer_c_wait=tile_m > 32 and g1_buffers > 2 and not lds_soa,
             tdm_snop=True,
             out_preshuffled=out_preshuffled,
-            **_placed_kw(b_placed, loc_group),
+            b_placed=b_placed,
+            loc_group=loc_group,
         )
 
     def _g1_asprol():
@@ -1642,17 +1636,22 @@ def make_s1f_stage1(
         if const_expr(bool(shared_up)):
             from ..shared_expert_gfx1250 import build_shared_task
 
-            shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
-                build_shared_task(
-                    shared_up,
-                    m_warp=m_warp,
-                    n_warp=n_warp,
-                    lds_base=lds_holder,
-                    gate_up=True,
-                    occupancy=ctas_per_cu,
-                    swiglu_limit=shared_swiglu_limit,
-                    swiglu_oai=shared_swiglu_oai,
-                )
+            (
+                shared_task,
+                shared_block,
+                shared_name,
+                shared_layout,
+                shared_tm,
+                shared_n_tiles,
+            ) = build_shared_task(
+                shared_up,
+                m_warp=m_warp,
+                n_warp=n_warp,
+                lds_base=lds_holder,
+                gate_up=True,
+                occupancy=ctas_per_cu,
+                swiglu_limit=shared_swiglu_limit,
+                swiglu_oai=shared_swiglu_oai,
             )
             assert shared_block == block
             ARENA = max(ARENA, shared_layout["arena"])
@@ -1865,7 +1864,7 @@ def make_s1f_stage1(
                 # tiles while producers dispatch, then join the routed queue.
                 if slot_id >= fx.Int32(P):
                     shared_tiles = (
-                        (inp_cur_tok + shared_up[3] - 1) // shared_up[3]
+                        (inp_cur_tok + shared_tm - 1) // shared_tm
                     ) * shared_n_tiles
                     for task_id in range(slot_id - fx.Int32(P), shared_tiles, G - P):
                         shared_task(

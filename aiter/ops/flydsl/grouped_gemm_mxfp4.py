@@ -447,14 +447,10 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    # GEMM2 knows its routed LDS budget only while building the kernel.
-    shared_spec = (
-        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
-        if shared is not None
-        else ()
-    )
-    shared_args = tuple(
-        ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
+    # Cached launchers need all runtime arguments, even for unused pointers.
+    shared_spec = shared.spec(2) if shared is not None else ()
+    shared_args = (
+        tuple(map(ptr_arg, shared.buffers(2))) if shared_spec else (bias_ptr,) * 5
     )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
@@ -485,7 +481,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         *moe_spec,
         shared_spec,
         *shared_args,
-        fx.Int32(shared.x.shape[0] if shared is not None else 0),
+        fx.Int32(shared.x.shape[0] if shared_spec else 0),
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -495,7 +491,9 @@ def flydsl_grouped_gemm_a8w4_masked(
             layout_spec,
             loc_group,
             moe_spec,
+            # Warmup passes meta tensors on the target device's current stream.
             shared_spec,
+            torch.cuda.current_device() if out.is_meta else out.device.index,
         ),
     )
     return out

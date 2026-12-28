@@ -6,16 +6,7 @@
 import torch
 
 from .arena import SymmetricArena, _ArenaLayout
-from .megakernel import (
-    CompactMegaSet,
-    SlotsMega,
-    SlotsMegaSet,
-    compact_reason,
-    compact_regions,
-    slots_reason,
-    slots_regions,
-    slots_variants,
-)
+from .config import read_megakernel
 from .mori_caps import _mori_capabilities, _MoriCapabilities
 from .recipe import MegaMoEConfig, MegaMoERecipe, _stage_classes
 from .stages.base import (
@@ -63,12 +54,12 @@ def _arena_layout(config: MegaMoEConfig, caps) -> _ArenaLayout:
     """The one arena formula: what the runtime allocates and what
     ``required_vmm_bytes`` reports."""
     dispatch, combine = _stage_classes(config.recipe)
-    return _ArenaLayout.merge(
-        dispatch.regions(config, caps),
-        combine.regions(config, caps),
-        slots_regions(config),
-        compact_regions(config),
-    )
+    regions = [dispatch.regions(config, caps), combine.regions(config, caps)]
+    if read_megakernel():
+        from .megakernel import compact_regions, slots_regions
+
+        regions.extend((slots_regions(config), compact_regions(config)))
+    return _ArenaLayout.merge(*regions)
 
 
 class _EpDispatcher:
@@ -106,17 +97,15 @@ class _EpDispatcher:
             self.res.allocate(config, self.device)
             self._dispatch.build(self.res)
             self._combine.build(self.res)
-            if slots_reason(config) is None:
-                # One kernel per tile step of a shape that has them.
-                self.slots = (
-                    SlotsMegaSet(config, self.res, self.device)
-                    if len(slots_variants(config)) > 1
-                    else SlotsMega(config, self.res, self.device)
-                )
-            if compact_reason(config) is None:
-                self.compact = CompactMegaSet(config, self.res, self.device)
-            if self.slots is not None or self.compact is not None:
-                _warm_dsv_mhc(config, communicator)
+            if read_megakernel():
+                from . import megakernel as mk
+
+                if mk.slots_reason(config) is None:
+                    self.slots = mk.SlotsMegaSet(config, self.res, self.device)
+                if mk.compact_reason(config) is None:
+                    self.compact = mk.CompactMegaSet(config, self.res, self.device)
+                if self.slots is not None or self.compact is not None:
+                    _warm_dsv_mhc(config, communicator)
         except BaseException:
             self.close()
             raise
@@ -160,7 +149,7 @@ class _EpDispatcher:
         ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine.
         ``routed_scale``: multiplies the routed sum in the reduce of a stage
         with ``scales_routed`` (the caller checks)."""
-        if float(routed_scale) != 1.0:
+        if routed_scale != 1.0:
             return self._combine.finish(
                 routing,
                 quant_bits,
@@ -191,9 +180,11 @@ class _EpDispatcher:
     def megakernel_for(self, recv_token_bound):
         """The single-kernel MegaMoE that runs a step with this bound, or None
         (the staged path): slots first, then compact."""
-        for mk in (self.slots, self.compact):
-            if mk is not None and mk.serves(recv_token_bound):
-                return mk
+        for kernels in (self.slots, self.compact):
+            if kernels is not None:
+                mk = kernels.for_bound(recv_token_bound)
+                if mk is not None:
+                    return mk
         return None
 
     def drop_pending_plan(self) -> None:
@@ -203,26 +194,8 @@ class _EpDispatcher:
         if getattr(self._dispatch, "_plan_pending", False):
             self._dispatch._plan_pending = False
 
-    def warmup(
-        self,
-        recv_token_bound=None,
-        token_count=None,
-        *,
-        weights=None,
-        shared_experts=None,
-        shared_add=False,
-        routed_scale=1.0,
-    ) -> None:
+    def warmup(self, recv_token_bound=None, token_count=None) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)
-        mk = self.megakernel_for(recv_token_bound)
-        if mk is not None:
-            mk.warmup(
-                recv_token_bound,
-                weights=weights,
-                shared_experts=shared_experts,
-                shared_add=shared_add,
-                routed_scale=routed_scale,
-            )
 
     def close(self):
         if self._closed:

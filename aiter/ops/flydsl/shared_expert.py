@@ -5,14 +5,6 @@
 
 import torch
 
-# (tile_m, tile_n, tile_k, buffers), keyed by resident four-wave CTAs/CU.
-# Input arenas occupy 300, 150 and 78 KiB; output staging aliases the inputs.
-_TILES_BY_OCCUPANCY = {
-    1: (128, 256, 256, 3),
-    2: (128, 256, 128, 3),
-    4: (64, 128, 128, 3),
-}
-
 
 class SharedExperts:
     """Local SiLU shared FFNs with caller-owned MXFP8 inputs.
@@ -21,7 +13,7 @@ class SharedExperts:
     They bypass dispatch entirely; every shared expert reads the same input.
     Preshuffled FP8 weights have
     logical shapes [E,2I,H] and [E,H,I]; gate/up rows interleave (gate,up).
-    Their raw E8M0 scales are [E,2I/32,H/32] and [E,H/32,I/32]. Weights use
+    E8M0 scales are raw 32x32 blocks or 1x32 in n32k4 order. Weights use
     ``shuffle_weight(..., layout=(16,16))``. Update x/scales in place before
     each forward; outputs and workspaces are allocated once for graph replay.
     """
@@ -91,45 +83,49 @@ class SharedExperts:
             (experts, m, hidden), dtype=torch.bfloat16, device=x.device
         )
 
-    @staticmethod
-    def shared_spec_for_occupancy(shape: tuple, occupancy: int) -> tuple:
-        """Expand the shape into a token-independent spec (M=0 means runtime)."""
-        _, n, k, experts = shape
-        tm, tn, tk, nb = _TILES_BY_OCCUPANCY[occupancy]
-        # Shared weights require N divisible by 128, not necessarily by 256.
-        tn = min(tn, n & -n)
-        nb = min(nb, (k + tk - 1) // tk + 1)
-        return (0, n, k, tm, tn, tk, nb, experts)
-
-    def spec(self, stage: int, occupancy: int) -> tuple:
-        """Return the final stage spec adjusted to the routed occupancy."""
-        if stage not in (1, 2):
-            raise ValueError("shared expert stage must be 1 (gate/up) or 2 (down)")
-        experts, m, hidden = self.output.shape
-        inter = self.a2.shape[-1]
-        n, k = (2 * inter, hidden) if stage == 1 else (hidden, inter)
-        spec = self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
-        # a 9th element marks the 1x32 (n32k4) weight scale for build_shared_task
-        return spec + (1,) if self.w_scale_1x32 else spec
+    def spec(self, stage: int) -> tuple:
+        """Static (experts, N, K, scale layout); local rows vary on replay."""
+        weight = self.w1 if stage == 1 else self.w2
+        return (*weight.shape, self.w_scale_1x32)
 
     def buffers(self, stage: int) -> tuple[torch.Tensor, ...]:
         """Output, activation, weight, input/weight scales, output scales."""
         if stage == 1:
-            return (
-                self.a2,
-                self.x,
-                self.w1,
-                self.x_scale,
-                self.w1_scale,
-                self.a2_scale,
-            )
-        return (
-            self.output,
-            self.a2,
-            self.w2,
-            self.a2_scale,
-            self.w2_scale,
-            self.output,
+            return self.a2, self.x, self.w1, self.x_scale, self.w1_scale, self.a2_scale
+        return self.output, self.a2, self.w2, self.a2_scale, self.w2_scale
+
+    def _gate_up(self, expert, limit, oai):
+        """Use the same A8W8 epilogue as the inline tasks, without split-K."""
+        from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+        from .mxfp8_bpreshuffle_gemm_gfx1250 import gemm_a8w8_launcher
+
+        m, k = self.x.shape
+        n = self.w1.shape[1]
+        nb = min(3, k // 128)
+        # Four waves, MXFP8 group32, one non-batched projection.
+        tile = (64, 128, 128, 2, 2, 0, nb, 1, 1, True, 32, 1, False, 0)
+        layout = (False, False, not self.w_scale_1x32, False)
+        epilogue = (True, 0, False, True, float(limit), bool(oai))
+        _run_compiled(
+            gemm_a8w8_launcher.lazy(),
+            ptr_arg(self.a2[expert]),
+            ptr_arg(self.x),
+            ptr_arg(self.w1[expert]),
+            ptr_arg(self.x_scale),
+            ptr_arg(self.w1_scale[expert]),
+            m,
+            current_stream_arg(self.x.device),
+            n,
+            k,
+            k // 32,
+            k,
+            n // 2,
+            *tile,
+            1,  # batch
+            *layout,
+            ptr_arg(self.a2_scale[expert]),
+            *epilogue,
+            specialization_key=(self.x.device, tile, layout, epilogue),
         )
 
     def forward(
@@ -145,19 +141,12 @@ class SharedExperts:
         from aiter import dtypes
         from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
-        for expert in range(self.output.shape[0]):
-            gemm_a8w8_blockscale_bpreshuffle(
-                self.x,
-                self.w1[expert],
-                self.x_scale.view(dtypes.fp8_e8m0),
-                self.w1_scale[expert].view(dtypes.fp8_e8m0),
-                dtype=dtypes.fp8,
-                out=self.a2[expert],
-                y_scale_out=self.a2_scale[expert],
-                gate_up=True,
-                swiglu_limit=swiglu_limit,
-                swiglu_oai=swiglu_oai,
+        if not swiglu_limit >= 0 or (swiglu_oai and not swiglu_limit):
+            raise ValueError(
+                "swiglu_limit must be nonnegative and positive for SwiGLU-OAI"
             )
+        for expert in range(self.output.shape[0]):
+            self._gate_up(expert, swiglu_limit, swiglu_oai)
             gemm_a8w8_blockscale_bpreshuffle(
                 self.a2[expert],
                 self.w2[expert],

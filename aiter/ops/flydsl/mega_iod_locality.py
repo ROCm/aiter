@@ -45,19 +45,20 @@ weight: ``lookup`` raises for any other.
 
 import logging
 import os
+import weakref
 
 import numpy as np
 import torch
 
+from .iod_loc1 import GRAN, PAGE, _probe, _run_bits, _scatter, _storage_unfit
+from .iod_locality import is_packed_weight, is_placed
+from .kernels.mega_moe_gfx1250.config import read_megakernel
+
 logger = logging.getLogger("aiter")
 
-GRAN = 16384
-PAGE = 2 << 20
-LOCAL_PER_PAGE = PAGE // GRAN // 2
 SC_STAGE = 2048
 
-# Placed weight address -> (phase table, weight, scale, N, K, layout tile).
-# Holding the tensors keeps their addresses, the key, from being reused.
+# Like grouped IOD, retain the scale and phase table only while W is live.
 _PLACED = {}
 
 
@@ -94,61 +95,6 @@ def placed_ratio(layout, tile_n, tile_k):
     return 0
 
 
-def _span(t: torch.Tensor):
-    """Bytes (lo, hi) of the device allocation holding ``t``: the probe may
-    read them. ``t``'s own bytes when the runtime does not say."""
-    import ctypes
-
-    nbytes = t.numel() * t.element_size()
-    own = (t.data_ptr(), t.data_ptr() + nbytes)
-    try:
-        hip = ctypes.CDLL("libamdhip64.so")
-        base, size = ctypes.c_void_p(), ctypes.c_size_t()
-        err = hip.hipMemGetAddressRange(
-            ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(t.data_ptr())
-        )
-    except (OSError, AttributeError):
-        return own
-    if err or not base.value or base.value + size.value < own[1]:
-        return own
-    return base.value, base.value + size.value
-
-
-def _storage_unfit(t: torch.Tensor):
-    """Why ``t``'s bytes cannot be placed in place, or None."""
-    from .kernels.iod.probe_loc1 import probe_windows
-
-    nbytes = t.numel() * t.element_size()
-    if t.data_ptr() % (4 * GRAN):
-        return f"starts {t.data_ptr() % (4 * GRAN)} B past a 64 KiB boundary"
-    if nbytes % (2 * GRAN):
-        return f"{nbytes} B is not whole 32 KiB granule pairs"
-    if probe_windows(t.data_ptr(), nbytes, *_span(t)) is None:
-        return "a page it touches has no 256 KiB of its allocation to probe"
-    return None
-
-
-def _probe(t: torch.Tensor, npass: int = 4):
-    from .kernels.iod.probe_loc1 import probe_phase
-
-    torch.cuda.synchronize()
-    return probe_phase(t.view(torch.uint8).view(-1), npass, _span(t))
-
-
-def _scatter(dst: torch.Tensor, units: torch.Tensor, phase, q0) -> None:
-    """Write ``units`` [2, n, 16 KiB] (domain, local granule) into ``dst``'s
-    granules; ``q0`` granule pairs precede ``dst`` in its first page."""
-    n = units.shape[1]
-    g = np.arange(n)
-    q = g + q0
-    pg, k = q // LOCAL_PER_PAGE, q % LOCAL_PER_PAGE
-    dg = dst.view(-1, GRAN)
-    for d in range(2):
-        bit = (d ^ phase[pg] ^ (k >> 2) ^ (k >> 5)) & 1
-        ids = torch.from_numpy((g << 1) | bit)
-        dg[ids.to(dst.device)] = units[d]
-
-
 def _units(E, nt, group):
     """Domain and local index of every unit id e nt + n-tile."""
     u = np.arange(E * nt)
@@ -169,24 +115,6 @@ def _units(E, nt, group):
     d = np.where(odd, e & 1, d)
     lu = np.where(odd, base + ns, base + (e & 1) * (ns // 2) + lu)
     return d, lu
-
-
-def _domain_order(E, nt, group):
-    """[2, E nt / 2] unit ids (e nt + n-tile) of each domain, by local index."""
-    d, lu = _units(E, nt, group)
-    order = np.empty((2, E * nt // 2), dtype=np.int64)
-    order[d, lu] = np.arange(E * nt)
-    return torch.from_numpy(order)
-
-
-def _masks(d, g0, phase, q0):
-    """[n] uint64: bit j picks which granule of pair g0 + j is domain d's
-    (``_scatter``'s bit), for each unit's d and first pair g0."""
-    q = g0[:, None] + q0 + np.arange(64)
-    k = q % LOCAL_PER_PAGE
-    ph = phase[np.minimum(q // LOCAL_PER_PAGE, phase.size - 1)]
-    bit = ((d[:, None] ^ ph ^ (k >> 2) ^ (k >> 5)) & 1).astype(np.uint64)
-    return (bit << np.arange(64, dtype=np.uint64)).sum(1, dtype=np.uint64)
 
 
 def _gather(units, order):
@@ -255,7 +183,10 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
     # order. The gathers copy, so w can take the bytes back.
     rows = tile_n // 32
     qb, qs = ((t.data_ptr() % PAGE) // (2 * GRAN) for t in (w, w_scales))
-    order = _domain_order(E, nt, group).to(w.device)
+    d, lu = _units(E, nt, group)
+    order = np.empty((2, E * nt // 2), dtype=np.int64)
+    order[d, lu] = np.arange(E * nt)
+    order = torch.from_numpy(order).to(w.device)
     b = w.reshape(E * nt, 2, rows, kt // 2, 2, bstage // (2 * rows))
     b = _gather(b.permute(0, 3, 1, 4, 2, 5), order)
     _scatter(w, b, probes[0][0], qb)
@@ -264,12 +195,13 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
     s = _gather(w_scales.reshape(E * nt, rows, kt, -1).permute(0, 2, 1, 3), order)
     _scatter(w_scales, s, probes[1][0], qs)
     del s
-    d, lu = _units(E, nt, group)
+    # The same 64 pair bits as LOC1, with one domain per (expert, n-tile).
+    domain = d[:, None]
     table = np.stack(
         [
-            _masks(d, lu * 2 * kt, probes[0][0], qb),
-            _masks(d, lu * kt * SC_STAGE // GRAN, probes[1][0], qs),
-            _masks(d, lu * 2 * kt + 64, probes[0][0], qb),
+            _run_bits(domain, lu * 2 * kt, 64, probes[0][0], qb),
+            _run_bits(domain, lu * kt * SC_STAGE // GRAN, 64, probes[1][0], qs),
+            _run_bits(domain, lu * 2 * kt + 64, 64, probes[0][0], qb),
             np.zeros(d.shape, dtype=np.uint64),
         ],
         1,
@@ -278,7 +210,7 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
         (E in (48, 96) or (E == 24 and os.environ.get("AITER_EP16_EPLB") == "1"))
         and (tile_n, tile_k, group) == (512, 128, 2)
         and (nt, kt) in ((9, 40), (10, 18))
-        and os.environ.get("AITER_MEGAKERNEL", "0").strip() in ("1", "true", "True")
+        and read_megakernel()
         and os.environ.get("AITER_MOE_LOC", "0").strip() == "1"
     ):
         # Reuse the existing upload and lifetime: no second probe, weight
@@ -336,29 +268,36 @@ def w2_tile(N: int, K: int) -> tuple:
 
 
 def mode() -> int:
-    """``AITER_MOE_LOC`` on gfx1250, 0 on every other arch.
-
-    Every nonzero mode places the weights at load time; the grouped GEMM then
-    runs 1 the domain-parity persistent schedule (IOD-local B), 2 its
-    remote-only control, 3 the stock schedule.
-    """
+    """Opt-in MegaMoE placement, independent of grouped MoE defaults."""
     m = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
     if m not in ("0", "1", "2", "3"):
         raise ValueError(f"AITER_MOE_LOC must be 0, 1, 2 or 3, got {m!r}")
     if m == "0":
         return 0
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return int(m) if get_gfx() == "gfx1250" else 0
+    return int(m) if get_gfx_runtime() == "gfx1250" else 0
 
 
-def _register(weight, scale, experts_cnt, tile, group):
+def _register(weight, scale, experts_cnt, select_tile, group):
+    if not is_packed_weight(weight, experts_cnt):
+        return False
+    E, N, packed_k = weight.shape
+    K = packed_k * 2
+    # Both probes and shape checks must succeed before _place overwrites B.
+    if (
+        scale.device != weight.device
+        or scale.element_size() != 1
+        or scale.numel() != E * N * (K // 32)
+    ):
+        return False
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("IOD placement must run before CUDA graph capture")
-    E = int(experts_cnt or weight.shape[0])
-    N = int(weight.shape[-2])
-    K = int(weight.shape[-1]) * 2
+    tile = select_tile(N, K)
+    if is_placed(weight):
+        raise ValueError("cannot re-place a grouped MoE weight for MegaMoE")
     if weight.data_ptr() in _PLACED:
+        lookup(weight, scale, N, K, *tile)
         return True
     why = None
     if not supported(N, K, *tile, group, E):
@@ -387,7 +326,9 @@ def _register(weight, scale, experts_cnt, tile, group):
     )
     if table is None:
         return False
-    _PLACED[weight.data_ptr()] = (table, weight, scale, N, K, tile, group)
+    key = weight.data_ptr()
+    _PLACED[key] = (table, scale, N, K, tile, group)
+    weakref.finalize(weight.untyped_storage(), _PLACED.pop, key, None)
     return True
 
 
@@ -396,23 +337,21 @@ def place_w13(w13: torch.Tensor, w13_scale: torch.Tensor, experts_cnt=None) -> b
 
     ``w13`` / ``w13_scale`` are the outputs of ``moe_shuffle_weight`` /
     ``moe_shuffle_scale`` (GUGU, gate_up). On success both keep their storage,
-    shape and dtype but hold the placed layout, which only the grouped GEMM /
+    shape and dtype but hold the placed layout, which only the megakernel /
     S1F tilings that ``lookup`` serves can read. Call once per layer at
     weight-load time, outside CUDA graph capture. Returns False, leaving both
     untouched, when the shape has no placed layout, a storage is not 64 KiB
     aligned whole granule pairs, or the probe finds pages whose IOD home does
     not follow the address formula.
     """
-    tile = w13_tile(w13.shape[-2], int(w13.shape[-1]) * 2)
-    return _register(w13, w13_scale, experts_cnt, tile, W13_GROUP)
+    return _register(w13, w13_scale, experts_cnt, w13_tile, W13_GROUP)
 
 
 def place_w2(w2: torch.Tensor, w2_scale: torch.Tensor, experts_cnt=None) -> bool:
     """``place_w13`` for the shuffled GEMM2 weight, laid out for ``w2_tile``:
     512 x 128 tiles (served to 256 x 256 as well) unless its shape has its
     own entry."""
-    tile = w2_tile(w2.shape[-2], int(w2.shape[-1]) * 2)
-    return _register(w2, w2_scale, experts_cnt, tile, W2_GROUP)
+    return _register(w2, w2_scale, experts_cnt, w2_tile, W2_GROUP)
 
 
 def placed_tile(w):
@@ -420,7 +359,7 @@ def placed_tile(w):
     if not _PLACED:
         return None
     hit = _PLACED.get(w.data_ptr())
-    return None if hit is None else hit[5]
+    return None if hit is None else hit[4]
 
 
 def lookup(w, w_scales, N, K, tile_n, tile_k):
@@ -432,7 +371,7 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
     hit = _PLACED.get(w.data_ptr())
     if hit is None:
         return None, 0, 0
-    table, _, scale, pn, pk, layout, group = hit
+    table, scale, pn, pk, layout, group = hit
     r = placed_ratio(layout, tile_n, tile_k)
     if scale.data_ptr() != w_scales.data_ptr() or (pn, pk) != (N, K) or not r:
         raise ValueError(

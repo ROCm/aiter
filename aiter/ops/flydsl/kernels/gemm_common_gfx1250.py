@@ -382,33 +382,47 @@ def fused_situv2_elem(g, u, *, consts):
 
 
 def batched_situv2(pairs, *, consts, range_constexpr):
-    """Portable SiTUv2, also used by MegaMoEInternode on gfx950.
+    """Batched SiTUv2 with pipelined exp2/rcp for better TRANS utilisation.
 
-    Issue the independent exp2s together, then the reciprocals. Do not use
-    v_tanh_f32 here: gfx950 does not have the tanh-insts target feature.
+    Same staging idea as batched_silu_swiglu, over the three transcendental
+    pairs SiTUv2 needs per element: sigmoid(gate), tanh(gate/beta) and
+    tanh(up/linear_beta). Grouping all exp2s, then all rcps, keeps the TRANS
+    unit busy instead of stalling on each dependent pair in turn.
+
+    Args:
+        pairs: list of (gate, up) f32 value pairs.
+        consts: SituV2Consts from situv2_consts().
+        range_constexpr: the FlyDSL ``range_constexpr`` helper.
+
+    Returns:
+        list of activated f32 values, same length as *pairs*.
     """
     _one = fx.Float32(1.0)
     _two = fx.Float32(2.0)
     nlog2e = fx.Float32(-LOG2E)
     N = len(pairs)
+    # Stage 1: all exp2 arguments, then all exp2.
     args = []
     for i in range_constexpr(N):
         g, u = pairs[i]
-        args.append(g * nlog2e)
-        args.append(g * consts.gate_tanh_mul)
-        args.append(u * consts.up_tanh_mul)
+        args.append(g * nlog2e)  # sigmoid(gate)
+        args.append(g * consts.gate_tanh_mul)  # tanh(gate/beta)
+        args.append(u * consts.up_tanh_mul)  # tanh(up/linear_beta)
     rocdl.sched_barrier(0)
     exp_vals = []
     for i in range_constexpr(3 * N):
         exp_vals.append(fx.Float32(rocdl.exp2(T.f32, as_ir_value(args[i]))))
+    # Stage 2a: 1 + exp
     rocdl.sched_barrier(0)
     sum_vals = []
     for i in range_constexpr(3 * N):
         sum_vals.append(_one + exp_vals[i])
+    # Stage 2b: rcp
     rocdl.sched_barrier(0)
     rcp_vals = []
     for i in range_constexpr(3 * N):
         rcp_vals.append(fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
+    # Stage 3: sigmoid / tanh assembly and the final product.
     rocdl.sched_barrier(0)
     results = []
     for i in range_constexpr(N):

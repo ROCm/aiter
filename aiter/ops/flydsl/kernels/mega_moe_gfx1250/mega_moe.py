@@ -11,6 +11,7 @@ The rest of the package: ``recipe`` (what runs, at what shape), ``transport``
 import dataclasses
 import os
 import warnings
+from functools import cached_property, partial
 
 import torch
 
@@ -32,6 +33,7 @@ from .arena import (
     _ArenaLayout,
     _cco_alloc_bytes,
 )
+from .config import read_megakernel
 from .mori_caps import _mori_capabilities
 from .recipe import (
     _COMBINE_QUANT_BITS,
@@ -76,6 +78,34 @@ def _require_gfx1250():
 def _alias(owner: str, name: str) -> property:
     """A read-only attribute that is ``self.<owner>.<name>``."""
     return property(lambda self: getattr(getattr(self, owner), name))
+
+
+def _legacy_mega_regions(config):
+    """The keyword API omits inter_dim and activation. Cover the generic
+    tiles and the tuned shapes, including both SiLU and non-SiLU schedules."""
+    if (
+        config.dispatch_wire != "fp4"
+        or not config.stage1_fused
+        or not read_megakernel()
+    ):
+        return
+    from .megakernel.config import (
+        SLOTS_RECV_PLACED,
+        SLOTS_TILE_STEPS,
+        compact_regions,
+        slots_regions,
+    )
+
+    shapes = SLOTS_RECV_PLACED.keys() | SLOTS_TILE_STEPS.keys()
+    widths = {256} | {s[1] for s in shapes if s and s[0] == config.hidden_dim}
+    for width in widths:
+        geometry = dataclasses.replace(config.geometry, inter_dim=width)
+        for activation in (ActivationType.Silu, ActivationType.Swiglu):
+            compute = ExpertComputeConfig(activation=activation)
+            recipe = dataclasses.replace(config.recipe, compute=compute)
+            candidate = MegaMoEConfig(recipe, geometry)
+            yield slots_regions(candidate)
+            yield compact_regions(candidate)
 
 
 class MegaMoEGfx1250:
@@ -275,7 +305,11 @@ class MegaMoEGfx1250:
                 if stage1_fused
                 else dispatch.regions(config, caps)
             )
-            layout = _ArenaLayout.merge(dispatch_regions, combine.regions(config, caps))
+            layout = _ArenaLayout.merge(
+                dispatch_regions,
+                combine.regions(config, caps),
+                *_legacy_mega_regions(config),
+            )
             sizes.append(layout.total_bytes)
         if not sizes:
             raise ValueError(
@@ -286,25 +320,19 @@ class MegaMoEGfx1250:
             )
         return _cco_alloc_bytes(max(sizes), granularity)
 
+    @cached_property
     def _situ_floats(self):
-        """SiTUv2's (beta, linear_beta) as floats for the megakernel, read once
-        (a device tensor read inside a graph capture would sync)."""
-        cached = getattr(self, "_situ_cached", None)
-        if cached is None:
-            from aiter import ActivationType
-
-            if self.recipe.compute.activation == ActivationType.Situv2:
-                cached = tuple(
-                    float(v) if v is not None else d
-                    for v, d in (
-                        (self.situ_beta, DEFAULT_SITUV2_BETA),
-                        (self.situ_linear_beta, DEFAULT_SITUV2_LINEAR_BETA),
-                    )
-                )
-            else:
-                cached = (1.0, 1.0)
-            self._situ_cached = cached
-        return cached
+        """Read device betas once before graph capture, only for the megakernel."""
+        if self.compute.activation != ActivationType.Situv2:
+            return 1.0, 1.0
+        return (
+            DEFAULT_SITUV2_BETA if self.situ_beta is None else float(self.situ_beta),
+            (
+                DEFAULT_SITUV2_LINEAR_BETA
+                if self.situ_linear_beta is None
+                else float(self.situ_linear_beta)
+            ),
+        )
 
     def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta):
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
@@ -440,6 +468,18 @@ class MegaMoEGfx1250:
         self._check_post_norm(hidden_states, post_gemm2_rms_weight, post_gemm2_rms_eps)
         routed_scale = float(routed_scale)
         ep = self._ep
+        if shared_experts is not None:
+            if shared_add is not None or shared_ready is not None:
+                raise ValueError(
+                    "shared_experts cannot be combined with shared_add/ready"
+                )
+            if (
+                shared_experts.x.shape != hidden_states.shape
+                or shared_experts.x.device != hidden_states.device
+            ):
+                raise ValueError(
+                    "shared expert input must match local hidden_states shape/device"
+                )
         mk = self._megakernel_for(recv_token_bound)
         if (
             mk is not None
@@ -451,13 +491,7 @@ class MegaMoEGfx1250:
             and (shared_add is None or shared_add.dim() == 2)
             and (
                 shared_experts is None
-                or (
-                    shared_add is None
-                    and shared_ready is None
-                    and shared_experts.x.shape == hidden_states.shape
-                    and shared_experts.x.device == hidden_states.device
-                    and mk.serves_shared(shared_experts, hidden_states.shape[0])
-                )
+                or mk.serves_shared(shared_experts, hidden_states.shape[0])
             )
         ):
             # Every rank passes the same bound, so the ranks agree on the path.
@@ -471,10 +505,12 @@ class MegaMoEGfx1250:
                 topk_ids,
                 w1=w1,
                 w2=w2,
-                w1_scale=w1_scale,
-                w2_scale=w2_scale,
+                # Raw scale pointers carry no strides. Match the grouped
+                # GEMM's logical order; placed scales are already contiguous.
+                w1_scale=w1_scale.contiguous(),
+                w2_scale=w2_scale.contiguous(),
                 recv_token_bound=recv_token_bound,
-                situ=self._situ_floats(),
+                situ=self._situ_floats,
                 shared_experts=shared_experts,
                 shared_add=shared_add,
                 routed_scale=routed_scale,
@@ -497,23 +533,11 @@ class MegaMoEGfx1250:
                 next_topk_ids = None
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
-        fuse_shared = s1f
         if shared_experts is not None:
-            if (
-                not getattr(ep._combine, "adds_shared", False)
-                or shared_add is not None
-                or shared_ready is not None
-            ):
-                raise ValueError(
-                    "shared_experts requires fused scatter without shared_add/ready"
-                )
-            if (
-                shared_experts.x.shape != hidden_states.shape
-                or shared_experts.x.device != hidden_states.device
-            ):
-                raise ValueError(
-                    "shared expert input must match local hidden_states shape/device"
-                )
+            if not getattr(ep._combine, "adds_shared", False):
+                raise ValueError("shared_experts requires fused scatter")
+            if s1f:
+                hook = partial(hook, shared_experts=shared_experts)
             shared_add = shared_experts.output
         batch = ep.dispatch(
             hidden_states,
@@ -530,10 +554,7 @@ class MegaMoEGfx1250:
             # scatter object on the compact path), so swap both: replacing
             # target.scatter alone leaves the probe / stage-1 hook unreachable.
             hooked = dataclasses.replace(
-                target.scatter,
-                stage1_gemm1=hook,
-                shared_experts=shared_experts if fuse_shared else None,
-                shared_swiglu_limit=self.recipe.compute.shared_gate_up()[0],
+                target.scatter, stage1_gemm1=hook, shared_experts=shared_experts
             )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
@@ -554,8 +575,8 @@ class MegaMoEGfx1250:
         )
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
-        if shared_experts is not None and not fuse_shared:
-            shared_experts.forward(*self.recipe.compute.shared_gate_up())
+        if shared_experts is not None and not s1f:
+            shared_experts.forward(*self.compute.shared_gate_up())
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (
@@ -563,20 +584,13 @@ class MegaMoEGfx1250:
             if post_gemm2_rms_weight is None
             else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
         )
-        if routed_scale != 1.0:
-            return ep.combine(
-                batch.routing,
-                quant_bits,
-                expert_out,
-                shared_add=shared_add,
-                routed_scale=routed_scale,
-            )
         return ep.combine(
             batch.routing,
             quant_bits,
             expert_out,
             shared_add=shared_add,
             post_norm=post_norm,
+            **({"routed_scale": routed_scale} if routed_scale != 1.0 else {}),
         )
 
     __call__ = forward
@@ -840,21 +854,18 @@ class MegaMoEGfx1250:
         Warm each distinct combination before capture; without any of them
         this compiles the unplaced, routed-only variant.
         """
-        if self._megakernel_for(recv_token_bound) is None:
-            self._ep.warmup(recv_token_bound, token_count)
+        self._ep.warmup(recv_token_bound, token_count)
+        mk = self._megakernel_for(recv_token_bound)
+        if mk is None:
             return
-        self._ep.warmup(
+        _ = self._situ_floats
+        mk.warmup(
             recv_token_bound,
-            token_count,
             weights=weights,
             shared_experts=shared_experts,
             shared_add=shared_add,
             routed_scale=float(routed_scale),
         )
-        # Only a megakernel needs host scalars. Reading the staged path's
-        # device betas would synchronize even when the megakernel is off.
-        if self._megakernel_for(recv_token_bound) is not None:
-            self._situ_floats()
 
     def prefetch_compact_plan(
         self,

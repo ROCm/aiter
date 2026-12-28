@@ -3801,19 +3801,10 @@ def launch_gemm_a8w4_tdm(
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
-    Optional ``shared_down`` appends local FP8 down tasks. Pass an explicit
-    ``(M, N, K, tile_m, tile_n, tile_k, nb[, experts])``, or three such specs
-    prepared by SharedExperts for occupancy 1, 2 and 4. The routed LDS budget
-    selects which prepared spec to use. Supply all five
-    ``arg_shared_*`` buffers: BF16 output, row-major FP8 input, 16x16
-    preshuffled FP8 weights, row-major 1x32 input scales and raw 32x32 weight
-    scales (both E8M0 byte pointers). This initial path requires non-persistent
-    GEMM2 with k_waves=1 and split-K=1 for shared.
-    The shared expert count must be >= 1. All
-    five buffers then have a contiguous leading expert dimension; each expert
-    receives its own FP8 activation from its gate/up stage, without dispatch.
-    M=0 in the spec takes the row count from the runtime ``shared_rows``
-    argument, reusing the same specialization across token counts.
+    ``shared_down``: optional local FP8 down projection (experts, N, K,
+    scale layout). Append its tiles to the non-persistent routed grid;
+    the row count is dynamic and its tile fits the routed LDS budget.
+
     ``loc_sched`` (persistent, IOD-placed B): every workgroup of cluster b
     (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
     c the launch's rotation (``launch_rotation``); the cluster visits only
@@ -3844,8 +3835,10 @@ def launch_gemm_a8w4_tdm(
        check -- so the callers that choose cluster_n enforce it
        (batched_gemm_mxfp4._pick_cluster_n and its assert).
     """
-    shared_lds = [None] if shared_down else None
-    if const_expr(bool(shared_down)):
+    has_shared = bool(shared_down)
+    use_worker = persistent_workers > 0 or has_shared
+    shared_lds = [None] if has_shared else None
+    if const_expr(has_shared):
         if stage1_act or stage1_quant_out or has_bias or out_is_f16:
             raise ValueError("shared_down requires an unbiased BF16 GEMM2")
         if persistent_workers or k_waves != 1:
@@ -3890,7 +3883,7 @@ def launch_gemm_a8w4_tdm(
         m_align=m_align,
         k_waves=k_waves,
         lds_base=shared_lds,
-        inline_task=bool(shared_down),
+        inline_task=has_shared,
         explicit_tile=1 if loc_sched else 0,
         b_placed=b_placed,
         loc_sched=loc_sched,
@@ -3913,7 +3906,7 @@ def launch_gemm_a8w4_tdm(
     _ = launch_rotation, domain_tile, loc_sel, unit_offsets, column_plan, loc1_offsets
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
-    if const_expr(bool(shared_down)):
+    if const_expr(has_shared):
         from .shared_expert_gfx1250 import (
             build_shared_task,
             shared_occupancy_for_routed,
@@ -3922,23 +3915,27 @@ def launch_gemm_a8w4_tdm(
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
-        shared_spec = (
-            shared_down[{1: 0, 2: 1, 4: 2}[shared_occupancy]]
-            if len(shared_down) == 3
-            else shared_down
-        )
-        sm, sn, sk = shared_spec[:3]
-        shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
-            build_shared_task(
-                shared_spec,
-                m_warp=m_warp,
-                n_warp=n_warp,
-                lds_base=shared_lds,
-                occupancy=shared_occupancy,
-            )
+        _, sn, sk, _ = shared_down
+        (
+            shared_task,
+            shared_block,
+            shared_name,
+            shared_layout,
+            shared_tm,
+            shared_n_tiles,
+        ) = build_shared_task(
+            shared_down,
+            m_warp=m_warp,
+            n_warp=n_warp,
+            lds_base=shared_lds,
+            occupancy=shared_occupancy,
         )
         assert block == shared_block
         _kname += f"_{shared_name}"
+
+    # Ordinary persistent workers keep their original device argument list.
+    shared_ptr = fx.Pointer if has_shared else Constexpr[int]
+    shared_dim = fx.Int32 if has_shared else Constexpr[int]
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
     def kernel(
@@ -3958,17 +3955,17 @@ def launch_gemm_a8w4_tdm(
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
         arg_m_expert_tile_map: fx.Pointer,
-        arg_shared_out: fx.Pointer,
-        arg_shared_a: fx.Pointer,
-        arg_shared_b: fx.Pointer,
-        arg_shared_sa: fx.Pointer,
-        arg_shared_sb: fx.Pointer,
+        arg_shared_out: shared_ptr,
+        arg_shared_a: shared_ptr,
+        arg_shared_b: shared_ptr,
+        arg_shared_sa: shared_ptr,
+        arg_shared_sb: shared_ptr,
         # Keep the dense task's runtime dimension ABI, including singleton M.
-        shared_m: fx.Int32,
-        shared_n: fx.Int32,
-        shared_k: fx.Int32,
+        shared_m: shared_dim,
+        shared_n: shared_dim,
+        shared_k: shared_dim,
     ):
-        if const_expr(shared_down):
+        if const_expr(has_shared):
             arena = fx.SharedAllocator(static=False)
             arena.allocate(max(layout["arena"], shared_layout["arena"]))
             shared_lds[0] = arena.base_ptr
@@ -4000,7 +3997,7 @@ def launch_gemm_a8w4_tdm(
                 arg_m_expert_tile_map if direct_expert_map else 0,
             )
 
-        if const_expr(persistent_workers > 0):
+        if const_expr(use_worker):
             # Read the live route extent on every graph replay. The grid is
             # fixed, but workers only visit populated tiles. The stride is a
             # multiple of cluster_n so multicast peers remain in lockstep.
@@ -4011,6 +4008,7 @@ def launch_gemm_a8w4_tdm(
             )
             tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
             rows = tile_map[n_experts - 1]
+        if const_expr(persistent_workers > 0):
             if const_expr(loc_sched):
                 cid = fx.Int32(fx.block_idx.x) // cluster_n
                 xr = (cid + launch_rotation()) & 7
@@ -4055,17 +4053,8 @@ def launch_gemm_a8w4_tdm(
                     tdm_ops.tensor_wait(0)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
-        elif const_expr(shared_down):
-            # Place shared work after populated routed tiles, so padding CTAs
-            # do not delay it past the last routed scatters. Keep i32_m as the
-            # descriptor capacity and read the live extent on every replay.
-            map_ptr_type = fx.PointerType.get(
-                elem_ty=fx.Int32.ir_type,
-                address_space=fx.AddressSpace.Global,
-                alignment=4,
-            )
-            tile_map = fx.recast_iter(map_ptr_type, arg_m_tile_map)
-            rows = tile_map[n_experts - 1]
+        elif const_expr(has_shared):
+            # Start after the live routed extent, not its graph capacity.
             routed_x = ceildiv(ceildiv(rows, tile_m), cluster_m) * ceildiv(
                 i32_n, tile_n
             )
@@ -4078,7 +4067,7 @@ def launch_gemm_a8w4_tdm(
                 # Shared tasks use no multicast or cluster barrier, and each
                 # CTA owns one independent N slab in local token order.
                 slab = (fx.block_idx.x - routed_x) * cluster_m + fx.block_idx.y
-                shared_tiles = ceildiv(shared_m, shared_spec[3]) * shared_n_tiles
+                shared_tiles = ceildiv(shared_m, shared_tm) * shared_n_tiles
                 if slab < shared_tiles:
                     shared_task(
                         arg_shared_out,
@@ -4132,30 +4121,32 @@ def launch_gemm_a8w4_tdm(
         cluster_m,
         1,
     )
-    if const_expr(bool(shared_down)):
-        shared_rows = shared_rows if sm == 0 else fx.Int32(sm)
-        shared_tiles = ceildiv(shared_rows, shared_spec[3]) * shared_n_tiles
+    if const_expr(has_shared):
+        shared_tiles = ceildiv(shared_rows, shared_tm) * shared_n_tiles
         shared_clusters = ceildiv(shared_tiles, cluster_m * cluster_n)
         grid = (grid[0] + shared_clusters * cluster_n, cluster_m, 1)
     # Ternaries, not if/else: @flyc.jit does not let branch-local names escape.
     # The static path launches gemm_task itself: its task coordinates are
     # compile-time zeros and the expert map is an argument only when read. A
     # persistent or shared-down launch goes through ``kernel`` instead.
-    launch_kernel = kernel if persistent_workers or shared_down else gemm_task
-    launch_args = (
-        kargs
-        + (
-            expert_map_ptr,
-            arg_shared_out if shared_down else arg_c,
-            arg_shared_a if shared_down else arg_c,
-            arg_shared_b if shared_down else arg_c,
-            arg_shared_sa if shared_down else arg_c,
-            arg_shared_sb if shared_down else arg_c,
-            shared_rows if shared_down else fx.Int32(0),
-            fx.Int32(sn if shared_down else 0),
-            fx.Int32(sk if shared_down else 0),
+    launch_kernel = kernel if use_worker else gemm_task
+    shared_args = (
+        (
+            arg_shared_out,
+            arg_shared_a,
+            arg_shared_b,
+            arg_shared_sa,
+            arg_shared_sb,
+            shared_rows,
+            fx.Int32(sn),
+            fx.Int32(sk),
         )
-        if persistent_workers or shared_down
+        if has_shared
+        else (0,) * 8
+    )
+    launch_args = (
+        kargs + (expert_map_ptr,) + shared_args
+        if use_worker
         else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))
     )
     if cluster_m > 1 or cluster_n > 1:
