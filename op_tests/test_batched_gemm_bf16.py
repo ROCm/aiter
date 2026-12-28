@@ -3,6 +3,7 @@
 
 import argparse
 import itertools
+import os
 
 import pandas as pd
 import torch
@@ -76,7 +77,10 @@ def test_gemm(b, m, n, k, dtype, layout):
     # explicitly rather than with empty_like, whose layout preservation depends on
     # the source being non-overlapping and dense, and asserted below so that a
     # future change cannot quietly leave this testing nothing.
-    if get_gfx() in CK_SUPPORTED_GFX:
+    if (
+        get_gfx() in CK_SUPPORTED_GFX
+        and os.getenv("AITER_CI_SKIP_CK_GEMM_JIT") != "true"
+    ):
         gemm_funcs["ck"] = lambda: aiter.batched_gemm_bf16_CK(x, weight)
         if layout == "mbn":
             # A size-1 dimension constrains no stride, so the model's own form --

@@ -19,7 +19,7 @@ from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import get_cu_num
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
-from ..ops.gemm_op_common import get_padded_m
+from ..ops.gemm_op_common import _ck_gemm_prebuilt, get_padded_m
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
@@ -1006,6 +1006,7 @@ def gen_gemm_a4w4_blockscale_tune_fake_tensors(
 # return Out so callers still get a torch.Tensor.
 @compile_ops(
     "module_gemm_a4w4_blockscale",
+    gen_func=_ck_gemm_prebuilt("module_gemm_a4w4_blockscale"),
     fc_name="gemm_a4w4_blockscale",
     gen_fake=gen_gemm_a4w4_blockscale_fake_tensors,
     develop=True,

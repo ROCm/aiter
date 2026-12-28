@@ -388,18 +388,6 @@ jobs:
           MODEL_LOCK_POLL_INTERVAL: "30"
           MODEL_PROGRESS_INTERVAL: "60"
 
-      - name: Prebuild Kimi-K3 GEMM kernel
-        if: >-
-          matrix.model_name == 'Kimi-K3' &&
-          (matrix.run_on_pr == true || github.event_name != 'pull_request')
-        timeout-minutes: 30
-        run: |
-          docker exec atom_aiter_test bash -euc '
-            MAX_JOBS=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)
-            export MAX_JOBS
-            exec python3 /app/aiter-test/.github/scripts/prebuild_atom_kimi_k3.py
-          '
-
       - name: Run ATOM accuracy test
         if: matrix.run_on_pr == true || github.event_name != 'pull_request'
         timeout-minutes: 90
