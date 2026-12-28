@@ -30,6 +30,10 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .act import sigmoid_f32
+
+# aiter's helpers for operations FlyDSL 0.6.0 has no stable API for: hw_xcc_id (s_getreg HW_REG_XCC_ID),
+# invalidate_l1 (buffer_inv sc0), memrealtime (s_memrealtime) and qsa's hold (an empty side-effecting asm that
+# uses a value; fx has no inline asm and no llvm.fake.use).
 from .communication_ops_utils import hw_xcc_id, invalidate_l1, memrealtime
 from .qsa.sparse_prefill_common import hold
 
@@ -155,8 +159,10 @@ def mkrs(addr, nrec=0x7FFFFFFF):
     hi = rfl(fx.Uint32(v >> 32), fx.Uint32)
     u = (fx.Uint64(hi) << 32) | fx.Uint64(lo)
     base = fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Global, 1), fx.Int64(u))
-    # word 3 0x20000 (DATA_FORMAT 32), not rocdl.make_buffer_ptr's 0x27000: a buffer-load soffset of 0x20000 shares
-    # its SGPR; 0x27000 costs an s_mov and up to two SGPR spills (gfx942 compile-only, every AOT configuration)
+    # Built by hand, not with the stable fx.rocdl.make_buffer_ptr: that one fixes word 3 to 0x27000, this uses
+    # 0x20000 (DATA_FORMAT 32), which a buffer-load soffset of 0x20000 shares as one SGPR; 0x27000 costs an s_mov
+    # and up to two SGPR spills (gfx942 compile-only, every AOT configuration). The BufferDesc address space of the
+    # descriptor pointer is only reachable through fx.rocdl.enum, which is not in fx.rocdl.__all__.
     desc = fx.make_ptr(
         fx.PointerType.get(T.i8, rocdl.enum.TargetAddressSpace.BufferDesc, 1),
         [
@@ -170,6 +176,12 @@ def mkrs(addr, nrec=0x7FFFFFFF):
 
 
 def bld(rs, voff, n=4, aux=0, soff=0):
+    """n dwords at byte voff + soff of the buffer resource rs, with the buffer-intrinsic aux bits aux (SC1, VOL, nt).
+
+    The raw ROCDL raw_ptr_buffer_load (not in fx.rocdl.__all__): the stable fx.rocdl.BufferCopy atoms copy a
+    layout view of a make_buffer_tensor, whose descriptor is make_buffer_ptr's (see mkrs), and these loads are a
+    wave-uniform base plus a per-thread voffset, with no layout form.
+    """
     ty = T.i32 if n == 1 else T.vec(n, T.i32)
     r = rocdl.raw_ptr_buffer_load(
         ty, rs, fx.Int32(voff).ir_value(), fx.Int32(soff).ir_value(), aux
@@ -242,7 +254,8 @@ def sink(vals):
     """Keep pre-touch loads alive: xor them and feed the result to an empty asm statement.
 
     qsa's hold: a register use with side effects, so the loads are waited for here and never dropped (an unused
-    buffer load is dropped even when volatile)."""
+    buffer load is dropped even when volatile). FlyDSL 0.6.0 has no stable operation that keeps an unused value.
+    """
     x = vals[0]
     for v in vals[1:]:
         x = x ^ v
