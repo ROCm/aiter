@@ -1915,6 +1915,7 @@ def flydsl_mha_varlen_fwd(
     return_aux: bool = False,
     strict: bool = False,
     zero_tensors: bool = False,
+    batch_invariant: bool = False,
 ):
     """Varlen forward on gfx942 and gfx950. The autograd entry needs all four CK outputs.
 
@@ -2054,18 +2055,24 @@ def flydsl_mha_varlen_fwd(
         )
     left, right = int(window_size[0]), int(window_size[1])
     sink_size = int(window_size[2]) if len(window_size) > 2 else 0
+    # With bottom-right alignment the first query is at K - Q. A right
+    # bound covering K can still exclude keys when Q is longer than K.
+    right_limit = max_seqlen_q if batch_invariant else max_seqlen_k
     left = -1 if left >= max_seqlen_k else max(left, -1)
-    right = -1 if right >= max_seqlen_k else max(right, -1)
+    right = -1 if right >= right_limit else max(right, -1)
     if causal and (max_seqlen_q != 1 or alibi_slopes is not None):
         right = 0
     if left < 0 or sink_size >= max_seqlen_k:
         sink_size = 0
-    masked = left >= 0 or right >= 0
+    # A local window can normalize to full attention in a shorter batch.
+    # Keep the same mask code and online softmax policy across batches.
+    masked = batch_invariant or left >= 0 or right >= 0
     register_steps = None
     sequence_tiles = True
+    if batch_invariant and not gfx942:
+        return reject("batch invariance requires gfx942")
     if gfx942:
-        # Register prefetch uses signed i32 offsets relative to each KV head.
-        allow_register = (
+        plain = (
             not scale_stride
             and not paged
             and not dropout_p
@@ -2073,6 +2080,15 @@ def flydsl_mha_varlen_fwd(
             and bias is None
             and alibi_slopes is None
             and sink_ptr is None
+            and not sink_size
+        )
+        if batch_invariant and not (
+            plain and in_dtype == torch.bfloat16 and dq == dv == 128
+        ):
+            return reject("batch invariance requires plain BF16 D128 inputs")
+        # Ordinary register prefetch uses signed i32 offsets per KV head.
+        allow_register = (
+            plain
             and cu_seqlens_q_padded is None
             and cu_seqlens_k_padded is None
             and window_size[0] < 0
@@ -2091,6 +2107,7 @@ def flydsl_mha_varlen_fwd(
             allow_register,
             num_heads,
             uneven_q=total_q < batch * max_seqlen_q,
+            batch_invariant=batch_invariant,
         )
         if fp8 and not register_steps:
             # FNUZ is exact in BF16. Apply the separate descales in FP32 after QK and PV.
@@ -2196,9 +2213,14 @@ def flydsl_mha_varlen_fwd(
         kv_load = (
             _varlen_kv_load(k, v, max_seqlen_k, block_n) if try_buffer else "global"
         )
+        if batch_invariant and kv_load == "global":
+            # A large stride or another request can exceed the buffer limit.
+            # Widen the address arithmetic without changing the reduction.
+            kv_load = "global64"
         num_splits = 1
         if (
-            (paged or max_seqlen_q <= 64)
+            not batch_invariant
+            and (paged or max_seqlen_q <= 64)
             and cu_seqlens_q_padded is None
             and not dropout_p
             and bias is None
@@ -2244,7 +2266,11 @@ def flydsl_mha_varlen_fwd(
             register_steps=register_steps,
             sequence_tiles=sequence_tiles,
             relaxed_max=(
-                (register_steps is not None and not fp8 and max_seqlen_k >= 1024)
+                (
+                    register_steps is not None
+                    and not fp8
+                    and (batch_invariant or max_seqlen_k >= 1024)
+                )
                 or (
                     not gfx942
                     and kv_load == "buffer"
@@ -2254,6 +2280,7 @@ def flydsl_mha_varlen_fwd(
             ),
             has_descales=cdna3_descales,
             fp32_bias=fp8 and bias is not None,
+            batch_invariant=batch_invariant,
         )
         pos = bias if bias is not None else alibi_slopes
         o_st = o.stride()
