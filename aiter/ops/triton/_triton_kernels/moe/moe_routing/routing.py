@@ -274,6 +274,10 @@ _combined_routing_fused_repr = make_kernel_repr(
         "BLOCK_A",
         "EQUAL_A",
         "USE_TDM",
+        "PER_EXPERT_SORT",
+        "BLOCK_TOKENS",
+        "BLOCK_EXPERT_TILES",
+        "BLOCK_MAP",
     ],
 )
 
@@ -306,151 +310,129 @@ def _combined_routing_fused(
     BLOCK_A: tl.constexpr,
     EQUAL_A: tl.constexpr,
     USE_TDM: tl.constexpr,
+    PER_EXPERT_SORT: tl.constexpr = False,
+    BLOCK_TOKENS: tl.constexpr = 0,
+    BLOCK_EXPERT_TILES: tl.constexpr = 0,
+    BLOCK_MAP: tl.constexpr = 0,
 ):
+    """Build the histogram and stable routing maps in one launch.
 
-    pid = tl.program_id(0)
+    PER_EXPERT_SORT assigns one program to each expert; the default keeps the
+    small-batch bitmatrix assignment. Expert and tile IDs must fit in 16 bits.
+    Per-expert mode needs power-of-two expert and padded gate counts.
+    """
+    if PER_EXPERT_SORT:
+        n_tokens = shape_bm
+        N_EXPTS: tl.constexpr = N_EXPTS_TOT
+        TOPK: tl.constexpr = N_EXPTS_ACT
+        expert_id = tl.program_id(0)
+        tokens = tl.arange(0, BLOCK_TOKENS)
+        all_gates = tl.arange(0, BLOCK_TOKENS * TOPK)
+        all_experts = tl.load(
+            ExptIndx + all_gates, mask=all_gates < n_tokens * TOPK, other=0
+        )
+        hist = tl.histogram(
+            all_experts.to(tl.int32), N_EXPTS, mask=all_gates < n_tokens * TOPK
+        )
+        experts = tl.arange(0, N_EXPTS)
+        tiles = tl.cdiv(hist, BLOCK_M)
+        token_start = tl.sum(tl.where(experts < expert_id, hist, 0), 0)
+        tile_start = tl.sum(tl.where(experts < expert_id, tiles, 0), 0)
+        n_rows = tl.sum(tl.where(experts == expert_id, hist, 0), 0)
+        n_tiles = tl.cdiv(n_rows, BLOCK_M)
+        tl.store(ExpertHist + expert_id, n_rows)
+        tl.store(TokenStart + expert_id, token_start)
+        tl.store(TileStart + expert_id, tile_start)
 
-    _sum_bitmatrix_rows_fused(
-        Bitmatrix,
-        shape_bm,
-        stride_bm,
-        stride_bn,
-        ExpertHist,
-        N_BLKS_BITMATRIX,
-        BLOCK_M,
-        EVEN_M,
-    )
+        block_ids = tl.arange(0, BLOCK_EXPERT_TILES)
+        # Block-map ABI: (tile << 16) | expert; GEMM decodes the tile with >> 16.
+        tl.store(
+            MDTileInfo + tile_start + block_ids,
+            (block_ids << 16) | expert_id,
+            mask=block_ids < n_tiles,
+        )
+        if expert_id == 0:
+            total_tiles = tl.sum(tiles, 0)
+            tl.store(TokenStart + N_EXPTS, n_tokens * TOPK)
+            tl.store(TileStart + N_EXPTS, total_tiles)
+            map_ids = tl.arange(0, BLOCK_MAP)
+            tl.store(
+                MDTileInfo + map_ids,
+                -1,
+                mask=(map_ids >= total_tiles) & (map_ids < max_num_tiles),
+            )
 
-    tl.debug_barrier()
-
-    if pid != 0 and pid < blocks1a:
-        n_tokens = tl.load(ExpertHist + pid)
-        if n_tokens == 0:
+        if n_rows == 0:
             return
-
-    tile_start = _expt_data_compute_stage1(
-        pid,
-        ExpertHist,
-        N_EXPTS_TOT,
-        TokenStart,
-        TileStart,
-        MDTileInfo,
-        max_num_tiles,
-        n_gates,
-        tile_dim_log2,
-        BLOCK_A,
-        EQUAL_A,
-    )
-
-    if pid < blocks1a:
-        _expt_data_compute_stage2_fused(pid, ExpertHist, tile_start, MDTileInfo)
+        expert_bits = tl.load(
+            Bitmatrix + (expert_id // 32) * stride_bn + tokens * stride_bm,
+            mask=tokens < n_tokens,
+            other=0,
+        )
+        belongs = ((expert_bits >> (expert_id % 32)) & 1) != 0
+        gate_ids = tl.full((BLOCK_TOKENS,), 0, tl.int32)
+        for slot in tl.static_range(TOPK):
+            gate = tokens * TOPK + slot
+            selected = tl.load(ExptIndx + gate, mask=belongs, other=-1)
+            gate_ids = tl.where(selected == expert_id, gate, gate_ids)
+        rank = tl.cumsum(belongs.to(tl.int32), 0) - 1
+        sorted_ids = token_start + rank
+        weights = tl.load(ExptScal + gate_ids, mask=belongs, other=0)
+        tl.store(GatherIndx + sorted_ids, gate_ids, mask=belongs)
+        tl.store(ScatterIndx + gate_ids, sorted_ids, mask=belongs)
+        tl.store(GateScal + sorted_ids, weights, mask=belongs)
     else:
-        _routing_compute_indx_fused(
-            GatherIndx,
-            ScatterIndx,
-            GateScal,
-            ExptScal,
-            ExptIndx,
-            TokenStart,
-            n_gates,
+        pid = tl.program_id(0)
+
+        _sum_bitmatrix_rows_fused(
+            Bitmatrix,
+            shape_bm,
+            stride_bm,
+            stride_bn,
+            ExpertHist,
+            N_BLKS_BITMATRIX,
             BLOCK_M,
             EVEN_M,
-            N_EXPTS_ACT,
-            N_EXPTS_ACT_PAD,
-            USE_TDM,
         )
 
+        tl.debug_barrier()
 
-_combined_routing_decode_repr = make_kernel_repr(
-    "_combined_routing_decode",
-    ["N_EXPTS", "TOPK", "BLOCK_M", "BLOCK_TOKENS", "BLOCK_EXPERT_TILES", "BLOCK_MAP"],
-)
+        if pid != 0 and pid < blocks1a:
+            n_tokens = tl.load(ExpertHist + pid)
+            if n_tokens == 0:
+                return
 
-
-@triton.jit(repr=_combined_routing_decode_repr)
-def _combined_routing_decode(
-    GatherIndx,
-    ScatterIndx,
-    GateScal,
-    ExptScal,
-    ExptIndx,
-    Bitmatrix,
-    stride_bm,
-    stride_bn,
-    n_tokens,
-    ExpertHist,
-    TokenStart,
-    TileStart,
-    MDTileInfo,
-    max_num_tiles,
-    N_EXPTS: tl.constexpr,
-    TOPK: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_TOKENS: tl.constexpr,
-    BLOCK_EXPERT_TILES: tl.constexpr,
-    BLOCK_MAP: tl.constexpr,
-):
-    """Sort top-k gates in stable token order without cross-program dependencies.
-
-    N_EXPTS and BLOCK_TOKENS * TOPK must be powers of two. Expert and tile IDs
-    must each fit in the block map's 16-bit fields.
-    """
-    expert_id = tl.program_id(0)
-    tokens = tl.arange(0, BLOCK_TOKENS)
-    all_gates = tl.arange(0, BLOCK_TOKENS * TOPK)
-    all_experts = tl.load(
-        ExptIndx + all_gates, mask=all_gates < n_tokens * TOPK, other=0
-    )
-    hist = tl.histogram(
-        all_experts.to(tl.int32), N_EXPTS, mask=all_gates < n_tokens * TOPK
-    )
-    experts = tl.arange(0, N_EXPTS)
-    tiles = tl.cdiv(hist, BLOCK_M)
-    token_start = tl.sum(tl.where(experts < expert_id, hist, 0), 0)
-    tile_start = tl.sum(tl.where(experts < expert_id, tiles, 0), 0)
-    n_rows = tl.sum(tl.where(experts == expert_id, hist, 0), 0)
-    n_tiles = tl.cdiv(n_rows, BLOCK_M)
-    tl.store(ExpertHist + expert_id, n_rows)
-    tl.store(TokenStart + expert_id, token_start)
-    tl.store(TileStart + expert_id, tile_start)
-
-    block_ids = tl.arange(0, BLOCK_EXPERT_TILES)
-    # Block-map ABI: (tile << 16) | expert; GEMM decodes the tile with >> 16.
-    tl.store(
-        MDTileInfo + tile_start + block_ids,
-        (block_ids << 16) | expert_id,
-        mask=block_ids < n_tiles,
-    )
-    if expert_id == 0:
-        total_tiles = tl.sum(tiles, 0)
-        tl.store(TokenStart + N_EXPTS, n_tokens * TOPK)
-        tl.store(TileStart + N_EXPTS, total_tiles)
-        map_ids = tl.arange(0, BLOCK_MAP)
-        tl.store(
-            MDTileInfo + map_ids,
-            -1,
-            mask=(map_ids >= total_tiles) & (map_ids < max_num_tiles),
+        tile_start = _expt_data_compute_stage1(
+            pid,
+            ExpertHist,
+            N_EXPTS_TOT,
+            TokenStart,
+            TileStart,
+            MDTileInfo,
+            max_num_tiles,
+            n_gates,
+            tile_dim_log2,
+            BLOCK_A,
+            EQUAL_A,
         )
 
-    if n_rows == 0:
-        return
-    expert_bits = tl.load(
-        Bitmatrix + (expert_id // 32) * stride_bn + tokens * stride_bm,
-        mask=tokens < n_tokens,
-        other=0,
-    )
-    belongs = ((expert_bits >> (expert_id % 32)) & 1) != 0
-    gate_ids = tl.full((BLOCK_TOKENS,), 0, tl.int32)
-    for slot in tl.static_range(TOPK):
-        gate = tokens * TOPK + slot
-        selected = tl.load(ExptIndx + gate, mask=belongs, other=-1)
-        gate_ids = tl.where(selected == expert_id, gate, gate_ids)
-    rank = tl.cumsum(belongs.to(tl.int32), 0) - 1
-    sorted_ids = token_start + rank
-    weights = tl.load(ExptScal + gate_ids, mask=belongs, other=0)
-    tl.store(GatherIndx + sorted_ids, gate_ids, mask=belongs)
-    tl.store(ScatterIndx + gate_ids, sorted_ids, mask=belongs)
-    tl.store(GateScal + sorted_ids, weights, mask=belongs)
+        if pid < blocks1a:
+            _expt_data_compute_stage2_fused(pid, ExpertHist, tile_start, MDTileInfo)
+        else:
+            _routing_compute_indx_fused(
+                GatherIndx,
+                ScatterIndx,
+                GateScal,
+                ExptScal,
+                ExptIndx,
+                TokenStart,
+                n_gates,
+                BLOCK_M,
+                EVEN_M,
+                N_EXPTS_ACT,
+                N_EXPTS_ACT_PAD,
+                USE_TDM,
+            )
 
 
 # -----------------------------------------------------------------------------

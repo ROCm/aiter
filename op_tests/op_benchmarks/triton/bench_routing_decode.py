@@ -1,4 +1,4 @@
-"""Measure public decode routing with rotating CUDA-graph inputs."""
+"""Measure small-batch and decode routing with rotating CUDA-graph inputs."""
 
 import functools
 import importlib
@@ -56,8 +56,8 @@ def main() -> None:
     )
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
-    if args.rounds < 1 or any(batch < 17 or batch > 256 for batch in args.batch):
-        parser.error("Use positive rounds and batch sizes from 17 through 256.")
+    if args.rounds < 1 or any(batch < 1 or batch > 256 for batch in args.batch):
+        parser.error("Use positive rounds and batch sizes from 1 through 256.")
     if get_arch() != "gfx1250":
         logger.warning("Fused decode routing requires gfx1250.")
         return

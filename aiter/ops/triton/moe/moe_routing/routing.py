@@ -6,7 +6,6 @@ import triton
 
 from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _combined_routing,
-    _combined_routing_decode,
     _combined_routing_fused,
     _ep_gate_prep_scan_kernel,
     _ep_scatter_atomic_expt_data_kernel,
@@ -178,29 +177,39 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
     indices = torch.empty((2, n_gates), dtype=torch.uint16, device=device)
     gather, scatter = indices.unbind(0)
     weights = torch.empty(n_gates, dtype=expt_scal.dtype, device=device)
-    raw, padded, block_map, _, _, _ = _compute_expt_data_internal(
-        n_expts, n_gates, block_m, device
+    raw, padded, block_map, blocks1a, block_a, block_m_log2 = (
+        _compute_expt_data_internal(n_expts, n_gates, block_m, device)
     )
-    _combined_routing_decode[(n_expts,)](
+    _combined_routing_fused[(n_expts,)](
         gather,
         scatter,
         weights,
         expt_scal,
         expt_indx,
         bitmatrix.data,
+        n_tokens,
         bitmatrix.data.stride(0),
         bitmatrix.data.stride(1),
-        n_tokens,
+        triton.cdiv(bitmatrix.shape[1], 32),
+        n_gates,
+        block_m,
+        n_tokens % block_m == 0,
+        topk,
+        triton.next_power_of_2(topk),
+        n_expts,
         hist,
         raw,
         padded,
+        blocks1a,
         block_map,
         block_map.numel(),
+        block_m_log2,
+        BLOCK_A=block_a,
+        EQUAL_A=(hist.shape[0] == block_a),
+        USE_TDM=False,
+        PER_EXPERT_SORT=True,
         BLOCK_TOKENS=triton.next_power_of_2(n_tokens),
         BLOCK_EXPERT_TILES=triton.next_power_of_2(triton.cdiv(n_tokens, block_m)),
-        N_EXPTS=n_expts,
-        TOPK=topk,
-        BLOCK_M=block_m,
         BLOCK_MAP=triton.next_power_of_2(block_map.numel()),
         **config,
     )
@@ -265,6 +274,7 @@ def sort_tokens_fused(
         BLOCK_A=BLOCK_A,
         EQUAL_A=(hist.shape[0] == BLOCK_A),  # optimization parameters
         USE_TDM=is_tdm_avail(),
+        PER_EXPERT_SORT=False,
         num_warps=1,
     )
 
