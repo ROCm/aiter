@@ -212,14 +212,14 @@ def test_known_declines_match_path_reason_and_problem():
     assert found is not None and "gfx1201" in found.name
     for other in (replace(clamped, arch="gfx950"), replace(plain, arch="gfx1201")):
         assert known_declines.find("a16w16", other, "no feasible plan") is None
-    bypassed = (
-        "ranking a4w4_situv2[mxmoe_fallback]: the next branch (a tuned row is "
-        "bypassed) is not ported"
+    situv2_ck = (
+        "ranking a4w4_situv2[not mxmoe_fallback, not flydsl_mxfp4]: CK-Tile split-K "
+        "MXFP4 or CK 2-stage SiTUv2 is not ported"
     )
-    for reason in (bypassed, f"the lookup after the sort declines ({bypassed})"):
+    for reason in (situv2_ck, f"the lookup after the sort declines ({situv2_ck})"):
         found = known_declines.find("a4w4", _problem(), reason)
-        assert found is not None and "bypassed tuned row" in found.name
-    assert known_declines.find("a4w4", _problem(), f"{bypassed} (x)") is None
+        assert found is not None and "SiTUv2 on CK-Tile" in found.name
+    assert known_declines.find("a4w4", _problem(), f"{situv2_ck} (x)") is None
 
 
 def test_known_declines_name_the_row_families():

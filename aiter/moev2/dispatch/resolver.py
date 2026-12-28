@@ -470,9 +470,9 @@ def match_row(problem, plans, row):
     """The plan structure that runs tuned `row` for `problem`, or a decline reason
     (str). Where several 2-stage structures run it, the one with the fewest segments:
     a row naming a fused kernel asks for the fused path, and its unfused fallback runs
-    the row where the call cannot run the fused one."""
-    if row.get("flat", AsmMoeMode.SORTED) == AsmMoeMode.POST_REDUCE:
-        return "post-reduction tuned row"
+    the row where the call cannot run the fused one. A 1-stage row runs on the sort
+    of its `flat` mode: `sort.flat` without a host sort, `sort.post_reduce` for the
+    post-reduction kernels, else `sort`."""
     k1 = _owned_kernel(row.get("kernelName1", ""))
     if isinstance(k1, str):
         return k1
@@ -491,15 +491,18 @@ def match_row(problem, plans, row):
         except (TypeError, ValueError):  # legacy raises on the cell
             return f"1-stage row with xbf16={row.get('xbf16')!r}"
         flat = not mode.requires_host_sort
+        post_reduce = mode is AsmMoeMode.POST_REDUCE
         for structure in plans:
             one_stage = _one_stage(structure)
             if (
                 one_stage is not None
                 and one_stage.owns(k1)
                 and getattr(structure[0], "flat", False) == flat
+                and getattr(structure[0], "post_reduce", False) == post_reduce
             ):
                 return structure
-        return f"no segment runs 1-stage {k1}{' (FLAT)' if flat else ''}"
+        sort = " (FLAT)" if flat else " (post-reduction)" if post_reduce else ""
+        return f"no segment runs 1-stage {k1}{sort}"
     if k1 is not None and k1.family == kernel_names.IMPL:
         for structure in plans:
             if len(structure) == 1 and structure[0].owns(k1):

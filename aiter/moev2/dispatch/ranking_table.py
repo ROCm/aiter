@@ -49,7 +49,8 @@ R10. Keep legacy behaviour. Each entry translates one branch of the legacy
     `get_2stage_cfgs` default path 1:1, with its full condition; the comment above the
     entry names that branch. A branch that is not ported is a `legacy=` region, not a
     guess at a structure. `untuned_only=True` marks a legacy branch that also needs
-    `cfg is None` (under AITER_BYPASS_TUNE_CONFIG the kept row skips it).
+    `cfg is None`: under AITER_BYPASS_TUNE_CONFIG the kept row skips it, and the
+    problem lands in the region that holds with its one predicate false.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -273,8 +274,9 @@ RANKING = (
         ],
     ),
     # The same with SiTUv2: the heuristic MXMOE fallback when `_mxmoe_fallback_ok`
-    # holds; else the heuristic FlyDSL fallback; else CK-Tile split-K, or the CK branch
-    # (which has no SiTUv2 instance).
+    # holds and no tuned row is kept (AITER_BYPASS_TUNE_CONFIG); else the heuristic
+    # FlyDSL fallback; else CK-Tile split-K, or the CK branch (which has no SiTUv2
+    # instance).
     Entry(
         "a4w4_situv2",
         match(

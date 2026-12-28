@@ -441,6 +441,13 @@ _A4W4 = (
     *((m, 8192, 256, 512, 10, "Silu", False, "bf16", False, "fp4") for m in (1,)),
     *((m, 4096, 512, 256, 1, "Silu", False, "bf16", False, "fp4") for m in (8,)),
     *((m, 4096, 512, 513, 11, "Silu", False, "bf16", False, "fp4") for m in (4,)),
+    # Post-reduction 1-stage rows (flat 3): sorted into no buffer, the kernel's
+    # reduction writing the output (the caller's one too); with expert_mask.
+    *((8192, 4096, 256, 513, 11, "Silu", False, "bf16", ep, "fp4", _FP4_A)
+      for ep in (False, True)),
+    (8192, 4096, 256, 513, 11, "Silu", False, "bf16", False, "fp4",
+     {**_FP4_A, "variant": "output"}),
+    (16384, 3584, 384, 896, 16, "Situv2", False, "bf16", False, "fp4", _FP4_A),
 )  # fmt: skip
 
 _G1U0 = {"g1u0": True}

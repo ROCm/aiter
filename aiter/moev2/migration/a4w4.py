@@ -17,7 +17,8 @@ or not). The SiTUv2 default without FlyDSL or MXMOE, tuned CK rows on preshuffle
 weights (which the legacy code overrides with its defaults), bias or padding on kernels
 that take none, interleaved gate/up off MXMOE (the other kernels take no gate mode, todo
 5.8) and any other tuned row are declined back to the legacy code. Tuned 1-stage rows
-(all FLAT) run 1-stage ASM `fmoe`; the ones legacy discards, v2 discards too.
+(FLAT or post-reduction) run 1-stage ASM `fmoe`; the ones legacy discards, v2 discards
+too.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -45,7 +46,7 @@ from ..segments.mxfp4 import (
     mxfp4,
 )
 from ..segments.quant import QuantA1, QuantInter
-from ..segments.sort import Sort, SortAux, SortFlat
+from ..segments.sort import Sort, SortAux, SortFlat, SortPostReduce
 from . import local
 
 NAME = "a4w4"
@@ -54,6 +55,7 @@ SEGMENTS = (
     Sort(),
     SortAux(),
     SortFlat(),
+    SortPostReduce(),
     QuantA1(),
     CkGemm1(),
     CktileGemm1(),

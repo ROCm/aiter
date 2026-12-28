@@ -194,12 +194,6 @@ _LEGACY_2STAGE = {
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
     "CK-Tile or CK 2-stage, interleaved gate/up": (_CKTILE, "fused_moe.ck_moe_stage1"),
-    # A bypassed tuned row turns the MXMOE fallback off (AITER_BYPASS_TUNE_CONFIG).
-    "the next branch (a tuned row is bypassed)": (
-        "fused_moe._flydsl_stage1_wrapper",
-        _CKTILE,
-        "fused_moe.ck_moe_stage1",
-    ),
 }
 
 
@@ -990,6 +984,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     import torch
 
     from aiter import dtypes
+    from aiter.moev2.execute.metadata import AsmMoeMode
     from aiter.moev2.segments.asm import fused_moe_1stage
     from aiter.moev2.shapes import get_inter_dim
 
@@ -1026,7 +1021,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
             skip |= {stage1.args[8].data_ptr(), v2_stage1.args[8].data_ptr()}
             block_m = int(stage1.args[10])
             at = {"ids": 4, "weights": 5, "blocks": 6, "num_valid": 7}
-            if stage1.keywords.get("flat"):
+            if not AsmMoeMode(stage1.keywords.get("flat", 0)).requires_host_sort:
                 # The FLAT pass-through: the topk ids and weights, so every tensor whole.
                 at = {}
         elif "block_m" in stage1.keywords:

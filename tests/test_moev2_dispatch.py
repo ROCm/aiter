@@ -633,7 +633,16 @@ def _resolve_with_row(monkeypatch, row):
     "row,reason",
     [
         ({"run_1stage": 1, "kernelName1": "", "kernelName2": ""}, "1-stage"),
-        ({"flat": 3, "kernelName1": "", "kernelName2": ""}, "post-reduction"),
+        (
+            {
+                "run_1stage": 1,
+                "flat": 3,
+                "kernelName1": "fmoe_bf16_pertokenMXfp4_g1u1_silu_prefill_1tg_4w_"
+                "256mx1_128nx1_ps_fp32gate_route",
+                "kernelName2": "",
+            },
+            "(post-reduction)",
+        ),
         (
             {
                 "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x128x128",
@@ -1797,15 +1806,17 @@ def test_a_flat_1stage_row_runs_on_the_flat_pass_through(monkeypatch):
     assert res.plan.structure()[0] == ("sort", "asm.fmoe_1stage")
 
 
-def test_only_the_1stage_fmoe_reads_the_flat_pass_through():
+def test_only_the_1stage_fmoe_reads_the_flat_and_post_reduction_sorts():
     from aiter.moev2.migration import a4w4
 
     plans = resolver.feasible_plans(_a4w4_problem(), a4w4.SEGMENTS)[0]
     names = {tuple(s.name for s in plan) for plan in plans}
-    assert {n for n in names if "sort.flat" in n} == {("sort.flat", "asm.fmoe_1stage")}
+    for sort in ("sort.flat", "sort.post_reduce"):
+        assert {n for n in names if sort in n} == {(sort, "asm.fmoe_1stage")}
     assert {n for n in names if "asm.fmoe_1stage" in n} == {
         ("sort", "asm.fmoe_1stage"),
         ("sort.flat", "asm.fmoe_1stage"),
+        ("sort.post_reduce", "asm.fmoe_1stage"),
     }
 
 
@@ -1820,7 +1831,10 @@ def test_1stage_rows_legacy_cannot_run_as_v2_does_go_back_to_legacy(monkeypatch)
         ({**_ROW_1STAGE, "flat": float("nan")}, "1-stage row with flat=nan"),
         ({**_ROW_1STAGE, "flat": 4}, "1-stage row with flat=4"),
         ({**_ROW_1STAGE, "xbf16": float("nan")}, "1-stage row with xbf16=nan"),
-        ({**_ROW_1STAGE, "flat": 3}, "post-reduction tuned row"),
+        (
+            {**_ROW_1STAGE, "flat": 3},
+            f"no segment runs 1-stage {_ROW_1STAGE['kernelName1']} (post-reduction)",
+        ),
         (
             {**_ROW_1STAGE, "kernelName1": ""},
             "1-stage row with kernelName1=None, kernelName2=nan",
@@ -3123,8 +3137,6 @@ def test_a4w4_defaults_follow_the_legacy_branches(monkeypatch):
 
 
 def test_a4w4_situv2_and_swiglu_defaults_follow_the_legacy_branches(monkeypatch):
-    from aiter.moev2.dispatch import overrides
-
     situv2 = functools.partial(_a4w4_problem, activation=ActivationType.Situv2)
     res = _a4w4_resolve(monkeypatch, situv2(is_shuffled=True))
     assert res.plan.structure()[0] == (
@@ -3141,15 +3153,6 @@ def test_a4w4_situv2_and_swiglu_defaults_follow_the_legacy_branches(monkeypatch)
     assert not (res.metadata.has_bias or res.metadata.stage2_has_bias)
     res = _a4w4_resolve(monkeypatch, situv2(is_shuffled=False))
     assert "CK-Tile split-K MXFP4 or CK 2-stage SiTUv2 is not ported" in res.declined
-    # The legacy MXMOE fallback needs `cfg is None`: a bypassed tuned row skips it.
-    monkeypatch.setattr(overrides, "bypass_tuned", lambda: 1)
-    row = {"block_m": 32, "ksplit": 0, "run_1stage": 0}
-    row.update(
-        kernelName1="flydsl_moe1_afp4_wfp4_bf16_t32x128x256_w2",
-        kernelName2="flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2",
-    )
-    res = _a4w4_resolve(monkeypatch, situv2(is_shuffled=True), row)
-    assert res.plan is None and "a tuned row is bypassed" in res.declined
 
     swiglu = functools.partial(_a4w4_problem, activation=ActivationType.Swiglu)
     res = _a4w4_resolve(monkeypatch, swiglu(is_shuffled=True))
@@ -3167,6 +3170,50 @@ def test_a4w4_situv2_and_swiglu_defaults_follow_the_legacy_branches(monkeypatch)
     assert "post_activation_layout" not in stage1.keywords
     assert res.metadata.has_bias and res.metadata.stage2_has_bias
     assert "routing to CK-Tile (ROCM-25478)" in res.logs[-1][1]
+
+
+def test_a_bypassed_situv2_row_skips_the_mxmoe_fallback_as_legacy(monkeypatch):
+    from aiter.moev2.dispatch import ranking
+    from aiter.moev2.migration import a4w4
+    from aiter.moev2.segments import base
+
+    # The legacy MXMOE fallback needs `cfg is None`: under AITER_BYPASS_TUNE_CONFIG a
+    # kept row sends the call to the next branch.
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    row = {"block_m": 32, "ksplit": 0, "run_1stage": 0}
+    row.update(
+        kernelName1="flydsl_moe1_afp4_wfp4_bf16_t32x128x256_w2",
+        kernelName2="flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2",
+    )
+    args = (64, 7168, 256, 256, 8, dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2)
+    args += (QuantType.per_1x32, True, ActivationType.Situv2, False, 0, 0)
+    situv2 = {
+        "situ_beta": DEFAULT_SITUV2_BETA,
+        "situ_linear_beta": DEFAULT_SITUV2_LINEAR_BETA,
+    }
+    kwargs = {"is_shuffled": True, **situv2}
+    p = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
+    assert ranking.PREDICATES["mxmoe_fallback"](p)
+    _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+    _legacy_and_v2(a4w4, args, kwargs)  # legacy loads its tables
+    monkeypatch.setattr(legacy, "_untuned_flydsl_reported", set())
+    monkeypatch.setattr(base, "_untuned_reported", set())
+    (ref, ref_logs), (v2, v2_logs) = _legacy_and_v2(a4w4, args, kwargs)
+    assert v2 == ref and v2_logs == ref_logs
+    assert v2["stage1"]["fn"] == "fused_moe._flydsl_stage1_wrapper"
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.plan.source == "override"
+    # Without the FlyDSL heuristic (gate/up interleaved on separated weights) the next
+    # branch is CK-Tile split-K or CK.
+    p = _a4w4_problem(
+        activation=ActivationType.Situv2,
+        is_shuffled=True,
+        gate_up_interleave=True,
+        **situv2,
+    )
+    assert ranking.PREDICATES["mxmoe_fallback"](p)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert "CK-Tile split-K MXFP4 or CK 2-stage SiTUv2 is not ported" in res.declined
 
 
 def test_a4w4_tuned_cktile_stage2_rows(monkeypatch):
@@ -4738,9 +4785,93 @@ def test_post_reduction_rows_discarded_for_other_layouts(monkeypatch):
     kn1 = row["kernelName1"].replace("_silu_", "_situv2_")
     res = _a4w4_resolve(monkeypatch, p, {**row, "kernelName1": kn1})
     assert res.declined.endswith("CK 2-stage SiTUv2 is not ported")
-    p = _a4w4_problem(token=8192, shape=shape, is_shuffled=True)
-    res = _a4w4_resolve(monkeypatch, p, row)
-    assert res.plan is None and res.declined == "post-reduction tuned row"
+
+
+def test_post_reduction_rows_run_on_their_sort_as_legacy(monkeypatch):
+    from aiter.moev2.migration import a4w4
+
+    row = {"block_m": 256, "ksplit": 0, "run_1stage": 1, "flat": 3, "kernelName2": ""}
+    kernel = (
+        "fmoe_bf16_pertokenMXfp4_g1u1_{}_prefill_1tg_4w_256mx1_128nx1_ps_fp32gate_route"
+    )
+    situv2 = {
+        "situ_beta": DEFAULT_SITUV2_BETA,
+        "situ_linear_beta": DEFAULT_SITUV2_LINEAR_BETA,
+    }
+    for activation, extra in (
+        (ActivationType.Silu, {}),
+        (ActivationType.Situv2, situv2),
+    ):
+        args = (8192, 7168, 256, 513, 11, dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2)
+        args += (QuantType.per_1x32, True, activation, False, 0, 0)
+        kwargs = {"is_shuffled": True, "opus_weights_shuffled": True, **extra}
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
+        tuned_row = {**row, "kernelName1": kernel.format(activation.name.lower())}
+        _both_read(monkeypatch, ({tuned.exact_key(p): tuned_row}, {}))
+        _legacy_and_v2(a4w4, args, kwargs)  # legacy loads its tables
+        (ref, ref_logs), (v2, v2_logs) = _legacy_and_v2(a4w4, args, kwargs)
+        assert v2 == ref and v2_logs == ref_logs, activation
+        assert v2["run_1stage"] and v2["flat"] == v2["stage1"]["kw"]["flat"] == 3
+        res = resolver.resolve(p, a4w4.SEGMENTS)
+        assert res.plan.structure()[0] == ("sort.post_reduce", "asm.fmoe_1stage")
+    # A 2-stage structure never reads the post-reduction sort.
+    plans = resolver.feasible_plans(p, a4w4.SEGMENTS)[0]
+    assert {
+        tuple(s.name for s in plan)
+        for plan in plans
+        if plan[0].name == "sort.post_reduce"
+    } == {("sort.post_reduce", "asm.fmoe_1stage")}
+
+
+def test_the_post_reduction_sort_hands_on_the_output_to_reduce_into():
+    from aiter.moev2 import hooks
+    from aiter.moev2.execute import executor
+    from aiter.moev2.execute.metadata import AsmMoeMode, MOEMetadata
+    from aiter.moev2.segments.sort import SortPostReduce
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    seen = {}
+
+    def sort(topk_ids, topk_weights, num_experts, model_dim, moebuf_dtype, *args, **kw):
+        seen.update(kw)
+        empty = torch.empty(0, dtype=torch.int32)
+        return empty, empty, empty, empty, kw["output"]
+
+    for output in (None, torch.empty(3, 64, dtype=dtypes.bf16)):
+        c = executor.Call(
+            args={
+                "topk_ids": torch.zeros(3, 2, dtype=torch.int32),
+                "topk_weight": torch.ones(3, 2),
+                "expert_mask": None,
+                "num_local_tokens": None,
+                "moe_sorting_dispatch_policy": 0,
+                "hidden_states": torch.empty(3, 64, dtype=dtypes.bf16),
+                "output": output,
+            },
+            activation=ActivationType.Silu,
+            quant_type=QuantType.per_1x32,
+            gate_mode=GateMode.SEPARATED,
+            block_size_M=None,
+            M=3,
+            topk=2,
+            E=4,
+            model_dim=64,
+            inter_dim=32,
+            isG1U1=True,
+            global_E=4,
+            dtype=dtypes.bf16,
+        )
+        metadata = MOEMetadata(None, None, 256, 0, True, flat=AsmMoeMode.POST_REDUCE)
+        run = executor.Run(c, metadata, None, dtypes.fp4x2, block_size_M=256)
+        seen.clear()
+        with hooks.set_sort_impl(sort):
+            SortPostReduce().execute(run, Params())
+        # Not accumulated into: the reduction overwrites every row, masked ones too.
+        assert seen["accumulate"] is False and seen["output"].shape == (0, 0)
+        assert seen["flat"] == AsmMoeMode.POST_REDUCE
+        out = run.values["sorted"].out
+        assert out.shape == (3, 64) and out.dtype == dtypes.bf16
+        assert output is None or out is output
 
 
 def test_mxfp4_flydsl_rows_discarded_on_weights_not_preshuffled(monkeypatch):
@@ -7327,6 +7458,10 @@ def test_asm_1stage_runs_the_formats_only_a_tuned_row_reaches(monkeypatch):
     one_stage, default_1stage = asm.AsmFmoe1Stage(), ranking.PREDICATES["fmoe_1stage"]
     for arch, keys in asm.FMOE_1STAGE_TUNED_KEYS.items():
         for activation, quant, out, q, _q_w, g1u1, doweight in keys:
+            if quant == QuantType.per_1x32:
+                # Post-reduction rows only, which no tuner lists:
+                # test_post_reduction_rows_run_on_their_sort_as_legacy.
+                continue
             q = dtypes.fp8 if q == "fp8" else q
             p = _fmoe_problem(activation, q, quant, doweight, arch, out, g1u1)
             segments = (

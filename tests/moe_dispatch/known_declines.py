@@ -158,19 +158,12 @@ KNOWN = (
         frozenset({"a4w4"}),
         r"CK-Tile split-K MXFP4 or CK 2-stage SiTUv2 is not ported$",
         lambda p: True,
-        "not ported: SiTUv2 outside FlyDSL and MXMOE (reached without the MXMOE "
-        "fallback: AITER_BYPASS_TUNE_CONFIG, AITER_MXMOE_FALLBACK=0 or a shape it "
-        "rejects); CK has no SiTUv2 instance",
-        triage="port",
-    ),
-    Known(
-        "a bypassed tuned row turns the MXMOE fallback off (1e.2)",
-        frozenset({"a4w4"}),
-        r"the next branch \(a tuned row is bypassed\) is not ported$",
-        lambda p: True,
-        "under AITER_BYPASS_TUNE_CONFIG legacy's MXMOE SiTUv2 fallback needs no tuned "
-        "row, so a kept row sends the call to the next branch; not ported",
-        triage="port",
+        "SiTUv2 past the MXMOE and FlyDSL fallbacks (doweight_stage1, weights not "
+        "preshuffled, gate/up interleaved on separated weights, a shape MXMOE rejects): "
+        "legacy plans CK-Tile split-K or CK 2-stage, which have no SiTUv2 kernel, and "
+        "raises when it runs the plan (CK-Tile: no split-K instance for the "
+        "activation; CK: its module does not build for SiTUv2)",
+        triage="legacy bug",
     ),
     Known(
         "padded keys on rows of kernels without padding (5.10)",
@@ -245,14 +238,6 @@ KNOWN = (
         "Gelu kernel that may not exist (a legacy bug); under AITER_BYPASS_TUNE_CONFIG "
         "legacy runs 2-stage, and v2 still declines the row first",
         triage="legacy bug",
-    ),
-    Known(
-        "post-reduction tuned rows (5.100)",
-        frozenset({"a4w4", "fhmoe"}),
-        r"^post-reduction tuned row$",
-        lambda p: True,
-        "kept gap: v2 has no host sort into an empty buffer and reduce into the output",
-        triage="port",
     ),
     Known(
         "a bf16 clamp off CK and the untuned FlyDSL kernels (5.157)",

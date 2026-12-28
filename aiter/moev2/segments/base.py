@@ -359,8 +359,9 @@ class Segment:
       healthy group (collective); `abort()` frees this rank's state without
       communicating.
 
-    Read off specific segments, not declared here: `flat` (`sort.flat`), and
-    `out_buffer` and `split_out` (stage 1s that write GEMM2's input; `stage.Stage1`).
+    Read off specific segments, not declared here: `flat` (`sort.flat`), `post_reduce`
+    (`sort.post_reduce`), and `out_buffer` and `split_out` (stage 1s that write GEMM2's
+    input; `stage.Stage1`).
     """
 
     name: str = ""
