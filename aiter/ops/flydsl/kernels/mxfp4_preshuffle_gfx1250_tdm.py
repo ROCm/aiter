@@ -35,7 +35,8 @@ from .gemm_common_gfx1250 import (
     situv2_consts,
     workgroup_barrier,
 )
-from .iod.device import launch_rotation, loc_sel, unit_offsets
+from .iod.compact_math import column_plan
+from .iod.device import launch_rotation, loc1_offsets, loc_sel, unit_offsets
 from .kernels_common import ceildiv
 from .mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
@@ -203,6 +204,43 @@ def _pack_bytes_i32(byte_vals):
 assert WN_PER_MX_BLOCK_EP * 16 == EP_SCALE_BLOCK
 
 
+def tdm_wave_groups(num_waves, waves_per_tensor_tdm, tdm_as_in_prologue):
+    """(owner waves of the A / B / A-scale / B-scale loads, TDM_PER): each
+    owner issues TDM_PER rotating loads a stage, the count the pipeline fences
+    wait for."""
+    if tdm_as_in_prologue:
+        # Match the WST rotating-stage assignment. The one-shot A-scale load
+        # is split across all four waves along its K-scale dimension.
+        return [(2,), (0, 1), (0, 1, 2, 3), (3,)], 1
+    groups = [
+        tuple(range(i, i + waves_per_tensor_tdm))
+        for i in range(0, num_waves, waves_per_tensor_tdm)
+    ]
+    return [groups[i % len(groups)] for i in range(4)], (
+        4 * waves_per_tensor_tdm // num_waves
+    )
+
+
+def placed_tdm_counts_fit(num_waves, waves_per_tensor_tdm, tdm_as_in_prologue, n_piece):
+    """Whether placed B keeps the fences' count. Its B and B-scale owners take
+    a k-tile's ``n_piece`` unit boxes in turn; a wave that issues some loads
+    a stage but fewer than TDM_PER would pass a fence with its oldest stage
+    still in flight."""
+    waves, per = tdm_wave_groups(num_waves, waves_per_tensor_tdm, tdm_as_in_prologue)
+    for w in range(num_waves):
+        n = 0
+        for job, wv in enumerate(waves):
+            if w not in wv or (job == 2 and tdm_as_in_prologue):
+                continue
+            if job in (1, 3):
+                n += max(0, -(-(n_piece - wv.index(w)) // len(wv)))
+            else:
+                n += 1
+        if 0 < n < per:
+            return False
+    return True
+
+
 def build_gemm_a8w4_tdm_task(
     *,
     K,
@@ -316,10 +354,10 @@ def build_gemm_a8w4_tdm_task(
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
     - ``b_placed``: ``arg_b`` / ``arg_scale_b`` hold the IOD-placed layout of
-      256 x 128 units (``iod_locality``), and ``arg_loc_phase`` its table: per
-      (expert, 256-column) the column's first local granule on each domain and
-      the granules' page bits. Each unit is a contiguous 16 KiB of B and 1 KiB
-      of scales, so any tile of whole units or of one unit's rows reads it.
+      256 x 128 units (``iod_locality``), each unit's address a function of
+      (expert, 256-column, k-block) (``iod.compact_math``). Each unit is a
+      contiguous 16 KiB of B and 1 KiB of scales, so any tile of whole units
+      or of one unit's rows reads it.
       ``loc_group`` columns come to a domain run.
     - ``loc_sched``: only tags the kernel name (the launcher's schedule).
     """
@@ -476,7 +514,7 @@ def build_gemm_a8w4_tdm_task(
     LOC_KB = tile_k // 128
     LOC_ROWS = min(tile_n, 256) // 16
     if b_placed:
-        assert b_placed == 1
+        assert b_placed in (1, 2)
         assert tile_k % 128 == 0 and tile_n % 32 == 0
         assert tile_n in (256, 512) or 256 % tile_n == 0
         assert not HAS_K_TAIL and K % 128 == 0 and K // 128 <= 64
@@ -1182,21 +1220,33 @@ def build_gemm_a8w4_tdm_task(
         b_off0 = b_outer_row * Kp16
         sb_off0 = (blk_n64 // 32) * SB_OUTER_STRIDE + sb_batch_off
         if const_expr(b_placed):
-            # The table entries of the tile's columns (iod_locality): first
-            # local index on each domain, split flag, B and scale granule bits.
+            # The plans of the tile's columns (iod.compact_math): their
+            # domain, pair base and half, from (expert, column) alone.
             loc_e = (expert < n_experts).select(expert, 0)
             loc_r0 = (blk_n & 255) >> 4
-            loc_tab = fx.recast_iter(i32_ptr, arg_loc_phase)
-            loc_ti = (loc_e * (i32_n >> 8) + (blk_n >> 8)) * LOC_ENTRY
-            loc_ent = [
-                [loc_tab[loc_ti + cp * LOC_ENTRY + i] for i in range_constexpr(10)]
-                for cp in range_constexpr(LOC_NCOL)
-            ]
+            if const_expr(b_placed == 2):
+                loc_tab = fx.recast_iter(i32_ptr, arg_loc_phase)
+                loc_ti = (loc_e * (i32_n >> 8) + (blk_n >> 8)) * LOC_ENTRY
+                loc_ent = [
+                    [loc_tab[loc_ti + cp * LOC_ENTRY + i] for i in range_constexpr(10)]
+                    for cp in range_constexpr(LOC_NCOL)
+                ]
 
-            def loc_unit(cp, a):
-                """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
-                column cp (constexpr) of the tile, k-block a."""
-                return unit_offsets(loc_ent[cp], a)
+                def loc_unit(cp, a):
+                    """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
+                    column cp (constexpr) of the tile, k-block a."""
+                    return loc1_offsets(loc_ent[cp], a)
+
+            else:
+                loc_plans = [
+                    column_plan(loc_e, (blk_n >> 8) + cp, i32_n >> 8, K // 128, loc_sel)
+                    for cp in range_constexpr(LOC_NCOL)
+                ]
+
+                def loc_unit(cp, a):
+                    """Byte offsets in ``arg_b`` / ``arg_scale_b`` of the unit of
+                    column cp (constexpr) of the tile, k-block a."""
+                    return unit_offsets(loc_plans[cp], a, K // 128)
 
         assert num_waves_per_tensor_tdm in (
             1,
@@ -1215,25 +1265,23 @@ def build_gemm_a8w4_tdm_task(
         )
         if const_expr(tdm_as_in_prologue):
             assert num_waves == 4, "As-prologue requires a four-wave workgroup"
-            # Match the WST rotating-stage assignment. The one-shot A-scale load
-            # is split across all four waves along its K-scale dimension.
-            waves = [(2,), (0, 1), (0, 1, 2, 3), (3,)]
-            TDM_PER = 1
-        else:
-            wave_groups = [
-                tuple(range(i, i + num_waves_per_tensor_tdm))
-                for i in range(0, num_waves, num_waves_per_tensor_tdm)
-            ]
-            waves = [wave_groups[i % len(wave_groups)] for i in range(4)]
-            # Number of rotating A/B/A-scale/B-scale loads issued by each wave.
-            TDM_PER = 4 * num_waves_per_tensor_tdm // num_waves
+        waves, TDM_PER = tdm_wave_groups(
+            num_waves, num_waves_per_tensor_tdm, tdm_as_in_prologue
+        )
+        if const_expr(b_placed):
+            assert placed_tdm_counts_fit(
+                num_waves,
+                num_waves_per_tensor_tdm,
+                tdm_as_in_prologue,
+                LOC_NCOL * LOC_KB,
+            ), "placed B: a B / B-scale owner would issue fewer than TDM_PER loads a stage"
         base_i32 = fx.recast_iter(p32_shared, base_ptr)
 
         # Waves in one ``wv`` differ only in which share of the tile they issue,
         # which the atom's own warp distribution decides, so the whole list
         # collapses to one atom: ``wv`` is the smallest unit needing its own code.
         # A placed job (``loc``) has no atom: its tile's global base comes from
-        # the phase table at issue time, so emit builds a one-tile view there.
+        # the unit's address at issue time, so emit builds a one-tile view there.
         Job = namedtuple(
             "Job",
             "atom blk on_i32 lds_off lds_stage lds_row inner outer waves nw "
@@ -1518,27 +1566,12 @@ def build_gemm_a8w4_tdm_task(
 
             def emit_placed(j, base):
                 # k-tile kt's units: LOC_NCOL x LOC_KB pieces the owners take
-                # in turn, each one contiguous box at its column's table address.
+                # in turn, each one contiguous box at its unit's address.
                 n_piece = LOC_NCOL * LOC_KB
-                # The TDM_PER wait counts assume every owner issues the same
-                # number of boxes per stage. With fewer pieces than owners, each
-                # piece is cut into row slices; a narrow tile's scales may have
-                # fewer rows than that needs, and the owners left over re-issue
-                # an identical box (same bytes to the same LDS).
-                n_rows = LOC_ROWS if j.loc == "B" else LOC_ROWS // 2
-                n_slice = min(j.nw // n_piece, n_rows) if j.nw > n_piece else 1
-                n_box = n_piece * n_slice
-                n_round = ceildiv(n_box, j.nw)
+                n_round = ceildiv(n_piece, j.nw)
                 wl = wave - j.waves[0]
                 for i in range_constexpr(n_round):
-                    q = wl + i * j.nw
-                    if const_expr(n_box < j.nw):
-                        q = q - (q // n_box) * n_box
-                    if const_expr(n_slice > 1):
-                        p = q // n_slice
-                        sl = q - p * n_slice
-                    else:
-                        p = q
+                    p = wl + i * j.nw
                     cp = p // LOC_KB
                     kb = p - cp * LOC_KB
                     offs = loc_unit(0, fx.Int32(kt) * LOC_KB + kb)
@@ -1548,18 +1581,15 @@ def build_gemm_a8w4_tdm_task(
                     lds0 = base + j.lds_off + s * j.lds_stage
                     if const_expr(j.loc == "B"):
                         g_ptr = j.g_base + offs[0] + fx.Int64(loc_r0 * 1024)
-                        tile = (LOC_ROWS // n_slice, 1024)
+                        tile = (LOC_ROWS, 1024)
                         lds0 = lds0 + kb * B_KBLOCK + cp * (LOC_ROWS * 1024)
                     else:
                         # 128 B of scales per super-row (two row groups).
                         g_ptr = j.g_base + ((offs[1] + fx.Int64(loc_r0 * 64)) >> 2)
-                        tile = (LOC_ROWS // 2 // n_slice, 32)
+                        tile = (LOC_ROWS // 2, 32)
                         lds0 = lds0 + kb * SB_KBLOCK + cp * (LOC_ROWS // 2 * 32)
-                    if const_expr(n_slice > 1):
-                        g_ptr = g_ptr + fx.Int64(sl * (tile[0] * tile[1]))
-                        lds0 = lds0 + sl * (tile[0] * tile[1])
-                    if const_expr(n_box > j.nw and n_box % j.nw and i == n_round - 1):
-                        if q < n_box:
+                    if const_expr(n_piece % j.nw and i == n_round - 1):
+                        if p < n_piece:
                             issue_box(j, g_ptr, tile, lds0)
                     else:
                         issue_box(j, g_ptr, tile, lds0)
@@ -3514,7 +3544,7 @@ def launch_gemm_a8w4_tdm(
         assert b_placed and persistent_workers % (8 * cluster_n) == 0
         assert LOC_RUN % cluster_n == 0, (tile_n, cluster_n)
     # The cache key follows only this body's globals, not the kernel's below.
-    _ = launch_rotation, domain_tile, loc_sel, unit_offsets
+    _ = launch_rotation, domain_tile, loc_sel, unit_offsets, column_plan, loc1_offsets
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
