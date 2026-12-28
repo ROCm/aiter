@@ -140,3 +140,29 @@ def test_gemm_a16_w16_gated_bias_gate_side(
     )
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
+
+
+@pytest.mark.parametrize(
+    "M,N,K,dtype,bias",
+    [
+        (9763, 28672, 5376, torch.bfloat16, False),
+        (10782, 16384, 2048, torch.float16, True),
+    ],
+)
+def test_gated_packed_swiglu(M, N, K, dtype, bias):
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1151":
+        pytest.skip("Packed SwiGLU is tuned for gfx1151")
+
+    torch.manual_seed(6707)
+    x = torch.randn((M, K), dtype=dtype, device="cuda")
+    w = torch.randn((N, K), dtype=dtype, device="cuda").mul_(K**-0.5)
+    b = torch.randn(N, dtype=dtype, device="cuda") if bias else None
+    for a, weight in [(x, w), (x[:-1], w), (x, w.T.contiguous().T)]:
+        actual = gemm_a16w16_gated(
+            a, weight, dtype, activation="silu", bias=b, gate_first=False
+        )
+        value, gate = F.linear(
+            a.float(), weight.float(), b.float() if bias else None
+        ).chunk(2, -1)
+        expected = (value * F.silu(gate)).to(dtype)
+        torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)

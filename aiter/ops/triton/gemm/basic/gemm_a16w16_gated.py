@@ -7,6 +7,7 @@ import triton
 from aiter.ops.triton._triton_kernels.common.activation import _get_activation_from_str
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16_gated import (
     _gemm_a16_w16_gated_kernel,
+    _gemm_a16_w16_packed_swiglu_kernel,
     _get_config,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
@@ -40,7 +41,9 @@ def gemm_a16w16_gated(
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N//2).
         config (Optional[dict]): Kernel tuning parameters (BLOCK_SIZE_M, BLOCK_SIZE_N,
-            BLOCK_SIZE_K, GROUP_SIZE_M).
+            BLOCK_SIZE_K, GROUP_SIZE_M). On gfx1151 an optional PACKED_DOT
+            entry selects a contiguous SwiGLU tile for a matching M, dtype
+            and bias with gate_first=False. Other calls use the ordinary tile.
         activation (Optional[str]): Activation function applied to gate ("gelu", "gelu_tanh",
             "silu", "silu_exp2", "relu").
         bias (Optional[torch.Tensor]): Bias vector with shape (N,), added to both halves
@@ -76,6 +79,38 @@ def gemm_a16w16_gated(
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
+    # A shape file may offer a packed tile alongside the ordinary launch.
+    # Keep the latter for other dtypes, layouts and gate conventions.
+    if "PACKED_DOT" in config:
+        config = config.copy()
+        packed = config.pop("PACKED_DOT")
+        if (
+            M == packed["M"]
+            and activation == "silu"
+            and not gate_first
+            and x.dtype == w.dtype == y.dtype == getattr(torch, packed["dtype"])
+            and (bias is not None) == packed["bias"]
+            and (bias is None or bias.dtype == x.dtype)
+            and x.is_contiguous()
+            and w.T.is_contiguous()
+            and y.is_contiguous()
+            and K % packed["tile"]["BLOCK_SIZE_K"] == 0
+            and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+            == "gfx1151"
+        ):
+            _gemm_a16_w16_packed_swiglu_kernel[grid](
+                x,
+                w,
+                bias,
+                y,
+                M,
+                N,
+                K,
+                activation=_get_activation_from_str(activation),
+                **packed["tile"],
+            )
+            return y
+
     _gemm_a16_w16_gated_kernel[grid](
         x,
         w,

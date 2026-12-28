@@ -166,6 +166,70 @@ def _gemm_a16_w16_gated_kernel(
     tl.store(c_ptrs, c, mask=c_mask)
 
 
+_packed_swiglu_repr = make_kernel_repr(
+    "_gemm_a16_w16_packed_swiglu_kernel",
+    [
+        "BLOCK_SIZE_M",
+        "BLOCK_SIZE_N",
+        "BLOCK_SIZE_K",
+        "GROUP_SIZE_M",
+        "activation",
+        "num_warps",
+        "num_stages",
+        "waves_per_eu",
+        "matrix_instr_nonkdim",
+    ],
+)
+
+
+@triton.jit(repr=_packed_swiglu_repr)
+def _gemm_a16_w16_packed_swiglu_kernel(
+    x,
+    weight,
+    bias,
+    out,
+    M,
+    N,
+    K,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    activation: tl.constexpr,
+):
+    """Contiguous [value, gate] projections with a full K tile at every step."""
+    pid_m, pid_n = pid_grid(
+        tl.program_id(0),
+        tl.cdiv(M, BLOCK_SIZE_M),
+        tl.cdiv(N, BLOCK_SIZE_N),
+        GROUP_SIZE_M=GROUP_SIZE_M,
+    )
+    half: tl.constexpr = BLOCK_SIZE_N // 2
+    rows = pid_m.to(tl.int64) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    cols = tl.arange(0, BLOCK_SIZE_N)
+    # Load corresponding columns from both halves into one dot accumulator.
+    start = pid_n.to(tl.int64) * half
+    bn = (start + cols % half) % (N // 2) + (cols // half) * (N // 2)
+    rk = tl.arange(0, BLOCK_SIZE_K)
+    xp = x + (rows % M)[:, None] * K + rk[None, :]
+    wp = weight + bn[None, :] * K + rk[:, None]
+    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), tl.float32)
+    for _ in tl.range(0, K // BLOCK_SIZE_K, num_stages=2):
+        acc = tl.dot(tl.load(xp), tl.load(wp), acc=acc)
+        xp += BLOCK_SIZE_K
+        wp += BLOCK_SIZE_K
+
+    if bias is not None:
+        acc += tl.load(bias + bn).to(tl.float32)[None, :]
+    value, gate = tl.split(
+        tl.permute(tl.reshape(acc, (BLOCK_SIZE_M, 2, half)), (0, 2, 1))
+    )
+    col = start + tl.arange(0, half)
+    ptr = out + rows[:, None] * (N // 2) + col[None, :]
+    mask = (rows[:, None] < M) & (col[None, :] < N // 2)
+    tl.store(ptr, value * activation(gate), mask=mask)
+
+
 def _get_config(
     M: int,
     N: int,

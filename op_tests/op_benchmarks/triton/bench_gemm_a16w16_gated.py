@@ -37,8 +37,8 @@ def bench_gemm_fn(
     activation: str | None = None,
     bias: bool = False,
     gate_first: bool = True,
+    c_dtype: torch.dtype = torch.bfloat16,
 ):
-    c_dtype = torch.bfloat16
 
     def _p_gen():
         # Give every rotating buffer its own bias, like the other operands.
@@ -118,6 +118,7 @@ def run_model_benchmark(args):
             activation=args.activation,
             bias=args.bias,
             gate_first=args.gate_first,
+            c_dtype=getattr(torch, args.dtype),
         )
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
@@ -143,6 +144,7 @@ def run_shape_benchmark(args):
             activation=args.activation,
             bias=args.bias,
             gate_first=args.gate_first,
+            c_dtype=getattr(torch, args.dtype),
         )
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
@@ -151,6 +153,7 @@ def run_shape_benchmark(args):
 def parse_args(args=None):
     parser = get_parser(kernel_name="A16W16 Gated GEMM")
     parser = add_argparse_ff(parser)
+    parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     parser.add_argument(
         "--activation",
         type=str,

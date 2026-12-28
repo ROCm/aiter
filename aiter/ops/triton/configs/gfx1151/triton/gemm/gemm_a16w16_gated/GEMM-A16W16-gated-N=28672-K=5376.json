@@ -1,0 +1,29 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_GEQ_2048": {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 1,
+        "matrix_instr_nonkdim": 16,
+        "cache_modifier": null,
+        "PACKED_DOT": {
+            "M": 9763,
+            "dtype": "bfloat16",
+            "bias": false,
+            "tile": {
+                "BLOCK_SIZE_M": 128,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 64,
+                "GROUP_SIZE_M": 16,
+                "num_warps": 4,
+                "num_stages": 2,
+                "waves_per_eu": 1,
+                "matrix_instr_nonkdim": 16
+            }
+        }
+    }
+}
