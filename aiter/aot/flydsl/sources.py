@@ -253,6 +253,25 @@ AOT_CACHES = {
             "kernels/tensor_shim.py",
         ),
     },
+    "gemm_a16w16_main_gluon_band_gfx1250": {
+        "sources": (
+            "kernels/gemm_a16w16_main_gluon_band_gfx1250.py",
+            "kernels/main_gluon_band_configs_r47.py",
+            "kernels/main_gluon_band_body_20b2b93460cf9faf.py",
+            "kernels/main_gluon_band_body_2e58919d6a49a895.py",
+            "kernels/main_gluon_band_body_3af7ad34d51e5715.py",
+            "kernels/main_gluon_band_body_52523a4389e41972.py",
+            "kernels/main_gluon_band_body_5e38c0ac4ac1ce24.py",
+            "kernels/main_gluon_band_body_6994b2bb8f24aa72.py",
+            "kernels/main_gluon_band_body_90ef8906111c5d36.py",
+            "kernels/main_gluon_band_body_92c91d13b43bfb56.py",
+            "kernels/main_gluon_band_body_9523765dcc630f32.py",
+            "kernels/main_gluon_band_body_ab38f2167ec3a014.py",
+            "kernels/main_gluon_band_body_da353a0a42fddbc1.py",
+            "kernels/main_gluon_band_body_f88a1cf842298a8e.py",
+            "kernels/tensor_shim.py",
+        ),
+    },
     "gemm_a16w16_main_gluon_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_main_gluon_gfx1250.py",
