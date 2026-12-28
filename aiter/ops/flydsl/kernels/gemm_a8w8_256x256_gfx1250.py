@@ -58,6 +58,9 @@ def _sa_panel_stages(num_buffers, kpair, persistent_n_tiles, k_tiles_class, tile
     return 4 if k_tiles_class >= 2 else 1
 
 
+GATE_UP_BLOCK = 64  # rows of gate, then of up, in the B of a ``swiglu_limit`` build
+
+
 @flyc.jit
 def launch_gemm_a8w8_256x256(
     arg_c: fx.Pointer,
@@ -102,6 +105,7 @@ def launch_gemm_a8w8_256x256(
     split_fence: Constexpr[bool] = False,
     wave_order: Constexpr[int] = 0,
     n_major: Constexpr[bool] = False,
+    swiglu_limit: Constexpr[float] = 0.0,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -118,6 +122,10 @@ def launch_gemm_a8w8_256x256(
     epilogue. ``arg_c`` is then the e4m3 C (same layout and ``ldc``) and
     ``arg_out`` the row-major ``[M, ldc // 32]`` e8m0 scale, bit-matching ATOM
     ``quantize_fp8`` of the bf16 output.
+    ``swiglu_limit`` > 0 (with ``fuse_quant_out``, tile_n 256): B's rows are gate and
+    up in alternating blocks of ``GATE_UP_BLOCK``, and the epilogue quantizes
+    gate * sigmoid(1.702 gate) * (up + 1), gate clamped above and up on both sides,
+    so C and its scale are ``[M, N/2]`` and ``[M, N/64]`` (``ldc`` is C's).
     ``split_fence``: a steady refill waits only for the slot it overwrites to be
     read out, and a second barrier then publishes the next slot's data, so the
     refill no longer waits for the previous refill to land.
@@ -300,6 +308,9 @@ def launch_gemm_a8w8_256x256(
     assert not fuse_quant_out or (
         wmma_n_rep % 2 == 0 and tile_n % 32 == 0
     ), "fuse_quant_out needs an even wmma_n_rep"
+    assert not swiglu_limit or (
+        fuse_quant_out and warp_tile_n == 2 * GATE_UP_BLOCK and swiglu_limit > 0
+    ), "swiglu_limit needs fuse_quant_out and a gate and an up block a wave"
     if fuse_quant_out:
         ARENA_B = max(ARENA_B, tile_m * C8_ROW + tile_m * (tile_n // 32))
     # The compile target, not the host: AOT cross-compiles these gfx1250
@@ -384,6 +395,7 @@ def launch_gemm_a8w8_256x256(
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_mbn" if batched else "")
         + ("_fq" if fuse_quant_out else "")
+        + ("_swiglu" if swiglu_limit else "")
         + ("_rn" if ragged_n else "")
         + (f"_pf{l2_prefetch}" if l2_prefetch else "")
         + ("_sf" if split_fence else "")
@@ -2171,25 +2183,49 @@ def launch_gemm_a8w8_256x256(
             )
             from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
+            from .act import swiglu_mul_batch
+
+            # Columns of the tile that C keeps: half of them behind a gate/up pair.
+            halved = 2 if const_expr(swiglu_limit) else 1
+            c_tile_n = tile_n // halved
+            pairs = wmma_n_rep // 2 // halved  # 32-column groups a wave
             s8 = fx.recast_iter(fx.Int8, arg_out)
             lds8 = fx.recast_iter(fx.Int8, base_ptr)
             gC8_base = fx.recast_iter(
                 fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
             )
-            GN = tile_n // 32
+            GN = c_tile_n // 32
             S8_OFF = tile_m * C8_ROW
             v2i32_ty = T.vec(2, T.i32)
             srow = ldc64 // 32  # scale row stride: one byte per 32 C columns
-            c8_off = blk_m64 * ldc64 + blk_n64
-            sbase_blk = blk_n64 // 32
+            c8_off = blk_m64 * ldc64 + blk_n64 // halved
+            sbase_blk = blk_n64 // (32 * halved)
             if const_expr(batched):
                 c8_off = c8_off + bat * n64
                 sbase_blk = sbase_blk + bat * (n64 // 32)
             for wm in range_constexpr(wmma_m_rep):
                 row_rel = wmb + wm * 16 + lane16
-                for wp in range_constexpr(wmma_n_rep // 2):
+                for wp in range_constexpr(pairs):
                     h0 = accs[wm * wmma_n_rep + 2 * wp].to(oc).to(fx.Float32)
                     h1 = accs[wm * wmma_n_rep + 2 * wp + 1].to(oc).to(fx.Float32)
+                    if const_expr(swiglu_limit):
+                        # The up block's columns sit in the same lanes, half a wave's
+                        # tile on. Rounded to bf16 where the two launches store it.
+                        up = wm * wmma_n_rep + 2 * pairs + 2 * wp
+                        u0 = accs[up].to(oc).to(fx.Float32)
+                        u1 = accs[up + 1].to(oc).to(fx.Float32)
+                        both = swiglu_mul_batch(
+                            [h[t] for h in (h0, h1) for t in range_constexpr(8)],
+                            [u[t] for u in (u0, u1) for t in range_constexpr(8)],
+                            fx.Float32(-swiglu_limit),
+                            exact=True,
+                        )
+                        h0, h1 = (
+                            Vec.from_elements(both[at : at + 8], fx.Float32)
+                            .to(oc)
+                            .to(fx.Float32)
+                            for at in (0, 8)
+                        )
                     amax = abs(h0[0])
                     for t in range_constexpr(1, 8):
                         amax = fx.maxnumf(amax, abs(h0[t]))
@@ -2209,7 +2245,7 @@ def launch_gemm_a8w8_256x256(
                     p1 = emit_cvt_scalef32_pk8_fp8_f32(
                         h1.ir_value(), scale_f32, v2i32_ty=v2i32_ty, rocdl=rocdl
                     )
-                    gcol = fx.Int64(wnb + wp * 32)
+                    gcol = fx.Int64(wnb // halved + wp * 32)
                     # e4m3 bytes go through LDS so the global write is the
                     # tile's coalesced TDM store.
                     l_off = fx.Int64(row_rel) * C8_ROW + gcol + fx.Int64(kgrp * 8)
@@ -2245,7 +2281,7 @@ def launch_gemm_a8w8_256x256(
                         ),
                     )
             C8_TILE = (tile_m, C8_ROW)
-            gtC8 = _gv(gC8_base, c8_off, (mn_oob, tile_n), (ldc64, 1))
+            gtC8 = _gv(gC8_base, c8_off, (mn_oob, c_tile_n), (ldc64, 1))
             atomC8, coordC8 = fx.rocdl.cdna5.make_tiled_tdm_atom(
                 fx.rocdl.TensorStore(),
                 gtC8,
