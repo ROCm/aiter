@@ -47,11 +47,16 @@ selected, and states the test configuration and results it read.
   changing the JIT cache key. (K10)
 - **The squash text**: it lies or tells history. A squash merge writes the PR title (or
   the one commit's title) and the commit messages to main, so status, review history,
-  `[skip ci]`, and claims false at head land on main. (K1)
+  `[skip ci]`, and claims false at head land on main. The `## PR Self-Review` section is
+  the PR Self-Review check's (its revision line, its answers); that check reports it, so
+  it is no K1 finding. (K1)
 - **Tests**: they guard nothing. A new guard, dispatch branch or kernel variant that no
-  test fails without; a reference implementation that is a twin of the kernel, or runs
-  at a different precision than it; a tolerance loosened with no reason; a test that logs
-  its verdict instead of asserting it. (K4; whether it ran at this head is K5)
+  test fails without, on a path a user or caller reaches, where the finding names what
+  would go wrong unnoticed without the test; a reference implementation that is a twin of
+  the kernel, or runs at a different precision than it; a tolerance loosened with no
+  reason; a test that logs its verdict instead of asserting it. A term that is dead or
+  repeats another check is no test finding: it is one only where that is itself a bug
+  (K11). (K4; whether it ran at this head is K5)
 - **Test placement**: a test sits where CI does not run it. CI runs `op_tests/test_*.py`
   and `tests/test_*.py` at the top level, `op_tests/triton_tests/**`, and the files
   `.github/scripts/split_tests.sh` lists from other subdirectories (`op_tests/flydsl_tests/`
@@ -85,7 +90,9 @@ selected, and states the test configuration and results it read.
   are for this head, or when the commits since do not touch the path they measure. The
   PR's own numbers -- accuracy, latency, TFLOPS -- are the author's report of a run, not a
   run you read: cite them as author-reported, at the SHA they name. A performance claim
-  compares base and head on the same GPU with the same shapes and settings. (K5)
+  compares base and head on the same GPU with the same shapes and settings. GPU runs that
+  wait for approval (`action_required`: heavy CI starts after a non-author approval) are
+  not run yet: that is the PR's state, said once, and no finding asks for them. (K5)
 - Severity: **Important** (🔴/⚠️) is a defect, or a break of a rule above or of a
   `review-pr` rule whose title is marked 🔴 or ⚠️, this PR brings in; a rule's own 📝
   case, or a cost only estimated or an intent asked about with nothing at its line, is
