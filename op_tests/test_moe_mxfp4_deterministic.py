@@ -292,7 +292,7 @@ def test_deterministic_zero_routing_weights(M):
 
 @_SKIP
 @pytest.mark.parametrize("expert", [32, 64, 2**31 - 1])
-@pytest.mark.parametrize("M", [1, 64, 300])
+@pytest.mark.parametrize("M", [1, 64, 300, 2049])  # 2049: the 128-row tile
 def test_deterministic_out_of_range_experts_are_dropped(M, expert, monkeypatch):
     """The sort leaves out expert ids of E and above, so their routes are never
     written: they must give the bits of a dropped route (-1), whatever the memory
@@ -317,7 +317,7 @@ def test_deterministic_out_of_range_experts_are_dropped(M, expert, monkeypatch):
 def test_reduction_skips_dropped_routes(use_mask):
     """The stage-2 reduction with skip_dropped leaves out slots whose topk_ids
     are -1 or, with route_experts, at or above it, whose rows are never written
-    (NaN here), also -1 together with the expert-parallel mask."""
+    (NaN here), also together with the expert-parallel mask."""
     from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
 
     token, topk, model_dim, E = 64, 4, 512, 8
@@ -325,8 +325,7 @@ def test_reduction_skips_dropped_routes(use_mask):
     topk_ids = torch.randint(0, E, (token, topk), generator=gen, device="cuda")
     topk_ids[::2, 1:] = -1
     topk_ids[1::4, 0] = -1
-    if not use_mask:  # The mask is read at the id, so it takes only ids below E.
-        topk_ids[3::4, 1:] = torch.tensor([E, 2 * E, 2**31 - 1], device="cuda")
+    topk_ids[3::4, 1:] = torch.tensor([E, 2 * E, 2**31 - 1], device="cuda")
     topk_ids = topk_ids.to(dtypes.i32)
     # Small integers, so every sum is exact in bf16.
     target = torch.randint(
@@ -336,7 +335,7 @@ def test_reduction_skips_dropped_routes(use_mask):
     target[~keep.view(-1)] = float("nan")
     expert_mask = torch.tensor([1, 0] * (E // 2), dtype=dtypes.i32, device="cuda")
     if use_mask:
-        keep &= expert_mask[topk_ids.clamp(min=0).long()] != 0
+        keep &= expert_mask[topk_ids.clamp(0, E - 1).long()] != 0
     ref = torch.where(keep[..., None], target.view(token, topk, model_dim).float(), 0)
     out = torch.empty((token, model_dim), dtype=dtypes.bf16, device="cuda")
     _run_moe_reduction(
@@ -351,6 +350,82 @@ def test_reduction_skips_dropped_routes(use_mask):
         route_experts=E,
     )
     assert torch.equal(out, ref.sum(1).to(dtypes.bf16))
+
+
+@_SKIP
+@pytest.mark.parametrize("b_dtype", ["fp4", "int4"])
+def test_a16w_stage2_drops_out_of_range_experts(b_dtype, monkeypatch):
+    """With skip_dropped_routes, the a16w-mix (bf16 activation) stage 2 in reduce
+    mode gives a route with an expert id of E and above the bits of a dropped
+    route (-1), whatever its scratch held before."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+
+    token, topk, model_dim, inter_dim, E, tile_m = 33, 4, 256, 384, 8, 32
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    w2 = torch.randint(
+        0,
+        256,
+        (E, model_dim, inter_dim // 2),
+        generator=gen,
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    if b_dtype == "fp4":  # e8m0 127 is a scale of 1
+        w2_scale = torch.full(
+            (E * model_dim, inter_dim // 32), 127, dtype=torch.uint8, device="cuda"
+        )
+        w2_scale = shuffle_scale_a16w4(w2_scale, E, False)
+    else:
+        w2_scale = torch.ones(
+            (E, inter_dim // 64, model_dim, 2), dtype=dtypes.bf16, device="cuda"
+        )
+    scores = torch.rand((token, E), generator=gen, device="cuda")
+    topk_ids = scores.topk(topk, dim=-1).indices.to(dtypes.i32)  # distinct per token
+    topk_weights = torch.rand((token, topk), generator=gen, device="cuda")
+    empty = torch.empty
+
+    def nan_empty(*args, **kwargs):
+        out = empty(*args, **kwargs)
+        return out.fill_(torch.nan) if out.is_floating_point() else out
+
+    def run(expert):
+        ids = topk_ids.clone()
+        ids[::3, 1:] = expert
+        sorted_ids, sorted_weights, sorted_experts, num_valid, _ = (
+            fused_moe_module.moe_sorting(
+                ids, topk_weights, E, model_dim, dtypes.bf16, tile_m
+            )
+        )
+        rows = sorted_experts.numel() * tile_m
+        inter = torch.ones((rows, inter_dim), dtype=dtypes.bf16, device="cuda")
+        out = torch.zeros((token, model_dim), dtype=dtypes.bf16, device="cuda")
+        with monkeypatch.context() as m:
+            m.setattr(torch, "empty", nan_empty)
+            flydsl_moe_stage2(
+                inter,
+                w2,
+                sorted_ids,
+                sorted_experts,
+                num_valid,
+                out,
+                topk,
+                tile_m=tile_m,
+                tile_n=256,
+                tile_k=128,
+                a_dtype="bf16",
+                b_dtype=b_dtype,
+                mode="reduce",
+                w2_scale=w2_scale,
+                sorted_weights=sorted_weights,
+                topk_ids=ids,
+                skip_dropped_routes=True,
+            )
+        return out
+
+    want = run(-1)
+    assert torch.isfinite(want).all() and want.any()
+    for expert in (E, 2 * E, 2**31 - 1):
+        assert torch.equal(run(expert), want)
 
 
 @_SKIP
@@ -410,6 +485,8 @@ def test_deterministic_rejects_unsupported():
     for block_m in (64, 128):
         with pytest.raises(NotImplementedError, match=f"block_size_M={block_m} "):
             call(block_size_M=block_m)
+    for unset in (0, -1):
+        assert torch.equal(call(block_size_M=unset), call())
     with pytest.raises(NotImplementedError, match="stage-2 activation dtype"):
         call(quant_dtype_a2=dtypes.fp4x2)
     with pytest.raises(NotImplementedError, match="hidden padding"):

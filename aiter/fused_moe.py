@@ -491,7 +491,9 @@ def fused_moe(
     activation dtype by token count, which would make a token's result depend on
     its batch, the caller chooses one activation dtype with ``quant_dtype_a``:
     today ``dtypes.fp8`` (MXFP8, the precision the default uses from 256
-    tokens).
+    tokens). Routes with an expert id outside ``[0, experts)`` are dropped, except
+    with the CK sort (``AITER_USE_CK_MOE_SORTING=1``), where an id above the expert
+    count can change another token's result.
 
     FP8 weights with one scale per 128x128 block (``QuantType.per_128x128`` /
     ``per_1x128``) or per output channel (``QuantType.per_Token``, PTPC),
@@ -3808,8 +3810,9 @@ def _deterministic_metadata(
             kernelName=kn2,
             inter_dim_pad=intermediate_pad,
             model_dim_pad=hidden_pad,
-            # The sort leaves out dropped routes (topk_ids -1), so their rows of
-            # the per-slot output are never written; the reduction skips them.
+            # The sort leaves out dropped routes (topk_ids -1, or at or above the
+            # expert count), so their rows of the per-slot output are never written;
+            # the reduction skips them.
             skip_dropped_routes=True,
         ),
         block_m,
