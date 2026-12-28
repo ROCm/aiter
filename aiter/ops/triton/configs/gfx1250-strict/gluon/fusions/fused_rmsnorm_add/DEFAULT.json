@@ -1,0 +1,8 @@
+{
+    "any": {
+        "BLOCK_M": 1,
+        "WARPS_N": 4,
+        "USE_TDM": true,
+        "WARPS_N_REG": 32
+    }
+}
