@@ -417,17 +417,17 @@ def test_op(
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
 
 
-# Qwen3.5 GEMM1 (N 1024, K 2048, 256 experts, top-8): m 2048 routes to block_m 64
-# (WARPS_M layout) and m 4096 to block_m 128 (WARPS_M + NPAIR layout).
-@pytest.mark.parametrize("m", [2048, 4096])
+# Qwen3.5 GEMM1 (N 1024, K 2048, top-8): 128 experts route 1024 tokens to block_m 64
+# (WARPS_M layout) and 64 experts to block_m 128 (WARPS_M + NPAIR layout).
+@pytest.mark.parametrize("n_expts_tot", [128, 64])
 @pytest.mark.parametrize("act_dtype_str", ["float8_e4m3fn", "mxfloat8_e4m3fn"])
 @pytest.mark.parametrize("preshuffled", [False, True])
 @pytest.mark.parametrize("do_gather", [False, True])
-def test_op_warp_layouts(m, act_dtype_str, preshuffled, do_gather):
+def test_op_warp_layouts(n_expts_tot, act_dtype_str, preshuffled, do_gather):
     if get_arch() not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("The WARPS_M and NPAIR layouts are in the gfx1250 Gluon kernel.")
     test_op(
-        m,
+        1024,
         1024,
         2048,
         do_gather,
@@ -438,7 +438,7 @@ def test_op_warp_layouts(m, act_dtype_str, preshuffled, do_gather):
         True,
         preshuffled,
         "gluon",
-        256,
+        n_expts_tot,
         8,
         act_dtype_str,
         True,
