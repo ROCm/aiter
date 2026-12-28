@@ -23,8 +23,12 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 5,
         "num_warps": 1,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_4": {
         "BLOCK_M": 16,
@@ -32,8 +36,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 4,
         "num_warps": 1,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_8": {
         "BLOCK_M": 16,
@@ -41,8 +49,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 4,
         "num_warps": 2,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_16": {
         "BLOCK_M": 16,
@@ -50,8 +62,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 4,
         "num_warps": 1,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_32": {
         "BLOCK_M": 16,
@@ -59,8 +75,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 4,
         "num_warps": 1,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_64": {
         "BLOCK_M": 16,
@@ -68,8 +88,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 5,
         "num_warps": 2,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_128": {
         "BLOCK_M": 16,
@@ -77,8 +101,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 6,
         "num_warps": 2,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_192": {
         "BLOCK_M": 16,
@@ -86,8 +114,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 5,
         "num_warps": 2,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_256": {
         "BLOCK_M": 16,
@@ -104,8 +136,12 @@
         "BLOCK_K": 512,
         "NUM_BUFFERS": 5,
         "num_warps": 2,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_1024": {
         "BLOCK_M": 16,
@@ -113,8 +149,12 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 8,
         "num_warps": 2,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_2048": {
         "BLOCK_M": 32,
@@ -122,8 +162,12 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 6,
         "num_warps": 4,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 1
+        "waves_per_eu": 1,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_4096": {
         "BLOCK_M": 64,
@@ -131,8 +175,12 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 5,
         "num_warps": 4,
-        "kernel_type": "compute_bound",
-        "waves_per_eu": 0
+        "waves_per_eu": 0,
+        "READ_AHEAD": 1,
+        "REGISTER_STORE": 0,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_8192": {
         "BLOCK_M": 128,
@@ -140,9 +188,12 @@
         "BLOCK_K": 64,
         "NUM_BUFFERS": 4,
         "num_warps": 4,
-        "kernel_type": "compute_bound",
         "waves_per_eu": 0,
-        "REGISTER_STORE": 2
+        "REGISTER_STORE": 2,
+        "READ_AHEAD": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_16384": {
         "BLOCK_M": 128,
@@ -150,9 +201,12 @@
         "BLOCK_K": 64,
         "NUM_BUFFERS": 4,
         "num_warps": 4,
-        "kernel_type": "compute_bound",
         "waves_per_eu": 0,
-        "REGISTER_STORE": 2
+        "REGISTER_STORE": 2,
+        "READ_AHEAD": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "M_LEQ_32768": {
         "BLOCK_M": 128,
@@ -160,9 +214,12 @@
         "BLOCK_K": 64,
         "NUM_BUFFERS": 4,
         "num_warps": 4,
-        "kernel_type": "compute_bound",
         "waves_per_eu": 0,
-        "REGISTER_STORE": 2
+        "REGISTER_STORE": 2,
+        "READ_AHEAD": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "any": {
         "BLOCK_M": 64,
@@ -170,7 +227,11 @@
         "BLOCK_K": 256,
         "NUM_BUFFERS": 4,
         "num_warps": 4,
-        "kernel_type": "bandwidth_bound",
-        "waves_per_eu": 2
+        "waves_per_eu": 2,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     }
 }
