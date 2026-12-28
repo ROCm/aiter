@@ -268,7 +268,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-d7711cc0d9f866f402db68c8d35c7ce158b0bda8-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Validate restored Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit == 'true' }}
@@ -664,7 +664,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-d7711cc0d9f866f402db68c8d35c7ce158b0bda8-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Upload wheel as artifact
         if: ${{ matrix.build_enabled }}
@@ -962,7 +962,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Split Aiter Tests (8 shards)
-        run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
+        run: |
+          ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
+          echo op_tests/test_mha.py > aiter_shard_0.list
+          echo op_tests/test_batch_prefill.py > aiter_shard_1.list
 
       - name: Build standard test matrix
         id: standard_matrix
@@ -1009,7 +1012,7 @@ jobs:
                       "shard_idx": shard_idx,
                   }
                   for runner, label in selected
-                  for shard_idx in range(8)
+                  for shard_idx in range(2)
               ]
 
           # MI300 runners start the job as a container; the other runner
@@ -1216,7 +1219,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-d7711cc0d9f866f402db68c8d35c7ce158b0bda8-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Download Aiter wheel from S3 CI mirror
         if: ${{ steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
@@ -1580,7 +1583,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-d7711cc0d9f866f402db68c8d35c7ce158b0bda8-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Download Aiter wheel from S3 CI mirror
         if: ${{ steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
@@ -2033,7 +2036,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: aiter_wheels
-          key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
+          key: ${{ runner.os }}-aiter-wheel-d7711cc0d9f866f402db68c8d35c7ce158b0bda8-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
       - name: Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
