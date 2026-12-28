@@ -6,8 +6,7 @@
 """AOT pre-compilation for the gfx950 FlyDSL fp8_extend kernel (head_dim 64).
 
 fp8_extend has no tuning CSV. Its launcher key (``fp8_extend_gfx950._launcher``)
-is fixed by the model: KV heads per rank, sliding window, softmax scale and the
-variant switches. This module enrolls the Muse (Qwen3.8 / Muse Spark) shapes:
+is fixed by the model: KV heads per rank, sliding window and softmax scale. This module enrolls the Muse (Qwen3.8 / Muse Spark) shapes:
 head_dim 64, GQA 8, KV heads 4 (TEP4, 32/4) and 2 (TP8, 16/2), full-attention
 layers (window 0) and sliding layers (window 2048), FP8 e4m3 query and K|V-packed
 16-token pages, bf16 output, causal. Each job replays the public
@@ -42,14 +41,11 @@ _PAGE = 16
 _SOFTMAX_SCALE = _HEAD_DIM**-0.5 * 5.4730064863875
 # Sliding layers' left window (2047, 0), i.e. 2048 keys; full layers are (-1, -1).
 # AOT scope is Muse only: enrolled keys are Muse shapes (logb bucket < 256 seqs, the
-# exact Muse softmax scale, exp_free=False). Other shapes decline in run-only mode and
+# exact Muse softmax scale). Other shapes decline in run-only mode and
 # fall back to the next backend; the run-only gate-parity test covers this.
 _WINDOW_SIZES = ((-1, -1), (2047, 0))
 # KV heads per rank: TEP4 (32 Q heads) and TP8 (16 Q heads).
 _NUM_KV_HEADS = (4, 2)
-# The exp_free variants to enroll; add True here for the exp-free softmax
-# (AITER_FLYDSL_FP8_EXTEND_EXP_FREE=1).
-_EXP_FREE = (False,)
 
 _NUM_SEQS = 2
 # Above 1, and with more rows than (B - 1) * S + 1, so the gate sees no decode rows.
@@ -60,29 +56,22 @@ _KV_LEN = 4096
 def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
     """One job per launcher key, for a device with ``cu_num`` CUs."""
     jobs = []
-    for exp_free in _EXP_FREE:
-        for hkv in _NUM_KV_HEADS:
-            for window_size in _WINDOW_SIZES:
-                window = window_size[0] + 1 if window_size[0] >= 0 else 0
-                jobs.append(
-                    {
-                        "kernel_name": (
-                            f"fp8_extend_d{_HEAD_DIM}_g{_GQA}_hkv{hkv}_w{window}"
-                            f"_ef{int(exp_free)}"
-                        ),
-                        "gfx": AOT_ARCH_DEFAULT,
-                        "cu_num": cu_num,
-                        "num_kv_heads": hkv,
-                        "window_size": window_size,
-                        "exp_free": exp_free,
-                    }
-                )
+    for hkv in _NUM_KV_HEADS:
+        for window_size in _WINDOW_SIZES:
+            window = window_size[0] + 1 if window_size[0] >= 0 else 0
+            jobs.append(
+                {
+                    "kernel_name": f"fp8_extend_d{_HEAD_DIM}_g{_GQA}_hkv{hkv}_w{window}",
+                    "gfx": AOT_ARCH_DEFAULT,
+                    "cu_num": cu_num,
+                    "num_kv_heads": hkv,
+                    "window_size": window_size,
+                }
+            )
     return jobs
 
 
 def replay(job: dict) -> None:
-    import os
-
     import torch
 
     from aiter.ops.unified_attention import unified_attention
@@ -99,32 +88,23 @@ def replay(job: dict) -> None:
     k, v = kv[..., :d].permute(0, 2, 1, 3), kv[..., d:].permute(0, 2, 1, 3)
     total_q = _SEQLEN_Q * _NUM_SEQS
     descales = [empty(1, dtype=torch.float32) for _ in range(3)]
-    # The launcher reads the exp_free switch from the environment at call time.
-    saved = os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE")
-    os.environ["AITER_FLYDSL_FP8_EXTEND_EXP_FREE"] = "1" if job["exp_free"] else "0"
-    try:
-        unified_attention(
-            empty(total_q, heads, d, dtype=fp8),
-            k,
-            v,
-            empty(total_q, heads, d, dtype=torch.bfloat16),
-            empty(_NUM_SEQS + 1, dtype=torch.int32),
-            _SEQLEN_Q,
-            empty(_NUM_SEQS, dtype=torch.int32),
-            _KV_LEN,
-            _SOFTMAX_SCALE,
-            True,
-            job["window_size"],
-            empty(_NUM_SEQS, -(-_KV_LEN // _PAGE), dtype=torch.int32),
-            0,
-            *descales,
-            backend="flydsl",
-        )
-    finally:
-        if saved is None:
-            os.environ.pop("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", None)
-        else:
-            os.environ["AITER_FLYDSL_FP8_EXTEND_EXP_FREE"] = saved
+    unified_attention(
+        empty(total_q, heads, d, dtype=fp8),
+        k,
+        v,
+        empty(total_q, heads, d, dtype=torch.bfloat16),
+        empty(_NUM_SEQS + 1, dtype=torch.int32),
+        _SEQLEN_Q,
+        empty(_NUM_SEQS, dtype=torch.int32),
+        _KV_LEN,
+        _SOFTMAX_SCALE,
+        True,
+        job["window_size"],
+        empty(_NUM_SEQS, -(-_KV_LEN // _PAGE), dtype=torch.int32),
+        0,
+        *descales,
+        backend="flydsl",
+    )
 
 
 def describe(job: dict) -> str:

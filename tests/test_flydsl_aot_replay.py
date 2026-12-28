@@ -2121,7 +2121,7 @@ def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
 
 
 def test_fp8_extend_enrolls_one_job_per_launcher_key():
-    """The Muse key space: 2 KV-head counts x full/sliding window, exp_free off.
+    """The Muse key space: 2 KV-head counts x full/sliding window.
     Replay each job and count the distinct kernels it requests."""
     from aiter.aot.flydsl import fp8_extend
 
@@ -2136,12 +2136,10 @@ def test_fp8_extend_enrolls_one_job_per_launcher_key():
     assert len(keys) == 4
 
 
-def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
+def test_fp8_extend_run_only_gate_serves_enrolled_keys_only():
     """Run-only serves the keys the jobs enroll and declines any other."""
     from aiter.aot.flydsl import fp8_extend
     from aiter.ops.flydsl import unified_attention_kernels as kernels
-
-    monkeypatch.delenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", raising=False)
 
     def call(
         job=None, *, num_seqs=2, scale=fp8_extend._SOFTMAX_SCALE, hkv=None, window=None
@@ -2165,8 +2163,6 @@ def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
     assert not call(job, hkv=8)
     # The enrolled layout with only the window changed: 1024 is not enrolled.
     assert not call(job, window=(1023, 0))
-    monkeypatch.setenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "1")
-    assert not call(job)
 
 
 def test_fp8_extend_gate_rejects_malformed_inputs(monkeypatch):

@@ -47,7 +47,7 @@ def _flydsl_may_serve(q, k, out, causal, window_size, max_seqlen_q, seqused_k) -
 
     FlyDSL serves only fp8 e4m3fn on gfx950, so every other call skips it here.
     The D128 gate declines a causal batch that may hold decode rows; the
-    fp8_extend route serves them (AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 opts out).
+    fp8_extend route serves them.
     """
     if not q.is_cuda or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
         return False
@@ -63,10 +63,7 @@ def _flydsl_may_serve(q, k, out, causal, window_size, max_seqlen_q, seqused_k) -
     num_seqs = seqused_k.shape[0]
     if num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1:
         return True
-    return (
-        _fp8_extend_may_serve(q, k, out, window_size)
-        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") != "0"
-    )
+    return _fp8_extend_may_serve(q, k, out, window_size)
 
 
 def _flydsl_fills_device(
@@ -83,8 +80,6 @@ def _flydsl_fills_device(
     # attention only. D64 and windowed calls reach the fp8_extend kernel, whose
     # launch it does not describe.
     if not causal or max_seqlen_q == 1 or q.shape[-1] != 128 or window_size != (-1, -1):
-        return True
-    if q.dim() == 3 and q.shape[-1] == 64:
         return True
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
     wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
@@ -233,11 +228,8 @@ def unified_attention(
     - fp8_extend (gfx950, causal, linear cache): head_dim 64, or head_dim 128 with
       a sliding window (-1, -1) or (w - 1, 0) with w <= 2048. out is bf16. GQA
       group 1, 2, 4, 8, 16 or 32. Pages hold 16 tokens or a multiple of 32.
-      Mixed batches with length-1 rows are served and split over KV;
-      AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 declines them (they then go to
-      Triton/Gluon under ``backend=None``). AITER_FLYDSL_FP8_EXTEND_EXP_FREE=1
-      selects an exp-free softmax variant (arXiv:2611.09225). Pure decode (max_seqlen_q == 1) is not
-      served by this kernel.
+      Mixed batches with length-1 rows are served and split over KV. Pure
+      decode (max_seqlen_q == 1) is not served by this kernel.
 
     Table entries past a sequence's pages may hold anything (e.g. -1 padding).
     AOT covers bf16 and f16 outputs for Hkv=4 with GQA group 4, 8 and 16 on the

@@ -21,10 +21,8 @@ encoded against the running row maximum m with P(m) = 2^bias, and feeds the PV M
 directly; the row sums come from the same P bytes, so keys whose P rounds to zero drop
 out of numerator and denominator.
 
-The query is FP8 e4m3 with a per-tensor descale, and P is either e4m3(exp2(s c + bias - m))
-(exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code 8 z + 56 for z = log2(P)
-(arXiv:2611.09225), computed by the QK MFMA (no exponential or FP8 conversion per element). With
-`exp_free`, codes below 8 are e4m3 subnormals and codes below 0.5 round to zero.
+The query is FP8 e4m3 with a per-tensor descale, and P is e4m3(exp2(s c + bias - m))
+(exp2 + RNE e4m3).
 
 K/V tiles are LDS-DMA'd one 16-row block per instruction through per-block buffer
 descriptors, so rows past a request read as zero. `nbuf` LDS stages (see `_nbuf`),
@@ -62,9 +60,6 @@ NW = 4  # waves per workgroup
 TILE = 128  # keys per tile
 PAGE = 16  # rows per LDS-DMA block
 LOG2_448 = math.log2(448.0)  # P = 448 at the running maximum: the largest e4m3
-CODE_PER_OCTAVE = 8.0
-CODE_ONE = 56.0  # e4m3 code of 1.0
-MAX_CODE_BIAS = (126.0 - CODE_ONE) / CODE_PER_OCTAVE  # code 126 = 448
 # log2 of P at the running maximum (P is 256 there, as in FA3's FP8 path).
 P_MAX_LOG2 = 8.0
 NO_REF = -1.0e30  # reference of a column that has only seen masked keys
@@ -102,16 +97,6 @@ def _allreduce32(x_f32):
 # Numeric.exp2 is deprecated.
 def _exp2(x):
     return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, fx.Float32(x).ir_value()))
-
-
-def _cvt_u8(x_f32, byte, old):
-    """v_cvt_pk_u8_f32: byte `byte` of old <- saturate_u8(round(x))."""
-    # Raw intrinsic: no fx or fx.rocdl wrapper for v_cvt_pk_u8_f32 (checked at flydsl
-    # 0.5.x). exp_free needs this exact instruction: it rounds and saturates the float
-    # code 8 log2(P) + 56 to an e4m3 byte, with no exp2 or fp8 conversion per score.
-    return llvm.call_intrinsic(
-        T.i32, "llvm.amdgcn.cvt.pk.u8.f32", [x_f32, _i32c(byte), old], [], []
-    )
 
 
 def _mul_legacy(a, b):
@@ -185,7 +170,6 @@ def _launcher(
     bias,
     ppb,
     window,
-    exp_free,
     gqa,
     hd,
     nbuf,
@@ -194,11 +178,6 @@ def _launcher(
     """hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
     window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
-    exp_free: Schraudolph-style e4m3 codes (8 z + 56, z = log2 P) instead of exp2 +
-      RNE e4m3 for P. Folding the exp-approximation affine into the QK scale so the
-      score MFMA emits codes follows arXiv:2611.09225 (Eq. 9, M = 3).
-      Wu, Korhonen, Carabano Bravo, Fused-Softmax for efficient quantized attention,
-      arXiv:2611.09225 (https://arxiv.org/abs/2611.09225);
     gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
     32 // gqa tokens x gqa heads); hd: head size (64 or 128);
     nbuf: LDS stages; tile j + nbuf - 1 is DMA'd while tile j is computed.
@@ -211,21 +190,18 @@ def _launcher(
     NPL = hd // PLANE  # K / V planes
     NDT = hd // 32  # 32-dim output tiles
     STAGE = 2 * TILE * hd  # K + V bytes of one LDS stage
-    # exp_free spends fewer VALU cycles per key, so it runs 64-key softmax steps at 4
-    # waves / SIMD; the exact softmax runs 128-key steps at 3. With two planes, both
-    # run 64-key steps at 2 (registers and LDS).
-    sub = 64 if (exp_free or NPL > 1) else TILE  # keys per softmax step
+    # The softmax runs 128-key steps at 3 waves / SIMD. With two planes it runs
+    # 64-key steps at 2 (registers and LDS).
+    sub = 64 if NPL > 1 else TILE  # keys per softmax step
     mts = sub // 32  # 32-key MFMA row tiles per step
     nsub = TILE // sub
-    waves_per_eu = (4 if exp_free else 3) if NPL == 1 else 2
+    waves_per_eu = 3 if NPL == 1 else 2
     s1w = kv_s1 // 4
     nid = 2 if ppb == 1 else 1  # page-id loads per wave and tile
-    # Both modes run S in "code" units out of the QK MFMA (query pre-scaled, column
-    # offsets as the accumulator input): exp_free codes are 8 log2(P) + 56; the exp2
-    # mode's are log2(P) itself, the exponent argument.
-    cpo = CODE_PER_OCTAVE if exp_free else 1.0
-    code_ref = cpo * bias + (CODE_ONE if exp_free else 0.0)  # running maximum
-    code_scale = cpo * float(scale) * LOG2E
+    # S leaves the QK MFMA pre-scaled to log2 units (the query carries the scale); with
+    # the column offset added it is log2(P), the exp2 argument. The running maximum
+    # sits at `bias`.
+    code_scale = float(scale) * LOG2E
 
     @fx.struct
     class Lds:
@@ -603,9 +579,8 @@ def _launcher(
                 j, stage_off, si, o_acc, mref, thr, l_run, masked, sc, dec_mode=False
             ):
                 # Keys sub * si .. of tile j: mts row tiles of 32 keys. State: mref = the
-                # exponent offset bias - m as a pair (exact) or the code-offset tile
-                # (exp_free); thr = the score above which the reference must move (raw S
-                # units, or code units); l_run = the row sum (a pair).
+                # exponent offset bias - m; thr = the score above which the reference must
+                # move (log2 units); l_run = the row sum (a pair).
                 # dec_mode: the wave's own row tile (32 keys) of tile j only.
                 nmt = 1 if dec_mode else mts
                 kfr = []
@@ -634,7 +609,7 @@ def _launcher(
                         ]
                         kp.append(_cat(parts[0], parts[1], 4))
                     kfr.append(kp)
-                # codes: S in code units plus the column's offset (accumulator input),
+                # S in log2 units plus the column's offset (accumulator input),
                 # one MFMA per plane chained through the accumulator
                 s = []
                 for t in range_constexpr(nmt):
@@ -675,60 +650,52 @@ def _launcher(
                     )
                 )
                 if hit:
-                    # Shift by d = new max - reference (code units). A column that
+                    # Shift by d = new max - reference (log2 units). A column that
                     # has only seen masked keys (thr = NO_REF) takes its first finite
                     # maximum as the reference, in either direction.
                     mxa = _allreduce32(mx)
                     ini = fx.Float32(thr) > fx.Float32(-1.0e29)
                     fin = mxa > fx.Float32(-1.0e29)
-                    d8 = mxa - fx.Float32(code_ref)
+                    d8 = mxa - fx.Float32(bias)
                     d8 = ini.select(
                         fx.max(d8, fx.Float32(0.0)), fin.select(d8, fx.Float32(0.0))
                     )
-                    alpha = ini.select(_exp2(d8 * (-1.0 / cpo)), fx.Float32(1.0))
-                    thr = (ini | fin).select(fx.Float32(code_ref), fx.Float32(NO_REF))
+                    alpha = ini.select(_exp2(d8 * -1.0), fx.Float32(1.0))
+                    thr = (ini | fin).select(fx.Float32(bias), fx.Float32(NO_REF))
                     mref = fx.Float32(mref) - d8
                     flat = [x - d8 for x in flat]
                     alpha_raw = alpha.ir_value()
                     l_run = _scale_np(l_run, 2, alpha_raw)
                     o_acc = [_scale_np(o, 16, alpha_raw) for o in o_acc]
                 words = []
-                if fx.const_expr(exp_free):
-                    fx.rocdl.sched_barrier(0)
-                    for w in range_constexpr(nmt * 4):
-                        acc_w = _i32c(0)
-                        for b in range_constexpr(4):
-                            acc_w = _cvt_u8(_to_raw(flat[4 * w + b]), b, acc_w)
-                        words.append(acc_w)
-                else:
-                    zs = [
-                        [flat[2 * i], flat[2 * i + 1]]
-                        for i in range_constexpr(len(flat) // 2)
-                    ]
-                    for t in range_constexpr(nmt):
-                        pv = []
-                        for r in range_constexpr(0, 16, 2):
-                            z = zs[t * 8 + r // 2]
-                            pv.append(_to_raw(_exp2(z[0])))
-                            pv.append(_to_raw(_exp2(z[1])))
-                        for w4 in range_constexpr(4):
-                            # Raw op: Float32.to(Float8E4M3FN) converts one value per
-                            # instruction; v_cvt_pk_fp8_f32 packs two scores per
-                            # instruction into one half of a dword and keeps the other
-                            # half through the old operand. Not in fx.rocdl.__all__. The
-                            # poison operand is a don't-care (fx has no poison value).
-                            lo_w = fx.rocdl.cvt_pk_fp8_f32(
-                                T.i32,
-                                pv[4 * w4],
-                                pv[4 * w4 + 1],
-                                llvm.mlir_poison(T.i32),
-                                False,
+                zs = [
+                    [flat[2 * i], flat[2 * i + 1]]
+                    for i in range_constexpr(len(flat) // 2)
+                ]
+                for t in range_constexpr(nmt):
+                    pv = []
+                    for r in range_constexpr(0, 16, 2):
+                        z = zs[t * 8 + r // 2]
+                        pv.append(_to_raw(_exp2(z[0])))
+                        pv.append(_to_raw(_exp2(z[1])))
+                    for w4 in range_constexpr(4):
+                        # Raw op: Float32.to(Float8E4M3FN) converts one value per
+                        # instruction; v_cvt_pk_fp8_f32 packs two scores per
+                        # instruction into one half of a dword and keeps the other
+                        # half through the old operand. Not in fx.rocdl.__all__. The
+                        # poison operand is a don't-care (fx has no poison value).
+                        lo_w = fx.rocdl.cvt_pk_fp8_f32(
+                            T.i32,
+                            pv[4 * w4],
+                            pv[4 * w4 + 1],
+                            llvm.mlir_poison(T.i32),
+                            False,
+                        )
+                        words.append(
+                            fx.rocdl.cvt_pk_fp8_f32(
+                                T.i32, pv[4 * w4 + 2], pv[4 * w4 + 3], lo_w, True
                             )
-                            words.append(
-                                fx.rocdl.cvt_pk_fp8_f32(
-                                    T.i32, pv[4 * w4 + 2], pv[4 * w4 + 3], lo_w, True
-                                )
-                            )
+                        )
                 if fx.const_expr(dec_mode):
                     # the wave's 32 keys are half w % 2 of the 64-key operand of key
                     # group w // 2; the other half is zero (V there is finite)
@@ -833,7 +800,7 @@ def _launcher(
             ids0 = pages(t0 + (NBUF - 1))
 
             def run_tiles(dec_mode):
-                # code offset 0 until a column's first finite maximum sets its reference
+                # column offset 0 until a column's first finite maximum sets its reference
                 init = [zero16] * NDT + [
                     _to_raw(fx.Float32(0.0)),
                     _to_raw(fx.Float32(NO_REF)),
@@ -971,8 +938,8 @@ def _launcher(
                         ml = _vec(mst[0], 2)
                         m_a = ml[0]
                         m_n = fx.min(m_a, rv[0])
-                        fa = _exp2((m_n - m_a) * (1.0 / cpo))
-                        fb = _exp2((m_n - rv[0]) * (1.0 / cpo))
+                        fa = _exp2(m_n - m_a)
+                        fb = _exp2(m_n - rv[0])
                         l_n = ml[1] * fa + rv[1] * fb
                         nst = [_to_raw(fx.Vector.from_elements([m_n, l_n], fx.Float32))]
                         for dt in range_constexpr(NDT):
@@ -1004,7 +971,7 @@ def _launcher(
                 o_d = list(fin_d[0:NDT])
                 lv_d = _vec(fin_d[NDT + 2], 2)
                 l_d = lv_d[0] + lv_d[1]
-                # P of a wave is 2^(mref / cpo) times the true weight; a wave whose
+                # P of a wave is 2^mref times the true weight; a wave whose
                 # keys were all masked (thr = NO_REF) has l = O = 0 and is excluded
                 mref_d = fx.Float32(fin_d[NDT])
                 seen = fx.Float32(fin_d[NDT + 1]) > fx.Float32(-1.0e29)
@@ -1036,7 +1003,7 @@ def _launcher(
                     m_lo = ms[0]
                     for x in ms[1:]:
                         m_lo = fx.min(m_lo, x)
-                    fs = [_exp2((m_lo - x) * (1.0 / cpo)) for x in ms]
+                    fs = [_exp2(m_lo - x) for x in ms]
                     l_t = ls[0] * fs[0]
                     for w in range_constexpr(NW - 1):
                         l_t = l_t + parts[w][1] * fs[w + 1]
@@ -1128,29 +1095,24 @@ SPLIT_WIDE = 8  # factor for a grid under 1/8 of a round; 4 otherwise
 SPLIT_NARROW = 4
 _VGPR_BUDGET = 512  # per SIMD lane
 _VGPR_GRANULE = 8
-# VGPRs of the launched variant (D64 exact 166, exp-free 126; D128 is bound by
+# VGPRs of the launched kernel per head size (D64 166; D128 is bound by
 # waves_per_eu=2 at 256). A 4-wave WG puts one wave on each SIMD.
 # These are the compiled kernels' VGPR counts, used only for the split occupancy
 # estimate; a stale value costs performance, never correctness. FlyDSL 0.6.0 does not
 # expose the count on the compiled object, so refresh by dumping the ISA/hsaco of the
 # variant and reading `.vgpr_count` (code-object notes, `llvm-readobj --notes`) or
 # `amdhsa_next_free_vgpr` in the disassembly.
-_VARIANT_VGPRS = {
-    (64, False): 166,
-    (64, True): 126,
-    (128, False): 256,
-    (128, True): 256,
-}
+_VARIANT_VGPRS = {64: 166, 128: 256}
 _slots_cache: dict = {}
 
 
-def _nbuf(head_size: int, exp_free: bool, window: int = 0) -> int:
-    """LDS stages: 3 where they keep the variant's occupancy (D64 exact: 3 WGs x
-    48 KB), else 2 (exp-free at 4 WGs / CU and D128 at 2 would be LDS-bound).
+def _nbuf(head_size: int, window: int = 0) -> int:
+    """LDS stages: 3 where they keep the kernel's occupancy (D64: 3 WGs x
+    48 KB), else 2 (D128 at 2 WGs / CU would be LDS-bound).
     Only full-attention calls (window <= 0) take 3: they gain ~5% on decode-row mixed
     batches (>300 us), while sliding-window calls regress 2-7% (the short key loop
     pays the extra prologue stage)."""
-    return 3 if head_size == 64 and not exp_free and window <= 0 else 2
+    return 3 if head_size == 64 and window <= 0 else 2
 
 
 # (device, stream) -> [counters, partials, pinned, captured]. `pinned` keeps the
@@ -1158,12 +1120,12 @@ def _nbuf(head_size: int, exp_free: bool, window: int = 0) -> int:
 _split_bufs: dict = {}
 
 
-def _split_slots(device, head_size: int, exp_free: bool) -> int:
+def _split_slots(device, head_size: int) -> int:
     """Resident workgroups of the variant: CUs x WGs per CU from its VGPRs."""
-    key = (device, head_size, bool(exp_free))
+    key = (device, head_size)
     s = _slots_cache.get(key)
     if s is None:
-        v = _VARIANT_VGPRS[(head_size, bool(exp_free))]
+        v = _VARIANT_VGPRS[head_size]
         v = ceildiv(v, _VGPR_GRANULE) * _VGPR_GRANULE
         s = torch.cuda.get_device_properties(device).multi_processor_count * (
             _VGPR_BUDGET // v
@@ -1278,7 +1240,6 @@ def fp8_extend_attention(
     scale: float,
     window: int = 0,
     bias: float = 0.0,
-    exp_free: bool = False,
     max_seqlen_k: int = 0,
 ) -> None:
     """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (BF16) over
@@ -1287,13 +1248,12 @@ def fp8_extend_attention(
     `q` is FP8 e4m3 and `q_scale` is its descale (true q = q * q_scale).
     `seq_lens` counts each request's cached plus new tokens; `q_scale`, `k_scale`,
     `v_scale` are one-element float32 tensors; `window` > 0 limits each query to its
-    last `window` keys. P at the running maximum is 2^bias (bias <= log2(448), or
-    <= 8.75 for exp_free codes). int32 metadata.
+    last `window` keys. P at the running maximum is 2^bias (bias <= log2(448)).
+    int32 metadata.
     `max_seqlen_k` > 0 (an upper bound on `seq_lens`) enables split-KV of
     single-token rows across workgroups, merged in-kernel."""
-    max_bias = MAX_CODE_BIAS if exp_free else LOG2_448
-    if not 0.0 <= bias <= max_bias:
-        raise ValueError(f"bias {bias} outside [0, {max_bias}]")
+    if not 0.0 <= bias <= LOG2_448:
+        raise ValueError(f"bias {bias} outside [0, {LOG2_448}]")
     if q.shape[2] not in (64, 128):
         raise ValueError(f"head_size {q.shape[2]} unsupported; expected 64 or 128")
     n = q.shape[0]
@@ -1310,7 +1270,7 @@ def fp8_extend_attention(
             max_seqlen_k,
             window,
             nqb * hk,
-            _split_slots(q.device, q.shape[2], exp_free),
+            _split_slots(q.device, q.shape[2]),
         )
         if max_seqlen_k > 0
         else (1, 1)
@@ -1337,10 +1297,9 @@ def fp8_extend_attention(
             float(bias),
             k_cache.shape[1] // PAGE,
             int(window),
-            bool(exp_free),
             gqa,
             q.shape[2],
-            _nbuf(q.shape[2], exp_free, window),
+            _nbuf(q.shape[2], window),
             dev_idx,
         ),
         q.view(torch.uint8),

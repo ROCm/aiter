@@ -12,7 +12,6 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 from __future__ import annotations
 
 import math
-import os
 from functools import lru_cache
 
 import torch
@@ -1671,7 +1670,6 @@ def _fp8_extend_aot_built(q, k, softmax_scale, window_size, num_seqs) -> bool:
         and k.shape[1] == 16
         and tuple(k.stride()[:3]) == (hk * 16 * 128, 128, 16 * 128)
         and float(softmax_scale) == _AOT_EXTEND_SOFTMAX_SCALE
-        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") != "1"
     )
 
 
@@ -1783,15 +1781,8 @@ def _fp8_extend_supported(
     # Pure decode stays with the decode kernels; only mixed batches reach here.
     if max_seqlen_q == 1:
         return False, "decode"
-    # Length-1 rows are correct (blk_rows clamp zero-fills, q-blocks past a row's
-    # end exit) and split over KV on long contexts, so they are served by default;
-    # AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 declines them.
-    # The env is read per call (tests patch it), but only when the heuristic fails.
-    if (
-        not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
-        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") == "0"
-    ):
-        return False, "possible length-1 rows"
+    # Length-1 rows need no decline: they are correct (blk_rows clamp zero-fills,
+    # q-blocks past a row's end exit) and split over KV on long contexts.
     return True, ""
 
 
@@ -1912,11 +1903,6 @@ def _fp8_extend_gate(
                 d.device if d is not None else None
                 for d in (q_descale, k_descale, v_descale)
             ),
-            # The gate's length-1-row decline: the heuristic (q.shape and the ints
-            # above are keyed) and the env, read per call because the tests patch it
-            # and, as in the gate, only when the heuristic fails.
-            not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
-            and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") == "0",
             # Every tensor the gate inspects, by shape, strides (is_contiguous
             # follows from both), dtype and device.
             q.shape,
@@ -1998,9 +1984,6 @@ def flydsl_fp8_extend(
             float(softmax_scale),
             window=_fp8_extend_window(window_size),
             bias=P_MAX_LOG2,
-            # Opt-in exp-free softmax, for measurement; default keeps the exp path
-            # (arXiv:2611.09225). Read per call: the AOT replay and the tests switch it within one process.
-            exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
             # Enables split-KV of length-1 rows.
             max_seqlen_k=int(max_seqlen_k),
         )

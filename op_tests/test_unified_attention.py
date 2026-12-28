@@ -560,14 +560,6 @@ def check_split_workspace_per_stream():
         apply_layout(case, "linear")
         cases.append(case)
     _run_split_streams(ext, cases, wants)
-    # "0" restores the decline of a batch that may hold length-1 rows.
-    with mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "0"}):
-        try:
-            ua.unified_attention(**cases[0], backend="flydsl")
-        except RuntimeError as error:
-            assert "does not support" in str(error), error
-        else:
-            raise AssertionError("decode rows off did not decline")
 
 
 def _run_split_streams(ext, cases, wants):
@@ -829,35 +821,6 @@ def test_fp8_extend(heads, head_size, window, kind, page, layout, backend):
     return run_fp8_extend(heads, head_size, window, kind, page, layout, backend)
 
 
-@benchmark()
-def test_fp8_extend_exp_free(heads, head_size, window, kind, page, layout, backend):
-    """Exp-free softmax variant against the same reference and tolerance. The env var
-    is read per call (gate and launch), so set it around the call; it also routes the
-    call off the AOT-enrolled path onto the JIT one."""
-    key = "AITER_FLYDSL_FP8_EXTEND_EXP_FREE"
-    saved = os.environ.get(key)
-    os.environ[key] = "1"
-    try:
-        return run_fp8_extend(heads, head_size, window, kind, page, layout, backend)
-    finally:
-        if saved is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = saved
-
-
-def fp8_extend_exp_free_sweep():
-    """D64 and D128, one prefill and one extend/mixed shape each, full and windowed."""
-    h = MUSE_HEADS[0]
-    return [
-        (h, 64, None, "prefill", 16, "packed", "flydsl"),
-        (h, 64, MUSE_WINDOW, "mixed", 16, "packed", "flydsl"),
-        (h, 64, None, "extend", 16, "packed", "flydsl"),
-        (h, 128, MUSE_WINDOW, "extend", 16, "packed", "flydsl"),
-        (h, 128, MUSE_WINDOW, "mixed", 64, "linear", "flydsl"),
-    ]
-
-
 def fp8_extend_sweep():
     """(heads, head_size, window, kind, page, layout, backend) rows: both Muse head
     configs, full and windowed, on vLLM's 16-token K|V-packed pages; 64-token dense
@@ -899,10 +862,6 @@ def check_fp8_extend_declines():
     declines(forced(odd_page), "24-token pages")
     decode_only, _ = muse_case(*FP8_EXTEND_KINDS["decode"])
     declines(forced(decode_only), "pure decode")
-    with mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "0"}):
-        declines(
-            forced(control), "decode rows with AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0"
-        )
 
 
 def check_fp8_extend_empty_query():
@@ -1016,30 +975,23 @@ def check_fp8_extend_odd_subpages():
 
 
 def check_fp8_extend_auto_route():
-    """A Muse mixed batch on the auto route runs fp8_extend; with decode rows
-    switched off it goes to Triton."""
+    """A Muse mixed batch on the auto route runs fp8_extend."""
     kernels = _kernels()
     query_lens, kv_lens = [1] * 4 + [64, 200], [8192, 3000, 5000, 2500, 1000, 4000]
     # Exactly the call the router cannot rule out decode rows for.
     assert sum(query_lens) <= (len(query_lens) - 1) * max(query_lens) + 1
-    failures = []
-    for env, want_ran in (("1", "fp8_extend"), ("0", "triton")):
-        case, want = muse_case(query_lens, kv_lens, window=MUSE_WINDOW)
-        with (
-            mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": env}),
-            mock.patch.object(
-                kernels, "flydsl_fp8_extend", wraps=kernels.flydsl_fp8_extend
-            ) as extend,
-            spy_backends() as spies,
-        ):
-            ua.unified_attention(**case, backend=None)
-        spies["fp8_extend"] = extend
-        label = f"auto route, DECODE_ROWS={env}"
-        if called(spies) != {want_ran}:
-            failures.append(f"{label}: ran {called(spies)}, expected {want_ran}")
-            continue
-        check_close(want, case["out"], label)
-    assert not failures, "; ".join(failures)
+    case, want = muse_case(query_lens, kv_lens, window=MUSE_WINDOW)
+    with (
+        mock.patch.object(
+            kernels, "flydsl_fp8_extend", wraps=kernels.flydsl_fp8_extend
+        ) as extend,
+        spy_backends() as spies,
+    ):
+        ua.unified_attention(**case, backend=None)
+    spies["fp8_extend"] = extend
+    ran = called(spies)
+    assert ran == {"fp8_extend"}, f"auto route ran {ran}, expected fp8_extend"
+    check_close(want, case["out"], "auto route")
 
 
 def check_fp8_extend_d128_window_auto_route():
@@ -2543,11 +2495,6 @@ def main():
             ],
         ),
         ("fp8_extend", test_fp8_extend, fp8_extend_sweep()),
-        (
-            "fp8_extend exp-free",
-            test_fp8_extend_exp_free,
-            fp8_extend_exp_free_sweep(),
-        ),
         (
             "decode",
             test_decode,
