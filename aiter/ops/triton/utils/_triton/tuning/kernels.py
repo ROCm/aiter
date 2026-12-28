@@ -80,6 +80,8 @@ class KernelSpec:
     gluon_candidates: dict = field(default_factory=dict)
     # (config) -> (ctas_m, ctas_n): how the kernel splits BLOCK_SIZE_M/N over a CTA cluster
     cta_split: Callable | None = None
+    # True: the gluon wrapper lowers NUM_BUFFERS to the K tiles of one split, down to 1
+    clamps_num_buffers: bool = False
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
 
@@ -207,13 +209,6 @@ def add_splitk_block_size(config, K):
     if config is not None and "NUM_KSPLIT" in config:
         config["SPLITK_BLOCK_SIZE"] = cdiv(K, config["NUM_KSPLIT"])
     return config
-
-
-def tdm_store_lds_bytes(cta_m, cta_n, c_bytes):
-    """LDS of the C tile that a gfx1250 Gluon TDM store stages: 8 elements of pad per row,
-    none for a row above 1 KB (create_tdm_store_layout)."""
-    pad = 8 if cta_n * c_bytes <= 1024 else 0
-    return cta_m * (cta_n + pad) * c_bytes
 
 
 @kernel(
@@ -1003,6 +998,7 @@ def mxfp4_cta_split(config):
     "GEMM-AFP4WFP4_PRESHUFFLED",
     bits=(4, 4),
     cta_split=mxfp4_cta_split,
+    clamps_num_buffers=True,
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",
@@ -1063,6 +1059,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             block_m // ctas_m,
             block_n // ctas_n,
         )  # one CTA's share of the tile
+        if K % 256:
+            return True  # the preshuffled scales come in whole 256-wide K chunks
         if (M < 32) != (block_m <= 16):
             return True  # x_scales are un-shuffled below M=32: BLOCK_SIZE_M <= 16 there, >= 32 above
         if M >= 32 and (cta_m < 32 or cta_m % 32):
@@ -1094,11 +1092,11 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
         ):
             return True  # a smaller NUM_KSPLIT candidate launches the same kernel
         c_bytes = 4 if splits > 1 else 2  # fp32 split-K partials, else bf16
-        if (
-            config["REGISTER_STORE"] == 0
-            and tdm_store_lds_bytes(cta_m, cta_n, c_bytes) > _LDS_CAP_BYTES["gfx1250"]
-        ):
-            return True  # the TDM store stages the C tile in LDS
+        # The TDM store stages the C tile in LDS: 8 elements of pad per row, none above 1 KB.
+        pad = 8 if cta_n * c_bytes <= 1024 else 0
+        c_tile_bytes = cta_m * (cta_n + pad) * c_bytes
+        if config["REGISTER_STORE"] == 0 and c_tile_bytes > _LDS_CAP_BYTES["gfx1250"]:
+            return True
         # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
         return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
