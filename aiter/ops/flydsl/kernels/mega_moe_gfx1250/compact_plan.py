@@ -302,6 +302,26 @@ def _wave32_inclusive_scan_i32(value, lane):
     return (lane >= fx.Int32(16)).select(value + fx.Int32(remote16), value)
 
 
+@flyc.jit
+def _wave32_inclusive_scan_i32_bounded_rows(value, lane):
+    """Inclusive sum within one gfx1250 wave32."""
+    value_raw = value.ir_value()
+    zero_raw = fx.Int32(0).ir_value()
+    for shift, dpp in ((1, 0x111), (2, 0x112), (4, 0x114), (8, 0x118)):
+        remote = fx.rocdl.update_dpp(T.i32, zero_raw, value_raw, dpp, 0xF, 0xF, True)
+        # DPP_ROW_SR with BC=1/FI=0 supplies zero outside each 16-lane
+        # row (CDNA5 ISA section 7.9, printed p92, Table 41). All callers
+        # of this specialization have full-wave EXEC. A separate lane
+        # comparison and select therefore adds no information.
+        value = value + fx.Int32(remote)
+        value_raw = value.ir_value()
+    # This private scan is called with full-wave EXEC. Both rows use
+    # the same lower-row total, so read it once into an SGPR.
+    remote16 = fx.Int32(readlane(T.i32, arith.unwrap(value), 15))
+    return (lane >= fx.Int32(16)).select(value + fx.Int32(remote16), value)
+
+
+
 def compact_row_capacity(
     *,
     max_recv: int,
@@ -585,6 +605,14 @@ def compile_tdm_compact_plan(
     # counts, so it is built while the X1 rows are in flight. Without the
     # LDS route table (chunk_cap > _LDS_ROUTE_CAP) it is scattered as before.
     stage_send = emit_runs and merge_routes
+    # K002/K003: full EP4 dense rows are already tagged before route
+    # atomics. Retain the original path for bounded staging and other plans.
+    pretagged_hist = (npes == 4 and epr == 96 and topk == 6 and plan_blocks == 1
+                     and max_routes == 16384 * 6 and use_tag and s1f
+                     and quant_blocks == 128 and quant_model_dim == 5120
+                     and align_m in (16, 32, 64) and route_bound is None
+                     and not write_tok_map and not merge_routes
+                     and row_dwords == hist_dwords)
     # S1F without tok_map: the other blocks need only the send offsets, which
     # block 0 has before X1, so they are released then (barrier[3]).
     # Bounded staging must retain the original externally visible barrier
@@ -729,9 +757,27 @@ def compile_tdm_compact_plan(
                 readlane(T.i32, arith.unwrap(fx.Int32(v)), arith.unwrap(fx.Int32(i)))
             )
 
+        def _plan_scan(v):
+            # Keep the original scan and protocol for other specializations.
+            if const_expr(pretagged_hist):
+                return _wave32_inclusive_scan_i32_bounded_rows(fx.Int32(v), lane_i)
+            return _wave32_inclusive_scan_i32(fx.Int32(v), lane_i)
+
         def _wsum(v):
             """Sum over the wave, uniform."""
-            inc = _wave32_inclusive_scan_i32(fx.Int32(v), lane_i)
+            if const_expr(pretagged_hist):
+                # Totals need neither an upper-row carry nor a per-lane
+                # select. All lanes are active in these two consumers.
+                total = fx.Int32(v)
+                zero_raw = fx.Int32(0).ir_value()
+                for dpp in (0x111, 0x112, 0x114, 0x118):
+                    remote = fx.rocdl.update_dpp(
+                        T.i32, zero_raw, total.ir_value(), dpp, 0xF, 0xF, True)
+                    total = total + fx.Int32(remote)
+                row0 = fx.Int32(readlane(T.i32, arith.unwrap(total), 15))
+                row1 = fx.Int32(readlane(T.i32, arith.unwrap(total), 31))
+                return row0 + row1
+            inc = _plan_scan(fx.Int32(v))
             return fx.Int32(readlane(T.i32, arith.unwrap(inc), WAVE - 1))
 
         if const_expr(emit_runs):
@@ -815,7 +861,7 @@ def compile_tdm_compact_plan(
                     live = il < i_hi
                     il_s = fx.Int32(live.select(il, fx.Int32(0)))
                     v = fx.Int32(live.select(value_fn(order(il_s)), fx.Int32(0)))
-                    inc = _wave32_inclusive_scan_i32(v, lane_i)
+                    inc = _plan_scan(v)
                     emit_fn(
                         il_s, live, carry + inc - v, _imin(i_hi - ib, fx.Int32(WAVE))
                     )
@@ -863,8 +909,11 @@ def compile_tdm_compact_plan(
         # only once all have arrived.
         gen = buffer_load(rsrc_bar, 2, vec_width=1, dtype=T.i32) + arith.constant(1)
         # hist_dwords, not segs: the pad tail ships with the dense row.
+        initial_hist = arith.constant(0)
+        if const_expr(pretagged_hist):
+            initial_hist = (gen & arith.constant(0xFFFF)) << arith.constant(16)
         for s in range(tid, hist_dwords, plan_threads):
-            comm_ops.store_i32_lds(lds_hist + fx.Int64(s) * 4, arith.constant(0))
+            comm_ops.store_i32_lds(lds_hist + fx.Int64(s) * 4, initial_hist)
         _lds_barrier()
 
         n_routes = inp_cur_tok * fx.Int32(topk)
@@ -1089,7 +1138,7 @@ def compile_tdm_compact_plan(
                 fx.barrier()
                 TDM.tdm_wait(0)
             elif const_expr(row_dwords % 32 == 0):
-                if const_expr(use_tag):
+                if const_expr(use_tag and not pretagged_hist):
                     # Pad slots carry the tag too, or the reader spins forever.
                     for s in range(tid, row_dwords, plan_threads):
                         slot_addr = lds_hist + fx.Int64(s) * fx.Int64(4)
@@ -1098,7 +1147,7 @@ def compile_tdm_compact_plan(
                         )
                     _lds_barrier()
                 if warp < npes:
-                    if const_expr(use_tag):
+                    if const_expr(use_tag and not pretagged_hist):
                         # Re-seal the row's first 32 dwords (wave 0 tagged them)
                         # from the issuing wave itself before its TDM reads the
                         # row: the barrier orders wave 0's DS stores for the
@@ -1310,7 +1359,7 @@ def compile_tdm_compact_plan(
                     total = _ld(lds_total, idx)
                     my_prefix = _ld(lds_pref, idx)
                 aligned = _aceil(total)
-                inclusive = _wave32_inclusive_scan_i32(aligned, lane_i)
+                inclusive = _plan_scan(aligned)
                 expert_start = carry + inclusive - aligned
                 if in_expert:
                     send = expert_start + my_prefix
@@ -1469,7 +1518,7 @@ def compile_tdm_compact_plan(
                             _ld(lds_rcnt, _imin(p_a, fx.Int32(segs - 1))), fx.Int32(0)
                         )
                     )
-                    inc_a = _wave32_inclusive_scan_i32(nr_a, lane_i)
+                    inc_a = _plan_scan(nr_a)
                     if live_a:
                         _st(lds_rexcl, p_a, inc_a - nr_a)
                     tot_a = fx.Int32(readlane(T.i32, arith.unwrap(inc_a), WAVE - 1))
