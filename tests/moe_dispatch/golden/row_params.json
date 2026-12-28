@@ -2,6 +2,7 @@
  "gfx1201": {},
  "gfx942": {
   "a16w4 | flydsl.gemm2 | not a candidate": 17,
+  "a8w4 | asm.fmoe_1stage | no candidates": 12,
   "a8w8_blockscale | impl.whole_graph | not a candidate": 4
  },
  "gfx942_cu80": {

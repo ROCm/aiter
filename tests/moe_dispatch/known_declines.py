@@ -231,7 +231,7 @@ KNOWN = (
     ),
     Known(
         "1-stage rows for calls the 1-stage kernels cannot serve (5.101)",
-        frozenset({"a4w4", "a16w4", "a8w8_ptok", "a8w8_blockscale"}),
+        frozenset({"a4w4", "a16w4", "a8w4", "a8w8_ptok", "a8w8_blockscale"}),
         r"^no segment runs 1-stage ",
         _no_1stage_kernel_for,
         "legacy runs the row without the call's bias or padding, or retargets it to a "
@@ -382,6 +382,18 @@ KNOWN = (
         "legacy runs the a16w-mix FlyDSL stages, which never apply the routing "
         "weights (stage 1 takes none, stage 2 gets none with doweight_stage1); GPU "
         "probe: all zeros, or 2 to 7 times off the call without doweight_stage1",
+        triage="legacy bug",
+    ),
+    Known(
+        "fp8 activations into MXFP4 weights on gfx942 off the gfx942 kernels",
+        frozenset({"a8w4"}),
+        r"(: CK or CK-Tile a8w4 on gfx942 is not ported|^no feasible plan)$",
+        lambda p: p.arch == "gfx942",
+        "only tuned rows of the gfx942 kernels run them there (the `_g942` FlyDSL "
+        "stage 1, MI325X only, the SiTUv2 1-stage ASM), which apply no stage-1 "
+        "routing weights; elsewhere legacy runs CK, whose fp4 instances are compiled "
+        "out of the gfx942 code (`#ifndef __gfx942__`), or CK-Tile split-K, which "
+        "builds no fp8 x fp4 instance off gfx950 (a legacy bug)",
         triage="legacy bug",
     ),
 )

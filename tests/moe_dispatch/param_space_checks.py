@@ -815,7 +815,13 @@ def _families():
         ),
         "flydsl": Family(
             _legacy_flydsl,
-            (mxfp4.FlydslGemm1(), mxfp4.FlydslGemm1Quant(), mxfp4.FlydslGemm2())
+            (
+                mxfp4.FlydslGemm1(),
+                mxfp4.FlydslGemm1Quant(),
+                mxfp4.FlydslGemm1Gfx942(),
+                mxfp4.FlydslGemm1Gfx942Raw(),
+                mxfp4.FlydslGemm2(),
+            )
             + fhmoe,
         ),
         "flydslv2": Family(
@@ -925,8 +931,11 @@ def known_difference(family, info, raised):
         return None
     if gfx == "gfx1201":
         return Known("gfx1201: kernels that do not run there (int8, per_1x32; 1b.2)")
-    if family == "flydsl" and _is_a8w4_g942(info):
-        return Known("gfx942 a8w4: no v2 segment runs the `_g942` stage 1")
+    if family == "flydsl" and _is_a8w4_g942(info) and info[13]:
+        return Known(
+            "gfx942 a8w4 with doweight_stage1: the `_g942` stage 1 takes no routing "
+            "weights, so legacy applies none (a legacy bug)"
+        )
     if family == "cktile" and info[4] % 256:
         return Known(
             "CK-Tile MXFP4 at inter_dim % 256: dispatch discards the stage 2 row",

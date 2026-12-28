@@ -199,11 +199,28 @@ KNOWN = (
         "legacy bug",
     ),
     Unclaimed(
-        "per_1x32 MXFP4/MXFP8 activations on gfx942",
-        lambda p: p.arch == "gfx942" and family(p) in {"a4w4", "a8w4", "mxfp8"},
-        "the a4w4, a8w4 and mxfp8 paths are gfx950 only; legacy's dispatch picks "
-        "kernels for these keys on gfx942",
-        "port",
+        "MXFP4 activations on gfx942",
+        lambda p: p.arch == "gfx942" and family(p) == "a4w4",
+        "legacy picks gfx950-only kernels: FlyDSL and MXMOE issue the scaled MFMA "
+        "(`mfma_scale_f32_16x16x128_f8f6f4`), and the CK and CK-Tile fp4 instances "
+        "are compiled out of the gfx942 code (`#ifndef __gfx942__`)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "MXFP8 weights on gfx942",
+        lambda p: p.arch == "gfx942" and family(p) == "mxfp8",
+        "legacy picks gfx950-only kernels: FlyDSL issues the scaled MFMA, and CK's "
+        "MXFP8 module does not build (5.78)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "fp8 activations into MXFP4 weights on gfx942 off the gfx942 kernels",
+        lambda p: p.arch == "gfx942" and family(p) == "a8w4",
+        "the gfx942 kernels (the `_g942` FlyDSL stage 1, the SiTUv2 1-stage ASM) read "
+        "g1u1 gate/up separated; for interleaved, g1u0 or GELU legacy runs FlyDSL's "
+        "gfx950 fp8 stage 1, which raises on gfx942, or CK or CK-Tile, which build no "
+        "fp4 instance for gfx942, and it ignores stage-2 scatter",
+        "legacy bug",
     ),
     Unclaimed(
         "the shared expert (fhmoe_) outside path fhmoe (5.28)",

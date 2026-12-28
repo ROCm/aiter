@@ -194,6 +194,7 @@ _LEGACY_2STAGE = {
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
     "CK-Tile or CK 2-stage, interleaved gate/up": (_CKTILE, "fused_moe.ck_moe_stage1"),
+    "CK or CK-Tile a8w4 on gfx942": ("fused_moe.ck_moe_stage1", _CKTILE),
 }
 
 

@@ -63,6 +63,7 @@ from .flydsl import (
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_wrapper,
+    _get_flydsl_moe_kernels,
     _needs_swiglu_bias_support,
     _opus_a8w4_stage1_layout_mismatch,
     _stage1_inter_dim_pad,
@@ -150,6 +151,27 @@ def a8w4_caps(pads=False):
             g1u1=frozenset({True}),
             features=_PREQUANT_FEATURES,
             pads=pads,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
+        ),
+    )
+
+
+def a8w4_gfx942_caps():
+    """mxfp8 activations into MXFP4 weights on gfx942, which has no scaled MFMA: the
+    `_g942` FlyDSL stage 1 (MI325X only), gate and up separated, and the a16w4 stage 2
+    it hands a bf16 intermediate to."""
+    return (
+        Cap(
+            arch=frozenset({"gfx942"}),
+            act_in=frozenset({mxfp8()}),
+            w1=frozenset({mxfp4()}),
+            w2=frozenset({mxfp4()}),
+            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+            activation=frozenset({"silu", "swiglu", "situv2"}),
+            gate_mode=frozenset({"separated"}),
+            g1u1=frozenset({True}),
+            features=_FEATURES,
+            pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
     )
@@ -875,10 +897,71 @@ def flydsl_candidates(p, layout) -> tuple:
         return _flydsl_layout_candidates(a, b, s.model_dim, s.inter_dim)
     if p.w1.dtype == dtypes.i4x2:
         return _flydsl_int4_candidates(_out_token(p), s.model_dim)
+    if gfx942_a8w4(p):
+        return _flydsl_gfx942_a8w4_candidates(
+            _out_token(p), s.model_dim, s.inter_dim, _qi_tokens(s.m)
+        )
     if not b:
         return ()
     a = {dtypes.bf16: "bf16", dtypes.fp16: "fp16"}.get(p.act_in.dtype, a or "fp8")
     return _flydsl_candidates(a, b, _out_token(p), s.model_dim, s.inter_dim)
+
+
+def gfx942_a8w4(p) -> bool:
+    """mxfp8 activations into MXFP4 weights on gfx942, which only the `_g942` FlyDSL
+    stage 1 and the 1-stage SiTUv2 ASM kernel run."""
+    return p.arch == "gfx942" and p.act_in == mxfp8() and p.w1 == mxfp4()
+
+
+def _qi_tokens(token) -> bool:
+    """Whether the legacy tuner times the `_qi` `_g942` names at `token` tokens."""
+    from aiter.ops.flydsl.moe_kernels import A8W4_GFX942_QI_MAX_TOKEN
+
+    return token <= A8W4_GFX942_QI_MAX_TOKEN
+
+
+@functools.cache
+def _flydsl_gfx942_a8w4_candidates(out, model_dim, inter_dim, qi) -> tuple:
+    """`(stage, kernel, block_m)` of the legacy tuner's `gen_flydsl_2stages_task` for
+    gfx942 a8w4: the `_g942` stage 1 (`qi`: the `_qi` names too) whose tile fits
+    gfx942's LDS at `model_dim`, and the a16w4 stage 2 at its own `block_m`, within
+    160 KiB of LDS and with `tile_k` dividing `inter_dim` (its reduce and persist
+    names too: the tuner leaves them out for bf16 activations only)."""
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix.gemm1_a8w4_gfx942 import (
+        GFX942_LDS_BYTES,
+        a8w4_gfx942_stage1_lds_bytes,
+    )
+
+    s1 = _flydsl_kernels("get_flydsl_stage1_kernels_a8w4_gfx942")
+    s2 = _flydsl_kernels("get_flydsl_stage2_kernels", "bf16", "fp4", out)
+    out_list = []
+    for block_m in TUNE_BLOCK_MS:
+        for name, k in s1.items():
+            if (
+                k["tile_m"] != block_m
+                or (k["x_layout"] == "bf16" and not qi)
+                or not _split_k_fits(k, model_dim)
+            ):
+                continue
+            lds = a8w4_gfx942_stage1_lds_bytes(
+                k["tile_m"],
+                k["tile_n"],
+                k["tile_k"],
+                k.get("k_wave", 1),
+                model_dim,
+                k["x_layout"],
+            )
+            if lds <= GFX942_LDS_BYTES:
+                out_list.append((1, name, block_m))
+        for name, k in s2.items():
+            lds = k["tile_m"] * (k["tile_k"] * 2 + k["tile_n"] * 4)
+            if (
+                k["tile_m"] == block_m
+                and lds <= 160 * 1024
+                and not inter_dim % k["tile_k"]
+            ):
+                out_list.append((2, name, block_m))
+    return tuple(out_list)
 
 
 def _gfx942_a16w(p) -> bool:
@@ -900,7 +983,7 @@ def flydsl_param_space(segment, p, layout) -> tuple:
         return ()
     if p.activation.activation not in TUNED_ROW_ACTIVATIONS:
         return ()
-    stage = 1 if Op.GEMM1 in segment.covers else 2
+    stage = 1 if segment.covers[0] <= Op.GEMM1 else 2
     return tuple(
         Params(kernel=name, block_m=block_m)
         for st, name, block_m in flydsl_candidates(p, layout)
@@ -1217,6 +1300,69 @@ class FlydslGemm1Quant(_FlydslStage1):
         return fused_inter(fmt, params.get("kernel2"))
 
 
+class FlydslGemm1Gfx942(_FlydslStage1):
+    """The gfx942 a8w4 FlyDSL stage 1 (`_g942` names, MI325X only): it decodes the
+    MXFP4 weights to fp8 for gfx942's fp8 MFMA, reads w1 relaid for it
+    (`shuffle_weight_a8w4_gfx942`) and the activations `quant.a1` quantized into the
+    sorted layout, and writes its own sorted bf16 intermediate, which the a16w4 stage
+    2 reads as it is."""
+
+    name = "flydsl.gemm1_g942"
+    reach = "tuned"
+    covers = (Op.GEMM1, Op.QUANT_INTER)
+    # The `_qi` names quantize the bf16 activations themselves (x_layout "bf16").
+    quantizes_input = False
+
+    @property
+    def capabilities(self):
+        return with_clamps(a8w4_gfx942_caps(), RUNTIME_CLAMPS)
+
+    def owns(self, kernel) -> bool:
+        if kernel is None or kernel.family != kernel_names.FLYDSL or kernel.stage != 1:
+            return False
+        moe_kernels = _get_flydsl_moe_kernels()
+        params = moe_kernels.get_flydsl_kernel_params(kernel.format())
+        return (
+            moe_kernels.is_a8w4_gfx942_kernel(params)
+            and (params.get("x_layout") == "bf16") == self.quantizes_input
+        )
+
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("tokens", p.act_in))
+
+    def produces(self, p, params):
+        return Buf("inter", a16w4())
+
+    def check_call(self, run):
+        """Legacy's check that w1, its scale and the activations fit the kernel."""
+        c = run.c
+        kernel_name = run.metadata.stage1.keywords["kernelName"]
+        moe_kernels = _get_flydsl_moe_kernels()
+        moe_kernels.check_a8w4_gfx942_inputs(
+            c["w1"],
+            c["w1_scale"],
+            c["hidden_states"],
+            None,
+            moe_kernels.get_flydsl_kernel_params(kernel_name),
+            kernel_name,
+        )
+
+
+class FlydslGemm1Gfx942Raw(FlydslGemm1Gfx942):
+    """`flydsl.gemm1_g942` on the caller's bf16 activations, which it quantizes
+    itself (the `_qi` names)."""
+
+    name = "flydsl.gemm1_g942_qi"
+    covers = (Op.QUANT_A1, Op.QUANT_INTER)
+    quantizes_input = True
+
+    def reads(self, p):
+        return (Buf("sorted", None), CALL_INPUT)
+
+    def raw_input(self, c):
+        return c["hidden_states"].to(dtypes.bf16)
+
+
 def fused_inter(fmt, kernel2) -> Buf:
     """The intermediate a FlyDSL or Opus stage 1 quantizing it to `fmt` writes for
     GEMM2 `kernel2` (None before it is chosen): for a layout name (`_moe2_layout_`,
@@ -1341,6 +1487,7 @@ class FlydslGemm2(Stage2):
             )
             + a16w4_caps()
             + a16wi4_caps()
+            + a8w4_gfx942_caps()
             + a16w16_caps()
         )
 
@@ -1352,7 +1499,10 @@ class FlydslGemm2(Stage2):
         )
 
     def reads(self, p):
-        return (Buf("sorted", None), Buf("inter", p.act_in))
+        # On gfx942, fp8 activations into MXFP4 weights reach stage 2 as the bf16
+        # intermediate of `flydsl.gemm1_g942`, which only the a16w4 kernels read.
+        inter = a16w4() if gfx942_a8w4(p) else p.act_in
+        return (Buf("sorted", None), Buf("inter", inter))
 
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))

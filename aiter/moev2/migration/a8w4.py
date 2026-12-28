@@ -3,13 +3,13 @@
 """Path `a8w4`: mxfp8 activations into MXFP4 weights (1x32 groups, e8m0 scales).
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950
-whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu, Swiglu or
-SiTUv2, separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without global
-scales, scatter, HERD routing, deterministic mode or registered presort, with
-num_local_tokens, and caller activation scales only as fp8 activations with their
-a1_scale (`local.per_1x32_scale_ignored`). Today these
-resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu),
-or a tuned FlyDSL, MXMOE or Opus row
+and gfx942 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu,
+Swiglu or SiTUv2, separated or interleaved gate/up (separated only on gfx942), outside
+AITER_ONLINE_TUNE, without global scales, scatter, HERD routing, deterministic mode or
+registered presort, with num_local_tokens, and caller activation scales only as fp8
+activations with their a1_scale (`local.per_1x32_scale_ignored`). On gfx950 these
+resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu), or
+a tuned FlyDSL, MXMOE or Opus row
 (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus rows for weights not
 both preshuffled, with expert_mask or a stage 2 bias, and MXMOE rows under EP that are
 BM16, or without an atomic or reduce layout GEMM2. Interleaved keys outside the FlyDSL
@@ -21,8 +21,14 @@ back to the legacy code. Interleaved calls that legacy's grouped gfx1250 branch 
 gfx1250 device, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
 AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1` on
 tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed. Separated
-gate/up that no tuned row covers is declined too: legacy raises for it, as FlyDSL's fp8
-stage 1 reads interleaved gate/up only and CK has no kernel for it.
+gate/up that no tuned row covers is declined too: legacy raises for it on gfx950, as
+FlyDSL's fp8 stage 1 reads interleaved gate/up only and CK has no kernel for it.
+
+gfx942 has no scaled MFMA, so only its own kernels run there, from tuned rows: the
+`_g942` FlyDSL stage 1 with the a16w4 stage 2, and the 1-stage SiTUv2 ASM kernel, both on
+w1 relaid by `shuffle_weight_a8w4_gfx942` (tagged `a8w4_gfx942_layout`; the path claims
+such weights on gfx942 only). It takes separated gate/up there; the rest is declined,
+where legacy runs CK or CK-Tile, which build no fp4 instance for gfx942.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -30,9 +36,11 @@ aiter/moev2/README.md.
 """
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import paths
+from ..segments.asm import AsmFmoe1Stage
 from ..segments.ck import CkGemm1, CkGemm2
 from ..segments.ck_tile import (
     CktileGemm1,
@@ -42,6 +50,8 @@ from ..segments.ck_tile import (
 )
 from ..segments.mxfp4 import (
     FlydslGemm1,
+    FlydslGemm1Gfx942,
+    FlydslGemm1Gfx942Raw,
     FlydslGemm1Layout,
     FlydslGemm1Quant,
     FlydslGemm2,
@@ -60,7 +70,7 @@ from ..segments.sort import Sort, SortAux
 from . import local
 
 NAME = "a8w4"
-ARCHS = ("gfx950",)
+ARCHS = ("gfx942", "gfx950")
 SEGMENTS = (
     Sort(),
     SortAux(),
@@ -70,6 +80,8 @@ SEGMENTS = (
     FlydslGemm1(),
     FlydslGemm1Quant(),
     FlydslGemm1Layout(),
+    FlydslGemm1Gfx942(),
+    FlydslGemm1Gfx942Raw(),
     MxmoeGemm1(),
     MxmoeGemm1Raw(),
     MxmoeGemm1Unsorted(),
@@ -83,6 +95,7 @@ SEGMENTS = (
     FlydslLayoutGemm2Scatter(),
     MxmoeGemm2(),
     OpusGemm2(),
+    AsmFmoe1Stage(),
 )
 
 ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
@@ -103,7 +116,14 @@ def why_not(call):
         bias=True,
         act_params=True,
         pads=True,
+        gfx942_relaid=True,
     )
+    if (
+        reason is None
+        and GateMode(call["gate_mode"]) != GateMode.SEPARATED
+        and get_gfx_runtime() == "gfx942"
+    ):
+        reason = "gate/up not separated on gfx942"
     if reason is None and local.legacy_grouped_gfx1250(call):
         reason = "interleaved gate/up on legacy's grouped gfx1250 path"
     return reason
@@ -130,8 +150,10 @@ def takes(problem) -> bool:
         and problem.act_in == mxfp8()
         and (
             problem.gate_mode == GateMode.SEPARATED
-            or flydsl_mxfp4(problem)
-            or cktile_interleaved_swiglu(problem)
+            or (
+                problem.arch != "gfx942"
+                and (flydsl_mxfp4(problem) or cktile_interleaved_swiglu(problem))
+            )
         )
     )
 

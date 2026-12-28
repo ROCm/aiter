@@ -79,6 +79,10 @@ WHOLE_GRAPH = "impl.whole_graph"
 # and up (todo 5.3).
 CK_G1U0 = "CK 2-stage g1u0"
 ASM_G1U0 = "ASM stage 1 + CK stage 2 g1u0"
+# The legacy default branches of fp8 activations into MXFP4 weights on gfx942: CK
+# (fp4 instances compiled out of the gfx942 code, no fp8 x fp4 one) and CK-Tile (no fp8
+# x fp4 instance off gfx950).
+A8W4_GFX942 = "CK or CK-Tile a8w4 on gfx942"
 # The legacy 2-stage branches of interleaved MXFP4 gate/up without a tuned MXMOE row:
 # the FlyDSL and CK kernels read `w1` as separated, CK-Tile raises (todo 5.8).
 FLYDSL_INTERLEAVED = "FlyDSL 2-stage, interleaved gate/up"
@@ -401,7 +405,8 @@ RANKING = (
     # get_2stage_cfgs without a tuned row, mxfp8 activations into MXFP4 weights (a8w4),
     # Silu or SiTUv2: the heuristic FlyDSL fallback (gate/up interleaved). The a8w4 path
     # takes no other interleaved problem, and legacy raises for gate/up that FlyDSL's
-    # fp8 stage 1 does not read (CK has no kernel for it on gfx950).
+    # fp8 stage 1 does not read (CK has no kernel for it on gfx950). On gfx942 (gate/up
+    # separated: the path takes no other) legacy runs CK or CK-Tile split-K instead.
     Entry(
         "a8w4",
         match(
@@ -416,10 +421,15 @@ RANKING = (
                 when(flydsl_mxfp4=False, fp8_gate_up_unsupported=True),
                 legacy="fp8 activations with separated gate/up (legacy raises)",
             ),
+            Region(
+                when(flydsl_mxfp4=False, fp8_gate_up_unsupported=False),
+                legacy=A8W4_GFX942,
+            ),
         ],
     ),
     # The same with Swiglu: CK-Tile for gate/up interleaved, which it takes ahead of the
-    # FlyDSL fallback; legacy raises for gate/up FlyDSL's fp8 stage 1 does not read.
+    # FlyDSL fallback; legacy raises for gate/up FlyDSL's fp8 stage 1 does not read, but
+    # on gfx942, where it runs CK-Tile or CK.
     Entry(
         "a8w4_swiglu",
         match(
@@ -433,6 +443,10 @@ RANKING = (
             Region(
                 when(cktile_interleaved_swiglu=False, fp8_gate_up_unsupported=True),
                 legacy="fp8 activations with separated gate/up (legacy raises)",
+            ),
+            Region(
+                when(cktile_interleaved_swiglu=False, fp8_gate_up_unsupported=False),
+                legacy=A8W4_GFX942,
             ),
         ],
     ),

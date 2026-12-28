@@ -3882,6 +3882,35 @@ def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
         assert a4w4.claims({**call, **change}) == claimed, change
 
 
+def test_a8w4_claims_weights_relaid_for_gfx942_there_only(monkeypatch):
+    """w1 and its scale relaid for the gfx942 a8w4 kernels (tagged
+    `a8w4_gfx942_layout`), which read gate and up separated: path a8w4 claims them on
+    gfx942; elsewhere, and for any other path, legacy raises for them."""
+    from aiter.moev2.migration import a8w4, a16w4, local
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    call = {**_a4w4_op_call(), "quant_dtype_a": dtypes.fp8, "w1_scale": torch.empty(1)}
+    tagged = dict(call)
+    for name in ("w1", "w1_scale"):
+        tagged[name] = call[name].clone()
+        tagged[name].a8w4_gfx942_layout = True
+    relaid = "w1 / w1_scale relaid for the gfx942 a8w4 1-stage ASM kernel"
+    call_cache.clear()
+    for arch in ("gfx942", "gfx950"):
+        monkeypatch.setattr(local, "get_gfx_runtime", lambda arch=arch: arch)
+        monkeypatch.setattr(a8w4, "get_gfx_runtime", lambda arch=arch: arch)
+        assert a8w4.claims(call), arch
+        assert a8w4.why_not(tagged) == (None if arch == "gfx942" else relaid), arch
+        bf16 = {**tagged, "quant_dtype_a": dtypes.bf16}
+        bf16["activation"] = ActivationType.Situv2.value
+        assert a16w4.why_not(bf16) == relaid, arch
+    interleaved = {**call, "gate_mode": GateMode.INTERLEAVE.value}
+    assert a8w4.why_not(interleaved) is None
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(a8w4, "get_gfx_runtime", lambda: "gfx942")
+    assert a8w4.why_not(interleaved) == "gate/up not separated on gfx942"
+
+
 def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     from aiter.moev2.migration import a8w4, local
     from aiter.moev2.segments import grouped_gfx1250
@@ -5445,6 +5474,119 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         assert (v2, v2_logs) == (ref, logs)
 
 
+def test_gfx942_a8w4_rows_against_legacy(monkeypatch):
+    """On gfx942 path a8w4 runs the rows of the gfx942 kernels as legacy does, records
+    and logs: the `_g942` FlyDSL stage 1 (on `quant.a1`'s activations, or quantizing
+    them itself) with the a16w4 stage 2, and the SiTUv2 1-stage ASM. Without such a row
+    legacy runs CK or CK-Tile, which have no gfx942 kernel: v2 declines."""
+    from moe_dispatch import arch_sim
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch.ranking_table import A8W4_GFX942
+    from aiter.moev2.migration import a8w4
+
+    stage2 = "flydsl_moe2_abf16_wfp4_bf16_t16x256x128_atomic_bnt2_persist"
+    flydsl = {"block_m": 16, "ksplit": 0, "run_1stage": 0, "kernelName2": stage2}
+    rows = (
+        (
+            {**flydsl, "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t16x128x256_g942"},
+            ("sort", "quant.a1", "flydsl.gemm1_g942", "flydsl.gemm2"),
+        ),
+        (
+            {
+                **flydsl,
+                "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t16x32x256_g942_kw2_qi",
+            },
+            ("sort", "flydsl.gemm1_g942_qi", "flydsl.gemm2"),
+        ),
+        (
+            {
+                "block_m": 32,
+                "ksplit": 0,
+                "run_1stage": 1,
+                "flat": 0,
+                "xbf16": 0,
+                "kernelName1": (
+                    "_ZN5aiter50fmoe_bf16_pertokenMXfp4Fp8_g1u1_novs_situv2_32x256E"
+                ),
+                "kernelName2": "",
+            },
+            ("sort", "asm.fmoe_1stage"),
+        ),
+    )
+    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+    # Merged here, so legacy logs no merge while its lines are captured.
+    assert AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        args = (256, 3584, 512, 896, 16, dtypes.bf16, dtypes.fp8, dtypes.fp4x2)
+        args += (QuantType.per_1x32, True, ActivationType.Situv2, False, 0, 0)
+        kwargs = {"is_shuffled": True, "situ_beta": 4.0, "situ_linear_beta": 25.0}
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        args, kwargs = p.legacy_key()
+        assert a8w4.takes(p)
+        for row, structure in rows:
+            _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+            (ref, logs), (v2, v2_logs) = _legacy_and_v2(a8w4, args, kwargs)
+            assert v2 is not None and (v2, v2_logs) == (ref, logs), structure
+            res = resolver.resolve(p, a8w4.SEGMENTS)
+            assert res.plan.structure()[0] == structure
+        _both_read(monkeypatch, ({}, {}))
+        (ref, _), (v2, _) = _legacy_and_v2(a8w4, args, kwargs)
+        assert ref["stage1"]["fn"] == "fused_moe.ck_moe_stage1" and v2 is None
+        declined = resolver.resolve(p, a8w4.SEGMENTS).declined
+        assert declined.endswith(f"{A8W4_GFX942} is not ported"), declined
+        # The gfx942 kernels read gate and up separated only.
+        interleaved = MoeProblem.from_legacy_key(
+            *args, **{**kwargs, **_interleaved()}, arch=gfx, cu_num=cu_num
+        )
+        assert not a8w4.takes(interleaved)
+
+
+def test_gfx942_a8w4_stage1_writes_the_stage2_input():
+    """The `_g942` stage 1 allocates and returns the a16w4 stage 2's bf16 input,
+    unquantized; it checks the inputs as legacy does before its launch."""
+    from aiter.moev2.execute.metadata import MOEMetadata
+    from aiter.moev2.segments import mxfp4, quant
+    from aiter.moev2.segments.flydsl import (
+        _flydsl_stage1_wrapper,
+        _is_a8w4_gfx942_stage1,
+    )
+
+    g942 = functools.partial(
+        _flydsl_stage1_wrapper,
+        kernelName="flydsl_moe1_afp8_wfp4_bf16_t16x128x256_g942",
+    )
+    gui = functools.partial(
+        _flydsl_stage1_wrapper,
+        kernelName="flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w2_gui",
+    )
+    assert _is_a8w4_gfx942_stage1(g942) and not _is_a8w4_gfx942_stage1(gui)
+    inter = torch.empty(32, 8, dtype=dtypes.bf16)
+    run = types.SimpleNamespace(
+        c=types.SimpleNamespace(topk=2, inter_dim=8),
+        metadata=MOEMetadata(g942, None, 16, 0),
+        token_num=4,
+        stage1_func=_flydsl_stage1_wrapper,
+        values={
+            "sorted": types.SimpleNamespace(m_indices=None),
+            "inter": (inter, None),
+        },
+    )
+    quant.inter_from_stage1(run, torch.empty(1))
+    assert run.values["inter"][0] is inter and run.values["inter"][1] is None
+    w1 = torch.empty(4, 32, 32, dtype=dtypes.fp4x2)
+    w1_scale = torch.empty(4, 32, 2, dtype=torch.uint8)
+    run.c = {
+        "w1": w1,
+        "w1_scale": w1_scale,
+        "hidden_states": torch.empty(2, 64, dtype=dtypes.bf16),
+    }
+    with pytest.raises(ValueError, match="a8w4_gfx942_layout"):
+        mxfp4.FlydslGemm1Gfx942().check_call(run)
+    w1.a8w4_gfx942_layout = w1_scale.a8w4_gfx942_layout = True
+    mxfp4.FlydslGemm1Gfx942().check_call(run)
+
+
 def test_activation_clamp_reads_the_limit_per_activation():
     from aiter.ops.moe_limits import activation_clamp, caller_swiglu_limit
 
@@ -6436,6 +6578,61 @@ def test_flydsl_param_space_splits_the_legacy_candidates_by_segment():
     a16w4 = _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Situv2)
     gemm2 = [p["kernel"] for p in mxfp4.FlydslGemm2().param_space(a16w4)]
     assert gemm2 and not any("_reduce" in n or "_persist" in n for n in gemm2)
+
+
+def test_gfx942_a8w4_param_space_is_the_legacy_tuners():
+    """Legacy tunes gfx942 a8w4 over FlyDSL alone: the `_g942` stage 1 (the `_qi`
+    names up to `A8W4_GFX942_QI_MAX_TOKEN` tokens) and the a16w4 stage 2 at its own
+    block_m, its reduce and persist names too; each pair is a tuned plan."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w4
+    from aiter.moev2.segments import asm, mxfp4
+    from aiter.moev2.tuning.candidates import Filters
+    from aiter.ops.flydsl.moe_kernels import A8W4_GFX942_QI_MAX_TOKEN
+
+    g942, qi = mxfp4.FlydslGemm1Gfx942(), mxfp4.FlydslGemm1Gfx942Raw()
+    gemm2 = mxfp4.FlydslGemm2()
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        for token in (A8W4_GFX942_QI_MAX_TOKEN, A8W4_GFX942_QI_MAX_TOKEN + 1):
+            args = (token, 3584, 512, 896, 16, dtypes.bf16, dtypes.fp8, dtypes.fp4x2)
+            args += (QuantType.per_1x32, True, ActivationType.Situv2, False, 0, 0)
+            p = MoeProblem.from_legacy_key(
+                *args, is_shuffled=True, arch=gfx, cu_num=cu_num
+            )
+            stage1 = g942.param_space(p)
+            assert stage1 and all("_g942" in c["kernel"] for c in stage1)
+            assert not any(c["kernel"].endswith("_qi") for c in stage1)
+            raw = qi.param_space(p)
+            assert all(c["kernel"].endswith("_qi") for c in raw)
+            assert bool(raw) == (token <= A8W4_GFX942_QI_MAX_TOKEN), token
+            stage2 = gemm2.param_space(p)
+            names = [c["kernel"] for c in stage2]
+            assert all(n.startswith("flydsl_moe2_abf16_wfp4_bf16_") for n in names)
+            assert any("_reduce" in n for n in names)
+            assert any("_persist" in n for n in names)
+            assert asm.AsmFmoe1Stage().param_space(p) == ()
+            assert mxfp4.FlydslGemm1().param_space(p) == ()
+        first = stage1[0]
+        second = next(c for c in stage2 if c["block_m"] == first["block_m"])
+        structure = next(
+            s
+            for s in resolver.feasible_plans(p, a8w4.SEGMENTS)[0]
+            if g942.name in {segment.name for segment in s}
+        )
+        res = resolver.build(p, structure, {g942.name: first, gemm2.name: second})
+        assert res.plan is not None and res.plan.source == "tuned", res.declined
+    only = Filters.from_env({"TUNE_ONLY": "flydsl"}).only
+    assert {g942.name, qi.name, gemm2.name} <= only
+
+
+def test_gfx942_a8w4_qi_stage1_reads_bf16_activations():
+    """Legacy hands a `_qi` stage 1 the caller's activations as bf16."""
+    from aiter.moev2.segments import mxfp4
+
+    c = {"hidden_states": torch.empty(2, 64, dtype=dtypes.fp16)}
+    assert mxfp4.FlydslGemm1Gfx942Raw().raw_input(c).dtype == dtypes.bf16
+    assert mxfp4.FlydslGemm1Gfx942().raw_input(c) is c["hidden_states"]
 
 
 def test_flydsl_param_space_lists_the_int4_atomic_and_reduce_stage2():
@@ -7459,8 +7656,9 @@ def test_asm_1stage_runs_the_formats_only_a_tuned_row_reaches(monkeypatch):
     for arch, keys in asm.FMOE_1STAGE_TUNED_KEYS.items():
         for activation, quant, out, q, _q_w, g1u1, doweight in keys:
             if quant == QuantType.per_1x32:
-                # Post-reduction rows only, which no tuner lists:
-                # test_post_reduction_rows_run_on_their_sort_as_legacy.
+                # Post-reduction rows and the gfx942 a8w4 kernel:
+                # test_post_reduction_rows_run_on_their_sort_as_legacy and
+                # test_gfx942_a8w4_rows_against_legacy.
                 continue
             q = dtypes.fp8 if q == "fp8" else q
             p = _fmoe_problem(activation, q, quant, doweight, arch, out, g1u1)

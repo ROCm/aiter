@@ -159,7 +159,7 @@ def presort_registered() -> bool:
 def gfx942_a8w4_layout(call) -> bool:
     """`w1` or `w1_scale` is relaid for the gfx942 MXFP8 x MXFP4 kernels, the 1-stage
     ASM kernel and the `_g942` FlyDSL stage 1 (tagged `a8w4_gfx942_layout`). Legacy
-    raises unless one of them runs, and no v2 segment runs them."""
+    raises unless one of them runs; only path a8w4 runs them, on gfx942."""
     return any(
         getattr(call[name], "a8w4_gfx942_layout", False) for name in ("w1", "w1_scale")
     )
@@ -179,6 +179,7 @@ def why_not(
     act_params=False,
     pads=False,
     g1u0=False,
+    gfx942_relaid=False,
 ):
     """Why a local path does not claim the `fused_moe_` call, or None if it does.
 
@@ -187,9 +188,10 @@ def why_not(
     in `activations` and a gate mode in `gate_modes`, no global scales, scatter, HERD
     routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE, on
     `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not relaid for the gfx942
-    a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up (g1u1); int8 weights only
-    without doweight_stage1; per_1x32 activation scales only where a kernel reads them
-    (`per_1x32_scale_ignored`). A caller-chosen `quant_dtype_a`, bias tensors,
+    a8w4 kernels (unless `gfx942_relaid`, on gfx942), and, unless `g1u0`, `w1`
+    holding gate and up (g1u1); int8 weights only without doweight_stage1; per_1x32
+    activation scales only where a kernel reads them (`per_1x32_scale_ignored`). A
+    caller-chosen `quant_dtype_a`, bias tensors,
     `beta`/`linear_beta` and padding only where allowed; any valid `swiglu_limit`
     (`moe_limits.activation_clamp`; the segments decline a clamp they do not apply),
     not a negative or NaN one. With `act_dtypes`, the
@@ -245,7 +247,7 @@ def why_not(
         return f"w2 dtype {w2.dtype} differs from w1 dtype {w1.dtype}"
     if w1.dim() != 3 or w2.dim() != 3:
         return f"weights of {w1.dim()} / {w2.dim()} dimensions"
-    if gfx942_a8w4_layout(call):
+    if gfx942_a8w4_layout(call) and not (gfx942_relaid and arch == "gfx942"):
         return "w1 / w1_scale relaid for the gfx942 a8w4 1-stage ASM kernel"
     # No ASM int8 stage 1 applies the routing weights; legacy raises in its kernel lookup.
     if w1.dtype == dtypes.i8 and call["doweight_stage1"]:

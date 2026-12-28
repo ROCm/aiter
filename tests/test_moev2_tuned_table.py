@@ -544,7 +544,7 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         for reason, n in by_reason.items()
         if reason == "no path takes the key"
     )
-    assert len(skipped) == untaken == 68
+    assert len(skipped) == untaken == 36
     # A row some path gets no plan for is held as its cells, as the reader gives them.
     held = {k: convert.cells(v) for k, v in shipped.cells.items()}
     assert held == {k: v for k, v in want.items() if k not in skipped}

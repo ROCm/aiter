@@ -348,8 +348,9 @@ class Segment:
       `output_aux`, which the resolver reads off the boundaries), `call_args(c)` the
       arguments taken from the call; `stage.Stage1.stage1_args` and
       `stage.Stage2.stage2_args` the arguments of a family's kernel,
-      `stage.Stage2.launch` the launch (`comm_fused.stage2_rs` runs the plan's stage 2
-      kernel through its runner).
+      `stage.Stage1.raw_input` the caller's activations as a stage 1 quantizing them
+      itself reads them, `stage.Stage2.launch` the launch (`comm_fused.stage2_rs`
+      runs the plan's stage 2 kernel through its runner).
     - Lifecycle, for stateful segments (`MoeEngine` calls them on the segments a plan
       lists in `BucketPlan.stateful`, each instance once): `workspace_bytes()` is the
       `MemoryNeed` that `prepare` will allocate, known before it does (the engine sums
