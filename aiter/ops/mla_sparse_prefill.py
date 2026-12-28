@@ -779,21 +779,150 @@ def _mla_sparse_prefill_fake(
 # so cannot be asked to honour a pin it has no kernel for.
 # Use K64 for the validated large-N, single-split capture shapes.
 # N256/P640 uses the separately validated four-slot pipeline below.
-_FLYDSL_KV64_P128_TOKENS = frozenset((
-    256, 512, 896, 1024, 2176, 2816, 2944, 3072, 3200, 3328, 3584, 3968, 4224, 4352, 4608,
-    4992, 5760, 6400, 6912, 8192, 8448, 8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472, 9600,
-    9728, 9856, 10240, 10496, 10624, 10880, 11008, 11264, 11520, 11648, 12032, 12288, 12544,
-    12800, 12928, 13056, 13312, 13568, 13696, 13824, 13952, 14208, 14336, 14464, 14592, 14720,
-    14848, 15232, 15360, 15488, 15616, 15744, 15872, 16000, 16128, 16256, 16384,
-))
+_FLYDSL_KV64_P128_TOKENS = frozenset(
+    (
+        256,
+        512,
+        896,
+        1024,
+        2176,
+        2816,
+        2944,
+        3072,
+        3200,
+        3328,
+        3584,
+        3968,
+        4224,
+        4352,
+        4608,
+        4992,
+        5760,
+        6400,
+        6912,
+        8192,
+        8448,
+        8576,
+        8704,
+        8832,
+        8960,
+        9088,
+        9216,
+        9344,
+        9472,
+        9600,
+        9728,
+        9856,
+        10240,
+        10496,
+        10624,
+        10880,
+        11008,
+        11264,
+        11520,
+        11648,
+        12032,
+        12288,
+        12544,
+        12800,
+        12928,
+        13056,
+        13312,
+        13568,
+        13696,
+        13824,
+        13952,
+        14208,
+        14336,
+        14464,
+        14592,
+        14720,
+        14848,
+        15232,
+        15360,
+        15488,
+        15616,
+        15744,
+        15872,
+        16000,
+        16128,
+        16256,
+        16384,
+    )
+)
 
-_FLYDSL_KV64_P640_TOKENS = frozenset((
-    512, 896, 1024, 2048, 2176, 2816, 2944, 3072, 3200, 3328, 3584, 3968, 4224, 4352, 4608,
-    4992, 5760, 6400, 6912, 8192, 8448, 8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472, 9600,
-    9728, 9856, 10240, 10496, 10624, 10880, 11008, 11264, 11520, 11648, 12032, 12288, 12544,
-    12800, 12928, 13056, 13312, 13568, 13696, 13824, 13952, 14208, 14336, 14464, 14592, 14720,
-    14848, 15232, 15360, 15488, 15616, 15744, 15872, 16000, 16128, 16256, 16384,
-))
+_FLYDSL_KV64_P640_TOKENS = frozenset(
+    (
+        512,
+        896,
+        1024,
+        2048,
+        2176,
+        2816,
+        2944,
+        3072,
+        3200,
+        3328,
+        3584,
+        3968,
+        4224,
+        4352,
+        4608,
+        4992,
+        5760,
+        6400,
+        6912,
+        8192,
+        8448,
+        8576,
+        8704,
+        8832,
+        8960,
+        9088,
+        9216,
+        9344,
+        9472,
+        9600,
+        9728,
+        9856,
+        10240,
+        10496,
+        10624,
+        10880,
+        11008,
+        11264,
+        11520,
+        11648,
+        12032,
+        12288,
+        12544,
+        12800,
+        12928,
+        13056,
+        13312,
+        13568,
+        13696,
+        13824,
+        13952,
+        14208,
+        14336,
+        14464,
+        14592,
+        14720,
+        14848,
+        15232,
+        15360,
+        15488,
+        15616,
+        15744,
+        15872,
+        16000,
+        16128,
+        16256,
+        16384,
+    )
+)
+
 
 @functools.cache
 def _prefill_io_launch_tools():
@@ -824,9 +953,17 @@ def _mla_sparse_prefill_native(
     miss reaches the original Opus validation and kernel dispatch unchanged.
     """
     return _opus_sparse_prefill(
-        q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
-        kv, kv_indices_extend, kv_indptr_extend, attn_sink,
-        softmax_scale, out, num_kv_splits,
+        q,
+        unified_kv,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        softmax_scale,
+        out,
+        num_kv_splits,
     )
 
 
@@ -927,7 +1064,9 @@ def _mla_sparse_prefill_routed(
     # Preserve the actual original Opus split count before choosing a primary.
     if (
         os.getenv("AITER_FLYDSL_SPARSE_MLA", "1") == "1"
-        and q.is_cuda and q.ndim == 3 and (query_shape := q.shape)[0] >= 1
+        and q.is_cuda
+        and q.ndim == 3
+        and (query_shape := q.shape)[0] >= 1
         and query_shape[1:] == (64, 512)
         and (query_dtype := q.dtype) == torch.bfloat16
         and get_gfx_runtime() == "gfx1250"
@@ -943,22 +1082,28 @@ def _mla_sparse_prefill_routed(
             fit = _opus_split_fit("gfx1250", "v4_a16w16", 64)
             selected_splits = _kv_splits(num_kv_splits, fit, query_shape[0], 64, nnz)
             query_metadata = (query_shape, query_device, query_dtype)
-            if selected_splits == 1:
-                from .flydsl.sparse_mla_main112_s1 import _try_prefill_query_validated
-                result = _try_prefill_query_validated(
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
-                    kv, kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    softmax_scale, query_metadata=query_metadata,
-                )
-            else:
+            # API qualification retains the real native S1 main below.
+            # The split bridge selects its accepted default N/S range without
+            # tuning envs; no removed instruction-copy kernel is a fallback.
+            if selected_splits > 1:
                 from .flydsl.sparse_mla_main144 import try_prefill
+
                 result = try_prefill(
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
-                    kv, kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    softmax_scale, selected_splits, query_metadata=query_metadata,
+                    q,
+                    unified_kv,
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                    attn_sink,
+                    out,
+                    softmax_scale,
+                    selected_splits,
+                    query_metadata=query_metadata,
                 )
-            if result is not None:
-                return result
+                if result is not None:
+                    return result
 
     if out is None:
         return _mla_sparse_prefill_contract(
