@@ -40,7 +40,21 @@ def use_table(op, monkeypatch, arch):
 def test_width_and_row_cutoffs(op, monkeypatch):
     table = use_table(op, monkeypatch, "gfx1201")
     # Only two exact widths above 2048 have small-M overrides.
-    widths = (512, 513, 1024, 1025, 2048, 2049, 3071, 3072, 3073, 4095, 4096, 4097)
+    widths = (
+        512,
+        513,
+        1024,
+        1025,
+        2047,
+        2048,
+        2049,
+        3071,
+        3072,
+        3073,
+        4095,
+        4096,
+        4097,
+    )
     for m, n in itertools.product((252, 253, 256, 257), widths):
         if 253 <= m <= 256 and (513 <= n <= 2048 or n in (3072, 4096)):
             bound = next(b for b in (1024, 2048, 3072, 4096) if n <= b)
@@ -51,18 +65,23 @@ def test_width_and_row_cutoffs(op, monkeypatch):
         assert op._get_config(m, n, 16, False, True, False) == table[key], (m, n)
 
 
-def test_precision_and_modes_at_same_shape(op, monkeypatch):
-    table = use_table(op, monkeypatch, "gfx1151")
-    base = "N_LEQ_2048.M_LEQ_16384"
-    special = base + ".RESBITS_GEQ_32.LAYERSCALE_GEQ_1.RMS_GEQ_1.ROUND_LEQ_0"
-    for m, n in itertools.product((4095, 4096, 16384, 16385), (2047, 2048, 2049)):
+@pytest.mark.parametrize(
+    "arch,first,next_width", [("gfx1151", 4096, 3072), ("gfx1201", 8192, 3071)]
+)
+def test_precision_and_modes_at_same_shape(op, monkeypatch, arch, first, next_width):
+    table = use_table(op, monkeypatch, arch)
+    bucket = "N_LEQ_2048.M_LEQ_16384"
+    special = bucket + ".RESBITS_GEQ_32.LAYERSCALE_GEQ_1.RMS_GEQ_1.ROUND_LEQ_0"
+    for m, n in itertools.product((first - 1, first, 16384, 16385), (2047, 2048, 2049)):
         for bits, vector, rms, rounding in itertools.product(
             (16, 32), (False, True), (False, True), (False, True)
         ):
-            key = "N_LEQ_2048" if n <= 2048 else "N_LEQ_3072"
-            if 4096 <= m <= 16384 and n == 2048:
-                use_special = bits == 32 and vector and rms and not rounding
-                key = special if use_special else base
+            key = "N_LEQ_2048" if n <= 2048 else f"N_LEQ_{next_width}"
+            if first <= m <= 16384 and n == 2048:
+                if bits == 32 and vector and rms and not rounding:
+                    key = special
+                elif arch == "gfx1151":
+                    key = bucket
             got = op._get_config(m, n, bits, vector, rms, rounding)
             assert got == table[key], (m, n, bits, vector, rms, rounding)
 

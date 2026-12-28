@@ -401,6 +401,7 @@ def layer_scale_reference(residual, x, gate, weight, *, rms_norm):
         (4096, 2048, torch.bfloat16, True),
         (4096, 2048, torch.float32, True),
         (4096, 2048, torch.float16, False),
+        (8193, 2048, torch.float16, True),  # Odd tail on gfx1151, long rows on gfx1201.
         (17, 383, torch.bfloat16, False),
         (17, 12000, torch.float16, True),
     ],

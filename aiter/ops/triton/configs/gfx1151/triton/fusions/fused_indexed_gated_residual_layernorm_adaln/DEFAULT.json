@@ -12,7 +12,7 @@
         "waves_per_eu": 2
     },
     "N_LEQ_2048.M_LEQ_16384.RESBITS_GEQ_32.LAYERSCALE_GEQ_1.RMS_GEQ_1.ROUND_LEQ_0": {
-        "BLOCK_M": 1,
+        "BLOCK_M": 2,
         "BLOCK_N": 2048,
         "num_warps": 16,
         "waves_per_eu": 4
