@@ -47,6 +47,35 @@ def set_use_gemm_splitk_bf16(value: bool):
     _USE_GEMM_SPLITK_BF16 = value
 
 
+def _sum_splits(y_pp, y, num_splits):
+    # Adds the first num_splits (M, N) partials of y_pp into y with the shared split-K reduce kernel.
+    max_splits, M, N = y_pp.shape
+    REDUCE_BLOCK_SIZE_M = 16
+    # TODO: Need to debug - REDUCE_BLOCK_SIZE_N=128 with fp32 partials fails
+    REDUCE_BLOCK_SIZE_N = 128 if y_pp.dtype != torch.float32 else 64
+    grid = (triton.cdiv(M, REDUCE_BLOCK_SIZE_M), triton.cdiv(N, REDUCE_BLOCK_SIZE_N))
+    _gemm_splitk_reduce_kernel[grid](
+        y_pp,
+        y,
+        None,
+        M,
+        N,
+        y_pp.stride(0),
+        y_pp.stride(1),
+        y_pp.stride(2),
+        y.stride(0),
+        y.stride(1),
+        REDUCE_BLOCK_SIZE_M,
+        REDUCE_BLOCK_SIZE_N,
+        num_splits,
+        triton.next_power_of_2(max_splits),
+        ADD_BIAS=False,
+        activation="",
+        use_activation=False,
+        KERNEL_NAME="_gemm_afp4wfp4_reduce_kernel",
+    )
+
+
 def get_splitk(K: int, BLOCK_SIZE_K: int, NUM_KSPLIT: int):
     # heuristics for make "EVEN_K == True" as much as possible
     NUM_KSPLIT_STEP = 2
@@ -283,37 +312,8 @@ def gemm_afp4wfp4_(
     if return_y_pp:
         return y_pp
     elif config["NUM_KSPLIT"] > 1:
-        REDUCE_BLOCK_SIZE_M = 16
-        # TODO: Need to debug - REDUCE_BLOCK_SIZE_N=128 with fp32 partials fails
-        # NOTE: REDUCE_BLOCK_SIZE_N=16 gives best perf with fp32 partials and
-        # REDUCE_BLOCK_SIZE_N=128 gives best perf with bf16 partials
-        REDUCE_BLOCK_SIZE_N = 128 if _USE_GEMM_SPLITK_BF16 else 64
-        ACTUAL_KSPLIT = triton.cdiv(K, (config["SPLITK_BLOCK_SIZE"] // 2))
-
-        grid_reduce = (
-            triton.cdiv(M, REDUCE_BLOCK_SIZE_M),
-            triton.cdiv(N, REDUCE_BLOCK_SIZE_N),
-        )
-        _gemm_splitk_reduce_kernel[grid_reduce](
-            y_pp,
-            y,
-            None,
-            M,
-            N,
-            y_pp.stride(0),
-            y_pp.stride(1),
-            y_pp.stride(2),
-            y.stride(0),
-            y.stride(1),
-            REDUCE_BLOCK_SIZE_M,
-            REDUCE_BLOCK_SIZE_N,
-            ACTUAL_KSPLIT,
-            triton.next_power_of_2(config["NUM_KSPLIT"]),
-            ADD_BIAS=False,
-            activation="",
-            use_activation=False,
-            KERNEL_NAME="_gemm_afp4wfp4_reduce_kernel",
-        )
+        num_splits = triton.cdiv(K, (config["SPLITK_BLOCK_SIZE"] // 2))
+        _sum_splits(y_pp, y, num_splits)
 
     return y
 
@@ -460,67 +460,10 @@ def gemm_afp4wfp4_preshuffled_scales(
     )
 
     if config["NUM_KSPLIT"] > 1:
-        REDUCE_BLOCK_SIZE_M = 16
-        # TODO: Need to debug - REDUCE_BLOCK_SIZE_N=128 with fp32 partials fails
-        # NOTE: REDUCE_BLOCK_SIZE_N=16 gives best perf with fp32 partials and
-        # REDUCE_BLOCK_SIZE_N=128 gives best perf with bf16 partials
-        REDUCE_BLOCK_SIZE_N = 128 if _USE_GEMM_SPLITK_BF16 else 64
-        ACTUAL_KSPLIT = triton.cdiv(K, (config["SPLITK_BLOCK_SIZE"] // 2))
-
-        grid_reduce = (
-            triton.cdiv(M, REDUCE_BLOCK_SIZE_M),
-            triton.cdiv(N, REDUCE_BLOCK_SIZE_N),
-        )
-        _gemm_splitk_reduce_kernel[grid_reduce](
-            y_pp,
-            y,
-            None,
-            M,
-            N,
-            y_pp.stride(0),
-            y_pp.stride(1),
-            y_pp.stride(2),
-            y.stride(0),
-            y.stride(1),
-            REDUCE_BLOCK_SIZE_M,
-            REDUCE_BLOCK_SIZE_N,
-            ACTUAL_KSPLIT,
-            triton.next_power_of_2(config["NUM_KSPLIT"]),
-            ADD_BIAS=False,
-            activation="",
-            use_activation=False,
-            KERNEL_NAME="_gemm_afp4wfp4_reduce_kernel",
-        )
+        num_splits = triton.cdiv(K, (config["SPLITK_BLOCK_SIZE"] // 2))
+        _sum_splits(y_pp, y, num_splits)
 
     return y
-
-
-def _sum_splits(y_pp, y):
-    # Adds the (splits, M, N) partials into y with the shared split-K reduce kernel.
-    num_splits, M, N = y_pp.shape
-    REDUCE_BLOCK_SIZE_M = 16
-    REDUCE_BLOCK_SIZE_N = 128 if y_pp.dtype != torch.float32 else 64
-    grid = (triton.cdiv(M, REDUCE_BLOCK_SIZE_M), triton.cdiv(N, REDUCE_BLOCK_SIZE_N))
-    _gemm_splitk_reduce_kernel[grid](
-        y_pp,
-        y,
-        None,
-        M,
-        N,
-        y_pp.stride(0),
-        y_pp.stride(1),
-        y_pp.stride(2),
-        y.stride(0),
-        y.stride(1),
-        REDUCE_BLOCK_SIZE_M,
-        REDUCE_BLOCK_SIZE_N,
-        num_splits,
-        triton.next_power_of_2(num_splits),
-        ADD_BIAS=False,
-        activation="",
-        use_activation=False,
-        KERNEL_NAME="_gemm_afp4wfp4_reduce_kernel",
-    )
 
 
 def _gemm_mxfp4_preshuffle_gfx1250(
@@ -668,7 +611,7 @@ def _gemm_mxfp4_preshuffle_gfx1250(
         return c
     if y is None:
         y = torch.empty((M, N), dtype=dtype, device=x_fp4.device)
-    _sum_splits(c, y)
+    _sum_splits(c, y, num_ksplit)
     return y
 
 
@@ -858,37 +801,8 @@ def gemm_afp4wfp4_preshuffle(
     if return_y_pp:
         return y_pp
     elif config["NUM_KSPLIT"] > 1:
-        REDUCE_BLOCK_SIZE_M = 16
-        # TODO: Need to debug - REDUCE_BLOCK_SIZE_N=128 with fp32 partials fails
-        # NOTE: REDUCE_BLOCK_SIZE_N=16 gives best perf with fp32 partials and
-        # REDUCE_BLOCK_SIZE_N=128 gives best perf with bf16 partials
-        REDUCE_BLOCK_SIZE_N = 128 if _USE_GEMM_SPLITK_BF16 else 64
-        ACTUAL_KSPLIT = triton.cdiv(K_bytes, (config["SPLITK_BLOCK_SIZE"] // 2))
-
-        grid_reduce = (
-            triton.cdiv(M, REDUCE_BLOCK_SIZE_M),
-            triton.cdiv(N, REDUCE_BLOCK_SIZE_N),
-        )
-        _gemm_splitk_reduce_kernel[grid_reduce](
-            y_pp,
-            y,
-            None,
-            M,
-            N,
-            y_pp.stride(0),
-            y_pp.stride(1),
-            y_pp.stride(2),
-            y.stride(0),
-            y.stride(1),
-            REDUCE_BLOCK_SIZE_M,
-            REDUCE_BLOCK_SIZE_N,
-            ACTUAL_KSPLIT,
-            triton.next_power_of_2(config["NUM_KSPLIT"]),
-            ADD_BIAS=False,
-            activation="",
-            use_activation=False,
-            KERNEL_NAME="_gemm_afp4wfp4_reduce_kernel",
-        )
+        num_splits = triton.cdiv(K_bytes, (config["SPLITK_BLOCK_SIZE"] // 2))
+        _sum_splits(y_pp, y, num_splits)
 
     return y
 

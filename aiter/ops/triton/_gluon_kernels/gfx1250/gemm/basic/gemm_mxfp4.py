@@ -8,9 +8,10 @@ from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     create_store_layout,
     create_tdm_store_layout,
     depreshuffle_b,
+    fp4_wmma_rows,
     store_tile_from_registers,
 )
-from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 SCALE_GROUP_ELEMS = 32
@@ -77,8 +78,7 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
         warp_bases = [[1, 0], [0, 1], [2, 0]]
         reg_bases = []
 
-    # gfx1250-strict has no 32x16x128 FP4 WMMA, so it runs the 16x16x128 f8f6f4 one.
-    wmma_m = 16 if get_arch() == "gfx1250-strict" else 32
+    wmma_m = fp4_wmma_rows()
 
     # e2m1 uses instr_shape [16,16,64] for operands
     wmma_layout = gl.amd.AMDWMMALayout(
@@ -349,10 +349,34 @@ def _store_c(
         )
         gl.amd.gfx1250.tdm.async_wait(0)
     elif REGISTER_STORE == 1:
-        store_tile_from_registers(c_ptr, c, tile_m, tile_n, M, N, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, acc.type.layout)  # fmt: skip
+        store_tile_from_registers(
+            c_ptr,
+            c,
+            tile_m,
+            tile_n,
+            M,
+            N,
+            stride_c_m,
+            stride_c_n,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            acc.type.layout,
+        )
     else:
         c = gl.convert_layout(c, coalesced_store_layout)
-        store_tile_from_registers(c_ptr, c, tile_m, tile_n, M, N, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, coalesced_store_layout)  # fmt: skip
+        store_tile_from_registers(
+            c_ptr,
+            c,
+            tile_m,
+            tile_n,
+            M,
+            N,
+            stride_c_m,
+            stride_c_n,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            coalesced_store_layout,
+        )
 
 
 _gemm_mxfp4_preshuffle_gfx1250_repr = make_kernel_repr(
@@ -472,18 +496,10 @@ def gemm_mxfp4_preshuffle_gfx1250(
     pid = gl.program_id(axis=0)
     split_idx = pid % NUM_KSPLIT
     tile = pid // NUM_KSPLIT
-    tiles_n = gl.cdiv(N, BLOCK_SIZE_N)
-    if GROUP_SIZE_M == 1:
-        tile_m = tile // tiles_n
-        tile_n = tile - tile_m * tiles_n
-    else:
-        # GROUP_SIZE_M tile rows walk N together, so their B tiles stay in L2.
-        tiles_m = gl.cdiv(M, BLOCK_SIZE_M)
-        tiles_per_group = GROUP_SIZE_M * tiles_n
-        group_first_m = (tile // tiles_per_group) * GROUP_SIZE_M
-        group_rows = min(tiles_m - group_first_m, GROUP_SIZE_M)
-        tile_m = group_first_m + (tile % tiles_per_group) % group_rows
-        tile_n = (tile % tiles_per_group) // group_rows
+    # GROUP_SIZE_M tile rows walk N together, so their B tiles stay in L2.
+    tile_m, tile_n = pid_grid(
+        tile, gl.cdiv(M, BLOCK_SIZE_M), gl.cdiv(N, BLOCK_SIZE_N), GROUP_SIZE_M
+    )
 
     # This split's K range starts at split_k_start, a multiple of BLOCK_SIZE_K.
     split_k_start = split_idx * SPLITK_BLOCK_SIZE
@@ -583,13 +599,47 @@ def gemm_mxfp4_preshuffle_gfx1250(
 
     # --- 1. Prologue: fill the NUM_BUFFERS LDS slots ---
     for k_tile in gl.static_range(NUM_BUFFERS):
-        _issue_tdm_loads(a_desc, b_desc, a_scale_desc, b_scale_desc, smem_A, smem_B, smem_AS, smem_BS, k_tile, BLOCK_K_BYTES, K_GROUPS, A_SCALE_STRIPE_ROWS, SCALE_STRIPE_ROWS, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        _issue_tdm_loads(
+            a_desc,
+            b_desc,
+            a_scale_desc,
+            b_scale_desc,
+            smem_A,
+            smem_B,
+            smem_AS,
+            smem_BS,
+            k_tile,
+            BLOCK_K_BYTES,
+            K_GROUPS,
+            A_SCALE_STRIPE_ROWS,
+            SCALE_STRIPE_ROWS,
+            NUM_BUFFERS,
+            num_warps,
+            TDM_FUSION,
+        )
     next_load_tile = NUM_BUFFERS
     compute_tile = 0
 
     # --- 2. Read tile 0 from LDS into registers ---
     gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * TDM_OPS_PER_STAGE)
-    a_regs, b_regs, a_scale_regs, b_scale_regs = _load_operands(smem_A, smem_B, smem_AS, smem_BS, 0, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_K_BYTES, K_GROUPS, A_SCALE_STRIPE_ROWS, SCALE_STRIPE_ROWS, SCALE_CHUNK_GROUPS, dot_a_layout, dot_b_layout, a_scale_layout, b_scale_layout)  # fmt: skip
+    a_regs, b_regs, a_scale_regs, b_scale_regs = _load_operands(
+        smem_A,
+        smem_B,
+        smem_AS,
+        smem_BS,
+        0,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        BLOCK_K_BYTES,
+        K_GROUPS,
+        A_SCALE_STRIPE_ROWS,
+        SCALE_STRIPE_ROWS,
+        SCALE_CHUNK_GROUPS,
+        dot_a_layout,
+        dot_b_layout,
+        a_scale_layout,
+        b_scale_layout,
+    )
     if num_ctas > 1:
         gl.amd.gfx1250.cluster.arrive()
 
@@ -600,11 +650,45 @@ def gemm_mxfp4_preshuffle_gfx1250(
         )
         if num_ctas > 1:
             gl.amd.gfx1250.cluster.wait()
-        _issue_tdm_loads(a_desc, b_desc, a_scale_desc, b_scale_desc, smem_A, smem_B, smem_AS, smem_BS, next_load_tile, BLOCK_K_BYTES, K_GROUPS, A_SCALE_STRIPE_ROWS, SCALE_STRIPE_ROWS, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        _issue_tdm_loads(
+            a_desc,
+            b_desc,
+            a_scale_desc,
+            b_scale_desc,
+            smem_A,
+            smem_B,
+            smem_AS,
+            smem_BS,
+            next_load_tile,
+            BLOCK_K_BYTES,
+            K_GROUPS,
+            A_SCALE_STRIPE_ROWS,
+            SCALE_STRIPE_ROWS,
+            NUM_BUFFERS,
+            num_warps,
+            TDM_FUSION,
+        )
         gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * TDM_OPS_PER_STAGE)
         next_load_tile += 1
         compute_tile += 1
-        a_regs, b_regs, a_scale_regs, b_scale_regs = _load_operands(smem_A, smem_B, smem_AS, smem_BS, compute_tile % NUM_BUFFERS, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_K_BYTES, K_GROUPS, A_SCALE_STRIPE_ROWS, SCALE_STRIPE_ROWS, SCALE_CHUNK_GROUPS, dot_a_layout, dot_b_layout, a_scale_layout, b_scale_layout)  # fmt: skip
+        a_regs, b_regs, a_scale_regs, b_scale_regs = _load_operands(
+            smem_A,
+            smem_B,
+            smem_AS,
+            smem_BS,
+            compute_tile % NUM_BUFFERS,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            BLOCK_K_BYTES,
+            K_GROUPS,
+            A_SCALE_STRIPE_ROWS,
+            SCALE_STRIPE_ROWS,
+            SCALE_CHUNK_GROUPS,
+            dot_a_layout,
+            dot_b_layout,
+            a_scale_layout,
+            b_scale_layout,
+        )
         if num_ctas > 1:
             gl.amd.gfx1250.cluster.arrive()
 
@@ -618,7 +702,24 @@ def gemm_mxfp4_preshuffle_gfx1250(
         )
         gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2 - i) * TDM_OPS_PER_STAGE)
         compute_tile += 1
-        a_regs, b_regs, a_scale_regs, b_scale_regs = _load_operands(smem_A, smem_B, smem_AS, smem_BS, compute_tile % NUM_BUFFERS, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_K_BYTES, K_GROUPS, A_SCALE_STRIPE_ROWS, SCALE_STRIPE_ROWS, SCALE_CHUNK_GROUPS, dot_a_layout, dot_b_layout, a_scale_layout, b_scale_layout)  # fmt: skip
+        a_regs, b_regs, a_scale_regs, b_scale_regs = _load_operands(
+            smem_A,
+            smem_B,
+            smem_AS,
+            smem_BS,
+            compute_tile % NUM_BUFFERS,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            BLOCK_K_BYTES,
+            K_GROUPS,
+            A_SCALE_STRIPE_ROWS,
+            SCALE_STRIPE_ROWS,
+            SCALE_CHUNK_GROUPS,
+            dot_a_layout,
+            dot_b_layout,
+            a_scale_layout,
+            b_scale_layout,
+        )
 
     if num_ctas > 1 and NUM_BUFFERS > 1:
         gl.amd.gfx1250.cluster.arrive()
@@ -633,4 +734,18 @@ def gemm_mxfp4_preshuffle_gfx1250(
     # --- 6. Epilogue. With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N) slab of the partial tiles. ---
     if NUM_KSPLIT > 1:
         c_ptr += split_idx.to(gl.int64) * stride_c_k
-    _store_c(acc, c_ptr, M, N, stride_c_m, stride_c_n, tile_m, tile_n, BLOCK_SIZE_M, BLOCK_SIZE_N, REGISTER_STORE, shared_C, coalesced_store_layout)  # fmt: skip
+    _store_c(
+        acc,
+        c_ptr,
+        M,
+        N,
+        stride_c_m,
+        stride_c_n,
+        tile_m,
+        tile_n,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        REGISTER_STORE,
+        shared_C,
+        coalesced_store_layout,
+    )
