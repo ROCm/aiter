@@ -995,6 +995,14 @@ def unified_attention(
     # A uniform decode query sees all keys either way, so it keeps the causal kernels.
     non_causal = not causal
     causal = causal or ALL_DECODE
+    explicit_gluon_non_causal = (
+        non_causal and backend is not None and backend.lower() == "gluon"
+    )
+    # The Gluon kernels are causal-only, so non-causal calls run the Triton kernels;
+    # a non-causal uniform decode batch keeps Gluon where it is available.
+    # Resolved before the deterministic check, which rejects an unavailable Gluon.
+    if not causal or (non_causal and not _is_gluon_available()):
+        backend = "triton"
     if deterministic:
         prefill = int(max_seqlen_q) != 1
         unsupported = _deterministic_unsupported(
@@ -1020,9 +1028,6 @@ def unified_attention(
         # on it cannot follow the batch.
         max_seqlen_k = _DETERMINISTIC_MAX_SEQLEN_K
 
-    explicit_gluon_non_causal = (
-        non_causal and backend is not None and backend.lower() == "gluon"
-    )
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
     backend = backend.lower()
@@ -1030,10 +1035,6 @@ def unified_attention(
         "triton",
         "gluon",
     ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
-    # The Gluon kernels are causal-only, so non-causal calls run the Triton kernels;
-    # a non-causal uniform decode batch keeps Gluon where it is available.
-    if not causal or (non_causal and not _is_gluon_available()):
-        backend = "triton"
     if backend == "gluon":
         assert (
             _is_gluon_available()

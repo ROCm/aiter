@@ -2210,9 +2210,19 @@ def test_unified_attn_non_causal_ragged_decode(
     DEVICE_ARCH not in ("gfx950", "gfx942"),
     reason="deterministic decode is verified on gfx950 and gfx942 only",
 )
+@pytest.mark.parametrize("gluon_unavailable", [False, True])
 @torch.inference_mode()
-def test_unified_attn_non_causal_deterministic_batch_invariance() -> None:
-    """Deterministic non-causal decode is bitwise identical for [1] and [0, 1]."""
+def test_unified_attn_non_causal_deterministic_batch_invariance(
+    gluon_unavailable: bool, monkeypatch
+) -> None:
+    """Deterministic non-causal decode is bitwise identical for [1] and [0, 1]. It runs
+    the Triton kernels, so backend="gluon" also works where Gluon is not available."""
+    backend = None
+    if gluon_unavailable:  # as on gfx942
+        from aiter.ops.triton.attention import unified_attention as ua
+
+        monkeypatch.setattr(ua, "_is_gluon_available", lambda: False)
+        backend = "gluon"
     block_size = 128
     seq_lens = [(0, 256), (1, 256)]
     (
@@ -2270,6 +2280,7 @@ def test_unified_attn_non_causal_deterministic_batch_invariance() -> None:
         k_descale=k_descale,
         v_descale=v_descale,
         deterministic=True,
+        backend=backend,
     )
     unified_attention(
         q=query,
@@ -2289,6 +2300,7 @@ def test_unified_attn_non_causal_deterministic_batch_invariance() -> None:
         k_descale=k_descale,
         v_descale=v_descale,
         deterministic=True,
+        backend=backend,
     )
     ref_output = ref_paged_attn(
         query=query,
