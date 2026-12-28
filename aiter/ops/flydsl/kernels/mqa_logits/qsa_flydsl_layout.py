@@ -555,6 +555,8 @@ def qsa_paged_mqa_logits_flydsl(
     `visible_groups` [rows] int32 in place."""
     columns = logits.shape[1]
     _check_supported(q, compressed_k_cache, page_table, compress_ratio, columns)
+    if q.device.type != "cuda":
+        raise ValueError("FlyDSL scorer launch requires CUDA Q")
     _launch(
         q,
         compressed_k_cache,

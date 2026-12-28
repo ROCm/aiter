@@ -250,8 +250,8 @@ def test_public_scorer_dispatch(case):
     with (
         patch.object(
             qsa_ops,
-            "_flydsl_launch",
-            wraps=qsa_ops._flydsl_launch,
+            "qsa_paged_mqa_logits_flydsl",
+            wraps=qsa_ops.qsa_paged_mqa_logits_flydsl,
         ) as flydsl,
         patch.object(
             qsa_ops,
