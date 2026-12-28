@@ -460,8 +460,9 @@ produce incorrect results.`
 With `AITER_ONLINE_TUNE=1`, a key with no row is tuned at its first eager call, never
 during graph capture or inside `MoeEngine.forward`; an engine tunes its missing buckets
 in `prepare()`, every rank together. The rows go to a file of the user's, never into the
-package, and later calls find them in c. This is the target; today such calls run the
-legacy flow (3.9).
+package, and later calls find them in c. This is the target (todo 7.4); today v2 runs
+legacy's flow (`dispatch/online.py`): the legacy tuner tunes the key into legacy's main
+table, with legacy's files, lock and command, and v2 reads that table back.
 
 #### e. Default ranking
 
@@ -725,15 +726,16 @@ above is reached through them:
   explain output ends with `declined: <reason>; the legacy code runs this call`; v2
   logs none of the legacy-format dispatch lines for a declined call, so legacy logs
   them once, as it always did.
-- **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
-  table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
-  `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
-  (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
-  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1) goes back to legacy
-  (warned once), and with
-  `AITER_MOEV2_TUNED_TABLE` set as well, it raises, whatever
-  `AITER_MOEV2_TUNED_TABLE_MODE` is. Paths whose legacy code reads none of these tables
-  (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never go back over them.
+- **Legacy's table variables.** v2 does not read legacy's own table variables
+  (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`, `AITER_CONFIG_FMOE_STAGE2_FP8`,
+  `AITER_CONFIG_FMOE_SWIGLU_LIMIT`): a call v2 takes while one legacy would read for it
+  is set (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
+  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1; the swiglu_limit one
+  for a call that reads that table) raises, naming `AITER_MOEV2_TUNED_TABLE`, which
+  reads legacy tuned CSVs too; so does one under AITER_SELECT=power whose power table
+  has no current v2 copy. A converted shipped table that is stale still sends the call
+  back to legacy (warned once). Paths whose legacy code reads none of these tables
+  (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never raise over them.
   `MoeEngine` and `aiter.moev2.api`, which have no legacy code to go back to, read the
   files legacy reads instead, for that group of tables (also while a converted copy is
   stale), warned once.

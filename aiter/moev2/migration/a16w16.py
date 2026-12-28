@@ -7,16 +7,16 @@ gfx1201, Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: th
 weights are zero), no bias, scatter, caller-chosen activation dtypes, beta or
 linear_beta, HERD routing, deterministic mode or registered presort. On gfx1201 g1u1
 resolves to CK 2-stage, or to gfx1201's bf16 small-M kernel (`hip.small_m`) for the
-calls legacy runs on it ahead of its dispatch. Today g1u1
-resolves to CK 2-stage (default and tuned rows), FlyDSL 2-stage (tuned rows, and its
-untuned kernels for the clamps CK does not apply) or the FlyDSL gfx942 whole graph
-(tuned rows), g1u0 to the 1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a
-tuned 1-stage row naming an ASM kernel); other g1u0 calls (legacy's CK 2-stage, wrong
-for g1u0, todo 5.3), any other tuned row and a 2-stage call whose second lookup after
-the sort raises or is declined are declined back to the legacy code. The activation
-clamp (`moe_limits.activation_clamp` of the caller's swiglu_limit): CK applies Swiglu's
-7.0 and no SiLU clamp, so a SiLU clamp or another Swiglu one (inf: none) runs on FlyDSL,
-a tuned FlyDSL row or its untuned kernels (bf16, preshuffled weights, `model_dim` and
+calls legacy runs on it ahead of its dispatch. Today g1u1 resolves to CK 2-stage
+(default and tuned rows), FlyDSL 2-stage (tuned rows, and its untuned kernels for the
+clamps CK does not apply) or the FlyDSL gfx942 whole graph (tuned rows), g1u0 to the
+1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a tuned 1-stage row naming
+an ASM kernel); other g1u0 calls (legacy's CK 2-stage, wrong for g1u0, todo 5.3), any
+other tuned row and a 2-stage call whose second lookup after the sort raises or is
+declined are declined back to the legacy code. The activation clamp
+(`moe_limits.activation_clamp` of the caller's swiglu_limit): CK applies Swiglu's 7.0
+and no SiLU clamp, so a SiLU clamp or another Swiglu one (inf: none) runs on FlyDSL, a
+tuned FlyDSL row or its untuned kernels (bf16, preshuffled weights, `model_dim` and
 `inter_dim` multiples of 128, no padding or doweight_stage1); elsewhere the call is
 declined back to the legacy code.
 

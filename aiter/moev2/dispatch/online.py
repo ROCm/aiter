@@ -10,7 +10,8 @@ legacy lock (`mp_lock`; the others wait for it). The same files, lock and comman
 legacy, so v2 and legacy calls share each other's tunes. `tune` then reads that table,
 which `tuned_table.lookup` looks a key up in after the others (`tuned_table.
 read_online`), and `resolver` looks the key up again. The online flow on the v2 tuner is
-todo 7.4.
+todo 7.4. That table is legacy's merge of the shipped tables, which a new process may
+rewrite: the hint names a copy for `AITER_MOEV2_TUNED_TABLE`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -72,8 +73,9 @@ def tune(problem) -> None:
 
     def FinalFunc():
         logger.info(
-            f"[Hint] tuned configs are saved in {tune_file}, you can set "
-            "AITER_MOEV2_TUNED_TABLE to this file "
+            f"[Hint] tuned configs are saved in {tune_file}, which a new process "
+            "may rewrite from the shipped tables: copy it and set "
+            "AITER_MOEV2_TUNED_TABLE to the copy "
             "(AITER_MOEV2_TUNED_TABLE_MODE=replace) to use tuned configs"
         )
         logger.info("\033[0m")

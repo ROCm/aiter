@@ -4,28 +4,28 @@
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and fp4x2 weights on gfx942 and
 gfx950 whose activations are bf16 (the `policy.py` choice or `quant_dtype_a`): Swiglu
-and SiTUv2 (g1u1), GELU (g1u1, gfx950 only: legacy runs CK's fp4 x fp4 instances for
-it, which have no gfx942 code) and gate-only Relu2, separated or interleaved gate/up,
+and SiTUv2 (g1u1), GELU (g1u1, gfx950 only: legacy runs CK's fp4 x fp4 instances for it,
+which have no gfx942 code) and gate-only Relu2, separated or interleaved gate/up,
 without global scales, scatter, HERD routing, deterministic mode, registered presort or
 caller activation scales (no kernel reads them: `local.per_1x32_scale_ignored`), with
-num_local_tokens. Today these resolve to CK-Tile
-(Swiglu: interleaved, split-K, or without a kernelName1; Relu2), the FlyDSL a16w4
-heuristic (SiTUv2; Swiglu where CK-Tile is unsafe), CK 2-stage (GELU, whose
-activations `quant.a1` quantizes to MXFP4 as legacy does), or a tuned FlyDSL a16w4 row
-or `swiglu_mxfp4_bf16_cktile` row. Calls with `doweight_stage1` are declined (but for
-GELU on CK): legacy's CK-Tile faults on them (todo 5.5) and its a16w-mix FlyDSL stages
-never apply the routing weights (todo 5.70). The CK branch for the activations that
-stay bf16 (Relu2 outside the CK-Tile Relu2 branch, i.e. on gfx942, with fp16 output or
-weights not both preshuffled, and without split-K; SiTUv2 outside FlyDSL and CK-Tile),
-where CK has no bf16 x fp4 instance (nor any fp4-weight instance on gfx942) and legacy
-raises at launch or in its SiTUv2 guard; GELU on CK-Tile split-K (legacy hands CK-Tile
-fp4 activations, which it has no instance for); interleaved calls outside the CK-Tile
-interleaved branch (legacy runs FlyDSL kernels for separated weights there, todo 5.8; for SiTUv2 legacy raises first, as the executor's a16w4 guard does),
-Relu2 with g1u1, bias or `doweight_stage1` (legacy raises), the alias rows outside the
-CK-Tile branches (ASM stage 1 + CK stage 2) and any other tuned row are declined back to
-the legacy code. Tuned Swiglu 1-stage rows (all FLAT) run 1-stage ASM `fmoe`; the SiTUv2
-ones never run: legacy discards them on preshuffled weights, as v2 does, and raises
-before the dispatch on unshuffled ones, which v2 declines.
+num_local_tokens. Today these resolve to CK-Tile (Swiglu: interleaved, split-K, or
+without a kernelName1; Relu2), the FlyDSL a16w4 heuristic (SiTUv2; Swiglu where CK-Tile
+is unsafe), CK 2-stage (GELU, whose activations `quant.a1` quantizes to MXFP4 as legacy
+does), or a tuned FlyDSL a16w4 row or `swiglu_mxfp4_bf16_cktile` row. Calls with
+`doweight_stage1` are declined (but for GELU on CK): legacy's CK-Tile faults on them
+(todo 5.5) and its a16w-mix FlyDSL stages never apply the routing weights (todo 5.70).
+The CK branch for the activations that stay bf16 (Relu2 outside the CK-Tile Relu2
+branch, i.e. on gfx942, with fp16 output or weights not both preshuffled, and without
+split-K; SiTUv2 outside FlyDSL and CK-Tile), where CK has no bf16 x fp4 instance (nor
+any fp4-weight instance on gfx942) and legacy raises at launch or in its SiTUv2 guard;
+GELU on CK-Tile split-K (legacy hands CK-Tile fp4 activations, which it has no instance
+for); interleaved calls outside the CK-Tile interleaved branch (legacy runs FlyDSL
+kernels for separated weights there, todo 5.8; for SiTUv2 legacy raises first, as the executor's a16w4 guard does), Relu2 with g1u1, bias or
+`doweight_stage1` (legacy raises), the alias rows outside the CK-Tile branches (ASM
+stage 1 + CK stage 2) and any other tuned row are declined back to the legacy code.
+Tuned Swiglu 1-stage rows (all FLAT) run 1-stage ASM `fmoe`; the SiTUv2 ones never run:
+legacy discards them on preshuffled weights, as v2 does, and raises before the dispatch
+on unshuffled ones, which v2 declines.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See

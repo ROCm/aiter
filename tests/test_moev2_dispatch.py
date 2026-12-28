@@ -674,7 +674,9 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
                 f"64,4096,384,128,8,ActivationType.Silu,torch.bfloat16,{fp8},{fp8},"
                 "QuantType.per_Tensor,1,1"
             )
-            assert len(hint) == 1 and "AITER_MOEV2_TUNED_TABLE" in hint[0]
+            assert (
+                len(hint) == 1 and "copy it and set AITER_MOEV2_TUNED_TABLE" in hint[0]
+            )
             # The tuned row is in the table v2 read after the tune: the key runs it
             # without tuning again.
             p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)

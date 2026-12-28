@@ -780,8 +780,7 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     # Legacy's swiglu_limit table variable: the calls that read that table only.
-    op = types.SimpleNamespace(entry="op", tuned_tables=paths.FMOE)
-    op.name = "op"
+    op = types.SimpleNamespace(name="op", entry="op", tuned_tables=paths.FMOE)
     monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, "/limit.csv")
     assert paths._unless_handed_back(op, _op_call()) is op
     assert paths._unless_handed_back(op, _op_call(swiglu_limit=0.0)) is op

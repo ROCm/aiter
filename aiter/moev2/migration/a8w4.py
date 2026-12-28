@@ -2,27 +2,27 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Path `a8w4`: mxfp8 activations into MXFP4 weights (1x32 groups, e8m0 scales).
 
-Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950
-and gfx942 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu,
+Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950 and
+gfx942 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu,
 Swiglu or SiTUv2, separated or interleaved gate/up (separated only on gfx942), without
 global scales, scatter, HERD routing, deterministic mode or registered presort, with
-num_local_tokens, and caller activation scales only as fp8
-activations with their a1_scale (`local.per_1x32_scale_ignored`). On gfx950 these
-resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu), or
-a tuned FlyDSL, MXMOE or Opus row
-(FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus rows for weights not
-both preshuffled, with expert_mask or a stage 2 bias, and MXMOE rows under EP that are
-BM16, or without an atomic or reduce layout GEMM2. Interleaved keys outside the FlyDSL
-heuristic and the CK-Tile interleaved Swiglu branch, the padded CK default (legacy's CK
-ignores the padding), Opus rows with padding, rows with a `cktile_*` kernelName1 (legacy
-passes them to its default branches, past which it runs ASM stage 1 under that name,
-todo 5.17; no shipped row wins a lookup with one), and any other tuned row are declined
-back to the legacy code. Interleaved calls that legacy's grouped gfx1250 branch takes (a
-gfx1250 device, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
-AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1` on
-tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed. Separated
-gate/up that no tuned row covers is declined too: legacy raises for it on gfx950, as
-FlyDSL's fp8 stage 1 reads interleaved gate/up only and CK has no kernel for it.
+num_local_tokens, and caller activation scales only as fp8 activations with their
+a1_scale (`local.per_1x32_scale_ignored`). On gfx950 these resolve to the FlyDSL
+heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu), or a tuned FlyDSL, MXMOE
+or Opus row (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus rows for
+weights not both preshuffled, with expert_mask or a stage 2 bias, and MXMOE rows under
+EP that are BM16, or without an atomic or reduce layout GEMM2. Interleaved keys outside
+the FlyDSL heuristic and the CK-Tile interleaved Swiglu branch, the padded CK default
+(legacy's CK ignores the padding), Opus rows with padding, rows with a `cktile_*`
+kernelName1 (legacy passes them to its default branches, past which it runs ASM stage 1
+under that name, todo 5.17; no shipped row wins a lookup with one), and any other tuned
+row are declined back to the legacy code. Interleaved calls that legacy's grouped
+gfx1250 branch takes (a gfx1250 device, or AITER_USE_GROUPED_GEMM with gfx1250 named by
+the build variables or AITER_FORCE_GFX1250; both weight scales set, not expert_mask with
+`doweight_stage1` on tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not
+claimed. Separated gate/up that no tuned row covers is declined too: legacy raises for
+it on gfx950, as FlyDSL's fp8 stage 1 reads interleaved gate/up only and CK has no
+kernel for it.
 
 gfx942 has no scaled MFMA, so only its own kernels run there, from tuned rows: the
 `_g942` FlyDSL stage 1 with the a16w4 stage 2, and the 1-stage SiTUv2 ASM kernel, both on

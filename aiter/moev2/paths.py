@@ -448,7 +448,8 @@ def _unless_handed_back(path, call=None):
         raise ValueError(
             f"{', '.join(legacy)} set: aiter.moev2 takes this call (path {path.name}) "
             f"and does not read it; name the table in {envs.AITER_MOEV2_TUNED_TABLE} "
-            f"instead (it reads legacy tuned CSVs too), or unset {', '.join(legacy)} "
+            f"with {envs.AITER_MOEV2_TUNED_TABLE_MODE} instead (it reads legacy tuned "
+            f"CSVs too), or unset {', '.join(legacy)} "
             f"({envs.AITER_MOEV2}=off runs the legacy code, which reads it)"
         )
     from .dispatch import tuned_table

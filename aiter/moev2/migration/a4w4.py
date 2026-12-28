@@ -4,21 +4,20 @@
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950
 whose activations are fp4 (the `policy.py` choice or `quant_dtype_a`), Silu, Gelu,
-Swiglu or SiTUv2, separated or interleaved gate/up, without
-global scales, scatter, HERD routing, deterministic mode or registered presort; an fp8
-`quant_dtype_a2` renames an fp4 FlyDSL layout stage 2 to its fp8 twin, with
-num_local_tokens, and caller activation scales only as fp4 activations with their
-a1_scale (no kernel reads an a2_scale or the a1_scale of activations it quantizes
-itself: `local.per_1x32_scale_ignored`). Today these resolve to the FlyDSL
-heuristic (default on preshuffled weights), the MXMOE heuristic (SiTUv2), CK-Tile
-(split-K on preshuffled weights; Swiglu without FlyDSL), CK 2-stage (Silu/Gelu default
-otherwise), or a tuned FlyDSL, FlyDSL layout-v2, MXMOE or CK row (with a CK-Tile stage 2
-or not). The SiTUv2 default without FlyDSL or MXMOE, tuned CK rows on preshuffled
-weights (which the legacy code overrides with its defaults), bias or padding on kernels
-that take none, interleaved gate/up off MXMOE (the other kernels take no gate mode, todo
-5.8) and any other tuned row are declined back to the legacy code. Tuned 1-stage rows
-(FLAT or post-reduction) run 1-stage ASM `fmoe`; the ones legacy discards, v2 discards
-too.
+Swiglu or SiTUv2, separated or interleaved gate/up, without global scales, scatter, HERD
+routing, deterministic mode or registered presort; an fp8 `quant_dtype_a2` renames an
+fp4 FlyDSL layout stage 2 to its fp8 twin, with num_local_tokens, and caller activation
+scales only as fp4 activations with their a1_scale (no kernel reads an a2_scale or the
+a1_scale of activations it quantizes itself: `local.per_1x32_scale_ignored`). Today
+these resolve to the FlyDSL heuristic (default on preshuffled weights), the MXMOE
+heuristic (SiTUv2), CK-Tile (split-K on preshuffled weights; Swiglu without FlyDSL), CK
+2-stage (Silu/Gelu default otherwise), or a tuned FlyDSL, FlyDSL layout-v2, MXMOE or CK
+row (with a CK-Tile stage 2 or not). The SiTUv2 default without FlyDSL or MXMOE, tuned
+CK rows on preshuffled weights (which the legacy code overrides with its defaults), bias
+or padding on kernels that take none, interleaved gate/up off MXMOE (the other kernels
+take no gate mode, todo 5.8) and any other tuned row are declined back to the legacy
+code. Tuned 1-stage rows (FLAT or post-reduction) run 1-stage ASM `fmoe`; the ones
+legacy discards, v2 discards too.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
