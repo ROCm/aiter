@@ -286,6 +286,18 @@ def test_dynamic_mxfp4_quant(M: int, N: int, dtype, scaling_mode="even"):
     torch.testing.assert_close(triton_out, torch_out)
 
 
+# The gfx1250 TDM scale store runs only for row-major scales. Both shapes have partial tiles.
+@pytest.mark.parametrize("M, N", [(40, 20000), (3001, 3000)])
+def test_dynamic_mxfp4_quant_row_major_scales(M: int, N: int):
+    torch.manual_seed(20)
+    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    ref_out, ref_scale = torch_dynamic_mxfp4_quant(x)
+    scale = torch.empty_like(ref_scale, memory_format=torch.contiguous_format)
+    out, scale = dynamic_mxfp4_quant(x, blockscale_e8m0=scale)
+    torch.testing.assert_close(scale, ref_scale)
+    torch.testing.assert_close(out, ref_out)
+
+
 # "ceil" and "roundup" change only the scale formula: one shape of whole 32-blocks,
 # one that ends in a partial block.
 @pytest.mark.parametrize("M, N", [(256, 3072), (128, 68)])

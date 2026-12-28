@@ -905,20 +905,24 @@ def _ep_sort_torch(ids, weights, expert_map, n_local, live_rows, src_map, max_to
 # (rows, topk, live rows): one CTA (1024 gates: gfx950 only), two kernels, two kernels with
 # the join (gfx950: from 8000 gates)
 @pytest.mark.parametrize(
-    "n_rows, topk, live_rows, geometry",
+    "n_rows, topk, live_rows, geometry, n_local",
     [
-        (40, 8, 33, True),
-        (24, 8, 24, False),
-        (128, 8, 120, True),
-        (1000, 8, 937, True),
-        (262208, 8, 262200, True),
+        (40, 8, 33, True, 64),
+        (24, 8, 24, False, 64),
+        (128, 8, 120, True, 64),
+        (1000, 8, 937, True, 64),
+        (262208, 8, 262200, True, 64),
+        # an expert count that the kernels pad to a power of 2
+        (1000, 8, 937, True, 48),
+        # one rank holds all experts
+        (1000, 8, 937, True, 256),
     ],
 )
-def test_ep_sort_routing(n_rows, topk, live_rows, geometry):
+def test_ep_sort_routing(n_rows, topk, live_rows, geometry, n_local):
     if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
         pytest.skip("MOE stack not fully implemented on non-CDNA4 arch yet.")
     torch.manual_seed(0)
-    n_local, max_tok = 64, 4096
+    max_tok = 4096
     n_gates = n_rows * topk
     weights, ids, expert_map, num_local_tokens, src_map, bufs, block_m = ep_sort_inputs(
         n_rows, topk, live_rows, 256, n_local, max_tok
