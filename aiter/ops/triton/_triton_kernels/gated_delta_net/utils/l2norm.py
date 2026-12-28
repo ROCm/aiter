@@ -19,6 +19,7 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.gated_delta_rule_utils imp
     autotune_cache_kwargs,
     input_guard,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 
 # Backward-pass autotune config space. Forward kernels deliberately do not
@@ -98,7 +99,7 @@ def l2norm_bwd_kernel1(
     tl.store(dx + cols, b_dx, mask=mask)
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit
 def l2norm_fwd_kernel(
     X,
     Y,
@@ -122,10 +123,6 @@ def l2norm_fwd_kernel(
     ``_L2NORM_FWD_BT=32`` / ``_L2NORM_FWD_NUM_WARPS=4``) rather than
     autotuned: the autotune dispatch + per-NB specialization overhead
     outweighs any tile-size gains for this small kernel.
-
-    ``T`` is in ``do_not_specialize`` because only the row masks use it.
-    Without this, a row count that is not a multiple of 16 (for example
-    8 heads x an odd token count) compiles a second variant during serving.
     """
     xoffset = tl.program_id(0) * BT
     row_idx = xoffset + tl.arange(0, BT)[:, None]
@@ -141,6 +138,14 @@ def l2norm_fwd_kernel(
     if STORE_RSTD:
         row1d = xoffset + tl.arange(0, BT)
         tl.store(Rstd + row1d, rstd, mask=row1d < T)
+
+
+# The same kernel, compiled once for every row count. The one above specializes T,
+# so the first row count of a new class (T % 16 == 0, T == 1, other) compiles while
+# a server runs. l2norm_fwd uses this one on gfx942 and gfx950 for 16-bit data at
+# D 64 and 128, where specializing on T % 16 == 0 changes no code. Elsewhere it can
+# shorten the code, so T stays specialized there.
+l2norm_fwd_kernel_any_t = triton.jit(l2norm_fwd_kernel.fn, do_not_specialize=["T"])
 
 
 @triton.autotune(
@@ -257,7 +262,13 @@ def l2norm_fwd(
 
     if D <= 512:
         BT = _L2NORM_FWD_BT
-        l2norm_fwd_kernel[(triton.cdiv(T, BT),)](
+        any_t = (
+            D in (64, 128)
+            and x.element_size() == y.element_size() == 2
+            and get_arch() in ("gfx942", "gfx950")
+        )
+        kernel = l2norm_fwd_kernel_any_t if any_t else l2norm_fwd_kernel
+        kernel[(triton.cdiv(T, BT),)](
             x,
             y,
             rstd,

@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
 # Default forward-kernel tile config (MBLOCK=32, num_warps=4): a robust
 # choice across the supported head dimensions D in {64, 128, 256, 512}.
 _L2NORM_FWD_BT = 32
@@ -38,7 +40,7 @@ def l2norm_fwd_kernel1(
         tl.store(Rstd + i_t, b_rstd)
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit
 def l2norm_fwd_kernel(
     X,
     Y,
@@ -50,12 +52,7 @@ def l2norm_fwd_kernel(
     BT: tl.constexpr,
     STORE_RSTD: tl.constexpr,
 ):
-    """L2 normalize per row, D <= 512 (BT rows per program).
-
-    ``T`` is in ``do_not_specialize`` because only the row masks use it.
-    Without this, a row count that is not a multiple of 16 (for example
-    8 heads x an odd token count) compiles a second variant during serving.
-    """
+    """L2 normalize per row, D <= 512 (BT rows per program)."""
     # int64 before the `D *` scale below: q/k arrive flattened to [B*T*H, D], so
     # the element index passes 2**31 at roughly 262k tokens for a 64-head model
     # with D=128, and an int32 product wraps to a negative offset.
@@ -73,6 +70,14 @@ def l2norm_fwd_kernel(
     if STORE_RSTD:
         row1d = xoffset + tl.arange(0, BT)
         tl.store(Rstd + row1d, rstd, mask=row1d < T)
+
+
+# The same kernel, compiled once for every row count. The one above specializes T,
+# so the first row count of a new class (T % 16 == 0, T == 1, other) compiles while
+# a server runs. l2norm_fwd uses this one on gfx942 and gfx950 for 16-bit data at
+# D 64 and 128, where specializing on T % 16 == 0 changes no code. Elsewhere it can
+# shorten the code, so T stays specialized there.
+l2norm_fwd_kernel_any_t = triton.jit(l2norm_fwd_kernel.fn, do_not_specialize=["T"])
 
 
 def l2norm_fwd(
@@ -115,7 +120,13 @@ def l2norm_fwd(
 
     if D <= 512:
         BT = _L2NORM_FWD_BT
-        l2norm_fwd_kernel[(triton.cdiv(T, BT),)](
+        any_t = (
+            D in (64, 128)
+            and x.element_size() == y.element_size() == 2
+            and get_arch() in ("gfx942", "gfx950")
+        )
+        kernel = l2norm_fwd_kernel_any_t if any_t else l2norm_fwd_kernel
+        kernel[(triton.cdiv(T, BT),)](
             x,
             y,
             rstd,
