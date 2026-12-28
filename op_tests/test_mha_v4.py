@@ -3041,6 +3041,70 @@ def test_mha_v4_hd128_addresses_kv_batches_past_4gib(recipe, sequence_k, causal)
         assert error < 1e-2, (b, error.item())
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 validation")
+@parametrize("recipe", ["bf16", "bf16fp8"])
+@parametrize(("sequence_q", "sequence_k"), [(60787, 256), (256, 60787)])
+def test_mha_v4_hd128_bf16_carries_head_offsets_past_4gib(
+    recipe, sequence_q, sequence_k
+):
+    # 12 heads: batch 23 starts 1 KiB below 4 GiB in the long BF16 operands (and the output, when
+    # Q is long), so its head offsets carry into the high half. Power-of-two head counts put a
+    # batch at 4 GiB exactly, and no head offset carries.
+    torch.manual_seed(58)
+    batch, heads = 24, 12
+    q = torch.randn(
+        (batch, sequence_q, heads, 128), device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        (batch, sequence_k, heads, 128), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    _pin_per_tensor_scale(v)
+    formats, _ = _hd128_recipe_args(recipe)
+
+    out = mha_v4(q, k, v, *formats, kv_splits=1)
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1], k[b : b + 1], v[b : b + 1], *formats, kv_splits=1
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd128 validation")
+@parametrize("recipe", _HD128_RECIPES_64)
+def test_mha_v4_hd128_causal_kv_splits_past_4gib(recipe):
+    # 2 GiB of FP32 partial output per key range: range 2 starts at 4 GiB. A quarter of the heads
+    # keeps all five ranges below it.
+    torch.manual_seed(59)
+    heads_q, heads_kv, parts = 128, 8, 4
+    q = torch.randn((1, 32768, heads_q, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 32768, heads_kv, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    # As above: no query reads the pinned key's channel, and every part has the same largest value.
+    q[..., 0] = 0
+    slices = [
+        (
+            slice(i * heads_q // parts, (i + 1) * heads_q // parts),
+            slice(i * heads_kv // parts, (i + 1) * heads_kv // parts),
+        )
+        for i in range(parts)
+    ]
+    for hq, hkv in slices:
+        _pin_per_tensor_scale(q[:, :, hq], channel=1)
+        _pin_per_tensor_scale(k[:, :, hkv])
+        _pin_per_tensor_scale(v[:, :, hkv])
+    formats, scale_modes = _hd128_recipe_args(recipe)
+    scale_modes = {**scale_modes, "causal": True, "kv_splits": 5}
+
+    out = mha_v4(q, k, v, *formats, **scale_modes)
+    for hq, hkv in slices:
+        part = (q[:, :, hq], k[:, :, hkv], v[:, :, hkv])
+        alone = mha_v4(*(x.contiguous() for x in part), *formats, **scale_modes).float()
+        error = (out[:, :, hq].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (hq, error.item())
+
+
 # The hd256 BF16 row's own paths: dense-short (under two KV tiles), a single key, a partial
 # last query tile and a long anti-phase run with a partial KV tail.
 _BF16_HD256_SHAPES = _HD256_SHAPES + [
