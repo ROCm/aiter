@@ -102,6 +102,15 @@ def generate(repo, dst, archs):
 def without_root(data, root):
     """``data`` with the checkout path ``root`` replaced. Only whole paths, also
     after -I or -L: the build runs in /workspace, which may be in other text."""
+
+    def drop_flag(value, flag):
+        return re.sub(
+            rb"(^|[ \t])" + flag + rb"(?:[ \t]+|(?=\r?\n|$))",
+            rb"\1",
+            value,
+            flags=re.MULTILINE,
+        )
+
     root = re.escape(os.fsencode(root))
     # The path comes first in the pattern, which makes the search fast.
     start = rb"(?:(?<![\w./-]" + root + rb")|(?<=-[IL]" + root + rb"))"
@@ -132,12 +141,8 @@ def without_root(data, root):
         os.path.join(rocm, "llvm", "bin", "clang++"),
     ):
         data = re.sub(sccache + rb" " + re.escape(os.fsencode(clang)), hipcc, data)
-    data = re.sub(rb"(?:^|\s)-x\s+hip(?=\s|$)", b" ", data)
-    data = re.sub(
-        rb"(?:^|\s)" + re.escape(os.fsencode(f"--rocm-path={rocm}")) + rb"(?=\s|$)",
-        b" ",
-        data,
-    )
+    data = drop_flag(data, rb"-x\s+hip")
+    data = drop_flag(data, re.escape(os.fsencode(f"--rocm-path={rocm}")))
     return data
 
 

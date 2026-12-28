@@ -315,6 +315,16 @@ def check_digest(tmp: Path) -> None:
     want = b'-I@REPO@/a "@REPO@" X=@REPO@: out/workspace /workspace2 /workspace.d'
     if without_root(text, "/workspace") != want:
         raise AssertionError("Text that is not the checkout path was replaced")
+    sccache = (
+        b"nvcc = /workspace/.aiter-sccache/bin/v0.23.0/x86_64-unknown-linux-musl/"
+        b"sccache /opt/rocm/bin/amdclang++\n"
+        b"cuda_cflags = -x hip --rocm-path=/opt/rocm -I/workspace/csrc -DARCHS=gfx950\n"
+    )
+    canonical = (
+        b"nvcc = /opt/rocm/bin/hipcc\n" b"cuda_cflags = -I@REPO@/csrc -DARCHS=gfx950\n"
+    )
+    if without_root(sccache, "/workspace") != canonical:
+        raise AssertionError("sccache ROCm clang flags were not canonicalized")
     base = digest()
     if digest() != base:
         raise AssertionError("two runs gave different digests")
