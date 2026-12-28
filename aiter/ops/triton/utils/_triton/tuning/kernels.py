@@ -49,7 +49,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from _utils import cdiv, specialized_filename
+from _utils import cdiv, next_pow2, specialized_filename
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 6)))
 KERNELS = {}
@@ -216,6 +216,55 @@ def tdm_store_lds_bytes(cta_m, cta_n, c_bytes):
     none for a row above 1 KB (create_tdm_store_layout)."""
     pad = 8 if cta_n * c_bytes <= 1024 else 0
     return cta_m * (cta_n + pad) * c_bytes
+
+
+def num_ctas_cta_split(config):
+    """num_ctas makes BLOCK_SIZE_M/N a cluster tile; each CTA computes its share of it."""
+    if config.get("num_ctas", 1) == 1:
+        return 1, 1
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
+
+    return cluster_shape(
+        config["num_ctas"], config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
+    )
+
+
+def a8w8_blockscale_gfx1250_skip(config, K, b_preshuffled):
+    """What the gfx1250 Gluon A8W8 blockscale wrapper and kernel assert, and what fits one CTA."""
+    from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+    from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
+
+    # The split-K the wrapper launches: it can lower NUM_KSPLIT and round the splits.
+    launched = compute_splitk_params(dict(config), K)
+    block_k, num_buffers = launched["BLOCK_SIZE_K"], config["NUM_BUFFERS"]
+    if block_k != min(next_pow2(K), 128):
+        return True  # the wrapper asserts BLOCK_SIZE_K == GROUP_K, K rounded up to a power of 2
+    k_tiles = cdiv(launched["SPLITK_BLOCK_SIZE"], block_k)
+    c_bytes = 4 if launched["NUM_KSPLIT"] > 1 else 2  # fp32 split-K partials, else bf16
+    block_m, block_n = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
+    ctas_m, ctas_n = num_ctas_cta_split(config)
+    cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
+    if config["num_warps"] not in (2, 4, 8):
+        return True  # the warp layouts the kernel has
+    if cta_m % 16 or cta_n % 16:
+        return True  # 16x16 WMMA tiles per CTA; preshuffled B rows are N // 16
+    if max(block_m * block_k, block_n * block_k, block_m * block_n) > 1 << 20:
+        return True  # Triton's largest tensor
+    if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+        return True  # the coalesced store runs on one CTA
+    if num_buffers > max(k_tiles + 1, 2):
+        return True  # the wrapper clamps it there anyway
+    # LDS of one CTA: A rows of BLOCK_K + 8, B rows of BLOCK_K (+ 8 unless preshuffled),
+    # its share of the fp32 B scales and, in the loop that keeps both scales in LDS
+    # (B as (N, K), or any B in a cluster), its A scales.
+    b_row = block_k + (0 if b_preshuffled else 8)
+    a_scales_in_lds = not b_preshuffled or config["num_ctas"] > 1
+    lds_bytes = num_buffers * (cta_m * (block_k + 8) + cta_n * b_row)
+    lds_bytes += 4 * cta_n + (4 * cta_m if a_scales_in_lds else 0)
+    if config["REGISTER_STORE"] == 0:
+        # The TDM store stages the C tile in LDS.
+        lds_bytes = max(lds_bytes, tdm_store_lds_bytes(cta_m, cta_n, c_bytes))
+    return lds_bytes > _LDS_CAP_BYTES["gfx1250"]
 
 
 @kernel(
@@ -778,8 +827,10 @@ def gemm_a8w8_preshuffle(shape, backend):
         "gfx1250-strict",
     ),
     gluon_candidates={
-        "num_stages": [2, 3, 4, 6]
-    },  # gfx950 gluon reads it as NUM_STAGES, at least 2
+        "num_stages": [2, 3, 4, 6],  # gfx950 gluon reads it as NUM_STAGES, at least 2
+        "BLOCK_SIZE_K": [128],  # the scale block is 128 wide
+    },
+    cta_split=num_ctas_cta_split,
 )
 def gemm_a8w8_blockscale(shape, backend):
     import torch
@@ -821,6 +872,8 @@ def gemm_a8w8_blockscale(shape, backend):
                 tile not in {(64, 128), (128, 128), (128, 256)}
                 or config["num_warps"] != 4
             )
+        if backend == "gluon":
+            return a8w8_blockscale_gfx1250_skip(config, K, b_preshuffled=False)
         return False
 
     return call, (x, w, x_scale, w_scale, y), should_skip
@@ -838,6 +891,7 @@ def gemm_a8w8_blockscale(shape, backend):
         "gfx1250-strict",
     ),
     gluon_ignored_keys=("kernel_type",),  # gfx1250 has one blockscale kernel
+    cta_split=num_ctas_cta_split,
 )
 def gemm_a8w8_blockscale_preshuffle(shape, backend):
     import torch
@@ -867,7 +921,11 @@ def gemm_a8w8_blockscale_preshuffle(shape, backend):
         )
 
     def should_skip(config):
-        return config["BLOCK_SIZE_K"] != 128  # the scale block is 128 wide
+        if config["BLOCK_SIZE_K"] != 128:
+            return True  # the scale block is 128 wide
+        return backend == "gluon" and a8w8_blockscale_gfx1250_skip(
+            config, K, b_preshuffled=True
+        )
 
     return call, (x, w, x_scale, w_scale, y), should_skip
 
@@ -987,17 +1045,6 @@ def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
         return gemm(x, w, w_scales, dtype=torch.float32, y=y, config=config)
 
     return call, (x, w, w_scales, y), None
-
-
-def num_ctas_cta_split(config):
-    """num_ctas makes BLOCK_SIZE_M/N a cluster tile; each CTA computes its share of it."""
-    if config.get("num_ctas", 1) == 1:
-        return 1, 1
-    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
-
-    return cluster_shape(
-        config["num_ctas"], config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
-    )
 
 
 @kernel(
