@@ -14,10 +14,9 @@ Every case runs with three layouts of the operand under test: every rank
 aligned, the odd ranks' operand 2 bytes past a 16-byte boundary, and every
 rank's operand off. It checks that each rank's predicate says yes and that
 every rank's result matches a reference built from all ranks' values with
-torch ops. Each route runs in its own process group with a time limit, so a
-hang fails its route and leaves the others to run.
+torch ops. A process group has a time limit, so a hang fails the test.
 
-Routes, with the environment set for the group:
+Routes, with the environment each needs:
   fly_oneshot  The FlyDSL one-shot in tensor_model_parallel_all_reduce
                (AITER_FLY_AR=1): eager, the warm-up before capture, a graph.
   ar_add       CustomAllreduce.custom_all_reduce_add: eager, a graph.
@@ -36,19 +35,23 @@ Routes, with the environment set for the group:
                the launch stream's order.
 
 A route whose path is not built on this GPU or world size is skipped with a
-warning (for example fly_pull off gfx950 TP4).
+warning (for example fly_pull off gfx950 TP4). On gfx950 with xGMI links every
+route has a path at the world sizes its engine takes, so there a skip at such a
+size fails the test. Where AITER cannot read the link type, as in some
+containers, set AITER_FLY_AR_LINK to the host's link, xgmi or pcie.
 
 Arguments:
-  default  One world size, the largest that fits (8 on gfx9), every route;
-           the pull routes at 4, the only size their engine takes.
-  --full   Every world size of 2, 4 and 8 that fits.
-  -t / -r  The world sizes and routes to run.
+  default  Every route, one after another in one process group of 4 ranks (2 if
+           4 do not fit): the pull routes' engine takes no other size.
+  --full   Every world size of 2, 4 and 8 that fits, each route in a process
+           group of its own with only the environment it needs.
+  -t / -r  The world sizes and routes to run, in groups as with --full.
 """
 
 import argparse
 import logging
-import multiprocessing
 import os
+import time
 from multiprocessing import Pool, freeze_support, set_start_method
 
 import torch
@@ -62,7 +65,8 @@ logger = logging.getLogger("aiter")
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 EPS = 1e-6
 # A group that has not reported by then waits for a peer that took another path.
-TIMEOUT_S = 300
+TIMEOUT_S = 300  # for one route
+TIMEOUT_ALL_S = 900  # for every route in one group
 FLY = {"AITER_FLY_AR": "1"}
 FLY_INT4 = dict(
     FLY,
@@ -78,7 +82,8 @@ LAYOUTS = {
 # (rtol, atol): two bf16 ulps for the exact routes, more for a norm
 EXACT = (1.6e-2, 1e-2)
 NORM = (3e-2, 3e-2)
-# the HIP INT4 quick reduce's floor in test_flydsl_quick_allreduce.py
+# the HIP INT4 quick reduce's floor in test_flydsl_quick_allreduce.py, here for
+# the worst row
 SQNR_MIN_DB = 14.0
 # torch.cuda._sleep cycles: milliseconds at any shader clock, while a pull
 # kernel takes microseconds
@@ -115,10 +120,21 @@ class Rank:
         close = torch.isclose(out.float(), ref.float(), rtol=tol[0], atol=tol[1])
         self.rows.append({"case": case, "gate": gate, "bad": int((~close).sum())})
 
+    def record_sqnr(self, case, gate, out, ref):
+        """One row of a quantized route: 1 off if a row of out is under the floor."""
+        sqnr = worst_row_sqnr_db(out, ref)
+        self.rows.append(
+            {"case": case, "gate": gate, "bad": int(not sqnr >= SQNR_MIN_DB)}
+        )
+        if self.rank == 0:
+            print(f"  {case}: worst row {sqnr:.1f} dB", flush=True)
 
-def sqnr_db(out, ref):
-    noise = (out.float() - ref).pow(2).sum().item()
-    return 10 * torch.log10(torch.tensor(ref.pow(2).sum().item() / max(noise, 1e-30)))
+
+def worst_row_sqnr_db(out, ref):
+    """The lowest SQNR of a row: a row that was not written, or not copied back,
+    has 0 dB or less, where the whole tensor's SQNR hardly moves."""
+    noise = (out.float() - ref).pow(2).sum(-1).clamp_min(1e-30)
+    return float((10 * torch.log10(ref.pow(2).sum(-1) / noise)).min())
 
 
 def rms_ref(s, res, w, gemma):
@@ -157,7 +173,10 @@ def route_fly_oneshot(r):
     for i, layout in enumerate(LAYOUTS):
         v = r.values(100 + i, (8, 2048), n=2)  # 32 KiB, inside every one-shot window
         x = r.place(v[0, r.rank], layout)
-        gate = r.ca._should_fly_oneshot(x, True, False)
+        # quick reduce, when built, is asked first
+        gate = r.ca._should_fly_oneshot(x, True, False) and not (
+            r.qr is not None and r.qr.should_quick_allreduce(x)
+        )
         r.record(
             f"eager {layout}",
             gate,
@@ -287,14 +306,10 @@ def route_fly_qr(r):
             ("eager out", r.qr.quick_all_reduce(x, out=r.place(v[1, 0], layout))),
         ):
             torch.cuda.synchronize()
-            ok = bool(sqnr_db(out, v[0].float().sum(0)) >= SQNR_MIN_DB)
-            r.rows.append(
-                {"case": f"{case} {layout}", "gate": gate, "bad": int(not ok)}
-            )
+            r.record_sqnr(f"{case} {layout}", gate, out, v[0].float().sum(0))
         out, graph = capture(lambda x=x: tensor_model_parallel_all_reduce(x))
         replay(graph, [x], [v[1, r.rank]])
-        ok = bool(sqnr_db(out, v[1].float().sum(0)) >= SQNR_MIN_DB)
-        r.rows.append({"case": f"graph {layout}", "gate": gate, "bad": int(not ok)})
+        r.record_sqnr(f"graph {layout}", gate, out, v[1].float().sum(0))
 
 
 def route_fly_pull(r):
@@ -378,39 +393,51 @@ ROUTES = {
     "fly_pull": (FLY, route_fly_pull),
     "fly_pull_stream": (FLY, route_fly_pull_stream),
 }
-# The only world size these routes' engine takes. The default run uses it for them:
-# at the largest size that fits (8 on the CI runner) they would always skip.
-ONLY_TP = {"fly_pull": 4, "fly_pull_stream": 4}
+TPS = (2, 4, 8)
+# The world sizes a route's engine takes, where they are fewer than TPS.
+ENGINE_TPS = {"fly_pull": (4,), "fly_pull_stream": (4,)}
 
 
-def _worker(route, tp, rank):
+def _worker(routes, tp, rank):
     from aiter.ops.communication import destroy_dist_env, init_dist_env
 
     torch.cuda.set_device(rank)
     init_dist_env(tp, rank, local_rank=rank)
     try:
-        r = Rank(tp, rank)
-        skipped = ROUTES[route][1](r)
-        return {"skipped": skipped} if skipped else {"rows": r.rows}
+        results = {}
+        for route in routes:
+            if rank == 0:  # after a hang, the last such line names the route
+                print(f"{route} TP{tp}", flush=True)
+            r = Rank(tp, rank)
+            skipped = ROUTES[route][1](r)
+            results[route] = {"skipped": skipped} if skipped else {"rows": r.rows}
+        return results
     finally:
         destroy_dist_env()
 
 
-def test_rank_align(route, tp):
-    env = ROUTES[route][0]
+def run_group(routes, tp):
+    """Every rank's results of the routes, run one after another in one process
+    group with the environment of all of them."""
+    env = {k: v for route in routes for k, v in ROUTES[route][0].items()}
+    timeout = TIMEOUT_S if len(routes) == 1 else TIMEOUT_ALL_S
     saved = {k: os.environ.get(k) for k in env}
     os.environ.update(env, MASTER_ADDR="127.0.0.1", MASTER_PORT=str(get_open_port()))
     pool = Pool(processes=tp)
     try:
-        jobs = [pool.apply_async(_worker, (route, tp, r)) for r in range(tp)]
+        jobs = [pool.apply_async(_worker, (routes, tp, r)) for r in range(tp)]
         pool.close()
-        try:
-            rets = [j.get(timeout=TIMEOUT_S) for j in jobs]
-        except multiprocessing.TimeoutError:
-            raise AssertionError(
-                f"{route} TP{tp}: no result after {TIMEOUT_S} s: a rank waits "
+        end = time.monotonic() + timeout
+        while not all(j.ready() for j in jobs):
+            for j in jobs:
+                if j.ready():
+                    j.get()  # raises a rank's error while its peers still wait
+            assert time.monotonic() < end, (
+                f"{routes} TP{tp}: no result after {timeout} s: a rank waits "
                 "for peers that took another path"
-            ) from None
+            )
+            time.sleep(0.1)
+        return [j.get() for j in jobs]
     finally:
         pool.terminate()
         pool.join()
@@ -419,10 +446,20 @@ def test_rank_align(route, tp):
                 os.environ.pop(k)
             else:
                 os.environ[k] = v
+
+
+def check(route, tp, rets, gfx):
+    """Raise unless each case of the route passed on every rank, or the route was
+    skipped and has_every_path does not say that it has a path here."""
     skips = {r["skipped"] for r in rets if "skipped" in r}
     if skips:
         assert len(skips) == 1 and all("skipped" in r for r in rets), (route, rets)
-        logger.warning(f"{route} TP{tp}: skipped: {skips.pop()}")
+        reason = skips.pop()
+        assert tp not in ENGINE_TPS.get(route, TPS) or not has_every_path(gfx), (
+            f"{route} TP{tp}: {reason}, but this platform has a path for it: an "
+            "engine did not build, or the environment turned the path off"
+        )
+        logger.warning(f"{route} TP{tp}: skipped: {reason}")
         return "skipped"
     for case_rows in zip(*(r["rows"] for r in rets)):
         case = case_rows[0]["case"]
@@ -431,6 +468,13 @@ def test_rank_align(route, tp):
         assert all(gates), f"{route} TP{tp} {case}: predicate per rank {gates}"
         assert not any(bad), f"{route} TP{tp} {case}: elements off per rank {bad}"
     return f"{len(rets[0]['rows'])} cases pass"
+
+
+def has_every_path(gfx):
+    """Whether every route has a path here at the world sizes its engine takes."""
+    from aiter.ops.flydsl import allreduce_policy
+
+    return gfx == "gfx950" and allreduce_policy.detect_link() == "xgmi"
 
 
 if __name__ == "__main__":
@@ -443,12 +487,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter, description=__doc__
     )
-    add_multigpu_args(parser, tp_choices=(2, 4, 8), dtypes=None)
+    add_multigpu_args(parser, tp_choices=TPS, dtypes=None, default_max_tp=4)
     parser.add_argument("-r", "--route", nargs="+", choices=list(ROUTES))
     args = parser.parse_args()
     tps, _ = resolve_multigpu_args(args, gfx)
-    default = not (args.tp or args.full)
+    routes = args.route or list(ROUTES)
+    one_group = not (args.tp or args.full or args.route)
     for tp in tps:
-        for route in args.route or list(ROUTES):
-            size = min(tp, ONLY_TP.get(route, tp)) if default else tp
-            print(f"{route} TP{size}: {test_rank_align(route, size)}", flush=True)
+        for group in [routes] if one_group else [[route] for route in routes]:
+            rets = run_group(group, tp)
+            for route in group:
+                result = check(route, tp, [r[route] for r in rets], gfx)
+                print(f"{route} TP{tp}: {result}", flush=True)
