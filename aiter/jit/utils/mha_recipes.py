@@ -1,45 +1,30 @@
-# ck-tile fmha generate.py target for each gfx9 build arch that has a
-# validated CK FMHA kernel set. Keep this list explicit: an arch that is not
-# in the list keeps the generate.py default.
-_CK_FMHA_GFX9_TARGETS = {
-    "gfx942": "gfx942",
-    "gfx950": "gfx950",
-}
-
-
 def _ck_targets_flag() -> str:
     """Return the ``--targets`` option for ck-tile's fmha ``generate.py``.
 
-    ck-tile's ``generate.py`` defaults to ``--targets gfx9,gfx950``. For a
-    non-gfx9 arch (gfx10/11/12), this default gives an empty kernel set, and
-    ``mha_fwd`` fails at dispatch with "invalid argument for fmha_fwd". Thus,
-    when ``get_gfx()`` gives a non-gfx9 arch, return that arch. ``get_gfx()``
-    gives the build arch, not the arch of the live GPU: the last arch in
-    GPU_ARCHS, or the detected arch for "native".
+    Pass every build arch (all of GPU_ARCHS, or the detected arch for
+    "native"). ``generate.py`` maps each arch to its kernel set, guards each
+    instance with that arch's macro, and rejects an arch it does not support.
+    ``get_gfx()`` must not be used here: it only gives the last arch in
+    GPU_ARCHS, so the instances of the other archs would be missing.
 
-    For a gfx9 arch, the default also generates the instances of the gfx9
-    target that is not built. hipcc compiles only for the build archs
-    (GPU_ARCHS, or the detected arch for "native"), so these instances cannot
-    run, but they add build time. When all build archs are in
-    ``_CK_FMHA_GFX9_TARGETS``, return only their targets. For other build
-    archs, and when the arch detection fails, return "" to keep the default.
+    The archs are sorted so that the order of GPU_ARCHS does not change the
+    generated sources. When the arch detection fails, return "" to keep the
+    ``generate.py`` default.
+
+    Do not use this for ``-d batch_prefill``: that generator returns an empty
+    kernel set when any target is not gfx9.
     """
     try:
         if __package__:
-            from .chip_info import get_gfx, get_gfx_list
+            from .chip_info import get_gfx_list
         else:  # Standalone build scripts load these modules directly.
-            from chip_info import get_gfx, get_gfx_list
+            from chip_info import get_gfx_list
 
-        gfx = get_gfx()
         build_archs = get_gfx_list()
     except Exception:  # noqa: BLE001
         return ""
-    if not gfx.startswith("gfx9"):
-        return f" --targets {gfx}"
-    targets = [_CK_FMHA_GFX9_TARGETS.get(arch) for arch in build_archs]
-    if not targets or None in targets:
-        return ""
-    return " --targets " + ",".join(dict.fromkeys(targets))
+    targets = sorted({arch for arch in build_archs if arch.startswith("gfx")})
+    return " --targets " + ",".join(targets) if targets else ""
 
 
 def compose_mha_fwd_variant_suffix_and_filter(

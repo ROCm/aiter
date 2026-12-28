@@ -35,6 +35,9 @@ from .utils.jit_cache import (
     snapshot_compiled_kids,
     stage_blob_sources,
 )
+
+# Used by the eval() of the optCompilerConfig.json strings in get_args_of_build().
+from .utils.mha_recipes import _ck_targets_flag  # noqa: F401
 from .utils.torch_guard import torch_compile_guard
 
 # Keep the top-level alias for tools that share the eager dispatch switches.
