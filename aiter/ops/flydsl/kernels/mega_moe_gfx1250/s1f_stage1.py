@@ -524,6 +524,7 @@ def make_s1f_stage1(
     iod_loc=0,
     loc_queues=1,
     loc_static=0,
+    rolled_drain=0,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -819,7 +820,7 @@ def make_s1f_stage1(
             a_scale_row_stride_bytes=scale_bytes if APRE else row_stride,
             lds_soa_load_interleave=lds_soa,
             persistent_workers=G,
-            rolled_drain=0,
+            rolled_drain=rolled_drain,
             a_preshuffled=int(APRE),
             m_align=0,
             explicit_tile=1,

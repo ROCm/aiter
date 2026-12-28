@@ -2602,6 +2602,32 @@ def grouped_gemm_gfx1250_a8w4(
             ):
                 if value := _as_int(cfg_row.get(key), 0):
                     _tdm_kw[key] = value
+            # Compact EP must keep the plan's M alignment. Tune only the
+            # K4 scatter pipeline; S1F owns its embedded GEMM1 separately.
+            if (
+                _split_m is not None
+                and stage2_scatter is not None
+                and getattr(_cctx, "stage1_gemm1", None) is not None
+                and not stage2_scatter.combine_quant_bits
+                and _cctx.world_size in (4, 16)
+                and _split_m == 960 * _cctx.world_size
+                and (E, topk, model_dim, inter_dim) == (24, 6, 5120, 2304)
+                and _as_int(cfg_row.get("cu_num"), 0) == 256
+                and (
+                    _tdm_kw.get("tile_m2"),
+                    _tdm_kw.get("tile_n2"),
+                    _tdm_kw.get("tile_k2"),
+                    _tdm_kw.get("num_buffers2"),
+                )
+                == (128, 256, 256, 3)
+                and is_k4_placed(w2)
+            ):
+                _tdm_kw.update(
+                    iod_workers=1280,
+                    next_stage_prefetch=1,
+                    lds_soa_load_interleave=1,
+                    rolled_drain=1,
+                )
         return _grouped_a8w4_tdm_moe(
             hidden_states,
             w1,

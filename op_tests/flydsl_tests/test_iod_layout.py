@@ -373,6 +373,56 @@ def test_k4_schedule_is_exact_and_isolated(monkeypatch):
         il.k4_schedules.cache_clear()
 
 
+@pytest.mark.parametrize("world", [4, 16])
+def test_k4_e24_fused_launch_and_preload(monkeypatch, world):
+    from unittest.mock import Mock
+
+    pytest.importorskip("flydsl")
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl, s1f_stage1
+
+    for name in ("LOC_STATIC", "LOC_QUEUE", "XCC_QUEUE", "WARPS"):
+        monkeypatch.delenv("AITER_MEGA_S1F_" + name, raising=False)
+    monkeypatch.setattr(s1f_stage1, "make_s1f_stage1", lambda **kw: kw)
+    monkeypatch.setattr(il, "loc1_layout", lambda *args: il.K4_LAYOUT)
+    dispatch = Mock()
+    cfg = dispatch.config
+    cfg.world_size, cfg.topk, cfg.experts_per_rank = world, 6, 24
+    cfg.hidden_dim, cfg.geometry.inter_dim = 5120, 2304
+    cfg.dispatch_token_nbytes, cfg.dispatch_scale_nbytes = 2560, 160
+    cfg.max_tokens_per_rank = 2048
+    fusion = s1f_ctl._Stage1Fusion(dispatch)
+    fusion.cu = 256
+
+    def launch(tokens, loc=-il.GROUP):
+        return fusion._launcher(
+            tile_m=128,
+            tokens=tokens,
+            group_m=8,
+            stage1_act=1,
+            quant_wmma_rep=8,
+            tdm_b_th=0,
+            iod_loc=loc,
+        )
+
+    # A capture at exactly 960 cannot compile a missing variant.
+    for tokens in fusion._variant_tokens():
+        launch(tokens)
+    count = len(fusion.launches)
+    tuned = launch(960)
+    assert len(fusion.launches) == count
+    assert (tuned["workers"], tuned["producers"]) == (512, 256)
+    assert tuned["loc_static"] == tuned["loc_queues"] == 0
+    assert tuned["rolled_drain"] == 1
+    assert launch(959)["loc_static"] == launch(961)["loc_static"] == 1
+    assert launch(960, 0)["producers"] == launch(960, il.GROUP)["producers"] == 64
+    monkeypatch.setenv("AITER_MEGA_S1F_LOC_STATIC", "1")
+    assert launch(960)["loc_static"] == 1
+    monkeypatch.delenv("AITER_MEGA_S1F_LOC_STATIC")
+    monkeypatch.setattr(il, "loc1_layout", lambda *args: il.Loc1Layout())
+    assert launch(960)["producers"] == 64
+    assert 960 not in fusion._variant_tokens()
+
+
 @pytest.mark.parametrize("N,K", [(4608, 5120), (5120, 2304)])
 @pytest.mark.parametrize("experts", [24, 48, 96])
 def test_k4_prefill_offsets(N, K, experts):
