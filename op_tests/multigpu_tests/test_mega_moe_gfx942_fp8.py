@@ -37,8 +37,9 @@ qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
   [GRAPH]    multi-layer CUDA graph (bind_layer inside the capture), replays
              bit-identical to eager;
   [TIME]     paired timing vs the stock path for every [DIST] distribution at 1, 2, 4,
-             ... --mtpr rows per rank, printed as a speedup table (graph of
-             `--time-calls` calls, median, max over ranks).
+             ... --mtpr rows per rank (graph of `--time-calls` calls, median, max over
+             ranks), printed as a table of us, TFLOPS and TB/s per GPU of each path
+             and a speedup table.
 
     T=op_tests/multigpu_tests/test_mega_moe_gfx942_fp8.py
     torchrun --nproc-per-node 8 $T
@@ -151,6 +152,23 @@ def _rel_l2(out, ref):
 
 def _mismatched_rows(a, b):
     return int((a.view(torch.int16) != b.view(torch.int16)).any(dim=-1).sum().item())
+
+
+def _roofline(n, ids, world, device):
+    """(FLOPs, bytes) per GPU of one call: every routed (token, k) pair runs GEMM1 (2 *
+    inter outputs) and GEMM2 (hidden outputs) on fp8 weights; the bytes are the fp8
+    weights of the experts that received rows (each read once) and the bf16 rows in and
+    out. Averaged over the ranks."""
+    valid = (ids >= 0) & (ids < EXPERTS)
+    pairs = torch.tensor([float(valid.sum().item()), float(n)], device=device)
+    dist.all_reduce(pairs)
+    active = torch.zeros(EXPERTS, device=device)
+    active[ids[valid].long()] = 1.0
+    dist.all_reduce(active, op=dist.ReduceOp.MAX)
+    flops = 6.0 * MODEL_DIM * INTER_DIM * pairs[0].item()
+    nbytes = 3.0 * MODEL_DIM * INTER_DIM * active.sum().item()
+    nbytes += 2 * 2.0 * MODEL_DIM * pairs[1].item()
+    return flops / world, nbytes / world
 
 
 def _row_check(out, ref, tol, msg):
@@ -1140,6 +1158,7 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
         cs = torch.cuda.Stream()
         speedup = {}
         time_bs = args.time_bs or [1 << i for i in range(10) if 1 << i <= mtpr]
+        perf = []
         for dist_name in args.time_dists if "time" in args.checks else ():
             for n in time_bs:
                 tx, _, _ = _make_inputs(n, rank, args.seed + 500, device)
@@ -1179,6 +1198,14 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                     del gr
                 if "stock" in res:
                     speedup[(dist_name, n)] = res["stock"] / res["mega"]
+                flops, nbytes = _roofline(n, ti, world, device)
+                row = {"dist": dist_name, "tokens/rank": n}
+                for label, name in (("mega", "megamoe"), ("stock", "stock")):
+                    if label in res:
+                        row[f"{name} us"] = res[label]
+                        row[f"{name} TFLOPS"] = flops / res[label] / 1e6
+                        row[f"{name} TB/s"] = nbytes / res[label] / 1e6
+                perf.append(row)
                 if rank == 0:
                     line = (
                         f"[TIME] {dist_name:12s} bs/rank={n:4d} "
@@ -1193,6 +1220,16 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                         line + f" (median of {args.time_trials}, max over ranks)",
                         flush=True,
                     )
+        if rank == 0 and perf:
+            aiter.logger.info(
+                "[TIME] %s EP%d mtpr=%d per GPU, median of %d, max over ranks "
+                "(markdown):\n%s",
+                model,
+                world,
+                mtpr,
+                args.time_trials,
+                pd.DataFrame(perf).to_markdown(index=False, floatfmt=".2f"),
+            )
         if rank == 0 and speedup:
             table = pd.DataFrame(
                 [
