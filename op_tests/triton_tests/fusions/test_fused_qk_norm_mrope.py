@@ -18,7 +18,8 @@ pytestmark = pytest.mark.skipif(
 HEAD_DIM = 256
 ROPE_HALF = 32
 MAX_POS = 4096
-SECTION = [11, 11, 10]
+# The second one ends the H and W values before the last frequency.
+SECTIONS = [[11, 11, 10], [22, 5, 5]]
 BLOCK = 16
 X = 8  # bf16 values in 16 bytes
 
@@ -28,7 +29,7 @@ def seed():
     torch.manual_seed(0)
 
 
-def make_inputs(num_tokens, q_heads, k_heads):
+def make_inputs(num_tokens, q_heads, k_heads, mrope_section):
     # Q and K are column slices of one [T, gate | q | k | v] projection output.
     qkv = torch.randn(
         (num_tokens, 2 * (q_heads + k_heads) * HEAD_DIM),
@@ -48,7 +49,7 @@ def make_inputs(num_tokens, q_heads, k_heads):
         "positions": torch.stack([pos_t, pos_t + 3, pos_t + 11]),
         "cos": torch.rand((MAX_POS, ROPE_HALF), dtype=torch.float32, device="cuda"),
         "sin": torch.rand((MAX_POS, ROPE_HALF), dtype=torch.float32, device="cuda"),
-        "mrope_section": SECTION,
+        "mrope_section": mrope_section,
     }
 
 
@@ -61,8 +62,9 @@ def torch_ref(x, weight, heads, inputs):
         * (weight.float() + 1)
     )
     i = torch.arange(ROPE_HALF, device="cuda")
-    use_h = (i % 3 == 1) & (i < 3 * SECTION[1])
-    use_w = (i % 3 == 2) & (i < 3 * SECTION[2])
+    _, section_h, section_w = inputs["mrope_section"]
+    use_h = (i % 3 == 1) & (i < 3 * section_h)
+    use_w = (i % 3 == 2) & (i < 3 * section_w)
     t, h, w = inputs["positions"]
     pos = torch.where(use_h, h[:, None], torch.where(use_w, w[:, None], t[:, None]))
     # Give cos and sin a head axis.
@@ -76,8 +78,9 @@ def torch_ref(x, weight, heads, inputs):
 
 @pytest.mark.parametrize("num_tokens", [1, 37, 300, 4001])
 @pytest.mark.parametrize("q_heads, k_heads", [(4, 1), (16, 2)])
-def test_fused_qk_norm_mrope(num_tokens, q_heads, k_heads):
-    inputs = make_inputs(num_tokens, q_heads, k_heads)
+@pytest.mark.parametrize("mrope_section", SECTIONS)
+def test_fused_qk_norm_mrope(num_tokens, q_heads, k_heads, mrope_section):
+    inputs = make_inputs(num_tokens, q_heads, k_heads, mrope_section)
     q_out, k_out = fused_qk_norm_mrope(**inputs)
     ref_q = torch_ref(inputs["q"], inputs["q_weight"], q_heads, inputs)
     ref_k = torch_ref(inputs["k"], inputs["k_weight"], k_heads, inputs)
@@ -87,7 +90,7 @@ def test_fused_qk_norm_mrope(num_tokens, q_heads, k_heads):
 
 
 def test_fused_qk_norm_mrope_strided_weight():
-    inputs = make_inputs(4, 4, 1)
+    inputs = make_inputs(4, 4, 1, SECTIONS[0])
     # The kernels read the weights with unit stride.
     weights = torch.randn(2 * HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     inputs["k_weight"] = weights[::2]
@@ -95,8 +98,16 @@ def test_fused_qk_norm_mrope_strided_weight():
         fused_qk_norm_mrope(**inputs)
 
 
-def make_cache_inputs(num_tokens, q_heads, k_heads):
-    inputs = make_inputs(num_tokens, q_heads, k_heads)
+def test_fused_qk_norm_mrope_short_sin():
+    inputs = make_inputs(4, 4, 1, SECTIONS[0])
+    # The kernels index sin with the bounds of cos.
+    inputs["sin"] = inputs["sin"][:1]
+    with pytest.raises(AssertionError):
+        fused_qk_norm_mrope(**inputs)
+
+
+def make_cache_inputs(num_tokens, q_heads, k_heads, mrope_section):
+    inputs = make_inputs(num_tokens, q_heads, k_heads, mrope_section)
     num_blocks = num_tokens // BLOCK + 4
     # A V with strided rows, and a different slot for each token. Some tokens are pad tokens.
     inputs["v"] = torch.randn(
@@ -123,8 +134,9 @@ def make_cache_inputs(num_tokens, q_heads, k_heads):
 
 @pytest.mark.parametrize("num_tokens", [1, 37, 300, 7001])
 @pytest.mark.parametrize("q_heads, k_heads", [(4, 1), (16, 2)])
-def test_fused_qk_norm_mrope_cache(num_tokens, q_heads, k_heads):
-    inputs = make_cache_inputs(num_tokens, q_heads, k_heads)
+@pytest.mark.parametrize("mrope_section", SECTIONS)
+def test_fused_qk_norm_mrope_cache(num_tokens, q_heads, k_heads, mrope_section):
+    inputs = make_cache_inputs(num_tokens, q_heads, k_heads, mrope_section)
     q_out, k_out = fused_qk_norm_mrope_cache(**inputs)
     ref_q = torch_ref(inputs["q"], inputs["q_weight"], q_heads, inputs)
     ref_k = torch_ref(inputs["k"], inputs["k_weight"], k_heads, inputs)
@@ -155,7 +167,7 @@ def test_fused_qk_norm_mrope_cache(num_tokens, q_heads, k_heads):
 
 @pytest.mark.parametrize("bad", ["cache_heads", "block", "slot_stride"])
 def test_fused_qk_norm_mrope_cache_bad_args(bad):
-    inputs = make_cache_inputs(16, 4, 2)
+    inputs = make_cache_inputs(16, 4, 2, SECTIONS[0])
     if bad == "cache_heads":
         # A one-head cache for two K/V heads.
         inputs["k_cache"] = inputs["k_cache"][:, :1].contiguous()
