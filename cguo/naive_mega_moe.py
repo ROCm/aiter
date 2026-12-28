@@ -593,7 +593,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     for k in range_constexpr(topk):
                         eid = ids_t[tok * topk + k]
                         ok = (eid >= 0) & (eid < E)  # a dropped route wrote no row
-                        row_k = buf_copy_load(comb_t, (tok * topk + k) * ROW_UNITS + unit, unit_elems=4)
+                        row_k = buf_copy_load(comb_t, (tok * topk + k) * ROW_UNITS + unit, unit_elems=4, cache_modifier=2)
                         row_k = Vec.from_elements([ok.select(row_k[i], 0) for i in range_constexpr(4)], fx.Int32)
                         total = total + row_k.bitcast(fx.BFloat16).to(fx.Float32)
                     buf_copy_store(out_t, tok * ROW_UNITS + unit, total.to(fx.BFloat16).bitcast(fx.Int32), unit_elems=4)
