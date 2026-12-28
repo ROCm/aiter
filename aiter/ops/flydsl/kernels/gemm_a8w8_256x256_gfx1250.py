@@ -106,7 +106,7 @@ def launch_gemm_a8w8_256x256(
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
 
-    N must be a multiple of ``tile_n * cluster_n``; M is unrestricted (a
+    N must be a multiple of ``tile_n * cluster_n``, or of 32 with ``ragged_n``; M is unrestricted (a
     multiple of 2 when ``a_preshuffle``); K must be divisible by 128 and at
     least 512 per split. ``k_tiles_class`` buckets the K-tiles per split:
     0 for <= 16, 1 for <= 64, 2 above; long K loops keep the early merge
@@ -150,10 +150,11 @@ def launch_gemm_a8w8_256x256(
         (192, 192, 128, 2, 2, 3),
     ), "only the tuned 2x2-wave profiles are supported"
     assert 1 <= cluster_n < 16, f"cluster_n must be 1..15, got {cluster_n}"
-    # ragged_n: N need not be a multiple of tile_n. The last N tile's B and B-scale
-    # rows past N load as zeros (TDM OOB bound, as the A M-tail does) and its C
-    # store is clipped to N. B is never multicast then (cluster_m == 1), and the
-    # tile body, sync and per-element sums are unchanged.
+    # ragged_n: N need not be a multiple of tile_n * cluster_n. The last N tile's B
+    # and B-scale rows past N load as zeros (TDM OOB bound, as the A M-tail does)
+    # and its C store is clipped to N. Workgroups past the last tile, which fill its
+    # cluster, run that tile again and store the same bytes. The tile body, sync
+    # and per-element sums are unchanged.
     assert not ragged_n or (
         split_k == 1
         and persistent_n_tiles == 1
@@ -425,6 +426,8 @@ def launch_gemm_a8w8_256x256(
             bid_y = (c_lin % n_cy) * cluster_n + fx.Int32(bid_y) % cluster_n
         if const_expr(persistent_n_tiles > 1):
             bid_y = bid_y + tile_idx * fx.Int32(fx.grid_dim.y)
+        if const_expr(ragged_n):
+            bid_y = fx.min(fx.Int32(bid_y), (i32_n - 1) // tile_n)
         if const_expr(split_k > 1):
             m_chunks = fx.Int32(fx.grid_dim.z) // split_k
             split_idx = bid_z // m_chunks
@@ -2379,6 +2382,8 @@ def launch_gemm_a8w8_256x256(
     cm = i32_cm if const_expr(use_cluster) else 1
     gx = (i32_m + (tile_m - 1)) // tile_m
     gy = (N + (tile_n - 1)) // tile_n
+    if const_expr(ragged_n):
+        gy = (gy + (cluster_n - 1)) // cluster_n * cluster_n
     gx = (((gx > 0).select(gx, fx.Int32(1)) + (cm - 1)) // cm) * cm
     # Split gx exactly, so no workgroup is left over to recompute a duplicate tile.
     pow2 = gx & -gx

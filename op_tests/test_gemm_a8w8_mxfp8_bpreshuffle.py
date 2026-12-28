@@ -56,6 +56,8 @@ RAGGED_K_MNK_GFX950 = [(6, 5120, 288), (2048, 5120, 288)]
 # gfx1250 decode kernel checks: ragged, one-tile and multi-tile M.
 DECODE_MNK = [(1, 6144, 2048), (8, 6144, 2048), (33, 6144, 2048), (128, 6144, 2048)]
 DECODE_MNK += [(8, 2304, 6144), (24, 6144, 3072), (72, 6144, 6144)]
+# gfx1250 compute kernels in clusters that N does not fill: MiniMax-M3.1 TP1 qkv.
+RAGGED_N_MNK = [(m, 9856, 6144) for m in (1000, 2048, 5000, 8191, 16384)]
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
@@ -246,6 +248,52 @@ def test_gfx1250_bmm_row_dispatch(m=16, n=32, k=128):
         assert mxfp8_32_with_a_scale_preshuffled(name) == name
 
 
+def _gfx1250_operands(m, n, k, w_exponent):
+    """Random MXFP8 operands of a gfx1250 kernel: xq, w, x_scale, w_scale."""
+
+    def codes(*shape):
+        magnitude = torch.randint(0, 0x78, shape, dtype=torch.uint8)  # no NaN
+        sign = torch.randint(0, 2, shape, dtype=torch.uint8) << 7
+        return (magnitude | sign).view(dtypes.fp8)
+
+    def scales(low, *shape):
+        return torch.randint(low, low + 4, shape, dtype=torch.uint8).view(
+            dtypes.fp8_e8m0
+        )
+
+    x, w = codes(m, k), codes(n, k)
+    return x, w, scales(119, m, k // 32), scales(w_exponent, n, k // 32)
+
+
+def test_gfx1250_ragged_n_clusters(m, n, k):
+    """An N that whole clusters of N tiles do not cover: every cluster shape gives the
+    unclustered kernel's bytes, and rows and columns past the output stay unwritten."""
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+        mxfp8_32_kernel_launchable,
+        run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
+    )
+
+    prefix = "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
+    operands = _gfx1250_operands(m, n, k, 112)
+    ref = torch.empty((m, n), dtype=dtypes.bf16)
+    name = f"{prefix}t256x256x128_mw2_nw2_nb2_sk1_cm1_cn1"
+    run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(*operands, ref, name)
+    count = 0
+    for tile in ("t256x256x128", "t256x192x128"):
+        for cluster_m, cluster_n in ((1, 2), (1, 3), (2, 1), (2, 4), (4, 2), (4, 4)):
+            for option in ("", "_eab_sf"):
+                name = f"{prefix}{tile}_mw2_nw2_nb2_sk1_cm{cluster_m}_cn{cluster_n}{option}"
+                if not mxfp8_32_kernel_launchable(name, m, n, k):
+                    continue
+                buf = torch.full((m + 3, n + 128), -3.0, dtype=dtypes.bf16)
+                run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(*operands, buf[:m, :n], name)
+                assert torch.equal(buf[:m, :n], ref), f"{name} M={m}"
+                assert (buf[m:] == -3.0).all() and (buf[:, n:] == -3.0).all(), name
+                count += 1
+    assert count, f"no clustered kernel launches at M={m} N={n} K={k}"
+    aiter.logger.info("gfx1250 ragged N clusters M=%d N=%d K=%d: %d OK", m, n, k, count)
+
+
 @benchmark()
 def test_gfx1250_decode_kernels(m, n, k, dtype=dtypes.bf16):
     """Every decode, balanced decode and full-M kernel the gfx1250 tuner offers
@@ -381,3 +429,5 @@ if __name__ == "__main__":
         decode = [s for s in args.mnk or DECODE_MNK if mxfp8_32_decode_candidates(*s)]
         df = pd.DataFrame([test_gfx1250_decode_kernels(*mnk) for mnk in decode])
         aiter.logger.info(f"gfx1250 decode kernels:\n{df.to_markdown()}")
+        for mnk in RAGGED_N_MNK if args.mnk is None else []:
+            test_gfx1250_ragged_n_clusters(*mnk)
