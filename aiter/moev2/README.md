@@ -74,10 +74,14 @@ next to the legacy code (`aiter/fused_moe.py`, `aiter/fhmoe.py`,
     calls and pick tuned rows, ranking entries and 1-stage kernels by the device arch.
     Legacy picks 1-stage kernels by `get_gfx()` (`fused_moe_1stage_dict`), so it can
     choose another arch's kernels where v2 chooses the device's.
-  - Predictions of a legacy refusal, `get_gfx()` on purpose: `local.legacy_grouped_gfx1250`
-    and the arch check in `executor.a16w4_unsupported` decide whether legacy's grouped
-    gfx1250 branch takes a call or legacy raises for an a16w4 call. They read what
-    legacy reads, v2 declines those calls and legacy runs them as before.
+  - For a16w4 SiTUv2 and rerouted SwiGLU calls, `executor.a16w4_unsupported` and
+    legacy's `_fused_moe_impl` both use `get_gfx_runtime()` to check the device
+    running the call. This keeps the FlyDSL eligibility check independent of the
+    order of architectures in `GPU_ARCHS`. Per-expert bias on the rerouted
+    SwiGLU path requires gfx950 and separated, preshuffled weights.
+  - `local.legacy_grouped_gfx1250` follows the grouped kernel's device and
+    environment checks (`grouped_gfx1250.arch_named()`) so v2 can leave those
+    calls to legacy.
   - Copies, `get_gfx()` as in legacy: the FLAT ASM arch assertion in
     `asm.fmoe_1stage` (`check_call`) and the ASM top-k condition in `routing/topk.py` (shared:
     legacy imports it). Not fixed; on the same inputs they decide as legacy does.

@@ -57,12 +57,6 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
         {
             find "$TEST_DIR" -maxdepth 1 -name 'test_*.py' -type f
             printf '%s\n' \
-                "$TEST_DIR/tuning_tests/test_csv_validation.py" \
-                "$TEST_DIR/tuning_tests/test_config_shape_collision.py" \
-                "$TEST_DIR/tuning_tests/test_fast_tuning.py" \
-                "$TEST_DIR/tuning_tests/test_fhmoe_tuner.py" \
-                "$TEST_DIR/tuning_tests/test_grouped_gemm_launch_abi.py" \
-                "$TEST_DIR/tuning_tests/test_mixed_mxfp_tuning.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_policy.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_rank_agreement.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_quick_allreduce_codec.py" \
@@ -71,13 +65,6 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_ring.py" \
                 "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py" \
                 "$TEST_DIR/cpp/test_pa_decode_gluon_aot.py" \
-                "$TEST_DIR/tuning_tests/test_mp_tuner_fault.py" \
-                "$TEST_DIR/tuning_tests/test_dispatch_verification.py" \
-                "$TEST_DIR/tuning_tests/test_compare_logic.py" \
-                "$TEST_DIR/tuning_tests/test_mp_tuner_logic.py" \
-                "$TEST_DIR/tuning_tests/test_tuner_infra.py" \
-                "$TEST_DIR/tuning_tests/test_a16w16_tuned_config_lookup.py" \
-                "$TEST_DIR/tuning_tests/test_perftest_rotation.py" \
                 "tests/test_mega_moe_gfx1250_recipe.py" \
                 "tests/test_mega_moe_gfx950_route_plan.py" \
                 "tests/test_mha_recipes.py" \

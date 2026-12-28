@@ -302,7 +302,9 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
     if iod:
         from aiter.ops.flydsl import iod_locality
 
-        monkeypatch.setattr(iod_locality, "lookup", lambda *args: (ids, True, 1))
+        monkeypatch.setattr(
+            iod_locality, "lookup", lambda *args: (1, iod_locality.GROUP)
+        )
         monkeypatch.setattr(iod_locality, "mode", lambda: 1)
         monkeypatch.setenv("AITER_MOE_LOC_PW", "256")
     sync = Stage2SyncContext(1, 64, ids, ids)

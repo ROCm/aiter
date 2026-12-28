@@ -109,7 +109,9 @@ from aiter.moev2.segments.defaults import (  # noqa: F401
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
+    _a16w4_flydsl_row_takes_bias,
     _can_reroute_mxfp4_to_flydsl,
+    _check_reduction_routes,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
@@ -1651,18 +1653,26 @@ def _fused_moe_impl(
         )
     )
     if _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted:
+        arch = get_gfx_runtime()
         _a16w4_why = (
             "SiTUv2" if _is_a16w4_situv2 else f"Swiglu with inter_dim={inter_dim}"
         )
         for _bad, _why in (
             (
-                get_gfx() not in ("gfx942", "gfx950"),
-                (
-                    f"requires the FlyDSL kernel on CDNA gfx942/gfx950 "
-                    f"(gfx={get_gfx()!r})"
-                ),
+                arch not in ("gfx942", "gfx950"),
+                f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
             ),
-            (bias1 is not None or bias2 is not None, "per-expert bias"),
+            # Biased SwiGLU needs separated weights. The largest default
+            # tile needs 128 KiB of LDS, more than gfx942 provides.
+            (
+                (
+                    arch != "gfx950"
+                    or _is_a16w4_situv2
+                    or gate_mode != GateMode.SEPARATED
+                )
+                and (bias1 is not None or bias2 is not None),
+                "per-expert bias",
+            ),
             (expert_mask is not None, "expert-parallel masking"),
             (
                 not (isShuffled and isG1U1 and not doweight_stage1),
@@ -2242,6 +2252,16 @@ def _fused_moe_impl(
         local_topk_ids = None
     else:
         sort_output = output if asm_mode.requires_host_sort else None
+        scratch = None
+        if (
+            runtime_stage2_reduce
+            and _stage2_override is None
+            and q_dtype_a in (dtypes.fp4x2, dtypes.fp8)
+            and w1.dtype == dtypes.fp4x2
+        ):
+            scratch = moev2_sort.fp4_sort_scratch(
+                metadata.stage2, topk_ids, model_dim, dtype, num_local_tokens
+            )
         if asm_mode is AsmMoeMode.POST_REDUCE:
             # The reducer overwrites the final output, including masked rows.
             # An empty buffer also suppresses the sort's EP zero-fill.
@@ -2257,10 +2277,10 @@ def _fused_moe_impl(
             num_local_tokens,
             moe_sorting_dispatch_policy,
             return_local_topk_ids=need_local_topk_ids,
-            accumulate=not runtime_stage2_reduce
+            accumulate=(not runtime_stage2_reduce or scratch is not None)
             and asm_mode is not AsmMoeMode.POST_REDUCE,
             flat=asm_mode,
-            output=sort_output,
+            output=scratch if scratch is not None else sort_output,
         )
         if need_local_topk_ids:
             (
@@ -2276,7 +2296,12 @@ def _fused_moe_impl(
                 sorting_ret
             )
             local_topk_ids = None
-        if asm_mode is AsmMoeMode.POST_REDUCE:
+        if scratch is not None:
+            _stage2_extra_args = {
+                **(_stage2_extra_args or {}),
+                "zeroed_routes": scratch,
+            }
+        if asm_mode is AsmMoeMode.POST_REDUCE or scratch is not None:
             moe_buf = (
                 output
                 if output is not None
@@ -4828,17 +4853,25 @@ def get_2stage_cfgs(
                 f"activation {activation}; using default heuristics"
             )
         elif kn1.startswith("flydsl_moe1_abf16_") and (
-            has_stage1_bias
-            or has_stage2_bias
-            or gate_mode == GateMode.INTERLEAVE
+            gate_mode == GateMode.INTERLEAVE
             or gate_up_interleave is True
+            or (
+                (has_stage1_bias or has_stage2_bias)
+                and not _a16w4_flydsl_row_takes_bias(
+                    gfx,
+                    kn1,
+                    kn2,
+                    activation,
+                    has_stage2_bias,
+                    opus_weights_shuffled,
+                    dtype,
+                    doweight_stage1,
+                )
+            )
         ):
-            # The a16w4 FlyDSL stage 1 launches with w_layout="standard" and no
-            # bias argument for every activation (moe_kernels.py), and neither
-            # property is part of the row key, so the check covers every caller
-            # -- including non-Swiglu matches through the activation-disabled
-            # fallback. CK-Tile handles both, so these calls keep the route
-            # they had without a row.
+            # The row key omits bias and gate/up layout. Only the A16W4
+            # SwiGLU kernels can take a bias, and stage 1 reads separated
+            # weights even for a match through the activation-disabled lookup.
             cfg = None
             logger.warning(
                 "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "
@@ -5025,9 +5058,14 @@ def get_2stage_cfgs(
         # at >= 819 experts (#8014).
         elif is_ep and parsed_g1["BM"] == 16:
             reject_reason = "BM16 MXMOE is not supported under EP yet"
-        # MXMOE under EP is validated only for SiTUv2 with an atomic or reduce
+        # MXMOE under EP: a4w4 rows are validated only for SiTUv2; a8w4 rows also
+        # run Silu and Swiglu (op_tests/test_moe_ep.py), with an atomic or reduce
         # layout GEMM2.
-        elif is_ep and activation != ActivationType.Situv2:
+        elif (
+            is_ep
+            and parsed_g1["a_dtype"] != "fp8"
+            and activation != ActivationType.Situv2
+        ):
             reject_reason = (
                 f"MXMOE under EP is only validated for SiTUv2, got {activation}"
             )
@@ -6721,35 +6759,33 @@ def fused_moe_2stages(
         extra_stage1_args["situ_linear_beta"] = (
             25.0 if linear_beta is None else float(linear_beta)
         )
-    # EP: forward expert_mask + topk_ids to the flydsl stage2 wrapper so it can
-    # switch to reduce mode and fuse the validity gather in compile_moe_reduction.
-    if (
-        stage2_func
-        in (
-            _flydsl_stage2_wrapper,
-            _flydsl_v2_stage2_wrapper,
-            _mxfp4_a4w4_stage2_fw,
-        )
-        and expert_mask is not None
-    ):
-        extra_stage2_args["expert_mask"] = expert_mask
-        extra_stage2_args["topk_ids"] = topk_ids
     stage2_keywords = getattr(metadata.stage2, "keywords", None) or {}
-    if stage2_keywords.get("skip_dropped_routes"):
-        # The reduction reads topk_ids to leave out dropped routes.
-        extra_stage2_args["topk_ids"] = topk_ids
+    check_routes = _check_reduction_routes(q_dtype_a, w1.dtype)
+    if stage2_func in (
+        _flydsl_stage2_wrapper,
+        _flydsl_v2_stage2_wrapper,
+        _mxfp4_a4w4_stage2_fw,
+    ):
+        # EP can omit remote routes. A4W4 and A8W4 also check for incomplete rows
+        # before GEMM2 writes the per-route reduction scratch.
+        if expert_mask is not None:
+            extra_stage2_args["expert_mask"] = expert_mask
+        if (
+            expert_mask is not None
+            or check_routes
+            or stage2_keywords.get("skip_dropped_routes")
+        ):
+            extra_stage2_args["topk_ids"] = topk_ids
+        extra_stage2_args["use_valid_token_count"] = num_local_tokens is not None
     uses_flydsl_v2_stage2 = stage2_func is _flydsl_v2_stage2_wrapper or (
         stage2_func is _mxfp4_a4w4_stage2_fw
         and str(stage2_keywords.get("kernelName2", "")).startswith(
             "flydsl_moe2_layout_"
         )
     )
-    if stage2_func in (
-        _flydsl_stage2_wrapper,
-        _flydsl_v2_stage2_wrapper,
-        _mxfp4_a4w4_stage2_fw,
-    ):
-        extra_stage2_args["use_valid_token_count"] = num_local_tokens is not None
+    if uses_flydsl_v2_stage2 and check_routes:
+        # A4W4 can use either FP4 or FP8 intermediate rows.
+        extra_stage2_args["clear_unwritten_routes"] = True
     if (
         uses_flydsl_v2_stage2
         and not doweight_stage1

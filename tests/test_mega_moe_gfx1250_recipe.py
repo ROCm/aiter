@@ -1022,8 +1022,9 @@ def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
     pipeline.moe_only = True
     pipeline.n_layers = 1
     pipeline.routings = [(object(), object())]
-    pipeline.w1_a = pipeline.w2_a = pipeline.w1_s = pipeline.w2_s = None
-    pipeline.fp8_shared = None
+    pipeline.layer_factory = None
+    pipeline.packed_layers = [(None,) * 4]
+    pipeline.shared_layers = [None]
     pipeline.combine_quant = "none"
     # EP4 capacity is 2048, but 515 tokens can select a different tile.
     pipeline.recv_token_bound = sum((512, 1, 1, 1))
@@ -1382,7 +1383,6 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     fusion.launch_keys = {(64, 2, 0, 0), (128, 4, 1, 0)}
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: fx.Stream(0))
     monkeypatch.setattr(fusion, "_variant", lambda n: (4, 8 if n == 3502 else 2))
-    monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: 0)
     monkeypatch.setattr(s1f_ctl, "gemm1_requant_disabled", lambda: False)
     handles = {}
 
@@ -1427,8 +1427,8 @@ def test_s1f_rank_local_tokens_and_iod_keep_collectives_in_step(
     monkeypatch.setattr(s1f_ctl, "s1f_prefill_tile", lambda *args: 0)
     data = torch.empty(16, dtype=torch.uint8)
     phase = torch.empty(4, dtype=torch.int32)
-    placed = (phase, 1, iod.GROUP)
-    unplaced = (None, 0, 0)
+    monkeypatch.setattr(iod, "phase_table", lambda w: phase)
+    placed, unplaced, loc1 = (1, iod.GROUP), (0, 0), (2, iod.GROUP)
     builds, launches = [], []
 
     make_stage1 = s1f_stage1.make_s1f_stage1
@@ -1474,6 +1474,10 @@ def test_s1f_rank_local_tokens_and_iod_keep_collectives_in_step(
                 torch.empty(experts, 8, 8, dtype=torch.uint8),
             )
 
+    def signed_group(layout):
+        backend, group = layout
+        return -group if backend == 2 else group
+
     def run_rank(first, second, next_tokens, next_experts=1):
         barriers = []
         builds.clear()
@@ -1497,7 +1501,6 @@ def test_s1f_rank_local_tokens_and_iod_keep_collectives_in_step(
         fusion.ticket_span = 512
         fusion.ctl = torch.zeros(16, dtype=torch.int32)
         fusion.launch_keys = {(64, 1, 0, 0), (96, 1, 1, 1)}
-        monkeypatch.setattr(fusion, "_w1_placed_guess", lambda: iod.GROUP)
         shapes = set()
         for layout, tokens, experts in (
             (first, 64, 1),
@@ -1530,14 +1533,19 @@ def test_s1f_rank_local_tokens_and_iod_keep_collectives_in_step(
                 stream=12345,
                 shared_experts=shared,
             )
-            # Two GEMM tiles and both IOD layouts, with both gate/up tiles per shape.
-            assert len(builds) == (8 * len(shapes) if with_shared else 4)
+            # Two GEMM tiles and three IOD layouts, with both gate/up tiles per shape.
+            assert len(builds) == (12 * len(shapes) if with_shared else 6)
         assert barriers == [0]
-        assert launches == [(first[2], 64), (second[2], next_tokens)]
+        assert launches == [
+            (signed_group(first), 64),
+            (signed_group(second), next_tokens),
+        ]
 
     # Only one rank crosses the compact tile limit, with a fixed global bound.
     run_rank(placed, placed, 65)
     run_rank(placed, unplaced, 63)
+    run_rank(loc1, placed, 65)
+    run_rank(unplaced, loc1, 65)
     # A rank-local shape miss must not introduce another collective.
     run_rank(unplaced, placed, 65, next_experts=2)
 
@@ -1676,3 +1684,64 @@ def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch,
             combine.finish(
                 routing, bits, shared_add=torch.empty(shape, dtype=torch.bfloat16)
             )
+
+
+@pytest.mark.parametrize(
+    "layers, masks, want",
+    [
+        (["stock"], None, (0,)),
+        (["compact", "stock"], None, (0, 4)),
+        (["stock", "loc1"], None, (0, -4)),
+        (["loc1", "compact"], None, (0, 4, -4)),
+        (["stock"], [0, 0, 0, 0], (0,)),
+        (["stock"], [0, 1, 0, 1], (0, 4)),
+        (["loc1"], [2, 0, 2, 0], (0, -4)),
+        (["compact"], [1, 0, 2, 0], (0, 4, -4)),
+    ],
+)
+def test_s1f_layout_union(layers, masks, want):
+    calls = []
+
+    def gather(local):
+        calls.append(local)
+        return masks
+
+    mask = int("compact" in layers) | (2 * int("loc1" in layers))
+    plan = s1f_ctl._s1f_layout_groups(mask, 4 if masks else 1, gather)
+    assert plan == want
+    assert calls == ([masks[0]] if masks else [])
+
+
+def test_s1f_layout_union_unknown_peers():
+    plan = s1f_ctl._s1f_layout_groups
+    assert plan(0, 4) == (0, 4, -4)
+    with pytest.raises(ValueError):
+        plan(0, 4, lambda local: [0, 1])
+    with pytest.raises(ValueError):
+        plan(0, 4, lambda local: [0, 1, 2, 7])
+
+
+def test_s1f_uses_bound_ep_group_only(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from aiter.ops.flydsl import iod_locality as il
+
+    cfg = NS(geometry=NS(world_size=2, rank=0), experts_per_rank=96)
+    group = object()
+    comm = NS(_aiter_ep_cpu_group=group)
+    calls = []
+
+    def gather(out, local, group):
+        calls.append((local, group))
+        out[:] = [local, 2]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(il, "live_layout_mask", lambda *a: 1)
+    auto = s1f_ctl._live_s1f_groups
+    weight = torch.empty(1)
+    assert auto(cfg, comm, weight, 4608, 5120, 0) == (0, 4, -4)
+    assert auto(cfg, NS(), weight, 4608, 5120, 0) == (0, 4, -4)
+    assert calls == [(1, group)]
+    cfg.geometry.world_size = 1
+    assert auto(cfg, comm, weight, 4608, 5120, 4) == (0, 4)
+    assert calls == [(1, group)]
