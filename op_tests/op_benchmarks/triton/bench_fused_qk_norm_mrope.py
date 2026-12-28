@@ -21,6 +21,7 @@ from op_tests.triton_tests.fusions.test_fused_qk_norm_mrope import make_inputs
 
 TOKEN_COUNTS = [1, 16, 64, 256, 1024, 4096, 16384]
 HEAD_COUNTS = [(4, 1), (16, 2)]
+MROPE_SECTION = [11, 11, 10]
 # A call reads a few rows of cos and sin: all calls share one table.
 TABLE_KEYS = ["cos", "sin"]
 KEYS = [
@@ -58,11 +59,11 @@ def run_benchmark(args):
     @triton.testing.perf_report([benchmark])
     def bench_fused_qk_norm_mrope(T, Hq, Hk, metric, **kwargs):
         def gen():
-            inputs = make_inputs(T, Hq, Hk)
+            inputs = make_inputs(T, Hq, Hk, MROPE_SECTION)
             return tuple(inputs[key] for key in KEYS)
 
         def gen_tables():
-            inputs = make_inputs(1, Hq, Hk)
+            inputs = make_inputs(1, Hq, Hk, MROPE_SECTION)
             return tuple(inputs[key] for key in TABLE_KEYS)
 
         torch.manual_seed(0)
