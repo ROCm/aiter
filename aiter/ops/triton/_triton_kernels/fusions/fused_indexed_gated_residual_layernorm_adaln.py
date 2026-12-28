@@ -37,7 +37,7 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
 )
 
 
-@functools.lru_cache(maxsize=256 if USE_LRU_CACHE else 0)
+@functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
 def _select_config(
     path: str,
     M: int,
