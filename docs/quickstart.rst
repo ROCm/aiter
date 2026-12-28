@@ -116,6 +116,51 @@ Efficient grouped GEMM for MoE layers:
 
    print(f"MoE output shape: {output.shape}")  # [4096, 512]
 
+FlyDSL MXFP4 W4A8 on gfx942
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For routed experts with packed MXFP4 weights, prepare both projections once
+when loading the model. Passing those projections to ``fused_moe`` opts into
+per-row E4M3 FNUZ activation quantization before both GEMMs. Tensor weight
+arguments keep their existing dispatch. This example uses synthetic MXFP4
+bytes, with two E2M1 values per byte, low nibble first.
+
+.. code-block:: python
+
+   import torch
+   from aiter import QuantType
+   from aiter.fused_moe import fused_moe
+   from aiter.ops.flydsl import prepare_mxfp4_moe
+
+   E, H, I = 8, 512, 384
+
+   def projection(n, k):
+       w = torch.randint(256, (E, n, k // 2), dtype=torch.uint8, device="cuda")
+       s = torch.randint(118, 123, (E, n, k // 32), dtype=torch.uint8, device="cuda")
+       return w, s
+
+   # W13 stores all gate rows before all up rows. W2 maps I back to H.
+   w13, w2 = prepare_mxfp4_moe(*projection(2 * I, H), *projection(H, I))
+   x = torch.randn(16, H, dtype=torch.bfloat16, device="cuda")
+   scores, ids = torch.randn(16, E, device="cuda").topk(2)
+   y = fused_moe(x, w13, w2, scores.softmax(-1), ids.int(),
+                 quant_type=QuantType.per_1x32, swiglu_limit=10.0)
+   assert y.shape == x.shape and y.dtype == torch.bfloat16
+
+H must be divisible by 256 and I by 32. For plain input the loader rounds I
+up to a multiple of 128 with zeros in each projection. This increases storage
+and compute for unaligned I. A16W4 preshuffled input requires I divisible by
+128 on entry. Each row needs finite E8M0 scales with a maximum minus minimum
+exponent of at most 14. Spans 12 through 14
+can use subnormal FP8 weights. Both activation quantizations still round.
+Preparation checks the scales and synchronizes, so run it outside graph
+capture. Keep the prepared tensors alive through replay. After a weight
+update, prepare fresh tensors and recapture graphs that reference them.
+
+With an int32 ``expert_mask``, routing IDs are global and prepared experts
+follow the increasing order of enabled IDs. The result contains only local
+contributions. Use ``deterministic=True`` to accumulate in route-slot order.
+
 RMSNorm
 -------
 

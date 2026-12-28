@@ -246,8 +246,21 @@ def _moe_reduction_body(
         # topk rows share one per-thread voffset via a uniform scalar
         # soffset = k*row_stride, so the loads issue back-to-back.
         frags = [fx.make_fragment_like(p_src) for _ in range_constexpr(topk)]
+        # With sparse EP, an unwritten slot can contain NaNs. For streaming
+        # unweighted reductions, skip its load and add zero in the same order.
+        gate_loads = streaming_loads and use_mask and not is_fp8 and not use_weight
         for k in range_constexpr(topk):
-            fx.copy(load_atom, p_src, frags[k], soffset=fx.Int32(k * row_stride))
+            if const_expr(gate_loads):
+                idx = tk_ptr[k]
+                valid = (idx >= fx.Int32(0)) & (idx < fx.Int32(num_experts))
+                safe = valid.select(idx, fx.Int32(0))
+                fx.memref_store_vec(fx.full(V, 0.0, in_elem), frags[k])
+                if valid & (em_ptr[safe] != fx.Int32(0)):
+                    fx.copy(
+                        load_atom, p_src, frags[k], soffset=fx.Int32(k * row_stride)
+                    )
+            else:
+                fx.copy(load_atom, p_src, frags[k], soffset=fx.Int32(k * row_stride))
         if const_expr(is_fp8):
             sc_col = (
                 fx.Int32(tile) * fx.Int32(TILE) + fx.Int32(tid) * fx.Int32(V)
@@ -270,7 +283,7 @@ def _moe_reduction_body(
                 vk = fx.Vector.from_elements(
                     [vk[i] * wk for i in range_constexpr(V)], fx.Float32
                 )
-            if const_expr(use_mask):
+            if const_expr(use_mask and not gate_loads):
                 idx = tk_ptr[k]
                 idx_valid = (idx >= fx.Int32(0)) & (idx < fx.Int32(num_experts))
                 safe_idx = idx_valid.select(idx, fx.Int32(0))

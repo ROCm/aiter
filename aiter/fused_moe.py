@@ -191,6 +191,7 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
+    MXFP4Projection,
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
@@ -472,9 +473,17 @@ def fused_moe(
 ):
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
 
+    On gfx942, pass the two projections returned by
+    ``aiter.ops.flydsl.prepare_mxfp4_moe`` as ``w1`` and ``w2`` with
+    ``quant_type=QuantType.per_1x32`` to opt into per-token FP8 activations
+    in both GEMMs. Each projection owns its scales. Tensor weights keep
+    their existing dispatch. With prepared weights, ``deterministic=True``
+    fixes the accumulation order and sums per-slot contributions in order,
+    including when an expert mask is present. See ``aiter.ops.flydsl.moe_mxfp4``.
+
     ``deterministic=True`` gives bitwise the same output for a token whatever the
-    batch it is in, and from run to run. It has kernels for three weight schemes,
-    each on one architecture, and a call it cannot run raises
+    batch it is in, and from run to run. With tensor weights it supports three
+    weight schemes, each on one architecture, and a call it cannot run raises
     ``NotImplementedError`` naming what it does not support. What the caller
     passes differs between the schemes:
 
@@ -574,6 +583,84 @@ def fused_moe(
     ``w + 1`` is applied.
 
     """
+    if isinstance(w1, MXFP4Projection) or isinstance(w2, MXFP4Projection):
+        # The tensor dispatchers and their caches expect ordinary tensor weights.
+        from aiter.ops.flydsl.moe_mxfp4 import MXFP4MoE, flydsl_mxfp4_moe
+
+        if not (isinstance(w1, MXFP4Projection) and isinstance(w2, MXFP4Projection)):
+            raise TypeError("both weights must come from prepare_mxfp4_moe")
+        if (
+            quant_type != QuantType.per_1x32
+            or quant_type_a not in (None, QuantType.per_Token)
+            or quant_dtype_a not in (None, torch.float8_e4m3fnuz)
+            or quant_dtype_a2 not in (None, torch.float8_e4m3fnuz)
+            or dtype not in (None, torch.bfloat16)
+            or w1_scale is not None
+            or w2_scale is not None
+            or a1_scale is not None
+            or a2_scale is not None
+            or w1_global_scale is not None
+            or w2_global_scale is not None
+        ):
+            raise ValueError(
+                "prepared W4A8 requires per_1x32, per-token FNUZ activations, "
+                "BF16 output and no external scales"
+            )
+        if (
+            activation
+            not in (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
+            or gate_mode not in (GateMode.SEPARATED, GateMode.SEPARATED.value)
+            or (
+                activation != ActivationType.Situv2
+                and (beta is not None or linear_beta is not None)
+            )
+            or bias1 is not None
+            or bias2 is not None
+            or doweight_stage1
+            or num_local_tokens is not None
+            or moe_sorting_dispatch_policy
+            or hidden_pad
+            or intermediate_pad
+            or block_size_M is not None
+            or splitk
+            or shared_w1 is not None
+            or shared_w2 is not None
+            or shared_w1_scale is not None
+            or shared_w2_scale is not None
+            or shared_expert_id != -1
+            or not clamp_shared
+            or stage2_scatter is not None
+            or herd_topk
+            or herd_routed_scaling_factor != 1.0
+            or post_gemm2_rms_weight is not None
+            or post_gemm2_rms_zero_centered
+        ):
+            raise NotImplementedError(
+                "prepared W4A8 supports separated SiLU, SwiGLU or SiTUv2, "
+                "optional expert_mask and routing weights applied after stage 2"
+            )
+        limit = activation_clamp(activation, swiglu_limit) or math.inf
+        return flydsl_mxfp4_moe(
+            hidden_states,
+            MXFP4MoE(w1, w2),
+            topk_ids,
+            topk_weight,
+            act=(
+                "silu"
+                if activation == ActivationType.Silu
+                else get_flydsl_activation_name(activation)
+            ),
+            swiglu_limit=limit,
+            situ_beta=DEFAULT_SITUV2_BETA if beta is None else float(beta),
+            situ_linear_beta=(
+                DEFAULT_SITUV2_LINEAR_BETA
+                if linear_beta is None
+                else float(linear_beta)
+            ),
+            expert_mask=expert_mask,
+            deterministic=deterministic,
+            output=output,
+        )
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
     # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).

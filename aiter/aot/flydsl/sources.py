@@ -99,6 +99,7 @@ _MOE_REDUCTION = (
     "kernels/layout_utils.py",
 )
 _A16WMIX_MOE = (
+    "kernels/moe_mxfp4_qrow.py",
     "kernels/moe_2stage_a16wmix",
     "kernels/act.py",
     "kernels/dpp_utils.py",
@@ -344,6 +345,25 @@ AOT_CACHES = {
     "moe_gfx942_fp8_blockscale_zero_rows": {
         "sources": _GFX942_FP8_BLOCKSCALE_MOE,
     },
+    "moe_mxfp4_decode": {
+        "sources": _A16WMIX_MOE
+        + (
+            "moe_mxfp4.py",
+            "kernels/moe_reduce.py",
+            "kernels/moe_mxfp4_front.py",
+            "kernels/moe_sorting_kernel.py",
+        )
+    },
+    "moe_mxfp4_front": {
+        "sources": (
+            "kernels/moe_mxfp4_front.py",
+            "kernels/moe_mxfp4_qrow.py",
+            "kernels/moe_sorting_kernel.py",
+        )
+    },
+    "moe_mxfp4_qrow": {"sources": ("kernels/moe_mxfp4_qrow.py",)},
+    "moe_mxfp4_pack": {"sources": ("kernels/moe_mxfp4_pack.py",)},
+    "moe_mxfp4_exponents": {"sources": ("kernels/moe_mxfp4_pack.py",)},
     "moe_a16wmix_gemm1": {
         "sources": _A16WMIX_MOE,
     },
