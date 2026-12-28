@@ -39,8 +39,20 @@ def _inputs(hc_mult, hidden, tokens, seed=0):
     return [t.cuda() for t in (residual, fn, hc_scale, hc_base)]
 
 
-def _pre(residual, fn, hc_scale, hc_base, deterministic):
-    return mhc_pre(residual, fn, hc_scale, hc_base, deterministic=deterministic)
+def _pre(residual, fn, hc_scale, hc_base, deterministic, norm_weight=None):
+    return mhc_pre(
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        norm_weight=norm_weight,
+        deterministic=deterministic,
+    )
+
+
+def _norm_weight(hidden, seed=2):
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    return (1.0 + 0.1 * torch.randn(hidden, generator=g)).to(torch.bfloat16).cuda()
 
 
 @_SKIP
@@ -70,12 +82,46 @@ def test_matches_the_default_within_rounding(hc_mult, hidden):
 
 
 @_SKIP
+@pytest.mark.parametrize("hc_mult,hidden", SHAPES)
+def test_fused_norm_rows_do_not_depend_on_the_batch(hc_mult, hidden):
+    # The default fused-norm launch changes its configuration at 4 * CUs
+    # tokens; the deterministic one must give the same bits on both sides.
+    residual, fn, hc_scale, hc_base = _inputs(hc_mult, hidden, 2304, seed=3)
+    norm = _norm_weight(hidden)
+    full = _pre(residual, fn, hc_scale, hc_base, True, norm)
+    for m, offset in ((1, 0), (1, 1500), (7, 3), (300, 1000), (1024, 0), (1280, 1024)):
+        part = _pre(
+            residual[offset : offset + m].contiguous(),
+            fn,
+            hc_scale,
+            hc_base,
+            True,
+            norm,
+        )
+        for got, ref in zip(part, full):
+            assert torch.equal(got, ref[offset : offset + m]), (m, offset)
+    again = _pre(residual, fn, hc_scale, hc_base, True, norm)
+    assert all(torch.equal(a, b) for a, b in zip(again, full))
+
+
+@_SKIP
+@pytest.mark.parametrize("hc_mult,hidden", SHAPES)
+def test_fused_norm_matches_the_default_within_rounding(hc_mult, hidden):
+    residual, fn, hc_scale, hc_base = _inputs(hc_mult, hidden, 512, seed=4)
+    norm = _norm_weight(hidden)
+    det = _pre(residual, fn, hc_scale, hc_base, True, norm)
+    ref = _pre(residual, fn, hc_scale, hc_base, False, norm)
+    for got, want in zip(det, ref):
+        torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+
+
+@_SKIP
 def test_refuses_what_it_cannot_keep_invariant():
     residual, fn, hc_scale, hc_base = _inputs(4, 4096, 8)
-    norm = torch.ones(4096, dtype=torch.bfloat16, device="cuda")
-    for kwargs in ({"norm_weight": norm}, {"large_m_splitk": True}):
-        with pytest.raises(NotImplementedError):
-            mhc_pre(residual, fn, hc_scale, hc_base, deterministic=True, **kwargs)
+    with pytest.raises(NotImplementedError):
+        mhc_pre(
+            residual, fn, hc_scale, hc_base, deterministic=True, large_m_splitk=True
+        )
 
 
 def _sweep(tokens_list):
@@ -95,8 +141,8 @@ def _sweep(tokens_list):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-t", "--tokens", type=int, nargs="+", default=[1, 8, 64, 512, 4096])
-    args = parser.parse_args()
-    raise SystemExit(
-        pytest.main([__file__, "-q"]) or _sweep(args.tokens) or 0
+    parser.add_argument(
+        "-t", "--tokens", type=int, nargs="+", default=[1, 8, 64, 512, 4096]
     )
+    args = parser.parse_args()
+    raise SystemExit(pytest.main([__file__, "-q"]) or _sweep(args.tokens) or 0)

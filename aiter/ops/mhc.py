@@ -848,8 +848,9 @@ def mhc_pre(
 
     ``deterministic=True`` gives a token's outputs the same bits whatever the
     batch it is in: the split-K is fixed by the shape alone, never by the token
-    count. The fused-RMSNorm, large-M and packed-weight variants are refused
-    there (the fused-norm kernel's result follows the batch).
+    count. The fused RMSNorm (``norm_weight``) keeps one configuration at
+    every token count there; the large-M and packed-weight variants are
+    refused.
 
     ``sinkhorn_repeat=0`` runs the pre step for the hc head only.
     ``w_preshuffle_bf16`` and ``res_preshuffle`` say that ``fn`` and
