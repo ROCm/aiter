@@ -26,10 +26,10 @@ qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
              (/ --mtpr) rows per rank, vs reference and stock, repeatable;
   [CONTRACT] refused bindings (weights prepared for another layout among them) leave
              the bound layer unchanged, inputs on another GPU and a non-SiLU activation
-             are refused, explicit / default streams, the two layers give different
-             outputs; the symmetric heap is uncached (and a plain
-             allocation reads as cached), a cached heap is refused (mori settings /
-             flags);
+             are refused, explicit / default streams, eager calls alternating over two
+             streams with no host sync in between, the two layers give different
+             outputs; the symmetric heap is uncached (and a plain allocation reads as
+             cached), a cached heap is refused (mori settings / flags);
   [XCD]      calls on 12 streams (workgroup 0 lands on different XCDs): same bits;
   [ALT]      layer rebinding over many slots interleaved with stock calls, bit-identical
              to the first call;
@@ -894,17 +894,37 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             ].clone()
             torch.cuda.synchronize()
             mism += _mismatched_rows(out_null, expect[:real])
+            # eager calls alternating over two streams with no host sync in between:
+            # each waits for the launch before it, so the last one gives its one-stream
+            # output. Only the last output is read (after the sync): a reader of an
+            # earlier one would race the next call, which waits for the launch only.
+            xb, wb, ib, expect_b, real_b = cache[("idle_ranks", 0)]
+            calls = ((xi, wi, ii, expect, real), (xb, wb, ib, expect_b, real_b))
+            pair = (torch.cuda.Stream(), torch.cuda.Stream())
+            two_streams = 0
+            for last in range(2):
+                for st in pair:
+                    st.wait_stream(torch.cuda.current_stream())
+                for k in range(6):  # streams 0, 1, 0, ...; inputs end with calls[last]
+                    with torch.cuda.stream(pair[k % 2]):
+                        out_pair = moe(*calls[(k + 1 + last) % 2][:3])
+                torch.cuda.synchronize()
+                r = calls[last][4]
+                two_streams += _mismatched_rows(out_pair[:r], calls[last][3][:r])
             bind(1, 1)
             differ = (
                 _mismatched_rows(moe(xi, wi, ii)[:real], expect[:real]) == real
                 or real == 0
             )
-            ok = not wrong and _all_true(mism == 0 and differ and heap_ok, device)
+            ok = not wrong and _all_true(
+                mism == 0 and two_streams == 0 and differ and heap_ok, device
+            )
             if rank == 0:
                 print(
                     f"[CONTRACT] refused={len(refused)}/{len(refused) + len(wrong)} "
                     f"accepted_bad={wrong} "
                     f"binding_kept+streams_mismatched_rows={mism} "
+                    f"two_streams_mismatched_rows={two_streams} "
                     f"layers_differ={differ} heap_uncached={heap_ok} "
                     f"{'PASS' if ok else 'FAIL'}",
                     flush=True,

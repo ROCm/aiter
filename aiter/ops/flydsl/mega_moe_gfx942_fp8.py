@@ -320,6 +320,17 @@ def _allocation_flags(ptr: int) -> int | None:
     return int(attr.allocationFlags)
 
 
+def _capturing(stream: torch.cuda.Stream) -> bool:
+    """Whether stream (of the current device) or the current stream is capturing a CUDA
+    graph."""
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    if stream == torch.cuda.current_stream():
+        return False
+    with torch.cuda.stream(stream):
+        return torch.cuda.is_current_stream_capturing()
+
+
 def _probe_xcc(out: torch.Tensor, n: int) -> None:
     """out[b] = XCC index of workgroup b of an n-workgroup launch (n <= out.numel(), on
     the current stream)."""
@@ -735,6 +746,9 @@ class MegaMoEGfx942Fp8:
             self.mtpr, cfg.model_dim, dtype=torch.bfloat16, device=dev
         )
         self._bound = None
+        # the stream of the last eager launch and an event recorded after it (forward)
+        self._last_stream = None
+        self._last_launch = torch.cuda.Event()
         ms.shmem_barrier_all()
         torch.cuda.synchronize()
 
@@ -838,6 +852,13 @@ class MegaMoEGfx942Fp8:
 
         Every EP rank must call it once per layer (with its own M, possibly 0): the
         ranks exchange tokens.
+
+        The calls of one operator share its protocol state and output, so they must not
+        overlap: an eager call on another stream than the previous eager call's waits
+        for that launch (not for work queued after it: order a reader of the previous
+        output on another stream yourself). Inside a CUDA graph capture nothing is
+        recorded or waited on: ordering captured calls against each other, eager calls
+        and replays is the caller's job (capture them on one stream).
         """
         g = self.geometry
         if self._bound is None:
@@ -895,11 +916,23 @@ class MegaMoEGfx942Fp8:
             self._k.fx.Stream(s.cuda_stream),
         )
         if torch.cuda.current_device() == self.device.index:
-            _launch(*args)
+            self._launch_after_last(s, args)
         else:  # the kernel module is loaded for the current device
             with torch.cuda.device(self.device):
-                _launch(*args)
+                self._launch_after_last(s, args)
         return self._out[:m]
+
+    def _launch_after_last(self, s: torch.cuda.Stream, args: tuple) -> None:
+        """_launch on s, after the last eager launch if that ran on another stream (on
+        this operator's device)."""
+        if _capturing(s):
+            _launch(*args)
+            return
+        if self._last_stream is not None and self._last_stream != s:
+            s.wait_event(self._last_launch)
+        _launch(*args)
+        self._last_launch.record(s)
+        self._last_stream = s
 
     def close(self) -> None:
         """Free the symmetric heap (collective: every rank must call it; no call may be
