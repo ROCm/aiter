@@ -552,6 +552,17 @@ def test_shared_gate_up():
             )
     _check_shared_gate_up_guards(shared)
 
+    # Down GEMM reuses the same views and sees in-place scale updates.
+    with mock.patch.object(shared_expert, "gemm_a8w8_blockscale_bpreshuffle") as down:
+        shared.forward()
+        shared.w2_scale[1].fill_(128)
+        shared.forward(activation=ActivationType.Swiglu)
+    assert down.call_count == 4
+    for first, second in zip(down.call_args_list[:2], down.call_args_list[2:]):
+        assert all(a is b for a, b in zip(first.args, second.args))
+        assert first.kwargs["out"] is second.kwargs["out"]
+    assert torch.equal(down.call_args.args[3].view(torch.uint8), shared.w2_scale[1])
+
 
 def _check_shared_gate_up_guards(shared):
     """Perturb one valid launch at a time without submitting an invalid kernel."""

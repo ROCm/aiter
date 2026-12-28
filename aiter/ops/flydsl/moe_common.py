@@ -45,13 +45,6 @@ def resolve_swiglu_limit(
     return limit, source
 
 
-def gate_up_limit(limit: float | None, *, swiglu: bool) -> float:
-    """A zero or omitted clamp selects the activation default."""
-    if limit:
-        return float(limit)
-    return 7.0 if swiglu else float("inf")
-
-
 def get_flydsl_activation_name(activation) -> str:
     # ActivationType is backed by module_aiter_core. Keep this import lazy because
     # wheel AOT job discovery imports moe_common before that extension is importable.

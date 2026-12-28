@@ -985,6 +985,7 @@ def prepare_shared_gate_up_gfx1250(
     _require_e8m0_scale(x_scale, (m, k_blocks), "x_scale")
     _require_e8m0_scale(w_scale, (n // 32, k_blocks), "w_scale")
     _lazy_import()
+    # Four waves, no cluster, MXFP8 inputs and 32x32 weight scales.
     spec = (tm, tn, tk, 2, 2, 0, nb, 1, 1, True, True)
     launcher = _shared_gate_up_launcher.lazy()
     lda, ldc = XQ.stride(0), Out.stride(0)

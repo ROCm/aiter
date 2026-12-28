@@ -3,6 +3,8 @@
 
 """Prepared local MXFP8 shared experts for gfx1250 MoE."""
 
+from functools import lru_cache
+
 import torch
 
 from aiter import dtypes
@@ -11,7 +13,6 @@ from aiter.ops.enum import ActivationType
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
-    gate_up_limit,
     get_flydsl_activation_name,
 )
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
@@ -33,6 +34,15 @@ def _shared_spec(n, k, experts, tile):
     tm, tn, tk, buffers = tile
     buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
     return (n, k, tm, tn, tk, buffers, experts)
+
+
+@lru_cache(maxsize=16)
+def _gate_up_activation(activation: ActivationType, limit: float):
+    if not limit >= 0:
+        raise ValueError("swiglu_limit must be nonnegative")
+    act = get_flydsl_activation_name(activation)
+    # SiTUv2 is bounded by construction and takes no clamp.
+    return act, limit or (7.0 if act == "swiglu" else float("inf"))
 
 
 class SharedExperts:
@@ -126,19 +136,30 @@ class SharedExperts:
 
         tm, tn, tk, nb = _STANDALONE_TILE
         tile = (tm, tn, tk, min(nb, shared_buffer_limit(hidden, tk, inline=False)))
-        self._gate_up = [
-            prepare_shared_gate_up_gfx1250(
+        self._standalone = []
+        if not m:
+            return
+        for i in range(experts):
+            a2, scale = self.a2[i], self.a2_scale[i]
+            gate_up = prepare_shared_gate_up_gfx1250(
                 x,
                 w1[i],
                 x_scale.view(dtypes.fp8_e8m0),
                 w1_scale[i].view(dtypes.fp8_e8m0),
-                self.a2[i],
+                a2,
                 tile,
-                y_scale_out=self.a2_scale[i],
+                y_scale_out=scale,
             )
-            for i in range(experts)
-            if m
-        ]
+            self._standalone.append(
+                (
+                    gate_up,
+                    a2,
+                    w2[i],
+                    scale.view(dtypes.fp8_e8m0),
+                    w2_scale[i].view(dtypes.fp8_e8m0),
+                    self.output[i],
+                )
+            )
 
     def gate_up_spec(self, occupancy: int, workers: int, tokens: int) -> tuple:
         """Warm-up and live launches select the same tile for a given token count."""
@@ -163,24 +184,15 @@ class SharedExperts:
         (default 4 and 25) without clamping.
         """
         limit = float(swiglu_limit)
-        if not limit >= 0:
-            raise ValueError("swiglu_limit must be nonnegative")
         activation = ActivationType(activation)
-        act = get_flydsl_activation_name(activation)
+        act, clamp = _gate_up_activation(activation, limit)
         beta, linear_beta, _ = normalize_mxfp4_activation_params(
             activation, situ_beta, situ_linear_beta, limit
         )
-        limit = gate_up_limit(limit, swiglu=act == "swiglu")
-        if not self._gate_up:
+        if not self._standalone:
             return self.output
         stream = current_stream_arg(self.x.device)
-        for expert, gate_up in enumerate(self._gate_up):
-            gate_up(stream, act, limit, beta, linear_beta)
-            gemm_a8w8_blockscale_bpreshuffle(
-                self.a2[expert],
-                self.w2[expert],
-                self.a2_scale[expert].view(dtypes.fp8_e8m0),
-                self.w2_scale[expert].view(dtypes.fp8_e8m0),
-                out=self.output[expert],
-            )
+        for gate_up, a2, w2, a_scale, w_scale, out in self._standalone:
+            gate_up(stream, act, clamp, beta, linear_beta)
+            gemm_a8w8_blockscale_bpreshuffle(a2, w2, a_scale, w_scale, out=out)
         return self.output
