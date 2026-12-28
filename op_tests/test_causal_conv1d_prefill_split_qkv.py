@@ -1107,6 +1107,19 @@ def test_gdn_prefill_front_rejects_non_qwen38_heads(num_k_heads, num_v_heads):
 
 
 @_gdn_front_only
+def test_gdn_prefill_front_kernel_rejects_partial_head_groups():
+    """The kernel runs 8 heads of one output per workgroup. With TP4's 4/12 heads a
+    workgroup would span q and k, so the factory refuses them even if the op's own
+    head-count gate is widened."""
+    from aiter.ops.flydsl.kernels.gdn.prefill_front import (
+        create_gdn_prefill_front_kernel,
+    )
+
+    with pytest.raises(ValueError, match="multiples of 8"):
+        create_gdn_prefill_front_kernel(4, 12)
+
+
+@_gdn_front_only
 def test_gdn_prefill_front_rejects_interleaved_layout():
     from aiter.ops.flydsl.gdn_prefill import (
         flydsl_gdn_prefill_front,
