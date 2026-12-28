@@ -122,8 +122,10 @@ def _strided(t):
 
 def _check_strided(ref, out):
     """Repeated calls differ in rounding only; a misread input changes whole rows."""
-    err = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
-    assert err < 0.05, f"strided inputs change the output: relative error {err:.3g}"
+    err = (out.float() - ref.float()).norm().item()
+    norm = ref.float().norm().item()
+    # No division: both outputs are all zero when no route of the token is local.
+    assert err <= 0.05 * norm, f"strided inputs change the output: {err} of {norm}"
 
 
 def test_fmoe_ep(
