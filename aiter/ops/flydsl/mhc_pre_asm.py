@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Complete MXFP8 nopost main ASM29 kernels for the captured model scope.
+"""Complete MXFP8 nopost PS kernels for the captured model scope.
 
 The public caller owns Tensor validation, output allocation and native scratch.
 The lower preserves the main raw29 field order, in-place residual and the five
@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
 PS_ROWS = frozenset((640, 768, 896, 1024, 1408, 1536, 1792, 1920, 2048,
                      2176, 2304, 2560, 2688, 2816, 2944, 3072))
-NS32_ROWS = frozenset((384, 512))
 GRAPH_ROWS = frozenset((1024, 2048, 3072))
 PS_SLOT_WORDS = 16 * 64 * 33
 _graph_preloads = {}
@@ -26,8 +25,6 @@ _graph_preloads = {}
 
 def supports_mhc_pre_asm(*, rows, tile_tokens, partial_words):
     """Check only metadata already validated by the complete public caller."""
-    if tile_tokens == 32:
-        return rows in NS32_ROWS and partial_words >= 16 * rows * 33
     if tile_tokens == 64 and rows in PS_ROWS:
         clusters = min(16, (rows + 63) // 64, partial_words // PS_SLOT_WORDS)
         return clusters == min(16, (rows + 63) // 64)
@@ -36,8 +33,6 @@ def supports_mhc_pre_asm(*, rows, tile_tokens, partial_words):
 
 def implementation_for(rows, tile_tokens, clusters, capturing):
     """Select the measured specialization from shape and live capture state."""
-    if tile_tokens == 32 and rows in NS32_ROWS and clusters == rows // 32:
-        return "ns32"
     if tile_tokens != 64 or rows not in PS_ROWS:
         raise ValueError("Unsupported complete MXFP8 nopost ASM specialization")
     if clusters == 16:
@@ -50,9 +45,7 @@ def implementation_for(rows, tile_tokens, clusters, capturing):
 
 @cache
 def _kernel_module(tag):
-    if tag == "ns32":
-        from .kernels import mhc_pre_asm_ns32 as module
-    elif tag == "ps_graph":
+    if tag == "ps_graph":
         from .kernels import mhc_pre_asm_ps_graph as module
     elif tag == "ps_graph2048":
         from .kernels import mhc_pre_asm_ps_graph2048 as module
@@ -93,8 +86,7 @@ def main_asm_packed_launch(
     assert supports_mhc_pre_asm(
         rows=rows, tile_tokens=tile_tokens, partial_words=partials.numel())
 
-    clusters = (rows // 32 if tile_tokens == 32 else
-                min(16, (rows + 63) // 64, partials.numel() // PS_SLOT_WORDS))
+    clusters = min(16, (rows + 63) // 64, partials.numel() // PS_SLOT_WORDS)
     capturing = (bool(torch.cuda.is_current_stream_capturing())
                  if tile_tokens == 64 and rows in GRAPH_ROWS else False)
     tag = implementation_for(rows, tile_tokens, clusters, capturing)

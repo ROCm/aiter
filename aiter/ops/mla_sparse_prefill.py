@@ -944,12 +944,9 @@ def _mla_sparse_prefill_routed(
             selected_splits = _kv_splits(num_kv_splits, fit, query_shape[0], 64, nnz)
             query_metadata = (query_shape, query_device, query_dtype)
             if selected_splits == 1:
-                from .flydsl.sparse_mla_main112_s1 import _try_prefill_query_validated
-                result = _try_prefill_query_validated(
-                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix,
-                    kv, kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    softmax_scale, query_metadata=query_metadata,
-                )
+                # The copied S1 instruction stream was removed. Preserve
+                # the original main path until an API kernel is validated.
+                result = None
             else:
                 from .flydsl.sparse_mla_main144 import try_prefill
                 result = try_prefill(
