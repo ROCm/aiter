@@ -51,6 +51,12 @@ ENV_IGNORED = {"_", "OLDPWD", "PWD", "SHLVL", "AITER_MAX_JOBS"}
 def rocm_roots():
     """ROCm roots that may appear in generated Ninja files."""
     roots = []
+    hipcc = shutil.which("hipcc")
+    if hipcc:
+        root = os.path.dirname(os.path.dirname(os.path.realpath(hipcc)))
+        if os.path.basename(root) == "hip":
+            root = os.path.dirname(root)
+        roots.append(root)
     for root in (
         os.environ.get("ROCM_HOME"),
         os.environ.get("ROCM_PATH"),

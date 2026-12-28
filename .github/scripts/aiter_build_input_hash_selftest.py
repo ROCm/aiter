@@ -349,6 +349,39 @@ def check_digest(tmp: Path) -> None:
             os.environ.pop("ROCM_PATH", None)
         else:
             os.environ["ROCM_PATH"] = old_path
+    old_path_env = os.environ.get("PATH", "")
+    old_home = os.environ.get("ROCM_HOME")
+    old_path = os.environ.get("ROCM_PATH")
+    try:
+        discovered = tmp / "discovered-rocm"
+        write(discovered, {"bin/hipcc": ""})
+        (discovered / "bin/hipcc").chmod(0o755)
+        os.environ.pop("ROCM_HOME", None)
+        os.environ.pop("ROCM_PATH", None)
+        os.environ["PATH"] = f"{discovered / 'bin'}{os.pathsep}{old_path_env}"
+        sccache = (
+            b"nvcc = /workspace/.aiter-sccache/bin/v0.23.0/x86_64-unknown-linux-musl/"
+            + os.fsencode(f"sccache {discovered}/llvm/bin/clang++\n")
+            + os.fsencode(
+                f"cuda_cflags = -x hip --rocm-path={discovered} -I/workspace/csrc\n"
+            )
+        )
+        canonical = (
+            os.fsencode(f"nvcc = {discovered}/bin/hipcc\n")
+            + b"cuda_cflags = -I@REPO@/csrc\n"
+        )
+        if without_root(sccache, "/workspace") != canonical:
+            raise AssertionError("discovered ROCm sccache flags were not canonicalized")
+    finally:
+        os.environ["PATH"] = old_path_env
+        if old_home is None:
+            os.environ.pop("ROCM_HOME", None)
+        else:
+            os.environ["ROCM_HOME"] = old_home
+        if old_path is None:
+            os.environ.pop("ROCM_PATH", None)
+        else:
+            os.environ["ROCM_PATH"] = old_path
     base = digest()
     if digest() != base:
         raise AssertionError("two runs gave different digests")
