@@ -354,9 +354,9 @@ def c240(v):
 
 
 def pack4_fp8(a, b, c, d):
-    p = rocdl.cvt_pk_fp8_f32(T.i32, c240(a), c240(b), fx.Int32(0), False)
-    p = rocdl.cvt_pk_fp8_f32(T.i32, c240(c), c240(d), p, True)
-    return fx.Int32(p)
+    """fp8 e4m3fnuz bytes of a, b, c, d (each clamped to +-240), packed low to high in one int32."""
+    v = Vec.from_elements([c240(a), c240(b), c240(c), c240(d)], fx.Float32)
+    return v.to(fx.Float8E4M3FNUZ).bitcast(fx.Int32)[0]
 
 
 def silu(g):
