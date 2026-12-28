@@ -136,7 +136,7 @@ def run_gemm_a4w4_decode(
     ):
         raise ValueError(f"out must be a contiguous bf16 {(M, N)} on {dev}")
     addresses.append(out.data_ptr())
-    if len(config) > 3:
+    if len(config) > 3 and config[3] is not None:  # a_mode: compile_wide_gemm's launch
         # The fp32 partials of a split K (none for k_parts 1). The launch that writes
         # them and the one that reads them run in stream order, and a graph capture
         # records both: no partial outlives the call, so the buffer need not either.

@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import importlib.util
 import inspect
 import json
 import os
@@ -2156,8 +2157,8 @@ def test_a4w4_decode_calls():
         own, other_own = decode_own_route(operands), decode_own_route(others)
         captured = []
 
-        def call():
-            captured.append(gemm_a4w4(*operands, dtype=dtypes.bf16))  # noqa: B023
+        def call(operands=operands, captured=captured):
+            captured.append(gemm_a4w4(*operands, dtype=dtypes.bf16))
 
         A = operands[0].view(2, M // 2, K // 2)
         with decode_switch(True) as launches:
@@ -2194,8 +2195,8 @@ def test_a4w4_decode_first_call_in_capture():
         own = decode_own_route(operands)
         captured = []
 
-        def call():
-            captured.append(gemm_a4w4(*operands, dtype=dtypes.bf16))  # noqa: B023
+        def call(operands=operands, captured=captured):
+            captured.append(gemm_a4w4(*operands, dtype=dtypes.bf16))
 
         with decode_switch(True) as launches:
             graph = capture(call, warmups=0)
@@ -2240,18 +2241,19 @@ def planted_decode_kernel(fault):
         before, define, after = f.read().partition(f"def {builder}(")
     body, end, rest = after.partition("\n\n\n")
     assert body.count(text) == 1, f"{fault}: {body.count(text)} places in {builder}"
-    namespace = {"__name__": "planted"}
     source = before + define + body.replace(text, replacement) + end + rest
     names = ("tile_n", "k_waves", "num_buffers", "a_mode", "k_parts")
 
     def launcher(M, N, K, *config):
-        return namespace[builder](M=M, N=N, K=K, **dict(zip(names, config)))
+        return getattr(planted, builder)(M=M, N=N, K=K, **dict(zip(names, config)))
 
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "planted.py")
         with open(path, "w") as f:
             f.write(source)
-        exec(compile(source, path, "exec"), namespace)  # noqa: S102
+        spec = importlib.util.spec_from_file_location("planted", path)
+        planted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(planted)
         yield SimpleNamespace(lazy=launcher)
 
 
@@ -2341,6 +2343,12 @@ def test_a4w4_decode_contract():
             arguments = call(m, n, k)
             assert decode.run_gemm_a4w4_decode(**arguments, config=config) is None
         assert launches.call_count == 1
+        # An explicit None for a_mode launches as a configuration without one does.
+        for config in ((32, 2, 4), (32, 2, 4, None), (32, 2, 4, None, 1)):
+            with launch_only() as launch:
+                assert decode.run_gemm_a4w4_decode(**call(), config=config) is not None
+            # the kernel, five addresses and the stream: no buffer for partials
+            assert len(launch.call_args.args) == 7, config
 
         # The switch: on, a declined call goes on with gemm_a4w4's own route; off, the
         # module is not even imported.
