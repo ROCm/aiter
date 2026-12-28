@@ -365,6 +365,50 @@ def allocates_flags(config) -> bool:
     return not blocking_reasons(config)
 
 
+def _s1f_layout_groups(mask, world_size, gather=None):
+    """Agree before the first eager collective. Never infer EP from WORLD."""
+    from aiter.ops.flydsl.iod_locality import GROUP
+
+    if world_size > 1:
+        if gather is None:
+            return (0, GROUP, -GROUP)
+        masks = gather(mask)
+        if len(masks) != world_size or any(m not in (0, 1, 2, 3) for m in masks):
+            raise ValueError("Invalid S1F layout masks for this EP group")
+        for peer in masks:
+            mask |= peer
+    return (0,) + ((GROUP,) if mask & 1 else ()) + ((-GROUP,) if mask & 2 else ())
+
+
+def _live_s1f_groups(config, comm, weight, n, k, loc):
+    from aiter.ops.flydsl.iod_locality import live_layout_mask
+
+    world = config.geometry.world_size
+    mask = live_layout_mask(weight.device, config.experts_per_rank, n, k)
+    mask |= 1 if loc > 0 else 2 if loc < 0 else 0
+    group = getattr(comm, "_aiter_ep_cpu_group", None)
+
+    def gather(value):
+        import torch.distributed as dist
+
+        values = [None] * world
+        dist.all_gather_object(values, value, group=group)
+        return values
+
+    groups = _s1f_layout_groups(mask, world, gather if group is not None else None)
+    _log.info(
+        "[S1F] W13 rank=%s E=%s N=%s K=%s local_mask=%d groups=%s ep_group=%s",
+        config.geometry.rank,
+        config.experts_per_rank,
+        n,
+        k,
+        mask,
+        groups,
+        group is not None,
+    )
+    return groups
+
+
 class _Stage1Fusion:
     """The stage-1 kernel's buffers and the GEMM1 stand-in, on one dispatch."""
 
@@ -388,6 +432,7 @@ class _Stage1Fusion:
         self.ticket_span = 0
         self.launches: dict = {}
         self.precompiled: set = set()
+        self.layout_groups = None
         self._packed_sc = None
 
     def arm(self) -> None:
@@ -736,19 +781,6 @@ class _Stage1Fusion:
             reps.setdefault(key, n)
         return sorted(reps.values())
 
-    def _w1_placed_guess(self) -> int:
-        """The domain group a W1 of this geometry gets from
-        ``moe_shuffle_weight_scale`` when placement is on and the shape has a
-        placed layout, else 0. A particular layer can still fail the probe,
-        so the first eager call must also warm the unplaced variant."""
-        from aiter.ops.flydsl import iod_locality as il
-
-        config = self.d.config
-        n, k = 2 * int(config.geometry.inter_dim), int(config.hidden_dim)
-        e = int(config.experts_per_rank)
-        placed = il.mode() and il.supported(n, k) and il.fits(e, n, k)
-        return il.GROUP if placed else 0
-
     def preload(self):
         """Compile each reachable launch locally, without touching peer memory."""
         act = self.d.config.recipe.compute.activation
@@ -763,7 +795,12 @@ class _Stage1Fusion:
         # Use the actual scale view and small buffers of matching rank and dtype.
         data = torch.empty((2, 2, 16), device=self.ctl.device, dtype=torch.uint8)
         scales = self.d.recv_scales.view(torch.int32)
-        loc = self._w1_placed_guess()
+        groups = self.layout_groups
+        if groups is None:
+            # The constructor can run before weight loading. Only stock is
+            # unconditional. Leave every placed variant to the first
+            # collective eager call, where the EP-wide layout set is known.
+            groups = (0,)
         args = (
             data,
             ptr_arg(self.d.recv_x),
@@ -772,7 +809,7 @@ class _Stage1Fusion:
             data.view(torch.int32).flatten(),
             data,
             # The placed W1's phase table (int32), else quant_scale again.
-            data.view(torch.int32).flatten() if loc else data,
+            data,
             ptr_arg(self.ctl),
             self.d.res.arena.handle,
             0,
@@ -788,8 +825,13 @@ class _Stage1Fusion:
             fx.Stream(torch.cuda.current_stream()),
         )
         stage1_act = 2 if act == ActivationType.Swiglu else 1
-        keys = {(t, stage1_act, q, b, ap, loc) for t, q, b, ap in self.launch_keys}
-        self._precompile(keys, lambda tile, group: args)
+        keys = {
+            (t, stage1_act, q, b, ap, loc)
+            for t, q, b, ap in self.launch_keys
+            for loc in groups
+        }
+        placed_args = (*args[:6], data.view(torch.int32).flatten(), *args[7:])
+        self._precompile(keys, lambda tile, group: placed_args if group else args)
 
     def _precompile(self, keys, launch_args):
         """Compile locally. Even a zero-token S1F launch advances the peer
@@ -932,9 +974,11 @@ class _Stage1Fusion:
             stream = torch.cuda.current_stream()
         # A W1 placed by moe_shuffle_weight_scale at load time is read placed,
         # the GEMM1 queues handing each XCC its IOD's n-tiles.
-        from aiter.ops.flydsl.iod_locality import GROUP, lookup
+        from aiter.ops.flydsl.iod_locality import lookup, phase_table
 
-        loc_phase, _, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
+        backend, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
+
+        loc_phase = phase_table(w) if backend == 2 else None
 
         def launch_args(tile, iod_group):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
@@ -965,12 +1009,17 @@ class _Stage1Fusion:
             )
 
         # The placed W1's domain group; 0: not placed.
-        loc = int(loc_group)
+        # Sign tags the cached launcher only. The actual group width is positive.
+        loc = -int(loc_group) if backend == 2 else int(loc_group)
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
         # not JIT-compile there. A failed probe can change loc on one rank
         # between layers. Track readiness by the shared step keys, not loc:
-        # warm both layouts before any rank enters the kernel's bounded spin.
+        # warm the shared layout union before the kernel's bounded spin.
+        if self.layout_groups is not None and loc not in self.layout_groups:
+            raise RuntimeError(
+                "Unplanned S1F W13 layout. Rebuild with all layers on all EP ranks."
+            )
         b_th = int(self.d._step.g1_tdm_b_th)
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
@@ -978,7 +1027,13 @@ class _Stage1Fusion:
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):
-            groups = (0, GROUP) if loc or self._w1_placed_guess() else (0,)
+            # Setup can precede weight loading. Resolve once, after all layers
+            # have been placed, on first eager use (never during capture).
+            if self.layout_groups is None:
+                self.layout_groups = _live_s1f_groups(
+                    config, self.d.res.arena._communicator, w, N, K, loc
+                )
+            groups = self.layout_groups
             missing = keys - self.precompiled
             self._precompile(
                 {(*key, g) for key in missing for g in groups}, launch_args
