@@ -23,8 +23,11 @@ import functools
 import itertools
 import os
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import pandas as pd
 import torch
+from flydsl.expr.typing import T
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
@@ -37,6 +40,12 @@ from aiter.fused_moe import (
 )
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
+from aiter.ops.flydsl.kernels.moe_2stage_a16wmix.gemm1_a8w4_gfx942 import (
+    A8W4_K8_ORDER,
+    _fp4x8_to_fp8x8,
+)
+from aiter.ops.flydsl.kernels.mxfp4_gemm_common import global_typed_ptr
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_kernels import (
     A8W4_GFX942_QI_MAX_TOKEN,
@@ -262,6 +271,54 @@ def test_moe_a8w4_gfx942(token, model_dim, inter_dim, dtype):
     ret["a8w4 bf16 cos"] = cos_diff(ref_bf16, outs["a8w4"])
     assert ret["a8w4 bf16 cos"] < 1e-2, ret
     return ret
+
+
+def test_fp4_decode_is_exact():
+    """The compiled FP4 -> FP8 decoder of the stage-1 kernel, byte for byte.
+
+    The stage-1 test below compares sums of products within a tolerance; this one sees
+    each byte. Every 16-bit pattern (all pairs of packed bytes) goes through the low and
+    the high half of the dword, with the other half all +0, all -0 and random. The
+    expected bytes come from the E2M1 values, not from the kernel's table.
+    """
+
+    @flyc.kernel(name="a8w4_gfx942_fp4_decode_test", known_block_size=[256, 1, 1])
+    def decode_kernel(src: fx.Int64, dst: fx.Int64):
+        i = fx.block_idx.x * fx.Int32(256) + fx.thread_idx.x
+        raw = global_typed_ptr(src, T.i32)[i]
+        global_typed_ptr(dst, T.i64, align=8)[i] = _fp4x8_to_fp8x8(raw)
+
+    @flyc.jit
+    def launch(src: fx.Int64, dst: fx.Int64, blocks: fx.Int32, stream: fx.Stream):
+        decode_kernel(src, dst).launch(
+            grid=(fx.Int64(blocks), 1, 1), block=(256, 1, 1), stream=stream
+        )
+
+    torch.manual_seed(0)
+    half = torch.arange(1 << 16)
+    others = (torch.zeros_like(half), half * 0 + 0x8888, half[torch.randperm(1 << 16)])
+    words = torch.cat([w for o in others for w in (half | o << 16, o | half << 16)])
+    raw = words.to(torch.int32)  # wraps, so the bits are kept
+    out = torch.zeros((raw.numel(), 8), dtype=torch.uint8)
+    _run_compiled(
+        launch,
+        raw.data_ptr(),
+        out.data_ptr(),
+        raw.numel() // 256,
+        torch.cuda.current_stream(),
+    )
+
+    nibbles = words.unsqueeze(1) >> (4 * torch.arange(8)) & 0xF
+    magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])[nibbles & 7]
+    value = torch.where(nibbles >= 8, -magnitude, magnitude) + 0.0  # -0 + 0 is +0
+    expected = value.to(torch.float8_e4m3fnuz).view(torch.uint8)[:, A8W4_K8_ORDER]
+    assert (expected != 0x80).all(), "the reference itself has a NaN"
+    bad = (out != expected).any(1)
+    assert not bad.any(), (
+        f"{int(bad.sum())} of {bad.numel()} words, first {int(words[bad][0]):#010x}: "
+        f"got {out[bad][0].tolist()}, expected {expected[bad][0].tolist()}"
+    )
+    aiter.logger.info("a8w4 gfx942 FP4 -> FP8 decode exact on %d words", raw.numel())
 
 
 def test_stage1_kernel(
@@ -529,6 +586,7 @@ def main():
         test_stage1_kernel(token, f"flydsl_moe1_afp8_wfp4_bf16_{name}", **kw)
         tested.add(f"flydsl_moe1_afp8_wfp4_bf16_{name}")
 
+    test_fp4_decode_is_exact()
     stage1(1, "t16x32x256_g942_kw2_qi")  # the M = 1 decode shape
     # _qi with full M tiles (16 real rows), every _qi variant of the CSV
     for name in (

@@ -53,8 +53,6 @@ from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from .utils import (
-    _FP4_E2M1_FP8_LUT_HI,
-    _FP4_E2M1_FP8_LUT_LO,
     _a16w4_swizzle_xor16,
     _buffer_i32_scalar_read,
     _e8m0_byte_to_f32,
@@ -74,36 +72,36 @@ MX_BLOCK = 32  # E8M0 scale group == one fp8 MFMA K step
 # interleaving W back with two more v_perm.
 A8W4_K8_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
 
+# E2M1 magnitudes 0..7 (0, 0.5, 1, 1.5, 2, 3, 4, 6) as negative E4M3FNUZ bytes, the table
+# of one v_perm_b32. Magnitude 0 is 0x00, without the sign bit: 0x80 is NaN in FNUZ.
+_FP4_E2M1_NEG_FP8_LO = 0xC4C0B800  # magnitudes 0..3
+_FP4_E2M1_NEG_FP8_HI = 0xD4D0CCC8  # magnitudes 4..7
+
 
 def _fp4x8_to_fp8x8(raw_i32):
     """8 E2M1 nibbles (bits[4e+3:4e] = element e) -> 8 E4M3FNUZ bytes as one i64.
 
-    Byte p of the result is element ``A8W4_K8_ORDER[p]``. The magnitude comes from one
-    v_perm per 4 nibbles (``_FP4_E2M1_FP8_LUT_LO`` / ``_HI`` in utils.py); the sign is
-    kept only for non-zero magnitudes, since 0x80 is NaN in FNUZ (E2M1 -0 must
-    become +0).
+    Byte p of the result is element ``A8W4_K8_ORDER[p]``. One v_perm per 4 nibbles looks
+    up the negative code of the magnitude, then an AND clears bit 7 where the nibble is
+    positive. Magnitude 0 has no bit 7 to keep, so E2M1 -0 becomes +0.
     """
     raw = fx.Int32(raw_i32)
     mag_e = raw & fx.Int32(0x07070707)  # elements 0,2,4,6 (low nibbles)
     mag_o = (raw >> fx.Int32(4)) & fx.Int32(0x07070707)  # elements 1,3,5,7
 
-    def _lut(mag):
+    def _neg(mag):
         # v_perm_b32: no stable FlyDSL API (rocdl.perm_b32 is not in rocdl.__all__)
         return fx.Int32(
             rocdl.perm_b32(
-                fx.Int32(_FP4_E2M1_FP8_LUT_HI).ir_value(),
-                fx.Int32(_FP4_E2M1_FP8_LUT_LO).ir_value(),
+                fx.Int32(_FP4_E2M1_NEG_FP8_HI).ir_value(),
+                fx.Int32(_FP4_E2M1_NEG_FP8_LO).ir_value(),
                 mag.ir_value(),
             )
         )
 
-    def _nz(mag):  # 0x80 in every byte whose magnitude is non-zero
-        return (mag + fx.Int32(0x7F7F7F7F)) & fx.Int32(0x80808080)
-
-    sign_e = (raw << fx.Int32(4)) & fx.Int32(0x80808080)
-    sign_o = raw & fx.Int32(0x80808080)
-    ev = _lut(mag_e) | (sign_e & _nz(mag_e))
-    od = _lut(mag_o) | (sign_o & _nz(mag_o))
+    keep = fx.Int32(0x7F7F7F7F)  # every bit but the signs
+    ev = _neg(mag_e) & ((raw << fx.Int32(4)) | keep)
+    od = _neg(mag_o) & (raw | keep)
     return fx.Vector.from_elements([ev.ir_value(), od.ir_value()], fx.Int32).bitcast(
         fx.Int64
     )[0]
