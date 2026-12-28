@@ -422,14 +422,15 @@ def test_op(
 @pytest.mark.parametrize("m", [2048, 4096])
 @pytest.mark.parametrize("act_dtype_str", ["float8_e4m3fn", "mxfloat8_e4m3fn"])
 @pytest.mark.parametrize("preshuffled", [False, True])
-def test_op_warp_layouts(m, act_dtype_str, preshuffled):
+@pytest.mark.parametrize("do_gather", [False, True])
+def test_op_warp_layouts(m, act_dtype_str, preshuffled, do_gather):
     if get_arch() not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("The WARPS_M and NPAIR layouts are in the gfx1250 Gluon kernel.")
     test_op(
         m,
         1024,
         2048,
-        False,
+        do_gather,
         False,
         False,
         True,
@@ -446,17 +447,19 @@ def test_op_warp_layouts(m, act_dtype_str, preshuffled):
 
 # Unshuffled weights with the large prefill tiles tuned for preshuffled weights
 # (block_n 512 x block_k 256 and gathered block_k 512, three buffers), a tile with
-# unshuffled_num_buffers (K 3072, N 3584) and gathered block_k 128 (K 512).
+# unshuffled_num_buffers (K 3072, N 3584) and gathered block_k 128 (K 512). The preshuffled
+# case runs a config with x_scales_tdm.
 @pytest.mark.parametrize(
-    "m, n, k, do_gather, n_expts_tot, n_expts_act",
+    "m, n, k, do_gather, preshuffled, n_expts_tot, n_expts_act",
     [
-        (4096, 4096, 1024, False, 128, 4),
-        (4096, 3584, 3072, False, 128, 4),
-        (1024, 6144, 3072, True, 128, 6),
-        (1024, 2048, 512, True, 128, 6),
+        (4096, 4096, 1024, False, False, 128, 4),
+        (4096, 3584, 3072, False, False, 128, 4),
+        (1024, 6144, 3072, True, False, 128, 6),
+        (1024, 6144, 3072, True, True, 128, 6),
+        (1024, 2048, 512, True, False, 128, 6),
     ],
 )
-def test_op_unshuffled_large_tiles(m, n, k, do_gather, n_expts_tot, n_expts_act):
+def test_op_large_tiles(m, n, k, do_gather, preshuffled, n_expts_tot, n_expts_act):
     if get_arch() not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("The tuned prefill tiles are gfx1250 Gluon configs.")
     test_op(
@@ -469,7 +472,7 @@ def test_op_unshuffled_large_tiles(m, n, k, do_gather, n_expts_tot, n_expts_act)
         False,
         False,
         False,
-        False,
+        preshuffled,
         "gluon",
         n_expts_tot,
         n_expts_act,
