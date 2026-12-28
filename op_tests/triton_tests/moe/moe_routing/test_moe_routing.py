@@ -6,7 +6,6 @@ import triton
 from aiter.ops.topk import biased_grouped_topk_torch, grouped_topk_torch
 from aiter.ops.triton.moe.moe_routing.routing import (
     EpScatterGeometry,
-    _compute_expt_data_internal,
     compute_expt_data_torch,
     ep_sort_routing,
     routing,
@@ -15,7 +14,7 @@ from aiter.ops.triton.moe.moe_routing.routing import (
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk, topk
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from op_tests.triton_tests.moe.moe_test_utils import assert_close
+from op_tests.triton_tests.moe.moe_test_utils import assert_close, ep_sort_inputs
 
 
 def _routing_block_m(n_tokens, n_expts_act, n_expts_tot):
@@ -901,26 +900,6 @@ def _ep_sort_torch(ids, weights, expert_map, n_local, live_rows, src_map, max_to
     pe = enc // max_tok
     dst = pe * (max_tok * topk) + (enc - pe * max_tok) * topk + rows % topk
     return hist, rows, pos, weights.flatten()[rows], valid, dst
-
-
-def ep_sort_inputs(n_rows, topk, live_rows, n_global, n_local, max_tok):
-    """Rows one rank (the second) receives from an EP all-to-all, and its expert map."""
-    # global expert -> local id on this rank, -1 elsewhere; the last entry takes clamped pad ids
-    expert_map = torch.full((n_global + 1,), -1, dtype=torch.int32, device="cuda")
-    expert_map[n_local : 2 * n_local] = torch.arange(
-        n_local, dtype=torch.int32, device="cuda"
-    )
-    ids = torch.randint(0, n_global, (n_rows, topk), device="cuda").int()
-    weights = torch.rand((n_rows, topk), dtype=torch.float32, device="cuda")
-    num_local_tokens = torch.tensor([live_rows], dtype=torch.int32, device="cuda")
-    origin = torch.randint(0, n_global // n_local, (n_rows,), device="cuda")
-    src_map = (
-        origin * max_tok + torch.randint(0, max_tok, (n_rows,), device="cuda")
-    ).int()
-    n_gates = n_rows * topk
-    block_m = max(16, min(triton.next_power_of_2(max(1, n_gates // n_global)), 128))
-    bufs = _compute_expt_data_internal(n_local, n_gates, block_m, "cuda")
-    return weights, ids, expert_map, num_local_tokens, src_map, bufs, block_m
 
 
 # (rows, topk, live rows): one CTA (1024 gates: gfx950 only), two kernels, two kernels with

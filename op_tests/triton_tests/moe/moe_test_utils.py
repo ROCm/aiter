@@ -3,8 +3,10 @@
 """Helpers shared by the MoE Triton tests."""
 
 import torch
+import triton
 
 from aiter import logger
+from aiter.ops.triton.moe.moe_routing.routing import _compute_expt_data_internal
 
 
 def assert_close(ref, tri, maxtol=None, rmstol=None, description="--", verbose=True):
@@ -81,3 +83,24 @@ def assert_close(ref, tri, maxtol=None, rmstol=None, description="--", verbose=T
 
     assert max_err <= maxtol
     assert rms_err <= rmstol
+
+
+def ep_sort_inputs(n_rows, topk, live_rows, n_global, n_local, max_tok):
+    """Rows one rank (the second, or the only one) receives from an EP all-to-all, and its expert map."""
+    # global expert -> local id on this rank, -1 elsewhere; the last entry takes clamped pad ids
+    expert_map = torch.full((n_global + 1,), -1, dtype=torch.int32, device="cuda")
+    first = n_local if n_local < n_global else 0
+    expert_map[first : first + n_local] = torch.arange(
+        n_local, dtype=torch.int32, device="cuda"
+    )
+    ids = torch.randint(0, n_global, (n_rows, topk), device="cuda").int()
+    weights = torch.rand((n_rows, topk), dtype=torch.float32, device="cuda")
+    num_local_tokens = torch.tensor([live_rows], dtype=torch.int32, device="cuda")
+    origin = torch.randint(0, n_global // n_local, (n_rows,), device="cuda")
+    src_map = (
+        origin * max_tok + torch.randint(0, max_tok, (n_rows,), device="cuda")
+    ).int()
+    n_gates = n_rows * topk
+    block_m = max(16, min(triton.next_power_of_2(max(1, n_gates // n_global)), 128))
+    bufs = _compute_expt_data_internal(n_local, n_gates, block_m, "cuda")
+    return weights, ids, expert_map, num_local_tokens, src_map, bufs, block_m

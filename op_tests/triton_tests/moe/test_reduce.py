@@ -15,8 +15,9 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
         (3, 1 << 18, 4096, 16, 4, 16),
     ],
 )
-def test_reduce_grouped_valid(B, M, N, groups, K, live):
-    """EP combine: sum of the live gates of each group, past `num_rows` nothing is written."""
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_reduce_grouped_valid(B, M, N, groups, K, live, has_residual):
+    """EP combine: the residual plus the live gates of each group, past `num_rows` nothing is written."""
     if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
         pytest.skip("MOE stack not fully implemented on non-CDNA4 arch yet.")
     torch.manual_seed(0)
@@ -30,13 +31,22 @@ def test_reduce_grouped_valid(B, M, N, groups, K, live):
     out = torch.full((groups, N), fill, dtype=torch.bfloat16, device="cuda")
     num_rows = torch.tensor([live], dtype=torch.int32, device="cuda")
 
-    reduce_grouped(x, indx, out, indx_valid=valid, num_rows=num_rows)
+    residual = None
+    if has_residual:
+        # Rows with a stride: every second row of a larger tensor.
+        residual = torch.randn((2 * groups, N), dtype=torch.bfloat16, device="cuda")[
+            ::2
+        ]
+
+    reduce_grouped(x, indx, out, residual=residual, indx_valid=valid, num_rows=num_rows)
 
     # same order as the kernels: gate by gate, split-k inside
     ref = torch.zeros((groups, N), dtype=torch.float32, device="cuda")
     for k in range(K):
         part = x[:, indx[:, k].long()].float().sum(0)
         ref += torch.where(valid[:, k, None].bool(), part, 0.0)
+    if has_residual:
+        ref += residual.float()
     torch.testing.assert_close(out[:live], ref[:live].to(torch.bfloat16))
     if is_tdm_avail():
         assert bool((out[live:] == fill).all()), "rows past num_rows were written"

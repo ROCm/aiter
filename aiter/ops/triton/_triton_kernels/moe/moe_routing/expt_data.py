@@ -8,6 +8,13 @@ def _cdiv_pow2(n, log2_k):
 
 
 @triton.jit
+def _tile_starts(hist_token, tile_dim_log2: tl.constexpr):
+    # Tiles of each expert and its first tile, from its rows.
+    hist_tile = _cdiv_pow2(hist_token, tile_dim_log2)
+    return hist_tile, tl.cumsum(hist_tile, 0) - hist_tile
+
+
+@triton.jit
 def _expt_data_compute_stage1(
     pid,
     Hist,
@@ -29,8 +36,7 @@ def _expt_data_compute_stage1(
         hist_token = tl.load(Hist + offs_n, mask=mask_n, other=0)
 
     if pid < n_expts_tot:
-        hist_tile = _cdiv_pow2(hist_token, tile_dim_log2)
-        tile_starts = tl.cumsum(hist_tile, 0) - hist_tile
+        _, tile_starts = _tile_starts(hist_token, tile_dim_log2)
         expt_id = tl.zeros([1], tl.int32) + pid
         tile_start = tl.gather(tile_starts, expt_id, 0)
     else:
@@ -42,8 +48,7 @@ def _expt_data_compute_stage1(
             tl.store(TokenStart + offs_n, token_starts, mask=mask_n)
 
     if pid == 0:
-        hist_tile = _cdiv_pow2(hist_token, tile_dim_log2)
-        tile_starts = tl.cumsum(hist_tile, 0) - hist_tile
+        hist_tile, tile_starts = _tile_starts(hist_token, tile_dim_log2)
         if EQUAL_BLOCK:
             tl.store(TileStart + offs_n, tile_starts)
         else:

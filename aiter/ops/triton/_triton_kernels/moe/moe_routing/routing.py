@@ -5,10 +5,10 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.bitmatrix import (
     _sum_bitmatrix_rows_fused,
 )
 from aiter.ops.triton._triton_kernels.moe.moe_routing.expt_data import (
-    _cdiv_pow2,
     _expt_data_compute_stage1,
     _expt_data_compute_stage2,
     _expt_data_compute_stage2_fused,
+    _tile_starts,
 )
 from aiter.ops.triton._triton_kernels.moe.moe_routing.utils import keyed_add
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -415,12 +415,11 @@ def _ep_tile_offsets(
     is_expt = bins < N_EXPTS
     tl.store(TokenStart + bins, tl.cumsum(h, 0) - h, mask=is_expt & do_store)
     tl.store(TokenStart + N_EXPTS, tl.sum(h, 0), mask=do_store)
-    n_tiles = tl.where(is_expt, _cdiv_pow2(h, tile_dim_log2), 0)
-    tiles_incl = tl.cumsum(n_tiles, 0)
-    tl.store(TileStart + bins, tiles_incl - n_tiles, mask=is_expt & do_store)
+    n_tiles, tile_starts = _tile_starts(tl.where(is_expt, h, 0), tile_dim_log2)
+    tl.store(TileStart + bins, tile_starts, mask=is_expt & do_store)
     total_tiles = tl.sum(n_tiles, 0)
     tl.store(TileStart + N_EXPTS, total_tiles, mask=do_store)
-    return n_tiles, tiles_incl, total_tiles
+    return n_tiles, tile_starts + n_tiles, total_tiles
 
 
 @triton.jit

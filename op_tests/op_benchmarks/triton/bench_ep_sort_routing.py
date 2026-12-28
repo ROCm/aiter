@@ -21,7 +21,7 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
-from op_tests.triton_tests.moe.moe_routing.test_moe_routing import ep_sort_inputs
+from op_tests.triton_tests.moe.moe_test_utils import ep_sort_inputs
 
 TOKENS = [1, 4, 16, 64, 128, 512, 4096, 16384, 262208]
 _POOL_KEYS = [
