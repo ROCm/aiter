@@ -274,6 +274,15 @@ def a16w4_shared_tile_from_params(params: dict) -> dict:
     return {k: params[k] for k in keys if params.get(k) is not None}
 
 
+def _a16w4_bias_kwargs(
+    b_dtype: str, bias: torch.Tensor | None
+) -> dict[str, torch.Tensor]:
+    """Only the FP4 port reads the per-expert bias, as contiguous float32."""
+    if b_dtype != "fp4" or bias is None:
+        return {}
+    return {"bias": bias.to(torch.float32).contiguous()}
+
+
 def _a16w4_shared_tile(shared_tile: dict | None, stage: int) -> dict:
     """Return the ``flydsl_a16w4_gemm{stage}`` shared-tile kwargs (stage 2: no k_wave)."""
     tile = dict(shared_tile or {})
@@ -997,6 +1006,7 @@ def compile_flydsl_moe_stage1(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         from flydsl.runtime.device import get_rocm_arch
 
+        from .kernels.moe_2stage_a16wmix import _a16w4_compile_kwargs
         from .kernels.moe_2stage_a16wmix.gemm1 import compile_gemm1_a16w4_port
 
         return compile_gemm1_a16w4_port(
@@ -1019,6 +1029,7 @@ def compile_flydsl_moe_stage1(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, LDS staging) from this arch string.
             rocm_arch=str(get_rocm_arch()),
+            **_a16w4_compile_kwargs(b_dtype, None, enable_bias),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
@@ -1091,6 +1102,7 @@ def compile_flydsl_moe_stage2(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         from flydsl.runtime.device import get_rocm_arch
 
+        from .kernels.moe_2stage_a16wmix import _a16w4_compile_kwargs
         from .kernels.moe_2stage_a16wmix.gemm2 import compile_gemm2_a16w4_port
 
         return compile_gemm2_a16w4_port(
@@ -1110,6 +1122,7 @@ def compile_flydsl_moe_stage2(
             rocm_arch=str(get_rocm_arch()),
             epilog=("reduce" if b_dtype == "int4" and mode == "reduce" else "atomic"),
             topk=topk,
+            **_a16w4_compile_kwargs(b_dtype, None, enable_bias),
         )
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import compile_mixed_moe_gemm2
@@ -1366,6 +1379,56 @@ _S2_LEGACY_FP8_SCALE_BLK = 8
 _S2_LEGACY_FP8_PITCH_ALIGN = 0
 
 
+def _zeroed_route_view(
+    scratch: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype
+) -> torch.Tensor:
+    """View the sort's dense buffer as dense or smaller packed rows, including scales."""
+    return scratch.view(dtype).view(-1)[: torch.Size(shape).numel()].view(shape)
+
+
+def _clear_incomplete_rows(
+    target: torch.Tensor,
+    topk_ids: torch.Tensor | None,
+    num_valid_ids: torch.Tensor,
+    tokens: int,
+    topk: int,
+    experts: int,
+    use_valid_token_count: bool,
+) -> None:
+    """Prepare A4W4 and A8W4 reduction scratch without a full write for ordinary routes."""
+    if not tokens:
+        return
+    # Only inspect the same packed IDs the sort read. A presorted call
+    # can lack the original IDs, and repacking a strided view can change them.
+    if (
+        topk_ids is None
+        or not topk_ids.is_contiguous()
+        or topk_ids.numel() != tokens * topk
+        or topk_ids.dtype != torch.int32
+        or topk_ids.device != target.device
+        or target.device.index != torch.cuda.current_device()
+    ):
+        target.zero_()
+        return
+    from .kernels.moe_reduce import compile_clear_incomplete_rows
+
+    row_words = target.nbytes // (tokens * 4)
+    launch = compile_clear_incomplete_rows.lazy(
+        topk, row_words, use_valid_token_count, target.device
+    )
+    _run_compiled(
+        launch,
+        (
+            ptr_arg(target),
+            ptr_arg(topk_ids),
+            ptr_arg(num_valid_ids),
+            experts,
+            tokens,
+            torch.cuda.current_stream(target.device),
+        ),
+    )
+
+
 def _run_moe_reduction(
     target,
     out,
@@ -1393,6 +1456,16 @@ def _run_moe_reduction(
     if (use_mask or skip_dropped) and topk_ids is None:
         raise ValueError(
             "topk_ids is required when expert_mask or skip_dropped is set for reduce mode"
+        )
+    if (use_mask or skip_dropped) and (
+        topk_ids.device != out.device or topk_ids.numel() < token_num * topk
+    ):
+        raise ValueError(
+            "MoE reduction needs one topk_id per route on the output device"
+        )
+    if use_mask and (expert_mask.device != out.device or not expert_mask.numel()):
+        raise ValueError(
+            "MoE reduction needs a nonempty expert mask on the output device"
         )
     # Map torch dtype -> compile_moe_reduction dtype_str
     if out.dtype == torch.float16:
@@ -1458,7 +1531,7 @@ def _run_moe_reduction(
         else torch.empty(0, device=out.device, dtype=torch.float32)
     )
     if stream is None:
-        stream = torch.cuda.current_stream()
+        stream = torch.cuda.current_stream(out.device)
     # expert_mask is sized by the global expert count (!= w2.shape[0] under EP).
     num_experts = int(expert_mask.numel()) if use_mask else 0
     reduce_exe = compile_moe_reduction(
@@ -1473,6 +1546,7 @@ def _run_moe_reduction(
         scale_blk=fp8_scale_blk if is_fp8 else None,
         pitch_align=fp8_pitch_align if (is_fp8 or is_fp4) else None,
         streaming_loads=streaming_loads,
+        device=out.device,
     )
     _run_compiled(
         reduce_exe,
@@ -1960,6 +2034,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
             **_a16w4_shared_tile(shared_tile, 1),
+            **_a16w4_bias_kwargs(b_dtype, bias),
         )
         return inter_sorted
     # gfx942 a8w4 (MXFP8 A x MXFP4 W), the `_g942` names (in_dtype="a8w4_gfx942"). The
@@ -2516,6 +2591,7 @@ def _flydsl_moe_stage2_impl(
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
     requires_reduce: bool | None = None,
+    zeroed_routes: torch.Tensor | None = None,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2615,6 +2691,7 @@ def _flydsl_moe_stage2_impl(
             fused_shared_w2=fused_shared_w2,
             fused_shared_w2_scale=fused_shared_w2_scale,
             **_a16w4_shared_tile(shared_tile, 2),
+            **_a16w4_bias_kwargs(b_dtype, bias),
         )
         if _epilog == "reduce":
             _run_moe_reduction(
@@ -2738,22 +2815,47 @@ def _flydsl_moe_stage2_impl(
             # fp8 route-out stores uint8 rows: N value bytes + N/8 e8m0 scale bytes.
             from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
 
-            target = torch.empty(
+            shape = (
                 (
-                    (
-                        token_num * topk,
-                        fp8out_row_bytes(
-                            model_dim,
-                            scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
-                            pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
-                        ),
-                    )
-                    if _s2_fp8_inter
-                    else (token_num * topk * model_dim,)
-                ),
-                device=out.device,
-                dtype=torch.uint8 if _s2_fp8_inter else out.dtype,
+                    token_num * topk,
+                    fp8out_row_bytes(
+                        model_dim,
+                        scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
+                        pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
+                    ),
+                )
+                if _s2_fp8_inter
+                else (token_num * topk * model_dim,)
             )
+            dtype = torch.uint8 if _s2_fp8_inter else out.dtype
+            target = (
+                _zeroed_route_view(zeroed_routes, shape, dtype)
+                if zeroed_routes is not None
+                else torch.empty(shape, device=out.device, dtype=dtype)
+            )
+            # A8W4 fused_moe forwards the original IDs. Leave other callers
+            # of this launcher (e.g. FHMoE) on their own scratch contract.
+            if (
+                zeroed_routes is None
+                and b_dtype == "fp4"
+                and (a_dtype == "fp4" or (a_dtype == "fp8" and topk_ids is not None))
+            ):
+                # GEMM2 skips whole N tiles of padding. For A8W4 EP, the
+                # reduction masks remote experts and the IDs are global.
+                if model_dim_pad >= tile_n or (
+                    a_dtype == "fp4" and expert_mask is not None
+                ):
+                    target.zero_()
+                else:
+                    _clear_incomplete_rows(
+                        target,
+                        topk_ids,
+                        num_valid_ids,
+                        token_num,
+                        topk,
+                        E if expert_mask is None else expert_mask.numel(),
+                        use_valid_token_count,
+                    )
 
     if use_mx_gemm:
         args = _build_mx_args(
