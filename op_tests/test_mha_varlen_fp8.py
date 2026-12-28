@@ -469,5 +469,9 @@ if __name__ == "__main__":
     )
     collected.append(benchmark)
 
+    for causal in (False, True):
+        for nheads, nheads_k, d in ((8, 1, 128), (24, 12, 256)):
+            test_flash_attn_varlen_fp8_pertensor_out(nheads, nheads_k, d, causal)
+
     df = pd.DataFrame(collected)
     aiter.logger.info(f"mha summary:\n{df}")
