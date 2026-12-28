@@ -1118,12 +1118,31 @@ def test_intermediate_pad_dispatch(tmp_dir):
         problem = _Problem(8, 513, 320, 2560, 2560, 160, 11, "no", pad)
         reason = Config.from_string(config).unsupported_reason(problem)
         assert (reason is None) == ok, (config, pad, reason)
+    # Stored widths that are not a multiple of 32, and negative pads, are
+    # rejected before the kernel build.
+    for config, inter_dim, pad in (
+        ("16_16_16_False", 176, 16),
+        ("16_16_16_False", 208, 80),
+        ("16_16_16_False_True", 176, 0),
+        ("16_16_16_False", 192, -32),
+    ):
+        assert not intermediate_pad_skipped(config, inter_dim, pad, True)
+        if not 0 <= pad < 64:
+            assert intermediate_pad_reason(config, inter_dim, pad, True)
+        problem = _Problem(8, 513, 2 * inter_dim, 2560, 2560, inter_dim, 11, "no", pad)
+        assert Config.from_string(config).unsupported_reason(problem), (config, pad)
+    # FP8 weights keep a multiple of 64.
+    fp8 = _Problem(8, 513, 320, 2560, 2560, 160, 11, "ptpc")
+    assert Config.from_string("16_16_16_False").unsupported_reason(fp8)
 
     # (token, intermediate_pad) -> config; a nonzero pad only matches that pad.
     rows = {
         (1, 0): "16_16_16_False:default:0",
         (16, 0): "16_128_64_False:default:0",
         (16, 32): "16_16_16_False:default:0",
+        (64, 0): "16_128_64_False:default:0",
+        (64, 32): "16_16_16_False:default:0",
+        (128, 0): "16_128_64_False:default:0",
         (1024, 0): "64_128_128_True:default:0",
     }
     csv = Path(tmp_dir) / "fmoe_pad.csv"
@@ -1159,12 +1178,18 @@ def test_intermediate_pad_dispatch(tmp_dir):
         kernelName1=make_fused_moe_impl_kernel_name(IMPL, "16_128_64_False:default:0"),
         _tag="retune",
     )
-    pd.concat([table, retune]).to_csv(csv, index=False)
+    # Gelu rows: at 64 tokens without a pad, at 128 with it.
+    gelu = table[(table.token == 64) & (table.intermediate_pad == 0)]
+    gelu = pd.concat([gelu, gelu.assign(token=128, intermediate_pad=32)])
+    gelu = gelu.assign(act_type="ActivationType.Gelu")
+    pd.concat([table, retune, gelu]).to_csv(csv, index=False)
 
     def kernel(token, pad, activation=ActivationType.Silu):
         with patch.dict(os.environ, {"AITER_CONFIG_FMOE": str(csv)}), patch(
             "aiter.fused_moe.cfg_2stages", None
         ), patch("aiter.fused_moe.get_cu_num", return_value=304), patch(
+            "aiter.fused_moe.get_gfx_runtime", return_value="gfx942"
+        ), patch(
             "aiter.fused_moe.resolve_fused_moe_impl",
             lambda name: name if name.startswith("impl__") else None,
         ):
@@ -1197,6 +1222,23 @@ def test_intermediate_pad_dispatch(tmp_dir):
     assert kernel(1024, 32) == flydsl(1024, 0)
     # A wider one falls back to the default heuristics instead of raising.
     assert kernel(1024, 64) is None
+    # A Gelu call runs a row tuned for Gelu only, and a Gelu row under the other
+    # kind of key (with or without the pad) does not vouch for a Silu row.
+    # aiter.moev2 makes the same choices.
+    for token, pad, runs in (
+        (64, 0, True),
+        (64, 32, False),
+        (128, 32, True),
+        (128, 0, False),
+    ):
+        legacy = kernel(token, pad, ActivationType.Gelu)
+        assert (legacy is not None) == runs, (token, pad, legacy)
+        problem = MoeProblem.from_legacy_key(
+            token, *shape, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+            QuantType.No, True, ActivationType.Gelu, False, 0, pad,
+            arch="gfx942", cu_num=304,
+        )  # fmt: skip
+        assert _moev2_keeps(problem, csv) == runs, (token, pad)
 
     def logged_key(token, pad):
         lines = []
@@ -1212,10 +1254,31 @@ def test_intermediate_pad_dispatch(tmp_dir):
     assert logged_key(16, 64).endswith(", True, False)")
 
 
+def test_intermediate_pad_param_space():
+    """The moev2 tuner lists the BF16 decode configs a 160-wide layer runs, with
+    its intermediate_pad."""
+
+    def decode_configs(pad):
+        problem = MoeProblem.from_legacy_key(
+            8, 2560, 160, 513, 11, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+            QuantType.No, True, ActivationType.Silu, False, 0, pad,
+            arch="gfx942", cu_num=304,
+        )  # fmt: skip
+        return {
+            p["kernel"].rpartition("__")[2] for p in WholeGraph().param_space(problem)
+        }
+
+    narrow = {"16_16_16_False:default:0", "16_16_16_False_True:default:0"}
+    assert decode_configs(0) == narrow
+    # Its 128-wide Gate/Up blocks fit the 128 valid columns only.
+    assert decode_configs(32) == narrow | {"16_128_64_False:default:0"}
+
+
 def test_shipped_intermediate_pad_rows():
     """The shipped Qwen3.8-Flash-Next TP4 rows for 1-256 tokens apply with its
-    32-column pad, and the rows for 1-8 tokens also without it. Each size has
-    a pad-32 row, so the AOT build compiles the kernels that pad runs."""
+    32-column pad and skip it, and calls of 1-8 tokens run FlyDSL without it too.
+    Each size has a pad-32 row, so the AOT build compiles the kernels that pad
+    runs."""
     shape = (2560, 192, 513, 11)
     pad_rows = pd.read_csv(
         Path(aiter.__file__).parent
@@ -1242,15 +1305,12 @@ def test_shipped_intermediate_pad_rows():
         AITER_CONFIGS.get_config_file.cache_clear()
         get_2stage_cfgs.cache_clear()
         try:
-            row = make_fused_moe_impl_kernel_name(IMPL, "16_16_16_False:default:0")
-            batch1 = make_fused_moe_impl_kernel_name(
-                IMPL, "16_16_16_False_True:default:0"
-            )
-            for token, expected in ((1, row), (2, batch1), (4, batch1), (8, batch1)):
-                assert lookup(token, 32) == expected, token
-                assert lookup(token, 0) == expected, token
-            for token in (16, 32, 64, 128, 256):
-                assert lookup(token, 32) == row, token
+            for token, name in zip(pad_rows.token, pad_rows.kernelName1):
+                assert lookup(token, 32) == name, token
+                config = name.removeprefix(f"impl__{IMPL}__")
+                assert intermediate_pad_skipped(config, shape[1], 32, True), token
+            for token in (1, 2, 4, 8):
+                assert lookup(token, 0).startswith(f"impl__{IMPL}__"), token
         finally:
             get_2stage_cfgs.cache_clear()
             AITER_CONFIGS.get_config_file.cache_clear()
@@ -2570,6 +2630,7 @@ def main():
     test_block_scale_shape_limits()
     with tempfile.TemporaryDirectory() as tmp_dir:
         test_intermediate_pad_dispatch(tmp_dir)
+    test_intermediate_pad_param_space()
     test_shipped_intermediate_pad_rows()
     # Qwen3.8-Flash-Next TP4: 160 intermediate columns stored as 192, on the
     # batch-1, direct-decoding and both split-K decode tiles, which skip the

@@ -2246,6 +2246,7 @@ def test_an_empty_kernel_name1_on_int8_weights_is_declined(monkeypatch, quant):
 
 def test_v2_prefers_the_row_keyed_on_the_call_pad(monkeypatch):
     from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.dispatch.tuned import _ACT_TYPE_DISABLED_KEY
 
     args, kw = _key()
     p = MoeProblem.from_legacy_key(*args[:-1], 32, **kw, arch="gfx950", cu_num=256)
@@ -2269,6 +2270,12 @@ def test_v2_prefers_the_row_keyed_on_the_call_pad(monkeypatch):
             *args[:-1], pad, **kw, arch="gfx950", cu_num=256
         )
         assert tuned_table.lookup(other).cells == row
+    # A padded row of another activation comes before the call's unpadded row, and
+    # is not exact.
+    any_act = key[:7] + (_ACT_TYPE_DISABLED_KEY,) + key[8:] + (32,)
+    _v2_reads(monkeypatch, ({key: row}, {any_act: padded_row}), raw=True)
+    found = tuned_table.lookup(p)
+    assert (found.cells, found.exact, found.pad) == (padded_row, False, 32)
 
 
 def test_the_log_only_relookup_runs_after_the_sort(monkeypatch, caplog):

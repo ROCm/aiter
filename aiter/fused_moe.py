@@ -4719,19 +4719,16 @@ def get_2stage_cfgs(
 
     def tuned_for_activation(tables):
         """Whether ``tables`` hold the row under the call's own activation:
-        a row found only through the act_type-agnostic table is not. In the
-        default table, a row keyed on the call's intermediate_pad counts too."""
+        a row found only through the act_type-agnostic table is not. Only the
+        kind of key that gave the row counts: with the call's intermediate_pad
+        for a row keyed on it, without it for any other."""
         if not tables:
             return False
         exact = row_keys[:2] + (cfg_tier,) + row_keys[3:7] + (str(activation),)
         exact += row_keys[8:]
-        if exact in tables[0]:
-            return True
-        return (
-            bool(intermediate_pad)
-            and config_file is None
-            and exact + (intermediate_pad,) in tables[0]
-        )
+        if pad_keyed_row:
+            exact += (intermediate_pad,)
+        return exact in tables[0]
 
     # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
     route_rows_switch = None
@@ -4768,7 +4765,8 @@ def get_2stage_cfgs(
         cfg, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")
-    if cfg is not None and cfg is padded_cfg:
+    pad_keyed_row = cfg is not None and cfg is padded_cfg
+    if pad_keyed_row:
         keys += (intermediate_pad,)
 
     # A padded call (stored inter_dim, zero-filled intermediate_pad) can reuse a

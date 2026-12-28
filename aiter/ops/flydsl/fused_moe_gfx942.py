@@ -224,6 +224,13 @@ class Config:
                 problem.quant_type == "no",
             ):
                 gateup_valid -= 2 * problem.intermediate_pad
+            # The K step of the split-K and batch-1 Down kernels.
+            down_k = 32 if problem.quant_type == "no" else 64
+            if problem.inter_dim % down_k != 0:
+                return (
+                    f"inter_dim={problem.inter_dim} is not divisible by {down_k} "
+                    "for the split-K and batch-1 kernels"
+                )
             block_n = _gateup_block_n(self)
             if -(-gateup_valid // block_n) * block_n > problem.gateup_dim:
                 return (
@@ -407,12 +414,14 @@ def intermediate_pad_skipped(
 
     intermediate_pad counts the padded columns of each Gate/Up half (and the
     padded K of Down), as in fused_moe. The BF16 split-K and batch-1 kernels
-    skip a tail that leaves a positive multiple of 32 valid columns.
+    skip a tail that leaves a positive multiple of 32 valid columns, of a
+    stored width that is one too.
     """
     inter_valid = inter_dim - intermediate_pad
     return (
         is_bf16
         and 0 < inter_valid < inter_dim
+        and inter_dim % 32 == 0
         and inter_valid % 32 == 0
         and not _parse_config(config_string).use_prefill
     )
@@ -426,7 +435,7 @@ def intermediate_pad_reason(
     A tail under 64 columns that the config cannot skip is computed instead,
     as CK does; its zero weights leave the result unchanged.
     """
-    if intermediate_pad < 64 or intermediate_pad_skipped(
+    if 0 <= intermediate_pad < 64 or intermediate_pad_skipped(
         config_string, inter_dim, intermediate_pad, is_bf16
     ):
         return None
@@ -1365,12 +1374,8 @@ def run_flydsl_moe_gfx942(
     swiglu_limit = _kernel_swiglu_limit(activation_str, swiglu_limit)
     # A tail the config cannot skip and that is under 64 columns is computed
     # as if it were not there (the zero weights leave the result unchanged).
-    if (
-        intermediate_pad
-        and intermediate_pad < 64
-        and not intermediate_pad_skipped(
-            config_string, w2.shape[2], intermediate_pad, is_bf16
-        )
+    if 0 < intermediate_pad < 64 and not intermediate_pad_skipped(
+        config_string, w2.shape[2], intermediate_pad, is_bf16
     ):
         intermediate_pad = 0
     config, problem = _plan(

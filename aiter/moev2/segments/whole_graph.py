@@ -134,8 +134,9 @@ def flydsl_applies_swiglu(p) -> bool:
 
 def _decode_cannot_run(shape) -> bool:
     """The decode and batch-1 kernels run up to 256 tokens, with `model_dim` a multiple
-    of 256 and `inter_dim` of 64, as their split-K and batch-1 kernels assert."""
-    return shape.m > 256 or shape.model_dim % 256 or shape.inter_dim % 64
+    of 256, as their split-K and batch-1 kernels assert. `Config.unsupported_reason`
+    checks `inter_dim`, whose step depends on the weights."""
+    return shape.m > 256 or shape.model_dim % 256
 
 
 def _default_config(p, prefill=False):
@@ -356,7 +357,8 @@ class WholeGraph(Segment):
         per-token, per-tensor or per-1x128; Silu, Swiglu or Gelu; the config valid for
         the call's quant type (per-1x128 Swiglu only on the prefill pipeline); the
         decode configs up to 256 tokens, with `model_dim` a multiple of 256 and
-        `inter_dim` of 64, as their split-K and batch-1 kernels assert. None where
+        `inter_dim` of 64 (32 for bf16 weights), as their split-K and batch-1 kernels
+        assert; the call's intermediate_pad where the config runs it. None where
         dispatch discards a gfx942 row (`check_row`, the row keyed on the call's
         activation as a tuned one is), or EP."""
         if (
@@ -387,6 +389,7 @@ class WholeGraph(Segment):
             inter_dim=s.inter_dim,
             topk=s.topk,
             quant_type="no" if bf16 else "",
+            intermediate_pad=p.layout.intermediate_pad,
         )
         problems = [probe]
         if fp8:
@@ -403,8 +406,6 @@ class WholeGraph(Segment):
             if any(config.unsupported_reason(q) is not None for q in problems):
                 continue
             if not config.use_prefill and (_decode_cannot_run(s) or block_scale_swiglu):
-                continue
-            if _intermediate_pad_reason(p, config_string) is not None:
                 continue
             name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
             out.append(Params(kernel=name, block_m=config.BLOCK_M))
