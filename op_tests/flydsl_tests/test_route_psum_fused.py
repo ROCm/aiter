@@ -34,7 +34,7 @@ def test_route_psum_fused_pad_routes(experts, topk, token_num, pad_frac):
     max_m = max(align, _tdm_align_up(numel, align))
     contiguous_m = max(align, _tdm_align_up(numel + experts * align - topk, align))
 
-    masked_m, rows, psum = fused_route_psum_remap(ids, experts, max_m, align)
+    masked_m, rows, psum, _ = fused_route_psum_remap(ids, experts, max_m, align)
     torch.cuda.synchronize()
 
     ids = ids.reshape(-1).cpu().long()
@@ -71,7 +71,7 @@ def test_route_psum_fused_mixed_pad_and_out_of_range(experts, topk, token_num):
     numel = token_num * topk
     max_m = max(align, _tdm_align_up(numel, align))
 
-    masked_m, rows, psum = fused_route_psum_remap(ids, experts, max_m, align)
+    masked_m, rows, psum, _ = fused_route_psum_remap(ids, experts, max_m, align)
     torch.cuda.synchronize()
 
     ids = ids.reshape(-1).cpu().long()

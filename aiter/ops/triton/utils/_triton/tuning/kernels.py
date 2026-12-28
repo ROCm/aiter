@@ -80,6 +80,8 @@ class KernelSpec:
     gluon_candidates: dict = field(default_factory=dict)
     # (config) -> (ctas_m, ctas_n): how the kernel splits BLOCK_SIZE_M/N over a CTA cluster
     cta_split: Callable | None = None
+    # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
+    vector_tiles: bool = False
 
     def default_backend(self, arch):
         return "gluon" if arch in self.gluon_default_archs else "triton"
@@ -231,8 +233,9 @@ def batched_gemm_bf16(shape, backend):
     )
 
     B, M, N, K = shape["B"], shape["M"], shape["N"], shape["K"]
+    # compute_bound takes no bias
     x, w, bias, y = generate_batched_gemm_a16w16_inputs(
-        B, M, N, K, torch.bfloat16, output=True
+        B, M, N, K, torch.bfloat16, output=True, add_bias=False
     )
 
     def call(config, x, w, bias, y):
@@ -251,9 +254,26 @@ def batched_gemm_bf16(shape, backend):
         if block_k % 32:
             return True  # 16x16x32 instructions
         if config.get("kernel_type") == "compute_bound":
-            if num_buffers < 2 or k_tiles < 4:
-                return True  # compute_bound needs a 2-deep pipeline and 4 K tiles
-            return num_buffers > k_tiles - 2  # the wrapper clamps it there anyway
+            ctas_m, ctas_n = config.get("CTAS_M"), config.get("CTAS_N")
+            return bool(
+                config["BLOCK_SIZE_M"] not in (128, 256)
+                or config["BLOCK_SIZE_N"] not in (64, 128, 256)
+                or block_k != 128
+                or config["num_warps"] != 4
+                or ctas_m not in (1, 2, 4)
+                or ctas_n not in (1, 2, 4)
+                or config.get("NUM_KSPLIT", 1) != 1
+                or num_buffers != 2  # the wrapper clamps 2 to 1 for one K tile
+                or M % (ctas_m * config["BLOCK_SIZE_M"])
+                or N % (ctas_n * config["BLOCK_SIZE_N"])
+                or K % block_k
+                or config.get("cache_modifier") is not None  # TDM loads ignore it
+            )
+        ctas_m, ctas_n = config.get("CTAS_M", 1), config.get("CTAS_N", 1)
+        if ctas_m * ctas_n > 1 or config.get("FUSED_STORE"):
+            return True  # bandwidth_bound has no CTA clusters and no fused store
+        if not config.get("BATCH_FIRST", True):
+            return True  # bandwidth_bound always puts the batch on grid axis 0
         return num_buffers > k_tiles  # the wrapper clamps it there anyway
 
     return call, (x, w, bias, y), should_skip
@@ -493,6 +513,38 @@ def gemm_a16w16_atomic(shape, backend):
         return gemm(x, w, dtype=torch.bfloat16, y=y, config=config)
 
     return call, (x, w, y), None
+
+
+@kernel("GEMM-A16W32", bits=(16, 48), backend_kwarg=False, vector_tiles=True)
+def gemm_a16w32(shape, backend):
+    from aiter.ops.triton.gemm.basic.gemm_a16w32 import gemm_a16w32 as gemm
+    from op_tests.triton_tests.gemm.basic.test_gemm_a16w32 import (
+        generate_gemm_a16w32_inputs,
+    )
+
+    M, N, K = shape["M"], shape["N"], shape["K"]
+    # the bf16x3 kernel keeps three bf16 weight tiles in LDS, hence bits=(16, 48)
+    x, w, w_bf16x3, y = generate_gemm_a16w32_inputs(M, N, K, output=True)
+
+    def call(config, x, w, w_bf16x3, y):
+        return gemm(x, w, w_bf16x3, y=y, config=config)
+
+    def should_skip(config):
+        if config.get("kernel_type") != "bandwidth_bound":
+            # tl.dot in the bf16x3 kernel needs blocks of 16 or more in each dimension.
+            return min(config[f"BLOCK_SIZE_{d}"] for d in "MNK") < 16
+        # The fp32 FMA kernel computes one row of W in each program (BLOCK_SIZE_N 1),
+        # with no split-K and no tile swizzle. It keeps a BLOCK_SIZE_M x BLOCK_SIZE_K
+        # fp32 sum: at most 256 values per thread of a wave64, as exceeds_registers.
+        return (
+            config["BLOCK_SIZE_N"] != 1
+            or config.get("NUM_KSPLIT", 1) != 1
+            or config.get("GROUP_SIZE_M", 1) != 1
+            or config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_K"]
+            > 256 * 64 * config["num_warps"]
+        )
+
+    return call, (x, w, w_bf16x3, y), should_skip
 
 
 @kernel("GEMM-A16W16-gated", backend_kwarg=False, bounds=(64, 128, 256, 512, 2048))

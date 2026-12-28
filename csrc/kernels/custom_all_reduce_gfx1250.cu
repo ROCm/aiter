@@ -89,11 +89,11 @@ void dispose(fptr_t _fa)
 }
 
 // Shared meta buffer = Signal struct + LL staging scratch appended after it,
-// then the fused AR + RMSNorm shard and the LL two-shot's own scratch. The LL
-// fast path derives each peer's scratch base as (peer meta) + kLLScratchOffset,
-// the two-shot as + ar2sScratchOffset, reusing the existing cross-rank meta
-// exchange. The whole region is zero-initialized by the caller (which also
-// resets the LL flags). Takes world_size because the scratch is sized by it.
+// then the fused AR + RMSNorm shard. The LL fast path derives each peer's
+// scratch base as (peer meta) + kLLScratchOffset, reusing the existing
+// cross-rank meta exchange. The whole region is zero-initialized by the
+// caller (which also resets the LL flags). Takes world_size because the
+// scratch is sized by it.
 // Reserving kLLMaxRanks slots unconditionally made TP=2 pay for eight ranks'
 // worth. Groups above kLLMaxRanks are allgather-only and never route to LL, so
 // they get no scratch (it would be 1 GiB per rank at 64).
@@ -101,22 +101,21 @@ int64_t meta_size(int64_t world_size)
 {
     aiter::check_ngpus((int)world_size);
     size_t ll_bytes = world_size <= aiter::kLLMaxRanks
-                          ? aiter::llScratchBytes((int)world_size) + aiter::kArRmsShardBytes +
-                                aiter::ar2sScratchBytes((int)world_size)
+                          ? aiter::llScratchBytes((int)world_size) + aiter::kArRmsShardBytes
                           : 0;
     return (int64_t)(aiter::kLLScratchOffset + ll_bytes);
 }
 
-// The largest all-reduce the LL kernels take at this world size: the one-shot
-// up to kLLArMaxBytes, the two-shot up to ar2sMaxBytes. Larger ones take the
-// naive kernels. The Python default cutoff for plain all-reduce stays at or
-// below it.
+// The largest all-reduce the meta-buffer kernels take at this world size: the
+// LL one-shot, up to kLLArMaxBytes. Larger ones take the naive kernels; the
+// two-shot is the Lamport one (allreduce_lamport). The Python default cutoff
+// for plain all-reduce stays at or below it.
 int64_t ll_ar_max_bytes(int64_t world_size)
 {
     aiter::check_ngpus((int)world_size);
     if(world_size > aiter::kLLMaxRanks)
         return 0;
-    return (int64_t)std::max(aiter::kLLArMaxBytes, aiter::ar2sMaxBytes((int)world_size));
+    return (int64_t)aiter::kLLArMaxBytes;
 }
 
 // ---- Internal dispatch helper ----
@@ -667,7 +666,7 @@ void init_lamport_ar_rms(fptr_t _fa, const std::vector<int64_t>& all_ptrs, int64
     fa->init_lamport_ar_rms(all_ptrs, max_bytes);
 }
 
-// out is FP8 when scale_out is not null
+// out is FP8 when scale_out is not null, with the `quant` epilogue
 static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
                                              const aiter_tensor_t& inp,
                                              const aiter_tensor_t& res_inp,
@@ -677,7 +676,8 @@ static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
                                              float* scale_out,
                                              void* bf16_out,
                                              double eps,
-                                             bool gemma_norm)
+                                             bool gemma_norm,
+                                             LamportRmsQuant quant = LamportRmsQuant::kPerToken)
 {
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
@@ -685,8 +685,8 @@ static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
     const int hidden   = (int)w.numel();
     const int64_t rows = inp.numel() / hidden;
 
-#define RUN_LAMPORT_RMS(T, OutT)                                               \
-    fa->fused_allreduce_rmsnorm_lamport<T, OutT>(                              \
+#define RUN_LAMPORT_RMS(T, OutT, QUANT_KIND)                                   \
+    fa->fused_allreduce_rmsnorm_lamport<T, OutT, QUANT_KIND>(                  \
         stream,                                                                \
         reinterpret_cast<const T*>(inp.data_ptr()),                            \
         reinterpret_cast<const T*>(res_inp.data_ptr()),                        \
@@ -701,9 +701,17 @@ static void _fused_allreduce_rmsnorm_lamport(fptr_t _fa,
         gemma_norm)
 #define LAMPORT_RMS_DISPATCH(T)                                                \
     if(scale_out == nullptr)                                                   \
-        RUN_LAMPORT_RMS(T, T);                                                 \
+        RUN_LAMPORT_RMS(T, T, LamportRmsQuant::kPerToken);                     \
     else                                                                       \
-        RUN_LAMPORT_RMS(T, opus::fp8_t);                                       \
+        switch(quant)                                                          \
+        {                                                                      \
+        case LamportRmsQuant::kPerToken:                                       \
+            RUN_LAMPORT_RMS(T, opus::fp8_t, LamportRmsQuant::kPerToken);       \
+            break;                                                             \
+        case LamportRmsQuant::kMxfp8:                                          \
+            RUN_LAMPORT_RMS(T, opus::fp8_t, LamportRmsQuant::kMxfp8);          \
+            break;                                                             \
+        }                                                                      \
     break
 
     switch(inp.dtype())
@@ -736,6 +744,28 @@ void fused_allreduce_rmsnorm_lamport(fptr_t _fa,
         _fa, inp, res_inp, res_out, out.data_ptr(), w, nullptr, nullptr, eps, gemma_norm);
 }
 
+static constexpr const char* kLamportQuantLayoutError =
+    "fused_allreduce_rmsnorm_quant_lamport requires contiguous FP8 output and "
+    "contiguous scales: one FP32 a row, or one E8M0 a group of 32 (no bf16 output)";
+
+// The epilogue scale_out asks for (see LamportRmsQuant): one FP32 a row is the
+// per-token quant (with the bf16/fp16 output at bf16_out_ptr unless 0), one E8M0
+// (or u8) byte a group of 32 is MXFP8 (no bf16/fp16 output). A new
+// LamportRmsQuant adds its scale layout here.
+static LamportRmsQuant lamport_rms_quant_of(const aiter_tensor_t& inp,
+                                            const aiter_tensor_t& scale_out,
+                                            int64_t hidden,
+                                            int64_t bf16_out_ptr)
+{
+    const auto dtype = scale_out.dtype();
+    if(dtype == AITER_DTYPE_fp32 && scale_out.numel() == inp.numel() / hidden)
+        return LamportRmsQuant::kPerToken;
+    if((dtype == AITER_DTYPE_fp8_e8m0 || dtype == AITER_DTYPE_u8) &&
+       scale_out.numel() == inp.numel() / 32 && bf16_out_ptr == 0)
+        return LamportRmsQuant::kMxfp8;
+    throw std::runtime_error(kLamportQuantLayoutError);
+}
+
 void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                            const aiter_tensor_t& inp,
                                            const aiter_tensor_t& res_inp,
@@ -748,14 +778,11 @@ void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                            int64_t bf16_out_ptr)
 {
     _validate_fused_allreduce_rmsnorm(inp, res_inp, res_out, w);
-    const int64_t rows = inp.numel() / w.numel();
+    const LamportRmsQuant quant = lamport_rms_quant_of(inp, scale_out, w.numel(), bf16_out_ptr);
     if(out.numel() != inp.numel() || out.dtype() != AITER_DTYPE_fp8 || !out.is_contiguous() ||
-       out.device_id != inp.device_id || scale_out.numel() != rows ||
-       scale_out.dtype() != AITER_DTYPE_fp32 || !scale_out.is_contiguous() ||
+       out.device_id != inp.device_id || !scale_out.is_contiguous() ||
        scale_out.device_id != inp.device_id)
-        throw std::runtime_error(
-            "fused_allreduce_rmsnorm_quant_lamport requires contiguous FP8 output and one "
-            "contiguous FP32 scale per row");
+        throw std::runtime_error(kLamportQuantLayoutError);
     _fused_allreduce_rmsnorm_lamport(_fa,
                                      inp,
                                      res_inp,
@@ -765,7 +792,8 @@ void fused_allreduce_rmsnorm_quant_lamport(fptr_t _fa,
                                      reinterpret_cast<float*>(scale_out.data_ptr()),
                                      reinterpret_cast<void*>(bf16_out_ptr),
                                      eps,
-                                     gemma_norm);
+                                     gemma_norm,
+                                     quant);
 }
 
 void allreduce_add_lamport(fptr_t _fa,
@@ -801,10 +829,8 @@ void allreduce_add_lamport(fptr_t _fa,
 #undef RUN_LAMPORT_ADD
 }
 
-void allreduce_lamport(fptr_t _fa,
-                       const aiter_tensor_t& inp,
-                       const aiter_tensor_t& out,
-                       bool two_shot)
+void allreduce_lamport(
+    fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out, bool two_shot, bool split)
 {
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
@@ -814,18 +840,21 @@ void allreduce_lamport(fptr_t _fa,
         throw std::runtime_error(
             "allreduce_lamport requires a contiguous input and a matching contiguous out");
 
-#define RUN_LAMPORT_AR(T)                                                      \
-    fa->allreduce_lamport<T>(stream,                                           \
-                             reinterpret_cast<const T*>(inp.data_ptr()),       \
-                             reinterpret_cast<T*>(out.data_ptr()),             \
-                             inp.numel(),                                      \
-                             two_shot)
+#define RUN_LAMPORT_AR(T)                                                \
+    fa->allreduce_lamport<T>(stream,                                     \
+                             reinterpret_cast<const T*>(inp.data_ptr()), \
+                             reinterpret_cast<T*>(out.data_ptr()),       \
+                             inp.numel(),                                \
+                             two_shot,                                   \
+                             split)
 
     switch(inp.dtype())
     {
     case AITER_DTYPE_fp16: RUN_LAMPORT_AR(opus::fp16_t); break;
     case AITER_DTYPE_bf16: RUN_LAMPORT_AR(opus::bf16_t); break;
-    default: throw std::runtime_error("allreduce_lamport only supports float16 and bfloat16");
+    case AITER_DTYPE_fp32: RUN_LAMPORT_AR(opus::fp32_t); break; // the two-shot only
+    default:
+        throw std::runtime_error("allreduce_lamport only supports float16, bfloat16 and float32");
     }
 #undef RUN_LAMPORT_AR
 }

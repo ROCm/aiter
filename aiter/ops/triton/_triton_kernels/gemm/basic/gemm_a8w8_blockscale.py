@@ -135,8 +135,10 @@ def _gemm_a8w8_blockscale_kernel(
         offs_k_split = pid_k * SPLITK_BLOCK_SIZE + offs_k
         offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
         offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        # Widen only the row offset: offs_am * stride_am passes 2^31 when M * K > 2^31.
         a_ptrs = a_ptr + (
-            offs_am[:, None] * stride_am + offs_k_split[None, :] * stride_ak
+            offs_am[:, None].to(tl.int64) * stride_am
+            + offs_k_split[None, :] * stride_ak
         )
         b_ptrs = b_ptr + (
             offs_k_split[:, None] * stride_bk + offs_bn[None, :] * stride_bn
@@ -179,8 +181,10 @@ def _gemm_a8w8_blockscale_kernel(
             a_scale = tl.load(a_scale_ptrs)
             b_scale = tl.load(b_scale_ptrs)
 
-            # Perform dot operation and apply scale
-            accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
+            # Use an explicit FMA. Triton 3.9 does not fuse mul and add by default.
+            accumulator = tl.fma(
+                tl.dot(a, b), a_scale[:, None] * b_scale[None, :], accumulator
+            )
 
             # Advance the ptrs to the next K block.
             a_ptrs += BLOCK_SIZE_K * stride_ak
@@ -335,8 +339,10 @@ def _gemm_a8w8_blockscale_preshuffle_kernel(
         offs_bn = (pid_n * (BLOCK_SIZE_N // 16) + tl.arange(0, BLOCK_SIZE_N // 16)) % (
             N // 16
         )
+        # Widen only the row offset: offs_am * stride_am passes 2^31 when M * K > 2^31.
         a_ptrs = a_ptr + (
-            offs_am[:, None] * stride_am + offs_k_split[None, :] * stride_ak
+            offs_am[:, None].to(tl.int64) * stride_am
+            + offs_k_split[None, :] * stride_ak
         )
         b_ptrs = b_ptr + (
             offs_bn[:, None] * stride_bn + offs_k_shuffle[None, :] * stride_bk
@@ -399,10 +405,15 @@ def _gemm_a8w8_blockscale_preshuffle_kernel(
                 .trans(1, 0)
             )
 
+            # Use an explicit FMA. Triton 3.9 does not fuse mul and add by default.
             if GROUP_N >= BLOCK_SIZE_N and GROUP_K >= BLOCK_SIZE_K:
-                accumulator += tl.dot(a, b) * (a_scale * b_scale)[:, None]
+                accumulator = tl.fma(
+                    tl.dot(a, b), (a_scale * b_scale)[:, None], accumulator
+                )
             else:
-                accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale[None, :])
+                accumulator = tl.fma(
+                    tl.dot(a, b), a_scale[:, None] * b_scale[None, :], accumulator
+                )
 
             # Advance the ptrs to the next K block.
             a_ptrs += BLOCK_SIZE_K * stride_ak
