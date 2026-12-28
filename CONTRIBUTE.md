@@ -169,6 +169,9 @@ python op_tests/triton_tests/normalization/test_rmsnorm.py
 MULTIGPU=TRUE bash .github/scripts/aiter_test.sh
 ```
 
+Standard PR and main-branch CI caps shared timing helpers to ten iterations.
+Nightly and manual runs use each test's default timing settings.
+
 ### Adding Tests
 
 When adding new features or fixing bugs, include tests. AITER tests are standalone Python scripts:
