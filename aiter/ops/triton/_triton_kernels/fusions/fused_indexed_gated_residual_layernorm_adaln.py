@@ -38,22 +38,51 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
 
 
 @functools.lru_cache(maxsize=256 if USE_LRU_CACHE else 0)
-def _select_config(path: str, M: int, N: int) -> tuple[dict, dict]:
+def _select_config(
+    path: str,
+    M: int,
+    N: int,
+    residual_bits: int,
+    broadcast_gate: bool,
+    rms_norm: bool,
+    round_intermediate: bool,
+) -> tuple[dict, dict]:
     table = load_config_json(path)
-    return table, select_leq_config(table, axes=("N", "M"), N=N, M=M)
+    return table, select_leq_config(
+        table,
+        axes=("N", "M", "RESBITS", "LAYERSCALE", "RMS", "ROUND"),
+        N=N,
+        M=M,
+        RESBITS=residual_bits,
+        LAYERSCALE=broadcast_gate,
+        RMS=rms_norm,
+        ROUND=round_intermediate,
+    )
 
 
-def _get_config(M: int, N: int) -> dict:
-    """Select by row width first, then row count within that width bucket."""
+def _get_config(
+    M: int,
+    N: int,
+    residual_bits: int,
+    broadcast_gate: bool,
+    rms_norm: bool,
+    round_intermediate: bool,
+) -> dict:
+    """Select by width and row count, then by residual precision and mode.
+
+    LAYERSCALE, RMS and ROUND are boolean axes. Unqualified buckets match
+    both values, so a table can specialize just one mode at a given shape.
+    """
     config_dir = resolve_config_dir(
         "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
     )
     path = f"{config_dir}/DEFAULT.json"
-    table, config = _select_config(path, M, N)
+    key = (path, M, N, residual_bits, broadcast_gate, rms_norm, round_intermediate)
+    table, config = _select_config(*key)
     # Respect explicit reloads of the JSON table and keep caller mutations local.
     if USE_LRU_CACHE and table is not load_config_json(path):
         _select_config.cache_clear()
-        _, config = _select_config(path, M, N)
+        _, config = _select_config(*key)
     return config.copy()
 
 
