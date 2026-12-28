@@ -602,6 +602,12 @@ def test_template_checks(kw, match):
         path.MegaMoEV2Template(**{**args, **kw})
 
 
+def test_template_passes_missing_situ_betas_on():
+    """The template does not fill in betas for act="situv2": the constructor refuses it."""
+    spec = _v4_template(8192, act="situv2").spec()
+    assert (spec.situ_beta, spec.situ_linear_beta) == (None, None)
+
+
 @pytest.mark.parametrize("bias", ["bias1", "bias2"])
 def test_template_refuses_biases(bias):
     """The instance has no biases (`_build` and `bind` pass the weights and scales

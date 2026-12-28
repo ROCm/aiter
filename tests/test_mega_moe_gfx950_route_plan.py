@@ -450,6 +450,25 @@ def test_one_reciprocal_situv2_is_of_beta_4(monkeypatch, act, beta, one_rcp):
     assert epilogue._situ_1rcp == one_rcp
 
 
+@pytest.mark.parametrize(
+    "missing", (("situ_beta",), ("situ_linear_beta",), ("situ_beta", "situ_linear_beta"))
+)  # fmt: skip
+def test_situv2_requires_its_betas(missing):
+    """act="situv2" without the checkpoint's betas raises instead of running another activation."""
+    situ = {"situ_beta": 4.0, "situ_linear_beta": 25.0}
+    for name in missing:
+        del situ[name]
+    with pytest.raises(ValueError, match="requires the checkpoint's situ_beta"):
+        _offline_moe(
+            8, 112, 3584, 3072, topk=16, quant="a8w4", max_tok_per_rank=1024, act="situv2", **situ
+        )  # fmt: skip
+
+
+def test_situ_betas_are_optional_for_other_acts():
+    moe = _offline_moe(8, 48, 7168, 3072, topk=6, quant="a8w4", max_tok_per_rank=1024)
+    assert (moe.act, moe.situ_beta, moe.situ_linear_beta) == ("silu", 1.0, 1.0)
+
+
 # DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts of ATOM's profiles.
 V41_FLASH_REDUNDANT = {8: (8, 16, 32), 4: (8, 16, 32, 64), 2: (8, 16, 32)}
 _V41_FLASH = {
