@@ -368,21 +368,36 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
-        "per_1x32 calls with activation scales or num_local_tokens (5.103)",
-        _MXFP4_PATHS,
+        "a16w4 SiTUv2 with doweight_stage1",
+        frozenset({"a16w4"}),
         _NO_PLAN_OR_ROW,
-        lambda p: bool(p.features & {"act_scales", "num_local_tokens"}),
-        "the MXFP4 segments' caps leave out caller activation scales (a1_scale, "
-        "a2_scale, also with fp8 hidden states) and num_local_tokens; not ported",
-        triage="port",
+        lambda p: "doweight_stage1" in p.features and p.activation.kind == "situv2",
+        "legacy's a16w4 SiTUv2 guard (`_fused_moe_impl`) raises for every such call "
+        "before the dispatch the snapshot records (CK 2-stage or CK-Tile); no a16w4 "
+        "segment takes doweight_stage1 (the entry below)",
+        triage="legacy bug",
     ),
     Known(
-        "a16wi4 with doweight_stage1 (5.103)",
-        frozenset({"a16wi4"}),
-        _NO_PLAN,
+        "a16w4 with doweight_stage1 (5.5, 5.70)",
+        frozenset({"a16w4"}),
+        _NO_PLAN_OR_ROW,
         lambda p: "doweight_stage1" in p.features,
-        "no a16wi4 segment applies the routing weights in stage 1; not ported",
-        triage="port",
+        "legacy runs CK-Tile, whose stage 2 multiplies by the routing weights legacy "
+        "leaves to stage 1 and passes as a null pointer (GPU probe: a memory fault on "
+        "split-K, unshuffled and interleaved gate/up, 5.5), or tuned a16w-mix FlyDSL "
+        "rows, which never apply them (GPU probe: all zeros, or 1.06 to 1.25 off the "
+        "call without doweight_stage1, 5.70)",
+        triage="legacy bug",
+    ),
+    Known(
+        "a16wi4 with doweight_stage1 (5.70, 5.103)",
+        frozenset({"a16wi4"}),
+        _NO_PLAN_OR_ROW,
+        lambda p: "doweight_stage1" in p.features,
+        "legacy runs the a16w-mix FlyDSL stages, which never apply the routing "
+        "weights (stage 1 takes none, stage 2 gets none with doweight_stage1); GPU "
+        "probe: all zeros, or 2 to 7 times off the call without doweight_stage1",
+        triage="legacy bug",
     ),
 )
 

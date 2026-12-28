@@ -71,6 +71,12 @@ def _int8_doweight(problem):
     return problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features
 
 
+def _per_1x32_scales_ignored(problem):
+    from aiter.moev2.migration.local import per_1x32_scales_ignored
+
+    return per_1x32_scales_ignored(problem)
+
+
 # (feature, predicate, the families no path takes it for, why, triage); first match
 # wins.
 FEATURES = (
@@ -142,6 +148,19 @@ FEATURES = (
         (
             "legacy's ASM stage 1 has no int8 kernel that applies the routing "
             "weights: get_cfg raises at launch"
+        ),
+        "legacy bug",
+    ),
+    (
+        "activation scales no kernel reads",
+        _per_1x32_scales_ignored,
+        _PER_1X32 - {"mxfp8"},
+        (
+            "legacy ignores an a2_scale (the intermediate is quantized dynamically "
+            "or stays bf16) and the a1_scale of activations it quantizes itself or "
+            "casts to bf16; aiter's MX quant raises for a static scale. GPU probe: "
+            "the output is the call's without the scale, or garbage for fp8 "
+            "activations cast to bf16 (a16w4, a16wi4) (5.103)"
         ),
         "legacy bug",
     ),

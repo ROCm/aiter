@@ -339,9 +339,10 @@ RANKING = (
         ],
         otherwise=[CKTILE_2STAGE, FLYDSL_2STAGE],
     ),
-    # The same with SiTUv2: the FlyDSL a16w4 heuristic; else CK-Tile split-K; else the
-    # CK branch (fp4 weights, empty kernelName1), which has no bf16 x fp4 instance
-    # (legacy raises in its a16w4 SiTUv2 guard first).
+    # The same with SiTUv2: the FlyDSL a16w4 heuristic; else the CK branch (fp4
+    # weights, empty kernelName1), which has no bf16 x fp4 instance (legacy raises in
+    # its a16w4 SiTUv2 guard first). Legacy's CK-Tile split-K in between is only for
+    # doweight_stage1, which its a16w4 guard rejects at the call and no segment takes.
     Entry(
         "a16w4_situv2",
         match(
@@ -352,9 +353,6 @@ RANKING = (
         ),
         regions=[
             Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE]),
-            Region(
-                when(flydsl_mxfp4=False, cktile_split_k=True), prefer=[CKTILE_2STAGE]
-            ),
             Region(
                 when(flydsl_mxfp4=False, cktile_split_k=False),
                 legacy="CK 2-stage a16w4",

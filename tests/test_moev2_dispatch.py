@@ -2502,6 +2502,11 @@ def test_an_unclamped_a16w4_swiglu_runs_no_flydsl_default_that_cannot_run_it(
 
     res = resolve(math.inf)
     assert res.plan.structure()[0][2] == "flydsl.gemm1"
+    if "doweight" in change:
+        # CK-Tile faults with doweight_stage1 on legacy (todo 5.5): no segment takes it.
+        assert resolve(None, **change).declined == "no feasible plan"
+        assert resolve(math.inf, **change).declined == "no feasible plan"
+        return
     assert resolve(None, **change).plan.structure()[0][2] == "cktile.gemm1"
     res = resolve(math.inf, **change)
     assert res.plan is None
@@ -3914,6 +3919,86 @@ def test_why_not_names_the_per_path_refusals(monkeypatch):
             assert a16w16.why_not({**plain, **limited}) is None
     gelu = {**plain, "activation": ActivationType.Gelu.value, "swiglu_limit": 3.0}
     assert a16w16.why_not(gelu) is None
+
+
+def test_per_1x32_caller_scales_only_where_a_kernel_reads_them(monkeypatch):
+    """The per_1x32 paths take num_local_tokens (the sort and the quantization read
+    it, the stages the sorted rows) and a caller activation scale only where a kernel
+    reads it: fp8 or fp4 activations with their a1_scale. Legacy ignores an a2_scale
+    and the a1_scale of activations it quantizes itself or casts to bf16 (todo
+    5.103): neither the call nor its key is taken."""
+    from aiter.moev2.migration import a4w4, a8w4, a16w4, a16wi4, local, mxfp8
+
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    scale = torch.empty(1)
+    call = {**_a4w4_op_call(), "dtype": dtypes.bf16}
+    fp4 = torch.empty(2, 32, dtype=dtypes.fp4x2)
+    assert a4w4.claims({**call, "num_local_tokens": scale})
+    assert a4w4.claims({**call, "hidden_states": fp4, "a1_scale": scale})
+    assert a4w4.why_not({**call, "a2_scale": scale}) == (
+        "a2_scale, which no per_1x32 kernel reads"
+    )
+    assert a4w4.why_not({**call, "a1_scale": scale}) == (
+        f"a1_scale with {dtypes.bf16} activations into {dtypes.fp4x2}, which no "
+        "per_1x32 kernel reads"
+    )
+    fp4_both = {**call, "hidden_states": fp4, "a1_scale": scale, "a2_scale": scale}
+    assert not a4w4.claims(fp4_both)
+    fp8 = {**call, "quant_dtype_a": dtypes.fp8, "gate_mode": "interleave"}
+    hidden_fp8 = torch.empty(2, 64, dtype=dtypes.fp8)
+    assert a8w4.claims({**fp8, "hidden_states": hidden_fp8, "a1_scale": scale})
+    assert not a8w4.claims({**fp8, "a1_scale": scale})
+    for bf16_call, owner in (
+        ({**call, "activation": ActivationType.Situv2.value}, a16w4),
+        ({**_a16wi4_op_call(), "dtype": dtypes.bf16}, a16wi4),
+    ):
+        assert owner.claims({**bf16_call, "num_local_tokens": scale})
+        prequantized = {**bf16_call, "hidden_states": hidden_fp8, "a1_scale": scale}
+        assert owner.why_not(prequantized) == (
+            f"a1_scale with {dtypes.fp8} activations into {dtypes.bf16}, which no "
+            "per_1x32 kernel reads"
+        )
+
+    def plan_of(path, p):
+        res = resolver.resolve(p, path.SEGMENTS)
+        if res.plan is None:
+            return res.declined
+        kernels = [c.params.get("kernel") for c in res.plan.segments]
+        return res.plan.structure(), kernels, res.metadata.block_m
+
+    _patch_lookup(monkeypatch, lambda p: None)
+    il = _interleaved()
+    plain = {
+        a4w4: _a4w4_problem(is_shuffled=True),
+        a8w4: _a8w4(ActivationType.Silu, is_shuffled=True, **il),
+        mxfp8: _mxfp8_problem(**il),
+        a16w4: _a16w4_problem(),
+        a16wi4: _a16wi4_problem(),
+    }
+    for path, p in plain.items():
+        nlt = p.with_features(add={"num_local_tokens"})
+        assert isinstance(plan_of(path, p), tuple), path.NAME
+        assert path.takes(nlt) and plan_of(path, nlt) == plan_of(path, p), path.NAME
+        assert not path.takes(p.with_features(add={"act_scales"})), path.NAME
+        a1 = p.with_features(add={"act_scales", "a1_scale"})
+        prequantized = dataclasses.replace(a1, in_dtype=p.act_in.dtype)
+        honored = p.act_in.dtype in (dtypes.fp8, dtypes.fp4x2)
+        assert not path.takes(a1) and path.takes(prequantized) == honored, path.NAME
+        if honored:
+            fp_in = dataclasses.replace(p, in_dtype=p.act_in.dtype)
+            assert isinstance(plan_of(path, fp_in), tuple), path.NAME
+            assert plan_of(path, prequantized) == plan_of(path, fp_in), path.NAME
+    # MXMOE's unsorted stage 1 routes the call without a sort, so it cannot drop the
+    # rows past num_local_tokens: its row runs after the sort.
+    from aiter.moev2.segments.mxfp4 import MxmoeGemm1Unsorted
+
+    p = _a4w4_problem(token=2, shape=_MXMOE_SHAPE, is_shuffled=True)
+    allowed = dataclasses.replace(p, call=CallFacts(unsorted_routes=True))
+    nlt = allowed.with_features(add={"num_local_tokens"})
+    assert MxmoeGemm1Unsorted().accepts(allowed)
+    assert "num_local_tokens" in MxmoeGemm1Unsorted().reject_reason(nlt)
+    res = _a4w4_resolve(monkeypatch, nlt, _UNSORTED_ROW)
+    assert res.plan.structure()[0] == ("sort.aux", "mxmoe.gemm1_raw", "mxmoe.gemm2")
 
 
 def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
@@ -6377,10 +6462,13 @@ def test_doweight_on_the_token_major_flydsl_stages_and_opus_stage2():
                 continue
             accepted.add(segment.name)
             key = (segment.name, q_a, q_w)
-            assert segment.accepts(doweight) == (segment in takes), key
+            # The a16w-mix stages (bf16 activations) never apply the routing weights
+            # (todo 5.70).
+            applies = segment in takes and q_a != dtypes.bf16
+            assert segment.accepts(doweight) == applies, key
             space = segment.param_space(doweight)
-            assert space == (segment.param_space(plain) if segment in takes else ())
-            assert space or segment not in takes, key
+            assert space == (segment.param_space(plain) if applies else ())
+            assert space or not applies, key
     assert accepted == {s.name for s in takes + leaves}
 
 
@@ -6461,14 +6549,11 @@ def test_doweight_resolves_tuned_flydsl_and_opus_rows(monkeypatch):
         )
         names = [c.segment.name for c in resolve(a4w4, p).plan.segments]
         assert names[2:] == [f"{family}.gemm1", "quant.inter", f"{family}.gemm2"]
-    # The untuned a16wi4 fallback takes doweight (legacy's has no doweight check).
-    res = resolve(a16wi4, _a16wi4_problem(doweight=True))
-    assert res.plan.structure()[0][2:] == (
-        "flydsl.gemm1",
-        "quant.inter",
-        "flydsl.gemm2",
-    )
-    assert any("untuned a16wi4 fallback" in m for _, m in res.logs)
+    # Legacy's untuned a16wi4 fallback runs doweight without the routing weights
+    # (todo 5.70): declined.
+    p = _a16wi4_problem(doweight=True)
+    assert a16wi4.takes(p)
+    assert resolve(a16wi4, p).declined == "no feasible plan"
 
 
 def test_mxmoe_param_space_pairs_the_legacy_stages_by_block_m():
@@ -7146,19 +7231,15 @@ def test_cktile_param_space_lists_the_alias_row_for_a16w4_swiglu(monkeypatch):
         _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Situv2),
         _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu, inter_dim=384),
         _mx_problem(
-            dtypes.bf16,
-            dtypes.fp4x2,
-            ActivationType.Swiglu,
-            inter_dim=384,
-            doweight=True,
-        ),
-        _mx_problem(
             dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu, gate_up_interleave=True
         ),
     ):
         for segment in (gemm1, gemm2):
             assert segment.accepts(p)
             assert segment.param_space(p) == ()
+    # With doweight_stage1 the bf16 CK-Tile stages fault on legacy (todo 5.5).
+    dw = _mx_problem(dtypes.bf16, dtypes.fp4x2, ActivationType.Swiglu, doweight=True)
+    assert not gemm1.accepts(dw) and not gemm2.accepts(dw)
 
 
 def test_opus_param_space_follows_the_legacy_filters():

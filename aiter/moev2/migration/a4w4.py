@@ -6,9 +6,10 @@ Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gf
 whose activations are fp4 (the `policy.py` choice or `quant_dtype_a`), Silu, Gelu,
 Swiglu or SiTUv2, separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without
 global scales, scatter, HERD routing, deterministic mode or registered presort; an fp8
-`quant_dtype_a2` renames an fp4 FlyDSL layout stage 2 to its fp8 twin. Calls with
-num_local_tokens, a1_scale or activation scales find no 2-stage plan: only a tuned
-1-stage row runs them, and the rest are declined. Today these resolve to the FlyDSL
+`quant_dtype_a2` renames an fp4 FlyDSL layout stage 2 to its fp8 twin, with
+num_local_tokens, and caller activation scales only as fp4 activations with their
+a1_scale (no kernel reads an a2_scale or the a1_scale of activations it quantizes
+itself: `local.per_1x32_scale_ignored`). Today these resolve to the FlyDSL
 heuristic (default on preshuffled weights), the MXMOE heuristic (SiTUv2), CK-Tile
 (split-K on preshuffled weights; Swiglu without FlyDSL), CK 2-stage (Silu/Gelu default
 otherwise), or a tuned FlyDSL, FlyDSL layout-v2, MXMOE or CK row (with a CK-Tile stage 2

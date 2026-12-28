@@ -946,7 +946,11 @@ def test_every_gpu_case_variant_is_defined():
             assert len(case) in (9, 10, 11), case
             assert len(case) < 10 or case[9] not in gpu_differential._VARIANTS, case
             assert len(case) < 11 or isinstance(case[10], dict), case
-    assert set(gpu_differential._RAISES) <= variants
+    for path, variant in gpu_differential._RAISES:
+        assert any(
+            gpu_differential.case_variant(case) == variant
+            for case in gpu_differential.cases(path, gfx="gfx942", cu_num=80)
+        ), (path, variant)
 
 
 @pytest.mark.parametrize(
@@ -1235,7 +1239,7 @@ def test_the_shards_together_check_what_the_serial_run_checks():
     run's, outcome, problem, known-decline and intended-difference count alike."""
     from moe_dispatch import differential
 
-    left_out = "per_1x32 calls with activation scales or num_local_tokens (5.103)"
+    left_out = "g1u0 on the CK or ASM 2-stage branch (5.3)"
     runs = {
         run: subprocess.Popen(
             [sys.executable, "-c", _SOME_KEYS, str(_HERE), str(_HERE.parent)]

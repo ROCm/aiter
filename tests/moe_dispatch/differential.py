@@ -813,6 +813,16 @@ def _sorted_scale_defined(rows, groups, padded_groups, native=False):
     return (idx + (x % 32) // 16).flatten()
 
 
+def _sorted_token_num(call):
+    """The token count of the sort's ids: with `num_local_tokens`, the sort routes only
+    the tokens below it and pads with that count as the token (and `topk` as the slot),
+    so a padding id names a token of the call."""
+    num_local_tokens = call.get("num_local_tokens")
+    if num_local_tokens is not None:
+        return int(num_local_tokens.reshape(-1)[0])
+    return call["topk_ids"].shape[0]
+
+
 def _sort_view(stage1, at, block_m, token_num):
     """One run's sort, read so that sorted-order buffers compare without depending on
     the order of the rows inside an expert.
@@ -1034,7 +1044,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
                 roles[stage1.args[i].data_ptr()] = role
                 roles[v2_stage1.args[i].data_ptr()] = role
             sorted_len = len(stage1.args[at["ids"]])
-            token_num = topk_ids.shape[0]
+            token_num = _sorted_token_num(call)
             views["legacy"] = _sort_view(stage1, at, block_m, token_num)
             views["v2"] = _sort_view(v2_stage1, at, block_m, token_num)
             num_valid = views["legacy"]["num_valid"]
@@ -1079,10 +1089,13 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         slots = torch.zeros(topk_ids.shape, dtype=torch.bool, device=topk_ids.device)
         slots[ids & 0xFFFFFF, ids >> 24] = True
 
+    local_rows = _sorted_token_num(call)
+
     def routed(t):
         """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer, and
         under expert parallelism at the tokens with such a slot if it is a
-        `[token, ...]` one."""
+        `[token, ...]` one; with `num_local_tokens`, a `[token, ...]` one at the tokens
+        below it (the activation quant writes no others)."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
         if (
@@ -1092,6 +1105,8 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
             and t.shape[0] == topk_ids.shape[0]
         ):
             return _bits(t)[slots.any(dim=1)].view(t.dtype)
+        if t.dim() == 2 and t.shape[0] == topk_ids.shape[0]:
+            return t[:local_rows]
         return t
 
     def spread(x, z):
@@ -1393,6 +1408,8 @@ def run_differential(path_name, call, *, bitwise=False):
         raise AssertionError(f"path {path_name} did not run this call: {results}")
     stage1 = dict(legacy_launches).get("stage1")
     unrepeatable = stage1 is not None and _unrepeatable_stage1(stage1)
+    # The rows past `num_local_tokens` are no token of the call: no kernel writes them.
+    rows = _sorted_token_num(call)
     try:
         for run_name, (out_raw, out, v2_launches) in zip(("", "cached: "), v2_runs):
             problems = compare_launches(
@@ -1405,10 +1422,12 @@ def run_differential(path_name, call, *, bitwise=False):
                 )
             if bitwise:
                 assert ref.dtype == out.dtype and torch.equal(
-                    _bits(ref), _bits(out)
+                    _bits(ref[:rows]), _bits(out[:rows])
                 ), f"{run_name}{path_name}: output differs from legacy"
             else:
-                _check_output(f"{run_name}{path_name}", ref, ref2, out)
+                _check_output(
+                    f"{run_name}{path_name}", ref[:rows], ref2[:rows], out[:rows]
+                )
     except Exception as exc:
         if not unrepeatable or isinstance(exc, torch.OutOfMemoryError):
             raise

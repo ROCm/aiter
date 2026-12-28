@@ -5,7 +5,9 @@
 Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gfx950
 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu, Swiglu or
 SiTUv2, separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without global
-scales, scatter, HERD routing, deterministic mode or registered presort. Today these
+scales, scatter, HERD routing, deterministic mode or registered presort, with
+num_local_tokens, and caller activation scales only as fp8 activations with their
+a1_scale (`local.per_1x32_scale_ignored`). Today these
 resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu),
 or a tuned FlyDSL, MXMOE or Opus row
 (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus rows for weights not

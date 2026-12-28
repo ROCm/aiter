@@ -227,8 +227,7 @@ def a16w16_caps():
 
 
 def a4w4_caps():
-    """MXFP4 activations and weights, as the a4w4 path runs them: gfx950, no
-    num_local_tokens or caller-quantized activations."""
+    """MXFP4 activations and weights, as the a4w4 path runs them: gfx950."""
     from .mxfp4 import a4w4_caps
 
     return tuple(

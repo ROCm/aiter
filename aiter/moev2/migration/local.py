@@ -188,7 +188,8 @@ def why_not(
     routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE, on
     `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not relaid for the gfx942
     a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up (g1u1); int8 weights only
-    without doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors,
+    without doweight_stage1; per_1x32 activation scales only where a kernel reads them
+    (`per_1x32_scale_ignored`). A caller-chosen `quant_dtype_a`, bias tensors,
     `beta`/`linear_beta` and padding only where allowed; any valid `swiglu_limit`
     (`moe_limits.activation_clamp`; the segments decline a clamp they do not apply),
     not a negative or NaN one. With `act_dtypes`, the
@@ -249,6 +250,15 @@ def why_not(
     # No ASM int8 stage 1 applies the routing weights; legacy raises in its kernel lookup.
     if w1.dtype == dtypes.i8 and call["doweight_stage1"]:
         return "int8 weights with doweight_stage1"
+    if quant_type == QuantType.per_1x32:
+        ignored = per_1x32_scale_ignored(
+            call["a1_scale"] is not None,
+            call["a2_scale"] is not None,
+            call["hidden_states"].dtype,
+            activation_dtype(call),
+        )
+        if ignored is not None:
+            return f"{ignored}, which no per_1x32 kernel reads"
     _, _, inter_dim = get_inter_dim(w1.shape, w2.shape)
     if w1.shape[1] not in (inter_dim, 2 * inter_dim):
         return f"w1 {tuple(w1.shape)} does not match w2 {tuple(w2.shape)}"
@@ -290,6 +300,37 @@ def legacy_grouped_gfx1250(call) -> bool:
     )
 
 
+def per_1x32_scale_ignored(has_a1_scale, has_a2_scale, hidden_dtype, q_dtype_a):
+    """The caller activation scale a per_1x32 call passes that no kernel reads, or None:
+    an `a2_scale` (the intermediate is quantized dynamically or stays bf16), or an
+    `a1_scale` with activations not already fp8 or fp4 in the GEMM1 format (they are
+    quantized dynamically or cast to bf16). Legacy runs such calls ignoring the scale
+    (todo 5.103)."""
+    if has_a2_scale:
+        return "a2_scale"
+    if has_a1_scale and not (
+        q_dtype_a in (dtypes.fp8, dtypes.fp4x2) and hidden_dtype == q_dtype_a
+    ):
+        return f"a1_scale with {hidden_dtype} activations into {q_dtype_a}"
+    return None
+
+
+def per_1x32_scales_ignored(problem) -> bool:
+    """`per_1x32_scale_ignored` for a key, which tells an `a2_scale` only alone (the
+    feature `act_scales` without `a1_scale`): with an `a1_scale`, `why_not` checks it.
+    """
+    if problem.quant_type != QuantType.per_1x32:
+        return False
+    has_a1_scale = "a1_scale" in problem.features
+    ignored = per_1x32_scale_ignored(
+        has_a1_scale,
+        "act_scales" in problem.features and not has_a1_scale,
+        problem.in_dtype,
+        problem.act_in.dtype,
+    )
+    return ignored is not None
+
+
 def key_args_supported(
     problem,
     archs,
@@ -326,6 +367,7 @@ def key_args_supported(
         and not (
             problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features
         )
+        and not per_1x32_scales_ignored(problem)
     )
 
 

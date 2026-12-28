@@ -103,6 +103,15 @@ def wi4():
     return scale_spec(QuantType.per_1x32, dtypes.i4x2)
 
 
+# The stages read `num_local_tokens` through the sort's valid rows (the FlyDSL and
+# MXMOE stage 2s also get `use_valid_token_count`).
+_FEATURES = frozenset({"ep_mask", "bias1", "bias2", "num_local_tokens"})
+# Quantized activations also with the caller's scales: `quant.a1` passes fp4 or fp8
+# activations and their a1_scale on (the calls with scales no kernel reads are not
+# taken: `local.per_1x32_scale_ignored`).
+_PREQUANT_FEATURES = _FEATURES | {"act_scales", "a1_scale"}
+
+
 def a4w4_caps(pads=False, interleave=False):
     """`pads`: the kernels take the hidden/intermediate padding (FlyDSL does, MXMOE
     does not); `interleave`: interleaved gate/up too (MXMOE's stage 1 reads the gate
@@ -119,7 +128,7 @@ def a4w4_caps(pads=False, interleave=False):
                 {"separated", "interleave"} if interleave else {"separated"}
             ),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            features=_PREQUANT_FEATURES,
             pads=pads,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -139,7 +148,7 @@ def a8w4_caps(pads=False):
             activation=frozenset({"silu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            features=_PREQUANT_FEATURES,
             pads=pads,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -149,7 +158,8 @@ def a8w4_caps(pads=False):
 def a16w4_caps():
     """The FlyDSL a16w4 (`abf16_wfp4`) kernels: SiTUv2, and Swiglu off CK-Tile. GELU
     reaches them only as a tuned row dispatch discards (`mxfp4_row_rejection`): they
-    have no default for it."""
+    have no default for it. No doweight_stage1: these a16w-mix stages never apply the
+    routing weights (todo 5.70)."""
     return (
         Cap(
             arch=A16W4_ARCHS,
@@ -160,7 +170,7 @@ def a16w4_caps():
             activation=frozenset({"swiglu", "situv2", "gelu"}),
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            features=_FEATURES,
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -168,7 +178,8 @@ def a16w4_caps():
 
 
 def a16wi4_caps():
-    """The FlyDSL a16wi4 (`abf16_wint4`) kernels: Silu and SiTUv2."""
+    """The FlyDSL a16wi4 (`abf16_wint4`) kernels: Silu and SiTUv2; no doweight_stage1,
+    as `a16w4_caps`."""
     return (
         Cap(
             arch=A16W4_ARCHS,
@@ -179,7 +190,7 @@ def a16wi4_caps():
             activation=frozenset({"silu", "situv2"}),
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            features=_FEATURES,
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -219,7 +230,7 @@ def mxfp8_caps(pads=False):
             activation=frozenset({"silu", "swiglu"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2"}),
+            features=_PREQUANT_FEATURES,
             pads=pads,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -1147,7 +1158,9 @@ class FlydslGemm1(_FlydslStage1):
     @property
     def capabilities(self):
         return with_clamps(
-            with_doweight(super().capabilities + a16w4_caps() + a16wi4_caps())
+            with_doweight(super().capabilities)
+            + a16w4_caps()
+            + a16wi4_caps()
             + a16w16_caps(),
             RUNTIME_CLAMPS,
         )
@@ -1324,12 +1337,10 @@ class FlydslGemm2(Stage2):
     def capabilities(self):
         return (
             with_doweight(
-                a4w4_caps(pads=True)
-                + a8w4_caps(pads=True)
-                + mxfp8_caps(pads=True)
-                + a16w4_caps()
-                + a16wi4_caps()
+                a4w4_caps(pads=True) + a8w4_caps(pads=True) + mxfp8_caps(pads=True)
             )
+            + a16w4_caps()
+            + a16wi4_caps()
             + a16w16_caps()
         )
 
@@ -1577,7 +1588,8 @@ class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
     The call's routing tensors must allow it (`CallFacts.unsorted_routes`), and the
     row's GEMM2 must accumulate atomically into the zeroed output (`fits_row`); where
     either fails, `mxmoe.gemm1_raw` runs the row after `sort.aux`. No expert
-    parallelism: both GEMM grids are sized for the routes of all experts. Why the
+    parallelism: both GEMM grids are sized for the routes of all experts; no
+    `num_local_tokens`, which only a sort reads. Why the
     routing condition is a call fact: `problem.MoeProblem`, whose example this is."""
 
     name = "mxmoe.gemm1_unsorted"
@@ -1590,7 +1602,7 @@ class MxmoeGemm1Unsorted(MxmoeGemm1Raw):
         return tuple(
             replace(
                 cap,
-                features=cap.features - {"ep_mask"},
+                features=cap.features - {"ep_mask", "num_local_tokens"},
                 facts=FrozenMap({"unsorted_routes": True}),
             )
             for cap in super().capabilities

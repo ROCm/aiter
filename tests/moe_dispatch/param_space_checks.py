@@ -949,6 +949,16 @@ def known_difference(family, info, raised):
             "int4 weights: legacy's 1-stage filter tests torch.int4, not uint32 "
             "(todo 5.47)"
         )
+    if family == "flydsl" and q_a == aiter.dtypes.bf16 and info[13]:
+        return Known(
+            "a16w4/a16wi4 with doweight_stage1: the a16w-mix stages never apply the "
+            "routing weights (todo 5.70)"
+        )
+    if family == "cktile" and q_a == aiter.dtypes.bf16 and info[13]:
+        return Known(
+            "a16w4 with doweight_stage1: CK-Tile faults on the routing weights legacy "
+            "passes as a null pointer (todo 5.5)"
+        )
     if family == "asm":
         if q_type == QuantType.per_1x32 and q_a in fp8 and q_w in fp8:
             return Known(
