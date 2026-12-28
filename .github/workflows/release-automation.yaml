@@ -57,7 +57,7 @@ jobs:
     steps:
       - name: Generate release GitHub App token
         id: release_app_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           app-id: ${{ secrets.AITER_CI_APP_ID }}
           private-key: ${{ secrets.AITER_CI_APP_PRIVATE_KEY }}
@@ -270,14 +270,14 @@ jobs:
             torch_pin: '2.13.0+rocm10.1.0'
           # torch 2.14 ships no cp310 wheel.
           - rocm_version: '10.2'
-            py310: false
+            skip_py310: true
             torch_index_url: 'https://stable.repo.amd.com/rocm/whl-next/'
             torch_pin: '2.14.0+rocm10.2.0'
           # No manylinux2_28-builder:rocm10.3 yet; the 10.2 builder supplies the
           # toolchain and the pip SDK supplies ROCm.
           - rocm_version: '10.3'
             builder_rocm: '10.2'
-            py310: false
+            skip_py310: true
             torch_index_url: 'https://rc.repo.amd.com/rocm/whl-next/'
             torch_pin: '2.14.0+rocm10.3.0rc0'
     uses: ./.github/workflows/aiter-release.yaml
@@ -285,7 +285,8 @@ jobs:
       release_type: none
       docker_image_py310: pytorch/manylinux2_28-builder:rocm${{ matrix.builder_rocm || matrix.rocm_version }}
       docker_image_py312: pytorch/manylinux2_28-builder:rocm${{ matrix.builder_rocm || matrix.rocm_version }}
-      build_py310: ${{ matrix.py310 != false }}
+      # An unset matrix key is null, and null == false in expressions.
+      build_py310: ${{ !matrix.skip_py310 }}
       build_py312: true
       gpu_archs: 'gfx942;gfx950'
       runner: build-only-aiter
