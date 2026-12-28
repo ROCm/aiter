@@ -229,8 +229,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             return addr(state) + fx.Int64(STATE_WORDS + m_tile) * 4
 
         def tile_rows(m_tile, a_is_a2, a_rows, route, route_wt):
-            """Fill the LDS row tables and return the expert and half-height predicate.
-            (The tables are parameters: an LDS store inside a runtime branch needs them local.)"""
+            """Fill the row tables and return the expert, BM32 predicate and optional A2 wait."""
             # Its expert = the number of experts whose tiles end at or before it (a lane per expert).
             hits = (incl[lane] <= m_tile).select(1, 0)
             for s in range_constexpr(6):
@@ -261,13 +260,10 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 else:  # GEMM1: the received token row (row 0 for an empty row)
                     a_rows[tid] = ok.select(info & 0xFFFFFF, 0)
             if const_expr(a_is_a2 and not local_gemms):
-                # Both stages use the same XCD's L2. Keep all A2 and scale loads
-                # after this wait. Cross-XCD consumers would need an agent acquire.
-                if tid == 0:
-                    comm.spin_until_eq_i32(g1_count_addr(m_tile), fx.Int32(N1))
-                    comm.invalidate_l1()
+                # GEMM2 defers the row-table barrier until after priming both W2 steps.
+                return e, half_height, (g1_count_addr(m_tile), N1)
             fx.barrier()
-            return e, half_height
+            return e, half_height, None
 
         def dispatch():
             # Wave 0 of workgroups 1..producers takes tokens bid - 1, bid - 1 + producers, ... For each:
@@ -373,11 +369,22 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 ktrace.mark("p2a_flags")
                 e_ok = lane < epr
                 e = e_ok.select(lane, 0)
+                base = (half * epr + e) * npes
+                # Fetch four adjacent source counts at a time before the prefix scan.
+                if const_expr(npes % 4 == 0):
+                    counts4 = ptr_buf_tensor(counts, fx.Int32, unit_elems=4)
+                    quads = [
+                        buf_copy_load(counts4, base // 4 + q, unit_elems=4, cache_modifier=BYPASS)
+                        for q in range_constexpr(npes // 4)
+                    ]
                 total = fx.Int32(0)
                 for s in range_constexpr(npes):
                     if e_ok:
                         before[e * npes + s] = total
-                    total = total + buf_copy_load(counts_t, (half * epr + e) * npes + s, cache_modifier=BYPASS)
+                    if const_expr(npes % 4 == 0):
+                        total = total + quads[s // 4][s % 4]
+                    else:
+                        total = total + buf_copy_load(counts_t, base + s, cache_modifier=BYPASS)
                 total = e_ok.select(total, 0)
                 tiles_incl = (total + TILE_M - 1) // TILE_M
                 for off in range_constexpr(6):  # inclusive scan over the lanes
@@ -482,11 +489,9 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
 
                 m_tile = _uniform(unit // n_tiles + lo)
                 n_tile = _uniform(unit % n_tiles)
-                expert, half_height = tile_rows(m_tile, use_a2, a_rows, route, route_wt)
+                expert, half_height, a2_wait = tile_rows(m_tile, use_a2, a_rows, route, route_wt)
                 e = fx.Int64(expert)
                 if const_expr(use_a2):
-                    if const_expr(not local_gemms):
-                        ktrace.mark("g2_go")
                     col0 = n_tile * G2_COLS + wave * 64
                     w_rows = [col0 + 16 * j for j in range_constexpr(4)]
                 else:
@@ -500,7 +505,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                         stage, a, a_scale, a_rows,
                         weights + e * (weight_rows * k // 2),
                         scales + e * (weight_rows * (k // 32)),
-                        w_rows, k=k, tile_k=TILE_K, bm=bm,
+                        w_rows, k=k, tile_k=TILE_K, bm=bm, a2_wait=a2_wait,
                     )  # fmt: skip
                     if const_expr(use_a2):
                         scatter_bf16(acc, bm, n_tile, route, route_wt)

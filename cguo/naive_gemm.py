@@ -27,8 +27,9 @@ this)::
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, ktrace, range_constexpr, rocdl
 
+from aiter.ops.flydsl.kernels import communication_ops_utils as comm
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
 from aiter.ops.flydsl.kernels.mega_moe.gemm_ring import _dma
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
@@ -54,7 +55,7 @@ def cat8(lo, hi):
 
 
 @flyc.jit
-def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
+def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm, a2_wait=None):
     """One M tile x this wave's weight rows, over all of K.
 
     stage          LDS byte address of at least stage_bytes(tile_k, k) free bytes
@@ -63,6 +64,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     w, w_scale     this expert's FP4 weights [N, k / 2] and E8M0 [N, k / 32]
     w_rows         first rows of two gate/up pairs (GEMM1) or four independent blocks (GEMM2)
     bm             compute height selected for this tile
+    a2_wait        optional (counter address, target) for the same-XCD GEMM1 handoff
 
     Returns acc[j][m], 4 fp32 per lane in the layout of the module docstring.
     """
@@ -129,11 +131,6 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
         for _ in range_constexpr(2)
     ]
 
-    # A DMA writes one contiguous 1 KiB wave chunk. Each 16-row block has
-    # two chunks, one for each 64-K half of the lane's FP8 operand.
-    chunks = [wave + WAVES * i for i in range_constexpr(M_BLOCKS * 2 // WAVES)]
-    a_offsets = [a_rows[(chunk // 2) * 16 + row16] * k + (chunk % 2) * 64 + g * 16 for chunk in chunks]
-
     def issue_ascales():
         vectors = bm * SC_ROW_BYTES // 16
         for i in range_constexpr((vectors + BLOCK - 1) // BLOCK):
@@ -159,15 +156,17 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
         rocdl.s_waitcnt(lgkmcnt=0)
         fx.barrier()
 
+    def load_b_scale(kt, j, pair):
+        s_idx = pair * pair_dwords + kt * WAVE + lane
+        dword = buf_copy_load(ws_t, s_idx, cache_modifier=ws_cache)
+        w_scale_slots[kt % 2][j].store(fx.Vector.from_elements([dword], fx.Int32))
+
     def load_b(slot, ks, kt):
         step = kt * K_STEPS + ks
         for j in range_constexpr(N_BLOCKS // 2):
             pair = w_rows[j] // 16 if const_expr(gate_up) else w_rows[2 * j] // 32
-            # GEMM2 loads both scales with the second W step of each tile.
-            if const_expr(ks == (0 if gate_up else 1)):
-                s_idx = pair * pair_dwords + kt * WAVE + lane
-                dword = buf_copy_load(ws_t, s_idx, cache_modifier=ws_cache)
-                w_scale_slots[kt % 2][j].store(fx.Vector.from_elements([dword], fx.Int32))
+            if const_expr(ks == 0):
+                load_b_scale(kt, j, pair)
             for side in range_constexpr(2):
                 w_idx = (pair * 2 + side) * (k // 2) + step * WAVE + lane
                 slot[2][2 * j + side].store(buf_copy_load(w_t, w_idx, unit_elems=4, cache_modifier=W_CACHE))
@@ -196,8 +195,10 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
     def mma_step(slot, ks, kt, interleave):
         a_frag, a_scales, w_frag = slot
         w_scales = w_scale_slots[kt % 2]
-        # On odd steps, group the W loads with only the first half of the MFMAs.
-        scheduled_m = M_BLOCKS if ks == 0 else M_BLOCKS // 2
+        # Each even W step starts a new scale pair. With one-step lookahead in GEMM1
+        # and two in GEMM2 this happens on opposite steps of the current tile.
+        next_pair = (ks + W_AHEAD) % K_STEPS == 0
+        scheduled_m = M_BLOCKS // 2 if next_pair else M_BLOCKS
         for m in range_constexpr(M_BLOCKS):
             for j in range_constexpr(N_BLOCKS // 2):
                 sw = fx.Vector(w_scales[j].load())[0]
@@ -234,17 +235,35 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k, bm):
                 load_a(next_slot, 0, kt + 1, next_newer)
 
     # Prologue: AHEAD counts A tiles. GEMM2 always primes both W steps.
-    # Example BM32 half schedule per wave, omitting A loads and prologue scales.
+    # Example BM32 half schedule per wave, omitting A loads.
     # W = weight buffer_load_dwordx4, S = weight scale buffer_load_dword, M = MFMA, | = s_barrier
-    #         Prologue    Even step             Odd step
-    # GEMM1   WWWW      | W MM W MM W MM W MM   S W M WW M W M S MMMMM
-    # GEMM2   WWWW WWWW | W MM W MM W MM W MM   S W M WW M W M S MMMMM
+    #         Prologue       Even step                Odd step
+    # GEMM1   WW SS WW     | W MM W MM W MM W MM      S W M WW M W M S MMMMM
+    # GEMM2   WWWW WWWW SS | S W M WW M W M S MMMMM   W MM W MM W MM W MM
+    if const_expr(not gate_up):  # GEMM2 can fetch W2 before A2 is ready.
+        load_b(slots[0], 0, 0)
+        load_b(slots[1], 1, 0)
+    if const_expr(a2_wait is not None):
+        rocdl.sched_barrier(0)
+        count_addr, target = a2_wait
+        if tid == 0:
+            comm.spin_until_eq_i32(count_addr, fx.Int32(target))
+            # Both stages use this XCD's L2. A cross-XCD consumer would need an agent acquire.
+            comm.invalidate_l1()
+        fx.barrier()
+        ktrace.mark("g2_go")
+
+    # A DMA writes one contiguous 1 KiB wave chunk. Each 16-row block has
+    # two chunks, one for each 64-K half of the lane's FP8 operand.
+    # Read a_rows only after the workgroup barrier publishes wave 0's LDS writes.
+    chunks = [wave + WAVES * i for i in range_constexpr(M_BLOCKS * 2 // WAVES)]
+    a_offsets = [a_rows[(chunk // 2) * 16 + row16] * k + (chunk % 2) * 64 + g * 16 for chunk in chunks]
+
     issue_ascales()
     for t in range_constexpr(AHEAD):
         issue(t, t)
-    load_b(slots[0], 0, 0)
-    if const_expr(not gate_up):
-        load_b(slots[1], 1, 0)
+    if const_expr(gate_up):  # GEMM1
+        load_b(slots[0], 0, 0)
     load_a(slots[0], 0, 0, AHEAD - 1)
 
     # Steady state: issue one new A tile before computing the current tile.
