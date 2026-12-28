@@ -37,6 +37,12 @@ try:
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
         _static_geometry_problem as _flydsl_geometry_problem,
     )
+    from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
+        qsa_paged_mqa_logits_flydsl,
+    )
+    from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
+        supports as _flydsl_supports,
+    )
 
     _HAS_FLYDSL = True
 except ImportError:
@@ -70,9 +76,15 @@ def qsa_paged_mqa_logits_supports_flydsl(
     CPU metadata tests must explicitly simulate ``get_gfx_runtime``; CPU tensor
     placement alone does not select an architecture or bypass this check.
     """
-    return bind_qsa_paged_mqa_logits_flydsl(
-        q, compressed_k_cache, compress_ratio
-    ).supports(q, page_table)
+    return (
+        q.dtype == torch.bfloat16
+        and compressed_k_cache.dtype == torch.bfloat16
+        and _HAS_FLYDSL
+        and get_gfx_runtime() in ("gfx942", "gfx950")
+        and page_table.ndim == 2
+        and page_table.stride(1) == 1
+        and _flydsl_supports(q, compressed_k_cache, page_table, compress_ratio)
+    )
 
 
 class QsaPagedMqaLogitsFlydsl:
@@ -227,7 +239,6 @@ def qsa_paged_mqa_logits(
     FP8 / MXFP4 keys (with ``compressed_k_scale``) and ``stacked_decode`` are
     triton only.
     """
-    scorer = None
     if (
         allow_flydsl
         and not stacked_decode
@@ -235,9 +246,10 @@ def qsa_paged_mqa_logits(
         and q.dtype == torch.bfloat16
         and compressed_k_cache.dtype == torch.bfloat16
         and q.shape[0] > 256
+        and qsa_paged_mqa_logits_supports_flydsl(
+            q, compressed_k_cache, page_table, compress_ratio
+        )
     ):
-        scorer = bind_qsa_paged_mqa_logits_flydsl(q, compressed_k_cache, compress_ratio)
-    if scorer is not None and not stacked_decode and scorer.supports(q, page_table):
         divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
         columns = page_table.shape[1] * compressed_k_cache.shape[1]
         if max_columns is not None:
@@ -246,12 +258,14 @@ def qsa_paged_mqa_logits(
             (q.shape[0], columns), dtype=torch.float32, device=q.device
         )
         visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
-        scorer._fill(
+        qsa_paged_mqa_logits_flydsl(
             q,
+            compressed_k_cache,
             page_table,
             token_to_request,
             query_positions,
             context_lens,
+            compress_ratio,
             float(divisor),
             logits,
             visible_groups,

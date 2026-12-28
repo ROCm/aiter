@@ -317,10 +317,17 @@ def test_strided_prototype_does_not_cache_dynamic_layout_rejection(
     assert scorer.supports(q, table)
 
 
+def test_boolean_capability_does_not_construct_a_binding(dispatcher, monkeypatch):
+    monkeypatch.setattr(
+        dispatcher, "bind_qsa_paged_mqa_logits_flydsl", _unexpected_kernel
+    )
+    assert dispatcher.qsa_paged_mqa_logits_supports_flydsl(*_geometry())
+
+
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 @pytest.mark.parametrize("public_dispatch", [False, True])
 def test_valid_host_metadata_never_enters_gpu_launch(
-    dispatcher, device, public_dispatch
+    dispatcher, device, public_dispatch, monkeypatch
 ):
     q, cache, table, ratio = _geometry()
     q, cache, table = (tensor.to(device) for tensor in (q, cache, table))
@@ -328,6 +335,9 @@ def test_valid_host_metadata_never_enters_gpu_launch(
     contexts = torch.empty(table.shape[0], dtype=torch.int32, device=device)
     with pytest.raises(ValueError, match="launch requires CUDA Q"):
         if public_dispatch:
+            monkeypatch.setattr(
+                dispatcher, "bind_qsa_paged_mqa_logits_flydsl", _unexpected_kernel
+            )
             dispatcher.qsa_paged_mqa_logits(
                 q,
                 cache,

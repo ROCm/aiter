@@ -101,14 +101,16 @@ metadata query
 `qsa_paged_mqa_logits_supports_flydsl(q, compressed_k_cache, page_table, compress_ratio)`
 includes FlyDSL availability, the live GPU (gfx942/gfx950), unit-column-stride
 page-table policy, and the backend's geometry predicate. gfx1250 is not served
-by this wave64 BF16 MFMA scorer. It does not launch or read tensor values.
+by this wave64 BF16 MFMA scorer. It does not construct a binding, launch a
+kernel, or read tensor values.
 CPU-metadata tests explicitly simulate `aiter.ops.qsa.get_gfx_runtime`; CPU
 tensor placement does not bypass the GPU requirement or prove GPU execution.
 
 `qsa_paged_mqa_logits(..., allow_flydsl=True)` uses FlyDSL for eligible BF16
 calls with more than 256 rows and Triton otherwise. Quantized keys and stacked
 decode remain Triton. Non-unit-column-stride page tables stay on Triton without
-a FlyDSL page-table copy. Only scores in `[0, visible_groups[row])` are defined.
+a FlyDSL page-table copy. Ordinary calls query and launch directly without
+constructing a bound scorer. Only scores in `[0, visible_groups[row])` are defined.
 
 Layers retaining their own fallback can cache
 `bind_qsa_paged_mqa_logits_flydsl(q, compressed_k_cache, compress_ratio)` once
