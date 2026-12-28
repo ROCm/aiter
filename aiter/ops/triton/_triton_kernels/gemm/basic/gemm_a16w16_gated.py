@@ -174,6 +174,7 @@ _packed_swiglu_repr = make_kernel_repr(
         "BLOCK_SIZE_K",
         "GROUP_SIZE_M",
         "activation",
+        "GATE_FIRST",
         "num_warps",
         "num_stages",
         "waves_per_eu",
@@ -196,8 +197,9 @@ def _gemm_a16_w16_packed_swiglu_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     activation: tl.constexpr,
+    GATE_FIRST: tl.constexpr,
 ):
-    """Contiguous [value, gate] projections with a full K tile at every step."""
+    """Contiguous SwiGLU projections in either gate order with a full K tile at every step."""
     pid_m, pid_n = pid_grid(
         tl.program_id(0),
         tl.cdiv(M, BLOCK_SIZE_M),
@@ -224,6 +226,8 @@ def _gemm_a16_w16_packed_swiglu_kernel(
     value, gate = tl.split(
         tl.permute(tl.reshape(acc, (BLOCK_SIZE_M, 2, half)), (0, 2, 1))
     )
+    if GATE_FIRST:
+        value, gate = gate, value
     col = start + tl.arange(0, half)
     ptr = out + rows[:, None] * (N // 2) + col[None, :]
     mask = (rows[:, None] < M) & (col[None, :] < N // 2)
