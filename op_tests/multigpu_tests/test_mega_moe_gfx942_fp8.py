@@ -24,9 +24,10 @@ qwen3.5-122b-a10b, qwen3.5-397b-a17b, qwen3-next-80b-a3b. Per model:
   [DIST]     the six routing distributions of #6881's skewed-routing table (uniform,
              hot60, Zipf 1.3, one_rank, boundary, rank-balanced-hot) at 1 / 8 / 64 / 128
              (/ --mtpr) rows per rank, vs reference and stock, repeatable;
-  [CONTRACT] refused bindings leave the bound layer unchanged, inputs on another GPU
-             and a non-SiLU activation are refused, explicit / default streams, the two
-             layers give different outputs; the symmetric heap is uncached (and a plain
+  [CONTRACT] refused bindings (weights prepared for another layout among them) leave
+             the bound layer unchanged, inputs on another GPU and a non-SiLU activation
+             are refused, explicit / default streams, the two layers give different
+             outputs; the symmetric heap is uncached (and a plain
              allocation reads as cached), a cached heap is refused (mori settings /
              flags);
   [XCD]      calls on 12 streams (workgroup 0 lands on different XCDs): same bits;
@@ -778,6 +779,20 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
                 "w2 on another GPU": (w1p, w1s, w2p.to(other), w2s),
                 "unprepared w1": (locs[1][0], w1s, w2p, w2s),
             }
+            # weights prepared for another layout of this geometry: the module-level
+            # prepare_weights at max_tok_per_rank=128 picks q3 / fly35 at EP 8,
+            # kernel="ag35" picks ag35; q3 and ag35 weights have the same sizes
+            import aiter.ops.flydsl.mega_moe_gfx942_fp8 as mm
+
+            nbk = moe.config.nb
+            for kern in (None, "ag35"):
+                lay = mm.weight_layout(
+                    MODEL_DIM, INTER_DIM, EXPERTS, TOPK, world, 128, nbk, kern
+                )
+                if lay != moe.config.kernel:
+                    bad_binds[f"{lay} layout"] = mm.prepare_weights(
+                        *locs[0], experts=EXPERTS, topk=TOPK, nb=nbk, kernel=kern
+                    )
             for name, bad in bad_binds.items():
                 try:
                     moe.bind_layer(0, *bad)
@@ -804,8 +819,6 @@ def run_model(args, model, rank, world, device, mtpr, kernel, nb, results):
             # the kernels' unfenced cross-rank flags need an uncached heap: this one is,
             # a plain allocation is not, and mori settings that give a cached heap, or a
             # heap whose allocation flags are not uncached, are refused
-            import aiter.ops.flydsl.mega_moe_gfx942_fp8 as mm
-
             same = {  # this instance's configuration
                 "rank": rank,
                 "world_size": world,

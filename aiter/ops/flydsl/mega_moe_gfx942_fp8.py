@@ -407,12 +407,29 @@ def _pad_inter(
     return p1.view(FP8), q1, p2.view(FP8), q2
 
 
+def _padded_inter(cfg: _Config) -> int:
+    """INTER of cfg's prepared weights (the 397B kernel pads it)."""
+    if cfg.kernel == "fly35":
+        return _module("fly35").padded_inter(
+            cfg.model_dim, cfg.inter_dim, cfg.experts, cfg.topk
+        )
+    return cfg.inter_dim
+
+
+# The attribute _prepare sets on the w1 and w2 streams it returns: their layout, (kernel
+# family, padded inter). The q3 and ag35 layouts of one geometry have the same sizes, so
+# only this tells them apart in bind_weights.
+_LAYOUT_ATTR = "_mega_moe_gfx942_fp8_layout"
+
+
+def _layout_tag(cfg: _Config) -> tuple[str, int]:
+    return cfg.kernel, _padded_inter(cfg)
+
+
 def _packed_spec(cfg: _Config) -> tuple[int, int, tuple, tuple]:
     """(numel of the w1 / w2 streams, w1_scale shape, w2_scale shape) of prepared
     weights."""
-    nl, h, i = cfg.n_local, cfg.model_dim, cfg.inter_dim
-    if cfg.kernel == "fly35":
-        i = _module("fly35").padded_inter(h, cfg.inter_dim, cfg.experts, cfg.topk)
+    nl, h, i = cfg.n_local, cfg.model_dim, _padded_inter(cfg)
     return (
         nl * 2 * i * h,
         nl * h * i,
@@ -449,16 +466,22 @@ def _prepare(
         w2_scale, w2_scale.amax(dim=-1, keepdim=True) * 2.0**-24
     ).clamp_min(1e-30)
     if cfg.kernel == "ag35":
-        return _shuffle_w1_64(w1), w1_scale, _shuffle_w2(w2), w2_scale
-    if cfg.kernel == "fly35":
-        ip = _module("fly35").padded_inter(h, i, cfg.experts, cfg.topk)
-        w1, w1_scale, w2, w2_scale = _pad_inter(w1, w1_scale, w2, w2_scale, ip)
-    return (
-        _shuffle_w1_96(w1),
-        w1_scale.contiguous(),
-        _shuffle_w2(w2),
-        w2_scale.contiguous(),
-    )
+        packed = (_shuffle_w1_64(w1), w1_scale, _shuffle_w2(w2), w2_scale)
+    else:
+        if cfg.kernel == "fly35":
+            w1, w1_scale, w2, w2_scale = _pad_inter(
+                w1, w1_scale, w2, w2_scale, _padded_inter(cfg)
+            )
+        packed = (
+            _shuffle_w1_96(w1),
+            w1_scale.contiguous(),
+            _shuffle_w2(w2),
+            w2_scale.contiguous(),
+        )
+    # the streams are new tensors: tag them with their layout for bind_weights
+    for t in (packed[0], packed[2]):
+        setattr(t, _LAYOUT_ATTR, _layout_tag(cfg))
+    return packed
 
 
 def prepare_weights(
@@ -481,8 +504,9 @@ def prepare_weights(
     [NL, hidden/128, inter/128] (w ~= q * scale); NL = experts / world_size (the EP size
     follows from NL). The layout depends on the kernel the operator picks, so pass the
     operator's experts / topk / max_tok_per_rank (or use
-    MegaMoEGfx942Fp8.prepare_weights). Run it once per layer, outside graphs; the result
-    must stay alive while it is bound.
+    MegaMoEGfx942Fp8.prepare_weights). The w1 and w2 streams carry their layout (an
+    attribute), so an operator of another layout refuses to bind them. Run it once per
+    layer, outside graphs; the result must stay alive while it is bound.
     """
     nl, n2, h = w1.shape
     if nl <= 0 or experts % nl:
@@ -735,7 +759,15 @@ class MegaMoEGfx942Fp8:
     ) -> None:
         """Bind prepared weights. Keeps references only: no copy, no launch, so it may
         be called between calls inside a CUDA graph capture. Every check runs before the
-        binding changes: a refused call leaves the previous weights bound."""
+        binding changes: a refused call leaves the previous weights bound.
+
+        The w1 / w2 streams prepare_weights() returns carry their layout, and streams
+        prepared for another layout are refused (the q3 and ag35 layouts of one
+        geometry have the same sizes: e.g. the module-level prepare_weights() at its
+        default max_tok_per_rank=128 picks q3 for Qwen3-235B EP 8, an operator with
+        max_tok_per_rank=512 runs ag35). A stream without the tag (prepared before it
+        existed, or a view or copy, which drops it) is accepted unchecked, as before.
+        """
         n1, n2, s1, s2 = _packed_spec(self.config)
         spec = (
             ("w1", w1p, (n1,), torch.uint8),
@@ -756,6 +788,16 @@ class MegaMoEGfx942Fp8:
                     f"bind_weights: {name} is {tuple(t.shape)} {t.dtype} on "
                     f"{t.device}, expected {shape} {dt} "
                     f"on {self.device} (use prepare_weights())"
+                )
+        want = _layout_tag(self.config)
+        for name, t in (("w1", w1p), ("w2", w2p)):
+            got = getattr(t, _LAYOUT_ATTR, None)
+            if got is not None and tuple(got) != want:
+                raise ValueError(
+                    f"bind_weights: {name} was prepared for the {got[0]} layout (inter "
+                    f"{got[1]}), this operator runs {want[0]} (inter {want[1]}): use "
+                    "its prepare_weights(), or the module-level one with its "
+                    "max_tok_per_rank / nb / kernel"
                 )
         self._bound = (w1p, w1_scale, w2p, w2_scale)
 
