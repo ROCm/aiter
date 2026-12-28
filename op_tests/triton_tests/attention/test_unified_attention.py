@@ -1400,8 +1400,8 @@ def test_triton_unified_attn_3d_length_aware_masked_segments() -> None:
         num_seqs * query_len, heads, head_size, dtype=torch.bfloat16, device="cuda"
     )
     shape = (pages, block_size, kv_heads, head_size)
-    k = torch.full(shape, -1.0, device="cuda").to(e4m3_dtype)
-    v = torch.ones(shape, device="cuda").to(e4m3_dtype)
+    k = torch.full(shape, -1.0, dtype=torch.float32, device="cuda").to(e4m3_dtype)
+    v = torch.ones(shape, dtype=torch.float32, device="cuda").to(e4m3_dtype)
     one = torch.ones(1, dtype=torch.float32, device="cuda")
     out = torch.full_like(q, float("nan"))
     int32 = {"dtype": torch.int32, "device": "cuda"}
@@ -1423,7 +1423,7 @@ def test_triton_unified_attn_3d_length_aware_masked_segments() -> None:
         k_descale=one,
         v_descale=one,
         # -1e37 per key of distance: all but the nearest ~34 keys score -inf
-        alibi_slopes=torch.full((heads,), 1e37, device="cuda"),
+        alibi_slopes=torch.full((heads,), 1e37, dtype=torch.float32, device="cuda"),
         backend="triton",
     )
     # every value is 1, so any weighting of the visible keys gives 1
