@@ -279,7 +279,10 @@ def _moe_reduction_body(
                 )
             if const_expr(skip_dropped):
                 # Select, not multiply: a never-written row may hold NaN.
-                vk = (tk_ptr[k] >= fx.Int32(0)).select(vk, fx.full(V, 0.0, fx.Float32))
+                routed = tk_ptr[k] >= fx.Int32(0)
+                if const_expr(num_experts > 0):
+                    routed = routed & (tk_ptr[k] < fx.Int32(num_experts))
+                vk = routed.select(vk, fx.full(V, 0.0, fx.Float32))
             acc = acc + vk
         ofrag = fx.make_fragment_like(p_dst)
         fx.memref_store_vec(acc.to(out_numeric), ofrag)
@@ -327,6 +330,8 @@ def compile_moe_reduction(
     launcher is a distinct object per shape, so the shim's per-exe ``_cf`` cache
     stays correct. streaming_loads opts into nontemporal contribution loads
     for buffers consumed once; the default retains the existing cache policy.
+    skip_dropped leaves out slots with a negative topk_ids, and with num_experts > 0
+    also those at or above num_experts.
     The device keeps cached JIT launchers local to their HIP device.
     """
     V = (
@@ -354,7 +359,7 @@ def compile_moe_reduction(
 
     kernel_name = (
         f"moe_reduction_{dtype_str}_{out_tag}_t{topk}_n{model_dim}"
-        f"_m{int(use_mask)}e{num_experts if use_mask else 0}d{int(skip_dropped)}"
+        f"_m{int(use_mask)}e{num_experts if use_mask or skip_dropped else 0}d{int(skip_dropped)}"
         f"_w{int(use_weight)}_s{scale_blk}_r{fp8_row_stride}_b{block}"
     )
 
