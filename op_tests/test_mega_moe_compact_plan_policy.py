@@ -142,5 +142,17 @@ def test_an_empty_block_override_is_unset(monkeypatch):
     assert cfg.compact_plan_route_cap(1) == cfg._LDS_ROUTE_CAP
 
 
+@pytest.mark.parametrize(
+    "waves, rows", [(None, 128), ("", 128), ("8", 128), ("16", 128), ("32", 256)]
+)
+def test_early_rows_fit_the_narrowest_plan_launch(monkeypatch, waves, rows):
+    """AITER_FLYDSL_S1F_EARLY 3 and 4: a thread a route slot, on every width."""
+    if waves is None:
+        monkeypatch.delenv("AITER_TDM_COMPACT_PLAN_WAVES", raising=False)
+    else:
+        monkeypatch.setenv("AITER_TDM_COMPACT_PLAN_WAVES", waves)
+    assert cfg.early_rows_limit(TOPK) == rows
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

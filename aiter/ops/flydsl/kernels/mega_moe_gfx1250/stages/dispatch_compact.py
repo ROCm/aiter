@@ -26,6 +26,8 @@ from ..s1f_ctl import (
     _QUANT_FUSE_BLOCKS,
     _Stage1Fusion,
     allocates_flags,
+    ea_mode,
+    ea_rmax,
     tile_flag_nbytes,
 )
 from ..types import _from_gpu_ptr
@@ -336,11 +338,16 @@ class _CompactDispatch(_Dispatch):
                 regions["tile_flag"] = tile_flag_nbytes(
                     compact_rows=geo.cap, world_size=config.world_size
                 )
+                if ea_mode() is not None:
+                    n = config.world_size * ea_rmax()
+                    regions["ea_rows"] = n * geo.wire_row
+                    regions["ea_flag"] = n * 128
+                    regions["ea_route"] = n * topk * 8
         return regions
 
     def build(self, res: _EpResources) -> None:
         super().build(res)
-        from ..compact_plan import compact_plan_blocks
+        from ..compact_plan import EA_TAB_DWORDS, compact_plan_blocks, ea_ctr_dwords
 
         config, geo, arena = self.config, self.compact, res.arena
         device = res.total_recv.device
@@ -369,8 +376,28 @@ class _CompactDispatch(_Dispatch):
             torch.empty(segs, dtype=torch.int32, device=device) for _ in slots
         ]
         self._barriers = [
-            torch.zeros(4, dtype=torch.int32, device=device) for _ in slots
+            torch.zeros(
+                ea_ctr_dwords(_QUANT_FUSE_BLOCKS), dtype=torch.int32, device=device
+            )
+            for _ in slots
         ]
+        self._ea_tabs = []
+        if ea_mode() is not None and allocates_flags(config):
+            self._ea_tabs = [
+                torch.zeros(EA_TAB_DWORDS, dtype=torch.int32, device=device)
+                for _ in slots
+            ]
+            n, base = config.world_size * ea_rmax(), arena.local_ptr("ea_rows")
+            self._ea_x = _from_gpu_ptr(base, (n * geo.wire_row,), torch.uint8)
+            self._ea_sc = torch.as_strided(
+                _from_gpu_ptr(
+                    base + config.dispatch_token_nbytes,
+                    (((n - 1) * geo.wire_row + config.dispatch_scale_nbytes) // 4,),
+                    torch.int32,
+                ),
+                (n, config.dispatch_scale_nbytes // 4),
+                (geo.wire_row // 4, 1),
+            )
         # The grouped GEMM reads the compact rows' experts off the plan, so it
         # is handed placeholders for the per-row routing.
         self._dummy_ids = torch.zeros(
@@ -501,6 +528,45 @@ class _CompactDispatch(_Dispatch):
             kernels[spec] = built[geom]
         return kernels
 
+    def early_send(self, hidden_states: torch.Tensor, recv_token_bound=None) -> bool:
+        """Queue this layer's row sends on the current stream (EARLY=2): any
+        time after the previous layer's combine, before this layer's GEMM1 is
+        waited on. ``dispatch`` of the same layer must follow."""
+        from .. import s1f_ctl
+        from ..s1f_ctl import ea_mode
+
+        self.prepare_step(recv_token_bound)
+        tok = int(hidden_states.shape[0])
+        self._ea_sent = False
+        if ea_mode() != "2" or not self.fusion.wants_fused_quant(True):
+            return False
+        if not self.fusion.early(
+            self._step.align_m, self._step.recv_bound, tok, s1f_ctl.EA_STEP_ROWS_MAX
+        ):
+            return False
+        _run_compiled(
+            self._plan_for(
+                self._step.align_m,
+                self._slot,
+                tok,
+                tok_map=False,
+                quant_blocks=_QUANT_FUSE_BLOCKS,
+                ea=True,
+                ea_part="send",
+            ),
+            *self._plan_args(
+                0,
+                tok,
+                self._slot,
+                plan_s1f=True,
+                quant_src_ptr=hidden_states.data_ptr(),
+                wire_ptr=0,
+                ea_wts_ptr=hidden_states.data_ptr(),
+            ),
+        )
+        self._ea_sent = True
+        return True
+
     def prepare_step(self, recv_token_bound: int | None) -> None:
         """Fix this step's geometry before the stage-1 verdict, which is per tile."""
         _check_recv_token_bound(self.config, "recv_token_bound", recv_token_bound)
@@ -544,6 +610,26 @@ class _CompactDispatch(_Dispatch):
         # The plan quantizes the payload itself when the fused quant is on;
         # otherwise the standalone quant follows it.
         fused_quant = self.fusion.wants_fused_quant(s1f)
+        from .. import s1f_ctl
+
+        # Taken once: the next layer must not read this one's.
+        widest, s1f_ctl.EA_STEP_ROWS_MAX = s1f_ctl.EA_STEP_ROWS_MAX, None
+        ea = fused_quant and self.fusion.early(
+            self._step.align_m, self._step.recv_bound, token_count, widest
+        )
+        if ea and (
+            self._slot
+            or (next_topk_ids is not None and int(next_topk_ids.shape[0]) > 0)
+        ):
+            # Both slots' plans send into the one route table, and its tags do not name
+            # the slot: with two in turn, a peer could take the other slot's old routes.
+            raise RuntimeError("early sends: one plan slot only, no next_topk_ids")
+        if ea and ea_mode() == "2":
+            if not getattr(self, "_ea_sent", False):
+                raise RuntimeError(
+                    "EARLY=2: early_send() must precede this layer's dispatch"
+                )
+            self._ea_sent = False
         if not self._plan_pending:
             self._launch_plan(
                 topk_ids,
@@ -552,6 +638,7 @@ class _CompactDispatch(_Dispatch):
                 self._step.align_m,
                 tok_map=not s1f,
                 quant_src=hidden_states if fused_quant else None,
+                ea_wts=topk_weights if ea else None,
             )
         if fused_quant:
             payload = self._quant_payload[:token_count]
@@ -571,6 +658,7 @@ class _CompactDispatch(_Dispatch):
                 payload=payload,
                 scales_ptr=scales_ptr,
                 wts_ptr=topk_weights.data_ptr(),
+                ea=ea,
             )
         else:
             stream = fx.Stream(torch.cuda.current_stream())
@@ -764,6 +852,17 @@ class _CompactDispatch(_Dispatch):
                                 self._plan_for(
                                     align_m, slot, tok, tok_map=False, quant_blocks=_qfb
                                 )
+                                if tok <= ea_rmax() and self.fusion.early(
+                                    align_m, st.recv_bound, tok, tok
+                                ):
+                                    self._plan_for(
+                                        align_m,
+                                        slot,
+                                        tok,
+                                        tok_map=False,
+                                        quant_blocks=_qfb,
+                                        ea=True,
+                                    )
                 except CompactPlanLdsError as e:
                     # Nothing runs on it yet: a step that maps to this tile
                     # raises the same error before its launch.
@@ -808,6 +907,8 @@ class _CompactDispatch(_Dispatch):
         token_count: int | None = None,
         tok_map: bool = True,
         quant_blocks: int = 0,
+        ea: bool = False,
+        ea_part: str | None = None,
     ):
         """The compact-plan launch that aligns each expert's rows to ``align_m``.
 
@@ -830,6 +931,7 @@ class _CompactDispatch(_Dispatch):
         plan_s1f = fused and self.fusion.plan_mode(align_m)
         write_tok_map = (not plan_s1f) or bool(tok_map)
         qb = int(quant_blocks) if plan_s1f else 0
+        ea = bool(ea and qb)
         # With the stage-1 kernel off, one launch per alignment and slot, as
         # before: the width is the plan's own default. On, the width follows
         # the step, and tok_map / the fused quant are their own kernels.
@@ -853,6 +955,10 @@ class _CompactDispatch(_Dispatch):
                     f"most {route_cap} (blocks={blocks})"
                 )
             key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_cap)
+            if ea:
+                if ea_part is None:
+                    ea_part = {"2": "plan", "3": "rt", "4": "tt"}.get(ea_mode(), "")
+                key += ("ea", ea_part)
         else:
             waves, blocks, route_cap = None, None, None
             key = (align_m, slot)
@@ -882,6 +988,17 @@ class _CompactDispatch(_Dispatch):
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
                 if route_cap is not None:
                     extra["route_cap"] = route_cap
+                if ea:
+                    extra["ea"] = (
+                        arena.offset("ea_rows"),
+                        arena.offset("ea_flag"),
+                        arena.offset("ea_route"),
+                        ea_rmax(),
+                        config.max_tokens_per_rank * config.topk,
+                        arena.offset("ep_rowmap"),
+                        slot,
+                        ea_part,
+                    )
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
             tile_m = align_m
@@ -924,14 +1041,17 @@ class _CompactDispatch(_Dispatch):
         plan_s1f: bool = False,
         quant_src_ptr: int = 0,
         wire_ptr: int = 0,
+        ea_wts_ptr: int = 0,
     ) -> tuple:
         bufs = self._slot_bufs(slot)
         args = (
             self.res.arena.handle,
             topk_ids_ptr,
-            bufs["tok_map"].data_ptr(),
+            # An early-activation plan writes no tok_map and has one block: the
+            # two slots carry the routing weights and the row-number table.
+            ea_wts_ptr or bufs["tok_map"].data_ptr(),
             bufs["block_hist"].data_ptr(),
-            bufs["send_base"].data_ptr(),
+            (self._ea_tabs[slot] if ea_wts_ptr else bufs["send_base"]).data_ptr(),
             bufs["masked_m"].data_ptr(),
             bufs["psum"].data_ptr(),
             bufs["barrier"].data_ptr(),
@@ -957,6 +1077,7 @@ class _CompactDispatch(_Dispatch):
         *,
         tok_map: bool = True,
         quant_src: torch.Tensor | None = None,
+        ea_wts: torch.Tensor | None = None,
     ) -> None:
         plan_s1f = self.fusion.plan_mode(align_m) and not self.fusion.step_off()
         qb = _QUANT_FUSE_BLOCKS if plan_s1f and quant_src is not None else 0
@@ -969,6 +1090,7 @@ class _CompactDispatch(_Dispatch):
                 token_count,
                 tok_map=tok_map,
                 quant_blocks=qb,
+                ea=ea_wts is not None,
             ),
             *self._plan_args(
                 topk_ids.data_ptr(),
@@ -977,6 +1099,7 @@ class _CompactDispatch(_Dispatch):
                 plan_s1f=plan_s1f,
                 quant_src_ptr=quant_ptr,
                 wire_ptr=wire_ptr,
+                ea_wts_ptr=0 if ea_wts is None else ea_wts.data_ptr(),
             ),
         )
         self._plan_pending = True

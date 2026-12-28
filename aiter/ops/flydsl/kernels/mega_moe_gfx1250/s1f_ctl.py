@@ -23,7 +23,7 @@ from aiter import ActivationType
 
 from ..tensor_shim import _run_compiled, ptr_arg
 from .arena import _align_up
-from .config import _WAVE_SIZE
+from .config import _WAVE_SIZE, early_rows_limit
 
 _log = logging.getLogger("aiter")
 
@@ -373,6 +373,37 @@ def blocking_reasons(config) -> list:
     return reasons
 
 
+def ea_mode() -> str | None:
+    """AITER_FLYDSL_S1F_EARLY: "1" on, "2" on with the senders as their own
+    launch (``early_send``, queued before the MoE), "3" / "4" on with the plan
+    and the senders in one launch, each route stored as soon as it is known
+    ("4" through the TDM: the mode tested), "0" allocated but off, unset:
+    absent."""
+    v = os.environ.get("AITER_FLYDSL_S1F_EARLY")
+    return None if v in (None, "") else v
+
+
+def ea_rmax() -> int:
+    """Rows a rank may send early (every rank's row buffer holds world * this)."""
+    return int(os.environ.get("AITER_FLYDSL_S1F_EARLY_ROWS", "80"))
+
+
+def ea_rows_check(topk: int) -> None:
+    """Refuse an AITER_FLYDSL_S1F_EARLY_ROWS the one-launch early sends ("3", "4")
+    cannot carry (``early_rows_limit``): the step would wait for good."""
+    rmax, limit = ea_rmax(), early_rows_limit(topk)
+    if ea_mode() in ("3", "4") and rmax > limit:
+        raise ValueError(
+            f"AITER_FLYDSL_S1F_EARLY_ROWS={rmax}: at most {limit} rows a rank can be "
+            "sent early (AITER_TDM_COMPACT_PLAN_WAVES=32 doubles that of 16 waves)"
+        )
+
+
+#: Rows of the step's widest rank: the caller sets it before each layer from the
+#: table every rank shares, ``dispatch`` takes it. None (nobody set it): no early sends.
+EA_STEP_ROWS_MAX: int | None = None
+
+
 def allocates_flags(config) -> bool:
     """Whether the arena for ``config`` carries the stage-1 flag region."""
     if not config.stage1_fused or not read_s1f_mode():
@@ -402,6 +433,7 @@ class _Stage1Fusion:
         self.ticket_span = 0
         self.launches: dict = {}
         self.precompiled: set = set()
+        self.ea_now = False
         self._packed_sc = None
 
     def arm(self) -> None:
@@ -415,6 +447,7 @@ class _Stage1Fusion:
         if not read_s1f_mode():
             return
         config = self.d.config
+        ea_rows_check(config.topk)
         reasons = []
         if not config.stage1_fused:
             reasons.append("needs stage1_fused (the compact plan)")
@@ -471,6 +504,38 @@ class _Stage1Fusion:
             device=device,
         )
         self.enabled = True
+
+    def early(
+        self,
+        align_m: int,
+        recv_bound: int,
+        tokens: int | None,
+        widest: int | None = None,
+    ) -> bool:
+        """Whether this step sends its rows before the plan (every rank must
+        agree: the step's tile and recv bound are the same on all of them)."""
+        d = self.d
+        if ea_mode() not in ("1", "2", "3", "4") or not self.enabled or not d._ea_tabs:
+            return False
+        config, rmax = d.config, ea_rmax()
+        ea_rows_check(config.topk)
+        # recv_bound is every rank's rows; the EP4 bench passes an EP8 one.
+        if (
+            int(align_m) not in (32, 64)
+            or int(recv_bound) > max(8, config.world_size) * rmax
+        ):
+            return False
+        # A step with a prefilling rank is uneven: its sum can fit while one rank
+        # does not. ``widest`` is that rank's rows, the same number on every rank,
+        # so all of them decide alike. Unknown: no early sends.
+        if widest is None or int(widest) > rmax:
+            return False
+        if tokens is not None and int(tokens) > rmax:
+            raise RuntimeError(
+                f"AITER_FLYDSL_S1F_EARLY: {tokens} local rows > {rmax} under a "
+                f"recv bound of {recv_bound}: ranks could disagree on the path"
+            )
+        return True
 
     def extra_bufs(self, slot: int) -> dict:
         if not self.enabled:
@@ -626,7 +691,9 @@ class _Stage1Fusion:
         out, scales_ptr = d._quantize(hidden, token_count)
         return out, scales_ptr, None
 
-    def stash(self, *, slot, token_count, payload, scales_ptr, wts_ptr) -> None:
+    def stash(
+        self, *, slot, token_count, payload, scales_ptr, wts_ptr, ea=False
+    ) -> None:
         wire = self.wire
         self.step = {
             "slot": int(slot),
@@ -634,6 +701,7 @@ class _Stage1Fusion:
             "payload_ptr": payload.data_ptr() if wire is None else wire.data_ptr(),
             "scale_ptr": int(scales_ptr),
             "wts_ptr": int(wts_ptr),
+            "ea": bool(ea),
         }
 
     def finish(self, ran: bool) -> None:
@@ -682,6 +750,7 @@ class _Stage1Fusion:
             shared_swiglu_limit,
             poll_sleep,
             stripe,
+            self.ea_now if int(tile_m) in (32, 64) else 0,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -723,6 +792,11 @@ class _Stage1Fusion:
                 shared_swiglu_limit=shared_swiglu_limit,
                 poll_sleep=poll_sleep,
                 stripe=stripe,
+                ea=(
+                    (d.res.arena.offset("ea_flag"), ea_rmax(), self.ea_now)
+                    if self.ea_now and int(tile_m) in (32, 64)
+                    else None
+                ),
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -863,6 +937,8 @@ class _Stage1Fusion:
         if step is None:
             raise RuntimeError("AITER_MEGA_S1F: stage-1 hook called without a step")
         self.step = None
+        # The stride of the row flags (0: no early sends in this step).
+        self.ea_now = (128 if ea_mode() == "4" else 4) if step["ea"] else 0
         align_m = int(self.d._step.align_m)
         wire_row = int(self.d.compact.wire_row)
         got = {
@@ -911,11 +987,16 @@ class _Stage1Fusion:
 
         def launch_args(psum_t, send_t, runs_t, tsrc_t, n_tok, tile=align_m):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
+            ea = self.ea_now and int(tile) in (32, 64)
             return (
                 out,
-                ptr_arg(a),
+                ptr_arg(self.d._ea_x if ea else a),
                 ptr_arg(w),
-                self._packed_scales() if packed else a_scales.view(torch.int32),
+                (
+                    self.d._ea_sc
+                    if ea
+                    else self._packed_scales() if packed else a_scales.view(torch.int32)
+                ),
                 w_scales.view(torch.int32),
                 quant_scale.view(torch.uint8),
                 ptr_arg(psum_t),
@@ -924,7 +1005,7 @@ class _Stage1Fusion:
                 step["payload_ptr"],
                 step["scale_ptr"],
                 step["wts_ptr"],
-                send_t.data_ptr(),
+                (self.d._ea_tabs[step["slot"]] if ea else send_t).data_ptr(),
                 runs_t.data_ptr(),
                 tsrc_t.data_ptr(),
                 self.ctl.data_ptr(),
@@ -957,8 +1038,10 @@ class _Stage1Fusion:
             (s1f_block_runs_override(t), s1f_poll_sleep(t), s1f_stripe(t))
             for t in _S1F_PRECOMPILE_TOKENS
         )
-        keys = {(t, act, q, b, placed, knobs) for t, q, b in self.launch_keys}
-        keys.add((align_m, act, int(quant_wmma_rep), b_th, placed, knobs))
+        keys = {
+            (t, act, q, b, placed, knobs, self.ea_now) for t, q, b in self.launch_keys
+        }
+        keys.add((align_m, act, int(quant_wmma_rep), b_th, placed, knobs, self.ea_now))
         if not keys <= self.precompiled and (
             not torch.cuda.is_current_stream_capturing()
         ):

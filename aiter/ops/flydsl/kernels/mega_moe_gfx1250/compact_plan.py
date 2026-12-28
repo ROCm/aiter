@@ -50,6 +50,7 @@ from .config import (
     _LDS_ROUTE_CAP,  # noqa: F401
     compact_plan_blocks,  # noqa: F401
     compact_plan_route_table,
+    route_weight_bits,
 )
 from .config import _LOG2_WAVE_SIZE as LOG2_WAVE
 from .config import _PLAN_MAX_BLOCKS as PLAN_MAX_BLOCKS
@@ -141,6 +142,44 @@ def _popc(x):
         _llvm.call_intrinsic(
             T.i32, "llvm.ctpop.i32", [arith.unwrap(fx.Int32(x))], [], []
         )
+    )
+
+
+#: Early activations: rows of the local row-number table (i16, after a 32-dword
+#: header whose word 0 is the generation of the row flags).
+EA_TAB_ROWS = (
+    4096 if int(os.environ.get("AITER_FLYDSL_S1F_EARLY_ROWS", "80")) <= 96 else 8192
+)
+EA_TAB_HDR = 32
+EA_TAB_DWORDS = EA_TAB_HDR + EA_TAB_ROWS // 2
+#: First barrier word of the early launches' own counters: the plan block, then
+#: one per quant block (each only ever touched by its block, so it needs no
+#: ordering against block 0 advancing the plan's generation).
+EA_CTR = 4
+
+
+def ea_ctr_dwords(quant_blocks: int) -> int:
+    return EA_CTR + 1 + int(quant_blocks)
+
+
+#: Check build (AITER_FLYDSL_S1F_EARLY_CHECK=1): trap instead of dropping a row
+#: position or row number outside its buffer.
+EA_CHECK = os.environ.get("AITER_FLYDSL_S1F_EARLY_CHECK", "0") == "1"
+
+
+def _ea_trap():
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    _llvm.call_intrinsic(None, "llvm.trap", [], [], [])
+
+
+def _lds_store_i8(addr_i32, v):
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    _llvm.store(
+        arith.trunci(ir.IntegerType.get_signless(8), arith.unwrap(fx.Int32(v))),
+        _llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), arith.unwrap(fx.Int32(addr_i32))),
     )
 
 
@@ -337,6 +376,7 @@ def compile_tdm_compact_plan(
     write_tok_map: bool = True,
     align_m: int | None = None,
     route_cap: int | None = None,
+    ea: tuple | None = None,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -519,6 +559,38 @@ def compile_tdm_compact_plan(
         )
     if not write_tok_map:
         kernel_name += "_nm"
+    # ea = (off_rows, off_flag, off_route, rmax, meta_stride, off_rowmap, slot)
+    EA, ea_fast, ea_tdm = ea is not None, False, False
+    if EA:
+        ea_rows, ea_flag, ea_route, ea_rmax, ea_meta, ea_rowmap, ea_slot = map(
+            int, ea[:7]
+        )
+        # "": plan and senders in one launch; "plan" / "send": one of the two.
+        ea_part = ea[7] if len(ea) > 7 else ""
+        # "rt": one launch, the routes stored as soon as they are known.
+        if ea_part not in ("", "plan", "send", "rt", "tt"):
+            raise ValueError(f"early activations: part {ea_part!r}")
+        ea_rt = ea_rmax * int(topk)  # routes of one source's row
+        ea_fast, ea_tdm = ea_part in ("rt", "tt"), ea_part == "tt"
+        if ea_fast:
+            ea_part = ""
+        if not (s1f and quant_blocks and plan_blocks == 1 and merge_routes and use_tag):
+            raise ValueError("early activations need the one-block tagged S1F plan")
+        if write_tok_map or segs > 255 or ea_rmax > 255 or ea_rt * 2 % 32:
+            raise ValueError(f"early activations: segs={segs} rmax={ea_rmax}")
+        if quant_row_stride % 128 or quant_model_dim // 32 % 16:
+            raise ValueError("early activations: wire row geometry")
+        if npes * ea_rt + epr * (align_m - 1) > EA_TAB_ROWS or chunk_cap < ea_rt:
+            raise ValueError("early activations: row table too small")
+        if ea_fast and ea_rt > plan_threads:
+            # A route slot a thread: the slots past them would never be written, and
+            # the peers wait for all of them.
+            raise ValueError(
+                f"early activations: {ea_rt} routes, {plan_threads} threads"
+            )
+        kernel_name += f"_ea{ea_rmax}" + (
+            f"_{ea_part}" if ea_part else ("_tt" if ea_tdm else "_rt") * ea_fast
+        )
     # The send list is staged in LDS (one slot per route of this block) and
     # copied out coalesced: a per-route scattered store costs a cache line per
     # lane (~2.4 us at 7K routes on one CU). It needs only this rank's own
@@ -542,6 +614,15 @@ def compile_tdm_compact_plan(
         stage_send=stage_send,
         plan_blocks=plan_blocks,
     )
+    if EA:
+        # The early tables and the sender blocks' row, from the same allocator.
+        for ea_dw, ea_al in (
+            (ea_rt * 2, 128),
+            (EA_TAB_ROWS, 16),
+            (quant_row_stride // 4, 128),
+            (32, 128),
+        ):
+            lds_bytes = (lds_bytes + ea_al - 1) // ea_al * ea_al + 4 * ea_dw
     if lds_bytes > PLAN_LDS_LIMIT:
         raise CompactPlanLdsError(
             f"{kernel_name}: {npes} ranks with a {tile_m}-row tile need "
@@ -612,6 +693,9 @@ def compile_tdm_compact_plan(
         last = rest - full * fx.Int32(tile_m)
         return _rceil(first) + full * fx.Int32(per_tile) + _rceil(last)
 
+    # A kernel may own one LDS allocator: the sender blocks and the plan share it.
+    ea_smem = [None]
+
     # One body, three kernel signatures: the default plan keeps its exact
     # argument list, dispatch v2 and S1F append their outputs.
     @flyc.jit
@@ -653,7 +737,7 @@ def compile_tdm_compact_plan(
         rsrc_psum = create_buffer_resource_from_addr(addr_psum)
         rsrc_bar = create_buffer_resource_from_addr(addr_barrier)
 
-        smem = fx.SharedAllocator(static=False)
+        smem = ea_smem[0] if EA else fx.SharedAllocator(static=False)
         hist_ptr = smem.allocate(hist_dwords * 4, 128)._ptr
         total_ptr = smem.allocate(segs * 4, 16)._ptr
         pref_ptr = smem.allocate(segs * 4, 16)._ptr
@@ -670,6 +754,18 @@ def compile_tdm_compact_plan(
             recv_ptr = smem.allocate(npes * row_dwords * 4, 128)._ptr
             lds_pack = fx.Int64(fx.ptrtoint(pack_ptr))
             lds_recv = fx.Int64(fx.ptrtoint(recv_ptr))
+
+        if const_expr(EA):
+            # addr_send_base / addr_tok_map are unused by a one-block plan that
+            # drops tok_map: they carry the row-number table and the weights.
+            rsrc_rn = create_buffer_resource_from_addr(
+                addr_send_base, num_records_bytes=4 * EA_TAB_DWORDS
+            )
+            ea_send_ptr = smem.allocate(ea_rt * 8, 128)._ptr
+            ea_rn_ptr = smem.allocate(EA_TAB_ROWS * 4, 16)._ptr
+            lds_ea_send = fx.Int64(fx.ptrtoint(ea_send_ptr))
+            lds_ea_rn = fx.Int64(fx.ptrtoint(ea_rn_ptr))
+            ea_ctr = buffer_load(rsrc_bar, EA_CTR, vec_width=1, dtype=T.i32)
 
         def _lds_at(base, idx):
             return base + fx.Int64(idx) * fx.Int64(4)
@@ -825,6 +921,13 @@ def compile_tdm_compact_plan(
         _lds_barrier()
 
         n_routes = inp_cur_tok * fx.Int32(topk)
+        if const_expr(ea_fast):
+            ea_w0 = buffer_load(
+                rsrc_map,
+                fx.Int32((fx.Int32(tid) < n_routes).select(fx.Int32(tid), fx.Int32(0))),
+                vec_width=1,
+                dtype=T.i32,
+            )
         if const_expr(plan_blocks == 1):
             r0 = fx.Int32(0)
             r_n = n_routes
@@ -1081,6 +1184,123 @@ def compile_tdm_compact_plan(
                             s,
                         )
                 comm_ops.waitcnt_stores()
+
+            if const_expr(EA):
+                # Every route of this rank to every rank, 2 tagged dwords each:
+                # segment | intra << 8 (0xFFFF: none) and the bf16 weight. Their
+                # tag is the early plans' own count: the plan's generation also
+                # advances on steps that leave these slots alone, and 2^15 of
+                # those would make an old route look newer than the current one.
+                ea_tag = (
+                    (fx.Int32(ea_ctr) + fx.Int32(1)) & fx.Int32(0xFFFF)
+                ) << fx.Int32(16)
+                if const_expr(ea_fast):
+                    # A thread a route (ea_rt <= plan_threads): the weight has
+                    # been in flight since the launch began, the route is in LDS.
+                    if tid < fx.Int32(ea_rt):
+                        ea_live = fx.Int32(tid) < n_routes
+                        ea_q = fx.Int32(ea_live.select(fx.Int32(tid), fx.Int32(0)))
+                        ea_pk = fx.Int32(
+                            ea_live.select(_ld(lds_routes, ea_q), fx.Int32(-1))
+                        )
+                        ea_lo = (ea_pk & fx.Int32(0xFF)) | (
+                            ((ea_pk >> fx.Int32(16)) & fx.Int32(0xFF)) << fx.Int32(8)
+                        )
+                        ea_lo = fx.Int32(
+                            (ea_pk >= fx.Int32(0)).select(ea_lo, fx.Int32(0xFFFF))
+                        )
+                        ea_v2 = fx.Vector.from_elements(
+                            [
+                                ea_lo | ea_tag,
+                                (
+                                    (route_weight_bits(ea_w0) >> fx.Int32(16))
+                                    & fx.Int32(0xFFFF)
+                                )
+                                | ea_tag,
+                            ],
+                            dtype=fx.Int32,
+                        )
+                        if const_expr(ea_tdm):
+                            for k in range_constexpr(2):
+                                _st(
+                                    lds_ea_send,
+                                    fx.Int32(tid) * fx.Int32(2) + fx.Int32(k),
+                                    ea_v2[k],
+                                )
+                        else:
+                            for peer in range_constexpr(npes):
+                                buffer_store(
+                                    ea_v2,
+                                    create_buffer_resource_from_addr(
+                                        lsa(peer, ea_route) + fx.Int64(rank * ea_rt * 8)
+                                    ),
+                                    fx.Int32(tid) * fx.Int32(2),
+                                    cache_modifier=24,
+                                )
+                    if const_expr(ea_tdm):
+                        # Waves npes .. 2 npes - 1, a peer each: the histogram's
+                        # waves wait for their own stores only.
+                        _lds_barrier()
+                        if (warp >= npes) & (warp < 2 * npes):
+                            TDM.tdm_store(
+                                TDM.tdm_group0(
+                                    arith.trunci(T.i32, arith.unwrap(lds_ea_send)),
+                                    lsa(warp - npes, ea_route)
+                                    + fx.Int64(rank * ea_rt * 8),
+                                ),
+                                TDM.tdm_group1(32, ea_rt * 8 // 128, 4),
+                                cache_policy=24,
+                            )
+                            s_nop(0)
+                    for q in range(tid, EA_TAB_ROWS, plan_threads):
+                        _st(lds_ea_rn, q, fx.Int32(-1))
+                else:
+                    for q in range(tid, EA_TAB_ROWS, plan_threads):
+                        _st(lds_ea_rn, q, fx.Int32(-1))
+                    for q in range(tid, ea_rt, plan_threads):
+                        ea_live = fx.Int32(q) < n_routes
+                        ea_q = fx.Int32(ea_live.select(fx.Int32(q), fx.Int32(0)))
+                        ea_pk = fx.Int32(
+                            ea_live.select(_ld(lds_routes, ea_q), fx.Int32(-1))
+                        )
+                        ea_wb = route_weight_bits(
+                            buffer_load(rsrc_map, ea_q, vec_width=1, dtype=T.i32)
+                        )
+                        ea_lo = (ea_pk & fx.Int32(0xFF)) | (
+                            ((ea_pk >> fx.Int32(16)) & fx.Int32(0xFF)) << fx.Int32(8)
+                        )
+                        ea_lo = fx.Int32(
+                            (ea_pk >= fx.Int32(0)).select(ea_lo, fx.Int32(0xFFFF))
+                        )
+                        _st(lds_ea_send, fx.Int32(q) * fx.Int32(2), ea_lo | ea_tag)
+                        _st(
+                            lds_ea_send,
+                            fx.Int32(q) * fx.Int32(2) + fx.Int32(1),
+                            ((ea_wb >> fx.Int32(16)) & fx.Int32(0xFFFF)) | ea_tag,
+                        )
+                    _lds_barrier()
+                    # From registers, at system scope: nobody waits for the peers'
+                    # acknowledgement (the histogram's TDM fence below would), and
+                    # the readers check every dword's tag.
+                    for q in range(tid, ea_rt // 2, plan_threads):
+                        ea_v4 = fx.Vector.from_elements(
+                            [
+                                _ld(
+                                    lds_ea_send, fx.Int32(q) * fx.Int32(4) + fx.Int32(k)
+                                )
+                                for k in range_constexpr(4)
+                            ],
+                            dtype=fx.Int32,
+                        )
+                        for peer in range_constexpr(npes):
+                            buffer_store(
+                                ea_v4,
+                                create_buffer_resource_from_addr(
+                                    lsa(peer, ea_route) + fx.Int64(rank * ea_rt * 8)
+                                ),
+                                fx.Int32(q) * fx.Int32(4),
+                                cache_modifier=24,
+                            )
 
             if const_expr(emit_runs):
                 # While the rows are in flight: this rank's send offsets (run
@@ -1344,6 +1564,79 @@ def compile_tdm_compact_plan(
                         carry = _scan_chunk(dest, chunk, carry)
             _lds_barrier()
 
+            if const_expr(EA):
+                # My rows of the compact layout, by (source, row): the position
+                # is the one the producers would have shipped the row to.
+                rsrc_erm = create_buffer_resource_from_addr(
+                    lsa(rank, ea_rowmap), num_records_bytes=8 * compact_cap
+                )
+                ea_loc = lsa(rank, ea_route)
+                for q in range(tid, npes * ea_rt // 2, plan_threads):
+                    ea_w4 = _spin_until_tag4(
+                        ea_loc + fx.Int64(q) * fx.Int64(16), ea_tag
+                    )
+                    for k in range_constexpr(2):
+                        ea_v = fx.Int32(ea_w4[2 * k]) & fx.Int32(0xFFFF)
+                        ea_wv = fx.Int32(ea_w4[2 * k + 1]) << fx.Int32(16)
+                        ea_r = fx.Int32(q) * fx.Int32(2) + fx.Int32(k)
+                        ea_src = ea_r // fx.Int32(ea_rt)
+                        ea_id = ea_r - ea_src * fx.Int32(ea_rt)
+                        ea_e = (ea_v & fx.Int32(0xFF)) - fx.Int32(rank * epr)
+                        ea_mine = (
+                            (ea_v != fx.Int32(0xFFFF))
+                            & (ea_e >= fx.Int32(0))
+                            & (ea_e < fx.Int32(epr))
+                        )
+                        if ea_mine:
+                            ea_pos = _ld(lds_bnd, ea_e * fx.Int32(bnd_n) + ea_src) + (
+                                ea_v >> fx.Int32(8)
+                            )
+                            if const_expr(EA_CHECK):  # noqa: SIM102
+                                if (
+                                    ea_pos >= fx.Int32(min(EA_TAB_ROWS, compact_cap))
+                                ) | (ea_pos < fx.Int32(0)):
+                                    _ea_trap()
+                            if ea_pos < fx.Int32(min(EA_TAB_ROWS, compact_cap)):
+                                _st(
+                                    lds_ea_rn,
+                                    ea_pos,
+                                    ea_src * fx.Int32(ea_rmax)
+                                    + ea_id // fx.Int32(int(topk)),
+                                )
+                                buffer_store(
+                                    fx.Vector.from_elements(
+                                        [ea_src * fx.Int32(ea_meta) + ea_id, ea_wv],
+                                        dtype=fx.Int32,
+                                    ),
+                                    rsrc_erm,
+                                    ea_pos * fx.Int32(2),
+                                )
+                _lds_barrier()
+                ea_n = _imin(
+                    fx.Int32(readfirstlane(T.i32, arith.unwrap(_ld(lds_misc, 1))))
+                    * fx.Int32(tile_m),
+                    fx.Int32(EA_TAB_ROWS),
+                )
+                for q in range(
+                    fx.Int32(tid), ea_n >> fx.Int32(1), fx.Int32(plan_threads)
+                ):
+                    buffer_store(
+                        (_ld(lds_ea_rn, q * fx.Int32(2)) & fx.Int32(0xFFFF))
+                        | (
+                            _ld(lds_ea_rn, q * fx.Int32(2) + fx.Int32(1))
+                            << fx.Int32(16)
+                        ),
+                        rsrc_rn,
+                        fx.Int32(EA_TAB_HDR) + q,
+                    )
+                if tid == 0:
+                    ea_c1 = fx.Int32(ea_ctr) + fx.Int32(1)
+                    buffer_store(ea_c1, rsrc_bar, EA_CTR)
+                    buffer_store(ea_c1 * fx.Int32(2) + fx.Int32(ea_slot), rsrc_rn, 0)
+                if const_expr(ea_tdm):  # noqa: SIM102
+                    if (warp >= npes) & (warp < 2 * npes):
+                        TDM.tdm_wait(0)
+
         if const_expr(plan_blocks > 1):
             if const_expr(early_release):
                 # S1F without tok_map: released before X1 (barrier[3]).
@@ -1472,6 +1765,8 @@ def compile_tdm_compact_plan(
                 for c_ in range_constexpr(n_chunks):
                     c_first.append(c_first[-1] + _ld(lds_ctot, fx.Int32(c_)))
                 n_runs = fx.Int32(readfirstlane(T.i32, arith.unwrap(c_first[n_chunks])))
+                if const_expr(EA):
+                    n_runs = fx.Int32(0)  # the rows are already on their way
                 if (warp_u == fx.Int32(0)) & (lane_i == fx.Int32(0)):
                     buffer_store(
                         _imin(n_runs, fx.Int32(run_cap)), rsrc_runs, RUN_HDR_RUNS
@@ -1584,6 +1879,10 @@ def compile_tdm_compact_plan(
 
     if s1f:
 
+        n_blocks = plan_blocks + quant_blocks
+        if EA and ea_part:
+            n_blocks = plan_blocks if ea_part == "plan" else quant_blocks
+
         @flyc.kernel(name=kernel_name, known_block_size=[plan_threads, 1, 1])
         def kernel(
             arena: Int64,
@@ -1670,6 +1969,128 @@ def compile_tdm_compact_plan(
                     )
                     g = g + stride
 
+            def _wire_send(qid):
+                """Early activations: block qid quantizes whole rows (as
+                _wire_quant, bit for bit) into LDS, stores each to every rank's
+                row buffer and, once that store has completed, its row flag."""
+                groups_per_row = quant_model_dim // 32
+                tid = fx.Int32(fx.thread_idx.x)
+                lane = tid & fx.Int32(WAVE - 1)
+                warp_s = fx.Int32(
+                    readfirstlane(T.i32, arith.unwrap(tid >> fx.Int32(LOG2_WAVE)))
+                )
+                win_s = cco.CachedWindow(arena)
+                rsrc_in = create_buffer_resource_from_addr(addr_hidden)
+                rsrc_bar = create_buffer_resource_from_addr(addr_barrier)
+                ctr = fx.Int32(
+                    buffer_load(
+                        rsrc_bar,
+                        fx.Int32(EA_CTR + 1) + qid,
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                ) + fx.Int32(1)
+                fx.barrier()  # waits for the loads: every wave has read the counter before it moves
+                if tid == fx.Int32(0):
+                    buffer_store(ctr, rsrc_bar, fx.Int32(EA_CTR + 1) + qid)
+                gen_s = ctr * fx.Int32(2) + fx.Int32(ea_slot)
+                row_ptr = ea_smem[0].allocate(quant_row_stride, 128)._ptr
+                lds_row = fx.Int64(fx.ptrtoint(row_ptr))
+                if const_expr(ea_tdm):
+                    lds_flag = fx.Int64(fx.ptrtoint(ea_smem[0].allocate(128, 128)._ptr))
+                    if tid < fx.Int32(32):
+                        comm_ops.store_i32_lds(
+                            lds_flag + fx.Int64(tid) * fx.Int64(4), gen_s
+                        )
+                lds_row32 = fx.Int32(arith.trunci(T.i32, arith.unwrap(lds_row)))
+                pad0 = quant_payload_bytes + groups_per_row
+                for z in range(tid, (quant_row_stride - pad0) // 4, plan_threads):
+                    comm_ops.store_i32_lds(
+                        lds_row + fx.Int64(pad0) + fx.Int64(z) * fx.Int64(4),
+                        fx.Int32(0),
+                    )
+                for row in range(
+                    qid,
+                    _imin(fx.Int32(inp_cur_tok), fx.Int32(ea_rmax)),
+                    fx.Int32(quant_blocks),
+                ):
+                    for grp in range(tid, groups_per_row, plan_threads):
+                        in_dw = row * fx.Int32(quant_model_dim // 2) + fx.Int32(
+                            grp
+                        ) * fx.Int32(16)
+                        amax = fx.Float32(0.0)
+                        chunks = []
+                        for c in range_constexpr(4):
+                            raw = buffer_load(
+                                rsrc_in,
+                                in_dw + fx.Int32(4 * c),
+                                vec_width=4,
+                                dtype=T.i32,
+                            )
+                            bf = fx.Vector(raw).bitcast(fx.BFloat16)
+                            chunks.append(bf)
+                            f32x8 = bf.to(fx.Float32)
+                            for j in range_constexpr(8):
+                                amax = fx.max(amax, abs(f32x8[j]))
+                        e8m0 = emit_mx_e8m0_scale(
+                            amax, mode=_MX_ROUND_UP, dtype=_MX_FP4_E2M1
+                        )
+                        scale_f32 = (fx.Int32(e8m0) << fx.Int32(23)).bitcast(fx.Float32)
+                        for c in range_constexpr(4):
+                            packed = emit_cvt_scalef32_pk8_fp4_bf16(
+                                chunks[c], scale_f32, i32_ty=T.i32
+                            )
+                            comm_ops.store_i32_lds(
+                                lds_row
+                                + fx.Int64(grp) * fx.Int64(16)
+                                + fx.Int64(4 * c),
+                                fx.Int32(packed),
+                            )
+                        _lds_store_i8(
+                            lds_row32 + fx.Int32(quant_payload_bytes) + fx.Int32(grp),
+                            fx.Int32(e8m0) & fx.Int32(0xFF),
+                        )
+                    _lds_barrier()
+                    slot_s = fx.Int32(rank * ea_rmax) + row
+                    if warp_s < fx.Int32(npes):
+                        peer = win_s.base + fx.Int64(warp_s) * win_s.stride
+                        TDM.tdm_store(
+                            TDM.tdm_group0(
+                                arith.trunci(T.i32, arith.unwrap(lds_row)),
+                                peer
+                                + fx.Int64(ea_rows)
+                                + fx.Int64(slot_s) * fx.Int64(quant_row_stride),
+                            ),
+                            TDM.tdm_group1(32, quant_row_stride // 128, 4),
+                            cache_policy=24,
+                        )
+                        s_nop(0)
+                        TDM.tdm_wait(0)
+                        if const_expr(ea_tdm):
+                            TDM.tdm_store(
+                                TDM.tdm_group0(
+                                    arith.trunci(T.i32, arith.unwrap(lds_flag)),
+                                    peer
+                                    + fx.Int64(ea_flag)
+                                    + fx.Int64(slot_s) * fx.Int64(128),
+                                ),
+                                TDM.tdm_group1(32, 1, 4),
+                                cache_policy=24,
+                            )
+                            s_nop(0)
+                        else:
+                            if lane == fx.Int32(0):
+                                comm_ops.store_i32_global_system_monotonic(
+                                    peer
+                                    + fx.Int64(ea_flag)
+                                    + fx.Int64(slot_s) * fx.Int64(4),
+                                    gen_s,
+                                )
+                    _lds_barrier()
+                if const_expr(ea_tdm):  # noqa: SIM102
+                    if warp_s < fx.Int32(npes):
+                        TDM.tdm_wait(0)
+
             def _plan():
                 plan_body(
                     arena,
@@ -1691,12 +2112,22 @@ def compile_tdm_compact_plan(
             # CUs idle for the plan's whole run, and the cross-block barrier
             # inside plan_body counts exactly plan_blocks arrivals, so a quant
             # block must never enter it.
+            if const_expr(EA):
+                ea_smem[0] = fx.SharedAllocator(static=False)
             if const_expr(quant_blocks > 0):
-                qid = fx.Int32(fx.block_idx.x) - fx.Int32(plan_blocks)
-                if qid >= fx.Int32(0):
-                    _wire_quant(qid)
-                else:
+                if const_expr(EA and ea_part == "send"):
+                    _wire_send(fx.Int32(fx.block_idx.x))
+                elif const_expr(EA and ea_part == "plan"):
                     _plan()
+                else:
+                    qid = fx.Int32(fx.block_idx.x) - fx.Int32(plan_blocks)
+                    if qid >= fx.Int32(0):
+                        if const_expr(EA):
+                            _wire_send(qid)
+                        else:
+                            _wire_quant(qid)
+                    else:
+                        _plan()
             else:
                 _plan()
 
@@ -1736,7 +2167,7 @@ def compile_tdm_compact_plan(
                 addr_hidden,
                 addr_wire,
             ).launch(
-                grid=(plan_blocks + quant_blocks, 1, 1),
+                grid=(n_blocks, 1, 1),
                 block=[plan_threads, 1, 1],
                 stream=stream,
             )

@@ -98,6 +98,10 @@ _ARENA_REGION_ORDER = (
     "compact_ctl1",
     "compact_ctl2",
     "compact_ctl3",
+    # Stage-1 early activations (AITER_FLYDSL_S1F_EARLY): last, see above.
+    "ea_rows",
+    "ea_flag",
+    "ea_route",
 )
 # cco rounds each allocation up to its VMM granularity -- 2 MiB on the parts
 # MegaMoE runs on -- and, past 2 GiB, to 2 MiB again for the MR registration.

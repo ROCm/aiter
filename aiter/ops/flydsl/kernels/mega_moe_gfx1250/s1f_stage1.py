@@ -68,6 +68,7 @@ producer block-claim heads 64 KB away.
 from __future__ import annotations
 
 import inspect
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -101,6 +102,8 @@ BUILDER_LOC = "b_placed" in inspect.signature(build_gemm_a8w4_tdm_task).paramete
 
 from . import tdm_prims as TDM
 from .compact_plan import (
+    EA_TAB_DWORDS,
+    EA_TAB_HDR,
     PLAN_RUN_ROWS,
     RUN_HDR_RUNS,
     S1F_SHARED_FIRST,
@@ -160,6 +163,10 @@ MB_SM_B = 128
 FLAG_M = 64
 #: Flag tile of a GEMM1 tile_m that FLAG_M does not divide (96 = 3 x 32).
 FLAG_M_SMALL = 32
+
+
+#: Early activations: trap on a row number outside the row buffer.
+EA_CHECK = os.environ.get("AITER_FLYDSL_S1F_EARLY_CHECK", "0") == "1"
 
 
 def s1f_flag_m(tile_m: int) -> int:
@@ -380,6 +387,50 @@ def _wait_tile_flags(
             fx.rocdl.s_sleep(sleep)
         cur = fx.Int32(comm_ops.load_i32_global_system(addr))
         bad = fx.Int32(ballot(T.i32, want & (cur != fx.Int32(gen))))
+        it = it + fx.Int32(1)
+    return it
+
+
+@flyc.jit
+def _wait_row_flags(
+    flag_addr,
+    r0,
+    r1,
+    gen,
+    last,
+    limit,
+    sleep: fx.Constexpr[int],
+    two: fx.Constexpr[int],
+    stride: fx.Constexpr[int] = 4,
+):
+    """Early activations: every lane polls the flags of its row(s) r0 (and r1:
+    ``two`` == 2), both loads in one pass, until each named row (>= 0) reads
+    ``gen``. Returns the polls spent (``limit``: gave up)."""
+
+    def _addr(r):
+        i = fx.Int32((r < fx.Int32(0)).select(fx.Int32(0), r))
+        i = fx.Int32((i < last).select(i, last))
+        return fx.Int64(flag_addr) + fx.Int64(i) * fx.Int64(stride)
+
+    a0, a1 = _addr(r0), _addr(r1)
+
+    def _late():
+        c0 = fx.Int32(comm_ops.load_i32_global_system(a0))
+        if const_expr(two == 2):
+            c1 = fx.Int32(comm_ops.load_i32_global_system(a1))
+            return ((r0 >= fx.Int32(0)) & (c0 != gen)) | (
+                (r1 >= fx.Int32(0)) & (c1 != gen)
+            )
+        return (r0 >= fx.Int32(0)) & (c0 != gen)
+
+    bad = fx.Int32(ballot(T.i32, _late()))
+    it = fx.Int32(0)
+    while (bad != fx.Int32(0)) & (it < fx.Int32(limit)):
+        if it < fx.Int32(4):
+            fx.rocdl.s_sleep(1)
+        else:
+            fx.rocdl.s_sleep(sleep)
+        bad = fx.Int32(ballot(T.i32, _late()))
         it = it + fx.Int32(1)
     return it
 
@@ -1306,6 +1357,7 @@ def make_s1f_stage1(
     shared_swiglu_limit=0.0,
     poll_sleep=POLL_SLEEP,
     stripe=0,
+    ea=None,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1508,6 +1560,16 @@ def make_s1f_stage1(
     WAIT_STEPS = sorted(
         {0, 1, 2, 3} | ({OP_STORES + p for p in range(4)} if APRE else set())
     )
+    # Early activations, ea = (off_flag, rows per source): the plan already sent
+    # every row, so no CTA produces and every one starts on its own item.
+    # addr_send is then the plan's row-number table and arg_a1 / arg_a1_scale
+    # the row buffer.
+    EA = ea is not None
+    ea_fs = int(ea[2]) if EA and len(ea) > 2 else 4  # row flag stride
+    if EA:
+        if SUB != 1 or tile_m not in (32, 64) or APRE:
+            raise ValueError("early activations need a 32 / 64-row GEMM1 tile")
+        P = 0
     # Producer LDS map (offsets from the arena base).
     MB_END = s1f_producer_lds(run_rows=R, row_stride=row_stride)["end"]
     assert S & (S - 1) == 0, S
@@ -1546,6 +1608,7 @@ def make_s1f_stage1(
         ready_holder = [None]
         meta_holder = [None]
         hooks_holder = [None]
+        rows_holder = [None] if EA else None
         g1_task, block, g1_name, _, lay = build_gemm_a8w4_tdm_task(
             K=model_dim,
             tile_m=tile_m,
@@ -1585,6 +1648,7 @@ def make_s1f_stage1(
             explicit_tile=1,
             lds_base=lds_holder,
             a_ready=ready_holder,
+            a_rows=rows_holder,
             tile_meta=meta_holder,
             item_hooks=hooks_holder,
             raw_drain=True,
@@ -1631,6 +1695,7 @@ def make_s1f_stage1(
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
+            + (f"_ea{int(ea[1])}" + "f128" * (ea_fs == 128) if EA else "")
             + f"_{g1_name}"
             + (f"_{shared_name}" if shared_up else "")
         )
@@ -1757,60 +1822,61 @@ def make_s1f_stage1(
                 )
 
             # ============ producer role: barrier-free mailbox pipeline ============
-            if slot_id < fx.Int32(P):
-                s1f_produce(
-                    _PCtx(
-                        APRE=APRE,
-                        APRE_SCALE_OFF=APRE_SCALE_OFF,
-                        FSH=FSH,
-                        OP_STORES=OP_STORES,
-                        PAY_ITERS=PAY_ITERS,
-                        R=R,
-                        RBK=RBK,
-                        S=S,
-                        SC_CHUNKS=SC_CHUNKS,
-                        SC_ITERS=SC_ITERS,
-                        ST_CAP=ST_CAP,
-                        WAIT_STEPS=WAIT_STEPS,
-                        addr_ph=addr_ctl
-                        + fx.Int64(CTL_PHEAD * 4)
-                        + fx.Int64(par) * fx.Int64(128),
-                        addr_runs=addr_runs,
-                        addr_send=addr_send,
-                        block=block,
-                        compact_cap=compact_cap,
-                        gather_policy=None,
-                        gen=gen,
-                        inp_cur_tok=inp_cur_tok,
-                        inp_tok=inp_tok,
-                        inp_wts=inp_wts,
-                        lane=lane,
-                        meta_stride=max_tok_per_rank * topk,
-                        n_runs_in=None,
-                        npes=npes,
-                        off_ep_rowmap=off_ep_rowmap,
-                        off_out_tok=off_out_tok,
-                        off_tile_flag=off_tile_flag,
-                        payload_bytes=payload_bytes,
-                        peer_bits=peer_bits,
-                        peer_mask=peer_mask,
-                        rank=rank,
-                        ring=ring,
-                        row_stride=row_stride,
-                        run_cap=run_cap,
-                        run_entry=None,
-                        run_hdr=run_hdr,
-                        scale_bytes=scale_bytes,
-                        send_cache=0,
-                        send_cap=max_routes,
-                        tid=tid,
-                        topk=topk,
-                        wave=wave,
-                        win_base=win_base,
-                        win_stride=win_stride,
-                        wts_cap=max_routes,
+            if const_expr(not EA):  # noqa: SIM102
+                if slot_id < fx.Int32(P):
+                    s1f_produce(
+                        _PCtx(
+                            APRE=APRE,
+                            APRE_SCALE_OFF=APRE_SCALE_OFF,
+                            FSH=FSH,
+                            OP_STORES=OP_STORES,
+                            PAY_ITERS=PAY_ITERS,
+                            R=R,
+                            RBK=RBK,
+                            S=S,
+                            SC_CHUNKS=SC_CHUNKS,
+                            SC_ITERS=SC_ITERS,
+                            ST_CAP=ST_CAP,
+                            WAIT_STEPS=WAIT_STEPS,
+                            addr_ph=addr_ctl
+                            + fx.Int64(CTL_PHEAD * 4)
+                            + fx.Int64(par) * fx.Int64(128),
+                            addr_runs=addr_runs,
+                            addr_send=addr_send,
+                            block=block,
+                            compact_cap=compact_cap,
+                            gather_policy=None,
+                            gen=gen,
+                            inp_cur_tok=inp_cur_tok,
+                            inp_tok=inp_tok,
+                            inp_wts=inp_wts,
+                            lane=lane,
+                            meta_stride=max_tok_per_rank * topk,
+                            n_runs_in=None,
+                            npes=npes,
+                            off_ep_rowmap=off_ep_rowmap,
+                            off_out_tok=off_out_tok,
+                            off_tile_flag=off_tile_flag,
+                            payload_bytes=payload_bytes,
+                            peer_bits=peer_bits,
+                            peer_mask=peer_mask,
+                            rank=rank,
+                            ring=ring,
+                            row_stride=row_stride,
+                            run_cap=run_cap,
+                            run_entry=None,
+                            run_hdr=run_hdr,
+                            scale_bytes=scale_bytes,
+                            send_cache=0,
+                            send_cap=max_routes,
+                            tid=tid,
+                            topk=topk,
+                            wave=wave,
+                            win_base=win_base,
+                            win_stride=win_stride,
+                            wts_cap=max_routes,
+                        )
                     )
-                )
 
             # Keep trace-time specialization separate from the runtime worker test.
             if const_expr(bool(shared_up)):  # noqa: SIM102
@@ -1885,6 +1951,50 @@ def make_s1f_stage1(
                 my_win + fx.Int64(off_tile_flag),
                 num_records_bytes=tile_cap * FLAG_STRIDE,
             )
+            if const_expr(EA):
+                rsrc_rn = create_buffer_resource_from_addr(
+                    addr_send, num_records_bytes=4 * EA_TAB_DWORDS
+                )
+                # Wave 0 only, first read when it compares the flags.
+                ea_gen = fx.Int32(
+                    buffer_load(
+                        rsrc_rn,
+                        fx.Int32(0),
+                        vec_width=1,
+                        dtype=T.i32,
+                        mask=wave == fx.Int32(0),
+                    )
+                )
+
+                def ea_numbers(m_i):
+                    """An item's row numbers, in flight: waves 0 / 1 their 16-row
+                    gathers' index vectors, wave 0 also each lane's own rows."""
+                    hw = tile_m // 32
+                    b0 = fx.Int32(EA_TAB_HDR) + m_i * fx.Int32(16 * hw)
+                    q0_ = b0 + (wave & fx.Int32(1)) * fx.Int32(8 * hw)
+                    vs = [
+                        fx.Vector(
+                            buffer_load(
+                                rsrc_rn,
+                                q0_ + fx.Int32(4 * q),
+                                vec_width=4,
+                                dtype=T.i32,
+                                mask=wave < fx.Int32(2),
+                            )
+                        )
+                        for q in range(2 * hw)
+                    ]
+                    own = fx.Int32(
+                        buffer_load(
+                            rsrc_rn,
+                            b0 + (lane >> fx.Int32(2 - hw)),
+                            vec_width=1,
+                            dtype=T.i32,
+                            mask=wave == fx.Int32(0),
+                        )
+                    )
+                    return vs, own
+
             bc_tok = bc + fx.Int32(16)
             bc_slot = bc + fx.Int32(192)
             is_w0 = wave == fx.Int32(0)
@@ -2157,11 +2267,15 @@ def make_s1f_stage1(
                 """The next item's tile_info words, joined tile_info and
                 flags, left in flight for its pre-check in epi_end."""
                 ts = tinfo_words(m_n)
+                if const_expr(EA):
+                    return ts, ts[0], None
                 if const_expr(SUB == 1):
                     return ts, ts[0], flag_load(m_n, is_w0 & live, spin=False)
                 return ts, tinfo_join(ts), flag_load_sub(m_n, is_w0 & live, spin=False)
 
             def pre_ready(fv, ts):
+                if const_expr(EA):
+                    return fx.Int32(0)  # its rows are checked at its start
                 if const_expr(SUB == 1):
                     return ready_of(fv, ts[0])
                 return ready_sub(fv, ts)
@@ -2213,7 +2327,9 @@ def make_s1f_stage1(
             if code >= fx.Int32(0):
                 tinfo = tinfo_m(code >> fx.Int32(_ITEM_N_BITS))
 
-            def set_holders(meta, ready_fn, hooks):
+            def set_holders(meta, ready_fn, hooks, rows):
+                if const_expr(EA):
+                    rows_holder[0] = rows
                 # The GEMM body reads these when it is inlined below; a
                 # subscript store directly in a loop body would make the AST
                 # rewriter treat the holder as loop state.
@@ -2225,9 +2341,12 @@ def make_s1f_stage1(
             while code >= fx.Int32(0):
                 m = code >> fx.Int32(_ITEM_N_BITS)
                 n = code & fx.Int32(_ITEM_N_MASK)
+                ea_vs, ea_own = None, None
+                if const_expr(EA):
+                    ea_vs, ea_own = ea_numbers(m)
                 mask = tinfo & fx.Int32(_SRC_MASK)
 
-                def a_ready(m=m, mask=mask, ready=ready, seq=seq):
+                def a_ready(m=m, mask=mask, ready=ready, seq=seq, rn_w=ea_own):
                     # A / A-scale owner waves only (0 and 1): wave 0 polls the
                     # tile's flags unless the previous item pre-checked them;
                     # wave 1 waits for wave 0's LDS token.
@@ -2235,7 +2354,39 @@ def make_s1f_stage1(
                         if is_w0:
                             if (mask == fx.Int32(0)) | (mask >= fx.Int32(1 << npes)):
                                 _trap()
-                            if const_expr(SUB > 1):
+                            if const_expr(EA):
+                                # One lane a tile row (two at 64 rows): its number,
+                                # then its flag.
+                                hw = tile_m // 32
+                                if const_expr(EA_CHECK):  # noqa: SIM102
+                                    if m * fx.Int32(tile_m) > fx.Int32(
+                                        2 * (EA_TAB_DWORDS - EA_TAB_HDR) - tile_m
+                                    ):
+                                        _trap()
+                                rns = []
+                                for h in range_constexpr(hw):
+                                    up = (
+                                        fx.Int32(1 - h)
+                                        if const_expr(hw == 2)
+                                        else fx.Int32(1) - (lane & fx.Int32(1))
+                                    )
+                                    rn = (rn_w << (up * fx.Int32(16))) >> fx.Int32(16)
+                                    if const_expr(EA_CHECK):  # noqa: SIM102
+                                        if rn >= fx.Int32(npes * int(ea[1])):
+                                            _trap()
+                                    rns.append(rn)
+                                spent = _wait_row_flags(
+                                    my_win + fx.Int64(int(ea[0])),
+                                    rns[0],
+                                    rns[hw - 1],
+                                    ea_gen,
+                                    fx.Int32(npes * int(ea[1]) - 1),
+                                    fx.Int32(SPIN_LIMIT),
+                                    PS,
+                                    hw,
+                                    ea_fs,
+                                )
+                            elif const_expr(SUB > 1):
                                 ts = tinfo_words(m)
                                 ok = ready_sub(flag_load_sub(m), ts)
                                 spent = fx.Int32(0)
@@ -2336,6 +2487,7 @@ def make_s1f_stage1(
                         "epi_start": epi_start,
                         "epi_end": epi_end,
                     },
+                    ea_vs,
                 )
                 g1_task(
                     arg_a2,
