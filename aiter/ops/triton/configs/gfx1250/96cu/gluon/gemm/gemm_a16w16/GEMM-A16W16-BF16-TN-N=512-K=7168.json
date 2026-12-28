@@ -1,0 +1,47 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_LEQ_1": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 64,
+        "NUM_KSPLIT": 16,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 5,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_4": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 64,
+        "NUM_KSPLIT": 16,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 5,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_8": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 64,
+        "NUM_KSPLIT": 16,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 5,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_16": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "BLOCK_K": 64,
+        "NUM_KSPLIT": 16,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 5,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    }
+}
