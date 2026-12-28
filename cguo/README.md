@@ -46,16 +46,18 @@
 | grid | 512 个 workgroup（每 CU 2 个），全部常驻 | 同 |
 | dispatch | workgroup 1–224 各发一个 token：量化成 MXFP8，给每个目标 rank 发一次整行；每条路由在目标 rank 占一个固定槽位；最后一个 producer 给 8 个 rank 写 done flag | 同。行的存储布局也相同，每条 store 指令 64 个 lane 写连续 1 KB |
 | plan | 每个 workgroup 等 8 个 done flag，读计数，在 LDS 建表 | 同 |
-| GEMM1 | 864 个单元（48 个 m-tile × 18 个 n-tile），按 XCD 分片动态领取；权重预取，LDS DMA 环形流水 | 864 个单元，静态轮转（workgroup c 做 c、c+512）；调用 `naive_gemm.gemm` |
+| GEMM1 | 864 个单元（48 个 m-tile × 18 个 n-tile），按 XCD 分片动态领取；权重预取，LDS DMA 环形流水 | 按完整 M tile 分配给各 XCD，工作组在所属 XCD 的队列里动态领取单元 |
 | GEMM1 → GEMM2 | 每个 m-tile 一个 ready 计数，GEMM2 可以和 GEMM1 尾部重叠 | 八卡路径按 M tile 等待。单卡隔离测试保留全网格 barrier |
-| GEMM2 | 960 个单元（48 × 20），尾声把 BF16 结果行写回源 rank | 八卡路径从本 rank 的共享队列动态领取 960 个单元，写回方式同原 kernel |
+| GEMM2 | 960 个单元（48 × 20），尾声把 BF16 结果行写回源 rank | 继续从同一个 XCD 队列领取，负责和 GEMM1 相同的 M tile，写回方式同原 kernel |
 | combine | 写回落地后取票；最后一张票的 workgroup 给 8 个 rank 写完成 flag；按票序最后 256 个 workgroup 当 reducer，等齐 8 个 flag 后求 top-k 行之和 | 同 |
 
-[tile_rows](naive_mega_moe.py#L228) 把同一专家的路由轮流分配给它的 M tile。每个 tile 最多 32 个有效行时计算 BM32，超过 32 行时计算 BM64。例如，一个专家的 65 行分到两个 tile，分别有 33 和 32 行。两段 GEMM 对同一 tile 选择相同的高度，plan 和 `a2` 仍按每 tile 64 行寻址。
+[tile_rows](naive_mega_moe.py#L231) 把同一专家的路由轮流分配给它的 M tile。每个 tile 最多 32 个有效行时计算 BM32，超过 32 行时计算 BM64。例如，一个专家的 65 行分到两个 tile，分别有 33 和 32 行。两段 GEMM 对同一 tile 选择相同的高度，plan 和 `a2` 仍按每 tile 64 行寻址。
 
 八卡路径中，每个 GEMM1 单元写完 A2 和 scale 后，将对应 M tile 的计数加一。GEMM2 在首次读取 A2 前等该计数达到 `I // G1_COLS`（本例为 18）。其它 M tile 可以继续算 GEMM1。下文早期测量中的全网格 barrier 属于改动前的版本。
 
-每个工作组完成自己的 GEMM1 任务后，由线程 0 在 [claim_g2](naive_mega_moe.py#L456) 中原子递增 `state[ST_G2_HEAD]`，将旧值写到 LDS 的 `word[2]`。四个 wave 同步后用同一个编号计算 `(unit // N2, unit % N2)`。每做完一块就再领一块，编号达到 `num_tiles * N2` 时退出。领取只确定任务归属，读取 A2 前仍需检查就绪计数。单卡隔离测试的两段 GEMM 都保留静态轮转。
+八卡路径中，[每个 XCD 负责一个连续的 M tile 区间](naive_mega_moe.py#L468)。同一 M tile 的所有 N 列都在同一 XCD 上计算。线程 0 在 [claim](naive_mega_moe.py#L356) 中原子递增本 XCD 的队列头，将旧值写入 LDS 的 `word[2]`。首次领取在 plan 开头，之后每做完一块再领一次，复用 plan 和单元末尾的工作组同步来广播编号。
+
+本例每个 XCD 负责 6 个 M tile。队列编号 0–107 对应 GEMM1，108–227 对应 GEMM2，达到 228 时退出。工作组领到 108 后，直接用它进入 GEMM2，减去 108 得到局部编号 0。此时仍须等待目标 M tile 的 18 份写回。GEMM1 发布前保留 `fence_agent_release()`，GEMM2 等待后保留 `fence_agent_acquire()`。单卡隔离测试的两段 GEMM 仍按工作组编号静态轮转。
 
 两段 GEMM 都要求 K 为 256 的正整数倍。每个 K tile 固定处理 256 个元素，包含两个 128-K 的 MFMA 步。
 
@@ -155,7 +157,7 @@ producer 两行是摊到全部 512 个 workgroup 的平均值，224 个 producer
   - naive 把权重放 A、激活放 B，结果 lane l 的 4 个值是激活第 l%16 行、权重第 4g..4g+3 行。
 - `bind_weights` 接收行主序权重，在绑定时按 small_m 的布局预排 W1、W2 和各自的 E8M0 scale。W1 按 gate/up 配对，W2 按相邻的 16 行块配对。W1、W1 scale 和 W2 都用 `sc0 nt`，W2 scale 保持默认缓存策略。
 - **跨 rank 地址**：所有对称张量都用 mori 对称堆分配，每个 rank 上的偏移相同，所以 peer 地址 = 本地地址 + `peer_delta[peer]`。构造时对每个张量都断言过这一点。
-- 生产和取票计数随 launch 累加。拿到最后一张 combine 票的工作组清零 GEMM2 队列头、本次用过的路由计数区和所有已用 M tile 的完成计数。
+- 生产和取票计数随 launch 累加。拿到最后一张 combine 票的工作组清零所有 XCD 队列头、本次用过的路由计数区和所有已用 M tile 的完成计数。
 - **FlyDSL 改写规则**：在运行时 `if` 里给 LDS 或 buffer 下标写值时，被写的对象必须是当前函数的局部变量。所以 `tile_rows` 把三张 LDS 表作为参数传进来，远端 scale 写之前也先把 buffer view 存进局部变量。
 - **所有 workgroup 必须同时驻留**。工作组之间仍有自旋等待，grid 固定为 2 × CU 数。
 
