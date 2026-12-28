@@ -310,15 +310,27 @@ jobs:
         id: sccache
         run: |
           set -euo pipefail
-          enabled=false
+          restore=false
+          compile=false
+          save=false
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            enabled=true
+            restore=true
+            compile=true
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            # Main still does a cold full compile: it does not restore sccache,
+            # but it seeds a cache that PRs can restore.
+            compile=true
+            save=true
           fi
-          echo "enabled=${enabled}" >> "${GITHUB_OUTPUT}"
-          echo "sccache enabled: ${enabled}"
+          {
+            echo "restore=${restore}"
+            echo "compile=${compile}"
+            echo "save=${save}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "sccache restore=${restore} compile=${compile} save=${save}"
 
       - name: Restore sccache
-        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.enabled == 'true' }}
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.restore == 'true' }}
         id: restore_sccache
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -379,7 +391,7 @@ jobs:
             --network=host \
             -e GPU_ARCHS="${GPU_ARCH_LIST}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
-            -e AITER_USE_SCCACHE="${{ steps.sccache.outputs.enabled == 'true' && '1' || '0' }}" \
+            -e AITER_USE_SCCACHE=0 \
             -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
@@ -391,9 +403,6 @@ jobs:
               # The checkout and its submodules belong to the runner user.
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
-              if [ "${AITER_USE_SCCACHE:-0}" = 1 ]; then
-                . .github/scripts/aiter_sccache_env.sh
-              fi
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
               python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
               python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
@@ -437,8 +446,11 @@ jobs:
         run: |
           set -euo pipefail
           use_sccache=0
-          if [ "${{ steps.sccache.outputs.enabled }}" = "true" ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
+          if [ "${{ steps.sccache.outputs.compile }}" = "true" ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
             use_sccache=1
+          fi
+          if [ "${{ steps.sccache.outputs.restore }}" != "true" ] && [ "${use_sccache}" = 1 ]; then
+            rm -rf .aiter-sccache/cache
           fi
           docker run --rm --pull=never \
             --network=host \
@@ -639,7 +651,7 @@ jobs:
           ls -lh aiter_wheels
 
       - name: Inspect sccache before save
-        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.enabled == 'true' }}
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.save == 'true' }}
         run: |
           set -euo pipefail
           if [ ! -d .aiter-sccache ]; then
@@ -652,7 +664,7 @@ jobs:
           find .aiter-sccache \( -type s -o -type p \) -print 2>/dev/null || true
 
       - name: Save sccache
-        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.enabled == 'true' }}
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.save == 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:

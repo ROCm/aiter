@@ -120,6 +120,24 @@ def without_root(data, root):
         value = os.environ.get(env_name)
         if value:
             data = data.replace(os.fsencode(value), marker)
+    # A sccache build routes HIP compiles through ROCm clang with explicit HIP
+    # language flags. The build-input digest names the compiler inputs, not the
+    # cache transport, so normalize the sccache rule back to the canonical hipcc
+    # shape used by main and by non-sccache builds.
+    rocm = os.environ.get("ROCM_PATH") or "/opt/rocm"
+    hipcc = os.fsencode(os.path.join(rocm, "bin", "hipcc"))
+    sccache = rb"(?:@SCCACHE@|@SCCACHE_ROOT@/bin/[^\s]+/sccache)"
+    for clang in (
+        os.path.join(rocm, "bin", "amdclang++"),
+        os.path.join(rocm, "llvm", "bin", "clang++"),
+    ):
+        data = re.sub(sccache + rb" " + re.escape(os.fsencode(clang)), hipcc, data)
+    data = re.sub(rb"(?:^|\s)-x\s+hip(?=\s|$)", b" ", data)
+    data = re.sub(
+        rb"(?:^|\s)" + re.escape(os.fsencode(f"--rocm-path={rocm}")) + rb"(?=\s|$)",
+        b" ",
+        data,
+    )
     return data
 
 

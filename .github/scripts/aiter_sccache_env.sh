@@ -43,7 +43,7 @@ esac
 : "${AITER_SCCACHE_VERSION:=v0.23.0}"
 : "${AITER_SCCACHE_ROOT:=/workspace/.aiter-sccache}"
 : "${SCCACHE_DIR:=${AITER_SCCACHE_ROOT}/cache}"
-: "${SCCACHE_CACHE_SIZE:=8G}"
+: "${SCCACHE_CACHE_SIZE:=2G}"
 
 _aiter_sccache_bin_dir="${AITER_SCCACHE_ROOT}/bin/${AITER_SCCACHE_VERSION}/${_aiter_sccache_target}"
 _aiter_sccache="${_aiter_sccache_bin_dir}/sccache"
