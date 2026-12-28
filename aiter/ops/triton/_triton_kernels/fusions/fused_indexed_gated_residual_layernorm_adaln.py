@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+from bisect import bisect_right
 
 import triton
 import triton.language as tl
@@ -37,27 +38,54 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
 )
 
 
-@functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
-def _select_config(
-    path: str,
-    M: int,
-    N: int,
-    residual_bits: int,
-    broadcast_gate: bool,
-    rms_norm: bool,
-    round_intermediate: bool,
-) -> tuple[dict, dict]:
+def _interval_starts(table: dict, axis: str) -> list[int]:
+    """A GEQ bound starts an interval. A LEQ bound ends one."""
+    starts = {0}
+    for key in table:
+        for part in key.split("."):
+            if part.startswith(f"{axis}_LEQ_"):
+                starts.add(int(part.rsplit("_", 1)[1]) + 1)
+            elif part.startswith(f"{axis}_GEQ_"):
+                starts.add(int(part.rsplit("_", 1)[1]))
+    return sorted(starts)
+
+
+@functools.lru_cache(maxsize=None if USE_LRU_CACHE else 0)
+def _config_index(config_dir: str):
+    """Keep the interval boundaries and cached decisions tied to one JSON table."""
+    path = f"{config_dir}/DEFAULT.json"
     table = load_config_json(path)
-    return table, select_leq_config(
-        table,
-        axes=("N", "M", "RESBITS", "LAYERSCALE", "RMS", "ROUND"),
-        N=N,
-        M=M,
-        RESBITS=residual_bits,
-        LAYERSCALE=broadcast_gate,
-        RMS=rms_norm,
-        ROUND=round_intermediate,
-    )
+    rows = _interval_starts(table, "M")
+    widths = _interval_starts(table, "N")
+
+    @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
+    def select(row, width, residual_bits, broadcast_gate, rms_norm, round_intermediate):
+        # The shared selector gives the same answer anywhere in an interval.
+        return select_leq_config(
+            table,
+            axes=("N", "M", "RESBITS", "LAYERSCALE", "RMS", "ROUND"),
+            N=widths[width - 1],
+            M=rows[row - 1],
+            RESBITS=residual_bits,
+            LAYERSCALE=broadcast_gate,
+            RMS=rms_norm,
+            ROUND=round_intermediate,
+        )
+
+    # Repeated shapes skip both searches. A miss still shares the interval
+    # decision with other shapes, even when the exact-shape cache churns.
+    @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
+    def lookup(M, N, residual_bits, broadcast_gate, rms_norm, round_intermediate):
+        return select(
+            bisect_right(rows, M),
+            bisect_right(widths, N),
+            residual_bits,
+            broadcast_gate,
+            rms_norm,
+            round_intermediate,
+        )
+
+    return path, table, lookup
 
 
 def _get_config(
@@ -76,14 +104,13 @@ def _get_config(
     config_dir = resolve_config_dir(
         "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
     )
-    path = f"{config_dir}/DEFAULT.json"
-    key = (path, M, N, residual_bits, broadcast_gate, rms_norm, round_intermediate)
-    table, config = _select_config(*key)
-    # Respect explicit reloads of the JSON table and keep caller mutations local.
+    path, table, lookup = _config_index(config_dir)
     if USE_LRU_CACHE and table is not load_config_json(path):
-        _select_config.cache_clear()
-        _, config = _select_config(*key)
-    return config.copy()
+        _config_index.cache_clear()
+        _, _, lookup = _config_index(config_dir)
+    return lookup(
+        M, N, residual_bits, broadcast_gate, rms_norm, round_intermediate
+    ).copy()
 
 
 @triton.jit
