@@ -115,6 +115,17 @@ quant_algo = [
 ]
 
 
+def _strided(t):
+    """`t` as a view with a step of 2 over storage that also holds other values."""
+    return torch.stack([t, t.roll(1, 0)], -1).flatten(-2)[..., ::2]
+
+
+def _check_strided(ref, out):
+    """Repeated calls differ in rounding only; a misread input changes whole rows."""
+    err = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
+    assert err < 0.05, f"strided inputs change the output: relative error {err:.3g}"
+
+
 def test_fmoe_ep(
     dtype,
     token,
@@ -258,6 +269,19 @@ def test_fmoe_ep(
         # checkAllclose(ref2, out_b, rtol=0.01, atol=10, msg=msg)
         checkAllclose(ref2, out_ck, rtol=0.01, atol=10, msg="ck check")
 
+        out_strided = fused_moe(
+            input,
+            w1_qt_aiter,
+            w2_qt_aiter,
+            _strided(topk_weights),
+            _strided(topk_ids),
+            _strided(expert_mask),
+            quant_type=aiter.QuantType.No,
+            activation=ActivationType.Silu,
+            doweight_stage1=False,
+        )
+        _check_strided(out_ck, out_strided)
+
     else:
         w1, fc1_scale = pertoken_quant(w1, quant_dtype=quant_dtype)
         w2, fc2_scale = pertoken_quant(w2, quant_dtype=quant_dtype)
@@ -309,6 +333,22 @@ def test_fmoe_ep(
             expert_mask=expert_mask,
             local_expert_hash=local_expert_hash,
         )
+        out_strided = asm_moe(
+            input,
+            w1b,
+            w2b,
+            _strided(topk_weights),
+            _strided(topk_ids),
+            fc1_scale,
+            fc2_scale,
+            fc1_smooth_scale,
+            fc2_smooth_scale,
+            expert_mask=_strided(expert_mask),
+            local_expert_hash=(
+                None if local_expert_hash is None else _strided(local_expert_hash)
+            ),
+        )
+        _check_strided(out_b, out_strided)
 
         def calculateTensorsSize(*args):
             num_btype = 0

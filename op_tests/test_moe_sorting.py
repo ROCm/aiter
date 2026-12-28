@@ -1012,7 +1012,7 @@ def _non_contiguous_views(t):
 
 
 def test_moe_sorting_non_contiguous_inputs():
-    """Strided topk_ids, topk_weights and expert_mask sort as their contiguous copies do."""
+    """Strided topk_ids, topk_weights and expert_mask give the reference sort."""
     gfx = get_gfx_runtime()
     if gfx not in SUPPORTED_GFX:
         aiter.logger.warning("moe_sorting unsupported on %s; skipping", gfx)
@@ -1033,16 +1033,17 @@ def test_moe_sorting_non_contiguous_inputs():
     mask_view = torch.stack([mask, 1 - mask], 1)[:, 0]
     cases["expert_mask"] = (topk_ids, topk_weights, mask_view)
 
-    def sort(sorter, ids, weights, mask):
-        ids, weights, experts, valid, _ = sorter(
-            ids, weights, E, model_dim, dtype, expert_mask=mask
-        )
+    def valid_part(ids, weights, experts, valid):
         rows = valid[0].item()
         ids = ids[:rows]
         # Padding rows (slot == topk) hold no weight.
         weights = weights[:rows].where(ids >> 24 < topk, 0)
         return ids, weights, experts[: rows // BLOCK_SIZE_M], valid
 
+    refs = [
+        valid_part(*run_torch_moe_sorting(topk_ids, topk_weights, E, expert_mask=m))
+        for m in (None, mask)
+    ]
     failures = []
     flags = sorting._USE_CK_MOE_SORTING, sorting._USE_FLYDSL_MOE_SORTING
     try:
@@ -1053,12 +1054,13 @@ def test_moe_sorting_non_contiguous_inputs():
             ("auto", moe_sorting_ck),
         ):
             set_moe_sorting_backend(backend)
-            refs = [sort(sorter, topk_ids, topk_weights, m) for m in (None, mask)]
-            for case, args in cases.items():
-                assert not all(t is None or t.is_contiguous() for t in args), case
-                out = sort(sorter, *args)
-                ref = refs[args[2] is not None]
-                if not all(map(torch.equal, out, ref)):
+            for case, (ids, weights, m) in cases.items():
+                assert not all(
+                    t is None or t.is_contiguous() for t in (ids, weights, m)
+                ), case
+                out = sorter(ids, weights, E, model_dim, dtype, expert_mask=m)
+                ref = refs[m is not None]
+                if not all(map(torch.equal, valid_part(*out[:4]), ref)):
                     failures.append(f"{sorter.__name__}[{backend}] {case}")
     finally:
         sorting._USE_CK_MOE_SORTING, sorting._USE_FLYDSL_MOE_SORTING = flags
