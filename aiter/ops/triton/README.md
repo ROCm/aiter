@@ -212,8 +212,8 @@ With autotuning off, a launch with exactly that shape and at least
 launches use the autotuned kernel. With autotuning on, the rule configs are
 extra candidates.
 
-Gluon MoE A4W4 keys have an optional `xxlarge` bucket, and an entry can hold a
-second config for its small M (`below_m` and `below`). See
+Gluon MoE A8W4 and A4W4 keys have an optional `xxlarge` bucket. An A4W4 entry
+can hold a second config for its small M (`below_m` and `below`). See
 [MOE](configs/AGENTS.md#moe).
 
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
