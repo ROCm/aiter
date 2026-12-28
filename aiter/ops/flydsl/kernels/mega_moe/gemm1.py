@@ -385,7 +385,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False,
     out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
     a_async_lds=False, ascale_packed=False, a_look=False, w_early=False, ascale_wide=False, m_groups=0,
-    w1_gate_up_separated=False, khalf=False, fresh=False, under=None, tile16=False, decode=False,
+    w1_gate_up_separated=False, khalf=False, fresh=False, under=None, tile16=False, decode=False, trim_output=False,
     published_scale_pairs=None):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner.
@@ -458,7 +458,13 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
             published_scale_pairs=published_scale_pairs)
         # fmt: on
 
-    epi = make_epilogue(m_repeat)
+    # A trimmed decode tile never consumes its padding rows. Quantize only
+    # the live 16-row groups, keeping the physical 128-row output stride.
+    if trim_output:
+        assert m_groups and fused_v8 and evec == 8
+        epi = make_epilogue(m_groups, m_groups * 16)
+    else:
+        epi = make_epilogue(m_repeat)
 
     def _decode(flat):
         m_tile = flat // fx.Int32(n_tiles)

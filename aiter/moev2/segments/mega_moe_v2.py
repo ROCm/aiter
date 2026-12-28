@@ -81,6 +81,7 @@ class MegaV2Spec:
             swiglu_limit=float(self.swiglu_limit),
             act=self.act,
             small_m_mtprs=self.small_m_mtprs,
+            combine_wire=self.combine_wire,
         )
 
 

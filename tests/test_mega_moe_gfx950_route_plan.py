@@ -2961,6 +2961,99 @@ def test_v41_ep8_short_decode_exclusions(epr, quant, topk, mtpr, cus):
     assert rt.launch_config(320) == rt.launch_config(LARGE_M_MIN_TOKENS)
 
 
+@pytest.mark.parametrize("epr", (48, 49, 50, 52, 56))
+@pytest.mark.parametrize("wire", ("auto", "fp8", "bf16"))
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_v41_ep8_decode_combine_wire(epr, wire, quant):
+    """Both wires keep the decode schedule. Only blockwise returns need row scales."""
+    moe = _offline_moe(
+        8,
+        epr,
+        5120,
+        2304,
+        topk=6,
+        quant=quant,
+        max_tok_per_rank=1024,
+        swiglu_limit=10.0,
+        combine_wire=wire,
+    )
+    _, _, configs, specs = _large_m_kernels(moe)
+    blockwise = wire != "bf16"
+    assert configs and all(c.gemm1_knobs.decode_shared for c in configs)
+    for g2, combine in specs:
+        spec = dict(g2)
+        assert "decode" in spec and spec["g2_fold"] == 16
+        assert spec["g2_u128"][0] == 2 and spec["g2_u128"][3]
+        assert ("g2_scale_stage" in spec) == blockwise
+        assert dict(combine)["blockwise"] == blockwise
+        if not blockwise:
+            assert spec["p2p_quant_type"] == "none"
+            chunk = 8 if epr == 48 else 6
+            assert (spec["g2_xcd_chunk"], spec["g2_m_group"]) == (chunk, 4 * chunk)
+            assert spec["g2_early"] == (2, 3) and spec["sched_gate"][2] == 0
+            assert configs[0].gemm1.num_dispatch_cu == 8 * ((epr + 7) // 8)
+            front = 143 if epr == 48 else 127
+            assert configs[0].gemm1_knobs.decode_shared[3:5] == (front, 1)
+            assert configs[0].gemm1.num_dispatch_cu + front + 64 < 256
+            for n in (0, 384, 512, 720, 768, 1024):
+                assert moe._large_m.launch_config(n) is configs[0]
+            with pytest.raises(ValueError, match="tokens"):
+                moe._large_m.launch_config(1025)
+            assert spec["comb_inp_nbytes"] == 1024 * 6 * 5120 * 2
+            assert "route_i8" not in spec and "p2p_row_nbytes" not in spec
+
+
+@pytest.mark.parametrize("num_cu", (64, 128))
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_v41_ep8_bf16_wire_on_partition(num_cu, quant):
+    """A smaller grid cannot run the whole-GPU decode schedule or its folded BF16 units."""
+    moe = _offline_moe(
+        8,
+        48,
+        5120,
+        2304,
+        num_cu=num_cu,
+        topk=6,
+        quant=quant,
+        max_tok_per_rank=1024,
+        swiglu_limit=10.0,
+        combine_wire="bf16",
+    )
+    for g2, combine in _large_m_kernels(moe)[-1]:
+        assert not {"decode", "g2_fold", "g2_u128", "g2_scale_stage"}.intersection(
+            dict(g2)
+        )
+        assert not dict(combine)["blockwise"]
+
+
+@pytest.mark.parametrize("epr", (48, 49, 56))
+def test_v41_ep8_a4w4_bf16_wire_cutoff(epr):
+    """combine_wire="bf16" keeps the A4W4 calls of up to 384 rows on the small-input kernel. The A8W4 cutoff stays."""
+
+    def plan(quant, wire, mtpr=1024):
+        moe = _offline_moe(
+            8,
+            epr,
+            5120,
+            2304,
+            topk=6,
+            quant=quant,
+            max_tok_per_rank=mtpr,
+            combine_wire=wire,
+        )
+        return moe._bundle_plan
+
+    bf16 = plan("a4w4", "bf16")
+    for rows in range(1, 1025):
+        capacity = 256 if rows <= 256 else 512
+        expected = (ROUTE_SMALL_M, capacity) if rows <= 384 else (ROUTE_LARGE_M, 1024)
+        assert bf16.route_for(rows) == expected
+    assert plan("a4w4", "auto").route_for(256) == (ROUTE_LARGE_M, 1024)
+    assert plan("a4w4", "fp8") == plan("a4w4", "auto")
+    assert plan("a8w4", "bf16") == plan("a8w4", "auto")
+    assert plan("a4w4", "bf16", 2048) == plan("a4w4", "auto", 2048)
+
+
 def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):
     """An instance whose small-input capacities (none with the norm or separated W1) end below its capacity builds the
     large-input kernel at the layout's first capacity: the kernels an instance of that capacity

@@ -457,7 +457,8 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     Fused-kernel knobs (all off by default):
     ``lean``: lane l reads row (wave + NW l)'s packed id and weight once; each row
-    picks them with readlane (2: lane l also reads that row's peer base).
+    picks them with readlane (2: lane l also reads that row's peer base). Mode 3 reads the same metadata as 2,
+    with each wave sending a contiguous run of BF16 rows to spread stores across the source ranks.
     ``tok_off`` (needs lean 2): byte offset from a peer's combine input to this
     launch's per-token counters; each wave adds one to its rows' tokens there once
     its stores landed.
@@ -605,9 +606,13 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     fx.barrier()
 
+    # Route rows are grouped by source. With lean 3 the waves start BM // NW rows apart
+    # so a pass sends to several peers. The lane-fed metadata follows the same row order.
+    assert lean != 3 or (p2p_quant_type == "none" and tok_off is None and BM % NW == 0)
+    row0 = wave * fx.Int32(BM // NW) if lean == 3 else wave
+    row_step = 1 if lean == 3 else NW
     if const_expr(lean or epi_lean):
-        # Lane l holds row (wave + l * NW)'s packed id and weight.
-        meta_off = (wave + (lane % fx.Int32(BM // NW)) * fx.Int32(NW)) * fx.Int32(4)
+        meta_off = (row0 + (lane % fx.Int32(BM // NW)) * fx.Int32(row_step)) * fx.Int32(4)
         if const_expr(epi_lean):
             # unit_zero == 0 but is opaque per unit, so the address is not hoisted out of the G2 loop and kept live.
             meta_off = meta_off + (n_block_idx < fx.Int32(0)).select(n_block_idx, fx.Int32(0))
@@ -639,9 +644,9 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     def scatter_rows_by_wave(phase=None):
         # phase (merge): 0 stages the pair rows, 1 stores the others.
-        # Wave w scatters rows w, w + NW, ...: one row per store, BN // scatter_vec lanes active.
+        # One row per store, BN // scatter_vec lanes active.
         for row_iter in range_constexpr(BM // NW):
-            row = wave + fx.Int32(row_iter * NW)
+            row = row0 + fx.Int32(row_iter * row_step)
             if const_expr(epi_vec):
                 p = None
                 weight = fx.Int32(rocdl.readlane(T.i32, w_lanes, row_iter)).bitcast(fx.Float32)
