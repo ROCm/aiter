@@ -21,6 +21,7 @@ from aiter.ops.flydsl.kernels.moe_herd_route_psum import (
     build_herd_route_psum_module,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import wave_size_of
+from aiter.test_common import checkAllclose
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires an AMD GPU"
@@ -64,7 +65,8 @@ def test_finalize_on_a_second_gpu():
         with torch.cuda.device(gpu):
             weights, kept = herd_finalize_candidates(values.cuda(), ids.cuda(), 128)
         assert torch.equal(kept.to(ids.device), want_ids), f"cuda:{gpu}"
-        torch.testing.assert_close(weights.to(ids.device), want)
+        err = checkAllclose(want, weights.to(ids.device), rtol=1.3e-6, atol=1e-5)
+        assert err == 0, f"cuda:{gpu}: {err:.2%} of the weights differ"
 
 
 @pytest.mark.parametrize("gfx,wave", [("gfx950", 64), ("gfx1250", 32)])
