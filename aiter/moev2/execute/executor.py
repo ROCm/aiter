@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import kernel_swiglu_limit
 
@@ -300,13 +300,19 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     )
     if not (is_situv2 or is_swiglu_rerouted):
         return None
+    arch = get_gfx_runtime()
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     for bad, why in (
         (
-            get_gfx() not in ("gfx942", "gfx950"),
-            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={get_gfx()!r})",
+            arch not in ("gfx942", "gfx950"),
+            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
         ),
-        (c["bias1"] is not None or c["bias2"] is not None, "per-expert bias"),
+        # The largest biased SwiGLU default tile exceeds gfx942's LDS.
+        (
+            (arch != "gfx950" or is_situv2 or c.gate_mode != GateMode.SEPARATED)
+            and (c["bias1"] is not None or c["bias2"] is not None),
+            "per-expert bias",
+        ),
         (c["expert_mask"] is not None, "expert-parallel masking"),
         (
             not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),
