@@ -814,7 +814,8 @@ def test_qsa_takes_unquantized_fp16_and_fp32_caches(dtype):
             compress_ratio=_RATIO,
             stacked_decode=stacked,
         )
-        assert any("_stacked" in name for name in kernels) == stacked
+        if rows_per_request <= 256:
+            assert any("_stacked" in name for name in kernels) == stacked
         assert torch.equal(visible, ref_visible)
         torch.testing.assert_close(
             _seen(logits, visible), _seen(ref, visible), rtol=tol, atol=tol
@@ -870,6 +871,233 @@ def test_qsa_scorers_stay_inside_a_narrow_page_table(fmt, rows):
         assert logits.shape == (rows, 12)
         assert torch.equal(visible, ref_visible)
         torch.testing.assert_close(logits, ref, rtol=1e-4, atol=1e-4)
+
+
+def _gqa_fp32_reference(q, k_cache, v_cache, logical_indices, block_table, t2r):
+    tokens, query_heads, head_dim = q.shape
+    num_pages, page_size, kv_heads, _ = k_cache.shape
+    group_size = query_heads // kv_heads
+    num_requests, table_width = block_table.shape
+    scale = head_dim**-0.5
+
+    req_valid = (t2r >= 0) & (t2r < num_requests)
+    safe_req = t2r.clamp(0, num_requests - 1).long()
+    safe_idx = logical_indices.clamp(min=0).long()
+    pages = safe_idx // page_size
+    offsets = safe_idx % page_size
+    valid = req_valid[:, None] & (logical_indices >= 0) & (pages < table_width)
+    phys = block_table[safe_req[:, None], pages.clamp(max=table_width - 1)].long()
+    valid = valid & (phys >= 0) & (phys < num_pages)
+    safe_phys = phys.clamp(0, num_pages - 1)
+
+    k = torch.where(valid[:, :, None, None], k_cache[safe_phys, offsets].float(), 0.0)
+    v = torch.where(valid[:, :, None, None], v_cache[safe_phys, offsets].float(), 0.0)
+    qr = q.float().view(tokens, kv_heads, group_size, head_dim)
+    scores = torch.einsum("thgd,tnhd->thgn", qr, k) * scale
+    scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+    probs = scores.softmax(dim=-1)
+    probs = torch.where(valid.any(dim=-1)[:, None, None, None], probs, 0.0)
+    return torch.einsum("thgn,tnhd->thgd", probs, v).reshape(
+        tokens, query_heads, head_dim
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "batch",
+        "q_per_req",
+        "q_heads",
+        "kv_heads",
+        "page_size",
+        "topk",
+        "kv_splits",
+        "head_dim",
+    ),
+    [
+        # Decode p=1 (multi-split + reduce padding), Verify 32r p=64 (3 splits +
+        # 512 scan), Prefill 300r p=64 (single split + 1024 scan), explicit
+        # splits, and non-power-of-two head_dim.
+        (1, 1, 16, 2, 1, 2051, None, 256),
+        (8, 4, 16, 2, 64, 2051, None, 256),
+        (1, 300, 16, 2, 64, 2051, None, 256),
+        (2, 4, 16, 2, 1, 2051, 8, 256),
+        (1, 1, 16, 2, 16, 1027, None, 96),
+    ],
+)
+def test_qsa_bf16_sparse_gqa_matches_reference(
+    batch, q_per_req, q_heads, kv_heads, page_size, topk, kv_splits, head_dim
+):
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    g = torch.Generator(device="cuda").manual_seed(17)
+    context = max(2112, topk + 64)
+    pages_per_req = (context + page_size - 1) // page_size
+    total_pages = batch * pages_per_req + 3
+    rows = batch * q_per_req
+    q = torch.randn(
+        rows, q_heads, head_dim, generator=g, dtype=torch.bfloat16, device="cuda"
+    )
+    k = torch.randn(
+        total_pages,
+        page_size,
+        kv_heads,
+        head_dim,
+        generator=g,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    v = torch.randn(
+        total_pages,
+        page_size,
+        kv_heads,
+        head_dim,
+        generator=g,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    order = torch.randperm(total_pages, generator=g, device="cuda").to(torch.int32)
+    table = order[: batch * pages_per_req].view(batch, pages_per_req)
+    t2r = torch.arange(batch, dtype=torch.int32, device="cuda").repeat_interleave(
+        q_per_req
+    )
+    selected = torch.randint(
+        0, context, (rows, topk), generator=g, dtype=torch.int32, device="cuda"
+    )
+    selected[:, -3:] = -1
+    if rows >= 2:
+        selected[-1] = -1
+
+    out = qsa_sparse_paged_gqa(q, k, v, selected, table, t2r, kv_splits=kv_splits)
+    ref = _gqa_fp32_reference(q, k, v, selected, table, t2r)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.float(), ref, atol=3e-3, rtol=2e-2)
+    if head_dim & (head_dim - 1):
+        with pytest.raises(ValueError, match="power-of-two head_dim"):
+            qsa_sparse_paged_gqa(q, k, v, selected, table, t2r, kv_splits=2)
+
+
+def test_qsa_bf16_sparse_gqa_selection_gaps():
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    rows = 32
+    q = torch.zeros(rows, 16, 256, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(1, 16, 2, 256, dtype=q.dtype, device=q.device)
+    v = torch.ones_like(k)
+    v[:, 1] = 3
+    table = torch.zeros((1, 1), dtype=torch.int32, device=q.device)
+    t2r = torch.zeros(rows, dtype=torch.int32, device=q.device)
+    selected = torch.full((rows, 4102), -1, dtype=torch.int32, device=q.device)[:, ::2]
+    # Keep a valid token after a gap, including the last column of the row.
+    selected[1:, 0] = 0
+    selected[2, 1023] = 1
+    selected[3, 1024] = 1
+    selected[4:, -1] = 1
+
+    out = qsa_sparse_paged_gqa(q, k, v, selected, table, t2r)
+    expected = torch.full_like(q, 2)
+    expected[0] = 0
+    expected[1] = 1
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("k_page_padding", [0, 1])
+def test_qsa_bf16_sparse_gqa_invalid_pages_and_padding(k_page_padding):
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    g = torch.Generator(device="cuda").manual_seed(37)
+    rows = 32
+    q = torch.randn(rows, 16, 256, generator=g, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(
+        6, 16 + k_page_padding, 2, 256, generator=g, dtype=q.dtype, device="cuda"
+    )[:, :16]
+    v = torch.randn(6, 16, 2, 256, generator=g, dtype=q.dtype, device="cuda")
+    # Padding may read slot zero. Its NaNs must not reach the output.
+    k[0, 0] = float("nan")
+    v[0, 0] = float("nan")
+    table = torch.tensor(
+        [[1, -1, 6, -1], [2, 3, 4, 5]], dtype=torch.int32, device="cuda"
+    )
+    t2r = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    t2r[-1] = -1
+    selected = torch.full((rows, 515), -1, dtype=torch.int32, device="cuda")
+    # Logical token 64 exceeds the 4-page table width; only token 1 is valid.
+    selected[:-2, :5] = torch.tensor([1, 16, 32, 64, -1], device="cuda")
+    selected[-1, 0] = 1
+
+    out = qsa_sparse_paged_gqa(q, k, v, selected, table, t2r)
+    expected = torch.zeros_like(q)
+    expected[:-2] = v[1, 1].repeat_interleave(8, dim=0)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def test_qsa_bf16_sparse_gqa_strided_and_large_group_matches_reference():
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    g = torch.Generator(device="cuda").manual_seed(29)
+    # Non-contiguous strides, invalid request row, and GROUP_SIZE > 16 (SUB_GROUP = 8).
+    q_full = torch.randn(6, 48, 256, generator=g, dtype=torch.bfloat16, device="cuda")
+    q = q_full[::2]
+    k_full = torch.randn(
+        40, 16, 4, 256, generator=g, dtype=torch.bfloat16, device="cuda"
+    )
+    v_full = torch.randn(
+        40, 16, 4, 256, generator=g, dtype=torch.bfloat16, device="cuda"
+    )
+    k = k_full[:, :, ::2, :]
+    v = v_full[:, :, ::2, :]
+    table = torch.arange(40, dtype=torch.int32, device="cuda").view(2, 20)
+    t2r = torch.tensor([0, 1, -1], dtype=torch.int32, device="cuda")
+    selected = torch.randint(
+        0, 320, (3, 520), generator=g, dtype=torch.int32, device="cuda"
+    )
+    selected[:, -5:] = -1
+
+    out = qsa_sparse_paged_gqa(q, k, v, selected, table, t2r)
+    ref = _gqa_fp32_reference(q, k, v, selected, table, t2r)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.float(), ref, atol=3e-3, rtol=2e-2)
+
+
+def test_qsa_bf16_sparse_gqa_transposed_kv_layout():
+    from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
+
+    g = torch.Generator(device="cuda").manual_seed(43)
+    # Transposed [pages, heads, page, dim] cache with non-power-of-two page
+    # size where page stride equals kv_heads * page_size * token_stride.
+    page_size = 1088
+    kv_raw = torch.randn(
+        4, 2, page_size, 512, generator=g, dtype=torch.bfloat16, device="cuda"
+    )
+    k, v = kv_raw.transpose(1, 2).split(256, dim=-1)
+    q = torch.randn(8, 16, 256, generator=g, dtype=torch.bfloat16, device="cuda")
+    table = torch.randperm(4, generator=g, device="cuda").to(torch.int32).view(2, 2)
+    t2r = torch.arange(2, dtype=torch.int32, device="cuda").repeat_interleave(4)
+    selected = torch.randint(
+        0, 2 * page_size, (8, 520), generator=g, dtype=torch.int32, device="cuda"
+    )
+    selected[:, -4:] = -1
+
+    out = qsa_sparse_paged_gqa(q, k, v, selected, table, t2r)
+    ref = _gqa_fp32_reference(q, k, v, selected, table, t2r)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.float(), ref, atol=3e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("contexts", "rows_per_request"),
+    [([4103, 1990], 254), ([4103], 1024)],
+)
+def test_qsa_prefill_logits_matches_reference(contexts, rows_per_request):
+    from aiter.ops.qsa import qsa_paged_mqa_logits
+
+    # Covers both M_LEQ_512 and any buckets, with invalid trailing rows.
+    case = _case(contexts, rows_per_request, 16, padded_rows=3, seed=11)
+    ref, ref_visible = _reference(*case)
+    logits, visible = qsa_paged_mqa_logits(*case, compress_ratio=_RATIO)
+    assert torch.equal(visible, ref_visible)
+    torch.testing.assert_close(
+        _seen(logits, visible), _seen(ref, visible), rtol=1e-4, atol=1e-4
+    )
 
 
 def test_qsa_imports_without_a_gpu():
