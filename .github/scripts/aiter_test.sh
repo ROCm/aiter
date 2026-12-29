@@ -5,6 +5,7 @@ MULTIGPU=${MULTIGPU:-FALSE}
 SHARD_TOTAL=${SHARD_TOTAL:-5}
 SHARD_IDX=${SHARD_IDX:-0}
 export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
+AITER_FULL_MATRIX="${AITER_FULL_MATRIX:-${AITER_MOE_2STAGE_FULL_MATRIX:-false}}"
 
 # FlyDSL AOT cache: re-trace every entry a test loads from disk and compare it
 # byte for byte with the cached object, so an input missing from a cache key
@@ -376,7 +377,7 @@ for file in "${sharded_files[@]}"; do
             test_cmd=(timeout 60m python3 "$file")
             ;;
         op_tests/test_moe_2stage.py)
-            if [[ "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
+            if [[ "$AITER_FULL_MATRIX" == "true" ]]; then
                 {
                     echo "Running $file with the FULL MoE CI profile (nightly/on-demand): entire dtype/quant/token/activation sweep"
                 } | tee -a latest_test.log
@@ -390,7 +391,7 @@ for file in "${sharded_files[@]}"; do
             ;;
     esac
     tee_targets=("latest_test.log")
-    if [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]]; then
+    if [[ "$file" == "op_tests/test_moe_2stage.py" && "$AITER_FULL_MATRIX" == "true" ]]; then
         : > full_matrix.log
         tee_targets+=("full_matrix.log")
     fi
@@ -400,7 +401,7 @@ for file in "${sharded_files[@]}"; do
         status="❌ Test failed"
         testFailed=true
         failedFiles+=("$file")
-    elif [[ "$file" == "op_tests/test_moe_2stage.py" && "${AITER_MOE_2STAGE_FULL_MATRIX:-false}" == "true" ]] \
+    elif [[ "$file" == "op_tests/test_moe_2stage.py" && "$AITER_FULL_MATRIX" == "true" ]] \
          && ! python3 .github/scripts/check_moe_2stage_nonstrict_gate.py \
              --log full_matrix.log \
              --allowlist .github/scripts/moe_2stage_known_nonstrict_failures.csv; then

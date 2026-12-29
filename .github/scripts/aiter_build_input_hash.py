@@ -88,7 +88,10 @@ NOT_EXCLUDED = (".github/scripts", "aiter/jit/utils")
 # left out whatever their type, even under NOT_EXCLUDED. Name each script; a
 # new file in .github/scripts is hashed.
 TEST_ONLY = (
+    ".github/aiter-test-selection",
     ".github/scripts/aiter_test.sh",
+    ".github/scripts/select_aiter_tests.py",
+    ".github/scripts/select_aiter_tests_selftest.py",
     ".github/scripts/select_triton_tests.py",
     ".github/scripts/split_tests.sh",
     ".github/scripts/update_split_test_times.py",
