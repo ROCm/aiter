@@ -3,12 +3,16 @@
 """Torch launch wrapper for the gfx1250 BF16/FP16 TDM GEMM."""
 
 import functools
+import json
+from pathlib import Path
 
 import torch
 
 from aiter.utility.graph_alloc import persistent_alloc
 
 from .aot_launch import aot_factory
+
+TUNED_CONFIG = Path(__file__).parent / "configs/gemm/gemm_a16w16_tdm_tuned_gfx1250.json"
 
 
 @aot_factory("gemm_a16w16_tdm_gfx1250")
@@ -89,6 +93,16 @@ def _has_ring_plan(*config):
     return True
 
 
+@functools.cache
+def _tuned_tile(m, n, k, output, ldy):
+    """Tile of the tuned large-M schedule, None if it does not cover the call."""
+    # a residual output is one of four column slices of a wider matrix
+    if m < 7680 or m % 2 or ldy != (4 * n if output == "residual" else n):
+        return None
+    rows = json.loads(TUNED_CONFIG.read_text()).get(f"{n},{k},{output}", ())
+    return next((tuple(r[1:]) for r in rows if m <= r[0]), None)
+
+
 def gemm_a16w16_tdm_ring(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -102,6 +116,7 @@ def gemm_a16w16_tdm_ring(
     phases: int = 1,
     pairs: bool = False,
     add_residual: bool = False,
+    tuned: bool = False,
 ) -> torch.Tensor | None:
     """Y[M,N] = X[M,K] @ W[N,K]^T (Y += with ``add_residual``), or None if the
     call does not fit the kernel.
@@ -115,6 +130,9 @@ def gemm_a16w16_tdm_ring(
     keeps a part of X in registers and streams W, split_k workgroups of a cluster
     share K and add up their FP32 sums, with ``pairs`` two waves share their rows
     and split K once more. It needs an unpadded output.
+
+    ``tuned`` takes the schedule and the tile of the tuned config instead, for the
+    shapes and the M that it lists. Other calls run as without it.
     """
     import flydsl.expr as fx
 
@@ -165,6 +183,12 @@ def gemm_a16w16_tdm_ring(
         or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
     ):
         return None
+    if tuned:
+        output = "residual" if add_residual else "f32" if size == 4 else "bf16"
+        tile = _tuned_tile(m, n, k, output, ldy) if split_k == 1 else None
+        tuned = tile is not None
+        if tuned:
+            tile_m, tile_n, cluster_m, cluster_n = tile
     # Even padded rows form i32 offsets before the buffer bounds check.
     # Keep every tile in range and every RING_DROP plus local offset below 2^32.
     span_m, span_n = tile_m * cluster_m, tile_n * cluster_n
@@ -205,9 +229,9 @@ def gemm_a16w16_tdm_ring(
             )
         return y
     tile = (tile_m, tile_n, cluster_m, cluster_n)
-    if not _has_ring_plan(n, k, *tile, size, add_residual, ldy):
+    if not _has_ring_plan(n, k, *tile, size, add_residual, ldy, False, tuned):
         return None
-    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy)
+    config = (n, k, *tile, dtype is torch.float32, add_residual, ldy, tuned)
     with torch.cuda.device(x.device):
         _run_compiled(
             _tdm_ring_launcher.lazy(x.device, *config),

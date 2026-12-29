@@ -738,6 +738,7 @@ def test_gemm_tdm():
     table serves. The output lies between two guard rows, and a second launch must
     repeat the first.
     """
+    from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm_ring
     from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
     from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
@@ -787,6 +788,28 @@ def test_gemm_tdm():
                     d.abs().max() <= 0.6 and d.mean().abs() <= 0.05
                 ), f"{case}: BF16 rounding off by {rounding} ulp"
             rows.append({"case": case, "err": err})
+
+    # The tuned large-M schedule must give the same bits as the default one
+    for n, k, dtype, residual in (
+        (12448, 7168, bf16, False),
+        (3072, 7168, bf16, False),
+        (896, 7168, fp32, False),
+        (1792, 3584, bf16, True),
+    ):
+        w = torch.randn(n, k, dtype=bf16, device="cuda") * 0.05
+        for m in (7680, 7722, 7744):
+            x = torch.randn(m, k, dtype=bf16, device="cuda")
+            wide = torch.randn(m, 4 * n if residual else n, device="cuda").to(dtype)
+            outs = [wide.clone(), wide.clone()]
+            for tuned, out in enumerate(outs):
+                y = out[:, n : 2 * n] if residual else out
+                tile = (128, 224, 4, 4)
+                done = gemm_a16w16_tdm_ring(
+                    x, w, y, dtype, *tile, add_residual=residual, tuned=bool(tuned)
+                )
+                assert done is not None, (n, k, m, tuned)
+            case = f"tuned N={n} K={k} M={m} {dtype}"
+            rows.append({"case": case, "err": int(not torch.equal(*outs))})
     assert all(r["err"] == 0 for r in rows), rows
     return rows
 
