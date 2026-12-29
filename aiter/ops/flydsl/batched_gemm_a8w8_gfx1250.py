@@ -493,17 +493,18 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     if n % tn or k % tk or k < 512:
         return None
     k_tiles = k // tk
+    ctas = b * (-(-m // tm)) * (n // tn)
+    num_cu = get_cu_num() or 256
     if n % (tn * _BMM_MX32_COMPUTE_CN) == 0:
-        # Both cover four K tiles. Pair loads for short K, then prefer four
-        # independently refillable slots once the steady loop dominates.
-        nb = 4 if k_tiles >= 32 else 2
+        # Both stage four K tiles. Keep paired loads for short K or a grid
+        # that fits in one CTA per CU. Larger long-K grids refill independently.
+        nb = 4 if k_tiles >= 32 and ctas > num_cu else 2
         if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
             return None
         return _bmm_mx32_compute_name(nb, 1, _BMM_MX32_COMPUTE_CN)
     if compute_kernel_k_tiles_class(k_tiles) == 0:
         return None
-    num_cu = get_cu_num() or 256
-    if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
+    if not _bmm_grid_wave_ok(ctas, num_cu):
         return None
     nb = 4
     if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
