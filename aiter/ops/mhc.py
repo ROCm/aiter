@@ -374,8 +374,8 @@ def _mhc_pre_deterministic_splitk(hc_hidden_size: int) -> tuple[int, int]:
         ):
             return splitk, tile_k
     raise NotImplementedError(
-        f"mhc_pre(deterministic=True): hc_mult * hidden ({hc_hidden_size}) is not a "
-        f"multiple of {tile_k}"
+        f"mhc_pre(deterministic=True): hc_mult * hidden ({hc_hidden_size}) must be a "
+        f"multiple of {tile_k} and at least {tile_k * prefetch_stages}"
     )
 
 
@@ -889,6 +889,11 @@ def mhc_pre(
                 + ", ".join(unsupported)
             )
         selected_splitk, selected_tile_k = _mhc_pre_deterministic_splitk(hc_hidden_size)
+        # The kernel addresses the split-K partials with a 32-bit byte size.
+        if selected_splitk * m * ((hc_mult3 + 31) // 32 * 32) * 4 >= 2**32:
+            raise NotImplementedError(
+                f"mhc_pre(deterministic=True): {m} tokens in one call; split the call"
+            )
     elif large_m_splitk:
         selected_splitk, selected_tile_k = get_mhc_pre_splitk_large_m(
             m, hc_hidden_size, w_preshuffle_bf16=packed_config
