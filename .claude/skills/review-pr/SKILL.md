@@ -844,8 +844,8 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
 
 <!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown} -->
 ```
-A finding of a process rule (rules.json `process`, triage's: for aiter K1, K4, K5, K13,
-E4, P* and HK*) asks for evidence, a test, a label or PR text, not a fix of the code: it
+A finding of a process rule (rules.json `process`, triage's: for aiter K1, K4, K5,
+E4, P* and HK*; a test CI never runs, K13, is a finding of its own) asks for evidence, a test, a label or PR text, not a fix of the code: it
 is a before-merge item, listed one line each under the findings and in full in the
 collapsed block, new and still open alike, and the Review line counts the items apart
 from the Important findings. It decides the verdict as its severity does (a 🔴 one

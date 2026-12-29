@@ -523,7 +523,7 @@ def test_skill_md_tier_table_has_a_row_for_each_tier_path_and_no_other(tier, pat
         ("K1", True),
         ("K4", True),
         ("K5", True),
-        ("K13", True),
+        ("K13", False),
         ("E4", True),
         ("P3", True),
         ("HK12b", True),

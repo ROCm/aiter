@@ -307,10 +307,11 @@ def depth(files, facts):
 
 
 # The process rules: what a finding of one asks for is evidence, a test, a label or PR
-# text, not a fix of the code -- PR text (K1), a test that guards nothing (K4, K13), the
+# text, not a fix of the code -- PR text (K1), a test that guards nothing (K4), the
 # evidence (K5), a downstream label (E4), performance evidence (P*) and housekeeping
 # (HK*). The card lists their findings as before-merge items (rules.json `process`).
-PROCESS_RULES = frozenset({"K1", "K4", "K5", "K13", "E4"})
+# A test CI never runs (K13) is no such ask: the PR's own test checks nothing.
+PROCESS_RULES = frozenset({"K1", "K4", "K5", "E4"})
 PROCESS_FAMILIES = re.compile(r"(?:P|HK)\d+b?")
 
 
