@@ -361,10 +361,6 @@ def build_ns32_api(device, quantize=False, has_post=True):
         exp_input = (lane < 16).select(logit - peak, -logit)
         exponential = _exp(exp_input)
         sigmoid = _rcp(exponential + fx.Float32(1.0))
-        if (lane >= 16) & (lane < 20):
-            next_pre[row * 4 + lane - 16] = sigmoid + pre_eps
-        if (lane >= 20) & (lane < 24):
-            post[row * 4 + lane - 20] = sigmoid * multiplier
         value = exponential
         total = value + value.shuffle_xor(1, 32)
         total = total + total.shuffle_xor(2, 32)
@@ -393,6 +389,13 @@ def build_ns32_api(device, quantize=False, has_post=True):
         total = value + value.shuffle_xor(7, 32)
         total = total + total.shuffle_xor(15, 32)
         value = value * _rcp(total + sink_eps)
+        # Native gates publish after the complete Sinkhorn calculation.
+        # These three outputs are disjoint and have no reader until
+        # the complete kernel finishes; keep their waits off the loop.
+        if (lane >= 16) & (lane < 20):
+            next_pre[row * 4 + lane - 16] = sigmoid + pre_eps
+        if (lane >= 20) & (lane < 24):
+            post[row * 4 + lane - 20] = sigmoid * multiplier
         if lane < 16:
             combination[row * 16 + logical] = value
 
