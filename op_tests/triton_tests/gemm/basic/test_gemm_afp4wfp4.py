@@ -20,6 +20,7 @@ from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.types import str_to_torch_dtype
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
@@ -535,3 +536,120 @@ def test_gemm_mxfp4_preshuffled_gfx1250(
     )
 
     triton.testing.assert_close(torch_out, triton_out)
+
+
+# gfx950 Gluon preshuffled ping-pong kernel (gemm_afp4wfp4_preshuffle with
+# backend="gluon" and kernel_type "compute_bound"). N is a multiple of 16. The
+# shapes have partial M and N tiles, one K step and odd numbers of K steps.
+PRESHUFFLE_PINGPONG_SHAPES = [
+    (32, 16, 512),
+    (32, 48, 768),
+    (48, 304, 2816),
+    (128, 3072, 1536),
+    (256, 256, 256),
+    (256, 256, 1280),
+    (272, 528, 1024),
+    (300, 512, 512),
+    (512, 768, 1024),
+    (2048, 1040, 2048),
+]
+
+
+def _preshuffle_inputs(M, N, K):
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("The ping-pong kernel needs gfx950.")
+    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps, _, _ = generate_gemm_afp4wfp4_inputs(
+        M,
+        N,
+        K,
+        torch.bfloat16,
+        output=False,
+        shuffle_weight_fg=True,
+        shuffle_scales_fg=True,
+    )
+    return x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps
+
+
+def _pingpong_config(M, N, K):
+    # The gluon config of these shapes selects the triton kernel, so set
+    # kernel_type "compute_bound".
+    config, _ = get_gemm_config("GEMM-AFP4WFP4_PRESHUFFLED", M, N, K, backend="gluon")
+    return dict(config, kernel_type="compute_bound")
+
+
+@pytest.mark.parametrize("M, N, K", PRESHUFFLE_PINGPONG_SHAPES)
+def test_gemm_afp4wfp4_preshuffle_gluon_pingpong(M, N, K):
+    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
+    # y is a view with padded rows and row stride. The NaN pad must stay.
+    expected = torch.full(
+        (M + 16, N + 16), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    expected[:M, :N] = run_torch(x, w, x_scales, w_scales, torch.bfloat16)
+    y_pad = torch.full_like(expected, float("nan"))
+
+    gemm_afp4wfp4_preshuffle(
+        x,
+        w_ps,
+        xs_ps,
+        ws_ps,
+        torch.bfloat16,
+        y_pad[:M, :N],
+        config=_pingpong_config(M, N, K),
+        backend="gluon",
+    )
+
+    torch.testing.assert_close(y_pad, expected, atol=1e-2, rtol=0, equal_nan=True)
+
+
+def test_gemm_afp4wfp4_preshuffle_gluon_pingpong_padded_inputs():
+    # Pad bytes after each row of x, w and the scales, and scale rows past M and
+    # N. The pad is 0xFF (-6.0 in E2M1, NaN in E8M0) and must not change the output.
+    M, N, K = 300, 528, 1280  # partial M and N tiles, 5 K steps
+    x, w, w_ps, x_scales, w_scales, _, _ = _preshuffle_inputs(M, N, K)
+
+    def padded_rows(t):  # a view of t with 16 pad bytes after each row
+        rows, cols = t.shape
+        buf = torch.full((rows, cols + 16), 0xFF, dtype=torch.uint8, device="cuda")
+        buf[:, :cols] = t
+        return buf[:, :cols]
+
+    def shuffled_scales(scales):  # shuffle_scale of the scales with pad rows
+        rows = scales.shape[0]
+        buf = torch.full(
+            ((rows + 255) // 256 * 256, K // 32),
+            0xFF,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        buf[:rows] = scales
+        shuffled = shuffle_scale(buf)
+        return padded_rows(shuffled.view(-1, shuffled.shape[1] * 32))
+
+    out = gemm_afp4wfp4_preshuffle(
+        padded_rows(x),
+        padded_rows(w_ps),
+        shuffled_scales(x_scales),
+        shuffled_scales(w_scales),
+        torch.bfloat16,
+        config=_pingpong_config(M, N, K),
+        backend="gluon",
+    )
+
+    torch.testing.assert_close(
+        out, run_torch(x, w, x_scales, w_scales, torch.bfloat16), atol=1e-2, rtol=0
+    )
+
+
+@pytest.mark.parametrize("M, N, K", [(2048, 4096, 8192), (4096, 4096, 8192)])
+def test_gemm_afp4wfp4_preshuffle_gluon_tuned(M, N, K):
+    # The tuned gfx950 gluon configs select the kernel: triton for M = 2048 and
+    # ping-pong for M = 4096.
+    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
+
+    out = gemm_afp4wfp4_preshuffle(
+        x, w_ps, xs_ps, ws_ps, torch.bfloat16, backend="gluon"
+    )
+
+    torch.testing.assert_close(
+        out, run_torch(x, w, x_scales, w_scales, torch.bfloat16), atol=1e-2, rtol=0
+    )
