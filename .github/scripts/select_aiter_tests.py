@@ -67,11 +67,12 @@ def read_list(path: Path) -> list[str]:
 
 
 def discover_aiter_tests() -> list[str]:
-    files = {p.relative_to(ROOT).as_posix() for p in (ROOT / "op_tests").glob("test_*.py")}
+    files = {
+        p.relative_to(ROOT).as_posix() for p in (ROOT / "op_tests").glob("test_*.py")
+    }
     files.update(EXPLICIT_AITER_FILES)
     files.update(
-        p.relative_to(ROOT).as_posix()
-        for p in (ROOT / "tests").glob("test_moev2_*.py")
+        p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").glob("test_moev2_*.py")
     )
     files.update(
         p.relative_to(ROOT).as_posix()
@@ -107,7 +108,11 @@ def parse_p1_manifest(path: Path) -> list[dict[str, object]]:
 
 
 def matches(path: str, pattern: str) -> bool:
-    return fnmatch.fnmatchcase(path, pattern)
+    # fnmatch treats slashes literally. Allow **/ to consume zero directories
+    # as well, while preserving existing cross-directory wildcard matches.
+    return fnmatch.fnmatchcase(path, pattern) or (
+        "**/" in pattern and matches(path, pattern.replace("**/", "", 1))
+    )
 
 
 def fail_closed(changed_files: list[str]) -> bool:
@@ -118,7 +123,9 @@ def fail_closed(changed_files: list[str]) -> bool:
     )
 
 
-def select_tests(all_tests: set[str], changed_files: list[str], full_matrix: bool) -> tuple[list[str], str]:
+def select_tests(
+    all_tests: set[str], changed_files: list[str], full_matrix: bool
+) -> tuple[list[str], str]:
     p0 = set(read_list(P0_FILE))
     p1_records = parse_p1_manifest(P1_FILE)
     p1_files = {str(record["file"]) for record in p1_records}
@@ -151,7 +158,9 @@ def select_tests(all_tests: set[str], changed_files: list[str], full_matrix: boo
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--all", action="store_true", help="select the full Standard suite")
+    parser.add_argument(
+        "--all", action="store_true", help="select the full Standard suite"
+    )
     parser.add_argument(
         "--changed-files",
         default="",

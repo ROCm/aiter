@@ -145,7 +145,7 @@ jobs:
 
           for file in "${changed_files[@]}"; do
             case "${file}" in
-              .github/workflows/aiter-test.yaml)
+              .github/workflows/aiter-test.yaml|.github/workflows/ci-config.yaml)
                 run_tests=true
                 reason=matching_changed_files
                 break
