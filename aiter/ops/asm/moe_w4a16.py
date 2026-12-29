@@ -208,6 +208,7 @@ _aux_f16 = functools.partial(_launch, "moe_w4a16_aux_f16.co")
 
 def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
     m, e, n = x.shape[0], w1.shape[0], 2 * w2.shape[2]
+    device = x.device
     want = [(t, (m, _HIDDEN), torch.bfloat16) for t in (x, out)]
     for w, s, rows, cols in (
         (w1, w1_scale, 2 * n, _HIDDEN),
@@ -218,7 +219,7 @@ def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
     ok = all(
         t.shape == shape
         and t.dtype == dtype
-        and t.device == x.device
+        and t.device == device
         and t.is_contiguous()
         and t.data_ptr() % 4 == 0
         for t, shape, dtype in want
@@ -226,7 +227,7 @@ def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
     ok &= ids.shape == gates.shape == (m, _TOPK)
     ok &= (e,) == (_EXPERTS,) if expert_map is None else expert_map.shape == (_EXPERTS,)
     for t in (gates, ids, expert_map):
-        ok &= t is None or t.device == x.device
+        ok &= t is None or t.device == device
     if not (ok and moe_w4a16_supports(_HIDDEN, n, _TOPK, _EXPERTS, 10.0)):
         raise ValueError("moe_w4a16: operand shape, dtype or layout not supported")
 
