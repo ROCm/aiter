@@ -13,7 +13,9 @@ the same launch also writes physical slot ids instead of logical expert ids and
 can count them; the selection, its order and the weights stay bit for bit
 those of the unplaced kernel, and so of HIP."""
 
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
@@ -24,6 +26,8 @@ from .kernels.topk.sqrtsoftplus_topk import (
     build_sqrtsoftplus_topk_module,
 )
 from .kernels.topk.topk_launch import _launcher_on
+
+_V41_WAVE32 = os.getenv("AITER_V41_FLYDSL_TOPK", "0") == "1"
 
 
 def _plain_tensors(tensors) -> bool:
@@ -98,7 +102,27 @@ def sqrtsoftplus_topk_supported(
         or not num_valid_rows.is_contiguous()
     ):
         return False
-    return get_gfx_runtime() == "gfx950"
+    arch = get_gfx_runtime()
+    return arch == "gfx950" or (
+        _V41_WAVE32 and arch == "gfx1250" and (experts, topk) == (384, 6)
+    )
+
+
+@lru_cache(maxsize=1024)
+def _router_launcher(device, experts, topk, rows, has_valid, renorm):
+    # Cache only metadata and the per-device launcher, never tensors or scratch.
+    wave32 = get_gfx_runtime() == "gfx1250"
+    launcher = build_sqrtsoftplus_topk_module(
+        experts,
+        topk,
+        has_valid,
+        renorm,
+        wave32=wave32,
+        waves_per_block=(
+            4 if wave32 and (experts, topk) == (384, 6) and rows >= 256 else 1
+        ),
+    )
+    return _launcher_on(launcher, device)
 
 
 @dataclass(frozen=True)
@@ -149,6 +173,9 @@ def placement_tables_supported(
     contiguous, plain (``_plain_tensors``) and on its device; ``record_on``
     (>= 1 element) with ``load``; ``dp_size`` / ``dp_rank`` Python ints with
     0 <= dp_rank < dp_size < 2**31. Metadata only, nothing is read."""
+    if gating_output.is_cuda and get_gfx_runtime() == "gfx1250":
+        # Only the plain wave32 router is supported; keep placement on gfx950.
+        return False
     tables = (dispatch, replica_count, replicas)
     if load is not None:
         tables += (load, record_on)
@@ -253,13 +280,11 @@ def sqrtsoftplus_topk(
         return
     rows, experts = gating_output.shape
     topk = topk_indices.shape[1]
-    launcher = build_sqrtsoftplus_topk_module(
-        experts, topk, num_valid_rows is not None, bool(need_renorm)
+    exe = _router_launcher(
+        device, experts, topk, rows, num_valid_rows is not None, bool(need_renorm)
     )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
-    # One launcher a GPU: a FlyDSL build is loaded on the GPU that first ran it.
-    exe = _launcher_on(launcher, device)
     _run_compiled(
         exe,
         gating_output.data_ptr(),

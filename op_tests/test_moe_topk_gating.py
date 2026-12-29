@@ -1193,14 +1193,24 @@ _FLYDSL_SQRTSOFTPLUS_SCALES = (
 )
 
 
-def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device):
+def _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device, num_tokens):
     from aiter.ops.flydsl.kernels.topk.sqrtsoftplus_topk import (
         build_sqrtsoftplus_topk_module,
     )
     from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
     exe = _launcher_on(
-        build_sqrtsoftplus_topk_module(num_experts, topk, False, renorm), device
+        build_sqrtsoftplus_topk_module(
+            num_experts,
+            topk,
+            False,
+            renorm,
+            wave32=get_gfx_runtime() == "gfx1250",
+            waves_per_block=(
+                4 if get_gfx_runtime() == "gfx1250" and num_tokens >= 256 else 1
+            ),
+        ),
+        device,
     )
     return exe, getattr(exe, "_cf", None), len(getattr(exe, "_mem_cache", {}))
 
@@ -1233,7 +1243,9 @@ def bench_topk_gating_flydsl_sqrtsoftplus_scale(num_experts, topk, num_tokens, r
         )
         bad += not torch.equal(i_fly, i_hip)
         bad += not torch.equal(w_fly.view(torch.int32), w_hip.view(torch.int32))
-        exe, cf, n_mem = _flydsl_sqrtsoftplus_build(num_experts, topk, renorm, device)
+        exe, cf, n_mem = _flydsl_sqrtsoftplus_build(
+            num_experts, topk, renorm, device, num_tokens
+        )
         builds.add((id(exe), id(cf), n_mem))
     return {
         "E": num_experts,
@@ -2285,18 +2297,24 @@ def main():
             print(errors.to_string(index=False))
             failed_sections.append("unaligned")
 
-    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit (gfx950 only) --------
-    # Fixed shapes: the two router geometries the FlyDSL kernel serves.
+    # gfx1250 serves 384/top-6, including a ragged four-wave workgroup.
+    flydsl_plain_shapes = (
+        ((384, 6),) if arch == "gfx1250" else _FLYDSL_SQRTSOFTPLUS_SHAPES
+    )
+    flydsl_plain_tokens = _FLYDSL_SQRTSOFTPLUS_TOKENS + (
+        (257,) if arch == "gfx1250" else ()
+    )
+    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit ---------------------
     if "flydsl-sqrtsoftplus" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus needs gfx950")
+        if arch not in ("gfx950", "gfx1250"):
+            print("SKIP: flydsl-sqrtsoftplus needs gfx950 or gfx1250")
         else:
             df = pd.DataFrame(
                 [
                     bench_topk_gating_flydsl_sqrtsoftplus(E, k, T, kind)
                     for (E, k), T, kind in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
-                        _FLYDSL_SQRTSOFTPLUS_TOKENS,
+                        flydsl_plain_shapes,
+                        flydsl_plain_tokens,
                         ("random", "ties", "special"),
                     )
                 ]
@@ -2313,14 +2331,14 @@ def main():
 
     # -- FlyDSL sqrtsoftplus router: special routed_scaling_factor, one build --
     if "flydsl-sqrtsoftplus-scale" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950")
+        if arch not in ("gfx950", "gfx1250"):
+            print("SKIP: flydsl-sqrtsoftplus-scale needs gfx950 or gfx1250")
         else:
             df = pd.DataFrame(
                 [
                     bench_topk_gating_flydsl_sqrtsoftplus_scale(E, k, T, renorm)
                     for (E, k), T, renorm in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 18, 256), (True, False)
+                        flydsl_plain_shapes, (1, 18, 256), (True, False)
                     )
                 ]
             )

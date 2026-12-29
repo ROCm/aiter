@@ -10,6 +10,7 @@ from torch import Tensor, nn
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import (
     assertAllclose,
     benchmark,
@@ -659,274 +660,417 @@ def test_scaled_silu_and_mul_mixed_dtype(m, n, input_dtype, output_dtype):
     return ret
 
 
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawTextHelpFormatter,
-    description="config input of test",
-)
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=dtypes.str2Dtype,
-    choices=[dtypes.d_dtypes["fp16"], dtypes.d_dtypes["bf16"]],
-    nargs="*",
-    metavar="{fp16, bf16}",
-    default="fp16, bf16",
-    help="""Data type.
-    e.g.: -d bf16""",
-)
-parser.add_argument(
-    "-m",
-    type=int,
-    nargs="*",
-    choices=[1, 32, 64, 128, 256, 512, 1024, 4096, 8192, 163840],
-    default=[1, 32, 64, 128, 256, 512, 1024, 4096, 8192, 163840],
-    help="""M of mnk.
-    e.g.: -m 32""",
-)
-parser.add_argument(
-    "-n",
-    type=int,
-    nargs="*",
-    choices=[1024, 4096, 6400, 8192],
-    default=[1024, 4096, 6400, 8192],
-    help="""N of mnk.
-    e.g.: -n 1024""",
-)
+def test_flydsl_silu_graph():
+    """Replay higher-rank BF16 inputs and HIP fallback cases on fresh data."""
+    from aiter.ops import activation
 
-args = parser.parse_args()
+    for dtype, width, shape in [
+        (torch.bfloat16, 2304, (3, 5)),
+        (torch.bfloat16, 14, (3, 5)),
+        (torch.half, 64, (3, 5)),
+        (torch.bfloat16, 576, (8, 8)),
+        (torch.bfloat16, 576, (5, 13)),
+    ]:
+        inputs = torch.randn(*shape, width * 2, device="cuda", dtype=dtype)
+        guarded = torch.full(
+            (inputs.numel() // 2 + 32,), -31, device="cuda", dtype=dtype
+        )
+        out = guarded[16:-16].view(*shape, width)
+        reference = torch.empty_like(out)
+        aiter.silu_and_mul(out, inputs, 10.0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            aiter.silu_and_mul(out, inputs, 10.0)
+        inputs.normal_()
+        out.fill_(float("nan"))
+        graph.replay()
+        activation._hip_silu_and_mul(reference, inputs, 10.0)
+        torch.testing.assert_close(out, reference, rtol=0, atol=0)
+        assert (guarded[:16] == -31).all() and (guarded[-16:] == -31).all()
 
-test_scaled_silu_and_mul_edge_cases()
 
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            ret = test_scaled_silu_and_mul(m, n, dtype)
-            df.append(ret)
-df = pd.DataFrame(df)
-df = df[
-    ["M", "N", "input_dtype", "output_dtype", "us", "TB/s", "RD TB/s", "WR TB/s", "err"]
-]
-df_md = df.to_markdown(index=False)
-aiter.logger.info("scaled_silu_and_mul summary (markdown):\n%s", df_md)
+def test_flydsl_silu_device():
+    """Reuse one shape on two GPUs and replay on cuda:1 with cuda:0 current."""
+    from unittest import mock
 
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            ret = test_silu_and_mul(m, n, dtype)
-            df.append(ret)
-# Add fp32 input with fp16/bf16 output (bandwidth optimization)
-for output_dtype in [torch.float16, torch.bfloat16]:
-    for m in args.m:
-        for n in args.n:
-            ret = test_silu_and_mul(m, n, torch.float32, output_dtype=output_dtype)
-            df.append(ret)
-df = pd.DataFrame(df)
-df = df[
-    [
-        "M",
-        "N",
-        "input_dtype",
-        "output_dtype",
-        "us",
-        "TB/s",
-        "RD TB/s",
-        "WR TB/s",
-        "err",
-        "round_bias",
-    ]
-]
+    from aiter.ops import activation
+    from aiter.ops.flydsl.activation import _silu_launcher
 
-df_md = df.to_markdown(index=False)
-aiter.logger.info("silu_and_mul summary (markdown):\n%s", df_md)
+    if get_gfx_runtime() != "gfx1250" or torch.cuda.device_count() < 2:
+        aiter.logger.info("FlyDSL SiLU device check needs two gfx1250 GPUs")
+        return
+    with torch.cuda.device(0):
+        for index in (0, 1):
+            with torch.cuda.device(index):
+                inputs = torch.randn(65, 1152, device="cuda", dtype=torch.bfloat16)
+                out = torch.full(
+                    (65, 576), float("nan"), device=inputs.device, dtype=inputs.dtype
+                )
+                reference = torch.empty_like(out)
+                activation._hip_silu_and_mul(reference, inputs, 10.0)
+            with mock.patch.object(
+                activation, "_hip_silu_and_mul", side_effect=AssertionError
+            ):
+                aiter.silu_and_mul(out, inputs, 10.0)
+            torch.testing.assert_close(out, reference, atol=0, rtol=0)
+            assert torch.cuda.current_device() == 0
+        assert _silu_launcher(
+            torch.device("cuda", 0), 576, 10.0, 1
+        ) is not _silu_launcher(torch.device("cuda", 1), 576, 10.0, 1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.device(1), torch.cuda.graph(graph):
+            aiter.silu_and_mul(out, inputs, 10.0)
+        for _ in range(2):
+            inputs.normal_()
+            out.fill_(float("nan"))
+            graph.replay()
+            with torch.cuda.device(1):
+                activation._hip_silu_and_mul(reference, inputs, 10.0)
+            torch.testing.assert_close(out, reference, atol=0, rtol=0)
+            assert torch.cuda.current_device() == 0
+        graph.reset()
 
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            ret = test_silu_and_mul(m, n, dtype, limit=10.0)
-            df.append(ret)
-df = pd.DataFrame(df)
-df = df[
-    [
-        "M",
-        "N",
-        "input_dtype",
-        "output_dtype",
-        "limit",
-        "us",
-        "TB/s",
-        "RD TB/s",
-        "WR TB/s",
-        "err",
-        "round_bias",
-    ]
-]
-df_md = df.to_markdown(index=False)
-aiter.logger.info("silu_and_mul with limit=10.0 summary (markdown):\n%s", df_md)
 
-quant_cols = [
-    "M",
-    "N",
-    "input_dtype",
-    "output_dtype",
-    "group_size",
-    "us",
-    "TB/s",
-    "RD TB/s",
-    "WR TB/s",
-    "err_hip",
-    "err_scale",
-    "scale_max_abs_diff",
-    "scale_mismatch_ratio",
-]
+@benchmark()
+def test_flydsl_silu_and_mul(rows, width, limit):
+    """Compare the public split-row path with HIP and an FP32 torch reference."""
+    from aiter.ops import activation
+    from aiter.ops.flydsl.activation import _silu_launcher
 
-# silu_and_mul_quant with fp8 (group_size=64, 128)
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            for gs in [64, 128]:
-                d = n // 2
-                if d >= gs and d % gs == 0:
-                    ret = test_silu_and_mul_quant(m, n, dtype, group_size=gs)
-                    df.append(ret)
-if df:
-    df = pd.DataFrame(df)
-    df = df[quant_cols]
-    df_md = df.to_markdown(index=False)
-    aiter.logger.info("silu_and_mul_quant (fp8) summary (markdown):\n%s", df_md)
+    inputs = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16) * 6
+    gate, up = inputs.float().chunk(2, dim=-1)
+    if limit:
+        gate = gate.clamp_max(limit).bfloat16().float()
+        up = up.clamp(-limit, limit)
+    reference = (F.silu(gate) * up).bfloat16()
+    candidates = {"hip": activation._hip_silu_and_mul, "flydsl": aiter.silu_and_mul}
+    results = {}
+    outputs = {}
+    hits = _silu_launcher.cache_info().hits
+    for name, candidate in candidates.items():
+        out = torch.empty_like(reference)
+        outputs[name] = out
+        _, elapsed = run_perftest(candidate, out, inputs, limit)
+        torch.testing.assert_close(out, reference, rtol=0.01, atol=1e-6)
+        results[f"{name} us"] = elapsed
+        results[f"{name} TFLOPS"] = rows * width * (9 if limit else 6) / elapsed / 1e6
+        results[f"{name} TB/s"] = (inputs.nbytes + out.nbytes) / elapsed / 1e6
+        error = checkAllclose(reference, out)
+        assert error == 0, f"{name}: {error:.2%} mismatches"
+        results[f"{name} err"] = error
+    assert _silu_launcher.cache_info().hits > hits, "FlyDSL dispatch was bypassed"
+    torch.testing.assert_close(outputs["flydsl"], outputs["hip"], atol=0, rtol=0)
+    return results
 
-# silu_and_mul_quant with fp4 (group_size=32)
-# FP4 (e2m1) output uses CDNA4-only MFMA and is compiled in only for
-# gfx950/gfx1250. On other archs (e.g. gfx942/MI300A) the kernel is not
-# built, so skip instead of aborting inside the C++ dispatch.
-_fp4_gfx = aiter.get_gfx()
-if _fp4_gfx not in ("gfx950", "gfx1250"):
-    aiter.logger.info(
-        "skip silu_and_mul_quant (fp4): fp4 output requires gfx950/gfx1250, got %s",
-        _fp4_gfx,
+
+def main():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="config input of test",
     )
-else:
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=dtypes.str2Dtype,
+        choices=[dtypes.d_dtypes["fp16"], dtypes.d_dtypes["bf16"]],
+        nargs="*",
+        metavar="{fp16, bf16}",
+        default="fp16, bf16",
+        help="""Data type.
+        e.g.: -d bf16""",
+    )
+    parser.add_argument(
+        "-m",
+        type=int,
+        nargs="*",
+        choices=[1, 32, 64, 128, 256, 512, 1024, 4096, 8192, 163840],
+        default=[1, 32, 64, 128, 256, 512, 1024, 4096, 8192, 163840],
+        help="""M of mnk.
+        e.g.: -m 32""",
+    )
+    parser.add_argument(
+        "-n",
+        type=int,
+        nargs="*",
+        choices=[1024, 4096, 6400, 8192],
+        default=[1024, 4096, 6400, 8192],
+        help="""N of mnk.
+        e.g.: -n 1024""",
+    )
+
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        choices=("activation", "silu"),
+        default=("activation", "silu"),
+    )
+    args = parser.parse_args()
+
+    if "silu" in args.modes and get_gfx_runtime() == "gfx1250":
+        test_flydsl_silu_graph()
+        test_flydsl_silu_device()
+        cases = [
+            (1, 72, 2.4),
+            (33, 4104, 0.0),
+            (16384, 2304, 10.0),
+            (64, 320, 0.0),
+            (65, 576, 10.0),
+            (512, 832, 0.0),
+            (2048, 576, 10.0),
+        ]
+        summary = pd.DataFrame([test_flydsl_silu_and_mul(*case) for case in cases])
+        aiter.logger.info("SiLU-mul:\n%s", summary.to_markdown(index=False))
+    if "activation" not in args.modes:
+        return
+
+    test_scaled_silu_and_mul_edge_cases()
+
+    df = []
+    for dtype in args.dtype:
+        for m in args.m:
+            for n in args.n:
+                ret = test_scaled_silu_and_mul(m, n, dtype)
+                df.append(ret)
+    df = pd.DataFrame(df)
+    df = df[
+        [
+            "M",
+            "N",
+            "input_dtype",
+            "output_dtype",
+            "us",
+            "TB/s",
+            "RD TB/s",
+            "WR TB/s",
+            "err",
+        ]
+    ]
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("scaled_silu_and_mul summary (markdown):\n%s", df_md)
+
+    df = []
+    for dtype in args.dtype:
+        for m in args.m:
+            for n in args.n:
+                ret = test_silu_and_mul(m, n, dtype)
+                df.append(ret)
+    # Add fp32 input with fp16/bf16 output (bandwidth optimization)
+    for output_dtype in [torch.float16, torch.bfloat16]:
+        for m in args.m:
+            for n in args.n:
+                ret = test_silu_and_mul(m, n, torch.float32, output_dtype=output_dtype)
+                df.append(ret)
+    df = pd.DataFrame(df)
+    df = df[
+        [
+            "M",
+            "N",
+            "input_dtype",
+            "output_dtype",
+            "us",
+            "TB/s",
+            "RD TB/s",
+            "WR TB/s",
+            "err",
+            "round_bias",
+        ]
+    ]
+
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("silu_and_mul summary (markdown):\n%s", df_md)
+
+    df = []
+    for dtype in args.dtype:
+        for m in args.m:
+            for n in args.n:
+                ret = test_silu_and_mul(m, n, dtype, limit=10.0)
+                df.append(ret)
+    df = pd.DataFrame(df)
+    df = df[
+        [
+            "M",
+            "N",
+            "input_dtype",
+            "output_dtype",
+            "limit",
+            "us",
+            "TB/s",
+            "RD TB/s",
+            "WR TB/s",
+            "err",
+            "round_bias",
+        ]
+    ]
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("silu_and_mul with limit=10.0 summary (markdown):\n%s", df_md)
+
+    quant_cols = [
+        "M",
+        "N",
+        "input_dtype",
+        "output_dtype",
+        "group_size",
+        "us",
+        "TB/s",
+        "RD TB/s",
+        "WR TB/s",
+        "err_hip",
+        "err_scale",
+        "scale_max_abs_diff",
+        "scale_mismatch_ratio",
+    ]
+
+    # silu_and_mul_quant with fp8 (group_size=64, 128)
+    df = []
+    for dtype in args.dtype:
+        for m in args.m:
+            for n in args.n:
+                for gs in [64, 128]:
+                    d = n // 2
+                    if d >= gs and d % gs == 0:
+                        ret = test_silu_and_mul_quant(m, n, dtype, group_size=gs)
+                        df.append(ret)
+    if df:
+        df = pd.DataFrame(df)
+        df = df[quant_cols]
+        df_md = df.to_markdown(index=False)
+        aiter.logger.info("silu_and_mul_quant (fp8) summary (markdown):\n%s", df_md)
+
+    # silu_and_mul_quant with fp4 (group_size=32)
+    # FP4 (e2m1) output uses CDNA4-only MFMA and is compiled in only for
+    # gfx950/gfx1250. On other archs (e.g. gfx942/MI300A) the kernel is not
+    # built, so skip instead of aborting inside the C++ dispatch.
+    _fp4_gfx = aiter.get_gfx()
+    if _fp4_gfx not in ("gfx950", "gfx1250"):
+        aiter.logger.info(
+            "skip silu_and_mul_quant (fp4): fp4 output requires gfx950/gfx1250, got %s",
+            _fp4_gfx,
+        )
+    else:
+        df = []
+        for dtype in args.dtype:
+            for m in args.m:
+                for n in args.n:
+                    d = n // 2
+                    gs = 32
+                    if d >= gs and d % gs == 0:
+                        ret = test_silu_and_mul_quant(
+                            m, n, dtype, group_size=gs, output_dtype=dtypes.fp4x2
+                        )
+                        df.append(ret)
+        if df:
+            df = pd.DataFrame(df)
+            df = df[quant_cols]
+            df_md = df.to_markdown(index=False)
+            aiter.logger.info("silu_and_mul_quant (fp4) summary (markdown):\n%s", df_md)
+
+    # silu_and_mul_quant with fp8 + limit=10
     df = []
     for dtype in args.dtype:
         for m in args.m:
             for n in args.n:
                 d = n // 2
-                gs = 32
+                gs = 128
                 if d >= gs and d % gs == 0:
                     ret = test_silu_and_mul_quant(
-                        m, n, dtype, group_size=gs, output_dtype=dtypes.fp4x2
+                        m, n, dtype, group_size=gs, limit=10.0
                     )
                     df.append(ret)
     if df:
         df = pd.DataFrame(df)
-        df = df[quant_cols]
+        df = df[quant_cols + ["limit"]]
         df_md = df.to_markdown(index=False)
-        aiter.logger.info("silu_and_mul_quant (fp4) summary (markdown):\n%s", df_md)
+        aiter.logger.info(
+            "silu_and_mul_quant (fp8, limit=10) summary (markdown):\n%s", df_md
+        )
 
-# silu_and_mul_quant with fp8 + limit=10
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            d = n // 2
-            gs = 128
-            if d >= gs and d % gs == 0:
-                ret = test_silu_and_mul_quant(m, n, dtype, group_size=gs, limit=10.0)
-                df.append(ret)
-if df:
-    df = pd.DataFrame(df)
-    df = df[quant_cols + ["limit"]]
-    df_md = df.to_markdown(index=False)
-    aiter.logger.info(
-        "silu_and_mul_quant (fp8, limit=10) summary (markdown):\n%s", df_md
-    )
-
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            ret = test_gelu_fast(m, n, dtype)
-            df.append(ret)
-df = pd.DataFrame(df)
-df = df[
-    [
-        "M",
-        "N",
-        "input_dtype",
-        "output_dtype",
-        "us",
-        "torch_us",
-        "speedup_vs_torch",
-        "perf_gain_vs_torch_pct",
-        "TB/s",
-        "RD TB/s",
-        "WR TB/s",
-        "err",
-        "round_bias",
-    ]
-]
-df_md = df.to_markdown(index=False)
-aiter.logger.info("gelu_fast summary (markdown):\n%s", df_md)
-
-df = []
-for dtype in args.dtype:
-    for m in args.m:
-        for n in args.n:
-            ret = test_relu2(m, n, dtype)
-            df.append(ret)
-df = pd.DataFrame(df)
-df = df[
-    [
-        "M",
-        "N",
-        "input_dtype",
-        "output_dtype",
-        "us",
-        "torch_us",
-        "speedup_vs_torch",
-        "perf_gain_vs_torch_pct",
-        "TB/s",
-        "RD TB/s",
-        "WR TB/s",
-        "err",
-        "round_bias",
-    ]
-]
-df_md = df.to_markdown(index=False)
-aiter.logger.info("relu2 summary (markdown):\n%s", df_md)
-df = []
-for dtype in args.dtype:
-    for numel in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63]:
-        ret = test_relu2_bounds(numel, dtype)
-        df.append(ret)
-df = pd.DataFrame(df)
-df_md = df.to_markdown(index=False)
-aiter.logger.info("relu2_bounds summary (markdown):\n%s", df_md)
-
-df = []
-for dtype in args.dtype:
-    for numel in [1, 2, 7, 8, 9, 15, 16, 17, 255, 1001, 4095, 4101]:
-        ret = test_gelu_fast_bounds(numel, dtype)
-        df.append(ret)
-df = pd.DataFrame(df)
-df_md = df.to_markdown(index=False)
-aiter.logger.info("gelu_fast_bounds summary (markdown):\n%s", df_md)
-
-df = []
-df_refused = []
-for op in _GATE_OPS:
+    df = []
     for dtype in args.dtype:
-        for m in [4, 257]:
-            for d in [255, 256, 1001, 1002]:
-                if d * dtype.itemsize % 4 == 0:
-                    df.append(test_act_and_mul_row_bound(op, dtype, m, d))
-                else:
-                    ret = test_act_and_mul_split_word_refused(op, dtype, m, d)
-                    df_refused.append(ret)
-df_md = pd.DataFrame(df).to_markdown(index=False)
-aiter.logger.info("act_and_mul row bound summary (markdown):\n%s", df_md)
-df_md = pd.DataFrame(df_refused).to_markdown(index=False)
-aiter.logger.info("act_and_mul split word refusal summary (markdown):\n%s", df_md)
+        for m in args.m:
+            for n in args.n:
+                ret = test_gelu_fast(m, n, dtype)
+                df.append(ret)
+    df = pd.DataFrame(df)
+    df = df[
+        [
+            "M",
+            "N",
+            "input_dtype",
+            "output_dtype",
+            "us",
+            "torch_us",
+            "speedup_vs_torch",
+            "perf_gain_vs_torch_pct",
+            "TB/s",
+            "RD TB/s",
+            "WR TB/s",
+            "err",
+            "round_bias",
+        ]
+    ]
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("gelu_fast summary (markdown):\n%s", df_md)
+
+    df = []
+    for dtype in args.dtype:
+        for m in args.m:
+            for n in args.n:
+                ret = test_relu2(m, n, dtype)
+                df.append(ret)
+    df = pd.DataFrame(df)
+    df = df[
+        [
+            "M",
+            "N",
+            "input_dtype",
+            "output_dtype",
+            "us",
+            "torch_us",
+            "speedup_vs_torch",
+            "perf_gain_vs_torch_pct",
+            "TB/s",
+            "RD TB/s",
+            "WR TB/s",
+            "err",
+            "round_bias",
+        ]
+    ]
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("relu2 summary (markdown):\n%s", df_md)
+    df = []
+    for dtype in args.dtype:
+        for numel in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63]:
+            ret = test_relu2_bounds(numel, dtype)
+            df.append(ret)
+    df = pd.DataFrame(df)
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("relu2_bounds summary (markdown):\n%s", df_md)
+
+    df = []
+    for dtype in args.dtype:
+        for numel in [1, 2, 7, 8, 9, 15, 16, 17, 255, 1001, 4095, 4101]:
+            ret = test_gelu_fast_bounds(numel, dtype)
+            df.append(ret)
+    df = pd.DataFrame(df)
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("gelu_fast_bounds summary (markdown):\n%s", df_md)
+
+    df = []
+    df_refused = []
+    for op in _GATE_OPS:
+        for dtype in args.dtype:
+            for m in [4, 257]:
+                for d in [255, 256, 1001, 1002]:
+                    if d * dtype.itemsize % 4 == 0:
+                        df.append(test_act_and_mul_row_bound(op, dtype, m, d))
+                    else:
+                        ret = test_act_and_mul_split_word_refused(op, dtype, m, d)
+                        df_refused.append(ret)
+    df_md = pd.DataFrame(df).to_markdown(index=False)
+    aiter.logger.info("act_and_mul row bound summary (markdown):\n%s", df_md)
+    df_md = pd.DataFrame(df_refused).to_markdown(index=False)
+    aiter.logger.info("act_and_mul split word refusal summary (markdown):\n%s", df_md)
+
+
+if __name__ == "__main__":
+    main()

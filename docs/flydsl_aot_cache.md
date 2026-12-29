@@ -841,6 +841,16 @@ launches through this cache:
 | `moe_clear_incomplete_rows` | A4W4 reduce scratch preparation (`moe_kernels._clear_incomplete_rows`) | `aot_factory` keyed by topk, row length in 32-bit words, local token count mode and device |
 | `moe_silu_and_mul_fq`, `moe_swiglu_and_mul` | the fused gate activation (+ quant + scale sort) of split-K stage 1 and of the CK-Tile stage 1 of an interleaved a8w4 call | `aot_factory` on the builders (`kernels/silu_and_mul_fq.py`, `kernels/swiglu_and_mul.py`); `moe_kernels._get_compiled_silu_fused` / `_get_compiled_swiglu` return `builder.lazy(...)` |
 
+`moe_swiglu_and_mul` also serves gfx1250 BF16 split-row SiLU-mul through
+`activation.silu_and_mul`. Its factory key is `(inter_dim, silu_limit, pack, device)`;
+`silu_limit=None` selects the original interleaved SwiGLU, while a float selects
+split-row SiLU with an optional clamp. `pack` is 1 or 4; row count, pointers and
+stream stay runtime arguments. `device` separates in-memory handles; the disk
+cache keys a CUDA device by its type, so homogeneous GPUs share exported entries.
+The split-row path reuses `_exp_neg` from
+`kernels/mega_moe/shared_expert.py`, whose kernel-file dependencies are declared
+with this cache in `sources.py`.
+
 Their call sites are unchanged, except the HGEMM, which launched through its
 own `flyc.compile` cache (`run_cached`, removed) and now calls
 `_run_compiled`. It passes its tensors as

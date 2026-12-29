@@ -241,10 +241,43 @@ def test_half_invariants(m, n):
         _, i = topk_select(x, 1, end=end, tie="low")
         torch.cuda.synchronize()
         want(int(i[3]) == -1, f"{tag}: an empty row yields -1")
+        for width in (7, 32327, 129280, 129287):
+            pitch = width + (7 if width % 8 else 8)
+            storage = torch.full((4, pitch), float("nan"), dtype=dtype)
+            tail = storage[:, :width].zero_()
+            tail[:, -1] = 3
+            tail[1, 0] = 3
+            tail[2, -2] = 2
+            full = topk_select(tail, 1, tie="low")[1]
+            want(
+                full.flatten().tolist() == [width - 1, 0, width - 1, width - 1],
+                f"{tag}: full rows exclude NaN padding at width {width}",
+            )
+            lengths = torch.tensor([width, width, width - 1, 0], dtype=dtypes.i32)
+            selected = topk_select(tail, 1, end=lengths, tie="low")[1]
+            want(
+                selected.flatten().tolist() == [width - 1, 0, width - 2, -1],
+                f"{tag}: partial vector at width {width}",
+            )
         want(
             all(int(i[r]) < int(end[r]) for r in range(3)),
             f"{tag}: end= bounds every index",
         )
+        for width in (32320, 65536, 129280):
+            storage = torch.full((6, width + 8), float("nan"), dtype=dtype)
+            scores = storage[:, :width].fill_(float("-inf"))
+            scores[1, -1] = float("inf")
+            scores[2, [31, width - 1]] = float("inf")
+            scores[3, [17, width - 2]] = float("nan")
+            scores[4, 7] = -0.0
+            scores[4, -1] = 0.0
+            scores[5, 0] = float("inf")
+            scores[5, -1] = float("nan")
+            winners = topk_select(scores, 1, tie="low")[1]
+            want(
+                winners.flatten().tolist() == [0, width - 1, 31, 17, 7, width - 1],
+                f"{tag}: cross-split winners and NaN padding at width {width}",
+            )
 
         # Past k=1 there is no half-format build, and saying so is the point:
         # falling through to "no backend serves" would read as a geometry
