@@ -580,7 +580,7 @@ def gemm_afp8wfp8_preshuffle(
             M, N, K, config_name="GEMM-AFP8WFP8_PRESHUFFLED", backend=backend
         )
 
-    config = copy.deepcopy(config)
+    config = dict(config)
     assert (
         backend == "gluon" or scale_mode == "block"
     ), f"scale_mode {scale_mode!r} needs the gfx1250 Gluon backend"
