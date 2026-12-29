@@ -74,6 +74,7 @@ DEFAULT_QUANTS = ("a8w4", "a4w4")
 DEFAULT_EXPERTS_PER_RANKS = (48, 52, 56)
 # Kimi-K3 deployment profile (EP8 / epr112, topk16, d3584 / i3072).  Added to
 # the default AOT job set so K3 serving never falls back to an online compile.
+# Kimi-K3.1-Pro has the same MoE and runs these kernels.
 K3_EXPERTS_PER_RANKS = (112,)
 K3_TOPK = 16
 K3_MODEL_DIM = 3584
@@ -162,8 +163,8 @@ def default_jobs(
     inter_dim=INTER_DIM,
     swiglu_limit=SWIGLU_LIMIT,
     act="silu",
-    situ_beta=1.0,
-    situ_linear_beta=1.0,
+    situ_beta=None,
+    situ_linear_beta=None,
     combine_wire="auto",
     shared_in=False,
     post_gemm2_rmsnorm=False,
@@ -492,8 +493,9 @@ def main():
     parser.add_argument(
         "--act", default="silu", choices=("silu", "situv2", "swigluoai")
     )
-    parser.add_argument("--situ-beta", type=float, default=1.0)
-    parser.add_argument("--situ-linear-beta", type=float, default=1.0)
+    # Required with --act situv2 (Kimi-K3: 4 and 25).
+    parser.add_argument("--situ-beta", type=float)
+    parser.add_argument("--situ-linear-beta", type=float)
     # fp8: MegaMoEV2(combine_wire="fp8"), the opt-in FP8 combine rows of the EP8 DSpark draft's A4W4 large-input
     # route.
     parser.add_argument(

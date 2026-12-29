@@ -169,6 +169,9 @@ python op_tests/triton_tests/normalization/test_rmsnorm.py
 MULTIGPU=TRUE bash .github/scripts/aiter_test.sh
 ```
 
+Standard PR and main-branch CI caps shared timing helpers to ten iterations.
+Nightly and manual runs use each test's default timing settings.
+
 ### Adding Tests
 
 When adding new features or fixing bugs, include tests. AITER tests are standalone Python scripts:
@@ -479,7 +482,8 @@ A pull request is ready for human review only when:
 * Every changed `op_tests/` file has a stated, non-redundant purpose.
 * Current Copilot findings have a substantive author reply. Resolving the
   conversation is recommended but does not block readiness.
-* Black, Ruff, repository dependency and Aiter Test Gate checks pass.
+* Black, Ruff and repository dependency checks pass, and Aiter Heavy CI Status
+  passes or waits for a maintainer's `run-ci` label.
 
 Any new push invalidates the previous self-review until the author updates the
 reviewed revision and answers for the new head.
@@ -498,7 +502,7 @@ reviewed revision and answers for the new head.
 * The latest push is approved. A new push dismisses earlier approvals, and the last push must be approved
   by someone other than its author, so batch your fixes instead of pushing one at a time.
 * Every review conversation is resolved.
-* Black, Ruff, repository dependency and Aiter Test Gate checks pass.
+* Black, Ruff, repository dependency and Aiter Heavy CI Status checks pass.
 
 The pull request title becomes the commit message, so keep it accurate when the scope changes.
 

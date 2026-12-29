@@ -25,7 +25,13 @@ quantize_fp8 of the unfused bf16 output. On gfx1250 it runs on the heuristic
 tile (M above 1024 is the compute-bound kernel) and on tuned tiles that pin
 each epilogue branch (FUSED_QUANT_TILES: two LDS-staged tiles and seven
 accumulator tiles, including the tuned DSv4.1 wo_a rows). gfx1250-strict runs that check and the compute
-kernelName cases alone.
+kernelName cases alone; gfx1250-strict also runs the gate_up check below.
+gfx1250 also checks that the gate_up GEMM with the fused SwiGLU + MXFP8
+epilogue (run_gate_up_silu_mxfp8_32_gfx1250 and the registered op
+gate_up_silu_mxfp8_32) matches the bf16 GEMM + silu_and_mul + quantize_fp8
+chain: scales exact, e4m3 codes at most one step apart and in each case at
+most max(2, 1/10000 of its codes), for every tile bucket and swiglu_limit 10,
+0 and 5.02.
 
 Input magnitudes change every 32 K (and every 32 weight rows), so the e8m0
 scales differ block to block and a scale applied to the wrong block shows up
@@ -259,6 +265,37 @@ COMPUTE_CASES = (
         1792,
         5120,
         "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
+    ),
+    # Single-batch K=2048 128x128 nb4 cn2 (k_tiles_class=-2, row 1856).
+    (
+        1,
+        512,
+        5120,
+        2048,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2",
+    ),
+    # 192x256 profiles (nb2 persistent _cv_rn, nb4 batched _PF_AB4 _l2pf) and
+    # batched 192x128 nb3 _PF_PAIR _l2pf.
+    (
+        1,
+        768,
+        32768,
+        1280,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ps2_xcd1_cv_rn",
+    ),
+    (
+        8,
+        768,
+        1024,
+        4096,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf",
+    ),
+    (
+        8,
+        576,
+        1024,
+        4096,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf",
     ),
 )
 
@@ -778,6 +815,15 @@ def test_compute_vmem_epilogue():
         )
         assertAllclose(ref, tdm_ref.to(dtypes.fp32), tol_err_ratio=0.01, msg=tdm_name)
 
+        import inspect
+
+        from aiter.ops.flydsl.kernels.gemm_a8w8_256x256_gfx1250 import (
+            launch_gemm_a8w8_256x256,
+        )
+
+        tail_params = list(inspect.signature(launch_gemm_a8w8_256x256.func).parameters)
+        vmem_tail_offset = tail_params.index("c_vmem_store") - len(tail_params)
+
         views = (
             ("aligned_vmem", 32, 8, True),
             ("misaligned_base", 16, 1, False),
@@ -799,7 +845,9 @@ def test_compute_vmem_epilogue():
                     xq, w_shuf, xs, ws, out, kernel_name, w_scale_32x32=True
                 )
                 assert run_spy.call_count == 1
-                got_vmem = run_spy.call_args.kwargs["specialization_key"][-4]
+                got_vmem = run_spy.call_args.kwargs["specialization_key"][
+                    vmem_tail_offset
+                ]
                 assert (
                     got_vmem is expect_vmem
                 ), f"{kernel_name} {label}: c_vmem_store={got_vmem}"
@@ -825,6 +873,151 @@ def atom_quantize_fp8(y_bf16: torch.Tensor):
     scale = (code << 23).view(torch.float32)
     q = (yv / scale[..., None]).clamp(-_FP8_MAX, _FP8_MAX).to(dtypes.fp8)
     return q.view(rows, c).contiguous(), code.to(torch.uint8).contiguous()
+
+
+def _check_bytes(expected, actual, msg):
+    expected = expected.view(torch.uint8)
+    actual = actual.view(torch.uint8)
+    assert expected.shape == actual.shape, f"{msg}: {expected.shape} != {actual.shape}"
+    err = checkAllclose(
+        expected.to(dtypes.fp32),
+        actual.to(dtypes.fp32),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0,
+        msg=msg,
+    )
+    assert err == 0, f"{msg} mismatch ratio {err}"
+    return err
+
+
+def _assert_graph_replay(
+    run, x, xs, x2, xs2, out, ys, label, *, nopf_run=None, eager_ref=None
+):
+    """Capture ``run(out, ys)`` in a HIP Graph; check sentinel overwrite,
+    changed-input replay, distinct-sentinel eager parity, and ``_l2pf`` parity."""
+    fq = ys is not None
+
+    def _fill(o, s, byte):
+        if fq:
+            o.view(torch.uint8).fill_(byte)
+            s.view(torch.uint8).fill_(byte)
+        else:
+            o.fill_(float("nan"))
+
+    run(out, ys)
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run(out, ys)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(out, ys)
+    stream.synchronize()
+
+    _fill(out, ys, 0x5A)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert (
+        not torch.all(out.view(torch.uint8) == 0x5A)
+        if fq
+        else torch.isfinite(out).all()
+    ), label
+
+    first_out = out.clone()
+    x.copy_(x2)
+    xs.copy_(xs2)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert not torch.equal(out, first_out), label
+
+    if eager_ref is not None:
+        ref_out, ref_ys = eager_ref()
+    else:
+        ref_out, ref_ys = torch.empty_like(out), (torch.empty_like(ys) if fq else None)
+        _fill(ref_out, ref_ys, 0xA5)
+        run(ref_out, ref_ys)
+        torch.cuda.synchronize()
+    _check_bytes(ref_out, out, f"{label} graph vs eager")
+    if fq:
+        _check_bytes(ref_ys, ys, f"{label} graph scale vs eager")
+    if nopf_run is not None:
+        no_out, no_ys = torch.empty_like(out), (torch.empty_like(ys) if fq else None)
+        nopf_run(no_out, no_ys)
+        torch.cuda.synchronize()
+        _check_bytes(no_out, out, f"{label} vs non-_l2pf")
+        if fq:
+            _check_bytes(no_ys, ys, f"{label} scale vs non-_l2pf")
+
+
+def test_single_batch_k2048_fused_quant_and_l2pf_parity():
+    """Single-batch 128x128 nb4 K=2048 fused quant must match the FP32 dequant
+    reference and standalone quantization across _l2pf off/on and graph replay."""
+    if base_gfx_arch(get_gfx_runtime()) != "gfx1250":
+        pytest.skip("gfx1250 compute K=2048 fused-quant parity only")
+    from aiter.benchmark_data_init import fill_fp8, fill_scale_e8m0, make_generator
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+
+    m, n, k = 385, 1024, 2048
+    base = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm4_cn2"
+    )
+    pf = base + "_l2pf"
+    gen = make_generator(3318)
+    xq = fill_fp8((m, k), "uniform", gen, dtype=dtypes.fp8, uniform=(-6, 6))
+    wq = fill_fp8((n, k), "uniform", gen, dtype=dtypes.fp8, uniform=(-6, 6))
+    xs = fill_scale_e8m0((m, k // 32), gen=gen).view(dtypes.fp8_e8m0)
+    ws = fill_scale_e8m0((n // 32, k // 32), gen=gen).view(dtypes.fp8_e8m0)
+    w_shuf = shuffle_weight(wq, layout=(16, 16))
+
+    def _run(kn, out=None, ys=None, fused=False):
+        out = (
+            out
+            if out is not None
+            else torch.empty((m, n), dtype=dtypes.fp8 if fused else dtypes.bf16)
+        )
+        ys = (
+            ys
+            if (not fused or ys is not None)
+            else torch.empty((m, n // 32), dtype=dtypes.fp8_e8m0)
+        )
+        mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            xq, w_shuf, xs, ws, out, kn, w_scale_32x32=True, y_scale_out=ys
+        )
+        return (out, ys) if fused else out
+
+    ref_bf16 = _run(base)
+    ref_fp32 = bmm_dequant_reference(
+        xq.unsqueeze(1),
+        xs.view(torch.uint8).unsqueeze(1),
+        wq.unsqueeze(0),
+        ws.view(torch.uint8).unsqueeze(0),
+    )
+    check_batches(ref_bf16.unsqueeze(1), ref_fp32, base, tile_m=_kernel_tile_m(base))
+    ref_q, ref_s = atom_quantize_fp8(ref_bf16)
+    _check_bytes(ref_bf16, _run(pf), f"{pf} vs non-_l2pf")
+    for kn in (base, pf):
+        oq, os_ = _run(kn, fused=True)
+        _check_bytes(ref_q, oq, f"{kn} fp8")
+        _check_bytes(ref_s, os_, f"{kn} scale")
+
+    for seed, kn in ((3319, base), (3320, pf)):
+        g_q, g_s = _run(kn, fused=True)
+        torch.manual_seed(seed)
+        xq2, xs2 = quant_act_e8m0(blockwise_randn(m, 1, k, dtype=dtypes.bf16), 32)
+        _assert_graph_replay(
+            lambda o, s, k_=kn: _run(k_, o, s, fused=True),
+            xq,
+            xs,
+            xq2.view(m, k),
+            xs2.view(m, k // 32).view(dtypes.fp8_e8m0),
+            g_q,
+            g_s,
+            kn,
+            eager_ref=lambda k_=kn: atom_quantize_fp8(_run(k_)),
+            nopf_run=(lambda o, s: _run(base, o, s, fused=True)) if kn == pf else None,
+        )
 
 
 def test_woa_fused_quant_epilogue(b, m, n, k, kernel_name=None):
@@ -896,6 +1089,155 @@ def _fused_quant_k():
     """K granularity of the fused quant check: gfx1250's n32k4 weight scale
     needs whole 128-K groups, gfx950's bmm reads the raw 32x32 scale."""
     return 32 if base_gfx_arch(get_gfx_runtime()) == "gfx950" else 128
+
+
+# Fused gate_up + SwiGLU + MXFP8 quant at the DSv4.1 shared-expert shape
+# (2*I = 4608, K = 5120): M covers every tile bucket of the picker's table,
+# ragged M included, with swiglu_limit 10, 0 (no clamp, as silu_and_mul) and
+# 5.02, which bf16 cannot hold (the clamped gate is rounded to bf16).
+GATE_UP_SILU_MS = (
+    1,
+    7,
+    32,
+    64,
+    128,
+    256,
+    384,
+    500,
+    640,
+    768,
+    960,
+    1152,
+    1345,
+    2048,
+    4096,
+)
+GATE_UP_SILU_SHAPE = (4608, 5120)
+GATE_UP_SILU_EXTRA_SHAPES = (
+    (16, 512, 256),
+    (128, 1024, 1024),
+    (512, 3072, 7168),
+    (1024, 6144, 4096),
+)
+GATE_UP_SILU_LIMITS = (10.0, 0.0, 5.02)
+
+
+def test_gate_up_silu_fused(m, n2, k, limit, kernel_name=None):
+    """``run_gate_up_silu_mxfp8_32_gfx1250`` against the unfused chain: the
+    bf16 gate_up GEMM (same tile), aiter ``silu_and_mul`` and ATOM
+    ``quantize_fp8``. The e8m0 scales must match exactly; an e4m3 code may
+    differ by one step where the epilogue's exp/rcp and silu_and_mul's
+    round to bf16 values on either side of an e4m3 rounding midpoint.
+    Returns (scale mismatches, e4m3 mismatches, e4m3 codes off by > 1)."""
+    from aiter.ops.batched_gemm_op_a8w8 import gate_up_silu_mxfp8_32
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+        gate_up_silu_kernel_for,
+        run_bmm_a8w8_mxfp8_32_gfx1250,
+        run_gate_up_silu_mxfp8_32_gfx1250,
+    )
+
+    name = kernel_name or gate_up_silu_kernel_for(m, n2, k)
+    assert name is not None, f"no fused gate_up kernel for M={m} N2={n2} K={k}"
+    inter = n2 // 2
+    torch.manual_seed(SEED)
+    x = blockwise_randn(m, 1, k, dtype=dtypes.bf16) * 20
+    # Rows past the clamp, tiny rows and a zero row, each only where it does
+    # not land on another one (at M = 1 the one row carries the clamp).
+    x[: max(m // 8, 1)] *= 8
+    if m >= 4:  # below that m // 4 is row 0, the clamped row
+        x[m // 4 : m // 4 + max(m // 8, 1)] *= 1e-3
+    if m > 1:  # at M = 1 row 0 is already the clamped row
+        x[m - 1] = 0
+    w = blockwise_randn(1, n2, k, dtype=dtypes.bf16, rows=32)
+    x8, xs8 = quant_act_e8m0(x.to(dtypes.bf16), 32)
+    w8, ws8 = quant_weight_e8m0(w, 32, 32)
+    w_shuf = shuffle_weight(w8)
+
+    gu = torch.empty(m, 1, n2, dtype=dtypes.bf16)
+    run_bmm_a8w8_mxfp8_32_gfx1250(
+        x8, w_shuf, xs8, ws8, gu, kernel_name=name, w_scale_32x32=True
+    )
+    act = torch.empty(m, inter, dtype=dtypes.bf16)
+    aiter.silu_and_mul(act, gu.view(m, n2), limit)
+    q_ref, s_ref = atom_quantize_fp8(act)
+
+    q = torch.empty(m, inter, dtype=dtypes.fp8)
+    sc = torch.empty(m, inter // 32, dtype=torch.uint8)
+    run_gate_up_silu_mxfp8_32_gfx1250(
+        x8.view(m, k),
+        w_shuf.view(n2, k),
+        xs8.view(m, k // 32),
+        ws8.view(n2 // 32, k // 32),
+        q,
+        sc,
+        limit,
+        kernel_name=name,
+    )
+    if kernel_name is None:
+        # The registered op picks the same table tile from the runtime rows.
+        q_op, sc_op = gate_up_silu_mxfp8_32(
+            x8.view(m, k),
+            w_shuf.view(n2, k),
+            xs8.view(m, k // 32),
+            ws8.view(n2 // 32, k // 32),
+            limit,
+        )
+        if not (
+            torch.equal(q_op.view(torch.uint8), q.view(torch.uint8))
+            and torch.equal(sc_op.view(torch.uint8), sc)
+        ):
+            print(f"gate_up silu M={m}: registered op differs from the launch")
+            return 1, 1, 1
+    scale_bad = int((sc != s_ref.view(m, inter // 32)).sum())
+    a = q.view(torch.uint8).to(torch.int32)
+    r = q_ref.view(torch.uint8).to(torch.int32)
+    code_bad = int((a != r).sum())
+    # Same sign and adjacent magnitude codes (e4m3 bytes are sign-magnitude).
+    sign_differs = ((a ^ r) & 0x80) != 0
+    magnitude_far = ((a & 0x7F) - (r & 0x7F)).abs() > 1
+    # 0x7F / 0xFF are NaN: next to 448 they are not a one-step code.
+    nan_code = ((a & 0x7F) == 0x7F) | ((r & 0x7F) == 0x7F)
+    far = int(((a != r) & (sign_differs | magnitude_far | nan_code)).sum())
+    print(
+        f"gate_up silu M={m} N2={n2} K={k} limit={limit} {name}: scale mismatch "
+        f"{scale_bad}/{m * inter // 32}, e4m3 mismatch {code_bad}/{m * inter} "
+        f"(off by more than one code: {far})"
+    )
+    return scale_bad, code_bad, far
+
+
+def _run_gate_up_silu():
+    from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+        gate_up_silu_kernel_for,
+        gate_up_silu_kernel_ok,
+    )
+
+    n2, k = GATE_UP_SILU_SHAPE
+    picks = [gate_up_silu_kernel_for(m, n2, k) for m in GATE_UP_SILU_MS]
+    bad_pick = any(p is None or not gate_up_silu_kernel_ok(p) for p in picks)
+    cases = [
+        (m, n2, k, limit)
+        for m, limit in itertools.product(GATE_UP_SILU_MS, GATE_UP_SILU_LIMITS)
+    ] + [(m, en2, ek, 10.0) for m, en2, ek in GATE_UP_SILU_EXTRA_SHAPES]
+    res = [test_gate_up_silu_fused(*case) for case in cases]
+    scale_bad = sum(r[0] for r in res)
+    far = sum(r[2] for r in res)
+    # Isolated one-step e4m3 differences only (far below the MXFP8 noise),
+    # allowed per case: at most max(2, 1/10000 of the case's codes).
+    one_step_bad = [
+        (m, en2, ek, limit, r[1])
+        for (m, en2, ek, limit), r in zip(cases, res)
+        if r[1] > max(2, m * (en2 // 2) // 10000)
+    ]
+    for m, en2, ek, limit, n in one_step_bad:
+        print(
+            f"gate_up silu M={m} N2={en2} K={ek} limit={limit}: "
+            f"{n} one-step e4m3 codes, over budget"
+        )
+    if bad_pick or not res or scale_bad or far or one_step_bad:
+        print(f"gate_up silu fused epilogue mismatched (picker wrong: {bad_pick})")
+        raise SystemExit(1)
+    print(f"gate_up silu fused epilogue OK ({len(res)} cases)")
 
 
 def _fused_quant_shapes(args, include_ragged_m):
@@ -1054,15 +1396,9 @@ def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="3
         ("fp8", qref, y8.view(m, b * n)),
         ("scale", sref, yscale),
     ):
-        err = checkAllclose(
-            expected.view(torch.uint8).to(dtypes.fp32),
-            actual.view(torch.uint8).to(dtypes.fp32),
-            rtol=0,
-            atol=0,
-            msg=f"fused tuned M={m} {label} bytes",
+        errors[label] = _check_bytes(
+            expected, actual, f"fused tuned M={m} {label} bytes"
         )
-        assert err == 0, f"{label} mismatch ratio {err}"
-        errors[label] = err
     nbytes = (
         m * b * k
         + b * n * k
@@ -1104,6 +1440,20 @@ FUSED_TUNED_CASES = tuple(
             ),
         ),
         (
+            (561, 576),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf"
+            ),
+        ),
+        (
+            (753, 768),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf"
+            ),
+        ),
+        (
             (993, 1024),
             (
                 "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
@@ -1130,8 +1480,8 @@ FUSED_TUNED_CASES = tuple(
 
 
 def test_m576_graph_replay():
-    """Verify sentinel overwrite and changed-input HIP Graph replay on the four
-    newly tuned M=576 kernels (bf16 and fused-quant)."""
+    """Verify sentinel overwrite and changed-input HIP Graph replay on the
+    newly tuned M=576/768 kernels (bf16 and fused-quant)."""
     cases = (
         (
             1,
@@ -1165,6 +1515,30 @@ def test_m576_graph_replay():
             "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
             False,
         ),
+        (
+            1,
+            768,
+            32768,
+            1280,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ps2_xcd1_cv_rn",
+            False,
+        ),
+        (
+            8,
+            576,
+            1024,
+            4096,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4_l2pf",
+            True,
+        ),
+        (
+            8,
+            768,
+            1024,
+            4096,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf",
+            True,
+        ),
     )
     for b, m, n, k, kname, fq in cases:
         torch.manual_seed(SEED)
@@ -1175,52 +1549,26 @@ def test_m576_graph_replay():
         out = torch.empty((m, b, n), dtype=dtypes.fp8 if fq else dtypes.bf16)
         ys = torch.empty((m, b * n // 32), dtype=torch.uint8) if fq else None
 
-        def run(xq=x1, wq=w_shuf, xsc=xs1, wsc=ws8, o=out, s=ys, kn=kname):
-            run_bmm_a8w8_mxfp8(xq, wq, xsc, wsc, o, kernel_name=kn, y_scale_out=s)
-
-        run()
-        torch.cuda.synchronize()
-        stream = torch.cuda.Stream()
-        with torch.cuda.stream(stream):
-            run()
-        stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            run()
-        stream.synchronize()
-        if fq:
-            out.view(torch.uint8).fill_(0x5A)
-            ys.fill_(0x5A)
-        else:
-            out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        if fq:
-            assert not torch.all(out.view(torch.uint8) == 0x5A), kname
-        else:
-            assert torch.isfinite(out).all(), kname
-        first_out = out.clone()
-        x1.copy_(x2)
-        xs1.copy_(xs2)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert not torch.equal(out, first_out), kname
-        ref_out = torch.empty_like(out)
-        ref_ys = torch.empty_like(ys) if fq else None
-        # Fill with a sentinel distinct from out/ys (0x5A / NaN) so a region
-        # skipped by both launches cannot compare equal.
-        if fq:
-            ref_out.view(torch.uint8).fill_(0xA5)
-            ref_ys.fill_(0xA5)
-        else:
-            ref_out.fill_(float("nan"))
-        run_bmm_a8w8_mxfp8(
-            x2, w_shuf, xs2, ws8, ref_out, kernel_name=kname, y_scale_out=ref_ys
+        run = functools.partial(run_bmm_a8w8_mxfp8, x1, w_shuf, xs1, ws8)
+        _assert_graph_replay(
+            lambda o, s, fn=run, kn=kname: fn(o, kernel_name=kn, y_scale_out=s),
+            x1,
+            xs1,
+            x2,
+            xs2,
+            out,
+            ys,
+            kname,
+            nopf_run=(
+                (
+                    lambda o, s, fn=run, kn=kname[:-5]: fn(
+                        o, kernel_name=kn, y_scale_out=s
+                    )
+                )
+                if kname.endswith("_l2pf")
+                else None
+            ),
         )
-        torch.cuda.synchronize()
-        assert torch.equal(out, ref_out), kname
-        if fq:
-            assert torch.equal(ys, ref_ys), kname
 
 
 def summarize(title: str, rows: list) -> None:
@@ -1293,6 +1641,7 @@ def main():
     if gfx in COMPUTE_GFX:
         test_compute_operand_guards()
         test_compute_vmem_epilogue()
+        test_single_batch_k2048_fused_quant_and_l2pf_parity()
         summarize(
             "batched_gemm a8w8 on explicit compute kernelNames",
             [test_batched_gemm_a8w8_compute(*case) for case in COMPUTE_CASES],
@@ -1314,6 +1663,8 @@ def main():
             else [(2, m, 1024, 4096) for m in (16, 48, 128, 256, 1025, 2048)]
         )
         _run_fused_quant(shapes, pin_tiles=not custom_shape)
+        if not custom_shape:
+            _run_gate_up_silu()
         return
 
     for dtype in args.dtype:
@@ -1349,6 +1700,8 @@ def main():
             _fused_quant_shapes(args, include_ragged_m=not custom_shape),
             pin_tiles=not custom_shape,
         )
+        if not custom_shape:
+            _run_gate_up_silu()
 
 
 if __name__ == "__main__":
