@@ -19,10 +19,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  GPU_ARCH_LIST: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
+  # Match main for every PR. The ci:mi300x label controls extra tests only.
+  GPU_ARCH_LIST: "gfx942;gfx950"
   # A forced full build (see AITER_WHEEL_REUSE) caches its wheel under its own
   # key, so neither it nor the tests pick up a wheel that reused main modules.
-  AITER_PREBUILD_CACHE_SUFFIX: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}${{ (vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full-build') || github.event.label.name == 'ci:full-build') && '-full' || '' }}
+  AITER_PREBUILD_CACHE_SUFFIX: gfx942-gfx950${{ (vars.AITER_CI_DISABLE_WHEEL_REUSE == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full-build') || github.event.label.name == 'ci:full-build') && '-full' || '' }}
   # A PR takes the compiled modules (aiter/jit/*.so) of the main wheel whose
   # build inputs hash the same instead of running the prebuild; see
   # .github/scripts/aiter_build_input_hash.py. The ci:full-build label or the
@@ -239,8 +240,8 @@ jobs:
           CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build_aiter_wheels:
-    # The arch expression mirrors GPU_ARCH_LIST; job names cannot read env.
-    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
+    # The arch list mirrors GPU_ARCH_LIST; job names cannot read env.
+    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} gfx942;gfx950
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||

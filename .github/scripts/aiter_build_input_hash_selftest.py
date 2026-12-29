@@ -147,8 +147,11 @@ def check_checkout() -> None:
     arch_line = next(
         line for line in workflow.splitlines() if line.startswith("  GPU_ARCH_LIST:")
     )
-    if not arch_line.endswith("&& 'gfx942;gfx950' || 'gfx950' }}"):
-        raise AssertionError("Check codegen targets against GPU_ARCH_LIST")
+    if arch_line != f'  GPU_ARCH_LIST: "{DUAL}"':
+        raise AssertionError("PR and main wheel builds must target both architectures")
+    suffix = DUAL.replace(";", "-")
+    if f"  AITER_PREBUILD_CACHE_SUFFIX: {suffix}" not in workflow:
+        raise AssertionError("Wheel cache suffix must match GPU_ARCH_LIST")
 
 
 def git(repo: Path, *args: str) -> None:
