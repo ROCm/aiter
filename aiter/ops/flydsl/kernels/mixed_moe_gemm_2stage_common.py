@@ -39,7 +39,9 @@ from aiter.ops.flydsl.kernels.act import (
 )
 from aiter.ops.flydsl.kernels.kernels_common import default_f8_type
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_iod import K4_N2
 
+from .iod_panel import iod_side, panel_base, scale_dw, strip_pair, wave_k4_base
 from .layout_utils import crd2idx, idx2crd
 from .mfma_epilogues import c_shuffle_epilog, default_epilog
 from .mfma_preshuffle_pipeline import (
@@ -120,7 +122,7 @@ def _expert_w_rsrc(arg_w, expert_idx, per_expert_w_bytes):
     )
 
 
-def _iod_wave(table, expert, rows, k, tile_n, n, wave_stripes=False):
+def _iod_wave(table, expert, rows, k, tile_n, n, wave_stripes=False, panel_k=0):
     # Each wave stays within a 128-row group. Read all its stripe choices
     # before the K loop, rather than loading a dependent address per B load.
     group = fx.Index(n) // 128
@@ -130,15 +132,22 @@ def _iod_wave(table, expert, rows, k, tile_n, n, wave_stripes=False):
     pair = group // (2 * groups) * groups + group % groups
     offset = fx.Int32(pair * (k // 128) * 16384)
     bits = fx.Uint32(mask)
-    if wave_stripes:
+    if panel_k == K4_N2:
+        wave_stripes = True
+        wave = (fx.Uint32(n) >> 5) & 3
+        offset = wave_k4_base(idx // 2, wave) * fx.Int32(16384)
+        bits = bits >> (wave * 7)
+    elif panel_k:
+        offset = panel_base(idx // 2, panel_k) * fx.Int32(16384)
+    elif wave_stripes:
         start = ((fx.Uint32(n) >> 5) & 3) * (k // 512)
         offset = offset + fx.Int32(start) * 16384
         bits = bits >> start
-    return offset, bits, wave_stripes
+    return offset, bits, wave_stripes, panel_k, mask, idx
 
 
 def _iod_byte(wave, k0, n_blk, k_lane, n_lane):
-    base, mask, wave_stripes = wave
+    base, mask, wave_stripes, panel_k, _, idx = wave
     stripe = fx.Uint32(k0)
     if wave_stripes:
         cell = (fx.Int32(n_blk) & 1) * 1024 + (fx.Int32(k0) & 3) * 2048
@@ -146,20 +155,33 @@ def _iod_byte(wave, k0, n_blk, k_lane, n_lane):
     else:
         cell = (fx.Int32(n_blk) & 7) * 1024
     side = (mask >> stripe) & 1
+    if panel_k == K4_N2:
+        stripe = stripe * 8
+    elif panel_k == 8:
+        # Shrink the column stride from eight to four in the final panel.
+        shrink = ((fx.Uint32(idx) >> 1) & 7) * 4
+        adjustment = (stripe >= 24).select(shrink, fx.Uint32(0))
+        stripe = (stripe >> 3) * 64 + (stripe & 7) - adjustment
+    elif panel_k == 4:
+        stripe = (stripe >> 2) * 32 + (stripe & 3)
     lane = fx.Int32(k_lane) * 256 + fx.Int32(n_lane) * 16
     return base + fx.Int32(stripe) * 16384 + fx.Int32(side) * 8192 + cell + lane
 
 
-def _iod_grid(rotation, m, n, gm, gn):
-    # IDs i and i+4 have opposite domains for *any* rotation. They receive
-    # consecutive tiles. A stale calibration affects locality, never coverage.
+def _iod_grid(rotation, m, n, gm, gn, strip=0):
+    # Paired IDs i and i+4 receive consecutive tiles. Complete groups only:
+    # the tail may lack a partner and must retain its original indexing.
     linear = fx.Uint32(n)
-    if gn % 8:
+    if gn % 8 or strip:
         linear = fx.Uint32(m) * gn + linear
-    side = ((linear + rotation) >> 2) & 1
+    side = fx.Uint32(iod_side(linear, rotation))
     base = (linear >> 3) << 3
     tile = base + (linear & 3) * 2 + side
-    if gn % 8 == 0:
+    if strip:
+        count = (fx.Uint32(gm) * gn >> 3) * 4
+        pair = strip_pair(tile >> 1, count, gn // 2, strip)
+        tile = fx.Uint32(pair) * 2 + side
+    elif gn % 8 == 0:
         return m, fx.Index(tile)
     tile = (base + 7 < fx.Uint32(gm) * gn).select(tile, linear)
     return fx.Index(tile // gn), fx.Index(tile % gn)
@@ -211,6 +233,9 @@ def compile_mixed_moe_gemm1_common(
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
     iod_rotation: int = -1,
+    iod_panel_k: int = 0,
+    iod_scale: bool = False,
+    iod_strip: int = 0,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim]."""
     heterogeneous_b = shared_expert_id is not None
@@ -341,6 +366,8 @@ def compile_mixed_moe_gemm1_common(
         if enable_bias or heterogeneous_b or xcd_swizzle:
             raise ValueError("IOD requires ordinary, bias-free, N-fast MoE")
         xcd_tag += f"_iod{iod_rotation}"
+        if iod_panel_k or iod_scale or iod_strip:
+            xcd_tag += f"_panel{iod_panel_k}_sc{int(iod_scale)}_ms{iod_strip}"
         iod_gn = _stage1_grid_x(2 * inter_dim, inter_dim_pad, tile_n, gate_mode)
     if xcd_swizzle > 0 and num_xcds != 8:
         xcd_tag += f"_nxcd{num_xcds}"
@@ -599,6 +626,7 @@ def compile_mixed_moe_gemm1_common(
                     fx.Index(by),
                     fx.Index(gpu.grid_dim.y),
                     iod_gn,
+                    iod_strip,
                 )
             if const_expr(xcd_swizzle > 0):
                 bx_persist, by = xcd_remap_grid(
@@ -764,7 +792,10 @@ def compile_mixed_moe_gemm1_common(
                     )
 
                 # per-expert 64-bit re-base: 32-bit buffer voffset overflows when w1 > 4GB
-                w_rsrc_e = _expert_w_rsrc(arg_w, expert_idx, w_nbytes // experts)
+                if const_expr(iod_panel_k != 0):
+                    w_rsrc_e = ptr_rsrc(arg_w, w_nbytes)
+                else:
+                    w_rsrc_e = _expert_w_rsrc(arg_w, expert_idx, w_nbytes // experts)
 
                 x_load_bytes = 16
                 num_x_loads = bytes_per_thread_x // x_load_bytes
@@ -872,7 +903,8 @@ def compile_mixed_moe_gemm1_common(
                         model_dim,
                         tile_n,
                         by_n + n_tile_base,
-                        model_dim % 512 == 0 and tile_n == 128,
+                        model_dim % 512 == 0 and tile_n == 128 and not iod_panel_k,
+                        iod_panel_k,
                     )
                     if const_expr(not gate_up_interleave):
                         iod_up = _iod_wave(
@@ -1055,6 +1087,18 @@ def compile_mixed_moe_gemm1_common(
 
                 gate_scale_bases = []
                 up_scale_bases = []
+
+                def gate_scale_addr(base, delta):
+                    if iod_scale:
+                        group = (weight_expert_off_idx + by_n) // 128
+                        return scale_dw(
+                            group,
+                            (fx.Uint32(base) - fx.Uint32(group) * 3584)
+                            + fx.Uint32(delta),
+                            iod_gate[4],
+                        )
+                    return base + delta
+
                 for ni in range_constexpr(num_acc_n_packed):
                     col_base = by_n + n_tile_base + (ni * 16 * pack_N)
                     gate_mni = (weight_expert_off_idx + col_base) // 32
@@ -1145,7 +1189,7 @@ def compile_mixed_moe_gemm1_common(
                         for ni in range_constexpr(num_acc_n_packed):
                             gs = buffer_ops.buffer_load(
                                 weight_scale_rsrc,
-                                gate_scale_bases[ni] + k_off,
+                                gate_scale_addr(gate_scale_bases[ni], k_off),
                                 vec_width=1,
                                 dtype=T.i32,
                                 cache_modifier=0,
@@ -1639,7 +1683,9 @@ def compile_mixed_moe_gemm1_common(
                                 for gs_ni in range_constexpr(num_acc_n_packed):
                                     gs_raw = buffer_ops.buffer_load(
                                         weight_scale_rsrc,
-                                        gate_scale_bases[gs_ni] + ku_off,
+                                        gate_scale_addr(
+                                            gate_scale_bases[gs_ni], ku_off
+                                        ),
                                         vec_width=1,
                                         dtype=T.i32,
                                         cache_modifier=0,

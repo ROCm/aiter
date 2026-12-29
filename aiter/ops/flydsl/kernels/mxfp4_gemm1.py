@@ -7,8 +7,10 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from ..moe_iod import K4_N2
 from ..mxfp4_gemm1_kernels import _assert_supported
 from . import buffer_ops, dpp_utils
+from .iod_panel import iod_side, panel_base, scale_dw, strip_pair, wave_k4_base
 from .mxfp4_gemm_common import (
     _activation_mul_batch,
     _buffer_rsrc,
@@ -102,6 +104,8 @@ def _gemm1_body(
     bf16_act_quant=False,
     unsorted_topk=0,
     iod_placed=False,
+    iod_panel_k=0,
+    iod_scale=False,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -167,7 +171,10 @@ def _gemm1_body(
     # Past 4 GiB the 32-bit buffer cannot reach every expert: re-base W per expert.
     # Inline quantization has a longer prologue. Fold the expert offset
     # into the resource once instead of carrying it through the unrolled K loop.
-    if const_expr(BQ_BYTES > 0xFFFFFFFF or (iod_placed and inline_quant)):
+    if const_expr(iod_panel_k != 0):
+        bq_tiles = _global_i32_buffer_tiles(arg_bq, BQ_BYTES, 4)
+        e_row = e * fx.Int32(N_OUT)
+    elif const_expr(BQ_BYTES > 0xFFFFFFFF or (iod_placed and inline_quant)):
         bq_tiles = _expert_i32_buffer_tiles(arg_bq, e, N_OUT * K_HALF, 4)
         e_row = fx.Int32(0)
     else:
@@ -257,6 +264,15 @@ def _gemm1_body(
         iod_base = e_row * fx.Int32(K // 8) + (
             (n_block_idx >> fx.Int32(1)) * fx.Int32(K // 128) + first
         ) * fx.Int32(4096)
+        if const_expr(iod_panel_k == K4_N2):
+            iod_base = wave_k4_base(group >> fx.Int32(1), wave_n) * fx.Int32(4096)
+        elif const_expr(iod_panel_k != 0):
+            iod_base = panel_base(group >> fx.Int32(1), iod_panel_k) * fx.Int32(4096)
+            iod_bits = fx.Uint32(mask)
+            if const_expr(iod_panel_k == 8):
+                iod_tail_base = iod_base - (
+                    (group >> fx.Int32(1)) & fx.Int32(7)
+                ) * fx.Int32(4 * 4096)
     b_load_s_base = []
     for j in range_constexpr(N_REPS):
         if const_expr(interleave):
@@ -876,9 +892,24 @@ def _gemm1_body(
             + fx.Int32(K_C * 2048)
         )
         for half in range_constexpr(2):
-            if const_expr(iod_placed):
+            if const_expr(iod_panel_k == 4 or iod_panel_k == 8):
+                step = K_C * 2 + half
+                run = (step // iod_panel_k) * (8 * iod_panel_k) + step % iod_panel_k
+                side = fx.Int32((iod_bits >> fx.Uint32(step)) & 1)
+                b_soff = iod_base
+                if const_expr(iod_panel_k == 8 and step >= 24):
+                    b_soff = iod_tail_base
+                tile_idx = (
+                    lane
+                    + wave_n * fx.Int32(128)
+                    + fx.Int32(j * 64 + run * 1024)
+                    + side * fx.Int32(512)
+                )
+            elif const_expr(iod_placed):
                 run = K_C // 2
                 side = fx.Int32((iod_bits >> fx.Uint32(run)) & 1)
+                if const_expr(iod_panel_k == K4_N2):
+                    run = run * 8
                 cell = (K_C % 2) * 4 + half * 2 + j
                 if const_expr(N_OUT == 768 and K == 3584):
                     # Keep the resource's scalar offset invariant. The vector
@@ -925,6 +956,10 @@ def _gemm1_body(
         for mw in range_constexpr(B_SCALE_REPS):
             s_off = b_scale_s_base[mw] if K_C_HI == 0 else b_scale_s_base_hi[mw]
             idx = (v + fx.Int32(imm)) // fx.Int32(4)
+            if const_expr(iod_scale):
+                intra = wave_n * fx.Int32(896) + fx.Int32(K_C * 64)
+                s_off = scale_dw(group, intra, mask) * fx.Int32(4)
+                idx = lane
             r = fx.make_rmem_tensor(mem_1x1, fx.Int32)
             fx.copy(
                 bscale_copy_atom,
@@ -1649,6 +1684,9 @@ def compile_gemm1_a4w4_port(
     unsorted_topk=0,
     iod_rotation=-1,
     iod_skip_n=0,
+    iod_panel_k=0,
+    iod_scale=False,
+    iod_strip=0,
 ):
     """Compile GEMM1 with expert-sorted output.
 
@@ -1751,6 +1789,8 @@ def compile_gemm1_a4w4_port(
             name_suffix += f"_nxcd{num_xcds}"
     if iod_rotation >= 0:
         name_suffix += f"_iod{iod_rotation}_skip{iod_skip_n}"
+        if iod_panel_k or iod_scale or iod_strip:
+            name_suffix += f"_panel{iod_panel_k}_sc{int(iod_scale)}_ms{iod_strip}"
     active_n = NUM_N_BLOCKS - iod_skip_n
     if num_waves == 2:
         name_suffix += "_w2"
@@ -1862,12 +1902,16 @@ def compile_gemm1_a4w4_port(
                         global_typed_ptr(arg_out, T.i32)[dw] = fx.Int32(0)
             if const_expr(iod_rotation >= 0):
                 base = bx_i32 & fx.Int32(-8)
-                side = ((bx_i32 + fx.Int32(iod_rotation)) >> fx.Int32(2)) & fx.Int32(1)
+                side = iod_side(bx_i32, iod_rotation)
                 # Stripe pairs, not individual tiles, over four XCD pairs.
                 # Each XCD retains neighboring N tiles of one expert so
                 # the input rows stay hot. Leave incomplete groups alone.
                 pair = (bx_i32 & fx.Int32(3)) * xq + _udiv(bx_i32, 8)
-                if const_expr(active_n == 6 and NUM_N_BLOCKS == 6 and D_HIDDEN == 3584):
+                if const_expr(iod_strip > 0):
+                    pair = strip_pair(pair, xq * fx.Int32(4), active_n // 2, iod_strip)
+                elif const_expr(
+                    active_n == 6 and NUM_N_BLOCKS == 6 and D_HIDDEN == 3584
+                ):
                     # Three gate/up pairs per M block. Visit the same pair
                     # in two adjacent M blocks before moving on in N.
                     full = _udiv(pair, 6) * fx.Int32(6)
@@ -1927,6 +1971,8 @@ def compile_gemm1_a4w4_port(
                 bf16_act_quant=bf16_act_quant,
                 unsorted_topk=unsorted_topk,
                 iod_placed=iod_rotation >= 0,
+                iod_panel_k=iod_panel_k,
+                iod_scale=iod_scale,
             )
 
     @flyc.jit

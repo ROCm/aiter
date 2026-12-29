@@ -59,6 +59,9 @@ def compile_mixed_moe_gemm1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     iod_rotation: int = -1,
+    iod_panel_k: int = 0,
+    iod_scale: bool = False,
+    iod_strip: int = 0,
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -90,6 +93,9 @@ def compile_mixed_moe_gemm1(
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
         iod_rotation=iod_rotation,
+        iod_panel_k=iod_panel_k,
+        iod_scale=iod_scale,
+        iod_strip=iod_strip,
     )
 
 

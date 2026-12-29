@@ -19,6 +19,7 @@ from flydsl.expr.typing import (
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.typing import as_ir_value as _raw
 
+from ..moe_iod import K4_N2
 from .mxfp4_gemm_common import (
     _e8m0_from_amax,
     _inline_dpp_pair_amax,
@@ -267,6 +268,8 @@ def gemm2_body_v2(
     output_width=None,
     write_limit=None,
     iod=False,
+    iod_panel_k=0,
+    iod_scale=False,
 ):
     # GEMM2 double-buffers B weight and scale one tile ahead. bhoist issues that
     # prefetch above the LDS barrier; ascale_pf prefetches A-scale one tile ahead.
@@ -444,16 +447,39 @@ def gemm2_body_v2(
     b_catom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2 if use_nt else 0), 32)
 
     if const_expr(iod):
-        # K=384: one mask covers all three K steps of a 128-row group.
+        # One mask covers all 3 (TP8) or 24 (EP8) steps of a 128-row group.
         # The 256-row placement is shared across both BN128 and BN256.
         group = n_block_idx * fx.Int32(BN // 128) + _udiv(wave, 512 // BN)
         mask = global_typed_ptr(arg_bias, T.i32)[e * fx.Int32(28) + group]
         bits = fx.Uint32(rocdl.readfirstlane(T.i32, _raw(mask)))
         pair = _udiv(group, 4) * fx.Int32(2) + (group & fx.Int32(1))
-        start = e * fx.Int32(3584 * INTER_MAX // 8) + pair * fx.Int32(3 * 4096)
+        steps = INTER_MAX // 128
+        col_pair = e * fx.Int32(14) + pair
+        if const_expr(iod_panel_k == K4_N2):
+            # Alternating four-step runs for the two 128-row halves of BN256.
+            first = _udiv(col_pair, 2) * fx.Int32(2 * steps)
+            first = first + (col_pair & fx.Int32(1)) * fx.Int32(4)
+            start = first * fx.Int32(4096)
+            span = (steps - 4) * 2 + 4
+        elif const_expr(iod_panel_k != 0):
+            # Four EP experts contain seven full 8-column panels.
+            first = _udiv(col_pair, 8) * fx.Int32(8 * steps)
+            if const_expr(iod_panel_k == 8):
+                first = first + (col_pair & fx.Int32(7)) * fx.Int32(8)
+            else:
+                first = (
+                    first
+                    + (col_pair & fx.Int32(3)) * fx.Int32(8)
+                    + (col_pair & fx.Int32(4))
+                )
+            start = first * fx.Int32(4096)
+            span = (steps - iod_panel_k) * 8 + iod_panel_k
+        else:
+            start = col_pair * fx.Int32(steps * 4096)
+            span = steps
         lane_base = (wave * fx.Int32(BN // 64)) & fx.Int32(7)
-        # Index the six 8 KiB stripes in 1 KiB (16x128 FP4) cells.
-        iod_view = bq_view(arg_bq, start, 1, 48, 1)
+        # The view is indexed in 1 KiB (16x128 FP4) cells.
+        iod_view = bq_view(arg_bq, start, 1, span * 16, 1)
 
     def make_bq_view(j):
         col = n_block_idx * BN + wave * (BN // 4) + j * 16
@@ -476,6 +502,21 @@ def gemm2_body_v2(
     bq_views = [make_bq_view(j) for j in range_constexpr(numAccN)]
 
     mni_base = n_block_idx * (BN // 16 // 2) + wave * (BN // 64 // 2)
+    if const_expr(iod_scale):
+        # One scale chunk is 256 bytes. EP8 uses three 8 KiB stripes
+        # per 256 rows. TP8 fits two same-domain 256-row tiles per stripe.
+        sc_pair = e * fx.Int32(7) + _udiv(group, 4)
+        if const_expr(INTER_MAX == 3072):
+            sc_start = sc_pair * fx.Int32(3 * 4096)
+            sc_inner = (mni_base & fx.Int32(7)) * fx.Int32(12)
+            sc_count = 192
+        else:
+            sc_start = _udiv(sc_pair, 2) * fx.Int32(4096)
+            sc_inner = (sc_pair & fx.Int32(1)) * fx.Int32(16) + (
+                mni_base & fx.Int32(7)
+            ) * fx.Int32(2)
+            sc_count = 64
+        sc_view = scale_view(arg_bscale, sc_start, sc_count)
     bscale_views = [
         scale_view(
             arg_bscale,
@@ -511,8 +552,15 @@ def gemm2_body_v2(
             hi_v = fx.memref_load_vec(hi)
             dst.store(lo_v.shuffle(hi_v, list(range(B_NDW))))
         elif const_expr(iod):
-            side = fx.Int32((bits >> fx.Uint32(kt_rt)) & 1)
-            idx = kt_rt * fx.Int32(16) + side * fx.Int32(8) + lane_base + fx.Int32(j)
+            step = kt_rt * fx.Int32(kHalves) + fx.Int32(half)
+            side = fx.Int32((bits >> fx.Uint32(step)) & 1)
+            if const_expr(iod_panel_k == K4_N2):
+                step = _udiv(step, 4) * fx.Int32(8) + (step & fx.Int32(3))
+            elif const_expr(iod_panel_k != 0):
+                step = _udiv(step, iod_panel_k) * fx.Int32(8 * iod_panel_k) + (
+                    step & fx.Int32(iod_panel_k - 1)
+                )
+            idx = step * fx.Int32(16) + side * fx.Int32(8) + lane_base + fx.Int32(j)
             fx.copy(b_catom, iod_view[lane_div_16, lane_mod_16, idx, 0, None], dst)
         else:
             fx.copy(
@@ -523,11 +571,20 @@ def gemm2_body_v2(
 
     def issue_bscale_into(bsf, chunk_kt):
         for mw in range_constexpr(nPairs):
-            fx.copy(
-                sc_copy_atom,
-                bscale_views[mw][lane_div_16, lane_mod_16, chunk_kt, None],
-                bsf[mw],
-            )
+            if const_expr(iod_scale):
+                off = sc_inner + fx.Int32(mw * K_SCALE_CHUNKS_MAX) + chunk_kt
+                stripe = _udiv(off, 32)
+                side = fx.Int32((bits >> fx.Uint32(stripe + fx.Int32(24))) & 1)
+                pos = off + (stripe + side) * fx.Int32(32)
+                fx.copy(
+                    sc_copy_atom, sc_view[lane_div_16, lane_mod_16, pos, None], bsf[mw]
+                )
+            else:
+                fx.copy(
+                    sc_copy_atom,
+                    bscale_views[mw][lane_div_16, lane_mod_16, chunk_kt, None],
+                    bsf[mw],
+                )
 
     def issue_b_load_into(bqf, bsf, kt_rt):
         for j in range_constexpr(numAccN):

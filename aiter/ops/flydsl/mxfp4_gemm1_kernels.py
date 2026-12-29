@@ -41,6 +41,9 @@ def _get_compiled_mxfp4_gemm1_port(
     unsorted_topk=0,
     iod_rotation=-1,
     iod_skip_n=0,
+    iod_panel_k=0,
+    iod_scale=False,
+    iod_strip=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -71,6 +74,9 @@ def _get_compiled_mxfp4_gemm1_port(
         unsorted_topk=unsorted_topk,
         iod_rotation=iod_rotation,
         iod_skip_n=iod_skip_n,
+        iod_panel_k=iod_panel_k,
+        iod_scale=iod_scale,
+        iod_strip=iod_strip,
     )
 
 
@@ -306,6 +312,7 @@ def flydsl_mxfp4_gemm1(
                 "IOD MXMOE requires interleaved BN128 A8W4 with four N waves"
             )
         iod_rotation = w1_u8.rotation
+        iod_options = w1_u8.stage1_options(w1_scale_u8)
         # Skip whole gate/up tiles only when the caller explicitly declared
         # padding. V2 GEMM2 consumes the full K, so initialize both tails.
         if w1_u8.intermediate_pad and not unsorted and out_dtype == "fp8":
@@ -350,7 +357,7 @@ def flydsl_mxfp4_gemm1(
         num_xcds,
         topk if unsorted else 0,
         **(
-            {"iod_rotation": iod_rotation, "iod_skip_n": iod_skip_n}
+            {"iod_rotation": iod_rotation, "iod_skip_n": iod_skip_n, **iod_options}
             if iod_map is not None
             else {}
         ),

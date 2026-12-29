@@ -14,6 +14,8 @@ from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
 from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.jit.utils.chip_info import get_cu_num
 
+from ..moe_iod import K4_N2
+from .iod_panel import iod_side
 from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (
     gemm2_body_v2,
@@ -147,6 +149,8 @@ def compile_gemm2_a4w4_port(
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
     iod_rotation=-1,
+    iod_panel_k=0,
+    iod_scale=False,
 ):
     """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical."""
     SBM = _norm_sbm(SBM, BM)
@@ -251,17 +255,23 @@ def compile_gemm2_a4w4_port(
         aStages = 3 if (not g2_bf16_lds or 3 * slot_bytes <= c_lds_bytes) else 2
     if iod_rotation >= 0:
         if (
-            (INTER_MAX, BK) != (384, 128)
+            (INTER_MAX, BK) not in ((384, 128), (3072, 128), (3072, 256))
+            or iod_panel_k not in (0, 4, 8, K4_N2)
+            or (iod_panel_k and INTER_MAX != 3072)
+            or (a_dtype, b_dtype) != ("fp8", "fp4")
             or BN not in (128, 256)
             or persist
             or enable_bias
-            or epilog != "atomic"
+            or epilog not in ("atomic", "reduce")
+            or out_dtype != "bf16"
         ):
             raise ValueError(
-                "IOD V2 requires a nonpersistent, bias-free Kimi TP8 atomic kernel"
+                "IOD V2 requires a nonpersistent, bias-free Kimi A8W4 BF16 atomic or reduce kernel"
             )
-        # Keep all three 128-wide K tiles resident in LDS.
-        aStages = 3
+        # TP8 can keep all three K tiles resident. EP8 keeps the tuned
+        # double-buffer / alias-fence policy for its 12 or 24 iterations.
+        if INTER_MAX == 384:
+            aStages = 3
     a_slot_alias = aStages <= kStages
     lds_bytes = max(c_lds_bytes, aStages * slot_bytes)
     # _ldspa: the bf16 scatter epilogue writes C through LDS with 16-byte nt stores.
@@ -359,7 +369,7 @@ def compile_gemm2_a4w4_port(
     )
 
     if iod_rotation >= 0:
-        name += f"_iod{iod_rotation}"
+        name += f"_iod{iod_rotation}_pk{iod_panel_k}_sc{int(iod_scale)}"
 
     @fx.struct
     class SharedStorage:
@@ -495,6 +505,8 @@ def compile_gemm2_a4w4_port(
                 g2_prefetch_ids=g2_prefetch_ids,
                 mn_idx=mn_idx,
                 iod=iod_rotation >= 0,
+                iod_panel_k=iod_panel_k,
+                iod_scale=iod_scale,
                 reduce_store_cache_modifier=_reduce_store_cache_modifier,
                 resolved_input_rows=resolved_input_rows,
                 output_n_base=output_n_base,
@@ -528,7 +540,7 @@ def compile_gemm2_a4w4_port(
                 # Paired XCDs traverse the same 256-column stripe pair.
                 # BN128 consumes two halves, BN256 consumes a whole stripe.
                 base = bx_i32 & fx.Int32(-8)
-                side = ((bx_i32 + fx.Int32(iod_rotation)) >> fx.Int32(2)) & fx.Int32(1)
+                side = iod_side(bx_i32, iod_rotation)
                 pair = (bx_i32 & fx.Int32(3)) * _udiv(bound, 8) + _udiv(bx_i32, 8)
                 if const_expr(BN == 128):
                     mapped = (
@@ -796,6 +808,8 @@ def get_g2(
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
     iod_rotation=-1,
+    iod_panel_k=0,
+    iod_scale=False,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -839,7 +853,7 @@ def get_g2(
         bool(g2_scatter_lds_pairs),
     )
     if iod_rotation >= 0:
-        key += (iod_rotation,)
+        key += (iod_rotation, iod_panel_k, iod_scale)
     launch = G2_CACHE.get(key)
     if launch is None:
         compile_g2 = functools.partial(
@@ -866,7 +880,15 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
-            **({"iod_rotation": iod_rotation} if iod_rotation >= 0 else {}),
+            **(
+                dict(
+                    iod_rotation=iod_rotation,
+                    iod_panel_k=iod_panel_k,
+                    iod_scale=iod_scale,
+                )
+                if iod_rotation >= 0
+                else {}
+            ),
         )
         # The key holds every compile argument, the env knobs resolved above
         # included. The cache builds an entry from a launcher it compiles
@@ -927,18 +949,40 @@ def mxfp4_moe_gemm2(
     from ..moe_iod import PlacedMoEWeight
 
     iod_rotation = -1
+    iod_panel_k = 0
+    iod_scale = False
     iod_map = None
     if isinstance(w2_u8, PlacedMoEWeight):
         if (
-            (D_HIDDEN, D_INTER, NE) != (3584, 384, 896)
+            D_HIDDEN != 3584
+            or (D_INTER, NE, BK)
+            not in ((384, 896, 128), (3072, 112, 128), (3072, 112, 256))
             or w2_u8.shape != (NE, D_HIDDEN, D_INTER // 2)
-            or (BK, epilog, out_dtype) != (128, "atomic", "bf16")
+            or epilog not in ("atomic", "reduce")
+            or out_dtype != "bf16"
             or BN not in (128, 256)
             or persist
-            or is_ep
+            or (is_ep and D_INTER != 3072)
         ):
-            raise ValueError("placed V2 W2 supports only native Kimi TP8 atomic GEMM2")
+            raise ValueError(
+                "placed V2 W2 supports only native Kimi EP8/TP8 atomic or reduce GEMM2"
+            )
+        if epilog == "reduce" and (
+            not out.is_contiguous()
+            or out.numel() < M_logical * topk * D_HIDDEN
+        ):
+            raise ValueError("IOD reduce needs contiguous storage for all route rows")
         iod_rotation = w2_u8.rotation
+        iod_panel_k = w2_u8.panel_k
+        iod_scale = w2_u8.placed_scale is not None
+        if iod_scale and (
+            w2_scale_u8 is None
+            or not w2_scale_u8.is_contiguous()
+            or w2_scale_u8.device != out.device
+            or w2_scale_u8.nbytes != w2_u8.placed_scale.nbytes
+            or w2_scale_u8.data_ptr() != w2_u8.placed_scale.data_ptr()
+        ):
+            raise ValueError("expected the original IOD-placed W2 scale")
         w2_u8, iod_map = w2_u8.unpack_args(
             2, "", a_dtype, b_dtype, bias, out.device, D_INTER, 256
         )
@@ -1040,6 +1084,8 @@ def mxfp4_moe_gemm2(
         use_valid_token_count=use_valid_token_count,
         g2_scatter_lds_pairs=g2_scatter_lds_pairs,
         iod_rotation=iod_rotation,
+        iod_panel_k=iod_panel_k,
+        iod_scale=iod_scale,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
     if persist:

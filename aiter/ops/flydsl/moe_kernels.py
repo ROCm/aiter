@@ -993,6 +993,9 @@ def compile_flydsl_moe_stage1(
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
     iod_rotation: int = -1,
+    iod_panel_k: int = 0,
+    iod_scale: bool = False,
+    iod_strip: int = 0,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1064,6 +1067,9 @@ def compile_flydsl_moe_stage1(
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
             iod_rotation=iod_rotation,
+            iod_panel_k=iod_panel_k,
+            iod_scale=iod_scale,
+            iod_strip=iod_strip,
         )
     else:
         raise ValueError(
@@ -1962,6 +1968,7 @@ def _flydsl_moe_stage1_impl(
         # when a different token bucket selects a wider plain N tile.
         tile_n = w1.tile_n
         iod_rotation = w1.rotation
+        iod_options = w1.stage1_options(w1_scale)
         w1, iod_map = w1.unpack_args(
             1,
             gate_mode,
@@ -2323,6 +2330,7 @@ def _flydsl_moe_stage1_impl(
         compile_kwargs["v2_output_layout"] = True
     if iod_map is not None:
         compile_kwargs["iod_rotation"] = iod_rotation
+        compile_kwargs.update(iod_options)
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -2642,6 +2650,8 @@ def _flydsl_moe_stage2_impl(
     if isinstance(w2, PlacedMoEWeight):
         if _compile_kernel is not compile_flydsl_moe_stage2:
             raise ValueError("IOD requires the gfx950 mixed MoE launcher")
+        if w2.panel_k or w2.placed_scale is not None:
+            raise ValueError("W2 panels and placed scales require FlyDSL V2 GEMM2")
         iod_rotation = w2.rotation
         w2, iod_map = w2.unpack_args(
             2,
