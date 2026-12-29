@@ -1472,6 +1472,17 @@ def _gemm_a8w8_bpreshuffle_into(
     # with XQ zero-padded to match.
     if w_k > k:
         XQ = F.pad(XQ.contiguous(), (0, w_k - k), value=0)
+    if get_gfx() == "gfx1250-strict" and not is_int8:
+        from .triton.gemm.basic.gemm_a8w8 import gemm_a8w8_preshuffle
+
+        return gemm_a8w8_preshuffle(
+            XQ,
+            WQ.view(n // 16, w_k * 16),
+            x_scale,
+            w_scale.reshape(-1),
+            dtype=dtype,
+            y=Y,
+        )
     if config is not None:
         libtype = config["libtype"]
         splitK = int(config["splitK"])
@@ -1602,11 +1613,8 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
     config = _bpreshuffle_config(XQ, WQ)
     # _gemm_a8w8_bpreshuffle_into hands a flydsl row to gemm_a8w8_bpreshuffle_flydsl,
     # which runs run_gemm_a8w8_bpreshuffle_gfx1250 on gfx1250.
-    if (
-        config is None
-        or config["libtype"] != "flydsl"
-        or not is_gfx1250_family(get_gfx())
-    ):
+    # gfx1250-strict lacks the FlyDSL GEMM's 16x16x128 fp8 WMMA.
+    if config is None or config["libtype"] != "flydsl" or get_gfx() != "gfx1250":
         return None
     from .flydsl.bpreshuffle_gemm_gfx1250 import parse_wmma_kernel_name
 
@@ -2867,6 +2875,9 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
 
         kernelName = str(config.get("kernelName", "")) if config is not None else ""
         backend = kernelName if kernelName in ("triton", "gluon") else None
+        # gfx1250-strict reuses gfx1250 rows; its Gluon preshuffle path is off.
+        if backend == "gluon" and gfx == "gfx1250-strict":
+            backend = None
         xq = XQ if XQ.dtype != torch.uint8 else XQ.view(dtypes.fp8)
         wq = WQ if WQ.dtype != torch.uint8 else WQ.view(dtypes.fp8)
         # The triton impl accepts a pre-allocated output via `y=`; forward `out`
