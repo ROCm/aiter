@@ -14,6 +14,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 FP8_MAX = 448.0
+# One FP8 E4M3 step: 3 mantissa bits, smallest subnormal 2**-9.
+FP8_RTOL = 0.125
+FP8_ATOL = 2**-9
 # Skipping the bf16 rounding after RoPE moves at least 0.6% of the values.
 MAX_MISMATCH = 1e-3
 
@@ -45,9 +48,10 @@ def generate_fused_gemm_a16w16_rope_cache_inputs(
     max_position = 4096
     num_blocks = -(-2 * M // block_size)
 
-    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
-    w = torch.randn((n, K), dtype=torch.bfloat16, device="cuda") * K**-0.5
-    bias = torch.randn((n,), dtype=torch.bfloat16, device="cuda")
+    # Values on a grid make the fp32 sum of the GEMM exact in any order.
+    x = (torch.randint(-255, 256, (M, K), device="cuda") / 32).bfloat16()
+    w = (torch.randint(-255, 256, (n, K), device="cuda") / 2**15).bfloat16()
+    bias = (torch.randint(-255, 256, (n,), device="cuda") / 128).bfloat16()
     positions = torch.randint(0, max_position, (M,), device="cuda")
 
     inv_freq = 10000.0 ** (-torch.arange(rot, dtype=torch.float32, device="cuda") / rot)
@@ -156,14 +160,16 @@ GPT_OSS = (2880, 64, 8, 64, e4m3_dtype)
 GQA = (1024, 8, 2, 128, torch.uint8)
 
 
-def assert_fp8_close(actual, expected):
-    """The GEMM of the reference sums in another order, so a few values may differ.
-
-    A tie in the bf16 rounding of the GEMM output moves one value, and RoPE can move
-    the FP8 value of an element that is close to zero by more than one FP8 step.
-    """
+def assert_fp8_close(actual, expected, num_values):
+    """A last-bit tie in RoPE or in the Q scale may move a few values one FP8 step."""
     differ = (actual.view(torch.uint8) != expected.view(torch.uint8)).sum().item()
-    assert differ <= MAX_MISMATCH * expected.numel() + 1, f"{differ} values differ"
+    assert differ <= MAX_MISMATCH * num_values, f"{differ} of {num_values} differ"
+    torch.testing.assert_close(
+        actual.view(e4m3_dtype).float(),
+        expected.view(e4m3_dtype).float(),
+        rtol=FP8_RTOL,
+        atol=FP8_ATOL,
+    )
 
 
 def check_against_reference(inputs, heads, q_out=None):
@@ -171,18 +177,21 @@ def check_against_reference(inputs, heads, q_out=None):
 
     out = fused_gemm_a16w16_rope_cache(*inputs, *heads, q_out=q_out)
 
+    key_cache, value_cache = inputs[6], inputs[7]
     assert out.dtype == e4m3_dtype
-    assert_fp8_close(out, q_ref)
+    assert_fp8_close(out, q_ref, q_ref.numel())
+    _, num_kv_heads, head_size = heads
+    written = (inputs[5] >= 0).sum().item() * num_kv_heads * head_size
+    key_bytes = _storage_bytes(key_cache)
+    written_mask = torch.zeros_like(key_bytes, dtype=torch.bool)
+    cache_mask = torch.as_strided(
+        written_mask, key_cache.shape, key_cache.stride(), key_cache.storage_offset()
+    )
     slots = inputs[5][inputs[5] >= 0]
-    for cache, ref in ((inputs[6], key_ref), (inputs[7], value_ref)):
-        stored = _storage_bytes(cache)
-        written = torch.zeros_like(stored, dtype=torch.bool)
-        view = torch.as_strided(
-            written, cache.shape, cache.stride(), cache.storage_offset()
-        )
-        view[slots // cache.shape[1], slots % cache.shape[1]] = True
-        assert torch.equal(stored[~written], ref[~written])
-        assert_fp8_close(stored[written], ref[written])
+    cache_mask[slots // key_cache.shape[1], slots % key_cache.shape[1]] = True
+    assert torch.equal(key_bytes[~written_mask], key_ref[~written_mask])
+    assert_fp8_close(key_bytes[written_mask], key_ref[written_mask], written)
+    assert torch.equal(_storage_bytes(value_cache), value_ref)
     return out
 
 
@@ -309,6 +318,7 @@ def test_fused_gemm_a16w16_rope_cache_row_offsets_past_int32():
     # With this row stride, rows 16 and 17 start 2**31 elements or more into x.
     stride = 2**27
     x = torch.empty(M * stride, dtype=torch.bfloat16, device="cuda")
-    inputs[0] = x.as_strided((M, K), (stride, 1))
-    inputs[0].copy_(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"))
+    strided = x.as_strided((M, K), (stride, 1))
+    strided.copy_(inputs[0])
+    inputs[0] = strided
     check_against_reference(inputs, (num_q_heads, num_kv_heads, head_size))
