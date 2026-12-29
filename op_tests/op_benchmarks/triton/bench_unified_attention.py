@@ -1,13 +1,16 @@
 import argparse
+import collections
 import functools
 import itertools
 import sys
+import time
 from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
 import triton
 
+from aiter import logger
 from aiter.ops.triton.attention.unified_attention import unified_attention
 from aiter.ops.triton.utils.shuffle import shuffle_scale_batched
 from aiter.ops.triton.utils.types import e4m3_dtype
@@ -901,6 +904,116 @@ def run_benchmark(custom, args):
     bench_fn.run(None, print_data=True)
 
 
+def _variant_contexts(max_sk):
+    """Each power of two up to max_sk, one past it, and max_sk."""
+    contexts = {max_sk}
+    p = 1
+    while p <= max_sk:
+        contexts.update((p, p + 1))
+        p *= 2
+    return sorted(c for c in contexts if c <= max_sk)
+
+
+def run_variant_count(args):
+    """Sweep 1 to -b requests, each -sq and each _variant_contexts(-sk).
+
+    Log the compiled variants per kernel, the sweep time and their device memory.
+    """
+    fmt = KV_FORMATS[args.kv_format]
+    hk = args.hk or args.hq
+    block_size = args.block_size or DEFAULT_BLOCK_SIZE
+    query_lens = args.sq if isinstance(args.sq, list) else [args.sq]
+    max_sk = (max(args.sk) if isinstance(args.sk, list) else args.sk) or max(query_lens)
+    num_blocks = max(args.b * triton.cdiv(max_sk, block_size), 2048)
+    fixed = dict(
+        zip(
+            _UA_FIXED_FIELDS,
+            _make_ua_cache(
+                fmt,
+                hk,
+                args.d,
+                args.dv,
+                block_size,
+                num_blocks,
+                args.shuffled_kv_cache,
+                ref=False,
+            ),
+        )
+    )
+    window_size = (
+        (args.sliding_window - 1, 0) if args.sliding_window is not None else (-1, -1)
+    )
+    kernel_fn = _make_unified_attention_fn(
+        window_size,
+        args.shuffled_kv_cache,
+        args.equal_seqlen_q,
+        args.fp8_pv,
+        args.backend,
+        args.bidirectional_query_block,
+    )
+
+    compiles = collections.Counter()
+
+    def count_compile(*_, **kwargs):
+        compiles[getattr(kwargs.get("fn"), "name", "?")] += 1
+        return False
+
+    previous_hook = triton.knobs.runtime.jit_post_compile_hook
+    triton.knobs.runtime.jit_post_compile_hook = count_compile
+    calls = 0
+    torch.cuda.synchronize()
+    free_before = torch.cuda.mem_get_info()[0]
+    reserved_before = torch.cuda.memory_reserved()
+    start = time.perf_counter()
+    try:
+        for query_len in query_lens:
+            for num_seqs in range(1, args.b + 1):
+                # The block table is as wide as max_sk, as in serving.
+                pool = dict(
+                    zip(
+                        _UA_POOL_FIELDS,
+                        _make_ua_rotating_inputs(
+                            [(query_len, max_sk)] * num_seqs,
+                            (args.hq, hk),
+                            args.d,
+                            args.dv,
+                            block_size,
+                            num_blocks,
+                            fmt.prep_q,
+                            args.fp8_output,
+                            args.out_scale,
+                        ),
+                    )
+                )
+                # Each request reads only query_len keys, so the launch is short.
+                pool["seqused_k"].fill_(query_len)
+                for max_seqlen_k in _variant_contexts(max_sk):
+                    if max_seqlen_k < query_len:
+                        continue
+                    kernel_fn(**fixed, **{**pool, "max_seqlen_k": max_seqlen_k})
+                    calls += 1
+        torch.cuda.synchronize()
+    finally:
+        triton.knobs.runtime.jit_post_compile_hook = previous_hook
+    elapsed = time.perf_counter() - start
+    # Loaded kernels and their scratch memory are outside the PyTorch allocator.
+    kernel_mib = (
+        free_before
+        - torch.cuda.mem_get_info()[0]
+        - (torch.cuda.memory_reserved() - reserved_before)
+    ) / 2**20
+
+    for name, count in sorted(compiles.items()):
+        logger.info("%s: %d variants", name, count)
+    logger.info(
+        "%d variants over %d launches in %.1f s, %.0f MiB of device memory",
+        sum(compiles.values()),
+        calls,
+        elapsed,
+        kernel_mib,
+    )
+
+
 def parse_int_or_list(value):
     if "," in value:
         return [int(x) for x in value.split(",")]
@@ -1001,6 +1114,14 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Make all keys in each request query block visible to every query row",
     )
+    parser.add_argument(
+        "-count_variants",
+        action="store_true",
+        default=False,
+        help="Do not time. Count the kernel variants that unified_attention compiles, "
+        "and their device memory, for 1 to -b requests, each query length in -sq, "
+        "and max_seqlen_k at each power of two up to -sk, one past it, and -sk",
+    )
 
     parser.add_argument(
         "--shuffled_kv_cache",
@@ -1036,6 +1157,10 @@ def main(args: list[str] | None = None) -> None:
             args.b and args.hq and args.sq and args.d and args.dv
         ), "Custom config requires -b, -hq, -sq, -d (and optionally -dv)"
 
+    if args.count_variants:
+        assert custom_config, "-count_variants requires -b, -hq, -sq, -d"
+        run_variant_count(args)
+        return
     run_benchmark(custom_config, args)
 
 
