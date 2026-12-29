@@ -4734,7 +4734,7 @@ def test_the_shipped_swiglu_limit_rows_run_their_kernels_clamped():
     for arch in archs:
         check(arch)
     assert checked == {
-        ("gfx942", "QuantType.per_1x128", False): 96,
+        ("gfx942", "QuantType.per_1x128", False): 186,
         ("gfx942", "QuantType.per_Token", False): 90,
         ("gfx950", "QuantType.per_1x128", False): 312,
     }
