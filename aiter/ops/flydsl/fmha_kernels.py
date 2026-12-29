@@ -649,8 +649,10 @@ def flydsl_flash_attn_varlen_func(
     and ending at the total token count for Q and K/V respectively. Each
     max_seqlen_q / max_seqlen_k must cover the longest corresponding sequence.
     Values are not checked on the host to avoid synchronizing the device.
-    Each sequence must span less than 2 GiB per tensor, the K/V tile must fit
-    in 64 KiB of LDS and softmax_scale must be finite and at least 1e-28.
+    Each sequence must span less than 2 GiB per tensor. Rounding max_seqlen_q
+    up to a query tile must keep the per-sequence output span at or below
+    4 GiB. The K/V tile must fit in 64 KiB of LDS and softmax_scale must
+    be finite and at least 1e-28.
     Broadcast or overlapping output storage is unsupported.
 
     Call this entry directly on gfx11. Unsupported calls raise ValueError.
@@ -997,7 +999,8 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     and ending at total, with max_seqlen at least the longest sequence.
     Values are not checked on the host to avoid synchronizing the device.
     Each sequence must span less than 2 GiB per tensor, including row strides.
-    softmax_scale must be finite and at least 1e-28.
+    Rounding max_seqlen up to a query tile must keep the per-sequence output
+    span at or below 4 GiB. softmax_scale must be finite and at least 1e-28.
 
     Returns ``[total, H, D]`` (``out`` if given), or None when the call is not
     supported here, so the caller falls back to the unfused path. gfx110x /

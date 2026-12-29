@@ -2100,6 +2100,39 @@ def _check_varlen_replay_tiles(
             check(*boundary)
 
 
+@pytest.mark.parametrize(
+    "mode,dim,limit",
+    [("plain", 256, 32768), ("causal", 256, 65536), ("rope", 64, 262144)],
+)
+def test_gfx1151_varlen_padded_output(monkeypatch, mode, dim, limit):
+    """One more head makes padded stores wrap past 4 GiB into row zero."""
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    ops = flydsl_fmha_kernels._gfx11_varlen_ops()
+    monkeypatch.setattr(ops, "launch_varlen", lambda *args, **kwargs: None)
+    with dry_run("gfx1151", 40, python_ops=True), torch.inference_mode():
+        cu = torch.empty(2, dtype=torch.int32, device="cuda")
+
+        def call(heads):
+            x = torch.empty((1, heads, dim), dtype=torch.bfloat16, device="cuda")
+            if mode == "rope":
+                qkv = x.new_empty((1, 3 * heads * dim))
+                cs = x.new_empty((1, dim // 2))
+                return flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
+                    qkv, heads, cs, cs, cu, 1
+                )
+            return flydsl_flash_attn_varlen_func(
+                x, x, x, cu, cu, 1, 1, causal=mode == "causal"
+            )
+
+        assert call(limit) is not None
+        if mode == "rope":
+            assert call(limit + 1) is None
+        else:
+            with pytest.raises(ValueError, match="padded output"):
+                call(limit + 1)
+
+
 def test_gfx1151_varlen_launch_requires_buffers():
     from aiter.ops.flydsl.kernels.fmha_gfx1100.flash_attn_varlen_func_gfx11 import (
         launch_varlen,

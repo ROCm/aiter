@@ -39,6 +39,7 @@ from ...fmha_kernels import (
 )
 from .flash_attn_func_gfx11 import (
     LDS_LIMIT_BYTES,
+    WMMA_MNK,
     build_flash_attn_func_module_gfx11,
     lds_bytes,
 )
@@ -612,6 +613,14 @@ def _valid_cu_seqlens(cu, device):
     )
 
 
+def _varlen_output_fits(max_q, heads, dim, num_waves):
+    # Padded rows also issue stores. Their 32-bit byte offsets must not
+    # wrap into valid rows before the buffer descriptor drops the stores.
+    block_m = WMMA_MNK * num_waves
+    padded_rows = -(-max_q // block_m) * block_m
+    return padded_rows * heads * dim * 2 <= 2**32
+
+
 def _varlen_output(out, shape, source):
     if out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0:
         return out
@@ -802,6 +811,10 @@ def flash_attn_varlen_func_gfx11(
         num_waves, block_n, head_group, vt_rows = _gfx11_varlen_config(
             arch, max_seqlen_q, max_seqlen_k, num_heads, head_dim, batch, causal
         )
+    if not _varlen_output_fits(max_seqlen_q, num_heads, head_dim, num_waves):
+        if allow_fallback:
+            return None
+        raise ValueError("padded output span exceeds 4 GiB per sequence")
     if allow_fallback and lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
         return None
     # Switching the current device costs several microseconds; a 208-token ViT
@@ -1046,6 +1059,8 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
                     if lo <= total <= hi:
                         num_waves, block_n, vt_rows = tile
                         break
+    if not _varlen_output_fits(max_seqlen, num_heads, head_dim, num_waves):
+        return None
     # Wide heads can fit a single 32-key tile even when 64 keys exceed LDS.
     if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
         block_n = 32
