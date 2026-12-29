@@ -219,6 +219,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     n_major: bool = False,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    swiglu: float = 0.0,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -247,9 +248,26 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     the generic non-batched kernel with tile_n divisible by 64. A positive
     ``swiglu_limit`` upper-clamps gate and clamps up to [-limit, limit]
     before SiLU; zero disables clamping. The limit is a compile-time constant.
+
+    ``swiglu`` > 0 (a compute kernel with tile_n 256, with ``y_scale_out``): the
+    limit of MiniMax-M3's SwiGLU, applied to gate / up rows in alternating blocks
+    of 64 before the quant; Out is ``[M, N//2]``.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
+    swiglu = float(swiglu)
+    if swiglu and not (
+        swiglu > 0
+        and fuse_quant
+        and compute_bound
+        and tile_n == 256
+        and batch == 1
+        and Out.shape == (XQ.shape[0], WQ.shape[0] // 2)
+    ):
+        raise ValueError(
+            "swiglu needs y_scale_out, a non-batched compute kernel with tile_n 256 "
+            "and Out[M, N//2]"
+        )
     gate_up = bool(gate_up)
     swiglu_limit = float(swiglu_limit)
     if not swiglu_limit >= 0 or (swiglu_limit > 0 and not gate_up):
@@ -651,6 +669,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             bool(split_fence),
             int(wave_order),
             bool(n_major),
+            swiglu,
             specialization_key=specialization
             + (
                 fuse_quant,
@@ -659,6 +678,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                 bool(split_fence),
                 int(wave_order),
                 bool(n_major),
+                swiglu,
             ),
         )
     else:
@@ -1022,6 +1042,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     y_scale_out: Tensor | None = None,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    swiglu: float = 0.0,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
@@ -1029,7 +1050,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
     ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
-    ``y_scale_out``, ``gate_up`` and ``swiglu_limit``: see
+    ``y_scale_out``, ``gate_up``, ``swiglu_limit`` and ``swiglu``: see
     ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
@@ -1071,6 +1092,89 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         y_scale_out=y_scale_out,
         gate_up=gate_up,
         swiglu_limit=swiglu_limit,
+        swiglu=swiglu,
+    )
+
+
+#: Rows of gate, then of up, in the weight of the SwiGLU epilogue (GATE_UP_BLOCK of
+#: kernels.gemm_a8w8_256x256_gfx1250).
+GATE_UP_BLOCK = 64
+# The epilogue's kernel up to so many rows: the M tile whose workgroups fill the CUs
+# (N 6144 is 24 of them), timed on MI455X at its power cap, where a served step runs.
+_SWIGLU_ROWS = (
+    (1024, "t128x256x128_mw2_nw2_nb4_sk1_cm4_cn4"),
+    (1536, "t192x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ea_sf"),
+    (2048, "t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_eab_sf"),
+    (3072, "t192x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ea_sf"),
+    (4096, "t256x256x128_mw2_nw2_nb2_sk1_cm2_cn4_eab_sf"),
+    (6144, "t192x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ea_sf"),
+    (float("inf"), "t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_eab_sf"),
+)
+# Below, the tuned GEMM and the activation's own launch are level or ahead.
+SWIGLU_MIN_ROWS = 1024
+
+
+def _swiglu_kernel(M: int) -> str:
+    row = next(name for most, name in _SWIGLU_ROWS if M <= most)
+    return f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_{row}"
+
+
+def interleave_gate_up_blocks(weight: Tensor, w_scale: Tensor) -> tuple[Tensor, Tensor]:
+    """A 16x16 preshuffled MXFP8 weight ``[gate; up]`` ``(N, K)`` and its 32x4
+    shuffled 1x32 scale ``(N, K//32)`` with gate and up in alternating blocks of
+    ``GATE_UP_BLOCK`` rows: the operands of ``run_gemm_a8w8_mxfp8_32_swiglu_gfx1250``.
+    """
+    n = weight.shape[0]
+    if n % (2 * GATE_UP_BLOCK):
+        raise ValueError(f"N={n} is not whole pairs of {GATE_UP_BLOCK}-row blocks")
+
+    def alternate(t):
+        # Both shuffles keep a block's rows together, so blocks move whole.
+        raw = t.contiguous().view(torch.uint8)
+        blocks = raw.view(2, n // (2 * GATE_UP_BLOCK), GATE_UP_BLOCK * raw.shape[1])
+        return (
+            blocks.transpose(0, 1).reshape(n, raw.shape[1]).contiguous().view(t.dtype)
+        )
+
+    return alternate(weight), alternate(w_scale)
+
+
+def mxfp8_32_swiglu_supported(M: int, N: int, K: int) -> bool:
+    """Whether ``run_gemm_a8w8_mxfp8_32_swiglu_gfx1250`` takes this shape. N: whole clusters of
+    its four 256-column tiles, as a fused quant has no ragged N."""
+    return (
+        M >= SWIGLU_MIN_ROWS
+        and N % 1024 == 0
+        and mxfp8_32_kernel_launchable(_swiglu_kernel(M), M, N, K)
+    )
+
+
+def run_gemm_a8w8_mxfp8_32_swiglu_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    y_scale_out: Tensor,
+    swiglu_limit: float,
+) -> Tensor:
+    """MiniMax-M3's SwiGLU of a gate/up projection, quantized, in the GEMM:
+    ``gate * sigmoid(1.702 gate) * (up + 1)`` with gate clamped to ``swiglu_limit``
+    and up to both sides of it. ``WQ`` / ``w_scale`` ``(N, K)`` from
+    ``interleave_gate_up_blocks``; Out ``(M, N//2)`` E4M3 and ``y_scale_out``
+    ``(M, N//64)`` E8M0, the bytes of the bf16 GEMM, that activation stored as bf16
+    and its group-32 quant."""
+    if not swiglu_limit > 0:
+        raise ValueError(f"the SwiGLU needs a positive limit, got {swiglu_limit}")
+    return run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+        XQ,
+        WQ,
+        x_scale,
+        w_scale,
+        Out,
+        _swiglu_kernel(XQ.shape[0]),
+        y_scale_out=y_scale_out,
+        swiglu=swiglu_limit,
     )
 
 
