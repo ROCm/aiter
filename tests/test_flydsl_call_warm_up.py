@@ -582,6 +582,52 @@ def test_a_stamp_holds_only_for_its_table_where_it_was_read_and_is_kept(
     assert aot_warm_up.valid_stamp(stamp) is None and held.exists()
 
 
+def test_direct_tuning_file_invalidates_only_the_replay_that_uses_it(
+    tmp_path, monkeypatch
+):
+    import dataclasses
+    import sys
+
+    from aiter.aot.flydsl import aot_warm_up, call_replay, call_warm_up
+
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text("{}")
+    table = tmp_path / "tile.json"
+    signature = dataclasses.replace(
+        _signature(), module=__name__, args=(("metadata", str(metadata)),)
+    )
+
+    def configs(sig, arch, cu_num):
+        assert (sig, arch, cu_num) == (signature, "gfx1150", 16)
+        return table
+
+    monkeypatch.setattr(sys.modules[__name__], "configs", configs, raising=False)
+
+    def dependencies(hook):
+        entry = call_warm_up.Entry(signature.entry, __name__, "op", config_files=hook)
+        paths = call_replay._named_files(signature, entry, "gfx1150", 16)
+        deps = aot_warm_up.replay_deps([], {}, paths)
+        return aot_warm_up.with_parent_env(deps)
+
+    plain = dependencies(None)
+    hook = f"{__name__}:configs"
+    missing = dependencies(hook)
+    assert aot_warm_up.deps_changed(missing) is None
+    table.write_text('{"tile": 8}')
+    assert aot_warm_up.deps_changed(missing)[0] == "tables"
+    tuned = dependencies(hook)
+    assert aot_warm_up.deps_changed(tuned) is None
+    table.write_text('{"tile": 16}')
+    assert aot_warm_up.deps_changed(tuned)[0] == "tables"
+    updated = dependencies(hook)
+    table.unlink()
+    assert aot_warm_up.deps_changed(updated)[0] == "tables"
+    assert aot_warm_up.deps_changed(missing) is None
+    assert aot_warm_up.deps_changed(plain) is None
+    metadata.write_text('{"version": 2}')
+    assert aot_warm_up.deps_changed(plain)[0] == "tables"
+
+
 def test_a_stamp_check_hashes_a_table_again_only_once_it_changed(tmp_path):
     import hashlib
 

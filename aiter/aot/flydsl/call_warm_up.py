@@ -83,7 +83,9 @@ class Entry:
     (``fn(signature, arch, cu_num)``); ``archs``: archs with a replay
     (empty: all). For coupled shapes, ``variants`` is a ``module:fn`` yielding
     additional zero-argument calls from (signature, arch, cu_num) instead of
-    varying a single token dimension.
+    varying a single token dimension. ``config_files``: ``module:fn`` returning
+    tuning file paths for (signature, arch, cu_num) read outside
+    ``AITER_CONFIGS``. Called only in the replay process.
     ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
     ``call_replay``; ``probes`` runs in the waiting process)."""
 
@@ -107,6 +109,7 @@ class Entry:
     context: str | None = None
     load: str | None = None
     probes: str | None = None
+    config_files: str | None = None
 
     def parameters(self) -> tuple:
         return (
