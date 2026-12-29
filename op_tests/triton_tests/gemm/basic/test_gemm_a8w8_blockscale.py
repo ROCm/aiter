@@ -247,6 +247,13 @@ def test_legacy_gluon_import_path_warns():
     )
 
 
+def _skip_unless_gfx1250_gluon(shuffle):
+    # The preshuffle wrapper does not take gfx1250-strict.
+    archs = ("gfx1250",) if shuffle else ("gfx1250", "gfx1250-strict")
+    if DEVICE_ARCH not in archs:
+        pytest.skip(f"The Gluon blockscale kernel requires one of {archs}")
+
+
 def _gfx1250_base_config(M):
     # The default of every key, with a tile that fits M.
     return {
@@ -300,8 +307,7 @@ _GFX1250_KEY_CASES = [
 @pytest.mark.parametrize("M", [16, 256])
 @pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
 def test_gemm_a8w8_blockscale_gfx1250_keys(shuffle: bool, M: int, keys: dict):
-    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
-        pytest.skip("The gfx1250 Gluon blockscale kernel requires gfx1250")
+    _skip_unless_gfx1250_gluon(shuffle)
     N, dtype = 2048, torch.bfloat16
     config = dict(_gfx1250_base_config(M), **keys)
     K = config.pop("K", 4096)
@@ -349,8 +355,7 @@ def test_gemm_a8w8_blockscale_gfx1250_keys(shuffle: bool, M: int, keys: dict):
     ids=str,
 )
 def test_gemm_a8w8_blockscale_gfx1250_cluster_large_grid(keys: dict):
-    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
-        pytest.skip("The gfx1250 Gluon blockscale kernel requires gfx1250")
+    _skip_unless_gfx1250_gluon(True)
     M, N, K, dtype = 4096, 2048, 4096, torch.bfloat16
     config = dict(_gfx1250_base_config(M), **keys)
     x, weight, weight_shuffled, x_scale, x_scale_shuffled, w_scale, _ = (
@@ -483,8 +488,7 @@ _GFX1250_CLUSTER_CASES = [
 def test_gemm_a8w8_blockscale_gfx1250_cluster(
     shuffle: bool, M: int, N: int, keys: dict
 ):
-    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
-        pytest.skip("The gfx1250 Gluon blockscale kernel requires gfx1250")
+    _skip_unless_gfx1250_gluon(shuffle)
     K, dtype = 4096, torch.bfloat16
     config = dict(_gfx1250_base_config(M), **keys)
     x, weight, weight_shuffled, x_scale, x_scale_shuffled, w_scale, _ = (
