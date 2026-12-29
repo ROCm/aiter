@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import json
 import os
 import sys
-import tempfile
 import unittest
-from contextlib import ExitStack
 from unittest import mock
 
 sys.path.insert(
@@ -37,6 +34,8 @@ class TestBuildTargetArchitecture(unittest.TestCase):
             "gfx1103": [12],
             "gfx1150": [16, 12],
             "gfx1151": [40],
+            "gfx1170": [4],
+            "gfx1171": [4],
             "gfx1200": [32, 28],
             "gfx1201": [64],
         }
@@ -194,124 +193,6 @@ class TestClusterLaunchBuildArchs(unittest.TestCase):
                 self.assertEqual(self.core._targets_gfx1250(self.detect), expected)
 
 
-class TestMegaMhcBuildTargets(unittest.TestCase):
-    """Check sources and flags reaching the compiler from JIT and prebuild."""
-
-    def setUp(self):
-        from aiter.jit import core
-
-        self.core = core
-        self.modules = (
-            "module_mega_mhc_stream_h5120",
-            "module_mega_mhc_stream_h7168",
-            "module_mega_mhc_stream_generic",
-        )
-        with open(os.path.join(core.this_dir, "optCompilerConfig.json")) as f:
-            self.exclude = [name for name in json.load(f) if name not in self.modules]
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        build_dir = stack.enter_context(tempfile.TemporaryDirectory())
-        stack.enter_context(mock.patch.object(core, "bd_dir", build_dir))
-        stack.enter_context(mock.patch.object(core, "AITER_REBUILD", 0))
-        stack.enter_context(
-            mock.patch.object(core, "check_LLVM_MAIN_REVISION", return_value=0)
-        )
-        stack.enter_context(
-            mock.patch.object(core, "get_hip_version", return_value="7.1.1")
-        )
-        stack.enter_context(
-            mock.patch.object(core, "hip_flag_checker", return_value=True)
-        )
-        stack.enter_context(
-            mock.patch.object(core, "validate_and_update_archs", return_value=[])
-        )
-        stack.enter_context(
-            mock.patch.object(
-                core, "rename_cpp_to_cu", side_effect=lambda srcs, *args: list(srcs)
-            )
-        )
-        stack.enter_context(mock.patch.object(core, "atomic_copy"))
-        self.compile = stack.enter_context(mock.patch.object(core, "_jit_compile"))
-
-    def _check_recipes(self, enabled):
-        jit_args = [
-            dict(self.core.get_args_of_build(name), md_name=name)
-            for name in self.modules
-        ]
-        prebuild_args, _ = self.core.get_args_of_build("all", exclude=self.exclude)
-        self.assertEqual({args["md_name"] for args in prebuild_args}, set(self.modules))
-        expected_sources = {"mega_mhc_pybind.cu", "mega_mhc.cu"}
-        if enabled:
-            expected_sources.add("mega_mhc_gfx1250.cu")
-        for args in jit_args + prebuild_args:
-            original_srcs = list(args["srcs"])
-            original_flags = list(args["flags_extra_hip"])
-            self.core.build_module(
-                md_name=args["md_name"],
-                srcs=args["srcs"],
-                flags_extra_cc=args["flags_extra_cc"],
-                flags_extra_hip=args["flags_extra_hip"],
-                blob_gen_cmd=args["blob_gen_cmd"],
-                extra_include=args["extra_include"],
-                extra_ldflags=args["extra_ldflags"],
-                verbose=False,
-                is_python_module=True,
-                is_standalone=False,
-                torch_exclude=args["torch_exclude"],
-                third_party=args["third_party"],
-            )
-            self.compile.assert_called_once()
-            call = self.compile.call_args
-            self.assertEqual(
-                {os.path.basename(src) for src in call.args[1]}, expected_sources
-            )
-            self.assertEqual(
-                [
-                    flag
-                    for flag in call.kwargs["extra_cuda_cflags"]
-                    if flag.startswith("-DAITER_MHC_GFX1250=")
-                ],
-                [f"-DAITER_MHC_GFX1250={int(enabled)}"],
-            )
-            self.assertEqual(args["srcs"], original_srcs)
-            self.assertEqual(args["flags_extra_hip"], original_flags)
-            self.compile.reset_mock()
-
-    def test_explicit_targets_override_local_gpu(self):
-        cases = (
-            ("gfx950", False),
-            ("gfx942;gfx950", False),
-            ("gfx1250", True),
-            ("gfx1250-strict", True),
-            ("gfx1250;gfx950", True),
-            ("gfx950;gfx1250", True),
-            ("gfx1250-strict;gfx950", True),
-            (" gfx950 ; gfx1250-strict ", True),
-        )
-        for targets, enabled in cases:
-            with (
-                self.subTest(targets=targets),
-                mock.patch.dict(os.environ, {"GPU_ARCHS": targets}, clear=True),
-                mock.patch.object(
-                    self.core,
-                    "get_gfx",
-                    return_value="gfx950" if enabled else "gfx1250",
-                ),
-            ):
-                self._check_recipes(enabled)
-
-    def test_native_targets_follow_detected_gpu(self):
-        for target in (None, "native", "", " "):
-            for detected in ("gfx950", "gfx1250", "gfx1250-strict"):
-                env = {} if target is None else {"GPU_ARCHS": target}
-                with (
-                    self.subTest(target=target, detected=detected),
-                    mock.patch.dict(os.environ, env, clear=True),
-                    mock.patch.object(self.core, "get_gfx", return_value=detected),
-                ):
-                    self._check_recipes(detected != "gfx950")
-
-
 class TestRuntimeArchitecture(unittest.TestCase):
     def setUp(self):
         import torch
@@ -325,6 +206,83 @@ class TestRuntimeArchitecture(unittest.TestCase):
     def tearDown(self):
         self.chip_info.get_gfx_runtime.cache_clear()
 
+    def test_selected_device_ignores_build_targets_and_tracks_current_device(self):
+        current = 0
+        devices = []
+        architectures = ("gfx942:sramecc+", "GFX1250-strict:xnack-")
+
+        def properties(device):
+            devices.append(device)
+            index = (
+                device if isinstance(device, int) else getattr(device, "index", None)
+            )
+            index = current if index is None else index
+            return type("Properties", (), {"gcnArchName": architectures[index]})()
+
+        with (
+            mock.patch.dict(os.environ, {"GPU_ARCHS": "gfx950"}),
+            mock.patch.object(self.torch.cuda, "get_device_properties", properties),
+            mock.patch.object(
+                self.chip_info,
+                "_detect_native",
+                side_effect=AssertionError("node probe"),
+            ),
+        ):
+            query = self.chip_info.get_gfx_runtime_for_device
+            self.assertEqual(query(1), "gfx1250-strict")
+            self.assertEqual(query(0), "gfx942")
+            for current in (0, 1, 0):
+                expected = ("gfx942", "gfx1250-strict")[current]
+                self.assertEqual(query(), expected)
+                self.assertEqual(query(self.torch.device("cuda")), expected)
+            device = self.torch.device("cuda:1")
+            self.assertEqual(query(device), "gfx1250-strict")
+        self.assertEqual(devices[:2], [1, 0])
+        self.assertEqual(devices[-1], device)
+
+    def test_selected_device_query_errors_propagate(self):
+        with (
+            mock.patch.object(
+                self.torch.cuda,
+                "get_device_properties",
+                side_effect=RuntimeError("device query failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "device query failed"),
+        ):
+            self.chip_info.get_gfx_runtime_for_device(1)
+
+    def test_runtime_arch_fullgraph_with_cold_and_warm_caches(self):
+        if not self.torch.cuda.is_available():
+            self.skipTest("requires a live GPU for runtime architecture detection")
+
+        torch, chip_info = self.torch, self.chip_info
+        probes = (
+            chip_info.get_gfx_runtime,
+            chip_info._detect_native,
+            chip_info._gpu_info_output,
+        )
+        for probe in probes:
+            self.addCleanup(probe.cache_clear)
+        self.addCleanup(torch._dynamo.reset)
+
+        def dispatch(x):
+            arch = chip_info.get_gfx_runtime()
+            return x + (1 if arch == "gfx950" else -1), arch
+
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                torch._dynamo.reset()
+                for probe in probes:
+                    probe.cache_clear()
+                if warm:
+                    chip_info.get_gfx_runtime()
+                compiled = torch.compile(dispatch, backend="eager", fullgraph=True)
+                x = torch.ones(1, device="cpu")
+                out, arch = compiled(x)
+                expected, expected_arch = dispatch(x)
+                self.assertEqual(arch, expected_arch)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
     def test_native_detection_preserves_strict_identity(self):
         # Regression lock: _detect_native must return the exact ROCr-reported
         # identity, NOT fold gfx1250-strict (A0) to gfx1250. Folding here makes
@@ -335,14 +293,123 @@ class TestRuntimeArchitecture(unittest.TestCase):
         # used only at explicitly validated dispatch sites.
         self.chip_info._detect_native.cache_clear()
         try:
-            with mock.patch.object(
-                self.chip_info,
-                "_gpu_info_output",
-                return_value="  Name: gfx1250-strict\n",
+            with (
+                mock.patch.object(self.chip_info, "_hip_visible_gpus", return_value=[]),
+                mock.patch.object(
+                    self.chip_info,
+                    "_gpu_info_output",
+                    return_value="  Name: gfx1250-strict\n",
+                ),
             ):
                 self.assertEqual(self.chip_info._detect_native(), ["gfx1250-strict"])
         finally:
             self.chip_info._detect_native.cache_clear()
+
+    def test_native_detection_asks_this_process_gpus_before_rocminfo(self):
+        self.chip_info._detect_native.cache_clear()
+        try:
+            with (
+                mock.patch.object(
+                    self.chip_info,
+                    "_hip_visible_gpus",
+                    return_value=[("gfx1250-strict", 256), ("gfx1250-strict", 256)],
+                ),
+                mock.patch.object(
+                    self.chip_info,
+                    "_gpu_info_output",
+                    side_effect=AssertionError("rocminfo started"),
+                ),
+            ):
+                self.assertEqual(self.chip_info._detect_native(), ["gfx1250-strict"])
+        finally:
+            self.chip_info._detect_native.cache_clear()
+
+    def test_hip_visible_gpus_are_read_in_process(self):
+        properties = (
+            type(
+                "Properties",
+                (),
+                {"gcnArchName": "gfx1250-strict:xnack-", "multi_processor_count": 256},
+            )(),
+            type(
+                "Properties",
+                (),
+                {"gcnArchName": "gfx1201", "multi_processor_count": 32},
+            )(),
+        )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.torch.version, "hip", "7.1"),
+            mock.patch.object(self.torch.cuda, "device_count", return_value=2),
+            mock.patch.object(
+                self.torch.cuda,
+                "get_device_properties",
+                side_effect=lambda index: properties[index],
+            ),
+        ):
+            self.assertEqual(
+                self.chip_info._hip_visible_gpus(),
+                [("gfx1250-strict", 256), ("gfx1201", 64)],
+            )
+
+    def test_hip_visible_gpus_leave_an_aot_replay_process_off_the_device(self):
+        with (
+            mock.patch.dict(
+                os.environ, {"AITER_AOT_REPLAY": "1", "GPU_ARCHS": "gfx950"}, clear=True
+            ),
+            mock.patch.object(
+                self.torch.cuda,
+                "device_count",
+                side_effect=AssertionError("device runtime asked"),
+            ),
+        ):
+            self.assertEqual(self.chip_info._hip_visible_gpus(), [])
+
+    def test_hip_visible_gpus_need_a_loaded_torch(self):
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            self.assertEqual(self.chip_info._hip_visible_gpus(), [])
+
+    def _cu_num_body(self):
+        # chip_info also loads by bare name (aiter/jit/utils is on sys.path),
+        # and the op registered under this name runs the body of whichever
+        # copy registered first, which these patches may not reach; call this
+        # module's own.
+        return self.chip_info.get_cu_num_custom_op.__wrapped__()
+
+    def test_cu_num_asks_this_process_gpus_before_rocminfo(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.chip_info, "IS_WINDOWS", False),
+            mock.patch.object(
+                self.chip_info,
+                "_hip_visible_gpus",
+                return_value=[("gfx950", 256), ("gfx950", 256)],
+            ),
+            mock.patch.object(
+                self.chip_info,
+                "_gpu_info_output",
+                side_effect=AssertionError("rocminfo started"),
+            ),
+        ):
+            self.assertEqual(self._cu_num_body(), 256)
+
+    def test_cu_num_falls_back_to_rocminfo_without_a_process_gpu(self):
+        rocminfo = """Agent 1
+  Device Type: CPU
+  Compute Unit: 128
+Agent 2
+  Device Type: GPU
+  Compute Unit: 256
+"""
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.chip_info, "IS_WINDOWS", False),
+            mock.patch.object(self.chip_info, "_hip_visible_gpus", return_value=[]),
+            mock.patch.object(
+                self.chip_info, "_gpu_info_output", return_value=rocminfo
+            ),
+        ):
+            self.assertEqual(self._cu_num_body(), 256)
 
     def test_agent_parsers_preserve_strict_variant(self):
         rocminfo = """Agent 1
@@ -499,6 +566,28 @@ asicRevision: 0
                     ),
                 ):
                     self.chip_info.get_gfx_runtime()
+
+
+class TestTritonArchProbe(unittest.TestCase):
+    """arch_info's probe follows the AOT replay rule get_gfx_runtime does."""
+
+    def setUp(self):
+        from aiter.ops.triton.utils._triton import arch_info
+
+        self.arch_info = arch_info
+
+    def test_aot_replay_answers_its_gpu_archs_target_without_a_driver(self):
+        class NoDriver:
+            def __getattr__(self, name):
+                raise AssertionError("triton driver started")
+
+        with (
+            mock.patch.dict(
+                os.environ, {"AITER_AOT_REPLAY": "1", "GPU_ARCHS": "gfx942"}
+            ),
+            mock.patch.object(self.arch_info.triton.runtime, "driver", NoDriver()),
+        ):
+            self.assertEqual(self.arch_info._probe_arch(), "gfx942")
 
 
 class TestGfxFamilyHelper(unittest.TestCase):

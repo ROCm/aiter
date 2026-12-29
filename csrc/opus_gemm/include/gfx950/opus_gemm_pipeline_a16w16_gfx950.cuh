@@ -7,6 +7,7 @@
 #pragma once
 
 #include "opus_gemm_traits_a16w16_gfx950.cuh"
+#include "opus_gemm_k_tail_mask_gfx950.cuh"
 
 // ============================================================================
 // Layout functions for noscale kernels (TILE/WAVE from Traits)
@@ -214,48 +215,27 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void gemm_a16w16_kernel(opus
         int blocks_per_cycle = nXCD * C;
         int tid_per_group = W * num_tiles_n;
         int limit = (total_wgs / blocks_per_cycle) * blocks_per_cycle;
-        if (xy >= limit) {
-            // Swizzle covers new_xy ∈ [0, limit) contiguously. Within that,
-            // (limit / tid_per_group) groups are full; the remainder lands in
-            // a partial last group covering (covered_cols) complete tn
-            // columns. The original fallback `xy/num_tiles_n` jumps row-major
-            // from xy without accounting for those holes, dropping the
-            // (partial_first_row..end, covered_cols..num_tiles_n) rectangle.
-            int full_groups = limit / tid_per_group;
-            int covered_cols = (limit - full_groups * tid_per_group) / W;
-            int partial_first_row = full_groups * W;
-            int partial_row_extent = num_tiles_m - partial_first_row;
-            if (partial_row_extent > W) partial_row_extent = W;
-            int f = xy - limit;
-            int remaining_in_partial =
-                (partial_row_extent > 0)
-                    ? (num_tiles_n - covered_cols) * partial_row_extent
-                    : 0;
-            if (f < remaining_in_partial) {
-                tile_m_id = partial_first_row + (f % partial_row_extent);
-                tile_n_id = covered_cols + (f / partial_row_extent);
-            } else {
-                int g = f - remaining_in_partial;
-                tile_m_id = (partial_first_row + partial_row_extent) + g / num_tiles_n;
-                tile_n_id = g % num_tiles_n;
-            }
-        } else {
+        // The swizzle permutes each full cycle of blocks_per_cycle
+        // workgroups; the tail past limit keeps its index, so the group
+        // mapping below still covers every tile.
+        int new_xy = xy;
+        if (xy < limit) {
             int xcd = xy % nXCD;
             int local = xy / nXCD;
             int chunk_idx = local / C;
             int pos = local % C;
-            int new_xy = xcd * C + chunk_idx * blocks_per_cycle + pos;
-            int group_id = new_xy / tid_per_group;
-            int first_row = group_id * W;
-            int win_h = num_tiles_m - first_row;
-            if (win_h > W) win_h = W;
-            int l = new_xy % tid_per_group;
-            tile_m_id = first_row + (l % win_h);
-            tile_n_id = l / win_h;
-            if (tile_n_id >= num_tiles_n) {
-                tile_m_id = xy / num_tiles_n;
-                tile_n_id = xy % num_tiles_n;
-            }
+            new_xy = xcd * C + chunk_idx * blocks_per_cycle + pos;
+        }
+        int group_id = new_xy / tid_per_group;
+        int first_row = group_id * W;
+        int win_h = num_tiles_m - first_row;
+        if (win_h > W) win_h = W;
+        int l = new_xy % tid_per_group;
+        tile_m_id = first_row + (l % win_h);
+        tile_n_id = l / win_h;
+        if (tile_n_id >= num_tiles_n) {
+            tile_m_id = xy / num_tiles_n;
+            tile_n_id = xy % num_tiles_n;
         }
     } else {
         tile_m_id = wgid / num_tiles_n;
@@ -321,6 +301,10 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void gemm_a16w16_kernel(opus
     };
 
     const int loops = ceil_div(kargs.k, T::B_K);
+    // K-tail mask (ROCm/aiter#5954): the last K tile reads past logical K when
+    // K % B_K != 0. k_tail_partial is wave-uniform and false for aligned K.
+    const int k_valid_last = kargs.k - (loops - 1) * T::B_K;  // in [1, B_K]
+    const bool k_tail_partial = k_valid_last != T::B_K;
     int tic = 0, toc = 1;
 
     // Prologue
@@ -480,6 +464,10 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void gemm_a16w16_kernel(opus
         toc ^= 1;
     }
 
+    // Last K tile. Aligned K runs the original straight-line chunk; a partial
+    // K runs a copy that also zeroes the K tail of the A/B fragments. The
+    // branch is outside the chunk (wave-uniform), so the aligned path keeps
+    // its original scheduling and register allocation.
     {
         v_b[0] = load<T::VEC_B>(s_b[tic][0], u_rb);
         v_a = load<T::VEC_A>(s_a[tic][0], u_ra);
@@ -487,6 +475,10 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void gemm_a16w16_kernel(opus
         __builtin_amdgcn_s_barrier();
 
         s_waitcnt_lgkmcnt(0_I);
+        if (k_tail_partial) {
+            opus_k_tail_gfx950::mask_k_tail_a<T>(v_a, k_valid_last, lane_id);
+            opus_k_tail_gfx950::mask_k_tail_b<T>(v_b[0], k_valid_last, lane_id);
+        }
         __builtin_amdgcn_s_setprio(1);
         v_c[0][0] = mma(v_a, v_b[0], v_c[0][0]);
         __builtin_amdgcn_s_setprio(0);
@@ -498,6 +490,9 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void gemm_a16w16_kernel(opus
         __builtin_amdgcn_s_barrier();
 
         s_waitcnt_lgkmcnt(0_I);
+        if (k_tail_partial) {
+            opus_k_tail_gfx950::mask_k_tail_b<T>(v_b[1], k_valid_last, lane_id);
+        }
         __builtin_amdgcn_s_setprio(1);
         v_c[0][1] = mma(v_a, v_b[1], v_c[0][1]);
         __builtin_amdgcn_s_setprio(0);
@@ -508,6 +503,9 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void gemm_a16w16_kernel(opus
         __builtin_amdgcn_s_barrier();
 
         s_waitcnt_lgkmcnt(0_I);
+        if (k_tail_partial) {
+            opus_k_tail_gfx950::mask_k_tail_a<T>(v_a, k_valid_last, lane_id);
+        }
         __builtin_amdgcn_s_setprio(1);
         v_c[1][0] = mma(v_a, v_b[0], v_c[1][0]);
         v_c[1][1] = mma(v_a, v_b[1], v_c[1][1]);

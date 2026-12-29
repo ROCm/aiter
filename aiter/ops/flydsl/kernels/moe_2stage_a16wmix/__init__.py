@@ -17,19 +17,56 @@ shuffle_weight+e8m0_shuffle W layout. Shared low-level helpers live in
 
 Launch args are raw device pointers (``fx.Int64``); tensors passed as
 ``.data_ptr()``.
+
+Optional shared expert (both stages): a dense expert that every token uses. Its
+weights are ``fused_shared_w1`` ``[2*D_INTER, D_HIDDEN]`` (gate|up) and ``fused_shared_w2``
+``[D_HIDDEN, D_INTER]``, each preshuffled with ``shuffle_weight(w, layout=(16, 16))``,
+in one of two formats, chosen by the weight dtype:
+
+  - bf16: raw bf16 weights, no scales.
+  - MXFP8: ``torch.float8_e4m3fn`` codes plus ``fused_shared_w1_scale`` / ``fused_shared_w2_scale``,
+    their e8m0 (uint8) per-1x32 scales ``[N, K/32]`` preshuffled with
+    ``shuffle_scale`` (the routed MXFP4 scale layout). The tiles scale the codes to
+    bf16 in registers (``v_cvt_scalef32_pk_bf16_fp8``; e4m3 x 2^k is exact in bf16) and
+    run the bf16 MFMAs of the bf16 format, so the output is bitwise the bf16 format's
+    on the upcast weights, at half the weight bytes.
+
+``shared_inter_bf16`` ``[n_tokens, D_INTER]`` holds its intermediate between the
+stages. Its tiles take the first program ids. The routed tiles and the sort do not
+change. Stage 2 adds the shared output into ``flat_out`` at weight 1.0 (atomic
+epilog). Only gfx950 is validated.
 """
 
 import torch
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.jit.utils.chip_info import get_num_xcds
+from aiter.jit.utils.hip_runtime import get_current_hip_device
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-from .gemm1 import compile_gemm1_a16w4_port, gemm1_a16w4_grid
+from .gemm1 import (
+    a16w4_default_shared_tile_n,
+    a16w4_shared_tiles,
+    compile_gemm1_a16w4_port,
+    gemm1_a16w4_grid,
+)
+from .gemm1_a8w4_gfx942 import (
+    GFX942_LDS_BYTES,
+    a8w4_gfx942_stage1_lds_bytes,
+    compile_gemm1_a8w4_gfx942,
+    flydsl_a8w4_gemm1_gfx942,
+)
 from .gemm2 import compile_gemm2_a16w4_port, gemm2_a16w4_grid
 
 __all__ = [
+    "GFX942_LDS_BYTES",
+    "a8w4_gfx942_stage1_lds_bytes",
+    "a16w4_default_shared_tile_n",
+    "a16w4_shared_tiles",
+    "compile_gemm1_a8w4_gfx942",
     "compile_gemm1_a16w4_port",
     "compile_gemm2_a16w4_port",
+    "flydsl_a8w4_gemm1_gfx942",
     "flydsl_a16w4_gemm1",
     "flydsl_a16w4_gemm2",
     "flydsl_a16w4_moe",
@@ -38,10 +75,154 @@ __all__ = [
 ]
 
 
+def _shared_kw(shared_tile_n, **tile):
+    # Pass the shared-tile kwargs only when set: the compile_gemm{1,2}_a16w4_port
+    # functools.cache keys then stay equal to moe_kernels.py's direct calls.
+    if shared_tile_n is None:
+        return {}
+    return {"shared_tile_n": shared_tile_n, **{k: v for k, v in tile.items() if v}}
+
+
+# (name, dtypes) a shared-expert tensor may have
+_BF16 = ("bf16", (torch.bfloat16,))
+_E4M3 = ("float8_e4m3fn", (torch.float8_e4m3fn,))
+_E8M0 = (
+    "uint8 (e8m0)",
+    tuple(
+        t
+        for t in (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
+        if t is not None
+    ),
+)
+
+
+def _shared_scale_bytes(N, K):
+    """Bytes of a ``shuffle_scale`` e8m0 scale of an ``[N, K]`` weight the kernels read."""
+    return N * ((K + 255) // 256) * 8
+
+
+def _shared_weight_args(name, w, scale, N, K):
+    """Return the check entries and the kernel ``shared_w_dtype`` of a shared weight:
+    bf16 (no scale) or MXFP8 (e4m3 codes + e8m0 scale)."""
+    if w.dtype in _E4M3[1]:
+        if scale is None:
+            raise ValueError(f"an fp8 {name} needs {name}_scale (e8m0, shuffle_scale)")
+        entries = {
+            name: (w, N * K, _E4M3),
+            f"{name}_scale": (scale, _shared_scale_bytes(N, K), _E8M0),
+        }
+        return entries, "fp8"
+    if scale is not None:
+        raise ValueError(f"{name}_scale is only for an fp8 (MXFP8) {name}")
+    return {name: (w, N * K, _BF16)}, "bf16"
+
+
+def _check_shared(device, **tensors):
+    """Check the shared-expert inputs; ``tensors`` maps name -> (tensor, min numel,
+    allowed dtypes)."""
+    from aiter.jit.utils import chip_info
+
+    if chip_info.get_gfx_runtime() != "gfx950":
+        raise NotImplementedError("the a16w4 shared expert is validated on gfx950 only")
+    for name, (t, numel, (want, dtypes)) in tensors.items():
+        if (
+            t.dtype not in dtypes
+            or not t.is_contiguous()
+            or t.numel() < numel
+            or t.device != device
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous {want} tensor of >= {numel} elements "
+                f"on {device}, got {t.dtype} {tuple(t.shape)} on {t.device}"
+            )
+
+
 # gfx942 (CDNA3) lacks K=32 mfma_f32_16x16x32_bf16 + v_cvt_pk_bf16_f32 -> K=16 MFMA +
 # scalar dequant fallback; gfx950 (CDNA4) uses the K=32 path. compile_gemm{1,2}_a16w4_port
 # are @functools.cache'd, so building through them directly (all-keyword) shares one
 # compile with moe_kernels.py's AOT/runtime direct calls.
+
+
+def _check_bias(
+    bias: torch.Tensor | None, numel: int, like: torch.Tensor, w_dtype: str
+) -> None:
+    """Validate an optional per-expert bias: the kernels read it as flat f32 on the
+    device of ``like`` (a tensor of the same launch)."""
+    if bias is None:
+        return
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        raise NotImplementedError("A16W4 expert bias is supported on gfx950 only")
+    if w_dtype != "fp4":
+        raise ValueError("per-expert bias requires FP4 weights")
+    if like.dtype != torch.bfloat16:
+        raise ValueError("A16W4 expert bias requires BF16 activations and output")
+    if (
+        bias.dtype != torch.float32
+        or bias.numel() != numel
+        or not bias.is_contiguous()
+        or bias.device != like.device
+    ):
+        raise ValueError(
+            f"bias must be a contiguous float32 tensor of {numel} elements on "
+            f"{like.device}, got dtype={bias.dtype}, shape={tuple(bias.shape)}, "
+            f"device={bias.device}"
+        )
+
+
+def _a16w4_compile_kwargs(
+    w_dtype: str, device: torch.device | None, enable_bias: bool
+) -> dict:
+    """Keep the original builder arguments for BF16 and INT4 weights.
+
+    AOT records the device type. The FP4 runtime cache also needs the
+    device index because a compiled HIP handle is local to one device.
+    """
+    if w_dtype != "fp4":
+        return {}
+    if device is None:
+        # The direct compiler has no input tensor to supply the device.
+        device = torch.device("cuda", get_current_hip_device())
+    if enable_bias:
+        return {"enable_bias": True, "device": device}
+    return {"device": device}
+
+
+def _launch_xcds(w_dtype: str, like: torch.Tensor, num_xcds: int | None) -> int:
+    if num_xcds is not None:
+        return num_xcds
+    if w_dtype == "fp4":
+        return get_num_xcds(device_index=like.device.index)
+    return get_num_xcds()
+
+
+def _launch_stream(
+    w_dtype: str, like: torch.Tensor, stream: torch.cuda.Stream | None
+) -> torch.cuda.Stream:
+    if stream is not None:
+        return stream
+    if w_dtype == "fp4":
+        return torch.cuda.current_stream(like.device)
+    return torch.cuda.current_stream()
+
+
+def _bias_ptrs(bias: torch.Tensor | None) -> tuple[int, ...]:
+    return () if bias is None else (bias.data_ptr(),)
+
+
+def _launch_on_device(w_dtype: str, like: torch.Tensor, launch, *args) -> None:
+    # HIP loads and dispatches the module in the current device context,
+    # even when the launcher already has the correct device's stream.
+    if (
+        w_dtype == "fp4"
+        and like.is_cuda
+        and like.device.index != torch.cuda.current_device()
+    ):
+        with torch.cuda.device(like.device):
+            _run_compiled(launch, *args)
+    else:
+        _run_compiled(launch, *args)
 
 
 def flydsl_a16w4_gemm1(
@@ -66,6 +247,7 @@ def flydsl_a16w4_gemm1(
     k_wave=1,
     b_nt=None,
     xcd_swizzle=0,
+    num_xcds=None,
     gate_mode="separated",
     act="silu",
     situ_beta=1.0,
@@ -76,6 +258,14 @@ def flydsl_a16w4_gemm1(
     activation_bf16=False,
     prefetch=1,
     stream=None,
+    fused_shared_w1=None,
+    shared_inter_bf16=None,
+    shared_tile_n=None,
+    shared_tile_m=None,
+    shared_tile_k=None,
+    shared_k_wave=None,
+    fused_shared_w1_scale=None,
+    bias=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage1: gate+up GEMM + SiLU -> bf16 intermediate.
 
@@ -107,6 +297,13 @@ def flydsl_a16w4_gemm1(
     clamp(up, -limit, limit)`` with runtime ``swiglu_limit > 0``; +inf disables
     the clamp. ``activation_bf16=True`` rounds both GEMM accumulators to bf16
     before this activation. Plain ``silu`` and the default rounding are unchanged.
+
+    ``fused_shared_w1`` / ``shared_inter_bf16`` (together): the shared-expert prologue (see
+    the module docstring); bf16 ``fused_shared_w1``, or fp8 e4m3 with ``fused_shared_w1_scale``
+    (MXFP8). ``shared_tile_n`` defaults to ``a16w4_default_shared_tile_n``.
+
+    ``bias`` (FP4 only): per-expert f32 ``[NE, 2*D_INTER]`` in logical order (gate
+    columns, then up columns) for either ``w_layout``, added before the activation.
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm1 only supports k_batch=1, got {k_batch}")
@@ -140,6 +337,34 @@ def flydsl_a16w4_gemm1(
             f"a16w4 gemm1 requires D_INTER % TILE_N({TILE_N}) == 0, got D_INTER={D_INTER}"
         )
 
+    shared = fused_shared_w1 is not None or shared_inter_bf16 is not None
+    sh_tn = None
+    sh_wd = "bf16"
+    shared_tiles = 0
+    if shared:
+        if fused_shared_w1 is None or shared_inter_bf16 is None:
+            raise ValueError(
+                "fused_shared_w1 and shared_inter_bf16 must be given together"
+            )
+        w_entries, sh_wd = _shared_weight_args(
+            "fused_shared_w1",
+            fused_shared_w1,
+            fused_shared_w1_scale,
+            2 * D_INTER,
+            D_HIDDEN,
+        )
+        _check_shared(
+            a_bf16.device,
+            **w_entries,
+            shared_inter_bf16=(shared_inter_bf16, n_tokens * D_INTER, _BF16),
+        )
+        sh_tn = shared_tile_n or a16w4_default_shared_tile_n(
+            TILE_N, D_INTER, step=16 * (4 // (shared_k_wave or k_wave))
+        )
+        shared_tiles = a16w4_shared_tiles(
+            shared_tile_m or BM, n_tokens=n_tokens, N=D_INTER, shared_tile_n=sh_tn
+        )
+    _check_bias(bias, NE * 2 * D_INTER, a_bf16, w_dtype)
     launch = compile_gemm1_a16w4_port(
         BM=BM,
         D_HIDDEN=D_HIDDEN,
@@ -151,6 +376,7 @@ def flydsl_a16w4_gemm1(
         act=act,
         b_cache_mod=b_cache_mod,
         xcd_swizzle=xcd_swizzle,
+        num_xcds=_launch_xcds(w_dtype, a_bf16, num_xcds),
         waves_per_eu=waves_per_eu,
         w_dtype=w_dtype,
         w_layout=w_layout,
@@ -158,9 +384,23 @@ def flydsl_a16w4_gemm1(
         activation_bf16=activation_bf16,
         rocm_arch=str(get_rocm_arch()),
         prefetch=prefetch,
+        **_shared_kw(
+            sh_tn,
+            shared_tile_m=shared_tile_m,
+            shared_tile_k=shared_tile_k,
+            shared_k_wave=shared_k_wave,
+            shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
+        ),
+        **_a16w4_compile_kwargs(w_dtype, a_bf16.device, bias is not None),
     )
     max_m_blocks = int(sorted_expert_ids.numel())
-    grid = gemm1_a16w4_grid(BM, INTER=D_INTER, TILE_N=TILE_N, max_m_blocks=max_m_blocks)
+    grid = gemm1_a16w4_grid(
+        BM,
+        INTER=D_INTER,
+        TILE_N=TILE_N,
+        max_m_blocks=max_m_blocks,
+        shared_tiles=shared_tiles,
+    )
     # SiTUv2 beta/linear_beta + swiglu_limit -> runtime f32 scalars (host precomputes
     # reciprocals; no device rcp). swiglu_limit is the SiTUv2 clamp bound (+inf =
     # no clamp), matching the a8w4/mixed_moe situv2 clamp so a16w4 == a8w4.
@@ -170,7 +410,20 @@ def flydsl_a16w4_gemm1(
         raise ValueError(
             f"situ_beta/situ_linear_beta must be > 0, got {_beta!r}/{_lbeta!r}"
         )
-    _run_compiled(
+    shared_ptrs = ()
+    if shared:
+        # bf16: the kernel does not read the scale pointer (passed the weight's).
+        sh_scale = (
+            fused_shared_w1 if fused_shared_w1_scale is None else fused_shared_w1_scale
+        )
+        shared_ptrs = (
+            fused_shared_w1.data_ptr(),
+            sh_scale.data_ptr(),
+            shared_inter_bf16.data_ptr(),
+        )
+    _launch_on_device(
+        w_dtype,
+        a_bf16,
         launch,
         a_bf16.data_ptr(),
         w1_u8.data_ptr(),
@@ -186,7 +439,9 @@ def flydsl_a16w4_gemm1(
         1.0 / _lbeta,
         float(swiglu_limit),
         inter_sorted_bf16.data_ptr(),
-        torch.cuda.current_stream() if stream is None else stream,
+        *shared_ptrs,
+        *_bias_ptrs(bias),
+        _launch_stream(w_dtype, a_bf16, stream),
     )
     return inter_sorted_bf16
 
@@ -214,25 +469,43 @@ def flydsl_a16w4_gemm2(
     k_batch=1,
     b_nt=None,
     xcd_swizzle=1,
+    num_xcds=None,
     w_dtype="fp4",
     persist=None,
     epilog="atomic",
     use_valid_token_count=False,
     stream=None,
-    reuse_lds=False,
+    reuse_lds=None,
+    shared_inter_bf16=None,
+    fused_shared_w2=None,
+    shared_tile_n=None,
+    shared_tile_m=None,
+    shared_tile_k=None,
+    fused_shared_w2_scale=None,
+    bias=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
-    D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
+    D_INTER] intermediate; adds routing-weighted bf16 into ``flat_out`` with atomics
+    or, with the reduce epilogue, writes one row per route.
 
     Tile config: ``tile_m/n/k`` -> BM/TILE_N/TILE_K, ``waves_per_eu`` ->
     rocdl.waves_per_eu, ``b_nt`` -> W-load cache modifier, ``xcd_swizzle`` -> XCD/HBM
     grid remap. ``k_batch`` for parity (must be 1). ``b_nt`` is the W-load cache
     modifier (0=cached, 2=nt), taken as-is (cached when unset).
 
-    ``reuse_lds=True`` shares the A tile and atomic-epilogue scratch after
-    the K-loop barrier. It is opt-in; existing calls retain their LDS allocation.
-    Only gfx942 MXFP4 weights with the atomic epilogue are qualified for reuse;
-    other architectures, weight formats and epilogues retain the default path.
+    ``reuse_lds`` sizes the atomic-epilogue LDS as max(A tile, f32 scratch), which
+    the kernel already overlaps after the K-loop barrier, instead of their sum.
+    ``None`` (the default) does so on gfx942 for MXFP4 weights with the atomic
+    epilogue and no shared expert, when it fits the LDS; ``True`` requires it
+    (gfx942 MXFP4 atomic only); ``False`` keeps the summed allocation.
+
+    ``shared_inter_bf16`` / ``fused_shared_w2`` (together, atomic epilog): the shared-expert
+    prologue adds ``shared_inter_bf16 [M_logical, D_INTER] @ fused_shared_w2^T`` into every
+    token; bf16 ``fused_shared_w2``, or fp8 e4m3 with ``fused_shared_w2_scale`` (MXFP8).
+    ``shared_tile_n`` defaults to ``a16w4_default_shared_tile_n``.
+
+    ``bias`` (FP4 only): per-expert f32 ``[NE, D_HIDDEN]``, added to the GEMM result
+    before the routing weight.
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm2 only supports k_batch=1, got {k_batch}")
@@ -263,6 +536,30 @@ def flydsl_a16w4_gemm2(
     # close the E896 gap (padded launch's empty CTAs early-return ~free), kept as an
     # opt-in building block.
     _persist = False if persist is None else bool(persist)
+    shared = fused_shared_w2 is not None or shared_inter_bf16 is not None
+    sh_tn = None
+    sh_wd = "bf16"
+    shared_tiles = 0
+    if shared:
+        if fused_shared_w2 is None or shared_inter_bf16 is None:
+            raise ValueError(
+                "fused_shared_w2 and shared_inter_bf16 must be given together"
+            )
+        if epilog != "atomic":
+            raise ValueError("the shared-expert prologue needs epilog='atomic'")
+        w_entries, sh_wd = _shared_weight_args(
+            "fused_shared_w2", fused_shared_w2, fused_shared_w2_scale, D_HIDDEN, D_INTER
+        )
+        _check_shared(
+            flat_out.device,
+            **w_entries,
+            shared_inter_bf16=(shared_inter_bf16, int(M_logical) * D_INTER, _BF16),
+        )
+        sh_tn = shared_tile_n or a16w4_default_shared_tile_n(TILE_N, D_HIDDEN, step=64)
+        shared_tiles = a16w4_shared_tiles(
+            shared_tile_m or BM, n_tokens=M_logical, N=D_HIDDEN, shared_tile_n=sh_tn
+        )
+    _check_bias(bias, NE * D_HIDDEN, flat_out, w_dtype)
     launch = compile_gemm2_a16w4_port(
         BM=BM,
         NE=NE,
@@ -272,6 +569,7 @@ def flydsl_a16w4_gemm2(
         TILE_K=TILE_K,
         b_cache_mod=_b_cache_mod,
         xcd_swizzle=xcd_swizzle,
+        num_xcds=_launch_xcds(w_dtype, flat_out, num_xcds),
         waves_per_eu=waves_per_eu,
         w_dtype=w_dtype,
         persist=_persist,
@@ -280,11 +578,35 @@ def flydsl_a16w4_gemm2(
         topk=topk,
         reuse_lds=reuse_lds,
         use_valid_token_count=use_valid_token_count,
+        **_shared_kw(
+            sh_tn,
+            shared_tile_m=shared_tile_m,
+            shared_tile_k=shared_tile_k,
+            shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
+        ),
+        **_a16w4_compile_kwargs(w_dtype, flat_out.device, bias is not None),
     )
     grid = gemm2_a16w4_grid(
-        BM, N_OUT=D_HIDDEN, TILE_N=TILE_N, max_m_blocks=max_m_blocks, persist=_persist
+        BM,
+        N_OUT=D_HIDDEN,
+        TILE_N=TILE_N,
+        max_m_blocks=max_m_blocks,
+        persist=_persist,
+        shared_tiles=shared_tiles,
     )
-    _run_compiled(
+    shared_ptrs = ()
+    if shared:
+        sh_scale = (
+            fused_shared_w2 if fused_shared_w2_scale is None else fused_shared_w2_scale
+        )
+        shared_ptrs = (
+            shared_inter_bf16.data_ptr(),
+            fused_shared_w2.data_ptr(),
+            sh_scale.data_ptr(),
+        )
+    _launch_on_device(
+        w_dtype,
+        flat_out,
         launch,
         inter_sorted_bf16.data_ptr(),
         w2_u8.data_ptr(),
@@ -297,7 +619,9 @@ def flydsl_a16w4_gemm2(
         int(max_m_blocks),
         int(grid),
         flat_out.data_ptr(),
-        torch.cuda.current_stream() if stream is None else stream,
+        *shared_ptrs,
+        *_bias_ptrs(bias),
+        _launch_stream(w_dtype, flat_out, stream),
     )
     return flat_out
 
@@ -417,8 +741,16 @@ def flydsl_a16w4_moe(
         or tiles.stage1_prefetch not in (1, 2, 3, 4)
     ):
         raise ValueError("tile pair does not divide the physical MoE dimensions")
+    # Routing only: the caller clears its own `out` and discards the sort's moe_buf, so
+    # the sort must not take over a pending addend (a rebound `_moe_sorting_impl` may).
     sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
-        topk_ids, topk_weights, experts, model_dim, hidden_states.dtype, tiles.block_m
+        topk_ids,
+        topk_weights,
+        experts,
+        model_dim,
+        hidden_states.dtype,
+        tiles.block_m,
+        accumulate=False,
     )
     sorted_size = sorted_experts.numel() * tiles.block_m
     if intermediate is None:

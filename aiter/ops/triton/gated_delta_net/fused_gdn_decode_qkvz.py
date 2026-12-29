@@ -19,7 +19,9 @@ Qwen3.5/3.8-27B) and a biased convolution. The head topology alone (KDA's
 
 Ratio 2 with an fp32 state runs the generated, batch-specialised kernels; any
 other ratio, and any bf16 state, runs the hand-written ``_decode_group_ratio``
-kernel, which walks a group's value heads one state tile at a time.
+kernel, which walks a group's value heads one state tile at a time. That kernel
+also serves the two epilogue options: a sigmoid output gate (Qwen4-Exp
+checkpoints set ``output_gate_type: sigmoid``) and zeroed padded rows.
 
 Support is deliberately narrow and is reported by
 :func:`fused_gdn_decode_qkvz_supported` rather than asserted, so callers fall
@@ -32,6 +34,8 @@ import functools
 import re
 
 import torch
+
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 # The Gluon tile kernels are imported lazily, at each launch site below, rather
 # than here. This module has to stay importable on a build without
@@ -55,14 +59,43 @@ _SUPPORTED_RATIOS = (1, 2, 3, 4)
 # register-resident tile does. See notes/gdn-perf-matrix.md.
 _LARGE_BATCH = 128
 _CONV_WIDTH = 4
+# Output gate activations. "swish" is another name for SiLU.
+_GATE_ACTIVATIONS = ("silu", "swish", "sigmoid")
+# projected_ba may be [KS, T, 2*VH] fp32 split-K partials (summed in the kernel).
+SUPPORTS_BA_SPLITK_PARTIALS = True
 
 
 def _uses_ratio_generic_kernel(
-    ratio: int, flat: bool, has_qsl: bool, state_dtype: torch.dtype
+    ratio: int,
+    flat: bool,
+    has_qsl: bool,
+    state_dtype: torch.dtype,
+    strided_rows: bool = False,
+    epilogue_option: bool = False,
 ) -> bool:
-    """Ratio 2 in the interleaved layout with an fp32 state and no padding runs the
-    generated pair kernels; every other call runs the ratio-generic kernel."""
-    return ratio != 2 or flat or has_qsl or state_dtype is not torch.float32
+    """Ratio 2 in the interleaved layout with an fp32 state, dense projection rows,
+    no padding and the default epilogue (SiLU gate, padded rows not written) runs
+    the generated pair kernels; every other call runs the ratio-generic kernel."""
+    return (
+        ratio != 2
+        or flat
+        or has_qsl
+        or state_dtype is not torch.float32
+        or strided_rows
+        or epilogue_option
+    )
+
+
+@functools.cache
+def _ratio_launch_config(state_dtype: torch.dtype) -> dict:
+    """Launch config of the ratio-generic kernel for this state dtype."""
+    cfg_dir = resolve_config_dir("attention", "FUSED_GDN_DECODE_QKVZ", backend="gluon")
+    entry = "bf16_state" if state_dtype == torch.bfloat16 else "fp32_state"
+    return dict(load_config_json(f"{cfg_dir}/DEFAULT.json")[entry])
+
+
+def _strided_rows(projected_qkvz: torch.Tensor, projected_ba: torch.Tensor) -> bool:
+    return not (projected_qkvz.is_contiguous() and projected_ba.is_contiguous())
 
 
 def _arch_supported() -> tuple[bool, str]:
@@ -127,6 +160,8 @@ def fused_gdn_decode_qkvz_supported(
     qkvz_layout: str = "interleaved",
     query_start_loc: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    gate_activation: str = "silu",
+    zero_padded_rows: bool = False,
 ) -> tuple[bool, str]:
     """Report whether this call is covered, and if not, why.
 
@@ -200,8 +235,12 @@ def fused_gdn_decode_qkvz_supported(
     group_width = 2 * head_k_dim + 2 * (v_heads // k_heads) * head_v_dim
     if projected_qkvz.shape != (tokens, k_heads * group_width):
         return False, f"packed qkvz layout mismatch: {tuple(projected_qkvz.shape)}"
-    if projected_ba.shape != (tokens, 2 * v_heads):
+    if projected_ba.shape[-2:] != (tokens, 2 * v_heads) or projected_ba.dim() > 3:
         return False, f"packed ba layout mismatch: {tuple(projected_ba.shape)}"
+    if projected_ba.dim() == 3 and projected_ba.dtype is not torch.float32:
+        return False, "split-K ba partials must be fp32"
+    if projected_ba.dim() == 3 and projected_ba.shape[0] < 2:
+        return False, "split-K ba partials need at least 2 splits"
     if conv_state.shape[2] != _CONV_WIDTH - 1 or conv_weight.shape != (
         channels,
         _CONV_WIDTH,
@@ -215,7 +254,9 @@ def fused_gdn_decode_qkvz_supported(
 
     if ssm_state.dtype not in (torch.float32, torch.bfloat16):
         return False, f"ssm_state must be fp32 or bf16, got {ssm_state.dtype}"
-    bf16_args = (projected_qkvz, projected_ba, conv_state, conv_weight, conv_bias)
+    bf16_args = (projected_qkvz, conv_state, conv_weight, conv_bias)
+    if projected_ba.dim() == 2:
+        bf16_args += (projected_ba,)
     if not all(t.dtype is torch.bfloat16 for t in bf16_args):
         return False, "packed projections, conv state/weight/bias must be bf16"
     if A_log.shape != (v_heads,) or A_log.dtype is not torch.float32:
@@ -242,8 +283,6 @@ def fused_gdn_decode_qkvz_supported(
     # The kernels address every one of these with flat pointer arithmetic, so a
     # same-shaped strided view would be read from the wrong locations.
     flat = {
-        "projected_qkvz": projected_qkvz,
-        "projected_ba": projected_ba,
         "ssm_state_indices": ssm_state_indices,
         "conv_weight": conv_weight,
         "conv_bias": conv_bias,
@@ -254,6 +293,13 @@ def fused_gdn_decode_qkvz_supported(
     non_contiguous = [name for name, t in flat.items() if not t.is_contiguous()]
     if non_contiguous:
         return False, f"operands must be contiguous: {', '.join(non_contiguous)}"
+    # Token rows of the projections may be strided (e.g. column views of one GEMM
+    # that also produces ba); each row must be dense.
+    if projected_qkvz.stride(-1) != 1 or projected_ba.stride(-1) != 1:
+        return False, (
+            "projected_qkvz / projected_ba rows must be dense, got strides "
+            f"{projected_qkvz.stride()} / {projected_ba.stride()}"
+        )
     # The recurrent state must be dense within a slot; the slot dimension of both
     # pools may be strided (a serving engine packs a block's conv and recurrent
     # states into one page) and the conv window may be stored channel-major or
@@ -289,17 +335,29 @@ def fused_gdn_decode_qkvz_supported(
             )
         if not query_start_loc.is_contiguous():
             return False, "query_start_loc must be contiguous"
+    if gate_activation not in _GATE_ACTIVATIONS:
+        return False, (
+            f"gate_activation must be one of {_GATE_ACTIVATIONS}, got {gate_activation!r}"
+        )
+    if zero_padded_rows and quant_dtype is not None:
+        return (
+            False,
+            "zero_padded_rows zeroes the bf16 output only; use quant_dtype=None",
+        )
     generic = _uses_ratio_generic_kernel(
         v_heads // k_heads,
         qkvz_layout == "flat",
         query_start_loc is not None,
         ssm_state.dtype,
+        _strided_rows(projected_qkvz, projected_ba) or projected_ba.dim() == 3,
+        gate_activation == "sigmoid" or zero_padded_rows,
     )
     if not generic and not (conv_state.is_contiguous() and ssm_state.is_contiguous()):
         return False, (
             "strided state pools are only supported by the ratio-generic kernel "
-            "(num_v_heads / num_k_heads != 2, the flat layout, query_start_loc or a "
-            "bf16 state); "
+            "(num_v_heads / num_k_heads != 2, the flat layout, query_start_loc, a "
+            "bf16 state, strided projection rows, a sigmoid gate or "
+            "zero_padded_rows); "
             f"got conv strides {conv_state.stride()}, ssm strides {ssm_state.stride()}"
         )
 
@@ -327,6 +385,8 @@ def fused_gdn_decode_qkvz(
     qkvz_layout: str = "interleaved",
     query_start_loc: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    gate_activation: str = "silu",
+    zero_padded_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Fused GDN decode: split + conv1d + recurrence + gated RMSNorm [+ FP8].
 
@@ -335,7 +395,10 @@ def fused_gdn_decode_qkvz(
             ``in_proj_qkvz`` output (``ratio = VH // KH``, 1 to 4). Split
             internally; no separate split kernel.
         projected_ba: [T, 2*VH] bf16, packed ``in_proj_ba`` output (betas then a's
-            per key-head group).
+            per key-head group), or [KS, T, 2*VH] fp32 split-K partials of it,
+            summed here. Token rows of both may be strided (each row dense), e.g.
+            column views of one GEMM that produces qkvz and ba together. Partials
+            and strided rows run the ratio-generic kernel.
         conv_state: [N, channels, 3] bf16, rolling conv window. **Mutated in place.**
         ssm_state: [N, VH, VD, KD] fp32 or bf16, delta-rule state. **Mutated in
             place.** The update runs in fp32 either way; a bf16 state runs the
@@ -369,13 +432,20 @@ def fused_gdn_decode_qkvz(
         out: optional preallocated bf16 [T, VH, VD] buffer for the normalised
             output (e.g. a serving engine's persistent activation buffer); it is
             written in place and returned, saving a copy. Padded rows are left
-            untouched.
+            untouched unless ``zero_padded_rows`` is set.
+        gate_activation: activation of the gated RMSNorm's output gate z,
+            ``"silu"`` (also ``"swish"``) or ``"sigmoid"``. A sigmoid gate runs
+            the ratio-generic kernel.
+        zero_padded_rows: write zeros to the ``out`` rows of padded rows (the
+            rows that ``pad_slot_id`` or an empty ``query_start_loc`` segment
+            skips), so the caller does not have to clear ``out`` first. Requires
+            ``quant_dtype=None``. Runs the ratio-generic kernel.
 
     Returns:
         ``(out, quantized, scales)``. ``out`` is [T, VH, VD] bf16; when
         ``quant_dtype`` is set, ``quantized`` is [T, VH*VD] and ``scales`` is
         [T, VH] fp32 with one scale per (token, value head). Values at padded
-        rows are undefined.
+        rows are undefined, except the zeros of ``zero_padded_rows``.
     """
     ok, reason = fused_gdn_decode_qkvz_supported(
         projected_qkvz,
@@ -392,10 +462,13 @@ def fused_gdn_decode_qkvz(
         qkvz_layout,
         query_start_loc,
         out,
+        gate_activation,
+        zero_padded_rows,
     )
     if not ok:
         raise ValueError(f"fused_gdn_decode_qkvz does not support this call: {reason}")
     flat = qkvz_layout == "flat"
+    gate_sigmoid = gate_activation == "sigmoid"
 
     tokens = projected_qkvz.shape[0]
     _, v_heads, head_v_dim, head_k_dim = ssm_state.shape
@@ -443,14 +516,23 @@ def fused_gdn_decode_qkvz(
         v_heads,
     )
     if _uses_ratio_generic_kernel(
-        ratio, flat, query_start_loc is not None, ssm_state.dtype
+        ratio,
+        flat,
+        query_start_loc is not None,
+        ssm_state.dtype,
+        _strided_rows(projected_qkvz, projected_ba) or projected_ba.dim() == 3,
+        gate_sigmoid or zero_padded_rows,
     ):
         # Ratio-generic kernel at every batch size; the bands below hardcode
-        # ratio 2, the interleaved layout, dense pools and an fp32 state.
+        # ratio 2, the interleaved layout, dense pools and rows, an fp32 state
+        # and the default epilogue.
         from aiter.ops.triton._gluon_kernels.gfx950.gated_delta_net.fused_gdn_decode_qkvz_ratio import (
             _decode_group_ratio,
         )
 
+        # Row chunks in flight (fp32 state: a whole ratio-3 group) and warps.
+        launch = _ratio_launch_config(ssm_state.dtype)
+        num_buffers, num_warps = launch["num_buffers"], launch["num_warps"]
         conv_width = 2 * head_k_dim + ratio * head_v_dim
         has_qsl = query_start_loc is not None
         _decode_group_ratio[(tokens * k_heads,)](
@@ -459,6 +541,9 @@ def fused_gdn_decode_qkvz(
             *launch_args[5:-2],
             *conv_state.stride(),
             ssm_state.stride(0),
+            projected_qkvz.stride(0),
+            projected_ba.stride(-2),
+            projected_ba.stride(0) if projected_ba.dim() == 3 else 0,
             k_heads,
             v_heads,
             head_k_dim,
@@ -467,14 +552,18 @@ def fused_gdn_decode_qkvz(
             1 << (conv_width - 1).bit_length(),
             # NW, KL, KS: 16 lanes per tile row, KS elements = one contiguous 16 B
             # access per lane (4 fp32 or 8 bf16; wider chunks cost 2-4x in bandwidth).
-            8,
+            num_warps,
             16,
             16 // ssm_state.element_size(),
             PAD_SLOT_ID=pad_slot_id,
             HAS_FP8=has_fp8,
             FLAT=flat,
             HAS_QSL=has_qsl,
-            num_warps=8,
+            NUM_BUFFERS=num_buffers,
+            BA_KSPLIT=projected_ba.shape[0] if projected_ba.dim() == 3 else 1,
+            GATE_SIGMOID=gate_sigmoid,
+            ZERO_PADDED=zero_padded_rows,
+            num_warps=num_warps,
         )
     elif tokens >= _LARGE_BATCH:
         # Large-batch band: a separate decomposition that keeps the whole [V, K]

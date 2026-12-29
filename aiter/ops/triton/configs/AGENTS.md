@@ -111,7 +111,15 @@ Attention and GMM kernels read their `DEFAULT.json` with
 `resolve_config_dir()` and `load_config_json()` directly. A GMM variant can
 have a `"dispatch"` list of rules
 (`{"config", "min_K", "min_N", "min_avg_rows_per_group"}`). The first rule
-that matches selects the config.
+that matches selects the config. The gated delta rule
+`chunk_fwd_kernel_o_opt_vk` entry has a `"dispatch"` list of exact-shape rules
+(`{"H", "Hg", "K", "V", "BT", "min_programs", "config"}`), read once at the
+first launch. With autotuning off, a launch whose shape
+equals a rule uses its `config` (`BK`, `BV`, `num_warps`, `num_stages`) and
+skips the autotuner, unless it has fewer than `min_programs` (optional) tile
+programs (`NT * B * H`). Other launches keep the autotuned kernel. With
+`GATED_DELTA_RULE_TRITON_AUTOTUNE=1` the rule configs are only extra autotune
+candidates.
 
 - `resolve_config_dir(op, config_name, backend="triton", arch=None, cu_num=DEVICE_CU_NUM)`
   builds the folder path: the `<cu_num>cu/` tree of the device's CU count
@@ -221,6 +229,8 @@ there is no file. Do not change the returned dict.
 | `A8W4` | `triton` | `bm<block_m>_n<N>_k<K>` | `BLOCK_SIZE_N`, `BLOCK_SIZE_K`, `num_warps`, `num_stages`, `waves_per_eu`, `matrix_instr_nonkdim` |
 | `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
 | `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps` |
+| `MOE-MXFP4-BI` | `gluon` | one key per kernel: `block_m`, `route`, `gemm`, `gu_bm<block_m>`, `w2_bm<block_m>`, `combine`, `tree8` | `block_n`, `block_k`, `num_buffers`, `n_first`, `w_swz`, `mma_k`, `zero_rows`, `num_warps`, `num_stages` and the kernel's tile sizes (`bh`, `br`, `bn`, `bs`, `blk`); `block_m`: `block_m_small`, `block_m_large`, `rows_small`, `token_block` |
+| `MOE-LORA` | `triton` | one key per kernel: `expand`, `shrink` | `BLOCK_SIZE_N` (`expand`) or `BLOCK_SIZE_K` (`shrink`), `num_warps`, `num_stages`, `waves_per_eu` |
 
 - `block_m` is the key. Do not put `BLOCK_SIZE_M` or `block_m` in an entry.
 - `<bucket>` comes from `m2bucket()`: `tiny` (M ≤ 8), `small` (M ≤ 32),
@@ -251,6 +261,38 @@ in lowercase (`mhc_fused_sinkhorn`).
 
 `get_mhc_post_config(M, C)` reads `mhc_post/DEFAULT.json`.
 
+## PA decode
+
+`_get_dispatch_config(kv_dtype)` and `_get_launch_config(kernel, kv_blk_sz)`
+read `<arch>/triton/attention/pa_decode/DEFAULT.json`. Both return `None` when
+the arch has no file or no entry. `launch` has no built-in values in Python:
+an arch that runs the GQA decode kernel needs the `v1_w_dot` entry.
+
+| Table | Key | Meaning |
+| ----- | --- | ------- |
+| `dispatch.<bf16 or fp16>` | `v1_max_partitions` | Use the v1 kernel up to this number of 1024-token partitions. |
+| | `v1_min_programs`, `v1_busy_max_partitions` | With this many programs (batch x KV heads), v1 is also allowed up to the second value. |
+| | `split_target_programs` | Aim for this many programs when the GQA kernel splits a sequence. |
+| | `split_sizes` | Partition sizes to try, in tokens. A size must be a multiple of the page size. 1024 means do not split. |
+| | `split_max_partitions` | Largest number of partitions for one sequence. |
+| | `split_max_programs` | A grid with this many programs or more is not split. |
+| | `split_short_seq`, `split_short_min_programs` | A sequence shorter than the first value on a grid with at least the second value is not split. |
+| | `tdm_num_warps` | gfx1250 only. A call with unit K/V scales, no ALiBi, page 128, head size 56, 64 or 128 and a group of at most 16 runs the Gluon TDM kernel with this many warps, one of 1, 2, 4 or 8. `null` or no key turns it off. |
+| | `tdm_split_target_programs`, `tdm_split_sizes`, `tdm_split_max_partitions` | The Gluon kernel cuts a sequence into partitions when the grid has fewer programs than the first value. It takes the largest size in the list (tokens, a multiple of 128) that reaches the target within the partition cap, else the smallest size. Partials go through the v2 reduce kernel. `null` or no key keeps sequences whole. |
+| `launch.<v1_w_dot, v2_w_dot, v1_wo_dot or v2_wo_dot>` | `BLK_LEQ_<x>`, `any` | `num_warps`, `num_stages` and `waves_per_eu` for page sizes up to `<x>`, else `any`. `w_dot` kernels run GQA, `wo_dot` kernels run MHA. `USE_TENSOR_DESC` (`w_dot` only, default `false`) loads K/V pages through a tensor descriptor. The wrapper ignores it when the cache strides or base pointers are not 16-byte aligned. |
+
+- A `split_*` key is optional. Without `split_target_programs` the kernel does
+  not split.
+- A part with another CU count has its own tree, `gfx1250/96cu/` for a 96-CU
+  part (see [CU trees](#cu-trees)). The tree is read whole, so it repeats every
+  key of the plain `DEFAULT.json` and changes only the ones that differ.
+- `USE_TENSOR_DESC` is on for page sizes above 16 on gfx1250 only. It was 14 to
+  41% faster there and up to 9% slower for page 16. Measure before turning it
+  on for another arch. A CU tree repeats the key to keep it.
+- Do not set `num_stages` to 3 or more on gfx1250. It can hang the GPU.
+- Keep `num_stages` at 1 in the gfx1250 PA decode `launch` table. A value of 2
+  gave a GPU memory fault in the page-16 GQA kernels on a 96-CU (DPX) part.
+
 ## Unified attention
 
 `get_unified_attention_config(op, params, backend)` in
@@ -258,6 +300,11 @@ in lowercase (`mhc_fused_sinkhorn`).
 `<arch>/<backend>/attention/unified_attention/DEFAULT.json`. The file has one
 table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 `"schema"` that gives the axes of each table, in order.
+
+- The gfx950 and gfx942 Triton files also have `attn_2d_deterministic`. Deterministic
+  prefill (`deterministic=True`, `max_seqlen_q > 1`) uses it in place of
+  `attn_2d`. It has only an `"any"` entry, because every batch must use the
+  same config. Do not tune it per shape.
 
 - A key has only the axes that it needs, joined by `.`, for example
   `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. Each table has an `"any"` entry.
@@ -275,6 +322,31 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
+- The length-aware KV split (bf16 Q, fp8 KV, head size 64, gfx950) supports up
+  to 4 query heads per KV head (`G_LEQ_4`). Larger groups keep the uniform split.
+  It reads `SPLIT_PROGRAMS_PER_CU`, `SPLIT_SEGMENTS_PER_CU`,
+  `SPLIT_DECODE_UNIFORM_MAX_KV`, `SPLIT_SEQ_BLOCK_MIN` and
+  `SPLIT_SEQ_BLOCK_MAX` in the `kv_split` entry,
+  `SPLIT_RUNS_PER_XCD` in the `attn_3d` entry and `SPLIT_SEGMENT_BLOCK_MIN` in
+  the `reduce` entry. A missing key, a sliding window, a query longer than one
+  block, or a batch whose segment count overflows keeps the uniform split.
+- Decode keeps the uniform split through `SPLIT_DECODE_UNIFORM_MAX_KV` tokens.
+  Use the smaller of `max_seqlen_k` and the capacity of one block-table row.
+  A single sequence or a split that cannot give a sequence more segments also
+  keeps the uniform split. The optional `attn_work` hint can rule out a split
+  when the total is short or all rows fill the bound. Do not read GPU lengths
+  on the host. A graph can reuse the same bounds with different lengths.
+- With a loose bound, decode groups adjacent requests on the GPU. The group
+  size is twice the segment cap divided by the uniform segment count. If just
+  one row exceeds half the cutoff and it exceeds the full cutoff, each row
+  lends half its workgroups to that row. The other rows use their remaining
+  halves. Otherwise the group keeps the uniform split. Pad only the last group.
+- `SPLIT_DECODE_NUM_WARPS` and `SPLIT_DECODE_REDUCE_WARPS` set the workgroup
+  sizes for this schedule. Use `SPLIT_DECODE_NUM_STAGES` through
+  `SPLIT_DECODE_PIPELINE_MAX_SEGMENTS` uniform segments per request. For more
+  segments, keep the pipeline depth from `attn_3d`.
+- For short decode (`SKLT`: `max_seqlen_k < 2048`), the gfx950 `reduce` entry
+  uses one wave through `SMALL_SPLIT_MAX` segments.
 
 ## Autotune
 
@@ -308,6 +380,12 @@ The seed from gfx1101 to gfx1200 and gfx1201 is also allowed, for Triton MHA
 only.
 Never seed a Gluon folder. Never seed into gfx950. Replace seeds with
 measured values.
+
+gfx1250-strict is the one exception. It has its own tree and reads no
+other arch's tables. Its Triton and Gluon tables were copied from gfx1250,
+keeping only the generic entries the loaders need; tables keyed by kernel
+variant are exact copies. `configs/gfx1250-strict/README.md` lists the rules
+for each family. Replace these tables with measured values.
 
 ## Not configs
 

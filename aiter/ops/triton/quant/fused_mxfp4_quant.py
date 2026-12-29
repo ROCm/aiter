@@ -216,6 +216,7 @@ def fused_rms_gated_mxfp4_quant(
     activation: str = "silu",
     group_size: int | None = None,
     transpose_scale: bool = False,
+    hadamard_rotate: bool = False,
 ):
     """
     Gated RMSNorm followed by MXFP4 quantization, the RMSNormGated + per-1x32
@@ -239,6 +240,11 @@ def fused_rms_gated_mxfp4_quant(
     - transpose_scale: If True, store out_bs column-major (strides (1, M)),
       the layout dynamic_mxfp4_quant returns. gemm_afp4wfp4 reads it
       faster than the row-major default once M reaches about 1024.
+    - hadamard_rotate: If True, quantize
+      y.view(M, N // 32, 32) @ (scipy.linalg.hadamard(32) / sqrt(32)),
+      rotated in fp32 and rounded to x.dtype, with the per_1x32_f4_quant_hip
+      scale ceil_pow2(amax / 6). The caller rotates the weight the same way.
+      gfx950 only.
 
     Returns:
     - out_fp4: The output matrix with shape (M, N // 2).
@@ -257,6 +263,10 @@ def fused_rms_gated_mxfp4_quant(
     if activation not in ("silu", "swish", "sigmoid"):
         raise ValueError(
             f"activation must be 'silu', 'swish' or 'sigmoid', got {activation!r}"
+        )
+    if hadamard_rotate and get_arch() != "gfx950":
+        raise ValueError(
+            f"hadamard_rotate requires gfx950 hardware FP4 conversion, got {get_arch()}"
         )
     M, N = x.shape
     G = N if group_size is None else int(group_size)
@@ -308,6 +318,7 @@ def fused_rms_gated_mxfp4_quant(
         ACTIVATION=_get_activation_from_str(
             "silu" if activation == "swish" else activation
         ),
+        HADAMARD_ROTATE=hadamard_rotate,
         num_warps=num_warps,
     )
 
@@ -794,16 +805,25 @@ def fused_dynamic_mxfp4_quant_moe_sort(
 
     Args:
         x: The input tensor, typically fp16 or bf16.
-        scaling_mode: The method to calculate MX block scaling.
-            - "even" (default): `even_round` in `quark.torch.quantization.utils`.
-            - etc.
+        scaling_mode: The method to calculate MX block scaling. Only "even"
+            (`even_round` in `quark.torch.quantization.utils`) is supported;
+            `aiter.ops.triton.quant.dynamic_mxfp4_quant` also has "ceil" and
+            "roundup".
         sorted_ids: The indices used for sorting.
 
     shuffle is not supported here
 
     Returns:
         A tuple of (x_fp4, blockscale_e8m0).
+
+    Raises:
+        ValueError: If ``scaling_mode`` is not "even".
     """
+    if scaling_mode != "even":
+        raise ValueError(
+            "fused_dynamic_mxfp4_quant_moe_sort supports scaling_mode='even' only, "
+            f"got {scaling_mode!r}"
+        )
     # Assume x is 2D-Tensor for now
     M, N = x.shape
 
@@ -991,7 +1011,7 @@ def _fused_quant_fp8_sort_kernel(
         x_fp8 = tl.clamp(x_reshaped * quant_scale, DTYPE_MIN, DTYPE_MAX)
         x_fp8 = x_fp8.reshape(BLOCK_SIZE_M, BLOCK_SIZE_N * QUANT_BLOCK_SIZE)
 
-        scale_e8m0 = (scale_e8m0_unbiased.to(tl.uint8) + 127).to(tl.uint8)
+        scale_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
         scale_e8m0 = scale_e8m0.reshape(BLOCK_SIZE_M, BLOCK_SIZE_N)  # [BLOCK_SIZE_M]
 
         out_offs_n = (pid_n * BLOCK_SIZE_N + n) * QUANT_BLOCK_SIZE + tl.arange(

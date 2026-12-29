@@ -59,6 +59,7 @@ from .config import (
 from .config import (
     _WAVE_SIZE as WAVE,
 )
+from .config import read_megakernel, route_weight_bits
 
 #: gfx1250 LDS per workgroup. The payload tiles are the whole budget.
 _LDS_BUDGET = 327680
@@ -157,6 +158,7 @@ def _make_dispatch_tdm(
     off_ep_rowmap=0,
     max_tok_slot_stride=0,
     route_parallel=False,
+    row_gather=False,
 ):
     """Build the TDM dispatch kernel. Returns a ``@flyc.jit`` launcher.
 
@@ -170,6 +172,7 @@ def _make_dispatch_tdm(
     payload does not shrink the tile exactly when the metadata grew by a scale
     row. All three are 0 on a bf16 wire and the scale path disappears.
     """
+    round_weights = read_megakernel()
     compact_plan = bool(compact_plan)
     route_parallel = bool(route_parallel)
     if route_parallel and not compact_plan:
@@ -177,6 +180,9 @@ def _make_dispatch_tdm(
     compact_row_stride = int(compact_row_stride)
     off_ep_rowmap = int(off_ep_rowmap)
     max_tok_slot_stride = int(max_tok_slot_stride)
+    row_gather = bool(row_gather)
+    if row_gather and not compact_plan:
+        raise ValueError("row_gather requires compact_plan")
     if WAVE != 32:
         raise ValueError(
             f"TDM dispatch is gfx1250-only (wave32); wave size resolved to {WAVE}"
@@ -437,7 +443,10 @@ def _make_dispatch_tdm(
                 global_warp_id * etpi, inp_cur_tok, warps_total * etpi
             ):
                 tok, act, expert, slot_off, dest_pe, keep = resolve(tok_base)
-                wt = buffer_load(rsrc_inp_wts, slot_off, vec_width=1, dtype=T.f32)
+                wt_bits_rt = route_weight_bits(
+                    buffer_load(rsrc_inp_wts, slot_off, vec_width=1, dtype=T.i32),
+                    round_weights,
+                )
                 j = arith.constant(0)
                 if keep:
                     j = comm_ops.atomic_add_lds(s_run(dest_pe), arith.constant(1))
@@ -462,7 +471,7 @@ def _make_dispatch_tdm(
                     if lane_act & (pub_e != 0):
                         buffer_store(expert, rsrc_stg_idx, slot_e * topk + e_lane)
                         buffer_store(
-                            arith.bitcast(T.i32, wt),
+                            wt_bits_rt,
                             rsrc_stg_wt,
                             slot_e * topk + e_lane,
                         )
@@ -781,14 +790,14 @@ def _make_dispatch_tdm(
                     wt_bits = arith.constant(0)
                     packed_meta = arith.constant(0)
                     if const_expr(compact_plan) and live:
-                        wt_bits = arith.bitcast(
-                            T.i32,
+                        wt_bits = route_weight_bits(
                             buffer_load(
                                 rsrc_inp_wts,
                                 tok * topk + lane,
                                 vec_width=1,
-                                dtype=T.f32,
+                                dtype=T.i32,
                             ),
+                            round_weights,
                         )
                         packed_meta = (
                             fx.Int32(rank) * fx.Int32(max_tok_slot_stride)
@@ -836,10 +845,79 @@ def _make_dispatch_tdm(
                                     )
                             fx.rocdl.s_wait_dscnt(0)
                         TDM.tdm_wait(0)
-                        if const_expr(compact_plan):
+                        if const_expr(row_gather):
+                            # One payload row per destination rank. GEMM1 gathers
+                            # it back to expert order through packed_meta in
+                            # ep_rowmap. `packed_meta // topk` is exactly this
+                            # token's payload slot, so a separate per-route
+                            # row_to_token write and its global clear barrier are
+                            # redundant.
+                            slot = fx.Int32(rank) * fx.Int32(max_tok_per_rank) + tok
+                            seen_peers = fx.Int32(0)
+                            owner = fx.Int32(1)
+                            if const_expr(route_parallel):
+                                my_flat = readlane(T.i32, flat, route_k)
+                                my_pe = my_flat & fx.Int32(compact_peer_mask)
+                                for j in range_constexpr(topk):
+                                    prev = readlane(T.i32, flat, j)
+                                    prev_pe = prev & fx.Int32(compact_peer_mask)
+                                    owner = arith.select(
+                                        (fx.Int32(j) < route_k)
+                                        & (prev >= 0)
+                                        & (prev_pe == my_pe),
+                                        fx.Int32(0),
+                                        owner,
+                                    )
+
+                            def ship_payload(dest_pe, slot):
+                                TDM.tdm_store(
+                                    TDM.tdm_group0(
+                                        my_tile,
+                                        fx.Int64(window.lsa_ptr(dest_pe, off_out_tok))
+                                        + fx.Int64(slot) * fx.Int64(row_stride),
+                                    ),
+                                    g_payload_store,
+                                )
+
                             # Unroll the live routes so each TDM descriptor is a
                             # distinct issue site. The ctpop walk serializes too
                             # many SGPR descriptor rebuilds through one loop.
+                            for k in range_constexpr(topk):
+                                bit = arith.constant(1 << k)
+                                live_k = (live_mask & bit) != 0
+                                flat_l = readlane(T.i32, flat, k)
+                                dest_pe = flat_l & compact_peer_mask
+                                dest_tok = flat_l >> compact_peer_bits
+                                peer_bit = fx.Int32(1) << dest_pe
+                                # Select, not an assignment inside the live
+                                # branch: the next unrolled route has to see it.
+                                if const_expr(not route_parallel):
+                                    first_peer = (seen_peers & peer_bit) == 0
+                                    seen_peers = arith.select(
+                                        live_k,
+                                        seen_peers | peer_bit,
+                                        seen_peers,
+                                    )
+                                if const_expr(route_parallel):
+                                    if live_k & (owner != 0):
+                                        ship_payload(dest_pe, slot)
+                                else:
+                                    if live_k & first_peer:
+                                        ship_payload(dest_pe, slot)
+                                if live_k & (lane == k):
+                                    buffer_store(
+                                        fx.Vector.from_elements(
+                                            [packed_meta, wt_bits],
+                                            dtype=fx.Int32,
+                                        ),
+                                        create_buffer_resource_from_addr(
+                                            fx.Int64(
+                                                window.lsa_ptr(dest_pe, off_ep_rowmap)
+                                            )
+                                        ),
+                                        dest_tok * 2,
+                                    )
+                        elif const_expr(compact_plan):
                             for k in range_constexpr(topk):
                                 bit = arith.constant(1 << k)
                                 if (live_mask & bit) != 0:
@@ -904,7 +982,12 @@ def _make_dispatch_tdm(
             is_last = (warp == 0) & (arrive_ticket == block_num - 1)
             if is_last:
                 if lane == 0:
-                    buffer_store(arith.constant(0), rsrc_disp_bar, 0)
+                    # Word 0 only. Word 2 and the sense are monotonic; clearing
+                    # either one drops the prologue wakeup on the next launch.
+                    comm_ops.store_i32_system(
+                        addr_disp_bar, arith.constant(0), arith.constant(0)
+                    )
+                    comm_ops.waitcnt_stores()
                 comm_ops.fence_system_release()
                 for dest_pe in range(lane, npes, WAVE):
                     recv_num_remote_addr = (

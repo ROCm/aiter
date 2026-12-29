@@ -16,8 +16,6 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
 @triton.heuristics(
     {
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
-        "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
 @gluon.jit
@@ -43,6 +41,8 @@ def _gemm_a8w8_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_as,
+    stride_bs,
     # Meta-parameters
     HAS_BIAS: gl.constexpr,
     BLOCK_SIZE_M: gl.constexpr,
@@ -50,7 +50,6 @@ def _gemm_a8w8_kernel(
     BLOCK_SIZE_K: gl.constexpr,
     GROUP_SIZE_M: gl.constexpr,
     EVEN_K: gl.constexpr,
-    GRID_MN: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     FP8_FORMAT: gl.constexpr,
@@ -68,8 +67,8 @@ def _gemm_a8w8_kernel(
     - A: Matrix A with shape (M, K).
     - B: Matrix B with shape (K, N).
     - C: Matrix C with shape (M, N).
-    - A_scale: First scale tensor with shape (M, 1).
-    - B_scale: Second scale tensor with shape (1, N).
+    - A_scale: First scale tensor with shape (M, 1), (M,), or scalar.
+    - B_scale: Second scale tensor with shape (1, N), (N,), or scalar.
     - Bias: Bias tensor with shape (1, N).
     """
 
@@ -77,7 +76,8 @@ def _gemm_a8w8_kernel(
     num_pid_m = gl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
 
-    pid = remap_xcd(pid, GRID_MN, NUM_XCDS)
+    grid_mn = num_pid_m * num_pid_n
+    pid = remap_xcd(pid, grid_mn, NUM_XCDS)
 
     pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M)
 
@@ -167,12 +167,12 @@ def _gemm_a8w8_kernel(
     )
     a_scale = gl.amd.cdna4.buffer_load(
         ptr=a_scale_ptr,
-        offsets=offs_a_scale,
+        offsets=offs_a_scale * stride_as,
         mask=offs_a_scale < M,
     )
     b_scale = gl.amd.cdna4.buffer_load(
         ptr=b_scale_ptr,
-        offsets=offs_b_scale,
+        offsets=offs_b_scale * stride_bs,
         mask=offs_b_scale < N,
     )
 
@@ -297,12 +297,6 @@ def _gemm_a8w8_kernel(
     gl.amd.cdna4.buffer_store(stored_value=c, ptr=c_ptr, offsets=c_offs, mask=c_mask)
 
 
-@triton.heuristics(
-    {
-        "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
-    }
-)
 @gluon.jit
 def _gemm_a8w8_preshuffled_kernel(
     # Pointers to matrices
@@ -326,13 +320,14 @@ def _gemm_a8w8_preshuffled_kernel(
     stride_bk,
     stride_cm,
     stride_cn,
+    stride_as,
+    stride_bs,
     # Meta-parameters
     HAS_BIAS: gl.constexpr,
     BLOCK_SIZE_M: gl.constexpr,
     BLOCK_SIZE_N: gl.constexpr,
     BLOCK_SIZE_K: gl.constexpr,
     GROUP_SIZE_M: gl.constexpr,
-    GRID_MN: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     FP8_FORMAT: gl.constexpr,
@@ -350,8 +345,8 @@ def _gemm_a8w8_preshuffled_kernel(
     - A: Matrix A with shape (M, K).
     - B: Matrix B (preshuffled) with shape (N//16, K*16).
     - C: Matrix C with shape (M, N).
-    - A_scale: First scale tensor with shape (M, 1).
-    - B_scale: Second scale tensor with shape (1, N).
+    - A_scale: First scale tensor with shape (M, 1), (M,), or scalar.
+    - B_scale: Second scale tensor with shape (1, N), (N,), or scalar.
     - Bias: Bias tensor with shape (1, N).
     """
 
@@ -359,7 +354,8 @@ def _gemm_a8w8_preshuffled_kernel(
     num_pid_m = gl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
 
-    pid = remap_xcd(pid, GRID_MN, NUM_XCDS)
+    grid_mn = num_pid_m * num_pid_n
+    pid = remap_xcd(pid, grid_mn, NUM_XCDS)
 
     pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M)
 
@@ -437,12 +433,12 @@ def _gemm_a8w8_preshuffled_kernel(
     )
     a_scale = gl.amd.cdna4.buffer_load(
         ptr=a_scale_ptr,
-        offsets=offs_a_scale,
+        offsets=offs_a_scale * stride_as,
         mask=offs_a_scale < M,
     )
     b_scale = gl.amd.cdna4.buffer_load(
         ptr=b_scale_ptr,
-        offsets=offs_b_scale,
+        offsets=offs_b_scale * stride_bs,
         mask=offs_b_scale < N,
     )
 
