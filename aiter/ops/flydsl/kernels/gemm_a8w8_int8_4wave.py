@@ -23,6 +23,8 @@ gfx950 serves a ds_read_b128 in four phases of 16 lanes: lane groups
 layouts give each phase 16 distinct 16-byte bank groups.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
@@ -38,9 +40,11 @@ from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
     make_4wave_kernel_name,
     validate_4wave_config,
 )
+from aiter.ops.flydsl.kernels.communication_ops_utils import _wait_all_slices
 from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import S2RLoader, _xcd_swizzle_any
 from aiter.ops.flydsl.kernels.gemm_hooks import (
     GemmHooks,
+    _slot_args,
     make_host_steps,
     name_suffix,
     role_block_coords,
@@ -112,8 +116,9 @@ def _b_lds_read_base(lane_id, wave_n, kk):
     )
 
 
-def _lane_offset(lane_id, wave_id, K, preshuffled, block_row0, n_rows, step):
-    """Per-lane global offset for LDS-DMA step ``step`` of one region.
+def _lane_offset(lane_id, wave_id, row_bytes, preshuffled, block_row0, n_rows, step):
+    """Per-lane global offset for LDS-DMA step ``step`` of one region, whose operand
+    has ``row_bytes`` from one row to the next (K, or A's slice width).
 
     Step ``s`` of wave ``w`` fills half ``s % 2`` (1 KB) of row block
     ``4 * w + s // 2``: rows ``(s % 2) * 8`` onwards for A, k16 chunks
@@ -135,12 +140,12 @@ def _lane_offset(lane_id, wave_id, K, preshuffled, block_row0, n_rows, step):
     if const_expr(preshuffled):
         strip = block_row0 // 16 + row_block
         strip = (strip < n_rows // 16).select(strip, n_rows // 16 - 1)
-        return strip * (16 * K) + (step % 2) * 1024 + lane_id * 16
+        return strip * (16 * row_bytes) + (step % 2) * 1024 + lane_id * 16
     row = (step % 2) * 8 + lane_id // 8
     chunk = (lane_id % 8) ^ _a_chunk_swizzle(row)
     g_row = block_row0 + row_block * 16 + row
     g_row = (g_row < n_rows).select(g_row, n_rows - 1)
-    return g_row * K + chunk * 16
+    return g_row * row_bytes + chunk * 16
 
 
 class G2SGlobal:
@@ -264,6 +269,12 @@ def compile_int8_gemm_4w(
     role_cols: int = 0,
     hooks: GemmHooks | None = None,
     col_amax_offset: int | None = None,
+    a_slice_tiles: int = 0,
+    k_wait: int = 0,
+    gelu: bool = False,
+    residual_gate: bool = False,
+    gate_ones: bool = False,
+    spin_timeout_iters: int = 0,
 ):
     """Compile, once per configuration, the launcher of one 4-wave INT8 kernel.
 
@@ -305,6 +316,29 @@ def compile_int8_gemm_4w(
     tables without them), and with ``roles > 1`` also ``aux`` and the hooks' six Int64
     values after ``Partials``. The plain launcher takes no placeholders for them: every
     tensor argument adds host time to each op call.
+
+    The options below are for one plain projection (``roles == 1``, no prep, no maxima)
+    and follow the A6W6 host's (``compile_a6w6_host_4w``).
+
+    ``a_slice_tiles`` = K1 > 0: A is K slices of K1 tiles (128 K each), one after another,
+    each ``[c_m, 128 * K1]`` with its rows contiguous, so a slice can arrive from elsewhere
+    as one contiguous copy. ``A_scale`` stays one scale per row of the whole A.
+
+    ``k_wait`` = W > 0 makes the GEMM the consumer of an A that W ranks send, one K slice
+    each (persistent, with ``a_slice_tiles``): before its first load, each workgroup waits
+    until every other rank's system-scope Int32 flag at ``flags + 4 c`` reaches
+    ``target``. The flags are monotonic across calls and may wrap at 2**32. Slice ``me``,
+    this rank's own, and the row scales are written on its stream before the launch.
+    ``spin_timeout_iters`` > 0 (debug) makes the wait trap after that many polls.
+
+    ``gelu`` applies the tanh-approximate GELU after the bias. ``residual_gate``:
+    ``C = bf16(res + gate * y)``, ``y`` the output (bias included) rounded to BF16,
+    ``gate`` an FP32 column vector (``gate``, or ones with ``gate_ones``) and ``res`` BF16
+    [c_m, c_n] (``residual``, which may be ``C``).
+
+    With ``k_wait`` or ``residual_gate`` the launcher takes ``(A, B_T, C, A_scale, Columns,
+    *launch.slots(**runtime), c_m, c_n, stream)``, ``runtime`` the arguments named above
+    (``flags``, ``target``, ``me``, ``residual``, ``gate``) that the build takes.
     """
     if prep is not None and not isinstance(prep, PrepSpec):
         raise TypeError(f"prep must be a PrepSpec or None, got {prep!r}")
@@ -332,6 +366,43 @@ def compile_int8_gemm_4w(
         col_amax_offset=col_amax_offset,
     )
     K_ITERS = K // BLOCK_K
+    if gate_ones and not residual_gate:
+        raise ValueError("gate_ones needs residual_gate")
+    # The maxima would be of the output before the GELU and the residual.
+    if (a_slice_tiles or k_wait or gelu or residual_gate) and (
+        roles > 1 or prep is not None or amax
+    ):
+        raise ValueError(
+            "a_slice_tiles, k_wait, gelu and residual_gate are for one plain projection"
+        )
+    if a_slice_tiles < 0 or (a_slice_tiles and K_ITERS % a_slice_tiles):
+        raise ValueError(f"K {K} is not a whole number of {a_slice_tiles}-tile slices")
+    if k_wait and num_cu <= 0:
+        raise ValueError("k_wait needs a persistent grid")
+    if k_wait and (not a_slice_tiles or K_ITERS // a_slice_tiles != k_wait):
+        raise ValueError(
+            f"the consumer reads one K slice per rank: K {K} in slices of "
+            f"{a_slice_tiles} tiles, k_wait is {k_wait}"
+        )
+    # The runtime arguments each option takes and the slot (h0..h5) each goes to, the
+    # A6W6 host's.
+    runtime = []
+    if k_wait:
+        runtime += [("flags", 4), ("target", 5), ("me", 3)]
+    if residual_gate:
+        runtime += [("residual", 2)] + ([] if gate_ones else [("gate", 1)])
+    slot_of = dict(runtime)
+    A_ROW_BYTES = a_slice_tiles * BLOCK_K if a_slice_tiles else K
+
+    def a_k_offset(tile_k, c_m):
+        """The wave-uniform byte offset of K tile ``tile_k`` (a runtime value in the K
+        loop) from the row's start in A's first slice."""
+        if not a_slice_tiles or (isinstance(tile_k, int) and tile_k < a_slice_tiles):
+            return tile_k * BLOCK_K
+        tile_k, tiles = fx.Int32(tile_k), fx.Int32(a_slice_tiles)
+        slice_bytes = c_m * A_ROW_BYTES
+        return (tile_k // tiles) * slice_bytes + (tile_k % tiles) * BLOCK_K
+
     B_K_STEP = 16 * BLOCK_K  # bytes per K128 tile inside a preshuffled 16-row strip
     HALF = WAVE_TILES // 2
     persistent = num_cu > 0
@@ -377,7 +448,10 @@ def compile_int8_gemm_4w(
     # the next block's LDS-DMA loads, and add to that tile's phase 3 wait.
     # Tile K_ITERS - 1's phase 3 wait, or with no next block tile
     # K_ITERS - 2's wait for everything, then covers them.
-    assert P3_VMCNT_TILE0 + StoreCRows.load_count(Int32Source, bias, prep) <= 63
+    # A residual's row loads need no count of their own: each returns before the store it
+    # feeds, and vmcnt counts in order, so tile 1's loads are done by then too.
+    gate = residual_gate and not gate_ones
+    assert P3_VMCNT_TILE0 + StoreCRows.load_count(Int32Source, bias, prep, gate) <= 63
     # Phase 1's last A-hi reads and phase 2's last B-hi reads must land
     # before the phase's barrier. Phase 2's A loads do not count against that
     # wait and run to the end of the phase.
@@ -391,6 +465,12 @@ def compile_int8_gemm_4w(
         + ("_bias" if bias else "")
         + ("_prep" + prep.suffix if prep is not None else "")
         + ("_amax" if amax else "")
+        + (f"_k1{a_slice_tiles}" if a_slice_tiles else "")
+        + ("_gelu" if gelu else "")
+        + ("_resgate" if residual_gate else "")
+        + ("_g1" if gate_ones else "")
+        + (f"_kw{k_wait}" if k_wait else "")
+        + (f"_to{spin_timeout_iters}" if k_wait and spin_timeout_iters else "")
         + name_suffix(
             roles=roles,
             role_cols=role_cols,
@@ -428,6 +508,9 @@ def compile_int8_gemm_4w(
         m_blocks = ceildiv(c_m, BLOCK_M)
         n_blocks = ceildiv(c_n, BLOCK_N)
         num_blocks = m_blocks * n_blocks
+
+        def slot(name):
+            return (h0, h1, h2, h3, h4, h5)[slot_of[name]] if name in slot_of else None
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         a_lds = (lds.A_lds_0, lds.A_lds_1)
@@ -479,8 +562,9 @@ def compile_int8_gemm_4w(
                         if preshuffled
                         else (coords[0] * BLOCK_M, c_m)
                     )
+                    row_bytes = K if preshuffled else A_ROW_BYTES
                     lane_offset = _lane_offset(
-                        lane_id, wave_id, K, preshuffled, row0, n_rows, step
+                        lane_id, wave_id, row_bytes, preshuffled, row0, n_rows, step
                     )
                     return g2s.voffset(step, lane_offset)
 
@@ -506,7 +590,7 @@ def compile_int8_gemm_4w(
         def tile_loads(voffsets, tile_k):
             """A and B loads of a K tile; M0 must point at its buffer."""
             return (
-                a_g2s.ops(voffsets[0], tile_k * BLOCK_K),
+                a_g2s.ops(voffsets[0], a_k_offset(tile_k, c_m)),
                 b_g2s.ops(voffsets[1], tile_k * B_K_STEP),
             )
 
@@ -871,8 +955,21 @@ def compile_int8_gemm_4w(
             partials=Partials,
             amax=amax,
             planar_cols=role_cols if roles > 1 else 0,
+            gelu=gelu,
+            residual=slot("residual"),
+            gate=slot("gate"),
         )
 
+        if const_expr(k_wait > 0):
+            # Every slice has landed before the workgroup's first load.
+            _wait_all_slices(
+                k_wait,
+                slot("me"),
+                slot("flags"),
+                slot("target"),
+                fx.Int32(wave_id),
+                spin_timeout_iters,
+            )
         for role in range_constexpr(roles):
             if const_expr(roles > 1):
                 block_end = m_blocks * (role_cols // BLOCK_N)
@@ -1288,8 +1385,49 @@ def compile_int8_gemm_4w(
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_gemm_slots(
+        A: fx.Tensor,
+        B_T: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        h0: fx.Int64,
+        h1: fx.Int64,
+        h2: fx.Int64,
+        h3: fx.Int64,
+        h4: fx.Int64,
+        h5: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = grid_size(c_m, c_n)
+        kernel_gemm(
+            A,
+            B_T,
+            C,
+            A_scale,
+            Columns,
+            A_scale,
+            A_scale,
+            c_m,
+            c_n,
+            fx.Int64(0),
+            h0,
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
     if roles > 1:
         launcher = launch_gemm_roles
+    elif runtime:
+        launcher = launch_gemm_slots
+        launcher.slots = functools.partial(_slot_args, tuple(runtime))
     elif prep is not None or amax:
         launcher = launch_gemm_epilogue
     else:

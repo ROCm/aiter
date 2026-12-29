@@ -123,6 +123,9 @@ class Int32Source:
     def column_load(self, store, element):
         return lambda: _load_f32x4(store.columns_rsrc, element() * 4)
 
+    def gate_load(self, store, element):
+        return lambda: _load_f32x4(store.gate_rsrc, element() * 4)
+
     def values(self, accs, i, r, row_scales, column_scales):
         """Register ``r`` of MFMA tile row ``i`` over the 8 j tiles, scaled, in FP32."""
         acc = Vec.from_elements(
@@ -148,6 +151,9 @@ class Fp32Source:
 
     def column_load(self, store, element):
         return lambda: store._load_vec4(store.columns_div, element())
+
+    def gate_load(self, store, element):
+        return lambda: store._load_vec4(store.gate_div, element())
 
     def values(self, accs, i, r, row_scales, column_scales):
         """Register ``r`` of MFMA tile row ``i`` over the 8 j tiles."""
@@ -193,9 +199,12 @@ class StoreCRows:
     ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
     ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
     next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store. ``residual`` (the
-    Int64 address of BF16 ``[M, N]``, which may be C; FP32 sources only) stores
-    ``C = bf16(res + gate * y)``, ``y`` the output as stored in BF16 and ``gate`` the Int64
-    address of an FP32 column vector, or None for a unit gate.
+    Int64 address of BF16 ``[M, N]``, which may be C) stores ``C = bf16(res + gate * y)``,
+    ``y`` the output as stored in BF16 and ``gate`` the Int64 address of an FP32 column
+    vector, or None for a unit gate. The gate is loaded with the source's scales
+    (``load_ops``), the residual's rows by ``store_tiles``, in stable copies that LLVM
+    waits for: a wait for them also waits for every load issued before them, as loads
+    return in order, so a host's uncounted loads only make it longer.
     """
 
     def __init__(
@@ -218,10 +227,6 @@ class StoreCRows:
         residual=None,
         gate=None,
     ):
-        # The gate loads are stable copies, which only a host that issues its epilogue
-        # loads after its LDS-DMA loads can take (``Fp32Source``).
-        if residual is not None and not isinstance(source, Fp32Source):
-            raise ValueError("residual needs an Fp32Source")
         if gate is not None and residual is None:
             raise ValueError("gate needs residual")
         self.source = source
@@ -246,12 +251,11 @@ class StoreCRows:
             )
         self.gate = gate is not None
         if gate is not None:
-            self.gate_div = fx.logical_divide(
-                ptr_buf_tensor(
-                    gate, fx.Float32, num_records_bytes=fx.Int64(c_cols) * 4
-                ),
-                fx.make_layout(1, 1),
+            gate_tensor = ptr_buf_tensor(
+                gate, fx.Float32, num_records_bytes=fx.Int64(c_cols) * 4
             )
+            self.gate_rsrc = fx.rocdl.get_buffer_rsrc(fx.get_iter(gate_tensor))
+            self.gate_div = fx.logical_divide(gate_tensor, fx.make_layout(1, 1))
         self.vectors = (
             (("scale",) if source.column_scales else ())
             + (("bias",) if bias else ())
@@ -291,9 +295,10 @@ class StoreCRows:
         self.columns_div = fx.logical_divide(columns_tensor, fx.make_layout(1, 1))
 
     @staticmethod
-    def load_count(source, bias, prep):
-        """The most loads ``load_ops`` issues for a tile: with the prep's vectors."""
-        vectors = source.column_scales + bias
+    def load_count(source, bias, prep, gate=False):
+        """The most loads ``load_ops`` issues for a tile: with the prep's vectors and,
+        with ``gate``, a residual's."""
+        vectors = source.column_scales + bias + gate
         vectors += len(prep.columns) if prep is not None else 0
         return source.ROW_LOADS + VECTOR_LOADS * vectors
 
@@ -327,7 +332,7 @@ class StoreCRows:
                 ops.append(self.source.column_load(self, element))
         if self.gate:
             ops += [
-                lambda half=half: self._load_vec4(self.gate_div, tile.column(half))
+                self.source.gate_load(self, lambda half=half: tile.column(half))
                 for half in range(VECTOR_LOADS)
             ]
         return ops

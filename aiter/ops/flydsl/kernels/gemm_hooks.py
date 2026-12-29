@@ -108,6 +108,20 @@ class GemmHooks:
     key: str = ""
 
 
+def _slot_args(runtime, **named):
+    """The kernel's six slot arguments (h0..h5) for a build's runtime arguments: ``runtime``
+    holds each one's name and slot, ``named`` their values."""
+    names = [name for name, _ in runtime]
+    if sorted(named) != sorted(names):
+        raise TypeError(
+            f"this build takes {', '.join(names)}; got {', '.join(sorted(named))}"
+        )
+    slots = [0] * 6
+    for name, slot in runtime:
+        slots[slot] = named[name]
+    return tuple(slots)
+
+
 def validate_roles(
     *,
     roles,

@@ -670,6 +670,27 @@ def fence_agent_release():
     fence_release(fx.rocdl.SyncScope.AgentOneAs)
 
 
+@flyc.jit
+def _wait_all_slices(w, me, flags, target, wave_id, max_iters):
+    """Consumer GEMM: wait, once per workgroup, until every other rank's slice flag reaches
+    ``target``; the slowest rank, which sets the pace, finds them all set. Wave 0 polls with
+    plain system-scope loads, then acquires once with a system-scope fence: one cache
+    invalidation per workgroup rather than one per flag and wave. The barrier holds the
+    other waves until then. ``max_iters`` > 0 traps after that many polls of one flag.
+    """
+    if wave_id == fx.Int32(0):
+        for c in range_constexpr(w):
+            if fx.Int32(c) != fx.Int32(me):
+                spin_until_reached_i32(
+                    flags + fx.Int64(c) * fx.Int64(4),
+                    fx.Int32(target),
+                    system=True,
+                    max_iters=max_iters,
+                )
+        fence_system_acquire()
+    fx.barrier()
+
+
 def load_i64_global(addr_i64):
     """Relaxed global i64 load from ``addr_i64``."""
     return fx.ptr_load(_to_ptr_global(addr_i64, fx.Int64, 8))
