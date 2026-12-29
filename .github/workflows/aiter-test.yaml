@@ -1546,7 +1546,8 @@ jobs:
           set -ex
           iteration_env=()
           if [[ -n "$CI_AITER_TEST_ITERS" ]]; then
-              iteration_env=(-e CI_AITER_TEST_ITERS)
+              # get_ci_test_iters requires the Actions marker inside the container.
+              iteration_env=(-e GITHUB_ACTIONS=true -e CI_AITER_TEST_ITERS)
           fi
           docker exec \
           -w /workspace \
