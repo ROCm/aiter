@@ -1,108 +1,146 @@
 name: sccache prebuild experiment
 
 on:
-  workflow_dispatch:
   pull_request:
     types: [labeled]
 
 permissions:
   contents: read
 
+env:
+  DOCKER_IMAGE: rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
+  MAX_JOBS: "64"
+  GPU_ARCHS: "gfx942;gfx950"
+
 jobs:
-  prebuild:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.label.name == 'ci:sccache-experiment')
-    name: ${{ matrix.mode }} / ${{ matrix.gpu_archs }}
+  seed:
+    if: github.event.label.name == 'ci:sccache-experiment'
+    name: main base / dual / cold
     runs-on: build-only-aiter
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - mode: baseline
-            gpu_archs: gfx950
-            max_jobs: "64"
-          - mode: sccache
-            gpu_archs: gfx950
-            max_jobs: "64"
-          - mode: baseline
-            gpu_archs: "gfx942;gfx950"
-            max_jobs: "64"
-          - mode: sccache
-            gpu_archs: "gfx942;gfx950"
-            max_jobs: "64"
+    timeout-minutes: 240
     env:
-      DOCKER_IMAGE: rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
-      MODE: ${{ matrix.mode }}
-      GPU_ARCHS: ${{ matrix.gpu_archs }}
-      MAX_JOBS: ${{ matrix.max_jobs }}
+      MODE: seed
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+      seconds: ${{ steps.build.outputs.seconds }}
     steps:
-      - name: Checkout code
+      - &checkout
+        name: Checkout PR merge
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Sync submodules
+          fetch-depth: 2
+      - name: Checkout main base for cache seed
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: seed-source
+          persist-credentials: false
+      - name: Apply only the experimental HIP driver to main
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          git submodule sync
-          git submodule update --init --recursive --depth 1 --jobs 4
-
-      - name: Pull Aiter build image
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          git diff "$BASE" HEAD -- aiter/jit/utils/cpp_extension.py | git -C seed-source apply -
+          cp .github/scripts/sccache_prebuild_experiment_env.sh seed-source/.github/scripts/
+      - &pull
+        name: Pull Aiter build image
         uses: ./.github/actions/pull-docker-image
         with:
           image: ${{ env.DOCKER_IMAGE }}
-
-      - name: Run experimental prebuild
+      - &prepare
+        name: Prepare clean source and private cache directory
+        id: prepare
         run: |
           set -euo pipefail
-          use_sccache=0
-          if [ "${MODE}" = "sccache" ]; then
-            use_sccache=1
-          fi
-          docker run --rm --pull=never \
-            --network=host \
-            -e MODE="${MODE}" \
-            -e AITER_USE_SCCACHE="${use_sccache}" \
-            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache-experiment \
-            -e GPU_ARCHS="${GPU_ARCHS}" \
-            -e MAX_JOBS="${MAX_JOBS}" \
-            -e PREBUILD_KERNELS=1 \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            "${DOCKER_IMAGE}" \
-            bash -lc '
-              set -euo pipefail
-              git config --global --add safe.directory /workspace
-              bash .github/scripts/aiter_wheel_build_deps.sh
-              if [ "${AITER_USE_SCCACHE}" = 1 ]; then
-                . .github/scripts/sccache_prebuild_experiment_env.sh
-              fi
-              rm -rf dist build aiter_meta ./*.egg-info
-              set +e
-              python setup.py bdist_wheel 2>&1 | tee "sccache-prebuild-${MODE}.log"
-              status=${PIPESTATUS[0]}
-              set -e
-              if [ "${AITER_USE_SCCACHE}" = 1 ]; then
-                {
-                  echo
-                  echo "=== sccache stats ==="
-                  "${SCCACHE}" --show-stats || true
-                  "${SCCACHE}" --stop-server >/dev/null 2>&1 || true
-                } | tee -a "sccache-prebuild-${MODE}.log"
-              fi
-              find aiter/jit/build -name "*.cuda.o" | wc -l | tee -a "sccache-prebuild-${MODE}.log" || true
-              exit "${status}"
-            '
-
-      - name: Upload experiment log
+          echo "cache=$(mktemp -d "$RUNNER_TEMP/hip-cache.XXXXXXXX")" >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" == seed ]]; then cd seed-source; fi
+          git rev-parse HEAD
+          git submodule sync
+          git submodule update --init --recursive --depth 1 --jobs 4
+      - &build
+        name: Measure wheel prebuild
+        id: build
+        env:
+          CACHE: ${{ steps.prepare.outputs.cache }}
+        run: bash .github/scripts/sccache_experiment_build.sh
+      - name: Transfer only compiler cache to this run's PR job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dual-hip-cache-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.cache }}/cache/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - &logs
+        name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: sccache-prebuild-experiment-${{ matrix.mode }}-${{ matrix.gpu_archs }}
-          path: |
-            sccache-prebuild-*.log
-            .aiter-sccache-experiment/sccache-error.log
-          if-no-files-found: ignore
+          name: diagnostics-${{ env.MODE }}-${{ github.run_attempt }}
+          path: experiment.log
           retention-days: 14
+
+  baseline:
+    if: github.event.label.name == 'ci:sccache-experiment'
+    name: PR / gfx950 / hipcc control
+    runs-on: build-only-aiter
+    timeout-minutes: 180
+    env:
+      MODE: baseline
+      GPU_ARCHS: gfx950
+    outputs:
+      seconds: ${{ steps.build.outputs.seconds }}
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - *checkout
+      - *pull
+      - *prepare
+      - *build
+      - *logs
+
+  warm:
+    needs: seed
+    name: PR / dual / restored sccache
+    runs-on: build-only-aiter
+    timeout-minutes: 240
+    env:
+      MODE: warm
+    steps:
+      - *checkout
+      - *pull
+      - *prepare
+      - name: Start restore timer
+        run: echo "RESTORE_START=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Restore main HIP cache
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dual-hip-cache-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.cache }}/cache
+      - *build
+      - *logs
+    outputs:
+      seconds: ${{ steps.build.outputs.seconds }}
+      restore: ${{ steps.build.outputs.restore }}
+      image: ${{ steps.build.outputs.image }}
+
+  compare:
+    needs: [baseline, seed, warm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compare PR costs including cache download
+        env:
+          CONTROL: ${{ needs.baseline.outputs.seconds }}
+          COLD: ${{ needs.seed.outputs.seconds }}
+          WARM: ${{ needs.warm.outputs.seconds }}
+          RESTORE: ${{ needs.warm.outputs.restore }}
+          SAME_IMAGE: ${{ needs.baseline.outputs.image == needs.seed.outputs.image && needs.seed.outputs.image == needs.warm.outputs.image }}
+        run: |
+          set -euo pipefail
+          test "$SAME_IMAGE" = true
+          total=$((WARM + RESTORE))
+          {
+            echo "gfx950 hipcc: ${CONTROL}s | dual seed: ${COLD}s | dual PR: ${WARM}s + restore ${RESTORE}s = ${total}s"
+            awk -v b="$CONTROL" -v w="$total" 'BEGIN {printf "PR time saved vs gfx950: %.2f%%\n", 100*(b-w)/b}'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
