@@ -7,8 +7,9 @@ recovers the selected four-token blocks (FlyDSL K1-K3), routes every query tile 
 the union kernel (queries of a tile share one compact block list with exact
 per-query membership) or to the direct kernel (one query per wave over its own
 blocks), and writes O in place. Plans and scratch are private. K/V may also be a
-token pool read in place through a slot table, FP8 (E4M3FNUZ) with FP32 scales on
-gfx942, and BF16 K/V rows may be strided (an interleaved K|V cache read in place).
+token pool read in place through a slot table, FP8 with FP32 scales (E4M3FNUZ on
+gfx942; E4M3FN on gfx950, as a BF16 copy), and BF16 K/V rows may be strided (an
+interleaved K|V cache read in place).
 """
 
 import math
@@ -22,7 +23,9 @@ import numpy as np
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.triton.utils._triton.arch_info import is_cdna4
 
+from .kernels.qsa import sparse_prefill_dequant_fp8 as dequant_fp8
 from .kernels.qsa import sparse_prefill_direct as direct
 from .kernels.qsa import sparse_prefill_direct_fp8 as direct_fp8
 from .kernels.qsa import sparse_prefill_prepare as prepare
@@ -45,9 +48,10 @@ __all__ = [
     "qsa_sparse_prefill_warmup",
 ]
 
-# The FP8 kernels run E4M3FNUZ, gfx942's FP8 (aiter's dtypes.fp8 there).
-FP8 = torch.float8_e4m3fnuz
-SHAPE = "Q/K/V must be BF16 [tokens, heads, 256] (K/V may be FP8 E4M3FNUZ on gfx942)"
+# The FP8 kernels run E4M3FNUZ, gfx942's FP8; gfx950's E4M3FN is read as a BF16 copy.
+FP8 = torch.float8_e4m3fnuz  # gfx942
+FP8_950 = torch.float8_e4m3fn
+SHAPE = "Q/K/V must be BF16 [tokens, heads, 256] (K/V may be the architecture's FP8)"
 
 # Kernels use unsigned 32-bit buffer byte offsets; the 1 MiB margin keeps out-of-range
 # sentinels plus their lane offsets from wrapping.
@@ -403,6 +407,12 @@ def _fp8_layout(k, v, k_scale, v_scale):
 
 def _dequantize(k, v, k_scale, v_scale, kv_slots):
     """BF16 K/V of the packed context (gathered through kv_slots) for compute="bf16"."""
+    if is_cdna4():
+        # One gather-and-convert launch per operand, strided rows included.
+        return [
+            dequant_fp8.dequantize(x, scale, kv_slots)
+            for x, scale in ((k, k_scale), (v, v_scale))
+        ]
     result = []
     for x, scale in ((k, k_scale), (v, v_scale)):
         if kv_slots is not None:
@@ -514,9 +524,15 @@ def _check_call(
         return _Rejected(
             ValueError, "QSA sparse attention requires ROCm gfx942 or gfx950"
         )
-    if fp8 is not None and get_gfx_runtime() != "gfx942":
-        return _Rejected(ValueError, "FP8 K/V are supported on gfx942 only")
-    kv_dtype = torch.bfloat16 if fp8 is None else FP8
+    # gfx942 runs its E4M3FNUZ K/V with either compute; gfx950 has no FP8 kernels and
+    # reads its E4M3FN K/V as a BF16 copy.
+    copy950 = fp8 is not None and compute == "bf16" and is_cdna4()
+    if fp8 is not None and not copy950 and get_gfx_runtime() != "gfx942":
+        return _Rejected(
+            ValueError,
+            'FP8 K/V are supported on gfx942, and on gfx950 with compute="bf16"',
+        )
+    kv_dtype = torch.bfloat16 if fp8 is None else FP8_950 if copy950 else FP8
     for tensor, dtype in ((q, torch.bfloat16), (k, kv_dtype), (v, kv_dtype)):
         if (
             tensor.dtype != dtype
@@ -556,7 +572,10 @@ def _check_call(
     # FP8 K/V then run as packed BF16 copies.
     tokens = max(map(sum, zip(query_lens, prefix_lens)), default=0)
     span = q.numel() * q.element_size()
-    if kv_slots is None or (fp8 is not None and compute == "bf16"):
+    if fp8 is not None and compute == "bf16":
+        # The kernels read the dense BF16 copy, not the FP8 rows.
+        span = max(span, _span_bytes(tokens, k.shape[1] * 256, k.shape[1]))
+    elif kv_slots is None:
         span = max(span, _span_bytes(tokens, stride, k.shape[1]))
     if span > _MAX_SPAN:
         return _Rejected(
@@ -564,8 +583,8 @@ def _check_call(
         )
     if not flydsl_qsa_sparse_prefill_available():
         return _Rejected(ValueError, "QSA sparse attention requires gfx942 or gfx950")
-    # The FP8 kernels read dense rows.
-    if stride != k.shape[1] * 256 and fp8 is not None:
+    # The FP8 kernels read dense rows; gfx950's BF16 copy reads any stride.
+    if stride != k.shape[1] * 256 and fp8 is not None and not copy950:
         return _Rejected(ValueError, "Strided K/V rows must be BF16")
     if (
         indices.ndim != 2
@@ -817,11 +836,13 @@ def flydsl_qsa_sparse_prefill(
     warning and reuse those settings; plans and routes follow the CU count, performance
     may not be optimal.
 
-    On gfx942, K/V may also be FP8 (its E4M3FNUZ, torch.float8_e4m3fnuz: aiter's
-    dtypes.fp8 there) with FP32 dequantization scales k_scale / v_scale, both per token
-    and KV head ([N,HK], with kv_slots [P,HK]) or both per tensor ([1]); K/V values are
-    K8 * k_scale and V8 * v_scale. FP8 rows must be dense: strided FP8 K/V are rejected
-    with either compute. compute="fp8" (default) runs FP8 MFMA kernels: Q is
+    On gfx942 and gfx950, K/V may also be FP8 (the architecture's format, aiter's
+    dtypes.fp8 there: E4M3FNUZ, torch.float8_e4m3fnuz, on gfx942; E4M3FN,
+    torch.float8_e4m3fn, on gfx950) with FP32 dequantization scales k_scale / v_scale,
+    both per token and KV head ([N,HK], with kv_slots [P,HK]) or both per tensor ([1]);
+    K/V values are K8 * k_scale and V8 * v_scale. gfx950 takes FP8 with compute="bf16"
+    only, and its rows may be strided. gfx942 FP8 rows must be dense: strided ones are
+    rejected with either compute. compute="fp8" (default) runs FP8 MFMA kernels: Q is
     quantized per (query, head) row with scale max(amax, 2**-118) / 240 and the
     probabilities in FP8 (relative output error of a few percent on random data), and
     per-token V scales are clamped to [2**-60, 2**60] (they join the probabilities); as

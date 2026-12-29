@@ -5,8 +5,9 @@
 the op raises, in their order.
 
 These run on CPU tensors: the architecture and the ROCm device rule are injected, and a
-rejected call raises before any kernel or GPU API is reached. FP8 K/V are gfx942's
-E4M3FNUZ (torch.float8_e4m3fnuz); other FP8 formats are rejected. Each tensor names its
+rejected call raises before any kernel or GPU API is reached. FP8 K/V are E4M3FNUZ
+(torch.float8_e4m3fnuz) on gfx942 and, with compute="bf16", E4M3FN
+(torch.float8_e4m3fn) on gfx950; other FP8 formats are rejected. Each tensor names its
 device, since a module imported in the same session may set a default device. Message
 texts are written out here, not taken from the code under test.
 
@@ -40,7 +41,7 @@ DIM = 256
 TOPK = 256
 WIDTH = 4 * TOPK + 3
 
-SHAPE = "Q/K/V must be BF16 [tokens, heads, 256] (K/V may be FP8 E4M3FNUZ on gfx942)"
+SHAPE = "Q/K/V must be BF16 [tokens, heads, 256] (K/V may be the architecture's FP8)"
 COMPUTE = 'compute must be "fp8" or "bf16"'
 SCALES_ON_BF16 = "k_scale/v_scale apply only to FP8 K/V"
 FP8_SCALES = (
@@ -66,7 +67,7 @@ GROUP_LIMIT = "At most 16 Q heads per KV head fit the direct fallback wave"
 SPAN = "Q and each request's K/V require byte spans <= 2**32 - 2**20"
 GFX = "QSA sparse attention requires gfx942 or gfx950"
 STRIDED_FP8 = "Strided K/V rows must be BF16"
-FP8_GFX = "FP8 K/V are supported on gfx942 only"
+FP8_GFX = 'FP8 K/V are supported on gfx942, and on gfx950 with compute="bf16"'
 INDICES = (
     "indices must be contiguous device int32 [M,4T+3], T = 256/512/768/1024, "
     "with byte span < 2**31"
@@ -126,6 +127,17 @@ def e4m3fn():
 
 def ones():
     return torch.ones(1, dtype=torch.float32, device="cpu")
+
+
+def e4m3fn_compute_bf16():
+    """fp8()'s operands as gfx950 takes them: E4M3FN K/V, compute="bf16"."""
+    return {**fp8(), **e4m3fn(), "compute": "bf16"}
+
+
+def e4m3fn_interleaved_compute_bf16(heads=2):
+    """e4m3fn_compute_bf16() over two heads of a [ROWS, heads, DIM] record."""
+    kv = zeros(ROWS, heads, DIM, dtype=torch.float8_e4m3fn)
+    return {**e4m3fn_compute_bf16(), "k": kv[:, 0:1], "v": kv[:, 1:2]}
 
 
 def interleaved():
@@ -301,10 +313,18 @@ REJECTED = [
     case("lens_keys", lambda: {"query_lens": (ROWS,), "prefix_lens": (1,)}, LENS),
     # The device rule runs the real predicate: a CPU tensor is not on a ROCm device.
     case("device_cpu", dict, ROCM, rocm=False),
-    # FP8 K/V of any format off gfx942.
+    # gfx950 reads FP8 K/V with compute="bf16" only, and in its own format.
     case("fp8_on_gfx950", dict, FP8_GFX, base=fp8),
     case("fp8_per_tensor_on_gfx950", dict, FP8_GFX, base=lambda: fp8(False)),
     case("e4m3fn_on_gfx950", e4m3fn, FP8_GFX, base=fp8),
+    case("fnuz_compute_bf16_on_gfx950", lambda: {"compute": "bf16"}, SHAPE, base=fp8),
+    case(
+        "e4m3fn_compute_bf16_on_gfx942",
+        lambda: {**e4m3fn(), "compute": "bf16"},
+        SHAPE,
+        gfx="gfx942",
+        base=fp8,
+    ),
     # Q, K, V in turn: dtype, layout, last dimension, then alignment.
     *[
         case(f"{name}_{rule}", lambda name=name, make=make: {name: make()}, message)
@@ -584,6 +604,7 @@ def arrange(monkeypatch, case):
         never("the call reached a query of the process's state"),
     )
     monkeypatch.setattr(op, "get_gfx_runtime", lambda: case.gfx)
+    monkeypatch.setattr(op, "is_cdna4", lambda: case.gfx == "gfx950")
     if case.rocm:
         monkeypatch.setattr(op, "_on_rocm_device", lambda q: True)
     for name, value in case.constants:
@@ -650,6 +671,20 @@ ACCEPTED = [
     accepted("group_16", lambda: {"q": zeros(ROWS, 16, DIM)}),
     accepted("batch_invariant", lambda: {"batch_invariant": True}),
     accepted("fp8_on_gfx942", dict, gfx="gfx942", base=fp8),
+    accepted("e4m3fn_compute_bf16_on_gfx950", dict, base=e4m3fn_compute_bf16),
+    accepted(
+        "strided_e4m3fn_compute_bf16_on_gfx950",
+        dict,
+        base=e4m3fn_interleaved_compute_bf16,
+    ),
+    # The span rule bounds the dense BF16 copy (8 rows of 512 bytes), not the FP8
+    # rows 16 DIM elements apart, which would be past it at BF16's element size.
+    accepted(
+        "wide_stride_e4m3fn_compute_bf16_on_gfx950",
+        dict,
+        base=lambda: e4m3fn_interleaved_compute_bf16(heads=16),
+        constants=SPAN_OF_Q,
+    ),
     accepted("fp8_per_tensor_on_gfx942", dict, gfx="gfx942", base=lambda: fp8(False)),
     accepted(
         "fp8_compute_bf16_on_gfx942",
