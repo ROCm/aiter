@@ -10,6 +10,7 @@ import copy
 import ctypes
 import gc
 import importlib
+import os
 import types
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,20 @@ from aiter.test_common import device_memory_profiling, input_copies, perftest
 from aiter.utility import benchmark_cache
 
 MiB = 1 << 20
+
+_ENV_PATCH = None
+
+
+def setUpModule():
+    global _ENV_PATCH
+    _ENV_PATCH = patch.dict(
+        os.environ, {"GITHUB_ACTIONS": "", "CI_AITER_TEST_ITERS": ""}
+    )
+    _ENV_PATCH.start()
+
+
+def tearDownModule():
+    _ENV_PATCH.stop()
 
 
 def _storage(t):
@@ -121,6 +136,105 @@ class TestUnrotatableWarning(unittest.TestCase):
             self.assertNoLogs(test_common.logger, "WARNING"),
         ):
             test_common.warn_if_unrotatable(lambda x: x, (torch.ones(2),), {})
+
+
+class TestCiIterationCap(unittest.TestCase):
+    class _Profile:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def test_get_ci_test_iters_requires_github_actions(self):
+        with patch.dict(
+            os.environ,
+            {"GITHUB_ACTIONS": "", "CI_AITER_TEST_ITERS": "10"},
+        ):
+            self.assertIsNone(test_common.get_ci_test_iters())
+
+    def test_get_ci_test_iters_parses_valid_cap(self):
+        with patch.dict(
+            os.environ,
+            {"GITHUB_ACTIONS": "true", "CI_AITER_TEST_ITERS": "10"},
+        ):
+            self.assertEqual(test_common.get_ci_test_iters(), 10)
+
+    def test_get_ci_test_iters_ignores_empty_cap(self):
+        with patch.dict(
+            os.environ,
+            {"GITHUB_ACTIONS": "true", "CI_AITER_TEST_ITERS": ""},
+        ):
+            self.assertIsNone(test_common.get_ci_test_iters())
+
+    def test_get_ci_test_iters_rejects_invalid_caps(self):
+        for value in ("abc", "0", "-1", "1"):
+            with (
+                self.subTest(value=value),
+                patch.dict(
+                    os.environ,
+                    {"GITHUB_ACTIONS": "true", "CI_AITER_TEST_ITERS": value},
+                ),
+                self.assertRaisesRegex(ValueError, "CI_AITER_TEST_ITERS"),
+            ):
+                test_common.get_ci_test_iters()
+
+    def _run_cpu_perftest(self, num_iters, num_warmup=2, profile_warm_iters=1):
+        calls = []
+        trace_args = []
+
+        def candidate():
+            calls.append("call")
+            return len(calls)
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GITHUB_ACTIONS": "true", "CI_AITER_TEST_ITERS": "10"},
+            ),
+            patch.object(test_common.tpf, "profile", lambda **_: self._Profile()),
+            patch.object(
+                test_common,
+                "get_trace_perf",
+                side_effect=lambda prof, iters, warm_iter=1: trace_args.append(
+                    (iters, warm_iter)
+                )
+                or 1.0,
+            ),
+            patch.object(test_common.torch.cuda, "synchronize"),
+            patch.object(test_common.torch.cuda, "empty_cache"),
+        ):
+            data, us = perftest(
+                num_iters=num_iters,
+                num_warmup=num_warmup,
+                num_rotate_args=1,
+                profile_warm_iters=profile_warm_iters,
+            )(candidate)()
+
+        return calls, trace_args, data, us
+
+    def test_ci_cap_limits_default_budget_and_skips_warmup(self):
+        calls, trace_args, data, us = self._run_cpu_perftest(101)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(trace_args, [(10, 0)])
+        self.assertEqual(data, 10)
+        self.assertEqual(us, 1.0)
+
+    def test_ci_cap_does_not_raise_explicit_small_budget(self):
+        calls, trace_args, data, us = self._run_cpu_perftest(5)
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(trace_args, [(5, 1)])
+        self.assertEqual(data, 7)
+        self.assertEqual(us, 1.0)
+
+    def test_ci_cap_skips_warmup_only_when_it_caps(self):
+        calls, trace_args, data, us = self._run_cpu_perftest(
+            20, num_warmup=5, profile_warm_iters=2
+        )
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(trace_args, [(10, 0)])
+        self.assertEqual(data, 10)
+        self.assertEqual(us, 1.0)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
