@@ -1488,7 +1488,8 @@ def _general_quant_kernel(
     if sm_scale is not None:
         x *= sm_scale
     scale = tl.max(tl.abs(x)) / DTYPE_MAX
-    x_quant = x / scale
+    safe_scale = tl.where(scale == 0.0, 1.0, scale)
+    x_quant = x / safe_scale
     if output_ptrs.dtype.element_ty == tl.int8:
         x_quant += 0.5 * tl.where(x_quant >= 0, 1, -1)
     x_quant = x_quant.to(output_ptrs.dtype.element_ty)
