@@ -442,6 +442,7 @@ def bind_protocol(kc):
     lead_plan_lds / lead_plan_replicas / follower_plan (after start)."""
     COMPACT, EPR, EPR_CH, G = kc.COMPACT, kc.EPR, kc.EPR_CH, kc.G
     PLAN_SLOT, PLAN_TAG, PLAN_W, REP_W = kc.PLAN_SLOT, kc.PLAN_TAG, kc.PLAN_W, kc.REP_W
+    GATE_SL = kc.GATE_SL
     TM, alive, bc, bid, gen, lane = kc.TM, kc.alive, kc.bc, kc.bid, kc.gen, kc.lane
     lds_cnt, lds_end, lds_rows, npes = kc.lds_cnt, kc.lds_end, kc.lds_rows, kc.npes
     PACK = kc.STREAM
@@ -484,7 +485,7 @@ def bind_protocol(kc):
         t_end = spin_end()
         live = fx.Int32(1)
         while (cur != gen) & (live != fx.Int32(0)):
-            fx.rocdl.s_sleep(GATE_SLEEP)
+            fx.rocdl.s_sleep(GATE_SL)
             cur = _uniform(_load_i32_dev(rsrc_ctl, rdy_w))
             live = alive(t_end)
         if cur != gen:
@@ -588,7 +589,7 @@ def bind_protocol(kc):
             t_end = spin_end()
             live = fx.Int32(1)
             while (bad != fx.Int32(0)) & (live != fx.Int32(0)):
-                fx.rocdl.s_sleep(GATE_SLEEP)
+                fx.rocdl.s_sleep(GATE_SL)
                 _, ok = load_tagged_replica(slot_w)
                 bad = fx.Int32(ballot(T.i32, ok == fx.Int32(0)))
                 live = alive(t_end)

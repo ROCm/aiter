@@ -47,7 +47,6 @@ from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import build_shared_projecti
 from ..s1f_stage1 import SCOPE_DEV, _uniform
 from .protocol import (
     GATE_STRIDE,
-    POLL_SLEEP,
     SH_NXCC,
     _load_i32_dev,
     device_fn,
@@ -242,6 +241,7 @@ def bind(kc):
     """kc.sh_work (claim and run shared items) and kc.sh_wait_done (after
     bind_protocol)."""
     H, SE, SI = kc.H, kc.SE, kc.SI
+    POLL_SL = kc.POLL_SL
     NTU, NTD, MTS, TMS, SH_BASE = kc.SH_NTU, kc.SH_NTD, kc.SH_MTS, kc.SH_TM, kc.SH_BASE
     SH_WORDS, COMPACT, STREAM = kc.SH_WORDS, kc.COMPACT, kc.STREAM
     PLAN_TAG, PLAN_W, PLAN_SLOT, GATE_P = (
@@ -349,7 +349,7 @@ def bind(kc):
         t_end = spin_end()
         live = fx.Int32(1)
         while (cur != gen) & (live != fx.Int32(0)):
-            fx.rocdl.s_sleep(POLL_SLEEP)
+            fx.rocdl.s_sleep(POLL_SL)
             cur = _uniform(_load_i32_dev(rsrc_sh, rdy_w))
             live = alive(t_end)
         if cur != gen:

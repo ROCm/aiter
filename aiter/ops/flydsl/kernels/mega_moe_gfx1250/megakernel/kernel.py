@@ -663,6 +663,9 @@ def make_megakernel(
     if RED_SCALE != 1.0:
         knob_sfx += f"_rs{RED_SCALE:g}".replace(".", "p")
 
+    # In M3.1 IOD decode a CTA runs only a few tiles. A long sleep after
+    # the last readiness check is then visible in the critical path.
+    short_poll = m31_decode and SLOC
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
         GROUP_RESERVE=GROUP_RESERVE,
@@ -719,7 +722,8 @@ def make_megakernel(
         PLAN_SLOT=PLAN_SLOT,
         PLAN_TAG=PLAN_TAG,
         PLAN_W=PLAN_W,
-        POLL_SL=POLL_SLEEP,
+        POLL_SL=4 if short_poll else POLL_SLEEP,
+        GATE_SL=4 if short_poll else protocol.GATE_SLEEP,
         PREF_B=PREF_B,
         PREF_MIN_TOK=PREF_MIN_TOK,
         RED_CH=RED_CH,
