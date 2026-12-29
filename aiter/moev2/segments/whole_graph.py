@@ -138,9 +138,10 @@ def _decode_cannot_run(shape) -> bool:
     return shape.m > 256 or shape.model_dim % 256 or shape.inter_dim % 64
 
 
-def _default_config(p, prefill=False):
+def _default_config(p, prefill=False, by_shape=False):
     """`fused_moe_gfx942.default_config` for the call's token count (the prefill
-    pipeline at any with `prefill`); None where the backend would refuse the call: an
+    pipeline at any with `prefill`), and with `by_shape` for its MoE shape as legacy
+    passes it; None where the backend would refuse the call: an
     output other than the bf16 input (it converts no dtype), activations or weights
     other than fnuz FP8 (the FP8 dtype it runs), a shape the config does not run, or a
     caller's `block_size_M` other than its BLOCK_M (but for per_1x128, whose row block
@@ -152,7 +153,8 @@ def _default_config(p, prefill=False):
     if {p.act_in.dtype, p.w1.dtype} != {torch.float8_e4m3fnuz}:
         return None
     s = p.shape
-    config = default_config(s.m, prefill=prefill)
+    shape = (s.experts, s.topk, s.model_dim, s.inter_dim) if by_shape else None
+    config = default_config(s.m, shape, prefill=prefill)
     parsed = Config.from_string(config)
     if not parsed.use_prefill and _decode_cannot_run(s):
         return None
@@ -396,7 +398,8 @@ class WholeGraph(Segment):
         from aiter.ops.flydsl.fused_moe_gfx942 import Config
 
         if flydsl_clamps_by_default(p):
-            config = _default_config(p)
+            # As legacy: the MoE shape picks DeepSeek-V4.1-Flash TP4's hip kernels.
+            config = _default_config(p, by_shape=True)
         elif flydsl_applies_swiglu(p):
             config = _default_config(p, prefill=p.quant_type == QuantType.per_1x128)
         else:
