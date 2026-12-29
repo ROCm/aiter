@@ -1698,31 +1698,40 @@ def _fused_moe_impl(
         and q_dtype_a == dtypes.bf16
         and activation == ActivationType.Situv2
     )
-    # Validate the Swiglu shapes that get re-routed onto the a16w4 FlyDSL port
-    # against the runtime-only constraints that get_2stage_cfgs cannot see.
-    _is_a16w4_swiglu_rerouted = (
-        inter_dim % 256 != 0
-        and q_dtype_a == dtypes.bf16
-        and _can_reroute_mxfp4_to_flydsl(
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            dtype=dtype,
-            q_dtype_a=q_dtype_a,
-            q_dtype_w=q_dtype_w,
-            q_type=quant_type,
-            activation=activation,
-            is_shuffled=getattr(w1, "is_shuffled", False)
-            and getattr(w2, "is_shuffled", False),
-            use_g1u1=isG1U1,
-            doweight_stage1=doweight_stage1,
-            gate_mode=gate_mode,
-            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        )
+    # Validate the Swiglu shapes that get re-routed onto the a16w4 FlyDSL port,
+    # and the gfx950 SiLU calls that always run there, against the runtime-only
+    # constraints that get_2stage_cfgs cannot see.
+    _can_take_a16w4_flydsl = q_dtype_a == dtypes.bf16 and _can_reroute_mxfp4_to_flydsl(
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        dtype=dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        q_type=quant_type,
+        activation=activation,
+        is_shuffled=getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False),
+        use_g1u1=isG1U1,
+        doweight_stage1=doweight_stage1,
+        gate_mode=gate_mode,
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
     )
-    if _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted:
+    _is_a16w4_swiglu_rerouted = (
+        _can_take_a16w4_flydsl
+        and activation == ActivationType.Swiglu
+        and inter_dim % 256 != 0
+    )
+    _is_a16w4_silu = (
+        _can_take_a16w4_flydsl
+        and activation == ActivationType.Silu
+        and get_gfx_runtime() == "gfx950"
+    )
+    if _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted or _is_a16w4_silu:
         arch = get_gfx_runtime()
         _a16w4_why = (
-            "SiTUv2" if _is_a16w4_situv2 else f"Swiglu with inter_dim={inter_dim}"
+            "SiTUv2"
+            if _is_a16w4_situv2
+            else "SiLU" if _is_a16w4_silu else f"Swiglu with inter_dim={inter_dim}"
         )
         # Swiglu re-route has its own layout check (_flydsl_mxfp4_layout_is_compatible).
         # This one is the SiTUv2 port only: that kernel reads GGUU and ignores gate_mode.
@@ -1741,12 +1750,14 @@ def _fused_moe_impl(
                 arch not in ("gfx942", "gfx950"),
                 f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
             ),
-            # Biased SwiGLU needs separated weights. The largest default
-            # tile needs 128 KiB of LDS, more than gfx942 provides.
+            # Only SwiGLU forwards a bias, and needs separated weights for it.
+            # The largest default tile needs 128 KiB of LDS, more than gfx942
+            # provides.
             (
                 (
                     arch != "gfx950"
                     or _is_a16w4_situv2
+                    or _is_a16w4_silu
                     or gate_mode != GateMode.SEPARATED
                 )
                 and (bias1 is not None or bias2 is not None),
@@ -4678,6 +4689,12 @@ def get_2stage_cfgs(
             cfg_2stages_by_file[tune_file] = active_cfg_2stages
     cu_num = get_cu_num()
     gfx = get_gfx_runtime()
+    # SiLU (silu(gate) * up) with bf16 A x mxfp4 W runs on the a16w4 FlyDSL kernels
+    # on gfx950, in either gate/up layout: no CK2stages instance takes bf16 A, and
+    # CK-Tile's MXFP4 stage 2 needs inter_dim % 256 == 0.
+    _is_a16w4_silu = (
+        gfx == "gfx950" and activation == ActivationType.Silu and flydsl_can_take_over
+    )
     keys = (
         gfx,
         cu_num,
@@ -5024,22 +5041,25 @@ def get_2stage_cfgs(
                 "per-expert bias or interleaved gate/up weights; using default "
                 "heuristics"
             )
-        elif kn1.startswith("flydsl_moe1_abf16_wfp4_") and activation not in (
-            ActivationType.Swiglu,
-            ActivationType.Situv2,
+        elif (
+            kn1.startswith("flydsl_moe1_abf16_wfp4_")
+            and activation not in (ActivationType.Swiglu, ActivationType.Situv2)
+            and not _is_a16w4_silu
         ):
-            # The a16w4 operand preparation keeps A in bf16 only for SiTUv2 and
-            # the Swiglu shapes re-routed off CK-Tile (_is_a16w4_* above the
-            # metadata lookup). Any other activation matching this row through
-            # the activation-disabled fallback takes the generic per_1x32 prep,
-            # which quantizes A to packed fp4x2 + e8m0 scales and hands them to
-            # the bf16 stage-1 wrapper -- a launch-boundary dtype/shape
-            # mismatch. Keep the route the call had without a row.
+            # The a16w4 operand preparation keeps A in bf16 for SiTUv2, the
+            # Swiglu shapes re-routed off CK-Tile and the gfx950 SiLU calls
+            # (_is_a16w4_* above the metadata lookup). Any other activation
+            # matching this row through the activation-disabled fallback takes
+            # the generic per_1x32 prep, which quantizes A to packed fp4x2 + e8m0
+            # scales and hands them to the bf16 stage-1 wrapper -- a
+            # launch-boundary dtype/shape mismatch. Keep the route the call had
+            # without a row.
             cfg = None
             logger.warning(
                 f"[fused_moe] discarding a16w4 FlyDSL tuned config for "
                 f"activation {activation}: the bf16 operand preparation "
-                "supports only Swiglu and SiTUv2; using default heuristics"
+                "supports only Swiglu, SiTUv2 and SiLU on gfx950; using default "
+                "heuristics"
             )
         elif (
             kn1.startswith("flydsl_moe1_abf16_wfp4_")
@@ -6170,7 +6190,7 @@ def get_2stage_cfgs(
         and use_g1u1
         and not doweight_stage1
     )
-    _is_a16w4 = _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted
+    _is_a16w4 = _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted or _is_a16w4_silu
     use_mxfp4_flydsl = _is_a16w4 or (
         dtype in [dtypes.bf16, dtypes.fp16]
         and q_type == QuantType.per_1x32
@@ -6228,8 +6248,9 @@ def get_2stage_cfgs(
 
         _out_type = "bf16" if dtype == dtypes.bf16 else "f16"
         # a-dtype routing:
-        #   "bf16" => a16w4 bf16/fp4 (no A quant; SiTUv2, or Swiglu re-routed
-        #             off CK-Tile because inter_dim is not 256-aligned)
+        #   "bf16" => a16w4 bf16/fp4 (no A quant; SiTUv2, SiLU on gfx950, or
+        #             Swiglu re-routed off CK-Tile because inter_dim is not
+        #             256-aligned)
         #   "fp4"  => a4w4 fp4/fp4
         #   "fp8"  => a8w4 fp8/fp4 (or a8w8 with w=fp8)
         if _is_a16w4:
@@ -6282,6 +6303,8 @@ def get_2stage_cfgs(
                 activation=activation,
                 inter_dim_pad=intermediate_pad,
                 model_dim_pad=hidden_pad,
+                # SiLU W1 may be gate/up-interleaved; the name says separated.
+                **({"gate_mode": gate_mode.value} if _is_a16w4_silu else {}),
             ),
             functools.partial(
                 _flydsl_stage2_wrapper,
@@ -6725,6 +6748,18 @@ def fused_moe_2stages(
             "kernelName", getattr(metadata.stage1, "func", metadata.stage1)
         ),
     )
+    # a16w4 (bf16 A x mxfp4 W): stage1 reads bf16 A and allocates its own sorted
+    # [sorted_size, inter_dim] bf16 intermediate, which stage2 reads as is; it
+    # ignores the `out` buffer below, so skip the throwaway (token_num, topk,
+    # inter_dim) alloc (up to ~tens of MB at prefill). Gate matches the a16w4
+    # branch of _flydsl_moe_stage1_impl.
+    _is_a16w4_port = (
+        quant_type == QuantType.per_1x32
+        and dtype in (dtypes.bf16, dtypes.fp16)
+        and getattr(w1, "dtype", None) == dtypes.fp4x2
+        and q_dtype_a == dtypes.bf16
+        and getattr(metadata.stage1, "func", metadata.stage1) is _flydsl_stage1_wrapper
+    )
     if prequantized_a1 is not None:
         # per_1x128: fp8 with plain row-major scales, which the CK stage 1 reads (the
         # asm one reads transposed scales); the only stage 1 the fused gate admits.
@@ -6760,6 +6795,7 @@ def fused_moe_2stages(
                 activation
                 in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
                 or gate_mode == GateMode.INTERLEAVE
+                or _is_a16w4_port
             )
             or (q_dtype_a in [dtypes.fp4x2] and metadata.ksplit > 1 and is_shuffled)
         )
@@ -6853,17 +6889,6 @@ def fused_moe_2stages(
             a1_scale is not None or quant_type == QuantType.No
         ), "a1_scale must be provided for quantized input for fused_moe"
         a1 = hidden_states
-    # a16w4 (bf16 A x mxfp4 W) SiTUv2: stage1 allocates its own sorted
-    # [sorted_size, inter_dim] bf16 intermediate and ignores this `out` buffer, so
-    # skip the throwaway (token_num, topk, inter_dim) alloc (up to ~tens of MB at
-    # prefill). Gate matches the a16w4 branch of _flydsl_moe_stage1_impl.
-    _is_a16w4_port = (
-        quant_type == QuantType.per_1x32
-        and dtype in (dtypes.bf16, dtypes.fp16)
-        and getattr(w1, "dtype", None) == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and getattr(metadata.stage1, "func", metadata.stage1) is _flydsl_stage1_wrapper
-    )
     # Fused-quant stage1 kernels also allocate their own output.
     if _is_a16w4_port or _is_a8w4_g942 or metadata.fuse_quant:
         a2 = None
@@ -7036,8 +7061,11 @@ def fused_moe_2stages(
         and w1.dtype == dtypes.fp4x2
         and (
             q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and activation
-            in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+            and (
+                activation
+                in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+                or _is_a16w4_port
+            )
             or (metadata.ksplit > 1 and is_shuffled)
         )
     ):
