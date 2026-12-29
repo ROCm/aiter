@@ -11,10 +11,12 @@ bake into the graph correctly.
 """
 
 import argparse
+import importlib
 import itertools
 import os
 import sys
 from collections import namedtuple
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -808,12 +810,31 @@ def check_invalid_group(s, h, g, head_dim, rd, group_size, dtype, seed=0):
         )
 
 
+def test_flydsl_inverse_rope_routes():
+    """Exercise generic, small and TDM dispatch with fresh graph data."""
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    inverse_ops = importlib.import_module("aiter.ops.inverse_rope_group_quant")
+    cases = ((1, 8, 1), (1, 64, 8), (8, 64, 8), (65, 64, 8), (300, 64, 8))
+    with mock.patch.object(inverse_ops, "_FLYDSL_INVERSE", True), mock.patch.object(
+        tensor_shim, "_run_compiled", wraps=tensor_shim._run_compiled
+    ) as launched:
+        for rows, heads, groups in cases:
+            before = launched.call_count
+            result = test_inverse_rope_group_quant(
+                rows, heads, groups, 512, 64, 32, torch.bfloat16, "row"
+            )
+            assert launched.call_count > before, "FlyDSL inverse RoPE was bypassed"
+            assert result["cpp err"] == 0 and result["cpp scale err"] == 0, result
+            check_graph(rows, heads, groups, 512, 64, 32, torch.bfloat16, "row")
+
+
 def main():
     # Whole-op arch gate lives here: @benchmark always returns the call-args
     # dict, so returning from inside the test fn would still emit a NaN row.
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "inverse_rope_group_quant unsupported on %s; skipping", get_gfx()
+            "inverse_rope_group_quant unsupported on %s; skipping", get_gfx_runtime()
         )
         return
 
@@ -946,6 +967,9 @@ def main():
         AITER_OPUS_TREE.""",
     )
     args = parser.parse_args()
+
+    if get_gfx_runtime() == "gfx1250":
+        test_flydsl_inverse_rope_routes()
 
     if args.opus_tree:
         check_opus_layout_identity(args.opus_tree)

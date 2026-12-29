@@ -525,6 +525,71 @@ def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
     return ret
 
 
+def test_flydsl_standard_rmsnorm_graph():
+    """Check public dispatch, pitched rows, tail workgroups and fresh graph inputs."""
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    for rows, width, padding in (
+        (1, 64, 0),
+        (4, 512, 3),
+        (65, 512, 0),
+        (65, 1024, 3),
+        (128, 4096, 0),
+        (257, 8192, 0),
+    ):
+        storage = torch.randn(
+            rows, width + padding, device="cuda", dtype=torch.bfloat16
+        )
+        inputs = storage[:, :width]
+        weight = torch.randn(width, device="cuda", dtype=torch.bfloat16)
+        original = tensor_shim._run_compiled
+        with mock.patch.object(
+            rmsnorm_ops, "_FLYDSL_STANDARD", True
+        ), mock.patch.object(tensor_shim, "_run_compiled", wraps=original) as launched:
+            actual = aiter.rms_norm(inputs, weight, 1e-5)
+            assert launched.call_count > 0, "FlyDSL RMSNorm dispatch was bypassed"
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = aiter.rms_norm(inputs, weight, 1e-5)
+            inputs.normal_()
+            weight.normal_()
+            graph.replay()
+        reference = (
+            inputs.float()
+            * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-5)
+            * weight.float()
+        )
+        error = checkAllclose(reference, captured.float(), rtol=1e-2, atol=1e-2)
+        assert error == 0, f"FlyDSL RMSNorm: {error:.2%} mismatches"
+        assert actual.shape == inputs.shape
+        graph.reset()
+
+
+@benchmark()
+def test_flydsl_standard_rmsnorm(rows, width):
+    inputs = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(width, device="cuda", dtype=torch.bfloat16)
+    reference = (
+        inputs.float()
+        * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-5)
+        * weight.float()
+    )
+    candidates = {"hip": False, "flydsl": True}
+    result = {"gfx": get_gfx_runtime()}
+    for name, enabled in candidates.items():
+        with mock.patch.object(rmsnorm_ops, "_FLYDSL_STANDARD", enabled):
+            output, elapsed = run_perftest(aiter.rms_norm, inputs, weight, 1e-5)
+        error = checkAllclose(reference, output.float(), rtol=1e-2, atol=1e-2)
+        assert error == 0, f"{name}: {error:.2%} mismatches"
+        result[f"{name} us"] = elapsed
+        result[f"{name} TFLOPS"] = rows * width * 5 / elapsed / 1e6
+        result[f"{name} TB/s"] = (
+            (inputs.nbytes + output.nbytes + weight.nbytes) / elapsed / 1e6
+        )
+        result[f"{name} err"] = error
+    return result
+
+
 def main():
     l_dtype = ["fp16", "bf16", "fp32"]
     l_m = [1, 2, 4, 8, 16, 32, 64, 128, 256]
@@ -564,6 +629,21 @@ def main():
     )
 
     args = parser.parse_args()
+    if get_gfx_runtime() == "gfx1250":
+        test_flydsl_standard_rmsnorm_graph()
+        flydsl_rows = [
+            test_flydsl_standard_rmsnorm(rows, width)
+            for rows, width in (
+                (1, 64),
+                (64, 512),
+                (65, 1024),
+                (128, 4096),
+                (4096, 8192),
+            )
+        ]
+        logger.info(
+            "FlyDSL RMSNorm:\n%s", pd.DataFrame(flydsl_rows).to_markdown(index=False)
+        )
     if args.dtype is None:
         l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
     else:
