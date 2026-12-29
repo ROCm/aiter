@@ -1422,9 +1422,7 @@ GROUPED_FAMILIES = {
         {"m_grouped": 128, "k_grouped": 104},
         {"m_grouped": 3 * 8 + 2 * 4, "k_grouped": 3 * 8 + 8 * 4},
         128,
-        # opus.hpp deduction guides carry __host__ __device__ (newer clang warns).
-        _MXFP8_GROUPED_FLAGS
-        + ("-Werror=ignored-attributes", "-Wno-deprecated-attributes"),
+        _MXFP8_GROUPED_FLAGS + _GROUPED_FLAGS,
     ),
 }
 
