@@ -223,8 +223,9 @@ is built at its launch, as before. The serving process never enters
   (`aot_cache.requested_entries`: the host code runs, nothing is traced) and
   does not trace a kernel that is built again.
 - **Once.** A stamp under `<fingerprint>/warm_up/` (keyed by the table's
-  contents, the aiter sources a replay runs and the variables the AOT caches
-  declare) lets later processes skip it. Processes take one file lock per
+  contents, the aiter sources a replay runs and the data files they read (the
+  settings JSON), and the variables the AOT caches declare) lets later processes
+  skip it. Processes take one file lock per
   cache directory, so ranks that start together run one replay at a time,
   each with the worker budget of a build (`AITER_MAX_JOBS` bounds it), and a
   rank that waited finds the stamp. A rank waits for the lock no longer than

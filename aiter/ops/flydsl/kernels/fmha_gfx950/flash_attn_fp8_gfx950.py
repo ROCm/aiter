@@ -1303,7 +1303,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
                 )
             if block_table_stride is None:
                 block_table_stride = block_table.stride(0)
-            # bn64's router declines a narrow table (_shapes_ok); the default body stages a row into LDS.
+            # bn64's router declines a narrow table (_shapes_decline); the default body stages a row into LDS.
             if not BN64_SCALAR_SOFTMAX and block_table_stride < -(
                 -seq_len_kv // traits.BLOCK_N
             ):

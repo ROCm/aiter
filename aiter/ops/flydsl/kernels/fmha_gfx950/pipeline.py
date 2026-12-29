@@ -1472,7 +1472,7 @@ class DualwaveFp8KernelContext:
             if const_expr(
                 traits.KV_STRIDED or traits.BODY_VARIANT == "conventional_bn64"
             ):
-                # The router (_strides_ok) passes stride_kv_n == num_kv_heads * head_dim for the dense layout, so
+                # The router (_strides_decline) passes stride_kv_n == num_kv_heads * head_dim for the dense layout, so
                 # bn64's page stride is a compile-time constant and page -> byte offset becomes a shift.
                 self.page_byte_stride = fx.Int64(traits.KV_PAGE_STRIDE)
             else:

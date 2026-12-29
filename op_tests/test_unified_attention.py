@@ -970,6 +970,136 @@ def check_batch_limits(dtype):
         )
 
 
+def check_variant_declines(dtype):
+    """Each FlyDSL variant's support check returns None for a call its kernel can
+    run and a reason otherwise. Host-only: no kernel launches."""
+    kernels = _kernels()
+
+    def fmha(case, **change):
+        c = dict(case, **change)
+        k, v, q = c["k"], c["v"], c["q"]
+        hkv = k.shape[2]
+        args = (
+            q,
+            k,
+            v,
+            c["out"],
+            c["cu_seqlens_q"],
+            c["seqused_k"],
+            c["max_seqlen_k"],
+            c["window_size"],
+            c["block_table"],
+            c["softcap"],
+            c["q_descale"],
+            c["k_descale"],
+            c["v_descale"],
+            hkv,
+            k.shape[1],
+            len(c["seqused_k"]),
+            None,  # q_scales
+            None,  # alibi_slopes
+            None,  # output_scale
+            None,  # qq_bias
+            c.get("sinks"),
+            False,  # shuffled_kv_cache
+            False,  # skip_reduce
+            c["softmax_scale"],
+            kernels._linear_kv_strides(k, v, hkv, q.shape[-1]),
+        )
+        return kernels._packed_decline(*args), kernels._unpacked_decline(*args)
+
+    other = "GQA group takes the other body"
+    for group, packed in ((8, True), (2, False)):
+        case, _ = decode_case(
+            [5, 9], [64, 80], dtype, True, "linear", group=group, with_reference=False
+        )
+        for change, reason in (
+            ({}, None),
+            ({"softcap": 1.0}, "unsupported attention feature"),
+            ({"softmax_scale": 0.0}, "softmax scale"),
+            ({"window_size": (2047, 0)}, "sliding window"),
+            ({"out": case["out"].float()}, "out is not bf16/f16"),
+            ({"seqused_k": case["seqused_k"][:1]}, "metadata length"),
+            # Only the unpacked body stages the block table in LDS.
+            (
+                {"max_seqlen_k": 2**18},
+                (
+                    "block table too narrow"
+                    if packed
+                    else "KV longer than the block-table window"
+                ),
+            ),
+        ):
+            got = fmha(case, **change)
+            if not packed:
+                got = got[::-1]
+            # A call failing before the group is known gets one reason from both.
+            twin = reason if reason == "softmax scale" else other
+            assert got == (reason, twin), f"G{group} {change.keys()}: {got}"
+
+    def fp8(*shape):
+        return torch.zeros(shape, device="cuda", dtype=torch.float8_e4m3fn)
+
+    def ints(*values):
+        return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+    q = fp8(16, 16, 64)
+    d64 = {
+        "q": q,
+        "k": fp8(4, 2, 4, 16, 16),
+        "v": fp8(4, 2, 1, 64, 16),
+        "out": torch.zeros_like(q, dtype=torch.bfloat16),
+        "cu_seqlens_q": ints(0, 8, 16),
+        "seqused_k": ints(64, 64),
+        "max_seqlen_k": 64,
+        "softmax_scale": 0.125,
+        "causal": True,
+        "window_size": (-1, -1),
+        "block_table": ints(0, 1, 2, 3).reshape(2, 2).repeat(1, 2),
+        "softcap": 0,
+        "q_descale": None,
+        "k_descale": torch.ones(1, device="cuda"),
+        "v_descale": torch.ones(1, device="cuda"),
+        "num_kv_heads": 2,
+        "block_size": 16,
+        "num_seqs": 2,
+        "q_scales": None,
+        "alibi_slopes": None,
+        "output_scale": None,
+        "qq_bias": None,
+        "sinks": None,
+        "shuffled_kv_cache": True,
+        "skip_reduce": False,
+        "output_gate": None,
+        "output_gate_norm_eps": None,
+    }
+    for change, segments, extend, balanced in (
+        ({}, None, None, None),
+        ({}, 2, None, "explicit split-KV"),
+        ({"window_size": (2047, 0)}, None, None, "sliding window"),
+        ({"max_seqlen_q": 4}, None, None, "not uniform q8"),
+        ({"causal": False}, None, "non-causal or skip_reduce", None),
+        ({"sinks": d64["v_descale"]}, None, "unsupported attention feature", None),
+        ({"v_descale": None}, None, "descales", None),
+        (
+            {"q": fp8(16, 16, 128)},
+            None,
+            "head dim or non-integral GQA group",
+            "head dim",
+        ),
+    ):
+        call = dict(d64, **change)
+        max_q = call.pop("max_seqlen_q", 8)
+        got = kernels._muse_extend_decline(**call, segments=segments)
+        assert got == extend, f"extend {change.keys()}: {got}"
+        got = kernels._muse_balanced_decline(
+            **call, max_seqlen_q=max_q, segments=segments, partials=None
+        )
+        # Past its own conditions, balanced reports the extend check's reason.
+        want = balanced if balanced is not None else extend
+        assert got == want, f"balanced {change.keys()}: {got}"
+
+
 def check_strided_kv_gate(dtype):
     """Which linear K/V strides FlyDSL addresses: the dense layout (the AOT keys),
     vLLM's K|V-packed page, and nothing whose head tile leaves its page."""
@@ -2403,6 +2533,7 @@ def main():
         check_triton_only_arg_routing(dtype)
         check_noncausal_decline(dtype)
         check_batch_limits(dtype)
+        check_variant_declines(dtype)
         check_strided_kv_gate(dtype)
         check_subpage_gate(dtype)
         check_auto_occupancy_guard(dtype)
