@@ -15,7 +15,7 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import get_gfx
+from chip_info import get_gfx, get_gfx_list
 
 act_dict = {
     "no": -1,
@@ -531,6 +531,15 @@ bit4_list = ["i4", "fp4x2", "fp4"]
 QuantType_list = ["no", "per_tensor", "per_token", "per_1x128", "per_1x32"]
 
 
+def get_instance_arch() -> str:
+    """The arch whose kernel lists this build uses.
+
+    get_gfx() is only the last GPU_ARCHS entry. The FP4 instances are built only
+    when gfx950 is a target, so use its lists wherever it is in GPU_ARCHS.
+    """
+    return "gfx950" if "gfx950" in get_gfx_list() else get_gfx()
+
+
 def get_gemm1_kernels_list(
     Adtype: str,
     Bdtype: str,
@@ -540,7 +549,7 @@ def get_gemm1_kernels_list(
     HasBias: bool = False,
     IsSplitK: bool = False,
 ) -> list:
-    arch = get_gfx()
+    arch = get_instance_arch()
     if Adtype.lower() in bit8_list and Bdtype.lower() in bit8_list and Adtype == Bdtype:
         if arch == "gfx950":
             tag = "a8w8_gfx950"
@@ -589,7 +598,7 @@ def get_gemm2_kernels_list(
     MulRoutedWeight: bool = True,
     HasBias: bool = False,
 ) -> list:
-    arch = get_gfx()
+    arch = get_instance_arch()
     if Adtype in bit8_list and Bdtype in bit8_list and Adtype == Bdtype:
         if arch == "gfx950":
             tag = "a8w8_gfx950"
