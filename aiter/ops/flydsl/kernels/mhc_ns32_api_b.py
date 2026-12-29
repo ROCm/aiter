@@ -372,14 +372,27 @@ def build_ns32_api(device, quantize=False, has_post=True):
         total = value + value.shuffle_xor(7, 32)
         total = total + total.shuffle_xor(15, 32)
         value = value * _rcp(total + sink_eps)
-        # A counted loop retains the native nineteen repeated normalization pairs.
-        for iteration in range(1, 20):
+        # Initial pair + nine ordered two-pair iterations + one tail = 20.
+        # Disable LLVM unrolling; verify the actual backward branch block.
+        for iteration in range(9, unroll=1):
             total = value + value.shuffle_xor(1, 32)
             total = total + total.shuffle_xor(2, 32)
             value = value * _rcp(total + sink_eps)
             total = value + value.shuffle_xor(7, 32)
             total = total + total.shuffle_xor(15, 32)
             value = value * _rcp(total + sink_eps)
+            total = value + value.shuffle_xor(1, 32)
+            total = total + total.shuffle_xor(2, 32)
+            value = value * _rcp(total + sink_eps)
+            total = value + value.shuffle_xor(7, 32)
+            total = total + total.shuffle_xor(15, 32)
+            value = value * _rcp(total + sink_eps)
+        total = value + value.shuffle_xor(1, 32)
+        total = total + total.shuffle_xor(2, 32)
+        value = value * _rcp(total + sink_eps)
+        total = value + value.shuffle_xor(7, 32)
+        total = total + total.shuffle_xor(15, 32)
+        value = value * _rcp(total + sink_eps)
         if lane < 16:
             combination[row * 16 + logical] = value
 
