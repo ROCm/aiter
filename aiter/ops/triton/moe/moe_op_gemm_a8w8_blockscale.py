@@ -66,12 +66,23 @@ def allocate_output(
     return matmul_output, final_output
 
 
-def get_kernel_config(m, n, k, routing_data):
+def _validate_blockscale_n(blockscale_n: int) -> None:
+    if (
+        not isinstance(blockscale_n, int)
+        or isinstance(blockscale_n, bool)
+        or blockscale_n <= 0
+    ):
+        raise ValueError(
+            f"w_blockscale_n must be a positive integer, got {blockscale_n!r}"
+        )
+
+
+def get_kernel_config(m, n, k, routing_data, blockscale_n: int = 128):
+    _validate_blockscale_n(blockscale_n)
     block_m = routing_data.block_m
     group_m = 4
     blockscale_m = 128
     blockscale_k = 128
-    blockscale_n = 128
     num_xcds = get_num_xcds()
     xcd_swizzle = num_xcds
     w_cache_modifier = ".cg" if block_m <= 32 else None
@@ -143,12 +154,18 @@ def moe_gemm_a8w8_blockscale(
     unpadded_N=None,
     unpadded_K=None,
     per_row_x_scale=False,
+    w_blockscale_n: int = 128,
 ):
     """
     Y[:, :] = 0.
     for e in num_experts:
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+
+    w_blockscale_n sets the number of output columns sharing one weight scale
+    along N (default 128 for 128x128 block scales; pass 1 for per-column
+    group scales of shape [E, ceil(K / 128), N]).
     """
+    _validate_blockscale_n(w_blockscale_n)
     x_has_blockscale = x_block_scales is not None
     w_has_blockscale = w_block_scales is not None
 
@@ -176,8 +193,27 @@ def moe_gemm_a8w8_blockscale(
         N = unpadded_N
     if unpadded_K and block_m == 16:
         K = unpadded_K
+    if w_has_blockscale:
+        if w_block_scales.ndim != 3:
+            raise ValueError(
+                f"w_block_scales must be 3D [E, scale_k, scale_n], "
+                f"got shape {tuple(w_block_scales.shape)}"
+            )
+        expected_n_scales = triton.cdiv(N, w_blockscale_n)
+        valid_n_scales = (expected_n_scales,)
+        if unpadded_N and block_m == 16:
+            valid_n_scales = (
+                expected_n_scales,
+                triton.cdiv(w.shape[-1], w_blockscale_n),
+            )
+        if w_block_scales.shape[2] not in valid_n_scales:
+            raise ValueError(
+                f"w_block_scales.shape[2] must be {expected_n_scales} for "
+                f"N={N} and w_blockscale_n={w_blockscale_n}, "
+                f"got {w_block_scales.shape[2]}"
+            )
     # compute optimization flags
-    config = get_kernel_config(M, N, K, routing_data)
+    config = get_kernel_config(M, N, K, routing_data, blockscale_n=w_blockscale_n)
     if apply_swiglu and config["split_k"] > 1:
         apply_swiglu_matmul = False
         reduction_n_matmul = 1
