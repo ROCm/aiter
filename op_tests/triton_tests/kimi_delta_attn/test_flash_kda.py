@@ -624,7 +624,8 @@ def test_large_incoming_state_in_place_triton(lens):
     """The Triton K2 on a paged cache it reads and writes in place. The scaled
     redo is a second launch that starts from the incoming state, so the first
     launch must leave that state in the cache when it overflows. Half the heads
-    start small, so each launch has programs it redoes and programs it skips."""
+    start small, so the redo launch has programs it redoes and programs it
+    skips."""
     H, n = 12, len(lens)
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), H, seed=3)
     args = (q, k, v, g, beta - 4.0, A_log, dt_bias - 12.0, scale)
@@ -1483,7 +1484,7 @@ def test_large_incoming_state_copier_wave_walk(lens, monkeypatch):
     h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 1e6
     cache, indices, _storage = _paged_pool(n, H, h0)
     gate = torch.randn(1, T, H, K_DIM, device=device, dtype=dtype)
-    w = torch.rand(K_DIM, device=device) + 0.5
+    w = torch.rand(K_DIM, device=device, dtype=torch.float32) + 0.5
     kw = _kimi_kwargs(
         *args,
         cu_seqlens=_varlen(lens).to(torch.int32),
