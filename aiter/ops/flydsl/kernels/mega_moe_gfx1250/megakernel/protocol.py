@@ -1128,8 +1128,8 @@ def gemm_queue(kc, n_mt):
     # ================== 3./4. GEMM1 then GEMM2 items ==================
     # One queue: every GEMM1 item (m-major), then every GEMM2 item. A
     # CTA's first item is static (its block id); each later one comes
-    # from one agent claim, issued before the current item's body and
-    # resolved after it. All GEMM1 items are claimed before any GEMM2
+    # from one agent claim, normally issued before the current item's
+    # body and resolved after it. All GEMM1 items are claimed before any GEMM2
     # (g2_early relaxes this for its early CTAs only; progress then rests on
     # the other CTAs of each XCC group, see G2E below)
     # item, so a GEMM2 item waits only on GEMM1 items already running.
@@ -1365,6 +1365,10 @@ def gemm_queue(kc, n_mt):
     # projections finish. Each group of eight contains four CTAs per
     # domain under every launch rotation. Let these CTAs join by claim.
     shared_claim = bool(SLOC and kc.M31_DECODE and NSH)
+    # The placed M3.1 decode queue is only a few items deep per CTA.
+    # Preclaiming can pin a ready tile behind a slow item or a G1_READY
+    # wait. Leave the next tile to the first CTA that finishes its work.
+    claim_after = SLOC and kc.M31_DECODE
     DQ = SLOC or CLOC
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
     if const_expr(DQ):
@@ -1603,25 +1607,19 @@ def gemm_queue(kc, n_mt):
                 ).select(fx.Int32(1), fx.Int32(0))
             )
         g1_next = (u < U1) & (go2 == fx.Int32(0))
-        claim = _buffer_atomic_add_ret(
-            rsrc_ctl,
-            fx.Int32(
-                is_t0.select(
-                    (
-                        fx.Int32(g1_next.select(x_head, q_head))
-                        if XQ
-                        else (
-                            fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
-                            if DQ
-                            else q_head
-                        )
-                    ),
-                    fx.Int32(_OOB),
-                )
-            ),
-            1,
-            SCOPE_DEV,
+        head = (
+            fx.Int32(g1_next.select(x_head, q_head))
+            if XQ
+            else (
+                fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
+                if DQ
+                else q_head
+            )
         )
+        if const_expr(not claim_after):
+            claim = _buffer_atomic_add_ret(
+                rsrc_ctl, fx.Int32(is_t0.select(head, fx.Int32(_OOB))), 1, SCOPE_DEV
+            )
         if ue < U1:
             if const_expr(SLOT_DECODE and SLOC):  # noqa: SIM102 - preserve DSL staging
                 # A cross-domain steal can return to W1 after W2. The
@@ -1783,6 +1781,10 @@ def gemm_queue(kc, n_mt):
                     g2_task(*args2, mt_idx, n)
             else:
                 g2_task(*args2, mt_idx, n)
+        if const_expr(claim_after):
+            claim = _buffer_atomic_add_ret(
+                rsrc_ctl, fx.Int32(is_t0.select(head, fx.Int32(_OOB))), 1, SCOPE_DEV
+            )
         if is_t0:
             if const_expr(XQ):
                 nxq = U1 + claim
