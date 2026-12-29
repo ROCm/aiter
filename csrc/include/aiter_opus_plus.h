@@ -23,9 +23,9 @@ OPUS_D fp32x2_t pk_mul_f32(fp32x2_t a, fp32x2_t b)
 {
 #if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || \
     defined(__gfx942__) || defined(__gfx950__)
-    // CDNA2/CDNA3 archs (gfx90a..gfx950) have `v_pk_mul_f32`; keep the asm form
-    // so the packed instruction is guaranteed (compiler auto-vectorization is
-    // best-effort).
+    // CDNA2/CDNA3/CDNA4 archs (gfx90a, gfx940, gfx941, gfx942, gfx950) have
+    // `v_pk_mul_f32`; keep the asm form so the packed instruction is guaranteed
+    // (compiler auto-vectorization is best-effort).
     fp32x2_t c;
     asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(c) : "v"(a), "v"(b));
     return c;

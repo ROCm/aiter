@@ -16,6 +16,7 @@ GUARDED_FILES = [
     "csrc/include/aiter_opus_plus.h",
     "csrc/kernels/activation_kernels.cu",
     "csrc/kernels/fused_qk_norm.cu",
+    "csrc/kernels/fused_qk_rmsnorm_group_quant.cu",
     "csrc/kernels/rmsnorm_quant_kernels.cu",
 ]
 
@@ -86,7 +87,7 @@ def test_v_pk_mul_f32_guard_preprocessing(
 def test_aiter_opus_plus_pk_mul_f32_hipcc_compile(
     tmp_path: Path, arch: str, expect_pk_mul: bool
 ):
-    """Verify hipcc device-only assembly for aiter::pk_mul_f32 across CDNA1/2/3 targets."""
+    """Verify hipcc device-only assembly for aiter::pk_mul_f32 across gfx906/gfx908/gfx90a/gfx942/gfx950 targets."""
     hipcc = _find_hipcc()
     if hipcc is None:
         pytest.skip("hipcc not available")
