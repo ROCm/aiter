@@ -18,6 +18,11 @@ _fused_rmsnorm_indexed_adaln_repr = make_kernel_repr(
     ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE", "QUANT_FP8_PER_TOKEN"],
 )
 
+_fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant_repr = make_kernel_repr(
+    "_fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant_kernel",
+    ["N", "BLOCK_N"],
+)
+
 
 @triton.jit
 def _indexed_adaln_modulate_row(
@@ -195,7 +200,7 @@ def _fused_rmsnorm_indexed_adaln_kernel(
             )
 
 
-@triton.jit
+@triton.jit(repr=_fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant_repr)
 def _fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant_kernel(
     residual_out_ptr,
     q_ptr,

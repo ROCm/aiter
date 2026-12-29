@@ -15,9 +15,9 @@ import functools
 import sys
 
 import torch
-import torch.nn.functional as F
 import triton
 
+from aiter.ops.triton.fusions.activation import fused_silu_mul
 from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
     fused_indexed_gated_residual,
 )
@@ -56,7 +56,7 @@ _BYTES = {
     ("gated", "fused"): lambda e: 3 * e + 1,
     ("gated", "unfused"): lambda e: 6 * e + 1,
     ("silu", "fused"): lambda e: 2 * e + 1,
-    ("silu", "unfused"): lambda e: 6 * e + 1,
+    ("silu", "unfused"): lambda e: 4 * e + 1,
 }
 _ROT_KEYS = {
     "adaln": ["x", "indices"],
@@ -134,8 +134,7 @@ def _silu_fused(inp, **_):
 
 
 def _silu_unfused(inp, **_):
-    gate, up = inp.chunk(2, dim=-1)
-    return _quant(F.silu(gate) * up)
+    return _quant(fused_silu_mul(inp))
 
 
 _FNS = {
