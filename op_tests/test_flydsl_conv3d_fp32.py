@@ -72,6 +72,17 @@ def _check_contract():
         raise AssertionError("Invalid Conv3d input accepted")
 
 
+def _check_large_odd_plane():
+    from aiter.ops.flydsl.conv3d_fp32 import conv3d_fp32
+
+    # A block per output pixel would exceed HIP's X limit at 128 threads.
+    x = torch.randn(1, 1, 1, 5795, 5795, device="cuda", dtype=torch.float32)
+    weight = x.new_zeros(1, 1, 3, 3, 3)
+    weight[0, 0, 2, 1, 1] = 1
+    out = conv3d_fp32(x, weight, x.new_zeros(1), causal_keyframe=True)
+    assert torch.equal(out, x[..., 1:-1, 1:-1])
+
+
 def main():
     from aiter.ops.flydsl.conv3d_fp32 import SUPPORTED_GFX
 
@@ -84,6 +95,7 @@ def main():
     args = parser.parse_args()
     torch.manual_seed(1151)
     _check_contract()
+    _check_large_odd_plane()
     rows = []
     # Keyframes at each spatial resolution, including downsampling.
     for c, co, oh, ow, s in (

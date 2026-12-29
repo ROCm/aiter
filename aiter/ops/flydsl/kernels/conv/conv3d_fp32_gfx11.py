@@ -25,6 +25,10 @@ def build(
     first_t = kt - active
     nloads = (nx - 1) * sw + kw
     lanes = min(lane_limit, spatial & -spatial)
+    # HIP requires grid.x * block.x < 2**32. On very large, poorly
+    # divisible planes, use the whole block for spatial strips instead.
+    if (spatial // lanes) * threads >= 2**32:
+        lanes = threads
     rows = threads // lanes
     blocks = (cout // nk + rows - 1) // rows
 
@@ -34,7 +38,10 @@ def build(
         m = fx.Int32(gpu.block_id("x")) * lanes + tid % lanes
         k = (fx.Int32(gpu.block_id("y")) * rows + tid // lanes) * nk
         nt = fx.Int32(gpu.block_id("z"))
-        if k < cout:
+        valid = k < cout
+        if fx.const_expr(spatial % lanes != 0):
+            valid = valid & (m < spatial)
+        if valid:
             base = (
                 (nt // od) * c * pitch
                 + (nt % od) * st * area
@@ -87,7 +94,7 @@ def build(
         offset = fx.Tensor(fx.make_view(bias, fx.make_layout(cout, 1)))
         out = fx.Tensor(fx.make_view(y, fx.make_layout(batch * cout * od * oh * ow, 1)))
         kernel(src, filt, offset, out).launch(
-            grid=(spatial // lanes, blocks, batch * od),
+            grid=((spatial + lanes - 1) // lanes, blocks, batch * od),
             block=(threads, 1, 1),
             stream=stream,
         )
