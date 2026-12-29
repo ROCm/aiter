@@ -189,7 +189,8 @@ def unified_attention(
     dim other than 256) launching fewer than two FlyDSL workgroups per CU;
     explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Split-KV bf16 calls allocate a transient
+    supports causal attention only. Packed-BN64 split-KV
+    bf16 calls allocate a transient
     partial-result workspace per call. Explicit ``backend="hip"`` runs the
     gfx1201 HIP paged prefill kernel for causal BF16 calls with head size 128,
     power-of-two pages >= 32, INT32 or INT64 ``cu_seqlens_q``, INT32
