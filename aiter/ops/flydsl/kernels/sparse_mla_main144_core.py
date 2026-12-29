@@ -25,10 +25,11 @@ def build_sparse_mla_main144(
 ):
     if (width, heads, kv_stride) != (512, 64, 512):
         raise ValueError("The split primary API supports contiguous H64/D512 KV")
-    # N4/S10 and N8/S5 retain H64; other small grids use H32.
+    # N4/S10, N8/S5 and N16/S5 retain H64; other small grids use H32.
     use_h32 = tokens * num_splits < 256 and (tokens, num_splits) not in (
         (4, 10),
         (8, 5),
+        (16, 5),
     )
     head_groups = 2 if use_h32 else 1
     primary = build_primary_api(
@@ -36,6 +37,7 @@ def build_sparse_mla_main144(
         True,
         split_head_groups=head_groups,
         tdm_partial_output=tokens * num_splits < 256,
+        split_prefetch_two=(tokens, num_splits) == (16, 5),
     )
 
     @flyc.jit

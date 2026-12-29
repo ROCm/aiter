@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Complete split API groups qualified at the task's current 15% tier.
+"""Complete captured split API families qualified at the current 15% tier.
 
-The r109 comparison covers all 632 captured modes in these full N/S groups.
-Token-local split scheduling and the shared sparse-attention loop retain the
-complete main144 primary contract. Other groups use actual native main while
-API qualification continues. No copied-ISA fallback or tuning env is required.
+The r116 comparison covers all 784 captured modes in these complete N/S groups.
+N16/S5 uses a three-slot, two-pending KV64 gather pipeline. The primary retains
+the main144 interface and normalized partials; reduce remains a separate kernel.
+Unsplit scenes use actual native main during API qualification, without copied
+instruction text or a required user tuning environment.
 """
 
 _ACCEPTED_MAIN144_GROUPS = frozenset(
@@ -13,6 +14,7 @@ _ACCEPTED_MAIN144_GROUPS = frozenset(
         (2, 10),
         (4, 10),
         (8, 5),
+        (16, 5),
         (1, 32),
         (2, 32),
         (4, 32),

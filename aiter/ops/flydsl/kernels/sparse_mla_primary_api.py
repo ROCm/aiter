@@ -115,6 +115,7 @@ def build_primary_api(
     kv_tile=64,
     split_head_groups=1,
     tdm_partial_output=False,
+    split_prefetch_two=False,
 ):
     """Build a shared computation template with distinct complete GPU ABIs."""
     if kv_tile not in (32, 64):
@@ -123,6 +124,10 @@ def build_primary_api(
         raise ValueError("The split primary supports one or two disjoint head groups")
     width, heads, waves = 512, 64, (4 // split_head_groups if split_output else 4)
     group_heads = heads // split_head_groups
+    if split_prefetch_two and not split_output:
+        raise ValueError("The two-pending ring is a split specialization")
+    ring_slots = 3 if split_prefetch_two else 2
+    prefetch_depth = 2 if split_prefetch_two else 1
     pitch = width + 8
     # The independent split main uses native-style LDS row halves; S1
     # retains the compact r22 layout. These are compile-time decisions and
@@ -132,7 +137,10 @@ def build_primary_api(
     tile_size = segment_rows * pitch if split_output else kv_tile * pitch
     qo_wave_stride = (64 * 1024) // 2 if split_output else 16 * pitch
     elements = (
-        max(segment_stride + 2 * tile_size, (waves - 1) * qo_wave_stride + 16 * pitch)
+        max(
+            segment_stride + ring_slots * tile_size,
+            (waves - 1) * qo_wave_stride + 16 * pitch,
+        )
         if split_output
         else 2 * tile_size
     )
@@ -145,6 +153,7 @@ def build_primary_api(
     chunks = width // 16
     score_blocks = kv_tile // 16
     probability_blocks = kv_tile // 32
+    pending_mask_count = probability_blocks if split_prefetch_two else 0
     reduce_levels = (kv_tile // 2).bit_length() - 1
 
     @fx.struct
@@ -433,19 +442,52 @@ def build_primary_api(
                 fx.Int32(0),
                 wave,
             )
+        pending_masks = [fx.Int32(0) for _ in range_constexpr(pending_mask_count)]
+        # Keep the compile-time specialization separate from its runtime guard.
+        if fx.const_expr(split_prefetch_two):  # noqa: SIM102
+            if tile_count > 1:
+                if fx.Int32(1) < prefix_tiles:
+                    pending_masks = gather(
+                        prefix,
+                        prefix_rows,
+                        pre_ids,
+                        pre_start + kv_tile,
+                        pre_stop,
+                        tile,
+                        fx.Int32(tile_size),
+                        wave,
+                    )
+                else:
+                    pending_masks = gather(
+                        extend,
+                        extend_rows,
+                        ext_ids,
+                        ext_start + (fx.Int32(1) - prefix_tiles) * kv_tile,
+                        ext_stop,
+                        tile,
+                        fx.Int32(tile_size),
+                        wave,
+                    )
         carried = results + [x.ir_value() for x in masks]
+        carried += [x.ir_value() for x in pending_masks]
         for tile_index, state in range(
             fx.Int32(0), tile_count, fx.Int32(1), init=carried
         ):
-            tile_base = (fx.Int32(tile_index) % 2) * tile_size
+            tile_base = (fx.Int32(tile_index) % ring_slots) * tile_size
             live_masks = [
                 fx.Int32(state[chunks + 2 + i])
                 for i in range_constexpr(probability_blocks)
             ]
             next_masks = [fx.Int32(0) for _ in range_constexpr(probability_blocks)]
-            tdm_ops.tensor_wait(0)
+            if fx.const_expr(split_prefetch_two):
+                if fx.Int32(tile_index) + 1 < tile_count:
+                    tdm_ops.tensor_wait(kv_tile // (8 * waves))
+                else:
+                    tdm_ops.tensor_wait(0)
+            else:
+                tdm_ops.tensor_wait(0)
             gpu.barrier()
-            following = fx.Int32(tile_index) + 1
+            following = fx.Int32(tile_index) + prefetch_depth
             if following < tile_count:
                 if following < prefix_tiles:
                     next_masks = gather(
@@ -455,7 +497,11 @@ def build_primary_api(
                         pre_start + following * kv_tile,
                         pre_stop,
                         tile,
-                        tile_size - tile_base,
+                        (
+                            (following % ring_slots) * tile_size
+                            if split_prefetch_two
+                            else tile_size - tile_base
+                        ),
                         wave,
                     )
                 else:
@@ -466,7 +512,11 @@ def build_primary_api(
                         ext_start + (following - prefix_tiles) * kv_tile,
                         ext_stop,
                         tile,
-                        tile_size - tile_base,
+                        (
+                            (following % ring_slots) * tile_size
+                            if split_prefetch_two
+                            else tile_size - tile_base
+                        ),
                         wave,
                     )
             # Rotate odd waves by one LDS half, as in the main template.
@@ -594,6 +644,10 @@ def build_primary_api(
             carried = (
                 yield updated
                 + [peak.ir_value(), total.ir_value()]
+                + [
+                    state[chunks + 2 + probability_blocks + i]
+                    for i in range_constexpr(pending_mask_count)
+                ]
                 + [x.ir_value() for x in next_masks]
             )
         results = carried[: chunks + 2]
