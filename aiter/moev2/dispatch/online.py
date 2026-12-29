@@ -20,6 +20,7 @@ aiter/moev2/README.md.
 
 import os
 import re
+import threading
 
 from aiter import logger
 
@@ -32,24 +33,58 @@ _UNTUNED_HEADER = (
 )
 
 
+_lock = threading.Lock()
+
+
 @cached
 def _tuned() -> dict:
-    """`{log keys: local key}` of the keys `tune` tuned in this process."""
+    """`{log keys: local key}` of the keys `tune` tuned in this process, once their
+    rows are read (`tuned_table.read_online`)."""
+    return {}
+
+
+@cached
+def _tuning() -> dict:
+    """`{log keys: threading.Event}` of the keys a thread is tuning, set when done."""
     return {}
 
 
 def tune(problem) -> None:
     """Tune `problem`'s key with the legacy tuner into the legacy main table, then read
-    that table (`tuned_table.read_online`); once per key, as legacy's cached lookup
-    tunes a key once."""
+    the rows (`tuned_table.read_online`); once per key, as legacy's cached lookup tunes
+    a key once. Another thread tuning the key meanwhile waits for its rows."""
+    keys = problem.log_keys()
+    with _lock:
+        if keys in _tuned():
+            return
+        done = _tuning().get(keys)
+        if done is None:
+            done = _tuning()[keys] = threading.Event()
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        done.wait()
+        return
+    tuned, tuning = _tuned(), _tuning()
+    try:
+        tune_file = _run_tuner(keys)
+        with _lock:
+            tuned[keys] = tuned_plans.key_values(problem)[
+                : len(tuned_plans.LOCAL_KEY_COLUMNS)
+            ]
+            tuned_table.read_online(tune_file, set(tuned.values()))
+    finally:
+        with _lock:
+            tuning.pop(keys, None)
+        done.set()
+
+
+def _run_tuner(keys) -> str:
+    """Tune the key of `keys` (`MoeProblem.log_keys`) into the legacy main table, under
+    the legacy lock; that table's path."""
     from aiter.jit.core import AITER_CONFIGS, AITER_CSRC_DIR, PY, bd_dir, mp_lock
 
-    keys = problem.log_keys()
-    if keys in _tuned():
-        return
-    _tuned()[keys] = tuned_plans.key_values(problem)[
-        : len(tuned_plans.LOCAL_KEY_COLUMNS)
-    ]
     _, _, token, model_dim, inter_dim, expert, topk, activation = keys[:8]
     dtype, q_dtype_a, q_dtype_w, q_type, use_g1u1, doweight_stage1 = keys[8:14]
     tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
@@ -85,4 +120,4 @@ def tune(problem) -> None:
     lock_name = re.sub(r"[^\w.\-]", "_", str(keys))
     lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{lock_name}")
     mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
-    tuned_table.read_online(tune_file, set(_tuned().values()))
+    return tune_file

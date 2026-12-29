@@ -693,6 +693,70 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
         tuned.clear_cache()
 
 
+def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
+    """AITER_ONLINE_TUNE=1: of the threads that miss a key at once, one runs the tuner
+    and the others wait until its rows are read, then find them; a failed tune marks
+    nothing, so the next miss tunes again, as legacy's cached lookup caches no raise."""
+    import threading
+
+    from aiter.moev2.dispatch import online
+
+    started, release = threading.Event(), threading.Event()
+    runs, reads, seen = [], [], []
+
+    def run_tuner(keys):
+        runs.append(keys)
+        started.set()
+        assert release.wait(10)
+        return "/tuned_fmoe.csv"
+
+    monkeypatch.setattr(online, "_run_tuner", run_tuner)
+    monkeypatch.setattr(
+        tuned_table, "read_online", lambda path, keys: reads.append(keys)
+    )
+    fp8 = dtypes.fp8
+    args = (64, 4096, 384, 128, 8, dtypes.bf16, fp8, fp8, QuantType.per_Tensor, True)
+    args += (ActivationType.Silu, True, 0, 0)
+
+    def problem(token):
+        key = (token, *args[1:])
+        return MoeProblem.from_legacy_key(*key, arch="gfx950", cu_num=256)
+
+    def waiter():
+        online.tune(problem(64))
+        seen.append(len(reads))
+
+    tuned.clear_cache()
+    try:
+        first = threading.Thread(target=online.tune, args=(problem(64),))
+        first.start()
+        assert started.wait(10)
+        second = threading.Thread(target=waiter)
+        second.start()
+        second.join(0.2)
+        assert second.is_alive() and not reads
+        release.set()
+        for thread in (first, second):
+            thread.join(10)
+            assert not thread.is_alive()
+        assert len(runs) == 1 and seen == [1]
+        online.tune(problem(64))
+        assert len(runs) == 1
+
+        def failing(keys):
+            runs.append(keys)
+            raise RuntimeError("the tuner failed")
+
+        monkeypatch.setattr(online, "_run_tuner", failing)
+        with pytest.raises(RuntimeError, match="the tuner failed"):
+            online.tune(problem(128))
+        monkeypatch.setattr(online, "_run_tuner", run_tuner)
+        online.tune(problem(128))
+        assert len(runs) == 3 and len(reads) == 2
+    finally:
+        tuned.clear_cache()
+
+
 def _patch_lookup(monkeypatch, lookup):
     """Make the tuned table give `lookup(problem)` as a problem's row (None: none)."""
     from aiter.moev2.dispatch import tuned_table

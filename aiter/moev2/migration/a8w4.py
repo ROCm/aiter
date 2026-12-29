@@ -13,16 +13,15 @@ or Opus row (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus r
 weights not both preshuffled, with expert_mask or a stage 2 bias, and MXMOE rows under
 EP that are BM16, or without an atomic or reduce layout GEMM2. Interleaved keys outside
 the FlyDSL heuristic and the CK-Tile interleaved Swiglu branch, the padded CK default
-(legacy's CK ignores the padding), Opus rows with padding, rows with a `cktile_*`
-kernelName1 (legacy passes them to its default branches, past which it runs ASM stage 1
-under that name, todo 5.17; no shipped row wins a lookup with one), and any other tuned
-row are declined back to the legacy code. Interleaved calls that legacy's grouped
-gfx1250 branch takes (a gfx1250 device, or AITER_USE_GROUPED_GEMM with gfx1250 named by
-the build variables or AITER_FORCE_GFX1250; both weight scales set, not expert_mask with
-`doweight_stage1` on tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not
-claimed. Separated gate/up that no tuned row covers is declined too: legacy raises for
-it on gfx950, as FlyDSL's fp8 stage 1 reads interleaved gate/up only and CK has no
-kernel for it.
+(legacy's CK ignores the padding), rows with a `cktile_*` kernelName1 (legacy passes
+them to its default branches, past which it runs ASM stage 1 under that name, todo 5.17;
+no shipped row wins a lookup with one), and any other tuned row are declined back to the
+legacy code. Interleaved calls that legacy's grouped gfx1250 branch takes (a gfx1250
+device, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
+AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1` on
+tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed. Separated
+gate/up that no tuned row covers is declined too: legacy raises for it on gfx950, as
+FlyDSL's fp8 stage 1 reads interleaved gate/up only and CK has no kernel for it.
 
 gfx942 has no scaled MFMA, so only its own kernels run there, from tuned rows: the
 `_g942` FlyDSL stage 1 with the a16w4 stage 2, and the 1-stage SiTUv2 ASM kernel, both on
