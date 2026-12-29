@@ -484,8 +484,25 @@ def _cw_walk(
             v_off,
             rr,
         )
+        # The copier and compute waves run the same s_barriers, two a step (B_j and
+        # D_j): an unpaired one lets the compute waves run ahead of the copies. So
+        # every LDS read of an async copy sits between explicit barriers, leaving the
+        # compiler no barrier to add.
         for j in range(n_chunks):
-            gl.amd.cdna4.async_copy.wait_group(1)  # chunk j landed + B_j
+            gl.amd.cdna4.async_copy.wait_group(1)
+            gl.barrier()  # B_j: chunk j landed, and the gate and partials of chunk cf
+            # Chunk cf's gate and partner partials (copied at step j - 2), read before
+            # this step's copies; unused before step D + 1.
+            cf = j - 1 - CW_D
+            cs = gl.maximum(cf, 0) % 3
+            g1 = gl.amd.cdna4.async_copy.load_shared_relaxed(s_g.index(cs), CW_LV)
+            pp1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
+                s_pp64.index(cs).slice(0, C), CW_LP
+            )
+            pv1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
+                s_pp64.index(cs).slice(0, C), gl.SliceLayout(1, CW_LV)
+            )
+            gl.barrier()  # D_j
             cg = gl.maximum(j + 1 - CW_D, 0)
             tg = tok_base + cg * C
             lg = j + 1 >= CW_D
@@ -505,23 +522,17 @@ def _cw_walk(
             if j >= 1:
                 _cw_pub(cw, own0, j - 1, C)
             if j >= CW_D + 1:
-                cf = j - 1 - CW_D
-                g1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-                    s_g.index(cf % 3), CW_LV
-                )
-                pp1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-                    s_pp64.index(cf % 3).slice(0, C), CW_LP
-                )
-                pv1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-                    s_pp64.index(cf % 3).slice(0, C), gl.SliceLayout(1, CW_LV)
-                )
                 _cw_fin(cw, cf, pp1, pv1, g1, H, V, C)
-        # Drain: normalize the last D + 1 chunks.
+        # Drain: normalize the last D + 1 chunks, their gates and partials from global
+        # memory (an LDS read here would need a barrier the compute waves lack).
         n = n_chunks
+        pq0 = _cw_ldp(cw, n - 6, C)
         pq1 = _cw_ldp(cw, n - 5, C)
         pq2 = _cw_ldp(cw, n - 4, C)
         pq3 = _cw_ldp(cw, n - 3, C)
         pq4 = _cw_ldp(cw, n - 2, C)
+        gq0 = _cw_ldg(cw, gate, gate_stride, g_off, n - 6, C)
+        gq1 = _cw_ldg(cw, gate, gate_stride, g_off, n - 5, C)
         gq2 = _cw_ldg(cw, gate, gate_stride, g_off, n - 4, C)
         gq3 = _cw_ldg(cw, gate, gate_stride, g_off, n - 3, C)
         gq4 = _cw_ldg(cw, gate, gate_stride, g_off, n - 2, C)
@@ -534,19 +545,8 @@ def _cw_walk(
             is_pure=False,
             pack=1,
         )
-        c6 = gl.maximum(n - 6, 0)
-        g6 = gl.amd.cdna4.async_copy.load_shared_relaxed(s_g.index(c6 % 3), CW_LV)
-        g5 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-            s_g.index(gl.maximum(n - 5, 0) % 3), CW_LV
-        )
-        pp6 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-            s_pp64.index(c6 % 3).slice(0, C), CW_LP
-        )
-        pv6 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-            s_pp64.index(c6 % 3).slice(0, C), gl.SliceLayout(1, CW_LV)
-        )
-        _cw_fin(cw, n - 6, pp6, pv6, g6, H, V, C)
-        _cw_fin(cw, n - 5, pq1[0], pq1[1], g5, H, V, C)
+        _cw_fin(cw, n - 6, pq0[0], pq0[1], gq0, H, V, C)
+        _cw_fin(cw, n - 5, pq1[0], pq1[1], gq1, H, V, C)
         _cw_fin(cw, n - 4, pq2[0], pq2[1], gq2, H, V, C)
         _cw_fin(cw, n - 3, pq3[0], pq3[1], gq3, H, V, C)
         _cw_fin(cw, n - 2, pq4[0], pq4[1], gq4, H, V, C)
@@ -591,6 +591,7 @@ def _cw_walk(
             gt = gl.amd.cdna4.async_copy.load_shared_relaxed(
                 s_gt.index(cur).slice(0, K), gl.SliceLayout(1, MMA)
             )
+            gl.barrier()  # D_j: the copiers read chunk cf's gate and partials
             big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True)
             qd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
                 s_qd.index(cur), gl.DotOperandLayout(0, MMA, 8)

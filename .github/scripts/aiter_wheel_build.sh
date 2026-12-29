@@ -13,6 +13,8 @@
 #   AITER_CI_IMAGE, AITER_CI_IMAGE_ID
 #                              when set, record the build environment in
 #                              .aiter-build-env.build.json (aiter_build_env.py)
+#   AITER_CI_SKIP_BUILD_DEPS   1 when this long-lived build container already
+#                              installed build dependencies during input hashing
 #   AITER_CI_CHECK_CODEGEN     1: after a full build, check that it compiled
 #                              what .aiter-codegen.json digests and that its
 #                              compile commands name only hashed paths; on
@@ -23,7 +25,11 @@ cd /workspace
 git -C /workspace rev-parse HEAD > /dev/null
 shopt -s nullglob
 rm -rf dist build aiter_meta ./*.egg-info .aiter-codegen.ok .aiter-codegen.txt
-bash .github/scripts/aiter_wheel_build_deps.sh
+if [ "${AITER_CI_SKIP_BUILD_DEPS:-0}" = 1 ]; then
+  echo "Skipping build dependency install; already prepared in this build container."
+else
+  bash .github/scripts/aiter_wheel_build_deps.sh
+fi
 if [ -n "${AITER_CI_IMAGE_ID:-}" ]; then
   python3 .github/scripts/aiter_build_env.py \
     --image "${AITER_CI_IMAGE}" --image-id "${AITER_CI_IMAGE_ID}" \
