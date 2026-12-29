@@ -48,6 +48,7 @@ import re
 import statistics
 import sys
 from multiprocessing import Pool, set_start_method
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -72,6 +73,7 @@ from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_ag_lamport import (
     EDGE_CASES,
+    HALF_SENTINEL_DTYPES,
     bit_mismatch,
     cap_cases,
     gather_dc,
@@ -156,7 +158,7 @@ def car_all_gather(ca, x, dim):
     return ca.all_gather_unreg(x.view(view), dim=dim).view(x.dtype)
 
 
-def expect_route(x, dim, cap, cag_max, entry):
+def expect_route(x, dim, cap, cag_max, entry, peer_gather=False):
     """The gather kernel the routing rules give, restated from where they live:
     GroupCoordinator.all_gather ("tp") or CudaCommunicator.all_gather ("dc"),
     CustomAllreduce.should_lamport_ag, then the C++ all_gather (LL up to 4 MiB
@@ -170,6 +172,14 @@ def expect_route(x, dim, cap, cag_max, entry):
     if not custom:
         return "rccl"
     if row % 16 == 0 and 0 < nbytes <= cap:
+        return "lamport"
+    if (
+        peer_gather
+        and x.dim() >= 2
+        and d == x.dim() - 1
+        and 0 < row <= cap < nbytes
+        and row % 16 == 0
+    ):
         return "lamport"
     if nbytes <= LL_AG_MAX_BYTES and nbytes % 8 == 0 and row % 8 == 0:
         return "ag_ll"
@@ -200,7 +210,10 @@ def launched(fn):
         if e.device_type != torch.autograd.DeviceType.CUDA:
             continue
         name = e.name
-        if "lamport_ag_gfx1250" in name:
+        if "lamport_ag_gfx1250" in name or any(
+            symbol in name
+            for symbol in ("gather_peer_rows", "stage_peer_input", "peer_barrier")
+        ):
             k = "lamport"
         elif "ag_ll_gfx1250" in name:
             k = "ag_ll"
@@ -236,9 +249,17 @@ def run_case(ca, tp, rank, shape, dtype, dim, misaligned):
         x = storage[1:].view(x.shape).copy_(x)
     nbytes = x.numel() * x.element_size()
     cap = ca._lamport_max_bytes
-    exp = expect_route(x, dim, cap, ca._cag_max_size, "tp")
-    exp_dc = expect_route(x, dim, cap, ca._cag_max_size, "dc")
+    peer = ca._flydsl_gather is not None
+    exp = expect_route(x, dim, cap, ca._cag_max_size, "tp", peer)
+    exp_dc = expect_route(x, dim, cap, ca._cag_max_size, "dc", peer)
     misaligned_rank = misaligned and rank % 2 == 1
+    # Classic staging reads dwords; packet and native Lamport need 16B packs.
+    packet = (
+        ca._flydsl_packet_peers is not None
+        and x.dtype in HALF_SENTINEL_DTYPES
+        and (dim == 0 or x.size(-1) == 32320)
+    )
+    lamport_copy = x.data_ptr() % (4 if peer and not packet else 16) != 0
 
     ret = {
         "tp": tp,
@@ -254,8 +275,16 @@ def run_case(ca, tp, rank, shape, dtype, dim, misaligned):
     kernel_dc, copied_dc = launched(lambda: gather_dc(x, dim))
     ret["prod"], ret["dc"], ret["copy"] = kernel, kernel_dc, copied
     ret["route ok"] = route_ok(
-        kernel, copied, exp, expect_copy(exp, misaligned_rank)
-    ) and route_ok(kernel_dc, copied_dc, exp_dc, expect_copy(exp_dc, misaligned_rank))
+        kernel,
+        copied,
+        exp,
+        expect_copy(exp, lamport_copy if exp == "lamport" else misaligned_rank),
+    ) and route_ok(
+        kernel_dc,
+        copied_dc,
+        exp_dc,
+        expect_copy(exp_dc, lamport_copy if exp_dc == "lamport" else misaligned_rank),
+    )
 
     # name -> (fn, its reference, whether it runs with the Lamport cap at 0)
     cands = {"prod": (lambda: gather_tp(x, dim), want if exp == "lamport" else ref)}
@@ -370,7 +399,8 @@ def main():
     parser.add_argument("--dim", type=int, nargs="*", default=[0, -1])
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
-    tps, _ = resolve_multigpu_args(args)
+    with mock.patch.object(args, "dtype", None):
+        tps, _ = resolve_multigpu_args(args)
 
     cases = [
         (shape, dtype, dim, False)
@@ -398,6 +428,8 @@ def main():
     diffs = df.filter(like="bitdiff").fillna(0).max(axis=1)
     if (diffs > 0).any():
         aiter.logger.warning("bit mismatches:\n%s", df[diffs > 0])
+    assert len(bad) == 0, "all-gather did not follow the expected routes"
+    assert not (diffs > 0).any(), "all-gather output differs from the input bits"
 
 
 if __name__ == "__main__":
