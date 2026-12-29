@@ -234,6 +234,64 @@ def test_a16w4_situv2_predicates_match_the_legacy_expressions():
                 )
 
 
+def test_a16w4_unsupported_rejects_situv2_w1_layouts_the_port_does_not_read(
+    monkeypatch,
+):
+    from aiter.moev2.execute import executor
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    monkeypatch.setattr(executor, "get_gfx_runtime", lambda: "gfx950")
+
+    def why(gate_mode, w1_tag=False, scale_tag=False):
+        w1 = torch.empty(4, 512, 32, dtype=dtypes.fp4x2)
+        w2 = torch.empty(4, 64, 128, dtype=dtypes.fp4x2)
+        w1_scale = torch.empty(4 * 512, 2, dtype=dtypes.fp8_e8m0)
+        w1.is_shuffled = w2.is_shuffled = True
+        w1.gate_up_interleave, w1_scale.gate_up_interleave = w1_tag, scale_tag
+        c = executor.Call(
+            {
+                "w1": w1,
+                "w2": w2,
+                "w1_scale": w1_scale,
+                "bias1": None,
+                "bias2": None,
+                "expert_mask": None,
+                "doweight_stage1": False,
+            },
+            ActivationType.Situv2,
+            QuantType.per_1x32,
+            gate_mode,
+            None,
+            2,
+            2,
+            4,
+            64,
+            256,
+            True,
+            4,
+            dtypes.bf16,
+        )
+        return executor.a16w4_unsupported(c, dtypes.bf16)
+
+    assert why(GateMode.SEPARATED) is None
+    assert "pass gate_mode=SEPARATED" in why(GateMode.INTERLEAVE)
+    assert "w1 is tagged gate_up_interleave=True" in why(GateMode.SEPARATED, True)
+    assert "w1_scale is tagged" in why(GateMode.SEPARATED, scale_tag=True)
+
+
+def test_call_cache_keys_the_w1_scale_gate_up_tag():
+    """A cache hit skips the a16w4 guard, so a GUGU-tagged w1_scale needs its own key."""
+    from aiter.moev2.dispatch import call_cache
+
+    def key(tag):
+        scale = torch.empty(4 * 32, 2, dtype=dtypes.fp8_e8m0)
+        scale.gate_up_interleave = tag
+        return call_cache.signature({**_a4w4_op_call(), "w1_scale": scale}, "op")
+
+    assert key(False) is not None
+    assert key(True) != key(False)
+
+
 def test_scale_spec_keeps_the_group_of_unquantized_dtypes():
     assert scale_spec(QuantType.per_1x32, dtypes.bf16).group != ()
     assert scale_spec(QuantType.per_1x32, dtypes.fp4x2).scale_dtype == dtypes.fp8_e8m0
@@ -2292,6 +2350,40 @@ def test_an_empty_kernel_name1_on_int8_weights_is_declined(monkeypatch, quant):
             assert v2 is None or v2.block_m == ref.block_m
 
 
+def test_v2_prefers_the_row_keyed_on_the_call_pad(monkeypatch):
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.dispatch.tuned import _ACT_TYPE_DISABLED_KEY
+
+    args, kw = _key()
+    p = MoeProblem.from_legacy_key(*args[:-1], 32, **kw, arch="gfx950", cu_num=256)
+    key = tuned.exact_key(p)
+    row = {"kernelName1": "", "kernelName2": "", "block_m": 64, "ksplit": 0}
+    padded_row = dict(row, block_m=32)
+    _v2_reads(monkeypatch, ({key: row}, {}), raw=True)
+    found = tuned_table.lookup(p)
+    assert (found.cells, found.pad) == (row, 0)
+    _v2_reads(monkeypatch, ({key: row, key + (32,): padded_row}, {}), raw=True)
+    found = tuned_table.lookup(p)
+    assert (found.cells, found.tier, found.exact, found.pad) == (
+        padded_row,
+        p.shape.m,
+        True,
+        32,
+    )
+    # A call with another pad, or none, does not read the row keyed on 32.
+    for pad in (0, 64):
+        other = MoeProblem.from_legacy_key(
+            *args[:-1], pad, **kw, arch="gfx950", cu_num=256
+        )
+        assert tuned_table.lookup(other).cells == row
+    # A padded row of another activation comes before the call's unpadded row, and
+    # is not exact.
+    any_act = key[:7] + (_ACT_TYPE_DISABLED_KEY,) + key[8:] + (32,)
+    _v2_reads(monkeypatch, ({key: row}, {any_act: padded_row}), raw=True)
+    found = tuned_table.lookup(p)
+    assert (found.cells, found.exact, found.pad) == (padded_row, False, 32)
+
+
 def test_the_log_only_relookup_runs_after_the_sort(monkeypatch, caplog):
     from aiter.moev2 import hooks
     from aiter.moev2.migration import a8w8_pt, local
@@ -3672,6 +3764,8 @@ def _decode_call(tokens=8, **changes):
         "w1": torch.empty(512, 1024, 2048, dtype=dtypes.fp4x2, device="meta"),
         "w2": torch.empty(512, 4096, 256, dtype=dtypes.fp4x2, device="meta"),
         "expert_mask": None,
+        "num_local_tokens": None,
+        "moe_sorting_dispatch_policy": 0,
         "quant_type": QuantType.per_1x32,
     }
     return {**call, **changes}
@@ -3959,6 +4053,57 @@ def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
         assert not gate(**changes), changes
     monkeypatch.setattr(legacy, "_fused_decode_sort_quant_disabled", True)
     assert not gate()
+
+
+@pytest.mark.parametrize("is_ep", [False, True])
+def test_the_gfx942_decode_sort_shares_the_fp8_gate(monkeypatch, is_ep):
+    """The prebuilt gfx942 kernel passes the same route, call facts and plan gate, also
+    with an expert_mask and on a split-K plan; gfx950 refuses it."""
+    from aiter.moev2.migration import a8w8_blockscale, local
+    from aiter.moev2.segments import sort
+
+    experts = 72 if is_ep else 288
+    mask = torch.empty(288, dtype=dtypes.i32, device="meta") if is_ep else None
+
+    def facts(tokens=16, **changes):
+        call = {
+            "topk_ids": torch.empty(tokens, 8, dtype=dtypes.i32, device="meta"),
+            "topk_weight": torch.empty(tokens, 8, dtype=dtypes.fp32, device="meta"),
+            "w1": torch.empty(experts, 512, 4096, dtype=dtypes.fp8, device="meta"),
+            "w2": torch.empty(experts, 4096, 256, dtype=dtypes.fp8, device="meta"),
+            "expert_mask": mask,
+            **changes,
+        }
+        return local.call_facts(
+            _fp8_decode_call(tokens, 4096, **call)
+        ).decode_inputs_fp8
+
+    def fused(arch, ksplit):
+        args = (16, 4096, 256, 288, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        args += (QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0)
+        p = MoeProblem.from_legacy_key(*args, is_ep=is_ep, arch=arch, cu_num=304)
+        _patch_lookup(monkeypatch, lambda p: {**_FP8_DECODE_ROW, "ksplit": ksplit})
+        res = resolver.resolve(p, a8w8_blockscale.SEGMENTS)
+        p = dataclasses.replace(p, call=CallFacts(decode_inputs_fp8=True))
+        return resolver.for_call(p, res).segments[0].segment.name == "sort.quant_a1_fp8"
+
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx942")
+    call_cache.clear()
+    assert facts(1) and facts() and facts(moe_sorting_dispatch_policy=2)
+    assert not facts(17) and not facts(moe_sorting_dispatch_policy=1)
+    assert not facts(num_local_tokens=torch.empty(1, dtype=dtypes.i32, device="meta"))
+    if is_ep:
+        assert not facts(expert_mask=mask.long())
+    for name in ("_USE_CK_MOE_SORTING", "_USE_FLYDSL_MOE_SORTING"):
+        with monkeypatch.context() as flag:
+            flag.setattr(sort, name, True)
+            assert not facts(), name
+    for ksplit in (0, 2, 14):
+        assert fused("gfx942", ksplit) and not fused("gfx950", ksplit)
+    monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
+    call_cache.clear()
+    assert not facts()
+    call_cache.clear()
 
 
 def test_the_call_plan_fixes_what_legacy_decides_on_every_call(monkeypatch):
@@ -4788,7 +4933,7 @@ def test_the_shipped_swiglu_limit_rows_run_their_kernels_clamped():
     for arch in archs:
         check(arch)
     assert checked == {
-        ("gfx942", "QuantType.per_1x128", False): 96,
+        ("gfx942", "QuantType.per_1x128", False): 186,
         ("gfx942", "QuantType.per_Token", False): 90,
         ("gfx950", "QuantType.per_1x128", False): 312,
     }

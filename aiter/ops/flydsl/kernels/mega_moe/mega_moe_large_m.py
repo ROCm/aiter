@@ -81,6 +81,7 @@ from .mega_moe_config import (
     MegaMoEConfig,
     fused_limit_violation,
     fused_quant,
+    large_m_bf16_fit_skip_pad,
     large_m_bf16_wire,
     large_m_buckets,
     large_m_cu_fit,
@@ -968,7 +969,7 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
     The launch gate does not wait for the owner's rank-local clears: every CTA reads what they clear (claim heads,
     completion counters, the combine generation) only after this rank's plan, which the owner runs after them.
     """
-    assert fz_npes <= num_waves and fz_total_experts <= (num_waves - 1) * 64, "one destination a wave, a wave apart"
+    assert fz_npes <= num_waves, "one destination a wave"
     rdisp = AddrBuffer(addr_disp)
 
     def dp(i):
@@ -991,13 +992,16 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
             return fx.Int32(fx.ptr_load(lds_hist + i, result_type=T.i32))
         return load_at(AddrBuffer(a_lh), i, fx.Int32, 1)
 
-    # One histogram word a thread; every load is issued before the stores (the last wave stores nothing).
-    is_sender = tid < fx.Int32(fz_total_experts)
-    ge = is_sender.select(tid, fx.Int32(0))
-    word = _hist(ge) | (tag << fx.Int32(16))
-    remote_row = load_at(AddrBuffer(p_bc), ge // fx.Int32(fz_epr), fx.Int64, 1) + fx.Int64(rank * fx.Int32(fz_epr * 4))
-    if const_expr(count_parity):
-        remote_row = remote_row + fx.Int64(parity) * fx.Int64(fz_npes * fz_epr * 4)
+    # One histogram word a thread and round; every load is issued before the stores (the last wave stores nothing).
+    sends = []
+    for first in range_constexpr(0, fz_total_experts, last):
+        is_sender = tid < fx.Int32(min(last, fz_total_experts - first))
+        ge = is_sender.select(tid + fx.Int32(first) if first else tid, fx.Int32(0))
+        word = _hist(ge) | (tag << fx.Int32(16))
+        remote_row = load_at(AddrBuffer(p_bc), ge // fx.Int32(fz_epr), fx.Int64, 1) + fx.Int64(rank * fx.Int32(fz_epr * 4))
+        if const_expr(count_parity):
+            remote_row = remote_row + fx.Int64(parity) * fx.Int64(fz_npes * fz_epr * 4)
+        sends.append((is_sender, ge, word, remote_row))
     peers = []
     if const_expr(broadcast is not None):
         p_all = dp(DispatchSlot.P2P_ALL_COUNTS)
@@ -1022,8 +1026,9 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
         lane_rows = lane_rows + count
         if const_expr(choice is not None):
             lane_tiles = lane_tiles + (count * fx.Int32(fz_npes) + fx.Int32(choice[0] - 1)) // fx.Int32(choice[0])
-    if is_sender:
-        store_at(word, AddrBuffer(remote_row), ge % fx.Int32(fz_epr), _SC0_SC1_CACHE)
+    for is_sender, ge, word, remote_row in sends:
+        if is_sender:
+            store_at(word, AddrBuffer(remote_row), ge % fx.Int32(fz_epr), _SC0_SC1_CACHE)
     row_max = _wave_reduce_max_i32(lane_max, lane)
     row_rows = fx.Int32(fx.rocdl.readlane(T.i32, _wave_inclusive_scan_i32(lane_rows, lane), 63))
     row_tiles = fx.Int32(fx.rocdl.readlane(T.i32, _wave_inclusive_scan_i32(lane_tiles, lane), 63))
@@ -1100,9 +1105,10 @@ def emit_early_counts(*, num_waves, fz_npes, fz_epr, fz_total_experts, rank, add
         if tid == fx.Int32(0):
             comm_ops.wait_i32_until_equals(broadcast[0], broadcast[1])
         fx.barrier()
-        if is_sender:
-            for peer_row in peers:
-                store_at(word, AddrBuffer(peer_row), ge, _SC0_SC1_CACHE)
+        for is_sender, ge, word, _ in sends:
+            if is_sender:
+                for peer_row in peers:
+                    store_at(word, AddrBuffer(peer_row), ge, _SC0_SC1_CACHE)
 
 
 # fmt: off
@@ -3017,7 +3023,7 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
     stages and (as the closer) publishes the first 16 rows of the next m-block, its expert's tail of at most 16 rows,
     whose own units are skipped.
     The body's ``claim_ahead`` is called before the unit's drain.
-    ``u128 = (a_look, w_groups)`` (with g2_fold == BM == 64, SBM 128): the unit is the whole m-tile of an even
+    ``u128 = (a_look, w_groups, trim)`` (with g2_fold == BM == 64, SBM 128): the unit is the whole m-tile of an even
     m-block, both of its m-blocks (``fold`` always set): gemm2_compute_u128 runs the 128 rows, the epilogue takes the
     second m-block as the folded rows, and the first m-block's closing unit publishes both.
 
@@ -3342,14 +3348,44 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
                     zero=(m_block_idx < fx.Int32(0)).select(m_block_idx, fx.Int32(0)))
 
         # fmt: off
+        def _scatter(accs, rows, n_block, half=0, staged=()):
+            # The epilogue of ``rows`` rows of the unit's m-block, or (half 1) of the next one: its route rows follow in
+            # LDS, its scales go to its own groups.
+            scale_stage = None
+            if const_expr(scale_stage_nbytes > 0):
+                m_block = m_block_idx + fx.Int32(half) if half else m_block_idx
+                scale_stage = (AddrBuffer(addr_scale_stage, scale_stage_nbytes),
+                    (m_block * fx.Int32(num_n_blocks_c) + n_block) * fx.Int32(BM))
+            p2p_scatter_epilog(lds_base_i32, accs, n_block, wave, lane, N_OUT=N_OUT, BM=rows, BN=BN, npes=npes, topk=topk,
+                log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
+                comb_inp_nbytes=_comb_inp_nbytes, meta=meta.rows_from(half * BM) if half else meta,
+                g2_bf16_lds=g2_bf16_lds, p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod,
+                elem_view_stores=True, row_nbytes=p2p_row_nbytes, scale_stage=scale_stage, epi_lean=epi_lean,
+                route_i8=route_i8, merge=None if mg is None else (addr_scale_stage, mg, rank), staged=staged)
+
         if const_expr(U128):
             n_block_idx = unit_bx - m_block_idx * fx.Int32(num_n_blocks_c)
+
+            def _real_groups():
+                # The row groups up to the last real row, in 32-row steps (a padding row's id is past every token).
+                n_real = fx.Int32(2)
+                for g in range_constexpr(2, SBM // 16, 2):
+                    real = (fx.Int32(meta.packed[fx.Int32(g * 16)]) & fx.Int32(0xFFFFFF)) < fx.Int32(_recv_cap)
+                    n_real = fx.Int32(real.select(fx.Int32(g + 2), n_real))
+                return fx.Int32(fx.rocdl.readfirstlane(T.i32, n_real))
+
+            def _scatter_groups(accs, count):
+                # The epilogue of each of the two m-blocks that has a real row.
+                for half in range_constexpr(1 if count * 16 <= BM else 2):
+                    _scatter(accs[half * BM // 16:(half + 1) * BM // 16], BM, n_block_idx, half)
+
             accm_vecs = gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_ascale,
                 m_block_idx // fx.Int32(2), n_block_idx, lane, wave, ROWS=SBM, BN=BN, NW=NW, INTER=INTER_MAX,
                 N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A,
                 a_look=int(u128[0]), w_groups=int(u128[1]),
                 pre=None if u128_pre is None else (u128_pre[1], u128_pre[2]), k_ready=k_ready,
-                on_half=_stage_early if const_expr(decode) else None)
+                on_half=_stage_early if const_expr(decode) else None,
+                trim=(u128[2], _real_groups, _scatter_groups) if u128[2] else None)
         else:
             accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
@@ -3359,32 +3395,11 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
                 a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold, short16=short16)
         if const_expr(ahead is not None):
             ahead[2]()
-        fold_accs = accm_vecs[BM // 16:]
-        accm_vecs = accm_vecs[:BM // 16]
-        scale_stage = None
-        if const_expr(scale_stage_nbytes > 0):
-            scale_stage = (
-                AddrBuffer(addr_scale_stage, scale_stage_nbytes),
-                (m_block_idx * fx.Int32(num_n_blocks_c) + n_block_idx) * fx.Int32(BM),
-            )
-        p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
-            BM=ROWS, BN=BN, npes=npes, topk=topk,
-            log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
-            comb_inp_nbytes=_comb_inp_nbytes, meta=meta, g2_bf16_lds=g2_bf16_lds,
-            p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
-            row_nbytes=p2p_row_nbytes, scale_stage=scale_stage, epi_lean=epi_lean, route_i8=route_i8,
-            merge=None if mg is None else (addr_scale_stage, mg, rank), staged=early_groups)
-        if const_expr(FOLD):  # noqa: SIM102
-            if fold:
-                # The tail's rows: their route rows follow in LDS, their scales go to the next m-block's groups.
-                p2p_scatter_epilog(lds_base_i32, fold_accs, n_block_idx, wave, lane, N_OUT=N_OUT,
-                    BM=FOLD, BN=BN, npes=npes, topk=topk,
-                    log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
-                    comb_inp_nbytes=_comb_inp_nbytes, meta=meta.rows_from(BM), g2_bf16_lds=g2_bf16_lds,
-                    p2p_quant_type=p2p_quant_type, NW=NW, store_cm=p2p_cache_mod, elem_view_stores=True,
-                    row_nbytes=p2p_row_nbytes, scale_stage=(scale_stage[0], ((m_block_idx + fx.Int32(1)) * fx.Int32(num_n_blocks_c)
-                        + n_block_idx) * fx.Int32(BM)), epi_lean=epi_lean, route_i8=route_i8,
-                    merge=None if mg is None else (addr_scale_stage, mg, rank))
+        if const_expr(accm_vecs is not None):  # None: g2_u128_trim ran its epilogue
+            _scatter(accm_vecs[:BM // 16], ROWS, n_block_idx, staged=early_groups)
+            if const_expr(FOLD):  # noqa: SIM102
+                if fold:
+                    _scatter(accm_vecs[BM // 16:], FOLD, n_block_idx, half=1)
         # fmt: on
         if const_expr(ahead is not None):
             nd = fx.Int32(fx.rocdl.readfirstlane(T.i32, ahead[1]()))
@@ -3562,6 +3577,9 @@ def large_m_kernel_specs(
         assert g2_bm == 64 and int(gemm1.sort_block_m) == 128 and nw == 8 and not gemm2.use_nt
         assert int(k2.unit128) in (1, 2) and (int(k2.unit128) == 1 or k2.fold_tail)
         assert not k2.unit128_gate or (int(k2.unit128) == 2 and k1.skew_gate and not k2.fast_next)
+        if k2.unit128_trim:
+            assert int(k2.unit128) == 1 and not k2.ret_merge and all(0 < g < 8 and g % 2 == 0 for g in k2.unit128_trim)
+            g2_spec += (("g2_u128_trim", tuple(k2.unit128_trim)),)
         if k2.unit128_pre:
             assert int(k2.unit128) == 1 and not (k2.unit128_gate or k2.fast_next or k2.ret_merge)
             g2_spec += (("g2_u128_pre", 1),)
@@ -3769,6 +3787,9 @@ def large_m_kernel_specs(
         if k1.order_tokens_sh:
             assert k1.order_tokens_max > 0
             g2_spec += (("gate_order_tokens", (int(k1.order_tokens_sh), int(k1.order_tokens_max))),)
+    if k1.tail_cached_w:
+        assert k1.multi_tile_cached_w and k1.claim_batch and k1.mid_tail_rows and gemm1.b_nt
+        g2_spec += (("g1_tail_cw", 1),)
     if k1.multi_tile_cached_w:
         assert k1.fold_tail and k1.short_tail_rows and k1.xcd_n
         g2_spec += (("g1_multi_cw", 1),)
@@ -3998,7 +4019,7 @@ def compile_mega_moe_large_m(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "gate_plan_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_m_group_base", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "decode", "decode_short")
+            "g1_khalf", "g1_xcd_n2", "g1_tail_cw", "g1_claim_pre", "g2_u128_pre", "g2_u128_trim", "decode", "decode_short")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -4050,6 +4071,8 @@ def compile_mega_moe_large_m(
         G1_W_EARLY = 1
     G1_AS_WIDE = bool(_g2.get("g1_as_wide", 0))
     G1_FRESH = bool(_g2.get("g1_fresh", 0))
+    # g1_tail_cw: a short or mid tail tile after an m-tile of its expert runs a cached-W1 body (tile kinds 11, 12).
+    G1_TAIL_CW = bool(_g2.get("g1_tail_cw", 0))
     # g1_trim: a full tile with 5, 6 or 7 of its 8 16-row groups holding rows runs a body whose K-steps skip the
     # others (tile kinds 7, 8, 9); a tile of at most 64 rows is a mid or short one.
     G1_TRIM = (5, 6, 7) if _g2.get("g1_trim", 0) else ()
@@ -4083,7 +4106,7 @@ def compile_mega_moe_large_m(
     # g1_epi_lean: the GEMM1 epilogue's quantize/store pass without serial waits (SiluQuantEpilogue lean).
     G1_EPI_LEAN = int(_g2.get("g1_epi_lean", 0))
     # Bit 3: bit 2 in the kernels without the in-kernel shared expert only, and with decode in those too.
-    G1_EPI_LEAN = (G1_EPI_LEAN & 23) | (4 if G1_EPI_LEAN & 8 and (DECODE or not SH) else 0)
+    G1_EPI_LEAN = (G1_EPI_LEAN & ~8) | (4 if G1_EPI_LEAN & 8 and (DECODE or not SH) else 0)
     # disp_batch: with g1_dedup, a payload chunk resolves its routes one per thread, then copies the sent rows.
     DISP_BATCH = bool(_g2.get("disp_batch", 0))
     # disp_presend: with disp_batch, the consumer CTAs send the first payload round's token rows before the plan.
@@ -4165,7 +4188,8 @@ def compile_mega_moe_large_m(
     _emit_gemm2_unit_u = None
     _u128_kw = {}
     if G2_U128:
-        _u128_kw = {**_emit_kw, "g2_fold": G2_BM, "u128": (int(G2_U128[1]), int(G2_U128[2])), "decode": DECODE}
+        _u128_kw = {**_emit_kw, "g2_fold": G2_BM, "u128": (int(G2_U128[1]), int(G2_U128[2]), tuple(_g2.get("g2_u128_trim", ()))),
+            "decode": DECODE}
     if G2_U128 and not G2_U128_MIX:
         _emit_kw = _u128_kw
     _emit_gemm2_unit, _g2c = make_gemm2_unit_emitter(**_emit_kw)
@@ -4192,6 +4216,11 @@ def compile_mega_moe_large_m(
     # the barrier ending its K-loop, and the next tile stages them after the barrier ending the C-shuffle.
     # g2_skip_pad class bytes: one a claimed "m", an m-tile with ungated g2_u128 (a gated rank may walk m-blocks).
     G2_CLASS_N = ceildiv(MAX_G2_M_BLOCKS, G2_CM) if G2_U128 and not G2_U128_GATE else MAX_G2_M_BLOCKS
+    # G2_U128 mode 1 only classes a tile as skipped or not: where the bytes do not fit, a bit a tile, a byte holding
+    # the next 8 tiles of one thread.
+    G2_CLASS_BITS = bool(G2_U128 and not G2_U128_MIX and G2_CLASS_BYTE + G2_CLASS_N > n_scale_bytes)
+    if G2_CLASS_BITS:
+        G2_CLASS_N = ceildiv(G2_CLASS_N, 8 * TOTAL_THREADS) * TOTAL_THREADS
     # A folded tile's A scales (sort_block_m + g1_fold_tail rows) fit the g1_short_rows extra rows.
     assert not G1_FOLD or G1_FOLD <= G1_SHORT_ROWS
     G1_AS_ROWS = sort_block_m + (G1_SHORT_ROWS if G1_FOLD else 0)
@@ -5433,9 +5462,8 @@ def compile_mega_moe_large_m(
                 w1_gate_up_separated=w1_gate_up_separated,
             )
             _do_scheduled_tile_c = g1_runners_c[1]
-        _do_mid_tile = None
-        if const_expr(G1_MID_ROWS > 0):
-            _do_mid_tile = build_fused_gemm1(
+        def _tail_runner(rows, w_cm):
+            return build_fused_gemm1(
                 x_tensor=x, w_rsrc=w_rsrc,
                 sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
                 trb_rsrc=trb_rsrc, tib_rsrc=trb_rsrc, expert_rsrc=expert_rsrc, out_tensor=out,
@@ -5444,17 +5472,25 @@ def compile_mega_moe_large_m(
                 tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
                 m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
                 total_threads=TOTAL_THREADS, k_iters=K_ITERS, a_lds_i32=a_lds_i32,
-                n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
+                n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=w_cm,
                 swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                 async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
-                fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
+                fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=rows, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                 w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                 khalf=G1_KHALF,
                 w1_gate_up_separated=w1_gate_up_separated,
             )[2]
+
+        _do_mid_tile = None
+        if const_expr(G1_MID_ROWS > 0):
+            _do_mid_tile = _tail_runner(G1_MID_ROWS, b_cache_modifier)
+        _do_tail_tile_c = {}
+        if const_expr(G1_TAIL_CW):
+            for tc_rows, tc_mode in ((G1_SHORT_ROWS, 11), (G1_MID_ROWS, 12)):
+                _do_tail_tile_c[tc_mode] = _tail_runner(tc_rows, 0)
 
         if const_expr(SH_PLAN > 0):
             sh_plan = fx.Int32(SH_PLAN)
@@ -5721,13 +5757,18 @@ def compile_mega_moe_large_m(
                     if const_expr(G1_MID_ROWS > 0):  # noqa: SIM102
                         if (~same_next) & ((f_msrc & fx.Int32(0xFFFFFF)) >= n_rows):
                             g1_mode = fx.Int32(5)
+                            if const_expr(G1_TAIL_CW):
+                                g1_mode = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(12), g1_mode)
                     if const_expr(G1_TRIM):  # noqa: SIM102
                         if (g1_mode == fx.Int32(1)) & (f_groups < fx.Int32(sort_block_m // 16)):
                             g1_mode = f_groups + fx.Int32(2)
                 else:
+                    f_short = fx.Int32(2)
+                    if const_expr(G1_TAIL_CW):
+                        f_short = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(11), f_short)
                     if const_expr(G1_FOLD < G1_SHORT_ROWS):
                         f_has_prev = f_has_prev & ((f_fsrc & fx.Int32(0xFFFFFF)) >= n_rows)
-                    g1_mode = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(4), fx.Int32(2))
+                    g1_mode = (f_has_prev & (f_prev_e == f_e)).select(fx.Int32(4), f_short)
                     if const_expr(DECODE):
                         # A tail already folded by the preceding unit must stay mode 4.
                         tiny = (g1_mode == fx.Int32(2)) & ((f_fsrc & fx.Int32(0xFFFFFF)) >= n_rows)
@@ -5957,6 +5998,10 @@ def compile_mega_moe_large_m(
                                 _do_trim_tile[g1_tg](work)
                     if g1_mode == fx.Int32(2):
                         _do_short_tile(work)
+                    if const_expr(G1_TAIL_CW):
+                        for tc_mode in (11, 12):
+                            if g1_mode == fx.Int32(tc_mode):
+                                _do_tail_tile_c[tc_mode](work)
                     if const_expr(DECODE):  # noqa: SIM102
                         if g1_mode == fx.Int32(10):
                             _do_tile16(work)
@@ -6165,7 +6210,7 @@ def compile_mega_moe_large_m(
                 g2_desc = fx.Int32(-1)
                 if const_expr(not G2_A_AHEAD_CLAIM_ONLY) and g2_next[1] != fx.Int32(0):
                     g2_am = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)[0]
-                    g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
+                    g2_acls = _g2_class_load(g2_am)
                     if (g2_acls & fx.Int32(1)) == fx.Int32(0):
                         g2_actr = fx.Int32(comm_ops.load_i32_acquire(
                             addr_mtile_ctr + fx.Int64(g2_am * fx.Int32(G2_BM) // fx.Int32(G2_SBM)) * fx.Int64(4)))
@@ -6188,7 +6233,7 @@ def compile_mega_moe_large_m(
                 if g2_next[1] != fx.Int32(0):
                     g2_amn = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)
                     g2_am = g2_amn[0]
-                    g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
+                    g2_acls = _g2_class_load(g2_am)
                     if (g2_acls & fx.Int32(1)) == fx.Int32(0):
                         g2_ae = ptr_buf_tensor(g2_eids, fx.Int32)[g2_am]
                         g2_arow = ptr_buf_tensor(g2_trb, fx.Int32)[g2_am]
@@ -6216,7 +6261,7 @@ def compile_mega_moe_large_m(
             n_m = _g2_group_decode(n_unit, g2_total_m, g2_tile_order)[0]
             n_cls = fx.Int32(0)
             if n_has != fx.Int32(0):
-                n_cls = fx.ptr_load(g2_class + n_m).to(fx.Int32)
+                n_cls = _g2_class_load(n_m)
                 if (n_cls & fx.Int32(1)) != fx.Int32(0):
                     n_has = fx.Int32(2)
             n_go = n_has == fx.Int32(1)
@@ -6240,6 +6285,19 @@ def compile_mega_moe_large_m(
             # m-block are marked real): one pass over the m-blocks here leaves each claim an LDS byte, bit 0 skipped,
             # bit 1 folding its expert's tail, bit 2 its expert's only m-block. The loop head's barrier orders it.
             g2_class = fx.recast_iter(fx.Int8, a_scale_lds.ptr) + G2_CLASS_BYTE
+
+            def _g2_class_slot(c_m):
+                # G2_CLASS_BITS: tile c_m's byte and bit.
+                c_round = c_m // fx.Int32(TOTAL_THREADS)
+                c_byte = (c_round // fx.Int32(8)) * fx.Int32(TOTAL_THREADS) + c_m % fx.Int32(TOTAL_THREADS)
+                return c_byte, c_round & fx.Int32(7)
+
+            def _g2_class_load(c_m):
+                if const_expr(G2_CLASS_BITS):
+                    c_byte, c_bit = _g2_class_slot(c_m)
+                    return (fx.ptr_load(g2_class + c_byte).to(fx.Int32) >> c_bit) & fx.Int32(1)
+                return fx.ptr_load(g2_class + c_m).to(fx.Int32)
+
             g2_sm = AddrBuffer(_disp_ptr(DispatchSlot.SRCMAP))
 
             def _g2_class_mix(g2_cm, pc_cls, pc_pad_row):
@@ -6312,7 +6370,12 @@ def compile_mega_moe_large_m(
                     tiny = ((pc_cls & fx.Int32(11)) == fx.Int32(0)) & (
                         (row16 & fx.Int32(0xFFFFFF)) >= fx.Int32(fz_npes * fz_mtpr))
                     pc_cls = tiny.select(fx.Int32(16), pc_cls)
-                fx.ptr_store(pc_cls.to(fx.Int8), g2_class + g2_cm)
+                if const_expr(G2_CLASS_BITS):
+                    pc_byte, pc_bit = _g2_class_slot(g2_cm)
+                    pc_old = fx.Int32((pc_bit == fx.Int32(0)).select(fx.Int32(0), fx.ptr_load(g2_class + pc_byte).to(fx.Int32)))
+                    fx.ptr_store(fx.Int32(pc_old | (fx.Int32(pc_cls) << pc_bit)).to(fx.Int8), g2_class + pc_byte)
+                else:
+                    fx.ptr_store(pc_cls.to(fx.Int8), g2_class + g2_cm)
 
         # decode: the claimed m-tile's GEMM1 word as the head saw it.
         g2_kword = g2_scratch + 1
@@ -6353,7 +6416,7 @@ def compile_mega_moe_large_m(
                     # 2: claimed but skipped. All of an m-block's units skip, so none touches its close counter.
                     g2_cls = fx.Int32(0)
                     if g2_has != fx.Int32(0):
-                        g2_cls = fx.ptr_load(g2_class + g2_wait_m).to(fx.Int32)
+                        g2_cls = _g2_class_load(g2_wait_m)
                         if (g2_cls & fx.Int32(1)) != fx.Int32(0):
                             g2_has = fx.Int32(2)
                     g2_go = g2_has == fx.Int32(1)
@@ -7018,6 +7081,11 @@ class LargeMRuntime:
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
         self._quant_dtype = torch.uint8 if self._a_dtype == "fp4" else torch.float8_e4m3fn
+        # The received rows of the dispatch built below (_build_fused).
+        self._g1_nvm = self.payload_capacity(
+            world_size=self.world_size, model_dim=self.model_dim, inter_dim=self.inter_dim, experts=self.experts,
+            topk=self.topk, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype,
+        )[0]
         # A call launches the config of its EP-wide max_tokens; the buffers below are
         # sized by the capacity's, so every bucket keeps its runtime-level knobs.
         runtime_knobs = large_m_runtime_knobs(self._select_config(self.mtpr))
@@ -7111,7 +7179,7 @@ class LargeMRuntime:
             op.max_blocks = metadata_blocks
             op.sorted_expert_ids = torch.zeros(metadata_blocks, dtype=torch.int32, device=self.dev)
             op.tile_row_base = torch.zeros(metadata_blocks, dtype=torch.int32, device=self.dev)
-        self._g1_nvm = op.num_valid_max
+        assert self._g1_nvm == op.num_valid_max
         self._g1_cap = op.ll_cap
         self._g1_epoch_parity_arena = torch.zeros(
             self.state_slots, 1, dtype=torch.int32, device=self.dev
@@ -7329,7 +7397,9 @@ class LargeMRuntime:
             combine_wire=self._combine_wire,
         )
         if self._combine_wire == "bf16":
-            config = large_m_bf16_wire(config)
+            config = large_m_bf16_fit_skip_pad(
+                large_m_bf16_wire(config), model_dim=self.model_dim, num_valid_max=self._g1_nvm
+            )
         if self.post_gemm2_rmsnorm:
             config = large_m_post_norm(config)
         if self._g1_num_cu != GFX950_CUS:
