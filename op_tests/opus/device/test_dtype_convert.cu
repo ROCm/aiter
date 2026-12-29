@@ -14,6 +14,8 @@
  *   Conversion     | Width   | Cast path                          | Arch
  *   ---------------+---------+------------------------------------+-----------------
  *   FP32 <-> BF16  | scalar  | cast<bf16_t>(fp32_t)               | all (RNE)
+ *   FP32 ->  BF16  | scalar  | rm=1 truncate_with_nan (raw bits)  | all
+ *   FP32 ->  BF16  | scalar  | rm=3 fp32_to_bf16_rtn_asm (bits)   | gfx942 + gfx950
  *   FP32 <-> BF16  | x4 vec  | cast<bf16_t>(fp32x4_t)             | all (RNE)
  *   FP32 <-> FP16  | scalar  | cast<fp16_t>(fp32_t)               | all
  *   FP32 <-> FP16  | x4 vec  | cast<fp16_t>(fp32x4_t)             | all
@@ -52,6 +54,42 @@ __global__ void dtype_convert_fp32_bf16_kernel(const float* __restrict__ in,
     opus::bf16_t tmp = opus::cast<opus::bf16_t>(val);
 #endif
     out[gid] = opus::cast<opus::fp32_t>(tmp);
+}
+
+template<int BLOCK_SIZE>
+__global__ void dtype_convert_fp32_bf16_rm1_kernel(const float* __restrict__ in,
+                                                   unsigned short* __restrict__ out,
+                                                   int n)
+{
+    int gid = __builtin_amdgcn_workgroup_id_x() * BLOCK_SIZE + __builtin_amdgcn_workitem_id_x();
+    if (gid >= n) return;
+
+    using opus::operator""_I;
+    opus::fp32_t val = in[gid];
+#if (defined(__gfx950__) || defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__gfx1201__) || defined(__gfx1200__)) && __clang_major__ >= 20
+    out[gid] = opus::fp32_to_bf16_trunc_nan_raw(val);
+#else
+    opus::bf16_t tmp = opus::cast<opus::bf16_t>(val, 1_I);
+    out[gid] = __builtin_bit_cast(unsigned short, tmp);
+#endif
+}
+
+template<int BLOCK_SIZE>
+__global__ void dtype_convert_fp32_bf16_rm3_kernel(const float* __restrict__ in,
+                                                   unsigned short* __restrict__ out,
+                                                   int n)
+{
+    int gid = __builtin_amdgcn_workgroup_id_x() * BLOCK_SIZE + __builtin_amdgcn_workitem_id_x();
+    if (gid >= n) return;
+
+    using opus::operator""_I;
+    opus::fp32_t val = in[gid];
+#if defined(__gfx950__) && __clang_major__ >= 20
+    opus::bf16_t tmp = opus::fp32_to_bf16_rtn_asm(val);
+#else
+    opus::bf16_t tmp = opus::cast<opus::bf16_t>(val, 3_I);
+#endif
+    out[gid] = __builtin_bit_cast(unsigned short, tmp);
 }
 
 template<int BLOCK_SIZE>
@@ -234,6 +272,8 @@ __global__ void dtype_convert_fp32_fp4_x4_kernel(const float* __restrict__ in,
 // see the hipLaunchKernelGGL calls in the host-only block below)
 // ═══════════════════════════════════════════════════════════════════════════
 template __global__ void dtype_convert_fp32_bf16_kernel<256>(const float*, float*, int);
+template __global__ void dtype_convert_fp32_bf16_rm1_kernel<256>(const float*, unsigned short*, int);
+template __global__ void dtype_convert_fp32_bf16_rm3_kernel<256>(const float*, unsigned short*, int);
 template __global__ void dtype_convert_fp32_fp16_kernel<256>(const float*, float*, int);
 template __global__ void dtype_convert_fp32_fp8_kernel<256>(const float*, float*, int);
 template __global__ void dtype_convert_fp32_fp4_kernel<256>(const float*, float*, int);
@@ -266,6 +306,28 @@ extern "C" void run_dtype_convert_fp32_bf16(const void* d_in, void* d_out, int n
     hipLaunchKernelGGL((dtype_convert_fp32_bf16_kernel<BS>),
         dim3(blocks), dim3(BS), 0, 0,
         static_cast<const float*>(d_in), static_cast<float*>(d_out), n);
+    HIP_CALL(hipGetLastError());
+    HIP_CALL(hipDeviceSynchronize());
+}
+
+extern "C" void run_dtype_convert_fp32_bf16_rm1(const void* d_in, void* d_out, int n)
+{
+    constexpr int BS = 256;
+    int blocks = (n + BS - 1) / BS;
+    hipLaunchKernelGGL((dtype_convert_fp32_bf16_rm1_kernel<BS>),
+        dim3(blocks), dim3(BS), 0, 0,
+        static_cast<const float*>(d_in), static_cast<unsigned short*>(d_out), n);
+    HIP_CALL(hipGetLastError());
+    HIP_CALL(hipDeviceSynchronize());
+}
+
+extern "C" void run_dtype_convert_fp32_bf16_rm3(const void* d_in, void* d_out, int n)
+{
+    constexpr int BS = 256;
+    int blocks = (n + BS - 1) / BS;
+    hipLaunchKernelGGL((dtype_convert_fp32_bf16_rm3_kernel<BS>),
+        dim3(blocks), dim3(BS), 0, 0,
+        static_cast<const float*>(d_in), static_cast<unsigned short*>(d_out), n);
     HIP_CALL(hipGetLastError());
     HIP_CALL(hipDeviceSynchronize());
 }

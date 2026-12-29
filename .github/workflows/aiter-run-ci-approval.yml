@@ -130,7 +130,6 @@ jobs:
                 deletions: Number(file.deletions || 0),
                 changes: Number(file.changes || 0),
                 patch: file.patch || '',
-                sha: file.sha || '',
               })).sort((left, right) => {
                 const leftKey = `${left.filename}\0${left.previous_filename}\0${left.status}`;
                 const rightKey = `${right.filename}\0${right.previous_filename}\0${right.status}`;
