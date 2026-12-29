@@ -41,6 +41,7 @@ from ..segments.ck_tile import (
     fp8_gate_up_unsupported,
 )
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.flydsl import _pt_fp8_flydsl_is_default
 from ..segments.whole_graph import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
@@ -199,9 +200,6 @@ def _pt_fp8_flydsl_default(p) -> bool:
     """Match the untuned gfx950 per_Token fp8 FlyDSL pair on 256 CUs.
     A SiLU clamp overrides the 1-stage ASM choice in legacy dispatch.
     """
-    # fused_moe imports this package, so it is imported here.
-    from aiter.fused_moe import _pt_fp8_flydsl_is_default
-
     s = p.shape
     run_1stage = (
         _fmoe_1stage(p)

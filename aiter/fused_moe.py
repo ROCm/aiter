@@ -130,6 +130,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _normalize_bias_for_kernel,
     _opus_a8w4_stage1_layout_mismatch,
     _opus_stage1_inter_dim_pad,
+    _pt_fp8_flydsl_is_default,
     _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
     _stage2_runtime_uses_route_reduce,
@@ -4313,50 +4314,6 @@ def _pt_fp8_untuned_kernels(
         name1(f"128x128x256_w3{nt}"),
         name2(f"128x128x{tile_k}_atomic_bnt2"),
         128,
-    )
-
-
-def _pt_fp8_flydsl_is_default(
-    *,
-    gfx,
-    cu_num,
-    has_tuned_row,
-    run_1stage,
-    dtype,
-    q_dtype_a,
-    q_dtype_w,
-    q_type,
-    activation,
-    is_shuffled,
-    use_g1u1,
-):
-    """Whether an untuned per_Token fp8 call defaults to the FlyDSL `_pt` pair
-    instead of CK 2-stage.
-
-    gfx950 with 256 CUs only, where the pair was measured against CK, and only the
-    calls the default sends to the 2-stage path (``run_1stage`` is the default's
-    1-stage ASM choice). A tuned row keeps its route; bias and
-    stage-2 scatter raise in get_2stage_cfgs before this is asked. The pair applies
-    a runtime swiglu_limit itself and, as CK, computes padded columns in full and
-    reads w1 as separated gate / up whatever ``gate_mode`` says.
-    """
-    if gfx != "gfx950" or cu_num != 256 or has_tuned_row or run_1stage:
-        return False
-    # The caller checks tile support in _pt_fp8_require_tiles.
-    return (
-        q_type == QuantType.per_Token
-        and q_dtype_a == dtypes.fp8
-        and q_dtype_w == dtypes.fp8
-        and dtype in (dtypes.bf16, dtypes.fp16)
-        and activation
-        in (
-            ActivationType.Silu,
-            ActivationType.Swiglu,
-            ActivationType.Gelu,
-            ActivationType.GeluTanh,
-        )
-        and use_g1u1
-        and bool(is_shuffled)
     )
 
 
