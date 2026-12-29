@@ -16,6 +16,8 @@ import weakref
 import torch
 from flydsl.compiler.kernel_function import CompilationContext
 
+from aiter.jit.utils.build_targets import base_gfx_arch, is_gfx1250_family
+
 from .kernels.conv.conv3d_gfx950_utils import (
     BF16_BYTES,
     CONV_COMPILE_HINTS,
@@ -55,7 +57,8 @@ def _check_supported_arch():
 
     # get_gfx matches the tuned table / tuner stamp; strip feature suffixes.
     gfx = get_gfx().split(":", 1)[0]
-    if gfx not in SUPPORTED_GFX:
+    # gfx1250-strict keeps the gfx1250 backend's TDM and bf16 16x16x32 WMMA.
+    if base_gfx_arch(gfx) not in SUPPORTED_GFX:
         raise RuntimeError(
             f"flydsl_conv_implicit requires one of {list(SUPPORTED_GFX)}, got {gfx}. "
             f"gfx950 uses mfma_f32_16x16x32_bf16 (TILE_K={TILE_K}); "
@@ -925,7 +928,7 @@ def _conv3d_impl(
     # gfx1250: separate TDM+WMMA backend (host pre-pad, NDHWC, C aligned to 32).
     # Use the already-normalized x / pad_mode / (pt,ph,pw) so asymmetric and
     # non-zero modes that were materialized above are not padded twice.
-    if _current_gfx() == "gfx1250":
+    if is_gfx1250_family(_current_gfx()):
         from .conv3d_gfx1250 import run_conv3d_gfx1250
 
         return run_conv3d_gfx1250(
@@ -1000,37 +1003,39 @@ def _conv3d_impl(
         dyn_hw = _dyn_hw_ok(
             n, groups * _pad_channels(c_in // groups), d, h, w, k, npq, the_tile
         )
-        exe = compile_conv3d_implicit(
-            _implicit_param_from_problem(
-                n,
-                c_in,
-                d,
-                h,
-                w,
-                k,
-                kt,
-                kh,
-                kw,
-                st,
-                sh,
-                sw,
-                pt,
-                ph,
-                pw,
-                dt,
-                dh,
-                dw,
-                groups,
-                has_bias,
-                sk,
-                the_tile,
-                the_wgm,
-                out_ndhwc,
-                pad_mode,
-                dyn_hw,
-                block_rows=the_block_rows,
+        # compile_conv3d_implicit reads the XCD count of the current device.
+        with torch.cuda.device(x.device):
+            exe = compile_conv3d_implicit(
+                _implicit_param_from_problem(
+                    n,
+                    c_in,
+                    d,
+                    h,
+                    w,
+                    k,
+                    kt,
+                    kh,
+                    kw,
+                    st,
+                    sh,
+                    sw,
+                    pt,
+                    ph,
+                    pw,
+                    dt,
+                    dh,
+                    dw,
+                    groups,
+                    has_bias,
+                    sk,
+                    the_tile,
+                    the_wgm,
+                    out_ndhwc,
+                    pad_mode,
+                    dyn_hw,
+                    block_rows=the_block_rows,
+                )
             )
-        )
         _dispatch(exe, y, x_ndhwc, w_packed, bias_arg, stream=launch_stream)
         return y, sk
 
