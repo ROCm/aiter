@@ -2171,9 +2171,10 @@ void k_smooth_mean(aiter_tensor_t& out,
                    int64_t sample_rows,
                    double min_common)
 {
+    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
+    HipDeviceGuard device_guard(input.device_id);
     AITER_CHECK(get_gpu_arch() == "gfx942" || get_gpu_arch() == "gfx950",
                 "MHA v4 K smoothing requires gfx942 or gfx950");
-    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
     AITER_CHECK(input.dim() == 4 && input.stride(3) == 1,
                 "input must be BSHD with a contiguous last dimension");
     AITER_CHECK(input.dtype() == AITER_DTYPE_fp16 || input.dtype() == AITER_DTYPE_bf16,
@@ -2200,7 +2201,6 @@ void k_smooth_mean(aiter_tensor_t& out,
     const int32_t rows        = static_cast<int32_t>((sequence + row_step - 1) / row_step);
     const float min_common_sq = static_cast<float>(min_common * min_common);
 
-    HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "k_smooth_mean", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
@@ -2217,7 +2217,8 @@ void k_smooth_mean(aiter_tensor_t& out,
 }
 
 // The checks both quantize chains make of their operands (mxfp8_quant_chain_applies and
-// mxfp6_quant_chain_applies refuse what fails them); returns batch * sequence * heads.
+// mxfp6_quant_chain_applies refuse what fails them), with q's device current; returns
+// batch * sequence * heads.
 static int64_t check_quant_chain_operands(const aiter_tensor_t& q,
                                           const aiter_tensor_t& k,
                                           const aiter_tensor_t& v,
@@ -2259,6 +2260,8 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
                               double min_common,
                               double dtype_max)
 {
+    AITER_CHECK(q.is_gpu(), "q must be on a GPU");
+    HipDeviceGuard device_guard(q.device_id);
     const int64_t m64 = check_quant_chain_operands(q, k, v, sample_rows);
     AITER_CHECK(reinterpret_cast<uintptr_t>(v.data_ptr()) % 16 == 0, "v must be 16-byte aligned");
     const int64_t batch    = q.size(0);
@@ -2299,7 +2302,6 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
     const int32_t rows     = static_cast<int32_t>((sequence + row_step - 1) / row_step);
     const int32_t chunks   = static_cast<int32_t>(k_partial.size(1));
 
-    HipDeviceGuard device_guard(q.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(q.dtype(), "mha_v4_mxfp8_quant_chain", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
@@ -2364,6 +2366,8 @@ void mha_v4_mxfp6_quant_chain(aiter_tensor_t& q_out,
                               int64_t sample_rows,
                               double min_common)
 {
+    AITER_CHECK(q.is_gpu(), "q must be on a GPU");
+    HipDeviceGuard device_guard(q.device_id);
     const int64_t m64      = check_quant_chain_operands(q, k, v, sample_rows);
     const int64_t batch    = q.size(0);
     const int64_t sequence = q.size(1);
@@ -2423,7 +2427,6 @@ void mha_v4_mxfp6_quant_chain(aiter_tensor_t& q_out,
     AITER_CHECK(std::max(stats_blocks, kq_blocks) * kChainThreads < (int64_t(1) << 32),
                 "each launch must fit HSA's 32-bit count of work-items");
 
-    HipDeviceGuard device_guard(q.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(q.dtype(), "mha_v4_mxfp6_quant_chain", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;

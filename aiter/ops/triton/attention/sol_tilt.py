@@ -45,8 +45,20 @@ logger = AiterTritonLogger()
 _TILT_LOGIT_UNIT = math.log2(math.e) * 128.0 / 65535.0
 # The weights P * W are e4m3 and P reaches the e4m3 max, so |W| has to stay under about 1.
 _TILT_W_MAX = 0.5
-# Headroom under the e4m3 max for B, so its rounding cannot overflow.
-_TILT_B_HEADROOM = 400.0 / 448.0
+# Either e4m3 flavor: OCP float8_e4m3fn (gfx950) or float8_e4m3fnuz (gfx942).
+_E4M3_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
+
+def _tilt_b_headroom(dtype: torch.dtype) -> float:
+    """The fraction of an e4m3 max that B codes fill: 1.5 top-binade steps under it.
+
+    That is 400 / 448 for float8_e4m3fn and 216 / 240 for float8_e4m3fnuz.
+    """
+    info = torch.finfo(dtype)
+    step = 2.0 ** math.floor(math.log2(info.max)) * info.eps
+    return 1.0 - 1.5 * step / info.max
+
+
 # The widest KV tile any Sol row reads K scales in, whole tiles at a time, so every plane's scale
 # rows run zeroed to a multiple of this: E8M0 0 is 2^-127, while stray bytes reach inf.
 _TILT_SCALE_ROW_TILE = 128
@@ -86,30 +98,6 @@ def _factor_launch(to_bf16: bool, kv_tile: int) -> tuple[int, int]:
         return _FACTOR_FALLBACK
     entry = select_leq_config(schedules[key], kv_tile, prefix="BLOCK_N_LEQ_")
     return entry["num_warps"], entry.get("waves_per_eu", 0)
-
-
-def _backed_scale_copy(scale: torch.Tensor) -> torch.Tensor:
-    """A contiguous copy of a pooled E8M0 K scale, backed by zeroed rows past its end.
-
-    clone() would copy only the view and drop those rows, which the kernel still reads: the Sol
-    rows take the scale _TILT_SCALE_ROW_TILE rows at a time, and the MXFP4 K reader also runs the
-    producer's lookahead rows and slack past them. The backing covers both.
-    """
-    from aiter.ops.mha_v4_quant import (
-        MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
-        MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
-        block_scale_storage,
-    )
-
-    copy = block_scale_storage(
-        scale,
-        *scale.shape,
-        _TILT_SCALE_ROW_TILE,
-        lookahead_rows=MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
-        extra=MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
-    )
-    copy.copy_(scale)
-    return copy
 
 
 def _check_unit_stride(name: str, x: torch.Tensor) -> None:
@@ -236,7 +224,10 @@ def sol_jensen_cap(
     new scale (else None), and the per-block gain h in (0, 1] as applied, (batch, blocks, heads)
     fp32; scale the block's tilt by sqrt(h) to match.
     """
-    from aiter.ops.triton.attention.utils import SOL_ATTN_FP8_VAR_DIVISOR
+    from aiter.ops.triton.attention.utils import (
+        SOL_ATTN_FP8_VAR_DIVISOR,
+        _sol_attn_pad_scale_rows,
+    )
 
     batch, seqlen_q, heads, d = q.shape
     block_scaled = mean_k_var_scale is not None
@@ -283,7 +274,7 @@ def sol_jensen_cap(
 
     if block_scaled:
         per_nat = 0.5 * (softmax_scale / q_multiplier) ** 2
-        var, var_scale = mean_k_var, _backed_scale_copy(mean_k_var_scale)
+        var, var_scale = mean_k_var, _sol_attn_pad_scale_rows(mean_k_var_scale)
     else:
         per_nat = (
             0.5
@@ -422,7 +413,7 @@ def sol_tilt_factors(
         softmax_scale / kv_tile,
         _TILT_W_MAX,
         fmax,
-        _TILT_B_HEADROOM,
+        _tilt_b_headroom(k.dtype),
         BLOCK=1024,
     )
 
@@ -447,13 +438,13 @@ def _tilt_factors(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp32 (rank, batch, blocks, heads, d) a and b planes, zero past the full blocks, and their peaks.
 
-    k and v are each float8_e4m3fn, int8 or bfloat16; unless both are fp8 the kernel takes them
-    to bf16, which holds all three exactly.
+    k and v are each e4m3 (either flavor), int8 or bfloat16; unless both are one fp8
+    dtype the kernel takes them to bf16, which holds all of them exactly.
     """
     batch, seqlen_k, heads, d = k.shape
     for name, x in (("k", k), ("v", v)):
         _check_unit_stride(name, x)
-        if x.dtype not in (torch.float8_e4m3fn, torch.int8, torch.bfloat16):
+        if x.dtype not in _E4M3_DTYPES + (torch.int8, torch.bfloat16):
             raise ValueError(
                 f"the tilt's factors take fp8, int8 or bf16 {name}, got {x.dtype}"
             )
@@ -479,7 +470,7 @@ def _tilt_factors(
     if full:
         gain = block_gain if block_gain is not None else planes_a
         gain_strides = block_gain.stride() if block_gain is not None else (0, 0, 0)
-        to_bf16 = not (k.dtype == v.dtype == torch.float8_e4m3fn)
+        to_bf16 = not (k.dtype == v.dtype and k.dtype in _E4M3_DTYPES)
         num_warps, waves_per_eu = _factor_launch(to_bf16, kv_tile)
         _sol_tilt_factor_kernel[(full, heads, batch)](
             k,
@@ -585,33 +576,42 @@ def _as_descale(
 
 
 def _stack_planes(
-    plane0: torch.Tensor, planes: torch.Tensor, row_tile: int = 1
+    plane0: torch.Tensor, planes: torch.Tensor, row_tile: int = 1, tail_rows: int = 0
 ) -> tuple[torch.Tensor, int]:
     """plane0 and planes as one contiguous (1 + rank)-plane allocation: (plane 0 view, stride in bytes).
 
     With row_tile > 1 each plane is followed by zeroed rows (dim 1, BSHD) taking the last batch's
-    up to a multiple of it; plane 0's strides are contiguous either way.
+    up to a multiple of it, and the last plane by tail_rows more, for a reader that runs past its
+    last tile; plane 0's strides are contiguous either way.
 
     A kernel writes every plane: the Sol kernel reaches planes 1..rank only through the byte
     stride, so under torch.compile torch ops building them would be cut down to plane 0.
     """
     plane0 = plane0.contiguous()
     size = plane0.numel()
-    pad = (-plane0.shape[1] % row_tile) * plane0[0, 0].numel()
+    row = plane0[0, 0].numel()
+    pad = (-plane0.shape[1] % row_tile) * row
     shape = (1 + planes.shape[0], size + pad)
-    ext = plane0.new_zeros(shape) if pad else plane0.new_empty(shape)
+    stacked = shape[0] * shape[1]
+    # The kernel writes the whole allocation, tail included: handed a view of it, torch.compile
+    # gives the kernel a buffer of the view's size and drops the tail.
+    tail = tail_rows * row
+    flat = plane0.new_empty(stacked + tail)
     block = 1024
-    _sol_tilt_stack_kernel[(triton.cdiv(size, block), shape[0])](
+    grid = (triton.cdiv(max(shape[1], tail), block), shape[0] + (tail > 0))
+    _sol_tilt_stack_kernel[grid](
         plane0,
         planes.to(plane0.dtype).contiguous(),
-        ext,
+        flat,
         size,
         shape[1],
+        shape[0],
+        tail,
         BLOCK=block,
     )
     return (
-        ext.as_strided(plane0.shape, plane0.stride()),
-        ext.stride(0) * ext.element_size(),
+        flat.as_strided(plane0.shape, plane0.stride()),
+        shape[1] * flat.element_size(),
     )
 
 
@@ -705,6 +705,12 @@ def sol_tilt_planes(
 
     units = torch.empty(4, dtype=torch.float32, device=dev)
     k_codes = k_format in ("e4m3", "int8")
+    for fmt, name, x in ((k_format, "mean_k", mean_k), (v_format, "mean_v", mean_v)):
+        if fmt == "e4m3" and x.dtype not in _E4M3_DTYPES:
+            raise ValueError(f"an e4m3 plane needs an e4m3 {name}, got {x.dtype}")
+    # The code planes fill the range of the e4m3 flavor they are stored in.
+    a_fmax = torch.finfo(mean_k.dtype).max if k_format == "e4m3" else 127.0
+    b_dtype = mean_v.dtype if v_format == "e4m3" else torch.float8_e4m3fn
     _sol_tilt_unit_kernel[(1,)](
         _as_descale(q_descale, "q", dev),
         _as_descale(k_descale if not k_mx else 1.0, "k", dev),
@@ -714,8 +720,8 @@ def sol_tilt_planes(
         units,
         q_multiplier,
         softmax_scale / kv_tile,
-        127.0 if k_format == "int8" else torch.finfo(torch.float8_e4m3fn).max,
-        torch.finfo(torch.float8_e4m3fn).max * _TILT_B_HEADROOM,
+        a_fmax,
+        torch.finfo(b_dtype).max * _tilt_b_headroom(b_dtype),
         A_CODES=k_codes,
         B_CODES=v_format == "e4m3",
         BLOCK=1024,
@@ -751,10 +757,12 @@ def sol_tilt_planes(
     )
 
     if k_format == "mxfp8":
+        from aiter.ops.mha_v4_quant import MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
+
         data, scale = _e8m0_quantize(planes_a, mean_k.dtype)
         ext_k, k_stride = _stack_planes(mean_k, data)
         k_scale, k_scale_stride = _stack_planes(
-            mean_k_scale, scale, _TILT_SCALE_ROW_TILE
+            mean_k_scale, scale, _TILT_SCALE_ROW_TILE, MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
         )
     elif k_mx:
         x = torch.cat(
@@ -809,13 +817,14 @@ def sol_tilt_valu_params(
 ) -> torch.Tensor:
     """The device parameter block a code-score kernel reads its tilt from.
 
-    For the rows whose score GEMM multiplies per-tensor Q and A codes: i8fp8, and F8F6, whose FP6-P
-    V planes are block-scaled; and the packed MX rows (F6F6, F6F4, MXFP4), whose score MFMA decodes
-    Q and A itself, at unit descales. planes is sol_tilt_planes for the same descales. Dword 0 holds
-    the value GEMM's E8M0 shift as a signed byte in bits 8..15, dword 1 the f32 multiplier taking the
-    q . A product to the weight score, at most _TILT_W_MAX in magnitude, and dword 2 on the row's
-    other plane strides in bytes, at most three (the V and V-scale planes, then MXFP4's K-scale
-    planes). Pass it as sol_tilt's shift tensor.
+    For the rows whose score GEMM multiplies per-tensor Q and A codes: i8fp8, gfx942's
+    fp8, and F8F6, whose FP6-P V planes are block-scaled; and the packed MX rows (F6F6,
+    F6F4, MXFP4), whose score MFMA decodes Q and A itself, at unit descales. planes is
+    sol_tilt_planes for the same descales. Dword 0 holds the value GEMM's E8M0 shift as
+    a signed byte in bits 8..15, dword 1 the f32 multiplier taking the q . A product to
+    the weight score, at most _TILT_W_MAX in magnitude, and dword 2 on the row's other
+    plane strides in bytes, at most three (the V and V-scale planes, then MXFP4's
+    K-scale planes). Pass it as sol_tilt's shift tensor.
     """
     if len(strides) > 3:
         raise ValueError(

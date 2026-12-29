@@ -358,9 +358,7 @@ def k_smooth_mean(k: Tensor, sample_rows: int, min_common: float) -> Tensor:
     if sequence == 0 or batch * heads == 0:
         return mean.zero_()
     partial = _k_smooth_mean_partial(k, sample_rows)
-    # The develop bridge passes the current device's stream; make that K's device.
-    with torch.cuda.device(k.device):
-        _k_smooth_mean_hip(mean, partial, k, sample_rows, min_common)
+    _k_smooth_mean_hip(mean, partial, k, sample_rows, min_common)
     return mean
 
 
@@ -405,12 +403,25 @@ def block_scale_storage(
     row of a tile, plus any producer lookahead, so the final tiles read past the
     logical sequence. Keep those reads inside mapped, zeroed memory without
     changing the tensor's logical shape or strides.
+
+    The view is taken over the whole allocation rather than a slice of it: torch.compile cuts a
+    slice that is written through down to the slice's own size, dropping the slack.
     """
     storage, elements = _block_scale_buffer(
         input, batch, sequence, heads, blocks, tile_rows, lookahead_rows, extra
     )
     storage[elements:].zero_()
-    return storage[:elements].view(batch, sequence, heads, blocks)
+    return _block_scale_view(storage, batch, sequence, heads, blocks)
+
+
+def _block_scale_view(
+    storage: Tensor, batch: int, sequence: int, heads: int, blocks: int
+) -> Tensor:
+    """The logical scales at the start of block_scale_storage's allocation."""
+    return storage.as_strided(
+        (batch, sequence, heads, blocks),
+        (sequence * heads * blocks, heads * blocks, blocks, 1),
+    )
 
 
 def _block_scale_buffer(
@@ -597,7 +608,7 @@ def quantize_mxfp8_qkv(
         return q_out, q_scale, k_out, k_scale, v_out, v_scale, k_mean
     batch, sequence, heads, head_dim = q.shape
     blocks = head_dim // 32
-    q_storage, elements = _block_scale_buffer(
+    q_storage, _ = _block_scale_buffer(
         q, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
     )
     q_out = q.new_empty(q.shape, dtype=dtypes.fp8)
@@ -609,27 +620,25 @@ def quantize_mxfp8_qkv(
     v_partial = v.new_empty(
         (triton.cdiv(v.numel(), MHA_V4_PER_TENSOR_BLOCK_SIZE),), dtype=torch.float32
     )
-    # The develop bridge passes the current device's stream; make that the operands' device.
-    with torch.cuda.device(q.device):
-        _mxfp8_quant_chain_hip(
-            q_out,
-            q_storage,
-            k_out,
-            k_scale,
-            v_out,
-            v_scale,
-            k_mean,
-            _k_smooth_mean_partial(k, sample_rows),
-            v_partial,
-            q,
-            k,
-            v,
-            multiplier,
-            sample_rows,
-            min_common,
-            torch.finfo(dtypes.fp8).max,
-        )
-    q_scale = q_storage[:elements].view(batch, sequence, heads, blocks)
+    _mxfp8_quant_chain_hip(
+        q_out,
+        q_storage,
+        k_out,
+        k_scale,
+        v_out,
+        v_scale,
+        k_mean,
+        _k_smooth_mean_partial(k, sample_rows),
+        v_partial,
+        q,
+        k,
+        v,
+        multiplier,
+        sample_rows,
+        min_common,
+        torch.finfo(dtypes.fp8).max,
+    )
+    q_scale = _block_scale_view(q_storage, batch, sequence, heads, blocks)
     return q_out, q_scale, k_out, k_scale, v_out, v_scale, k_mean
 
 
@@ -1110,7 +1119,7 @@ def quantize_mxfp6_qkv(
     blocks = head_dim // 32
     tiles = mxfp6_v_tiles(sequence)
     q_out = q.new_empty((batch, sequence, heads, blocks * 24), dtype=torch.uint8)
-    q_storage, q_elements = _block_scale_buffer(
+    q_storage, _ = _block_scale_buffer(
         q, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
     )
     k_size, k_scale_size = fp6_k_raw_buffer_sizes(batch, sequence, heads)
@@ -1121,25 +1130,23 @@ def quantize_mxfp6_qkv(
     )
     v_storage, v_elements = _mxfp6_fp6_p_v_scale_buffer(v, batch, heads, tiles)
     k_mean = k.new_empty((batch, heads, head_dim), dtype=torch.float32)
-    # The develop bridge passes the current device's stream; make that the operands' device.
-    with torch.cuda.device(q.device):
-        _mxfp6_quant_chain_hip(
-            q_out,
-            q_storage,
-            k_raw,
-            k_scale_raw,
-            v_raw,
-            v_storage,
-            k_mean,
-            _k_smooth_mean_partial(k, sample_rows),
-            q,
-            k,
-            v,
-            multiplier,
-            sample_rows,
-            min_common,
-        )
-    q_scale = q_storage[:q_elements].view(batch, sequence, heads, blocks)
+    _mxfp6_quant_chain_hip(
+        q_out,
+        q_storage,
+        k_raw,
+        k_scale_raw,
+        v_raw,
+        v_storage,
+        k_mean,
+        _k_smooth_mean_partial(k, sample_rows),
+        q,
+        k,
+        v,
+        multiplier,
+        sample_rows,
+        min_common,
+    )
+    q_scale = _block_scale_view(q_storage, batch, sequence, heads, blocks)
     v_scale = v_storage[:v_elements].view(
         batch, heads, tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
     )

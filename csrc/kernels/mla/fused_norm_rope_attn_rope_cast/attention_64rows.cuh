@@ -657,6 +657,29 @@ __device__ inline auto scale_lds_bases(char* smem, const US& u_ss)
 
 // ------------------------------------------------------------------------------------ q / k / v
 
+// Load a Bytes-wide fp8 or scale fragment as dwords; assemble fragments in a dword
+// vector and bit_cast it once. Clang 24 (ROCm 10.3) puts a freeze on set_slice's
+// promoted local copies, which stops a byte-vector load from folding into a dword
+// load. If the result is used in a later basic block, every byte then takes its own
+// register and each dword is rebuilt with v_perm/v_bitop3.
+template <int Bytes, class D>
+__device__ __forceinline__ auto load_dwords(const D* ptr)
+{
+    static_assert(sizeof(D) == 1 && Bytes % 4 == 0);
+    // Global KV rows only guarantee 4-byte alignment.
+    typedef opus::vector_t<uint32_t, Bytes / 4> Words __attribute__((aligned(4), may_alias));
+    return *reinterpret_cast<const Words*>(ptr);
+}
+
+template <int Bytes, class D>
+__device__ __forceinline__ auto load_dwords(const opus::smem<D>& s, int offset)
+{
+    static_assert(sizeof(D) == 1 && Bytes % 4 == 0);
+    typedef opus::vector_t<uint32_t, Bytes / 4> Words __attribute__((may_alias));
+    return opus::vector_t<uint32_t, Bytes / 4>(
+        *reinterpret_cast<const OPUS_LDS_ADDR Words*>(s.ptr + offset));
+}
+
 template <class T, class UK>
 __device__ inline auto load_q(char* smem, const UK& u_rk, int warp_id)
 {
@@ -670,14 +693,15 @@ __device__ inline auto load_q(char* smem, const UK& u_rk, int warp_id)
     auto q_offsets = layout_to_offsets<T::VEC_KV>(u_rk);
     v_q_t<T> v_q;
     static_for<T::GEMM0_E_K>([&](auto ek) {
-        v_k_t<T> op;
+        vector_t<uint32_t, sizeof(v_k_t<T>) / 4> op;
         static_for<K_PIECES<T>>([&](auto h) {
+            constexpr int w = h.value * T::VEC_Q / 4;
             set_slice(op,
-                      load<T::VEC_Q>(s_q, q_offsets[h.value] + k_step_off<T, ek.value>),
-                      number<h.value * T::VEC_Q>{},
-                      number<(h.value + 1) * T::VEC_Q>{});
+                      load_dwords<T::VEC_Q>(s_q, q_offsets[h.value] + k_step_off<T, ek.value>),
+                      number<w>{},
+                      number<w + T::VEC_Q / 4>{});
         });
-        v_q[ek.value] = (op);
+        v_q[ek.value] = __builtin_bit_cast(v_k_t<T>, op);
     });
     return v_q;
 }
@@ -694,16 +718,17 @@ __device__ inline void load_k_step(char* smem, const UK& u_rk, VK& v_k)
     auto k_offsets = layout_to_offsets<T::VEC_KV>(u_rk);
 
     static_for<N_TILES_SUB<T>>([&](auto e2) {
-        v_k_t<T> op;
+        vector_t<uint32_t, sizeof(v_k_t<T>) / 4> op;
         static_for<K_PIECES<T>>([&](auto h) {
             constexpr int i = e2.value * K_PIECES<T> + h.value;
-            set_slice(
-                op,
-                load<T::VEC_KV>(s_k, k_offsets[i] + kv_sub_tile_off<T, ns> + k_step_off<T, ek>),
-                number<h.value * T::VEC_KV>{},
-                number<(h.value + 1) * T::VEC_KV>{});
+            constexpr int w = h.value * T::VEC_KV / 4;
+            set_slice(op,
+                      load_dwords<T::VEC_KV>(
+                          s_k, k_offsets[i] + kv_sub_tile_off<T, ns> + k_step_off<T, ek>),
+                      number<w>{},
+                      number<w + T::VEC_KV / 4>{});
         });
-        v_k[b][e2.value] = (op);
+        v_k[b][e2.value] = __builtin_bit_cast(v_k_t<T>, op);
     });
 }
 
@@ -1749,6 +1774,12 @@ struct CsrRange
 {
     int begin, end;
 };
+__device__ __forceinline__ bool empty_decode_row(const FusedNormRopeAttnRopeCastParams& a, int token)
+{
+    return a.kv_indptr_prefix[token] == a.kv_indptr_prefix[token + 1] &&
+           a.kv_indptr_extend[token] == a.kv_indptr_extend[token + 1];
+}
+
 template <class T, bool Split>
 __device__ __forceinline__ CsrRange csr_range(const FusedNormRopeAttnRopeCastParams& a,
                                               bool extend,
@@ -2423,7 +2454,7 @@ __device__ __forceinline__ void pair_reduce(const FusedNormRopeAttnRopeCastParam
 // Shared device implementation for the source-compiled kernel specializations.
 template <class Traits, bool CHECKED, bool CONTINUOUS = false, bool Split = false>
 __device__ __forceinline__ void fused_norm_rope_attn_rope_cast_fwd_impl(
-    FusedNormRopeAttnRopeCastParams kargs, char* smem, int work_token = -1)
+    FusedNormRopeAttnRopeCastParams kargs, char* smem, int work_token = -1, int partial_base = 0)
 {
     using namespace opus;
     using namespace fused_norm_rope_attn_rope_cast_fwd;
@@ -2548,7 +2579,7 @@ __device__ __forceinline__ void fused_norm_rope_attn_rope_cast_fwd_impl(
         // Store FP32 O as coalesced vectors: [register chunk][thread][4].
         // The last four floats per head hold m, l, true max and padding.
         float* partial = kargs.partial_ptr +
-                         ((int64_t(q_token_idx) * kargs.num_splits + split_index<T>()) * kargs.H +
+                         ((int64_t(q_token_idx - partial_base) * kargs.num_splits + split_index<T>()) * kargs.H +
                           h_block_start) *
                              516;
         if constexpr(T::PAIR_FUSED)
