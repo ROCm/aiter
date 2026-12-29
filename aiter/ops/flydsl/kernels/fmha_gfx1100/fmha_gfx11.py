@@ -79,6 +79,7 @@ def _get_kernel_gfx11(
     split_kv: int,
     guard_v_store: bool,
     vt_rows: int,
+    group_queries: bool,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_func_module_gfx11(
@@ -91,6 +92,7 @@ def _get_kernel_gfx11(
         num_waves=num_waves,
         block_n=block_n,
         vt_rows=vt_rows,
+        group_queries=group_queries,
         head_group=head_group,
         head_strides=head_strides,
         narrow_q=narrow_q,
@@ -196,6 +198,7 @@ def _gfx11_tuning(arch: str) -> tuple:
     split_kv partitions a single query across non-empty KV tile ranges.
     kv_padding_step groups masked KV columns into equal-cost increments.
     With equal round and tail costs, prefer the larger tile for reuse.
+    group_queries shares a workgroup across Q heads with the same K/V head.
     vt_rows sets the number of keys per transposed V write.
     guard_v_store skips redundant writes to the transposed V tile.
     allow_narrow_q permits scalar Q loads for dense, element-aligned views.
@@ -227,6 +230,7 @@ def _gfx11_tuning(arch: str) -> tuple:
         cap = row.get("max_group", 0)
         vt_rows = row.get("vt_rows", 4 if tile >= 64 else 2)
         guard = row.get("guard_v_store", False)
+        grouped = row.get("group_queries", False)
         full = row.get("full_tiles", False)
         narrow = row.get("allow_narrow_q", False)
         kv_padding_step = row.get("kv_padding_step", 0)
@@ -255,6 +259,7 @@ def _gfx11_tuning(arch: str) -> tuple:
                 "kv_padding_step",
                 "guard_v_store",
                 "vt_rows",
+                "group_queries",
             }
             or type(causal) is not bool
             or ("equal_seqlen" in row and type(equal) is not bool)
@@ -282,6 +287,8 @@ def _gfx11_tuning(arch: str) -> tuple:
             or type(vt_rows) is not int
             or vt_rows not in (2, 4, 8)
             or type(guard) is not bool
+            or type(grouped) is not bool
+            or (grouped and (causal or min_ratio < 2 or splits != 1 or cap))
             or type(narrow) is not bool
             or type(splits) is not int
             or not 1 <= splits <= 32
@@ -334,6 +341,7 @@ def _gfx11_tuning(arch: str) -> tuple:
                 kv_padding_step,
                 guard,
                 vt_rows,
+                grouped,
             )
         )
     return tuple(rules)
@@ -374,6 +382,7 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
             kv_padding_step,
             guard,
             vt_rows,
+            grouped,
         ) = rule
         if (
             dim == d
@@ -386,10 +395,19 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
             and count <= rows <= limit
         ):
             block_m = 16 * waves
-            if full and (sq % block_m or sk % tile):
+            # A grouped tile packs complete 16-row Q waves from one KV head.
+            # Round the wave count once per KV head instead of once per Q head.
+            if full and (sq % (16 if grouped else block_m) or sk % tile):
                 continue
-            blocks = -(-sq // block_m)
-            groups = batch * heads * blocks
+            if grouped:
+                query_waves = -(-sq // 16) * q_per_kv
+                blocks = -(-query_waves // waves)
+                groups = batch * kv_heads * blocks
+                padded_q = -(-(blocks * block_m) // q_per_kv)
+            else:
+                blocks = -(-sq // block_m)
+                groups = batch * heads * blocks
+                padded_q = blocks * block_m
             if groups % multiple:
                 continue
             rounded = -(-groups // quantum) * quantum
@@ -398,13 +416,13 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
                 tail = -(-padding // kv_padding_step)
                 cost = (rounded * block_m, tail, -waves, -tile)
             else:
-                cost = (rounded * block_m, blocks * block_m, -waves, tile)
+                cost = (rounded * block_m, padded_q, -waves, tile)
             if best is None or cost < best:
                 best = cost
                 group = (
                     max(g for g in range(1, cap + 1) if heads % g == 0) if cap else None
                 )
-                choice = waves, tile, group, narrow, splits, guard, vt_rows
+                choice = waves, tile, group, narrow, splits, guard, vt_rows, grouped
     return choice
 
 
@@ -566,6 +584,7 @@ def flash_attn_func_gfx11(
             )
             allow_narrow_q, split_kv, guard_v_store = False, 1, False
             vt_rows = 4 if block_n >= 64 else 2
+            group_queries = False
         else:
             (
                 num_waves,
@@ -575,6 +594,7 @@ def flash_attn_func_gfx11(
                 split_kv,
                 guard_v_store,
                 vt_rows,
+                group_queries,
             ) = tuned
         allow_bhsd = arch == "gfx1151"
         blocks = (16 * num_waves, block_n, block_n)
@@ -684,6 +704,7 @@ def flash_attn_func_gfx11(
                 split_kv=split_kv,
                 guard_v_store=guard_v_store,
                 vt_rows=vt_rows,
+                group_queries=group_queries,
             )
             exe(
                 q_c,

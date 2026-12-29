@@ -1586,6 +1586,30 @@ def test_flydsl_fmha_gfx11_bhsd_views():
 
 
 @_gfx11_only
+def test_flydsl_fmha_gfx11_grouped_query_waves():
+    """Check the final partially occupied group and every head in both batches."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("grouped query waves require gfx1151")
+    g = torch.Generator(device="cuda").manual_seed(4)
+    kw = {"generator": g, "device": "cuda", "dtype": torch.bfloat16}
+    # Seven query heads share one K/V head. A workgroup can straddle
+    # 16-row boundaries and end partway through the next set of heads.
+    q = torch.randn(2, 7, 896, 128, **kw).transpose(1, 2)
+    k = torch.randn(2, 2048, 1, 128, **kw)
+    v = torch.randn(2, 2048, 1, 128, **kw)
+    out = torch.full(q.shape, float("nan"), device=q.device, dtype=q.dtype)
+    y, lse = flydsl_flash_attn_func(q, k, v, out=out, return_lse=True)
+    assert y.data_ptr() == out.data_ptr()
+    assert torch.equal(y, flydsl_flash_attn_func(q, k, v))
+    heads = [(b, h) for b in range(2) for h in range(7)]
+    scale = 1.0 / math.sqrt(128)
+    _check_gfx11(
+        y, q, k.expand(-1, -1, 7, -1), v.expand(-1, -1, 7, -1), False, scale, heads
+    )
+    _check_lse_gfx11(lse, q, k, False, scale, heads)
+
+
+@_gfx11_only
 def test_flydsl_fmha_gfx11_padded_stride_fallback(monkeypatch):
     """Use a small byte limit to exercise both sides of the descriptor guard."""
     if get_gfx_runtime() != "gfx1151":

@@ -118,6 +118,7 @@ def build_flash_attn_func_module_gfx11(
     narrow_q=False,
     split_kv=1,
     guard_v_store=False,
+    group_queries=False,
 ):
     """Build the gfx11 Flash Attention forward kernel.
 
@@ -132,6 +133,8 @@ def build_flash_attn_func_module_gfx11(
         num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16).
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
+        group_queries: pack waves belonging to the same K/V head into one
+            block across query heads for noncausal GQA.
         guard_v_store: skip duplicate V stores when one block per thread suffices.
         double_buffer: ping-pong the K/V^T tile in LDS (one barrier per tile).
             Dropped automatically when two buffers do not fit in LDS.
@@ -177,6 +180,12 @@ def build_flash_attn_func_module_gfx11(
     if HKV < 1 or H % HKV != 0:
         raise ValueError(f"num_heads={H} must be a multiple of num_kv_heads={HKV}")
     GROUP = H // HKV  # query heads per K/V head
+    if group_queries and (
+        causal or GROUP == 1 or split_kv != 1 or head_group is not None
+    ):
+        raise ValueError(
+            "group_queries requires noncausal GQA without splits or head_group"
+        )
     if head_group is None:
         head_group = num_heads
     HEAD_GROUP = head_group if head_group >= 1 and num_heads % head_group == 0 else 1
@@ -274,19 +283,30 @@ def build_flash_attn_func_module_gfx11(
         tid = fx.thread_idx.x
         bat = fx.block_idx.z
         n_qblk = (seq_q + (BLOCK_M - 1)) // BLOCK_M
-        # Linear block id -> (head, qblk), HEAD_GROUP heads fastest. In BSHD one
-        # token row holds every head, so workgroups resident together that cover
-        # several heads of the same tokens share pages; walking one head at a time
-        # instead sweeps the whole tensor touching 2*D bytes per row, which on
-        # gfx1151 measured up to 4x slower (address translation bound) once a batch
-        # slice passed ~128 MiB.
         lin = fx.block_idx.x
-        per_group = n_qblk * HEAD_GROUP
-        grp = lin // per_group
-        rem = lin - grp * per_group
-        head = grp * HEAD_GROUP + rem % HEAD_GROUP
-        qblk = rem // HEAD_GROUP
-        wave = tid // WAVE_SIZE
+        if const_expr(group_queries):
+            # All waves share the same K/V tile. Interleave Q heads before
+            # advancing to the next 16 rows. Surplus waves address rows past
+            # seq_q, where the per-batch or per-head descriptors drop stores.
+            kv_head = lin % HKV
+            index = (lin // HKV) * num_waves + tid // WAVE_SIZE
+            head = kv_head * GROUP + index % GROUP
+            wave = index // GROUP
+            qblk = fx.Int32(0)
+        else:
+            # Linear block id -> (head, qblk), HEAD_GROUP heads fastest. In BSHD one
+            # token row holds every head, so workgroups resident together that cover
+            # several heads of the same tokens share pages; walking one head at a time
+            # instead sweeps the whole tensor touching 2*D bytes per row, which on
+            # gfx1151 measured up to 4x slower (address translation bound) once a batch
+            # slice passed ~128 MiB.
+            per_group = n_qblk * HEAD_GROUP
+            grp = lin // per_group
+            rem = lin - grp * per_group
+            head = grp * HEAD_GROUP + rem % HEAD_GROUP
+            qblk = rem // HEAD_GROUP
+            wave = tid // WAVE_SIZE
+            kv_head = head // GROUP if GROUP > 1 else head
         lane = tid % WAVE_SIZE
         l16 = lane % 16
         hh = lane // 16
@@ -318,8 +338,6 @@ def build_flash_attn_func_module_gfx11(
                 unit_stride=1,
                 num_records_bytes=slice_bytes,
             )
-
-        kv_head = head // GROUP if GROUP > 1 else head
 
         # For dense BHSD, scope each descriptor to one head. Padded tile
         # loads past its last token must not read into the next head.
@@ -627,8 +645,13 @@ def build_flash_attn_func_module_gfx11(
                 p_buf, (tid == 0).select(D, PART), stats, elem=fx.Float32, unit_elems=4
             )
             inv = fx.Float32(1.0)
-        # Recomputed rather than kept live across the main loop (VGPR pressure).
-        q_base = tok_off(qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16))
+        # Use the shared wave mapping for grouped queries. Recompute the
+        # ordinary row here to avoid keeping it live across the main loop.
+        if const_expr(group_queries):
+            q_row_fin = q_row
+        else:
+            q_row_fin = qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16)
+        q_base = tok_off(q_row_fin)
         for dc in range_constexpr(ND):
             if const_expr(dc * 16 < D):
                 o = Vec(results[2 + dc])
@@ -680,7 +703,6 @@ def build_flash_attn_func_module_gfx11(
             lse = (
                 fx.Float32(results[0]) * fx.Float32(SCALE_LOG2) + _log2(l_fin)
             ) * fx.Float32(_LN2)
-            q_row_fin = qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16)
             lse_base = buf_base_i64(LSE) + (
                 (fx.Int64(bat) * H + fx.Int64(head)) * fx.Int64(seq_q) * 4
             )
@@ -774,7 +796,11 @@ def build_flash_attn_func_module_gfx11(
             None
         ),
     ):
-        n_qblk = (seq_q + (BLOCK_M - 1)) // BLOCK_M
+        if const_expr(group_queries):
+            query_waves = ((seq_q + 15) // 16) * GROUP
+            grid_x = ((query_waves + num_waves - 1) // num_waves) * HKV
+        else:
+            grid_x = ((seq_q + (BLOCK_M - 1)) // BLOCK_M) * H
         flash_attn_func_kernel(
             Q,
             K,
@@ -794,7 +820,7 @@ def build_flash_attn_func_module_gfx11(
                 ),
             },
         ).launch(
-            grid=(n_qblk * H, split_kv, batch_size),
+            grid=(grid_x, split_kv, batch_size),
             block=(THREADS, 1, 1),
             stream=stream,
         )
