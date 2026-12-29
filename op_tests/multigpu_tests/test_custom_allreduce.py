@@ -1404,16 +1404,25 @@ def checkUpcastThrows(ca, tp, rank, dtype):
     # (16B) for an fp32 out
     x_shifted = torch.empty(numel + 1, dtype=dtype, device=x.device)[1:]
     out32_shifted = torch.empty(numel + 4, dtype=dtypes.fp32, device=x.device)[4:]
+    # an fp32 out and an inp that shares its bytes: the same start, and a view
+    # that starts at another (16B aligned) address inside it
+    big32 = torch.empty(2 * numel, dtype=dtypes.fp32, device=x.device)
+    out_shared = big32[:numel]
+    x_same = big32.view(dtype)[:numel]
+    x_inside = big32.view(dtype)[numel : 2 * numel]
     cpu_x = x.cpu()
     cpu_out = torch.empty_like(cpu_x)
     cpu_out32 = torch.empty(numel, dtype=dtypes.fp32)
     aligned = "inp must be 16B aligned and out"
     on_gpu = "inp must be on a GPU"
+    overlap = "out must not overlap inp"
     calls = [
         (lambda: aiter.lamportAllReduce(ca._ptr, x, out32_shifted, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x_shifted, out32, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x, x_shifted, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x_shifted, out, 1), aligned),
+        (lambda: aiter.lamportAllReduce(ca._ptr, x_same, out_shared, 1), overlap),
+        (lambda: aiter.lamportAllReduce(ca._ptr, x_inside, out_shared, 1), overlap),
         (lambda: forceKernel(ca, x, 2, dtypes.fp32), "runs on the one-shot"),
         (lambda: forceKernel(ca, x, 1, other), "dtype or fp32"),
         (lambda: aiter.lamportAllReduce(ca._ptr, cpu_x, cpu_out32, 1), on_gpu),

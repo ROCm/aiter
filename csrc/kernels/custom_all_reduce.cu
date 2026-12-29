@@ -131,6 +131,18 @@ void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_
        reinterpret_cast<uintptr_t>(out.data_ptr()) % (upcast ? 32 : 16) != 0)
         throw std::runtime_error(
             "lamportAllReduce: inp must be 16B aligned and out 16B, or 32B when fp32");
+    if(upcast)
+    {
+        // Each 2B input element is stored as 4B, so a block can overwrite another
+        // block's input before that block loads it: reject any shared byte, also from
+        // views that start at different addresses.
+        const auto in_begin  = reinterpret_cast<uintptr_t>(inp.data_ptr());
+        const auto out_begin = reinterpret_cast<uintptr_t>(out.data_ptr());
+        const auto in_end    = in_begin + inp.numel() * AiterDtype_element_size(inp.dtype());
+        const auto out_end   = out_begin + out.numel() * AiterDtype_element_size(out.dtype());
+        if(in_begin < out_end && out_begin < in_end)
+            throw std::runtime_error("lamportAllReduce: out must not overlap inp when upcasting");
+    }
 #define RUN_LAMPORT(T)                                                                   \
     if(upcast)                                                                           \
         fa->runLamport<T, opus::fp32_t>(stream,                                          \
