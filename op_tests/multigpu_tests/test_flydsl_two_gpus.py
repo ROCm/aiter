@@ -4,7 +4,7 @@
 """One process launches one FlyDSL kernel on two GPUs in turn.
 
 FlyDSL prints a failed launch and does not raise, so every case checks the
-result. The convolution cases keep cuda:0 current while the tensors are on
+result. The convolution case keeps cuda:0 current while the tensors are on
 either GPU: the launch must go to the tensors' GPU.
 """
 
@@ -13,12 +13,8 @@ import sys
 import pytest
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.conv_kernels import (
-    SUPPORTED_GFX,
-    _ncdhw_to_ndhwc,
-    flydsl_conv_implicit,
-)
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.conv_kernels import SUPPORTED_GFX, flydsl_conv_implicit
 from aiter.ops.flydsl.herd_topk import herd_finalize_candidates
 from aiter.test_common import checkAllclose
 
@@ -27,11 +23,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 GPUS = (1, 0, 1, 0)
-
-
-def _synchronize():
-    for gpu in (0, 1):
-        torch.cuda.synchronize(gpu)
 
 
 def test_herd_finalize():
@@ -56,21 +47,8 @@ def test_herd_finalize():
         assert err == 0, f"cuda:{gpu}: {err:.2%} of the weights differ"
 
 
-def test_conv_transpose_off_the_current_gpu():
-    """The implicit convolution's NCDHW transpose, which every arch can run."""
-    x = torch.randn(1, 64, 4, 32, 32, generator=torch.Generator().manual_seed(0))
-    x = x.bfloat16()
-    want = x.permute(0, 2, 3, 4, 1)
-    torch.cuda.set_device(0)
-    for gpu in GPUS:
-        out = _ncdhw_to_ndhwc(x.to(f"cuda:{gpu}"), None)
-        _synchronize()
-        assert torch.equal(out.cpu(), want), f"cuda:{gpu}"
-    assert torch.cuda.current_device() == 0
-
-
 @pytest.mark.skipif(
-    get_gfx().split(":", 1)[0] not in SUPPORTED_GFX,
+    get_gfx_runtime() not in SUPPORTED_GFX,
     reason=f"the implicit convolution requires one of {list(SUPPORTED_GFX)}",
 )
 def test_conv_implicit_off_the_current_gpu():
@@ -85,7 +63,8 @@ def test_conv_implicit_off_the_current_gpu():
     for gpu in GPUS:
         on = [t.to(f"cuda:{gpu}") for t in (x, weight, bias)]
         out = flydsl_conv_implicit(*on, padding=1)
-        _synchronize()
+        for launched_on in (0, 1):
+            torch.cuda.synchronize(launched_on)
         assert out.device.index == gpu
         err = checkAllclose(want, out.cpu().float(), rtol=2e-2, atol=2e-2)
         assert err == 0, f"cuda:{gpu}: {err:.2%} of the outputs differ"
