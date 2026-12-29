@@ -263,9 +263,23 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                 residual_local[None, 0])
         # The immutable tail bypasses LDS. These global readonly loads do
         # not consume the principal or residual LDS written by pending TDM.
-        fn_tail_cache = [[load_native_ps_b_tail(tail_packed, split, source_order[g],
-            lane, fragment) for g in range_constexpr(4)]
-            for fragment in range_constexpr(10)]
+        if const_expr(specialized_rows == 1024):
+            # A one-tile launch consumes each immutable FN fragment once.
+            # Bound the readonly live cache; keep the initial transfer
+            # and all original operand coordinates unchanged.
+            initial_short_fn = [[load_native_ps_b_tail(
+                tail_packed, split, source_order[g], lane, fragment)
+                for g in range_constexpr(4)]
+                for fragment in range_constexpr(3)]
+            # Unused placeholders preserve the separate tracing scopes.
+            fn_tail_cache = [[fx.Vector.filled(16, 0.0, fx.BFloat16)
+                for g in range_constexpr(4)] for fragment in range_constexpr(10)]
+        else:
+            initial_short_fn = [[fx.Vector.filled(16, 0.0, fx.BFloat16)
+                for g in range_constexpr(4)] for fragment in range_constexpr(3)]
+            fn_tail_cache = [[load_native_ps_b_tail(tail_packed, split, source_order[g],
+                lane, fragment) for g in range_constexpr(4)]
+                for fragment in range_constexpr(10)]
         tdm.tensor_wait(0)
         if const_expr(specialized_rows > 0 and specialized_rows <= max_clusters * TILE):
             # One tile per workgroup keeps the original full-memory join.
@@ -297,6 +311,10 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                     fx.gpu.barrier()
                 else:
                     _lds_only_workgroup_join()
+            if const_expr(specialized_rows == 1024):
+                # The dynamic token loop is a separate tracing scope.
+                # Initialize its mutable queue from the outer values.
+                short_fn_queue = initial_short_fn
             # Prefetch only one adjacent K fragment. Residual writes
             # use disjoint K addresses; the next inputs remain untouched.
             residual_lookahead = [_fragment16(bf16,
@@ -322,12 +340,27 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                         + local * RES_ROW_BF16 + next_k * 32
                         + next_k // 2 * 8 + half * 8, 16)
                         for g in range_constexpr(4)]
+                if const_expr(specialized_rows == 1024):
+                    short_fn_current = short_fn_queue[0]
+                    if const_expr(k + 3 < 10):
+                        # Issue the next readonly group before current
+                        # WMMA/RMS work, preserving every full operand.
+                        short_fn_next = [load_native_ps_b_tail(
+                            tail_packed, split, source_order[g], lane, k + 3)
+                            for g in range_constexpr(4)]
+                    else:
+                        # An unused register value adds no tail read.
+                        short_fn_next = short_fn_current
+                    short_fn_queue = [short_fn_queue[1], short_fn_queue[2], short_fn_next]
                 folded = fx.Vector.filled(16, 0.0, fx.Float32)
                 raw_stripes = fx.Vector.filled(4, 0.0, fx.Float32)
                 for group in range_constexpr(4):
                     destination = source_order[group]
                     b_hi, b_lo = b_main_fragments[group]
-                    b_tail = fn_tail_cache[k][group]
+                    if const_expr(specialized_rows == 1024):
+                        b_tail = short_fn_current[group]
+                    else:
+                        b_tail = fn_tail_cache[k][group]
                     # Nopost inputs are already BF16. Select the LDS address,
                     # rather than loading four streams and selecting all 16
                     # converted elements separately for every group.
@@ -422,17 +455,40 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                     # once. Nonnegative BF16 RNE is monotone (CDNA5 ISA
                     # 7.6), preserving the maximum of rounded magnitudes.
                     # maxnumf and the final floor retain all-NaN behavior.
-                    magnitudes = [fx.absf(normalized[e]) for e in range_constexpr(8)]
-                    peak0 = fx.maxnumf(fx.maxnumf(magnitudes[0], magnitudes[1]), magnitudes[2])
-                    peak1 = fx.maxnumf(fx.maxnumf(magnitudes[3], magnitudes[4]), magnitudes[5])
-                    peak2 = fx.maxnumf(magnitudes[6], magnitudes[7])
-                    peak = fx.maxnumf(fx.maxnumf(peak0, peak1), peak2)
-                    peak = peak.to(fx.BFloat16).to(fx.Float32)
-                    peak = fx.maxnumf(peak, peak.shuffle_xor(1, 32))
-                    peak = fx.maxnumf(peak, peak.shuffle_xor(2, 32))
-                    peak = fx.maxnumf(peak, fx.Float32(1e-10))
-                    bits = (peak * fx.Float32(1.0 / 448.0)).bitcast(fx.Int32)
-                    exponent = fx.min(fx.max(bits + 8388607 >> 23, fx.Int32(1)), fx.Int32(254))
+                    if const_expr(specialized_rows == 1024):
+                        # BF16 RNE preserves the nonnegative maximum. Typed
+                        # packed maxnumf keeps the native numeric-over-NaN rule.
+                        magnitudes = fx.absf(rounded)
+                        # Independent pair reductions shorten the dependency
+                        # tree without changing numeric-over-NaN selection.
+                        peak_pairs = [fx.Vector.from_elements(
+                            [magnitudes[pair * 2], magnitudes[pair * 2 + 1]],
+                            fx.BFloat16) for pair in range_constexpr(4)]
+                        peak_pair = fx.maxnumf(
+                            fx.maxnumf(peak_pairs[0], peak_pairs[1]),
+                            fx.maxnumf(peak_pairs[2], peak_pairs[3]))
+                        rounded_peak = fx.maxnumf(peak_pair[0], peak_pair[1])
+                        peak_bits = rounded_peak.bitcast(fx.Uint16).to(fx.Int32)
+                        peak_bits = (peak_bits <= fx.Int32(0x7f80)).select(peak_bits, fx.Int32(0))
+                        peak_bits = fx.max(peak_bits, peak_bits.shuffle_xor(1, 32))
+                        peak_bits = fx.max(peak_bits, peak_bits.shuffle_xor(2, 32))
+                        # The carry expression is equivalent to main's F32
+                        # amax/448 exponent, including floor 85 and infinity.
+                        finite_exponent = ((peak_bits + fx.Int32(31)) >> 7) - fx.Int32(8)
+                        exponent = (peak_bits == fx.Int32(0x7f80)).select(
+                            fx.Int32(254), fx.max(finite_exponent, fx.Int32(85)))
+                    else:
+                        magnitudes = [fx.absf(normalized[e]) for e in range_constexpr(8)]
+                        peak0 = fx.maxnumf(fx.maxnumf(magnitudes[0], magnitudes[1]), magnitudes[2])
+                        peak1 = fx.maxnumf(fx.maxnumf(magnitudes[3], magnitudes[4]), magnitudes[5])
+                        peak2 = fx.maxnumf(magnitudes[6], magnitudes[7])
+                        peak = fx.maxnumf(fx.maxnumf(peak0, peak1), peak2)
+                        peak = peak.to(fx.BFloat16).to(fx.Float32)
+                        peak = fx.maxnumf(peak, peak.shuffle_xor(1, 32))
+                        peak = fx.maxnumf(peak, peak.shuffle_xor(2, 32))
+                        peak = fx.maxnumf(peak, fx.Float32(1e-10))
+                        bits = (peak * fx.Float32(1.0 / 448.0)).bitcast(fx.Int32)
+                        exponent = fx.min(fx.max(bits + 8388607 >> 23, fx.Int32(1)), fx.Int32(254))
                     fx.add_offset(fx.get_iter(quant), offset // 4).store(_packed_mxfp8(rounded, exponent).bitcast(fx.Uint32))
                     scale_results.append((row_local, column, exponent))
                 if const_expr(specialized_rows in (1024, 3072)):
