@@ -18,6 +18,7 @@ from aiter.ops.flydsl.moe_kernels import (
     get_flydsl_kernel_params,
 )
 from aiter.ops.shuffle import shuffle_weight
+from aiter.test_common import checkAllclose
 
 _GFX950 = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -182,6 +183,20 @@ def _strided_scale(scale):
     return torch.stack((scale, torch.zeros_like(scale)), -1)[..., 0]
 
 
+def _check_elements(out, ref, msg, *, tol=1e-2, max_mismatch=0.0):
+    """Use the FP32 oracle as the reference operand of torch.isclose."""
+    got = out.float()
+    assert got.shape == ref.shape and ref.dtype == torch.float32
+    assert torch.isfinite(got).all() and torch.isfinite(ref).all(), msg
+    ratio = checkAllclose(
+        got, ref, rtol=tol, atol=tol, tol_err_ratio=max_mismatch, msg=msg
+    )
+    assert ratio <= max_mismatch, (
+        f"{msg}: {ratio:.4%} mismatches exceed {max_mismatch:.4%}, "
+        f"max absolute error {(got - ref).abs().max():.3e}"
+    )
+
+
 def _record_compile(monkeypatch, stage):
     """Observe the actual specialization while running the real kernel."""
     from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage as kernels
@@ -212,7 +227,9 @@ def _reference_stage1(
     a = a1.to(torch.float32) * a1_scale.view(-1, 1)
     w = w1.to(torch.float32) * w1_scale.view(*w1.shape[:2], 1)
     inter = w1.shape[1] // 2
-    out = torch.empty(a1.shape[0], topk_ids.shape[1], inter, device=a1.device)
+    out = torch.empty(
+        a1.shape[0], topk_ids.shape[1], inter, device=a1.device, dtype=torch.float32
+    )
     for s in range(topk_ids.shape[1]):
         y = torch.einsum("tk,tnk->tn", a, w[topk_ids[:, s].long()])
         if weights is not None:
@@ -319,23 +336,22 @@ def test_per_token_stage1_matches_reference(
             a1, a1_scale, w1, w1_scale, topk_ids, weights=weights
         )
         assert unclamped.abs().max() > 2 * ref.abs().max()
-    got = out.to(torch.float32)
-    assert torch.isfinite(got).all()
-    err = (got - ref).abs().max() / ref.abs().max()
-    assert err < 1e-2, f"max error {err:.3e} of the largest reference value"
-    cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0)
-    assert cos > 0.9999, f"cosine {cos:.6f}"
+    # Each route is rounded once on store. FP16 has three more fraction bits.
+    _check_elements(out, ref, "stage 1", tol=1e-3 if dtype == dtypes.fp16 else 1e-2)
 
 
-def _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):
-    """sum over a token's routes of routed_weight * (A2 row @ W2[expert].T), in fp32."""
+def _reference_stage2(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):
+    """FP32 sum and sum of absolute route contributions for each output element."""
     a = a2.to(torch.float32) * a2_scale.view(*a2.shape[:2], 1)
     w = w2.to(torch.float32) * w2_scale.view(*w2.shape[:2], 1)
     out = torch.zeros(a2.shape[0], w2.shape[1], dtype=torch.float32, device=a2.device)
+    magnitudes = torch.zeros_like(out)
     for s in range(a2.shape[1]):
         we = w[topk_ids[:, s].long()]  # [T, model_dim, inter_dim]
-        out += topk_weights[:, s, None] * torch.einsum("tk,tnk->tn", a[:, s], we)
-    return out
+        route = topk_weights[:, s, None] * torch.einsum("tk,tnk->tn", a[:, s], we)
+        out += route
+        magnitudes += route.abs()
+    return out, magnitudes
 
 
 @_GFX950
@@ -412,7 +428,10 @@ def test_per_token_fused_moe(monkeypatch, act, dtype, doweight):
     a2, sa = aiter.pertoken_quant(mid.to(dtype), quant_dtype=dtypes.fp8)
     live = mask[ids.long()].float()
     live[-1] = 0
-    ref = _reference(a2, sa, w2, s2, local_ids, live if doweight else weights * live)
+    ref, _ = _reference_stage2(
+        a2, sa, w2, s2, local_ids, live if doweight else weights * live
+    )
+    _check_elements(out, ref, f"fused MoE {act} {dtype}")
     got = out.float()
     diff = (ref - got).square().sum() / (ref.square() + got.square()).sum()
     assert diff < 1e-3 and not out[-1].count_nonzero()
@@ -506,14 +525,20 @@ def test_per_token_stage2_matches_reference(
         live = (encoded[..., None] == live_ids).any(-1)
         assert live[0, :2].sum() == 1 and live[0, 2:].all() and live[1].all()
         topk_weights = topk_weights * live
-    ref = _reference(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights)
-    got = out.to(torch.float32)
-    assert torch.isfinite(got).all()
-    # Atomic output accumulates in BF16. Reduction sums rounded routes in FP32.
-    err = (got - ref).abs().max() / ref.abs().max()
-    assert err < 2e-2, f"max error {err:.3e} of the largest reference value"
-    cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0)
-    assert cos > 0.9999, f"cosine {cos:.6f}"
+    ref, magnitudes = _reference_stage2(
+        a2, a2_scale, w2, w2_scale, topk_ids, topk_weights
+    )
+    # BF16 atomics round each partial sum. Reduction adds rounded routes in
+    # FP32. Allow a small fraction per slot for cancellation at either sign.
+    atomic = mode == "atomic"
+    _check_elements(
+        out, ref, f"stage 2 {mode}", max_mismatch=topk * (0.0025 if atomic else 0.001)
+    )
+    # Even a single outlier must fit the rounding budget for its own routes.
+    # This stays meaningful when their sum is close to zero.
+    bound = 1e-5 + (0.02 if atomic else 0.01) * magnitudes
+    excess = (out.float() - ref).abs() - bound
+    assert excess.max() <= 0, f"{mode} worst excess {excess.max():.3e}"
 
 
 @_GFX950
