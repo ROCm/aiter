@@ -337,11 +337,12 @@ def _assert_same_means(got, wanted):
             torch.testing.assert_close(mean, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("seqlen, block", [(937, 128), (1001, 64)])
+@pytest.mark.parametrize("seqlen, block", [(898, 128), (1001, 64)])
 def test_the_mxfp4_pools_ignore_what_lies_past_the_sequence(seqlen, block):
     """The packers leave K's bytes past seqlen unwritten; the hop repeats V's last token there.
     Another producer may leave anything there, E8M0 255 included in the scales of a V group with
-    no token before seqlen (937's last half), which a zeroed code would turn into NaN.
+    no token before seqlen, which a zeroed code would turn into NaN: at 898, the last tile's
+    whole second half, and its first half's second group, whose first group holds real tokens.
     """
     tiles = -(-seqlen // 128)
     last = seqlen - (tiles - 1) * 128
