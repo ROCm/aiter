@@ -385,6 +385,7 @@ class MegaMoEGfx1250:
         routed_scale: float = 1.0,
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
+        next_norm: tuple | None = None,
     ) -> torch.Tensor:
         """Run one MoE layer: dispatch, its expert GEMM, then combine.
 
@@ -448,10 +449,22 @@ class MegaMoEGfx1250:
         unless the recipe names one.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
+        ``next_norm``: ``(residual, weight, eps, x_out, xn_out)`` also runs the
+        layer boundary behind this MoE, ops.rmsnorm.rmsnorm2d_fwd_with_add on
+        its output: ``x_out`` receives output + residual and ``xn_out`` its
+        RMSNorm; returns ``(x_out, xn_out)``. bf16 ``[tokens, hidden]`` planes
+        and a ``[hidden]`` weight; ``x_out`` may be ``residual`` itself. The
+        megakernel does it inside its reduce, where the squares are added in
+        another order (``xn_out`` can differ in the last bit); any other path
+        launches that kernel after the combine.
         """
-        res = self._moev2(dict(locals()))
+        if next_norm is not None:
+            self._check_next_norm(hidden_states, next_norm)
+        args = dict(locals())
+        next_norm = args.pop("next_norm")
+        res = self._moev2(args)
         if res is not None:
-            return res
+            return self._apply_next_norm(res, next_norm)
         if combine_wire is not None:
             if combine_quant is not None:
                 raise ValueError("pass combine_wire or combine_quant, not both")
@@ -499,7 +512,10 @@ class MegaMoEGfx1250:
             if shared_ready is not None:
                 torch.cuda.current_stream().wait_event(shared_ready)
             ep.drop_pending_plan()
-            return mk.forward(
+            fused = next_norm
+            if next_norm is not None and not mk.fuses_norm(shared_experts):
+                fused = None
+            out = mk.forward(
                 hidden_states,
                 topk_weights,
                 topk_ids,
@@ -514,7 +530,9 @@ class MegaMoEGfx1250:
                 shared_experts=shared_experts,
                 shared_add=shared_add,
                 routed_scale=routed_scale,
+                next_norm=fused,
             )
+            return out if fused else self._apply_next_norm(out, next_norm)
         topk_weights, routed_scale = self._staged_routed_scale(
             topk_weights, routed_scale, quant_bits, post_gemm2_rms_weight
         )
@@ -584,7 +602,7 @@ class MegaMoEGfx1250:
             if post_gemm2_rms_weight is None
             else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
         )
-        return ep.combine(
+        out = ep.combine(
             batch.routing,
             quant_bits,
             expert_out,
@@ -592,6 +610,7 @@ class MegaMoEGfx1250:
             post_norm=post_norm,
             **({"routed_scale": routed_scale} if routed_scale != 1.0 else {}),
         )
+        return self._apply_next_norm(out, next_norm)
 
     __call__ = forward
 
@@ -599,6 +618,42 @@ class MegaMoEGfx1250:
         """Staged-only dispatchers need not implement megakernel selection."""
         select = getattr(self._ep, "megakernel_for", None)
         return select(bound) if select is not None else None
+
+    def _check_next_norm(self, hidden_states, next_norm) -> None:
+        residual, weight, _, x_out, xn_out = next_norm
+        for name, t, shape in (
+            ("residual", residual, hidden_states.shape),
+            ("weight", weight, hidden_states.shape[1:]),
+            ("x_out", x_out, hidden_states.shape),
+            ("xn_out", xn_out, hidden_states.shape),
+        ):
+            if (
+                t.dtype != torch.bfloat16
+                or t.shape != shape
+                or t.device != hidden_states.device
+                or not t.is_contiguous()
+                or t.data_ptr() % 16
+            ):
+                raise ValueError(
+                    f"next_norm {name} must be contiguous, 16-byte aligned bf16 "
+                    f"{tuple(shape)} on the input device"
+                )
+        if x_out.numel() and xn_out.data_ptr() in (
+            x_out.data_ptr(),
+            residual.data_ptr(),
+        ):
+            raise ValueError("next_norm xn_out cannot be x_out or the residual")
+
+    @staticmethod
+    def _apply_next_norm(out, next_norm):
+        if next_norm is None:
+            return out
+        from aiter.ops.rmsnorm import rmsnorm2d_fwd_with_add
+
+        residual, weight, eps, x_out, xn_out = next_norm
+        if out.shape[0]:
+            rmsnorm2d_fwd_with_add(xn_out, out, residual, x_out, weight, eps)
+        return x_out, xn_out
 
     def _staged_routed_scale(self, weights, scale, quant_bits, post_norm_weight):
         """Apply the scale exactly once on the staged path."""
@@ -833,6 +888,7 @@ class MegaMoEGfx1250:
         shared_experts: SharedExperts | None = None,
         shared_add: bool = False,
         routed_scale: float = 1.0,
+        next_norm_eps: float | None = None,
     ) -> None:
         """Compile the compact plan this bound needs, before any graph capture.
         ``token_count`` sizes the plan grid; the bound picks the tile.
@@ -851,6 +907,7 @@ class MegaMoEGfx1250:
         For fused FP8 shared experts pass the step's ``shared_experts`` as in
         forward, and the step's ``routed_scale`` (compiled into the megakernel).
         For an external BF16 shared output pass ``shared_add=True`` instead.
+        For steps with ``next_norm`` pass its eps as ``next_norm_eps``.
         Warm each distinct combination before capture; without any of them
         this compiles the unplaced, routed-only variant.
         """
@@ -865,6 +922,7 @@ class MegaMoEGfx1250:
             shared_experts=shared_experts,
             shared_add=shared_add,
             routed_scale=float(routed_scale),
+            next_eps=next_norm_eps,
         )
 
     def prefetch_compact_plan(
