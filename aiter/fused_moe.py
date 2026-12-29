@@ -493,9 +493,7 @@ def fused_moe(
     =================  ==========================  ==============================  ==============================
     ``quant_dtype_a``  required: ``dtypes.fp8``    optional: unset or              unset or ``dtypes.bf16``
                        (MXFP8)                     ``dtypes.fp8``
-    ``block_size_M``   unset, or the tile the      unset (any value is refused)    unset (any value is refused)
-                       mode runs: 64 up to 2,048
-                       tokens, then 128
+    ``block_size_M``   unset (values are refused)  unset (values are refused)      unset (values are refused)
     Token count        no cap enforced             capped by the shape, see below  capped by buffers, see below
     =================  ==========================  ==============================  ==============================
 
@@ -507,7 +505,9 @@ def fused_moe(
     activation dtype by token count, which would make a token's result depend on
     its batch, the caller chooses one activation dtype with ``quant_dtype_a``:
     today ``dtypes.fp8`` (MXFP8, the precision the default uses from 256
-    tokens).
+    tokens). Routes with an expert id outside ``[0, experts)`` are dropped, except
+    with the CK sort (``AITER_USE_CK_MOE_SORTING=1``), where an id above the expert
+    count can change another token's result.
 
     FP8 weights with one scale per 128x128 block (``QuantType.per_128x128`` /
     ``per_1x128``) or per output channel (``QuantType.per_Token``, PTPC),
@@ -1565,7 +1565,6 @@ def _fused_moe_impl(
             a1_scale=a1_scale,
             a2_scale=a2_scale,
             block_size_M=block_size_M,
-            tokens=M,
             model_dim=model_dim,
             inter_dim=inter_dim,
             hidden_pad=hidden_pad,
@@ -3740,7 +3739,6 @@ def _check_deterministic_supported(
     a1_scale,
     a2_scale,
     block_size_M,
-    tokens,
     model_dim,
     inter_dim,
     hidden_pad,
@@ -3800,11 +3798,12 @@ def _check_deterministic_supported(
                 "prequantized activations",
             ),
             (
-                block_size_M is not None
-                and int(block_size_M) != _deterministic_block_m(tokens),
+                # The token count picks the tile, as for FP8 weights: a value would
+                # be accepted at some token counts and refused at the others.
+                block_size_M is not None,
                 (
-                    f"block_size_M={block_size_M} "
-                    f"(uses {_deterministic_block_m(tokens)})"
+                    f"block_size_M={block_size_M} (the token count picks the "
+                    "tile; leave it unset)"
                 ),
             ),
             (
@@ -3901,8 +3900,9 @@ def _deterministic_metadata(
             kernelName=kn2,
             inter_dim_pad=intermediate_pad,
             model_dim_pad=hidden_pad,
-            # The sort leaves out dropped routes (topk_ids -1), so their rows of
-            # the per-slot output are never written; the reduction skips them.
+            # The sort leaves out dropped routes (topk_ids -1, or at or above the
+            # expert count), so their rows of the per-slot output are never written;
+            # the reduction skips them.
             skip_dropped_routes=True,
         ),
         block_m,
