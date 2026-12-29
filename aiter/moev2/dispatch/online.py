@@ -9,14 +9,14 @@ table (`AITER_CONFIGS.AITER_CONFIG_FMOE_FILE`), which the legacy tuner
 row, so the append and the tune of a key run under one lock per file for every key
 (`tune_lock`, which legacy's online tuning takes too), and a caller that waited for it
 then runs its own. The same files, lock and command as legacy, so v2 and legacy calls
-share each other's tunes. `tune` then reads that table, which `tuned_table.lookup`
-looks a key up in after the others (`tuned_table.read_online`), and `resolver` looks
-the key up again. As legacy reads the whole table, `tune` reads it before tuning too,
-under the lock, and runs no tuner for a key another process or rank already tuned into
-it; under `AITER_MOEV2_TUNED_TABLE_MODE=replace` it reads only the rows it tuned. The
-online flow on the v2 tuner is todo 7.4. That table is legacy's merge of the shipped
-tables, which a new process may rewrite: the hint names a copy for
-`AITER_MOEV2_TUNED_TABLE`.
+share each other's tunes. `tune` then reads that table, still under the lock (the
+tuner rewrites it in place), which `tuned_table.lookup` looks a key up in after the
+others (`tuned_table.read_online`), and `resolver` looks the key up again. As legacy
+reads the whole table, `tune` reads it before tuning too, under the lock, and runs no
+tuner for a key another process or rank already tuned into it; under
+`AITER_MOEV2_TUNED_TABLE_MODE=replace` it reads only the rows it tuned. The online flow
+on the v2 tuner is todo 7.4. That table is legacy's merge of the shipped tables, which
+a new process may rewrite: the hint names a copy for `AITER_MOEV2_TUNED_TABLE`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -74,14 +74,17 @@ def tune(problem) -> None:
     tuned, tuning = _tuned(), _tuning()
     whole = envs.tuned_table()[1] != "replace"
     try:
-        _run_tuner(keys, (lambda: _tuned_elsewhere(problem)) if whole else None)
         local_key = tuned_plans.key_values(problem)[
             : len(tuned_plans.LOCAL_KEY_COLUMNS)
         ]
-        with _lock:
-            rows = None if whole else {*tuned.values(), local_key}
-            tuned_table.read_online(_tune_file(), rows)
-            tuned[keys] = local_key
+
+        def read():
+            with _lock:
+                rows = None if whole else {*tuned.values(), local_key}
+                tuned_table.read_online(_tune_file(), rows)
+                tuned[keys] = local_key
+
+        _run_tuner(keys, (lambda: _tuned_elsewhere(problem)) if whole else None, read)
     finally:
         with _lock:
             tuning.pop(keys, None)
@@ -113,10 +116,11 @@ def tune_lock(untune_file) -> str:
     return os.path.join(bd_dir, f"lock_fmoe_tune_{name}")
 
 
-def _run_tuner(keys, tuned=None) -> None:
+def _run_tuner(keys, elsewhere=None, read=None) -> None:
     """Tune the key of `keys` (`MoeProblem.log_keys`) into the legacy main table under
-    `tune_lock`, unless `tuned()`, asked under the lock, finds that another process or
-    rank tuned it meanwhile."""
+    `tune_lock`, unless `elsewhere()`, asked under the lock, finds that another process
+    or rank tuned it meanwhile; then `read()` the table, still under the lock, which
+    keeps another caller's tuner from rewriting it while it is read."""
     from aiter.jit.core import AITER_CSRC_DIR, PY, mp_lock
 
     _, _, token, model_dim, inter_dim, expert, topk, activation = keys[:8]
@@ -126,9 +130,7 @@ def _run_tuner(keys, tuned=None) -> None:
     untune_file = os.path.join(config_path, "untuned_fmoe.csv")
     profile_file = os.path.join(config_path, "profile_fmoe.csv")
 
-    def MainFunc():
-        if tuned is not None and tuned():
-            return
+    def tune_key():
         with open(untune_file, "a") as f:
             if os.path.getsize(untune_file) == 0:
                 f.write(_UNTUNED_HEADER)
@@ -143,6 +145,12 @@ def _run_tuner(keys, tuned=None) -> None:
             f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py "
             f"-i {untune_file} -o {tune_file} -o2 {profile_file} --last"
         )
+
+    def MainFunc():
+        if elsewhere is None or not elsewhere():
+            tune_key()
+        if read is not None:
+            read()
 
     def FinalFunc():
         logger.info(

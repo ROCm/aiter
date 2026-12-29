@@ -4717,9 +4717,11 @@ def get_2stage_cfgs(
     row_keys = keys
 
     def MainFunc():
-        # Under the lock: another caller may have tuned the key meanwhile.
-        if _lookup_cfg(get_cfg_2stages(tune_file))[0] is not None:
-            return
+        # Under the lock: another caller may have tuned the key meanwhile, and another
+        # caller's tuner may rewrite the table once it is released.
+        table = get_cfg_2stages(tune_file)
+        if _lookup_cfg(table)[0] is not None:
+            return table
         with open(untune_file, "a") as f:
             if os.path.getsize(untune_file) == 0:
                 f.write(
@@ -4733,6 +4735,7 @@ def get_2stage_cfgs(
         os.system(  # nosec B605
             f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
         )
+        return get_cfg_2stages(tune_file)
 
     def FinalFunc():
         logger.info(
@@ -4876,13 +4879,12 @@ def get_2stage_cfgs(
     ):
         from aiter.moev2.dispatch.online import tune_lock
 
-        mp_lock(
+        cfg_2stages = mp_lock(
             tune_lock(untune_file),
             MainFunc=MainFunc,
             FinalFunc=FinalFunc,
             build_after_wait=True,
         )
-        cfg_2stages = get_cfg_2stages(tune_file)
         cfg, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")

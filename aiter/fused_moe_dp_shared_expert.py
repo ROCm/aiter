@@ -454,9 +454,11 @@ def get_2stage_cfgs(
     )
 
     def MainFunc():
-        # Under the lock: another caller may have tuned the key meanwhile.
-        if get_cfg_2stages(tune_file).get(keys) is not None:
-            return
+        # Under the lock: another caller may have tuned the key meanwhile, and another
+        # caller's tuner may rewrite the table once it is released.
+        table = get_cfg_2stages(tune_file)
+        if table.get(keys) is not None:
+            return table
         with open(untune_file, "a") as f:
             q_dtype_ws = q_dtype_w if q_dtype_w != torch.uint32 else "torch.int4"
             f.write(
@@ -480,6 +482,7 @@ def get_2stage_cfgs(
             ],
             check=False,
         )
+        return get_cfg_2stages(tune_file)
 
     def FinalFunc():
         logger.info("\033[0m")
@@ -488,13 +491,12 @@ def get_2stage_cfgs(
     if cfg is None and os.environ.get("AITER_ONLINE_TUNE", "0") == "1":
         from aiter.moev2.dispatch.online import tune_lock
 
-        mp_lock(
+        cfg_2stages = mp_lock(
             tune_lock(untune_file),
             MainFunc=MainFunc,
             FinalFunc=FinalFunc,
             build_after_wait=True,
         )
-        cfg_2stages = get_cfg_2stages(tune_file)
         cfg = cfg_2stages.get(keys, None)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")

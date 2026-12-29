@@ -596,10 +596,10 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
     """AITER_ONLINE_TUNE=1, a key without a row: v2 appends it to `untuned_fmoe.csv`
     beside the main table and runs the legacy tuner on it under the lock legacy takes
     (`online.tune_lock` of that file, and each waiter then runs its own tune), with
-    legacy's files and command, then runs the row the tuner added, as legacy does (todo
-    1.3). Outside replace mode v2 reads the whole table, as legacy does, so a key
-    another process tuned runs without tuning again. The tuner launch (`os.system`) is
-    faked: it appends the row."""
+    legacy's files and command, then reads the table under that lock and runs the row
+    the tuner added, as legacy does (todo 1.3). Outside replace mode v2 reads the whole
+    table, as legacy does, so a key another process tuned runs without tuning again.
+    The tuner launch (`os.system`) is faked: it appends the row."""
     from moe_dispatch import arch_sim, record
     from moe_dispatch.differential import captured_logs
 
@@ -632,7 +632,7 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
             "AITER_CONFIG_FMOE_FILE",
             property(lambda self: str(tune_file)),
         )
-        commands, locks = [], []
+        commands, locks, held = [], [], []
 
         def tuner(command):
             commands.append(command.replace(str(folder), "<dir>"))
@@ -645,6 +645,13 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
             locks.append((shared, funcs.get("build_after_wait")))
             return real_lock(str(folder / "lock"), **funcs)
 
+        real_read = tuned_table.read_online
+
+        def read_online(path, keys):
+            held.append((folder / "lock").exists())
+            return real_read(path, keys)
+
+        monkeypatch.setattr(tuned_table, "read_online", read_online)
         monkeypatch.setattr(online.os, "system", tuner)
         monkeypatch.setattr(jit_core, "mp_lock", mp_lock)
         monkeypatch.setattr(legacy, "mp_lock", mp_lock)
@@ -659,6 +666,10 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
         untuned = (folder / "untuned_fmoe.csv").read_text()
         hint = [m for _, m in logs if "[Hint]" in m]
         logs = [line for line in logs if "[Hint]" not in line[1]]
+        if side == "v2":
+            # Every read of the table runs under the tune lock, which a tuner holds
+            # while it rewrites the file.
+            assert held and all(held)
         return (record.normalize(got), logs, commands, locks, untuned), hint
 
     monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
@@ -732,10 +743,11 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
     started, release = threading.Event(), threading.Event()
     runs, reads, seen = [], [], []
 
-    def run_tuner(keys, tuned):
+    def run_tuner(keys, elsewhere, read):
         runs.append(keys)
         started.set()
         assert release.wait(10)
+        read()
 
     monkeypatch.setattr(online, "_run_tuner", run_tuner)
     monkeypatch.setattr(online, "_tune_file", lambda: "/tuned_fmoe.csv")
@@ -772,7 +784,7 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
         online.tune(problem(64))
         assert len(runs) == 1
 
-        def failing(keys, tuned):
+        def failing(keys, elsewhere, read):
             runs.append(keys)
             raise RuntimeError("the tuner failed")
 
