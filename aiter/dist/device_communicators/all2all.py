@@ -109,8 +109,11 @@ class _FlyDSLMoriCallSurface:
 
     ``dispatch`` / ``combine`` take mori's arguments; the launch-geometry
     keywords are accepted and ignored (the FlyDSL op picks its geometry from
-    its tuned rows by token count, capped at the device's CU count). Other
-    attributes are the FlyDSL op's.
+    its tuned rows by token count, capped at the device's CU count).
+    ``combine``'s ``weights``, when given, are laid out as in mori's intra-node
+    combine: one row per received row (the ``[effective_max_recv, topk]``
+    layout ``dispatch`` returns them in), not the caller's own routing rows;
+    ATOM passes ``None``. Other attributes are the FlyDSL op's.
     """
 
     def __init__(self, op):

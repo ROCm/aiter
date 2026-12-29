@@ -37,7 +37,10 @@ Each rank builds the EP group with ``aiter.init_dist_env`` and asks the
   declines scale rows that are not whole 4-byte words (gpt-oss MXFP4 rows:
   90 B of e8m0 scales).
 
-    python op_tests/multigpu_tests/test_mori_all2all_flydsl_handles.py [--world 8]
+    python op_tests/multigpu_tests/test_mori_all2all_flydsl_handles.py [--world 8 | --full]
+
+The default run takes one world size (the largest of 2, 4, 8 that the visible
+GPUs allow, at most 8 on gfx9) in one process group; ``--full`` runs every one.
 """
 
 import argparse
@@ -223,7 +226,7 @@ def _case_scales(manager, rank, world, dev, failures, has_mori):
         )
         try:
             got, n, scales, res = _round_trip(fly, x, w, ids, epr, rank, launch)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - any raise is a test failure
             failures.append(f"{tag}: FlyDSL dispatch/combine raised {e!r}")
             dist.barrier(group=manager.cpu_group)
             continue
@@ -544,12 +547,12 @@ def _worker(rank, world, port, cases, result_q):
                     _case_agreement(manager, rank, world, dev, failures, counter)
                 elif case == "geometry":
                     _case_geometry(manager, rank, world, dev, failures)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - record it, run the next case
                 failures.append(f"rank{rank} {case}: {type(e).__name__}: {e}")
         torch.cuda.synchronize()
         try:
             aiter.destroy_dist_env()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - any teardown failure is a failure
             failures.append(f"rank{rank} destroy_dist_env: {type(e).__name__}: {e}")
         else:
             # Everything mapped since init, the FlyDSL heap the lifetime case
@@ -560,7 +563,7 @@ def _worker(rank, world, port, cases, result_q):
                     f"rank{rank} destroy_dist_env: {len(left_o)} peer mappings "
                     f"open, {len(left_a)} allocations not freed"
                 )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - a worker reports any failure to the parent
         failures.append(f"rank{rank}: {type(e).__name__}: {e}")
     result_q.put((rank, failures))
 
@@ -569,6 +572,7 @@ def run(world=None, cases=CASES, timeout=900):
     from aiter.dist.device_communicators.all2all import has_mori
     from aiter.dist.utils import get_open_port
     from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.test_common import multigpu_default_tp
 
     gfx = get_gfx_runtime()
     if gfx not in ("gfx942", "gfx950"):
@@ -578,7 +582,7 @@ def run(world=None, cases=CASES, timeout=900):
         print("skip: MoriAll2AllManager needs mori installed")
         return True
     n_dev = torch.cuda.device_count()
-    world = min(8, n_dev) if world is None else world
+    world = multigpu_default_tp(gfx, n_dev) if world is None else world
     if world < 2 or world > min(8, n_dev):
         print(f"skip: world {world} needs 2..8 GPUs, have {n_dev}")
         return True
@@ -629,11 +633,33 @@ def test_mori_all2all_flydsl_handles():
     assert run()
 
 
-if __name__ == "__main__":
+def _parser():
+    from aiter.test_common import add_multigpu_args
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--world", type=int, default=None)
+    # -t/--tp (--world is the earlier spelling) and --full, read with
+    # resolve_multigpu_args.
+    add_multigpu_args(
+        ap, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("-t", "--tp", "--world")
+    )
     ap.add_argument("--cases", type=str, default=",".join(CASES))
     ap.add_argument("--timeout", type=int, default=900)
-    a = ap.parse_args()
-    ok = run(world=a.world, cases=a.cases.split(","), timeout=a.timeout)
-    sys.exit(0 if ok else 1)
+    return ap
+
+
+def main():
+    from aiter.test_common import resolve_multigpu_args
+
+    a = _parser().parse_args()
+    worlds, _ = resolve_multigpu_args(a)
+    if not worlds:
+        print("skip: needs at least 2 GPUs")
+        return 0
+    ok = True
+    for world in worlds:
+        ok = run(world=world, cases=a.cases.split(","), timeout=a.timeout) and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

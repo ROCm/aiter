@@ -9,19 +9,25 @@ op rejects, an unsupported arch, ``backend="mori"``) builds a mori handle after 
 The FlyDSL decision is the op's own static config check, the op accepts
 mori's ``dispatch(x, w, None, ids)`` on a handle configured with scales, and
 the manager keeps its FlyDSL ops until ``destroy()``. Also the launch
-geometry the op picks on a device with fewer CUs, and the one combine key the
-fused-combine preload and launch share.
+geometry the op picks on a device with fewer CUs, the one combine key the
+preload and the launch share, and the wiring that initialises mori's shmem heap
+over the EP group before anything reads its PE.
+
+flydsl is a pinned requirement of aiter: a build without it fails this file
+(the import below) rather than skipping it.
 
     python -m pytest -q op_tests/flydsl_tests/test_mori_all2all_flydsl_routing.py
 """
 
 import gc
+import importlib
 import itertools
+import sys
+import types
 
+import flydsl  # noqa: F401 - required: a missing flydsl must fail here, not skip
 import pytest
 import torch
-
-pytest.importorskip("flydsl")
 
 from aiter.dist.device_communicators import all2all
 from aiter.dist.device_communicators.base_device_communicator import (
@@ -171,6 +177,15 @@ def test_unsupported_arch_uses_mori(manager, monkeypatch):
     assert _impl(m) == "mori"
 
 
+def test_missing_flydsl_uses_mori(manager, monkeypatch):
+    """Without the flydsl module the gate declines (mori handle) instead of
+    importing the op module, which imports flydsl at its top level."""
+    m, calls = manager
+    monkeypatch.setattr(all2all, "_has_module", lambda name: name != "flydsl")
+    assert _impl(m) == "mori"
+    assert calls["shmem"] == 1
+
+
 def test_bad_backend_rejected(manager):
     m, _ = manager
     with pytest.raises(ValueError, match="backend"):
@@ -303,6 +318,129 @@ def test_flydsl_ops_live_until_destroy(monkeypatch):
     assert _FakeOp.closed == 2
     assert m.get_handle(dict(BASE))._op is not op
     assert _FakeOp.built == 3
+
+
+def _fake_mori(monkeypatch, calls):
+    """A mori whose shmem heap records what is called, with the module's heap
+    state (registered group, initialised flag) reset for the test."""
+    shmem = types.ModuleType("mori.shmem")
+    shmem.shmem_mype = lambda: calls.append("mype") or 1
+    shmem.shmem_npes = lambda: calls.append("npes") or 2
+    shmem.shmem_torch_process_group_init = lambda name: calls.append(("init", name))
+    shmem.mori_shmem_create_tensor = lambda *a, **k: calls.append("create")
+    mori = types.ModuleType("mori")
+    mori.shmem = shmem
+    monkeypatch.setitem(sys.modules, "mori", mori)
+    monkeypatch.setitem(sys.modules, "mori.shmem", shmem)
+    monkeypatch.setattr(
+        torch._C._distributed_c10d,
+        "_register_process_group",
+        lambda name, group: calls.append(("register", name, group)),
+    )
+    monkeypatch.setattr(all2all, "_is_gfx125x", lambda: False)
+    monkeypatch.setattr(all2all, "_MORI_SHMEM_GROUP", None)
+    monkeypatch.setattr(all2all, "_MORI_SHMEM_READY", False)
+
+
+def _stub_manager_base(monkeypatch):
+    """EP managers without a process group: the base class only records it."""
+
+    def init(self, cpu_group):
+        self.cpu_group = cpu_group
+        self.internode = False
+
+    monkeypatch.setattr(all2all.All2AllManagerBase, "__init__", init)
+
+
+@pytest.mark.parametrize(
+    "manager_cls", [all2all.MoriAll2AllManager, all2all.FlyDSLAll2AllManager]
+)
+def test_ep_managers_register_their_group_for_mori_shmem(monkeypatch, manager_cls):
+    """Both EP managers register their CPU group (the FlyDSL one only when mori
+    is installed) for ``ensure_mori_shmem``, and registering initialises
+    nothing: a process whose handles all go to FlyDSL never starts the heap."""
+    calls = []
+    _fake_mori(monkeypatch, calls)
+    _stub_manager_base(monkeypatch)
+    monkeypatch.setattr(all2all, "_has_module", lambda name: True)
+    manager_cls("ep group")
+    assert all2all._MORI_SHMEM_GROUP == "ep group"
+    assert calls == []
+
+    if manager_cls is all2all.FlyDSLAll2AllManager:
+        monkeypatch.setattr(all2all, "_MORI_SHMEM_GROUP", None)
+        monkeypatch.setattr(all2all, "_has_module", lambda name: name != "mori")
+        manager_cls("ep group")
+        assert all2all._MORI_SHMEM_GROUP is None
+
+
+def test_mori_heap_is_initialised_over_the_registered_group_before_its_pe_is_read(
+    monkeypatch,
+):
+    """A FlyDSL EP manager registers the group; the first thing that reads
+    mori's PE (the MoRI symmetric heap) then initialises the heap over it, once."""
+    from aiter.ops.flydsl import communication_ops_host_utils as heaps
+
+    calls = []
+    _fake_mori(monkeypatch, calls)
+    _stub_manager_base(monkeypatch)
+    monkeypatch.setattr(all2all, "_has_module", lambda name: True)
+    all2all.FlyDSLAll2AllManager("ep group")
+
+    heaps.MoriSymmetricHeap(rank=1, world_size=2, device="cpu", group=None)
+    assert calls[:3] == [("register", "mori", "ep group"), ("init", "mori"), "mype"]
+    heaps.MoriSymmetricHeap(rank=1, world_size=2, device="cpu", group=None)
+    assert calls.count(("init", "mori")) == 1
+
+
+def test_attention_output_a2a_initialises_mori_before_reading_its_pe(monkeypatch):
+    """The attention-output all-to-all keeps its buffers on mori's heap: it
+    initialises the heap over the registered EP group before it reads the PE
+    (here a PE that differs from the op's rank, so construction ends there)."""
+    package, name = "aiter.ops.flydsl", "attention_output_a2a_intranode"
+    calls = []
+    _fake_mori(monkeypatch, calls)
+    _stub_manager_base(monkeypatch)
+    monkeypatch.setattr(all2all, "_has_module", lambda name: True)
+    all2all.FlyDSLAll2AllManager("ep group")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: types.SimpleNamespace(gcnArchName="gfx950:sramecc+:xnack-"),
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    # The kernel modules it imports pull in Triton, which needs a GPU driver to
+    # import; the constructor builds nothing from them before its PE check.
+    for kernel, names in (
+        ("attention_a2a_intranode_kernel", ("make_attention_a2a_reuse_jit",)),
+        (
+            "attention_output_a2a_intranode_kernel",
+            (
+                "make_attention_output_a2a_jit",
+                "make_attention_output_packed_copy_jit",
+                "mxfp6_pack_extents",
+            ),
+        ),
+    ):
+        stub = types.ModuleType(kernel)
+        for attr in names:
+            setattr(stub, attr, None)
+        monkeypatch.setitem(sys.modules, f"{package}.kernels.{kernel}", stub)
+    # The module binds mori's shmem when it is imported: import it with the
+    # fake one, and leave neither it nor the fake behind.
+    monkeypatch.delitem(sys.modules, f"{package}.{name}", raising=False)
+    monkeypatch.setattr(sys.modules[package], name, None, raising=False)
+    try:
+        attention = importlib.import_module(f"{package}.{name}")
+        group = types.SimpleNamespace(size=lambda: 2)
+        with pytest.raises(ValueError, match="MoRI PE/npes"):
+            attention.AttentionOutputA2AIntraNodeOp(
+                rank=0, world_size=2, shape=(1, 8, 4, 128), group=group
+            )
+    finally:
+        sys.modules.pop(f"{package}.{name}", None)
+    assert calls[:3] == [("register", "mori", "ep group"), ("init", "mori"), "mype"]
 
 
 def test_mori_symmetric_heap_initialises_mori_first(monkeypatch):
@@ -447,6 +585,92 @@ def test_combine_launches_the_preloaded_variant(monkeypatch):
         op.combine(x, None, None, cur_tok=16)
     # the live calls launched the preloaded key, and nothing else compiled
     assert launches == preloads * 2 and len(preloads) == 1
+
+
+class _RecordingOp:
+    """Stand-in op that records what ``combine`` receives."""
+
+    def __init__(self):
+        self.calls = []
+
+    def combine(self, input, weights, indices):
+        self.calls.append((input, weights, indices))
+        return "combined"
+
+
+def test_mori_call_surface_forwards_combine_weights():
+    """The handle hands ``combine``'s arguments to the op as they are: the
+    weights are indexed by received row, as in mori's intra-node combine, so
+    there is nothing to remap, and ``weights=None`` (what ATOM passes) stays
+    ``None``."""
+    op = _RecordingOp()
+    handle = all2all._FlyDSLMoriCallSurface(op)
+    x = torch.zeros(4, 8)
+    ids = torch.zeros(4, 6, dtype=torch.int32)
+    w = torch.zeros(32, 6)
+    assert handle.combine(x, None, ids, block_num=64, warp_per_block=16) == "combined"
+    assert handle.combine(x, w, ids) == "combined"
+    without_weights, with_weights = op.calls
+    assert [a is b for a, b in zip(without_weights, (x, None, ids))] == [True] * 3
+    assert [a is b for a, b in zip(with_weights, (x, w, ids))] == [True] * 3
+
+
+def test_combine_weights_must_cover_every_receive_slot(monkeypatch):
+    """The combine kernel reads weights row i for the i-th received row, up to
+    the receive-slot count, so a tensor with fewer rows (a caller's own
+    [tokens, topk] routing rows, say) is refused instead of read out of
+    bounds."""
+    op = _bare_op(monkeypatch, combine_dtype=torch.bfloat16)
+    op._check_tensor_device = lambda name, t: None  # CPU tensors stand in
+    cfg = op.cfg
+    slots, k = cfg.effective_max_recv, cfg.num_experts_per_token
+    x = torch.zeros(5, cfg.combine_token_view_dim, dtype=torch.bfloat16)
+    ids = torch.zeros(5, k, dtype=torch.int32)
+
+    op._check_combine_inputs(x, None, ids, None)
+    op._check_combine_inputs(x, torch.zeros(slots, k), ids, None)  # dispatch()'s
+    with pytest.raises(ValueError, match="receive slots"):
+        op._check_combine_inputs(x, torch.zeros(5, k), ids, None)
+    with pytest.raises(ValueError, match="receive slots"):
+        op._check_combine_inputs(x, torch.zeros(slots - 1, k), ids, None)
+    with pytest.raises(ValueError, match="effective_max_recv"):
+        op._check_combine_inputs(x, torch.zeros(slots, k + 1), ids, None)
+
+
+class _HeapBuilt(Exception):
+    """Raised by a stand-in heap factory: the op got past its group checks."""
+
+
+@pytest.mark.parametrize("group_rank, group_size", [(1, 8), (0, 4)])
+def test_op_refuses_a_group_of_another_rank_or_size(
+    monkeypatch, group_rank, group_size
+):
+    """The op's rank and world size must be its group's: a mismatch is refused
+    before any buffer is allocated, a matching group goes on to the heap."""
+    cfg = op_mod.FlyDSLDispatchCombineConfig(
+        rank=0,
+        world_size=8,
+        hidden_dim=2048,
+        max_num_inp_token_per_rank=64,
+        num_experts_per_rank=4,
+        num_experts_per_token=4,
+    )
+
+    def no_heap(*args, **kwargs):
+        raise _HeapBuilt
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(op_mod, "get_rocm_arch", lambda: "gfx950")
+    monkeypatch.setattr(op_mod, "_make_heap", no_heap)
+    monkeypatch.setattr(op_mod.dist, "get_rank", lambda group=None: group_rank)
+    monkeypatch.setattr(op_mod.dist, "get_world_size", lambda group=None: group_size)
+    with pytest.raises(ValueError, match="group rank/size"):
+        op_mod.FlyDSLDispatchCombineIntraNodeOp(cfg, group=object())
+
+    monkeypatch.setattr(op_mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(op_mod.dist, "get_world_size", lambda group=None: 8)
+    with pytest.raises(_HeapBuilt):
+        op_mod.FlyDSLDispatchCombineIntraNodeOp(cfg, group=object())
 
 
 @pytest.mark.parametrize("shared", ["gm_payload_arena", "combine_input"])

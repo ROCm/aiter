@@ -440,7 +440,7 @@ def _publish_heap(heap, error=None):
     if error is None:
         try:
             torch.cuda.synchronize(heap.device)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - a failed sync is this rank's vote
             error = exc
     heap.publish(error)
 
@@ -1569,8 +1569,17 @@ class FlyDSLDispatchCombineIntraNodeOp:
             self._check_tensor_device("weights", weights)
             if weights.dim() != 2 or weights.shape[1] != cfg.num_experts_per_token:
                 raise ValueError(
-                    f"combine weights must be (max_recv, {cfg.num_experts_per_token}), "
-                    f"got shape {tuple(weights.shape)}"
+                    f"combine weights must be (effective_max_recv, "
+                    f"{cfg.num_experts_per_token}), got shape {tuple(weights.shape)}"
+                )
+            # The kernel reads row i for the i-th received row, so the tensor
+            # must cover every receive slot (dispatch() returns exactly that).
+            if weights.shape[0] < cfg.effective_max_recv:
+                raise ValueError(
+                    f"combine weights have {weights.shape[0]} rows, fewer than the "
+                    f"{cfg.effective_max_recv} receive slots; they are indexed by "
+                    "received row (the layout dispatch() returns), not by source "
+                    "token"
                 )
             if weights.dtype != torch.float32:
                 raise ValueError(
@@ -1817,7 +1826,10 @@ class FlyDSLDispatchCombineIntraNodeOp:
         (the returned weights view is then not written), which is what callers
         that only need the token sum (e.g. ATOM, mori-style
         ``combine(x, None, ids)``) want. With ``enable_std_moe`` the weights
-        are always combined, read from the dispatch output when ``None``."""
+        are always combined, read from the dispatch output when ``None``.
+        Given weights are indexed by received row, like ``dispatch()``'s
+        returned weights: ``(effective_max_recv, k)``, not the caller's
+        per-token routing rows."""
         return self._launch_combine(
             input,
             weights,

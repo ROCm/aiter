@@ -28,7 +28,10 @@ combines bf16 rows that are a function of what it received. Variants:
 Routings: random, all tokens to one rank, one rank receiving nothing, all
 top-k slots on one rank, masked (-1) slots, ranks with no tokens.
 
-    python op_tests/multigpu_tests/test_flydsl_ep_intranode.py [--world 8]
+    python op_tests/multigpu_tests/test_flydsl_ep_intranode.py [--world 8 | --full]
+
+The default run takes one world size (the largest of 2, 4, 8 that the visible
+GPUs allow, at most 8 on gfx9) in one process group; ``--full`` runs every one.
 """
 
 import argparse
@@ -322,7 +325,7 @@ def _worker(
             # variant's graph capture.
             op = out = out_g = res = res_g = n_g = src_g = combine = None
             gc.collect()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - a worker reports any failure to the parent
         failures.append(f"rank{rank}: {type(e).__name__}: {e}")
     result_q.put((rank, failures))
     dist.barrier(group=group)
@@ -340,13 +343,14 @@ def run(
 ):
     from aiter.dist.utils import get_open_port
     from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.test_common import multigpu_default_tp
 
     gfx = get_gfx_runtime()
     if gfx not in ("gfx942", "gfx950"):
         print(f"skip: FlyDSL intra-node EP kernels target gfx942/gfx950, not {gfx}")
         return True
     n_dev = torch.cuda.device_count()
-    world = min(8, n_dev) if world is None else world
+    world = multigpu_default_tp(gfx, n_dev) if world is None else world
     if world < 2 or world > min(8, n_dev):
         print(f"skip: world {world} needs 2..8 GPUs, have {n_dev}")
         return True
@@ -396,9 +400,15 @@ def test_flydsl_ep_intranode():
     assert run()
 
 
-if __name__ == "__main__":
+def _parser():
+    from aiter.test_common import add_multigpu_args
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--world", type=int, default=None)
+    # -t/--tp (--world is the earlier spelling) and --full, read with
+    # resolve_multigpu_args.
+    add_multigpu_args(
+        ap, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("-t", "--tp", "--world")
+    )
     ap.add_argument("--tokens", type=str, default=None, help="e.g. 1,32,192")
     ap.add_argument("--routings", type=str, default=",".join(ROUTINGS))
     ap.add_argument("--replays", type=int, default=3)
@@ -409,13 +419,32 @@ if __name__ == "__main__":
         default=0,
         help="run EP rank r on GPU (r + shift) %% world",
     )
-    a = ap.parse_args()
-    ok = run(
-        world=a.world,
-        tokens=[int(t) for t in a.tokens.split(",")] if a.tokens else None,
-        routings=a.routings.split(","),
-        replays=a.replays,
-        device_shift=a.device_shift,
-        variants=a.variants.split(","),
-    )
-    sys.exit(0 if ok else 1)
+    return ap
+
+
+def main():
+    from aiter.test_common import resolve_multigpu_args
+
+    a = _parser().parse_args()
+    worlds, _ = resolve_multigpu_args(a)
+    if not worlds:
+        print("skip: needs at least 2 GPUs")
+        return 0
+    ok = True
+    for world in worlds:
+        ok = (
+            run(
+                world=world,
+                tokens=[int(t) for t in a.tokens.split(",")] if a.tokens else None,
+                routings=a.routings.split(","),
+                replays=a.replays,
+                device_shift=a.device_shift,
+                variants=a.variants.split(","),
+            )
+            and ok
+        )
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
