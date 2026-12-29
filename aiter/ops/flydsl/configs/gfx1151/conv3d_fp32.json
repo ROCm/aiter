@@ -1,17 +1,22 @@
 {
   "1x3x128x256x256x1": {"nx": 8, "nk": 4, "threads": 128, "lanes": 32},
-  "1x128x128x256x256x1": {"nx": 8, "nk": 8, "threads": 64, "lanes": 32},
+  "1x128x128x256x256x1": {"nx": 16, "nk": 4, "threads": 256, "lanes": 32},
   "1x128x128x128x128x2": {"nx": 8, "nk": 8, "threads": 256, "lanes": 32},
-  "1x128x256x128x128x1": {"nx": 8, "nk": 8, "threads": 128, "lanes": 32},
-  "1x256x256x128x128x1": {"nx": 8, "nk": 8, "threads": 128, "lanes": 32},
+  "1x128x256x128x128x1": {"nx": 16, "nk": 4, "threads": 256, "lanes": 32},
+  "1x256x256x128x128x1": {"nx": 16, "nk": 4, "threads": 256, "lanes": 32},
   "1x256x256x64x64x2": {"nx": 8, "nk": 8, "threads": 64, "lanes": 32},
   "1x256x256x64x64x1": {"nx": 8, "nk": 4, "threads": 128, "lanes": 32},
   "1x256x256x32x32x2": {"nx": 4, "nk": 4, "threads": 128, "lanes": 32},
   "1x256x512x32x32x1": {"nx": 8, "nk": 4, "threads": 64, "lanes": 32},
   "1x512x512x32x32x1": {"nx": 8, "nk": 4, "threads": 64, "lanes": 32},
-  "1x512x512x16x16x2": {"nx": 4, "nk": 4, "threads": 128, "lanes": 32},
-  "1x512x512x16x16x1": {"nx": 4, "nk": 4, "threads": 64, "lanes": 32},
+  "1x512x512x16x16x2": {"nx": 4, "nk": 4, "threads": 64, "lanes": 8},
+  "1x512x512x16x16x1": {"nx": 4, "nk": 4, "threads": 256, "lanes": 32},
   "1x512x1024x16x16x1": {"nx": 4, "nk": 4, "threads": 64, "lanes": 32},
   "1x1024x48x16x16x1": {"nx": 4, "nk": 4, "threads": 64, "lanes": 32},
-  "1x1024x1024x16x16x1": {"nx": 4, "nk": 4, "threads": 64, "lanes": 32}
+  "1x1024x1024x16x16x1": {"nx": 4, "nk": 4, "threads": 64, "lanes": 32},
+  "full_1x3x3x146x258x96x1x1x1": {"nx": 8, "nk": 8, "threads": 256, "lanes": 32},
+  "full_1x12x3x74x130x160x1x1x1": {"nx": 8, "nk": 8, "threads": 256, "lanes": 32},
+  "full_1x3x5x146x258x128x1x1x1": {"nx": 16, "nk": 4, "threads": 256, "lanes": 16},
+  "full_1x128x5x38x66x128x1x1x1": {"nx": 8, "nk": 4, "threads": 256, "lanes": 32},
+  "full_1x512x3x11x18x512x1x1x1": {"nx": 2, "nk": 1, "threads": 128, "lanes": 8}
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-"""Direct FP32 FMA convolution for contiguous NCDHW activations on gfx1151."""
+"""Direct FP32 FMA convolution for contiguous NCDHW activations on supported gfx11 GPUs."""
 
 import functools
 import json
@@ -12,23 +12,30 @@ from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.aot.flydsl.call_warm_up import replayed_entry
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
+SUPPORTED_GFX = ("gfx1100", "gfx1151")
 
-@functools.lru_cache(maxsize=1)
-def _tiles():
-    path = Path(__file__).parent / "configs/gfx1151/conv3d_fp32.json"
+
+@functools.cache
+def _tiles(arch):
+    path = Path(__file__).parent / "configs" / arch / "conv3d_fp32.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _config(n, c, co, oh, ow, stride, single):
-    # Only single-frame 3x3x3 causal calls use the measured rows.
-    key = f"{n}x{c}x{co}x{oh}x{ow}x{stride}"
-    entry = _tiles().get(key) if single else None
+def _config(arch, shape, co, stride, oh, ow, single):
+    n, c, d, h, w = shape
+    st, sh, sw = stride
+    if single:
+        # Temporal stride has no effect on a single output plane.
+        key = f"{n}x{c}x{co}x{oh}x{ow}x{sw}" if sh == sw else None
+    else:
+        key = f"full_{n}x{c}x{d}x{h}x{w}x{co}x{st}x{sh}x{sw}"
+    entry = _tiles(arch).get(key)
     if entry is not None:
         nx, nk, threads, lanes = (entry[k] for k in ("nx", "nk", "threads", "lanes"))
         if (
             all(type(v) is int for v in (nx, nk, threads, lanes))
-            and nx in (4, 8, 16)
-            and nk in (4, 8, 16)
+            and nx in (1, 2, 4, 8, 16)
+            and nk in (1, 2, 4, 8, 16)
             and nx * nk <= 64
             and threads in (64, 128, 256)
             and lanes in (8, 16, 32)
@@ -42,10 +49,10 @@ def _config(n, c, co, oh, ow, stride, single):
     return nx, nk, 128, 16
 
 
-@aot_factory("conv3d_fp32_gfx1151")
+@aot_factory("conv3d_fp32_gfx11")
 @functools.lru_cache(maxsize=128)
 def _launcher(device, shape, tile):
-    from .kernels.conv.conv3d_fp32_gfx1151 import build
+    from .kernels.conv.conv3d_fp32_gfx11 import build
 
     return build(*shape, *tile)
 
@@ -56,20 +63,21 @@ def _exact_shape(signature, arch, cu_num):
 
 
 @replayed_entry(
-    "conv3d_fp32_gfx1151",
-    archs=("gfx1151",),
+    "conv3d_fp32_gfx11",
+    archs=SUPPORTED_GFX,
     variants="aiter.ops.flydsl.conv3d_fp32:_exact_shape",
 )
 def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
-    """Compute FP32 3x3x3 cross-correlation with bias on gfx1151.
+    """Compute FP32 3x3x3 cross-correlation with bias on supported gfx11 GPUs.
 
     Inputs are dense NCDHW, OIDHW and O. Apply spatial padding before calling.
     Temporal padding is zero unless causal_keyframe=True, which requires D=1
     and implies exactly two leading zero planes. Only the last filter plane
     contributes in that case. Inference only, groups=1 and dilation=1.
     """
-    if not x.is_cuda or get_gfx_runtime() != "gfx1151":
-        raise ValueError("conv3d_fp32 requires gfx1151")
+    arch = get_gfx_runtime()
+    if not x.is_cuda or arch not in SUPPORTED_GFX:
+        raise ValueError(f"conv3d_fp32 requires one of {SUPPORTED_GFX}")
     if x.ndim != 5 or weight.ndim != 5 or bias is None:
         raise ValueError("Expected NCDHW input, OIDHW filter and bias")
     for t in (x, weight, bias):
@@ -101,7 +109,7 @@ def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
     from .kernels.tensor_shim import _run_compiled, ptr_arg
 
     shape = (n, c, d, h, w, co, 3, 3, 3, st, sh, sw, causal_keyframe)
-    tile = _config(n, c, co, oh, ow, sw, causal_keyframe and sh == sw)
+    tile = _config(arch, x.shape, co, stride, oh, ow, causal_keyframe)
     _, nk, threads, lane_limit = tile
     if co > 65535 * nk * (threads // lane_limit):
         raise ValueError("Conv3d output channels exceed the grid limit")
