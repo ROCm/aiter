@@ -481,6 +481,46 @@ def test_op_large_tiles(m, n, k, do_gather, preshuffled, n_expts_tot, n_expts_ac
     )
 
 
+def test_reduce_num_rows():
+    """The reduce writes the live rows of y_out and leaves the rows past reduce_num_rows."""
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The reduce that stops at reduce_num_rows needs TDM.")
+    m, n, k, live, n_expts_act, fill = 64, 1024, 1024, 40, 4, 4096.0
+    inputs = make_inputs(
+        m, n, k, True, True, False, True, 128, n_expts_act, "mxfloat8_e4m3fn", True
+    )
+    x, w, x_scales, w_scales, x_static, bias, rdata, gindx, sindx, gammas = inputs[:10]
+    y_out = torch.full((m, n), fill, dtype=torch.bfloat16, device="cuda")
+    # The gates of the rows past the live rows are all dead.
+    gate_valid = (
+        torch.arange(m * n_expts_act, device="cuda") < live * n_expts_act
+    ).int()
+    moe_gemm_a8w4(
+        x,
+        w,
+        x_scales,
+        w_scales,
+        x_static,
+        None,
+        bias,
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        inputs[10],
+        torch.bfloat16,
+        False,
+        preshuffled=True,
+        backend="gluon",
+        gate_valid=gate_valid,
+        y_out=y_out,
+        reduce_num_rows=torch.tensor([live], dtype=torch.int32, device="cuda"),
+    )
+    ref = moe_gemm_torch(*inputs[11:14], rdata, gindx, sindx, gammas, False)
+    assert_close(ref[:live], y_out[:live])
+    assert bool((y_out[live:] == fill).all()), "rows past reduce_num_rows were written"
+
+
 def _skip_unless_supported(backend, preshuffled):
     if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
         pytest.skip("Kernel not supported on this GPU.")
