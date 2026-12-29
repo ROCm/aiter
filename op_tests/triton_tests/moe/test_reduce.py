@@ -12,6 +12,7 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
         (1, 1024, 2048, 128, 8, 0),
         (1, 1024, 2048, 128, 8, 77),
         (1, 1024, 2048, 128, 8, 128),
+        (1, 1024, 1901, 128, 8, 77),
         (3, 1 << 18, 4096, 16, 4, 16),
     ],
 )
@@ -28,7 +29,9 @@ def test_reduce_grouped_valid(B, M, N, groups, K, live, has_residual):
     rows = indx.flatten().long()
     x[:, rows] = torch.randn((B, rows.numel(), N), dtype=torch.bfloat16, device="cuda")
     fill = -7.0
-    out = torch.full((groups, N), fill, dtype=torch.bfloat16, device="cuda")
+    # The columns past N are a guard: the reduce must not write them.
+    padded = torch.full((groups, N + 8), fill, dtype=torch.bfloat16, device="cuda")
+    out = padded[:, :N]
     num_rows = torch.tensor([live], dtype=torch.int32, device="cuda")
 
     residual = None
@@ -48,5 +51,6 @@ def test_reduce_grouped_valid(B, M, N, groups, K, live, has_residual):
     if has_residual:
         ref += residual.float()
     torch.testing.assert_close(out[:live], ref[:live].to(torch.bfloat16))
+    assert bool((padded[:, N:] == fill).all()), "columns past N were written"
     if is_tdm_avail():
         assert bool((out[live:] == fill).all()), "rows past num_rows were written"
