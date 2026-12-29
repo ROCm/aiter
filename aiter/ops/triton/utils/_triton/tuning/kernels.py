@@ -517,9 +517,8 @@ def gemm_a16w16(shape, backend):
         def padded_bytes(buffers, rows, cols, interval, pad):
             return 2 * _padded_size_pow2(buffers * rows * cols, interval, pad)
 
-        # LDS of one CTA. One config file serves all four layouts, so take the worst one:
-        # A stored (M, K) or (K, M), B stored (N, K) or (K, N). The wrapper reads an A of
-        # one row as (M, K).
+        # LDS of one CTA, for the worst of the four layouts that share the config file.
+        # The wrapper reads an A of one row as (M, K).
         a_bytes = padded_bytes(num_buffers, cta_m, block_k, min(block_k, 512), 8)
         if M > 1:
             a_bytes = max(
