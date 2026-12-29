@@ -229,6 +229,8 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         bool(w_scale_32x32),
         False,  # k_tail
         _g._ptr_arg(scale_out if fuse_quant else Out),
+        _g._ptr_arg(psum),
+        _g._ptr_arg(bias if bias is not None else psum),
         fuse_quant,
         0,  # k_pipe
         False,  # b_nt
@@ -237,8 +239,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         False,  # swiglu_oai
         False,  # fuse_act_mul
         0.0,  # act_limit
-        _g._ptr_arg(psum),
-        _g._ptr_arg(bias if bias is not None else psum),
+        0,  # pipelined
         E,  # grouped
         swiglu,
         m_align,
@@ -312,7 +313,6 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
         int(num_buffers),
         use_cluster,
         int(cluster_n),
-        True,
         MX32_BLOCK_K,
         1,
         False,

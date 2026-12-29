@@ -124,6 +124,8 @@ class SharedExperts:
             1,  # batch
             *layout,
             ptr_arg(self.a2_scale[expert]),
+            ptr_arg(self.a2[expert]),  # arg_psum, grouped only
+            ptr_arg(self.a2[expert]),  # arg_bias, grouped only
             *epilogue,
             specialization_key=(self.x.device, tile, layout, epilogue),
         )

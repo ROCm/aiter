@@ -828,6 +828,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         bool(w_scale_32x32),
         k_tail,
         _ptr_arg(y_scale_out) if fused else _ptr_arg(Out),  # arg_scale_out
+        _ptr_arg(Out),  # arg_psum, grouped only
+        _ptr_arg(Out),  # arg_bias, grouped only
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
@@ -944,6 +946,8 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
         False,  # b_scale_32x32
         False,  # k_tail
         _ptr_arg(Out),  # arg_scale_out
+        _ptr_arg(Out),  # arg_psum, grouped only
+        _ptr_arg(Out),  # arg_bias, grouped only
         specialization_key=bmm_spec,
     )
     return Out
@@ -1342,6 +1346,8 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             inter,  # ldc
             _ptr_arg(y_scale_out),
             cm,
+            _ptr_arg(Out),  # arg_psum, grouped only
+            _ptr_arg(Out),  # arg_bias, grouped only
             tile_m,
             tile_n,
             tile_k,
@@ -1422,6 +1428,8 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
         True,  # b_scale_32x32
         False,  # k_tail
         _ptr_arg(y_scale_out),
+        _ptr_arg(Out),  # arg_psum, grouped only
+        _ptr_arg(Out),  # arg_bias, grouped only
         True,  # fuse_quant_out
         k_pipe,
         b_nt,
