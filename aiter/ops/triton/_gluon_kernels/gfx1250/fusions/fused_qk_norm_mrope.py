@@ -8,6 +8,7 @@ import functools
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._triton_kernels.common.rmsnorm import _inverse_rms
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 HEAD_DIM = gl.constexpr(256)
@@ -25,13 +26,23 @@ def get_fused_qk_norm_mrope_layouts(num_warps):
     }
 
 
+_REPR_KEYS = [
+    "Q_HEADS",
+    "K_HEADS",
+    "SECTION_H",
+    "SECTION_W",
+    "BLOCK_M",
+    "CACHE",
+    "BLOCK_SIZE",
+    "EPS",
+]
 _fused_qk_norm_mrope_repr = make_kernel_repr(
     "fused_qk_norm_mrope_gfx1250",
-    ["Q_HEADS", "K_HEADS", "BLOCK_M", "CACHE", "BLOCK_SIZE"],
+    _REPR_KEYS,
 )
 _fused_qk_norm_mrope_tdm_repr = make_kernel_repr(
     "fused_qk_norm_mrope_tdm_gfx1250",
-    ["Q_HEADS", "K_HEADS", "BLOCK_M", "CACHE", "BLOCK_SIZE"],
+    _REPR_KEYS,
 )
 
 
@@ -83,7 +94,7 @@ def _mrope_cos_sin(
 def _gemma_norm(x, w, EPS: gl.constexpr):
     # Gemma RMSNorm x / rms(x) * (1 + w) of each row in fp32, in the dtype of x, and 1 / rms(x).
     xf = x.to(gl.float32)
-    rstd = gl.rsqrt(gl.sum(xf * xf, axis=1) / HEAD_DIM + EPS)
+    rstd = _inverse_rms(xf, HEAD_DIM, EPS, USE_RECIPROCAL=False)
     y = xf * rstd[:, None] * (w.to(gl.float32) + 1.0)
     return y.to(x.dtype), rstd
 
