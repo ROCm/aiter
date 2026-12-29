@@ -1772,6 +1772,87 @@ def test_dtype_convert_fp32_bf16(mod):
     return 0
 
 
+def _check_fp32_bf16_bits(mod, variant, cases):
+    """Run an FP32 -> raw BF16 bit-pattern kernel and verify exact 16-bit outputs."""
+    device = torch.device("cuda")
+    in_bits = [bits for bits, _ in cases]
+    exp_bits = [exp for _, exp in cases]
+    in_i32 = [b if b < 0x80000000 else b - 0x100000000 for b in in_bits]
+
+    In = torch.tensor(in_i32, device=device, dtype=torch.int32).view(torch.float32)
+    Out = torch.empty(len(cases), device=device, dtype=torch.int16)
+
+    mod.run_dtype_convert(In, Out, variant)
+
+    got_bits = [x & 0xFFFF for x in Out.cpu().tolist()]
+    mismatches = [
+        f"idx={i} in=0x{in_bits[i]:08x}: got=0x{got:04x} expected=0x{exp:04x}"
+        for i, (got, exp) in enumerate(zip(got_bits, exp_bits))
+        if got != exp
+    ]
+    if mismatches:
+        print(f"  FAIL: dtype_convert {variant}: " + ", ".join(mismatches[:4]))
+        return 1
+    print(f"  PASS: dtype_convert {variant} (n={len(cases)}), bit-exact")
+    return 0
+
+
+def test_dtype_convert_fp32_bf16_rm1(mod):
+    """Pin exact BF16 bits for fp32_to_bf16 rm=1 (truncate_with_nan)."""
+    cases = [
+        (0x00000000, 0x0000),  # +0.0f
+        (0x80000000, 0x8000),  # -0.0f
+        (0x3F800000, 0x3F80),  # 1.0f
+        (0xBF800000, 0xBF80),  # -1.0f
+        (0x3F808000, 0x3F80),  # rounding tie (even LSB)
+        (0x3F818000, 0x3F81),  # rounding tie (odd LSB, truncates)
+        (0x3F808001, 0x3F80),  # just above midpoint (truncates)
+        (0xBF818000, 0xBF81),  # negative rounding tie (odd LSB, truncates)
+        (0x00400000, 0x0040),  # subnormal 2^-127
+        (0x00018000, 0x0001),  # subnormal rounding tie (truncates)
+        (0x00007FFF, 0x0000),  # tiny subnormal
+        (0x7F800000, 0x7F80),  # +Inf
+        (0xFF800000, 0xFF80),  # -Inf
+        (0x7FC00000, 0x7FC0),  # quiet NaN
+        (0x7F800001, 0x7F81),  # signaling NaN with low bits only (preserved)
+        (0xFF800001, 0xFF81),  # negative signaling NaN with low bits only
+        (0x7FFF0000, 0x7FFF),  # canonical NaN
+    ]
+    return _check_fp32_bf16_bits(mod, "fp32_bf16_rm1", cases)
+
+
+def test_dtype_convert_fp32_bf16_rm3(mod):
+    """Pin exact BF16 bits for fp32_to_bf16 rm=3 (fp32_to_bf16_rtn_asm)."""
+    arch = _get_gpu_arch()
+    if arch not in _MFMA_ARCHS_GFX942_GFX950:
+        print(
+            "  SKIP: dtype_convert fp32_bf16_rm3 requires "
+            f"{_MFMA_ARCHS_GFX942_GFX950}, got '{arch}'"
+        )
+        return 0
+
+    cases = [
+        (0x00000000, 0x0000),  # +0.0f
+        (0x80000000, 0x8000),  # -0.0f
+        (0x3F800000, 0x3F80),  # 1.0f
+        (0xBF800000, 0xBF80),  # -1.0f
+        (0x3F808000, 0x3F80),  # rounding tie (even LSB -> round to even)
+        (0x3F818000, 0x3F82),  # rounding tie (odd LSB -> round to even)
+        (0x3F808001, 0x3F81),  # just above midpoint -> round up
+        (0xBF818000, 0xBF82),  # negative rounding tie (odd LSB -> round to even)
+        (0x00400000, 0x0040),  # subnormal 2^-127
+        (0x00018000, 0x0002),  # subnormal rounding tie (odd LSB -> round to even)
+        (0x00007FFF, 0x0000),  # tiny subnormal (also matches round_bias)
+        (0x7F800000, 0x7F80),  # +Inf
+        (0xFF800000, 0xFF80),  # -Inf
+        (0x7FC00000, 0x7FFF),  # quiet NaN -> canonical 0x7fff
+        (0x7F800001, 0x7FFF),  # signaling NaN -> canonical 0x7fff
+        (0xFF800001, 0x7FFF),  # negative signaling NaN -> canonical 0x7fff
+        (0x7FFF0000, 0x7FFF),  # NaN matching f32_nan constant -> 0x7fff
+    ]
+    return _check_fp32_bf16_bits(mod, "fp32_bf16_rm3", cases)
+
+
 def test_dtype_convert_fp32_fp16(mod):
     """Test FP32 -> FP16 -> FP32 round-trip via OPUS cast."""
     n = 1048576  # 1M elements
@@ -2759,6 +2840,8 @@ def main():
     failures += test_async_load_ioffset(mod)
     failures += test_tr_load_f16(mod)
     failures += test_dtype_convert_fp32_bf16(mod)
+    failures += test_dtype_convert_fp32_bf16_rm1(mod)
+    failures += test_dtype_convert_fp32_bf16_rm3(mod)
     failures += test_dtype_convert_fp32_fp16(mod)
     failures += test_dtype_convert_fp32_bf16_vec4(mod)
     failures += test_dtype_convert_fp32_fp16_vec4(mod)

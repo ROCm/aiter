@@ -1840,9 +1840,10 @@ void k_smooth_mean(aiter_tensor_t& out,
                    int64_t sample_rows,
                    double min_common)
 {
+    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
+    HipDeviceGuard device_guard(input.device_id);
     AITER_CHECK(get_gpu_arch() == "gfx942" || get_gpu_arch() == "gfx950",
                 "MHA v4 K smoothing requires gfx942 or gfx950");
-    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
     AITER_CHECK(input.dim() == 4 && input.stride(3) == 1,
                 "input must be BSHD with a contiguous last dimension");
     AITER_CHECK(input.dtype() == AITER_DTYPE_fp16 || input.dtype() == AITER_DTYPE_bf16,
@@ -1869,7 +1870,6 @@ void k_smooth_mean(aiter_tensor_t& out,
     const int32_t rows        = static_cast<int32_t>((sequence + row_step - 1) / row_step);
     const float min_common_sq = static_cast<float>(min_common * min_common);
 
-    HipDeviceGuard device_guard(input.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "k_smooth_mean", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
@@ -1902,6 +1902,8 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
                               double min_common,
                               double dtype_max)
 {
+    AITER_CHECK(q.is_gpu(), "q must be on a GPU");
+    HipDeviceGuard device_guard(q.device_id);
     AITER_CHECK(get_gpu_arch() == "gfx950", "MHA v4 MX quantization requires gfx950");
     AITER_CHECK(q.dim() == 4 && q.size(3) == kHeadDim, "q must be BSHD with head dimension 128");
     for(const aiter_tensor_t* t : {&q, &k, &v})
@@ -1957,7 +1959,6 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
     const int32_t rows     = static_cast<int32_t>((sequence + row_step - 1) / row_step);
     const int32_t chunks   = static_cast<int32_t>(k_partial.size(1));
 
-    HipDeviceGuard device_guard(q.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(q.dtype(), "mha_v4_mxfp8_quant_chain", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;

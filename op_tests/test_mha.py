@@ -13,8 +13,16 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_gfx,
+    get_gfx_runtime,
+    get_gfx_runtime_for_device,
+)
 from aiter.ops import mha as mha_ops
+from aiter.ops.flash_attn_fwd_gfx1201 import (
+    flash_attn_fwd_gfx1201,
+    flash_attn_fwd_gfx1201_supported,
+)
 from aiter.ops.mha import fmha_fwd_bf16_opus_fwd
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.test_mha_common import (
@@ -691,6 +699,205 @@ def test_flash_attn_seq_padding(
     out_tol = max(2 * (out_pt_masked - out_ref_masked).abs().max().item(), 0.01)
     diff = (out_masked - out_ref_masked).abs().max().item()
     assert diff <= out_tol
+
+
+def _make_hip_dense_inputs(b, sq, sk, hq, hkv, layout="bshd", seed=0, k_ramp=0.0):
+    """BF16 q [b, sq, hq, 128] and k/v [b, sk, hkv, 128] views in the requested memory layout.
+
+    bshd: contiguous; bhsd: k/v stored [b, h, s, d] and viewed transposed (token stride 128);
+    packed: q is a [b * sq, hq, 128] buffer viewed as [b, sq, hq, 128]. k_ramp > 0 scales the
+    keys up along the sequence so the row maxima keep rising (exercises the rescale)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rnd(*shape):
+        return torch.randn(*shape, generator=g, device="cuda", dtype=torch.float32)
+
+    if layout == "packed":
+        q = rnd(b * sq, hq, 128).view(b, sq, hq, 128)
+    else:
+        q = rnd(b, sq, hq, 128)
+    if layout in ("bhsd", "packed"):
+        k = rnd(b, hkv, sk, 128).transpose(1, 2)
+        v = rnd(b, hkv, sk, 128).transpose(1, 2)
+    else:
+        k = rnd(b, sk, hkv, 128)
+        v = rnd(b, sk, hkv, 128)
+    if k_ramp:
+        ramp = 1.0 + k_ramp * torch.arange(sk, device="cuda") / max(sk - 1, 1)
+        k = k * ramp.view(1, sk, 1, 1)
+    return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+
+def _hip_dense_ref(q, k, v, scale, causal):
+    # attention_ref supplies 1/sqrt(D) and returns LSE in its input dtype.
+    qf = q.float() * (scale * q.shape[-1] ** 0.5)
+    out, _, lse = attention_ref(qf, k.float(), v.float(), causal=causal)
+    return out, lse
+
+
+def _check_hip_dense(q, k, v, causal, scale=None):
+    out, lse = flash_attn_fwd_gfx1201(q, k, v, softmax_scale=scale, causal=causal)
+    ref_out, ref_lse = _hip_dense_ref(
+        q, k, v, 128**-0.5 if scale is None else scale, causal
+    )
+    assert out.shape == q.shape and out.dtype == torch.bfloat16
+    assert (
+        lse.shape == (q.shape[0], q.shape[2], q.shape[1]) and lse.dtype == torch.float32
+    )
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    # the forward contract of test_mha_dao_ai: BF16 output against the FP32 reference
+    torch.testing.assert_close(out, ref_out.bfloat16(), atol=1e-2, rtol=1e-2)
+    # P is BF16 (truncated), so the normalizer is off by at most about 2^-8 relative
+    torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=0)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None
+    or not torch.cuda.is_available()
+    or get_gfx_runtime_for_device() != "gfx1201",
+    reason="gfx1201 HIP kernel",
+)
+class TestGfx1201DenseForward:
+    @pytest.mark.parametrize("token_stride", [0, 8])
+    def test_overlapping_out(self, token_stride):
+        q, k, v = _make_hip_dense_inputs(1, 8, 8, 2, 2)
+        out = q.new_empty_strided(q.shape, (2048, token_stride, 128, 1))
+        with patch(
+            "aiter.ops.flash_attn_fwd_gfx1201._flash_attn_fwd_gfx1201"
+        ) as launch:
+            with pytest.raises(ValueError, match="out"):
+                flash_attn_fwd_gfx1201(q, k, v, out)
+            launch.assert_not_called()
+
+    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize(
+        "b, sq, sk, hq, hkv",
+        [
+            (1, 128, 128, 2, 2),  # one full block, full key tiles
+            (2, 200, 200, 3, 3),  # partial query block and key tile
+            (1, 100, 333, 8, 2),  # GQA 4, seqlen_q < seqlen_k (bottom-right causal)
+            (1, 1, 77, 2, 1),  # single query row
+            (1, 400, 1000, 4, 4),  # several blocks, partial first causal block
+            (1, 3600, 3600, 2, 2),  # 16-row last block (bench c2 sequence length)
+        ],
+    )
+    def test_shapes(self, b, sq, sk, hq, hkv, causal):
+        q, k, v = _make_hip_dense_inputs(b, sq, sk, hq, hkv)
+        _check_hip_dense(q, k, v, causal)
+
+    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize("layout", ["bhsd", "packed"])
+    def test_strided_layouts(self, layout, causal):
+        # the bench_017 layout: q from a [b * s, h, d] buffer, k/v [b, h, s, d] viewed transposed
+        q, k, v = _make_hip_dense_inputs(2, 333, 333, 4, 4, layout=layout, seed=1)
+        _check_hip_dense(q, k, v, causal)
+
+    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize("scale", [0.02, 0.3])
+    def test_scale_and_rising_max(self, scale, causal):
+        # keys grow along the sequence: the row max rises past the lazy-rescale threshold repeatedly
+        q, k, v = _make_hip_dense_inputs(1, 300, 1500, 2, 2, seed=2, k_ramp=6.0)
+        _check_hip_dense(q, k, v, causal, scale=scale)
+
+    def test_short_keys(self):
+        q, k, v = _make_hip_dense_inputs(2, 64, 1, 2, 2, seed=3)
+        _check_hip_dense(q, k, v, causal=False)
+        q, k, v = _make_hip_dense_inputs(1, 1, 1, 2, 2, seed=4)
+        _check_hip_dense(q, k, v, causal=True)
+
+    def test_out_in_place(self):
+        q, k, v = _make_hip_dense_inputs(1, 160, 160, 2, 2, seed=5)
+        out = torch.empty_like(q)
+        res, _ = flash_attn_fwd_gfx1201(q, k, v, out, causal=True)
+        assert res.data_ptr() == out.data_ptr()
+        ref_out, _ = _hip_dense_ref(q, k, v, 128**-0.5, True)
+        torch.testing.assert_close(out, ref_out.bfloat16(), atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    def test_triton_fa3_does_not_dispatch_to_hip(self, monkeypatch, requires_grad):
+        from aiter.ops.triton.attention.mha_v3 import flash_attn_func
+
+        q, k, v = _make_hip_dense_inputs(1, 100, 333, 4, 2, layout="bhsd", seed=7)
+        assert flash_attn_fwd_gfx1201_supported(q, k, v, causal=True)
+        monkeypatch.setenv("AITER_FLASH_ATTN_HIP", "1")
+        with patch(
+            "aiter.ops.flash_attn_fwd_gfx1201._flash_attn_fwd_gfx1201",
+            side_effect=AssertionError("Triton FA3 dispatched to HIP"),
+        ):
+            out = flash_attn_func(q.requires_grad_(requires_grad), k, v, causal=True)
+        ref, _ = _hip_dense_ref(q.detach(), k, v, 128**-0.5, True)
+        torch.testing.assert_close(out, ref.bfloat16(), atol=1e-2, rtol=1e-2)
+
+    def test_output_layout(self):
+        q, k, v = _make_hip_dense_inputs(1, 64, 64, 2, 2)
+        padded = q.new_empty((*q.shape[:-1], 128 + 8))
+        out = padded[..., :128]
+        res, _ = flash_attn_fwd_gfx1201(q, k, v, out, causal=True)
+        assert res.data_ptr() == out.data_ptr()
+        ref, _ = _hip_dense_ref(q, k, v, 128**-0.5, True)
+        torch.testing.assert_close(out, ref.bfloat16(), atol=1e-2, rtol=1e-2)
+        for out in (
+            q.new_empty((*q.shape[:-1], 128 + 1))[..., :128],
+            padded[..., 1 : 128 + 1],
+            q.new_empty((*q.shape[:-1], 128 * 2))[..., ::2],
+            torch.empty_like(q[:, :-1]),
+            torch.empty_like(q, dtype=torch.float16),
+        ):
+            with pytest.raises(ValueError, match="out"):
+                flash_attn_fwd_gfx1201(q, k, v, out)
+
+    @pytest.mark.parametrize("name", ["q", "k", "v", "out"])
+    @pytest.mark.parametrize("other_gpu", [False, True], ids=["cpu", "other_gpu"])
+    def test_wrong_device(self, name, other_gpu):
+        if other_gpu and torch.cuda.device_count() < 2:
+            pytest.skip("requires a second GPU")
+        q, k, v = _make_hip_dense_inputs(1, 64, 64, 2, 2)
+        tensors = {"q": q, "k": k, "v": v, "out": torch.empty_like(q)}
+        device = (
+            torch.device("cuda", 1 if q.device.index == 0 else 0)
+            if other_gpu
+            else "cpu"
+        )
+        tensors[name] = tensors[name].to(device)
+        with patch(
+            "aiter.ops.flash_attn_fwd_gfx1201._flash_attn_fwd_gfx1201"
+        ) as launch:
+            with pytest.raises(ValueError, match="device"):
+                flash_attn_fwd_gfx1201(**tensors)
+            launch.assert_not_called()
+        if name != "out":
+            assert not flash_attn_fwd_gfx1201_supported(
+                tensors["q"], tensors["k"], tensors["v"]
+            )
+
+    def test_unsupported(self):
+        q, k, v = _make_hip_dense_inputs(1, 64, 64, 2, 2, seed=7)
+        assert flash_attn_fwd_gfx1201_supported(q, k, v)
+        k3 = k[:, :, :1].expand(1, 64, 3, 128)
+        v3 = v[:, :, :1].expand(1, 64, 3, 128)
+        bad = [
+            ((q.half(), k.half(), v.half()), {}),  # dtype
+            ((q[..., :64], k[..., :64], v[..., :64]), {}),  # head size
+            (
+                (q, k[:, :32], v[:, :32]),
+                {"causal": True},
+            ),  # causal, seqlen_q > seqlen_k
+            ((q, k3, v3), {}),  # heads_q not a multiple of heads_kv
+            ((q, k, v), {"softmax_scale": 0.0}),
+            ((q, k, v), {"softmax_scale": -0.1}),
+            ((q, k, v), {"window_size": (16, 0)}),
+            ((q, k, v), {"softcap": 30.0}),
+            ((q, k, v), {"dropout_p": 0.1}),
+        ]
+        for tensors, kw in bad:
+            assert not flash_attn_fwd_gfx1201_supported(*tensors, **kw)
+        with pytest.raises(ValueError):
+            flash_attn_fwd_gfx1201(q.half(), k.half(), v.half())
+        with pytest.raises(ValueError):
+            flash_attn_fwd_gfx1201(q, k, v, softmax_scale=-1.0)
+        # rows must be 16-byte aligned: an odd token stride is rejected
+        buf = torch.randn(1, 64, 2, 128 + 1, device="cuda").bfloat16()
+        assert not flash_attn_fwd_gfx1201_supported(buf[..., :128], k, v)
 
 
 parser = argparse.ArgumentParser(
