@@ -17,6 +17,7 @@
 #define AITER_NO_TORCH_TYPES
 #include "aiter_dispatch.h"
 #include "aiter_hip_common.h"
+#include "aiter_logger.h"
 #include "aiter_opus_plus.h"
 #include "aiter_stream.h"
 #include "gemm_dispatch_utils.h"
@@ -27,7 +28,11 @@
 #include <cfloat>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <hip/hip_runtime.h>
+#include <mutex>
+#include <type_traits>
 
 #ifndef AITER_TOPK_SOFTMAX_GROUP_PERMUTE_SCORE
 #define AITER_TOPK_SOFTMAX_GROUP_PERMUTE_SCORE 0
@@ -546,12 +551,23 @@ __device__ void blockReduceMax(float& val, int& idx)
     __syncthreads();
 }
 
+// Only the final routed values have model precision. Ranking, normalization,
+// scaling and the destination buffer all stay FP32.
+template <bool RoundBF16>
+__device__ __forceinline__ float route_weight_for_store(float value)
+{
+    if constexpr(RoundBF16)
+        return static_cast<float>(hip_bfloat16(value));
+    return value;
+}
+
 template <typename DTYPE_I,
           typename f32vec,
           int NUM_GRP,
           bool need_renorm,
           bool isBiased,
           bool isSoftmax,
+          bool RoundBF16 = false,
           bool split_input = false>
 __global__ void
 grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens, hidden_size]
@@ -559,14 +575,16 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
                     float* __restrict__ topk_weights,            // [num_tokens, topk]
                     int* __restrict__ topk_ids,                  // [num_tokens, topk]
                     const size_t stride_gating,
-                    const size_t stride_tk,
+                    const size_t stride_weights,
+                    const size_t stride_ids,
                     const int num_experts,
                     const int topk,
                     const int topk_group,
                     const int num_tokens,
                     const float routed_scaling_factor,
                     const int* __restrict__ num_valid_rows,
-                    const float split_input_scale)
+                    // Read only with split_input. The default lets the shared launcher omit it.
+                    const float split_input_scale = 1.0f)
 {
     static_assert(NUM_GRP <= WARP_SIZE, "NUM_GRP must be <= WARP_SIZE");
     static constexpr int THREAD_PER_GRP = (WARP_SIZE + NUM_GRP - 1) / NUM_GRP;
@@ -576,8 +594,8 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
     const int token_idx = blockIdx.x;
     if(is_pad_row(num_valid_rows, token_idx))
     {
-        write_pad_row(topk_weights + token_idx * stride_tk,
-                      topk_ids + token_idx * stride_tk,
+        write_pad_row(topk_weights + token_idx * stride_weights,
+                      topk_ids + token_idx * stride_ids,
                       topk,
                       threadIdx.x,
                       blockDim.x);
@@ -688,6 +706,10 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
         if constexpr(isBiased)
         {
             constexpr int lane_steps = [&]() {
+                if constexpr(THREAD_PER_GRP == 32)
+                    return 5;
+                if constexpr(THREAD_PER_GRP == 16)
+                    return 4;
                 if constexpr(THREAD_PER_GRP == 8)
                     return 3;
                 if constexpr(THREAD_PER_GRP == 4)
@@ -697,6 +719,8 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
                 else
                     return 0;
             }();
+            static_assert((1 << lane_steps) == THREAD_PER_GRP,
+                          "a group score must reduce over every lane of its group");
             const int lane_id = threadIdx.x % THREAD_PER_GRP;
             for(int g = threadIdx.x / THREAD_PER_GRP; g < NUM_GRP; g += blockDim.x / THREAD_PER_GRP)
             {
@@ -729,19 +753,37 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
                             return 0x4e; // quad_perm:[2,3,0,1]
                         if constexpr(i_step.value == 2)
                             return 0x141; // row_half_mirror
+                        if constexpr(i_step.value == 3)
+                            return 0x140; // row_mirror
                         else
                             return 0xffff; // return a value to let compile crash
                     };
                     opus::static_for<lane_steps>([&](auto i_step) {
-                        constexpr int dpp_i = get_dpp_i(i_step);
-                        float remote_max_1  = __builtin_bit_cast(
-                            float,
-                            __builtin_amdgcn_mov_dpp(
-                                __builtin_bit_cast(int, max1), dpp_i, row_mask, bank_mask, bound_ctrl));
-                        float remote_max_2 = __builtin_bit_cast(
-                            float,
-                            __builtin_amdgcn_mov_dpp(
-                                __builtin_bit_cast(int, max2), dpp_i, row_mask, bank_mask, bound_ctrl));
+                        float remote_max_1, remote_max_2;
+                        if constexpr(i_step.value == 4)
+                        {
+                            // DPP does not cross 16-lane rows.
+                            remote_max_1 = __shfl_xor(max1, 16);
+                            remote_max_2 = __shfl_xor(max2, 16);
+                        }
+                        else
+                        {
+                            constexpr int dpp_i = get_dpp_i(i_step);
+                            remote_max_1        = __builtin_bit_cast(
+                                float,
+                                __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, max1),
+                                                         dpp_i,
+                                                         row_mask,
+                                                         bank_mask,
+                                                         bound_ctrl));
+                            remote_max_2 = __builtin_bit_cast(
+                                float,
+                                __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, max2),
+                                                         dpp_i,
+                                                         row_mask,
+                                                         bank_mask,
+                                                         bound_ctrl));
+                        }
 
                         max2 = dev_max_(remote_max_1, max2);
                         max2 = remote_max_1 > max1 ? max1 : max2;
@@ -782,7 +824,12 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
                 max_idx     = gs_tmp > max_val ? g : max_idx;
                 max_val     = gs_tmp > max_val ? gs_tmp : max_val;
             }
-            group_scores[max_idx] = -INFINITY;
+            // Fewer than topk_group groups score above -inf (NaN or -inf
+            // inputs): max_idx stays NUM_GRP, one past group_scores. The
+            // unbiased launch reserves that slot; in biased mode it is
+            // sig_scores[0].
+            if(!isBiased || max_idx < NUM_GRP)
+                group_scores[max_idx] = -INFINITY;
         }
 
         for(int e = threadIdx.x; e < num_experts_vec; e += blockDim.x)
@@ -865,8 +912,9 @@ grouped_topk_kernel(DTYPE_I* __restrict__ gating_output,         // [num_tokens,
 
     for(int k = threadIdx.x; k < topk; k += blockDim.x)
     {
-        topk_weights[token_idx * stride_tk + k] = topk_value * sum;
-        topk_ids[token_idx * stride_tk + k]     = topk_indice;
+        topk_weights[token_idx * stride_weights + k] =
+            route_weight_for_store<RoundBF16>(topk_value * sum);
+        topk_ids[token_idx * stride_ids + k]         = topk_indice;
     }
 }
 
@@ -892,7 +940,8 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
                                        float* __restrict__ topk_weights,
                                        int* __restrict__ topk_ids,
                                        const size_t stride_gating,
-                                       const size_t stride_tk,
+                                       const size_t stride_weights,
+                                       const size_t stride_ids,
                                        const int num_experts,
                                        const int topk,
                                        const int num_tokens,
@@ -921,8 +970,8 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
     float* sig_scores   = reinterpret_cast<float*>(shared_mem);
     if(is_pad_row(num_valid_rows, token_idx))
     {
-        write_pad_row(topk_weights + token_idx * stride_tk,
-                      topk_ids + token_idx * stride_tk,
+        write_pad_row(topk_weights + token_idx * stride_weights,
+                      topk_ids + token_idx * stride_ids,
                       topk,
                       lane,
                       blockDim.x);
@@ -1159,8 +1208,8 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
         emit_legacy_ordered_topk<BALLOT_SLOTS>(cand_val,
                                                cand_idx,
                                                sig_scores,
-                                               topk_weights + token_idx * stride_tk,
-                                               topk_ids + token_idx * stride_tk,
+                                               topk_weights + token_idx * stride_weights,
+                                               topk_ids + token_idx * stride_ids,
                                                n_cand,
                                                topk,
                                                routed_scaling_factor,
@@ -1239,8 +1288,8 @@ __global__ void topk_reg_kernel(DTYPE_I* __restrict__ gating_output,
     // re-write lane 0's winner and silently corrupt the tail.
     if(lane < topk)
     {
-        topk_weights[token_idx * stride_tk + lane] = topk_value * sum;
-        topk_ids[token_idx * stride_tk + lane]     = topk_indice;
+        topk_weights[token_idx * stride_weights + lane] = topk_value * sum;
+        topk_ids[token_idx * stride_ids + lane]         = topk_indice;
     }
 }
 
@@ -1410,7 +1459,8 @@ __global__ __launch_bounds__(kWaves * 32) void topk_reg_mw_kernel(
     float* __restrict__ topk_weights,            // [num_tokens, topk]
     int* __restrict__ topk_ids,                  // [num_tokens, topk]
     const size_t stride_gating,
-    const size_t stride_tk,
+    const size_t stride_weights,
+    const size_t stride_ids,
     const int topk,
     const float routed_scaling_factor,
     const bool need_renorm,
@@ -1450,8 +1500,8 @@ __global__ __launch_bounds__(kWaves * 32) void topk_reg_mw_kernel(
     const vec_b b      = load_quad(correction_bias, quad);
     if(__builtin_expect(is_pad_row(num_valid_rows, token), 0))
     {
-        write_pad_row(topk_weights + token * stride_tk,
-                      topk_ids + token * stride_tk,
+        write_pad_row(topk_weights + token * stride_weights,
+                      topk_ids + token * stride_ids,
                       topk,
                       threadIdx.x,
                       blockDim.x);
@@ -1653,8 +1703,8 @@ __global__ __launch_bounds__(kWaves * 32) void topk_reg_mw_kernel(
     }
     if(lane < topk)
     {
-        topk_weights[token * stride_tk + lane] = w;
-        topk_ids[token * stride_tk + lane]     = id;
+        topk_weights[token * stride_weights + lane] = w;
+        topk_ids[token * stride_ids + lane]         = id;
     }
 #endif
 }
@@ -1664,14 +1714,16 @@ template <typename DTYPE_I,
           int NUM_GRP,
           bool need_renorm,
           bool isBiased,
-          bool isSoftmax>
+          bool isSoftmax,
+          bool RoundBF16 = false>
 __global__ void
 grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens, hidden_size]
                              const DTYPE_I* __restrict__ correction_bias, // [num_expert]
                              float* __restrict__ topk_weights,            // [num_tokens, topk]
                              int* __restrict__ topk_ids,                  // [num_tokens, topk]
                              const size_t stride_gating,
-                             const size_t stride_tk,
+                             const size_t stride_weights,
+                             const size_t stride_ids,
                              const int num_experts,
                              const int topk,
                              const int topk_group,
@@ -1688,8 +1740,8 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
     const int token_idx = blockIdx.x;
     if(is_pad_row(num_valid_rows, token_idx))
     {
-        write_pad_row(topk_weights + token_idx * stride_tk,
-                      topk_ids + token_idx * stride_tk,
+        write_pad_row(topk_weights + token_idx * stride_weights,
+                      topk_ids + token_idx * stride_ids,
                       topk,
                       threadIdx.x,
                       blockDim.x);
@@ -2121,8 +2173,9 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
                              ? topk_v * routed_scaling_factor * __builtin_amdgcn_rcpf(sum)
                              : 0.0f;
             }
-            topk_weights[token_idx * stride_tk + threadIdx.x] = topk_v;
-            topk_ids[token_idx * stride_tk + threadIdx.x]     = topk_i;
+            topk_weights[token_idx * stride_weights + threadIdx.x] =
+                route_weight_for_store<RoundBF16>(topk_v);
+            topk_ids[token_idx * stride_ids + threadIdx.x]         = topk_i;
         }
 #else
         for(int i = 0; i < final_score_vec; i++)
@@ -2156,8 +2209,9 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
                              ? topk_v * routed_scaling_factor * __builtin_amdgcn_rcpf(sum)
                              : 0.0f;
             }
-            topk_weights[token_idx * stride_tk + threadIdx.x] = topk_v;
-            topk_ids[token_idx * stride_tk + threadIdx.x]     = topk_i;
+            topk_weights[token_idx * stride_weights + threadIdx.x] =
+                route_weight_for_store<RoundBF16>(topk_v);
+            topk_ids[token_idx * stride_ids + threadIdx.x]         = topk_i;
         }
 #endif
     }
@@ -2170,14 +2224,15 @@ grouped_topk_opt_sort_kernel(DTYPE_I* __restrict__ gating_output, // [num_tokens
 // Output matches grouped_topk_kernel bit for bit, tie order included, except
 // that picks with no finite score left weigh zero and two groups get their
 // full top-2 score (that kernel reduces over a 16-lane group only partly).
-template <typename DTYPE_I, int EPL, int NG, int TPB, bool SPLIT_INPUT>
+template <typename DTYPE_I, int EPL, int NG, int TPB, bool RoundBF16, bool SPLIT_INPUT>
 __global__ __launch_bounds__(32 * TPB) void
 biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [num_tokens, E]
                                const DTYPE_I* __restrict__ correction_bias, // [E]
                                float* __restrict__ topk_weights,            // [num_tokens, topk]
                                int* __restrict__ topk_ids,                  // [num_tokens, topk]
                                const size_t stride_gating,
-                               const size_t stride_tk,
+                               const size_t stride_weights,
+                               const size_t stride_ids,
                                const int topk,
                                const int topk_group,
                                const bool need_renorm,
@@ -2197,7 +2252,11 @@ biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [nu
         return;
     if(is_pad_row(num_valid_rows, token))
     {
-        write_pad_row(topk_weights + token * stride_tk, topk_ids + token * stride_tk, topk, lane, W);
+        write_pad_row(topk_weights + token * stride_weights,
+                      topk_ids + token * stride_ids,
+                      topk,
+                      lane,
+                      W);
         return;
     }
 
@@ -2440,8 +2499,9 @@ biased_grouped_topk_w32_kernel(const DTYPE_I* __restrict__ gating_output, // [nu
         need_renorm ? (sum > 0.0f ? routed_scaling_factor / sum : 0.0f) : routed_scaling_factor;
     if(lane < topk)
     {
-        topk_weights[token * stride_tk + lane] = out_w * scale;
-        topk_ids[token * stride_tk + lane]     = out_id;
+        topk_weights[token * stride_weights + lane] =
+            route_weight_for_store<RoundBF16>(out_w * scale);
+        topk_ids[token * stride_ids + lane]         = out_id;
     }
 #endif
 }
@@ -2482,7 +2542,15 @@ bool topk_reg_mw_supports(
     LAUNCHER_TOPK_REG()                                                        \
     AITER_CHECK(!isBiased || correction_bias.dtype() == gating_output.dtype(), \
                 "Mixed bias dtype requires the register top-k path");          \
-    switch(num_experts % 4)                                                    \
+    AITER_CHECK(num_experts % num_expert_group == 0,                           \
+                "Unequal expert groups require the register top-k path, but "  \
+                "got num_experts=",                                            \
+                num_experts,                                                   \
+                ", num_expert_group=",                                         \
+                num_expert_group);                                             \
+    /* The group scores and the group mask read whole vectors, so a vector     \
+       must not cross a group boundary. */                                     \
+    switch((num_experts / num_expert_group) % 4)                               \
     {                                                                          \
     case 0:                                                                    \
         using vec4_type = opus::vector_t<float, 4>;                            \
@@ -2567,105 +2635,58 @@ bool topk_reg_mw_supports(
     default: LAUNCHER4(VEC_F, NUM_GRP, false)         \
     }
 
-#define LAUNCHER4(VEC_F, NUM_GRP, need_renorm)                                                     \
+#define LAUNCHER4(VEC_F, NUM_GRP, RENORM)                                                          \
     if constexpr(isBiased)                                                                         \
     {                                                                                              \
-        if(use_opt_sort)                                                                           \
-        {                                                                                          \
-            LAUNCHER_biased_grouped_topk_opt_sort_kernel(VEC_F, NUM_GRP, need_renorm, true, false) \
-        }                                                                                          \
-        else                                                                                       \
-        {                                                                                          \
-            LAUNCHER_biased_grouped_topk_kernel(VEC_F, NUM_GRP, need_renorm, true, false)          \
-        }                                                                                          \
+        VLLM_DISPATCH_FLOATING_TYPES_rmTorch(                                                      \
+            gating_output.dtype(), "biased_grouped_topk_kernel", [&] {                             \
+                LAUNCH_BIASED_GROUPED(VEC_F, NUM_GRP, RENORM, false)                               \
+            });                                                                                    \
     }                                                                                              \
     else                                                                                           \
     {                                                                                              \
-        if(isSoftmax)                                                                              \
-        {                                                                                          \
-            LAUNCHER_grouped_topk_kernel(VEC_F, NUM_GRP, need_renorm, false, true)                 \
-        }                                                                                          \
-        else                                                                                       \
-        {                                                                                          \
-            LAUNCHER_grouped_topk_kernel(VEC_F, NUM_GRP, need_renorm, false, false)                \
-        }                                                                                          \
+        VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "grouped_topk_kernel", [&] {   \
+            if(isSoftmax)                                                                          \
+            {                                                                                      \
+                LAUNCH_GROUPED(grouped_topk_kernel, VEC_F, NUM_GRP, RENORM, false, true, false)    \
+            }                                                                                      \
+            else                                                                                   \
+            {                                                                                      \
+                LAUNCH_GROUPED(grouped_topk_kernel, VEC_F, NUM_GRP, RENORM, false, false, false)   \
+            }                                                                                      \
+        });                                                                                        \
     }
 
-#define LAUNCHER_biased_grouped_topk_kernel(VEC_F, NUM_GRP, need_renorm, isBiased, isSoftmax)      \
-    VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "biased_grouped_topk_kernel", [&] {  \
-        hipLaunchKernelGGL(                                                                        \
-            (aiter::                                                                               \
-                 grouped_topk_kernel<scalar_t, VEC_F, NUM_GRP, need_renorm, isBiased, isSoftmax>), \
-            dim3(grid),                                                                            \
-            dim3(block),                                                                           \
-            shared_mem_size,                                                                       \
-            stream,                                                                                \
-            reinterpret_cast<scalar_t*>(gating_output.data_ptr()),                                                    \
-            reinterpret_cast<scalar_t*>(correction_bias.data_ptr()),                                                  \
-            reinterpret_cast<float*>(topk_weights.data_ptr()),                                                        \
-            reinterpret_cast<int*>(topk_ids.data_ptr()),                                                              \
-            stride_gating,                                                                         \
-            stride_tk,                                                                             \
-            num_experts,                                                                           \
-            topk,                                                                                  \
-            topk_grp,                                                                              \
-            num_tokens,                                                                            \
-            routed_scaling_factor,                                                                 \
-            aiter::num_valid_rows_ptr(num_valid_rows),                                              \
-            1.0f);                                                                                 \
-    });
+#define LAUNCH_BIASED_GROUPED(VEC_F, NUM_GRP, RENORM, ROUND)                                       \
+    if(use_opt_sort)                                                                               \
+    {                                                                                              \
+        LAUNCH_GROUPED(grouped_topk_opt_sort_kernel, VEC_F, NUM_GRP, RENORM, true, false, ROUND)   \
+    }                                                                                              \
+    else                                                                                           \
+    {                                                                                              \
+        LAUNCH_GROUPED(grouped_topk_kernel, VEC_F, NUM_GRP, RENORM, true, false, ROUND)            \
+    }
 
-#define LAUNCHER_grouped_topk_kernel(VEC_F, NUM_GRP, need_renorm, isBiased, isSoftmax)             \
-    VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "grouped_topk_kernel", [&] {         \
-        hipLaunchKernelGGL(                                                                        \
-            (aiter::                                                                               \
-                 grouped_topk_kernel<scalar_t, VEC_F, NUM_GRP, need_renorm, isBiased, isSoftmax>), \
-            dim3(grid),                                                                            \
-            dim3(block),                                                                           \
-            shared_mem_size,                                                                       \
-            stream,                                                                                \
-            reinterpret_cast<scalar_t*>(gating_output.data_ptr()),                                                    \
-            nullptr,                                                                               \
-            reinterpret_cast<float*>(topk_weights.data_ptr()),                                                        \
-            reinterpret_cast<int*>(topk_ids.data_ptr()),                                                              \
-            stride_gating,                                                                         \
-            stride_tk,                                                                             \
-            num_experts,                                                                           \
-            topk,                                                                                  \
-            topk_grp,                                                                              \
-            num_tokens,                                                                            \
-            routed_scaling_factor,                                                                 \
-            aiter::num_valid_rows_ptr(num_valid_rows),                                              \
-            1.0f);                                                                                 \
-    });
-
-#define LAUNCHER_biased_grouped_topk_opt_sort_kernel(                             \
-    VEC_F, NUM_GRP, need_renorm, isBiased, isSoftmax)                             \
-    VLLM_DISPATCH_FLOATING_TYPES_rmTorch(                                         \
-        gating_output.dtype(), "biased_grouped_topk_opt_sort_kernel", [&] { \
-            hipLaunchKernelGGL((aiter::grouped_topk_opt_sort_kernel<scalar_t,     \
-                                                                    VEC_F,        \
-                                                                    NUM_GRP,      \
-                                                                    need_renorm,  \
-                                                                    isBiased,     \
-                                                                    isSoftmax>),  \
-                               dim3(grid),                                        \
-                               dim3(block),                                       \
-                               shared_mem_size,                                   \
-                               stream,                                            \
-                               reinterpret_cast<scalar_t*>(gating_output.data_ptr()),                \
-                               reinterpret_cast<scalar_t*>(correction_bias.data_ptr()),              \
-                               reinterpret_cast<float*>(topk_weights.data_ptr()),                    \
-                               reinterpret_cast<int*>(topk_ids.data_ptr()),                          \
-                               stride_gating,                                     \
-                               stride_tk,                                         \
-                               num_experts,                                       \
-                               topk,                                              \
-                               topk_grp,                                          \
-                               num_tokens,                                        \
-                               routed_scaling_factor,                             \
-                               aiter::num_valid_rows_ptr(num_valid_rows));        \
-        });
+#define LAUNCH_GROUPED(KERNEL, VEC_F, NUM_GRP, RENORM, BIASED, SOFTMAX, ROUND)                     \
+    hipLaunchKernelGGL((aiter::KERNEL<scalar_t, VEC_F, NUM_GRP, RENORM, BIASED, SOFTMAX, ROUND>),  \
+                       dim3(grid),                                                                 \
+                       dim3(block),                                                                \
+                       shared_mem_size,                                                            \
+                       stream,                                                                     \
+                       reinterpret_cast<scalar_t*>(gating_output.data_ptr()),                      \
+                       BIASED ? reinterpret_cast<const scalar_t*>(correction_bias.data_ptr())      \
+                              : nullptr,                                                           \
+                       reinterpret_cast<float*>(topk_weights.data_ptr()),                          \
+                       reinterpret_cast<int*>(topk_ids.data_ptr()),                                \
+                       stride_gating,                                                              \
+                       stride_weights,                                                             \
+                       stride_ids,                                                                 \
+                       num_experts,                                                                \
+                       topk,                                                                       \
+                       topk_grp,                                                                   \
+                       num_tokens,                                                                 \
+                       routed_scaling_factor,                                                      \
+                       aiter::num_valid_rows_ptr(num_valid_rows));
 
 #define LAUNCHER_topk_reg_kernel(EPL, isBiased, isSoftmax)                                        \
     if(num_experts == (EPL) * reg_lanes)                                                           \
@@ -2708,7 +2729,8 @@ bool topk_reg_mw_supports(
                                reinterpret_cast<float*>(topk_weights.data_ptr()),                  \
                                reinterpret_cast<int*>(topk_ids.data_ptr()),                        \
                                stride_gating,                                                      \
-                               stride_tk,                                                          \
+                               stride_weights,                                                     \
+                               stride_ids,                                                         \
                                num_experts,                                                        \
                                topk,                                                               \
                                num_tokens,                                                         \
@@ -2751,8 +2773,9 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
     const int input_width = gating_output.size(1);
     const int num_experts = split_input ? input_width / 2 : input_width;
     int topk            = topk_ids.size(1);
-    size_t stride_gating = gating_output.stride(0);
-    size_t stride_tk    = topk_ids.stride(0);
+    const size_t stride_gating  = gating_output.stride(0);
+    const size_t stride_weights = topk_weights.stride(0);
+    const size_t stride_ids     = topk_ids.stride(0);
     AITER_CHECK(topk_weights.dtype() == AITER_DTYPE_fp32,
                 "topk_weights must be float32");
     AITER_CHECK(topk_ids.dtype() == AITER_DTYPE_i32,
@@ -2775,6 +2798,25 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
     const hipStream_t stream = aiter::getCurrentHIPStream();
     const bool wave32        = get_warp_size_func() == 32;
 
+    // Latch the opt-in on the first native call, after provider dispatch.
+    static const bool round_enabled = [] {
+        const char* value = std::getenv("AITER_R1_TOPK_BF16_ROUND");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const bool r1_shape = num_experts == 256 && topk == 8 && num_expert_group == 8 && topk_grp == 4;
+    const bool round_r1 = round_enabled && r1_shape && need_renorm &&
+                          gating_output.dtype() == AITER_DTYPE_bf16 &&
+                          correction_bias.dtype() == AITER_DTYPE_bf16 &&
+                          routed_scaling_factor > 0;
+    if(round_r1 && num_tokens > 0)
+    {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
+            AITER_LOG_WARNING("AITER_R1_TOPK_BF16_ROUND=1 selected BF16 rounding for native "
+                              "biased_grouped_topk with FP32 output");
+        });
+    }
+
     // wave32: one token per wave, eight experts per lane in registers. A group
     // must cover whole lanes, and the rows are read as naturally aligned
     // eight-element vectors (16 B for 16-bit inputs, 32 B for fp32).
@@ -2793,11 +2835,12 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
         // Eight tokens a block once that still fills every CU (T=16384:
         // 10.1 -> 8.9 us); fewer tokens spread one a block.
         const bool tpb8 = num_tokens >= 8 * static_cast<int>(get_num_cu_func());
-        auto launch = [&](auto ng, auto tpb, auto split) {
-            auto launch_typed = [&](auto scalar) {
-                using scalar_t = decltype(scalar);
+        auto launch_ng = [&](auto ng, auto input_tag, auto round_tag, auto split) {
+            using scalar_t = decltype(input_tag);
+            constexpr bool RoundBF16 = decltype(round_tag)::value;
+            auto launch = [&](auto tpb) {
                 hipLaunchKernelGGL(
-                    (aiter::biased_grouped_topk_w32_kernel<scalar_t, W32_EPL, ng.value, tpb.value, split.value>),
+                    (aiter::biased_grouped_topk_w32_kernel<scalar_t, W32_EPL, ng.value, tpb.value, RoundBF16, split.value>),
                     dim3((num_tokens + tpb.value - 1) / tpb.value),
                     dim3(32 * tpb.value),
                     0,
@@ -2807,7 +2850,8 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                     reinterpret_cast<float*>(topk_weights.data_ptr()),
                     reinterpret_cast<int*>(topk_ids.data_ptr()),
                     stride_gating,
-                    stride_tk,
+                    stride_weights,
+                    stride_ids,
                     topk,
                     topk_grp,
                     need_renorm,
@@ -2816,31 +2860,34 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                     aiter::num_valid_rows_ptr(num_valid_rows),
                     split_input_scale.value_or(1.0f));
             };
-            if constexpr(split.value)
-                launch_typed(float{});
-            else
-                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "biased_grouped_topk_w32", [&] {
-                    launch_typed(scalar_t{});
-                });
-        };
-        auto launch_ng = [&](auto ng, auto split) {
             if(tpb8)
-                launch(ng, opus::number<8>{}, split);
+                launch(opus::number<8>{});
             else
-                launch(ng, opus::number<1>{}, split);
+                launch(opus::number<1>{});
         };
+        constexpr auto no_split = opus::number<0>{};
         if(split_input)
         {
-            launch_ng(opus::number<1>{}, opus::number<1>{});
-            return;
+            launch_ng(opus::number<1>{}, float{}, std::false_type{}, opus::number<1>{});
         }
-        constexpr auto no_split = opus::number<0>{};
-        switch(num_expert_group)
+        else if(round_r1)
         {
-        case 8: launch_ng(opus::number<8>{}, no_split); break;
-        case 4: launch_ng(opus::number<4>{}, no_split); break;
-        case 2: launch_ng(opus::number<2>{}, no_split); break;
-        default: launch_ng(opus::number<1>{}, no_split); break;
+            launch_ng(opus::number<8>{}, hip_bfloat16{}, std::true_type{}, no_split);
+        }
+        else
+        {
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(gating_output.dtype(), "biased_grouped_topk_w32", [&] {
+                auto dispatch = [&](auto ng) {
+                    launch_ng(ng, scalar_t{}, std::false_type{}, no_split);
+                };
+                switch(num_expert_group)
+                {
+                case 8: dispatch(opus::number<8>{}); break;
+                case 4: dispatch(opus::number<4>{}); break;
+                case 2: dispatch(opus::number<2>{}); break;
+                default: dispatch(opus::number<1>{}); break;
+                }
+            });
         }
         return;
     }
@@ -2860,7 +2907,7 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
         const size_t shared_size = (2 * num_experts + num_expert_group) * sizeof(float);
         auto launch = [&](auto renorm) {
             hipLaunchKernelGGL(
-                (aiter::grouped_topk_kernel<float, vec4, 1, renorm.value, true, false, true>),
+                (aiter::grouped_topk_kernel<float, vec4, 1, renorm.value, true, false, false, true>),
                 dim3(num_tokens),
                 dim3(64),
                 shared_size,
@@ -2870,7 +2917,8 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                 reinterpret_cast<float*>(topk_weights.data_ptr()),
                 reinterpret_cast<int*>(topk_ids.data_ptr()),
                 stride_gating,
-                stride_tk,
+                stride_weights,
+                stride_ids,
                 num_experts,
                 topk,
                 topk_grp,
@@ -2917,7 +2965,8 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                                reinterpret_cast<float*>(topk_weights.data_ptr()),
                                reinterpret_cast<int*>(topk_ids.data_ptr()),
                                stride_gating,
-                               stride_tk,
+                               stride_weights,
+                               stride_ids,
                                topk,
                                routed_scaling_factor,
                                need_renorm,
@@ -2940,10 +2989,7 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
         return;
     }
 
-    // TODO: expand usage in the future
-    // bool use_opt_sort = false;
-    bool use_opt_sort = (topk == 8) && (num_expert_group == 8) && (num_experts == 256) &&
-                        (topk_grp == 4) && (isBiased == true) && !wave32;
+    const bool use_opt_sort = !wave32 && r1_shape;
 
     // No tokens (for example an idle data-parallel rank): a zero-size grid is an invalid launch.
     if(num_tokens == 0)
@@ -2964,6 +3010,15 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                               //    + 64 / num_expert_group * sizeof(float) /* for sorting */
                              );
 
+    // R1 always has 32 experts per group and renormalizes. Instantiate only
+    // vec4 opt-sort (wave64) and its grouped fallback (wave32) for rounding.
+    if(round_r1)
+    {
+        using scalar_t  = hip_bfloat16;
+        using vec4_type = opus::vector_t<float, 4>;
+        LAUNCH_BIASED_GROUPED(vec4_type, 8, true, true)
+        return;
+    }
     LAUNCH_KERNEL()
 }
 
@@ -2982,8 +3037,9 @@ void grouped_topk(const aiter_tensor_t& gating_output, // [num_tokens, num_exper
     int num_tokens       = gating_output.size(0);
     int num_experts      = gating_output.size(1);
     int topk             = topk_ids.size(1);
-    size_t stride_gating = gating_output.stride(0);
-    size_t stride_tk     = topk_ids.stride(0);
+    const size_t stride_gating  = gating_output.stride(0);
+    const size_t stride_weights = topk_weights.stride(0);
+    const size_t stride_ids     = topk_ids.stride(0);
     const aiter_tensor_t& correction_bias = topk_ids;
     AITER_CHECK(topk_weights.dtype() == AITER_DTYPE_fp32,
                 "topk_weights must be float32");
@@ -3015,6 +3071,8 @@ void grouped_topk(const aiter_tensor_t& gating_output, // [num_tokens, num_exper
     LAUNCH_KERNEL()
 }
 
+#undef LAUNCH_GROUPED
+#undef LAUNCH_BIASED_GROUPED
 #undef LAUNCHER_topk_reg_kernel_row
 #undef LAUNCHER_topk_reg_kernel
 #undef AITER_TOPK_REG_LAUNCH_ONE

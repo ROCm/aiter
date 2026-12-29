@@ -288,30 +288,38 @@ class CcoBufferSet:
         self.gda_peer_lane = 0
         self.gda_physical_width = 0
         try:
-            for spec in plan.windows:
-                if not spec.cco:
-                    self.windows[spec.name] = _PrivateWindow(
-                        torch.empty(
-                            spec.allocation_bytes, dtype=torch.uint8, device=self.device
-                        )
-                    )
-                    continue
-                comm = rail_communicator if spec.rdma_register else local_communicator
-                mem = comm.alloc_mem(spec.allocation_bytes)
-                self._resources.append(mem)
-                win = (
-                    comm.register_window(
-                        mem.ptr, spec.registered_bytes, rdma_register=spec.rdma_register
-                    )
-                    if local_only
-                    else comm.register_window(mem.ptr, spec.registered_bytes)
-                )
-                self._resources.append(win)
-                self.windows[spec.name] = win
-            for attr, comm, connection in (
-                ("local_dev_comm", local_communicator, GDA_CONNECTION_NONE),
-                ("rail_dev_comm", rail_communicator, GDA_CONNECTION_RAIL),
+            # Each side's windows, then its DevComm. The local DevComm holds
+            # the SDMA queue, so a missing queue raises before the rail
+            # communicator, which may be a caller's sized one, gives up VMM.
+            for rail, attr, comm, connection in (
+                (False, "local_dev_comm", local_communicator, GDA_CONNECTION_NONE),
+                (True, "rail_dev_comm", rail_communicator, GDA_CONNECTION_RAIL),
             ):
+                for spec in plan.windows:
+                    if spec.rdma_register != rail:
+                        continue
+                    if not spec.cco:
+                        self.windows[spec.name] = _PrivateWindow(
+                            torch.empty(
+                                spec.allocation_bytes,
+                                dtype=torch.uint8,
+                                device=self.device,
+                            )
+                        )
+                        continue
+                    mem = comm.alloc_mem(spec.allocation_bytes)
+                    self._resources.append(mem)
+                    win = (
+                        comm.register_window(
+                            mem.ptr,
+                            spec.registered_bytes,
+                            rdma_register=spec.rdma_register,
+                        )
+                        if local_only
+                        else comm.register_window(mem.ptr, spec.registered_bytes)
+                    )
+                    self._resources.append(win)
+                    self.windows[spec.name] = win
                 if attr == "rail_dev_comm" and self.gda_peer_stride != 1:
                     connection = GDA_CONNECTION_CROSSNODE
                 req = CCODevCommRequirements()

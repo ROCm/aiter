@@ -36,17 +36,21 @@ def input_helper(
     output_type,
     num_blocks=4,
     layout="plain",
+    D_V=None,
 ):
     """Helper function to generate input tensors for paged attention testing.
 
+    ``D_V`` is the value head size (default ``D``); the output uses it too.
     ``layout`` selects the KV cache layout;
     - "vllm"
         K: [num_blocks, H_KV, D // x, KV_BLK_SZ, x]
-        V: [num_blocks, H_KV, D, KV_BLK_SZ]
+        V: [num_blocks, H_KV, D_V, KV_BLK_SZ]
     - "plain"
         K: [num_blocks, H_KV, KV_BLK_SZ, D]
-        V: [num_blocks, H_KV, KV_BLK_SZ, D]
+        V: [num_blocks, H_KV, KV_BLK_SZ, D_V]
     """
+    if D_V is None:
+        D_V = D
     assert layout in ("vllm", "plain"), f"Unknown KV cache layout: {layout!r}"
     # Query tensor generation
     if dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -66,7 +70,7 @@ def input_helper(
             num_blocks, H_KV, D // x, KV_BLK_SZ, x, dtype=torch.float16, device="cuda"
         )
         value_cache = torch.randn(
-            num_blocks, H_KV, D, KV_BLK_SZ, dtype=torch.float16, device="cuda"
+            num_blocks, H_KV, D_V, KV_BLK_SZ, dtype=torch.float16, device="cuda"
         )
         key_cache = torch.clamp(
             key_cache, min=1e-3
@@ -87,7 +91,7 @@ def input_helper(
             num_blocks, H_KV, D // x, KV_BLK_SZ, x, dtype=kv_cache_dtype, device="cuda"
         )
         value_cache = torch.randn(
-            num_blocks, H_KV, D, KV_BLK_SZ, dtype=kv_cache_dtype, device="cuda"
+            num_blocks, H_KV, D_V, KV_BLK_SZ, dtype=kv_cache_dtype, device="cuda"
         )
         key_cache = torch.clamp(
             key_cache, min=1e-3
@@ -115,7 +119,7 @@ def input_helper(
             0, num_blocks, (B, max_num_blks_per_seq), dtype=torch.int32, device="cuda"
         )
 
-    output = torch.zeros(B, H_Q, D, dtype=output_type, device="cuda")
+    output = torch.zeros(B, H_Q, D_V, dtype=output_type, device="cuda")
 
     return (
         query,
@@ -141,7 +145,10 @@ def _generate_pa_decode_pool_inputs(
     num_blocks,
     backend,
     output_gate="none",
+    D_V=None,
 ):
+    if D_V is None:
+        D_V = D
     (
         query,
         output,
@@ -162,12 +169,13 @@ def _generate_pa_decode_pool_inputs(
         output_type,
         num_blocks,
         layout="vllm" if backend == "gluon" else "plain",
+        D_V=D_V,
     )
     if backend == "gluon":
         context_lens = context_lens.to(torch.int32)
-    # The gate is the second half of each head of a fused [B, H, 2 * D] projection.
+    # The gate is the second half of each head of a fused [B, H, 2 * D_V] projection.
     gate = (
-        torch.randn(B, H_Q, 2 * D, dtype=output_type, device="cuda")[..., D:]
+        torch.randn(B, H_Q, 2 * D_V, dtype=output_type, device="cuda")[..., D_V:]
         if output_gate != "none"
         else None
     )
@@ -196,9 +204,9 @@ def model_benchmark_configs(args):
     SEQ_LEN = args.sq if args.sq else 8192
     if args.hq:
         HEAD_DIM = args.d if args.d else 128
-        return [
-            ("custom", BS, args.hq, args.hk if args.hk else args.hq, SEQ_LEN, HEAD_DIM)
-        ]
+        HEAD_DIM_V = args.dv if args.dv else HEAD_DIM
+        HK = args.hk if args.hk else args.hq
+        return [("custom", BS, args.hq, HK, SEQ_LEN, HEAD_DIM, HEAD_DIM_V)]
 
     for model_name, config in configs.items():
         HQ = config["num_attention_heads"]
@@ -208,7 +216,7 @@ def model_benchmark_configs(args):
             else config["num_key_value_heads"]
         )
         HEAD_DIM = config["hidden_size"] // HQ
-        fa_configs.append((model_name, BS, HQ, HK, SEQ_LEN, HEAD_DIM))
+        fa_configs.append((model_name, BS, HQ, HK, SEQ_LEN, HEAD_DIM, HEAD_DIM))
 
     return fa_configs
 
@@ -241,13 +249,13 @@ def run_benchmark(args):
     )
 
     x_vals_list = model_benchmark_configs(args)
-    x_names = ["model", "BS", "HQ", "HK", "SEQ_LEN", "HEAD_DIM"]
+    x_names = ["model", "BS", "HQ", "HK", "SEQ_LEN", "HEAD_DIM", "HEAD_DIM_V"]
     # TODO tune this
     KV_BLK_SZ = 16 if args.backend == "gluon" else 128
 
     # Check every row before the sweep, so a bad -num_blocks cannot lose earlier rows.
     if args.backend == "triton" and args.num_blocks:
-        for model, _, _, HK, _, HEAD_DIM in x_vals_list:
+        for model, _, _, HK, _, HEAD_DIM, _ in x_vals_list:
             max_blocks = triton_max_blocks(HK, KV_BLK_SZ, HEAD_DIM)
             if args.num_blocks > max_blocks:
                 raise ValueError(
@@ -273,10 +281,12 @@ def run_benchmark(args):
     pools = {}  # One pool size per row, so every metric of a row reads the same cache.
 
     @triton.testing.perf_report([benchmark])
-    def bench_paged_attn_decode(BS, HQ, HK, SEQ_LEN, HEAD_DIM, metric, model=None):
+    def bench_paged_attn_decode(
+        BS, HQ, HK, SEQ_LEN, HEAD_DIM, HEAD_DIM_V, metric, model=None
+    ):
         kv_bytes = get_dtype_bytes(kv_cache_dtype)
         pages_needed = BS * triton.cdiv(SEQ_LEN, KV_BLK_SZ)
-        row = (BS, HQ, HK, SEQ_LEN, HEAD_DIM)
+        row = (BS, HQ, HK, SEQ_LEN, HEAD_DIM, HEAD_DIM_V)
         if row not in pools:
             if args.num_blocks:
                 num_blocks = args.num_blocks
@@ -291,7 +301,7 @@ def run_benchmark(args):
                     kv_pool_pages(
                         HK,
                         KV_BLK_SZ,
-                        HEAD_DIM,
+                        max(HEAD_DIM, HEAD_DIM_V),
                         kv_cache_dtype,
                         free_bytes // bencher.min_pool_len,
                     ),
@@ -326,6 +336,7 @@ def run_benchmark(args):
             num_blocks,
             args.backend,
             args.output_gate,
+            HEAD_DIM_V,
         )
         if args.backend == "gluon":
             from aiter.ops.triton.gluon.pa_decode_gluon import (
@@ -420,23 +431,23 @@ def run_benchmark(args):
         ms = bencher.bench(_run)
 
         # query and output
-        mem = (BS * HQ * HEAD_DIM) * (
-            get_dtype_bytes(dtype) + get_dtype_bytes(output_type)
-        )
+        mem = BS * HQ * HEAD_DIM * get_dtype_bytes(dtype)
+        mem += BS * HQ * HEAD_DIM_V * get_dtype_bytes(output_type)
         # K and V of every attended token
-        mem += BS * SEQ_LEN * HK * HEAD_DIM * kv_bytes * 2
+        mem += BS * SEQ_LEN * HK * (HEAD_DIM + HEAD_DIM_V) * kv_bytes
         # block_tables int32
         mem += BS * ((SEQ_LEN + KV_BLK_SZ - 1) // KV_BLK_SZ) * 4
         # context_lens fp32
         mem += BS * 4
         # output gate read; the separate kernel also re-reads and re-writes the output
         if args.output_gate != "none":
-            mem += BS * HQ * HEAD_DIM * get_dtype_bytes(output_type)
+            mem += BS * HQ * HEAD_DIM_V * get_dtype_bytes(output_type)
         if args.output_gate == "separate":
-            mem += 2 * BS * HQ * HEAD_DIM * get_dtype_bytes(output_type)
+            mem += 2 * BS * HQ * HEAD_DIM_V * get_dtype_bytes(output_type)
 
-        # bhd bhsd => bhs bhsd => bhs, 2 for multiplication and accumulation. and there are 2 gemms
-        flops = (2.0 * BS * HQ * SEQ_LEN * HEAD_DIM) * 2
+        # bhd bhsd => bhs, then bhs bhsd => bhd: 2 flops (multiply and add) per
+        # element of each gemm; Q.K^T uses HEAD_DIM and P.V uses HEAD_DIM_V
+        flops = 2.0 * BS * HQ * SEQ_LEN * (HEAD_DIM + HEAD_DIM_V)
 
         bandwidth = mem / (ms * 1e-3) * 1e-9  # GB/s
         tflops = flops / ms * 1e-9
@@ -470,6 +481,13 @@ def parse_args():
         "-d", type=int, default=0, help="Head size for -hq (default 128)."
     )
     parser.add_argument(
+        "-dv",
+        type=int,
+        default=0,
+        help="gluon only: value head size for -hq (default -d), e.g. -d 192 -dv 128. "
+        "A value head size different from -d needs -hk 1.",
+    )
+    parser.add_argument(
         "-num_blocks",
         type=int,
         default=0,
@@ -499,6 +517,14 @@ def parse_args():
     args = parser.parse_args()
     if args.output_gate != "none" and args.backend != "gluon":
         parser.error("--output_gate needs --backend gluon")
+    if args.dv:
+        if not args.hq:
+            parser.error("-dv needs -hq")
+        if args.backend != "gluon" and args.dv != (args.d or 128):
+            parser.error(
+                "-dv different from -d needs --backend gluon: "
+                "only gluon supports asymmetric K/V heads"
+            )
     return args
 
 
