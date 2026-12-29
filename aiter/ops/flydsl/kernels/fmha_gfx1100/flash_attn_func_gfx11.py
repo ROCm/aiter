@@ -180,7 +180,9 @@ def build_flash_attn_func_module_gfx11(
     if head_group is None:
         head_group = num_heads
     HEAD_GROUP = head_group if head_group >= 1 and num_heads % head_group == 0 else 1
-    if split_kv != 1 and (D != 128 or causal or num_waves != 1 or not 2 <= split_kv <= 32):
+    if split_kv != 1 and (
+        D != 128 or causal or num_waves != 1 or not 2 <= split_kv <= 32
+    ):
         raise ValueError("invalid gfx11 split-KV configuration")
     # Each partition writes one FP32 numerator per channel and the local
     # (maximum, denominator). Keep the next row 16-byte aligned.
@@ -318,16 +320,24 @@ def build_flash_attn_func_module_gfx11(
             )
 
         kv_head = head // GROUP if GROUP > 1 else head
+
         # For dense BHSD, scope each descriptor to one head. Padded tile
         # loads past its last token must not read into the next head.
         def input_buf(ptr, seqlen, tok, row, bstride, h):
             if const_expr(tok == D and row > D):
-                base = buf_base_i64(ptr) + (
-                    fx.Int64(bat) * fx.Int64(bstride)
-                    + fx.Int64(h) * fx.Int64(seqlen) * D
-                ) * 2
+                base = (
+                    buf_base_i64(ptr)
+                    + (
+                        fx.Int64(bat) * fx.Int64(bstride)
+                        + fx.Int64(h) * fx.Int64(seqlen) * D
+                    )
+                    * 2
+                )
                 return ptr_buf_tensor(
-                    base, elem=elem, unit_elems=8, unit_stride=1,
+                    base,
+                    elem=elem,
+                    unit_elems=8,
+                    unit_stride=1,
                     num_records_bytes=fx.Int64(seqlen) * D * 2,
                 )
             return batch_buf(ptr, seqlen, tok, row, bstride)
@@ -335,7 +345,8 @@ def build_flash_attn_func_module_gfx11(
         if const_expr(narrow_q):
             q_buf = ptr_buf_tensor(
                 buf_base_i64(Q) + fx.Int64(bat) * fx.Int64(q_bstride) * 2,
-                elem=elem, unit_elems=1,
+                elem=elem,
+                unit_elems=1,
                 num_records_bytes=fx.Int64(seq_q) * TOK * 2,
             )
         else:
@@ -350,8 +361,11 @@ def build_flash_attn_func_module_gfx11(
         def q_load8(off):
             if const_expr(narrow_q):
                 return Vec.from_elements(
-                    [buf_copy_load(q_buf, off + j, elem=elem, unit_elems=1)
-                     for j in range_constexpr(8)], elem,
+                    [
+                        buf_copy_load(q_buf, off + j, elem=elem, unit_elems=1)
+                        for j in range_constexpr(8)
+                    ],
+                    elem,
                 )
             return g_load8(q_buf, off)
 
@@ -599,14 +613,19 @@ def build_flash_attn_func_module_gfx11(
             off_part = (bat * H + head) * split_kv + fx.block_idx.y
             p_base = buf_base_i64(O) + fx.Int64(off_part) * (PART * 4)
             p_buf = ptr_buf_tensor(
-                p_base, elem=fx.Float32, unit_elems=4, unit_stride=1,
+                p_base,
+                elem=fx.Float32,
+                unit_elems=4,
+                unit_stride=1,
                 num_records_bytes=fx.Int64(PART * 4),
             )
             stats = Vec.from_elements(
                 [fx.Float32(results[0]), l_fin, fx.Float32(0.0), fx.Float32(0.0)],
                 fx.Float32,
             )
-            buf_copy_store(p_buf, (tid == 0).select(D, PART), stats, elem=fx.Float32, unit_elems=4)
+            buf_copy_store(
+                p_buf, (tid == 0).select(D, PART), stats, elem=fx.Float32, unit_elems=4
+            )
             inv = fx.Float32(1.0)
         # Recomputed rather than kept live across the main loop (VGPR pressure).
         q_base = tok_off(qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16))
@@ -629,8 +648,11 @@ def build_flash_attn_func_module_gfx11(
                             values.append(is_h0.select(od[pos], od[pos + 4]))
                         index = (l16 == 0).select(dc * 16 + hh * 8 + half * 4, PART)
                         buf_copy_store(
-                            p_buf, index, Vec.from_elements(values, fx.Float32),
-                            elem=fx.Float32, unit_elems=4,
+                            p_buf,
+                            index,
+                            Vec.from_elements(values, fx.Float32),
+                            elem=fx.Float32,
+                            unit_elems=4,
                         )
                 else:
                     out = []
@@ -643,7 +665,11 @@ def build_flash_attn_func_module_gfx11(
                         # descriptor bound so the hardware drops the store.
                         off = is_h0.select(off, 0x3FFFFFFF)
                     buf_copy_store(
-                        o_buf, off, Vec.from_elements(out, elem), elem=elem, unit_elems=8
+                        o_buf,
+                        off,
+                        Vec.from_elements(out, elem),
+                        elem=elem,
+                        unit_elems=8,
                     )
 
         if const_expr(return_lse and split_kv == 1):
@@ -679,14 +705,23 @@ def build_flash_attn_func_module_gfx11(
         lane = fx.thread_idx.x
         base = buf_base_i64(P) + fx.Int64(row) * (split_kv * PART * 4)
         src = ptr_buf_tensor(
-            base, elem=fx.Float32, unit_elems=4, unit_stride=1,
+            base,
+            elem=fx.Float32,
+            unit_elems=4,
+            unit_stride=1,
             num_records_bytes=fx.Int64(split_kv * PART * 4),
         )
         stats = []
         values = []
         for part in range_constexpr(split_kv):
-            stats.append(buf_copy_load(src, part * PART + D, elem=fx.Float32, unit_elems=4))
-            values.append(buf_copy_load(src, part * PART + lane * 4, elem=fx.Float32, unit_elems=4))
+            stats.append(
+                buf_copy_load(src, part * PART + D, elem=fx.Float32, unit_elems=4)
+            )
+            values.append(
+                buf_copy_load(
+                    src, part * PART + lane * 4, elem=fx.Float32, unit_elems=4
+                )
+            )
         maximum = fx.Float32(stats[0][0])
         for part in range_constexpr(1, split_kv):
             maximum = fx.maxnumf(maximum, fx.Float32(stats[part][0]))
@@ -700,17 +735,24 @@ def build_flash_attn_func_module_gfx11(
                 for j in range_constexpr(4)
             ]
         inv = fx.Float32(1.0) / denom
-        result = Vec.from_elements([(sums[j] * inv).to(elem) for j in range_constexpr(4)], elem)
+        result = Vec.from_elements(
+            [(sums[j] * inv).to(elem) for j in range_constexpr(4)], elem
+        )
         dst = ptr_buf_tensor(
-            buf_base_i64(O) + fx.Int64(row) * D * 2, elem=elem,
-            unit_elems=4, unit_stride=1, num_records_bytes=fx.Int64(D * 2),
+            buf_base_i64(O) + fx.Int64(row) * D * 2,
+            elem=elem,
+            unit_elems=4,
+            unit_stride=1,
+            num_records_bytes=fx.Int64(D * 2),
         )
         buf_copy_store(dst, lane * 4, result, elem=elem, unit_elems=4)
         if const_expr(return_lse):
             lse = (maximum * SCALE_LOG2 + _log2(denom)) * _LN2
             lbuf = ptr_buf_tensor(
-                buf_base_i64(LSE) + fx.Int64(row) * 4, elem=fx.Float32,
-                unit_elems=1, num_records_bytes=fx.Int64(4),
+                buf_base_i64(LSE) + fx.Int64(row) * 4,
+                elem=fx.Float32,
+                unit_elems=1,
+                num_records_bytes=fx.Int64(4),
             )
             buf_copy_store(lbuf, lane, lse, elem=fx.Float32, unit_elems=1)
 
@@ -751,7 +793,11 @@ def build_flash_attn_func_module_gfx11(
                     else None
                 ),
             },
-        ).launch(grid=(n_qblk * H, split_kv, batch_size), block=(THREADS, 1, 1), stream=stream)
+        ).launch(
+            grid=(n_qblk * H, split_kv, batch_size),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
         if const_expr(split_kv > 1):
             merge_partitions(P, O, LSE).launch(
                 grid=(batch_size * H, 1, 1), block=(WAVE_SIZE, 1, 1), stream=stream
@@ -782,7 +828,9 @@ def build_flash_attn_func_module_gfx11(
                 "built with return_lse=True: pass lse=, fp32 [batch, num_heads, seq_q]"
             )
         if split_kv > 1 and (
-            seq_q != 1 or partial is None or (seq_kv - 1) // BLOCK_N + 1 < split_kv
+            seq_q != 1
+            or partial is None
+            or (seq_kv - 1) // BLOCK_N + 1 < split_kv
             or batch_size * H * split_kv >= 2**31
         ):
             raise ValueError("invalid split-KV launch")

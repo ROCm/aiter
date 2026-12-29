@@ -1563,7 +1563,7 @@ def test_flydsl_fmha_gfx11_interleaved_kv_strides():
     if get_gfx_runtime() != "gfx1151":
         pytest.skip("direct head-interleaved inputs require gfx1151")
     g = torch.Generator(device="cuda").manual_seed(1)
-    kw = dict(generator=g, device="cuda", dtype=torch.float16)
+    kw = {"generator": g, "device": "cuda", "dtype": torch.float16}
     q = torch.randn(2, 256, 8, 72, **kw)
     k = torch.randn(2, 256, 2, 72, **kw)
     v = torch.randn(2, 256, 2, 2, 72, **kw)[:, :, :, 1]
@@ -1571,8 +1571,12 @@ def test_flydsl_fmha_gfx11_interleaved_kv_strides():
         warnings.simplefilter("error", UserWarning)
         out, lse = flydsl_flash_attn_func(q, k, v, causal=True, return_lse=True)
     _check_gfx11(
-        out, q, k.repeat_interleave(4, 2), v.repeat_interleave(4, 2),
-        True, 1.0 / math.sqrt(72),
+        out,
+        q,
+        k.repeat_interleave(4, 2),
+        v.repeat_interleave(4, 2),
+        True,
+        1.0 / math.sqrt(72),
     )
     _check_lse_gfx11(lse, q, k, True, 1.0 / math.sqrt(72))
 
@@ -2583,7 +2587,9 @@ def test_flydsl_fmha_gfx11_misaligned_input():
     k, v = _make_qkv(batch, seq, num_heads, head_dim, torch.bfloat16)[1:]
     if get_gfx_runtime() == "gfx1151":
         with warnings.catch_warnings():
-            warnings.filterwarnings("error", message="flydsl_flash_attn_func materializes.*")
+            warnings.filterwarnings(
+                "error", message="flydsl_flash_attn_func materializes.*"
+            )
             out = flydsl_flash_attn_func(q, k, v)
     else:
         with pytest.warns(UserWarning, match="materializes"):

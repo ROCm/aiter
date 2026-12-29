@@ -25,7 +25,7 @@ import json
 import math
 import warnings
 from contextlib import nullcontext
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 import torch
@@ -104,9 +104,7 @@ def _get_kernel_gfx11(
     )
 
 
-def _gfx11_direct(
-    t: torch.Tensor, allow_bhsd: bool = False, block: int = 512
-) -> bool:
+def _gfx11_direct(t: torch.Tensor, allow_bhsd: bool = False, block: int = 512) -> bool:
     """Check 128-bit loads and strides, ignoring singleton axes.
 
     gfx1151 also accepts dense BHSD and token-major views with gaps between
@@ -170,7 +168,7 @@ def _gfx11_strides(t: torch.Tensor) -> tuple[int, int, int]:
     return tok, t.stride(0) if batch > 1 else 0, head
 
 
-@lru_cache(maxsize=None)
+@cache
 def _gfx11_tuning(arch: str) -> tuple:
     """Load measured ranges once. Missing tables retain the original heuristic.
 
@@ -213,37 +211,110 @@ def _gfx11_tuning(arch: str) -> tuple:
         kv_padding_step = row.get("kv_padding_step", 0)
         splits = row.get("split_kv", 1)
         if (
-            row.keys() - {
-                "causal", "equal_seqlen", "min_q_per_kv", "max_q_per_kv",
-                "head_dim", "seq_q", "seq_kv", "dtype", "min_rows",
-                "num_waves", "block_n", "max_group", "max_rows", "group_multiple", "full_tiles",
-                "round_groups", "allow_narrow_q", "split_kv", "kv_padding_step", "guard_v_store", "vt_rows",
+            row.keys()
+            - {
+                "causal",
+                "equal_seqlen",
+                "min_q_per_kv",
+                "max_q_per_kv",
+                "head_dim",
+                "seq_q",
+                "seq_kv",
+                "dtype",
+                "min_rows",
+                "num_waves",
+                "block_n",
+                "max_group",
+                "max_rows",
+                "group_multiple",
+                "full_tiles",
+                "round_groups",
+                "allow_narrow_q",
+                "split_kv",
+                "kv_padding_step",
+                "guard_v_store",
+                "vt_rows",
             }
             or type(causal) is not bool
             or ("equal_seqlen" in row and type(equal) is not bool)
             or dtype not in (None, "f16", "bf16")
-            or not all(type(x) is int and x > 0 for x in (
-                min_ratio, max_ratio, dim, lo, hi, klo, khi, count, limit, multiple, quantum, waves, tile
-            ))
-            or type(kv_padding_step) is not int or kv_padding_step < 0
-            or type(vt_rows) is not int or vt_rows not in (2, 4, 8)
+            or not all(
+                type(x) is int and x > 0
+                for x in (
+                    min_ratio,
+                    max_ratio,
+                    dim,
+                    lo,
+                    hi,
+                    klo,
+                    khi,
+                    count,
+                    limit,
+                    multiple,
+                    quantum,
+                    waves,
+                    tile,
+                )
+            )
+            or type(kv_padding_step) is not int
+            or kv_padding_step < 0
+            or type(vt_rows) is not int
+            or vt_rows not in (2, 4, 8)
             or type(guard) is not bool
             or type(narrow) is not bool
-            or type(splits) is not int or not 1 <= splits <= 32
-            or (splits > 1 and (
-                causal or hi != 1 or dim != 128 or waves != 1
-                or (klo - 1) // tile + 1 < splits or limit * splits >= 2**31
-            ))
+            or type(splits) is not int
+            or not 1 <= splits <= 32
+            or (
+                splits > 1
+                and (
+                    causal
+                    or hi != 1
+                    or dim != 128
+                    or waves != 1
+                    or (klo - 1) // tile + 1 < splits
+                    or limit * splits >= 2**31
+                )
+            )
             or min_ratio > max_ratio
-            or count > limit or lo > hi or klo > khi or dim % 8 or tile % 16 or waves > 32
-            or type(full) is not bool or type(cap) is not int or not 0 <= cap <= 32
+            or count > limit
+            or lo > hi
+            or klo > khi
+            or dim % 8
+            or tile % 16
+            or waves > 32
+            or type(full) is not bool
+            or type(cap) is not int
+            or not 0 <= cap <= 32
             or lds_bytes(dim, tile, False) > LDS_LIMIT_BYTES
         ):
             raise ValueError(f"Invalid gfx11 FMHA rule in {path}: {row}")
-        rules.append((
-            causal, equal, min_ratio, max_ratio, dim, dtype, lo, hi, klo, khi,
-            count, limit, multiple, quantum, waves, tile, cap, full, narrow, splits, kv_padding_step, guard, vt_rows,
-        ))
+        rules.append(
+            (
+                causal,
+                equal,
+                min_ratio,
+                max_ratio,
+                dim,
+                dtype,
+                lo,
+                hi,
+                klo,
+                khi,
+                count,
+                limit,
+                multiple,
+                quantum,
+                waves,
+                tile,
+                cap,
+                full,
+                narrow,
+                splits,
+                kv_padding_step,
+                guard,
+                vt_rows,
+            )
+        )
     return tuple(rules)
 
 
@@ -259,14 +330,38 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
     best = None
     for rule in _gfx11_tuning(arch):
         (
-            rule_causal, equal, min_ratio, max_ratio, d, dt, lo, hi, klo, khi,
-            count, limit, multiple, quantum, waves, tile, cap, full, narrow, splits, kv_padding_step, guard, vt_rows,
+            rule_causal,
+            equal,
+            min_ratio,
+            max_ratio,
+            d,
+            dt,
+            lo,
+            hi,
+            klo,
+            khi,
+            count,
+            limit,
+            multiple,
+            quantum,
+            waves,
+            tile,
+            cap,
+            full,
+            narrow,
+            splits,
+            kv_padding_step,
+            guard,
+            vt_rows,
         ) = rule
         if (
-            dim == d and dt in (None, dtype) and causal == rule_causal
+            dim == d
+            and dt in (None, dtype)
+            and causal == rule_causal
             and (equal is None or equal == equal_seqlen)
             and min_ratio <= q_per_kv <= max_ratio
-            and lo <= sq <= hi and klo <= sk <= khi
+            and lo <= sq <= hi
+            and klo <= sk <= khi
             and count <= rows <= limit
         ):
             block_m = 16 * waves
@@ -285,7 +380,9 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
                 cost = (rounded * block_m, blocks * block_m, -waves, tile)
             if best is None or cost < best:
                 best = cost
-                group = max(g for g in range(1, cap + 1) if heads % g == 0) if cap else None
+                group = (
+                    max(g for g in range(1, cap + 1) if heads % g == 0) if cap else None
+                )
                 choice = waves, tile, group, narrow, splits, guard, vt_rows
     return choice
 
@@ -429,7 +526,15 @@ def flash_attn_func_gfx11(
     # LSE and plain output must use identical tiles and reduction order.
     if arch == "gfx1151":
         tuned = _gfx11_override(
-            arch, dtype_str, batch, seq_q, seq_kv, num_heads, k.shape[2], head_dim, causal
+            arch,
+            dtype_str,
+            batch,
+            seq_q,
+            seq_kv,
+            num_heads,
+            k.shape[2],
+            head_dim,
+            causal,
         )
     if tuned is None:
         num_waves, block_n, head_group = _gfx11_config(
@@ -438,15 +543,26 @@ def flash_attn_func_gfx11(
         allow_narrow_q, split_kv, guard_v_store = False, 1, False
         vt_rows = 4 if block_n >= 64 else 2
     else:
-        num_waves, block_n, head_group, allow_narrow_q, split_kv, guard_v_store, vt_rows = tuned
+        (
+            num_waves,
+            block_n,
+            head_group,
+            allow_narrow_q,
+            split_kv,
+            guard_v_store,
+            vt_rows,
+        ) = tuned
     allow_bhsd = arch == "gfx1151"
     blocks = (16 * num_waves, block_n, block_n)
     direct = tuple(
         _gfx11_direct(t, allow_bhsd, block) for t, block in zip((q, k, v), blocks)
     )
     narrow_q = (
-        allow_narrow_q and not direct[0] and q.is_contiguous()
-        and q.data_ptr() % 2 == 0 and q.data_ptr() % 16 != 0
+        allow_narrow_q
+        and not direct[0]
+        and q.is_contiguous()
+        and q.data_ptr() % 2 == 0
+        and q.data_ptr() % 16 != 0
         and (batch == 1 or q.stride(0) < 2**31)
     )
     if narrow_q:
@@ -530,7 +646,8 @@ def flash_attn_func_gfx11(
             if split_kv > 1:
                 partial = torch.empty(
                     (batch, num_heads, split_kv, head_dim + 4),
-                    device=q.device, dtype=torch.float32,
+                    device=q.device,
+                    dtype=torch.float32,
                 )
             exe = _get_kernel_gfx11(
                 device_index=q.device.index,
