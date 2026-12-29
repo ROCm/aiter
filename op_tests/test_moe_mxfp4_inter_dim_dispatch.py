@@ -13,7 +13,7 @@ import aiter.fused_moe as fused_moe_module
 import aiter.moev2.segments.flydsl as flydsl_segment
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_common import GateMode, a16wmix_w_layout
 from aiter.ops.shuffle import shuffle_scale
 
 _SKIP = pytest.mark.skipif(
@@ -78,10 +78,12 @@ def _dispatch(
     has_stage2_bias=False,
     gate_up_interleave=None,
     block_size_M=None,
+    is_ep=False,
+    token=TOKEN,
 ):
     get_2stage_cfgs.cache_clear()
     return get_2stage_cfgs(
-        TOKEN,
+        token,
         model_dim,
         inter_dim,
         E,
@@ -102,6 +104,7 @@ def _dispatch(
         gate_up_interleave=gate_up_interleave,
         opus_weights_shuffled=both_weights_shuffled,
         block_size_M=block_size_M,
+        is_ep=is_ep,
     )
 
 
@@ -240,6 +243,9 @@ def test_mxfp4_silu_bf16_dispatches_to_a16w4_flydsl(
         ("gfx950", {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": False}),
         ("gfx950", {"both_weights_shuffled": False}),
         ("gfx950", {"dtype": dtypes.fp16}),
+        ("gfx950", {"is_ep": True}),
+        ("gfx950", {"has_stage1_bias": True}),
+        ("gfx950", {"has_stage2_bias": True}),
     ],
     ids=[
         "gfx942",
@@ -249,6 +255,9 @@ def test_mxfp4_silu_bf16_dispatches_to_a16w4_flydsl(
         "interleave-mode-separated-tag",
         "half-shuffled",
         "fp16-output",
+        "ep",
+        "bias1",
+        "bias2",
     ],
 )
 def test_mxfp4_silu_keeps_route_outside_a16w4(monkeypatch, gfx, kwargs):
@@ -324,21 +333,51 @@ def test_silu_a16w4_keeps_both_operands_bf16(monkeypatch, gate_mode):
     assert seen["stage2"] == (dtypes.bf16, (sorted_size, inter_dim), None)
 
 
+# The a16w4 kernels do not run an expert mask. At the smallest decode batches CK-Tile's
+# split-K does, on the interleaved weights whose activations default to bf16 there.
+@_SKIP
+def test_silu_decode_with_expert_mask_keeps_cktile(monkeypatch):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    decode = {
+        "token": 1,
+        "model_dim": 2048,
+        "inter_dim": 768,
+        "activation": ActivationType.Silu,
+        "gate_mode": GateMode.INTERLEAVE,
+        "gate_up_interleave": True,
+    }
+    try:
+        assert _stage_backend(_dispatch(**decode).stage1) == "flydsl"
+        meta = _dispatch(**decode, is_ep=True)
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert _stage_backend(meta.stage1) == _stage_backend(meta.stage2) == "cktile"
+
+
 @_SKIP
 @pytest.mark.parametrize(
-    ("call", "why"),
+    ("call", "error", "message"),
     [
-        ({"bias1": torch.zeros((4, 512))}, "per-expert bias"),
-        ({"expert_mask": torch.ones(4, dtype=torch.int32)}, "expert-parallel"),
+        (
+            {"bias1": torch.zeros((4, 512))},
+            NotImplementedError,
+            "SiLU is not supported: per-expert bias",
+        ),
+        ({"expert_mask": torch.ones(4, dtype=torch.int32)}, _Stage, None),
     ],
-    ids=["bias", "ep"],
+    ids=["bias-rejected", "ep-reaches-dispatch"],
 )
-def test_silu_a16w4_rejects_what_the_kernels_cannot_run(monkeypatch, call, why):
+def test_silu_a16w4_entry_check(monkeypatch, call, error, message):
+    def dispatched(*args, **kwargs):
+        raise _Stage
+
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     # _a16w4_flydsl_route reads the arch through its own module.
     monkeypatch.setattr(flydsl_segment, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", dispatched)
     hidden, w1, w2, weights, ids = _a16w4_call_tensors(tokens=4)
-    with pytest.raises(NotImplementedError, match=f"SiLU is not supported: {why}"):
+    with pytest.raises(error, match=message):
         fused_moe_module._fused_moe_impl(
             hidden,
             w1,
@@ -351,6 +390,22 @@ def test_silu_a16w4_rejects_what_the_kernels_cannot_run(monkeypatch, call, why):
             dtype=dtypes.bf16,
             **call,
         )
+
+
+@pytest.mark.parametrize(
+    ("args", "want"),
+    [
+        (("silu", "interleave", "fp4"), "guinterleave"),
+        (("silu_clamped", "interleave", "fp4"), "guinterleave"),
+        (("silu", "separated", "fp4"), "standard"),
+        (("silu", "interleave", "int4"), "standard"),
+        (("silu", "interleave", "bf16"), "standard"),
+        (("situv2", "interleave", "fp4"), "standard"),
+        (("swiglu", "interleave", "fp4"), "standard"),
+    ],
+)
+def test_a16wmix_reads_interleaved_w1_for_silu_fp4_only(args, want):
+    assert a16wmix_w_layout(*args) == want
 
 
 @_SKIP

@@ -274,8 +274,8 @@ def _check_written(plan, i, before, after, done=False):
 
 def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     """Why legacy `_fused_moe_impl` raises NotImplementedError for an a16w4 call (bf16
-    activations into MXFP4 weights, SiTUv2, Swiglu re-routed to FlyDSL or SiLU on
-    gfx950) before the dispatch, or None."""
+    activations into MXFP4 weights: a FlyDSL route of `_a16w4_flydsl_route`) before the
+    dispatch, or None."""
     w1, w2 = c["w1"], c["w2"]
     route = _a16w4_flydsl_route(
         model_dim=c.model_dim,
@@ -291,6 +291,7 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
         doweight_stage1=c["doweight_stage1"],
         gate_mode=c.gate_mode,
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        is_ep=c["expert_mask"] is not None,
     )
     if route is None:
         return None

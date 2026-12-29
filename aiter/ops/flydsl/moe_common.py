@@ -22,16 +22,22 @@ def _mxfp4_intermediate_enabled():
     return os.environ.get("AITER_MXFP4_INTERMEDIATE", "0") == "1"
 
 
-def a16wmix_w_layout(act: str | None = None, gate_mode: str = "separated") -> str:
+def a16wmix_w_layout(
+    act: str | None = None, gate_mode: str = "separated", w_dtype: str = "fp4"
+) -> str:
     """Layout the a16w-mix gemm1 port reads for launcher activation ``act``.
 
     ``standard`` is the separated GGUU preshuffle
     (``shuffle_weight_a16w4(w1, 16, False)``). Every activation the port
-    supports reads this layout and ignores ``gate_mode``, except SiLU with
-    ``gate_mode="interleave"`` (the gfx950 SiLU a16w4 route of ``fused_moe``):
+    supports reads this layout and ignores ``gate_mode``, except SiLU on fp4 weights
+    with ``gate_mode="interleave"`` (the gfx950 SiLU a16w4 route of ``fused_moe``):
     ``guinterleave``, the GUGU preshuffle (``shuffle_weight_a16w4(w1, 16, True)``).
     """
-    if act in ("silu", "silu_clamped") and gate_mode == "interleave":
+    if (
+        w_dtype == "fp4"
+        and act in ("silu", "silu_clamped")
+        and gate_mode == "interleave"
+    ):
         return "guinterleave"
     return "standard"
 

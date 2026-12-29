@@ -1696,7 +1696,8 @@ def _fused_moe_impl(
 
     # Validate the a16w4 (bf16 A x MXFP4 W) FlyDSL routes -- SiTUv2, Swiglu re-routed
     # off CK-Tile and SiLU on gfx950 -- against the runtime-only constraints that
-    # get_2stage_cfgs cannot see. supports_a16w4_moe answers from the same route.
+    # get_2stage_cfgs cannot see. SiLU calls with an expert mask are not such a route:
+    # they keep CK-Tile / CK2stages. supports_a16w4_moe answers from the same route.
     _a16w4_route = _a16w4_flydsl_route(
         model_dim=model_dim,
         inter_dim=inter_dim,
@@ -1711,6 +1712,7 @@ def _fused_moe_impl(
         doweight_stage1=doweight_stage1,
         gate_mode=gate_mode,
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        is_ep=expert_mask is not None,
     )
     if _a16w4_route is not None:
         arch = get_gfx_runtime()
@@ -4534,6 +4536,7 @@ def get_2stage_cfgs(
         doweight_stage1=doweight_stage1,
         gate_mode=gate_mode,
         gate_up_interleave=gate_up_interleave,
+        is_ep=is_ep,
     )
     if activation == ActivationType.Relu2:
         if use_g1u1:
@@ -4669,9 +4672,14 @@ def get_2stage_cfgs(
     gfx = get_gfx_runtime()
     # SiLU (silu(gate) * up) with bf16 A x mxfp4 W runs on the a16w4 FlyDSL kernels
     # on gfx950, in either gate/up layout: no CK2stages instance takes bf16 A, and
-    # CK-Tile's MXFP4 stage 2 needs inter_dim % 256 == 0.
+    # CK-Tile's MXFP4 stage 2 needs inter_dim % 256 == 0. Not with an expert mask
+    # (flydsl_can_take_over) or a bias, which those kernels do not run; fused_moe rejects
+    # the bias, and a direct fused_moe_2stages call must not drop it.
     _is_a16w4_silu = (
-        gfx == "gfx950" and activation == ActivationType.Silu and flydsl_can_take_over
+        gfx == "gfx950"
+        and activation == ActivationType.Silu
+        and flydsl_can_take_over
+        and not (has_stage1_bias or has_stage2_bias)
     )
     keys = (
         gfx,
@@ -5013,6 +5021,9 @@ def get_2stage_cfgs(
             # The row key omits bias and gate/up layout. Only the A16W4
             # SwiGLU kernels can take a bias, and stage 1 reads separated
             # weights even for a match through the activation-disabled lookup.
+            # gfx950 SiLU has a kernel for interleaved weights, but no row names a
+            # gate/up layout, so those calls always use the heuristic below, which
+            # passes gate_mode.
             cfg = None
             logger.warning(
                 "[fused_moe] discarding a16w4 FlyDSL tuned config for a call with "

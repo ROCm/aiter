@@ -1108,14 +1108,21 @@ def _can_reroute_mxfp4_to_flydsl(
     doweight_stage1,
     gate_mode,
     gate_up_interleave=None,
+    is_ep=False,
 ):
-    """Whether the heuristic FlyDSL path accepts this MXFP4 shape and layout."""
+    """Whether the heuristic FlyDSL path accepts this MXFP4 shape and layout.
+
+    SiLU calls with an expert mask (`is_ep`) are not taken: the a16w4 kernels do not
+    run it, and CK-Tile's split-K does at the smallest token counts."""
     return (
         dtype == dtypes.bf16
         and q_type == QuantType.per_1x32
         and q_dtype_w == dtypes.fp4x2
         and q_dtype_a == dtypes.bf16
-        and activation in (ActivationType.Swiglu, ActivationType.Silu)
+        and (
+            activation == ActivationType.Swiglu
+            or (activation == ActivationType.Silu and not is_ep)
+        )
         and inter_dim % 128 == 0
         and model_dim % 256 == 0
         and (
@@ -1142,12 +1149,14 @@ def _a16w4_flydsl_route(
     doweight_stage1,
     gate_mode,
     gate_up_interleave=None,
+    is_ep=False,
 ):
     """The a16w4 FlyDSL route `fused_moe` takes for a bf16-activation MXFP4 call, or None.
 
     "SiTUv2", "Swiglu" (re-routed off CK-Tile for inter_dim % 256 != 0) or "SiLU"
-    (gfx950). The legacy `_fused_moe_impl` and moev2's `a16w4_unsupported` then reject
-    what the kernels cannot run (arch, bias, expert masking, layout).
+    (gfx950, without expert mask: those calls keep the route they had). The legacy
+    `_fused_moe_impl` and moev2's `a16w4_unsupported` then reject what the kernels
+    cannot run (arch, bias, expert masking, layout).
     """
     if (
         q_type == QuantType.per_1x32
@@ -1169,6 +1178,7 @@ def _a16w4_flydsl_route(
         doweight_stage1=doweight_stage1,
         gate_mode=gate_mode,
         gate_up_interleave=gate_up_interleave,
+        is_ep=is_ep,
     ):
         return None
     if activation == ActivationType.Swiglu and inter_dim % 256 != 0:
@@ -1213,33 +1223,34 @@ def supports_a16w4_moe(
     try:
         activation = ActivationType(activation)
         gate_mode = GateMode(gate_mode)
-        interleaved = gate_mode == GateMode.INTERLEAVE
-        route = _a16w4_flydsl_route(
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            dtype=dtype,
-            q_dtype_a=dtypes.bf16,
-            q_dtype_w=dtypes.fp4x2,
-            q_type=QuantType.per_1x32,
-            activation=activation,
-            is_shuffled=True,
-            use_g1u1=True,
-            doweight_stage1=False,
-            gate_mode=gate_mode,
-            gate_up_interleave=interleaved,
-        )
-        arch = get_gfx_runtime()
-        if route is None or has_expert_mask or arch not in ("gfx942", "gfx950"):
-            return False
-        if has_bias and not _a16w4_route_takes_bias(route, arch, gate_mode):
-            return False
-        if route == "SiTUv2":
-            return (
-                dtype in (dtypes.bf16, dtypes.fp16)
-                and not interleaved
-                and inter_dim % 128 == 0
-                and model_dim % 256 == 0
-            )
-        return True
-    except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+    except (TypeError, ValueError):
+        return False  # not an activation or a gate mode
+    interleaved = gate_mode == GateMode.INTERLEAVE
+    route = _a16w4_flydsl_route(
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        dtype=dtype,
+        q_dtype_a=dtypes.bf16,
+        q_dtype_w=dtypes.fp4x2,
+        q_type=QuantType.per_1x32,
+        activation=activation,
+        is_shuffled=True,
+        use_g1u1=True,
+        doweight_stage1=False,
+        gate_mode=gate_mode,
+        gate_up_interleave=interleaved,
+        is_ep=has_expert_mask,
+    )
+    arch = get_gfx_runtime()
+    if route is None or has_expert_mask or arch not in ("gfx942", "gfx950"):
         return False
+    if has_bias and not _a16w4_route_takes_bias(route, arch, gate_mode):
+        return False
+    if route == "SiTUv2":
+        return (
+            dtype in (dtypes.bf16, dtypes.fp16)
+            and not interleaved
+            and inter_dim % 128 == 0
+            and model_dim % 256 == 0
+        )
+    return True
