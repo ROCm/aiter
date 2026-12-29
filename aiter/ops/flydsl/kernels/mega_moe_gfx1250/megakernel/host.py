@@ -238,14 +238,14 @@ class MegaKernel:
                 int(n_sh),
                 tile,
             ),
-            bool(getattr(se, "w_scale_1x32", False)),
+            se.scale_rows,
         )
 
     def _launcher(
         self, stage1_act, placed, shared, args, routed_scale=1.0, external_add=False
     ):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
-        tile, swiglu_oai, set CTAs, by place, 1x32 weight scales), or ().
+        tile, swiglu_oai, set CTAs, by place, (W1 scale rows, W2 scale rows)), or ().
         ``routed_scale``: the reduce's compile-time routed scale. A tile that does not
         fit the CU's LDS beside this kernel's arena falls back to the first of
         ``SH_FALLBACK_TILES`` that does, on the plain shared set (the set was

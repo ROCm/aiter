@@ -11,7 +11,7 @@ import flydsl.expr as fx
 import torch
 
 from .kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.tensor_shim import NULL_PTR, _run_compiled, current_stream_arg, ptr_arg
 
 _SUPPORTED_CLUSTER_M = (1, 2, 4)
 _SUPPORTED_CLUSTER_N = (1, 2, 3, 4)
@@ -262,7 +262,6 @@ def flydsl_grouped_gemm_a8w4_masked(
     from .iod_locality import mode as iod_mode
 
     b_placed, loc_group = lookup(w, w_scales, N, K, tile_n, tile_k)
-    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
     iod_loc = 0
     if b_placed and schedule_fits(tile_n, cluster_n, loc_group):
         iod_loc = iod_mode()
@@ -272,12 +271,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         # M-cluster barrier its peers wait in; cluster_m only buys B multicast.
         cluster_m = 1
     persistent_workers = resolve_persistent_workers(stage, persistent_workers)
-    if shared is not None:
-        # The FP8 down tasks are appended to the routed grid. Keep the
-        # placed weight reader but use the non-persistent grid for both.
-        iod_loc = persistent_workers = 0
-        persistent_contiguous_chunks = reuse_resident_b = 0
-        defer_output_store_wait = 0
     if persistent_workers < 0:
         raise ValueError("persistent_workers must be nonnegative")
     defer_output_store_wait = int(defer_output_store_wait)
@@ -447,13 +440,51 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    # Cached launchers need all runtime arguments, even for unused pointers.
-    shared_spec = shared.spec(2) if shared is not None else ()
-    shared_args = (
-        tuple(map(ptr_arg, shared.buffers(2))) if shared_spec else (bias_ptr,) * 5
+    specialization_key = (
+        gemm_spec,
+        route_spec,
+        quant_spec,
+        tdm_spec,
+        ep_spec,
+        layout_spec,
+        loc_group,
+        moe_spec,
+        # Warmup passes meta tensors on the target device's current stream.
+        torch.cuda.current_device() if out.is_meta else out.device.index,
     )
+    shared_args = ()
+    sync = None
+    if enable_ep_scatter and stage2_scatter.shared_gemm2 is not None:
+        from .kernels.shared_expert_gfx1250 import launch_shared_gemm2_ep
+
+        launcher = launch_shared_gemm2_ep()
+        shared, sync = stage2_scatter.shared_gemm2
+        if not persistent_workers or cluster_m != 1:
+            sync = None
+        if sync is not None:
+            sync_spec = (int(sync.rank), int(sync.barrier_offset))
+            sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
+        else:
+            sync_spec = ()
+            sync_args = (NULL_PTR, NULL_PTR)
+        shared_args = (
+            shared.down_specs,
+            ptr_arg(shared.output),
+            ptr_arg(shared.a2),
+            ptr_arg(shared.w2),
+            ptr_arg(shared.a2_scale),
+            ptr_arg(shared.w2_scale),
+            shared.x.shape[0],
+            sync_spec,
+            *sync_args,
+        )
+        specialization_key += (shared.down_specs, sync_spec)
+    else:
+        launcher = (
+            launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
+        )
     _run_compiled(
-        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
+        launcher,
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
@@ -479,21 +510,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         loc_group or 1,
         expert_tile_map_ptr,
         *moe_spec,
-        shared_spec,
         *shared_args,
-        fx.Int32(shared.x.shape[0] if shared_spec else 0),
-        specialization_key=(
-            gemm_spec,
-            route_spec,
-            quant_spec,
-            tdm_spec,
-            ep_spec,
-            layout_spec,
-            loc_group,
-            moe_spec,
-            # Warmup passes meta tensors on the target device's current stream.
-            shared_spec,
-            torch.cuda.current_device() if out.is_meta else out.device.index,
-        ),
+        specialization_key=specialization_key,
     )
+    if sync is not None:
+        sync.consumed = True
     return out

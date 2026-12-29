@@ -14,13 +14,13 @@ from ..combine import (
     COMBINE_LDS_BUDGET,
     _make_combine_direct_reduce,
     _make_combine_fused_reduce,
-    _make_combine_fused_sync,
     combine_direct_reduce_blocks,
     combine_reduce_lds_bytes,
 )
+from ..combine_sync import COMBINE_ARRIVAL_WORDS, _make_combine_fused_sync
 from ..config import _WAVE_SIZE
 from ..recipe import _COMBINE_WIRE_QUANT, MegaMoEConfig
-from ..types import Stage2ScatterContext, _from_gpu_ptr
+from ..types import Stage2ScatterContext, Stage2SyncContext, _from_gpu_ptr
 from .base import (
     BatchLayout,
     Routing,
@@ -141,10 +141,19 @@ class _FusedScatterCombine:
     def build(self, res: _EpResources) -> None:
         self.res = res
         config = self.config
-        self._cross_device_flag = torch.ones(
-            1, dtype=torch.int64, device=res.total_recv.device
+        self._gemm2_sync = Stage2SyncContext(
+            rank=config.rank,
+            barrier_offset=res.arena.offset("cross_device_barrier"),
+            arrivals=torch.zeros(
+                COMBINE_ARRIVAL_WORDS, dtype=torch.int32, device=res.total_recv.device
+            ),
+            phase=torch.ones(1, dtype=torch.int64, device=res.total_recv.device),
         )
-        self._reduces = {}
+        self._reduces = {
+            (bits, count, 1.0): self._make_reduce(bits, count)
+            for bits in self._tiles
+            for count in (0, 1)
+        }
         if self._post_norm:
             self._norm_slots = torch.empty(
                 (config.max_tokens_per_rank * config.topk, config.hidden_dim),
@@ -157,14 +166,25 @@ class _FusedScatterCombine:
             off_xdb_mem=res.arena.offset("cross_device_barrier"),
         )
 
+        self._try_preload((0, 1))
+
+    def _try_preload(self, counts):
         from aiter.aot.flydsl.call_warm_up import _enabled
 
         from ..warmup import try_preload
 
         if _enabled():
-            try_preload("the gfx1250 MegaMoE combine", self._preload)
+            try_preload("the gfx1250 MegaMoE combine", self._preload, counts)
 
-    def _preload(self):
+    def preload_shared(self, count):
+        if (
+            count > 1
+            and not torch.cuda.is_current_stream_capturing()
+            and any((bits, count, 1.0) not in self._reduces for bits in self._tiles)
+        ):
+            self._try_preload((count,))
+
+    def _preload(self, shared_counts):
         """Compile the combine launchers locally: no barrier or peer writes."""
         from ...tensor_shim import preload_launches
 
@@ -176,50 +196,47 @@ class _FusedScatterCombine:
         with preload_launches():
             stream = fx.Stream(torch.cuda.current_stream())
             _run_compiled(self._sync, res.arena.handle, 0, config.rank, stream)
-            # Without and with one shared expert; a larger stack compiles its
-            # reducer at its first launch.
-            for bits in (0,) if self._post_norm else self._tiles:
-                for shared_count in (0, 1):
+            for bits in self._tiles:
+                for shared_count in shared_counts:
                     launch = self._reduce(bits, shared_count)
-                    # Both the direct and MX launchers take five scalar
-                    # arguments plus the stream.
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
 
-    def _reduce(self, bits: int, shared_count: int, routed_scale: float = 1.0):
-        """Cache a reducer per wire, shared expert count and routed scale."""
+    def _reduce(self, bits: int, shared_count: int, routed_scale=1.0):
         key = (bits, shared_count, routed_scale)
         if key not in self._reduces:
-            config = self.config
-            common = {
-                "experts_per_token": config.topk,
-                "hidden_dim": config.hidden_dim,
-                "slot_stride_nbytes": (
-                    config.hidden_dim * 2
-                    if self._post_norm
-                    else config.combine_slot_stride_for(bits)
-                ),
-                "add_shared": shared_count,
-            }
-            if bits == 0 and not self._post_norm:
-                self._reduces[key] = _make_combine_direct_reduce(
-                    **common, routed_scale=routed_scale
-                )
-            else:
-                toks, chunks = self._tiles[bits]
-                lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
-                self._reduces[key] = _make_combine_fused_reduce(
-                    **common,
-                    block_num=512,
-                    warp_num_per_block=lanes // _WAVE_SIZE,
-                    quant_bits=bits,
-                    tokens_per_block=toks,
-                    chunks_per_iter=chunks,
-                    apply_route_weight=self._post_norm,
-                )
+            self._reduces[key] = self._make_reduce(bits, shared_count, routed_scale)
         return self._reduces[key]
+
+    def _make_reduce(self, bits: int, shared_count: int, routed_scale=1.0):
+        post_norm = self._post_norm
+        config = self.config
+        common = {
+            "experts_per_token": config.topk,
+            "hidden_dim": config.hidden_dim,
+            "slot_stride_nbytes": (
+                config.hidden_dim * 2
+                if post_norm
+                else config.combine_slot_stride_for(bits)
+            ),
+            "add_shared": shared_count,
+        }
+        if bits == 0 and not post_norm:
+            return _make_combine_direct_reduce(**common, routed_scale=routed_scale)
+        toks, chunks = self._tiles[bits]
+        lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
+        return _make_combine_fused_reduce(
+            **common,
+            block_num=512,
+            warp_num_per_block=lanes // _WAVE_SIZE,
+            quant_bits=bits,
+            tokens_per_block=toks,
+            chunks_per_iter=chunks,
+            apply_route_weight=post_norm,
+        )
 
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         config, arena = self.config, self.res.arena
+        self._gemm2_sync.consumed = False
         grouped = batch.layout is BatchLayout.EXPERT_GROUPED
         scatter = Stage2ScatterContext(
             arena_handle=arena.handle,
@@ -288,18 +305,19 @@ class _FusedScatterCombine:
                 )
         if (self._post_norm or quant_bits) and routed_scale != 1.0:
             raise ValueError("routed_scale is applied only by the bf16-wire reduce")
-        reduce = self._reduce(quant_bits, shared_count, routed_scale)
         stream = fx.Stream(torch.cuda.current_stream())
-        # 1-block cross-device barrier, then the barrier-free reduce on the
-        # same stream; the kernel boundary gives the reduce its visibility.
-        _run_compiled(
-            self._sync,
-            res.arena.handle,
-            self._cross_device_flag.data_ptr(),
-            self.config.rank,
-            stream,
-        )
+        # Persistent GEMM2 synchronizes peers itself. Other compute paths need
+        # the separate sync kernel; either boundary orders the following reduce.
+        if not self._gemm2_sync.consumed:
+            _run_compiled(
+                self._sync,
+                res.arena.handle,
+                self._gemm2_sync.phase.data_ptr(),
+                self.config.rank,
+                stream,
+            )
         shared_ptr = 0 if shared_add is None else shared_add.data_ptr()
+        reduce = self._reduce(quant_bits, shared_count, routed_scale)
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
             _run_compiled(

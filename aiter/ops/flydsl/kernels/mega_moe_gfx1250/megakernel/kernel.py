@@ -136,9 +136,8 @@ def make_megakernel(
     ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
     ``stream``.
 
-    ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
-    of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
-    the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
+    ``shared_experts`` is the host's shared FFN spec, or ``()`` for none.
+    Its final pair selects the scale rows for W1 and W2, defaulting to (32, 32).
     ``external_add``: read one already-ready BF16 plane from ``sh_out``.
     It participates only in the reduce, never in shared task scheduling.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
@@ -336,7 +335,7 @@ def make_megakernel(
         int(shared_experts[5]) if len(shared_experts or ()) > 5 else shared.SH_CTAS
     )
     SH_PLACE = bool(shared_experts[6]) if len(shared_experts or ()) > 6 else False
-    SH_W1X32 = bool(shared_experts[7]) if len(shared_experts or ()) > 7 else False
+    SH_SCALE_ROWS = shared_experts[7] if len(shared_experts or ()) > 7 else (32, 32)
     SH_TILE = (
         tuple(int(v) for v in shared_experts[3])
         if len(shared_experts or ()) > 3
@@ -350,6 +349,7 @@ def make_megakernel(
         sh_kw.update(
             SI=SI,
             SH_TM=SH_TM,
+            SH_LIMIT=SH_LIMIT,
             SH_NTU=2 * SI // SH_TN,
             SH_NTD=H // SH_TN,
             SH_MTS=-(-int(max_tok_per_rank) // SH_TM),
@@ -918,7 +918,7 @@ def make_megakernel(
                 tile=SH_TILE,
                 swiglu_limit=SH_LIMIT,
                 swiglu_oai=SH_OAI,
-                w_scale_1x32=SH_W1X32,
+                scale_rows=SH_SCALE_ROWS,
             )
             sh_sfx += f"c{SH_NCTA}" + ("p" if SH_PLACE else "")
             ARENA_LDS = max(ARENA_LDS, sh_arena)

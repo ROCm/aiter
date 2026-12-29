@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Local FP8 shared-expert tiles for S1F, grouped GEMM and the megakernel."""
+"""Local FP8 shared-expert tiles reused by grouped GEMM and S1F."""
+
+import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr
 
+from aiter.jit.utils.chip_info import gfx1250_lds_residency
 from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
 
-# (tile_m, tile_n, tile_k) by resident four-wave CTAs/CU.
-_TILES = {1: (128, 256, 256), 2: (128, 256, 128), 4: (64, 128, 128)}
+from .gemm_common_gfx1250 import shared_buffer_limit
 
 
 def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
@@ -21,30 +23,35 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     """
     if kernel_attrs.get("rocdl.waves_per_eu") == "1":
         return 1
-    resident = 327680 // ((lds_bytes + 2047) // 2048 * 2048)
+    resident = gfx1250_lds_residency(lds_bytes)
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
 def build_shared_projection(
-    n,
-    k,
-    *,
-    tile,
-    m_warp,
-    n_warp,
-    lds_base,
-    w_scale_1x32,
-    gate_up,
-    swiglu_limit=0.0,
-    swiglu_oai=False,
-    c_cache_modifier=0,
+    spec, *, m_warp, n_warp, lds_base, gate_up, activation, c_cache_modifier=0
 ):
-    """Build one (expert, m-tile, n-tile) task, independent of queue order."""
-    tm, tn, tk, nb = tile
-    if w_scale_1x32 and k % tk:
-        raise ValueError("1x32 shared weight scales need K divisible by tile_k")
-    if swiglu_limit < 0:
-        raise ValueError("shared swiglu_limit must be >= 0")
+    """Build a single (expert, M tile, N tile) projection for either scheduler."""
+    n, k, tm, tn, tk, nb, scale_rows, experts = spec
+    if tm == tn:
+        m_warp = n_warp = 2
+    if activation not in ("silu", "swiglu"):
+        raise ValueError("inline shared tasks support only SiLU and SwiGLU")
+    if experts < 1:
+        raise ValueError("shared tasks require a positive expert count")
+    if min(n, k, tm, tn, tk) <= 0 or not all(
+        (
+            scale_rows in (1, 32),
+            nb >= 2,
+            tm % (16 * m_warp) == 0,
+            tn % (16 * n_warp) == 0,
+            tn % (64 if gate_up else 32) == 0,
+            n % tn == 0,
+            tk % 128 == 0,
+            k % 32 == 0,
+            nb <= shared_buffer_limit(k, tk, inline=True),
+        )
+    ):
+        raise ValueError("Invalid shared task shape or pipeline configuration")
     gemm, block, name, layout = build_gemm_a8w8_task(
         tile_m=tm,
         tile_n=tn,
@@ -52,46 +59,47 @@ def build_shared_projection(
         m_warp=m_warp,
         n_warp=n_warp,
         out_is_f16=0,
-        num_buffers=min(nb, (k + tk - 1) // tk + 1),
+        num_buffers=nb,
         cluster_m=1,
         cluster_n=1,
         is_mxscale=True,
         block_size=32,
-        b_scale_32x32=not w_scale_1x32,
+        b_scale_32x32=scale_rows == 32,
         k_tail=bool(k % tk),
         fuse_quant_out=gate_up,
-        gate_up=gate_up,
+        gu_interleaved=gate_up,
+        fuse_act_mul=gate_up,
+        activation=activation,
         inline_task=True,
-        lds_base=lds_base,
         c_cache_modifier=c_cache_modifier,
-        swiglu_limit=float(swiglu_limit) if gate_up else 0.0,
-        swiglu_oai=bool(swiglu_oai) and gate_up,
+        lds_base=lds_base,
     )
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2
-    scale_bytes = n * k // (32 if w_scale_1x32 else 1024)
 
-    def project(buffers, rows, columns, inner, expert, m_tile, n_tile):
-        out, a, b, sa, sb, sc = buffers
-        e = fx.Int64(expert)
-        row = e * fx.Int64(rows)
-        out = fx.recast_iter(fx.Int8, out) + row * (width * output_bytes)
-        a = fx.recast_iter(fx.Int8, a)
-        sa = fx.recast_iter(fx.Int8, sa)
-        # Gate/up reads the same local input for every expert. Down reads
-        # that expert's quantized intermediate and writes BF16, without scales.
-        if gate_up:
-            sc = fx.recast_iter(fx.Int8, sc) + row * (width // 32)
-        else:
-            a = a + row * k
-            sa = sa + row * (k // 32)
-            sc = out
+    def project(buffers, rows, columns, inner, expert, m_tile, n_tile, swiglu_limit):
+        arg_out, arg_a, arg_b, arg_sa, arg_sb, arg_sc = buffers
+        expert = fx.Int64(expert)
+        row_count = fx.Int64(rows)
+        out = fx.recast_iter(fx.Int8, arg_out) + expert * (
+            row_count * width * output_bytes
+        )
+        a = fx.recast_iter(fx.Int8, arg_a)
+        sa = fx.recast_iter(fx.Int8, arg_sa)
+        if const_expr(not gate_up):
+            a = a + expert * (row_count * k)
+            sa = sa + expert * ((row_count * (k // 32) + 7) // 8 * 8)
+        b = fx.recast_iter(fx.Int8, arg_b) + expert * (n * k)
+        sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // (scale_rows * 32))
+        sc = fx.recast_iter(fx.Int8, arg_sc)
+        if const_expr(gate_up):
+            sc = sc + expert * ((row_count * (width // 32) + 7) // 8 * 8)
         gemm(
             out,
             a,
-            fx.recast_iter(fx.Int8, b) + e * (n * k),
+            b,
             sa,
-            fx.recast_iter(fx.Int8, sb) + e * scale_bytes,
+            sb,
             rows,
             columns,
             inner,
@@ -102,41 +110,29 @@ def build_shared_projection(
             m_tile,
             n_tile,
             fx.Int32(0),
+            swiglu_limit if gate_up else 0.0,
+            0.0,
+            0.0,
         )
 
     return project, block, name, layout
 
 
 def build_shared_task(
-    spec,
-    *,
-    m_warp,
-    n_warp,
-    lds_base,
-    occupancy,
-    gate_up=False,
-    swiglu_limit=0.0,
-    swiglu_oai=False,
+    spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
 ):
-    """Adapt the projection to the flat task IDs of S1F and grouped GEMM2."""
-    experts, n, k, w_scale_1x32 = spec
-    tm, tn, tk = _TILES[occupancy]
-    if w_scale_1x32 and k % tk:
-        tk = 128
+    """Map a staged flat task ID to one shared projection tile."""
+    n, _, tm, tn, _, _, _, experts = spec
     project, block, name, layout = build_shared_projection(
-        n,
-        k,
-        tile=(tm, tn, tk, 3),
+        spec,
         m_warp=m_warp,
         n_warp=n_warp,
         lds_base=lds_base,
-        w_scale_1x32=w_scale_1x32,
         gate_up=gate_up,
-        swiglu_limit=swiglu_limit,
-        swiglu_oai=swiglu_oai,
+        activation=activation,
     )
     lds_bytes = layout["arena"] + (256 if gate_up else 0)
-    if occupancy * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
+    if occupancy > gfx1250_lds_residency(lds_bytes):
         raise ValueError("shared spec exceeds the routed occupancy LDS budget")
     nt = n // tn
 
@@ -152,12 +148,42 @@ def build_shared_task(
         columns: fx.Int32,
         inner: fx.Int32,
         task_id: fx.Int32,
+        swiglu_limit: fx.Float32 = float("inf"),
     ):
         mt = (rows + tm - 1) // tm
-        expert = fx.Int32(0) if const_expr(experts == 1) else task_id // (mt * nt)
+        expert = (
+            fx.Int64(0) if const_expr(experts == 1) else fx.Int64(task_id // (mt * nt))
+        )
         tile = task_id if const_expr(experts == 1) else task_id % (mt * nt)
-        buffers = (arg_out, arg_a, arg_b, arg_sa, arg_sb, arg_sc)
-        project(buffers, rows, columns, inner, expert, tile // nt, tile % nt)
+        project(
+            (arg_out, arg_a, arg_b, arg_sa, arg_sb, arg_sc),
+            rows,
+            columns,
+            inner,
+            expert,
+            tile // nt,
+            tile % nt,
+            swiglu_limit,
+        )
 
-    sfx = f"_cl{swiglu_limit:g}" if swiglu_limit > 0 else ""
-    return task, block, f"shared_e{experts}_{name}{sfx}", layout, tm, experts * nt
+    return task, block, f"shared_e{experts}_{name}", layout, experts * nt
+
+
+@functools.cache
+def launch_shared_gemm2_ep():
+    """EP embeds a process-local window handle, so this launcher stays on JIT."""
+    from .mxfp4_preshuffle_gfx1250_tdm import _launch_gemm_a8w4_tdm
+    from .tensor_shim import bind_jit_args
+
+    def sync(*args):
+        # Import mori only when tracing the fused synchronization path.
+        from .mega_moe_gfx1250.combine_sync import combine_sync
+
+        combine_sync(*args)
+
+    return bind_jit_args(
+        _launch_gemm_a8w4_tdm,
+        build_shared_task=build_shared_task,
+        shared_occupancy_for_routed=shared_occupancy_for_routed,
+        combine_sync=sync,
+    )

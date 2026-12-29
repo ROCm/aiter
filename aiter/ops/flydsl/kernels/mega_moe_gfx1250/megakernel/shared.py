@@ -39,6 +39,7 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import shared_spec
 from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import build_shared_projection
 
 from ..s1f_stage1 import SCOPE_DEV, _uniform
@@ -175,7 +176,7 @@ def build_shared_tasks(
     tile=SH_FALLBACK_TILES[0],
     swiglu_limit=0.0,
     swiglu_oai=False,
-    w_scale_1x32=False,
+    scale_rows=(32, 32),
 ):
     """(gate/up task, down task, name suffix, LDS arena bytes) for ``experts``
     shared FFNs of ``hidden`` x ``inter``: the a8w8 inline tasks
@@ -191,19 +192,18 @@ def build_shared_tasks(
     if (2 * SI) % tn or H % tn or tn % 64 or SI % 32 or H % 32:
         raise ValueError(f"shared tile_n={tn} must divide 2*{SI} and {H}")
     tasks, arena = [], 0
-    for gate_up, n, k in ((True, 2 * SI, H), (False, H, SI)):
+    for gate_up, n, k, rows in (
+        (True, 2 * SI, H, scale_rows[0]),
+        (False, H, SI, scale_rows[1]),
+    ):
         task, block, _name, lay = build_shared_projection(
-            n,
-            k,
-            tile=(tm, tn, tk, nb),
+            shared_spec(n, k, experts, (tm, tn, tk, nb), rows),
             m_warp=mw,
             n_warp=4 // mw,
             lds_base=lds_holder,
-            w_scale_1x32=w_scale_1x32,
+            activation="swiglu" if swiglu_oai else "silu",
             gate_up=gate_up,
             c_cache_modifier=SCOPE_DEV,
-            swiglu_limit=swiglu_limit,
-            swiglu_oai=swiglu_oai,
         )
         if block != 128:
             raise ValueError(f"expected a 4-wave shared GEMM block, got {block}")
@@ -214,8 +214,8 @@ def build_shared_tasks(
         sfx += f"_cl{float(swiglu_limit):g}"
     if swiglu_oai:
         sfx += "oai"
-    if w_scale_1x32:
-        sfx += "s1"
+    if scale_rows != (32, 32):
+        sfx += f"s{scale_rows[0]}x{scale_rows[1]}"
     return tasks[0], tasks[1], sfx, arena
 
 
@@ -236,6 +236,7 @@ def bind(kc):
     is_t0, par, rsrc_ctl, tok = kc.is_t0, kc.par, kc.rsrc_ctl, kc.tok
     spin_end, spin_fail = kc.spin_end, kc.spin_fail
     up_task, down_task = kc.sh_up, kc.sh_down
+    limit = kc.SH_LIMIT or float("inf")
     a_x, a_xs, a_w1, a_w1s, a_w2, a_w2s, a_a2, a_a2s, a_out = kc.sh_args
     up_buffers = (a_a2, a_x, a_w1, a_xs, a_w1s, a_a2s)
     down_buffers = (a_out, a_a2, a_w2, a_a2s, a_w2s, a_out)
@@ -305,7 +306,9 @@ def bind(kc):
         return is_up, e, m, xcc + j * fx.Int32(NXCC)
 
     def up_item(e, m, n):
-        up_task(up_buffers, tok, fx.Int32(2 * SI), fx.Int32(H), e, m, n)
+        up_task(
+            up_buffers, tok, fx.Int32(2 * SI), fx.Int32(H), e, m, n, fx.Float32(limit)
+        )
         # Every wave's a2 / e8m0 stores (SCOPE_DEV) retired: count it.
         rocdl.s_wait_storecnt(0)
         rocdl.s_barrier_signal(-1)
@@ -336,7 +339,7 @@ def bind(kc):
             live = alive(t_end)
         if cur != gen:
             spin_fail(SH_SITE)
-        down_task(down_buffers, tok, fx.Int32(H), fx.Int32(SI), e, m, n)
+        down_task(down_buffers, tok, fx.Int32(H), fx.Int32(SI), e, m, n, 0.0)
         # The task waited its TDM output store before its closing barrier.
         if is_t0:
             old = fx.Int32(comm_ops.atomic_add_agent(sh_va, fx.Int32(1)))

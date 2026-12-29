@@ -37,6 +37,7 @@ class _MoriCombine:
     wires = ("bf16", "fp4")
     accepted_layouts = frozenset({BatchLayout.TOKEN_MAJOR})
     uses_mori = True
+    adds_shared = False
 
     def __init__(self, config: MegaMoEConfig, caps: _MoriCapabilities):
         self.config = config

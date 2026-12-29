@@ -52,7 +52,7 @@ S1F is unavailable, with no extra routing columns.
 Single-layer runs receive prepared local FP8 activations; input quantization
 is outside graph capture and timing. Chained multilayer runs include it because
 each layer's input depends on the preceding output.
-This path requires fused scatter; fused shared down needs non-persistent GEMM2.
+This path requires fused scatter. W1 uses 32G/32U for 32x32 and GUGU for 1x32.
 
 ``-tpr`` accepts one count for all ranks or one count per rank, e.g.
 ``-tpr 64 128 256 512`` on EP4. Every rank allocates the same maximum capacity
@@ -135,6 +135,7 @@ Local FP8 shared experts (DSV4.1 Flash EP4, one layer):
       --acc_verify 1 --profile_table 0
     # Use --fp8_shared_experts 2 to check multiple shared FFNs, and -tpr 65
     # to cover a partial M tile. Set the count to 0 for the routed baseline.
+    # Use --fp8_shared_scale 1x32 for GUGU or 32x32 for 32G/32U.
     # Set AITER_MEGA_S1F=0 to verify the internal standalone A8W8 fallback.
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
@@ -183,6 +184,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
     moe_shuffle_weight_iod,
     moe_shuffle_weight_scale,
+    shuffle_scale_n32k4,
     shuffle_weight,
 )
 from aiter.utility import fp4_utils
@@ -370,14 +372,6 @@ def _mxfp4_dequant(w_qt, w_scale, orig_shape):
     return (wf * sf).to(torch.float32)
 
 
-def _gguu_to_gugu_rows(t):
-    """`(E, 2*I, ...)` GGUU [g..,u..] -> GUGU [g0,u0,g1,u1,...]."""
-    _E, two_inter = t.shape[:2]
-    inter = two_inter // 2
-    g, u = t[:, :inter], t[:, inter:]
-    return torch.stack([g, u], dim=2).flatten(1, 2).contiguous()
-
-
 def raw_quant_weights(w1, w2):
     """Quantize (unshuffled) a group of routed-expert weights."""
     w1_qt, w1_s = _mxfp4_quant(w1)
@@ -427,16 +421,13 @@ def _swiglu_oai(gate, up, limit=0.0):
 _SHARED_OPT = {"rows": 32, "routed_scale": 1.0}
 
 
-def _fp8_shared_reference(x, weights, swiglu_limit=0.0, activation=ActivationType.Silu):
+def _fp8_shared_reference(x, weights, activate):
     """Independent shared FFN reference, including BF16 and MXFP8 boundaries."""
     x = _mxfp8_dequant(*_mxfp8_quant(x.to(dtypes.bf16)))
     outputs = []
     for w1, w2 in zip(*weights):
         gate_up = (x @ w1.t()).to(dtypes.bf16).float()
-        act_fn = _swiglu_oai if activation == ActivationType.Swiglu else _silu_mul
-        activation_out = act_fn(gate_up[:, 0::2], gate_up[:, 1::2], swiglu_limit).to(
-            dtypes.bf16
-        )
+        activation_out = activate(*gate_up.chunk(2, dim=-1)).to(dtypes.bf16)
         a2 = _mxfp8_dequant(*_mxfp8_quant(activation_out))
         outputs.append((a2 @ w2.t()).to(dtypes.bf16))
     return torch.stack(outputs)
@@ -860,8 +851,7 @@ class RefModel:
             wd = self._cache[g] = (w1d, w2d)
         return wd
 
-    def _ffn(self, x, w1d, w2d):
-        gate, up = (x @ w1d.t()).chunk(2, dim=-1)
+    def _activate(self, gate, up):
         if self.spec["activation"] == ActivationType.Situv2:
             act = _situv2(
                 gate, up, self.spec["situ_beta"], self.spec["situ_linear_beta"]
@@ -870,7 +860,11 @@ class RefModel:
             act = _swiglu_oai(gate, up, self.swiglu_limit)
         else:
             act = _silu_mul(gate, up, self.swiglu_limit)
-        return act @ w2d.t()
+        return act
+
+    def _ffn(self, x, w1d, w2d):
+        gate, up = (x @ w1d.t()).chunk(2, dim=-1)
+        return self._activate(gate, up) @ w2d.t()
 
     def layer(self, x, ids, wts):
         """x [ct,H] fp32; ids/wts [ct,topk]. RMSNorm the input, then the routed
@@ -889,8 +883,7 @@ class RefModel:
             shared_outputs = _fp8_shared_reference(
                 xn,
                 self.fp8_shared_weights,
-                self.swiglu_limit,
-                self.spec["activation"],
+                self._activate,
             )
             out = out.to(dtypes.bf16)
             for shared_output in shared_outputs:
@@ -1076,24 +1069,15 @@ class DeviceMoEPipeline:
         self.comm.barrier()
 
     def _pack_shared(self, x0, weights):
-        from aiter.ops.flydsl.shared_expert import SharedExperts
+        from aiter.ops.flydsl.shared_expert import SharedExperts, shuffle_shared_gate_up
 
         (w1, s1), (w2, s2) = weights
-        if _SHARED_OPT["rows"] == 1:
-            # 1x32 scales as a checkpoint holds them, in the n32k4 layout
-            from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
-
-            s1, s2 = (
-                torch.stack(
-                    [shuffle_mxfp8_bpreshuffle_scale(e) for e in s]
-                ).contiguous()
-                for s in (s1, s2)
-            )
+        if s2.shape[1] == w2.shape[1]:
+            s2 = shuffle_scale_n32k4(s2).view_as(s2)
         return SharedExperts(
             torch.empty_like(x0, dtype=torch.float8_e4m3fn),
             torch.empty((self.ct, self.hdim // 32), dtype=torch.uint8, device=self.dev),
-            shuffle_weight(w1, layout=(16, 16)),
-            s1,
+            *shuffle_shared_gate_up(w1, s1),
             shuffle_weight(w2, layout=(16, 16)),
             s2,
         )
@@ -1102,7 +1086,7 @@ class DeviceMoEPipeline:
         """A megakernel step bypasses the staged dispatch and its S1F verdict."""
         if self.combine_quant != "none":
             return None
-        mk = self.mega._ep.megakernel_for(self.recv_bound)
+        mk = self.mega._megakernel_for(self.recv_bound, self.fp8_shared)
         if mk is None or (
             self.fp8_shared is not None
             and not mk.serves_shared(self.fp8_shared, self.ct)
@@ -1118,6 +1102,9 @@ class DeviceMoEPipeline:
             "capacity": self.max_tokens_per_rank,
             "recv_bound": self.recv_bound,
             "megakernel": self.megakernel_layout(),
+            "shared_scale_rows": (
+                self.fp8_shared.scale_rows if self.fp8_shared is not None else None
+            ),
             "shared_experts": (
                 self.fp8_shared.output.shape[0] if self.fp8_shared is not None else 0
             ),
@@ -2001,8 +1988,7 @@ def main(argv=None):
                 else "activation quantization is included in timing"
             )
             print(
-                "# local FP8 shared experts bypass dispatch; "
-                f"{quant_scope}; GEMM2 persistent workers=0",
+                f"# local FP8 shared experts ({args.fp8_shared_scale}) bypass dispatch; {quant_scope}",
                 flush=True,
             )
         if skipped_unfused_compact:
@@ -2032,7 +2018,7 @@ def main(argv=None):
         if not n_fp8_shared:
             return w1, w2, s1, s2, None
         fp8 = (
-            _mxfp8_quant(_gguu_to_gugu_rows(s1), _SHARED_OPT["rows"]),
+            _mxfp8_quant(s1, _SHARED_OPT["rows"]),
             _mxfp8_quant(s2, _SHARED_OPT["rows"]),
         )
         return w1, w2, None, None, fp8
@@ -2256,6 +2242,7 @@ def main(argv=None):
                     "topk": topk,
                     "fused_shared_experts": n_shared,
                     "fp8_shared_experts": n_fp8_shared,
+                    "fp8_shared_scale_rows": _SHARED_OPT["rows"],
                     "swiglu_limit": args.swiglu_limit,
                     "routing": routing_name,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
@@ -2483,8 +2470,8 @@ def _parse_args(argv=None):
         "--fp8_shared_scale",
         choices=["32x32", "1x32"],
         default="32x32",
-        help="weight scales of the FP8 shared FFNs: one E8M0 per 32x32 block, or "
-        "per 1x32 row block (n32k4 layout), as a checkpoint with per-row scales",
+        help="FP8 shared W1 interleaves 32-row blocks for 32x32, or single rows "
+        "for 1x32 (n32k4 scales)",
     )
     p.add_argument(
         "--routed_scale",
@@ -2644,21 +2631,21 @@ def _parse_args(argv=None):
     if args.fp8_shared_experts:
         if args.fused_shared_experts:
             p.error("choose either --fp8_shared_experts or --fused_shared_experts")
-        if args.hidden <= 0 or args.hidden % 256 or args.inter <= 0 or args.inter % 128:
-            p.error("local FP8 shared experts need positive H/I multiples of 256/128")
+        if (
+            args.hidden <= 0
+            or args.hidden % 256
+            or args.inter < 256
+            or args.inter % 128
+        ):
+            p.error(
+                "local FP8 shared experts need H divisible by 256 and I >= 256 divisible by 128"
+            )
         if (
             args.stage2_fused != "true"
             or args.quant_type != "a4w4_mxfp4"
             or args.dispatch_wire not in ("auto", "fp4")
         ):
             p.error("local FP8 shared experts require fused scatter and FP4 dispatch")
-        workers = os.environ.get(
-            "AITER_FLYDSL_PERSISTENT_WORKERS2",
-            os.environ.get("AITER_FLYDSL_PERSISTENT_WORKERS", "0"),
-        )
-        if int(workers):
-            p.error("local FP8 shared down requires AITER_FLYDSL_PERSISTENT_WORKERS2=0")
-        os.environ.setdefault("AITER_FLYDSL_PERSISTENT_WORKERS2", "0")
     if args.shared_experts is not None:
         p.error(
             "--shared_experts (a dense shared FFN added after the MoE) is gone; "

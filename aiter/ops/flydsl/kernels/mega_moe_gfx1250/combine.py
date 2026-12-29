@@ -19,22 +19,15 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Barrier-wait and top-k reduce kernel for gfx1250 Stage2-fused MegaMoE."""
+"""Top-k reduce kernels for gfx1250 Stage2-fused MegaMoE."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import mori.cco.device.flydsl as cco
 from flydsl.expr import arith, const_expr, range_constexpr, tdm_ops
 from flydsl.expr.rocdl import cvt_scale_pk8_f32_fp4, cvt_scale_pk8_f32_fp8
 from flydsl.expr.typing import Int32, Int64, T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
-from aiter.ops.flydsl.kernels.buffer_ops import (
-    buffer_load,
-    buffer_store,
-    create_buffer_resource_from_addr,
-)
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     make_lds_copy_ops,
     workgroup_barrier,
@@ -52,74 +45,6 @@ CHUNK_ELEMS = COMBINE_CHUNK
 # Elements each lane reduces per round. On the MXFP8 wire 16 fp8 sit inside one
 # 32-element MX block, so a round needs exactly one scale byte.
 LANE_BYTES = 16
-
-
-# The cross-device xdb barrier is combine's own, not shared with dispatch's: it
-# waits on monotonic per-rank phase slots, while dispatch gates on a grid-wide
-# disp_bar count and then hands each peer its recv_num. Different state, so nothing
-# to factor out.
-def _make_combine_fused_sync(
-    *,
-    rank,
-    npes,
-    off_xdb_mem,
-):
-    """Stage A: wait until every peer's gemm2 P2P writes into comb_inp land.
-
-    Launch this before the reduce kernel; its retirement is stream-ordered, so
-    the reduce needs no in-kernel fence and its grid stays unconstrained.
-
-    One thread per peer pushes the phase and polls that peer's local slot. The
-    block is rounded up to whole waves, so rack-scale domains larger than one
-    wave are covered without a cross-wave dependency or barrier -- the kernel's
-    cost is the peer wait, not thread count.
-
-    Being a rendezvous, it also fences the next dispatch off the regions this
-    forward still reads, which is what lets ``Routing.source_token_map`` hand
-    gemm2 a live view of ``recv_to_src_token`` instead of a copy.
-    """
-
-    sync_block_size = ((npes + WAVE - 1) // WAVE) * WAVE
-
-    @flyc.kernel(known_block_size=[sync_block_size, 1, 1])
-    def ep_combine_fused_sync(
-        arena: Int64,
-        addr_xdb_flag: Int64,
-        my_lsa_rank: Int32,
-    ):
-        tid = fx.thread_idx.x
-        window = cco.Window(arena)
-        rsrc_xdb_flag = create_buffer_resource_from_addr(addr_xdb_flag)
-        phase = fx.Int64(buffer_load(rsrc_xdb_flag, 0, vec_width=1, dtype=T.i64))
-        # push this call's phase to every peer's shared xdb slot [rank]
-        if tid < npes:
-            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb_mem)) + fx.Int64(rank) * 8
-            comm_ops.store_i64_global_system(xdb_remote, phase)
-        # advance the counter for the next call (single writer, no atomic)
-        if tid == 0:
-            buffer_store(phase + arith.constant(1, type=T.i64), rsrc_xdb_flag, 0)
-        # `>=` not `==`: a faster peer can lap us and overwrite its monotonic push
-        # with a higher call count before we read it.
-        if tid < npes:
-            xdb_peer_slot = (
-                fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb_mem)) + fx.Int64(tid) * 8
-            )
-            comm_ops.spin_until_ge_i64(xdb_peer_slot, phase)
-
-    @flyc.jit
-    def run(
-        arena: Int64,
-        addr_xdb_flag: Int64,
-        my_lsa_rank: Int32,
-        stream=fx.Stream(None),  # noqa: B008
-    ):
-        ep_combine_fused_sync(arena, addr_xdb_flag, my_lsa_rank).launch(
-            grid=(1, 1, 1),
-            block=[sync_block_size, 1, 1],
-            stream=stream,
-        )
-
-    return run
 
 
 # The bf16-wire reduce's lane tile: 8 bf16 (one b128) per lane and slot, 512 lanes

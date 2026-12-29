@@ -13,6 +13,29 @@ from flydsl.expr.typing import T
 from .act import sigmoid_f32
 from .kernels_common import LOG2E
 
+# gfx12 CPol SCOPE field (bits [4:3]) for TDM and buffer operations.
+SCOPE_SYS = 3 << 3
+
+
+def shared_buffer_limit(k: int, tile_k: int, *, inline: bool) -> int:
+    """Inline tasks preload nb - 1 tiles. Standalone launches need all nb."""
+    return (k + tile_k - 1) // tile_k + int(inline)
+
+
+def select_shared_spec(specs, occupancy, routed_tile_m):
+    # The routed tile is already part of the launch key on every rank.
+    wide = occupancy == 2 and routed_tile_m > 64
+    return specs[occupancy, wide]
+
+
+def shared_spec(n, k, experts, tile, scale_rows):
+    """M is a runtime argument so different token counts share the same kernel."""
+    tm, tn, tk, buffers = tile
+    if scale_rows == 1 and k % tk:
+        tk = 128  # n32k4 scales cannot use the row-major K-tail load.
+    buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
+    return (n, k, tm, tn, tk, buffers, scale_rows, experts)
+
 
 def get_flush_lds_size(num_waves: int) -> int:
     """Return scratch bytes for flush_lds_store, with a private dword per wave."""

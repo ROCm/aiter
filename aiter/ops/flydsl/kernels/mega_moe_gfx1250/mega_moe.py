@@ -11,7 +11,7 @@ The rest of the package: ``recipe`` (what runs, at what shape), ``transport``
 import dataclasses
 import os
 import warnings
-from functools import cached_property, partial
+from functools import partial
 
 import torch
 
@@ -20,11 +20,8 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import paths as moev2_paths
-from aiter.ops.flydsl.moe_common import (
-    DEFAULT_SITUV2_BETA,
-    DEFAULT_SITUV2_LINEAR_BETA,
-    GateMode,
-)
+from aiter.moev2.policy import normalize_mxfp4_activation_params
+from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.shared_expert import SharedExperts
 
 from .arena import (
@@ -154,8 +151,8 @@ class MegaMoEGfx1250:
         hidden_pad: int = 0,
         intermediate_pad: int = 0,
         swiglu_limit: float = 0.0,
-        situ_beta: torch.Tensor | None = None,
-        situ_linear_beta: torch.Tensor | None = None,
+        situ_beta: float | torch.Tensor | None = None,
+        situ_linear_beta: float | torch.Tensor | None = None,
         dispatch_wire: str | None = None,
         stage1_fused: bool = False,
         stage2_fused: bool = True,
@@ -207,13 +204,13 @@ class MegaMoEGfx1250:
         geometry: MegaMoEGeometry,
         *,
         communicator,
-        situ_beta: torch.Tensor | None = None,
-        situ_linear_beta: torch.Tensor | None = None,
+        situ_beta: float | torch.Tensor | None = None,
+        situ_linear_beta: float | torch.Tensor | None = None,
     ) -> "MegaMoEGfx1250":
         """Build the MegaMoE ``recipe`` describes at ``geometry``.
 
-        ``situ_beta`` / ``situ_linear_beta`` are the Situv2 activation's tensors,
-        model-wide and needed only for that activation.
+        SiTUv2 snapshots scalar betas at construction, before graph capture.
+        Routed and shared experts use the same values for this instance.
         """
         _require_gfx1250()
         self = cls.__new__(cls)
@@ -320,26 +317,13 @@ class MegaMoEGfx1250:
             )
         return _cco_alloc_bytes(max(sizes), granularity)
 
-    @cached_property
-    def _situ_floats(self):
-        """Read device betas once before graph capture, only for the megakernel."""
-        if self.compute.activation != ActivationType.Situv2:
-            return 1.0, 1.0
-        return (
-            DEFAULT_SITUV2_BETA if self.situ_beta is None else float(self.situ_beta),
-            (
-                DEFAULT_SITUV2_LINEAR_BETA
-                if self.situ_linear_beta is None
-                else float(self.situ_linear_beta)
-            ),
-        )
-
     def _build(self, recipe, geometry, communicator, situ_beta, situ_linear_beta):
         config = MegaMoEConfig(recipe=recipe, geometry=geometry)
         self.recipe = recipe
         self.geometry = geometry
-        self.situ_beta = situ_beta
-        self.situ_linear_beta = situ_linear_beta
+        self.situ_beta, self.situ_linear_beta, _ = normalize_mxfp4_activation_params(
+            recipe.compute.activation, situ_beta, situ_linear_beta, None
+        )
 
         device = torch.device("cuda", torch.cuda.current_device())
         self.expert_mask = torch.zeros(
@@ -422,30 +406,23 @@ class MegaMoEGfx1250:
         kernel needs the whole device, so it waits before dispatch instead
         and adds the ready rows in its own reduce.
 
-        ``shared_experts`` runs prepared local MXFP8 SiLU gate/up in S1F and
-        down alongside GEMM2, then adds each shared output in combine.
-        It requires fused scatter; pass neither shared_add nor
-        shared_ready. Its input/scales describe the local hidden_states in
-        original token order and bypass dispatch. Fused shared down uses the
-        non-persistent, k_waves=1 GEMM2 path. Shared experts use the same S1F
-        eligibility as routed-only execution, without a separate token limit.
-        Shared tiles follow the routed configuration selected by that common
-        receive bound; local shared input M only determines the local work size.
-        A step the megakernel serves runs gate/up, down and the add inside
-        its one launch instead (megakernel.shared).
+        For each step all EP ranks must either omit ``shared_experts`` or
+        supply matching weight and scale shapes, even on ranks with zero tokens.
+        Local MXFP8 inputs bypass dispatch. S1F runs gate/up and GEMM2 runs
+        down when eligible. Otherwise standalone A8W8 runs both projections
+        before combine. Both paths require fused scatter, use the routed
+        activation parameters and exclude ``shared_add`` and ``shared_ready``.
+
+        Eligible megakernel steps compute both shared projections and the add
+        in one launch.
+
         ``routed_scale`` scales the routed experts' sum before the shared
         outputs are added (a model's routed scaling factor; MiniMax-M3.1: 2).
         The megakernel and the fused combine's bf16-wire reduce multiply the
         fp32 routed sum by it (a compile-time constant of the kernel, no extra
         launch). A step on another combine (quantized wire, post-GEMM2 norm,
         MORI) gets it through the top-k weights instead.
-        If S1F is unavailable, MoE runs standalone A8W8 gate/up and down
-        before combine, using the same prepared inputs and output buffers.
-        A positive swiglu_limit is applied by the fused shared gate/up
-        epilogue too (gate upper-clamped, up symmetrically clamped, then SiLU),
-        matching the standalone path. With ``ActivationType.Swiglu`` (MiniMax-M3.1)
-        the shared gate/up is SwiGLU-OAI like the routed experts, limit 7.0
-        unless the recipe names one.
+
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
@@ -469,18 +446,12 @@ class MegaMoEGfx1250:
         routed_scale = float(routed_scale)
         ep = self._ep
         if shared_experts is not None:
-            if shared_add is not None or shared_ready is not None:
+            if not ep.adds_shared or shared_add is not None or shared_ready is not None:
                 raise ValueError(
-                    "shared_experts cannot be combined with shared_add/ready"
+                    "shared_experts requires fused scatter without shared_add/ready"
                 )
-            if (
-                shared_experts.x.shape != hidden_states.shape
-                or shared_experts.x.device != hidden_states.device
-            ):
-                raise ValueError(
-                    "shared expert input must match local hidden_states shape/device"
-                )
-        mk = self._megakernel_for(recv_token_bound)
+            ep.validate_shared(shared_experts, hidden_states)
+        mk = self._megakernel_for(recv_token_bound, shared_experts)
         if (
             mk is not None
             and not quant_bits
@@ -510,7 +481,7 @@ class MegaMoEGfx1250:
                 w1_scale=w1_scale.contiguous(),
                 w2_scale=w2_scale.contiguous(),
                 recv_token_bound=recv_token_bound,
-                situ=self._situ_floats,
+                situ=(self.situ_beta, self.situ_linear_beta),
                 shared_experts=shared_experts,
                 shared_add=shared_add,
                 routed_scale=routed_scale,
@@ -534,11 +505,8 @@ class MegaMoEGfx1250:
                 hook = disp.fusion.gemm1
             step_kw = {"begin_step": False, "s1f": s1f}
         if shared_experts is not None:
-            if not getattr(ep._combine, "adds_shared", False):
-                raise ValueError("shared_experts requires fused scatter")
-            if s1f:
-                hook = partial(hook, shared_experts=shared_experts)
             shared_add = shared_experts.output
+            shared_sync = ep.prepare_shared(shared_experts)
         batch = ep.dispatch(
             hidden_states,
             topk_weights,
@@ -553,9 +521,14 @@ class MegaMoEGfx1250:
             # The grouped GEMM reads the hook off dispatch_context (the same
             # scatter object on the compact path), so swap both: replacing
             # target.scatter alone leaves the probe / stage-1 hook unreachable.
-            hooked = dataclasses.replace(
-                target.scatter, stage1_gemm1=hook, shared_experts=shared_experts
-            )
+            if shared_experts is None:
+                hooked = dataclasses.replace(target.scatter, stage1_gemm1=hook)
+            else:
+                hooked = dataclasses.replace(
+                    target.scatter,
+                    stage1_gemm1=partial(hook, shared_experts=shared_experts),
+                    shared_gemm2=(shared_experts, shared_sync),
+                )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
             target.scatter = hooked
@@ -576,7 +549,12 @@ class MegaMoEGfx1250:
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
         if shared_experts is not None and not s1f:
-            shared_experts.forward(*self.compute.shared_gate_up())
+            shared_experts.forward(
+                self.recipe.compute.swiglu_limit,
+                activation=self.recipe.compute.activation,
+                situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta,
+            )
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (
@@ -595,8 +573,13 @@ class MegaMoEGfx1250:
 
     __call__ = forward
 
-    def _megakernel_for(self, bound):
+    def _megakernel_for(self, bound, shared_experts=None):
         """Staged-only dispatchers need not implement megakernel selection."""
+        if (
+            shared_experts is not None
+            and self.compute.activation == ActivationType.Situv2
+        ):
+            return None
         select = getattr(self._ep, "megakernel_for", None)
         return select(bound) if select is not None else None
 
@@ -855,10 +838,9 @@ class MegaMoEGfx1250:
         this compiles the unplaced, routed-only variant.
         """
         self._ep.warmup(recv_token_bound, token_count)
-        mk = self._megakernel_for(recv_token_bound)
+        mk = self._megakernel_for(recv_token_bound, shared_experts)
         if mk is None:
             return
-        _ = self._situ_floats
         mk.warmup(
             recv_token_bound,
             weights=weights,

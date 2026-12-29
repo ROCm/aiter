@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import inspect
 import os
 import sys
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import lru_cache
 from itertools import product
 
@@ -24,6 +27,8 @@ from flydsl.utils import env
 
 from aiter.ops.flydsl.kernels.kernels_common import get_warp_size
 
+NULL_PTR = flyc.from_c_void_p(fx.Uint8, 0)
+
 # Global toggle for the amdgpu-kernarg-preload compile hint used by the flydsl
 # kernels. Enabled by default; set AITER_FLYDSL_KERNARG_PRELOAD=0 to disable it
 # globally for all kernels. AITER_FLYDSL_KERNARG_PRELOAD_COUNT overrides the
@@ -36,6 +41,47 @@ AITER_FLYDSL_KERNARG_PRELOAD_COUNT = int(
 )
 
 _PRELOAD_COMPILE_LOCK = threading.RLock()
+
+
+def bind_jit_args(launch, *, compile_hints=None, **fixed):
+    """Bind trace-time arguments before FlyDSL assigns host ABI slots."""
+    signature = inspect.signature(launch.func, eval_str=True)
+    signature.bind_partial(**fixed)
+    for name, value in fixed.items():
+        param = signature.parameters[name]
+        if param.annotation in (fx.Pointer, fx.Tensor, fx.Stream):
+            if value is not None:
+                raise TypeError(f"{name} must not capture a live buffer or stream")
+        elif param.annotation == (Callable | None):
+            if value is not None and not inspect.isfunction(value):
+                raise TypeError(f"{name} must be a builder function")
+        elif type(value) not in (int, float, bool, str) and not (
+            type(value) is tuple and not value
+        ):
+            raise TypeError(f"{name} must be a scalar or an empty tuple")
+
+    def entry(**args):
+        launch(**args, **fixed)
+
+    entry.__signature__ = signature.replace(
+        parameters=[p for name, p in signature.parameters.items() if name not in fixed]
+    )
+    variant = flyc.jit(entry)
+    variant.compile_hints = deepcopy(
+        launch.compile_hints if compile_hints is None else compile_hints
+    )
+    return variant
+
+
+def specialize(*, compile_hints, routed):
+    """Build independent full and routed launchers with the same LLVM options."""
+
+    def decorate(launch):
+        launch.routed = bind_jit_args(launch, compile_hints=compile_hints, **routed)
+        launch.compile_hints = deepcopy(compile_hints)
+        return launch
+
+    return decorate
 
 
 def set_kernarg_preload(jit_fn, count=16):

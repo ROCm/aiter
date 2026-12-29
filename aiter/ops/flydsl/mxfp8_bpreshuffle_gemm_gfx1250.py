@@ -26,6 +26,7 @@ from .kernels.gemm_common_gfx1250 import (
     cluster_dims_valid,
     compute_kernel_k_pair,
     compute_l2_prefetch_cfg_valid,
+    shared_buffer_limit,
 )
 
 _run_compiled = None
@@ -65,6 +66,14 @@ def gemm_a8w8_launcher():
     from .kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
 
     return launch_gemm_a8w8
+
+
+@aot_factory("shared_gate_up_gfx1250")
+@functools.cache
+def _shared_gate_up_launcher():
+    from .kernels.gemm_a8w8_gfx1250 import launch_shared_gate_up
+
+    return launch_shared_gate_up
 
 
 @aot_factory("gemm_a8w8_256x256_gfx1250")
@@ -1005,3 +1014,76 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         batch=batch,
         y_scale_out=y_scale_out,
     )
+
+
+def prepare_shared_gate_up_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    tile: tuple[int, int, int, int],
+    *,
+    y_scale_out: Tensor,
+):
+    """Validate fixed gate/up buffers once. Resolve pointers on each launch."""
+    device = XQ.device
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    tm, tn, tk, nb = tile
+    if (
+        min(m, n, k, tm, tn, tk) <= 0
+        or tn % 64
+        or n % tn
+        or k % tk
+        or k % 32
+        or nb not in _SUPPORTED_NUM_BUFFERS
+        or nb > shared_buffer_limit(k, tk, inline=False)
+        or WQ.shape != (n, k)
+        or Out.shape != (m, n // 2)
+        or y_scale_out.shape != (m, n // 64)
+        or y_scale_out.element_size() != 1
+        or y_scale_out.data_ptr() % 8
+        or not XQ.is_cuda
+        or any(t.dtype != torch.float8_e4m3fn for t in (XQ, WQ, Out))
+        or any(
+            t.device != device or not t.is_contiguous()
+            for t in (XQ, WQ, x_scale, w_scale, Out, y_scale_out)
+        )
+    ):
+        raise ValueError("invalid shared gate/up tile or prepared buffers")
+    k_blocks = k // MX32_BLOCK_K
+    _require_e8m0_scale(x_scale, (m, k_blocks), "x_scale")
+    b_scale_32x32 = w_scale.shape != (n, k_blocks)
+    _require_e8m0_scale(w_scale, (n // 32 if b_scale_32x32 else n, k_blocks), "w_scale")
+    _lazy_import()
+    # Four waves, no cluster, MXFP8 inputs.
+    spec = (tm, tn, tk, 2, 2, 0, nb, 1, 1, True, b_scale_32x32)
+    launcher = _shared_gate_up_launcher.lazy()
+    lda, ldc = XQ.stride(0), Out.stride(0)
+
+    def launch(stream, act, limit, beta, linear_beta):
+        _run_compiled(
+            launcher,
+            _ptr_arg(Out),
+            _ptr_arg(XQ),
+            _ptr_arg(WQ),
+            _ptr_arg(x_scale),
+            _ptr_arg(w_scale),
+            m,
+            stream,
+            n,
+            k,
+            k_blocks,
+            lda,
+            ldc,
+            *spec,
+            _ptr_arg(y_scale_out),
+            act,
+            limit,
+            beta,
+            linear_beta,
+            specialization_key=spec + (act, device),
+        )
+
+    return launch

@@ -452,6 +452,213 @@ def test_mxscale_fused_splitk_workspace_layout():
         assert torch.equal(fused, external)
 
 
+def test_shared_gate_up():
+    """Exercise both scale layouts, odd expert strides and every shared tile."""
+    for scale_rows in (32, 1):
+        _check_shared_gate_up(scale_rows)
+
+
+def _check_shared_gate_up(scale_rows):
+    from aiter import ActivationType
+    from aiter.ops.flydsl import shared_expert
+    from aiter.ops.flydsl.moe_common import apply_gate_up
+    from aiter.ops.shuffle import shuffle_scale_n32k4
+
+    m, h, inter = 65, 1024, 384
+    device = "cuda"
+    gen = torch.Generator(device=device).manual_seed(9047)
+
+    def operand(shape):
+        return torch.randint(-2, 3, shape, device=device, generator=gen).to(dtypes.fp8)
+
+    def scales(shape):
+        return torch.randint(
+            124, 127, shape, device=device, dtype=torch.uint8, generator=gen
+        )
+
+    x = operand((m, h))
+    xs = scales((m, h // 32))
+    w = operand((2, 2 * inter, h))
+    ws = scales((2, 2 * inter // scale_rows, h // 32))
+    # One nonzero per output makes the down layout check exact even near zero.
+    cols = torch.arange(h, device=device) % inter
+    down = torch.nn.functional.one_hot(cols, inter).expand(2, -1, -1).to(dtypes.fp8)
+    ds = scales((2, h // scale_rows, inter // 32))
+
+    inputs = (
+        x,
+        xs,
+        *shared_expert.shuffle_shared_gate_up(w, ws),
+        shuffle_weight(down, layout=(16, 16)),
+        shuffle_scale_n32k4(ds).view_as(ds) if scale_rows == 1 else ds,
+    )
+    shared = shared_expert.SharedExperts(*inputs)
+    # Only row-major scales support a partial K tile at I=384.
+    tk = 128 if scale_rows == 1 else 256
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import select_shared_spec
+
+    down_specs = dict(shared.down_specs)
+    assert select_shared_spec(down_specs, 1, 256)[2:5] == (128, 256, tk)
+    assert select_shared_spec(down_specs, 2, 64)[2:5] == (64, 128, tk)
+    assert select_shared_spec(down_specs, 2, 96)[2:5] == (128, 256, 128)
+    assert select_shared_spec(down_specs, 4, 16)[2:5] == (32, 32, tk)
+    threshold = 2 * (2 * inter // 64)
+    for occupancy, tile_m, tn in [(1, 256, 256), (2, 64, 128), (2, 96, 256)]:
+        regular = shared.gate_up_spec(occupancy, tile_m, threshold - 1, tokens=64)
+        assert regular[3] == tn
+        assert regular is shared.gate_up_spec(occupancy, tile_m, threshold, tokens=65)
+        compact = shared.gate_up_spec(occupancy, tile_m, threshold, tokens=64)
+        assert compact[2:5] == (64, 64, 256)
+        assert compact is shared.gate_up_spec(
+            occupancy, tile_m, threshold + 1, tokens=1
+        )
+
+    # Integer operands and power-of-two scales keep the fp32 dot products exact.
+    a = x.float() * torch.exp2(xs.float() - 127).repeat_interleave(32, -1)
+
+    def dequant(q, scale):
+        return q.float() * torch.exp2(scale.float() - 127).repeat_interleave(
+            scale_rows, -2
+        ).repeat_interleave(32, -1)
+
+    pairs = (a @ dequant(w, ws).transpose(-1, -2)).bfloat16().float()
+    gate, up = pairs.chunk(2, dim=-1)
+    beta, linear = 3.0, 5.0
+    for act, name, limit in (
+        (ActivationType.Silu, "silu", None),
+        (ActivationType.Silu, "silu", 2.0),
+        (ActivationType.Swiglu, "swiglu", None),
+        (ActivationType.Swiglu, "swiglu", 2.0),
+        (ActivationType.Situv2, "situv2", None),
+    ):
+        values = apply_gate_up(gate, up, name, limit, beta, linear)
+        values = values.bfloat16().float().reshape(2, m, -1, 32)
+        exponent = (values.abs().amax(-1).clamp_min(1e-10) / 448).log2().ceil()
+        expected_scale = (exponent + 127).byte()
+        expected = (
+            (values / exponent.exp2().unsqueeze(-1)).to(dtypes.fp8).float().flatten(-2)
+        )
+        options = {
+            "activation": act,
+            "swiglu_limit": limit or 0.0,
+            "situ_beta": beta,
+            "situ_linear_beta": linear,
+        }
+        for tile in (
+            (128, 256, 256, 3),
+            (128, 256, 128, 3),
+            (64, 128, 256, 3),
+            (64, 128, 128, 3),
+            (64, 64, 256, 4),
+            (64, 64, 128, 3),
+        ):
+            with mock.patch.object(shared_expert, "_STANDALONE_TILE", tile):
+                shared = shared_expert.SharedExperts(*inputs)
+            shared.a2.view(torch.uint8).fill_(127)
+            shared.a2_scale.zero_()
+            with mock.patch.object(shared_expert, "gemm_a8w8_blockscale_bpreshuffle"):
+                shared.forward(**options)
+            assert torch.equal(shared.a2_scale, expected_scale), (act, tile)
+            assert (
+                checkAllclose(
+                    expected,
+                    shared.a2.float(),
+                    rtol=0.01,
+                    atol=0.01,
+                    msg=f"gate/up {scale_rows=} {act} {limit=} {tile}",
+                )
+                < 0.001
+            )
+    _check_shared_gate_up_guards(shared)
+
+    output = shared.forward()
+    a2 = shared.a2.float() * torch.exp2(
+        shared.a2_scale.float() - 127
+    ).repeat_interleave(32, -1)
+    ref = (a2 @ dequant(down, ds).transpose(-1, -2)).bfloat16()
+    assert torch.equal(output, ref), scale_rows
+
+    # Down GEMM reuses the same views and sees in-place scale updates.
+    with mock.patch.object(shared_expert, "gemm_a8w8_blockscale_bpreshuffle") as down:
+        shared.forward()
+        shared.w2_scale[1].fill_(128)
+        shared.forward(activation=ActivationType.Swiglu)
+    assert down.call_count == 4
+    for first, second in zip(down.call_args_list[:2], down.call_args_list[2:]):
+        assert all(a is b for a, b in zip(first.args, second.args))
+        assert first.kwargs["out"] is second.kwargs["out"]
+    assert torch.equal(down.call_args.args[3].view(torch.uint8), shared.w2_scale[1])
+
+
+def _check_shared_gate_up_guards(shared):
+    """Perturb one valid launch at a time without submitting an invalid kernel."""
+    from aiter import ActivationType
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mx
+
+    x, w = shared.x, shared.w1[0]
+    k = x.size(1)
+    n = w.size(0)
+    ys = shared.a2_scale[0]
+    valid = {
+        "XQ": x,
+        "WQ": w,
+        "x_scale": shared.x_scale.view(dtypes.fp8_e8m0),
+        "w_scale": shared.w1_scale[0].view(dtypes.fp8_e8m0),
+        "Out": shared.a2[0],
+        "tile": (64, 128, 256, 3),
+        "y_scale_out": ys,
+    }
+    misaligned = torch.empty(ys.numel() + 1, dtype=torch.uint8, device=x.device)[
+        1:
+    ].view_as(ys)
+    for label, change in (
+        ("limit", {"swiglu_limit": -1}),
+        ("beta", {"activation": ActivationType.Situv2, "situ_beta": 0}),
+        ("linear", {"activation": ActivationType.Situv2, "situ_linear_beta": -1}),
+        ("positive", {"tile": (0, 128, 256, 3)}),
+        ("tile_n", {"tile": (64, 32, 256, 3)}),
+        ("n_tail", {"tile": (64, 320, 256, 3)}),
+        ("k_tail", {"tile": (64, 128, 192, 3)}),
+        (
+            "k_group",
+            {
+                "XQ": x[:, :1000].contiguous(),
+                "WQ": w[:, :1000].contiguous(),
+                "tile": (64, 128, 200, 3),
+                "x_scale": valid["x_scale"][:, :31].contiguous(),
+                "w_scale": valid["w_scale"][:, :31].contiguous(),
+            },
+        ),
+        ("buffers", {"tile": (64, 128, 256, 1)}),
+        ("short_k", {"tile": (64, 128, 512, 3)}),
+        ("weight", {"WQ": w[:, : k // 2].contiguous()}),
+        ("output", {"Out": valid["Out"][:-1]}),
+        ("scale_shape", {"y_scale_out": ys[:-1]}),
+        ("scale_bytes", {"y_scale_out": ys.int()}),
+        ("alignment", {"y_scale_out": misaligned}),
+        ("cpu", {key: val.cpu() for key, val in valid.items() if torch.is_tensor(val)}),
+        ("dtype", {"XQ": x.float()}),
+        ("device", {"WQ": w.cpu()}),
+        ("stride", {"WQ": torch.empty(k, n, device=x.device, dtype=w.dtype).T}),
+        ("x_scale_shape", {"x_scale": valid["x_scale"][:-1]}),
+        ("w_scale_shape", {"w_scale": valid["w_scale"][:-1]}),
+        ("x_scale_type", {"x_scale": shared.x_scale}),
+        ("w_scale_type", {"w_scale": shared.w1_scale[0]}),
+    ):
+        refusal = (
+            RuntimeError if label.startswith(("x_scale_", "w_scale_")) else ValueError
+        )
+        with mock.patch.object(mx, "_run_compiled", side_effect=AssertionError(label)):
+            try:
+                if label in ("limit", "beta", "linear"):
+                    shared.forward(**change)
+                else:
+                    mx.prepare_shared_gate_up_gfx1250(**(valid | change))
+            except refusal:
+                continue
+            raise AssertionError(f"accepted invalid gate/up {label}")
+
+
 def test_w_scale_layout(n=64, kb=16):
     """[N, K/32] e8m0: gfx1250 family at n32k4 offsets, gfx950 unchanged; bad shapes raise."""
     w_scale = torch.randint(0, 255, (n, kb), dtype=torch.uint8, device="cpu")
@@ -2360,6 +2567,8 @@ def main():
     args = parser.parse_args()
 
     test_w_scale_layout()
+    if get_gfx() == "gfx1250":
+        test_shared_gate_up()
     if get_gfx() not in ("gfx950", "gfx1250"):
         aiter.logger.warning(
             "gemm_a8w8_mxfp8_bpreshuffle unsupported on %s; skipping", get_gfx()

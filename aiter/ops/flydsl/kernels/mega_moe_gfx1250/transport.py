@@ -135,6 +135,20 @@ class _EpDispatcher:
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         return self._combine.prepare(batch, quant_bits)
 
+    @staticmethod
+    def validate_shared(shared, hidden_states):
+        if (
+            shared.x.shape != hidden_states.shape
+            or shared.x.device != hidden_states.device
+        ):
+            raise ValueError(
+                "shared expert input must match local hidden_states shape/device"
+            )
+
+    def prepare_shared(self, shared):
+        self._combine.preload_shared(shared.output.shape[0])
+        return self._combine._gemm2_sync
+
     def combine(
         self,
         routing: Routing,
@@ -167,12 +181,16 @@ class _EpDispatcher:
             )
         if shared_add is None:
             return self._combine.finish(routing, quant_bits, expert_out)
-        if getattr(self._combine, "adds_shared", False):
+        if self.adds_shared:
             return self._combine.finish(
                 routing, quant_bits, expert_out, shared_add=shared_add
             )
         out = self._combine.finish(routing, quant_bits, expert_out)
         return out + shared_add[: out.shape[0]]
+
+    @property
+    def adds_shared(self) -> bool:
+        return self._combine.adds_shared
 
     def prefetch(self, topk_ids, recv_token_bound=None) -> None:
         self._dispatch.prefetch(topk_ids, recv_token_bound)

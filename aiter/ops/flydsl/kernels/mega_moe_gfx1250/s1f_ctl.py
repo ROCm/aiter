@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections import defaultdict
 
 import flydsl.expr as fx
 import torch
@@ -457,7 +458,7 @@ class _Stage1Fusion:
         self.ctl = None
         self.ticket_span = 0
         self.launches: dict = {}
-        self.precompiled: set = set()
+        self.precompiled = defaultdict(set)
         self.layout_groups = None
         self._packed_sc = None
 
@@ -707,10 +708,10 @@ class _Stage1Fusion:
         stage1_act,
         quant_wmma_rep,
         tdm_b_th,
+        shared_experts=None,
         tdm_as_in_prologue=0,
         iod_loc=0,
         placed=(0, 1),
-        shared_up=(),
     ):
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
@@ -743,19 +744,25 @@ class _Stage1Fusion:
             tdm_as_in_prologue,
             iod_loc,
             placed,
-            shared_up,
             xcc_queues,
             loc_queues,
             loc_static,
         )
+        shared_up = ()
+        if shared_experts is not None:
+            occupancy = _S1F_VARIANTS[tile_m][1]
+            shared_up = shared_experts.gate_up_spec(
+                occupancy,
+                tile_m,
+                workers=occupancy * self.cu - producers,
+                tokens=tokens,
+            )
+            key += (shared_up,)
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
             num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
             m_warp, n_warp = _s1f_warps(config, tile_m)
-            limit, oai = (
-                config.recipe.compute.shared_gate_up() if shared_up else (0.0, False)
-            )
             launch = make_s1f_stage1(
                 rank=config.rank,
                 npes=config.world_size,
@@ -793,8 +800,6 @@ class _Stage1Fusion:
                 loc_queues=loc_queues,
                 loc_static=loc_static,
                 shared_up=shared_up,
-                shared_swiglu_limit=limit,
-                shared_swiglu_oai=oai,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -815,13 +820,18 @@ class _Stage1Fusion:
             ).view(torch.int32)
         return self._packed_sc
 
-    def _variant_tokens(self):
-        """One token count per distinct launch, in the same order for startup
-        and the first collective: the producer variant and, for a placed W1,
-        the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
+    def _variant_tokens(self, shared_experts=None):
+        """Return one token count per distinct launch, in the same order for
+        startup and the first collective.
+
+        For each producer variant, distinguish both sides of the fixed-stride
+        walk's token bound for a placed W1 (``_s1f_loc_static``) and, with shared
+        experts, the compact gate/up row bound (``compact_rows``).
+        """
+        compact_rows = shared_experts.compact_rows if shared_experts is not None else -1
         reps = {}
         for n in range(self.d.config.max_tokens_per_rank + 1):
-            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS, n <= compact_rows)
             reps.setdefault(key, n)
         return sorted(reps.values())
 
@@ -891,12 +901,12 @@ class _Stage1Fusion:
             lambda tile, placed: placed_args if placed else args,
         )
 
-    def _precompile(self, keys, launch_args, shared_up=()):
+    def _precompile(self, keys, launch_args, shared_experts=None):
         """Compile locally. Even a zero-token S1F launch advances the peer
         generation, so a rank-local cache miss must never launch or barrier."""
         from ..tensor_shim import _compile_only
 
-        tokens = self._variant_tokens()
+        tokens = self._variant_tokens(shared_experts)
         for tile, act, q, b, ap, (loc, placed) in sorted(keys):
             args = launch_args(tile, bool(loc or placed[0]))
             spec = self._spec(args)
@@ -908,10 +918,10 @@ class _Stage1Fusion:
                     stage1_act=act,
                     quant_wmma_rep=q,
                     tdm_b_th=b,
+                    shared_experts=shared_experts,
                     tdm_as_in_prologue=ap,
                     iod_loc=loc,
                     placed=placed,
-                    shared_up=shared_up,
                 )
                 # _launcher owns each JitFunction for this dispatch and device.
                 cache = vars(launch).setdefault("_cf_by_specialization", {})
@@ -1050,10 +1060,16 @@ class _Stage1Fusion:
         if stream is None:
             stream = torch.cuda.current_stream()
         loc_table, loc, placed = self._w1_placement(w, w_scales, N, K)
-        shared_up = shared_experts.spec(1) if shared_experts is not None else ()
-        shared_args = (
-            tuple(map(ptr_arg, shared_experts.buffers(1))) if shared_up else ()
-        )
+        shared_ptrs = ()
+        if shared_experts is not None:
+            shared_ptrs = (
+                ptr_arg(shared_experts.a2),
+                ptr_arg(shared_experts.x),
+                ptr_arg(shared_experts.w1),
+                ptr_arg(shared_experts.x_scale),
+                ptr_arg(shared_experts.w1_scale),
+                ptr_arg(shared_experts.a2_scale),
+            )
 
         def launch_args(tile, is_placed):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
@@ -1080,8 +1096,8 @@ class _Stage1Fusion:
                 int(contiguous_m),
                 tokens,
                 float(swiglu_limit),
+                *shared_ptrs,
                 fx.Stream(stream),
-                *shared_args,
             )
 
         if self.layout_groups is not None and loc not in self.layout_groups:
@@ -1099,25 +1115,30 @@ class _Stage1Fusion:
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
-        # A different shared projection needs its own launcher even when
-        # the routed tile keys are unchanged. Never key on rank-local M.
-        missing = {key for key in keys if (key, shared_up) not in self.precompiled}
-        if missing and not torch.cuda.is_current_stream_capturing():
+        # EP ranks agree on weight and scale shapes. Local token counts may differ.
+        shape = (
+            (shared_experts.w1.shape, shared_experts.w1_scale.shape)
+            if shared_experts is not None
+            else None
+        )
+        precompiled = self.precompiled[shape]
+        if not keys <= precompiled and not torch.cuda.is_current_stream_capturing():
             # Setup can precede weight loading. Resolve once, after all layers
             # have been placed, on first eager use (never during capture).
             if self.layout_groups is None:
                 self.layout_groups = _live_s1f_groups(
                     config, self.d.res.arena._communicator, w, N, K, loc
                 )
+            missing = keys - precompiled
             layouts = self._w1_layouts(self.layout_groups)
             layouts.add((loc, placed))
             self._precompile(
                 {(*key, layout) for key in missing for layout in layouts},
                 launch_args,
-                shared_up,
+                shared_experts,
             )
             self.d.res.arena._communicator.barrier()
-            self.precompiled.update((key, shared_up) for key in missing)
+            precompiled.update(missing)
         launch = self._launcher(
             tile_m=align_m,
             tokens=tokens,
@@ -1125,9 +1146,9 @@ class _Stage1Fusion:
             stage1_act=int(stage1_act),
             quant_wmma_rep=int(quant_wmma_rep),
             tdm_b_th=b_th,
+            shared_experts=shared_experts,
+            tdm_as_in_prologue=asp,
             iod_loc=loc,
             placed=placed,
-            tdm_as_in_prologue=asp,
-            shared_up=shared_up,
         )
         self._run(launch, launch_args(align_m, bool(loc or placed[0])))
