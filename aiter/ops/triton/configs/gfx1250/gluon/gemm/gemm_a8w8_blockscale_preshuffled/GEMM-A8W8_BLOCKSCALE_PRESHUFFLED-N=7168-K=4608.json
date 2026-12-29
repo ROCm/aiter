@@ -6,14 +6,14 @@
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "num_warps": 2,
-        "NUM_BUFFERS": 7,
+        "NUM_BUFFERS": 9,
         "waves_per_eu": 0,
         "cache_modifier": null,
         "NUM_KSPLIT": 4,
         "num_ctas": 1,
         "TDM_FUSION": 0,
         "REGISTER_STORE": 0,
-        "B2B_WMMA": 0
+        "B2B_WMMA": 1
     },
     "M_LEQ_4": {
         "BLOCK_SIZE_M": 16,
