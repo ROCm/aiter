@@ -121,6 +121,60 @@ def _take_output_epilogue(
     return epi
 
 
+class MoeQuantizedInput:
+    """MXFP4 rows of the next grouped MoE call's bf16 input (see
+    ``moe_quantized_input``); ``consumed`` says whether the call read them."""
+
+    __slots__ = ("consumed", "hidden", "payload", "scale")
+
+    def __init__(self, hidden, payload, scale):
+        self.hidden, self.payload, self.scale = hidden, payload, scale
+        self.consumed = False
+
+
+_QUANTIZED_INPUT_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def moe_quantized_input(
+    hidden: torch.Tensor, payload: torch.Tensor, scale: torch.Tensor
+):
+    """Hand the grouped MoE call run inside the block the MXFP4 rows of its bf16
+    input ``hidden``, written by the launch that computed it (a norm): E2M1
+    ``payload [tokens, K / 2]`` and E8M0 ``scale [tokens, K / 32]``, the bytes of
+    ``moe_apre_quant``. Taken by an MXFP4 call without EP whose A-preshuffle
+    build quantizes in a launch of its own: that launch is left out. Any other
+    call quantizes ``hidden`` as usual. Python-side state: eager code only (an
+    opaque custom op)."""
+    held = MoeQuantizedInput(hidden, payload, scale)
+    prev = getattr(_QUANTIZED_INPUT_TLS, "value", None)
+    _QUANTIZED_INPUT_TLS.value = held
+    try:
+        yield held
+    finally:
+        _QUANTIZED_INPUT_TLS.value = prev
+
+
+def _take_quantized_input(hidden, token_num: int, model_dim: int):
+    """The pending rows' (payload, scale) if they are ``hidden``'s, or None."""
+    held = getattr(_QUANTIZED_INPUT_TLS, "value", None)
+    if held is None or held.consumed:
+        return None
+    if (
+        hidden.data_ptr() != held.hidden.data_ptr()
+        or hidden.shape != held.hidden.shape
+        or tuple(held.payload.shape) != (token_num, model_dim // 2)
+        or tuple(held.scale.shape) != (token_num, model_dim // 32)
+        or held.payload.dtype != torch.uint8
+        or held.scale.dtype != torch.uint8
+        or not held.payload.is_contiguous()
+        or not held.scale.is_contiguous()
+    ):
+        return None
+    held.consumed = True
+    return held.payload, held.scale
+
+
 class MoeSharedFold:
     """A shared expert pending for the next grouped MoE call's GEMMs (see
     ``moe_shared_expert_fold``)."""
@@ -2132,6 +2186,18 @@ def _grouped_a8w4_tdm_moe(
         _route_rows = (
             torch.empty_like(topids_to_rows) if _route_in_quant is not None else None
         )
+        if (
+            a_preshuffled
+            and _is_fp4
+            and not _is_ep
+            and not _prequantized
+            and _route_in_quant is None
+            and mxfp8_copy_out is None
+        ):
+            _rows = _take_quantized_input(hidden_states, int(token_num), int(model_dim))
+            if _rows is not None:
+                hidden_states, src_a1_scale = _rows
+                _src_width, _prequantized = int(model_dim) // 2, True
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
             hidden_states.reshape(1, token_num, _src_width),
             1,
