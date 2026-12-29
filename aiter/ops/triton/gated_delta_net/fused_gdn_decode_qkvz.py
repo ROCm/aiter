@@ -19,7 +19,9 @@ Qwen3.5/3.8-27B) and a biased convolution. The head topology alone (KDA's
 
 Ratio 2 with an fp32 state runs the generated, batch-specialised kernels; any
 other ratio, and any bf16 state, runs the hand-written ``_decode_group_ratio``
-kernel, which walks a group's value heads one state tile at a time.
+kernel, which walks a group's value heads one state tile at a time. That kernel
+also serves the two epilogue options: a sigmoid output gate (Qwen4-Exp
+checkpoints set ``output_gate_type: sigmoid``) and zeroed padded rows.
 
 Support is deliberately narrow and is reported by
 :func:`fused_gdn_decode_qkvz_supported` rather than asserted, so callers fall
@@ -57,6 +59,8 @@ _SUPPORTED_RATIOS = (1, 2, 3, 4)
 # register-resident tile does. See notes/gdn-perf-matrix.md.
 _LARGE_BATCH = 128
 _CONV_WIDTH = 4
+# Output gate activations. "swish" is another name for SiLU.
+_GATE_ACTIVATIONS = ("silu", "swish", "sigmoid")
 # projected_ba may be [KS, T, 2*VH] fp32 split-K partials (summed in the kernel).
 SUPPORTS_BA_SPLITK_PARTIALS = True
 
@@ -67,16 +71,18 @@ def _uses_ratio_generic_kernel(
     has_qsl: bool,
     state_dtype: torch.dtype,
     strided_rows: bool = False,
+    epilogue_option: bool = False,
 ) -> bool:
-    """Ratio 2 in the interleaved layout with an fp32 state, dense projection rows and
-    no padding runs the generated pair kernels; every other call runs the
-    ratio-generic kernel."""
+    """Ratio 2 in the interleaved layout with an fp32 state, dense projection rows,
+    no padding and the default epilogue (SiLU gate, padded rows not written) runs
+    the generated pair kernels; every other call runs the ratio-generic kernel."""
     return (
         ratio != 2
         or flat
         or has_qsl
         or state_dtype is not torch.float32
         or strided_rows
+        or epilogue_option
     )
 
 
@@ -154,6 +160,8 @@ def fused_gdn_decode_qkvz_supported(
     qkvz_layout: str = "interleaved",
     query_start_loc: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    gate_activation: str = "silu",
+    zero_padded_rows: bool = False,
 ) -> tuple[bool, str]:
     """Report whether this call is covered, and if not, why.
 
@@ -327,18 +335,29 @@ def fused_gdn_decode_qkvz_supported(
             )
         if not query_start_loc.is_contiguous():
             return False, "query_start_loc must be contiguous"
+    if gate_activation not in _GATE_ACTIVATIONS:
+        return False, (
+            f"gate_activation must be one of {_GATE_ACTIVATIONS}, got {gate_activation!r}"
+        )
+    if zero_padded_rows and quant_dtype is not None:
+        return (
+            False,
+            "zero_padded_rows zeroes the bf16 output only; use quant_dtype=None",
+        )
     generic = _uses_ratio_generic_kernel(
         v_heads // k_heads,
         qkvz_layout == "flat",
         query_start_loc is not None,
         ssm_state.dtype,
         _strided_rows(projected_qkvz, projected_ba) or projected_ba.dim() == 3,
+        gate_activation == "sigmoid" or zero_padded_rows,
     )
     if not generic and not (conv_state.is_contiguous() and ssm_state.is_contiguous()):
         return False, (
             "strided state pools are only supported by the ratio-generic kernel "
             "(num_v_heads / num_k_heads != 2, the flat layout, query_start_loc, a "
-            "bf16 state or strided projection rows); "
+            "bf16 state, strided projection rows, a sigmoid gate or "
+            "zero_padded_rows); "
             f"got conv strides {conv_state.stride()}, ssm strides {ssm_state.stride()}"
         )
 
@@ -366,6 +385,8 @@ def fused_gdn_decode_qkvz(
     qkvz_layout: str = "interleaved",
     query_start_loc: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    gate_activation: str = "silu",
+    zero_padded_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Fused GDN decode: split + conv1d + recurrence + gated RMSNorm [+ FP8].
 
@@ -411,13 +432,20 @@ def fused_gdn_decode_qkvz(
         out: optional preallocated bf16 [T, VH, VD] buffer for the normalised
             output (e.g. a serving engine's persistent activation buffer); it is
             written in place and returned, saving a copy. Padded rows are left
-            untouched.
+            untouched unless ``zero_padded_rows`` is set.
+        gate_activation: activation of the gated RMSNorm's output gate z,
+            ``"silu"`` (also ``"swish"``) or ``"sigmoid"``. A sigmoid gate runs
+            the ratio-generic kernel.
+        zero_padded_rows: write zeros to the ``out`` rows of padded rows (the
+            rows that ``pad_slot_id`` or an empty ``query_start_loc`` segment
+            skips), so the caller does not have to clear ``out`` first. Requires
+            ``quant_dtype=None``. Runs the ratio-generic kernel.
 
     Returns:
         ``(out, quantized, scales)``. ``out`` is [T, VH, VD] bf16; when
         ``quant_dtype`` is set, ``quantized`` is [T, VH*VD] and ``scales`` is
         [T, VH] fp32 with one scale per (token, value head). Values at padded
-        rows are undefined.
+        rows are undefined, except the zeros of ``zero_padded_rows``.
     """
     ok, reason = fused_gdn_decode_qkvz_supported(
         projected_qkvz,
@@ -434,10 +462,13 @@ def fused_gdn_decode_qkvz(
         qkvz_layout,
         query_start_loc,
         out,
+        gate_activation,
+        zero_padded_rows,
     )
     if not ok:
         raise ValueError(f"fused_gdn_decode_qkvz does not support this call: {reason}")
     flat = qkvz_layout == "flat"
+    gate_sigmoid = gate_activation == "sigmoid"
 
     tokens = projected_qkvz.shape[0]
     _, v_heads, head_v_dim, head_k_dim = ssm_state.shape
@@ -490,9 +521,11 @@ def fused_gdn_decode_qkvz(
         query_start_loc is not None,
         ssm_state.dtype,
         _strided_rows(projected_qkvz, projected_ba) or projected_ba.dim() == 3,
+        gate_sigmoid or zero_padded_rows,
     ):
         # Ratio-generic kernel at every batch size; the bands below hardcode
-        # ratio 2, the interleaved layout, dense pools and rows and an fp32 state.
+        # ratio 2, the interleaved layout, dense pools and rows, an fp32 state
+        # and the default epilogue.
         from aiter.ops.triton._gluon_kernels.gfx950.gated_delta_net.fused_gdn_decode_qkvz_ratio import (
             _decode_group_ratio,
         )
@@ -528,6 +561,8 @@ def fused_gdn_decode_qkvz(
             HAS_QSL=has_qsl,
             NUM_BUFFERS=num_buffers,
             BA_KSPLIT=projected_ba.shape[0] if projected_ba.dim() == 3 else 1,
+            GATE_SIGMOID=gate_sigmoid,
+            ZERO_PADDED=zero_padded_rows,
             num_warps=num_warps,
         )
     elif tokens >= _LARGE_BATCH:
