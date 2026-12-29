@@ -277,13 +277,15 @@ def _close(pooled, reference):
 
 # One operand at a time, each format of each operand with a short last block. V's FP6-P token order
 # shows only in its last block: 937 ends in its last tile's first half, at 128-token blocks with
-# the second half entirely past the sequence; 1001 in the second half, a 64-token block's.
+# the second half entirely past the sequence; 1001 in the second half, a 64-token block's. MXFP4's
+# runs at 901 instead, where the first half's second 32-token group holds one real token, so its
+# own scales count; the one-launch cases below pool an MXFP4 V at 937.
 _ONE_OPERAND = [
     pytest.param(0, "mxfp4", 1001, 256, id="q-mxfp4"),
     pytest.param(0, "mxfp6", 1001, 256, id="q-mxfp6"),
     pytest.param(1, "mxfp4", 937, 64, id="k-mxfp4"),
     pytest.param(1, "mxfp6", 1001, 128, id="k-mxfp6"),
-    pytest.param(2, "mxfp4", 937, 128, id="v-mxfp4-937"),
+    pytest.param(2, "mxfp4", 901, 128, id="v-mxfp4-901"),
     pytest.param(2, "mxfp4", 1001, 64, id="v-mxfp4-1001"),
     pytest.param(2, "mxfp6", 937, 128, id="v-mxfp6-937"),
     pytest.param(2, "mxfp6", 1001, 64, id="v-mxfp6-1001"),
@@ -337,12 +339,13 @@ def _assert_same_means(got, wanted):
             torch.testing.assert_close(mean, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("seqlen, block", [(898, 128), (1001, 64)])
+@pytest.mark.parametrize("seqlen, block", [(900, 128), (1001, 64)])
 def test_the_mxfp4_pools_ignore_what_lies_past_the_sequence(seqlen, block):
     """The packers leave K's bytes past seqlen unwritten; the hop repeats V's last token there.
     Another producer may leave anything there, E8M0 255 included in the scales of a V group with
-    no token before seqlen, which a zeroed code would turn into NaN: at 898, the last tile's
-    whole second half, and its first half's second group, whose first group holds real tokens.
+    no token before seqlen, which a zeroed code would turn into NaN: at 900, the last tile's
+    whole second half, and its first half's second group, whose first token is token 900 itself
+    and whose first group holds real tokens.
     """
     tiles = -(-seqlen // 128)
     last = seqlen - (tiles - 1) * 128
