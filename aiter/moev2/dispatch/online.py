@@ -7,8 +7,8 @@ outside a dedicated table) is appended to `untuned_fmoe.csv` beside the legacy m
 table (`AITER_CONFIGS.AITER_CONFIG_FMOE_FILE`), which the legacy tuner
 (`gemm_moe_tune.py --last`) then tunes into that table, one process per key under the
 legacy lock (`mp_lock`; the others wait for it). The same files, lock and command as
-legacy, so v2 and legacy calls share each other's tunes. `tune` then reads that table,
-which `tuned_table.lookup` looks a key up in after the others (`tuned_table.
+legacy, so v2 and legacy calls share each other's tunes. `tune` then reads the rows it
+added, which `tuned_table.lookup` looks a key up in after the others (`tuned_table.
 read_online`), and `resolver` looks the key up again. The online flow on the v2 tuner is
 todo 7.4. That table is legacy's merge of the shipped tables, which a new process may
 rewrite: the hint names a copy for `AITER_MOEV2_TUNED_TABLE`.
@@ -23,7 +23,7 @@ import re
 
 from aiter import logger
 
-from . import tuned_table
+from . import tuned_plans, tuned_table
 from .tuned import cached
 
 _UNTUNED_HEADER = (
@@ -33,9 +33,9 @@ _UNTUNED_HEADER = (
 
 
 @cached
-def _tuned() -> set:
-    """The keys `tune` tuned in this process."""
-    return set()
+def _tuned() -> dict:
+    """`{log keys: local key}` of the keys `tune` tuned in this process."""
+    return {}
 
 
 def tune(problem) -> None:
@@ -47,7 +47,9 @@ def tune(problem) -> None:
     keys = problem.log_keys()
     if keys in _tuned():
         return
-    _tuned().add(keys)
+    _tuned()[keys] = tuned_plans.key_values(problem)[
+        : len(tuned_plans.LOCAL_KEY_COLUMNS)
+    ]
     _, _, token, model_dim, inter_dim, expert, topk, activation = keys[:8]
     dtype, q_dtype_a, q_dtype_w, q_type, use_g1u1, doweight_stage1 = keys[8:14]
     tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
@@ -83,4 +85,4 @@ def tune(problem) -> None:
     lock_name = re.sub(r"[^\w.\-]", "_", str(keys))
     lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{lock_name}")
     mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
-    tuned_table.read_online(tune_file)
+    tuned_table.read_online(tune_file, set(_tuned().values()))

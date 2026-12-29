@@ -1157,21 +1157,32 @@ def _dedicated(problem) -> bool:
 
 @cached
 def _online() -> dict:
-    """`{"table": Table}`: the legacy main table as `read_online` last read it after an
-    online tune, else empty; a new one after `tuned.clear_cache()`."""
+    """`{"table": Table}`: the rows `read_online` last read after an online tune, else
+    empty; a new one after `tuned.clear_cache()`."""
     return {}
 
 
-def read_online(path) -> None:
-    """Read the legacy table `path` an online tune wrote into (`online.tune`): `lookup`
-    looks a problem without a dedicated table up in it after the other tables, as
-    legacy, which reads it again after a tune, finds the rows the tunes added."""
-    _online()["table"] = _legacy_table(path, _header(path))
+def read_online(path, keys) -> None:
+    """Read the rows of `keys` (local keys: those tuned in this process) from the legacy
+    table `path` an online tune wrote into (`online.tune`): `lookup` looks a problem
+    without a dedicated table up in them after the other tables, as legacy, which reads
+    it again after a tune, finds the rows the tunes added. Its other rows are legacy's
+    merge of the shipped tables, which `AITER_MOEV2_TUNED_TABLE_MODE=replace` leaves
+    out."""
+    table = _legacy_table(path, _header(path))
+    cells = {k: v for k, v in table.cells.items() if k in keys}
+    _online()["table"] = Table(
+        cells=cells,
+        fallback=_fallback(cells),
+        tuner={k: v for k, v in table.tuner.items() if k[:_LOCAL] in keys},
+        replaced={k: v for k, v in table.replaced.items() if k in keys},
+        tags={k: v for k, v in table.tags.items() if k[0] in keys},
+    )
 
 
 def lookup(problem) -> Found:
     """`problem`'s rows in the tables as one table (`_merged_cells`; the user's row of a
-    key wins in override mode; the table online tunes wrote into last, `read_online`),
+    key wins in override mode; the rows online tunes added, `read_online`),
     with the tuner's rows of the first table that has any for the exact key. The tuner's
     rows are not looked up for a problem with a collective or a tail (the tuner tunes
     neither) and leave out comm_fused rows. Raises when a table cannot be read."""

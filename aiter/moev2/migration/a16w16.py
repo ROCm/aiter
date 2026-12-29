@@ -32,7 +32,7 @@ from ..segments.asm import AsmFmoe1Stage
 from ..segments.ck import CkGemm1, CkGemm2
 from ..segments.mxfp4 import FlydslGemm1, FlydslGemm2
 from ..segments.quant import QuantA1, QuantInter
-from ..segments.small_m import SmallMBf16
+from ..segments.small_m import SmallMBf16, small_m_inputs
 from ..segments.sort import Sort
 from ..segments.whole_graph import WholeGraph
 from . import local
@@ -81,6 +81,14 @@ def takes(problem) -> bool:
 
 LOCAL = local.LocalDispatch(SEGMENTS, takes)
 
+
+def tuned_tables(call):
+    """The legacy tuned tables the call reads (`paths.Path.tuned_tables`): none for
+    the calls legacy runs on its small-M kernel before its dispatch reads one
+    (`small_m_inputs`)."""
+    return None if small_m_inputs(call) else paths.FMOE
+
+
 # AITER_MOEV2=a16w16 until tests/moe_dispatch/gpu_differential.py passes on an arch.
 PATH = paths.Path(
     NAME,
@@ -93,5 +101,6 @@ PATH = paths.Path(
     segments=SEGMENTS,
     supported_archs=frozenset(ARCHS),
     takes=takes,
+    tuned_tables=tuned_tables,
 )
 paths.register(PATH)

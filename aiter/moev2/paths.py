@@ -120,7 +120,8 @@ class Path:
     converted, for the calls the path takes: `FMOE` (`AITER_CONFIG_FMOE` and the tables
     read with it), `FHMOE` (`AITER_CONFIG_FHMOE`), None (none: `_unless_handed_back`
     neither hands its calls back nor raises over a tuned table), or a
-    function giving one of them for a call (a path whose calls read either).
+    function giving one of them for a call (a path whose calls read either, or some
+    none).
     """
 
     name: str
@@ -418,6 +419,12 @@ def _reads_limit_table(path, call, tables) -> bool:
         return False
 
 
+# The legacy variables of the tables v2 reads apart from the main one
+# (`tuned_table.stage2_fp8`, `tuned_table.limit_lookup`), whose rows
+# `AITER_MOEV2_TUNED_TABLE` does not carry.
+_SIDE_TABLES = ("AITER_CONFIG_FMOE_STAGE2_FP8", envs.LEGACY_SWIGLU_LIMIT_TABLE)
+
+
 def _unless_handed_back(path, call=None):
     """`path`, or None where the legacy code takes the call back: for a call that reads
     tuned tables (`Path.tuned_tables`, the call's), a converted shipped tuned table v2
@@ -438,6 +445,14 @@ def _unless_handed_back(path, call=None):
     limited = _reads_limit_table(path, call, tables)
     if limited and os.environ.get(envs.LEGACY_SWIGLU_LIMIT_TABLE, "").strip():
         legacy += (envs.LEGACY_SWIGLU_LIMIT_TABLE,)
+    side = [n for n in legacy if n in _SIDE_TABLES]
+    if side:
+        raise ValueError(
+            f"{', '.join(side)} set: aiter.moev2 takes this call (path {path.name}) "
+            "and reads only its converted copy of that table, whatever "
+            f"{envs.AITER_MOEV2_TUNED_TABLE} names: unset {', '.join(side)}, or set "
+            f"{envs.AITER_MOEV2}=off to run the legacy code, which reads it"
+        )
     if legacy:
         if envs.tuned_table_files():
             raise ValueError(

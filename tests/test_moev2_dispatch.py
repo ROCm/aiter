@@ -682,6 +682,13 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
             p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
             assert resolver.resolve(p, a8w8_pt.SEGMENTS).plan.source == "tuned"
             assert len(commands) == 1
+            # The file's other rows, legacy's merge of the shipped tables, are not
+            # read: AITER_MOEV2_TUNED_TABLE_MODE=replace leaves them out.
+            other = (args[0], 7168, *args[2:])
+            other = MoeProblem.from_legacy_key(
+                *other, **kwargs, arch=gfx, cu_num=cu_num
+            )
+            assert not tuned_table.lookup(other).cells
     finally:
         tuned.clear_cache()
 
@@ -1499,6 +1506,57 @@ def test_the_small_m_segment_launches_the_kernel_as_legacy(monkeypatch):
             a16w16.LOCAL.run(dict(call))
         assert logs == [], logs
         assert_same(launches.pop(), legacy_launch(call), call)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA tensors")
+def test_a_small_m_call_reads_no_tuned_table(monkeypatch):
+    """Legacy runs its gfx1201 small-M kernel before its dispatch reads a tuned table:
+    v2 runs or resolves such a call without looking its key up, so it neither tunes
+    the key online nor declines the call over its row, and does not raise over
+    AITER_CONFIG_FMOE for it. The other calls of the bucket look the key up."""
+    from moe_dispatch import arch_sim
+
+    import aiter
+    from aiter.moev2 import paths
+    from aiter.moev2.dispatch import online
+    from aiter.moev2.migration import a16w16
+
+    lookups, tunes = [], []
+
+    def lookup(problem):
+        lookups.append(problem)
+        return tuned_table.Found()
+
+    monkeypatch.setattr(tuned_table, "lookup", lookup)
+    monkeypatch.setattr(online, "tune", tunes.append)
+    monkeypatch.setattr(aiter, "fmoe_g1u1_bf16_small_m", lambda *a: None)
+    monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
+    call = _small_m_call()
+    call.update(
+        hidden_states=torch.empty(4, 2048, dtype=dtypes.bf16, device="cuda"),
+        w1=torch.empty(256, 256, 2048, dtype=dtypes.bf16, device="cuda"),
+        w2=torch.empty(256, 2048, 128, dtype=dtypes.bf16, device="cuda"),
+        topk_weight=torch.empty(4, 8, dtype=dtypes.fp32, device="cuda"),
+        topk_ids=torch.zeros(4, 8, dtype=dtypes.i32, device="cuda"),
+    )
+    tuned.clear_cache()
+    try:
+        with arch_sim.simulated_arch("gfx1201"):
+            a16w16.LOCAL.run(dict(call))
+            assert lookups == tunes == []
+            resolution = a16w16.LOCAL.resolve_call(dict(call))
+            assert resolution.plan.structure()[0] == ("hip.small_m",)
+            assert lookups == tunes == []
+            monkeypatch.setenv("AITER_CONFIG_FMOE", "/no/such/table.csv")
+            assert paths._unless_handed_back(a16w16.PATH, call) is a16w16.PATH
+            off_kernel = _small_m_call(token=5)
+            with pytest.raises(ValueError, match="AITER_CONFIG_FMOE set"):
+                paths._unless_handed_back(a16w16.PATH, off_kernel)
+            monkeypatch.delenv("AITER_CONFIG_FMOE")
+            a16w16.LOCAL.resolve_call(off_kernel)
+            assert lookups and tunes
+    finally:
+        tuned.clear_cache()
 
 
 def test_a8w8_pt_runs_only_when_enabled(monkeypatch):
@@ -3605,6 +3663,10 @@ def test_a16w4_gelu_runs_ck_on_mxfp4_activations(monkeypatch):
     gelu = functools.partial(_a16w4_problem, activation=ActivationType.Gelu, token=16)
     res = _a16w4_resolve(monkeypatch, gelu())
     assert " | ".join(res.plan.structure()[0]) == CK_2STAGE
+    # The local-token count, which the sort and the MXFP4 quantization honor.
+    res = _a16w4_resolve(monkeypatch, gelu(has_num_local_tokens=True))
+    assert " | ".join(res.plan.structure()[0]) == CK_2STAGE
+    res = _a16w4_resolve(monkeypatch, gelu())
     stage1 = res.metadata.stage1
     assert stage1.func.__name__ == "ck_moe_stage1"
     assert stage1.keywords["activation"] == ActivationType.Gelu

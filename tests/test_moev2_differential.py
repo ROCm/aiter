@@ -308,6 +308,14 @@ def test_a16w4_gelu_runs_ck_as_legacy_does(gfx950_moe, monkeypatch, case):
     assert (out - want).norm() < (out - silu).norm()
 
 
+def test_a16w4_gelu_takes_num_local_tokens_as_legacy_does(gfx950_moe):
+    """GELU's CK plan with a local-token count, which the sort and the MXFP4
+    quantization honor, as legacy runs it."""
+    options = {"q_a": "bf16", "variant": "num_local_tokens"}
+    case = (16, 7168, 256, 256, 8, "Gelu", False, "bf16", False, "fp4", options)
+    assert gfx950_moe.run_case("a16w4", case) is None
+
+
 def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
     import torch
 

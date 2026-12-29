@@ -262,7 +262,7 @@ def a16w4_caps():
             cap,
             arch=frozenset({"gfx950"}),
             activation=frozenset({"gelu"}),
-            features=frozenset({"ep_mask", "doweight_stage1"}),
+            features=frozenset({"ep_mask", "num_local_tokens", "doweight_stage1"}),
             pads=False,
         )
         for cap in a16w4_caps()

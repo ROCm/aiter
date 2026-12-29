@@ -732,10 +732,12 @@ above is reached through them:
   is set (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
   under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1; the swiglu_limit one
   for a call that reads that table) raises, naming `AITER_MOEV2_TUNED_TABLE`, which
-  reads legacy tuned CSVs too; so does one under AITER_SELECT=power whose power table
-  has no current v2 copy. A converted shipped table that is stale still sends the call
-  back to legacy (warned once). Paths whose legacy code reads none of these tables
-  (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never raise over them.
+  reads legacy tuned CSVs too, or for the stage-2 FP8 and swiglu_limit ones, whose
+  rows v2 reads only from its converted copies, `AITER_MOEV2=off`; so does one under
+  AITER_SELECT=power whose power table has no current v2 copy. A converted shipped
+  table that is stale still sends the call back to legacy (warned once). Calls whose
+  legacy code reads none of these tables (`Path.tuned_tables` None: the mega and
+  gfx1250 grouped paths, and a16w16's gfx1201 small-M calls) never raise over them.
   `MoeEngine` and `aiter.moev2.api`, which have no legacy code to go back to, read the
   files legacy reads instead, for that group of tables (also while a converted copy is
   stale), warned once.

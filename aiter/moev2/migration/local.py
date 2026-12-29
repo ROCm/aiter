@@ -384,9 +384,10 @@ class _Decision:
     """`where`: the `dispatch` key; `dispatched`: its result; `fallbacks`: the
     `mxfp4_fallbacks`; `facts`: the call's `MoeProblem.call`; `derived`: its
     `executor.derive`; `cells`: the items of a legacy comm_fused row's cells, which
-    resolve in place of the key's tuned row; `plan`: what the call runs where it
-    takes no fallback, the plan and its metadata (`call_plan`), set at the first
-    run."""
+    resolve in place of the key's tuned row; `ahead`: the call runs a plan legacy
+    runs before its dispatch, resolved without the key's lookup (`_ahead_dispatch`);
+    `plan`: what the call runs where it takes no fallback, the plan and its metadata
+    (`call_plan`), set at the first run."""
 
     where: tuple
     q_dtype_a: object
@@ -395,6 +396,7 @@ class _Decision:
     facts: CallFacts
     derived: object = None
     cells: tuple = None
+    ahead: bool = False
     plan: object = field(default=None, compare=False)
 
 
@@ -650,6 +652,12 @@ class LocalDispatch:
             return paths.DECLINED
         token = get_padded_M(preview["hidden_states"].shape[0])
         where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
+        ahead = self._ahead_dispatch(preview, where, cells)
+        if ahead is not None:
+            dispatched, facts = ahead
+            return _Decision(
+                where, q_dtype_a, dispatched, (), facts, preview.derived, cells, True
+            )
         dispatched = self.dispatch(*where, emit=False, cells=cells)
         if dispatched is None:
             self.dispatch(*where, emit=True, cells=cells)
@@ -672,7 +680,7 @@ class LocalDispatch:
         token = decision.where[-1]
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
-        if first and not self._ahead_of_dispatch(decision):
+        if first and not decision.ahead:
             dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
             if dispatched is None:
                 return paths.DECLINED
@@ -735,21 +743,31 @@ class LocalDispatch:
             after_sort=after_sort,
         )
 
-    def _ahead_of_dispatch(self, decision) -> bool:
-        """The call runs a plan legacy runs before its dispatch, so its key's lookup
-        logs nothing (`Segment.ahead_of_dispatch`)."""
-        if not self.ahead or decision.dispatched is _UNRESOLVED:
-            return False
-        _, problem = decision.dispatched
-        if problem is None:
-            return False
-        try:
-            plan, _ = self.call_plan(
-                replace(problem, call=decision.facts), decision.cells
-            )
-        except Exception:  # noqa: BLE001 - `_execute` raises it after the lookup logs
-            return False
-        return any(choice.segment.ahead_of_dispatch for choice in plan.segments)
+    def _ahead_dispatch(self, preview, where, cells):
+        """`((resolution, problem), facts)` for a call that runs a plan legacy runs
+        before its dispatch (`Segment.ahead_of_dispatch`): resolved with its call facts
+        `facts`, before and without its key's lookup, which legacy does not reach, so
+        that it neither tunes nor logs nor declines; None for the other calls."""
+        if not self.ahead:
+            return None
+        args, kwargs_items, arch, cu_num, _ = where
+        problem = api.problem_from_key(
+            args, dict(kwargs_items), arch, cu_num, self.fhmoe
+        )
+        if not self.takes(problem):
+            return None
+        facts = call_facts(preview)
+        fields = {f: getattr(facts, f) for f in self.fact_fields}
+        with_facts = replace(problem, call=CallFacts(**fields))
+        plans, _ = resolver.feasible_plans(with_facts, self.segments)
+        if not any(len(s) == 1 and s[0].ahead_of_dispatch for s in plans):
+            return None
+        resolution = self.peek(with_facts, cells)
+        if resolution is None or resolution.plan is None:
+            return None
+        if not any(c.segment.ahead_of_dispatch for c in resolution.plan.segments):
+            return None
+        return (resolution, problem), facts
 
     def resolve_call(self, call, q_dtype_a=None, config_file=None, cells=None):
         """The resolution `run(call)` runs, MXFP4 fallbacks included, without running
@@ -760,9 +778,11 @@ class LocalDispatch:
         decision = self._decide(call, (q_dtype_a, config_file), _items(cells))
         if decision is paths.DECLINED:
             return None
-        dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
-        if dispatched is None:
-            return None
+        dispatched = decision.dispatched
+        if not decision.ahead:
+            dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
+            if dispatched is None:
+                return None
         self._check_fhmoe(dispatched[0])
         c = executor.prologue(call, quant_remap, derived=decision.derived)
         return self._apply_fallbacks(c, decision, dispatched, warn=False)[0]

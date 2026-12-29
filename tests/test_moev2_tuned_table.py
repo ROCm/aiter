@@ -770,8 +770,14 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     for switch in _STAGE2_FP8_SWITCHES:
         monkeypatch.setenv(switch, "1")
         _use(monkeypatch)
+        with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_STAGE2_FP8 set") as e:
+            paths.route_to_v2({})
+        assert "AITER_MOEV2=off" in str(e.value)
+        assert "name the table" not in str(e.value)
+        _use(monkeypatch, [_csv(tmp_path, "t.csv", [_row()])])
         with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_STAGE2_FP8 set"):
             paths.route_to_v2({})
+        _use(monkeypatch)
         assert tuned_table.digest() != shipped_digest
         cells, _ = tuned_table.stage2_fp8(_problem(_row()))
         assert cells["kernelName1"] == f"{_CK1}_fp8"
@@ -785,8 +791,11 @@ def test_v2_raises_for_its_calls_while_legacys_variables_are_set(
     assert paths._unless_handed_back(op, _op_call()) is op
     assert paths._unless_handed_back(op, _op_call(swiglu_limit=0.0)) is op
     assert paths._unless_handed_back(path, _op_call(swiglu_limit=7.0)) is path
-    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_SWIGLU_LIMIT set"):
+    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_SWIGLU_LIMIT set") as e:
         paths._unless_handed_back(op, _op_call(swiglu_limit=7.0))
+    # The limit lookup reads no table AITER_MOEV2_TUNED_TABLE names.
+    assert "AITER_MOEV2=off" in str(e.value)
+    assert "name the table" not in str(e.value)
 
 
 def test_a_legacy_table_variable_is_read_for_the_calls_of_its_table_only(
