@@ -5,9 +5,9 @@
 Claims `fused_moe_` calls with bf16/fp16 weights (g1u1 or g1u0) on gfx942, gfx950 and
 gfx1201, Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: the padded
 weights are zero), no bias, scatter, caller-chosen activation dtypes, beta or
-linear_beta, HERD routing, deterministic mode or registered presort. On gfx1201 g1u1
-resolves to CK 2-stage, or to gfx1201's bf16 small-M kernel (`hip.small_m`) for the
-calls legacy runs on it ahead of its dispatch. Today g1u1 resolves to CK 2-stage
+linear_beta, HERD routing, deterministic mode or registered presort. On gfx1201 only
+the calls legacy runs on gfx1201's bf16 small-M kernel (`hip.small_m`) ahead of its
+dispatch: aiter supports no CK MoE there. Today g1u1 resolves to CK 2-stage
 (default and tuned rows), FlyDSL 2-stage (tuned rows, and its untuned kernels for the
 clamps CK does not apply) or the FlyDSL gfx942 whole graph (tuned rows), g1u0 to the
 1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a tuned 1-stage row naming
@@ -39,6 +39,7 @@ from . import local
 
 NAME = "a16w16"
 ARCHS = ("gfx942", "gfx950", "gfx1201")
+GFX1201_CK = "CK MoE is not supported on gfx1201"
 SEGMENTS = (
     Sort(),
     QuantA1(),
@@ -55,7 +56,7 @@ SEGMENTS = (
 
 def why_not(call):
     """Why this path does not claim the `fused_moe_` call, or None if it does."""
-    return local.why_not(
+    reason = local.why_not(
         call,
         (QuantType.No,),
         ARCHS,
@@ -63,6 +64,10 @@ def why_not(call):
         g1u0=True,
         pads=True,
     )
+    gfx1201 = reason is None and local.get_gfx_runtime() == "gfx1201"
+    if gfx1201 and not small_m_inputs(call):
+        return GFX1201_CK
+    return reason
 
 
 def claims(call) -> bool:
@@ -70,7 +75,10 @@ def claims(call) -> bool:
 
 
 def takes(problem) -> bool:
-    """The dispatch keys this path runs: the key-level counterpart of `claims`."""
+    """The dispatch keys this path runs: the key-level counterpart of `claims`. On
+    gfx1201 only problems with the call fact `bf16_small_m`, which no key alone has."""
+    if problem.arch == "gfx1201" and not problem.call.bf16_small_m:
+        return False
     return (
         local.key_args_supported(problem, ARCHS, g1u0=True, pads=True)
         and problem.quant_type == QuantType.No

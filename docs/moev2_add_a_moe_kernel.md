@@ -1233,8 +1233,9 @@ What each part is for:
   (`resolver.candidate_row` raises on any other). Encode any other option in the kernel
   name.
 - **`default_params`**, only for a segment the default ranking lists (`reach =
-  "ranked"`): the parameters it runs at without a tuned row (for a stage 1 also the
-  warning legacy logs then, `default_warning`); `None` otherwise.
+  "ranked"`) or the resolver runs ahead of the dispatch (`"ahead"`): the parameters it
+  runs at without a tuned row (for a stage 1 also the warning legacy logs then,
+  `default_warning`); `None` otherwise.
 - **`metadata_fields`**: `MOEMetadata` fields the segment sets
   (`aiter/moev2/execute/metadata.py`), for example `has_bias`. The resolver derives
   `fuse_quant`, `skip_inter_quant` and `output_aux` from the boundaries and asserts if a
@@ -1335,6 +1336,7 @@ Then register the path's name where the code and the tests list paths:
 | `"tuned"` | Only tuned rows run it, as in legacy | It is in no ranking entry, and some shipped row runs it |
 | `"hibernating"` | Nothing ships that runs it; only a user's v2 tuned table (`AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
 | `"ranked"` | Some default-ranking structure lists it | It is in a ranking entry |
+| `"ahead"` | Legacy runs it before its dispatch, from call facts (`ahead_of_dispatch`); the resolver runs it where it is feasible, ranking nothing and reading no tuned row | It is in no ranking entry, and it is `ahead_of_dispatch` (only such segments are) |
 
 A v2-only family with no shipped rows starts as `"hibernating"`. Register its GPU test:
 

@@ -2,12 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Path `a8w8_ptok`: 8-bit activations, per-token scales.
 
-Claims `fused_moe_` calls with per-token weights on gfx942, gfx950 and gfx1201: fp8 (the
-arch's fp8, g1u1), int8 (g1u1 or g1u0, without doweight_stage1, which no ASM stage 1
-runs; not on gfx1201, where the ASM kernels do not exist), or int4 packed in `uint32`
-(g1u1, with fp8 activations); Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding
-(ignored: the padded weights are zero), no bias, scatter, caller-chosen activation
-dtypes, beta or linear_beta, HERD routing, deterministic mode or registered presort.
+Claims `fused_moe_` calls with per-token weights on gfx942/gfx950: fp8 (the arch's fp8,
+g1u1), int8 (g1u1 or g1u0, without doweight_stage1, which no ASM stage 1 runs), or int4
+packed in `uint32` (g1u1, with fp8 activations); Silu, Gelu, Swiglu or GeluTanh,
+separated gate/up, padding (ignored: the padded weights are zero), no bias, scatter,
+caller-chosen activation dtypes, beta or linear_beta, HERD routing, deterministic mode
+or registered presort.
 Today fp8 resolves to 1-stage ASM `fmoe` or CK 2-stage (default; most tuned rows), ASM
 stage 1 + CK stage 2, or the FlyDSL gfx942 whole graph; g1u1 int8 to 1-stage ASM `fmoe`
 or ASM stage 1 + CK stage 2 (default) or CK 2-stage (tuned); int4 to CK 2-stage; g1u0
@@ -46,9 +46,7 @@ from ..segments.whole_graph import WholeGraph
 from . import local
 
 NAME = "a8w8_ptok"
-ARCHS = ("gfx942", "gfx950", "gfx1201")
-# int8 runs on ASM stage 1 or 1-stage ASM, which have no gfx1201 kernels.
-INT8_ARCHS = ("gfx942", "gfx950")
+ARCHS = ("gfx942", "gfx950")
 SEGMENTS = (
     Sort(),
     SortFlat(),
@@ -64,7 +62,7 @@ SEGMENTS = (
 
 def why_not(call):
     """Why this path does not claim the `fused_moe_` call, or None if it does."""
-    reason = local.why_not(
+    return local.why_not(
         call,
         (QuantType.per_Token,),
         ARCHS,
@@ -72,10 +70,6 @@ def why_not(call):
         g1u0=call["w1"].dtype == dtypes.i8,
         pads=True,
     )
-    arch = local.get_gfx_runtime()
-    if reason is None and call["w1"].dtype == dtypes.i8 and arch not in INT8_ARCHS:
-        return f"int8 weights on {arch}"
-    return reason
 
 
 def claims(call) -> bool:
@@ -93,7 +87,6 @@ def takes(problem) -> bool:
         )
         and problem.quant_type == QuantType.per_Token
         and problem.w1 in (per_token_fp8(), per_token_int8(), per_token_int4())
-        and (problem.w1 != per_token_int8() or problem.arch in INT8_ARCHS)
         and problem.act_in
         == (per_token_fp8() if problem.w1 == per_token_int4() else problem.w1)
     )

@@ -3,8 +3,8 @@
 """Path `a8w8_blockscale`: fp8 activations in 1x128 groups, fp8 weights in 128x128 blocks.
 
 Claims `fused_moe_` calls with `QuantType.per_1x128` or `per_128x128` (which the legacy
-code remaps to `per_1x128`) and g1u1 fp8 weights (the arch's fp8) on gfx942, gfx950 and
-gfx1201, Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: the padded
+code remaps to `per_1x128`) and g1u1 fp8 weights (the arch's fp8) on gfx942/gfx950,
+Silu, Gelu, Swiglu or GeluTanh, separated gate/up, padding (ignored: the padded
 weights are zero), no bias, scatter, caller-chosen activation dtypes, beta or
 linear_beta, HERD routing, deterministic mode or registered presort. Today these resolve
 to 1-stage ASM `fmoe_fp8_blockscale_g1u1` (default, in its region), CK 2-stage (default
@@ -36,7 +36,7 @@ from ..segments.whole_graph import WholeGraph
 from . import local
 
 NAME = "a8w8_blockscale"
-ARCHS = ("gfx942", "gfx950", "gfx1201")
+ARCHS = ("gfx942", "gfx950")
 SEGMENTS = (
     Sort(),
     SortFlat(),

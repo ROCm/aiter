@@ -545,7 +545,8 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         for reason, n in by_reason.items()
         if reason == "no path takes the key"
     )
-    assert len(skipped) == untaken == 0
+    # gfx1201's rows: legacy would run CK there, which aiter does not support.
+    assert len(skipped) == untaken and all("gfx1201" in k for k in skipped)
     # A row some path gets no plan for is held as its cells, as the reader gives them.
     held = {k: convert.cells(v) for k, v in shipped.cells.items()}
     assert held == {k: v for k, v in want.items() if k not in skipped}

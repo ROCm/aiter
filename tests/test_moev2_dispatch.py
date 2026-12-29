@@ -596,16 +596,20 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
     """AITER_ONLINE_TUNE=1, a key without a row: v2 appends it to `untuned_fmoe.csv`
     beside the main table and runs the legacy tuner on it under the legacy lock, with
     legacy's files and command, then runs the row the tuner added, as legacy does (todo
-    1.3). The tuner launch (`os.system`) is faked: it appends the row."""
+    1.3). Outside replace mode v2 reads the whole table, as legacy does, so a key
+    another process tuned runs without tuning again. The tuner launch (`os.system`) is
+    faked: it appends the row."""
     from moe_dispatch import arch_sim, record
     from moe_dispatch.differential import captured_logs
 
     import aiter.jit.core as jit_core
     from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2 import envs
     from aiter.moev2.dispatch import online
     from aiter.moev2.migration import a8w8_pt
 
     real_lock = jit_core.mp_lock
+    files = {}
     fp8 = dtypes.fp8
     args = (64, 4096, 384, 128, 8, dtypes.bf16, fp8, fp8)
     args += (QuantType.per_Tensor, True, ActivationType.Silu, True, 0, 0)
@@ -619,7 +623,7 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
     def run(side, gfx, cu_num):
         folder = tmp_path / side
         folder.mkdir()
-        tune_file = folder / "tuned_fmoe.csv"
+        tune_file = files[side] = folder / "tuned_fmoe.csv"
         # A row of another shape, which no lookup of the key reaches.
         tune_file.write_text(f"{_TUNE_HEADER}\n{row(gfx, cu_num, 7168)}")
         monkeypatch.setattr(
@@ -682,13 +686,33 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
             p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
             assert resolver.resolve(p, a8w8_pt.SEGMENTS).plan.source == "tuned"
             assert len(commands) == 1
-            # The file's other rows, legacy's merge of the shipped tables, are not
-            # read: AITER_MOEV2_TUNED_TABLE_MODE=replace leaves them out.
-            other = (args[0], 7168, *args[2:])
-            other = MoeProblem.from_legacy_key(
-                *other, **kwargs, arch=gfx, cu_num=cu_num
+
+            def shaped(model_dim):
+                key = (args[0], model_dim, *args[2:])
+                return MoeProblem.from_legacy_key(
+                    *key, **kwargs, arch=gfx, cu_num=cu_num
+                )
+
+            # The file's other rows are read too, and a key another process tuned
+            # into it since is found there before the tuner runs.
+            assert tuned_table.lookup(shaped(7168)).cells
+            with open(files["v2"], "a") as f:
+                f.write(row(gfx, cu_num, 5120))
+            assert resolver.resolve(shaped(5120), a8w8_pt.SEGMENTS).plan.source == (
+                "tuned"
             )
-            assert not tuned_table.lookup(other).cells
+            assert len(commands) == 1
+            # AITER_MOEV2_TUNED_TABLE_MODE=replace leaves them out: the key is tuned
+            # (again) and only its rows are read.
+            user = tmp_path / "user.csv"
+            user.write_text(f"{_TUNE_HEADER}\n")
+            monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(user))
+            monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "replace")
+            tuned.clear_cache()
+            assert resolver.resolve(p, a8w8_pt.SEGMENTS).plan.source == "tuned"
+            assert len(commands) == 2
+            assert not tuned_table.lookup(shaped(7168)).cells
+            assert not tuned_table.lookup(shaped(5120)).cells
     finally:
         tuned.clear_cache()
 
@@ -708,9 +732,10 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
         runs.append(keys)
         started.set()
         assert release.wait(10)
-        return "/tuned_fmoe.csv"
 
     monkeypatch.setattr(online, "_run_tuner", run_tuner)
+    monkeypatch.setattr(online, "_tune_file", lambda: "/tuned_fmoe.csv")
+    monkeypatch.setattr(online, "_tuned_elsewhere", lambda problem: False)
     monkeypatch.setattr(
         tuned_table, "read_online", lambda path, keys: reads.append(keys)
     )
@@ -1055,11 +1080,11 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     monkeypatch.setenv("AITER_ONLINE_TUNE", "1")
     assert a8w8_pt.claims(call)
     monkeypatch.delenv("AITER_ONLINE_TUNE")
-    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1250")
-    assert not a8w8_pt.claims(call)
-    for arch in ("gfx942", "gfx1201"):
+    for arch in ("gfx1250", "gfx1201"):
         monkeypatch.setattr(local, "get_gfx_runtime", lambda arch=arch: arch)
-        assert a8w8_pt.claims(call) and not a8w8_pt.claims(relu2), arch
+        assert not a8w8_pt.claims(call), arch
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx942")
+    assert a8w8_pt.claims(call) and not a8w8_pt.claims(relu2)
 
 
 def _a16w16_op_call(dtype=dtypes.bf16):
@@ -1139,7 +1164,7 @@ def test_claims_only_unquantized_16_bit(monkeypatch):
     # g1u0: the ranking runs the 1-stage `fmoe` keys and declines the rest.
     assert a16w16.claims({**call, "w1": torch.empty(4, 16, 64, dtype=dtypes.bf16)})
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1201")
-    assert a16w16.claims(call)
+    assert a16w16.why_not(call) == a16w16.GFX1201_CK
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1250")
     assert not a16w16.claims(call)
 
@@ -1341,46 +1366,37 @@ def test_claims_int8_and_int4_weights(monkeypatch):
         assert owner.takes(_problem(quant=quant).with_features(add=doweight))
 
 
-def test_gfx1201_claims_the_ck_formats_legacy_runs_there(monkeypatch):
-    """gfx1201 (1b.2): the formats legacy runs there on CK's XDL kernels are claimed
-    and default to CK 2-stage; int8 (ASM stage 1) and per_1x32 (CK MX, CK-Tile, FlyDSL
-    and MXMOE kernels, none of which runs there) are not."""
-    from aiter.moev2.dispatch.ranking import _structure
-    from aiter.moev2.dispatch.ranking_table import CK_2STAGE
-    from aiter.moev2.migration import a8w8_pt, a8w8_ptok, local
+def test_gfx1201_claims_no_ck_format(monkeypatch):
+    """gfx1201 (1b.2): aiter builds, tests and ships no CK MoE module there, so no path
+    claims a call legacy would run on CK (path a16w16 names why), nor takes its key;
+    path a16w16 takes only the problems of its small-M kernel (the call fact
+    `bf16_small_m`)."""
+    from aiter.moev2.migration import a16w16, local
+    from aiter.moev2.problem import CallFacts
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1201")
     modules = {m.NAME: m for m in _local_path_modules()}
-    for base in ("a16w16", "a8w8_pt", "a8w8_ptok", "a8w8_blockscale", "a8w8_ptok_i4"):
-        claimed = [n for n, m in modules.items() if m.claims(_claimed_op_call(base))]
-        assert claimed == [base.removesuffix("_i4")], base
-    for base, owner in (("a8w8_pt_i8", a8w8_pt), ("a8w8_ptok_i8", a8w8_ptok)):
-        assert owner.why_not(_claimed_op_call(base)) == "int8 weights on gfx1201"
-    for base in ("a4w4", "a16w4", "a16wi4", "a8w4", "mxfp8"):
+    for base in (
+        *("a16w16", "a8w8_pt", "a8w8_ptok", "a8w8_blockscale", "a8w8_ptok_i4"),
+        *("a8w8_pt_i8", "a8w8_ptok_i8", "a4w4", "a16w4", "a16wi4", "a8w4", "mxfp8"),
+    ):
         call = _claimed_op_call(base)
         assert not any(m.claims(call) for m in modules.values()), base
-    _patch_lookup(monkeypatch, lambda problem: None)
+    assert a16w16.why_not(_claimed_op_call("a16w16")) == a16w16.GFX1201_CK
     i8, u32, bf16 = dtypes.i8, torch.uint32, dtypes.bf16
-    for name, quant, a, w in (
-        ("a16w16", QuantType.No, bf16, None),
-        ("a8w8_pt", QuantType.per_Tensor, None, None),
-        ("a8w8_ptok", QuantType.per_Token, None, None),
-        ("a8w8_ptok", QuantType.per_Token, None, u32),
-        ("a8w8_blockscale", QuantType.per_1x128, None, None),
+    for quant, a, w in (
+        (QuantType.No, bf16, None),
+        (QuantType.per_Tensor, None, None),
+        (QuantType.per_Token, None, None),
+        (QuantType.per_Token, None, u32),
+        (QuantType.per_1x128, None, None),
+        (QuantType.per_Tensor, i8, None),
+        (QuantType.per_Token, i8, None),
     ):
         p = _problem(arch="gfx1201", cu_num=32, quant=quant, fp8=a, w=w)
-        assert [n for n, m in modules.items() if m.takes(p)] == [name], (name, w)
-        res = resolver.resolve(p, modules[name].SEGMENTS)
-        assert res.plan.structure()[0] == _structure(CK_2STAGE), (name, w)
-        assert res.metadata.stage1.func.__name__ == "ck_moe_stage1"
-    for quant in (QuantType.per_Tensor, QuantType.per_Token):
-        p = _problem(arch="gfx1201", cu_num=32, quant=quant, fp8=i8)
-        assert not any(m.takes(p) for m in modules.values()), quant
-    # No FlyDSL kernel applies a bf16 clamp CK does not apply (legacy runs CK).
-    clamped = _problem(arch="gfx1201", cu_num=32, quant=QuantType.No, fp8=bf16)
-    activation = dataclasses.replace(clamped.activation, swiglu_limit=3.0)
-    clamped = dataclasses.replace(clamped, activation=activation)
-    assert resolver.resolve(clamped, modules["a16w16"].SEGMENTS).plan is None
+        assert not any(m.takes(p) for m in modules.values()), (quant, a, w)
+    p = _problem(arch="gfx1201", cu_num=32, quant=QuantType.No, fp8=bf16)
+    assert a16w16.takes(dataclasses.replace(p, call=CallFacts(bf16_small_m=True)))
 
 
 def _small_m_call(token=4, inter_dim=128, device="cuda", **change):
@@ -1438,8 +1454,9 @@ def _small_m_plan(call):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA tensors")
 def test_gfx1201_small_m_calls_run_the_small_m_kernel(monkeypatch):
     """`_fused_moe_impl` runs `fmoe_g1u1_bf16_small_m` ahead of its dispatch on
-    gfx1201; path a16w16 runs exactly those calls on `hip.small_m` (the call fact
-    `bf16_small_m`), and the rest of a bucket on CK, as their key resolves."""
+    gfx1201; path a16w16 claims exactly those calls and runs them on `hip.small_m`
+    (the call fact `bf16_small_m`); the rest of a bucket would run on CK, which aiter
+    does not support there."""
     from moe_dispatch import arch_sim
 
     from aiter.moev2 import envs, paths
@@ -1450,7 +1467,6 @@ def test_gfx1201_small_m_calls_run_the_small_m_kernel(monkeypatch):
     shuffled.is_shuffled, shuffled.aiter_shuffle_layout = True, (16, 16)
     other = torch.empty(1, dtype=dtypes.bf16, device="cuda").expand(256, 256, 2048)
     other.is_shuffled, other.aiter_shuffle_layout = True, (32, 16)
-    ck = ("sort", "quant.a1", "ck.gemm1", "quant.inter", "ck.gemm2")
     with arch_sim.simulated_arch("gfx1201"):
         for call, taken in (
             (_small_m_call(), True),
@@ -1470,22 +1486,19 @@ def test_gfx1201_small_m_calls_run_the_small_m_kernel(monkeypatch):
             (_small_m_call(expert_mask=torch.ones(256, dtype=torch.int32)), False),
         ):
             assert small_m.small_m_inputs(call) is _legacy_small_m(call) is taken
-            assert a16w16.claims(call)
+            assert a16w16.claims(call) is taken
             if taken:
                 assert _small_m_plan(call) == ("hip.small_m",)
-        for token in (5, 12):
-            assert _small_m_plan(_small_m_call(token=token)) == ck, token
+            else:
+                assert a16w16.why_not(call) == a16w16.GFX1201_CK
         # 12 and 16 tokens share a bucket: the call facts tell them apart.
         monkeypatch.setenv(envs.AITER_MOEV2, "a16w16")
         envs.reload()
         call_cache.clear()
         try:
             twelve, sixteen = _small_m_call(token=12), _small_m_call(token=16)
-            assert paths.route_to_v2(twelve, "op") is a16w16.PATH
+            assert paths.route_to_v2(twelve, "op") is None
             assert paths.route_to_v2(sixteen, "op") is a16w16.PATH
-            assert call_cache.signature(twelve, "op") != call_cache.signature(
-                sixteen, "op"
-            )
         finally:
             monkeypatch.delenv(envs.AITER_MOEV2)
             envs.reload()
@@ -1557,15 +1570,11 @@ def test_the_small_m_segment_launches_the_kernel_as_legacy(monkeypatch):
             v2 = launches.pop()
             assert out is v2[0] and (output is None or out is output)
             assert_same(v2, legacy_launch(call), call)
-    # A tuned row of the key (none ships at these token counts) is not read.
+    # A tuned row of the key is not read.
     with arch_sim.simulated_arch("gfx1201"):
-        row = tuned_table.lookup(_problem_of(call_of(32))).cells
-        assert row is not None and "moe_ck2stages" in row["kernelName1"]
+        row = {"kernelName1": "moe_ck2stages_gemm1_256x32x64x128_1x4_TypeCast_v3"}
         _patch_lookup(monkeypatch, lambda p: row)
         call = call_of(8)
-        assert resolver.resolve(_problem_of(call), a16w16.SEGMENTS).plan.source == (
-            "tuned"
-        )
         with captured_logs() as logs:
             a16w16.LOCAL.run(dict(call))
         assert logs == [], logs
@@ -1577,7 +1586,7 @@ def test_a_small_m_call_reads_no_tuned_table(monkeypatch):
     """Legacy runs its gfx1201 small-M kernel before its dispatch reads a tuned table:
     v2 runs or resolves such a call without looking its key up, so it neither tunes
     the key online nor declines the call over its row, and does not raise over
-    AITER_CONFIG_FMOE for it. The other calls of the bucket look the key up."""
+    AITER_CONFIG_FMOE for it. The other calls of the bucket are not claimed."""
     from moe_dispatch import arch_sim
 
     import aiter
@@ -1613,12 +1622,8 @@ def test_a_small_m_call_reads_no_tuned_table(monkeypatch):
             assert lookups == tunes == []
             monkeypatch.setenv("AITER_CONFIG_FMOE", "/no/such/table.csv")
             assert paths._unless_handed_back(a16w16.PATH, call) is a16w16.PATH
-            off_kernel = _small_m_call(token=5)
-            with pytest.raises(ValueError, match="AITER_CONFIG_FMOE set"):
-                paths._unless_handed_back(a16w16.PATH, off_kernel)
             monkeypatch.delenv("AITER_CONFIG_FMOE")
-            a16w16.LOCAL.resolve_call(off_kernel)
-            assert lookups and tunes
+            assert a16w16.why_not(_small_m_call(token=5)) == a16w16.GFX1201_CK
     finally:
         tuned.clear_cache()
 
@@ -1927,7 +1932,7 @@ def test_only_ranked_segments_have_default_params():
                 continue
             params = segment.default_params(p)
             tried[segment.reach, params is None] += 1
-            if segment.reach != "ranked":
+            if segment.reach in ("tuned", "hibernating"):
                 assert params is None, (segment.name, p)
             elif segment.name == "cktile.gemm1":
                 branch = ck_tile.cktile_default_kernels(p)

@@ -136,17 +136,9 @@ def test_bf16_and_fp16_without_a_tuned_row_rank_ck_2stage():
         label, plan, _ = ranking.best(p, plans)
         assert label == "a16w16[otherwise]"
         assert " | ".join(s.name for s in plan) == CK
-        # gfx1201 has no FlyDSL kernel: CK, after the small-M kernel for the calls
-        # whose facts allow it (no key alone does).
-        p = dataclasses.replace(p, arch="gfx1201", cu_num=32)
-        plans = ranking.rankable(feasible_plans(p, a16w16.SEGMENTS)[0])
-        label, plan, _ = ranking.best(p, plans)
-        assert label == "a16w16_gfx1201[otherwise]"
-        assert " | ".join(s.name for s in plan) == CK
-        entry = ranking.entry_for(p)
-        assert [s for _, s, _ in entry.lists()] == [
-            (("hip.small_m",), ranking._structure(CK))
-        ]
+        # gfx1201: nothing is ranked. aiter supports no CK MoE there; legacy's bf16
+        # small-M kernel runs ahead of its dispatch (the resolver runs it as is).
+        assert ranking.entry_for(dataclasses.replace(p, arch="gfx1201")) is None
 
 
 def test_the_1stage_keys_copy_the_legacy_table():

@@ -226,7 +226,7 @@ class MemoryNeed:
 
 
 # The values of `Segment.reach`, described there.
-REACHES = ("ranked", "tuned", "hibernating")
+REACHES = ("ranked", "tuned", "hibernating", "ahead")
 
 
 class Segment:
@@ -259,7 +259,9 @@ class Segment:
       "tuned": in no ranking entry, so run only through tuned rows, as in legacy; some
       shipped tuned row runs it. "hibernating": in no ranking entry and run by no
       shipped row, only by a table passed with AITER_MOEV2_TUNED_TABLE or by a test; it
-      needs a GPU test (tests/moe_dispatch/hibernating.py).
+      needs a GPU test (tests/moe_dispatch/hibernating.py). "ahead": in no ranking
+      entry, an `ahead_of_dispatch` segment, which the resolver runs where it is
+      feasible, as legacy does before its dispatch.
     - `ahead_of_dispatch`: legacy `_fused_moe_impl` runs the segment before its
       dispatch, from call facts the key does not have: where a whole-graph plan of it
       is feasible, the resolver reads no tuned row, and `LocalDispatch` logs no lookup

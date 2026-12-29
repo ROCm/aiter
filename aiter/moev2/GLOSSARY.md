@@ -37,9 +37,9 @@ the moev2 docstrings and comments still exists.
 - **family**: the kernel-name prefix a segment's tuned rows carry.
   `kernel_names.FAMILIES`, `base.Segment.owns`
 - **capability**: one combination of problem fields a segment supports. `base.Cap`
-- **reach** (ranked, tuned, hibernating): how dispatch gets to a segment without a
-  tuned row. `base.Segment`, `base.REACHES`; hibernating segments are tested by
-  `tests/moe_dispatch/hibernating.py`.
+- **reach** (ranked, tuned, hibernating, ahead): how dispatch gets to a segment
+  without a tuned row. `base.Segment`, `base.REACHES`; hibernating segments are tested
+  by `tests/moe_dispatch/hibernating.py`.
 - **structure parameter**: a parameter every segment of a plan must agree on (sort
   `block_m`). `base.Segment`, `plan.MoePlan.params`
 - **fits**, **check**, **decline** a row: a structure cannot run a row another may; the

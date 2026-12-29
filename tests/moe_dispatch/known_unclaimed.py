@@ -77,10 +77,24 @@ def _int8_doweight(problem):
     return problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features
 
 
-def _per_1x32_scales_ignored(problem):
+def _a1_scale_dropped(problem):
+    """An ignored `a1_scale` of activations already low precision (fp8), which legacy
+    casts to bf16 or MX-quantizes without it."""
+    from aiter import dtypes
     from aiter.moev2.migration.local import per_1x32_scales_ignored
 
-    return per_1x32_scales_ignored(problem)
+    return (
+        per_1x32_scales_ignored(problem)
+        and "a1_scale" in problem.features
+        and problem.in_dtype not in (dtypes.bf16, dtypes.fp16)
+    )
+
+
+def _per_1x32_scales_ignored(problem):
+    """An ignored `a2_scale`, or the ignored `a1_scale` of bf16/fp16 activations."""
+    from aiter.moev2.migration.local import per_1x32_scales_ignored
+
+    return per_1x32_scales_ignored(problem) and not _a1_scale_dropped(problem)
 
 
 # (feature, predicate, the families no path takes it for, why, triage); first match
@@ -158,17 +172,30 @@ FEATURES = (
         "legacy bug",
     ),
     (
+        "fp8 activations whose a1_scale no kernel reads",
+        _a1_scale_dropped,
+        {"a16w4", "a16wi4", "a4w4"},
+        (
+            "legacy drops the a1_scale of fp8 activations not in the GEMM1 format: "
+            "a16w4 and a16wi4 cast them to bf16 without it (GPU probe: 36.6 to 21,933 "
+            "relative error from the bf16 call, 5.103), a4w4 quantizes them with the "
+            "MX quant kernels that take no fp8 input (which abort the process in the "
+            "FHMoE probe, 5.28)"
+        ),
+        "legacy bug",
+    ),
+    (
         "activation scales no kernel reads",
         _per_1x32_scales_ignored,
         _PER_1X32 - {"mxfp8"},
         (
             "legacy ignores an a2_scale (the intermediate is quantized dynamically "
-            "or stays bf16) and the a1_scale of activations it quantizes itself or "
-            "casts to bf16; aiter's MX quant raises for a static scale. GPU probe: "
-            "the output is the call's without the scale, or garbage for fp8 "
-            "activations cast to bf16 (a16w4, a16wi4) (5.103)"
+            "or stays bf16) and the a1_scale of bf16/fp16 activations it quantizes "
+            "itself (aiter's MX quant takes no static scale); GPU probe: the output is "
+            "the call's without the scale, whatever its value (5.103). To port: take "
+            "and ignore them, as legacy does"
         ),
-        "legacy bug",
+        "port",
     ),
 )
 
@@ -195,6 +222,14 @@ KNOWN = (
         "int8 on gfx1201 (1b.2)",
         _gfx1201_int8,
         "legacy runs ASM stage 1, which has no gfx1201 kernels (hsa/ has none)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "CK MoE on gfx1201 (1b.2)",
+        lambda p: p.arch == "gfx1201",
+        "CK MoE is not supported on gfx1201: legacy runs CK 2-stage there, which "
+        "aiter does not support on gfx1201 (v2 runs only legacy's bf16 small-M kernel "
+        "there, for the calls whose facts allow it: `hip.small_m`)",
         "legacy bug",
     ),
     Unclaimed(
@@ -233,12 +268,21 @@ KNOWN = (
         "legacy bug",
     ),
     Unclaimed(
-        "the shared expert with activation scales no kernel reads (5.28, 5.103)",
+        "the shared expert with fp8 activations whose a1_scale no kernel reads (5.28)",
+        lambda p: p.shared is not None and _a1_scale_dropped(p),
+        "fhmoe_ quantizes fp8 activations to MXFP4 (gate and up separated) with MX "
+        "quant kernels that take no fp8 input: the process aborts, as without the "
+        "scale (the entry above)",
+        "legacy bug",
+    ),
+    Unclaimed(
+        "the shared expert with activation scales no kernel reads (5.103)",
         lambda p: p.shared is not None and _per_1x32_scales_ignored(p),
         "fhmoe_ ignores an a2_scale (it quantizes the intermediate dynamically) and "
-        "the a1_scale of activations it quantizes itself, as the per_1x32 paths do "
-        "(5.103); GPU probe: the output is the call's without the scale",
-        "legacy bug",
+        "the a1_scale of bf16/fp16 activations it quantizes itself, as the per_1x32 "
+        "paths do (5.103); GPU probe: the output is the call's without the scale. To "
+        "port: take and ignore them, as legacy does",
+        "port",
     ),
     *(
         Unclaimed(

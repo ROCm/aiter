@@ -396,6 +396,14 @@ def _feature_variants(arch_fp8):
             {"has_activation_scales": True, "_has_input_activation_scales": True},
         ),
         "fp8_input": ({}, {"input_dtype": arch_fp8, "has_activation_scales": True}),
+        "fp8_input_a1_scale": (
+            {},
+            {
+                "input_dtype": arch_fp8,
+                "has_activation_scales": True,
+                "_has_input_activation_scales": True,
+            },
+        ),
         "fp8_input_no_scales": ({}, {"input_dtype": arch_fp8}),
         "scatter": ({}, {"has_stage2_scatter": True}),
         "unshuffled": ({}, {"is_shuffled": False, "opus_weights_shuffled": False}),

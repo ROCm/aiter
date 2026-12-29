@@ -73,7 +73,6 @@ FHMOE_2STAGE = "sort | quant.a1 | flydsl_fhmoe.gemm1 | quant.inter | flydsl_fhmo
 MXMOE_2STAGE = "sort.aux | quant.a1 | mxmoe.gemm1 | mxmoe.gemm2"
 CKTILE_2STAGE = "sort | quant.a1 | cktile.gemm1 | quant.inter | cktile.gemm2"
 ASM_1STAGE = "sort | asm.fmoe_1stage"
-SMALL_M = "hip.small_m"
 WHOLE_GRAPH = "impl.whole_graph"
 # The legacy 2-stage branches of g1u0 weights: their stage 1 kernels read `w1` as gate
 # and up (todo 5.3).
@@ -113,15 +112,6 @@ RANKING = (
             g1u1=True,
         ),
         otherwise=[CK_2STAGE, FLYDSL_2STAGE],
-    ),
-    # The same on gfx1201, where no FlyDSL kernel runs (they need MFMA): the CK branch
-    # alone, for every clamp, as legacy runs it; ahead of it the bf16 small-M kernel
-    # `_fused_moe_impl` runs before its dispatch, for a call whose facts allow it
-    # (`small_m.small_m_inputs`: exact token counts, CUDA tensors; never a key alone).
-    Entry(
-        "a16w16_gfx1201",
-        match(arch="gfx1201", quant_type=QuantType.No, w1_dtype=B16, g1u1=True),
-        otherwise=[SMALL_M, CK_2STAGE],
     ),
     # g1u0: keys in fused_moe_1stage_dict (gfx942, Silu) run 1-stage ASM `fmoe` when
     # `token < 256`; everything else takes the CK branch (no segment runs g1u0 there).

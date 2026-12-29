@@ -7,11 +7,14 @@ outside a dedicated table) is appended to `untuned_fmoe.csv` beside the legacy m
 table (`AITER_CONFIGS.AITER_CONFIG_FMOE_FILE`), which the legacy tuner
 (`gemm_moe_tune.py --last`) then tunes into that table, one process per key under the
 legacy lock (`mp_lock`; the others wait for it). The same files, lock and command as
-legacy, so v2 and legacy calls share each other's tunes. `tune` then reads the rows it
-added, which `tuned_table.lookup` looks a key up in after the others (`tuned_table.
-read_online`), and `resolver` looks the key up again. The online flow on the v2 tuner is
-todo 7.4. That table is legacy's merge of the shipped tables, which a new process may
-rewrite: the hint names a copy for `AITER_MOEV2_TUNED_TABLE`.
+legacy, so v2 and legacy calls share each other's tunes. `tune` then reads that
+table, which `tuned_table.lookup` looks a key up in after the others (`tuned_table.
+read_online`), and `resolver` looks the key up again. As legacy reads the whole table,
+`tune` reads it before tuning too, and runs no tuner for a key another process or rank
+already tuned into it; under `AITER_MOEV2_TUNED_TABLE_MODE=replace` it reads only the
+rows it tuned. The online flow on the v2 tuner is todo 7.4. That table is legacy's
+merge of the shipped tables, which a new process may rewrite: the hint names a copy for
+`AITER_MOEV2_TUNED_TABLE`.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -24,6 +27,7 @@ import threading
 
 from aiter import logger
 
+from .. import envs
 from . import tuned_plans, tuned_table
 from .tuned import cached
 
@@ -51,8 +55,9 @@ def _tuning() -> dict:
 
 def tune(problem) -> None:
     """Tune `problem`'s key with the legacy tuner into the legacy main table, then read
-    the rows (`tuned_table.read_online`); once per key, as legacy's cached lookup tunes
-    a key once. Another thread tuning the key meanwhile waits for its rows."""
+    the table (`tuned_table.read_online`); once per key, as legacy's cached lookup tunes
+    a key once. Another thread tuning the key meanwhile waits for its rows. Outside
+    replace mode the whole table is read, first to find a row another process tuned."""
     keys = problem.log_keys()
     with _lock:
         if keys in _tuned():
@@ -67,27 +72,45 @@ def tune(problem) -> None:
         done.wait()
         return
     tuned, tuning = _tuned(), _tuning()
+    whole = envs.tuned_table()[1] != "replace"
     try:
-        tune_file = _run_tuner(keys)
+        if not (whole and _tuned_elsewhere(problem)):
+            _run_tuner(keys)
         with _lock:
             tuned[keys] = tuned_plans.key_values(problem)[
                 : len(tuned_plans.LOCAL_KEY_COLUMNS)
             ]
-            tuned_table.read_online(tune_file, set(tuned.values()))
+            rows = None if whole else set(tuned.values())
+            tuned_table.read_online(_tune_file(), rows)
     finally:
         with _lock:
             tuning.pop(keys, None)
         done.set()
 
 
-def _run_tuner(keys) -> str:
+def _tune_file() -> str:
+    """The legacy main table, which the legacy tuner tunes into."""
+    from aiter.jit.core import AITER_CONFIGS
+
+    return AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+
+
+def _tuned_elsewhere(problem) -> bool:
+    """Whether the legacy main table has a row for `problem` (read whole): another
+    process or rank tuned the key."""
+    with _lock:
+        tuned_table.read_online(_tune_file(), None)
+    return tuned_table.lookup(problem).cells is not None
+
+
+def _run_tuner(keys) -> None:
     """Tune the key of `keys` (`MoeProblem.log_keys`) into the legacy main table, under
-    the legacy lock; that table's path."""
-    from aiter.jit.core import AITER_CONFIGS, AITER_CSRC_DIR, PY, bd_dir, mp_lock
+    the legacy lock."""
+    from aiter.jit.core import AITER_CSRC_DIR, PY, bd_dir, mp_lock
 
     _, _, token, model_dim, inter_dim, expert, topk, activation = keys[:8]
     dtype, q_dtype_a, q_dtype_w, q_type, use_g1u1, doweight_stage1 = keys[8:14]
-    tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    tune_file = _tune_file()
     config_path = os.path.dirname(tune_file)
     untune_file = os.path.join(config_path, "untuned_fmoe.csv")
     profile_file = os.path.join(config_path, "profile_fmoe.csv")
@@ -120,4 +143,3 @@ def _run_tuner(keys) -> str:
     lock_name = re.sub(r"[^\w.\-]", "_", str(keys))
     lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{lock_name}")
     mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
-    return tune_file

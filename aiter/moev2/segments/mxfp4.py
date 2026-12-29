@@ -162,7 +162,8 @@ def a8w4_caps(pads=False):
 def a8w4_gfx942_caps():
     """mxfp8 activations into MXFP4 weights on gfx942, which has no scaled MFMA: the
     `_g942` FlyDSL stage 1 (MI325X only), gate and up separated, and the a16w4 stage 2
-    it hands a bf16 intermediate to."""
+    it hands a bf16 intermediate to. No stage-1 bias: the `_g942` stage 1 raises for
+    one."""
     return (
         Cap(
             arch=frozenset({"gfx942"}),
@@ -173,7 +174,7 @@ def a8w4_gfx942_caps():
             activation=frozenset({"silu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
-            features=_FEATURES,
+            features=_FEATURES - {"bias1"},
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),

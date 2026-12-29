@@ -211,15 +211,6 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
-        "a bf16 clamp on gfx1201 (5.157)",
-        frozenset({"a16w16"}),
-        r"^no feasible plan$",
-        lambda p: p.arch == "gfx1201" and _clamp_ck_skips(p),
-        "as above, on an arch without the FlyDSL kernels (their MFMA): legacy runs CK, "
-        "which raises for a SiLU clamp and runs a Swiglu one at 7.0 (a legacy bug)",
-        triage="legacy bug",
-    ),
-    Known(
         "a SiLU clamp CK stage 1 cannot apply (5.157)",
         frozenset({"a8w8_blockscale"}),
         r": ck\.gemm1: no default params",
@@ -341,6 +332,26 @@ KNOWN = (
         "legacy runs the a16w-mix FlyDSL stages, which never apply the routing "
         "weights (stage 1 takes none, stage 2 gets none with doweight_stage1); GPU "
         "probe: all zeros, or 2 to 7 times off the call without doweight_stage1",
+        triage="legacy bug",
+    ),
+    Known(
+        "gfx942 a8w4 on prequantized fp8 activations",
+        frozenset({"a8w4"}),
+        r"^no segments run ",
+        lambda p: p.arch == "gfx942" and "a1_scale" in p.features,
+        "legacy runs its tuned `_g942` rows on fp8 activations the caller quantized "
+        "(with their a1_scale); the `_g942` segments take no caller scales (not "
+        "ported; whether the `_g942` stage 1 reads the scale is not probed yet)",
+        triage="pending",
+    ),
+    Known(
+        "gfx942 a8w4 with a stage-1 bias",
+        frozenset({"a8w4"}),
+        _NO_PLAN_OR_ROW,
+        lambda p: p.arch == "gfx942" and "bias1" in p.features,
+        "legacy's `_g942` FlyDSL stage 1 raises NotImplementedError for any bias "
+        '("gfx942 a8w4 stage1: ... no bias only"); its a16w4 stage 2 takes bias2, '
+        "as v2 does (a legacy bug)",
         triage="legacy bug",
     ),
     Known(

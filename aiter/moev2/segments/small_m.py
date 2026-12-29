@@ -124,6 +124,7 @@ class SmallMBf16(Segment):
 
     name = "hip.small_m"
     covers = (Op.SORT, Op.REDUCE)
+    reach = "ahead"
     ahead_of_dispatch = True
 
     @property

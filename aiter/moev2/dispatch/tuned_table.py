@@ -1163,13 +1163,16 @@ def _online() -> dict:
 
 
 def read_online(path, keys) -> None:
-    """Read the rows of `keys` (local keys: those tuned in this process) from the legacy
-    table `path` an online tune wrote into (`online.tune`): `lookup` looks a problem
-    without a dedicated table up in them after the other tables, as legacy, which reads
-    it again after a tune, finds the rows the tunes added. Its other rows are legacy's
-    merge of the shipped tables, which `AITER_MOEV2_TUNED_TABLE_MODE=replace` leaves
-    out."""
+    """Read the legacy table `path` an online tune wrote into (`online.tune`), all of it,
+    or with `keys` (local keys: those tuned in this process) only their rows: `lookup`
+    looks a problem without a dedicated table up in them after the other tables, as
+    legacy, which reads it again after a tune, finds the rows the tunes added. Its other
+    rows are legacy's merge of the shipped tables and the rows other processes tuned,
+    which `AITER_MOEV2_TUNED_TABLE_MODE=replace` leaves out."""
     table = _legacy_table(path, _header(path))
+    if keys is None:
+        _online()["table"] = table
+        return
     cells = {k: v for k, v in table.cells.items() if k in keys}
     _online()["table"] = Table(
         cells=cells,

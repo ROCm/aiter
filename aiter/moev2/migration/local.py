@@ -307,7 +307,8 @@ def per_1x32_scale_ignored(has_a1_scale, has_a2_scale, hidden_dtype, q_dtype_a):
     an `a2_scale` (the intermediate is quantized dynamically or stays bf16), or an
     `a1_scale` with activations not already fp8 or fp4 in the GEMM1 format (they are
     quantized dynamically or cast to bf16). Legacy runs such calls ignoring the scale
-    (todo 5.103)."""
+    (todo 5.103): harmless for an `a2_scale` and for bf16/fp16 activations, a legacy bug
+    for fp8 ones, which it casts to bf16 or MX-quantizes without their scale."""
     if has_a2_scale:
         return "a2_scale"
     if has_a1_scale and not (
@@ -754,11 +755,11 @@ class LocalDispatch:
         problem = api.problem_from_key(
             args, dict(kwargs_items), arch, cu_num, self.fhmoe
         )
-        if not self.takes(problem):
-            return None
         facts = call_facts(preview)
         fields = {f: getattr(facts, f) for f in self.fact_fields}
         with_facts = replace(problem, call=CallFacts(**fields))
+        if not self.takes(with_facts):
+            return None
         plans, _ = resolver.feasible_plans(with_facts, self.segments)
         if not any(len(s) == 1 and s[0].ahead_of_dispatch for s in plans):
             return None
