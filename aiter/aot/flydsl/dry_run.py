@@ -360,6 +360,7 @@ def dry_run(
         chip_info.get_gfx,
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
+        chip_info.get_gfx_runtime_device,
         chip_info.get_cu_num,
         chip_info.get_cu_num_device,
         moe_sorting_opus._kept_workspace_bytes,

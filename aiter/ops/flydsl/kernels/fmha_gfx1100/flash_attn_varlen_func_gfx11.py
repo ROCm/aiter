@@ -680,6 +680,9 @@ def build_flash_attn_varlen_func_module_gfx11(
                 for o in o_acc
             ]
 
+            def v_operand(kb, dc):
+                return lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
+
             p_vecs = []
             for kb in range_constexpr(NK):
                 own = []
@@ -707,13 +710,10 @@ def build_flash_attn_varlen_func_module_gfx11(
                     p_vecs.append(p_vec)
                 else:
                     for dc in range_constexpr(ND):
-                        a = lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
+                        a = v_operand(kb, dc)
                         o_acc[dc] = Vec(_wmma(a, p_vec, o_acc[dc], is_bf16))
 
             if const_expr(prefetch):
-
-                def v_operand(kb, dc):
-                    return lds_v16(cur + K_SIZE + fx.get_scalar(v_read(dc, l16, kb)))
 
                 def o_step(a, kb, dc):
                     o_acc[dc] = Vec(_wmma(a, p_vecs[kb], o_acc[dc], is_bf16))
@@ -875,7 +875,14 @@ def launch_varlen(
     lse=None,
     cos=None,
     sin=None,
+    *,
+    return_lse,
+    rope,
 ):
+    if return_lse and lse is None:
+        raise ValueError("return_lse requires an LSE output")
+    if rope is not None and (cos is None or sin is None):
+        raise ValueError("RoPE requires both cos and sin")
     o_ptr = ptr_arg(O)
     _run_compiled(
         launcher,
@@ -883,7 +890,7 @@ def launch_varlen(
         ptr_arg(K),
         ptr_arg(V),
         o_ptr,
-        o_ptr if lse is None else ptr_arg(lse),  # not read unless return_lse
+        o_ptr if lse is None else ptr_arg(lse),  # unused without LSE
         # int32 tables: the kernel indexes them in elements
         ptr_arg(cu_seqlens_q, fx.Int32),
         ptr_arg(cu_seqlens_k, fx.Int32),

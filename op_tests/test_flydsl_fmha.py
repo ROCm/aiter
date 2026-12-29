@@ -1696,6 +1696,13 @@ def _make_varlen_qkv(lens_q, lens_k, num_heads, num_kv_heads, head_dim, dtype):
         ([924], [924], 16, 16, 72, False, "bf16"),
         ([1156], [1156], 16, 16, 72, False, "bf16"),
         ([4096], [4096], 12, 12, 128, False, "bf16"),  # grouped heads on gfx1151
+        ([128], [1024], 8, 2, 128, True, "bf16"),  # prefetched V operands
+        ([1000], [1000], 8, 8, 128, True, "bf16"),
+        ([512] * 6, [512] * 6, 16, 16, 64, False, "bf16"),
+        ([600] * 3, [600] * 3, 16, 16, 64, False, "bf16"),
+        ([208], [208], 16, 16, 72, False, "bf16"),
+        ([512], [512], 16, 16, 72, False, "bf16"),
+        ([1100] * 6, [1100] * 6, 16, 16, 72, False, "bf16"),
         ([512], [4096], 8, 2, 128, True, "bf16"),  # 256-row causal chunk
         ([300, 20], [50, 0], 4, 1, 64, True, "bf16"),  # MQA, fully masked blocks
         ([432, 1080, 2880], [432, 1080, 2880], 16, 16, 64, False, "bf16"),  # 128
@@ -1818,27 +1825,43 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
         )
     copied = any("copies Q/K/V or out" in str(w.message) for w in caught)
     assert copied == (not contiguous)
+    if copied:
+        assert (
+            next(w.filename for w in caught if "copies Q/K/V" in str(w.message))
+            == __file__
+        )
     assert res is out
     assert torch.isnan(storage[sum(lens) :]).all()
     _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 0.05)
 
 
 @_gfx11_only
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
-def test_flydsl_fmha_gfx11_varlen_hook(causal):
-    """Check the gfx1151 result and LSE, and that other gfx11 devices decline."""
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_flydsl_fmha_gfx11_varlen_hook(dtype, causal, return_lse):
+    """The generic hook must decline even inputs the explicit API supports."""
     lens = [64, 128]
-    q, k, v = _make_varlen_qkv(lens, lens, 4, 2, 64, torch.bfloat16)
+    q, k, v = _make_varlen_qkv(lens, lens, 4, 2, 64, dtype)
     cu = _cu_seqlens(lens)
     result = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
-        q, k, v, cu, cu, 128, 128, causal=causal, return_lse=True
+        q, k, v, cu, cu, 128, 128, causal=causal, return_lse=return_lse
     )
-    if get_gfx_runtime() != "gfx1151":
-        assert result is None
-        return
-    assert result is not None
-    out, lse = result
-    _check_varlen_gfx11(out, lse, q, k, v, lens, lens, causal, 1.0 / 8.0)
+    assert result is None
+
+
+@_gfx11_only
+@pytest.mark.parametrize(
+    "batch,h,g", [(1, 8, 2), (2, 8, 8), (3, 8, 2), (6, 16, 4), (11, 8, 2), (16, 16, 8)]
+)
+def test_flydsl_fmha_gfx11_decode_tiles(batch, h, g):
+    # The short-query tiles are selected only without LSE.
+    nq, nk = [4] * batch, [2048] * batch
+    q, k, v = _make_varlen_qkv(nq, nk, h, g, 64, torch.bfloat16)
+    out = flydsl_flash_attn_varlen_func(
+        q, k, v, _cu_seqlens(nq), _cu_seqlens(nk), 4, 2048, causal=True
+    )
+    _check_varlen_gfx11(out, None, q, k, v, nq, nk, True, 1.0 / 8.0)
 
 
 @_gfx11_only
@@ -1951,6 +1974,115 @@ def test_flydsl_fmha_gfx11_varlen_replay(monkeypatch, fused):
             assert row["k"].shape[0] == row["v"].shape[0] == batch * row["max_seqlen_k"]
 
 
+@pytest.mark.parametrize(
+    "h,g,d,causal,dtype,boundaries",
+    [
+        (8, 2, 64, True, "bf16", [(b, 4, 2048) for b in (1, 2, 8, 9, 11, 15, 16)]),
+        (16, 4, 64, True, "f16", [(6, 4, 1535), (6, 4, 1536), (12, 4, 4096)]),
+        (16, 16, 64, True, "bf16", [(b, 1, 1024) for b in (1, 3, 4, 9)]),
+        (8, 2, 128, True, "bf16", [(3, 128, 1024), (1, 1000, 1000), (8, 4, 2048)]),
+        (16, 16, 64, False, "bf16", [(6, 512, 512), (3, 600, 600), (1, 264, 264)]),
+        (16, 16, 72, False, "bf16", [(1, 208, 208), (1, 512, 512), (6, 1100, 1100)]),
+        (16, 16, 64, None, "f16", [(1, 1400, 1400)]),
+        (16, 16, 64, None, "bf16", [(1, n, n) for n in (1376, 1424, 1568)]),
+    ],
+)
+def test_gfx1151_varlen_replay_tiles(monkeypatch, h, g, d, causal, dtype, boundaries):
+    _check_varlen_replay_tiles(
+        monkeypatch, "gfx1151", 40, h, g, d, causal, dtype, boundaries
+    )
+
+
+def test_gfx1100_varlen_replay_tiles(monkeypatch):
+    # H32 crosses the 512-block threshold between batches 1 and 2.
+    _check_varlen_replay_tiles(
+        monkeypatch,
+        "gfx1100",
+        96,
+        32,
+        8,
+        128,
+        False,
+        "bf16",
+        [(1, 4096, 4096), (1, 4096, 4097), (2, 4096, 4097)],
+    )
+
+
+def _check_varlen_replay_tiles(
+    monkeypatch, arch, cu_num, h, g, d, causal, dtype, boundaries
+):
+    """Compare actual kernel requests at boundary shapes with the replay set."""
+    from aiter.aot.flydsl import call_signature, call_warm_up
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl.kernels.fmha_gfx1100 import varlen_replay
+
+    ops = flydsl_fmha_kernels._gfx11_varlen_ops()
+    requests = set()
+
+    def record(**kwargs):
+        requests.add(frozenset(kwargs.items()))
+
+    monkeypatch.setattr(ops._get_varlen_kernel_gfx11, "lazy", record)
+    monkeypatch.setattr(ops, "launch_varlen", lambda *args, **kwargs: None)
+    with dry_run(arch, cu_num, python_ops=True), torch.inference_mode():
+        cu = torch.empty(2, dtype=torch.int32, device="cuda")
+        dt = torch.bfloat16 if dtype == "bf16" else torch.float16
+        q = torch.empty((8, h, d), dtype=dt, device="cuda")
+        if causal is None:
+            name = "flydsl_flash_attn_varlen_qkv_rope_fwd"
+            table = q.new_empty((8, d // 2))
+            args = {
+                "qkv": q.new_empty((8, 3 * h * d)),
+                "num_heads": h,
+                "cos": table,
+                "sin": table,
+                "cu_seqlens": cu,
+                "max_seqlen": 8,
+            }
+        else:
+            name = "flydsl_flash_attn_varlen_func"
+            kv = q.new_empty((8, g, d))
+            args = {
+                "q": q,
+                "k": kv,
+                "v": kv,
+                "cu_seqlens_q": cu,
+                "cu_seqlens_k": cu,
+                "max_seqlen_q": 8,
+                "max_seqlen_k": 8,
+                "causal": causal,
+                "arch": arch,
+            }
+        entry = call_warm_up.ENTRIES[name]
+        signature = call_signature.capture(name, entry, args, (), 4096)
+        for call in call_signature.resolve(entry.variants)(signature, arch, cu_num):
+            call()
+        replayed = requests.copy()
+        for batch, nq, nk in boundaries:
+            requests.clear()
+            varlen_replay._run(signature, batch, nq, nk, batch * nq)
+            assert requests and requests <= replayed, (
+                batch,
+                nq,
+                nk,
+                requests - replayed,
+            )
+
+
+def test_gfx1151_varlen_launch_requires_buffers():
+    from aiter.ops.flydsl.kernels.fmha_gfx1100.flash_attn_varlen_func_gfx11 import (
+        launch_varlen,
+    )
+
+    # Fail before converting any tensor to a pointer.
+    args = (None,) * 9
+    with pytest.raises(ValueError, match="LSE"):
+        launch_varlen(*args, return_lse=True, rope=None)
+    for cos, sin in ((None, object()), (object(), None)):
+        with pytest.raises(ValueError, match="cos and sin"):
+            launch_varlen(*args, return_lse=False, rope="f16", cos=cos, sin=sin)
+
+
 def test_flydsl_fmha_gfx11_varlen_config():
     """ViT bands for D <= 64 and D = 72, dense fallback and causal tiles."""
     config = flydsl_fmha_gfx11._gfx11_varlen_config
@@ -2058,6 +2190,10 @@ def _check_rope_gfx11(out, x, cos, sin, lens, num_heads, head_dim, scale):
         ([512], 16, 64, "f16", "f16", "s_1_w"),
         ([840], 16, 64, "f16", "f16", "s_w"),
         ([1280], 16, 64, "f16", "f16", "s_3_h_d"),
+        ([1400], 16, 64, "f16", "f16", "s_w"),
+        ([1376], 16, 64, "bf16", "bf16", "s_w"),
+        ([1424], 16, 64, "bf16", "bf16", "s_w"),
+        ([1568], 16, 64, "bf16", "bf16", "s_w"),
         ([500, 700], 8, 64, "f16", "f16", "s_1_w"),
         ([264, 0, 17], 16, 80, "bf16", "f16", "s_3_h_d"),
         ([100, 0, 50], 4, 64, "bf16", "bf16", "s_w"),  # empty sequence

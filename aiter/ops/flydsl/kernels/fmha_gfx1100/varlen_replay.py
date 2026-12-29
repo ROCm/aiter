@@ -40,6 +40,11 @@ def _shapes(args):
     _, heads, dim = args["q"].shape
     if args["causal"]:
         yield 3, 128, 128
+        if dim == 64 and args["arch"] == "gfx1151" and not args.get("return_lse"):
+            # Short uniform decode: single batch, small MHA/GQA, tuned GQA
+            # bands and the large-batch fallback. Replay keeps the head counts.
+            for batch in (1, 3, 6, 11, 16):
+                yield batch, 4, 2048
         if 64 < dim <= 128:
             yield 3, 16, 64
             yield 3, 128, 1024
@@ -59,6 +64,8 @@ def _shapes(args):
         if dim == 128:
             yield 3, 4096, 4096
             if args["arch"] == "gfx1100":
+                # With 32 heads, batch 1 stays below the 512-block split.
+                yield 1, 4096, 4097
                 yield 3, 4096, 4097
                 yield 64, 4096, 4097
 

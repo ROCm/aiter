@@ -5,8 +5,8 @@
 
 ``flydsl_flash_attn_batch_fwd`` / ``flydsl_flash_attn_varlen_fwd`` dispatch by
 arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
-m32x8 prefill kernel, and supported packed varlen calls on gfx1151.
-Unsupported calls fall through to CK/Triton.
+m32x8 prefill kernel, anything else ``None`` so the caller falls through to
+CK/Triton.
 
 ``flydsl_mha_varlen_fwd`` is the gfx942/gfx950 fallback after the specialized kernels.
 Both architectures use ``kernels/fmha_varlen_fwd.py`` with their own K/V pipeline.
@@ -653,8 +653,7 @@ def flydsl_flash_attn_varlen_func(
     in 64 KiB of LDS and softmax_scale must be finite and at least 1e-28.
     Broadcast or overlapping output storage is unsupported.
 
-    This explicit entry raises ValueError for unsupported calls. On gfx11,
-    ``flash_attn_varlen_func`` selects this kernel only on gfx1151.
+    Call this entry directly on gfx11. Unsupported calls raise ValueError.
     With the gfx1151 tiles, this kernel ran slower than PyTorch SDPA on
     gfx1100 for a single 840-token BF16 image (16 heads, head dim 64).
     """
@@ -965,38 +964,6 @@ def flydsl_flash_attn_varlen_fwd(
             ),
         )
 
-    elif gfxip.startswith(("gfx110", "gfx115")) and q.is_cuda:
-        from ...jit.utils.chip_info import get_gfx_runtime_for_device
-
-        arch = get_gfx_runtime_for_device(q.device)
-        if arch != "gfx1151":
-            return None
-        if (
-            dropout_p != 0.0
-            or any(w >= 0 for w in window_size[:2])
-            or bias is not None
-            or alibi_slopes is not None
-            or sink is not None
-            or block_table is not None
-            or return_attn_probs
-            or any(d is not None for d in (q_descale, k_descale, v_descale))
-        ):
-            return None
-        return _gfx11_varlen_ops().flash_attn_varlen_func_gfx11(
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            out=out,
-            return_lse=return_lse,
-            arch=arch,
-            allow_fallback=True,
-        )
     return None
 
 

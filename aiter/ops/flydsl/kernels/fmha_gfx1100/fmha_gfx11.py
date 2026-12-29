@@ -14,9 +14,9 @@ hands gfx11 devices here; its gfx1201 path is unchanged.
 ``cu_seqlens``, bottom-right causal, GQA, LSE) behind
 ``fmha_kernels.flydsl_flash_attn_varlen_func``, and
 ``flash_attn_varlen_qkv_rope_fwd_gfx11`` the ViT attention from the packed
-qkv projection with RoPE in the kernel. The generic varlen hook can also select
-the first kernel on gfx1151. gfx117x is not served because its WMMA operands
-follow the gfx12 layout although the target is gfx11.
+qkv projection with RoPE in the kernel. Both require explicit calls.
+gfx117x is not served because its WMMA operands follow the gfx12 layout
+although the target is gfx11.
 """
 
 from __future__ import annotations
@@ -390,8 +390,6 @@ def flash_attn_func_gfx11(
 
 # ---------------------------------------------------------------------------
 # Varlen (packed THD + cu_seqlens) and the ViT qkv + RoPE + attention kernel.
-# The generic hook selects supported varlen calls on gfx1151 only.
-# Fused QKV + RoPE remains an explicit entry point.
 # ---------------------------------------------------------------------------
 
 
@@ -513,6 +511,31 @@ def _causal_tile(max_q, max_k, head_dim):
     if chunk:
         return 8, 64, None, 8
     return 8, 32, None, 2
+
+
+def _gfx1151_decode_tile(batch, heads, kv_heads, max_q, max_k):
+    # Causal D64 with short queries. MHA and GQA reuse KV differently.
+    if heads != kv_heads and batch == 1:
+        if max_k <= 1024:
+            return _causal_tile(max_q, max_k, 64)
+        return 4, 48, None, 4
+    if heads == kv_heads and batch <= 2:
+        return 4, 32, None, 8
+    if heads == 8 and kv_heads <= 2 and 11 <= batch <= 15:
+        return 1, 32, None, 2
+    if (heads, kv_heads) == (16, 4) and (
+        (6 <= batch <= 8 and max_k >= 1536) or 11 <= batch <= 12
+    ):
+        return 1, 16, None, 8
+    if (heads, kv_heads) == (14, 2) and 9 <= batch <= 12:
+        return 1, 16, None, 8
+    if (heads, kv_heads) == (16, 8) and batch >= 8 and max_k >= 4096:
+        return 2, 48, None, 8
+    if batch <= 3 or (heads != kv_heads and batch <= 8):
+        return 2, 32, None, 8
+    if heads == kv_heads and (batch <= 8 or heads >= 32):
+        return 1, 16, None, 8
+    return 2, 48, None, 8
 
 
 @lru_cache(maxsize=256)
@@ -687,8 +710,8 @@ def flash_attn_varlen_func_gfx11(
     allow_fallback=False,
 ):
     """``flydsl_flash_attn_varlen_func`` for a gfx11 device. Raises ValueError
-    for unsupported calls unless the dispatch hook requests a None fallback.
-    Returns ``out``
+    for unsupported calls. AOT replay can skip unsupported synthetic shapes
+    with ``allow_fallback=True``. Returns ``out``
     (``[total_q, H, D]``), or ``(out, lse)`` with ``return_lse`` (lse fp32
     ``[H, total_q]``, flash-attn's varlen convention)."""
     why = _gfx11_varlen_unsupported_reason(
@@ -733,6 +756,23 @@ def flash_attn_varlen_func_gfx11(
     ):
         num_waves, block_n = tile
         head_group, vt_rows = None, 2
+    elif (
+        causal
+        and arch == "gfx1151"
+        and head_dim == 64
+        and not return_lse
+        and 1 <= max_seqlen_q <= 9
+        and 1023 <= max_seqlen_k <= 8192
+        and 1 <= batch <= 64
+        and total_q == batch * max_seqlen_q
+        and total_k == batch * max_seqlen_k
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        num_waves, block_n, head_group, vt_rows = _gfx1151_decode_tile(
+            batch, num_heads, num_kv_heads, max_seqlen_q, max_seqlen_k
+        )
     elif (
         causal
         and arch == "gfx1151"
@@ -797,7 +837,7 @@ def flash_attn_varlen_func_gfx11(
                 return None
             raise ValueError("one sequence of q/k/v must be smaller than 2 GiB")
         o = _varlen_output(out, q.shape, q)
-        if (
+        if not allow_fallback and (
             q_c is not q
             or k_c is not k
             or v_c is not v
@@ -806,7 +846,7 @@ def flash_attn_varlen_func_gfx11(
             warnings.warn(
                 "flydsl_flash_attn_varlen_func copies Q/K/V or out. "
                 "Use aligned packed inputs and a contiguous, aligned output.",
-                stacklevel=3,
+                stacklevel=4,
             )
         lse = (
             torch.empty(num_heads, total_q, dtype=torch.float32, device=device)
@@ -858,6 +898,8 @@ def flash_attn_varlen_func_gfx11(
             batch,
             max_seqlen_q,
             stream=stream,
+            return_lse=return_lse,
+            rope=None,
             lse=lse,
         )
         if out is not None and o is not out:
@@ -985,9 +1027,9 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
         and head_dim == 64
         and rope in _GFX1151_ROPE_TILES
     ):
-        from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+        from aiter.jit.utils.chip_info import get_gfx_runtime_device
 
-        if get_gfx_runtime_for_device(device) == "gfx1151":
+        if get_gfx_runtime_device(device.index) == "gfx1151":
             if rope == "f16":
                 # Fit up to five query blocks per head with at most 16 waves.
                 vt_rows = 4
@@ -1053,6 +1095,8 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
             batch,
             max_seqlen,
             stream=stream,
+            return_lse=False,
+            rope=rope,
             cos=cos,
             sin=sin,
         )
