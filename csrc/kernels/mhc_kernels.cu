@@ -1108,8 +1108,12 @@ namespace aiter {
                     #pragma unroll
                     for(int u = 0; u < gemm_split_unroll; u++) {
                         const int s = split_base + u * reduce_splits_per_round;
-                        v_tmp[u] = load<4>(buffer_gemm_out_mul,
-                                           s * m * gemm_out_mul_stride + row_off);
+                        // Unrolled lanes past the last split read nothing: their
+                        // offsets could pass 2^32 bytes and wrap into real partials.
+                        v_tmp[u] = s < n_splits
+                                       ? load<4>(buffer_gemm_out_mul,
+                                                 s * m * gemm_out_mul_stride + row_off)
+                                       : fp32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
@@ -2238,8 +2242,12 @@ namespace aiter {
                     #pragma unroll
                     for(int u = 0; u < gemm_split_unroll; u++) {
                         const int s = split_base + u * reduce_splits_per_round;
-                        v_tmp[u] = load<4>(buffer_gemm_out_mul,
-                                           s * m * gemm_out_mul_stride + row_off);
+                        // Unrolled lanes past the last split read nothing: their
+                        // offsets could pass 2^32 bytes and wrap into real partials.
+                        v_tmp[u] = s < n_splits
+                                       ? load<4>(buffer_gemm_out_mul,
+                                                 s * m * gemm_out_mul_stride + row_off)
+                                       : fp32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll

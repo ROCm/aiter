@@ -170,4 +170,8 @@ if __name__ == "__main__":
         "-t", "--tokens", type=int, nargs="+", default=[1, 8, 64, 512, 4096]
     )
     args = parser.parse_args()
-    raise SystemExit(pytest.main([__file__, "-q"]) or _sweep(args.tokens) or 0)
+    status = pytest.main([__file__, "-q"])
+    # The sweep runs deterministic=True, which other GPUs refuse (the tests skip there).
+    if status == 0 and torch.cuda.is_available() and get_gfx_runtime() in SUPPORTED_GFX:
+        _sweep(args.tokens)
+    raise SystemExit(status)
