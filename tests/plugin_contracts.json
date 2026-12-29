@@ -146,11 +146,11 @@
   "version": 1
  },
  "mhc_pre": {
-  "fingerprint": "6c084f59b1883f48",
-  "signature": "residual:positional:torch.Tensor, fn:positional:torch.Tensor, hc_scale:positional:torch.Tensor, hc_base:positional:torch.Tensor, rms_eps:positional:float=1e-06, hc_pre_eps:positional:float=1e-06, hc_sinkhorn_eps:positional:float=1e-06, hc_post_mult_value:positional:float=1.0, sinkhorn_repeat:positional:int=20, norm_weight:positional:torch.Tensor | None=None, norm_eps:positional:float=1e-06, large_m_splitk:positional:bool=False, w_preshuffle_bf16:positional:int=0, res_preshuffle:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
+  "fingerprint": "57413f1c9aeb484f",
+  "signature": "residual:positional:torch.Tensor, fn:positional:torch.Tensor, hc_scale:positional:torch.Tensor, hc_base:positional:torch.Tensor, rms_eps:positional:float=1e-06, hc_pre_eps:positional:float=1e-06, hc_sinkhorn_eps:positional:float=1e-06, hc_post_mult_value:positional:float=1.0, sinkhorn_repeat:positional:int=20, norm_weight:positional:torch.Tensor | None=None, norm_eps:positional:float=1e-06, large_m_splitk:positional:bool=False, w_preshuffle_bf16:positional:int=0, res_preshuffle:positional:bool=False, deterministic:positional:bool=False, -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
   "source": "aiter/ops/mhc.py",
   "supersedes": [],
-  "version": 1
+  "version": 2
  },
  "mla_decode_fwd": {
   "fingerprint": "c7174b90217fda5c",

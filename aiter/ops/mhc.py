@@ -355,7 +355,8 @@ def mhc_res_unshuffle(shuffled: torch.Tensor, ks: int | None = None) -> torch.Te
     return mhc_res_unshuffle_flydsl(shuffled, ks)
 
 
-# Rows per block of the fused RMSNorm in deterministic mode (1: 1024-wide norm blocks).
+# Fused-RMSNorm launch configuration in deterministic mode (1: the one-row-per-block
+# configuration the default uses below 4 x CUs tokens, now at every token count).
 _DETERMINISTIC_FUSED_NORM_ROWS = 1
 
 
@@ -378,6 +379,7 @@ def _mhc_pre_deterministic_splitk(hc_hidden_size: int) -> tuple[int, int]:
     )
 
 
+@functools.lru_cache(maxsize=1024)
 def get_mhc_pre_splitk(
     m: int, hc_hidden_size: int, w_preshuffle_bf16: bool = False
 ) -> tuple[int, int]:
@@ -849,8 +851,8 @@ def mhc_pre(
     ``deterministic=True`` gives a token's outputs the same bits whatever the
     batch it is in: the split-K is fixed by the shape alone, never by the token
     count. The fused RMSNorm (``norm_weight``) keeps one configuration at
-    every token count there; the large-M and packed-weight variants are
-    refused.
+    every token count there. gfx950 only; the large-M and packed-weight
+    variants are refused.
 
     ``sinkhorn_repeat=0`` runs the pre step for the hc head only.
     ``w_preshuffle_bf16`` and ``res_preshuffle`` say that ``fn`` and
@@ -875,6 +877,9 @@ def mhc_pre(
             for bad, why in (
                 (large_m_splitk, "large_m_splitk"),
                 (bool(w_preshuffle_bf16), "w_preshuffle_bf16"),
+                # Elsewhere the non-norm kernel still picks its configuration
+                # by token count.
+                (get_gfx_runtime() != "gfx950", f"arch {get_gfx_runtime()}"),
             )
             if bad
         ]

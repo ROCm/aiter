@@ -19,10 +19,10 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mhc import mhc_pre
 from aiter.test_common import run_perftest
 
-SUPPORTED_GFX = ["gfx950", "gfx942"]
+SUPPORTED_GFX = ["gfx950"]
 _SKIP = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx_runtime() not in SUPPORTED_GFX,
-    reason="mhc_pre needs gfx942 or gfx950",
+    reason="mhc_pre(deterministic=True) needs gfx950",
 )
 
 # (hc_mult, hidden): the four-stream mHC of GLM-5.3-Flash and DeepSeek-V4-Flash.
@@ -50,6 +50,34 @@ def _pre(residual, fn, hc_scale, hc_base, deterministic, norm_weight=None):
     )
 
 
+def _reference(residual, fn, hc_scale, hc_base, norm_weight=None, eps=1e-6):
+    """PyTorch mhc_pre at the op's defaults (as mhc_pre_ref in test_mhc.py)."""
+    hc = residual.shape[-2]
+    x = residual.flatten(-2, -1).float()
+    mixes = (x @ fn.T) * (x.square().sum(-1, keepdim=True) / fn.shape[-1] + eps).rsqrt()
+    scale = torch.cat(
+        [hc_scale[0].expand(hc), hc_scale[1].expand(hc), hc_scale[2].expand(hc * hc)]
+    )
+    mixes = mixes * scale + hc_base
+    pre_mix = mixes[:, :hc].sigmoid().unsqueeze(-1) + eps
+    post_mix = mixes[:, hc : 2 * hc].sigmoid().unsqueeze(-1)
+    comb = mixes[:, 2 * hc :].view(-1, hc, hc).softmax(-1) + eps
+    comb = comb / (comb.sum(-2, keepdim=True) + eps)
+    for _ in range(19):
+        comb = comb / (comb.sum(-1, keepdim=True) + eps)
+        comb = comb / (comb.sum(-2, keepdim=True) + eps)
+    layer_input = (residual * pre_mix).sum(-2)
+    if norm_weight is not None:
+        rms = (layer_input.float().square().mean(-1, keepdim=True) + eps).rsqrt()
+        layer_input = layer_input.float() * rms * norm_weight.float()
+    return post_mix, comb, layer_input.bfloat16()
+
+
+def _assert_near(outs, refs):
+    for got, want in zip(outs, refs):
+        torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+
+
 def _norm_weight(hidden, seed=2):
     g = torch.Generator(device="cpu").manual_seed(seed)
     return (1.0 + 0.1 * torch.randn(hidden, generator=g)).to(torch.bfloat16).cuda()
@@ -73,12 +101,11 @@ def test_rows_do_not_depend_on_the_batch(hc_mult, hidden):
 
 @_SKIP
 @pytest.mark.parametrize("hc_mult,hidden", SHAPES)
-def test_matches_the_default_within_rounding(hc_mult, hidden):
+def test_matches_the_reference(hc_mult, hidden):
     residual, fn, hc_scale, hc_base = _inputs(hc_mult, hidden, 512, seed=1)
-    det = _pre(residual, fn, hc_scale, hc_base, True)
-    ref = _pre(residual, fn, hc_scale, hc_base, False)
-    for got, want in zip(det, ref):
-        torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+    ref = _reference(residual, fn, hc_scale, hc_base)
+    _assert_near(_pre(residual, fn, hc_scale, hc_base, True), ref)
+    _assert_near(_pre(residual, fn, hc_scale, hc_base, False), ref)
 
 
 @_SKIP
@@ -106,22 +133,20 @@ def test_fused_norm_rows_do_not_depend_on_the_batch(hc_mult, hidden):
 
 @_SKIP
 @pytest.mark.parametrize("hc_mult,hidden", SHAPES)
-def test_fused_norm_matches_the_default_within_rounding(hc_mult, hidden):
+def test_fused_norm_matches_the_reference(hc_mult, hidden):
     residual, fn, hc_scale, hc_base = _inputs(hc_mult, hidden, 512, seed=4)
     norm = _norm_weight(hidden)
-    det = _pre(residual, fn, hc_scale, hc_base, True, norm)
-    ref = _pre(residual, fn, hc_scale, hc_base, False, norm)
-    for got, want in zip(det, ref):
-        torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+    ref = _reference(residual, fn, hc_scale, hc_base, norm)
+    _assert_near(_pre(residual, fn, hc_scale, hc_base, True, norm), ref)
+    _assert_near(_pre(residual, fn, hc_scale, hc_base, False, norm), ref)
 
 
 @_SKIP
 def test_refuses_what_it_cannot_keep_invariant():
     residual, fn, hc_scale, hc_base = _inputs(4, 4096, 8)
-    with pytest.raises(NotImplementedError):
-        mhc_pre(
-            residual, fn, hc_scale, hc_base, deterministic=True, large_m_splitk=True
-        )
+    for kwargs in ({"large_m_splitk": True}, {"w_preshuffle_bf16": 1}):
+        with pytest.raises(NotImplementedError):
+            mhc_pre(residual, fn, hc_scale, hc_base, deterministic=True, **kwargs)
 
 
 def _sweep(tokens_list):
