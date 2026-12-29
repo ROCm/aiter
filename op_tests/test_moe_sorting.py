@@ -13,7 +13,7 @@ import aiter.fused_moe as fm
 # moe_sorting lives in aiter.moev2 (under development, not graduated; owners @qli88,
 # see aiter/moev2/README.md); its backend flags are patched there.
 import aiter.moev2.segments.sort as sorting
-from aiter import dtypes
+from aiter import QuantType, dtypes, get_hip_quant
 from aiter.fused_moe import fused_topk, moe_sorting
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -900,6 +900,57 @@ def test_moe_sorting_opus_repeated_experts():
         ), f"kept weights at {where}"
 
 
+def test_moe_sorting_fp8_sort_quant_1x128():
+    if get_gfx_runtime() != "gfx942":
+        return
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    quant = get_hip_quant(QuantType.per_1x128)
+    for m, E, topk, unit, masked in (
+        (1, 288, 8, 32, False),
+        (16, 288, 8, 16, True),
+        (7, 60, 5, 32, True),
+    ):
+        where = f"M={m}, E={E}, topk={topk}, unit={unit}, masked={masked}"
+        x = torch.randn((m, 4096), generator=gen).to(dtypes.bf16)
+        ids = torch.rand((m, E), generator=gen).topk(topk, dim=1).indices
+        ids = ids.to(dtypes.i32).contiguous()
+        ids[0, 0], ids[0, 1] = -1, E + 5
+        ids[m // 2, 3] = ids[m // 2, 2]
+        w = torch.rand((m, topk), generator=gen)
+        mask = (torch.arange(E) % 4 - 1).to(dtypes.i32) if masked else None
+        assert sorting.fused_decode_fp8_route(E, topk, 4096, unit, tokens=m), where
+        assert not sorting.fused_decode_fp8_route(E, topk, 4096, unit, tokens=17)
+        assert sorting.fused_decode_fp8_inputs(x, ids, w, expert_mask=mask), where
+        ref = moe_sorting(ids, w, E, 4096, dtypes.bf16, unit, mask)
+        out = sorting._fused_decode_sort_quant_fp8(
+            x,
+            ids,
+            w,
+            model_dim=4096,
+            global_experts=E,
+            block_m=unit,
+            moebuf_dtype=dtypes.bf16,
+            accumulate=True,
+            expert_mask=mask,
+        )
+        n = int(ref[3][0])
+        assert torch.equal(out[3], ref[3]), f"num_valid_ids at {where}"
+        assert torch.equal(out[2][: n // unit], ref[2][: n // unit]), where
+        token, slot = out[0][:n] & 0xFFFFFF, out[0][:n] >> 24
+        assert torch.equal(token, ref[0][:n] & 0xFFFFFF), f"tokens at {where}"
+        live = token < m
+        token, slot = token[live], slot[live]
+        local = torch.arange(E) if mask is None else mask.cumsum(0) - mask
+        expert = local[ids[token, slot].long()].to(dtypes.i32)
+        block = out[2][: n // unit].repeat_interleave(unit)[live]
+        assert torch.equal(block, expert), f"slots at {where}"
+        assert torch.equal(out[1][:n][live], w[token, slot]), f"weights at {where}"
+        assert not out[1][:n][~live].any() and not out[4].any(), where
+        a1, scale = quant(x, quant_dtype=dtypes.fp8)
+        assert torch.equal(out[5].view(torch.uint8), a1.view(torch.uint8)), where
+        assert torch.equal(out[6].view(dtypes.i32), scale.view(dtypes.i32)), where
+
+
 def test_moe_sorting_opus_topk_limit():
     """What the sort cannot serve raises instead of leaving the outputs unwritten.
 
@@ -1602,6 +1653,7 @@ def main():
     test_moe_sorting_opus_workspace_switches_arch_policy()
     test_moe_sorting_opus_contract()
     test_moe_sorting_opus_repeated_experts()
+    test_moe_sorting_fp8_sort_quant_1x128()
     test_moe_sorting_opus_topk_limit()
     test_moe_sorting_opus_rejects_short_workspace()
     for dtype in args.dtype:
