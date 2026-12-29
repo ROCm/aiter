@@ -90,6 +90,12 @@ EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 # Larger instances use ordinary M32 slots through 16 rows/expert, then
 # M64 with batched reservations through 32 rows/expert.
 EP4_PLACED_SLOTS_TOKENS = 512
+#: The same with EPLB copies. 448 experts, slots M64 against compact, us a
+#: layer, uniform and Zipf(1): 513 tokens per rank 190.1 / 195.0 and 195.8 /
+#: 205.9, 640 196.5 / 202.2 and 208.9 / 213.2, 768 203.5 / 206.4 and 225.8 /
+#: 221.3. The larger slots cost about 1% at 384. Without copies a 576 bound
+#: gains 1-5% past 512 but costs 1-2% at 257-512, so it stays at 512.
+EP4_COPIES_SLOTS_TOKENS = 640
 EP4_PREFILL_TOKENS = 8192
 #: Physical experts the EP4 protocols take: 384 and up to 64 EPLB copies. Each
 #: rank's experts and the helper's plan entry fit the 128 padded entries.
@@ -662,7 +668,11 @@ def slots_tokens(config) -> int:
             config.world_size,
         )
         if _dsv_ep4(config):
-            recv = config.world_size * EP4_PLACED_SLOTS_TOKENS
+            recv = config.world_size * (
+                EP4_PLACED_SLOTS_TOKENS
+                if config.geometry.experts == 384
+                else EP4_COPIES_SLOTS_TOKENS
+            )
     if _dsv_stream(config):
         profile = os.environ.get(f"AITER_EP{config.world_size}_RANK_LOAD")
         if config.world_size == 8:

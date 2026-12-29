@@ -9,10 +9,14 @@ from mori_stand_in import install_mori_stand_in
 pytest.importorskip("flydsl")
 install_mori_stand_in()
 
+import numpy as np
 import torch
 
 from aiter import ActivationType, QuantType
+from aiter.ops.flydsl import mega_iod_locality as iod
+from aiter.ops.flydsl.iod_loc1 import granule_bit
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as MM
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
 
@@ -69,6 +73,44 @@ def test_other_expert_counts_keep_the_generic_protocol(monkeypatch, experts, wor
     monkeypatch.setenv("AITER_MOE_LOC", "0")
     cfg = _config(32768, world=world, experts=experts)
     assert all("ep4" not in v[2] for v in mk.compact_variants(cfg))
+
+
+@pytest.mark.parametrize("experts,tokens", [(384, 512), (400, 640), (448, 640)])
+def test_placed_slots_end_where_compact_wins(monkeypatch, experts, tokens):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    cfg = _config(32768, experts=experts)
+    assert mk.slots_tokens(cfg) == tokens
+    assert mk.slots_variants(cfg)[-1][2]["tile_m"] == 64
+    lo, _, tile, _ = mk.compact_variants(cfg)[0]
+    assert lo == 4 * tokens and tile["tile_m"] == 128 and tile["ep4"] == "iod"
+
+
+@pytest.mark.parametrize("experts", [96, 98, 100, 112])
+@pytest.mark.parametrize("nt,kt", [(9, 40), (10, 18)])
+def test_predecoded_rows_address_every_granule(experts, nt, kt):
+    """The rows' short masks and 16-bit origins give the stock table's address."""
+    assert experts in iod._EP4_ROWS_EXPERTS
+    d, lu = iod._units(experts, nt, 2)
+    pages = np.random.default_rng(experts).integers(0, 2, 4096)
+    stages = lu * kt
+
+    def bits(first):
+        return iod._run_bits(d[:, None], first, 64, pages, 2)
+
+    masks = [bits(2 * stages), bits(stages >> 3), bits(2 * stages + 64)]
+    table = np.stack([*masks, np.zeros_like(masks[0])], 1).view(np.int32)
+    out = iod._ep4_phase_rows(table, lu, nt, kt)
+    assert np.array_equal(out[: len(lu)], table)
+    rows = out[len(lu) :].view(np.uint32).reshape(2, len(lu), 4)[0]
+    for j in range(2 * kt):
+        got = rows[:, (j >> 1) & 1] >> (j >> 2) & 1
+        assert np.array_equal(got, granule_bit(d, 2 * stages + j, pages, 2))
+    for m in range(kt):
+        got = rows[:, 2] >> (m >> 1) & 1
+        assert np.array_equal(got, granule_bit(d, (stages + m) >> 3, pages, 2))
+    assert np.array_equal(rows[:, 3] & 0xFFFF, 2 * stages)
+    assert np.array_equal(rows[:, 3] >> 16, stages)
 
 
 def test_scratch_keeps_the_largest_buffer():

@@ -125,6 +125,10 @@ def _gather(units, order):
     return out.view(2, -1, GRAN)
 
 
+#: Experts a rank with predecoded rows: 48 / 96 (EP8 / EP4) and EP4's EPLB copies.
+_EP4_ROWS_EXPERTS = (48, *range(96, 113, 2))
+
+
 def _ep4_phase_rows(table, lu, nt, kt):
     """Local and helper indices for DSV4.1's 9/10 placed columns.
 
@@ -207,7 +211,10 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
         1,
     ).view(np.int32)
     if (
-        (E in (48, 96) or (E == 24 and os.environ.get("AITER_EP16_EPLB") == "1"))
+        (
+            E in _EP4_ROWS_EXPERTS
+            or (E == 24 and os.environ.get("AITER_EP16_EPLB") == "1")
+        )
         and (tile_n, tile_k, group) == (512, 128, 2)
         and (nt, kt) in ((9, 40), (10, 18))
         and read_megakernel()
