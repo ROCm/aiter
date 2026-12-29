@@ -48,32 +48,11 @@ TARGETS = ("gfx942;gfx950", "gfx950")
 ENV_IGNORED = {"_", "OLDPWD", "PWD", "SHLVL", "AITER_MAX_JOBS"}
 
 
-def rocm_roots():
-    """ROCm roots that may appear in generated Ninja files."""
-    roots = []
-    hipcc = shutil.which("hipcc")
-    if hipcc:
-        root = os.path.dirname(os.path.dirname(os.path.realpath(hipcc)))
-        if os.path.basename(root) == "hip":
-            root = os.path.dirname(root)
-        roots.append(root)
-    for root in (
-        os.environ.get("ROCM_HOME"),
-        os.environ.get("ROCM_PATH"),
-        "/opt/rocm",
-    ):
-        if root and root not in roots:
-            roots.append(root)
-    return roots
-
-
 def copy_repo(repo, dst):
     def ignore(path, names):
         rel = os.path.relpath(path, repo)
         if rel == ".":
-            return {".git", ".aiter-sccache", "aiter_meta", "build", "dist"} & set(
-                names
-            )
+            return {".git", "aiter_meta", "build", "dist"} & set(names)
         if rel == os.path.join("aiter", "jit"):
             return {n for n in names if n == "build" or n.endswith(".so")}
         return set()
@@ -121,49 +100,11 @@ def generate(repo, dst, archs):
 def without_root(data, root):
     """``data`` with the checkout path ``root`` replaced. Only whole paths, also
     after -I or -L: the build runs in /workspace, which may be in other text."""
-
-    def drop_flag(value, flag):
-        return re.sub(
-            rb"(^|[ \t])" + flag + rb"(?:[ \t]+|(?=\r?\n|$))",
-            rb"\1",
-            value,
-            flags=re.MULTILINE,
-        )
-
     root = re.escape(os.fsencode(root))
     # The path comes first in the pattern, which makes the search fast.
     start = rb"(?:(?<![\w./-]" + root + rb")|(?<=-[IL]" + root + rb"))"
     path = root + start + rb"(?![\w-]|\.\w)"
-    data = re.sub(path, b"@REPO@", data)
-
-    # sccache only affects how object files are reached; its checkout-local
-    # binary/cache path must not make the generated compile-command digest
-    # differ between the temporary codegen copy and the real /workspace build.
-    for value in (b"/workspace/.aiter-sccache", b"@REPO@/.aiter-sccache"):
-        data = data.replace(value, b"@SCCACHE_ROOT@")
-    for env_name, marker in (
-        ("AITER_SCCACHE_ROOT", b"@SCCACHE_ROOT@"),
-        ("SCCACHE", b"@SCCACHE@"),
-    ):
-        value = os.environ.get(env_name)
-        if value:
-            data = data.replace(os.fsencode(value), marker)
-    # A sccache build routes HIP compiles through ROCm clang with explicit HIP
-    # language flags. The build-input digest names the compiler inputs, not the
-    # cache transport, so normalize the sccache rule back to the canonical hipcc
-    # shape used by main and by non-sccache builds.
-    sccache = rb"(?:@SCCACHE@|@SCCACHE_ROOT@/bin/[^\s]+/sccache)"
-    for rocm in rocm_roots():
-        hipcc = os.fsencode(os.path.join(rocm, "bin", "hipcc"))
-        for clang in (
-            os.path.join(rocm, "bin", "amdclang++"),
-            os.path.join(rocm, "llvm", "bin", "clang++"),
-            os.path.join(rocm, "llvm", "bin", "amdclang++"),
-        ):
-            data = re.sub(sccache + rb" " + re.escape(os.fsencode(clang)), hipcc, data)
-        data = drop_flag(data, re.escape(os.fsencode(f"--rocm-path={rocm}")))
-    data = drop_flag(data, rb"-x\s+hip")
-    return data
+    return re.sub(path, b"@REPO@", data)
 
 
 def digests(repo):
