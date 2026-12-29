@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 from pathlib import Path
 
@@ -29,54 +28,40 @@ def assert_not_contains(haystack: list[str], needle: str) -> None:
         raise AssertionError(f"selection unexpectedly contains {needle}")
 
 
-def direct_sources(test: Path) -> set[str]:
-    """Resolve static imports without loading GPU libraries."""
-    modules = set()
-    for node in ast.walk(ast.parse(test.read_bytes(), filename=str(test))):
-        if isinstance(node, ast.Import):
-            modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            modules.add(node.module)
-            modules.update(f"{node.module}.{alias.name}" for alias in node.names)
-    return {
-        module.replace(".", "/") + ".py"
-        for module in modules
-        if module.startswith("aiter.")
-    }
-
-
 def main() -> int:
     selector = load_module()
     all_tests = set(selector.discover_aiter_tests())
-    p0 = set(selector.read_list(selector.P0_FILE))
-    p1 = {
-        str(record["file"]) for record in selector.parse_p1_manifest(selector.P1_FILE)
-    }
+    p0, p1 = selector.tiers(all_tests)
+    full_only = set(selector.read_list(selector.FULL_ONLY_FILE))
+    for path in (selector.P0_FILE, selector.FULL_ONLY_FILE):
+        entries = selector.read_list(path)
+        if len(entries) != len(set(entries)):
+            raise AssertionError(f"duplicate entries in {path}")
 
-    if not p0 or not p1 or p0 & p1:
-        raise AssertionError("P0 and P1 must be nonempty and disjoint")
-    records = selector.parse_p1_manifest(selector.P1_FILE)
-    if len(records) != len(p1) or len(selector.read_list(selector.P0_FILE)) != len(p0):
-        raise AssertionError("duplicate test in selection manifest")
-    if p0 - all_tests:
-        raise AssertionError(f"P0 has unknown tests: {sorted(p0 - all_tests)[:5]}")
-    if p1 - all_tests:
-        raise AssertionError(f"P1 has unknown tests: {sorted(p1 - all_tests)[:5]}")
-
-    for record in records:
-        test = record["file"]
-        for source in sorted(direct_sources(selector.ROOT / test)):
-            if not (selector.ROOT / source).is_file() or selector.fail_closed([source]):
-                continue
-            if not any(
-                selector.matches(source, pattern) for pattern in record["trigger_paths"]
-            ):
-                raise AssertionError(f"{test} missing trigger for {source}")
+    new_test = "op_tests/test_unclassified_example.py"
+    new_gemm = "op_tests/test_gemm_example.py"
+    if selector.module_tests({new_test, new_gemm}, set()) != {new_test}:
+        raise AssertionError("only unclassified tests should run unconditionally")
+    if new_gemm not in selector.module_tests({new_gemm}, {"csrc/kernels/gemm.cpp"}):
+        raise AssertionError("missing module match for new GEMM test")
+    selected, _ = selector.select_tests(all_tests, sorted(full_only), False)
+    if full_only.intersection(selected):
+        raise AssertionError("full-only tests selected on PR")
+    selected, _ = selector.select_tests(
+        all_tests, ["op_tests/test_batch_prefill.py"], False
+    )
+    assert_contains(selected, "op_tests/test_batch_prefill.py")
 
     for path in ("aiter/ops/gemm_op_a8w8.py", "aiter/ops/triton/sub/gemm.py"):
         if not selector.matches(path, "aiter/ops/**/*gemm*"):
             raise AssertionError(f"recursive glob did not match {path}")
     for source, test in (
+        ("csrc/include/opus/example.hpp", "op_tests/test_quant_mxfp4_gemm_fused.py"),
+        ("csrc/include/opus/example.hpp", "tests/test_flydsl_pull_mxfp8_ready.py"),
+        (
+            "aiter/ops/prefill_batch_metadata.py",
+            "op_tests/test_causal_conv1d_prefill_split_qkv.py",
+        ),
         (
             "aiter/ops/gemm_op_a8w8.py",
             "op_tests/test_gemm_a8w8_blockscale_cktile_aq_rowmajor.py",
@@ -100,8 +85,12 @@ def main() -> int:
     selected, reason = selector.select_tests(
         all_tests, ["docs/ci.md"], full_matrix=False
     )
-    if reason != "p0_plus_impacted_p1" or set(selected) != p0:
-        raise AssertionError("unrelated docs change should select only P0")
+    if reason != "p0_plus_impacted_p1" or set(selected) != p0 | selector.module_tests(
+        p1, set()
+    ):
+        raise AssertionError(
+            "unrelated docs change should select only unconditional tests"
+        )
 
     selected, reason = selector.select_tests(
         all_tests, ["aiter/fused_moe.py"], full_matrix=False
@@ -109,7 +98,7 @@ def main() -> int:
     if reason != "p0_plus_impacted_p1":
         raise AssertionError(f"unexpected reason for MoE source change: {reason}")
     assert_contains(selected, "op_tests/test_moe_dp_share_expert.py")
-    assert_not_contains(selected, "op_tests/test_pa_v1.py")
+    assert_not_contains(selected, "op_tests/test_batch_prefill.py")
 
     selected, reason = selector.select_tests(
         all_tests, ["aiter/moev2/engine.py"], full_matrix=False
@@ -117,7 +106,7 @@ def main() -> int:
     if reason != "p0_plus_impacted_p1":
         raise AssertionError(f"unexpected reason for MoEv2 source change: {reason}")
     assert_contains(selected, "tests/test_moev2_engine.py")
-    assert_not_contains(selected, "op_tests/test_pa_v1.py")
+    assert_not_contains(selected, "op_tests/test_batch_prefill.py")
 
     workflow = (selector.ROOT / ".github/workflows/aiter-test.yaml").read_text(
         encoding="utf-8"
@@ -131,7 +120,8 @@ def main() -> int:
     for path in (
         ".github/scripts/select_aiter_tests.py",
         ".github/workflows/ci-config.yaml",
-        ".github/aiter-test-selection/p1.yaml",
+        ".github/aiter-test-selection/modules.toml",
+        ".github/aiter-test-selection/full_only.list",
     ):
         selected, reason = selector.select_tests(all_tests, [path], full_matrix=False)
         if reason != "fail_closed_all_p1" or set(selected) != p0 | p1:
