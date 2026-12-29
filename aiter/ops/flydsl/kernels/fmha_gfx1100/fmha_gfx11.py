@@ -25,9 +25,9 @@ import torch
 from ...fmha_kernels import (
     _FP8_DTYPES,
     _has_unsupported_internal_overlap,
-    _storage_overlaps,
     _torch_dtype_to_str,
 )
+from ...fmha_utils import storage_overlaps
 from .flash_attn_func_gfx11 import build_flash_attn_func_module_gfx11
 
 __all__ = ["flash_attn_func_gfx11"]
@@ -234,7 +234,7 @@ def flash_attn_func_gfx11(
             raise ValueError(
                 "out must not have internal overlap or unsupported striding"
             )
-        if any(_storage_overlaps(out, tensor) for tensor in (q, k, v)):
+        if any(storage_overlaps(out, tensor) for tensor in (q, k, v)):
             raise ValueError("out must not overlap q, k, v, or FP8 descale storage")
     materialized_inputs = not (
         _gfx11_direct(q) and _gfx11_direct(k) and _gfx11_direct(v)
