@@ -8,7 +8,9 @@ device custom ops dispatch to their fakes, and ``COMPILE_ONLY=1`` makes each
 ``@flyc.jit`` call compile and persist its artifact instead of launching. The
 host code that picks kernels, sizes buffers and derives compile-time
 parameters is the runtime's own, so the cache keys it produces are the ones
-the runtime will look up. Any attempt to reach the GPU runtime raises.
+the runtime will look up. Initializing CUDA or loading a FlyDSL engine
+raises; a device named without its index still reaches HIP
+(:func:`dry_run`).
 """
 
 from __future__ import annotations
@@ -240,21 +242,30 @@ def dry_run(
     num_xcds: int | None = None,
 ) -> Iterator[None]:
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
-    and, when given, ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``;
-    the count is a device property, not derivable from the arch).
+    and ``num_xcds`` XCDs (read through ``chip_info.get_num_xcds``; the count is
+    a device property, not derivable from the arch, so it defaults to the known
+    part with that arch and CU count).
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
     replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``). With
     ``skip_triton``, Triton launches do nothing instead of raising
     :class:`OtherBackend`, so a call that runs a Triton op before its FlyDSL
-    kernels reaches them."""
+    kernels reaches them.
+
+    Inside, ``torch.cuda.is_available()`` answers False, as in a replay
+    process whose GPUs are hidden, and initializing CUDA or loading a FlyDSL
+    engine raises :class:`GpuRuntimeReached`. Code run inside names a device
+    with its index (``"cuda:0"``): HIP itself resolves the index of
+    ``.to("cuda")`` and ``torch.tensor(data, device="cuda")``."""
     import torch
     from flydsl.compiler.jit_executor import CompiledArtifact
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
     from aiter.jit import core as jit_core
     from aiter.jit.utils import chip_info
+    from aiter.jit.utils.build_targets import target_num_xcds
+    from aiter.ops import moe_sorting_opus
     from aiter.utility import graph_alloc
 
     _register_stream_stub()
@@ -358,22 +369,37 @@ def dry_run(
         chip_info.get_gfx_custom_op_core,
         chip_info.get_gfx_runtime,
         chip_info.get_cu_num,
+        chip_info.get_cu_num_device,
+        moe_sorting_opus._kept_workspace_bytes,
     )
+
+    # Varlen caches its CU count by device. A replay can import it for the
+    # first time inside the context, so look it up again when leaving.
+    def clear_varlen_cus():
+        fmha = sys.modules.get("aiter.ops.flydsl.fmha_kernels")
+        if fmha is not None:
+            fmha._varlen_cus.cache_clear()
+
     env = {
         "COMPILE_ONLY": "1",
         "FLYDSL_GPU_ARCH": arch,
         "GPU_ARCHS": arch,
         "CU_NUM": str(cu_num),
     }
-    if num_xcds:
-        env["AITER_NUM_XCDS"] = str(num_xcds)
+    env["AITER_NUM_XCDS"] = str(num_xcds or target_num_xcds(arch, cu_num))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env))
+        clear_varlen_cus()
+        stack.callback(clear_varlen_cus)
         for function in cached:
             function.cache_clear()
             stack.callback(function.cache_clear)
         for owner, attribute, value in (
             (torch.cuda, "_lazy_init", _forbid),
+            # FakeTensorMode asks it as it is entered, as it moves a tensor to
+            # a device and as it makes its first CUDA tensor; HIP's answer
+            # would open the driver.
+            (torch.cuda, "is_available", lambda: False),
             # Without a GPU an engine loads its kernels with nothing but a
             # printed HIP error, so this is what makes the dry run fail.
             (CompiledArtifact, "_ensure_engine", _forbid),

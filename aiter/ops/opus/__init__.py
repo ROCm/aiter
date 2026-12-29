@@ -9,6 +9,25 @@ from torch import Tensor
 
 from .dispatch import _opus_dispatch
 from .gemm_op_a4w4_grouped import k_grouped_mxfp4_gemm_tn_contiguous
+from .gemm_op_a8w8_blockscale_grouped import (
+    grouped_fp8_blockscale_gemm_nn,
+    grouped_fp8_blockscale_gemm_nt,
+    grouped_fp8_blockscale_gemm_tn,
+    k_grouped_fp8_blockscale_gemm_tn_contiguous,
+    m_grouped_fp8_blockscale_gemm_nn_contiguous,
+    m_grouped_fp8_blockscale_gemm_nt_contiguous,
+    m_grouped_fp8_blockscale_gemm_nt_masked,
+)
+from .gemm_op_a16w16_grouped import (
+    get_mk_alignment_for_contiguous_layout,
+    grouped_bf16_gemm_nn,
+    grouped_bf16_gemm_nt,
+    grouped_bf16_gemm_tn,
+    k_grouped_bf16_gemm_tn_contiguous,
+    m_grouped_bf16_gemm_nn_contiguous,
+    m_grouped_bf16_gemm_nt_contiguous,
+    m_grouped_bf16_gemm_nt_masked,
+)
 
 
 def opus_gemm(
@@ -136,6 +155,22 @@ def gemm_a8w8_blockscale_opus(
     return _impl(XQ, WQ, x_scale, w_scale, dtype, kernelId=kernelId, out=out)
 
 
+def gemm_a8w8_mxfp8_opus(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    kernelId: int | None = None,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Run the gfx950 MXFP8 1x32 GEMM on plain NT / NN / TT / TN operands (kid picked by shape)."""
+    from .gemm_op_a8w8 import gemm_a8w8_mxfp8_opus as _impl
+
+    return _impl(XQ, WQ, x_scale, w_scale, dtype, kernelId=kernelId, out=out)
+
+
 def gemm_afp4wfp4_opus(
     x: Tensor,
     w: Tensor,
@@ -157,10 +192,26 @@ def gemm_afp4wfp4_opus(
 
 __all__ = [
     "gemm_a8w8_blockscale_opus",
+    "gemm_a8w8_mxfp8_opus",
     "gemm_a16w16_layout_opus",
     "gemm_a16w16_opus",
     "gemm_afp4wfp4_opus",
+    "get_mk_alignment_for_contiguous_layout",
+    "grouped_bf16_gemm_nn",
+    "grouped_bf16_gemm_nt",
+    "grouped_bf16_gemm_tn",
+    "grouped_fp8_blockscale_gemm_nn",
+    "grouped_fp8_blockscale_gemm_nt",
+    "grouped_fp8_blockscale_gemm_tn",
+    "k_grouped_bf16_gemm_tn_contiguous",
+    "k_grouped_fp8_blockscale_gemm_tn_contiguous",
     "k_grouped_mxfp4_gemm_tn_contiguous",
+    "m_grouped_bf16_gemm_nn_contiguous",
+    "m_grouped_bf16_gemm_nt_contiguous",
+    "m_grouped_bf16_gemm_nt_masked",
+    "m_grouped_fp8_blockscale_gemm_nn_contiguous",
+    "m_grouped_fp8_blockscale_gemm_nt_contiguous",
+    "m_grouped_fp8_blockscale_gemm_nt_masked",
     "opus_bmm",
     "opus_gemm",
 ]

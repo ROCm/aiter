@@ -61,7 +61,10 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
     [
         (False, 1, 6144, False, True, "gluon_norm"),
         (False, CAP, 6144, False, True, "gluon_norm"),
-        (False, CAP + 1, 6144, False, True, "lamport"),
+        (False, CAP + 1, 6144, False, True, "two_shot"),  # 1.5 MiB
+        (False, 106, 6144, False, False, "lamport"),  # 1.24 MiB
+        (False, 107, 6144, False, False, "two_shot"),  # past the one-shot's 1.25 MiB
+        (False, 682, 6144, False, False, "two_shot"),  # 8 MiB, the TP4 Lamport cap
         (False, 16, 6144, False, False, "lamport"),
         (False, 16, 4096, False, True, "gluon_fused"),  # power-of-2 hidden
         (False, 213, 2880, False, False, "lamport"),  # a ragged row, one-shot
@@ -73,11 +76,13 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
         (False, 728, 2880, False, False, "split"),
         (False, 729, 2880, False, False, "lamport"),
         (True, 1, 6144, False, True, "gluon_norm"),
-        (True, CAP + 1, 6144, False, True, "lamport"),
+        (True, CAP + 1, 6144, False, True, "split"),  # the two-shot route + quant
         (True, 16, 6144, True, True, "lamport"),  # only Lamport has the bf16 out
         (True, 16, 6144, False, False, "lamport"),
         (True, 16, 4096, False, True, "gluon_norm"),
-        (True, 682, 6144, False, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
+        (True, 106, 6144, False, False, "lamport"),
+        (True, 107, 6144, True, False, "split"),
+        (True, 682, 6144, False, True, "split"),  # 8 MiB, the TP4 Lamport cap
         (True, 683, 6144, False, True, "custom_fused"),
         (True, 513, 8192, False, True, "split"),
         (True, 341, 6152, False, True, "lamport"),
@@ -93,6 +98,8 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         _is_gfx1250=True,
         world_size=4,
         _lamport_max_bytes=8 << 20,
+        _lamport_ar_max_bytes=8 << 20,
+        lamport_all_reduce=Mock(return_value=x),
         _fly_rms=None,
         should_custom_ar=lambda *args: True,
         lamport_fused_ar_rms=Mock(return_value=(x, x)),
@@ -107,6 +114,9 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         "should_fuse_ar_rms",
         "can_lamport_ar_rms",
         "should_lamport_ar_rms",
+        "should_lamport_ar",
+        "select_lamport_ar",
+        "lamport_ar_rms_two_shot",
         "should_fly_allreduce_rmsnorm",
     ):
         setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
@@ -151,7 +161,9 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         or ca.lamport_fused_ar_rms_quant.called,
         "custom_fused": ca.custom_fused_ar_rms.called
         or ca.custom_fused_ar_rms_quant.called,
-        "split": split_norm.called or comm.fused_allreduce_rmsnorm.called,
+        "two_shot": ca.lamport_all_reduce.called,
+        "split": (split_norm.called and not ca.lamport_all_reduce.called)
+        or comm.fused_allreduce_rmsnorm.called,
     }
     assert taken == {path: path == expected for path in taken}, taken
     if expected == "gluon_norm":
@@ -168,15 +180,16 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
     "m,n,gluon,expected",
     [
         (1, 6144, True, "lamport"),  # Lamport first wherever it runs
-        (128, 6144, True, "lamport"),
-        (129, 6144, True, "lamport"),
+        (106, 6144, True, "lamport"),  # 1.24 MiB
+        (107, 6144, True, "two_shot"),  # past 1.25 MiB, and not Gluon
+        (129, 6144, True, "two_shot"),
         (1, 7168, True, "lamport"),
-        (2048, 1024, True, "lamport"),  # 4 MiB
-        (4096, 1024, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
+        (2048, 1024, True, "two_shot"),  # 4 MiB
+        (4096, 1024, True, "two_shot"),  # 8 MiB, the TP4 Lamport cap
         (4097, 1024, True, "split"),  # the Gluon power-of-2 kernel and the quant
-        (513, 4096, True, "lamport"),
+        (513, 4096, True, "two_shot"),
         (1, 6144, False, "lamport"),
-        (682, 6144, False, "lamport"),  # 8 MiB, the TP4 Lamport cap
+        (682, 6144, False, "two_shot"),  # 8 MiB, the TP4 Lamport cap
         (683, 6144, False, "split"),
         (16, 2880, True, "lamport"),  # a row that is not whole waves of packs
         (213, 2880, True, "lamport"),  # 1278 KiB of inbox: the TP4 one-shot
@@ -195,9 +208,17 @@ def test_mxfp8_route(m, n, gluon, expected):
         disabled=False,
         world_size=4,
         _lamport_max_bytes=8 << 20,
+        _lamport_ar_max_bytes=8 << 20,
         lamport_fused_ar_rms_quant=Mock(return_value=out),
+        lamport_all_reduce=Mock(return_value=x),
     )
-    for name in ("can_lamport_ar_rms", "should_lamport_ar_rms"):
+    for name in (
+        "can_lamport_ar_rms",
+        "should_lamport_ar_rms",
+        "should_lamport_ar",
+        "select_lamport_ar",
+        "lamport_ar_rms_two_shot",
+    ):
         setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
     comm = SimpleNamespace(
         ca_comm=ca,
@@ -209,13 +230,16 @@ def test_mxfp8_route(m, n, gluon, expected):
     gluon_op = Mock(return_value=out)
     with patch(
         "aiter.ops.triton.comms.all_reduce.all_reduce_rmsnorm_mxfp8_quant", gluon_op
-    ), patch("aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)) as quant:
+    ), patch("aiter.rmsnorm2d_fwd_with_add"), patch(
+        "aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)
+    ) as quant:
         cc.CudaCommunicator.fused_allreduce_rmsnorm_group_quant(
             comm, x, x, weight, 1e-6, "mxfp8"
         )
     taken = {
         "gluon": gluon_op.called,
         "lamport": ca.lamport_fused_ar_rms_quant.called,
+        "two_shot": quant.called and ca.lamport_all_reduce.called,
         "split": quant.called and comm.fused_allreduce_rmsnorm.called,
     }
     assert taken == {path: path == expected for path in taken}, taken
@@ -223,7 +247,7 @@ def test_mxfp8_route(m, n, gluon, expected):
         call = ca.lamport_fused_ar_rms_quant.call_args
         assert call.args[3:] == (1e-6, False)
         assert call.kwargs == {"quant": ar_rms_quant.GROUP_QUANTS["mxfp8"]}
-    if expected == "split":
+    if expected in ("split", "two_shot"):
         kwargs = quant.call_args.kwargs
         assert kwargs == {"quant_dtype": dtypes.fp8, "scale_type": dtypes.fp8_e8m0}
 
@@ -372,3 +396,85 @@ def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
     else:
         assert not ca.fly_pull_rmsnorm_mxfp8.called
         assert quant.called and comm.fused_allreduce_rmsnorm.called
+
+
+@pytest.mark.parametrize(
+    "raw, want",
+    [
+        (None, 128 << 20),  # the default ring
+        ("0", 0),  # off
+        (str((1 << 20) - 1), 0),  # under 1 MiB: off
+        (str(48 << 20), 48 << 20),
+        (str((48 << 20) + 12345), 48 << 20),  # rounded down to whole MiB
+        ("-1", 128 << 20),  # not a size: the default
+        ("lots", 128 << 20),
+    ],
+)
+def test_the_ar2s_ring_size_env(monkeypatch, raw, want):
+    if raw is None:
+        monkeypatch.delenv(car._AR2S_RMS_RING_SIZE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(car._AR2S_RMS_RING_SIZE_ENV, raw)
+    assert car._resolve_ar2s_rms_ring_size(4) == want
+    # a world size the route does not take stays off whatever the env says
+    assert car._resolve_ar2s_rms_ring_size(2) == 0
+
+
+def test_an_ar2s_ring_of_0_allocates_and_routes_nothing(monkeypatch):
+    monkeypatch.setenv(car._AR2S_RMS_RING_SIZE_ENV, "0")
+    ca = SimpleNamespace(_pool=Mock(), _ar2s_ctx=0, disabled=False)
+    CustomAllreduce._init_ar2s_rms(ca, 4)
+    ca._pool.create.assert_not_called()
+    x = torch.empty(4096, 6144, dtype=torch.bfloat16)
+    w = torch.empty(6144, dtype=torch.bfloat16)
+    assert not CustomAllreduce.should_ar2s_rms(ca, x, x, w, 32 << 20)
+
+
+@pytest.mark.parametrize(
+    "hidden, want",
+    [
+        (2048, False),
+        (3840, False),
+        (4096, True),
+        (5120, True),
+        (6144, True),
+        (7168, True),
+        (7424, False),
+        (8192, False),  # one block a CU fits: measured slower
+        (6000, False),  # not whole 256-element groups
+    ],
+)
+def test_ar2s_takes_the_measured_hidden_sizes(hidden, want):
+    ca = SimpleNamespace(_ar2s_ctx=1, disabled=False)
+    x = torch.empty((48 << 20) // (2 * hidden), hidden, dtype=torch.bfloat16)
+    w = torch.empty(hidden, dtype=torch.bfloat16)
+    assert CustomAllreduce.should_ar2s_rms(ca, x, x, w, 32 << 20) is want
+
+
+@pytest.mark.parametrize(
+    "hidden, cap_mib",
+    [
+        (2048, 0),  # below the smallest listed hidden
+        (4096, 336),
+        (4352, 336),  # between listed hiddens: the smaller one's cap
+        (4608, 528),
+        (5120, 1024),
+        (6144, 1024),
+        (7168, 1024),
+    ],
+)
+def test_ar2s_cap_by_hidden(hidden, cap_mib):
+    assert car._ar2s_rms_max_bytes(hidden) == cap_mib << 20
+
+
+@pytest.mark.parametrize("hidden", [4096, 4608, 6144, 7168])
+def test_ar2s_takes_inputs_up_to_the_cap_of_its_hidden(hidden):
+    """Above the cap main's route is faster, so ar2s must not take the call."""
+    ca = SimpleNamespace(_ar2s_ctx=1, disabled=False)
+    w = torch.empty(hidden, dtype=torch.bfloat16)
+    row = hidden * 2
+    rows = car._ar2s_rms_max_bytes(hidden) // row
+    at_cap = torch.empty(rows, hidden, dtype=torch.bfloat16, device="meta")
+    over = torch.empty(rows + 1, hidden, dtype=torch.bfloat16, device="meta")
+    assert CustomAllreduce.should_ar2s_rms(ca, at_cap, at_cap, w, 32 << 20)
+    assert not CustomAllreduce.should_ar2s_rms(ca, over, over, w, 32 << 20)

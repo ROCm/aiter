@@ -261,6 +261,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_ar_2shot_rms_gfx1250": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/ar_2shot_rms_gfx1250_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/ar_2shot_rms_gfx1250.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-DENABLE_CK=0'"
+        ],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_custom_all_reduce_gfx1250": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/custom_all_reduce_gfx1250_pybind.cu'",
@@ -986,20 +1001,6 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
-    "module_norm": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/py_itfs_ck/norm_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/pybind/norm_pybind.cu'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{CK_DIR}/example/ck_tile/02_layernorm2d'"
-        ],
-        "verbose": "False",
-        "blob_gen_cmd": "f'{CK_DIR}/example/ck_tile/02_layernorm2d/generate.py --api fwd --gen_blobs --working_path {{}}'"
-    },
     "module_pos_encoding": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/pos_encoding_pybind.cu'",
@@ -1081,23 +1082,6 @@
         ],
         "verbose": "False",
         "torch_exclude": "True",
-        "blob_gen_cmd": "''"
-    },
-    "module_smoothquant": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/py_itfs_ck/smoothquant_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/pybind/smoothquant_pybind.cu'",
-            "f'{CK_DIR}/example/ck_tile/12_smoothquant/instances'",
-            "f'{CK_DIR}/example/ck_tile/14_moe_smoothquant/instances'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{CK_DIR}/example/ck_tile/12_smoothquant'",
-            "f'{CK_DIR}/example/ck_tile/14_moe_smoothquant'"
-        ],
-        "verbose": "False",
         "blob_gen_cmd": "''"
     },
     "module_msa_sparse_attention": {
@@ -1314,6 +1298,32 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/dsv4_rotate_quant_pybind.cu'",
             "f'{AITER_CSRC_DIR}/kernels/dsv4_rotate_quant.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_gemm_a8w8_bpreshuffle_fused_quant": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/gemm_a8w8_bpreshuffle_fused_quant_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/gemm_a8w8_bpreshuffle_fused_quant.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_dsv41_indexer_query": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/dsv41_indexer_query_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/dsv41_indexer_query.cu'"
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [],
@@ -2346,6 +2356,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_mega_mhc_rows_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/mega_mhc_rows_gfx942_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mega_mhc_rows_gfx942.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_mhc": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/mhc_pybind.cu'",
@@ -2406,6 +2431,44 @@
         "extra_include": [
             "f'{AITER_CSRC_DIR}/kernels/mha_native'"
         ],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_paged_prefill_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/paged_prefill_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/paged_prefill_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_flash_attn_fwd_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/flash_attn_fwd_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/flash_attn_fwd_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
         "verbose": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": "''"

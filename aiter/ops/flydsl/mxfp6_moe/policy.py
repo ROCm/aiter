@@ -23,9 +23,6 @@ from .quant import FORMATS
 
 H_LAYOUTS = ("tile_step", "rows")
 
-# gfx950 dispatches blocks round-robin over 8 XCDs, each with its own L2 (the XCD remap
-# of the GEMM kernel's tile_order)
-XCDS = 8
 # GM 4 grids warm only the first quarter of each next m-tile's K steps (measured on
 # 32k-token grids)
 WARM_DEN_GM4 = 4
@@ -129,16 +126,18 @@ def _round_bytes_gm(A, B, tpe, r, gms=(1, 2, 4, 8, 16)):
     return max(g for g in cost if cost[g] <= min(cost.values()) * (1 + 1e-9))
 
 
-def stage1_gm(A, B, tpe, tiles, bm, ncu):
+def stage1_gm(A, B, tpe, tiles, bm, ncu, num_xcds):
     """GM (m-tiles per tile group) of stage 1 (swiglu epilogues). A / B: bytes per unit
     of K of one m-tile's rows / one n-tile's weight slab; tpe: routed m-tiles per
-    expert; tiles: routed tiles of the grid."""
-    # one round, every tile co-resident: an XCD holds tiles / 8 of them
+    expert; tiles: routed tiles of the grid; num_xcds: the device's XCDs, over which
+    dispatch round-robins blocks (the XCD remap of the GEMM kernel's tile_order), each
+    with its own L2."""
+    # one round, every tile co-resident: an XCD holds tiles / num_xcds of them
     if tiles <= ncu:
-        return _round_bytes_gm(A, B, tpe, max(1, -(-tiles // XCDS)))
-    # rounds of ncu / 8 tiles per XCD; a group's m-tiles share one expert's slab
+        return _round_bytes_gm(A, B, tpe, max(1, -(-tiles // num_xcds)))
+    # rounds of ncu / num_xcds tiles per XCD; a group's m-tiles share one expert's slab
     if tpe >= 2:
-        return _round_bytes_gm(A, B, float("inf"), ncu // XCDS, (2, 4, 8, 16))
+        return _round_bytes_gm(A, B, float("inf"), ncu // num_xcds, (2, 4, 8, 16))
     # <= 1 m-tile per expert, several rounds: no slab is shared and the curve is flat
     # within ~3%. Measured constants: best on round-robin routing (0.5-1.5% over 8 on
     # 4k-token grids); random routing measured 4-8 better
@@ -211,6 +210,7 @@ def default_stage_config(
     weight_bytes: int,
     a_bytes: int,
     cu_num: int,
+    num_xcds: int,
     tile_step: bool,
     pad_rows: bool = True,
 ) -> Mxfp6StageConfig:
@@ -253,6 +253,7 @@ def default_stage_config(
             tiles,
             tile_m,
             cu_num,
+            num_xcds,
         )
     else:
         gm, warm = stage2_gm_warm(tpe, tile_step)
@@ -285,6 +286,7 @@ def default_config(
     w1_bytes: int,
     w2_bytes: int,
     cu_num: int,
+    num_xcds: int,
     pad_rows: bool = True,
     h_layout: str = "tile_step",
     route_m: int | None = None,
@@ -293,8 +295,8 @@ def default_config(
     `experts` experts each.
 
     slab_n1 / slab_n2: weight slab widths of the prepared layer (stage_bn);
-    w1_bytes / w2_bytes: bytes of each stage's prepared weights and scales; cu_num: the
-    device's compute units; pad_rows / h_layout: see default_stage_config and
+    w1_bytes / w2_bytes: bytes of each stage's prepared weights and scales; cu_num /
+    num_xcds: the device's compute units / XCDs; pad_rows / h_layout: see default_stage_config and
     Mxfp6MoeConfig; route_m: the routing tile the stages are picked for (128 or 256),
     None = the heuristic's (pick_bm)."""
     if h_layout not in H_LAYOUTS:
@@ -310,6 +312,7 @@ def default_config(
         "m_tiles": m_tiles,
         "experts": experts,
         "cu_num": cu_num,
+        "num_xcds": num_xcds,
         "tile_step": tile_step,
         "pad_rows": pad_rows,
     }
