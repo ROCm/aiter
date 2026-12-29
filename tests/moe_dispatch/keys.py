@@ -411,6 +411,18 @@ def _feature_variants(arch_fp8):
         "bias1": ({}, {"has_stage1_bias": True}),
         "bias2": ({}, {"has_stage2_bias": True}),
         "gate_interleave": ({}, {"gate_mode": GateMode.INTERLEAVE}),
+        "gate_interleave_act_scales": (
+            {},
+            {"gate_mode": GateMode.INTERLEAVE, "has_activation_scales": True},
+        ),
+        "gate_interleave_input_act_scales": (
+            {},
+            {
+                "gate_mode": GateMode.INTERLEAVE,
+                "has_activation_scales": True,
+                "_has_input_activation_scales": True,
+            },
+        ),
         "gate_up_interleave": ({}, {"gate_up_interleave": True}),
         "limit0": ({}, {"swiglu_limit": 0.0}),
         "limit7": ({}, {"swiglu_limit": 7.0}),

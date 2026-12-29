@@ -76,12 +76,13 @@ def tune(problem) -> None:
     try:
         if not (whole and _tuned_elsewhere(problem)):
             _run_tuner(keys)
+        local_key = tuned_plans.key_values(problem)[
+            : len(tuned_plans.LOCAL_KEY_COLUMNS)
+        ]
         with _lock:
-            tuned[keys] = tuned_plans.key_values(problem)[
-                : len(tuned_plans.LOCAL_KEY_COLUMNS)
-            ]
-            rows = None if whole else set(tuned.values())
+            rows = None if whole else {*tuned.values(), local_key}
             tuned_table.read_online(_tune_file(), rows)
+            tuned[keys] = local_key
     finally:
         with _lock:
             tuning.pop(keys, None)

@@ -20,9 +20,10 @@ split-K; SiTUv2 outside FlyDSL and CK-Tile), where CK has no bf16 x fp4 instance
 any fp4-weight instance on gfx942) and legacy raises at launch or in its SiTUv2 guard;
 GELU on CK-Tile split-K (legacy hands CK-Tile fp4 activations, which it has no instance
 for); interleaved calls outside the CK-Tile interleaved branch (legacy runs FlyDSL
-kernels for separated weights there, todo 5.8; for SiTUv2 legacy raises first, as the executor's a16w4 guard does), Relu2 with g1u1, bias or
-`doweight_stage1` (legacy raises), the alias rows outside the CK-Tile branches (ASM
-stage 1 + CK stage 2) and any other tuned row are declined back to the legacy code.
+kernels for separated weights there, todo 5.8; for SiTUv2 legacy raises first, as the
+executor's a16w4 guard does), Relu2 with g1u1, bias or `doweight_stage1` (legacy
+raises), the alias rows outside the CK-Tile branches (ASM stage 1 + CK stage 2) and
+any other tuned row are declined back to the legacy code.
 Tuned Swiglu 1-stage rows (all FLAT) run 1-stage ASM `fmoe`; the SiTUv2 ones never run:
 legacy discards them on preshuffled weights, as v2 does, and raises before the dispatch
 on unshuffled ones, which v2 declines.

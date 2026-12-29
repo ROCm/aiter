@@ -187,7 +187,7 @@ FEATURES = (
     (
         "activation scales no kernel reads",
         _per_1x32_scales_ignored,
-        _PER_1X32 - {"mxfp8"},
+        _PER_1X32,
         (
             "legacy ignores an a2_scale (the intermediate is quantized dynamically "
             "or stays bf16) and the a1_scale of bf16/fp16 activations it quantizes "

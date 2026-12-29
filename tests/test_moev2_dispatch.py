@@ -719,8 +719,9 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
 
 def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
     """AITER_ONLINE_TUNE=1: of the threads that miss a key at once, one runs the tuner
-    and the others wait until its rows are read, then find them; a failed tune marks
-    nothing, so the next miss tunes again, as legacy's cached lookup caches no raise."""
+    and the others wait until its rows are read, then find them; a failed tune or read
+    of its rows marks nothing, so the next miss tunes again, as legacy's cached lookup
+    caches no raise."""
     import threading
 
     from aiter.moev2.dispatch import online
@@ -778,6 +779,19 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
         monkeypatch.setattr(online, "_run_tuner", run_tuner)
         online.tune(problem(128))
         assert len(runs) == 3 and len(reads) == 2
+
+        def unreadable(path, keys):
+            reads.append(keys)
+            raise OSError("truncated")
+
+        monkeypatch.setattr(tuned_table, "read_online", unreadable)
+        with pytest.raises(OSError, match="truncated"):
+            online.tune(problem(256))
+        monkeypatch.setattr(
+            tuned_table, "read_online", lambda path, keys: reads.append(keys)
+        )
+        online.tune(problem(256))
+        assert len(runs) == 5 and len(reads) == 4
     finally:
         tuned.clear_cache()
 

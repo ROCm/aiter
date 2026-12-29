@@ -193,6 +193,8 @@ STATE = {
     "presort_registered": (PRESORT,),
     "legacy_grouped_gfx1250": TAKEN,
     "gfx942_a8w4_layout": TAKEN,
+    # The a16w4 SiTUv2 guard of the executor raises on it as legacy does.
+    "w1_scale_gate_up_interleave": TAKEN,
 }
 
 ENTRIES = {
