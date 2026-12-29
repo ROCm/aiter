@@ -131,6 +131,18 @@ def test_mx32_pl_suffix_round_trip():
     assert aspre["pipelined"] == 1 and aspre["a_scale_preshuffled"]
     # Only the generic mxfp8_32 kernel has the pipelined loop.
     assert parse32(f"{dense.MX32_COMPUTE_WMMA_NAME_PREFIX}_{suffix}_pl") is None
+    # _l2pf is compute-bound only, so it never combines with _pl: no regex
+    # takes both suffixes, in either order.
+    compute = f"{dense.MX32_COMPUTE_WMMA_NAME_PREFIX}_{suffix}"
+    for tail in ("_l2pf", "_pl_l2pf", "_l2pf_pl", "_aspre_l2pf_pl"):
+        assert parse32(f"{dense.MX32_WMMA_NAME_PREFIX}_{suffix}{tail}") is None, tail
+    for tail in ("_l2pf_pl", "_pl_l2pf", "_l2pf_aspre_pl"):
+        assert parse32(compute + tail) is None, tail
+    pf = parse32(compute + "_l2pf")
+    assert pf["l2_prefetch"] and pf["pipelined"] == 0
+    bmm_name = bmm.bmm_mx32_kernel_name(192, 128, 256, 2, 2, 3)
+    assert bmm.parse_bmm_mx32_kernel_name(bmm_name + "_l2pf") is None
+    assert bmm.parse_bmm_mx32_kernel_name(bmm_name + "_l2pf_pl") is None
     name128 = f"{dense.WMMA_NAME_PREFIX}_{suffix}"
     assert dense.parse_wmma_kernel_name(name128 + "_pl") is None
     assert dense.parse_wmma_kernel_name(name128)["pipelined"] == 0
@@ -217,6 +229,9 @@ def test_pipelined_k_loop_check():
         ("k_pipe", 2),
         ("b_nt", True),
         ("fuse_act_mul", True),
+        ("gate_up", True),
+        ("c_cache_modifier", 1),
+        ("inline_task", True),
     ):
         with pytest.raises(ValueError, match="pipelined K loop needs"):
             check_pipelined_k_loop(1, **{**_PIPE_OK, key: value})
@@ -231,6 +246,34 @@ def _launcher_params():
     from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
 
     return list(inspect.signature(launch_gemm_a8w8.func).parameters)
+
+
+def test_launcher_forwards_every_parameter_to_the_builder():
+    """launch_gemm_a8w8 is a thin wrapper over build_gemm_a8w8_task: a launcher
+    parameter the builder also takes (``pipelined`` among them) must be passed
+    on by name, or the launch silently runs the builder's default."""
+    import ast
+    import inspect
+    import textwrap
+
+    from aiter.ops.flydsl.kernels import gemm_a8w8_gfx1250 as kernel
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(kernel.launch_gemm_a8w8.func)))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "build_gemm_a8w8_task"
+    ]
+    assert len(calls) == 1
+    passed = {kw.arg: kw.value for kw in calls[0].keywords}
+    shared = set(inspect.signature(kernel.build_gemm_a8w8_task).parameters) & set(
+        _launcher_params()
+    )
+    assert "pipelined" in shared
+    assert shared <= set(passed), sorted(shared - set(passed))
+    for name in shared:
+        assert isinstance(passed[name], ast.Name) and passed[name].id == name, name
 
 
 @pytest.fixture
@@ -279,6 +322,8 @@ def test_bmm_mx32_launch_binds_pipelined(captured_launch, pl):
     bound = _bound(captured_launch[-1])
     assert bound["pipelined"] == int(pl)  # passed, not left to the default
     assert bound["fuse_act_mul"] is False and bound["act_limit"] == 0.0
+    assert bound["gate_up"] is False and bound["swiglu_limit"] == 0.0
+    assert bound["swiglu_oai"] is False
     assert (bound["k_pipe"], bound["b_nt"]) == (0, False)
     assert (bound["tile_m"], bound["tile_n"], bound["tile_k"]) == (64, 128, 256)
 
@@ -300,7 +345,96 @@ def test_gate_up_launch_binds_fuse_act_mul(captured_launch):
     bound = _bound(captured_launch[-1])
     assert bound["fuse_act_mul"] is True and bound["act_limit"] == 10.0
     assert bound["fuse_quant_out"] is True
+    # The interleaved gate/up epilogue of the shared experts is a different
+    # mode: this launch leaves it off.
+    assert bound["gate_up"] is False and bound["swiglu_limit"] == 0.0
+    assert bound["swiglu_oai"] is False
     assert "pipelined" not in bound  # the loop does not apply: left at 0
+
+
+@pytest.mark.parametrize("pl", [False, True])
+def test_mxfp8_32_launch_binds_pipelined(monkeypatch, pl):
+    """The generic 2-D mxfp8_32 runner passes ``pipelined`` after the trailing
+    epilogue arguments of the launcher."""
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as dense
+
+    seen = []
+
+    def run_compiled(exe, *args, specialization_key=None):
+        seen.append(args)
+
+    monkeypatch.setattr(dense, "_lazy_import", lambda: None)
+    monkeypatch.setattr(dense, "_ptr_arg", lambda t: None)
+    monkeypatch.setattr(dense, "_fx", SimpleNamespace(Stream=lambda s: None))
+    monkeypatch.setattr(dense, "_run_compiled", run_compiled)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: None)
+    m, n, k = 64, 256, 1024
+    fp8 = torch.float8_e4m3fn
+    name = f"{dense.MX32_WMMA_NAME_PREFIX}_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
+    dense._run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
+        torch.empty(m, k, dtype=fp8, device="meta"),
+        torch.empty(n, k, dtype=fp8, device="meta"),
+        torch.empty(m, k // 32, dtype=torch.float8_e8m0fnu, device="meta"),
+        torch.empty(n // 32, k // 32, dtype=torch.float8_e8m0fnu, device="meta"),
+        torch.empty(m, n, dtype=torch.bfloat16, device="meta"),
+        64,
+        128,
+        256,
+        kernel_name=name + ("_pl" if pl else ""),
+        num_buffers=3,
+        scale_block=32,
+        w_scale_32x32=True,
+        pipelined=int(pl),
+    )
+    bound = _bound(seen[-1])
+    assert bound["pipelined"] == int(pl)  # passed, not left to the default
+    assert bound["is_mxscale"] is True and bound["block_size"] == 32
+    assert bound["fuse_quant_out"] is False and bound["batched"] is False
+    assert (bound["k_pipe"], bound["b_nt"]) == (0, False)
+    assert bound["gate_up"] is False and bound["swiglu_limit"] == 0.0
+    assert bound["swiglu_oai"] is False
+    assert bound["fuse_act_mul"] is False and bound["act_limit"] == 0.0
+    assert (bound["tile_m"], bound["tile_n"], bound["tile_k"]) == (64, 128, 256)
+
+
+def test_shared_expert_gate_up_launch_binds_gate_up(monkeypatch):
+    """SharedExperts._gate_up launches the A8W8 kernel with the interleaved
+    gate/up epilogue; its positional arguments end at ``swiglu_oai``, so the
+    ``pipelined`` parameter after them stays at its default."""
+    from aiter.ops.flydsl import shared_expert
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    seen = []
+
+    def run_compiled(exe, *args, specialization_key=None):
+        seen.append(args)
+
+    monkeypatch.setattr(tensor_shim, "_run_compiled", run_compiled)
+    monkeypatch.setattr(tensor_shim, "ptr_arg", lambda t, dtype=None: None)
+    monkeypatch.setattr(tensor_shim, "current_stream_arg", lambda device=None: None)
+    m, k, n = 8, 512, 1024
+    fp8, u8 = torch.float8_e4m3fn, torch.uint8
+    meta = lambda *shape, dt=fp8: torch.empty(*shape, dtype=dt, device="meta")
+    experts = SimpleNamespace(
+        x=meta(m, k),
+        x_scale=meta(m, k // 32, dt=u8),
+        w1=meta(1, n, k),
+        w1_scale=meta(1, n // 32, k // 32, dt=u8),
+        a2=meta(1, m, n // 2),
+        a2_scale=meta(1, m, n // 64, dt=u8),
+        w_scale_1x32=False,
+    )
+    shared_expert.SharedExperts._gate_up(experts, 0, 7.0, True)
+    bound = _bound(seen[-1])
+    assert bound["gate_up"] is True and bound["swiglu_oai"] is True
+    assert bound["swiglu_limit"] == 7.0
+    assert bound["fuse_quant_out"] is True
+    assert (bound["k_pipe"], bound["b_nt"]) == (0, False)
+    assert bound["is_mxscale"] is True and bound["block_size"] == 32
+    assert bound["split_k"] == 1 and bound["batched"] is False
+    assert bound["batch"] == 1 and bound["b_scale_32x32"] is True
+    assert (bound["tile_m"], bound["tile_n"], bound["tile_k"]) == (64, 128, 128)
+    assert "fuse_act_mul" not in bound and "pipelined" not in bound
 
 
 @pytest.fixture
