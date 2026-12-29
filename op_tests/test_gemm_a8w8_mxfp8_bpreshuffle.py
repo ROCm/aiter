@@ -58,6 +58,7 @@ DECODE_MNK = [(1, 6144, 2048), (8, 6144, 2048), (33, 6144, 2048), (128, 6144, 20
 DECODE_MNK += [(8, 2304, 6144), (24, 6144, 3072), (72, 6144, 6144)]
 # gfx1250 compute kernels in clusters that N does not fill: MiniMax-M3.1 TP1 qkv.
 RAGGED_N_MNK = [(m, 9856, 6144) for m in (1000, 2048, 5000, 8191, 16384)]
+WIDE_TILE = "t256x384x128_mw2_nw2_nb3"
 
 
 def run_torch(x, x_scale, weight, w_scale, w_block=(128, 128)):
@@ -279,10 +280,10 @@ def test_gfx1250_ragged_n_clusters(m, n, k):
     name = f"{prefix}t256x256x128_mw2_nw2_nb2_sk1_cm1_cn1"
     run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(*operands, ref, name)
     count = 0
-    for tile in ("t256x256x128", "t256x192x128"):
+    for tile in ("t256x256x128_mw2_nw2_nb2", "t256x192x128_mw2_nw2_nb2", WIDE_TILE):
         for cluster_m, cluster_n in ((1, 2), (1, 3), (2, 1), (2, 4), (4, 2), (4, 4)):
             for option in ("", "_eab_sf"):
-                name = f"{prefix}{tile}_mw2_nw2_nb2_sk1_cm{cluster_m}_cn{cluster_n}{option}"
+                name = f"{prefix}{tile}_sk1_cm{cluster_m}_cn{cluster_n}{option}"
                 if not mxfp8_32_kernel_launchable(name, m, n, k):
                     continue
                 buf = torch.full((m + 3, n + 128), -3.0, dtype=dtypes.bf16)

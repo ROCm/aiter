@@ -35,6 +35,9 @@ from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
 
+# FlyDSL 0.5 moved the register-placement API into rocdl.experimental.
+sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
+
 
 def _sa_panel_stages(num_buffers, kpair, persistent_n_tiles, k_tiles_class, tile_m):
     """Super K-steps per A-scale TDM load (the 1x32 scale panel).
@@ -856,8 +859,19 @@ def launch_gemm_a8w8_256x256(
             t.store(v)
             return t
 
+        def _prefer_vgprs(t, start):
+            t.store(Vec(sched_vgpr(t.load(), start, soft=True)))
+
         def _mma_one(wm, wn, act, wt, sa_k, sb_k):
             idx = wm * wmma_n_rep + wn
+            if const_expr(wide and sched_vgpr is not None):
+                # 768 accumulators, 8 fragments of A and 4 of B's 12 fill 960 of a
+                # wave's 1024 registers. Without this advice on where to put them
+                # FlyDSL 0.5.5 keeps some in scratch, and the main loop is 6 times
+                # as long.
+                _prefer_vgprs(c_frags[idx], 256 + 8 * idx)
+                _prefer_vgprs(act, 128 + 16 * wm)
+                _prefer_vgprs(wt, 64 + 16 * (wn % 4))
             fx.gemm(
                 wmma_atoms[wn % 2 if mx32 else 0][wm % 2],
                 c_frags[idx],
