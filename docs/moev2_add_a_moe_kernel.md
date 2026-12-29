@@ -1317,6 +1317,11 @@ Then register the path's name where the code and the tests list paths:
 - `tests/moe_dispatch/known_unclaimed.py`: the entries of the keys the path now takes
   go (the check fails on an entry no key matches). A key legacy runs that no path takes
   must be listed there.
+- `tests/moe_dispatch/known_call_gaps.py`: a gap the path now takes goes (its probe in
+  `tests/test_moev2_coverage.py` fails). A call the path refuses for a reason the key
+  grid does not hold (a call argument, state such as a registered presort, an arch
+  outside the grid, another entry) must be listed there, and a new entry parameter
+  classified.
 
 ### 6.5 Decide how dispatch reaches it: `reach`
 

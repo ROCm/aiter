@@ -16,6 +16,8 @@ import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
+import torch
+
 from aiter import ActivationType, QuantType, dtypes
 from aiter.moev2.dispatch import coverage
 from aiter.moev2.dispatch.ranking import Entry, match
@@ -242,3 +244,135 @@ def test_known_declines_name_the_row_families():
     assert known_declines.find("a4w4", padded, mxmoe) is not None
     plain = "no segments run kernelName1=flydsl_moe1_x, kernelName2=flydsl_moe2_y"
     assert known_declines.find("a4w4", padded, plain) is None
+
+
+def test_known_call_gaps_classify_every_input_of_the_decision():
+    sys.path.insert(0, str(_HERE))
+    from moe_dispatch import known_call_gaps as kc
+
+    from aiter.moev2 import paths
+    from aiter.moev2.dispatch import call_cache
+
+    names = [g.name for g in kc.GAPS]
+    assert len(set(names)) == len(names)
+    for gap in kc.GAPS:
+        assert gap.why and gap.todo, gap.name
+        assert gap.triage in ("pending", "port", "legacy bug"), gap.name
+    params = set()
+    for entry in call_cache.ENTRY_FUNCTIONS:
+        params |= set(call_cache.entry_params(entry))
+    missing = sorted(params - set(kc.PARAMS))
+    assert not missing, f"classify {missing} in known_call_gaps.PARAMS"
+    assert set(kc.PARAMS) == params
+    assert set(kc.STATE) == set(call_cache.STATE)
+    assert set(kc.ENTRIES) == set(paths.ENTRIES)
+    for name, kind in call_cache.PARAMS.items():
+        if kind == call_cache.EXEC:
+            assert kc.PARAMS[name] == kc.TAKEN, name
+    referenced = set()
+    for table in (kc.PARAMS, kc.STATE, kc.ENTRIES):
+        for name, value in table.items():
+            if value in (kc.KEY, kc.TAKEN):
+                continue
+            assert value and all(kc.find(g) is not None for g in value), name
+            referenced |= set(value)
+    assert referenced == set(names)
+
+
+def _op_call(quant=QuantType.No, w=dtypes.bf16, g1u1=True, **changes):
+    """A `fused_moe_` call of CPU tensors, by parameter name."""
+    import inspect
+
+    from aiter.fused_moe import fused_moe_
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    tokens, model_dim, inter_dim, experts, topk = 64, 256, 128, 8, 2
+    packed = 2 if w == dtypes.fp4x2 else 1
+    w1 = torch.empty(experts, (1 + g1u1) * inter_dim, model_dim // packed, dtype=w)
+    w2 = torch.empty(experts, model_dim, inter_dim // packed, dtype=w)
+    w1.is_shuffled = w2.is_shuffled = True
+    call = {
+        name: param.default
+        for name, param in inspect.signature(fused_moe_).parameters.items()
+        if param.default is not inspect.Parameter.empty
+    }
+    call.update(
+        hidden_states=torch.empty(tokens, model_dim, dtype=dtypes.bf16),
+        w1=w1,
+        w2=w2,
+        topk_weight=torch.empty(tokens, topk),
+        topk_ids=torch.zeros(tokens, topk, dtype=torch.int32),
+        w1_scale=None if quant == QuantType.No else torch.empty(1),
+        w2_scale=None if quant == QuantType.No else torch.empty(1),
+        activation=ActivationType.Silu.value,
+        quant_type=quant.value,
+        gate_mode=GateMode.SEPARATED.value,
+    )
+    call.update(changes)
+    return call
+
+
+def _gap_probes(kc):
+    """`{gap: (base, probe)}`, each `(arch, call, presort registered)`: a path takes
+    the base, and none the probe, which differs in what the gap is about alone."""
+    fp4 = {"quant": QuantType.per_1x32, "w": dtypes.fp4x2}
+    scales = {"w1_global_scale": torch.empty(8, 2), "w2_global_scale": torch.empty(8)}
+    plain = ("gfx950", _op_call(), False)
+    return {
+        kc.DETERMINISTIC: (
+            ("gfx942", _op_call(), False),
+            ("gfx942", _op_call(deterministic=True), False),
+        ),
+        kc.PRESORT: (plain, ("gfx950", _op_call(), True)),
+        kc.NVFP4: (
+            ("gfx950", _op_call(**fp4), False),
+            ("gfx950", _op_call(**fp4, **scales), False),
+        ),
+        kc.ACT_DTYPE: (plain, ("gfx950", _op_call(quant_dtype_a=dtypes.bf16), False)),
+        kc.SITU_PARAMS: (
+            plain,
+            ("gfx950", _op_call(beta=1.0, linear_beta=1.0), False),
+        ),
+        kc.GFX1250: (
+            ("gfx950", _op_call(g1u1=False), False),
+            ("gfx1250", _op_call(g1u1=False), False),
+        ),
+    }
+
+
+def test_no_path_takes_the_probe_of_a_known_call_gap(monkeypatch):
+    sys.path.insert(0, str(_HERE))
+    from moe_dispatch import arch_sim
+    from moe_dispatch import known_call_gaps as kc
+
+    from aiter.moev2 import envs, paths
+    from aiter.moev2.dispatch import call_cache, tuned
+    from aiter.presorted_moe import pop_presorted_moe, register_presorted_moe
+
+    def route(arch, call, presort):
+        with arch_sim.simulated_arch(arch):
+            tuned.clear_cache()
+            if presort:
+                register_presorted_moe(object())
+            try:
+                return paths.route_to_v2(dict(call), "op")
+            finally:
+                if presort:
+                    pop_presorted_moe()
+
+    monkeypatch.setenv(envs.AITER_MOEV2, "on")
+    monkeypatch.setenv(call_cache.AITER_MOEV2_CALL_CACHE, "check")
+    for name in ("AITER_ONLINE_TUNE", "AITER_MOE_EXPLAIN", "AITER_USE_GROUPED_GEMM"):
+        monkeypatch.delenv(name, raising=False)
+    probes = _gap_probes(kc)
+    # Their calls need gfx1250's grouped kernels, a runtime or an instance.
+    unprobed = {kc.SCATTER_GFX1250, kc.COMM_FUSED, kc.MEGA_GFX1250}
+    try:
+        assert set(probes) | unprobed == {g.name for g in kc.GAPS}
+        assert not set(probes) & unprobed
+        for name, (base, probe) in probes.items():
+            assert route(*base) is not None, name
+            assert route(*probe) is None, f"{name}: a path takes it; remove the entry"
+    finally:
+        monkeypatch.undo()
+        tuned.clear_cache()
