@@ -25,6 +25,7 @@ SPLIT_K = 320
 POST_PITCH = 328
 TILE = 32
 PART_FIELDS = 32
+LOCAL_PROJECTION_FIELDS = 24
 MAIN_FIELDS = (
     "residual",
     "sublayer",
@@ -306,11 +307,14 @@ def _packed_mxfp8(values, exponent):
 def build_ns32_api(device, quantize=False, has_post=True):
     """Return a raw29 launcher specialized only by device and output scope."""
 
+    # The post-only input tile has a single row-end pad; nopost is unchanged.
+    input_pitch = POST_PITCH if has_post else 360
+
     @fx.struct
     class Staging:
-        inputs: fx.Array[fx.BFloat16, TILE * 4 * 360, 16]
-        parts: fx.Array[fx.Float32, 2 * TILE * PART_FIELDS, 16]
-        inverse: fx.Array[fx.Float32, TILE, 16]
+        inputs: fx.Array[fx.BFloat16, TILE * 4 * input_pitch, 16]
+        parts: fx.Array[fx.Float32, 2 * TILE * LOCAL_PROJECTION_FIELDS, 16]
+        inverse: fx.Array[fx.Float32, 4 * TILE, 16]
         projection: fx.Array[fx.BFloat16, 40 * 1536, 16]
         post_residual: fx.Array[fx.BFloat16, TILE * 4 * POST_PITCH, 16]
 
@@ -349,14 +353,19 @@ def build_ns32_api(device, quantize=False, has_post=True):
         value = value * inverse
         value = value * scale_value
         logit = value + base_value
-        sigmoid = _rcp(_exp(-logit) + fx.Float32(1.0))
+        peak = fx.maxnumf(logit, logit.shuffle_xor(1, 32))
+        peak = fx.maxnumf(peak, peak.shuffle_xor(2, 32))
+        # Only lanes 0..15 consume the combination exponential; pre/post
+        # lanes consume the sigmoid exponential. Their shuffle sets are
+        # disjoint, so select the original input before one EXP2 operation.
+        exp_input = (lane < 16).select(logit - peak, -logit)
+        exponential = _exp(exp_input)
+        sigmoid = _rcp(exponential + fx.Float32(1.0))
         if (lane >= 16) & (lane < 20):
             next_pre[row * 4 + lane - 16] = sigmoid + pre_eps
         if (lane >= 20) & (lane < 24):
             post[row * 4 + lane - 20] = sigmoid * multiplier
-        peak = fx.maxnumf(logit, logit.shuffle_xor(1, 32))
-        peak = fx.maxnumf(peak, peak.shuffle_xor(2, 32))
-        value = _exp(logit - peak)
+        value = exponential
         total = value + value.shuffle_xor(1, 32)
         total = total + total.shuffle_xor(2, 32)
         value = value * _rcp(total) + sink_eps
@@ -444,17 +453,22 @@ def build_ns32_api(device, quantize=False, has_post=True):
         token0 = (fx.block_idx.x // 16) * TILE
         row = token0 + local
         storage = fx.SharedAllocator().allocate(Staging).peek()
-        parts = storage.parts.view(fx.make_layout(2 * TILE * 32, 1))
-        inverse_shared = storage.inverse.view(fx.make_layout(TILE, 1))
+        parts = storage.parts.view(
+            fx.make_layout(2 * TILE * LOCAL_PROJECTION_FIELDS, 1)
+        )
+        square_pairs = storage.inverse.view(fx.make_layout(4 * TILE, 1))
         # Stage the complete input feature tile with four wave-scoped API
         # copies. Padded LDS rows retain sixteen-byte fragment alignment.
-        input_shared = storage.inputs.view(fx.make_layout(TILE * 4 * 360, 1))
+        input_shared = storage.inputs.view(fx.make_layout(TILE * 4 * input_pitch, 1))
         # Every collapsed slot replaces only its already-consumed source-zero input.
         collapsed_shared = input_shared
         # BF16 rotates only fully consumed input rows; MXFP8 retains R93.
-        collapsed_row = local * 4
-        if const_expr(not quantize):
-            collapsed_row = collapsed_row + ((local >> 2) & 3)
+        if const_expr(has_post):
+            collapsed_row = local
+            if const_expr(not quantize):
+                collapsed_row = collapsed_row + ((local >> 2) & 3) * TILE
+        else:
+            collapsed_row = local
         projection_shared = storage.projection.view(fx.make_layout(40 * 1536, 1))
         # These epilogue views are consumed only after every projection WMMA.
         # Their disjoint ranges replace dedicated norm/quant LDS allocations.
@@ -472,35 +486,70 @@ def build_ns32_api(device, quantize=False, has_post=True):
         post_shared = storage.post_residual.view(
             fx.make_layout(TILE * 4 * POST_PITCH, 1)
         )
-        residual_full = fx.Tensor(
-            fx.make_view(
-                fx.get_iter(residual_raw),
-                fx.make_layout((512 * 4, HIDDEN), (HIDDEN, 1)),
+        if const_expr(has_post):
+            # Each wave owns one complete residual source. The feature bound
+            # remains 320 while the dense LDS row has eight OOB zero columns.
+            residual_full = fx.Tensor(
+                fx.make_view(
+                    fx.add_offset(
+                        fx.get_iter(residual_raw), wave * HIDDEN + split * SPLIT_K
+                    ),
+                    fx.make_layout((512, SPLIT_K), (4 * HIDDEN, 1)),
+                )
             )
-        )
-        input_layout = fx.make_layout((TILE * 4, (64, 5)), (360, (1, 72)))
-        input_atom, input_coords = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(),
-            residual_full,
-            input_layout,
-            (TILE * 4, SPLIT_K),
-            num_warps=4,
-        )
-        input_coords = fx.zipped_divide(input_coords, (TILE * 4, SPLIT_K))[
-            None, (token0 // TILE, None)
-        ]
-        input_box = fx.Tensor(
-            fx.make_view(
-                fx.get_iter(input_shared),
-                fx.make_layout(
-                    ((TILE * 4, (64, 5)), 1), ((360, (1, 72)), TILE * 4 * 360)
-                ),
+            input_layout = fx.make_layout((TILE, POST_PITCH), (input_pitch, 1))
+            input_atom, input_coords = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                fx.rocdl.TensorLoad(),
+                residual_full,
+                input_layout,
+                (TILE, POST_PITCH),
+                num_warps=1,
             )
-        )
-        input_dst, input_src = fx.rocdl.cdna5.tdm_partition(
-            input_atom, wave, fx.make_layout(4, 1), input_box, input_coords
-        )
-        fx.copy(input_atom, input_src[None, split], input_dst[None, 0])
+            input_coords = fx.zipped_divide(input_coords, (TILE, POST_PITCH))[
+                None, (token0 // TILE, None)
+            ]
+            input_box = fx.Tensor(
+                fx.make_view(
+                    fx.add_offset(fx.get_iter(input_shared), wave * TILE * input_pitch),
+                    fx.make_layout(
+                        ((TILE, POST_PITCH), 1), ((input_pitch, 1), TILE * input_pitch)
+                    ),
+                )
+            )
+            input_dst, input_src = fx.rocdl.cdna5.tdm_partition(
+                input_atom, fx.Int32(0), fx.make_layout(1, 1), input_box, input_coords
+            )
+            fx.copy(input_atom, input_src[None, 0], input_dst[None, 0])
+        else:
+            # Each wave stages one original residual source for all thirty-two
+            # tokens. Source-major LDS rows keep adjacent tokens one row apart.
+            residual_full = fx.Tensor(
+                fx.make_view(
+                    fx.add_offset(fx.get_iter(residual_raw), wave * HIDDEN),
+                    fx.make_layout((512, HIDDEN), (4 * HIDDEN, 1)),
+                )
+            )
+            input_layout = fx.make_layout((TILE, (64, 5)), (360, (1, 72)))
+            input_atom, input_coords = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                fx.rocdl.TensorLoad(),
+                residual_full,
+                input_layout,
+                (TILE, SPLIT_K),
+                num_warps=1,
+            )
+            input_coords = fx.zipped_divide(input_coords, (TILE, SPLIT_K))[
+                None, (token0 // TILE, None)
+            ]
+            input_box = fx.Tensor(
+                fx.make_view(
+                    fx.add_offset(fx.get_iter(input_shared), wave * TILE * 360),
+                    fx.make_layout(((TILE, (64, 5)), 1), ((360, (1, 72)), TILE * 360)),
+                )
+            )
+            input_dst, input_src = fx.rocdl.cdna5.tdm_partition(
+                input_atom, fx.Int32(0), fx.make_layout(1, 1), input_box, input_coords
+            )
+            fx.copy(input_atom, input_src[None, split], input_dst[None, 0])
         # Native staging loads the common packed projection tile with TDM.
         # The sublayer is independently streamed by buffer loads below.
         packed_full = fx.Tensor(
@@ -565,18 +614,24 @@ def build_ns32_api(device, quantize=False, has_post=True):
         c_main = fx.Vector.filled(8, 0.0, fx.Float32)
         c_tail = fx.Vector.filled(8, 0.0, fx.Float32)
         raw_square, folded_square = fx.Float32(0.0), fx.Float32(0.0)
+        # Preserve each post wave's five already-rounded K32 fragments.
+        retained_norm_folded = []
         # Prefetch K chunks 0 through 1 before their stores.
         # Keep inputs packed as BF16 until consumption; the large register tile
         # overlaps independent memory requests without changing operation order.
         prefetched_inputs, prefetched_hidden, prefetched_weights = [], [], []
         for pref_index in range_constexpr(2):
             pref_k = fx.Int32(pref_index + 0) + parity * 5
-            pref_column = (pref_k // 2) * 72 + (pref_k % 2) * 32 + half * 8
+            pref_column = (
+                (pref_k * 32) if has_post else (pref_k // 2) * 72 + (pref_k % 2) * 32
+            ) + half * 8
             if const_expr(has_post):
                 prefetched_inputs.append(
                     [
                         _fragment16(
-                            input_shared, (local * 4 + i) * 360 + pref_column, 16
+                            input_shared,
+                            (i * TILE + local) * input_pitch + pref_column,
+                            16,
                         )
                         for i in range_constexpr(4)
                     ]
@@ -588,7 +643,7 @@ def build_ns32_api(device, quantize=False, has_post=True):
                     [
                         _fragment16(
                             input_shared,
-                            (local * 4 + source_order[i]) * 360 + pref_column,
+                            (source_order[i] * TILE + local) * 360 + pref_column,
                             16,
                         )
                         for i in range_constexpr(4)
@@ -682,13 +737,14 @@ def build_ns32_api(device, quantize=False, has_post=True):
                 c_main = _mma(atom, c_main, rounded, lo)
             raw_square = raw_square + _sum_stripes(raw_stripes)
             collapsed = _round_bf16(folded)
+            if const_expr(has_post):
+                retained_norm_folded.append(collapsed)
             folded_square = folded_square + _sum_stripes(_stripe_square_bf16(collapsed))
             for fragment in range_constexpr(2):
                 _vstore(
                     collapsed_shared,
-                    collapsed_row * 360
-                    + (k // 2) * 72
-                    + (k % 2) * 32
+                    collapsed_row * input_pitch
+                    + ((k * 32) if has_post else (k // 2) * 72 + (k % 2) * 32)
                     + half * 8
                     + fragment * 16,
                     collapsed.shuffle(
@@ -701,12 +757,16 @@ def build_ns32_api(device, quantize=False, has_post=True):
         prefetched_inputs, prefetched_hidden, prefetched_weights = [], [], []
         for pref_index in range_constexpr(2):
             pref_k = fx.Int32(pref_index + 2) + parity * 5
-            pref_column = (pref_k // 2) * 72 + (pref_k % 2) * 32 + half * 8
+            pref_column = (
+                (pref_k * 32) if has_post else (pref_k // 2) * 72 + (pref_k % 2) * 32
+            ) + half * 8
             if const_expr(has_post):
                 prefetched_inputs.append(
                     [
                         _fragment16(
-                            input_shared, (local * 4 + i) * 360 + pref_column, 16
+                            input_shared,
+                            (i * TILE + local) * input_pitch + pref_column,
+                            16,
                         )
                         for i in range_constexpr(4)
                     ]
@@ -718,7 +778,7 @@ def build_ns32_api(device, quantize=False, has_post=True):
                     [
                         _fragment16(
                             input_shared,
-                            (local * 4 + source_order[i]) * 360 + pref_column,
+                            (source_order[i] * TILE + local) * 360 + pref_column,
                             16,
                         )
                         for i in range_constexpr(4)
@@ -812,13 +872,14 @@ def build_ns32_api(device, quantize=False, has_post=True):
                 c_main = _mma(atom, c_main, rounded, lo)
             raw_square = raw_square + _sum_stripes(raw_stripes)
             collapsed = _round_bf16(folded)
+            if const_expr(has_post):
+                retained_norm_folded.append(collapsed)
             folded_square = folded_square + _sum_stripes(_stripe_square_bf16(collapsed))
             for fragment in range_constexpr(2):
                 _vstore(
                     collapsed_shared,
-                    collapsed_row * 360
-                    + (k // 2) * 72
-                    + (k % 2) * 32
+                    collapsed_row * input_pitch
+                    + ((k * 32) if has_post else (k // 2) * 72 + (k % 2) * 32)
                     + half * 8
                     + fragment * 16,
                     collapsed.shuffle(
@@ -831,12 +892,16 @@ def build_ns32_api(device, quantize=False, has_post=True):
         prefetched_inputs, prefetched_hidden, prefetched_weights = [], [], []
         for pref_index in range_constexpr(1):
             pref_k = fx.Int32(pref_index + 4) + parity * 5
-            pref_column = (pref_k // 2) * 72 + (pref_k % 2) * 32 + half * 8
+            pref_column = (
+                (pref_k * 32) if has_post else (pref_k // 2) * 72 + (pref_k % 2) * 32
+            ) + half * 8
             if const_expr(has_post):
                 prefetched_inputs.append(
                     [
                         _fragment16(
-                            input_shared, (local * 4 + i) * 360 + pref_column, 16
+                            input_shared,
+                            (i * TILE + local) * input_pitch + pref_column,
+                            16,
                         )
                         for i in range_constexpr(4)
                     ]
@@ -848,7 +913,7 @@ def build_ns32_api(device, quantize=False, has_post=True):
                     [
                         _fragment16(
                             input_shared,
-                            (local * 4 + source_order[i]) * 360 + pref_column,
+                            (source_order[i] * TILE + local) * 360 + pref_column,
                             16,
                         )
                         for i in range_constexpr(4)
@@ -942,13 +1007,14 @@ def build_ns32_api(device, quantize=False, has_post=True):
                 c_main = _mma(atom, c_main, rounded, lo)
             raw_square = raw_square + _sum_stripes(raw_stripes)
             collapsed = _round_bf16(folded)
+            if const_expr(has_post):
+                retained_norm_folded.append(collapsed)
             folded_square = folded_square + _sum_stripes(_stripe_square_bf16(collapsed))
             for fragment in range_constexpr(2):
                 _vstore(
                     collapsed_shared,
-                    collapsed_row * 360
-                    + (k // 2) * 72
-                    + (k % 2) * 32
+                    collapsed_row * input_pitch
+                    + ((k * 32) if has_post else (k // 2) * 72 + (k % 2) * 32)
                     + half * 8
                     + fragment * 16,
                     collapsed.shuffle(
@@ -963,14 +1029,22 @@ def build_ns32_api(device, quantize=False, has_post=True):
         folded_square = folded_square + folded_square.shuffle_xor(16, 32)
         first_row = (wave // 2) * 16 + half * 8
         for e in range_constexpr(8):
-            parts[(parity * TILE + first_row + e) * 32 + lane % 16] = c_main[e]
+            parts[
+                (parity * TILE + first_row + e) * LOCAL_PROJECTION_FIELDS + lane % 16
+            ] = c_main[e]
             if (lane & 8) == 0:
-                parts[(parity * TILE + first_row + e) * 32 + lane % 16 + 16] = c_tail[e]
+                parts[
+                    (parity * TILE + first_row + e) * LOCAL_PROJECTION_FIELDS
+                    + lane % 16
+                    + 16
+                ] = c_tail[e]
         if lane < 16:
-            parts[(parity * TILE + local) * 32 + 24] = raw_square
-            parts[(parity * TILE + local) * 32 + 25] = folded_square
-            for e in range_constexpr(6):
-                parts[(parity * TILE + local) * 32 + 26 + e] = fx.Float32(0.0)
+            # Contiguous pairs avoid the row-strided scalar square stores.
+            _vstore(
+                square_pairs,
+                (parity * TILE + local) * 2,
+                fx.Vector.from_elements([raw_square, folded_square], fx.Float32),
+            )
         fx.gpu.barrier()
         if const_expr(has_post):
             post_full = fx.Tensor(
@@ -1004,20 +1078,63 @@ def build_ns32_api(device, quantize=False, has_post=True):
             )
             fx.copy(post_atom, post_src[None, 0], post_dst[None, 0])
 
-        # Publish every field, including reserved zeros, exactly once.
-        for segment in range_constexpr(TILE * 32 // (128 * 4)):
-            linear = thread * 4 + segment * 128 * 4
-            local_row, field = linear // 32, linear % 32
-            value = _vload(parts, linear, 4, fx.Float32) + _vload(
-                parts, TILE * 32 + linear, 4, fx.Float32
+        # Publish 24 live projection fields, without loading local padding.
+        for segment in range_constexpr(2):
+            dense_publication_vector = thread + segment * 128
+            if dense_publication_vector < TILE * 6:
+                dense_publication_row = dense_publication_vector // 6
+                dense_publication_field = (dense_publication_vector % 6) * 4
+                dense_publication_value4 = _vload(
+                    parts,
+                    dense_publication_row * LOCAL_PROJECTION_FIELDS
+                    + dense_publication_field,
+                    4,
+                    fx.Float32,
+                ) + _vload(
+                    parts,
+                    (TILE + dense_publication_row) * LOCAL_PROJECTION_FIELDS
+                    + dense_publication_field,
+                    4,
+                    fx.Float32,
+                )
+                _part_store(
+                    global_parts,
+                    (split * tokens + token0 + dense_publication_row) * 32
+                    + dense_publication_field,
+                    dense_publication_value4,
+                )
+        if thread < TILE:
+            # A single wave owns all square pairs and both reserved-zero vectors.
+            dense_publication_squares2 = _vload(
+                square_pairs, thread * 2, 2, fx.Float32
+            ) + _vload(square_pairs, (TILE + thread) * 2, 2, fx.Float32)
+            dense_publication_square4 = fx.Vector.from_elements(
+                [
+                    dense_publication_squares2[0],
+                    dense_publication_squares2[1],
+                    fx.Float32(0.0),
+                    fx.Float32(0.0),
+                ],
+                fx.Float32,
             )
             _part_store(
-                global_parts, (split * tokens + token0 + local_row) * 32 + field, value
+                global_parts,
+                (split * tokens + token0 + thread) * 32 + 24,
+                dense_publication_square4,
             )
-        if (parity == 0) & (lane < 16):
-            folded = parts[local * 32 + 25] + parts[(TILE + local) * 32 + 25]
-            sqc_index = ((token0 + local) // 16) * 256 + split * 16 + local % 16
-            _part_store(global_parts, 16 * tokens * 32 + sqc_index, folded)
+            _part_store(
+                global_parts,
+                (split * tokens + token0 + thread) * 32 + 28,
+                fx.Vector.filled(4, 0.0, fx.Float32),
+            )
+            dense_publication_sqc = (
+                ((token0 + thread) // 16) * 256 + split * 16 + thread % 16
+            )
+            _part_store(
+                global_parts,
+                16 * tokens * 32 + dense_publication_sqc,
+                dense_publication_squares2[1],
+            )
         fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Release)
         cluster.cluster_barrier()
         # SE stores have completed before the cluster signal; SE loads are
@@ -1063,33 +1180,65 @@ def build_ns32_api(device, quantize=False, has_post=True):
             for segment in range_constexpr(SPLIT_K // 32):
                 first_column = segment * 32 + half * 8
                 rounded_groups = []
+                peak = fx.Float32(0.0)
                 for fragment in range_constexpr(2):
                     column = first_column + fragment * 16
-                    folded = _vload(
-                        collapsed_shared,
-                        collapsed_row * 360 + (column // 64) * 72 + column % 64,
-                        8,
-                        fx.BFloat16,
-                    ).to(fx.Float32)
+                    if const_expr(has_post and segment >= SPLIT_K // 64):
+                        # Odd norm waves produced K chunks 5..9 in this lane.
+                        norm_retained = retained_norm_folded[segment - SPLIT_K // 64]
+                        folded = norm_retained.shuffle(
+                            norm_retained,
+                            list(range(fragment * 8, fragment * 8 + 8)),
+                        ).to(fx.Float32)
+                    else:
+                        folded = _vload(
+                            collapsed_shared,
+                            collapsed_row * input_pitch
+                            + (
+                                column
+                                if has_post
+                                else (column // 64) * 72 + column % 64
+                            ),
+                            8,
+                            fx.BFloat16,
+                        ).to(fx.Float32)
                     weights = prefetched_norm_weights[segment][fragment].to(fx.Float32)
                     normalized = folded * inverse
                     normalized = normalized * weights
+                    if const_expr(quantize and has_post):
+                        for e in range_constexpr(8):
+                            peak = fx.maxnumf(peak, fx.absf(normalized[e]))
                     rounded = _round_bf16(normalized)
                     rounded_groups.append(rounded)
                     offset = row * HIDDEN + split * SPLIT_K + column
                     _vstore(hidden_shared, local * SPLIT_K + column, rounded)
                 if const_expr(quantize):
-                    peak = fx.Float32(0.0)
-                    for fragment in range_constexpr(2):
-                        rounded_f32 = rounded_groups[fragment].to(fx.Float32)
-                        for e in range_constexpr(8):
-                            peak = fx.maxnumf(peak, fx.absf(rounded_f32[e]))
-                    peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
-                    peak = fx.maxnumf(peak, fx.Float32(1e-10))
-                    bits = (peak * fx.Float32(1.0 / 448.0)).bitcast(fx.Int32)
-                    exponent = fx.min(
-                        fx.max((bits + 0x7FFFFF) >> 23, fx.Int32(1)), fx.Int32(254)
-                    )
+                    if const_expr(has_post):
+                        # Consume each normalized fragment at production;
+                        # both lanes still form the same 32-value MXFP8 group.
+                        peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
+                    else:
+                        peak = fx.Float32(0.0)
+                        for fragment in range_constexpr(2):
+                            rounded_f32 = rounded_groups[fragment].to(fx.Float32)
+                            for e in range_constexpr(8):
+                                peak = fx.maxnumf(peak, fx.absf(rounded_f32[e]))
+                        peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
+                    if const_expr(has_post):
+                        # BF16 RNE crosses mantissa 0x60 only above the FP32
+                        # midpoint 0x608000; the even tie stays in this bin.
+                        bits = peak.bitcast(fx.Int32)
+                        exponent = fx.max(((bits + 0x1F7FFF) >> 23) - 8, fx.Int32(85))
+                        # Largest finite FP32 values can round to BF16 infinity.
+                        exponent = (bits >= fx.Int32(0x7F7F8000)).select(
+                            fx.Int32(254), exponent
+                        )
+                    else:
+                        peak = fx.maxnumf(peak, fx.Float32(1e-10))
+                        bits = (peak * fx.Float32(1.0 / 448.0)).bitcast(fx.Int32)
+                        exponent = fx.min(
+                            fx.max((bits + 0x7FFFFF) >> 23, fx.Int32(1)), fx.Int32(254)
+                        )
                     for fragment in range_constexpr(2):
                         column = first_column + fragment * 16
                         offset = row * HIDDEN + split * SPLIT_K + column
