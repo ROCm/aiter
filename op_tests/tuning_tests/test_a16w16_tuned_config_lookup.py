@@ -60,6 +60,7 @@ def _policy_device(gfx, warp_size):
     import aiter.ops.flydsl.gemm_a16w16_policy as policy
 
     props = SimpleNamespace(
+        gcnArchName="gfx950:sramecc+:xnack-",
         multi_processor_count=256,
         warp_size=warp_size,
         max_threads_per_multi_processor=2048,
