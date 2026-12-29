@@ -1434,6 +1434,13 @@ def main() -> int:
         default=[0, 1],
         help="Input / routing seeds.\n    e.g.: --seeds 0",
     )
+    parser.add_argument(
+        "--cases",
+        nargs="*",
+        default=[*CASES, *MODEL_CASES],
+        choices=[*CASES, *MODEL_CASES],
+        help="Feature cases.\n    e.g.: --cases 'cuda graph' 'fused tail'",
+    )
     args = parser.parse_args()
 
     ctx = Ctx()
@@ -1455,9 +1462,14 @@ def main() -> int:
                 _run(test_mega_moe_tp, model, mode, tokens, route, seed)
             )
         for mode, case in itertools.product(args.modes, CASES):
-            rows["feature cases"].append(_run(test_mega_moe_tp_case, model, mode, case))
+            if case in args.cases:
+                rows["feature cases"].append(
+                    _run(test_mega_moe_tp_case, model, mode, case)
+                )
         for case in MODEL_CASES:
-            if case not in AG_RS_CASES or "ag_rs" in args.modes:
+            if case in args.cases and (
+                case not in AG_RS_CASES or "ag_rs" in args.modes
+            ):
                 rows["feature cases"].append(
                     _run(test_mega_moe_tp_case, model, "ag_rs", case)
                 )

@@ -6,6 +6,10 @@ The MegaMoE modules import ``mori.shmem`` and ``mori.cco.device.flydsl`` at
 module level but use them only when they allocate or launch, which the CPU
 tests never do. Each ``tests/`` file runs in its own pytest process there, so
 the stand-in lives for one file. With mori installed it does nothing.
+
+Once it is installed, ``import mori``, ``pytest.importorskip("mori")`` and
+``importlib.util.find_spec("mori")`` all find the stand-in: a test that needs the
+real mori skips on what ``install_mori_stand_in()`` returned.
 """
 
 import importlib.machinery
@@ -39,9 +43,12 @@ class _Module(types.ModuleType):
         return _Unused()
 
 
-def install_mori_stand_in() -> None:
+def install_mori_stand_in() -> bool:
+    """Whether the real mori is installed (else the stand-in now is)."""
+    if isinstance(sys.modules.get("mori"), _Module):
+        return False
     if importlib.util.find_spec("mori") is not None:
-        return
+        return True
     for name in _MODULES:
         module = _Module(name)
         module.__path__ = []
@@ -50,3 +57,4 @@ def install_mori_stand_in() -> None:
     for name in _MODULES[1:]:
         parent, _, child = name.rpartition(".")
         setattr(sys.modules[parent], child, sys.modules[name])
+    return False
