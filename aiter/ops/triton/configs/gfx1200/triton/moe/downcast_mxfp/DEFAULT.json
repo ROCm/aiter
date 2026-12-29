@@ -1,0 +1,3 @@
+{
+  "any": { "block_out": 128, "block_quant": 32, "num_warps": 8, "grid_out_multiple": 1 }
+}

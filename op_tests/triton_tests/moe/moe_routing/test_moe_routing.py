@@ -5,14 +5,16 @@ import triton
 
 from aiter.ops.topk import biased_grouped_topk_torch, grouped_topk_torch
 from aiter.ops.triton.moe.moe_routing.routing import (
+    EpScatterGeometry,
     compute_expt_data_torch,
+    ep_sort_routing,
     routing,
     routing_from_hash,
     routing_torch,
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk, topk
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from op_tests.triton_tests.moe.moe_test_utils import assert_close
+from op_tests.triton_tests.moe.moe_test_utils import assert_close, ep_sort_inputs
 
 
 def _routing_block_m(n_tokens, n_expts_act, n_expts_tot):
@@ -879,6 +881,85 @@ def test_routing_score_mode_grouped(
     assert tri_routing_data.n_expts_tot == n_expts_tot
     assert tri_routing_data.n_expts_act == n_expts_act
     assert tri_routing_data.block_m == block_m
+
+
+def _ep_sort_torch(ids, weights, expert_map, n_local, live_rows, src_map, max_tok):
+    """PyTorch reference of ep_sort_routing: rows of each local expert in gate order."""
+    topk = ids.shape[1]
+    gates = torch.arange(ids.numel(), device=ids.device)
+    mapped = expert_map[ids.flatten().long().clamp(0, expert_map.numel() - 1)]
+    valid = (mapped >= 0) & (gates < live_rows * topk)
+    expt = torch.where(valid, mapped, n_local)
+    order = torch.argsort(expt * ids.numel() + gates)
+    n_live = int(valid.sum())
+    rows = order[:n_live]
+    pos = torch.zeros(ids.numel(), dtype=torch.int64, device=ids.device)
+    pos[rows] = torch.arange(n_live, device=ids.device)
+    hist = torch.bincount(expt[valid], minlength=n_local)
+    enc = src_map[rows // topk].long()
+    pe = enc // max_tok
+    dst = pe * (max_tok * topk) + (enc - pe * max_tok) * topk + rows % topk
+    return hist, rows, pos, weights.flatten()[rows], valid, dst
+
+
+# (rows, topk, live rows): one CTA (1024 gates: gfx950 only), two kernels, two kernels with
+# the join (gfx950: from 8000 gates)
+@pytest.mark.parametrize(
+    "n_rows, topk, live_rows, geometry, n_local",
+    [
+        (40, 8, 33, True, 64),
+        (24, 8, 24, False, 64),
+        (128, 8, 120, True, 64),
+        (1000, 8, 937, True, 64),
+        (262208, 8, 262200, True, 64),
+        # an expert count that the kernels pad to a power of 2
+        (1000, 8, 937, True, 48),
+        # one rank holds all experts
+        (1000, 8, 937, True, 256),
+    ],
+)
+def test_ep_sort_routing(n_rows, topk, live_rows, geometry, n_local):
+    if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
+        pytest.skip("MOE stack not fully implemented on non-CDNA4 arch yet.")
+    torch.manual_seed(0)
+    max_tok = 4096
+    n_gates = n_rows * topk
+    weights, ids, expert_map, num_local_tokens, src_map, bufs, block_m = ep_sort_inputs(
+        n_rows, topk, live_rows, 256, n_local, max_tok
+    )
+    geom = EpScatterGeometry(src_map, max_tok, max_tok * topk) if geometry else None
+    hist, gather, scatter, scal, valid, dst = ep_sort_routing(
+        weights,
+        ids,
+        expert_map,
+        n_local,
+        num_local_tokens,
+        n_rows,
+        topk,
+        n_gates,
+        bufs,
+        geom,
+    )
+
+    ref_hist, ref_rows, ref_pos, ref_scal, ref_valid, ref_dst = _ep_sort_torch(
+        ids, weights, expert_map, n_local, live_rows, src_map, max_tok
+    )
+    n_live = ref_rows.numel()
+    torch.testing.assert_close(hist[:n_local], ref_hist.int())
+    assert torch.equal(valid, ref_valid.int())
+    assert torch.equal(gather[:n_live].long(), ref_rows)
+    assert torch.equal(scatter.long(), ref_pos)
+    assert torch.equal(scal[:n_live], ref_scal)
+    if geometry:
+        assert torch.equal(dst[:n_live].long(), ref_dst)
+        assert bool((dst[n_live:] == -1).all())
+    else:
+        assert dst is None
+    ref = compute_expt_data_torch(ref_hist.int(), n_local, n_gates, block_m)
+    token_offs_raw, token_offs_pad, block_pid_map = bufs[:3]
+    assert torch.equal(token_offs_raw, ref.token_offs_raw)
+    assert torch.equal(token_offs_pad, ref.token_offs_pad)
+    assert torch.equal(block_pid_map, ref.block_pid_map)
 
 
 def bench_routing():

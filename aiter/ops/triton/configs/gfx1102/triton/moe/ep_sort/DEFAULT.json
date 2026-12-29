@@ -1,0 +1,3 @@
+{
+  "any": { "path": "two_kernel_join", "block_gates": 256, "num_warps": 4 }
+}

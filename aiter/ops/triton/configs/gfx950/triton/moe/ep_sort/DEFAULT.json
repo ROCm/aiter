@@ -1,0 +1,6 @@
+{
+  "GATES_LEQ_128": { "path": "one_cta", "num_warps": 1 },
+  "GATES_LEQ_1024": { "path": "one_cta", "num_warps": 4 },
+  "GATES_LEQ_131072": { "path": "two_kernel_join", "block_gates": 256, "num_warps": 4 },
+  "any": { "path": "two_kernel_join", "block_gates": 2048, "num_warps": 8 }
+}
