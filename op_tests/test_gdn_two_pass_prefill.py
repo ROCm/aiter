@@ -4,7 +4,7 @@
 """Correctness and performance coverage for the two-launch FlyDSL GDN prefill.
 
 Each case runs ``gdn_two_pass_prefill_fwd`` on an fp32 or a bf16 state pool, with
-q/k/v taken as strided views of one packed projection, and checks it six ways:
+q/k/v taken as strided views of one packed projection, and checks it seven ways:
 
   loaded    every slot loaded, against an fp32 token-by-token recurrence: the
             output, the final states and the tracked chunk-boundary states
@@ -14,8 +14,9 @@ q/k/v taken as strided views of one packed projection, and checks it six ways:
   pools     on a bf16 pool, bit for bit what an fp32 pool of the same values gives,
             the final states rounded once
   rows      the snapshots written to rows of the pool itself, bit for bit
+  isolated  bit for bit the same with NaN in every token of the other sequences
   skipped   new sequences (NaN in their slots, has_initial_state False) and
-            padding rows (slot -1) in one batch
+            padding rows (slot -1, NaN in their tokens) in one batch
   staged    accuracy and time beside the multi-kernel path on the same pool
 
 Every buffer the wrapper allocates starts as NaN, its scratch included, so that
@@ -44,7 +45,7 @@ from aiter.ops.flydsl.gdn_two_pass_prefill import (
     gdn_two_pass_prefill_fwd,
     gdn_two_pass_prefill_supported,
 )
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 # CI runs this file as a script, which puts only op_tests/ on sys.path.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -66,6 +67,11 @@ from op_tests.test_gdn_fused_prefill import (
 )
 
 torch.set_default_device("cuda")
+
+# Absolute part of the bound on an element's error, beside 1 % of its value. States
+# reach about 1 here and outputs 0.1.
+STATE_ABS_TOL = 1e-2
+O_ABS_TOL = 1e-3
 
 # Around the 16-token blocks, the 64-token chunks, and the two or three chunks the
 # walk unrolls. A batch of one sequence is another binary than a larger one.
@@ -141,6 +147,15 @@ def _inputs(shape: FusedShape, state_dtype=torch.float32):
 def _same_bits(a, b):
     dtype = {2: torch.int16, 4: torch.int32}[a.element_size()]
     return torch.equal(a.contiguous().view(dtype), b.contiguous().view(dtype))
+
+
+def _assert_close(name, pairs):
+    """No element off by more than the bounds, which a relative L2 can hide."""
+    for what, got, want, atol in pairs:
+        err = checkAllclose(
+            want.float(), got.float(), rtol=1e-2, atol=atol, msg=f"{name} {what}: "
+        )
+        assert err == 0, f"{name}: {what} differs in {err:.1e} of its elements"
 
 
 def _part(inputs, cu, starts, stops):
@@ -226,6 +241,11 @@ def test_gdn_two_pass_prefill(name, seq_lens, hg, h, state_dtype):
     track_errs = [_rel_l2(track[i], track_ref[i]) for i in tracked]
     err_track = max(track_errs, default=float("nan"))
     assert all(e < SEQ_REL_L2_TOL for e in track_errs), f"{name}: track {err_track:.3e}"
+    live = idx.long()
+    pairs = [("o", o, o_ref, O_ABS_TOL)]
+    pairs.append(("states", pool[live], final_ref, STATE_ABS_TOL))
+    pairs += [(f"track {i}", track[i], track_ref[i], STATE_ABS_TOL) for i in tracked]
+    _assert_close(name, pairs)
     # Fails if an index past the end is not dropped: the walk's last iteration
     # runs past the sequence's chunks.
     opted_out = [i for i in range(n) if i not in tracked]
@@ -285,6 +305,26 @@ def test_gdn_two_pass_prefill(name, seq_lens, hg, h, state_dtype):
     assert _same_bits(big, want), f"{name}: pool with snapshot rows differs"
     del big, want
 
+    # ---- isolated ----
+    # NaN in all the odd sequences' tokens, the last one's among them for an even number.
+    # Fails if a row past a sequence's end is the next sequence's in either launch, or if
+    # the slot past all ends keeps the last sequence's rows.
+    if n > 1:
+        clean = torch.arange(n) % 2 == 0
+        token_clean = clean.repeat_interleave(cu.diff())
+        dirty = [x.clone() for x in inputs]
+        for x in dirty:
+            x[:, ~token_clean] = float("nan")
+        pool_clean = pool0.clone()
+        o_clean = run(pool_clean, inputs=dirty)
+        kept = idx[clean].long()
+        assert _same_bits(
+            o_clean[:, token_clean], o[:, token_clean]
+        ), f"{name}: another sequence's NaN changes the output"
+        assert _same_bits(
+            pool_clean[kept], pool[kept]
+        ), f"{name}: another sequence's NaN changes the states"
+
     # ---- skipped ----
     # Even rows are new and every third row, from the third on, is padding.
     has_init = torch.arange(n) % 2 == 1
@@ -293,30 +333,40 @@ def test_gdn_two_pass_prefill(name, seq_lens, hg, h, state_dtype):
     padded = [i for i in range(n) if i not in rows]
     pool_nan = pool0.clone()
     pool_nan[idx[~has_init].long()] = float("nan")
-    pool, track = pool_nan.clone(), nan_rows()
+    # A padding row's tokens can hold anything.
+    token_padded = (idx_pad < 0).repeat_interleave(cu.diff())
+    dirty = [x.clone() for x in inputs]
+    for x in dirty:
+        x[:, token_padded] = float("nan")
     new_ref, new_final_ref, _ = run_torch_reference(
         *inputs, cu, pool0, idx, track_idx, has_init
     )
-    o = run(
-        pool,
-        cache_indices=idx_pad,
-        track_state=track,
-        track_chunk_idx=track_idx,
-        has_initial_state=has_init,
-    )
-    # Fails if a new sequence's slot is scaled by has_initial_state, not ignored.
-    _assert_accurate(
-        f"{name} padded batch",
-        *_seq_errors(o, new_ref, pool, new_final_ref, cu, idx_pad, rows),
-    )
-    # Fails if a padding row walks its chunks: it would write o and its track row.
-    for i in padded:
-        assert torch.isnan(o[0, int(cu[i]) : int(cu[i + 1])]).all(), f"{name}: o {i}"
-    assert torch.isnan(track[padded]).all(), f"{name}: padding wrote track rows"
-    # Fails if a padding row stores its state, which goes to slot 0.
     others = torch.ones(len(pool0), dtype=torch.bool)
     others[idx_pad[rows].long()] = False
-    assert _same_bits(pool[others], pool_nan[others]), f"{name}: padding leaked"
+    for tokens in (inputs, dirty):
+        pool, track = pool_nan.clone(), nan_rows()
+        o = run(
+            pool,
+            inputs=tokens,
+            cache_indices=idx_pad,
+            track_state=track,
+            track_chunk_idx=track_idx,
+            has_initial_state=has_init,
+        )
+        # Fails if a new sequence's slot is scaled by has_initial_state, not ignored.
+        _assert_accurate(
+            f"{name} padded batch",
+            *_seq_errors(o, new_ref, pool, new_final_ref, cu, idx_pad, rows),
+        )
+        # With the clean tokens, fails if a padding row walks its chunks: it would
+        # write o and its track row.
+        for i in padded:
+            row = o[0, int(cu[i]) : int(cu[i + 1])]
+            assert torch.isnan(row).all(), f"{name}: o {i}"
+        assert torch.isnan(track[padded]).all(), f"{name}: padding wrote track rows"
+        # Fails if a padding row stores its state, which goes to slot 0.
+        same = _same_bits(pool[others], pool_nan[others])
+        assert same, f"{name}: padding leaked"
 
     # ---- staged ----
     def fused(pool):
@@ -443,6 +493,12 @@ def _run_contract_checks():
                         *inputs, ssm_states=pool, max_seqlen=max_seqlen, **batch
                     )
                 assert taken == want, f"walk of {h}:{hg}, {seq_lens}: {taken}"
+
+            # Fails if a batch of padding is launched on a pool without slots: the walk
+            # would read slot 0.
+            taken.clear()
+            gdn_two_pass_prefill_fwd(*inputs, ssm_states=pool[:0], **batch)
+            assert not taken, "launched on an empty pool"
 
 
 def _check_other_stream():

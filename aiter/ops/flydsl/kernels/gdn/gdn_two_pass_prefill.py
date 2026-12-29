@@ -178,7 +178,6 @@ def compile_gdn_two_pass_prefill(
         k_st: fx.Int32,
         g_st: fx.Int32,
         b_st: fx.Int32,
-        T_total: fx.Int32,
         n_seq: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
@@ -202,10 +201,10 @@ def compile_gdn_two_pass_prefill(
             first = fx.Int32(cu_t[cand_c]) // BT + cand_c
             i_n = (inside & (first <= i_slot)).select(cand, i_n)
         bos = fx.Int32(cu_t[i_n])
-        T_local = fx.Int32(cu_t[i_n + 1]) - bos
+        eos = fx.Int32(cu_t[i_n + 1])
         ch = i_slot - (bos // BT + i_n)
-        L = T_local - ch * BT
-        last_tok = T_total - 1
+        L = eos - bos - ch * BT
+        last_tok = (eos > 0).select(eos - 1, fx.Int32(0))
 
         q_it = _view(q_t, fx.Int64(i_hg) * KD)
         k_it = _view(k_t, fx.Int64(i_hg) * KD)
@@ -237,12 +236,17 @@ def compile_gdn_two_pass_prefill(
         sub = tid % 8
         tq = _tok(ch * BT + r_row)
         tg = _tok(ch * BT + lane)
-        qr = [
-            _g_ld(q_it, tq * q_st + 8 * sub + 64 * m, 8, fx.BFloat16) for m in range(2)
-        ]
-        kr = [
-            _g_ld(k_it, tq * k_st + 8 * sub + 64 * m, 8, fx.BFloat16) for m in range(2)
-        ]
+        # Rows past the sequence's end are zero, not only their factors: a NaN times
+        # zero is NaN, and all idle chunks use the slot that is past all ends.
+        row_ok = r_row < L
+        zero8 = fx.Vector.filled(8, 0.0, fx.BFloat16)
+
+        def _row8(it, st, m):
+            row = _g_ld(it, tq * st + 8 * sub + 64 * m, 8, fx.BFloat16)
+            return row_ok.select(fx.Vector(row), zero8)
+
+        qr = [_row8(q_it, q_st, m) for m in range(2)]
+        kr = [_row8(k_it, k_st, m) for m in range(2)]
         gvs = [_g_ld(g_it, tg * g_st + r, 1, fx.Float32)[0] for r in range(REP)]
         bvs = [_g_ld(b_it, tg * b_st + r, 1, fx.Float32)[0] for r in range(REP)]
         for m in range_constexpr(2):
@@ -250,7 +254,6 @@ def compile_gdn_two_pass_prefill(
             _lds_st(p_qk, KB + r_row * ROW + 8 * sub + 64 * m, kr[m], 8, fx.BFloat16)
         ssq = _sumsq_bf16x8(qr[1], _sumsq_bf16x8(qr[0], fx.Float32(0.0)))
         ssk = _sumsq_bf16x8(kr[1], _sumsq_bf16x8(kr[0], fx.Float32(0.0)))
-        row_ok = r_row < L
         rq = row_ok.select(_rsq(_row_sum8(ssq) + L2NORM_EPS), fx.Float32(0.0))
         rk = row_ok.select(_rsq(_row_sum8(ssk) + L2NORM_EPS), fx.Float32(0.0))
         log_rk = _log2(rk)
@@ -501,7 +504,6 @@ def compile_gdn_two_pass_prefill(
         q_st: fx.Int32,
         k_st: fx.Int32,
         v_st: fx.Int32,
-        T_total: fx.Int32,
         n_wg: fx.Int32,
         n_slots: fx.Int32,
         trk_t: fx.Tensor,
@@ -526,13 +528,16 @@ def compile_gdn_two_pass_prefill(
         i_hg = i_h // REP
 
         bos = fx.Int32(cu_t[i_n])
-        T_local = fx.Int32(cu_t[i_n + 1]) - bos
+        eos = fx.Int32(cu_t[i_n + 1])
+        T_local = eos - bos
         NT = (T_local + (BT - 1)) // BT
         # A padding sequence (slot < 0) walks no chunk and stores nothing.
         slot_in = fx.Int32(idx_t[i_n])
         NT = (slot_in < 0).select(fx.Int32(0), NT)
         slot = (slot_in < 0).select(fx.Int32(0), slot_in)
-        last_tok = T_total - 1
+        # Rows past the sequence's end are its last token, not the next sequence's: a NaN
+        # there would reach this state through its zero factors.
+        last_tok = (eos > 0).select(eos - 1, fx.Int32(0))
         # Chunks past the sequence's end take the last slot, whose factors leave the
         # state unchanged.
         slot0 = bos // BT + i_n
@@ -786,8 +791,9 @@ def compile_gdn_two_pass_prefill(
                 for u in range_constexpr(RING):
                     ch = fx.Int32(i_t) * RING + u
                     tp = [fx.Vector(tq[0]), two.select(fx.Vector(tq[1]), zero8)]
-                    if const_expr(HAS_TRACK):  # noqa: SIM102 - keep FlyDSL branches
-                        if ch == trk:
+                    if const_expr(HAS_TRACK):
+                        is_tracked = ch == trk
+                        if is_tracked:
                             for j in range_constexpr(2):
                                 for vb in range_constexpr(NVB):
                                     _g_st(
@@ -888,7 +894,6 @@ def compile_gdn_two_pass_prefill(
         v_st: fx.Int32,
         g_st: fx.Int32,
         b_st: fx.Int32,
-        T_total: fx.Int32,
         n_seq: fx.Int32,
         n_slots: fx.Int32,
         n_wg: fx.Int32,
@@ -910,7 +915,6 @@ def compile_gdn_two_pass_prefill(
             k_st,
             g_st,
             b_st,
-            T_total,
             n_seq,
         ).launch(grid=(Hg, n_slots, 1), block=(F_WAVES * WAVE, 1, 1), stream=stream)
         walk_kernel(
@@ -927,7 +931,6 @@ def compile_gdn_two_pass_prefill(
             q_st,
             k_st,
             v_st,
-            T_total,
             n_wg,
             n_slots,
             trk_t,

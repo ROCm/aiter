@@ -163,8 +163,7 @@ def gdn_two_pass_prefill_fwd(
 
     Args:
         q, k: [1, T, Hg, 128] bf16, un-normalized.
-        v: [1, T, H, 128] bf16. A NaN or Inf in a sequence's k or v can spread to the
-            last outputs and the final states of the sequences before it.
+        v: [1, T, H, 128] bf16.
         g: [1, T, H] fp32 per-token log decay (natural log).
         beta: [1, T, H] fp32, post-sigmoid.
         ssm_states: [slots, H, V, K] fp32 or bf16 state pool, read and updated in place.
@@ -261,7 +260,8 @@ def gdn_two_pass_prefill_fwd(
     # freed on return, maybe before the launch has run: both need the launch's stream.
     with torch.cuda.stream(torch_stream(stream)):
         o = q.new_empty(1, T, H, _VD)
-        if N < 1:
+        # A pool without slots leaves only padding.
+        if N < 1 or ssm_states.numel() == 0:
             return o
         cu = cu_seqlens.to(torch.int32).contiguous()
         # The kernels do not use what stands in for an argument left out.
@@ -306,7 +306,6 @@ def gdn_two_pass_prefill_fwd(
             v.stride(1),
             g.stride(1),
             beta.stride(1),
-            T,
             N,
             n_slots,
             (_VD // BV) * N * H,
