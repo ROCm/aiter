@@ -110,6 +110,7 @@ from aiter.moev2.segments.defaults import (  # noqa: F401
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
     _a16w4_flydsl_row_takes_bias,
+    _a16w4_w1_layout_unsupported,
     _can_reroute_mxfp4_to_flydsl,
     _check_reduction_routes,
     _empty_u8,
@@ -1713,6 +1714,18 @@ def _fused_moe_impl(
         _a16w4_why = (
             "SiTUv2" if _is_a16w4_situv2 else f"Swiglu with inter_dim={inter_dim}"
         )
+        # Swiglu re-route has its own layout check (_flydsl_mxfp4_layout_is_compatible).
+        # This one is the SiTUv2 port only: that kernel reads GGUU and ignores gate_mode.
+        _layout_why = (
+            _a16w4_w1_layout_unsupported(
+                activation,
+                gate_mode,
+                getattr(w1, "gate_up_interleave", None),
+                getattr(w1_scale, "gate_up_interleave", None),
+            )
+            if _is_a16w4_situv2
+            else None
+        )
         for _bad, _why in (
             (
                 arch not in ("gfx942", "gfx950"),
@@ -1734,6 +1747,7 @@ def _fused_moe_impl(
                 not (isShuffled and isG1U1 and not doweight_stage1),
                 "non-preshuffled / non-g1u1 weights or doweight_stage1=True",
             ),
+            (_layout_why is not None, _layout_why),
         ):
             if _bad:
                 raise NotImplementedError(
@@ -4869,6 +4883,7 @@ def get_2stage_cfgs(
         fhmoe_keys = (expert - 1, hidden_pad, intermediate_pad, str(gate_mode))
         keys += fhmoe_keys
         keys_disabled += fhmoe_keys
+    row_keys = keys
 
     def MainFunc():
         with open(untune_file, "a") as f:
@@ -4890,6 +4905,16 @@ def get_2stage_cfgs(
             f"[Hint] tuned configs are saved in {tune_file}, you can set AITER_CONFIG_FMOE to this file to use tuned configs"
         )
         logger.info("\033[0m")
+
+    def _lookup_padded_cfg(c2s):
+        if not c2s or not intermediate_pad or config_file is not None:
+            return None
+        primary, fallback = c2s
+        padded = keys[:7] + (str(activation),) + keys[8:] + (intermediate_pad,)
+        result = primary.get(padded, None)
+        if result is None:
+            result = fallback.get(keys_disabled + (intermediate_pad,), None)
+        return result
 
     def _lookup_cfg(c2s):
         """Return the row for `keys` and the token tier of that row."""
@@ -4918,7 +4943,11 @@ def get_2stage_cfgs(
                     break
         return result, tier
 
-    cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    padded_cfg = _lookup_padded_cfg(active_cfg_2stages)
+    if padded_cfg is not None:
+        cfg, cfg_tier = padded_cfg, token
+    else:
+        cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
     # The table the row comes from: the swiglu_limit table when it has one.
     cfg_tables = active_cfg_2stages
     limit_tag = (
@@ -4972,11 +5001,16 @@ def get_2stage_cfgs(
 
     def tuned_for_activation(tables):
         """Whether ``tables`` hold the row under the call's own activation:
-        a row found only through the act_type-agnostic table is not."""
-        return bool(tables) and (
-            keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
-            in tables[0]
-        )
+        a row found only through the act_type-agnostic table is not. Only the
+        kind of key that gave the row counts: with the call's intermediate_pad
+        for a row keyed on it, without it for any other."""
+        if not tables:
+            return False
+        exact = row_keys[:2] + (cfg_tier,) + row_keys[3:7] + (str(activation),)
+        exact += row_keys[8:]
+        if pad_keyed_row:
+            exact += (intermediate_pad,)
+        return exact in tables[0]
 
     # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
     route_rows_switch = None
@@ -5013,6 +5047,9 @@ def get_2stage_cfgs(
         cfg, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")
+    pad_keyed_row = cfg is not None and cfg is padded_cfg
+    if pad_keyed_row:
+        keys += (intermediate_pad,)
 
     # A padded call (stored inter_dim, zero-filled intermediate_pad) can reuse a
     # row tuned at the logical width, but only a FLAT or EMSORT MXFP4 SiLU/GELU
@@ -5604,7 +5641,9 @@ def get_2stage_cfgs(
             unsupported = "prequantized activations"
         elif has_num_local_tokens and not gfx942_impl:
             unsupported = "num_local_tokens"
-        elif hidden_pad or intermediate_pad:
+        elif hidden_pad or (
+            intermediate_pad and not kernel_name1.startswith("impl__flydsl_gfx942__")
+        ):
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
@@ -5613,6 +5652,15 @@ def get_2stage_cfgs(
             and not gfx942_gelu_row
         ):
             unsupported = f"activation {activation}"
+        if unsupported is None and intermediate_pad:
+            from aiter.ops.flydsl.fused_moe_gfx942 import intermediate_pad_reason
+
+            unsupported = intermediate_pad_reason(
+                kernel_name1.removeprefix("impl__flydsl_gfx942__"),
+                inter_dim,
+                intermediate_pad,
+                q_type == QuantType.No and q_dtype_w == dtypes.bf16,
+            )
         if unsupported is not None:
             cfg = blockscale_ck_cfg
             full_impl = None
@@ -6706,6 +6754,28 @@ def fused_moe_2stages(
         # lookup (get_2stage_cfgs) below.
         return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    # Direct callers skip _fused_moe_impl's rejection list. get_2stage_cfgs is
+    # cached and used by the tuner, so the layout check stays here, before it,
+    # and only when this call would actually launch the a16w4 SiTUv2 port.
+    if (
+        dtype in (dtypes.bf16, dtypes.fp16)
+        and QuantType(quant_type) == QuantType.per_1x32
+        and q_dtype_a == dtypes.bf16
+        and q_dtype_w == dtypes.fp4x2
+        and is_shuffled
+        and isG1U1
+        and not doweight_stage1
+    ):
+        _layout_why = _a16w4_w1_layout_unsupported(
+            activation,
+            gate_mode,
+            getattr(w1, "gate_up_interleave", None),
+            getattr(w1_scale, "gate_up_interleave", None),
+        )
+        if _layout_why is not None:
+            raise NotImplementedError(
+                "a16w4 (bf16 A x MXFP4 W) SiTUv2 is not supported: " f"{_layout_why}."
+            )
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
     )

@@ -271,6 +271,24 @@ def scenarios() -> list[dict[str, object]]:
             },
         },
         {
+            "name": "trusted update branch ignores blob sha changes from new base",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base"]),
+            "comparisons": {
+                "base...old-head": comparison(sha="old-base-blob-sha"),
+                "base...head": comparison(sha="new-base-blob-sha"),
+            },
+            "expect": {
+                "statusCalls": 1,
+                "removeLabelCalls": 0,
+                "descriptionIncludes": "refreshed from @maintainer",
+            },
+        },
+        {
             "name": "trusted update branch allows base to move after merge",
             "actor": "author",
             "payload": base_payload("synchronize", before="old-head"),
