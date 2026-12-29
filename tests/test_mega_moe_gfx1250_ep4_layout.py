@@ -75,15 +75,17 @@ def test_other_expert_counts_keep_the_generic_protocol(monkeypatch, experts, wor
     assert all("ep4" not in v[2] for v in mk.compact_variants(cfg))
 
 
-@pytest.mark.parametrize("experts,tokens", [(384, 512), (400, 640), (448, 640)])
-def test_placed_slots_end_where_compact_wins(monkeypatch, experts, tokens):
+@pytest.mark.parametrize("experts", [384, 400, 448])
+def test_placed_slots_end_where_compact_wins(monkeypatch, experts):
     monkeypatch.setenv("AITER_MEGAKERNEL", "1")
     monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
     cfg = _config(32768, experts=experts)
-    assert mk.slots_tokens(cfg) == tokens
-    assert mk.slots_variants(cfg)[-1][2]["tile_m"] == 64
+    assert mk.slots_tokens(cfg) == 704
+    last = mk.slots_variants(cfg)[-1][2]
+    assert last["tile_m"] == 64 and last["weight_th"] == (1, 1)
+    assert (last["tile_n2"], last["tile_k2"]) == (512, 128)
     lo, _, tile, _ = mk.compact_variants(cfg)[0]
-    assert lo == 4 * tokens and tile["tile_m"] == 128 and tile["ep4"] == "iod"
+    assert lo == 4 * 704 and tile["tile_m"] == 128 and tile["ep4"] == "iod"
 
 
 @pytest.mark.parametrize("experts", [96, 98, 100, 112])

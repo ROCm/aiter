@@ -88,14 +88,12 @@ EP16_SPLIT_AFTER = 2048
 EP4_MAX_TOKENS = 32768
 EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 # Larger instances use ordinary M32 slots through 16 rows/expert, then
-# M64 with batched reservations through 32 rows/expert.
-EP4_PLACED_SLOTS_TOKENS = 512
-#: The same with EPLB copies. 448 experts, slots M64 against compact, us a
-#: layer, uniform and Zipf(1): 513 tokens per rank 190.1 / 195.0 and 195.8 /
-#: 205.9, 640 196.5 / 202.2 and 208.9 / 213.2, 768 203.5 / 206.4 and 225.8 /
-#: 221.3. The larger slots cost about 1% at 384. Without copies a 576 bound
-#: gains 1-5% past 512 but costs 1-2% at 257-512, so it stays at 512.
-EP4_COPIES_SLOTS_TOKENS = 640
+# M64 with batched reservations through 44 rows/expert. Slots M64 against
+# compact, us a layer, uniform and Zipf(1): 384 experts, 640 tokens per rank
+# 171.6 / 182.8 and 199.7 / 205.9, 704 177.0 / 186.2 and 209.9 / 211.3, 768
+# 179.6 / 191.2 and 217.7 / 210.9 (Zipf loses); 448 experts (EPLB copies), 704
+# 196.0 / 201.8 and 209.3 / 214.1.
+EP4_PLACED_SLOTS_TOKENS = 704
 EP4_PREFILL_TOKENS = 8192
 #: Physical experts the EP4 protocols take: 384 and up to 64 EPLB copies. Each
 #: rank's experts and the helper's plan entry fit the 128 padded entries.
@@ -329,12 +327,13 @@ SLOTS_TILE_M_TOKENS_PLACED = {
 #: Tokens per rank up to which placed slots' GEMM2 runs 256 x 256 (3 stages)
 #: on the 512 x 128 W2 layout. DSV4.1 Flash at EP2, three repeats, 512 x 128
 #: -> 256 x 256: 16 tokens per rank 103.5 -> 101.2; 32 143.4 -> 143.9, 64
-#: 187.9 -> 188.2. At EP4 (every slots step), real size, interleaved: 16
-#: 120.1 -> 119.2, 64 153.0 -> 151.0, 128 158.1 -> 154.7, 256 169.6 -> 168.3,
-#: 512 204.9 -> 204.9, 768 234.6 -> 231.7.
+#: 187.9 -> 188.2. At EP4 (the 16- and 32-row tiles), real size, interleaved:
+#: 16 120.1 -> 119.2, 64 153.0 -> 151.0, 128 158.1 -> 154.7, 256 169.6 ->
+#: 168.3. Its 64-row tile runs 512 x 128: with 448 experts, Zipf(1), 384 tokens
+#: per rank 186.3 -> 179.4, 512 196.2 -> 187.8, 640 207.1 -> 199.1.
 SLOTS_G2_256_TOKENS_PLACED = {
     (5120, 2304, 2): 16,  # DSV4.1 Flash, EP2
-    (5120, 2304, 4): 1 << 30,  # DSV4.1 Flash, EP4
+    (5120, 2304, 4): 256,  # DSV4.1 Flash, EP4
     (5120, 2304, 8): 1 << 30,  # DSV4.1 Flash, EP8
     None: 0,
 }
@@ -368,7 +367,7 @@ SLOTS_TILE_M64 = {
 SLOTS_WEIGHT_TDM_TOKENS = {
     (6144, 3072): 384,  # MiniMax-M3.1
     (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
-    (5120, 2304, 4): 512,  # DSV4.1 Flash, EP4
+    (5120, 2304, 4): 704,  # DSV4.1 Flash, EP4 (EP4_PLACED_SLOTS_TOKENS)
     # Real 2-node EP8, (0, 0) -> (1, 1): 16 tokens per rank 111.4 -> 109.5,
     # 32 116.6 -> 113.1, 64 119.8 -> 115.9, 128 124.6 -> 120.1, 256 (64-row
     # tile) 136.6 -> 133.4, 384 148.9 -> 146.1.
@@ -668,11 +667,7 @@ def slots_tokens(config) -> int:
             config.world_size,
         )
         if _dsv_ep4(config):
-            recv = config.world_size * (
-                EP4_PLACED_SLOTS_TOKENS
-                if config.geometry.experts == 384
-                else EP4_COPIES_SLOTS_TOKENS
-            )
+            recv = config.world_size * EP4_PLACED_SLOTS_TOKENS
     if _dsv_stream(config):
         profile = os.environ.get(f"AITER_EP{config.world_size}_RANK_LOAD")
         if config.world_size == 8:
