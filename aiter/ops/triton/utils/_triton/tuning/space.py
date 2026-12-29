@@ -282,6 +282,14 @@ def should_skip_generic(shape, config, backend):
 MAX_ACC_PER_THREAD = {"gfx1250": 512}
 
 
+def cta_share(block_m, block_n, config, spec):
+    """The part of a (block_m, block_n) tile that one CTA works on: a cluster splits the tile."""
+    if spec.cta_split is None:
+        return block_m, block_n
+    ctas_m, ctas_n = spec.cta_split(config)
+    return block_m // ctas_m, block_n // ctas_n
+
+
 def cta_tile(config, spec):
     """(block_m, block_n, block_k) one CTA works on, or None when the config has no tile keys."""
     block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M"))
@@ -289,12 +297,7 @@ def cta_tile(config, spec):
     block_k = config.get("BLOCK_SIZE_K", config.get("BLOCK_K"))
     if None in (block_m, block_n, block_k):
         return None
-    if (
-        spec.cta_split is not None
-    ):  # each CTA of a cluster keeps only its share of the tile
-        ctas_m, ctas_n = spec.cta_split(config)
-        block_m, block_n = block_m // ctas_m, block_n // ctas_n
-    return block_m, block_n, block_k
+    return *cta_share(block_m, block_n, config, spec), block_k
 
 
 def exceeds_registers(config, spec, arch):
@@ -363,10 +366,7 @@ def num_tiles(shape, config, spec, backend):
     """Workgroups that do work: batch x M tiles x N tiles x K splits, with the tiles of one CTA."""
     block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M", 1))
     block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N", 1))
-    if spec.cta_split is not None:
-        # BLOCK_SIZE_M/N is the tile of a cluster of CTAs. With CTAS_M/N it is the tile of one CTA.
-        ctas_m, ctas_n = spec.cta_split(config)
-        block_m, block_n = block_m // ctas_m, block_n // ctas_n
+    block_m, block_n = cta_share(block_m, block_n, config, spec)
     tiles = cdiv(shape["M"], block_m) * cdiv(shape["N"], block_n)
     return shape.get("B", 1) * tiles * split_count(shape, config, spec, backend)
 
