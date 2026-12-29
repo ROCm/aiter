@@ -330,10 +330,54 @@ jobs:
         with:
           image: ${{ matrix.docker_image }}
 
-      # Hash what the compiled modules are built from: the source files the
-      # prebuild reads and the build container (image ID, toolchain and pip
-      # build dependencies). Main publishes its wheels under this hash; a PR
-      # looks it up. A failure here only turns reuse and publishing off.
+      - name: Restore pip cache
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: restore_pip_cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: ${{ runner.temp }}/aiter-pip-cache
+          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-
+            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-
+
+      - name: Start Aiter build container
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: build_container
+        env:
+          DOCKER_IMAGE: ${{ matrix.docker_image }}
+          PIP_CACHE_HOST_DIR: ${{ runner.temp }}/aiter-pip-cache
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          container="aiter_wheel_build_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${GITHUB_JOB}_${{ matrix.python_version }}"
+          image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
+          echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
+          echo "container=${container}" >> "$GITHUB_OUTPUT"
+          docker rm -f "${container}" >/dev/null 2>&1 || true
+          mkdir -p "${PIP_CACHE_HOST_DIR}"
+          rm -f "${WORKSPACE}/.aiter-build-deps-ready"
+          docker run -dt --pull=never \
+            --network=host \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
+            -v "${WORKSPACE}:/workspace" \
+            -v "${PIP_CACHE_HOST_DIR}:/root/.cache/pip" \
+            -w /workspace \
+            --name "${container}" \
+            "${DOCKER_IMAGE}" \
+            sleep infinity
+          docker exec "${container}" \
+            bash -lc 'mkdir -p /root/.cache/pip && chown -R root:root /root/.cache/pip'
+
+      # Hash what the compiled modules are built from: the sources the prebuild
+      # generates and its compile commands (a fresh copy for each target
+      # list), the files the compiler may read, and the build container
+      # (image ID, toolchain and pip build dependencies). Main publishes its
+      # wheels under this hash; a PR looks it up. A failure here only turns
+      # reuse and publishing off.
       - name: Record build inputs
         id: build_inputs
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && github.event_name != 'schedule' }}
@@ -342,25 +386,27 @@ jobs:
         env:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
           WORKSPACE: ${{ github.workspace }}
+          CONTAINER: ${{ steps.build_container.outputs.container }}
+          IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
         run: |
           set -euo pipefail
-          rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash
-          image_id="$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")"
-          echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
-          docker run --rm --pull=never \
-            --network=host \
-            -v "${WORKSPACE}:/workspace" \
+          rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash .aiter-codegen.json
+          docker exec \
+            -e GPU_ARCHS="${GPU_ARCH_LIST}" \
+            -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
-            "${DOCKER_IMAGE}" \
+            "${CONTAINER}" \
             bash -lc '
               set -euo pipefail
               # The checkout and its submodules belong to the runner user.
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
+              touch .aiter-build-deps-ready
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
-              # With the build Python, so main and PRs parse the sources alike.
-              python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --out .aiter-build-input.json > .aiter-build-input.hash
-            ' _ "${DOCKER_IMAGE}" "${image_id}"
+              python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
+              python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
+            ' _ "${DOCKER_IMAGE}" "${IMAGE_ID}"
           hash="$(cat .aiter-build-input.hash)"
           if ! [[ "${hash}" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::warning::No build-input hash: ${hash}"
@@ -382,155 +428,10 @@ jobs:
           PYTHON_VERSION: ${{ matrix.python_version }}
           GH_TOKEN: ${{ github.token }}
           DOCKER_IMAGE: ${{ matrix.docker_image }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if compgen -G "aiter/jit/*.so" > /dev/null; then
-            echo "::warning::aiter/jit already holds compiled modules; not reusing"
-            exit 1
-          fi
-          reuse_dir="${RUNNER_TEMP}/aiter-wheel-reuse"
-          rm -rf "${reuse_dir}" .aiter-reused-kernels.txt
-          mkdir -p "${reuse_dir}/so"
-          done=0
-          trap '[ "${done}" = 1 ] || rm -f aiter/jit/*.so .aiter-reused-kernels.txt; rm -rf "${reuse_dir}"' EXIT
-
-          code="$(curl -sS -o "${reuse_dir}/record.json" -w '%{http_code}' --retry 2 --max-time 60 \
-            "${AITER_MAIN_WHEEL_INDEX}/build-inputs/${BUILD_INPUT_HASH}.json" || true)"
-          if [ "${code}" != "200" ]; then
-            echo "::notice::No main wheel built from these inputs (${BUILD_INPUT_HASH}, HTTP ${code}); running the full prebuild"
-            exit 1
-          fi
-
-          # Do not trust the record alone: it must name a commit on main whose
-          # tree, hashed with the record's own build environment, gives these
-          # build inputs. That checks the commit, the environment and the hash
-          # rules together.
-          python3 - "${reuse_dir}" <<'PY'
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          reuse_dir = Path(sys.argv[1])
-          record = json.loads((reuse_dir / "record.json").read_text())
-          commit = str(record.get("commit", ""))
-          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not isinstance(record.get("env"), dict):
-              raise SystemExit(f"Record has no valid commit or build environment: {commit!r}")
-          (reuse_dir / "record-commit").write_text(commit)
-          (reuse_dir / "record-env.json").write_text(json.dumps(record["env"]))
-          PY
-          record_commit="$(cat "${reuse_dir}/record-commit")"
-          status="$(curl -sS --fail --retry 2 --max-time 60 \
-            -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/compare/${record_commit}...main" |
-            python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))')" || status=""
-          # compare/<record commit>...main: main is ahead of, or at, the commit.
-          if [ "${status}" != ahead ] && [ "${status}" != identical ]; then
-            echo "::warning::The record's commit ${record_commit} is not on main (${status:-unknown}); running the full prebuild"
-            exit 1
-          fi
-          if ! git fetch -q --no-tags --depth=1 origin "${record_commit}"; then
-            echo "::warning::Could not fetch ${record_commit}; running the full prebuild"
-            exit 1
-          fi
-          # With the build image's Python, as in 'Record build inputs'.
-          cp "${reuse_dir}/record-env.json" .aiter-record-env.json
-          rm -f .aiter-record-rehash
-          docker run --rm --pull=never --network=none \
-            -v "${GITHUB_WORKSPACE}:/workspace" -w /workspace "${DOCKER_IMAGE}" \
-            bash -lc 'git config --global --add safe.directory "*" &&
-              python3 .github/scripts/aiter_build_input_hash.py --rev "$1" \
-                --env .aiter-record-env.json > .aiter-record-rehash' \
-            _ "${record_commit}" || true
-          rehash="$(cat .aiter-record-rehash 2> /dev/null || true)"
-          rm -f .aiter-record-env.json .aiter-record-rehash
-          if [ "${rehash}" != "${BUILD_INPUT_HASH}" ]; then
-            echo "::warning::${record_commit} hashes to '${rehash}', not ${BUILD_INPUT_HASH}; running the full prebuild"
-            exit 1
-          fi
-
-          python3 - "${reuse_dir}" <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import shutil
-          import sys
-          import time
-          import zipfile
-          from pathlib import Path
-          from urllib.parse import quote
-          from urllib.request import urlopen
-
-          reuse_dir = Path(sys.argv[1])
-          index = os.environ["AITER_MAIN_WHEEL_INDEX"]
-          want = os.environ["BUILD_INPUT_HASH"]
-          tag = "cp" + os.environ["PYTHON_VERSION"].replace(".", "")
-          archs = [a for a in os.environ["GPU_ARCHS"].split(";") if a]
-          record = json.loads((reuse_dir / "record.json").read_text())
-          if record.get("build_input_hash") != want:
-              raise SystemExit(f"Record is for {record.get('build_input_hash')}, not {want}")
-          if record.get("python_tag") != tag:
-              raise SystemExit(f"Main wheel is {record.get('python_tag')}, not {tag}")
-          # The code generators read the whole target list: the last target
-          # picks the tuning tables (chip_info.get_gfx) and some targets add
-          # instances or flags. So the main wheel must target the same list,
-          # except that main also builds gfx942, which only adds gfx942 code.
-          built = record.get("gpu_archs") or []
-          extra = [a for a in built if a not in archs]
-          if [a for a in built if a in archs] != archs or set(extra) - {"gfx942"} or built[-1] != archs[-1]:
-              raise SystemExit(f"Main wheel targets {built}, this build {archs}")
-          url, name, sha = record["wheel_url"], record["wheel_name"], record["wheel_sha256"]
-          if (
-              not re.fullmatch(r"amd_aiter-[A-Za-z0-9_.+-]+\.whl", name)
-              or url != f"{index}/{quote(name, safe='')}"
-              or not re.fullmatch(r"[0-9a-f]{64}", sha)
-          ):
-              raise SystemExit(f"Unexpected record: {record}")
-          print(f"Main wheel {name} from {record.get('commit')}")
-
-          wheel = reuse_dir / name
-          for attempt in range(3):
-              try:
-                  with urlopen(url, timeout=600) as r, open(wheel, "wb") as f:
-                      shutil.copyfileobj(r, f, 1 << 20)
-                  break
-              except OSError as e:
-                  print(f"Download attempt {attempt + 1} failed: {e}")
-                  if attempt == 2:
-                      raise
-                  time.sleep(10)
-          digest = hashlib.sha256()
-          with open(wheel, "rb") as f:
-              for chunk in iter(lambda: f.read(1 << 20), b""):
-                  digest.update(chunk)
-          if digest.hexdigest() != sha:
-              raise SystemExit(f"{name}: SHA-256 {digest.hexdigest()} != {sha}")
-
-          with zipfile.ZipFile(wheel) as zf:
-              kernels = [n for n in zf.namelist() if re.fullmatch(r"aiter/jit/[^/]+\.so", n)]
-              if len(kernels) < 10:
-                  raise SystemExit(f"{name} carries only {len(kernels)} compiled modules")
-              for n in kernels:
-                  with zf.open(n) as src, open(reuse_dir / "so" / Path(n).name, "wb") as dst:
-                      shutil.copyfileobj(src, dst, 1 << 20)
-          (reuse_dir / "commit").write_text(str(record.get("commit")))
-          print(f"Extracted {len(kernels)} compiled modules from {name}")
-          PY
-
-          # Only the compiled modules: no FlyDSL cache or Python of the main wheel.
-          cp "${reuse_dir}"/so/*.so aiter/jit/
-          (cd "${reuse_dir}/so" && ls -1 -- *.so) > .aiter-reused-kernels.txt
-          wheel_commit="$(cat "${reuse_dir}/commit")"
-          done=1
-          echo "reused=true" >> "$GITHUB_OUTPUT"
-          {
-            echo "## Aiter wheel"
-            echo
-            echo "Reused $(wc -l < .aiter-reused-kernels.txt) compiled modules of the main wheel built at ${wheel_commit}"
-            echo "from the same build inputs (${BUILD_INPUT_HASH}); the prebuild is skipped."
-            echo "To build from source, add the ci:full-build label, then push a commit."
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/aiter_reuse_main_wheel.py
 
       - name: Build Aiter wheel in base container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -538,23 +439,29 @@ jobs:
           DOCKER_IMAGE: ${{ matrix.docker_image }}
           GPU_ARCHS: ${{ env.GPU_ARCH_LIST }}
           WORKSPACE: ${{ github.workspace }}
-          IMAGE_ID: ${{ steps.build_inputs.outputs.image_id }}
+          IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
+          BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
+          CONTAINER: ${{ steps.build_container.outputs.container }}
           # 0 when the compiled modules were taken from a main wheel: package only.
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
-          docker run --rm --pull=never \
-            --network=host \
+          skip_build_deps=0
+          if [ -f .aiter-build-deps-ready ]; then
+            skip_build_deps=1
+          fi
+          docker exec \
             -e AITER_PREBUILD_MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
             -e AITER_CI_PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}" \
+            -e AITER_CI_SKIP_BUILD_DEPS="${skip_build_deps}" \
             -e AITER_CI_IMAGE="${DOCKER_IMAGE}" \
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
-            -e AITER_CI_AUDIT_READS=1 \
+            -e AITER_CI_CHECK_CODEGEN="${BUILD_INPUT_HASH:+1}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
-            -v "${WORKSPACE}:/workspace" \
+            -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
-            "${DOCKER_IMAGE}" \
+            "${CONTAINER}" \
             bash -lc '
               git config --global --add safe.directory /workspace &&
               bash .github/scripts/aiter_wheel_build.sh
@@ -691,14 +598,17 @@ jobs:
           if reused:
               print("The build container matches the hashed one.")
               raise SystemExit(0)
-          # The full build logged the repository files it read; all must be
-          # hashed (aiter_build_input_hash.py --check-reads).
-          if not Path(".aiter-build-reads.ok").is_file():
-              log = Path(".aiter-build-reads.txt")
-              detail = log.read_text().strip() if log.is_file() else "no read log"
+          if os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["GITHUB_REF"] != "refs/heads/main":
+              print("Only main records its build inputs.")
+              raise SystemExit(0)
+          # aiter_wheel_build.sh compared the full build with the digest and
+          # the hashed paths.
+          if not Path(".aiter-codegen.ok").is_file():
+              log = Path(".aiter-codegen.txt")
+              detail = log.read_text().strip() if log.is_file() else "the check did not run"
               print(
-                  "::warning::The build read files that are not build inputs, or the"
-                  " read log is missing. Not recording this wheel's build inputs."
+                  "::warning::Not verified that the full build compiled what the"
+                  " build-input hash covers. Not recording this wheel's build inputs."
               )
               print(detail)
               raise SystemExit(0)
@@ -714,6 +624,7 @@ jobs:
               # In GPU_ARCHS order: the code generators use the last one.
               "gpu_archs": [a for a in os.environ["GPU_ARCHS"].split(";") if a],
               "wheel_name": os.path.basename(wheel),
+              "codegen": inputs["codegen"],
               "env": inputs["env"],
           }
           out = Path("aiter_build_record")
@@ -732,6 +643,20 @@ jobs:
           mkdir -p aiter_wheels
           cp dist/*.whl aiter_wheels/
           ls -lh aiter_wheels
+
+      - name: Normalize pip cache permissions
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        run: |
+          docker exec "${{ steps.build_container.outputs.container }}" \
+            bash -lc 'chmod -R a+rwX /root/.cache/pip || true' || true
+
+      - name: Save pip cache
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/aiter-pip-cache
+          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
 
       - name: Save Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -778,6 +703,18 @@ jobs:
           s3-public: ${{ env.AITER_CI_S3_PUBLIC }}
           retention-days: "14"
 
+      # Full PR builds run the same checks as main, so a mismatch shows before
+      # merging. This comes last: the wheel was built from source and is good,
+      # so it is cached and uploaded first.
+      - name: Check the full build against the build inputs
+        if: ${{ matrix.build_enabled && github.event_name == 'pull_request' && env.AITER_WHEEL_REUSE == 'true' && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.reuse.outputs.reused != 'true' && steps.build_inputs.outputs.hash != '' }}
+        run: |
+          if [ ! -f .aiter-codegen.ok ]; then
+            cat .aiter-codegen.txt 2> /dev/null || echo "The check did not run: see the build log."
+            echo "::error::The full build does not match its build-input hash. If this PR did not cause it, re-run the job: it takes the cached wheel. The ci:full-build label turns this check off."
+            exit 1
+          fi
+
       - name: Drop registry credentials
         if: always()
         run: |
@@ -785,6 +722,10 @@ jobs:
           # written by the "Docker login" step so they do not outlive this job
           # (SEC-00837 / ROCM-26712).
           docker logout || true
+
+      - name: Cleanup Aiter build container
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        run: docker rm -f "${{ steps.build_container.outputs.container }}" || true
 
   upload_s3_manifest:
     if: ${{ always() && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && needs.build_aiter_wheels.result == 'success' }}
@@ -896,6 +837,7 @@ jobs:
                       rec.update(wheel_url=whl_url, wheel_sha256=sha.hexdigest())
                       wheels_by_tag[tag]["build_input_hash"] = rec["build_input_hash"]
                       wheels_by_tag[tag]["wheel_sha256"] = rec["wheel_sha256"]
+                      wheels_by_tag[tag]["build_input_record"] = rec
                       with open(f"build-inputs-out/{rec['build_input_hash']}.json", "w") as f:
                           json.dump(rec, f, indent=2)
                           f.write("\n")
@@ -1564,14 +1506,20 @@ jobs:
       - name: Tests
         timeout-minutes: 120
         env:
+          CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
               && 'true' || 'false' }}
         run: |
           set -ex
+          iteration_env=()
+          if [[ -n "$CI_AITER_TEST_ITERS" ]]; then
+              iteration_env=(-e CI_AITER_TEST_ITERS)
+          fi
           docker exec \
           -w /workspace \
+          "${iteration_env[@]}" \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"

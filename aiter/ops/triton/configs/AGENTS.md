@@ -111,7 +111,15 @@ Attention and GMM kernels read their `DEFAULT.json` with
 `resolve_config_dir()` and `load_config_json()` directly. A GMM variant can
 have a `"dispatch"` list of rules
 (`{"config", "min_K", "min_N", "min_avg_rows_per_group"}`). The first rule
-that matches selects the config.
+that matches selects the config. The gated delta rule
+`chunk_fwd_kernel_o_opt_vk` entry has a `"dispatch"` list of exact-shape rules
+(`{"H", "Hg", "K", "V", "BT", "min_programs", "config"}`), read once at the
+first launch. With autotuning off, a launch whose shape
+equals a rule uses its `config` (`BK`, `BV`, `num_warps`, `num_stages`) and
+skips the autotuner, unless it has fewer than `min_programs` (optional) tile
+programs (`NT * B * H`). Other launches keep the autotuned kernel. With
+`GATED_DELTA_RULE_TRITON_AUTOTUNE=1` the rule configs are only extra autotune
+candidates.
 
 - `resolve_config_dir(op, config_name, backend="triton", arch=None, cu_num=DEVICE_CU_NUM)`
   builds the folder path: the `<cu_num>cu/` tree of the device's CU count
@@ -222,6 +230,7 @@ there is no file. Do not change the returned dict.
 | `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
 | `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps` |
 | `MOE-MXFP4-BI` | `gluon` | one key per kernel: `block_m`, `route`, `gemm`, `gu_bm<block_m>`, `w2_bm<block_m>`, `combine`, `tree8` | `block_n`, `block_k`, `num_buffers`, `n_first`, `w_swz`, `mma_k`, `zero_rows`, `num_warps`, `num_stages` and the kernel's tile sizes (`bh`, `br`, `bn`, `bs`, `blk`); `block_m`: `block_m_small`, `block_m_large`, `rows_small`, `token_block` |
+| `MOE-LORA` | `triton` | one key per kernel: `expand`, `shrink` | `BLOCK_SIZE_N` (`expand`) or `BLOCK_SIZE_K` (`shrink`), `num_warps`, `num_stages`, `waves_per_eu` |
 
 - `block_m` is the key. Do not put `BLOCK_SIZE_M` or `block_m` in an entry.
 - `<bucket>` comes from `m2bucket()`: `tiny` (M ≤ 8), `small` (M ≤ 32),
