@@ -1,0 +1,108 @@
+name: sccache prebuild experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build mode to run.
+        required: true
+        default: sccache
+        type: choice
+        options:
+          - baseline
+          - sccache
+      gpu_archs:
+        description: GPU_ARCHS passed to setup.py.
+        required: true
+        default: gfx950
+        type: choice
+        options:
+          - gfx950
+          - gfx942;gfx950
+      max_jobs:
+        description: MAX_JOBS passed to setup.py.
+        required: true
+        default: "64"
+
+permissions:
+  contents: read
+
+jobs:
+  prebuild:
+    name: ${{ inputs.mode }} / ${{ inputs.gpu_archs }}
+    runs-on: build-only-aiter
+    timeout-minutes: 180
+    env:
+      DOCKER_IMAGE: rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
+      MODE: ${{ inputs.mode }}
+      GPU_ARCHS: ${{ inputs.gpu_archs }}
+      MAX_JOBS: ${{ inputs.max_jobs }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sync submodules
+        run: |
+          set -euo pipefail
+          git submodule sync
+          git submodule update --init --recursive --depth 1 --jobs 4
+
+      - name: Pull Aiter build image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
+      - name: Run experimental prebuild
+        run: |
+          set -euo pipefail
+          use_sccache=0
+          if [ "${MODE}" = "sccache" ]; then
+            use_sccache=1
+          fi
+          docker run --rm --pull=never \
+            --network=host \
+            -e MODE="${MODE}" \
+            -e AITER_USE_SCCACHE="${use_sccache}" \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache-experiment \
+            -e GPU_ARCHS="${GPU_ARCHS}" \
+            -e MAX_JOBS="${MAX_JOBS}" \
+            -e PREBUILD_KERNELS=1 \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -w /workspace \
+            "${DOCKER_IMAGE}" \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory /workspace
+              bash .github/scripts/aiter_wheel_build_deps.sh
+              if [ "${AITER_USE_SCCACHE}" = 1 ]; then
+                . .github/scripts/sccache_prebuild_experiment_env.sh
+              fi
+              rm -rf dist build aiter_meta ./*.egg-info
+              set +e
+              python setup.py bdist_wheel 2>&1 | tee "sccache-prebuild-${MODE}.log"
+              status=${PIPESTATUS[0]}
+              set -e
+              if [ "${AITER_USE_SCCACHE}" = 1 ]; then
+                {
+                  echo
+                  echo "=== sccache stats ==="
+                  "${SCCACHE}" --show-stats || true
+                  "${SCCACHE}" --stop-server >/dev/null 2>&1 || true
+                } | tee -a "sccache-prebuild-${MODE}.log"
+              fi
+              find aiter/jit/build -name "*.cuda.o" | wc -l | tee -a "sccache-prebuild-${MODE}.log" || true
+              exit "${status}"
+            '
+
+      - name: Upload experiment log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sccache-prebuild-experiment-${{ inputs.mode }}-${{ inputs.gpu_archs }}
+          path: |
+            sccache-prebuild-*.log
+            .aiter-sccache-experiment/sccache-error.log
+          if-no-files-found: ignore
+          retention-days: 14
