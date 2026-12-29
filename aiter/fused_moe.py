@@ -468,6 +468,11 @@ def fused_moe(
 ):
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
 
+    On gfx950, AITER_FLYDSL_IOD_PLACE=1 opts native Kimi SiTUv2 A8W4
+    into lazy FlyDSL placement. Warm up before graph capture. This caches
+    private packed copies of W1, W2 and W1 scale; the original tensors
+    remain usable by other backends. See aiter.ops.flydsl.moe_iod.
+
     ``deterministic=True`` gives bitwise the same output for a token whatever the
     batch it is in, and from run to run. It has kernels for two weight schemes,
     each on one architecture, and a call it cannot run raises
@@ -1186,6 +1191,7 @@ def fused_moe_(
         deterministic=deterministic,
         w1_global_scale=w1_global_scale,
         w2_global_scale=w2_global_scale,
+        _auto_iod=os.getenv("AITER_FLYDSL_IOD_PLACE") == "1",
     )
 
 
@@ -1270,6 +1276,7 @@ def _fused_moe_impl(
     w2_global_scale: torch.Tensor | None = None,
     *,
     _q_dtype_a: torch.dtype | None = None,
+    _auto_iod: bool = False,
     _metadata_transform: Callable | None = None,
     _metadata_config_file: str | None = None,
     _stage1_extra_args: dict | None = None,
@@ -2344,6 +2351,33 @@ def _fused_moe_impl(
             kernel_bench_callable.append(("stage1", _stage1_call))
         return _return_output(_stage1_call(), output)
     else:
+        # Only substitute weights after final backend selection. In particular
+        # an OPUS fallback must never see a packed FlyDSL weight.
+        if (
+            _auto_iod
+            and activation == ActivationType.Situv2
+            and quant_type == QuantType.per_1x32
+            and q_dtype_a == dtypes.fp8
+            and q_dtype_w == dtypes.fp4x2
+            and dtype == hidden_states.dtype == dtypes.bf16
+            and gate_mode == GateMode.INTERLEAVE
+            and isShuffled
+            and isG1U1
+            and topk == 16
+            and 16 <= M <= 1024
+            and not (hidden_pad or intermediate_pad or doweight_stage1 or deterministic)
+            and bias1 is None
+            and bias2 is None
+            and stage2_scatter is None
+            and getattr(metadata.stage1, "func", None)
+            in (_flydsl_stage1_wrapper, _mxfp4_a4w4_stage1_fw)
+            and stage2_func in (_flydsl_v2_stage2_wrapper, _mxfp4_a4w4_stage2_fw)
+        ):
+            from aiter.ops.flydsl.moe_iod import maybe_place_kimi
+
+            w1, w2, w1_scale = maybe_place_kimi(
+                w1, w2, w1_scale, w2_scale, metadata, expert_mask is not None
+            )
         ret = fused_moe_2stages(
             hidden_states,
             w1,

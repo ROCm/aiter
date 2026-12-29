@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from functools import cache, partial
 import os
 import warnings
+import weakref
 
 RUN = 8192
 PAGE = 2 << 20
@@ -397,6 +398,119 @@ class PlacedMoEWeight:
         ):
             raise ValueError("incompatible or relocated IOD MoE weight")
         return w, self.blocks
+
+
+# Do not put the cache on a tensor: that would serialize the device-specific
+# layout in a checkpoint. Tensor equality is elementwise, so key by identity
+# and verify the weak references before reuse (including after id recycling).
+_kimi_cache = {}
+
+
+def _aligned_copy(t):
+    """The caching allocator may hand out a slice not aligned to an IOD pair."""
+    import torch
+
+    alignment = 2 * RUN
+    buf = torch.empty(t.nbytes + alignment - 1, dtype=torch.uint8, device=t.device)
+    offset = -buf.data_ptr() % alignment
+    return buf.narrow(0, offset, t.nbytes).view(t.dtype).view_as(t).copy_(t)
+
+
+def _pack_copy(t, stage, scale=None):
+    # Noise can invalidate a phase vote. A declined probe is non-destructive,
+    # so repeat calibration on the same addresses, never a timed dispatch.
+    raw = _aligned_copy(t)
+    for _ in range(3):
+        result = pack_moe_weight_(raw, stage=stage, tile_n=128 * stage, scale=scale)
+        if isinstance(result, PlacedMoEWeight):
+            return result
+    return None
+
+
+def _cached_kimi_pair(w1, w2, scale):
+    import torch
+
+    sources = (w1, w2, scale)
+    # Inference tensors have no mutation counter. Use explicit packing for
+    # those, rather than risk silently serving an old copy after an update.
+    if any(t.is_inference() for t in sources):
+        return None
+    key = tuple(map(id, sources))
+    versions = tuple((t.data_ptr(), t._version) for t in sources)
+    stream = torch.cuda.current_stream(w1.device)
+    entry = _kimi_cache.get(key)
+    if entry is not None:
+        refs, previous, pair, owner, ready = entry
+        if previous == versions and all(r() is t for r, t in zip(refs, sources)):
+            if stream == owner:
+                return pair
+            stream.wait_event(ready)
+            for buf in (
+                pair[0].weight,
+                pair[0].blocks,
+                pair[1].weight,
+                pair[1].blocks,
+                pair[2],
+            ):
+                buf.record_stream(stream)
+            return pair
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    def release(ref):
+        current = _kimi_cache.get(key)
+        if current is not None and any(r is ref for r in current[0]):
+            _kimi_cache.pop(key, None)
+
+    # Pack into private allocations. A failed second probe must not leave
+    # a partially converted first projection visible to the caller.
+    packed_scale = _aligned_copy(scale)
+    first = _pack_copy(w1, 1, packed_scale)
+    if first is None:
+        return None
+    second = _pack_copy(w2, 2)
+    if second is None:
+        return None
+    pair = (first, second, packed_scale)
+    refs = tuple(weakref.ref(t, release) for t in sources)
+    _kimi_cache[key] = refs, versions, pair, stream, stream.record_event()
+    return pair
+
+
+def maybe_place_kimi(w1, w2, s1, s2, metadata, ep):
+    """Opt-in native Kimi pair, or the unmodified public fused_moe operands."""
+    import torch
+
+    plain = (w1, w2, s1)
+    e, k = (112, 3072) if ep else (896, 384)
+    kw = getattr(metadata.stage2, "keywords", None) or {}
+    name = kw.get("kernelName2") or kw.get("kernelName", "")
+    if (
+        w1.shape != (e, 2 * k, 1792)
+        or w2.shape != (e, 3584, k // 2)
+        or w1.dtype != w2.dtype
+        or not getattr(w1, "gate_up_interleave", False)
+        or not getattr(w2, "is_shuffled", False)
+        or s1 is None
+        or s2 is None
+        or s1.element_size() != 1
+        or s2.element_size() != 1
+        or s1.numel() != e * 2 * k * 112
+        or not all(
+            t.device == w1.device and t.is_contiguous() for t in (w1, w2, s1, s2)
+        )
+        or not name.startswith("flydsl_moe2_layout_afp8_wfp4_bf16_")
+        or "_atomic" not in name
+        or not w1.is_cuda
+        or not torch.version.hip
+        or os.getenv("AITER_FLYDSL_IOD_RUNTIME_XCC", "1") != "1"
+        or not torch.cuda.get_device_properties(w1.device).gcnArchName.startswith(
+            "gfx950"
+        )
+    ):
+        return plain
+    with torch.cuda.device(w1.device):
+        return _cached_kimi_pair(w1, w2, s1) or plain
 
 
 def fused_moe_iod(

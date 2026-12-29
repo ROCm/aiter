@@ -10,6 +10,12 @@ import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 
+if __name__ == "__main__" and "--iod-bw" in sys.argv:
+    from flydsl_tests.bench_kimi_iod_bw import profile_2stage
+
+    profile_2stage()
+    sys.exit(0)
+
 import pandas as pd
 import torch
 import torch.nn.functional as F
@@ -701,15 +707,13 @@ def test_fmoe(
         "gate_mode": gateMode,
     }
 
-    if kernel_bench:
-        # Kernel-bench: time the stage1 / stage2 kernels in isolation. One eager
-        # fused_moe call populates the per-stage launch callables (via the opt-in
-        # kernel_bench_callable hook) and yields a correct output; then loop each
-        # captured kernel launch alone (excludes input prep / quant / sorting).
-        kernel_bench_callable = []
-        aiter.fused_moe.kernel_bench_callable = kernel_bench_callable
+    def capture_stages():
+        # One eager public call supplies both the output and the launches.
+        calls = []
+        previous = aiter.fused_moe.kernel_bench_callable
+        aiter.fused_moe.kernel_bench_callable = calls
         try:
-            out2_ck = fused_moe(
+            result = fused_moe(
                 input,
                 w1_qt_aiter,
                 w2_qt_aiter,
@@ -718,7 +722,35 @@ def test_fmoe(
                 **_fused_moe_kwargs,
             )
         finally:
-            aiter.fused_moe.kernel_bench_callable = None
+            aiter.fused_moe.kernel_bench_callable = previous
+        return result, calls
+
+    if args.iod_worker and kernel_bench:
+        from flydsl_tests.bench_kimi_iod_bw import measure_2stage, check_ordered
+
+        # Isolated atomic stage2 calls reuse the original destination.
+        # Save the eager outputs before profiling either set of launches.
+        with override_env("AITER_FLYDSL_IOD_PLACE", "0"):
+            stock, stock_calls = capture_stages()
+            stock = stock.clone()
+        out2_ck, iod_calls = capture_stages()
+        out2_ck = out2_ck.clone()
+        _, cached_calls = capture_stages()
+        for stage in (1, 2):
+            name = f"stage{stage}"
+            if (
+                dict(cached_calls)[name].args[stage]
+                is not dict(iod_calls)[name].args[stage]
+            ):
+                raise RuntimeError(
+                    f"{name}: IOD weight was not reused on the next call"
+                )
+        measure_2stage(stock_calls, "stock", token, args.iod_worker)
+        measure_2stage(iod_calls, "iod", token, args.iod_worker)
+        check_ordered(input, topk_weights, topk_ids, stock_calls, iod_calls)
+        us2 = None  # Under counter collection, use only profiler dispatch times.
+    elif kernel_bench:
+        out2_ck, kernel_bench_callable = capture_stages()
         kernel_us = {}
         for _name, _call in kernel_bench_callable:
             _, _us = run_perftest(_call, num_iters=20, num_warmup=3)
@@ -743,23 +775,24 @@ def test_fmoe(
             "us_stage2": us2_stage,
         }
 
-    fmoe_launches = []
-    with (
-        _record_fmoe_g1u1_launches(fmoe_launches)
-        if expected_kernel1 is not None
-        else nullcontext()
-    ):
-        out2_ck, us2 = run_perftest(
-            fused_moe,
-            input,
-            w1_qt_aiter,
-            w2_qt_aiter,
-            topk_weights,
-            topk_ids,
-            num_iters=5,
-            num_warmup=2,
-            **_fused_moe_kwargs,
-        )
+    else:
+        fmoe_launches = []
+        with (
+            _record_fmoe_g1u1_launches(fmoe_launches)
+            if expected_kernel1 is not None
+            else nullcontext()
+        ):
+            out2_ck, us2 = run_perftest(
+                fused_moe,
+                input,
+                w1_qt_aiter,
+                w2_qt_aiter,
+                topk_weights,
+                topk_ids,
+                num_iters=5,
+                num_warmup=2,
+                **_fused_moe_kwargs,
+            )
     if per_element:
         ref64, bound64 = _mxfp4_layer_bound(
             input,
@@ -805,7 +838,11 @@ def test_fmoe(
     err = checkAllclose(
         out2_ref,
         out2_ck,
-        msg=f"ck_moe_2stages:{us2:>8.2f} us, {token*model_dim*inter_dim*3*topk*2/us2/1000/1000:>8.2f} tflops......(quant:{AQDType})",
+        msg=(
+            "IOD vs torch"
+            if us2 is None
+            else f"ck_moe_2stages:{us2:>8.2f} us, {token*model_dim*inter_dim*3*topk*2/us2/1000/1000:>8.2f} tflops......(quant:{AQDType})"
+        ),
         # MXFP4 intermediates quantized from fp32 sums accumulated in another
         # order land one fp4 step apart near rounding boundaries; that moves
         # 10-35% of outputs by > 0.01 with the result unchanged (logits_diff
@@ -846,6 +883,12 @@ def test_fmoe(
             f"accuracy check failed (non-strict): err={err}, logits_diff={logits_diff}"
         )
 
+    if args.iod_worker and kernel_bench:
+        stock_err = checkAllclose(out2_ref, stock, msg="stock vs torch")
+        stock_diff = float(calc_diff(out2_ref, stock))
+        assert torch.isfinite(stock).all() and (stock_err == 0 or stock_diff <= 0.01)
+        print(f"torch logits_diff: stock={stock_diff:.8g} iod={float(logits_diff):.8g}")
+        return {"stock_logits_diff": stock_diff, "logits_diff": float(logits_diff)}
     return {"us": us2, "logits_diff": float(logits_diff)}
 
 
@@ -1045,6 +1088,18 @@ parser.add_argument(
     "Default None uses the kernel default (25.0).",
 )
 parser.add_argument(
+    "--case-only",
+    action="store_true",
+    help="Run only explicit -q CLI cases; skip unrelated regression suites.",
+)
+parser.add_argument(
+    "--iod-bw",
+    action="store_true",
+    help="Profile native Kimi TP8 (128 tokens) via rocprofv3; see --iod-bw --help.",
+)
+parser.add_argument("--iod-worker", type=int, help=argparse.SUPPRESS)
+parser.add_argument("--iod-seed", type=int, default=2399, help=argparse.SUPPRESS)
+parser.add_argument(
     "--kernel",
     action="store_true",
     help="""Time the stage1 / stage2 kernels in isolation (loop each launch
@@ -1063,6 +1118,13 @@ parser.add_argument(
 )
 
 args = parser.parse_args()
+if args.case_only and (
+    args.quant is None
+    or args.no_legacy
+    or args.bm16_scale_boundary
+    or args.padded_stage1
+):
+    parser.error("--case-only requires -q and the CLI shape sweep")
 
 ci_profile = os.environ.get("AITER_MOE_2STAGE_CI_PROFILE", "default").lower()
 if ci_profile == "standard":
@@ -4503,8 +4565,11 @@ def _iter_with_env(case_iter, **env_overrides):
 
 
 _case_iters = []
-test_route_workspace_token_capacity()
-if args.bm16_scale_boundary:
+if not args.case_only:
+    test_route_workspace_token_capacity()
+if args.case_only:
+    _case_iters.append(_iter_legacy_cases())
+elif args.bm16_scale_boundary:
     test_bm16_tiled_scale_boundary()
 elif args.padded_stage1:
     test_padded_stage1_regression()
@@ -4592,6 +4657,8 @@ seen = 0
 try:
     for kwargs, extras in case_iter:
         seen += 1
+        if args.iod_worker:
+            kwargs.update(strict_accuracy=True, seed=args.iod_seed)
         skip_reason = _moe_2stage_skip_reason(kwargs)
         if skip_reason is not None:
             aiter.logger.warning(
@@ -4656,5 +4723,7 @@ aiter.logger.info(
     seen - len(df),
 )
 df = pd.DataFrame(df)
+if args.iod_worker and len(df) != 1:
+    raise RuntimeError("expected one completed Kimi IOD reference check")
 df_md = df.to_markdown(index=False)
 aiter.logger.info("moe_2stage summary (markdown):\n%s", df_md)

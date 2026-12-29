@@ -16,6 +16,81 @@ iod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(iod)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_auto_cache(monkeypatch):
+    """The public API never destructively packs tensors owned by its caller."""
+    import gc
+
+    attempts = []
+
+    def pack(weight, *, stage, tile_n, scale=None):
+        attempts.append(stage)
+        weight.add_(stage)
+        if scale is not None:
+            scale.add_(1)
+        return iod.PlacedMoEWeight(
+            weight,
+            torch.zeros_like(weight),
+            weight.data_ptr(),
+            weight.shape,
+            stage,
+            "interleave",
+            "fp4",
+            tile_n,
+            iod.RUNTIME_XCC,
+        )
+
+    monkeypatch.setattr(iod, "pack_moe_weight_", pack)
+    w1, w2, scale = [torch.zeros(8, device="cuda") for _ in range(3)]
+    key = tuple(map(id, (w1, w2, scale)))
+    pair = iod._cached_kimi_pair(w1, w2, scale)
+    assert all(not t.any() for t in (w1, w2, scale))
+    with torch.cuda.stream(torch.cuda.Stream()):
+        assert iod._cached_kimi_pair(w1, w2, scale) is pair
+        assert pair[1].weight.eq(2).all()
+    assert attempts == [1, 2]
+    scale.add_(1)
+    assert iod._cached_kimi_pair(w1, w2, scale)[2].eq(2).all()
+    w2.fill_(3)
+    assert iod._cached_kimi_pair(w1, w2, scale)[1].weight.eq(5).all()
+    assert attempts == [1, 2] * 3
+    assert key in iod._kimi_cache
+    del w1
+    gc.collect()
+    assert key not in iod._kimi_cache
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_auto_cache_declined_w2(monkeypatch):
+    probes = []
+
+    def pack(weight, *, stage, tile_n, scale=None):
+        if stage == 2:
+            probes.append(weight.data_ptr())
+            return weight
+        weight.fill_(1)
+        scale.fill_(1)
+        return iod.PlacedMoEWeight(
+            weight,
+            torch.zeros_like(weight),
+            weight.data_ptr(),
+            weight.shape,
+            stage,
+            "interleave",
+            "fp4",
+            tile_n,
+            iod.RUNTIME_XCC,
+        )
+
+    monkeypatch.setattr(iod, "pack_moe_weight_", pack)
+    w1, w2, scale = [torch.zeros(8, device="cuda") for _ in range(3)]
+    assert iod._cached_kimi_pair(w1, w2, scale) is None
+    assert len(probes) == 3 and len(set(probes)) == 1
+    assert probes[0] % (2 * iod.RUN) == 0
+    assert tuple(map(id, (w1, w2, scale))) not in iod._kimi_cache
+    assert all(not t.any() for t in (w1, w2, scale))
+
+
 @pytest.mark.parametrize(
     "rows,cols,tile",
     [
