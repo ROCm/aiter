@@ -3514,14 +3514,14 @@ __global__ void fused_qk_rope_concat_and_cache_mla_seg_kernel(
           float f32_y = static_cast<float>(y);
           float f32_cos = static_cast<float>(cos);
           float f32_sin = static_cast<float>(sin);
+          float q_rot_x, q_rot_y;
+          rope_rotate<is_neox>(f32_x, f32_y, f32_cos, f32_sin, q_rot_x, q_rot_y);
           if constexpr (std::is_same_v<query_t, opus::fp8_t>) {
-              q_out_rope[x_index] = opus::cast<opus::fp8_t>(
-                      (f32_x * f32_cos - f32_y * f32_sin) * inverted_qscale);
-              q_out_rope[y_index] = opus::cast<opus::fp8_t>(
-                      (f32_y * f32_cos + f32_x * f32_sin) * inverted_qscale);
+              q_out_rope[x_index] = opus::cast<opus::fp8_t>(q_rot_x * inverted_qscale);
+              q_out_rope[y_index] = opus::cast<opus::fp8_t>(q_rot_y * inverted_qscale);
           } else {
-              q_out_rope[x_index] = static_cast<query_t>(f32_x * f32_cos - f32_y * f32_sin);
-              q_out_rope[y_index] = static_cast<query_t>(f32_y * f32_cos + f32_x * f32_sin);
+              q_out_rope[x_index] = static_cast<query_t>(q_rot_x);
+              q_out_rope[y_index] = static_cast<query_t>(q_rot_y);
           }
       }
 
