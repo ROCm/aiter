@@ -305,6 +305,44 @@ jobs:
           fi
           echo "CK commit: $(git -C 3rdparty/composable_kernel rev-parse HEAD)"
 
+      - name: Decide sccache policy
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        id: sccache
+        run: |
+          set -euo pipefail
+          restore=false
+          compile=false
+          save=false
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            restore=true
+            compile=true
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            # Main still does a cold full compile: it does not restore sccache,
+            # but it seeds a cache that PRs can restore.
+            compile=true
+            save=true
+          fi
+          {
+            echo "restore=${restore}"
+            echo "compile=${compile}"
+            echo "save=${save}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "sccache restore=${restore} compile=${compile} save=${save}"
+
+      - name: Restore sccache
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.restore == 'true' }}
+        id: restore_sccache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
+        with:
+          path: .aiter-sccache/cache
+          key: ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-
+            ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-
+
       - name: Docker login
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
         env:
@@ -391,9 +429,15 @@ jobs:
         run: |
           set -euo pipefail
           rm -f .aiter-build-env.json .aiter-build-env.build.json .aiter-build-input.json .aiter-build-input.hash .aiter-codegen.json
+          use_sccache=0
+          if [ "${{ steps.sccache.outputs.compile }}" = "true" ]; then
+            use_sccache=1
+          fi
           docker exec \
             -e GPU_ARCHS="${GPU_ARCH_LIST}" \
             -e MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}" \
+            -e AITER_USE_SCCACHE="${use_sccache}" \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
             "${CONTAINER}" \
@@ -403,6 +447,9 @@ jobs:
               git config --global --add safe.directory "*"
               bash .github/scripts/aiter_wheel_build_deps.sh > /tmp/deps.log 2>&1 || { cat /tmp/deps.log; exit 1; }
               touch .aiter-build-deps-ready
+              if [ "${AITER_USE_SCCACHE:-0}" = 1 ]; then
+                AITER_SCCACHE_CONFIG_ONLY=1 . .github/scripts/aiter_sccache_env.sh
+              fi
               python3 .github/scripts/aiter_build_env.py --image "$1" --image-id "$2" --out .aiter-build-env.json
               python3 .github/scripts/aiter_codegen_digest.py --out .aiter-codegen.json 2> /tmp/codegen.log || { tail -n 50 /tmp/codegen.log; exit 1; }
               python3 .github/scripts/aiter_build_input_hash.py --env .aiter-build-env.json --codegen .aiter-codegen.json --out .aiter-build-input.json > .aiter-build-input.hash
@@ -446,6 +493,13 @@ jobs:
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
+          use_sccache=0
+          if [ "${{ steps.sccache.outputs.compile }}" = "true" ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
+            use_sccache=1
+          fi
+          if [ "${{ steps.sccache.outputs.restore }}" != "true" ] && [ "${use_sccache}" = 1 ]; then
+            rm -rf .aiter-sccache/cache
+          fi
           skip_build_deps=0
           if [ -f .aiter-build-deps-ready ]; then
             skip_build_deps=1
@@ -458,6 +512,8 @@ jobs:
             -e AITER_CI_IMAGE_ID="${IMAGE_ID}" \
             -e AITER_CI_CHECK_CODEGEN="${BUILD_INPUT_HASH:+1}" \
             -e GPU_ARCHS="${GPU_ARCHS}" \
+            -e AITER_USE_SCCACHE="${use_sccache}" \
+            -e AITER_SCCACHE_ROOT=/workspace/.aiter-sccache \
             -e AITER_RUNNER_NAME="${RUNNER_NAME:-unknown}" \
             -e PIP_CACHE_DIR=/root/.cache/pip \
             -w /workspace \
@@ -643,6 +699,27 @@ jobs:
           mkdir -p aiter_wheels
           cp dist/*.whl aiter_wheels/
           ls -lh aiter_wheels
+
+      - name: Inspect sccache before save
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.save == 'true' }}
+        run: |
+          set -euo pipefail
+          if [ ! -d .aiter-sccache ]; then
+            echo "No .aiter-sccache directory was created."
+            exit 0
+          fi
+          du -sh .aiter-sccache .aiter-sccache/cache 2>/dev/null || true
+          find .aiter-sccache -maxdepth 4 -printf '%M %u:%g %p\n' 2>/dev/null | head -300 || true
+          find .aiter-sccache ! -readable -print 2>/dev/null | head -100 || true
+          find .aiter-sccache \( -type s -o -type p \) -print 2>/dev/null || true
+
+      - name: Save sccache
+        if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.sccache.outputs.save == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .aiter-sccache/cache
+          key: ${{ runner.os }}-aiter-sccache-py${{ matrix.python_version }}-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}-${{ github.run_id }}
 
       - name: Normalize pip cache permissions
         if: ${{ always() && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
