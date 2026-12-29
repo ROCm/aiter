@@ -49,7 +49,17 @@ class MegaKernel:
     staged compact layout.
     Each has its own control block, so they share no protocol state."""
 
-    def __init__(self, config, res, device, layout="slots", variant=None, ctl=None):
+    def __init__(
+        self,
+        config,
+        res,
+        device,
+        layout="slots",
+        variant=None,
+        ctl=None,
+        *,
+        slots_workspace=None,
+    ):
         """``variant``: compact's (recv_lo, recv_hi, tile, CTAs per CU), one
         of compact_variants(config), or slots' (recv_lo, recv_hi, tile), one
         of slots_variants(config); ``ctl``: its arena control region."""
@@ -112,10 +122,14 @@ class MegaKernel:
         # writes may land as soon as every rank is past its construction barrier.
         arena.zero(self.regions[2])
         torch.cuda.synchronize(device)
-        self.a2 = torch.empty((rows, inter // 2), dtype=torch.uint8, device=device)
-        self.a2_scale = torch.empty(
-            (rows // rep2, inter // 32 * rep2), dtype=torch.uint8, device=device
-        )
+        scale_shape = (rows // rep2, inter // 32 * rep2)
+        if slots_workspace is None:
+            self.a2 = torch.empty((rows, inter // 2), dtype=torch.uint8, device=device)
+            self.a2_scale = torch.empty(scale_shape, dtype=torch.uint8, device=device)
+        else:
+            self.a2, scales = slots_workspace
+            # Same number of bytes, different WMMA row grouping per tile.
+            self.a2_scale = scales.view(scale_shape)
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
         if t.get("m31_decode"):
@@ -658,8 +672,18 @@ class SlotsMega(MegaKernel):
     ``variant``: a row of slots_variants(config), ``ctl`` its arena control
     region; the instance's first row by default."""
 
-    def __init__(self, config, res, device, variant=None, ctl=None):
-        super().__init__(config, res, device, layout="slots", variant=variant, ctl=ctl)
+    def __init__(
+        self, config, res, device, variant=None, ctl=None, *, slots_workspace=None
+    ):
+        super().__init__(
+            config,
+            res,
+            device,
+            layout="slots",
+            variant=variant,
+            ctl=ctl,
+            slots_workspace=slots_workspace,
+        )
 
 
 class CompactMega(MegaKernel):
@@ -734,7 +758,16 @@ class SlotsMegaSet(CompactMegaSet):
     kernels do."""
 
     def __init__(self, config, res, device):
-        self.variants = [
-            SlotsMega(config, res, device, v, slots_ctl_region(i))
-            for i, v in enumerate(slots_variants(config))
-        ]
+        # M3.1 decode splits the same slots capacity across up to four
+        # kernels. Only one runs per step on this arena. Its local GEMM1
+        # rewrites the active rows before GEMM2 reads them via g1_ready.
+        # Share only this scratch, keeping every control block independent.
+        self.variants = []
+        workspace = None
+        for i, v in enumerate(slots_variants(config)):
+            mk = SlotsMega(
+                config, res, device, v, slots_ctl_region(i), slots_workspace=workspace
+            )
+            self.variants.append(mk)
+            if i == 0 and mk.tile.get("m31_decode"):
+                workspace = (mk.a2, mk.a2_scale)

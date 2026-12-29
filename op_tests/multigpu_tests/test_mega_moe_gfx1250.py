@@ -706,6 +706,48 @@ def _check_m31_variants(ctx):
     check.settle()
 
 
+def _check_m31_workspace(ctx):
+    """Exercise the slots allocations without a peer arena or model weights."""
+    from unittest.mock import Mock, patch
+
+    from aiter import ActivationType
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import SlotsMegaSet
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import (
+        MegaMoEConfig,
+        MegaMoEGeometry,
+        MegaMoERecipe,
+    )
+
+    check = _Checks("M3.1 slots workspace")
+    recipe = MegaMoERecipe.from_legacy(
+        stage1_fused=True,
+        stage2_fused=True,
+        dispatch_wire="fp4",
+        combine_quant="none",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+    )
+    geo = MegaMoEGeometry(ctx.rank % 8, 8, 6144, 3072, 128, 4, 128)
+    cfg = MegaMoEConfig(recipe, geo)
+    with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="1"):
+        slots = SlotsMegaSet(cfg, Mock(), ctx.device)
+        other = SlotsMegaSet(cfg, Mock(), ctx.device)
+        variants = slots.variants
+        for name in ("a2", "a2_scale"):
+            ptrs = {getattr(v, name).data_ptr() for v in variants}
+            check(len(ptrs) == 1, f"duplicate {name}")
+            check(getattr(other, name).data_ptr() not in ptrs, f"cross-instance {name}")
+        check(len({v.ctl.data_ptr() for v in variants}) == 4, "shared local controls")
+        check(len({v.regions[2] for v in variants}) == 4, "shared peer controls")
+        for v in variants:
+            t = v.tile
+            rep = get_wmma_m_rep(t["tile_m"], t["tile_n2"], 1, 4, "gemm2")
+            check(v.a2.shape == (v.rows, 1536), "wrong FP4 capacity")
+            check(v.a2_scale.shape == (v.rows // rep, 96 * rep), "wrong scale view")
+    check.settle()
+
+
 CHECKS = (
     _check_pairings,
     _check_rejected_before_alloc,
@@ -718,6 +760,7 @@ CHECKS = (
     _check_m_tile,
     _check_vmm_bound,
     _check_m31_variants,
+    _check_m31_workspace,
 )
 
 
