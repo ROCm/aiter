@@ -3,8 +3,11 @@
 
 """Fused a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W) 2-stage MoE kernels.
 
-CDNA MFMA pipeline. bf16 A (no A-scale), W1/W2 upconverted to bf16 in-kernel,
-non-scaled ``MFMA(16,16,32,bf16)``:
+The gfx942 FP8 specializations use the private packed tensors from
+``prepare_mxfp4_moe``, per-row FNUZ activations and 16x16x32 FP8 MFMAs
+in both stages. See ``aiter.ops.flydsl.moe_mxfp4`` for the public API.
+
+The BF16 pipeline upconverts W1/W2 to BF16 in the kernel:
 
   - stage1 (:mod:`gemm1`): fused gate+up GEMM + SiLU/SiTUv2 -> bf16 intermediate
     ``[sorted_size, inter_dim]`` by sorted position (no requant/scale).
@@ -13,7 +16,7 @@ non-scaled ``MFMA(16,16,32,bf16)``:
 
 Reuses the standard sorting/cumsum/m_indices contract and the
 shuffle_weight+e8m0_shuffle W layout. Shared low-level helpers live in
-:mod:`gemm1` (imported by :mod:`gemm2`); host-side launch glue is defined below.
+:mod:`utils`; host-side launch glue is defined below.
 
 Launch args are raw device pointers (``fx.Int64``); tensors passed as
 ``.data_ptr()``.
@@ -225,6 +228,22 @@ def _launch_on_device(w_dtype: str, like: torch.Tensor, launch, *args) -> None:
         _run_compiled(launch, *args)
 
 
+def _non_default_a_dtype(a_dtype, fp8_subnormals, row_mode):
+    # Passed only when not bf16: an explicit a_dtype="bf16" would be a different
+    # functools.cache key from moe_kernels.py's calls and compile the kernel twice.
+    if row_mode not in ("sorted", "compact", "compact1", "compact4"):
+        raise ValueError(f"unknown row layout {row_mode!r}")
+    if a_dtype == "bf16":
+        if row_mode != "sorted":
+            raise ValueError("BF16 activations require sorted rows")
+        return {}
+    return {
+        "a_dtype": a_dtype,
+        "fp8_subnormals": fp8_subnormals,
+        "row_mode": row_mode,
+    }
+
+
 def flydsl_a16w4_gemm1(
     *,
     a_bf16,
@@ -257,6 +276,12 @@ def flydsl_a16w4_gemm1(
     w_layout="standard",
     activation_bf16=False,
     prefetch=1,
+    a_dtype="bf16",
+    fp8_subnormals=False,
+    row_mode="sorted",
+    a_scale=None,
+    w1_sref=None,
+    stream_tail=False,
     stream=None,
     fused_shared_w1=None,
     shared_inter_bf16=None,
@@ -304,9 +329,30 @@ def flydsl_a16w4_gemm1(
 
     ``bias`` (FP4 only): per-expert f32 ``[NE, 2*D_INTER]`` in logical order (gate
     columns, then up columns) for either ``w_layout``, added before the activation.
+
+    ``a_dtype="fp8"`` (gfx942, mxfp4 W, standard layout): ``a_bf16`` holds per-token
+    e4m3fnuz activations, ``a_scale`` their ``[n_tokens]`` f32 scales and ``w1_sref``
+    the ``[E, 2*D_INTER]`` u8 reference exponents of ``w1_scale_u8``
+    (from prepare_mxfp4_moe). The GEMM runs on FP8 MFMA.
+
+    stream_tail is an FP8 stage-1 hint for BM64. Use cache modifier 2
+    on short tail blocks, keeping the configured b_nt for full blocks.
+    In both stages, row_mode="sorted" uses the original padded block order.
+    "compact" stores the local expert in bits 0..9, the unpadded
+    row offset in bits 10..23 and the live row count minus one in
+    bits 24..29.
+    "compact1" and "compact4" use compact offsets, with at most one or
+    four tokens. W13 directly reads FP8 input with each K8 in
+    [0, 2, 4, 6, 1, 3, 5, 7] order. W2 quantizes in LDS.
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm1 only supports k_batch=1, got {k_batch}")
+    if a_dtype == "fp8" and (a_scale is None or w1_sref is None):
+        raise ValueError("a16w4 gemm1 a_dtype='fp8' needs a_scale and w1_sref")
+    if row_mode in ("compact1", "compact4") and (
+        n_tokens > (1 if row_mode == "compact1" else 4) or tile_m != 16 or prefetch != 1
+    ):
+        raise ValueError("invalid direct FP8 input shape or prefetch")
     if gate_mode != "separated":
         raise NotImplementedError(
             f"a16w4 gemm1 only supports gate_mode='separated', got {gate_mode!r}"
@@ -392,6 +438,8 @@ def flydsl_a16w4_gemm1(
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
         **_a16w4_compile_kwargs(w_dtype, a_bf16.device, bias is not None),
+        **_non_default_a_dtype(a_dtype, fp8_subnormals, row_mode),
+        **({"stream_tail": True} if stream_tail else {}),
     )
     max_m_blocks = int(sorted_expert_ids.numel())
     grid = gemm1_a16w4_grid(
@@ -421,6 +469,7 @@ def flydsl_a16w4_gemm1(
             sh_scale.data_ptr(),
             shared_inter_bf16.data_ptr(),
         )
+    _fp8_args = (a_scale.data_ptr(), w1_sref.data_ptr()) if a_dtype == "fp8" else ()
     _launch_on_device(
         w_dtype,
         a_bf16,
@@ -438,6 +487,7 @@ def flydsl_a16w4_gemm1(
         _lbeta,
         1.0 / _lbeta,
         float(swiglu_limit),
+        *_fp8_args,
         inter_sorted_bf16.data_ptr(),
         *shared_ptrs,
         *_bias_ptrs(bias),
@@ -474,6 +524,11 @@ def flydsl_a16w4_gemm2(
     persist=None,
     epilog="atomic",
     use_valid_token_count=False,
+    a_dtype="bf16",
+    fp8_subnormals=False,
+    row_mode="sorted",
+    a_scale=None,
+    w2_sref=None,
     stream=None,
     reuse_lds=None,
     shared_inter_bf16=None,
@@ -506,9 +561,32 @@ def flydsl_a16w4_gemm2(
 
     ``bias`` (FP4 only): per-expert f32 ``[NE, D_HIDDEN]``, added to the GEMM result
     before the routing weight.
+
+    ``a_dtype="fp8"`` (gfx942, mxfp4 W): ``inter_sorted_bf16`` holds the
+    intermediate quantized per row to e4m3fnuz, ``a_scale`` its
+    f32 row scales and ``w2_sref`` the ``[E, D_HIDDEN]`` u8 reference
+    exponents of ``w2_scale_u8``. With "compact1" or "compact4", pass
+    the BF16 intermediate and no a_scale for in-kernel quantization.
     """
     if k_batch != 1:
         raise NotImplementedError(f"a16w4 gemm2 only supports k_batch=1, got {k_batch}")
+    inline = row_mode in ("compact1", "compact4")
+    if a_dtype == "fp8" and (w2_sref is None or (a_scale is None and not inline)):
+        raise ValueError("missing W2 reference exponents or activation scales")
+    if inline:
+        if (
+            M_logical > (1 if row_mode == "compact1" else 4)
+            or D_INTER != 2304
+            or tile_m != 16
+            or a_scale is not None
+            or inter_sorted_bf16.dtype != torch.bfloat16
+            or inter_sorted_bf16.shape != (M_logical * topk, D_INTER)
+        ):
+            raise ValueError("invalid input for in-kernel W2 quantization")
+    elif a_dtype == "fp8":
+        required = M_logical * topk + tile_m if row_mode == "compact" else max_sorted
+        if a_scale.numel() < required or inter_sorted_bf16.shape[0] < required:
+            raise ValueError("W2 activation or scale buffer is too small")
 
     BM = tile_m
     TILE_N = tile_n
@@ -585,6 +663,7 @@ def flydsl_a16w4_gemm2(
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
         **_a16w4_compile_kwargs(w_dtype, flat_out.device, bias is not None),
+        **_non_default_a_dtype(a_dtype, fp8_subnormals, row_mode),
     )
     grid = gemm2_a16w4_grid(
         BM,
@@ -604,6 +683,11 @@ def flydsl_a16w4_gemm2(
             fused_shared_w2.data_ptr(),
             sh_scale.data_ptr(),
         )
+    _fp8_args = (
+        (0 if inline else a_scale.data_ptr(), w2_sref.data_ptr())
+        if a_dtype == "fp8"
+        else ()
+    )
     _launch_on_device(
         w_dtype,
         flat_out,
@@ -618,6 +702,7 @@ def flydsl_a16w4_gemm2(
         int(M_logical),
         int(max_m_blocks),
         int(grid),
+        *_fp8_args,
         flat_out.data_ptr(),
         *shared_ptrs,
         *_bias_ptrs(bias),

@@ -6,11 +6,21 @@
 import math
 import os
 from enum import Enum
+from typing import NamedTuple
 
 import torch
 
 DEFAULT_SITUV2_BETA = 4.0
 DEFAULT_SITUV2_LINEAR_BETA = 25.0
+
+
+class MXFP4Projection(NamedTuple):
+    """One prepared gfx942 W4A8 projection with its K32 and row scales."""
+
+    weight: torch.Tensor
+    base: torch.Tensor
+    ref: torch.Tensor
+    subnormals: bool
 
 
 def _flydsl_stage2_fp8_enabled():

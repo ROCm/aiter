@@ -17,6 +17,7 @@ Used by both stage1 (:mod:`gemm1`) and stage2 (:mod:`gemm2`):
 from collections.abc import Callable
 from typing import NamedTuple
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -63,7 +64,7 @@ def gemm1_grid(BM, *, INTER, TILE_N, max_m_blocks):
 
 def xcd_tile_map(bound, total_m_blocks, num_n_blocks, swizzle, num_xcds=NUM_XCD):
     """``pid -> tile`` over the ``bound`` valid tiles of a flattened (m-block,
-    n-block) stage-1 grid: a bijective round-robin over the device's ``num_xcds``
+    n-block) grid: a bijective round-robin over the device's ``num_xcds``
     XCDs to balance per-XCD / HBM weight-load traffic, then an M-group swizzle of
     ``swizzle`` m-blocks for per-XCD L2 locality. The divisions of ``bound`` happen
     here, where the caller builds the map, as they did inline."""
@@ -73,6 +74,8 @@ def xcd_tile_map(bound, total_m_blocks, num_n_blocks, swizzle, num_xcds=NUM_XCD)
     def tile(pid):
         xc = _umod(pid, num_xcds)
         wgid = xc * xq + fx.min(xc, xr) + _udiv(pid, num_xcds)
+        if const_expr(swizzle <= 1):
+            return wgid
         ng = fx.Int32(swizzle * num_n_blocks)
         group_id = wgid // ng
         first_pid_m = group_id * fx.Int32(swizzle)
@@ -88,6 +91,40 @@ def xcd_tile_map(bound, total_m_blocks, num_n_blocks, swizzle, num_xcds=NUM_XCD)
 
 def _global_i32_at(addr_i64, idx):
     return global_typed_ptr(addr_i64, T.i32)[idx]
+
+
+@flyc.jit
+def _mxfp4_subtile(tile, nblocks, bm, mode, eids, ids, tokens, emit):
+    """Skip empty 16-row groups at an expert's tail in both projections.
+
+    The compact sort stores the last valid row in the high byte of
+    the expert tag. Standard sorting uses an invalid token ID instead.
+    All threads in a block take the same branch, including at barriers.
+    """
+    if const_expr(bm == 16):
+        emit(bm)
+    else:
+        block = tile // fx.Int32(nblocks)
+        start = block * fx.Int32(bm)
+
+        def padded(offset):
+            if const_expr(mode == "compact"):
+                meta = fx.Int32(_global_i32_at(eids, block))
+                return (meta // fx.Int32(16777216)) < fx.Int32(offset)
+            tag = fx.Int32(_global_i32_at(ids, start + fx.Int32(offset)))
+            return (tag & fx.Int32(0xFFFFFF)) >= tokens
+
+        if padded(16):
+            emit(16)
+        elif const_expr(bm == 64):
+            if padded(32):
+                emit(32)
+            elif padded(48):
+                emit(48)
+            else:
+                emit(bm)
+        else:
+            emit(bm)
 
 
 def _buffer_i32_scalar_read(tiles1, idx, atom):
@@ -198,9 +235,8 @@ def _int4_nibble_to_bf16x8(raw_i32, scale_f32, *, is_gfx942=False, old_pack=Fals
 def _a16w4_swizzle_xor16(row, col_bytes, k_blocks16, *, enable=False):
     """A-LDS bank-conflict XOR swizzle (aiter swizzle_xor16: col ^ ((row&(kb16-1))*16)).
 
-    Both the DMA write and the LDS read apply it. gemm2 enables it; gemm1 does on
-    gfx942 when k_blocks16 is a power of two, and keeps linear (enable=False)
-    otherwise. gfx942 adds ``_a16w4_half_swap``; ``make_a_loader`` has the full layout.
+    Both the DMA write and the LDS read apply it. On gfx942 the BF16 path
+    also uses the half swap described in make_a_loader. FP8 permutes K instead.
     """
     if not enable:
         return col_bytes
@@ -241,17 +277,26 @@ def _mma_bf16(mma_atom, is_gfx942, acc, a8, b8):
         fx.gemm(mma_atom, acc, _bf16_frag8(a8), _bf16_frag8(b8), acc)
 
 
-def _a_col_bytes_for_ku(col_base_bytes_L, ku):
+def _mma_fp8(mma_atom, acc, a8, b8):
+    """One K32 MFMA (gfx942 16x16x32 e4m3fnuz) from v8 fp8 A/B fragments."""
+    ta = fx.make_rmem_tensor(fx.make_layout(8, 1), fx.Float8E4M3FNUZ)
+    ta.store(a8)
+    tb = fx.make_rmem_tensor(fx.make_layout(8, 1), fx.Float8E4M3FNUZ)
+    tb.store(b8)
+    fx.gemm(mma_atom, acc, ta, tb, acc)
+
+
+def _a_col_bytes_for_ku(col_base_bytes_L, ku, elem_bytes=2):
     """A-LDS column byte offset for K micro-step ``ku`` (pre-swizzle)."""
     _k0_blk = ku // 4
     _ku_in = ku % 4
-    return col_base_bytes_L + fx.Int32(_ku_in * 16 + _k0_blk * 256)
+    return col_base_bytes_L + fx.Int32((_ku_in * 8 + _k0_blk * 128) * elem_bytes)
 
 
 class _ALoader(NamedTuple):
     """The A (activation) LDS path, built by :func:`make_a_loader`."""
 
-    load: Callable  # load(mi, ku, slot=0) -> v8bf16 A MMA fragment
+    load: Callable  # load(mi, ku, slot=0) -> v8bf16 (v8 fp8) A MMA fragment
     store_tile: Callable  # store_tile(base_k, slot=0): global -> A-LDS, one K tile
     # gfx942 VGPR staging split in two so a pipelined caller can keep several
     # A tiles in flight: issue_tile(base_k) -> gmem->VGPR loads,
@@ -279,6 +324,8 @@ def make_a_loader(
     dma_via_vgpr,
     k_grp_base_bytes=None,
     A_SLOT_BYTES=0,
+    a_dtype="bf16",
+    paired_read=False,
 ):
     """Build the shared A (activation) LDS path: global->LDS staging + fragment reads.
 
@@ -300,10 +347,11 @@ def make_a_loader(
                              source column is swizzled on the write (buffer_load_lds
                              ignores an arbitrary swizzled per-lane LDS dest -> NaN) and
                              ``load`` applies the SAME swizzle on the read. gemm1
-                             does so on gfx942 when ``k_blocks16`` is a power of two
-                             and is linear otherwise. On gfx942 with ``k_blocks16`` >=
+                             does so for wide FP8 tiles or BF16 tiles on gfx942
+                             when ``k_blocks16`` is a power of two
+                             and is linear otherwise. For BF16 on gfx942 with ``k_blocks16`` >=
                              8, rows with bit 3 set also hold the 8-byte halves of each
-                             16 B slot swapped (``_write_lds_16b`` swaps, ``load``
+                             16 B slot swapped (``_write_lds`` swaps, ``load``
                              selects). There, 8-byte column ``c`` of row ``r`` is at
                              ``c ^ (((r & (k_blocks16-1)) << 1) | ((r >> 3) & 1))``.
       * ``k_grp_base_bytes`` gemm1 only: base of this wave's k_wave group. Combined with
@@ -313,16 +361,29 @@ def make_a_loader(
       * ``a_load_threads``   threads cooperating on one tile (< 256 when k_wave > 1
                              splits the block into per-k-group loader sets).
       * ``dma_via_vgpr``     gfx942 staging fallback, see below.
+      * ``a_dtype``          ``"bf16"``, or ``"fp8"`` (gfx942 e4m3fnuz, 1 B/elem): same
+                             element layout, every byte offset halves, and ``load``
+                             returns 8 fp8 elements (one ds_read_b64). Each 8-byte K
+                             group is stored as [K0,K2,K4,K6,K1,K3,K5,K7], the order of
+                             the fp8 B fragment (``_fp4_nibble_to_fp8x8``).
     """
-    elem_bytes = 2  # bf16
-    # Per-thread A gather: each thread moves 16 B (v8bf16) per pass.
+    _is_fp8 = a_dtype == "fp8"
+    assert not _is_fp8 or dma_via_vgpr, "the fp8 A K order is applied in VGPR staging"
+    elem_bytes = 1 if _is_fp8 else 2
+    _a_elem = fx.Float8E4M3FNUZ if _is_fp8 else fx.BFloat16
+    # Per-thread A gather: each thread moves 16 B per pass. An fp8 tile can leave a
+    # thread only 8 B (BM=16, TILE_K=128); 16 B there would floor num_x_loads to 0.
     bytes_per_thread = (BM * TILE_K * elem_bytes) // a_load_threads
-    x_load_bytes = 16
+    x_load_bytes = 16 if bytes_per_thread % 16 == 0 else 8
+    assert x_load_bytes == 16 or dma_via_vgpr, "8 B A copies need the VGPR staging"
     num_x_loads = bytes_per_thread // x_load_bytes
+    assert (
+        num_x_loads >= 1 and bytes_per_thread % x_load_bytes == 0
+    ), f"A tile {BM}x{TILE_K}x{elem_bytes}B does not split over {a_load_threads} threads"
     tile_k_dwords = (TILE_K * elem_bytes) // 4
     tx_i32 = fx.Int32(gpu.thread_id("x"))
-    chunk_i32 = x_load_bytes // 4  # 4
-    if const_expr(a_load_threads < 256):
+    chunk_i32 = x_load_bytes // 4  # 4 (16 B) or 2 (8 B)
+    if const_expr(a_load_threads <= 256):
         x_load_tid = tx_i32 % fx.Int32(a_load_threads)
     else:
         x_load_tid = tx_i32
@@ -339,7 +400,7 @@ def make_a_loader(
         x_row_base_div4.append(row_base_dwords(row_local))
 
     x_buf = _global_i32_buffer_view(a_ptr, a_num_bytes)
-    x_dma_tiles4 = fx.logical_divide(x_buf, fx.make_layout(4, 1))
+    x_dma_tiles4 = fx.logical_divide(x_buf, fx.make_layout(chunk_i32, 1))
     # gfx950 (K=32): one BufferCopyLDS128b direct-to-LDS async copy (16 B / 8 bf16,
     # VGPR-bypassing). gfx942 (dma_via_vgpr): CDNA3 direct-to-LDS moves only 4 B/lane;
     # the 16 B dwordx4-to-LDS form does not exist and LLVM cannot legalize the s128 LDS
@@ -349,27 +410,52 @@ def make_a_loader(
     # expect. So stage via VGPRs like the legacy kernel: buffer_load 16 B gmem->regs
     # then ds_write 16 B regs->LDS (both b128, valid on CDNA3). The LDS layout is that
     # of the direct copy, up to the half swap below (_b64_swz).
+    _wide = x_load_bytes == 16
     if const_expr(dma_via_vgpr):
-        x_dma_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(dma_cache_mod), fx.Int32)
+        _buf_copy = fx.rocdl.BufferCopy128b if _wide else fx.rocdl.BufferCopy64b
+        x_dma_atom = fx.make_copy_atom(_buf_copy(dma_cache_mod), fx.Int32)
     else:
         x_dma_atom = fx.make_copy_atom(fx.rocdl.BufferCopyLDS128b(), fx.Int32)
 
     s_x_i32_flat = fx.make_view(
         fx.recast_iter(fx.Int32, lds_raw_ptr), fx.make_layout(num_i32, 1)
     )
-    tiles = fx.logical_divide(s_x_i32_flat, fx.make_layout(4, 1))  # 16 B A-LDS tiles
-    lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)  # ds_write/ds_read
+    tiles = fx.logical_divide(s_x_i32_flat, fx.make_layout(chunk_i32, 1))
+    _lds_copy = fx.UniversalCopy128b() if _wide else fx.UniversalCopy64b()
+    lds_atom = fx.make_copy_atom(_lds_copy, fx.Int32)  # ds_write (and bf16 ds_read)
+    # One MMA fragment is 8 elements: 16 B in bf16 (the DMA tiling above), 8 B in fp8.
+    read_bytes = 16 if paired_read else 8 * elem_bytes
+    if const_expr(read_bytes == x_load_bytes):
+        read_tiles, read_atom = tiles, lds_atom
+    else:
+        read_tiles = fx.logical_divide(s_x_i32_flat, fx.make_layout(read_bytes // 4, 1))
+        read_atom = fx.make_copy_atom(
+            fx.UniversalCopy128b() if paired_read else fx.UniversalCopy64b(), fx.Int32
+        )
+    row_a_lds = lane_mod_16
+    col_base_bytes_L = lane_div_16 * fx.Int32(32 * elem_bytes)  # 32 elems per lane
+
+    def _fp8_kperm_regs(r):
+        # Every staged chunk (16 B or 8 B, aligned) starts on an 8-byte K group, and the
+        # gemm2 swizzle flips only bits >= 4, so the groups stay whole in LDS.
+        v = fx.Vector(fx.memref_load_vec(r))
+        out = []
+        for j in range_constexpr(0, chunk_i32, 2):
+            e, o = _fp8_kperm_dwords(fx.Int32(v[j]), fx.Int32(v[j + 1]))
+            out += [_raw(e), _raw(o)]
+        rp = fx.make_rmem_tensor(fx.make_layout(chunk_i32, 1), fx.Int32)
+        rp.store(fx.Vector.from_elements(out, fx.Int32))
+        return rp
+
     # CDNA3 (gfx942) executes ds_read_b128 as 16 lanes x 64b/cycle, so even with
     # 16B XOR swizzle, rows 0..7 and 8..15 still collide 2-way on bank pairs.
     # Swapping the two 64b halves on rows with (row & 8) != 0 and reading via two
     # ds_read_b64 ops hits all 32 banks with zero conflicts and zero extra LDS.
-    _b64_swz = bool(dma_via_vgpr and swizzle and k_blocks16 >= 8)
+    _b64_swz = bool(not _is_fp8 and dma_via_vgpr and swizzle and k_blocks16 >= 8)
     tiles2 = fx.logical_divide(s_x_i32_flat, fx.make_layout(2, 1)) if _b64_swz else None
     lds_atom64 = (
         fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32) if _b64_swz else None
     )
-    row_a_lds = lane_mod_16
-    col_base_bytes_L = lane_div_16 * fx.Int32(64)  # 32 bf16 * 2 B
     # The rows a lane reads are lane_mod_16 + mi * 16, so one value serves them all.
     _half_sw = _a16w4_half_swap(lane_mod_16) if _b64_swz else None
     _x_swap_hi = (
@@ -381,9 +467,11 @@ def make_a_loader(
         else None
     )
 
-    def _write_lds_16b(r, lds_byte, i):
-        dst = fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
-        if const_expr(_b64_swz):
+    def _write_lds(r, lds_byte, i):
+        dst = fx.slice(tiles, (None, lds_byte // fx.Int32(x_load_bytes)))
+        if const_expr(_is_fp8):
+            fx.copy(lds_atom, _fp8_kperm_regs(r), dst)
+        elif const_expr(_b64_swz):
             v = fx.memref_load_vec(r)
             sw = _x_swap_hi[i]
             out = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
@@ -411,7 +499,7 @@ def make_a_loader(
         for i in range_constexpr(num_x_loads):
             col_bytes = x_col_dw[i] * fx.Int32(4)
             # Swizzle the GMEM source column, not the LDS destination of the 16 B slot.
-            # With _b64_swz, _write_lds_16b also swaps halves inside the slot.
+            # With _b64_swz, _write_lds also swaps halves inside the slot.
             col_sw = _a16w4_swizzle_xor16(
                 x_row_local[i], col_bytes, fx.Int32(k_blocks16), enable=swizzle
             )
@@ -423,21 +511,24 @@ def make_a_loader(
                 lds_byte = (
                     slot_byte + x_row_local[i] * fx.Int32(KH_TILE_BYTES) + col_bytes
                 )
-            src = fx.slice(x_dma_tiles4, (None, global_byte // fx.Int32(16)))
+            src = fx.slice(x_dma_tiles4, (None, global_byte // fx.Int32(x_load_bytes)))
             if const_expr(dma_via_vgpr):
-                r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                r = fx.make_rmem_tensor(fx.make_layout(chunk_i32, 1), fx.Int32)
                 fx.copy(x_dma_atom, src, r)
-                _write_lds_16b(r, lds_byte, i)
+                _write_lds(r, lds_byte, i)
             else:
                 dst = fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
                 fx.copy(x_dma_atom, src, dst)
 
     def lds_load_a(mi, ku, slot=0):
         row = row_a_lds + fx.Int32(mi * 16)
-        # Same XOR swizzle as the DMA write (16 B-multiple cols/mask keep alignment).
+        # Same XOR swizzle as the DMA write. It flips only bits >= 4, so a 16 B or an
+        # 8 B access never straddles a swizzle block.
         col_swz_bytes = _a16w4_swizzle_xor16(
             row,
-            _a_col_bytes_for_ku(col_base_bytes_L, ku),
+            _a_col_bytes_for_ku(
+                col_base_bytes_L, ku // 2 * 2 if paired_read else ku, elem_bytes
+            ),
             fx.Int32(k_blocks16),
             enable=swizzle,
         )
@@ -466,9 +557,15 @@ def make_a_loader(
             return fx.Vector.from_elements(
                 [v0[0], v0[1], v1[0], v1[1]], fx.Int32
             ).bitcast(fx.BFloat16)
-        r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-        fx.copy(lds_atom, fx.slice(tiles, (None, byte_off // fx.Int32(16))), r)
-        return fx.memref_load_vec(r).bitcast(fx.BFloat16)  # v8bf16
+        r = fx.make_rmem_tensor(fx.make_layout(read_bytes // 4, 1), fx.Int32)
+        fx.copy_atom_call(
+            read_atom, fx.slice(read_tiles, (None, byte_off // fx.Int32(read_bytes))), r
+        )
+        if const_expr(paired_read):
+            v = fx.Vector(fx.memref_load_vec(r))
+            words = [_raw(fx.Int32(v[ku % 2 * 2 + j])) for j in range_constexpr(2)]
+            return fx.Vector.from_elements(words, fx.Int32).bitcast(_a_elem)
+        return fx.memref_load_vec(r).bitcast(_a_elem)  # 8 A elements
 
     def issue_a_tile(base_k):
         assert dma_via_vgpr, "issue_tile is the gfx942 VGPR staging path"
@@ -481,10 +578,10 @@ def make_a_loader(
             )
             row_k_dw = x_row_base_div4[i] + base_k_div4
             global_byte = row_k_dw * fx.Int32(4) + col_sw
-            r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+            r = fx.make_rmem_tensor(fx.make_layout(chunk_i32, 1), fx.Int32)
             fx.copy(
                 x_dma_atom,
-                fx.slice(x_dma_tiles4, (None, global_byte // fx.Int32(16))),
+                fx.slice(x_dma_tiles4, (None, global_byte // fx.Int32(x_load_bytes))),
                 r,
             )
             regs.append(r)
@@ -503,7 +600,7 @@ def make_a_loader(
                 lds_byte = (
                     slot_byte + x_row_local[i] * fx.Int32(KH_TILE_BYTES) + col_bytes
                 )
-            _write_lds_16b(regs[i], lds_byte, i)
+            _write_lds(regs[i], lds_byte, i)
 
     return _ALoader(
         load=lds_load_a,
@@ -524,6 +621,7 @@ class _BCol(NamedTuple):
     sc_blk: object = None  # mxfp4: 32-col e8m0 scale block index
     sc_pack: object = None  # mxfp4: N_Pack half selector (0/1) within that block
     sc_n: object = None  # int4: N index WITHIN the expert
+    sref: object = None  # mxfp4 fp8 operand: this column's reference e8m0 byte (i32)
 
 
 class _BLoader(NamedTuple):
@@ -597,7 +695,7 @@ def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
     """
     packed = fx.Int32(raw_i32)
     even = packed & 0x0F0F0F0F  # K0,K2,K4,K6
-    odd = packed.shrui(fx.Int32(4)) & 0x0F0F0F0F  # K1,K3,K5,K7
+    odd = packed.shrui(fx.Int32(4)) & 0x0F0F0F0F  # K4..K7
     scale = fx.Float32(scale_f32)
     e_lo, e_hi = _fp8x4_to_f32x2_pair(_fp4x4_e2m1_to_fp8x4(even))
     o_lo, o_hi = _fp8x4_to_f32x2_pair(_fp4x4_e2m1_to_fp8x4(odd))
@@ -617,6 +715,61 @@ def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
     return v4i32.bitcast(fx.BFloat16)
 
 
+# gfx942 FP8 path adapted from MHYangAMD, ROCm/aiter#7153.
+def _fp4_fp8_table(code, subnormals):
+    """FNUZ encodings of all eight magnitudes for one K32 group.
+
+    code = 14 - (row_max - group_exponent). At code=3, the first
+    nonzero entry is 2**-7, FNUZ byte 8. Each exponent step adds 8 to
+    the seven nonzero entries. Both zeros were canonicalized at load.
+    """
+    lo = code * fx.Int32(0x08080800) - fx.Int32(0x04081000)
+    hi = code * fx.Int32(0x08080808) + fx.Int32(0x0C080400)
+    if const_expr(subnormals):
+        # For codes 0/1/2 the first three magnitudes are evenly spaced.
+        # At code 0 the magnitudes 2 and 3 also become subnormal.
+        sub = fx.Int32(0x03020100) << code
+        lo = (code < fx.Int32(3)).select(sub, lo)
+        hi = (code == fx.Int32(0)).select(fx.Int32(0x0C080604), hi)
+    return lo, hi
+
+
+# fp8 operand K order within one 8-byte MFMA fragment: [K0,K2,K4,K6, K1,K3,K5,K7].
+# The B decode produces it without an interleave; the fp8 A loader stores A in the
+# same order, so every K32 step multiplies the same (A, B) pairs.
+_FP8_KPERM_SEL_EVEN = 0x06040200
+_FP8_KPERM_SEL_ODD = 0x07050301
+
+
+def _fp8_kperm_dwords(lo_i32, hi_i32):
+    """8 A bytes [K0..K3], [K4..K7] -> [K0,K2,K4,K6], [K1,K3,K5,K7]."""
+    # FlyDSL 0.6 lacks a typed two-dword byte permute (two v_perm_b32).
+    e = rocdl.perm_b32(_raw(hi_i32), _raw(lo_i32), _raw(fx.Int32(_FP8_KPERM_SEL_EVEN)))
+    o = rocdl.perm_b32(_raw(hi_i32), _raw(lo_i32), _raw(fx.Int32(_FP8_KPERM_SEL_ODD)))
+    return fx.Int32(e), fx.Int32(o)
+
+
+def _fp4_nibble_to_fp8x8(raw_i32, table):
+    """FP4 (E2M1) -> 8 E4M3FNUZ bytes for one MFMA K32 step, in the fp8 K order.
+
+    Nibble i (bits ``[4*i : 4*i+4)``) is K_i. All eight magnitudes fit one
+    ``v_perm_b32`` pool; the sign is bit 7 of the nibble's byte, which is where E4M3
+    keeps it. The bytes come out as [K0,K2,K4,K6, K1,K3,K5,K7], the order the fp8 A
+    loader stores (``make_a_loader(a_dtype="fp8")``).
+    """
+    tab_lo, tab_hi = table
+    raw = fx.Int32(raw_i32)
+    even = raw & fx.Int32(0x07070707)  # K0,K2,K4,K6 magnitudes
+    odd = raw.shrui(fx.Int32(4)) & fx.Int32(0x07070707)  # K1,K3,K5,K7
+    # v_perm_b32 has no typed byte-table lookup in FlyDSL 0.6.
+    mag_e = fx.Int32(rocdl.perm_b32(_raw(tab_hi), _raw(tab_lo), _raw(even)))
+    mag_o = fx.Int32(rocdl.perm_b32(_raw(tab_hi), _raw(tab_lo), _raw(odd)))
+    mag_e = mag_e | ((raw & fx.Int32(0x08080808)) << fx.Int32(4))
+    mag_o = mag_o | (raw & fx.Int32(0x80808080))
+    v2i32 = fx.Vector.from_elements([_raw(mag_e), _raw(mag_o)], fx.Int32)
+    return v2i32.bitcast(fx.Float8E4M3FNUZ)  # v8 fp8
+
+
 def make_b_loader(
     arg_bq,
     arg_bscale,
@@ -631,6 +784,9 @@ def make_b_loader(
     w_dtype,
     b_cache_mod,
     rocm_arch,
+    a_dtype="bf16",
+    arg_sref=None,
+    fp8_subnormals=False,
 ):
     """Build the shared B (weight) operand path for gemm1 and gemm2.
 
@@ -649,6 +805,8 @@ def make_b_loader(
                  mxfp4 e8m0 per-1x32 scale layout (``shuffle_scale``); gfx950 only.
                  ``upconvert`` scales the codes to bf16 exactly (e4m3 x 2^k fits bf16),
                  so the MMA operand equals the bf16 upcast of the weight.
+
+    In gfx942 FP8 mode a dword packs eight K32 exponent offsets. The epilogue restores the per-row power of two from arg_sref.
 
     ``expert_off``/``inter``-style N arithmetic stays with the caller: it hands ``col``
     the 16-wide N block base and gets back everything the loaders need.
@@ -673,6 +831,11 @@ def make_b_loader(
     assert not (_is_int4 and _w_bytes > 0xFFFFFFFF), "int4 W past 4 GiB: not re-based"
     # W tensors whose per-expert base is folded into the buffer resource address.
     _w_per_expert_base = _is_bf16 or _is_fp8 or (_is_fp4 and _w_bytes > 0xFFFFFFFF)
+    # fp8 A (the gfx942 fp8 MFMA), not fp8 W: W stays mxfp4 and decodes to E4M3FNUZ.
+    _a_fp8 = a_dtype == "fp8"
+    assert not _a_fp8 or (
+        w_dtype == "fp4" and _is_gfx942 and arg_sref is not None
+    ), "a_dtype='fp8' needs mxfp4 W on gfx942 and arg_sref"
     # Emitted before the layouts/resources below: this is where the stages used to
     # compute it, and the ISA is sensitive to the order operands are materialized in.
     expert_off = e * fx.Int32(N_OUT)
@@ -761,6 +924,8 @@ def make_b_loader(
         _sw_bytes = NE * N_OUT * _g_half * 4
     else:
         _sw_bytes = NE * N_OUT * (scale_k_padded // 32)
+    if const_expr(_a_fp8):
+        _sw_bytes = _sw_bytes // 2
     # bf16 W has no scale buffer; sw_tiles unused (arg_bscale is a dummy pointer). Scale
     # is a per-lane scalar e8m0/bf16-pair gather: a make_buffer_tensor 1-dword tiles view
     # + BufferCopy32b scalar read (buffer_load_dword, OOB-clamped) replaces the raw
@@ -797,10 +962,13 @@ def make_b_loader(
             return {}
         if const_expr(_is_int4):
             return {"sc_n": col_g}  # int4 indexes N WITHIN the expert
-        return {
+        fields = {
             "sc_blk": ng // fx.Int32(32),
             "sc_pack": (ng // fx.Int32(16)) % fx.Int32(2),
         }
+        if const_expr(_a_fp8):
+            fields["sc_blk"] = ng // fx.Int32(16)
+        return fields
 
     # The N block base is passed as its SUMMANDS (tile base, wave base, ni*16) and the
     # gate->up ``shift`` is applied last, so these build the same address expression
@@ -815,7 +983,13 @@ def make_b_loader(
         n_blk = row // fx.Int32(16)
         n_intra = row % fx.Int32(16)
         ng = _sum(expert_off, n_terms)
-        return _BCol(n_blk, n_intra, **_scale_fields(ng, col_g))
+        fields = _scale_fields(ng, col_g)
+        if const_expr(_a_fp8):
+            # W2 owns one column. W13 reads four adjacent reference
+            # exponents together in its transposed epilogue.
+            sref_ptr = global_typed_ptr(arg_sref, T.i8, align=1)
+            fields["sref"] = fx.Int32(fx.Uint8(sref_ptr[expert_off + col_g]))
+        return _BCol(n_blk, n_intra, **fields)
 
     def col_pair(*n_terms, shift):
         """Address a gate|up pair: one block, and the one ``shift`` further along N."""
@@ -974,6 +1148,9 @@ def make_b_loader(
             scales.append((n_pack == fx.Int32(0)).select(se, so))
         return scales
 
+    def load_b_scale_fp8(base_k, mni, n_pack):
+        return convert_b_scale(base_k, n_pack, load_b_scale_raw(base_k, mni))
+
     def load_b_scale_int4(base_k, n_full):
         # int4 groupwise (bf16-pair) scale, OLD-kernel (E, G//2, N, 2) layout: dword =
         # e*(G//2*N) + (adj_ku//2)*N + n_full, half by parity. N-major, so 16 consecutive
@@ -1016,6 +1193,9 @@ def make_b_loader(
             return _int4_nibble_to_bf16x8(
                 fx.Int32(i32_val), scale_f32, is_gfx942=_is_gfx942, old_pack=True
             )
+        if const_expr(_a_fp8):
+            # scale_f32 is this K-step's residual table (see load_b_scale_fp8).
+            return _fp4_nibble_to_fp8x8(fx.Int32(i32_val), scale_f32)
         if const_expr(_is_gfx942):
             # gfx942: no v_cvt_scalef32_pk_bf16_fp4; fp8-LUT + cvt_pk_f32_fp8.
             return _fp4_nibble_to_bf16x8(fx.Int32(i32_val), scale_f32)
@@ -1047,6 +1227,8 @@ def make_b_loader(
             return [None] * k_unroll
         if const_expr(_is_int4):
             return load_b_scale_int4(base_k, col.sc_n)
+        if const_expr(_a_fp8):
+            return load_b_scale_fp8(base_k, col.sc_blk, col.sc_pack)
         return load_b_scale(base_k, col.sc_blk, col.sc_pack)
 
     def load_b_scale_raw(base_k, mni):
@@ -1057,16 +1239,31 @@ def make_b_loader(
             if _k0_blk not in raws:
                 adj_ku = base_k // fx.Int32(32) + fx.Int32(_k0_blk * 4) + lane_div_16
                 s_ku = adj_ku // fx.Int32(8)
-                idx = (
-                    mni * fx.Int32(sc_stride_n0)
-                    + s_ku * fx.Int32(sc_stride_k0)
-                    + lane_div_16 * fx.Int32(sc_stride_klane)
-                    + lane_mod_16
-                )
+                if const_expr(_a_fp8):
+                    idx = (mni * fx.Int32(sc_k1) + s_ku) * fx.Int32(16) + lane_mod_16
+                else:
+                    idx = (
+                        mni * fx.Int32(sc_stride_n0)
+                        + s_ku * fx.Int32(sc_stride_k0)
+                        + lane_div_16 * fx.Int32(sc_stride_klane)
+                        + lane_mod_16
+                    )
                 raws[_k0_blk] = _buffer_i32_scalar_read(sw_tiles, idx, sw_read_atom)
         return raws
 
     def convert_b_scale(base_k, n_pack, raws):
+        if const_expr(_a_fp8):
+            tables = []
+            for blk in range_constexpr(k_unroll // 4):
+                # Each lane owns one K32 group per K128 tile. Its four
+                # 8-element fragments all use the same scale.
+                sub = (base_k // fx.Int32(128) + fx.Int32(blk)) % fx.Int32(2)
+                pos = sub * fx.Int32(16) + lane_div_16 * fx.Int32(4)
+                base = raws[blk].shrui(pos) & fx.Int32(15)
+                table = _fp4_fp8_table(base, fp8_subnormals)
+                for j in range_constexpr(4):
+                    tables.append(table)
+            return tables
         # load_b_scale's decode of the gathered dwords, same arithmetic per ku.
         scales = []
         for ku in range_constexpr(k_unroll):
