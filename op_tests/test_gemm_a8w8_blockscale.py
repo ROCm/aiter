@@ -5,6 +5,7 @@ import argparse
 import os
 import sys
 import threading
+from unittest import mock
 
 # Add parent directory to path to ensure we use local aiter module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -312,6 +313,50 @@ def run_flydsl(
     return gemm_a8w8_blockscale_flydsl(
         x, weight, x_scale, w_scale, out, {"kernelName": kernel_name}, preshuffle_b
     )
+
+
+def test_flydsl_padded_weight_rows(n, k, m=256):
+    """The gfx942 kernel gets a padded weight itself, not a copy, and gives the
+    same bits as for the contiguous weight."""
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+        kernelInstance,
+    )
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    scale_n = (n + block_shape[0] - 1) // block_shape[0]
+    scale_k = (k + block_shape[1] - 1) // block_shape[1]
+    torch.manual_seed(0)
+    x = (torch.randn((m, k), device="cuda") / 4).to(dtypes.fp8)
+    weight = (torch.randn((n, k), device="cuda") / 4).to(dtypes.fp8)
+    x_scale = torch.rand([m, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+    w_scale = torch.rand([scale_n, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+    config = {"kernelName": kernelInstance(False, "gfx942").name}
+
+    def run(w):
+        out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+        with mock.patch.object(
+            tensor_shim, "_run_compiled", wraps=tensor_shim._run_compiled
+        ) as launch:
+            gemm_a8w8_blockscale_flydsl(x, w, x_scale, w_scale, out, config, False)
+        launch.assert_called_once()
+        _exe, _x, launched_weight, *_ = launch.call_args.args
+        return out, launched_weight
+
+    contiguous, _ = run(weight)
+    reference, _ = run_torch(x, weight, x_scale, w_scale)
+    checkAllclose(
+        reference, contiguous, msg="flydsl contiguous", catastrophic_check=True
+    )
+
+    padded_weight = F.pad(weight, (0, 256))[:, :k]
+    padded, launched = run(padded_weight)
+    assert (
+        launched.data_ptr() == padded_weight.data_ptr()
+    ), f"N={n} K={k}: padded weight copied before the launch"
+    assert launched.stride() == (k + 256, 1), f"N={n} K={k}: {launched.stride()}"
+    assert torch.equal(
+        padded.view(torch.int16), contiguous.view(torch.int16)
+    ), f"N={n} K={k}: padded weight rows"
 
 
 def test_splitk_deterministic(
@@ -804,6 +849,8 @@ def main():
             test_blockscale_batch_invariance(n, k)
         # One of the shapes whose padded weight rows are read in place.
         test_gemm(dtypes.bf16, 256, 4096, 4096, ck_preshuffle=False)
+        for n, k in ((4096, 4096), (576, 7168)):
+            test_flydsl_padded_weight_rows(n, k)
 
     if get_gfx() == "gfx950":
         print("\nRunning split-K determinism checks ...")
