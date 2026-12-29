@@ -676,13 +676,23 @@ def _check_m31_variants(ctx):
         variants = mk.slots_variants(cfg)
         check(len(variants) == 3, "placed EP8 intervals")
         prev = -1
-        for (lo, hi, t), (stop, m) in zip(variants, ((44, 16), (92, 32), (128, 64))):
+        for (lo, hi, t), (stop, m) in zip(variants, ((44, 16), (108, 32), (128, 64))):
             check((lo, hi) == (prev, stop * 8), f"IOD EP8 interval at {stop}")
             prev = hi
             check(t.get("m31_decode") and t["tile_m"] == m, f"IOD EP8 at {stop}")
             check((t["tile_n2"], t["tile_k2"]) == (256, 256), "IOD W2 reader")
             check(mk._reads_placed(t, cfg), "IOD M3.1 tile incompatible")
         check(prev == mk.slots_recv_cap(cfg), "IOD EP8 slots cap")
+        for tokens in (64, 65, 92, 93, 99, 108, 109, 120, 128):
+            tile = sh.shared_tile(
+                6144, 3072, tokens, 16, m31_decode=True, m31_iod=True
+            )
+            ctas, direct = sh.shared_set(
+                6144, 3072, 8, tokens, 1, tile, m31_decode=True
+            )
+            check(direct and tile[0] >= tokens, f"IOD shared coverage at {tokens}")
+            check(ctas == (48 if tokens <= 108 else 24), f"IOD CTAs at {tokens}")
+            check(ctas * tile[1] == 6144, f"IOD shared columns at {tokens}")
         check(not mk.compact_variants(config(8, 128)), "decode-only compact allocation")
         for limit in (129, 256, 8191, 8192, 16384):
             cfg = config(8, limit)
@@ -700,13 +710,14 @@ def _check_m31_variants(ctx):
             mk.compact_reason(config(8, 16385)) is not None,
             "unexpected extension past 16K",
         )
-        for limit in (1, 44, 45, 92, 93, 120, 121, 127, 128):
+        for limit in (1, 44, 45, 92, 93, 99, 108, 109, 120, 121, 127, 128):
             cfg = config(8, limit)
             steps = mk.slots_variants(cfg)
             check(steps[-1][1] == limit * 8, f"IOD EP8 cap {limit}")
             check(steps[-1][2].get("m31_decode"), f"IOD decode at cap {limit}")
-            if limit > 92:
-                check(steps[-1][2]["tile_m"] == 64, f"IOD M64 at cap {limit}")
+            if limit > 44:
+                expected = 32 if limit <= 108 else 64
+                check(steps[-1][2]["tile_m"] == expected, f"IOD tile at cap {limit}")
             check(
                 all(mk._reads_placed(t, cfg) for _, _, t in steps),
                 f"IOD EP8 reader at cap {limit}",

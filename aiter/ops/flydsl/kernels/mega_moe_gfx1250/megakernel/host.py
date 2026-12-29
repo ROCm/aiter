@@ -142,7 +142,11 @@ class MegaKernel:
             self.a2_scale = scales.view(scale_shape)
         self.ctas_per_cu = compact_ctas if compact else SLOTS_CTAS_PER_CU
         self.workers = int(get_cu_num()) * self.ctas_per_cu
+        self._m31_iod = False
         if t.get("m31_decode"):
+            from ..s1f_ctl import iod_placement_reason
+
+            self._m31_iod = iod_placement_reason() is not None
             # The shared projections use the last CTAs of the grid.
             # At 448 CTAs a concurrent attention/FFN stream could delay
             # some of them past the shared and reduce waits. Leave two
@@ -230,6 +234,7 @@ class MegaKernel:
             slots_tokens,
             self.config.experts_per_rank,
             m31_decode=bool(self.tile.get("m31_decode") and experts == 1),
+            m31_iod=self._m31_iod,
         )
 
     def _bound(self, recv_token_bound) -> int:

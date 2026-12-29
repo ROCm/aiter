@@ -45,6 +45,7 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
 from aiter.ops.flydsl.kernels.shared_expert_gfx1250 import build_shared_projection
 
 from ..s1f_stage1 import SCOPE_DEV, _uniform
+from .config import M31_IOD_M32_TOKENS, M31_M32_TOKENS
 from .protocol import (
     GATE_STRIDE,
     SH_NXCC,
@@ -124,6 +125,7 @@ def shared_tile(
     experts_per_rank: int = 0,
     *,
     m31_decode: bool = False,
+    m31_iod: bool = False,
 ) -> tuple:
     """The shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp); for a
     slots step of ``slots_tokens`` tokens (0: not slots) beside
@@ -141,7 +143,9 @@ def shared_tile(
         # On longer steps give the routed queue 24 of those CTAs back.
         if slots_tokens <= 64:
             return (64, 128, 128, 3, 1)
-        return (128, 128 if slots_tokens <= 92 else 256, 128, 3, 2)
+        # The shared FFN uses local tokens even for a padded receive bound.
+        cut = M31_IOD_M32_TOKENS if m31_iod else M31_M32_TOKENS
+        return (128, 128 if slots_tokens <= cut else 256, 128, 3, 2)
     epr, (lo, hi), tile = SH_SLOTS_TILE.get((hidden, inter), (0, (0, 0), None))
     if lo < slots_tokens <= hi and 0 < experts_per_rank <= epr:
         return tile

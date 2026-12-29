@@ -68,6 +68,9 @@ COMPACT_MAX_TOKENS = 8192
 M31_PREFILL_TOKENS = 16384
 M31_DECODE_TOKENS = 120
 M31_IOD_DECODE_TOKENS = 128
+# The 48-CTA shared tile uses the same cutoffs on the local token count.
+M31_M32_TOKENS = 92
+M31_IOD_M32_TOKENS = 108
 
 # AITER_EP8_RANK_LOAD / AITER_EP16_RANK_LOAD: set identically before sizing the
 # arena, placing weights or constructing a pipeline; never read device counts
@@ -751,7 +754,11 @@ def slots_variants(config) -> list:
         # rounded up from 120 to 128 keeps the same W2 reader and queue.
         limit = M31_IOD_DECODE_TOKENS if placed else M31_DECODE_TOKENS
         rows = limit * config.topk // config.experts_per_rank
-        steps = ((11, 16), (23, 32), (rows, 64), (None, None if placed else 64))
+        # IOD queues keep M32 competitive through 27 mean routed rows per
+        # expert. A local placement miss must not change the collective cut.
+        m32_tokens = M31_IOD_M32_TOKENS if placed else M31_M32_TOKENS
+        m32_rows = m32_tokens * config.topk // config.experts_per_rank
+        steps = ((11, 16), (m32_rows, 32), (rows, 64), (None, None if placed else 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.
