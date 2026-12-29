@@ -404,8 +404,9 @@ def start(kc):
                 )
         # Every STREAM kernel, not only LOC ones: an instance mixes them (a
         # layer whose weights stayed unplaced), and the next LOC launch of
-        # this parity claims from the head. Slots by domain (SLOC) too.
-        if const_expr(STREAM or SLOC):  # noqa: SIM102 - preserve DSL staging
+        # this parity claims from the head. An unplaced M3.1 slots layer
+        # may also precede a placed one on the same control block.
+        if const_expr(STREAM or SLOC or kc.M31_DECODE):  # noqa: SIM102
             if lane == fx.Int32(0):
                 buffer_store(
                     fx.Int32(0),
@@ -1180,7 +1181,8 @@ def gemm_queue(kc, n_mt):
     # Shared experts on a CTA set (megakernel.shared, SH_CTAS): the top
     # SH_CTAS CTAs run them first and take no static item -- the claims
     # start past the other CTAs' and a shared CTA joins with one. The XCC
-    # queues have no static items; SLOC's stay by rank.
+    # queues have no static items. SLOC uses a separate static prefix
+    # per domain and handles its own shared CTAs below.
     NSH = int(kc.SH_CTAS) if kc.SE else 0
     SHQ = bool(NSH) and not XQ and not (kc.SLOC and not STREAM)
     if const_expr(SHQ):
@@ -1341,7 +1343,7 @@ def gemm_queue(kc, n_mt):
     # domain's items in the unified order -- every GEMM1 item (m-major) of the
     # n-tiles in its runs of R1S, then every GEMM2 item of those in its runs of
     # R2S. A CTA's domain is ((bid + c) & 7) >> 2, c the launch's rotation; its
-    # first item is static (its rank in the domain), later ones come from its
+    # first item is normally static (its rank in the domain), later ones come from its
     # domain's head and, once that is spent, from the other's. Progress holds
     # as before: a domain's CTAs claim every GEMM1 item of their queue before
     # any GEMM2 one, so a GEMM2 item waits only on GEMM1 items already running
@@ -1358,6 +1360,11 @@ def gemm_queue(kc, n_mt):
     # domain. Static items go to the CTAs past the 8-CTA blocks that hold
     # CTA 0 or a producer; those claim their first.
     SLOC = bool(kc.SLOC) and not STREAM and not XQ
+    # M3.1 reserves the last NSH CTAs for the shared FFN. Keeping a
+    # static routed tile there would delay that tile until both shared
+    # projections finish. Each group of eight contains four CTAs per
+    # domain under every launch rotation. Let these CTAs join by claim.
+    shared_claim = bool(SLOC and kc.M31_DECODE and NSH)
     DQ = SLOC or CLOC
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
     if const_expr(DQ):
@@ -1366,6 +1373,8 @@ def gemm_queue(kc, n_mt):
         s_dom = s_xr >> fx.Int32(2)
         s_rank = (bid >> fx.Int32(3)) * fx.Int32(4) + (s_xr & fx.Int32(3))
         GD = G // 2
+        if const_expr(shared_claim):
+            GD = (G - NSH) // 2
         H1 = (NT1 - X1S) // 2
         C1 = 2 * H1 + X1S
         s_np = n_mt >> fx.Int32(1)
@@ -1412,9 +1421,13 @@ def gemm_queue(kc, n_mt):
         s_oth = s_head0 + (fx.Int32(1) - s_dom) * s_dh
         U = s_LL0 + s_LL1
         u = fx.Int32((s_rank < s_ll(s_dom)).select(s_off(s_dom) + s_rank, U))
-        if const_expr(CLOC):
-            u = fx.Int32((bid >= fx.Int32(8 * KB)).select(u, U))
-            if bid < fx.Int32(8 * KB):
+        if const_expr(CLOC or shared_claim):
+            if const_expr(CLOC):
+                by_claim = bid < fx.Int32(8 * KB)
+            else:
+                by_claim = bid >= fx.Int32(G - NSH)
+            u = fx.Int32(by_claim.select(U, u))
+            if by_claim:
                 if is_t0:
                     c_w = fx.Int32(GD) + _buffer_atomic_add_ret(
                         rsrc_ctl, s_own, 1, SCOPE_DEV

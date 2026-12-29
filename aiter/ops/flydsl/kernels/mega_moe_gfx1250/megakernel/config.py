@@ -129,7 +129,7 @@ def _m31_decode(config) -> bool:
     return (
         config.world_size == 8
         and _m31_recipe(config)
-        and (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") == "0"
+        and (os.environ.get("AITER_MOE_LOC", "0").strip() or "0") in ("0", "1")
     )
 
 
@@ -509,9 +509,10 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
-    if not placed and max_tokens_per_rank <= M31_DECODE_TOKENS and _m31_decode(config):
+    if max_tokens_per_rank <= M31_DECODE_TOKENS and _m31_decode(config):
         # With 16 experts per rank, 24 down tiles per expert keep more
-        # CTAs busy than 12 wide tiles.
+        # CTAs busy than 12 wide tiles. The 256 x 256 reader consumes
+        # the 512 x 128 placed W2 by pairing adjacent K tiles.
         tile.update(tile_n2=256, tile_k2=256, num_buffers2=3, m31_decode=True)
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
@@ -741,12 +742,12 @@ def slots_variants(config) -> list:
     placed = iod_placement_reason() is not None
     table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
     steps = by_shape(table, *shape, config.world_size)
-    if not placed and _m31_decode(config):
+    if _m31_decode(config):
         # At 48 tokens per rank a hot expert can already fill an M16
         # tile twice. Switch to M32 above 11 mean rows per expert.
-        # Split M64 at 120 tokens per rank even on a larger instance.
+        # Keep the original placed instance tile above the 120-token cut.
         rows = M31_DECODE_TOKENS * config.topk // config.experts_per_rank
-        steps = ((11, 16), (23, 32), (rows, 64), (None, 64))
+        steps = ((11, 16), (23, 32), (rows, 64), (None, None if placed else 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.

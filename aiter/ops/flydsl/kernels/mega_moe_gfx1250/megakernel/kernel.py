@@ -664,6 +664,7 @@ def make_megakernel(
     static = KCtx(
         GROUP_RESERVE=GROUP_RESERVE,
         BATCH_RESERVE=BATCH_RESERVE,
+        M31_DECODE=m31_decode,
         M31_PREFILL=m31_prefill,
         SLOT_DECODE=SLOT_DECODE,
         PHASE=PHASE,

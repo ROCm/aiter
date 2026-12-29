@@ -672,7 +672,37 @@ def _check_m31_variants(ctx):
             check(variants[-1][1] == 16384 * world, f"EP{world} IOD receive cap")
             for _, _, tile, _ in variants:
                 check(mk._reads_placed(tile, cfg), f"EP{world} incompatible tile")
-        check(not mk._m31_decode(config(8, 16384)), "EP8 keeps its IOD variants")
+        cfg = config(8, 16384)
+        variants = mk.slots_variants(cfg)
+        check(len(variants) == 4, "placed EP8 intervals")
+        prev = -1
+        for (lo, hi, t), (stop, m) in zip(variants, ((44, 16), (92, 32), (120, 64))):
+            check((lo, hi) == (prev, stop * 8), f"IOD EP8 interval at {stop}")
+            prev = hi
+            check(t.get("m31_decode") and t["tile_m"] == m, f"IOD EP8 at {stop}")
+            check((t["tile_n2"], t["tile_k2"]) == (256, 256), "IOD W2 reader")
+            check(mk._reads_placed(t, cfg), "IOD M3.1 tile incompatible")
+        lo, hi, tile = variants[-1]
+        check((lo, hi) == (120 * 8, mk.slots_recv_cap(cfg)), "IOD EP8 tail")
+        check(tile == mk.slots_tile(cfg), "keep the larger placed step unchanged")
+        check(not tile.get("m31_decode"), "IOD EP8 above 120")
+        for limit in (1, 44, 45, 92, 93, 120, 121):
+            cfg = config(8, limit)
+            steps = mk.slots_variants(cfg)
+            check(steps[-1][1] == limit * 8, f"IOD EP8 cap {limit}")
+            check(
+                all(mk._reads_placed(t, cfg) for _, _, t in steps),
+                f"IOD EP8 reader at cap {limit}",
+            )
+    for mode in ("2", "3"):
+        with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC=mode):
+            cfg = config(8, 16384)
+            check(not mk._m31_decode(cfg), f"unexpected decode mode {mode}")
+            check(
+                mk.slots_variants(cfg)
+                == [(-1, mk.slots_recv_cap(cfg), mk.slots_tile(cfg))],
+                f"unchanged IOD mode {mode}",
+            )
     check.settle()
 
 
