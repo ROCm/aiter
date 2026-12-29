@@ -24,6 +24,7 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import (
     AITER_FDA_ENABLE,
     FLASH_KDA_CHUNK,
+    _check_paged_call,
     flash_kda_fwd,
     flash_kda_supported,
 )
@@ -72,6 +73,13 @@ def chunk_delta_attn_fwd(
     state_cache: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    out_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-5,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple:
     """
     Forward pass for chunk_delta_attn.
@@ -108,8 +116,9 @@ def chunk_delta_attn_fwd(
                             of the default ``[K, V]``. Matches fla's option of the
                             same name.
         out:                Optional contiguous output buffer, same shape as
-                            ``v``. FlashKDA-only, like ``state_cache``.
-        state_cache:        Optional paged fp32 V-first cache. FlashKDA-only.
+                            ``v``.
+        state_cache:        Optional paged fp32 V-first cache, read and written in
+                            place by FlashKDA, gathered and written back off it.
 
     Returns:
         (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg)
@@ -155,19 +164,36 @@ def chunk_delta_attn_fwd(
             f"`chunk_size` must be either 32 or 64 for chunk_delta_attn, got {chunk_size}."
         )
 
-    if chunk_indices is None and cu_seqlens is not None:
+    host_plan = use_flash_kda and cu_seqlens_cpu is not None
+    if chunk_indices is None and cu_seqlens is not None and not host_plan:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
 
-    if state_cache is not None and not use_flash_kda:
-        raise ValueError(
-            "paged state_cache is only implemented on the FlashKDA path; "
-            "gather into initial_state, or pass a call that flash_kda_supported accepts"
+    # One contract for both routes, checked before anything is written.
+    _check_paged_call(
+        q,
+        v,
+        out=out,
+        state_cache=state_cache,
+        state_indices=state_indices,
+        has_initial_state=has_initial_state,
+        initial_state=initial_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+    )
+    if checkpoint_offsets is not None and not use_flash_kda:
+        raise NotImplementedError(
+            "prefill checkpoints are only implemented on the FlashKDA path"
         )
-    if out is not None and not use_flash_kda:
-        raise ValueError(
-            "out is only implemented on the FlashKDA path; use the returned "
-            "tensor, or pass a call that flash_kda_supported accepts"
-        )
+    # Off FlashKDA, a paged state_cache is served by gathering the initial
+    # states and writing the final ones back: FlashKDA's in-place walk for
+    # rows in [0, slots), so a caller need not know which path its arguments
+    # take. Neither route range-checks the rows (see `state_indices`).
+    paged = state_cache is not None and not use_flash_kda
+    if paged:
+        rows = state_indices.long()
+        fresh = has_initial_state.view(-1, 1, 1, 1) == 0
+        initial_state = state_cache[rows].masked_fill(fresh, 0)
+        output_final_state = True
 
     if use_flash_kda:
         o, final_state = flash_kda_fwd(
@@ -189,11 +215,18 @@ def chunk_delta_attn_fwd(
             state_cache=state_cache,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
+            out_gate=out_gate,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_state_indices=checkpoint_state_indices,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
         return o, final_state, None, None, None, None, None, None, None
 
-    # The kernels below index q, k, v and g with packed strides.
-    q, k, v, g = (t.contiguous() for t in (q, k, v, g))
+    # The kernels below index q, k, v, g and beta with packed strides.
+    q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
 
     # ------------------------------------------------------------------
     # Step 0 — Optional QK L2 normalization (matches FLA API)
@@ -282,6 +315,20 @@ def chunk_delta_attn_fwd(
         chunk_indices=chunk_indices,
         use_exp2=True,
     )
+
+    if out_gate is not None:
+        # The default pipeline has no fused norm: apply it here (fp32 math).
+        o_f = o.float()
+        o_f = o_f * torch.rsqrt(o_f.square().mean(-1, keepdim=True) + norm_eps)
+        o_f = o_f * norm_weight.float() * torch.sigmoid(out_gate.float())
+        o = o_f.to(o.dtype)
+
+    # `out` before the cache: a copy that fails must not leave it advanced.
+    if out is not None:
+        o = out.copy_(o)
+    if paged:
+        state_cache[rows] = final_state.to(state_cache.dtype)
+        final_state = None
 
     if not disable_recompute:
         w, u, qg, kg, v_new = None, None, None, None, None

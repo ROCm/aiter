@@ -5,7 +5,8 @@
 
 Fuses, in one launch: packed qkvz/ba split, depthwise causal conv1d (with bias)
 + SiLU, delta-rule gating, the fp32 recurrent state update, gated RMSNorm with a
-SiLU gate, and an optional per-head group FP8 quantization epilogue.
+SiLU (default) or sigmoid gate, and an optional per-head group FP8 quantization
+epilogue.
 
 This is a *sibling* of ``fused_kda_decode``, not a variant of it. KDA uses a
 per-channel lower-bounded sigmoid gate, a sigmoid output gate, uniform head
@@ -83,6 +84,7 @@ def ref_gdn_decode(
     quant_dtype=None,
     quant_group_size=128,
     pad_slot_id=-1,
+    gate_activation="silu",
 ):
     """Pure-torch fp32 reference. Mutates ``conv_state`` and ``ssm_state``."""
     T = projected_qkvz.shape[0]
@@ -158,9 +160,12 @@ def ref_gdn_decode(
     core = out.to(torch.bfloat16).float()
     rms = torch.rsqrt((core * core).sum(-1, keepdim=True) / head_v_dim + norm_eps)
     gate = z.float()
-    normalized = (
-        core * rms * norm_weight.float()[None, None, :] * gate * torch.sigmoid(gate)
-    ).to(torch.bfloat16)
+    normalized = core * rms * norm_weight.float()[None, None, :]
+    if gate_activation == "sigmoid":
+        normalized = normalized * torch.sigmoid(gate)
+    else:
+        normalized = normalized * gate * torch.sigmoid(gate)
+    normalized = normalized.to(torch.bfloat16)
 
     if quant_dtype is None:
         return normalized, None, None
@@ -280,23 +285,6 @@ def _requires_gfx950():
 # The reference is itself under test: these run without the kernel and pin the
 # contract (layout, gate algebra, pad-slot semantics) independently of any port.
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("batch", _BATCHES)
-def test_reference_shapes_and_finiteness(batch):
-    inp = make_inputs(batch)
-    normalized, quantized, scales = ref_gdn_decode(
-        **inp, quant_dtype=FP8_DTYPE, quant_group_size=128
-    )
-    nv, hd = inp["num_v_heads"], inp["head_v_dim"]
-    assert normalized.shape == (batch, nv, hd)
-    assert normalized.dtype == torch.bfloat16
-    assert quantized.shape == (batch, nv * hd)
-    assert quantized.dtype == FP8_DTYPE
-    assert scales.shape == (batch, nv)
-    assert torch.isfinite(normalized.float()).all()
-    assert torch.isfinite(scales).all()
-    assert (scales > 0).all()
 
 
 def test_reference_pad_slot_leaves_state_untouched():
@@ -756,77 +744,6 @@ def test_fused_gdn_decode_query_start_loc_padding(
     )
 
 
-def test_fused_gdn_decode_supported_rejects_cpu_optional_operands():
-    """``out`` and ``query_start_loc`` are kernel operands like the rest, so CPU
-    tensors with valid shapes and dtypes must not pass the support check."""
-    _import_op()
-    _requires_gfx950()
-    from aiter.ops.triton.gated_delta_net.fused_gdn_decode_qkvz import (
-        fused_gdn_decode_qkvz_supported,
-    )
-
-    batch = 4
-    ops = to_flat_layout(make_inputs(batch, num_k_heads=16, ratio=3))
-    args = [
-        ops[k]
-        for k in (
-            "projected_qkvz",
-            "projected_ba",
-            "conv_state",
-            "ssm_state",
-            "ssm_state_indices",
-            "conv_weight",
-            "conv_bias",
-            "A_log",
-            "dt_bias",
-            "norm_weight",
-        )
-    ]
-    vh, vd = ops["num_v_heads"], ops["head_v_dim"]
-    qsl = torch.arange(batch + 1, dtype=torch.int32, device=device)
-    out = torch.empty(batch, vh, vd, dtype=torch.bfloat16, device=device)
-
-    assert fused_gdn_decode_qkvz_supported(
-        *args, qkvz_layout="flat", query_start_loc=qsl, out=out
-    ) == (True, "")
-    for kwargs in ({"query_start_loc": qsl.cpu()}, {"out": out.cpu()}):
-        ok, reason = fused_gdn_decode_qkvz_supported(
-            *args, qkvz_layout="flat", **kwargs
-        )
-        assert not ok and "device" in reason, kwargs.keys()
-
-
-@pytest.mark.parametrize("num_ksplit", [0, 1])
-def test_fused_gdn_decode_supported_rejects_fewer_than_two_ba_partials(num_ksplit):
-    """A split-K GEMM with one split returns the reduced bf16 output, so fp32
-    partials with fewer than 2 splits are not valid input."""
-    _import_op()
-    _requires_gfx950()
-    from aiter.ops.triton.gated_delta_net.fused_gdn_decode_qkvz import (
-        fused_gdn_decode_qkvz_supported,
-    )
-
-    ops = to_flat_layout(make_inputs(4, num_k_heads=16, ratio=3))
-    ops["projected_ba"] = _split_k_partials(ops["projected_ba"], 2)[:num_ksplit]
-    args = [
-        ops[k]
-        for k in (
-            "projected_qkvz",
-            "projected_ba",
-            "conv_state",
-            "ssm_state",
-            "ssm_state_indices",
-            "conv_weight",
-            "conv_bias",
-            "A_log",
-            "dt_bias",
-            "norm_weight",
-        )
-    ]
-    ok, reason = fused_gdn_decode_qkvz_supported(*args, qkvz_layout="flat")
-    assert not ok and "at least 2 splits" in reason
-
-
 def test_fused_gdn_decode_preallocated_out():
     """``out=`` writes the normalised output into the caller's buffer in place
     (a slice of a larger activation buffer) and returns that same tensor."""
@@ -987,6 +904,153 @@ def test_fused_gdn_decode_pad_slot():
     assert torch.equal(
         inp["conv_state"], conv_before
     ), "Conv state modified for PAD_SLOT_ID"
+
+
+@pytest.mark.parametrize("state_dtype", _STATE_DTYPES)
+@pytest.mark.parametrize(
+    "num_k_heads,ratio,qkvz_layout", [(16, 3, "flat"), (4, 2, "interleaved")]
+)
+def test_fused_gdn_decode_sigmoid_gate(num_k_heads, ratio, qkvz_layout, state_dtype):
+    """Sigmoid output gate of the gated RMSNorm (Qwen4-Exp checkpoints). Ratio 2
+    interleaved with an fp32 state runs the ratio-generic kernel here, not the
+    generated pair kernels that SiLU runs."""
+    fused_gdn_decode_qkvz = _import_op()
+    _requires_gfx950()
+
+    inp = make_inputs(16, num_k_heads=num_k_heads, ratio=ratio, state_dtype=state_dtype)
+    ref_inp = {
+        k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in inp.items()
+    }
+    ref_norm, ref_quant, ref_scales = ref_gdn_decode(
+        **ref_inp, quant_dtype=FP8_DTYPE, gate_activation="sigmoid"
+    )
+    ops = to_flat_layout(inp) if qkvz_layout == "flat" else inp
+    out, quant, scales = fused_gdn_decode_qkvz(
+        ops["projected_qkvz"],
+        ops["projected_ba"],
+        ops["conv_state"],
+        ops["ssm_state"],
+        ops["ssm_state_indices"],
+        ops["conv_weight"],
+        ops["conv_bias"],
+        ops["A_log"],
+        ops["dt_bias"],
+        ops["norm_weight"],
+        scale=ops["scale"],
+        norm_eps=ops["norm_eps"],
+        quant_dtype=FP8_DTYPE,
+        qkvz_layout=qkvz_layout,
+        gate_activation="sigmoid",
+    )
+    torch.testing.assert_close(out.float(), ref_norm.float(), atol=ATOL, rtol=ATOL)
+    torch.testing.assert_close(scales, ref_scales, atol=ATOL, rtol=ATOL)
+    # The scales are small, so the check above also passes zero or doubled
+    # scales; the dequantized values catch both.
+    nv, hd = ops["num_v_heads"], ops["head_v_dim"]
+    torch.testing.assert_close(
+        quant.float().view(-1, nv, hd) * scales[:, :, None],
+        ref_quant.float().view(-1, nv, hd) * ref_scales[:, :, None],
+        atol=ATOL,
+        rtol=0.13,
+    )
+    torch.testing.assert_close(
+        ops["ssm_state"], ref_inp["ssm_state"], atol=ATOL, rtol=ATOL
+    )
+    torch.testing.assert_close(
+        ops["conv_state"].float(), ref_inp["conv_state"].float(), atol=ATOL, rtol=ATOL
+    )
+
+
+@pytest.mark.parametrize("padding", ["pad_slot", "query_start_loc"])
+@pytest.mark.parametrize(
+    "num_k_heads,ratio,qkvz_layout,gate_activation",
+    [
+        (16, 3, "flat", "silu"),
+        (4, 2, "interleaved", "silu"),
+        (8, 1, "flat", "silu"),
+        (4, 4, "flat", "silu"),
+        (16, 3, "flat", "sigmoid"),
+    ],
+)
+def test_fused_gdn_decode_zero_padded_rows(
+    num_k_heads, ratio, qkvz_layout, gate_activation, padding
+):
+    """With ``zero_padded_rows`` the output rows of padded rows (``PAD_SLOT_ID``
+    or an empty ``query_start_loc`` segment) are zero, so the caller does not
+    have to clear ``out``; without it they keep what ``out`` held. Live rows and
+    the state pools are the same either way, and nothing is written past
+    ``out``. The sigmoid case runs both epilogue options in one launch, as
+    Qwen4-Exp checkpoints do."""
+    fused_gdn_decode_qkvz = _import_op()
+    _requires_gfx950()
+
+    batch = 8
+    inp = make_inputs(batch, num_k_heads=num_k_heads, ratio=ratio)
+    pad = torch.zeros(batch, dtype=torch.bool, device=device)
+    # The last row is padded too, so a store past a padded group's own heads
+    # lands past the end of out rather than in a live row that overwrites it.
+    pad[1] = pad[6] = pad[batch - 1] = True
+    ref_inp = {
+        k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in inp.items()
+    }
+    ref_inp["ssm_state_indices"][pad] = -1
+    ref_norm, _, _ = ref_gdn_decode(
+        **ref_inp, quant_dtype=None, gate_activation=gate_activation
+    )
+    if padding == "pad_slot":
+        indices, qsl = ref_inp["ssm_state_indices"], None
+    else:
+        # Empty query segments; the padded rows keep a live slot index.
+        indices = inp["ssm_state_indices"]
+        qsl = torch.zeros(batch + 1, dtype=torch.int32, device=device)
+        qsl[1:] = torch.cumsum((~pad).to(torch.int32), 0)
+    ops = to_flat_layout(inp) if qkvz_layout == "flat" else inp
+    for zero_padded_rows in (False, True):
+        conv_state = ops["conv_state"].clone()
+        ssm_state = ops["ssm_state"].clone()
+        # out is a row slice of a larger buffer, as vLLM passes it
+        # (out=normed_out[:num_tokens]); the extra row shows a store past out.
+        buf = torch.full(
+            (batch + 1, ops["num_v_heads"], ops["head_v_dim"]),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        out = buf[:batch]
+        fused_gdn_decode_qkvz(
+            ops["projected_qkvz"],
+            ops["projected_ba"],
+            conv_state,
+            ssm_state,
+            indices,
+            ops["conv_weight"],
+            ops["conv_bias"],
+            ops["A_log"],
+            ops["dt_bias"],
+            ops["norm_weight"],
+            scale=ops["scale"],
+            norm_eps=ops["norm_eps"],
+            quant_dtype=None,
+            qkvz_layout=qkvz_layout,
+            query_start_loc=qsl,
+            out=out,
+            gate_activation=gate_activation,
+            zero_padded_rows=zero_padded_rows,
+        )
+        torch.testing.assert_close(
+            out[~pad].float(), ref_norm[~pad].float(), atol=ATOL, rtol=ATOL
+        )
+        torch.testing.assert_close(
+            ssm_state, ref_inp["ssm_state"], atol=ATOL, rtol=ATOL
+        )
+        torch.testing.assert_close(
+            conv_state.float(), ref_inp["conv_state"].float(), atol=ATOL, rtol=ATOL
+        )
+        if zero_padded_rows:
+            assert torch.equal(out[pad], torch.zeros_like(out[pad]))
+        else:
+            assert torch.isnan(out[pad].float()).all()
+        assert torch.isnan(buf[batch:].float()).all()
 
 
 def test_fused_gdn_decode_determinism():

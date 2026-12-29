@@ -5,6 +5,7 @@
 
 import functools
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.moe_common import GateMode
 
 # a16w4 (bf16 A x mxfp4 W) SiTUv2 is now served by the ported FlyDSL kernel
@@ -26,6 +27,7 @@ __all__ = [
 ]
 
 
+@aot_factory("mixed_moe_gemm1")
 @functools.cache
 def compile_mixed_moe_gemm1(
     *,
@@ -53,6 +55,7 @@ def compile_mixed_moe_gemm1(
     gate_mode: GateMode = GateMode.SEPARATED,
     a_scale_one: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     k_wave: int = 1,
     v2_output_layout: bool = False,
 ):
@@ -82,11 +85,13 @@ def compile_mixed_moe_gemm1(
         gate_mode=gate_mode,
         a_scale_one=a_scale_one,
         xcd_swizzle=xcd_swizzle,
+        num_xcds=num_xcds,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
     )
 
 
+@aot_factory("mixed_moe_gemm2")
 @functools.cache
 def compile_mixed_moe_gemm2(
     *,
@@ -114,6 +119,7 @@ def compile_mixed_moe_gemm2(
     b_nt: int = 0,
     xcd_swizzle: int = 0,
     use_global_a: bool = True,
+    num_xcds: int = 8,
 ):
     """Compile an ordinary stage2 MoE kernel."""
     return compile_mixed_moe_gemm2_common(
@@ -141,4 +147,5 @@ def compile_mixed_moe_gemm2(
         cu_num_mul=cu_num_mul,
         b_nt=b_nt,
         xcd_swizzle=xcd_swizzle,
+        num_xcds=num_xcds,
     )

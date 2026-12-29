@@ -9,8 +9,10 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_csv_validation.py` | 0 | No | Tuned CSV integrity: duplicates (all families), invalid times, errRatio, git conflicts |
 | `test_tuner_infra.py` | 1 | No | `base_tuner` utilities: CSV I/O, merge, dedup, calculate, post_process topk, update_config_files |
 | `test_arch_resolution.py` | 1 | No | GPU SKU resolution: `get_device_name` (MI300X/MI300A/MI308X), `_get_pci_chip_id`, `gfx_from_cu_num`, `get_build_targets` CU-count handling, `normalize_fp8_dtype` |
-| `test_compare_logic.py` | 1 | No | Compare/update_improved: `_build_compare_update_plan`, `_merge_compare_filtered_results` |
-| `test_mp_tuner_logic.py` | 1 | No | `mp_tuner` polling: timeout, AcceleratorError, KeyError, pool restart |
+| `test_compare_logic.py` | 1 | No | Compare/update_improved: `_build_compare_update_plan`, `_merge_compare_filtered_results`, auto-select removal, stale rows retuned |
+| `test_mp_tuner_logic.py` | 1 | No | `mp_tuner` polling: timeout, AcceleratorError, KeyError, pool restart, resubmitting a faulted group's remaining candidates, fault detection by type or failing synchronize |
+| `test_mp_tuner_fault.py` | 2 | Yes | `mp_tuner` when a candidate faults, kills its worker, or fails preparing inputs: only that candidate fails, for untyped and `return_status` callers |
+| `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
@@ -18,14 +20,12 @@ Minimal test suite for validating the aiter tuning infrastructure.
 
 ## CI coverage
 
-Fast deterministic tuning validation is part of the normal pull-request test
-sharding through `.github/scripts/split_tests.sh`. That gate includes CSV
-validation, shape-collision checks, and the mixed-MXFP tuner unit tests.
-
-The full Level 0+1 workflow repeats the broader CPU suite on its daily/manual
-schedule. GPU tuner-pipeline and all-shape `--run_config` validation remain
-scheduled/manual because they require gfx950 and have substantially longer
-runtime budgets.
+The normal Aiter standard pull-request shard does not own tuning tests.
+Tuning validation belongs to the `Tuning Tests` workflow, which runs on a
+daily/manual schedule. Level 0+1 covers the CPU tuning checks, and the Level 2
+GPU job covers `mp_tuner` fault handling and tuner-pipeline smoke tests. The
+all-shape `--run_config` validation remains scheduled/manual because it
+requires gfx950 and has a substantially longer runtime budget.
 
 ## Tuner family coverage
 
@@ -71,7 +71,8 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
 python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v
 
 # Level 2: pipeline smoke (~10min)
-python3 -m unittest op_tests.tuning_tests.test_tune_pipeline -v
+python3 -m unittest op_tests.tuning_tests.test_mp_tuner_fault \
+  op_tests.tuning_tests.test_tune_pipeline -v
 
 # Level 2: run_config validation (~20min, all tuned CSVs)
 python3 -m unittest op_tests.tuning_tests.test_run_config -v

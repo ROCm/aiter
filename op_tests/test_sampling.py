@@ -78,9 +78,8 @@ def test_top_k_renorm_probs(batch_size, vocab_size, k):
 def test_top_k_renorm_probs_per_row_k(batch_size, vocab_size):
     """Per-row top-k tensor: small k, k > 50, and disabled (k == vocab_size).
 
-    Only the scalar overload was covered, and it is the one case where the
-    host-side `max_k` always equals the per-row k. A tensor sends
-    `top_k_val = 0`, which falls back to `max_k = 50`.
+    Exercise per-row k independently of the scalar placeholder, including
+    values above the historical host-side default of 50.
     """
     torch.manual_seed(42)
     pre_norm_prob = torch.rand(batch_size, vocab_size).to(0)
@@ -112,6 +111,118 @@ def test_top_k_renorm_probs_per_row_k(batch_size, vocab_size):
             rtol=1e-3,
             atol=1e-3,
         )
+
+
+@pytest.mark.parametrize("disabled_k", [-1, 0])
+@pytest.mark.parametrize("mode", ["scalar", "uniform_tensor", "mixed_tensor"])
+@pytest.mark.parametrize("vocab_size", [17, 500, 128256])
+def test_top_k_renorm_probs_disabled(disabled_k, mode, vocab_size):
+    """Disabled rows preserve the distribution and remain safe to sample."""
+    torch.manual_seed(42)
+    ks = [disabled_k] * 6
+    if mode == "mixed_tensor":
+        ks = [disabled_k, 10, 100, vocab_size, vocab_size + 1, disabled_k]
+    probs = torch.randn(len(ks), vocab_size).softmax(dim=-1)
+    original_probs = probs.clone()
+    k_arr = None if mode == "scalar" else torch.tensor(ks, dtype=torch.int32)
+    original_k = None if k_arr is None else k_arr.clone()
+    # A tensor must take precedence over even a positive scalar placeholder.
+    k_scalar = disabled_k if k_arr is None else 1
+
+    result = torch.ops.aiter.top_k_renorm_probs(probs, k_arr, k_scalar)
+    expected = probs.clone()
+    for row, k in enumerate(ks):
+        if 0 < k < vocab_size:
+            pivot = probs[row].topk(k).values[-1]
+            expected[row].masked_fill_(probs[row] < pivot, 0)
+    expected /= expected.sum(dim=-1, keepdim=True)
+
+    assert torch.isfinite(result).all()
+    assert (result >= 0).all()
+    torch.testing.assert_close(result.sum(dim=-1), torch.ones(len(ks)))
+    torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-7)
+    assert torch.equal(result > 0, expected > 0)
+    torch.testing.assert_close(probs, original_probs, rtol=0, atol=0)
+    if k_arr is not None:
+        assert torch.equal(k_arr, original_k)
+
+    # Check probabilities first so a regression cannot poison the GPU context
+    # with the downstream multinomial assertion seen in ATOM #3967.
+    samples = torch.multinomial(result, num_samples=32, replacement=True)
+    assert (expected.gather(1, samples) > 0).all()
+
+
+_RADIX_ROWSTART_SRC = """
+#include "sampling.cuh"
+extern "C" void {{func_name}}(void* in, void* row_starts, void* row_ends,
+                              void* out, void* out_idx, void* pivot, void* norm,
+                              int len, int k, void* stream) {
+    auto s = reinterpret_cast<hipStream_t>(stream);
+    size_t buf_size = 0;
+    radix_topk::standalone_stable_radix_10bits<float, int, true>(
+        nullptr, buf_size, (float*)in, 1, (int64_t)len, (int*)row_starts,
+        (int*)row_ends, k, (float*)out, (int*)out_idx, true, s);
+    void* buf = nullptr;
+    (void)hipMalloc(&buf, buf_size);
+    radix_topk::standalone_stable_radix_10bits<float, int, true>(
+        buf, buf_size, (float*)in, 1, (int64_t)len, (int*)row_starts,
+        (int*)row_ends, k, (float*)out, (int*)out_idx, true, s, 0,
+        (float*)pivot, (float*)norm, nullptr);
+    (void)hipStreamSynchronize(s);
+    (void)hipFree(buf);
+}
+"""
+
+
+# No public op passes rowStarts to radix_topk_one_block_kernel, so call it via a shim.
+@pytest.mark.parametrize(
+    "length,k,row_start,row_end",
+    [(4096, 8, 1000, 1005), (1024, 3, 512, 1024)],  # copy path, radix path
+)
+def test_radix_topk_row_start(length, k, row_start, row_end):
+    from jinja2 import Template
+
+    from csrc.cpp_itfs.torch_utils import torch_to_c_types
+    from csrc.cpp_itfs.utils import AITER_CORE_DIR, compile_template_op
+
+    d = f"{AITER_CORE_DIR}/csrc/cpp_itfs"
+    func = compile_template_op(
+        Template(_RADIX_ROWSTART_SRC),
+        "test_radix_topk_row_start",
+        [f"{d}/utils.h", f"{d}/sampling/sampling.cuh", f"{d}/sampling/vec_dtypes.cuh"],
+    )
+
+    torch.manual_seed(0)
+    probs = (torch.randperm(length) + 1).float().unsqueeze(0) / length
+    starts = torch.tensor([row_start], dtype=torch.int32)
+    ends = torch.tensor([row_end], dtype=torch.int32)
+    out = torch.empty(1, k)
+    out_idx = torch.empty(1, k, dtype=torch.int32)
+    pivot = torch.empty(1)
+    norm = torch.empty(1)
+    func(
+        *torch_to_c_types(
+            probs,
+            starts,
+            ends,
+            out,
+            out_idx,
+            pivot,
+            norm,
+            length,
+            k,
+            torch.cuda.current_stream(),
+        )
+    )
+
+    n = min(k, row_end - row_start)
+    ref_vals, ref_idx = probs[0, row_start:row_end].topk(n)
+    got_idx = out_idx[0, :n].long()
+    assert torch.equal(got_idx.sort().values, (ref_idx + row_start).sort().values)
+    assert torch.equal(out[0, :n], probs[0, got_idx])
+    torch.testing.assert_close(norm[0], 1.0 / ref_vals.sum(), rtol=1e-4, atol=0)
+    ref_pivot = ref_vals[-1].item() if row_end - row_start > k else 0.0
+    assert pivot[0].item() == ref_pivot
 
 
 # Runs in a child process: the workspace is a function-local `static`, malloc'd
@@ -199,6 +310,41 @@ def test_top_k_top_p_joint_sampling_from_probs(batch_size, vocab_size, p, k):
         assert torch.all(mask[torch.arange(batch_size), samples] == 1), normalized_prob[
             torch.arange(batch_size), samples
         ]
+
+
+@pytest.mark.parametrize("disabled_k", [-1, 0])
+@pytest.mark.parametrize("mode", ["scalar", "uniform_tensor", "mixed_tensor"])
+@pytest.mark.parametrize("vocab_size", [17, 500, 128256])
+@pytest.mark.parametrize("p", [0.5, 1.0])
+def test_top_k_top_p_sampling_disabled_top_k(disabled_k, mode, vocab_size, p):
+    """k <= 0 disables top-k, as in top_k_renorm_probs.
+
+    With the same RNG state, a disabled row must draw exactly the token that
+    k == vocab_size (which keeps every candidate) draws.
+    """
+    torch.manual_seed(42)
+    ks = [disabled_k] * 6
+    if mode == "mixed_tensor":
+        ks = [disabled_k, 1, 10, vocab_size, vocab_size + 1, disabled_k]
+    probs = torch.randn(len(ks), vocab_size).softmax(dim=-1)
+    ref_ks = [vocab_size if k <= 0 else k for k in ks]
+    if mode == "scalar":
+        args, ref_args = (None, disabled_k), (None, vocab_size)
+    else:
+        # A tensor must take precedence over a positive scalar placeholder.
+        args = (torch.tensor(ks, dtype=torch.int32), 1)
+        ref_args = (torch.tensor(ref_ks, dtype=torch.int32), 1)
+
+    for seed in range(20):
+        torch.manual_seed(seed)
+        samples = torch.ops.aiter.top_k_top_p_sampling_from_probs(
+            probs, None, *args, None, p, deterministic=True
+        )
+        torch.manual_seed(seed)
+        expected = torch.ops.aiter.top_k_top_p_sampling_from_probs(
+            probs, None, *ref_args, None, p, deterministic=True
+        )
+        assert torch.equal(samples, expected), (seed, samples, expected)
 
 
 def _create_controlled_probs(scenario: str, vocab_size: int = 1000):
@@ -681,6 +827,8 @@ def test_top_k_top_p_fast_path_vs_core_equivalence(vocab_size, k, p):
 
 if __name__ == "__main__":
     test_top_k_top_p_joint_sampling_from_probs(40, 129280, 0.6, 20)
+    test_radix_topk_row_start(4096, 8, 1000, 1005)
+    test_radix_topk_row_start(1024, 3, 512, 1024)
     # test_top_k_top_p_statistical_distribution(10, 10000, 5, 0.3)
     # test_top_k_renorm_probs(1, 129280, 10)
     # test_top_p_sampling(1, 129280, 0.1)

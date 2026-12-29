@@ -10,6 +10,7 @@ import contextlib
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import memref as memref_dialect
+from flydsl.expr import rocdl
 from flydsl.expr.meta import dsl_loc_tracing
 from flydsl.expr.rocdl import tdm_ops as _tdm_ops
 from flydsl.expr.typing import Vector as Vec
@@ -27,12 +28,30 @@ __all__ = [
     "TDMDescriptor2D",
     "clamp_tensor_descriptor_2d_inner_extent",
     "make_tensor_descriptor_2d",
+    "prefetch_l2",
     "tensor_load_2d",
+    "tensor_load_3d",
     "tensor_wait",
     "update_tensor_descriptor_2d_addr64",
     "update_tensor_descriptor_2d_lds_addr",
     "update_tensor_descriptor_2d_pred",
+    "with_dim2",
 ]
+
+
+_PREFETCH_TH_LOAD_NT = 1  # TH_LOAD_NT: non-temporal load hint (avoid GL1 pollution).
+
+
+def prefetch_l2(addr):
+    """Issue a single-address SE-scoped (GL2) non-temporal prefetch for ``addr``."""
+    dtype = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Global, 1)
+    ptr = fx.inttoptr(dtype, addr)
+    policy = ir.IntegerAttr.get(
+        fx.Int32.ir_type, _tdm_ops.PREFETCH_SCOPE_SE | _PREFETCH_TH_LOAD_NT
+    )
+    # No FlyDSL API issues a single-address global prefetch with a custom cache
+    # policy (tdm_ops.l2_prefetch_tile takes a 2D tile and scope only).
+    fx.rocdl.global_prefetch(ptr.llvm_ptr, cache_policy=policy)
 
 
 def _fly_lds_base_index(raw: ir.Value) -> ir.Value:
@@ -159,4 +178,55 @@ def update_tensor_descriptor_2d_pred(desc: TDMDescriptor2D, pred) -> TDMDescript
     return TDMDescriptor2D(
         dgroup0=Vec.from_elements([pred, g0[1], g0[2], g0[3]], fx.Int32).ir_value(),
         dgroup1=desc.dgroup1,
+    )
+
+
+_TILE_DIM2_SGPR = 4  # GROUP1 sgpr4[31:16] holds tile_dim2[15:0]
+_DIM1_STRIDE_HI_SGPR = 7  # GROUP1 sgpr7[31:0]  holds tensor_dim1_stride[47:16]
+
+
+@dsl_loc_tracing
+def with_dim2(
+    desc: TDMDescriptor2D,
+    tile_dim2: int,
+    dim2_stride,
+) -> TDMDescriptor2D:
+    """Attach a 3rd dimension (``tile_dim2`` slices separated by ``dim2_stride``
+    bytes) to a 2-D descriptor for :func:`tensor_load_3d`."""
+    g1 = Vec(desc.dgroup1)
+    lanes = [fx.Uint32(g1[i]) for i in range(8)]
+    s64 = fx.Uint64(dim2_stride)
+    s_lo16 = fx.Uint32(s64 & fx.Uint64(0xFFFF))
+    s_hi32 = fx.Uint32((s64 >> fx.Uint64(16)) & fx.Uint64(0xFFFFFFFF))
+    lanes[_TILE_DIM2_SGPR] = (lanes[_TILE_DIM2_SGPR] & fx.Uint32(0xFFFF)) | fx.Uint32(
+        (tile_dim2 & 0xFFFF) << 16
+    )
+    lanes[_DIM1_STRIDE_LO_SGPR] = (lanes[_DIM1_STRIDE_LO_SGPR] & fx.Uint32(0xFFFF)) | (
+        s_lo16 << 16
+    )
+    lanes[_DIM1_STRIDE_HI_SGPR] = s_hi32
+    return TDMDescriptor2D(
+        dgroup0=desc.dgroup0,
+        dgroup1=Vec.from_elements(lanes, fx.Uint32).ir_value(),
+    )
+
+
+@dsl_loc_tracing
+def tensor_load_3d(
+    desc: TDMDescriptor2D,
+    tensor_dim2,
+    cache_policy: int = 0,
+) -> None:
+    """Issue a 3-D TDM async load (Global -> LDS); ``tensor_dim2 == 0`` acts as 2-D."""
+    z = fx.Int32(0)
+    dg2 = Vec.from_elements([fx.Int32(tensor_dim2), z, z, z], fx.Int32).ir_value()
+    dg3 = as_ir_value(_tdm_ops._zero_dgroup_v4i32())
+    dg4 = as_ir_value(_tdm_ops._zero_dgroup_v8i32())
+    rocdl.tensor_load_to_lds(
+        as_ir_value(desc.dgroup0),
+        as_ir_value(desc.dgroup1),
+        dg2,
+        dg3,
+        dg4,
+        cache_policy=_tdm_ops._cache_policy_attr(cache_policy),
     )
