@@ -320,7 +320,6 @@ def start(kc):
     launch's counters."""
     COMPACT, EARLY, EPR_CH, EPR_PAD = kc.COMPACT, kc.EARLY, kc.EPR_CH, kc.EPR_PAD
     G, STREAM, addr_ctl = kc.G, kc.STREAM, kc.addr_ctl
-    SLOC = bool(kc.SLOC)
     bc, bid, is_t0, lane, rsrc_actl = kc.bc, kc.bid, kc.is_t0, kc.lane, kc.rsrc_actl
     rsrc_ctl, wave = kc.rsrc_ctl, kc.wave
 
@@ -402,11 +401,10 @@ def start(kc):
                     fx.Int32(CTL_XQ) + other * fx.Int32(XQ_PAR) + lane * fx.Int32(32),
                     cache_modifier=SCOPE_DEV,
                 )
-        # Every STREAM kernel, not only LOC ones: an instance mixes them (a
-        # layer whose weights stayed unplaced), and the next LOC launch of
-        # this parity claims from the head. An unplaced M3.1 slots layer
-        # may also precede a placed one on the same control block.
-        if const_expr(STREAM or SLOC or kc.M31_DECODE):  # noqa: SIM102
+        # Slots and STREAM share a control block across placed and plain
+        # layers of one variant. Even a plain layer must clear the next
+        # parity's second head, including the slots tail above decode.
+        if const_expr(STREAM or not COMPACT):  # noqa: SIM102
             if lane == fx.Int32(0):
                 buffer_store(
                     fx.Int32(0),
