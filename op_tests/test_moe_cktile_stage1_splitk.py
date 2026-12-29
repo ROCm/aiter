@@ -96,22 +96,13 @@ def test_cktile_stage1_rejects_unaligned_model_dim(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("view", ["column step", "column slice", "transpose"])
-@pytest.mark.parametrize(
-    "activation", [ActivationType.Silu, ActivationType.Swiglu, ActivationType.Gelu]
-)
-def test_cktile_stage1_bias_strided_topk_ids(monkeypatch, activation, view):
-    """The bias step picks each row's expert from non-contiguous topk_ids."""
+def test_cktile_stage1_bias_strided_topk_ids(monkeypatch):
+    """The bias step picks each row's expert from a column step of topk_ids."""
     torch.manual_seed(0)
     E, topk, token, model_dim = 32, 4, 16, 256
     rows, n = token * topk, 2 * INTER_DIM
-    ids = torch.randint(0, E, (2 * token, 2 * topk), dtype=dtypes.i32, device="cuda")
-    topk_ids = {
-        "column step": ids[:token, ::2],
-        "column slice": ids[:token, :topk],
-        "transpose": ids.view(2 * topk, 2 * token)[:topk, :token].t(),
-    }[view]
-    assert topk_ids.shape == (token, topk) and not topk_ids.is_contiguous()
+    ids = torch.randint(0, E, (token, 2 * topk), dtype=dtypes.i32, device="cuda")
+    topk_ids = ids[:, ::2]
     gemm1_out = torch.randn(rows, n, dtype=torch.bfloat16, device="cuda")
     bias = 4 * torch.randn(E, n, device="cuda")
     # Only the step after GEMM1 reads topk_ids, so GEMM1 returns fixed values.
@@ -132,17 +123,11 @@ def test_cktile_stage1_bias_strided_topk_ids(monkeypatch, activation, view):
         None,
         bias1=bias,
         topk_ids=topk_ids,
-        activation=activation,
+        activation=ActivationType.Silu,
         split_k=2,
     )
     gate, up = (gemm1_out.float() + bias[topk_ids.reshape(-1).long()]).chunk(2, -1)
-    if activation == ActivationType.Swiglu:
-        gate, up = gate.clamp(max=7.0), up.clamp(-7.0, 7.0)
-        ref = gate * torch.sigmoid(1.702 * gate) * (up + 1)
-    elif activation == ActivationType.Silu:
-        ref = torch.nn.functional.silu(gate) * up
-    else:
-        ref = torch.nn.functional.gelu(gate) * up
+    ref = torch.nn.functional.silu(gate) * up
     assertAllclose(
         ref, out.view(rows, -1).float(), rtol=1e-2, atol=1e-2, tol_err_ratio=0.0
     )

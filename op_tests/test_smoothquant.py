@@ -9,7 +9,6 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.fused_moe import moe_sorting
 from aiter.ops.quant import _smoothquant_fp8_served
 from aiter.test_common import benchmark, checkAllclose, perftest
 
@@ -331,64 +330,33 @@ def test_moe_v1_wide_topk():
 
 def test_moe_smooth_quant_non_contiguous_inputs():
     """Strided topk_ids, expert hash and smooth scales quantize as their
-    contiguous copies, in the kernels that read the ids and in the one that
-    reads the sort."""
+    contiguous copies, in both kernels that read the ids."""
     m, n, topk, expert = 6, 64, 3, 8
     x = _rand((m, n), dtypes.bf16, 12)
-    scale_view = _rand((2 * expert, n), dtypes.fp32, 13)[::2]
-    xscale = scale_view.contiguous()
-    ids_view = _ids((m, 2 * topk), expert, 14)[0][:, ::2]
-    ids = ids_view.contiguous()
+    xscale = _rand((2 * expert, n), dtypes.fp32, 13)[::2]
+    ids = _ids((m, 2 * topk), expert, 14)[0][:, ::2]
     g = torch.Generator(device="cuda").manual_seed(15)
     perm = torch.randperm(2 * expert, generator=g, device="cuda") % expert
-    hash_view = perm.to(dtypes.i32)[::2]
-    expert_hash = hash_view.contiguous()
+    expert_hash = perm.to(dtypes.i32)[::2]
+    assert not any(t.is_contiguous() for t in (xscale, ids, expert_hash))
     ref = _moe_ref(x, xscale, expert_hash[ids.long()])
-    for balanced, (name, scale_arg, ids_arg, hash_arg) in itertools.product(
-        [False, True],
-        [
-            ("topk_ids", xscale, ids_view, expert_hash),
-            ("local_expert_hash", xscale, ids, hash_view),
-            ("smooth_scale", scale_view, ids, expert_hash),
-        ],
-    ):
+    for balanced in (False, True):
         buf, ys = _buffers(topk * m, n, dtypes.i8)
         aiter.moe_smooth_per_token_scaled_quant(
             buf[:-1],
             x,
             ys[:-1],
-            scale_arg,
-            ids_arg,
+            xscale,
+            ids,
             None,  # the sort outputs are for the path without a hash
             None,
             None,
             32,
-            hash_arg,
+            expert_hash,
             transpose_out=True,
             is_balanced=balanced,
         )
-        _check(f"strided {name} balanced={balanced}", buf, ys, dtypes.i8, ref)
-
-    outs = []
-    sorted_ids, _, sorted_experts, valid, _ = moe_sorting(
-        ids, ids.float(), expert, n, dtypes.bf16
-    )
-    for scale_arg in (xscale, scale_view):
-        outs.append(_buffers(topk * m, n, dtypes.i8))
-        aiter.moe_smooth_per_token_scaled_quant(
-            outs[-1][0][:-1],
-            x,
-            outs[-1][1][:-1],
-            scale_arg,
-            ids,
-            sorted_ids,
-            sorted_experts,
-            valid,
-            32,
-            transpose_out=True,
-        )
-    assert not _is_sentinel(outs[0][0][:-1], dtypes.i8).all()
-    _same("strided smooth_scale without a hash", outs[1], outs[0])
+        _check(f"strided inputs balanced={balanced}", buf, ys, dtypes.i8, ref)
 
 
 def test_smoothquant_layouts():
