@@ -35,8 +35,8 @@ ASM2 = ("sort", "quant.a1", "asm.stage1", "quant.inter", "ck.gemm2")
 FLAT = ("sort.flat", "asm.fmoe_1stage")
 WHOLE = (ranking_table.WHOLE_GRAPH,)
 ABOVE_16 = (
-    "fp8_per_token[not flydsl_clamps_by_default, fmoe_1stage, m>16, "
-    "not swiglu_other_clamp]"
+    "fp8_per_token[not flydsl_clamps_by_default, not pt_fp8_flydsl_default, "
+    "fmoe_1stage, m>16, not swiglu_other_clamp]"
 )
 
 
@@ -49,11 +49,11 @@ def _gfx950(monkeypatch):
         yield
 
 
-def _ptok(m, inter_dim=256):
+def _ptok(m, inter_dim=256, *, cu_num=256):
     args = (m, 7168, inter_dim, 256, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
     args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
     return MoeProblem.from_legacy_key(
-        *args, arch="gfx950", cu_num=256, is_shuffled=True
+        *args, arch="gfx950", cu_num=cu_num, is_shuffled=True
     )
 
 
@@ -63,9 +63,11 @@ def _segments():
     return a8w8_ptok.SEGMENTS
 
 
-def _key(m, times, tuned_us=None, inter_dim=256, label=None):
+def _key(m, times, tuned_us=None, inter_dim=256, label=None, *, cu_num=128):
     """`KeyTimes` of fp8 per-token at `m`: `times` {structure: us or a reason}."""
-    p = _ptok(m, inter_dim)
+    # The cut and hint tests need both sides of the CK / ASM split. On 256 CUs
+    # the small-M side runs a FlyDSL pair outside the v2 ranking.
+    p = _ptok(m, inter_dim, cu_num=cu_num)
     plans = tuple(ranking.rankable(resolver.feasible_plans(p, _segments())[0]))
     us = {n: t for n, t in times.items() if not isinstance(t, str)}
     why = {n: t for n, t in times.items() if isinstance(t, str)}
@@ -195,12 +197,29 @@ def test_a_legacy_region_s_keys_are_left_out():
     assert s.left_out == {"legacy region": 1} and s.regrets == [(1.0, "m32")]
 
 
+def test_refit_leaves_out_the_per_token_flydsl_default_on_256_cus():
+    small = _key(16, {CK: 20.0, ASM1: 10.0}, cu_num=256)
+    large = _key(32, {CK: 20.0, ASM1: 10.0}, cu_num=256)
+    assert rr.pick(small) == (
+        "fp8_per_token[not flydsl_clamps_by_default, pt_fp8_flydsl_default]",
+        None,
+        "legacy region",
+    )
+    assert rr.pick(large) == (ABOVE_16, ASM1, None)
+    summary = rr.summarize([small, large])[("fp8_per_token", "graph")]
+    assert summary.left_out == {"legacy region": 1}
+    assert summary.regrets == [(1.0, "m32")]
+    (hint,) = rr.region_hints([small, large])
+    assert (hint.label, hint.keys) == (ABOVE_16, 1)
+
+
 def test_cuts_and_moving_one():
     entry = next(e for e in ranking_table.RANKING if e.name == "fp8_per_token")
     assert rr.cuts(entry) == [("m", 17)]
     table = rr.moved(ranking_table.RANKING, "fp8_per_token", "m", 17, 9)
     moved = next(e for e in table if e.name == "fp8_per_token")
     assert [r.when.domains.get("m") for r in moved.regions] == [
+        None,
         None,
         None,
         ranking.Domain(lo=9),
