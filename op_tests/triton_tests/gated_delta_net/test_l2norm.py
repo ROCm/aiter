@@ -57,7 +57,7 @@ def test_l2norm_bwd(layout: str, D: int):
     x = make_input(layout, D, torch.float32)
     dy = make_input(layout, D, torch.float32)
     y, rstd = l2norm_fwd(x, EPS, need_rstd=True)
-    # Pass a strided y as well: the wrapper must pack it.
+    # Pass a strided y as well: the kernel must use its row stride.
     y_wide = torch.empty(*y.shape[:-1], 2 * D, dtype=torch.float32, device="cuda")
     y_strided = y_wide[..., :D].copy_(y)
 
