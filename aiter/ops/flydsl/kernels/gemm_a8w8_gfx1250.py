@@ -186,10 +186,10 @@ def build_gemm_a8w8_task(
     if swiglu_oai and not (gate_up and swiglu_limit > 0):
         raise ValueError("swiglu_oai needs gate_up and a positive swiglu_limit")
     # The grouped epilogue quantizes whole groups of 32 output columns, and
-    # a SwiGLU pair halves the output width, so it needs 64.
-    if swiglu and not (fuse_quant_out and tile_n % 64 == 0):
+    # a SwiGLU pair halves the output width, so the fused quant needs 64.
+    if swiglu and fuse_quant_out and tile_n % 64:
         raise ValueError(
-            "[FlyDSL gfx1250] swiglu needs fuse_quant_out and tile_n % 64 == 0"
+            "[FlyDSL gfx1250] swiglu with fuse_quant_out needs tile_n % 64 == 0"
         )
     # fuse_act_mul: B is a gate_up weight [2*I, K] laid out [gate; up]. Each
     # CTA's tile_n B rows are gathered as tile_n/64 blocks of [32 gate rows,
