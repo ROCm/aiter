@@ -449,6 +449,8 @@ def flydsl_grouped_gemm_a8w4_masked(
         layout_spec,
         loc_group,
         moe_spec,
+        # Warmup passes meta tensors on the target device's current stream.
+        torch.cuda.current_device() if out.is_meta else out.device.index,
     )
     shared_args = ()
     sync = None

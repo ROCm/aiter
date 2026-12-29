@@ -284,23 +284,18 @@ class _FusedScatterCombine:
             )
         if shared_add is not None:
             count = routing.token_count
-            if (
-                shared_add.dim() == 2
-                and shared_add.shape[1] == self.config.hidden_dim
-                and shared_add.shape[0] >= count
-            ):
-                shared_count = 1
-            elif (
+            shared_count = shared_add.shape[0] if shared_add.dim() == 3 else 1
+            valid_shape = (shared_add.dim() == 2 and shared_add.shape[0] >= count) or (
                 shared_add.dim() == 3
-                and shared_add.shape[0] >= 1
-                and shared_add.shape[1:] == (count, self.config.hidden_dim)
-                and shared_add.device == res.combine_output.device
-            ):
-                shared_count = shared_add.shape[0]
+                and shared_count >= 1
+                and shared_add.shape[1] == count
+            )
             if (
-                not shared_count
-                or shared_add.dtype != torch.bfloat16
+                shared_add.dtype != torch.bfloat16
                 or not shared_add.is_contiguous()
+                or not valid_shape
+                or shared_add.shape[-1] != self.config.hidden_dim
+                or shared_add.device != res.combine_output.device
             ):
                 raise ValueError(
                     f"shared_add must be a contiguous bf16 [>={count}, "

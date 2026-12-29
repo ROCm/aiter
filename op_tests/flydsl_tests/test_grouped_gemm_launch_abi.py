@@ -43,6 +43,7 @@ def dispatch(monkeypatch):
     # A miss of the bound launcher's AOT cache takes the JIT path stubbed
     # below instead of building the entry.
     monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     compiled = []
     launches = []
 
@@ -219,12 +220,14 @@ def test_large_device_pointer_is_preserved_by_the_cabi():
     assert state._tls.storages[0].value == address
 
 
-def test_changing_arena_selects_a_new_specialization(dispatch):
+def test_changing_arena_or_device_selects_a_new_specialization(dispatch, monkeypatch):
     compiled, launches = dispatch
     out = torch.empty((64, 256), dtype=torch.bfloat16, device="meta")
     data = torch.empty((64, 256), dtype=torch.uint8, device="meta")
     ids = torch.empty(64, dtype=torch.int32, device="meta")
-    for handle in (132319086288896, 132319086288896, 132319086292992):
+    arena = 132319086288896
+    for device, handle in [(0, arena), (0, arena), (0, arena + 4096), (1, arena)]:
+        monkeypatch.setattr(torch.cuda, "current_device", lambda d=device: d)
         scatter = Stage2ScatterContext(handle, 1611085056, 16384, 8192, 4, ids)
         grouped.flydsl_grouped_gemm_a8w4_masked(
             out,
@@ -240,8 +243,8 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
             stream=0,
             stage2_scatter=scatter,
         )
-    assert len(compiled) == 2
-    assert len(launches) == 3
+    assert len(compiled) == 3
+    assert len(launches) == 4
 
 
 def test_grouped_launch_abis_are_isolated():

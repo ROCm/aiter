@@ -1378,7 +1378,7 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     def collect(exe, *args, specialization_key=None):
         assert ts._preload_scope.get()
         if specialization_key is not None:
-            gemm, _, _, _, ep, _, _, _ = specialization_key
+            gemm, _, _, _, ep, *_ = specialization_key
             if ep[0]:
                 seen.add((gemm[1], ep[1], ep[-1]))
 
@@ -1784,12 +1784,13 @@ def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch,
         assert calls[-1] == (bits, 2, 2.0)
         combine.finish(routing, bits, shared_add=shared)
         assert calls[-1] == (bits, 2, 1.0)
-    with pytest.raises(ValueError, match="shared_add"):
-        combine.finish(
-            routing,
-            bits,
-            shared_add=torch.empty(1, 2, hidden, dtype=torch.bfloat16, device="meta"),
-        )
+    for shape in [(2, hidden), (1, 2, hidden)]:
+        with pytest.raises(ValueError, match="shared_add"):
+            combine.finish(
+                routing,
+                bits,
+                shared_add=torch.empty(shape, dtype=torch.bfloat16, device="meta"),
+            )
     for shape in [(1, hidden), (0, 2, hidden), (1, 3, hidden), (2, 2, hidden - 1)]:
         with pytest.raises(ValueError, match="shared_add"):
             combine.finish(
