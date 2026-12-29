@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FP8 unified attention: public dispatch.
+"""Unified attention: gfx950 FP8 dispatch and gfx1201 HIP paged prefill.
 
 Timings use warm, fixed buffers; TB/s is logical traffic, not measured HBM bandwidth.
 """
 
 import argparse
 import itertools
+import math
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from types import ModuleType
 from unittest import mock
 
 import pandas as pd
+import pytest
 import torch
 
 # Plain-script CI invocation must select this checkout, not another editable install.
@@ -25,7 +27,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import aiter
 import aiter.ops.unified_attention as ua
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_gfx,
+    get_gfx_runtime,
+    get_gfx_runtime_for_device,
+)
+from aiter.ops.paged_prefill_gfx1201 import (
+    paged_prefill_gfx1201,
+    paged_prefill_gfx1201_supported,
+)
 from aiter.ops.quant import per_tensor_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -73,8 +83,8 @@ def ref_paged_attn(
         q = q * scale
         num_kv_blocks = (kv_len + block_size - 1) // block_size
         block_indices = block_tables[i, :num_kv_blocks]
-        k = key_cache[block_indices].view(-1, num_kv_heads, head_size)[:kv_len]
-        v = value_cache[block_indices].view(-1, num_kv_heads, v_head_size)[:kv_len]
+        k = key_cache[block_indices].reshape(-1, num_kv_heads, head_size)[:kv_len]
+        v = value_cache[block_indices].reshape(-1, num_kv_heads, v_head_size)[:kv_len]
         if q.shape[1] != k.shape[1]:
             k = torch.repeat_interleave(k, q.shape[1] // k.shape[1], dim=1)
             v = torch.repeat_interleave(v, q.shape[1] // v.shape[1], dim=1)
@@ -1286,8 +1296,672 @@ def test_paged_addressing(pool_blocks, layout, page=PAGE):
     return ret
 
 
+def _make_hip_paged_inputs(seqs, num_heads, page, layout, q_dtype, kv_dtype, seed=0):
+    torch.manual_seed(seed)
+    hq, hkv = num_heads
+    qlens = [a for a, _ in seqs]
+    klens = [b for _, b in seqs]
+    pages = [math.ceil(k / page) for k in klens]
+    total = sum(pages) + 2
+    perm = torch.randperm(total, device="cuda").int()
+    table = torch.zeros(len(seqs), max(pages), dtype=torch.int32, device="cuda")
+    start = 0
+    for s, n in enumerate(pages):
+        table[s, :n] = perm[start : start + n]
+        start += n
+
+    def cache():
+        if kv_dtype == torch.int8:
+            x = torch.randint(
+                -32, 32, (total, hkv, page, D), device="cuda", dtype=torch.int8
+            )
+        else:
+            x = torch.randn(total, hkv, page, D, device="cuda", dtype=torch.bfloat16)
+        if layout == "nhd":
+            x = x.transpose(1, 2).contiguous().transpose(1, 2)
+        return x.transpose(1, 2)  # [blocks, page, kv_heads, 128] view
+
+    k, v = cache(), cache()
+    if q_dtype == torch.int8:
+        q = torch.randint(-32, 32, (sum(qlens), hq, D), device="cuda", dtype=torch.int8)
+    else:
+        q = torch.randn(sum(qlens), hq, D, device="cuda", dtype=torch.bfloat16)
+    cu = torch.tensor([0] + qlens, dtype=torch.int32, device="cuda").cumsum(
+        0, dtype=torch.int32
+    )
+    lens = torch.tensor(klens, dtype=torch.int32, device="cuda")
+    return q, k, v, cu, lens, table, qlens, klens
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None
+    or not torch.cuda.is_available()
+    or get_gfx_runtime_for_device() != "gfx1201",
+    reason="gfx1201 HIP kernel",
+)
+class TestGfx1201PagedPrefill:
+    @pytest.fixture
+    def hip_call(self):
+        q, k, v, cu, lens, table, qlens, klens = _make_hip_paged_inputs(
+            [(3, 7)], (8, 2), 64, "nhd", torch.bfloat16, torch.bfloat16
+        )
+        return {
+            "q": q,
+            "k": k,
+            "v": v,
+            "out": torch.full_like(q, float("nan")),
+            "cu_seqlens_q": cu,
+            "max_seqlen_q": max(qlens),
+            "seqused_k": lens,
+            "max_seqlen_k": max(klens),
+            "softmax_scale": D**-0.5,
+            "causal": True,
+            "window_size": (-1, -1),
+            "block_table": table,
+            "softcap": 0.0,
+            "q_descale": None,
+            "k_descale": None,
+            "v_descale": None,
+        }
+
+    def test_positive_scale_forwarded(self, hip_call):
+        hip_call["softmax_scale"] = 0.25
+        q = hip_call["q"]
+        hip_call["out"] = q.new_full(
+            (q.size(1), q.size(0), D + 8), float("nan")
+        ).transpose(0, 1)[..., :D]
+        actual = ua.unified_attention(**hip_call, backend="hip")
+        expected = ref_paged_attn(
+            hip_call["q"],
+            hip_call["k"],
+            hip_call["v"],
+            [3],
+            [7],
+            hip_call["block_table"],
+            0.25,
+            out_dtype=torch.bfloat16,
+        )
+        assert actual is hip_call["out"]
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=1.5e-2, rtol=1e-2
+        )
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "q_scales",
+            "alibi_slopes",
+            "output_scale",
+            "qq_bias",
+            "sinks",
+            "q_descale",
+            "k_descale",
+            "v_descale",
+            "shuffled_kv_cache",
+            "skip_reduce",
+            "force_fp8_pv_on_fp4_kv_cache",
+            "output_gate",
+            "output_rows",
+            "causal",
+            "softcap",
+            "int8_query",
+            "int8_cache",
+        ],
+    )
+    def test_explicit_hip_declines_extra(self, hip_call, name):
+        if name in ("shuffled_kv_cache", "skip_reduce", "force_fp8_pv_on_fp4_kv_cache"):
+            hip_call[name] = True
+        elif name == "causal":
+            hip_call[name] = False
+        elif name == "softcap":
+            hip_call[name] = 1.0
+        elif name == "int8_query":
+            hip_call["q"] = hip_call["q"].to(torch.int8)
+        elif name == "int8_cache":
+            hip_call["k"], hip_call["v"] = (
+                hip_call[t].to(torch.int8) for t in ("k", "v")
+            )
+        else:
+            hip_call[name] = hip_call["q"].new_ones(1)
+        with mock.patch(
+            "aiter.ops.paged_prefill_gfx1201._paged_prefill_gfx1201_fwd"
+        ) as launch:
+            with pytest.raises(RuntimeError, match="HIP"):
+                ua.unified_attention(**hip_call, backend="hip")
+            launch.assert_not_called()
+
+    @pytest.mark.parametrize("backend", [None, "hip"])
+    @pytest.mark.parametrize("name", ["output_gate_norm_eps", "segments", "partials"])
+    def test_public_validation_before_dispatch(self, hip_call, name, backend):
+        value = {
+            "output_gate_norm_eps": 1e-5,
+            "segments": 2,
+            "partials": (None, None, None, 2),
+        }
+        hip_call[name] = value[name]
+        with pytest.raises(
+            ValueError, match="requires output_gate|only supported for FlyDSL Muse"
+        ):
+            ua.unified_attention(**hip_call, backend=backend)
+
+    @pytest.mark.parametrize(
+        "qd, kvd, qs, ks, vs, error",
+        [
+            (torch.int8, torch.bfloat16, None, False, False, "needs q_scale"),
+            (
+                torch.bfloat16,
+                torch.bfloat16,
+                1.0,
+                False,
+                False,
+                "only applies to an INT8 q",
+            ),
+            (torch.bfloat16, torch.int8, None, True, False, "need k_scale and v_scale"),
+            (torch.bfloat16, torch.int8, None, False, True, "need k_scale and v_scale"),
+            (
+                torch.bfloat16,
+                torch.bfloat16,
+                None,
+                True,
+                False,
+                "only apply to INT8 caches",
+            ),
+            (
+                torch.bfloat16,
+                torch.bfloat16,
+                None,
+                False,
+                True,
+                "only apply to INT8 caches",
+            ),
+        ],
+    )
+    def test_scale_contract(self, qd, kvd, qs, ks, vs, error):
+        q, k, v, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(2, 2)], (4, 2), 64, "nhd", qd, kvd
+        )
+        scale = torch.ones(2, D, device=q.device)
+        with pytest.raises(ValueError, match=error):
+            paged_prefill_gfx1201(
+                q,
+                k,
+                v,
+                cu,
+                lens,
+                table,
+                q_scale=qs,
+                k_scale=scale if ks else None,
+                v_scale=scale if vs else None,
+            )
+
+    def test_empty_heads(self):
+        q, k, v, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(4, 4)], (0, 2), 64, "nhd", torch.bfloat16, torch.bfloat16
+        )
+        result = paged_prefill_gfx1201(q, k, v, cu, lens, table)
+        assert result.shape == q.shape and result.dtype == torch.bfloat16
+        torch.cuda.synchronize(q.device)
+
+    def test_empty_kv_row(self):
+        q, k, v, cu, lens, table, qlens, klens = _make_hip_paged_inputs(
+            [(3, 0), (2, 5)], (8, 2), 64, "nhd", torch.bfloat16, torch.bfloat16
+        )
+        out = torch.full_like(q, float("nan"))
+        paged_prefill_gfx1201(q, k, v, cu, lens, table, out)
+        expected = ref_paged_attn(
+            q, k, v, qlens, klens, table, D**-0.5, out_dtype=torch.bfloat16
+        )
+        assert torch.count_nonzero(out[:3]) == 0
+        torch.testing.assert_close(
+            out.float(), expected.float(), atol=1.5e-2, rtol=1e-2
+        )
+
+    def test_empty_physical_cache(self, hip_call):
+        q, k, v = hip_call["q"], hip_call["k"][:0], hip_call["v"][:0]
+        assert not paged_prefill_gfx1201_supported(q, k, v)
+        with mock.patch(
+            "aiter.ops.paged_prefill_gfx1201._paged_prefill_gfx1201_fwd"
+        ) as launch:
+            with pytest.raises(ValueError, match="unsupported"):
+                paged_prefill_gfx1201(
+                    q,
+                    k,
+                    v,
+                    hip_call["cu_seqlens_q"],
+                    hip_call["seqused_k"],
+                    hip_call["block_table"],
+                )
+            launch.assert_not_called()
+
+    def test_empty_sequence_metadata(self, hip_call):
+        q, k, v = (hip_call[t] for t in ("q", "k", "v"))
+        cu, lens, table = (
+            hip_call["cu_seqlens_q"][:1],
+            hip_call["seqused_k"][:0],
+            hip_call["block_table"][:0],
+        )
+        empty = paged_prefill_gfx1201(q[:0], k[:0], v[:0], cu, lens, table)
+        assert empty.shape == q[:0].shape
+        with pytest.raises(ValueError, match="seqused_k"):
+            paged_prefill_gfx1201(q, k, v, cu, lens, table)
+
+    @pytest.mark.parametrize("token_stride", [0, 8])
+    def test_overlapping_out(self, hip_call, token_stride):
+        q = hip_call["q"]
+        hip_call["out"] = q.new_empty_strided(q.shape, (token_stride, D, 1))
+        assert not paged_prefill_gfx1201_supported(
+            q, hip_call["k"], hip_call["v"], out=hip_call["out"]
+        )
+        with mock.patch(
+            "aiter.ops.paged_prefill_gfx1201._paged_prefill_gfx1201_fwd"
+        ) as launch:
+            with pytest.raises(RuntimeError, match="HIP"):
+                ua.unified_attention(**hip_call, backend="hip")
+            launch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "seqs",
+        [
+            [(300, 500)],
+            [(128, 128)],
+            [(1, 700)],
+            [(200, 1000), (77, 77), (513, 2048)],
+            [(1000, 1000)],
+        ],
+    )
+    @pytest.mark.parametrize("num_heads", [(80, 8), (16, 16)])
+    @pytest.mark.parametrize("page", [32, 64, 512])
+    @pytest.mark.parametrize("layout", ["hnd", "nhd"])
+    @torch.inference_mode()
+    def test_bf16(self, seqs, num_heads, page, layout):
+        q, k, v, cu, lens, table, qlens, klens = _make_hip_paged_inputs(
+            seqs, num_heads, page, layout, torch.bfloat16, torch.bfloat16
+        )
+        scale = D**-0.5
+        out = torch.full_like(q, float("nan"))
+        paged_prefill_gfx1201(q, k, v, cu, lens, table, out)
+        ref = ref_paged_attn(
+            q, k, v, qlens, klens, table, scale, out_dtype=torch.bfloat16
+        )
+        torch.testing.assert_close(out.float(), ref.float(), atol=1.5e-2, rtol=1e-2)
+        # the router's hip backend runs the same kernel
+        out2 = torch.empty_like(q)
+        ua.unified_attention(
+            q,
+            k,
+            v,
+            out2,
+            cu,
+            max(qlens),
+            lens,
+            max(klens),
+            scale,
+            True,
+            (-1, -1),
+            table,
+            0.0,
+            None,
+            None,
+            None,
+            backend="hip",
+        )
+        assert torch.equal(out, out2)
+
+    @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.int8])
+    @pytest.mark.parametrize(
+        "seqs", [[(300, 500)], [(129, 4000)], [(77, 77), (333, 1000)]]
+    )
+    @pytest.mark.parametrize("page", [32, 512])
+    @torch.inference_mode()
+    def test_int8(self, q_dtype, seqs, page):
+        q, k, v, cu, lens, table, qlens, klens = _make_hip_paged_inputs(
+            seqs, (80, 8), page, "hnd", q_dtype, torch.int8
+        )
+        k_scale = torch.rand(8, D, device="cuda") + 0.5
+        v_scale = torch.rand(8, D, device="cuda") + 0.5
+        q_scale = 0.035 if q_dtype == torch.int8 else None
+        out = paged_prefill_gfx1201(
+            q, k, v, cu, lens, table, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
+        )
+        # the adapter's conversion: bf16(x * scale), q: bf16(q * q_scale)
+        kb = (k * k_scale[None, None]).bfloat16()
+        vb = (v * v_scale[None, None]).bfloat16()
+        qb = (q * q_scale).bfloat16() if q_dtype == torch.int8 else q
+        ref = ref_paged_attn(
+            qb, kb, vb, qlens, klens, table, D**-0.5, out_dtype=torch.bfloat16
+        )
+        # 1-byte inputs: the tolerance branch of test_unified_attention for 1-byte q/kv
+        torch.testing.assert_close(out.float(), ref.float(), atol=1.5e-1, rtol=1.5e-1)
+        out_bf16 = paged_prefill_gfx1201(qb, kb, vb, cu, lens, table)
+        assert torch.equal(out, out_bf16)
+
+    @pytest.mark.parametrize(
+        "layout", ["nhd", "mixed", "gapped", "different_gaps", "padded"]
+    )
+    @torch.inference_mode()
+    def test_int8_layout(self, layout):
+        query, key, value, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(17, 130), (3, 65)], (8, 2), 64, "hnd", torch.bfloat16, torch.int8
+        )
+        if layout == "nhd":
+            key, value = key.contiguous(), value.contiguous()
+        elif layout == "mixed":
+            key = key.contiguous()
+        elif layout in ("gapped", "different_gaps"):
+            key = key.repeat_interleave(2, dim=0)[::2]
+            step = 2 if layout == "gapped" else 3
+            value = value.repeat_interleave(step, dim=0)[1::step]
+        else:
+            value = torch.nn.functional.pad(value, (1, 2))[..., 1:-2]
+        k_scale = torch.rand(2, D, device="cuda") + 0.5
+        v_scale = torch.rand_like(k_scale) + 0.5
+        assert paged_prefill_gfx1201_supported(query, key, value)
+        actual = paged_prefill_gfx1201(
+            query, key, value, cu, lens, table, k_scale=k_scale, v_scale=v_scale
+        )
+        expected = paged_prefill_gfx1201(
+            query,
+            (key * k_scale).bfloat16(),
+            (value * v_scale).bfloat16(),
+            cu,
+            lens,
+            table,
+        )
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.parametrize("misaligned", ["key", "value"])
+    def test_page_alignment(self, misaligned):
+        query, key, value, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(2, 65)], (8, 1), 64, "nhd", torch.bfloat16, torch.bfloat16
+        )
+        page = key.stride(0)
+        aligned = key.new_empty_strided(key.shape, (page + 8, *key.stride()[1:]))
+        assert paged_prefill_gfx1201_supported(query, aligned, value)
+        odd = key.new_empty_strided(key.shape, (page + 1, *key.stride()[1:]))
+        if misaligned == "key":
+            key = odd
+        else:
+            value = odd
+        assert not paged_prefill_gfx1201_supported(query, key, value)
+        with pytest.raises(ValueError, match="layout"):
+            paged_prefill_gfx1201(query, key, value, cu, lens, table)
+        args = (query, key, value, torch.empty_like(query), cu, 2, lens, 65)
+        with mock.patch(
+            "aiter.ops.triton.attention.unified_attention.unified_attention"
+        ) as fallback:
+            result = ua.unified_attention(
+                *args, D**-0.5, True, (-1, -1), table, 0.0, None, None, None
+            )
+            assert result is fallback.return_value
+            fallback.assert_called_once()
+
+    @pytest.mark.parametrize("index", range(4), ids=["q", "k", "v", "out"])
+    @pytest.mark.parametrize(
+        "width,offset,step", [(136, 0, 1), (129, 0, 1), (136, 1, 1), (256, 0, 2)]
+    )
+    def test_layout_routing(self, index, width, offset, step, monkeypatch):
+        query, key, value, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(1, 1)], (8, 8), 64, "nhd", torch.bfloat16, torch.bfloat16
+        )
+        tensors = [query, key, value, torch.empty_like(query)]
+        original = tensors[index]
+        padded = original.new_empty((*original.shape[:-1], width))
+        tensors[index] = padded[..., offset : offset + D * step : step]
+        query, key, value, out = tensors
+        args = (*tensors, cu, 1, lens, 1, D**-0.5, True, (-1, -1), table)
+        monkeypatch.setenv("AITER_UNIFIED_ATTN_PA_DECODE", "0")
+        supported = paged_prefill_gfx1201_supported(query, key, value, out=out)
+        module = "aiter.ops.paged_prefill_gfx1201"
+        with (
+            mock.patch(f"{module}._paged_prefill_gfx1201_fwd") as launch,
+            mock.patch(
+                "aiter.ops.triton.attention.unified_attention.unified_attention"
+            ) as fallback,
+        ):
+            result = ua.unified_attention(*args, 0.0, None, None, None)
+            assert result is fallback.return_value
+            fallback.assert_called_once()
+            launch.assert_not_called()
+            if (width, offset, step) == (136, 0, 1):
+                assert supported
+                assert (
+                    ua.unified_attention(*args, 0.0, None, None, None, backend="hip")
+                    is out
+                )
+                launch.assert_called_once()
+            else:
+                assert not supported
+                with pytest.raises(RuntimeError, match="HIP"):
+                    ua.unified_attention(*args, 0.0, None, None, None, backend="hip")
+                with pytest.raises(ValueError, match="layout"):
+                    paged_prefill_gfx1201(query, key, value, cu, lens, table, out)
+                launch.assert_not_called()
+
+    def test_bidirectional_query_block(self):
+        query, key, value, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(2, 2)], (8, 8), 64, "nhd", torch.bfloat16, torch.bfloat16
+        )
+        query.zero_()
+        key.zero_()
+        value.zero_()
+        value[:, 1] = 2
+        out = torch.empty_like(query)
+        scale = D**-0.5
+        args = (query, key, value, out, cu, 2, lens, 2, scale, True, (-1, -1), table)
+        ua.unified_attention(
+            *args, 0.0, None, None, None, bidirectional_query_block=True
+        )
+        assert torch.equal(out, torch.ones_like(out))
+        with pytest.raises(RuntimeError, match="HIP"):
+            ua.unified_attention(
+                *args,
+                0.0,
+                None,
+                None,
+                None,
+                backend="hip",
+                bidirectional_query_block=True,
+            )
+
+    @pytest.mark.parametrize("scale", [0.0, -1.0, math.nan, math.inf, -math.inf])
+    def test_invalid_scale(self, scale, monkeypatch):
+        q, k, v, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(1, 1)], (8, 8), 64, "hnd", torch.bfloat16, torch.bfloat16
+        )
+        assert paged_prefill_gfx1201_supported(q, k, v)
+        with pytest.raises(ValueError, match="scale"):
+            paged_prefill_gfx1201(q, k, v, cu, lens, table, softmax_scale=scale)
+        assert not paged_prefill_gfx1201_supported(q, k, v, softmax_scale=scale)
+
+        options = {
+            "softmax_scale": scale,
+            "causal": True,
+            "window_size": (-1, -1),
+            "block_table": table,
+            "softcap": 0.0,
+            "q_descale": None,
+            "k_descale": None,
+            "v_descale": None,
+        }
+        args = (q, k, v, torch.empty_like(q), cu, 1, lens, 1)
+        with pytest.raises(RuntimeError, match="softmax_scale"):
+            ua.unified_attention(*args, backend="hip", **options)
+
+        monkeypatch.setenv("AITER_UNIFIED_ATTN_PA_DECODE", "0")
+        with mock.patch(
+            "aiter.ops.triton.attention.unified_attention.unified_attention"
+        ) as fallback:
+            assert ua.unified_attention(*args, **options) is fallback.return_value
+            fallback.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "cu_seqlens_q",
+            "seqused_k",
+            "block_table",
+            "out",
+            "k_cache",
+            "v_cache",
+            "k_scale",
+            "v_scale",
+        ],
+    )
+    @pytest.mark.parametrize("other_gpu", [False, True], ids=["cpu", "other_gpu"])
+    def test_wrong_device(self, name, other_gpu):
+        if other_gpu and torch.cuda.device_count() < 2:
+            pytest.skip("requires a second GPU")
+        q, k, v, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(1, 1)], (8, 8), 64, "hnd", torch.bfloat16, torch.int8
+        )
+        tensors = {
+            "k_cache": k,
+            "v_cache": v,
+            "cu_seqlens_q": cu,
+            "seqused_k": lens,
+            "block_table": table,
+            "out": torch.empty_like(q),
+            "k_scale": torch.ones(8, D, device=q.device),
+            "v_scale": torch.ones(8, D, device=q.device),
+        }
+        device = (
+            torch.device("cuda", 1 if q.device.index == 0 else 0)
+            if other_gpu
+            else "cpu"
+        )
+        tensors[name] = tensors[name].to(device)
+        if name in ("k_cache", "v_cache"):
+            assert not paged_prefill_gfx1201_supported(
+                q, tensors["k_cache"], tensors["v_cache"]
+            )
+        module = "aiter.ops.paged_prefill_gfx1201"
+        with (
+            mock.patch(f"{module}._paged_prefill_gfx1201_dequant_kv") as dequant,
+            mock.patch(f"{module}._paged_prefill_gfx1201_fwd") as forward,
+        ):
+            with pytest.raises(ValueError, match="device"):
+                paged_prefill_gfx1201(q, **tensors)
+            dequant.assert_not_called()
+            forward.assert_not_called()
+
+    @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.int8])
+    def test_int64_offsets(self, q_dtype):
+        query, key, value, cu, lens, table, qlens, klens = _make_hip_paged_inputs(
+            [(129, 201), (3, 130), (129, 180)],
+            (8, 2),
+            64,
+            "hnd",
+            q_dtype,
+            torch.bfloat16,
+        )
+        options = {"q_scale": 0.035} if q_dtype == torch.int8 else {}
+        expected = paged_prefill_gfx1201(query, key, value, cu, lens, table, **options)
+        padded = torch.nn.functional.pad(table, (0, 1))[:, :-1]
+        wide = cu.long()
+        actual = paged_prefill_gfx1201(query, key, value, wide, lens, padded, **options)
+        assert torch.equal(actual, expected)
+        if q_dtype == torch.bfloat16:
+            out = torch.full_like(query, float("nan"))
+            args = (query, key, value, out, wide, max(qlens), lens, max(klens))
+            with mock.patch(
+                "aiter.ops.triton.attention.unified_attention.unified_attention"
+            ) as fallback:
+                result = ua.unified_attention(
+                    *args,
+                    D**-0.5,
+                    True,
+                    (-1, -1),
+                    padded,
+                    0.0,
+                    None,
+                    None,
+                    None,
+                    backend="hip",
+                )
+                assert result is out and torch.equal(out, expected)
+                fallback.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name,layout",
+        [
+            ("cu_seqlens_q", "strided"),
+            ("seqused_k", "strided"),
+            ("cu_seqlens_q", "rank2"),
+            ("seqused_k", "rank2"),
+            ("cu_seqlens_q", "short"),
+            ("cu_seqlens_q", "float"),
+            ("cu_seqlens_q", "cpu"),
+            ("seqused_k", "int64"),
+            ("block_table", "int64"),
+            ("block_table", "rank1"),
+            ("block_table", "short"),
+            ("block_table", "strided"),
+        ],
+    )
+    def test_invalid_metadata(self, name, layout):
+        q, k, v, cu, lens, table, _, _ = _make_hip_paged_inputs(
+            [(3, 130), (2, 100)], (8, 8), 64, "hnd", torch.bfloat16, torch.int8
+        )
+        metadata = {"cu_seqlens_q": cu, "seqused_k": lens, "block_table": table}
+        tensor = metadata[name]
+        if layout == "strided":
+            metadata[name] = torch.stack((tensor, tensor), dim=-1)[..., 0]
+            assert not metadata[name].is_contiguous()
+        elif layout == "rank2":
+            metadata[name] = tensor.unsqueeze(1)
+        elif layout == "rank1":
+            metadata[name] = tensor.flatten()
+        elif layout == "float":
+            metadata[name] = tensor.float()
+        elif layout == "int64":
+            metadata[name] = tensor.long()
+        elif layout == "cpu":
+            metadata[name] = tensor.cpu()
+        else:
+            metadata[name] = tensor[:-1]
+        scale = torch.ones(8, D, device=q.device)
+        module = "aiter.ops.paged_prefill_gfx1201"
+        with (
+            mock.patch(f"{module}._paged_prefill_gfx1201_dequant_kv") as dequant,
+            mock.patch(f"{module}._paged_prefill_gfx1201_fwd") as forward,
+        ):
+            with pytest.raises(ValueError, match=name):
+                paged_prefill_gfx1201(q, k, v, **metadata, k_scale=scale, v_scale=scale)
+            args = (q, k.bfloat16(), v.bfloat16(), torch.empty_like(q))
+            lengths = (metadata["cu_seqlens_q"], 3, metadata["seqused_k"], 130)
+            mask = (D**-0.5, True, (-1, -1), metadata["block_table"])
+            with mock.patch(
+                "aiter.ops.triton.attention.unified_attention.unified_attention"
+            ) as fallback:
+                result = ua.unified_attention(
+                    *args, *lengths, *mask, 0.0, None, None, None
+                )
+                assert result is fallback.return_value
+                with pytest.raises(RuntimeError, match="HIP"):
+                    ua.unified_attention(
+                        *args, *lengths, *mask, 0.0, None, None, None, backend="hip"
+                    )
+                fallback.assert_called_once()
+            dequant.assert_not_called()
+            forward.assert_not_called()
+
+    def test_rejects_unsupported(self):
+        q = torch.randn(4, 8, 64, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(2, 64, 8, 64, device="cuda", dtype=torch.bfloat16)
+        assert not paged_prefill_gfx1201_supported(q, k, k)
+        q = torch.randn(4, 8, D, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(2, 48, 8, D, device="cuda", dtype=torch.bfloat16)
+        assert not paged_prefill_gfx1201_supported(q, k, k)
+        assert not paged_prefill_gfx1201_supported(q, k[:, :16], k[:, :16])
+        assert not paged_prefill_gfx1201_supported(q, k, k, window_size=(16, 0))
+
+
 def main():
     arch = get_gfx_runtime()
+    if arch == "gfx1201":
+        sys.exit(
+            pytest.main([f"{__file__}::TestGfx1201PagedPrefill", "-q", *sys.argv[1:]])
+        )
     if get_gfx() != "gfx950" or arch != "gfx950":
         aiter.logger.warning(
             "FlyDSL unified attention requires gfx950; skipping (build=%s, attached=%s)",
