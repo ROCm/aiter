@@ -832,7 +832,7 @@ def test_a_one_token_call_with_a_one_element_token_argument_waits(
         ("gfx1201", 32, "1", 64),
         ("gfx1201", 64, "0", 64),
         ("gfx1250-strict", 256, "1", 256),
-        ("gfx950", 128, "1", 128),  # MI350P
+        ("gfx950", 128, "1", 128),
     ],
 )
 def test_call_device_cu_count(monkeypatch, arch, processors, wgp, expected):
