@@ -24,7 +24,9 @@ from flydsl import expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm_d
 from flydsl._mlir.dialects import rocdl as _mlir_rocdl
+from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
     atomic_add_agent,
     atomic_add_system,
@@ -45,6 +47,7 @@ __all__ = [
     "fence_system_release",
     "load_i32_global_system",
     "load_i32_global_system_relaxed",
+    "load_i32_published",
     "load_i64_global",
     "load_i64_global_agent_relaxed",
     "load_i64_global_system",
@@ -104,8 +107,10 @@ def _uncached_window() -> bool:
 
 
 # CCO windows are uncached (MORI's default since hipMemAllocationTypeUncached): stores to them
-# bypass L2, so in-kernel handoffs of window data need only a store drain on the writer and an
-# L1 drop on the reader. MORI PR 996 relies on the same (EpInterNodePublishStaging).
+# bypass L2, so in-kernel handoffs of window data need only a store drain on the writer. On the
+# reader, invalidate_l1 suffices only for data it first reads after the wait; words this CU may
+# already hold in L1 are read with load_i32_published (sc0 | sc1). MORI PR 996 relies on the
+# same store drain (EpInterNodePublishStaging).
 # This needs at least HIP runtime 7.14 (earlier runtimes keep uncached VMM allocations cached)
 # and also depends on the host's amdgpu driver; nothing here checks it (see MORI known issues 3
 # and 6:
@@ -119,6 +124,30 @@ def publish_uncached():
     The memory clobber keeps the compiler from moving memory ops across it."""
     _llvm_d.InlineAsmOp(
         None, [], "s_waitcnt vmcnt(0)", "~{memory}", has_side_effects=True
+    )
+
+
+# buffer_load cache_modifier, pre-gfx12 encoding: 1=sc0, 16=sc1 (the bits of
+# Stage1's _WT_META stores).
+RD_SYS = 17
+
+
+def load_i32_published(addr_i64, index):
+    """Read i32 element ``index`` of an array other GPUs publish, with sc0 | sc1.
+
+    For words a peer writes that this CU may have loaded into L1 earlier in the
+    forward (expert_tile_map, tile_expert, tile_row_input): the L1S acquire,
+    invalidate_l1, does not drop such a line on gfx950, so a plain load can
+    return its old value. A load with sc0 | sc1 does not use that line.
+    """
+    return fx.Int32(
+        buffer_ops.buffer_load(
+            buffer_ops.create_buffer_resource_from_addr(addr_i64),
+            index,
+            vec_width=1,
+            dtype=T.i32,
+            cache_modifier=RD_SYS,
+        )
     )
 
 
@@ -264,8 +293,10 @@ def spin_until_ge_i64_system_rx(addr_i64, expected):
 
 @flyc.jit
 def spin_until_ge_i64_system_l1(addr_i64, expected):
-    """spin_until_ge_i64_system_rx for uncached-window data: relaxed polls, then drop only this
-    CU's L1 (the guarded data never sits in L2)."""
+    """spin_until_ge_i64_system_rx for uncached-window data: relaxed polls, then invalidate_l1
+    (the guarded data never sits in L2). invalidate_l1 does not drop lines this CU already
+    holds, so data the CTA may have read before the wait is loaded with load_i32_published.
+    """
     cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
     while cur < fx.Int64(expected):
         cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
