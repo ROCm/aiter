@@ -1539,6 +1539,8 @@ def make_s1f_stage1(
             n_warp=n_warp,
             out_is_f16=0,
             num_buffers=g1_buffers,
+            # Strict pins spill 336 VGPRs in this four-buffer S1F schedule.
+            advisory_vgpr=tile_m == 256 and g1_buffers == 4,
             a_is_fp4=1,
             n_experts=epr,
             stage1_act=stage1_act,
@@ -1663,9 +1665,28 @@ def make_s1f_stage1(
             raise ValueError(
                 f"producer LDS {prod_lds} B exceeds the GEMM arena {ARENA} B"
             )
-        if int(ctas_per_cu) * (((ARENA_LDS + 256) + 2047) // 2048 * 2048) > 327680:
+        # The packed M256 four-stage layout ends exactly at 320 KiB.
+        # Reuse the final 256 B of the gap before B, preserving all TDM offsets.
+        # Control words must survive dispatch, each GEMM and its epilogue.
+        pad_start, pad_end = lay["planar_padding"]
+        bc_offset = pad_end - 256
+        inline_bc = (
+            num_buffers == 4
+            and tile_m == tile_n == tile_k == 256
+            and APRE
+            and lds_soa
+            and not shared_up
+            and not G1_ASPROL
+            and not LOC
+            and not XQ
+            and bc_offset % 128 == 0
+            and max(prod_lds, pad_start) <= bc_offset
+            and pad_end <= ARENA_LDS
+        )
+        lds_bytes = ARENA_LDS if inline_bc else ARENA_LDS + 256
+        if int(ctas_per_cu) * ((lds_bytes + 2047) // 2048 * 2048) > 327680:
             raise ValueError(
-                f"{ctas_per_cu} CTAs of {ARENA_LDS + 256} B LDS do not fit one CU"
+                f"{ctas_per_cu} CTAs of {lds_bytes} B LDS do not fit one CU"
             )
         kname = (
             f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{POLL_SLEEP}"
@@ -1723,11 +1744,15 @@ def make_s1f_stage1(
             smem = fx.SharedAllocator(static=False)
             arena_ptr = smem.allocate(ARENA_LDS, 128)._ptr
             lds_holder[0] = arena_ptr
-            # Broadcast slots outside the GEMM arena (#6127): [0] ticket,
+            # Broadcast slots outside all live GEMM regions: [0] ticket,
             # [1] claimed item, [4] the GEMM1 flag token; +24..+143
             # producer and accountant state; +192 the GEMM1 item slot
             # {code, tile_info, ready, queue}.
-            bc_ptr = smem.allocate(256, 16)._ptr
+            bc_ptr = (
+                arena_ptr + bc_offset
+                if const_expr(inline_bc)
+                else smem.allocate(256, 16)._ptr
+            )
             bc = fx.Int32(
                 arith.index_cast(T.i32, fx.index_cast(T.index, fx.ptrtoint(bc_ptr)))
             )

@@ -26,9 +26,15 @@ from ..s1f_ctl import (
     _QUANT_FUSE_BLOCKS,
     _Stage1Fusion,
     allocates_flags,
+    is_flash_ep4_e128,
     tile_flag_nbytes,
 )
-from ..types import _from_gpu_ptr
+from ..types import (
+    PLAN_MARKER_LINES,
+    PLAN_MARKER_OFFSET,
+    PLAN_MARKER_STRIDE,
+    _from_gpu_ptr,
+)
 from .base import (
     BatchLayout,
     ExpertGrouping,
@@ -478,8 +484,29 @@ class _CompactDispatch(_Dispatch):
         self._send_bases = [
             torch.empty(segs, dtype=torch.int32, device=device) for _ in slots
         ]
+        # Each plan slot owns its barrier and an optional disjoint marker
+        # area. This keeps the launch ABI stable and graph pointers live
+        # for the lifetime of the dispatch.
+        self._marker_clear = (
+            os.getenv("AITER_EP_GEMM2_OVERLAP") == "1"
+            and _QUANT_FUSE_BLOCKS == 128
+            and is_flash_ep4_e128(config)
+        )
+        words = 4
+        if self._marker_clear:
+            words = (PLAN_MARKER_OFFSET + PLAN_MARKER_LINES * PLAN_MARKER_STRIDE) // 4
         self._barriers = [
-            torch.zeros(4, dtype=torch.int32, device=device) for _ in slots
+            torch.zeros(words, dtype=torch.int32, device=device) for _ in slots
+        ]
+        self._plan_markers = [
+            (
+                storage[PLAN_MARKER_OFFSET // 4 :]
+                .view(torch.uint8)
+                .view(PLAN_MARKER_LINES, PLAN_MARKER_STRIDE)
+                if self._marker_clear
+                else None
+            )
+            for storage in self._barriers
         ]
         # The grouped GEMM reads the compact rows' experts off the plan, so it
         # is handed placeholders for the per-row routing.
@@ -740,6 +767,13 @@ class _CompactDispatch(_Dispatch):
                 # The stage-1 kernel ships rows itself. Scattering the wire
                 # first would drop the stride that kernel requires.
                 row_gather=not s1f,
+                # Only the inline S1F quant plan executed the clear. A pending
+                # plan did not run the quant partition and must never opt in.
+                plan_markers=(
+                    self._plan_markers[slot]
+                    if fused_quant and step.align_m == 256
+                    else None
+                ),
             ),
         )
         if next_topk_ids is not None and int(next_topk_ids.shape[0]) > 0:
@@ -1029,6 +1063,13 @@ class _CompactDispatch(_Dispatch):
                 }
                 if plan_s1f:
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
+                    if (
+                        self._marker_clear
+                        and qb
+                        and not write_tok_map
+                        and align_m == 256
+                    ):
+                        extra["clear_local_markers"] = True
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
             tile_m = align_m

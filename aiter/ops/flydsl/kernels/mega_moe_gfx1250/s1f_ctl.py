@@ -216,6 +216,30 @@ def _s1f_mode(name: str) -> str:
     return mode
 
 
+def is_flash_ep4_e128(config) -> bool:
+    """The FP4 dispatch geometry with 96 routed and 32 replica slots per rank."""
+    return (
+        config.dispatch_wire == "fp4"
+        and (config.world_size, config.experts_per_rank, config.topk) == (4, 128, 6)
+        and (config.hidden_dim, config.geometry.inter_dim) == (5120, 2304)
+    )
+
+
+def _s1f_num_buffers(config, tile_m, xcc_queues, iod_loc, shared_up):
+    """Allow a fourth stage on the packed EP4 Flash M256 global queue."""
+    default = _S1F_VARIANTS[tile_m][0]
+    if tile_m != 256 or xcc_queues or iod_loc or shared_up:
+        return default
+    mode = os.environ.get("AITER_S1F_M256_NUM_BUFFERS", "3").strip() or "3"
+    if mode not in ("3", "4"):
+        raise ValueError("AITER_S1F_M256_NUM_BUFFERS must be 3 or 4")
+    if mode == "3":
+        return default
+    if not is_flash_ep4_e128(config) or not _s1f_packed_a_ok(config):
+        return default
+    return 4 if _s1f_warps(config, tile_m) == (2, 2) else default
+
+
 def _s1f_xcc_queues(tile_m: int, iod_loc: int = 0) -> int:
     """``AITER_MEGA_S1F_XCC_QUEUE``: auto (default), 0 or 1."""
     mode = _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE")
@@ -711,6 +735,7 @@ class _Stage1Fusion:
         iod_loc=0,
         placed=(0, 1),
         shared_up=(),
+        out_preshuffled=0,
     ):
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
@@ -732,7 +757,12 @@ class _Stage1Fusion:
         loc_queues = (
             int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
         )
+        num_buffers = _s1f_num_buffers(
+            self.d.config, tile_m, xcc_queues, placed[0], shared_up
+        )
         key = (
+            num_buffers,
+            out_preshuffled,
             tile_m,
             producers,
             group_m,
@@ -751,7 +781,7 @@ class _Stage1Fusion:
         launch = self.launches.get(key)
         if launch is None:
             d, config = self.d, self.d.config
-            num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
+            ctas_per_cu = _S1F_VARIANTS[tile_m][1]
             m_warp, n_warp = _s1f_warps(config, tile_m)
             limit, oai = (
                 config.recipe.compute.shared_gate_up() if shared_up else (0.0, False)
@@ -793,6 +823,7 @@ class _Stage1Fusion:
                 loc_queues=loc_queues,
                 loc_static=loc_static,
                 shared_up=shared_up,
+                out_preshuffled=out_preshuffled,
                 shared_swiglu_limit=limit,
                 shared_swiglu_oai=oai,
                 **_s1f_gemm_opts(config, tile_m),
@@ -891,7 +922,7 @@ class _Stage1Fusion:
             lambda tile, placed: placed_args if placed else args,
         )
 
-    def _precompile(self, keys, launch_args, shared_up=()):
+    def _precompile(self, keys, launch_args, shared_up=(), out_preshuffled=0):
         """Compile locally. Even a zero-token S1F launch advances the peer
         generation, so a rank-local cache miss must never launch or barrier."""
         from ..tensor_shim import _compile_only
@@ -912,6 +943,7 @@ class _Stage1Fusion:
                     iod_loc=loc,
                     placed=placed,
                     shared_up=shared_up,
+                    out_preshuffled=out_preshuffled if tile == 256 else 0,
                 )
                 # _launcher owns each JitFunction for this dispatch and device.
                 cache = vars(launch).setdefault("_cf_by_specialization", {})
@@ -991,6 +1023,7 @@ class _Stage1Fusion:
         persistent_workers=0,
         rolled_drain=0,
         shared_experts=None,
+        out_preshuffled=0,
         **_unused,
     ):
         """GEMM1 launch stand-in: runs this layer's dispatch and GEMM1."""
@@ -1101,7 +1134,11 @@ class _Stage1Fusion:
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
         # A different shared projection needs its own launcher even when
         # the routed tile keys are unchanged. Never key on rank-local M.
-        missing = {key for key in keys if (key, shared_up) not in self.precompiled}
+        missing = {
+            key
+            for key in keys
+            if (key, shared_up, out_preshuffled) not in self.precompiled
+        }
         if missing and not torch.cuda.is_current_stream_capturing():
             # Setup can precede weight loading. Resolve once, after all layers
             # have been placed, on first eager use (never during capture).
@@ -1115,9 +1152,12 @@ class _Stage1Fusion:
                 {(*key, layout) for key in missing for layout in layouts},
                 launch_args,
                 shared_up,
+                out_preshuffled,
             )
             self.d.res.arena._communicator.barrier()
-            self.precompiled.update((key, shared_up) for key in missing)
+            self.precompiled.update(
+                (key, shared_up, out_preshuffled) for key in missing
+            )
         launch = self._launcher(
             tile_m=align_m,
             tokens=tokens,
@@ -1129,5 +1169,6 @@ class _Stage1Fusion:
             placed=placed,
             tdm_as_in_prologue=asp,
             shared_up=shared_up,
+            out_preshuffled=out_preshuffled,
         )
         self._run(launch, launch_args(align_m, bool(loc or placed[0])))

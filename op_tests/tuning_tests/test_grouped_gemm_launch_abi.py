@@ -4,6 +4,7 @@
 """CPU regression tests for grouped GEMM's host C ABI (issue #7241)."""
 
 import ctypes
+import dataclasses
 import inspect
 
 import pytest
@@ -42,6 +43,8 @@ def dispatch(monkeypatch):
     # A miss of the bound launcher's AOT cache takes the JIT path stubbed
     # below instead of building the entry.
     monkeypatch.setenv("AITER_FLYDSL_AOT_RUNTIME_BUILD", "0")
+    # A meta tensor uses the current device in the specialization key.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     signature = inspect.signature(launch_gemm_a8w4_tdm.func)
     names = tuple(signature.parameters)
     compiled = []
@@ -230,3 +233,73 @@ def test_changing_arena_selects_a_new_specialization(dispatch):
         )
     assert len(compiled) == 2
     assert len(launches) == 3
+
+
+def test_ep_overlap_refreshes_marker_pointer_and_specializes(dispatch, monkeypatch):
+    """Only inline compact plans have a valid, freshly cleared marker array."""
+    compiled, launches = dispatch
+    out = torch.empty((16, 256), dtype=torch.bfloat16)
+    payload = torch.empty((16, 128), dtype=torch.uint8)
+    scales = torch.empty((16, 32), dtype=torch.uint8)
+    rows = torch.empty(128, dtype=torch.int32)
+    scatter = Stage2ScatterContext(
+        arena_handle=132319086288896,
+        combine_input_offset=256 << 20,
+        slot_stride_bytes=16384,
+        max_tokens_per_rank=6144,
+        world_size=4,
+        source_token_map=rows,
+        compact_layout=True,
+        compact_align_m=256,
+        stage1_gemm1=object(),
+    )
+
+    def launch(markers):
+        grouped.flydsl_grouped_gemm_a8w4_masked(
+            out,
+            payload,
+            payload,
+            scales,
+            scales,
+            rows,
+            n_experts=128,
+            contiguous_m=256,
+            N=5120,
+            K=2304,
+            tile_m=256,
+            tile_n=256,
+            tile_k=256,
+            m_warp=4,
+            n_warp=2,
+            num_buffers=3,
+            a_is_fp4=1,
+            a_preshuffled=1,
+            persistent_workers=256,
+            stage2_scatter=dataclasses.replace(scatter, compact_markers=markers),
+            ep_destination_stride=6144 * 6,
+            ep_row_map=rows,
+            cluster_n=4,
+            waves_per_tensor_tdm=2,
+            next_stage_prefetch=1,
+            lds_soa_load_interleave=1,
+            stream=0,
+        )
+
+    monkeypatch.setenv("AITER_EP_GEMM2_MIX", "1")
+    storage = torch.empty(2 * 2048 * 128 + 128, dtype=torch.uint8)
+    start = -storage.data_ptr() % 128
+    slots = storage[start : start + 2 * 2048 * 128].view(2, 2048, 128)
+    for slot in slots:
+        launch(slot)
+        assert launches[-1]["arg_c"] == slot.data_ptr()
+    assert len(compiled) == 1
+    monkeypatch.setenv("AITER_EP_GEMM2_MIX", "0")
+    launch(slots[0])
+    assert len(compiled) == 2
+    launch(None)
+    assert launches[-1]["arg_c"] == out.data_ptr()
+    assert len(compiled) == 3
+    with pytest.raises(ValueError, match="marker buffer"):
+        launch(slots[0, :-1])
+    with pytest.raises(ValueError, match="marker buffer"):
+        launch(storage[start + 1 : start + 2048 * 128 + 1].view(2048, 128))

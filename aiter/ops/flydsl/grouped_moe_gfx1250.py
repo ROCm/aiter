@@ -1565,6 +1565,7 @@ def _grouped_a8w4_tdm_moe(
         os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False
     )
     _fuse_quant = not disable_gemm1_requant and not disable_gemm1_act
+    a2_preshuffled = a_preshuffled
     w1_u8 = _grouped_weight_uint8(w1)
     w1s_i32 = w1_scale.reshape(-1).view(torch.int32)
 
@@ -1591,6 +1592,22 @@ def _grouped_a8w4_tdm_moe(
         _stage1_gemm1 = (
             getattr(stage2_scatter, "stage1_gemm1", None) if _compact else None
         )
+        # S1F packs the wire itself. Its output layout must instead follow
+        # the GEMM2 reader, even when the compact input is row-major.
+        s1f_kwargs = {}
+        if _stage1_gemm1 is not None:
+            a2_preshuffled = (
+                _is_fp4
+                and (E, model_dim, inter_dim) == (128, 5120, 2304)
+                and stage2_scatter.world_size == 4
+                and topk == 6
+                and tile_m == tile_m2 == 256
+                and stage2_scatter.shared_experts is None
+                and contiguous_m % 16 == 0
+                and tile_k2 % 128 == 0
+                and _as_bool(os.environ.get("AITER_FLYDSL_A2_PRESHUFFLE"), False)
+            )
+            s1f_kwargs["out_preshuffled"] = int(a2_preshuffled)
         (_stage1_gemm1 or flydsl_grouped_gemm_a8w4_masked)(
             a2_payload.view(torch.uint8),
             a1_payload,
@@ -1635,6 +1652,7 @@ def _grouped_a8w4_tdm_moe(
             row_major_ascale=int(_row_major_ascale),
             a_row_stride_bytes=_a1_wire_stride,
             a_scale_row_stride_bytes=_a1_wire_stride,
+            **s1f_kwargs,
             **_situ_kw,
         )
     else:
@@ -1721,7 +1739,7 @@ def _grouped_a8w4_tdm_moe(
         n_warp=n_warp2,
         out_is_f16=out_is_f16,
         a_is_fp4=_a_is_fp4,
-        a_preshuffled=int(a_preshuffled),
+        a_preshuffled=int(a2_preshuffled),
         stage1_act=0,
         bias=_b2,
         num_buffers=num_buffers2,

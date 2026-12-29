@@ -46,6 +46,7 @@ from . import tdm_prims as TDM
 from .config import _LANE_MASK as LANE_MASK
 from .config import _LOG2_WAVE_SIZE as LOG2_WAVE
 from .config import _WAVE_SIZE as WAVE
+from .types import PLAN_MARKER_LINES, PLAN_MARKER_OFFSET, PLAN_MARKER_STRIDE
 
 #: S1F plan: the runs of the last AITER_S1F_SHARED_FIRST local experts (the
 #: LOCAL_REPLICA fused shared experts, whose rows never leave the rank) go
@@ -381,6 +382,7 @@ def compile_tdm_compact_plan(
     s1f: bool = False,
     write_tok_map: bool = True,
     align_m: int | None = None,
+    clear_local_markers: bool = False,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -555,6 +557,12 @@ def compile_tdm_compact_plan(
         )
     if not write_tok_map:
         kernel_name += "_nm"
+    if clear_local_markers:
+        if not (s1f and not write_tok_map and quant_blocks == 128 and align_m == 256):
+            raise ValueError("marker clear requires the S1F Q128 no-map plan at M256")
+        if (npes, epr, topk, quant_model_dim) != (4, 128, 6, 5120):
+            raise ValueError("marker clear requires DSV4.1 Flash EP4 E128")
+        kernel_name += "_mclear"
     # The send list is staged in LDS (one slot per route of this block) and
     # copied out coalesced: a per-route scattered store costs a cache line per
     # lane (~2.4 us at 7K routes on one CU). It needs only this rank's own
@@ -1638,6 +1646,23 @@ def compile_tdm_compact_plan(
                 csrc/include/mx_quant_utils.h), or stage 1 would read a
                 different payload.
                 """
+                if const_expr(clear_local_markers):
+                    # The 128 quant CTAs cover 16 distinct lines each. Leave
+                    # the histogram and barrier population alone. Only the
+                    # first dword of each line is polled by GEMM2.
+                    tid = fx.Int32(fx.thread_idx.x)
+                    if tid < fx.Int32(16):
+                        line = qid * fx.Int32(16) + tid
+                        markers = create_buffer_resource_from_addr(
+                            addr_barrier + fx.Int64(PLAN_MARKER_OFFSET),
+                            num_records_bytes=PLAN_MARKER_LINES * PLAN_MARKER_STRIDE,
+                        )
+                        buffer_store(
+                            fx.Int32(0),
+                            markers,
+                            line * fx.Int32(PLAN_MARKER_STRIDE // 4),
+                            cache_modifier=2 << 3,
+                        )
                 groups_per_row = quant_model_dim // 32
                 rsrc_in = create_buffer_resource_from_addr(addr_hidden)
                 rsrc_out = create_buffer_resource_from_addr(addr_wire)

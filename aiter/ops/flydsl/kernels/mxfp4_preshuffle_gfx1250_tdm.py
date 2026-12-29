@@ -40,6 +40,7 @@ from .iod.compact_math import column_plan
 from .iod.device import launch_rotation, loc1_offsets, loc_sel, unit_offsets
 from .kernels_common import ceildiv
 from .mega_moe_gfx1250.tdm_gather_shim import (
+    TDMGatherDescriptor,
     make_tensor_gather_descriptor,
     tensor_store_gather,
 )
@@ -47,6 +48,8 @@ from .mega_moe_gfx1250.types import (
     COMBINE_CHUNK,
     COMBINE_SCALE_BLOCK,
     COMBINE_SCALE_LINE,
+    PLAN_MARKER_LINES,
+    PLAN_MARKER_STRIDE,
     combine_chunk_bytes,
 )
 from .quant_utils import (
@@ -75,7 +78,7 @@ sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
 def place_vgpr(storage, start, *, soft=False):
-    """Keep strict placement for the standalone and staged kernels."""
+    """Use strict placement unless a fused schedule requests advisory pins."""
 
     # Keep the adapter in this helper's source for recursive JIT hashing.
     class ScheduledVgprStorage:
@@ -314,6 +317,8 @@ def build_gemm_a8w4_tdm_task(
     megakernel=False,
     loc_sched=0,
     grouped_layout=False,
+    scatter_stripes=0,
+    advisory_vgpr=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -393,9 +398,15 @@ def build_gemm_a8w4_tdm_task(
     - ``ep4_phase``: tile_meta[0][2] is this expert's predecoded row
       (mega_iod_locality._ep4_phase_rows); 1 for immutable local rows, 2 when a
       helper could see a new row in peer scratch on every launch.
+    - ``scatter_stripes``: a nonzero value selects the eight-wave staged EP4
+      path. Waves 0-3 load operands and waves 4-7 store the previous tile.
+      All eight waves compute. The otherwise unused output points at marker lines
+      zeroed by the compact plan. Sixteen stripes interleave distant M tiles.
     - ``ep4_handoff``: overlap BF16 scatter with the next explicit tile,
       which can belong to either GEMM. Both use the same LDS boundary.
     - ``megakernel``: use the gfx1250 single-kernel SiTUv2 and advisory VGPR pins.
+    - ``advisory_vgpr``: let a fused task relax register placement without
+      opting into megakernel-specific activation handling.
     - ``grouped_layout`` with ``b_placed``: ``arg_b`` / ``arg_scale_b`` hold the IOD-placed layout of
       256 x 128 units (``iod_locality``). Backend 1 computes offsets with
       ``iod.compact_math``; backend 2 reads ``arg_loc_phase`` instead.
@@ -438,7 +449,12 @@ def build_gemm_a8w4_tdm_task(
         assert persistent_workers % cluster_n == 0
     # Resolve per-row settings before specializing the layout and cache key.
     assert lds_soa_load_interleave in (0, 1), "lds_soa_load_interleave must be 0 or 1"
-    planar_lds_on = int(bool(PLANAR_LDS or lds_soa_load_interleave))
+    # The three compact stages leave only the first scatter pass overlapping
+    # the next tile's inputs. The interleaved DS instruction schedule still applies.
+    overlap_scatter = bool(scatter_stripes)
+    planar_lds_on = int(
+        bool(PLANAR_LDS or lds_soa_load_interleave) and not overlap_scatter
+    )
     # An explicit interleave setting overrides the CSV, including zero.
     interleaved_lds_load_on = int(
         lds_soa_load_interleave
@@ -524,12 +540,31 @@ def build_gemm_a8w4_tdm_task(
     # like every non-prefill tile instead of failing to build.
     # Same formula as that assert (ACT_NDW, WMMA_VECTOR_DWORDS = WMMA_N // 2).
     _pin_slot = wmma_m_rep * (8 if a_is_fp4 else 16) + wmma_n_rep * (WMMA_N // 2)
+    if overlap_scatter:
+        assert scatter_stripes in (1, 16) and is_prefill and not explicit_tile
+        assert enable_ep_scatter and a_preshuffled and a_is_fp4 and not out_is_f16
+        assert (K, n_experts, ep_world_size, persistent_workers) == (2304, 128, 4, 256)
+        assert (m_warp, n_warp, num_waves_per_tensor_tdm) == (4, 2, 2)
+        assert num_buffers == 3 and cluster_m == 1 and cluster_n in (1, 2, 4)
+        assert not (ep_quant_bits or b_placed or tdm_as_in_prologue or loc_sched)
+        assert not (defer_output_store_wait or defer_ep_wait or defer_c_wait)
+        assert not (persistent_contiguous_chunks or reuse_resident_b or rolled_drain)
+        assert not (post_gemm2_rmsnorm or has_bias or m_align or raw_drain)
+        assert next_stage_on and k_waves == 1
+    # Eight waves halve the accumulator partition. Only pin accumulators
+    # there so the compiler can place the carried descriptor and operands.
+    # Strict accumulator pins spill 224 VGPRs on the eight-wave schedule
+    # with FlyDSL 0.6.1. Keep the initial placement, but allow the allocator
+    # to move live ranges across the loop and the scatter epilogue.
+    soft_vgpr = megakernel or overlap_scatter or advisory_vgpr
+    acc_start = 256 if overlap_scatter else 512
+    m_group_size = 2048 if scatter_stripes > 1 else 16
     USE_EXPLICIT_VGPR_PARTITION = bool(
         is_prefill
         and callable(sched_vgpr)
-        and m_warp == n_warp == 2
+        and (m_warp == n_warp == 2 or overlap_scatter)
         and _pin_slot <= 128
-        and n_acc * (WMMA_N // 2) <= 512
+        and n_acc * (WMMA_N // 2) <= acc_start
     )
     # Only fixed high-VGPR placement needs the relaxed occupancy target.
     # Attach it per kernel; a launcher-wide hint also changes ordinary tiles.
@@ -564,7 +599,7 @@ def build_gemm_a8w4_tdm_task(
         hyper_params["wmma_2x4"]
         and a_is_fp4
         and tile_m == tile_n == tile_k == 256
-        and m_warp == n_warp == 2
+        and (m_warp == n_warp == 2 or overlap_scatter)
     )
     # Placed B (iod_locality): 256 x 128 units, one 16 KiB granule of B and
     # 1 KiB of scales each. A tile is LOC_NCOL columns (or one row range of
@@ -649,7 +684,10 @@ def build_gemm_a8w4_tdm_task(
     SCATTER_GROUP_ROWS = 8
     SCATTER_PASSES_PER_VECTOR = WAVE // SCATTER_GROUP_ROWS
     scatter_groups = (tile_m + SCATTER_GROUP_ROWS - 1) // SCATTER_GROUP_ROWS
-    scatter_passes = (scatter_groups + num_waves - 1) // num_waves
+    # All waves still compute, stage C in LDS and join the hand-off barrier.
+    scatter_waves = num_waves // 2 if overlap_scatter else num_waves
+    first_scatter_wave = num_waves - scatter_waves
+    scatter_passes = (scatter_groups + scatter_waves - 1) // scatter_waves
     scatter_dst_vectors = (
         scatter_passes + SCATTER_PASSES_PER_VECTOR - 1
     ) // SCATTER_PASSES_PER_VECTOR
@@ -832,7 +870,20 @@ def build_gemm_a8w4_tdm_task(
         )
         * 128
     )
+    if overlap_scatter:
+        assert PITCH == 68 * 1024 and INPUT_LDS_B == 3 * PITCH
+        assert C_STORE_B == 132 * 1024 and ARENA_B <= 320 * 1024
+        ARENA_B = 320 * 1024
     C_OFF = _resident_c_off if reuse_resident_b else ARENA_B - C_STORE_B
+    if overlap_scatter:
+        assert scatter_passes == 8 and scatter_dst_vectors == 2 and K_TILES == 9
+        assert C_LDS_ROW_BYTES == 528 and C_OFF == 188 * 1024
+        assert PLAN_MARKER_LINES == persistent_workers * num_waves
+        assert PLAN_MARKER_STRIDE == 128
+        # Slots 0 and 1 end below the marker sources. Only pass 0 aliases
+        # slot 2. Pass 1 starts 512 bytes beyond the end of the input ring.
+        assert 2 * PITCH <= C_OFF - num_waves * 128
+        assert C_OFF + scatter_waves * 8 * C_LDS_ROW_BYTES == INPUT_LDS_B + 512
     assert C_OFF >= FLUSH_BYTES
     GROUP_ARENA_B = ceildiv(max(ARENA_B, K_PARTIAL_B), 512) * 512
     # Stages the mainloop issues before its first fence (mirrors run_mainloop).
@@ -849,6 +900,7 @@ def build_gemm_a8w4_tdm_task(
     # a caller with tile hooks retires the scatter itself (defer_ep_wait).
     if (
         _EP_DEFER_C_WAIT
+        and not overlap_scatter
         and enable_ep_scatter
         and not ep_quant_bits
         and persistent_workers
@@ -962,6 +1014,8 @@ def build_gemm_a8w4_tdm_task(
         if a_cache_modifier or c_cache_modifier or scatter_cache_policy
         else ""
     )
+    if overlap_scatter:
+        _malign += f"_lds320_localmarker_w47_band{m_group_size}x{scatter_stripes}"
     _kname = (
         f"mxfp4_tdm_{_afp}{_a_layout}"
         f"_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
@@ -1028,6 +1082,9 @@ def build_gemm_a8w4_tdm_task(
         schedule_rows: task_index_type,
         needs_persistent_fence: task_flag_type = 0,
         arg_m_expert_tile_map: expert_map_arg_type = 0,
+        prev_lo: task_index_type = 0,
+        prev_hi: task_index_type = 0,
+        prev_header: task_index_type = 0,
     ):
         # A persistent task runs inside a kernel that has already prefetched.
         if const_expr(INST_PREFETCH and not task_inline):
@@ -1046,6 +1103,9 @@ def build_gemm_a8w4_tdm_task(
             # sees the same wave ids as an unsplit workgroup.
             k_group = wave // num_waves
             wave = wave % num_waves
+        # Use a valid group number for speculative row-map loads by all waves.
+        # Only physical waves 4..7 publish these rows in the eight-wave path.
+        scatter_wave = wave % scatter_waves if const_expr(overlap_scatter) else wave
         lane = tid % WAVE
         lane16 = lane % 16
         kgrp = lane // 16
@@ -1053,7 +1113,7 @@ def build_gemm_a8w4_tdm_task(
         wave_n = wave % n_warp
 
         # DeepGEMM contiguous-M swizzle, run at physical-cluster granularity.
-        TILES_PER_GROUP = 16
+        TILES_PER_GROUP = m_group_size
         assert TILES_PER_GROUP % cluster_m == 0
         total_n_tiles = ceildiv(i32_n, tile_n)
         total_m_tiles = ceildiv(schedule_rows if task_inline else i32_m, tile_m)
@@ -1070,6 +1130,16 @@ def build_gemm_a8w4_tdm_task(
         rem_tiles = m_units - group_first_tile
         group_tiles = (rem_tiles < group_m_units).select(rem_tiles, group_m_units)
         m_unit = group_first_tile + (in_group - (in_group // group_tiles) * group_tiles)
+        if const_expr(scatter_stripes > 1):
+            # Interleave distant experts without changing slots or task IDs.
+            # Rotate once per N cluster and M group. Transpose only the
+            # complete rectangle. The last partial row keeps its M indices.
+            size = group_tiles // scatter_stripes
+            offset = m_unit - group_first_tile
+            turn = group + in_group // group_tiles
+            stripe = (offset + turn) & (scatter_stripes - 1)
+            mixed = group_first_tile + stripe * size + offset // scatter_stripes
+            m_unit = (offset < size * scatter_stripes).select(mixed, m_unit)
         m_tile = m_unit * cluster_m + local_m
         blk_m = m_tile * tile_m
         n_unit = in_group // group_tiles
@@ -1492,8 +1562,12 @@ def build_gemm_a8w4_tdm_task(
         )
         if const_expr(tdm_as_in_prologue):
             assert num_waves == 4, "As-prologue requires a four-wave workgroup"
+        # Four input owners with two waves per operand give A/SA to
+        # waves 0/1, B/SB to 2/3, and no input traffic to waves 4-7.
         waves, TDM_PER = tdm_wave_groups(
-            num_waves, num_waves_per_tensor_tdm, tdm_as_in_prologue
+            first_scatter_wave if overlap_scatter else num_waves,
+            num_waves_per_tensor_tdm,
+            tdm_as_in_prologue,
         )
         if const_expr(grouped_layout):
             assert placed_tdm_counts_fit(
@@ -1968,6 +2042,12 @@ def build_gemm_a8w4_tdm_task(
                 if owns(job_waves[g]):
                     fn([j for j in jobs if j.waves == job_waves[g]])
 
+            if const_expr(overlap_scatter):  # noqa: SIM102 - trace-time gate
+                # No TDM input jobs on the upper waves. They still run all
+                # WMMA instructions and rendezvous on exactly the same fences.
+                if wave >= fx.Int32(first_scatter_wave):
+                    fn([])
+
         def issue_as_prologue():
             """Loads the full A-scale K range into its resident LDS buffer."""
             for job in as_prologue_jobs:
@@ -2160,7 +2240,7 @@ def build_gemm_a8w4_tdm_task(
             assert n_acc * WMMA_VECTOR_DWORDS <= 512
             for idx in range_constexpr(n_acc):
                 c_frags[idx] = place_vgpr(
-                    c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS, soft=megakernel
+                    c_frags[idx], acc_start + idx * WMMA_VECTOR_DWORDS, soft=soft_vgpr
                 )
 
         def init_accumulators():
@@ -2170,7 +2250,7 @@ def build_gemm_a8w4_tdm_task(
                 cf = c_frags[idx]
                 zero = fx.constant_vector(0.0, T.vec(WMMA_VECTOR_DWORDS, T.f32))
                 if const_expr(USE_EXPLICIT_VGPR_PARTITION):
-                    start = 512 + idx * WMMA_VECTOR_DWORDS
+                    start = acc_start + idx * WMMA_VECTOR_DWORDS
                     end = start + WMMA_VECTOR_DWORDS - 1
                     # Uppercase names select LLVM's physical-register lookup;
                     # the AMDGPU lowercase "v" parser limits operands to v255.
@@ -2357,15 +2437,15 @@ def build_gemm_a8w4_tdm_task(
             ]
             sa = fx.make_rmem_tensor(SA_WIDTH, fx.Int32)
             sb = fx.make_rmem_tensor(SB_WIDTH, fx.Int32)
-            if const_expr(USE_EXPLICIT_VGPR_PARTITION):
+            if const_expr(USE_EXPLICIT_VGPR_PARTITION and not overlap_scatter):
                 slot_width = wmma_m_rep * ACT_NDW + wmma_n_rep * WMMA_VECTOR_DWORDS
                 assert slot_width <= 128
                 reg = 256 + slot_idx * 128
                 for wm in range_constexpr(wmma_m_rep):
-                    a[wm] = place_vgpr(a[wm], reg, soft=megakernel)
+                    a[wm] = place_vgpr(a[wm], reg, soft=soft_vgpr)
                     reg += ACT_NDW
                 for wn in range_constexpr(wmma_n_rep):
-                    b[wn] = place_vgpr(b[wn], reg, soft=megakernel)
+                    b[wn] = place_vgpr(b[wn], reg, soft=soft_vgpr)
                     reg += WMMA_VECTOR_DWORDS
                 assert reg <= 256 + (slot_idx + 1) * 128
                 # Scales remain free in v0-v255.
@@ -2533,6 +2613,7 @@ def build_gemm_a8w4_tdm_task(
             my_jobs=None,
             next_stage_wait=None,
             next_stage_wait_fn=None,
+            second_half=None,
             interleaved_lds_load=False,
             kws=KWS,
         ):
@@ -2630,6 +2711,9 @@ def build_gemm_a8w4_tdm_task(
             if const_expr(not rmem_preloaded):
                 load_lds_data(rmem_slots[0], lds_addr, 0, kt, interleaved_lds_load)
             for ksl in range_constexpr(kws):
+                if const_expr(ksl == 1 and second_half is not None):
+                    # The first k128 of this k256 has already consumed its operands.
+                    second_half()
                 is_last = ksl + 1 == kws
                 carries = is_last and next_stage_lds_addr is not None
                 # At most one prefetch per k128: the next subtile of this tile,
@@ -2693,6 +2777,134 @@ def build_gemm_a8w4_tdm_task(
             if needs_persistent_fence:
                 pipeline_fence(outstanding=0)
 
+        # Each scatter wave holds 64 packed destinations in two VGPRs.
+        # A skipped tile must leave both the destinations and LDS untouched.
+        out_lo = prev_lo
+        out_hi = prev_hi
+        out_header = prev_header
+
+        def marker_descriptor():
+            # Each issuer publishes its own staged generation after the last protected pass.
+            # Only the overlapping prefix is released by this marker.
+            count = persistent_workers * num_waves
+            marker = fx.block_idx.x * num_waves + wave
+            target = tensor_view(fx.recast_iter(fx.Int8, arg_c), (count, 128), (128, 1))
+            source = tensor_view(
+                base_ptr + (C_OFF - num_waves * 128), (num_waves, 128), (128, 1)
+            )
+            return make_tensor_gather_descriptor(
+                target,
+                source,
+                [marker],
+                row_width=128,
+                tensor_dim0=128,
+                tensor_dim1=count,
+                stride=128,
+                elem_bytes=1,
+                index_size=32,
+                lds_byte_offset=fx.index_cast(T.index, wave * fx.Int32(128)),
+            )
+
+        def prepare_header(col):
+            # Emit all eight gather headers lane-parallel in the producing
+            # epilogue. Only LDS address g0[1] varies by pass. The 64 index
+            # words occupy lo/hi. The remaining fields fit in one wave32:
+            #   0..7  g0[1] by pass       8..10  g0[0,2,3]
+            #  11..18 g1                 19..31  unused
+            # A marker issued immediately needs no cross-task storage.
+            stride = ep_slot_stride_bytes // 2
+            pitch = tile_n + c_lds_pad_elems
+            per_rank = fx.Int32((_ep_lsa1 - _ep_lsa0) // fx.Int64(ep_slot_stride_bytes))
+            end = per_rank * fx.Int32(ep_world_size)
+            ptr_ty = fx.PointerType.get(
+                T.i16, address_space=fx.AddressSpace.Global, alignment=16
+            )
+            origin = fx.inttoptr(ptr_ty, _ep_lsa0 + fx.Int64(ep_combine_input_offset))
+            dest = tensor_view(origin, (end, tile_n), (stride, 1))
+            source = tensor_view(
+                fx.recast_iter(fx.BFloat16, c_base_ptr), (tile_m, pitch), (pitch, 1)
+            )
+            group = scatter_wave + (lane % fx.Int32(8)) * fx.Int32(scatter_waves)
+            # The shim supplies the canonical address and geometry encodings.
+            # Only the length of the indices list affects groups 0 and 1.
+            head = make_tensor_gather_descriptor(
+                dest,
+                source,
+                [fx.Int32(0)] * 8,
+                row_width=pitch,
+                tensor_dim0=tile_n,
+                tensor_dim1=end.ir_value(),
+                stride=stride,
+                elem_bytes=2,
+                index_size=32,
+                lds_byte_offset=fx.index_cast(
+                    T.index, group * fx.Int32(8 * C_LDS_ROW_BYTES)
+                ),
+                global_byte_offset=col * 2,
+            )
+            g0, g1 = Vec(head.dgroup0), Vec(head.dgroup1)
+            fields = [g0[0], g0[2], g0[3]]
+            for i in range_constexpr(8):
+                fields.append(g1[i])
+            header = g0[1]
+            for i in range_constexpr(len(fields)):
+                # No typed FlyDSL writelane packs these per-wave fields.
+                # Keep them in one VGPR instead of eleven live SGPRs.
+                header = fx.Int32(
+                    llvm_dialect.call_intrinsic(
+                        T.i32,
+                        "llvm.amdgcn.writelane",
+                        [_raw(fields[i]), _raw(fx.Int32(8 + i)), _raw(header)],
+                        [],
+                        [],
+                    )
+                )
+            return header
+
+        def word(header, i):
+            # TDM gather operands are scalar. FlyDSL has no gather
+            # intrinsic taking the descriptor packet directly from VGPRs.
+            return fx.Int32(rocdl.readlane(T.i32, _raw(header), _raw(fx.Int32(i))))
+
+        def words(values):
+            return Vec.from_elements(values, fx.Int32).ir_value()
+
+        def common_words(header):
+            # The address of each pass and the eight rows change. Read the
+            # eleven shared fields once for all iterations in this wave.
+            fields = []
+            for i in range_constexpr(11):
+                fields.append(word(header, 8 + i))
+            return fields
+
+        def issue_previous(p, lo, hi, header, common=None):
+            indices = []
+            # Rows are already valid full-width (rank, slot) indices.
+            vec = (
+                (lo if p < 4 else hi)
+                if const_expr(isinstance(p, int))
+                else ((p < fx.Int32(4)).select(lo, hi))
+            )
+            for r in range_constexpr(8):
+                idx_lane = fx.Int32((p % 4) * 8 + r)
+                indices.append(
+                    fx.Int32(rocdl.readlane(T.i32, _raw(vec), _raw(idx_lane)))
+                )
+            # Descriptor fields are prepared once in the producer epilogue.
+            fields = common_words(header) if const_expr(common is None) else common
+            g0 = [fields[0], word(header, p), fields[1], fields[2]]
+            g1 = fields[3:]
+            desc = TDMGatherDescriptor(
+                words(g0), words(g1), words(indices[:4]), words(indices[4:])
+            )
+            tensor_store_gather(desc, cache_policy=scatter_cache_policy)
+            rocdl.s_nop(0)
+
+        def release_prefix():
+            desc = marker_descriptor()
+            tensor_store_gather(desc, cache_policy=2 << 3)
+            rocdl.s_nop(0)
+
         # Skip padding tiles; uniform across every workgroup and cluster.
         if has_work:
             if const_expr(enable_ep_scatter):
@@ -2707,8 +2919,8 @@ def build_gemm_a8w4_tdm_task(
                     _scatter_pass_lane = lane // fx.Int32(
                         SCATTER_GROUP_ROWS
                     ) + fx.Int32(scatter_vector * SCATTER_PASSES_PER_VECTOR)
-                    _scatter_group_lane = wave + _scatter_pass_lane * fx.Int32(
-                        num_waves
+                    _scatter_group_lane = scatter_wave + _scatter_pass_lane * fx.Int32(
+                        scatter_waves
                     )
                     _scatter_row_lane = _scatter_group_lane * fx.Int32(
                         SCATTER_GROUP_ROWS
@@ -2856,7 +3068,53 @@ def build_gemm_a8w4_tdm_task(
                     # resident before the loop and the issue lead; the carry adds one.
                     PRE = num_buffers if next_stage_on else num_buffers - 1
                     mainloop_a_ready_gate()
+
+                    def protect_overlap():
+                        if needs_persistent_fence != fx.Int32(0):
+                            if wave >= fx.Int32(first_scatter_wave):
+                                # Poll a private cache line. An IR-volatile load
+                                # stays in the loop and lowers to SCOPE_SYS on
+                                # gfx1250. The token releases LDS only, not the
+                                # peer-visible result.
+                                line = fx.block_idx.x * num_waves + wave
+                                ptr = fx.PointerType.get(
+                                    fx.Int32.ir_type, fx.AddressSpace.Global, 4
+                                )
+                                markers = fx.recast_iter(ptr, arg_c)
+                                marker = markers + line * (PLAN_MARKER_STRIDE // 4)
+
+                                def poll_marker():
+                                    return fx.Int32(
+                                        fx.generic_load(marker, volatile=True)
+                                    )
+
+                                observed = poll_marker()
+                                spins = fx.Int32(0)
+                                while (observed != needs_persistent_fence) & (
+                                    spins < fx.Int32(1 << 22)
+                                ):
+                                    rocdl.s_sleep(1)
+                                    observed = poll_marker()
+                                    spins = spins + fx.Int32(1)
+                                if observed != needs_persistent_fence:
+                                    # As in S1F, trap a broken protocol rather
+                                    # than spin forever or overwrite live LDS.
+                                    # FlyDSL has no typed s_trap immediate.
+                                    llvm_dialect.InlineAsmOp(
+                                        res=None,
+                                        operands_=[],
+                                        asm_string="s_trap 2",
+                                        constraints="",
+                                        has_side_effects=True,
+                                        is_align_stack=False,
+                                    )
+                            # LDS reuse can cross wave boundaries.
+                            rocdl.s_barrier_signal(-1)
+                            rocdl.s_barrier_wait(-1)
+
                     for i in range_constexpr(PRE):
+                        if const_expr(overlap_scatter and i == 2):
+                            protect_overlap()
                         issue(i, i)
                     init_accumulators()
                     n_steady = K_TILES - PRE
@@ -2870,8 +3128,27 @@ def build_gemm_a8w4_tdm_task(
 
                     # With the carry, a tile's only fence is at its last k128 (see
                     # k_step); buffer 0 and the first drain tile use the prologue's.
-                    def steady_mid_iteration(my_jobs, kt, s):
+                    def steady_mid_iteration(my_jobs, kt, s, common=None):
                         buf = s
+                        # The scatter-only path never submits a TDM input load.
+                        # Its marker protects pass 0 before slot 2 is issued.
+                        # Passes 1..7 alias no input and stay live until the
+                        # unchanged pre-C drain. Permit at most eight stores
+                        # plus the marker, retaining all DS waits and barriers.
+                        scatter_only = my_jobs is not None and len(my_jobs) == 0
+                        relax_store_wait = overlap_scatter and scatter_only
+                        # Steady iterations 0..5 each issue one store per
+                        # scatter wave. Half-step stores use disjoint stripes.
+                        if const_expr(relax_store_wait):  # noqa: SIM102
+                            if needs_persistent_fence != fx.Int32(0):
+                                issue_previous(
+                                    kt + 1, prev_lo, prev_hi, prev_header, common
+                                )
+
+                        def mid_k128():
+                            if (needs_persistent_fence != fx.Int32(0)) & (kt == 2):
+                                issue_previous(7, prev_lo, prev_hi, prev_header, common)
+
                         if const_expr(not next_stage_on):
                             pipeline_fence(outstanding=TDM_PER * (num_buffers - 2))
                             rocdl.sched_barrier(0)
@@ -2894,14 +3171,22 @@ def build_gemm_a8w4_tdm_task(
                             # At the fence, before this tile's issue: kt+PRE tiles
                             # are out and everything through kt+1 must have landed.
                             (
-                                TDM_PER * (num_buffers - 2)
+                                (9 if relax_store_wait else TDM_PER * (num_buffers - 2))
                                 if const_expr(next_stage_on)
                                 else None
+                            ),
+                            second_half=(
+                                mid_k128 if const_expr(relax_store_wait) else None
                             ),
                             interleaved_lds_load=interleaved_lds_load,
                         )
 
                     def steady_mid(my_jobs):
+                        common = None
+                        if const_expr(
+                            overlap_scatter and my_jobs is not None and not my_jobs
+                        ):
+                            common = common_words(prev_header)
                         if const_expr(cluster_m > 1):
                             for ring in range(n_steady // num_buffers):
                                 for phase in range_constexpr(num_buffers):
@@ -2912,7 +3197,9 @@ def build_gemm_a8w4_tdm_task(
                                 steady_mid_iteration(my_jobs, kt, phase)
                         else:
                             for kt in range(n_steady):
-                                steady_mid_iteration(my_jobs, kt, kt % num_buffers)
+                                steady_mid_iteration(
+                                    my_jobs, kt, kt % num_buffers, common
+                                )
 
                     dispatch_wave_job(steady_mid)
                     if const_expr(item_hooks is not None):
@@ -2921,7 +3208,13 @@ def build_gemm_a8w4_tdm_task(
                         item_hooks[0]["drain_start"]()
 
                     def wait_drain_stage(outstanding):
-                        tdm_ops.tensor_wait(outstanding)
+                        if const_expr(overlap_scatter):
+                            # The input owners need K7/K8. Issuers keep
+                            # their data stores in flight until pre-C.
+                            if wave < fx.Int32(first_scatter_wave):
+                                tdm_ops.tensor_wait(outstanding)
+                        else:
+                            tdm_ops.tensor_wait(outstanding)
                         if const_expr(raw_drain):
                             rocdl.s_wait_dscnt(0)
 
@@ -3508,6 +3801,16 @@ def build_gemm_a8w4_tdm_task(
                                 )
 
             # -- Shared LDS -> global --
+            if const_expr(overlap_scatter):
+                # One aligned line per wave in dead input storage, disjoint
+                # from the flush area and all C rows, including padded rows.
+                marker_base = C_OFF - num_waves * 128
+                generation = fx.Int32(task_id) + fx.Int32(1)
+                lds_store_b32(
+                    stC_idx,
+                    marker_base + tid * 4,
+                    Vec.from_elements([generation], fx.Int32),
+                )
             # Unlike standalone GEMM, fused quant also uses a TDM output store.
             flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
             # dscnt-only barrier: the store reads LDS, not the e8m0 scales still
@@ -3518,7 +3821,27 @@ def build_gemm_a8w4_tdm_task(
                 rocdl.s_barrier_wait(-1)
             else:
                 workgroup_barrier()
-            if const_expr(enable_ep_scatter):
+            if const_expr(overlap_scatter):
+
+                def pack_destinations(v):
+                    per_rank = fx.Int32(
+                        (_ep_lsa1 - _ep_lsa0) // fx.Int64(ep_slot_stride_bytes)
+                    )
+                    row = _rm_dst_lanes[v]
+                    peer = row // fx.Int32(ep_destination_stride)
+                    slot = row % fx.Int32(ep_destination_stride)
+                    keep = _scatter_lane_valids[v] & (row >= fx.Int32(0))
+                    return keep.select(
+                        peer * per_rank + slot, per_rank * fx.Int32(ep_world_size)
+                    )
+
+                out_lo = pack_destinations(0)
+                out_hi = pack_destinations(1)
+                out_header = prepare_header(blk_n)
+                if wave >= fx.Int32(first_scatter_wave):
+                    issue_previous(0, out_lo, out_hi, out_header)
+                    release_prefix()
+            elif const_expr(enable_ep_scatter):
                 # EP gemm2-fused scatter via TDM gather-store. cco's flat symmetric
                 # VA is peer_va = winBase + pe*perRankSize + off, and comb_inp slots
                 # are padded to a pow2 so perRankSize divides by the slot stride
@@ -3698,7 +4021,9 @@ def build_gemm_a8w4_tdm_task(
                 item_hooks[0]["epi_end"]()
 
         if const_expr(task_inline):
-            if const_expr(raw_drain or defer_c_wait):
+            if const_expr(raw_drain or defer_c_wait or overlap_scatter):
+                # With a local marker, the next prologue gates slot 2
+                # on pass 0. Slots 0 and 1 can be overwritten immediately.
                 # LDS hand-off only (S1F: the next item's slot). The output
                 # store no longer reads what the next prologue writes: either
                 # every wave waited for it above, or (defer_c_wait) it reads
@@ -3712,9 +4037,32 @@ def build_gemm_a8w4_tdm_task(
                 # also covers the fused scatter's tensor_wait above.
                 workgroup_barrier()
 
+        if const_expr(overlap_scatter):
+            gen = has_work.select(task_id + fx.Int32(1), needs_persistent_fence)
+            # Last iteration may itself be padding. Drain the last real
+            # tile once. The worker drains outstanding stores before exit.
+            last = (
+                task_id + fx.Int32(persistent_workers) >= total_m_tiles * total_n_tiles
+            )
+            issuer = wave >= fx.Int32(first_scatter_wave)
+            if last & (gen != fx.Int32(0)) & issuer:
+                for p in range_constexpr(1, 8):
+                    issue_previous(p, out_lo, out_hi, out_header)
+            return gen, out_lo, out_hi, out_header
+
     layout = {
         "kernel_attrs": kernel_attrs,
         "arena": ARENA_B,
+        # S1F may use the padding before B for persistent CTA control words.
+        # Exclude both epilogue regions even though they overlay the inputs.
+        "planar_padding": (
+            (
+                max(PLANAR_SB_OFF + num_buffers * STAGE_SB, FLUSH_BYTES),
+                min(PLANAR_B_OFF, C_OFF),
+            )
+            if planar_lds_on
+            else (0, 0)
+        ),
         "pitch": PITCH,
         "prologue_stages": _pro_stages,
         "c_ep_off": C_OFF,
@@ -3798,6 +4146,7 @@ def launch_gemm_a8w4_tdm(
     arg_shared_sa: fx.Pointer = _NULL_SHARED_PTR,
     arg_shared_sb: fx.Pointer = _NULL_SHARED_PTR,
     shared_rows: fx.Int32 = 0,
+    scatter_stripes: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3889,6 +4238,8 @@ def launch_gemm_a8w4_tdm(
         loc_sched=loc_sched,
         grouped_layout=bool(b_placed),
         loc_group=loc_group,
+        scatter_stripes=scatter_stripes,
+        scatter_cache_policy=(3 << 3) if scatter_stripes else 0,
         expert_tile_m=expert_tile_m,
         direct_expert_map=direct_expert_map,
         packed_expert_map=packed_expert_map,
@@ -3972,10 +4323,12 @@ def launch_gemm_a8w4_tdm(
         if const_expr(INST_PREFETCH):
             prefetch_kernel_code(block // 32)
 
-        def run_task(task_id, rows, needs_persistent_fence):
+        def run_task(
+            task_id, rows, needs_persistent_fence, prev_lo=0, prev_hi=0, prev_header=0
+        ):
             # i32_m remains the allocation capacity: the scale buffer's
             # descriptor must include the padding in its shuffled layout.
-            gemm_task(
+            return gemm_task(
                 arg_c,
                 arg_a,
                 arg_b,
@@ -3995,6 +4348,9 @@ def launch_gemm_a8w4_tdm(
                 rows,
                 needs_persistent_fence,
                 arg_m_expert_tile_map if direct_expert_map else 0,
+                prev_lo,
+                prev_hi,
+                prev_header,
             )
 
         if const_expr(use_worker):
@@ -4047,10 +4403,23 @@ def launch_gemm_a8w4_tdm(
                     tdm_ops.tensor_wait(0)
             else:
                 tasks = ceildiv(rows, tile_m) * ceildiv(i32_n, tile_n)
-                for task_id in range(fx.block_idx.x, tasks, persistent_workers):
-                    run_task(task_id, rows, task_id != fx.block_idx.x)
-                if const_expr(defer_output_store_wait_on):
+                if const_expr(scatter_stripes):
+                    generation = fx.Int32(0)
+                    lo = fx.Int32(0)
+                    hi = fx.Int32(0)
+                    header = fx.Int32(0)
+                    for task_id in range(fx.block_idx.x, tasks, persistent_workers):
+                        generation, lo, hi, header = run_task(
+                            task_id, rows, generation, lo, hi, header
+                        )
+                    # The marker permits LDS reuse only. Retire every peer
+                    # store before main's separate combine synchronization.
                     tdm_ops.tensor_wait(0)
+                else:
+                    for task_id in range(fx.block_idx.x, tasks, persistent_workers):
+                        run_task(task_id, rows, task_id != fx.block_idx.x)
+                    if const_expr(defer_output_store_wait_on):
+                        tdm_ops.tensor_wait(0)
             if const_expr(layout["defer_c_wait"]):
                 tdm_ops.tensor_wait(0)
         elif const_expr(has_shared):
@@ -4147,7 +4516,10 @@ def launch_gemm_a8w4_tdm(
     launch_args = (
         kargs + (expert_map_ptr,) + shared_args
         if use_worker
-        else kargs + (0, 0, 0) + ((expert_map_ptr,) if direct_expert_map else (0,))
+        else kargs
+        + (0, 0, 0)
+        + ((expert_map_ptr,) if direct_expert_map else (0,))
+        + (0, 0, 0)
     )
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the

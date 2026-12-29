@@ -121,6 +121,7 @@ class ExpertGrouping:
     # The stage-1 kernel does not, and a scatter there would zero the wire
     # stride that kernel checks.
     row_gather: bool = False
+    plan_markers: torch.Tensor | None = None
 
     def scatter_fields(self) -> dict:
         """As ``Stage2ScatterContext``'s compact_* fields."""
@@ -137,6 +138,7 @@ class ExpertGrouping:
             "compact_recv_bound": self.recv_bound,
             "compact_align_m": self.align_m,
             "compact_rows": self.rows,
+            "compact_markers": self.plan_markers,
         }
 
 

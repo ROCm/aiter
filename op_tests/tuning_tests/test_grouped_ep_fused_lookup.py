@@ -92,6 +92,46 @@ class GroupedEpFusedLookupTest(unittest.TestCase):
                 # The merged CSV stores the flag as "1.0"; lookup normalizes it.
                 self.assertIn(str(row.get("ep_fused")), ("1", "1.0"))
 
+    def test_flash_ep4_opt_in_rows(self):
+        csv_path = (
+            Path(__file__).resolve().parents[2]
+            / "scripts/mega_moe_gfx1250/dsv41_flash_ep4_e128.csv"
+        )
+        _find_grouped_config.cache_clear()
+        self.addCleanup(_find_grouped_config.cache_clear)
+
+        def lookup(tpr, experts=128, ep=True, dtype_a=dtypes.fp4x2):
+            recv = 4 * tpr
+            return _find_grouped_config(
+                token_num=_get_padded_m(recv),
+                split_m=recv,
+                model_dim=5120,
+                inter_dim=2304,
+                experts=experts,
+                topk=-1,
+                activation=ActivationType.Silu,
+                dtype=dtypes.bf16,
+                q_dtype_a=dtype_a,
+                q_dtype_w=dtypes.fp4x2,
+                quant_type=QuantType.per_1x32,
+                ep_fused=ep,
+            )
+
+        with mock.patch.dict(os.environ, AITER_CONFIG_GROUPED_FMOE=str(csv_path)):
+            for tpr, cluster in ((6144, "4"), (16384, "2")):
+                with self.subTest(tpr=tpr):
+                    row = lookup(tpr)
+                    self.assertEqual(row["tile_m2"], "256")
+                    self.assertEqual((row["m_warp2"], row["n_warp2"]), ("4", "2"))
+                    self.assertEqual(row["num_buffer_stage2"], "3")
+                    self.assertEqual(
+                        (row["cluster_m2"], row["cluster_n2"]), ("1", cluster)
+                    )
+                    self.assertIsNone(lookup(tpr, experts=96))
+                    self.assertIsNone(lookup(tpr, ep=False))
+                    self.assertIsNone(lookup(tpr, dtype_a=dtypes.fp8))
+            self.assertIsNone(lookup(4096))
+
     def test_plain_lookup_keeps_generic_rows(self):
         # Upstream rows leave ep_fused blank, so they match both paths and
         # the explicit fused rows must not be selected when ep_fused is false.
