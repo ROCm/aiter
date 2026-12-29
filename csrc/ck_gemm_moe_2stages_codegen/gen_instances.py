@@ -1132,17 +1132,17 @@ GFX942_ONLY_END = "#endif\n"
 
 
 def _instance_arches():
-    """get_gfx() first, then any other MoE target in GPU_ARCHS.
+    """The primary target first, then any other MoE target in GPU_ARCHS.
 
-    get_gfx() is the last GPU_ARCHS entry, so a gfx942;gfx950 build would
-    otherwise drop the gfx942 instances tuned rows name.
+    The primary is gfx950 when it is a target, whatever the order, and else
+    get_gfx(), the last GPU_ARCHS entry. A gfx942;gfx950 build also needs the
+    gfx942 instances tuned rows name.
     """
     from chip_info import get_gfx, get_gfx_list  # jit utils are on sys.path
 
-    primary = get_gfx()
-    return [primary] + [
-        a for a in get_gfx_list() if a in MOE_INSTANCE_ARCHES and a != primary
-    ]
+    archs = get_gfx_list()
+    primary = "gfx950" if "gfx950" in archs else get_gfx()
+    return [primary] + [a for a in archs if a in MOE_INSTANCE_ARCHES and a != primary]
 
 
 class ck_moe_2stage_gemm_codegen:
@@ -1198,7 +1198,7 @@ class ck_moe_2stage_gemm_codegen:
         return tag, list(gemm1_kernel_list.values()) + list(gemm2_kernel_list.values())
 
     def generate_instance_and_lookUpTable(self):
-        # get_gfx() is first: its lists still pick the tag and element ops.
+        # The primary target is first: its lists still pick the tag and element ops.
         arches = _instance_arches()
         by_arch = {arch: self._kernels_for_arch(arch) for arch in arches}
         tag, primary_kernels = by_arch[arches[0]]
