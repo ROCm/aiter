@@ -16,6 +16,7 @@ error rather than allclose.
 import contextlib
 import importlib
 import inspect
+import itertools
 import math
 
 import pytest
@@ -295,6 +296,40 @@ def test_varlen_initial_state(state_v_first):
     assert rel_err(ht_fkda, ht_ref) < 2e-2
 
 
+@pytest.mark.parametrize("flash_kda", [False, True], ids=["default", "flash_kda"])
+@pytest.mark.parametrize("lens", [[5, 0, 3, 0, 4], [0, 100, 0, 257, 33]])
+def test_varlen_with_empty_sequences_matches_fp32_gold(monkeypatch, flash_kda, lens):
+    """The test calls the public wrapper without ``cu_seqlens_cpu``. Both
+    pipelines then number the chunks with ``prepare_chunk_indices``.
+
+    The chunks after an empty sequence must keep their own sequence id. Each
+    sequence's output and final state must match the fp32 recurrence. An empty
+    sequence must return its initial state unchanged.
+    """
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash_kda)
+    H = 4
+    args = make_inputs(1, sum(lens), H)
+    h0 = (
+        torch.randn(len(lens), H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+        * 0.1
+    )
+    bounds = [0, *itertools.accumulate(lens)]
+    kw = {
+        "cu_seqlens": torch.tensor(bounds, device=device, dtype=torch.long),
+        "initial_state": h0,
+        "output_final_state": True,
+    }
+    o, ht = chunk_kimi_delta_attn(**_kimi_kwargs(*args, **kw))
+    # _kimi_kwargs passes the V-first state layout.
+    o_gold, ht_gold = fp32_gold(*args, state_v_first=True, **kw)
+    for i, (bos, eos) in enumerate(itertools.pairwise(bounds)):
+        if bos == eos:
+            torch.testing.assert_close(ht[i], h0[i], rtol=0, atol=0)
+            continue
+        assert rel_err(o[:, bos:eos], o_gold[:, bos:eos]) < 2e-2, f"output {i}"
+        assert rel_err(ht[i], ht_gold[i]) < 2e-2, f"final state {i}"
+
+
 @pytest.mark.parametrize("flash", [True, False], ids=["flash_kda", "default"])
 def test_a_paged_state_cache_on_either_path(flash, monkeypatch):
     """`state_cache` and `out` give the gathered-state result on FlashKDA and
@@ -544,6 +579,65 @@ def test_segmented_agrees_with_unsegmented():
         o_seg, ht_seg = run_flash(*args, output_final_state=True, chunks_per_seg=m)
         assert rel_err(o_seg, o_plain) < 5e-3, m
         assert rel_err(ht_seg, ht_plain) < 5e-3, m
+
+
+def _slow_decay_inputs(T, H, seed=0, dev=device):
+    """Heads with half their channels decaying by 0.99999 to 0.999999 per token
+    and barely reached by the keys, and an initial state."""
+    torch.manual_seed(seed)
+    K = V = K_DIM
+    f32 = {"device": dev, "dtype": torch.float32}
+    slow = torch.rand(H, K, **f32) < 0.5
+    q = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    k = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    key_scale = torch.where(slow, torch.tensor(0.03, **f32), torch.tensor(1.0, **f32))
+    k = k * key_scale.to(dtype)
+    v = torch.randn(1, T, H, V, device=dev, dtype=dtype)
+    g = torch.randn(1, T, H, K, device=dev, dtype=dtype) * 0.3
+    beta = torch.randn(1, T, H, **f32)
+    A_log = torch.zeros(H, **f32)
+    # lower_bound * sigmoid(x) decays by 0.99999 per token at x = -13.1 and by
+    # 0.999999 at x = -15.4.
+    dt_bias = torch.where(
+        slow,
+        -13.1 - 2.3 * torch.rand(H, K, **f32),
+        -6.0 + 7.0 * torch.rand(H, K, **f32),
+    ).flatten()
+    h0 = torch.randn(1, H, K, V, **f32)
+    return (q, k, v, g, beta, A_log, dt_bias, K**-0.5), h0
+
+
+# Gaussian keys reach every channel, so the delta rule damps the whole state and
+# hides how the scan rounds A_seg. Here A_seg stays within 2^-9 of I on the slow
+# channels, where bf16 and fp8 both round it to I.
+@pytest.mark.parametrize(
+    "calls,chunks_per_seg", [(1, 12), (8, 2)], ids=["one_call", "chunked_prefill"]
+)
+def test_slow_decay_matches_fp32_recurrence(calls, chunks_per_seg):
+    """One sequence in ``calls`` segmented calls threaded through
+    ``initial_state``, as a chunked prefill runs, against the fp32 token
+    recurrence."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 Gluon scan factors the identity out of A_seg")
+    T, H = 4096, 2
+    args, h = _slow_decay_inputs(T, H)
+    kw = {"output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw, initial_state=h)
+    outs, step = [], T // calls
+    with (
+        _route(k1=True, k2=True),
+        _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as launches,
+    ):
+        for lo in range(0, T, step):
+            part = [x[:, lo : lo + step] for x in args[:5]]
+            o, h = run_flash(
+                *part, *args[5:], **kw, initial_state=h, chunks_per_seg=chunks_per_seg
+            )
+            outs.append(o)
+    assert launches["k2_ab_fused_fast"] == calls
+    e_ht, e_o = rel_err(h, ht_gold), rel_err(torch.cat(outs, dim=1), o_gold)
+    assert e_ht < 1e-3, f"final state {e_ht:.2e} against the fp32 recurrence"
+    assert e_o < 1e-2, f"output {e_o:.2e} against the fp32 recurrence"
 
 
 def _patch_gluon_schedule(monkeypatch, replace):
@@ -1279,6 +1373,34 @@ def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
     ref = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-3)
     ref = ref * w.float() * torch.sigmoid(gate.float())
     assert rel_err(kw["out"], ref) < 1e-2
+
+
+@pytest.mark.parametrize(
+    "lens", [[384, 384], [512] * 4, [1024, 700, 333], [32, 160, 192, 224, 320]]
+)
+def test_copier_walk_past_ten_chunks(lens, monkeypatch):
+    """gfx950's copier-wave walk (paged cache, fused norm, unsegmented), on
+    sequences of 1 to 32 chunks: the output and the final state match the fp32
+    PyTorch reference."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("the copier-wave walk is gfx950 only")
+    monkeypatch.setenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", "0")
+    args, kw, h0 = _checkpoint_call(lens)
+    gate = torch.randn(1, sum(lens), 12, K_DIM, device=device, dtype=dtype)
+    w = torch.rand(K_DIM, device=device) + 0.5
+    with _route(k1=True, k2=True):
+        chunk_kimi_delta_attn(**kw, out_gate=gate, norm_weight=w, norm_eps=1e-3)
+    o_gold, ht_gold = fp32_gold(
+        *args,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+        cu_seqlens=_varlen(lens),
+    )
+    ref = o_gold * torch.rsqrt(o_gold.square().mean(-1, keepdim=True) + 1e-3)
+    ref = ref * w * torch.sigmoid(gate.float())
+    assert rel_err(kw["out"], ref) < 2e-2
+    assert rel_err(kw["state_cache"][kw["state_indices"]], ht_gold) < 2e-2
 
 
 @pytest.mark.parametrize("norm", [False, True])

@@ -681,11 +681,18 @@ def _reference(call, clamp):
         *routes,
         dtype=torch.float32,
         activation=activation,
+        w1_bias=call.get("bias1"),
         doweight=doweight,
         swiglu_limit=caller_swiglu_limit(activation, clamp),
     )
     return torch_moe_stage2(
-        inter, w1, w2, *routes, dtype=torch.float32, doweight=not doweight
+        inter,
+        w1,
+        w2,
+        *routes,
+        dtype=torch.float32,
+        w2_bias=call.get("bias2"),
+        doweight=not doweight,
     )
 
 

@@ -29,8 +29,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
   256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
-- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for MXFP4, MXFP6
-  and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
+- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, on GFX950 with
+  `seqlens_k` and `return_lse`: MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and MXFP4,
+  MXFP6, MXFP8, FP8 and INT8/FP8 operands at head dimension 128.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
@@ -65,7 +66,7 @@ THD rows there, which exist at no other head dimension.
 - raw recipe selection and validation;
 - dense/sparse/Sol-Attn manifest dispatch and the geometry queries (`mha_v4_block_tile`,
   `mha_v4_block_tiles`, `mha_v4_kv_tile`, `mha_v4_operands`);
-- `mha_v4`, `mha_v4_sol`, and `mha_v4_packed`;
+- `mha_v4`, `mha_v4_sol`, `mha_v4_sol_prequantized`, and `mha_v4_packed`;
 - final launch wrappers that rebuild packed views.
 
 `aiter.ops.mha_v4_quant` owns:
@@ -182,8 +183,14 @@ of the keys (of each batch's `seqlens_k`, when given), so query `i` stands at ke
 `p = i + Sk - Sq` and sees keys `[0, (p // causal_block + 1) * causal_block)`. A query before the
 first key outputs 0 with an LSE of `-inf`. The manifest's `mode` 0 rows with `mask` 1 serve it.
 They start their heaviest query tiles first, and `kv_splits` slices each work-group's key walk
-inside the one launch on rows declaring `kv_range`: the operands are packed per tile, so key
-ranges cannot be folded into the batch as for the per-tensor recipes. The partials are BF16.
+inside the one launch on rows declaring `kv_range`, never folded into the batch as the dense
+per-tensor recipes' key ranges are: MX operands are packed per tile. The partials are BF16.
+
+Without `causal`, `kv_splits` slices a dense call of the head-dimension-256 MX operands the same
+way: on the causal row, under a block holding every key, which masks nothing. That needs `Sq <= Sk`
+and neither `seqlens_k` nor `block_mask`; `"auto"` stays whole where it does not hold. A key length
+that is not whole KV tiles then ends on a tile of the approximate softmax, where the unsplit call
+runs the exact one.
 
 ## Packed Layouts
 
@@ -309,6 +316,26 @@ first within each. `AITER_MHA_V4_WORK_ORDER=lpt|head|head-promoted|raster` overr
 call. The order changes only scheduling, and the output is bitwise identical either way.
 `kv_range_tokens` splits the softmax into LSE-merged key ranges on rows declaring `kv_range`.
 
+Prequantized API: `mha_v4_sol_prequantized(q, k, v, q_descale, k_descale, v_descale, q_format,
+k_format, v_format, beta=0.4)` runs `mha_v4_sol` on operands quantized beforehand, as Attention
+A2A's input hop delivers them, without BF16 Q/K/V. It serves `MHA_V4_SOL_PREQUANTIZED_RECIPES`,
+the mode-2 recipes with an MX operand: MXFP4, MXFP6, MXFP6/MXFP4, MXFP6/FP8 and FP8/MXFP6, MX V in
+FP6-P order. Each operand comes as `mha_v4_sol`'s quantizer writes it: an MX Q row-major with the
+softmax multiplier folded in, an MX K or V as `mxfp4_k_view`, `mxfp6_k_view`, `mxfp4_v_view` or
+`quantize_v_mxfp6_fp6_p` returns it at the call's real key length, starting at a batch's first
+tile record of a buffer that holds all of them. An MX operand routes and pools on block means
+`sol_attn_pool_mx_qkv` (`aiter/ops/triton/attention/sol_attn_pool_mx.py`) takes from its codes,
+which carry the codes' rounding; an FP8 operand routes and pools on its codes, as in `mha_v4_sol`.
+hd128 MXFP6 K's scales are those in its records' tails (record offset 16,384): the pooling and the
+launch both read the tail, and the `[B, S, H, 4]` scale image is passed through unread, so a
+producer must write the tail, and the image only has to exist with that shape. K must arrive
+unsmoothed, as the A2A sender quantizes it: `mha_v4_sol`'s K-mean smoothing corrects the LSE
+with the BF16 Q, which a receiver does not hold. `return_lse` is then exact; a smoothed K gives
+the same output but the smoothed K's LSE. CUDA-graph trees (`torch.compile`'s "reduce-overhead")
+are not supported here: they copy only a graph input's view extent, and the K/V views end before
+their last tile record, which the pooling and `mha_v4_packed`'s launch both read. The pooling
+alone takes the raw K/V buffers and is safe under them.
+
 ## Compile And ABI Rules
 
 1. Keep Q, K, V preprocessing and ASM launch behind separate custom ops.
@@ -323,7 +350,8 @@ call. The order changes only scheduling, and the output is bitwise identical eit
 
 Run `python3 op_tests/test_mha_v4.py` and `python3 op_tests/test_mha_v4_sparse.py` for entrypoint
 changes; CI runs them as scripts, not under pytest. Sol-Attn routing or pooling changes also need
-`pytest op_tests/triton_tests/attention/test_sol_prepare.py`. Quantizer/layout changes additionally
+`pytest op_tests/triton_tests/attention/test_sol_prepare.py`, and pooling from MX codes
+`pytest op_tests/triton_tests/attention/test_sol_attn_pool_mx.py`. Quantizer/layout changes additionally
 require byte-level checks at aligned and ragged sequence lengths, eager/fullgraph parity, allocator
 churn, and downstream-consumer coverage. Kernel performance changes require the relevant retained
 model captures and balanced multi-GPU target-shape benchmarks.
