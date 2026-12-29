@@ -203,8 +203,13 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
         if const_expr(specialized_rows in (1024, 3072)):
             # A separate view avoids indexed-store SSA capture in the loop.
             # CDNA5 ISA 9.4.1 drops non-owner stores at the first invalid byte.
-            scale_view = _raw_view(quant_scale, fx.Uint8,
-                (MAX_CAPTURED_ROWS, HIDDEN // 32), (HIDDEN // 32, 1))
+            if const_expr(specialized_rows == 1024):
+                # A pair starts at an even scale byte in the same row.
+                scale_view = _raw_view(quant_scale, fx.Uint16,
+                    (MAX_CAPTURED_ROWS, HIDDEN // 64), (HIDDEN // 64, 1))
+            else:
+                scale_view = _raw_view(quant_scale, fx.Uint8,
+                    (MAX_CAPTURED_ROWS, HIDDEN // 32), (HIDDEN // 32, 1))
             bounded_scales = fx.Tensor(fx.rocdl.make_buffer_tensor(scale_view,
                 num_records_bytes=MAX_CAPTURED_ROWS * (HIDDEN // 32)))
         partials = _buffer_view(partials, fx.Float32, (SPLITS * MAX_CAPTURED_ROWS * 33,), (1,))
@@ -435,9 +440,17 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                     for phase in range_constexpr(5):
                         scale_row, scale_column, scale_exponent = scale_results[phase]
                         scale_offset = (token0 + scale_row) * (HIDDEN // 32) + (split * SPLIT_K + scale_column) // 32
-                        scale_offset = (thread % 4 == 0).select(scale_offset,
-                            fx.Int32(MAX_CAPTURED_ROWS * (HIDDEN // 32)))
-                        fx.add_offset(fx.get_iter(bounded_scales), scale_offset).store(scale_exponent.to(fx.Uint8))
+                        if const_expr(specialized_rows == 1024):
+                            # Reconverged owner lane l gathers lane l+4; each
+                            # bounded two-byte payload preserves both scales.
+                            scale_pair = scale_exponent | (scale_exponent.shuffle_xor(4, 32) << 8)
+                            scale_offset = (thread % 8 == 0).select(scale_offset // 2,
+                                fx.Int32(MAX_CAPTURED_ROWS * (HIDDEN // 64)))
+                            fx.add_offset(fx.get_iter(bounded_scales), scale_offset).store(scale_pair.to(fx.Uint16))
+                        else:
+                            scale_offset = (thread % 4 == 0).select(scale_offset,
+                                fx.Int32(MAX_CAPTURED_ROWS * (HIDDEN // 32)))
+                            fx.add_offset(fx.get_iter(bounded_scales), scale_offset).store(scale_exponent.to(fx.Uint8))
                 else:
                     if thread % 4 == 0:
                         for phase in range_constexpr(5):
