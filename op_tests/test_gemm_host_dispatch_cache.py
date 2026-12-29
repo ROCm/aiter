@@ -95,6 +95,32 @@ def test_mx32_pick_by_m_class_matches_exact(mx32_pick, cu_num, b, w32):
     assert len(bmm._MX32_PICK_BY_M_CLASS) < len(_MX32_NK) * len(ms) // 4
 
 
+@pytest.mark.parametrize(
+    "batch, m, n, k, expected",
+    [
+        (1, 6144, 32768, 1280, "nb2_sk1_cm1_cn4"),
+        (1, 6144, 5120, 2304, "nb2_sk1_cm1_cn4"),
+        (1, 6144, 5120, 3840, "nb2_sk1_cm1_cn4"),
+        (8, 6144, 1024, 4096, "nb4_sk1_cm1_cn4"),
+        (1, 6144, 5120, 8192, "nb4_sk1_cm1_cn4"),
+        (1, 6144, 5120, 4224, "nb4_sk1_cm1_cn4"),
+        (1, 1024, 5120, 8192, None),
+        (1, 6144, 5120, 576, None),
+        (1, 6144, 4608, 1280, None),
+        (1, 8192, 4608, 5120, "nb4_sk1_cm4_cn2"),
+    ],
+)
+def test_mx32_compute_buffers(monkeypatch, batch, m, n, k, expected):
+    """Check the 256x256 buffer policy and the generic fallback gates."""
+    monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
+    name = bmm.pick_bmm_mx32_compute_kernel_name.__wrapped__(batch, m, n, k)
+    if expected is None:
+        assert name is None
+    else:
+        assert name.endswith(f"t256x256x128_mw2_nw2_{expected}")
+        assert bmm.fused_quant_kernel_ok(name, n=n, w_scale_32x32=True)
+
+
 def test_mx32_parse_cache_returns_private_copies():
     name = bmm.bmm_mx32_kernel_name(64, 128, 256, 2, 2, 3)
     first = bmm.parse_bmm_mx32_kernel_name(name)
