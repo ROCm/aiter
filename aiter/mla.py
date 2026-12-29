@@ -770,7 +770,14 @@ def _use_mla_decode_a16w16_qh16_gfx942(
         and qo_indptr.is_contiguous()
         and kv_indptr.is_contiguous()
         and kv_indices.is_contiguous()
-        and q.device == kv_buffer.device == kv_indices.device == o.device
+        and (
+            q.device
+            == kv_buffer.device
+            == kv_indices.device
+            == o.device
+            == qo_indptr.device
+            == kv_indptr.device
+        )
         and env_flag_atoi("AITER_MLA_DECODE_GFX942_HIP", "1")
     )
 

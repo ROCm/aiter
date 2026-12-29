@@ -350,6 +350,21 @@ def check_gfx942_bf16_hip_decode():
             print(
                 f"{name}: default path", "runs" if torch.is_tensor(outs[0]) else outs[0]
             )
+        # A tensor on another device than `q` is not covered.
+        os.environ["AITER_MLA_DECODE_GFX942_HIP"] = "1"
+        args = {
+            "kv_buffer": kv_buffer.view(-1, 1, 1, qk_head_dim),
+            "o": torch.zeros((4, nhead, kv_lora_rank), dtype=torch.bfloat16),
+            "qo_indptr": torch.arange(5).int(),
+            "kv_indptr": kv_indptr,
+            "kv_indices": kv_indices,
+        }
+        rest = (1, 1, 1, 0, None, None, 1, False, None)
+        covered = aiter.mla._use_mla_decode_a16w16_qh16_gfx942
+        assert covered(q, *args.values(), *rest), "covered call"
+        for name, tensor in args.items():
+            moved = {**args, name: tensor.cpu()}
+            assert not covered(q, *moved.values(), *rest), f"{name} on the CPU"
         # Replays with new queries; the second buffer is longer than the KV tokens.
         for kv_lens, capacity, listed in (
             ([1] * 15 + [131057], 131072, True),
