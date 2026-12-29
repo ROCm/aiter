@@ -310,7 +310,7 @@ def check_declined(decode):
         except RuntimeError as e:
             print(f"{name}: {str(e)[:80]}")
             assert decode.calls == 0, name
-    args = [None, q, decode.kv, out, NHEAD, 1, 1, 1, decode.kv_scale, 1]
+    args = [None, q, decode.kv, out, NHEAD, 1, 1, 1, decode.kv_scale, 1, kv_indices]
     args[0] = plan["work_info_set"]
     assert mla_fast.table(*args) is not None, "covered arguments"
     args[5] = 2
@@ -321,6 +321,15 @@ def check_declined(decode):
     assert mla_fast.table(*args) is None, "extra output row"
     args[2], args[3] = decode.kv.view(-1, 2, 1, DIM), out
     assert mla_fast.table(*args) is None, "two KV rows per page"
+    args[2] = decode.kv
+    for i, name in ((0, "plan"), (1, "q"), (2, "kv"), (3, "o"), (8, "scale")):
+        moved = [*args]
+        moved[i] = args[i].cpu()
+        assert mla_fast.table(*moved) is None, f"{name} on the CPU"
+    assert mla_fast.table(*args[:-1], kv_indices.cpu()) is None, "indices on the CPU"
+    assert mla_fast.table(*args) is not None, "covered arguments again"
+    mla_fast.plan(ptrs[1].cpu(), args[0], True)
+    assert mla_fast.table(*args) is None, "plan from kv_indptr on the CPU"
     make_plan(kv_lens, 1, plan, topk=300)
     out = run(0, "topk plan in the same buffers", plan)
     assert torch.equal(out, default), "topk plan"

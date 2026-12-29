@@ -1805,6 +1805,7 @@ def _mla_decode_fwd_native(
                 page_size,
                 kv_scale,
                 cp_world_size,
+                kv_indices,
             )
         if fast_tab is not None:
             split_rows = fast_tab.num_partials

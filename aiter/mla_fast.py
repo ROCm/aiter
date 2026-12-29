@@ -116,6 +116,8 @@ def plan(kv_indptr, work_info_set, qualifies, topk=None):
     old = _live.pop(key, None)
     if old is not None and old.batch != batch and not old.captured:
         del _tables[key, old.batch]
+    if kv_indptr.device != work_info_set.device:
+        return
     tab = _tables.get((key, batch))
     if tab is None:
         if not (
@@ -150,6 +152,7 @@ def table(
     page_size,
     kv_scale,
     cp_world_size,
+    kv_indices,
 ):
     if not _on or work_info_set is None:
         return None
@@ -164,6 +167,14 @@ def table(
         and isinstance(kv_scale, torch.Tensor)
         and kv_scale.dtype == torch.float32
         and kv_scale.numel() == 1
+        and (
+            work_info_set.device
+            == q.device
+            == kv.device
+            == o.device
+            == kv_scale.device
+            == kv_indices.device
+        )
         and cp_world_size <= 1
         and q.shape == (tab.batch, NHEAD, 576)
         and o.shape == (tab.batch, NHEAD, 512)
