@@ -152,7 +152,8 @@ def paged_attn_decode_supports(
     tensors = (q, key_cache, value_cache, block_table, seq_lens, k_scale, v_scale)
     return (
         _layouts_supported(*map(_layout, tensors))
-        and 1 <= max_seq_len <= block_table.shape[1] * _BLOCK_SIZE
+        # The kernels read each row in groups of 4 blocks.
+        and 1 <= max_seq_len <= block_table.shape[1] // 4 * 4 * _BLOCK_SIZE
         and max_seq_len <= _REDUCE_PARTITIONS[-1] * _PARTITION_SIZE
     )
 

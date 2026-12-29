@@ -984,7 +984,7 @@ def test_paged_attn_decode(
     op = getattr(decode, name)
     gen = torch.Generator("cuda").manual_seed(0)
     num_seqs, num_heads = len(seq_lens), num_kv_heads * queries_per_kv
-    blocks = -(-max(seq_lens) // 16)
+    blocks = -(-max(seq_lens) // 64) * 4
     table = torch.randperm(num_seqs * blocks, generator=gen, device="cuda")
     table = table.int().view(num_seqs, blocks)
 
@@ -1000,6 +1000,9 @@ def test_paged_attn_decode(
     lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
     scale = 128**-0.5
     out = op(q, k, v, table, lens, max(seq_lens), scale, k_scale, v_scale)
+    narrow = table[:, :-1].contiguous()
+    supports = getattr(decode, f"{name}_supports")
+    assert not supports(q, k, v, narrow, lens, max(seq_lens), k_scale, v_scale)
 
     ref = torch.empty(num_seqs, num_kv_heads, queries_per_kv, 128, device="cuda")
     keys, values = k.float() * k_scale, v.float() * v_scale
