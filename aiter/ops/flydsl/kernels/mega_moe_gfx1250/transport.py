@@ -6,6 +6,7 @@
 import torch
 
 from .arena import SymmetricArena, _ArenaLayout
+from .config import read_megakernel
 from .mori_caps import _mori_capabilities, _MoriCapabilities
 from .recipe import MegaMoEConfig, MegaMoERecipe, _stage_classes
 from .stages.base import (
@@ -19,6 +20,29 @@ from .stages.base import (
 )
 
 
+def _warm_dsv_mhc(config, communicator):
+    """Line up DSV4.1 ranks before their first persistent MoE launch.
+
+    The usual 2048-row warmup runs ASM. At 1025..1280 rows even a single
+    DP rank can instead need the HIP fallback, whose cold build can take
+    longer than a peer's entire device-side timeout. Never barrier on a
+    rank-local cache miss or a rank-local token count.
+    """
+    geo = config.geometry
+    if (config.hidden_dim, geo.inter_dim, geo.experts, config.topk) != (
+        5120,
+        2304,
+        384,
+        6,
+    ):
+        return
+    from aiter.ops.mega_mhc import _ASM_PS_HIP_RANGE, _precompile_stream_h5120
+
+    if geo.max_tokens_per_rank >= _ASM_PS_HIP_RANGE[0]:
+        _precompile_stream_h5120()
+        communicator.barrier()
+
+
 def _capabilities_for(recipe: MegaMoERecipe) -> _MoriCapabilities | None:
     """mori's capabilities if a stage ``recipe`` names drives mori, else None."""
     if any(stage.uses_mori for stage in _stage_classes(recipe)):
@@ -30,9 +54,12 @@ def _arena_layout(config: MegaMoEConfig, caps) -> _ArenaLayout:
     """The one arena formula: what the runtime allocates and what
     ``required_vmm_bytes`` reports."""
     dispatch, combine = _stage_classes(config.recipe)
-    return _ArenaLayout.merge(
-        dispatch.regions(config, caps), combine.regions(config, caps)
-    )
+    regions = [dispatch.regions(config, caps), combine.regions(config, caps)]
+    if read_megakernel():
+        from .megakernel import compact_regions, slots_regions
+
+        regions.extend((slots_regions(config), compact_regions(config)))
+    return _ArenaLayout.merge(*regions)
 
 
 class _EpDispatcher:
@@ -64,10 +91,21 @@ class _EpDispatcher:
             )
         self.layout = _arena_layout(config, caps)
         self.res = _EpResources(SymmetricArena(communicator, self.layout))
+        self.slots = None
+        self.compact = None
         try:
             self.res.allocate(config, self.device)
             self._dispatch.build(self.res)
             self._combine.build(self.res)
+            if read_megakernel():
+                from . import megakernel as mk
+
+                if mk.slots_reason(config) is None:
+                    self.slots = mk.SlotsMegaSet(config, self.res, self.device)
+                if mk.compact_reason(config) is None:
+                    self.compact = mk.CompactMegaSet(config, self.res, self.device)
+                if self.slots is not None or self.compact is not None:
+                    _warm_dsv_mhc(config, communicator)
         except BaseException:
             self.close()
             raise
@@ -104,10 +142,21 @@ class _EpDispatcher:
         expert_out=None,
         shared_add=None,
         post_norm=None,
+        routed_scale=1.0,
     ):
         """``shared_add``: bf16 rows added to the combined output. The fused
         combine adds them inside its reduce; any other stage adds them after.
-        ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine."""
+        ``post_norm``: ``(weight, eps, topk_weights)`` for the fused combine.
+        ``routed_scale``: multiplies the routed sum in the reduce of a stage
+        with ``scales_routed`` (the caller checks)."""
+        if routed_scale != 1.0:
+            return self._combine.finish(
+                routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                routed_scale=routed_scale,
+            )
         if post_norm is not None:
             return self._combine.finish(
                 routing,
@@ -127,6 +176,23 @@ class _EpDispatcher:
 
     def prefetch(self, topk_ids, recv_token_bound=None) -> None:
         self._dispatch.prefetch(topk_ids, recv_token_bound)
+
+    def megakernel_for(self, recv_token_bound):
+        """The single-kernel MegaMoE that runs a step with this bound, or None
+        (the staged path): slots first, then compact."""
+        for kernels in (self.slots, self.compact):
+            if kernels is not None:
+                mk = kernels.for_bound(recv_token_bound)
+                if mk is not None:
+                    return mk
+        return None
+
+    def drop_pending_plan(self) -> None:
+        """Retire a compact plan started for a step another path runs: nothing
+        reads it, and the next staged step plans its own routing. The plan ran
+        in stream order, so that step's plan may reuse its slot."""
+        if getattr(self._dispatch, "_plan_pending", False):
+            self._dispatch._plan_pending = False
 
     def warmup(self, recv_token_bound=None, token_count=None) -> None:
         self._dispatch.warmup(recv_token_bound, token_count)

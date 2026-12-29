@@ -7,6 +7,8 @@
 #         (default /tmp/bench_dao_ai)
 #   Run it in a container that has aiter at /aiter and flash-attention at /flash-attention.
 set -euo pipefail
+# The benchmarks measure the autotuned configs. The default is autotune off.
+export FLASH_ATTENTION_TRITON_AMD_AUTOTUNE=1
 
 case "${1:-}" in
 fa)
