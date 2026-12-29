@@ -1085,6 +1085,36 @@ def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
     )
 
 
+def situv2_beta4_1rcp_f32(gs, us, situ_linear_beta):
+    """situv2_mul_f32 of beta 4 over lists, with one reciprocal a value: with y = exp(-g / 2) and
+    z = exp(-2 u / linear_beta), 4 linear_beta (1 - y) (1 - z) / ((1 + y) (1 + y^2) (1 + z)). The exponents are bounded
+    where the result has saturated; the last bits differ from situv2_mul_f32's. Vectors pair up in packed FP32.
+    """
+    n, gain = len(gs), 4.0 * float(situ_linear_beta)
+
+    def full(x):
+        return fx.Vector.filled(n, x, fx.Float32)
+
+    def exp2(vals, scale, top):
+        x = fx.Vector.from_elements(vals, fx.Float32) * full(scale)
+        return fx.Vector.from_elements(
+            [
+                fx.exp2(fx.Float32(x[i]).minimumf(fx.Float32(top)), fastmath="afn")
+                for i in range(n)
+            ],
+            fx.Float32,
+        )
+
+    one = full(1.0)
+    y = exp2(gs, -0.5 * LOG2E, 32.0)
+    z = exp2(us, -2.0 * LOG2E / float(situ_linear_beta), 24.0)
+    den = (one + y) * fx.Vector(fx.math.fma(y, y, one)) * (one + z)
+    num = fx.Vector(fx.math.fma(y, full(-gain), full(gain))) * (one - z)
+    return num * fx.Vector.from_elements(
+        [fx.Float32(rocdl.rcp(T.f32, fx.Float32(den[i]))) for i in range(n)], fx.Float32
+    )
+
+
 def situv2_name_suffix(situ_beta, situ_linear_beta):
     """Kernel-name suffix of SiTUv2 with compile-time (beta, linear_beta), the fused small- and large-input
     kernels' alike: "_situv2b4lb25" for Kimi-K3's (4, 25); a '.' is spelt 'p', a '-' 'm'.
@@ -1166,6 +1196,8 @@ class SiluQuantEpilogue:
         self._acc_fresh = bool(lean & 4)
         # bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
         self._tight = bool(lean & 16)
+        # bit 5: SiTUv2 of beta 4 with one reciprocal a value (another beta keeps situv2_mul_f32).
+        self._situ_1rcp = bool(lean & 32) and act == "situv2" and self._situ_beta == 4.0
         # Default store cache policy; 17 (sc0|sc1) makes the outputs visible to
         # consumers on other CUs of the same kernel.
         self._out_cache_modifier = int(out_cache_modifier)
@@ -1184,6 +1216,9 @@ class SiluQuantEpilogue:
     def _act_mul(self, gate_v4, up_v4):
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
+        if const_expr(self._situ_1rcp):
+            return Vec(situv2_beta4_1rcp_f32([gv[i] for i in range(4)], [uv[i] for i in range(4)],
+                self._situ_linear_beta))
         if const_expr(self._act == "situv2"):
             # SiTUv2 (Kimi-K3 hidden_act="situ"), situv2_mul_f32: no hard clamp -- tanh self-saturates, matching
             # SGLang SituAndMul and the split-K silu_and_mul_fq situv2 path. beta/linear_beta are baked per network
