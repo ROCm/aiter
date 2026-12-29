@@ -720,8 +720,8 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
 def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
     """AITER_ONLINE_TUNE=1: of the threads that miss a key at once, one runs the tuner
     and the others wait until its rows are read, then find them; a failed tune or read
-    of its rows marks nothing, so the next miss tunes again, as legacy's cached lookup
-    caches no raise."""
+    of its rows marks nothing, so the next miss, or a thread that waited for it, tunes
+    again, as legacy's cached lookup caches no raise."""
     import threading
 
     from aiter.moev2.dispatch import online
@@ -792,6 +792,38 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
         )
         online.tune(problem(256))
         assert len(runs) == 5 and len(reads) == 4
+
+        attempts, errors = [], []
+
+        def flaky(path, keys):
+            attempts.append(keys)
+            if len(attempts) == 1:
+                raise OSError("truncated")
+            reads.append(keys)
+
+        def owner():
+            try:
+                online.tune(problem(512))
+            except OSError:
+                errors.append("owner")
+
+        monkeypatch.setattr(tuned_table, "read_online", flaky)
+        started.clear()
+        release.clear()
+        first = threading.Thread(target=owner)
+        first.start()
+        assert started.wait(10)
+        second = threading.Thread(target=online.tune, args=(problem(512),))
+        second.start()
+        second.join(0.2)
+        assert second.is_alive()
+        release.set()
+        for thread in (first, second):
+            thread.join(10)
+            assert not thread.is_alive()
+        assert errors == ["owner"] and len(runs) == 7 and len(attempts) == 2
+        online.tune(problem(512))
+        assert len(runs) == 7 and len(reads) == 5
     finally:
         tuned.clear_cache()
 

@@ -56,21 +56,19 @@ def _tuning() -> dict:
 def tune(problem) -> None:
     """Tune `problem`'s key with the legacy tuner into the legacy main table, then read
     the table (`tuned_table.read_online`); once per key, as legacy's cached lookup tunes
-    a key once. Another thread tuning the key meanwhile waits for its rows. Outside
-    replace mode the whole table is read, first to find a row another process tuned."""
+    a key once. Another thread tuning the key meanwhile waits for its rows, and tunes
+    the key itself if that thread fails. Outside replace mode the whole table is read,
+    first to find a row another process tuned."""
     keys = problem.log_keys()
-    with _lock:
-        if keys in _tuned():
-            return
-        done = _tuning().get(keys)
-        if done is None:
-            done = _tuning()[keys] = threading.Event()
-            owner = True
-        else:
-            owner = False
-    if not owner:
+    while True:
+        with _lock:
+            if keys in _tuned():
+                return
+            done = _tuning().get(keys)
+            if done is None:
+                done = _tuning()[keys] = threading.Event()
+                break
         done.wait()
-        return
     tuned, tuning = _tuned(), _tuning()
     whole = envs.tuned_table()[1] != "replace"
     try:
