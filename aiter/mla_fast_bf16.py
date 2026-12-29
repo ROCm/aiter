@@ -146,6 +146,7 @@ def planned(kv_indptr, kv_indices):
     if (
         not _on
         or None in versions
+        or kv_indptr.device != kv_indices.device
         or not _supported(kv_indptr.numel() - 1, kv_indptr.device)
     ):
         yield
@@ -200,6 +201,7 @@ def decode(q, kv, o, qo_indptr, kv_indptr, kv_indices, max_seqlen_q, sm_scale):
     batch = q.shape[0]
     if not (
         q.dtype == kv.dtype == o.dtype == dtypes.bf16
+        and (q.device == kv.device == o.device == kv_indptr.device == kv_indices.device)
         and max_seqlen_q == 1
         and q.shape == (batch, NHEAD, QK_DIM)
         and o.shape == (batch, NHEAD, V_DIM)

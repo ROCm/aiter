@@ -186,6 +186,30 @@ def check_other_calls(decode):
         assert torch.equal(on, off), f"call with {names} changed"
 
 
+def check_wrong_device(decode):
+    kv_lens = [300] * 64
+    q, kv_indices = random_inputs(kv_lens)
+    qo_indptr, kv_indptr, _ = indptrs(kv_lens)
+    args = {
+        "kv": decode.kv,
+        "o": torch.zeros((64, NHEAD, V_DIM), dtype=torch.bfloat16),
+        "qo_indptr": qo_indptr,
+        "kv_indptr": kv_indptr,
+        "kv_indices": kv_indices,
+    }
+    fast.set_enabled(True)
+    with fast.planned(kv_indptr, kv_indices):
+        assert fast.decode(q, *args.values(), 1, SM_SCALE), "covered call"
+        for name in ("kv", "o", "kv_indptr", "kv_indices"):
+            moved = {**args, name: args[name].cpu()}
+            decode.calls = 0
+            taken = fast.decode(q, *moved.values(), 1, SM_SCALE)
+            assert not taken and decode.calls == 0, f"{name} on the CPU"
+    decode.plans = 0
+    with fast.planned(kv_indptr, kv_indices.cpu()):
+        assert decode.plans == 0, "plan with kv_indices on the CPU"
+
+
 def check_empty_requests(decode):
     lens = torch.randint(1, 9000, (40,)).tolist()
     for kv_lens in (
@@ -377,6 +401,7 @@ def main():
             check_graphs_in_turn(decode)
             check_routes_and_error(decode)
             check_empty_requests(decode)
+            check_wrong_device(decode)
     finally:
         fast.launch, fast.plan = launch, plan
         fast.set_enabled(was_on)
