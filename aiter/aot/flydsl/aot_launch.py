@@ -301,9 +301,10 @@ def lazy_launcher(cache: FlyDSLAotCache, key, build, *, device: int | None = Non
 
     ``key`` must determine the launcher, as for ``bind_aot``; ``build`` runs
     at most once per handle, to build the entry or to fall back to the JIT.
-    The JIT launcher holds one device's compiled function, so the handle is
-    for the CUDA device ``device`` (default: the current one): handles of
-    two devices share the entry on disk, never a JIT launcher.
+    The handle is for the CUDA device ``device`` (default: the current one),
+    because it keeps the function loaded there. Handles of two devices share
+    the entry on disk. If ``build`` returns one JIT launcher for both, each
+    device still launches its own copy (``tensor_shim._launcher_on``).
     Under ``AITER_FLYDSL_AOT_CACHE=0``, or for a key the cache cannot key on
     disk, returns ``build()``.
     """

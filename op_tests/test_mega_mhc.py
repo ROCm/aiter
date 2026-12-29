@@ -13,14 +13,18 @@ calls from one CUDA graph with new inputs.
 """
 
 import argparse
+import concurrent.futures
 import contextlib
 import copy
 import itertools
 import math
 import os
 from functools import cache
+from types import SimpleNamespace
+from unittest import mock
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter.ops.mega_mhc as mega_mhc_module
@@ -605,6 +609,114 @@ def asm_suite(hidden_size, seed):
     return rows
 
 
+@contextlib.contextmanager
+def _mock_mhc_env(cu_map, stream_map, start_dev):
+    m, res, allocs = mega_mhc_module, mega_mhc_module._resolve_device_index, []
+    st, re_e, re_z = {"dev": start_dev, "allocs": allocs}, torch.empty, torch.zeros
+    arch = mock.Mock(return_value="gfx1250")
+    ns = lambda d: SimpleNamespace(multi_processor_count=cu_map[res(d)])
+    props = mock.Mock(side_effect=ns)
+    al = lambda f: lambda s, **k: allocs.append(k["device"]) or f(s, dtype=k["dtype"])
+
+    @contextlib.contextmanager
+    def dev_ctx(d):
+        prev, st["dev"] = st["dev"], res(d)
+        yield
+        st["dev"] = prev
+
+    drop = ("AITER_MEGA_MHC_ASM", "HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    stm = lambda *a: SimpleNamespace(cuda_stream=stream_map[res(a[0] if a else None)])
+    m_kw = {"_SCRATCH": m._Scratch(), "get_gfx_runtime": arch}
+    c_kw = {"current_device": lambda: st["dev"], "device": dev_ctx}
+    c_kw.update(current_stream=stm, get_device_properties=props)
+    c_kw["is_current_stream_capturing"] = lambda: False
+    p1 = mock.patch.dict(os.environ, env, clear=True)
+    p2 = mock.patch.multiple(m, is_gfx1250_asm_supported=lambda: True, **m_kw)
+    p3 = mock.patch.multiple(torch.cuda, **c_kw)
+    p4 = mock.patch.multiple(torch, empty=al(re_e), zeros=al(re_z))
+    m._device_cus.cache_clear()
+    try:
+        with p1, p2, p3, p4:
+            yield st, arch, props
+    finally:
+        m._device_cus.cache_clear()
+
+
+def test_mega_mhc_device_resolution_and_multidevice():
+    prep, res = mega_mhc_module._prepare_scratch, mega_mhc_module._resolve_device_index
+    td, c0, c1 = torch.device, torch.device("cuda", 0), torch.device("cuda", 1)
+    with _mock_mhc_env({0: 256, 1: 64}, {0: 0, 1: 0}, 1) as (st, arch, props):
+        assert [res(d) for d in (None, "cuda", td("cuda"), 0, 1)] == [1, 1, 1, 0, 1]
+        assert [res(d) for d in ("cuda:0", "cuda:1", c0, c1)] == [0, 1, 0, 1]
+        _ = [
+            pytest.raises(ValueError, res, b) for b in (True, -1, "cpu", td("cpu"), ())
+        ]
+        ws0, ws1 = prep("cuda:0", 64, 5120), prep("cuda:1", 64, 5120)
+        assert ws0.asm_partials is not None and ws1.asm_partials is None
+        assert {(type(d), d) for d in st["allocs"]} == {(td, c0), (td, c1)}
+        calls = (arch.call_count, props.call_count)
+        assert all(prep(d, 64, 5120) is ws0 for d in (0, c0))
+        assert all(prep(d, 64, 5120) is ws1 for d in (None, "cuda", td("cuda"), 1))
+        assert (arch.call_count, props.call_count) == calls
+        assert prep(0, 512, 4096).split_k != prep(1, 512, 4096).split_k
+
+
+def test_mega_mhc_cache_keys_bypasses_and_eviction():
+    prep, td, sm = mega_mhc_module._prepare_scratch, torch.device, {0: 4096, 1: 8192}
+    with _mock_mhc_env({0: 256, 1: 64}, sm, 0) as (st, arch, props):
+        ws = prep(0, 64, 5120)
+        assert (arch.call_count, props.call_count) == (1, 1) and prep(0, 64, 5120) is ws
+        ws_t, ws_h = prep(0, 128, 5120), prep(0, 128, 7168)
+        assert (arch.call_count, props.call_count) == (3, 1) and ws_h is not ws_t
+        with mock.patch.dict(os.environ, {"AITER_MEGA_MHC_ASM": "0"}):
+            assert prep(0, 128, 5120).asm_partials is None
+        sm[0] = 99
+        ws_s, ws_p = prep(0, 128, 5120), prepare_mega_mhc("cuda", 128, 5120)
+        assert (
+            ws_s.stream == 99 and ws_p.partials.data_ptr() != ws_s.partials.data_ptr()
+        )
+        assert [(type(d), d) for d in st["allocs"][-2:]] == [(td, td("cuda", 0))] * 2
+        for mv in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK"):
+            with mock.patch.dict(os.environ, {mv: "0xff"}):
+                assert prep(0, 128, 5120).variant == "generic"
+        assert prep(0, 128, 5120, split_k=4).split_k == 4 and prep(0, 128, 5120) is ws_s
+        cap, sc = mega_mhc_module._WS_CACHE_MAX, mega_mhc_module._SCRATCH
+        _ = prep(0, cap + 1, 5120), sc.ws_cache.clear()
+        _ = [prep(0, tok, 5120) for tok in range(1, cap + 1)]
+        sc.put_cached((0, 99, 1, 5120, True), ws_s, sc._generations[(0, 99)])
+        assert len(sc.ws_cache) == cap and prep(0, cap + 1, 5120)
+        assert len(sc.ws_cache) == 1
+
+
+def test_mega_mhc_growth_invalidation_and_concurrency():
+    prep, sm = mega_mhc_module._prepare_scratch, {0: 0x1000, 1: 0x2000}
+    with _mock_mhc_env({0: 256, 1: 64}, sm, 0):
+        sc, old_p = mega_mhc_module._SCRATCH, prep(0, 16, 5120).partials.data_ptr()
+        sm[0] = 0x9000
+        ws_os, ws_od = prep(0, 16, 5120), prep(1, 16, 5120)
+        sm[0] = 0x1000
+        new_p = prep(0, 1024, 5120).partials.data_ptr()
+        assert new_p != old_p and (0, 0x1000, 16, 5120, True) not in sc.ws_cache
+        assert prep(0, 16, 5120).partials.data_ptr() == new_p
+        sm[0] = 0x9000
+        assert prep(0, 16, 5120) is ws_os and prep(1, 16, 5120) is ws_od
+        fr, sen, ck = mega_mhc_module._Scratch(), object(), (0, 0x9000, 8, 5120, True)
+        assert fr.get(0, 64, 64)[3] == 1 and fr.get(0, 256, 64)[3] == 2
+        assert fr.put_cached(ck, sen, 2) is None and fr.get_cached(ck) is sen
+        assert fr.get(0, 256, 256)[3] == 3 and fr.get_cached(ck) is None
+        assert fr.put_cached(ck, sen, 2) is None and fr.get_cached(ck) is None
+
+        def worker(tid):
+            for t in (16, 64, 256, 512):
+                assert prep(tid % 2, t, 5120).tokens == t
+                sc.put_cached((tid % 2, sm[tid % 2], t, 5120, True), sen, 0)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            _ = [f.result() for f in [pool.submit(worker, i) for i in range(8)]]
+        assert sen not in sc.ws_cache.values()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Mega-MHC reference checks and HIP / FlyDSL / Triton timings",
@@ -690,6 +802,9 @@ def main():
         parser.error("hidden size must be a multiple of 32 in [32, 65536]")
     if not args.check_only and args.iters < 2:
         parser.error("iters must be at least 2 (the first sample is warmup)")
+    test_mega_mhc_device_resolution_and_multidevice()
+    test_mega_mhc_cache_keys_bypasses_and_eviction()
+    test_mega_mhc_growth_invalidation_and_concurrency()
     if not torch.cuda.is_available():
         parser.error("Mega-MHC requires a GPU")
     arch = get_gfx_runtime()
