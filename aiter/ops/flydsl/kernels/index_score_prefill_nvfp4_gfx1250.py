@@ -55,7 +55,10 @@ CHUNK_MAX = 32
 BLOCK_Q, WAVES = 256, 4  # query rows a CTA, over its waves
 TILES_PER_WAVE = BLOCK_Q // (16 * WAVES)  # 16-row query tiles
 ROWS_PER_WAVE = BLOCK_Q // WAVES  # whole WAVE rows: the select build's passes
-SCORE_RING, TOPK_RING = 4, 3  # pages in flight: the scorer, the select build
+# Pages in flight: the scorer, the select build. Two pages leave the scorer's LDS
+# room for a fifth workgroup a CU, and SCORE_WAVES keeps its registers to that.
+SCORE_RING, TOPK_RING = 2, 3
+SCORE_WAVES = 5  # waves a SIMD the scorer is compiled for
 # LDS pitch of a payload row: 16 bytes of padding by the tensor DMA. A wave reads
 # the A operand with 16-byte loads, lane l16 at row l16: 64 bytes apart the 16
 # lanes of a half hit only 4 of the 16 four-bank groups (a 4-way bank conflict),
@@ -100,7 +103,7 @@ _CACHE = {}
 def compile_index_score_prefill_nvfp4(*, select=None):
     """Compile (cached) the scorer: ``BLOCK_Q`` query rows a CTA (``WAVES`` waves
     of ``ROWS_PER_WAVE`` rows), ``SCORE_RING`` pages in flight. Each WMMA's 8
-    values are folded one by one into the running max (``v_max3_num_f32`` only).
+    values are folded into the running max with ``v_max3_num_f32`` only.
 
     ``select`` = (init_blocks, local_blocks) builds the fused scorer + top-16
     instead, ``TOPK_RING`` pages in flight. The scores stay in LDS, and
@@ -280,6 +283,65 @@ def compile_index_score_prefill_nvfp4(*, select=None):
                         out[rt] = fx.maxnumf(out[rt], vals[e])
             return out
 
+        def page_max_ahead(masked, base, unit, blk, q_ops):
+            """``page_max`` of the scorer: a key tile's rows are read while the tile
+            before it is used, the scales of two key tiles in one read (rows 0 and
+            1 of the WMMA's scale operand), and a WMMA's 8 values meet the running
+            max two ``v_max3_num_f32`` deep instead of four."""
+            out = [fx.Float32(float("-inf")) for _ in range_constexpr(TILES_PER_WAVE)]
+            at_key = base + lane16 * PROW + half * 16
+            at_scale = base + PAGE * PROW + lane * SROW
+            rows, scales = {}, {}
+
+            def read(kt):
+                frags = [
+                    lds_load(at_key + (kt * 16 * PROW + j * 32), fx.Int32, 4)
+                    for j in range_constexpr(2)
+                ]
+                rows[kt] = fx.Vector.from_elements(
+                    [
+                        frags[j][i]
+                        for j in range_constexpr(2)
+                        for i in range_constexpr(4)
+                    ],
+                    dtype=fx.Int32,
+                )
+                if const_expr(kt % 2 == 0):
+                    scales[kt] = scales[kt + 1] = lds_load(
+                        at_scale + kt * 16 * SROW, fx.Int64, 1
+                    )[0]
+
+            read(0)
+            for kt in range_constexpr(PAGE // 16):
+                if const_expr(kt + 1 < PAGE // 16):
+                    read(kt + 1)
+                for rt in range_constexpr(TILES_PER_WAVE):
+                    dots = wmma_scale16(
+                        rows[kt],
+                        q_ops[rt],
+                        fx.Vector.filled(8, 0.0, fx.Float32),
+                        scales[kt],
+                        unit,
+                        row_a=kt % 2,
+                    )
+                    vals = [dots[e] for e in range_constexpr(8)]
+                    if const_expr(masked):
+                        r_pos = prefix + row0 + rt * 16 + lane16
+                        vals = [
+                            (blk * PAGE + kt * 16 + half * 8 + e <= r_pos).select(
+                                vals[e], fx.Float32(float("-inf"))
+                            )
+                            for e in range_constexpr(8)
+                        ]
+                    vals.append(out[rt])
+                    thirds = [
+                        fx.maxnumf(fx.maxnumf(vals[i], vals[i + 1]), vals[i + 2])
+                        for i in range_constexpr(0, 9, 3)
+                    ]
+                    out[rt] = fx.maxnumf(fx.maxnumf(thirds[0], thirds[1]), thirds[2])
+            return out
+
+        tile_max = page_max if const_expr(select) else page_max_ahead
         if live:
             # Query: e4m3(clamp(q)) as the B operand of each of this wave's tiles
             # (lane (row, half): dims 32 j + 16 half + [0, 16), j < 4). Loaded by live
@@ -392,9 +454,9 @@ def compile_index_score_prefill_nvfp4(*, select=None):
                     fx.Float32(float("-inf")) for _ in range_constexpr(TILES_PER_WAVE)
                 ]
                 if diagonal:
-                    maxes = page_max(True, base, unit, blk, q_ops)
+                    maxes = tile_max(True, base, unit, blk, q_ops)
                 else:
-                    maxes = page_max(False, base, unit, blk, q_ops)
+                    maxes = tile_max(False, base, unit, blk, q_ops)
                 for rt in range_constexpr(TILES_PER_WAVE):
                     m = fx.maxnumf(maxes[rt], maxes[rt].shuffle_xor(16, WAVE))
                     r = row0 + rt * 16 + lane16
@@ -596,5 +658,7 @@ def compile_index_score_prefill_nvfp4(*, select=None):
             stream=stream,
         )
 
+    if not select:
+        launch.compile_hints["waves_per_eu"] = SCORE_WAVES
     _CACHE[select] = launch
     return launch
