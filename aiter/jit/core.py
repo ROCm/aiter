@@ -777,13 +777,14 @@ class AITER_CONFIG:
         comparable = merge_df.apply(as_numbers)
         # The key as it is compared, for the messages below.
         shown_keys = list(dedup_keys)
-        if has_tag and merge_name not in _TAG_SELECTED_FAMILIES:
+        if has_tag and merge_name not in _TAG_SELECTED_FAMILIES and not power_rank:
             # read_table without a tag skips the rows tagged flydsl_fallback
             # and serves every other row whatever its _tag, keeping the first
             # per shape; the read for replaced rows takes only flydsl_fallback.
             # So as a key the tag separates only those two kinds of row. Both
             # reads compare the label exactly, so a padded "flydsl_fallback "
-            # is a live row there and here.
+            # is a live row there and here. Rows of power_configs/ (power_rank)
+            # keep the tag: each replaces the shipped row with the same one.
             comparable["_tag"] = merge_df["_tag"].astype(str).eq("flydsl_fallback")
             shown_keys[shown_keys.index("_tag")] = "_tag (fallback or live)"
         # A blank pad means no pad, as in fused_moe.

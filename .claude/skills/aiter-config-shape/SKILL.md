@@ -35,7 +35,8 @@ CSVs, or touch anything under `aiter/configs/**`.
    `tuned_swiglu_limit_fmoe`, read by exact `_tag`, the key is the `_tag` as
    written. In every other family the read serves each row not tagged exactly
    `flydsl_fallback`, whatever its label, so the key tells apart only
-   `flydsl_fallback` rows and live rows. Do not assume `M,N,K` alone: e.g.
+   `flydsl_fallback` rows and live rows. Tables in `power_configs/` keep the
+   `_tag` label in every family. Do not assume `M,N,K` alone: e.g.
    `a8w8` also keys on
    `q_dtype_w`, `bf16` on `bias,dtype,outdtype,scaleAB,bpreshuffle`, `fmoe` on the
    full `token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_*,q_type,
