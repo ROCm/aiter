@@ -51,7 +51,7 @@ class SharedExperts:
     ``x`` is [M,H], ``x_scale`` [M,H/32], in original local token order.
     They bypass dispatch entirely; every shared expert reads the same input.
     Preshuffled FP8 weights have
-    logical shapes [E,2I,H] and [E,H,I]; gate/up rows interleave (gate,up).
+    logical shapes [E,2I,H] and [E,H,I]; W1 stores all gate rows before the up rows.
     Their raw E8M0 scales are [E,2I/32,H/32] and [E,H/32,I/32]. Weights use
     ``shuffle_weight(..., layout=(16,16))``. Update x/scales in place before
     each forward; outputs and workspaces are allocated once for graph replay.

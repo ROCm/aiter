@@ -7,6 +7,7 @@ import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import numpy as np
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Constexpr, T
@@ -19,10 +20,13 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     DS_WAIT_LIMIT,
     INST_PREFETCH,
     batched_situv2,
+    fclamp_f32,
     flush_lds_store,
+    fmin_f32,
     gemm_a8w8_k_pipe_valid,
     gemm_a8w8_use_quadrant,
     get_flush_lds_size,
+    lds_load_b128_raw,
     make_lds_copy_ops,
     pipeline_fence,
     prefetch_kernel_code,
@@ -35,11 +39,24 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
     NULL_PTR,
+    bind_jit_args,
 )
+from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw_f32
 
 # Largest TDM pad interval the gfx1250 descriptor can encode for 1-byte
 # elements: log2(interval/4) - 1 must fit 3 bits, so interval <= 1024 B.
 _TDM_MAX_PAD_INTERVAL_BYTES = 1024
+
+
+def _validate_act_limit(act_limit) -> tuple[np.float32, bool]:
+    with np.errstate(over="ignore"):
+        limit_f32 = np.float32(act_limit)
+    if not (np.isfinite(limit_f32) and limit_f32 >= 0):
+        raise ValueError(
+            "[FlyDSL gfx1250] act_limit must be finite and >= 0 as f32 "
+            f"(0 = no clamp), got {act_limit!r}"
+        )
+    return limit_f32, bool(limit_f32 > 0)
 
 
 def build_gemm_a8w8_task(
@@ -65,8 +82,9 @@ def build_gemm_a8w8_task(
     fuse_quant_out: Constexpr[bool] = False,
     inline_task=False,
     lds_base=None,
-    gate_up: Constexpr[bool] = False,
-    activation: Constexpr[str] = "silu",
+    fuse_act_mul: Constexpr[bool] = False,
+    act_limit: Constexpr[float] = 0.0,
+    activation: Constexpr[str] = "silu_and_mul",
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
 ):
@@ -83,22 +101,28 @@ def build_gemm_a8w8_task(
     """
     if lds_base is not None and not inline_task:
         raise ValueError("An external LDS arena requires inline_task=True")
-    # Even warp tiles quantize directly from bf16-rounded accumulators.
-    # Gate/up needs the staged interleaved pairs for activation before
-    # quantizing half as many columns. arg_c carries the e4m3 [M,B,N]
-    # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
-    # (x, x_scale) pair a downstream native-quant GEMM reads, so the standalone
-    # quantize_fp8 after this GEMM is removed. MXFP8 group-32 only.
     if fuse_quant_out and not (
-        (batched or gate_up) and is_mxscale and block_size == 32 and split_k == 1
+        (batched or fuse_act_mul) and is_mxscale and block_size == 32 and split_k == 1
     ):
         raise ValueError(
             "[FlyDSL gfx1250] fuse_quant_out needs batched or gate_up, mxfp8_32, split_k==1"
         )
-    if gate_up and (not fuse_quant_out or batched or tile_n % 64):
-        raise ValueError("gate_up needs non-batched MXFP8 output and tile_n % 64 == 0")
-    if activation not in ("silu", "swiglu", "situv2"):
+    # fuse_act_mul: B is a gate_up weight [2*I, K] laid out [gate; up]. Each
+    # CTA's tile_n B rows are gathered as tile_n/64 blocks of [32 gate rows,
+    # the 32 matching up rows] (one nested TDM view, no weight reorder).
+    _act_limit_f32, act_clamp = (
+        _validate_act_limit(act_limit) if fuse_act_mul else (np.float32(0.0), False)
+    )
+    if fuse_act_mul and not (
+        fuse_quant_out and b_scale_32x32 and not k_tail and tile_n % 64 == 0
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] fuse_act_mul needs fuse_quant_out, a 32x32 B scale, "
+            "no K tail and 64-column multiples per tile"
+        )
+    if fuse_act_mul and activation not in ("silu_and_mul", "silu", "swiglu", "situv2"):
         raise ValueError(f"Unsupported gate/up activation: {activation}")
+    runtime_act = fuse_act_mul and activation != "silu_and_mul"
     mx32 = is_mxscale and block_size == 32
     mx128 = is_mxscale and block_size == 128
     if a_scale_preshuffled and not mx32:
@@ -213,6 +237,16 @@ def build_gemm_a8w8_task(
         # block at tile_k == 128 also loads the row past it, which nothing reads.
         else (max(N_BLOCKS, 2 // K_WS), K_WS)
     )
+    SB_TDM_TILE = (
+        ((2, SB_SHAPE[1]) if tile_n == 64 else ((2, tile_n // 64), SB_SHAPE[1]))
+        if fuse_act_mul
+        else SB_SHAPE
+    )
+    SB_BOX_STRIDE = (
+        ((SB_SHAPE[1], 1) if tile_n == 64 else ((SB_SHAPE[1], 2 * SB_SHAPE[1]), 1))
+        if fuse_act_mul
+        else (SB_SHAPE[1], 1)
+    )
     STAGE_SA = ((SA_SHAPE[0] * SA_SHAPE[1] + 15) // 16) * 16
     STAGE_SB = ((SB_SHAPE[0] * SB_SHAPE[1] + 15) // 16) * 16
     SA_OFF = STAGE_A + STAGE_B
@@ -232,14 +266,19 @@ def build_gemm_a8w8_task(
     C_PAD = 8 if tile_n >= 128 else 0
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128
-    # Even WMMA N repeats can quantize from the accumulators. Gate/up must
-    # stage interleaved pairs for activation and half-width output even then.
-    acc_quant = fuse_quant_out and not gate_up and wmma_n_rep % 2 == 0
+    # The fused quant quantizes from the accumulators when the warp tile holds
+    # an even number of 16-column WMMA tiles; an odd count keeps the LDS-staged
+    # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
+    # both test it.
+    acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
+    acc_act_mul = fuse_act_mul and wmma_n_rep % 4 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
-    # The fused quant from the accumulators also hands its staged e4m3 and
-    # e8m0 bytes to a TDM store, so it uses the same tail slot; the LDS-staged
-    # fused quant reads C back with DS loads and keeps it at the head.
-    tdm_c_out = not fuse_quant_out or acc_quant
+    # The fused quant from the accumulators (and the accumulator SwiGLU one)
+    # also hands its staged e4m3 and e8m0 bytes to a TDM store, so it uses the
+    # same tail slot; the LDS-staged fused quant (and LDS-staged SwiGLU for
+    # small warp tiles like tile_n=64 or n_warp=4) reads C back with DS loads
+    # and keeps it at the head.
+    tdm_c_out = not fuse_quant_out or (acc_act_mul if fuse_act_mul else acc_quant)
     FLUSH_BYTES = get_flush_lds_size(num_waves) if tdm_c_out else 0
     ARENA_B = (
         (max(PANEL_OFF + PANEL_A + PANEL_B, FLUSH_BYTES + C_STORE_B) + 127) // 128 * 128
@@ -279,10 +318,15 @@ def build_gemm_a8w8_task(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
-        + (f"_gateup_{activation}" if gate_up else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
         + ("_ipf" if use_ipf else "")
+        + (f"_gateup_{activation}" if runtime_act else "")
+        + (
+            f"_silu{float(act_limit)!r}q".replace(".", "p").replace("+", "")
+            if fuse_act_mul and not runtime_act
+            else ""
+        )
     )
 
     task_decorator = (
@@ -290,7 +334,7 @@ def build_gemm_a8w8_task(
         if inline_task
         else flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
     )
-    activation_type = fx.Float32 if gate_up else Constexpr[float]
+    activation_type = fx.Float32 if runtime_act else Constexpr[float]
     tile_index_type = fx.Int32 if inline_task else Constexpr[int]
 
     @task_decorator
@@ -396,7 +440,10 @@ def build_gemm_a8w8_task(
             fx.PointerType.get(out_cls.ir_type, arg_c.address_space), arg_c
         )
         a_off0 = blk_m64 * lda64
-        b_off0 = blk_n64 // 16 * (k64 * 16)
+        if const_expr(fuse_act_mul):
+            b_off0 = blk_n64 // 32 * (k64 * 16)
+        else:
+            b_off0 = blk_n64 // 16 * (k64 * 16)
         if const_expr(batched):
             a_off0 = a_off0 + bz64 * k64
             b_off0 = b_off0 + bz64 * fx.Int64(i32_n) * k64
@@ -427,12 +474,36 @@ def build_gemm_a8w8_task(
         )
         atomA = fx.atom_set_value(atomA, "workgroup_mask", a_mask)
         blkA = fx.zipped_divide(coordA, A_TILE)[None, (0, None)]
-        B_TILE = (tile_n // 16, tile_k * 16)
-        gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
+        if const_expr(fuse_act_mul):
+            # LDS 16-row group r = sub + 2*gu + 4*blk <- global B rows
+            # blk_n/2 + 32*blk + 16*sub (+ I if up): [g, g, u, u] per 64 rows.
+            row16 = k64 * 16
+            if const_expr(tile_n == 64):
+                B_TILE = ((2, 2), tile_k * 16)
+                B_BOX_STRIDE = ((B_LDS_ROW, 2 * B_LDS_ROW), 1)
+                gB = _gv(
+                    gB_base,
+                    b_off0,
+                    ((2, 2), i32_k * 16),
+                    ((row16, fx.Int64(i32_n) // 32 * row16), 1),
+                )
+            else:
+                B_TILE = ((2, 2, tile_n // 64), tile_k * 16)
+                B_BOX_STRIDE = ((B_LDS_ROW, 2 * B_LDS_ROW, 4 * B_LDS_ROW), 1)
+                gB = _gv(
+                    gB_base,
+                    b_off0,
+                    ((2, 2, tile_n // 64), i32_k * 16),
+                    ((row16, fx.Int64(i32_n) // 32 * row16, 2 * row16), 1),
+                )
+        else:
+            B_TILE = (tile_n // 16, tile_k * 16)
+            B_BOX_STRIDE = (B_LDS_ROW, 1)
+            gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
         atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
             fx.rocdl.TensorLoad(cache_modifier=1 if b_nt else 0),
             gB,
-            fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
+            fx.make_layout(B_TILE, B_BOX_STRIDE),
             B_TILE,
             num_warps=1,
         )
@@ -485,12 +556,41 @@ def build_gemm_a8w8_task(
                 # Both B scale layouts hold N*K/1024 (32x32) or N*K/32 (n32k4)
                 # bytes per batch, one 32-row super-row after another.
                 sb_row = k64 // 32 if const_expr(b_scale_32x32) else k64
-                sb_off0 = blk_n64 // 32 * sb_row
+                if const_expr(fuse_act_mul):
+                    sb_off0 = blk_n64 // 64 * sb_row
+                else:
+                    sb_off0 = blk_n64 // 32 * sb_row
                 if const_expr(batched):
                     sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 32) * sb_row
                 sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
-                gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], sb_k), (sb_row, 1))
-                atomSB, blkSB = _tdm1(gSB, SB_SHAPE, SB_SHAPE[1], b_mask)
+                if const_expr(fuse_act_mul):
+                    # 32-row scale rows in LDS: [gate blk, up blk] per 64 rows
+                    if const_expr(tile_n == 64):
+                        gSB = _gv(
+                            arg_scale_b,
+                            sb_off0,
+                            (2, sb_k),
+                            (fx.Int64(i32_n) // 64 * sb_row, 1),
+                        )
+                    else:
+                        gSB = _gv(
+                            arg_scale_b,
+                            sb_off0,
+                            ((2, tile_n // 64), sb_k),
+                            ((fx.Int64(i32_n) // 64 * sb_row, sb_row), 1),
+                        )
+                    atomSB, coordSB = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                        fx.rocdl.TensorLoad(),
+                        gSB,
+                        fx.make_layout(SB_TDM_TILE, SB_BOX_STRIDE),
+                        SB_TDM_TILE,
+                        num_warps=1,
+                    )
+                    atomSB = fx.atom_set_value(atomSB, "workgroup_mask", b_mask)
+                    blkSB = fx.zipped_divide(coordSB, SB_TDM_TILE)[None, (0, None)]
+                else:
+                    gSB = _gv(arg_scale_b, sb_off0, (SB_SHAPE[0], sb_k), (sb_row, 1))
+                    atomSB, blkSB = _tdm1(gSB, SB_SHAPE, SB_SHAPE[1], b_mask)
             else:
                 sb_off0 = blk_n64 // 128 * (k64 // 128)
                 if const_expr(batched):
@@ -545,10 +645,28 @@ def build_gemm_a8w8_task(
             pa = _buf_ptr(s)
             ktb = fx.Int32(kt) if kt_base is None else fx.Int32(kt) + kt_base_i32
             _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb)
-            _tcopy_2d(W_B, atomB, blkB, fx.add_offset(pa, STAGE_A), B_TILE, ktb)
+            _tcopy(
+                W_B,
+                atomB,
+                blkB,
+                fx.add_offset(pa, STAGE_A),
+                B_TILE,
+                B_BOX_STRIDE,
+                STAGE_B,
+                ktb,
+            )
             if const_expr(is_mxscale and not preload):
                 _tcopy_2d(W_SA, atomSA, blkSA, fx.add_offset(pa, SA_OFF), SA_SHAPE, ktb)
-                _tcopy_2d(W_SB, atomSB, blkSB, fx.add_offset(pa, SB_OFF), SB_SHAPE, ktb)
+                _tcopy(
+                    W_SB,
+                    atomSB,
+                    blkSB,
+                    fx.add_offset(pa, SB_OFF),
+                    SB_TDM_TILE,
+                    SB_BOX_STRIDE,
+                    STAGE_SB,
+                    ktb,
+                )
 
         panel_ptr = fx.add_offset(base_ptr, PANEL_OFF) if const_expr(preload) else None
 
@@ -1193,18 +1311,170 @@ def build_gemm_a8w8_task(
 
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             v2i32_ty = T.vec(2, T.i32)
-            n32_64 = fx.Int64(i32_n) // 32
-            srow = ldc64 // 32  # scale row stride = (B*N)//32
-            if const_expr(gate_up):
-                GN = tile_n // 64
-                sbase_blk = blk_n64 // 64
-            else:
-                GN = tile_n // 32
-                sbase_blk = (
-                    bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
-                ) + blk_n64 // 32
+            srow = ldc64 // 32  # scale row stride: output row width / 32
 
-        if const_expr(not fuse_quant_out):
+            def _store_e4m3_tile(lds8, gc8_base, c8_off, out_cols, c8_row):
+                c8_tile = (tile_m, c8_row)
+                gtC8 = _gv(gc8_base, c8_off, (mn_oob, out_cols), (ldc64, 1))
+                atomC8, coordC8 = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                    fx.rocdl.TensorStore(),
+                    gtC8,
+                    fx.make_layout(c8_tile, (c8_row, 1)),
+                    c8_tile,
+                    num_warps=num_waves,
+                )
+                blkC8 = fx.zipped_divide(coordC8, c8_tile)[None, (0, None)]
+                sC8 = _lv(lds8, (c8_tile, 1), ((c8_row, 1), tile_m * c8_row))
+                tC8s, tC8g = fx.rocdl.cdna5.tdm_partition(
+                    atomC8, wave, fx.make_layout(num_waves, 1), sC8, blkC8
+                )
+                fx.copy(atomC8, tC8s[None, 0], tC8g[None, 0])
+                rocdl.s_wait_tensorcnt(0)
+
+        if const_expr(fuse_quant_out and not fuse_act_mul):
+            GN = tile_n // 32  # quant groups per row (constexpr)
+            n32_64 = fx.Int64(i32_n) // 32
+            sbase_blk = (
+                bz64 * n32_64 if const_expr(batched) else fx.Int64(0)
+            ) + blk_n64 // 32
+
+        if const_expr(fuse_act_mul):
+            OUT_TN = tile_n // 2
+            lds8 = fx.recast_iter(fx.Int8, c_base_ptr)
+            gC8_base = fx.recast_iter(
+                fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
+            )
+            C8_ROW = OUT_TN + 16
+            GN = OUT_TN // 32
+            S8_OFF = tile_m * C8_ROW
+
+            one = fx.Float32(1.0)
+            neg_log2e = fx.Float32(-1.4426950408889634)
+            if const_expr(act_clamp):
+                lim = fx.Float32(act_limit)
+                nlim = fx.Float32(-act_limit)
+
+            def _silu(g, u):
+                if const_expr(act_clamp):
+                    g = fx.Float32(fmin_f32(g, lim)).to(out_cls).to(fx.Float32)
+                    u = fclamp_f32(u, nlim, lim)
+                e = fx.Float32(rocdl.exp2(T.f32, _raw_f32(g * neg_log2e)))
+                sig = fx.Float32(rocdl.rcp(T.f32, _raw_f32(one + e)))
+                return fx.Float32(g * sig * u)
+
+            def _act(g8, u8):
+                gates = [g8[t] for t in range_constexpr(8)]
+                ups = [u8[t] for t in range_constexpr(8)]
+                if const_expr(activation == "situv2"):
+                    values = batched_situv2(
+                        list(zip(gates, ups)),
+                        consts=situv2_consts(f32_situ_beta, f32_situ_linear_beta),
+                        range_constexpr=range_constexpr,
+                    )
+                elif const_expr(activation == "swiglu"):
+                    values = swiglu_mul_batch(gates, ups, -f32_swiglu_limit)
+                elif const_expr(activation == "silu"):
+                    values = silu_clamped_mul_batch(gates, ups, -f32_swiglu_limit)
+                else:
+                    values = [_silu(gates[t], ups[t]) for t in range_constexpr(8)]
+                return Vec.from_elements(values, fx.Float32)
+
+            if const_expr(acc_act_mul):
+                for wm in range_constexpr(wmma_m_rep):
+                    row_rel = wmb + wm * 16 + lane16
+                    for blk in range_constexpr(wmma_n_rep // 4):
+                        base_i = wm * wmma_n_rep + 4 * blk
+                        hs = []
+                        for j in range_constexpr(2):
+                            g8 = accs[base_i + j].to(out_cls).to(fx.Float32)
+                            u8 = accs[base_i + 2 + j].to(out_cls).to(fx.Float32)
+                            hs.append(_act(g8, u8))
+                        emit_mxfp8_acc_pair_to_lds(
+                            hs[0],
+                            hs[1],
+                            out_cls,
+                            lds8,
+                            row_rel,
+                            fx.Int64(wnb // 2 + blk * 32),
+                            kgrp,
+                            c8_row=C8_ROW,
+                            s8_off=S8_OFF,
+                            gn=GN,
+                            wave=WAVE,
+                        )
+                _hand_lds_to_tdm()
+                emit_mxfp8_scale_rows_store(
+                    lds8,
+                    s8,
+                    tid,
+                    mn_oob,
+                    blk_m64,
+                    srow,
+                    blk_n64 // 64,
+                    s8_off=S8_OFF,
+                    gn=GN,
+                    tile_m=tile_m,
+                    block=block,
+                )
+                _store_e4m3_tile(
+                    lds8, gC8_base, blk_m64 * ldc64 + blk_n64 // 2, OUT_TN, C8_ROW
+                )
+            else:
+                _stage_c_tile()
+                c8 = fx.recast_iter(fx.Int8, arg_c)
+                lds_base_i32 = fx.Int32(_bidx(c_base_ptr))
+                TOT_G = tile_m * GN
+                G_STEP = block // 4
+                sub = tid & 3
+                g0 = tid >> 2
+                for gi in range_constexpr((TOT_G + G_STEP - 1) // G_STEP):
+                    gidx = g0 + gi * G_STEP
+                    r = gidx // GN
+                    blk = gidx % GN
+                    in_tile = (
+                        (gidx < TOT_G) if const_expr(TOT_G % G_STEP != 0) else True
+                    )
+                    if (r < mn_oob) and in_tile:
+                        g_off = (r * C_LDS_ROW + blk * 64 + sub * 8) * c_bytes
+                        u_off = g_off + 32 * c_bytes
+                        g8 = (
+                            fx.Vector(lds_load_b128_raw(lds_base_i32, g_off))
+                            .bitcast(out_cls)
+                            .to(fx.Float32)
+                        )
+                        u8 = (
+                            fx.Vector(lds_load_b128_raw(lds_base_i32, u_off))
+                            .bitcast(out_cls)
+                            .to(fx.Float32)
+                        )
+                        hs = _act(g8, u8).to(out_cls).to(fx.Float32)
+                        amax = abs(hs[0])
+                        for t in range_constexpr(1, 8):
+                            amax = fx.maxnumf(amax, abs(hs[t]))
+                        amax = fx.maxnumf(amax, fx.Float32(amax).shuffle_xor(1, WAVE))
+                        amax = fx.maxnumf(amax, fx.Float32(amax).shuffle_xor(2, WAVE))
+                        e8, scale_f32 = emit_mxfp8_group32_scale(amax)
+                        packed = emit_cvt_scalef32_pk8_fp8_f32(
+                            hs.ir_value(),
+                            scale_f32,
+                            v2i32_ty=v2i32_ty,
+                            rocdl=rocdl,
+                        )
+                        row64 = blk_m64 + fx.Int64(r)
+                        c_off = (
+                            row64 * ldc64 + blk_n64 // 2 + fx.Int64(blk * 32 + sub * 8)
+                        )
+                        fx.ptr_store(
+                            fx.Vector(packed).bitcast(fx.Int8),
+                            fx.add_offset(c8, c_off),
+                        )
+                        if sub == 0:
+                            s_off = row64 * srow + blk_n64 // 64 + fx.Int64(blk)
+                            fx.ptr_store(
+                                Vec.from_elements([fx.Uint8(e8)], fx.Int8),
+                                fx.add_offset(s8, s_off),
+                            )
+        elif const_expr(not fuse_quant_out):
             _stage_c_tile()
             c_off_rt = blk_m64 * ldc64 + blk_n64
             if const_expr(batched):
@@ -1284,22 +1554,7 @@ def build_gemm_a8w8_task(
             c8_off = blk_m64 * ldc64 + blk_n64
             if const_expr(batched):
                 c8_off = c8_off + bz64 * fx.Int64(i32_n)
-            C8_TILE = (tile_m, C8_ROW)
-            gtC8 = _gv(gC8_base, c8_off, (mn_oob, tile_n), (ldc64, 1))
-            atomC8, coordC8 = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(),
-                gtC8,
-                fx.make_layout(C8_TILE, (C8_ROW, 1)),
-                C8_TILE,
-                num_warps=num_waves,
-            )
-            blkC8 = fx.zipped_divide(coordC8, C8_TILE)[None, (0, None)]
-            sC8 = _lv(lds8, (C8_TILE, 1), ((C8_ROW, 1), tile_m * C8_ROW))
-            tC8s, tC8g = fx.rocdl.cdna5.tdm_partition(
-                atomC8, wave, fx.make_layout(num_waves, 1), sC8, blkC8
-            )
-            fx.copy(atomC8, tC8s[None, 0], tC8g[None, 0])
-            rocdl.s_wait_tensorcnt(0)
+            _store_e4m3_tile(lds8, gC8_base, c8_off, tile_n, C8_ROW)
         else:
             _stage_c_tile()
             # Group-32 MXFP8 quant epilogue. The whole [tile_m, tile_n] C tile
@@ -1310,51 +1565,20 @@ def build_gemm_a8w8_task(
             c8 = fx.recast_iter(fx.Int8, arg_c)
             TOT = tile_m * GN
             GPT = (TOT + block - 1) // block
-            if const_expr(gate_up):
-                cbase_blk = blk_n64 // 2
-            else:
-                cbase_blk = (
-                    bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
-                ) + blk_n64
+            cbase_blk = (
+                bz64 * fx.Int64(i32_n) if const_expr(batched) else fx.Int64(0)
+            ) + blk_n64
             for gi in range_constexpr(GPT):
                 gidx = fx.Int32(tid) + gi * block
                 r = gidx // GN
                 j = gidx % GN
                 in_tile = (gidx < TOT) if const_expr(TOT % block != 0) else True
                 if (r < mn_oob) and in_tile:
-                    if const_expr(gate_up):
-                        lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 64
-                        gates = [
-                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e))
-                            for e in range_constexpr(32)
-                        ]
-                        ups = [
-                            fx.Float32(fx.ptr_load(lds_bf + lrow + 2 * e + 1))
-                            for e in range_constexpr(32)
-                        ]
-                        if const_expr(activation == "situv2"):
-                            # Match routed gfx1250 SiTUv2: bounded without clamp.
-                            activated = batched_situv2(
-                                list(zip(gates, ups)),
-                                consts=situv2_consts(
-                                    f32_situ_beta, f32_situ_linear_beta
-                                ),
-                                range_constexpr=range_constexpr,
-                            )
-                        elif const_expr(activation == "swiglu"):
-                            activated = swiglu_mul_batch(gates, ups, -f32_swiglu_limit)
-                        else:
-                            activated = silu_clamped_mul_batch(
-                                gates, ups, -f32_swiglu_limit
-                            )
-                        # Preserve BF16 rounding before MXFP8 quantization.
-                        vals = [v.to(fx.BFloat16).to(fx.Float32) for v in activated]
-                    else:
-                        lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
-                        vals = [
-                            fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
-                            for e in range_constexpr(32)
-                        ]
+                    lrow = fx.Int64(r) * C_LDS_ROW + fx.Int64(j) * 32
+                    vals = [
+                        fx.Float32(fx.ptr_load(fx.add_offset(lds_bf, lrow + e)))
+                        for e in range_constexpr(32)
+                    ]
                     amax = abs(vals[0])
                     for e in range_constexpr(1, 32):
                         amax = fx.maxnumf(amax, abs(vals[e]))
@@ -1389,7 +1613,7 @@ def build_gemm_a8w8_task(
 
 
 @flyc.jit
-def launch_gemm_a8w8(
+def _launch_gemm_a8w8(
     arg_c: fx.Pointer,
     arg_a: fx.Pointer,
     arg_b: fx.Pointer,
@@ -1425,6 +1649,12 @@ def launch_gemm_a8w8(
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
+    fuse_act_mul: Constexpr[bool] = False,
+    act_limit: Constexpr[float] = 0.0,
+    activation: Constexpr[str] = "silu_and_mul",
+    swiglu_limit: fx.Float32 = 0.0,
+    situ_beta: fx.Float32 = 0.0,
+    situ_linear_beta: fx.Float32 = 0.0,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -1448,6 +1678,9 @@ def launch_gemm_a8w8(
         fuse_quant_out=fuse_quant_out,
         k_pipe=k_pipe,
         b_nt=b_nt,
+        fuse_act_mul=fuse_act_mul,
+        act_limit=act_limit,
+        activation=activation,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
@@ -1471,9 +1704,9 @@ def launch_gemm_a8w8(
         0,
         0,
         0,
-        0.0,
-        0.0,
-        0.0,
+        swiglu_limit,
+        situ_beta,
+        situ_linear_beta,
         value_attrs={
             "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if use_cluster else None
         },
@@ -1485,95 +1718,32 @@ def launch_gemm_a8w8(
     )
 
 
-launch_gemm_a8w8.compile_hints["llvm_options"] = {
+_launch_gemm_a8w8.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }
 
-
-@flyc.jit
-def launch_shared_gate_up(
-    arg_c: fx.Pointer,
-    arg_a: fx.Pointer,
-    arg_b: fx.Pointer,
-    arg_scale_a: fx.Pointer,
-    arg_scale_b: fx.Pointer,
-    i32_m: fx.Int32,
-    stream: fx.Stream,
-    N: fx.Int32,
-    K: fx.Int32,
-    stride_ascale_k: fx.Int32,
-    i32_lda: fx.Int32,
-    i32_ldc: fx.Int32,
-    tile_m: Constexpr[int],
-    tile_n: Constexpr[int],
-    tile_k: Constexpr[int],
-    m_warp: Constexpr[int],
-    n_warp: Constexpr[int],
-    out_is_f16: Constexpr[int],
-    num_buffers: Constexpr[int],
-    cluster_m: Constexpr[int],
-    cluster_n: Constexpr[int],
-    is_mxscale: Constexpr[bool],
-    b_scale_32x32: Constexpr[bool],
-    arg_scale_out: fx.Pointer,
-    activation: Constexpr[str],
-    swiglu_limit: fx.Float32,
-    situ_beta: fx.Float32,
-    situ_linear_beta: fx.Float32,
-):
-    kernel, block, _, _ = build_gemm_a8w8_task(
-        tile_m=tile_m,
-        tile_n=tile_n,
-        tile_k=tile_k,
-        m_warp=m_warp,
-        n_warp=n_warp,
-        out_is_f16=out_is_f16,
-        num_buffers=num_buffers,
-        cluster_m=cluster_m,
-        cluster_n=cluster_n,
-        is_mxscale=is_mxscale,
-        block_size=32,
-        b_scale_32x32=b_scale_32x32,
-        fuse_quant_out=True,
-        gate_up=True,
-        activation=activation,
-    )
-    clustered = cluster_m > 1 or cluster_n > 1
-    m_tiles = (i32_m + tile_m - 1) // tile_m
-    if clustered:
-        m_tiles = ((m_tiles + cluster_m - 1) // cluster_m) * cluster_m
-    kernel(
-        arg_c,
-        arg_a,
-        arg_b,
-        arg_scale_a,
-        arg_scale_b,
-        i32_m,
-        N,
-        K,
-        stride_ascale_k,
-        i32_lda,
-        i32_ldc,
-        arg_scale_out,
-        0,
-        0,
-        0,
-        swiglu_limit,
-        situ_beta,
-        situ_linear_beta,
-        value_attrs={
-            "rocdl.cluster_dims": f"{cluster_m},{cluster_n},1" if clustered else None
-        },
-    ).launch(
-        grid=(m_tiles, (N + tile_n - 1) // tile_n, 1),
-        block=(block, 1, 1),
-        stream=stream,
-        cluster=(cluster_m, cluster_n, 1) if clustered else None,
-    )
-
-
-launch_shared_gate_up.compile_hints["llvm_options"] = launch_gemm_a8w8.compile_hints[
-    "llvm_options"
-]
+launch_gemm_a8w8 = bind_jit_args(
+    _launch_gemm_a8w8,
+    activation="silu_and_mul",
+    swiglu_limit=0.0,
+    situ_beta=0.0,
+    situ_linear_beta=0.0,
+)
+launch_shared_gate_up = bind_jit_args(
+    _launch_gemm_a8w8,
+    block_size=32,
+    split_k=1,
+    batched=False,
+    preload_ks=0,
+    batch=1,
+    a_preshuffle=False,
+    a_scale_preshuffled=False,
+    k_tail=False,
+    fuse_quant_out=True,
+    k_pipe=0,
+    b_nt=False,
+    fuse_act_mul=True,
+    act_limit=0.0,
+)

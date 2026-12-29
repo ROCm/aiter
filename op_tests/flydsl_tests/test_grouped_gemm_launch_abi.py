@@ -437,6 +437,26 @@ def test_down_tile_must_cover_whole_n_warps(monkeypatch):
         )
 
 
+def test_gate_up_uses_separate_runtime_arguments():
+    from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import (
+        launch_gemm_a8w8,
+        launch_shared_gate_up,
+    )
+
+    gemm = inspect.signature(launch_gemm_a8w8.func).parameters
+    shared = inspect.signature(launch_shared_gate_up.func).parameters
+    assert shared.keys() - gemm.keys() == {
+        "activation",
+        "swiglu_limit",
+        "situ_beta",
+        "situ_linear_beta",
+    }
+    assert tuple(gemm)[-2:] == ("fuse_act_mul", "act_limit")
+    assert "act_limit" not in shared
+    assert launch_shared_gate_up.compile_hints == launch_gemm_a8w8.compile_hints
+    assert "llvm_options" in launch_shared_gate_up.compile_hints
+
+
 def test_fused_quant_refuses_plain_nonbatched_gemm():
     from aiter.ops.flydsl.kernels.gemm_a8w8_gfx1250 import build_gemm_a8w8_task
 

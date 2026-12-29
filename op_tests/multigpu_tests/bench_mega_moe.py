@@ -361,9 +361,8 @@ def _fp8_shared_reference(x, weights):
     outputs = []
     for w1, w2 in zip(*weights):
         gate_up = (x @ w1.t()).to(dtypes.bf16).float()
-        activation = (torch.nn.functional.silu(gate_up[:, 0::2]) * gate_up[:, 1::2]).to(
-            dtypes.bf16
-        )
+        gate, up = gate_up.chunk(2, dim=-1)
+        activation = (torch.nn.functional.silu(gate) * up).to(dtypes.bf16)
         a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
         outputs.append((a2 @ w2.t()).to(dtypes.bf16))
     return torch.stack(outputs)
@@ -1724,7 +1723,7 @@ def main(argv=None):
         fp8_shared_weights = None
         if n_fp8_shared:
             fp8_shared_weights = (
-                _mxfp8_quant(torch.stack(sw1.chunk(2, dim=1), dim=2).flatten(1, 2), 32),
+                _mxfp8_quant(sw1, 32),
                 _mxfp8_quant(sw2, 32),
             )
             sw1 = sw2 = None

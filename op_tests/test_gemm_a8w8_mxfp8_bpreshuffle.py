@@ -504,7 +504,7 @@ def test_shared_gate_up():
         32, -2
     ).repeat_interleave(32, -1)
     pairs = (a @ b.transpose(-1, -2)).bfloat16().float()
-    gate, up = pairs[..., ::2], pairs[..., 1::2]
+    gate, up = pairs.chunk(2, dim=-1)
     beta, linear = 3.0, 5.0
     for act, name, limit in (
         (ActivationType.Silu, "silu", None),

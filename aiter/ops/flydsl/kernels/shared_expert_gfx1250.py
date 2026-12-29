@@ -33,7 +33,7 @@ def build_shared_task(
     """Build the supplied (N,K,tile_m,tile_n,tile_k,nb,experts) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
-    Gate/up weights interleave gate and up columns. All shared experts read
+    W1 stores gate rows before up rows. All shared experts read
     the same local input in original token order, bypassing dispatch.
     The gate/up activation and MXFP8 quantization produce separate per-expert
     activations. Down reads these activations and writes BF16.
@@ -75,7 +75,7 @@ def build_shared_task(
         b_scale_32x32=True,
         k_tail=bool(k % tk),
         fuse_quant_out=gate_up,
-        gate_up=gate_up,
+        fuse_act_mul=gate_up,
         activation=activation,
         inline_task=True,
         lds_base=lds_base,
