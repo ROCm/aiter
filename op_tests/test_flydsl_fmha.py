@@ -1858,16 +1858,16 @@ def test_flydsl_fmha_gfx11_decode_query_view():
         for _ in range(2)
     )
     out, lse = flydsl_flash_attn_func(q, k, v, return_lse=True)
-    _check_gfx11(out, q, k, v, False, 1.0 / math.sqrt(head_dim))
-    ref = _ref_lse_fp32(
-        q, k, batch - 1, num_heads - 1, False, 1.0 / math.sqrt(head_dim)
-    )
-    assert (lse[batch - 1, num_heads - 1] - ref).abs().max().item() < 1e-3
+    assert torch.equal(out, flydsl_flash_attn_func(q, k, v))
+    scale = 1.0 / math.sqrt(head_dim)
+    heads = [(b, h) for b in range(batch) for h in range(num_heads)]
+    _check_gfx11(out, q, k, v, False, scale, heads=heads)
+    _check_lse_gfx11(lse, q, k, False, scale, heads=heads)
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_misaligned_input_is_copied():
-    """A contiguous view that does not start 16-byte aligned is copied first."""
+def test_flydsl_fmha_gfx11_misaligned_input():
+    """Dense misaligned Q may use narrow loads. Misaligned K still needs a copy."""
     batch, seq, num_heads, head_dim = 2, 256, 4, 64
     n = batch * seq * num_heads * head_dim
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -1875,9 +1875,17 @@ def test_flydsl_fmha_gfx11_misaligned_input_is_copied():
     q = buf[1:].view(batch, seq, num_heads, head_dim)
     assert q.is_contiguous() and q.data_ptr() % 16 != 0
     k, v = _make_qkv(batch, seq, num_heads, head_dim, torch.bfloat16)[1:]
-    with pytest.warns(UserWarning, match="materializes"):
-        out = flydsl_flash_attn_func(q, k, v)
+    if get_gfx_runtime() == "gfx1151":
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="flydsl_flash_attn_func materializes.*")
+            out = flydsl_flash_attn_func(q, k, v)
+    else:
+        with pytest.warns(UserWarning, match="materializes"):
+            out = flydsl_flash_attn_func(q, k, v)
     _check_gfx11(out, q, k, v, False, 1.0 / 8.0)
+    with pytest.warns(UserWarning, match="materializes"):
+        swapped = flydsl_flash_attn_func(k, q, v)
+    _check_gfx11(swapped, k, q, v, False, 1.0 / 8.0)
 
 
 @_gfx11_only

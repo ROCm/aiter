@@ -60,6 +60,10 @@ def _get_kernel_gfx11(
     token_strides: tuple[int, int, int],
     head_strides: tuple[int, int, int],
     return_lse: bool,
+    narrow_q: bool,
+    split_kv: int,
+    guard_v_store: bool,
+    vt_rows: int,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_func_module_gfx11(
@@ -71,9 +75,12 @@ def _get_kernel_gfx11(
         kv_tail=kv_tail,
         num_waves=num_waves,
         block_n=block_n,
-        vt_rows=4 if block_n >= 64 else 2,
+        vt_rows=vt_rows,
         head_group=head_group,
         head_strides=head_strides,
+        narrow_q=narrow_q,
+        split_kv=split_kv,
+        guard_v_store=guard_v_store,
         q_token_stride=token_strides[0],
         k_token_stride=token_strides[1],
         v_token_stride=token_strides[2],
@@ -133,7 +140,15 @@ def _gfx11_strides(t: torch.Tensor) -> tuple[int, int, int]:
 
 @lru_cache(maxsize=None)
 def _gfx11_tuning(arch: str) -> tuple:
-    """Load measured ranges once. Missing tables retain the original heuristic."""
+    """Load measured ranges once. Missing tables retain the original heuristic.
+
+    split_kv partitions a single query across non-empty KV tile ranges.
+    kv_padding_step groups masked KV columns into equal-cost increments.
+    With equal round and tail costs, prefer the larger tile for reuse.
+    vt_rows sets the number of keys per transposed V write.
+    guard_v_store skips redundant writes to the transposed V tile.
+    allow_narrow_q permits scalar Q loads for dense, element-aligned views.
+    """
     if arch != "gfx1151":
         return ()
     path = Path(__file__).resolve().parents[2] / "configs" / "fmha" / f"{arch}.json"
@@ -159,19 +174,33 @@ def _gfx11_tuning(arch: str) -> tuple:
         quantum = row.get("round_groups", 1)
         waves, tile = row["num_waves"], row["block_n"]
         cap = row.get("max_group", 0)
+        vt_rows = row.get("vt_rows", 4 if tile >= 64 else 2)
+        guard = row.get("guard_v_store", False)
         full = row.get("full_tiles", False)
+        narrow = row.get("allow_narrow_q", False)
+        kv_padding_step = row.get("kv_padding_step", 0)
+        splits = row.get("split_kv", 1)
         if (
             row.keys() - {
                 "causal", "equal_seqlen", "min_q_per_kv", "max_q_per_kv",
                 "head_dim", "seq_q", "seq_kv", "dtype", "min_rows",
                 "num_waves", "block_n", "max_group", "max_rows", "group_multiple", "full_tiles",
-                "round_groups",
+                "round_groups", "allow_narrow_q", "split_kv", "kv_padding_step", "guard_v_store", "vt_rows",
             }
             or type(causal) is not bool
             or ("equal_seqlen" in row and type(equal) is not bool)
             or dtype not in (None, "f16", "bf16")
             or not all(type(x) is int and x > 0 for x in (
                 min_ratio, max_ratio, dim, lo, hi, klo, khi, count, limit, multiple, quantum, waves, tile
+            ))
+            or type(kv_padding_step) is not int or kv_padding_step < 0
+            or type(vt_rows) is not int or vt_rows not in (2, 4, 8)
+            or type(guard) is not bool
+            or type(narrow) is not bool
+            or type(splits) is not int or not 1 <= splits <= 32
+            or (splits > 1 and (
+                causal or hi != 1 or dim != 128 or waves != 1
+                or (klo - 1) // tile + 1 < splits or limit * splits >= 2**31
             ))
             or min_ratio > max_ratio
             or count > limit or lo > hi or klo > khi or dim % 8 or tile % 16 or waves > 32
@@ -181,7 +210,7 @@ def _gfx11_tuning(arch: str) -> tuple:
             raise ValueError(f"Invalid gfx11 FMHA rule in {path}: {row}")
         rules.append((
             causal, equal, min_ratio, max_ratio, dim, dtype, lo, hi, klo, khi,
-            count, limit, multiple, quantum, waves, tile, cap, full,
+            count, limit, multiple, quantum, waves, tile, cap, full, narrow, splits, kv_padding_step, guard, vt_rows,
         ))
     return tuple(rules)
 
@@ -193,13 +222,13 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
     equal_seqlen = sq == sk
     rows = batch * heads * sq
     # Estimate padded query work including partially filled scheduling rounds.
-    # Round sizes are empirical per tile. Then minimize Q padding and favor reuse.
+    # Break ties on Q padding or KV tail handling, then prefer more reuse.
     choice = None
     best = None
     for rule in _gfx11_tuning(arch):
         (
             rule_causal, equal, min_ratio, max_ratio, d, dt, lo, hi, klo, khi,
-            count, limit, multiple, quantum, waves, tile, cap, full,
+            count, limit, multiple, quantum, waves, tile, cap, full, narrow, splits, kv_padding_step, guard, vt_rows,
         ) = rule
         if (
             dim == d and dt in (None, dtype) and causal == rule_causal
@@ -216,11 +245,16 @@ def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
             if groups % multiple:
                 continue
             rounded = -(-groups // quantum) * quantum
-            cost = (rounded * block_m, blocks * block_m, -waves, tile)
+            if kv_padding_step:
+                padding = -sk % tile
+                tail = -(-padding // kv_padding_step)
+                cost = (rounded * block_m, tail, -waves, -tile)
+            else:
+                cost = (rounded * block_m, blocks * block_m, -waves, tile)
             if best is None or cost < best:
                 best = cost
                 group = max(g for g in range(1, cap + 1) if heads % g == 0) if cap else None
-                choice = waves, tile, group
+                choice = waves, tile, group, narrow, splits, guard, vt_rows
     return choice
 
 
@@ -365,14 +399,26 @@ def flash_attn_func_gfx11(
         tuned = _gfx11_override(
             arch, dtype_str, batch, seq_q, seq_kv, num_heads, k.shape[2], head_dim, causal
         )
-    num_waves, block_n, head_group = tuned or _gfx11_config(
-        arch, seq_q, seq_kv, num_heads, head_dim, batch=batch, causal=causal
-    )
+    if tuned is None:
+        num_waves, block_n, head_group = _gfx11_config(
+            arch, seq_q, seq_kv, num_heads, head_dim, batch=batch, causal=causal
+        )
+        allow_narrow_q, split_kv, guard_v_store = False, 1, False
+        vt_rows = 4 if block_n >= 64 else 2
+    else:
+        num_waves, block_n, head_group, allow_narrow_q, split_kv, guard_v_store, vt_rows = tuned
     allow_bhsd = arch == "gfx1151"
     blocks = (16 * num_waves, block_n, block_n)
     direct = tuple(
         _gfx11_direct(t, allow_bhsd, block) for t, block in zip((q, k, v), blocks)
     )
+    narrow_q = (
+        allow_narrow_q and not direct[0] and q.is_contiguous()
+        and q.data_ptr() % 2 == 0 and q.data_ptr() % 16 != 0
+        and (batch == 1 or q.stride(0) < 2**31)
+    )
+    if narrow_q:
+        direct = (True, direct[1], direct[2])
     materialized_inputs = not all(direct)
     temporary_output = out is not None and not out.is_contiguous()
     if materialized_inputs or temporary_output:
@@ -456,6 +502,14 @@ def flash_attn_func_gfx11(
                 if return_lse
                 else None
             )
+            # The two kernels run on launch_stream. The temporary is both
+            # allocated and consumed there, including during graph capture.
+            partial = None
+            if split_kv > 1:
+                partial = torch.empty(
+                    (batch, num_heads, split_kv, head_dim + 4),
+                    device=q.device, dtype=torch.float32,
+                )
             exe = _get_kernel_gfx11(
                 device_index=q.device.index,
                 num_heads=num_heads,
@@ -471,6 +525,10 @@ def flash_attn_func_gfx11(
                 token_strides=tuple(x[0] for x in strides),
                 head_strides=tuple(x[2] for x in strides),
                 return_lse=return_lse,
+                narrow_q=narrow_q,
+                split_kv=split_kv,
+                guard_v_store=guard_v_store,
+                vt_rows=vt_rows,
             )
             exe(
                 q_c,
@@ -485,6 +543,7 @@ def flash_attn_func_gfx11(
                 k_batch_stride=strides[1][1],
                 v_batch_stride=strides[2][1],
                 lse=lse,
+                partial=partial,
             )
             if out is not None and not write_in_place:
                 out.copy_(o)

@@ -81,17 +81,24 @@ def build_flash_attn_func_module_gfx11(
     num_kv_heads=None,
     return_lse=False,
     head_strides=None,
+    narrow_q=False,
+    split_kv=1,
+    guard_v_store=False,
 ):
     """Build the gfx11 Flash Attention forward kernel.
 
     Args:
         num_heads, head_dim: compile-time head geometry (``head_dim % 8 == 0``).
+        narrow_q: read contiguous Q with element-aligned 16-bit buffer loads.
+        split_kv: use this many nonempty KV partitions for one query. Supply
+            partial as contiguous FP32 [batch, heads, split_kv, head_dim + 4].
         causal: top-left aligned causal mask; the caller guarantees Lq == Lk.
         kv_tail: mask keys at or past ``seq_kv``. Pass False only when the KV
             length is a multiple of ``block_n``.
         num_waves: waves per workgroup; each wave owns 16 query rows.
         block_n: keys per main-loop tile (multiple of 16).
         vt_rows: keys packed per LDS write in the V -> V^T transpose (2, 4, 8).
+        guard_v_store: skip duplicate V stores when one block per thread suffices.
         double_buffer: ping-pong the K/V^T tile in LDS (one barrier per tile).
             Dropped automatically when two buffers do not fit in LDS.
         head_group: heads walked fastest in the block order (``None`` = all of
@@ -120,7 +127,7 @@ def build_flash_attn_func_module_gfx11(
     The builder does not check launch arguments. ``flydsl_flash_attn_func`` does;
     a direct caller must guarantee ``seq_q, seq_kv >= 1``, ``sm_scale > 0``, every
     batch slice of Q / K / V / O below 2 GiB (32-bit buffer offsets; the dropped
-    stores past ``head_dim`` rely on it), 16-byte aligned tensors, and O as plain
+    stores past ``head_dim`` rely on it), 16-byte aligned tensors (except narrow Q), and O as plain
     BSHD.
     """
     if head_dim % 8 != 0 or head_dim <= 0:
@@ -139,6 +146,11 @@ def build_flash_attn_func_module_gfx11(
     if head_group is None:
         head_group = num_heads
     HEAD_GROUP = head_group if head_group >= 1 and num_heads % head_group == 0 else 1
+    if split_kv != 1 and (D != 128 or causal or num_waves != 1 or not 2 <= split_kv <= 32):
+        raise ValueError("invalid gfx11 split-KV configuration")
+    # Each partition writes one FP32 numerator per channel and the local
+    # (maximum, denominator). Keep the next row 16-byte aligned.
+    PART = D + 4
     DP = -(-D // WMMA_MNK) * WMMA_MNK
     ND = DP // WMMA_MNK
     BLOCK_M = WMMA_MNK * num_waves
@@ -161,6 +173,8 @@ def build_flash_attn_func_module_gfx11(
             raise ValueError(f"{name}_token_stride={tok} is smaller than {span}")
         return span
 
+    if narrow_q and (TOK_Q != TOK or HQ != D):
+        raise ValueError("narrow Q must be dense BSHD")
     Q_SPAN = input_span("q", H, TOK_Q, HQ)
     K_SPAN = input_span("k", HKV, TOK_K, HK)
     V_SPAN = input_span("v", HKV, TOK_V, HV)
@@ -269,6 +283,12 @@ def build_flash_attn_func_module_gfx11(
         is_h0 = hh == 0
 
         n_kv_tiles = (seq_kv + (BLOCK_N - 1)) // BLOCK_N
+        # Partition whole tiles so only the final split can contain tail keys.
+        first_tile = fx.Int32(0)
+        if const_expr(split_kv > 1):
+            split_id = fx.block_idx.y
+            first_tile = (split_id * n_kv_tiles) // split_kv
+            n_kv_tiles = ((split_id + 1) * n_kv_tiles) // split_kv - first_tile
         if const_expr(causal):
             # Longest rows first: the diagonal blocks have the most KV tiles.
             qblk = n_qblk - 1 - qblk
@@ -304,13 +324,28 @@ def build_flash_attn_func_module_gfx11(
                 )
             return batch_buf(ptr, seqlen, tok, row, bstride)
 
-        q_buf = input_buf(Q, seq_q, TOK_Q, Q_SPAN, q_bstride, head)
+        if const_expr(narrow_q):
+            q_buf = ptr_buf_tensor(
+                buf_base_i64(Q) + fx.Int64(bat) * fx.Int64(q_bstride) * 2,
+                elem=elem, unit_elems=1,
+                num_records_bytes=fx.Int64(seq_q) * TOK * 2,
+            )
+        else:
+            q_buf = input_buf(Q, seq_q, TOK_Q, Q_SPAN, q_bstride, head)
         k_buf = input_buf(K, seq_kv, TOK_K, K_SPAN, k_bstride, kv_head)
         v_buf = input_buf(V, seq_kv, TOK_V, V_SPAN, v_bstride, kv_head)
         o_buf = batch_buf(O, seq_q, TOK, TOK, seq_q * TOK)
 
         def g_load8(buf, off):
             return buf_copy_load(buf, off, elem=elem, unit_elems=8)
+
+        def q_load8(off):
+            if const_expr(narrow_q):
+                return Vec.from_elements(
+                    [buf_copy_load(q_buf, off + j, elem=elem, unit_elems=1)
+                     for j in range_constexpr(8)], elem,
+                )
+            return g_load8(q_buf, off)
 
         def tok_off(tok, stride=TOK, head_stride=D):
             if const_expr(stride == D and TOK > D):
@@ -331,9 +366,9 @@ def build_flash_attn_func_module_gfx11(
             lo = zero_e8
             hi = zero_e8
             if const_expr(16 * c < D):
-                lo = g_load8(q_buf, q_base + 16 * c)
+                lo = q_load8(q_base + 16 * c)
             if const_expr(16 * c + 8 < D):
-                hi = g_load8(q_buf, q_base + 16 * c + 8)
+                hi = q_load8(q_base + 16 * c + 8)
             q_vecs.append(Vec(lo).shuffle(Vec(hi), CONCAT16))
 
         if const_expr(causal):
@@ -357,7 +392,7 @@ def build_flash_attn_func_module_gfx11(
             return blk
 
         def gload_tile(tile):
-            key0 = tile * BLOCK_N
+            key0 = (first_tile + tile) * BLOCK_N
             kregs = []
             for i in range_constexpr(K_PER_THR):
                 chunk = k_chunk(i)
@@ -378,13 +413,7 @@ def build_flash_attn_func_module_gfx11(
                 )
             return kregs, vregs
 
-        def store_tile(regs, bb):
-            kregs, vregs = regs
-            for i in range_constexpr(K_PER_THR):
-                chunk = k_chunk(i)
-                lds_view(bb + (chunk // DBLKS) * K_ROW + (chunk % DBLKS) * 8, 8).store(
-                    Vec(kregs[i])
-                )
+        def store_v_tile(vregs, bb):
             for i in range_constexpr(V_PER_THR):
                 blk = v_block(i)
                 krow0 = (blk // DBLKS) * vt_rows
@@ -405,6 +434,21 @@ def build_flash_attn_func_module_gfx11(
                         lds_view(dst, vt_rows).store(
                             Vec.from_elements(ws, fx.Int32).bitcast(elem)
                         )
+
+        def store_tile(regs, bb):
+            kregs, vregs = regs
+            for i in range_constexpr(K_PER_THR):
+                chunk = k_chunk(i)
+                lds_view(bb + (chunk // DBLKS) * K_ROW + (chunk % DBLKS) * 8, 8).store(
+                    Vec(kregs[i])
+                )
+            if const_expr(guard_v_store and V_BLOCKS < THREADS):
+                # Extra threads read the last block. Only its owner needs to
+                # transpose and store it. All threads still reach the barrier.
+                if tid < V_BLOCKS:
+                    store_v_tile(vregs, bb)
+            else:
+                store_v_tile(vregs, bb)
 
         if const_expr(DP != D):
             # K pad columns [D, DP) feed the S^T WMMA but are never loaded. LDS is
@@ -474,7 +518,7 @@ def build_flash_attn_func_module_gfx11(
                 for si in range_constexpr(8):
                     x = fx.Float32(acc[si])
                     if const_expr(causal or kv_tail):
-                        key = j32 * BLOCK_N + kb * 16 + 2 * si + hh
+                        key = (first_tile + j32) * BLOCK_N + kb * 16 + 2 * si + hh
                     if const_expr(causal):
                         x = (key > q_row).select(fx.Float32(NEG_BIG), x)
                     if const_expr(kv_tail):
@@ -541,6 +585,21 @@ def build_flash_attn_func_module_gfx11(
         l_fin = fx.Float32(results[1])
         l_fin = l_fin + l_fin.shuffle_xor(16, WAVE_SIZE)
         inv = fx.Float32(1.0) / l_fin
+        if const_expr(split_kv > 1):
+            # The only live query is row zero. Its two lanes write the
+            # numerator without rounding. Lane zero also writes (m, l).
+            off_part = (bat * H + head) * split_kv + fx.block_idx.y
+            p_base = buf_base_i64(O) + fx.Int64(off_part) * (PART * 4)
+            p_buf = ptr_buf_tensor(
+                p_base, elem=fx.Float32, unit_elems=4, unit_stride=1,
+                num_records_bytes=fx.Int64(PART * 4),
+            )
+            stats = Vec.from_elements(
+                [fx.Float32(results[0]), l_fin, fx.Float32(0.0), fx.Float32(0.0)],
+                fx.Float32,
+            )
+            buf_copy_store(p_buf, (tid == 0).select(D, PART), stats, elem=fx.Float32, unit_elems=4)
+            inv = fx.Float32(1.0)
         # Recomputed rather than kept live across the main loop (VGPR pressure).
         q_base = tok_off(qblk * BLOCK_M + (tid // WAVE_SIZE) * 16 + (tid % 16))
         for dc in range_constexpr(ND):
@@ -553,20 +612,33 @@ def build_flash_attn_func_module_gfx11(
                 part = [own[si].shuffle_xor(16, WAVE_SIZE) for si in range_constexpr(8)]
                 ev = [is_h0.select(own[si], part[si]) for si in range_constexpr(8)]
                 od = [is_h0.select(part[si], own[si]) for si in range_constexpr(8)]
-                out = []
-                for si in range_constexpr(4):
-                    out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
-                    out.append(is_h0.select(od[si], od[si + 4]).to(elem))
-                off = q_base + dc * 16 + hh * 8
-                if const_expr(dc * 16 + 8 >= D):
-                    # D % 16 == 8: the upper half is padding. Point it past the
-                    # descriptor bound so the hardware drops the store.
-                    off = is_h0.select(off, 0x3FFFFFFF)
-                buf_copy_store(
-                    o_buf, off, Vec.from_elements(out, elem), elem=elem, unit_elems=8
-                )
+                if const_expr(split_kv > 1):
+                    for half in range_constexpr(2):
+                        values = []
+                        for pair in range_constexpr(2):
+                            pos = 2 * half + pair
+                            values.append(is_h0.select(ev[pos], ev[pos + 4]))
+                            values.append(is_h0.select(od[pos], od[pos + 4]))
+                        index = (l16 == 0).select(dc * 16 + hh * 8 + half * 4, PART)
+                        buf_copy_store(
+                            p_buf, index, Vec.from_elements(values, fx.Float32),
+                            elem=fx.Float32, unit_elems=4,
+                        )
+                else:
+                    out = []
+                    for si in range_constexpr(4):
+                        out.append(is_h0.select(ev[si], ev[si + 4]).to(elem))
+                        out.append(is_h0.select(od[si], od[si + 4]).to(elem))
+                    off = q_base + dc * 16 + hh * 8
+                    if const_expr(dc * 16 + 8 >= D):
+                        # D % 16 == 8: the upper half is padding. Point it past the
+                        # descriptor bound so the hardware drops the store.
+                        off = is_h0.select(off, 0x3FFFFFFF)
+                    buf_copy_store(
+                        o_buf, off, Vec.from_elements(out, elem), elem=elem, unit_elems=8
+                    )
 
-        if const_expr(return_lse):
+        if const_expr(return_lse and split_kv == 1):
             # lse = scale * m + ln(l), m in raw S units: in log2 units first, then
             # times ln 2. Both lane halves hold the row's m and l; lanes 0-15
             # store. One [seq_q] fp32 row per (batch, head); rows past seq_q and
@@ -592,6 +664,48 @@ def build_flash_attn_func_module_gfx11(
                 unit_elems=1,
             )
 
+    @flyc.kernel(known_block_size=[WAVE_SIZE, 1, 1])
+    def merge_partitions(P: fx.Pointer, O: fx.Pointer, LSE: fx.Pointer):
+        # One wave per query head, four adjacent channels per lane.
+        row = fx.block_idx.x
+        lane = fx.thread_idx.x
+        base = buf_base_i64(P) + fx.Int64(row) * (split_kv * PART * 4)
+        src = ptr_buf_tensor(
+            base, elem=fx.Float32, unit_elems=4, unit_stride=1,
+            num_records_bytes=fx.Int64(split_kv * PART * 4),
+        )
+        stats = []
+        values = []
+        for part in range_constexpr(split_kv):
+            stats.append(buf_copy_load(src, part * PART + D, elem=fx.Float32, unit_elems=4))
+            values.append(buf_copy_load(src, part * PART + lane * 4, elem=fx.Float32, unit_elems=4))
+        maximum = fx.Float32(stats[0][0])
+        for part in range_constexpr(1, split_kv):
+            maximum = fx.maxnumf(maximum, fx.Float32(stats[part][0]))
+        denom = fx.Float32(0.0)
+        sums = [fx.Float32(0.0) for _ in range_constexpr(4)]
+        for part in range_constexpr(split_kv):
+            weight = _exp2((fx.Float32(stats[part][0]) - maximum) * SCALE_LOG2)
+            denom = fx.fma(weight, fx.Float32(stats[part][1]), denom)
+            sums = [
+                fx.fma(weight, fx.Float32(values[part][j]), sums[j])
+                for j in range_constexpr(4)
+            ]
+        inv = fx.Float32(1.0) / denom
+        result = Vec.from_elements([(sums[j] * inv).to(elem) for j in range_constexpr(4)], elem)
+        dst = ptr_buf_tensor(
+            buf_base_i64(O) + fx.Int64(row) * D * 2, elem=elem,
+            unit_elems=4, unit_stride=1, num_records_bytes=fx.Int64(D * 2),
+        )
+        buf_copy_store(dst, lane * 4, result, elem=elem, unit_elems=4)
+        if const_expr(return_lse):
+            lse = (maximum * SCALE_LOG2 + _log2(denom)) * _LN2
+            lbuf = ptr_buf_tensor(
+                buf_base_i64(LSE) + fx.Int64(row) * 4, elem=fx.Float32,
+                unit_elems=1, num_records_bytes=fx.Int64(4),
+            )
+            buf_copy_store(lbuf, lane, lse, elem=fx.Float32, unit_elems=1)
+
     @flyc.jit
     def launch_flash_attn_func(
         Q: fx.Pointer,
@@ -599,6 +713,7 @@ def build_flash_attn_func_module_gfx11(
         V: fx.Pointer,
         O: fx.Pointer,
         LSE: fx.Pointer,
+        P: fx.Pointer,
         batch_size: fx.Int32,
         seq_q: fx.Int32,
         seq_kv: fx.Int32,
@@ -614,7 +729,7 @@ def build_flash_attn_func_module_gfx11(
             Q,
             K,
             V,
-            O,
+            P if const_expr(split_kv > 1) else O,
             LSE,
             seq_q,
             seq_kv,
@@ -628,7 +743,11 @@ def build_flash_attn_func_module_gfx11(
                     else None
                 ),
             },
-        ).launch(grid=(n_qblk * H, 1, batch_size), block=(THREADS, 1, 1), stream=stream)
+        ).launch(grid=(n_qblk * H, split_kv, batch_size), block=(THREADS, 1, 1), stream=stream)
+        if const_expr(split_kv > 1):
+            merge_partitions(P, O, LSE).launch(
+                grid=(batch_size * H, 1, 1), block=(WAVE_SIZE, 1, 1), stream=stream
+            )
 
     launch_flash_attn_func.compile_hints = {
         "fast_fp_math": fast_fp_math,
@@ -648,11 +767,17 @@ def build_flash_attn_func_module_gfx11(
         k_batch_stride=None,
         v_batch_stride=None,
         lse=None,
+        partial=None,
     ):
         if return_lse and lse is None:
             raise ValueError(
                 "built with return_lse=True: pass lse=, fp32 [batch, num_heads, seq_q]"
             )
+        if split_kv > 1 and (
+            seq_q != 1 or partial is None or (seq_kv - 1) // BLOCK_N + 1 < split_kv
+            or batch_size * H * split_kv >= 2**31
+        ):
+            raise ValueError("invalid split-KV launch")
         _run_compiled(
             launch_flash_attn_func,
             ptr_arg(Q),
@@ -660,6 +785,7 @@ def build_flash_attn_func_module_gfx11(
             ptr_arg(V),
             ptr_arg(O),
             ptr_arg(O if lse is None else lse),  # not read unless return_lse
+            ptr_arg(O if partial is None else partial),
             batch_size,
             seq_q,
             seq_kv,
