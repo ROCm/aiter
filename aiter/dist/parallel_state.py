@@ -1505,7 +1505,10 @@ class GroupCoordinator:
         received from ranks 0..W-1, in rank order, along `gather_dim`. The
         result has the scatter dim divided and the gather dim multiplied by
         world_size (for scatter_dim == gather_dim the shape is unchanged: the
-        `all_to_all_single` layout). The output is a new contiguous tensor.
+        `all_to_all_single` layout). The output is contiguous, and new except
+        where the gfx1250 2D SDMA serves the call (4 ranks, scatter_dim 0,
+        gather_dim last, large blocks): there it is a view of a fixed buffer that
+        the group's next all-to-all overwrites, so clone it to keep it longer.
 
         `scales` is a second tensor exchanged with the same scatter and gather
         dims (its gather dim has its own length), for block-scaled payloads: the

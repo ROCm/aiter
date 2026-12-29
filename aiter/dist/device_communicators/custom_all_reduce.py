@@ -3798,6 +3798,134 @@ class CustomAllreduce:
         flat = torch.as_tensor(holder, device=self.device)
         return flat.view(dtype).view(*shape)
 
+    # gfx1250 all-to-all, gather_last: which transport serves a call. "auto" picks
+    # by the bytes a rank sends each peer; "allgather", "sdma" or "cu" forces one
+    # (for benchmarks). Must be the same on every rank.
+    _a2a_algo: str = os.environ.get("AITER_A2A_ALGO", "auto").strip().lower()
+    # Group sizes "auto" picks for: the ones timed (4x MI455X).
+    _A2A_AUTO_WORLD_SIZES: ClassVar[tuple[int, ...]] = (4,)
+    # Up to this many bytes a peer the all-gather is the fastest, past it the 2D
+    # SDMA (R = 12 rows of 64,640 B is 0.74 MiB, R = 24 is 1.48 MiB).
+    _A2A_AG_MAX_BYTES: ClassVar[int] = 1 << 20
+    # In a graph capture whose inputs the peers read in place, the CU kernel has no
+    # copy-in and is the fastest past this many bytes a peer (R = 48, 2.96 MiB:
+    # SDMA 33 us, CU 36; R = 96, 5.92 MiB: 42 and 41; R = 1536: 325 and 255).
+    _A2A_GRAPH_SDMA_MAX_BYTES: ClassVar[int] = 4 << 20
+    # The 2D SDMA op (aiter.ops.sdma_all_to_all), built by the first call it serves.
+    _sdma_a2a: Any = None
+    # The smaller ones it replaced: graphs and earlier results still point there.
+    _sdma_a2a_old: tuple = ()
+    _sdma_a2a_off: bool = False  # it cannot run here (logged once): use the CU
+
+    def _sdma_a2a_op(self, chunk: int):
+        """The 2D SDMA all-to-all for ``chunk`` bytes a peer, or None (the CU
+        kernel serves the call). Building it is collective: every rank makes the
+        same calls, and the ranks agree on the outcome before and after."""
+        old = self._sdma_a2a
+        if old is not None and chunk <= old.cap:
+            return old
+        if self._sdma_a2a_off or torch.cuda.is_current_stream_capturing():
+            return None  # no buffers can be exchanged inside a capture
+
+        from aiter.ops.communication import _SDMA_OFF
+        from aiter.ops.sdma_all_to_all import SdmaAllToAll, mori_refusal
+
+        def refused(why: str) -> bool:
+            whys: list = [None] * self.world_size
+            dist.all_gather_object(whys, why, group=self.group)
+            bad: dict = {}  # reason -> the ranks that gave it
+            for r, w in enumerate(whys):
+                if w:
+                    bad.setdefault(w, []).append(r)
+            if bad:
+                self._sdma_a2a_off = True
+                logger.warning(
+                    "[rank %d] SDMA 2D all-to-all is NOT used, falling back to the CU "
+                    "kernel (slower for large sizes): %s",
+                    self.rank,
+                    "; ".join(f"ranks {rs}: {w}" for w, rs in bad.items()),
+                )
+            return bool(bad)
+
+        why = mori_refusal("rows")
+        env = os.environ.get("MORI_ENABLE_SDMA")
+        if not why and env is not None and env.strip().lower() in _SDMA_OFF:
+            why = f"MORI_ENABLE_SDMA={env!r} turns MORI's SDMA queues off"
+        if refused(why):
+            return None
+        # at least doubled: few ops as the sizes grow, the old ones under the new one
+        cap = chunk if old is None else max(chunk, 2 * old.cap)
+        op = None
+        try:
+            op = SdmaAllToAll(
+                cap, group=self.group, num_queues=1, layout="rows", device=self.device
+            )
+        except Exception as exc:  # noqa: BLE001 (logged on every rank below)
+            why = f"{type(exc).__name__}: {exc}"
+        if refused(why):
+            return None
+        if old is not None:
+            self._sdma_a2a_old += (old,)
+        self._sdma_a2a = op
+        logger.info(
+            "[rank %d] SDMA 2D all-to-all ready: up to %d bytes a peer, %d MiB of buffers",
+            self.rank,
+            op.cap,
+            (2 * self.world_size * op.cap) >> 20,
+        )
+        return op
+
+    def close_sdma_a2a(self) -> None:
+        """Free the 2D SDMA ops. Collective, before the process group goes."""
+        ops = (*self._sdma_a2a_old, self._sdma_a2a)
+        self._sdma_a2a_old, self._sdma_a2a = (), None
+        for op in ops:
+            if op is not None:
+                op.close()
+
+    def _a2a_by_size(self, inp: torch.Tensor) -> torch.Tensor | None:
+        """gfx1250 [W * R, C] -> [R, W * C] by the all-gather (small) or the 2D
+        SDMA (large); None leaves the call to the CU kernel. Reads only the shape
+        and the group's state, so every rank picks the same."""
+        algo = self._a2a_algo
+        if algo not in ("auto", "allgather", "sdma", "cu"):
+            raise ValueError(f"AITER_A2A_ALGO={algo!r}: auto, allgather, sdma or cu")
+        if (
+            algo == "cu"
+            or not self._is_gfx1250
+            or not self._a2a_transport_ok()
+            or not self._a2a_matrix_ok(inp, self.world_size)
+            or (
+                algo == "auto"
+                and self.world_size not in CustomAllreduce._A2A_AUTO_WORLD_SIZES
+            )
+        ):
+            return None
+        rows = inp.shape[0] // self.world_size
+        row_bytes = inp.shape[1] * inp.element_size()
+        chunk = rows * row_bytes
+        if algo == "auto":
+            if chunk <= self._A2A_AG_MAX_BYTES:
+                algo = "allgather"
+            elif (
+                chunk > self._A2A_GRAPH_SDMA_MAX_BYTES
+                and self._IS_CAPTURING
+                and torch.cuda.is_current_stream_capturing()
+                and self.enable_register_for_capturing
+            ):
+                return None
+            else:
+                algo = "sdma"
+        if algo == "allgather":
+            if not self.should_custom_ag(inp):
+                return None
+            full = self.custom_all_gather(inp, dim=1)
+            return full[self.rank * rows : (self.rank + 1) * rows]
+        if row_bytes * self.world_size >= 1 << 31:
+            return None
+        op = self._sdma_a2a_op(chunk)
+        return None if op is None else op.all_to_all(inp)
+
     def custom_all_to_all(
         self,
         inp: torch.Tensor,
@@ -3815,7 +3943,16 @@ class CustomAllreduce:
         gather_last=False: out[r * rows + row, c], shape [world_size * rows, C].
         `registered=True`: the inputs are views from `input_buffer` (or other
         registered tensors) and are not copied.
+
+        gfx1250, gather_last, neither `scales` nor `registered`: the call goes to
+        the all-gather, the 2D SDMA or the CU kernel by size (`_a2a_by_size`).
+        The SDMA's result is a view of a fixed buffer that the next all-to-all
+        of this group overwrites: clone it to keep it longer.
         """
+        if gather_last and scales is None and not registered:
+            out = self._a2a_by_size(inp)
+            if out is not None:
+                return out
         if not self.should_custom_a2a(inp, scales, registered):
             return None
         w = self.world_size

@@ -66,6 +66,7 @@ No ``from __future__ import annotations`` here: FlyDSL reads the kernels'
 
 import ctypes
 import functools
+import importlib.metadata
 
 import torch
 import torch.distributed as dist
@@ -109,6 +110,33 @@ def _hip():
 def _bitcode_has(symbol: str) -> bool:
     with open(sdma_bitcode(), "rb") as f:
         return symbol.encode() in f.read()
+
+
+def mori_refusal(layout: str = "stacked") -> str:
+    """Why the installed MORI cannot run ``SdmaAllToAll(layout=...)``, or "".
+
+    Checked before any kernel is loaded: one linked against a missing MORI
+    function compiles, then fails to load, and leaves a HIP error that the next
+    torch launch reports as its own."""
+    try:
+        path = sdma_bitcode()
+    except Exception as exc:  # noqa: BLE001 (the reason is the return value)
+        return f"MORI SDMA is unavailable: {type(exc).__name__}: {exc}"
+    need = ["cco_sdma_quiet_queue"]
+    if layout == "rows":
+        need.append("cco_sdma_put2d_ptr__thread")
+    missing = [s for s in need if not _bitcode_has(s)]
+    if not missing:
+        return ""
+    try:
+        version = importlib.metadata.version("amd_mori")
+    except importlib.metadata.PackageNotFoundError:
+        version = "unknown"
+    return (
+        f"the installed MORI ({version}) lacks {', '.join(missing)} in {path}; the "
+        f"SDMA all-to-all (layout={layout!r}) needs a MORI main that includes "
+        "ROCm/mori#1202 (merged 2026-12-11), built with BUILD_CCO_SDMA=ON"
+    )
 
 
 @functools.cache
@@ -417,20 +445,9 @@ class SdmaAllToAll:
             raise ValueError(f"layout={layout!r}: 'stacked' or 'rows'")
         if layout == "rows" and own_copy != "cu":
             raise ValueError("layout='rows' copies the own chunk with the CU")
-        if not _bitcode_has("cco_sdma_quiet_queue"):
-            # checked up front, as the 2D put below: a kernel that fails to load
-            # leaves a HIP error that the next torch launch reports as its own
-            raise RuntimeError(
-                "SdmaAllToAll needs MORI's cco_sdma_quiet_queue, not in "
-                + sdma_bitcode()
-            )
-        if layout == "rows" and not _bitcode_has("cco_sdma_put2d_ptr__thread"):
-            # checked up front: a kernel that fails to load leaves a HIP error
-            # that the next torch launch reports as its own
-            raise RuntimeError(
-                "layout='rows' needs MORI's cco_sdma_put2d_ptr__thread "
-                "(ROCm/mori#1202), not in " + sdma_bitcode()
-            )
+        refusal = mori_refusal(layout)
+        if refusal:
+            raise RuntimeError(refusal)
         self.own_copy = own_copy
         self.layout = layout
         self.comm = SdmaComm(group=group, num_queues=num_queues, device=device)

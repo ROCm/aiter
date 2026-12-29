@@ -1470,6 +1470,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.qr_comm = None
         if self.ca_comm is not None:
             if self._owns_comms:
+                self.ca_comm.close_sdma_a2a()
                 self.ca_comm.close()
             self.ca_comm = None
         if self._all2all_manager is not None:

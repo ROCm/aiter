@@ -24,6 +24,9 @@ Methods, each returning this rank's [R, V]:
   sdma2d     SdmaAllToAll(layout="rows"): 2D SDMA copies write [R, V] directly
              (x copied into its send region), no permute
   sdma2d_zc  the same with x already in the send region
+  auto       GroupCoordinator.all_to_all(x, 0, -1) as a caller gets it: allgather,
+             sdma2d or cu by size (cu above is the same call with the CU forced).
+             "auto path" is the eager call's; a graph takes the CU past 4 MiB/peer
 
 Every method is first compared bit for bit with rccl. Timing: --rounds calls
 back to back behind a pre-spin (the GPU time, not the host launch rate), the
@@ -66,6 +69,8 @@ PERF_ROWS = (6, 12, 48, 96, 192, 384, 768, 1536)
 CHECK_ROWS = (6, 96, 768)
 RACE_ROWS = 96
 RACE_ITERS = 8
+GRAPH_SDMA_ROWS = 24  # auto captures the 2D SDMA here, the CU at RACE_ROWS
+GROW_ROWS = 1536  # past the buffers CHECK_ROWS built: auto has to grow them
 METHODS = (
     "rccl",
     "allgather",
@@ -75,8 +80,9 @@ METHODS = (
     "sdma_zc",
     "sdma2d",
     "sdma2d_zc",
+    "auto",
 )
-GRAPHABLE = ("allgather", "cu", "cu_reg", "sdma", "sdma_zc", "sdma2d", "sdma2d_zc")
+GRAPHABLE = METHODS[1:]  # all but rccl
 
 
 def _free_port() -> int:
@@ -157,8 +163,14 @@ class Exchange:
         if method == "allgather":
             full = tp.all_gather(x, use_custom=True, dim=1)
             return full[self.rank * rows : (self.rank + 1) * rows].contiguous()
-        if method == "cu":
+        if method == "auto":
             return tp.all_to_all(x, 0, -1)
+        if method == "cu":
+            self.ca._a2a_algo = "cu"
+            try:
+                return tp.all_to_all(x, 0, -1)
+            finally:
+                self.ca._a2a_algo = "auto"
         if method == "cu_reg":
             buf = tp.all_to_all_buffer(x.shape, x.dtype, 0)
             return tp.all_to_all(buf, 0, -1, registered=True)
@@ -188,6 +200,14 @@ class Exchange:
         if method == "allgather":
             ok = self.ca is not None and self.ca.should_custom_ag(x)
             return "custom" if ok else "NCCL fallback"
+        if method == "auto":
+            chunk = x.numel() * x.element_size() // self.world
+            if self.world not in self.ca._A2A_AUTO_WORLD_SIZES:
+                return "cu"
+            if chunk <= self.ca._A2A_AG_MAX_BYTES:
+                return "allgather"
+            op = self.ca._sdma_a2a
+            return "sdma2d" if op is not None and chunk <= op.cap else "cu"
         return method
 
 
@@ -210,8 +230,11 @@ def _check(ex, rows):
     assert torch.equal(
         ex.tp.all_to_all(x, 0, 0), recv
     ), f"R={rows}: cu (gather 0) differs"
-    for op in (ex.sdma, ex.sdma2d):
+    for op in (ex.sdma, ex.sdma2d, ex.ca._sdma_a2a):
         assert op is None or not op.faulted, "an SDMA wait gave up"
+    # "auto" reaches the 2D SDMA wherever this MORI has it
+    if ex.sdma2d is not None and ex.world == 4 and rows >= 24:
+        assert ex.served("auto", x) == "sdma2d", f"R={rows}: auto is not on the SDMA"
 
 
 def _check_race(ex, rows=RACE_ROWS, iters=RACE_ITERS):
@@ -261,6 +284,20 @@ def _check_graph(ex, rows=RACE_ROWS):
             assert torch.equal(
                 out, ex.call("rccl", x, rows)
             ), f"graph {m}: gen {gen_i} differs"
+
+
+def _check_grow(ex):
+    """A graph captured on the 2D SDMA still replays right after a larger eager
+    call has made "auto" grow its buffers."""
+    x = ex.data(GRAPH_SDMA_ROWS, seed=400)
+    graph, out = _capture(ex, "auto", x, GRAPH_SDMA_ROWS)
+    _check(ex, GROW_ROWS)
+    x.copy_(ex.data(GRAPH_SDMA_ROWS, seed=401))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(
+        out, ex.call("rccl", x, GRAPH_SDMA_ROWS)
+    ), "graph auto: differs after the buffers grew"
 
 
 # ---- timing ----------------------------------------------------------------
@@ -337,7 +374,7 @@ def _worker(rank, world, port, args, results):
         and not tp.device_communicator.ca_comm.disabled
     )
     perf_rows = args.rows if args.perf else ()
-    max_rows = max((*CHECK_ROWS, RACE_ROWS, *perf_rows))
+    max_rows = max((*CHECK_ROWS, RACE_ROWS, GROW_ROWS, *perf_rows))
     ex = Exchange(tp, rank, world, max_rows, use_sdma=not args.no_sdma)
     if ex.sdma_err and rank == 0:
         logger.warning("SDMA all-to-all unavailable, not compared: %s", ex.sdma_err)
@@ -350,6 +387,8 @@ def _worker(rank, world, port, args, results):
             _check(ex, rows)
         _check_race(ex)
         _check_graph(ex)
+        _check_graph(ex, GRAPH_SDMA_ROWS)
+        _check_grow(ex)
     if perf_rows:
         results.put((rank, [_perf_rows(ex, r, args) for r in perf_rows]))
     torch.cuda.synchronize()
