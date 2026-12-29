@@ -123,6 +123,8 @@ def run_benchmark(args):
         mem = mem_read + mem_write
 
         flops = 4 * M * N + (M * N if add_residual else 0)
+        if args.gemma_norm:
+            flops += N  # 1 + weight
 
         ms = bencher.bench(_run)
 

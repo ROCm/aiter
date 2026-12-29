@@ -5,6 +5,7 @@
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._triton_kernels.common.rmsnorm import _inverse_rms
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _REPR_KEYS = ["N", "BLOCK_M", "BLOCK_N", "WARPS_N", "HAS_RES", "GEMMA"]
@@ -17,7 +18,7 @@ _gluon_fused_rms_tdm_kernel_repr = make_kernel_repr(
 @gluon.jit
 def _normalize(x, w, N: gl.constexpr, eps, GEMMA: gl.constexpr):
     # The sum of squares: in the wave, then across the WARPS_N waves of the row.
-    rstd = gl.rsqrt(gl.sum(x * x, axis=1) / N + eps)
+    rstd = _inverse_rms(x, N, eps, USE_RECIPROCAL=False)
     if GEMMA:
         w = w + 1.0
     return x * rstd[:, None] * w[None, :]
