@@ -126,7 +126,7 @@ def _gather(units, order):
 
 
 #: Experts a rank with predecoded rows: 48 / 96 (EP8 / EP4) and EP4's EPLB copies.
-_EP4_ROWS_EXPERTS = (48, *range(96, 113, 2))
+_EP4_ROWS_EXPERTS = (*range(48, 57, 2), *range(96, 113, 2))
 
 
 def _ep4_phase_rows(table, lu, nt, kt):

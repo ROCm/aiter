@@ -455,6 +455,7 @@ def make_megakernel(
         EP4_MAX_TOKENS,
         EP4_PREFILL_TOKENS,
         EP4_SLOTS_TOKENS,
+        EP8_EXPERTS,
     )
 
     EP4 = bool(ep4 and not SE)
@@ -464,6 +465,7 @@ def make_megakernel(
     # With EPLB copies only compact runs the EP4 protocol: the small-instance
     # slots protocol addresses 96 experts a rank.
     EP4_E = npes == 4 and E in EP4_EXPERTS
+    EP8_E = npes == 8 and E in EP8_EXPERTS
     if ep4 and (
         ep4 not in ("iod", "plain")
         or (
@@ -474,6 +476,7 @@ def make_megakernel(
                 (16, 5120, 2304, 384, 24, 6, 32),
             )
             and not (COMPACT and EP4_E and (H, I, K, EPR_PAD) == (5120, 2304, 6, 128))
+            and not (EP8_E and (H, I, K, EPR_PAD) == (5120, 2304, 6, 64))
         )
         or (npes == 16 and (not STREAM or TM != 128))
         or stage1_act != 1
@@ -502,20 +505,28 @@ def make_megakernel(
     # Aggregate slots atomics for DSV4.1. EP4's shorter M32 decode stays
     # on its existing path; the independent small-instance protocol above
     # owns the same send gates. The E=96 case has 24 experts per rank.
+    # M32 gains only without EPLB copies, whose spread routes leave one route
+    # per reservation.
     BATCH_RESERVE = (
         not COMPACT
         and not GROUP_RESERVE
         and not SE
         and (H, I, K, stage1_act) == (5120, 2304, 6, 1)
-        and (EP4_E or (npes, E) in ((2, 384), (4, 96), (8, 384)))
-        and (TM == 64 or (TM == 32 and npes in (2, 8)))
+        and (
+            (TM == 32 and (npes, E) in ((2, 384), (8, 384)))
+            or (
+                TM == 64
+                and (EP4_E or EP8_E or (npes, E) in ((2, 384), (4, 96), (16, 384)))
+            )
+        )
         and G == 512
     )
     # The 24-expert batched plan fits in one wave. Its narrow W1 tile
     # uses peer close with two 512-wide chunks per reducing wave. Select
     # this collectively from the tile, never from local IOD placement.
+    # (Not at EP16: its peer close would store 1024 flags a rank across nodes.)
     SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
-    NARROW_24 = BATCH_RESERVE and EPR == 24 and NT1 == 18
+    NARROW_24 = BATCH_RESERVE and (npes, EPR, NT1) == (4, 24, 18)
     if SLOT_DECODE and MT_CAP >= 1 << 15:
         raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
     if GROUP_RESERVE and (

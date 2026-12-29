@@ -67,7 +67,51 @@ def test_eplb_copies_keep_the_ep4_protocol(monkeypatch, experts):
     assert tile["tile_m"] == 128 and tile["ep4"] == "plain"
 
 
-@pytest.mark.parametrize("experts,world", [(376, 4), (456, 4), (448, 8)])
+@pytest.mark.parametrize("experts", [384, 400, 448])
+def test_ep8_eplb_copies_keep_the_helper_protocol(monkeypatch, experts):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    cfg = _config(16384, world=8, experts=experts)
+    out = mk.compact_variants(cfg)
+    assert out[-1][1] == 8 * 16384  # placed weights have no staged fallback
+    assert out[-1][2]["ep4"] == "plain" and "ep4" not in out[-2][2]
+    assert out[-1][0] == 8 * (896 if experts == 384 else 1280)
+
+
+def test_ep8_copies_the_placement_refuses_keep_the_generic_path(monkeypatch):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    assert mk._dsv_stream(_config(16384, world=8, experts=416))
+    cfg = _config(16384, world=8, experts=400)  # 50 a rank
+    assert not mk._dsv_stream(cfg)
+    assert all("ep4" not in v[2] for v in mk.compact_variants(cfg))
+
+
+@pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize(
+    "world,experts,steps",
+    [
+        (8, 384, [(48, 16), (128, 32), (384, 64), (448, 64)]),
+        (8, 448, [(64, 16), (192, 32), (384, 64), (512, 64)]),
+        (16, 384, None),
+    ],
+)
+def test_ep8_ep16_slots_steps(monkeypatch, placed, world, experts, steps):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    if placed:
+        monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    steps = steps or [(96 if placed else 128, 32), (256, 64)]
+    out = mk.slots_variants(_config(16384, world=world, experts=experts))
+    assert [(hi // world, tile["tile_m"]) for _, hi, tile in out] == steps
+    for _, hi, tile in out:
+        # Weights stream to 384 tokens a rank whatever the copies.
+        assert ("weight_th" in tile) == (hi <= 384 * world)
+        assert ("ep4" in tile) == (world == 8 and experts == 384 and hi == 48 * 8)
+
+
+@pytest.mark.parametrize("experts,world", [(376, 4), (456, 4), (392, 8), (464, 8)])
 def test_other_expert_counts_keep_the_generic_protocol(monkeypatch, experts, world):
     monkeypatch.setenv("AITER_MEGAKERNEL", "1")
     monkeypatch.setenv("AITER_MOE_LOC", "0")
@@ -88,7 +132,7 @@ def test_placed_slots_end_where_compact_wins(monkeypatch, experts):
     assert lo == 4 * 704 and tile["tile_m"] == 128 and tile["ep4"] == "iod"
 
 
-@pytest.mark.parametrize("experts", [96, 98, 100, 112])
+@pytest.mark.parametrize("experts", [48, 50, 56, 96, 98, 100, 112])
 @pytest.mark.parametrize("nt,kt", [(9, 40), (10, 18)])
 def test_predecoded_rows_address_every_granule(experts, nt, kt):
     """The rows' short masks and 16-bit origins give the stock table's address."""

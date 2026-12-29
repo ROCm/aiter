@@ -58,6 +58,9 @@ the projected peak of the pair drops by at least 16 tiles. A placement
 mismatch vetoes that move. The helper keeps its original route and return
 indices and waits for both projections' weights, scales and placement data.
 This is per-launch work redistribution, not a persistent expert remapping.
+EP8 runs the same helper protocol on its long steps, with up to 64 EPLB
+copies in steps of 16 (of 32 with IOD-placed weights, whose placement needs a
+multiple of four experts a rank).
 
 Forward progress: dispatch waits only on the peers' tallies (compact);
 the plan waits only on dispatch. Helper copies use producers with no
