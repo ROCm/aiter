@@ -1614,10 +1614,7 @@ def test_flydsl_fmha_gfx11_rejects_gqa_head_ratio():
         flydsl_flash_attn_func(q, kv, kv.clone())
 
 
-# gfx11 varlen: packed THD + cu_seqlens through flydsl_flash_attn_varlen_func (an
-# explicit entry point; the flydsl_flash_attn_varlen_fwd hook stays None on gfx11), the
-# same kernel built with varlen=True. Lengths include the Qwen3.5 ViT call shapes
-# (16 heads, head_dim 64: 1-16 images of 208-2880 tokens).
+# gfx11 packed THD varlen attention, including Qwen3.5 ViT shapes.
 
 
 def _cu_seqlens(lens):
@@ -1658,24 +1655,18 @@ def _check_varlen_gfx11(out, lse, q, k, v, lens_q, lens_k, causal, scale):
     assert out.shape == q.shape and out.dtype == q.dtype
     assert not torch.isnan(out).any()
     ref_out, ref_lse = _varlen_ref_fp32(q, k, v, lens_q, lens_k, causal, scale)
-    tol = 1e-2 if q.dtype == torch.bfloat16 else 2e-3
-    q0 = 0
-    for b, lq in enumerate(lens_q):
-        if lq == 0:
-            continue
-        for h in (0, q.shape[1] - 1):
-            got = out[q0 : q0 + lq, h].float()
-            ref = ref_out[q0 : q0 + lq, h]
-            if ref.norm() == 0:
-                assert got.abs().max().item() == 0, f"(b={b}, h={h}) out not 0"
-            else:
-                rel = ((got - ref).norm() / ref.norm()).item()
-                assert rel < tol, f"(b={b}, h={h}) rel_err={rel:.3e} >= {tol}"
-        q0 += lq
+    tol = 1e-2 if q.dtype == torch.bfloat16 else 5e-3
+    err = checkAllclose(
+        ref_out, out.float(), rtol=tol, atol=tol, tol_err_ratio=0, msg="gfx11 varlen"
+    )
+    assert err == 0, f"{err:.2%} of elements outside {tol}"
+    # No key is visible in the leading rows of some causal chunks.
+    masked = torch.isneginf(ref_lse)
+    assert torch.count_nonzero(out.transpose(0, 1)[masked]) == 0
     if lse is not None:
         assert lse.shape == (q.shape[1], q.shape[0]) and lse.dtype == torch.float32
         finite = torch.isfinite(ref_lse)
-        assert torch.equal(torch.isinf(lse), ~finite)
+        assert torch.equal(torch.isneginf(lse), masked)
         err = (lse[finite] - ref_lse[finite]).abs().max().item() if finite.any() else 0
         assert err < 1e-3, f"max |lse - ref| = {err:.2e}"
 
@@ -1699,13 +1690,31 @@ def _make_varlen_qkv(lens_q, lens_k, num_heads, num_kv_heads, head_dim, dtype):
     "lens_q,lens_k,num_heads,num_kv_heads,head_dim,causal,dtype_str",
     [
         ([572] * 8, [572] * 8, 16, 16, 64, False, "bf16"),  # 192-row tile
-        ([208], [208], 16, 16, 64, False, "bf16"),  # 256-row tile
+        ([208], [208], 16, 16, 64, False, "bf16"),  # 128-row tile
+        ([900], [900], 16, 16, 64, False, "bf16"),  # 192 rows, 64 keys
+        ([1000], [1000], 16, 16, 64, False, "bf16"),  # 256 rows, 64 keys
+        ([924], [924], 16, 16, 72, False, "bf16"),
+        ([1156], [1156], 16, 16, 72, False, "bf16"),
+        ([4096], [4096], 12, 12, 128, False, "bf16"),  # grouped heads on gfx1151
+        ([128], [1024], 8, 2, 128, True, "bf16"),  # prefetched V operands
+        ([1000], [1000], 8, 8, 128, True, "bf16"),
+        ([512] * 6, [512] * 6, 16, 16, 64, False, "bf16"),
+        ([600] * 3, [600] * 3, 16, 16, 64, False, "bf16"),
+        ([208], [208], 16, 16, 72, False, "bf16"),
+        ([512], [512], 16, 16, 72, False, "bf16"),
+        ([1100] * 6, [1100] * 6, 16, 16, 72, False, "bf16"),
+        ([512], [4096], 8, 2, 128, True, "bf16"),  # 256-row causal chunk
+        ([300, 20], [50, 0], 4, 1, 64, True, "bf16"),  # MQA, fully masked blocks
         ([432, 1080, 2880], [432, 1080, 2880], 16, 16, 64, False, "bf16"),  # 128
         ([572] * 8 + [952] * 8, [572] * 8 + [952] * 8, 16, 16, 64, False, "bf16"),
         ([100, 200, 7], [300, 50, 1], 4, 4, 64, False, "bf16"),  # cross lengths
         ([129, 1000, 64], [129, 1000, 64], 8, 8, 128, True, "bf16"),
         ([512], [2048], 8, 2, 256, True, "bf16"),  # chunked prefill over a prefix
-        ([4] * 32, [2048] * 32, 8, 2, 128, True, "bf16"),  # speculative decode
+        # Speculative decode across the gfx1151 batch ranges.
+        ([4], [2048], 8, 2, 128, True, "bf16"),
+        ([4] * 4, [2048] * 4, 8, 2, 128, True, "bf16"),
+        ([4] * 24, [2048] * 24, 8, 2, 128, True, "bf16"),
+        ([4] * 32, [2048] * 32, 8, 2, 128, True, "bf16"),
         ([1300, 600, 1], [1300, 2000, 900], 16, 16, 64, True, "bf16"),  # mixed
         ([64, 100], [32, 100], 4, 4, 64, True, "f16"),  # fewer keys: rows with none
         ([100, 257, 1000], [100, 257, 1000], 8, 2, 128, False, "f16"),  # GQA
@@ -1726,10 +1735,37 @@ def test_flydsl_fmha_gfx11_varlen(
     scale = 1.0 / math.sqrt(head_dim)
     _check_varlen_gfx11(out, lse, q, k, v, lens_q, lens_k, causal, scale)
     # The LSE build writes the same output as the plain one.
-    plain = flydsl_flash_attn_varlen_func(
-        q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), causal=causal
+    plain = torch.full_like(q, float("nan"))
+    assert (
+        flydsl_flash_attn_varlen_func(
+            q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), causal=causal, out=plain
+        )
+        is plain
     )
     assert torch.equal(out, plain)
+
+
+@_gfx11_only
+@pytest.mark.parametrize(
+    "batch,length,dim",
+    [
+        (1, 264, 64),
+        (6, 288, 64),
+        (1, 512, 64),
+        (1, 513, 64),
+        (1, 768, 64),
+        (1, 400, 72),
+        (1, 768, 72),
+        (6, 960, 72),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_flydsl_fmha_gfx11_varlen_uniform(batch, length, dim, dtype):
+    lens = [length] * batch
+    q, k, v = _make_varlen_qkv(lens, lens, 16, 16, dim, dtype)
+    cu = _cu_seqlens(lens)
+    out = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, length, length)
+    _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 1 / math.sqrt(dim))
 
 
 @_gfx11_only
@@ -1759,7 +1795,7 @@ def test_flydsl_fmha_gfx11_varlen_packed_qkv():
         sum(lens), 3, 8, 64, generator=g, dtype=torch.bfloat16, device="cuda"
     )
     q, k, v = qkv.unbind(1)
-    assert all(flydsl_fmha_gfx11._gfx11_thd_direct(t) for t in (q, k, v))
+    assert all(flydsl_fmha_gfx11._gfx11_direct(t) for t in (q, k, v))
     cu = _cu_seqlens(lens)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -1776,27 +1812,56 @@ def test_flydsl_fmha_gfx11_varlen_out(contiguous):
     lens = [100, 300]
     q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
     cu = _cu_seqlens(lens)
-    out = torch.empty(sum(lens), 4, 64, dtype=torch.bfloat16, device="cuda")
+    storage = q.new_full((sum(lens) + 128, 4, 64), float("nan"))
+    out = storage[: sum(lens)]
     if not contiguous:
-        out = torch.empty(
-            4, sum(lens), 64, dtype=torch.bfloat16, device="cuda"
-        ).transpose(0, 1)
-    res = flydsl_flash_attn_varlen_func(q, k, v, cu, cu, 300, 300, out=out)
+        out = out.view(4, sum(lens), 64).transpose(0, 1)
+        # A strided head dimension forces a copy. A loose bound adds idle blocks.
+        q, k, v = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (q, k, v))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = flydsl_flash_attn_varlen_func(
+            q, k, v, cu, cu, 512, 512, out=out, softmax_scale=0.05
+        )
+    copied = any("copies Q/K/V or out" in str(w.message) for w in caught)
+    assert copied == (not contiguous)
+    if copied:
+        assert (
+            next(w.filename for w in caught if "copies Q/K/V" in str(w.message))
+            == __file__
+        )
     assert res is out
-    _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 1.0 / 8.0)
+    assert torch.isnan(storage[sum(lens) :]).all()
+    _check_varlen_gfx11(out, None, q, k, v, lens, lens, False, 0.05)
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_varlen_hook_stays_none():
-    """aiter's generic flash_attn_varlen_func asks flydsl_flash_attn_varlen_fwd
-    first; on gfx11 it keeps returning None, so that path is unchanged and the
-    FlyDSL kernel runs only through the explicit op."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_flydsl_fmha_gfx11_varlen_hook(dtype, causal, return_lse):
+    """The generic hook must decline even inputs the explicit API supports."""
     lens = [64, 128]
-    q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
+    q, k, v = _make_varlen_qkv(lens, lens, 4, 2, 64, dtype)
     cu = _cu_seqlens(lens)
-    fwd = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd
-    assert fwd(q, k, v, cu, cu, 128, 128) is None
-    assert fwd(q, k, v, cu, cu, 128, 128, causal=True) is None
+    result = flydsl_fmha_kernels.flydsl_flash_attn_varlen_fwd(
+        q, k, v, cu, cu, 128, 128, causal=causal, return_lse=return_lse
+    )
+    assert result is None
+
+
+@_gfx11_only
+@pytest.mark.parametrize(
+    "batch,h,g", [(1, 8, 2), (2, 8, 8), (3, 8, 2), (6, 16, 4), (11, 8, 2), (16, 16, 8)]
+)
+def test_flydsl_fmha_gfx11_decode_tiles(batch, h, g):
+    # The short-query tiles are selected only without LSE.
+    nq, nk = [4] * batch, [2048] * batch
+    q, k, v = _make_varlen_qkv(nq, nk, h, g, 64, torch.bfloat16)
+    out = flydsl_flash_attn_varlen_func(
+        q, k, v, _cu_seqlens(nq), _cu_seqlens(nk), 4, 2048, causal=True
+    )
+    _check_varlen_gfx11(out, None, q, k, v, nq, nk, True, 1.0 / 8.0)
 
 
 @_gfx11_only
@@ -1829,101 +1894,233 @@ def test_flydsl_fmha_gfx11_varlen_rejects():
 @_gfx11_only
 @pytest.mark.parametrize("causal", [False, True])
 def test_flydsl_fmha_gfx11_varlen_softmax_scale_floor(causal):
-    """The varlen kernel masks causal / tail keys at -1e30 in raw score units
-    too: at the smallest accepted scale they still get no probability (q = k =
-    0 and one constant v per sequence: every row is its sequence's constant),
-    and a smaller scale is rejected."""
+    """With zero scores, the output is the mean of the visible token indices."""
     floor = flydsl_fmha_gfx11._MIN_SOFTMAX_SCALE
     lens = [5, 33, 100]
     q = torch.zeros(sum(lens), 1, 64, dtype=torch.bfloat16, device="cuda")
-    v = torch.cat(
-        [
-            torch.full((n, 1, 64), 1.0 + i, dtype=torch.bfloat16, device="cuda")
-            for i, n in enumerate(lens)
-        ]
+    positions = [torch.arange(n, device=q.device, dtype=q.dtype) for n in lens]
+    v = torch.cat(positions)[:, None, None].expand_as(q).contiguous()
+    expected = torch.cat(
+        [p / 2 if causal else p.mean().expand_as(p) for p in positions]
     )
     cu = _cu_seqlens(lens)
     for scale in (1e-3, floor):
         out = flydsl_flash_attn_varlen_func(
             q, q, v, cu, cu.clone(), 100, 100, softmax_scale=scale, causal=causal
         )
-        assert torch.allclose(
-            out, v, rtol=0, atol=1e-2
-        ), f"scale {scale}: max abs err {(out.float() - v.float()).abs().max().item()}"
+        assert torch.equal(out, expected[:, None, None].expand_as(out))
     with pytest.raises(ValueError, match="softmax_scale must be at least"):
         flydsl_flash_attn_varlen_func(
             q, q, v, cu, cu.clone(), 100, 100, softmax_scale=floor / 100, causal=causal
         )
 
 
+@_gfx11_only
+@pytest.mark.parametrize("fused", [False, True])
+def test_flydsl_fmha_gfx11_varlen_replay(monkeypatch, fused):
+    """The exact call and coupled variants must agree on the packed layout."""
+    from aiter.aot.flydsl import call_replay, call_signature, call_warm_up
+
+    cu = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
+    qkv = torch.empty((8, 3 * 16 * 64), dtype=torch.float16, device="cuda")
+    if fused:
+        name = "flydsl_flash_attn_varlen_qkv_rope_fwd"
+        cos = qkv.new_empty((8, 32))
+        args = {
+            "qkv": qkv,
+            "num_heads": 16,
+            "cos": cos,
+            "sin": cos,
+            "cu_seqlens": cu,
+            "max_seqlen": 8,
+        }
+    else:
+        name = "flydsl_flash_attn_varlen_func"
+        q, k, v = qkv.view(8, 3, 16, 64).unbind(1)
+        args = {
+            "q": q,
+            "k": k,
+            "v": v,
+            "cu_seqlens_q": cu,
+            "cu_seqlens_k": cu,
+            "max_seqlen_q": 8,
+            "max_seqlen_k": 8,
+            "causal": False,
+            "arch": "gfx1151",
+        }
+
+    entry = call_warm_up.ENTRIES[name]
+    signature = call_signature.capture(name, entry, args, (), 4096)
+    assert signature.m is None
+    variants = call_signature.resolve(entry.variants)
+    seen = []
+    monkeypatch.setitem(call_warm_up._wrapped, name, lambda **kw: seen.append(kw))
+    calls = tuple(variants(signature, "gfx1151", 40))
+    monkeypatch.setattr(call_replay, "_VARIANTS", calls)
+    with torch._subclasses.fake_tensor.FakeTensorMode():
+        call_replay._run(signature, None)
+        for index in range(len(calls)):
+            call_replay._run(signature, index)
+    key = "qkv" if fused else "q"
+    assert seen[0][key].shape == args[key].shape
+    assert any(row[key].shape[0] != 8 for row in seen[1:])
+    for row in seen:
+        assert row[key].stride() == args[key].stride()
+        assert row[key].dtype == args[key].dtype
+        if fused:
+            assert row["cos"].shape[0] == row["sin"].shape[0] == row[key].shape[0]
+        else:
+            batch = row["cu_seqlens_k"].numel() - 1
+            assert row["k"].shape[0] == row["v"].shape[0] == batch * row["max_seqlen_k"]
+
+
+@pytest.mark.parametrize(
+    "h,g,d,causal,dtype,boundaries",
+    [
+        (8, 2, 64, True, "bf16", [(b, 4, 2048) for b in (1, 2, 8, 9, 11, 15, 16)]),
+        (16, 4, 64, True, "f16", [(6, 4, 1535), (6, 4, 1536), (12, 4, 4096)]),
+        (16, 16, 64, True, "bf16", [(b, 1, 1024) for b in (1, 3, 4, 9)]),
+        (8, 2, 128, True, "bf16", [(3, 128, 1024), (1, 1000, 1000), (8, 4, 2048)]),
+        (16, 16, 64, False, "bf16", [(6, 512, 512), (3, 600, 600), (1, 264, 264)]),
+        (16, 16, 72, False, "bf16", [(1, 208, 208), (1, 512, 512), (6, 1100, 1100)]),
+        (16, 16, 64, None, "f16", [(1, 1400, 1400)]),
+        (16, 16, 64, None, "bf16", [(1, n, n) for n in (1376, 1424, 1568)]),
+    ],
+)
+def test_gfx1151_varlen_replay_tiles(monkeypatch, h, g, d, causal, dtype, boundaries):
+    _check_varlen_replay_tiles(
+        monkeypatch, "gfx1151", 40, h, g, d, causal, dtype, boundaries
+    )
+
+
+def test_gfx1100_varlen_replay_tiles(monkeypatch):
+    # H32 crosses the 512-block threshold between batches 1 and 2.
+    _check_varlen_replay_tiles(
+        monkeypatch,
+        "gfx1100",
+        96,
+        32,
+        8,
+        128,
+        False,
+        "bf16",
+        [(1, 4096, 4096), (1, 4096, 4097), (2, 4096, 4097)],
+    )
+
+
+def _check_varlen_replay_tiles(
+    monkeypatch, arch, cu_num, h, g, d, causal, dtype, boundaries
+):
+    """Compare actual kernel requests at boundary shapes with the replay set."""
+    from aiter.aot.flydsl import call_signature, call_warm_up
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl.kernels.fmha_gfx1100 import varlen_replay
+
+    ops = flydsl_fmha_kernels._gfx11_varlen_ops()
+    requests = set()
+
+    def record(**kwargs):
+        requests.add(frozenset(kwargs.items()))
+
+    monkeypatch.setattr(ops._get_varlen_kernel_gfx11, "lazy", record)
+    monkeypatch.setattr(ops, "launch_varlen", lambda *args, **kwargs: None)
+    with dry_run(arch, cu_num, python_ops=True), torch.inference_mode():
+        cu = torch.empty(2, dtype=torch.int32, device="cuda")
+        dt = torch.bfloat16 if dtype == "bf16" else torch.float16
+        q = torch.empty((8, h, d), dtype=dt, device="cuda")
+        if causal is None:
+            name = "flydsl_flash_attn_varlen_qkv_rope_fwd"
+            table = q.new_empty((8, d // 2))
+            args = {
+                "qkv": q.new_empty((8, 3 * h * d)),
+                "num_heads": h,
+                "cos": table,
+                "sin": table,
+                "cu_seqlens": cu,
+                "max_seqlen": 8,
+            }
+        else:
+            name = "flydsl_flash_attn_varlen_func"
+            kv = q.new_empty((8, g, d))
+            args = {
+                "q": q,
+                "k": kv,
+                "v": kv,
+                "cu_seqlens_q": cu,
+                "cu_seqlens_k": cu,
+                "max_seqlen_q": 8,
+                "max_seqlen_k": 8,
+                "causal": causal,
+                "arch": arch,
+            }
+        entry = call_warm_up.ENTRIES[name]
+        signature = call_signature.capture(name, entry, args, (), 4096)
+        for call in call_signature.resolve(entry.variants)(signature, arch, cu_num):
+            call()
+        replayed = requests.copy()
+        for batch, nq, nk in boundaries:
+            requests.clear()
+            varlen_replay._run(signature, batch, nq, nk, batch * nq)
+            assert requests and requests <= replayed, (
+                batch,
+                nq,
+                nk,
+                requests - replayed,
+            )
+
+
+def test_gfx1151_varlen_launch_requires_buffers():
+    from aiter.ops.flydsl.kernels.fmha_gfx1100.flash_attn_varlen_func_gfx11 import (
+        launch_varlen,
+    )
+
+    # Fail before converting any tensor to a pointer.
+    args = (None,) * 9
+    with pytest.raises(ValueError, match="LSE"):
+        launch_varlen(*args, return_lse=True, rope=None)
+    for cos, sin in ((None, object()), (object(), None)):
+        with pytest.raises(ValueError, match="cos and sin"):
+            launch_varlen(*args, return_lse=False, rope="f16", cos=cos, sin=sin)
+
+
 def test_flydsl_fmha_gfx11_varlen_config():
-    """Non-causal, head_dim 64: 128-row blocks with 2-key transpose writes and
-    32 keys at 193-511 tokens, 64 keys at 640-767 and from 1024; the first
-    rule's padding-least tile elsewhere. Causal: 128-row blocks; keys and
-    transpose width by head_dim, 64 keys for a chunk over a longer prefix, 256
-    rows for long chunks and long prefills."""
+    """ViT bands for D <= 64 and D = 72, dense fallback and causal tiles."""
     config = flydsl_fmha_gfx11._gfx11_varlen_config
-    # ViT (16 heads, head_dim 64), from 1024 tokens and at 640-767: 128 / 64
-    assert config("gfx1151", 2880, 2880, 16, 64, 1, False) == (8, 64, None, 2)
-    assert config("gfx1151", 2880, 2880, 16, 64, 5, False) == (8, 64, None, 2)
-    assert config("gfx1151", 1156, 1156, 16, 64, 3, False) == (8, 64, None, 2)
-    assert config("gfx1151", 700, 700, 16, 64, 3, False) == (8, 64, None, 2)
-    # 193-511 tokens: 128 rows / 32 keys, except 256-383 with over four sequences
-    assert config("gfx1151", 208, 208, 16, 64, 1, False) == (8, 32, None, 2)
-    assert config("gfx1151", 224, 224, 16, 64, 6, False) == (8, 32, None, 2)
-    assert config("gfx1151", 288, 288, 16, 64, 3, False) == (8, 32, None, 2)
-    assert config("gfx1151", 288, 288, 16, 64, 6, False) == (12, 32, None, 2)
-    assert config("gfx1151", 432, 432, 16, 64, 1, False) == (8, 32, None, 2)
-    # the first rule: 160 -> 1 x 192 rows; 572 -> 3 x 192; 988 -> 4 x 256
-    assert config("gfx1151", 160, 160, 16, 64, 3, False) == (12, 32, None, 2)
-    assert config("gfx1151", 192, 192, 16, 64, 3, False) == (12, 32, None, 2)
-    assert config("gfx1151", 572, 572, 16, 64, 3, False) == (12, 64, None, 4)
-    assert config("gfx1151", 572, 572, 16, 64, 8, False) == (12, 32, None, 2)
-    assert config("gfx1151", 952, 952, 16, 64, 16, False) == (12, 32, None, 2)
-    assert config("gfx1151", 988, 988, 16, 64, 8, False) == (16, 32, None, 2)
-    assert config("gfx1151", 924, 924, 16, 64, 3, False) == (12, 64, None, 4)
-    assert config("gfx1151", 840, 840, 16, 64, 1, False) == (8, 64, None, 4)
-    # head_dim 72 ViT: 192 rows where head_dim 64 took 128, 64 keys from 512
-    assert config("gfx1151", 160, 160, 16, 72, 3, False) == (12, 32, None, 2)
-    assert config("gfx1151", 288, 288, 16, 72, 3, False) == (8, 32, None, 2)
-    assert config("gfx1151", 432, 432, 16, 72, 1, False) == (16, 32, None, 2)
-    assert config("gfx1151", 572, 572, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 572, 572, 16, 72, 8, False) == (12, 32, None, 2)
-    assert config("gfx1151", 700, 700, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 700, 700, 16, 72, 6, False) == (16, 32, None, 2)
-    assert config("gfx1151", 924, 924, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 924, 924, 16, 72, 6, False) == (16, 32, None, 2)
-    assert config("gfx1151", 1156, 1156, 16, 72, 3, False) == (16, 64, None, 2)
-    assert config("gfx1151", 1156, 1156, 16, 72, 6, False) == (16, 32, None, 2)
-    assert config("gfx1151", 1100, 1100, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 1440, 1440, 16, 72, 6, False) == (12, 64, None, 2)
-    assert config("gfx1151", 1728, 1728, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 1728, 1728, 16, 72, 6, False) == (12, 64, None, 2)
-    assert config("gfx1151", 2880, 2880, 16, 72, 3, False) == (12, 64, None, 2)
-    assert config("gfx1151", 8160, 8160, 16, 72, 3, False) == (16, 64, None, 2)
-    # head_dim 80 is not measured: the batched rule
-    assert config("gfx1151", 1000, 1000, 16, 80, 3, False) == (16, 32, None, 2)
-    # larger head dims keep the batched rule
-    assert config("gfx1151", 1000, 1000, 8, 128, 1, False) == (16, 32, None, 2)
-    assert config("gfx1151", 4096, 4096, 12, 128, 1, False) == (32, 32, 6, 2)
-    # causal, head_dim 64 (Qwen2-0.5B class): one config
-    assert config("gfx1151", 512, 512, 14, 64, 1, True) == (8, 64, None, 2)
-    assert config("gfx1151", 4, 2048, 14, 64, 32, True) == (8, 64, None, 2)
-    # causal, head_dim 128: prefill, speculative decode, short and long chunks
-    assert config("gfx1151", 2048, 2048, 32, 128, 1, True) == (8, 32, None, 2)
-    assert config("gfx1151", 2048, 2560, 32, 128, 1, True) == (8, 32, None, 2)
-    assert config("gfx1151", 4096, 4096, 16, 128, 1, True) == (8, 32, None, 2)
-    assert config("gfx1151", 8192, 8192, 32, 128, 1, True) == (16, 64, None, 8)
-    assert config("gfx1151", 4, 2048, 32, 128, 32, True) == (8, 64, None, 8)
-    assert config("gfx1151", 8, 4096, 32, 128, 8, True) == (8, 64, None, 8)
-    assert config("gfx1151", 512, 2048, 16, 128, 1, True) == (8, 64, None, 8)
-    assert config("gfx1151", 1024, 2048, 16, 128, 3, True) == (8, 64, None, 8)
-    assert config("gfx1151", 512, 4096, 32, 128, 4, True) == (16, 64, None, 8)
-    assert config("gfx1151", 1024, 4096, 32, 128, 1, True) == (16, 64, None, 8)
-    assert config("gfx1151", 2048, 8192, 16, 128, 1, True) == (16, 64, None, 8)
-    # causal, head_dim 256 (Qwen3.5 decoder): 64 keys do not fit the LDS
-    assert config("gfx1151", 1280, 1280, 8, 256, 1, True) == (8, 32, None, 8)
-    assert config("gfx1151", 2048, 8192, 8, 256, 1, True) == (8, 32, None, 8)
+    # Check transitions, including the batch split at four sequences.
+    for length, batch, dim, waves, keys in (
+        (192, 4, 64, 12, 32),
+        (193, 4, 64, 8, 32),
+        (288, 4, 64, 8, 32),
+        (288, 5, 64, 12, 32),
+        (511, 4, 64, 8, 32),
+        (512, 4, 64, 16, 64),
+        (512, 5, 64, 16, 32),
+        (640, 5, 64, 8, 64),
+        (384, 4, 72, 12, 32),
+        (640, 5, 72, 16, 32),
+        (1280, 5, 72, 12, 64),
+    ):
+        tile = config("gfx1151", length, length, 16, dim, batch, False)
+        assert tile[:2] == (waves, keys)
+
+    # Check both sides of every ViT band without pinning the measured tiles.
+    op = flydsl_fmha_gfx11
+    for dim, bands in ((64, op._VIT_D64), (72, op._VIT_D72)):
+        for limit, _, _ in bands:
+            if limit is None:
+                continue
+            for length in (limit, limit + 1):
+                for batch in (4, 5):
+                    _, keys, _, rows = config(
+                        "gfx1151", length, length, 16, dim, batch, False
+                    )
+                    assert keys % rows == 0
+                    assert op.lds_bytes(dim, keys, False) <= op.LDS_LIMIT_BYTES
+
+    assert config("gfx1151", 4096, 4096, 12, 128, 1, False)[2] == 6
+    assert config("gfx1151", 511, 4096, 8, 128, 1, True)[0] == 8
+    assert config("gfx1151", 512, 4096, 8, 128, 1, True)[0] == 16
+    assert config("gfx1151", 2048, 8192, 8, 256, 1, True)[1] == 32
 
 
 # gfx11 vision attention from the packed qkv projection, RoPE in the kernel
@@ -1953,33 +2150,36 @@ def _rope_inputs(lens, num_heads, head_dim, dtype, cs_dtype, layout):
     return x, qkv, cos, sin
 
 
-def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
-    """fp32 NeoX RoPE on q and k, then fp32 attention per sequence: [T, H, D]."""
-    total = x.shape[0]
-    q, k, v = x.float().view(total, 3, num_heads, head_dim).unbind(1)
+def _check_rope_gfx11(out, x, cos, sin, lens, num_heads, head_dim, scale):
+    """Round the FP32 NeoX rotation once, then compare every output element."""
+    q, k, v = x.view(x.shape[0], 3, num_heads, head_dim).unbind(1)
     c, s = cos.float()[:, None], sin.float()[:, None]
-    half = head_dim // 2
 
-    def rot(t):
-        t1, t2 = t[..., :half], t[..., half:]
-        return torch.cat((t1 * c - t2 * s, t2 * c + t1 * s), dim=-1)
+    def rotate(t):
+        lo, hi = t.float().chunk(2, dim=-1)
+        return torch.cat((lo * c - hi * s, hi * c + lo * s), dim=-1).to(t.dtype)
 
-    q, k = rot(q), rot(k)
-    outs, t0 = [], 0
+    q, k = rotate(q), rotate(k)
+    start = 0
     for n in lens:
-        qi, ki, vi = (t[t0 : t0 + n].transpose(0, 1) for t in (q, k, v))
-        t0 += n
-        if n == 0:
-            continue
-        p = torch.softmax((qi @ ki.transpose(1, 2)) / math.sqrt(head_dim), dim=-1)
-        outs.append((p @ vi).transpose(0, 1))
-    return torch.cat(outs)
+        if n:
+            end = start + n
+            _check_gfx11(
+                out[start:end][None],
+                q[start:end][None],
+                k[start:end][None],
+                v[start:end][None],
+                False,
+                scale,
+            )
+            start = end
 
 
 @_gfx11_only
 @pytest.mark.parametrize(
     "lens,num_heads,head_dim,dtype_str,cs_dtype_str,layout",
     [
+        ([3100], 4, 64, "bf16", "bf16", "s_w"),  # 256-row tile
         ([2400] * 3, 16, 64, "bf16", "bf16", "s_1_w"),  # vLLM's qkv as given
         ([480] * 3 + [8160] * 3, 16, 64, "bf16", "bf16", "s_1_w"),  # 512-row tile
         ([576] * 6, 16, 64, "bf16", "bf16", "s_w"),  # 192-row tile
@@ -1987,14 +2187,26 @@ def _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim):
         ([208], 16, 64, "bf16", "f32", "s_w"),  # fp32 tables
         ([600, 1024], 16, 80, "bf16", "bf16", "s_w"),  # Qwen2.5-VL head_dim
         ([500, 700], 8, 64, "f16", "f32", "s_w"),
+        ([512], 16, 64, "f16", "f16", "s_1_w"),
+        ([840], 16, 64, "f16", "f16", "s_w"),
+        ([1280], 16, 64, "f16", "f16", "s_3_h_d"),
+        ([1400], 16, 64, "f16", "f16", "s_w"),
+        ([1376], 16, 64, "bf16", "bf16", "s_w"),
+        ([1424], 16, 64, "bf16", "bf16", "s_w"),
+        ([1568], 16, 64, "bf16", "bf16", "s_w"),
+        ([500, 700], 8, 64, "f16", "f16", "s_1_w"),
+        ([264, 0, 17], 16, 80, "bf16", "f16", "s_3_h_d"),
         ([100, 0, 50], 4, 64, "bf16", "bf16", "s_w"),  # empty sequence
+        ([128] * 4, 4, 256, "bf16", "bf16", "s_w"),  # 64 keys exceed LDS
     ],
 )
 def test_flydsl_fmha_gfx11_varlen_qkv_rope(
     lens, num_heads, head_dim, dtype_str, cs_dtype_str, layout
 ):
     dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float16
-    cs_dtype = torch.bfloat16 if cs_dtype_str == "bf16" else torch.float32
+    cs_dtype = {"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32}[
+        cs_dtype_str
+    ]
     x, qkv, cos, sin = _rope_inputs(lens, num_heads, head_dim, dtype, cs_dtype, layout)
     cu = _cu_seqlens(lens)
     out = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
@@ -2002,11 +2214,9 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope(
     )
     assert out is not None, "gfx11 rope path did not take the call"
     assert out.shape == (sum(lens), num_heads, head_dim) and out.dtype == dtype
-    assert not torch.isnan(out).any()
-    ref = _rope_ref_fp32(x, cos, sin, lens, num_heads, head_dim)
-    rel = ((out.float() - ref).norm() / ref.norm()).item()
-    tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
-    assert rel < tol, f"rel_err={rel:.3e} >= {tol}"
+    _check_rope_gfx11(
+        out, x, cos, sin, lens, num_heads, head_dim, 1 / math.sqrt(head_dim)
+    )
 
 
 @_gfx11_only
@@ -2031,21 +2241,27 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_matches_unfused():
     fused = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
         qkv, heads, cos, sin, cu, max(lens)
     )
-    assert (fused.float() - unfused.float()).abs().max().item() < 2e-2
+    assert (fused.float() - unfused.float()).abs().max().item() < 8e-3
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_varlen_qkv_rope_out():
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_flydsl_fmha_gfx11_varlen_qkv_rope_out(contiguous):
     lens = [100, 300]
     x, qkv, cos, sin = _rope_inputs(lens, 4, 64, torch.bfloat16, torch.bfloat16, "s_w")
     cu = _cu_seqlens(lens)
-    out = torch.empty(sum(lens), 4, 64, dtype=torch.bfloat16, device="cuda")
+    storage = x.new_full((sum(lens) + 128, 4, 64), float("nan"))
+    out = storage[: sum(lens)]
+    if not contiguous:
+        out = out.view(4, sum(lens), 64).transpose(0, 1)
+        # Tables share a padded row, as in a packed rotary cache.
+        cos, sin = torch.cat((cos, sin), dim=1).chunk(2, dim=1)
     res = flydsl_fmha_kernels.flydsl_flash_attn_varlen_qkv_rope_fwd(
-        qkv, 4, cos, sin, cu, 300, out=out
+        qkv, 4, cos, sin, cu, 512, softmax_scale=0.05, out=out
     )
     assert res is out
-    ref = _rope_ref_fp32(x, cos, sin, lens, 4, 64)
-    assert ((out.float() - ref).norm() / ref.norm()).item() < 1e-2
+    assert torch.isnan(storage[sum(lens) :]).all()
+    _check_rope_gfx11(out, x, cos, sin, lens, 4, 64, 0.05)
 
 
 @_gfx11_only
@@ -2060,8 +2276,8 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_falls_through():
     alias = qkv.flatten()[: sum(lens) * 4 * 64].view(sum(lens), 4, 64)
     assert fwd(qkv, 4, cos, sin, cu, 128, out=alias) is None
     assert fwd(qkv[:1].expand_as(qkv), 4, cos, sin, cu, 128) is None
-    # At this batch size the 64-key tile needs 70,656 bytes of LDS.
-    _, wide, c, s = _rope_inputs(lens, 4, 256, torch.bfloat16, torch.bfloat16, "s_w")
+    # Even a single 32-key tile exceeds LDS at the next head size after 448.
+    _, wide, c, s = _rope_inputs(lens, 4, 464, torch.bfloat16, torch.bfloat16, "s_w")
     assert fwd(wide, 4, c, s, cu, 128) is None
     assert fwd(qkv, 4, cos, sin, cu.to(torch.int64), 128) is None
     assert (
@@ -2086,22 +2302,18 @@ def test_flydsl_fmha_gfx11_varlen_rope_config():
     than 192 rows (and leave >= 64 blocks), else 256 rows from 3000 tokens and
     192 below; 32 keys only for many short sequences."""
     config = flydsl_fmha_gfx11._gfx11_varlen_rope_config
-    assert config(8160, 16, 3) == (32, 64)
-    assert config(6392, 16, 3) == (32, 64)
-    assert config(4624, 16, 3) == (16, 64)
-    assert config(4216, 16, 3) == (16, 64)
-    assert config(3264, 16, 3) == (16, 64)
-    assert config(3100, 16, 3) == (16, 64)  # 3584 padded rows: not the 512 branch
-    assert config(2700, 16, 3) == (12, 64)
-    assert config(2400, 16, 3) == (32, 64)
-    assert config(1440, 16, 3) == (32, 64)
-    assert config(1292, 16, 3) == (12, 64)
-    assert config(1008, 16, 9) == (32, 64)
-    assert config(1008, 16, 1) == (12, 64)  # 512 rows would leave 32 blocks
-    assert config(576, 16, 6) == (12, 64)
-    assert config(480, 16, 3) == (8, 64)
-    assert config(224, 16, 3) == (8, 64)
-    assert config(288, 16, 12) == (8, 32)
+    assert config(511, 16, 4) == (8, 64)
+    assert config(511, 16, 5) == (8, 32)
+    assert config(512, 16, 5) == (32, 64)
+    assert config(1008, 16, 1)[0] == 12
+    assert config(1008, 16, 2)[0] == 32
+    assert config(2999, 8, 1)[0] == 12
+    assert config(3000, 8, 1)[0] == 16
+    op = flydsl_fmha_gfx11
+    for length in (511, 512, 1008, 2999, 3000, 8160):
+        for batch in (1, 4, 5):
+            _, keys = config(length, 16, batch)
+            assert op.lds_bytes(64, keys, False) <= op.LDS_LIMIT_BYTES
 
 
 def _ref_lse_fp32(q, k, b, h, causal, scale, chunk=4096):

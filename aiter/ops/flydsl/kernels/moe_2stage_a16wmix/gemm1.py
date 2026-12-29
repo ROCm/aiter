@@ -9,7 +9,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.act import (
     clamp_gate_up,
@@ -28,6 +28,7 @@ from .utils import (
     _umod,
     make_a_loader,
     make_b_loader,
+    xcd_tile_map,
 )
 
 # =============================================================================
@@ -503,6 +504,7 @@ def compile_gemm1_a16w4_port(
     act="silu",
     b_cache_mod=2,
     xcd_swizzle=0,
+    num_xcds: int = 8,
     waves_per_eu=None,
     w_dtype="fp4",
     w_layout="standard",
@@ -631,6 +633,8 @@ def compile_gemm1_a16w4_port(
         _act_tag += "_abf16"
     _bcm_tag = "" if b_cache_mod == 2 else f"_bcm{b_cache_mod}"
     _xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    if xcd_swizzle > 0 and num_xcds != 8:
+        _xcd_tag += f"_nxcd{num_xcds}"
     _wpe_tag = f"_w{waves_per_eu}" if waves_per_eu else ""
     _wd_tag = "" if w_dtype == "fp4" else f"_{w_dtype}"
     _wl_tag = "" if w_layout == "standard" else f"_{w_layout}"
@@ -705,23 +709,8 @@ def compile_gemm1_a16w4_port(
         # Bijective XCD round-robin over valid tiles [0, bound) to balance per-XCD/HBM
         # weight-load traffic; xcd_swizzle>0 also M-group-swizzles for per-XCD L2
         # locality (group = xcd_swizzle m-blocks). No-op at 0.
-        _NXCD = 8
-        _xq = _udiv(bound, _NXCD)
-        _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle
-
-        def _xcd(pid):
-            xc = _umod(pid, _NXCD)
-            wgid = xc * _xq + fx.min(xc, _xr) + _udiv(pid, _NXCD)
-            _ng = fx.Int32(_SW * NUM_N_BLOCKS)
-            group_id = wgid // _ng
-            first_pid_m = group_id * fx.Int32(_SW)
-            remaining_m = total_m_blocks - first_pid_m
-            group_size_m = fx.min(remaining_m, fx.Int32(_SW))
-            wig = wgid % _ng
-            m_block = first_pid_m + (wig % group_size_m)
-            n_block = wig // group_size_m
-            return m_block * fx.Int32(NUM_N_BLOCKS) + n_block
+        _xcd = xcd_tile_map(bound, total_m_blocks, NUM_N_BLOCKS, _SW, num_xcds)
 
         if bx_i32 < bound:
             if const_expr(_SW > 0):
@@ -804,6 +793,12 @@ def compile_gemm1_a16w4_port(
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    # FlyDSL >= 0.5.5 (new LLVM) regresses this kernel ~6%; the reverse local
+    # assignment order in the greedy allocator recovers it.
+    launch_gemm1.compile_hints = {
+        "llvm_options": {"greedy-reverse-local-assignment": True},
+    }
+
     if shared_tile_n is None:
         return launch_gemm1
 
@@ -858,7 +853,7 @@ def compile_gemm1_a16w4_port(
         cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
         total_m_blocks = cumsum0 // fx.Int32(BM)
         bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
-        _NXCD = 8
+        _NXCD = num_xcds
         _xq = _udiv(bound, _NXCD)
         _xr = _umod(bound, _NXCD)
         _SW = xcd_swizzle

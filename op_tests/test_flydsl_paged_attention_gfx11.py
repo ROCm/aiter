@@ -7,24 +7,22 @@ keys through the block table, over prefills, chunks over a longer prefix, mixed
 prefill + decode batches, speculative decode and pure decode batches (the
 decode rows take the segmented path and the FlyDSL merge)."""
 
+from importlib.util import find_spec
+
 import pytest
 import torch
 
-try:
-    from aiter.ops.flydsl import paged_attention_gfx11 as pa
-except Exception:  # noqa: BLE001  FlyDSL / aiter import problems surface as skips
-    pa = None
+pa = None
+if torch.cuda.is_available() and find_spec("flydsl") is not None:
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-
-def _arch() -> str:
-    if not torch.cuda.is_available():
-        return ""
-    return torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
-
+    if get_gfx_runtime().startswith(("gfx110", "gfx115")):
+        # A broken paged kernel import on a supported device must fail collection.
+        from aiter.ops.flydsl import paged_attention_gfx11 as pa
 
 _gfx11_only = pytest.mark.skipif(
-    pa is None or not _arch().startswith(("gfx110", "gfx115")),
-    reason="FlyDSL gfx11 paged attention runs on gfx110x / gfx115x",
+    pa is None,
+    reason="FlyDSL gfx11 paged attention requires FlyDSL on gfx110x / gfx115x",
 )
 
 
@@ -282,7 +280,7 @@ def test_flydsl_paged_attention_gfx11_gate():
     unit descales, refuses what the kernels have no code for, and names it."""
     q, k_cache, v_cache, cu, sk, bt = _make([(16, 64)], 8, 2, 128, 16, torch.bfloat16)
     out = torch.empty_like(q)
-    why = lambda **kw: pa.gfx11_paged_unsupported_reason(  # noqa: E731
+    why = lambda **kw: pa.gfx11_paged_unsupported_reason(
         kw.get("q", q),
         kw.get("k", k_cache),
         kw.get("v", v_cache),
@@ -302,7 +300,7 @@ def test_flydsl_paged_attention_gfx11_gate():
         kw.get("oscale", None),
         kw.get("scale", None),
     )
-    ok = lambda **kw: why(**kw) is None  # noqa: E731
+    ok = lambda **kw: why(**kw) is None
     assert ok()
     assert ok(scale=128**-0.5) and ok(scale=pa._MIN_SOFTMAX_SCALE)
     assert not ok(scale=pa._MIN_SOFTMAX_SCALE / 100)

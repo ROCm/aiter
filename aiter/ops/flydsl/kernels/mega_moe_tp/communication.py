@@ -172,6 +172,12 @@ def build_communication(kc: KernelCtx) -> dict:
         tag = ((a["epoch"] & i32(0xFFFFFF)) << i32(8)) | e8
         return fx.Vector.from_elements([d0, a["epoch"], d1, tag], fx.Int32)
 
+    def meta_tag(a):
+        # (word 1 of a meta packet; the plane also holds the ids an LB launch gathered, masked
+        # ones as -1: a tag none of them equals. It repeats every 2**30 launches: word 3
+        # keeps the epoch)
+        return (a["epoch"] & i32(0x3FFFFFFF)) | i32(0x40000000)
+
     def ll_ok(a, q):
         return (fx.Int32(q[1]) == a["epoch"]) & (
             fx.Int32(q[3]).shrui(i32(8)) == (a["epoch"] & i32(0xFFFFFF))
@@ -279,6 +285,9 @@ def build_communication(kc: KernelCtx) -> dict:
 
     def masked(e):
         return fx.Int32(e).bitcast(fx.Uint32) >= fx.Uint32(E)
+
+    def masked_as_neg1(e):
+        return masked(e).select(i32(-1), fx.Int32(e))
 
     @flyc.jit
     def gather_routes_chunk(L, tid, a, expert, cc, ce, det=None):
@@ -1419,10 +1428,15 @@ def build_communication(kc: KernelCtx) -> dict:
             rtw = rsrc(a["tw_in"], n * i32(4))
             dst0 = a["rank"] * n * i32(4)
             v = bid * i32(64) + lane
-            idv = bld(rid, v * i32(16), 0, V4I, 0)
+            # (masked ids stored as -1: any masked value the caller passes could equal a
+            # small-M packet's tag in this plane, meta_tag)
+            iv = fx.Vector(bld(rid, v * i32(16), 0, V4I, 0))
+            idv = fx.Vector.from_elements(
+                [masked_as_neg1(iv[j]) for j in range(4)], fx.Int32
+            )
             wvv = bld(rtw, v * i32(16), 0, V4I, 0)
             e = n4 * i32(4) + lane
-            ide = bld(rid, e * i32(4), 0, T.i32, 0)
+            ide = masked_as_neg1(bld(rid, e * i32(4), 0, T.i32, 0))
             wte = bld(rtw, e * i32(4), 0, T.i32, 0)
             big = i32(1 << 30)
             vo = (v < n4).select(dst0 + v * i32(16), big)
@@ -1448,13 +1462,14 @@ def build_communication(kc: KernelCtx) -> dict:
         rid = rsrc(a["ids_in"], n * i32(4))
         rtw = rsrc(a["tw_in"], n * i32(4))
         big = i32(1 << 30)
+        tag = meta_tag(a)
         for i_ in range(
             i32(gpu.block_id("x")) * i32(64) + lane, n, i32(gpu.grid_dim.x) * i32(64)
         ):
             i = i32(i_)
             e = fx.Int32(bld(rid, i * i32(4), 0, T.i32, 0))
             wv = fx.Int32(bld(rtw, i * i32(4), 0, T.i32, 0))
-            pkt = fx.Vector.from_elements([e, a["epoch"], wv, a["epoch"]], fx.Int32)
+            pkt = fx.Vector.from_elements([e, tag, wv, a["epoch"]], fx.Int32)
             off = (a["rank"] * n + i) * i32(16)
             for p in range_constexpr(TPC):
                 bst(pkt, peer_rs(a, p, "off_ids", big), off, 0, AUX_SYS)
@@ -1473,6 +1488,7 @@ def build_communication(kc: KernelCtx) -> dict:
         out = []
         if const_expr(MLL):
             rid = rsrc(a["ids"])
+            tag = meta_tag(a)
 
             def ld_all():
                 return [
@@ -1492,9 +1508,10 @@ def build_communication(kc: KernelCtx) -> dict:
                 p = i32(0)
                 for k in range_constexpr(RIT):
                     live = (tid + i32(k * NT)) < n
-                    p = p | (live & (fx.Int32(pks[k][1]) != a["epoch"])).select(
-                        i32(1), i32(0)
+                    stale = (fx.Int32(pks[k][1]) != tag) | (
+                        fx.Int32(pks[k][3]) != a["epoch"]
                     )
+                    p = p | (live & stale).select(i32(1), i32(0))
                 return p
 
             # (all of a thread's packets polled together each round: the wait is the

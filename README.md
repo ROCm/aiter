@@ -71,10 +71,12 @@ AITER is the **default kernel backend for LLM inference on AMD GPUs**, integrate
 | AMD Instinct MI350 | gfx950 (CDNA4) | Supported |
 | AMD Instinct MI355X | gfx950 (CDNA4) | Supported |
 | AMD Pro W7900 | gfx1100 (RDNA3) | Experimental<sup>1</sup> |
-| AMD AI Max and Max Pro 400/300 Series | gfx1151 (RDNA3.5) | Experimental<sup>1</sup> |
+| AMD AI Max and Max Pro 400/300 Series | gfx1151 (RDNA3.5) | Experimental<sup>1,2</sup> |
 | AMD Radeon AI PRO R9700 | gfx1201 (RDNA4) | Experimental<sup>1</sup> |
 
 <sup>1</sup> On RDNA, Triton and most FlyDSL kernels run, as do most HIP kernels (norm, RoPE, quant, activation, plus some GEMM/attention). Most CK and ASM kernels are CDNA-only. Experimental does not mean suboptimal: AITER often ships faster kernels than the defaults in upstream frameworks such as vLLM, so installing it is **strongly recommended** on these parts. Ongoing RDNA optimization work — attention, MoE, GEMM and beyond — lands here first.
+
+<sup>2</sup> On `gfx1151` (Strix Halo / Ryzen AI Max+ 395, RDNA3.5), one known gap: the **non-stage1 `deepgemm_fp8_paged_mqa_logits`** path rejects gfx1151 in its supported-arch assertion (`gfx942`/`gfx950`/`gfx1250`), and a locally patched overlay still hits a Triton `Unsupported lhs dtype fp8e4nv` compile error on `tl.dot`. Until this lands, route that paged-MQA surface to the in-tree Triton fallback. See [ROCm/aiter#9434](https://github.com/ROCm/aiter/issues/9434) for the full report. Other RDNA kernels (norm, RoPE, quant, activation, most GEMM/attention, MoE) are unaffected.
 
 ## Operators
 
@@ -94,7 +96,7 @@ ls op_tests/test_*.py
 
 ## Release Plan
 
-AITER publishes a scheduled release every two weeks. Each scheduled release uses a release branch named after the target version, such as `release/v0.1.20`, and a matching release tag, such as `v0.1.20`. The normal version progression moves from one scheduled release tag to the next, for example `v0.1.19` to `v0.1.20`.
+AITER publishes a scheduled release every week. Each scheduled release uses a release branch named after the target version, such as `release/v0.1.20`, and a matching release tag, such as `v0.1.20`. The normal version progression moves from one scheduled release tag to the next, for example `v0.1.19` to `v0.1.20`.
 
 For scheduled releases, automation creates any missing `release/vX.Y.Z` branch and matching `vX.Y.Z` tag from the configured release source ref, which defaults to `main`. The tag must point at the release branch HEAD. The GitHub Release page is created with the release branch as the target, generated notes are diffed against the previous scheduled tag, and the notes state the diff base.
 

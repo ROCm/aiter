@@ -10,9 +10,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
 
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.jit.utils.chip_info import get_cu_num
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
 
 from .mxfp4_gemm_common import _udiv
 from .mxmoe_gemm_v2 import (
@@ -617,6 +617,10 @@ def compile_gemm2_a4w4_port(
         )
         if BM == 16:
             launch_gemm2.compile_hints["llvm_options"] = {"enable-post-misched": False}
+        if is_f8:
+            launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+                "greedy-reverse-local-assignment"
+            ] = True
         return launch_gemm2
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
@@ -716,6 +720,11 @@ def compile_gemm2_a4w4_port(
             i32_grid_blocks,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
+    if is_f8:
+        # a8w4 stage 2: reverse local assignment (see mxfp4_gemm1.py), new LLVM only.
+        launch_gemm2.compile_hints.setdefault("llvm_options", {})[
+            "greedy-reverse-local-assignment"
+        ] = True
     return launch_gemm2
 
 

@@ -27,8 +27,8 @@ then LEQ bounds ascending, then GEQ
 descending, then "any". So the leftmost axis wins: D before Q is what makes
 head_size outrank max_seqlen_q.
 Dtypes fall back too: DT_fp8_fp8, then DT_fp8_any, DT_any_fp8, then "any". The second dtype is the K
-cache's; a V cache of another dtype (A8K4V8: NVFP4 K, fp8 V) first tries DT_<q>_<k>_<v>, e.g.
-DT_fp8_nvfp4_fp8, then that same chain.
+cache's; a V cache of another dtype (A8K4V8: NVFP4 K, fp8 V; A8K4V4PT: NVFP4 K, fp4pt V) first tries
+DT_<q>_<k>_<v>, e.g. DT_fp8_nvfp4_fp8 or DT_fp8_nvfp4_fp4pt, then that same chain.
 SW is the keys a row can see, min(window, max_seqlen_k), and 0 with no window:
 SW_GEQ_<n> targets a window size, a bare SW matches any window, and a table
 may not mix SW_LEQ and SW_GEQ keys.
@@ -56,7 +56,7 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_3d", "reduce", "kv_split")
+_OPS = ("attn_2d", "attn_2d_deterministic", "attn_3d", "reduce", "kv_split")
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -88,6 +88,9 @@ _AXIS_KIND = {
 def get_dtype_str(dtype: torch.dtype) -> str:
     if dtype == torch.uint8:
         return "nvfp4"
+    if dtype == torch.float4_e2m1fn_x2:
+        # A8K4V4PT's V cache: e2m1 with one fp32 scale per token (see unified_attention.FP4PT_V_DTYPE)
+        return "fp4pt"
     if dtype == e4m3_dtype:
         return "fp8"
     if dtype in (torch.bfloat16, torch.float16):
@@ -221,6 +224,7 @@ def compute_segment_params(config: dict, params) -> dict:
     mfma_dim = config.pop("MFMA_DIM", None)
     min_tiles = config.pop("SPLIT_MIN_TILES", 0)
     min_share = config.pop("SPLIT_MIN_SHARE", 0)
+    min_fill = config.pop("SPLIT_MIN_FILL", 0)
     fit_budget = config.pop("SPLIT_FIT_BUDGET", False)
     seqs_per_tile = config.pop("SPLIT_SEQS_PER_TILE", 0)
 
@@ -248,7 +252,10 @@ def compute_segment_params(config: dict, params) -> dict:
     share = triton.cdiv(budget, prgms)
     if fit_budget:
         share = 1 << ((budget // prgms).bit_length() - 1) if budget >= prgms else 0
-    if limit <= min_tiles or share < min_share or too_many_seqs:
+    # share rounds up, so a grid one program short of the budget still claims
+    # 2; min_fill floors the unrounded budget / prgms ratio instead
+    too_full = budget < min_fill * prgms
+    if limit <= min_tiles or share < min_share or too_full or too_many_seqs:
         segments = 1
     else:
         claim = max(min(lo, limit), min(limit, max(1, share)))
@@ -413,7 +420,7 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_3d | reduce | kv_split.
+        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.

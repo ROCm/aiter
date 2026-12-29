@@ -107,8 +107,13 @@ class GroupedEpFusedLookupTest(unittest.TestCase):
             self.skipTest("compact align import failed")
         config = SimpleNamespace(
             dispatch_wire="fp4",
+            dispatch_token_nbytes=7168 // 2,
+            dispatch_scale_nbytes=7168 // 32,
+            max_tokens_per_rank=8192,
             max_recv=32768,
             hidden_dim=7168,
+            world_size=4,
+            topk=9,
             experts_per_rank=65,
             geometry=SimpleNamespace(inter_dim=2048),
             recipe=SimpleNamespace(
@@ -121,6 +126,7 @@ class GroupedEpFusedLookupTest(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("AITER_TDM_TILE_M", None)
             os.environ.pop("AITER_TDM_TILE_M2", None)
+            os.environ.pop("AITER_MEGA_S1F_PREFILL_RECV", None)
             for token, expected in ((32768, 256), (512, 16)):
                 with self.subTest(token=token):
                     self.assertEqual(
@@ -172,9 +178,10 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
         self.rows.append(row)
         return row
 
-    def lookup(self, token, *, topk=6, ep_fused=False):
+    def lookup(self, token, *, topk=6, ep_fused=False, split_m=None):
         return _find_grouped_config(
             token_num=token,
+            split_m=split_m,
             model_dim=5120,
             inter_dim=2304,
             experts=96,
@@ -242,6 +249,36 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
         self.assertIs(self.lookup(32768, topk=-1), ep)
         self.assertIsNone(self.lookup(8192, topk=-1))
 
+    def test_flash_ep4_scatter_tiles_by_bucket(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "aiter/configs/model_configs/dsv41_flash_tuned_grouped_fmoe.csv"
+        )
+        with path.open() as stream:
+            self.rows.extend(csv.DictReader(stream))
+        fields = (
+            "tile_m",
+            "tile_m2",
+            "tile_n2",
+            "tile_k2",
+            "num_buffers",
+            "num_buffer_stage2",
+            "tdm_as_in_prologue",
+            "tdm_b_th",
+            "persistent_workers2",
+        )
+        # Only the 2048 scatter path needs a dedicated row. At 4096 the
+        # shared 96-row tile beats the previous 128-row scatter override.
+        for token, fused, expected in (
+            (2048, True, (64, 64, 256, 256, 3, 3, 0, 0, 512)),
+            (2048, False, (64, 64, 512, 128, 2, 2, 1, 1, 0)),
+            (4096, True, (96, 96, 256, 256, 3, 3, 1, 1, 0)),
+        ):
+            with self.subTest(token=token, fused=fused):
+                row = self.lookup(token, topk=-1, ep_fused=fused, split_m=token)
+                self.assertIsNotNone(row)
+                self.assertEqual(tuple(int(row[k]) for k in fields), expected)
+
     def test_flash_csv_32768_uses_16384(self):
         path = (
             Path(__file__).resolve().parents[2]
@@ -282,6 +319,68 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
         self.add_row(32768, topk="-1")
         expected = self.add_row(65536, topk="-1")
         self.assertIs(self.lookup(_get_padded_m(65536), topk=-1), expected)
+
+    def test_split_row_serves_the_lower_part_of_its_bucket(self):
+        self.add_row(2048)
+        split = self.add_row(3072)
+        bucket = self.add_row(4096)
+        for m, expected in (
+            (2049, split),
+            (2560, split),
+            (3072, split),
+            (3073, bucket),
+            (4096, bucket),
+        ):
+            with self.subTest(m=m):
+                self.assertIs(self.lookup(_get_padded_m(m), split_m=m), expected)
+        self.assertIs(self.lookup(4096), bucket)
+
+    def test_smallest_split_row_wins(self):
+        self.add_row(4096)
+        self.add_row(3584)
+        expected = self.add_row(3072)
+        self.assertIs(self.lookup(4096, split_m=2560), expected)
+
+    def test_split_row_of_another_shape_is_ignored(self):
+        bucket = self.add_row(4096)
+        self.add_row(3072, model_dim="7168")
+        self.add_row(3072, topk="-1")
+        self.assertIs(self.lookup(4096, split_m=2560), bucket)
+
+    def test_split_row_keeps_ep_specificity(self):
+        self.add_row(3072)
+        fused = self.add_row(3072, ep_fused="1")
+        self.add_row(4096, ep_fused="1")
+        self.assertIs(self.lookup(4096, ep_fused=True, split_m=2560), fused)
+
+    def test_kimi_k3_bucket_4096_splits_at_3072(self):
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "aiter/configs/model_configs/kimik3_gfx1250_tuned_grouped_fmoe.csv"
+        )
+        with path.open() as stream:
+            self.rows.extend(csv.DictReader(stream))
+
+        def k3(m):
+            return _find_grouped_config(
+                token_num=_get_padded_m(m),
+                split_m=m,
+                model_dim=3584,
+                inter_dim=3072,
+                experts=112,
+                topk=-1,
+                activation=ActivationType.Situv2,
+                dtype=dtypes.bf16,
+                q_dtype_a=dtypes.fp4x2,
+                q_dtype_w=dtypes.fp4x2,
+                quant_type=QuantType.per_1x32,
+                ep_fused=True,
+            )
+
+        for m, token, tile_m in ((2560, "3072", "64"), (3584, "4096", "128")):
+            with self.subTest(m=m):
+                row = k3(m)
+                self.assertEqual((row["token"], row["tile_m"]), (token, tile_m))
 
 
 if __name__ == "__main__":
