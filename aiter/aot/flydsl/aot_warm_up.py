@@ -252,6 +252,26 @@ def _file_digest(path: str) -> str | None:
     return digest
 
 
+def config_snapshot(paths) -> dict:
+    """Hash declared tuning files before replay. Package paths follow the install."""
+    root = _aiter_root()
+    snapshot = {}
+    for path in paths:
+        path = Path(os.path.abspath(path))
+        name = path.relative_to(root) if path.is_relative_to(root) else path
+        snapshot[str(name)] = _file_digest(str(path))
+    return snapshot
+
+
+def _changed_config(files: dict) -> str | None:
+    root = _aiter_root()
+    for name, digest in files.items():
+        path = str(root / name)
+        if _file_digest(path) != digest:
+            return path
+    return None
+
+
 def imported_sources() -> list:
     """The aiter sources this process imported, relative to the package."""
     root = str(_aiter_root()) + os.sep
@@ -330,6 +350,10 @@ def deps_changed(deps: dict) -> tuple | None:
             path = table["path"]
         if _file_digest(path) != table["sha"]:
             return "tables", f"the table {path} changed"
+    if deps.get("config_files"):
+        changed = _changed_config(deps["config_files"])
+        if changed:
+            return "tables", f"the table {changed} changed"
     for name, value in deps.get("env", {}).items():
         if os.environ.get(name) != value:
             return "env", f"{name} is {os.environ.get(name)!r}, was {value!r}"
@@ -817,6 +841,12 @@ def stamp_replay(
         _write_atomic(failed, reason + "\n" + (json.dumps(deps) + "\n" if deps else ""))
         logger.warning(f"FlyDSL AOT warm-up failed: {reason}")
         return FAILED
+    if deps and deps.get("config_files"):
+        changed = _changed_config(deps["config_files"])
+        if changed:
+            # A successful build cannot certify the new table. Leave no stamp
+            # or failure backoff, so the next process replays immediately.
+            return _skipped(what, f"the table {changed} changed during replay")
     text = shlex.join(command) + "\n"
     if deps is not None:
         text = json.dumps({"command": shlex.join(command), "deps": deps}) + "\n"

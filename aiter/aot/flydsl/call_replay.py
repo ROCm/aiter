@@ -550,23 +550,6 @@ def _absent(named: dict) -> dict:
     return first
 
 
-def _named_files(signature, entry, arch, cu_num):
-    """Files passed by the caller and tuning tables read outside AITER_CONFIGS."""
-    from .call_signature import resolve
-
-    paths = [
-        spec
-        for _, spec in signature.args
-        if isinstance(spec, str) and os.path.isfile(spec)
-    ]
-    if entry.config_files:
-        files = resolve(entry.config_files)(signature, arch, cu_num)
-        if isinstance(files, (str, os.PathLike)):
-            files = (files,)
-        paths.extend(os.fspath(path) for path in files)
-    return paths
-
-
 def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     """Replay ``signature``, its device probes answered by ``probes``
     ([probe, args, answer], from ``Entry.probes``): (exit status, what the
@@ -587,15 +570,28 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     started = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
     ok = False
+    snapshot = {}
     try:
+        if entry.config_files:
+            files = resolve(entry.config_files)(signature, arch, cu_num)
+            if isinstance(files, (str, os.PathLike)):
+                files = (files,)
+            snapshot = aot_warm_up.config_snapshot(files)
         if entry.prepare:
             resolve(entry.prepare)(arch, cu_num)
         with _lean_fork_parent("fork"):
             ok = _replay(signature, entry)
-        named = _named_files(signature, entry, arch, cu_num)
     finally:
         _note_deps()
+    # The files the call itself names (a metadata config).
+    named = [
+        spec
+        for _, spec in signature.args
+        if isinstance(spec, str) and os.path.isfile(spec)
+    ]
     deps = aot_warm_up.replay_deps(_SOURCES, dict(_READS), named)
+    if snapshot:
+        deps["config_files"] = snapshot
     print(
         f"[aiter] FlyDSL call replay {'done' if ok else 'FAILED'} in "
         f"{time.time() - started:.1f} s ({len(deps['sources'])} sources, "
