@@ -108,7 +108,9 @@ from aiter.moev2.segments.defaults import (  # noqa: F401
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
+    _a16w4_flydsl_route,
     _a16w4_flydsl_row_takes_bias,
+    _a16w4_route_takes_bias,
     _a16w4_w1_layout_unsupported,
     _can_reroute_mxfp4_to_flydsl,
     _check_reduction_routes,
@@ -137,6 +139,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _stage2_uses_fp8_route_output,
     _validate_flydsl_route_output_nbytes,
     stage2_uses_route_reduce,
+    supports_a16w4_moe,
 )
 from aiter.moev2.segments.mxmoe import (  # noqa: F401
     _is_inline_sort_cfg,
@@ -1691,17 +1694,10 @@ def _fused_moe_impl(
             output=output,
         )
 
-    # a16w4-SiTUv2 (bf16 A x MXFP4 W); SiTUv2 gate distinguishes gpt-oss (Swiglu -> cktile).
-    _is_a16w4_situv2 = (
-        quant_type == QuantType.per_1x32
-        and q_dtype_w == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and activation == ActivationType.Situv2
-    )
-    # Validate the Swiglu shapes that get re-routed onto the a16w4 FlyDSL port,
-    # and the gfx950 SiLU calls that always run there, against the runtime-only
-    # constraints that get_2stage_cfgs cannot see.
-    _can_take_a16w4_flydsl = q_dtype_a == dtypes.bf16 and _can_reroute_mxfp4_to_flydsl(
+    # Validate the a16w4 (bf16 A x MXFP4 W) FlyDSL routes -- SiTUv2, Swiglu re-routed
+    # off CK-Tile and SiLU on gfx950 -- against the runtime-only constraints that
+    # get_2stage_cfgs cannot see. supports_a16w4_moe answers from the same route.
+    _a16w4_route = _a16w4_flydsl_route(
         model_dim=model_dim,
         inter_dim=inter_dim,
         dtype=dtype,
@@ -1716,22 +1712,12 @@ def _fused_moe_impl(
         gate_mode=gate_mode,
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
     )
-    _is_a16w4_swiglu_rerouted = (
-        _can_take_a16w4_flydsl
-        and activation == ActivationType.Swiglu
-        and inter_dim % 256 != 0
-    )
-    _is_a16w4_silu = (
-        _can_take_a16w4_flydsl
-        and activation == ActivationType.Silu
-        and get_gfx_runtime() == "gfx950"
-    )
-    if _is_a16w4_situv2 or _is_a16w4_swiglu_rerouted or _is_a16w4_silu:
+    if _a16w4_route is not None:
         arch = get_gfx_runtime()
         _a16w4_why = (
-            "SiTUv2"
-            if _is_a16w4_situv2
-            else "SiLU" if _is_a16w4_silu else f"Swiglu with inter_dim={inter_dim}"
+            f"Swiglu with inter_dim={inter_dim}"
+            if _a16w4_route == "Swiglu"
+            else _a16w4_route
         )
         # Swiglu re-route has its own layout check (_flydsl_mxfp4_layout_is_compatible).
         # This one is the SiTUv2 port only: that kernel reads GGUU and ignores gate_mode.
@@ -1742,7 +1728,7 @@ def _fused_moe_impl(
                 getattr(w1, "gate_up_interleave", None),
                 getattr(w1_scale, "gate_up_interleave", None),
             )
-            if _is_a16w4_situv2
+            if _a16w4_route == "SiTUv2"
             else None
         )
         for _bad, _why in (
@@ -1750,17 +1736,9 @@ def _fused_moe_impl(
                 arch not in ("gfx942", "gfx950"),
                 f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
             ),
-            # Only SwiGLU forwards a bias, and needs separated weights for it.
-            # The largest default tile needs 128 KiB of LDS, more than gfx942
-            # provides.
             (
-                (
-                    arch != "gfx950"
-                    or _is_a16w4_situv2
-                    or _is_a16w4_silu
-                    or gate_mode != GateMode.SEPARATED
-                )
-                and (bias1 is not None or bias2 is not None),
+                (bias1 is not None or bias2 is not None)
+                and not _a16w4_route_takes_bias(_a16w4_route, arch, gate_mode),
                 "per-expert bias",
             ),
             (expert_mask is not None, "expert-parallel masking"),
