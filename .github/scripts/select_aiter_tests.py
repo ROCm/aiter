@@ -12,9 +12,10 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
-import tomllib
 from functools import cache
 from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 P0_FILE = ROOT / ".github" / "aiter-test-selection" / "p0.list"
