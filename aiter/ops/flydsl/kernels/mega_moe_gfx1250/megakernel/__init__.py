@@ -47,7 +47,8 @@ sources in rank order), so its rows, m-tiles and GEMMs are the staged path's:
 1c. SEND. One wave per token quantizes its row and stores it, with its rowmap
     pair, at each route's row.
 
-DSV4.1 Flash EP4 (384 routed experts, top-6, SiLU, A4W4, BF16 combine)
+DSV4.1 Flash EP4 (384 routed experts and up to 64 EPLB copies, top-6, SiLU,
+A4W4, BF16 combine)
 can stay on compact through 32768 tokens/rank, including ordinary unplaced
 weights. Placed decode can reserve a whole local expert run with one remote
 atomic. Compact STREAM uses the smaller GEMM body for half-full tiles and

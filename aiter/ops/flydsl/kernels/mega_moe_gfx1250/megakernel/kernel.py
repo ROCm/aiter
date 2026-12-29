@@ -450,19 +450,30 @@ def make_megakernel(
     # Config selects this protocol collectively. A shared FFN keeps its
     # existing queue and close barrier; a placement miss on one rank is
     # communicated in X1 and suppresses only the cross-rank weight move.
-    from .config import EP4_MAX_TOKENS, EP4_PREFILL_TOKENS, EP4_SLOTS_TOKENS
+    from .config import (
+        EP4_EXPERTS,
+        EP4_MAX_TOKENS,
+        EP4_PREFILL_TOKENS,
+        EP4_SLOTS_TOKENS,
+    )
 
     EP4 = bool(ep4 and not SE)
     IS_EP4 = EP4 and npes == 4
     IS_EP8 = EP4 and npes == 8
     IS_EP16 = EP4 and npes == 16
+    # With EPLB copies only compact runs the EP4 protocol: the small-instance
+    # slots protocol addresses 96 experts a rank.
+    EP4_E = npes == 4 and E in EP4_EXPERTS
     if ep4 and (
         ep4 not in ("iod", "plain")
-        or (npes, H, I, E, EPR, K, EPR_PAD)
-        not in (
-            (4, 5120, 2304, 384, 96, 6, 128),
-            (8, 5120, 2304, 384, 48, 6, 64),
-            (16, 5120, 2304, 384, 24, 6, 32),
+        or (
+            (npes, H, I, E, EPR, K, EPR_PAD)
+            not in (
+                (4, 5120, 2304, 384, 96, 6, 128),
+                (8, 5120, 2304, 384, 48, 6, 64),
+                (16, 5120, 2304, 384, 24, 6, 32),
+            )
+            and not (COMPACT and EP4_E and (H, I, K, EPR_PAD) == (5120, 2304, 6, 128))
         )
         or (npes == 16 and (not STREAM or TM != 128))
         or stage1_act != 1
@@ -496,7 +507,7 @@ def make_megakernel(
         and not GROUP_RESERVE
         and not SE
         and (H, I, K, stage1_act) == (5120, 2304, 6, 1)
-        and (npes, E) in ((2, 384), (4, 384), (4, 96), (8, 384))
+        and (EP4_E or (npes, E) in ((2, 384), (4, 96), (8, 384)))
         and (TM == 64 or (TM == 32 and npes in (2, 8)))
         and G == 512
     )
@@ -512,12 +523,12 @@ def make_megakernel(
         or GATE_S + 256 * protocol.GATE_STRIDE + DEST_STRIDE > GATE_R
     ):
         raise ValueError("EP4 reservations exceed the unused slots send gates")
-    # Unplaced DSV4.1 EP4 slots at M32: one remote reservation per hot expert
+    # DSV4.1 EP4 slots at M32: one remote reservation per hot expert
     # run (dispatch_slots.reserve_runs). BATCH_RESERVE's histogram of every
     # expert gains more on skewed routes here, but slows uniform ones.
     RUN_RESERVE = bool(
         (npes, H, I, E, EPR, K) == (4, 5120, 2304, 384, 96, 6)
-        and not (COMPACT or EP4 or SE or b_placed1 or b_placed2)
+        and not (COMPACT or EP4 or SE)
         and TM == 32
         and G % 128 == 0
         and G >= 256

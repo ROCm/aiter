@@ -17,7 +17,7 @@ from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
 
 
-def _config(cap, world=4):
+def _config(cap, world=4, experts=384):
     recipe = MM.MegaMoERecipe.from_legacy(
         stage1_fused=True,
         stage2_fused=True,
@@ -33,7 +33,7 @@ def _config(cap, world=4):
         world_size=world,
         model_dim=5120,
         inter_dim=2304,
-        experts=384,
+        experts=experts,
         topk=6,
         max_tokens_per_rank=cap,
     )
@@ -51,6 +51,24 @@ def test_slots_share_compact_rows(monkeypatch):
     # An instance without compact keeps its own rows.
     monkeypatch.setattr(mk, "compact_reason", lambda config: "off")
     assert mk.slots_row_regions(cfg) == ("slots_rows", "slots_rowmap")
+
+
+@pytest.mark.parametrize("experts", [384, 400, 448])
+def test_eplb_copies_keep_the_ep4_protocol(monkeypatch, experts):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    cfg = _config(32768, experts=experts)
+    lo, hi, tile, _ = mk.compact_variants(cfg)[-1]
+    assert lo < 4 * 8192 and hi == 4 * 32768  # no staged fallback
+    assert tile["tile_m"] == 128 and tile["ep4"] == "plain"
+
+
+@pytest.mark.parametrize("experts,world", [(376, 4), (456, 4), (448, 8)])
+def test_other_expert_counts_keep_the_generic_protocol(monkeypatch, experts, world):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    cfg = _config(32768, world=world, experts=experts)
+    assert all("ep4" not in v[2] for v in mk.compact_variants(cfg))
 
 
 def test_scratch_keeps_the_largest_buffer():

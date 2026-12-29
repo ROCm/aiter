@@ -382,7 +382,7 @@ def reserve_batches(kc, n_routes):
             remote = create_buffer_resource_from_addr(
                 peer_va(dst, kc.off_ctl), num_records_bytes=kc.SRC_OFF
             )
-            for j in range_constexpr((min(epr, 96) + 31) // 32):
+            for j in range_constexpr(((96 if npes == 2 else epr) + 31) // 32):
                 le = lane + fx.Int32(j * 32)
                 if const_expr(npes == 2):
                     le = le + (wave & fx.Int32(1)) * fx.Int32(96)

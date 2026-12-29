@@ -91,14 +91,19 @@ EP4_SLOTS_TOKENS = 128  # small-instance reservation protocol (kernel.py)
 # M64 with batched reservations through 32 rows/expert.
 EP4_PLACED_SLOTS_TOKENS = 512
 EP4_PREFILL_TOKENS = 8192
+#: Physical experts the EP4 protocols take: 384 and up to 64 EPLB copies. Each
+#: rank's experts and the helper's plan entry fit the 128 padded entries.
+EP4_EXPERTS = range(384, 449, 8)
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
 def _dsv_recipe(config, *worlds) -> bool:
-    """The specialized protocols require the full 384 routed experts."""
+    """The specialized protocols require the full 384 routed experts; at EP4
+    EPLB copies may add to them (EP4_EXPERTS)."""
+    experts = EP4_EXPERTS if config.world_size == 4 else (384,)
     return (
         config.world_size in worlds
-        and config.geometry.experts == 384
+        and config.geometry.experts in experts
         and _dsv_stream_compatible(config)
     )
 
@@ -470,7 +475,11 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
-    if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
+    if (
+        _dsv_ep4(config)
+        and config.geometry.experts == 384
+        and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS
+    ):
         tile["ep4"] = "iod"
         if max_tokens_per_rank > 64:
             # Let long runs share one W1 slice over two M16 groups.
