@@ -22,8 +22,8 @@ CTA-shared LDS ring of a few pages (wave 0 copies the payload, wave 1 the
 scales, as in the decode tiles: each wave waits on its own copies, then a CTA
 barrier), and every wave reads the A operands with 16-byte LDS loads. Each of
 the 4 waves owns 4 16-row query tiles of the CTA's 256 rows; a page is 8 key
-tiles x 4 WMMAs a wave. A CTA's scores are staged in LDS and leave as one
-coalesced store per row chunk.
+tiles x 4 WMMAs a wave. A CTA's scores are staged in LDS and leave ``STAGED``
+blocks at a time, two rows a store.
 
 The ``select`` build also keeps each row's 16 best blocks of the CTA's chunk, so
 the scores never leave LDS: see ``compile_index_score_prefill_nvfp4``.
@@ -31,7 +31,7 @@ the scores never leave LDS: see ``compile_index_score_prefill_nvfp4``.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import T
 
@@ -48,17 +48,19 @@ from .pa_decode.op_lds import Gfx1250Memory, _gptr
 
 ROW, SROW = DATA_BYTES, NVFP4_SCALE_BYTES  # payload / scale bytes a key
 TOPK = 16  # blocks a row keeps in the ``select`` build
-# Blocks a CTA scores: its scores are staged in LDS, and a wave stores one row's
-# chunk of at most WAVE scores with one coalesced store (on MI455X, one 4-byte
-# store per block and row instead was up to 1.37x slower, at most 0.5 us faster).
+# Blocks a CTA scores at most. (On MI455X, one 4-byte store per block and row
+# instead of staging them in LDS was up to 1.37x slower, at most 0.5 us faster.)
 CHUNK_MAX = 32
 BLOCK_Q, WAVES = 256, 4  # query rows a CTA, over its waves
 TILES_PER_WAVE = BLOCK_Q // (16 * WAVES)  # 16-row query tiles
 ROWS_PER_WAVE = BLOCK_Q // WAVES  # whole WAVE rows: the select build's passes
-# Pages in flight: the scorer, the select build. Two pages leave the scorer's LDS
-# room for a fifth workgroup a CU, and SCORE_WAVES keeps its registers to that.
+# Pages in flight: the scorer, the select build. With two pages and STAGED blocks of
+# scores in LDS seven of the scorer's workgroups fit a CU; its registers allow
+# SCORE_WAVES waves a SIMD, so six.
 SCORE_RING, TOPK_RING = 2, 3
-SCORE_WAVES = 5  # waves a SIMD the scorer is compiled for
+SCORE_WAVES = 6
+STAGED = 16  # blocks the scorer keeps in LDS before it stores them
+STORE_ROWS = 8  # rows of them a wave has in registers at once: two stores of 128 bytes
 # LDS pitch of a payload row: 16 bytes of padding by the tensor DMA. A wave reads
 # the A operand with 16-byte loads, lane l16 at row l16: 64 bytes apart the 16
 # lanes of a half hit only 4 of the 16 four-bank groups (a 4-way bank conflict),
@@ -135,7 +137,9 @@ def compile_index_score_prefill_nvfp4(*, select=None):
         return _CACHE[select]
     ring = TOPK_RING if select else SCORE_RING
     ring_bytes = ring * PAGE_BYTES
-    list_base = ring_bytes + BLOCK_Q * SROW_B
+    staged = CHUNK_MAX if select else STAGED
+    srow_b = SROW_B if select else STAGED * 4 + 8
+    list_base = ring_bytes + BLOCK_Q * srow_b
     total = list_base + (BLOCK_Q * LROW_B if select else 0)
 
     @fx.struct
@@ -208,6 +212,11 @@ def compile_index_score_prefill_nvfp4(*, select=None):
 
         def to_fp8(values):
             return mem.fp8(values)
+
+        out_f32 = fx.recast_iter(fx.Float32, score_ptr)
+
+        def put(at, value):
+            out_f32[at] = value
 
         bt = fx.recast_iter(fx.Int32, block_table_ptr)
 
@@ -315,8 +324,12 @@ def compile_index_score_prefill_nvfp4(*, select=None):
             for kt in range_constexpr(PAGE // 16):
                 if const_expr(kt + 1 < PAGE // 16):
                     read(kt + 1)
-                for rt in range_constexpr(TILES_PER_WAVE):
-                    dots = wmma_scale16(
+                # The tiles' WMMAs back to back, then their maxima. Left alone the
+                # compiler may put a WMMA's maxima right behind it, with four idle
+                # slots of the wave in between (10% of this kernel's time).
+                rocdl.sched_barrier(0)
+                dots = [
+                    wmma_scale16(
                         rows[kt],
                         q_ops[rt],
                         fx.Vector.filled(8, 0.0, fx.Float32),
@@ -324,7 +337,11 @@ def compile_index_score_prefill_nvfp4(*, select=None):
                         unit,
                         row_a=kt % 2,
                     )
-                    vals = [dots[e] for e in range_constexpr(8)]
+                    for rt in range_constexpr(TILES_PER_WAVE)
+                ]
+                rocdl.sched_barrier(0)
+                for rt in range_constexpr(TILES_PER_WAVE):
+                    vals = [dots[rt][e] for e in range_constexpr(8)]
                     if const_expr(masked):
                         r_pos = prefix + row0 + rt * 16 + lane16
                         vals = [
@@ -339,6 +356,8 @@ def compile_index_score_prefill_nvfp4(*, select=None):
                         for i in range_constexpr(0, 9, 3)
                     ]
                     out[rt] = fx.maxnumf(fx.maxnumf(thirds[0], thirds[1]), thirds[2])
+                    if const_expr(masked or rt == TILES_PER_WAVE - 1):
+                        rocdl.sched_barrier(0)
             return out
 
         tile_max = page_max if const_expr(select) else page_max_ahead
@@ -383,7 +402,6 @@ def compile_index_score_prefill_nvfp4(*, select=None):
             for ahead in range_constexpr(ring - 1):
                 if blk_lo + ahead < blk_hi:
                     stage(blk_lo + ahead, fx.Int32(ahead))
-            score = fx.recast_iter(fx.Float32, score_ptr)
             q_start = prefix + pid_q * BLOCK_Q
             if const_expr(select):
                 # This wave's live rows, their lists empty.
@@ -460,15 +478,51 @@ def compile_index_score_prefill_nvfp4(*, select=None):
                 for rt in range_constexpr(TILES_PER_WAVE):
                     m = fx.maxnumf(maxes[rt], maxes[rt].shuffle_xor(16, WAVE))
                     r = row0 + rt * 16 + lane16
-                    # Staged in LDS: a wave stores whole row chunks below, or
-                    # keeps each row's best of them.
-                    at = (blk - blk_lo) % CHUNK_MAX
+                    # Staged in LDS: a wave stores ``STAGED`` blocks of its rows
+                    # below, or keeps each row's best of them.
+                    at = (blk - blk_lo) % staged
                     if half == 0:
                         lds_store(
-                            ring_bytes + (r - pid_q * BLOCK_Q) * SROW_B + at * 4,
+                            ring_bytes + (r - pid_q * BLOCK_Q) * srow_b + at * 4,
                             fx.Vector.from_elements([m * scale], dtype=fx.Float32),
                             fx.Float32,
                         )
+                if const_expr(not select):
+                    s_at = (blk - blk_lo) % STAGED
+                    if (s_at == STAGED - 1) | (blk == blk_hi - 1):
+                        # Two rows a store: lane l has row l // STAGED, block l % STAGED.
+                        # A loop, not unrolled: the rows' addresses would be computed
+                        # ahead of the page loop and held in registers through it.
+                        s_col = lane % STAGED
+                        for s_i in range(
+                            fx.Int32(0),
+                            fx.Int32(ROWS_PER_WAVE // STORE_ROWS // 2),
+                            fx.Int32(1),
+                        ):
+                            s_row = (
+                                warp * ROWS_PER_WAVE
+                                + s_i * (2 * STORE_ROWS)
+                                + lane // STAGED
+                            )
+                            s_vals = [
+                                lds_load(
+                                    ring_bytes + (s_row + 2 * n) * srow_b + s_col * 4,
+                                    fx.Float32,
+                                    1,
+                                )[0]
+                                for n in range_constexpr(STORE_ROWS)
+                            ]
+                            s_to = (
+                                fx.Int64(pid_h) * stride_s_h
+                                + fx.Int64(seq_start + pid_q * BLOCK_Q + s_row)
+                                * stride_s_n
+                                + (blk - s_at + s_col)
+                            )
+                            for n in range_constexpr(STORE_ROWS):
+                                if (pid_q * BLOCK_Q + s_row + 2 * n < q_len) & (
+                                    s_col <= s_at
+                                ):
+                                    put(s_to + fx.Int64(2 * n) * stride_s_n, s_vals[n])
                 if const_expr(select):
                     at = (blk - blk_lo) % CHUNK_MAX
                     if (at == CHUNK_MAX - 1) | (blk == blk_hi - 1):
@@ -588,23 +642,6 @@ def compile_index_score_prefill_nvfp4(*, select=None):
                         ] = (block1 != 0).select(
                             fx.Int64(1 << 48) | (ordered << 16) | block1, fx.Int64(0)
                         )
-            else:
-                gpu.barrier()
-                n_blk = blk_hi - blk_lo
-                for i in range_constexpr(ROWS_PER_WAVE):
-                    rl = warp * ROWS_PER_WAVE + i
-                    r = pid_q * BLOCK_Q + rl
-                    if (r < q_len) & (lane < n_blk):
-                        score[
-                            fx.Int64(pid_h) * stride_s_h
-                            + fx.Int64(seq_start + r) * stride_s_n
-                            + blk_lo
-                            + lane
-                        ] = lds_load(
-                            ring_bytes + rl * SROW_B + lane * 4, fx.Float32, 1
-                        )[
-                            0
-                        ]
 
     @flyc.jit
     def launch(
