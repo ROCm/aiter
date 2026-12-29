@@ -594,7 +594,8 @@ _CK_PER_TENSOR = (
 
 def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_path):
     """AITER_ONLINE_TUNE=1, a key without a row: v2 appends it to `untuned_fmoe.csv`
-    beside the main table and runs the legacy tuner on it under the legacy lock, with
+    beside the main table and runs the legacy tuner on it under the lock legacy takes
+    (`online.tune_lock` of that file, and each waiter then runs its own tune), with
     legacy's files and command, then runs the row the tuner added, as legacy does (todo
     1.3). Outside replace mode v2 reads the whole table, as legacy does, so a key
     another process tuned runs without tuning again. The tuner launch (`os.system`) is
@@ -640,7 +641,8 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
             return 0
 
         def mp_lock(path, **funcs):
-            locks.append(path)
+            shared = path == online.tune_lock(str(folder / "untuned_fmoe.csv"))
+            locks.append((shared, funcs.get("build_after_wait")))
             return real_lock(str(folder / "lock"), **funcs)
 
         monkeypatch.setattr(online.os, "system", tuner)
@@ -667,7 +669,8 @@ def test_online_tuning_runs_the_legacy_tuner_as_legacy_does(monkeypatch, tmp_pat
             tuned.clear_cache()
             v2, hint = run("v2", gfx, cu_num)
             assert v2 == ref
-            got, _, commands, _, untuned = v2
+            got, _, commands, locks, untuned = v2
+            assert locks == [(True, True)]
             assert got["stage1"]["kw"]["kernelName"] == _CK_PER_TENSOR[0]
             assert len(commands) == 1
             assert "gemm_moe_tune.py -i <dir>/untuned_fmoe.csv" in commands[0]
@@ -729,7 +732,7 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
     started, release = threading.Event(), threading.Event()
     runs, reads, seen = [], [], []
 
-    def run_tuner(keys):
+    def run_tuner(keys, tuned):
         runs.append(keys)
         started.set()
         assert release.wait(10)
@@ -769,7 +772,7 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
         online.tune(problem(64))
         assert len(runs) == 1
 
-        def failing(keys):
+        def failing(keys, tuned):
             runs.append(keys)
             raise RuntimeError("the tuner failed")
 
@@ -826,6 +829,53 @@ def test_threads_missing_a_key_tune_it_once_and_wait_for_its_rows(monkeypatch):
         assert len(runs) == 7 and len(reads) == 5
     finally:
         tuned.clear_cache()
+
+
+def test_online_tunes_of_two_keys_take_turns_on_the_untuned_file(monkeypatch, tmp_path):
+    """AITER_ONLINE_TUNE=1: `gemm_moe_tune.py --last` tunes the last row of
+    `untuned_fmoe.csv`, so the appends and tunes of two keys, which share that file,
+    run in turn (`online.tune_lock`, which legacy takes too): each tuner sees its own
+    key last, and the second key is still tuned once the first is done."""
+    import threading
+    import time
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import online
+
+    tune_file = tmp_path / "tuned_fmoe.csv"
+    untuned = tmp_path / "untuned_fmoe.csv"
+    monkeypatch.setattr(
+        type(AITER_CONFIGS),
+        "AITER_CONFIG_FMOE_FILE",
+        property(lambda self: str(tune_file)),
+    )
+    seen, started = [], threading.Event()
+
+    def tuner(command):
+        started.set()
+        # Time for the other key's append to land, were the two not serialized.
+        time.sleep(0.5)
+        seen.append(untuned.read_text().splitlines()[-1].split(",")[0])
+        return 0
+
+    monkeypatch.setattr(online.os, "system", tuner)
+    fp8 = dtypes.fp8
+    args = (4096, 384, 128, 8, dtypes.bf16, fp8, fp8, QuantType.per_Tensor, True)
+    args += (ActivationType.Silu, True, 0, 0)
+
+    def keys(token):
+        problem = MoeProblem.from_legacy_key(token, *args, arch="gfx950", cu_num=256)
+        return problem.log_keys()
+
+    first = threading.Thread(target=online._run_tuner, args=(keys(64),))
+    first.start()
+    assert started.wait(10)
+    second = threading.Thread(target=online._run_tuner, args=(keys(128),))
+    second.start()
+    for thread in (first, second):
+        thread.join(30)
+        assert not thread.is_alive()
+    assert seen == ["64", "128"]
 
 
 def _patch_lookup(monkeypatch, lookup):

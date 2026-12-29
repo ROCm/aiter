@@ -5,7 +5,6 @@ import contextvars
 import functools
 import math
 import os
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -41,7 +40,7 @@ from aiter.fused_moe_registry import (  # noqa: F401
     make_fused_moe_impl_kernel_name,
     resolve_fused_moe_impl,
 )
-from aiter.jit.core import AITER_CONFIGS, AITER_CSRC_DIR, PY, bd_dir, mp_lock
+from aiter.jit.core import AITER_CONFIGS, AITER_CSRC_DIR, PY, mp_lock
 from aiter.jit.utils.chip_info import (  # noqa: F401
     get_cu_num,
     get_gfx,
@@ -4718,6 +4717,9 @@ def get_2stage_cfgs(
     row_keys = keys
 
     def MainFunc():
+        # Under the lock: another caller may have tuned the key meanwhile.
+        if _lookup_cfg(get_cfg_2stages(tune_file))[0] is not None:
+            return
         with open(untune_file, "a") as f:
             if os.path.getsize(untune_file) == 0:
                 f.write(
@@ -4872,9 +4874,14 @@ def get_2stage_cfgs(
         and config_file is None
         and os.environ.get("AITER_ONLINE_TUNE", "0") == "1"
     ):
-        lock_name = re.sub(r"[^\w.\-]", "_", str(keys))
-        lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{lock_name}")
-        mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
+        from aiter.moev2.dispatch.online import tune_lock
+
+        mp_lock(
+            tune_lock(untune_file),
+            MainFunc=MainFunc,
+            FinalFunc=FinalFunc,
+            build_after_wait=True,
+        )
         cfg_2stages = get_cfg_2stages(tune_file)
         cfg, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
