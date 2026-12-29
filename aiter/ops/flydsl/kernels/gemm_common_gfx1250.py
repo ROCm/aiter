@@ -434,6 +434,49 @@ def batched_situv2(pairs, *, consts, range_constexpr):
     return results
 
 
+def batched_situv2_gfx1250(pairs, *, consts, range_constexpr):
+    """Batched SiTUv2 on v_tanh_f32: 3 TRANS ops an element.
+
+        sigmoid(g) = 0.5 * (1 + tanh(g / 2))
+        beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)
+
+    The 1 / beta multipliers come from situv2_consts() (its tanh multipliers
+    are -2 log2(e) / beta). All tanh arguments first, then all tanh, then the
+    products, so the TRANS unit runs back to back.
+
+    Args:
+        pairs: list of (gate, up) f32 value pairs.
+        consts: SituV2Consts from situv2_consts().
+        range_constexpr: the FlyDSL ``range_constexpr`` helper.
+
+    Returns:
+        list of activated f32 values, same length as *pairs*.
+    """
+    _one = fx.Float32(1.0)
+    _half = fx.Float32(0.5)
+    to_inv = fx.Float32(-1.0 / (2.0 * LOG2E))
+    inv_beta = consts.gate_tanh_mul * to_inv
+    inv_lin = consts.up_tanh_mul * to_inv
+    N = len(pairs)
+    args = []
+    for i in range_constexpr(N):
+        g, u = pairs[i]
+        args.append(g * _half)  # sigmoid(gate)
+        args.append(g * inv_beta)  # tanh(gate / beta)
+        args.append(u * inv_lin)  # tanh(up / linear_beta)
+    rocdl.sched_barrier(0)
+    th = []
+    for i in range_constexpr(3 * N):
+        th.append(fx.Float32(rocdl.tanh(T.f32, as_ir_value(args[i]))))
+    rocdl.sched_barrier(0)
+    results = []
+    for i in range_constexpr(N):
+        sig = _half * (_one + th[3 * i])
+        gate_act = consts.beta * th[3 * i + 1] * sig
+        results.append(gate_act * (consts.linear_beta * th[3 * i + 2]))
+    return results
+
+
 def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_constexpr):
     """Batched silu/swiglu with pipelined tanh for better TRANS utilisation.
 
@@ -550,6 +593,59 @@ def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
 
 
+COMPUTE_A8W8_PROFILES = (
+    (256, 256, 128, 2, 2, 4),
+    (256, 256, 128, 2, 2, 2),
+    (256, 128, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 2),
+    (192, 128, 128, 2, 2, 3),
+    (128, 128, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 3),
+)
+
+
+L2_PREFETCH_LEAD = 4
+
+
+def compute_quad_src_c(
+    tile_m: int,
+    tile_n: int,
+    k_pair: int,
+    w_scale_32x32: bool,
+    k_tiles_class: int,
+) -> bool:
+    """Use Source C reuse for paired K-tiles with 32x32 scales on 192x128
+    and on 128x128 for K classes -2, 1 and 2."""
+    return (
+        w_scale_32x32
+        and k_pair == 2
+        and tile_n == 128
+        and (tile_m == 192 or (tile_m == 128 and k_tiles_class in (-2, 1, 2)))
+    )
+
+
+def compute_l2_prefetch_cfg_valid(
+    tile_m: int,
+    *,
+    w_scale_32x32: bool,
+    a_preshuffle: bool = False,
+    persistent_n_tiles: int = 1,
+    split_k: int = 1,
+    n_major: bool = False,
+) -> bool:
+    """Whether static compute-kernel configuration supports GL2 prefetch (_l2pf)."""
+    return (
+        w_scale_32x32
+        and not a_preshuffle
+        and persistent_n_tiles == 1
+        and int(split_k) == 1
+        and tile_m < 256
+        and not n_major
+    )
+
+
 # Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
 # issue order (bits 0x1 ALL_ALU, 0x8 MFMA/WMMA, and 0x400 TRANS cleared).
 SCHED_BARRIER_LOCK_WMMA = 0x3F6
@@ -580,14 +676,19 @@ def k_zigzag_quad_schedule(
 
 
 __all__ = [
+    "COMPUTE_A8W8_PROFILES",
     "DS_WAIT_LIMIT",
+    "L2_PREFETCH_LEAD",
     "LOG2E",
     "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
+    "batched_situv2_gfx1250",
     "cluster_dims_valid",
     "compute_kernel_k_pair",
+    "compute_l2_prefetch_cfg_valid",
+    "compute_quad_src_c",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",
