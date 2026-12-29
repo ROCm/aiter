@@ -1300,7 +1300,9 @@ def generate(out_dir, llvm_bin=None, asm_dir=None):
         else:
             os.remove(s)
         kernels[name] = {
-            "source_sha1": hashlib.sha1(d["src"].encode()).hexdigest(),
+            "source_sha1": hashlib.sha1(
+                d["src"].encode(), usedforsecurity=False
+            ).hexdigest(),
             "co_sha256": sha256(os.path.join(out_dir, f"{name}.co")),
         }
         rows.append(
