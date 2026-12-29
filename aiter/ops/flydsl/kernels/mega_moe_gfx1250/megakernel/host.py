@@ -92,9 +92,16 @@ class MegaKernel:
                     row=self.row,
                     tile_cap=stream_tile_cap(rows, t["tile_m"]),
                 )
-                self.route = torch.zeros(
-                    lay["bytes"] // 4, dtype=torch.int32, device=device
-                )
+                if t.get("m31_prefill") and epr == 16:
+                    # EP8 IOD decode may only use slots for the lifetime of
+                    # the model. Keep remote flags and other controls eager,
+                    # but defer the large local STREAM buffers until needed.
+                    self.route = None
+                    self._route_words = lay["bytes"] // 4
+                else:
+                    self.route = torch.zeros(
+                        lay["bytes"] // 4, dtype=torch.int32, device=device
+                    )
             else:
                 self.route = torch.empty(
                     geo.max_tokens_per_rank * config.topk,
@@ -123,7 +130,10 @@ class MegaKernel:
         arena.zero(self.regions[2])
         torch.cuda.synchronize(device)
         scale_shape = (rows // rep2, inter // 32 * rep2)
-        if slots_workspace is None:
+        if compact and self.route is None:
+            self.a2 = self.a2_scale = None
+            self._scale_shape = scale_shape
+        elif slots_workspace is None:
             self.a2 = torch.empty((rows, inter // 2), dtype=torch.uint8, device=device)
             self.a2_scale = torch.empty(scale_shape, dtype=torch.uint8, device=device)
         else:
@@ -168,6 +178,23 @@ class MegaKernel:
         # LDS (see ``_line_up``).
         self._rung = 0
         self._ladder = None
+
+    def _ensure_stream_workspace(self):
+        """Materialize EP8 IOD scratch at warmup or the first compact call.
+
+        The launch reads no peer's private scratch. Keep these allocations
+        alive across all later launches and graph replays, like eager ones.
+        """
+        if self.a2 is not None:
+            return
+        import torch
+
+        device = self.ctl.device
+        shape = (self.rows, self.config.geometry.inter_dim // 2)
+        a2 = torch.empty(shape, dtype=torch.uint8, device=device)
+        scales = torch.empty(self._scale_shape, dtype=torch.uint8, device=device)
+        route = torch.zeros(self._route_words, dtype=torch.int32, device=device)
+        self.a2, self.a2_scale, self.route = a2, scales, route
 
     def serves(self, recv_token_bound) -> bool:
         """Whether a step with this receive bound runs the megakernel: the
@@ -487,6 +514,7 @@ class MegaKernel:
         key = (stage1_act, placed, shared, self._rung, float(routed_scale), shared_add)
         if key in self._launches:
             return
+        self._ensure_stream_workspace()
         buf = self.ctl.data_ptr()
 
         def ptr(addr):
@@ -575,6 +603,7 @@ class MegaKernel:
 
         disp = arena.local_ptr(self.regions[0])
         if self.layout == "compact":
+            self._ensure_stream_workspace()
             # The GEMMs see the rows this step's bound can fill; senders and
             # receiver drop anything past it alike.
             rows = min(

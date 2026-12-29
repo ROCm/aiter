@@ -729,7 +729,10 @@ def _check_m31_workspace(ctx):
 
     from aiter import ActivationType
     from aiter.ops.flydsl.grouped_moe_gfx1250 import get_wmma_m_rep
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import SlotsMegaSet
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import (
+        CompactMegaSet,
+        SlotsMegaSet,
+    )
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import (
         MegaMoEConfig,
         MegaMoEGeometry,
@@ -762,6 +765,22 @@ def _check_m31_workspace(ctx):
             rep = get_wmma_m_rep(t["tile_m"], t["tile_n2"], 1, 4, "gemm2")
             check(v.a2.shape == (v.rows, 1536), "wrong FP4 capacity")
             check(v.a2_scale.shape == (v.rows // rep, 96 * rep), "wrong scale view")
+        geo = MegaMoEGeometry(ctx.rank % 8, 8, 6144, 3072, 128, 4, 256)
+        compact = CompactMegaSet(MegaMoEConfig(recipe, geo), Mock(), ctx.device)
+        mk = compact.for_bound(None)
+        check(compact.for_bound(8 * 128) is None, "unexpected compact decode")
+        check(compact.for_bound(8 * 128 + 1) is mk, "compact lower bound")
+        check(mk.a2 is mk.a2_scale is mk.route is None, "eager compact buffers")
+        mk._ensure_stream_workspace()
+        check(mk.a2.shape == (mk.rows, 1536), "compact FP4 capacity")
+        check(mk.a2_scale.numel() == mk.rows * 96, "compact scale capacity")
+        check(mk.route.numel() == mk._route_words, "compact route capacity")
+        scratch = mk.a2, mk.a2_scale, mk.route
+        mk._ensure_stream_workspace()
+        check(
+            all(a is b for a, b in zip(scratch, (mk.a2, mk.a2_scale, mk.route))),
+            "changed compact buffers",
+        )
     check.settle()
 
 
