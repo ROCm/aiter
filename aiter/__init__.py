@@ -66,8 +66,7 @@ AITER_TRITON_ONLY = os.getenv("AITER_TRITON_ONLY", "0") == "1"
 
 def _has_rocm_toolchain() -> bool:
     """Whether a ROCm install the JIT can build against was found."""
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "jit", "utils"))
-    from cpp_extension import IS_HIP_EXTENSION
+    from .jit.utils.cpp_extension import IS_HIP_EXTENSION
 
     return IS_HIP_EXTENSION
 
@@ -123,6 +122,8 @@ else:
     from .ops.norm import *
     from .ops.quant import *
     from .ops.gemm_op_a8w8 import *
+    from .ops.gemm_op_a8w8_fused_quant import *
+    from .ops.dsv41_indexer_query import *
     from .ops.gemm_op_a16w16 import *
     from .ops.gemm_op_a16w8 import *
     from .ops.gemm_op_a4w4 import *

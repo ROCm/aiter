@@ -7,10 +7,14 @@ tests/moe_dispatch/coverage_checks.py):
 
 - `classify`: how the resolver serves a problem a path takes: a plan, a gap (no plan
   from the path's segments), a ranking region that hands it to a named legacy branch,
-  a decline caused by its tuned row or by the plan it resolves to (a 1-stage plan with a
-  SiLU limit, tuned or default), or a raise (where legacy raises).
+  a decline caused by its tuned row or by the plan it resolves to (a ranked structure
+  without default params, such as one whose kernels do not apply the call's clamp), or
+  a raise (where legacy raises).
 - `row_status`: what the resolver does with the problem's exact tuned row: used, or
   why not (legacy's discard warning, or the decline).
+- `param_reasons`: for a plan a tuned row gives, whether each kernel segment's params
+  are a tuner candidate (`Segment.params_reason`; in CI over the shipped rows:
+  tests/moe_dispatch/row_params_checks.py).
 - `segment_errors`: segments whose `reach` does not hold: "ranked" in no ranking entry,
   "tuned" or "hibernating" in one, "tuned" run by no shipped tuned row, "hibernating"
   run by one or without a GPU test.
@@ -91,6 +95,16 @@ def row_status(problem, resolution) -> str | None:
     return f"discarded: {warning}" if warning else "discarded"
 
 
+def param_reasons(problem, plan) -> list:
+    """`(segment, reason)` for each segment of `plan` that runs a named kernel: its
+    `params_reason` for its params over the plan's (None: a tuner candidate)."""
+    return [
+        (c.segment, c.segment.params_reason(problem, Params(plan.params, **c.params)))
+        for c in plan.segments
+        if c.segment.prefixes and "kernel" in c.params
+    ]
+
+
 def segment_errors(paths, table=None, used=None, tested=frozenset()) -> list:
     """Errors in the `reach` of the paths' segments.
 
@@ -150,7 +164,10 @@ def boundary_errors(problem, segment) -> list | None:
     """How `segment`'s boundaries for `problem` break the op chain's dependencies, or
     None where no capability covers `problem` (given the call facts it requires)."""
     if not any(
-        cap.reject_reason(replace(problem, call=replace(problem.call, **cap.facts)))
+        cap.reject_reason(
+            replace(problem, call=replace(problem.call, **cap.facts)),
+            segment.applies_activation,
+        )
         is None
         for cap in segment.capabilities
     ):
