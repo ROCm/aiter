@@ -22,7 +22,7 @@ import aiter
 import aiter.ops.mha_v4 as mha_v4_module
 import aiter.ops.mha_v4_quant as mha_v4_quant_module
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.mha_v4 import (
     _K_SMOOTH_MIN_COMMON,
     _K_SMOOTH_SAMPLE_ROWS,
@@ -1140,6 +1140,21 @@ def _mxfp8_chain_inputs(case, batch, sequence, heads, dtype):
         values = torch.stack([magnitudes, -magnitudes], dim=1).flatten()
         tiles = -(-v.numel() // values.numel())
         v = values.repeat(tiles)[: v.numel()].reshape(shape).to("cuda")
+    elif case == "subnormal":
+        # Every fifth element of Q, K and V a subnormal of the dtype, of either sign.
+        tiny = torch.finfo(dtype).tiny / 8
+        for t in (q, k, v):
+            t.view(-1)[::5] = tiny
+            t.view(-1)[::10] = -tiny
+    elif case == "v_at_limit":
+        # One element at the chain's documented limit, 448 * 2^-116: with a largest |v| from there
+        # up, every bf16 subnormal rounds to a zero code. The rest is the largest bf16 subnormal,
+        # which the chain flushes and the stock calls keep. fp16 has no value as small as the
+        # limit, so there the rest is fp16's largest subnormal, which neither flushes.
+        info = torch.finfo(dtype)
+        v.fill_(info.tiny * (1 - info.eps))
+        v.view(-1)[::2] *= -1
+        v[0, 0, 0, 0] = 448 * 2.0**-116 if dtype == torch.bfloat16 else info.tiny
     elif case in ("misaligned_k", "misaligned_v"):
         # A contiguous view 4 bytes into its buffer: K takes the moments kernel's scalar loads,
         # V the stock calls, inside the same op.
@@ -1163,12 +1178,14 @@ _MXFP8_CHAIN_CASES = (
     "tiny_k",
     "zero_v",
     "v_midpoints",
+    "subnormal",
+    "v_at_limit",
     "misaligned_k",
     "misaligned_v",
 )
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 quantization")
+@skipif(get_gfx_runtime() != "gfx950", reason="gfx950 MXFP8 quantization")
 @parametrize("case", _MXFP8_CHAIN_CASES)
 @parametrize(
     "batch,sequence,heads,dtype",
@@ -1218,7 +1235,7 @@ def test_mha_v4_mxfp8_quant_chain_matches_stock(case, batch, sequence, heads, dt
         assert bool(actual[6].any()) == (case == "shared")
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 validation")
+@skipif(get_gfx_runtime() != "gfx950", reason="gfx950 MXFP8 validation")
 @parametrize("head_dim,fused", [(128, True), (256, False)])
 def test_mha_v4_mxfp8_takes_the_quant_chain(head_dim, fused):
     """mha_v4's MXFP8 hd128 call runs the fused chain, hd256 the stock calls; both give the
@@ -4295,7 +4312,7 @@ def benchmark_mxfp8_quant_chain(batch, sequence, heads, dtype):
     # Q, K and V read once, V twice (max, then codes), FP8 codes and E8M0 scales written.
     elements = q.numel()
     nbytes = 4 * elements * q.element_size() + 3 * elements + 2 * elements // 32
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         outputs, us = run_perftest(candidate)
         err = max(
@@ -4400,7 +4417,7 @@ def main():
         for batch, sequence, heads, dtype in itertools.product(
             args.batch, args.sequence_k, args.heads, args.dtype
         )
-        if 128 in args.head_dim
+        if 128 in args.head_dim and dtype in (dtypes.bf16, dtypes.fp16)
     ]
     if chain_rows:
         aiter.logger.info(
