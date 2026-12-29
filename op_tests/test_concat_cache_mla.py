@@ -825,7 +825,7 @@ def check_rope_under_gemm_load(
     gemm_b = torch.randn(4096, 4096, dtype=torch.bfloat16, device=device)
     gemm_out = gemm_a @ gemm_b
     gemm_stream = torch.cuda.Stream(device=device)
-    torch.cuda.synchronize()
+    torch.cuda.synchronize(device)
     # Launches with a wrong Q and launches with a wrong K.
     wrong = torch.zeros(2, dtype=torch.long, device=device)
     for _ in range(launches):
@@ -854,7 +854,7 @@ def check_rope_under_gemm_load(
             # NaN (not written) counts as wrong.
             wrong[i] += (~((out.float() - refs[i]).abs() <= tols[i])).any()
     wrong_q, wrong_k = wrong.tolist()
-    torch.cuda.synchronize()
+    torch.cuda.synchronize(device)
     tag = (
         f"T={num_tokens} H={num_heads} KV heads={num_kv_heads} {dtype} with GEMMs "
         f"on another stream: {wrong_q} launches with a wrong Q and {wrong_k} with "
