@@ -68,6 +68,7 @@ SHAPES = [
     (513, 2560, 512, 11),  # Qwen3.8-Flash-Next TP=2 (INTER 384 pads to 512)
     (513, 2560, 256, 11),  # Qwen3.8-Flash-Next TP=4 (INTER 160 pads to 256)
     (512, 2048, 512, 10),  # Qwen3-Coder-Next TP=1
+    (256, 2048, 512, 8),  # Qwen4-35B-A3B TP=1
     (256, 6144, 2048, 8),  # GLM-5.3 TP=1
     (256, 6144, 3072, 6),  # Inkling TP=1
     (384, 6144, 2048, 8),  # MiMo-V2.5-Pro TP=1
@@ -79,6 +80,8 @@ SHAPES = [
     (289, 4096, 512, 9),  # GLM-5.3-Flash TP=4 shared-expert variant
     (289, 4096, 256, 9),  # GLM-5.3-Flash TP=8 shared-expert variant
     (64, 4096, 4096, 2),  # Muse Spark Open 816B TP=4 + EP=4 (64 local experts)
+    (16, 4096, 1536, 7),  # Qwen3-VL A4W4 E16
+    (32, 4096, 1536, 7),  # Qwen3-VL A4W4 E32
 ]
 
 

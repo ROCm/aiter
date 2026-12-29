@@ -5,7 +5,7 @@ scales).
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and `dtypes.i4x2` weights on gfx942
 and gfx950 whose activations stay bf16: Silu and SiTUv2, g1u1, separated gate/up,
-outside AITER_ONLINE_TUNE, without `quant_dtype_a2`, global scales, scatter, HERD
+outside AITER_ONLINE_TUNE, without global scales, scatter, HERD
 routing, deterministic mode or registered presort. These resolve to the legacy untuned
 a16wi4 FlyDSL fallback or a tuned FlyDSL `abf16_wint4` row; neither stage quantizes.
 Calls with `doweight_stage1` (no a16wi4 segment applies the routing weights in stage
@@ -84,6 +84,7 @@ PATH = paths.Path(
     why_not=why_not,
     dispatch_record=LOCAL.dispatch_record,
     entry="op",
+    resolve=LOCAL.resolve_call,
     segments=SEGMENTS,
     supported_archs=frozenset(ARCHS),
     takes=takes,

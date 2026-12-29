@@ -484,8 +484,25 @@ def _cw_walk(
             v_off,
             rr,
         )
+        # The copier and compute waves run the same s_barriers, two a step (B_j and
+        # D_j): an unpaired one lets the compute waves run ahead of the copies. So
+        # every LDS read of an async copy sits between explicit barriers, leaving the
+        # compiler no barrier to add.
         for j in range(n_chunks):
-            gl.amd.cdna4.async_copy.wait_group(1)  # chunk j landed + B_j
+            gl.amd.cdna4.async_copy.wait_group(1)
+            gl.barrier()  # B_j: chunk j landed, and the gate and partials of chunk cf
+            # Chunk cf's gate and partner partials (copied at step j - 2), read before
+            # this step's copies; unused before step D + 1.
+            cf = j - 1 - CW_D
+            cs = gl.maximum(cf, 0) % 3
+            g1 = gl.amd.cdna4.async_copy.load_shared_relaxed(s_g.index(cs), CW_LV)
+            pp1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
+                s_pp64.index(cs).slice(0, C), CW_LP
+            )
+            pv1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
+                s_pp64.index(cs).slice(0, C), gl.SliceLayout(1, CW_LV)
+            )
+            gl.barrier()  # D_j
             cg = gl.maximum(j + 1 - CW_D, 0)
             tg = tok_base + cg * C
             lg = j + 1 >= CW_D
@@ -505,23 +522,17 @@ def _cw_walk(
             if j >= 1:
                 _cw_pub(cw, own0, j - 1, C)
             if j >= CW_D + 1:
-                cf = j - 1 - CW_D
-                g1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-                    s_g.index(cf % 3), CW_LV
-                )
-                pp1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-                    s_pp64.index(cf % 3).slice(0, C), CW_LP
-                )
-                pv1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-                    s_pp64.index(cf % 3).slice(0, C), gl.SliceLayout(1, CW_LV)
-                )
                 _cw_fin(cw, cf, pp1, pv1, g1, H, V, C)
-        # Drain: normalize the last D + 1 chunks.
+        # Drain: normalize the last D + 1 chunks, their gates and partials from global
+        # memory (an LDS read here would need a barrier the compute waves lack).
         n = n_chunks
+        pq0 = _cw_ldp(cw, n - 6, C)
         pq1 = _cw_ldp(cw, n - 5, C)
         pq2 = _cw_ldp(cw, n - 4, C)
         pq3 = _cw_ldp(cw, n - 3, C)
         pq4 = _cw_ldp(cw, n - 2, C)
+        gq0 = _cw_ldg(cw, gate, gate_stride, g_off, n - 6, C)
+        gq1 = _cw_ldg(cw, gate, gate_stride, g_off, n - 5, C)
         gq2 = _cw_ldg(cw, gate, gate_stride, g_off, n - 4, C)
         gq3 = _cw_ldg(cw, gate, gate_stride, g_off, n - 3, C)
         gq4 = _cw_ldg(cw, gate, gate_stride, g_off, n - 2, C)
@@ -534,19 +545,8 @@ def _cw_walk(
             is_pure=False,
             pack=1,
         )
-        c6 = gl.maximum(n - 6, 0)
-        g6 = gl.amd.cdna4.async_copy.load_shared_relaxed(s_g.index(c6 % 3), CW_LV)
-        g5 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-            s_g.index(gl.maximum(n - 5, 0) % 3), CW_LV
-        )
-        pp6 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-            s_pp64.index(c6 % 3).slice(0, C), CW_LP
-        )
-        pv6 = gl.amd.cdna4.async_copy.load_shared_relaxed(
-            s_pp64.index(c6 % 3).slice(0, C), gl.SliceLayout(1, CW_LV)
-        )
-        _cw_fin(cw, n - 6, pp6, pv6, g6, H, V, C)
-        _cw_fin(cw, n - 5, pq1[0], pq1[1], g5, H, V, C)
+        _cw_fin(cw, n - 6, pq0[0], pq0[1], gq0, H, V, C)
+        _cw_fin(cw, n - 5, pq1[0], pq1[1], gq1, H, V, C)
         _cw_fin(cw, n - 4, pq2[0], pq2[1], gq2, H, V, C)
         _cw_fin(cw, n - 3, pq3[0], pq3[1], gq3, H, V, C)
         _cw_fin(cw, n - 2, pq4[0], pq4[1], gq4, H, V, C)
@@ -591,6 +591,7 @@ def _cw_walk(
             gt = gl.amd.cdna4.async_copy.load_shared_relaxed(
                 s_gt.index(cur).slice(0, K), gl.SliceLayout(1, MMA)
             )
+            gl.barrier()  # D_j: the copiers read chunk cf's gate and partials
             big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True)
             qd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
                 s_qd.index(cur), gl.DotOperandLayout(0, MMA, 8)
@@ -653,18 +654,26 @@ def _scf_rel(pfl, pst, seg, val, N: gl.constexpr, CM: gl.constexpr = ""):
 def _sv2_step(h, j, n_upd, sc, ra, rb, s_hh, MASKED: gl.constexpr):
     s0, s_last, A_base, b_base, h_base, a_off, b_off, HKK, HKV, pfl, pst, pep = sc
     MMA: gl.constexpr = h.type.layout
-    # Publish h_in of segment s0 + j - 1 (its store is older than the last loads).
+    # A step's VMEM ops per thread: the flag store, NA 16 B loads of A, and NB
+    # accesses of 4 elements each to load b and to store h_in.
+    NW: gl.constexpr = gl.num_warps()
+    A_BITS: gl.constexpr = A_base.dtype.element_ty.primitive_bitwidth
+    NA: gl.constexpr = 128 * 128 * A_BITS // (8 * 16 * 64 * NW)
+    NB: gl.constexpr = 128 * s_hh.shape[1] // (4 * 64 * NW)
+    # Publish h_in of segment s0 + j - 1: with one step's ops left in flight, its
+    # store has retired.
     _scf_rel(
         pfl,
         pst,
         s0 + gl.maximum(j - 1, 0),
         gl.where(j >= 1, pep, 0),
-        5 if s_hh.shape[1] == 16 else 7,
+        1 + NA + 2 * NB,
     )
     # [8 t, 2 h, 4 g, 16 r, 16 b] memory order -> the [128, 128] A operand (register no-op)
     x = ra.reshape([8, 2, 4, 16, 2, 8]).permute((0, 3, 1, 4, 2, 5)).reshape([128, 128])
     a_op = gl.convert_layout(x, gl.DotOperandLayout(0, MMA, 8)).to(gl.bfloat16)
-    b_cur = rb.to(gl.float32)
+    # A_seg holds A - I, so the identity part of the update, h itself, is added in fp32.
+    b_cur = rb.to(gl.float32) + h
     sl = gl.minimum(s0 + j + 2, s_last)
     s_hh.store(h.to(gl.bfloat16))
     gl.barrier()
@@ -676,11 +685,11 @@ def _sv2_step(h, j, n_upd, sc, ra, rb, s_hh, MASKED: gl.constexpr):
         live = j < n_upd
         h = gl.where(live, hn, h)
         gl.amd.cdna4.buffer_store(
-            h.to(gl.bfloat16), h_ptr, b_off, mask=(b_off >= 0) & live
+            h.to(h_base.dtype.element_ty), h_ptr, b_off, mask=(b_off >= 0) & live
         )
     else:
         h = hn
-        gl.amd.cdna4.buffer_store(h.to(gl.bfloat16), h_ptr, b_off)
+        gl.amd.cdna4.buffer_store(h.to(h_base.dtype.element_ty), h_ptr, b_off)
     return h, ra, rb
 
 
@@ -878,11 +887,16 @@ def k2_ab_fused_gluon(
     s_base = (i_seg * H + i_h) * (K * V)
     gl.amd.cdna4.async_copy.wait_group(0)
     gl.barrier()
-    # Store A_seg and b_seg in the scan's load order, 16 B per thread.
+    # Store A_seg - I and b_seg in the scan's load order, 16 and 8 elements per
+    # thread. On channels that barely decay A_seg stays near I, so rounding A_seg
+    # itself compounds over the segments; A_seg - I is small there.
     NH: gl.constexpr = BW // 64
     LA: gl.constexpr = gl.BlockedLayout(
         [1, 1, 1, 16], [1, 1, 64, 1], [NUM_WARPS, 1, 1, 1], [3, 2, 1, 0]
     )
+    # A select on the diagonal: subtracting an identity tile instead needs far
+    # more VGPRs.
+    h_a = gl.where(o_k_m[:, None] == o_w_m[None, :], h_a - 1.0, h_a)
     xa = h_a.to(h_out_a.dtype.element_ty).reshape([8, 16, NH, 2, 4, 8])
     xa = xa.permute((0, 2, 4, 1, 3, 5)).reshape([8, NH, 64, 16])
     oa = _offs(LA, [8, NH, 64, 16], [2048, 1024, 16, 1])
