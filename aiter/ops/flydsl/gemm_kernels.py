@@ -366,6 +366,17 @@ def flydsl_hgemm_workspace_shape_supported(params: dict, m: int, n: int, k: int)
     return validate_gemm_a16w16_candidate(m, n, k, config) is not None
 
 
+def _packed_aligned(x: Tensor) -> Tensor:
+    """``x``, or a copy of it with the packed rows and the 16-byte-aligned base and row
+    stride that the gfx950 DMA kernels' launchers require. ``contiguous()`` alone keeps a
+    packed view with another base, such as ``buf[1:].view(...)``, and the stride of a
+    single row cut from a wider buffer."""
+    x = x.contiguous()
+    if x.data_ptr() % 16 or x.stride(0) * x.element_size() % 16:
+        x = x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
 def flydsl_hgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -533,14 +544,11 @@ def flydsl_hgemm(
                 stream=launch_stream,
             )
     if policy == "bs":
-        # A tuned row can serve strided inputs too. Preserve the legacy
-        # public HGEMM normalization; only the device kernel requires
-        # contiguous A/B. Copies must precede its launch on the same stream.
+        # A tuned row can serve strided or misaligned inputs too. Preserve the
+        # legacy public HGEMM normalization; only the device kernel requires
+        # packed, aligned A/B. Copies must precede its launch on the same stream.
         with torch.cuda.stream(launch_stream):
-            if not a.is_contiguous():
-                a = a.contiguous()
-            if not b.is_contiguous():
-                b = b.contiguous()
+            a, b = _packed_aligned(a), _packed_aligned(b)
         return gemm_a16w16_band(
             a,
             b,
@@ -591,19 +599,9 @@ def flydsl_hgemm(
         )
         # Row-major A/B as for the legacy path; a bpreshuffled B is read in place.
         with torch.cuda.stream(launch_stream):
-            if not a.is_contiguous():
-                a = a.contiguous()
-            # ``.contiguous()`` is a no-op on an already-contiguous view, so a 16-byte-misaligned base (e.g.
-            # ``buf[1:].view(...)``) survives it; the ring launcher requires an aligned base, so realign by copy.
-            if a.data_ptr() % 16:
-                a = a.clone()
-            if not b.is_contiguous():
-                b = b.contiguous()
-            if b.data_ptr() % 16:
-                b = b.clone()
             return gemm_a16w16_ring(
-                a,
-                b,
+                _packed_aligned(a),
+                _packed_aligned(b),
                 out,
                 "aiter" if bpreshuffle else False,
                 ring_name_tiling(params),
@@ -640,19 +638,15 @@ def flydsl_hgemm(
         mt, ks, ring_depth = tiling
         with torch.cuda.stream(launch_stream):
             # Row-major A/B as for the legacy path; a bpreshuffled B is read in place.
-            if a.stride(1) != 1 or a.stride(0) * a.element_size() % 16:
-                a = a.contiguous()
-            # A contiguous view with an aligned row stride can still have a 16-byte-misaligned base (e.g.
-            # ``buf[1:].view(...)``); the split-K ring launcher requires an aligned base, so realign by copy.
-            if a.data_ptr() % 16:
-                a = a.clone()
-            if not b.is_contiguous():
-                b = b.contiguous()
-            if b.data_ptr() % 16:
-                b = b.clone()
+            if (
+                a.stride(1) != 1
+                or a.stride(0) * a.element_size() % 16
+                or a.data_ptr() % 16
+            ):
+                a = _packed_aligned(a)
             return gemm_a16w16_ring_splitk(
                 a,
-                b,
+                _packed_aligned(b),
                 out,
                 ks,
                 ring_depth,
@@ -702,12 +696,10 @@ def flydsl_hgemm(
                 main_loop_unroll=policy in ("ht", "hti"),
             )
 
-    if not a.is_contiguous():
-        a = a.contiguous()
-    if not b.is_contiguous():
-        b = b.contiguous()
-    if bias is not None and not bias.is_contiguous():
-        bias = bias.contiguous()
+    with torch.cuda.stream(launch_stream):
+        a, b = _packed_aligned(a), _packed_aligned(b)
+        if bias is not None:
+            bias = bias.contiguous()
 
     user_kwargs = {
         "block_m": block_m,

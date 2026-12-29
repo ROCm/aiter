@@ -1544,14 +1544,24 @@ def test_hgemm_tuned_strides(m, n, k, dtype, layout):
     from aiter.tuned_gemm import gemm_a16w16_out
 
     torch.manual_seed(SEED)
-    if layout[0] == "t":
-        a = torch.empty((k, m), dtype=dtype, device="cuda").uniform_(-1, 1).t()
-    else:
-        a = torch.empty((m, k * 2), dtype=dtype, device="cuda").uniform_(-1, 1)[:, ::2]
-    if layout[1] == "t":
-        w = torch.empty((k, n), dtype=dtype, device="cuda").uniform_(-1, 1).t()
-    else:
-        w = torch.empty((n, k * 2), dtype=dtype, device="cuda").uniform_(-1, 1)[:, ::2]
+
+    def operand(rows, kind):
+        """[rows, k]: transposed, every second column, packed from an odd element, or all
+        but the first column of a wider buffer."""
+        if kind == "t":
+            return (
+                torch.empty((k, rows), dtype=dtype, device="cuda").uniform_(-1, 1).t()
+            )
+        if kind == "o":
+            flat = torch.empty(rows * k + 1, dtype=dtype, device="cuda").uniform_(-1, 1)
+            return flat[1:].view(rows, k)
+        if kind == "p":
+            wide = torch.empty((rows, k + 1), dtype=dtype, device="cuda")
+            return wide.uniform_(-1, 1)[:, 1:]
+        wide = torch.empty((rows, k * 2), dtype=dtype, device="cuda").uniform_(-1, 1)
+        return wide[:, ::2]
+
+    a, w = operand(m, layout[0]), operand(n, layout[1])
     out = torch.empty((m, n), dtype=dtype, device="cuda")
     ref = run_torch(a, w, dtype)
 
@@ -2671,7 +2681,14 @@ def main():
         [
             test_hgemm_tuned_strides(m, n, k, dtypes.bf16, layout)
             for (m, n, k), layout in itertools.product(
-                ((16, 18432, 1536), (112, 20480, 7168)), ("ss", "st", "ts", "tt")
+                # band-stream tiles, and full-tile ones
+                (
+                    (16, 18432, 1536),
+                    (112, 20480, 7168),
+                    (16, 2560, 640),
+                    (1, 2560, 640),  # contiguous() keeps a single row's stride
+                ),
+                ("ss", "st", "ts", "tt", "oo", "pp"),
             )
         ],
     )
