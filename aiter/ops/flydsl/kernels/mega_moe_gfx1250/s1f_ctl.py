@@ -821,11 +821,12 @@ class _Stage1Fusion:
         return self._packed_sc
 
     def _variant_tokens(self, shared_experts=None):
-        """Use the same launch order at startup and the first collective.
+        """Return one token count per distinct launch, in the same order for
+        startup and the first collective.
 
-        Besides the producer variant, cover both sides of the placed W1
-        fixed-stride bound (``_s1f_loc_static``) and the shared gate/up tile
-        threshold (``compact_rows``).
+        For each producer variant, distinguish both sides of the fixed-stride
+        walk's token bound for a placed W1 (``_s1f_loc_static``) and, with shared
+        experts, the compact gate/up row bound (``compact_rows``).
         """
         compact_rows = shared_experts.compact_rows if shared_experts is not None else -1
         reps = {}

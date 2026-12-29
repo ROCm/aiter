@@ -1009,6 +1009,23 @@ def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
     assert MM.MegaMoEGfx1250.m_tile(moe) == 64
 
 
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        ((1, 16, 2), torch.float32),  # A byte view would look like [1,16,8].
+        ((1, 32, 8), torch.uint8),  # 16x32 blocks
+        ((1, 16, 7), torch.uint8),  # wrong K
+        ((2, 512, 8), torch.uint8),  # wrong expert count
+    ],
+)
+def test_shared_checkpoint_rejects_invalid_scales(shape, dtype):
+    from aiter.ops.flydsl.shared_expert import shuffle_shared_gate_up
+
+    w1 = torch.empty(1, 512, 256, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="weight scale"):
+        shuffle_shared_gate_up(w1, torch.empty(shape, dtype=dtype))
+
+
 @pytest.mark.parametrize("down_rows", [1, 32])
 @pytest.mark.parametrize("rows", [1, 32])
 def test_shared_checkpoint_packing_preserves_scale_groups(monkeypatch, rows, down_rows):
@@ -1025,7 +1042,8 @@ def test_shared_checkpoint_packing_preserves_scale_groups(monkeypatch, rows, dow
     s1 = torch.randint(120, 128, (1, 512 // rows, 8), dtype=torch.uint8)
     s2 = torch.randint(120, 128, (1, 256 // down_rows, 8), dtype=torch.uint8)
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
-    shared = pipeline._pack_shared(torch.empty(1, 256), ((w1, s1), (w2, s2)))
+    raw_s1 = s1.view(dtypes.fp8_e8m0) if rows == 1 else s1
+    shared = pipeline._pack_shared(torch.empty(1, 256), ((w1, raw_s1), (w2, s2)))
     assert shared.scale_rows == (rows, down_rows)
     order = torch.arange(512).view(2, -1, rows).transpose(0, 1).flatten()
     scale_order = torch.arange(512 // rows).view(2, -1).t().flatten()

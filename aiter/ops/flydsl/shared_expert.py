@@ -51,10 +51,20 @@ def _gate_up_activation(activation: ActivationType, limit: float):
     return act, limit or (7.0 if act == "swiglu" else float("inf"))
 
 
+def _weight_scale_rows(weight: torch.Tensor, scale: torch.Tensor) -> int:
+    e, n, k = weight.shape
+    for rows in (1, 32):
+        if n % rows == 0 and k % 32 == 0 and scale.shape == (e, n // rows, k // 32):
+            return rows
+    raise ValueError(f"Expected 1x32 or 32x32 weight scales for {(e, n, k)}")
+
+
 def shuffle_shared_gate_up(w1: torch.Tensor, scale: torch.Tensor):
     """Pack [E,2I,H] gate-then-up weights and raw E8M0 scales for SharedExperts."""
+    if scale.dtype not in (torch.uint8, dtypes.fp8_e8m0):
+        raise ValueError("Expected E8M0 weight scales")
     # Move each scale row with all the weight rows it covers.
-    rows = 1 if scale.shape[1] == w1.shape[1] else 32
+    rows = _weight_scale_rows(w1, scale)
     w1 = interleave_gate_up_rows(w1.unflatten(1, (-1, rows))).flatten(1, 2)
     scale = interleave_gate_up_rows(scale.view(torch.uint8))
     if rows == 1:
@@ -68,7 +78,9 @@ class SharedExperts:
     ``x`` is [M,H], ``x_scale`` [M,H/32], in original local token order.
     They bypass dispatch entirely; every shared expert reads the same input.
     W1 [E,2I,H] and W2 [E,H,I] use ``shuffle_weight(..., layout=(16,16))``.
-    Use ``shuffle_shared_gate_up`` to pack W1 and its scales together.
+    Pack W1 and its scales together with ``shuffle_shared_gate_up`` from the
+    original gate-then-up checkpoint. Rebuild old 32x32 GGUU or GUGU buffers
+    from that source because their shapes cannot distinguish the row order.
     For a weight [E,N,K], the E8M0 scale shape determines its layout.
 
     * [E,N/32,K/32] is row-major 32x32. W1 interleaves 32G/32U blocks
@@ -97,16 +109,6 @@ class SharedExperts:
             raise ValueError("shared inputs require x[M,H], w1[E,2I,H], w2[E,H,I]")
         m, hidden = x.shape
         experts, output_hidden, inter = w2.shape
-        up_rows = 1 if w1_scale.shape == (experts, 2 * inter, hidden // 32) else 32
-        down_rows = 1 if w2_scale.shape == (experts, hidden, inter // 32) else 32
-        expected = (
-            (x, (m, hidden), fp8),
-            (x_scale, (m, hidden // 32), torch.uint8),
-            (w1, (experts, 2 * inter, hidden), fp8),
-            (w1_scale, (experts, 2 * inter // up_rows, hidden // 32), torch.uint8),
-            (w2, (experts, hidden, inter), fp8),
-            (w2_scale, (experts, hidden // down_rows, inter // 32), torch.uint8),
-        )
         if (
             experts < 1
             or output_hidden != hidden
@@ -119,16 +121,28 @@ class SharedExperts:
                 "shared experts need E >= 1, positive H divisible by 256, "
                 "and I >= 256 divisible by 128"
             )
-        for tensor, shape, dtype in expected:
+        if w1.shape != (experts, 2 * inter, hidden):
+            raise ValueError("Expected w1[E,2I,H]")
+        if x_scale.shape != (m, hidden // 32):
+            raise ValueError("Expected x_scale[M,H/32]")
+        up_rows = _weight_scale_rows(w1, w1_scale)
+        down_rows = _weight_scale_rows(w2, w2_scale)
+        for tensor, dtype in (
+            (x, fp8),
+            (w1, fp8),
+            (w2, fp8),
+            (x_scale, torch.uint8),
+            (w1_scale, torch.uint8),
+            (w2_scale, torch.uint8),
+        ):
             if (
-                tuple(tensor.shape) != shape
-                or tensor.dtype != dtype
+                tensor.dtype != dtype
                 or tensor.device != x.device
                 or not tensor.is_cuda
                 or not tensor.is_contiguous()
             ):
                 raise ValueError(
-                    f"shared tensor must be contiguous {dtype} {shape} on {x.device}"
+                    f"shared tensor must be contiguous {dtype} on {x.device}"
                 )
         self.scale_rows = (up_rows, down_rows)
         self.x, self.x_scale = x, x_scale
