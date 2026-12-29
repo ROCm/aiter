@@ -417,6 +417,90 @@ def test_op(
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
 
 
+def _exact_values(shape, choices):
+    """Values that keep every partial sum of the GEMM exact in float32."""
+    values = torch.tensor(choices, device="cuda", dtype=torch.float32)
+    return values[torch.randint(len(choices), shape, device="cuda")]
+
+
+@pytest.mark.parametrize(
+    "n, k, unpadded_n, unpadded_k, gate_up",
+    [
+        (6144, 3072, 5760, 2880, True),  # gpt-oss-120b TP1 gate-up
+        (3072, 3072, 2880, 2880, False),  # TP1 down
+        (1024, 3072, 720, 2880, True),  # TP8 gate-up
+        (3072, 512, 2880, 360, False),  # TP8 down, K % 32 != 0
+    ],
+)
+@pytest.mark.parametrize("m", [16, 300, 2080])  # block_m 16 and larger
+def test_unpadded_widths(m, n, k, unpadded_n, unpadded_k, gate_up):
+    """Padded layers with the model widths in unpadded_N and unpadded_K."""
+    if get_arch() != "gfx950":
+        pytest.skip("Only gfx950 skips the padding above block_m 16.")
+    torch.manual_seed(0)
+    n_expts, topk = 32, 4
+    _, rdata, gindx, sindx = init_routing_data(m, n_expts, topk, gate_up, not gate_up)
+
+    x = _exact_values((m if gate_up else m * topk, k), [-1, -0.5, 0, 0.25, 1])
+    x[:, unpadded_k:] = 0
+    w = _exact_values((n_expts, k, n), [-6, -2, -0.5, 0, 1, 4])
+    bias = _exact_values((n_expts, n), [-4, -1, 0, 2])
+    gammas = None if gate_up else _exact_values((m * topk,), [0.125, 0.25, 0.5])
+
+    scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+    w_q, w_scales = downcast_to_mxfp(w.bfloat16(), torch.uint8, axis=1)
+    w_ref = upcast_from_mxfp(w_q, w_scales, torch.bfloat16, axis=1)
+    w_scales, swizzle = shuffle_scale_moe(
+        w_scales,
+        arch="gfx950",
+        preshuffle_factor=32,
+        scale_kwidth=8,
+        return_layout=True,
+    )
+    x_fp8 = downcast_to_static_fp8(x, scale)
+    ref = moe_gemm_torch(
+        x[:, :unpadded_k].bfloat16(),
+        w_ref[:, :unpadded_k, :unpadded_n],
+        bias[:, :unpadded_n],
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        gate_up,
+    ).bfloat16()
+    n_out = ref.shape[1]
+    if gate_up:
+        # torch.empty reuses this block, so an unwritten column stays 1.
+        dirty = torch.full((m * topk, n // 2), 1, dtype=torch.bfloat16, device="cuda")
+        del dirty
+    y = moe_gemm_a8w4(
+        x_fp8,
+        w_q,
+        None,
+        w_scales,
+        scale,
+        None,
+        bias,
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        swizzle,
+        torch.bfloat16,
+        gate_up,
+        unpadded_N=unpadded_n,
+        unpadded_K=unpadded_k,
+    )
+    if gate_up:
+        # SwiGLU rounds; the other stage is exact.
+        torch.testing.assert_close(y[:, :n_out], ref, rtol=1 / 128, atol=1e-6)
+        if rdata.block_m > 16:
+            # The next GEMM reads these columns.
+            assert torch.count_nonzero(y[:, n_out:]) == 0
+    else:
+        assert torch.equal(y[:, :n_out], ref)
+
+
 def _skip_unless_supported(backend, preshuffled):
     if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
         pytest.skip("Kernel not supported on this GPU.")
