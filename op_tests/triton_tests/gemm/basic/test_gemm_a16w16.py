@@ -374,7 +374,7 @@ def test_gemm_a16w16_gfx1250_gptoss_96cu_lookup(N, K, monkeypatch):
 
 
 @pytest.mark.parametrize("N, K", _GPTOSS_SHAPES)
-@pytest.mark.parametrize("M", [1, 64, 1000, 2049, 3073, 8192])
+@pytest.mark.parametrize("M", [1, 64, 128, 168, 256, 1000, 2049, 3073, 8192])
 def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     if not is_gluon_supported():
         pytest.skip("Gluon not supported on this architecture")
@@ -384,3 +384,17 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
     )
+
+
+@pytest.mark.parametrize("layout", ["TT", "NT"])
+def test_gemm_a16w16_router_layouts(layout):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+
+    M, N, K = 200, 128, 2880
+    x, w, _, _, y = generate_gemm_a16w16_inputs(M, N, K, torch.bfloat16, layout=layout)
+    y.fill_(float("nan"))
+
+    gemm_a16w16(x, w, y=y, backend="gluon")
+
+    torch.testing.assert_close(y, F.linear(x, w), atol=1e-1, rtol=1e-2)

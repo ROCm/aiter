@@ -25,7 +25,42 @@ SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1250"]
 
 
 def test_moe_sorting_opus_host_dispatch_boundaries():
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() == "gfx942":
+        device_id = torch.cuda.current_device()
+        expect_multi = {
+            (63, 8): False,
+            (64, 8): True,
+            (63, 16): False,
+            (64, 16): True,
+            (32, 32): False,
+            (33, 32): True,
+            (16, 64): False,
+            (17, 64): True,
+            (8, 128): False,
+            (9, 128): True,
+            (1, 129): True,
+            (1, 257): True,
+            (24, 257): True,
+            (1, 385): True,
+            (1, 512): True,
+        }
+        for (token, E), multi in expect_multi.items():
+            auto_workspace = aiter.moe_sorting_opus_get_workspace_size(
+                token, E, 8, 0, device_id
+            )
+            assert (
+                auto_workspace > 0
+            ) == multi, f"unexpected auto dispatch for E={E}, M={token}"
+            assert (
+                aiter.moe_sorting_opus_get_workspace_size(token, E, 8, 1, device_id)
+                == 0
+            ), f"forced oneshot failed for E={E}, M={token}"
+            assert (
+                aiter.moe_sorting_opus_get_workspace_size(token, E, 8, 2, device_id) > 0
+            ), f"forced multi failed for E={E}, M={token}"
+        return
+
+    if get_gfx_runtime() != "gfx950":
         device_id = torch.cuda.current_device()
         assert aiter.moe_sorting_opus_get_workspace_size(1, 384, 8, 0, device_id) == 0
         assert aiter.moe_sorting_opus_get_workspace_size(1, 385, 8, 0, device_id) == 0
@@ -73,7 +108,7 @@ def test_moe_sorting_opus_workspace_uses_explicit_device():
     try:
         workspace = aiter.moe_sorting_opus_get_workspace_size(8, 256, 8, 0, target)
         assert torch.cuda.current_device() == original
-        if _device_arch(target) == "gfx950":
+        if _device_arch(target) in ("gfx942", "gfx950"):
             assert workspace > 0
     finally:
         torch.cuda.set_device(original)
@@ -87,14 +122,53 @@ def test_moe_sorting_opus_workspace_switches_arch_policy():
         aiter.logger.warning("arch-switch test requires gfx950 and non-gfx950 devices")
         return
 
+    # M=1 is multi-phase at E=385 on gfx950 only, and at E=256 on gfx942 only.
+    E = 256 if arches[other] == "gfx942" else 385
     original = torch.cuda.current_device()
     try:
         torch.cuda.set_device(other)
-        assert aiter.moe_sorting_opus_get_workspace_size(1, 385, 8, 0, gfx950) > 0
+        assert (aiter.moe_sorting_opus_get_workspace_size(1, E, 8, 0, gfx950) > 0) == (
+            E == 385
+        )
         torch.cuda.set_device(gfx950)
-        assert aiter.moe_sorting_opus_get_workspace_size(1, 385, 8, 0, other) == 0
+        assert (aiter.moe_sorting_opus_get_workspace_size(1, E, 8, 0, other) > 0) == (
+            E == 256
+        )
     finally:
         torch.cuda.set_device(original)
+
+
+def test_moe_sorting_opus_rejects_short_workspace():
+    """A multi-phase sort without enough workspace raises instead of faulting."""
+    token, E, topk = 1, 257, 9
+    topk_ids = torch.arange(topk, dtype=dtypes.i32).repeat(token, 1)
+    topk_weights = torch.rand((token, topk), dtype=dtypes.fp32)
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids = (
+        run_torch_moe_sorting(topk_ids, topk_weights, E)
+    )
+    moe_buf = torch.empty((token, 128), dtype=dtypes.bf16)
+    ws_size = aiter.moe_sorting_opus_get_workspace_size(token, E, topk, 2)
+    for workspace in (None, torch.empty(ws_size - 1, dtype=torch.uint8)):
+        try:
+            aiter.moe_sorting_opus_fwd(
+                topk_ids,
+                topk_weights,
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                moe_buf,
+                E,
+                BLOCK_SIZE_M,
+                None,
+                None,
+                workspace,
+                2,
+            )
+        except RuntimeError as e:
+            assert "workspace" in str(e), e
+        else:
+            raise AssertionError("moe_sorting_opus_fwd ran without enough workspace")
 
 
 def _device_arch(device_id: int) -> str:
@@ -1138,6 +1212,69 @@ def test_moe_sorting_cuda_graph_capture(
     )
 
 
+def test_moe_sorting_flydsl_under_contention(
+    dtype, token=9000, model_dim=5120, E=384, topk=6, iters=200
+):
+    """FlyDSL sort with a GEMM and a VALU kernel running on a side stream.
+
+    p23_kernel without the barrier before its Step 3 cumsum store gave 13-20%
+    wrong sorts here on MI355X (0 with it). Outputs are poisoned before every
+    sort so dropped writes cannot inherit a previous correct result.
+    """
+    from aiter.ops.flydsl.moe_sorting import flydsl_moe_sorting_fwd
+
+    topk_ids, topk_weights, _, _ = _build_moe_sorting_inputs(
+        token, model_dim, E, topk, dtype, False, 0
+    )
+    ref_ids, ref_ws, ref_eids, ref_num = run_torch_moe_sorting(
+        topk_ids, topk_weights, E, BLOCK_SIZE_M
+    )
+    n_ids = ref_num[0].item()
+    n_blocks = n_ids // BLOCK_SIZE_M
+    w_mask = ref_ids[:n_ids] != (topk << 24 | token)
+    ref_ws = ref_ws[:n_ids][w_mask]
+
+    def alloc():
+        return [
+            torch.empty_like(ref_ids),
+            torch.empty(ref_ids.shape, dtype=dtypes.fp32, device="cuda"),
+            torch.empty_like(ref_eids),
+            torch.empty(2, dtype=dtypes.i32, device="cuda"),
+            torch.empty((token, model_dim), dtype=dtype, device="cuda"),
+        ]
+
+    batch = 20
+    outs = [alloc() for _ in range(batch)]
+    side = torch.cuda.Stream()
+    a = torch.randn((8192, 8192), dtype=dtypes.bf16, device="cuda")
+    v = torch.randn((64 << 20,), dtype=dtypes.fp32, device="cuda")
+    wrong = 0
+    for start in range(0, iters, batch):
+        cur = outs[: min(batch, iters - start)]
+        for out in cur:
+            for t in out:
+                t.fill_(-7) if t.dtype == dtypes.i32 else t.fill_(float("nan"))
+        torch.cuda.synchronize()
+        for out in cur:
+            with torch.cuda.stream(side):
+                torch.mm(a, a)
+                v.sin_().mul_(1.0001)
+            flydsl_moe_sorting_fwd(topk_ids, topk_weights, *out, E, BLOCK_SIZE_M)
+        torch.cuda.synchronize()
+        for ids, ws, eids, num, buf in cur:
+            wrong += not (
+                torch.equal(ids[:n_ids], ref_ids[:n_ids])
+                and torch.equal(ws[:n_ids][w_mask], ref_ws)
+                and torch.equal(eids[:n_blocks], ref_eids[:n_blocks])
+                and torch.equal(num, ref_num)
+                and not buf.any()
+            )
+    assert wrong == 0, (
+        f"FlyDSL moe_sorting under contention: {wrong}/{iters} wrong "
+        f"(token={token}, E={E}, topk={topk})"
+    )
+
+
 def test_moe_sorting_invalid_topk_ids():
     """Exercise every invalid-ID sorting path against the torch reference."""
     if get_gfx() not in SUPPORTED_GFX:
@@ -1466,6 +1603,7 @@ def main():
     test_moe_sorting_opus_contract()
     test_moe_sorting_opus_repeated_experts()
     test_moe_sorting_opus_topk_limit()
+    test_moe_sorting_opus_rejects_short_workspace()
     for dtype in args.dtype:
         test_moe_sorting_opus_aux_outputs(dtype, args.model_dim)
         test_moe_sorting_opus_local_ids_large_expert_auto(dtype, args.model_dim)
@@ -1531,6 +1669,7 @@ def main():
         aiter.logger.info(
             "moe_sorting FlyDSL and Opus cuda-graph capture/replay: all passed"
         )
+        test_moe_sorting_flydsl_under_contention(dtype)
 
         if args.decode_graph:
             decode_rows = []

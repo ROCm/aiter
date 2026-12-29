@@ -31,7 +31,15 @@ _FLYDSL_TOPK_DECODE_GATES = {
     },
     "gfx950": {
         True: (
-            (0, 20_000, 128),
+            # Stable planes 8193..20000 wide go to the FlyDSL one-block
+            # kernel, which sorts a row's selected indices from 4096 keys
+            # (8192 for 1024 < k <= 2048; k=4096 keeps the ordered re-scan),
+            # rather than to the one-workgroup kernel:
+            # 1..128 rows, full or mixed lengths, k=512 / 1024 / 2048 run
+            # 0.66-0.98x the time (16384 keys, k=512: 17 -> 12-13 us); k=4096
+            # 0.90-1.05x. At 8192 and below the one-workgroup kernel keeps
+            # k=2048 (up to 1.08x slower there). Same selection.
+            (0, 8_192, 128),
             (32_768, 65_535, 16),
             (65_536, 131072, 32),
             (131072, 200_000, 48),
@@ -165,7 +173,14 @@ _ADAPTIVE_BANDS_BY_K_GROUP = {
     ("gfx950", 256): {
         True: {
             (512, 1024, 2048): (
-                (20_000, 20_000, 1, 128),
+                # No band for bounds 16,385..20,000: re-fitted against the
+                # kernels they now take, adaptive is >= 1.05x faster in only
+                # 11 of 732 cells, at most 1.14x (PR #9598).
+                # 524,288 band re-fitted (PR #9598): 1.12-2.06x in 56 of 60
+                # cells; kept although, with the bound at the buffer width,
+                # short rows are 0.90-0.99x in 3 of 60 cells and 0.94-1.00x
+                # in 9 of 126 fixed-live-length cells; no k or row split
+                # meets the not-slower clause.
                 (524_288, 524_288, 1, 2),
             ),
             (4096,): (

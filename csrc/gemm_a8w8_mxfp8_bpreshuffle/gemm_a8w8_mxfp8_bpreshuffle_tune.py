@@ -9,8 +9,9 @@ and so is the batched GEMM at B = 1 (bmm, on the same scales). Its candidates
 are the tuned bmm kernels of the shape's N and K at M/2..2M in this table and
 in gemm_a8w8_blockscale_bpreshuffle's e8m0 table (any block), else that
 table's bmm kernels of any N and K at those M, plus the heuristic pick and
-their split-K neighbours. The fastest lands in the same
-table the gfx1250 rows live in, keyed by gfx and w_scale_block (1x32: a shape
+their split-K neighbours, and every OPUS a8w8_mxfp8_bpreshuffle kid that runs the shape
+(split-K kids at S = 2 / 4 / 8; libtype "opus", kernelId its local kid). The
+fastest lands in the same table the gfx1250 rows live in, keyed by gfx and w_scale_block (1x32: a shape
 list without the column is one); a bmm row's kernelId is "bmm", which
 gemm_a8w8_mxfp8_bpreshuffle runs as the batched GEMM:
 
@@ -38,6 +39,7 @@ shapes, and a row's kernelId is the kernel's id in that list.
 """
 
 import math
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -561,10 +563,102 @@ def run_gemm_opus(x, weight_shuffle, x_scale, w_scale, out, kid):
     )
 
 
+def opus_mxfp8_candidates(m, n, k, gfx, cu_num):
+    """(local kid, instance name, split_k) of the OPUS a8w8_mxfp8_bpreshuffle (1x32) kids that
+    run (m, n, k); the split-K ("sk") kids once per feasible S in 2 / 4 / 8."""
+    from aiter.ops.opus.gemm_op_a8w8 import a8w8_mxfp8_kid_runs
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    return [
+        (kid, inst.name, split)
+        for kid, inst in get_registry("a8w8_mxfp8_bpreshuffle", gfx, cu_num).items()
+        for split in ((2, 4, 8) if inst.co_variant == "sk" else (1,))
+        if a8w8_mxfp8_kid_runs(inst, m, n, k, split)
+    ]
+
+
+def run_gemm_opus_mxfp8(x, weight_shuffle, x_scale, w_scale, out, kid, split_k):
+    from aiter.ops.opus import opus_gemm
+
+    return opus_gemm(
+        x,
+        weight_shuffle,
+        out,
+        kid=kid,
+        family="a8w8_mxfp8_bpreshuffle",
+        layout="bpreshuffle",
+        x_scale=x_scale,
+        w_scale=w_scale,
+        split_k=split_k,
+    )
+
+
 # The batched GEMM at B = 1 in --mxscale_table mode: its ids follow mxfp8's
 # (kernelId records the backend in that table).
 KERNEL_ID_BASE_BMM = 3_000_000
 MXSCALE_KERNEL_ID = "mxfp8"
+# mxpsh rows of the table at nearby M, re-timed with every XCD order: the catalog
+# carries xcd_swizzle 0 / 4 only (a full 1 / 2 / 8 copy would 2.5x its ~5k candidates
+# a shape), and 1 (an (N tile, split)'s M tiles on one XCD) / 2 / 8 won decode rows.
+# Ids past the 4-wave ones; they serialize as MXSCALE_KERNEL_ID like any mxpsh row.
+KERNEL_ID_BASE_MXPSH_XCD = 7_000_000
+MXPSH_XCD_SEED_VALUES = (0, 1, 2, 4, 8)
+
+# mxpsh catalog entries the gfx950 tuner skips unless --full_space: tile_m 256,
+# tile_n 512, split_k 2/6/8+ (104,022 of the 118,818 fp8 entries, about half
+# of the candidates that fit a shape). On 53 full-space-tuned shapes the
+# pruned-space best is within 0.18% of the full-space best. Kept here, not in
+# the kernel catalog module, so re-measuring the prune leaves the mxscale GEMM
+# AOT cache valid. Kernel ids are unchanged: tuned rows naming a pruned kernel
+# still run. Only --mxscale_table times mxpsh seeds (tuned rows of nearby M);
+# the 1x32 path seeds only bmm kernels, so a 1x32 re-tune cannot pick a pruned
+# mxpsh kernel again.
+MXPSH_PRUNED_TILE_M = (256,)
+MXPSH_PRUNED_TILE_N = (512,)
+MXPSH_DEFAULT_SPLIT_K = (1, 3, 4, 5, 7)
+
+
+def mxpsh_in_default_space(ki):
+    """Whether the tuner times this mxpsh catalog entry without --full_space."""
+    return (
+        ki.tile_m not in MXPSH_PRUNED_TILE_M
+        and ki.tile_n not in MXPSH_PRUNED_TILE_N
+        and ki.split_k in MXPSH_DEFAULT_SPLIT_K
+    )
+
+
+def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
+    """kernelNames of the seed mxpsh rows with each xcd_swizzle of
+    MXPSH_XCD_SEED_VALUES that fit (M, N, K) and are not in ``taken`` (no xcd 1 for a
+    fused split-K seed)."""
+    import dataclasses
+
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        kernelInstance,
+        parse_kernel_name,
+    )
+
+    fits = next(
+        p.fits for p in PIPELINES_BY_W_SCALE_BLOCK[w_scale_block] if p.name == "mxpsh"
+    )
+    out, seen = [], set(taken)
+    for seed in seeds:
+        params = parse_kernel_name(seed)
+        if params is None:
+            continue
+        base = kernelInstance(**params)
+        for x in MXPSH_XCD_SEED_VALUES:
+            if x == 1 and base.fused_split_k:
+                # a fused split-K launch runs the 1-D fused_l2 grid, where the M-tile
+                # co-location of xcd_swizzle 1 does not apply: it would time as x0
+                continue
+            ki = dataclasses.replace(base, xcd_swizzle=x)
+            if ki.name not in seen and fits(ki, m, n, k):
+                seen.add(ki.name)
+                out.append(ki.name)
+    return out
+
+
 MXSCALE_BMM_KERNEL_ID = "bmm"
 
 
@@ -711,6 +805,12 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             "OPUS IDs are numeric.",
         )
         self.parser.add_argument(
+            "--full_space",
+            action="store_true",
+            help="Time the whole gfx950 mxpsh catalog; by default the entries "
+            "mxpsh_in_default_space rejects are skipped.",
+        )
+        self.parser.add_argument(
             "--libtype",
             choices=("both", "opus", "flydsl"),
             default="both",
@@ -728,6 +828,73 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         if args.libtype == "opus" and not self._mxscale_table:
             self.parser.error("OPUS tuning requires --mxscale_table")
         super().pre_process(args)
+        if args.compare:
+            self._compile_compare_opus_kids(args)
+
+    def _opus_candidates(self, shape):
+        """opus_candidates of an (M, N, K), computed once per tuner."""
+        cache = self.__dict__.setdefault("_opus_candidates_cache", {})
+        if shape not in cache:
+            cache[shape] = opus_candidates(*shape, cu_num=self.get_cu_num())
+        return cache[shape]
+
+    def _compile_compare_opus_kids(self, args):
+        """With --compare, build every OPUS kid the pre- and post-tune runs can
+        dispatch into module_deepgemm_opus before the pre-tune run loads it.
+
+        This process cannot load a rebuilt module_deepgemm_opus: Python keeps
+        the extension it imported first. A kid built later -- a tuning
+        candidate the post-tune run then dispatches -- fails there with
+        "unknown kid" and never passes the compare. The set is the one tuning
+        builds anyway: each shape's candidates, plus the OPUS kids the current
+        table and the output table give these shapes."""
+        if (
+            not self._mxscale_table
+            or args.libtype == "flydsl"
+            or self.get_gfx() != "gfx950"
+        ):
+            return
+        from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+
+        shapes = {
+            (int(r.M), int(r.N), int(r.K))
+            for r in self.untunedf.itertuples()
+            if r.w_scale_block == "128x128"
+        }
+        kids = set()
+        for shape in shapes:
+            kids.update(kid for kid, _ in self._opus_candidates(shape))
+            config = get_mxscale_bpreshuffle_config(*shape, "128x128")
+            if config is not None and config["libtype"] == "opus":
+                kids.add(int(config["kernelId"]))
+        output_file = self.get_out_file(args.tune_file)
+        if os.path.exists(output_file):
+            tuned = self.get_tuned_gemm_list(output_file)
+            for r in tuned.itertuples():
+                if (
+                    str(r.gfx) == "gfx950"
+                    and int(r.cu_num) == self.get_cu_num()
+                    and str(r.libtype) == "opus"
+                    and str(r.w_scale_block) == "128x128"
+                    and (int(r.M), int(r.N), int(r.K)) in shapes
+                ):
+                    kids.add(int(r.kernelId))
+        ensure_opus_kids_compiled(kids, cu_num=self.get_cu_num())
+
+    def _set_config_env_for_run_config(self, args, config_file=None):
+        old = super()._set_config_env_for_run_config(args, config_file)
+        # The base asks every module to rebuild so it picks up the new table.
+        # A module_deepgemm_opus this process already imported cannot be
+        # loaded again, so rebuilding it would only cost time: the kids the
+        # table can name were built before it was imported (see
+        # _compile_compare_opus_kids).
+        from aiter.jit import core as jit_core
+
+        if any(
+            name.rpartition(".")[2] == "module_deepgemm_opus" for name in sys.modules
+        ):
+            jit_core.rebuilded_list.append("module_deepgemm_opus")
+        return old
 
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
         super()._restore_config_env(env_name, old_val, old_rebuild)
@@ -769,6 +936,27 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                 if not is_mxfp8:
                     pool.append(seed)
         return by_nk, pool
+
+    def _mxpsh_seeds(self):
+        """{(N, K, w_scale_block): [(M, mxpsh kernelName)]} of the tuned
+        gemm_a8w8_blockscale_bpreshuffle table, this arch and CU count."""
+        from aiter.jit.core import AITER_CONFIGS
+
+        path = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE
+        try:
+            df = with_mxscale_w_scale_block(pd.read_csv(path), path)
+        except (OSError, pd.errors.EmptyDataError):
+            return {}
+        df = df[
+            (df["gfx"] == self.get_gfx())
+            & (df["cu_num"] == self.get_cu_num())
+            & df["kernelName"].astype(str).str.startswith("flydsl_mxpsh_")
+        ]
+        seeds = {}
+        for r in df.itertuples():
+            key = (int(r.N), int(r.K), str(r.w_scale_block))
+            seeds.setdefault(key, []).append((int(r.M), str(r.kernelName)))
+        return seeds
 
     def _bmm_seeds(self):
         """{(N, K, w_scale_block): [(M, bmm kernelName)]} of the tuned
@@ -925,6 +1113,11 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         seeds = (
             self._bmm_seeds() if self._mxscale_table and args.libtype != "opus" else {}
         )
+        mxpsh_seeds = (
+            self._mxpsh_seeds()
+            if self._mxscale_table and gfx == "gfx950" and args.libtype != "opus"
+            else {}
+        )
         # This op's gfx950 1x32 table: bmm joins the mxpsh / 8-wave kernels too.
         self._bmm_1x32 = gfx == "gfx950" and not self._mxscale_table
         seeds_nk, seed_pool = self._bmm_seeds_mxfp8() if self._bmm_1x32 else ({}, [])
@@ -935,7 +1128,7 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
             for row in untunedf.itertuples():
                 if row.w_scale_block == "128x128":
                     shape = (int(row.M), int(row.N), int(row.K))
-                    opus_by_shape[shape] = opus_candidates(*shape, cu_num=cu_num)
+                    opus_by_shape[shape] = self._opus_candidates(shape)
                     if args.libtype == "opus" and not opus_by_shape[shape]:
                         raise ValueError(f"No OPUS candidate supports {shape}")
         for i in range(len(untunedf)):
@@ -952,7 +1145,13 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                     (kernel_id, ki)
                     for pipe in PIPELINES_BY_W_SCALE_BLOCK[block]
                     for kernel_id, ki in pipe.kernels_list.items()
-                    if args.libtype != "opus" and pipe.fits(ki, M, N, K)
+                    if args.libtype != "opus"
+                    and (
+                        args.full_space
+                        or pipe.name != "mxpsh"
+                        or mxpsh_in_default_space(ki)
+                    )
+                    and pipe.fits(ki, M, N, K)
                 ]
             )
             run_fn = run_gemm_flydsl_gfx1250 if gfx == "gfx1250" else run_gemm_flydsl
@@ -978,11 +1177,41 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
 
                     splits = parse_bmm_kernel_name(name)["splits"]
                     runs.append((KERNEL_ID_BASE_BMM + j, splits, name, run_bmm_flydsl))
+            if mxpsh_seeds:
+                from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+                    parse_kernel_name,
+                )
+
+                near_mx = sorted(
+                    {
+                        name
+                        for mm, name in mxpsh_seeds.get((N, K, block), ())
+                        if M / 2 <= mm <= M * 2
+                    }
+                )
+                taken = {r[2] for r in runs}
+                for j, name in enumerate(
+                    mxpsh_xcd_candidates(M, N, K, block, near_mx, taken)
+                ):
+                    runs.append(
+                        (
+                            KERNEL_ID_BASE_MXPSH_XCD + j,
+                            parse_kernel_name(name)["split_k"],
+                            name,
+                            run_gemm_flydsl,
+                        )
+                    )
             runs.extend(
                 (kid, 1, instance.name, run_gemm_opus) for kid, instance in opus
             )
+            if self._bmm_1x32 and args.libtype != "flydsl":
+                # The 1x32 OPUS a8w8_mxfp8_bpreshuffle kids; a run's kernelId is its local kid.
+                runs.extend(
+                    (kid, split, name, run_gemm_opus_mxfp8)
+                    for kid, name, split in opus_mxfp8_candidates(M, N, K, gfx, cu_num)
+                )
             for kernel_id, split_k, name, run in runs:
-                is_opus = run is run_gemm_opus
+                is_opus = run in (run_gemm_opus, run_gemm_opus_mxfp8)
                 info = (
                     info_keys,
                     kernel_id,
@@ -996,7 +1225,13 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                         generate_data,
                         (M, N, K, seed, block),
                         run,
-                        (gemm_keys, kernel_id) if is_opus else (gemm_keys, name),
+                        (
+                            (gemm_keys, kernel_id, split_k)
+                            if run is run_gemm_opus_mxfp8
+                            else (
+                                (gemm_keys, kernel_id) if is_opus else (gemm_keys, name)
+                            )
+                        ),
                         dict(run_kwargs),
                         run_torch,
                         ref_args,
@@ -1020,7 +1255,8 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         if not tasks:
             return []
         ensure_opus_kids_compiled(
-            {task[0][1] for task in tasks if task[0][-1] == "opus"},
+            # blockscale kids only (the a8w8_mxfp8_bpreshuffle ones are pre-compiled .co)
+            {task[0][1] for task in tasks if task[3] is run_gemm_opus},
             cu_num=self.get_cu_num(),
         )
         counts = Counter(task[0][0] for task in tasks)

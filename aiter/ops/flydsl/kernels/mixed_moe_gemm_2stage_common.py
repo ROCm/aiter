@@ -52,6 +52,7 @@ from .mfma_preshuffle_pipeline import (
     make_preshuffle_scale_layout,
     swizzle_xor16,
     tile_chunk_coord_i32,
+    xcd_remap_grid,
 )
 from .tensor_shim import ptr_rsrc
 
@@ -119,6 +120,20 @@ def _expert_w_rsrc(arg_w, expert_idx, per_expert_w_bytes):
     )
 
 
+def _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, gate_mode):
+    # Dispatch limits the pad to what the consumer skips. For direct launches
+    # retain a partial 128-column stage-2 K step, including its scales.
+    skip = inter_dim_pad
+    if gate_mode is not GateMode.GATE_ONLY:
+        skip = inter_dim_pad // 128 * 128
+    # Gate and up occupy two W1 rows per intermediate column. Separated
+    # kernels process a tile of each in the same workgroup.
+    rows_per_block = tile_n
+    if gate_mode not in (GateMode.MOCK_GATE_ONLY, GateMode.INTERLEAVE):
+        rows_per_block *= 2
+    return (w1_rows - 2 * skip + rows_per_block - 1) // rows_per_block
+
+
 def compile_mixed_moe_gemm1_common(
     *,
     model_dim: int,
@@ -145,6 +160,7 @@ def compile_mixed_moe_gemm1_common(
     gate_mode: GateMode = GateMode.SEPARATED,
     a_scale_one: bool = False,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     k_wave: int = 1,
     shared_expert_id: int | None = None,
     clamp_shared: bool = True,
@@ -220,7 +236,6 @@ def compile_mixed_moe_gemm1_common(
 
     mock_gate_only = gate_mode is GateMode.MOCK_GATE_ONLY
     gate_up_interleave = gate_mode is GateMode.INTERLEAVE
-    gate_only = gate_mode is GateMode.GATE_ONLY
 
     is_splitk = k_batch > 1
     if mock_gate_only and not is_splitk:
@@ -275,6 +290,8 @@ def compile_mixed_moe_gemm1_common(
     gui_tag = "_gui" if gate_up_interleave else ""
     as1_tag = "_as1" if a_scale_one else ""
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    if xcd_swizzle > 0 and num_xcds != 8:
+        xcd_tag += f"_nxcd{num_xcds}"
     v2out_tag = "_v2out" if v2_output_layout else ""
     # Keep the historical name for silu; swiglu/situv2 get distinct symbols so
     # they cannot alias. SiTUv2 beta values are runtime kernel arguments and
@@ -466,7 +483,6 @@ def compile_mixed_moe_gemm1_common(
         ):
 
             tokens_in = fx.Index(i32_tokens_in)
-            n_in = fx.Index(i32_n_in)
             k_in = fx.Index(i32_k_in)
             size_expert_ids_in = fx.Index(i32_size_expert_ids_in)
             # Runtime clamp bound for the activation.  Host passes the configured
@@ -523,39 +539,14 @@ def compile_mixed_moe_gemm1_common(
             bx_persist = gpu.block_id("y")
 
             if const_expr(xcd_swizzle > 0):
-                num_xcds = 8
-                one = 1
-                tile_n_idx = tile_n
-                inter_pad_idx = 2 * inter_dim_pad
-                if const_expr(mock_gate_only or gate_up_interleave):
-                    grid_x = (n_in - inter_pad_idx + tile_n_idx - one) // tile_n_idx
-                else:
-                    two = 2
-                    grid_x = (
-                        (n_in - inter_pad_idx + two * tile_n_idx - one)
-                        // tile_n_idx
-                        // two
-                    )
-                persist_m_idx = persist_m
-                grid_y = (size_expert_ids_in + persist_m_idx - one) // persist_m_idx
-                linear_id = bx_persist * grid_x + by
-                num_workgroups = grid_x * grid_y
-                num_xcds_idx = num_xcds
-                workgroups_per_xcd = num_workgroups // num_xcds_idx
-                workgroup_id = (linear_id % num_xcds_idx) * workgroups_per_xcd + (
-                    linear_id // num_xcds_idx
+                bx_persist, by = xcd_remap_grid(
+                    fx.Index(bx_persist),
+                    fx.Index(by),
+                    fx.Index(gpu.grid_dim.y),
+                    fx.Index(gpu.grid_dim.x),
+                    fx.Index(xcd_swizzle),
+                    num_xcds,
                 )
-                group_m = xcd_swizzle
-                workgroups_per_group = group_m * grid_x
-                group_id = workgroup_id // workgroups_per_group
-                first_m = group_id * group_m
-                remaining_m = grid_y - first_m
-                group_size_m = (fx.Index(remaining_m) < group_m).select(
-                    remaining_m, group_m
-                )
-                workgroup_in_group = workgroup_id % workgroups_per_group
-                bx_persist = first_m + (workgroup_in_group % group_size_m)
-                by = workgroup_in_group // group_size_m
 
             by_n = by * tile_n
 
@@ -670,11 +661,13 @@ def compile_mixed_moe_gemm1_common(
                 body_lds_x_ping = lds_x_ping
                 body_b_has_full_operand = is_f8_b or shared_b
                 body_b_load_mult = 2 if body_b_has_full_operand else 1
-                # Leave only the previous half's B loads in flight. B loads are
-                # issued in phases >= 1, behind sched_barrier(0), so they are
-                # always younger than the A LDS-DMA. The scale loads share the
-                # DMA's scheduling region and LLVM may place them between the
-                # A DMAs, so counting them in vmcnt can leave a DMA in flight.
+                # The half-step wait without the async copy (with it, see
+                # async_loads_after_copy). Leave only the previous half's B loads
+                # in flight. B loads are issued in phases >= 1, behind
+                # sched_barrier(0), so they are always younger than the A loads.
+                # The scale loads share the A loads' scheduling region and LLVM
+                # may place them among the A loads, so counting them in vmcnt can
+                # leave an A load in flight.
                 body_vmcnt_before_barrier = tile_n // 32 * gui_ratio * body_b_load_mult
                 expert_off_idx = expert_idx * (2 * inter_dim)
                 if const_expr(shared_b):
@@ -1381,6 +1374,18 @@ def compile_mixed_moe_gemm1_common(
                         return (a0, a1)
 
                 single_b_pipe = mock_gate_only or gate_up_interleave
+                # Must equal the VMEM loads interleaved_half issues after its async
+                # A copy (A and B scales, then one load per B cell): a larger count
+                # lets its barrier pass with the copy still in flight.
+                async_loads_after_copy = (
+                    sum(pp_has_scale)
+                    * k_unroll_packed
+                    * (
+                        (0 if a_scale_one else m_repeat_packed)
+                        + num_acc_n_packed * (1 if single_b_pipe else 2)
+                    )
+                    + sum(len(loads) for loads in pp_b_loads) * b_cells_per_ku
+                )
 
                 def compute_bmajor_mfma_phase(
                     all_a_tiles,
@@ -1488,14 +1493,21 @@ def compile_mixed_moe_gemm1_common(
                     rocdl.sched_barrier(0)
                     if const_expr(heterogeneous_b and use_async_copy):
                         barrier(vmcnt=0)
+                    elif const_expr(use_async_copy):
+                        # The last half's async copy into lds_read has landed once
+                        # at most the loads issued after it are outstanding; the
+                        # sched_barrier after the copy keeps them after it.
+                        barrier(vmcnt=min(async_loads_after_copy, 63), lgkmcnt=0)
                     else:
                         rocdl.s_waitcnt(body_vmcnt_before_barrier)
                         barrier()
                     rocdl.sched_barrier(0)
 
                     abs_k_dma = body_k_base_idx + next_k_dma_py
-                    if const_expr(use_async_copy and next_k_dma_py < int(k_dim)):
+                    if const_expr(use_async_copy and next_k_dma_py < int(klen)):
                         prefetch_x_to_lds(abs_k_dma, lds_write)
+                    if const_expr(use_async_copy and not heterogeneous_b):
+                        rocdl.sched_barrier(0)
                     if const_expr(not use_async_copy):
                         x_regs = load_x_tile(abs_k_dma)
 
@@ -2795,26 +2807,7 @@ def compile_mixed_moe_gemm1_common(
         # manual finalize is needed.
         ctx = CompilationContext.get_current()
 
-        inter_dim_pad_total = 2 * inter_dim_pad
-        tile2_pad = 0
-        if const_expr(not gate_only):
-            tile_k_stage2 = tile_k // 2
-            tile2_pad = (
-                tile_k_stage2 - (inter_dim - inter_dim_pad) % tile_k_stage2
-            ) % tile_k_stage2
-
-        inter_in = fx.Int64(i32_inter_in)
-        tile_n_index = tile_n
-        if const_expr(mock_gate_only or gate_up_interleave):
-            gx = (
-                inter_in - inter_dim_pad_total + tile2_pad + tile_n_index - 1
-            ) // tile_n_index
-        else:
-            gx = (
-                (inter_in - inter_dim_pad_total + tile2_pad + 2 * tile_n_index - 1)
-                // tile_n_index
-                // 2
-            )
+        gx = _stage1_grid_x(fx.Int64(i32_inter_in), inter_dim_pad, tile_n, gate_mode)
 
         c_pm_l = persist_m
         gy = (fx.Int64(i32_size_expert_ids_in) + c_pm_l - 1) // c_pm_l
@@ -3010,6 +3003,7 @@ def compile_mixed_moe_gemm2_common(
     cu_num_mul: int = 1,
     b_nt: int = 0,
     xcd_swizzle: int = 0,
+    num_xcds: int = 8,
     shared_expert_id: int | None = None,
     use_global_a: bool = True,
 ):
@@ -3187,6 +3181,8 @@ def compile_mixed_moe_gemm2_common(
     cumul_tag = f"_cumul{int(cu_num_mul)}" if int(cu_num_mul) != 1 else ""
     acc_tag = "" if accumulate else "_acc0"
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    if xcd_swizzle > 0 and num_xcds != 8:
+        xcd_tag += f"_nxcd{num_xcds}"
     heterogeneous_tag = f"_shared_fp8_e{shared_expert_id}" if heterogeneous_b else ""
     serial_n_tag = "_serialn128" if serial_shared_n else ""
     if heterogeneous_b and is_f8_b:
@@ -3284,34 +3280,14 @@ def compile_mixed_moe_gemm2_common(
             bx_persist = gpu.block_id("y")
 
             if const_expr(xcd_swizzle > 0):
-                num_xcds = 8
-                one = 1
-                tile_n_idx = tile_n
-                model_pad_idx = model_dim_pad
-                grid_x = (n_in - model_pad_idx + tile_n_idx - one) // tile_n_idx
-                if const_expr(persistent):
-                    grid_y = cu_num
-                else:
-                    persist_m_idx = persist_m
-                    grid_y = (size_expert_ids_in + persist_m_idx - one) // persist_m_idx
-                linear_id = bx_persist * grid_x + by_outer
-                num_workgroups = grid_x * grid_y
-                num_xcds_idx = num_xcds
-                workgroups_per_xcd = num_workgroups // num_xcds_idx
-                workgroup_id = (linear_id % num_xcds_idx) * workgroups_per_xcd + (
-                    linear_id // num_xcds_idx
+                bx_persist, by_outer = xcd_remap_grid(
+                    fx.Index(bx_persist),
+                    fx.Index(by_outer),
+                    fx.Index(gpu.grid_dim.y),
+                    fx.Index(gpu.grid_dim.x),
+                    fx.Index(xcd_swizzle),
+                    num_xcds,
                 )
-                group_m = xcd_swizzle
-                workgroups_per_group = group_m * grid_x
-                group_id = workgroup_id // workgroups_per_group
-                first_m = group_id * group_m
-                remaining_m = grid_y - first_m
-                group_size_m = (fx.Index(remaining_m) < group_m).select(
-                    remaining_m, group_m
-                )
-                workgroup_in_group = workgroup_id % workgroups_per_group
-                bx_persist = first_m + (workgroup_in_group % group_size_m)
-                by_outer = workgroup_in_group // group_size_m
 
             by = by_outer
 
