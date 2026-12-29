@@ -909,7 +909,7 @@ def _make_qkv(
         (1, 32768, 12, 128),
         # Smaller aligned shape (sanity).
         (2, 1024, 8, 128),
-        # Unaligned shape — exercises the auto-padding path. 32760 → 32768.
+        # Unaligned shape â€” exercises the auto-padding path. 32760 â†’ 32768.
         (1, 32760, 12, 128),
         # Short Flux self-attention (128x32 tile).
         (1, 512, 24, 128),
@@ -1100,7 +1100,7 @@ def test_flydsl_fmha_correctness_multi_device():
 
     If the underlying FlyDSL runtime pins to device 0 internally (a runtime
     limitation, not a wrapper bug), the subprocess will raise
-    ``hipErrorInvalidDevice`` and the test is marked xfail — the wrapper code
+    ``hipErrorInvalidDevice`` and the test is marked xfail â€” the wrapper code
     path is still correct and the same-device guard test below still
     validates Copilot #6 directly.
     """
@@ -1191,7 +1191,7 @@ def test_flydsl_fmha_allows_tight_padding():
 
 @_gfx1201_only
 def test_flydsl_fmha_rejects_device_mismatch():
-    """Same-device check (#6) — q on device 0, k/v on device 1 must raise."""
+    """Same-device check (#6) â€” q on device 0, k/v on device 1 must raise."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires >=2 visible GPUs")
 
@@ -1555,6 +1555,53 @@ def test_flydsl_fmha_gfx11_head_interleaved():
         with pytest.warns(UserWarning, match="materializes"):
             out = flydsl_flash_attn_func(q, k, v)
         _check_gfx11(out, q, k, v, False, 1.0 / 8.0)
+
+
+@_gfx11_only
+def test_flydsl_fmha_gfx11_bhsd_views():
+    """Read per-head Q/V descriptors and token-major K across partial tiles."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("direct BHSD inputs require gfx1151")
+    g = torch.Generator(device="cuda").manual_seed(2)
+    kw = {"generator": g, "device": "cuda", "dtype": torch.float16}
+    q = torch.randn(2, 8, 129, 64, **kw).transpose(1, 2)
+    k = torch.randn(2, 131, 2, 64, **kw)
+    v = torch.randn(2, 2, 131, 64, **kw).transpose(1, 2)
+    heads = [(b, h) for b in range(2) for h in range(8)]
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", message="flydsl_flash_attn_func materializes.*"
+        )
+        out, lse = flydsl_flash_attn_func(q, k, v, return_lse=True)
+    _check_gfx11(
+        out,
+        q,
+        k.repeat_interleave(4, 2),
+        v.repeat_interleave(4, 2),
+        False,
+        0.125,
+        heads,
+    )
+    _check_lse_gfx11(lse, q, k, False, 0.125, heads)
+
+
+@_gfx11_only
+def test_flydsl_fmha_gfx11_padded_stride_fallback(monkeypatch):
+    """Use a small byte limit to exercise both sides of the descriptor guard."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("tuned dense tiles require gfx1151")
+    g = torch.Generator(device="cuda").manual_seed(3)
+    kw = {"generator": g, "device": "cuda", "dtype": torch.bfloat16}
+    q = torch.randn(1, 768, 8, 96, **kw)
+    k = torch.randn(1, 256, 2560, **kw)[:, :, :768].view(1, 256, 8, 96)
+    v = torch.randn(1, 256, 8, 96, **kw)
+    # K spans 1,307,136 bytes with 32 columns and 1,470,976 with 48.
+    monkeypatch.setattr(flydsl_fmha_gfx11, "_BUFFER_LIMIT_BYTES", 1_400_000)
+    out = flydsl_flash_attn_func(q, k, v)
+    _check_gfx11(out, q, k, v, False, 1.0 / math.sqrt(96))
+    monkeypatch.setattr(flydsl_fmha_gfx11, "_BUFFER_LIMIT_BYTES", 1_307_136)
+    with pytest.raises(ValueError, match="smaller than 2 GiB"):
+        flydsl_flash_attn_func(q, k, v)
 
 
 @_gfx11_only
@@ -2548,7 +2595,7 @@ def test_flydsl_fmha_gfx11_seq_first_transpose():
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_decode_query_view():
+def test_flydsl_fmha_gfx11_decode_query_view(monkeypatch):
     """seq_q == 1 from a [B, H, 1, D] transpose: the size-1 dim's stride is ignored."""
     batch, num_heads, seq_kv, head_dim = 2, 8, 700, 128
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -2567,8 +2614,18 @@ def test_flydsl_fmha_gfx11_decode_query_view():
         )
         for _ in range(2)
     )
+    splits = []
+    get_kernel = flydsl_fmha_gfx11._get_kernel_gfx11
+
+    def record(**kwargs):
+        splits.append(kwargs["split_kv"])
+        return get_kernel(**kwargs)
+
+    monkeypatch.setattr(flydsl_fmha_gfx11, "_get_kernel_gfx11", record)
     out, lse = flydsl_flash_attn_func(q, k, v, return_lse=True)
     assert torch.equal(out, flydsl_flash_attn_func(q, k, v))
+    if get_gfx_runtime() == "gfx1151":
+        assert len(splits) == 2 and splits[0] == splits[1] > 1
     scale = 1.0 / math.sqrt(head_dim)
     heads = [(b, h) for b in range(batch) for h in range(num_heads)]
     _check_gfx11(out, q, k, v, False, scale, heads=heads)
@@ -3381,7 +3438,7 @@ def test_fp8_repeat_launch_is_bit_exact_under_load():
 
 @_gfx1201_only
 def test_flydsl_fmha_correctness_f16():
-    """f16 dtype coverage — Wan2.1 1.3B-style shape, non-causal."""
+    """f16 dtype coverage â€” Wan2.1 1.3B-style shape, non-causal."""
     batch, seq_len, num_heads, head_dim = 1, 32768, 12, 128
     q, k, v = _make_qkv(batch, seq_len, num_heads, head_dim, torch.float16)
     out = flydsl_flash_attn_func(q, k, v, causal=False)
@@ -3401,7 +3458,7 @@ def test_flydsl_fmha_correctness_f16():
 
 @_gfx1201_only
 def test_flydsl_fmha_correctness_causal_small():
-    """Causal masking coverage — small bf16 shape."""
+    """Causal masking coverage â€” small bf16 shape."""
     batch, seq_len, num_heads, head_dim = 2, 4096, 8, 128
     q, k, v = _make_qkv(batch, seq_len, num_heads, head_dim, torch.bfloat16)
     out = flydsl_flash_attn_func(q, k, v, causal=True)

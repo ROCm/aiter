@@ -168,6 +168,27 @@ def _gfx11_strides(t: torch.Tensor) -> tuple[int, int, int]:
     return tok, t.stride(0) if batch > 1 else 0, head
 
 
+def _gfx11_checked_strides(inputs, direct, blocks):
+    """Return launch strides, or None if a padded descriptor would overflow."""
+    strides = []
+    # Padded rows must not wrap 32-bit byte offsets onto valid rows.
+    # Account for the dense output even when Q uses per-head descriptors.
+    for t, read_direct, block in zip(inputs, direct, blocks):
+        batch, seq, heads, dim = t.shape
+        if read_direct:
+            tok, bat, head = _gfx11_strides(t)
+        else:
+            # _readable will materialize a contiguous BSHD copy.
+            tok, head = heads * dim, dim
+            bat = seq * tok if batch > 1 else 0
+        width = (heads - 1) * head + dim
+        rows = (-(-seq // block) * block - 1) * max(tok, width) + width
+        if rows * t.element_size() >= _BUFFER_LIMIT_BYTES:
+            return None
+        strides.append((tok, bat, head))
+    return strides
+
+
 @cache
 def _gfx11_tuning(arch: str) -> tuple:
     """Load measured ranges once. Missing tables retain the original heuristic.
@@ -536,37 +557,49 @@ def flash_attn_func_gfx11(
             head_dim,
             causal,
         )
-    if tuned is None:
-        num_waves, block_n, head_group = _gfx11_config(
-            arch, seq_q, seq_kv, num_heads, head_dim, batch=batch, causal=causal
+    # A tuned tile can pad a large-stride view past the descriptor limit.
+    # Retry the original tile once, including its layout and alignment checks.
+    while True:
+        if tuned is None:
+            num_waves, block_n, head_group = _gfx11_config(
+                arch, seq_q, seq_kv, num_heads, head_dim, batch=batch, causal=causal
+            )
+            allow_narrow_q, split_kv, guard_v_store = False, 1, False
+            vt_rows = 4 if block_n >= 64 else 2
+        else:
+            (
+                num_waves,
+                block_n,
+                head_group,
+                allow_narrow_q,
+                split_kv,
+                guard_v_store,
+                vt_rows,
+            ) = tuned
+        allow_bhsd = arch == "gfx1151"
+        blocks = (16 * num_waves, block_n, block_n)
+        direct = tuple(
+            _gfx11_direct(t, allow_bhsd, block) for t, block in zip((q, k, v), blocks)
         )
-        allow_narrow_q, split_kv, guard_v_store = False, 1, False
-        vt_rows = 4 if block_n >= 64 else 2
-    else:
-        (
-            num_waves,
-            block_n,
-            head_group,
-            allow_narrow_q,
-            split_kv,
-            guard_v_store,
-            vt_rows,
-        ) = tuned
-    allow_bhsd = arch == "gfx1151"
-    blocks = (16 * num_waves, block_n, block_n)
-    direct = tuple(
-        _gfx11_direct(t, allow_bhsd, block) for t, block in zip((q, k, v), blocks)
-    )
-    narrow_q = (
-        allow_narrow_q
-        and not direct[0]
-        and q.is_contiguous()
-        and q.data_ptr() % 2 == 0
-        and q.data_ptr() % 16 != 0
-        and (batch == 1 or q.stride(0) < 2**31)
-    )
-    if narrow_q:
-        direct = (True, direct[1], direct[2])
+        narrow_q = (
+            allow_narrow_q
+            and not direct[0]
+            and q.is_contiguous()
+            and q.data_ptr() % 2 == 0
+            and q.data_ptr() % 16 != 0
+            and (batch == 1 or q.stride(0) < 2**31)
+        )
+        if narrow_q:
+            direct = (True, direct[1], direct[2])
+        strides = _gfx11_checked_strides((q, k, v), direct, blocks)
+        if strides is not None:
+            break
+        if tuned is None:
+            raise ValueError(
+                "one batch slice of q/k/v, padded to the kernel's query / "
+                "key block, must be smaller than 2 GiB"
+            )
+        tuned = None
     materialized_inputs = not all(direct)
     temporary_output = out is not None and not out.is_contiguous()
     if materialized_inputs or temporary_output:
@@ -605,23 +638,6 @@ def flash_attn_func_gfx11(
             # are read in place; anything else is copied. .contiguous() returns
             # an already-contiguous tensor as is, so a misaligned one is cloned.
             q_c, k_c, v_c = (_readable(t, ok) for t, ok in zip((q, k, v), direct))
-            strides = [_gfx11_strides(t) for t in (q_c, k_c, v_c)]
-            # Per-batch buffer descriptors address with 32-bit byte offsets. The
-            # kernel reads and writes whole query / key blocks and relies on the
-            # descriptor bound to drop the rows past seq_q / seq_kv, so the
-            # padded rows must stay below 2 GiB as well: a padded row's own
-            # offset (row x token stride) must not wrap onto a valid row.
-            for t, seq, block, (tok, _, head) in zip(
-                (q_c, k_c, v_c), (seq_q, seq_kv, seq_kv), blocks, strides
-            ):
-                # Include the dense BSHD output even when Q uses a per-head buffer.
-                width = (t.shape[2] - 1) * head + head_dim
-                rows = (-(-seq // block) * block - 1) * max(tok, width) + width
-                if rows * t.element_size() >= _BUFFER_LIMIT_BYTES:
-                    raise ValueError(
-                        "one batch slice of q/k/v, padded to the kernel's query / "
-                        "key block, must be smaller than 2 GiB"
-                    )
             # The kernel writes O as plain BSHD: allocate it that way (empty_like
             # would keep the strides of a dense permuted q, e.g. a seq-first
             # transpose) and write into out only if it is plain BSHD and aligned.
