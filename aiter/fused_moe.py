@@ -616,30 +616,39 @@ def fused_moe(
             )
             or bias1 is not None
             or bias2 is not None
-            or doweight_stage1
+        ):
+            raise NotImplementedError(
+                "prepared W4A8 requires separated SiLU, SwiGLU or SiTUv2 without bias"
+            )
+        if (
+            doweight_stage1
             or num_local_tokens is not None
             or moe_sorting_dispatch_policy
             or hidden_pad
             or intermediate_pad
             or block_size_M is not None
             or splitk
-            or shared_w1 is not None
+            or stage2_scatter is not None
+        ):
+            raise NotImplementedError(
+                "prepared W4A8 selects its own tiles, padding and sorting, "
+                "and applies routing weights after stage 2"
+            )
+        if (
+            shared_w1 is not None
             or shared_w2 is not None
             or shared_w1_scale is not None
             or shared_w2_scale is not None
             or shared_expert_id != -1
             or not clamp_shared
-            or stage2_scatter is not None
             or herd_topk
             or herd_routed_scaling_factor != 1.0
             or post_gemm2_rms_weight is not None
             or post_gemm2_rms_zero_centered
         ):
             raise NotImplementedError(
-                "prepared W4A8 supports separated SiLU, SwiGLU or SiTUv2, "
-                "optional expert_mask and routing weights applied after stage 2"
+                "prepared W4A8 does not fuse shared experts, HERD or RMSNorm"
             )
-        limit = activation_clamp(activation, swiglu_limit) or math.inf
         return flydsl_mxfp4_moe(
             hidden_states,
             MXFP4MoE(w1, w2),
@@ -650,7 +659,7 @@ def fused_moe(
                 if activation == ActivationType.Silu
                 else get_flydsl_activation_name(activation)
             ),
-            swiglu_limit=limit,
+            swiglu_limit=swiglu_limit,
             situ_beta=DEFAULT_SITUV2_BETA if beta is None else float(beta),
             situ_linear_beta=(
                 DEFAULT_SITUV2_LINEAR_BETA

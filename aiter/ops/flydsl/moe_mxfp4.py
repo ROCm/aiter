@@ -6,16 +6,14 @@ Here the weights own the metadata, including exact zeros and K32 exponents.
 """
 
 import math
-from bisect import bisect_left
-from functools import cache, lru_cache
 from typing import NamedTuple
 
 import torch
 
-from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.aot.flydsl.call_warm_up import HOST_CONTEXT, replayed_entry
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_num_xcds
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.enum import ActivationType
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -23,7 +21,17 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.flydsl.moe_common import (
     MXFP4Projection as Projection,
 )
+from aiter.ops.moe_limits import activation_clamp
 from aiter.ops.quant import dynamic_per_token_scaled_quant
+
+from .moe_mxfp4_config import Compact, select_config
+from .moe_mxfp4_decode import _decode
+
+_ACTIVATIONS = {
+    "silu": ActivationType.Silu,
+    "swiglu": ActivationType.Swiglu,
+    "situv2": ActivationType.Situv2,
+}
 
 
 class MXFP4MoE(NamedTuple):
@@ -190,525 +198,13 @@ def _quantize_routed(x, count, ids, tokens, q, scale, stream):
     )
 
 
-def _single_sum(m, h, i, k):
-    # This W2 variant keeps the complete set of six slots in LDS.
-    return m == 1 and (h, i, k) == (5120, 2304, 6)
-
-
-def _use_compact(m, h, i, ne, k, target):
-    """Keep the scan and its scratch buffers within build_front's bounds."""
-    if target:
-        return m <= 1536
-    if not (1024 <= h <= 8192 and h % 512 == 0 and i <= 4096 and ne <= 896 and k <= 16):
-        return False
-    if m <= 32 or (m <= 128 and k <= 12):
-        return True
-    # For larger batches and fan-outs bound the per-thread route state.
-    # Switch to the regular sort once there are enough rows per expert.
-    routes = m * k
-    # With a short hidden dimension the single sort block dominates sooner.
-    limit = 704 if h == 1024 else 1024
-    return m <= limit and routes <= 8192 and routes < 24 * ne and i <= h
-
-
-def _compact_block(m, ne, h, i):
-    # The workspace and both projections share this padding unit.
-    # Large expert counts and narrow projections need more M tiles.
-    narrow = i == 256 and h >= 3072 and ne >= 256
-    if m <= 32 or (m <= 128 and (ne > 384 or narrow)):
-        return 16
-    return 32 if m <= 704 or i <= 1024 else 64
-
-
-@lru_cache(maxsize=128)
-def _decode_layout(m, experts, deterministic, h, i, k, ne):
-    """Byte offsets only. All storage belongs to the current call and stream."""
-    bm = _compact_block(m, ne, h, i)
-    routes = k * m
-    blocks = (routes + min(experts, routes) * (bm - 1)) // bm
-    size = 0
-
-    def reserve(nbytes):
-        nonlocal size
-        offset = size
-        size += (nbytes + 255) // 256 * 256
-        return offset
-
-    # W13 finishes reading Q1 before Q2 starts. For up to four tokens
-    # W2 instead quantizes each live BF16 row in LDS.
-    q = reserve(m * h if m <= 4 else max(m * h, (routes + bm) * i))
-    scale = reserve(4 * (m if m <= 4 else routes + bm))
-    ids = reserve(4 * blocks * bm)
-    weights = reserve(4 * blocks * bm)
-    codes = reserve(4 * blocks)
-    counts = reserve(3 * 4)
-    slots = deterministic and not _single_sum(m, h, i, k)
-    # A separate Q2 kernel consumes BF16 z before W2 writes its slots.
-    z = reserve(routes * (max(h, i) if slots and m > 4 else i) * 2)
-    target = reserve(routes * h * 2) if slots and m <= 4 else z
-    return size, blocks, q, scale, ids, weights, codes, counts, z, target
-
-
-def _wide_experts(h, i, e):
-    return i >= 2 * h and i % 256 == 0 and e <= 32
-
-
-def _sorted_block(routes, ne, h, i, e):
-    """Choose one block height for sorting and both projections."""
-    if routes < 12 * ne:
-        return 16
-    # Amortize padding over more rows per expert. Retain BM32 for
-    # narrow output tiles and for 4096-aligned hidden dimensions.
-    if 512 <= i <= h and h >= 1024 and h % 4096:
-        if e >= 128 and i in (2048, 3072) and routes >= 64 * ne:
-            return 64
-        if routes >= 128 * ne:
-            if e >= 128 and i < 2048:
-                return 64
-            if e >= 16 and i in (2048, 2304, 3072):
-                return 64
-    if routes >= 256 * ne and h >= 1024 and _wide_experts(h, i, e):
-        return 64
-    return 32
-
-
-def _general_tiles(block, deterministic, local_experts, rows, hidden, intermediate):
-    """Tiles for the sorted path. Rows is the average over global experts."""
-    if block == 64:
-        # For wide experts limit the number of live gate/up operands.
-        # Otherwise use a deeper K tile and spread W13 across XCDs.
-        wide = intermediate > hidden
-        return (
-            {
-                "tile_n": 128,
-                "tile_k": 128 if wide else 256,
-                "b_nt": 0,
-                "xcd_swizzle": 0 if wide else 1,
-            },
-            {"tile_n": 128, "tile_k": 128, "b_nt": 0, "xcd_swizzle": 8},
-        )
-    if not deterministic and _wide_experts(hidden, intermediate, local_experts):
-        # Many output tiles with few experts. Split W13 across waves when
-        # it is sparse and keep adjacent W2 groups on the same XCD.
-        if rows < 24:
-            return (
-                {
-                    "tile_n": 32 if block == 16 else 64,
-                    "tile_k": 128,
-                    "k_wave": 2,
-                    "b_nt": 2,
-                },
-                {"tile_n": 128, "tile_k": 256, "b_nt": 2},
-            )
-        if rows >= 128:
-            return (
-                {"tile_n": 128, "tile_k": 256, "b_nt": 0},
-                {"tile_n": 256, "tile_k": 128, "b_nt": 0, "xcd_swizzle": 8},
-            )
-    aligned = 2048 <= intermediate <= hidden and intermediate % 1024 == 0
-    if aligned and local_experts >= 256 and 1 < rows < 24:
-        # Enough experts to fill the grid with wider N tiles. Keep
-        # adjacent blocks together on workloads with hot experts.
-        return (
-            {"tile_n": 128, "tile_k": 256, "b_nt": 2},
-            {"tile_n": 128, "tile_k": 256, "b_nt": 2},
-        )
-    if block == 16:
-        # With at most one route per expert on average, use more N
-        # tiles. A fixed accumulation order cannot change the K split.
-        split = rows <= 1 and not deterministic
-        return (
-            {
-                "tile_n": 32 if split else 64,
-                "tile_k": 128 if split else 256,
-                "k_wave": 2 if split else 1,
-                "prefetch": 2 if split else 1,
-                "b_nt": 2,
-                "xcd_swizzle": 1,
-            },
-            {"tile_n": 128, "tile_k": 128, "b_nt": 2},
-        )
-    if rows < 24:
-        # A partial BM32 tile benefits from more N tiles and streaming
-        # weight loads before reuse across several blocks becomes likely.
-        return (
-            {
-                "tile_n": 64,
-                "tile_k": 256,
-                "b_nt": 2,
-                "prefetch": 2,
-                "xcd_swizzle": 1,
-            },
-            {"tile_n": 128, "tile_k": 128, "b_nt": 2},
-        )
-    if intermediate > hidden:
-        # Wide experts already provide many output column tiles.
-        return (
-            {"tile_n": 128, "tile_k": 128, "b_nt": 0},
-            {"tile_n": 128, "tile_k": 128, "b_nt": 0},
-        )
-    # For multiple full BM32 blocks with aligned expert strides, keep
-    # neighboring W13 tiles together and distribute W2 across XCDs.
-    if rows >= 64 and aligned:
-        return (
-            {"tile_n": 128, "tile_k": 128, "b_nt": 0},
-            {"tile_n": 256, "tile_k": 128, "b_nt": 0, "xcd_swizzle": 8},
-        )
-    return (
-        {"tile_n": 128, "tile_k": 256, "b_nt": 0, "xcd_swizzle": 1},
-        {"tile_n": 256, "tile_k": 128, "b_nt": 0},
-    )
-
-
-def _launch_options(
-    block,
-    m,
-    tuned,
-    deterministic,
-    local_experts,
-    *,
-    rows=0,
-    hidden=0,
-    intermediate=0,
-    compact=False,
-):
-    """Return W13 and W2 launch options for one local list of blocks."""
-    if not tuned:
-        return _general_tiles(
-            block, deterministic, local_experts, rows, hidden, intermediate
-        )
-    if block == 16:
-        # Use a fixed K accumulation order across batch sizes when requested.
-        tiny = m == 1 and not deterministic
-        waves = 1 if deterministic else (4 if tiny else 2)
-        first = {
-            "tile_n": 64 // waves,
-            "tile_k": 128 if tiny else 256,
-            "k_wave": waves,
-            "b_nt": 2,
-            "waves_per_eu": 2,
-            "xcd_swizzle": 1,
-            "prefetch": 2 if m > 4 and deterministic else 1,
-        }
-        small = m <= 4
-        second = {
-            "tile_n": 64 if small and local_experts < 384 else 128,
-            "tile_k": 128 if small and local_experts == 384 else 256,
-            "b_nt": 2,
-            "xcd_swizzle": 0,
-            "waves_per_eu": 3 if small else None,
-        }
-    elif block == 32:
-        first = {
-            "tile_n": 64,
-            "tile_k": 256,
-            "b_nt": 2,
-            "waves_per_eu": 3,
-            "xcd_swizzle": 1,
-        }
-        second = {
-            "tile_n": 128,
-            "tile_k": 256 if m <= 128 else 128,
-            "b_nt": 2,
-            "xcd_swizzle": int(m > 128),
-            "waves_per_eu": 4 if m > 128 else None,
-        }
-    else:
-        # Compact BM64 batches have few live tiles on each local shard.
-        # Give them more column tiles and stream W13 on a partial block.
-        first = {
-            "tile_n": 64 if compact and local_experts < 384 else 128,
-            "tile_k": 256,
-            "b_nt": 0,
-            "stream_tail": m <= 3072,
-            "waves_per_eu": 3,
-            "xcd_swizzle": 1,
-            "prefetch": 2,
-        }
-        # For 96 or more resident experts the compact grid is large
-        # enough for wider W2 tiles. Only the short tails bypass cache.
-        full_grid = compact and local_experts >= 96
-        size = 128 if compact and not full_grid else 256
-        second = {
-            "tile_n": size,
-            "tile_k": size,
-            "b_nt": 0,
-            "xcd_swizzle": 1 if full_grid else 8,
-            "waves_per_eu": 4,
-        }
-    return first, second
-
-
-def _decode_tiles(xcds, e, stop, masked, sub13, sub2, deterministic, h, i, ne, k, act):
-    bm = _compact_block(stop, ne, h, i)
-    first, second = _launch_options(bm, stop, True, deterministic, e, compact=True)
-    mode = "compact1" if stop == 1 else "compact4" if stop <= 4 else "compact"
-
-    def opts(tile, sub):
-        return {
-            "BM": bm,
-            "NE": e,
-            "D_INTER": i,
-            "TILE_N": tile["tile_n"],
-            "TILE_K": tile["tile_k"],
-            "b_cache_mod": tile["b_nt"],
-            "xcd_swizzle": tile["xcd_swizzle"],
-            "num_xcds": xcds,
-            "waves_per_eu": tile["waves_per_eu"],
-            "rocm_arch": "gfx942",
-            "a_dtype": "fp8",
-            "fp8_subnormals": sub,
-            "row_mode": mode,
-        }
-
-    one = opts(first, sub13)
-    one.update(
-        D_HIDDEN=h,
-        TOPK=k,
-        act="silu_clamped" if act == "silu" else act,
-        k_wave=first.get("k_wave", 1),
-        prefetch=first.get("prefetch", 1),
-        stream_tail=first.get("stream_tail", False),
-    )
-    if deterministic and _single_sum(stop, h, i, k):
-        one.update(TILE_N=32, TILE_K=256, k_wave=2, row_mode="compact1_pair")
-    two = opts(second, sub2)
-    if bm == 64 and second["tile_n"] == 256:
-        two["stream_tail"] = True
-    if i % 256:
-        two["TILE_K"] = 128
-    two.update(N_OUT=h, topk=k, epilog="reduce" if deterministic else "atomic")
-    if deterministic and _single_sum(stop, h, i, k):
-        two.update(
-            TILE_N=32,
-            TILE_K=256,
-            waves_per_eu=None,
-            row_mode="single_sum",
-            epilog="slot_sum",
-            prefetch=3,
-        )
-    return one, two
-
-
-@aot_factory("moe_mxfp4_decode")
-@cache
-def _build_decode(xcds, e, stop, masked, sub13, sub2, deterministic, h, i, ne, k, act):
-    """One compiled host launch for all decode stages, preserving stream order."""
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-
-    from .kernels.moe_2stage_a16wmix.gemm1 import compile_gemm1_a16w4_port
-    from .kernels.moe_2stage_a16wmix.gemm2 import (
-        compile_gemm2_a16w4_port,
-        compile_single_sum,
-    )
-    from .kernels.moe_mxfp4_front import build_front
-    from .kernels.moe_mxfp4_qrow import build_quant_rows
-    from .kernels.moe_reduce import compile_moe_reduction
-
-    first, second = _decode_tiles(
-        xcds, e, stop, masked, sub13, sub2, deterministic, h, i, ne, k, act
-    )
-    fuse = second["epilog"] == "slot_sum"
-    reduce_slots = (
-        compile_moe_reduction(
-            topk=k,
-            model_dim=h,
-            dtype_str="bf16",
-            use_mask=masked,
-            num_experts=ne if masked else 0,
-            streaming_loads=True,
-        )
-        if deterministic and not fuse
-        else None
-    )
-    inline = stop <= 4
-    threads = max(384, (ne + 63) // 64 * 64)
-    parts = (stop * k + threads - 1) // threads
-    front = build_front(masked, first["BM"], parts, inline, h, ne, k)
-    qrow = None if inline else build_quant_rows(i, True)
-    g1 = compile_gemm1_a16w4_port(**first)
-    g2 = compile_single_sum(e, sub2) if fuse else compile_gemm2_a16w4_port(**second)
-    n1, n2 = i // first["TILE_N"], h // second["TILE_N"]
-
-    @flyc.jit
-    def launch(
-        x: fx.Int64,
-        q: fx.Int64,
-        xs: fx.Int64,
-        ids: fx.Int64,
-        w: fx.Int64,
-        mask: fx.Int64,
-        a: fx.Int64,
-        b: fx.Int64,
-        c: fx.Int64,
-        d: fx.Int64,
-        y: fx.Int64,
-        m: fx.Int32,
-        blocks: fx.Int32,
-        limit: fx.Float32,
-        beta: fx.Float32,
-        beta_rcp: fx.Float32,
-        linear_beta: fx.Float32,
-        linear_beta_rcp: fx.Float32,
-        w1: fx.Int64,
-        s1: fx.Int64,
-        r1: fx.Int64,
-        z: fx.Int64,
-        w2: fx.Int64,
-        s2: fx.Int64,
-        r2: fx.Int64,
-        zq: fx.Int64,
-        zs: fx.Int64,
-        target: fx.Int64,
-        stream: fx.Stream,
-    ):
-        front(x, q, xs, ids, w, mask, a, b, c, d, y, m, stream)
-        g1(
-            q,
-            w1,
-            s1,
-            c,
-            d,
-            a,
-            m,
-            blocks * n1,
-            beta,
-            beta_rcp,
-            linear_beta,
-            linear_beta_rcp,
-            limit,
-            xs,
-            r1,
-            z,
-            stream,
-        )
-        if fx.const_expr(not inline):
-            qrow(z, zq, zs, a, d, m, (m * k + 1) // 2, stream)
-        if fx.const_expr(fuse):
-            g2(zq, w2, s2, r2, c, d, a, b, y, stream)
-        else:
-            g2(zq, w2, s2, c, d, a, b, m, blocks, blocks * n2, zs, r2, target, stream)
-        if fx.const_expr(deterministic and not fuse):
-            ptr = fx.PointerType.get(
-                fx.Int8.ir_type, address_space=fx.AddressSpace.Global, alignment=1
-            )
-            reduce_slots(
-                fx.inttoptr(ptr, target),
-                fx.inttoptr(ptr, y),
-                fx.inttoptr(ptr, mask),
-                fx.inttoptr(ptr, ids),
-                fx.inttoptr(ptr, w),
-                m,
-                stream,
-            )
-
-    launch.compile_hints.update(g1.compile_hints)
-    return launch
-
-
-_DECODE_EDGES = (1, 4, 32, 128, 256, 512, 704, 1024, 1536)
-
-
-def _decode(
-    x,
-    ids,
-    w,
-    mask,
-    w13,
-    w2,
-    m,
-    experts,
-    stream,
-    xcds,
-    limit,
-    deterministic,
-    out,
-    h,
-    i,
-    ne,
-    k,
-    act,
-    beta,
-    linear_beta,
-):
-    from .kernels.tensor_shim import _run_compiled
-
-    stop = _DECODE_EDGES[bisect_left(_DECODE_EDGES, m)]
-    exe = _build_decode.lazy(
-        xcds,
-        experts,
-        stop,
-        mask is not None,
-        w13.subnormals,
-        w2.subnormals,
-        deterministic,
-        h,
-        i,
-        ne,
-        k,
-        act,
-    )
-    size, blocks, q, scale, a, b, c, d, z, target = _decode_layout(
-        m, experts, deterministic, h, i, k, ne
-    )
-    scratch = x.new_empty(size, dtype=torch.uint8)
-    base = scratch.data_ptr()
-    dst = out.data_ptr()
-    _run_compiled(
-        exe,
-        x.data_ptr(),
-        base + q,
-        base + scale,
-        ids.data_ptr(),
-        w.data_ptr(),
-        (ids if mask is None else mask).data_ptr(),
-        base + a,
-        base + b,
-        base + c,
-        base + d,
-        dst,
-        m,
-        blocks,
-        limit,
-        beta,
-        1.0 / beta,
-        linear_beta,
-        1.0 / linear_beta,
-        w13.weight.data_ptr(),
-        w13.base.data_ptr(),
-        w13.ref.data_ptr(),
-        base + z,
-        w2.weight.data_ptr(),
-        w2.base.data_ptr(),
-        w2.ref.data_ptr(),
-        base + (z if m <= 4 else q),
-        0 if m <= 4 else base + scale,
-        base + target if deterministic and not _single_sum(m, h, i, k) else dst,
-        stream,
-    )
-
-
-def _tile_edges(signature, arch, cu_num):
-    edges = (1, 2) + _DECODE_EDGES[1:] + (3072,)
-    args = dict(signature.args)
-    k = args["topk_ids"].shape[1]
-    mask = getattr(args.get("expert_mask"), "shape", ())
-    ne = mask[0] if mask else args["down_weight"].shape[0]
-    return (
-        edges
-        + (ne // k, 8192 // k)
-        + tuple((n * ne - 1) // k for n in (12, 24, 64, 128, 256))
-    )
-
-
 def flydsl_mxfp4_moe(
     x: torch.Tensor,
     weights: MXFP4MoE,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    swiglu_limit: float = 10.0,
+    swiglu_limit: float | None = None,
     act: str = "silu",
     situ_beta: float = DEFAULT_SITUV2_BETA,
     situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
@@ -726,8 +222,9 @@ def flydsl_mxfp4_moe(
     and the prepared weights alive until the last graph replay completes.
     A caller-provided output must not overlap any input or prepared tensor.
 
-    With act="silu", "swiglu" or "situv2", pass the actual positive clamp
-    limit (+inf disables it). The default is clamped SiLU with limit 10.
+    As in fused_moe, None or zero means no clamp for SiLU and a limit
+    of 7 for SwiGLU. Pass +inf to disable clamping or an explicit positive
+    limit (e.g. 10.0 for clamped SiLU). SiTUv2 ignores this argument.
     The default uses BF16 atomics. For batch-invariant results, set
     deterministic=True to fix the K accumulation order and sum contributions
     in slot order. The [M, topk, H] BF16 slots reuse the intermediate
@@ -739,6 +236,9 @@ def flydsl_mxfp4_moe(
         raise TypeError("pass the result of prepare_mxfp4_moe")
     if not isinstance(deterministic, bool):
         raise TypeError("deterministic must be a bool")
+    activation = _ACTIVATIONS.get(act)
+    if activation is None:
+        raise ValueError(f"unsupported activation: {act}")
     provided = output is not None
     if not provided:
         output = torch.empty_like(x)
@@ -750,7 +250,7 @@ def flydsl_mxfp4_moe(
         topk_weights,
         output,
         output_provided=provided,
-        swiglu_limit=swiglu_limit,
+        swiglu_limit=activation_clamp(activation, swiglu_limit) or math.inf,
         act=act,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
@@ -767,7 +267,7 @@ def flydsl_mxfp4_moe(
     "flydsl_mxfp4_moe",
     tokens=("x", "topk_ids", "topk_weights", "output"),
     context=HOST_CONTEXT,
-    edges=f"{__name__}:_tile_edges",
+    edges=f"{__package__}.moe_mxfp4_config:_tile_edges",
     archs=("gfx942",),
 )
 def _flydsl_mxfp4_moe(
@@ -784,8 +284,8 @@ def _flydsl_mxfp4_moe(
     topk_weights: torch.Tensor,
     output: torch.Tensor,
     *,
+    swiglu_limit: float,
     output_provided: bool = True,
-    swiglu_limit: float = 10.0,
     act: str = "silu",
     situ_beta: float = DEFAULT_SITUV2_BETA,
     situ_linear_beta: float = DEFAULT_SITUV2_LINEAR_BETA,
@@ -866,9 +366,12 @@ def _flydsl_mxfp4_moe(
     # Use the caller's current stream for this invocation only.
     stream = current_stream_arg(device)
     num_xcds = get_num_xcds(device_index=device.index)
-    target = act == "silu" and (h, i, ne, k) == (5120, 2304, 384, 6)
-    if _use_compact(m, h, i, ne, k, target):
+    config = select_config(
+        m, h, i, ne, e, k, act, expert_mask is not None, deterministic
+    )
+    if isinstance(config, Compact):
         _decode(
+            config.stop,
             x,
             topk_ids,
             topk_weights,
@@ -898,7 +401,7 @@ def _flydsl_mxfp4_moe(
 
     from .kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm1, flydsl_a16w4_gemm2
 
-    bm = 64 if target else _sorted_block(m * k, ne, h, i, e)
+    bm = config.block
     # Each touched local expert needs at most bm - 1 padding rows.
     routes = m * k
     if deterministic and routes * h * 2 >= 2**32:
@@ -929,7 +432,7 @@ def _flydsl_mxfp4_moe(
     q = x.new_empty(max(m * h, sorted_size * i), dtype=torch.float8_e4m3fnuz)
     scales = x.new_empty((max(m, sorted_size), 1), dtype=torch.float32)
     xq, xs = q[: m * h].view(m, h), scales[:m]
-    if target and e <= 96 and expert_mask is not None:
+    if config.skip_remote:
         # Skip Q1 rows that cannot reach a local expert on this shard.
         from .kernels.moe_mxfp4_qrow import build_quant_rows
         from .kernels.tensor_shim import _run_compiled
@@ -949,16 +452,6 @@ def _flydsl_mxfp4_moe(
         dynamic_per_token_scaled_quant(xq, x, xs)
     scratch = x.new_empty(max(sorted_size * i, routes * h if deterministic else 0))
     z = scratch[: sorted_size * i].view(sorted_size, i)
-    first, second = _launch_options(
-        bm,
-        m,
-        target,
-        deterministic,
-        e,
-        rows=routes / ne,
-        hidden=h,
-        intermediate=i,
-    )
     common = {
         "sorted_expert_ids": c,
         "cumsum_tensor": d,
@@ -986,11 +479,11 @@ def _flydsl_mxfp4_moe(
         swiglu_limit=swiglu_limit,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
-        **first,
+        **config.w13._asdict(),
         **common,
     )
     zq, zs = q[: sorted_size * i].view(sorted_size, i), scales[:sorted_size]
-    if i == 2304:
+    if config.quantize_routed:
         _quantize_routed(z, d, a, m, zq, zs, stream)
     else:
         dynamic_per_token_scaled_quant(zq, z, zs, num_rows=d)
@@ -1008,7 +501,7 @@ def _flydsl_mxfp4_moe(
         epilog="reduce" if deterministic else "atomic",
         M_logical=m,
         max_sorted=sorted_size,
-        **second,
+        **config.w2._asdict(),
         **common,
     )
     if deterministic:

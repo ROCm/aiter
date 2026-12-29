@@ -157,6 +157,11 @@ Preparation checks the scales and synchronizes, so run it outside graph
 capture. Keep the prepared tensors alive through replay. After a weight
 update, prepare fresh tensors and recapture graphs that reference them.
 
+Both ``fused_moe`` and ``flydsl_mxfp4_moe`` use the same activation limits.
+An omitted or zero ``swiglu_limit`` leaves SiLU unclamped and uses 7 for
+SwiGLU. Pass a positive limit to clamp or positive infinity to disable
+clamping. SiTUv2 ignores this argument.
+
 With an int32 ``expert_mask``, routing IDs are global and prepared experts
 follow the increasing order of enabled IDs. The result contains only local
 contributions. Use ``deterministic=True`` to accumulate in route-slot order.

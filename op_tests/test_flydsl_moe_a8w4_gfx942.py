@@ -3,8 +3,8 @@
 """gfx942 a8w4 MoE.
 
 The default invocation checks prepared MXFP4 weights, exact FP8 decoding,
-public dispatch and graph replay on small tensors. Pass ``--mxfp4 -t 1 16
-1024`` to also run activation, masking and dynamic block tests and time
+public dispatch, activation, masking, dynamic blocks and graph replay.
+Pass ``--mxfp4 -t 1 16 1024`` to time
 the BF16 routed path with per-token FP8 and clamped SiLU. Both the atomic
 and fixed-order reductions are checked and timed. Use
 ``--dim 512,512 --experts 8`` for a small benchmark.
@@ -727,7 +727,7 @@ def test_mxfp4_input_checks():
         flydsl_mxfp4_moe(x.T.contiguous().T, p, ids, weights)
     with pytest.raises(ValueError, match="flags"):
         flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=ids[0])
-    for limit in (0.0, -float("inf"), float("nan")):
+    for limit in (-1.0, -float("inf"), float("nan")):
         with pytest.raises(ValueError, match="limit"):
             flydsl_mxfp4_moe(x, p, ids, weights, swiglu_limit=limit)
     call = functools.partial(
@@ -757,12 +757,45 @@ def test_mxfp4_input_checks():
     ):
         with pytest.raises(ValueError, match="prepared"):
             call(**kw)
-    for kw in ({"bias1": x}, {"doweight_stage1": True}, {"hidden_pad": 128}):
+    for kw in (
+        {"bias1": x},
+        {"doweight_stage1": True},
+        {"hidden_pad": 128},
+        {"shared_w1": w},
+        {"post_gemm2_rms_weight": x},
+    ):
         with pytest.raises(NotImplementedError, match="prepared"):
             call(**kw)
     for value in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="beta"):
             call(activation=ActivationType.Situv2, beta=value)
+
+
+def _mxfp4_weights(gen, experts, h, i, *, low=118, high=123, endpoints=None):
+    """Generate raw projections. Optional endpoints force an exact row span."""
+
+    def projection(n, k):
+        w = torch.randint(256, (experts, n, k // 2), generator=gen, dtype=torch.uint8)
+        s = torch.randint(
+            low, high, (experts, n, k // 32), generator=gen, dtype=torch.uint8
+        )
+        if endpoints is not None:
+            s[..., 0], s[..., -1] = endpoints
+        return w, s
+
+    return (*projection(2 * i, h), *projection(h, i))
+
+
+def _capture_mxfp4(run, *args):
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(*args)
+        with torch.cuda.graph(graph, stream=stream):
+            out = run(*args)
+    torch.cuda.current_stream().wait_stream(stream)
+    return graph, out
 
 
 def test_mxfp4_fused_moe():
@@ -771,12 +804,7 @@ def test_mxfp4_fused_moe():
         return
     gen = torch.Generator(device="cuda").manual_seed(10333)
 
-    def projection(n):
-        w = torch.randint(256, (4, n, 256), generator=gen, dtype=torch.uint8)
-        s = torch.randint(119, 123, (4, n, 16), generator=gen, dtype=torch.uint8)
-        return w, s
-
-    raw = (*projection(1024), *projection(512))
+    raw = _mxfp4_weights(gen, 4, 512, 512, low=119)
     # Trigger the 10.0 clamp in both gate and up projections.
     x = torch.randn(31, 512, generator=gen, dtype=dtypes.bf16) * 8
     scores, ids = torch.randn(len(x), 4, generator=gen).topk(2)
@@ -798,26 +826,23 @@ def test_mxfp4_fused_moe():
         )
 
     def capture(p):
-        graph = torch.cuda.CUDAGraph()
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            run(p, 10.0, deterministic=True)
-            with torch.cuda.graph(graph, stream=stream):
-                y = run(p, 10.0, deterministic=True)
-        torch.cuda.current_stream().wait_stream(stream)
+        graph, y = _capture_mxfp4(lambda: run(p, 10.0, deterministic=True))
         graph.replay()
         return graph, y
 
     first = prepare_mxfp4_moe(*raw)
     inf = float("inf")
     ref = _routed_fp8_reference(x, ids, weights, *raw, limit=inf)
+    _check_routed_fp8(flydsl_mxfp4_moe(x, first, ids, weights), ref)
     # A disjoint output in the same storage remains a valid destination.
     arena = torch.cat((x, torch.full_like(x, float("nan"))))
     x, dst = arena.chunk(2)
     for limit in (None, 0.0, inf):
         assert run(first, limit, output=dst) is dst
         _check_routed_fp8(dst, ref)
+        _check_routed_fp8(
+            flydsl_mxfp4_moe(x, first, ids, weights, swiglu_limit=limit), ref
+        )
     sliced = x.new_full((x.numel() + 2,), 11)
     unaligned = sliced[1:-1].view_as(x)
     assert run(first, deterministic=True, output=unaligned) is unaligned
@@ -825,6 +850,9 @@ def test_mxfp4_fused_moe():
     assert sliced[0] == 11 and sliced[-1] == 11
     before = _routed_fp8_reference(x, ids, weights, *raw)
     assert not torch.equal(before, ref)
+    _check_routed_fp8(
+        flydsl_mxfp4_moe(x, first, ids, weights, swiglu_limit=10.0), before
+    )
     graph, old = capture(first)
     _check_routed_fp8(old, before)
     expected = old.clone()
@@ -848,12 +876,7 @@ def test_mxfp4_activations():
         return
     gen = torch.Generator(device="cuda").manual_seed(870)
 
-    def projection(n, k):
-        w = torch.randint(256, (4, n, k // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(117, 122, (4, n, k // 32), generator=gen, dtype=torch.uint8)
-        return w, s
-
-    raw = (*projection(1024, 768), *projection(768, 512))
+    raw = _mxfp4_weights(gen, 4, 768, 512, low=117, high=122)
     p = prepare_mxfp4_moe(*raw)
     x = torch.randn(37, 768, generator=gen, dtype=dtypes.bf16) * 8
     scores, ids = torch.randn(len(x), 4, generator=gen).topk(3)
@@ -870,6 +893,16 @@ def test_mxfp4_activations():
         (ActivationType.Situv2, -1.0, inf, {}),
     ):
         ref = _routed_fp8_reference(x, ids, weights, *raw, expected, act, **kw)
+        direct = flydsl_mxfp4_moe(
+            x,
+            p,
+            ids,
+            weights,
+            act="swiglu" if act == ActivationType.Swiglu else "situv2",
+            swiglu_limit=limit,
+            **{f"situ_{name}": value for name, value in kw.items()},
+        )
+        _check_routed_fp8(direct, ref)
         for m in (15, len(x)):
             out = fused_moe(
                 x[:m],
@@ -895,14 +928,8 @@ def test_mxfp4_k128_tail():
     ids = torch.tensor([[0, 1]], dtype=torch.int32).repeat(len(x), 1)
     weights = torch.randn(len(x), 2, generator=gen).softmax(-1)
 
-    def projection(n, k):
-        w = torch.randint(256, (2, n, k // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(118, 123, (2, n, k // 32), generator=gen, dtype=torch.uint8)
-        return w, s
-
     for i in (128, 384, 640):
-        w1, s1 = projection(i * 2, 512)
-        w2, s2 = projection(512, i)
+        w1, s1, w2, s2 = _mxfp4_weights(gen, 2, 512, i)
         s2[..., -1], s2[..., -2] = 108, 122
         raw = w1, s1, w2, s2
         p = prepare_mxfp4_moe(*raw)
@@ -941,17 +968,11 @@ def test_mxfp4_logical_tail():
 
     gen = torch.Generator(device="cuda").manual_seed(160)
 
-    def projection(n, k):
-        w = torch.randint(256, (2, n, k // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(108, 123, (2, n, k // 32), generator=gen, dtype=torch.uint8)
-        s[..., 0], s[..., -1] = 108, 122
-        return w, s
-
     x = torch.randn(33, 512, generator=gen, dtype=dtypes.bf16)
     ids = torch.tensor([[0, 1]], dtype=torch.int32).repeat(len(x), 1)
     weights = torch.randn(len(x), 2, generator=gen).softmax(-1)
     for i in (32, 160, 320, 352):
-        raw = (*projection(2 * i, 512), *projection(512, i))
+        raw = _mxfp4_weights(gen, 2, 512, i, low=108, endpoints=(108, 122))
         with pytest.raises(ValueError, match="preshuffled"):
             prepare_mxfp4_moe(*raw, preshuffled=True)
         p = prepare_mxfp4_moe(*raw)
@@ -974,7 +995,7 @@ def test_mxfp4_logical_tail():
         _check_routed_fp8(y, ref)
 
     with pytest.raises(ValueError, match="paired"):
-        prepare_mxfp4_moe(*projection(96, 512), *projection(512, 48))
+        prepare_mxfp4_moe(*_mxfp4_weights(gen, 2, 512, 48))
 
 
 def test_mxfp4_replay_mask():
@@ -983,12 +1004,7 @@ def test_mxfp4_replay_mask():
         return
     gen = torch.Generator(device="cuda").manual_seed(7153)
 
-    def projection(n):
-        w = torch.randint(256, (2, n, 256), generator=gen, dtype=torch.uint8)
-        s = torch.randint(118, 122, (2, n, 16), generator=gen, dtype=torch.uint8)
-        return w, s
-
-    raw = (*projection(1024), *projection(512))
+    raw = _mxfp4_weights(gen, 2, 512, 512, high=122)
     x = torch.randn(31, 512, generator=gen, dtype=dtypes.bf16)
     ids = torch.tensor([[0, 2]], dtype=torch.int32).repeat(len(x), 1)
     weights = torch.full(ids.shape, 0.5, dtype=torch.float32)
@@ -996,16 +1012,9 @@ def test_mxfp4_replay_mask():
     p = prepare_mxfp4_moe(*raw)
 
     def run():
-        return flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=mask)
+        return flydsl_mxfp4_moe(x, p, ids, weights, swiglu_limit=10.0, expert_mask=mask)
 
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-        with torch.cuda.graph(graph, stream=stream):
-            out = run()
-    torch.cuda.current_stream().wait_stream(stream)
+    graph, out = _capture_mxfp4(run)
     local = ids // 2
     for remote in (False, True):
         mask.copy_(torch.tensor([0, 1, 0, 1] if remote else [1, 0, 1, 0]))
@@ -1020,9 +1029,17 @@ def test_mxfp4_replay_mask():
     graph.replay()
     ref = _routed_fp8_reference(x, local, weights, *raw)
     _check_routed_fp8(out, ref)
-    full = flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=mask, deterministic=True)
+    full = flydsl_mxfp4_moe(
+        x, p, ids, weights, swiglu_limit=10.0, expert_mask=mask, deterministic=True
+    )
     single = flydsl_mxfp4_moe(
-        x[-1:], p, ids[-1:], weights[-1:], expert_mask=mask, deterministic=True
+        x[-1:],
+        p,
+        ids[-1:],
+        weights[-1:],
+        swiglu_limit=10.0,
+        expert_mask=mask,
+        deterministic=True,
     )
     _check_routed_fp8(full, ref)
     assert torch.equal(full[-1:].view(torch.int16), single.view(torch.int16))
@@ -1035,15 +1052,7 @@ def test_mxfp4_compact_boundary():
     gen = torch.Generator(device="cuda").manual_seed(129)
     h, i = 1024, 384
 
-    def projection(n, cols):
-        w = torch.randint(256, (3, n, cols // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(
-            118, 123, (3, n, cols // 32), generator=gen, dtype=torch.uint8
-        )
-        s[..., 0], s[..., -1] = 108, 122
-        return w, s
-
-    raw = (*projection(2 * i, h), *projection(h, i))
+    raw = _mxfp4_weights(gen, 3, h, i, endpoints=(108, 122))
     packed = prepare_mxfp4_moe(*raw)
     # Reuse three local experts while changing global numbering, top-k
     # and the compact/regular transition. Give the first rows local hits.
@@ -1098,14 +1107,7 @@ def test_mxfp4_dense_boundary():
     h, i, e, k = 3584, 2048, 16, 8
     m = 128 * e // k
 
-    def projection(n, cols):
-        w = torch.randint(256, (e, n, cols // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(
-            118, 123, (e, n, cols // 32), generator=gen, dtype=torch.uint8
-        )
-        return w, s
-
-    raw = (*projection(2 * i, h), *projection(h, i))
+    raw = _mxfp4_weights(gen, e, h, i)
     packed = prepare_mxfp4_moe(*raw)
     x = torch.randn(m, h, generator=gen, dtype=dtypes.bf16)
     values, ids = torch.randn(m, e, generator=gen).topk(k)
@@ -1139,12 +1141,7 @@ def test_mxfp4_single_token_slots():
         return
     gen = torch.Generator(device="cuda").manual_seed(297)
 
-    def projection(n, k):
-        w = torch.randint(256, (6, n, k // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(115, 123, (6, n, k // 32), generator=gen, dtype=torch.uint8)
-        return w, s
-
-    raw = (*projection(4608, 5120), *projection(5120, 2304))
+    raw = _mxfp4_weights(gen, 6, 5120, 2304, low=115)
     packed = prepare_mxfp4_moe(*raw)
     x = torch.randn(64, 5120, generator=gen, dtype=dtypes.bf16)
     slots = torch.arange(6)
@@ -1156,21 +1153,20 @@ def test_mxfp4_single_token_slots():
 
     def run(x, ids, weights):
         return flydsl_mxfp4_moe(
-            x, packed, ids, weights, expert_mask=mask, deterministic=True
+            x,
+            packed,
+            ids,
+            weights,
+            swiglu_limit=10.0,
+            expert_mask=mask,
+            deterministic=True,
         )
 
     expected = run(x, ids, weights)
     ref = _routed_fp8_reference(x, torch.where(live, local, -1), weights, *raw)
     _check_routed_fp8(expected, ref)
     buffers = [t[:1].clone() for t in (x, ids, weights)]
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run(*buffers)
-        with torch.cuda.graph(graph, stream=stream):
-            out = run(*buffers)
-    torch.cuda.current_stream().wait_stream(stream)
+    graph, out = _capture_mxfp4(run, *buffers)
     got = torch.empty_like(expected)
     for i in reversed(range(64)):
         for buf, source in zip(buffers, (x, ids, weights)):
@@ -1187,12 +1183,7 @@ def test_mxfp4_dynamic_blocks():
         return
     gen = torch.Generator(device="cuda").manual_seed(325)
 
-    def projection(n, k):
-        w = torch.randint(256, (2, n, k // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(118, 122, (2, n, k // 32), generator=gen, dtype=torch.uint8)
-        return w, s
-
-    raw = (*projection(4608, 5120), *projection(5120, 2304))
+    raw = _mxfp4_weights(gen, 2, 5120, 2304, high=122)
     # Replacing either signed zero by a nonzero FNUZ subnormal leaks
     # the sum of the intermediate activations into these two outputs.
     raw[2][:, 0].zero_()
@@ -1231,6 +1222,7 @@ def test_mxfp4_dynamic_blocks():
                 p,
                 ids[:m],
                 weights[:m],
+                swiglu_limit=10.0,
                 expert_mask=mask,
                 deterministic=deterministic,
             )
@@ -1249,20 +1241,15 @@ def test_mxfp4_dynamic_blocks():
     local[:, 0], local[:49, 1] = 0, 1
     ref = _routed_fp8_reference(x[:705], local, weights[:705], *raw)
     for m in (704, 705):
-        out = flydsl_mxfp4_moe(x[:m], p, ids[:m], weights[:m], expert_mask=mask)
+        out = flydsl_mxfp4_moe(
+            x[:m], p, ids[:m], weights[:m], swiglu_limit=10.0, expert_mask=mask
+        )
         _check_routed_fp8(out, ref[:m])
 
     def run():
-        return flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=mask)
+        return flydsl_mxfp4_moe(x, p, ids, weights, swiglu_limit=10.0, expert_mask=mask)
 
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()
-        with torch.cuda.graph(graph, stream=stream):
-            out = run()
-    torch.cuda.current_stream().wait_stream(stream)
+    graph, out = _capture_mxfp4(run)
     for count in (32, 33, 0):
         ids[:, 1] = 7
         ids[:count, 1] = 383
@@ -1294,19 +1281,15 @@ def benchmark_mxfp4_moe(token, model_dim, inter_dim, experts, topk, span):
         raise ValueError("expected a row exponent span of 0 to 14")
     gen = torch.Generator(device="cuda").manual_seed(326)
 
-    def projection(n, k):
-        w = torch.randint(256, (experts, n, k // 2), generator=gen, dtype=torch.uint8)
-        s = torch.randint(
-            max(121 - span, 118),
-            122,
-            (experts, n, k // 32),
-            generator=gen,
-            dtype=torch.uint8,
-        )
-        s[..., 0], s[..., -1] = 121 - span, 121
-        return w, s
-
-    raw = (*projection(2 * inter_dim, model_dim), *projection(model_dim, inter_dim))
+    raw = _mxfp4_weights(
+        gen,
+        experts,
+        model_dim,
+        inter_dim,
+        low=max(121 - span, 118),
+        high=122,
+        endpoints=(121 - span, 121),
+    )
     x = torch.randn(token, model_dim, generator=gen, dtype=dtypes.bf16)
     scores, ids = torch.randn(token, experts, generator=gen).topk(topk)
     ids, weights = ids.int(), scores.softmax(-1)
@@ -1406,14 +1389,15 @@ def main():
     test_mxfp4_weight_roundtrip()
     test_mxfp4_input_checks()
     test_mxfp4_fused_moe()
+    test_mxfp4_activations()
+    test_mxfp4_k128_tail()
+    test_mxfp4_logical_tail()
+    test_mxfp4_replay_mask()
+    test_mxfp4_dynamic_blocks()
+    test_mxfp4_compact_boundary()
+    test_mxfp4_single_token_slots()
+    test_mxfp4_dense_boundary()
     if args.mxfp4:
-        test_mxfp4_activations()
-        test_mxfp4_k128_tail()
-        test_mxfp4_logical_tail()
-        test_mxfp4_replay_mask()
-        test_mxfp4_dynamic_blocks()
-        test_mxfp4_compact_boundary()
-        test_mxfp4_single_token_slots()
         rows = [
             benchmark_mxfp4_moe(token, h, i, args.experts, args.topk, args.span)
             for (h, i), token in itertools.product(args.dim, args.token)

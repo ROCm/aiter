@@ -349,6 +349,8 @@ AOT_CACHES = {
         "sources": _A16WMIX_MOE
         + (
             "moe_mxfp4.py",
+            "moe_mxfp4_config.py",
+            "moe_mxfp4_decode.py",
             "kernels/moe_reduce.py",
             "kernels/moe_mxfp4_front.py",
             "kernels/moe_sorting_kernel.py",
