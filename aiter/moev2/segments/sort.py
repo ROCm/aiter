@@ -41,7 +41,7 @@ import torch
 import aiter
 from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.asm import fused_decode_sort_quant_1x128 as _asm_fp8
+from aiter.ops.asm import fused_decode_sort_quant_1x128, moe_sort_quant
 from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
@@ -199,6 +199,15 @@ def fused_decode_config(
     )
 
 
+def _asm_fp8(topk, model_dim):
+    """The prebuilt gfx942 sort+quant kernel for this top-k and hidden size."""
+    return (
+        moe_sort_quant
+        if (topk, model_dim) in moe_sort_quant.shapes()
+        else fused_decode_sort_quant_1x128
+    )
+
+
 def fused_decode_fp8_route(
     global_experts, topk, model_dim, block_m=None, arch=None, tokens=None
 ) -> bool:
@@ -217,10 +226,10 @@ def fused_decode_fp8_route(
     ):
         return _on_arch("gfx950") if arch is None else arch == "gfx950"
     return (
-        _asm_fp8.covers(global_experts, topk, model_dim, tokens)
+        _asm_fp8(topk, model_dim).covers(global_experts, topk, model_dim, tokens)
         and block_m in (None, 16, 32)
         and (
-            _on_arch("gfx942") and _asm_fp8.enabled()
+            _on_arch("gfx942") and _asm_fp8(topk, model_dim).enabled()
             if arch is None
             else arch == "gfx942"
         )
@@ -247,11 +256,13 @@ def fused_decode_fp8_inputs(
         or dispatch_policy not in (0, 2)
         or _USE_CK_MOE_SORTING
         or _USE_FLYDSL_MOE_SORTING
-        or not _asm_fp8.mask_ok(expert_mask)
+        or not _asm_fp8(topk_ids.shape[-1], hidden_states.shape[-1]).mask_ok(
+            expert_mask
+        )
     ):
         return False
     max_m, model_dims = (
-        _asm_fp8.limits()
+        _asm_fp8(topk_ids.shape[-1], hidden_states.shape[-1]).limits()
         if asm
         else (
             _FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
@@ -395,7 +406,10 @@ def _fused_decode_sort_quant_fp8(
     a1 = torch.empty((tokens, model_dim), dtype=dtypes.fp8, device=device)
     a1_scale = torch.empty((tokens, model_dim // 128), dtype=dtypes.fp32, device=device)
     fwd = (
-        functools.partial(_asm_fp8.moe_sort_quant_fp8, expert_mask=expert_mask)
+        functools.partial(
+            _asm_fp8(topk_ids.shape[1], model_dim).moe_sort_quant_fp8,
+            expert_mask=expert_mask,
+        )
         if _on_arch("gfx942")
         else aiter.fp8_1x128_moe_sort_quant_fwd
     )
