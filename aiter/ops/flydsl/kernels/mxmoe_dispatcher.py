@@ -146,6 +146,7 @@ def compile_gemm2_a4w4_port(
     _output_n_range=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    iod_rotation=-1,
 ):
     """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical."""
     SBM = _norm_sbm(SBM, BM)
@@ -248,6 +249,19 @@ def compile_gemm2_a4w4_port(
         # so lds_bytes and occupancy are unchanged; otherwise keep 2 and let
         # a_slot_alias fence the prefetch instead.
         aStages = 3 if (not g2_bf16_lds or 3 * slot_bytes <= c_lds_bytes) else 2
+    if iod_rotation >= 0:
+        if (
+            (INTER_MAX, BK) != (384, 128)
+            or BN not in (128, 256)
+            or persist
+            or enable_bias
+            or epilog != "atomic"
+        ):
+            raise ValueError(
+                "IOD V2 requires a nonpersistent, bias-free Kimi TP8 atomic kernel"
+            )
+        # Keep all three 128-wide K tiles resident in LDS.
+        aStages = 3
     a_slot_alias = aStages <= kStages
     lds_bytes = max(c_lds_bytes, aStages * slot_bytes)
     # _ldspa: the bf16 scatter epilogue writes C through LDS with 16-byte nt stores.
@@ -343,6 +357,9 @@ def compile_gemm2_a4w4_port(
     name = f"gemm2_a4w4_port_{tag}{valid_tokens_tag}" + (
         "_idpf" if g2_prefetch_ids else ""
     )
+
+    if iod_rotation >= 0:
+        name += f"_iod{iod_rotation}"
 
     @fx.struct
     class SharedStorage:
@@ -477,6 +494,7 @@ def compile_gemm2_a4w4_port(
                 arg_out_scale=arg_out_scale,
                 g2_prefetch_ids=g2_prefetch_ids,
                 mn_idx=mn_idx,
+                iod=iod_rotation >= 0,
                 reduce_store_cache_modifier=_reduce_store_cache_modifier,
                 resolved_input_rows=resolved_input_rows,
                 output_n_base=output_n_base,
@@ -503,6 +521,29 @@ def compile_gemm2_a4w4_port(
                 issue_all_a_loads(_udiv(unit_bx, num_n_blocks) * fx.Int32(BM))
                 rocdl.sched_barrier(0)
                 run_unit(unit_bx)
+        elif const_expr(iod_rotation >= 0):
+            total_m_blocks = _udiv(global_typed_ptr(arg_cumsum, T.i32)[0], BM)
+            bound = total_m_blocks * num_n_blocks
+            if bx_i32 < bound:
+                # Paired XCDs traverse the same 256-column stripe pair.
+                # BN128 consumes two halves, BN256 consumes a whole stripe.
+                base = bx_i32 & fx.Int32(-8)
+                side = ((bx_i32 + fx.Int32(iod_rotation)) >> fx.Int32(2)) & fx.Int32(1)
+                pair = (bx_i32 & fx.Int32(3)) * _udiv(bound, 8) + _udiv(bx_i32, 8)
+                if const_expr(BN == 128):
+                    mapped = (
+                        (pair & fx.Int32(-2)) * fx.Int32(2)
+                        + side * fx.Int32(2)
+                        + (pair & fx.Int32(1))
+                    )
+                else:
+                    mapped = pair * fx.Int32(2) + side
+                unit_bx = (base + fx.Int32(7) < bound).select(mapped, bx_i32)
+                m_block_idx = _udiv(unit_bx, 3584 // BN)
+                n_block_idx = unit_bx - m_block_idx * fx.Int32(3584 // BN)
+                issue_all_a_loads(m_block_idx * fx.Int32(BM))
+                rocdl.sched_barrier(0)
+                run_unit(unit_bx, mn_idx=(m_block_idx, n_block_idx))
         elif const_expr(not persist and g2_spart <= 0):
             # One-shot naive linear block->(m,n): issue A->LDS before the cumsum load (latency overlap).
             issue_all_a_loads(_udiv(bx_i32, num_n_blocks) * fx.Int32(BM))
@@ -754,6 +795,7 @@ def get_g2(
     g2_prefetch_ids=False,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    iod_rotation=-1,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -796,6 +838,8 @@ def get_g2(
         use_valid_token_count,
         bool(g2_scatter_lds_pairs),
     )
+    if iod_rotation >= 0:
+        key += (iod_rotation,)
     launch = G2_CACHE.get(key)
     if launch is None:
         compile_g2 = functools.partial(
@@ -822,6 +866,7 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+            **({"iod_rotation": iod_rotation} if iod_rotation >= 0 else {}),
         )
         # The key holds every compile argument, the env knobs resolved above
         # included. The cache builds an entry from a launcher it compiles
@@ -879,6 +924,24 @@ def mxfp4_moe_gemm2(
     contains the current device valid-token count (item 0 is padded sorted rows).
     """
     import torch
+    from ..moe_iod import PlacedMoEWeight
+
+    iod_rotation = -1
+    iod_map = None
+    if isinstance(w2_u8, PlacedMoEWeight):
+        if (
+            (D_HIDDEN, D_INTER, NE) != (3584, 384, 896)
+            or w2_u8.shape != (NE, D_HIDDEN, D_INTER // 2)
+            or (BK, epilog, out_dtype) != (128, "atomic", "bf16")
+            or BN not in (128, 256)
+            or persist
+            or is_ep
+        ):
+            raise ValueError("placed V2 W2 supports only native Kimi TP8 atomic GEMM2")
+        iod_rotation = w2_u8.rotation
+        w2_u8, iod_map = w2_u8.unpack_args(
+            2, "", a_dtype, b_dtype, bias, out.device, D_INTER, 256
+        )
 
     _validate_v2_gemm2_dtypes(a_dtype, b_dtype)
     persist = bool(persist or epilog == "scatter")
@@ -976,6 +1039,7 @@ def mxfp4_moe_gemm2(
         g2_prefetch_ids=g2_prefetch_ids,
         use_valid_token_count=use_valid_token_count,
         g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+        iod_rotation=iod_rotation,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
     if persist:
@@ -1000,7 +1064,9 @@ def mxfp4_moe_gemm2(
         cumsum_tensor.data_ptr(),
         sorted_token_ids.data_ptr(),
         sorted_weights.data_ptr(),
-        (bias if bias is not None else out).data_ptr(),
+        (
+            iod_map if iod_map is not None else bias if bias is not None else out
+        ).data_ptr(),
         M_logical,
         max_m_blocks,
         grid_blocks,

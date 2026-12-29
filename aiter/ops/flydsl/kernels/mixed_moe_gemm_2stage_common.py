@@ -120,6 +120,51 @@ def _expert_w_rsrc(arg_w, expert_idx, per_expert_w_bytes):
     )
 
 
+def _iod_wave(table, expert, rows, k, tile_n, n, wave_stripes=False):
+    # Each wave stays within a 128-row group. Read all its stripe choices
+    # before the K loop, rather than loading a dependent address per B load.
+    group = fx.Index(n) // 128
+    idx = expert * (rows // 128) + group
+    mask = buffer_ops.buffer_load(table, idx, vec_width=1, dtype=T.i32)
+    groups = tile_n // 128
+    pair = group // (2 * groups) * groups + group % groups
+    offset = fx.Int32(pair * (k // 128) * 16384)
+    bits = fx.Uint32(mask)
+    if wave_stripes:
+        start = ((fx.Uint32(n) >> 5) & 3) * (k // 512)
+        offset = offset + fx.Int32(start) * 16384
+        bits = bits >> start
+    return offset, bits, wave_stripes
+
+
+def _iod_byte(wave, k0, n_blk, k_lane, n_lane):
+    base, mask, wave_stripes = wave
+    stripe = fx.Uint32(k0)
+    if wave_stripes:
+        cell = (fx.Int32(n_blk) & 1) * 1024 + (fx.Int32(k0) & 3) * 2048
+        stripe = stripe >> 2
+    else:
+        cell = (fx.Int32(n_blk) & 7) * 1024
+    side = (mask >> stripe) & 1
+    lane = fx.Int32(k_lane) * 256 + fx.Int32(n_lane) * 16
+    return base + fx.Int32(stripe) * 16384 + fx.Int32(side) * 8192 + cell + lane
+
+
+def _iod_grid(rotation, m, n, gm, gn):
+    # IDs i and i+4 have opposite domains for *any* rotation. They receive
+    # consecutive tiles. A stale calibration affects locality, never coverage.
+    linear = fx.Uint32(n)
+    if gn % 8:
+        linear = fx.Uint32(m) * gn + linear
+    side = ((linear + rotation) >> 2) & 1
+    base = (linear >> 3) << 3
+    tile = base + (linear & 3) * 2 + side
+    if gn % 8 == 0:
+        return m, fx.Index(tile)
+    tile = (base + 7 < fx.Uint32(gm) * gn).select(tile, linear)
+    return fx.Index(tile // gn), fx.Index(tile % gn)
+
+
 def _stage1_grid_x(w1_rows, inter_dim_pad, tile_n, gate_mode):
     # Dispatch limits the pad to what the consumer skips. For direct launches
     # retain a partial 128-column stage-2 K step, including its scales.
@@ -165,6 +210,7 @@ def compile_mixed_moe_gemm1_common(
     shared_expert_id: int | None = None,
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
+    iod_rotation: int = -1,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim]."""
     heterogeneous_b = shared_expert_id is not None
@@ -290,6 +336,12 @@ def compile_mixed_moe_gemm1_common(
     gui_tag = "_gui" if gate_up_interleave else ""
     as1_tag = "_as1" if a_scale_one else ""
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    iod_placed = iod_rotation >= 0
+    if iod_placed:
+        if enable_bias or heterogeneous_b or xcd_swizzle:
+            raise ValueError("IOD requires ordinary, bias-free, N-fast MoE")
+        xcd_tag += f"_iod{iod_rotation}"
+        iod_gn = _stage1_grid_x(2 * inter_dim, inter_dim_pad, tile_n, gate_mode)
     if xcd_swizzle > 0 and num_xcds != 8:
         xcd_tag += f"_nxcd{num_xcds}"
     v2out_tag = "_v2out" if v2_output_layout else ""
@@ -538,6 +590,16 @@ def compile_mixed_moe_gemm1_common(
             by = gpu.block_id("x")
             bx_persist = gpu.block_id("y")
 
+            if const_expr(iod_placed):
+                # Bias-free specialization reuses the unused pointer ABI slot.
+                iod_table = ptr_rsrc(arg_bias, experts * (2 * inter_dim // 128) * 4)
+                bx_persist, by = _iod_grid(
+                    iod_rotation,
+                    fx.Index(bx_persist),
+                    fx.Index(by),
+                    fx.Index(gpu.grid_dim.y),
+                    iod_gn,
+                )
             if const_expr(xcd_swizzle > 0):
                 bx_persist, by = xcd_remap_grid(
                     fx.Index(bx_persist),
@@ -802,6 +864,26 @@ def compile_mixed_moe_gemm1_common(
                 c_n_per_wave = n_per_wave
                 wave_n_id = wave_id % num_waves
                 n_tile_base = wave_n_id * c_n_per_wave
+                if const_expr(iod_placed):
+                    iod_gate = _iod_wave(
+                        iod_table,
+                        expert_idx,
+                        2 * inter_dim,
+                        model_dim,
+                        tile_n,
+                        by_n + n_tile_base,
+                        model_dim % 512 == 0 and tile_n == 128,
+                    )
+                    if const_expr(not gate_up_interleave):
+                        iod_up = _iod_wave(
+                            iod_table,
+                            expert_idx,
+                            2 * inter_dim,
+                            model_dim,
+                            tile_n,
+                            by_n + n_tile_base + inter_dim,
+                            model_dim % 512 == 0 and tile_n == 128,
+                        )
 
                 gate_n_intra_list = []
                 gate_n_blk_list = []
@@ -858,7 +940,7 @@ def compile_mixed_moe_gemm1_common(
                     (tail_ku + pack_K - 1) // pack_K if pad_ku_skip > 0 else None
                 )
 
-                def load_b_packs_k64(base_k, ku: int, n_blk, n_intra):
+                def load_b_packs_k64(base_k, ku: int, n_blk, n_intra, is_up=False):
                     c64 = 64
                     c1 = 1
                     k1 = lane_div_16
@@ -872,7 +954,12 @@ def compile_mixed_moe_gemm1_common(
                             fx.Int32(n_intra),
                             0,
                         )
-                        idx_pack = crd2idx(coord_pack, b_layout_arg)
+                        if const_expr(iod_placed):
+                            idx_pack = _iod_byte(
+                                iod_up if is_up else iod_gate, k0, n_blk, k1, n_intra
+                            )
+                        else:
+                            idx_pack = crd2idx(coord_pack, b_layout_arg)
                         b16 = _buffer_load_vec(
                             buffer_ops,
                             rsrc,
@@ -946,7 +1033,11 @@ def compile_mixed_moe_gemm1_common(
                                 not mock_gate_only and not gate_up_interleave
                             ):
                                 ub = load_b_packs_k64(
-                                    base_k, ku, up_n_blk_list[ni], up_n_intra_list[ni]
+                                    base_k,
+                                    ku,
+                                    up_n_blk_list[ni],
+                                    up_n_intra_list[ni],
+                                    True,
                                 )
                                 u_packs0.append(ub[0])
                                 u_packs1.append(ub[1])
@@ -1580,6 +1671,7 @@ def compile_mixed_moe_gemm1_common(
                                     b_ku,
                                     up_n_blk_list[b_ni],
                                     up_n_intra_list[b_ni],
+                                    True,
                                 )
 
                         rocdl.sched_barrier(0)
@@ -3005,6 +3097,7 @@ def compile_mixed_moe_gemm2_common(
     xcd_swizzle: int = 0,
     num_xcds: int = 8,
     shared_expert_id: int | None = None,
+    iod_rotation: int = -1,
     use_global_a: bool = True,
 ):
     """Compile stage2 kernel (moe_gemm2): A2 @ W2.T -> [tokens, model_dim], atomic-add."""
@@ -3114,7 +3207,8 @@ def compile_mixed_moe_gemm2_common(
     w_elem_pack = 2 if is_f4_b else 1
     w_nbytes = (experts * model_dim * inter_dim * w_elem_bytes) // w_elem_pack
     # Past 4 GiB a single 32-bit buffer resource over w2 mis-addresses later experts.
-    w_per_expert_base = w_nbytes > 0xFFFFFFFF
+    iod_placed = iod_rotation >= 0
+    w_per_expert_base = iod_placed or w_nbytes > 0xFFFFFFFF
     shared_w_nbytes = model_dim * inter_dim
     # #3476: host e8m0_shuffle pads scale group-N up to a multiple of 8, i.e.
     # 128- but not 256-aligned (e.g. 384) read OOB scales -> garbage e8m0 -> NaN.
@@ -3181,6 +3275,11 @@ def compile_mixed_moe_gemm2_common(
     cumul_tag = f"_cumul{int(cu_num_mul)}" if int(cu_num_mul) != 1 else ""
     acc_tag = "" if accumulate else "_acc0"
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
+    if iod_placed:
+        if enable_bias or heterogeneous_b or xcd_swizzle:
+            raise ValueError("IOD requires ordinary, bias-free, N-fast MoE")
+        xcd_tag += f"_iod{iod_rotation}"
+        iod_gn = (model_dim - model_dim_pad + tile_n - 1) // tile_n
     if xcd_swizzle > 0 and num_xcds != 8:
         xcd_tag += f"_nxcd{num_xcds}"
     heterogeneous_tag = f"_shared_fp8_e{shared_expert_id}" if heterogeneous_b else ""
@@ -3279,6 +3378,15 @@ def compile_mixed_moe_gemm2_common(
             by_outer = gpu.block_id("x")
             bx_persist = gpu.block_id("y")
 
+            if const_expr(iod_placed):
+                iod_table = ptr_rsrc(arg_bias, experts * (model_dim // 128) * 4)
+                bx_persist, by_outer = _iod_grid(
+                    iod_rotation,
+                    fx.Index(bx_persist),
+                    fx.Index(by_outer),
+                    fx.Index(gpu.grid_dim.y),
+                    iod_gn,
+                )
             if const_expr(xcd_swizzle > 0):
                 bx_persist, by_outer = xcd_remap_grid(
                     fx.Index(bx_persist),
@@ -3622,6 +3730,15 @@ def compile_mixed_moe_gemm2_common(
                 n_tile_base = wave_mod_4 * c_n_per_wave
 
                 body_by_n = by * tile_n + body_n_offset
+                if const_expr(iod_placed):
+                    iod_down = _iod_wave(
+                        iod_table,
+                        expert_idx,
+                        model_dim,
+                        inter_dim,
+                        tile_n,
+                        body_by_n + n_tile_base,
+                    )
 
                 if const_expr(pack_N < scale_pack_n):
                     global_n_base = expert_off_idx + body_by_n + n_tile_base
@@ -3671,6 +3788,8 @@ def compile_mixed_moe_gemm2_common(
                             + k1 * b_stride_klane
                             + intra[ni] * b_stride_nlane
                         )
+                        if const_expr(iod_placed):
+                            idx_pack = _iod_byte(iod_down, k0, blk[ni], k1, intra[ni])
                         b16 = _buffer_load_vec(
                             buffer_ops,
                             rsrc,

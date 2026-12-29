@@ -39,6 +39,8 @@ def _get_compiled_mxfp4_gemm1_port(
     bf16_act_quant=False,
     num_xcds=8,
     unsorted_topk=0,
+    iod_rotation=-1,
+    iod_skip_n=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -67,6 +69,8 @@ def _get_compiled_mxfp4_gemm1_port(
         bf16_act_quant=bf16_act_quant,
         num_xcds=num_xcds,
         unsorted_topk=unsorted_topk,
+        iod_rotation=iod_rotation,
+        iod_skip_n=iod_skip_n,
     )
 
 
@@ -280,6 +284,40 @@ def flydsl_mxfp4_gemm1(
         k_wave=k_wave,
     )
     from .kernels.mxfp4_gemm1 import gemm1_grid
+    from .moe_iod import PlacedMoEWeight
+
+    iod_rotation = -1
+    iod_map = None
+    iod_skip_n = 0
+    if isinstance(w1_u8, PlacedMoEWeight):
+        # The sort and V2 output layouts depend on BM, not BN. Keep the
+        # physical N tiling even when the tuned plain row uses BN256.
+        BN = w1_u8.tile_n
+        if (
+            not interleave
+            or BN != 128
+            or D_HIDDEN % 512
+            or num_waves != 4
+            or num_xcds not in (None, 8)
+            or k_wave != 1
+            or w1_u8.shape != (NE, 2 * D_INTER, D_HIDDEN // 2)
+        ):
+            raise ValueError(
+                "IOD MXMOE requires interleaved BN128 A8W4 with four N waves"
+            )
+        iod_rotation = w1_u8.rotation
+        # Skip whole gate/up tiles only when the caller explicitly declared
+        # padding. V2 GEMM2 consumes the full K, so initialize both tails.
+        if w1_u8.intermediate_pad and not unsorted and out_dtype == "fp8":
+            iod_skip_n = 2 * w1_u8.intermediate_pad // BN
+            inter_sorted_quant.view(torch.uint8)[
+                :, D_INTER - w1_u8.intermediate_pad :
+            ].zero_()
+            inter_sorted_shuffled_scale.view(torch.uint8).zero_()
+        w1_u8, iod_map = w1_u8.unpack_args(
+            1, "interleave", a_dtype, "fp4", bias, a_quant.device, D_HIDDEN, BN
+        )
+        xcd_swizzle = 0
 
     if hidden_row_stride_bytes is None:
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
@@ -311,6 +349,11 @@ def flydsl_mxfp4_gemm1(
         bf16_act_quant,
         num_xcds,
         topk if unsorted else 0,
+        **(
+            {"iod_rotation": iod_rotation, "iod_skip_n": iod_skip_n}
+            if iod_map is not None
+            else {}
+        ),
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(
@@ -329,7 +372,11 @@ def flydsl_mxfp4_gemm1(
             inter_sorted_shuffled_scale.data_ptr(),
             hidden_states.data_ptr(),
             int(hidden_row_stride_bytes),
-            0 if bias is None else bias.data_ptr(),
+            (
+                iod_map.data_ptr()
+                if iod_map is not None
+                else (0 if bias is None else bias.data_ptr())
+            ),
             *(
                 t.data_ptr() if unsorted else 0
                 for t in (topk_weights, sorted_token_ids, sorted_weights, moe_buf)

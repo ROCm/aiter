@@ -807,10 +807,12 @@ def _flydsl_v2_stage2_wrapper(
                     num_experts,
                     use_valid_token_count,
                 )
+    from aiter.ops.flydsl.moe_iod import PlacedMoEWeight
+
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),
         inter_sorted_shuffled_scale=_mxfp4_scale_u8(a2_scale),
-        w2_u8=_mxfp4_scale_u8(w2),
+        w2_u8=w2 if isinstance(w2, PlacedMoEWeight) else _mxfp4_scale_u8(w2),
         w2_scale_u8=_mxfp4_scale_u8(w2_scale),
         sorted_expert_ids=sorted_expert_ids,
         cumsum_tensor=num_valid_ids,

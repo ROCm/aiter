@@ -10,6 +10,7 @@ import re
 import torch
 
 from aiter.jit.utils.chip_info import get_num_xcds
+from aiter.ops.flydsl.moe_iod import PlacedMoEWeight
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled as _dispatch_compiled,
 )
@@ -991,6 +992,7 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    iod_rotation: int = -1,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -1061,6 +1063,7 @@ def compile_flydsl_moe_stage1(
             num_xcds=num_xcds,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            iod_rotation=iod_rotation,
         )
     else:
         raise ValueError(
@@ -1094,6 +1097,7 @@ def compile_flydsl_moe_stage2(
     enable_bias: bool = False,
     mode: str = "atomic",
     use_global_a: bool = True,
+    iod_rotation: int = -1,
 ):
     """Compile stage2 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W) down-proj: build the ported gemm2
@@ -1156,6 +1160,7 @@ def compile_flydsl_moe_stage2(
             model_dim_pad=model_dim_pad,
             inter_dim_pad=inter_dim_pad,
             enable_bias=enable_bias,
+            iod_rotation=iod_rotation,
         )
     else:
         raise ValueError(
@@ -1946,6 +1951,28 @@ def _flydsl_moe_stage1_impl(
         k_batch = k_batch_intra_block
 
     token_num = a.shape[0]
+    iod_map = None
+    if isinstance(w1, PlacedMoEWeight):
+        if (
+            _compile_kernel is not compile_flydsl_moe_stage1
+            or in_dtype == "a8w4_gfx942"
+        ):
+            raise ValueError("IOD requires the gfx950 mixed MoE launcher")
+        # A placed W1 fixes the number of rows consumed by each wave even
+        # when a different token bucket selects a wider plain N tile.
+        tile_n = w1.tile_n
+        iod_rotation = w1.rotation
+        w1, iod_map = w1.unpack_args(
+            1,
+            gate_mode,
+            a_dtype,
+            b_dtype,
+            bias,
+            a.device,
+            a.shape[1] * (2 if a_dtype == "fp4" else 1),
+            resolve_flydsl_stage1_tile_n(w1.shape[1] // 2, tile_n),
+        )
+        xcd_swizzle = 0  # Preserve the N-fast workgroup order measured at pack time.
     E = w1.shape[0]
     inter_dim = w1.shape[1] // 2
     model_dim = a.shape[1]
@@ -2240,7 +2267,7 @@ def _flydsl_moe_stage1_impl(
             bias=(
                 kernel_bias.view(-1)
                 if kernel_bias is not None
-                else torch.empty(0, device=dev)
+                else (iod_map if iod_map is not None else torch.empty(0, device=dev))
             ),
             swiglu_limit=_swiglu_limit_val,
             situ_beta=_situ_beta_val,
@@ -2294,6 +2321,8 @@ def _flydsl_moe_stage1_impl(
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
+    if iod_map is not None:
+        compile_kwargs["iod_rotation"] = iod_rotation
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -2609,6 +2638,22 @@ def _flydsl_moe_stage2_impl(
             f"b_dtype={b_dtype!r} return_per_slot={return_per_slot}"
         )
 
+    iod_map = None
+    if isinstance(w2, PlacedMoEWeight):
+        if _compile_kernel is not compile_flydsl_moe_stage2:
+            raise ValueError("IOD requires the gfx950 mixed MoE launcher")
+        iod_rotation = w2.rotation
+        w2, iod_map = w2.unpack_args(
+            2,
+            "",
+            a_dtype,
+            b_dtype,
+            bias,
+            inter_states.device,
+            inter_states.shape[-1] * (2 if a_dtype == "fp4" else 1),
+            tile_n,
+        )
+        xcd_swizzle = 0
     _shared = fused_shared_w2 is not None or shared_inter_bf16 is not None
     if _shared and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16")):
         raise NotImplementedError(
@@ -2874,7 +2919,7 @@ def _flydsl_moe_stage2_impl(
             _k_in,
             m_blocks,
             dev,
-            bias=bias,
+            bias=iod_map if iod_map is not None else bias,
         )
     else:
         args = _s2_args_std(
@@ -2919,6 +2964,7 @@ def _flydsl_moe_stage2_impl(
         inter_dim_pad=inter_dim_pad,
         xcd_swizzle=xcd_swizzle,
         enable_bias=(bias is not None),
+        **({"iod_rotation": iod_rotation} if iod_map is not None else {}),
     )
     _run_compiled(exe, args)
 

@@ -49,11 +49,29 @@ def _at_tail(tensor, tail, experts, *shape):
 
 
 @_SKIP
-def test_a8w4_mixed_moe_experts_past_4gib():
+@pytest.mark.parametrize("kimi_iod", [False, True])
+def test_a8w4_mixed_moe_experts_past_4gib(kimi_iod, monkeypatch):
     """Experts past 4 GiB of w1/w2 (Kimi-K3.1 TP1: 9.9 GB w1, 4.9 GB w2) read their own
     weights in both stages. Only the routed tail experts carry data; shuffles are expert-major.
     """
     token, model_dim, inter_dim, E, topk, tail, block_m = 64, 3584, 3072, 896, 8, 16, 32
+    beta, linear_beta = BETA, LINEAR_BETA
+    if kimi_iod:
+        topk, beta, linear_beta = 16, 4.0, 25.0
+        monkeypatch.setenv("AITER_FLYDSL_IOD_PLACE", "1")
+
+    def prepare(weight, stage):
+        if not kimi_iod:
+            return weight
+        from aiter.ops.flydsl.moe_iod import PlacedMoEWeight, pack_moe_weight_
+
+        placed = pack_moe_weight_(
+            weight, stage=stage, tile_n=256, gate_mode="separated"
+        )
+        if not isinstance(placed, PlacedMoEWeight):
+            pytest.skip(f"stage {stage}: MI355X page mapping not confirmed")
+        return placed
+
     assert E * model_dim * inter_dim // 2 > 2**32  # w2, so w1 too
     torch.manual_seed(31)
     dev, bf16 = "cuda", torch.bfloat16
@@ -87,8 +105,8 @@ def test_a8w4_mixed_moe_experts_past_4gib():
         quant_type=Q_TYPE,
         a1_scale=a_scale,
         w1_scale=w1_scale,
-        situ_beta=BETA,
-        situ_linear_beta=LINEAR_BETA,
+        situ_beta=beta,
+        situ_linear_beta=linear_beta,
     )
     ref2 = torch_moe_stage2(
         ref1,
@@ -117,12 +135,20 @@ def test_a8w4_mixed_moe_experts_past_4gib():
     }
     s1 = flydsl_moe_stage1(
         a=a_q,
-        w1=_at_tail(
-            shuffle_weight(w1_q, (16, 16)), tail, E, E, inter_dim * 2, model_dim // 2
+        w1=prepare(
+            _at_tail(
+                shuffle_weight(w1_q, (16, 16)),
+                tail,
+                E,
+                E,
+                inter_dim * 2,
+                model_dim // 2,
+            ),
+            1,
         ),
         act="situv2",
-        situ_beta=BETA,
-        situ_linear_beta=LINEAR_BETA,
+        situ_beta=beta,
+        situ_linear_beta=linear_beta,
         w1_scale=_at_tail(
             e8m0_shuffle(w1_scale), tail, E, E * inter_dim * 2, model_dim // 32
         ),
@@ -143,8 +169,16 @@ def test_a8w4_mixed_moe_experts_past_4gib():
     )
     out = flydsl_moe_stage2(
         inter_states=a2_q.view(token, topk, inter_dim),
-        w2=_at_tail(
-            shuffle_weight_a16w4(w2_q, 16, False), tail, E, E, model_dim, inter_dim // 2
+        w2=prepare(
+            _at_tail(
+                shuffle_weight_a16w4(w2_q, 16, False),
+                tail,
+                E,
+                E,
+                model_dim,
+                inter_dim // 2,
+            ),
+            2,
         ),
         mode="atomic",
         w2_scale=_at_tail(

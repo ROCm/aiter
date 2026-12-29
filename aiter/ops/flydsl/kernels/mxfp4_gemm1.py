@@ -101,6 +101,7 @@ def _gemm1_body(
     k_stages=kStages,
     bf16_act_quant=False,
     unsorted_topk=0,
+    iod_placed=False,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -164,7 +165,9 @@ def _gemm1_body(
     ascale_num = fx.Int64(i32_total_m_blocks) * fx.Int64(_asc_per_mb)
 
     # Past 4 GiB the 32-bit buffer cannot reach every expert: re-base W per expert.
-    if const_expr(BQ_BYTES > 0xFFFFFFFF):
+    # Inline quantization has a longer prologue. Fold the expert offset
+    # into the resource once instead of carrying it through the unrolled K loop.
+    if const_expr(BQ_BYTES > 0xFFFFFFFF or (iod_placed and inline_quant)):
         bq_tiles = _expert_i32_buffer_tiles(arg_bq, e, N_OUT * K_HALF, 4)
         e_row = fx.Int32(0)
     else:
@@ -240,6 +243,20 @@ def _gemm1_body(
                 cached_actual_row.append(actual_row)
 
     N0_HALF = N_OUT // 32
+    if const_expr(iod_placed):
+        # Same 32x512 wave stripes as the mixed GUI GEMM. The mask is
+        # per 128 rows and covers all four waves (seven bits each for Kimi).
+        group = e * fx.Int32(NUM_N_BLOCKS) + n_block_idx
+        mask = _global_i32_at(arg_bias, group)
+        if const_expr(not inline_quant):
+            mask = rocdl.readfirstlane(T.i32, as_ir_value(mask))
+        first = wave_n * fx.Int32(K // 512)
+        iod_bits = fx.Uint32(mask) >> fx.Uint32(first)
+        # BufferCopy's scalar offset is in dwords. Form it directly so the
+        # unrolled pipeline needs no signed address division per K stripe.
+        iod_base = e_row * fx.Int32(K // 8) + (
+            (n_block_idx >> fx.Int32(1)) * fx.Int32(K // 128) + first
+        ) * fx.Int32(4096)
     b_load_s_base = []
     for j in range_constexpr(N_REPS):
         if const_expr(interleave):
@@ -859,13 +876,29 @@ def _gemm1_body(
             + fx.Int32(K_C * 2048)
         )
         for half in range_constexpr(2):
-            tile_idx = (v + fx.Int32(half * 1024)) // fx.Int32(16)
+            if const_expr(iod_placed):
+                run = K_C // 2
+                side = fx.Int32((iod_bits >> fx.Uint32(run)) & 1)
+                cell = (K_C % 2) * 4 + half * 2 + j
+                if const_expr(N_OUT == 768 and K == 3584):
+                    # Keep the resource's scalar offset invariant. The vector
+                    # index counts 16 B copies, i.e. 512 per 8 KiB stripe.
+                    b_soff = iod_base
+                    tile_idx = (
+                        lane + fx.Int32(cell * 64 + run * 1024) + side * fx.Int32(512)
+                    )
+                else:
+                    b_soff = iod_base + fx.Int32(run * 4096) + side * fx.Int32(2048)
+                    tile_idx = lane + fx.Int32(cell * 64)
+            else:
+                b_soff = b_load_s_base[j] // fx.Int32(4)
+                tile_idx = (v + fx.Int32(half * 1024)) // fx.Int32(16)
             r = fx.make_rmem_tensor(mem_4x1, fx.Int32)
             fx.copy(
                 bq_copy_atom,
                 fx.slice(bq_tiles, (None, tile_idx)),
                 r,
-                soffset=b_load_s_base[j] // fx.Int32(4),
+                soffset=b_soff,
             )
             b_slot[j][half] = r
 
@@ -1614,6 +1647,8 @@ def compile_gemm1_a4w4_port(
     bf16_act_quant=False,
     num_xcds: int = 8,
     unsorted_topk=0,
+    iod_rotation=-1,
+    iod_skip_n=0,
 ):
     """Compile GEMM1 with expert-sorted output.
 
@@ -1714,6 +1749,9 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_xcd{xcd_swizzle}"
         if num_xcds != 8:
             name_suffix += f"_nxcd{num_xcds}"
+    if iod_rotation >= 0:
+        name_suffix += f"_iod{iod_rotation}_skip{iod_skip_n}"
+    active_n = NUM_N_BLOCKS - iod_skip_n
     if num_waves == 2:
         name_suffix += "_w2"
     if k_wave > 1:
@@ -1772,7 +1810,7 @@ def compile_gemm1_a4w4_port(
         else:
             cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
             total_m_blocks = cumsum0 // fx.Int32(BM)
-        bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
+        bound = total_m_blocks * fx.Int32(active_n)
 
         NXCD = num_xcds
         xq = _udiv(bound, NXCD)
@@ -1822,7 +1860,27 @@ def compile_gemm1_a4w4_port(
                     ) + tx_i32
                     if dw < i32_ntok * fx.Int32(D_HIDDEN // 2):
                         global_typed_ptr(arg_out, T.i32)[dw] = fx.Int32(0)
-            if const_expr(xcd_swizzle > 0):
+            if const_expr(iod_rotation >= 0):
+                base = bx_i32 & fx.Int32(-8)
+                side = ((bx_i32 + fx.Int32(iod_rotation)) >> fx.Int32(2)) & fx.Int32(1)
+                # Stripe pairs, not individual tiles, over four XCD pairs.
+                # Each XCD retains neighboring N tiles of one expert so
+                # the input rows stay hot. Leave incomplete groups alone.
+                pair = (bx_i32 & fx.Int32(3)) * xq + _udiv(bx_i32, 8)
+                if const_expr(active_n == 6 and NUM_N_BLOCKS == 6 and D_HIDDEN == 3584):
+                    # Three gate/up pairs per M block. Visit the same pair
+                    # in two adjacent M blocks before moving on in N.
+                    full = _udiv(pair, 6) * fx.Int32(6)
+                    pos = pair - full
+                    alt = full + (pos & fx.Int32(1)) * fx.Int32(3) + _udiv(pos, 2)
+                    pair = (full + fx.Int32(6) <= xq * fx.Int32(4)).select(alt, pair)
+                remapped = pair * fx.Int32(2) + side
+                tile = (base + fx.Int32(7) < bound).select(remapped, bx_i32)
+                if const_expr(iod_skip_n > 0):
+                    # Restore physical expert/scale/output strides after
+                    # enumerating only the non-padding tile pairs.
+                    tile = tile + _udiv(tile, active_n) * fx.Int32(iod_skip_n)
+            elif const_expr(xcd_swizzle > 0):
                 tile = _xcd(bx_i32)
             else:
                 tile = bx_i32
@@ -1868,6 +1926,7 @@ def compile_gemm1_a4w4_port(
                 k_stages=k_stages,
                 bf16_act_quant=bf16_act_quant,
                 unsorted_topk=unsorted_topk,
+                iod_placed=iod_rotation >= 0,
             )
 
     @flyc.jit

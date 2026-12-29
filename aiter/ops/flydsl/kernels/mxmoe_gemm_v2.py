@@ -266,6 +266,7 @@ def gemm2_body_v2(
     output_n_base=0,
     output_width=None,
     write_limit=None,
+    iod=False,
 ):
     # GEMM2 double-buffers B weight and scale one tile ahead. bhoist issues that
     # prefetch above the LDS barrier; ascale_pf prefetches A-scale one tile ahead.
@@ -442,6 +443,18 @@ def gemm2_body_v2(
     # b128 weight copy atom; cache modifier 2=nontemporal, 0=default.
     b_catom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2 if use_nt else 0), 32)
 
+    if const_expr(iod):
+        # K=384: one mask covers all three K steps of a 128-row group.
+        # The 256-row placement is shared across both BN128 and BN256.
+        group = n_block_idx * fx.Int32(BN // 128) + _udiv(wave, 512 // BN)
+        mask = global_typed_ptr(arg_bias, T.i32)[e * fx.Int32(28) + group]
+        bits = fx.Uint32(rocdl.readfirstlane(T.i32, _raw(mask)))
+        pair = _udiv(group, 4) * fx.Int32(2) + (group & fx.Int32(1))
+        start = e * fx.Int32(3584 * INTER_MAX // 8) + pair * fx.Int32(3 * 4096)
+        lane_base = (wave * fx.Int32(BN // 64)) & fx.Int32(7)
+        # Index the six 8 KiB stripes in 1 KiB (16x128 FP4) cells.
+        iod_view = bq_view(arg_bq, start, 1, 48, 1)
+
     def make_bq_view(j):
         col = n_block_idx * BN + wave * (BN // 4) + j * 16
         if const_expr(is_f8_b):
@@ -497,6 +510,10 @@ def gemm2_body_v2(
             lo_v = fx.memref_load_vec(lo)
             hi_v = fx.memref_load_vec(hi)
             dst.store(lo_v.shuffle(hi_v, list(range(B_NDW))))
+        elif const_expr(iod):
+            side = fx.Int32((bits >> fx.Uint32(kt_rt)) & 1)
+            idx = kt_rt * fx.Int32(16) + side * fx.Int32(8) + lane_base + fx.Int32(j)
+            fx.copy(b_catom, iod_view[lane_div_16, lane_mod_16, idx, 0, None], dst)
         else:
             fx.copy(
                 b_catom,

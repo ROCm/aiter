@@ -543,7 +543,12 @@ def _mxfp4_a4w4_stage1_fw(
     if native_scale_layout is None:
         native_scale_layout = native_scale_layout_for(BM, p1["out_dtype"])
     inline_quant = p1["inline_quant"]
-    if w1.element_size() == 1 and w1.dtype != torch.uint8:
+    # A placed FlyDSL weight must reach the launcher with its stripe metadata.
+    if (
+        isinstance(w1, torch.Tensor)
+        and w1.element_size() == 1
+        and w1.dtype != torch.uint8
+    ):
         w1 = w1.view(torch.uint8)
     NE = w1.shape[0]
     # hidden_states may already be packed FP4, whose physical last dimension
@@ -663,7 +668,11 @@ def _mxfp4_a4w4_stage2_fw(
     # Read inter_real BEFORE any w2.view() drops the attr. The flydsl port reads
     # D_INTER directly (D_INTER_REAL handles the unpadded shard); no K-pad needed.
     inter_real = getattr(w2, "inter_real", None)
-    if w2.element_size() == 1 and w2.dtype != torch.uint8:
+    if (
+        isinstance(w2, torch.Tensor)
+        and w2.element_size() == 1
+        and w2.dtype != torch.uint8
+    ):
         w2 = w2.view(torch.uint8)
     NE = w2.shape[0]
     D_HIDDEN = w2.shape[1]
