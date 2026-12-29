@@ -227,6 +227,29 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False):
     aiter.logger.info("%s: passed", msg)
 
 
+def check_moe_w4a16_device(inter_dim):
+    """Routing tensors that are not on the device of `x` are refused."""
+    hidden, total, topk = 7168, 384, 6
+    x = torch.zeros(1, hidden, dtype=dtypes.bf16)
+    weights = [
+        torch.zeros(total, rows, width, dtype=torch.uint8)
+        for rows, cols in ((2 * inter_dim, hidden), (hidden, inter_dim))
+        for width in (cols // 2, cols // 32)
+    ]
+    gates = torch.ones(1, topk)
+    ids = torch.arange(topk, dtype=torch.int32)[None]
+    expert_map = torch.arange(total, dtype=torch.int32)
+    for i, name in enumerate(("topk_weights", "topk_ids", "expert_map")):
+        routing = [gates, ids, expert_map]
+        routing[i] = routing[i].cpu()
+        try:
+            moe_w4a16(x, *weights, *routing)
+        except ValueError:
+            continue
+        raise AssertionError(f"moe_w4a16 {inter_dim=}: accepted {name} on the CPU")
+    aiter.logger.info("moe_w4a16 inter_dim=%d wrong device: refused", inter_dim)
+
+
 def main():
     if get_gfx() != "gfx942" or get_cu_num() != 304:
         aiter.logger.warning(
@@ -258,6 +281,7 @@ def main():
     )
     args = parser.parse_args()
 
+    check_moe_w4a16_device(384)
     check_moe_w4a16(384, 384, 256)
     check_moe_w4a16(3072, 48, 1024)
     check_moe_w4a16(384, 384, 8192, one_expert=True)

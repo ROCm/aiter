@@ -225,6 +225,8 @@ def _check_operands(x, w1, w1_scale, w2, w2_scale, gates, ids, expert_map, out):
     )
     ok &= ids.shape == gates.shape == (m, _TOPK)
     ok &= (e,) == (_EXPERTS,) if expert_map is None else expert_map.shape == (_EXPERTS,)
+    for t in (gates, ids, expert_map):
+        ok &= t is None or t.device == x.device
     if not (ok and moe_w4a16_supports(_HIDDEN, n, _TOPK, _EXPERTS, 10.0)):
         raise ValueError("moe_w4a16: operand shape, dtype or layout not supported")
 
