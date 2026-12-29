@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-"""Direct FP32 FMA convolution for contiguous NCDHW activations on supported gfx11 GPUs."""
+"""Direct FP32 FMA convolution for contiguous NCDHW activations on supported GPUs."""
 
 import functools
 import json
@@ -12,7 +12,7 @@ from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.aot.flydsl.call_warm_up import replayed_entry
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-SUPPORTED_GFX = ("gfx1100", "gfx1151")
+SUPPORTED_GFX = ("gfx1100", "gfx1150", "gfx1151", "gfx1201")
 
 
 @functools.cache
@@ -68,7 +68,7 @@ def _exact_shape(signature, arch, cu_num):
     variants="aiter.ops.flydsl.conv3d_fp32:_exact_shape",
 )
 def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
-    """Compute FP32 3x3x3 cross-correlation with bias on supported gfx11 GPUs.
+    """Compute FP32 3x3x3 cross-correlation with bias on supported GPUs.
 
     Inputs are dense NCDHW, OIDHW and O. Apply spatial padding before calling.
     Temporal padding is zero unless causal_keyframe=True, which requires D=1
