@@ -1172,24 +1172,50 @@ def test_the_search_times_near_ties_of_one_structure_again():
             assert o.e2e.median_us == pytest.approx(200.0 - max(runs[o.structure]))
 
 
-def test_the_search_runs_the_current_plan_besides_the_finalists(monkeypatch):
-    import re
-
+def test_the_search_reports_an_unported_per_token_plan_and_ranks_the_candidates(
+    monkeypatch,
+):
+    from aiter.moev2.dispatch import tuned_table
     from aiter.moev2.tuning import search
-    from aiter.moev2.tuning.measure import Result, Timing
 
     monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
     _use_tables(monkeypatch)
-    # A key with a shipped tuned row on a two-stage CK plan.
+    # The shipped GLM-4.7 pair runs through legacy dispatch.
     args = (1, 5120, 1536, 40, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
     args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
     problem = MoeProblem.from_legacy_key(
         *args, input_dtype=dtypes.bf16, arch="gfx950", cu_num=256
     )
+    row = tuned_table.lookup(problem).cells
+    k1, k2 = row["kernelName1"], row["kernelName2"]
+    assert k1.endswith("_pt") and k2.endswith("_pt")
+    why = f"declined: no segments run kernelName1={k1}, kernelName2={k2}"
     found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
+    assert search.current(problem, "a8w8_ptok", found) == (None, why)
+    winner = search.tune(problem, "a8w8_ptok", _FakeMeasure())[0]
+    assert winner.rank == 1
+    assert f"{search.CURRENT_NOTE}: {why}" in winner.notes.split("; ")
+
+
+def test_the_search_runs_the_current_plan_besides_the_finalists(monkeypatch):
+    import re
+
+    from aiter.moev2.dispatch import tuned_table
+    from aiter.moev2.tuning import search
+    from aiter.moev2.tuning.measure import Result, Timing
+
+    monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
+    _use_tables(monkeypatch)
+    problem = _ptok(m=1)
+    found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
+    # Supply a searchable two-stage CK row independently of the shipped tables.
+    (ck,) = [s for s in found if list(s.candidates) == ["ck.gemm1", "ck.gemm2"]]
+    combo = next(ck.combinations())
+    row = resolver.candidate_row(ck.structure, combo)
+    monkeypatch.setattr(tuned_table, "lookup", lambda p: tuned_table.Found(cells=row))
     (i, today), why = search.current(problem, "a8w8_ptok", found)
     names = tuple(s.name for s in found[i].structure)
-    assert why is None and len(names) == 5
+    assert why is None and len(names) == 5 and today == combo
     kernels = {c.kernel for c in today.values()}
     settings = search.Settings(finalists_graph=3)
 
