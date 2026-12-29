@@ -110,6 +110,7 @@ from aiter.moev2.segments.defaults import (  # noqa: F401
 from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
     _a16w4_flydsl_row_takes_bias,
+    _a16w4_w1_layout_unsupported,
     _can_reroute_mxfp4_to_flydsl,
     _check_reduction_routes,
     _empty_u8,
@@ -362,6 +363,8 @@ def _is_fused_decode_sort_quant_fp8_enabled(
     stage1_is_ck: bool,
     hidden_pad: int,
     ksplit: int,
+    num_local_tokens: torch.Tensor | None = None,
+    dispatch_policy: int = 0,
 ) -> bool:
     """Gate the fp8 per-1x128 decode sort+quant kernel (one launch for the route
     sort, the moe_buf zeroing and the stage-1 activation quantization of a CK 2-stage
@@ -380,7 +383,14 @@ def _is_fused_decode_sort_quant_fp8_enabled(
         stage1_is_ck=stage1_is_ck,
         hidden_pad=hidden_pad,
         ksplit=ksplit,
-    ) and fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights)
+    ) and fused_decode_fp8_inputs(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        num_local_tokens,
+        dispatch_policy,
+        expert_mask,
+    )
 
 
 # Optional hook for collecting per-stage benchmark callables.
@@ -1713,6 +1723,18 @@ def _fused_moe_impl(
         _a16w4_why = (
             "SiTUv2" if _is_a16w4_situv2 else f"Swiglu with inter_dim={inter_dim}"
         )
+        # Swiglu re-route has its own layout check (_flydsl_mxfp4_layout_is_compatible).
+        # This one is the SiTUv2 port only: that kernel reads GGUU and ignores gate_mode.
+        _layout_why = (
+            _a16w4_w1_layout_unsupported(
+                activation,
+                gate_mode,
+                getattr(w1, "gate_up_interleave", None),
+                getattr(w1_scale, "gate_up_interleave", None),
+            )
+            if _is_a16w4_situv2
+            else None
+        )
         for _bad, _why in (
             (
                 arch not in ("gfx942", "gfx950"),
@@ -1734,6 +1756,7 @@ def _fused_moe_impl(
                 not (isShuffled and isG1U1 and not doweight_stage1),
                 "non-preshuffled / non-g1u1 weights or doweight_stage1=True",
             ),
+            (_layout_why is not None, _layout_why),
         ):
             if _bad:
                 raise NotImplementedError(
@@ -2108,7 +2131,7 @@ def _fused_moe_impl(
     # tensor for this gate.
     fused_sort_quant_fp8 = (
         quant_type == QuantType.per_1x128
-        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M)
+        and fused_decode_fp8_route(global_E, topk, model_dim, block_size_M, None, M)
         and not fused_sort_quant
         and not herd_topk
         and not metadata.output_aux
@@ -2124,6 +2147,8 @@ def _fused_moe_impl(
             stage1_is_ck=stage1_func is ck_moe_stage1,
             hidden_pad=hidden_pad,
             ksplit=metadata.ksplit,
+            num_local_tokens=num_local_tokens,
+            dispatch_policy=moe_sorting_dispatch_policy,
         )
     )
     # compact-scale variant not ported (its stage-1 change targets the
@@ -2312,6 +2337,7 @@ def _fused_moe_impl(
             accumulate=not runtime_stage2_reduce,
             num_local_tokens=num_local_tokens,
             output=output,
+            expert_mask=expert_mask,
         )
         local_topk_ids = None
     else:
@@ -6740,6 +6766,28 @@ def fused_moe_2stages(
         # lookup (get_2stage_cfgs) below.
         return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    # Direct callers skip _fused_moe_impl's rejection list. get_2stage_cfgs is
+    # cached and used by the tuner, so the layout check stays here, before it,
+    # and only when this call would actually launch the a16w4 SiTUv2 port.
+    if (
+        dtype in (dtypes.bf16, dtypes.fp16)
+        and QuantType(quant_type) == QuantType.per_1x32
+        and q_dtype_a == dtypes.bf16
+        and q_dtype_w == dtypes.fp4x2
+        and is_shuffled
+        and isG1U1
+        and not doweight_stage1
+    ):
+        _layout_why = _a16w4_w1_layout_unsupported(
+            activation,
+            gate_mode,
+            getattr(w1, "gate_up_interleave", None),
+            getattr(w1_scale, "gate_up_interleave", None),
+        )
+        if _layout_why is not None:
+            raise NotImplementedError(
+                "a16w4 (bf16 A x MXFP4 W) SiTUv2 is not supported: " f"{_layout_why}."
+            )
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
     )
