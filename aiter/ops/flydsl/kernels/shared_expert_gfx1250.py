@@ -30,17 +30,16 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
 def build_shared_task(
     spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
 ):
-    """Build the supplied (N,K,tile_m,tile_n,tile_k,nb,experts) spec.
+    """Build the supplied (N,K,tile_m,tile_n,tile_k,nb,scale_rows,experts) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
-    W1 stores gate rows before up rows. All shared experts read
-    the same local input in original token order, bypassing dispatch.
+    All shared experts read the same local input in original token order.
     The gate/up activation and MXFP8 quantization produce separate per-expert
     activations. Down reads these activations and writes BF16.
     Returns (task, block, name, layout, tiles_per_m_tile). Multiply the
     last value by ceil(rows / tile_m) for the runtime task count.
     """
-    n, k, tm, tn, tk, nb, experts = spec
+    n, k, tm, tn, tk, nb, scale_rows, experts = spec
     if tm == tn:
         m_warp = n_warp = 2
     if activation not in ("silu", "swiglu"):
@@ -49,6 +48,7 @@ def build_shared_task(
         raise ValueError("shared tasks require a positive expert count")
     if min(n, k, tm, tn, tk) <= 0 or not all(
         (
+            scale_rows in (1, 32),
             nb >= 2,
             tm % (16 * m_warp) == 0,
             tn % (16 * n_warp) == 0,
@@ -72,7 +72,7 @@ def build_shared_task(
         cluster_n=1,
         is_mxscale=True,
         block_size=32,
-        b_scale_32x32=True,
+        b_scale_32x32=scale_rows == 32,
         k_tail=bool(k % tk),
         fuse_quant_out=gate_up,
         fuse_act_mul=gate_up,
@@ -116,7 +116,7 @@ def build_shared_task(
             a = a + expert * (row_count * k)
             sa = sa + expert * ((row_count * (k // 32) + 7) // 8 * 8)
         b = fx.recast_iter(fx.Int8, arg_b) + expert * (n * k)
-        sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // 1024)
+        sb = fx.recast_iter(fx.Int8, arg_sb) + expert * (n * k // (scale_rows * 32))
         sc = fx.recast_iter(fx.Int8, arg_sc)
         if const_expr(gate_up):
             sc = sc + expert * ((row_count * (width // 32) + 7) // 8 * 8)

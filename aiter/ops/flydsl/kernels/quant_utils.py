@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -202,12 +202,24 @@ def emit_mxfp8_group32_scale(amax):
 
 @flyc.jit
 def emit_mxfp8_acc_pair_to_lds(
-    acc0, acc1, out_cls, lds8, row_rel, gcol, kgrp, *, c8_row, s8_off, gn, wave
+    acc0,
+    acc1,
+    out_cls,
+    lds8,
+    row_rel,
+    gcol,
+    kgrp,
+    *,
+    c8_row,
+    s8_off,
+    gn,
+    wave,
+    interleaved=False,
 ):
     """Group-32 MXFP8 quant of one 32-column group held in two adjacent 16x16
     WMMA accumulator tiles, written to LDS for the tile's e4m3 TDM store.
 
-    A lane holds 8 consecutive columns of one row per 16x16 tile (``kgrp * 8``),
+    By default a lane holds 8 consecutive columns of one row per 16x16 tile (``kgrp * 8``),
     so a 32-column group is ``acc0`` and ``acc1`` across lanes l and l^16 and
     its amax is one ``shuffle_xor(16)``. The values are first rounded to
     ``out_cls``, as the bf16 store does, so the codes match ``quantize_fp8``
@@ -233,9 +245,20 @@ def emit_mxfp8_acc_pair_to_lds(
     p1 = emit_cvt_scalef32_pk8_fp8_f32(
         h1.ir_value(), scale_f32, v2i32_ty=v2i32_ty, rocdl=rocdl
     )
-    l_off = fx.Int64(row_rel) * c8_row + gcol + fx.Int64(kgrp * 8)
-    fx.ptr_store(fx.Vector(p0).bitcast(fx.Int8), fx.add_offset(lds8, l_off))
-    fx.ptr_store(fx.Vector(p1).bitcast(fx.Int8), fx.add_offset(lds8, l_off + 16))
+    base = fx.Int64(row_rel) * c8_row + gcol
+    if const_expr(interleaved):
+        # Each lane owns four GUGU pairs per WMMA. Its partner fills the
+        # other four bytes of each eight-column output span.
+        dst = fx.add_offset(lds8, base + fx.Int64(kgrp * 4))
+        for i in range_constexpr(2):
+            lo = Vec.from_elements([fx.Vector(p0)[i]], fx.Int32)
+            hi = Vec.from_elements([fx.Vector(p1)[i]], fx.Int32)
+            fx.ptr_store(lo.bitcast(fx.Int8), dst + 8 * i)
+            fx.ptr_store(hi.bitcast(fx.Int8), dst + 16 + 8 * i)
+    else:
+        l_off = base + fx.Int64(kgrp * 8)
+        fx.ptr_store(fx.Vector(p0).bitcast(fx.Int8), fx.add_offset(lds8, l_off))
+        fx.ptr_store(fx.Vector(p1).bitcast(fx.Int8), fx.add_offset(lds8, l_off + 16))
     if kgrp == 0:
         fx.ptr_store(
             Vec.from_elements([fx.Uint8(e8)], fx.Int8),

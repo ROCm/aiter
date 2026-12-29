@@ -29,11 +29,13 @@ _STANDALONE_TILE = (64, 128, 128, 3)
 _DOWN_TILES = {**_GATE_UP_TILES, 4: (32, 32, 256, 3)}
 
 
-def _shared_spec(n, k, experts, tile):
+def _shared_spec(n, k, experts, tile, scale_rows):
     """M is a runtime argument so different token counts share the same kernel."""
     tm, tn, tk, buffers = tile
+    if scale_rows == 1 and k % tk:
+        tk = 128  # n32k4 scales cannot use the row-major K-tail load.
     buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
-    return (n, k, tm, tn, tk, buffers, experts)
+    return (n, k, tm, tn, tk, buffers, scale_rows, experts)
 
 
 @lru_cache(maxsize=16)
@@ -50,11 +52,15 @@ class SharedExperts:
 
     ``x`` is [M,H], ``x_scale`` [M,H/32], in original local token order.
     They bypass dispatch entirely; every shared expert reads the same input.
-    Preshuffled FP8 weights have
-    logical shapes [E,2I,H] and [E,H,I]; W1 stores all gate rows before the up rows.
-    Their raw E8M0 scales are [E,2I/32,H/32] and [E,H/32,I/32]. Weights use
-    ``shuffle_weight(..., layout=(16,16))``. Update x/scales in place before
-    each forward; outputs and workspaces are allocated once for graph replay.
+    W1 [E,2I,H] and W2 [E,H,I] use ``shuffle_weight(..., layout=(16,16))``.
+    For a weight [E,N,K], the E8M0 scale shape determines its layout.
+
+    * [E,N/32,K/32] is row-major 32x32. W1 stores gate then up (GGUU).
+    * [E,N,K/32] is n32k4-packed 1x32. W1 interleaves gate/up rows (GUGU)
+      before shuffling, with the same row order for its scales.
+
+    Update x/scales in place before each forward. Graph replay reuses the
+    output and workspace buffers.
     """
 
     compact_rows = _COMPACT_UP_TILE[0]
@@ -74,13 +80,15 @@ class SharedExperts:
             raise ValueError("shared inputs require x[M,H], w1[E,2I,H], w2[E,H,I]")
         m, hidden = x.shape
         experts, output_hidden, inter = w2.shape
+        up_rows = 1 if w1_scale.shape == (experts, 2 * inter, hidden // 32) else 32
+        down_rows = 1 if w2_scale.shape == (experts, hidden, inter // 32) else 32
         expected = (
             (x, (m, hidden), fp8),
             (x_scale, (m, hidden // 32), torch.uint8),
             (w1, (experts, 2 * inter, hidden), fp8),
-            (w1_scale, (experts, 2 * inter // 32, hidden // 32), torch.uint8),
+            (w1_scale, (experts, 2 * inter // up_rows, hidden // 32), torch.uint8),
             (w2, (experts, hidden, inter), fp8),
-            (w2_scale, (experts, hidden // 32, inter // 32), torch.uint8),
+            (w2_scale, (experts, hidden // down_rows, inter // 32), torch.uint8),
         )
         if (
             experts < 1
@@ -122,15 +130,15 @@ class SharedExperts:
         )
 
         self.down_specs = tuple(
-            (occ, _shared_spec(hidden, inter, experts, tile))
+            (occ, _shared_spec(hidden, inter, experts, tile, down_rows))
             for occ, tile in _DOWN_TILES.items()
         )
         self._up_specs = {
-            occ: _shared_spec(2 * inter, hidden, experts, tile)
+            occ: _shared_spec(2 * inter, hidden, experts, tile, up_rows)
             for occ, tile in _GATE_UP_TILES.items()
         }
         self._compact_up_spec = _shared_spec(
-            2 * inter, hidden, experts, _COMPACT_UP_TILE
+            2 * inter, hidden, experts, _COMPACT_UP_TILE, up_rows
         )
         self._compact_workers = experts * (2 * inter // _COMPACT_UP_TILE[1])
 

@@ -1052,8 +1052,12 @@ class _Stage1Fusion:
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
-        # EP ranks agree on the weight shape. Local token counts may differ.
-        shape = shared_experts.w1.shape if shared_experts is not None else None
+        # EP ranks agree on weight and scale shapes. Local token counts may differ.
+        shape = (
+            (shared_experts.w1.shape, shared_experts.w1_scale.shape)
+            if shared_experts is not None
+            else None
+        )
         precompiled = self.precompiled[shape]
         if not keys <= precompiled and not torch.cuda.is_current_stream_capturing():
             # Setup can precede weight loading. Resolve once, after all layers

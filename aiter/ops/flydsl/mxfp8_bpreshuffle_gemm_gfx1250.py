@@ -983,10 +983,11 @@ def prepare_shared_gate_up_gfx1250(
         raise ValueError("invalid shared gate/up tile or prepared buffers")
     k_blocks = k // MX32_BLOCK_K
     _require_e8m0_scale(x_scale, (m, k_blocks), "x_scale")
-    _require_e8m0_scale(w_scale, (n // 32, k_blocks), "w_scale")
+    b_scale_32x32 = w_scale.shape != (n, k_blocks)
+    _require_e8m0_scale(w_scale, (n // 32 if b_scale_32x32 else n, k_blocks), "w_scale")
     _lazy_import()
-    # Four waves, no cluster, MXFP8 inputs and 32x32 weight scales.
-    spec = (tm, tn, tk, 2, 2, 0, nb, 1, 1, True, True)
+    # Four waves, no cluster, MXFP8 inputs.
+    spec = (tm, tn, tk, 2, 2, 0, nb, 1, 1, True, b_scale_32x32)
     launcher = _shared_gate_up_launcher.lazy()
     lda, ldc = XQ.stride(0), Out.stride(0)
 

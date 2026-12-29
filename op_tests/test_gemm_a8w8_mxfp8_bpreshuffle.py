@@ -453,10 +453,16 @@ def test_mxscale_fused_splitk_workspace_layout():
 
 
 def test_shared_gate_up():
-    """Exercise staged activation, odd expert strides and every shared tile."""
+    """Exercise both scale layouts, odd expert strides and every shared tile."""
+    for scale_rows in (32, 1):
+        _check_shared_gate_up(scale_rows)
+
+
+def _check_shared_gate_up(scale_rows):
     from aiter import ActivationType
     from aiter.ops.flydsl import shared_expert
     from aiter.ops.flydsl.moe_common import apply_gate_up
+    from aiter.ops.shuffle import shuffle_scale_n32k4
 
     m, h, inter = 65, 1024, 384
     device = "cuda"
@@ -473,22 +479,30 @@ def test_shared_gate_up():
     x = operand((m, h))
     xs = scales((m, h // 32))
     w = operand((2, 2 * inter, h))
-    ws = scales((2, 2 * inter // 32, h // 32))
+    ws = scales((2, 2 * inter // scale_rows, h // 32))
+    # One nonzero per output makes the down layout check exact even near zero.
+    cols = torch.arange(h, device=device) % inter
+    down = torch.nn.functional.one_hot(cols, inter).expand(2, -1, -1).to(dtypes.fp8)
+    ds = scales((2, h // scale_rows, inter // 32))
+
+    def pack(scale):
+        return shuffle_scale_n32k4(scale).view_as(scale) if scale_rows == 1 else scale
+
     inputs = (
         x,
         xs,
         shuffle_weight(w, layout=(16, 16)),
-        ws,
-        shuffle_weight(operand((2, h, inter)), layout=(16, 16)),
-        scales((2, h // 32, inter // 32)),
+        pack(ws),
+        shuffle_weight(down, layout=(16, 16)),
+        pack(ds),
     )
     shared = shared_expert.SharedExperts(*inputs)
-    # The down launch reuses all three candidates. S1F must still switch
-    # gate/up tiles at both the token and available-worker boundaries.
+    # Only row-major scales support a partial K tile at I=384.
+    tk = 128 if scale_rows == 1 else 256
     assert {occ: spec[2:5] for occ, spec in shared.down_specs} == {
-        1: (128, 256, 256),
-        2: (64, 128, 256),
-        4: (32, 32, 256),
+        1: (128, 256, tk),
+        2: (64, 128, tk),
+        4: (32, 32, tk),
     }
     threshold = 2 * (2 * inter // 64)
     for occupancy in (1, 2):
@@ -500,11 +514,17 @@ def test_shared_gate_up():
 
     # Integer operands and power-of-two scales keep the fp32 dot products exact.
     a = x.float() * torch.exp2(xs.float() - 127).repeat_interleave(32, -1)
-    b = w.float() * torch.exp2(ws.float() - 127).repeat_interleave(
-        32, -2
-    ).repeat_interleave(32, -1)
-    pairs = (a @ b.transpose(-1, -2)).bfloat16().float()
-    gate, up = pairs.chunk(2, dim=-1)
+
+    def dequant(q, scale):
+        return q.float() * torch.exp2(scale.float() - 127).repeat_interleave(
+            scale_rows, -2
+        ).repeat_interleave(32, -1)
+
+    pairs = (a @ dequant(w, ws).transpose(-1, -2)).bfloat16().float()
+    if scale_rows == 1:
+        gate, up = pairs[..., ::2], pairs[..., 1::2]
+    else:
+        gate, up = pairs.chunk(2, dim=-1)
     beta, linear = 3.0, 5.0
     for act, name, limit in (
         (ActivationType.Silu, "silu", None),
@@ -546,11 +566,18 @@ def test_shared_gate_up():
                     shared.a2.float(),
                     rtol=0.01,
                     atol=0.01,
-                    msg=f"gate/up {act} {limit=} {tile}",
+                    msg=f"gate/up {scale_rows=} {act} {limit=} {tile}",
                 )
                 < 0.001
             )
     _check_shared_gate_up_guards(shared)
+
+    output = shared.forward()
+    a2 = shared.a2.float() * torch.exp2(
+        shared.a2_scale.float() - 127
+    ).repeat_interleave(32, -1)
+    ref = (a2 @ dequant(down, ds).transpose(-1, -2)).bfloat16()
+    assert torch.equal(output, ref), scale_rows
 
     # Down GEMM reuses the same views and sees in-place scale updates.
     with mock.patch.object(shared_expert, "gemm_a8w8_blockscale_bpreshuffle") as down:

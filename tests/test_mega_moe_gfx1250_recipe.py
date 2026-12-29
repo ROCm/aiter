@@ -1458,7 +1458,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     monkeypatch.setattr(ts, "_compile_only", compile_only)
     monkeypatch.setattr(s1f_stage1, "make_s1f_stage1", make_launcher)
 
-    def prepare_shared(tokens, experts):
+    def prepare_shared(tokens, experts, scale_rows):
         # Exercise tile selection and host pointer packing with CPU storage.
         with monkeypatch.context() as patch:
             patch.setattr(torch.Tensor, "is_cuda", True)
@@ -1466,7 +1466,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
                 torch.empty(tokens, 256, dtype=torch.float8_e4m3fn),
                 torch.empty(tokens, 8, dtype=torch.uint8),
                 torch.empty(experts, 512, 256, dtype=torch.float8_e4m3fn),
-                torch.empty(experts, 16, 8, dtype=torch.uint8),
+                torch.empty(experts, 512 // scale_rows, 8, dtype=torch.uint8),
                 torch.empty(experts, 256, 256, dtype=torch.float8_e4m3fn),
                 torch.empty(experts, 8, 8, dtype=torch.uint8),
             )
@@ -1498,15 +1498,16 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
         fusion.ticket_span = 512
         fusion.ctl = torch.zeros(16, dtype=torch.int32)
         fusion.launch_keys = {(64, 1, 0, 0), (96, 1, 1, 1)}
-        # All ranks change shared weights together. Layout and M are local.
-        for layout, tokens, experts in (
-            (first, 64, 0),
-            (second, next_tokens, 0),
-            (first, 64, 1),
-            (second, next_tokens, 1),
-            (second, next_tokens, 2),
+        # W1 scale layout can change with no change in expert count or W1 shape.
+        for layout, tokens, experts, rows in (
+            (first, 64, 0, 32),
+            (second, next_tokens, 0, 32),
+            (first, 64, 1, 32),
+            (second, next_tokens, 1, 32),
+            (second, next_tokens, 2, 32),
+            (second, next_tokens, 2, 1),
         ):
-            shared = prepare_shared(tokens, experts) if experts else None
+            shared = prepare_shared(tokens, experts, rows) if experts else None
             if shared is not None and not tokens:
                 assert shared.forward() is shared.output
             monkeypatch.setattr(iod, "lookup", lambda *args, layout=layout: layout)
@@ -1534,12 +1535,12 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
                 shared_experts=shared,
             )
         # Two GEMM tiles across three layouts, plus two gate/up tiles per shared shape.
-        assert barriers == [(6, 0), (18, 2), (30, 4)]
+        assert barriers == [(6, 0), (18, 2), (30, 4), (42, 5)]
         assert {loc for loc, _ in builds} == {-iod.GROUP, 0, iod.GROUP}
-        assert {up[-1] for _, up in builds if up} == {1, 2}
+        assert {up[-2:] for _, up in builds if up} == {(32, 1), (32, 2), (1, 2)}
         first_launch = (signed_group(first), 64)
         second_launch = (signed_group(second), next_tokens)
-        assert launches == [first_launch, second_launch] * 2 + [second_launch]
+        assert launches == [first_launch, second_launch] * 2 + [second_launch] * 2
 
     run_rank(placed, placed, 65)
     run_rank(placed, unplaced, 0)

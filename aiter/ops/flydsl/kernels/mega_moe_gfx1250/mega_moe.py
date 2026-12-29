@@ -370,7 +370,7 @@ class MegaMoEGfx1250:
         side stream beside the dispatch and the expert GEMMs.
 
         For each step all EP ranks must either omit ``shared_experts`` or
-        supply matching shared weight shapes, even on ranks with zero tokens.
+        supply matching weight and scale shapes, even on ranks with zero tokens.
         Local MXFP8 inputs bypass dispatch. S1F runs gate/up and GEMM2 runs
         down when eligible. Otherwise standalone A8W8 runs both projections
         before combine. Both paths require fused scatter, use the routed

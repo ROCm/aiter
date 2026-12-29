@@ -159,7 +159,11 @@ from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.shuffle import moe_shuffle_weight_scale, shuffle_weight
+from aiter.ops.shuffle import (
+    moe_shuffle_weight_scale,
+    shuffle_scale_n32k4,
+    shuffle_weight,
+)
 from aiter.utility import fp4_utils
 
 try:
@@ -336,7 +340,7 @@ def raw_quant_weights(w1, w2):
 
 
 def _mxfp8_quant(value, block_rows=1):
-    """Torch reference for MXFP8 with 1x32 activation or 32x32 weight scales."""
+    """Torch reference for MXFP8 with 1x32 or 32x32 scales."""
     rows, columns = value.shape[-2:]
     blocks = value.float().reshape(
         *value.shape[:-2], rows // block_rows, block_rows, columns // 32, 32
@@ -348,8 +352,9 @@ def _mxfp8_quant(value, block_rows=1):
     return payload.reshape(value.shape), scales.contiguous()
 
 
-def _mxfp8_dequant(payload, scales, block_rows=1):
+def _mxfp8_dequant(payload, scales):
     """Decode the unshuffled logical payload and E8M0 block scales."""
+    block_rows = payload.shape[-2] // scales.shape[-2]
     scale = fp4_utils.e8m0_to_f32(scales)
     scale = scale.repeat_interleave(block_rows, -2).repeat_interleave(32, -1)
     return payload.float() * scale
@@ -710,7 +715,7 @@ class RefModel:
         self.dev = dev
         self._cache = {}
         self.fp8_shared_weights = (
-            tuple(_mxfp8_dequant(q, s, 32) for q, s in fp8_shared_weights)
+            tuple(_mxfp8_dequant(q, s) for q, s in fp8_shared_weights)
             if fp8_shared_weights is not None
             else None
         )
@@ -925,6 +930,10 @@ class DeviceMoEPipeline:
         from aiter.ops.flydsl.shared_expert import SharedExperts
 
         (w1, s1), (w2, s2) = weights
+        if s1.shape[1] == w1.shape[1]:
+            w1 = torch.stack(w1.chunk(2, dim=1), dim=2).flatten(1, 2)
+            s1 = shuffle_scale_n32k4(s1, is_guinterleave=True, gate_up=True).view_as(s1)
+            s2 = shuffle_scale_n32k4(s2).view_as(s2)
         return SharedExperts(
             torch.empty_like(x0, dtype=torch.float8_e4m3fn),
             torch.empty((self.ct, self.hdim // 32), dtype=torch.uint8, device=self.dev),
@@ -1691,7 +1700,7 @@ def main(argv=None):
                 else "activation quantization is included in timing"
             )
             print(
-                "# local FP8 shared experts bypass dispatch; "
+                f"# local FP8 shared experts ({args.fp8_shared_scale_rows}x32) bypass dispatch; "
                 f"{quant_scope}; GEMM2 workers follow the CSV/env configuration",
                 flush=True,
             )
@@ -1723,8 +1732,8 @@ def main(argv=None):
         fp8_shared_weights = None
         if n_fp8_shared:
             fp8_shared_weights = (
-                _mxfp8_quant(sw1, 32),
-                _mxfp8_quant(sw2, 32),
+                _mxfp8_quant(sw1, args.fp8_shared_scale_rows),
+                _mxfp8_quant(sw2, args.fp8_shared_scale_rows),
             )
             sw1 = sw2 = None
         return w1, w2, sw1, sw2, fp8_shared_weights
@@ -1933,6 +1942,7 @@ def main(argv=None):
                     "topk": topk,
                     "fused_shared_experts": n_shared,
                     "fp8_shared_experts": n_fp8_shared,
+                    "fp8_shared_scale_rows": args.fp8_shared_scale_rows,
                     "routing": args.routing,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
                     **(routing_load or {}),
@@ -2105,6 +2115,13 @@ def _parse_args(argv=None):
         default=0,
         help="shared experts fused into the MoE as a per-rank replica, the way "
         "ATOM's DP+EP path runs them (see the module docstring)",
+    )
+    p.add_argument(
+        "--fp8_shared_scale_rows",
+        type=int,
+        choices=(1, 32),
+        default=32,
+        help="MXFP8 shared weight scale rows (1 for GUGU, 32 for GGUU)",
     )
     p.add_argument(
         "--fp8_shared_experts",

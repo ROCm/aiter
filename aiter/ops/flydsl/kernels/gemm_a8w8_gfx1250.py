@@ -107,17 +107,15 @@ def build_gemm_a8w8_task(
         raise ValueError(
             "[FlyDSL gfx1250] fuse_quant_out needs batched or gate_up, mxfp8_32, split_k==1"
         )
-    # fuse_act_mul: B is a gate_up weight [2*I, K] laid out [gate; up]. Each
-    # CTA's tile_n B rows are gathered as tile_n/64 blocks of [32 gate rows,
-    # the 32 matching up rows] (one nested TDM view, no weight reorder).
+    # GGUU: gather matching 32-row blocks without changing their shared scale.
+    # GUGU: load consecutive rows and pair adjacent elements in the epilogue.
+    gather_gu = fuse_act_mul and b_scale_32x32
     _act_limit_f32, act_clamp = (
         _validate_act_limit(act_limit) if fuse_act_mul else (np.float32(0.0), False)
     )
-    if fuse_act_mul and not (
-        fuse_quant_out and b_scale_32x32 and not k_tail and tile_n % 64 == 0
-    ):
+    if fuse_act_mul and not (fuse_quant_out and not k_tail and tile_n % 64 == 0):
         raise ValueError(
-            "[FlyDSL gfx1250] fuse_act_mul needs fuse_quant_out, a 32x32 B scale, "
+            "[FlyDSL gfx1250] fuse_act_mul needs fuse_quant_out, "
             "no K tail and 64-column multiples per tile"
         )
     if fuse_act_mul and activation not in ("silu_and_mul", "silu", "swiglu", "situv2"):
@@ -194,7 +192,7 @@ def build_gemm_a8w8_task(
     wmma_m_rep = warp_tile_m // WMMA_M
     wmma_n_rep = warp_tile_n // WMMA_N
     sa_opsel = mx32 and not a_scale_preshuffled and wmma_m_rep % 2 == 0
-    sb_opsel = False  # B-scale is always n32k4 shuffled on gfx1250.
+    sb_opsel = False
     sa_loads = wmma_m_rep // 2 if sa_opsel else wmma_m_rep
     sb_loads = wmma_n_rep // 2 if sb_opsel else wmma_n_rep
     n_acc = wmma_m_rep * wmma_n_rep
@@ -239,12 +237,12 @@ def build_gemm_a8w8_task(
     )
     SB_TDM_TILE = (
         ((2, SB_SHAPE[1]) if tile_n == 64 else ((2, tile_n // 64), SB_SHAPE[1]))
-        if fuse_act_mul
+        if gather_gu
         else SB_SHAPE
     )
     SB_BOX_STRIDE = (
         ((SB_SHAPE[1], 1) if tile_n == 64 else ((SB_SHAPE[1], 2 * SB_SHAPE[1]), 1))
-        if fuse_act_mul
+        if gather_gu
         else (SB_SHAPE[1], 1)
     )
     STAGE_SA = ((SA_SHAPE[0] * SA_SHAPE[1] + 15) // 16) * 16
@@ -440,7 +438,7 @@ def build_gemm_a8w8_task(
             fx.PointerType.get(out_cls.ir_type, arg_c.address_space), arg_c
         )
         a_off0 = blk_m64 * lda64
-        if const_expr(fuse_act_mul):
+        if const_expr(gather_gu):
             b_off0 = blk_n64 // 32 * (k64 * 16)
         else:
             b_off0 = blk_n64 // 16 * (k64 * 16)
@@ -474,7 +472,7 @@ def build_gemm_a8w8_task(
         )
         atomA = fx.atom_set_value(atomA, "workgroup_mask", a_mask)
         blkA = fx.zipped_divide(coordA, A_TILE)[None, (0, None)]
-        if const_expr(fuse_act_mul):
+        if const_expr(gather_gu):
             # LDS 16-row group r = sub + 2*gu + 4*blk <- global B rows
             # blk_n/2 + 32*blk + 16*sub (+ I if up): [g, g, u, u] per 64 rows.
             row16 = k64 * 16
@@ -556,14 +554,14 @@ def build_gemm_a8w8_task(
                 # Both B scale layouts hold N*K/1024 (32x32) or N*K/32 (n32k4)
                 # bytes per batch, one 32-row super-row after another.
                 sb_row = k64 // 32 if const_expr(b_scale_32x32) else k64
-                if const_expr(fuse_act_mul):
+                if const_expr(gather_gu):
                     sb_off0 = blk_n64 // 64 * sb_row
                 else:
                     sb_off0 = blk_n64 // 32 * sb_row
                 if const_expr(batched):
                     sb_off0 = sb_off0 + bz64 * (fx.Int64(i32_n) // 32) * sb_row
                 sb_k = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
-                if const_expr(fuse_act_mul):
+                if const_expr(gather_gu):
                     # 32-row scale rows in LDS: [gate blk, up blk] per 64 rows
                     if const_expr(tile_n == 64):
                         gSB = _gv(
@@ -1362,9 +1360,15 @@ def build_gemm_a8w8_task(
                 sig = fx.Float32(rocdl.rcp(T.f32, _raw_f32(one + e)))
                 return fx.Float32(g * sig * u)
 
-            def _act(g8, u8):
-                gates = [g8[t] for t in range_constexpr(8)]
-                ups = [u8[t] for t in range_constexpr(8)]
+            def _act(lo, hi):
+                lo = lo.to(out_cls).to(fx.Float32)
+                hi = hi.to(out_cls).to(fx.Float32)
+                if const_expr(gather_gu):
+                    gates = [lo[t] for t in range_constexpr(8)]
+                    ups = [hi[t] for t in range_constexpr(8)]
+                else:
+                    gates = [v[t] for v in (lo, hi) for t in (0, 2, 4, 6)]
+                    ups = [v[t] for v in (lo, hi) for t in (1, 3, 5, 7)]
                 if const_expr(activation == "situv2"):
                     values = batched_situv2(
                         list(zip(gates, ups)),
@@ -1380,15 +1384,15 @@ def build_gemm_a8w8_task(
                 return Vec.from_elements(values, fx.Float32)
 
             if const_expr(acc_act_mul):
+                pairs = ((0, 2), (1, 3)) if gather_gu else ((0, 1), (2, 3))
                 for wm in range_constexpr(wmma_m_rep):
                     row_rel = wmb + wm * 16 + lane16
                     for blk in range_constexpr(wmma_n_rep // 4):
                         base_i = wm * wmma_n_rep + 4 * blk
-                        hs = []
-                        for j in range_constexpr(2):
-                            g8 = accs[base_i + j].to(out_cls).to(fx.Float32)
-                            u8 = accs[base_i + 2 + j].to(out_cls).to(fx.Float32)
-                            hs.append(_act(g8, u8))
+                        hs = [
+                            _act(accs[base_i + lo], accs[base_i + hi])
+                            for lo, hi in pairs
+                        ]
                         emit_mxfp8_acc_pair_to_lds(
                             hs[0],
                             hs[1],
@@ -1401,6 +1405,7 @@ def build_gemm_a8w8_task(
                             s8_off=S8_OFF,
                             gn=GN,
                             wave=WAVE,
+                            interleaved=not gather_gu,
                         )
                 _hand_lds_to_tdm()
                 emit_mxfp8_scale_rows_store(
@@ -1425,6 +1430,7 @@ def build_gemm_a8w8_task(
                 lds_base_i32 = fx.Int32(_bidx(c_base_ptr))
                 TOT_G = tile_m * GN
                 G_STEP = block // 4
+                lane_cols, pair_stride = (8, 32) if gather_gu else (16, 8)
                 sub = tid & 3
                 g0 = tid >> 2
                 for gi in range_constexpr((TOT_G + G_STEP - 1) // G_STEP):
@@ -1435,19 +1441,15 @@ def build_gemm_a8w8_task(
                         (gidx < TOT_G) if const_expr(TOT_G % G_STEP != 0) else True
                     )
                     if (r < mn_oob) and in_tile:
-                        g_off = (r * C_LDS_ROW + blk * 64 + sub * 8) * c_bytes
-                        u_off = g_off + 32 * c_bytes
-                        g8 = (
-                            fx.Vector(lds_load_b128_raw(lds_base_i32, g_off))
-                            .bitcast(out_cls)
-                            .to(fx.Float32)
+                        off = (r * C_LDS_ROW + blk * 64 + sub * lane_cols) * c_bytes
+                        off_hi = off + pair_stride * c_bytes
+                        lo = fx.Vector(lds_load_b128_raw(lds_base_i32, off)).bitcast(
+                            out_cls
                         )
-                        u8 = (
-                            fx.Vector(lds_load_b128_raw(lds_base_i32, u_off))
-                            .bitcast(out_cls)
-                            .to(fx.Float32)
+                        hi = fx.Vector(lds_load_b128_raw(lds_base_i32, off_hi)).bitcast(
+                            out_cls
                         )
-                        hs = _act(g8, u8).to(out_cls).to(fx.Float32)
+                        hs = _act(lo, hi).to(out_cls).to(fx.Float32)
                         amax = abs(hs[0])
                         for t in range_constexpr(1, 8):
                             amax = fx.maxnumf(amax, abs(hs[t]))
