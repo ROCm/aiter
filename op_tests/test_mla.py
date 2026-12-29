@@ -182,6 +182,65 @@ def check_merges_only_written_splits(
     cal_diff(ref_lse, lse, f"{msg} lse")
 
 
+def check_single_split_lse(
+    dtype, nhead: int, tile: int, qlen: int = 1, causal: bool = True
+) -> None:
+    """return_lse=True with one KV split, for stage-1 kernels that write no final LSE:
+    stage 2 must write it. At tile + 1 KV tokens a causal decode hides the second of
+    two splits from all but the last query token."""
+    batch_size, kv_lora_rank, qk_rope_head_dim = 4, 512, 64
+    qk_head_dim = kv_lora_rank + qk_rope_head_dim
+    sm_scale = 1.0 / qk_head_dim**0.5
+    scale = torch.ones(1, dtype=torch.float) if dtype == dtypes.fp8 else None
+    total_q = batch_size * qlen
+    qo_indptr = torch.arange(0, total_q + 1, qlen, dtype=torch.int)
+    # One spare row follows Q.
+    q = torch.randn((total_q + 1, nhead, qk_head_dim)).to(dtype)[:total_q]
+    for kv_len in (tile + 1, 3200):
+        total_kv = batch_size * kv_len
+        kv_indptr = torch.arange(0, total_kv + 1, kv_len, dtype=torch.int)
+        kv_indices = torch.randperm(total_kv, dtype=torch.int)
+        kv_buffer = torch.randn((total_kv, 1, 1, qk_head_dim)).to(dtype)
+        ref, ref_lse = torch_mla_extend(
+            q,
+            kv_buffer.view(total_kv, 1, qk_head_dim),
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            sm_scale,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            torch.bfloat16,
+            is_causal=causal,
+            q_scale=scale,
+            kv_scale=scale,
+        )
+        out = torch.empty((total_q, nhead, kv_lora_rank), dtype=torch.bfloat16)
+        # An LSE no kernel writes is old memory: free NaN buffers, which it may get.
+        # Two buffers, as the split LSE has the same size with one split.
+        nans = [torch.full((total_q, nhead), float("nan")) for _ in range(2)]
+        del nans
+        _, lse = aiter.mla.mla_decode_fwd(
+            q,
+            kv_buffer,
+            out,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            torch.ones(batch_size, dtype=torch.int),
+            qlen,
+            sm_scale=sm_scale,
+            num_kv_splits=1,
+            q_scale=scale,
+            kv_scale=scale,
+            return_lse=True,
+            causal=causal,
+        )
+        msg = f"{dtype} gqa{nhead} qlen{qlen} causal={causal} kv_len{kv_len} one split"
+        assert torch.allclose(lse, ref_lse, rtol=1e-2, atol=1e-2), f"{msg}: wrong LSE"
+        cal_diff(ref, out, msg, use_fp8=dtype == dtypes.fp8)
+
+
 def check_fp8_gqa16_multi_tile_output() -> None:
     """gfx950 fp8 gqa16 decode, one row with 3 KV tiles, after a cache flush.
     A wave must not refill an LDS KV slot while another wave still reads V
@@ -1662,6 +1721,24 @@ def main():
         for qlen in (3, 4):
             check_merges_only_written_splits(dtypes.fp8, nhead=16, tile=64, qlen=qlen)
         aiter.logger.info("fp8 gqa16 qlen 3-4 short-KV multi-split merge: passed")
+        # One shape per stage-1 kernel that writes no final LSE with one split.
+        for dtype, nhead, tile, qlen, causal in (
+            (torch.bfloat16, 8, 64, 2, True),
+            (torch.bfloat16, 8, 64, 2, False),
+            (torch.bfloat16, 16, 16, 3, True),
+            (torch.bfloat16, 16, 16, 4, True),
+            (torch.bfloat16, 64, 32, 1, True),
+            (torch.bfloat16, 64, 16, 4, True),
+            (torch.bfloat16, 128, 16, 4, True),
+            (dtypes.fp8, 8, 64, 1, True),
+            (dtypes.fp8, 16, 128, 1, True),
+            (dtypes.fp8, 16, 64, 2, True),
+            (dtypes.fp8, 16, 64, 4, True),
+            (dtypes.fp8, 128, 32, 2, True),
+            (dtypes.fp8, 128, 32, 2, False),
+        ):
+            check_single_split_lse(dtype, nhead, tile, qlen, causal)
+        aiter.logger.info("one-split decode LSE: passed")
     if get_gfx() == "gfx950":
         check_fp8_gqa16_multi_tile_output()
         aiter.logger.info("fp8 gqa16 multi-tile decode: passed")
