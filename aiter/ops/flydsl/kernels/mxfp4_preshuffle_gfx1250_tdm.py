@@ -35,6 +35,7 @@ from .gemm_common_gfx1250 import (
     make_lds_copy_ops,
     pipeline_fence,
     prefetch_kernel_code,
+    select_shared_spec,
     situv2_consts,
     workgroup_barrier,
 )
@@ -3836,7 +3837,7 @@ def _launch_gemm_a8w4_tdm(
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
-    ``shared_down`` holds the three occupancy specs from SharedExperts.
+    ``shared_down`` holds the prepared tile candidates from SharedExperts.
     ``loc_sched`` (persistent, IOD-placed B): every workgroup of cluster b
     (``block_idx.x / cluster_n``) runs on IOD domain ``((b + c) % 8) >= 4``,
     c the launch's rotation (``launch_rotation``); the cluster visits only
@@ -3941,7 +3942,7 @@ def _launch_gemm_a8w4_tdm(
         shared_occupancy = shared_occupancy_for_routed(
             layout["arena"], layout["kernel_attrs"]
         )
-        shared_spec = dict(shared_down)[shared_occupancy]
+        shared_spec = select_shared_spec(dict(shared_down), shared_occupancy, tile_m)
         shared_columns, shared_inner, shared_tile_m = shared_spec[:3]
         shared_task, shared_block, shared_name, shared_layout, shared_n_tiles = (
             build_shared_task(

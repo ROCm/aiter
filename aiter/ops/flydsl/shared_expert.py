@@ -17,16 +17,24 @@ from aiter.ops.flydsl.moe_common import (
 )
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
-from .kernels.gemm_common_gfx1250 import shared_buffer_limit, shared_spec
+from .kernels.gemm_common_gfx1250 import (
+    select_shared_spec,
+    shared_buffer_limit,
+    shared_spec,
+)
 from .kernels.tensor_shim import current_stream_arg
 from .mxfp8_bpreshuffle_gemm_gfx1250 import prepare_shared_gate_up_gfx1250
 
-# S1F runs one or two CTAs per CU. Tiles are (M, N, K, buffers).
-_GATE_UP_TILES = {1: (128, 256, 256, 3), 2: (64, 128, 256, 3)}
+# (CTAs per CU, wide) -> (M, N, K, buffers). Small batches need more tiles.
+_GATE_UP_TILES = {
+    (1, False): (128, 256, 256, 3),
+    (2, False): (64, 128, 256, 3),
+    (2, True): (128, 256, 128, 3),
+}
 _COMPACT_UP_TILE = (64, 64, 256, 4)
 _STANDALONE_TILE = (64, 128, 128, 3)
 # EP4 TPR64 favored a smaller down tile at four CTAs per CU.
-_DOWN_TILES = {**_GATE_UP_TILES, 4: (32, 32, 256, 3)}
+_DOWN_TILES = {**_GATE_UP_TILES, (4, False): (32, 32, 256, 3)}
 
 
 @lru_cache(maxsize=16)
@@ -122,12 +130,12 @@ class SharedExperts:
         )
 
         self.down_specs = tuple(
-            (occ, shared_spec(hidden, inter, experts, tile, down_rows))
-            for occ, tile in _DOWN_TILES.items()
+            (key, shared_spec(hidden, inter, experts, tile, down_rows))
+            for key, tile in _DOWN_TILES.items()
         )
         self._up_specs = {
-            occ: shared_spec(2 * inter, hidden, experts, tile, up_rows)
-            for occ, tile in _GATE_UP_TILES.items()
+            key: shared_spec(2 * inter, hidden, experts, tile, up_rows)
+            for key, tile in _GATE_UP_TILES.items()
         }
         self._compact_up_spec = shared_spec(
             2 * inter, hidden, experts, _COMPACT_UP_TILE, up_rows
@@ -161,11 +169,13 @@ class SharedExperts:
                 )
             )
 
-    def gate_up_spec(self, occupancy: int, workers: int, tokens: int) -> tuple:
+    def gate_up_spec(
+        self, occupancy: int, routed_tile_m: int, workers: int, tokens: int
+    ) -> tuple:
         """Warm-up and live launches select the same tile for a given token count."""
         if tokens <= self.compact_rows and workers >= self._compact_workers:
             return self._compact_up_spec
-        return self._up_specs[occupancy]
+        return select_shared_spec(self._up_specs, occupancy, routed_tile_m)
 
     def forward(
         self,

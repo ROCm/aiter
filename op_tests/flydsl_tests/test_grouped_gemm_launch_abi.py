@@ -318,7 +318,7 @@ def test_shared_gemm2_cached_live_pointers_and_sync(
     sync = Stage2SyncContext(1, 64, ids, ids)
     shared = object.__new__(SharedExperts)
     shared.down_specs = tuple(
-        (occ, (256, 256, 64, 128, 128, 2, 32, 2)) for occ in (4, 1, 2)
+        ((occ, False), (256, 256, 64, 128, 128, 2, 32, 2)) for occ in (4, 1, 2)
     )
     scatter = Stage2ScatterContext(
         77, 16, 16384, 8192, 4, ids, shared_gemm2=(shared, sync)

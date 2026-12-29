@@ -499,18 +499,23 @@ def _check_shared_gate_up(scale_rows):
     shared = shared_expert.SharedExperts(*inputs)
     # Only row-major scales support a partial K tile at I=384.
     tk = 128 if scale_rows == 1 else 256
-    assert {occ: spec[2:5] for occ, spec in shared.down_specs} == {
-        1: (128, 256, tk),
-        2: (64, 128, tk),
-        4: (32, 32, tk),
-    }
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import select_shared_spec
+
+    down_specs = dict(shared.down_specs)
+    assert select_shared_spec(down_specs, 1, 256)[2:5] == (128, 256, tk)
+    assert select_shared_spec(down_specs, 2, 64)[2:5] == (64, 128, tk)
+    assert select_shared_spec(down_specs, 2, 96)[2:5] == (128, 256, 128)
+    assert select_shared_spec(down_specs, 4, 16)[2:5] == (32, 32, tk)
     threshold = 2 * (2 * inter // 64)
-    for occupancy in (1, 2):
-        regular = shared.gate_up_spec(occupancy, threshold - 1, tokens=64)
-        assert regular is shared.gate_up_spec(occupancy, threshold, tokens=65)
-        compact = shared.gate_up_spec(occupancy, threshold, tokens=64)
+    for occupancy, tile_m, tn in [(1, 256, 256), (2, 64, 128), (2, 96, 256)]:
+        regular = shared.gate_up_spec(occupancy, tile_m, threshold - 1, tokens=64)
+        assert regular[3] == tn
+        assert regular is shared.gate_up_spec(occupancy, tile_m, threshold, tokens=65)
+        compact = shared.gate_up_spec(occupancy, tile_m, threshold, tokens=64)
         assert compact[2:5] == (64, 64, 256)
-        assert compact is shared.gate_up_spec(occupancy, threshold + 1, tokens=1)
+        assert compact is shared.gate_up_spec(
+            occupancy, tile_m, threshold + 1, tokens=1
+        )
 
     # Integer operands and power-of-two scales keep the fp32 dot products exact.
     a = x.float() * torch.exp2(xs.float() - 127).repeat_interleave(32, -1)
@@ -548,6 +553,7 @@ def _check_shared_gate_up(scale_rows):
         }
         for tile in (
             (128, 256, 256, 3),
+            (128, 256, 128, 3),
             (64, 128, 256, 3),
             (64, 128, 128, 3),
             (64, 64, 256, 4),

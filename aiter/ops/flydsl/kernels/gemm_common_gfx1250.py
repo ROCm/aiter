@@ -22,6 +22,12 @@ def shared_buffer_limit(k: int, tile_k: int, *, inline: bool) -> int:
     return (k + tile_k - 1) // tile_k + int(inline)
 
 
+def select_shared_spec(specs, occupancy, routed_tile_m):
+    # The routed tile is already part of the launch key on every rank.
+    wide = occupancy == 2 and routed_tile_m > 64
+    return specs[occupancy, wide]
+
+
 def shared_spec(n, k, experts, tile, scale_rows):
     """M is a runtime argument so different token counts share the same kernel."""
     tm, tn, tk, buffers = tile
