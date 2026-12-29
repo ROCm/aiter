@@ -320,6 +320,10 @@ def _flydsl_fhmoe_stage2_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    if parsed.get("route_out_dtype") == "fp8":
+        raise ValueError(
+            f"FHMoE stage 2 does not support FP8 route output: {kernelName}"
+        )
     return flydsl_fhmoe_stage2(
         inter_states=inter_states,
         w2=w2,

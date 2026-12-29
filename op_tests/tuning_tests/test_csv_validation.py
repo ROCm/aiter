@@ -8,6 +8,7 @@ missing untuned files.
 """
 
 import csv
+import importlib.util
 import math
 import os
 import re
@@ -155,6 +156,53 @@ class TestCSVValidation(unittest.TestCase):
             ],
         )
 
+    def test_bf16_small_m_rows_keep_padded_m_rows(self):
+        """A small-M (smw / smbm) row serves only its exact M, while the lookup pads
+        a smaller M up to the next power of two (3 -> 4). So a shape that a model's
+        untuned list runs at such a smaller M needs a row of its own next to the
+        small-M row, else it silently drops to the default path."""
+        small_m = re.compile(r"_psm(?:w|bm)_gfx")
+        tuned, untuned = {}, set()
+        for path in self._iter_all_config_csvs():
+            name = os.path.basename(path)
+            if not name.endswith("bf16_tuned_gemm.csv") and not name.endswith(
+                "bf16_untuned_gemm.csv"
+            ):
+                continue
+            with open(path, newline="") as f:
+                for row in csv.DictReader(f):
+                    # scaleAB and bpreshuffle are part of the tuned-config key: a scaled or
+                    # preshuffled M=3 row must not stand in for a plain one
+                    shape = (
+                        int(row["M"]),
+                        int(row["N"]),
+                        int(row["K"]),
+                        row["bias"],
+                        row["dtype"],
+                        row["outdtype"],
+                        row["scaleAB"],
+                        row["bpreshuffle"],
+                    )
+                    if "untuned" in name:
+                        untuned.add(shape)
+                    else:
+                        key = (row["gfx"], row["cu_num"], *shape)
+                        tuned[key] = (os.path.relpath(path, AITER_ROOT), row)
+        missing = []
+        for key, (rel, row) in tuned.items():
+            m = key[2]
+            if not small_m.search(row.get("kernelName", "")):
+                continue
+            for smaller in range(1, m):
+                padded = 1 << (smaller - 1).bit_length()
+                below = (*key[:2], smaller, *key[3:])
+                if padded == m and below[2:] in untuned and below not in tuned:
+                    missing.append(f"{rel}: {below} pads to the small-M row of M={m}")
+        self.assertFalse(
+            missing,
+            "small-M rows that leave a smaller M without a row:\n" + "\n".join(missing),
+        )
+
     def test_bf16_batched_no_duplicates(self):
         self._check_no_duplicates("bf16_batched")
 
@@ -211,6 +259,58 @@ class TestCSVValidation(unittest.TestCase):
         self.assertFalse(
             mismatches,
             "FlyDSL stage2 sorting layout mismatches:\n" + "\n".join(mismatches),
+        )
+
+    def test_flydsl_stage2_fp8_route_out_rows(self):
+        """A stage 2 name that selects FP8 route output (a v1 ``_fp8`` suffix, or
+        ``fp8`` in a v2 name's output field) must parse and be a reduce kernel.
+        A v2 name must also sit on a row with doweight_stage1=0: the v2 reduction
+        applies the route weights, which doweight_stage1 rows leave out of stage 2."""
+        spec = importlib.util.spec_from_file_location(
+            "mxfp4_kname",
+            os.path.join(AITER_ROOT, "aiter", "ops", "flydsl", "mxfp4_kname.py"),
+        )
+        kname = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kname)
+        v1_fp8 = re.compile(r"_fp8(?:_sbm[0-9]+)?$")
+        problems = []
+        for path in self._iter_all_config_csvs(tuned_only=True):
+            base = os.path.basename(path)
+            if not re.search(r"tuned.*_f(h)?moe", base):
+                continue
+            fhmoe = "fhmoe" in base
+            df = pd.read_csv(path)
+            if not {"kernelName2", "doweight_stage1"} <= set(df.columns):
+                continue
+            rel = os.path.relpath(path, AITER_ROOT)
+            for index, row in df.iterrows():
+                name = str(row["kernelName2"])
+                if name.startswith("flydsl_moe2_layout_"):
+                    try:
+                        cfg = kname.parse_flydsl_v2_gemm2_kernel(name)
+                    except ValueError:
+                        cfg = None
+                    if cfg is None:
+                        problems.append(f"{rel}:{index + 2}: {name} does not parse")
+                        continue
+                    fp8, reduce = cfg["out_dtype"] == "fp8", cfg["epilog"] == "reduce"
+                    v2 = True
+                elif name.startswith("flydsl_moe2_") and v1_fp8.search(name):
+                    # The tuner appends _fp8 to the whole base name, so the base may
+                    # carry _bnt / _xcd / _persist after _reduce.
+                    fp8, reduce, v2 = True, "_reduce" in v1_fp8.sub("", name), False
+                else:
+                    continue
+                if not fp8:
+                    continue
+                if fhmoe:
+                    problems.append(f"{rel}:{index + 2}: {name} in an FHMoE table")
+                if not reduce:
+                    problems.append(f"{rel}:{index + 2}: {name} is not a reduce kernel")
+                if v2 and str(row["doweight_stage1"]).strip() in ("1", "True", "true"):
+                    problems.append(f"{rel}:{index + 2}: {name} with doweight_stage1")
+        self.assertFalse(
+            problems, "FP8 route-output stage 2 rows:\n" + "\n".join(problems)
         )
 
     def _iter_all_config_csvs(self, *, tuned_only: bool = False):

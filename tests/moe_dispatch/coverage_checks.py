@@ -161,8 +161,9 @@ def check_arch(arch, served, verbose=False):
     )
     for reason, n in bad_rows.most_common():
         lines.append(f"    {n:5d} {reason}")
+    declines = {k.name: k.triage for k in known_declines.KNOWN}
     for name, n in sorted(known.items()):
-        lines.append(f"  known gaps: {name}: {n}")
+        lines.append(f"  known gaps: {name}: {n} [{declines[name]}]")
     lines.append(f"  unclaimed where legacy runs: {sum(unclaimed.values())}")
     triage = {u.name: u.triage for u in known_unclaimed.KNOWN}
     for name, n in unclaimed.most_common():
