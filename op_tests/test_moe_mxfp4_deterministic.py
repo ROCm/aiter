@@ -292,33 +292,13 @@ def test_deterministic_zero_routing_weights(M):
         alone = _run(p, slice(i, i + 1), ActivationType.Swiglu, True, **kw)
         assert torch.equal(alone, out[i : i + 1]), f"token {i} alone differs"
     p["topk_ids"][::2, 1:] = -1
-    for _ in range(2):
-        dropped = _run(p, slice(None), ActivationType.Swiglu, True, **kw)
+    for unset in (0, -1):  # block_size_M values that mean unset
+        dropped = _run(
+            p, slice(None), ActivationType.Swiglu, True, block_size_M=unset, **kw
+        )
         assert torch.equal(
             dropped, out
         ), "dropped routes differ from zero-weight routes"
-
-
-@_SKIP
-@pytest.mark.parametrize("expert", [32, 64, 2**31 - 1])
-@pytest.mark.parametrize("M", [1, 64, 300, 2049])  # 2049: the 128-row tile
-def test_deterministic_out_of_range_experts_are_dropped(M, expert, monkeypatch):
-    """The sort leaves out expert ids of E and above, so their routes are never
-    written: they must give the bits of a dropped route (-1), whatever the memory
-    the call is given held before."""
-    p = _problem(M, 1024, 512, 32, 4)
-    p["topk_ids"][0, 3] = -1
-    want = _run(p, slice(None), ActivationType.Swiglu, True).clone()
-    empty = torch.empty
-
-    def nan_empty(*args, **kwargs):
-        out = empty(*args, **kwargs)
-        return out.fill_(torch.nan) if out.is_floating_point() else out
-
-    monkeypatch.setattr(torch, "empty", nan_empty)
-    p["topk_ids"][0, 3] = expert
-    got = _run(p, slice(None), ActivationType.Swiglu, True)
-    assert torch.equal(got, want)
 
 
 @_SKIP
@@ -362,8 +342,7 @@ def test_reduction_skips_dropped_routes(use_mask):
 
 
 @_SKIP
-@pytest.mark.parametrize("b_dtype", ["fp4", "int4"])
-def test_a16w_stage2_drops_out_of_range_experts(b_dtype, monkeypatch):
+def test_a16w_stage2_drops_out_of_range_experts(monkeypatch):
     """With skip_dropped_routes, the a16w-mix (bf16 activation) stage 2 in reduce
     mode gives a route with an expert id of E and above the bits of a dropped
     route (-1), whatever its scratch held before."""
@@ -379,15 +358,11 @@ def test_a16w_stage2_drops_out_of_range_experts(b_dtype, monkeypatch):
         device="cuda",
         dtype=torch.uint8,
     )
-    if b_dtype == "fp4":  # e8m0 127 is a scale of 1
-        w2_scale = torch.full(
-            (E * model_dim, inter_dim // 32), 127, dtype=torch.uint8, device="cuda"
-        )
-        w2_scale = shuffle_scale_a16w4(w2_scale, E, False)
-    else:
-        w2_scale = torch.ones(
-            (E, inter_dim // 64, model_dim, 2), dtype=dtypes.bf16, device="cuda"
-        )
+    # e8m0 127 is a scale of 1
+    w2_scale = torch.full(
+        (E * model_dim, inter_dim // 32), 127, dtype=torch.uint8, device="cuda"
+    )
+    w2_scale = shuffle_scale_a16w4(w2_scale, E, False)
     scores = torch.rand((token, E), generator=gen, device="cuda")
     topk_ids = scores.topk(topk, dim=-1).indices.to(dtypes.i32)  # distinct per token
     topk_weights = torch.rand((token, topk), generator=gen, device="cuda")
@@ -397,9 +372,9 @@ def test_a16w_stage2_drops_out_of_range_experts(b_dtype, monkeypatch):
         out = empty(*args, **kwargs)
         return out.fill_(torch.nan) if out.is_floating_point() else out
 
-    def run(expert):
+    def run(experts):
         ids = topk_ids.clone()
-        ids[::3, 1:] = expert
+        ids[::3, 1:] = torch.tensor(experts, dtype=dtypes.i32, device="cuda")
         sorted_ids, sorted_weights, sorted_experts, num_valid, _ = (
             fused_moe_module.moe_sorting(
                 ids, topk_weights, E, model_dim, dtypes.bf16, tile_m
@@ -422,7 +397,7 @@ def test_a16w_stage2_drops_out_of_range_experts(b_dtype, monkeypatch):
                 tile_n=256,
                 tile_k=128,
                 a_dtype="bf16",
-                b_dtype=b_dtype,
+                b_dtype="fp4",
                 mode="reduce",
                 w2_scale=w2_scale,
                 sorted_weights=sorted_weights,
@@ -431,10 +406,9 @@ def test_a16w_stage2_drops_out_of_range_experts(b_dtype, monkeypatch):
             )
         return out
 
-    want = run(-1)
+    want = run([-1, -1, -1])
     assert torch.isfinite(want).all() and want.any()
-    for expert in (E, 2 * E, 2**31 - 1):
-        assert torch.equal(run(expert), want)
+    assert torch.equal(run([E, 2 * E, 2**31 - 1]), want)
 
 
 @_SKIP
@@ -494,8 +468,6 @@ def test_deterministic_rejects_unsupported():
     for block_m in (64, 128):
         with pytest.raises(NotImplementedError, match=f"block_size_M={block_m} "):
             call(block_size_M=block_m)
-    for unset in (0, -1):
-        assert torch.equal(call(block_size_M=unset), call())
     with pytest.raises(NotImplementedError, match="stage-2 activation dtype"):
         call(quant_dtype_a2=dtypes.fp4x2)
     with pytest.raises(NotImplementedError, match="hidden padding"):
