@@ -310,13 +310,18 @@ def depth(files, facts):
 # text, not a fix of the code -- PR text (K1), a test that guards nothing (K4), the
 # evidence (K5), a downstream label (E4), performance evidence (P*) and housekeeping
 # (HK*). The card lists their findings as before-merge items (rules.json `process`).
-# A test CI never runs (K13) is no such ask: the PR's own test checks nothing.
+# A test CI never runs (K13, HK12, HK12b) is no such ask: the PR's own test checks
+# nothing.
 PROCESS_RULES = frozenset({"K1", "K4", "K5", "E4"})
 PROCESS_FAMILIES = re.compile(r"(?:P|HK)\d+b?")
+TEST_NOT_RUN = frozenset({"K13", "HK12", "HK12b"})
 
 
 def is_process_rule(rule):
-    """Whether `rule` is a process rule (PROCESS_RULES, or of PROCESS_FAMILIES)."""
+    """Whether `rule` is a process rule (PROCESS_RULES, or of PROCESS_FAMILIES but
+    TEST_NOT_RUN)."""
+    if rule in TEST_NOT_RUN:
+        return False
     return rule in PROCESS_RULES or PROCESS_FAMILIES.fullmatch(rule) is not None
 
 

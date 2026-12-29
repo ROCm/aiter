@@ -72,7 +72,9 @@ selected, and states the test configuration and results it read.
   the PR changes or removes is still used on the base it merges into -- its branch's
   current tip -- or by ATOM, SGLang or vLLM, whose CI runs on an aiter PR only with the
   `ci:atom`, `ci:atom_full`, `ci:sglang`, `ci:vllm` or `ci:all` label, and vLLM's disagg
-  smoke only with `ci:vllm-di` (which `ci:all` does not run). (K3)
+  smoke only with `ci:vllm-di` (which `ci:all` does not run). The reverse too: a test,
+  path, kernel or config key the PR's added lines select by name that the base tip has
+  since removed or renamed breaks once merged. (K3)
 - **Lint and format**: it silences a check instead of passing it. A new `# noqa`,
   `# type: ignore`, `# fmt: off` / `# fmt: skip`, or `pyproject.toml` exclude entry added
   so black or ruff pass is a finding; the code changes until black and ruff pass on it.
@@ -94,7 +96,9 @@ selected, and states the test configuration and results it read.
   wait for approval (`action_required`: heavy CI starts after a non-author approval) are
   not run yet: that is the PR's state, said once, and no finding asks for them. A job
   whose annotations (`ci/annotations-<job id>.json`) say its runner was lost, shut down
-  or cancelled failed for the infrastructure, not the PR: no finding. (K5)
+  or cancelled failed for the infrastructure, not the PR: no finding. GPU jobs skipped at
+  the heavy CI gate while the PR has no `run-ci` label wait for that approval in the same
+  way. (K5)
 - Severity: **Important** (🔴/⚠️) is a defect, or a break of a rule above or of a
   `review-pr` rule whose title is marked 🔴 or ⚠️, this PR brings in; a rule's own 📝
   case, or a cost only estimated or an intent asked about with nothing at its line, is
@@ -105,7 +109,9 @@ selected, and states the test configuration and results it read.
   **Pre-existing** (`📝 Pre-existing:`) is a defect already on main; it never decides the
   verdict. A sibling of the defect a PR fixes, left unfixed, is the PR's: its fix is
   incomplete (K8).
-- Formatting and naming taste are not findings: black and ruff run in CI. A
+- Formatting and naming taste are not findings: black and ruff run in CI. An idiom the
+  code works with either way (an f-string in a log call, a loop for a comprehension) is a
+  Nit at most, never Important, unless its cost lands on a hot path the finding names. A
   suppression that keeps them from flagging a line is a finding. (K12)
 - A finding says the trigger, its impact and the next action: what input or GPU hits
   it, what goes wrong, and what the author changes or runs.

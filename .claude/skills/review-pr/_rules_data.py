@@ -151,7 +151,8 @@ prose ("CI pending", "addressed review", "round 3", stale SHAs or commit counts)
 (`https://api.github.com/repos/ROCm/aiter/pulls/<N>`, its `state` and `merged`).
 A failure lands on main as its permanent description. The `## PR Self-Review` section
 (its `Reviewed revision`, its answers) is the PR Self-Review check's to report: no K1
-finding on it.
+finding on it. All the false claims of one field -- the title, the body -- are one
+finding, each named in it.
 → `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
 
 """,
@@ -185,7 +186,12 @@ the tip `fetch.sh` read from the API and fetched, not the merge base and never
 `origin/main`: a fork's `origin` is the fork, and a stacked PR's base is another branch.
 READ each call site -- Python, `csrc/` (`pybind/`, `py_itfs_*`, `rocm_ops.hpp`), tests,
 tuners and `aiter/aot/` included. A caller the base gained since the PR branched, still on
-the old shape, is the finding.
+the old shape, is the finding. The reverse too: each name the diff's added lines name as
+text -- a test id or path a manifest, test list or workflow selects, a kernel, config key
+or CSV row a table looks up, an op a registry names -- must still be there at the base
+tip (`git grep -n -F '<name>'` in `$WORK/merge-target/`). One the base removed or
+renamed since the PR branched breaks once merged: a job that selects nothing, a lookup
+that misses.
 → `🔴 [caller]:[line] on the base tip calls [name]([old shape]) but [changed file]:[line] makes it [new shape] — [failure] once merged; update the caller`
 
 """,
@@ -234,7 +240,11 @@ diff`). A run still in progress is no evidence either way. An `action_required` 
 log by design: it is not run, naming its conclusion, never a failed fetch. GPU runs at
 `action_required` wait for the heavy CI gate (a non-author approval): that is the PR's
 state, not the author's gap -- say it once in `why` and file no finding asking for those
-runs. Only a `failure`
+runs. The same holds for GPU jobs `skipped` at the heavy CI gate: heavy CI starts only
+once a maintainer applies `run-ci` (a push removes it), so where `pr_meta.json`'s
+`labels` hold no `run-ci`, the Aiter Test shards and gate, Triton, OPUS and the other
+GPU jobs skipped at this head are waiting for that approval, not skipped by the PR.
+Only with `run-ci` on is a needed GPU job that skipped a finding. Only a `failure`
 or `timed_out` run whose log is missing or holds a gh error text is a failed fetch: it
 is unread. Say each in this ruling's `why`; where a check needed that run and it is
 not one waiting for approval, it is a finding asking for it (SKILL.md Step 5).
@@ -1430,7 +1440,7 @@ review: "Please change the config file jsons instead of hardcoding it in the cod
         "category": "Housekeeping",
         "title": "f-string inside a logging call",
         "trigger": '`logger.<level>(f"...")` or string concatenation as the message, on a `+` line',
-        "flag": '`⚠️ eager f-string at [location] — pass the values to the logger (logger.info("x=%s", x))`',
+        "flag": '`📝 eager f-string at [location] — pass the values to the logger (logger.info("x=%s", x))`: a Nit, its cost is a format per call; ⚠️ only on a per-token or per-launch path, naming it',
     },
     {
         "id": "HK14",

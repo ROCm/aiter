@@ -3435,6 +3435,56 @@ def test_two_finders_filing_one_rule_at_one_line_are_one_finding(work, cls, show
     assert ("1 folded into another" in panel_line(work)) is (shown == 1)
 
 
+@pytest.mark.parametrize("finders, shown", [(2, 1), (1, 2)])
+def test_two_finders_on_one_pr_text_field_under_one_rule_are_one_finding(
+    work, finders, shown
+):
+    """A PR text field's false claims under one rule are one finding (K1): two finders
+    filing it are folded without a mark; one finder's two findings on it stay apart."""
+    rows = [finding("PR body", None, "warn", "K1") for _ in range(2)]
+    if finders == 2:
+        dirs = [finder(work, "finder-a", rows[:1]), finder(work, "finder-b", rows[1:])]
+        ids = ["r1.1.1", "r1.2.1"]
+    else:
+        dirs = [finder(work, "finder-a", rows)]
+        ids = ["r1.1.1", "r1.1.2"]
+    assert union(work, dirs) == 0
+    seat(work, "v1", [(i, "SURVIVED") for i in ids])
+    assert gate(work) == 0
+    assert len(verdict(work)["findings"]) == shown
+
+
+@pytest.mark.parametrize("moving, posted_as", [(2, "K3"), (1, "K4")])
+def test_the_readers_keeping_a_finding_decide_its_rule(work, moving, posted_as):
+    """A finding is posted under the rule a majority of the readers keeping it give
+    (its ballot `class`), else its finder's: a code defect filed as a missing test is
+    moved back among the findings, off the before-merge list."""
+    process_rules(work, ["K4"])
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K4")])])
+    for n in range(2):
+        mark = {"class": "K3"} if n < moving else {}
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", mark)])
+    assert gate(work) == 0
+    v = verdict(work)
+    assert v["carry"]["open"][0]["class"] == posted_as
+    assert [f["id"] for f in v["findings"]] == (["r1.1.1"] if posted_as == "K3" else [])
+    assert ("Before merge" in card(work)) is (posted_as == "K4")
+
+
+@pytest.mark.parametrize(
+    "row, why",
+    [
+        (("r1.1.1", "SURVIVED", {"class": "Z9"}), "class 'Z9' is not a rule derived"),
+        (("r1.1.1", "SURVIVED", {"class": 3}), "class 3 is not a rule derived"),
+        (("r1.1.1", "KILLED", {"class": "K3"}), "class on a KILLED row"),
+    ],
+)
+def test_a_ballots_class_is_a_rule_of_this_pr_on_a_kept_finding(work, capsys, row, why):
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K4")])])
+    seat(work, "v1", [row])
+    assert why in ballot_not_taken(work, capsys)
+
+
 def process_rules(work, rules):
     """rules.json naming `rules` the project's process rules, as triage writes it."""
     facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))

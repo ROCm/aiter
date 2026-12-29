@@ -728,6 +728,9 @@ it give (`_panel.severity_of`; an even split goes the finder's own way, so a sev
 moves only where more than half of them move it), always decided. Where every seat
 keeping a new Important finding -- two at least -- marks a detail of its problem wrong,
 no keeper vouches for it as written: it is posted as a Nit, saying so (`_panel.doubted`).
+Its rule (`class`) is the one a majority of the seats keeping it give, a seat's ballot
+`class` (one of rules.json's `rules`) or else the finder's own (`_panel.class_of`): a
+defect in the code filed under a process rule is moved back among the findings.
 The finding it folds into a majority of the seats that kept it decides (a seat that
 killed it says nothing of it): a fold is a decision too, so short of such a majority
 marking it a duplicate, a finding is posted as its own, never folded on one reader's
@@ -845,7 +848,7 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
 <!-- review-pr:{the hidden block: the PR, the head, the base tip, the round, the findings still open -- the Nits over the cap among them, marked not shown} -->
 ```
 A finding of a process rule (rules.json `process`, triage's: for aiter K1, K4, K5,
-E4, P* and HK*; a test CI never runs, K13, is a finding of its own) asks for evidence, a test, a label or PR text, not a fix of the code: it
+E4, P* and HK*; a test CI never runs, K13, HK12 or HK12b, is a finding of its own) asks for evidence, a test, a label or PR text, not a fix of the code: it
 is a before-merge item, listed one line each under the findings and in full in the
 collapsed block, new and still open alike, and the Review line counts the items apart
 from the Important findings. It decides the verdict as its severity does (a 🔴 one

@@ -1888,7 +1888,9 @@ def check_ballot(work, name):
     d = seat_dir(work, name)
     clear(pathlib.Path(work), GATE_OUT)
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
-    votes, void = ballot(d / BALLOT, ids)
+    # The rules a ballot's `class` may name: rules.json's, as the gate reads them.
+    rules = read_json(pathlib.Path(work) / RULES).get("rules")
+    votes, void = ballot(d / BALLOT, ids, rules if isinstance(rules, list) else None)
     if ids and not votes and not void:
         void = [f"{name}: no {BALLOT} voting on {len(ids)} finding(s)"]
     for line in void:
@@ -1950,7 +1952,7 @@ def seat(work, name):
     return d
 
 
-def ballot(path, ids):
+def ballot(path, ids, rules=None):
     """({finding id: row}, [void lines]) of one seat; `ids` maps each finding of the
     union to its row. A ballot with any void line (a malformed row, a finding voted on
     twice, a finding not voted on, one kept as a duplicate of one it kills) or that
@@ -1964,7 +1966,7 @@ def ballot(path, ids):
         return {}, [f"{seat_name}: {exc}"]
     rows, void, count = {}, [], collections.Counter()
     for n, row in lines:
-        why = ballot_problem(row, ids)
+        why = ballot_problem(row, ids, rules)
         if why:
             void.append(f"{seat_name}:{n}: {why}")
             continue
@@ -1988,11 +1990,11 @@ def ballot(path, ids):
 
 BALLOT_KEYS = (
     ("id", "vote", "why"),
-    ("sev", "sev_why", "duplicate_of", "wrong"),
+    ("sev", "sev_why", "duplicate_of", "wrong", "class"),
 )
 
 
-def ballot_problem(row, ids):
+def ballot_problem(row, ids, rules=None):
     """Why one ballot row is no vote, or ''; every value's type is checked first.
     `ids` maps each finding of the union to its row. A reference is to another finding
     of the union (`duplicate_of`). No word of a reader's is on the card: one seat's
@@ -2024,6 +2026,9 @@ def ballot_problem(row, ids):
         why = wrong_problem(row["wrong"])
         if why:
             return why
+    cls = row.get("class")
+    if cls is not None and (not text(cls) or (rules is not None and cls not in rules)):
+        return f"class {cls!r} is not a rule derived for this PR ({RULES})"
     return row_keys_unread(row, ids[fid])
 
 
@@ -2058,6 +2063,7 @@ def row_keys_unread(row, finding):
             "sev",
             "sev_why",
             "duplicate_of",
+            "class",
         ), "an open finding of the last round"
     else:
         sev = row.get("sev")
@@ -2091,6 +2097,15 @@ def wrong_counts(cast):
     said = [b.get("wrong") or () for b in alive]
     counts = {p: sum(p in s for s in said) for p in WRONG}
     return {p: [k, len(alive)] for p, k in counts.items() if k}
+
+
+def class_of(finding, alive):
+    """The rule a finding is posted under: the one a majority of the readers keeping it
+    give (a vote without `class` keeps the finder's), else the finder's own -- a class
+    moves only where more than half of them move it."""
+    said = collections.Counter(b.get("class") or finding["class"] for b in alive)
+    top, n = said.most_common(1)[0] if said else (finding["class"], 0)
+    return top if alive and n >= kept_quorum(alive) else finding["class"]
 
 
 def kept_quorum(alive):
@@ -2141,17 +2156,27 @@ def fold_groups(up, votes):
 
 def same_site(a, b):
     """Whether two new findings the panel posts are one defect by their place alone: the
-    same rule (`class`) at the same line of the same file on the same side. Two finders
-    filing one rule at one line are filing one defect, whether or not a reader marked it
-    a duplicate; a finding open from the last round is never joined so."""
+    same rule (`class`) at the same line of the same file on the same side, or two
+    finders' findings of the same rule on the same PR text field (PR_TEXT: a field is
+    one finding of each rule, K1). Two finders filing one rule at one place are filing
+    one defect, whether or not a reader marked it a duplicate; a finding open from the
+    last round is never joined so."""
     if a.get("prior") or b.get("prior"):
         return False
+    if a.get("class") != b.get("class") or a.get("file") != b.get("file"):
+        return False
+    if a.get("file") in PR_TEXT:
+        return finder_of(a) != finder_of(b)
     line = a.get("line")
-    return (
-        type(line) is int
-        and line > 0
-        and all(a.get(k) == b.get(k) for k in ("file", "side", "line", "class"))
+    return type(line) is int and line > 0 and all(
+        a.get(k) == b.get(k) for k in ("side", "line")
     )
+
+
+def finder_of(finding):
+    """The finder number a new finding's id names (`r<round>.<k>.<n>`), or its id."""
+    parts = str(finding.get("id")).split(".")
+    return parts[1] if len(parts) == 3 else finding.get("id")
 
 
 def doubted(cast):
@@ -2254,6 +2279,10 @@ def decide(found, votes, quorum):
         elif outcome == "posted" and into[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         decided = dict(f, sev=sev)
+        if not f.get("prior") and outcome in ("posted", "duplicate", "repeat"):
+            # The rule the readers keeping it post it under (class_of).
+            alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
+            decided["class"] = class_of(f, alive)
         if not f.get("prior") and sev == "nit" and doubted(cast[f["id"]]):
             alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
             # Shown as a Nit for the doubt alone: its readers' severity is Important.
@@ -2453,7 +2482,7 @@ def vote(work):
     ids = {f["id"]: f for f in found}
     votes, void = {}, []
     for name in sat:
-        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
+        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids, rnd.rules)
         void += bad
         if ids and not votes[name] and not bad:
             void.append(f"{name}: no {BALLOT} voting on {len(ids)} finding(s)")

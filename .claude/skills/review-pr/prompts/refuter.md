@@ -25,7 +25,7 @@ anywhere but your own `ballot.jsonl` -- a draft or a helper goes under
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`, `vote` `SURVIVED` or `KILLED`,
-`why` one line of text, `sev`, `sev_why` and `duplicate_of` strings and `wrong` a list
+`why` one line of text, `sev`, `sev_why`, `duplicate_of` and `class` strings and `wrong` a list
 of distinct parts among `"place"`, `"problem"` and `"action"` when present (a null is
 no key), and no other key. One row that fails, or a ballot that stops short of a
 finding, is no ballot, and the gate makes no card until it is mended: before you stop,
@@ -96,7 +96,12 @@ one folds into it. Where each names a defect the other does not, neither is a
 duplicate: keep both, your `why` on each naming the part it shares with the other. A
 fold takes a majority of the readers keeping the finding, a mark either way round
 between the same two counting as one, and findings so joined through one another are
-one group: where you differ on it, the finding is posted as its own. Rank each finding for itself, never for the
+one group: where you differ on it, the finding is posted as its own. Where a new finding's defect holds but its `class` is
+not the rule it breaks -- a defect in the code filed as a missing test (K4) or as PR text
+(K1), say -- add `"class": "<the rule>"`, one of `rules.json`'s `rules`: the card lists a
+finding of a process rule (`rules.json` `process`) under the findings as a before-merge
+item, so a defect filed as one is shown as an ask. A majority of the readers keeping it
+moves its class; give none on a KILLED row or an open finding of the last round. Rank each finding for itself, never for the
 cap of Nits (`_panel.MAX_NITS`): the gate cuts the Nits over it and names them. A finding's `raised_by` lists the ids of comments already on the
 PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
 keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
