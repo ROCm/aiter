@@ -145,7 +145,11 @@ def _gfx11_tuning(arch: str) -> tuple:
 
     rules = []
     for row in rows:
-        mode, dim = row["mode"], row["head_dim"]
+        causal = row["causal"]
+        equal = row.get("equal_seqlen")
+        min_ratio = row.get("min_q_per_kv", 1)
+        max_ratio = row.get("max_q_per_kv", 2**63 - 1)
+        dim = row["head_dim"]
         lo, hi = row["seq_q"]
         klo, khi = row.get("seq_kv", row["seq_q"])
         dtype = row.get("dtype")
@@ -158,48 +162,51 @@ def _gfx11_tuning(arch: str) -> tuple:
         full = row.get("full_tiles", False)
         if (
             row.keys() - {
-                "mode", "head_dim", "seq_q", "seq_kv", "dtype", "min_rows",
+                "causal", "equal_seqlen", "min_q_per_kv", "max_q_per_kv",
+                "head_dim", "seq_q", "seq_kv", "dtype", "min_rows",
                 "num_waves", "block_n", "max_group", "max_rows", "group_multiple", "full_tiles",
                 "round_groups",
             }
-            or mode not in ("mha", "causal", "gqa", "gqa_cross", "cross")
+            or type(causal) is not bool
+            or ("equal_seqlen" in row and type(equal) is not bool)
             or dtype not in (None, "f16", "bf16")
             or not all(type(x) is int and x > 0 for x in (
-                dim, lo, hi, klo, khi, count, limit, multiple, quantum, waves, tile
+                min_ratio, max_ratio, dim, lo, hi, klo, khi, count, limit, multiple, quantum, waves, tile
             ))
+            or min_ratio > max_ratio
             or count > limit or lo > hi or klo > khi or dim % 8 or tile % 16 or waves > 32
             or type(full) is not bool or type(cap) is not int or not 0 <= cap <= 32
             or lds_bytes(dim, tile, False) > LDS_LIMIT_BYTES
         ):
             raise ValueError(f"Invalid gfx11 FMHA rule in {path}: {row}")
-        rules.append((mode, dim, dtype, lo, hi, klo, khi, count, limit, multiple, quantum, waves, tile, cap, full))
+        rules.append((
+            causal, equal, min_ratio, max_ratio, dim, dtype, lo, hi, klo, khi,
+            count, limit, multiple, quantum, waves, tile, cap, full,
+        ))
     return tuple(rules)
 
 
 @lru_cache(maxsize=512)
 def _gfx11_override(arch, dtype, batch, sq, sk, heads, kv_heads, dim, causal):
-    if causal:
-        mode = "causal"
-    elif heads == kv_heads and sq == sk:
-        mode = "mha"
-    elif heads == kv_heads and sq > sk:
-        mode = "cross"
-    elif heads > kv_heads and sq == sk:
-        mode = "gqa"
-    elif heads > kv_heads and sq < sk:
-        mode = "gqa_cross"
-    else:
-        return None
+    # The wrapper requires an integral number of query heads per KV head.
+    q_per_kv = heads // kv_heads
+    equal_seqlen = sq == sk
+    rows = batch * heads * sq
     # Estimate padded query work including partially filled scheduling rounds.
     # Round sizes are empirical per tile. Then minimize Q padding and favor reuse.
     choice = None
     best = None
     for rule in _gfx11_tuning(arch):
-        kind, d, dt, lo, hi, klo, khi, count, limit, multiple, quantum, waves, tile, cap, full = rule
+        (
+            rule_causal, equal, min_ratio, max_ratio, d, dt, lo, hi, klo, khi,
+            count, limit, multiple, quantum, waves, tile, cap, full,
+        ) = rule
         if (
-            mode == kind and dim == d and dt in (None, dtype)
+            dim == d and dt in (None, dtype) and causal == rule_causal
+            and (equal is None or equal == equal_seqlen)
+            and min_ratio <= q_per_kv <= max_ratio
             and lo <= sq <= hi and klo <= sk <= khi
-            and count <= batch * heads * sq <= limit
+            and count <= rows <= limit
         ):
             block_m = 16 * waves
             if full and (sq % block_m or sk % tile):
