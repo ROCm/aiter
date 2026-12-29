@@ -63,6 +63,7 @@ import torch
 
 from aiter.benchmark_data_init import DATA_DISTS, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mla_sparse_prefill import (
     mla_sparse_prefill,
     mla_sparse_prefill_v4,
@@ -1131,13 +1132,29 @@ def test_opus_csr_without_sink():
     _check_opus_csr_case(65, 24, 129, 129, 65, torch.bfloat16, 1, has_sink=False)
 
 
-@pytest.mark.parametrize("prec", ["v4_fp8", "v41_fp8", "v41_fp4"])
-def test_opus_csr_without_sink_quantized(prec):
-    if _get_gpu_arch() != "gfx950":
-        pytest.skip("the source-compiled OPUS paths require gfx950")
-    # One key per query: a stray sink takes about half its weight. Among many keys
-    # the same sink can stay within the tolerance.
-    shape = {"n": 65, "h": 16, "total_pages": 1, "total_tokens": 0, "topk": 1}
+# The larger head counts run prebuilt code objects (opus/build_co.sh): these cases
+# fail if a rebuild loses the minus infinity of a missing sink.
+# One key per query: a stray sink takes about half its weight. Among many keys the
+# same sink can stay within the tolerance.
+def test_opus_csr_without_sink_prebuilt():
+    _check_opus_csr_case(65, 64, 1, 0, 1, torch.bfloat16, 1, has_sink=False)
+
+
+@pytest.mark.parametrize(
+    "prec, h",
+    [
+        ("v4_fp8", 16),
+        ("v4_fp8", 64),
+        ("v41_fp8", 16),
+        ("v41_fp8", 32),
+        ("v41_fp4", 16),
+        ("v41_fp4", 32),
+    ],
+)
+def test_opus_csr_without_sink_quantized(prec, h):
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the OPUS paths under test require gfx950")
+    shape = {"n": 65, "h": h, "total_pages": 1, "total_tokens": 0, "topk": 1}
     if prec == "v4_fp8":
         prefill = mla_sparse_prefill_v4
         data = _make_inputs_fp8(**shape, seed=42)
