@@ -1697,6 +1697,8 @@ def _make_varlen_qkv(lens_q, lens_k, num_heads, num_kv_heads, head_dim, dtype):
         ([1156], [1156], 16, 16, 72, False, "bf16"),
         ([4096], [4096], 12, 12, 128, False, "bf16"),  # grouped heads on gfx1151
         ([128], [1024], 8, 2, 128, True, "bf16"),  # prefetched V operands
+        ([128], [1024], 8, 2, 128, True, "f16"),
+        ([128, 8, 8], [128] * 3, 8, 2, 128, True, "bf16"),
         ([1000], [1000], 8, 8, 128, True, "bf16"),
         ([512] * 6, [512] * 6, 16, 16, 64, False, "bf16"),
         ([600] * 3, [600] * 3, 16, 16, 64, False, "bf16"),
@@ -1980,10 +1982,32 @@ def test_flydsl_fmha_gfx11_varlen_replay(monkeypatch, fused):
         (8, 2, 64, True, "bf16", [(b, 4, 2048) for b in (1, 2, 8, 9, 11, 15, 16)]),
         (16, 4, 64, True, "f16", [(6, 4, 1535), (6, 4, 1536), (12, 4, 4096)]),
         (16, 16, 64, True, "bf16", [(b, 1, 1024) for b in (1, 3, 4, 9)]),
-        (8, 2, 128, True, "bf16", [(3, 128, 1024), (1, 1000, 1000), (8, 4, 2048)]),
+        # A fourth field gives actual Q rows. Here the lengths are 128, 8, 8.
+        (
+            8,
+            2,
+            128,
+            True,
+            "bf16",
+            [(3, 128, 1024), (1, 1000, 1000), (8, 4, 2048), (3, 128, 128, 144)],
+        ),
         (16, 16, 64, False, "bf16", [(6, 512, 512), (3, 600, 600), (1, 264, 264)]),
         (16, 16, 72, False, "bf16", [(1, 208, 208), (1, 512, 512), (6, 1100, 1100)]),
-        (16, 16, 64, None, "f16", [(1, 1400, 1400)]),
+        (16, 16, 64, None, "f16", [(1, 1400, 1400), (1, 1024, 1024, 400)]),
+        (
+            16,
+            16,
+            64,
+            None,
+            "bf16",
+            [
+                (6, 128, 128),
+                (3, 128, 128),
+                (3, 576, 576),
+                (3, 3073, 3073),
+                (64, 512, 512),
+            ],
+        ),
         (16, 16, 64, None, "bf16", [(1, n, n) for n in (1376, 1424, 1568)]),
     ],
 )
@@ -2004,7 +2028,7 @@ def test_gfx1100_varlen_replay_tiles(monkeypatch):
         128,
         False,
         "bf16",
-        [(1, 4096, 4096), (1, 4096, 4097), (2, 4096, 4097)],
+        [(1, 4096, 4096), (1, 4096, 4097), (2, 4096, 4097), (1, 4096, 4097, 2047)],
     )
 
 
@@ -2058,15 +2082,22 @@ def _check_varlen_replay_tiles(
         for call in call_signature.resolve(entry.variants)(signature, arch, cu_num):
             call()
         replayed = requests.copy()
-        for batch, nq, nk in boundaries:
+
+        def check(batch, nq, nk, rows=None):
             requests.clear()
-            varlen_replay._run(signature, batch, nq, nk, batch * nq)
+            if rows is None:
+                rows = batch * nq
+            varlen_replay._run(signature, batch, nq, nk, rows)
             assert requests and requests <= replayed, (
                 batch,
                 nq,
                 nk,
+                rows,
                 requests - replayed,
             )
+
+        for boundary in boundaries:
+            check(*boundary)
 
 
 def test_gfx1151_varlen_launch_requires_buffers():

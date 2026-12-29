@@ -654,6 +654,8 @@ def flydsl_flash_attn_varlen_func(
     Broadcast or overlapping output storage is unsupported.
 
     Call this entry directly on gfx11. Unsupported calls raise ValueError.
+    On gfx1151, causal attention can be slower than CK or Triton, especially
+    for batches with uneven sequence lengths.
     With the gfx1151 tiles, this kernel ran slower than PyTorch SDPA on
     gfx1100 for a single 840-token BF16 image (16 heads, head dim 64).
     """

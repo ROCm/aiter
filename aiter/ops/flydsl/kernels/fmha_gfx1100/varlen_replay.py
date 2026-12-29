@@ -73,8 +73,10 @@ def _shapes(args):
 def variants(signature, arch, cu_num):
     """Keep the captured layout and build tensors only in the dry-run worker."""
     for batch, nq, nk in _shapes(dict(signature.args)):
-        # Uniform and padded batches select different idle-block guards.
-        for rows in (batch * nq, nq) if batch > 1 else (nq,):
+        # Even a single sequence can have a loose Q bound. Below half the
+        # grid both causal and non-causal launches select the idle guard.
+        capacity = batch * nq
+        for rows in (capacity, max(1, capacity // 3)):
             yield partial(_run, signature, batch, nq, nk, rows)
 
 
