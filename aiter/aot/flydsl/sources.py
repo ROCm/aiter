@@ -413,6 +413,9 @@ AOT_CACHES = {
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
+            "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/gfx1250_cluster.py",
+            "kernels/shared_expert_gfx1250.py",
         ),
         "env": (
             *_GFX1250_GEMM_ENV,
