@@ -48,6 +48,8 @@ esac
 _aiter_sccache_bin_dir="${AITER_SCCACHE_ROOT}/bin/${AITER_SCCACHE_VERSION}/${_aiter_sccache_target}"
 _aiter_sccache="${_aiter_sccache_bin_dir}/sccache"
 
+mkdir -p "${_aiter_sccache_bin_dir}" "${SCCACHE_DIR}"
+
 export SCCACHE="${_aiter_sccache}"
 export SCCACHE_DIR
 export SCCACHE_CACHE_SIZE
@@ -59,8 +61,6 @@ if [ "${AITER_SCCACHE_CONFIG_ONLY:-0}" = 1 ]; then
   echo "sccache configured: ${SCCACHE}, cache dir ${SCCACHE_DIR}, cache size ${SCCACHE_CACHE_SIZE}"
   return 0 2>/dev/null || exit 0
 fi
-
-mkdir -p "${_aiter_sccache_bin_dir}" "${SCCACHE_DIR}"
 
 if [ ! -x "${_aiter_sccache}" ]; then
   _aiter_sccache_archive="sccache-${AITER_SCCACHE_VERSION}-${_aiter_sccache_target}.tar.gz"
