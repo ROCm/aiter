@@ -2605,7 +2605,10 @@ namespace aiter {
     constexpr int hc_mult3_threads = num_rows * hc_mult3 / 4; \
     int reduce_splits_per_round = block_size / hc_mult3_threads; \
     size_t layer_input_smem_bytes = static_cast<size_t>(num_rows) * static_cast<size_t>(hidden_size) * out.element_size(); \
-    size_t hc_partial_smem_bytes = static_cast<size_t>(reduce_splits_per_round) * static_cast<size_t>(num_rows) * static_cast<size_t>(hc_mult3) * sizeof(float); \
+    int warp_num_pow2 = 1; \
+    while (warp_num_pow2 < num_warps) { warp_num_pow2 *= 2; } \
+    /* The split-K partials sit after the per-warp RMS scratch in the same buffer. */ \
+    size_t hc_partial_smem_bytes = (static_cast<size_t>(num_rows) * static_cast<size_t>(warp_num_pow2) + static_cast<size_t>(reduce_splits_per_round) * static_cast<size_t>(num_rows) * static_cast<size_t>(hc_mult3)) * sizeof(float); \
     size_t smem_bytes = layer_input_smem_bytes > hc_partial_smem_bytes ? layer_input_smem_bytes : hc_partial_smem_bytes; \
     dim3 grid(m_blocks); \
     dim3 block(block_size); \

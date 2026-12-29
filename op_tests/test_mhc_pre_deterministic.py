@@ -27,6 +27,8 @@ _SKIP = pytest.mark.skipif(
 
 # (hc_mult, hidden): the four-stream mHC of GLM-5.3-Flash and DeepSeek-V4-Flash.
 SHAPES = [(4, 4096), (4, 7168)]
+# The fused RMSNorm also has one-row configurations at smaller hidden sizes.
+NORM_SHAPES = SHAPES + [(4, 2560), (4, 1280)]
 
 
 def _inputs(hc_mult, hidden, tokens, seed=0):
@@ -109,7 +111,7 @@ def test_matches_the_reference(hc_mult, hidden):
 
 
 @_SKIP
-@pytest.mark.parametrize("hc_mult,hidden", SHAPES)
+@pytest.mark.parametrize("hc_mult,hidden", NORM_SHAPES)
 def test_fused_norm_rows_do_not_depend_on_the_batch(hc_mult, hidden):
     # The default fused-norm launch changes its configuration at 4 * CUs
     # tokens; the deterministic one must give the same bits on both sides.
@@ -132,7 +134,7 @@ def test_fused_norm_rows_do_not_depend_on_the_batch(hc_mult, hidden):
 
 
 @_SKIP
-@pytest.mark.parametrize("hc_mult,hidden", SHAPES)
+@pytest.mark.parametrize("hc_mult,hidden", NORM_SHAPES)
 def test_fused_norm_matches_the_reference(hc_mult, hidden):
     residual, fn, hc_scale, hc_base = _inputs(hc_mult, hidden, 512, seed=4)
     norm = _norm_weight(hidden)
