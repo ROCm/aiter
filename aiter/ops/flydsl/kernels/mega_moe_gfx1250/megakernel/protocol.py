@@ -392,7 +392,9 @@ def start(kc):
                 shared_head_word(lane, other),
                 cache_modifier=SCOPE_DEV,
             )
-        reset_xq = STREAM and (kc.XQ or kc.EP4_RING)
+        # A placed M3.1 STREAM layer may use the plain queue just before
+        # an unplaced layer uses XCC queues on this control block.
+        reset_xq = STREAM and (kc.XQ or kc.EP4_RING or kc.M31_PREFILL)
         if const_expr(reset_xq):  # noqa: SIM102 - preserve DSL staging
             if lane < fx.Int32(kc.NXCC):
                 buffer_store(

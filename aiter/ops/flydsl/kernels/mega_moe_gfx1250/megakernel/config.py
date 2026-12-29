@@ -873,7 +873,7 @@ def compact_variants(config) -> list:
     of COMPACT_TILES cut to the receive bounds compact serves, from past
     slots' (or 0) to below COMPACT_MAX_TOKENS per rank, or through
     EP4_MAX_TOKENS for eligible DSV4.1 instances and M31_PREFILL_TOKENS
-    for M3.1 EP2/EP4. A step runs the kernel whose (recv_lo, recv_hi]
+    for M3.1 EP2/EP4 and IOD EP8. A step runs the kernel whose (recv_lo, recv_hi]
     holds its bound."""
     from ..s1f_ctl import iod_placement_reason
 
@@ -887,12 +887,20 @@ def compact_variants(config) -> list:
     # (EP2 or a smaller expert set), keeping helper selection separate.
     placed = iod_placement_reason() is not None
     m31 = _m31_prefill(config)
-    # M3.1 X1 counts one source's rows per expert (<= 16384). The plan
-    # keeps 32-bit totals, including the EP4 all-to-one count 65536.
+    # EP8 decode can also arrive with a loose receive bound, including
+    # None (max_recv). The staged down projection cannot read placed W2.
+    # X1 counts a single source's rows per expert (<= 16384), while the
+    # compact plan carries the total from all eight sources in 32 bits.
+    m31_iod = (
+        placed
+        and config.geometry.max_tokens_per_rank <= M31_PREFILL_TOKENS
+        and _m31_decode(config)
+    )
     if (
         ep4
         or ep8
         or m31
+        or m31_iod
         or (placed and dsv_stream)
         or (placed and config.world_size in (2, 4) and _dsv_stream_compatible(config))
     ):
@@ -923,11 +931,12 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
-        if m31:
+        if m31 or m31_iod:
             out[-1][2]["m31_prefill"] = True
             if placed:
                 # W2's 512x128 layout requires the 256x256 reader.
                 out[-1][2].update(tile_k2=256, num_buffers2=3, lds_interleave2=0)
+        if m31:
             # Split on the collective bound. A full step reuses each
             # expert's weights across 8 (EP2) or 16 (EP4) M128 tiles.
             lo, hi, tile, ctas = out[-1]

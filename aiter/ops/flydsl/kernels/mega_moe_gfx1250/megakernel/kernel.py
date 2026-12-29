@@ -290,7 +290,10 @@ def make_megakernel(
         )
         # On M3.1 full prefill, give a weight column to one XCC and
         # process up to 16 consecutive M tiles before switching columns.
-        XQ = int(NT1 == 2 * NXCC or XM or m31_wide)
+        # The EP8 M3.1 shard has 24 columns per projection. The 4 XCCs
+        # on each IOD take 3 local W1 columns each, including with shared
+        # experts. Keep the normal group size and GEMM2 handoff here.
+        XQ = int(NT1 == 2 * NXCC or XM or m31_wide or (m31_prefill and EPR == 16))
         # IOD-placed W1 and W2: n-tiles come in runs of R alternating IOD
         # domains (an odd last run split in halves). Under XQ, each CTA then
         # takes the n-tiles of its own domain (protocol.gemm_queue).

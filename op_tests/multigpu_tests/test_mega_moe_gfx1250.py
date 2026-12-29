@@ -686,6 +686,23 @@ def _check_m31_variants(ctx):
         check((lo, hi) == (120 * 8, mk.slots_recv_cap(cfg)), "IOD EP8 tail")
         check(tile == mk.slots_tile(cfg), "keep the larger placed step unchanged")
         check(not tile.get("m31_decode"), "IOD EP8 above 120")
+        check(not mk.compact_variants(config(8, 128)), "decode-only compact allocation")
+        for limit in (129, 256, 8191, 8192, 16384):
+            cfg = config(8, limit)
+            check(mk.compact_reason(cfg) is None, "IOD EP8 compact rejected")
+            ((lo, hi, tile, ctas),) = mk.compact_variants(cfg)
+            check((lo, hi) == (8 * 128, cfg.max_recv), "gap above IOD EP8 slots")
+            check(mk.stream_reason(cfg, tile, ctas) is None, "IOD EP8 STREAM")
+            check(mk._reads_placed(tile, cfg), "incompatible IOD EP8 compact tile")
+            check(tile.get("m31_prefill"), "IOD EP8 scale capacity")
+            check(not tile.get("m31_wide") and not tile["g2_early"], "EP2/4 tuning")
+            rows = mk.compact_caps(cfg, hi, tile["tile_m"])
+            check(rows >= hi * 4, "IOD EP8 all routes to one rank")
+            check(rows * mk.wire_row(cfg) < 1 << 31, "IOD EP8 wire offsets")
+        check(
+            mk.compact_reason(config(8, 16385)) is not None,
+            "unexpected extension past 16K",
+        )
         for limit in (1, 44, 45, 92, 93, 120, 121):
             cfg = config(8, limit)
             steps = mk.slots_variants(cfg)
