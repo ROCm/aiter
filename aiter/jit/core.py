@@ -1693,6 +1693,11 @@ def _targets_gfx1250(detect_gfx) -> bool:
     )
 
 
+def _fp4x2_target(detect_gfx) -> bool:
+    """True when any targeted arch has FP4, which gfx942 lacks."""
+    return any(arch != "gfx942" for arch in _build_archs_from_env(detect_gfx))
+
+
 def _cluster_launch_target(detect_gfx) -> bool:
     """True when any targeted arch wants -DAITER_ENABLE_CLUSTER_LAUNCH."""
     return _targets_gfx1250(detect_gfx)
@@ -1799,7 +1804,7 @@ def build_module(
         # as in CK-tile's target("no-packed-fp32-ops") kentry. This flag restores the inlining.
         if hip_version >= Version("7.16"):
             flags_hip += ["-mllvm -ignore-tti-inline-compatible=true"]
-        if get_gfx() != "gfx942" and int(os.getenv("AITER_FP4x2", "1")) > 0:
+        if _fp4x2_target(get_gfx) and int(os.getenv("AITER_FP4x2", "1")) > 0:
             flags_hip += ["-D__Float4_e2m1fn_x2"]
         # Cluster launch is a HOST-side API question (hipDrvLaunchKernelEx +
         # HIP_LAUNCH_CONFIG appear in ROCm 7.0), not a question about which GPU
