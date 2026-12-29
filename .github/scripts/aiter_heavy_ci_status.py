@@ -23,6 +23,8 @@ from typing import Any
 from run_ci_label_gate import evaluate_run_ci_label
 
 CONTEXT = "Aiter Heavy CI Status"
+# Heavy CI waits for a maintainer: pr_self_review.py reads this prefix.
+RUN_CI_WAIT = "Waiting for authorized run-ci label"
 AITER_TEST_WORKFLOW = "Aiter Test"
 AITER_TEST_GATE_JOB = "Aiter Test Gate"
 TRITON_TEST_WORKFLOW = "Triton Test"
@@ -292,6 +294,13 @@ def evaluate_triton_runs(
 def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     pr = api.request(f"pulls/{number}")
     files = api.pages(f"pulls/{number}/files")
+    return evaluate_pull(api, number, pr, files)
+
+
+def evaluate_pull(
+    api: GitHub, number: int, pr: dict[str, Any], files: list[dict[str, Any]]
+) -> tuple[str, str, str, str]:
+    """The status of a pull request the caller already read, with its files."""
     paths = [item.get("filename") or "" for item in files]
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
     pr_url = pr.get("html_url") or ""
@@ -317,7 +326,7 @@ def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     if not label_gate.authorized:
         return (
             "pending",
-            f"Waiting for authorized run-ci label ({label_gate.reason})",
+            f"{RUN_CI_WAIT} ({label_gate.reason})",
             pr_url,
             head_sha,
         )
