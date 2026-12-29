@@ -674,18 +674,15 @@ def _check_m31_variants(ctx):
                 check(mk._reads_placed(tile, cfg), f"EP{world} incompatible tile")
         cfg = config(8, 16384)
         variants = mk.slots_variants(cfg)
-        check(len(variants) == 4, "placed EP8 intervals")
+        check(len(variants) == 3, "placed EP8 intervals")
         prev = -1
-        for (lo, hi, t), (stop, m) in zip(variants, ((44, 16), (92, 32), (120, 64))):
+        for (lo, hi, t), (stop, m) in zip(variants, ((44, 16), (92, 32), (128, 64))):
             check((lo, hi) == (prev, stop * 8), f"IOD EP8 interval at {stop}")
             prev = hi
             check(t.get("m31_decode") and t["tile_m"] == m, f"IOD EP8 at {stop}")
             check((t["tile_n2"], t["tile_k2"]) == (256, 256), "IOD W2 reader")
             check(mk._reads_placed(t, cfg), "IOD M3.1 tile incompatible")
-        lo, hi, tile = variants[-1]
-        check((lo, hi) == (120 * 8, mk.slots_recv_cap(cfg)), "IOD EP8 tail")
-        check(tile == mk.slots_tile(cfg), "keep the larger placed step unchanged")
-        check(not tile.get("m31_decode"), "IOD EP8 above 120")
+        check(prev == mk.slots_recv_cap(cfg), "IOD EP8 slots cap")
         check(not mk.compact_variants(config(8, 128)), "decode-only compact allocation")
         for limit in (129, 256, 8191, 8192, 16384):
             cfg = config(8, limit)
@@ -703,10 +700,13 @@ def _check_m31_variants(ctx):
             mk.compact_reason(config(8, 16385)) is not None,
             "unexpected extension past 16K",
         )
-        for limit in (1, 44, 45, 92, 93, 120, 121):
+        for limit in (1, 44, 45, 92, 93, 120, 121, 127, 128):
             cfg = config(8, limit)
             steps = mk.slots_variants(cfg)
             check(steps[-1][1] == limit * 8, f"IOD EP8 cap {limit}")
+            check(steps[-1][2].get("m31_decode"), f"IOD decode at cap {limit}")
+            if limit > 92:
+                check(steps[-1][2]["tile_m"] == 64, f"IOD M64 at cap {limit}")
             check(
                 all(mk._reads_placed(t, cfg) for _, _, t in steps),
                 f"IOD EP8 reader at cap {limit}",
@@ -758,8 +758,9 @@ def _check_m31_workspace(ctx):
             ptrs = {getattr(v, name).data_ptr() for v in variants}
             check(len(ptrs) == 1, f"duplicate {name}")
             check(getattr(other, name).data_ptr() not in ptrs, f"cross-instance {name}")
-        check(len({v.ctl.data_ptr() for v in variants}) == 4, "shared local controls")
-        check(len({v.regions[2] for v in variants}) == 4, "shared peer controls")
+        check(len(variants) == 3, "IOD decode workspace variants")
+        check(len({v.ctl.data_ptr() for v in variants}) == 3, "shared local controls")
+        check(len({v.regions[2] for v in variants}) == 3, "shared peer controls")
         for v in variants:
             t = v.tile
             rep = get_wmma_m_rep(t["tile_m"], t["tile_n2"], 1, 4, "gemm2")

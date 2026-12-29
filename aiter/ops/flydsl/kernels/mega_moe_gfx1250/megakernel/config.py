@@ -67,6 +67,7 @@ SLOTS_RECV_PLACED = {
 COMPACT_MAX_TOKENS = 8192
 M31_PREFILL_TOKENS = 16384
 M31_DECODE_TOKENS = 120
+M31_IOD_DECODE_TOKENS = 128
 
 # AITER_EP8_RANK_LOAD / AITER_EP16_RANK_LOAD: set identically before sizing the
 # arena, placing weights or constructing a pipeline; never read device counts
@@ -509,7 +510,8 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             stream_until = 256
     if max_tokens_per_rank <= stream_until:
         tile["weight_th"] = (1, 1)
-    if max_tokens_per_rank <= M31_DECODE_TOKENS and _m31_decode(config):
+    decode_limit = M31_IOD_DECODE_TOKENS if placed else M31_DECODE_TOKENS
+    if max_tokens_per_rank <= decode_limit and _m31_decode(config):
         # With 16 experts per rank, 24 down tiles per expert keep more
         # CTAs busy than 12 wide tiles. The 256 x 256 reader consumes
         # the 512 x 128 placed W2 by pairing adjacent K tiles.
@@ -745,8 +747,10 @@ def slots_variants(config) -> list:
     if _m31_decode(config):
         # At 48 tokens per rank a hot expert can already fill an M16
         # tile twice. Switch to M32 above 11 mean rows per expert.
-        # Keep the original placed instance tile above the 120-token cut.
-        rows = M31_DECODE_TOKENS * config.topk // config.experts_per_rank
+        # With IOD, M64 covers the full 128-token slots range. A bound
+        # rounded up from 120 to 128 keeps the same W2 reader and queue.
+        limit = M31_IOD_DECODE_TOKENS if placed else M31_DECODE_TOKENS
+        rows = limit * config.topk // config.experts_per_rank
         steps = ((11, 16), (23, 32), (rows, 64), (None, None if placed else 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
