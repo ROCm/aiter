@@ -74,10 +74,10 @@ def target_num_xcds(gfx: str, cu_num: int) -> int:
 def build_num_xcds(gfx: str) -> int:
     """Resolve and cache the target's XCD count for code generation."""
     # Deferred: chip_info imports this module at load time.
-    try:
+    if __package__:
+        from .chip_info import get_build_targets
+    else:
         from chip_info import get_build_targets
-    except ImportError:
-        from aiter.jit.utils.chip_info import get_build_targets
     for target_gfx, target_cu in get_build_targets():
         if target_gfx == gfx:
             return target_num_xcds(gfx, target_cu)
@@ -141,6 +141,26 @@ def _parse_gpu_archs_env(gfx_env: str) -> list[str]:
             f"Known targets: {list(GFX_CU_NUMS_MAP)}"
         )
     return archs
+
+
+def aot_replay_arch() -> str | None:
+    """The arch an AOT replay process runs the runtime for; None outside one.
+
+    An AOT replay process (AITER_AOT_REPLAY=1, started by
+    aiter.aot.flydsl.common.replay_env) runs the runtime without a GPU for the
+    one arch GPU_ARCHS names, which stands in for the live GPU there:
+    chip_info.get_gfx_runtime and the Triton arch probe answer it, chip_info's
+    in-process GPU scan finds no GPU, and its stepping query raises.
+    """
+    if os.getenv("AITER_AOT_REPLAY") != "1":
+        return None
+    targets = _parse_gpu_archs_env(os.getenv("GPU_ARCHS", ""))
+    if len(targets) != 1:
+        raise RuntimeError(
+            "AITER_AOT_REPLAY=1 needs GPU_ARCHS to name the one arch the "
+            f"process compiles for, got {os.getenv('GPU_ARCHS')!r}"
+        )
+    return targets[0]
 
 
 def get_build_targets_env() -> list[tuple[str, int]]:

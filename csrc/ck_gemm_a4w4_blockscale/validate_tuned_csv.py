@@ -40,6 +40,7 @@ EXPECTED_COLUMNS = [
 KNOWN_KERNEL_PATTERNS = [
     "f4gemm_bf16_per1x32Fp4",  # ASM kernels
     "a4w4_blockscale",  # CK-Tile kernels
+    "opus_gemm_gfx950_a4w4",  # OPUS kernels
 ]
 
 
@@ -140,7 +141,8 @@ def validate(csv_path, verbose=False):
 
     # Summary
     n_asm = df["kernelName"].str.contains("f4gemm_bf16", na=False).sum()
-    n_cktile = len(df) - n_asm
+    n_opus = df["kernelName"].str.contains("opus_gemm", na=False).sum()
+    n_cktile = len(df) - n_asm - n_opus
     unique_nk = df[["N", "K"]].drop_duplicates()
 
     print("\n=== Summary ===")
@@ -151,6 +153,7 @@ def validate(csv_path, verbose=False):
     print(f"  K range:            [{df['K'].min()}, {df['K'].max()}]")
     print(f"  ASM kernels:        {n_asm} ({100*n_asm/len(df):.1f}%)")
     print(f"  CK-Tile kernels:    {n_cktile} ({100*n_cktile/len(df):.1f}%)")
+    print(f"  OPUS kernels:       {n_opus} ({100*n_opus/len(df):.1f}%)")
     print(
         f"  TFLOPS:             min={df['tflops'].min():.1f},"
         f" max={df['tflops'].max():.1f},"
