@@ -218,7 +218,12 @@ Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the r
 `ci/runs.json` lists every run at the head (`headSha`, `workflowName`, `status`,
 `conclusion`, `url`), `ci/check_runs.json` every job at the head with its own `head_sha`
 and conclusion, and
-`ci/failed-<id>.log` the end of each failed run's failed-step log. A run's conclusion is the
+`ci/failed-<id>.log` the end of each failed run's failed-step log, and
+`ci/annotations-<job id>.json` the annotations of each failed, timed-out or cancelled job
+that has any. A job whose annotations say its runner lost communication with the server,
+received a shutdown signal, or was cancelled for a newer run failed for the
+infrastructure, not the PR: say so in `why`, and file no finding against the PR for it.
+A run's conclusion is the
 workflow's: one whose every job was skipped concludes `success`, so read the job that would
 run the test (Aiter Test shards, Triton Test, the downstream `Atom Test` / `Sglang
 Downstream` jobs, which are skipped unless a `ci:*` label asks for them: E4); a skipped job

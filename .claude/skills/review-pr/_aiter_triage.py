@@ -306,6 +306,19 @@ def depth(files, facts):
     return "Standard", f"product code, {added} added lines"
 
 
+# The process rules: what a finding of one asks for is evidence, a test, a label or PR
+# text, not a fix of the code -- PR text (K1), a test that guards nothing (K4, K13), the
+# evidence (K5), a downstream label (E4), performance evidence (P*) and housekeeping
+# (HK*). The card lists their findings as before-merge items (rules.json `process`).
+PROCESS_RULES = frozenset({"K1", "K4", "K5", "K13", "E4"})
+PROCESS_FAMILIES = re.compile(r"(?:P|HK)\d+b?")
+
+
+def is_process_rule(rule):
+    """Whether `rule` is a process rule (PROCESS_RULES, or of PROCESS_FAMILIES)."""
+    return rule in PROCESS_RULES or PROCESS_FAMILIES.fullmatch(rule) is not None
+
+
 def write_facts(path, coverage, depth, rules, families, tiers=None):
     """rules.json, the facts _panel.py checks a finder against and fetch.sh's expand
     reads: the Coverage verdict (`coverage`: (one pass covers it, its words), triage.py
@@ -324,6 +337,7 @@ def write_facts(path, coverage, depth, rules, families, tiers=None):
         "depth": level,
         "depth_why": why,
         "rules": sorted(rules),
+        "process": sorted(r for r in rules if is_process_rule(r)),
         "families": list(families),
         "tiers": None if tiers is None else dict(sorted(tiers.items())),
     }

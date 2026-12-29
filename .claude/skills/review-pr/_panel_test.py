@@ -3397,6 +3397,106 @@ def test_a_kept_finding_with_a_detail_wrong_is_posted_and_marked(work, marking):
     assert "wrong" not in carried and "wrong_counts" not in carried
 
 
+@pytest.mark.parametrize("marking, sev", [(2, "nit"), (1, "warn")])
+def test_a_finding_every_keeper_doubts_is_shown_as_a_nit(work, marking, sev):
+    """Where every reader keeping an Important finding (two at least) marks a detail of
+    its problem wrong, no keeper vouches for it as written: the card shows it as a Nit,
+    saying why. One reader's doubt only marks it."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
+    for n in range(2):
+        mark = {"wrong": ["problem"]} if n < marking else {}
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", mark)])
+    assert gate(work) == 0
+    assert verdict(work)["findings"][0]["sev"] == sev
+    assert ("shown as a Nit" in card(work)) is (sev == "nit")
+    assert verdict(work)["carry"]["open"][0]["sev"] == sev
+
+
+def test_a_doubted_red_finding_is_no_block(work):
+    """A 🔴 finding every keeper doubts is a Nit: it decides no BLOCK."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "red", "K3")])])
+    for n in range(2):
+        seat(work, f"v{n + 1}", [("r1.1.1", "SURVIVED", {"wrong": ["problem"]})])
+    assert gate(work) == 0
+    assert verdict(work)["verdict"] == "needs_work"
+
+
+@pytest.mark.parametrize("cls, shown", [("K3", 1), ("K8", 2)])
+def test_two_finders_filing_one_rule_at_one_line_are_one_finding(work, cls, shown):
+    """Two finders' findings of the same rule at the same line of the same file are one
+    defect, folded whether or not a reader marked it a duplicate; another rule at that
+    line is another finding."""
+    a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])
+    b = finder(work, "finder-b", [finding("a.py", 1, "warn", cls)])
+    assert union(work, [a, b]) == 0
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.2.1", "SURVIVED")])
+    assert gate(work) == 0
+    assert len(verdict(work)["findings"]) == shown
+    assert ("1 folded into another" in panel_line(work)) is (shown == 1)
+
+
+def process_rules(work, rules):
+    """rules.json naming `rules` the project's process rules, as triage writes it."""
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    facts["process"] = list(rules)
+    (work / "rules.json").write_text(json.dumps(facts), encoding="utf-8")
+
+
+@pytest.mark.parametrize("sev, verdict_", [("warn", "needs_work"), ("red", "block")])
+def test_a_process_finding_is_a_before_merge_item(work, sev, verdict_):
+    """A finding of a process rule (rules.json `process`) is listed under the findings
+    as a before-merge item, one line, and in full in a collapsed block; the Review line
+    counts it apart. It still decides the verdict as its severity does."""
+    process_rules(work, ["K4"])
+    rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 2, sev, "K4")]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED")])
+    assert gate(work) == 0
+    v, text = verdict(work), card(work)
+    assert v["verdict"] == verdict_
+    assert [f["id"] for f in v["findings"]] == ["r1.1.1"]
+    assert v["review"].endswith("1 Important, 0 Nit, 1 before merge")
+    assert "**Before merge** (1:" in text
+    item = [line for line in text.splitlines() if line.startswith("- ")]
+    assert len(item) == 1 and "`b.py:2`" in item[0] and "r1.1.2" in item[0]
+    assert ("🔴" in item[0]) is (sev == "red")
+    details = text.split("<details>", 1)[1].split("</details>")[0]
+    assert "b.py is wrong." in details and "a.py is wrong." not in details
+    assert sorted(f["id"] for f in v["carry"]["open"]) == ["r1.1.1", "r1.1.2"]
+
+
+def test_the_before_merge_list_shows_five_and_counts_the_rest(work):
+    """Over MAX_BEFORE_MERGE items, the list shows that many and counts the rest; the
+    collapsed block holds every one."""
+    process_rules(work, ["K4"])
+    n = _panel.MAX_BEFORE_MERGE + 2
+    rows = [finding("a.py", i + 1, "warn", "K4") for i in range(n)]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [(f"r1.1.{i + 1}", "SURVIVED") for i in range(n)])
+    assert gate(work) == 0
+    text = card(work)
+    listed = [
+        line
+        for line in text.split("<details>")[0].splitlines()
+        if line.startswith("- ")
+    ]
+    assert len(listed) == _panel.MAX_BEFORE_MERGE + 1
+    assert listed[-1] == "- …and 2 more, below"
+    details = text.split("<details>", 1)[1].split("</details>")[0]
+    assert details.count("a.py is wrong.") == n
+    assert verdict(work)["review"].endswith(f"0 Important, 0 Nit, {n} before merge")
+
+
+def test_without_process_rules_every_finding_is_a_line_of_its_own(work):
+    """A project whose rules.json names no process rule has no before-merge list."""
+    rows = [finding("b.py", 2, "warn", "K4")]
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    assert gate(work) == 0
+    assert "Before merge" not in card(work)
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
+
+
 def test_a_still_open_finding_with_a_detail_wrong_is_marked(work):
     """An open finding the readers keep with a detail wrong stays open, marked."""
     scope(work, 2, prior=[PRIOR[0]])
@@ -4016,6 +4116,30 @@ def test_github_renders_every_field_as_plain_text():
     tags = {t for t, _ in Tags(github_html(card)).seen}
     # g-emoji: the severity mark each line starts with, the card's own.
     assert tags == {"p", "code", "g-emoji"}, tags
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GH_TOKEN") and not os.environ.get("REVIEW_PR_RENDER_REQUIRED"),
+    reason="GitHub's renderer needs GH_TOKEN (the selftest workflow's render step)",
+)
+def test_github_renders_the_before_merge_list_as_a_list_and_a_collapsed_block():
+    """The before-merge list as render_card writes it, every corpus value as an item's
+    Action and its full line: a list, a collapsed block, code and the severity's emoji
+    -- no link, mention, reference, image or HTML of its own."""
+    items = [
+        {
+            "line": _panel.before_merge_line(
+                {"file": "a.py", "line": 3, "sev": "red", "action": v, "id": "r1.1.1"}
+            ),
+            "text": corpus_line(v),
+        }
+        for v in ACTIVE.values()
+    ]
+    v = {"review": "Review: x", "what": "x", "coverage": None, "scope": None}
+    v |= {"validation": None, "notes": [], "findings": [], "before_merge": items}
+    tags = {t for t, _ in Tags(github_html(_panel.render_card(v))).seen}
+    want = {"p", "br", "code", "g-emoji", "strong", "ul", "li", "details", "summary"}
+    assert tags == want, tags
 
 
 def test_a_place_is_a_code_span_its_backticks_cannot_close():

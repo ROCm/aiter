@@ -194,6 +194,11 @@ LEDGER = ("FIRE", "FILED", "CLEAR", "N/A", "UNCHECKED")
 STEP_SECTIONS = ("priors", "answers", "diagnostic", "core_files", "ledger")
 DISPOSITIONS = ("fixed", "still_open", "withdrawn")
 MAX_NITS = 3
+# The before-merge list (rules.json `process`, the project's process rules): how many of
+# its items the card lists one line each, the rest counted; every item is in full in the
+# collapsed block under it.
+MAX_BEFORE_MERGE = 5
+BEFORE_MERGE_ACTION = 200
 # From this round an Important finding still open asks for another approach.
 ROUND_CAP = 4
 FINDINGS = "findings.jsonl"
@@ -783,6 +788,12 @@ class Round:
                 f"{RULES}: tiers is not a tier for each of {SCOPE}'s files"
             )
         self.files = None if files is None else list(files)
+        # The project's process rules (rules.json `process`, triage's): a finding of one
+        # is a before-merge item of the card, not a line of its own. Absent, none is.
+        process = self.facts.get("process") or []
+        if not (isinstance(process, list) and all(map(text, process))):
+            raise PanelError(f"{RULES}: process is not a list of rule ids")
+        self.process = frozenset(process)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         # What a finding or a Validation line references by id, as the run holds it.
         reviews = [r for _, r in jsonl(work / REVIEWS)]
@@ -1416,6 +1427,11 @@ def wrong_line(finding):
     parts = marked_parts(finding.get("wrong_counts"))
     if not parts:
         return ""
+    if finding.get("doubted"):
+        return (
+            f"\n  ↳ the readers: {parts} -- shown as a Nit (every reader keeping it "
+            "doubts its account); check it at the code first"
+        )
     return f"\n  ↳ the readers: {parts} -- check it at the code first"
 
 
@@ -1510,7 +1526,7 @@ def annotate(finding, folds, comments):
     return out
 
 
-def review_line(posted, still, asks_split):
+def review_line(posted, still, asks_split, process=frozenset()):
     """(verdict code, the card's Review line) from what is posted and still open from
     an earlier round, the count of both by severity (the Panel line says how many are
     still open), a pre-existing one counted apart -- the card shows it, and it is not
@@ -1519,15 +1535,20 @@ def review_line(posted, still, asks_split):
     finished, a finding no majority decided -- stops union or the gate before any card.
     Nothing found where the review asks for a split (`asks_split`: Round.asks_split)
     is no LGTM but a word to split, the one thing the author can do."""
-    rows = posted + still
+    every = posted + still
+    # A before-merge item (`process`: the project's process rules) is counted apart: it
+    # is no defect of the code; the card lists it under the findings, not among them.
+    items = [f for f in every if is_process(f, process)]
+    rows = [f for f in every if not is_process(f, process)]
     imp = sum(1 for f in rows if f.get("sev") in IMPORTANT)
     nit = sum(1 for f in rows if f.get("sev") == "nit")
     pre = sum(1 for f in rows if f.get("sev") == "pre-existing")
     count = f"{imp} Important, {nit} Nit"
+    count += f", {len(items)} before merge" if items else ""
     apart = f"; {pre} pre-existing, not this PR's" if pre else ""
-    if any(f.get("sev") == "red" for f in rows):
+    if any(f.get("sev") == "red" for f in every):
         verdict, line = "block", f"🔴 BLOCK — {count}{apart}"
-    elif imp or nit:
+    elif imp or nit or any(f.get("sev") in IMPORTANT for f in items):
         verdict, line = "needs_work", f"⚠️ NEEDS WORK — {count}{apart}"
     elif asks_split:
         verdict = "split"
@@ -1539,6 +1560,21 @@ def review_line(posted, still, asks_split):
         verdict = "lgtm"
         line = f"✅ LGTM — {count}{apart or ', nothing to fix'}"
     return verdict, f"Review: {line}"
+
+
+def is_process(finding, process):
+    """Whether a finding is a before-merge item: of a process rule (rules.json
+    `process`), at an Important severity or a Nit -- a pre-existing one is never the
+    PR's to do."""
+    return finding.get("class") in process and finding.get("sev") != "pre-existing"
+
+
+def before_merge_line(item):
+    """One line of the before-merge list: its place and its Action, cut to
+    BEFORE_MERGE_ACTION characters, a 🔴 one marked so; its id last."""
+    mark = "🔴 " if item.get("sev") == "red" else ""
+    action = code(short(str(item.get("action")), BEFORE_MERGE_ACTION))
+    return f"- {mark}{shown_anchor(item)} {action} [{code(str(item.get('id')))}]"
 
 
 def coverage(rnd):
@@ -1572,7 +1608,11 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
     round's open findings."""
     cards, panel = finders
     still, closed = priors
-    verdict, review = review_line(findings, still, rnd.asks_split)
+    verdict, review = review_line(findings, still, rnd.asks_split, rnd.process)
+    items = [(f, finding_line(f)) for f in findings if is_process(f, rnd.process)]
+    items += [(f, still_line(f)) for f in still if is_process(f, rnd.process)]
+    findings = [f for f in findings if not is_process(f, rnd.process)]
+    still = [f for f in still if not is_process(f, rnd.process)]
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
@@ -1586,6 +1626,12 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
+        # The before-merge items, this round's and those still open alike, each one line
+        # (before_merge_line) and in full (finding_line or still_line).
+        "before_merge": [
+            {"id": f.get("id"), "line": before_merge_line(f), "text": full}
+            for f, full in items
+        ],
         "closed": [still_line(f) for f in closed],
         "carry": carry,
     }
@@ -1627,6 +1673,10 @@ def still_line(prior):
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
+BEFORE_MERGE = (
+    "**Before merge** ({n}: evidence, tests and PR text the process asks for; each in "
+    "full below):"
+)
 CLOSED = "**Closed this round:**"
 
 
@@ -1639,6 +1689,14 @@ def render_card(v):
         lines += [""] + [f["text"] for f in v["findings"]]
     if v.get("still_open"):
         lines += ["", STILL_OPEN] + v["still_open"]
+    items = v.get("before_merge") or []
+    if items:
+        lines += ["", BEFORE_MERGE.format(n=len(items))]
+        lines += [i["line"] for i in items[:MAX_BEFORE_MERGE]]
+        if len(items) > MAX_BEFORE_MERGE:
+            lines.append(f"- …and {len(items) - MAX_BEFORE_MERGE} more, below")
+        lines += ["", "<details><summary>The before-merge items in full</summary>", ""]
+        lines += [i["text"] for i in items] + ["", "</details>"]
     if v.get("closed"):
         lines += ["", CLOSED] + v["closed"]
     if v.get("carry"):
@@ -2055,8 +2113,11 @@ def fold_groups(up, votes):
     however the marks chain, are one group."""
     ids = [f["id"] for f in up]
     rows = list(votes.values())
+    found = {f["id"]: f for f in up}
 
     def joined(a, b):
+        if same_site(found[a], found[b]):
+            return True
         for one in (a, b):
             keeping = [s for s in rows if s.get(one, {}).get("vote") == "SURVIVED"]
             said = sum(marks(s, a, b) or marks(s, b, a) for s in keeping)
@@ -2076,6 +2137,29 @@ def fold_groups(up, votes):
             if joined(a, b):
                 group[root(b)] = root(a)
     return [[j for j in ids if root(j) == r] for r in dict.fromkeys(map(root, ids))]
+
+
+def same_site(a, b):
+    """Whether two new findings the panel posts are one defect by their place alone: the
+    same rule (`class`) at the same line of the same file on the same side. Two finders
+    filing one rule at one line are filing one defect, whether or not a reader marked it
+    a duplicate; a finding open from the last round is never joined so."""
+    if a.get("prior") or b.get("prior"):
+        return False
+    line = a.get("line")
+    return (
+        type(line) is int
+        and line > 0
+        and all(a.get(k) == b.get(k) for k in ("file", "side", "line", "class"))
+    )
+
+
+def doubted(cast):
+    """Whether every reader keeping a finding -- two at least -- marks a detail of its
+    problem wrong (WRONG): the panel keeps a defect none of its keepers vouches for as
+    written, so the card shows it as a Nit, never an Important one."""
+    alive = [b for b in cast if b["vote"] == "SURVIVED"]
+    return len(alive) >= 2 and all("problem" in (b.get("wrong") or ()) for b in alive)
 
 
 def fold_hosts(up, votes, groups):
@@ -2116,7 +2200,10 @@ def own_outcome(f, cast, quorum):
     open one of the last round keeps the severity it was carried with (decide)."""
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
     if len(alive) >= quorum:
-        return "posted", f["sev"] if f.get("prior") else severity_of(f, alive)
+        if f.get("prior"):
+            return "posted", f["sev"]
+        sev = severity_of(f, alive)
+        return "posted", "nit" if sev in IMPORTANT and doubted(cast) else sev
     if len(cast) - len(alive) >= quorum:
         return "killed", f["sev"]
     return "undecided", f["sev"]
@@ -2167,6 +2254,10 @@ def decide(found, votes, quorum):
         elif outcome == "posted" and into[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         decided = dict(f, sev=sev)
+        if not f.get("prior") and sev == "nit" and doubted(cast[f["id"]]):
+            alive = [b for b in cast[f["id"]] if b["vote"] == "SURVIVED"]
+            # Shown as a Nit for the doubt alone: its readers' severity is Important.
+            decided["doubted"] = severity_of(f, alive) in IMPORTANT
         counts = wrong_counts(cast[f["id"]])
         if counts:
             decided["wrong_counts"] = counts

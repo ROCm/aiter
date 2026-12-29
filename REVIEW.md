@@ -92,7 +92,9 @@ selected, and states the test configuration and results it read.
   run you read: cite them as author-reported, at the SHA they name. A performance claim
   compares base and head on the same GPU with the same shapes and settings. GPU runs that
   wait for approval (`action_required`: heavy CI starts after a non-author approval) are
-  not run yet: that is the PR's state, said once, and no finding asks for them. (K5)
+  not run yet: that is the PR's state, said once, and no finding asks for them. A job
+  whose annotations (`ci/annotations-<job id>.json`) say its runner was lost, shut down
+  or cancelled failed for the infrastructure, not the PR: no finding. (K5)
 - Severity: **Important** (🔴/⚠️) is a defect, or a break of a rule above or of a
   `review-pr` rule whose title is marked 🔴 or ⚠️, this PR brings in; a rule's own 📝
   case, or a cost only estimated or an intent asked about with nothing at its line, is
