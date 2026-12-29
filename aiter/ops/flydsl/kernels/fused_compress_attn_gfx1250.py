@@ -2645,6 +2645,7 @@ def compile_flydsl_fused_compress_attn_ksplit_gfx1250(
 @lru_cache(maxsize=32)
 def compile_flydsl_fused_compress_attn_fp4_gfx1250(
     *,
+    device: torch.device,  # a launcher keeps the binary that it loaded on one GPU
     state_size: int,
     kv_state_slot_stride: int,
     score_state_slot_stride: int,
@@ -2741,6 +2742,7 @@ def _launch_fp4(
         ((t.shape[0] - 1) * t.stride(0) + t.shape[1]) * 2 for t in (kv_in, score_in)
     ]
     launcher = compile_flydsl_fused_compress_attn_fp4_gfx1250(
+        device=kv_in.device,
         state_size=kv_state.shape[1],
         kv_state_slot_stride=kv_state.stride(0),
         score_state_slot_stride=score_state.stride(0),
