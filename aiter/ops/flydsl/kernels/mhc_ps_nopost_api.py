@@ -200,6 +200,13 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
         output = _buffer_view(layer_input, fx.Uint32, (MAX_CAPTURED_ROWS, HIDDEN // 2), (HIDDEN // 2, 1))
         quant = _buffer_view(quant_out, fx.Uint32, (MAX_CAPTURED_ROWS, HIDDEN // 4), (HIDDEN // 4, 1))
         scales = _buffer_view(quant_scale, fx.Uint8, (MAX_CAPTURED_ROWS, HIDDEN // 32), (HIDDEN // 32, 1))
+        if const_expr(specialized_rows in (1024, 3072)):
+            # A separate view avoids indexed-store SSA capture in the loop.
+            # CDNA5 ISA 9.4.1 drops non-owner stores at the first invalid byte.
+            scale_view = _raw_view(quant_scale, fx.Uint8,
+                (MAX_CAPTURED_ROWS, HIDDEN // 32), (HIDDEN // 32, 1))
+            bounded_scales = fx.Tensor(fx.rocdl.make_buffer_tensor(scale_view,
+                num_records_bytes=MAX_CAPTURED_ROWS * (HIDDEN // 32)))
         partials = _buffer_view(partials, fx.Float32, (SPLITS * MAX_CAPTURED_ROWS * 33,), (1,))
         scratch_rows = rows
         thread = fx.thread_idx.x
@@ -423,10 +430,25 @@ def build_mhc_ps_nopost_api(device, width=HIDDEN, repeats=20, max_clusters=16, s
                     exponent = fx.min(fx.max(bits + 8388607 >> 23, fx.Int32(1)), fx.Int32(254))
                     fx.add_offset(fx.get_iter(quant), offset // 4).store(_packed_mxfp8(rounded, exponent).bitcast(fx.Uint32))
                     scale_results.append((row_local, column, exponent))
-                if thread % 4 == 0:
+                if const_expr(specialized_rows in (1024, 3072)):
+                    # Publish scales after each complete quant chunk, as main.
                     for phase in range_constexpr(5):
                         scale_row, scale_column, scale_exponent = scale_results[phase]
-                        scales[token0 + scale_row, (split * SPLIT_K + scale_column) // 32] = scale_exponent.to(fx.Uint8)
+                        scale_offset = (token0 + scale_row) * (HIDDEN // 32) + (split * SPLIT_K + scale_column) // 32
+                        scale_offset = (thread % 4 == 0).select(scale_offset,
+                            fx.Int32(MAX_CAPTURED_ROWS * (HIDDEN // 32)))
+                        fx.add_offset(fx.get_iter(bounded_scales), scale_offset).store(scale_exponent.to(fx.Uint8))
+                else:
+                    if thread % 4 == 0:
+                        for phase in range_constexpr(5):
+                            scale_row, scale_column, scale_exponent = scale_results[phase]
+                            scales[token0 + scale_row, (split * SPLIT_K + scale_column) // 32] = scale_exponent.to(fx.Uint8)
+                if const_expr(specialized_rows in (1024, 3072)):
+                    # LLVM sched.barrier(mask=0) prevents instruction motion
+                    # across this chunk. R163 N1024 uses 749 VGPR vs R131's
+                    # 630, without spill. Keep the full five-scale group live
+                    # only until publication; this hint adds no hardware wait.
+                    fx.rocdl.sched_barrier(0)
             # Every wave has completed norm/quant's residual LDS reads.
             # Join before any TDM can reuse that same arena (CDNA5
             # ISA 10.11.1). Gates use registers and disjoint outputs.
