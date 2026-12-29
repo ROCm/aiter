@@ -49,9 +49,15 @@ echo "Prebuilding kernels with GPU_ARCHS: ${GPU_ARCHS}, PREBUILD_KERNELS: ${AITE
 export PREBUILD_KERNELS="${AITER_CI_PREBUILD_KERNELS}"
 export MAX_JOBS="${AITER_PREBUILD_MAX_JOBS}"
 export GPU_ARCHS="${GPU_ARCHS}"
+# Only the actual compile runs under the cache wrapper. Keep input hashing,
+# dependency installation and main wheel reuse on the usual hipcc path.
+launcher=()
+if [[ "${1:-}" == cached && "$PREBUILD_KERNELS" == 1 ]]; then
+  launcher=(bash .github/scripts/aiter_hip_cache.sh build)
+fi
 prebuild_start=$(date +%s)
 set +e
-python setup.py bdist_wheel 2>&1 | tee .aiter-prebuild.log
+"${launcher[@]}" python setup.py bdist_wheel 2>&1 | tee .aiter-prebuild.log
 build_status=${PIPESTATUS[0]}
 set -e
 prebuild_end=$(date +%s)
