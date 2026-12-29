@@ -133,6 +133,134 @@ def test_qsa_verification_is_causal_and_matches_individual_queries(k, start):
         )
 
 
+def _assert_groups_are_reference_topk(groups, scores, visible, label):
+    """Each row's `[block_topk]` ids are the top-k of its FP32 reference scores:
+    exactly `min(block_topk, visible)` distinct groups, none below the k-th."""
+    block_topk = groups.shape[1]
+    for row in range(groups.shape[0]):
+        row_visible = int(visible[row])
+        keep = min(block_topk, row_visible)
+        selected = groups[row][groups[row] >= 0]
+        assert selected.numel() == keep, (label, row, selected.numel(), keep)
+        assert selected.unique().numel() == keep, (label, row)
+        row_scores = scores[row, :row_visible]
+        threshold = row_scores.topk(keep).values[-1]
+        assert (
+            row_scores[selected.long()] >= threshold - 1e-3 * threshold.abs()
+        ).all(), (label, row)
+
+
+@pytest.mark.parametrize("shards", [2, 4])
+def test_qsa_row_sharded_groups_match_reference(shards):
+    """A call over one row range selects what the FP32 reference ranks for those
+    rows, so ranks may score their own shard of a prefill batch. Shards stay
+    above 256 rows, so every call uses the same scorer as the whole batch."""
+    from aiter.ops.qsa import qsa_select_paged_groups
+
+    torch.manual_seed(7)
+    block, ratio, budget, start, rows = 16, 4, 2048, 2000, 1500
+    s = _make_paged_scenario(
+        rows,
+        256,
+        block,
+        ratio,
+        index_heads=4,
+        index_dim=128,
+        query_heads=8,
+        query_dim=128,
+        kv_heads=1,
+        start=start,
+    )
+    scores, visible = _reference(
+        s["index_q"],
+        s["compressed"],
+        s["tables"],
+        s["requests"],
+        s["positions"],
+        s["lengths"],
+    )
+
+    chunk = -(-rows // shards)
+    widths, selected_cols = set(), set()
+    for begin in range(0, rows, chunk):
+        local = slice(begin, min(begin + chunk, rows))
+        groups, width = qsa_select_paged_groups(
+            s["index_q"][local],
+            s["compressed"],
+            s["tables"],
+            s["requests"][local],
+            s["positions"][local],
+            s["lengths"],
+            budget,
+            ratio,
+            max_seq_len=start + rows,
+        )
+        widths.add(width)
+        selected_cols.add(groups.shape[1])
+        _assert_groups_are_reference_topk(
+            groups, scores[local], visible[local], f"shard@{begin}"
+        )
+    # Every rank must agree on the width it expands to, or the gathered rows
+    # cannot be concatenated.
+    assert len(widths) == 1
+    assert len(selected_cols) == 1
+    assert widths == {selected_cols.pop() * ratio + ratio - 1}
+
+
+@pytest.mark.parametrize("rows", [1100, 1500])
+def test_qsa_multi_chunk_selection_matches_reference(rows):
+    """Scoring in several chunks must write each chunk at its own row offset.
+
+    The workspace default puts both batches in a single chunk, so nonzero row
+    offsets and a partial final chunk are only reachable with a small
+    `logits_workspace_bytes`.
+    """
+    from aiter.ops.qsa import _selection_widths, qsa_select_paged_groups
+
+    torch.manual_seed(11)
+    block, ratio, budget, start, pages = 16, 4, 2048, 2000, 256
+    s = _make_paged_scenario(
+        rows,
+        pages,
+        block,
+        ratio,
+        index_heads=4,
+        index_dim=128,
+        query_heads=8,
+        query_dim=128,
+        kv_heads=1,
+        start=start,
+    )
+    # The scored width is bucketed to a power of two, so derive the budget from
+    # it rather than from the page table's raw column count.
+    scored_columns, _, _ = _selection_widths(
+        s["compressed"], s["tables"], budget, ratio, start + rows
+    )
+    # 400 rows per chunk: 1100 -> 400 + 400 + 300, 1500 -> 400 + 400 + 400 + 300.
+    groups, width = qsa_select_paged_groups(
+        s["index_q"],
+        s["compressed"],
+        s["tables"],
+        s["requests"],
+        s["positions"],
+        s["lengths"],
+        budget,
+        ratio,
+        max_seq_len=start + rows,
+        logits_workspace_bytes=400 * scored_columns * 4,
+    )
+    scores, visible = _reference(
+        s["index_q"],
+        s["compressed"],
+        s["tables"],
+        s["requests"],
+        s["positions"],
+        s["lengths"],
+    )
+    _assert_groups_are_reference_topk(groups, scores, visible, "chunked")
+    assert width == groups.shape[1] * ratio + ratio - 1
+
+
 @pytest.mark.parametrize("rows", [512, 1024])
 def test_qsa_mfma_scorer_matches_vector_path(rows):
     """The MFMA scorer (rows > 256) must match the vector-path scorer row for row."""
