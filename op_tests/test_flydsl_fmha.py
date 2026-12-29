@@ -1531,16 +1531,46 @@ def test_flydsl_fmha_gfx11_packed_kv_cross():
 
 
 @_gfx11_only
-def test_flydsl_fmha_gfx11_head_interleaved_is_copied():
-    """[B, S, H, 3, D] views (heads 3*D apart) are copied first, with a warning."""
+def test_flydsl_fmha_gfx11_head_interleaved():
+    """Read [B,S,H,3,D] in place on gfx1151. Other gfx11 targets copy."""
     g = torch.Generator(device="cuda").manual_seed(0)
     qkv = torch.randn(
         2, 500, 4, 3, 64, generator=g, dtype=torch.bfloat16, device="cuda"
     )
     q, k, v = qkv.unbind(3)
-    with pytest.warns(UserWarning, match="materializes"):
-        out = flydsl_flash_attn_func(q, k, v)
-    _check_gfx11(out, q, k, v, False, 1.0 / 8.0)
+    if get_gfx_runtime() == "gfx1151":
+        # Same token strides as [B,S,3,H,D]. Alternate the two in one
+        # process to catch missing head strides in the compiled kernel key.
+        packed = qkv.view(2, 500, 3, 4, 64).unbind(2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            for xs in (packed, (q, k, v), (q, packed[1], v), packed):
+                out = flydsl_flash_attn_func(*xs)
+                _check_gfx11(out, *xs, False, 1.0 / 8.0)
+    else:
+        with pytest.warns(UserWarning, match="materializes"):
+            out = flydsl_flash_attn_func(q, k, v)
+        _check_gfx11(out, q, k, v, False, 1.0 / 8.0)
+
+
+@_gfx11_only
+def test_flydsl_fmha_gfx11_interleaved_kv_strides():
+    """Full tiles with different K/V head strides and grouped query heads."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("direct head-interleaved inputs require gfx1151")
+    g = torch.Generator(device="cuda").manual_seed(1)
+    kw = dict(generator=g, device="cuda", dtype=torch.float16)
+    q = torch.randn(2, 256, 8, 72, **kw)
+    k = torch.randn(2, 256, 2, 72, **kw)
+    v = torch.randn(2, 256, 2, 2, 72, **kw)[:, :, :, 1]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        out, lse = flydsl_flash_attn_func(q, k, v, causal=True, return_lse=True)
+    _check_gfx11(
+        out, q, k.repeat_interleave(4, 2), v.repeat_interleave(4, 2),
+        True, 1.0 / math.sqrt(72),
+    )
+    _check_lse_gfx11(lse, q, k, True, 1.0 / math.sqrt(72))
 
 
 @_gfx11_only

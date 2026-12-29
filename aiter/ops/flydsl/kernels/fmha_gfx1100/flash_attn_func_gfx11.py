@@ -80,6 +80,7 @@ def build_flash_attn_func_module_gfx11(
     v_token_stride=None,
     num_kv_heads=None,
     return_lse=False,
+    head_strides=None,
 ):
     """Build the gfx11 Flash Attention forward kernel.
 
@@ -99,8 +100,12 @@ def build_flash_attn_func_module_gfx11(
         q_token_stride, k_token_stride, v_token_stride: elements between
             consecutive tokens of Q / K / V (``None`` = plain BSHD: ``num_heads *
             head_dim`` for Q, ``num_kv_heads * head_dim`` for K / V). Larger values read views of a packed tensor such as
-            ``[B, S, 3, H, D]`` in place; heads must stay ``head_dim`` apart.
+            ``[B, S, 3, H, D]`` in place.
+            A stride of D with multiple heads selects dense BHSD storage.
             O is always plain BSHD.
+        head_strides: optional Q, K and V head strides in elements for
+            token-major inputs such as ``[B, S, H, 3, D]``. Defaults to D.
+            Dense BHSD uses D here and derives head offsets from sequence length.
         num_kv_heads: K / V heads (``None`` = ``num_heads``). Fewer than
             ``num_heads`` is GQA / MQA: query head ``h`` reads K / V head
             ``h // (num_heads // num_kv_heads)``; ``num_heads`` must be a multiple.
@@ -145,12 +150,20 @@ def build_flash_attn_func_module_gfx11(
     TOK_Q = TOK if q_token_stride is None else int(q_token_stride)
     TOK_K = TOK_KV if k_token_stride is None else int(k_token_stride)
     TOK_V = TOK_KV if v_token_stride is None else int(v_token_stride)
-    for name, s, row in (("q", TOK_Q, TOK), ("k", TOK_K, TOK_KV), ("v", TOK_V, TOK_KV)):
-        # 128-bit loads need every row start 16-byte aligned.
-        if s < row or s % 8 != 0:
-            raise ValueError(
-                f"{name}_token_stride must be a multiple of 8 and >= {row}, got {s}"
-            )
+    HQ, HK, HV = (D, D, D) if head_strides is None else head_strides
+
+    def input_span(name, heads, tok, stride):
+        # Last element addressed in a token, relative to this view's base.
+        span = (heads - 1) * stride + D
+        if stride < D or stride % 8 or tok % 8:
+            raise ValueError(f"invalid {name} strides: token={tok}, head={stride}")
+        if tok < span and not (tok == D and stride == D):
+            raise ValueError(f"{name}_token_stride={tok} is smaller than {span}")
+        return span
+
+    Q_SPAN = input_span("q", H, TOK_Q, HQ)
+    K_SPAN = input_span("k", HKV, TOK_K, HK)
+    V_SPAN = input_span("v", HKV, TOK_V, HV)
     is_bf16 = dtype_str == "bf16"
     elem = fx.BFloat16 if is_bf16 else fx.Float16
 
@@ -265,7 +278,7 @@ def build_flash_attn_func_module_gfx11(
             # kernel relies on OOB loads returning 0 (rows past seq_q / seq_kv)
             # and OOB stores being dropped. With a token stride above H*D (packed
             # views) the bytes between rows belong to other tensors and are never
-            # addressed. row: elements of one token row (H*D for Q / O, HKV*D for K / V).
+            # addressed. row includes gaps between heads, excluding trailing padding.
             slice_bytes = (fx.Int64(seqlen) * tok - (tok - row)) * 2
             base = buf_base_i64(ptr) + fx.Int64(bat) * fx.Int64(bstride) * 2
             return ptr_buf_tensor(
@@ -276,26 +289,43 @@ def build_flash_attn_func_module_gfx11(
                 num_records_bytes=slice_bytes,
             )
 
-        q_buf = batch_buf(Q, seq_q, TOK_Q, TOK, q_bstride)
-        k_buf = batch_buf(K, seq_kv, TOK_K, TOK_KV, k_bstride)
-        v_buf = batch_buf(V, seq_kv, TOK_V, TOK_KV, v_bstride)
+        kv_head = head // GROUP if GROUP > 1 else head
+        # For dense BHSD, scope each descriptor to one head. Padded tile
+        # loads past its last token must not read into the next head.
+        def input_buf(ptr, seqlen, tok, row, bstride, h):
+            if const_expr(tok == D and row > D):
+                base = buf_base_i64(ptr) + (
+                    fx.Int64(bat) * fx.Int64(bstride)
+                    + fx.Int64(h) * fx.Int64(seqlen) * D
+                ) * 2
+                return ptr_buf_tensor(
+                    base, elem=elem, unit_elems=8, unit_stride=1,
+                    num_records_bytes=fx.Int64(seqlen) * D * 2,
+                )
+            return batch_buf(ptr, seqlen, tok, row, bstride)
+
+        q_buf = input_buf(Q, seq_q, TOK_Q, Q_SPAN, q_bstride, head)
+        k_buf = input_buf(K, seq_kv, TOK_K, K_SPAN, k_bstride, kv_head)
+        v_buf = input_buf(V, seq_kv, TOK_V, V_SPAN, v_bstride, kv_head)
         o_buf = batch_buf(O, seq_q, TOK, TOK, seq_q * TOK)
 
         def g_load8(buf, off):
             return buf_copy_load(buf, off, elem=elem, unit_elems=8)
 
-        def tok_off(tok, stride=TOK):
-            return tok * stride + head * D
+        def tok_off(tok, stride=TOK, head_stride=D):
+            if const_expr(stride == D and TOK > D):
+                return tok * stride
+            return tok * stride + head * head_stride
 
-        kv_head = head // GROUP if GROUP > 1 else head  # GROUP is a Python int
-
-        def kv_off(tok, stride):
-            return tok * stride + kv_head * D
+        def kv_off(tok, stride, head_stride):
+            if const_expr(stride == D and TOK_KV > D):
+                return tok * stride
+            return tok * stride + kv_head * head_stride
 
         # ---- Q -> VGPRs as WMMA B operands (zero past seq_q / past head_dim) ----
         zero_e8 = Vec.filled(8, 0.0, elem)
         q_row = qblk * BLOCK_M + wave * 16 + l16
-        q_base = tok_off(q_row, TOK_Q)
+        q_base = tok_off(q_row, TOK_Q, HQ)
         q_vecs = []
         for c in range_constexpr(ND):
             lo = zero_e8
@@ -333,7 +363,7 @@ def build_flash_attn_func_module_gfx11(
                 chunk = k_chunk(i)
                 row = chunk // DBLKS
                 kregs.append(
-                    g_load8(k_buf, kv_off(key0 + row, TOK_K) + (chunk % DBLKS) * 8)
+                    g_load8(k_buf, kv_off(key0 + row, TOK_K, HK) + (chunk % DBLKS) * 8)
                 )
             vregs = []
             for i in range_constexpr(V_PER_THR):
@@ -342,7 +372,7 @@ def build_flash_attn_func_module_gfx11(
                 d0 = (blk % DBLKS) * 8
                 vregs.append(
                     [
-                        g_load8(v_buf, kv_off(kb0 + r, TOK_V) + d0)
+                        g_load8(v_buf, kv_off(kb0 + r, TOK_V, HV) + d0)
                         for r in range_constexpr(vt_rows)
                     ]
                 )
@@ -633,9 +663,9 @@ def build_flash_attn_func_module_gfx11(
             batch_size,
             seq_q,
             seq_kv,
-            seq_q * TOK_Q if q_batch_stride is None else q_batch_stride,
-            seq_kv * TOK_K if k_batch_stride is None else k_batch_stride,
-            seq_kv * TOK_V if v_batch_stride is None else v_batch_stride,
+            seq_q * max(TOK, TOK_Q) if q_batch_stride is None else q_batch_stride,
+            seq_kv * max(TOK_KV, TOK_K) if k_batch_stride is None else k_batch_stride,
+            seq_kv * max(TOK_KV, TOK_V) if v_batch_stride is None else v_batch_stride,
             fx.Stream(None) if stream is None else stream,
         )
 
