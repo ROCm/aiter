@@ -7,7 +7,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.test_common import benchmark, checkAllclose, perftest, run_perftest
 
 # torch.set_printoptions(threshold=torch.inf)
@@ -1185,8 +1185,12 @@ if "fused_qk" in args.case:
     df_md = df.to_markdown(index=False)
     aiter.logger.info("fused_rope_concat_and_cache_mla summary (markdown):\n%s", df_md)
 
-if "gemm_load" in args.case and get_gfx_runtime() == "gfx950":
-    # Only gfx950 has this problem. Two kernels had it: the prefill kernel (more
-    # than one KV head) and the older decode kernel (one KV head, fp32 input).
-    for num_kv_heads, dtype in ((8, torch.bfloat16), (1, torch.float32)):
-        check_rope_under_gemm_load(4096, 16, num_kv_heads, dtype, args.device)
+if "gemm_load" in args.case:
+    gfx = get_gfx_runtime_for_device(args.device)
+    if gfx == "gfx950":
+        # Two kernels had the problem: the prefill kernel (more than one KV head)
+        # and the older decode kernel (one KV head, fp32 input).
+        for num_kv_heads, dtype in ((8, torch.bfloat16), (1, torch.float32)):
+            check_rope_under_gemm_load(4096, 16, num_kv_heads, dtype, args.device)
+    else:
+        aiter.logger.info("gemm_load: skipped on %s, only gfx950 has the problem", gfx)
