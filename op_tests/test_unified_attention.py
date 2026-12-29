@@ -437,6 +437,98 @@ def test_flydsl_paths(dtype, kind):
     return ret
 
 
+# D64 kernels: balanced (uniform 8-token queries, full window) and extend. They take only
+# vectorized KV, causal attention and bf16 output. Explicit segments go to extend; None is
+# the shipped rule. Fields:
+# (route, hkv, page, q_descale tensor, query_lens, kv_lens, window, segments).
+_D64_FULL, _D64_WINDOW = (-1, -1), (2047, 0)
+_D64_RAGGED = ([93, 17, 41, 9], [2000, 300, 129, 9])
+_D64_RAGGED_LONG = ([93, 17, 41, 9], [5000, 2100, 3000, 70])
+_D64_Q8_LONG = ([8] * 4, [5000, 2100, 3000, 70])
+# At most 16 sequences and max K >= 16384: the main kernel plans its own work.
+_D64_Q8_INLINE = ([8] * 4, [16500, 300, 8, 4000])
+_D64_Q8_PLAN = ([8] * 17, [5000, *range(8, 2008, 125)])
+D64_CASES = {
+    "balanced_inline": ("balanced", 4, 64, True, *_D64_Q8_INLINE, _D64_FULL, None),
+    "balanced_plan": ("balanced", 2, 16, False, *_D64_Q8_PLAN, _D64_FULL, None),
+    "extend_seg1": ("extend", 2, 64, True, *_D64_RAGGED, _D64_FULL, 1),
+    "extend_seg4": ("extend", 4, 16, False, *_D64_RAGGED, _D64_FULL, 4),
+    "extend_auto": ("extend", 2, 16, True, *_D64_RAGGED, _D64_FULL, None),
+    "extend_window_seg1": ("extend", 4, 64, True, *_D64_RAGGED_LONG, _D64_WINDOW, 1),
+    # Uniform 8-token queries launch extend's exact grid.
+    "extend_window_q8": ("extend", 2, 16, False, *_D64_Q8_LONG, _D64_WINDOW, None),
+}
+
+
+@contextmanager
+def spy_d64():
+    """Count calls into the D64 routes and the kernel launchers they import."""
+    from aiter.ops.flydsl.kernels import (
+        fp8_extend_muse,
+        muse_balanced_verify,
+        muse_extend_reduce,
+    )
+
+    kernels = _kernels()
+    with ExitStack() as stack:
+        yield {
+            name: stack.enter_context(
+                mock.patch.object(module, attr, wraps=getattr(module, attr))
+            )
+            for name, module, attr in (
+                ("balanced", kernels, "_route_muse_balanced"),
+                ("extend", kernels, "_route_muse_fp8_extend"),
+                ("balanced_plan", muse_balanced_verify, "balanced_plan"),
+                ("balanced_main", muse_balanced_verify, "balanced_main"),
+                ("balanced_reduce", muse_balanced_verify, "balanced_reduce"),
+                ("extend_main", fp8_extend_muse, "fp8_extend_attention"),
+                ("extend_reduce", muse_extend_reduce, "muse_extend_reduce"),
+            )
+        }
+
+
+@benchmark()
+def test_d64(dtype, kind):
+    route, hkv, page, has_qd, query_lens, kv_lens, window, segments = D64_CASES[kind]
+    case = make_case(
+        query_lens, kv_lens, dtype, True, group=8, page=page, head=64, hkv=hkv
+    )
+    if not has_qd:
+        # Requantize at unit scale: dropping the descale alone would inflate the
+        # logits and turn the softmax into an argmax.
+        case["q"] = (case["q"].float() * case["q_descale"]).to(case["q"].dtype)
+        case["q_descale"] = None
+    case["window_size"] = window
+    want = reference(case, query_lens, kv_lens)
+    apply_layout(case, "vectorized")
+    call = partial(ua.unified_attention, **case, segments=segments, backend="flydsl")
+    with spy_backends() as backends, spy_d64() as spies:
+        ret = measure({"flydsl": call}, case, want, query_lens, kv_lens)
+    splits = 1
+    if route == "balanced":
+        expected = {"balanced", "balanced_main", "balanced_reduce"}
+        if kind == "balanced_plan":
+            expected.add("balanced_plan")
+    else:
+        expected = {"extend", "extend_main"}
+        if spies["extend_main"].called:
+            splits = spies["extend_main"].call_args.kwargs["segments"]
+        assert segments in (None, splits), f"{kind}: ran {splits} segments"
+        if splits > 1:
+            expected.add("extend_reduce")
+    ran = called(spies) | called(backends)
+    assert ran == expected, f"{kind}: ran {ran}, expected {expected}"
+    # Short KV rows have the largest outputs and set measure()'s batch-wide bound, which
+    # would hide a wrong long row. Bound each sequence by its own maximum too.
+    for i, (w, g) in enumerate(
+        zip(want.split(query_lens), case["out"].split(query_lens))
+    ):
+        atol = FP8_REL_ERR[dtype] * w.abs().max().item()
+        compare(w, g, atol, f"{kind} sequence {i}")
+    ret["splits"] = splits
+    return ret
+
+
 # 16- and 32-token pages (vLLM ROCM_AITER_FA's cache) run on the packed body only,
 # so these cases use group 8; 64 is the same body's control. Causal batches are
 # uniform in query length; KV tails end mid-page. The
@@ -2275,6 +2367,12 @@ def main():
             "flydsl paths",
             test_flydsl_paths,
             itertools.product(args.dtype, list(FLYDSL_PATH_CASES)),
+        ),
+        # The D64 kernels write bf16 only.
+        (
+            "d64",
+            test_d64,
+            [(d, k) for d in args.dtype if d == dtypes.bf16 for k in D64_CASES],
         ),
         # The last of 2**31 / (page * HKV * D) + 1 pages starts at byte offset 2**31;
         # vLLM's per-layer pools are larger still.
