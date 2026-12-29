@@ -26,6 +26,27 @@ _LOGGER = AiterTritonLogger()
 _GLUON_SUPPORTED_ARCHS = ("gfx950",)
 
 
+def _get_scale_stride(scale: torch.Tensor, expected_len: int, name: str) -> int:
+    """Validate scale element count and return its 1D element stride without copying."""
+    numel = scale.numel()
+    if numel == 1:
+        return 0
+    if numel != expected_len:
+        raise ValueError(
+            f"{name} must have 1 or {expected_len} elements, "
+            f"got shape {tuple(scale.shape)} ({numel} elements)."
+        )
+    non_unit_dims = [dim for dim, size in enumerate(scale.shape) if size > 1]
+    if len(non_unit_dims) == 1:
+        return scale.stride(non_unit_dims[0])
+    if scale.is_contiguous():
+        return 1
+    raise ValueError(
+        f"{name} with shape {tuple(scale.shape)} and strides {tuple(scale.stride())} "
+        "cannot be represented with a single 1D stride."
+    )
+
+
 def gemm_a8w8(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -40,13 +61,14 @@ def gemm_a8w8(
 ):
     """
     Computes 8 bit matrix multiplication Y = (X @ W^T) * (x_scale * w_scale) with optional bias.
-    INT8 inputs are scaled back to higher precision using per-tensor scale factors.
+    INT8 or FP8 inputs are scaled back to higher precision using per-token/per-channel or
+    per-tensor scale factors.
 
     Args:
         x (torch.Tensor): Input matrix with shape (M, K).
         w (torch.Tensor): Weight matrix with shape (N, K), internally transposed.
-        x_scale (torch.Tensor): Scale factor for x with shape (M, 1) or (M,).
-        w_scale (torch.Tensor): Scale factor for w with shape (1, N) or (N,).
+        x_scale (torch.Tensor): Scale factor for x with shape (M, 1), (M,), or scalar (1,)/(1, 1)/().
+        w_scale (torch.Tensor): Scale factor for w with shape (1, N), (N,), or scalar (1,)/(1, 1)/().
         bias (Optional[torch.Tensor]): Bias vector with shape (N,).
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
@@ -72,6 +94,9 @@ def gemm_a8w8(
 
     M, K = x.shape
     N, K = w.shape
+
+    stride_as = _get_scale_stride(x_scale, M, "x_scale")
+    stride_bs = _get_scale_stride(w_scale, N, "w_scale")
 
     w = w.T
 
@@ -132,6 +157,8 @@ def gemm_a8w8(
             w.stride(1),
             y.stride(0),
             y.stride(1),
+            stride_as,
+            stride_bs,
             bias is not None,
             NUM_XCDS=get_num_xcds(),
             NUM_WARPS=config["num_warps"],
@@ -173,6 +200,8 @@ def gemm_a8w8(
         0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
         y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
         y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
+        stride_as,
+        stride_bs,
         (bias is not None) and (config["NUM_KSPLIT"] == 1),
         **config,
         NUM_XCDS=get_num_xcds(),
@@ -232,10 +261,9 @@ def gemm_a8w8_preshuffle(
 
     Args:
         x (torch.Tensor): INT8/FP8 input matrix with shape (M, K).
-        w (torch.Tensor): INT8/FP8 weight matrix pre-shuffled to (N*16, K//16),
-            internally transposed.
-        x_scale (torch.Tensor): Scale factor for x with shape (M, 1) or (M,).
-        w_scale (torch.Tensor): Scale factor for w with shape (1, N) or (N,).
+        w (torch.Tensor): INT8/FP8 weight matrix pre-shuffled to (N//16, K*16).
+        x_scale (torch.Tensor): Scale factor for x with shape (M, 1), (M,), or scalar (1,)/(1, 1)/().
+        w_scale (torch.Tensor): Scale factor for w with shape (1, N), (N,), or scalar (1,)/(1, 1)/().
         bias (Optional[torch.Tensor]): Bias vector with shape (N,).
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
@@ -265,6 +293,9 @@ def gemm_a8w8_preshuffle(
 
     assert x.shape[1] == K, "Incompatible dimensions!!!"
     assert K % 32 == 0, "K must be a multiple of 32 for preshuffled weights"
+
+    stride_as = _get_scale_stride(x_scale, M, "x_scale")
+    stride_bs = _get_scale_stride(w_scale, N, "w_scale")
 
     assert backend in (
         "triton",
@@ -327,6 +358,8 @@ def gemm_a8w8_preshuffle(
             w.stride(1),
             y.stride(0),
             y.stride(1),
+            stride_as,
+            stride_bs,
             bias is not None,
             NUM_XCDS=get_num_xcds(),
             NUM_WARPS=config["num_warps"],
@@ -368,6 +401,8 @@ def gemm_a8w8_preshuffle(
         0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
         y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
         y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
+        stride_as,
+        stride_bs,
         (bias is not None) and (config["NUM_KSPLIT"] == 1),
         **config,
         NUM_XCDS=get_num_xcds(),
