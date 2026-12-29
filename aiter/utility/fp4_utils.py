@@ -446,7 +446,7 @@ def _dynamic_mxfp4_quant_kernel_asm_layout(
     qx = x * quant_scale
 
     # blockscale_e8m0
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
 
     # Convert quantized fp32 tensor to uint32 before converting to mxfp4 format
     # Note: MXFP4  S:1-bit, E:2-bit, M:1-bit
@@ -570,12 +570,20 @@ def dynamic_mxfp4_quant(
 
     Args:
         x: The input tensor, typically fp16 or bf16.
-        scaling_mode: The method to calculate MX block scaling.
-            - "even" (default): `even_round` in `quark.torch.quantization.utils`.
-            - etc.
+        scaling_mode: The method to calculate MX block scaling. Only "even"
+            (`even_round` in `quark.torch.quantization.utils`) is supported;
+            `aiter.ops.triton.quant.dynamic_mxfp4_quant` also has "ceil" and
+            "roundup".
     Returns:
         A tuple of (x_fp4, blockscale_e8m0).
+
+    Raises:
+        ValueError: If ``scaling_mode`` is not "even".
     """
+    if scaling_mode != "even":
+        raise ValueError(
+            f"fp4_utils.dynamic_mxfp4_quant supports scaling_mode='even' only, got {scaling_mode!r}"
+        )
     # Assume x is 2D-Tensor for now
     M, N = x.shape
 

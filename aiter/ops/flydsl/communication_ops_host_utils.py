@@ -53,10 +53,11 @@ def build_p2p_table(tensor, rank, world_size, device) -> torch.Tensor:
 #   needs_close                  True while memory awaits a collective close.
 
 
-def _vote(group, error):
+def _vote(group, error, action="set up the symmetric heap"):
     """Raise on every rank in *group* if any of them has an *error*.
 
-    The rank that failed raises its own error, the others a RuntimeError.
+    The rank that failed raises its own error, the others a RuntimeError that names
+    the ranks that failed to do *action*.
     """
     oks = [None] * dist.get_world_size(group=group)
     dist.all_gather_object(oks, error is None, group=group)
@@ -64,7 +65,7 @@ def _vote(group, error):
         raise error
     if not all(oks):
         failed = [rank for rank, ok in enumerate(oks) if not ok]
-        raise RuntimeError(f"rank(s) {failed} failed to set up the symmetric heap")
+        raise RuntimeError(f"rank(s) {failed} failed to {action}")
 
 
 class MoriSymmetricHeap:
