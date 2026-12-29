@@ -52,7 +52,7 @@ S1F is unavailable, with no extra routing columns.
 Single-layer runs receive prepared local FP8 activations; input quantization
 is outside graph capture and timing. Chained multilayer runs include it because
 each layer's input depends on the preceding output.
-This path requires fused scatter. W1 uses GGUU for 32x32 and GUGU for 1x32.
+This path requires fused scatter. W1 uses 32G/32U for 32x32 and GUGU for 1x32.
 
 ``-tpr`` accepts one count for all ranks or one count per rank, e.g.
 ``-tpr 64 128 256 512`` on EP4. Every rank allocates the same maximum capacity
@@ -135,7 +135,7 @@ Local FP8 shared experts (DSV4.1 Flash EP4, one layer):
       --acc_verify 1 --profile_table 0
     # Use --fp8_shared_experts 2 to check multiple shared FFNs, and -tpr 65
     # to cover a partial M tile. Set the count to 0 for the routed baseline.
-    # Use --fp8_shared_scale 1x32 for GUGU or 32x32 for GGUU.
+    # Use --fp8_shared_scale 1x32 for GUGU or 32x32 for 32G/32U.
     # Set AITER_MEGA_S1F=0 to verify the internal standalone A8W8 fallback.
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
@@ -370,14 +370,6 @@ def _mxfp4_dequant(w_qt, w_scale, orig_shape):
     sf = fp4_utils.e8m0_to_f32(w_scale).view(orig_shape[0], orig_shape[1], -1)
     sf = sf.unsqueeze(-1).expand(-1, -1, -1, 32).reshape(*orig_shape)
     return (wf * sf).to(torch.float32)
-
-
-def _gguu_to_gugu_rows(t):
-    """`(E, 2*I, ...)` GGUU [g..,u..] -> GUGU [g0,u0,g1,u1,...]."""
-    _E, two_inter = t.shape[:2]
-    inter = two_inter // 2
-    g, u = t[:, :inter], t[:, inter:]
-    return torch.stack([g, u], dim=2).flatten(1, 2).contiguous()
 
 
 def raw_quant_weights(w1, w2):
@@ -1077,19 +1069,15 @@ class DeviceMoEPipeline:
         self.comm.barrier()
 
     def _pack_shared(self, x0, weights):
-        from aiter.ops.flydsl.shared_expert import SharedExperts
+        from aiter.ops.flydsl.shared_expert import SharedExperts, shuffle_shared_gate_up
 
         (w1, s1), (w2, s2) = weights
-        if s1.shape[1] == w1.shape[1]:
-            # Interleave rows only when each row owns its scales.
-            w1 = _gguu_to_gugu_rows(w1)
-            s1 = shuffle_scale_n32k4(s1, is_guinterleave=True, gate_up=True).view_as(s1)
+        if s2.shape[1] == w2.shape[1]:
             s2 = shuffle_scale_n32k4(s2).view_as(s2)
         return SharedExperts(
             torch.empty_like(x0, dtype=torch.float8_e4m3fn),
             torch.empty((self.ct, self.hdim // 32), dtype=torch.uint8, device=self.dev),
-            shuffle_weight(w1, layout=(16, 16)),
-            s1,
+            *shuffle_shared_gate_up(w1, s1),
             shuffle_weight(w2, layout=(16, 16)),
             s2,
         )
@@ -2482,7 +2470,7 @@ def _parse_args(argv=None):
         "--fp8_shared_scale",
         choices=["32x32", "1x32"],
         default="32x32",
-        help="FP8 shared W1 uses gate then up for 32x32, or interleaved rows "
+        help="FP8 shared W1 interleaves 32-row blocks for 32x32, or single rows "
         "for 1x32 (n32k4 scales)",
     )
     p.add_argument(

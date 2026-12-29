@@ -16,6 +16,11 @@ from aiter.ops.flydsl.moe_common import (
     get_flydsl_activation_name,
 )
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+from aiter.ops.shuffle import (
+    interleave_gate_up_rows,
+    shuffle_scale_n32k4,
+    shuffle_weight,
+)
 
 from .kernels.gemm_common_gfx1250 import (
     select_shared_spec,
@@ -46,15 +51,28 @@ def _gate_up_activation(activation: ActivationType, limit: float):
     return act, limit or (7.0 if act == "swiglu" else float("inf"))
 
 
+def shuffle_shared_gate_up(w1: torch.Tensor, scale: torch.Tensor):
+    """Pack [E,2I,H] gate-then-up weights and raw E8M0 scales for SharedExperts."""
+    # Move each scale row with all the weight rows it covers.
+    rows = 1 if scale.shape[1] == w1.shape[1] else 32
+    w1 = interleave_gate_up_rows(w1.unflatten(1, (-1, rows))).flatten(1, 2)
+    scale = interleave_gate_up_rows(scale.view(torch.uint8))
+    if rows == 1:
+        scale = shuffle_scale_n32k4(scale).view_as(scale)
+    return shuffle_weight(w1, layout=(16, 16)), scale
+
+
 class SharedExperts:
     """Local shared FFNs with caller-owned MXFP8 inputs.
 
     ``x`` is [M,H], ``x_scale`` [M,H/32], in original local token order.
     They bypass dispatch entirely; every shared expert reads the same input.
     W1 [E,2I,H] and W2 [E,H,I] use ``shuffle_weight(..., layout=(16,16))``.
+    Use ``shuffle_shared_gate_up`` to pack W1 and its scales together.
     For a weight [E,N,K], the E8M0 scale shape determines its layout.
 
-    * [E,N/32,K/32] is row-major 32x32. W1 stores gate then up (GGUU).
+    * [E,N/32,K/32] is row-major 32x32. W1 interleaves 32G/32U blocks
+      and the corresponding gate/up scale rows.
     * [E,N,K/32] is n32k4-packed 1x32. W1 interleaves gate/up rows (GUGU)
       before shuffling, with the same row order for its scales.
 

@@ -67,6 +67,7 @@ def build_shared_projection(
         b_scale_32x32=scale_rows == 32,
         k_tail=bool(k % tk),
         fuse_quant_out=gate_up,
+        gu_interleaved=gate_up,
         fuse_act_mul=gate_up,
         activation=activation,
         inline_task=True,

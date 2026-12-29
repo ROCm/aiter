@@ -485,16 +485,12 @@ def _check_shared_gate_up(scale_rows):
     down = torch.nn.functional.one_hot(cols, inter).expand(2, -1, -1).to(dtypes.fp8)
     ds = scales((2, h // scale_rows, inter // 32))
 
-    def pack(scale):
-        return shuffle_scale_n32k4(scale).view_as(scale) if scale_rows == 1 else scale
-
     inputs = (
         x,
         xs,
-        shuffle_weight(w, layout=(16, 16)),
-        pack(ws),
+        *shared_expert.shuffle_shared_gate_up(w, ws),
         shuffle_weight(down, layout=(16, 16)),
-        pack(ds),
+        shuffle_scale_n32k4(ds).view_as(ds) if scale_rows == 1 else ds,
     )
     shared = shared_expert.SharedExperts(*inputs)
     # Only row-major scales support a partial K tile at I=384.
@@ -526,10 +522,7 @@ def _check_shared_gate_up(scale_rows):
         ).repeat_interleave(32, -1)
 
     pairs = (a @ dequant(w, ws).transpose(-1, -2)).bfloat16().float()
-    if scale_rows == 1:
-        gate, up = pairs[..., ::2], pairs[..., 1::2]
-    else:
-        gate, up = pairs.chunk(2, dim=-1)
+    gate, up = pairs.chunk(2, dim=-1)
     beta, linear = 3.0, 5.0
     for act, name, limit in (
         (ActivationType.Silu, "silu", None),

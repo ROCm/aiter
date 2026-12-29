@@ -83,6 +83,7 @@ def build_gemm_a8w8_task(
     inline_task=False,
     c_cache_modifier=0,
     lds_base=None,
+    gu_interleaved: Constexpr[bool] = False,
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
     activation: Constexpr[str] = "silu_and_mul",
@@ -108,9 +109,9 @@ def build_gemm_a8w8_task(
         raise ValueError(
             "[FlyDSL gfx1250] fuse_quant_out needs batched or gate_up, mxfp8_32, split_k==1"
         )
-    # GGUU: gather matching 32-row blocks without changing their shared scale.
-    # GUGU: load consecutive rows and pair adjacent elements in the epilogue.
-    gather_gu = fuse_act_mul and b_scale_32x32
+    # Shared W1 already pairs 32G/32U blocks. Plain GGUU needs a gather into LDS.
+    block_gu = fuse_act_mul and b_scale_32x32
+    gather_gu = block_gu and not gu_interleaved
     _act_limit_f32, act_clamp = (
         _validate_act_limit(act_limit) if fuse_act_mul else (np.float32(0.0), False)
     )
@@ -1366,7 +1367,7 @@ def build_gemm_a8w8_task(
             def _act(lo, hi):
                 lo = lo.to(out_cls).to(fx.Float32)
                 hi = hi.to(out_cls).to(fx.Float32)
-                if const_expr(gather_gu):
+                if const_expr(block_gu):
                     gates = [lo[t] for t in range_constexpr(8)]
                     ups = [hi[t] for t in range_constexpr(8)]
                 else:
@@ -1387,7 +1388,7 @@ def build_gemm_a8w8_task(
                 return Vec.from_elements(values, fx.Float32)
 
             if const_expr(acc_act_mul):
-                pairs = ((0, 2), (1, 3)) if gather_gu else ((0, 1), (2, 3))
+                pairs = ((0, 2), (1, 3)) if block_gu else ((0, 1), (2, 3))
                 for wm in range_constexpr(wmma_m_rep):
                     row_rel = wmb + wm * 16 + lane16
                     for blk in range_constexpr(wmma_n_rep // 4):
@@ -1408,7 +1409,7 @@ def build_gemm_a8w8_task(
                             s8_off=S8_OFF,
                             gn=GN,
                             wave=WAVE,
-                            interleaved=not gather_gu,
+                            interleaved=not block_gu,
                         )
                 _hand_lds_to_tdm()
                 emit_mxfp8_scale_rows_store(
@@ -1445,7 +1446,7 @@ def build_gemm_a8w8_task(
                     )
                 TOT_G = tile_m * GN
                 G_STEP = block // 4
-                lane_cols, pair_stride = (8, 32) if gather_gu else (16, 8)
+                lane_cols, pair_stride = (8, 32) if block_gu else (16, 8)
                 sub = tid & 3
                 g0 = tid >> 2
                 for gi in range_constexpr((TOT_G + G_STEP - 1) // G_STEP):
@@ -1684,6 +1685,7 @@ def _launch_gemm_a8w8(
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
+    gu_interleaved: Constexpr[bool] = False,
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
     activation: Constexpr[str] = "silu_and_mul",
@@ -1713,6 +1715,7 @@ def _launch_gemm_a8w8(
         fuse_quant_out=fuse_quant_out,
         k_pipe=k_pipe,
         b_nt=b_nt,
+        gu_interleaved=gu_interleaved,
         fuse_act_mul=fuse_act_mul,
         act_limit=act_limit,
         activation=activation,
@@ -1761,6 +1764,7 @@ _launch_gemm_a8w8.compile_hints["llvm_options"] = {
 
 launch_gemm_a8w8 = bind_jit_args(
     _launch_gemm_a8w8,
+    gu_interleaved=False,
     activation="silu_and_mul",
     swiglu_limit=0.0,
     situ_beta=0.0,
@@ -1779,6 +1783,7 @@ launch_shared_gate_up = bind_jit_args(
     fuse_quant_out=True,
     k_pipe=0,
     b_nt=False,
+    gu_interleaved=True,
     fuse_act_mul=True,
     act_limit=0.0,
 )

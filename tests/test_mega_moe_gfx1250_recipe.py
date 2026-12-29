@@ -1009,8 +1009,9 @@ def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
     assert MM.MegaMoEGfx1250.m_tile(moe) == 64
 
 
+@pytest.mark.parametrize("down_rows", [1, 32])
 @pytest.mark.parametrize("rows", [1, 32])
-def test_shared_checkpoint_packing_preserves_scale_groups(monkeypatch, rows):
+def test_shared_checkpoint_packing_preserves_scale_groups(monkeypatch, rows, down_rows):
     from unittest.mock import patch
 
     with patch.dict("os.environ"):
@@ -1020,21 +1021,28 @@ def test_shared_checkpoint_packing_preserves_scale_groups(monkeypatch, rows):
     pipeline.ct, pipeline.hdim, pipeline.dev = 1, 256, "cpu"
     fp8 = torch.float8_e4m3fn
     w1 = torch.randint(-8, 9, (1, 512, 256)).to(fp8)
-    w2 = torch.ones(1, 256, 256).to(fp8)
+    w2 = torch.randint(-8, 9, (1, 256, 256)).to(fp8)
     s1 = torch.randint(120, 128, (1, 512 // rows, 8), dtype=torch.uint8)
-    s2 = torch.ones(1, 256 // rows, 8, dtype=torch.uint8)
+    s2 = torch.randint(120, 128, (1, 256 // down_rows, 8), dtype=torch.uint8)
     monkeypatch.setattr(torch.Tensor, "is_cuda", True)
     shared = pipeline._pack_shared(torch.empty(1, 256), ((w1, s1), (w2, s2)))
-    assert shared.scale_rows == (rows, rows)
-    if rows == 32:
-        assert shared.w1_scale is s1 and shared.w2_scale is s2
-    else:
-        order = torch.arange(512).view(2, 256).t().flatten()
-        w1 = w1.index_select(1, order)
-        unpacked = shared.w1_scale.view(16, 2, 32, 4).transpose(1, 2).reshape_as(s1)
-        assert torch.equal(unpacked, s1.index_select(1, order))
-    expected = bench.shuffle_weight(w1, layout=(16, 16))
+    assert shared.scale_rows == (rows, down_rows)
+    order = torch.arange(512).view(2, -1, rows).transpose(0, 1).flatten()
+    scale_order = torch.arange(512 // rows).view(2, -1).t().flatten()
+
+    def unpack(scale, block_rows):
+        if block_rows == 32:
+            return scale
+        return scale.view(-1, 2, 32, 4).transpose(1, 2).reshape_as(scale)
+
+    assert torch.equal(unpack(shared.w1_scale, rows), s1.index_select(1, scale_order))
+    assert torch.equal(unpack(shared.w2_scale, down_rows), s2)
+    if down_rows == 32:
+        assert shared.w2_scale is s2
+    expected = bench.shuffle_weight(w1.index_select(1, order), layout=(16, 16))
     assert torch.equal(shared.w1.view(torch.uint8), expected.view(torch.uint8))
+    expected_down = bench.shuffle_weight(w2, layout=(16, 16))
+    assert torch.equal(shared.w2.view(torch.uint8), expected_down.view(torch.uint8))
 
 
 def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
