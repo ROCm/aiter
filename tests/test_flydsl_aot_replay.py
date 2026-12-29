@@ -1579,14 +1579,17 @@ def test_fmha_forward_requests_the_runtime_entries(arch, cu, monkeypatch):
 
 @pytest.mark.parametrize(
     "arch,cu,expected",
-    [("gfx942", 80, (36, 20)), ("gfx942", 304, (36, 24)), ("gfx950", 256, (33, 22))],
+    [("gfx942", 80, (38, 20)), ("gfx942", 304, (38, 24)), ("gfx950", 256, (33, 22))],
 )
 def test_fmha_model_suite(arch, cu, expected):
     from aiter.aot.flydsl import aot_cache, fmha
 
     args = SimpleNamespace(cu_num=cu, suite="models")
     jobs = [j for j in fmha.collect_jobs([], args) if j["gfx"] == arch]
-    assert [j["op"] for j in jobs] == ["varlen"] * 111 + ["prefill"] * 141
+    ops = ["varlen"] * 111 + ["prefill"] * 141
+    if arch == "gfx942":
+        ops += ["varlen"] * 2
+    assert [j["op"] for j in jobs] == ops
     assert sum(j["dtype"] == "fp8" for j in jobs) == 14
     assert sum(j.get("big_pool", False) for j in jobs) == 2
     assert max(j["k"] for j in jobs) == 1048576
@@ -1600,6 +1603,57 @@ def test_fmha_model_suite(arch, cu, expected):
     assert tuple(map(len, keys.values())) == expected
     fmha.prepare(jobs)
     assert len(jobs) == sum(expected)
+
+
+@pytest.mark.parametrize("cu", [80, 304])
+def test_fmha_deterministic_varlen_matches_public_calls(cu, monkeypatch):
+    from aiter.aot.flydsl import aot_cache, fmha
+    from aiter.ops import mha
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    monkeypatch.setattr(mha, "_FMHA_ARCH", "gfx942")
+    monkeypatch.delenv(fmha.SHAPES_ENV, raising=False)
+    args = SimpleNamespace(cu_num=cu, suite="deterministic", expand=True)
+    jobs = fmha.collect_jobs([], args)
+    assert [(j["gfx"], j["return_lse"]) for j in jobs] == [
+        ("gfx942", False),
+        ("gfx942", True),
+    ]
+    defaults = fmha.collect_jobs([], SimpleNamespace(cu_num=cu))
+    assert [j for j in defaults if j.get("batch_invariant")] == jobs
+    with dry_run("gfx942", cu, python_ops=True), torch.inference_mode():
+        with mock.patch.object(tensor_shim, "_preload_launch") as preload:
+            fmha.warmup(suite="deterministic", expand=True)
+        assert preload.call_count == 2
+        with aot_cache.requested_entries() as offline:
+            for job in jobs:
+                fmha.replay(job)
+        assert len(offline) == 2
+        # Cached prefix, short windows that normalize to full, and vLLM.
+        for b, sq, sk, left in [
+            (9, 64, 16384, 4095),
+            (10, 3096, 3096, 4095),
+            (1, 4098, 4098, 4096),
+        ]:
+            q = torch.empty(b * sq, 32, 128, device="cuda", dtype=torch.bfloat16)
+            kv = q.new_empty((b * sk, 4, 128))
+            offsets = torch.empty(b + 1, device="cuda", dtype=torch.int32)
+            with aot_cache.requested_entries() as actual:
+                for lse in (False, True):
+                    mha.flash_attn_varlen_func(
+                        q,
+                        kv,
+                        kv,
+                        offsets,
+                        offsets,
+                        sq,
+                        sk,
+                        causal=True,
+                        window_size=(left, 0),
+                        deterministic=True,
+                        return_lse=lse,
+                    )
+            assert actual == offline
 
 
 @pytest.mark.parametrize(

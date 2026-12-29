@@ -1943,6 +1943,8 @@ def gen_mha_varlen_fwd_fake_tensor(
     cu_seqlens_q_padded: torch.Tensor | None = None,
     cu_seqlens_k_padded: torch.Tensor | None = None,
     sink_ptr: Tensor | None = None,
+    *,
+    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     device = q.device
     dtype = q.dtype
@@ -2089,6 +2091,8 @@ def _flydsl_varlen_fwd(
     cu_seqlens_q_padded: torch.Tensor | None = None,
     cu_seqlens_k_padded: torch.Tensor | None = None,
     sink_ptr: Tensor | None = None,
+    *,
+    batch_invariant: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     if not _FLYDSL_AVAILABLE:
         raise RuntimeError(f"{_FMHA_ARCH} varlen forward requires FlyDSL")
@@ -2122,6 +2126,7 @@ def _flydsl_varlen_fwd(
         return_aux=True,
         strict=True,
         zero_tensors=zero_tensors,
+        batch_invariant=batch_invariant,
     )
     if result is None:
         raise RuntimeError(f"FlyDSL declined the {_FMHA_ARCH} varlen forward")
@@ -4602,8 +4607,8 @@ def flash_attn_varlen_deterministic_supported(
     guarantee.
     """
     return (
-        ENABLE_CK
-        and _FMHA_ARCH == "gfx942"
+        _FMHA_ARCH == "gfx942"
+        and (_FLYDSL_AVAILABLE or ENABLE_CK)
         and not (torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)))
         and q.dtype == k.dtype == v.dtype == dtypes.bf16
         and q.size(-1) == k.size(-1) == v.size(-1) == 128
@@ -4617,6 +4622,10 @@ def flash_attn_varlen_deterministic_supported(
         and k_descale is None
         and v_descale is None
     )
+
+
+def _varlen_windowed(left, right):
+    return left != -1 or right not in (-1, 0)
 
 
 def _flash_attn_varlen_forward(
@@ -4664,10 +4673,13 @@ def _flash_attn_varlen_forward(
             sink_ptr = sink_ptr.to(torch.float32)
     # A short batch can normalize a local window to full attention. Keep the
     # original mask so only genuinely full/causal requests can use ASM.
-    windowed = window_size_left != -1 or window_size_right not in (-1, 0)
-    # mask
-    window_size_left = -1 if window_size_left >= max_seqlen_k else window_size_left
-    window_size_right = -1 if window_size_right >= max_seqlen_k else window_size_right
+    windowed = _varlen_windowed(window_size_left, window_size_right)
+    # The invariant FlyDSL path normalizes the two bounds independently.
+    if not (deterministic_d128 and _FLYDSL_AVAILABLE):
+        window_size_left = -1 if window_size_left >= max_seqlen_k else window_size_left
+        window_size_right = (
+            -1 if window_size_right >= max_seqlen_k else window_size_right
+        )
     sink_size = 0 if sink_size >= max_seqlen_k else sink_size
 
     def is_fmha_v3_fp8():
@@ -5038,14 +5050,10 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
-        use_flydsl = (
-            not deterministic_d128
-            and not is_grad
-            and (_FMHA_ARCH == "gfx950" or _use_gfx942_varlen_flydsl(q.dtype))
+        use_flydsl = not is_grad and (
+            _FMHA_ARCH == "gfx950" or _use_gfx942_varlen_flydsl(q.dtype)
         )
         fallback = _flydsl_varlen_fwd if use_flydsl else mha_varlen_fwd
-        if deterministic_d128:
-            fallback = mha_varlen_fwd_fixed_d128
         if (
             use_flydsl
             and type(q) is torch.Tensor
@@ -5056,6 +5064,12 @@ def _flash_attn_varlen_forward(
             # about 6 us a call, and short calls are host bound. Tracing, fake
             # tensors and dispatch modes still go through the op.
             fallback = getattr(fallback, "_eager_body", fallback)
+        if deterministic_d128:
+            fallback = (
+                functools.partial(fallback, batch_invariant=True)
+                if use_flydsl
+                else mha_varlen_fwd_fixed_d128
+            )
         out, softmax_lse, S_dmask, rng_state = fallback(
             q,
             k,
@@ -5810,9 +5824,10 @@ def flash_attn_varlen_func(
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. With CK enabled on gfx942,
-            plain BF16 D128 inference keeps eligible full attention on ASM and uses
-            a fixed CK tile for sliding windows and other CK fallbacks.
+            which is slightly slower and uses more memory. On gfx942, plain BF16
+            D128 inference keeps eligible full attention on ASM. Sliding windows
+            and other fallbacks use a fixed FlyDSL tile with no KV splitting,
+            or a fixed CK tile when FlyDSL is unavailable and CK is enabled.
             See flash_attn_varlen_deterministic_supported for eligibility.
             Batch invariance requires unchanged per-request Q, K, V and mask.
             Splitting a prefill into multiple extend calls can change the KV
@@ -5962,6 +5977,54 @@ def flash_attn_varlen_func(
         cu_seqlens_k_padded = maybe_contiguous(cu_seqlens_k_padded)
         alibi_slopes = maybe_contiguous(alibi_slopes)
 
+        # A deterministic local window always uses the fixed FlyDSL tile.
+        # Avoid autograd and ASM selection for short, host-bound eager calls.
+        # Padded offsets still need the checks in _flash_attn_varlen_forward.
+        if (
+            deterministic
+            and gfx942_inference
+            and _varlen_windowed(window_size[0], window_size[1])
+            and cu_seqlens_q_padded is None
+            and cu_seqlens_k_padded is None
+            and type(q) is torch.Tensor
+            and not torch.compiler.is_compiling()
+            and not torch._C._len_torch_dispatch_stack()
+            and flash_attn_varlen_deterministic_supported(
+                q,
+                k,
+                v,
+                window_size=window_size,
+                dropout_p=dropout_p,
+                logits_soft_cap=logits_soft_cap,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+                sink_ptr=sink_ptr,
+                block_table=block_table,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+            )
+        ):
+            from .flydsl.fmha_kernels import flydsl_mha_varlen_fwd
+
+            return flydsl_mha_varlen_fwd(
+                q,
+                k,
+                v,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                return_lse=return_lse,
+                return_attn_probs=return_attn_probs,
+                out=out,
+                strict=True,
+                batch_invariant=True,
+            )
+
     # gfx942/gfx950 try their specialized kernels before the FlyDSL fallback.
     if (
         _FLYDSL_AVAILABLE
@@ -6003,7 +6066,11 @@ def flash_attn_varlen_func(
     if gfx950_inference:
         use_triton = not _FLYDSL_AVAILABLE or not cdna_varlen
     else:
-        use_triton = not cdna_varlen and not ENABLE_CK
+        # gfx1250-strict lacks the fp8 WMMA the CK varlen kernels use.
+        use_triton = not cdna_varlen and (
+            not ENABLE_CK
+            or (get_gfx_runtime() == "gfx1250-strict" and not has_all_descales)
+        )
     if use_triton:
         if has_all_descales:
             raise RuntimeError(

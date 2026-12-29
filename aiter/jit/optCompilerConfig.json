@@ -261,6 +261,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_ar_2shot_rms_gfx1250": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/ar_2shot_rms_gfx1250_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/ar_2shot_rms_gfx1250.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-DENABLE_CK=0'"
+        ],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_custom_all_reduce_gfx1250": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/custom_all_reduce_gfx1250_pybind.cu'",
@@ -2416,6 +2431,44 @@
         "extra_include": [
             "f'{AITER_CSRC_DIR}/kernels/mha_native'"
         ],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_paged_prefill_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/paged_prefill_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/paged_prefill_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_flash_attn_fwd_gfx1201": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/flash_attn_fwd_gfx1201_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/flash_attn_fwd_gfx1201.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-O3'"
+        ],
+        "flags_extra_hip": [
+            "'-O3'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
         "verbose": "False",
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
