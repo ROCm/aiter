@@ -3181,7 +3181,8 @@ def test_large_m_cu_fit():
                 continue
             for bucket in large_m_buckets(mtpr):
                 plain = select_fused_config(bucket, mtpr, **shape)
-                for config in (plain, large_m_bf16_wire(plain)):
+                bf16 = large_m_bf16_wire(plain, shape["experts_per_rank"])
+                for config in (plain, bf16):
                     for num_cu in (128, 64):
                         violations = _cu_fit_violations(config, num_cu, mtpr, shape)
                         assert not violations, (layout, mtpr, bucket, num_cu)

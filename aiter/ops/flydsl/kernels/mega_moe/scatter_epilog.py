@@ -476,9 +476,9 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     _scatter_bf16_rows_wide (every lane, several rows per store) instead of one row per wave store.
     ``wide_fp8`` (with wide_bf16): the FP8 rows too are stored by every lane (_scatter_fp8_rows_wide).
     ``wide_spread`` (with wide_bf16): each pass of those stores takes rows a stride apart instead of adjacent ones.
-    ``merge = (rank-local arena address, RetMerge layout)`` (epi_lean and route_i8, or BF16 rows with lean 3): a row whose id carries a pair mask
-    (bits 27..31: the other top-k slots of its token on this rank) is staged rank-locally as BF16; the unit that
-    completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
+    ``merge = (rank-local arena address, RetMerge layout)`` (epi_lean and route_i8, or BF16 rows with lean 3): a row
+    whose id carries a pair mask (bits 27..31: the other top-k slots of its token on this rank) is staged rank-locally
+    as BF16; the unit that completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
     ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
     wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
     ``staged``: the 16-row groups p2p_stage_group already put in LDS.

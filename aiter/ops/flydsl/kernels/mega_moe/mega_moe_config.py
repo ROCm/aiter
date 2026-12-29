@@ -217,9 +217,8 @@ _SMALL_M_ROUTE_WINDOWS = {
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): range(257, 305),
     ((8, 49, 5120, 2304), 1024, "a4w4", 6): range(257, 385),
 }
-# The same cutoff with combine_wire="bf16", without a window. Measured with BF16 rows on both routes, 48 and 49 experts
-# a rank: from 256 to 384 rows small_m takes 1-14% less a layer on uniform routing (zipf 1.0: 6% more at 256, 4-7% less
-# at 320 and 384), and at 448 large_m is faster.
+# The same cutoff with combine_wire="bf16", without a window: measured with BF16 rows on both routes, 48 and 49 experts
+# a rank.
 _BF16_SMALL_M_ROUTE_MAX_TOKENS = {
     (V41_FLASH_EP8_LAYOUT, 1024, "a4w4", 6): 384,
 }
@@ -793,7 +792,7 @@ class Gemm2Knobs:
     early_k: int = 0
     early_p: int = 8
     # The early_p of a rank whose plan kept the base schedule (0: early_p). BF16 decode kernel: only of such a rank with
-    # few tokens and about one m-tile an expert, 0 there is no wait.
+    # few tokens and about one m-tile an expert.
     early_p_base: int = 0
     # Large-input fused kernel (with early_k and a GEMM1 mid_tail_rows): when the rank's tokens give its experts at
     # most mid_tail_rows rows on average, the early CTAs leave after early_p_mid/16 instead (0: off).
@@ -853,13 +852,13 @@ class Gemm2Knobs:
     # counts (ascending, even) or to all 8.
     unit128_trim: tuple = ()
     # Large-input fused kernel (scale_stage, epi_lean and route_i8, or the BF16 decode kernel; comb_tok_wait;
-    # top-k <= 6): the first ret_merge routes (in slot order) of a token to one remote rank return as one row
-    # (0: off). Each such route's GEMM2 rows are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
-    # the sum and stores it to the lowest of the routes' slots, and the last of their m-blocks to close sends the
-    # row's scales and the routes' arrival. The sources mark such routes in the route ids and the combine reads one
-    # row for them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks
-    # exchange: every rank of a launch must agree. Outputs differ from the per-route return in rounding only. BF16
-    # combine rows: the sum is stored as BF16 and has no scales, the last close sends the arrival alone.
+    # top-k <= 6): the first ret_merge routes (in slot order) of a token to one remote rank return as one row (0: off).
+    # Each such route's GEMM2 rows are staged rank-locally as BF16; per n-block, the route whose unit lands last sums
+    # the staged rows, quantizes the sum and stores it to the lowest of the routes' slots, and the last of their
+    # m-blocks to close sends the row's scales and the routes' arrival (BF16 combine rows: the sum is not quantized,
+    # and the arrival goes alone). The sources mark such routes in the route ids and the combine reads one row for
+    # them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks exchange:
+    # every rank of a launch must agree. Outputs differ from the per-route return in rounding only.
     ret_merge: int = 0
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
@@ -3167,66 +3166,57 @@ def _layout_fused_config(
 
 
 @cache
-def large_m_bf16_wire(
-    config: MegaMoEConfig, *, experts_per_rank: int | None = None
-) -> MegaMoEConfig:
-    """Send BF16 combine rows without staging scales or quantizing the GEMM2 output.
+def large_m_bf16_wire(config: MegaMoEConfig, experts_per_rank: int) -> MegaMoEConfig:
+    """Large-input ``config`` sending BF16 combine rows (p2p_quant "none"), without the knobs of the FP8 rows: the
+    GEMM2 row-scale staging, the lean FP8 epilogue, int8 routes and the row alignment.
 
-    The EP8 Flash decode kernel can scatter both halves of a 128-row unit directly
-    in BF16. Keep its folded tails, gated 128-row units and shared expert schedule.
-    Other BF16 kernels use their regular 64-row GEMM2 units. A4W4 takes the A8W4
-    values: none of the other settings measured with it was faster throughout.
+    The EP8 V4.1-Flash decode kernel scatters both halves of a 128-row unit in BF16: it keeps its folded tails, gated
+    128-row units and shared expert schedule, and merges the return rows. The other kernels also drop what builds on
+    the staged scales: the folded tails, the 128-row units, the single non-temporal pass and the return merge.
     """
-    k1, k2 = config.gemm1_knobs, config.gemm2_knobs
-    decode = k1.decode
-    g1 = config.gemm1
-    if decode and experts_per_rank is not None:
-        # One header wave per local expert and destination. On EP8 a group
-        # covers eight experts. The remaining CUs can start quantizing sooner.
-        groups = 8 * ((experts_per_rank + g1.num_waves - 1) // g1.num_waves)
-        g1 = replace(g1, num_dispatch_cu=groups)
-        # At 48 experts the 48 producers leave 143 consumers before
-        # the 64 senders. Use all of them for the shared GEMM1. With
-        # redundant experts, keep the measured 127-consumer front.
-        front = 143 if groups == 48 else 127
-        k1 = replace(
-            k1, decode_shared=(128, 128, 256, front, 1, 0, 0, 0, 0, 0, 2, 1, 0)
+    g1, k1, k2 = config.gemm1, config.gemm1_knobs, config.gemm2_knobs
+    k2 = replace(
+        k2,
+        scale_stage=False,
+        m_group_base=0,
+        unit128_w_groups=0,
+        epi_lean=False,
+        epi_vec=False,
+        route_i8=False,
+        row_align=0,
+    )
+    if not k1.decode:
+        k2 = replace(
+            k2,
+            fold_tail=0,
+            unit128=0,
+            unit128_a_look=0,
+            unit128_gate=False,
+            nt_single=False,
+            ret_merge=0,
         )
-    # Four claim chunks form one M group. The 48-expert layout
-    # keeps four two-block experts together in each chunk.
-    chunk = 8 if g1.num_dispatch_cu == 48 else 6
+        return replace(config, p2p_quant=P2P_QUANT_NONE, gemm2_knobs=k2)
+    # One header wave per local expert and destination; the CUs left over start quantizing sooner.
+    producers = 8 * -(-experts_per_rank // g1.num_waves)
+    # The consumers that take the shared GEMM1 first, and the m-blocks of a claim chunk. 48 producers leave 143
+    # consumers ahead of the 64 senders, and chunks of 8 keep four two-block experts together.
+    front, chunk = (143, 8) if producers == 48 else (127, 6)
     return replace(
         config,
-        gemm1=g1,
-        gemm1_knobs=k1,
+        gemm1=replace(g1, num_dispatch_cu=producers),
+        gemm1_knobs=replace(
+            k1, decode_shared=(128, 128, 256, front, 1, 0, 0, 0, 0, 0, 2, 1, 0)
+        ),
         p2p_quant=P2P_QUANT_NONE,
         gemm2_knobs=replace(
             k2,
-            scale_stage=False,
-            # Spread the larger BF16 stores across XCDs. Let the early CTAs switch to
-            # GEMM2 sooner to overlap the peer writes with the remaining GEMM1 tiles.
-            xcd_chunk=chunk if decode else k2.xcd_chunk,
-            m_group=4 * chunk if decode else k2.m_group,
-            # Without the A4W4 tune's smaller base group: 1-2% a layer with BF16 rows, uniform routing.
-            m_group_base=0,
-            # A rank of up to 640 tokens and one tile an expert keeps its early CTAs on GEMM1 to the end: 0-6% a layer
-            # at 256-512 rows, uniform routing.
-            early_p=2 if decode else k2.early_p,
-            early_p_base=16 if decode else k2.early_p_base,
-            fold_tail=k2.fold_tail if decode else 0,
-            unit128=k2.unit128 if decode else 0,
-            unit128_a_look=k2.unit128_a_look if decode else 0,
-            unit128_w_groups=0,
-            unit128_gate=decode and k2.unit128_gate,
-            nt_single=decode and k2.nt_single,
-            epi_lean=False,
-            epi_vec=False,
-            route_i8=False,
-            # A token's first three routes to a remote rank return as one row: 27% (uniform) to 45% (Zipf) fewer bytes
-            # on the busiest link at 720 rows. 8-18% a layer on Zipf routing; uniform routing below 1024 rows pays
-            # up to 6%. Merging two or all six rows, or only on busy links, was no faster.
-            ret_merge=3 if decode else 0,
-            row_align=0,
+            # Spread the larger BF16 stores across XCDs. The early CTAs switch to GEMM2 sooner, to overlap the peer
+            # writes with the remaining GEMM1 tiles, but stay on GEMM1 on a lightly loaded rank.
+            xcd_chunk=chunk,
+            m_group=4 * chunk,
+            early_p=2,
+            early_p_base=16,
+            ret_merge=3,
         ),
     )
 
@@ -3398,5 +3388,5 @@ def select_fused_config(
         and mtpr > small_m_max_mtpr(*layout)
         and not fp8_opt_in
     ):
-        return large_m_bf16_wire(config)
+        return large_m_bf16_wire(config, experts_per_rank)
     return config

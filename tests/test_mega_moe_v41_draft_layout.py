@@ -160,7 +160,8 @@ def test_fp8_wire_keeps_the_large_input_fp8_rows(mtpr):
             bucket, mtpr, quant="a4w4", topk=3, combine_wire="fp8", **DRAFT_SHAPE
         )
         auto = select_fused_config(bucket, mtpr, quant="a4w4", topk=3, **DRAFT_SHAPE)
-        assert fp8.p2p_quant != "none" and large_m_bf16_wire(fp8) == auto, bucket
+        bf16 = large_m_bf16_wire(fp8, DRAFT_SHAPE["experts_per_rank"])
+        assert fp8.p2p_quant != "none" and bf16 == auto, bucket
         for quant, shape in (("a8w4", DRAFT_SHAPE), ("a4w4", DRAFT_EP4_SHAPE)):
             config = select_fused_config(
                 bucket, mtpr, quant=quant, topk=3, combine_wire="fp8", **shape
