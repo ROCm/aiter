@@ -2,6 +2,13 @@ import triton
 
 
 def _probe_arch():
+    from aiter.jit.utils.build_targets import aot_replay_arch
+
+    # An AOT replay process answers its GPU_ARCHS arch and starts no driver:
+    # triton's would initialize HIP to ask a device.
+    replay_arch = aot_replay_arch()
+    if replay_arch is not None:
+        return replay_arch
     try:
         return triton.runtime.driver.active.get_current_target().arch
     except RuntimeError:
@@ -28,15 +35,34 @@ def get_arch():
 
 
 def is_gluon_avail():
-    return get_arch() in ("gfx950", "gfx1250")
+    return get_arch() in ("gfx950", "gfx1250", "gfx1250-strict")
 
 
 def is_fp4_avail():
-    return get_arch() in ("gfx950", "gfx1250")
+    return get_arch() in ("gfx950", "gfx1250", "gfx1250-strict")
+
+
+def is_sw_emulated_fp4_avail():
+    # No native FP4 instructions: Triton lowers tl.dot_scaled by upcasting the
+    # operands to bf16. Only the Triton backend runs here, and each FP4 entry
+    # point opts in separately once it has configs and a passing test.
+    return get_arch() in ("gfx1101", "gfx1150", "gfx1151")
+
+
+def is_any_fp4_avail():
+    # FP4 through hardware or through software emulation.
+    return is_fp4_avail() or is_sw_emulated_fp4_avail()
 
 
 def is_fp8_avail():
-    return get_arch() in ("gfx942", "gfx950", "gfx1250", "gfx1200", "gfx1201")
+    return get_arch() in (
+        "gfx942",
+        "gfx950",
+        "gfx1250",
+        "gfx1250-strict",
+        "gfx1200",
+        "gfx1201",
+    )
 
 
 def is_sw_emulated_fp8_avail():
@@ -53,11 +79,24 @@ def is_any_fp8_avail():
 
 
 def is_mx_scale_preshuffling_avail():
-    return get_arch() in ("gfx950", "gfx1250")
+    return get_arch() in ("gfx950", "gfx1250", "gfx1250-strict")
 
 
 def is_tdm_avail():
-    return get_arch() in ("gfx1250",)
+    return get_arch() in ("gfx1250", "gfx1250-strict")
 
 
-_LDS_CAP_BYTES = {"gfx1250": 327680, "gfx950": 163840, "gfx942": 65536}
+def is_cdna3():
+    return get_arch() == "gfx942"
+
+
+def is_cdna4():
+    return get_arch() == "gfx950"
+
+
+_LDS_CAP_BYTES = {
+    "gfx1250": 327680,
+    "gfx1250-strict": 327680,
+    "gfx950": 163840,
+    "gfx942": 65536,
+}

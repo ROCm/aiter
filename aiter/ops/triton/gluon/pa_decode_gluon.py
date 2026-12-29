@@ -9,7 +9,9 @@ import triton.language as tl
 from triton.language.extra.hip import libdevice as hip_libdevice
 
 import aiter
+from aiter.ops.triton._triton_kernels.common.activation import _sigmoid_exp2
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 CXX_PS_REDUCE_AVAILABLE = True
 try:
@@ -113,6 +115,27 @@ def get_recommended_splits(
     context_tiles = triton.cdiv(max_context_length, 256)
     # The C++ ps reduce is wrong above 32 partitions (cross-half ds_swizzle).
     return max(legacy, min(max_context_partition_num, context_tiles, 32))
+
+
+def _uses_ps_kernel(ps, sliding_window, kv_block_size):
+    # PS runs the sliding-window kernels, except for 1024-token blocks under a
+    # sliding window, which go to the non-PS large-block kernel.
+    return ps and not (sliding_window > 0 and kv_block_size == 1024)
+
+
+def _ps_query_split(query_seq_len, query_group_size):
+    """Spread a single-KV-head PS launch's query tokens over the grid.
+
+    Returns (query tokens per program, programs per sequence). A group of 16 or
+    more fills the tile with one token; a narrower group packs tokens up to 16
+    rows. Either way the tile does not grow with query_seq_len, and the token
+    count stays a power of two, which the kernel's layouts require.
+    """
+    group_size_pow2 = triton.next_power_of_2(query_group_size)
+    tokens_per_program = min(
+        triton.next_power_of_2(query_seq_len), max(1, 16 // group_size_pow2)
+    )
+    return tokens_per_program, triton.cdiv(query_seq_len, tokens_per_program)
 
 
 DS_WRITE = gl.constexpr(0x200)
@@ -1102,6 +1125,11 @@ def paged_attention_decode_sliding_window_head_1(
     ONE_SHOT: gl.constexpr = False,
     KEY_HEAD_PADDED: gl.constexpr = False,
     VALUE_HEAD_PADDED: gl.constexpr = False,
+    # With IS_VARLEN, query/output are packed [num_tokens, ...] and sequence s
+    # owns rows [query_start_loc[s], query_start_loc[s + 1]), at most
+    # query_seq_len of them.
+    query_start_loc_ptr=None,  # [num_seqs + 1] or None
+    IS_VARLEN: gl.constexpr = False,
 ):
     """
     Paged Attention Decode Kernel with FP8/BF16 support for AMD GPUs.
@@ -1164,6 +1192,25 @@ def paged_attention_decode_sliding_window_head_1(
     sequence_idx = gl.program_id(0)
     mtp_idx = gl.program_id(1)
     split_idx = gl.program_id(2)
+    if IS_VARLEN:
+        # Rows past this sequence's query length belong to the next sequence
+        # in the packed layout, so they must never be read or written. The
+        # clamp keeps an oversized sequence inside its padded scratch slot.
+        query_row_base = gl.load(query_start_loc_ptr + sequence_idx)
+        sequence_query_len = gl.minimum(
+            gl.load(query_start_loc_ptr + sequence_idx + 1) - query_row_base,
+            query_seq_len,
+        )
+        if mtp_idx * QUERY_SEQ_LEN_POW2 >= sequence_query_len:
+            return
+        query_seq_base = query_row_base * stride_query_qlen
+        output_seq_base = query_row_base * stride_output_len
+        query_scale_seq_base = query_row_base * stride_query_scale_qlen
+    else:
+        sequence_query_len = query_seq_len
+        query_seq_base = sequence_idx * stride_query_bs
+        output_seq_base = sequence_idx * stride_output_bs
+        query_scale_seq_base = sequence_idx * stride_query_scale_bs
 
     # ==================== CONSTANTS AND CONFIGURATION ====================
     if COMPUTE_TYPE.is_fp8():
@@ -1421,7 +1468,7 @@ def paged_attention_decode_sliding_window_head_1(
     else:
         query_row_mask_3d = (
             mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None]
-            < query_seq_len
+            < sequence_query_len
         ) & (mtp_query_group_size_offsets[None, :, None] < query_group_size)
         query_row_mask_1d = gl.reshape(query_row_mask_3d, [QUERY_GROUP_SIZE_POW2])
     output_group_offsets = gl.arange(
@@ -1460,7 +1507,7 @@ def paged_attention_decode_sliding_window_head_1(
     )
     if QUERY_SEQ_LEN_POW2 == 1:
         query_offsets = (
-            sequence_idx * stride_query_bs
+            query_seq_base
             + mtp_idx * stride_query_qlen
             + query_group_size_offsets[:, None] * stride_query_group_size
             + head_size_offsets[None, :]
@@ -1473,7 +1520,7 @@ def paged_attention_decode_sliding_window_head_1(
         )
     else:
         mtp_query_offsets = (
-            sequence_idx * stride_query_bs
+            query_seq_base
             + (mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None])
             * stride_query_qlen
             + mtp_query_group_size_offsets[None, :, None] * stride_query_group_size
@@ -1482,7 +1529,7 @@ def paged_attention_decode_sliding_window_head_1(
         mtp_query_mask = (
             (
                 mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None]
-                < query_seq_len
+                < sequence_query_len
             )
             & (mtp_query_group_size_offsets[None, :, None] < query_group_size)
             & (mtp_head_size_offsets[None, None, :] < head_size)
@@ -1569,14 +1616,14 @@ def paged_attention_decode_sliding_window_head_1(
     if ONE_SHOT:
         if QUERY_SEQ_LEN_POW2 == 1:
             output_offsets = (
-                sequence_idx * stride_output_bs
+                output_seq_base
                 + mtp_idx * stride_output_len
                 + query_group_size_offsets[:, None] * stride_output_group_size
                 + value_head_size_offsets[None, :]
             )
         else:
             output_offsets = (
-                sequence_idx * stride_output_bs
+                output_seq_base
                 + (mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None])
                 * stride_output_len
                 + mtp_query_group_size_offsets[None, :, None] * stride_output_group_size
@@ -1610,7 +1657,7 @@ def paged_attention_decode_sliding_window_head_1(
             output_mask = (
                 (
                     mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None]
-                    < query_seq_len
+                    < sequence_query_len
                 )
                 & (mtp_query_group_size_offsets[None, :, None] < query_group_size)
                 & (mtp_value_head_size_offsets[None, None, :] < value_head_size)
@@ -1669,7 +1716,7 @@ def paged_attention_decode_sliding_window_head_1(
     elif QUERY_QUANT_MODE == 1:
         if QUERY_SEQ_LEN_POW2 == 1:
             query_scale_offsets = (
-                sequence_idx * stride_query_scale_bs
+                query_scale_seq_base
                 + mtp_idx * stride_query_scale_qlen
                 + query_group_size_offsets[:, None]
             )
@@ -1681,14 +1728,14 @@ def paged_attention_decode_sliding_window_head_1(
             )
         else:
             query_scale_offsets = (
-                sequence_idx * stride_query_scale_bs
+                query_scale_seq_base
                 + (mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None])
                 * stride_query_scale_qlen
                 + mtp_query_group_size_offsets[None, :, None]
             )
             query_scale_mask = (
                 mtp_idx * QUERY_SEQ_LEN_POW2 + mtp_query_len_offsets[:, None, None]
-                < query_seq_len
+                < sequence_query_len
             ) & (mtp_query_group_size_offsets[None, :, None] < query_group_size)
             query_scale_value = gl.amd.cdna3.buffer_load(
                 ptr=query_scale,
@@ -1928,14 +1975,14 @@ def paged_attention_decode_sliding_window_head_1(
 
         if QUERY_SEQ_LEN_POW2 == 1:
             if IS_CAUSAL:
-                sequence_position_extension = query_seq_len - 1 - mtp_idx
+                sequence_position_extension = sequence_query_len - 1 - mtp_idx
                 if SLIDING_WINDOW > 0:
                     causal_mask = (
                         sequence_position_extension + qk_column_offsets[None, :]
                         < sequence_end_idx
                     ) & (
                         sequence_position_extension + qk_column_offsets[None, :]
-                        >= sequence_start_idx + query_seq_len
+                        >= sequence_start_idx + sequence_query_len
                     )
                 else:
                     # Keep this split's own keys; the causal cut is global.
@@ -1960,7 +2007,7 @@ def paged_attention_decode_sliding_window_head_1(
         else:
 
             if IS_CAUSAL:
-                sequence_position_extension = query_seq_len - 1 - query_token_idx
+                sequence_position_extension = sequence_query_len - 1 - query_token_idx
                 if SLIDING_WINDOW > 0:
                     causal_mask = (
                         sequence_position_extension[:, None]
@@ -1969,7 +2016,7 @@ def paged_attention_decode_sliding_window_head_1(
                     ) & (
                         sequence_position_extension[:, None]
                         + qk_column_offsets[None, :]
-                        >= sequence_start_idx + query_seq_len
+                        >= sequence_start_idx + sequence_query_len
                     )
                 else:
                     causal_mask = (
@@ -2301,6 +2348,11 @@ def paged_attention_decode_sliding_window(
     ONE_SHOT: gl.constexpr = False,
     KEY_HEAD_PADDED: gl.constexpr = False,
     VALUE_HEAD_PADDED: gl.constexpr = False,
+    # With IS_VARLEN, query/output are packed [num_tokens, ...] and sequence s
+    # owns rows [query_start_loc[s], query_start_loc[s + 1]), at most
+    # query_seq_len of them.
+    query_start_loc_ptr=None,  # [num_seqs + 1] or None
+    IS_VARLEN: gl.constexpr = False,
 ):
     """
     Paged Attention Decode Kernel with FP8/BF16 support for AMD GPUs.
@@ -2354,6 +2406,24 @@ def paged_attention_decode_sliding_window(
     sequence_idx = gl.program_id(0)
     kv_head_idx = gl.program_id(1)
     split_idx = gl.program_id(2)
+
+    if IS_VARLEN:
+        # Rows past this sequence's query length belong to the next sequence
+        # in the packed layout, so they must never be read or written. The
+        # clamp keeps an oversized sequence inside its padded scratch slot.
+        query_row_base = gl.load(query_start_loc_ptr + sequence_idx)
+        sequence_query_len = gl.minimum(
+            gl.load(query_start_loc_ptr + sequence_idx + 1) - query_row_base,
+            query_seq_len,
+        )
+        query_seq_base = query_row_base * stride_query_qlen
+        output_seq_base = query_row_base * stride_output_len
+        query_scale_seq_base = query_row_base * stride_query_scale_qlen
+    else:
+        sequence_query_len = query_seq_len
+        query_seq_base = sequence_idx * stride_query_bs
+        output_seq_base = sequence_idx * stride_output_bs
+        query_scale_seq_base = sequence_idx * stride_query_scale_bs
 
     # ==================== CONSTANTS AND CONFIGURATION ====================
     if COMPUTE_TYPE.is_fp8():
@@ -2561,7 +2631,7 @@ def paged_attention_decode_sliding_window(
     qk_row_offsets = gl.arange(
         0, QUERY_GROUP_SIZE_POW2, layout=gl.SliceLayout(1, qk_linear_layout)
     )
-    query_row_mask_3d = (mtp_query_len_offsets[:, None, None] < query_seq_len) & (
+    query_row_mask_3d = (mtp_query_len_offsets[:, None, None] < sequence_query_len) & (
         mtp_query_group_size_offsets[None, :, None] < query_group_size
     )
     query_row_mask_1d = gl.reshape(query_row_mask_3d, [QUERY_GROUP_SIZE_POW2])
@@ -2599,14 +2669,14 @@ def paged_attention_decode_sliding_window(
         (QUERY_GROUP_SIZE_POW2, HEAD_SIZE_POW2), dtype=gl.float32, layout=pv_mfma_layout
     )
     mtp_query_offsets = (
-        sequence_idx * stride_query_bs
+        query_seq_base
         + mtp_query_len_offsets[:, None, None] * stride_query_qlen
         + kv_head_idx * stride_query_kv_head
         + mtp_query_group_size_offsets[None, :, None] * stride_query_group_size
         + mtp_head_size_offsets[None, None, :]
     )
     mtp_query_mask = (
-        (mtp_query_len_offsets[:, None, None] < query_seq_len)
+        (mtp_query_len_offsets[:, None, None] < sequence_query_len)
         & (mtp_query_group_size_offsets[None, :, None] < query_group_size)
         & (mtp_head_size_offsets[None, None, :] < head_size)
     )
@@ -2680,7 +2750,7 @@ def paged_attention_decode_sliding_window(
     # Output shape: [batch_size, query_length, num_kv_heads, query_group_size, head_size]
     if ONE_SHOT:
         output_offsets = (
-            sequence_idx * stride_output_bs
+            output_seq_base
             + mtp_query_len_offsets[:, None, None] * stride_output_len
             + kv_head_idx * stride_output_kv_head
             + mtp_query_group_size_offsets[None, :, None] * stride_output_group_size
@@ -2754,14 +2824,14 @@ def paged_attention_decode_sliding_window(
     elif QUERY_QUANT_MODE == 1:
         # Per-token quantization
         query_scale_offsets = (
-            sequence_idx * stride_query_scale_bs
+            query_scale_seq_base
             + mtp_query_len_offsets[:, None, None] * stride_query_scale_qlen
             + kv_head_idx * stride_query_scale_kv_head
             + mtp_query_group_size_offsets[None, :, None]
         )
-        query_scale_mask = (mtp_query_len_offsets[:, None, None] < query_seq_len) & (
-            mtp_query_group_size_offsets[None, :, None] < query_group_size
-        )
+        query_scale_mask = (
+            mtp_query_len_offsets[:, None, None] < sequence_query_len
+        ) & (mtp_query_group_size_offsets[None, :, None] < query_group_size)
         query_scale_value = gl.amd.cdna3.buffer_load(
             ptr=query_scale,
             offsets=query_scale_offsets,
@@ -3052,14 +3122,14 @@ def paged_attention_decode_sliding_window(
         # Apply causal masking if required
         if IS_CAUSAL:
             # Compute causal mask based on sequence positions
-            sequence_position_extension = query_seq_len - 1 - query_token_idx
+            sequence_position_extension = sequence_query_len - 1 - query_token_idx
             if SLIDING_WINDOW > 0:
                 causal_mask = (
                     sequence_position_extension[:, None] + qk_column_offsets[None, :]
                     < sequence_end_idx
                 ) & (
                     sequence_position_extension[:, None] + qk_column_offsets[None, :]
-                    >= sequence_start_idx + query_seq_len
+                    >= sequence_start_idx + sequence_query_len
                 )
             else:
                 # Keep this split's own keys; the causal cut is global.
@@ -4091,6 +4161,14 @@ def paged_attention_decode_ps_reduce_kernel(
     HEAD_SIZE_POW2: tl.constexpr,
     USE_SINKS: tl.constexpr,
     MAX_CONTEXT_PARTITION_NUM: tl.constexpr,
+    output_gate_ptr=None,  # [num_seqs, query_seq_len, num_kv_heads, query_group_size, head_size]
+    stride_output_gate_bs=0,
+    stride_output_gate_len=0,
+    stride_output_gate_kv_head=0,
+    stride_output_gate_group_size=0,
+    USE_OUTPUT_GATE: tl.constexpr = False,
+    query_start_loc_ptr=None,  # [num_seqs + 1] or None
+    IS_VARLEN: tl.constexpr = False,
 ):
     """
     Triton port of FlyDSL `compile_pa_decode_sw_reduce`.
@@ -4098,19 +4176,38 @@ def paged_attention_decode_ps_reduce_kernel(
     Grid = (num_seqs, num_kv_heads, query_seq_len * query_group_size).
     Each program reduces one flattened `(query_idx, group_idx)` slice across all
     partition slots, then accumulates the corresponding head vector.
+
+    With IS_VARLEN the output (and output gate) is packed per token and sequence
+    s writes rows [query_start_loc[s], query_start_loc[s + 1]); the batch
+    strides are unused.
     """
     sequence_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     eqgs_idx = tl.program_id(2)
+
+    query_idx = eqgs_idx // query_group_size
+    group_idx = eqgs_idx % query_group_size
+
+    if IS_VARLEN:
+        query_row_base = tl.load(query_start_loc_ptr + sequence_idx)
+        query_row_end = tl.load(query_start_loc_ptr + sequence_idx + 1)
+        if query_idx >= query_row_end - query_row_base:
+            return
+        output_row_offset = (query_row_base + query_idx) * stride_output_len
+        gate_row_offset = (query_row_base + query_idx) * stride_output_gate_len
+    else:
+        output_row_offset = (
+            sequence_idx * stride_output_bs + query_idx * stride_output_len
+        )
+        gate_row_offset = (
+            sequence_idx * stride_output_gate_bs + query_idx * stride_output_gate_len
+        )
 
     LOG2_E: tl.constexpr = 1.4426950408889634
     partition_offsets = tl.arange(0, MAX_CONTEXT_PARTITION_NUM)
     head_offsets = tl.arange(0, HEAD_SIZE_POW2)
     partition_mask = partition_offsets < context_partition_num
     head_mask = head_offsets < head_size
-
-    query_idx = eqgs_idx // query_group_size
-    group_idx = eqgs_idx % query_group_size
 
     exp_sums_offsets = (
         sequence_idx * stride_exp_sums_seq
@@ -4155,10 +4252,20 @@ def paged_attention_decode_ps_reduce_kernel(
     final_output = tl.sum(
         partial_logits.to(tl.float32) * partition_weights[:, None], axis=0
     )
+    # A zero-length sequence (e.g. a padded CUDA-graph row) has no partitions: write 0, not NaN.
+    final_output = tl.where(global_exp_sum > 0, final_output, 0.0)
+    if USE_OUTPUT_GATE:
+        gate_offsets = (
+            gate_row_offset
+            + kv_head_idx * stride_output_gate_kv_head
+            + group_idx * stride_output_gate_group_size
+            + head_offsets
+        )
+        gate = tl.load(output_gate_ptr + gate_offsets, mask=head_mask, other=0.0)
+        final_output = final_output * _sigmoid_exp2(gate.to(tl.float32))
 
     output_offsets = (
-        sequence_idx * stride_output_bs
-        + query_idx * stride_output_len
+        output_row_offset
         + kv_head_idx * stride_output_kv_head
         + group_idx * stride_output_group_size
         + head_offsets
@@ -4463,6 +4570,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     sinks_ptr,
     PS,
     CDNA_VERSION,
+    query_start_loc_ptr=None,
 ):
     """
     Wrapper function for paged attention decode kernel with dynamic kernel selection.
@@ -4486,7 +4594,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
 
     # PS path uses the sliding-window kernel for all KV_BLOCK_SIZE values.
     # This is required for KV_BLOCK_SIZE==1024 support in PS mode.
-    if PS and not (SLIDING_WINDOW > 0 and KV_BLOCK_SIZE == 1024):
+    if _uses_ps_kernel(PS, SLIDING_WINDOW, KV_BLOCK_SIZE):
         ONE_SHOT = num_splits <= 1
         if num_kv_heads == 1:
             paged_attention_kernel = paged_attention_decode_sliding_window_head_1
@@ -4496,16 +4604,10 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
                 "VALUE_HEAD_SIZE": VALUE_HEAD_SIZE,
                 "VALUE_HEAD_SIZE_POW2": VALUE_HEAD_SIZE_POW2,
             }
-            if ONE_QUERY_GROUP_SIZE_POW2 >= 16:
-                grid = (num_sequences, query_seq_len * num_kv_heads, num_splits)
-                QUERY_SEQ_LEN_POW2 = 1
-            else:
-                mtp_splits = triton.cdiv(
-                    query_seq_len * num_kv_heads,
-                    triton.cdiv(16, ONE_QUERY_GROUP_SIZE_POW2),
-                )
-                grid = (num_sequences, mtp_splits, num_splits)
-                QUERY_SEQ_LEN_POW2 = triton.cdiv(QUERY_SEQ_LEN_POW2, mtp_splits)
+            QUERY_SEQ_LEN_POW2, mtp_splits = _ps_query_split(
+                query_seq_len, query_group_size
+            )
+            grid = (num_sequences, mtp_splits, num_splits)
         else:
             paged_attention_kernel = paged_attention_decode_sliding_window
             head_size_kwargs = {}
@@ -4569,9 +4671,16 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
             CDNA_VERSION=CDNA_VERSION,
             ONE_SHOT=ONE_SHOT,
             **head_size_kwargs,
+            query_start_loc_ptr=query_start_loc_ptr,
+            IS_VARLEN=query_start_loc_ptr is not None,
         )
         return
 
+    assert query_start_loc_ptr is None, (
+        "query_start_loc is only supported on the PS path; this configuration "
+        f"(PS={PS}, SLIDING_WINDOW={SLIDING_WINDOW}, KV_BLOCK_SIZE={KV_BLOCK_SIZE}) "
+        "dispatches to the dot kernels"
+    )
     if KV_BLOCK_SIZE > CONTEXT_PARTITION_SIZE:
         # Use big block kernel for large block sizes
         paged_attention_kernel = paged_attention_decode_v2_gluon_large_block_dot_kernel
@@ -4641,6 +4750,14 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     )
 
 
+@lru_cache(maxsize=2)
+def _ps_reduce_num_warps(output_gate: bool) -> int:
+    """num_warps of the Triton PS reduce, with or without the output gate."""
+    cfg_dir = resolve_config_dir("attention", "PA_DECODE_GLUON", backend="gluon")
+    entry = "ps_reduce_output_gate" if output_gate else "ps_reduce"
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")[entry]["num_warps"]
+
+
 def _paged_attention_decode_v2_reduce_kernel_wrapper(
     grid,
     output_ptr,  # [num_seqs, query_length, num_kv_heads, query_group_size, head_size]
@@ -4666,10 +4783,20 @@ def _paged_attention_decode_v2_reduce_kernel_wrapper(
     CONTEXT_PARTITION_SIZE,
     PS=False,
     context_partition_num=1,
+    output_gate_ptr=None,
+    stride_output_gate=(0, 0, 0, 0),
+    query_start_loc_ptr=None,  # [num_seqs + 1], PS only
 ):
     """Dispatch partition reduction to C++ or Triton."""
+    assert PS or query_start_loc_ptr is None
     if PS:
-        if CXX_PS_REDUCE_AVAILABLE:
+        varlen_kwargs = (
+            {}
+            if query_start_loc_ptr is None
+            else {"query_start_loc": query_start_loc_ptr}
+        )
+        # Only the Triton reduce applies the output gate.
+        if CXX_PS_REDUCE_AVAILABLE and output_gate_ptr is None:
             try:
                 launch_pa_decode_ps_reduce_cxx(
                     output_ptr,
@@ -4692,6 +4819,7 @@ def _paged_attention_decode_v2_reduce_kernel_wrapper(
                     query_group_size=query_group_size,
                     head_size=head_size,
                     context_partition_num=context_partition_num,
+                    **varlen_kwargs,
                 )
                 return
             except ImportError:
@@ -4720,8 +4848,18 @@ def _paged_attention_decode_v2_reduce_kernel_wrapper(
             HEAD_SIZE_POW2=triton.next_power_of_2(head_size),
             USE_SINKS=sink_token_ptr is not None,
             MAX_CONTEXT_PARTITION_NUM=triton.next_power_of_2(context_partition_num),
+            output_gate_ptr=output_gate_ptr,
+            stride_output_gate_bs=stride_output_gate[0],
+            stride_output_gate_len=stride_output_gate[1],
+            stride_output_gate_kv_head=stride_output_gate[2],
+            stride_output_gate_group_size=stride_output_gate[3],
+            USE_OUTPUT_GATE=output_gate_ptr is not None,
+            query_start_loc_ptr=query_start_loc_ptr,
+            IS_VARLEN=query_start_loc_ptr is not None,
+            num_warps=_ps_reduce_num_warps(output_gate_ptr is not None),
         )
     else:
+        assert output_gate_ptr is None, "output gate needs the PS reduce"
         paged_attention_decode_v2_reduce_kernel[grid](
             output_ptr,
             exp_sums_ptr,
@@ -4752,6 +4890,13 @@ def _paged_attention_decode_v2_reduce_kernel_wrapper(
         )
 
 
+def _packed_rows_5d(
+    tensor: torch.Tensor, num_kv_heads: int, query_group_size: int
+) -> torch.Tensor:
+    """View [num_tokens, num_query_heads, D] as [1, num_tokens, kv_heads, group, D]."""
+    return tensor.unflatten(1, (num_kv_heads, query_group_size)).unsqueeze(0)
+
+
 def pa_decode_gluon(
     output: torch.Tensor,  # [num_seqs * query_length, num_query_heads, value_head_size]
     query: torch.Tensor,  # [num_seqs * query_length, num_query_heads, head_size]
@@ -4774,6 +4919,8 @@ def pa_decode_gluon(
     sinks: torch.Tensor = None,
     sliding_window: int = 0,
     ps: bool = True,
+    output_gate: torch.Tensor = None,  # [num_seqs * query_length, num_query_heads, value_head_size]
+    query_start_loc: torch.Tensor = None,  # [num_seqs + 1]
 ) -> None:
     """
     Paged Attention Decode with FP8/BF16/FP16 Support.
@@ -4823,7 +4970,10 @@ def pa_decode_gluon(
         Scaling factor for attention scores, typically 1/sqrt(head_size).
 
     query_length : int
-        Length of query sequences. Must be <= 4.
+        Length of query sequences. Must be <= 4, except on the PS kernel with a
+        single KV head, which spreads the query tokens over the launch grid.
+        On that kernel, it must be less than sliding_window when
+        sliding_window > 0.
 
     max_context_partition_num : int
         Maximum number of context partitions.
@@ -4868,7 +5018,7 @@ def pa_decode_gluon(
         - Minimum shape: [num_seqs, num_kv_heads, max_context_partition_num,
           query_length * query_group_size, value_head_size]
         - The last dimension must have stride 1; larger reusable buffers are allowed.
-        - Dtype: defaults to query.dtype when allocated internally.
+        - Dtype: torch.bfloat16 if compute_type is FP8, otherwise compute_type
         - Not used for one-shot execution (a single partition).
 
     alibi_slopes : torch.Tensor, optional
@@ -4877,6 +5027,24 @@ def pa_decode_gluon(
         - Dtype: torch.float32
         - Default: None (no ALiBi)
 
+    output_gate : torch.Tensor, optional
+        Sigmoid output gate: the result is out * sigmoid(output_gate), as in the
+        Qwen3-Next gated attention.
+        - Shape: same as output; dtype: output.dtype; last dimension with stride 1
+        - Applied in the PS reduce, so it needs ps=True and
+          max_context_partition_num > 1; other paths are rejected.
+        - Default: None (no gate)
+
+    query_start_loc : torch.Tensor, optional
+        Cumulative query offsets for ragged batches. Sequence i owns rows
+        [query_start_loc[i], query_start_loc[i + 1]) of query/output (and of a
+        per-token query_scale and output_gate). query_length must be >= every
+        per-sequence query length; otherwise the result is undefined. Rows not
+        owned by any sequence are left untouched. Only supported on the PS path.
+        - Shape: [num_seqs + 1], on the same device as query
+        - Dtype: torch.int32
+        - Default: None (every sequence has exactly query_length rows)
+
     Returns
     -------
     None
@@ -4884,7 +5052,9 @@ def pa_decode_gluon(
 
     Notes
     -----
-    - query_length * query_group_size must be <= 64
+    - query_length * query_group_size must be <= 64; on the PS kernel with a
+      single KV head only query_group_size must be <= 64, and query_length
+      must be less than sliding_window when sliding_window > 0
     - kv_block_size must be one of [16, 64, 1024]
     - When query_length > 1, automatic transpose operations are performed
       between standard and gluon layouts
@@ -4913,7 +5083,20 @@ def pa_decode_gluon(
     num_query_heads = query.shape[1]
     head_size = query.shape[-1]
     value_head_size = output.shape[-1]
-    batch_size = query.shape[0] // query_length
+    is_varlen = query_start_loc is not None
+    if is_varlen:
+        assert (
+            query_start_loc.dtype == aiter.dtypes.i32
+            and query_start_loc.dim() == 1
+            and query_start_loc.is_contiguous()
+            and query_start_loc.device == query.device
+        ), "query_start_loc must be a contiguous 1D int32 tensor on query's device"
+        batch_size = query_start_loc.shape[0] - 1
+        assert (
+            context_lengths.shape[0] == batch_size == block_tables.shape[0]
+        ), "context_lengths and block_tables must have len(query_start_loc) - 1 rows"
+    else:
+        batch_size = query.shape[0] // query_length
     num_kv_heads = key_cache.shape[1]
     query_group_size = num_query_heads // num_kv_heads
     # Calculate equivalent group sizes for kernel configuration
@@ -4928,8 +5111,27 @@ def pa_decode_gluon(
     # if sliding_window > 0 and kv_block_size != 1024:
     #     max_context_partition_num = 1
     grid = (batch_size, num_kv_heads, max_context_partition_num)
+    one_shot = max_context_partition_num <= 1
+    ps = ps or one_shot
+    uses_persistent_kernel = _uses_ps_kernel(ps, sliding_window, kv_block_size)
 
-    assert query_length <= 4, f"query_length == {query_length} exceeds maximum of 4"
+    # A single-KV-head PS launch spreads the query tokens over the grid (see
+    # _ps_query_split), so only the group bounds its query tile. The other
+    # kernels hold every query token of a sequence in one tile.
+    if num_kv_heads == 1 and uses_persistent_kernel:
+        assert (
+            query_group_size <= 64
+        ), f"query_group_size={query_group_size} exceeds maximum of 64"
+        # Each query token sees sliding_window - query_length keys. A window
+        # that is not longer than the query masks all keys.
+        assert (
+            sliding_window <= 0 or query_length < sliding_window
+        ), f"query_length={query_length} must be less than sliding_window={sliding_window}"
+    else:
+        assert query_length <= 4, f"query_length == {query_length} exceeds maximum of 4"
+        assert (
+            equivalent_query_group_size <= 64
+        ), f"equivalent_query_group_size={equivalent_query_group_size} exceeds maximum of 64"
     # Validate input params constraint
     assert query.dtype in [
         aiter.dtypes.fp8,
@@ -4950,9 +5152,6 @@ def pa_decode_gluon(
         aiter.dtypes.bf16,
         aiter.dtypes.fp16,
     ], f"output tensor only support dtype in [{aiter.dtypes.bf16, aiter.dtypes.fp16}], but got output.dtype == {output.dtype}"
-    assert (
-        equivalent_query_group_size <= 64
-    ), f"equivalent_query_group_size={equivalent_query_group_size} exceeds maximum of 64"
 
     assert (
         len(output.shape) == 3
@@ -4984,9 +5183,33 @@ def pa_decode_gluon(
         f"but got shape {key_cache.shape}"
     )
 
-    one_shot = max_context_partition_num <= 1
-    ps = ps or one_shot
-    uses_persistent_kernel = ps and not (sliding_window > 0 and kv_block_size == 1024)
+    output_gate_5d = None
+    if output_gate is not None:
+        assert output_gate.shape == output.shape, (
+            f"output_gate must match output {tuple(output.shape)}, "
+            f"but got {tuple(output_gate.shape)}"
+        )
+        assert (
+            output_gate.dtype == output.dtype
+        ), f"output_gate dtype must be {output.dtype}, but got {output_gate.dtype}"
+        assert (
+            output_gate.stride(-1) == 1
+        ), "output_gate must have stride 1 in its last dimension"
+        if is_varlen:
+            output_gate_5d = _packed_rows_5d(
+                output_gate, num_kv_heads, query_group_size
+            )
+        else:
+            output_gate_5d = output_gate.view(
+                batch_size,
+                query_length,
+                num_kv_heads,
+                query_group_size,
+                value_head_size,
+            )
+        assert (
+            ps and not one_shot
+        ), "output_gate is applied in the PS reduce; it needs max_context_partition_num > 1"
 
     if exp_sums is None:
         exp_sums = torch.empty(
@@ -5007,6 +5230,7 @@ def pa_decode_gluon(
             dtype=aiter.dtypes.fp32,
         )
     if temporary_output is None:
+        # Must match the attention kernels' OUTPUT_DTYPE.
         temporary_output = torch.empty(
             batch_size,
             num_kv_heads,
@@ -5014,7 +5238,9 @@ def pa_decode_gluon(
             equivalent_query_group_size,
             value_head_size,
             device=query.device,
-            dtype=query.dtype,
+            dtype=(
+                aiter.dtypes.bf16 if compute_type == aiter.dtypes.fp8 else compute_type
+            ),
         )
     elif not one_shot:
         required_shape = (
@@ -5068,9 +5294,14 @@ def pa_decode_gluon(
             ), f"Expected query_scale.shape[-1] == 1, but got query_scale.shape[-1]={query_scale.shape[-1]}"
             query_quant_mode = 1
             # Reshape query_scale to 5D: [num_seqs, query_length, num_kv_heads, query_group_size, 1]
-            query_scale_5d = query_scale.reshape(
-                batch_size, query_length, num_kv_heads, query_group_size, 1
-            )
+            if is_varlen:
+                query_scale_5d = _packed_rows_5d(
+                    query_scale, num_kv_heads, query_group_size
+                )
+            else:
+                query_scale_5d = query_scale.reshape(
+                    batch_size, query_length, num_kv_heads, query_group_size, 1
+                )
             stride_query_scale_bs = query_scale_5d.stride(0)
             stride_query_scale_qlen = query_scale_5d.stride(1)
             stride_query_scale_kv_head = query_scale_5d.stride(2)
@@ -5152,18 +5383,23 @@ def pa_decode_gluon(
     if value_cache.dtype == aiter.dtypes.fp8:
         fp8_max_value = torch.finfo(aiter.dtypes.fp8).max
 
-    # Reshape query to 5D for direct read access
-    query_5d = query.reshape(
-        batch_size, query_length, num_kv_heads, query_group_size, head_size
-    )
-    # Reshape output to 5D for direct write access
-    output_5d = output.reshape(
-        batch_size,
-        query_length,
-        num_kv_heads,
-        query_group_size,
-        value_head_size,
-    )
+    if is_varlen:
+        # Kernels address packed rows through stride(1) and ignore stride(0).
+        query_5d = _packed_rows_5d(query, num_kv_heads, query_group_size)
+        output_5d = _packed_rows_5d(output, num_kv_heads, query_group_size)
+    else:
+        # Reshape query to 5D for direct read access
+        query_5d = query.reshape(
+            batch_size, query_length, num_kv_heads, query_group_size, head_size
+        )
+        # Reshape output to 5D for direct write access
+        output_5d = output.reshape(
+            batch_size,
+            query_length,
+            num_kv_heads,
+            query_group_size,
+            value_head_size,
+        )
     # ==================== ATTENTION DECODE KERNEL EXECUTION ====================
     # Determine output tensor and strides based on one_shot mode
     output_for_kernel = output_5d if one_shot else temporary_output
@@ -5222,6 +5458,7 @@ def pa_decode_gluon(
         sinks_ptr=sinks,
         PS=ps,
         CDNA_VERSION=cdna_version,
+        query_start_loc_ptr=query_start_loc,
     )
     # output is already reshaped via output_5d view
     if not one_shot:
@@ -5252,4 +5489,11 @@ def pa_decode_gluon(
             CONTEXT_PARTITION_SIZE=context_partition_size,
             PS=ps,
             context_partition_num=max_context_partition_num,
+            output_gate_ptr=output_gate_5d,
+            stride_output_gate=(
+                output_gate_5d.stride()[:4]
+                if output_gate_5d is not None
+                else (0, 0, 0, 0)
+            ),
+            query_start_loc_ptr=query_start_loc,
         )

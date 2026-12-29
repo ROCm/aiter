@@ -2,13 +2,17 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import re
 
 import torch
 from torch import Tensor
 
+from .. import logger
 from ..jit.core import AITER_CSRC_DIR, compile_ops
+from ..jit.utils.moe_recipes import MOE_MODULE_ABI_TAG
 from ..utility import dtypes
 from .enum import ActivationType, QuantType
+from .moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 torch.int4 = getattr(torch, "int4", torch.uint32)
 
@@ -186,6 +190,21 @@ def fmoe(
 ) -> None: ...
 
 
+@compile_ops("module_moe_g1u1_bf16_small_m", ffi_type="ctypes")
+def fmoe_g1u1_bf16_small_m(
+    out: Tensor,
+    input: Tensor,
+    gate: Tensor,
+    down: Tensor,
+    topk_ids: Tensor,
+    topk_weights: Tensor,
+    act_workspace: Tensor,
+    topk: int,
+    gate_is_shuffled: bool,
+    down_is_shuffled: bool,
+) -> None: ...
+
+
 @compile_ops("module_moe_fmoe_asm", ffi_type="ctypes")
 def fmoe_int8_g1u0(
     out: Tensor,
@@ -222,6 +241,7 @@ def fmoe_g1u1(
     kernelName: str | None = "",
     fc2_smooth_scale: Tensor | None = None,
     activation: int | None = ActivationType.Silu.value,
+    intermediate_pad: int = 0,
 ) -> None: ...
 
 
@@ -353,12 +373,16 @@ def cmdGenFunc_ck_moe_stage(
     use_non_temporal_load: bool = False,
     dst_type: str | None = None,
     is_shuffled: bool = True,
+    swiglu_limit: float | None = None,
 ):
 
     mul_routed_weight_stage = 2 if sorted_weights is None else 1
     is_splitk = splitk > 1 and not kernelName
     is_splitk = is_splitk or (bool(kernelName) and "Splitk" in kernelName)
     outtype = str2dtype_dict[dst_type] if is_splitk else out.dtype
+    runtime_swiglu_limit = (
+        normalize_swiglu_limit(swiglu_limit) is not None if swiglu_limit else False
+    )
     md_name, blob_gen_cmd = get_moe_stage_module(
         hidden_states.dtype,
         w1.dtype,
@@ -368,6 +392,7 @@ def cmdGenFunc_ck_moe_stage(
         mul_routed_weight_stage,
         is_shuffled,
         is_splitk,
+        runtime_swiglu_limit,
     )
     return {
         "md_name": md_name,
@@ -434,6 +459,7 @@ def ck_moe_stage1(
     use_non_temporal_load: bool = False,
     dst_type: str | None = None,
     is_shuffled: bool = True,
+    swiglu_limit: float = 0.0,
 ) -> None: ...
 
 
@@ -502,6 +528,9 @@ def moe_cktile2stages_gemm1(
     split_k: int | None = 1,
     kernel_name: str = "",
 ):
+    """Y's width selects the kernel: N = WQ.size(1) writes raw gate|up (split-k
+    kernel, any split_k), N/2 applies the gated activation (split_k must be 1).
+    Relu2 is gate-only: Y is N wide and split_k must be 1."""
     return moe_cktile2stages_gemm1_ck(
         XQ,
         WQ,
@@ -611,6 +640,7 @@ def get_moe_stage_module(
     mul_routed_weight_stage,
     preshuffle_mode=False,
     is_splitk=False,
+    runtime_swiglu_limit=False,
 ):
     if isinstance(activation, int):
         activation = ActivationType(activation)
@@ -630,10 +660,22 @@ def get_moe_stage_module(
         QuantType.per_1x128 if quant_type == QuantType.per_128x128 else quant_type
     )
     act = str(activation).split(".")[-1].lower()
+    if runtime_swiglu_limit and (
+        Adtype != "f8"
+        or Bdtype != "f8"
+        or act != "silu"
+        or quant_type not in RUNTIME_SILU_LIMIT_QUANT_TYPES
+        or is_splitk
+    ):
+        raise ValueError(
+            "Runtime SwiGLU limit requires non-split FP8 per_1x128 / per_Token / "
+            "per_Tensor CK SiLU"
+        )
     quant_type = str(quant_type).split(".")[-1].lower()
 
     parts = [
         "module_moe_ck2stages",
+        MOE_MODULE_ABI_TAG,
         Adtype,
         Bdtype,
         "preshuffle_on" if preshuffle_mode else "preshuffle_off",
@@ -644,12 +686,37 @@ def get_moe_stage_module(
     ]
     if is_splitk:
         parts.append("splitk")
+    if runtime_swiglu_limit:
+        parts.append("runtime_swiglu_limit")
     md_name = "_".join(parts)
+    runtime_limit_arg = " --runtime-swiglu-limit" if runtime_swiglu_limit else ""
     blob_gen_cmd = [
-        f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gen_instances.py -a {Adtype} -b {Bdtype} -c {Cdtype} -q {quant_type} -act {act} -m {mul_routed_weight_stage} {preshuffle_str} {splitk_str} -w {{}}"
+        f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gen_instances.py -a {Adtype} -b {Bdtype} -c {Cdtype} -q {quant_type} -act {act} -m {mul_routed_weight_stage} {preshuffle_str} {splitk_str}{runtime_limit_arg} -w {{}}"
     ]
 
     return md_name, blob_gen_cmd
+
+
+_CK_NAME_BLOCK = re.compile(r"moe_ck2stages_gemm[12]_\d+x(\d+)x")
+
+
+@functools.lru_cache(maxsize=1024)
+def _ck_name_for_block(kernel_name, block_m, quant_type):
+    """The CK 2-stage kernel name to launch on tokens sorted in blocks of `block_m`.
+
+    A named kernel ignores `block_m`. If its own block is another one, launch FP8
+    per_1x128 calls without a name, so that CK picks its kernel for `block_m`.
+    """
+    if quant_type not in (QuantType.per_1x128, QuantType.per_128x128):
+        return kernel_name
+    named = _CK_NAME_BLOCK.match(kernel_name or "")
+    if named is None or block_m is None or int(named[1]) == block_m:
+        return kernel_name
+    logger.warning(
+        f"[fused_moe] {kernel_name} runs blocks of {named[1]}, but the tokens are "
+        f"sorted in blocks of {block_m}; using CK's default kernel for {block_m}"
+    )
+    return ""
 
 
 def ck_moe_stage1_fwd(
@@ -671,7 +738,40 @@ def ck_moe_stage1_fwd(
     splitk: int | None = 1,
     use_non_temporal_load: bool | None = False,
     dst_type: torch.dtype | None = None,
+    swiglu_limit: float | None = None,
 ):
+    kernelName = _ck_name_for_block(kernelName, block_m, quant_type)
+    if activation == ActivationType.Relu2:
+        if sorted_weights is not None:
+            raise ValueError(
+                "ck_moe_stage1_fwd: ActivationType.Relu2 does not support "
+                "sorted_weights at this entry point; CK applies the routed "
+                "weight before squaring (relu(r*x)**2 instead of "
+                "r*relu(x)**2). Apply routed weights in stage 2 instead."
+            )
+        expected_n = w1.shape[1]
+        if out.shape[-1] != expected_n:
+            raise ValueError(
+                "ck_moe_stage1_fwd: ActivationType.Relu2 is gate-only, so "
+                f"out must be w1.shape[1]={expected_n} wide; got "
+                f"out.shape[-1]={out.shape[-1]}. A narrower (gated-style "
+                "half-width) output buffer would let CK write beyond the "
+                "allocation."
+            )
+    limit = normalize_swiglu_limit(swiglu_limit) if swiglu_limit else None
+    if limit is not None:
+        if quant_type == QuantType.per_128x128:
+            quant_type = QuantType.per_1x128
+        if (
+            activation != ActivationType.Silu
+            or quant_type not in RUNTIME_SILU_LIMIT_QUANT_TYPES
+        ):
+            raise ValueError(
+                "Runtime clamp requires per_1x128 / per_Token / per_Tensor CK SiLU"
+            )
+        if kernelName and ("Splitk" in kernelName or "_silu_" not in kernelName):
+            raise ValueError("Runtime clamp requires a non-split CK SiLU kernel")
+        splitk = 0
     ck_moe_stage1(
         hidden_states,
         w1,
@@ -691,7 +791,8 @@ def ck_moe_stage1_fwd(
         int(splitk) if splitk is not None else splitk,
         use_non_temporal_load,
         None if dst_type is None else dtype2str_dict[dst_type],
-        is_shuffled=getattr(w1, "is_shuffled", False),
+        getattr(w1, "is_shuffled", False),
+        limit or 0.0,
     )
     return out
 
@@ -714,6 +815,7 @@ def ck_moe_stage2_fwd(
     activation: ActivationType = ActivationType.Silu,
     use_non_temporal_load: bool | None = False,
 ):
+    kernelName = _ck_name_for_block(kernelName, block_m, quant_type)
     ck_moe_stage2(
         inter_states,
         w1,

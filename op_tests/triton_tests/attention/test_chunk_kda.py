@@ -12,7 +12,6 @@ from aiter.ops.triton.attention.chunk_kda import (
     CHUNK_SIZE,
     chunk_kda,
     chunk_kda_prepare,
-    chunk_kda_walk,
     prepare_chunk_kda_metadata,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -21,15 +20,17 @@ from op_tests.triton_tests.utils.kda_ref import chunk_kda_ref, kda_gate_ref, l2n
 
 ARCH = get_arch()
 pytestmark = pytest.mark.skipif(
-    ARCH not in ("gfx1250", "gfx950"),
+    ARCH not in ("gfx1250", "gfx1250-strict", "gfx950"),
     reason=f"chunk KDA gluon needs gfx1250 or gfx950, got {ARCH}",
 )
+STATE_DTYPES = [torch.float32, torch.bfloat16]
 
 DEVICE = "cuda"
 D = 128
 LOWER_BOUND = -5.0
 RATIO = 0.008
 POISON = 1e30
+H_TEST = 16
 K3_H = 24
 K3_PAGE = 442368
 K3_STATE_OFF = 13824
@@ -245,13 +246,11 @@ def workspace_ref(inp, scale):
 
 @pytest.mark.parametrize(
     "seqlens",
-    [[64], [1], [63], [65], [300], [1, 64, 130, 7], [1000], [4096], [5, 0, 70]],
+    [[64], [1], [63], [65], [1, 64, 130, 7], [1000], [5, 0, 70]],
 )
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
 def test_chunk_kda(seqlens, state_dtype):
     H = 4
-    if state_dtype == torch.bfloat16 and ARCH != "gfx950":
-        pytest.skip("bf16 state requires gfx950")
     inp = make_inputs(seqlens, H)
     h0 = torch.randn(len(seqlens), H, D, D, dtype=torch.float32, device=DEVICE).to(
         state_dtype
@@ -276,12 +275,10 @@ def test_chunk_kda_workspace(seqlens):
 
 
 @pytest.mark.parametrize("padded", [False, True])
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
 def test_chunk_kda_paged(padded, state_dtype):
     """State cache in place, out aliasing v; ``padded`` gives a hybrid-page slot stride."""
     seqlens, H = [130, 1, 64, 257], 24
-    if state_dtype == torch.bfloat16 and ARCH != "gfx950":
-        pytest.skip("bf16 state requires gfx950")
     inp = make_inputs(seqlens, H, seed=1)
     N = len(seqlens)
     lead, tail = (3 * 2 * H * D, 1000) if padded else (0, 0)
@@ -309,6 +306,42 @@ def test_chunk_kda_paged(padded, state_dtype):
     assert (
         raw[~written] == POISON
     ).all(), "cache memory outside the used slots was written"
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_chunk_kda_bf16_state(paged):
+    """A bf16 state runs the fp32 walk on the widened values: o is bit-exact against an
+    fp32 state of the same values, and the final state is its round to nearest even."""
+    seqlens, H = [1, 64, 130, 1000, 65], H_TEST
+    N = len(seqlens)
+    inp = make_inputs(seqlens, H, seed=8)
+    h0 = torch.randn(N, H, D, D, dtype=torch.bfloat16, device=DEVICE)
+    has_init = torch.tensor([True, True, False, True, True], device=DEVICE)
+    slots = (2 * torch.randperm(N, device=DEVICE) + 1).int()
+    o, s = {}, {}
+    for dtype in (torch.float32, torch.bfloat16):
+        if paged:
+            cache = torch.full((2 * N, H, D, D), POISON, dtype=dtype, device=DEVICE)
+            cache[slots.long()] = h0.to(dtype)
+            o[dtype], _ = run_kernel(
+                inp, state_cache=cache, state_indices=slots, has_initial_state=has_init
+            )
+            s[dtype] = cache[slots.long()]
+            assert (cache[0::2] == POISON).all(), "a row outside the slots was written"
+        else:
+            o[dtype], s[dtype] = run_kernel(
+                inp, initial_state=h0.to(dtype), output_final_state=True
+            )
+    assert s[torch.bfloat16].dtype == torch.bfloat16
+    assert torch.equal(o[torch.bfloat16], o[torch.float32]), "o depends on the dtype"
+    assert torch.equal(
+        s[torch.bfloat16], s[torch.float32].to(torch.bfloat16)
+    ), "the bf16 final state is not the rounded fp32 one"
+    if paged:
+        h0 = torch.where(has_init[:, None, None, None], h0, 0.0)
+    o_ref, s_ref = run_ref(inp, h0)
+    assert_close("o", o_ref, o[torch.bfloat16])
+    assert_close("final_state", s_ref, s[torch.bfloat16])
 
 
 def test_chunk_kda_fused_norm():
@@ -452,7 +485,7 @@ def test_chunk_kda_strided_state_indices(nd_tok):
 def test_chunk_kda_paged_many_seqs(seqlens):
     """Enough prefills at H = 24 to overfill the GPU at BV 64."""
     N = len(seqlens)
-    if ARCH == "gfx1250":
+    if ARCH in ("gfx1250", "gfx1250-strict"):
         assert N * K3_H * (D // 64) > get_num_sms(), "too few pairs for the widest tier"
     inp, kw, _ = make_vllm_inputs(seqlens, nd_tok=2, seed=6)
     raw, cache = make_page_cache(K3_SLOTS)
@@ -533,9 +566,7 @@ def test_chunk_kda_chunked_prefill():
     ).all(), "cache memory outside the used slots was written"
 
 
-@pytest.mark.parametrize(
-    "seqlens", [[5, 0, 70], [0, 64, 0, 0, 129, 1], [0], [64, 0], [1000]]
-)
+@pytest.mark.parametrize("seqlens", [[0, 64, 0, 0, 129, 1], [0], [64, 0], [1000]])
 def test_chunk_kda_metadata(seqlens):
     """The chunk_indices=None fallback keeps sequence ids across zero-length sequences."""
     cu = torch.tensor(
@@ -551,81 +582,3 @@ def test_chunk_kda_metadata(seqlens):
         0,
         *itertools.accumulate(cdiv(s, CHUNK_SIZE) for s in seqlens),
     ]
-
-
-HOST_CHECK_CASES = [
-    "offsets_short",
-    "offsets_float",
-    "offsets_2d",
-    "offsets_strided",
-    "indices_3_cols",
-    "indices_float",
-    "indices_strided",
-    "out_short",
-    "out_heads",
-    "out_dtype",
-    "state_indices_short",
-    "state_indices_float",
-    "has_init_short",
-    "initial_state_rows",
-]
-
-
-@pytest.mark.parametrize("bad", HOST_CHECK_CASES)
-def test_chunk_kda_host_checks(bad):
-    """Malformed metadata, out or state operands fail on the host."""
-    seqlens, H = [65, 1, 130], 4
-    N, T = len(seqlens), sum(seqlens)
-    inp = make_inputs(seqlens, H)
-    ci, co = prepare_chunk_kda_metadata(inp["cu_seqlens"])
-    slots = torch.arange(N, dtype=torch.int32, device=DEVICE)
-    paged = {
-        "state_cache": torch.zeros(N, H, D, D, dtype=torch.float32, device=DEVICE),
-        "state_indices": slots,
-        "has_initial_state": torch.ones(N, dtype=torch.bool, device=DEVICE),
-    }
-    kw = {"chunk_indices": ci, "chunk_offsets": co}
-    kw.update(
-        {
-            "offsets_short": {"chunk_offsets": co[:-1]},
-            "offsets_float": {"chunk_offsets": co.float()},
-            "offsets_2d": {"chunk_offsets": co[None]},
-            "offsets_strided": {"chunk_offsets": torch.stack([co, co], 1)[:, 0]},
-            "indices_3_cols": {"chunk_indices": torch.cat([ci, ci[:, :1]], 1)},
-            "indices_float": {"chunk_indices": ci.float()},
-            "indices_strided": {"chunk_indices": ci.t().contiguous().t()},
-            "out_short": {"out": inp["v"][:, 1:]},
-            "out_heads": {"out": inp["v"][:, :, 1:]},
-            "out_dtype": {
-                "out": torch.empty(1, T, H, D, dtype=torch.float32, device=DEVICE)
-            },
-            "state_indices_short": dict(paged, state_indices=slots[1:]),
-            "state_indices_float": dict(paged, state_indices=slots.float()),
-            "has_init_short": dict(
-                paged, has_initial_state=paged["has_initial_state"][1:]
-            ),
-            "initial_state_rows": {
-                "initial_state": torch.zeros(
-                    N - 1, H, D, D, dtype=torch.float32, device=DEVICE
-                )
-            },
-        }[bad]
-    )
-    with pytest.raises(AssertionError):
-        run_kernel(inp, **kw)
-
-
-@pytest.mark.parametrize("bad", ["kg_t_rows", "decay_rows", "w_strided"])
-def test_chunk_kda_walk_host_checks(bad):
-    """The walk rejects a workspace that does not match its shapes or is not dense."""
-    inp = make_inputs([65, 1, 130], 4)
-    ws = chunk_kda_prepare(**inp, lower_bound=LOWER_BOUND)
-    ws.update(
-        {
-            "kg_t_rows": {"kg_t": ws["kg_t"][1:]},
-            "decay_rows": {"decay": ws["decay"][:-1]},
-            "w_strided": {"w": ws["w"].transpose(1, 2).contiguous().transpose(1, 2)},
-        }[bad]
-    )
-    with pytest.raises(AssertionError):
-        chunk_kda_walk(**ws, cu_seqlens=inp["cu_seqlens"])

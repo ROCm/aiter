@@ -11,16 +11,14 @@ import os
 
 import triton
 
-from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 logger = AiterTritonLogger()
 
 from aiter.ops.triton.utils.config_utils import (
-    AITER_TRITON_CONFIGS_PATH,
     USE_LRU_CACHE,
-    _dtype_dir,
     load_config_json,
+    resolve_config_dir,
 )
 
 
@@ -56,6 +54,20 @@ def autotune_configs(
     return [default_config if default_config is not None else configs[0]]
 
 
+def config_from_entry(
+    entry: dict, fallback: triton.Config | None = None
+) -> triton.Config:
+    """``triton.Config`` of a published entry: its ``num_warps`` / ``num_stages``
+    (from ``fallback`` when absent, else required) and its other keys as kwargs."""
+    entry = dict(entry)
+    if fallback is None:
+        num_warps, num_stages = entry.pop("num_warps"), entry.pop("num_stages")
+    else:
+        num_warps = entry.pop("num_warps", fallback.num_warps)
+        num_stages = entry.pop("num_stages", fallback.num_stages)
+    return triton.Config(entry, num_warps=num_warps, num_stages=num_stages)
+
+
 @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
 def _get_tuned_kernel_entry(
     op: str, config_name: str, kernel_name: str, backend: str
@@ -65,13 +77,9 @@ def _get_tuned_kernel_entry(
     Do NOT use this directly — the entry is the shared cached object, so
     ``get_tuned_kernel_config()`` copies it before handing it out.
     """
-    arch = arch_info.get_arch()
-    # Nested layout of configs/AGENTS.md: <arch>/<backend>/<op>/<d_type>/DEFAULT.json,
-    # <d_type> being the config name lowercased with dashes folded to underscores.
-    dtype_dir = _dtype_dir(config_name)
-    config_path = (
-        f"{AITER_TRITON_CONFIGS_PATH}/{arch}/{backend}/{op}/{dtype_dir}/DEFAULT.json"
-    )
+    # Nested layout of configs/AGENTS.md: <arch>/<backend>/<op>/<d_type>/DEFAULT.json, or
+    # the <arch>/<cu_num>cu/ tree of this device's CU count (resolve_config_dir()).
+    config_path = f"{resolve_config_dir(op, config_name, backend=backend)}/DEFAULT.json"
     published = load_config_json(config_path, required=False) or {}
     return config_path, published.get(kernel_name)
 
@@ -125,7 +133,4 @@ def get_tuned_kernel_config(
             fallback,
         )
         return fallback
-    entry = dict(entry)
-    num_warps = entry.pop("num_warps", fallback.num_warps)
-    num_stages = entry.pop("num_stages", fallback.num_stages)
-    return triton.Config(entry, num_warps=num_warps, num_stages=num_stages)
+    return config_from_entry(entry, fallback)

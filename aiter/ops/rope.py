@@ -327,7 +327,7 @@ def rope_2d_fwd_impl(
     Input and output should be in (b, s, h, d) where s = H * W.
     cos_h and sin_h are in (1, H', 1, h, d // 4) if reuse_freqs_front_part is true. Otherwise,
     it should be in (1, H', 1, h, d // 2) where H' >= H.
-    cos_w and sin_w are in (1, 1, W', h, d // 2) if reuse_freqs_front_part is true. Otherwise,
+    cos_w and sin_w are in (1, 1, W', h, d // 4) if reuse_freqs_front_part is true. Otherwise,
     it should be in (1, 1, W', h, d // 2) where W' >= W.
     rotate_style: 0 - NEOX style which rotates the 2nd half of elements, 1 - GPT-J style which rotates odd part.
     When rotate dim is smaller than d, front part is just copied if nope_first is true, or later part is copied
@@ -354,7 +354,7 @@ def rope_2d_bwd_impl(
     output_grads and input_grads should be in (b, s, h, d) where s = H * W.
     cos_h and sin_h are in (1, H', 1, h, d // 4) if reuse_freqs_front_part is true. Otherwise,
     it should be in (1, H', 1, h, d // 2) where H' >= H.
-    cos_w and sin_w are in (1, 1, W', h, d // 2) if reuse_freqs_front_part is true. Otherwise,
+    cos_w and sin_w are in (1, 1, W', h, d // 4) if reuse_freqs_front_part is true. Otherwise,
     it should be in (1, 1, W', h, d // 2) where W' >= W.
     rotate_style: 0 - NEOX style which rotates the 2nd half of elements, 1 - GPT-J style which rotates odd part.
     When rotate dim is smaller than d, front part is just copied if nope_first is true, or later part is copied
@@ -1279,11 +1279,9 @@ class RoPE2D(autograd.Function):
                 cos_width,
                 sin_width,
                 ctx.img_height,
-                ctx.img_height,
+                ctx.img_width,
                 ctx.rotate_style,
                 ctx.reuse_freqs_front_part,
                 ctx.nope_first,
             ),
-            None,
-            None,
-        )
+        ) + (None,) * 9

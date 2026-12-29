@@ -19,7 +19,7 @@ def mha_v4_per_tensor_amax_kernel(
     numel,
     BLOCK_SIZE: tl.constexpr,
 ):
-    block = tl.program_id(0)
+    block = tl.program_id(0).to(tl.int64)
     offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     values = tl.load(input_ptr + offsets, mask=offsets < numel, other=0.0).to(
         tl.float32
@@ -69,7 +69,7 @@ def mha_v4_per_tensor_quant_kernel(
     IS_INT8: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    block = tl.program_id(0)
+    block = tl.program_id(0).to(tl.int64)
     offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < numel
     values = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
@@ -405,84 +405,6 @@ def _e2m1_pack_native(value_lo, value_hi):
         is_pure=True,
         pack=1,
     ).to(tl.uint8)
-
-
-@triton.jit
-def sage_quant_v_fp4_colmajor_kernel(
-    v_ptr,  # V [b, h_kv, S, D] (any strides -- a permuted view is fine, no copy needed)
-    out_ptr,  # uint8 [b, h_kv, nT*8192] col-major fp4 operand blocks
-    desc_ptr,  # fp32 [b, h_kv, D]  per-channel descale = amax_over_S / 6
-    kperm_ptr,  # int32 [64]  'meas' kv-col permutation (col kk holds token kperm[kk])
-    stride_vb,
-    stride_vh,
-    stride_vs,
-    stride_vd,
-    stride_ob,
-    stride_oh,
-    stride_db,
-    stride_dh,
-    h_kv,
-    nT,
-    S,
-):
-    """Pack per-channel fp4 (E2M1) V into the f4f4 kernel's col-major LDS operand layout:
-    per 128-kv tile, 8 blocks of 1024 B (u = 2*n + k; n = head-dim 32-block 0..3, k = kv
-    64-half 0..1); each block is 64 kv-cols x 16 nibble-bytes (even chan -> low nibble, odd
-    chan -> high nibble). One program packs one 1024 B block. Cosine-equivalent to the numpy
-    packer; only exact E2M1 tie-midpoints may differ by one code (arbitrary, cosine-neutral).
-    """
-    pid = tl.program_id(0)
-    u = pid % 8
-    t = (pid // 8) % nT
-    bh = pid // (8 * nT)
-    bb = bh // h_kv
-    hh = bh % h_kv
-    n = u // 2  # head-dim 32-block
-    k = u % 2  # kv 64-half
-
-    kk = tl.arange(0, 64)
-    tok_in_half = tl.load(kperm_ptr + kk)  # [64]
-    token = t * 128 + k * 64 + tok_in_half  # [64] absolute kv token in S
-    jj = tl.arange(0, 16)
-    chan_lo = n * 32 + 2 * jj  # [16] even channels -> low nibble
-    chan_hi = n * 32 + 2 * jj + 1  # [16] odd channels -> high nibble
-
-    vbase = v_ptr + bb * stride_vb + hh * stride_vh
-    dbase = desc_ptr + bb * stride_db + hh * stride_dh
-    row = token[:, None] * stride_vs  # [64,1]
-
-    token_mask = token[:, None] < S
-    v_lo = tl.load(
-        vbase + row + chan_lo[None, :] * stride_vd,
-        mask=token_mask,
-        other=0.0,
-    ).to(tl.float32)
-    v_hi = tl.load(
-        vbase + row + chan_hi[None, :] * stride_vd,
-        mask=token_mask,
-        other=0.0,
-    ).to(tl.float32)
-    d_lo = tl.load(dbase + chan_lo)  # [16]
-    d_hi = tl.load(dbase + chan_hi)
-
-    y_lo = v_lo / d_lo[None, :]
-    y_hi = v_hi / d_hi[None, :]
-
-    code_lo = _e2m1_code(y_lo)
-    code_hi = _e2m1_code(y_hi)
-    byte = (code_lo | (code_hi << 4)).to(tl.uint8)  # [64,16]
-
-    block_bytes: tl.constexpr = 1024
-    obase = out_ptr + bb * stride_ob + hh * stride_oh + t * 8192 + u * block_bytes
-    ooff = kk[:, None] * 16 + jj[None, :]
-    tl.store(obase + ooff, byte)
-
-    slack = tl.arange(0, 64)
-    tl.store(
-        out_ptr + tl.num_programs(0) * block_bytes + slack,
-        0,
-        mask=(pid == 0) & (slack < 64),
-    )
 
 
 @triton.jit
@@ -1368,8 +1290,10 @@ _sage_quant_repr = make_kernel_repr(
     "sage_quant_kernel",
     [
         "SEQLEN_K_PADDED",
+        "QUANTIZE_V",
         "INT8_MAX",
         "D",
+        "D_V",
         "BLK_Q",
         "BLK_K",
     ],
@@ -1428,9 +1352,10 @@ def sage_quant_kernel(
     SEQLEN_Q,
     SEQLEN_K,
     SEQLEN_K_PADDED: tl.constexpr,
-    FP8_MAX: tl.constexpr,
+    QUANTIZE_V: tl.constexpr,
     INT8_MAX: tl.constexpr,
     D: tl.constexpr,
+    D_V: tl.constexpr,
     BLK_Q: tl.constexpr,
     BLK_K: tl.constexpr,
 ):
@@ -1438,7 +1363,8 @@ def sage_quant_kernel(
 
     offs_blk_q = tl.arange(0, BLK_Q)
     offs_blk_k = tl.arange(0, BLK_K)
-    offs_d = tl.arange(0, D)
+    BLOCK_D: tl.constexpr = triton.next_power_of_2(D)
+    offs_d = tl.arange(0, BLOCK_D)
 
     if pid < q_task_count:
         # here we do Q
@@ -1462,12 +1388,15 @@ def sage_quant_kernel(
         q_output_ptrs = Q_Output + q_out_offs
         q_scale_ptrs = Q_Scale + off_b * stride_qsz + off_h * stride_qsh + off_blk
 
+        q_mask = offs_qn[:, None] < SEQLEN_Q
+        if D != BLOCK_D:
+            q_mask = q_mask & (offs_d[None, :] < D)
         _general_quant_kernel(
             q_input_ptrs,
             q_output_ptrs,
             q_scale_ptrs,
             INT8_MAX,
-            offs_qn[:, None] < SEQLEN_Q,
+            q_mask,
             sm_scale=sm_scale,
         )
     elif pid >= q_task_count and pid < q_task_count + k_task_count:
@@ -1494,30 +1423,36 @@ def sage_quant_kernel(
         k_output_ptrs = K_Output + k_out_offs
         k_scale_ptrs = K_Scale + off_b * stride_ksz + off_h * stride_ksh + off_blk
 
+        k_mask = offs_kn[:, None] < SEQLEN_K
+        if D != BLOCK_D:
+            k_mask = k_mask & (offs_d[None, :] < D)
         _general_quant_kernel(
             k_input_ptrs,
             k_output_ptrs,
             k_scale_ptrs,
             INT8_MAX,
-            offs_kn[:, None] < SEQLEN_K,
+            k_mask,
         )
-    else:
-        # V
+    elif QUANTIZE_V:
+        # V, only when it is quantized (FP8). A 16-bit V is passed through by
+        # the wrapper, which then launches no V programs.
         _pid = pid - (q_task_count + k_task_count)
         off_blk, off_h, off_b = pid_grid_3d(_pid, K_NUM_BLKS, K_HEAD, BATCH)
         offs_kn = off_blk * BLK_K + offs_blk_k
 
+        BLOCK_D_V: tl.constexpr = triton.next_power_of_2(D_V)
+        offs_vd = offs_d if BLOCK_D_V == BLOCK_D else tl.arange(0, BLOCK_D_V)
         v_offs = (
             off_b * stride_vz
             + off_h * stride_vh
             + offs_kn[:, None] * stride_vn
-            + offs_d[None, :] * stride_vd
+            + offs_vd[None, :] * stride_vd
         )
         v_out_offs = (
             off_b * stride_voz
             + off_h * stride_voh
             + offs_kn[:, None] * stride_von
-            + offs_d[None, :] * stride_vod
+            + offs_vd[None, :] * stride_vod
         )
 
         v_input_ptrs = V_Input + v_offs
@@ -1525,14 +1460,20 @@ def sage_quant_kernel(
 
         # just apply the per channel v_scales that have been computed outside
         v_scale_ptrs = (
-            V_Scale + off_b * stride_vsz + off_h * stride_vsh + offs_d[None, :]
+            V_Scale + off_b * stride_vsz + off_h * stride_vsh + offs_vd[None, :]
         )
-        v = tl.load(v_input_ptrs, mask=offs_kn[:, None] < SEQLEN_K, other=0.0)
-        v = v.to(tl.float32)
-        v_scales = tl.load(v_scale_ptrs)
+        v_mask = offs_kn[:, None] < SEQLEN_K
+        if D_V != BLOCK_D_V:
+            col_mask = offs_vd[None, :] < D_V
+            v_mask = v_mask & col_mask
+        v = tl.load(v_input_ptrs, mask=v_mask, other=0.0).to(tl.float32)
+        if D_V != BLOCK_D_V:
+            v_scales = tl.load(v_scale_ptrs, mask=col_mask, other=1.0)
+        else:
+            v_scales = tl.load(v_scale_ptrs)
         v_quant = v / v_scales
         v_quant = v_quant.to(v_output_ptrs.dtype.element_ty)
-        tl.store(v_output_ptrs, v_quant, mask=offs_kn[:, None] < SEQLEN_K)
+        tl.store(v_output_ptrs, v_quant, mask=v_mask)
 
 
 @triton.jit

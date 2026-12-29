@@ -26,9 +26,6 @@ import pytest
 import torch
 
 from aiter.ops.triton.fusions.mhc import mhc, mhc_post, mhc_post_pre
-from aiter.ops.triton.utils.mhc_config_utils import (
-    hip_post_dispatch_block as _hip_post_dispatch_block,
-)
 from aiter.test_common import checkAllclose
 from op_tests.triton_tests.utils.mhc_ref import (
     generate_mhc_inputs,
@@ -37,6 +34,7 @@ from op_tests.triton_tests.utils.mhc_ref import (
     is_doubly_stochastic,
     mhc_e2e_ref,
     mhc_post_torch,
+    mhc_pre_dsv4_torch,
     mhc_torch,
 )
 
@@ -833,8 +831,8 @@ def test_triton_mhc_post_matches_hip(M, n, C, dtype):
       - CUDA is unavailable
       - ``aiter.mhc_post`` is not built in this environment
       - ``n != 4`` (HIP kernel hardcodes ``hc_mult == 4``)
-      - The HIP dispatcher cannot pick a residual_block satisfying
-        ``C >= residual_block * 2`` (e.g. C=512 picks block=512 -> needs 1024).
+      - ``aiter.mhc_post`` does not run this C on this arch
+        (``mhc_post_supported``).
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required for mHC kernels")
@@ -844,16 +842,11 @@ def test_triton_mhc_post_matches_hip(M, n, C, dtype):
         pytest.skip("aiter.mhc_post hardcodes hc_mult == 4")
 
     from aiter.jit.utils import chip_info
+    from aiter.ops.mhc import mhc_post_supported
 
     arch_id = chip_info.get_gfx()
-    block = _hip_post_dispatch_block(C, arch_id)
-    if block is None:
-        pytest.skip(f"aiter.mhc_post requires C divisible by 256 (got C={C})")
-    if C < 2 * block:
-        pytest.skip(
-            f"aiter.mhc_post on {arch_id} picks residual_block={block} for C={C}; "
-            f"needs C >= {2 * block}"
-        )
+    if not mhc_post_supported(C, n, dtype, arch_id):
+        pytest.skip(f"aiter.mhc_post does not run C={C}, {dtype} on {arch_id}")
 
     torch.cuda.empty_cache()
     torch.manual_seed(0)
@@ -1161,10 +1154,7 @@ def _make_head_dsv4_inputs(M, n, C, dtype, device="cuda"):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mhc_pre_dsv4_correctness(M, n, C, dtype):
     """mhc_pre_dsv4 Triton forward matches the PyTorch reference."""
-    from aiter.ops.triton.fusions.mhc import (
-        _mhc_pre_dsv4_torch,
-        mhc_pre_dsv4,
-    )
+    from aiter.ops.triton.fusions.mhc import mhc_pre_dsv4
 
     residual, fn, scale, base = _make_pre_dsv4_inputs(M, n, C, dtype)
     eps, pre_eps, sink_eps = 1e-6, 1e-6, 1e-6
@@ -1181,7 +1171,7 @@ def test_mhc_pre_dsv4_correctness(M, n, C, dtype):
         hc_post_mult_value=post_mult,
         sinkhorn_repeat=sink_iters,
     )
-    post_ref, comb_ref, layer_ref = _mhc_pre_dsv4_torch(
+    post_ref, comb_ref, layer_ref = mhc_pre_dsv4_torch(
         residual, fn, scale, base, eps, pre_eps, sink_eps, post_mult, sink_iters
     )
 
@@ -1300,3 +1290,128 @@ def test_mhc_head_dsv4_empty_batch():
     residual, fn, scale, base = _make_head_dsv4_inputs(0, n, C, torch.bfloat16)
     out = mhc_head_dsv4(residual, fn, scale, base)
     assert out.shape == (0, C)
+
+
+# (M, n, C): rows, streams and columns that do and do not fill the kernels' tiles.
+_DSV4_GRAD_SHAPES = [(37, 4, 512), (9, 4, 5120), (20, 2, 100)]
+
+
+def _make_dsv4_grad_inputs(M, n, C, dtype, carried):
+    """``(residual, fn, scale, base[, pre_mix])`` that need gradients."""
+    torch.manual_seed(7)
+    rows = 2 * n + n * n
+    kw = {"dtype": torch.float32, "device": "cuda"}
+    inputs = [
+        torch.randn((M, n, C), dtype=dtype, device="cuda"),
+        torch.randn((rows, n * C), **kw) / (n * C) ** 0.5,
+        torch.rand((3,), **kw) + 0.5,
+        torch.randn((rows,), **kw),
+    ]
+    if carried:
+        inputs.append(torch.rand((M, n), **kw))
+    return [t.requires_grad_() for t in inputs]
+
+
+def _dsv4_pre(inputs, sinkhorn_repeat):
+    """``mhc_pre_dsv4`` at DeepSeek-V4.1's epsilons."""
+    from aiter.ops.triton.fusions.mhc import mhc_pre_dsv4
+
+    carried = {"pre_mix": inputs[4]} if len(inputs) == 5 else {}
+    return mhc_pre_dsv4(
+        *inputs[:4],
+        rms_eps=1e-20,
+        sinkhorn_repeat=sinkhorn_repeat,
+        **carried,
+    )
+
+
+def _dsv4_pre_fp64(inputs, sinkhorn_repeat):
+    """FP64 leaves and outputs of the same step. The DSv4 projection rounds fn."""
+    leaves = [t.detach().double() for t in inputs]
+    if len(inputs) == 4:
+        leaves[1] = inputs[1].detach().to(inputs[0].dtype).double()
+    leaves = [t.requires_grad_() for t in leaves]
+    params = (1e-20, 1e-6, 1e-6, 2.0, sinkhorn_repeat)
+    return leaves, mhc_pre_dsv4_torch(*leaves[:4], *params, *leaves[4:])
+
+
+def _assert_rounded_once(got, want, name):
+    """``got`` is the FP64 ``want`` in ``got.dtype``: one rounding plus FP32 error."""
+    info = torch.finfo(got.dtype)
+    rtol = 1e-4 if got.dtype == torch.float32 else 0.55 * info.eps
+    atol = 5e-6 * want.abs().max().item() + rtol * info.smallest_normal
+    torch.testing.assert_close(
+        got.double(), want, rtol=rtol, atol=atol, msg=lambda m: f"{name}: {m}"
+    )
+
+
+@pytest.mark.parametrize("M, n, C", _DSV4_GRAD_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mhc_pre_dsv4_carried_pre_mix(M, n, C, dtype):
+    """With pre_mix, the streams are contracted with it and fn stays in FP32."""
+    inputs = _make_dsv4_grad_inputs(M, n, C, dtype, carried=True)
+    got = _dsv4_pre(inputs, sinkhorn_repeat=20)
+    _, want = _dsv4_pre_fp64(inputs, sinkhorn_repeat=20)
+    for name, g, w in zip(("post", "comb", "layer_input", "pre"), got, want):
+        assert g.dtype == (dtype if name == "layer_input" else torch.float32)
+        _assert_rounded_once(g, w, name)
+
+
+@pytest.mark.parametrize("M, n, C", _DSV4_GRAD_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("carried", [False, True])
+@pytest.mark.parametrize("sinkhorn_repeat", [0, 20])
+def test_mhc_pre_dsv4_gradients(M, n, C, dtype, carried, sinkhorn_repeat):
+    """The gradients are the FP64 ones, rounded once to their dtype."""
+    inputs = _make_dsv4_grad_inputs(M, n, C, dtype, carried)
+    leaves, want_out = _dsv4_pre_fp64(inputs, sinkhorn_repeat)
+    cotangents = [torch.randn_like(t, dtype=torch.float32) for t in want_out]
+    cotangents[2] = cotangents[2].to(dtype)
+    want = torch.autograd.grad(want_out, leaves, [g.double() for g in cotangents])
+    got = torch.autograd.grad(_dsv4_pre(inputs, sinkhorn_repeat), inputs, cotangents)
+    for name, g, w in zip(("residual", "fn", "scale", "base", "pre_mix"), got, want):
+        _assert_rounded_once(g, w, name)
+
+
+@pytest.mark.parametrize("frozen", [(1,), (2,), (3,), (1, 2, 3)])
+def test_mhc_pre_dsv4_gradients_frozen_parameters(frozen):
+    """With fn, scale or base frozen, or all three, the other gradients stay right."""
+    inputs = _make_dsv4_grad_inputs(20, 2, 100, torch.bfloat16, carried=True)
+    leaves, want_out = _dsv4_pre_fp64(inputs, sinkhorn_repeat=20)
+    cotangents = [torch.randn_like(t, dtype=torch.float32) for t in want_out]
+    cotangents[2] = cotangents[2].to(torch.bfloat16)
+    want = torch.autograd.grad(want_out, leaves, [g.double() for g in cotangents])
+    for i in frozen:
+        inputs[i].requires_grad_(False)
+    torch.autograd.backward(_dsv4_pre(inputs, sinkhorn_repeat=20), cotangents)
+    names = ("residual", "fn", "scale", "base", "pre_mix")
+    for i, name in enumerate(names):
+        if i in frozen:
+            assert inputs[i].grad is None
+        else:
+            _assert_rounded_once(inputs[i].grad, want[i], name)
+
+
+@pytest.mark.parametrize("M, n, C", _DSV4_GRAD_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mhc_post_dsv4_gradients(M, n, C, dtype):
+    """The gradients are the FP64 ones, rounded once to their dtype."""
+    from aiter.ops.triton.fusions.mhc import mhc_post_dsv4
+
+    torch.manual_seed(7)
+    kw = {"dtype": torch.float32, "device": "cuda"}
+    inputs = [
+        torch.randn((M, C), dtype=dtype, device="cuda"),
+        torch.randn((M, n, C), dtype=dtype, device="cuda"),
+        2 * torch.rand((M, n, 1), **kw),
+        torch.rand((M, n, n), **kw),
+    ]
+    inputs = [t.requires_grad_() for t in inputs]
+    grad_out = torch.randn((M, n, C), dtype=dtype, device="cuda")
+    leaves = [t.detach().double().requires_grad_() for t in inputs]
+    x, residual, post, comb = leaves
+    out = post * x[:, None, :] + torch.einsum("mhc,mhj->mjc", residual, comb)
+    want = torch.autograd.grad(out, leaves, grad_out.double())
+    got = torch.autograd.grad(mhc_post_dsv4(*inputs), inputs, grad_out)
+    for name, g, w in zip(("layer_input", "residual", "post", "comb"), got, want):
+        _assert_rounded_once(g, w, name)

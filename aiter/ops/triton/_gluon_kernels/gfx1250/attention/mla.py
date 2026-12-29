@@ -86,7 +86,11 @@ class MLAConfig:
 
     HEAD_SIZE_SPLIT: gl.constexpr
     USE_LDS_PIPELINE: gl.constexpr
+    Q_FROM_LDS: gl.constexpr
     P_SHARED_LAYOUT: gl.constexpr
+    P_EXCHANGE_LAYOUT: gl.constexpr
+    ALPHA_EXCHANGE_LAYOUT: gl.constexpr
+    FUSED_P_ALPHA_LDS_EXCHANGE: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -115,8 +119,14 @@ class MLAConfig:
         SCALE_K_WIDTH_ROPE,
         BLOCK_SCALES_SIZE,
         USE_LDS_PIPELINE=False,
+        KV_ROW_PAD=8,
+        Q_FROM_LDS=False,
+        Q_ROW_PAD=8,
+        FUSED_P_ALPHA_LDS_EXCHANGE=False,
     ):
         self.USE_LDS_PIPELINE = gl.constexpr(USE_LDS_PIPELINE)
+        self.Q_FROM_LDS = gl.constexpr(Q_FROM_LDS)
+        self.FUSED_P_ALPHA_LDS_EXCHANGE = gl.constexpr(FUSED_P_ALPHA_LDS_EXCHANGE)
         # Constants
         self.KV_LORA_RANK = gl.constexpr(KV_LORA_RANK)
         self.QK_ROPE_HEAD_DIM = gl.constexpr(QK_ROPE_HEAD_DIM)
@@ -388,14 +398,14 @@ class MLAConfig:
 
         self.Q_LORA_SHARED_LAYOUT = gl.constexpr(
             gl.PaddedSharedLayout.with_identity_for(
-                interval_padding_pairs=[[KV_LORA_RANK_LOAD, 8]],
+                interval_padding_pairs=[[KV_LORA_RANK_LOAD, Q_ROW_PAD]],
                 shape=[BLOCK_M, KV_LORA_RANK_LOAD],
                 order=[1, 0],
             )
         )
         self.Q_ROPE_SHARED_LAYOUT = gl.constexpr(
             gl.PaddedSharedLayout.with_identity_for(
-                interval_padding_pairs=[[QK_ROPE_HEAD_DIM_LOAD, 8]],
+                interval_padding_pairs=[[QK_ROPE_HEAD_DIM_LOAD, Q_ROW_PAD]],
                 shape=[BLOCK_M, QK_ROPE_HEAD_DIM_LOAD],
                 order=[1, 0],
             )
@@ -430,14 +440,14 @@ class MLAConfig:
         else:
             self.KV_LORA_SHARED_LAYOUT = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
-                    interval_padding_pairs=[[KV_LORA_RANK, 8]],
+                    interval_padding_pairs=[[KV_LORA_RANK, KV_ROW_PAD]],
                     shape=([BLOCK_SIZE, KV_LORA_RANK]),
                     order=[1, 0],
                 )
             )
             self.K_ROPE_SHARED_LAYOUT = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
-                    interval_padding_pairs=[[QK_ROPE_HEAD_DIM, 8]],
+                    interval_padding_pairs=[[QK_ROPE_HEAD_DIM, KV_ROW_PAD]],
                     shape=[BLOCK_SIZE, QK_ROPE_HEAD_DIM],
                     order=[1, 0],
                 )
@@ -498,6 +508,30 @@ class MLAConfig:
             )
         )
 
+        # FUSED_P_ALPHA_LDS_EXCHANGE: LDS layouts for the alpha and P exchange
+        # of one ring tile.
+        self.P_EXCHANGE_LAYOUT = gl.constexpr(
+            gl.SharedLinearLayout(
+                [
+                    [0, 1],
+                    [0, 2],
+                    [0, 4],
+                    [0, 16],
+                    [1, 0],
+                    [2, 0],
+                    [4, 0],
+                    [8, 0],
+                    [16, 0],
+                    [32, 0],
+                    [0, 8],
+                    [0, 32],
+                ]
+            )
+        )
+        self.ALPHA_EXCHANGE_LAYOUT = gl.constexpr(
+            gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[0])
+        )
+
         self.q_cache_modifier = gl.constexpr(".cg")
         self.kv_cache_modifier = gl.constexpr(".cg")
 
@@ -509,8 +543,9 @@ class MLAProgram:
 
     cfg: MLAConfig
 
-    q_lora: gl.tensor
-    q_rope: gl.tensor
+    # Register tensors, or their shared-memory buffers when cfg.Q_FROM_LDS.
+    q_lora: tl.core.base_value
+    q_rope: tl.core.base_value
     kv_lora_shared: gl.shared_memory_descriptor
     k_rope_shared: gl.shared_memory_descriptor
     kv_lora_scales_shared: gl.shared_memory_descriptor
@@ -660,7 +695,6 @@ class MLAProgram:
         stride_kv_buffer_2,
         stride_kv_buffer_3,
     ):
-        # cfg.SHUFFLED_KV_CACHE == 1
         # cfg.NUM_BLOCKS_GATHER_PER_TILE == 1:
         kv_lora_scales_desc = None
         k_rope_scales_desc = None
@@ -722,7 +756,7 @@ class MLAProgram:
                 ),
                 layout=cfg.K_ROPE_SHARED_LAYOUT,
             )
-        else:
+        elif cfg.SHUFFLED_KV_CACHE:
             kv_lora_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
                 base=kv_buffer_ptr,
                 shape=(
@@ -741,6 +775,26 @@ class MLAProgram:
                 ),
                 strides=(stride_kv_buffer_1, 1),
                 block_shape=(gl.constexpr(1), cfg.BLOCK_SIZE * cfg.QK_ROPE_HEAD_DIM),
+                layout=cfg.K_ROPE_SHARED_LAYOUT,
+            )
+        else:
+            # Pages are read as one [num_blocks * BLOCK_SIZE, token row] table,
+            # which requires stride_kv_buffer_0 == BLOCK_SIZE * stride_kv_buffer_1.
+            kv_row_size: gl.constexpr = cfg.NUM_KV_HEADS * (
+                cfg.KV_LORA_RANK + cfg.QK_ROPE_HEAD_DIM
+            )
+            kv_lora_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=kv_buffer_ptr,
+                shape=(num_blocks * cfg.BLOCK_SIZE, kv_row_size),
+                strides=(stride_kv_buffer_1, 1),
+                block_shape=(cfg.BLOCK_SIZE, cfg.KV_LORA_RANK),
+                layout=cfg.KV_LORA_SHARED_LAYOUT,
+            )
+            k_rope_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=kv_buffer_ptr,
+                shape=(num_blocks * cfg.BLOCK_SIZE, kv_row_size),
+                strides=(stride_kv_buffer_1, 1),
+                block_shape=(cfg.BLOCK_SIZE, cfg.QK_ROPE_HEAD_DIM),
                 layout=cfg.K_ROPE_SHARED_LAYOUT,
             )
 
@@ -823,6 +877,47 @@ class MLAProgram:
             stride_kv_buffer_1,
             stride_kv_buffer_2,
             stride_kv_buffer_3,
+        )
+
+    @gluon.jit
+    def with_q(self, q_lora, q_rope):
+        # The same program with new Q operands. PREFETCH_KV_BEFORE_Q_LOAD
+        # issues the first KV loads before Q is ready, then attaches Q.
+        return MLAProgram(
+            self.cfg,
+            q_lora,
+            q_rope,
+            self.kv_lora_shared,
+            self.k_rope_shared,
+            self.kv_lora_scales_shared,
+            self.k_rope_scales_shared,
+            self.kv_buffer_ptr,
+            self.output_ptr,
+            self.segm_max_ptr,
+            self.segm_expsum_ptr,
+            self.tile_start,
+            self.tile_end,
+            self.safe_tile_end,
+            self.kv_head_idx,
+            self.context_len,
+            self.context_len_q_pos_qk,
+            self.query_pos_qk,
+            self.query_offset_0_qk,
+            self.query_offset_1_qk,
+            self.query_mask_0_qk,
+            self.query_mask_1_qk,
+            self.query_offset_0_pv,
+            self.query_offset_1_pv,
+            self.query_mask_0_pv,
+            self.query_mask_1_pv,
+            self.kv_lora_desc,
+            self.k_rope_desc,
+            self.kv_lora_scales_desc,
+            self.k_rope_scales_desc,
+            self.stride_kv_buffer_0,
+            self.stride_kv_buffer_1,
+            self.stride_kv_buffer_2,
+            self.stride_kv_buffer_3,
         )
 
     @gluon.jit
@@ -938,9 +1033,13 @@ class MLAProgram:
             PACK_FACTOR: gl.constexpr = 2
         else:
             PACK_FACTOR: gl.constexpr = 1
-        return (
-            self.kv_lora_shared.index(buffer_id)
-            .reshape(
+        # An unshuffled tile is already row-major [TILE_SIZE, KV_LORA_RANK] and is
+        # never nvfp4 (MLAConfig only accepts nvfp4 with a shuffled cache).
+        # A compile-time `return` would not skip the code after it, so the
+        # shuffled view is applied conditionally instead.
+        kv_lora = self.kv_lora_shared.index(buffer_id)
+        if self.cfg.SHUFFLED_KV_CACHE:
+            kv_lora = kv_lora.reshape(
                 (
                     self.cfg.NUM_BLOCKS_GATHER_PER_TILE,
                     self.cfg.BLOCK_SIZE // 16,
@@ -950,10 +1049,10 @@ class MLAProgram:
                     self.cfg.K_WIDTH,
                 )
             )
-            .permute((0, 1, 4, 2, 3, 5))
-            .reshape((self.cfg.TILE_SIZE, self.cfg.KV_LORA_RANK // PACK_FACTOR))
-            .permute((1, 0))
-        )
+            kv_lora = kv_lora.permute((0, 1, 4, 2, 3, 5)).reshape(
+                (self.cfg.TILE_SIZE, self.cfg.KV_LORA_RANK // PACK_FACTOR)
+            )
+        return kv_lora.permute((1, 0))
 
     @gluon.jit
     def lds_unshuffle_kv_lora_trans(self, buffer_id):
@@ -961,9 +1060,11 @@ class MLAProgram:
             PACK_FACTOR: gl.constexpr = 2
         else:
             PACK_FACTOR: gl.constexpr = 1
-        return (
-            self.kv_lora_shared.index(buffer_id)
-            .reshape(
+        # An unshuffled tile is already row-major [TILE_SIZE, KV_LORA_RANK] and is
+        # never nvfp4 (MLAConfig only accepts nvfp4 with a shuffled cache).
+        kv_lora = self.kv_lora_shared.index(buffer_id)
+        if self.cfg.SHUFFLED_KV_CACHE:
+            kv_lora = kv_lora.reshape(
                 (
                     self.cfg.NUM_BLOCKS_GATHER_PER_TILE,
                     self.cfg.BLOCK_SIZE // 16,
@@ -973,9 +1074,10 @@ class MLAProgram:
                     self.cfg.K_WIDTH,
                 )
             )
-            .permute((0, 1, 4, 2, 3, 5))
-            .reshape((self.cfg.TILE_SIZE, self.cfg.KV_LORA_RANK // PACK_FACTOR))
-        )
+            kv_lora = kv_lora.permute((0, 1, 4, 2, 3, 5)).reshape(
+                (self.cfg.TILE_SIZE, self.cfg.KV_LORA_RANK // PACK_FACTOR)
+            )
+        return kv_lora
 
     @gluon.jit
     def lds_unshuffle_k_rope(self, buffer_id):
@@ -983,9 +1085,11 @@ class MLAProgram:
             PACK_FACTOR: gl.constexpr = 2
         else:
             PACK_FACTOR: gl.constexpr = 1
-        return (
-            self.k_rope_shared.index(buffer_id)
-            .reshape(
+        # An unshuffled tile is already row-major [TILE_SIZE, QK_ROPE_HEAD_DIM] and
+        # is never nvfp4 (MLAConfig only accepts nvfp4 with a shuffled cache).
+        k_rope = self.k_rope_shared.index(buffer_id)
+        if self.cfg.SHUFFLED_KV_CACHE:
+            k_rope = k_rope.reshape(
                 (
                     self.cfg.NUM_BLOCKS_GATHER_PER_TILE,
                     self.cfg.BLOCK_SIZE // 16,
@@ -996,10 +1100,10 @@ class MLAProgram:
                     self.cfg.K_WIDTH,
                 )
             )
-            .permute((0, 1, 4, 2, 3, 5))
-            .reshape((self.cfg.TILE_SIZE, self.cfg.QK_ROPE_HEAD_DIM // PACK_FACTOR))
-            .permute((1, 0))
-        )
+            k_rope = k_rope.permute((0, 1, 4, 2, 3, 5)).reshape(
+                (self.cfg.TILE_SIZE, self.cfg.QK_ROPE_HEAD_DIM // PACK_FACTOR)
+            )
+        return k_rope.permute((1, 0))
         # else:
         #     return (
         #         self.k_rope_shared.index(buffer_id)
@@ -1064,16 +1168,26 @@ class MLAProgram:
 
     @gluon.jit
     def get_kv_buffer_row_offsets(self, block_idx):
-        return (block_idx * self.cfg.NUM_KV_HEADS + self.kv_head_idx).to(gl.int32)
+        if self.cfg.SHUFFLED_KV_CACHE:
+            return (block_idx * self.cfg.NUM_KV_HEADS + self.kv_head_idx).to(gl.int32)
+        else:
+            return (block_idx * self.cfg.BLOCK_SIZE).to(gl.int32)
 
     @gluon.jit
     def tdm_load_global_to_shared_kv_lora(self, row_offsets, buffer_id):
-        offsets = [row_offsets, 0]
+        if self.cfg.SHUFFLED_KV_CACHE:
+            offsets = [row_offsets, 0]
+        else:
+            offsets = [
+                row_offsets,
+                (self.kv_head_idx * self.stride_kv_buffer_2).to(gl.int32),
+            ]
         gl.amd.gfx1250.tdm.async_load(
             self.kv_lora_desc,
             offsets,
             self.kv_lora_shared.index(buffer_id),
         )
+        # nvfp4 is shuffled-only (see MLAConfig), so these offsets are [row, 0].
         if self.cfg.KV_CACHE_DTYPE == "nvfp4":
             gl.amd.gfx1250.tdm.async_load(
                 self.kv_lora_scales_desc,
@@ -1083,10 +1197,19 @@ class MLAProgram:
 
     @gluon.jit
     def tdm_load_global_to_shared_k_rope(self, row_offsets, buffer_id):
-        offsets = [row_offsets, 0]
+        if self.cfg.SHUFFLED_KV_CACHE:
+            offsets = [row_offsets, 0]
+        else:
+            offsets = [
+                row_offsets,
+                (self.kv_head_idx * self.stride_kv_buffer_2 + self.cfg.KV_LORA_RANK).to(
+                    gl.int32
+                ),
+            ]
         gl.amd.gfx1250.tdm.async_load(
             self.k_rope_desc, offsets, self.k_rope_shared.index(buffer_id)
         )
+        # nvfp4 is shuffled-only (see MLAConfig), so these offsets are [row, 0].
         if self.cfg.KV_CACHE_DTYPE == "nvfp4":
             gl.amd.gfx1250.tdm.async_load(
                 self.k_rope_scales_desc,
@@ -1109,7 +1232,13 @@ class MLAProgram:
         else:
             # A16W16 / A16W8 / A8A8
             k_lora = k_lora.to(self.q_lora.dtype)
-            return gl.amd.gfx1250.wmma(self.q_lora, k_lora, S)
+            if self.cfg.Q_FROM_LDS:
+                # Read Q in the block that consumes it; a register copy held
+                # across blocks is split into one VGPR per fp8 element.
+                q_lora = self.q_lora.load(layout=self.cfg.Q_DOT_LAYOUT)
+            else:
+                q_lora = self.q_lora
+            return gl.amd.gfx1250.wmma(q_lora, k_lora, S)
 
     @gluon.jit
     def compute_qk_rope(self, k_rope, q_scales, k_scales, S):
@@ -1126,7 +1255,11 @@ class MLAProgram:
         else:
             # A16W16 / A16W8 / A8A8
             k_rope = k_rope.to(self.q_rope.dtype)
-            return gl.amd.gfx1250.wmma(self.q_rope, k_rope, S)
+            if self.cfg.Q_FROM_LDS:
+                q_rope = self.q_rope.load(layout=self.cfg.Q_DOT_LAYOUT)
+            else:
+                q_rope = self.q_rope
+            return gl.amd.gfx1250.wmma(q_rope, k_rope, S)
 
     @gluon.jit
     def softmax_part0(self, S, M):
@@ -1345,8 +1478,12 @@ class MLAProgram:
         )
         mask = self.query_mask_0_pv[:, None] & self.query_mask_1_pv[:, None]
 
+        token_offset = self.query_offset_0_pv[:, None]
+        if not self.cfg.USE_STORE_BUFFER_OP:
+            # Widen before multiplication; the output offset can exceed int32.
+            token_offset = token_offset.to(gl.int64)
         segm_output_offset = (
-            self.query_offset_0_pv[:, None]
+            token_offset
             * (
                 self.cfg.NUM_QUERY_HEADS
                 * self.cfg.NUM_SEGMENTS_PER_SEQ
@@ -1370,6 +1507,46 @@ class MLAProgram:
                 acc.to(self.output_ptr.type.element_ty),
                 mask=mask,
             )
+
+        self.store_L_M(L, M, segm_idx)
+
+    @gluon.jit
+    def tdm_store_output_3D(self, acc, M, L, segm_idx, token_idx, head_idx):
+        # Rows are BLOCK_M consecutive heads of one token. Each slice is staged
+        # in LDS and its TDM store starts before the next slice is written; the
+        # attention buffers are dead by now and supply the space.
+        cfg = self.cfg
+        STORE_N: gl.constexpr = 128
+        ROW_STRIDE: gl.constexpr = cfg.NUM_SEGMENTS_PER_SEQ * cfg.KV_LORA_RANK
+        O_LAYOUT: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[STORE_N, 8]],
+            [cfg.BLOCK_M, STORE_N],
+            [1, 0],
+        )
+        out_ty = self.output_ptr.type.element_ty
+        base = (
+            self.output_ptr
+            + token_idx.to(gl.int64) * (cfg.NUM_QUERY_HEADS * ROW_STRIDE)
+            + head_idx * ROW_STRIDE
+            + segm_idx * cfg.KV_LORA_RANK
+        )
+        o_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=base,
+            shape=(cfg.BLOCK_M, cfg.KV_LORA_RANK),
+            strides=(ROW_STRIDE, 1),
+            block_shape=(cfg.BLOCK_M, STORE_N),
+            layout=O_LAYOUT,
+        )
+        output_buffers = ()
+        for n in gl.static_range(0, cfg.KV_LORA_RANK, STORE_N):
+            part = gl.amd.slice(acc, [cfg.BLOCK_M, STORE_N], [0, n])
+            o_smem = gl.allocate_shared_memory(out_ty, [cfg.BLOCK_M, STORE_N], O_LAYOUT)
+            output_buffers += (o_smem,)
+            o_smem.store(part.to(out_ty))
+            gl.amd.gfx1250.tdm.async_store(o_desc, [0, n], o_smem)
+        # Keep sources disjoint until kernel exit drains outstanding TDM stores.
+        for i in gl.static_range(len(output_buffers)):
+            output_buffers[i]._keep_alive()
 
         self.store_L_M(L, M, segm_idx)
 
@@ -1534,6 +1711,65 @@ class MLAProgram:
                 wait_rope=2 * (N_TILES - tile) - 2,
                 IS_LAST=(tile == N_TILES - 1),
             )
+        return L, M, acc
+
+    @gluon.jit
+    def process_ring_tile(
+        self,
+        buffer_id,
+        tile_idx,
+        qk_factor,
+        seq_len,
+        L,
+        M,
+        acc,
+        fill_row,
+        fill_slot,
+        LORA_WAIT: gl.constexpr,
+        ROPE_WAIT: gl.constexpr,
+        FILL: gl.constexpr,
+        IS_LAST: gl.constexpr,
+    ):
+        cfg = self.cfg
+        S = gl.zeros(
+            [cfg.BLOCK_M, cfg.TILE_SIZE],
+            dtype=tl.float32,
+            layout=cfg.QK_WMMA_UNPACKED_LAYOUT,
+        )
+        k_lora = self.tdm_shared_load_kv_lora(LORA_WAIT, buffer_id)
+        S = self.compute_qk_lora(k_lora, None, None, S)
+        if FILL:
+            self.tdm_load_global_to_shared_kv_lora(fill_row, fill_slot)
+            self.tdm_load_global_to_shared_k_rope(fill_row, fill_slot)
+        k_rope = self.tdm_shared_load_k_rope(ROPE_WAIT, buffer_id)
+        S = self.compute_qk_rope(k_rope, None, None, S) * qk_factor
+
+        if IS_LAST:
+            pos = tile_idx * cfg.TILE_SIZE + gl.arange(
+                0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT)
+            )
+            S = gl.where(pos[None, :] < seq_len, S, float("-inf"))
+
+        p, alpha, M = self.softmax_part0(S, M)
+        if cfg.FUSED_P_ALPHA_LDS_EXCHANGE:
+            # Write alpha and P to two LDS buffers, then read both after one
+            # barrier. This removes the barriers of the shared conversion scratch.
+            L = L * alpha + gl.sum(p, 1)
+            v = self.lds_unshuffle_kv_lora_trans(buffer_id).load(cfg.V_DOT_LAYOUT)
+            p8 = p.to(v.dtype)
+            a_s = gl.allocate_shared_memory(
+                gl.float32, [cfg.BLOCK_M], cfg.ALPHA_EXCHANGE_LAYOUT, alpha
+            )
+            p_s = gl.allocate_shared_memory(
+                p8.dtype, [cfg.BLOCK_M, cfg.TILE_SIZE], cfg.P_EXCHANGE_LAYOUT, p8
+            )
+            alpha_pv = a_s.load(gl.SliceLayout(1, cfg.PV_WMMA_LAYOUT))
+            acc = acc * alpha_pv[:, None]
+            acc = gl.amd.gfx1250.wmma(p_s.load(cfg.P_DOT_LAYOUT), v, acc)
+        else:
+            p, L, acc = self.softmax_part1(p, L, acc, alpha)
+            v = self.lds_unshuffle_kv_lora_trans(buffer_id).load(cfg.V_DOT_LAYOUT)
+            acc = self.compute_pkv_lora_trans(p, v, None, acc)
         return L, M, acc
 
 
@@ -1727,6 +1963,198 @@ def _mla_decode_lds_pipeline(
         )
 
 
+@gluon.jit
+def _mla_process_q(
+    cfg: MLAConfig,
+    Q_lora_load,
+    Q_rope_load,
+    q_lora_shared,
+    q_rope_shared,
+):
+    # Store the loaded Q to LDS and return its operands.
+    q_lora_shared.store(Q_lora_load)
+    if cfg.Q_FROM_LDS:
+        Q_lora = q_lora_shared
+    else:
+        Q_lora = q_lora_shared.load(layout=cfg.Q_DOT_LAYOUT)
+    q_rope_shared.store(Q_rope_load)
+    if cfg.Q_FROM_LDS:
+        Q_rope = q_rope_shared
+    else:
+        Q_rope = q_rope_shared.load(layout=cfg.Q_DOT_LAYOUT)
+    return Q_lora, Q_rope
+
+
+@gluon.jit
+def _mla_split_fp8_q(q_lora, q_rope, FP8_MAX: gl.constexpr):
+    # Q = scale * (hi + lo), with one scale for both parts of each row.
+    lora_layout: gl.constexpr = gl.SliceLayout(1, q_lora.type.layout)
+    rope_layout: gl.constexpr = gl.SliceLayout(1, q_rope.type.layout)
+    amax = gl.maximum(
+        gl.max(gl.abs(q_lora.to(gl.float32)), axis=1),
+        gl.convert_layout(gl.max(gl.abs(q_rope.to(gl.float32)), axis=1), lora_layout),
+    )
+    scale = gl.maximum(amax, 1e-12) / FP8_MAX
+    inv_scale = 1.0 / scale
+    ql = q_lora.to(gl.float32) * inv_scale[:, None]
+    qr = q_rope.to(gl.float32) * gl.convert_layout(inv_scale, rope_layout)[:, None]
+    lora_hi = ql.to(gl.float8e4nv)
+    rope_hi = qr.to(gl.float8e4nv)
+    lora_lo = (ql - lora_hi.to(gl.float32)).to(gl.float8e4nv)
+    rope_lo = (qr - rope_hi.to(gl.float32)).to(gl.float8e4nv)
+    return lora_hi, rope_hi, lora_lo, rope_lo, scale
+
+
+@gluon.jit
+def _mla_compute_split_fp8_pv(pgm: MLAProgram, p, kv_lora_trans, acc):
+    p256 = p * 256.0
+    p_hi = p256.to(gl.float8e4nv)
+    p_lo = (p256 - p_hi.to(gl.float32)).to(gl.float8e4nv)
+    p_row = gl.arange(
+        0,
+        pgm.cfg.BLOCK_M,
+        layout=gl.SliceLayout(1, pgm.cfg.QK_WMMA_UNPACKED_LAYOUT),
+    )
+    p_c = gl.where((p_row < pgm.cfg.BLOCK_M // 2)[:, None], p_hi, p_lo)
+    return pgm.compute_pkv_lora_trans(p_c, kv_lora_trans, None, acc)
+
+
+@gluon.jit
+def _mla_fold_row_halves(x, N: gl.constexpr):
+    # Rows r and r + 8 of a 16-row tile are summed; both rows hold the sum.
+    y = gl.sum(x.reshape([2, 8, N]), axis=0)
+    y = gl.join(y, y).permute((2, 0, 1)).reshape([16, N])
+    return gl.convert_layout(y, x.type.layout)
+
+
+@gluon.jit
+def _mla_load_q_regs(
+    cfg: MLAConfig,
+    query_ptr,
+    q_start_idx,
+    token_q_block_local_idx,
+    kv_head_idx,
+    head_offset,
+    query_stride_0,
+    query_stride_1,
+    num_tokens_per_seq,
+    num_query_heads,
+):
+    # Load Q from global memory straight into the WMMA operand layout. No LDS
+    # buffer, so nothing stays live beside the KV ring
+    # (PREFETCH_KV_BEFORE_Q_LOAD).
+    layout: gl.constexpr = cfg.Q_DOT_LAYOUT
+    m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, layout))
+    pos = token_q_block_local_idx * cfg.BLOCK_Q + m // cfg.NUM_QUERIES_PER_KV
+    head = (
+        kv_head_idx * cfg.NUM_QUERIES_PER_KV + head_offset + m % cfg.NUM_QUERIES_PER_KV
+    )
+    d_lora = gl.arange(0, cfg.KV_LORA_RANK, layout=gl.SliceLayout(0, layout))
+    d_rope = gl.arange(0, cfg.QK_ROPE_HEAD_DIM, layout=gl.SliceLayout(0, layout))
+    # Padding rows read a valid row instead of a masked one: no branches, so
+    # all Q loads are in flight at once. Their results are never stored.
+    pos = gl.minimum(pos, num_tokens_per_seq - 1)
+    head = gl.minimum(head, num_query_heads - 1)
+    row = (q_start_idx + pos) * query_stride_0 + head * query_stride_1
+    q_lora = gl.load(query_ptr + row[:, None] + d_lora[None, :])
+    q_rope = gl.load(query_ptr + row[:, None] + (cfg.KV_LORA_RANK + d_rope)[None, :])
+    return q_lora, q_rope
+
+
+@gluon.jit
+def _mla_ring_prime(
+    pgm: MLAProgram,
+    block_tables_ptr_shifted,
+    j_hbm_start,
+    NUM_STAGES: gl.constexpr,
+):
+    # Prime unconditionally, re-reading the last tile in a short segment: the
+    # wait-count pass takes the minimum over all paths, and a skipped prime
+    # would lower every wait in the loop to zero.
+    num_tiles = pgm.tile_end - pgm.tile_start
+    for prime in gl.static_range(NUM_STAGES - 1):
+        _, page = pgm.load_physical_block_idx_with_mod(
+            prime, block_tables_ptr_shifted, j_hbm_start, num_tiles
+        )
+        row = pgm.get_kv_buffer_row_offsets(page)
+        pgm.tdm_load_global_to_shared_kv_lora(row, prime)
+        pgm.tdm_load_global_to_shared_k_rope(row, prime)
+
+
+@gluon.jit
+def _mla_decode_kv_ring(
+    pgm: MLAProgram,
+    block_tables_ptr_shifted,
+    j_hbm_start,
+    seq_len,
+    qk_factor,
+    NUM_STAGES: gl.constexpr,
+    PRIMED: gl.constexpr = False,
+):
+    # PRIMED: the caller already issued the prime loads
+    # (PREFETCH_KV_BEFORE_Q_LOAD).
+    # Keeps NUM_STAGES - 1 tiles of this segment in flight. Each tile is two
+    # TDM loads, LoRA then RoPE, and the wait counts below rely on that order.
+    # Like the two-stage loop, a tile waits for its LoRA, issues the next fill
+    # behind the LoRA QK, then waits for its RoPE.
+    PREFETCH: gl.constexpr = NUM_STAGES - 1
+    num_tiles = pgm.tile_end - pgm.tile_start
+    if not PRIMED:
+        _mla_ring_prime(pgm, block_tables_ptr_shifted, j_hbm_start, NUM_STAGES)
+
+    L, M, acc = pgm.allocate_accumulator()
+    slot: gl.int32 = 0
+    _, page = pgm.load_physical_block_idx_with_mod(
+        PREFETCH, block_tables_ptr_shifted, j_hbm_start, num_tiles
+    )
+    for tile in range(num_tiles - PREFETCH):
+        # The slot being refilled was consumed by the previous tile.
+        fill_slot = (slot + PREFETCH) % NUM_STAGES
+        row = pgm.get_kv_buffer_row_offsets(page)
+        _, page = pgm.load_physical_block_idx_with_mod(
+            tile + PREFETCH + 1, block_tables_ptr_shifted, j_hbm_start, num_tiles
+        )
+        L, M, acc = pgm.process_ring_tile(
+            slot,
+            pgm.tile_start + tile,
+            qk_factor,
+            seq_len,
+            L,
+            M,
+            acc,
+            row,
+            fill_slot,
+            LORA_WAIT=2 * PREFETCH - 1,
+            ROPE_WAIT=2 * PREFETCH,
+            FILL=True,
+            IS_LAST=False,
+        )
+        slot = (slot + 1) % NUM_STAGES
+
+    # Drain the last PREFETCH tiles, or all of them in a shorter segment. Step k
+    # starts with PREFETCH - k tiles in flight either way.
+    for k in gl.static_range(PREFETCH):
+        tile = num_tiles - PREFETCH + k
+        if tile >= 0:
+            L, M, acc = pgm.process_ring_tile(
+                slot,
+                pgm.tile_start + tile,
+                qk_factor,
+                seq_len,
+                L,
+                M,
+                acc,
+                0,
+                0,
+                LORA_WAIT=2 * (PREFETCH - k) - 1,
+                ROPE_WAIT=2 * (PREFETCH - 1 - k),
+                FILL=False,
+                IS_LAST=(k == PREFETCH - 1),
+            )
+            slot = (slot + 1) % NUM_STAGES
+    return L, M, acc
+
+
 _mla_decode_fwd_kernel_repr = make_kernel_repr(
     "_mla_decode_fwd_kernel",
     [
@@ -1744,6 +2172,11 @@ _mla_decode_fwd_kernel_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "QUERY_DTYPE",
         "KV_CACHE_DTYPE",
+        "TDM_PARTIAL_STORE",
+        "Q_FROM_LDS",
+        "FUSED_P_ALPHA_LDS_EXCHANGE",
+        "PREFETCH_KV_BEFORE_Q_LOAD",
+        "A16W8_FP8_WMMA_SPLIT",
     ],
 )
 
@@ -1798,9 +2231,34 @@ def _mla_decode_fwd_kernel(
     TDM_STORE: gl.constexpr = False,
     output_stride_0: gl.int32 = 0,
     output_stride_1: gl.int32 = 0,
+    TDM_PARTIAL_STORE: gl.constexpr = 0,
+    Q_FROM_LDS: gl.constexpr = 0,
+    FUSED_P_ALPHA_LDS_EXCHANGE: gl.constexpr = 0,
+    PREFETCH_KV_BEFORE_Q_LOAD: gl.constexpr = 0,
+    A16W8_FP8_WMMA_SPLIT: gl.constexpr = 0,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
+    # Unshuffled KV rows are padded by 16 bytes so b128 LDS reads stay aligned.
+    KV_ROW_PAD: gl.constexpr = 16 if KV_CACHE_DTYPE == "fp8" else 8
+    Q_ROW_PAD: gl.constexpr = 16 if Q_FROM_LDS else 8
+    if Q_FROM_LDS:
+        gl.static_assert(QUERY_DTYPE != "nvfp4" and KV_CACHE_DTYPE != "nvfp4")
+        gl.static_assert(not USE_LDS_PIPELINE)
+    # Split BF16 Q and FP32 P into hi/lo FP8 halves in rows 0-7 and 8-15 for
+    # the two-stage FP8 WMMA loop.
+    if A16W8_FP8_WMMA_SPLIT:
+        gl.static_assert(QUERY_DTYPE == "bf16" and KV_CACHE_DTYPE == "fp8")
+        gl.static_assert(PREFETCH_KV_BEFORE_Q_LOAD and num_stages == 2)
+        gl.static_assert(BLOCK_M == 16 and num_query_heads == 8 * num_kv_heads)
+        gl.static_assert(not USE_LDS_PIPELINE and not Q_FROM_LDS)
+        CFG_QUERY_DTYPE: gl.constexpr = "fp8"
+    else:
+        CFG_QUERY_DTYPE: gl.constexpr = QUERY_DTYPE
+    if PREFETCH_KV_BEFORE_Q_LOAD:
+        # Issue the first KV loads, then load Q straight into registers.
+        gl.static_assert(not USE_LDS_PIPELINE and not Q_FROM_LDS)
+        gl.static_assert(QUERY_DTYPE != "nvfp4" and KV_CACHE_DTYPE != "nvfp4")
     cfg = MLAConfig(
         KV_LORA_RANK,
         QK_ROPE_HEAD_DIM,
@@ -1818,7 +2276,7 @@ def _mla_decode_fwd_kernel(
         False,
         False,
         SHUFFLED_KV_CACHE,
-        QUERY_DTYPE,
+        CFG_QUERY_DTYPE,
         KV_CACHE_DTYPE,
         ALL_DECODE,
         K_WIDTH,
@@ -1826,7 +2284,15 @@ def _mla_decode_fwd_kernel(
         SCALE_K_WIDTH_ROPE,
         BLOCK_SCALES_SIZE,
         USE_LDS_PIPELINE,
+        KV_ROW_PAD,
+        Q_FROM_LDS,
+        Q_ROW_PAD,
+        FUSED_P_ALPHA_LDS_EXCHANGE,
     )
+
+    if FUSED_P_ALPHA_LDS_EXCHANGE:
+        # P_EXCHANGE_LAYOUT covers one 64x64 P tile.
+        gl.static_assert(TILE_SIZE == 64 and BLOCK_M == 64)
 
     if USE_LDS_PIPELINE:
         gl.static_assert(ALL_DECODE and SHUFFLED_KV_CACHE)
@@ -1840,8 +2306,9 @@ def _mla_decode_fwd_kernel(
         query_stride_0 = query_stride_0.to(gl.int32)
         query_stride_1 = query_stride_1.to(gl.int32)
     else:
-        assert SHUFFLED_KV_CACHE
-        assert num_stages == 2
+        assert num_stages >= 2
+        # Deeper rings run the fp8/bf16 tile loop in _mla_decode_kv_ring.
+        assert num_stages == 2 or KV_CACHE_DTYPE != "nvfp4"
 
     # Workgroup offsets
     q_block_global_idx = gl.program_id(0)
@@ -1894,6 +2361,8 @@ def _mla_decode_fwd_kernel(
 
     if out_scale_ptr is not None:
         out_factor = out_factor / tl.load(out_scale_ptr)
+    if A16W8_FP8_WMMA_SPLIT:
+        out_factor = out_factor * (1.0 / 256.0)
 
     context_len = seq_len - num_tokens_per_seq
     block_tables_ptr_shifted = block_tables_ptr + seq_idx * block_tables_stride
@@ -1906,16 +2375,17 @@ def _mla_decode_fwd_kernel(
         KV_LORA_RANK_LOAD: gl.constexpr = KV_LORA_RANK
         QK_ROPE_HEAD_DIM_LOAD: gl.constexpr = QK_ROPE_HEAD_DIM
 
-    q_lora_shared = gl.allocate_shared_memory(
-        query_ptr.type.element_ty,
-        shape=[BLOCK_M, KV_LORA_RANK_LOAD],
-        layout=cfg.Q_LORA_SHARED_LAYOUT,
-    )
-    q_rope_shared = gl.allocate_shared_memory(
-        query_ptr.type.element_ty,
-        shape=[BLOCK_M, QK_ROPE_HEAD_DIM_LOAD],
-        layout=cfg.Q_ROPE_SHARED_LAYOUT,
-    )
+    if not PREFETCH_KV_BEFORE_Q_LOAD:
+        q_lora_shared = gl.allocate_shared_memory(
+            query_ptr.type.element_ty,
+            shape=[BLOCK_M, KV_LORA_RANK_LOAD],
+            layout=cfg.Q_LORA_SHARED_LAYOUT,
+        )
+        q_rope_shared = gl.allocate_shared_memory(
+            query_ptr.type.element_ty,
+            shape=[BLOCK_M, QK_ROPE_HEAD_DIM_LOAD],
+            layout=cfg.Q_ROPE_SHARED_LAYOUT,
+        )
 
     # load Q
     offs_q_m_lora = gl.arange(
@@ -1940,25 +2410,20 @@ def _mla_decode_fwd_kernel(
         + head_offset
         + offs_q_m_lora % cfg.NUM_QUERIES_PER_KV
     )
-    query_offset_lora = (
-        query_offset_0_lora[:, None] * query_stride_0
-        + query_offset_1_lora[:, None] * query_stride_1
-    )
     query_mask_0_lora = query_pos_lora < num_tokens_per_seq
     query_mask_1_lora = query_offset_1_lora < num_query_heads
 
     # Q_lora : (BLOCK_M, KV_LORA_RANK)
-    Q_lora_load = gl.load(
-        query_ptr + query_offset_lora + offs_q_d_lora[None, :],
-        mask=(
-            None
-            if USE_LDS_PIPELINE
-            else query_mask_0_lora[:, None] & query_mask_1_lora[:, None]
-        ),
-        other=None if USE_LDS_PIPELINE else 0.0,
-    )
-    q_lora_shared.store(Q_lora_load)
-    Q_lora = q_lora_shared.load(layout=cfg.Q_DOT_LAYOUT)
+    # Padding rows read a valid row instead of a masked one: the loads need no
+    # branches, so they are all in flight at once. Their results are never stored.
+    q_lora_rows = (
+        q_start_idx + gl.minimum(query_pos_lora, num_tokens_per_seq - 1)
+    ) * query_stride_0 + gl.minimum(
+        query_offset_1_lora, num_query_heads - 1
+    ) * query_stride_1
+    q_lora_ptrs = query_ptr + q_lora_rows[:, None] + offs_q_d_lora[None, :]
+    if not PREFETCH_KV_BEFORE_Q_LOAD:
+        Q_lora_load = gl.load(q_lora_ptrs)
 
     query_pos_rope = (
         token_q_block_local_idx * BLOCK_Q + offs_q_m_rope // cfg.NUM_QUERIES_PER_KV
@@ -1969,25 +2434,28 @@ def _mla_decode_fwd_kernel(
         + head_offset
         + offs_q_m_rope % cfg.NUM_QUERIES_PER_KV
     )
-    query_offset_rope = (
-        query_offset_0_rope[:, None] * query_stride_0
-        + query_offset_1_rope[:, None] * query_stride_1
-    )
     query_mask_0_rope = query_pos_rope < num_tokens_per_seq
     query_mask_1_rope = query_offset_1_rope < num_query_heads
 
     # Q_rope : (BLOCK_M, QK_ROPE_HEAD_DIM)
-    Q_rope_load = gl.load(
-        query_ptr + query_offset_rope + (KV_LORA_RANK_LOAD + offs_q_d_rope)[None, :],
-        mask=(
-            None
-            if USE_LDS_PIPELINE
-            else query_mask_0_rope[:, None] & query_mask_1_rope[:, None]
-        ),
-        other=None if USE_LDS_PIPELINE else 0.0,
+    q_rope_rows = (
+        q_start_idx + gl.minimum(query_pos_rope, num_tokens_per_seq - 1)
+    ) * query_stride_0 + gl.minimum(
+        query_offset_1_rope, num_query_heads - 1
+    ) * query_stride_1
+    q_rope_ptrs = (
+        query_ptr + q_rope_rows[:, None] + (KV_LORA_RANK_LOAD + offs_q_d_rope)[None, :]
     )
-    q_rope_shared.store(Q_rope_load)
-    Q_rope = q_rope_shared.load(layout=cfg.Q_DOT_LAYOUT)
+    if not PREFETCH_KV_BEFORE_Q_LOAD:
+        Q_rope_load = gl.load(q_rope_ptrs)
+    if PREFETCH_KV_BEFORE_Q_LOAD:
+        # Placeholders: Q is loaded after the first KV loads are issued.
+        Q_lora = seq_len
+        Q_rope = seq_len
+    else:
+        Q_lora, Q_rope = _mla_process_q(
+            cfg, Q_lora_load, Q_rope_load, q_lora_shared, q_rope_shared
+        )
 
     if QUERY_DTYPE == "nvfp4":
         # A4W4
@@ -2131,6 +2599,56 @@ def _mla_decode_fwd_kernel(
         stride_kv_buffer_3,
     )
 
+    if PREFETCH_KV_BEFORE_Q_LOAD:
+        # Issue the first KV loads, then wait for Q and store it: the Q global
+        # loads and the first pages are in flight together.
+        if num_stages > 2:
+            _mla_ring_prime(
+                pgm, block_tables_ptr_shifted, segm_idx * tiles_per_segment, num_stages
+            )
+        else:
+            j_hbm_early: gl.int32 = 0
+            j_hbm_early, first_block_idx = pgm.load_physical_block_idx(
+                j_hbm_early, block_tables_ptr_shifted, segm_idx * tiles_per_segment
+            )
+            j_hbm_early, next_block_idx_early = pgm.load_physical_block_idx_with_mod(
+                j_hbm_early,
+                block_tables_ptr_shifted,
+                segm_idx * tiles_per_segment,
+                pgm.tile_end - pgm.tile_start,
+            )
+            first_row_offsets = pgm.get_kv_buffer_row_offsets(first_block_idx)
+            pgm.tdm_load_global_to_shared_kv_lora(first_row_offsets, 0)
+            pgm.tdm_load_global_to_shared_k_rope(first_row_offsets, 0)
+        # The Q loads go after the page-id loads, so the TDM issue above does
+        # not wait for them (load counters complete in order).
+        # Load Q straight into the WMMA operand layout, without LDS.
+        Q_lora, Q_rope = _mla_load_q_regs(
+            cfg,
+            query_ptr,
+            q_start_idx,
+            token_q_block_local_idx,
+            kv_head_idx,
+            head_offset,
+            query_stride_0,
+            query_stride_1,
+            num_tokens_per_seq,
+            num_query_heads,
+        )
+        if A16W8_FP8_WMMA_SPLIT:
+            Q_lora, Q_rope, Q_lora_lo, Q_rope_lo, q_s = _mla_split_fp8_q(
+                Q_lora, Q_rope, FP8_MAX
+            )
+            q_row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.Q_DOT_LAYOUT))
+            q_top = (q_row < BLOCK_M // 2)[:, None]
+            Q_lora = gl.where(q_top, Q_lora, Q_lora_lo)
+            Q_rope = gl.where(q_top, Q_rope, Q_rope_lo)
+            qk_factor = (
+                gl.convert_layout(q_s, gl.SliceLayout(1, cfg.QK_WMMA_UNPACKED_LAYOUT))
+                * qk_factor
+            )[:, None]
+        pgm = pgm.with_q(Q_lora, Q_rope)
+
     if USE_LDS_PIPELINE:
         _mla_decode_lds_pipeline(
             pgm,
@@ -2148,36 +2666,123 @@ def _mla_decode_fwd_kernel(
         )
         return
 
-    if KV_CACHE_DTYPE == "nvfp4":
-        L, M, acc0, acc1 = pgm.allocate_accumulator()
-    else:
-        L, M, acc = pgm.allocate_accumulator()
-
-    j_hbm_start: gl.int32 = segm_idx * tiles_per_segment
-    max_num_tiles_this_seg: gl.int32 = pgm.tile_end - pgm.tile_start
-    j_hbm: gl.int32 = 0
-    buffer_id: gl.int32 = 0
-
-    j_hbm, physical_block_idx = pgm.load_physical_block_idx(
-        j_hbm, block_tables_ptr_shifted, j_hbm_start
-    )
-    j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_with_mod(
-        j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
-    )
-    row_offsets = pgm.get_kv_buffer_row_offsets(physical_block_idx)
-    pgm.tdm_load_global_to_shared_kv_lora(row_offsets, 0)
-    pgm.tdm_load_global_to_shared_k_rope(row_offsets, 0)
-
-    for _ in range(pgm.tile_start, pgm.tile_end - 1):
-        physical_block_idx = next_physical_block_idx
-        j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_with_mod(
-            j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
+    if num_stages > 2:
+        L, M, acc = _mla_decode_kv_ring(
+            pgm,
+            block_tables_ptr_shifted,
+            segm_idx * tiles_per_segment,
+            seq_len,
+            qk_factor,
+            num_stages,
+            PRIMED=PREFETCH_KV_BEFORE_Q_LOAD,
         )
+    else:
+        if KV_CACHE_DTYPE == "nvfp4":
+            L, M, acc0, acc1 = pgm.allocate_accumulator()
+        else:
+            L, M, acc = pgm.allocate_accumulator()
+
+        j_hbm_start: gl.int32 = segm_idx * tiles_per_segment
+        max_num_tiles_this_seg: gl.int32 = pgm.tile_end - pgm.tile_start
+        j_hbm: gl.int32 = 0
+        buffer_id: gl.int32 = 0
+
+        if PREFETCH_KV_BEFORE_Q_LOAD:
+            j_hbm = j_hbm_early
+            physical_block_idx = first_block_idx
+            next_physical_block_idx = next_block_idx_early
+        else:
+            j_hbm, physical_block_idx = pgm.load_physical_block_idx(
+                j_hbm, block_tables_ptr_shifted, j_hbm_start
+            )
+            j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_with_mod(
+                j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
+            )
+            row_offsets = pgm.get_kv_buffer_row_offsets(physical_block_idx)
+            pgm.tdm_load_global_to_shared_kv_lora(row_offsets, 0)
+            pgm.tdm_load_global_to_shared_k_rope(row_offsets, 0)
+
+        for _ in range(pgm.tile_start, pgm.tile_end - 1):
+            physical_block_idx = next_physical_block_idx
+            j_hbm, next_physical_block_idx = pgm.load_physical_block_idx_with_mod(
+                j_hbm, block_tables_ptr_shifted, j_hbm_start, max_num_tiles_this_seg
+            )
+
+            S = gl.zeros(
+                [BLOCK_M, TILE_SIZE],
+                dtype=tl.float32,
+                layout=cfg.QK_WMMA_UNPACKED_LAYOUT,
+            )
+
+            if KV_CACHE_DTYPE == "nvfp4":
+                kv_lora = pgm.tdm_shared_load_kv_lora(3, buffer_id)
+                kv_lora_scales = pgm.tdm_shared_load_kv_lora_scales(
+                    wait_count=2, buffer_id=buffer_id
+                ).to(e4m3_dtype, bitcast=True)
+            else:
+                kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
+                kv_lora_scales = None
+            S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
+
+            next_buffer_id = pgm.get_next_buffer_id(buffer_id)
+            row_offsets = pgm.get_kv_buffer_row_offsets(physical_block_idx)
+            pgm.tdm_load_global_to_shared_kv_lora(row_offsets, next_buffer_id)
+            pgm.tdm_load_global_to_shared_k_rope(row_offsets, next_buffer_id)
+
+            if KV_CACHE_DTYPE == "nvfp4":
+                k_rope = pgm.tdm_shared_load_k_rope(5, buffer_id)
+                k_rope_scales = pgm.tdm_shared_load_k_rope_scales(
+                    wait_count=4, buffer_id=buffer_id
+                ).to(e4m3_dtype, bitcast=True)
+            else:
+                k_rope = pgm.tdm_shared_load_k_rope(2, buffer_id)
+                k_rope_scales = None
+            S = pgm.compute_qk_rope(k_rope, q_rope_scales, k_rope_scales, S)
+            if A16W8_FP8_WMMA_SPLIT:
+                S = _mla_fold_row_halves(S, TILE_SIZE)
+            S = S * qk_factor
+
+            p, alpha, M = pgm.softmax_part0(S, M)
+            if KV_CACHE_DTYPE == "nvfp4":
+                p, L, acc0, acc1 = pgm.softmax_part1_split_head(p, L, acc0, acc1, alpha)
+            else:
+                p, L, acc = pgm.softmax_part1(p, L, acc, alpha)
+
+            if KV_CACHE_DTYPE == "nvfp4":
+                # p0, p1 = p.reshape((BLOCK_M, 2, TILE_SIZE // 2)).permute((0, 2, 1)).split()
+                # kv_lora_scales0, kv_lora_scales1 = (
+                #     kv_lora_scales.reshape(
+                #         (2, TILE_SIZE // 2, cfg.KV_LORA_RANK // cfg.BLOCK_SCALES_SIZE)
+                #     )
+                #     .permute((1, 2, 0))
+                #     .split()
+                # )
+                # kv_lora_trans0 = pgm.tdm_shared_load_kv_lora_trans_slice(4, buffer_id, 0)
+                # acc = pgm.compute_pkv_lora_trans(p0, kv_lora_trans0, kv_lora_scales0, acc)
+                # kv_lora_trans1 = pgm.tdm_shared_load_kv_lora_trans_slice(4, buffer_id, 1)
+                # acc = pgm.compute_pkv_lora_trans(p1, kv_lora_trans1, kv_lora_scales1, acc)
+                acc0, acc1 = pgm.tdm_shared_load_and_compute_pv_lora_trans_split_head(
+                    p,
+                    acc0,
+                    acc1,
+                    wait_count=4,
+                    buffer_id=buffer_id,
+                    scales_dtype=e4m3_dtype,
+                )
+            else:
+                kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(2, buffer_id)
+                if A16W8_FP8_WMMA_SPLIT:
+                    acc = _mla_compute_split_fp8_pv(pgm, p, kv_lora_trans, acc)
+                else:
+                    acc = pgm.compute_pkv_lora_trans(
+                        p, kv_lora_trans, kv_lora_scales, acc
+                    )
+
+            buffer_id = next_buffer_id
 
         S = gl.zeros(
             [BLOCK_M, TILE_SIZE], dtype=tl.float32, layout=cfg.QK_WMMA_UNPACKED_LAYOUT
         )
-
         if KV_CACHE_DTYPE == "nvfp4":
             kv_lora = pgm.tdm_shared_load_kv_lora(3, buffer_id)
             kv_lora_scales = pgm.tdm_shared_load_kv_lora_scales(
@@ -2187,23 +2792,30 @@ def _mla_decode_fwd_kernel(
             kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
             kv_lora_scales = None
         S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
-
-        next_buffer_id = pgm.get_next_buffer_id(buffer_id)
-        row_offsets = pgm.get_kv_buffer_row_offsets(physical_block_idx)
-        pgm.tdm_load_global_to_shared_kv_lora(row_offsets, next_buffer_id)
-        pgm.tdm_load_global_to_shared_k_rope(row_offsets, next_buffer_id)
-
         if KV_CACHE_DTYPE == "nvfp4":
-            k_rope = pgm.tdm_shared_load_k_rope(5, buffer_id)
+            k_rope = pgm.tdm_shared_load_k_rope(1, buffer_id)
             k_rope_scales = pgm.tdm_shared_load_k_rope_scales(
-                wait_count=4, buffer_id=buffer_id
+                wait_count=0, buffer_id=buffer_id
             ).to(e4m3_dtype, bitcast=True)
         else:
-            k_rope = pgm.tdm_shared_load_k_rope(2, buffer_id)
+            k_rope = pgm.tdm_shared_load_k_rope(0, buffer_id)
             k_rope_scales = None
         S = pgm.compute_qk_rope(k_rope, q_rope_scales, k_rope_scales, S)
+        if A16W8_FP8_WMMA_SPLIT:
+            S = _mla_fold_row_halves(S, TILE_SIZE)
         S = S * qk_factor
 
+        seq_offset = (pgm.tile_end - 1) * cfg.TILE_SIZE + gl.arange(
+            0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT)
+        )
+        mask_pos = pgm.query_pos_qk
+        if A16W8_FP8_WMMA_SPLIT:
+            # Rows 8-15 hold the lo split of the token in rows 0-7, not a
+            # second token: they take its causal bound, so the folded S of
+            # rows r and r + 8 gets one mask and one softmax (M, L, P).
+            mask_pos = gl.minimum(mask_pos, num_tokens_per_seq - 1)
+        seq_mask = seq_offset[None, :] < pgm.context_len + mask_pos + 1
+        S = gl.where(seq_mask, S, float("-inf"))
         p, alpha, M = pgm.softmax_part0(S, M)
         if KV_CACHE_DTYPE == "nvfp4":
             p, L, acc0, acc1 = pgm.softmax_part1_split_head(p, L, acc0, acc1, alpha)
@@ -2219,77 +2831,24 @@ def _mla_decode_fwd_kernel(
             #     .permute((1, 2, 0))
             #     .split()
             # )
-            # kv_lora_trans0 = pgm.tdm_shared_load_kv_lora_trans_slice(4, buffer_id, 0)
+            # kv_lora_trans0 = pgm.tdm_shared_load_kv_lora_trans_slice(0, buffer_id, 0)
             # acc = pgm.compute_pkv_lora_trans(p0, kv_lora_trans0, kv_lora_scales0, acc)
-            # kv_lora_trans1 = pgm.tdm_shared_load_kv_lora_trans_slice(4, buffer_id, 1)
+            # kv_lora_trans1 = pgm.tdm_shared_load_kv_lora_trans_slice(0, buffer_id, 1)
             # acc = pgm.compute_pkv_lora_trans(p1, kv_lora_trans1, kv_lora_scales1, acc)
             acc0, acc1 = pgm.tdm_shared_load_and_compute_pv_lora_trans_split_head(
                 p,
                 acc0,
                 acc1,
-                wait_count=4,
+                wait_count=0,
                 buffer_id=buffer_id,
                 scales_dtype=e4m3_dtype,
             )
         else:
-            kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(2, buffer_id)
-            acc = pgm.compute_pkv_lora_trans(p, kv_lora_trans, kv_lora_scales, acc)
-
-        buffer_id = next_buffer_id
-
-    S = gl.zeros(
-        [BLOCK_M, TILE_SIZE], dtype=tl.float32, layout=cfg.QK_WMMA_UNPACKED_LAYOUT
-    )
-    if KV_CACHE_DTYPE == "nvfp4":
-        kv_lora = pgm.tdm_shared_load_kv_lora(3, buffer_id)
-        kv_lora_scales = pgm.tdm_shared_load_kv_lora_scales(
-            wait_count=2, buffer_id=buffer_id
-        ).to(e4m3_dtype, bitcast=True)
-    else:
-        kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
-        kv_lora_scales = None
-    S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
-    if KV_CACHE_DTYPE == "nvfp4":
-        k_rope = pgm.tdm_shared_load_k_rope(1, buffer_id)
-        k_rope_scales = pgm.tdm_shared_load_k_rope_scales(
-            wait_count=0, buffer_id=buffer_id
-        ).to(e4m3_dtype, bitcast=True)
-    else:
-        k_rope = pgm.tdm_shared_load_k_rope(0, buffer_id)
-        k_rope_scales = None
-    S = pgm.compute_qk_rope(k_rope, q_rope_scales, k_rope_scales, S)
-    S = S * qk_factor
-
-    seq_offset = (pgm.tile_end - 1) * cfg.TILE_SIZE + gl.arange(
-        0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT)
-    )
-    seq_mask = seq_offset[None, :] < pgm.context_len + pgm.query_pos_qk + 1
-    S = gl.where(seq_mask, S, float("-inf"))
-    p, alpha, M = pgm.softmax_part0(S, M)
-    if KV_CACHE_DTYPE == "nvfp4":
-        p, L, acc0, acc1 = pgm.softmax_part1_split_head(p, L, acc0, acc1, alpha)
-    else:
-        p, L, acc = pgm.softmax_part1(p, L, acc, alpha)
-
-    if KV_CACHE_DTYPE == "nvfp4":
-        # p0, p1 = p.reshape((BLOCK_M, 2, TILE_SIZE // 2)).permute((0, 2, 1)).split()
-        # kv_lora_scales0, kv_lora_scales1 = (
-        #     kv_lora_scales.reshape(
-        #         (2, TILE_SIZE // 2, cfg.KV_LORA_RANK // cfg.BLOCK_SCALES_SIZE)
-        #     )
-        #     .permute((1, 2, 0))
-        #     .split()
-        # )
-        # kv_lora_trans0 = pgm.tdm_shared_load_kv_lora_trans_slice(0, buffer_id, 0)
-        # acc = pgm.compute_pkv_lora_trans(p0, kv_lora_trans0, kv_lora_scales0, acc)
-        # kv_lora_trans1 = pgm.tdm_shared_load_kv_lora_trans_slice(0, buffer_id, 1)
-        # acc = pgm.compute_pkv_lora_trans(p1, kv_lora_trans1, kv_lora_scales1, acc)
-        acc0, acc1 = pgm.tdm_shared_load_and_compute_pv_lora_trans_split_head(
-            p, acc0, acc1, wait_count=0, buffer_id=buffer_id, scales_dtype=e4m3_dtype
-        )
-    else:
-        kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(0, buffer_id)
-        acc = pgm.compute_pkv_lora_trans(p, kv_lora_trans, kv_lora_scales, acc)
+            kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(0, buffer_id)
+            if A16W8_FP8_WMMA_SPLIT:
+                acc = _mla_compute_split_fp8_pv(pgm, p, kv_lora_trans, acc)
+            else:
+                acc = pgm.compute_pkv_lora_trans(p, kv_lora_trans, kv_lora_scales, acc)
 
     # if kv_scale_ptr is not None:
     #     if KV_CACHE_DTYPE == "nvfp4":
@@ -2318,18 +2877,38 @@ def _mla_decode_fwd_kernel(
             segm_idx,
         )
     else:
+        if A16W8_FP8_WMMA_SPLIT:
+            acc = _mla_fold_row_halves(acc, KV_LORA_RANK)
         acc = acc * out_factor
         if cfg.NUM_SEGMENTS_PER_SEQ == 1:
             acc = acc * one_over_L
             if segm_output_ptr.type.element_ty.is_fp8():
                 acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
 
-        pgm.store_output_3D(
-            acc,
-            M,
-            L,
-            segm_idx,
-        )
+        # TDM stores need full 128-column slices and one token's BLOCK_M heads
+        # in range per program.
+        if (
+            TDM_PARTIAL_STORE
+            and NUM_SEGMENTS_PER_SEQ > 1
+            and BLOCK_Q == 1
+            and cfg.NUM_QUERIES_PER_KV % BLOCK_M == 0
+            and cfg.KV_LORA_RANK % 128 == 0
+        ):
+            pgm.tdm_store_output_3D(
+                acc,
+                M,
+                L,
+                segm_idx,
+                q_start_idx + token_q_block_local_idx,
+                kv_head_idx * cfg.NUM_QUERIES_PER_KV + head_offset,
+            )
+        else:
+            pgm.store_output_3D(
+                acc,
+                M,
+                L,
+                segm_idx,
+            )
 
 
 _mla_prefill_fwd_kernel_non_pipelined_repr = make_kernel_repr(
@@ -2760,6 +3339,7 @@ _mla_decode_fwd_kernel_non_pipelined_repr = make_kernel_repr(
         "BLOCK_M",
         "NUM_HEAD_BLOCKS",
         "NUM_SEGMENTS_PER_SEQ",
+        "PAGES_PER_BLOCK",
         "num_warps",
         "num_stages",
     ],
@@ -2812,6 +3392,7 @@ def _mla_decode_fwd_kernel_non_pipelined(
     QUERY_DTYPE: gl.constexpr = "bf16",  # str: "bf16" | "fp8"
     KV_CACHE_DTYPE: gl.constexpr = "bf16",  # str: "bf16" | "fp8"
     BLOCK_SCALES_SIZE: gl.constexpr = 4,  # int
+    PAGES_PER_BLOCK: gl.constexpr = 1,  # int
 ):
     assert not SHUFFLED_KV_CACHE
     # Non-shuffled KV cache only supports bf16/fp8 query: nvfp4 query requires a
@@ -3051,11 +3632,20 @@ def _mla_decode_fwd_kernel_non_pipelined(
         segm_idx * tiles_per_segment,
         min((segm_idx + 1) * tiles_per_segment, num_tiles),
     ):
-        physical_block_idx = gl.load(block_tables_ptr_shifted + j).to(gl.int64)
-
-        kv_offset = (
-            physical_block_idx * stride_kv_buffer_0 + kv_head_idx * stride_kv_buffer_2
-        )
+        if PAGES_PER_BLOCK == 1:
+            physical_block_idx = gl.load(block_tables_ptr_shifted + j).to(gl.int64)
+            kv_offset = (
+                physical_block_idx * stride_kv_buffer_0
+                + kv_head_idx * stride_kv_buffer_2
+            )
+        else:
+            page_idx = gl.load(block_tables_ptr_shifted + j)
+            kv_offset = (
+                (page_idx // PAGES_PER_BLOCK).to(gl.int64) * stride_kv_buffer_0
+                + (page_idx % PAGES_PER_BLOCK).to(gl.int64)
+                * (TILE_SIZE * stride_kv_buffer_1)
+                + kv_head_idx * stride_kv_buffer_2
+            )
 
         kv_lora_offset = (
             kv_offset

@@ -42,6 +42,7 @@ CI_FILES = {
     ".github/scripts/verify_triton_pin.py",
     ".github/scripts/ensure_zstd.sh",
     ".github/requirements/triton-test.txt",
+    ".github/split-test-times/triton.tsv",
     ".github/workflows/triton-test.yaml",
     ".github/workflows/prepare-triton-wheel.yaml",
     ".github/workflows/ci-config.yaml",
@@ -78,6 +79,7 @@ LEGACY_PATHS = (
     ".github/scripts/split_tests.sh",
     ".github/scripts/verify_triton_pin.py",
     ".github/requirements/triton-test.txt",
+    ".github/split-test-times/triton.tsv",
     "!**/*.md",
     "!docs/**",
     "!LICENSE",
@@ -357,8 +359,10 @@ def select(diff):
             raise RuntimeError(f"{path}: package initializer changed")
 
         if path.startswith(CONFIGS):
-            # configs/<arch>/<backend>/<op>/<family>/<file>.json
+            # configs/<arch>[/<cu_num>cu]/<backend>/<op>/<family>/<file>.json
             parts = path[len(CONFIGS) :].split("/")
+            if len(parts) > 1 and re.fullmatch(r"[1-9][0-9]*cu", parts[1]):
+                del parts[1]  # a CU tree has the default tree's layout below the arch
             if not (
                 path.endswith(".json")
                 and len(parts) >= 5

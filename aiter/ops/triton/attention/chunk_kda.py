@@ -14,7 +14,7 @@ from aiter.ops.triton.utils._triton import arch_info
 _ARCH = arch_info.get_arch()
 if _ARCH == "gfx950":
     from aiter.ops.triton._gluon_kernels.gfx950.attention.chunk_kda import prepare, walk
-elif _ARCH == "gfx1250":
+elif _ARCH in ("gfx1250", "gfx1250-strict"):
     from aiter.ops.triton._gluon_kernels.gfx1250.attention.chunk_kda import (
         prepare,
         walk,
@@ -77,6 +77,7 @@ def chunk_kda_prepare(
     """The walk's workspace in one launch; see chunk_kda."""
     assert _ARCH in (
         "gfx1250",
+        "gfx1250-strict",
         "gfx950",
     ), f"chunk kda needs gfx1250 or gfx950, got {_ARCH}"
     _, T, H, K = q.shape
@@ -169,6 +170,7 @@ def chunk_kda_walk(
     """Chunk recurrence and output from the chunk_kda_prepare workspace; see chunk_kda."""
     assert _ARCH in (
         "gfx1250",
+        "gfx1250-strict",
         "gfx950",
     ), f"chunk kda needs gfx1250 or gfx950, got {_ARCH}"
     _, T, H, K = qg.shape
@@ -234,9 +236,7 @@ def chunk_kda_walk(
             else None
         )
         num_slots = N
-    state_dtypes = (
-        (torch.float32, torch.bfloat16) if _ARCH == "gfx950" else (torch.float32,)
-    )
+    state_dtypes = (torch.float32, torch.bfloat16)
     for s in (state_in, state_out):
         if s is not None:
             assert (
@@ -403,7 +403,8 @@ def chunk_kda(
         scale: q scale, K**-0.5 if None.
         out: [1, T, H, 128] output, may alias v; allocated if None.
         initial_state: [N, H, V, K] start state, zeros if None. The Gluon path accepts
-            fp32, or bf16 on gfx950. Other archs use the Triton dtype contract.
+            fp32 or bf16; it keeps the state in fp32 and rounds a bf16 state to nearest
+            even on store. Other archs use the Triton dtype contract.
         output_final_state: return a new [N, H, V, K] final state with initial_state's
             dtype, or fp32 without initial_state.
         state_cache: [slots, H, V, K] state, with the same dtype limits as
@@ -420,7 +421,7 @@ def chunk_kda(
         (o, final_state); final_state is None unless output_final_state is set without
         state_cache.
     """
-    if _ARCH not in ("gfx1250", "gfx950"):
+    if _ARCH not in ("gfx1250", "gfx1250-strict", "gfx950"):
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
         assert out_gate is None, "the fused output norm needs the Gluon path"

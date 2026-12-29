@@ -15,12 +15,13 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
     batched_model_benchmark_shapes,
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
     get_caller_name_no_ext,
     get_model_benchmark_object,
     get_shape_benchmark_object,
     print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 from op_tests.triton_tests.gemm.batched.test_batched_gemm_bf16 import (
     generate_batched_gemm_a16w16_inputs as generate_batched_gemm_bf16_inputs,
@@ -28,14 +29,16 @@ from op_tests.triton_tests.gemm.batched.test_batched_gemm_bf16 import (
 
 
 def bench_gemm_fn(
-    kwargs_rot_bufs: dict,
-    kwargs_do_bench_graph: dict,
+    bencher: RotatingBufferBench,
     batch: int,
     M: int,
     N: int,
     K: int,
     metric: str,
     layout: str,
+    backend=None,
+    token_major=False,
+    add_bias=True,
 ):
     c_dtype = torch.bfloat16
 
@@ -48,15 +51,15 @@ def bench_gemm_fn(
         dtype=c_dtype,
         layout=layout,
         output=True,
+        token_major=token_major,
+        add_bias=add_bias,
     )
     # batched_gemm_bf16 names its activation/weight/output kwargs XQ/WQ/YQ
     _out_vals_keys = ["XQ", "WQ", "bias", "YQ"]
 
-    rot_bufs = generate_rotating_buffers_pool(
-        [_p_gen], [_out_vals_keys], **kwargs_rot_bufs
-    )
+    rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
-    kernel_fn = functools.partial(batched_gemm_bf16, dtype=c_dtype)
+    kernel_fn = functools.partial(batched_gemm_bf16, dtype=c_dtype, backend=backend)
 
     # FLOPs for batched GEMM:
     # C[B, M, N] = A[B, M, K] @ W[B, N, K]^T
@@ -74,7 +77,7 @@ def bench_gemm_fn(
     mem_write = (batch * M * N) * rot_bufs[0]["YQ"].element_size()
     mem = mem_read + mem_write
 
-    ms = do_bench_aiter_triton(kernel_fn, rot_bufs, **kwargs_do_bench_graph)
+    ms = bencher.bench(kernel_fn)
 
     # Return exactly one scalar depending on which metric is active
     if metric == "time":
@@ -97,8 +100,9 @@ def run_model_benchmark(args):
         model_benchmark_shapes_fn=batched_model_benchmark_shapes,
     )
 
-    kwargs_do_bench_graph = get_do_bench_graph_kwargs(args)
-    kwargs_rot_bufs = get_rot_bufs_kwargs(args)
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([benchmark])
     def bench_batched_gemm_bf16(
@@ -127,7 +131,16 @@ def run_model_benchmark(args):
             raise ValueError(f"Unsupported layer: {layer}")
 
         return bench_gemm_fn(
-            kwargs_rot_bufs, kwargs_do_bench_graph, batch, M, N, K, metric, args.layout
+            bencher,
+            batch,
+            M,
+            N,
+            K,
+            metric,
+            args.layout,
+            args.backend,
+            args.token_major,
+            not args.no_bias,
         )
 
     bench_batched_gemm_bf16.run(
@@ -143,13 +156,23 @@ def run_shape_benchmark(args):
         x_names=["batch", "M", "N", "K"],
     )
 
-    kwargs_do_bench_graph = get_do_bench_graph_kwargs(args)
-    kwargs_rot_bufs = get_rot_bufs_kwargs(args)
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([benchmark])
     def bench_batched_gemm_bf16(batch, M, N, K, metric, **kwargs):
         return bench_gemm_fn(
-            kwargs_rot_bufs, kwargs_do_bench_graph, batch, M, N, K, metric, args.layout
+            bencher,
+            batch,
+            M,
+            N,
+            K,
+            metric,
+            args.layout,
+            args.backend,
+            args.token_major,
+            not args.no_bias,
         )
 
     bench_batched_gemm_bf16.run(
@@ -189,6 +212,12 @@ def run_benchmark(args, defaults):
 def parse_args():
     parser = get_parser("Batched BF16 GEMM")
     parser = add_argparse_ff(parser)
+    parser.add_argument(
+        "--token-major",
+        action="store_true",
+        help="Use (M, B, K) and (M, B, N) storage, as in the MLA absorb BMMs",
+    )
+    parser.add_argument("--no-bias", action="store_true", help="Do not add a bias")
     parser.add_argument(
         "-B",
         type=int,

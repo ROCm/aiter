@@ -28,6 +28,22 @@ def sigmoid_f32(g, *, alpha=1.0):
     return sigmoid_batch([g], alpha=alpha)[0]
 
 
+GELU_C = 0.7978845608028654  # sqrt(2 / pi)
+GELU_CUBIC = 0.044715  # the cubic term's coefficient in the tanh approximation
+
+
+def gelu_tanh(values):
+    """GELU, tanh approximation, on FP32 values, as x * sigmoid(2u): 0.5 x (1 + tanh(u)) =
+    x / (1 + exp(-2u)), u = sqrt(2 / pi) (x + 0.044715 x^3). One exp2 and one reciprocal per
+    value (the sign-restored tanh takes more)."""
+    inner = [
+        x * (fx.Float32(GELU_C) + fx.Float32(GELU_C * GELU_CUBIC) * x * x)
+        for x in values
+    ]
+    s = sigmoid_batch(inner, alpha=2.0)
+    return [x * s[i] for i, x in enumerate(values)]
+
+
 def clamp_gate_up(g, u, neg_limit):
     """Upper-bound the gate and symmetrically clamp the up value."""
     return -fx.max(-g, neg_limit), fx.max(-fx.max(-u, neg_limit), neg_limit)
@@ -36,6 +52,12 @@ def clamp_gate_up(g, u, neg_limit):
 def silu_mul_batch(gs, us):
     sig = sigmoid_batch(gs)
     return [gs[i] * sig[i] * us[i] for i in range(len(gs))]
+
+
+def silu_clamped_mul_batch(gates, ups, neg_clamp_limit):
+    """Clamped SiLU with unit sigmoid slope and no offset on the up branch."""
+    clamped = [clamp_gate_up(gate, up, neg_clamp_limit) for gate, up in zip(gates, ups)]
+    return silu_mul_batch([gate for gate, _ in clamped], [up for _, up in clamped])
 
 
 def swiglu_mul_batch(gs, us, neg_clamp_limit):
@@ -124,9 +146,11 @@ def situ_params(beta, beta_rcp, linear_beta, linear_beta_rcp, swiglu_limit):
 def gate_up_act(act, gs, us, situ=None):
     """Fused gate+up epilogue activation: ``act(gate) * up``.
 
-    ``act`` is a compile-time string ("silu", "swiglu", or "situv2");
-    ``situ`` carries runtime activation parameters for the latter two modes.
+    ``act`` is "silu", "silu_clamped", "swiglu", or "situv2";
+    ``situ`` carries runtime parameters for every mode except plain "silu".
     """
+    if const_expr(act == "silu_clamped"):
+        return silu_clamped_mul_batch(gs, us, situ.neg_clamp_limit)
     if const_expr(act == "situv2"):
         return situ_mul_batch(gs, us, *situ)
     if const_expr(act == "swiglu"):
