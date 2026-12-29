@@ -520,6 +520,7 @@ def _flash_kda_segment_kernel(
     # in redo_flags if its state ends non-finite, storing no state then; a
     # second launch with ATTEMPT 1 redoes only the flagged programs from the
     # incoming state, with u and U scaled into fp16 range every chunk.
+    # Not merged: ATTEMPT is a constexpr, and at 0 redo_flags is a null pointer.
     if ATTEMPT == 1:  # noqa: SIM102
         if tl.load(redo_flags + i_run) == 0:
             return
