@@ -252,6 +252,7 @@ def build_gemm_a8w4_tdm_task(
     m_align,
     explicit_tile=0,
     lds_base=None,
+    a_rows=None,
     a_ready=None,
     tile_meta=None,
     item_hooks=None,
@@ -381,6 +382,19 @@ def build_gemm_a8w4_tdm_task(
     if defer_c_wait:
         assert stage1_quant_out and stage1_act and persistent_workers
         assert not enable_ep_scatter
+    # a_rows (S1F early activations): one-element list the enclosing kernel sets
+    # to this item's row numbers, still in flight as 4-dword vectors loaded by
+    # waves 0 / 1 (two i16 a dword, -1: no row); the A / A-scale owners gather
+    # their tile rows by them.
+    if a_rows is not None and not (
+        tile_m in (32, 64)
+        and num_waves_per_tensor_tdm == 2
+        and row_major_ascale
+        and explicit_tile
+        and not a_preshuffled
+        and not tdm_as_in_prologue
+    ):
+        raise ValueError("a_rows needs the 32 / 64-row persistent tile with 2 A waves")
     if a_ready is not None:
         assert explicit_tile and not tdm_as_in_prologue, (
             "a_ready gates the mainloop's first A issue; an A-scale prologue "
@@ -1854,11 +1868,80 @@ def build_gemm_a8w4_tdm_task(
                 pred = pred | (wave == w)
             return pred
 
+        if const_expr(a_rows is not None):
+            assert waves[0] == waves[2] == (0, 1) and A_ROW_B == 128 and LDS_PAD_A == 16
+            assert not next_stage_prefetch and not b_mcast_mask and cluster_m == 1
+            A_OPS = tile_m // 32  # 16-row gathers a wave issues per tensor
+            _gv = a_rows[0]  # this item's row numbers, still in flight (waves 0 / 1)
+
+            def _uni(v):
+                return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(v))))
+
+            def _gidx(q):
+                # Only the owners read (and wait for) the numbers: the weight
+                # waves go straight to their own loads.
+                v = Vec(_gv[q])
+                return Vec.from_elements(
+                    [_uni(v[c]) for c in range_constexpr(4)], fx.Int32
+                ).ir_value()
+
+            from flydsl.expr.arith import trunci as _to_i32
+
+            def _lo32(v):
+                return fx.Int32(_to_i32(T.i32, _raw(fx.Int64(v))))
+
+            def _gather_rows(s, kt, sc):
+                for u in range_constexpr(A_OPS):
+                    _gather_16(s, kt, sc, u)
+
+            def _gather_16(s, kt, sc, u):
+                rb = SA_KDW * 4 if sc else A_ROW_B  # bytes of a row in one k-tile
+                pitch = rb if sc else A_LDS_ROW
+                src = fx.Int64(fx.ptrtoint(gSA_base if sc else gA_base)) + fx.Int64(
+                    fx.Int32(kt) * fx.Int32(rb)
+                )
+                dst = (
+                    fx.Int32(fx.ptrtoint(base_ptr))
+                    + fx.Int32(SA_LDS_OFF if sc else A_LDS_OFF)
+                    + fx.Int32(s) * fx.Int32(SA_LDS_STAGE if sc else A_LDS_STAGE)
+                    + (fx.Int32(wave) & fx.Int32(1)) * fx.Int32(16 * A_OPS * pitch)
+                    + fx.Int32(16 * u * pitch)
+                )
+                d0 = Vec.from_elements(
+                    [
+                        fx.Int32(1 | -(1 << 31)),  # gather, 16-bit row numbers
+                        _uni(dst),
+                        _uni(_lo32(src)),
+                        _uni(_lo32(src >> fx.Int64(32)) | fx.Int32(-(1 << 31))),
+                    ],
+                    fx.Int32,
+                ).ir_value()
+                # A: 16 B of LDS padding after every 128 B.
+                pad = 0 if sc else (1 << 20) | (4 << 22) | (3 << 25)
+                d1 = Vec.from_elements(
+                    [
+                        fx.Int32(v)
+                        for v in (pad, rb << 16, 0x7FFF << 16, rb << 16, 16, A_GROW, 0, 0)
+                    ],
+                    fx.Int32,
+                ).ir_value()
+                rocdl.tensor_load_to_lds(
+                    d0,
+                    d1,
+                    _gidx(2 * u),
+                    _gidx(2 * u + 1),
+                    fx.full(8, 0, fx.Int32).ir_value(),
+                    cache_policy=None,
+                )
+                rocdl.s_nop(0)
+
         def issue(s, kt, my_jobs=None):
             base_i8 = fx.recast_iter(p8_shared, base_ptr)
 
             def emit(j):
-                if const_expr(j.gather is not None):
+                if const_expr(a_rows is not None and j.waves == waves[0]):
+                    _gather_rows(s, kt, j.on_i32)
+                elif const_expr(j.gather is not None):
                     # tp_gather: this owner's rows of the tile, by token index.
                     j.gather(s, kt, wave - j.waves[0])
                 else:
@@ -2767,7 +2850,17 @@ def build_gemm_a8w4_tdm_task(
                     def steady_mid_iteration(my_jobs, kt, s):
                         buf = s
                         if const_expr(not next_stage_on):
-                            pipeline_fence(outstanding=TDM_PER * (num_buffers - 2))
+                            pipeline_fence(
+                                outstanding=TDM_PER
+                                * (num_buffers - 2)
+                                * (
+                                    2
+                                    if a_rows is not None
+                                    and tile_m == 64
+                                    and my_jobs[0].waves == waves[0]
+                                    else 1
+                                )
+                            )
                             rocdl.sched_barrier(0)
                             issue(
                                 (kt + PRE) % num_buffers,
@@ -2815,7 +2908,15 @@ def build_gemm_a8w4_tdm_task(
                         item_hooks[0]["drain_start"]()
 
                     def wait_drain_stage(outstanding):
-                        tdm_ops.tensor_wait(outstanding)
+                        if const_expr(
+                            a_rows is not None and tile_m == 64 and outstanding > 0
+                        ):
+                            if owns(waves[0]):
+                                tdm_ops.tensor_wait(2 * outstanding)
+                            else:
+                                tdm_ops.tensor_wait(outstanding)
+                        else:
+                            tdm_ops.tensor_wait(outstanding)
                         if const_expr(raw_drain):
                             rocdl.s_wait_dscnt(0)
 

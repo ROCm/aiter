@@ -157,6 +157,20 @@ def compact_plan_blocks(routes: int) -> int:
     return max(1, min(_PLAN_MAX_BLOCKS, -(-routes // _LDS_ROUTE_CAP)))
 
 
+def early_rows_limit(topk: int) -> int:
+    """Most rows a rank can send early from the plan's own launch
+    (AITER_FLYDSL_S1F_EARLY 3 and 4).
+
+    A thread writes one route slot, and the peers wait for every slot of a row,
+    used or not. The stage-1 plan launches 16 waves up to 96 rows and more above,
+    so it is the narrow steps that set the limit: at 160 rows they would never
+    finish, while a test of full steps alone passes. AITER_TDM_COMPACT_PLAN_WAVES
+    sets the width of every launch, never below those 16."""
+    env = os.environ.get("AITER_TDM_COMPACT_PLAN_WAVES")
+    waves = max(16, int(env)) if env else 16
+    return waves * _WAVE_SIZE // int(topk)
+
+
 def compact_plan_route_cap(plan_blocks: int) -> int | None:
     """The most routes a compact-plan launch of ``plan_blocks`` workgroups can
     carry, when the block count itself proves it; else None.
