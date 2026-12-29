@@ -38,6 +38,7 @@ DEFAULT_SHAPES = (
     "prefill:1:8:2:128:128:4096:4096",
 )
 _FORMAT = "{dense,varlen,packed,prefill,vllm}:B:H:Hkv:D:Dv:Q:KV[:page_size]"
+_SUITES = ("models", "examples", "deterministic", "all")
 
 
 def parse_shape(spec: str) -> dict:
@@ -63,10 +64,12 @@ def parse_shape(spec: str) -> dict:
 def _shapes(shapes, dtype, causal, return_lse, suite=None):
     if isinstance(shapes, str):
         shapes = shapes.split()
-    if suite is not None and (suite not in ("models", "examples", "all") or shapes):
+    if suite is not None and (suite not in _SUITES or shapes):
         raise ValueError("choose shapes or a known suite")
     specs = shapes or (os.getenv(SHAPES_ENV, "").split() if not suite else [])
-    if specs or suite != "models":
+    if not specs and suite is None and dtype == "bf16" and causal and not return_lse:
+        suite = "all"
+    if suite in (None, "examples", "all"):
         for spec in dict.fromkeys(specs or DEFAULT_SHAPES):
             shape = parse_shape(spec)
             if dtype == "fp8" and shape["op"] != "prefill":
@@ -74,19 +77,32 @@ def _shapes(shapes, dtype, causal, return_lse, suite=None):
                     raise ValueError("fp8 replay requires prefill or vllm")
                 continue
             yield dict(shape, dtype=dtype, causal=causal, return_lse=return_lse)
-    if not specs and (
-        suite in ("models", "all")
-        or (suite is None and dtype == "bf16" and causal and not return_lse)
-    ):
+    if suite in ("models", "all"):
         yield from model_shapes()
+    if suite in ("models", "deterministic", "all"):
+        # North Mini Code TP1 cached-prefix prefill (#10060). The fixed
+        # kernel takes both window bounds and sequence lengths at launch.
+        shape = parse_shape("varlen:9:32:4:128:128:64:16384")
+        for lse in (False, True):
+            yield dict(
+                shape,
+                dtype="bf16",
+                causal=True,
+                window_size=(4095, 0),
+                batch_invariant=True,
+                return_lse=lse,
+            )
 
 
 def _jobs(shapes, arch, cu, expand):
     expanded = set()
     for shape in shapes:
+        invariant = shape.get("batch_invariant", False)
+        if invariant and arch != "gfx942":
+            continue
         job = dict(shape, kernel_name=f"fmha_{shape['op']}", gfx=arch, cu_num=cu)
         yield job
-        if expand:
+        if expand and not invariant:
             # A suite may repeat the same layout for many different lengths.
             layout = frozenset(
                 (key, value)
@@ -124,7 +140,7 @@ def describe(job: dict) -> str:
     return (
         "{op} {dtype} B={batch} H={h}/{hk} D={d}/{dv} Q={q} KV={k} "
         "page={page} causal={causal} lse={return_lse}"
-    ).format(**job)
+    ).format(**job) + (" deterministic" if job.get("batch_invariant") else "")
 
 
 def prepare(jobs):
@@ -196,6 +212,8 @@ def replay(job: dict) -> None:
             sq,
             sk,
             strict=True,
+            window_size=job.get("window_size", (-1, -1, 0)),
+            batch_invariant=job.get("batch_invariant", False),
             **kwargs,
         )
     else:
@@ -313,6 +331,7 @@ def variants(signature, arch, cu_num):
     ) or any(
         remake(args.get(name))
         for name in (
+            "batch_invariant",
             "dropout_p",
             "logits_soft_cap",
             "sink_size",
@@ -418,8 +437,8 @@ def configure(parser: argparse.ArgumentParser) -> None:
     )
     group.add_argument(
         "--suite",
-        choices=("models", "examples", "all"),
-        help="fixed model workloads, examples, or both (default)",
+        choices=_SUITES,
+        help="model workloads, examples, gfx942 deterministic varlen only, or all (default)",
     )
     parser.add_argument(
         "--expand",
