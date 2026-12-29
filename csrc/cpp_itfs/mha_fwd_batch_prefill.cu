@@ -294,6 +294,10 @@ float mha_batch_prefill(mha_batch_prefill_args args,
     if(t >= 0)
         return t;
 
+    // gfx950 batch prefill uses FlyDSL except for the ASM specializations above.
+    if(get_gpu_arch() == "gfx950")
+        return -1;
+
     // The kUseGlobalLoad decision (>2GB KV cache → use `global_load_lds_*`
     // instead of SRD `buffer_load_*`) is made per-arm inside the auto-generated
     // dispatcher in fmha_batch_prefill_api.cpp, where each arm knows its own

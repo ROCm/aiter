@@ -46,7 +46,7 @@ rules are in [`configs/AGENTS.md`](configs/AGENTS.md).
     JSON files.
 12. Read configs only through the loaders in `utils/`.
 13. In GEMM configs, use only `M_LEQ_<x>` keys and `"any"` for M buckets.
-    The unified attention table `attn_2d_deterministic` (gfx950 Triton) has only
+    The unified attention table `attn_2d_deterministic` (gfx950 and gfx942 Triton) has only
     an `"any"` entry. Deterministic prefill uses it for every batch, so do not
     tune it per shape. See
     [Unified attention](configs/AGENTS.md#unified-attention).
@@ -203,6 +203,14 @@ cache). When the V cache dtype is not the K cache dtype (A8K4V8), the loader
 first tries the three-dtype key `DT_<q>_<k>_<v>`, then `DT_<q>_<k>`,
 `DT_<q>_any`, `DT_any_<k>` and `"any"`. See
 [Unified attention](configs/AGENTS.md#unified-attention).
+
+The gated delta rule `chunk_fwd_kernel_o_opt_vk` entry has a `"dispatch"`
+list of exact-shape rules: `H`, `Hg`, `K`, `V`, `BT`, an optional
+`min_programs` and a `config`. The rules are read once, at the first launch.
+With autotuning off, a launch with exactly that shape and at least
+`min_programs` tile programs uses the `config` without the autotuner. Other
+launches use the autotuned kernel. With autotuning on, the rule configs are
+extra candidates.
 
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
 loaders, the JSON format and the steps to add a config. To tune a GEMM, use
