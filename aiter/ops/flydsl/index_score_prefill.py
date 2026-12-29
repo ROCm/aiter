@@ -111,6 +111,19 @@ def _launch(
     )
 
 
+def _score_chunk_blocks(tiles: int, max_block: int, at_most: int) -> int:
+    """Blocks a workgroup of the scorer takes, for ``tiles`` (query tiles x heads x
+    requests): 32 where that gives each CU 5 workgroups or more (it holds 6),
+    8 where it gives fewer than one and a quarter, else 16. On MI455X, 86K of
+    context, us at the power cap for 8 / 16 / 32: 16 / 18 / 25 at 512 rows, 28 / 24 / 31
+    at 1K, 47 / 43 / 44 at 2K, 90 / 78 / 78 at 4K, 180 / 154 / 149 at 8K; 155K of
+    context: 80 / 70 / 68 at 2K, 157 / 135 / 129 at 4K."""
+    grid = tiles * -(-max_block // CHUNK_MAX)
+    cus = get_cu_num()
+    chunk = 32 if grid >= 5 * cus else 16 if 4 * grid >= 5 * cus else 8
+    return min(chunk, at_most, CHUNK_MAX)
+
+
 def index_score_prefill_nvfp4_supported(
     idx_q,
     payload,
@@ -155,8 +168,8 @@ def index_score_prefill_nvfp4(
     ``-inf`` for a block past the row's own. Written for the blocks up to that of
     the last row of r's ``BLOCK_Q``-row tile, at most those ``score`` and a
     ``block_table`` row both hold; later entries are left as they are.
-    ``chunk_blocks`` (blocks a CTA scores, at least 1) is clamped to
-    ``CHUNK_MAX``; the scores do not depend on it.
+    ``chunk_blocks`` (at least 1) is the most blocks a CTA scores; small grids
+    take fewer (``_score_chunk_blocks``). The scores do not depend on it.
 
     What only the device can see is the caller's to guarantee: ``cu_seqlens_q``
     ends at ``total_q``, ``max_query_len`` covers every request, and the pages
@@ -175,8 +188,12 @@ def index_score_prefill_nvfp4(
     max_block = min(score.shape[2], block_table.shape[1])
     if _nothing_to_score(idx_q, cu_seqlens_q, max_block, max_query_len):
         return
-    chunk_blocks = min(chunk_blocks, CHUNK_MAX)
-    grid = (-(-max_query_len // BLOCK_Q), -(-max_block // chunk_blocks))
+    tiles = -(-max_query_len // BLOCK_Q)
+    batch = cu_seqlens_q.shape[0] - 1
+    chunk_blocks = _score_chunk_blocks(
+        tiles * batch * idx_q.shape[1], max_block, chunk_blocks
+    )
+    grid = (tiles, -(-max_block // chunk_blocks))
     _launch(
         compile_index_score_prefill_nvfp4(), idx_q, payload, scale, score, meta,
         scale_log2e, chunk_blocks, max_block, grid,
