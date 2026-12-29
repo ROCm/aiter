@@ -51,7 +51,7 @@ def collect(arch, out):
     sys.path.insert(0, str(_HERE.parent))
     from moe_dispatch import snapshot
 
-    snapshot._setup(frozen=False)
+    snapshot._setup()
     from aiter.moev2 import api
     from aiter.moev2.segments.flydsl import _fp8_gate_up_unsupported
     from aiter.ops.flydsl.moe_common import GateMode

@@ -2,20 +2,19 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Differential test of aiter.moev2 against the legacy MoE code.
 
-CPU (`--check`): for every key of the legacy snapshot that a registered v2 path claims,
-the v2 plan (in the snapshot record format) must equal the legacy golden record, and the
-log lines v2 dispatch emits must equal the ones `get_2stage_cfgs` emits for the key. A
-claimed key may differ only where v2 differs by design, as `intended_differences.py`
-lists (checked on GPU against the torch reference instead); otherwise a bug fix lands
-in the legacy code first, with the snapshot regenerated. A key a path takes and declines
-although legacy runs it must be listed in `known_declines.py`.
+CPU (`--check`): for every dispatch key (`snapshot.dispatch_keys`) that a registered v2
+path claims, the v2 plan must equal the plan legacy `get_2stage_cfgs` returns for the key
+(both as records, `record.py`), and so must the log lines. Legacy runs live, on the
+shipped tuned tables. A claimed key may differ only where `intended_differences.py`
+lists it (checked on GPU against the torch reference instead); otherwise a bug fix lands
+in the legacy code first. A key a path takes and declines although legacy runs it must
+be listed in `known_declines.py`.
 
     python tests/moe_dispatch/differential.py --check [--arch gfx950]
     python tests/moe_dispatch/differential.py --check --env AITER_FLYDSL_FORCE=0
 
-`--env NAME=VALUE` sets a dispatch-affecting variable for legacy and v2 alike; the legacy
-records are then generated live rather than read from the golden files (which hold the
-default environment). The keys are split across `--jobs` processes.
+`--env NAME=VALUE` sets a dispatch-affecting variable for legacy and v2 alike. The keys
+are split across `--jobs` processes.
 
 GPU: `run_differential(path_name, call)` runs one call through AITER_MOEV2=off and
 AITER_MOEV2=<path> and compares the kernel launches and outputs (see
@@ -23,10 +22,6 @@ tests/moe_dispatch/gpu_differential.py).
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import argparse
@@ -172,15 +167,14 @@ def as_v2_record(record):
     return {**record, "stage1": {**stage1, "kw": kw}}
 
 
-def _legacy_logs(key):
-    import aiter.fused_moe as fm
+def _legacy(key):
+    """`(record, logs)` of legacy dispatch for `key`, run now: the reference. The log
+    lines are as v2 logs them (`_as_v2_logs`)."""
+    from moe_dispatch import snapshot
 
     with captured_logs() as logs:
-        try:
-            fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())
-        except Exception:  # noqa: BLE001, S110
-            pass
-    return _as_v2_logs(logs)
+        expected = snapshot.legacy_record(key)
+    return expected, _as_v2_logs(logs)
 
 
 # The stage-1 functions of the legacy 2-stage branches a ranking region hands back.
@@ -252,11 +246,11 @@ def legacy_decline(path, key, declined=None):
             # instead of running `ck_moe_stage1`, unlike every other call this
             # branch name covers. None here reads as "legacy does not run a
             # named 2-stage branch", which `compare()` checks against the
-            # golden record's own "error" field instead.
+            # legacy record's own "error" field instead.
             return None
         if legacy.endswith("(legacy raises)"):
             # Legacy raises where this region hands the problem back; compare()
-            # checks the golden record's "error" field, as above.
+            # checks the legacy record's "error" field, as above.
             return None
         # An unlisted branch matches no stage 1: compare() reports it.
         return reason, _LEGACY_2STAGE.get(legacy, ())
@@ -344,19 +338,18 @@ OUTCOMES = {
 _LEGACY_RUNS = ("one_stage", "two_stage", "declined")
 
 
-def compare(arch, check_logs=True, live=False, shard=None):
+def compare(arch, check_logs=True, shard=None):
     """`(outcomes, problems, known, intended)`: `{outcome: {label: path name}}` for each
     of `OUTCOMES`, a list of strings, the count of declines per `known_declines.py`
     entry, and the count of claimed keys that differ per `intended_differences.py`
-    entry. `live`: generate the legacy records instead of reading golden/. `shard`:
-    `(index, count)` to check only every count-th distinct key from the index-th; the
-    shards of all indexes together check every key.
+    entry. `shard`: `(index, count)` to check only every count-th distinct key from the
+    index-th; the shards of all indexes together check every key.
 
     `one_stage`: keys a path hands back as legacy 1-stage keys, which must be 1-stage
     in the legacy record. `two_stage`: keys a ranking region hands back to a named legacy
     2-stage branch, whose stage 1 the legacy record must run. Paths of the `fhmoe` entry
-    see every key with the shared expert added (`compare_fhmoe`; labels end in `|fhmoe`,
-    the legacy records are generated). Every decline of a key legacy runs must be in
+    see every key with the shared expert added (`compare_fhmoe`; labels end in
+    `|fhmoe`). Every decline of a key legacy runs must be in
     `known_declines.py`.
     """
     from aiter.moev2 import api, paths
@@ -368,18 +361,6 @@ def compare(arch, check_logs=True, live=False, shard=None):
         snapshot,
     )
 
-    if live:
-        import logging
-
-        import aiter.fused_moe as fm
-
-        logger = logging.getLogger("aiter")
-        level = logger.level
-        golden = snapshot.generate(arch)
-        logger.setLevel(level)
-        fm.get_2stage_cfgs.cache_clear()
-    else:
-        golden = snapshot.read(arch)
     checkers = [p for p in paths.registered().values() if p.dispatch_record is not None]
     fhmoe_paths = [p for p in checkers if p.entry == "fhmoe"]
     checkers = [p for p in checkers if p.entry != "fhmoe"]
@@ -431,7 +412,7 @@ def compare(arch, check_logs=True, live=False, shard=None):
                 (key.variant, key.args[8], key.args[10]): key for key in reversed(keys)
             }
             for key in firsts.values():
-                _legacy_logs(key)
+                _legacy(key)
         for key in keys:
             label = key.label()
             if label in seen:  # a row repeated in the tuned table
@@ -453,7 +434,7 @@ def compare(arch, check_logs=True, live=False, shard=None):
                         handed_back = legacy_decline(path, key, declined)
                     if declined is None:
                         continue
-                    expected = snapshot.resolve_same_as_base(golden, label)
+                    expected, _ = _legacy(key)
                     if handed_back is None:
                         if "error" in expected:
                             outcomes["raises"][label] = path.name
@@ -486,14 +467,13 @@ def compare(arch, check_logs=True, live=False, shard=None):
                     check_known(label, path, declined)
                     continue
                 differences = []
-                if check_logs:
-                    legacy_logs = _legacy_logs(key)
-                    if v2_logs != legacy_logs:
-                        differences.append(
-                            f"{label} [{path.name}] log lines differ\n"
-                            f"    legacy: {legacy_logs}\n"
-                            f"    v2:     {v2_logs}"
-                        )
+                expected, legacy_logs = _legacy(key)
+                if check_logs and v2_logs != legacy_logs:
+                    differences.append(
+                        f"{label} [{path.name}] log lines differ\n"
+                        f"    legacy: {legacy_logs}\n"
+                        f"    v2:     {v2_logs}"
+                    )
                 if label in claimed:
                     problems.append(
                         f"{label}: claimed by {claimed[label]} and {path.name}"
@@ -502,7 +482,7 @@ def compare(arch, check_logs=True, live=False, shard=None):
                     continue
                 claimed[label] = path.name
                 got = plan if isinstance(plan, dict) else record.normalize(plan)
-                expected = as_v2_record(snapshot.resolve_same_as_base(golden, label))
+                expected = as_v2_record(expected)
                 if got != expected:
                     differences.append(
                         f"{label} [{path.name}]\n"
@@ -543,7 +523,7 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="NAME=VALUE",
-        help="set for legacy and v2; compares with live legacy records",
+        help="set for legacy and v2",
     )
     parser.add_argument(
         "--jobs",
@@ -570,9 +550,7 @@ def main(argv=None):
     if args.shard:
         shard = tuple(int(n) for n in args.shard.split("/"))
         results = {
-            arch: compare(
-                arch, check_logs=not args.no_logs, live=bool(args.env), shard=shard
-            )
+            arch: compare(arch, check_logs=not args.no_logs, shard=shard)
             for arch in archs
         }
         pathlib.Path(args.out).write_text(json.dumps(results))
@@ -586,7 +564,7 @@ def main(argv=None):
     for arch in archs:
         if results is None:
             outcomes, problems, known, intended = compare(
-                arch, check_logs=not args.no_logs, live=bool(args.env)
+                arch, check_logs=not args.no_logs
             )
         else:
             outcomes, problems, known, intended = results[arch]

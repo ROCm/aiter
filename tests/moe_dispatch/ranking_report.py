@@ -1,35 +1,36 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The ranking refit report (`aiter/moev2/tuning/refit_ranking.py`) over a committed key
-sample, on this GPU. Informational only: it prints the report and exits 0 whatever the
-regret; only users change the ranking table.
+"""The ranking refit report (`aiter/moev2/tuning/refit_ranking.py`) over a sample of the
+shipped keys, on this GPU. Informational only: it prints the report and exits 0
+whatever the regret; only users change the ranking table.
 
     python tests/moe_dispatch/ranking_report.py [--devices 4,5,6,7] [--csv out.csv]
         [--times times.jsonl]   # a long run: keep measured keys, resume where stopped
-    python tests/moe_dispatch/ranking_report.py --update [--per-class N]
+        [--per-class N]
+    python tests/moe_dispatch/ranking_report.py --sample keys.csv [--per-class N]
 
-The sample (`golden/ranking_report_keys.csv`), per simulated arch: up to N keys per
-(ranking entry, mode) of the shipped tuned tables, spread over M
-(`refit_ranking.sample`), filled up to N from the dispatch key grid (its base,
+The sample, built for each run from the shipped tables (a CPU process; `--sample` only
+writes it), per simulated arch: up to N keys per (ranking entry, mode) of the shipped
+tuned tables, spread over M (`refit_ranking.sample`), filled up to N from the dispatch key grid (its base,
 unpadded keys) where the tables have fewer. A key is kept where a registered path takes
 it, the default plan of the ranking's pick builds (`resolver.default_plan`: not a
 `legacy=` region, not a dedicated table) and the tuner builds inputs for it
-(`inputs.unsupported`); `--update` prints the groups it drops and why. No FHMoE key
+(`inputs.unsupported`); it prints the groups it drops and why. No FHMoE key
 qualifies: the shipped ones are all dedicated-table keys, which have no default ranking
-(`--fhmoe-keys` of the CLI takes others). `--update` rebuilds the sample on the CPU
-from the shipped tables; nothing checks it.
+(`--fhmoe-keys` of the CLI takes others).
 """
 
 import argparse
 import csv
 import glob
 import pathlib
+import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
 
 _HERE = pathlib.Path(__file__).resolve().parent
 _REPO = _HERE.parent.parent
-SAMPLE = _HERE / "golden" / "ranking_report_keys.csv"
 PER_CLASS = 4
 NO_INPUTS = "no tuner inputs (todo 2.42, tuning/inputs.py)"
 
@@ -140,10 +141,11 @@ def chosen(shipped, grid, per_class):
     return [label for label, _ in picked]
 
 
-def update(per_class):
+def write_sample(path, per_class):
+    """Write the sample to `path`; hides the GPUs of this process."""
     from moe_dispatch import snapshot
 
-    snapshot._setup(frozen=False)
+    snapshot._setup()
     from moe_dispatch import arch_sim
     from moe_dispatch.differential import captured_logs
 
@@ -167,31 +169,43 @@ def update(per_class):
             by_why[why].append(f"{entry} [{mode}] {n}")
         for why, groups in sorted(by_why.items()):
             print(f"  not sampled, {why}: {', '.join(groups)}")
-    with open(SAMPLE, "w", newline="") as f:
+    with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, columns, lineterminator="\n")
         writer.writeheader()
         writer.writerows(out)
-    print(f"wrote {SAMPLE.relative_to(_REPO)} ({len(out)} rows)")
+    print(f"wrote {path} ({len(out)} rows)")
     return 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--update", action="store_true", help="rebuild the sample")
+    parser.add_argument("--sample", metavar="FILE", help="only write the sample")
     parser.add_argument(
-        "--per-class", type=int, default=PER_CLASS, help="with --update"
+        "--per-class", type=int, default=PER_CLASS, help="keys per (entry, mode)"
     )
     parser.add_argument("--devices", help="HIP device ids, comma-separated")
     parser.add_argument("--csv", help="also write a row per key here")
     parser.add_argument("--times", help="keep and reuse measured keys here")
     args = parser.parse_args(argv)
     sys.path.insert(0, str(_HERE.parent))
-    if args.update:
-        return update(args.per_class)
+    if args.sample:
+        return write_sample(args.sample, args.per_class)
     from aiter.moev2.tuning import refit_ranking
 
     refit_ranking.exit_on_sigterm()
-    forwarded = [str(SAMPLE)]
+    with tempfile.TemporaryDirectory(prefix="moe_ranking_report_") as tmp:
+        # In a process of its own: it hides the GPUs this one measures on.
+        sample = pathlib.Path(tmp) / "keys.csv"
+        command = [sys.executable, __file__, "--sample", str(sample)]
+        command += ["--per-class", str(args.per_class)]
+        subprocess.run(command, check=True)
+        return _report(sample, args)
+
+
+def _report(sample, args):
+    from aiter.moev2.tuning import refit_ranking
+
+    forwarded = [str(sample)]
     for flag, value in (
         ("--devices", args.devices),
         ("--csv", args.csv),

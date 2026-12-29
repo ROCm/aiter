@@ -2,15 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """The shipped tuned rows against the tuner's candidates (`coverage.param_reasons`).
 
-On every simulated arch, for each tuned row v2 runs (the `tuned` and `fhmoe` keys of the
-`base` variant whose plan comes from the row; the tables are the snapshot's frozen copy
-in `golden/inputs`, so a table change shows here once the snapshot is refrozen), each
-segment running a named kernel is checked against its `param_space`, comparing what runs
-(`Segment.effective_kernel`) and the candidate's other fields. The choices outside it
-are counted per path, segment and reason (a row counts once per such segment);
-`--check` fails on any difference from the counts in `golden/row_params.json`, in
-either direction, and `--update` rewrites them. A change that adds such a choice, or
-covers one, updates the file with it.
+On every simulated arch, for each shipped tuned row v2 runs (the `tuned` and `fhmoe` keys
+of the `base` variant whose plan comes from the row), each segment running a named kernel
+is checked against its `param_space`, comparing what runs (`Segment.effective_kernel`)
+and the candidate's other fields. The choices outside it are counted per path, segment
+and reason (a row counts once per such segment). `--check` fails on a group `KNOWN` does
+not list for the arch, and prints the listed ones no row is in any more.
 
 The groups (todos in docs/fused_moe_revamp_todos.md): rows no legacy tuner produces
 (a16w4 FlyDSL kernels and a16w16 CK `nt` values the legacy tuner does not list, MXMOE
@@ -19,17 +16,35 @@ gfx942 per-1x128 whole-graph rows `e2e_tune` does not write: doweight, options o
 `get_tune_space`, a block_m other than the config's).
 
     python tests/moe_dispatch/row_params_checks.py --check [--arch gfx950] [-v]
-    python tests/moe_dispatch/row_params_checks.py --update [--arch gfx950]
 """
 
 import argparse
-import json
 import pathlib
 import sys
 from collections import Counter
 
 _HERE = pathlib.Path(__file__).resolve().parent
-BASELINE = _HERE / "golden" / "row_params.json"
+
+# The "path | segment | reason" groups of shipped rows outside `param_space`, per arch.
+_GFX942 = {
+    "a16w4 | flydsl.gemm2 | not a candidate",
+    "a8w8_blockscale | impl.whole_graph | no candidates",
+    "a8w8_blockscale | impl.whole_graph | not a candidate",
+}
+KNOWN = {
+    "gfx942": _GFX942,
+    "gfx942_cu80": _GFX942 | {"a8w8_blockscale | impl.whole_graph | differs: block_m"},
+    "gfx950": {
+        "a16w16 | ck.gemm1 | differs: nt",
+        "a16w16 | ck.gemm2 | differs: nt",
+        "a16w4 | flydsl.gemm1 | not a candidate",
+        "a16w4 | flydsl.gemm2 | not a candidate",
+        "a4w4 | mxmoe.gemm1 | not a candidate",
+        "a4w4 | mxmoe.gemm1_raw | not a candidate",
+        "a8w4 | mxmoe.gemm1_raw | no candidates",
+        "a8w4 | mxmoe.gemm2 | not a candidate",
+    },
+}
 
 
 def check_arch(arch, served, verbose=False):
@@ -73,9 +88,7 @@ def check_arch(arch, served, verbose=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true")
-    mode.add_argument("--update", action="store_true", help=f"rewrite {BASELINE.name}")
+    parser.add_argument("--check", action="store_true", required=True)
     parser.add_argument("--arch", action="append", help="simulated arch (default: all)")
     parser.add_argument("-v", "--verbose", action="store_true", help="list the rows")
     args = parser.parse_args(argv)
@@ -88,46 +101,28 @@ def main(argv=None):
     from moe_dispatch.ranking_checks import ranked_paths
 
     served = ranked_paths()
-    baseline = json.loads(BASELINE.read_text()) if BASELINE.exists() else {}
     problems = 0
-    if not args.arch:
-        stale = sorted(baseline.keys() - set(arch_sim.ARCHS))
-        if args.update:
-            baseline = {}
-        elif stale:
-            problems += len(stale)
-            print(f"baseline archs no longer simulated: {', '.join(stale)}")
     for arch in args.arch or list(arch_sim.ARCHS):
         counts, ok, lines = check_arch(arch, served, args.verbose)
-        expected = baseline.get(arch, {})
-        changed = sorted(
-            g
-            for g in counts.keys() | expected.keys()
-            if counts[g] != expected.get(g, 0)
-        )
+        known = KNOWN.get(arch, set())
+        unknown = sorted(counts.keys() - known)
         print(
             f"{arch}: {ok} choices are candidates, {sum(counts.values())} are not; "
-            f"{0 if args.update else len(changed)} problems"
+            f"{len(unknown)} problems"
         )
         for group, n in sorted(counts.items()):
             print(f"  {n:5d} {group}")
         for line in lines:
             print(line)
-        if args.update:
-            baseline[arch] = dict(sorted(counts.items()))
-            continue
-        problems += len(changed)
-        for group in changed:
-            print(f"  changed: {group}: {expected.get(group, 0)} -> {counts[group]}")
-    if args.update:
-        BASELINE.write_text(json.dumps(dict(sorted(baseline.items())), indent=1) + "\n")
-        print(f"wrote {BASELINE}")
-        return 0
+        problems += len(unknown)
+        for group in unknown:
+            print(f"  not in KNOWN: {group}")
+        for group in sorted(known - counts.keys()):
+            print(f"  in KNOWN, but no row is in it any more: {group}")
     if problems:
         print(
-            "the counts differ from the baseline; if the change is intended, run "
-            "python tests/moe_dispatch/row_params_checks.py --update and commit "
-            f"{BASELINE.relative_to(_HERE.parents[1])}"
+            "a shipped row runs a choice its segment's param_space does not list: add "
+            "the choice there, or the group to KNOWN in this file (-v lists the rows)"
         )
     return 1 if problems else 0
 

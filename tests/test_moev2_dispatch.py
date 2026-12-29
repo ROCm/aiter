@@ -2,15 +2,11 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """aiter.moev2 dispatch pieces on the CPU.
 
-Per-key equality with the legacy code over the whole snapshot runs in a subprocess
+Per-key equality with the legacy code over all dispatch keys runs in a subprocess
 (tests/moe_dispatch/key_checks.py, differential.py); the rest are unit tests.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import collections
@@ -7231,5 +7227,33 @@ def test_params_reason_compares_the_flydsl_layout_stage1_as_it_runs():
     assert layout1.params_reason(a4w4, unknown) == "not a candidate"
 
 
-def test_shipped_tuned_rows_match_the_recorded_tuner_coverage():
+def test_shipped_tuned_rows_run_tuner_candidates_or_known_choices():
     _subprocess_check("row_params_checks.py")
+
+
+def test_moe_metadata_defaults():
+    """The dispatch records leave out fields at their default (`record.py`), so the
+    differential does not see a changed default."""
+    from aiter.moev2.execute.metadata import AsmMoeMode, MOEMetadata
+
+    defaults = {
+        field.name: field.default
+        for field in dataclasses.fields(MOEMetadata)
+        if field.default is not dataclasses.MISSING
+    }
+    assert defaults == {
+        "run_1stage": False,
+        "has_bias": False,
+        "use_non_temporal_load": True,
+        "fuse_quant": "",
+        "stage2_has_bias": False,
+        "flat": AsmMoeMode.SORTED,
+        "output_aux": False,
+        "prequant": True,
+        "skip_inter_quant": False,
+        "route_bucket": "",
+        "expected_sorted_blocks": None,
+        "min_sorted_blocks": None,
+        "max_sorted_blocks": None,
+        "full_impl": None,
+    }

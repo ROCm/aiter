@@ -941,17 +941,10 @@ So for a new instance:
 
 4. Run the CPU gates of section 8.
 
-Every CPU gate except `convert_tables.py` reads a frozen copy of the tables
-(`tests/moe_dispatch/golden/inputs/`), so that tuning PRs do not change them. Your new
-rows are invisible to them until the copy is refrozen, in a PR of its own: refresh the
-copy, update the two golden files, then run all the gates of section 8, since the
-coverage and the known declines can change too:
-
-```bash
-python tests/moe_dispatch/snapshot.py --refresh-inputs
-python tests/moe_dispatch/snapshot.py --update
-python tests/moe_dispatch/row_params_checks.py --update
-```
+The CPU gates read the shipped tables and run legacy dispatch live as the reference, so
+they see your new rows at once and there is no recorded result to update. A row that
+brings a decline or a choice outside `param_space` that no known entry covers fails
+them: `known_declines.py` and `KNOWN` in `row_params_checks.py` list the accepted ones.
 
 If the instance's name does not follow its family's grammar, `kernel_names.parse` raises
 `KernelNameError`, and dispatch declines the row ("unknown kernel name ..."): fix the
@@ -1335,9 +1328,7 @@ TESTS = {"acme.gemm2": "tests/test_moev2_acme.py::test_acme_gemm2_matches_refere
 ```
 
 Once rows naming it ship (legacy branch added, section 1), it becomes `"tuned"`. The
-gate reads the frozen copy of the tables (section 4), not the live ones: rows that ship
-after the last freeze leave the segment `"hibernating"` until the inputs are refreshed
-(`snapshot.py --refresh-inputs`), and then the gate requires `"tuned"`.
+gate reads the shipped tables, so it requires `"tuned"` as soon as they do.
 
 **Ranking it** (making it a default without a tuned row) is a behavior change, and waits
 until the migration is complete; it then comes as a PR of its own. Today the
@@ -1347,7 +1338,7 @@ requires every region to be reached by some key of the grid. A region for keys l
 does not serve breaks the CPU differential instead: there v2 would plan a key on which
 legacy raises. A provider may propose where a new structure should rank; the refit
 report (`aiter/moev2/tuning/refit_ranking.py`, GPU;
-`tests/moe_dispatch/ranking_report.py` runs it over a committed key sample) measures how
+`tests/moe_dispatch/ranking_report.py` runs it over a sample of the shipped keys) measures how
 far each structure's default plan is from the tuner's best plan, and prints hints for
 the ranking table. It changes nothing.
 
@@ -1466,16 +1457,15 @@ generator to compare with, and the check does not cover it.
 
 CPU, no GPU needed: the unit tests and the gates (each must pass; outputs of the gates
 must not change for keys your change does not mean to touch). The gates are
-`differential`, `coverage_checks`, `key_checks`, `ranking_checks`, `snapshot`,
-`build_checks`, `param_space_checks`, `row_params_checks` and `convert_tables`. The
-gates hide the GPUs themselves. pytest runs the GPU tests too when a GPU is
-visible; an empty `HIP_VISIBLE_DEVICES` hides them, so that only the CPU tests run and
+`differential`, `coverage_checks`, `key_checks`, `ranking_checks`, `build_checks`,
+`param_space_checks`, `row_params_checks` and `convert_tables`. The gates hide the GPUs
+themselves. pytest runs the GPU tests too when a GPU is visible; an empty `HIP_VISIBLE_DEVICES` hides them, so that only the CPU tests run and
 the GPU tests skip:
 
 ```bash
 HIP_VISIBLE_DEVICES= python -m pytest -q tests/test_moev2_*.py
-for gate in differential coverage_checks key_checks ranking_checks snapshot \
-    build_checks param_space_checks row_params_checks convert_tables; do
+for gate in differential coverage_checks key_checks ranking_checks build_checks \
+    param_space_checks row_params_checks convert_tables; do
     python tests/moe_dispatch/$gate.py --check || echo "FAILED: $gate"
 done
 black aiter/moev2 tests/moe_dispatch tests/test_moev2_*.py
@@ -1487,14 +1477,13 @@ What each gate guards:
 | Gate | Fails when |
 |---|---|
 | `differential.py` | v2 and legacy dispatch a grid key differently (any path) |
-| `snapshot.py` | legacy's dispatch decisions changed |
 | `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`) or no path takes it (unless in `known_unclaimed.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
 | `key_checks.py` | a key's problem does not round-trip to the legacy key, or v2's tuned-table lookup gives other cells than legacy's |
 | `ranking_checks.py` | the ranking table breaks a rule, or `default_plan` of the pick differs from `resolve` |
 | `build_checks.py` | building a shipped row's chosen candidates (`resolver.build`) differs from what `resolve` runs for the row |
 | `convert_tables.py` | the converted tables under `aiter/configs/moev2/` differ from a fresh conversion of the legacy tables |
 | `param_space_checks.py` | v2's candidates differ from the legacy tuner's (beyond the known differences) |
-| `row_params_checks.py` | the counts of shipped rows whose choice is not one of the segment's candidates differ, in either direction, from `golden/row_params.json` |
+| `row_params_checks.py` | a shipped row's choice is not one of the segment's candidates (unless in its `KNOWN`) |
 
 GPU, on each arch the path claims:
 
@@ -1526,7 +1515,7 @@ and fails where v2 fails and legacy passes.
   explain output: usually a `Cap` field, or a boundary your segment reads that nothing
   before it produces.
 - **A shipped tuned row does not run**: `coverage_checks.py --check -v` lists each
-  shipped row (of the frozen copy, section 4) that does not run, with why: discarded by
+  shipped row that does not run, with why: discarded by
   a `check_row`, or declined. For a row of your own plan file, the warning
   "moev2 tuned plan ... not used" gives the reason (logged with or without
   `AITER_MOE_EXPLAIN`).

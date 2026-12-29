@@ -2,23 +2,19 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Per-key checks of the v2 dispatch inputs against the legacy code.
 
-For every `get_2stage_cfgs` key of the snapshot, on every simulated arch:
+For every dispatch key (`snapshot.dispatch_keys`), on every simulated arch:
 
 - `MoeProblem`: the key builds a problem; `legacy_key()` maps it back to a key that
   builds an equal problem with the same hash and that legacy dispatches identically,
   unless `intended_differences` covers the key;
-- v2's tuned table (`tuned_table.lookup`, the frozen inputs' conversion) gives the cells
-  (`convert.cells`) of the row the legacy lookup returns from the frozen inputs, or no
+- v2's tuned table (`tuned_table.lookup`, the converted shipped tables) gives the cells
+  (`convert.cells`) of the row the legacy lookup returns from the shipped tables, or no
   row where legacy has none, for every key a path takes (fallbacks included).
 
     python tests/moe_dispatch/key_checks.py --check [--arch gfx950]
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import argparse

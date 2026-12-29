@@ -93,7 +93,6 @@ TEST_ONLY = (
     ".github/scripts/split_tests.sh",
     ".github/scripts/update_split_test_times.py",
     ".github/split-test-times",
-    "tests/moe_dispatch/golden",
 )
 
 # Under an EXCLUDED directory only files of these types are left out:

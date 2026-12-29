@@ -16,10 +16,6 @@ The architectures run in separate processes. Pass `--jobs 1` to run serially.
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import argparse
@@ -128,7 +124,7 @@ def _check_arches(arches, jobs):
 
     from moe_dispatch import snapshot
 
-    # Each process sets up frozen tables and simulates an architecture without
+    # Each process hides the GPUs and simulates an architecture without
     # mutating another worker's environment, dtype aliases or dispatch caches.
     with ProcessPoolExecutor(
         max_workers=jobs, mp_context=get_context("spawn"), initializer=snapshot._setup

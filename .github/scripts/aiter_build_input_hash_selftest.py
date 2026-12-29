@@ -46,7 +46,6 @@ CASES = {
     ".github/scripts/aiter_test.sh": False,
     ".github/scripts/split_tests.sh": False,
     ".github/split-test-times/aiter.tsv": False,
-    "tests/moe_dispatch/golden/gfx950.jsonl.gz": False,
     # Drives the build.
     "setup.py": True,
     "aiter/jit/core.py": True,

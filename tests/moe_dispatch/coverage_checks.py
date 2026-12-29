@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Coverage of the v2 paths over the snapshot key grid (`aiter.moev2.dispatch.coverage`).
+"""Coverage of the v2 paths over the dispatch keys (`aiter.moev2.dispatch.coverage`).
 
-On every simulated arch, for every snapshot key and for the key as `fhmoe_` dispatches
+On every simulated arch, for every dispatch key and for the key as `fhmoe_` dispatches
 it, for each path that takes it:
 
 - prints the capability matrix: per path, the keys with a plan, handed to a named legacy
@@ -25,10 +25,6 @@ it, for each path that takes it:
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
-
-Golden snapshots: after an intended change to legacy MoE dispatch, run
-`python tests/moe_dispatch/snapshot.py --update` and paste the changes it prints into
-the PR.
 """
 
 import argparse
@@ -42,14 +38,14 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _ROW_SECTIONS = {"tuned": False, "fhmoe": True}
 
 
-def _legacy_runs(golden, key, fhmoe):
+def _legacy_runs(key, fhmoe):
     from moe_dispatch import snapshot
     from moe_dispatch.differential import legacy_fhmoe
 
     if fhmoe:
         expected, _ = legacy_fhmoe(key)
     else:
-        expected = snapshot.resolve_same_as_base(golden, key.label())
+        expected = snapshot.legacy_record(key)
     return "error" not in expected
 
 
@@ -65,7 +61,6 @@ def check_arch(arch, served, verbose=False):
     from moe_dispatch import arch_sim, known_declines, known_unclaimed, snapshot
     from moe_dispatch.differential import captured_logs
 
-    golden = snapshot.read(arch)
     errors, lines, used = [], [], set()
     matrix = defaultdict(Counter)
     known, unclaimed = Counter(), Counter()
@@ -100,7 +95,7 @@ def check_arch(arch, served, verbose=False):
                                 checked.add((s.name, ops))
                                 errors += [f"{label}: {e}" for e in found]
                     kind, resolution = coverage.classify(problem, path.segments)
-                    runs = kind == "plan" or _legacy_runs(golden, key, fhmoe)
+                    runs = kind == "plan" or _legacy_runs(key, fhmoe)
                     matrix[path.name][kind, runs] += 1
                     if is_row:
                         for facts in variants[path.name]:
@@ -133,7 +128,7 @@ def check_arch(arch, served, verbose=False):
                     continue
                 if is_row and tuned_table.lookup(problem).cells is not None:
                     rows["no path"] += 1
-                if not _legacy_runs(golden, key, fhmoe):
+                if not _legacy_runs(key, fhmoe):
                     continue
                 entry = known_unclaimed.find(problem)
                 if entry is None:

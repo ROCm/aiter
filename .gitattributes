@@ -1,5 +1,4 @@
 *.csv text eol=lf
-tests/moe_dispatch/golden/*.jsonl.gz diff=gzip
 # review-depth=data: the file holds data or configuration, not code. The review-pr
 # skill's depth (.claude/skills/review-pr/_aiter_triage.py is_data) reads a change to
 # one as no code; any other product file that is not Python, binary or not, reads as
