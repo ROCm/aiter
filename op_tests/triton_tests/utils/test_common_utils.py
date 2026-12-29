@@ -7,7 +7,10 @@ import sys
 
 import torch
 
-from aiter.ops.triton.utils.common_utils import max_addressable_bytes
+from aiter.ops.triton.utils.common_utils import (
+    max_addressable_bytes,
+    needs_int64_offsets,
+)
 
 
 def run_in_subprocess(child_code: str, timeout: int = 180):
@@ -69,3 +72,29 @@ def test_max_addressable_bytes():
     v = meta(1435968 * 47232 + 64 * 584).as_strided((47233, 64, 584), (1435968, 584, 1))
     assert v.nelement() == c.nelement()
     assert max_addressable_bytes(v) == 67823677952 >= 2**31 - 1
+
+
+def test_needs_int64_offsets():
+    def meta(shape, dtype=torch.bfloat16, stride=None):
+        if stride is None:
+            return torch.empty(shape, dtype=dtype, device="meta")
+        span = 1 + sum((n - 1) * s for n, s in zip(shape, stride))
+        t = torch.empty(span, dtype=dtype, device="meta")
+        return t.as_strided(shape, stride)
+
+    # Bytes decide, not elements: this bf16 tensor has fewer than 2**31 elements
+    # but spans more than 2**31 - 1 bytes.
+    small, large = meta((2**30 - 1,)), meta((2**30 + 1,))
+    assert large.nelement() < 2**31 - 1
+    assert not needs_int64_offsets(small)
+    assert needs_int64_offsets(large)
+
+    # A small tensor with a large stride, such as ALiBi slopes of shape (3, 1).
+    alibi = meta((3, 1), torch.float32, (2**30, 1))
+    assert needs_int64_offsets(small, alibi)
+    assert not needs_int64_offsets(small, alibi[:1])
+
+    # One large tensor in the set is sufficient. None is skipped.
+    assert needs_int64_offsets(None, small, None, large)
+    assert not needs_int64_offsets(None, small, None)
+    assert not needs_int64_offsets()

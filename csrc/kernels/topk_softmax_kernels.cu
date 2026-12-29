@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -91,7 +92,9 @@ __launch_bounds__(TPB) __global__
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
-        threadData    = max(static_cast<float>(input[idx]), threadData);
+        // NaN loads as -inf so one invalid expert cannot poison the row's max
+        // and sum; it ends up with probability 0, like a -inf logit.
+        threadData    = max(fmaxf(static_cast<float>(input[idx]), -INFINITY), threadData);
     }
 
     const float maxElem = block_reduce<float, aiter::Max, TPB, true>(threadData, aiter::Max());
@@ -106,7 +109,7 @@ __launch_bounds__(TPB) __global__
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
-        threadData += exp((static_cast<float>(input[idx]) - float_max));
+        threadData += exp((fmaxf(static_cast<float>(input[idx]), -INFINITY) - float_max));
     }
 
     const auto Z = block_reduce<float, aiter::Sum, TPB, true>(threadData, sum);
@@ -117,11 +120,17 @@ __launch_bounds__(TPB) __global__
     }
     __syncthreads();
 
+    // A row with no finite logit (all NaN or -inf) routes nowhere, with
+    // probability 0 everywhere. Only such a row has Z = 0 (or NaN): in any other
+    // the max alone adds exp(0) = 1.
+    const bool dead_row = !(normalizing_factor < INFINITY);
     for(int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const float val =
-            exp((static_cast<float>(input[thread_row_offset + ii]) - float_max)) *
-            normalizing_factor;
+            dead_row ? 0.f
+                     : exp((fmaxf(static_cast<float>(input[thread_row_offset + ii]), -INFINITY) -
+                            float_max)) *
+                           normalizing_factor;
         output[output_row_offset + ii] = val;
     }
 }
@@ -172,7 +181,10 @@ __launch_bounds__(TPB) __global__ void moeTopK(const float* inputs_after_softmax
         {
             const int idx = thread_read_offset + expert;
             inp_kvp.key   = expert;
-            inp_kvp.value = inputs_after_softmax[idx];
+            // A NaN probability enters as 0: it then ranks with the lowest real
+            // ones, above the -1 seed, so a NaN row still yields k distinct ids.
+            const float prob = inputs_after_softmax[idx];
+            inp_kvp.value    = prob != prob ? 0.0f : prob;
 
             for(int prior_k = 0; prior_k < k_idx; ++prior_k)
             {
@@ -344,7 +356,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         AccessType vec = vec_thread_read_ptr[ii * THREADS_PER_ROW];
         for(int jj = 0; jj < ELTS_PER_LDG; ++jj)
         {
-            row_chunk_vec_ptr[ii][jj] = static_cast<float>(vec[jj]);
+            // NaN loads as -inf, so it ranks with the -inf logits, above the
+            // NaN that marks a selected expert: a row of them still yields k
+            // distinct ids instead of repeating the first one.
+            const float v             = static_cast<float>(vec[jj]);
+            row_chunk_vec_ptr[ii][jj] = fmaxf(v, -INFINITY);
         }
     }
 
@@ -402,6 +418,10 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     thread_kvp        = multithread_reduce(thread_kvp, arg_max, THREADS_PER_ROW);
     thread_max        = thread_kvp.value;
     first_topk_expert = thread_kvp.key;
+    // A row with no finite logit (all NaN or -inf) would softmax to NaN. It
+    // routes nowhere instead: k distinct ids at weight 0, as topk_gating weights
+    // a dead row.
+    const bool dead_row = thread_max == -INFINITY;
 
     // From this point, thread max in all the threads have the max within the row.
     // Next: select top-K and compute softmax only on them; if need_renorm=false, normalize by the
@@ -421,26 +441,35 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         }
         else
         {
-            // First, each thread does the local argmax
+            // First, each thread does the local argmax: the max, then the first
+            // column holding it. fmaxf (IEEE maxNum) skips a selected expert (NaN),
+            // and a -inf one left still beats it.
             max_val = row_chunk[0];
-            expert  = start_col;
 #pragma unroll
-            for(int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
-                ++ldg, col += COLS_PER_GROUP_LDG)
+            for(int ii = 1; ii < VPT; ++ii)
+            {
+                max_val = fmaxf(max_val, row_chunk[ii]);
+            }
+            expert = start_col;
+#pragma unroll
+            for(int ldg = LDG_PER_THREAD - 1, col = start_col + ldg * COLS_PER_GROUP_LDG;
+                ldg >= 0;
+                --ldg, col -= COLS_PER_GROUP_LDG)
             {
 #pragma unroll
-                for(int ii = 0; ii < ELTS_PER_LDG; ++ii)
+                for(int ii = ELTS_PER_LDG - 1; ii >= 0; --ii)
                 {
-                    float val = row_chunk[ldg * ELTS_PER_LDG + ii];
-
-                    // No check on the experts here since columns with the smallest index are
-                    // processed first and only updated if > (not >=)
-                    if(val > max_val)
+                    if(row_chunk[ldg * ELTS_PER_LDG + ii] == max_val)
                     {
-                        max_val = val;
-                        expert  = col + ii;
+                        expert = col + ii;
                     }
                 }
+            }
+            // Every expert of this thread is selected: bid below any expert left.
+            if(max_val != max_val)
+            {
+                max_val = -INFINITY;
+                expert  = INT_MAX;
             }
 
             // Now, we perform the argmax reduce.
@@ -461,7 +490,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             const int output_idx  = output_stride * thread_row + k_idx;
             const int indices_idx = indices_stride * thread_row + k_idx;
             const int idx         = k * thread_row + k_idx;
-            const float numer     = expf(max_val - thread_max);
+            const float numer     = dead_row ? 0.f : expf(max_val - thread_max);
             output[output_idx]    = pad ? 0.f : numer;
             indices[indices_idx]  = pad                  ? -1
                                     : should_process_row ? (expert - start_expert)
@@ -478,11 +507,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
 
             // Only the thread in the group which produced the max will reset the "winning" value to
-            // -inf.
+            // NaN: below the -inf of an invalid expert, which must still be selectable.
             if(thread_group_idx == thread_to_clear_in_group)
             {
                 const int offset_for_expert = expert % ELTS_PER_LDG;
-                row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -INFINITY;
+                row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = __builtin_nanf("");
             }
         }
     }
@@ -502,10 +531,13 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     else
     {
         float thread_sum_rest = 0.f;
+        // fmaxf: a selected expert (NaN) adds 0. A dead row holds only -inf and
+        // NaN, so measuring from 0 instead of its -inf max adds 0 for each.
+        const float sum_max = dead_row ? 0.f : thread_max;
 #pragma unroll
         for(int ii = 0; ii < VPT; ++ii)
         {
-            thread_sum_rest += expf(row_chunk[ii] - thread_max);
+            thread_sum_rest += expf(fmaxf(row_chunk[ii], -INFINITY) - sum_max);
         }
         float row_sum_rest = multithread_reduce(
             thread_sum_rest, [](float a, float b) { return a + b; }, THREADS_PER_ROW);
@@ -944,7 +976,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         AccessType vec = vec_thread_read_ptr[ii * THREADS_PER_ROW];
         for(int jj = 0; jj < ELTS_PER_LDG; ++jj)
         {
-            row_chunk_vec_ptr[ii][jj] = static_cast<float>(vec[jj]);
+            // NaN loads as -inf, so it ranks with the -inf logits, above the
+            // NaN that marks a selected expert: a row of them still yields k
+            // distinct ids instead of repeating the first one.
+            const float v             = static_cast<float>(vec[jj]);
+            row_chunk_vec_ptr[ii][jj] = fmaxf(v, -INFINITY);
         }
     }
 
@@ -1030,6 +1066,10 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     thread_kvp        = multithread_reduce(thread_kvp, arg_max, THREADS_PER_ROW);
     thread_max        = thread_kvp.value;
     first_topk_expert = thread_kvp.key;
+    // A row with no finite logit (all NaN or -inf) would softmax to NaN. It
+    // routes nowhere instead: k distinct ids at weight 0, as topk_gating weights
+    // a dead row.
+    const bool dead_row = thread_max == -INFINITY;
 
     // From this point, thread max in all the threads have the max within the row.
     // Next: select top-K and compute softmax only on them; if need_renorm=false, normalize by the
@@ -1049,26 +1089,35 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
         }
         else
         {
-            // First, each thread does the local argmax
+            // First, each thread does the local argmax: the max, then the first
+            // column holding it. fmaxf (IEEE maxNum) skips a selected expert (NaN),
+            // and a -inf one left still beats it.
             max_val = row_chunk[0];
-            expert  = start_col;
 #pragma unroll
-            for(int ldg = 0, col = start_col; ldg < LDG_PER_THREAD;
-                ++ldg, col += COLS_PER_GROUP_LDG)
+            for(int ii = 1; ii < VPT; ++ii)
+            {
+                max_val = fmaxf(max_val, row_chunk[ii]);
+            }
+            expert = start_col;
+#pragma unroll
+            for(int ldg = LDG_PER_THREAD - 1, col = start_col + ldg * COLS_PER_GROUP_LDG;
+                ldg >= 0;
+                --ldg, col -= COLS_PER_GROUP_LDG)
             {
 #pragma unroll
-                for(int ii = 0; ii < ELTS_PER_LDG; ++ii)
+                for(int ii = ELTS_PER_LDG - 1; ii >= 0; --ii)
                 {
-                    float val = row_chunk[ldg * ELTS_PER_LDG + ii];
-
-                    // No check on the experts here since columns with the smallest index are
-                    // processed first and only updated if > (not >=)
-                    if(val > max_val)
+                    if(row_chunk[ldg * ELTS_PER_LDG + ii] == max_val)
                     {
-                        max_val = val;
-                        expert  = col + ii;
+                        expert = col + ii;
                     }
                 }
+            }
+            // Every expert of this thread is selected: bid below any expert left.
+            if(max_val != max_val)
+            {
+                max_val = -INFINITY;
+                expert  = INT_MAX;
             }
 
             // Now, we perform the argmax reduce.
@@ -1089,7 +1138,7 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             const int output_idx  = output_stride * thread_row + k_idx;
             const int indices_idx = indices_stride * thread_row + k_idx;
             const int idx         = k * thread_row + k_idx;
-            const float numer     = expf(max_val - thread_max);
+            const float numer     = dead_row ? 0.f : expf(max_val - thread_max);
             output[output_idx]    = pad ? 0.f : numer;
             // Filtered-slot marker must sit OUTSIDE the valid id space
             // [0, NUM_EXPERTS + NUM_SHARED_EXPERTS): the shared ids occupy
@@ -1112,11 +1161,11 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
             const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
 
             // Only the thread in the group which produced the max will reset the "winning" value to
-            // -inf.
+            // NaN: below the -inf of an invalid expert, which must still be selectable.
             if(thread_group_idx == thread_to_clear_in_group)
             {
                 const int offset_for_expert = expert % ELTS_PER_LDG;
-                row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -INFINITY;
+                row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = __builtin_nanf("");
             }
         }
     }
@@ -1136,10 +1185,13 @@ __launch_bounds__(WARPS_PER_CTA * opus::get_warp_size()) __global__
     else
     {
         float thread_sum_rest = 0.f;
+        // fmaxf: a selected expert (NaN) adds 0. A dead row holds only -inf and
+        // NaN, so measuring from 0 instead of its -inf max adds 0 for each.
+        const float sum_max = dead_row ? 0.f : thread_max;
 #pragma unroll
         for(int ii = 0; ii < VPT; ++ii)
         {
-            thread_sum_rest += expf(row_chunk[ii] - thread_max);
+            thread_sum_rest += expf(fmaxf(row_chunk[ii], -INFINITY) - sum_max);
         }
         float row_sum_rest = multithread_reduce(
             thread_sum_rest, [](float a, float b) { return a + b; }, THREADS_PER_ROW);

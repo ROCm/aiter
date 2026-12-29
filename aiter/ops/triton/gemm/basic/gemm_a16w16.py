@@ -43,7 +43,9 @@ _GLUON_SUPPORTED_ARCHS = (
 def _is_gluon_available():
     """Check if the gluon backend is available for the current GPU architecture."""
     try:
-        return any(supported in get_arch() for supported in _GLUON_SUPPORTED_ARCHS)
+        return get_arch() != "gfx1250-strict" and any(
+            supported in get_arch() for supported in _GLUON_SUPPORTED_ARCHS
+        )
     except Exception:  # noqa: BLE001
         return False
 
@@ -663,6 +665,7 @@ def _gemm_a16w16_native(
         use_activation=activation is not None,
         ADD_BIAS=(bias is not None),
         SKIP_REDUCE=skip_reduce,
+        ROUND_BEFORE_ACT=(get_arch() == "gfx1151"),
         **config,
         NUM_XCDS=get_num_xcds(),
     )
