@@ -152,9 +152,9 @@ In MOE dispatch tables, flag:
 
 - A new Gluon shape without all six buckets. `m2bucket()` gives the bucket of
   M: `tiny` (M ≤ 8), `small` (M ≤ 32), `medium` (M ≤ 128), `medium2`
-  (M ≤ 256), `large` (M ≤ 512) and `xlarge` (M > 512). A4W4 also has the optional
-  `xxlarge` (M > 65536). Do not flag a shape without it.
-- An `xxlarge` key in a table other than A4W4.
+  (M ≤ 256), `large` (M ≤ 512) and `xlarge` (M > 512). A8W4 and A4W4 also have the
+  optional `xxlarge` (M > 65536). Do not flag a shape without it.
+- An `xxlarge` key in a table other than A8W4 and A4W4.
 - An A4W4 entry with only one of `below_m` and `below`, or a `below` that holds
   `below_m` or `below`.
 - A Gluon file without a `bm<block_m>_any` entry for a `block_m` that it uses.

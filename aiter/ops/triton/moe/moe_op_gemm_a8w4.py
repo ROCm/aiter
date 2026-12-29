@@ -33,6 +33,9 @@ from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
+# TDM hardware limit: a tile row has at least 4 bytes.
+TDM_MIN_ROW_BYTES = 4
+
 
 def can_overflow_int32(tensor: torch.Tensor):
     max_int32 = (1 << 31) - 1
@@ -273,7 +276,11 @@ def m2bucket(m):
         return "medium2"
     if m <= 512:
         return "large"
-    return "xlarge"
+    if m <= 65536:
+        return "xlarge"
+    # Under EP, m counts every gate slot of the received rows (rows * topk), so
+    # decode steps already land in xlarge; prefill-size calls get their own bucket.
+    return "xxlarge"
 
 
 def get_gluon_a8w4_ctas_per_cga(m):
@@ -297,22 +304,24 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     ctas_per_cga = get_gluon_a8w4_ctas_per_cga(m)
     num_ctas = ctas_per_cga[0] * ctas_per_cga[1]
     block_m = routing_data.block_m
-    num_xcds = 1
     w_cache_modifier = ".cg" if block_m <= 32 else None
     split_k = 1
 
     bucket = m2bucket(m)
     tuned = get_moe_dispatch("A8W4", get_arch(), "gluon")
     key = f"bm{block_m}_n{n}_k{k}_{bucket}"
+    if key not in tuned and bucket == "xxlarge":
+        key = f"bm{block_m}_n{n}_k{k}_xlarge"
     if key not in tuned:
         key = f"bm{block_m}_any"
     cfg = tuned[key]
-    block_n, block_k, num_buffers, num_warps, persistent_iters = (
+    block_n, block_k, num_buffers, num_warps, persistent_iters, xcd_swizzle = (
         cfg["block_n"],
         cfg["block_k"],
         cfg["num_buffers"],
         cfg["num_warps"],
         cfg["persistent_iters"],
+        cfg["xcd_swizzle"],
     )
 
     num_buffers = min(num_buffers, triton.cdiv(k, block_k))
@@ -325,13 +334,22 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         "block_k": block_k,
         "num_warps": num_warps,
         "num_buffers": num_buffers,
-        "xcd_swizzle": num_xcds,
+        "xcd_swizzle": xcd_swizzle,
         "split_k": split_k,
         "w_cache_modifier": w_cache_modifier,
         "waves_per_eu": 0,
         "persistent_iters": persistent_iters,
         "num_ctas": num_ctas,
         "ctas_per_cga": ctas_per_cga,
+        # optional warp layout of the prefill kernel (see _build_moe_a8w4_layouts)
+        "warps_m": cfg.get("warps_m", 0),
+        "npair": cfg.get("npair", 0),
+        "unshuffled_num_buffers": min(
+            cfg.get("unshuffled_num_buffers", num_buffers), num_buffers
+        ),
+        "mx_block_k": cfg.get("mx_block_k", block_k),
+        "x_scales_tdm": cfg["x_scales_tdm"],
+        "mx_scale_tdm_min_row_bytes": cfg["mx_scale_tdm_min_row_bytes"],
     }
     return ret
 
@@ -388,6 +406,10 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    # With gate_valid: (1,) int32 live-row count. The grouped reduce may then leave
+    # the rows past it unwritten instead of zero (their gates are all dead). Only for
+    # consumers that never read those rows.
+    reduce_num_rows=None,
 ):
     """
     Y[:, :] = 0.
@@ -439,25 +461,36 @@ def moe_gemm_a8w4(
     # compute optimization flags
     if use_gluon:
         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
+        if not preshuffled:
+            # unshuffled W tiles are padded in LDS: some tuned tiles need fewer buffers
+            config["num_buffers"] = config["unshuffled_num_buffers"]
     else:
         config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
+    # Some tiles have their own block_k for MXFP8 activations.
+    if use_gluon and x_has_mx:
+        config["block_k"] = config["mx_block_k"]
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
     # pick BK<256 for utilization. Clamp only when swizzle is requested so
     # StridedLayout callers keep their tuned BK<256.
     if swizzle_mx_scale == "CDNA4_SCALE" and config["block_k"] < 256:
         config["block_k"] = 256
-    # The gfx1250 prefill kernel cannot load an MX activation scale tile of
-    # less than 8 bytes, so a tuned BK<256 applies only to static-scale callers.
-    if use_gluon and x_has_mx and routing_data.block_m > 16:
-        config["block_k"] = max(config["block_k"], 256)
     # Fall back to TDM if the scale width is below the gfx1250 direct-to-LDS
     # floor (32 bits = 4 uint8 scales) or K is uneven
     X_SCALE_TDM = False
     if use_gluon and x_has_mx:
         mx_scale_block_k = config["block_k"] // 32
         ASYNC_COPY_MIN_SCALE_WIDTH = 8
+        # gathered x scales by TDM where the config says so and K has more than one
+        # step; with unshuffled (LDS-padded) W tiles the TDM scale ring may not fit
         X_SCALE_TDM = (
-            mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH or K % config["block_k"] != 0
+            (
+                config["x_scales_tdm"]
+                and preshuffled
+                and gather_indx is not None
+                and K > config["block_k"]
+            )
+            or mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH
+            or K % config["block_k"] != 0
         )
     if apply_swiglu and config["split_k"] > 1:
         apply_swiglu_matmul = False
@@ -589,38 +622,38 @@ def moe_gemm_a8w4(
     # launch kernel
     if use_gluon and config["persistent_iters"] > 1:
         _moe_gemm_a8w4_decode_persistent_gluon[(grid,)](
-            y,
-            y.stride(1),
-            y.stride(2),
-            x,
-            x.stride(0),
-            x.stride(1),
-            x_scales,
-            stride_x_mx_m,
-            stride_x_mx_k,
-            w,
-            w.stride(0),
-            w.stride(1),
-            w.stride(2),
-            w_scales,
-            w_scales.stride(0),
-            w_scales.stride(1),
-            w_scales.stride(2),
-            x_static_scale,
-            quant_static_scale,
-            bias,
-            stride_bias,
-            gammas,
-            num_tokens,
-            N,
-            K,
             gather_indx,
             expt_hist,
             expt_token_offs_raw,
             expt_hist_sum,
             expt_block_pid_map,
+            x,
+            x_scales,
+            w,
+            w_scales,
             grid_m,
             num_blocks_n,
+            num_tokens,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            stride_x_mx_m,
+            stride_x_mx_k,
+            w.stride(0),
+            w.stride(2),
+            w.stride(1),
+            w_scales.stride(0),
+            w_scales.stride(2),
+            w_scales.stride(1),
+            x_static_scale,
+            quant_static_scale,
+            bias,
+            stride_bias,
+            gammas,
+            y,
+            y.stride(1),
+            y.stride(2),
             apply_swiglu_matmul,
             alpha,
             limit,
@@ -647,38 +680,38 @@ def moe_gemm_a8w4(
         )
     elif use_gluon and block_m == 16:
         _moe_gemm_a8w4_decode_gluon[(grid,)](
-            y_ptr,
-            stride_y_m,
-            stride_y_n,
-            x,
-            x.stride(0),
-            x.stride(1),
-            x_scales,
-            stride_x_mx_m,
-            stride_x_mx_k,
-            w,
-            w.stride(0),
-            w.stride(1),
-            w.stride(2),
-            w_scales,
-            w_scales.stride(0),
-            w_scales.stride(1),
-            w_scales.stride(2),
-            x_static_scale,
-            quant_static_scale,
-            bias,
-            stride_bias,
-            gammas,
-            num_tokens,
-            N,
-            K,
             gather_indx,
             expt_hist,
             expt_token_offs_raw,
             expt_hist_sum,
             expt_block_pid_map,
+            x,
+            x_scales,
+            w,
+            w_scales,
             grid_m,
             grid_n,
+            num_tokens,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            stride_x_mx_m,
+            stride_x_mx_k,
+            w.stride(0),
+            w.stride(2),
+            w.stride(1),
+            w_scales.stride(0),
+            w_scales.stride(2),
+            w_scales.stride(1),
+            x_static_scale,
+            quant_static_scale,
+            bias,
+            stride_bias,
+            gammas,
+            y_ptr,
+            stride_y_m,
+            stride_y_n,
             apply_swiglu_matmul,
             alpha,
             limit,
@@ -722,40 +755,42 @@ def moe_gemm_a8w4(
             X_SCALE_TDM=X_SCALE_TDM,
             out_mx_quant=out_mx_quant,
             is_prefill=M >= 1024,
+            warps_m=config.get("warps_m", 0),
+            npair=config.get("npair", 0),
         )
         _moe_gemm_a8w4_prefill_gluon[(grid,)](
-            y_ptr,
-            stride_y_m,
-            stride_y_n,
-            x,
-            x.stride(0),
-            x.stride(1),
-            x_scales,
-            stride_x_mx_m,
-            stride_x_mx_k,
-            w,
-            w.stride(0),
-            w.stride(1),
-            w.stride(2),
-            w_scales,
-            w_scales.stride(0),
-            w_scales.stride(1),
-            w_scales.stride(2),
-            x_static_scale,
-            quant_static_scale,
-            bias,
-            stride_bias,
-            gammas,
-            num_tokens,
-            N,
-            K,
             gather_indx,
             expt_hist,
             expt_token_offs_raw,
             expt_hist_sum,
             expt_block_pid_map,
+            x,
+            x_scales,
+            w,
+            w_scales,
             grid_m,
             grid_n,
+            num_tokens,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            stride_x_mx_m,
+            stride_x_mx_k,
+            w.stride(0),
+            w.stride(2),
+            w.stride(1),
+            w_scales.stride(0),
+            w_scales.stride(2),
+            w_scales.stride(1),
+            x_static_scale,
+            quant_static_scale,
+            bias,
+            stride_bias,
+            gammas,
+            y_ptr,
+            stride_y_m,
+            stride_y_n,
             apply_swiglu_matmul,
             alpha,
             limit,
@@ -779,6 +814,15 @@ def moe_gemm_a8w4(
             stride_y_mx_m=stride_y_mx_m,
             stride_y_mx_n=stride_y_mx_n,
             HAS_MX_OUT=out_mx_quant,
+            # TDM scale store from the config's scale-row width up; the tile row
+            # and the 16-byte stride alignment are TDM limits.
+            MX_SCALE_TDM=(
+                out_mx_quant
+                and config["block_n"] // reduction_n_matmul // 32 >= TDM_MIN_ROW_BYTES
+                and y_scale.stride(0) >= config["mx_scale_tdm_min_row_bytes"]
+                and y_scale.stride(0) % 16 == 0
+                and y_scale.stride(1) == 1
+            ),
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
@@ -882,6 +926,7 @@ def moe_gemm_a8w4(
         swiglu_add_residual=swiglu_add_residual,
         residual=residual,
         indx_valid=group_valid,
+        num_rows=reduce_num_rows if group_valid is not None else None,
     )
     return y_final
 

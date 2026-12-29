@@ -227,7 +227,7 @@ there is no file. Do not change the returned dict.
 | Family | Backend | Keys | Entry keys |
 | ------ | ------- | ---- | ---------- |
 | `A8W4` | `triton` | `bm<block_m>_n<N>_k<K>` | `BLOCK_SIZE_N`, `BLOCK_SIZE_K`, `num_warps`, `num_stages`, `waves_per_eu`, `matrix_instr_nonkdim` |
-| `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
+| `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters`, `xcd_swizzle`, `x_scales_tdm`, `mx_scale_tdm_min_row_bytes`, optional `mx_block_k`, `warps_m`, `npair` and `unshuffled_num_buffers` |
 | `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `xcd_swizzle`, optional `x_scales_tdm_min_m`, `unshuffled_num_buffers`, `below_m` and `below` |
 | `EP-SORT` | `triton` | `GATES_LEQ_<n>`, then `any` (n = gate slots) | `path` (`one_cta`, `two_kernel` or `two_kernel_join`), `num_warps`; the two-kernel paths also `block_gates` |
 | `DOWNCAST-MXFP` | `triton` | `N_LEQ_<n>` and `M_GEQ_<n>` (N = quantized axis, M = rows), then `any` | `block_out`, `block_quant`, `num_warps`, `grid_out_multiple` |
@@ -239,7 +239,7 @@ there is no file. Do not change the returned dict.
   `medium` (M ≤ 128), `medium2` (M ≤ 256), `large` (M ≤ 512) and `xlarge`
   (M > 512). Give each new Gluon shape all six buckets. A missing bucket
   falls back to `bm<block_m>_any`.
-- A4W4 also has an optional `xxlarge` bucket (M > 65536). Add it only where a
+- A8W4 and A4W4 also have an optional `xxlarge` bucket (M > 65536). Add it only where a
   tile is faster than the `xlarge` one at every M in the bucket. A missing
   `xxlarge` key falls back to the `xlarge` key, then to `bm<block_m>_any`. M is
   the number of gathered rows: under EP it counts every gate slot of the
@@ -252,12 +252,19 @@ there is no file. Do not change the returned dict.
 - A4W4 `x_scales_tdm_min_m`: from this many gathered rows (M) up, and when K has more
   than one `block_k` step, the x scales load by TDM instead of the async copy. No key:
   never (unless a TDM limit forces it).
-- A4W4 `unshuffled_num_buffers`: `num_buffers` for weights that are not preshuffled
+- A8W4 and A4W4 `unshuffled_num_buffers`: `num_buffers` for weights that are not preshuffled
   (their W tiles are padded in LDS). Set it where the tuned tile does not fit.
 - `REDUCE-GROUPED-VALID` (`gluon`, op `moe`): the Gluon valid-gate reduce of
   `reduce_grouped`. `max_block_n` (columns a program), `max_num_warps`,
   `loads_per_thread` (16-byte loads per lane and row) and `max_loads_per_lane` (above
   it, `reduce_grouped` uses the Triton kernel).
+- A8W4 `x_scales_tdm`: `true` loads gathered MXFP8 x scales by TDM instead of the
+  async copy when K has more than one `block_k` step (preshuffled weights only).
+- A8W4 `mx_scale_tdm_min_row_bytes`: with `out_mx_quant`, the output scales are stored
+  by TDM when a scale row has at least this many bytes.
+- A8W4 `mx_block_k`: `block_k` for MXFP8 activations. No key: `block_k`.
+- A8W4 `warps_m` (prefill tiles only): warps along M; the other warps are along N. No key: all
+  warps along N at 2 and 4 warps. `npair` 1: each warp holds two adjacent 16-column groups.
 - `EP-SORT` (`ep_sort_routing`) and `DOWNCAST-MXFP` (`downcast_to_mxfp`) run
   on every arch, so every arch has both tables with an `any` entry. The wrappers
   have no fallback values.
