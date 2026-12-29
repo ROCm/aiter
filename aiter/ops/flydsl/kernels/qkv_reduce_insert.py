@@ -24,7 +24,7 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import BFloat16, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.qkv_chain_cooperative import _lds_ptr
 from aiter.ops.flydsl.kernels.qkv_front_common import (

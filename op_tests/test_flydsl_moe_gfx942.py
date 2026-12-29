@@ -10,8 +10,10 @@ for both MI308X and MI300X CU counts, and checks the padded sorted reduction.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import functools
+import inspect
 import itertools
 import os
 import re
@@ -25,9 +27,11 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
+    _FLYDSL_BLOCKSCALE_KERNEL_PREFIX,
     AUX_SORT_OPUS,
     _staged_2stage_cfgs,
     flydsl_fallback_tag,
+    fused_moe,
     fused_topk,
     get_2stage_cfgs,
     moe_sorting,
@@ -39,9 +43,9 @@ from aiter.fused_moe_registry import (
     make_fused_moe_impl_kernel_name,
     resolve_fused_moe_impl,
 )
-from aiter.jit.core import AITER_CONFIGS
+from aiter.jit.core import AITER_CONFIGS, model_config_files
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
-from aiter.moev2.dispatch import tuned
+from aiter.moev2.dispatch import tuned, tuned_table
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
 from aiter.ops.flydsl import fused_moe_gfx942
@@ -52,6 +56,8 @@ from aiter.ops.flydsl.fused_moe_gfx942 import (
     _Problem,
     _quant_per_tensor,
     get_tune_space,
+    intermediate_pad_reason,
+    intermediate_pad_skipped,
 )
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
     gemm2_8x1_compact as compact,
@@ -301,7 +307,6 @@ def test_config_strings():
         "64_256_128_True:1x4_64x256:128:nt",
         "64_256_128_True:8x1_compact:128:nt",
         "64_128_256_True:1x4_64x256:0:nt",
-        "64_256_128_True:default",
         "64_256_128_True:default:0:0",
         "64_256_128_True:default:0:nt-nt",
         "64_256_128_True:default:0:s3",
@@ -314,7 +319,6 @@ def test_config_strings():
         "16_256_256_True:atomic:0:s0",
         "16_256_256_True:1x4_64x256:128:s4",
         "64_256_128_Maybe",
-        "64_256_True",
         "64_256_128_True:default:128",
         "64_256_128_True:8x2:128",
         "16_16_16_False:8x1_compact:128",
@@ -369,6 +373,24 @@ def test_config_strings():
         assert not m32.unsupported_reason(
             _Problem(2048, 513, 768, 2560, 2560, 384, 11, quant)
         )
+    # The FP8 Down holds BLOCK_M rows of the whole inter_dim: at M64 up to 1024.
+    for quant in ("", "ptpc", "per_tensor", "per_1x128"):
+        m64 = Config.from_string("64_128_128_True")
+        assert m64.unsupported_reason(
+            _Problem(512, 256, 4096, 7168, 7168, 2048, 8, quant)
+        )
+        assert not m64.unsupported_reason(
+            _Problem(512, 256, 2048, 7168, 7168, 1024, 8, quant)
+        )
+    # The 16-row block-scale tile loops K (`k_outer`) only where K is a multiple of
+    # 512 and its Down parts are narrow: at inter_dim 4352 it holds the whole K.
+    m16 = Config.from_string("16_256_256_True")
+    assert m16.unsupported_reason(
+        _Problem(512, 256, 8704, 7168, 7168, 4352, 8, "per_1x128")
+    )
+    assert not m16.unsupported_reason(
+        _Problem(512, 256, 8192, 7168, 7168, 4096, 8, "per_1x128")
+    )
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
@@ -464,6 +486,48 @@ def test_config_strings():
     assert Config.from_string("16_16_16_False").unsupported_reason(b1_384) is None
 
 
+@contextlib.contextmanager
+def tuned_dispatch(cu_num=80, **env):
+    """get_2stage_cfgs over the tuned tables at ``cu_num`` CUs, with ``env``
+    set (None unsets a variable) and every cached table and decision dropped.
+    A resolved whole-MoE row returns its kernel name in place of its
+    implementation."""
+    environ = {k: v for k, v in os.environ.items() if k not in env}
+    environ.update((k, v) for k, v in env.items() if v is not None)
+    with patch.dict(os.environ, environ, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=cu_num
+    ), patch(
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        _staged_2stage_cfgs.cache_clear()
+        try:
+            yield
+        finally:
+            get_2stage_cfgs.cache_clear()
+            _staged_2stage_cfgs.cache_clear()
+            AITER_CONFIGS.get_config_file.cache_clear()
+
+
+def resolved(metadata):
+    """The FlyDSL config string of a whole-MoE row, or (stage-1 kernel,
+    stage-2 kernel, block_m)."""
+    if metadata.full_impl is not None:
+        return metadata.full_impl.rpartition("__")[2]
+    # A 1-stage kernel has no stage 2.
+    return (
+        *(
+            getattr(stage, "keywords", {}).get("kernelName")
+            for stage in (metadata.stage1, metadata.stage2)
+        ),
+        metadata.block_m,
+    )
+
+
 def test_num_local_tokens_dispatch():
     """A FlyDSL row keeps a call with num_local_tokens. A clamped SiLU whose
     inter_dim CK cannot clamp (not a multiple of 128) and no FlyDSL row in use
@@ -473,26 +537,15 @@ def test_num_local_tokens_dispatch():
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
 
     def kernel(shape, token, limit, has_num_local_tokens, is_ep=False, bypass="0"):
-        env = {"AITER_CONFIG_FMOE": str(qwen_csv), "AITER_BYPASS_TUNE_CONFIG": bypass}
-        with patch.dict(os.environ, env), patch(
-            "aiter.fused_moe.cfg_2stages", None
-        ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
-            # Returns the chosen kernel name in place of its implementation.
-            "aiter.fused_moe.resolve_fused_moe_impl",
-            lambda name: name if name.startswith("impl__") else None,
+        with tuned_dispatch(
+            AITER_CONFIG_FMOE=str(qwen_csv), AITER_BYPASS_TUNE_CONFIG=bypass
         ):
-            AITER_CONFIGS.get_config_file.cache_clear()
-            get_2stage_cfgs.cache_clear()
-            try:
-                return get_2stage_cfgs(
-                    token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                    QuantType.per_Token, True, ActivationType.Silu, False, 0, 0,
-                    is_ep=is_ep, swiglu_limit=limit,
-                    has_num_local_tokens=has_num_local_tokens,
-                ).full_impl  # fmt: skip
-            finally:
-                get_2stage_cfgs.cache_clear()
-                AITER_CONFIGS.get_config_file.cache_clear()
+            return get_2stage_cfgs(
+                token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_Token, True, ActivationType.Silu, False, 0, 0,
+                is_ep=is_ep, swiglu_limit=limit,
+                has_num_local_tokens=has_num_local_tokens,
+            ).full_impl  # fmt: skip
 
     def flydsl(config):
         return make_fused_moe_impl_kernel_name(IMPL, config)
@@ -526,44 +579,16 @@ def block_scale_dispatch(
     token, shape, activation, doweight_stage1, cu_num=80, **options
 ):
     """What get_2stage_cfgs resolves for a per_1x128 call of the shipped tuned
-    tables at ``cu_num`` CUs (80 by default): the FlyDSL config string, or (CK
-    stage-1 kernel, CK stage-2 kernel, block_m)."""
-    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
-    with patch.dict(os.environ, env, clear=True), patch(
-        "aiter.fused_moe.cfg_2stages", None
-    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
-        "aiter.fused_moe.get_cu_num", return_value=cu_num
-    ), patch(
-        # Returns the chosen kernel name in place of its implementation.
-        "aiter.fused_moe.resolve_fused_moe_impl",
-        lambda name: name if name.startswith("impl__") else None,
-    ):
-        AITER_CONFIGS.get_config_file.cache_clear()
-        get_2stage_cfgs.cache_clear()
-        # "staged": the lookup of fused_moe_prepare_stage2 on a whole-MoE row.
-        options = dict(options)
-        resolve = (
-            _staged_2stage_cfgs if options.pop("staged", False) else get_2stage_cfgs
-        )
-        try:
-            metadata = resolve(
-                token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                QuantType.per_1x128, True, activation, doweight_stage1, 0, 0,
-                **options,
-            )  # fmt: skip
-        finally:
-            get_2stage_cfgs.cache_clear()
-            AITER_CONFIGS.get_config_file.cache_clear()
-    if metadata.full_impl is not None:
-        return metadata.full_impl.rpartition("__")[2]
-    # A 1-stage kernel has no stage 2.
-    return (
-        *(
-            getattr(stage, "keywords", {}).get("kernelName")
-            for stage in (metadata.stage1, metadata.stage2)
-        ),
-        metadata.block_m,
-    )
+    tables at ``cu_num`` CUs (80 by default), as ``resolved`` reads it."""
+    # "staged": the lookup of fused_moe_prepare_stage2 on a whole-MoE row.
+    resolve = _staged_2stage_cfgs if options.pop("staged", False) else get_2stage_cfgs
+    with tuned_dispatch(cu_num, AITER_CONFIG_FMOE=None):
+        metadata = resolve(
+            token, *shape, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+            QuantType.per_1x128, True, activation, doweight_stage1, 0, 0,
+            **options,
+        )  # fmt: skip
+    return resolved(metadata)
 
 
 def ck_block_scale_pair(block_m, activation, doweight_stage1):
@@ -756,6 +781,48 @@ def test_replaced_row_dispatch_304():
             assert got == ck, (token, shape, limit, options, got)
 
 
+def test_fp8_blockscale_row_staged_dispatch():
+    """The FP8 block-scale backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
+    has no separate stage 2 either: on every shipped row of it, a staged call
+    (fused_moe_prepare_stage2), with or without EP, takes the CK block-scale
+    pair, as on the flydsl_gfx942 rows (no table keeps a CK row these rows
+    replaced), and the plain call keeps the row."""
+    tables = [Path(aiter.__file__).parent / "configs/tuned_fmoe.csv"]
+    tables += model_config_files("tuned_fmoe")
+    rows = pd.concat(
+        table[table["kernelName1"].str.startswith(_FLYDSL_BLOCKSCALE_KERNEL_PREFIX)]
+        for table in (
+            pd.read_csv(path, dtype=str, keep_default_na=False) for path in tables
+        )
+        if "kernelName1" in table
+    )
+    assert len(rows), "no shipped FP8 block-scale rows"
+    for cu_num, group in rows.groupby("cu_num"):
+        with tuned_dispatch(int(cu_num), AITER_CONFIG_FMOE=None):
+            for _, row in group.iterrows():
+                token, model_dim, inter_dim, expert, topk = (
+                    int(row[c])
+                    for c in ("token", "model_dim", "inter_dim", "expert", "topk")
+                )
+                args = (
+                    token, model_dim, inter_dim, expert, topk, dtypes.bf16,
+                    dtypes.fp8, dtypes.fp8, QuantType.per_1x128, True,
+                    ActivationType.Silu, False, 0, 0,
+                )  # fmt: skip
+                config = row["kernelName1"].rpartition("__")[2]
+                ck = ck_block_scale_pair(
+                    16 if model_dim % 256 == inter_dim % 256 == 0 else 64,
+                    "silu",
+                    False,
+                )
+                for is_ep in (False, True):
+                    where = (cu_num, args[:5], is_ep)
+                    got = resolved(get_2stage_cfgs(*args, is_ep=is_ep))
+                    assert got == config, (where, got)
+                    got = resolved(_staged_2stage_cfgs(*args, is_ep=is_ep))
+                    assert got == ck, (where, got)
+
+
 def limit_table_dispatch(token, limit, rows):
     """What get_2stage_cfgs resolves at 304 CUs for a per_1x128 SiLU call of
     2048x768, 128 experts, topk 8 with swiglu_limit=limit, when the swiglu_limit
@@ -779,46 +846,20 @@ def limit_table_dispatch(token, limit, rows):
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "limit_rows_tuned_swiglu_limit_fmoe.csv")
         table.to_csv(path, index=False)
-        env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
-        env["AITER_CONFIG_FMOE_SWIGLU_LIMIT"] = path
-        with patch.dict(os.environ, env, clear=True), patch(
-            "aiter.fused_moe.cfg_2stages", None
-        ), patch.dict(
-            "aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True
-        ), patch(
-            "aiter.fused_moe.get_cu_num", return_value=304
-        ), patch(
-            "aiter.fused_moe.resolve_fused_moe_impl",
-            lambda name: name if name.startswith("impl__") else None,
+        with tuned_dispatch(
+            304, AITER_CONFIG_FMOE=None, AITER_CONFIG_FMOE_SWIGLU_LIMIT=path
         ):
-            AITER_CONFIGS.get_config_file.cache_clear()
-            get_2stage_cfgs.cache_clear()
-            try:
-                metadata = get_2stage_cfgs(
-                    token, 2048, 768, 128, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8,
-                    QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0,
-                    swiglu_limit=limit,
-                )  # fmt: skip
-            finally:
-                get_2stage_cfgs.cache_clear()
-                AITER_CONFIGS.get_config_file.cache_clear()
-    if metadata.full_impl is not None:
-        return metadata.full_impl.rpartition("__")[2]
-    return (
-        metadata.stage1.keywords["kernelName"],
-        metadata.stage2.keywords["kernelName"],
-        metadata.block_m,
-    )
+            metadata = get_2stage_cfgs(
+                token, 2048, 768, 128, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8,
+                QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0,
+                swiglu_limit=limit,
+            )  # fmt: skip
+    return resolved(metadata)
 
 
 # The CK block-scale pair the swiglu_limit table named for 2048x768 before its
 # rows moved to FlyDSL.
-_LIMIT_CK_STEM = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_MulRoutedWeight"
-LIMIT_CK_PAIR = (
-    f"moe_ck2stages_gemm1_{_LIMIT_CK_STEM}0_silu_F8_F8_B16",
-    f"moe_ck2stages_gemm2_{_LIMIT_CK_STEM}1_F8_F8_B16",
-    16,
-)
+LIMIT_CK_PAIR = ck_block_scale_pair(16, "silu", False)
 
 
 def test_limit_table_dispatch():
@@ -853,6 +894,25 @@ def test_limit_table_dispatch():
             raise AssertionError("a limit row that does not clamp must be rejected")
 
 
+def _moev2_keeps(problem, csv):
+    """Whether aiter.moev2 keeps `problem`'s FlyDSL row, reading `csv` as its own tuned
+    table (v2 does not read AITER_CONFIG_FMOE)."""
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    env |= {"AITER_MOEV2_TUNED_TABLE": str(csv)}
+    env |= {"AITER_MOEV2_TUNED_TABLE_MODE": "replace"}
+    with patch.dict(os.environ, env, clear=True):
+        tuned.clear_cache()
+        try:
+            found = tuned_table.lookup(problem)
+            name = str(found.cells["kernelName1"])
+            rejection = WholeGraph().check_row(
+                problem, found.cells, name, exact=found.exact
+            )
+            return rejection is None
+        finally:
+            tuned.clear_cache()
+
+
 def test_gelu_doweight_dispatch():
     """A FlyDSL row keeps a doweight_stage1 call, with or without
     num_local_tokens, and a GELU call only when it is tuned for GELU: a SiLU
@@ -874,40 +934,24 @@ def test_gelu_doweight_dispatch():
         kwargs = {"has_num_local_tokens": has_num_local_tokens}
         legacy = get_2stage_cfgs(*args, **kwargs).full_impl
         problem = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx942", cu_num=80)
-        row = tuned.lookup(problem)
-        name = str(row["kernelName1"])
-        kept = WholeGraph().check_row(problem, row, name) is None
+        kept = _moev2_keeps(problem, csv)
         assert kept == (legacy is not None), (token, activation, doweight_stage1)
         return legacy
 
     with tempfile.TemporaryDirectory() as tmp:
         csv = Path(tmp) / "tuned_fmoe.csv"
         rows.to_csv(csv, index=False)
-        with patch.dict(os.environ, {"AITER_CONFIG_FMOE": str(csv)}), patch(
-            "aiter.fused_moe.cfg_2stages", None
-        ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
-            # Returns the chosen kernel name in place of its implementation.
-            "aiter.fused_moe.resolve_fused_moe_impl",
-            lambda name: name if name.startswith("impl__") else None,
-        ):
-            AITER_CONFIGS.get_config_file.cache_clear()
-            get_2stage_cfgs.cache_clear()
-            try:
-                batch1 = make_fused_moe_impl_kernel_name(
-                    IMPL, "16_16_16_False:default:0"
-                )
-                direct = make_fused_moe_impl_kernel_name(
-                    IMPL, "16_16_16_False_True:default:0"
-                )
-                assert kernel(1, ActivationType.Silu, False) == batch1
-                assert kernel(1, ActivationType.Gelu, False) is None
-                assert kernel(2, ActivationType.Gelu, False) == direct
-                assert kernel(4, ActivationType.Silu, True) == direct
-                assert kernel(4, ActivationType.Silu, True, True) == direct
-                assert kernel(1, ActivationType.Gelu, False, True) is None
-            finally:
-                get_2stage_cfgs.cache_clear()
-                AITER_CONFIGS.get_config_file.cache_clear()
+        with tuned_dispatch(AITER_CONFIG_FMOE=str(csv)):
+            batch1 = make_fused_moe_impl_kernel_name(IMPL, "16_16_16_False:default:0")
+            direct = make_fused_moe_impl_kernel_name(
+                IMPL, "16_16_16_False_True:default:0"
+            )
+            assert kernel(1, ActivationType.Silu, False) == batch1
+            assert kernel(1, ActivationType.Gelu, False) is None
+            assert kernel(2, ActivationType.Gelu, False) == direct
+            assert kernel(4, ActivationType.Silu, True) == direct
+            assert kernel(4, ActivationType.Silu, True, True) == direct
+            assert kernel(1, ActivationType.Gelu, False, True) is None
 
 
 def test_block_scale_block_size_m():
@@ -1041,6 +1085,277 @@ def test_quant_per_tensor():
             assert torch.equal(scale, expected), (rows, cols, magnitude)
             error = (codes[: valid.shape[0]].float() * scale - valid.float()).abs()
             assert bool((error <= valid.float().abs() / 16 + scale).all())
+
+
+def test_intermediate_pad_dispatch(tmp_dir):
+    """FlyDSL rows take intermediate padding where the kernels skip it, and
+    compute a tail under 64 columns that they cannot skip."""
+    shape = (2560, 192, 513, 11)
+    for config, pad, skipped, ok in (
+        ("16_16_16_False", 32, True, True),
+        ("16_128_64_False", 64, True, True),
+        ("16_16_16_False", 16, False, True),
+        ("64_128_128_True", 32, False, True),
+        ("64_128_128_True", 64, False, False),
+        ("16_16_16_False", 192, False, False),
+    ):
+        assert intermediate_pad_skipped(config, 192, pad, True) == skipped
+        reason = intermediate_pad_reason(config, 192, pad, True)
+        assert (reason is None) == ok, (config, pad, reason)
+        problem = _Problem(8, 513, 384, 2560, 2560, 192, 11, "no", pad)
+        assert (Config.from_string(config).unsupported_reason(problem) is None) == ok
+    assert not intermediate_pad_skipped("16_16_16_False", 192, 32, False)
+    assert intermediate_pad_reason("16_16_16_False", 192, 64, False)
+    # 160 stored columns: 128 valid fit two 128-wide Gate/Up blocks, while the
+    # unpadded width needs a third that runs past the weight rows.
+    assert intermediate_pad_skipped("16_128_64_False", 160, 32, True)
+    for config, pad, ok in (
+        ("16_16_16_False", 0, True),
+        ("16_16_16_False_True", 0, True),
+        ("16_128_64_False", 0, False),
+        ("16_128_64_False", 32, True),
+    ):
+        problem = _Problem(8, 513, 320, 2560, 2560, 160, 11, "no", pad)
+        reason = Config.from_string(config).unsupported_reason(problem)
+        assert (reason is None) == ok, (config, pad, reason)
+    # Stored widths that are not a multiple of 32, and negative pads, are
+    # rejected before the kernel build.
+    for config, inter_dim, pad in (
+        ("16_16_16_False", 176, 16),
+        ("16_16_16_False", 208, 80),
+        ("16_16_16_False_True", 176, 0),
+        ("16_16_16_False", 192, -32),
+    ):
+        assert not intermediate_pad_skipped(config, inter_dim, pad, True)
+        if not 0 <= pad < 64:
+            assert intermediate_pad_reason(config, inter_dim, pad, True)
+        problem = _Problem(8, 513, 2 * inter_dim, 2560, 2560, inter_dim, 11, "no", pad)
+        assert Config.from_string(config).unsupported_reason(problem), (config, pad)
+    # FP8 weights keep a multiple of 64.
+    fp8 = _Problem(8, 513, 320, 2560, 2560, 160, 11, "ptpc")
+    assert Config.from_string("16_16_16_False").unsupported_reason(fp8)
+
+    # (token, intermediate_pad) -> config; a nonzero pad only matches that pad.
+    rows = {
+        (1, 0): "16_16_16_False:default:0",
+        (16, 0): "16_128_64_False:default:0",
+        (16, 32): "16_16_16_False:default:0",
+        (64, 0): "16_128_64_False:default:0",
+        (64, 32): "16_16_16_False:default:0",
+        (128, 0): "16_128_64_False:default:0",
+        (1024, 0): "64_128_128_True:default:0",
+    }
+    csv = Path(tmp_dir) / "fmoe_pad.csv"
+    table = pd.DataFrame(
+        {
+            "gfx": "gfx942",
+            "cu_num": 304,
+            "token": [token for token, _ in rows],
+            "model_dim": shape[0],
+            "inter_dim": shape[1],
+            "expert": shape[2],
+            "topk": shape[3],
+            "act_type": "ActivationType.Silu",
+            "dtype": "torch.bfloat16",
+            "q_dtype_a": "torch.bfloat16",
+            "q_dtype_w": "torch.bfloat16",
+            "q_type": "QuantType.No",
+            "use_g1u1": 1,
+            "doweight_stage1": 0,
+            "block_m": 16,
+            "ksplit": 0,
+            "kernelName1": [
+                make_fused_moe_impl_kernel_name(IMPL, c) for c in rows.values()
+            ],
+            "kernelName2": "",
+            "run_1stage": 0,
+            "intermediate_pad": [pad for _, pad in rows],
+            "_tag": "",
+        }
+    )
+    # A second padded row for one shape, kept apart by its tag.
+    retune = table[(table.token == 16) & (table.intermediate_pad == 32)].assign(
+        kernelName1=make_fused_moe_impl_kernel_name(IMPL, "16_128_64_False:default:0"),
+        _tag="retune",
+    )
+    # Gelu rows: at 64 tokens without a pad, at 128 with it.
+    gelu = table[(table.token == 64) & (table.intermediate_pad == 0)]
+    gelu = pd.concat([gelu, gelu.assign(token=128, intermediate_pad=32)])
+    gelu = gelu.assign(act_type="ActivationType.Gelu")
+    pd.concat([table, retune, gelu]).to_csv(csv, index=False)
+
+    def kernel(token, pad, activation=ActivationType.Silu):
+        with patch.dict(os.environ, {"AITER_CONFIG_FMOE": str(csv)}), patch(
+            "aiter.fused_moe.cfg_2stages", None
+        ), patch("aiter.fused_moe.get_cu_num", return_value=304), patch(
+            "aiter.fused_moe.get_gfx_runtime", return_value="gfx942"
+        ), patch(
+            "aiter.fused_moe.resolve_fused_moe_impl",
+            lambda name: name if name.startswith("impl__") else None,
+        ):
+            AITER_CONFIGS.get_config_file.cache_clear()
+            get_2stage_cfgs.cache_clear()
+            try:
+                return get_2stage_cfgs(
+                    token, *shape, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+                    QuantType.No, True, activation, False, 0, pad,
+                ).full_impl  # fmt: skip
+            finally:
+                get_2stage_cfgs.cache_clear()
+                AITER_CONFIGS.get_config_file.cache_clear()
+
+    def flydsl(token, pad):
+        return make_fused_moe_impl_kernel_name(IMPL, rows[(token, pad)])
+
+    assert kernel(1, 0) == flydsl(1, 0)
+    assert kernel(1, 32) == flydsl(1, 0)
+    assert kernel(16, 0) == flydsl(16, 0)
+    # The first of the duplicate padded rows.
+    assert kernel(16, 32) == flydsl(16, 32)
+    # Like the unpadded rows, padded Silu rows serve other activations.
+    assert kernel(16, 0, ActivationType.Swiglu) == flydsl(16, 0)
+    assert kernel(16, 32, ActivationType.Swiglu) == flydsl(16, 32)
+    # Another pad does not match the padded row.
+    assert kernel(16, 64) == flydsl(16, 0)
+    # A tail under 64 columns that the row cannot skip keeps the row.
+    assert kernel(1, 16) == flydsl(1, 0)
+    assert kernel(1024, 32) == flydsl(1024, 0)
+    # A wider one falls back to the default heuristics instead of raising.
+    assert kernel(1024, 64) is None
+    # A Gelu call runs a row tuned for Gelu only, and a Gelu row under the other
+    # kind of key (with or without the pad) does not vouch for a Silu row.
+    # aiter.moev2 makes the same choices.
+    for token, pad, runs in (
+        (64, 0, True),
+        (64, 32, False),
+        (128, 32, True),
+        (128, 0, False),
+    ):
+        legacy = kernel(token, pad, ActivationType.Gelu)
+        assert (legacy is not None) == runs, (token, pad, legacy)
+        problem = MoeProblem.from_legacy_key(
+            token, *shape, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+            QuantType.No, True, ActivationType.Gelu, False, 0, pad,
+            arch="gfx942", cu_num=304,
+        )  # fmt: skip
+        assert _moev2_keeps(problem, csv) == runs, (token, pad)
+
+    def logged_key(token, pad):
+        lines = []
+        with patch(
+            "aiter.fused_moe.logger.info",
+            side_effect=lambda m, *a, **k: lines.append(m),
+        ):
+            kernel(token, pad)
+        return next(line for line in lines if line.startswith("[fused_moe] using"))
+
+    # The logged key carries the pad only when the padded row matched.
+    assert logged_key(16, 32).endswith(", True, False, 32)")
+    assert logged_key(16, 64).endswith(", True, False)")
+
+
+def test_intermediate_pad_param_space():
+    """The moev2 tuner lists the BF16 decode configs a 160-wide layer runs, with
+    its intermediate_pad."""
+
+    def decode_configs(pad):
+        problem = MoeProblem.from_legacy_key(
+            8, 2560, 160, 513, 11, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+            QuantType.No, True, ActivationType.Silu, False, 0, pad,
+            arch="gfx942", cu_num=304,
+        )  # fmt: skip
+        return {
+            p["kernel"].rpartition("__")[2] for p in WholeGraph().param_space(problem)
+        }
+
+    narrow = {"16_16_16_False:default:0", "16_16_16_False_True:default:0"}
+    assert decode_configs(0) == narrow
+    # Its 128-wide Gate/Up blocks fit the 128 valid columns only.
+    assert decode_configs(32) == narrow | {"16_128_64_False:default:0"}
+
+
+def test_shipped_intermediate_pad_rows():
+    """The shipped Qwen3.8-Flash-Next TP4 rows for 1-256 tokens apply with its
+    32-column pad and skip it, and calls of 1-8 tokens run FlyDSL without it too.
+    Each size has a pad-32 row, so the AOT build compiles the kernels that pad
+    runs."""
+    shape = (2560, 192, 513, 11)
+    pad_rows = pd.read_csv(
+        Path(aiter.__file__).parent
+        / "configs/model_configs/qwen38_flash_next_bf16_inter_pad_tuned_fmoe.csv"
+    )
+    assert sorted(pad_rows.token) == [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    assert (pad_rows.intermediate_pad == 32).all()
+
+    def lookup(token, pad):
+        return get_2stage_cfgs(
+            token, *shape, dtypes.bf16, dtypes.bf16, dtypes.bf16,
+            QuantType.No, True, ActivationType.Silu, False, 0, pad,
+        ).full_impl  # fmt: skip
+
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    with patch.dict(os.environ, env, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch("aiter.fused_moe.get_cu_num", return_value=304), patch(
+        "aiter.fused_moe.get_gfx_runtime", return_value="gfx942"
+    ), patch(
+        "aiter.fused_moe.resolve_fused_moe_impl",
+        lambda name: name if name.startswith("impl__") else None,
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        try:
+            for token, name in zip(pad_rows.token, pad_rows.kernelName1):
+                assert lookup(token, 32) == name, token
+                config = name.removeprefix(f"impl__{IMPL}__")
+                assert intermediate_pad_skipped(config, shape[1], 32, True), token
+            for token in (1, 2, 4, 8):
+                assert lookup(token, 0).startswith(f"impl__{IMPL}__"), token
+        finally:
+            get_2stage_cfgs.cache_clear()
+            AITER_CONFIGS.get_config_file.cache_clear()
+
+
+def check_intermediate_pad(
+    token, config, tail=float("nan"), inter_valid=160, inter_dim=192
+):
+    """A padded Down K and Gate/Up halves give the unpadded result. With a NaN
+    weight tail, neither that tail nor the Gate/Up output tail reaches the
+    result; a last Gate/Up block or a K prefetch may still read into them."""
+    torch.manual_seed(0)
+    model_dim, experts, topk = 2560, 513, 11
+    hidden = torch.randn((token, model_dim), dtype=dtypes.bf16)
+    w1 = torch.randn((experts, 2 * inter_valid, model_dim), dtype=dtypes.bf16)
+    w2 = torch.randn((experts, model_dim, inter_valid), dtype=dtypes.bf16)
+    topk_weights, topk_ids = route(hidden, experts, topk, "random")
+    stage1 = torch_moe_stage1(
+        hidden, w1, w2, topk_weights, topk_ids, dtype=dtypes.bf16,
+        activation=ActivationType.Silu, quant_type=QuantType.No,
+    )  # fmt: skip
+    reference = torch_moe_stage2(
+        stage1.view(token, topk, -1), w1, w2, topk_weights, topk_ids,
+        dtype=dtypes.bf16, quant_type=QuantType.No,
+    )  # fmt: skip
+
+    pad = inter_dim - inter_valid
+    w1_padded = torch.full((experts, 2, inter_dim, model_dim), tail, dtype=dtypes.bf16)
+    w1_padded[:, :, :inter_valid] = w1.view(experts, 2, inter_valid, model_dim)
+    w2_padded = torch.full((experts, model_dim, inter_dim), tail, dtype=dtypes.bf16)
+    w2_padded[..., :inter_valid] = w2
+    request = FusedMoeRequest(
+        hidden_states=hidden,
+        w1=shuffle_weight(w1_padded.view(experts, 2 * inter_dim, model_dim), (16, 16)),
+        w2=shuffle_weight(w2_padded, layout=(16, 16)),
+        topk_weight=topk_weights,
+        topk_ids=topk_ids,
+        activation=ActivationType.Silu,
+        quant_type=QuantType.No,
+        intermediate_pad=pad,
+    )
+    impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+    with patch("aiter.ops.flydsl.fused_moe_gfx942._gateup_output", stale_gateup_output):
+        output = impl(request)
+    check_output(reference, output, f"{config} padded {inter_valid}/{inter_dim}")
 
 
 def route(hidden, experts, topk, routing):
@@ -1445,6 +1760,9 @@ def shipped_rows():
     df = df[df["kernelName1"].astype(str).str.startswith(f"impl__{IMPL}__")]
     if "_tag" in df:
         df = df[df["_tag"].fillna("").astype(str).str.strip() == ""]
+    # Padded rows run with their pad in check_intermediate_pad.
+    if "intermediate_pad" in df:
+        df = df[pd.to_numeric(df["intermediate_pad"], errors="coerce").fillna(0) == 0]
     quants = {
         "No": "no",
         "per_Tensor": "per_tensor",
@@ -2186,6 +2504,96 @@ def test_doweight_first_use_in_graph_capture():
         check_output(reference, impl(request), f"{config} eager after replay")
 
 
+def test_zero_tokens():
+    """A call with no tokens (an idle data-parallel rank's dummy step) on a
+    shape whose 1-token row is a FlyDSL row returns an empty output: the lookup
+    rounds 0 up to that row, whose kernels need at least one token."""
+    # The GLM-5.3 per_1x128 rows (a batch-1 row at 1 token) on 304 CUs.
+    request, _, _ = make_case(
+        1, 6144, 256, 257, 9, "per_1x128", "silu", "random", False
+    )
+    names = inspect.signature(inspect.unwrap(fused_moe)).parameters
+    kwargs = {
+        f.name: getattr(request, f.name)
+        for f in dataclasses.fields(request)
+        if f.name in names and getattr(request, f.name) is not None
+    }
+    for name in ("hidden_states", "topk_weight", "topk_ids"):
+        kwargs[name] = kwargs[name][:0]
+    assert isinstance(
+        block_scale_dispatch(
+            1, (6144, 256, 257, 9), ActivationType.Silu, False, cu_num=304
+        ),
+        str,
+    )
+    import aiter.fused_moe as fused_moe_module
+
+    resolved = []
+    real_resolve = fused_moe_module.resolve_fused_moe_impl
+
+    def resolve(name):
+        resolved.append(name)
+        return real_resolve(name)
+
+    # The shipped tables only, as block_scale_dispatch reads them.
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    with patch.dict(os.environ, env, clear=True), patch(
+        "aiter.fused_moe.cfg_2stages", None
+    ), patch.dict("aiter.fused_moe.cfg_2stages_by_limit_tag", {}, clear=True), patch(
+        "aiter.fused_moe.get_cu_num", return_value=304
+    ), patch(
+        "aiter.fused_moe.resolve_fused_moe_impl", resolve
+    ):
+        AITER_CONFIGS.get_config_file.cache_clear()
+        get_2stage_cfgs.cache_clear()
+        try:
+            out = fused_moe(**kwargs)
+        finally:
+            AITER_CONFIGS.get_config_file.cache_clear()
+            get_2stage_cfgs.cache_clear()
+    assert out.shape == (0, 6144), out.shape
+    assert any(IMPL in name for name in resolved), resolved
+
+
+def test_no_limit_values_share_a_kernel():
+    """SiLU swiglu_limit 0 (vLLM's "no limit"), inf and None run the same
+    kernels: only a finite positive bound clamps, and AOT prebuilds the
+    unclamped ones. SwiGLU keeps inf (its only way to turn the clamp off)."""
+    config = "16_256_256_True:atomic:0:nt"
+    request, reference, _ = make_case(
+        64, 6144, 256, 257, 9, "per_1x128", "silu", "random", True
+    )
+    impl = resolve_fused_moe_impl(make_fused_moe_impl_kernel_name(IMPL, config))
+    impl(request)
+    compiled = fused_moe_gfx942._get_compiled_kernel.cache_info().currsize
+    for limit in (0.0, float("inf")):
+        output = impl(dataclasses.replace(request, swiglu_limit=limit))
+        check_output(reference, output, f"{config} swiglu_limit={limit}")
+    assert fused_moe_gfx942._get_compiled_kernel.cache_info().currsize == compiled
+    # SwiGLU clamps at 7 unless the limit is inf: only 0 folds into None.
+    key = fused_moe_gfx942._kernel_swiglu_limit
+    assert key("swiglu", float("inf")) == float("inf")
+    assert key("swiglu", 0.0) is None and key("swiglu", 5.0) == 5.0
+    assert key("silu", float("inf")) is None and key("silu", 5.0) == 5.0
+    assert key("gelu", 5.0) is None
+
+
+def test_block_scale_shape_limits():
+    """The block-scaled batch-1 Down runs one wave per route (at most 16), and
+    the 16-row pipeline needs inter_dim divisible by 256: config_runs says no
+    instead of a launch failure or a plan error at call time."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, config_runs
+
+    per_1x128 = QuantType.per_1x128
+    batch1 = "16_16_16_False:default:0"
+    assert config_runs(batch1, 1, 4096, 128, 64, 16, per_1x128)
+    assert not config_runs(batch1, 1, 4096, 128, 64, 17, per_1x128)
+    assert config_runs(BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 256, 256, 8, per_1x128)
+    assert not config_runs(
+        BLOCK_SCALE_SORTED_CONFIG, 1024, 7168, 384, 256, 8, per_1x128
+    )
+
+
 def main():
     if get_gfx() != "gfx942":
         aiter.logger.warning(
@@ -2217,6 +2625,27 @@ def main():
     test_block_scale_tiny_groups()
     test_quant_per_tensor()
     test_doweight_first_use_in_graph_capture()
+    test_zero_tokens()
+    test_no_limit_values_share_a_kernel()
+    test_block_scale_shape_limits()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        test_intermediate_pad_dispatch(tmp_dir)
+    test_intermediate_pad_param_space()
+    test_shipped_intermediate_pad_rows()
+    # Qwen3.8-Flash-Next TP4: 160 intermediate columns stored as 192, on the
+    # batch-1, direct-decoding and both split-K decode tiles, which skip the
+    # tail; the prefill tile computes its zero tail.
+    for token, config in (
+        (1, "16_16_16_False"),
+        (4, "16_16_16_False_True"),
+        (32, "16_16_16_False"),
+        (200, "16_128_64_False"),
+    ):
+        check_intermediate_pad(token, config)
+    check_intermediate_pad(1024, "64_128_128_True", tail=0.0)
+    # 128 valid of 160 stored: Down's K is not a multiple of 64.
+    for token, config in ((4, "16_16_16_False_True"), (200, "16_128_64_False")):
+        check_intermediate_pad(token, config, inter_valid=128, inter_dim=160)
     summarize(
         "Compact task table",
         [

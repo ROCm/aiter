@@ -9,6 +9,18 @@ ignores the cast: it sends bf16 and accumulates in f32, so it must be exact over
 the whole range and round only once. Covers the HIP plain two-shot kernel and
 add+RMSNorm epilogue, and, through the QuickAllReduce dispatcher with
 AITER_FLY_AR=1, the FlyDSL INT4 plain and fused add+RMSNorm paths.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (TP8 on an 8-GPU gfx9 machine), bf16 only (no dtype
+option): every codec at that size (INT3 only at TP2), one process group per
+codec, and the FlyDSL paths on gfx942/gfx950. ``--full`` runs every world size
+of {2, 4, 8} that fits. ``--tp`` names world sizes instead.
+
+    python3 test_quick_all_reduce_bf16_range.py              # TP8
+    python3 test_quick_all_reduce_bf16_range.py --full       # TP 2, 4, 8
+    python3 test_quick_all_reduce_bf16_range.py --tp 2
 """
 
 import argparse
@@ -22,6 +34,7 @@ import torch.distributed as dist
 
 import aiter as ops
 from aiter.dist.device_communicators.quick_all_reduce import qr_exchange_handles
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 # Ids match QuickReduceRegime.
 CODECS = {"FP": 0, "FP8": 1, "INT6": 2, "INT4": 3, "INT3": 4}
@@ -314,8 +327,11 @@ def test_flydsl_quick_all_reduce_bf16_range(world_size):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
+    )
+    # --tp and --full; bf16 is the subject, so no dtype option.
+    add_multigpu_args(parser, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("--tp",))
     parser.add_argument(
         "--include-gfx1250",
         action="store_true",
@@ -325,7 +341,8 @@ if __name__ == "__main__":
     if "gfx1250" in _arch() and not args.include_gfx1250:
         print("skip: gfx1250 PullQ4 has no fp16 range guard yet")
         sys.exit(0)
-    for tp in args.tp:
+    tps, _ = resolve_multigpu_args(args)
+    for tp in tps:
         if tp <= torch.cuda.device_count():
             test_quick_all_reduce_bf16_range(tp)
             if any(a in _arch() for a in ("gfx942", "gfx950")):

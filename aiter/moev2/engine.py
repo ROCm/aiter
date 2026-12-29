@@ -122,11 +122,18 @@ class EngineContext:
 
 @dataclass(frozen=True)
 class Health:
+    """`MoeEngine.health()`: `ok`, or the reasons it is not (in EP/TP, each prefixed
+    with its rank)."""
+
     ok: bool
     reasons: tuple = ()
 
 
 class EngineState(enum.Enum):
+    """An engine's lifecycle: CREATED; `prepare()` gives PREPARED, or READY when no
+    bucket is captured; `capture()` gives READY; `forward()` ACTIVE; a failure
+    FAILED (only `abort()` is allowed then); `release()` or `abort()` RELEASED."""
+
     CREATED = "created"
     PREPARED = "prepared"
     READY = "ready"
@@ -219,8 +226,10 @@ class PlanSource:
 
     `resolve(bucket, graph_capture)`: the `BucketPlan` of a bucket, or raise
     NotImplementedError with the reason. `digests()`: names and digests of the data the
-    plans come from (tuned tables), part of the agreement check. `check_weights(w)`:
-    raise ValueError if `w` is not in the layout the plans were resolved for.
+    plans come from (the tuned table, `AITER_MOEV2_TUNED_TABLE`'s included), part of
+    the agreement check.
+    `check_weights(w)`: raise ValueError if `w` is not in the layout the plans were
+    resolved for.
     `weight_layout()`: that layout. `serves_parallel`: whether its plans implement a
     `ParallelSpec` (their segments communicate); a source that does not runs only
     engines without one.
@@ -889,6 +898,7 @@ def _canonical(value):
 
 # Local MoE through the migration paths.
 
+# The `fused_moe` arguments every forward passes: never a template's `options`.
 _PER_CALL = (
     "hidden_states",
     "w1",
@@ -901,6 +911,8 @@ _PER_CALL = (
     "bias2",
     "output",
 )
+# The per-call `fused_moe` tensors a template may declare (`side_inputs`); each
+# changes the dispatch key.
 LOCAL_SIDE_INPUTS = frozenset({"a1_scale", "a2_scale", "num_local_tokens"})
 # FHMoE (the shared expert) and the EP scatter are not served by MoeEngine yet.
 _NOT_SUPPORTED = (
@@ -1129,9 +1141,9 @@ class LocalTemplate(PlanSource):
             self._run(x, ids, topk_weights, self.weights, {}, {}, None)
 
     def digests(self) -> dict:
-        from .dispatch import tuned
+        from .dispatch import tuned_table
 
-        return {"tuned_table": file_digest(tuned.default_table_file())}
+        return {"tuned_table": tuned_table.digest()}
 
     def check_weights(self, weights: MoeWeights) -> None:
         theirs = _weights_signature(weights)
