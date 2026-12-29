@@ -20,6 +20,7 @@ the paged-attention decode planner and the A6W6 GEMM are checked the same way.
 """
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -29,11 +30,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import weakref
 from pathlib import Path
 
 import flydsl.compiler as flyc
 import pytest
+import torch
 
 from aiter.aot.flydsl.aot_launch import _ATTR, bind_aot
 
@@ -1415,6 +1418,39 @@ def test_jit_launches_keep_one_function_per_gpu(monkeypatch, key):
     for gpu[0] in (0, 1):
         tensor_shim._compile_and_keep(launch)
     assert [exe for _, exe in built[3:]] == [exe for _, exe in built[:2]]
+
+
+def test_conv3d_gfx1250_keeps_one_function_per_gpu(monkeypatch):
+    """The GPU of the tensors gets the launch and its own function, whichever GPU
+    is current. The GPU numbers are simulated."""
+    from aiter.ops.flydsl import conv3d_gfx1250
+
+    current, compiled, launched = [0], [], []
+
+    @contextlib.contextmanager
+    def device(gpu):
+        before, current[0] = current[0], gpu
+        yield
+        current[0] = before
+
+    def adapter():
+        pass
+
+    def compile_(out, stream=None):
+        home = current[0]
+        compiled.append((home, out.device))
+        return lambda out, stream: launched.append((home, current[0], out.device))
+
+    adapter.compile = compile_
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(conv3d_gfx1250, "_current_device", lambda: current[0])
+    monkeypatch.setattr(conv3d_gfx1250, "_as_stream", lambda stream: stream)
+    for gpu in (0, 1, 0, 1):
+        conv3d_gfx1250._dispatch(adapter, types.SimpleNamespace(device=gpu))
+    assert compiled == [(0, 0), (1, 1)]
+    assert launched == [(0, 0, 0), (1, 1, 1)]
+    assert current == [0]
 
 
 def test_a_dropped_launcher_is_freed_at_once():

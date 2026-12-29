@@ -1206,7 +1206,15 @@ class _NoFlyDSLState:
 
 
 # What a further GPU's launcher has to start from: FlyDSL's in-process caches.
-_FRESH_PER_DEVICE = {"_mem_cache": {}, "cache_manager": None}
+_FRESH_PER_DEVICE = {"_mem_cache": {}, "_last_compiled": None, "cache_manager": None}
+# The rest of a JitFunction's state, which GPUs can share.
+_SHARED_BY_DEVICES = {
+    "func",
+    "compile_hints",
+    "_sig",
+    "_has_self_param",
+    "_backend_target",
+}
 
 
 def test_launcher_per_device():
@@ -1216,12 +1224,25 @@ def test_launcher_per_device():
     `test_cross_device` needs two GPUs and CI has one, so this asks for a device
     id nothing is launched on: the copy is made, never run.
     """
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
     from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
     from aiter.ops.flydsl.kernels.topk.topk_per_row_radix_stream import (
         build_topk_per_row_radix_stream_module,
     )
 
+    @flyc.jit
+    def launch(n: fx.Int32):
+        pass
+
     failures = []
+    unknown = vars(launch).keys() - _FRESH_PER_DEVICE.keys() - _SHARED_BY_DEVICES
+    if unknown:
+        failures.append(
+            f"FlyDSL's JitFunction has new state {sorted(unknown)}: decide whether "
+            "tensor_shim._copy_for_device has to reset it"
+        )
     dev = torch.cuda.current_device()
     other = dev + 4096
     # A build of its own, past the builder's cache, with a signature, a target
@@ -1229,6 +1250,7 @@ def test_launcher_per_device():
     exe = build_topk_per_row_radix_stream_module.__wrapped__(16, wave_size_of(dev))
     exe._ensure_sig()
     exe._mem_cache["probe"] = object()
+    exe._last_compiled = ("probe", exe._mem_cache["probe"])
     if _launcher_on(exe, dev) is not exe:
         failures.append("the first GPU did not get the launcher itself")
     own = _launcher_on(exe, other)

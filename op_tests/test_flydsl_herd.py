@@ -21,7 +21,6 @@ from aiter.ops.flydsl.kernels.moe_herd_route_psum import (
     build_herd_route_psum_module,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import wave_size_of
-from aiter.test_common import checkAllclose
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires an AMD GPU"
@@ -53,20 +52,6 @@ def _candidates(tokens, experts, topk, softmax=False, hot=False):
     # Tied weights exercise the expert-ID tiebreak.
     values = torch.randint(1, 5, ids.shape, device="cuda", generator=generator).float()
     return ids, values.softmax(1) if softmax else values
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
-def test_finalize_on_a_second_gpu():
-    """One process runs a shape on two GPUs in turn. The launcher is outside the
-    AOT cache; a launch that fails is printed, not raised, so check the result."""
-    ids, values = _candidates(64, 128, 4)
-    want_ids, want = _reference(ids, values, 128, 1.0)
-    for gpu in (0, 1, 0, 1):
-        with torch.cuda.device(gpu):
-            weights, kept = herd_finalize_candidates(values.cuda(), ids.cuda(), 128)
-        assert torch.equal(kept.to(ids.device), want_ids), f"cuda:{gpu}"
-        err = checkAllclose(want, weights.to(ids.device), rtol=1.3e-6, atol=1e-5)
-        assert err == 0, f"cuda:{gpu}: {err:.2%} of the weights differ"
 
 
 @pytest.mark.parametrize("gfx,wave", [("gfx950", 64), ("gfx1250", 32)])

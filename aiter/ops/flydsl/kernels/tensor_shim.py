@@ -402,7 +402,7 @@ def _launcher_on(exe, device):
     """`exe` on the first GPU it runs on; on each further GPU, a copy of it with
     empty in-process caches, its builds reloading from disk. FlyDSL keys those
     caches without the device, and a build loaded on one GPU cannot launch on
-    another."""
+    another (https://github.com/ROCm/FlyDSL/issues/1536)."""
     state = exe.__dict__
     # setdefault is atomic: of two threads on two GPUs, one gets `exe`. Its GPU is
     # kept by number: a dict holding `exe` would be a reference cycle, which keeps
@@ -429,6 +429,7 @@ def _copy_for_device(exe, device):
         own.__dict__.pop(n, None)
     own._home_device = device
     own._mem_cache = {}
+    own._last_compiled = None
     own.cache_manager = None
     return own
 

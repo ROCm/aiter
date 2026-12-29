@@ -620,21 +620,23 @@ def _dispatch(exe, *args, stream=None):
     The steady state calls the function the first launch got (the entry the
     cache loaded, or the JIT's when there is none) directly, as before the
     cache. A JIT's function launches only on the GPU it was built on, so each GPU
-    keeps its own.
+    keeps its own. The launch goes to the GPU of the output (``args[0]``), which
+    need not be the current one.
     """
-    device = _current_device()
-    kept = exe.__dict__.setdefault("_cf_by_device", {})
-    cf = kept.get(device)
-    if cf is not None:
-        cf(*args, *exe.extra_args, _as_stream(stream))
-        return
-    with CompilationContext.compile_hints(
-        getattr(exe, "compile_hints", CONV_COMPILE_HINTS)
-    ):
-        # None under COMPILE_ONLY (a prebuild): nothing was launched.
-        kept[device] = _compile_and_keep(
-            exe.launcher, *args, *exe.extra_args, _as_stream(stream)
-        )
+    with torch.cuda.device(args[0].device):
+        device = _current_device()
+        kept = exe.__dict__.setdefault("_cf_by_device", {})
+        cf = kept.get(device)
+        if cf is not None:
+            cf(*args, *exe.extra_args, _as_stream(stream))
+            return
+        with CompilationContext.compile_hints(
+            getattr(exe, "compile_hints", CONV_COMPILE_HINTS)
+        ):
+            # None under COMPILE_ONLY (a prebuild): nothing was launched.
+            kept[device] = _compile_and_keep(
+                exe.launcher, *args, *exe.extra_args, _as_stream(stream)
+            )
 
 
 def _ncdhw_to_ndhwc(x, stream):
@@ -649,7 +651,10 @@ def _ncdhw_to_ndhwc(x, stream):
     out = torch.empty((n, t, h, w, c), device=x.device, dtype=x.dtype)
     exe = compile_transpose_ncdhw_ndhwc(n, c, s)
     _dispatch(
-        exe, out, x, stream=torch.cuda.current_stream() if stream is None else stream
+        exe,
+        out,
+        x,
+        stream=torch.cuda.current_stream(x.device) if stream is None else stream,
     )
     return out
 
@@ -980,7 +985,7 @@ def _conv3d_impl(
     c = groups * cgp
     crs = cgp * kt * kh * kw
 
-    launch_stream = torch.cuda.current_stream() if stream is None else stream
+    launch_stream = torch.cuda.current_stream(x.device) if stream is None else stream
     has_bias = bias is not None
     bias_arg = (
         bias.to(torch.float32).contiguous()
