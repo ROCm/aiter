@@ -82,6 +82,8 @@ ENV_NOT_CODE = frozenset(
         # iod_locality.mode(): whether MoE weights are placed at load time; a
         # GEMM reading a placed weight is keyed by its b_placed argument.
         "AITER_IOD_PLACE",
+        # Optional alignment probe before IOD packing.
+        "AITER_MOE_IOD_ALIGN_CHECK",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -90,6 +92,12 @@ ENV_NOT_CODE = frozenset(
 )
 
 # Lists that several caches share.
+_MOE_REDUCTION = (
+    "kernels/mxfp4_gemm_common.py",
+    "kernels/act.py",
+    "kernels/dpp_utils.py",
+    "kernels/layout_utils.py",
+)
 _A16WMIX_MOE = (
     "kernels/moe_2stage_a16wmix",
     "kernels/act.py",
@@ -380,14 +388,8 @@ AOT_CACHES = {
             "MXFP4_G2_SPART",
         ),
     },
-    "moe_reduction": {
-        "sources": (
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/act.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-        ),
-    },
+    "moe_clear_incomplete_rows": {"sources": _MOE_REDUCTION},
+    "moe_reduction": {"sources": _MOE_REDUCTION},
     "moe_silu_and_mul_fq": {
         "sources": (
             "kernels/act.py",
@@ -397,11 +399,15 @@ AOT_CACHES = {
     },
     "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
+    "iod_pack_gfx1250": {
+        "sources": ("kernels/iod/compact_math.py", "kernels/iod/device.py"),
+    },
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
             "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/compact_math.py",
             "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",

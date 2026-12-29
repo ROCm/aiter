@@ -18,6 +18,16 @@ from .gemm_op_a8w8_blockscale_grouped import (
     m_grouped_fp8_blockscale_gemm_nt_contiguous,
     m_grouped_fp8_blockscale_gemm_nt_masked,
 )
+from .gemm_op_a16w16_grouped import (
+    get_mk_alignment_for_contiguous_layout,
+    grouped_bf16_gemm_nn,
+    grouped_bf16_gemm_nt,
+    grouped_bf16_gemm_tn,
+    k_grouped_bf16_gemm_tn_contiguous,
+    m_grouped_bf16_gemm_nn_contiguous,
+    m_grouped_bf16_gemm_nt_contiguous,
+    m_grouped_bf16_gemm_nt_masked,
+)
 
 
 def opus_gemm(
@@ -186,11 +196,19 @@ __all__ = [
     "gemm_a16w16_layout_opus",
     "gemm_a16w16_opus",
     "gemm_afp4wfp4_opus",
+    "get_mk_alignment_for_contiguous_layout",
+    "grouped_bf16_gemm_nn",
+    "grouped_bf16_gemm_nt",
+    "grouped_bf16_gemm_tn",
     "grouped_fp8_blockscale_gemm_nn",
     "grouped_fp8_blockscale_gemm_nt",
     "grouped_fp8_blockscale_gemm_tn",
+    "k_grouped_bf16_gemm_tn_contiguous",
     "k_grouped_fp8_blockscale_gemm_tn_contiguous",
     "k_grouped_mxfp4_gemm_tn_contiguous",
+    "m_grouped_bf16_gemm_nn_contiguous",
+    "m_grouped_bf16_gemm_nt_contiguous",
+    "m_grouped_bf16_gemm_nt_masked",
     "m_grouped_fp8_blockscale_gemm_nn_contiguous",
     "m_grouped_fp8_blockscale_gemm_nt_contiguous",
     "m_grouped_fp8_blockscale_gemm_nt_masked",
