@@ -33,30 +33,20 @@ GFX1250_UNSUPPORTED_MODULES = (
     "module_chunk_gdr_fwd_h",  # '+wavefrontsize64' cannot be specified on this target
     "module_fused_moe_router",  # dpp_ctrl broadcast: not supported on GFX10+
     "module_fused_norm_rope_attn_rope_cast",  # incomplete type mfma_adaptor_swap_ab
-    "module_gemm_a4w4_blockscale",  # CK xdlops pipeline: no operator[] in ck::Tuple<>
     "module_iq2r_moe",  # iq2r_gemm_gfx950.cu: no template named 'mfma' in opus
-    "module_moe_ck2stages",  # CK xdlops b_preshuffle pipeline (also its variants)
     "module_moe_mxfp4_aux",  # dpp_ctrl broadcast: not supported on GFX10+
     "module_moe_opus",  # csrc/opus_moe/include/gfx950: static assert
     "module_moe_sorting_opus",  # dpp_ctrl broadcast: not supported on GFX10+
     "module_mqa_topk_bf16_opus",  # dpp_ctrl broadcast: not supported on GFX10+
     "module_topk_plain",  # wave32: static assert '0 >= 2 * opus::get_warp_size()'
-    "module_vsa_sparse_attention",  # buffer_load_async_lds needs vmem-to-lds-load-insts
 )
 
 # gfx1250-strict (MI450 A0) is gfx1250 minus some WMMA: LLVM's
 # FeatureISAVersion12_50_STRICT drops WMMAF4Insts and WMMA16x16x128FP8Insts
 # (and Block16ConversionScaleInsts, FP8E5M3Insts). These modules build for
-# gfx1250 and only fail for strict. The mha_varlen_fwd entries are not
-# optCompilerConfig.json modules but the CK variants PREBUILD_KERNELS=1 adds
-# back after _exclude_ops(); only the nskip ones reach the fp8 WMMA.
+# gfx1250 and only fail for strict.
 GFX1250_STRICT_UNSUPPORTED_MODULES = (
-    "module_gemm_a8w8_bpreshuffle_cktile",  # wmma_f32_16x16x128_fp8_fp8
     "module_pa_mqa_logits_mxfp4_opus",  # wmma_scale_f32_32x16x128_f4: wmma-f4-insts
-    "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",  # same fp8 WMMA
-    "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",  # same fp8 WMMA
-    "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",  # same fp8 WMMA
-    "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",  # same fp8 WMMA
 )
 
 
@@ -81,8 +71,20 @@ def _arch_exclude_ops():
     return exclude_ops
 
 
+def is_ck_module(name):
+    """Whether a module, or a variant that get_prebuild_args() adds, is built from CK."""
+    return name in core._ck_modules() or name.startswith(
+        ("module_moe_ck2stages_", "mha_varlen_fwd_")
+    )
+
+
 def _exclude_ops(prebuild_kernels, enable_ck, all_archs):
     exclude_ops = [] if all_archs else _arch_exclude_ops()
+    if not all_archs and not core._ck_archs(
+        core._build_archs_from_env(core.get_gfx_runtime)
+    ):
+        # A gfx1250 build has no CK modules, and none of their variants.
+        exclude_ops += [*core._ck_modules(), *_MHA_VARLEN_PREBUILD]
 
     # When CK is disabled, exclude all CK-dependent modules
     if not enable_ck:

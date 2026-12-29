@@ -362,6 +362,13 @@ def get_gfx_list() -> list[str]:
     return gfxs
 
 
+def clear_build_arch_cache() -> None:
+    """Read GPU_ARCHS again on the next get_gfx() or get_gfx_list() call."""
+    get_gfx.cache_clear()
+    get_gfx_custom_op_core.cache_clear()
+    get_gfx_list.cache_clear()
+
+
 def _parse_cu_num_rocminfo(output: str) -> list[int]:
     devices = re.split(r"Agent\s*\d+", output)
     gpu_compute_units: list[int] = []

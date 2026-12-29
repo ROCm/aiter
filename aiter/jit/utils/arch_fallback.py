@@ -93,6 +93,25 @@ def build_in_subprocess(
     return Build(proc.returncode == 0, proc.stdout)
 
 
+def _install(so_path: str, install_dir: str) -> None:
+    """Replace atomically, so an interrupted copy is never packaged."""
+    target = os.path.join(install_dir, os.path.basename(so_path))
+    shutil.copy2(so_path, target + ".tmp")
+    os.replace(target + ".tmp", target)
+
+
+def build_and_install(
+    name: str, archs: list[str], build: BuildFn, install_dir: str, lib_ext: str
+) -> str | None:
+    """Build one module for ``archs`` only; return the log if that fails."""
+    with tempfile.TemporaryDirectory(prefix="aiter_arch_") as out_dir:
+        result = build(name, archs, out_dir)
+        if not result.ok:
+            return result.log
+        _install(os.path.join(out_dir, name + lib_ext), install_dir)
+    return None
+
+
 def _build_passing_archs(name, archs, passing, first_log, build, work_dir):
     """Build one .so for the archs that pass; return (archs, .so dir, log).
 
@@ -195,10 +214,7 @@ def rebuild_modules(
                 tail = "\n".join(log.splitlines()[-_LOG_TAIL_LINES:])
                 fatal[name] = f"does not build for the archs that pass alone\n{tail}"
             elif not missing_required(name, have, no_kernels):
-                # Replace atomically, so an interrupted copy is never packaged.
-                target = os.path.join(install_dir, name + lib_ext)
-                shutil.copy2(os.path.join(so_dir, name + lib_ext), target + ".tmp")
-                os.replace(target + ".tmp", target)
+                _install(os.path.join(so_dir, name + lib_ext), install_dir)
                 done[name] = Module(have, bad)
             shutil.rmtree(os.path.join(work_dir, name), ignore_errors=True)
 

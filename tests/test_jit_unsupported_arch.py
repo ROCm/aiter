@@ -52,6 +52,15 @@ def test_unsupported_arch_is_rejected_without_a_build(jit, builds):
     assert builds == []
 
 
+def test_gfx1250_record_applies_to_gfx1250_strict(monkeypatch, jit, builds):
+    _record(jit, "gfx1250")
+    monkeypatch.setattr(core, "get_gfx_runtime", lambda: "gfx1250-strict")
+
+    with pytest.raises(RuntimeError, match="does not support gfx1250-strict"):
+        core._jit_build_module("module_x")
+    assert builds == []
+
+
 def test_rebuild_flag_overrides_the_record(monkeypatch, jit, builds):
     _record(jit, "gfx1250")
     monkeypatch.setattr(core, "AITER_REBUILD", 1)

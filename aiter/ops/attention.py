@@ -32,7 +32,10 @@ from csrc.cpp_itfs.torch_utils import direct_register_custom_op
 
 from ..jit.core import _atoi_flag, compile_ops, env_flag_atoi, is_experimental_enabled
 from ..jit.utils.asm_guard import is_gfx1250_asm_supported, require_gfx1250_asm
-from ..jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+# Dispatch follows the running GPU. GPU_ARCHS can name several archs.
+from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..plugin import route as _route
 from .opus.mla import (  # noqa: F401
     opus_mla_decode_flat_fwd,

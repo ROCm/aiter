@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextlib
 import functools
 import hashlib
 import importlib
@@ -24,8 +25,14 @@ from packaging.version import Version, parse
 
 from .utils import torch_guard as _torch_guard
 from .utils.arch_fallback import RECORD_NAME as UNSUPPORTED_ARCHS_NAME
-from .utils.build_targets import base_gfx_arch
-from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from .utils.build_targets import base_gfx_arch, is_gfx1250_family
+from .utils.chip_info import (
+    _detect_native,
+    clear_build_arch_cache,
+    get_gfx,
+    get_gfx_list,
+    get_gfx_runtime,
+)
 from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
 from .utils.file_baton import FileBaton
 from .utils.jit_cache import (
@@ -1573,11 +1580,13 @@ def _jit_build_module(md_name, *args, **kwargs):
     reasons = {} if AITER_REBUILD else _unsupported_archs().get(md_name, {})
     if reasons:
         cur = get_gfx_runtime()
-        if cur in reasons:
+        # What gfx1250 lacks, gfx1250-strict lacks too.
+        reason = reasons.get(cur) or reasons.get(base_gfx_arch(cur))
+        if reason:
             so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
             built = ", ".join(sorted(_so_offload_archs(so_path))) or "none"
             raise RuntimeError(
-                f"[aiter] {md_name} does not support {cur}: {reasons[cur]} for this "
+                f"[aiter] {md_name} does not support {cur}: {reason} for this "
                 f"arch (built for: {built}). Set AITER_REBUILD=1 to try to build it."
             ) from None
     if md_name in _failed_jit_builds:
@@ -2080,6 +2089,69 @@ def build_module(
         FinalFunc=FinalFunc,
         build_after_wait=build_after_wait,
     )
+
+
+# What the config of a module built from CK sources or CK generators refers to.
+# csrc/include/ck_tile and ck_tile_shim.h do not count: they are AITER headers.
+_CK_SOURCE_RE = re.compile(r"CK_DIR|/py_itfs_ck/|/ck_\w*gemm|/cktile_")
+
+
+@functools.lru_cache(maxsize=1)
+def _ck_modules() -> frozenset[str]:
+    """Modules whose kernels come from CK.
+
+    _get_ck_exclude_modules() also lists AITER and OPUS modules that only use the
+    shim headers or have a generator. gfx1250 needs those, so leave them out.
+    """
+    with open(os.path.join(this_dir, "optCompilerConfig.json")) as f:
+        config = json.load(f)
+    return frozenset(
+        m
+        for m in _get_ck_exclude_modules()
+        if _CK_SOURCE_RE.search(json.dumps(config.get(m)))
+    )
+
+
+def _ck_archs(archs) -> list[str]:
+    """The archs to build CK modules for: all but the gfx1250 family."""
+    return [a for a in archs if not is_gfx1250_family(a.split(":")[0])]
+
+
+@functools.lru_cache(maxsize=1024)
+def _reject_ck_on_gfx1250(md_name: str) -> None:
+    """Raise if md_name is a CK module and the running GPU is gfx1250.
+
+    CK is not supported there, so do not load the module or start a JIT build.
+    """
+    if md_name not in _ck_modules():
+        return
+    try:
+        cur = get_gfx_runtime()
+    except Exception:  # noqa: BLE001 -- no GPU: keep the normal behaviour
+        return
+    if is_gfx1250_family(cur):
+        raise RuntimeError(
+            f"[aiter] {md_name} is a CK module, and CK is not supported on {cur}. "
+            "Use the FlyDSL, Triton, OPUS or ASM version of this op."
+        )
+
+
+@contextlib.contextmanager
+def _ck_build_archs(md_name: str):
+    """Leave gfx1250 out of GPU_ARCHS while a CK module is built."""
+    before = os.environ.get("GPU_ARCHS", "native")
+    archs = [a.strip() for a in before.split(";") if a.strip()]
+    kept = _ck_archs(archs)
+    if md_name not in _ck_modules() or not kept or kept == archs:
+        yield
+        return
+    os.environ["GPU_ARCHS"] = ";".join(kept)
+    clear_build_arch_cache()
+    try:
+        yield
+    finally:
+        os.environ["GPU_ARCHS"] = before
+        clear_build_arch_cache()
 
 
 def _get_ck_exclude_modules():
@@ -2761,6 +2833,7 @@ def compile_ops(
                     set_stream(raw_stream(device))
                     return op(*args, **kwargs)
                 else:
+                    _reject_ck_on_gfx1250(_md_name)
                     if custom_build_args is None:
                         custom_build_args = {}
                     md_name = _md_name
@@ -2775,7 +2848,10 @@ def compile_ops(
                             md = custom_build_args.get("md_name", md_name)
                             module = get_module(md)
                     except ModuleNotFoundError:
-                        d_args = get_args_of_build(md_name)
+                        with _ck_build_archs(_md_name):
+                            if gen_func is not None:
+                                custom_build_args.update(gen_func(*args, **kwargs))
+                            d_args = get_args_of_build(md_name)
                         d_args.update(custom_build_args)
 
                         md_name = custom_build_args.get("md_name", md_name)
@@ -2804,22 +2880,23 @@ def compile_ops(
                             "flags_extra_hip_per_source", {}
                         )
                         build = _jit_build_module if is_python_module else build_module
-                        build(
-                            md_name,
-                            srcs,
-                            flags_extra_cc,
-                            flags_extra_hip,
-                            blob_gen_cmd,
-                            extra_include,
-                            extra_ldflags,
-                            verbose,
-                            is_python_module,
-                            is_standalone,
-                            torch_exclude,
-                            third_party,
-                            hipify,
-                            flags_extra_hip_per_source=flags_extra_hip_per_source,
-                        )
+                        with _ck_build_archs(_md_name):
+                            build(
+                                md_name,
+                                srcs,
+                                flags_extra_cc,
+                                flags_extra_hip,
+                                blob_gen_cmd,
+                                extra_include,
+                                extra_ldflags,
+                                verbose,
+                                is_python_module,
+                                is_standalone,
+                                torch_exclude,
+                                third_party,
+                                hipify,
+                                flags_extra_hip_per_source=flags_extra_hip_per_source,
+                            )
 
                         if hip_clang_path is not None:
                             if prev_hip_clang_path is not None:

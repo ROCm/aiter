@@ -289,7 +289,32 @@ if PREBUILD_KERNELS != 0:
         def build_one_module(one_opt_args):
             prebuild.build_one_module(one_opt_args, PREBUILD_KERNELS)
 
+        # CK is not supported on gfx1250: build the CK modules for the other archs.
+        archs = arch_fallback.split_archs(os.environ.get("GPU_ARCHS", "native"))
+        ck_archs = core._ck_archs(archs)
+
+        def archs_of(name):
+            return ck_archs if prebuild.is_ck_module(name) else archs
+
+        def build_env():
+            return {
+                **os.environ,
+                "AITER_META_DIR": core.AITER_META_DIR,
+                "CK_DIR": os.path.abspath(ck_dir),
+                "ENABLE_CK": str(int(ENABLE_CK)),
+                "PREBUILD_KERNELS": str(PREBUILD_KERNELS),
+            }
+
         def try_build(one_opt_args):
+            name = one_opt_args["md_name"]
+            if archs_of(name) != archs:
+                return arch_fallback.build_and_install(
+                    name,
+                    archs_of(name),
+                    lambda *job: arch_fallback.build_in_subprocess(*job, build_env()),
+                    core.get_user_jit_dir(),
+                    core.JIT_LIB_EXT,
+                )
             try:
                 build_one_module(one_opt_args)
             except Exception:  # noqa: BLE001 -- retried per arch below
@@ -340,58 +365,54 @@ if PREBUILD_KERNELS != 0:
         def working_kernels(so_path):
             return sum(n for n, _ in device_kernels.count_kernels(so_path).values())
 
-        archs = arch_fallback.split_archs(os.environ.get("GPU_ARCHS", "native"))
-        if failures and len(archs) < 2:
-            raise RuntimeError(
-                f"[aiter] failed to build for {archs}: {sorted(failures)}"
-            )
+        # One arch leaves nothing to fall back to.
+        fatal = sorted(name for name in failures if len(archs_of(name)) < 2)
+        if fatal:
+            logs = "\n".join(failures[name] for name in fatal)
+            raise RuntimeError(f"{logs}\n[aiter] failed to build: {fatal}")
         empty = {}
         if len(archs) > 1:
             for args in all_opts_args_build:
                 name = args["md_name"]
-                if name in failures:
+                if name in failures or len(archs_of(name)) < 2:
                     continue
                 kernels = device_kernels.count_kernels(
                     f"{core.get_user_jit_dir()}/{name}{core.JIT_LIB_EXT}"
                 )
                 without = device_kernels.archs_without_kernels(
-                    {a: kernels.get(a, (0, 0))[0] for a in archs}
+                    {a: kernels.get(a, (0, 0))[0] for a in archs_of(name)}
                 )
                 if without:
                     empty[name] = without
         if failures or empty:
             print(
-                f"[aiter] {len(failures)} module(s) failed to build for "
-                f"{';'.join(archs)}, {len(empty)} have only empty kernels for an "
+                f"[aiter] {len(failures)} module(s) failed to build, "
+                f"{len(empty)} have only empty kernels for an "
                 "arch; rebuilding them for the archs they support",
                 flush=True,
             )
             outer_workers, inner_workers = split_worker_budget(
                 get_worker_count(), len(failures) * len(archs) + len(empty)
             )
-            env = {
-                **os.environ,
-                "AITER_MAX_JOBS": str(inner_workers),
-                "AITER_META_DIR": core.AITER_META_DIR,
-                "CK_DIR": os.path.abspath(ck_dir),
-                "ENABLE_CK": str(int(ENABLE_CK)),
-                "PREBUILD_KERNELS": str(PREBUILD_KERNELS),
-            }
-            rebuilt = arch_fallback.rebuild_modules(
-                failures,
-                empty,
-                archs,
-                lambda *job: arch_fallback.build_in_subprocess(*job, env),
-                working_kernels,
-                core.get_user_jit_dir(),
-                core.JIT_LIB_EXT,
-                outer_workers,
-                required=arch_fallback.split_archs(
-                    os.environ.get("AITER_REQUIRED_ARCHS", "")
-                ),
-            )
+            env = {**build_env(), "AITER_MAX_JOBS": str(inner_workers)}
+            rebuilt = {}
+            for group in [archs] if ck_archs in ([], archs) else [archs, ck_archs]:
+                done = arch_fallback.rebuild_modules(
+                    {n: log for n, log in failures.items() if archs_of(n) == group},
+                    {n: bad for n, bad in empty.items() if archs_of(n) == group},
+                    group,
+                    lambda *job: arch_fallback.build_in_subprocess(*job, env),
+                    working_kernels,
+                    core.get_user_jit_dir(),
+                    core.JIT_LIB_EXT,
+                    outer_workers,
+                    required=arch_fallback.split_archs(
+                        os.environ.get("AITER_REQUIRED_ARCHS", "")
+                    ),
+                )
+                rebuilt.update(done)
+                print(arch_fallback.format_summary(done, group), flush=True)
             arch_fallback.write_record(rebuilt, core.this_dir)
-            print(arch_fallback.format_summary(rebuilt, archs), flush=True)
 
         # Retune GEMM shapes on the live GPU after the main build phase.
         if PRETUNE_MODULES:
