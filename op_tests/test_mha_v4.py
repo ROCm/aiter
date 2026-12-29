@@ -22,7 +22,7 @@ import aiter
 import aiter.ops.mha_v4 as mha_v4_module
 import aiter.ops.mha_v4_quant as mha_v4_quant_module
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.mha_v4 import (
     _K_SMOOTH_MIN_COMMON,
     _K_SMOOTH_SAMPLE_ROWS,
@@ -1158,6 +1158,15 @@ def _quant_chain_inputs(case, batch, sequence, heads, dtype):
         for t in (q, k, v):
             t.view(-1)[::5] = tiny
             t.view(-1)[::10] = -tiny
+    elif case == "v_at_limit":
+        # One element at the chain's documented limit, 448 * 2^-116: with a largest |v| from there
+        # up, every bf16 subnormal rounds to a zero code. The rest is the largest bf16 subnormal,
+        # which the chain flushes and the stock calls keep. fp16 has no value as small as the
+        # limit, so there the rest is fp16's largest subnormal, which neither flushes.
+        info = torch.finfo(dtype)
+        v.fill_(info.tiny * (1 - info.eps))
+        v.view(-1)[::2] *= -1
+        v[0, 0, 0, 0] = 448 * 2.0**-116 if dtype == torch.bfloat16 else info.tiny
     elif case == "wide":
         # Each row scaled by a power of two from 2^-20 to 2^20 (2^-12 to 2^12 in fp16, where
         # 2^20 overflows), so the E8M0 scales span a wide range.
@@ -1188,12 +1197,14 @@ _MXFP8_CHAIN_CASES = (
     "tiny_k",
     "zero_v",
     "v_midpoints",
+    "subnormal",
+    "v_at_limit",
     "misaligned_k",
     "misaligned_v",
 )
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 quantization")
+@skipif(get_gfx_runtime() != "gfx950", reason="gfx950 MXFP8 quantization")
 @parametrize("case", _MXFP8_CHAIN_CASES)
 @parametrize(
     "batch,sequence,heads,dtype",
@@ -1271,7 +1282,7 @@ _QUANT_CHAIN_RECIPES = {
 }
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MX validation")
+@skipif(get_gfx_runtime() != "gfx950", reason="gfx950 MX validation")
 @parametrize(
     "recipe,head_dim,fused",
     [
@@ -1439,7 +1450,7 @@ _MXFP6_CHAIN_CASES = (
 )
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP6 quantization")
+@skipif(get_gfx_runtime() != "gfx950", reason="gfx950 MXFP6 quantization")
 @parametrize("case", _MXFP6_CHAIN_CASES)
 @parametrize(
     "batch,sequence,heads,dtype",
@@ -4178,7 +4189,7 @@ def test_mha_v4_raw_compile_parity(q_format, v_format):
     assert churn.numel() == 16 * 1024 * 1024
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MX validation")
+@skipif(get_gfx_runtime() != "gfx950", reason="gfx950 MX validation")
 @parametrize("recipe", ["mxfp8", "mxfp6"])
 def test_mha_v4_raw_mx_quant_chain_compile_parity(recipe):
     """A ragged hd128 call that takes the recipe's fused chain, eager against fullgraph."""
@@ -4530,7 +4541,7 @@ def benchmark_mx_quant_chain(recipe, batch, sequence, heads, dtype):
         + 3 * elements * code_bits // 8
         + scale_sets * elements // 32
     )
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         outputs, us = run_perftest(candidate)
         err = max(
@@ -4635,7 +4646,7 @@ def main():
         for recipe, batch, sequence, heads, dtype in itertools.product(
             ("mxfp8", "mxfp6"), args.batch, args.sequence_k, args.heads, args.dtype
         )
-        if 128 in args.head_dim
+        if 128 in args.head_dim and dtype in (dtypes.bf16, dtypes.fp16)
     ]
     if chain_rows:
         aiter.logger.info(
