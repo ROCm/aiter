@@ -97,6 +97,8 @@ class _FusedScatterCombine:
     needs_aggregated_reservation = False
     # finish() can fold a bf16 [tokens, hidden] tensor into the reduce.
     adds_shared = True
+    # finish() can scale the routed sum in the bf16-wire reduce.
+    scales_routed = True
     supports_post_norm = True
 
     def __init__(self, config: MegaMoEConfig, caps=None):
@@ -148,7 +150,7 @@ class _FusedScatterCombine:
             phase=torch.ones(1, dtype=torch.int64, device=res.total_recv.device),
         )
         self._reduces = {
-            (bits, count): self._make_reduce(bits, count)
+            (bits, count, 1.0): self._make_reduce(bits, count)
             for bits in self._tiles
             for count in (0, 1)
         }
@@ -178,7 +180,7 @@ class _FusedScatterCombine:
         if (
             count > 1
             and not torch.cuda.is_current_stream_capturing()
-            and any((bits, count) not in self._reduces for bits in self._tiles)
+            and any((bits, count, 1.0) not in self._reduces for bits in self._tiles)
         ):
             self._try_preload((count,))
 
@@ -199,14 +201,13 @@ class _FusedScatterCombine:
                     launch = self._reduce(bits, shared_count)
                     _run_compiled(launch, 0, 0, 0, 0, 0, stream)
 
-    def _reduce(self, bits: int, shared_count: int):
-        """Only stacks with multiple shared experts need a new specialization."""
-        key = (bits, shared_count)
+    def _reduce(self, bits: int, shared_count: int, routed_scale=1.0):
+        key = (bits, shared_count, routed_scale)
         if key not in self._reduces:
-            self._reduces[key] = self._make_reduce(bits, shared_count)
+            self._reduces[key] = self._make_reduce(bits, shared_count, routed_scale)
         return self._reduces[key]
 
-    def _make_reduce(self, bits: int, shared_count: int):
+    def _make_reduce(self, bits: int, shared_count: int, routed_scale=1.0):
         post_norm = self._post_norm
         config = self.config
         common = {
@@ -220,7 +221,7 @@ class _FusedScatterCombine:
             "add_shared": shared_count,
         }
         if bits == 0 and not post_norm:
-            return _make_combine_direct_reduce(**common)
+            return _make_combine_direct_reduce(**common, routed_scale=routed_scale)
         toks, chunks = self._tiles[bits]
         lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
         return _make_combine_fused_reduce(
@@ -259,6 +260,7 @@ class _FusedScatterCombine:
         expert_out=None,
         shared_add=None,
         post_norm=None,
+        routed_scale=1.0,
     ) -> torch.Tensor:
         """The gemm2 epilogue has already scattered the results into the peers'
         slots, packed as the ``quant_bits`` wire; reduce them.
@@ -269,6 +271,9 @@ class _FusedScatterCombine:
 
         ``post_norm``: ``(weight, eps, topk_weights)``. Required when the recipe
         enables ``post_expert_norm``.
+
+        ``routed_scale`` multiplies each token's routed sum before the shared
+        add (bf16 wire without ``post_norm`` only).
         """
         res = self.res
         shared_count = 0
@@ -303,6 +308,8 @@ class _FusedScatterCombine:
                     f"{self.config.hidden_dim}] on the combine device, got "
                     f"{tuple(shared_add.shape)} {shared_add.dtype}"
                 )
+        if (self._post_norm or quant_bits) and routed_scale != 1.0:
+            raise ValueError("routed_scale is applied only by the bf16-wire reduce")
         stream = fx.Stream(torch.cuda.current_stream())
         # Persistent GEMM2 synchronizes peers itself. Other compute paths need
         # the separate sync kernel; either boundary orders the following reduce.
@@ -315,11 +322,7 @@ class _FusedScatterCombine:
                 stream,
             )
         shared_ptr = 0 if shared_add is None else shared_add.data_ptr()
-        reduce = (
-            self._reduces[quant_bits, shared_count]
-            if shared_count <= 1
-            else self._reduce(quant_bits, shared_count)
-        )
+        reduce = self._reduce(quant_bits, shared_count, routed_scale)
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
             _run_compiled(

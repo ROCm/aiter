@@ -81,6 +81,7 @@ def build_gemm_a8w8_task(
     k_tail: Constexpr[bool] = False,
     fuse_quant_out: Constexpr[bool] = False,
     inline_task=False,
+    c_cache_modifier=0,
     lds_base=None,
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
@@ -269,7 +270,8 @@ def build_gemm_a8w8_task(
     # quant. acc_quant decides it once: tdm_c_out and the epilogue branch below
     # both test it.
     acc_quant = fuse_quant_out and wmma_n_rep % 2 == 0
-    acc_act_mul = fuse_act_mul and wmma_n_rep % 4 == 0
+    # Only LDS stores can hand the shared result to another XCC with SCOPE_DEV.
+    acc_act_mul = fuse_act_mul and not c_cache_modifier and wmma_n_rep % 4 == 0
     # After the input fence, stage C at the tail and reuse the head for flush.
     # The fused quant from the accumulators (and the accumulator SwiGLU one)
     # also hands its staged e4m3 and e8m0 bytes to a TDM store, so it uses the
@@ -319,6 +321,7 @@ def build_gemm_a8w8_task(
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
         + ("_ipf" if use_ipf else "")
+        + (f"_cp{c_cache_modifier}" if c_cache_modifier else "")
         + (f"_gateup_{activation}" if runtime_act else "")
         + (
             f"_silu{float(act_limit)!r}q".replace(".", "p").replace("+", "")
@@ -1428,6 +1431,18 @@ def build_gemm_a8w8_task(
                 _stage_c_tile()
                 c8 = fx.recast_iter(fx.Int8, arg_c)
                 lds_base_i32 = fx.Int32(_bidx(c_base_ptr))
+                if const_expr(c_cache_modifier):
+                    from aiter.ops.flydsl.kernels.buffer_ops import (
+                        buffer_store,
+                        create_buffer_resource_from_addr,
+                    )
+
+                    rsrc_c8 = create_buffer_resource_from_addr(
+                        fx.Int64(fx.ptrtoint(c8))
+                    )
+                    rsrc_s8 = create_buffer_resource_from_addr(
+                        fx.Int64(fx.ptrtoint(s8))
+                    )
                 TOT_G = tile_m * GN
                 G_STEP = block // 4
                 lane_cols, pair_stride = (8, 32) if gather_gu else (16, 8)
@@ -1466,16 +1481,34 @@ def build_gemm_a8w8_task(
                         c_off = (
                             row64 * ldc64 + blk_n64 // 2 + fx.Int64(blk * 32 + sub * 8)
                         )
-                        fx.ptr_store(
-                            fx.Vector(packed).bitcast(fx.Int8),
-                            fx.add_offset(c8, c_off),
-                        )
+                        if const_expr(c_cache_modifier):
+                            buffer_store(
+                                packed,
+                                rsrc_c8,
+                                fx.Int32(c_off),
+                                cache_modifier=c_cache_modifier,
+                                offset_is_bytes=True,
+                            )
+                        else:
+                            fx.ptr_store(
+                                fx.Vector(packed).bitcast(fx.Int8),
+                                fx.add_offset(c8, c_off),
+                            )
                         if sub == 0:
                             s_off = row64 * srow + blk_n64 // 64 + fx.Int64(blk)
-                            fx.ptr_store(
-                                Vec.from_elements([fx.Uint8(e8)], fx.Int8),
-                                fx.add_offset(s8, s_off),
-                            )
+                            if const_expr(c_cache_modifier):
+                                buffer_store(
+                                    fx.Int8(fx.Int32(e8)),
+                                    rsrc_s8,
+                                    fx.Int32(s_off),
+                                    cache_modifier=c_cache_modifier,
+                                    offset_is_bytes=True,
+                                )
+                            else:
+                                fx.ptr_store(
+                                    Vec.from_elements([fx.Uint8(e8)], fx.Int8),
+                                    fx.add_offset(s8, s_off),
+                                )
         elif const_expr(not fuse_quant_out):
             _stage_c_tile()
             c_off_rt = blk_m64 * ldc64 + blk_n64
@@ -1486,7 +1519,7 @@ def build_gemm_a8w8_task(
             C_TILE = (tile_m, C_LDS_ROW)
             gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
             atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(),
+                fx.rocdl.TensorStore(cache_modifier=c_cache_modifier),
                 gtC,
                 fx.make_layout(C_TILE, (C_LDS_ROW, 1)),
                 C_TILE,

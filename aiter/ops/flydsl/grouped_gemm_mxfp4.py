@@ -202,7 +202,14 @@ def flydsl_grouped_gemm_a8w4_masked(
         launch_gemm_a8w4_tdm,
         launch_gemm_a8w4_tdm_ep,
     )
+    from .mega_iod_locality import placed_tile
 
+    if placed_tile(w) is not None:
+        raise ValueError(
+            "MoE weights placed by moe_shuffle_weight_iod are readable only by "
+            "the MegaMoE megakernels and the S1F stage-1 GEMM, not by the "
+            "standalone grouped GEMM"
+        )
     if stream is None:
         stream = current_stream_arg()
     if isinstance(stream, torch.cuda.Stream):

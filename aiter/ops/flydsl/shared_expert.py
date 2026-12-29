@@ -17,7 +17,7 @@ from aiter.ops.flydsl.moe_common import (
 )
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 
-from .kernels.gemm_common_gfx1250 import shared_buffer_limit
+from .kernels.gemm_common_gfx1250 import shared_buffer_limit, shared_spec
 from .kernels.tensor_shim import current_stream_arg
 from .mxfp8_bpreshuffle_gemm_gfx1250 import prepare_shared_gate_up_gfx1250
 
@@ -27,15 +27,6 @@ _COMPACT_UP_TILE = (64, 64, 256, 4)
 _STANDALONE_TILE = (64, 128, 128, 3)
 # EP4 TPR64 favored a smaller down tile at four CTAs per CU.
 _DOWN_TILES = {**_GATE_UP_TILES, 4: (32, 32, 256, 3)}
-
-
-def _shared_spec(n, k, experts, tile, scale_rows):
-    """M is a runtime argument so different token counts share the same kernel."""
-    tm, tn, tk, buffers = tile
-    if scale_rows == 1 and k % tk:
-        tk = 128  # n32k4 scales cannot use the row-major K-tail load.
-    buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
-    return (n, k, tm, tn, tk, buffers, scale_rows, experts)
 
 
 @lru_cache(maxsize=16)
@@ -113,6 +104,7 @@ class SharedExperts:
                 raise ValueError(
                     f"shared tensor must be contiguous {dtype} {shape} on {x.device}"
                 )
+        self.scale_rows = (up_rows, down_rows)
         self.x, self.x_scale = x, x_scale
         self.w1, self.w1_scale = w1, w1_scale
         self.w2, self.w2_scale = w2, w2_scale
@@ -130,14 +122,14 @@ class SharedExperts:
         )
 
         self.down_specs = tuple(
-            (occ, _shared_spec(hidden, inter, experts, tile, down_rows))
+            (occ, shared_spec(hidden, inter, experts, tile, down_rows))
             for occ, tile in _DOWN_TILES.items()
         )
         self._up_specs = {
-            occ: _shared_spec(2 * inter, hidden, experts, tile, up_rows)
+            occ: shared_spec(2 * inter, hidden, experts, tile, up_rows)
             for occ, tile in _GATE_UP_TILES.items()
         }
-        self._compact_up_spec = _shared_spec(
+        self._compact_up_spec = shared_spec(
             2 * inter, hidden, experts, _COMPACT_UP_TILE, up_rows
         )
         self._compact_workers = experts * (2 * inter // _COMPACT_UP_TILE[1])

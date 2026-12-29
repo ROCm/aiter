@@ -388,12 +388,14 @@ def test_inline_shared_tile_guards(index, value, monkeypatch):
 
 def test_shared_buffer_bound_and_square_warps(monkeypatch):
     from aiter.ops.flydsl.kernels import shared_expert_gfx1250 as shared
-    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import shared_buffer_limit
-    from aiter.ops.flydsl.shared_expert import _shared_spec
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+        shared_buffer_limit,
+        shared_spec,
+    )
 
     assert shared_buffer_limit(256, 128, inline=False) == 2
     assert shared_buffer_limit(256, 128, inline=True) == 3
-    spec = _shared_spec(512, 256, 2, (128, 256, 256, 3), 32)
+    spec = shared_spec(512, 256, 2, (128, 256, 256, 3), 32)
     assert spec == (512, 256, 128, 256, 256, 2, 32, 2)
 
     def build(**kw):

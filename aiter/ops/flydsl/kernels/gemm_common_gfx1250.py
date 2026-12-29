@@ -22,6 +22,15 @@ def shared_buffer_limit(k: int, tile_k: int, *, inline: bool) -> int:
     return (k + tile_k - 1) // tile_k + int(inline)
 
 
+def shared_spec(n, k, experts, tile, scale_rows):
+    """M is a runtime argument so different token counts share the same kernel."""
+    tm, tn, tk, buffers = tile
+    if scale_rows == 1 and k % tk:
+        tk = 128  # n32k4 scales cannot use the row-major K-tail load.
+    buffers = min(buffers, shared_buffer_limit(k, tk, inline=True))
+    return (n, k, tm, tn, tk, buffers, scale_rows, experts)
+
+
 def get_flush_lds_size(num_waves: int) -> int:
     """Return scratch bytes for flush_lds_store, with a private dword per wave."""
     FLUSH_LANES = 5
@@ -442,6 +451,49 @@ def batched_situv2(pairs, *, consts, range_constexpr):
     return results
 
 
+def batched_situv2_gfx1250(pairs, *, consts, range_constexpr):
+    """Batched SiTUv2 on v_tanh_f32: 3 TRANS ops an element.
+
+        sigmoid(g) = 0.5 * (1 + tanh(g / 2))
+        beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta)
+
+    The 1 / beta multipliers come from situv2_consts() (its tanh multipliers
+    are -2 log2(e) / beta). All tanh arguments first, then all tanh, then the
+    products, so the TRANS unit runs back to back.
+
+    Args:
+        pairs: list of (gate, up) f32 value pairs.
+        consts: SituV2Consts from situv2_consts().
+        range_constexpr: the FlyDSL ``range_constexpr`` helper.
+
+    Returns:
+        list of activated f32 values, same length as *pairs*.
+    """
+    _one = fx.Float32(1.0)
+    _half = fx.Float32(0.5)
+    to_inv = fx.Float32(-1.0 / (2.0 * LOG2E))
+    inv_beta = consts.gate_tanh_mul * to_inv
+    inv_lin = consts.up_tanh_mul * to_inv
+    N = len(pairs)
+    args = []
+    for i in range_constexpr(N):
+        g, u = pairs[i]
+        args.append(g * _half)  # sigmoid(gate)
+        args.append(g * inv_beta)  # tanh(gate / beta)
+        args.append(u * inv_lin)  # tanh(up / linear_beta)
+    rocdl.sched_barrier(0)
+    th = []
+    for i in range_constexpr(3 * N):
+        th.append(fx.Float32(rocdl.tanh(T.f32, as_ir_value(args[i]))))
+    rocdl.sched_barrier(0)
+    results = []
+    for i in range_constexpr(N):
+        sig = _half * (_one + th[3 * i])
+        gate_act = consts.beta * th[3 * i + 1] * sig
+        results.append(gate_act * (consts.linear_beta * th[3 * i + 2]))
+    return results
+
+
 def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_constexpr):
     """Batched silu/swiglu with pipelined tanh for better TRANS utilisation.
 
@@ -594,6 +646,7 @@ __all__ = [
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
+    "batched_situv2_gfx1250",
     "cluster_dims_valid",
     "compute_kernel_k_pair",
     "fclamp_f32",

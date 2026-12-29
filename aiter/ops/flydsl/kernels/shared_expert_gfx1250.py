@@ -27,18 +27,10 @@ def shared_occupancy_for_routed(lds_bytes, kernel_attrs):
     return 1 if resident <= 1 else (2 if resident == 2 else 4)
 
 
-def build_shared_task(
-    spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
+def build_shared_projection(
+    spec, *, m_warp, n_warp, lds_base, gate_up, activation, c_cache_modifier=0
 ):
-    """Build the supplied (N,K,tile_m,tile_n,tile_k,nb,scale_rows,experts) spec.
-
-    Occupancy validates the LDS budget; it does not change the supplied tile.
-    All shared experts read the same local input in original token order.
-    The gate/up activation and MXFP8 quantization produce separate per-expert
-    activations. Down reads these activations and writes BF16.
-    Returns (task, block, name, layout, tiles_per_m_tile). Multiply the
-    last value by ceil(rows / tile_m) for the runtime task count.
-    """
+    """Build a single (expert, M tile, N tile) projection for either scheduler."""
     n, k, tm, tn, tk, nb, scale_rows, experts = spec
     if tm == tn:
         m_warp = n_warp = 2
@@ -78,34 +70,15 @@ def build_shared_task(
         fuse_act_mul=gate_up,
         activation=activation,
         inline_task=True,
+        c_cache_modifier=c_cache_modifier,
         lds_base=lds_base,
     )
-    lds_bytes = layout["arena"] + (256 if gate_up else 0)
-    if occupancy > gfx1250_lds_residency(lds_bytes):
-        raise ValueError("shared spec exceeds the routed occupancy LDS budget")
-    nt = n // tn
     width = n // 2 if gate_up else n
     output_bytes = 1 if gate_up else 2
 
-    @flyc.jit
-    def task(
-        arg_out: fx.Pointer,
-        arg_a: fx.Pointer,
-        arg_b: fx.Pointer,
-        arg_sa: fx.Pointer,
-        arg_sb: fx.Pointer,
-        arg_sc: fx.Pointer,
-        rows: fx.Int32,
-        columns: fx.Int32,
-        inner: fx.Int32,
-        task_id: fx.Int32,
-        swiglu_limit: fx.Float32 = float("inf"),
-    ):
-        mt = (rows + tm - 1) // tm
-        expert = (
-            fx.Int64(0) if const_expr(experts == 1) else fx.Int64(task_id // (mt * nt))
-        )
-        tile = task_id if const_expr(experts == 1) else task_id % (mt * nt)
+    def project(buffers, rows, columns, inner, expert, m_tile, n_tile, swiglu_limit):
+        arg_out, arg_a, arg_b, arg_sa, arg_sb, arg_sc = buffers
+        expert = fx.Int64(expert)
         row_count = fx.Int64(rows)
         out = fx.recast_iter(fx.Int8, arg_out) + expert * (
             row_count * width * output_bytes
@@ -133,12 +106,63 @@ def build_shared_task(
             inner,
             columns // 2 if gate_up else columns,
             sc,
-            tile // nt,
-            tile % nt,
+            m_tile,
+            n_tile,
             fx.Int32(0),
             swiglu_limit if gate_up else 0.0,
             0.0,
             0.0,
+        )
+
+    return project, block, name, layout
+
+
+def build_shared_task(
+    spec, *, m_warp, n_warp, lds_base, occupancy, gate_up=False, activation="silu"
+):
+    """Map a staged flat task ID to one shared projection tile."""
+    n, _, tm, tn, _, _, _, experts = spec
+    project, block, name, layout = build_shared_projection(
+        spec,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        lds_base=lds_base,
+        gate_up=gate_up,
+        activation=activation,
+    )
+    lds_bytes = layout["arena"] + (256 if gate_up else 0)
+    if occupancy > gfx1250_lds_residency(lds_bytes):
+        raise ValueError("shared spec exceeds the routed occupancy LDS budget")
+    nt = n // tn
+
+    @flyc.jit
+    def task(
+        arg_out: fx.Pointer,
+        arg_a: fx.Pointer,
+        arg_b: fx.Pointer,
+        arg_sa: fx.Pointer,
+        arg_sb: fx.Pointer,
+        arg_sc: fx.Pointer,
+        rows: fx.Int32,
+        columns: fx.Int32,
+        inner: fx.Int32,
+        task_id: fx.Int32,
+        swiglu_limit: fx.Float32 = float("inf"),
+    ):
+        mt = (rows + tm - 1) // tm
+        expert = (
+            fx.Int64(0) if const_expr(experts == 1) else fx.Int64(task_id // (mt * nt))
+        )
+        tile = task_id if const_expr(experts == 1) else task_id % (mt * nt)
+        project(
+            (arg_out, arg_a, arg_b, arg_sa, arg_sb, arg_sc),
+            rows,
+            columns,
+            inner,
+            expert,
+            tile // nt,
+            tile % nt,
+            swiglu_limit,
         )
 
     return task, block, f"shared_e{experts}_{name}", layout, experts * nt

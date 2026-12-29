@@ -1009,6 +1009,34 @@ def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
     assert MM.MegaMoEGfx1250.m_tile(moe) == 64
 
 
+@pytest.mark.parametrize("rows", [1, 32])
+def test_shared_checkpoint_packing_preserves_scale_groups(monkeypatch, rows):
+    from unittest.mock import patch
+
+    with patch.dict("os.environ"):
+        from op_tests.multigpu_tests import bench_mega_moe as bench
+
+    pipeline = object.__new__(bench.DeviceMoEPipeline)
+    pipeline.ct, pipeline.hdim, pipeline.dev = 1, 256, "cpu"
+    fp8 = torch.float8_e4m3fn
+    w1 = torch.randint(-8, 9, (1, 512, 256)).to(fp8)
+    w2 = torch.ones(1, 256, 256).to(fp8)
+    s1 = torch.randint(120, 128, (1, 512 // rows, 8), dtype=torch.uint8)
+    s2 = torch.ones(1, 256 // rows, 8, dtype=torch.uint8)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    shared = pipeline._pack_shared(torch.empty(1, 256), ((w1, s1), (w2, s2)))
+    assert shared.scale_rows == (rows, rows)
+    if rows == 32:
+        assert shared.w1_scale is s1 and shared.w2_scale is s2
+    else:
+        order = torch.arange(512).view(2, 256).t().flatten()
+        w1 = w1.index_select(1, order)
+        unpacked = shared.w1_scale.view(16, 2, 32, 4).transpose(1, 2).reshape_as(s1)
+        assert torch.equal(unpacked, s1.index_select(1, order))
+    expected = bench.shuffle_weight(w1, layout=(16, 16))
+    assert torch.equal(shared.w1.view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
     from unittest.mock import Mock, patch
 
@@ -1027,10 +1055,11 @@ def test_benchmark_prefetch_uses_forward_bound_for_uneven_ranks(monkeypatch):
     pipeline.shared_layers = [None]
     pipeline.combine_quant = "none"
     # EP4 capacity is 2048, but 515 tokens can select a different tile.
-    pipeline.recv_token_bound = sum((512, 1, 1, 1))
+    pipeline.fp8_shared = None
+    pipeline.recv_bound = sum((512, 1, 1, 1))
     pipeline._pipeline(x)
     pipeline.mega.prefetch_compact_plan.assert_called_once_with(
-        pipeline.routings[0][0], recv_token_bound=515
+        pipeline.routings[0][0], 515
     )
     assert pipeline.mega.call_args.kwargs["recv_token_bound"] == 515
 
@@ -1433,7 +1462,11 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
 
     def make_launcher(**kwargs):
         launch = make_stage1(**kwargs)
-        variants[launch] = (kwargs["iod_loc"], kwargs["shared_up"])
+        group = kwargs["loc_group"] if kwargs["grouped_layout"] else 0
+        variants[launch] = (
+            -group if kwargs["b_placed"] == 2 else group,
+            kwargs["shared_up"],
+        )
         return launch
 
     def compile_only(launch, *args):
@@ -1550,7 +1583,7 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
 
 
 @pytest.mark.parametrize("shape, device", [((1, 256), "cpu"), ((2, 256), "meta")])
-def test_prepare_shared_rejects_mismatched_input(shape, device):
+def test_validate_shared_rejects_mismatched_input(shape, device):
     from unittest.mock import Mock
 
     ep = object.__new__(transport._EpDispatcher)
@@ -1559,12 +1592,19 @@ def test_prepare_shared_rejects_mismatched_input(shape, device):
         x=torch.empty(shape, device=device), output=torch.empty(1, 2, 256)
     )
     with pytest.raises(ValueError, match="shared expert input"):
-        ep.prepare_shared(shared, torch.empty(2, 256))
+        ep.validate_shared(shared, torch.empty(2, 256))
     ep._combine.preload_shared.assert_not_called()
 
 
-@pytest.mark.parametrize("eligible", [True, False])
-def test_forward_runs_shared_experts_once(eligible):
+@pytest.mark.parametrize(
+    "eligible, activation",
+    [
+        (True, ActivationType.Swiglu),
+        (False, ActivationType.Swiglu),
+        (False, ActivationType.Situv2),
+    ],
+)
+def test_forward_runs_shared_experts_once(eligible, activation):
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
 
@@ -1576,6 +1616,9 @@ def test_forward_runs_shared_experts_once(eligible):
     scatter = Stage2ScatterContext(77, 16, 16384, 8192, 4, ids)
     target = NS(scatter=scatter, dispatch_context=scatter)
     ep = object.__new__(transport._EpDispatcher)
+    ep.slots = ep.compact = None
+    if activation == ActivationType.Situv2:
+        ep.slots = Mock()  # Routed SiTUv2 can use slots, shared SiTUv2 cannot.
     ep._combine = Mock(adds_shared=True)
     ep.dispatch, ep.prepare, ep.combine = Mock(), Mock(), Mock()
     ep._dispatch = Mock(spec=MM._CompactDispatch, fusion=Mock())
@@ -1586,7 +1629,7 @@ def test_forward_runs_shared_experts_once(eligible):
     mega._ep, mega._check_inputs, mega._compute = ep, Mock(), Mock()
     mega.situ_beta, mega.situ_linear_beta = 3.0, 5.0
     mega.recipe = NS(
-        compute=NS(activation=ActivationType.Swiglu, swiglu_limit=2.0),
+        compute=NS(activation=activation, swiglu_limit=2.0),
         post_expert_norm=False,
     )
     mega.forward(x, x, ids, w1=x, w2=x, w1_scale=x, w2_scale=x, shared_experts=shared)
@@ -1600,7 +1643,7 @@ def test_forward_runs_shared_experts_once(eligible):
     else:
         assert target.scatter.stage1_gemm1 is target.scatter.shared_gemm2 is None
         shared.forward.assert_called_once_with(
-            2.0, activation=ActivationType.Swiglu, situ_beta=3.0, situ_linear_beta=5.0
+            2.0, activation=activation, situ_beta=3.0, situ_linear_beta=5.0
         )
     assert ep.combine.call_args.kwargs["shared_add"] is shared.output
 
@@ -1672,7 +1715,7 @@ def test_shared_combine_preload_is_per_expert_count(monkeypatch):
         calls.append(counts)
         for count in counts:
             for bits in combine._tiles:
-                combine._reduces[bits, count] = object()
+                combine._reduces[bits, count, 1.0] = object()
 
     monkeypatch.setattr(combine, "_preload", preload)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -1710,7 +1753,9 @@ def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch,
     monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: 0)
     monkeypatch.setattr(mod, "_make_combine_fused_sync", lambda **kw: "sync")
-    monkeypatch.setattr(combine, "_make_reduce", lambda bits, count: (bits, count))
+    monkeypatch.setattr(
+        combine, "_make_reduce", lambda bits, count, scale=1.0: (bits, count, scale)
+    )
     calls = []
     monkeypatch.setattr(mod, "_run_compiled", lambda exe, *args: calls.append(exe))
     combine.build(
@@ -1721,7 +1766,7 @@ def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch,
             output=lambda n: None,
         )
     )
-    assert set(combine._reduces) == {(b, c) for b in (0, 8) for c in (0, 1)}
+    assert set(combine._reduces) == {(b, c, 1.0) for b in (0, 8) for c in (0, 1)}
     routing = NS(token_count=2)
     hidden = config.hidden_dim
     for shape, count in [
@@ -1732,8 +1777,13 @@ def test_shared_combine_selects_eager_reducers_and_validates_stacks(monkeypatch,
     ]:
         shared = None if shape is None else torch.empty(shape, dtype=torch.bfloat16)
         combine.finish(routing, bits, shared_add=shared)
-        assert calls[-2:] == ["sync", (bits, count)]
-    assert (bits, 2) in combine._reduces
+        assert calls[-2:] == ["sync", (bits, count, 1.0)]
+    assert (bits, 2, 1.0) in combine._reduces
+    if not bits:
+        combine.finish(routing, bits, shared_add=shared, routed_scale=2.0)
+        assert calls[-1] == (bits, 2, 2.0)
+        combine.finish(routing, bits, shared_add=shared)
+        assert calls[-1] == (bits, 2, 1.0)
     with pytest.raises(ValueError, match="shared_add"):
         combine.finish(
             routing,
