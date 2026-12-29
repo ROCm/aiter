@@ -8,6 +8,7 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.utils.l2norm import (
     l2norm_bwd,
     l2norm_fwd,
 )
+from op_tests.triton_tests.utils.kda_ref import l2norm_ref
 
 EPS = 1e-6
 
@@ -27,11 +28,6 @@ def make_input(layout: str, D: int, dtype: torch.dtype) -> torch.Tensor:
     return x
 
 
-def ref_l2norm(x: torch.Tensor) -> torch.Tensor:
-    x = x.float()
-    return x / torch.sqrt((x * x).sum(-1, keepdim=True) + EPS)
-
-
 LAYOUTS = ["contiguous", "column_slice", "expand", "slice_4d"]
 
 
@@ -47,7 +43,7 @@ def test_l2norm_fwd(layout: str, D: int, dtype: torch.dtype):
     expected_rstd = torch.rsqrt((x.float() ** 2).sum(-1) + EPS)
     torch.testing.assert_close(rstd, expected_rstd, atol=1e-5, rtol=1e-5)
     tol = 1e-5 if dtype == torch.float32 else 1e-2
-    torch.testing.assert_close(y.float(), ref_l2norm(x), atol=tol, rtol=tol)
+    torch.testing.assert_close(y.float(), l2norm_ref(x, EPS), atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("D", [64, 600])
@@ -64,6 +60,6 @@ def test_l2norm_bwd(layout: str, D: int):
     dx = l2norm_bwd(y_strided, rstd, dy, EPS)
 
     x_ref = x.detach().clone().requires_grad_(True)
-    ref_l2norm(x_ref).backward(dy)
+    l2norm_ref(x_ref, EPS).backward(dy)
     assert dx.shape == x.shape
     torch.testing.assert_close(dx, x_ref.grad, atol=1e-5, rtol=1e-5)
