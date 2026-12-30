@@ -95,7 +95,8 @@ DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
 def _dsv_recipe(config, *worlds) -> bool:
-    """The specialized protocols require the full 384 routed experts."""
+    """The EP4/EP8 specialized protocols require 384 routed experts
+    (EP16 also admits 400 in _dsv_stream)."""
     return (
         config.world_size in worlds
         and config.geometry.experts == 384
@@ -141,8 +142,10 @@ def _dsv_ep4(config) -> bool:
 
 
 def _dsv_stream(config) -> bool:
-    """DSV4.1 Flash at EP8 / EP16."""
-    return _dsv_recipe(config, 8, 16)
+    """DSV4.1 Flash at EP8 / EP16 (including EP16 EPLB 400-expert layout)."""
+    if config.world_size == 16 and config.geometry.experts in (384, 400):
+        return _dsv_stream_compatible(config)
+    return _dsv_recipe(config, 8)
 
 
 def _dsv_24_local(config) -> bool:
@@ -483,10 +486,15 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
                 # through L2 and split W2 into 20 columns on both layouts.
                 tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
         else:
-            # EP16: stream the weights on small steps. The placed W2
-            # layout also serves 256x256 (b_placed=2).
-            if placed:
-                tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
+            # EP16: split W2 into 20 columns (480/500 units at 1 m-tile/expert
+            # over 512 CTAs) on both plain and placed layouts, disable
+            # speculative W1 prefetch, and stream weights on small steps.
+            tile.update(
+                tile_n2=256,
+                tile_k2=256,
+                num_buffers2=3,
+                prefetch_min_tok=1 << 30,
+            )
             if tile["tile_m"] == 32:
                 tile["weight_th"] = (1, 1)
     return tile
@@ -567,9 +575,28 @@ def _compact_tiles(config):
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
     if config.world_size == 16 and _dsv_stream(config):
-        # At 384/512 the large STREAM tile wins for uniform and Zipf(1).
-        # The placed reader below skips the incompatible small tile.
-        rows = ((256, *rows[0][1:]), *rows[1:])
+        # The previous 256-token switch applied to the old tile_k=128 small
+        # tile. Two-CTA M64 STREAM serves up to 384 tokens/rank past slots' cap
+        # (129..384 plain, 193..384 placed; skipped when AITER_EP16_RANK_LOAD
+        # extends placed slots to 384); past 384 the M128 STREAM tile wins.
+        ep16_m64 = (
+            384,
+            {
+                "tile_m": 64,
+                "tile_n": 256,
+                "tile_k": 256,
+                "num_buffers": 3,
+                "tile_n2": 256,
+                "tile_k2": 256,
+                "num_buffers2": 3,
+                "producers": 64,
+                "rbk": 1,
+                "gm1": 2,
+                "gm2": 2,
+            },
+            2,
+        )
+        rows = (ep16_m64, *rows[1:])
     if shape in COMPACT_LARGE_ONLY or (*shape, config.world_size) in COMPACT_LARGE_ONLY:
         rows = tuple(r for r in rows if r[0] is None)
     small = COMPACT_SMALL_ROWS_MAX.get(
@@ -708,8 +735,9 @@ def slots_variants(config) -> list:
         # Split M64 at 48 rows/expert (SLOTS_WEIGHT_TDM_TOKENS, 384).
         steps = ((8, 16), (20, 32), (48, 64), (None, 64))
     if placed and config.world_size == 16 and _dsv_stream(config):
-        # 24 rows/expert = 96 tokens/rank. Default to the 192-token cap:
-        # at 256, Zipf(1) already favours compact over fixed slots.
+        # 24 rows/expert = 96 tokens/rank (384 experts) or 100 (400 experts).
+        # Default to the 192-token cap: at 256, Zipf(1) already favours
+        # compact over fixed slots.
         steps = ((24, 32), (None, 64))
     out, lo = [], -1
     if steps:
@@ -868,6 +896,17 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
+        if config.world_size == 16 and dsv_stream:
+            out[-1][2].update(
+                producers=64,
+                rbk=2,
+                gm1=8,
+                gm2=8,
+                half_gemm=True,
+            )
+    if config.world_size == 16 and dsv_stream:
+        for _, _, tile, _ in out:
+            tile["reduce_items"] = 1
     if ep4 or ep8:
         layout = "iod" if placed else "plain"
         for _, _, tile, ctas in out:
@@ -893,7 +932,12 @@ def compact_variants(config) -> list:
                 out[-1] = (lo, min(hi, cut), direct, ctas)
                 if hi > cut:
                     out.append((cut, hi, tile, ctas))
-    elif dsv_stream and out and os.environ.get("AITER_EP16_EPLB") == "1":
+    elif (
+        dsv_stream
+        and out
+        and os.environ.get("AITER_EP16_EPLB") == "1"
+        and not (placed and config.experts_per_rank % 2)
+    ):
         # Separate control generations for the two protocols. Only a long
         # M128 STREAM step can amortize the copy of a complete expert.
         lo, hi, tile, ctas = out[-1]

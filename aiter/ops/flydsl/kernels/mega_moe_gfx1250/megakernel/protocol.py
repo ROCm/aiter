@@ -70,7 +70,7 @@ XQ_PAR = 256
 #: IOD-placed weights (LOC): domain 1's GEMM2 head, past domain 0's
 #: (CTL_QHEAD), + 32 * parity.
 CTL_QHEAD1 = CTL_QHEAD + 512
-# EP4: parity-separated producer votes in the gap before CTL_ERR.
+# EP4_RING / HALF: parity-separated producer votes in the gap before CTL_ERR.
 CTL_SENT = 4736
 # Replicated system-scope tags in the 64 KiB gap before src_off(96):
 # [0,32768) holds the two slots counter planes, or compact's X1.
@@ -414,14 +414,14 @@ def start(kc):
                     cache_modifier=SCOPE_DEV,
                 )
         if const_expr(STREAM):
-            if const_expr(kc.EP4_RING):  # noqa: SIM102 - preserve DSL staging
-                if lane == fx.Int32(0):
-                    buffer_store(
-                        fx.Int32(0),
-                        rsrc_ctl,
-                        fx.Int32(CTL_SENT) + other * fx.Int32(32),
-                        cache_modifier=SCOPE_DEV,
-                    )
+            if const_expr(kc.EP4_RING or kc.HALF):
+                buffer_store(
+                    fx.Int32(0),
+                    rsrc_ctl,
+                    fx.Int32(CTL_SENT) + other * fx.Int32(32),
+                    mask=lane == fx.Int32(0),
+                    cache_modifier=SCOPE_DEV,
+                )
             if lane < fx.Int32(2):
                 buffer_store(
                     fx.Int32(0),
@@ -879,8 +879,8 @@ def gemm_queue(kc, n_mt):
             count = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_rows + p)))
             slot_ends.append((end << fx.Int32(16)) | count)
     if const_expr(HALF):
-        # Invariant packed endpoints per lane (4 chunks for EP4 including the
-        # helper at 96; 2 chunks for EP8 EPR=48). No plan location changes
+        # Invariant packed endpoints per lane (1/2/4 chunks for EP16/EP8/EP4,
+        # including any helper at EPR). No plan location changes
         # while a CTA executes the queue.
         half_ch = max(EPR_CH, (EPR + int(SPLIT) + WAVE - 1) // WAVE)
         ends = []
@@ -997,7 +997,9 @@ def gemm_queue(kc, n_mt):
                     passed = (e_j < fx.Int32(EPR)) & ((ends[j] >> fx.Int32(8)) <= i)
                     e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
                 e_ = _uniform(e_)
-                if const_expr(half_ch == 2):
+                if const_expr(half_ch == 1):
+                    packed = ends[0]
+                elif const_expr(half_ch == 2):
                     packed = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
                 else:
                     low = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
@@ -1009,7 +1011,9 @@ def gemm_queue(kc, n_mt):
                     passed = (e_j < fx.Int32(EPR)) & ((ends[j] >> fx.Int32(8)) <= i)
                     e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
                 e_ = _uniform(e_)
-                if const_expr(half_ch == 2):
+                if const_expr(half_ch == 1):
+                    packed = ends[0]
+                elif const_expr(half_ch == 2):
                     packed = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
                 else:
                     low = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
@@ -1550,7 +1554,7 @@ def gemm_queue(kc, n_mt):
         n_items = n_items + fx.Int32(1)
         if const_expr(CERTIFY):  # noqa: SIM102 - preserve DSL staging
             # One opportunistic read, never a global spin. A wave can drop
-            # the per-item dispatch polls only if ALL four source ranks have
+            # the per-item dispatch polls only if all npes source ranks have
             # retired this generation's wire and rowmap stores. Otherwise
             # it keeps the original per-tile protocol. G1_READY and the
             # independent in-flight expert copy remain mandatory.
