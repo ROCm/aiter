@@ -662,17 +662,23 @@ _sol_tilt_stack_kernel_repr = make_kernel_repr("_sol_tilt_stack_kernel", ["BLOCK
 
 @triton.jit(repr=_sol_tilt_stack_kernel_repr)
 def _sol_tilt_stack_kernel(
-    plane0_ptr, planes_ptr, out_ptr, size, width, BLOCK: tl.constexpr
+    plane0_ptr, planes_ptr, out_ptr, size, width, rows, tail, BLOCK: tl.constexpr
 ):
-    """Row p of out_ptr's (1 + rank, width) gets plane0 for p = 0, else plane p - 1 of planes.
+    """Row p of out_ptr's (rows, width) gets plane0 for p = 0, else plane p - 1 of planes.
 
-    Each plane holds `size` elements of out_ptr's dtype; the rest of the row is left as it is.
+    Each plane holds `size` elements of out_ptr's dtype and the rest of its row is zeroed.
+    Program row `rows` zeroes the `tail` elements after the last row.
     """
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     p = tl.program_id(1)
-    live = i < size
-    if p == 0:
-        x = tl.load(plane0_ptr + i, mask=live)
+    out = out_ptr + p.to(tl.int64) * width
+    zero = tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty)
+    if p == rows:
+        tl.store(out + i, zero, mask=i < tail)
     else:
-        x = tl.load(planes_ptr + (p - 1).to(tl.int64) * size + i, mask=live)
-    tl.store(out_ptr + p.to(tl.int64) * width + i, x, mask=live)
+        live = i < size
+        if p == 0:
+            x = tl.load(plane0_ptr + i, mask=live)
+        else:
+            x = tl.load(planes_ptr + (p - 1).to(tl.int64) * size + i, mask=live)
+        tl.store(out + i, tl.where(live, x, zero), mask=i < width)

@@ -33,6 +33,7 @@ from aiter.ops.flydsl.kernels.conv.conv3d_implicit_gfx1250 import (
     compile_conv3d_implicit_gfx1250,
     make_conv3d_implicit_param_gfx1250,
 )
+from aiter.ops.flydsl.kernels.tensor_shim import _current_device
 
 # Heuristic ladder (tile_m, tile_n, m_warp, n_warp, block_rows).
 _TILE_LADDER = (
@@ -282,11 +283,16 @@ def _dispatch(exe, *args, stream=None):
     if env.compile.compile_only:
         exe.compile(*args, stream=stream)
         return
-    cf = getattr(exe, "_cf", None)
-    if cf is None:
-        exe._cf = exe.compile(*args, stream=stream)
-        return
-    cf(*args, *getattr(exe, "extra_args", ()), _as_stream(stream))
+    # The output's GPU need not be the current one, and a JIT's function launches
+    # only on the GPU it was built on.
+    with torch.cuda.device(args[0].device):
+        device = _current_device()
+        kept = exe.__dict__.setdefault("_cf_by_device", {})
+        cf = kept.get(device)
+        if cf is None:
+            kept[device] = exe.compile(*args, stream=stream)
+            return
+        cf(*args, *getattr(exe, "extra_args", ()), _as_stream(stream))
 
 
 def run_conv3d_gfx1250(
@@ -561,7 +567,7 @@ def run_conv3d_gfx1250(
         patch=use_patch,
     )
     exe = compile_conv3d_implicit_gfx1250(param)
-    launch_stream = torch.cuda.current_stream() if stream is None else stream
+    launch_stream = torch.cuda.current_stream(x.device) if stream is None else stream
     _dispatch(exe, y, x_ndhwc, w_packed, bias_kernel, stream=launch_stream)
 
     if sk > 1:
