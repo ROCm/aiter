@@ -18,14 +18,14 @@ from dataclasses import dataclass, field, replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import kernel_swiglu_limit
 
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
-from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.flydsl import _a16w4_w1_layout_unsupported, _can_reroute_mxfp4_to_flydsl
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
 from .metadata import MOEMetadata
@@ -300,18 +300,35 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     )
     if not (is_situv2 or is_swiglu_rerouted):
         return None
+    arch = get_gfx_runtime()
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    layout_why = (
+        _a16w4_w1_layout_unsupported(
+            c.activation,
+            c.gate_mode,
+            getattr(w1, "gate_up_interleave", None),
+            getattr(c["w1_scale"], "gate_up_interleave", None),
+        )
+        if is_situv2
+        else None
+    )
     for bad, why in (
         (
-            get_gfx() not in ("gfx942", "gfx950"),
-            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={get_gfx()!r})",
+            arch not in ("gfx942", "gfx950"),
+            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
         ),
-        (c["bias1"] is not None or c["bias2"] is not None, "per-expert bias"),
+        # The largest biased SwiGLU default tile exceeds gfx942's LDS.
+        (
+            (arch != "gfx950" or is_situv2 or c.gate_mode != GateMode.SEPARATED)
+            and (c["bias1"] is not None or c["bias2"] is not None),
+            "per-expert bias",
+        ),
         (c["expert_mask"] is not None, "expert-parallel masking"),
         (
             not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),
             "non-preshuffled / non-g1u1 weights or doweight_stage1=True",
         ),
+        (layout_why is not None, layout_why),
     ):
         if bad:
             return why
