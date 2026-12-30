@@ -24,9 +24,23 @@ _REGISTER_TILES = {
 
 
 def gfx942_varlen_tiles(
-    dtype, d, dv, max_q, max_k, causal, dropout, allow_register, num_heads, uneven_q
+    dtype,
+    d,
+    dv,
+    max_q,
+    max_k,
+    causal,
+    dropout,
+    allow_register,
+    num_heads,
+    uneven_q,
+    batch_invariant=False,
 ):
     """Return tile shape, register steps, grid order and buffer eligibility."""
+    if batch_invariant:
+        # Even a short request can share a batch with a long prefill. Keep
+        # the MFMA shape and KV reduction order independent of both maxima.
+        return (128, 64, 4), (128, 64), False, True
     tile = _REGISTER_TILES.get((d, dv))
     vit_d80 = dtype == torch.bfloat16 and d == dv == 80 and not causal
     if vit_d80:
@@ -330,6 +344,7 @@ class RegisterPipelineGfx942(_VarlenPipeline):
 
     def _configure(self, bn, kv_load):
         self.buffer = kv_load == "buffer"
+        self.wide = kv_load == "global64"
         if self.buffer:
             assert self.steps and self.elem.width == 16
         if not self.steps:
@@ -425,6 +440,10 @@ class RegisterPipelineGfx942(_VarlenPipeline):
             return buf_copy_load(base, index, self.elem, width)
         last = self.kv_len - 1
         key = fx.Int32((row < last).select(row, last))
+        if self.wide:
+            return self.gload(
+                base, head + fx.Int64(key) * fx.Int64(stride) + fx.Int64(col), width
+            )
         return self.gload(base, head + fx.Int64(key * stride + col), width)
 
     def column(self, o, n):

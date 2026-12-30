@@ -638,10 +638,10 @@ def _legacy_e2e(tuner, info, call):
     has no kernel for, weights other than bf16 unquantized or fp8 fnuz with a quant
     type it plans, g1u0 (its gate-up check), a config its plan rejects for the key's
     quant type, per-1x128 Swiglu off the prefill pipeline; the decode configs over 256
-    tokens, or with `model_dim` not a multiple of 256 or `inter_dim` of 64 (their
-    split-K and batch-1 asserts)), and `QuantType.No` keys with weights other than bf16
-    (the tuner times bf16 weights whatever the key's; dispatch raises on the row's
-    weight dtype)."""
+    tokens, or with `model_dim` not a multiple of 256 or `inter_dim` of 64, 32 for bf16
+    weights (their split-K and batch-1 asserts)), and `QuantType.No` keys with weights
+    other than bf16 (the tuner times bf16 weights whatever the key's; dispatch raises on
+    the row's weight dtype)."""
     import dataclasses
 
     import torch
@@ -695,7 +695,7 @@ def _legacy_e2e(tuner, info, call):
         if not config.use_prefill and (
             not 1 <= token <= 256
             or model_dim % 256
-            or inter_dim % 64
+            or inter_dim % (32 if bf16 else 64)
             or (q_type == QuantType.per_1x128 and act == ActivationType.Swiglu)
         ):
             continue
@@ -918,6 +918,10 @@ def known_difference(family, info, raised):
             and _ck_activation_unmapped(info)
         ):
             return Known(f"legacy raises: CK maps no {_activation(info)} (todo 5.46)")
+        if isinstance(raised, ValueError) and "gate/up-interleaved preshuffled w1" in (
+            str(raised)
+        ):
+            return Known("legacy raises: fp8 activations with separated gate/up")
         return None
     if gfx == "gfx1201":
         return Known("gfx1201: no v2 path (todo 1b.2)")

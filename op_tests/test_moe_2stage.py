@@ -24,7 +24,9 @@ from aiter.fused_moe import (
     AsmMoeMode,
     _can_reroute_mxfp4_to_flydsl,
     _flydsl_route_output_nbytes,
+    _flydsl_stage1_wrapper,
     _is_flydsl_stage2,
+    _opus_a8w4_stage1_wrapper,
     _stage2_runtime_uses_route_reduce,
     ck_moe_stage1,
     cktile_moe_stage1,
@@ -1753,6 +1755,21 @@ def _iter_legacy_cases():
             **over,
         )
 
+    def _situv2_mode_mismatch(act_type, quant_type, aq_dtype, wq_dtype):
+        # As in _iter_csv_cases: fused_moe picks SiTUv2's q_dtype_a from the
+        # runtime mode, so a case prepared for another mode would not run as built.
+        if act_type != aiter.ActivationType.Situv2:
+            return False
+        expected = _runtime_situv2_mxfp4_q_dtype_a(quant_type, wq_dtype)
+        if expected is None or expected == aq_dtype:
+            return False
+        aiter.logger.info(
+            "skip SiTUv2 q_dtype_a=%s: current SiTUv2 MXFP4 runtime mode expects %s",
+            aq_dtype,
+            expected,
+        )
+        return True
+
     for (
         dtype,
         (quant_type, aq_dtype, wq_dtype),
@@ -1802,6 +1819,8 @@ def _iter_legacy_cases():
                 (192, 128)
             ]:
                 for act_type in args.act:
+                    if _situv2_mode_mismatch(act_type, *triple):
+                        continue
                     for m in args.tokenNum:
                         yield _kw(
                             dtype,
@@ -1827,6 +1846,8 @@ def _iter_legacy_cases():
             ):
                 for act_type in args.act:
                     if act_type == aiter.ActivationType.Relu2:
+                        continue
+                    if _situv2_mode_mismatch(act_type, *triple):
                         continue
                     for m in args.tokenNum:
                         yield (
@@ -3649,7 +3670,12 @@ def test_swiglu_mxfp4_nonsplit_nobias_dispatch():
     model_dim, inter_dim, E, topk = 6144, 1536, 129, 5
     for gate_up_layout in (True, False):
         for token in (128, 255, 256, 257, 512):
-            runtime_aq_dtype = dtypes.fp8 if token >= 256 else dtypes.bf16
+            # fused_moe picks fp8 activations from 256 tokens for gate/up
+            # interleaved, bf16 for w1 tagged separated (resolve_activation_dtype);
+            # no kernel reads separated w1 with fp8 activations on gfx950.
+            runtime_aq_dtype = (
+                dtypes.fp8 if token >= 256 and gate_up_layout else dtypes.bf16
+            )
             metadata = get_2stage_cfgs(
                 get_padded_M(token),
                 model_dim,
@@ -3773,6 +3799,88 @@ def test_swiglu_mxfp4_untagged_layout_dispatch():
         )
     aiter.logger.info(
         "moe_2stage: SwiGLU MXFP4 untagged-layout dispatch regression test passed"
+    )
+
+
+def test_fp8_activation_separated_layout_dispatch():
+    """MXFP8 activations into MXFP4 (a8w4) or MXFP8 weights preshuffled with the
+    standard gate/up layout (w1.gate_up_interleave=False) have no kernel on gfx950:
+    FlyDSL's fp8-activation stage-1 kernels read the gate/up-interleaved preshuffle
+    only, and returned garbage for these weights (cosine 0.005 against the reference
+    at Qwen3-30B-A3B's TP2 shapes, both weight formats), and CK has no instance for
+    them. Dispatch raises ValueError for them, also where a tuned row names a FlyDSL
+    "_gui" or an Opus a8w4 stage 1, which read interleaved gate/up only too.
+    Interleaved weights keep those kernels, and on a GPU match the reference."""
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip fp8-activation separated-layout dispatch test on %s",
+            get_gfx_runtime(),
+        )
+        return
+    # Qwen3-30B-A3B's TP2 MoE has no tuned rows; Kimi-K2's (MXFP4) and GLM-5's (MXFP8)
+    # have tuned "_gui" rows (model_configs/), which carry no gate_mode, and the
+    # (7168, 384, 384, 6) MXFP4 shape tuned Opus rows at 1024 tokens (256 CUs).
+    cases = (
+        (dtypes.fp4x2, (2048, 384, 128, 8)),
+        (dtypes.fp4x2, (7168, 256, 384, 8)),
+        (dtypes.fp4x2, (7168, 384, 384, 6)),
+        (dtypes.fp8, (2048, 384, 128, 8)),
+        (dtypes.fp8, (6144, 512, 257, 9)),
+    )
+    for (q_dtype_w, (model_dim, inter_dim, E, topk)), token in itertools.product(
+        cases, (64, 1024, 8192)
+    ):
+        args = (
+            get_padded_M(token),
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            torch.bfloat16,
+            dtypes.fp8,
+            q_dtype_w,
+            aiter.QuantType.per_1x32,
+            True,
+            aiter.ActivationType.Silu,
+            False,
+            0,
+            0,
+            True,
+        )
+        case = f"{q_dtype_w=} {model_dim=} {inter_dim=} {token=}"
+        metadata = get_2stage_cfgs(
+            *args, GateMode.INTERLEAVE.value, gate_up_interleave=True
+        )
+        stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
+        assert stage1_func in (
+            _flydsl_stage1_wrapper,
+            _opus_a8w4_stage1_wrapper,
+        ), f"{case}: interleaved gate/up must keep its kernel, got {metadata.stage1!r}"
+        try:
+            get_2stage_cfgs(*args, GateMode.SEPARATED.value, gate_up_interleave=False)
+            raise AssertionError(f"{case}: separated gate/up must raise ValueError")
+        except ValueError as e:
+            assert "gate/up-interleaved preshuffled w1" in str(e), f"{case}: {e}"
+    if not torch.cuda.is_available():
+        aiter.logger.info("skip the fp8-activation interleaved accuracy cases: no GPU")
+        return
+    for q_dtype_w, (model_dim, inter_dim, E, topk) in cases:
+        test_fmoe(
+            torch.bfloat16,
+            1024,
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            aiter.ActivationType.Silu,
+            GateMode.INTERLEAVE.value,
+            aiter.QuantType.per_1x32,
+            dtypes.fp8,
+            q_dtype_w,
+            use_g1u1=True,
+        )
+    aiter.logger.info(
+        "moe_2stage: fp8-activation separated-layout dispatch regression test passed"
     )
 
 
@@ -4130,6 +4238,44 @@ def test_plain_fp8_swiglu_limit(quant_type, token, swiglu_limit):
     return ret
 
 
+def test_static_per_tensor_fp8_num_local_tokens(token=128, valid=77):
+    model_dim, _, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
+    w = _plain_fp8_limit_weights(aiter.QuantType.per_Tensor)
+    hidden = torch.randn(token, model_dim, dtype=dtypes.bf16)
+    routes = torch.randint(experts, (token, 1)) + torch.arange(topk)
+    routes = (routes % experts).to(dtypes.i32)
+    # One weighted route per token: the valid rows can be compared bitwise.
+    weights = torch.eye(1, topk, dtype=dtypes.fp32).repeat(token, 1)
+
+    def valid_rows(padding, **kwargs):
+        hidden[valid:] = padding
+        return fused_moe(
+            hidden,
+            w["w1_sh"],
+            w["w2_sh"],
+            weights,
+            routes,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_Tensor,
+            w1_scale=w["w1_scale"],
+            w2_scale=w["w2_scale"],
+            **kwargs,
+        )[:valid]
+
+    count = torch.tensor([valid], dtype=dtypes.i32)
+    scales = {"a1_scale": torch.tensor([0.02]), "a2_scale": torch.tensor([0.3])}
+    expected = valid_rows(0.0, **scales)
+    actual = valid_rows(float("nan"), num_local_tokens=count, **scales)
+    assert expected.any() and torch.equal(actual, expected)
+    # The stage-1 output is quantized too, so both scales have to be static.
+    for partial in ({}, {"a1_scale": scales["a1_scale"]}):
+        try:
+            valid_rows(float("nan"), num_local_tokens=count, **partial)
+        except NotImplementedError:
+            continue
+        raise AssertionError("a dynamic scale must not accept num_local_tokens")
+
+
 def test_plain_fp8_swiglu_limit_dispatch():
     model_dim, inter_dim, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
     fused_moe_mod = sys.modules["aiter.fused_moe"]
@@ -4262,6 +4408,7 @@ def run_plain_fp8_limit_cases():
         )
         return
     test_plain_fp8_swiglu_limit_dispatch()
+    test_static_per_tensor_fp8_num_local_tokens()
     # 64+ tokens select ASM 1-stage for per_Token without a limit.
     rows = [
         test_plain_fp8_swiglu_limit(q, token, limit)
@@ -4445,6 +4592,7 @@ else:
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
+    test_fp8_activation_separated_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
     test_padded_stage1_regression()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.

@@ -37,7 +37,7 @@ from dataclasses import dataclass
 
 import torch
 
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, get_num_xcds
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from . import quant as q
@@ -451,6 +451,7 @@ def flydsl_mxfp6_moe(
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
     if config is None:
+        num_xcds = get_num_xcds(device_index=x.device.index)
         config = default_config(
             tokens=T,
             topk=K,
@@ -463,6 +464,7 @@ def flydsl_mxfp6_moe(
             w1_bytes=weights.w1_bytes,
             w2_bytes=weights.w2_bytes,
             cu_num=get_cu_num(),
+            num_xcds=num_xcds,
         )
     elif (
         config.stage1.route_m != config.route_m

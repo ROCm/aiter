@@ -109,6 +109,14 @@ _LAZY_IMPORTS = {
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
+    "flydsl_muse_post_expert_combine": (
+        ".muse_post_expert_combine",
+        "flydsl_muse_post_expert_combine",
+    ),
+    "flydsl_muse_residual_gate_rmsnorm": (
+        ".muse_residual_gate",
+        "flydsl_muse_residual_gate_rmsnorm",
+    ),
     "Mxfp6MoeConfig": (".mxfp6_moe.policy", "Mxfp6MoeConfig"),
     "Mxfp6MoeWeights": (".mxfp6_moe.op", "Mxfp6MoeWeights"),
     "Mxfp6StageConfig": (".mxfp6_moe.policy", "Mxfp6StageConfig"),
@@ -353,6 +361,8 @@ __all__ = [
     "flydsl_mla_reduce_v1",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
+    "flydsl_muse_post_expert_combine",
+    "flydsl_muse_residual_gate_rmsnorm",
     "flydsl_mxfp6_moe",
     "flydsl_pa_mqa_logits_fp4",
     "flydsl_pa_mqa_logits_fp4_prefill",
