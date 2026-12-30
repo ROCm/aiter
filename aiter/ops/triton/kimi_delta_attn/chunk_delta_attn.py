@@ -39,11 +39,15 @@ import itertools
 import torch
 
 from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_delta_attn_fwd
+from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda_onepass import (
+    onepass_repeats,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
 
 
+@onepass_repeats
 def chunk_kimi_delta_attn(
     q: torch.Tensor,
     k: torch.Tensor,

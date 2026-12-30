@@ -103,6 +103,48 @@ def _launch(args, heads, kind):
     stream = torch.cuda.current_stream().cuda_stream
     if error := getattr(load(), f"{name}_launch")(ctypes.byref(args), heads, stream):
         raise RuntimeError(f"{name}: HIP error {error}")
+    return name, args, heads
+
+
+# Address in a launch -> name in ``repeatable``, if it is another one
+_NAMES = {
+    "a_log": "A_log",
+    "w": "norm_weight",
+    "gate": "out_gate",
+    "fin": "out",
+    "state": "state_cache",
+    "slot": "state_indices",
+    "has": "has_initial_state",
+    "ck_state": "checkpoint_state",
+    "ck_off": "checkpoint_offsets",
+    "ck_rows": "checkpoint_state_indices",
+}
+
+
+def repeatable(launches, address):
+    """What ``repeat`` needs to do these launches again with other addresses. None if they
+    used an address that is not in ``address``, a dict by name."""
+    steps = []
+    for name, args, heads in launches:
+        names = _NAMES | {"out": "raw"} if type(args) is ChainArgs else _NAMES
+        fields = [f for f, kind in args._fields_ if kind is _vp and getattr(args, f)]
+        fields = [(f, names.get(f, f)) for f in fields]
+        if any(address.get(source) != getattr(args, f) for f, source in fields):
+            return None
+        launch = getattr(load(), f"{name}_launch")
+        steps.append((name, launch, type(args), bytes(args), fields, heads))
+    return steps
+
+
+def repeat(steps, address):
+    """The launches of ``repeatable`` with the addresses of another call."""
+    stream = torch.cuda.current_stream().cuda_stream
+    for name, launch, kind, data, fields, heads in steps:
+        args = kind.from_buffer_copy(data)
+        for field, source in fields:
+            setattr(args, field, address[source])
+        if error := launch(ctypes.byref(args), heads, stream):
+            raise RuntimeError(f"{name}: HIP error {error}")
 
 
 def _ptr(*tensors):
@@ -134,7 +176,7 @@ def onepass_chain(
     args = ChainArgs(
         *ptr, scale, lower_bound, pitch, ckpt, plan, *states, *last, norm_eps
     )
-    _launch(args, heads, kind)
+    return _launch(args, heads, kind)
 
 
 def onepass_scan(
@@ -149,7 +191,7 @@ def onepass_scan(
     pick = [q for q in range(plan.seqs) if plan.span[q] >> 16 > 1] if kind else []
     args = ScanArgs(*ptr, *strides, heads, ckpt, plan, len(pick))
     args.pick[: len(pick)] = pick
-    _launch(args, heads, kind)
+    return _launch(args, heads, kind)
 
 
 def onepass_output(
@@ -160,4 +202,4 @@ def onepass_output(
     are whole, the bins need not be those of the chain."""
     ptr = _ptr(raw, start, out_gate, norm_weight, out)
     pitch = out_gate.stride(1) * 2
-    _launch(OutputArgs(*ptr, norm_eps, pitch, split, plan), heads, kind)
+    return _launch(OutputArgs(*ptr, norm_eps, pitch, split, plan), heads, kind)

@@ -21,13 +21,16 @@ Opt-in: the comma-separated list in ``VLLM_K31_HIP_KERNELS`` has to hold ``kda_p
 """
 
 import bisect
+import ctypes
 import functools
 import itertools
+import logging
 import math
 import os
 
 import torch
 
+from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_fwd, flash_kda
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import _workspace
 from aiter.ops.triton.utils.device_info import get_num_sms
 from aiter.ops.triton.utils.logger import AiterTritonLogger
@@ -285,8 +288,8 @@ def _parts(plan, H):
     return max(most, 1).bit_length() - 1
 
 
-def _scratch(plan, H, kind, ckpt, device, scope):
-    """Raw outputs, maps of the segments and checkpoints, and start states."""
+def _scratch_sizes(plan, H, kind, ckpt):
+    """Bytes for raw outputs, maps of the segments and checkpoints, and start states."""
     hip = _hip()
     segs = 0 if kind in ("whole", "short") else plan.bins + plan.seqs - 1
     sizes = (
@@ -294,8 +297,11 @@ def _scratch(plan, H, kind, ckpt, device, scope):
         (segs + (plan.seqs * ckpt if segs else 0)) * hip.RECORD_BYTES,
         segs * hip.START_BYTES,
     )
-    sizes = [n * H for n in sizes]
-    return _workspace("onepass", (sum(sizes),), torch.uint8, device, scope).split(sizes)
+    return [n * H for n in sizes]
+
+
+def _scratch(sizes, device, scope):
+    return _workspace("onepass", (sum(sizes),), torch.uint8, device, scope)
 
 
 def onepass_fwd(*, seqs, **args):
@@ -344,26 +350,22 @@ def _fwd(
     hip, H = _hip(), q.shape[2]
     plan, out_plan, kind = onepass_plan(seqs, q.shape[1], H)
     ckpt = checkpoint_offsets is not None
-    raw, maps, start = _scratch(plan, H, kind, ckpt, q.device, scope)
-    shared = {
-        "maps": maps,
-        "state_cache": state_cache,
-        "state_indices": state_indices,
-        "has_initial_state": has_initial_state,
-        "ckpt_state": checkpoint_state if ckpt else None,
-        "ckpt_offsets": checkpoint_offsets,
-        "ckpt_rows": checkpoint_state_indices if ckpt else None,
-        "plan": plan,
-        "heads": H,
-        "kind": kind,
-    }
-    norm = {
-        "out": out,
-        "out_gate": out_gate,
-        "norm_weight": norm_weight,
-        "norm_eps": norm_eps,
-    }
-    hip.onepass_chain(
+    sizes = _scratch_sizes(plan, H, kind, ckpt)
+    raw, maps, start = _scratch(sizes, q.device, scope).split(sizes)
+    shared = dict(
+        maps=maps,
+        state_cache=state_cache,
+        state_indices=state_indices,
+        has_initial_state=has_initial_state,
+        ckpt_state=checkpoint_state if ckpt else None,
+        ckpt_offsets=checkpoint_offsets,
+        ckpt_rows=checkpoint_state_indices if ckpt else None,
+        plan=plan,
+        heads=H,
+        kind=kind,
+    )
+    norm = dict(out=out, out_gate=out_gate, norm_weight=norm_weight, norm_eps=norm_eps)
+    chain = hip.onepass_chain(
         q=q,
         k=k,
         g=g,
@@ -377,10 +379,11 @@ def _fwd(
         **shared,
         **(norm if kind == "short" else {}),
     )
+    launches = [chain]
     if kind in ("", "mixed"):
-        hip.onepass_scan(start=start, **shared)
+        launches.append(hip.onepass_scan(start=start, **shared))
     if kind != "short":
-        hip.onepass_output(
+        output = hip.onepass_output(
             raw=raw,
             start=start,
             plan=out_plan,
@@ -389,3 +392,95 @@ def _fwd(
             kind=kind,
             **norm,
         )
+        launches.append(output)
+    _latest[:] = seqs, sizes, launches
+
+
+_latest = []  # prompts, sizes of the scratch and launches of the latest call
+_SETTINGS = ("VLLM_K31_HIP_KERNELS", "AITER_FDA_ONEPASS")
+_SETTINGS += ("CHUNK_DELTA_ATTN_FLASH_KDA_SEG",)
+_ANY_ADDRESS = ("beta", "cu_seqlens", "cu_seqlens_cpu")
+
+
+def _call_key(args, host):
+    """All that the way to the launches reads, but for the addresses."""
+    key = [
+        *args,
+        ctypes.string_at(host.data_ptr(), host.nbytes),  # the prompts
+        *map(os.getenv, _SETTINGS),
+        chunk_fwd.AITER_FDA_ENABLE,
+        flash_kda.AITER_FDA_USE_GLUON_K1,
+        flash_kda.AITER_FDA_USE_GLUON_K2,
+        get_num_sms(),
+        torch.cuda.current_device(),
+    ]
+    for x in args.values():
+        if isinstance(x, torch.Tensor):
+            key += (x.shape, x.stride(), x.dtype, x.device)
+        else:
+            key.append(x)
+    return tuple(key)
+
+
+def _scope(device):
+    stream = torch._C._cuda_getCurrentRawStream(device.index)
+    capturing = torch.cuda.is_current_stream_capturing()
+    return stream, flash_kda._capture_id(stream) if capturing else None
+
+
+def _with_scratch(address, sizes, device, scope):
+    raw = _scratch(sizes, device, scope).data_ptr()
+    parts = zip(
+        ("raw", "maps", "start"), itertools.accumulate(sizes, initial=raw), sizes
+    )
+    return address | {name: part if size else 0 for name, part, size in parts}
+
+
+def onepass_repeats(fn):
+    """Decorator of ``chunk_kimi_delta_attn``. All layers of a prefill step make the same
+    call with other tensors. The way to the launches depends only on ``_call_key`` and on
+    whether the tensors are aligned. So if a call came here, with its own tensors and not
+    with copies, the next one like it repeats the launches with its own addresses."""
+    if flash_kda.DEVICE_ARCH != "gfx1250":
+        return fn
+    kept = {}
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        bounds, host = kw.get("cu_seqlens"), kw.get("cu_seqlens_cpu")
+        if (
+            args
+            or bounds is None
+            or host is None
+            or host.device.type != "cpu"
+            or not (host.is_contiguous() and bounds.is_contiguous())
+            or _LOGGER.get_logger().isEnabledFor(logging.INFO)  # fn logs every call
+        ):
+            return fn(*args, **kw)
+        address = {
+            n: x.data_ptr() for n, x in kw.items() if isinstance(x, torch.Tensor)
+        }
+        if any(a % 16 for n, a in address.items() if n not in _ANY_ADDRESS):
+            return fn(**kw)
+        key = _call_key(kw, host)
+        if key not in kept:
+            _latest.clear()
+            result = fn(**kw)
+            if _latest:
+                (seqs, sizes, launches), device = _latest, kw["q"].device
+                address = _with_scratch(address, sizes, device, _scope(device))
+                if steps := _hip().repeatable(launches, address):
+                    if len(kept) >= 256:
+                        kept.clear()
+                    kept[key] = seqs, sizes, steps
+            return result
+        (seqs, sizes, steps), device = kept[key], kw["q"].device
+        scope = _scope(device)
+        # flash_kda_fwd uploads these tables for new prompts
+        flash_kda._host_tiles(
+            seqs, flash_kda.FLASH_KDA_CHUNK, bounds.dtype, device, scope
+        )
+        _hip().repeat(steps, _with_scratch(address, sizes, device, scope))
+        return kw["out"], None
+
+    return wrapper

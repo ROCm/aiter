@@ -38,6 +38,7 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.prefill.causal_conv1d_fwd_
 )
 from aiter.ops.triton.utils.conv_config_utils import get_conv_config, has_conv_config
 from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.fast_launch import call_key, fast_launch
 from aiter.plugin import route as _route
 
 __all__ = [
@@ -45,6 +46,13 @@ __all__ = [
     "causal_conv1d_split_qkv_triton_fn",
     "causal_conv1d_split_qkv_triton_tile_fn",
 ]
+
+# One launch per layer with the same sizes: skip Triton's dispatch when they repeat
+_window_launch = fast_launch(
+    _causal_conv1d_fwd_split_qkv_window_kernel, by_specialization=True
+)
+_WINDOW_PLANS = {}  # call_key -> launch, dtype of the output
+_WINDOW_ENV = "AITER_CONV1D_SPLIT_QKV_WINDOW"
 
 
 def causal_conv1d_split_qkv_triton_fn(
@@ -197,9 +205,34 @@ def _causal_conv1d_split_qkv_native(
     Returns three newly allocated (q, k, v) tensors and writes ``conv_states``
     in place.
     """
+    key = None
+    if (
+        bias is None
+        and cache_indices is not None
+        and has_initial_state is not None
+        and not torch.compiler.is_compiling()
+    ):
+        tensors = (x, weight, conv_states, cache_indices, has_initial_state)
+        tensors += (query_start_loc,)
+        key = call_key(
+            *tensors,
+            k_dim,
+            v_dim,
+            activation,
+            pad_slot_id,
+            preserve_input_dtype,
+            os.environ.get(_WINDOW_ENV),
+        )
+        if key in _WINDOW_PLANS:
+            launch, out_dtype = _WINDOW_PLANS[key]
+            out = torch.empty(x.shape[0] * x.shape[1], dtype=out_dtype, device=x.device)
+            qkv = _split_qkv(out, x.shape[1], k_dim, v_dim)
+            launch(*tensors, out)
+            return qkv
     window_config = _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id)
     if window_config is not None:
         return _causal_conv1d_split_qkv_window(
+            key,
             window_config,
             x,
             weight,
@@ -548,7 +581,7 @@ def _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id) -> dict | 
     """Window kernel config, or None if it does not apply"""
     dim, cu_seqlen = x.shape
     if (
-        os.environ.get("AITER_CONV1D_SPLIT_QKV_WINDOW", "1") == "0"
+        os.environ.get(_WINDOW_ENV, "1") == "0"
         or not has_conv_config(_WINDOW_CONFIG_NAME)
         or pad_slot_id is None
         or weight.dim() != 2
@@ -575,7 +608,14 @@ def _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id) -> dict | 
     return config
 
 
+def _split_qkv(out, rows, k_dim, v_dim):
+    dims = (k_dim, k_dim, v_dim)
+    parts = out.split_with_sizes([rows * n for n in dims])
+    return tuple(part.view(rows, n) for part, n in zip(parts, dims))
+
+
 def _causal_conv1d_split_qkv_window(
+    key,
     config,
     x,
     weight,
@@ -594,9 +634,7 @@ def _causal_conv1d_split_qkv_window(
     dim, cu_seqlen = x.shape
     n_seq = query_start_loc.numel() - 1
     out = torch.empty(cu_seqlen * dim, dtype=out_dtype, device=x.device)
-    q = out[: cu_seqlen * k_dim].view(cu_seqlen, k_dim)
-    k = out[cu_seqlen * k_dim : 2 * cu_seqlen * k_dim].view(cu_seqlen, k_dim)
-    v = out[2 * cu_seqlen * k_dim :].view(cu_seqlen, v_dim)
+    q, k, v = _split_qkv(out, cu_seqlen, k_dim, v_dim)
     if cu_seqlen == 0 or n_seq == 0:
         return q, k, v
     if cache_indices is None:
@@ -615,7 +653,8 @@ def _causal_conv1d_split_qkv_window(
     n_head_programs = (
         triton.cdiv(triton.cdiv(n_seq, block_r) * n_blocks, num_xcds) * num_xcds
     )
-    _causal_conv1d_fwd_split_qkv_window_kernel[(n_head_programs + n_tiles * n_blocks,)](
+    launch = _window_launch.plan(
+        (n_head_programs + n_tiles * n_blocks,),
         x,
         weight,
         bias,
@@ -642,4 +681,8 @@ def _causal_conv1d_split_qkv_window(
         num_warps=num_warps,
         **config,
     )
+    if key is not None:
+        if len(_WINDOW_PLANS) >= 256:
+            _WINDOW_PLANS.clear()
+        _WINDOW_PLANS[key] = launch, out_dtype
     return q, k, v
