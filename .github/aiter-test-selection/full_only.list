@@ -1,4 +1,4 @@
-# Full Standard runs only (main push, schedule, workflow_dispatch).
+# Full Standard runs (main push, schedule, workflow_dispatch) and PRs editing the test itself.
 op_tests/test_ar_route_trace.py
 op_tests/test_causal_conv1d_update.py
 op_tests/test_custom_ar_store.py

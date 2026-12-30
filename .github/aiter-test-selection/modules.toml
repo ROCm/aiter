@@ -5,6 +5,20 @@
 
 [attention]
 sources = [
+  "aiter/configs/**/*mqa*",
+  "aiter/configs/**/*mla*",
+  "aiter/configs/**/*mha*",
+  "aiter/ops/**/*attn*",
+  "aiter/ops/paged_prefill*",
+  "csrc/**/paged_prefill*",
+  "aiter/ops/**/*mqa*",
+  "csrc/**/*attn*",
+  "csrc/**/*mha*",
+  "csrc/**/*mla*",
+  "csrc/**/*mqa*",
+  "hsa/**/*mha*",
+  "hsa/**/*mla*",
+  "hsa/**/*mqa*",
   "aiter/aot/flydsl/**",
   "aiter/configs/gfx1250/**",
   "aiter/ops/**/*gfx1250*",
@@ -55,6 +69,8 @@ tests = [
 
 [gemm]
 sources = [
+  "hsa/**/*gemm*",
+  "gradlib/**/*gemm*",
   "aiter/aot/flydsl/**",
   "aiter/configs/**/*gemm*.csv",
   "aiter/configs/gfx1250/**",
@@ -108,6 +124,8 @@ tests = [
 
 [moe]
 sources = [
+  "hsa/**/*moe*",
+  "hsa/**/fused_decode_sort_quant/**",
   "aiter/aot/flydsl/**",
   "aiter/configs/**/*moe*.csv",
   "aiter/configs/gfx1250/**",
@@ -138,6 +156,8 @@ tests = [
 
 [normalization]
 sources = [
+  "csrc/include/**/*norm*",
+  "hsa/**/*norm*",
   "aiter/aot/flydsl/**",
   "aiter/configs/gfx1250/**",
   "aiter/ops/**/*gfx1250*",
@@ -160,6 +180,7 @@ tests = [
 
 [quantization]
 sources = [
+  "hsa/**/*quant*",
   "aiter/aot/flydsl/**",
   "aiter/configs/gfx1250/**",
   "aiter/ops/**/*gfx1250*",
@@ -181,6 +202,9 @@ tests = [
 
 [communication]
 sources = [
+  "aiter/ops/**/*all_reduce*",
+  "csrc/**/*all_reduce*",
+  "csrc/**/ar_2shot_rms*",
   "aiter/dist/**",
   "aiter/ops/**/*gdr*",
   "aiter/ops/**/*mhc*",
@@ -230,3 +254,11 @@ tests = [
 [causal_conv]
 sources = ["aiter/ops/**/*causal_conv*", "csrc/**/*causal_conv*"]
 tests = ["op_tests/test_*causal_conv*.py"]
+
+[qsa]
+sources = ["aiter/ops/**/*qsa*", "csrc/**/*qsa*", "hsa/**/*qsa*", "aiter/configs/**/*qsa*"]
+tests = ["tests/test_qsa_*.py", "op_tests/test_*qsa*.py"]
+
+[gated_delta]
+sources = ["aiter/ops/**/gated_delta_net/**", "aiter/ops/**/*gdn*", "csrc/**/*gdn*"]
+tests = ["op_tests/test_*gdn*.py", "op_tests/test_*gdr*.py", "op_tests/test_gated_delta_rule.py"]

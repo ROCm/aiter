@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import tempfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("select_aiter_tests.py")
@@ -28,6 +30,46 @@ def assert_not_contains(haystack: list[str], needle: str) -> None:
         raise AssertionError(f"selection unexpectedly contains {needle}")
 
 
+def check_workflow(selector, workflow: str, all_tests: set[str]) -> None:
+    step = workflow.split("  split_aiter_tests:", 1)[1].split(
+        "      - name: Build standard test matrix", 1
+    )[0]
+    required = (
+        "PR_NUMBER: ${{ github.event.pull_request.number }}",
+        'if [ -z "${PR_NUMBER:-}" ]; then\n            args+=(--all)\n          else',
+        "gh api --paginate",
+        "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files",
+        ".[] | .filename, (.previous_filename // empty)",
+        "> changed_aiter_files.list",
+        "args+=(--changed-files changed_aiter_files.list)",
+        'python3 .github/scripts/select_aiter_tests.py "${args[@]}"',
+        "--test-type aiter --select-file selected_aiter_tests.list",
+    )
+    for fragment in required:
+        if fragment not in step:
+            raise AssertionError(f"missing Aiter selection wiring: {fragment}")
+
+    # Compare against a real unfiltered split, independently of --list-only.
+    plan = subprocess.check_output(
+        [
+            "bash",
+            ".github/scripts/split_tests.sh",
+            "--test-type",
+            "aiter",
+            "--shards",
+            "8",
+            "--dry-run",
+        ],
+        cwd=selector.ROOT,
+        text=True,
+    )
+    files = [
+        line.split("] ", 1)[1] for line in plan.splitlines() if line.startswith("  [")
+    ]
+    if sorted(files) != sorted(all_tests):
+        raise AssertionError("selector inventory differs from unfiltered shards")
+
+
 def main() -> int:
     selector = load_module()
     all_tests = set(selector.discover_aiter_tests())
@@ -44,9 +86,55 @@ def main() -> int:
         raise AssertionError("only unclassified tests should run unconditionally")
     if new_gemm not in selector.module_tests({new_gemm}, {"csrc/kernels/gemm.cpp"}):
         raise AssertionError("missing module match for new GEMM test")
-    selected, _ = selector.select_tests(all_tests, sorted(full_only), False)
-    if full_only.intersection(selected):
-        raise AssertionError("full-only tests selected on PR")
+    edited = "op_tests/test_moe.py"
+    for extra in ([], ["setup.py"]):
+        selected, _ = selector.select_tests(all_tests, [edited, *extra], False)
+        if full_only.intersection(selected) != {edited}:
+            raise AssertionError("only the edited full-only test should be included")
+    for path in (
+        "aiter/jit/core.py",
+        "aiter/jit/utils/chip_info.py",
+        "csrc/unknown.cu",
+        "hsa/new/kernel.co",
+        "gradlib/new.cpp",
+        "aiter/new.py",
+    ):
+        selected, reason = selector.select_tests(
+            all_tests, ["aiter/fused_moe.py", path], False
+        )
+        if reason != "fail_closed_all_p1" or set(selected) != p0 | p1:
+            raise AssertionError(f"uncovered shared changes must fail closed: {path}")
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "example.py"
+        fixture.write_text("import aiter.ops.example as op\n", encoding="utf-8")
+        if "aiter/ops/example.py" not in selector.direct_sources(fixture):
+            raise AssertionError("plain import did not register the dependency")
+
+    for source, test in (
+        (
+            "csrc/py_itfs_cu/asm_mla_sparse_prefill_v41.cu",
+            "op_tests/test_mla_sparse_prefill_v41_asm.py",
+        ),
+        (
+            "csrc/py_itfs_cu/asm_fmha_fwd_mxfp8.cu",
+            "op_tests/test_fmha_fwd_mxfp8_asm.py",
+        ),
+        (
+            "csrc/kernels/mla/hk_v40_decode_fwd.cu",
+            "op_tests/test_mla_v40_persistent.py",
+        ),
+        ("hsa/gfx950/f4gemm/f4gemm_bf16_per1x32Fp4.csv", "op_tests/test_f4gemm.py"),
+        (
+            "aiter/configs/paged_mqa_logits_tuned.csv",
+            "op_tests/test_paged_mqa_logits.py",
+        ),
+        ("aiter/ops/qsa.py", "tests/test_qsa_paged_kv.py"),
+    ):
+        selected, reason = selector.select_tests(all_tests, [source], False)
+        if reason != "p0_plus_impacted_p1":
+            raise AssertionError(f"expected a targeted rule for {source}")
+        assert_contains(selected, test)
+
     selected, _ = selector.select_tests(
         all_tests, ["op_tests/test_batch_prefill.py"], False
     )
@@ -111,6 +199,7 @@ def main() -> int:
     workflow = (selector.ROOT / ".github/workflows/aiter-test.yaml").read_text(
         encoding="utf-8"
     )
+    check_workflow(selector, workflow, all_tests)
     scope = workflow.split("  detect_aiter_test_scope:", 1)[1].split(
         ".github/workflows/*", 1
     )[0]

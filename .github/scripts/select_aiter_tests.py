@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import subprocess
 from functools import cache
 from pathlib import Path
 
@@ -22,27 +23,7 @@ P0_FILE = ROOT / ".github" / "aiter-test-selection" / "p0.list"
 FULL_ONLY_FILE = P0_FILE.with_name("full_only.list")
 MODULES_FILE = P0_FILE.with_name("modules.toml")
 
-EXPLICIT_AITER_FILES = (
-    "op_tests/flydsl_tests/test_flydsl_allreduce_policy.py",
-    "op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py",
-    "op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py",
-    "op_tests/flydsl_tests/test_gemm2_valid_token_count.py",
-    "op_tests/flydsl_tests/test_iod_layout.py",
-    "op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py",
-    "op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py",
-    "op_tests/cpp/test_pa_decode_gluon_aot.py",
-    "tests/test_mega_moe_gfx1250_recipe.py",
-    "tests/test_mega_moe_gfx950_route_plan.py",
-    "tests/test_mha_recipes.py",
-    "tests/test_flydsl_aot_cache.py",
-    "tests/test_flydsl_aot_launch.py",
-    "tests/test_mori_sdma_bitcode.py",
-    "tests/test_ar_rmsnorm_routing.py",
-    "tests/test_flydsl_pull_mxfp8_ready.py",
-    "tests/test_iod_locality_realign.py",
-    "tests/test_multigpu_args.py",
-    "tests/test_flydsl_warm_up_windows.py",
-)
+PRODUCT_ROOTS = ("aiter/", "csrc/", "hsa/", "gradlib/")
 
 # Changes here can affect selection, execution, wheel contents or all tests.
 # Add all P1 tests in PRs rather than silently under-selecting.
@@ -51,6 +32,8 @@ FAIL_CLOSED_PATHS = (
     ".github/scripts/select_aiter_tests.py",
     ".github/scripts/select_aiter_tests_selftest.py",
     "aiter/__init__.py",
+    "aiter/jit/core.py",
+    "aiter/jit/utils/**",
     ".github/scripts/split_tests.sh",
     ".github/scripts/aiter_test.sh",
     ".github/scripts/aiter_build_input_hash.py",
@@ -74,18 +57,18 @@ def read_list(path: Path) -> list[str]:
 
 
 def discover_aiter_tests() -> list[str]:
-    files = {
-        p.relative_to(ROOT).as_posix() for p in (ROOT / "op_tests").glob("test_*.py")
-    }
-    files.update(EXPLICIT_AITER_FILES)
-    files.update(
-        p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").glob("test_moev2_*.py")
-    )
-    files.update(
-        p.relative_to(ROOT).as_posix()
-        for p in (ROOT / "tests").glob("test_moe_dispatch_snapshot.py")
-    )
-    return sorted(files)
+    """Use the exact same inventory as the sharder, including hand-listed tests."""
+    return subprocess.check_output(
+        [
+            "bash",
+            ".github/scripts/split_tests.sh",
+            "--test-type",
+            "aiter",
+            "--list-only",
+        ],
+        cwd=ROOT,
+        text=True,
+    ).splitlines()
 
 
 @cache
@@ -133,10 +116,9 @@ def tiers(all_tests: set[str]) -> tuple[set[str], set[str]]:
     return p0, all_tests - p0 - full_only
 
 
-def module_tests(p1: set[str], changed: set[str]) -> set[str]:
+@cache
+def module_rules() -> dict[str, dict[str, list[str]]]:
     rules = tomllib.loads(MODULES_FILE.read_text(encoding="utf-8"))
-    unmatched = p1.copy()
-    impacted = set()
     for name, rule in rules.items():
         if set(rule) != {"sources", "tests"} or not all(
             isinstance(patterns, list)
@@ -145,6 +127,28 @@ def module_tests(p1: set[str], changed: set[str]) -> set[str]:
             for patterns in rule.values()
         ):
             raise ValueError(f"Invalid module rule: {name}")
+    return rules
+
+
+def unmapped_sources(changed: set[str]) -> list[str]:
+    # Check each path independently, even when another file matches a rule.
+    return sorted(
+        path
+        for path in changed
+        if path.startswith(PRODUCT_ROOTS)
+        and not path.endswith(".md")
+        and not any(
+            matches(path, pattern)
+            for rule in module_rules().values()
+            for pattern in rule["sources"]
+        )
+    )
+
+
+def module_tests(p1: set[str], changed: set[str]) -> set[str]:
+    unmatched = p1.copy()
+    impacted = set()
+    for rule in module_rules().values():
         tests = {
             test
             for test in p1
@@ -166,11 +170,13 @@ def select_tests(
         return sorted(all_tests), "full_matrix"
 
     p0, p1 = tiers(all_tests)
-    if fail_closed(changed_files):
-        return sorted(p0 | p1), "fail_closed_all_p1"
-
     changed = set(changed_files)
-    selected = p0 | (changed & p1) | module_tests(p1, changed)
+    # Explicit test edits override the full-only policy, also on fail-closed PRs.
+    selected = p0 | (changed & all_tests)
+    if fail_closed(changed_files) or unmapped_sources(changed):
+        return sorted(selected | p1), "fail_closed_all_p1"
+
+    selected.update(module_tests(p1, changed))
     if any(path.startswith("aiter/") and path.endswith(".py") for path in changed):
         for test in p1 - selected:
             if changed & direct_sources(ROOT / test):
@@ -200,6 +206,12 @@ def main() -> int:
     p0, p1 = tiers(all_tests)
     selected_p1 = sorted(set(selected) & p1)
     print(f"AITER selection reason: {reason}")
+    if reason == "fail_closed_all_p1":
+        for path in unmapped_sources(set(changed_files)):
+            print(f"  unmapped source: {path!r}")
+    if not args.all:
+        for test in sorted(set(selected) - p0 - p1):
+            print(f"  edited full-only test: {test}")
     print(f"AITER selected tests: {len(selected)} of {len(all_tests)}")
     print(f"AITER selected P0: {len(set(selected) & p0)} of {len(p0)}")
     print(f"AITER selected P1: {len(selected_p1)} of {len(p1)}")

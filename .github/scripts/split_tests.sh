@@ -6,7 +6,8 @@
 #   bash .github/scripts/split_tests.sh --shards N [--test-dir DIR]
 #
 # Parameters:
-#   --shards N     number of shards (required)
+#   --shards N     number of shards (required unless --list-only)
+#   --list-only    print discovered paths before filtering, one per line
 #   --test-type TYPE test type, default aiter
 #   --select-file F  only shard test files listed in F (one per line)
 #   --dry-run      only output allocation plan, do not execute
@@ -18,6 +19,7 @@ set -euo pipefail
 SHARDS=0
 TEST_TYPE="aiter"
 DRY_RUN=0
+LIST_ONLY=0
 SELECT_FILE=""
 
 while [[ $# -gt 0 ]]; do
@@ -25,6 +27,7 @@ while [[ $# -gt 0 ]]; do
         --shards) SHARDS="$2"; shift 2 ;;
         --test-type) TEST_TYPE="$2"; shift 2 ;;
         --select-file) SELECT_FILE="$2"; shift 2 ;;
+        --list-only) LIST_ONLY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -v|--verbose) shift ;; # compatibility, ignore
         *)
@@ -43,7 +46,7 @@ else
     exit 1
 fi
 
-if ! [[ "$SHARDS" =~ ^[1-9][0-9]*$ ]]; then
+if (( ! LIST_ONLY )) && ! [[ "$SHARDS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Use --shards N to specify the number of shards (positive integer)" >&2
     exit 1
 fi
@@ -93,6 +96,11 @@ fi
 if [[ ${#ALL_FILES[@]} -eq 0 ]]; then
     echo "No test files found: $TEST_DIR/test_*.py" >&2
     exit 1
+fi
+
+if (( LIST_ONLY )); then
+    printf '%s\n' "${ALL_FILES[@]}"
+    exit 0
 fi
 
 # Apply the optional selection before sharding.
