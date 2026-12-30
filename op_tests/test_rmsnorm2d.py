@@ -80,9 +80,10 @@ def cu_count():
     ).multi_processor_count
 
 
-def row_kernel_config(dtype, m, n, gfx=None, cu_num=None):
+def row_kernel_config(dtype, m, n, gfx=None, cu_num=None, model_sensitive=False):
     """(kernel, template arguments, summary label) of the whole-row kernel rms_norm runs for a contiguous or
-    row-strided (m, n) input, or None when it runs another kernel. gfx and cu_num are the device's by default.
+    row-strided (m, n) input, or None when it runs another kernel. gfx and cu_num are the device's by default;
+    model_sensitive is the T5 call, which takes the same kernel with the T5 rounding.
     """
     gfx = get_gfx_runtime() if gfx is None else gfx
     if dtype != dtypes.bf16 or n % 8 or n > 8192 or gfx not in ROW_KERNEL_GFX:
@@ -92,7 +93,7 @@ def row_kernel_config(dtype, m, n, gfx=None, cu_num=None):
         return None
     waves1, waves2 = -(-n // (8 * 64)), -(-n // (16 * 64))
     if waves1 == 1 and m >= rows_min_rows_per_cu(gfx) * cu_num:
-        return "row_rmsnorm_rows_kernel", (4,), "4 rows x 64"
+        return "row_rmsnorm_rows_kernel", (4, model_sensitive), "4 rows x 64"
     if (
         gfx == "gfx942"
         and cu_num < SMALL_GFX942_CUS
@@ -102,14 +103,14 @@ def row_kernel_config(dtype, m, n, gfx=None, cu_num=None):
     ):
         return None
     cpt, nt = (2, waves2 * 64) if m > cu_num and waves2 < waves1 else (1, waves1 * 64)
-    return "row_rmsnorm_kernel", (cpt, nt), f"{cpt} x {nt}"
+    return "row_rmsnorm_kernel", (cpt, nt, model_sensitive), f"{cpt} x {nt}"
 
 
 def is_kernel(key, kernel, args):
     """Whether a profiler kernel name is aiter::row_rmsnorm::<kernel><args...>, demangled or mangled (the profiler
     reports either, depending on the stack)."""
-    demangled = f"row_rmsnorm::{kernel}<{', '.join(map(str, args))}>"
-    mangled = f"11row_rmsnorm{len(kernel)}{kernel}I{''.join(f'Li{a}E' for a in args)}E"
+    demangled = f"row_rmsnorm::{kernel}<{', '.join(str(a).lower() for a in args)}>"
+    mangled = f"11row_rmsnorm{len(kernel)}{kernel}I{''.join(f'Lb{int(a)}E' if isinstance(a, bool) else f'Li{a}E' for a in args)}E"
     return demangled in key or mangled in key
 
 
@@ -301,6 +302,40 @@ def test_rmsnorm2d_model_sensitive(dtype, m, n):
         rmsnorm_ops.rmsnorm2d_fwd_opus(res, weight, eps, 1), y, msg + "out vs opus"
     )
     return True
+
+
+def test_rmsnorm2d_model_sensitive_row(m, n, strided=False):
+    """T5 bf16 rms_norm runs the whole-row kernel wherever the call without T5 does, with the T5 rounding."""
+    dtype = dtypes.bf16
+    eps = 1e-6
+    weight = (torch.rand(n, device="cuda") * 2).to(dtype)
+    label = f"[model sensitive row] ({m}, {n}){' strided' if strided else ''}"
+
+    def make_x():
+        shape = (m, n + 64) if strided else (m, n)
+        return torch.randn(shape, dtype=dtype, device="cuda")[:, :n].mul_(4)
+
+    def fresh():
+        x2 = make_x()
+        return lambda: aiter.rms_norm(x2, weight, eps, 1)
+
+    x = make_x()
+    y, names = kernels_launched(
+        lambda: aiter.rms_norm(x, weight, eps, 1),
+        fresh,
+        label=label,
+        pattern="row_rmsnorm",
+    )
+    cfg = row_kernel_config(dtype, m, n, model_sensitive=True)
+    ok = (
+        not names
+        if cfg is None
+        else len(names) == 1 and is_kernel(names[0], cfg[0], cfg[1])
+    )
+    assert (
+        ok
+    ), f"{label}: expected {'no row kernel' if cfg is None else f'{cfg[0]}{list(cfg[1])}'}, got {names}"
+    _check_t5(x, weight, eps, y, label)
 
 
 def test_rmsnorm2d_model_sensitive_dispatch():
@@ -789,7 +824,7 @@ def main():
     ran = 0
     for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
         for m in [1, 37, 256]:
-            for n in [1280, 1282, 2048, 3584, 4094, 4096, 8192]:
+            for n in [512, 1024, 1280, 1282, 2048, 3584, 4094, 4096, 8192]:
                 ran += test_rmsnorm2d_model_sensitive(dtype, m, n)
         test_rmsnorm2d_model_sensitive_strided(dtype, 1, 2048)
         test_rmsnorm2d_model_sensitive_strided(dtype, 37, 1280)
@@ -797,6 +832,18 @@ def main():
     assert ran > 0 or not any(
         d in (dtypes.fp16, dtypes.bf16) for d in l_dtype
     ), "no model sensitive shape ran on the HIP path"
+    if dtypes.bf16 in l_dtype:
+        # every launch of the whole-row kernels: one and two chunks per thread, row-strided, four rows per workgroup
+        m_rows = rows_min_rows_per_cu() * cu_count()
+        for m, n, strided in (
+            (1, 512, False),
+            (1, 8192, False),
+            (37, 2048, True),
+            (cu_count() + 1, 3584, False),
+            (m_rows, 512, False),
+            (m_rows + 3, 264, False),
+        ):
+            test_rmsnorm2d_model_sensitive_row(m, n, strided)
 
     print("\nstart row tail and determinism tests")
     test_rmsnorm2d_tail_dispatch_follows_device()

@@ -90,7 +90,8 @@ __device__ inline void round_pair_to_input_type(V2& v)
 // large m), every thread holds CPT 16-byte chunks of the row in registers, fp32 math with one rounding to bf16. The x
 // loads of every wave go out before any weight load (the CU serves memory requests in order, so the weight loads, L2
 // hits, cannot delay the x data the row waits for), and w is converted to fp32 in the latency of the cross-wave
-// reduction; the output is (x * r) * w. On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written
+// reduction; the output is (x * r) * w, with x * r rounded to bf16 first for MS (the T5 rounding; no add, so x needs
+// none). On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written
 // with sc1 (write-through) buffer stores. rmsnorm() runs it on gfx950, where it measured faster than
 // add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
@@ -117,7 +118,7 @@ constexpr int kStoreSC1 = RT;
 // each wave with wave_reduce, and over the waves through one LDS slot per wave (written by the wave's last lane,
 // summed by every thread), so any number of waves per workgroup and either wave size works. The wave size is the
 // device pass's own (not a template argument: the host pass would name another instance on 32-lane targets).
-template <int CPT, int NT>
+template <int CPT, int NT, bool MS>
 __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
                                                          const void* __restrict__ x,
                                                          const void* __restrict__ w,
@@ -209,11 +210,11 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
             // (x * r) * w, as add_rmsnorm_quant_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
             // which r = 0 (an overflowing sum of squares) turns into NaN
 #pragma clang fp reassociate(off)
+            opus::fp32x2_t y = bf16x2_to_f32(xv[i][k]) * r;
+            if constexpr(MS)
+                round_pair_to_input_type<opus::bf16_t>(y);
             // number<5>: round to nearest even whatever OPUS_FP32_to_BF16_DEFAULT the module sets
-            o[k] = __builtin_bit_cast(
-                uint32_t,
-                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
-                                         opus::number<5>{}));
+            o[k] = __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(y * wf[i][k], opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * NT + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
@@ -236,16 +237,16 @@ constexpr int kMaxWaves = 16;
 // L2 per CU on gfx950: 4 MiB per 32-CU XCD
 constexpr int64_t kL2BytesPerCU = 128 << 10;
 
-template <int CPT, int W>
+template <int CPT, int W, bool MS>
 void launch_waves(int waves, void* out, const void* x, const void* w, float eps, int chunks, int64_t m,
                   int64_t x_stride, int64_t out_stride, hipStream_t stream)
 {
     if constexpr(W < kMaxWaves / CPT)
     {
         if(waves > W)
-            return launch_waves<CPT, W + 1>(waves, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+            return launch_waves<CPT, W + 1, MS>(waves, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
     }
-    row_rmsnorm_kernel<CPT, W * kWave><<<(unsigned)m, W * kWave, 0, stream>>>(
+    row_rmsnorm_kernel<CPT, W * kWave, MS><<<(unsigned)m, W * kWave, 0, stream>>>(
         out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2));
 }
 
@@ -253,7 +254,7 @@ void launch_waves(int waves, void* out, const void* x, const void* w, float eps,
 // 64-lane waves (one chunk per lane) and 2 * RPW rows on 32-lane waves (two chunks per lane); the launch sizes the
 // grid from the device's wave size to match. A row never spans waves, so its sum needs only the wave reduction: no
 // LDS and no barrier, and lanes of rows past m exit at once. The wave size is the device pass's own, as above.
-template <int RPW>
+template <int RPW, bool MS>
 __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __restrict__ out,
                                                                        const void* __restrict__ x,
                                                                        const void* __restrict__ w,
@@ -312,10 +313,10 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
         {
             // (x * r) * w, as above
 #pragma clang fp reassociate(off)
-            o[k] = __builtin_bit_cast(
-                uint32_t,
-                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
-                                         opus::number<5>{}));
+            opus::fp32x2_t y = bf16x2_to_f32(xv[i][k]) * r;
+            if constexpr(MS)
+                round_pair_to_input_type<opus::bf16_t>(y);
+            o[k] = __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(y * wf[i][k], opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
@@ -365,8 +366,9 @@ inline int arch_rows_min_rows_per_cu()
 // chunks per thread where that takes fewer waves. The thread count is the row's chunks per thread rounded up to
 // whole waves. Measured on MI355X against add_rmsnorm_quant_kernel (HIP graph, cold, hidden 8..8192,
 // M = 1..65536).
-inline void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
-                   int64_t out_stride, int cu_num, int rows_min_rows_per_cu, hipStream_t stream)
+template <bool MS>
+void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
+            int64_t out_stride, int cu_num, int rows_min_rows_per_cu, hipStream_t stream)
 {
     const int chunks = (int)(n / 8);
     const int waves1 = (chunks + kWave - 1) / kWave;
@@ -374,16 +376,16 @@ inline void launch(void* out, const void* x, const void* w, float eps, int64_t m
     if(waves1 == 1 && m >= rows_min_rows_per_cu * (int64_t)cu_num)
     {
         const int64_t rows_per_wg = kRowsPerWG * kWave / (int)get_warp_size_func();
-        row_rmsnorm_rows_kernel<kRowsPerWG>
+        row_rmsnorm_rows_kernel<kRowsPerWG, MS>
             <<<(unsigned)((m + rows_per_wg - 1) / rows_per_wg), kRowsPerWG * kWave, 0, stream>>>(
                 out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2),
                 (int)m);
         return;
     }
     if(m > cu_num && waves2 < waves1)
-        launch_waves<2, 1>(waves2, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+        launch_waves<2, 1, MS>(waves2, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
     else
-        launch_waves<1, 1>(waves1, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+        launch_waves<1, 1, MS>(waves1, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
 }
 
 } // namespace row_rmsnorm
@@ -1171,25 +1173,6 @@ __global__ void add_rmsnorm_quant_kernel(
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
-        // The whole-row kernel has no T5 variant, so T5 runs on add_rmsnorm_quant_kernel.
-        if(model_sensitive)
-        {
-            constexpr bool kModelSensitive = true;
-            if(out.dtype() == AITER_DTYPE_bf16)
-            {
-                RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
-            }
-            else if(out.dtype() == AITER_DTYPE_fp16)
-            {
-                RMSNORM_KERNEL_DISPATCH(opus::fp16_t, false, false);
-            }
-            else
-            {
-                AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
-            }
-            return;
-        }
-        constexpr bool kModelSensitive = false;
         // Rows that are not whole 128-byte lines measured slower than add_rmsnorm_quant_kernel on MI355X once the
         // input outgrows the L2, so those stay on it.
         const bool row_shape = !gemma_norm && n <= 8192 && input.dtype() == AITER_DTYPE_bf16 &&
@@ -1213,10 +1196,31 @@ __global__ void add_rmsnorm_quant_kernel(
         // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
         if(row_kernel)
         {
-            row_rmsnorm::launch(out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n,
-                                input_stride, out_stride, cu_num, rows_min_rows_per_cu, stream);
+            (model_sensitive ? row_rmsnorm::launch<true> : row_rmsnorm::launch<false>)(
+                out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n, input_stride, out_stride,
+                cu_num, rows_min_rows_per_cu, stream);
+            return;
         }
-        else if(out.dtype() == AITER_DTYPE_bf16)
+        // The gfx1250 128 x 32 instance below has no T5 variant.
+        if(model_sensitive)
+        {
+            constexpr bool kModelSensitive = true;
+            if(out.dtype() == AITER_DTYPE_bf16)
+            {
+                RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
+            }
+            else if(out.dtype() == AITER_DTYPE_fp16)
+            {
+                RMSNORM_KERNEL_DISPATCH(opus::fp16_t, false, false);
+            }
+            else
+            {
+                AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
+            }
+            return;
+        }
+        constexpr bool kModelSensitive = false;
+        if(out.dtype() == AITER_DTYPE_bf16)
         {
             // More data per thread reduces the waves and LDS reduction traffic per row.
             // gfx1250 row sweep at n = 4096 (CUDA Graph, 256 x 16 -> 128 x 32): 512 rows
