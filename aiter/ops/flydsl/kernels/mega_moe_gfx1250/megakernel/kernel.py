@@ -106,6 +106,7 @@ def make_megakernel(
     lds_interleave2=0,
     weight_th=None,
     short_rows=None,
+    late_g2=0,
     shared_experts=(),
     seg_cols=4,
     ep4=None,
@@ -177,6 +178,8 @@ def make_megakernel(
     takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
     size).
     ``short_rows``: override GEMM_SHORT_ROWS for this step's tile only.
+    ``late_g2``: claim the next item after a GEMM2 item's body, not before it
+    (config.LATE_G2_TOKENS).
     """
     COMPACT = layout == "compact"
     if layout not in ("slots", "compact"):
@@ -675,6 +678,7 @@ def make_megakernel(
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
             ("ep", EARLY, 1),
+            ("lg2", int(bool(late_g2)), 0),
             ("rr", int(RUN_RESERVE), 0),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
@@ -689,6 +693,7 @@ def make_megakernel(
 
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
+        LATE_G2=int(bool(late_g2)),
         GROUP_RESERVE=GROUP_RESERVE,
         BATCH_RESERVE=BATCH_RESERVE,
         SLOT_DECODE=SLOT_DECODE,

@@ -111,6 +111,25 @@ def test_ep8_ep16_slots_steps(monkeypatch, placed, world, experts, steps):
         assert ("ep4" in tile) == (world == 8 and experts == 384 and hi == 48 * 8)
 
 
+@pytest.mark.parametrize("placed", [False, True])
+def test_late_g2_claim(monkeypatch, placed):
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    if placed:
+        monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    for world in (4, 8, 16):
+        cfg = _config(16384, world=world)
+        slots = [bool(v[2].get("late_g2")) for v in mk.slots_variants(cfg)]
+        assert set(slots) == {world != 8}
+        out = mk.compact_variants(cfg)
+        late = [(lo // world, hi // world) for lo, hi, t, _ in out if t.get("late_g2")]
+        assert late == ([(256, 512)] if world == 16 else [])
+        # The cut leaves no step without a kernel.
+        assert [v[0] for v in out[1:]] == [v[1] for v in out[:-1]]
+    cfg = _config(16384, world=4, experts=376)
+    assert not any(v[2].get("late_g2") for v in mk.slots_variants(cfg))
+
+
 @pytest.mark.parametrize("experts,world", [(376, 4), (456, 4), (392, 8), (464, 8)])
 def test_other_expert_counts_keep_the_generic_protocol(monkeypatch, experts, world):
     monkeypatch.setenv("AITER_MEGAKERNEL", "1")

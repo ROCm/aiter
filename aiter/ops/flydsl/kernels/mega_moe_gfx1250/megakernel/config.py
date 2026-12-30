@@ -117,6 +117,14 @@ EP8_SLOTS_STEPS = ((48, 16), (128, 32), (384, 64), (None, 64))
 EP8_EPLB_SLOTS_STEPS = ((64, 16), (192, 32), (384, 64), (None, 64))
 EP16_SLOTS_STEPS = ((128, 32), (None, 64))
 EP16_PLACED_SLOTS_STEPS = ((96, 32), (None, 64))
+#: The builder's ``late_g2``: compact steps of up to this many tokens per rank
+#: claim their next item after a GEMM2 item, by world size. At EP4 and EP16
+#: every DSV4.1 slots step does; EP8 is not measured. EP16 simulated on four
+#: ranks, early -> late claim, plain weights, us a layer, uniform and Zipf(1):
+#: slots, 64 tokens 76.0 -> 67.0 and 86.2 -> 85.9; compact, 384 tokens 120.5
+#: -> 112.7 and 124.6 -> 120.2, 2048 239.7 -> 242.1 and 304.5 -> 306.6. The
+#: helper protocol's queues gain nothing (EP4).
+LATE_G2_TOKENS = {16: 512}
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
@@ -536,6 +544,8 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             if placed:
                 tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
             tile["weight_th"] = (1, 1)
+    if _dsv_ep4(config) or (_dsv_stream(config) and config.world_size == 16):
+        tile["late_g2"] = 1
     return tile
 
 
@@ -963,7 +973,22 @@ def compact_variants(config) -> list:
                 out[-1] = (lo, cut, tile, ctas)
                 out.append((cut, hi, dict(tile), ctas))
             out[-1][2]["ep4"] = "iod" if placed else "plain"
-    return _split_g2_early(config, out)
+    return _split_g2_early(config, _split_late_g2(config, out))
+
+
+def _split_late_g2(config, variants) -> list:
+    """compact_variants' rows cut at LATE_G2_TOKENS, the lower part claiming
+    late. Rows of the helper protocol (``ep4``) stay whole."""
+    upto = LATE_G2_TOKENS.get(config.world_size, 0) if _dsv_stream(config) else 0
+    cut = config.world_size * upto
+    out = []
+    for lo, hi, tile, ctas in variants:
+        if lo < cut and "ep4" not in tile:
+            out.append((lo, min(hi, cut), dict(tile, late_g2=1), ctas))
+            lo = cut
+        if lo < hi:
+            out.append((lo, hi, tile, ctas))
+    return out
 
 
 #: Early GEMM2 CTAs (the builder's ``g2_early``, after ROCm/aiter#7788's

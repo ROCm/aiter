@@ -1123,7 +1123,10 @@ def gemm_queue(kc, n_mt):
     # One queue: every GEMM1 item (m-major), then every GEMM2 item. A
     # CTA's first item is static (its block id); each later one comes
     # from one agent claim, issued before the current item's body and
-    # resolved after it. All GEMM1 items are claimed before any GEMM2
+    # resolved after it. LATE_G2 (config.LATE_G2_TOKENS) claims after a
+    # GEMM2 item's body instead: a CTA that still waits for its input then
+    # holds no second item that a free CTA could run (after
+    # yanboshao/mk-g2-claim-1226). All GEMM1 items are claimed before any GEMM2
     # (g2_early relaxes this for its early CTAs only; progress then rests on
     # the other CTAs of each XCC group, see G2E below)
     # item, so a GEMM2 item waits only on GEMM1 items already running.
@@ -1354,6 +1357,7 @@ def gemm_queue(kc, n_mt):
     # CTA 0 or a producer; those claim their first.
     SLOC = bool(kc.SLOC) and not STREAM and not XQ
     DQ = SLOC or CLOC
+    LATE_G2 = bool(kc.LATE_G2) and not XQ
     X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
     if const_expr(DQ):
         R1S, R2S = kc.R1S, kc.R2S
@@ -1585,22 +1589,18 @@ def gemm_queue(kc, n_mt):
                 ).select(fx.Int32(1), fx.Int32(0))
             )
         g1_next = (u < U1) & (go2 == fx.Int32(0))
+        if const_expr(XQ):
+            head = fx.Int32(g1_next.select(x_head, q_head))
+        elif const_expr(DQ):
+            head = fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
+        else:
+            head = q_head
+        claims_now = is_t0
+        if const_expr(LATE_G2):
+            claims_now = is_t0 & (ue < U1)
         claim = _buffer_atomic_add_ret(
             rsrc_ctl,
-            fx.Int32(
-                is_t0.select(
-                    (
-                        fx.Int32(g1_next.select(x_head, q_head))
-                        if XQ
-                        else (
-                            fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
-                            if DQ
-                            else q_head
-                        )
-                    ),
-                    fx.Int32(_OOB),
-                )
-            ),
+            fx.Int32(claims_now.select(head, fx.Int32(_OOB))),
             1,
             SCOPE_DEV,
         )
@@ -1766,6 +1766,9 @@ def gemm_queue(kc, n_mt):
             else:
                 g2_task(*args2, mt_idx, n)
         if is_t0:
+            if const_expr(LATE_G2):  # noqa: SIM102 - preserve DSL staging
+                if ue >= U1:
+                    claim = _buffer_atomic_add_ret(rsrc_ctl, head, 1, SCOPE_DEV)
             if const_expr(XQ):
                 nxq = U1 + claim
                 # go2: the claim was on the GEMM2 head already.
