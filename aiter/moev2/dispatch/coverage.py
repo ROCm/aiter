@@ -17,7 +17,8 @@ tests/moe_dispatch/coverage_checks.py):
   tests/moe_dispatch/row_params_checks.py).
 - `segment_errors`: segments whose `reach` does not hold: "ranked" in no ranking entry,
   "tuned" or "hibernating" in one, "tuned" run by no shipped tuned row, "hibernating"
-  run by one or without a GPU test.
+  run by one or without a GPU test, "ahead" in one or not `ahead_of_dispatch` (and
+  only it).
 - `boundary_errors`: segments whose boundaries break the op chain's dependencies
   (`ops.span_errors`).
 - `fact_variants`: the call facts under which a problem may resolve otherwise, for
@@ -119,6 +120,12 @@ def segment_errors(paths, table=None, used=None, tested=frozenset()) -> list:
     for name, s in sorted(segments.items()):
         if s.reach not in REACHES:
             errors.append(f"{name}: unknown reach {s.reach!r}; known: {REACHES}")
+        elif getattr(s, "ahead_of_dispatch", False) != (s.reach == "ahead"):
+            errors.append(
+                f'{name}: reach "{s.reach}", but `ahead_of_dispatch` is '
+                f"{getattr(s, 'ahead_of_dispatch', False)}; reach \"ahead\" is for the "
+                "segments legacy runs before its dispatch"
+            )
         elif s.reach == "ranked":
             if name not in ranked:
                 errors.append(
@@ -127,6 +134,8 @@ def segment_errors(paths, table=None, used=None, tested=frozenset()) -> list:
                 )
         elif name in ranked:
             errors.append(f'{name}: reach "{s.reach}", but in a ranking entry')
+        elif s.reach == "ahead":
+            pass
         elif s.reach == "tuned":
             if used is not None and name not in used:
                 errors.append(

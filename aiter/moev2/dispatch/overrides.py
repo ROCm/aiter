@@ -34,7 +34,7 @@ def xbf16() -> bool:
 
 
 def online_tune() -> bool:
-    """`AITER_ONLINE_TUNE=1`: tune missing keys on the fly (legacy code only, for now)."""
+    """`AITER_ONLINE_TUNE=1`: tune missing keys on the fly (`online`)."""
     return os.environ.get("AITER_ONLINE_TUNE", "0") == "1"
 
 

@@ -7,9 +7,10 @@ imports it with its helpers: the backend comes from the same environment variabl
 (Opus by default, CK with AITER_USE_CK_MOE_SORTING=1, FlyDSL with
 AITER_USE_FLYDSL_MOE_SORTING=1), and it also runs the local topk ids, the auxiliary
 outputs (the adaptive sort) and FLAT's unsorted input. Segment `sort` runs the plain
-sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels and segment
-`sort.flat` the pass-through of the 1-stage FLAT kernels; `hooks.set_sort_impl` replaces
-it there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 per-1x32
+sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels, segment
+`sort.flat` the pass-through of the 1-stage FLAT kernels and segment `sort.post_reduce`
+the sort of the 1-stage post-reduction kernels; `hooks.set_sort_impl` replaces it
+there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 per-1x32
 (`_fused_decode_sort_quant`, segment `sort.quant_a1`) and fp8 per-1x128
 (`_fused_decode_sort_quant_fp8`, segment `sort.quant_a1_fp8`); they share their buffer
 allocation (`_fused_decode_sort_buffers`). Their legacy gates
@@ -958,6 +959,11 @@ def moe_sorting(
     one-workgroup kernel; the order of the pairs inside an expert is then unspecified and may vary from run to
     run (callers must give every (token, slot) pair its own output row), and every id must be in ``[0, E)``.
     """
+    # The sorters read packed tensors and ignore strides.
+    topk_ids = topk_ids.contiguous()
+    topk_weights = topk_weights.contiguous()
+    if expert_mask is not None:
+        expert_mask = expert_mask.contiguous()
     asm_mode = AsmMoeMode(flat)
     if (
         unordered
@@ -1132,6 +1138,7 @@ def _sorted(run, routing):
 class Sort(Segment):
     name = "sort"
     flat = False  # the FLAT pass-through (`SortFlat`)
+    post_reduce = False  # the post-reduction sort (`SortPostReduce`)
     covers = (Op.SORT, Op.SORT)
     structure_params = frozenset({"block_m"})
     capabilities = (
@@ -1288,12 +1295,18 @@ class SortAux(Sort):
         kernel_name2 = stage2_kwargs.get("kernelName2") or stage2_kwargs.get(
             "kernelName", ""
         )
-        g2 = parse_g2_kname_any(kernel_name2)
-        if c["expert_mask"] is not None and not g2["v2"]:
+        is_opus = run.stage2_func is _opus_a8w4.opus_a8w4_stage2_wrapper
+        g2 = None if is_opus else parse_g2_kname_any(kernel_name2)
+        if c["expert_mask"] is not None and (is_opus or not g2["v2"]):
             raise NotImplementedError(
                 f"MXMOE GEMM2 {kernel_name2!r} does not support expert-parallel; "
                 "use a flydsl_moe2_layout_ GEMM2."
             )
+        atomic = (
+            not _opus_a8w4.stage2_uses_route_reduce(metadata.stage2)
+            if is_opus
+            else g2["atomic"]
+        )
         route_reduce, local_topk_ids = call_params(run)
         sorting_ret = self.run(
             c["topk_ids"],
@@ -1305,7 +1318,7 @@ class SortAux(Sort):
             c["expert_mask"],
             c["num_local_tokens"],
             output_aux=metadata.output_aux,
-            accumulate=g2["atomic"] and not route_reduce,
+            accumulate=atomic and not route_reduce,
             output=c["output"],
             return_local_topk_ids=local_topk_ids,
         )
@@ -1395,6 +1408,79 @@ class SortFlat(Sort):
                 **flat,
             )
         )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                c["topk_ids"],
+                moe_buf,
+            ),
+        )
+
+
+class SortPostReduce(Sort):
+    """The sort of the 1-stage post-reduction kernels (`flat=3`): host-sorted as
+    `sort`, but into an empty buffer without accumulating, which also skips the EP
+    zero-fill. The kernel writes one partial per route and its reduction overwrites
+    every row of the output, the caller's or a new one, which it hands on as
+    `moe_buf`."""
+
+    name = "sort.post_reduce"
+    reach = "tuned"
+    post_reduce = True
+
+    def produces(self, p, params):
+        return Buf("sorted", None, rows="post_reduce", block_m=params.get("block_m"))
+
+    def run(
+        self,
+        topk_ids,
+        topk_weights,
+        num_experts,
+        model_dim,
+        moebuf_dtype,
+        block_size,
+        expert_mask,
+        num_local_tokens,
+        dispatch_policy,
+        output,
+    ):
+        return hooks.sort_impl(moe_sorting)(
+            topk_ids,
+            topk_weights,
+            num_experts,
+            model_dim,
+            moebuf_dtype,
+            block_size,
+            expert_mask,
+            num_local_tokens,
+            dispatch_policy,
+            accumulate=False,
+            flat=AsmMoeMode.POST_REDUCE,
+            output=output,
+        )
+
+    def execute(self, run, params):
+        c = run.c
+        device = c["topk_ids"].device
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = self.run(
+            c["topk_ids"],
+            c["topk_weight"],
+            c.global_E,
+            c.model_dim,
+            c.dtype,
+            run.block_size_M,
+            c["expert_mask"],
+            c["num_local_tokens"],
+            c["moe_sorting_dispatch_policy"],
+            torch.empty((0, 0), dtype=c.dtype, device=device),
+        )
+        moe_buf = c["output"]
+        if moe_buf is None:
+            moe_buf = torch.empty((c.M, c.model_dim), dtype=c.dtype, device=device)
         _sorted(
             run,
             Sorted(
