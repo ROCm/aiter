@@ -25,6 +25,7 @@ from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
     validate_4wave_config,
 )
 from aiter.ops.shuffle import shuffle_weight
+from aiter.test_common import checkAllclose
 
 FP8, BF16 = torch.float8_e4m3fn, torch.bfloat16
 
@@ -82,8 +83,9 @@ def _check(got, x, xs, w, ws, want=None):
     exact, size = a @ b.T, a.abs() @ b.abs().T
     if want is not None:
         exact, size = want(exact, size)
-    error = (got.double() - exact).abs()
-    assert bool((error <= 2**-8 * exact.abs() + 6e-6 * size + 1e-30).all())
+    bound = 2**-8 * exact.abs() + 6e-6 * size + 1e-30  # one for each element
+    got, exact = got.double() / bound, exact / bound
+    assert checkAllclose(got, exact, rtol=0, atol=1, tol_err_ratio=0) == 0
 
 
 SHAPES = [
