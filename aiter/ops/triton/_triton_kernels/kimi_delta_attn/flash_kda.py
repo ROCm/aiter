@@ -520,10 +520,8 @@ def _flash_kda_segment_kernel(
     # in redo_flags if its state ends non-finite, storing no state then; a
     # second launch with ATTEMPT 1 redoes only the flagged programs from the
     # incoming state, with u and U scaled into fp16 range every chunk.
-    # Not merged: at ATTEMPT 0 redo_flags is null (no v) or not yet written.
-    if ATTEMPT == 1:  # noqa: SIM102
-        if tl.load(redo_flags + i_run) == 0:
-            return
+    if ATTEMPT == 1 and tl.load(redo_flags + i_run) == 0:
+        return
 
     chunk_base = tl.load(seg_chunk_base + i_seg).to(tl.int64)
     n_chunks = tl.load(seg_nchunks + i_seg)
