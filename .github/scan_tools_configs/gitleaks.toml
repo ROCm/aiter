@@ -112,3 +112,29 @@ description = "Generated kernel source filenames"
 regexes = [
   '''^asm_[a-z0-9_]+\.cpp$''',
 ]
+
+[[allowlists]]
+description = "Kernel dtype, layout, and buffer-size expressions"
+# Aiter kernels use `key` and `token` as algorithm terms. Gitleaks' generic
+# API key rule can treat nearby dtype/layout expressions as credentials, so
+# match the surrounding syntax rather than broad file paths.
+regexTarget = "match"
+regexes = [
+  '''(?:key_cache|w1)\.dtype\s*==\s*torch\.[A-Za-z0-9_]+''',
+  '''_wide_key,\s*row_bytes=[A-Z][A-Z0-9_]*''',
+  '''arg_sorted_token_ids,\s*_[a-z0-9_]+''',
+]
+
+[[allowlists]]
+description = "Kernel and benchmark fixture labels"
+# These are deterministic fixture names, generated-kernel shape tags, model
+# labels, or source filenames that sit near words such as key/token.
+regexTarget = "match"
+regexes = [
+  '''missing_key\s*=\s*"aux_[A-Za-z0-9_]+"''',
+  '''COMBINED_KEY\s*=\s*"K[0-9A-Za-z_]+"''',
+  '''model_key\s*=\s*"FLUX\.[A-Za-z0-9._-]+"''',
+  '''token\s+[0-9]+,\s*`[0-9]+x[0-9]+x[0-9]+_[A-Za-z0-9_]+`''',
+  '''access,\n``p2p_collectives\.py`''',
+  '''key of a value:\s*topk_fp32_key\.h''',
+]

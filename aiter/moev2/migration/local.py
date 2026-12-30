@@ -125,8 +125,16 @@ def call_facts(call) -> CallFacts:
             global_experts,
             topk_ids.shape[1] if topk_ids.ndim == 2 else 0,
             model_dim,
+            tokens=topk_ids.shape[0],
         )
-        and fused_decode_fp8_inputs(hidden_states, topk_ids, call["topk_weight"]),
+        and fused_decode_fp8_inputs(
+            hidden_states,
+            topk_ids,
+            call["topk_weight"],
+            call["num_local_tokens"],
+            call["moe_sorting_dispatch_policy"],
+            expert_mask,
+        ),
     )
 
 

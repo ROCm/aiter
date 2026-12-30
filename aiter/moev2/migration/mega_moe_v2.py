@@ -123,8 +123,8 @@ class MegaMoEV2Template(PlanSource):
     quant: str = "a8w4"
     swiglu_limit: float = 0.0
     act: str = "silu"
-    situ_beta: float = 1.0
-    situ_linear_beta: float = 1.0
+    situ_beta: float | None = None
+    situ_linear_beta: float | None = None
     small_m_mtprs: tuple | None = None
     combine_wire: str = "auto"
     fuse_shared_expert: bool = False
@@ -194,8 +194,8 @@ class MegaMoEV2Template(PlanSource):
             max_tok_per_rank=self.max_tokens_per_rank,
             swiglu_limit=float(self.swiglu_limit),
             act=self.act,
-            situ_beta=float(self.situ_beta),
-            situ_linear_beta=float(self.situ_linear_beta),
+            situ_beta=self.situ_beta,
+            situ_linear_beta=self.situ_linear_beta,
             small_m_mtprs=self.small_m_mtprs,
             combine_wire=self.combine_wire,
         )

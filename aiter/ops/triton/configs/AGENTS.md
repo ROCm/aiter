@@ -230,6 +230,7 @@ there is no file. Do not change the returned dict.
 | `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
 | `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps` |
 | `MOE-MXFP4-BI` | `gluon` | one key per kernel: `block_m`, `route`, `gemm`, `gu_bm<block_m>`, `w2_bm<block_m>`, `combine`, `tree8` | `block_n`, `block_k`, `num_buffers`, `n_first`, `w_swz`, `mma_k`, `zero_rows`, `num_warps`, `num_stages` and the kernel's tile sizes (`bh`, `br`, `bn`, `bs`, `blk`); `block_m`: `block_m_small`, `block_m_large`, `rows_small`, `token_block` |
+| `MOE-LORA` | `triton` | one key per kernel: `expand`, `shrink` | `BLOCK_SIZE_N` (`expand`) or `BLOCK_SIZE_K` (`shrink`), `num_warps`, `num_stages`, `waves_per_eu` |
 
 - `block_m` is the key. Do not put `BLOCK_SIZE_M` or `block_m` in an entry.
 - `<bucket>` comes from `m2bucket()`: `tiny` (M ≤ 8), `small` (M ≤ 32),
@@ -322,14 +323,40 @@ order.
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
+- The length-aware KV split (bf16 Q, fp8 KV, head size 64, gfx950) supports up
+  to 4 query heads per KV head (`G_LEQ_4`). Larger groups keep the uniform split.
+  It reads `SPLIT_PROGRAMS_PER_CU`, `SPLIT_SEGMENTS_PER_CU`,
+  `SPLIT_DECODE_UNIFORM_MAX_KV`, `SPLIT_SEQ_BLOCK_MIN` and
+  `SPLIT_SEQ_BLOCK_MAX` in the `kv_split` entry,
+  `SPLIT_RUNS_PER_XCD` in the `attn_3d` entry and `SPLIT_SEGMENT_BLOCK_MIN` in
+  the `reduce` entry. A missing key, a sliding window, a query longer than one
+  block, or a batch whose segment count overflows keeps the uniform split.
+- Decode keeps the uniform split through `SPLIT_DECODE_UNIFORM_MAX_KV` tokens.
+  Use the smaller of `max_seqlen_k` and the capacity of one block-table row.
+  A single sequence or a split that cannot give a sequence more segments also
+  keeps the uniform split. The optional `attn_work` hint can rule out a split
+  when the total is short or all rows fill the bound. Do not read GPU lengths
+  on the host. A graph can reuse the same bounds with different lengths.
+- With a loose bound, decode groups adjacent requests on the GPU. The group
+  size is twice the segment cap divided by the uniform segment count. If just
+  one row exceeds half the cutoff and it exceeds the full cutoff, each row
+  lends half its workgroups to that row. The other rows use their remaining
+  halves. Otherwise the group keeps the uniform split. Pad only the last group.
+- `SPLIT_DECODE_NUM_WARPS` and `SPLIT_DECODE_REDUCE_WARPS` set the workgroup
+  sizes for this schedule. Use `SPLIT_DECODE_NUM_STAGES` through
+  `SPLIT_DECODE_PIPELINE_MAX_SEGMENTS` uniform segments per request. For more
+  segments, keep the pipeline depth from `attn_3d`.
+- For short decode (`SKLT`: `max_seqlen_k < 2048`), the gfx950 `reduce` entry
+  uses one wave through `SMALL_SPLIT_MAX` segments.
 
 Triton `attn_decode_2h` supplies `BLOCK_M`, `num_warps`, `num_stages` and
 `waves_per_eu` for the `PACK_TWO_KV_HEADS` mode of `kernel_unified_attention`.
 Its schema is `DT`, and the section itself is the arch's opt-in. It requires
 all-decode with multiple segments, GQA 8, head size 64, page = tile = 64,
 even KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q and at most 65535 slots.
-Windows, softcap, ALiBi, qq_bias, bidirectional query blocks and output scale
-use the ordinary mode. gfx1250 opts in; gfx1250-strict intentionally stays off.
+Windows, softcap, ALiBi, qq_bias, bidirectional query blocks, output scale and
+a length-aware split use the ordinary mode. gfx1250 opts in; gfx1250-strict
+intentionally stays off.
 
 ## Autotune
 

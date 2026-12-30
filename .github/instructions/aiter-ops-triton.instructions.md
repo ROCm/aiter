@@ -173,6 +173,11 @@ In unified attention configs, flag:
   `configs/AGENTS.md#unified-attention` and `aiter/ops/triton/README.md`.
 - A new `attn_decode_2h` section on an arch without measurements there. The
   section alone turns the two-head constexpr mode on for that arch.
+- A `kv_split` entry with `SPLIT_PROGRAMS_PER_CU` but without the other
+  length-aware `SPLIT_*` keys (see `configs/AGENTS.md#unified-attention`). The
+  split then silently falls back to the uniform one. An entry without a
+  `G_LEQ_4` key opts in every GQA group; that regressed GPT-OSS TP8 (8 Q / 1 KV
+  heads) to 0.84x.
 
 In the gated delta rule `chunk_fwd_kernel_o_opt_vk` dispatch rules, flag:
 
