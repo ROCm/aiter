@@ -366,13 +366,13 @@ def flydsl_hgemm_workspace_shape_supported(params: dict, m: int, n: int, k: int)
     return validate_gemm_a16w16_candidate(m, n, k, config) is not None
 
 
-def _packed_aligned(x: Tensor) -> Tensor:
-    """``x``, or a copy of it with the packed rows and the 16-byte-aligned base and row
-    stride that the gfx950 DMA kernels' launchers require. ``contiguous()`` alone keeps a
-    packed view with another base, such as ``buf[1:].view(...)``, and the stride of a
-    single row cut from a wider buffer."""
+def _packed_aligned(x: Tensor, *, row_stride: bool = False) -> Tensor:
+    """``x``, or a copy of it with the packed rows and the 16-byte-aligned base that the
+    gfx950 DMA kernels' launchers require. ``contiguous()`` alone keeps a packed view with
+    another base, such as ``buf[1:].view(...)``. It also keeps the stride of a single row
+    cut from a wider buffer: ``row_stride`` is for the launchers that check that too."""
     x = x.contiguous()
-    if x.data_ptr() % 16 or x.stride(0) * x.element_size() % 16:
+    if x.data_ptr() % 16 or (row_stride and x.stride(0) * x.element_size() % 16):
         x = x.clone(memory_format=torch.contiguous_format)
     return x
 
@@ -643,7 +643,7 @@ def flydsl_hgemm(
                 or a.stride(0) * a.element_size() % 16
                 or a.data_ptr() % 16
             ):
-                a = _packed_aligned(a)
+                a = _packed_aligned(a, row_stride=True)
             return gemm_a16w16_ring_splitk(
                 a,
                 _packed_aligned(b),
@@ -697,7 +697,8 @@ def flydsl_hgemm(
             )
 
     with torch.cuda.stream(launch_stream):
-        a, b = _packed_aligned(a), _packed_aligned(b)
+        a = _packed_aligned(a, row_stride=True)
+        b = _packed_aligned(b, row_stride=True)
         if bias is not None:
             bias = bias.contiguous()
 

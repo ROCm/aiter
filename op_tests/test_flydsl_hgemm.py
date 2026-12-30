@@ -17,11 +17,13 @@ Run:
 """
 
 import argparse
+import contextlib
 import itertools
 from unittest.mock import patch
 
 import pandas as pd
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import aiter
 from aiter import dtypes
@@ -30,6 +32,7 @@ from aiter.ops.flydsl import flydsl_hgemm
 from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
 from aiter.ops.flydsl.gemm_kernels import (
     SMALL_M_POLICIES,
+    _packed_aligned,
     flydsl_hgemm_kernel_name,
     flydsl_hgemm_policy_runs_on,
     get_flydsl_hgemm_kernel_params,
@@ -1539,29 +1542,73 @@ def test_hgemm_band(m, n, k, dtype):
     return ret
 
 
+def _strided_operand(rows, k, dtype, kind):
+    """[rows, k]: transposed ("t"), every second column ("s"), packed from an odd element
+    ("o"), or all but the first column of a wider buffer ("p")."""
+    if kind == "t":
+        return torch.empty((k, rows), dtype=dtype, device="cuda").uniform_(-1, 1).t()
+    if kind == "o":
+        flat = torch.empty(rows * k + 1, dtype=dtype, device="cuda").uniform_(-1, 1)
+        return flat[1:].view(rows, k)
+    if kind == "p":
+        wide = torch.empty((rows, k + 1), dtype=dtype, device="cuda")
+        return wide.uniform_(-1, 1)[:, 1:]
+    wide = torch.empty((rows, k * 2), dtype=dtype, device="cuda").uniform_(-1, 1)
+    return wide[:, ::2]
+
+
+# The full-tile config of the tuned gfx950 rows for M 1 to 16, N 2560, K 640
+_FULL_TILE_CONFIG = {
+    "block_m": 16,
+    "block_n": 16,
+    "block_k": 128,
+    "stages": 6,
+    "split_k": 1,
+    "m_waves": 1,
+    "n_waves": 1,
+    "k_waves": 1,
+    "group_m": 0,
+    "policy": "ft",
+}
+
+
+@contextlib.contextmanager
+def _pinned_row(m, n, k, dtype, config):
+    """The tuned table holds one FlyDSL row, ``config``'s, for this shape."""
+    import aiter.tuned_gemm as tuned
+
+    name = flydsl_hgemm_kernel_name(
+        dtype=dtype,
+        out_dtype=dtype,
+        has_bias=False,
+        target_gfx=get_gfx_runtime(),
+        config={"use_half_tile_interleaved": False, **config},
+    )
+    key = (get_gfx_runtime(), get_cu_num(), m, n, k, False, str(dtype), str(dtype))
+    row = {"libtype": "flydsl", "solidx": 0, "splitK": 1, "kernelName": name}
+    tuned.get_GEMM_A16W16_config.cache_clear()
+    try:
+        with patch.object(
+            tuned,
+            "get_GEMM_A16W16_config_",
+            return_value={(*key, False, False): row},
+        ):
+            selected = tuned.get_GEMM_A16W16_config(
+                m, n, k, False, str(dtype), str(dtype)
+            )
+            assert selected["kernelName"] == name, f"{selected} runs, not {name}"
+            yield
+    finally:
+        tuned.get_GEMM_A16W16_config.cache_clear()
+
+
 @benchmark()
 def test_hgemm_tuned_strides(m, n, k, dtype, layout):
     from aiter.tuned_gemm import gemm_a16w16_out
 
     torch.manual_seed(SEED)
-
-    def operand(rows, kind):
-        """[rows, k]: transposed, every second column, packed from an odd element, or all
-        but the first column of a wider buffer."""
-        if kind == "t":
-            return (
-                torch.empty((k, rows), dtype=dtype, device="cuda").uniform_(-1, 1).t()
-            )
-        if kind == "o":
-            flat = torch.empty(rows * k + 1, dtype=dtype, device="cuda").uniform_(-1, 1)
-            return flat[1:].view(rows, k)
-        if kind == "p":
-            wide = torch.empty((rows, k + 1), dtype=dtype, device="cuda")
-            return wide.uniform_(-1, 1)[:, 1:]
-        wide = torch.empty((rows, k * 2), dtype=dtype, device="cuda").uniform_(-1, 1)
-        return wide[:, ::2]
-
-    a, w = operand(m, layout[0]), operand(n, layout[1])
+    a = _strided_operand(m, k, dtype, layout[0])
+    w = _strided_operand(n, k, dtype, layout[1])
     out = torch.empty((m, n), dtype=dtype, device="cuda")
     ref = run_torch(a, w, dtype)
 
@@ -1600,6 +1647,51 @@ def test_hgemm_tuned_strides(m, n, k, dtype, layout):
     )
     assert err == 0, f"strided graph mismatch {err}"
     return ret
+
+
+def check_packed_aligned():
+    """A copy only where a launcher needs one: ``row_stride`` decides for a single row
+    whose base is aligned and whose stride is not."""
+    row = torch.zeros((1, 1537), dtype=dtypes.bf16, device="cuda")[:, :1536]
+    assert _packed_aligned(row).data_ptr() == row.data_ptr()
+    copy = _packed_aligned(row, row_stride=True)
+    assert copy.data_ptr() != row.data_ptr() and copy.stride(0) == 1536
+    packed = torch.zeros((16, 640), dtype=dtypes.bf16, device="cuda")
+    assert _packed_aligned(packed, row_stride=True).data_ptr() == packed.data_ptr()
+
+
+class _CopyStreams(TorchDispatchMode):
+    """Records the current stream at each ``clone``."""
+
+    def __init__(self):
+        super().__init__()
+        self.streams = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.clone.default:
+            self.streams.append(torch.cuda.current_stream())
+        return func(*args, **(kwargs or {}))
+
+
+def check_copies_on_launch_stream(m, n, k, dtype, config):
+    """``flydsl_hgemm(stream=...)`` copies misaligned operands and a strided bias on that
+    stream. Nothing orders the launch after a copy on the caller's current stream."""
+    torch.manual_seed(SEED)
+    a = _strided_operand(m, k, dtype, "o")
+    w = _strided_operand(n, k, dtype, "o")
+    bias = _strided_operand(1, n, dtype, "s")[0]
+    out = torch.empty((m, n), dtype=dtype, device="cuda")
+    ref = a.float() @ w.float().t() + bias.float()
+    stream = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    with _CopyStreams() as copies:
+        flydsl_hgemm(a, w, out, bias, **config, stream=stream)
+    stream.synchronize()
+    assert copies.streams == [stream] * 3, f"copies made on {copies.streams}"
+    err = checkAllclose(
+        ref, out.float(), rtol=1e-2, atol=1e-2, msg="copies on launch stream"
+    )
+    assert err == 0, f"copies on launch stream: {err:.2%} outside tolerance"
 
 
 def check_band_rejects():
@@ -2676,22 +2768,31 @@ def main():
                     if (m, n, k) in wanted
                 ],
             )
-    summarize(
-        "tuned HGEMM strided inputs",
-        [
+    strides = []
+    if band:
+        # Pinned rows: a change to the tuned tables must not send a case to torch.
+        for m, n, k in (
+            (16, 18432, 1536),
+            (112, 20480, 7168),
+            (16, 2560, 640),
+            (1, 2560, 640),  # contiguous() keeps a single row's stride
+        ):
+            config = band_stream_config(m, n, k) or _FULL_TILE_CONFIG
+            with _pinned_row(m, n, k, dtypes.bf16, config):
+                strides += [
+                    test_hgemm_tuned_strides(m, n, k, dtypes.bf16, layout)
+                    for layout in ("ss", "st", "ts", "tt", "oo", "pp")
+                ]
+        check_packed_aligned()
+        check_copies_on_launch_stream(16, 2560, 640, dtypes.bf16, _FULL_TILE_CONFIG)
+    else:
+        strides += [
             test_hgemm_tuned_strides(m, n, k, dtypes.bf16, layout)
             for (m, n, k), layout in itertools.product(
-                # band-stream tiles, and full-tile ones
-                (
-                    (16, 18432, 1536),
-                    (112, 20480, 7168),
-                    (16, 2560, 640),
-                    (1, 2560, 640),  # contiguous() keeps a single row's stride
-                ),
-                ("ss", "st", "ts", "tt", "oo", "pp"),
+                ((16, 18432, 1536), (112, 20480, 7168)), ("ss", "st", "ts", "tt")
             )
-        ],
-    )
+        ]
+    summarize("tuned HGEMM strided inputs", strides)
     if get_gfx_runtime() in SMALL_M_ARCHS and dtypes.bf16 in args.dtype:
         _run_small_m_checks(args.small_m_rows)
     if band:
