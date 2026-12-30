@@ -1,0 +1,7 @@
+[
+  {"dtype": "bf16", "batch": 1, "heads": 56, "seq_q": 10816, "seq_kv": 10816, "block": 64, "head_group": 2},
+  {"dtype": "f16", "batch": 1, "heads": 16, "seq_q": 4096, "seq_kv": 4096, "block": 64, "sparsity": 0.9, "head_group": 16},
+  {"dtype": "f16", "batch": 1, "heads": 16, "seq_q": 4096, "seq_kv": 4096, "block": 128, "sparsity": 0.9, "head_group": 16},
+  {"dtype": "bf16", "batch": 1, "heads": 16, "seq_q": 4096, "seq_kv": 4096, "block": 64, "sparsity": 0.9, "head_group": 16},
+  {"dtype": "bf16", "batch": 1, "heads": 16, "seq_q": 4096, "seq_kv": 4096, "block": 128, "sparsity": 0.9, "head_group": 16}
+]

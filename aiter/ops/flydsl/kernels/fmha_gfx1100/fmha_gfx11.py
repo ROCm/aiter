@@ -39,6 +39,7 @@ from ...fmha_kernels import (
     _storage_overlaps,
     _torch_dtype_to_str,
 )
+from .compact_index_gfx11 import STEP, build_compact_index
 from .flash_attn_func_gfx11 import (
     LDS_LIMIT_BYTES,
     build_flash_attn_func_module_gfx11,
@@ -80,6 +81,9 @@ def _get_kernel_gfx11(
     guard_v_store: bool,
     vt_rows: int,
     group_queries: bool,
+    sparse_block: int = 0,
+    sparse_capacity: int = 0,
+    compact_sparse: bool = False,
 ):
     # device_index intentionally participates in the cache key.
     return build_flash_attn_func_module_gfx11(
@@ -93,6 +97,10 @@ def _get_kernel_gfx11(
         block_n=block_n,
         vt_rows=vt_rows,
         group_queries=group_queries,
+        sparse_block=sparse_block,
+        sparse_capacity=sparse_capacity,
+        compact_sparse=compact_sparse,
+        double_buffer=not compact_sparse,
         head_group=head_group,
         head_strides=head_strides,
         narrow_q=narrow_q,
@@ -465,6 +473,262 @@ def _gfx11_config(
     return 16, 32, None
 
 
+@cache
+def _gfx1151_sparse_tuning():
+    """Load exact compact-mask scheduling overrides independently of dense FMHA."""
+    path = (
+        Path(__file__).resolve().parents[2] / "configs" / "fmha" / "gfx1151_sparse.json"
+    )
+    try:
+        with path.open(encoding="utf-8") as f:
+            rows = json.load(f)
+    except FileNotFoundError:
+        return {}
+
+    rules = {}
+    for row in rows:
+        dtype, block = row["dtype"], row["block"]
+        batch, heads = row["batch"], row["heads"]
+        sq, sk = row["seq_q"], row["seq_kv"]
+        sparsity = row.get("sparsity")
+        group = row["head_group"]
+        if (
+            dtype not in ("bf16", "f16")
+            or any(
+                type(x) is not int or x < 1
+                for x in (block, batch, heads, sq, sk, group)
+            )
+            or block not in (64, 128)
+            or sq % block
+            or sk % block
+            or heads % group
+            or (sparsity is not None and not _valid_sparsity(sparsity))
+        ):
+            raise ValueError(f"invalid gfx1151 sparse tuning rule: {row}")
+        key = (dtype, batch, heads, sq, sk, block, sparsity)
+        if key in rules:
+            raise ValueError(f"duplicate gfx1151 sparse tuning rule: {key}")
+        rules[key] = group
+    return rules
+
+
+def _valid_sparsity(value):
+    return type(value) in (float, int) and 0 <= value <= 1
+
+
+def _gfx1151_sparse_head_group(dtype, batch, heads, sq, sk, block, sparsity):
+    # Caller-supplied sparsity is a scheduling hint. Never read the mask on host.
+    rules = _gfx1151_sparse_tuning()
+    shape = (dtype, batch, heads, sq, sk, block)
+    default = 2 if heads % 2 == 0 else 1
+    return rules.get((*shape, sparsity), rules.get((*shape, None), default))
+
+
+def _compact_row_limit(sk):
+    # Each mask row reserves one int32 descriptor per physical KV step.
+    # The GPU buffer bound is strict, including for an exactly 2 GiB table.
+    return (_BUFFER_LIMIT_BYTES - 1) // ((sk // STEP) * 4)
+
+
+def _compact_launch_shape(batch, heads, nq, sk):
+    """Keep entire query heads together where possible. Never partition KV."""
+    limit = _compact_row_limit(sk)
+    if limit < 1:
+        raise ValueError("one compact index row must be smaller than 2 GiB")
+    if batch * heads * nq <= limit:
+        return batch, heads, nq
+    if heads * nq <= limit:
+        return limit // (heads * nq), heads, nq
+    if nq > limit:
+        return 1, 1, limit
+    # Balance head groups so e.g. 56 heads with room for 41 use 28 + 28
+    # and share the same compiled kernel, instead of building for 41 and 15.
+    per_launch = limit // nq
+    groups = -(-heads // per_launch)
+    return 1, -(-heads // groups), nq
+
+
+def _compact_sparse_mask(mask, sizes, block):
+    """Convert a validated boolean mask to ordered 16-key descriptors on device."""
+    import flydsl.expr as fx
+
+    from ..tensor_shim import _run_compiled, ptr_arg
+
+    row_shape, nk = mask.shape[:-1], mask.size(-1)
+    rows = math.prod(row_shape)
+    capacity = nk * (block // STEP)
+    if rows > _compact_row_limit(nk * block):
+        raise ValueError("compact index buffer must be smaller than 2 GiB")
+    stream = torch.cuda.current_stream(mask.device)
+    mask.record_stream(stream)
+    sizes.record_stream(stream)
+    selected = mask.to(torch.int32, memory_format=torch.contiguous_format)
+    indices = sizes.new_empty((*row_shape, capacity))
+    counts = sizes.new_empty(row_shape)
+    _run_compiled(
+        build_compact_index(nk, block),
+        ptr_arg(selected, fx.Int32),
+        ptr_arg(sizes, fx.Int32),
+        ptr_arg(indices, fx.Int32),
+        ptr_arg(counts, fx.Int32),
+        rows,
+        stream,
+    )
+    return indices, counts
+
+
+def _block_sparse_attn_gfx1151(
+    q,
+    k,
+    v,
+    indices=None,
+    counts=None,
+    sizes=None,
+    *,
+    block=64,
+    mask=None,
+    sparsity=None,
+):
+    """Inference only. BHSD inputs and BHSD output backed by BSHD storage.
+
+    Supply either a boolean mask [B,H,Nq,Nk] or absolute int32 KV block IDs
+    [B,H,Nq,C] with active counts [B,H,Nq]. The latter preserves caller order
+    and requires unique in-range IDs and counts in [0,C]. Both use int32 sizes
+    [Nk] in [0,block] for physically padded KV blocks. Empty rows return zero.
+
+    The mask path compacts live key groups on device. It accepts ordinary V
+    or a contiguous [B,H,Sk/16,D,16] tensor with the last two axes transposed
+    ahead of time. Optional sparsity is the host-side target fraction of
+    skipped blocks in [0,1]. It only selects a schedule. The mask alone
+    determines the selected blocks and is never copied back to the host.
+    Oversized index tables are built and consumed in independent ranges
+    of batches, heads or query blocks on the current stream.
+    """
+    from aiter.jit.utils.chip_info import get_gfx_runtime_device
+
+    compact = mask is not None
+    if sparsity is not None and (not compact or not _valid_sparsity(sparsity)):
+        raise ValueError("sparsity requires a mask and a host number in [0, 1]")
+    if compact:
+        if indices is not None or counts is not None:
+            raise ValueError("pass either mask or indices and counts")
+        metadata = (mask,)
+    else:
+        if indices is None or counts is None:
+            raise ValueError("expected mask or both indices and counts")
+        metadata = (indices, counts)
+    if sizes is None:
+        raise ValueError("expected valid KV block sizes")
+    if not q.is_cuda or any(t.device != q.device for t in (k, v, sizes, *metadata)):
+        raise ValueError("all sparse inputs must share a GPU")
+    if q.ndim != 4 or k.ndim != 4 or q.shape[:2] != k.shape[:2]:
+        raise ValueError("expected BHSD with matching batch and heads")
+    batch, heads, sq, dim = q.shape
+    sk = k.size(2)
+    if (
+        type(block) is not int
+        or block not in (64, 128)
+        or min(batch, heads, sq, sk) == 0
+        or sq % block
+        or sk % block
+        or dim != 128
+        or k.size(3) != dim
+    ):
+        raise ValueError("expected D=128 and nonempty padded 64 or 128 token blocks")
+    if q.dtype not in (torch.float16, torch.bfloat16) or not (
+        q.dtype == k.dtype == v.dtype
+    ):
+        raise ValueError("expected matching BF16 or FP16 inputs")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
+        raise ValueError("block sparse attention only supports inference")
+    row_shape = (batch, heads, sq // block)
+    nk = sk // block
+    packed = compact and v.ndim == 5
+    if packed:
+        if (
+            v.shape != (batch, heads, sk // STEP, dim, STEP)
+            or not v.is_contiguous()
+            or v.data_ptr() % 16
+        ):
+            raise ValueError("expected aligned contiguous packed V [B,H,Sk/16,D,16]")
+    elif v.shape != k.shape:
+        raise ValueError("expected V with the same shape as K")
+    if sizes.shape != (nk,):
+        raise ValueError("incorrect block size table geometry")
+    if compact:
+        if mask.shape != (*row_shape, nk) or mask.dtype != torch.bool:
+            raise ValueError("expected boolean block mask [B,H,Nq,Nk]")
+    elif (
+        indices.ndim != 4
+        or indices.shape[:-1] != row_shape
+        or not 0 < indices.size(-1) <= nk
+        or counts.shape != row_shape
+    ):
+        raise ValueError("incorrect block table geometry")
+    for t in ((sizes,) if compact else (sizes, indices, counts)):
+        if (
+            t.dtype != torch.int32
+            or not t.is_contiguous()
+            or t.nbytes >= _BUFFER_LIMIT_BYTES
+        ):
+            raise ValueError("expected contiguous int32 metadata below 2 GiB")
+    with torch.cuda.device(q.device):
+        arch = get_gfx_runtime_device(q.device.index)
+        if arch != "gfx1151":
+            raise ValueError("block sparse attention requires gfx1151")
+        if compact:
+            if heads * max(sq, sk) * dim * q.element_size() >= _BUFFER_LIMIT_BYTES:
+                raise ValueError("one sparse batch slice must be smaller than 2 GiB")
+            chunks = _compact_launch_shape(*row_shape, sk)
+            if chunks != row_shape:
+                return _chunked_mask_forward(
+                    q, k, v, sizes, block, arch, sparsity, mask, chunks
+                )
+        return _sparse_forward_part(
+            q, k, v, sizes, block, arch, sparsity, mask, indices, counts
+        )
+
+
+def _chunked_mask_forward(q, k, v, sizes, block, arch, sparsity, mask, chunks):
+    # Copy each result into the usual BSHD storage so the stream can reuse
+    # the previous index table and partial output on the next launch.
+    batch, heads, sq, dim = q.shape
+    nb, nh, nr = chunks
+    out = q.new_empty((batch, sq, heads, dim)).transpose(1, 2)
+    for i in range(0, batch, nb):
+        for j in range(0, heads, nh):
+            part = (slice(i, i + nb), slice(j, j + nh))
+            for r in range(0, sq // block, nr):
+                tokens = (*part, slice(r * block, (r + nr) * block))
+                rows = mask[part][..., r : r + nr, :]
+                out[tokens].copy_(
+                    _sparse_forward_part(
+                        q[tokens], k[part], v[part], sizes, block, arch, sparsity, rows
+                    )
+                )
+    return out
+
+
+def _sparse_forward_part(
+    q, k, v, sizes, block, arch, sparsity, mask, indices=None, counts=None
+):
+    compact = mask is not None
+    if compact:
+        indices, counts = _compact_sparse_mask(mask, sizes, block)
+        if v.ndim == 4:
+            v.record_stream(torch.cuda.current_stream(q.device))
+            v = v.unflatten(2, (-1, STEP)).transpose(-1, -2).contiguous()
+        v = v.view_as(k)
+    out = _forward_gfx11(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        arch=arch,
+        _sparse=(block, compact, sparsity, indices, counts, sizes),
+    )
+    return out.transpose(1, 2)
+
+
 def flash_attn_func_gfx11(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -477,6 +741,35 @@ def flash_attn_func_gfx11(
     return_lse: bool = False,
     arch: str = "",
     descales: tuple = (None, None, None),
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Dense gfx11 BSHD forward, with optional natural-log LSE."""
+    return _forward_gfx11(
+        q,
+        k,
+        v,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        stream=stream,
+        out=out,
+        return_lse=return_lse,
+        arch=arch,
+        descales=descales,
+    )
+
+
+def _forward_gfx11(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    causal: bool = False,
+    softmax_scale: float | None = None,
+    stream: torch.cuda.Stream | None = None,
+    out: torch.Tensor | None = None,
+    return_lse: bool = False,
+    arch: str = "",
+    descales: tuple = (None, None, None),
+    _sparse=None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """``flydsl_flash_attn_func`` for a gfx11 device; the caller has checked
     that q, k and v are CUDA tensors on one device. ``arch`` is the base arch
@@ -563,7 +856,20 @@ def flash_attn_func_gfx11(
             raise ValueError("out must not overlap q, k, v, or FP8 descale storage")
     tuned = None
     # LSE and plain output must use identical tiles and reduction order.
-    if arch == "gfx1151":
+    sparse_block = sparse_capacity = 0
+    sparse_meta = None
+    compact_sparse = False
+    if _sparse is not None:
+        sparse_block, compact_sparse, sparsity, *sparse_meta = _sparse
+        sparse_capacity = sparse_meta[0].size(-1)
+        # Four waves own 64 queries. Each step stages 16 keys of a logical block.
+        head_group = 1
+        if compact_sparse:
+            head_group = _gfx1151_sparse_head_group(
+                dtype_str, batch, num_heads, seq_q, seq_kv, sparse_block, sparsity
+            )
+        tuned = (4, 16, head_group, False, 1, False, 2, False)
+    elif arch == "gfx1151":
         tuned = _gfx11_override(
             arch,
             dtype_str,
@@ -614,7 +920,7 @@ def flash_attn_func_gfx11(
         strides = _gfx11_checked_strides((q, k, v), direct, blocks)
         if strides is not None:
             break
-        if tuned is None:
+        if tuned is None or sparse_meta is not None:
             raise ValueError(
                 "one batch slice of q/k/v, padded to the kernel's query / "
                 "key block, must be smaller than 2 GiB"
@@ -651,6 +957,9 @@ def flash_attn_func_gfx11(
         with nullcontext() if own_stream else torch.cuda.stream(launch_stream):
             for tensor in (q, k, v):
                 tensor.record_stream(launch_stream)
+            if sparse_meta is not None:
+                for tensor in sparse_meta:
+                    tensor.record_stream(launch_stream)
             if out is not None:
                 out.record_stream(launch_stream)
 
@@ -705,6 +1014,9 @@ def flash_attn_func_gfx11(
                 guard_v_store=guard_v_store,
                 vt_rows=vt_rows,
                 group_queries=group_queries,
+                sparse_block=sparse_block,
+                sparse_capacity=sparse_capacity,
+                compact_sparse=compact_sparse,
             )
             exe(
                 q_c,
@@ -720,6 +1032,7 @@ def flash_attn_func_gfx11(
                 v_batch_stride=strides[2][1],
                 lse=lse,
                 partial=partial,
+                sparse_meta=sparse_meta,
             )
             if out is not None and not write_in_place:
                 out.copy_(o)

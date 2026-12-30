@@ -36,9 +36,11 @@ from ..tensor_shim import (
     buf_base_i64,
     buf_copy_load,
     buf_copy_store,
+    buf_scalar_load,
     ptr_arg,
     ptr_buf_tensor,
 )
+from .compact_index_gfx11 import ENCODING, STEP
 
 KERNEL_NAME = "flash_attn_func_gfx11_kernel"
 
@@ -119,11 +121,17 @@ def build_flash_attn_func_module_gfx11(
     split_kv=1,
     guard_v_store=False,
     group_queries=False,
+    sparse_block=0,
+    sparse_capacity=0,
+    compact_sparse=False,
 ):
     """Build the gfx11 Flash Attention forward kernel.
 
     Args:
         num_heads, head_dim: compile-time head geometry (``head_dim % 8 == 0``).
+        sparse_block: logical square tile size, or zero for dense attention.
+        sparse_capacity: maximum number of index entries per query tile.
+        compact_sparse: use encoded live 16-key tiles and pretransposed V.
         narrow_q: read contiguous Q with element-aligned 16-bit buffer loads.
         split_kv: use this many nonempty KV partitions for one query. Supply
             partial as contiguous FP32 [batch, heads, split_kv, head_dim + 4].
@@ -200,6 +208,27 @@ def build_flash_attn_func_module_gfx11(
     ND = DP // WMMA_MNK
     BLOCK_M = WMMA_MNK * num_waves
     BLOCK_N = block_n
+    if sparse_block and (
+        sparse_block not in (64, 128)
+        or sparse_block % BLOCK_M
+        or sparse_block % BLOCK_N
+        or not 0 < sparse_capacity < 2**29
+        or causal
+        or kv_tail
+        or return_lse
+        or group_queries
+        or split_kv != 1
+    ):
+        raise ValueError("invalid gfx11 block-sparse geometry or mode")
+    if compact_sparse and (
+        not sparse_block
+        or BLOCK_N != STEP
+        or D != 128
+        or num_waves != 4
+        or v_token_stride != D
+    ):
+        raise ValueError("invalid compact sparse tile or packed V stride")
+    SUBTILES = sparse_block // BLOCK_N
     NK = BLOCK_N // WMMA_MNK
     THREADS = num_waves * WAVE_SIZE
     TOK = H * D  # elements between consecutive Q / O tokens (BSHD)
@@ -261,6 +290,9 @@ def build_flash_attn_func_module_gfx11(
         V: fx.Pointer,
         O: fx.Pointer,
         LSE: fx.Pointer,
+        Indices: fx.Pointer,
+        Counts: fx.Pointer,
+        Sizes: fx.Pointer,
         seq_q: fx.Int32,
         seq_kv: fx.Int32,
         q_bstride: fx.Int32,
@@ -418,6 +450,32 @@ def build_flash_attn_func_module_gfx11(
             n_tiles = n_kv_tiles
 
         # ---- K / V tile staging: global -> VGPRs -> LDS (K row-major, V^T) ----
+        if const_expr(sparse_block > 0):
+            # Each wave in this workgroup reads the same shortlist. The list
+            # describes logical blocks, independent of the physical LDS tile.
+            nq = seq_q // sparse_block
+            nk = seq_kv // sparse_block
+            meta_row = (bat * H + head) * nq + qblk // (sparse_block // BLOCK_M)
+            rows = (fx.Int64(bat) + 1) * H * fx.Int64(nq)
+            idx_buf = ptr_buf_tensor(
+                Indices, num_records_bytes=rows * sparse_capacity * 4
+            )
+            count_buf = ptr_buf_tensor(Counts, num_records_bytes=rows * 4)
+            size_buf = ptr_buf_tensor(Sizes, num_records_bytes=fx.Int64(nk) * 4)
+            count = fx.Int32(buf_scalar_load(count_buf, meta_row))
+            count = (count > 0).select(count, fx.Int32(0))
+            count = (count > sparse_capacity).select(fx.Int32(sparse_capacity), count)
+            n_tiles = count if const_expr(compact_sparse) else count * SUBTILES
+
+        def sparse_id(tile):
+            slot = tile if const_expr(compact_sparse) else tile // SUBTILES
+            pos = meta_row * sparse_capacity + slot
+            block = fx.Int32(buf_scalar_load(idx_buf, pos))
+            if const_expr(compact_sparse):
+                return block
+            block = (block < 0).select(fx.Int32(0), block)
+            return (block < nk).select(block, fx.Int32(0))
+
         def k_chunk(i):
             chunk = tid + i * THREADS
             if const_expr(K_PER_THR * THREADS > K_CHUNKS):
@@ -432,7 +490,12 @@ def build_flash_attn_func_module_gfx11(
             return blk
 
         def gload_tile(tile):
-            key0 = (first_tile + tile) * BLOCK_N
+            if const_expr(compact_sparse):
+                key0 = (sparse_id(tile) // ENCODING) * STEP
+            elif const_expr(sparse_block > 0):
+                key0 = sparse_id(tile) * sparse_block + (tile % SUBTILES) * BLOCK_N
+            else:
+                key0 = (first_tile + tile) * BLOCK_N
             kregs = []
             for i in range_constexpr(K_PER_THR):
                 chunk = k_chunk(i)
@@ -441,16 +504,22 @@ def build_flash_attn_func_module_gfx11(
                     g_load8(k_buf, kv_off(key0 + row, TOK_K, HK) + (chunk % DBLKS) * 8)
                 )
             vregs = []
-            for i in range_constexpr(V_PER_THR):
-                blk = v_block(i)
-                kb0 = key0 + (blk // DBLKS) * vt_rows
-                d0 = (blk % DBLKS) * 8
-                vregs.append(
-                    [
-                        g_load8(v_buf, kv_off(kb0 + r, TOK_V, HV) + d0)
-                        for r in range_constexpr(vt_rows)
-                    ]
-                )
+            if const_expr(compact_sparse):
+                # One [D, 16] block per step, two aligned loads per channel.
+                for i in range_constexpr(K_PER_THR):
+                    chunk = k_chunk(i)
+                    vregs.append(g_load8(v_buf, key0 * D + chunk * 8))
+            else:
+                for i in range_constexpr(V_PER_THR):
+                    blk = v_block(i)
+                    kb0 = key0 + (blk // DBLKS) * vt_rows
+                    d0 = (blk % DBLKS) * 8
+                    vregs.append(
+                        [
+                            g_load8(v_buf, kv_off(kb0 + r, TOK_V, HV) + d0)
+                            for r in range_constexpr(vt_rows)
+                        ]
+                    )
             return kregs, vregs
 
         def store_v_tile(vregs, bb):
@@ -482,7 +551,12 @@ def build_flash_attn_func_module_gfx11(
                 lds_view(bb + (chunk // DBLKS) * K_ROW + (chunk % DBLKS) * 8, 8).store(
                     Vec(kregs[i])
                 )
-            if const_expr(guard_v_store and V_BLOCKS < THREADS):
+            if const_expr(compact_sparse):
+                for i in range_constexpr(K_PER_THR):
+                    chunk = k_chunk(i)
+                    dst = bb + K_SIZE + (chunk // 2) * V_ROW + (chunk % 2) * 8
+                    lds_view(dst, 8).store(Vec(vregs[i]))
+            elif const_expr(guard_v_store and V_BLOCKS < THREADS):
                 # Extra threads read the last block. Only its owner needs to
                 # transpose and store it. All threads still reach the barrier.
                 if tid < V_BLOCKS:
@@ -540,6 +614,11 @@ def build_flash_attn_func_module_gfx11(
             nxt = j32 + 1
             nxt = (nxt < n_tiles).select(nxt, j32)
             next_regs = gload_tile(nxt)
+            if const_expr(compact_sparse):
+                valid = sparse_id(j32) % ENCODING
+            elif const_expr(sparse_block > 0):
+                size = fx.Int32(buf_scalar_load(size_buf, sparse_id(j32)))
+                valid = size - (j32 % SUBTILES) * BLOCK_N
             # Keep the prefetch at the top of the body; the machine scheduler would
             # otherwise sink it next to its LDS store and lose the overlap.
             fx.rocdl.sched_barrier(0)
@@ -563,6 +642,9 @@ def build_flash_attn_func_module_gfx11(
                         x = (key > q_row).select(fx.Float32(NEG_BIG), x)
                     if const_expr(kv_tail):
                         x = (key >= seq_kv).select(fx.Float32(NEG_BIG), x)
+                    if const_expr(sparse_block > 0):
+                        col = hh + (kb * 16 + 2 * si)
+                        x = (col >= valid).select(fx.Float32(NEG_BIG), x)
                     row.append(x)
                 s_vals.append(row)
 
@@ -588,6 +670,9 @@ def build_flash_attn_func_module_gfx11(
                 own = []
                 for si in range_constexpr(8):
                     p = _exp2(fx.fma(s_vals[kb][si], fx.Float32(SCALE_LOG2), neg_mc))
+                    if const_expr(sparse_block > 0):
+                        # A zero-length subtile can precede the first valid key.
+                        p = (valid > 0).select(p, fx.Float32(0.0))
                     l_new = l_new + p
                     own.append(p)
                 ownp = [
@@ -624,6 +709,8 @@ def build_flash_attn_func_module_gfx11(
         # ---- epilogue: O = O^T / l, 128-bit stores ----
         l_fin = fx.Float32(results[1])
         l_fin = l_fin + l_fin.shuffle_xor(16, WAVE_SIZE)
+        if const_expr(sparse_block > 0):
+            l_fin = (l_fin > 0.0).select(l_fin, fx.Float32(1.0))
         inv = fx.Float32(1.0) / l_fin
         if const_expr(split_kv > 1):
             # The only live query is row zero. Its two lanes write the
@@ -807,6 +894,9 @@ def build_flash_attn_func_module_gfx11(
             V,
             P if const_expr(split_kv > 1) else O,
             LSE,
+            O,  # Unused sparse arguments. Keep the dense host launch unchanged.
+            O,
+            O,
             seq_q,
             seq_kv,
             q_bstride,
@@ -834,6 +924,45 @@ def build_flash_attn_func_module_gfx11(
         "unsafe_fp_math": unsafe_fp_math,
     }
 
+    @flyc.jit
+    def launch_sparse(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        O: fx.Pointer,
+        Indices: fx.Pointer,
+        Counts: fx.Pointer,
+        Sizes: fx.Pointer,
+        batch_size: fx.Int32,
+        seq_q: fx.Int32,
+        seq_kv: fx.Int32,
+        q_bstride: fx.Int32,
+        k_bstride: fx.Int32,
+        v_bstride: fx.Int32,
+        stream: fx.Stream,
+    ):
+        flash_attn_func_kernel(
+            Q,
+            K,
+            V,
+            O,
+            O,
+            Indices,
+            Counts,
+            Sizes,
+            seq_q,
+            seq_kv,
+            q_bstride,
+            k_bstride,
+            v_bstride,
+        ).launch(
+            grid=((seq_q // BLOCK_M) * H, 1, batch_size),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
+
+    launch_sparse.compile_hints = dict(launch_flash_attn_func.compile_hints)
+
     def _launch(
         Q,
         K,
@@ -848,6 +977,7 @@ def build_flash_attn_func_module_gfx11(
         v_batch_stride=None,
         lse=None,
         partial=None,
+        sparse_meta=None,
     ):
         if return_lse and lse is None:
             raise ValueError(
@@ -860,6 +990,38 @@ def build_flash_attn_func_module_gfx11(
             or batch_size * H * split_kv >= 2**31
         ):
             raise ValueError("invalid split-KV launch")
+        if bool(sparse_block) != (sparse_meta is not None):
+            raise ValueError("sparse metadata does not match the kernel mode")
+        if sparse_block:
+            if seq_q % sparse_block or seq_kv % sparse_block:
+                raise ValueError("expected padded sparse sequences")
+            indices, counts, sizes = sparse_meta
+            _run_compiled(
+                launch_sparse,
+                ptr_arg(Q),
+                ptr_arg(K),
+                ptr_arg(V),
+                ptr_arg(O),
+                ptr_arg(indices, fx.Int32),
+                ptr_arg(counts, fx.Int32),
+                ptr_arg(sizes, fx.Int32),
+                batch_size,
+                seq_q,
+                seq_kv,
+                seq_q * max(TOK, TOK_Q) if q_batch_stride is None else q_batch_stride,
+                (
+                    seq_kv * max(TOK_KV, TOK_K)
+                    if k_batch_stride is None
+                    else k_batch_stride
+                ),
+                (
+                    seq_kv * max(TOK_KV, TOK_V)
+                    if v_batch_stride is None
+                    else v_batch_stride
+                ),
+                fx.Stream(None) if stream is None else stream,
+            )
+            return
         _run_compiled(
             launch_flash_attn_func,
             ptr_arg(Q),
