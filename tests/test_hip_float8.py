@@ -100,24 +100,36 @@ _DEVICE_HIP = textwrap.dedent(r"""
 #include <cstring>
 #include "hip_float8.h"
 
-__global__ void test_encode_kernel(const float* in, uint8_t* out_hip_fp8, uint8_t* out_sw_ocp, int n) {
+__global__ void test_encode_kernel(
+    const float* in,
+    uint8_t* out_hip_fp8,
+    uint8_t* out_sw_ocp,
+    uint8_t* out_sw_fnuz,
+    int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         out_hip_fp8[i] = hip_fp8(in[i]).data;
         out_sw_ocp[i] = hip_fp8_impl::to_float8<4, 3, float, false, true>(in[i]);
+        out_sw_fnuz[i] = hip_fp8_impl::to_float8<4, 3, float, true, true>(in[i]);
     }
 }
 
-__global__ void test_decode_kernel(uint32_t* out_hip_fp8, uint32_t* out_sw_ocp) {
+__global__ void test_decode_kernel(
+    uint32_t* out_hip_fp8,
+    uint32_t* out_sw_ocp,
+    uint32_t* out_sw_fnuz) {
     int b = threadIdx.x;
     if (b < 256) {
         float f_dev = static_cast<float>(hip_fp8((uint8_t)b, hip_fp8::from_bits()));
-        float f_sw = hip_fp8_impl::from_float8<4, 3, float, false>((uint8_t)b);
-        uint32_t b_dev, b_sw;
+        float f_ocp = hip_fp8_impl::from_float8<4, 3, float, false>((uint8_t)b);
+        float f_fnuz = hip_fp8_impl::from_float8<4, 3, float, true>((uint8_t)b);
+        uint32_t b_dev, b_ocp, b_fnuz;
         memcpy(&b_dev, &f_dev, 4);
-        memcpy(&b_sw, &f_sw, 4);
+        memcpy(&b_ocp, &f_ocp, 4);
+        memcpy(&b_fnuz, &f_fnuz, 4);
         out_hip_fp8[b] = b_dev;
-        out_sw_ocp[b] = b_sw;
+        out_sw_ocp[b] = b_ocp;
+        out_sw_fnuz[b] = b_fnuz;
     }
 }
 
@@ -157,41 +169,54 @@ int main() {
     h_in[65541] = -FLT_TRUE_MIN;
 
     float* d_in = nullptr;
-    uint8_t *d_dev = nullptr, *d_sw = nullptr;
-    uint32_t *d_dec_dev = nullptr, *d_dec_sw = nullptr;
+    uint8_t *d_dev = nullptr, *d_ocp = nullptr, *d_fnuz = nullptr;
+    uint32_t *d_dec_dev = nullptr, *d_dec_ocp = nullptr, *d_dec_fnuz = nullptr;
     if (hipMalloc(&d_in, N * sizeof(float)) != hipSuccess) return 10;
     if (hipMalloc(&d_dev, N) != hipSuccess) return 11;
-    if (hipMalloc(&d_sw, N) != hipSuccess) return 12;
-    if (hipMalloc(&d_dec_dev, 256 * sizeof(uint32_t)) != hipSuccess) return 13;
-    if (hipMalloc(&d_dec_sw, 256 * sizeof(uint32_t)) != hipSuccess) return 14;
+    if (hipMalloc(&d_ocp, N) != hipSuccess) return 12;
+    if (hipMalloc(&d_fnuz, N) != hipSuccess) return 13;
+    if (hipMalloc(&d_dec_dev, 256 * sizeof(uint32_t)) != hipSuccess) return 14;
+    if (hipMalloc(&d_dec_ocp, 256 * sizeof(uint32_t)) != hipSuccess) return 15;
+    if (hipMalloc(&d_dec_fnuz, 256 * sizeof(uint32_t)) != hipSuccess) return 16;
     hipMemcpy(d_in, h_in, N * sizeof(float), hipMemcpyHostToDevice);
 
-    test_encode_kernel<<<(N + 255) / 256, 256>>>(d_in, d_dev, d_sw, N);
-    test_decode_kernel<<<1, 256>>>(d_dec_dev, d_dec_sw);
-    if (hipDeviceSynchronize() != hipSuccess) return 15;
+    test_encode_kernel<<<(N + 255) / 256, 256>>>(d_in, d_dev, d_ocp, d_fnuz, N);
+    test_decode_kernel<<<1, 256>>>(d_dec_dev, d_dec_ocp, d_dec_fnuz);
+    if (hipDeviceSynchronize() != hipSuccess) return 17;
 
     uint8_t* h_dev = new uint8_t[N];
-    uint8_t* h_sw = new uint8_t[N];
-    uint32_t h_dec_dev[256], h_dec_sw[256];
+    uint8_t* h_ocp = new uint8_t[N];
+    uint8_t* h_fnuz = new uint8_t[N];
+    uint32_t h_dec_dev[256], h_dec_ocp[256], h_dec_fnuz[256];
     hipMemcpy(h_dev, d_dev, N, hipMemcpyDeviceToHost);
-    hipMemcpy(h_sw, d_sw, N, hipMemcpyDeviceToHost);
+    hipMemcpy(h_ocp, d_ocp, N, hipMemcpyDeviceToHost);
+    hipMemcpy(h_fnuz, d_fnuz, N, hipMemcpyDeviceToHost);
     hipMemcpy(h_dec_dev, d_dec_dev, sizeof(h_dec_dev), hipMemcpyDeviceToHost);
-    hipMemcpy(h_dec_sw, d_dec_sw, sizeof(h_dec_sw), hipMemcpyDeviceToHost);
+    hipMemcpy(h_dec_ocp, d_dec_ocp, sizeof(h_dec_ocp), hipMemcpyDeviceToHost);
+    hipMemcpy(h_dec_fnuz, d_dec_fnuz, sizeof(h_dec_fnuz), hipMemcpyDeviceToHost);
 
     for (int i = 0; i < N; ++i) {
-        std::printf("E %d %u %u\n", i, (unsigned)h_dev[i], (unsigned)h_sw[i]);
+        std::printf(
+            "E %d %u %u %u\n",
+            i,
+            (unsigned)h_dev[i],
+            (unsigned)h_ocp[i],
+            (unsigned)h_fnuz[i]);
     }
     for (int b = 0; b < 256; ++b) {
-        std::printf("D %d %u %u\n", b, h_dec_dev[b], h_dec_sw[b]);
+        std::printf("D %d %u %u %u\n", b, h_dec_dev[b], h_dec_ocp[b], h_dec_fnuz[b]);
     }
     delete[] h_in;
     delete[] h_dev;
-    delete[] h_sw;
+    delete[] h_ocp;
+    delete[] h_fnuz;
     hipFree(d_in);
     hipFree(d_dev);
-    hipFree(d_sw);
+    hipFree(d_ocp);
+    hipFree(d_fnuz);
     hipFree(d_dec_dev);
-    hipFree(d_dec_sw);
+    hipFree(d_dec_ocp);
+    hipFree(d_dec_fnuz);
     return 0;
 }
 """)
@@ -247,7 +272,9 @@ def test_hip_float8_impl_software_host():
             f.write(_HOST_CPP)
         cmd = [cxx, "-O2", "-std=c++17", f"-I{INCLUDE_DIR}", src, "-o", exe]
         # Enable UBSan when supported to catch any shift-count UB regression
-        ub = subprocess.run(cmd + ["-fsanitize=undefined"], capture_output=True, text=True)
+        ub = subprocess.run(
+            cmd + ["-fsanitize=undefined"], capture_output=True, text=True
+        )
         if ub.returncode != 0:
             subprocess.run(cmd, check=True)
         res = subprocess.run([exe], capture_output=True, text=True, check=True)
@@ -271,7 +298,9 @@ def test_hip_float8_impl_software_host():
             elif is_inf[idx]:
                 # OCP E4M3FN (clip=true) saturates +-Inf to +-448.0; FNUZ maps +-Inf to 0x80 (NaN)
                 neg = f32[idx].item() < 0
-                assert got_ocp == (0xFE if neg else 0x7E), f"OCP Inf idx={idx} got=0x{got_ocp:02x}"
+                assert got_ocp == (
+                    0xFE if neg else 0x7E
+                ), f"OCP Inf idx={idx} got=0x{got_ocp:02x}"
                 assert got_fnuz == 0x80, f"FNUZ Inf idx={idx} got=0x{got_fnuz:02x}"
             else:
                 assert got_ocp == ref_ocp_enc[idx], (
@@ -285,12 +314,12 @@ def test_hip_float8_impl_software_host():
         elif parts[0] == "D":
             b, got_ocp, got_fnuz = int(parts[1]), int(parts[2]), int(parts[3])
             dec_checked += 1
-            assert _f32_bits_equal_or_both_nan(got_ocp, ref_ocp_dec[b]), (
-                f"OCP dec mismatch byte=0x{b:02x}: got=0x{got_ocp:08x} expected=0x{ref_ocp_dec[b]:08x}"
-            )
-            assert _f32_bits_equal_or_both_nan(got_fnuz, ref_fnuz_dec[b]), (
-                f"FNUZ dec mismatch byte=0x{b:02x}: got=0x{got_fnuz:08x} expected=0x{ref_fnuz_dec[b]:08x}"
-            )
+            assert _f32_bits_equal_or_both_nan(
+                got_ocp, ref_ocp_dec[b]
+            ), f"OCP dec mismatch byte=0x{b:02x}: got=0x{got_ocp:08x} expected=0x{ref_ocp_dec[b]:08x}"
+            assert _f32_bits_equal_or_both_nan(
+                got_fnuz, ref_fnuz_dec[b]
+            ), f"FNUZ dec mismatch byte=0x{b:02x}: got=0x{got_fnuz:08x} expected=0x{ref_fnuz_dec[b]:08x}"
 
     assert enc_checked == 65536
     assert dec_checked == 256
@@ -319,59 +348,112 @@ def test_hip_float8_device_roundtrip():
         with open(src, "w", encoding="utf-8") as f:
             f.write(_DEVICE_HIP)
         subprocess.run(
-            [hipcc, "-O2", f"--offload-arch={arch}", f"-I{INCLUDE_DIR}", src, "-o", exe],
+            [
+                hipcc,
+                "-O2",
+                f"--offload-arch={arch}",
+                f"-I{INCLUDE_DIR}",
+                src,
+                "-o",
+                exe,
+            ],
             check=True,
         )
         res = subprocess.run([exe], capture_output=True, text=True, check=True)
 
     f32, ref_dev_enc, ref_dev_dec = _torch_fp8_reference(dev_dtype)
     _, ref_ocp_enc, ref_ocp_dec = _torch_fp8_reference(torch.float8_e4m3fn)
+    _, ref_fnuz_enc, ref_fnuz_dec = _torch_fp8_reference(torch.float8_e4m3fnuz)
     is_nan = torch.isnan(f32).tolist()
     is_inf = torch.isinf(f32).tolist()
+    f32_vals = f32.tolist()
 
+    ocp_high_range_checked = 0
+    tiny_checked = 0
+    dec_checked = 0
     for line in res.stdout.splitlines():
         parts = line.split()
         if parts[0] == "E":
-            idx, got_dev, got_sw = int(parts[1]), int(parts[2]), int(parts[3])
+            idx = int(parts[1])
+            got_dev, got_ocp, got_fnuz = int(parts[2]), int(parts[3]), int(parts[4])
             if idx >= 65536:
-                # Deep subnormal regression values must underflow to zero
+                # Deep subnormal regression values must underflow cleanly on device
+                # for hip_fp8, software OCP, and software FNUZ (gfx942 path).
+                tiny_checked += 1
                 neg = idx in (65537, 65541)
-                expected_dev = (0x80 if (is_ocp and neg) else 0x00)
-                expected_sw = (0x80 if neg else 0x00)
-                assert got_dev == expected_dev, f"dev tiny idx={idx} got=0x{got_dev:02x}"
-                assert got_sw == expected_sw, f"sw tiny idx={idx} got=0x{got_sw:02x}"
+                expected_dev = 0x80 if (is_ocp and neg) else 0x00
+                expected_ocp = 0x80 if neg else 0x00
+                assert (
+                    got_dev == expected_dev
+                ), f"dev tiny idx={idx} got=0x{got_dev:02x}"
+                assert (
+                    got_ocp == expected_ocp
+                ), f"sw OCP tiny idx={idx} got=0x{got_ocp:02x}"
+                assert got_fnuz == 0x00, f"sw FNUZ tiny idx={idx} got=0x{got_fnuz:02x}"
             elif is_nan[idx]:
                 if is_ocp:
-                    assert _is_ocp_nan(got_dev), f"dev OCP NaN idx={idx} got=0x{got_dev:02x}"
+                    assert _is_ocp_nan(
+                        got_dev
+                    ), f"dev OCP NaN idx={idx} got=0x{got_dev:02x}"
                 else:
-                    assert got_dev == 0x80, f"dev FNUZ NaN idx={idx} got=0x{got_dev:02x}"
-                assert _is_ocp_nan(got_sw), f"sw OCP NaN idx={idx} got=0x{got_sw:02x}"
+                    assert (
+                        got_dev == 0x80
+                    ), f"dev FNUZ NaN idx={idx} got=0x{got_dev:02x}"
+                assert _is_ocp_nan(got_ocp), f"sw OCP NaN idx={idx} got=0x{got_ocp:02x}"
+                assert got_fnuz == 0x80, f"sw FNUZ NaN idx={idx} got=0x{got_fnuz:02x}"
             elif is_inf[idx]:
                 # Device to_fp8_from_fp32 propagates +-Inf unclipped to hardware
                 # v_cvt_pk_fp8_f32 -> NaN (0x7F/0xFF on OCP, 0x80 on FNUZ);
-                # software to_float8<..., clip=true> saturates +-Inf to +-448.0.
-                neg = f32[idx].item() < 0
+                # software to_float8<..., clip=true> saturates OCP +-Inf to +-448.0
+                # and maps FNUZ +-Inf to 0x80 (NaN).
+                neg = f32_vals[idx] < 0
                 if is_ocp:
-                    assert _is_ocp_nan(got_dev), f"dev OCP Inf idx={idx} got=0x{got_dev:02x}"
+                    assert _is_ocp_nan(
+                        got_dev
+                    ), f"dev OCP Inf idx={idx} got=0x{got_dev:02x}"
                 else:
-                    assert got_dev == 0x80, f"dev FNUZ Inf idx={idx} got=0x{got_dev:02x}"
-                assert got_sw == (0xFE if neg else 0x7E)
+                    assert (
+                        got_dev == 0x80
+                    ), f"dev FNUZ Inf idx={idx} got=0x{got_dev:02x}"
+                assert got_ocp == (0xFE if neg else 0x7E)
+                assert got_fnuz == 0x80
             else:
+                if 256.0 <= abs(f32_vals[idx]) <= 448.0:
+                    # Explicitly retain OCP finite range 256-448 coverage.
+                    ocp_high_range_checked += 1
+                    assert not _is_ocp_nan(got_ocp)
+                    if is_ocp:
+                        assert not _is_ocp_nan(got_dev)
+                        assert got_dev == ref_ocp_enc[idx]
                 assert got_dev == ref_dev_enc[idx], (
                     f"dev enc mismatch arch={arch} idx={idx}: "
                     f"got=0x{got_dev:02x} expected=0x{ref_dev_enc[idx]:02x}"
                 )
-                assert got_sw == ref_ocp_enc[idx], (
+                assert got_ocp == ref_ocp_enc[idx], (
                     f"sw OCP enc mismatch idx={idx}: "
-                    f"got=0x{got_sw:02x} expected=0x{ref_ocp_enc[idx]:02x}"
+                    f"got=0x{got_ocp:02x} expected=0x{ref_ocp_enc[idx]:02x}"
+                )
+                assert got_fnuz == ref_fnuz_enc[idx], (
+                    f"sw FNUZ enc mismatch idx={idx}: "
+                    f"got=0x{got_fnuz:02x} expected=0x{ref_fnuz_enc[idx]:02x}"
                 )
         elif parts[0] == "D":
-            b, got_dev, got_sw = int(parts[1]), int(parts[2]), int(parts[3])
+            b = int(parts[1])
+            got_dev, got_ocp, got_fnuz = int(parts[2]), int(parts[3]), int(parts[4])
+            dec_checked += 1
             assert _f32_bits_equal_or_both_nan(got_dev, ref_dev_dec[b]), (
                 f"dev dec mismatch arch={arch} byte=0x{b:02x}: "
                 f"got=0x{got_dev:08x} expected=0x{ref_dev_dec[b]:08x}"
             )
-            assert _f32_bits_equal_or_both_nan(got_sw, ref_ocp_dec[b]), (
+            assert _f32_bits_equal_or_both_nan(got_ocp, ref_ocp_dec[b]), (
                 f"sw OCP dec mismatch byte=0x{b:02x}: "
-                f"got=0x{got_sw:08x} expected=0x{ref_ocp_dec[b]:08x}"
+                f"got=0x{got_ocp:08x} expected=0x{ref_ocp_dec[b]:08x}"
             )
+            assert _f32_bits_equal_or_both_nan(got_fnuz, ref_fnuz_dec[b]), (
+                f"sw FNUZ dec mismatch byte=0x{b:02x}: "
+                f"got=0x{got_fnuz:08x} expected=0x{ref_fnuz_dec[b]:08x}"
+            )
+
+    assert ocp_high_range_checked > 0
+    assert tiny_checked == 6
+    assert dec_checked == 256
