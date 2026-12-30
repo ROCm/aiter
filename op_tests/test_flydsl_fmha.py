@@ -1292,13 +1292,52 @@ def _check_gfx11(out, q, k, v, causal, scale, heads=None):
         assert err == 0, f"(b={b}, h={h}) {err:.2%} of elements outside {tol}"
 
 
-@_gfx11_only
+def _require_sparse_gfx1151():
+    from aiter.jit.utils.chip_info import get_gfx_runtime_device
+
+    if (
+        not torch.cuda.is_available()
+        or get_gfx_runtime_device(torch.cuda.current_device()) != "gfx1151"
+    ):
+        pytest.skip("gfx1151 sparse forward")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU tensor")
+def test_gfx1151_sparse_device_gate():
+    """A process-wide probe can identify a different GPU from the query."""
+    from aiter.jit.utils import chip_info
+
+    mod = flydsl_fmha_gfx11
+    device = torch.device("cuda", torch.cuda.device_count() - 1)
+    q = torch.empty(1, 1, 64, 128, device=device, dtype=torch.float16)
+    sizes = torch.full((1,), 64, device=device, dtype=torch.int32)
+    mask = torch.ones(1, 1, 1, 1, device=device, dtype=torch.bool)
+    fn = mod._block_sparse_attn_gfx1151
+    with (
+        patch.object(chip_info, "get_gfx_runtime") as global_arch,
+        patch.object(chip_info, "get_gfx_runtime_device") as device_arch,
+        patch.object(mod, "_sparse_forward_part") as launch,
+    ):
+        global_arch.return_value = "gfx1151"
+        device_arch.return_value = "gfx1201"
+        with pytest.raises(ValueError, match="requires gfx1151"):
+            fn(q, q, q, sizes=sizes, mask=mask)
+        device_arch.assert_called_once_with(q.device.index)
+        launch.assert_not_called()
+
+        device_arch.reset_mock()
+        global_arch.return_value = "gfx1201"
+        device_arch.return_value = "gfx1151"
+        fn(q, q, q, sizes=sizes, mask=mask)
+        device_arch.assert_called_once_with(q.device.index)
+        launch.assert_called_once()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("block", [64, 128])
 def test_gfx1151_block_sparse_forward(dtype, block):
     """Exercise empty, full and partial rows with independent Q/K/V strides."""
-    if get_gfx_runtime() != "gfx1151":
-        pytest.skip("gfx1151 sparse forward")
+    _require_sparse_gfx1151()
     fn = flydsl_fmha_gfx11._block_sparse_attn_gfx1151
     gen = torch.Generator(device="cuda").manual_seed(73)
     batch, heads, dim = 2, 3, 128
@@ -1392,13 +1431,11 @@ def test_gfx1151_compact_launch_shape():
     assert plan(2, 16, 16384, 16384) == (1, 16, 16384)
 
 
-@_gfx11_only
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("block", [64, 128])
 def test_gfx1151_compact_chunking(dtype, block):
     """Force each split on small tensors, including a short final chunk."""
-    if get_gfx_runtime() != "gfx1151":
-        pytest.skip("gfx1151 sparse forward")
+    _require_sparse_gfx1151()
     mod = flydsl_fmha_gfx11
     fn = mod._block_sparse_attn_gfx1151
     gen = torch.Generator(device="cuda").manual_seed(931)
@@ -1440,12 +1477,10 @@ def test_gfx1151_sparse_schedule():
         assert fn("f16", 1, 16, 4096, 4096, 64, 0.9) == 2
 
 
-@_gfx11_only
 @pytest.mark.parametrize("block", [64, 128])
 def test_gfx1151_compact_index(block):
     """Scan across wave boundaries, including tails and inactive rows."""
-    if get_gfx_runtime() != "gfx1151":
-        pytest.skip("gfx1151 compact index")
+    _require_sparse_gfx1151()
     # Five rows exercise the final partial workgroup. A strided mask also
     # checks that conversion to int32 preserves the logical ordering.
     device = torch.device("cuda", torch.cuda.current_device())

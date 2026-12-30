@@ -604,7 +604,7 @@ def _block_sparse_attn_gfx1151(
     Oversized index tables are built and consumed in independent ranges
     of batches, heads or query blocks on the current stream.
     """
-    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.jit.utils.chip_info import get_gfx_runtime_device
 
     compact = mask is not None
     if sparsity is not None and (not compact or not _valid_sparsity(sparsity)):
@@ -673,7 +673,7 @@ def _block_sparse_attn_gfx1151(
         ):
             raise ValueError("expected contiguous int32 metadata below 2 GiB")
     with torch.cuda.device(q.device):
-        arch = get_gfx_runtime()
+        arch = get_gfx_runtime_device(q.device.index)
         if arch != "gfx1151":
             raise ValueError("block sparse attention requires gfx1151")
         if compact:
