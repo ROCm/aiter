@@ -404,14 +404,16 @@ class MhaConfig:
         elem_bits = DTYPE.primitive_bitwidth
         if MFMA_M == 16:
             mfma_k = 32
+            tiles_m = BLOCK_M // (NUM_WARPS * 16)
         else:
             mfma_k = 64 if IS_FP8 else (2 if elem_bits == 32 else 16)
+            tiles_m = 1
         mfma = gl.amd.AMDMFMALayout(
             version=4,
             instr_shape=[MFMA_M, MFMA_M, mfma_k],
             transposed=True,
             warps_per_cta=[NUM_WARPS, 1],
-            tiles_per_warp=[BLOCK_M // (NUM_WARPS * MFMA_M), 1],
+            tiles_per_warp=[tiles_m, 1],
         )
         k_width = 16 if IS_FP8 else (1 if elem_bits == 32 else 8)
         pv_k_width = 1 if elem_bits == 32 else 4
