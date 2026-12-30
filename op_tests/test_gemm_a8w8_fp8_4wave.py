@@ -5,6 +5,10 @@
 ``gemm_a8w8_4wave``, FP8 and INT8 on a row-major weight with an optional SwiGLU epilogue,
 against FP64 references; gfx950 only."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -196,6 +200,35 @@ def test_kernel_names():
     validate_4wave_config(K=big, xcd_swizzle=8, num_cu=0, num_xcds=8, fp8=True)
     with pytest.raises(ValueError):
         validate_4wave_config(K=big, xcd_swizzle=8, num_cu=0, num_xcds=8)
+
+
+_LAUNCH = """
+import sys, torch
+from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import gemm_a8w8_4wave, make_4wave_kernel_name
+from aiter.ops.gemm_op_a8w8 import gemm_a8w8_bpreshuffle_flydsl_preset
+x = torch.ones(16, 256, device="cuda").to(torch.float8_e4m3fn)  # its preshuffled form, too
+s = torch.ones(16, device="cuda")
+assert (gemm_a8w8_4wave(x, x, s, s) == 256).all()
+out = torch.empty(16, 16, dtype=torch.bfloat16, device="cuda")
+config = {"kernelName": make_4wave_kernel_name(K=256, num_cu=0, fp8=True)}
+gemm_a8w8_bpreshuffle_flydsl_preset(x, x, s.view(-1, 1), s.view(1, -1), out, config)
+assert (out == 256).all()
+assert "aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave" not in sys.modules
+"""
+
+
+@needs_gfx950
+def test_launches_from_the_aot_cache_do_not_import_the_kernel():
+    env = {**os.environ, "AITER_FLYDSL_AOT_CACHE": "1"}
+    run = subprocess.run(
+        [sys.executable, "-c", _LAUNCH],
+        env=env,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=300,
+    )
+    assert run.returncode == 0, run.stderr[-2000:]
 
 
 @needs_gfx950

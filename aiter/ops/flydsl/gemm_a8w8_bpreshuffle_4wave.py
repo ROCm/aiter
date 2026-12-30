@@ -31,23 +31,22 @@ _I32_MAX = 2**31
 MAX_K = (_I32_MAX - 1) // (128 * 128) // BLOCK_K * BLOCK_K
 _FP8 = torch.float8_e4m3fn
 
-_compile_int8_gemm_4w = None
 _run_compiled = None
 _fx = None
 
 
 def _lazy_import() -> None:
-    global _compile_int8_gemm_4w, _run_compiled, _fx
-    if _compile_int8_gemm_4w is not None:
+    """What a launch needs. The kernel module is imported where a launcher is built, so a
+    launch from the AOT cache does without it."""
+    global _run_compiled, _fx
+    if _run_compiled is not None:
         return
     import flydsl.expr as fx_mod
 
-    from .kernels.gemm_a8w8_int8_4wave import compile_int8_gemm_4w
     from .kernels.tensor_shim import _run_compiled as run_compiled
 
-    _compile_int8_gemm_4w = compile_int8_gemm_4w
-    _run_compiled = run_compiled
     _fx = fx_mod
+    _run_compiled = run_compiled
 
 
 _NAME_PREFIX = "flydsl_bpreshuffle_4w_"
@@ -144,6 +143,32 @@ def validate_4wave_config(
         )
 
 
+def _launcher_args(
+    K, xcd_swizzle, num_cu, num_xcds, bias, fp8=False, plain_b=False, swiglu=False
+):
+    """The arguments of ``_compile_4wave_gemm`` for the current device."""
+    if num_xcds is None:
+        num_xcds = get_cdna4_num_xcds() if int(xcd_swizzle) > 0 else 8
+    validate_4wave_config(
+        K=int(K),
+        xcd_swizzle=int(xcd_swizzle),
+        num_cu=int(num_cu),
+        num_xcds=int(num_xcds),
+        fp8=bool(fp8),
+    )
+    return (
+        torch.device("cuda", torch.cuda.current_device()),
+        int(K),
+        int(xcd_swizzle),
+        int(num_cu),
+        int(num_xcds),
+        bool(bias),
+        bool(fp8),
+        bool(plain_b),
+        bool(swiglu),
+    )
+
+
 def compile_4wave_gemm(
     *,
     K: int,
@@ -162,18 +187,8 @@ def compile_4wave_gemm(
     the launcher's column operand holds the N column scales followed by the N biases.
     ``fp8``, ``plain_b`` and ``swiglu``: as in ``compile_int8_gemm_4w``.
     """
-    if num_xcds is None:
-        num_xcds = get_cdna4_num_xcds() if int(xcd_swizzle) > 0 else 8
     return _compile_4wave_gemm(
-        torch.device("cuda", torch.cuda.current_device()),
-        int(K),
-        int(xcd_swizzle),
-        int(num_cu),
-        int(num_xcds),
-        bool(bias),
-        bool(fp8),
-        bool(plain_b),
-        bool(swiglu),
+        *_launcher_args(K, xcd_swizzle, num_cu, num_xcds, bias, fp8, plain_b, swiglu)
     )
 
 
@@ -192,8 +207,9 @@ def _compile_4wave_gemm(
 ):
     """The launcher for ``device``, the current one. The device keeps one launcher
     per device on the JIT path; an AOT entry serves every device."""
-    _lazy_import()
-    return _compile_int8_gemm_4w(
+    from .kernels.gemm_a8w8_int8_4wave import compile_int8_gemm_4w
+
+    return compile_int8_gemm_4w(
         K=K,
         xcd_swizzle=xcd_swizzle,
         num_cu=num_cu,
@@ -391,14 +407,16 @@ def run_gemm_a8w8_bpreshuffle_4wave(
     columns = _as_scale(w_scale, N, "w_scale")
     if bias is not None:
         columns = torch.cat((columns, _as_bias(bias, N, device)))
-    executable = _compile_4wave_gemm(
-        device,
-        K,
-        int(config["xcd_swizzle"]),
-        int(config["num_cu"]),
-        int(config["num_xcds"]),
-        bias is not None,
-        fp8,
+    _lazy_import()
+    executable = _compile_4wave_gemm.lazy(
+        *_launcher_args(
+            K,
+            config["xcd_swizzle"],
+            config["num_cu"],
+            config["num_xcds"],
+            bias is not None,
+            fp8,
+        )
     )
     _run_compiled(
         executable,
@@ -428,7 +446,8 @@ def gemm_a8w8_4wave(
     INT8 or both FP8 (E4M3), with FP32 scales ``x_scale`` ``[M]`` and ``w_scale`` ``[N]``.
 
     ``swiglu``: the first N / 2 rows of ``WQ`` are the gate, the others up, and the epilogue
-    stores ``silu(gate) * up``, ``[M, N / 2]``.
+    stores ``silu(gate) * up``, ``[M, N / 2]``. As in ``aiter.silu_and_mul``, a gate below
+    about -87.3 gives 0.
 
     N is a multiple of 16, K one of 128 and at least 256. The kernel is persistent where the
     grid of 256x256 blocks exceeds the CUs and K / 128 is even. gfx950 only.
@@ -445,12 +464,18 @@ def gemm_a8w8_4wave(
     _lazy_import()
     with torch.cuda.device(XQ.device):
         cus, tiles = int(get_cu_num()), -(-M // BLOCK_M) * -(-N // BLOCK_N)
-        executable = compile_4wave_gemm(
-            K=K,
-            num_cu=cus if tiles > cus and (K // BLOCK_K) % 2 == 0 else 0,
-            fp8=XQ.dtype == _FP8,
-            plain_b=True,
-            swiglu=swiglu,
+        persistent = tiles > cus and (K // BLOCK_K) % 2 == 0
+        executable = _compile_4wave_gemm.lazy(
+            *_launcher_args(
+                K,
+                DEFAULT_XCD_SWIZZLE,
+                cus if persistent else 0,
+                None,
+                bias=False,
+                fp8=XQ.dtype == _FP8,
+                plain_b=True,
+                swiglu=swiglu,
+            )
         )
         _run_compiled(
             executable,
