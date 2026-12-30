@@ -1,6 +1,6 @@
 name: FFM Triton Tests
 
-run-name: "FFM attn_res and barrier | PR 7789 @ 72ff3c98b | CDNA5 Triton | ${{ inputs.runner }}"
+run-name: "FFM attn_res and barrier | PR 7789 @ ca32213f1 | CDNA5 Triton | ${{ inputs.runner }}"
 
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ env:
   FFM_TRITON_COMMIT: 6cf030fe7bffce12a5712e20fb507a51d5123f10
   TRITON_CDNA5_BACKPORT: 3684055ab7c35e86b12f5b07ca68ebb13d2a9aab
   TRITON_CDNA5_PATCH_SHA256: a14215dd5b2abe1c74cb055dfe41fac04ad41b332e643dbd31add365efe62894
-  AITER_TEST_SHA: 72ff3c98bcb98adec222742ca9b57282ce5cfcad
+  AITER_TEST_SHA: ca32213f1ca76c6485618871168143632bf4fb40
 
 jobs:
   ci_config:
@@ -229,7 +229,7 @@ jobs:
         if: ${{ always() && hashFiles('ffm-attn-res.xml') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ffm-attn-res-72ff3c98b
+          name: ffm-attn-res-ca32213f1
           path: ffm-attn-res.xml
 
       - name: Cleanup
