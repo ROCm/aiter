@@ -1698,22 +1698,31 @@ def _fused_moe_impl(
     # off CK-Tile and SiLU on gfx950 -- against the runtime-only constraints that
     # get_2stage_cfgs cannot see. SiLU calls with an expert mask are not such a route:
     # they keep CK-Tile / CK2stages. supports_a16w4_moe answers from the same route.
-    _a16w4_route = _a16w4_flydsl_route(
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-        dtype=dtype,
-        q_dtype_a=q_dtype_a,
-        q_dtype_w=q_dtype_w,
-        q_type=quant_type,
-        activation=activation,
-        is_shuffled=getattr(w1, "is_shuffled", False)
-        and getattr(w2, "is_shuffled", False),
-        use_g1u1=isG1U1,
-        doweight_stage1=doweight_stage1,
-        gate_mode=gate_mode,
-        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        is_ep=expert_mask is not None,
-    )
+    # This runs on every call: the cheap tests come first, and SiLU has nothing to
+    # reject here but a bias.
+    _has_bias = bias1 is not None or bias2 is not None
+    _a16w4_route = None
+    if (
+        q_dtype_a == dtypes.bf16
+        and q_dtype_w == dtypes.fp4x2
+        and (_has_bias or activation != ActivationType.Silu)
+    ):
+        _a16w4_route = _a16w4_flydsl_route(
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            dtype=dtype,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=q_dtype_w,
+            q_type=quant_type,
+            activation=activation,
+            is_shuffled=getattr(w1, "is_shuffled", False)
+            and getattr(w2, "is_shuffled", False),
+            use_g1u1=isG1U1,
+            doweight_stage1=doweight_stage1,
+            gate_mode=gate_mode,
+            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+            is_ep=expert_mask is not None,
+        )
     if _a16w4_route is not None:
         arch = get_gfx_runtime()
         _a16w4_why = (
@@ -1739,7 +1748,7 @@ def _fused_moe_impl(
                 f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
             ),
             (
-                (bias1 is not None or bias2 is not None)
+                _has_bias
                 and not _a16w4_route_takes_bias(_a16w4_route, arch, gate_mode),
                 "per-expert bias",
             ),
@@ -4674,12 +4683,20 @@ def get_2stage_cfgs(
     # on gfx950, in either gate/up layout: no CK2stages instance takes bf16 A, and
     # CK-Tile's MXFP4 stage 2 needs inter_dim % 256 == 0. Not with an expert mask
     # (flydsl_can_take_over) or a bias, which those kernels do not run; fused_moe rejects
-    # the bias, and a direct fused_moe_2stages call must not drop it.
+    # the bias, and a direct fused_moe_2stages call must not drop it. The smallest
+    # batches stay on CK-Tile's split-K, which keeps A in bf16 too and is faster, where
+    # it runs the call: interleaved gate/up, inter_dim % 256 == 0 and no clamp.
     _is_a16w4_silu = (
         gfx == "gfx950"
         and activation == ActivationType.Silu
         and flydsl_can_take_over
         and not (has_stage1_bias or has_stage2_bias)
+        and not (
+            gate_mode == GateMode.INTERLEAVE
+            and not cktile_mxfp4_unsafe
+            and normalize_swiglu_limit(swiglu_limit) is None
+            and get_ksplit(token, topk, expert, inter_dim, model_dim) > 1
+        )
     )
     keys = (
         gfx,

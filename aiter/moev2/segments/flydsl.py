@@ -1159,13 +1159,20 @@ def _a16w4_flydsl_route(
     cannot run (arch, bias, expert masking, layout).
     """
     if (
-        q_type == QuantType.per_1x32
-        and q_dtype_w == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and activation == ActivationType.Situv2
+        q_dtype_a != dtypes.bf16
+        or q_dtype_w != dtypes.fp4x2
+        or q_type != QuantType.per_1x32
     ):
+        return None
+    if activation == ActivationType.Situv2:
         return "SiTUv2"
-    if q_dtype_a != dtypes.bf16 or not _can_reroute_mxfp4_to_flydsl(
+    if activation == ActivationType.Swiglu and inter_dim % 256 != 0:
+        route = "Swiglu"
+    elif activation == ActivationType.Silu and get_gfx_runtime() == "gfx950":
+        route = "SiLU"
+    else:
+        return None
+    takes = _can_reroute_mxfp4_to_flydsl(
         model_dim=model_dim,
         inter_dim=inter_dim,
         dtype=dtype,
@@ -1179,13 +1186,8 @@ def _a16w4_flydsl_route(
         gate_mode=gate_mode,
         gate_up_interleave=gate_up_interleave,
         is_ep=is_ep,
-    ):
-        return None
-    if activation == ActivationType.Swiglu and inter_dim % 256 != 0:
-        return "Swiglu"
-    if activation == ActivationType.Silu and get_gfx_runtime() == "gfx950":
-        return "SiLU"
-    return None
+    )
+    return route if takes else None
 
 
 def _a16w4_route_takes_bias(route, arch, gate_mode):
@@ -1212,9 +1214,10 @@ def supports_a16w4_moe(
     `shuffle_weight_a16w4` / `shuffle_scale_a16w4` (W1 gate/up-interleaved when
     `gate_mode` is INTERLEAVE), g1u1 W1, `doweight_stage1=False` and a `dtype` output,
     `has_bias` for per-expert biases and `has_expert_mask` for an expert mask. True
-    when every token count runs on the a16w4 FlyDSL kernels, with neither operand
-    quantized: SiTUv2, Swiglu with inter_dim % 256 != 0 and, on gfx950, SiLU, within
-    the shapes those kernels take (inter_dim % 128 == 0, model_dim % 256 == 0). False
+    when every token count runs with neither operand quantized, on the a16w4 FlyDSL
+    kernels: SiTUv2, Swiglu with inter_dim % 256 != 0 and, on gfx950, SiLU, within the
+    shapes those kernels take (inter_dim % 128 == 0, model_dim % 256 == 0). SiLU with
+    interleaved W1 runs its smallest batches on CK-Tile's split-K, in bf16 too. False
     when `fused_moe` would quantize the activations or raise, and for Swiglu with
     inter_dim % 256 == 0, which runs on CK-Tile. With `has_bias`, True only for Swiglu
     with separated W1 on gfx950. `resolve_activation_dtype` answers which activation

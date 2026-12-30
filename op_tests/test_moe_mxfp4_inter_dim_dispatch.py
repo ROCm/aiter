@@ -80,6 +80,7 @@ def _dispatch(
     block_size_M=None,
     is_ep=False,
     token=TOKEN,
+    swiglu_limit=None,
 ):
     get_2stage_cfgs.cache_clear()
     return get_2stage_cfgs(
@@ -105,6 +106,7 @@ def _dispatch(
         opus_weights_shuffled=both_weights_shuffled,
         block_size_M=block_size_M,
         is_ep=is_ep,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -333,10 +335,34 @@ def test_silu_a16w4_keeps_both_operands_bf16(monkeypatch, gate_mode):
     assert seen["stage2"] == (dtypes.bf16, (sorted_size, inter_dim), None)
 
 
-# The a16w4 kernels do not run an expert mask. At the smallest decode batches CK-Tile's
-# split-K does, on the interleaved weights whose activations default to bf16 there.
+# At the smallest decode batches CK-Tile's split-K runs SiLU calls with interleaved
+# weights, in bf16 too and faster than the a16w4 kernels, and with an expert mask, which
+# those do not run. The a16w4 kernels take the calls it cannot run and the larger batches.
 @_SKIP
-def test_silu_decode_with_expert_mask_keeps_cktile(monkeypatch):
+@pytest.mark.parametrize(
+    ("call", "want"),
+    [
+        ({}, "cktile"),
+        ({"gate_up_interleave": None}, "cktile"),
+        ({"swiglu_limit": 0.0}, "cktile"),
+        ({"is_ep": True}, "cktile"),
+        ({"token": 16}, "flydsl"),
+        ({"inter_dim": 384}, "flydsl"),
+        ({"swiglu_limit": 7.0}, "flydsl"),
+        ({"gate_mode": GateMode.SEPARATED, "gate_up_interleave": False}, "flydsl"),
+    ],
+    ids=[
+        "interleaved",
+        "untagged",
+        "no-clamp",
+        "ep",
+        "past-split-k",
+        "inter-dim-384",
+        "clamp",
+        "separated",
+    ],
+)
+def test_silu_decode_stays_on_cktile_split_k(monkeypatch, call, want):
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
     decode = {
@@ -348,11 +374,11 @@ def test_silu_decode_with_expert_mask_keeps_cktile(monkeypatch):
         "gate_up_interleave": True,
     }
     try:
-        assert _stage_backend(_dispatch(**decode).stage1) == "flydsl"
-        meta = _dispatch(**decode, is_ep=True)
+        meta = _dispatch(**{**decode, **call})
     finally:
         get_2stage_cfgs.cache_clear()
-    assert _stage_backend(meta.stage1) == _stage_backend(meta.stage2) == "cktile"
+    assert _stage_backend(meta.stage1) == _stage_backend(meta.stage2) == want
+    assert (meta.ksplit > 1) == (want == "cktile")
 
 
 @_SKIP

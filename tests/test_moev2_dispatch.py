@@ -298,7 +298,7 @@ def test_call_cache_keys_the_w1_scale_gate_up_tag():
 
 def _legacy_runs_a16w4(token, model_dim, inter_dim, activation, gate_mode, dtype):
     """Whether legacy dispatch sends this preshuffled bf16-activation MXFP4 call to the
-    a16w4 FlyDSL stage 1."""
+    a16w4 FlyDSL stage 1 or, for interleaved SiLU, to CK-Tile's split-K (bf16 A too)."""
     legacy.get_2stage_cfgs.cache_clear()
     try:
         meta = legacy.get_2stage_cfgs(
@@ -323,6 +323,13 @@ def _legacy_runs_a16w4(token, model_dim, inter_dim, activation, gate_mode, dtype
         )
     finally:
         legacy.get_2stage_cfgs.cache_clear()
+    if (
+        activation == ActivationType.Silu
+        and gate_mode == GateMode.INTERLEAVE
+        and inter_dim % 256 == 0
+        and meta.ksplit > 1
+    ):
+        return meta.stage1.func is legacy.cktile_moe_stage1
     name = getattr(meta.stage1, "keywords", {}).get("kernelName", "")
     return str(name).startswith("flydsl_moe1_abf16_wfp4_")
 
