@@ -301,14 +301,28 @@ _GFX1250_KEY_CASES = [
     {"num_warps": 2},
     {"num_warps": 8},
 ]
+# Every store path and the split-K reduce again with a float16 output.
+_GFX1250_FP16_KEY_CASES = [
+    {},
+    {"REGISTER_STORE": 1},
+    {"REGISTER_STORE": 2},
+    {"NUM_KSPLIT": 4},
+]
 
 
 @pytest.mark.parametrize("shuffle", [False, True])
 @pytest.mark.parametrize("M", [16, 256])
-@pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
-def test_gemm_a8w8_blockscale_gfx1250_keys(shuffle: bool, M: int, keys: dict):
+@pytest.mark.parametrize(
+    "dtype, keys",
+    [(torch.bfloat16, keys) for keys in _GFX1250_KEY_CASES]
+    + [(torch.float16, keys) for keys in _GFX1250_FP16_KEY_CASES],
+    ids=str,
+)
+def test_gemm_a8w8_blockscale_gfx1250_keys(
+    shuffle: bool, M: int, dtype: torch.dtype, keys: dict
+):
     _skip_unless_gfx1250_gluon(shuffle)
-    N, dtype = 2048, torch.bfloat16
+    N = 2048
     config = dict(_gfx1250_base_config(M), **keys)
     K = config.pop("K", 4096)
     skip_reduce = config.pop("skip_reduce", False)
