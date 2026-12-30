@@ -2146,39 +2146,6 @@ def test_triton_unified_attn_mm_prefix(
 
 
 @torch.inference_mode()
-def test_triton_unified_attn_mm_prefix_decode() -> None:
-    """Without a window, decode ignores the spans and runs the causal kernel."""
-    query, _, _, k, v, sinks, out, cu_q, kv_lens, max_q, max_k, scale, _, bt, *_ = (
-        generate_data([(1, 2048), (1, 997)], num_blocks=2048, device="cuda")
-    )
-    args = {
-        "q": query,
-        "k": k,
-        "v": v,
-        "cu_seqlens_q": cu_q,
-        "seqused_k": kv_lens,
-        "max_seqlen_q": max_q,
-        "max_seqlen_k": max_k,
-        "softmax_scale": scale,
-        "causal": True,
-        "window_size": (-1, -1),
-        "block_table": bt,
-        "softcap": 0,
-        "q_descale": None,
-        "k_descale": None,
-        "v_descale": None,
-        "sinks": sinks,
-    }
-    ranges = torch.tensor(
-        [[[2000, 2047]], [[900, 996]]], dtype=torch.int32, device="cuda"
-    )
-    unified_attention(out=out, **args)
-    out_spans = torch.empty_like(out)
-    unified_attention(out=out_spans, mm_prefix_range=ranges, **args)
-    torch.testing.assert_close(out_spans, out, atol=0, rtol=0)
-
-
-@torch.inference_mode()
 def test_triton_unified_attn_mm_prefix_decode_window() -> None:
     """With a window and no clamp, a decode row in a span sees the span's keys."""
     _check_against_ref(

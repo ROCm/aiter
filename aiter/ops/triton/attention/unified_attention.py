@@ -1029,7 +1029,9 @@ def unified_attention(
     span key also needs p - k < window. Unused slots can hold (0, 0). The call runs
     on the Triton kernels. Not supported with ALiBi or bidirectional_query_block.
     Without a window, or with the clamp, decode ignores the spans: a decode query is
-    the last key, so a span adds no key to it.
+    the last key, so a span adds no key to it. deterministic=True rejects decode with
+    a window and no clamp, and its prefill is chunk-invariant only if no chunk
+    boundary splits a span.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
@@ -1100,6 +1102,12 @@ def unified_attention(
             and (SLIDING_WINDOW <= 0 or mm_prefix_clamp_sliding_window)
         ):
             mm_prefix_range = None
+        elif deterministic and int(max_seqlen_q) == 1:
+            # Without spans, this batch can run on the Gluon kernels.
+            raise NotImplementedError(
+                "unified_attention(deterministic=True) does not support decode with "
+                "mm_prefix_range and a sliding window without the clamp"
+            )
         else:
             backend = "triton"
 
