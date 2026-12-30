@@ -571,6 +571,9 @@ _PERM_SEL_BF16_LO_PAIR = 0x05040100
 _PERM_SEL_BF16_HI_PAIR = 0x07060302
 _PERM_SEL_ZIP_LO = 0x05010400
 _PERM_SEL_ZIP_HI = 0x07030602
+# The low / high byte of each of the four bf16 of two dwords.
+_PERM_SEL_LO_BYTES = 0x06040200
+_PERM_SEL_HI_BYTES = 0x07050301
 
 
 def _perm(hi, lo, sel):
@@ -597,29 +600,34 @@ def _fp4_bf16_tables(packed_i32, byte_pos):
     ``(hi_lo, hi_hi, lo_lo, lo_hi)``: the high bf16 byte for magnitude codes 0..3 and
     4..7, then the low byte.
 
-    bf16 ``2^(s - 127)`` is ``s << 7``, so each magnitude is ``s << 7`` plus a constant.
-    The bf16 values of 0.5, 1.5, 3 and 4 already hold every byte the tables need: 1.5
-    has the high byte of 1, 3 that of 2 and 4 that of 6, 0.5 has the low byte of 2, 4
-    that of 1 and 1.5 that of 6. So the four tables are byte picks out of those two
-    dwords, with 0x00 (selector 12) for magnitude 0.
-
-    Exact for 2 <= s <= 252. The two sums saturate: smaller results are 0 or subnormal,
-    and a block with s = 255 (NaN) decodes to values of 2^127 and up, inf or NaN.
+    The eight magnitudes are multiplied by the f32 value of ``s`` and truncated to bf16,
+    so every scale byte behaves as in f32 arithmetic: ``s = 0`` gives 0, products of
+    2^128 and up are inf, and ``s = 255`` gives inf (NaN for magnitude 0).
     """
-    u16, i32 = fx.Uint16, fx.Int32
-    # [s, 0, s, 0] -> (s << 7) + 0x40 in both halves.
-    b = _perm(packed_i32, packed_i32, byte_pos * i32(0x00010001) + i32(0x0C000C00))
-    b = (b << i32(7)) | i32(0x00400040)
-    b = fx.Vector.from_elements([_raw(b)], i32).bitcast(u16)
-    d_lo = fx.Vector.from_elements([u16(0xC0), u16(0)], u16)
-    v_lo = (fx.max(b, d_lo) - d_lo).bitcast(i32)[0]  # 0.5, 1.5: v_pk_sub_u16 clamp
-    d_hi = fx.Vector.from_elements([u16(0x80), u16(0xC0)], u16)
-    v_hi = fx.Vector(llvm.intr_sadd_sat(_raw(b), _raw(d_hi))).bitcast(i32)[0]  # 3, 4
+    i32 = fx.Int32
+    # Byte byte_pos as bits 23..30, the f32 value of s: [0, 0, 0, s] >> 1.
+    sel = byte_pos * i32(0x01000000) + i32(0x000C0C0C)
+    scale = _perm(packed_i32, packed_i32, sel).shrui(i32(1)).bitcast(fx.Float32)
+
+    def bf16_pair(m0, m1):
+        """(m0 * scale, m1 * scale) as two bf16 in one dword (v_pk_mul_f32)."""
+        mags = fx.Vector.from_elements(
+            [fx.Float32(m0).ir_value(), fx.Float32(m1).ir_value()], fx.Float32
+        )
+        v = mags * scale
+        return _perm(
+            fx.Float32(v[1]).bitcast(i32),
+            fx.Float32(v[0]).bitcast(i32),
+            _PERM_SEL_BF16_HI_PAIR,
+        )
+
+    p01, p23 = bf16_pair(0.0, 0.5), bf16_pair(1.0, 1.5)
+    p45, p67 = bf16_pair(2.0, 3.0), bf16_pair(4.0, 6.0)
     return (
-        _perm(v_hi, v_lo, 0x0303010C),
-        _perm(v_hi, v_lo, 0x07070505),
-        _perm(v_hi, v_lo, 0x0206000C),
-        _perm(v_hi, v_lo, 0x02060400),
+        _perm(p23, p01, _PERM_SEL_HI_BYTES),
+        _perm(p67, p45, _PERM_SEL_HI_BYTES),
+        _perm(p23, p01, _PERM_SEL_LO_BYTES),
+        _perm(p67, p45, _PERM_SEL_LO_BYTES),
     )
 
 

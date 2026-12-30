@@ -2033,6 +2033,16 @@ _GFX942_SKIP = pytest.mark.skipif(
 )
 
 
+def _fp4_weight_reference(packed, scales):
+    """``mag * 2^(s - 127)`` of MXFP4 ``packed`` with its E8M0 bytes ``scales``.
+
+    On the CPU in float64: ``torch.ldexp`` in fp32 on the GPU is not exact everywhere.
+    """
+    weight = mxfp4_to_f32(packed.cpu()).view(*scales.shape, 32).double()
+    exponents = (scales.cpu().int() - 127).unsqueeze(-1)
+    return torch.ldexp(weight, exponents).flatten(-2).float().to(scales.device)
+
+
 @_GFX942_SKIP
 @pytest.mark.parametrize("half", ["gate", "up"])
 @pytest.mark.parametrize(
@@ -2065,8 +2075,7 @@ def test_stage1_fp4_decode_is_exact(tile_m, tile_n, tile_k, k_wave, prefetch, ha
         scales[:, gate] = scales[:, gate] % 100 + 133
         factor = 1.0
     packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).view(dtypes.fp4x2)
-    weight = mxfp4_to_f32(packed).view(*shape[:2], -1, 32)
-    weight = torch.ldexp(weight, (scales.int() - 127).unsqueeze(-1)).view(shape)
+    weight = _fp4_weight_reference(packed, scales)
     expected = weight[:, up if half == "up" else gate] * factor
 
     routing_ids = torch.arange(experts, device="cuda", dtype=torch.int32)
@@ -2126,19 +2135,11 @@ def test_stage2_fp4_decode_is_exact(tile_m, tile_n, tile_k, epilog):
     scales = torch.randint(
         2, 253, (experts, model_dim, inter_dim // 32), dtype=torch.uint8, device="cuda"
     )
-    # An all-zero group (+0 and -0) must give 0 whatever its scale byte is.
+    # An all-zero group (+0 and -0) is 0 at every finite scale byte.
     codes[:, :256, :32] &= 8
-    scales[:, :256, 0] = torch.arange(256, dtype=torch.uint8, device="cuda")
-    # Nonzero weights outside the exact range: tiny for s = 0, inf or NaN for s = 255.
-    tiny, non_finite = slice(256, 384), slice(384, 512)
-    codes[:, tiny, :32] |= 1
-    codes[:, non_finite, :32] |= 4  # magnitudes 2 to 6, whose table bytes saturate
-    scales[:, tiny, 0] = 0
-    scales[:, non_finite, 0] = 255
+    scales[:, :256, 0] = torch.arange(256, device="cuda").clamp(max=254)
     packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).view(dtypes.fp4x2)
-    weight = mxfp4_to_f32(packed).view(experts, model_dim, -1, 32)
-    exponents = (scales.int() - 127).unsqueeze(-1)
-    expected = torch.ldexp(weight, exponents).view(experts, model_dim, inter_dim)
+    expected = _fp4_weight_reference(packed, scales)
 
     tokens = experts * inter_dim
     routing_ids = torch.arange(tokens, device="cuda", dtype=torch.int32) // inter_dim
@@ -2181,13 +2182,90 @@ def test_stage2_fp4_decode_is_exact(tile_m, tile_n, tile_k, epilog):
         epilog=epilog,
     )
     decoded = output.view(experts, inter_dim, model_dim).transpose(1, 2).float()
-    # A non-finite weight poisons its whole output column (0 * inf).
-    assert not decoded[:, non_finite].isfinite().any()
-    assert (decoded[:, tiny, :32].abs() <= 6 * 2.0**-126).all()
-    exact = torch.ones_like(decoded, dtype=torch.bool)
-    exact[:, non_finite] = False
-    exact[:, tiny, :32] = False
-    assert torch.equal(decoded[exact], expected[exact])
+    assert torch.equal(decoded, expected)
+
+
+@_GFX942_SKIP
+@pytest.mark.parametrize("epilog", ["atomic", "reduce"])
+def test_stage2_fp4_decode_every_scale(epilog):
+    # All 256 scale bytes x 16 nibbles. Output column n holds one pair at every K, so a
+    # non-finite weight cannot leak into another pair: 4 experts x 1024 columns.
+    experts, model_dim, inter_dim = 4, 1024, 256
+    pair = torch.arange(256 * 16, device="cuda").view(experts, model_dim)
+    nibble, scale = pair % 16, pair // 16
+    codes = nibble.unsqueeze(-1).expand(-1, -1, inter_dim).to(torch.uint8)
+    scales = scale.unsqueeze(-1).expand(-1, -1, inter_dim // 32).to(torch.uint8)
+    codes, scales = codes.contiguous(), scales.contiguous()
+    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).view(dtypes.fp4x2)
+
+    magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
+    n, sc = nibble.cpu(), scale.cpu()
+    value = torch.ldexp(magnitude[n & 7], sc.int() - 127)
+    value[sc == 0] = 0.0
+    value[sc == 255] = torch.where(
+        magnitude[n & 7][sc == 255] == 0, torch.nan, torch.inf
+    ).double()
+    value[value >= 2.0**128] = torch.inf
+    value = torch.where(n >= 8, -value, value).float().to("cuda")
+
+    tokens = experts * inter_dim
+    routing_ids = torch.arange(tokens, device="cuda", dtype=torch.int32) // inter_dim
+    routing_ids = routing_ids.view(-1, 1)
+    sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
+        routing_ids,
+        torch.ones((tokens, 1), device="cuda"),
+        experts,
+        model_dim,
+        dtypes.bf16,
+        16,
+    )
+    sorted_size = sorted_experts.numel() * 16
+    rows = torch.arange(int(cumsum[0]), device="cuda")
+    sorted_tokens = sorted_ids[: rows.numel()].long() & 0x00FFFFFF
+    live = sorted_tokens < tokens
+    one_hot = torch.zeros((sorted_size, inter_dim), dtype=dtypes.bf16, device="cuda")
+    one_hot[rows[live], sorted_tokens[live] % inter_dim] = 1.0
+    w2 = shuffle_weight_a16w4(packed, 16, False).view(torch.uint8)
+    w2_scale = shuffle_scale_a16w4(scales.flatten(0, 1), experts, False)
+
+    def decode(a):
+        output = torch.zeros((tokens, model_dim), dtype=dtypes.bf16, device="cuda")
+        flydsl_a16w4_gemm2(
+            inter_sorted_bf16=a,
+            w2_u8=w2,
+            w2_scale_u8=w2_scale,
+            sorted_expert_ids=sorted_experts,
+            cumsum_tensor=cumsum,
+            sorted_token_ids=sorted_ids,
+            sorted_weights=sorted_weights,
+            flat_out=output,
+            M_logical=tokens,
+            max_sorted=sorted_size,
+            NE=experts,
+            D_HIDDEN=model_dim,
+            D_INTER=inter_dim,
+            topk=1,
+            tile_m=16,
+            tile_n=256,
+            tile_k=128,
+            epilog=epilog,
+        )
+        return output.view(experts, inter_dim, model_dim).float()
+
+    expected = value.unsqueeze(1).expand(-1, inter_dim, -1)
+    finite = expected.isfinite()
+    # One-hot A: the output is the weight itself. A non-finite column is all 0 * inf.
+    got = decode(one_hot)
+    subnormal = finite & (expected != 0) & (expected.abs() < 2.0**-126)
+    assert torch.equal(got[finite & ~subnormal], expected[finite & ~subnormal])
+    assert ((got[subnormal] == 0) | (got[subnormal] == expected[subnormal])).all()
+    assert not got[~finite].isfinite().any()
+    # A = 1 / K sums K equal products, so inf stays inf and NaN stays NaN.
+    got = decode(torch.full_like(one_hot, 1.0 / inter_dim))
+    assert torch.equal(got.isnan(), expected.isnan())
+    assert torch.equal(got[expected.isinf()], expected[expected.isinf()])
+    large = finite & (expected.abs() >= 2.0**-100)
+    assert torch.equal(got[large], expected[large])
 
 
 # ---- Optional shared expert (bf16 or MXFP8) in the a16w4 gemm1/gemm2 launches ----
