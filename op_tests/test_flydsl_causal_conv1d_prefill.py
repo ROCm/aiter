@@ -208,7 +208,8 @@ def nan_outputs():
 # batches with an empty sequence and sequences shorter than the halo, a padded
 # slot, bias, widths 2/3, int64 indices with integer history flags, and what stays
 # on the base kernel: fp16, no SiLU, width 5, token rows or a first element not
-# 16-byte aligned, a channel count not divisible by 8, and token-contiguous rows.
+# 16-byte aligned, a channel count not divisible by 8, a single token (whose stride
+# says nothing about the channel count), and token-contiguous rows.
 VEC_CASES = [
     ([16384], 10240, 4, torch.bfloat16, 16384, [True], {}),
     ([6169], 10240, 4, torch.bfloat16, 16384, [False], {}),
@@ -248,6 +249,7 @@ VEC_CASES = [
         {"offset": 4, "fallback": True},
     ),
     ([5, 40], 516, 4, torch.bfloat16, 520, [True, True], {"fallback": True}),
+    ([1], 516, 4, torch.bfloat16, 520, [True], {"fallback": True}),
     (
         [5, 40],
         512,
@@ -260,7 +262,7 @@ VEC_CASES = [
 ]
 
 
-def check_vec_matches_base():
+def test_vec_matches_base():
     """The vectorized kernel, forced on small inputs, matches the fp32 reference
     and gives the base kernel's outputs and states bit for bit, and it ran on every
     case it supports."""
@@ -317,31 +319,37 @@ def check_vec_matches_base():
 
 # (dim, sequence lengths, arguments, GPU, whether the vectorized kernel runs)
 VEC_DISPATCH_CASES = [
-    (10240, [4096], {}, "gfx950", True),
-    (10240, [4095], {}, "gfx950", False),  # too few elements
-    (10240, [1639] * 3, {}, "gfx950", True),
-    (10240, [1638] * 3, {}, "gfx950", False),  # too few per sequence
+    (10240, [4916], {}, "gfx950", True),
+    (10240, [4915], {}, "gfx950", False),  # too few elements
+    (10240, [2458] * 3, {}, "gfx950", True),
+    (10240, [2457] * 3, {}, "gfx950", False),  # too few per sequence
     (10240, [8192, 4096], {}, "gfx950", True),
     (10240, [8192, 4095], {}, "gfx950", False),  # sequences too unlike
     (10240, [1, 16383], {}, "gfx950", False),  # a running decode beside a prefill
-    (10240, [16], {"unused_tokens": 4096}, "gfx950", False),
-    (2560, [16384], {}, "gfx950", True),
-    (2048, [20480], {}, "gfx950", False),  # one block of channels
-    (10240, [4096], {"channels_per_thread": 2}, "gfx950", False),
-    (10240, [4096], {"block": 64}, "gfx950", False),
-    (10240, [4096], {}, "gfx942", False),
+    (10240, [16], {"unused_tokens": 8192}, "gfx950", False),
+    (10240, [4916], {"empty_pool": True}, "gfx950", True),
+    (2560, [20480], {}, "gfx950", True),
+    (2048, [24576], {}, "gfx950", False),  # one block of channels
+    (10240, [4916], {"channels_per_thread": 2}, "gfx950", False),
+    (10240, [4916], {"block": 64}, "gfx950", False),
+    (10240, [4916], {}, "gfx942", False),
 ]
 
 
-def check_vec_dispatch():
+def test_vec_dispatch():
     """Which inputs take the vectorized kernel by default."""
     for dim, lens, kwargs, gfx, expected in VEC_DISPATCH_CASES:
         kwargs = dict(kwargs)
         unused = kwargs.pop("unused_tokens", 0)
+        empty_pool = kwargs.pop("empty_pool", False)
         inputs = make_inputs([*lens, unused], dim, 4, torch.bfloat16, "token_major")
         for name in ("seq_lens_cpu", "cache_indices", "has_initial_state"):
             inputs[name] = inputs[name][: len(lens)]
         inputs["query_start_loc"] = inputs["query_start_loc"][: len(lens) + 1]
+        if empty_pool:  # no slots, their channels 4 apart, and every sequence padded
+            pool = torch.empty(0, dim, 4, dtype=torch.bfloat16)
+            inputs["conv_states"] = pool[..., :3]
+            inputs["cache_indices"].fill_(PAD_SLOT_ID)
         calls = vec_launches()
         with mock.patch.object(
             causal_conv1d_flydsl, "get_gfx_runtime", return_value=gfx
@@ -351,7 +359,7 @@ def check_vec_dispatch():
         assert ran == expected, f"{dim=} {lens} {kwargs} {gfx}: ran {ran} times"
 
 
-def check_vec_extents():
+def test_vec_extents():
     """Inputs or states whose extent does not fit 32 bits stay on the base kernel."""
 
     def supported(tokens, slots):
@@ -381,7 +389,7 @@ def silu_mismatches(margin):
     return mismatches
 
 
-def check_fast_silu_exhaustive():
+def test_vec_fast_silu_exhaustive():
     assert silu_mismatches(causal_conv1d_prefill_vec.FAST_TIE_MARGIN) == 0
     # Without the tie fallback the same count finds mismatches.
     assert silu_mismatches(-1) > 0
@@ -514,22 +522,6 @@ def test_new_token_count_reuses_kernel(layout):
         assert info.misses == misses, f"{layout} {total=} built a new kernel"
 
 
-def test_vec_matches_base():
-    check_vec_matches_base()
-
-
-def test_vec_dispatch():
-    check_vec_dispatch()
-
-
-def test_vec_extents():
-    check_vec_extents()
-
-
-def test_vec_fast_silu_exhaustive():
-    check_fast_silu_exhaustive()
-
-
 def test_rejects_unsupported_width():
     inputs = make_inputs([8], 64, 4, torch.bfloat16, "token_major")
     inputs["weight"] = torch.randn(64, 6, dtype=torch.bfloat16)
@@ -537,12 +529,12 @@ def test_rejects_unsupported_width():
         causal_conv1d_prefill_flydsl_fn(**inputs)
 
 
-def main():
+def main() -> int:
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning(
             "FlyDSL causal conv1d prefill unsupported on %s; skipping", get_gfx()
         )
-        return
+        return 0
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -582,10 +574,10 @@ def main():
     )
     args = parser.parse_args()
 
-    check_vec_matches_base()
-    check_vec_dispatch()
-    check_vec_extents()
-    check_fast_silu_exhaustive()
+    status = pytest.main([__file__, "-q"])
+    if status != pytest.ExitCode.OK:
+        return int(status)
+
     rows = []
     for dtype, batch, shape, layout, initial in itertools.product(
         args.dtype,
@@ -606,7 +598,8 @@ def main():
         "FlyDSL causal conv1d prefill summary (markdown):\n%s",
         pd.DataFrame(rows).to_markdown(index=False),
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

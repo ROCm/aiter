@@ -26,7 +26,7 @@ _VEC_BLOCK, _VEC_TOKENS, _VEC_PREFETCH = 256, 16, 4
 # Its blocks hold 2048 channels, 8 to 16 times the base kernel's, so it needs more
 # work to fill the GPU: more than one block of channels, this many channels x tokens
 # in all and per sequence on average.
-_VEC_MIN_ELEMENTS, _VEC_MIN_ELEMENTS_PER_SEQ = 5 << 23, 1 << 24
+_VEC_MIN_ELEMENTS, _VEC_MIN_ELEMENTS_PER_SEQ = 6 << 23, 3 << 23
 
 
 def build_causal_conv1d_flydsl_module(
@@ -541,13 +541,14 @@ def causal_conv1d_split_qkv_flydsl_fn(
 
 
 def _vec_large_enough(dim: int, seq_lens: Sequence[int]) -> bool:
-    """Sizes for the vectorized kernel. On MI350X it took 0.79 to 1.01 of the base
+    """Sizes for the vectorized kernel. On MI350X it took 0.79 to 0.97 of the base
     kernel's time on inputs of Qwen's GDN layers, and 1.04 to 1.21 on random ones with
-    many |acc| of 64 or more, which need the exact SiLU as well.
+    many |acc| of 64 or more, which need the exact SiLU as well. Below the two element
+    limits it was slower at some sizes, by up to 5 % for eight sequences of 2,048 tokens.
 
-    Every sequence gets as many runs as the longest one needs. With 3 or 7 one-token
-    sequences beside a long one, it took up to 1.11 times the base kernel's time at sizes
-    that the other limits admit, so most runs must be used.
+    Every sequence gets as many runs as the longest one needs. With 3 one-token
+    sequences beside a long one, it took up to 1.05 times the base kernel's time at
+    sizes that the other limits admit, so most runs must be used.
     """
     tokens, batch = sum(seq_lens), len(seq_lens)
     return (
@@ -558,6 +559,8 @@ def _vec_large_enough(dim: int, seq_lens: Sequence[int]) -> bool:
 
 
 def _extent(t: torch.Tensor) -> int:
+    if t.numel() == 0:
+        return 0
     return 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
 
 
@@ -573,8 +576,10 @@ def _vec_supported(
     conv_states: torch.Tensor | None,
 ) -> bool:
     """gfx950, BF16, and token rows of x and out that start 16-byte aligned (one buffer
-    access per 8 channels), which a layout with contiguous tokens never does. The flat
-    extents must fit 32 bits. Width 5 took up to 1.13 times the base kernel's time at
+    access per 8 channels), which a layout with contiguous tokens never does. With two
+    tokens or more, an out that passes has the channel count as its token stride, so
+    that is a multiple of 8 too; a single token's stride can be any number. The flat
+    extents must fit 32 bits. Width 5 took up to 1.05 times the base kernel's time at
     sizes that ``_vec_large_enough`` admits.
     """
     states = [] if conv_states is None else [conv_states]
@@ -582,6 +587,7 @@ def _vec_supported(
         get_gfx_runtime() == "gfx950"
         and x.dtype == torch.bfloat16
         and weight.shape[1] <= 4
+        and x.shape[1] > 1
         and x.stride(1) % 8 == 0
         and out.stride(1) % 8 == 0
         and x.data_ptr() % 16 == 0
@@ -671,10 +677,10 @@ def causal_conv1d_prefill_flydsl_fn(
     channel mapping pairs adjacent BF16/FP16 channels for channel-contiguous inputs
     with at least 8192 packed tokens; other inputs use one channel per thread.
 
-    On gfx950, large BF16 inputs (``_vec_large_enough``) with SiLU, width 2..4, unit
-    channel stride, 8-channel-aligned token rows and a 16-byte aligned base run
-    ``kernels/causal_conv1d_prefill_vec.py`` instead: 8 channels a thread, its own
-    fixed tile, and this kernel's outputs and states bit for bit. A
+    On gfx950, large BF16 inputs (``_vec_large_enough``) with SiLU, width 2..4, two or
+    more tokens, unit channel stride, 8-channel-aligned token rows and a 16-byte
+    aligned base run ``kernels/causal_conv1d_prefill_vec.py`` instead: 8 channels a
+    thread, its own fixed tile, and this kernel's outputs and states bit for bit. A
     ``channels_per_thread`` or a non-default block, tokens or prefetch keeps this
     kernel.
     """

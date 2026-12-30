@@ -181,12 +181,13 @@ def create_causal_conv1d_prefill_vec_kernel(
             for j in range_constexpr(halo):
                 hvalue = fx.Vector.filled(VEC, 0.0, fx.Float32)
                 if chunk == 0:
-                    if const_expr(has_cache):  # noqa: SIM102
+                    if const_expr(has_cache):
+                        channel_stride = fx.Int64(ss[1])
                         if use_history != 0:
                             hvalue = load_channels(
                                 state,
                                 slot * ss[0] + c * ss[1] + j * ss[2],
-                                fx.Int64(ss[1]),
+                                channel_stride,
                             ).to(fx.Float32)
                 else:
                     hvalue = _ld(x_it, fx.Int32(fx.Int64(j) * xs + cc), element).to(
@@ -197,11 +198,12 @@ def create_causal_conv1d_prefill_vec_kernel(
             base = fx.Vector.filled(VEC, 0.0, fx.Float32)
             if const_expr(has_bias):
                 base = load_channels(bias, fx.Int64(c), fx.Int64(1)).to(fx.Float32)
-            if const_expr(has_cache):  # noqa: SIM102
+            if const_expr(has_cache):
+                zero = fx.Vector.filled(VEC, 0.0, fx.Float32)
                 if chunk == 0:
                     for j in range_constexpr(halo):
                         tail = length - halo + j
-                        value = fx.Vector.filled(VEC, 0.0, fx.Float32)
+                        value = zero
                         if tail >= 0:
                             # Own descriptor at the tail row: its distance from
                             # the run can exceed a 32-bit buffer offset.
