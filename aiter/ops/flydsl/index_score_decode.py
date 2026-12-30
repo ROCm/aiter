@@ -61,6 +61,10 @@ WORKGROUPS_PER_CU = 4
 _TUNED = os.environ.get("AITER_M3_DECODE_INDEXER_TUNED", "1") != "0"
 _SCORE_TAIL = _TUNED
 _SELECT_TUNED = {"cut_rank": True, "compact": True} if _TUNED else {}
+# AITER_M3_SELECT_XCD=1 (read at import, default off): the selector runs a
+# request's rows on the XCD the scorer placed its splits on (``xcds`` of
+# ``compile_index_select_decode``); the same outputs.
+_SELECT_XCD = os.environ.get("AITER_M3_SELECT_XCD", "0") != "0"
 
 
 def _score_xcds() -> int:
@@ -256,6 +260,7 @@ def _launch_select(
             emit=emit,
             pages_per_block=pages_per_block if emit else 1,
             block_page_stride=block_page_stride if emit else 1,
+            xcds=_score_xcds() if _SELECT_XCD else 0,
             **_SELECT_TUNED,
         ),
         score.device,
