@@ -459,6 +459,7 @@ def make_megakernel(
         EP4_PREFILL_TOKENS,
         EP4_SLOTS_TOKENS,
         EP8_EXPERTS,
+        EP16_EXPERTS,
         SHARED_RESERVE_WORLDS,
     )
 
@@ -470,6 +471,7 @@ def make_megakernel(
     # slots protocol addresses 96 experts a rank.
     EP4_E = npes == 4 and E in EP4_EXPERTS
     EP8_E = npes == 8 and E in EP8_EXPERTS
+    EP16_E = npes == 16 and E in EP16_EXPERTS
     if ep4 and (
         ep4 not in ("iod", "plain")
         or (
@@ -522,7 +524,7 @@ def make_megakernel(
             (TM == 32 and (npes, E) in ((2, 384), (8, 384)))
             or (
                 TM == 64
-                and (EP4_E or EP8_E or (npes, E) in ((2, 384), (4, 96), (16, 384)))
+                and (EP4_E or EP8_E or EP16_E or (npes, E) in ((2, 384), (4, 96)))
             )
         )
         and G == 512

@@ -110,6 +110,7 @@ EP4_PREFILL_TOKENS = 8192
 #: rank's experts and the helper's plan entry fit the 128 padded entries.
 EP4_EXPERTS = range(384, 449, 8)
 EP8_EXPERTS = range(384, 449, 16)
+EP16_EXPERTS = range(384, 449, 16)
 #: The slots kernels of EP8 / EP16: (tokens per rank up to which a step runs
 #: the m tile, m tile). In tokens, not rows: with EPLB copies the same step has
 #: fewer rows an expert, but the weights are streamed to the same token count.
@@ -118,28 +119,33 @@ EP8_EPLB_SLOTS_STEPS = ((64, 16), (192, 32), (384, 64), (None, 64))
 EP16_SLOTS_STEPS = ((128, 32), (None, 64))
 EP16_PLACED_SLOTS_STEPS = ((96, 32), (None, 64))
 #: The builder's ``late_g2``: compact steps of up to this many tokens per rank
-#: claim their next item after a GEMM2 item, by world size. At EP4 and EP16
-#: every DSV4.1 slots step does; EP8 is not measured. EP16 simulated on four
-#: ranks, early -> late claim, plain weights, us a layer, uniform and Zipf(1):
+#: claim their next item after a GEMM2 item, by world size. DSV4.1 slots steps
+#: do too, at EP8 up to EP8_LATE_G2_SLOTS_TOKENS. Early -> late claim, plain
+#: weights, us a layer, uniform and Zipf(1). EP16 simulated on four ranks:
 #: slots, 64 tokens 76.0 -> 67.0 and 86.2 -> 85.9; compact, 384 tokens 120.5
-#: -> 112.7 and 124.6 -> 120.2, 2048 239.7 -> 242.1 and 304.5 -> 306.6. The
-#: helper protocol's queues gain nothing (EP4).
+#: -> 112.7 and 124.6 -> 120.2, 2048 239.7 -> 242.1 and 304.5 -> 306.6. EP8,
+#: 448 experts: slots, 64 tokens 102.5 -> 99.4 and 104.2 -> 103.1, 512 151.2
+#: -> 152.8 and 159.7 -> 162.2. The helper protocol gains nothing at EP4.
 LATE_G2_TOKENS = {16: 512}
+EP8_LATE_G2_SLOTS_TOKENS = 384
 #: World sizes whose slots kernels also reserve in batches when the shared
-#: experts run in the megakernel; EP8 is not measured. EP4, one FP8 shared
-#: expert, plain weights, us a layer, one atomic a route -> batches: recorded
+#: experts run in the megakernel; EP2 is not measured. One FP8 shared expert,
+#: plain weights, us a layer, one atomic a route -> batches. EP4: recorded
 #: routing 384 tokens 212.1 -> 187.5, 512 240.4 -> 204.4; Zipf(1) 512 272.5
-#: -> 217.9; uniform 512 187.4 -> 189.6.
-SHARED_RESERVE_WORLDS = (4, 16)
+#: -> 217.9; uniform 512 187.4 -> 189.6. EP8, Zipf(1): 128 tokens 134.1 ->
+#: 123.4, 384 229.9 -> 172.2; uniform 128 102.4 -> 105.2.
+SHARED_RESERVE_WORLDS = (4, 8, 16)
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 
 def _dsv_recipe(config, *worlds) -> bool:
-    """The specialized protocols require the full 384 routed experts; at EP4
-    and EP8 EPLB copies may add to them (EP4_EXPERTS, EP8_EXPERTS)."""
-    experts = {4: EP4_EXPERTS, 8: EP8_EXPERTS}.get(config.world_size, (384,))
+    """The specialized protocols require the full 384 routed experts; EPLB
+    copies may add to them (EP4_EXPERTS, EP8_EXPERTS, EP16_EXPERTS)."""
+    experts = {4: EP4_EXPERTS, 8: EP8_EXPERTS, 16: EP16_EXPERTS}.get(
+        config.world_size, ()
+    )
     loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
-    if config.world_size == 8 and loc != "0" and config.experts_per_rank % 4:
+    if config.world_size in (8, 16) and loc != "0" and config.experts_per_rank % 4:
         # The placement needs whole granule pairs of W2's scales: these weights
         # stay plain, and the IOD layout's protocol reads them slowly. 400
         # experts, 2048 tokens per rank: 268.3 -> 298.3 us. (EP4 still gains.)
@@ -550,7 +556,10 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             if placed:
                 tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
             tile["weight_th"] = (1, 1)
-    if _dsv_ep4(config) or (_dsv_stream(config) and config.world_size == 16):
+    if _dsv_ep4(config) or (
+        _dsv_stream(config)
+        and (config.world_size == 16 or max_tokens_per_rank <= EP8_LATE_G2_SLOTS_TOKENS)
+    ):
         tile["late_g2"] = 1
     return tile
 
@@ -965,7 +974,12 @@ def compact_variants(config) -> list:
                 out[-1] = (lo, min(hi, cut), direct, ctas)
                 if hi > cut:
                     out.append((cut, hi, tile, ctas))
-    elif dsv_stream and out and os.environ.get("AITER_EP16_EPLB") == "1":
+    elif (
+        dsv_stream
+        and config.geometry.experts == 384
+        and out
+        and os.environ.get("AITER_EP16_EPLB") == "1"
+    ):
         # Separate control generations for the two protocols. Only a long
         # M128 STREAM step can amortize the copy of a complete expert.
         lo, hi, tile, ctas = out[-1]

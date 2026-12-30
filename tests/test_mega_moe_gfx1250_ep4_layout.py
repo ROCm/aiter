@@ -88,6 +88,25 @@ def test_ep8_copies_the_placement_refuses_keep_the_generic_path(monkeypatch):
     assert all("ep4" not in v[2] for v in mk.compact_variants(cfg))
 
 
+@pytest.mark.parametrize("experts", [400, 416, 448])
+def test_ep16_eplb_experts_follow_384(monkeypatch, experts):
+    """The 384-expert kernels, whatever the copies, but never its helper."""
+    monkeypatch.setenv("AITER_MEGAKERNEL", "1")
+    monkeypatch.setenv("AITER_MOE_LOC", "0")
+    for cap in (2048, 16384):
+        base, cfg = (_config(cap, world=16, experts=e) for e in (384, experts))
+        assert mk.slots_variants(cfg) == mk.slots_variants(base)
+        assert mk.compact_variants(cfg) == mk.compact_variants(base)
+        monkeypatch.setenv("AITER_EP16_EPLB", "1")
+        assert ("ep4" in mk.compact_variants(base)[-1][2]) == (cap == 16384)
+        assert all("ep4" not in v[2] for v in mk.compact_variants(cfg))
+        monkeypatch.delenv("AITER_EP16_EPLB")
+    # A placement needs a multiple of four experts a rank.
+    monkeypatch.setenv("AITER_MOE_LOC", "1")
+    monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
+    assert mk._dsv_stream(_config(16384, world=16, experts=experts)) == (experts == 448)
+
+
 @pytest.mark.parametrize("placed", [False, True])
 @pytest.mark.parametrize(
     "world,experts,steps",
@@ -95,6 +114,8 @@ def test_ep8_copies_the_placement_refuses_keep_the_generic_path(monkeypatch):
         (8, 384, [(48, 16), (128, 32), (384, 64), (448, 64)]),
         (8, 448, [(64, 16), (192, 32), (384, 64), (512, 64)]),
         (16, 384, None),
+        (16, 400, None),
+        (16, 448, None),
     ],
 )
 def test_ep8_ep16_slots_steps(monkeypatch, placed, world, experts, steps):
@@ -119,8 +140,8 @@ def test_late_g2_claim(monkeypatch, placed):
         monkeypatch.setattr(s1f_ctl, "iod_placement_reason", lambda: "placed")
     for world in (4, 8, 16):
         cfg = _config(16384, world=world)
-        slots = [bool(v[2].get("late_g2")) for v in mk.slots_variants(cfg)]
-        assert set(slots) == {world != 8}
+        for _, hi, tile in mk.slots_variants(cfg):
+            assert bool(tile.get("late_g2")) == (world != 8 or hi <= 384 * 8)
         out = mk.compact_variants(cfg)
         late = [(lo // world, hi // world) for lo, hi, t, _ in out if t.get("late_g2")]
         assert late == ([(256, 512)] if world == 16 else [])
@@ -136,14 +157,17 @@ def test_late_g2_claim(monkeypatch, placed):
         (4, 384, 32, "RUN_RESERVE"),
         (4, 384, 64, "BATCH_RESERVE"),
         (4, 448, 64, "BATCH_RESERVE"),
-        (8, 384, 64, None),
+        (8, 384, 32, "BATCH_RESERVE"),
+        (8, 448, 64, "BATCH_RESERVE"),
+        (2, 384, 64, None),
         (16, 384, 64, "BATCH_RESERVE"),
+        (16, 400, 64, "BATCH_RESERVE"),
     ],
 )
 def test_shared_experts_keep_the_slot_reservations(
     monkeypatch, world, experts, tile_m, flag
 ):
-    """Only EP8, not measured, drops them; nobody takes the 24-expert decode."""
+    """Only EP2, not measured, drops them; nobody takes the 24-expert decode."""
 
     class Built(Exception):
         pass
@@ -191,7 +215,9 @@ def test_shared_experts_keep_the_slot_reservations(
             assert on == {flag or "BATCH_RESERVE"}
 
 
-@pytest.mark.parametrize("experts,world", [(376, 4), (456, 4), (392, 8), (464, 8)])
+@pytest.mark.parametrize(
+    "experts,world", [(376, 4), (456, 4), (392, 8), (464, 8), (464, 16)]
+)
 def test_other_expert_counts_keep_the_generic_protocol(monkeypatch, experts, world):
     monkeypatch.setenv("AITER_MEGAKERNEL", "1")
     monkeypatch.setenv("AITER_MOE_LOC", "0")
