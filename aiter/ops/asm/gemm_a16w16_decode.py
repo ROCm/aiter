@@ -114,5 +114,5 @@ def gemm_a16w16_decode(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             f"gemm_a16w16_decode: unsupported x {tuple(x.shape)} {x.dtype}, "
             f"weight {tuple(weight.shape)} {weight.dtype}"
         )
-    index = _loaded[x.device.index, *weight.shape][x.shape[0]]
+    index = _loaded[(x.device.index, *weight.shape)][x.shape[0]]
     return _launch(x, weight, index)
