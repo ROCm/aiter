@@ -3,6 +3,7 @@
 """FlyDSL prefill causal-conv1d kernel with fused split q/k/v output."""
 
 import functools
+import itertools
 from collections.abc import Sequence
 
 import flydsl.compiler as flyc
@@ -17,6 +18,9 @@ from ..prefill_batch_metadata import CausalConvPrefillMetadata
 from .kernels.causal_conv1d_prefill import create_causal_conv1d_prefill_kernel
 
 PAD_SLOT_ID = -1
+# Empty work-groups of the prefill kernel that take about as long as one more launch
+# (MI350X).
+_LAUNCH_WORK_GROUPS = 1 << 15
 
 
 def build_causal_conv1d_flydsl_module(
@@ -530,6 +534,35 @@ def causal_conv1d_split_qkv_flydsl_fn(
     return query, key, value
 
 
+@functools.lru_cache(maxsize=8)
+def _launch_groups(
+    seq_lens: tuple[int, ...], tokens: int, blocks: int
+) -> list[tuple[int, int, int]]:
+    """``(first, end, longest)`` for each range of sequences to launch together.
+
+    A launch gives every sequence as many token blocks as its longest one needs, so a
+    prefill chunk leaves nearly all blocks of the running decodes beside it empty. Ranges
+    with equally many blocks a sequence share a launch while the empty work-groups are few
+    or do not far outnumber the others. All layers of a step ask for the same lengths.
+    """
+    groups = []
+    for need, items in itertools.groupby(
+        enumerate(seq_lens), lambda item: -(-item[1] // tokens)
+    ):
+        items = list(items)
+        first, end = items[0][0], items[-1][0] + 1
+        longest, used = max(n for _, n in items), need * len(items)
+        if groups:
+            start, _, other, others = groups[-1]
+            both = (start, end, max(longest, other), used + others)
+            empty = (end - start) * -(-both[2] // tokens) - both[3]
+            if empty * blocks <= _LAUNCH_WORK_GROUPS or empty <= 4 * both[3]:
+                groups[-1] = both
+                continue
+        groups.append((first, end, longest, used))
+    return [group[:3] for group in groups if group[2]]
+
+
 def causal_conv1d_prefill_flydsl_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -650,8 +683,7 @@ def causal_conv1d_prefill_flydsl_fn(
             ):
                 raise ValueError("active cache indices must be unique and in bounds")
     out = torch.empty_like(x)
-    max_len = max(seq_lens_cpu, default=0)
-    if not max_len or not dim:
+    if not dim or not any(seq_lens_cpu):
         return out
     lanes = channels_per_thread
     if lanes is None:
@@ -698,33 +730,46 @@ def causal_conv1d_prefill_flydsl_fn(
         prefetch,
         lanes,
     )
-    # Absent optional pointers are never dereferenced by the specialized kernel.
-    args = (
-        x,
-        weight,
-        bias if bias is not None else x,
-        conv_states if conv_states is not None else x,
-        query_start_loc,
-        cache_indices if cache_indices is not None else query_start_loc,
-        has_initial_state if has_initial_state is not None else query_start_loc,
-        out,
-    )
-    runtime = (
-        batch,
-        max_len,
-        *(span(t) for t in (x, weight, conv_states, out)),
-        x.stride(1 - x_unit),
-        out.stride(1 - out_unit),
-    )
     with torch.cuda.device(x.device):
         stream = torch.cuda.current_stream(x.device)
-        # FlyDSL specializes tensors on dtype, rank, and the first unit-stride
-        # axis; sizes and the other strides stay dynamic.
-        key = (
-            x.device.index,
-            tuple((t.dtype, t.ndim, t.stride().index(1)) for t in args),
-        )
-        _run_compiled(
-            launch, *args, *runtime, fx.Stream(stream), specialization_key=key
-        )
+        groups = _launch_groups(tuple(seq_lens_cpu), tokens, -(-dim // (block * lanes)))
+        if cache_indices is None and pad_slot_id is not None and pad_slot_id >= 0:
+            # The kernel compares the pad slot with the sequence's number in its launch.
+            groups = [(0, batch, max(seq_lens_cpu))]
+        for first, end, longest in groups:
+            starts = query_start_loc[first : end + 1]
+            states = conv_states
+            if conv_states is not None and cache_indices is None:
+                states = conv_states[first:end]
+            # Absent optional pointers are never dereferenced by the specialized kernel.
+            args = (
+                x,
+                weight,
+                bias if bias is not None else x,
+                states if states is not None else x,
+                starts,
+                cache_indices[first:end] if cache_indices is not None else starts,
+                (
+                    has_initial_state[first:end]
+                    if has_initial_state is not None
+                    else starts
+                ),
+                out,
+            )
+            runtime = (
+                end - first,
+                longest,
+                *(span(t) for t in (x, weight, states, out)),
+                x.stride(1 - x_unit),
+                out.stride(1 - out_unit),
+            )
+            # FlyDSL specializes tensors on dtype, rank, and the first unit-stride
+            # axis; sizes and the other strides stay dynamic.
+            key = (
+                x.device.index,
+                tuple((t.dtype, t.ndim, t.stride().index(1)) for t in args),
+            )
+            _run_compiled(
+                launch, *args, *runtime, fx.Stream(stream), specialization_key=key
+            )
     return out

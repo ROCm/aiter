@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import itertools
+from unittest import mock
 
 import pandas as pd
 import pytest
@@ -23,6 +24,7 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.flydsl import causal_conv1d_flydsl as conv1d
 from aiter.ops.flydsl.causal_conv1d_flydsl import causal_conv1d_prefill_flydsl_fn
 from aiter.ops.flydsl.kernels.causal_conv1d_prefill import (
     create_causal_conv1d_prefill_kernel,
@@ -220,6 +222,7 @@ VARLEN_SHAPES = [
     [5, 0, 37, 300],  # includes an empty sequence
     [1000, 63, 1000],
     [64, 128, 200, 5063],
+    [1] * 40 + [6000],  # two launches
 ]
 
 
@@ -232,6 +235,55 @@ def test_varlen_matches_reference(seq_lens, layout, with_initial_state):
     )
     err = check_against_reference(inputs, f"{layout} {seq_lens}")
     assert err <= _TOL_ERR_RATIO
+
+
+def run_and_count(inputs, **kwargs):
+    """Output, new conv states and the number of launches."""
+    state = inputs["conv_states"].clone()
+    with mock.patch.object(
+        conv1d, "_run_compiled", wraps=conv1d._run_compiled
+    ) as launch:
+        out = causal_conv1d_prefill_flydsl_fn(
+            **{**inputs, "conv_states": state}, **kwargs
+        )
+    return out, state, launch.call_count
+
+
+@pytest.mark.parametrize("with_indices", [False, True])
+@pytest.mark.parametrize(
+    "seq_lens,launches",
+    [
+        ([1] * 40 + [6000], 2),  # running decodes, then a prefill chunk
+        ([6000] + [1] * 40, 2),
+        ([1] * 40 + [6000, 5990, 0, 3000] + [2] * 40, 3),
+        ([0] * 40 + [6000], 1),  # an empty sequence needs no launch
+        ([1] * 5 + [100000], 2),  # empty work-groups: 5.0 times the others
+        ([1] * 4 + [100000], 1),  # 4.0 times
+        ([100000] + [1] * 4, 1),
+        ([1] * 5 + [6000], 1),  # too few to pay for a launch
+    ],
+)
+def test_short_sequences_get_their_own_launch(seq_lens, launches, with_indices):
+    inputs = make_inputs(seq_lens, 1024, 4, torch.bfloat16, "token_major")
+    inputs["has_initial_state"][::3] = False
+    if not with_indices:
+        inputs["cache_indices"] = None
+
+    out, state, count = run_and_count(inputs)
+    assert count == launches
+    one = [(0, len(seq_lens), max(seq_lens))]
+    with mock.patch.object(conv1d, "_launch_groups", return_value=one):
+        want, want_state, _ = run_and_count(inputs)
+    assert torch.equal(out, want)
+    assert torch.equal(state, want_state)
+
+
+def test_pad_slot_without_indices_keeps_one_launch():
+    """The pad slot is then a sequence's number in the batch, which a second launch
+    would count from its own first sequence."""
+    inputs = make_inputs([1] * 40 + [6000], 1024, 4, torch.bfloat16, "token_major")
+    inputs["cache_indices"] = None
+    assert run_and_count(inputs, pad_slot_id=0)[2] == 1
 
 
 @pytest.mark.parametrize("width", [2, 3, 4, 5])
