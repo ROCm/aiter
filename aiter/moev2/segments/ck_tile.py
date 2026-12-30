@@ -223,7 +223,10 @@ def cktile_moe_stage1(
                 raise ValueError(
                     "topk_ids are required for CK-Tile split-k bias handling"
                 )
-            expert_ids = topk_ids.view(-1) if topk_ids is not None else None
+            # A column step flattens to a strided view, and the kernels read packed ids.
+            expert_ids = (
+                topk_ids.contiguous().view(-1) if topk_ids is not None else None
+            )
             if bias1 is not None and activation == ActivationType.Silu:
                 aiter.silu_and_mul_bias(out, valid_out, expert_ids, bias1)
             elif bias1 is not None and activation == ActivationType.Swiglu:

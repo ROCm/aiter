@@ -42,7 +42,8 @@ def test_fixed_d128_recipe(bound, mask):
 
 def test_varlen_deterministic_probe(monkeypatch):
     monkeypatch.setattr(mha, "_FMHA_ARCH", "gfx942")
-    monkeypatch.setattr(mha, "ENABLE_CK", True)
+    monkeypatch.setattr(mha, "_FLYDSL_AVAILABLE", True)
+    monkeypatch.setattr(mha, "ENABLE_CK", False)
     x = torch.empty(1, 4, 128, dtype=torch.bfloat16)
     supported = flash_attn_varlen_deterministic_supported
     assert supported(x, x, x, window_size=(4095, 0))
@@ -52,12 +53,14 @@ def test_varlen_deterministic_probe(monkeypatch):
     assert not supported(x, x, x, block_table=torch.zeros(1, 1))
     assert not supported(x, x, x, dropout_p=0.1)
     assert not supported(x, x, x.requires_grad_())
-    monkeypatch.setattr(mha, "ENABLE_CK", False)
     with torch.no_grad():
+        monkeypatch.setattr(mha, "_FLYDSL_AVAILABLE", False)
         assert not supported(x, x, x)
+        monkeypatch.setattr(mha, "ENABLE_CK", True)
+        assert supported(x, x, x, window_size=(4095, 0))
 
 
-@pytest.mark.skipif(get_gfx_runtime() != "gfx942", reason="gfx942 CK dispatch")
+@pytest.mark.skipif(get_gfx_runtime() != "gfx942", reason="gfx942 batch invariance")
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize(
     "window,length,kv_length",
@@ -65,6 +68,15 @@ def test_varlen_deterministic_probe(monkeypatch):
         ((-1, -1), 1, 4609),
         ((-1, -1), 63, 63),
         ((-1, -1), 3584, 3584),
+        # Window normalizes to causal. Adding peers would disable Split-KV.
+        ((4095, 0), 8, 512),
+        # A finite right window can cover all of K but only part of Q.
+        pytest.param(
+            (127, 64),
+            129,
+            63,
+            marks=pytest.mark.skipif(not mha._FLYDSL_AVAILABLE, reason="FlyDSL mask"),
+        ),
         ((4095, 0), 63, 63),
         ((4095, 0), 3584, 3584),
         # Noncausal: a 4096-token peer switches normalized nmask to mask.
@@ -76,11 +88,20 @@ def test_varlen_deterministic_probe(monkeypatch):
 )
 @torch.inference_mode()
 def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch):
-    # Full attention retains ASM; even a short local window must stay on CK.
+    # Even a window covering the entire batch must stay on the fixed tile.
     full = window == (-1, -1)
-    backend = "fmha_v3_varlen_fwd" if full else "mha_varlen_fwd_fixed_d128"
-    launch = Mock(wraps=getattr(mha, backend))
-    monkeypatch.setattr(mha, backend, launch)
+    if not (mha._FLYDSL_AVAILABLE or mha.ENABLE_CK):
+        pytest.skip("batch invariance requires FlyDSL or CK")
+    if full:
+        module, backend = mha, "fmha_v3_varlen_fwd"
+    elif mha._FLYDSL_AVAILABLE:
+        from aiter.ops.flydsl import fmha_kernels
+
+        module, backend = fmha_kernels, "flydsl_mha_varlen_fwd"
+    else:
+        module, backend = mha, "mha_varlen_fwd_fixed_d128"
+    launch = Mock(wraps=getattr(module, backend))
+    monkeypatch.setattr(module, backend, launch)
 
     rng = torch.Generator(device="cuda").manual_seed(355)
 
@@ -92,7 +113,7 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
 
     target = sample(length, kv_length)
 
-    def run(peers, first):
+    def run(peers, first, padded=False):
         batch = [target, *peers] if first else [*peers, target]
 
         def metadata(index):
@@ -107,6 +128,16 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
         cu_q, max_q = metadata(0)
         cu_k, max_k = metadata(1)
         q, k, v = map(torch.cat, zip(*batch))
+        pad_q = pad_k = None
+        if padded:
+            # The padded route goes through the autograd wrapper. Leave a
+            # different gap before the target in Q and KV.
+            pad_q, pad_k = cu_q.clone(), cu_k.clone()
+            pad_q[-2:] += 3
+            pad_k[-2:] += 5
+            q = torch.cat((q[:-length], q[:3], q[-length:]))
+            k = torch.cat((k[:-kv_length], k[:5], k[-kv_length:]))
+            v = torch.cat((v[:-kv_length], v[:5], v[-kv_length:]))
         launch.reset_mock()
         out, lse = flash_attn_varlen_func(
             q,
@@ -120,12 +151,16 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
             window_size=window,
             deterministic=True,
             return_lse=True,
+            cu_seqlens_q_padded=pad_q,
+            cu_seqlens_k_padded=pad_k,
         )
         launch.assert_called_once()
+        if not full and mha._FLYDSL_AVAILABLE:
+            assert launch.call_args.kwargs["batch_invariant"]
         rows = slice(0, length) if first else slice(-length, None)
         return out[rows].view(torch.int16), lse[:, rows].view(torch.int32)
 
-    # Cross CK occupancy, ASM tuning and window normalization boundaries.
+    # Cross occupancy, ASM tuning and window normalization boundaries.
     if length == 1:
         # Identical packed Q/K/V, but only [1, 1, 1] takes ASM's
         # max_seqlen_q == 1 shortcut for causal attention.
@@ -151,7 +186,8 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
     for row in rows:
         center = kv_length - length + row
         start = 0 if full else max(0, center - window[0])
-        end = center + 1 if causal or window[1] == 0 else kv_length
+        right = 0 if causal else window[1]
+        end = kv_length if right < 0 else max(0, min(kv_length, center + right + 1))
         scores = torch.einsum(
             "hgd,thd->hgt", q[row].float().view(4, 8, 128), k[start:end].float()
         )
@@ -165,6 +201,8 @@ def test_varlen_batch_invariance(length, kv_length, window, causal, monkeypatch)
         assert torch.equal(expected[1], result[1])
 
     check(run([], True))
+    if length == 8 and mha._FLYDSL_AVAILABLE:
+        check(run([sample(7, 17)], first=False, padded=True))
     for peers in cases:
         for first in (True, False):
             check(run(peers, first))
