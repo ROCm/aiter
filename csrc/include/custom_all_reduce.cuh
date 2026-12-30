@@ -158,6 +158,16 @@ DINLINE O downcast(V val)
     }
 }
 
+#ifdef USE_ROCM
+// A peer's flag may already be one barrier ahead of expected, and the uint32
+// counter wraps past zero. Arrived means equal or ahead in the same 2^31
+// window. A previous barrier's value is behind and must still wait.
+DINLINE bool flag_reached(uint32_t observed, uint32_t expected)
+{
+    return static_cast<uint32_t>(observed - expected) < 0x80000000u;
+}
+#endif
+
 // This function is meant to be used as the first synchronization in the all
 // reduce kernel. Thus, it doesn't need to make any visibility guarantees for
 // prior memory accesses. Note: volatile writes will not be reordered against
@@ -181,9 +191,11 @@ DINLINE void start_sync(const RankSignals& sg,
                                 __ATOMIC_RELAXED,
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
-        while(__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
-                                     __ATOMIC_RELAXED,
-                                     __MEMORY_SCOPE_SYSTEM) < flag)
+        while(!flag_reached(__scoped_atomic_load_n(
+                                &self_sg->start[blockIdx.x][threadIdx.x],
+                                __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_SYSTEM),
+                            flag))
             ;
     }
     __syncthreads();
@@ -233,9 +245,11 @@ DINLINE void end_sync(const RankSignals& sg,
                                 final_sync ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
-        while(__scoped_atomic_load_n(&self_sg->end[blockIdx.x][threadIdx.x],
-                                     __ATOMIC_RELAXED,
-                                     __MEMORY_SCOPE_SYSTEM) < flag)
+        while(!flag_reached(__scoped_atomic_load_n(
+                                &self_sg->end[blockIdx.x][threadIdx.x],
+                                __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_SYSTEM),
+                            flag))
             ;
         // Pair with the peer's release once, after the flag is observed.
         if constexpr(!final_sync)

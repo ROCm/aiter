@@ -18,6 +18,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from aiter.jit.utils.chip_info import get_num_xcds
+
 from ..kernels.moe_gather_reduce import MAX_GATHER_TOPK, build_moe_gather_reduce_module
 from ..kernels.mxfp6_moe import gemm as _gemm
 from ..kernels.mxfp6_moe import quant_route as _aux
@@ -88,6 +90,7 @@ def _get_compiled_gemm(
     WARM,
     BN_SLAB,
     HALF_TILES,
+    NUM_XCDS,
     dev,
 ):
     return _gemm.compile_mxfp6_moe_gemm(
@@ -107,6 +110,7 @@ def _get_compiled_gemm(
         WARM=WARM,
         BN_SLAB=BN_SLAB,
         HALF_TILES=HALF_TILES,
+        NUM_XCDS=NUM_XCDS,
     )
 
 
@@ -331,6 +335,7 @@ def _launch_gemm(
     dev = _device_index(out)
     stream = current_stream_arg(out.device)
     pad = config.pad_rows
+    num_xcds = get_num_xcds(device_index=dev)
     exe = _get_compiled_gemm(
         N,
         K,
@@ -350,6 +355,7 @@ def _launch_gemm(
         config.warm,
         bns,
         int(config.half_tiles),
+        num_xcds,
         dev,
     )
     if pad:

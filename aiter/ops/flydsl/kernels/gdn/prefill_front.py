@@ -32,8 +32,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_base_i64,
     buf_copy_load,
     buf_copy_store,
-    buf_scalar_load,
     ptr_buf_tensor,
+    sload_i32,
 )
 
 _D = 128
@@ -42,11 +42,6 @@ _LANES_PER_TOK = _D // _OCT  # 16, one DPP row
 _NT = 256
 _TG = 8  # tokens per thread
 CHUNK_TOKENS = (_NT // _LANES_PER_TOK) * _TG  # 128
-
-
-def _sload_i32(mem, idx):
-    """Uniform int32 element through the scalar unit."""
-    return fx.Int32(buf_scalar_load(ptr_buf_tensor(mem, fx.Int32), idx))
 
 
 def _bf16_round(x):
@@ -108,17 +103,17 @@ def create_gdn_prefill_front_kernel(
 
         tid = fx.thread_idx.x
         grp = fx.block_idx.x
-        seq = _sload_i32(seq_ids_mem, fx.block_idx.y)
-        chunk = _sload_i32(chunk_ids_mem, fx.block_idx.y)
-        start = _sload_i32(cu_mem, seq)
-        seqlen = _sload_i32(cu_mem, seq + fx.Int32(1)) - start
-        slot_out = _sload_i32(cache_idx_mem, seq)
-        slot_in = _sload_i32(cache_idx_in_mem, seq)
+        seq = sload_i32(seq_ids_mem, fx.block_idx.y)
+        chunk = sload_i32(chunk_ids_mem, fx.block_idx.y)
+        start = sload_i32(cu_mem, seq)
+        seqlen = sload_i32(cu_mem, seq + fx.Int32(1)) - start
+        slot_out = sload_i32(cache_idx_mem, seq)
+        slot_in = sload_i32(cache_idx_in_mem, seq)
         if fx.const_expr(flag_bytes):
             flags = ptr_buf_tensor(has_init_mem, fx.Uint8)
             has_init = fx.Uint8(flags[seq]).to(fx.Int32) != fx.Int32(0)
         else:
-            has_init = _sload_i32(has_init_mem, seq) != fx.Int32(0)
+            has_init = sload_i32(has_init_mem, seq) != fx.Int32(0)
 
         oct_ = tid % fx.Int32(_LANES_PER_TOK)
         tgi = tid // fx.Int32(_LANES_PER_TOK)
