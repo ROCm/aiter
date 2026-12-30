@@ -3,20 +3,21 @@
 """Path `a8w8_pt`: 8-bit activations and weights, per-tensor scales.
 
 Claims `fused_moe_` calls with g1u1 per-tensor fp8 (the arch's fp8) or int8 weights
-(int8 without doweight_stage1, which no ASM stage 1 runs) on gfx942/gfx950 with Silu,
-Gelu, Swiglu or GeluTanh, or gate-only fp8 weights on gfx950 with Relu2 and without
-doweight_stage1 (CK, #9185); separated gate/up, padding (ignored: the padded weights are
-zero), no bias, beta or linear_beta, scatter, caller-chosen activation dtypes, HERD
-routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today fp8
-resolves to CK 2-stage (default and most tuned rows), ASM stage 1 + CK stage 2, or the
-FlyDSL gfx942 whole graph; int8 to ASM stage 1 + CK stage 2 (default and tuned) or CK
-2-stage (tuned). Any other tuned row is declined back to the legacy code, and so is a
-call whose second lookup after the sort raises or is declined. The activation clamp
-(`moe_limits.activation_clamp` of the caller's swiglu_limit): the CK and ASM kernels
-apply Swiglu's 7.0 only, the FlyDSL gfx942 whole graph any Swiglu clamp; a SiLU clamp
-runs on fp8 CK stage 1 (non-split SiLU instances, `inter_dim % 128 == 0`) and reads the
-swiglu_limit table first (`tuned_table.limit_lookup`). A clamp no segment applies is
-declined back to the legacy code.
+(without doweight_stage1, which no ASM stage 1 runs) on gfx942/gfx950 with Silu, Gelu,
+Swiglu or GeluTanh, or gate-only fp8 weights on gfx950 with Relu2 and without
+doweight_stage1 (CK, #9185);
+separated gate/up, padding (ignored: the padded weights are zero), no bias, beta or
+linear_beta, scatter, caller-chosen activation dtypes, HERD routing, deterministic mode
+or registered presort. Today fp8 resolves to CK 2-stage (default and most tuned rows),
+ASM stage 1 + CK stage 2, or the FlyDSL gfx942 whole graph; int8 to ASM stage 1 + CK
+stage 2 (default and tuned) or CK 2-stage (tuned). Any other tuned row is declined back
+to the legacy code, and so is a call whose second lookup after the sort raises or is
+declined. The activation clamp (`moe_limits.activation_clamp` of the caller's
+swiglu_limit): the CK and ASM kernels apply Swiglu's 7.0 only, the FlyDSL gfx942 whole
+graph any Swiglu clamp; a SiLU clamp runs on fp8 CK stage 1 (non-split SiLU instances,
+`inter_dim % 128 == 0`) and reads the swiglu_limit table first
+(`tuned_table.limit_lookup`). A clamp no segment applies is declined back to the legacy
+code.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
