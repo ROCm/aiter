@@ -182,9 +182,8 @@ def _get_config(
 ):
     # An arch with measured tiles for the mul_add epilogue ships the fused
     # family. Other arches use the base GEMM-A16W16 family.
-    name = (
-        "FUSED-GEMM-A16W16-MUL_ADD"
-        if has_gemm_config("FUSED-GEMM-A16W16-MUL_ADD")
-        else "GEMM-A16W16"
-    )
-    return get_gemm_config(name, M, N, K, backend="triton")
+    if has_gemm_config("FUSED-GEMM-A16W16-MUL_ADD"):
+        return get_gemm_config("FUSED-GEMM-A16W16-MUL_ADD", M, N, K, backend="triton")
+    config, is_tuned = get_gemm_config("GEMM-A16W16", M, N, K, backend="triton")
+    config.pop("LOAD_B_NK", None)  # a mode of gemm_a16w16 only
+    return config, is_tuned

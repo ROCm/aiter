@@ -342,7 +342,8 @@ struct MulABScaleExpertWeightA8W8blkscaleSplitk
     operator()<float, float, float>(float& e, const float& c, const float& d2) const
     {
         (void)d2;
-        e = ck::type_convert<F16>(c);
+        // Keep the FP32 partial: the K splits are summed by an FP32 atomic add.
+        e = c;
     }
 };
 
