@@ -4,6 +4,7 @@
 import torch
 import triton
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_device
 from aiter.ops.triton._triton_kernels.quant.quant_fp8_per_tensor_segment import (
     _segment_fp8_cast_kernel,
     _segment_fp8_scale_kernel,
@@ -19,9 +20,19 @@ _LOGGER = AiterTritonLogger()
 # The byte of +inf: the infinity of e5m2, and the NaN of e4m3, which has no infinity.
 _FP8_INF = {torch.float8_e4m3fn: 0x7F, torch.float8_e5m2: 0x7C}
 
+# The kernels hold a tile of block_size x 128 values in registers. Larger tiles spill,
+# and from 2048 rows they do not compile in a usable time.
+_MAX_BLOCK_SIZE = 256
 
-def _get_config() -> dict:
-    cfg_dir = resolve_config_dir("quant", "FP8-PER-TENSOR-SEGMENT", backend="triton")
+
+def _get_config(device: torch.device) -> dict:
+    # The arch of the input's GPU. arch_info.get_arch() is that of the process.
+    cfg_dir = resolve_config_dir(
+        "quant",
+        "FP8-PER-TENSOR-SEGMENT",
+        backend="triton",
+        arch=get_gfx_runtime_device(device.index),
+    )
     return load_config_json(f"{cfg_dir}/DEFAULT.json")
 
 
@@ -34,8 +45,11 @@ def _check(x, seg_indptr, tile_seg_indptr, block_size, quant_dtype) -> None:
         raise ValueError(f"x must be bfloat16 or float32, got {x.dtype}")
     if quant_dtype not in _FP8_INF:
         raise ValueError(f"quant_dtype must be one of {tuple(_FP8_INF)}")
-    if block_size <= 0 or block_size & (block_size - 1):
-        raise ValueError(f"block_size must be a power of two, got {block_size}")
+    if not 0 < block_size <= _MAX_BLOCK_SIZE or block_size & (block_size - 1):
+        raise ValueError(
+            f"block_size must be a power of two up to {_MAX_BLOCK_SIZE}, "
+            f"got {block_size}"
+        )
     if x.shape[0] + block_size > 2**31 - 1:
         raise ValueError("the row numbers must fit in int32")
     for name, t in (("seg_indptr", seg_indptr), ("tile_seg_indptr", tile_seg_indptr)):
@@ -78,7 +92,7 @@ def quant_fp8_per_tensor_segment_m(
             0 to M. A segment can be empty.
         tile_seg_indptr (torch.Tensor): int32 (S + 1,), cumulative sum of
             ceil(rows / block_size) of the segments, from 0.
-        block_size (int): Rows in one tile, a power of two.
+        block_size (int): Rows in one tile, a power of two from 1 to 256.
         epsilon (float): Lower limit of amax in the scale.
         force_pow_2_scales (bool): Round each scale down to a power of two.
         quant_dtype (torch.dtype): torch.float8_e4m3fn or torch.float8_e5m2.
@@ -100,7 +114,7 @@ def quant_fp8_per_tensor_segment_m(
     M, K = x.shape
     segments = seg_indptr.numel() - 1
     _LOGGER.info("QUANT_FP8_PER_TENSOR_SEGMENT_M: x=%s segments=%d", (M, K), segments)
-    config = _get_config()
+    config = _get_config(x.device)
 
     # Each segment adds at most one tile that is not full.
     max_tiles = triton.cdiv(M, block_size) + segments
@@ -113,41 +127,43 @@ def quant_fp8_per_tensor_segment_m(
     if transpose:
         x_fp8_t = torch.empty(M * K, dtype=quant_dtype, device=x.device)
 
-    if M:
-        _segment_tile_amax_kernel[(max_tiles,)](
-            x,
-            seg_indptr,
+    # Triton launches on the current device.
+    with torch.cuda.device(x.device):
+        if M:
+            _segment_tile_amax_kernel[(max_tiles,)](
+                x,
+                seg_indptr,
+                tile_seg_indptr,
+                tile_amax,
+                segments,
+                K,
+                BLOCK_SIZE_M=block_size,
+                **config["amax"],
+            )
+        _segment_fp8_scale_kernel[(segments,)](
             tile_seg_indptr,
             tile_amax,
-            segments,
-            K,
-            BLOCK_SIZE_M=block_size,
-            **config["amax"],
-        )
-    _segment_fp8_scale_kernel[(segments,)](
-        tile_seg_indptr,
-        tile_amax,
-        amax,
-        scale,
-        scale_inv,
-        float(torch.finfo(quant_dtype).max),
-        float(epsilon),
-        FORCE_POW_2=force_pow_2_scales,
-        **config["scale"],
-    )
-    if M:
-        _segment_fp8_cast_kernel[(max_tiles,)](
-            x,
-            seg_indptr,
-            tile_seg_indptr,
+            amax,
             scale,
-            x_fp8,
-            x_fp8_t if transpose else x_fp8,
-            segments,
-            K,
-            FP8_INF=_FP8_INF[quant_dtype],
-            TRANSPOSE=transpose,
-            BLOCK_SIZE_M=block_size,
-            **config["cast"],
+            scale_inv,
+            float(torch.finfo(quant_dtype).max),
+            float(epsilon),
+            FORCE_POW_2=force_pow_2_scales,
+            **config["scale"],
         )
+        if M:
+            _segment_fp8_cast_kernel[(max_tiles,)](
+                x,
+                seg_indptr,
+                tile_seg_indptr,
+                scale,
+                x_fp8,
+                x_fp8_t if transpose else x_fp8,
+                segments,
+                K,
+                FP8_INF=_FP8_INF[quant_dtype],
+                TRANSPOSE=transpose,
+                BLOCK_SIZE_M=block_size,
+                **config["cast"],
+            )
     return x_fp8, x_fp8_t, amax, scale, scale_inv
