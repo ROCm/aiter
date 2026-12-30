@@ -23,10 +23,19 @@ import warnings
 from pathlib import Path
 
 import setuptools
-from _cpp_extension_versioner import ExtensionVersioner
-from file_baton import FileBaton
-from hipify import hipify_python
-from hipify.hipify_python import GeneratedFileCleaner
+
+if __package__:
+    from ._cpp_extension_versioner import ExtensionVersioner
+    from .file_baton import FileBaton
+    from .hipify import hipify_python
+    from .hipify.hipify_python import GeneratedFileCleaner
+    from .rocm_tools import _find_executable, _find_rocm_home, executable_path
+else:  # Standalone build scripts load these modules directly.
+    from _cpp_extension_versioner import ExtensionVersioner
+    from file_baton import FileBaton
+    from hipify import hipify_python
+    from hipify.hipify_python import GeneratedFileCleaner
+    from rocm_tools import _find_executable, _find_rocm_home, executable_path
 from packaging.version import Version
 from setuptools.command.build_ext import build_ext
 
@@ -78,19 +87,6 @@ __all__ = [
 ]
 
 
-# ROCm tools are bare executables on Linux and .exe/.bat wrappers on Windows.
-EXE_SUFFIXES = (".exe", ".bat", "") if IS_WINDOWS else ("",)
-
-
-def _find_executable(directory: str, name: str) -> str | None:
-    """Return `<directory>/<name>` with a platform-appropriate suffix, if present."""
-    for suffix in EXE_SUFFIXES:
-        candidate = os.path.join(directory, name + suffix)
-        if os.path.isfile(candidate):
-            return candidate
-    return None
-
-
 def _posix_path(path: str) -> str:
     """Forward-slash a path so it can be embedded in ninja files and flags."""
     return path.replace("\\", "/") if IS_WINDOWS else path
@@ -106,27 +102,6 @@ def _ninja_path(path: str) -> str:
     if IS_WINDOWS:
         path = re.sub(r"^([A-Za-z]):/", r"\1$:/", path)
     return path
-
-
-def executable_path(executable: str) -> str:
-    """
-    Return the path to the executable.
-
-    Args:
-        executable (str): The name of the executable.
-
-    Returns:
-        The path to the executable.
-    """
-    path = shutil.which(executable)
-    if not path:
-        home = _find_rocm_home()
-        if home:
-            path = _find_executable(os.path.join(home, "bin"), executable)
-        assert (
-            path is not None
-        ), f"Could not find {executable} in PATH or ROCM_HOME({home})"
-    return os.path.realpath(path)
 
 
 def get_hip_version():
@@ -186,47 +161,6 @@ def get_hip_version():
         # fall back to the Triton ops instead of failing to import at all.
         return None
     raise RuntimeError("ROCm version file not found")
-
-
-def _find_rocm_home() -> str | None:
-    """Find the ROCm install path."""
-    # Guess #1
-    rocm_home = os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH")
-    if rocm_home is None:
-        # Guess #2: rocm-sdk-devel pip package ships a self-contained ROCm
-        # tree under site-packages/_rocm_sdk_devel/. Prefer this over a
-        # hipcc-on-PATH lookup because the venv's bin/hipcc is a python
-        # wrapper, not a real binary — realpath() can't recover the SDK
-        # root from it.
-        try:
-            spec = importlib.util.find_spec("_rocm_sdk_devel")
-        except (ImportError, ValueError):
-            spec = None
-        if spec is not None and spec.submodule_search_locations:
-            candidate = spec.submodule_search_locations[0]
-            if _find_executable(os.path.join(candidate, "bin"), "hipconfig"):
-                rocm_home = candidate
-    if rocm_home is None:
-        # Guess #3
-        hipcc_path = shutil.which("hipcc")
-        if hipcc_path is not None:
-            rocm_home = os.path.dirname(os.path.dirname(os.path.realpath(hipcc_path)))
-            # can be either <ROCM_HOME>/hip/bin/hipcc or <ROCM_HOME>/bin/hipcc
-            if os.path.basename(rocm_home) == "hip":
-                rocm_home = os.path.dirname(rocm_home)
-        else:
-            # Guess #4: default install location. The Windows HIP SDK
-            # installer sets HIP_PATH to the versioned ROCm root.
-            fallback_path = (
-                os.environ.get("HIP_PATH", "") if IS_WINDOWS else "/opt/rocm"
-            )
-            if fallback_path and os.path.exists(fallback_path):
-                rocm_home = fallback_path
-    if rocm_home is None:
-        print(
-            f"No ROCm runtime is found, using ROCM_HOME='{rocm_home}'", file=sys.stderr
-        )
-    return rocm_home
 
 
 def _find_rocm_devel_include() -> str | None:
@@ -391,6 +325,45 @@ def get_cxx_compiler():
         # and .hip sources, so route everything through it.
         return executable_path("hipcc")
     return "c++"
+
+
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _use_sccache_for_hip() -> bool:
+    return not IS_WINDOWS and _truthy_env("AITER_USE_SCCACHE")
+
+
+def _sccache_hip_compiler_command(compiler: str) -> str:
+    if not _use_sccache_for_hip():
+        return _posix_path(compiler)
+    sccache = os.environ.get("SCCACHE", "sccache")
+    return f"{_posix_path(sccache)} {_posix_path(compiler)}"
+
+
+def _hipcc_compile_flags_append() -> list[str]:
+    value = os.environ.get("HIPCC_COMPILE_FLAGS_APPEND", "")
+    if not value.strip():
+        return []
+    return [shlex.quote(flag) for flag in shlex.split(value)]
+
+
+def _get_rocm_clang_path() -> str:
+    """Compiler path for sccache's native ROCm clang HIP mode.
+
+    sccache does not treat hipcc's .cu wrapper path the same as hipcc itself:
+    it may run CUDA preprocessing before hipcc has a chance to select HIP.
+    Route cached HIP compiles through ROCm's clang driver directly, with
+    explicit `-x hip --rocm-path=...` flags added to the rule below.
+    """
+    for path in (
+        _join_rocm_home("bin", "amdclang++"),
+        _join_rocm_home("llvm", "bin", "clang++"),
+    ):
+        if os.path.exists(path):
+            return path
+    return _get_hipcc_path()
 
 
 def _is_binary_build() -> bool:
@@ -1087,28 +1060,29 @@ def include_paths(cuda: bool = False) -> list[str]:
     ]
     if cuda and IS_HIP_EXTENSION:
         paths.append(os.path.join(lib_include, "THH"))
-        rocm_include = _join_rocm_home("include")
-        paths.append(rocm_include)
+        paths += _rocm_include_paths()
+    return paths
 
+
+def _rocm_include_paths() -> list[str]:
+    rocm_include = _join_rocm_home("include")
+    roots = [rocm_include]
+    # ROCM_HOME may point at the runtime-only `_rocm_sdk_core` tree, which
+    # lacks the dev headers (thrust, hipcub, ...) that torch's headers pull
+    # in. Add the `_rocm_sdk_devel` include tree so they resolve.
+    devel_include = _find_rocm_devel_include()
+    if devel_include is not None and devel_include != rocm_include:
+        roots.append(devel_include)
+
+    paths = []
+    for root in roots:
+        paths.append(root)
         # The hipccl directory holds libhipcxx, rocprim, hipCUB, rocThrust.
         # In newer versions of ROCm, hipCUB and rocThrust require libhipcxx,
         # which is only provided via hipccl.
-        rocm_hipccl_include = os.path.join(rocm_include, "hipccl")
-        if os.path.exists(rocm_hipccl_include):
-            paths.append(rocm_hipccl_include)
-
-        # ROCM_HOME may point at the runtime-only `_rocm_sdk_core` tree, which
-        # lacks the dev headers (thrust, hipcub, ...) that torch's headers pull
-        # in. Add the `_rocm_sdk_devel` include tree so they resolve.
-        devel_include = _find_rocm_devel_include()
-        if devel_include is not None and devel_include != rocm_include:
-            paths.append(devel_include)
-
-            # same as above
-            devel_hipccl_include = os.path.join(devel_include, "hipccl")
-            if os.path.exists(devel_hipccl_include):
-                paths.append(devel_hipccl_include)
-
+        hipccl = os.path.join(root, "hipccl")
+        if os.path.exists(hipccl):
+            paths.append(hipccl)
     return paths
 
 
@@ -1674,7 +1648,10 @@ def _get_rocm_arch_flags(cflags: list[str] | None = None) -> list[str]:
     if IS_WINDOWS and "native" in archs:
         # clang's `--offload-arch=native` shells out to offload-arch, which
         # cannot detect the GPU on Windows, so resolve the arch ourselves.
-        from chip_info import _detect_native
+        if __package__:
+            from .chip_info import _detect_native
+        else:  # Standalone build scripts load these modules directly.
+            from chip_info import _detect_native
 
         archs = [a for a in archs if a != "native"] + _detect_native()
     flags = [f"--offload-arch={arch}" for arch in archs]
@@ -1911,7 +1888,9 @@ def _write_ninja_file_to_build_library(
             os.path.join(TORCH_INCLUDE_ROOT, "THC"),
         ]
         system_includes += include_paths(with_cuda)
-        system_includes = list(set(system_includes))
+        system_includes = list(dict.fromkeys(system_includes))
+    elif with_cuda and IS_HIP_EXTENSION:
+        system_includes = _rocm_include_paths()
 
     common_cflags = []
     if is_python_module:
@@ -2049,11 +2028,18 @@ def _write_ninja_file(
     config = ["ninja_required_version = 1.3"]
     config.append(f"cxx = {_posix_path(compiler)}")
     if with_cuda or cuda_dlink_post_cflags:
-        nvcc = _get_hipcc_path()
-        config.append(f"nvcc = {_posix_path(nvcc)}")
+        nvcc = _get_rocm_clang_path() if _use_sccache_for_hip() else _get_hipcc_path()
+        config.append(f"nvcc = {_sccache_hip_compiler_command(nvcc)}")
 
     if IS_HIP_EXTENSION:
         post_cflags = COMMON_HIP_FLAGS + post_cflags
+    if with_cuda and IS_HIP_EXTENSION and _use_sccache_for_hip():
+        cuda_cflags = [
+            "-x",
+            "hip",
+            f"--rocm-path={shlex.quote(_posix_path(ROCM_HOME))}",
+        ] + cuda_cflags
+        cuda_post_cflags += _hipcc_compile_flags_append()
     flags = [f'cflags = {" ".join(cflags)}']
     flags.append(f'post_cflags = {" ".join(post_cflags)}')
     if with_cuda:

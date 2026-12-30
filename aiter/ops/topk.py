@@ -68,9 +68,8 @@ def _can_use_gfx1250_exact_sigmoid_topk(
     The multi-wave test is the HIP entry's: the memoised topk_reg_mw_supports
     for the shape and dtypes, plus a row pitch of whole quads (the validated
     range; test_exact_sigmoid_topk_matches_torch relies on pitch E + 17 taking
-    Triton) and equal output row strides (the HIP op writes both outputs with
-    the row stride of topk_ids). The kernel's loads take any pointer alignment,
-    so the test reads no data_ptr(). biased_grouped_topk is an opaque custom
+    Triton). The kernel's loads take any pointer alignment, so the test
+    reads no data_ptr(). biased_grouped_topk is an opaque custom
     op, so torch.compile never traces this: compiled and eager calls run it on
     the same real tensors."""
     if not gating_output.is_cuda or gating_output.ndim != 2:
@@ -116,7 +115,6 @@ def _can_use_gfx1250_exact_sigmoid_topk(
         return False
     return not (
         pitch % 4 == 0
-        and w_pitch == id_pitch
         and _reg_mw_supports_cached(
             experts, topk, torch.bfloat16, bias_dtype, device.index
         )
@@ -695,6 +693,14 @@ def biased_grouped_topk(
     count of real rows. Rows at or past it are padding: their ids are written
     -1 (which expert-parallel dispatch skips) and their weights 0. Read on
     device, so a replayed CUDA graph follows each step's count.
+
+    Set ``AITER_R1_TOPK_BF16_ROUND=1`` to round the final scaled weights
+    to BF16 precision before storing them in ``topk_weights`` (still FP32).
+    This applies to native calls with BF16 logits and bias, 256 experts,
+    8 groups, 4 selected groups, top-k 8, renormalization and a positive
+    scale. Expert selection is unchanged. Only the literal ``1``
+    enables rounding. The first native call caches the setting, so set it
+    before use. Calls handled by a provider are unaffected.
 
     With ``AITER_FLYDSL_USE_HERD=1``, a call with one group on gfx950 whose
     row count and model profile HERD takes is answered by HERD routing
