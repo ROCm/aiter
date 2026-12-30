@@ -45,9 +45,12 @@ from aiter.jit.utils.chip_info import (
 )
 
 from .kernels.gemm_common_gfx1250 import (
+    COMPUTE_A8W8_PROFILES,
     cluster_dims_valid,
     compute_kernel_k_pair,
+    compute_l2_prefetch_cfg_valid,
     gemm_a8w8_k_pipe_valid,
+    gemm_a8w8_pipelined_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -55,6 +58,7 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     compute_kernel_k_tiles_class,
     gemm_a8w8_launcher,
     is_compute_wmma_kernel_name,
+    n_grid_ok,
     parse_mxfp8_32_wmma_kernel_name,
     resolve_cluster_m,
     run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
@@ -75,10 +79,12 @@ _BMM_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}(?P<preload>_pre)?$"
 )
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
-# (n32k4 B) the mxfp8_128 ones.
+# (n32k4 B) the mxfp8_128 ones. A trailing ``_pl`` selects the software-
+# pipelined K loop (see check_pipelined_k_loop); without it the kernel keeps
+# the single-fence loop. ``_pl`` takes no cluster, ``_pd`` or ``_bnt``.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
-    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?$"
+    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?(?P<pipelined>_pl)?$"
 )
 
 _run_compiled = None
@@ -124,10 +130,12 @@ def _parse_bmm_mx32_kernel_name_cached(
     groups = match.groupdict()
     k_pipe = groups.pop("k_pipe")
     b_nt = groups.pop("b_nt")
+    pipelined = groups.pop("pipelined")
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["preload"] = 0
     cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
     cfg["b_nt"] = int(b_nt is not None)
+    cfg["pipelined"] = int(pipelined is not None)
     if cfg["split_k"] != 1:
         return (
             cfg,
@@ -151,13 +159,24 @@ def _parse_bmm_mx32_kernel_name_cached(
             cfg["tile_k"],
             cfg["m_warp"],
             cfg["n_warp"],
+            cfg["num_buffers"],
         )
         <= 0
     ):
         return (
             cfg,
-            f"[FlyDSL gfx1250 bmm] non-positive tile/warp dimensions in {name!r}",
+            f"[FlyDSL gfx1250 bmm] non-positive tile, warp or buffer count in {name!r}",
         )
+    if (
+        cfg["tile_m"] % (cfg["m_warp"] * 16) != 0
+        or cfg["tile_n"] % (cfg["n_warp"] * 16) != 0
+    ):
+        return (
+            cfg,
+            f"[FlyDSL gfx1250 bmm] invalid tile/warp dimensions in {name!r}",
+        )
+    if cfg["tile_n"] % 32:
+        return cfg, f"[FlyDSL gfx1250 bmm] tile_n must be a multiple of 32 in {name!r}"
     if not gemm_a8w8_k_pipe_valid(
         cfg["tile_m"],
         cfg["tile_n"],
@@ -169,6 +188,19 @@ def _parse_bmm_mx32_kernel_name_cached(
         return (
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
+        )
+    if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
+        cfg["tile_k"],
+        cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
+        cfg["k_pipe"],
+        cfg["b_nt"],
+    ):
+        return (
+            cfg,
+            (
+                "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
+                f"tile_k >= 256, no cluster and neither _pd nor _bnt, got {name!r}"
+            ),
         )
     return cfg, None
 
@@ -441,26 +473,21 @@ pick_bmm_mx32_kernel_name.cache_clear = _pick_bmm_mx32_cache_clear
 
 # Untuned prefill-sized M runs the compute-bound 256x256 kernel: it fills the
 # GPU with 256-row tiles, while decode-sized M keeps the generic batched kernel
-# and its tuned rows. N%1024==0 keeps the nb2 cm1_cn4 default; narrower N only
-# switches to the compute kernel outside the short-K class if the grid fills two
+# and its tuned rows. N%1024==0 uses cm1_cn4; other widths only
+# switch to the compute kernel outside the short-K class if the grid fills two
 # waves or an exact single wave (ctas >= 2*num_cu or ctas % num_cu == 0).
 _BMM_MX32_COMPUTE_MIN_M = 1024  # exclusive
 _BMM_MX32_COMPUTE_TILE_M = 256
 _BMM_MX32_COMPUTE_TILE_N, _BMM_MX32_COMPUTE_TILE_K = 256, 128
-_BMM_MX32_COMPUTE_NB, _BMM_MX32_COMPUTE_CN = 2, 4
+_BMM_MX32_COMPUTE_CN = 4
 _BMM_MX32_COMPUTE_CM = 4
-_BMM_MX32_COMPUTE_NAME = (
-    f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
-    f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
-    f"_mw2_nw2_nb{_BMM_MX32_COMPUTE_NB}_sk1_cm1_cn{_BMM_MX32_COMPUTE_CN}"
-)
 
 
-def _bmm_mx32_compute_name(nb: int, cn: int) -> str:
+def _bmm_mx32_compute_name(nb: int, cm: int, cn: int) -> str:
     return (
         f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
         f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
-        f"_mw2_nw2_nb{nb}_sk1_cm{_BMM_MX32_COMPUTE_CM}_cn{cn}"
+        f"_mw2_nw2_nb{nb}_sk1_cm{cm}_cn{cn}"
     )
 
 
@@ -484,21 +511,24 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     if n % tn or k % tk or k < 512:
         return None
     k_tiles = k // tk
+    ctas = b * (-(-m // tm)) * (n // tn)
+    num_cu = get_cu_num() or 256
     if n % (tn * _BMM_MX32_COMPUTE_CN) == 0:
-        nb = _BMM_MX32_COMPUTE_NB
+        # Both stage four K tiles. Keep paired loads for short K or a grid
+        # that fits in one CTA per CU. Larger long-K grids refill independently.
+        nb = 4 if k_tiles >= 32 and ctas > num_cu else 2
         if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
             return None
-        return _BMM_MX32_COMPUTE_NAME
+        return _bmm_mx32_compute_name(nb, 1, _BMM_MX32_COMPUTE_CN)
     if compute_kernel_k_tiles_class(k_tiles) == 0:
         return None
-    num_cu = get_cu_num() or 256
-    if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
+    if not _bmm_grid_wave_ok(ctas, num_cu):
         return None
     nb = 4
     if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
         return None
     cn = next((c for c in (4, 2, 1) if n % (tn * c) == 0), 0)
-    return _bmm_mx32_compute_name(nb, cn) if cn else None
+    return _bmm_mx32_compute_name(nb, _BMM_MX32_COMPUTE_CM, cn) if cn else None
 
 
 def _check_bmm_operands(
@@ -565,25 +595,65 @@ def _check_bmm_operands(
 
 
 @functools.lru_cache(maxsize=1024)
-def fused_quant_kernel_ok(name: str) -> bool:
+def fused_quant_kernel_ok(
+    name: str, n: int | None = None, *, w_scale_32x32: bool
+) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
-    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel, or an
-    mxfp8_32 compute kernel with split_k 1, valid cluster, no persistent tiles,
-    no A / A-scale preshuffle, no _xcd, and no _nm."""
+    the fused quant (``y_scale_out``): a valid batched mxfp8_32 kernel with
+    whole cluster columns when ``n`` is given, or an mxfp8_32 compute kernel in
+    ``COMPUTE_A8W8_PROFILES`` with split_k 1, valid cluster, ``n_grid_ok``
+    (including ``cluster_n_pads`` for 32x32 ``w_scale``) when ``n`` is given,
+    no persistent tiles, power-of-two ``m_run_cap >= 1``, row-major A/A-scale,
+    no ``_cv``/``_rn``/``_xcd``/``_nm``, and valid ``_l2pf`` when requested."""
     if is_compute_wmma_kernel_name(name):
         cfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (
             cfg is not None
+            and (
+                cfg["tile_m"],
+                cfg["tile_n"],
+                cfg["tile_k"],
+                cfg["m_warp"],
+                cfg["n_warp"],
+                cfg["num_buffers"],
+            )
+            in COMPUTE_A8W8_PROFILES
             and cfg["split_k"] == 1
             and cluster_dims_valid(cfg["cluster_m"], cfg["cluster_n"])
+            and (
+                n is None
+                or n_grid_ok(
+                    n,
+                    cfg["tile_n"],
+                    cfg["cluster_n"],
+                    cfg["split_k"],
+                    cfg["persistent_n_tiles"],
+                    w_scale_32x32,
+                )
+            )
             and cfg["persistent_n_tiles"] == 1
+            and cfg["m_run_cap"] >= 1
+            and (cfg["m_run_cap"] & (cfg["m_run_cap"] - 1)) == 0
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
+            and not cfg["c_vmem_store"]
+            and not cfg["rotate_n"]
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
+            and (
+                not cfg["l2_prefetch"]
+                or compute_l2_prefetch_cfg_valid(
+                    cfg["tile_m"],
+                    w_scale_32x32=w_scale_32x32,
+                    a_preshuffle=cfg["a_preshuffle"],
+                    persistent_n_tiles=cfg["persistent_n_tiles"],
+                    split_k=cfg["split_k"],
+                    n_major=cfg["n_major"],
+                )
+            )
         )
-    _, err = _parse_bmm_mx32_kernel_name_cached(name)
-    return err is None
+    cfg, err = _parse_bmm_mx32_kernel_name_cached(name)
+    return err is None and (n is None or n_grid_ok(n, cfg["tile_n"], cfg["cluster_n"]))
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(
@@ -644,12 +714,13 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
     if is_compute_wmma_kernel_name(name):
-        if fused and not fused_quant_kernel_ok(name):
+        if fused and not fused_quant_kernel_ok(name, w_scale_32x32=w_scale_32x32):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
-                "epilogue (see fused_quant_kernel_ok: needs split_k 1, valid "
-                "cluster, no persistent tiles, row-major A/A-scale, and no "
-                "_xcd/_nm); drop y_scale_out or pick another kernel"
+                "epilogue (see fused_quant_kernel_ok: needs a supported profile, "
+                "split_k 1, valid cluster, no persistent tiles, power-of-two "
+                "_mr, row-major A/A-scale, no _cv/_rn/_xcd/_nm, and valid "
+                "_l2pf if enabled); drop y_scale_out or pick another kernel"
             )
         if m:
             from aiter.utility import dtypes
@@ -674,14 +745,15 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     if m > 0 and cm > 1:
         cm = resolve_cluster_m(m, tile_m, cm) or 1
     k_tail = k % tile_k != 0
-    if n % tile_n or tile_n % 32 or (k_tail and not w_scale_32x32):
+    if not n_grid_ok(n, tile_n, cn):
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs N%{tile_n}==0, tile_n%32==0 and "
-            f"K%{tile_k}==0 (or a 32x32 w_scale for a ragged K), got N={n}, K={k}"
+            f"[FlyDSL gfx1250 bmm] {name!r} needs N={n} to be a multiple of "
+            f"tile_n*cluster_n={tile_n}*{cn}"
         )
-    if (n // tile_n) % cn != 0:
+    if k_tail and not w_scale_32x32:
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] {name!r} needs (N//{tile_n})%{cn}==0, got N={n}"
+            f"[FlyDSL gfx1250 bmm] {name!r} needs K%{tile_k}==0 or a 32x32 "
+            f"w_scale for a ragged K, got K={k}"
         )
     k_tiles = -(-k // tile_k)
     if k_tiles < cfg["num_buffers"]:
@@ -717,6 +789,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
+        cfg["pipelined"],
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -756,6 +829,12 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
+        False,  # gate_up
+        0.0,  # swiglu_limit
+        False,  # swiglu_oai
+        False,  # fuse_act_mul
+        0.0,  # act_limit
+        cfg["pipelined"],
         specialization_key=bmm_spec,
     )
     return Out
@@ -909,6 +988,7 @@ def _parse_gate_up_silu_kernel(name: str) -> tuple[bool, dict[str, int]] | None:
             and cfg["split_k"] == 1
             and cfg.get("persistent_n_tiles", 1) == 1
             and not cfg.get("a_preshuffle", False)
+            and not cfg["l2_prefetch"]
             and cfg["tile_n"] % 64 == 0
             and (
                 cfg["tile_m"],
@@ -923,12 +1003,15 @@ def _parse_gate_up_silu_kernel(name: str) -> tuple[bool, dict[str, int]] | None:
             return True, cfg
         return None
     cfg = parse_bmm_mx32_kernel_name(name)
+    # A trailing ``_pl`` (software-pipelined K loop) does not combine with the
+    # fused SwiGLU epilogue; see gemm_a8w8_pipelined_valid.
     if (
         cfg is not None
         and cfg["split_k"] == 1
         and cfg["cluster_m"] == 1
         and cfg["cluster_n"] == 1
         and cfg["tile_n"] % 64 == 0
+        and not cfg["pipelined"]
     ):
         return False, cfg
     return None
@@ -1222,7 +1305,6 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             cfg["num_buffers"],
             use_cluster,
             cn,
-            True,  # is_mxscale
             MX32_BLOCK_K,
             1,  # split_k
             False,  # a_preshuffle
@@ -1240,6 +1322,7 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             n_major,
             True,  # fuse_act_mul
             limit,
+            False,  # l2_prefetch
         )
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
@@ -1266,7 +1349,6 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             cfg["num_buffers"],
             use_cluster,
             cn,
-            True,  # is_mxscale
             MX32_BLOCK_K,
             1,  # split_k
             False,  # a_preshuffle
@@ -1285,6 +1367,7 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
             n_major,
             True,  # fuse_act_mul
             limit,
+            False,  # l2_prefetch
             specialization_key=spec,
         )
         return Out
@@ -1340,6 +1423,9 @@ def _launch_gate_up_silu_mxfp8_32_kernel(
         True,  # fuse_quant_out
         k_pipe,
         b_nt,
+        False,  # gate_up
+        0.0,  # swiglu_limit
+        False,  # swiglu_oai
         True,  # fuse_act_mul
         limit,
         specialization_key=spec,
