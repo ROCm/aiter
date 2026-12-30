@@ -740,7 +740,7 @@ jobs:
             bash -lc 'chmod -R a+rwX /root/.cache/pip || true' || true
 
       - name: Save pip cache
-        if: ${{ always() && !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        if: ${{ always() && github.event_name != 'pull_request' && !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:

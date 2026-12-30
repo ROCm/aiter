@@ -91,6 +91,12 @@ if [ ! -x "${_aiter_sccache}" ]; then
   rm -rf "${_aiter_sccache_tmp}"
 fi
 
+# Wheel containers share host networking but have separate workspace mounts.
+# Keep compile requests and server management local to this build.
+unset SCCACHE_SERVER_PORT
+_aiter_sccache_socket_dir=$(mktemp -d /tmp/aiter-sccache.XXXXXXXX)
+export SCCACHE_SERVER_UDS="${_aiter_sccache_socket_dir}/server.sock"
+
 "${SCCACHE}" --start-server >/dev/null 2>&1 || true
 "${SCCACHE}" --zero-stats >/dev/null 2>&1 || true
 echo "sccache enabled: $("${SCCACHE}" --version), cache dir ${SCCACHE_DIR}, cache size ${SCCACHE_CACHE_SIZE}"

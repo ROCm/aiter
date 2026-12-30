@@ -539,7 +539,18 @@ def cktile_branch(p, ksplit, tuned_row) -> DefaultKernels | None:
     )
 
 
+_FEATURES = frozenset(
+    {"ep_mask", "bias1", "bias2", "doweight_stage1", "num_local_tokens"}
+)
+
+
 def cktile_caps():
+    """bf16, MXFP4 or mxfp8 activations; the caller's activation scales only with
+    mxfp8 ones (fp8 activations passed with their a1_scale, which `quant.a1` sorts):
+    the MXFP4 branches split K, and legacy hands such a stage 1 the activations cast
+    to bf16 on preshuffled weights. No doweight_stage1 with bf16 activations: the
+    stage 2 instances multiply by the routing weights, which legacy leaves to stage 1
+    and passes as a null pointer, and the call faults (todo 5.5)."""
     return (
         Cap(
             arch=A16W4_ARCHS,
@@ -550,7 +561,7 @@ def cktile_caps():
             activation=frozenset({"swiglu", "situv2", "relu2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True, False}),
-            features=frozenset({"ep_mask", "bias1", "bias2", "doweight_stage1"}),
+            features=_FEATURES - {"doweight_stage1"},
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -563,7 +574,7 @@ def cktile_caps():
             activation=frozenset({"silu", "gelu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2", "doweight_stage1"}),
+            features=_FEATURES,
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
@@ -576,7 +587,7 @@ def cktile_caps():
             activation=frozenset({"silu", "swiglu", "situv2"}),
             gate_mode=frozenset({"separated", "interleave"}),
             g1u1=frozenset({True}),
-            features=frozenset({"ep_mask", "bias1", "bias2", "doweight_stage1"}),
+            features=_FEATURES | {"act_scales", "a1_scale"},
             pads=True,
             extras=frozenset({"disable_inline_sort", "exclude_mxmoe"}),
         ),
