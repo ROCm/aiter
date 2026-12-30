@@ -354,8 +354,13 @@ def quantize_fp8_rotated(
     The rotation kernel emits the amax as it goes, so this costs two passes over the tensor
     rather than three.
     """
-    if input.shape[-1] != 128 or not input.is_contiguous():
+    if input.dim() < 1 or input.shape[-1] != 128 or not input.is_contiguous():
         raise ValueError("rotated FP8 quantization requires contiguous hd128 input")
+    if not input.is_cuda or input.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            "rotated FP8 quantization requires a BF16 or FP16 input on a GPU, "
+            f"got {input.dtype} on {input.device}"
+        )
     rotated = torch.empty_like(input)
     blocks = -(-(input.numel() // 128) // MHA_V4_ROTATE_ROWS_PER_BLOCK)
     partial = input.new_empty((blocks,), dtype=torch.float32)

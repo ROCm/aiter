@@ -474,12 +474,16 @@ def test_mha_v4_mxfp6_v_direct_buffers_match_combined_reference(sequence):
     assert torch.equal(scale, expected_scale.view(-1))
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 per-tensor quantization")
+@skipif(
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 per-tensor quantization",
+)
 @parametrize("clip", [1.0, 0.9])
 def test_mha_v4_int8_quantization_matches_torch(clip):
     torch.manual_seed(17)
     value = torch.randn((2, 257, 3, 128), device="cuda", dtype=torch.bfloat16)
-    expected_scale = value.float().abs().max() * clip / 127.0
+    dtype_max = torch.tensor(127.0 / clip, device="cuda", dtype=torch.float32)
+    expected_scale = (value.float().abs().max().double() / dtype_max.double()).float()
     expected = torch.clamp(torch.round(value.float() / expected_scale), -128, 127).to(
         torch.int8
     )
@@ -490,12 +494,16 @@ def test_mha_v4_int8_quantization_matches_torch(clip):
     assert torch.equal(scale, expected_scale.reshape(1))
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 per-tensor quantization")
+@skipif(
+    get_gfx_runtime() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 per-tensor quantization",
+)
 def test_mha_v4_fp8_quantization_matches_torch():
     torch.manual_seed(19)
     value = torch.randn((2, 257, 3, 128), device="cuda", dtype=torch.bfloat16)
-    expected_scale = value.float().abs().max() / torch.finfo(torch.float8_e4m3fn).max
-    expected = (value.float() / expected_scale).to(torch.float8_e4m3fn)
+    fp8_max = torch.finfo(dtypes.fp8).max
+    expected_scale = (value.float().abs().max().double() / fp8_max).float()
+    expected = (value.float() * (1.0 / expected_scale)).to(dtypes.fp8)
 
     actual, scale = quantize_fp8(value)
 
@@ -531,11 +539,20 @@ def test_mha_v4_per_tensor_quantization_handles_any_size_and_alignment(
 @skipif(
     get_gfx_runtime() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 quantizers"
 )
-@parametrize("quantize", ["quantize_fp8", "quantize_int8", "quantize_v_fp8"])
-def test_mha_v4_quantizers_reject_other_dtypes(quantize):
+@parametrize(
+    "quantize,dtype",
+    [
+        ("quantize_fp8", torch.float64),
+        ("quantize_int8", torch.float64),
+        ("quantize_v_fp8", torch.float64),
+        ("quantize_fp8_rotated", torch.float32),
+        ("quantize_fp8_rotated", torch.float64),
+    ],
+)
+def test_mha_v4_quantizers_reject_other_dtypes(quantize, dtype):
     # The HIP op's own check aborts the process.
-    value = torch.randn((1, 8, 2, 128), device="cuda", dtype=torch.float64)
-    with expect_raises(ValueError, match="requires a BF16, FP16 or FP32 input"):
+    value = torch.randn((1, 8, 2, 128), device="cuda", dtype=dtype)
+    with expect_raises(ValueError, match="requires a BF16"):
         globals()[quantize](value)
 
 
