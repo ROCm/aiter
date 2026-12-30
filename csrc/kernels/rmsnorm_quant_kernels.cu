@@ -85,7 +85,6 @@ __device__ inline void round_pair_to_input_type(V2& v)
     v[1] = round_scalar_to_input_type<DTYPE_I>(v[1]);
 }
 
-
 // Whole-row bf16 RMSNorm for hidden sizes up to 8192: one workgroup per row (several one-wave rows per workgroup at
 // large m), every thread holds CPT 16-byte chunks of the row in registers, fp32 math with one rounding to bf16. The x
 // loads of every wave go out before any weight load (the CU serves memory requests in order, so the weight loads, L2

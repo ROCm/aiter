@@ -397,8 +397,9 @@ def test_rmsnorm2d_model_sensitive_bad_operands():
 
 
 def test_rmsnorm2d_model_sensitive_strided(dtype, m, n):
-    """T5 with a column stride other than 1 gives the opus result: the HIP kernel takes only
-    the row stride, so it must not get these tensors."""
+    """T5 with a column stride other than 1, or with rows of out or residual_out that overlap,
+    gives the opus result: the HIP kernel takes only the row stride, so it must not get these
+    tensors."""
     eps = 1e-5
     x = torch.randn((m, 2 * n), dtype=dtype, device="cuda")[:, ::2]
     xc = x.contiguous()
@@ -411,15 +412,24 @@ def test_rmsnorm2d_model_sensitive_strided(dtype, m, n):
     rmsnorm_ops.rmsnorm2d_fwd_with_add_opus(
         ref_out, xc, res, ref_res, weight, eps, use_model_sensitive_rmsnorm=1
     )
-    for name in ("input", "out", "residual_in", "residual_out"):
+
+    def strided(v):
+        return torch.empty((m, 2 * n), dtype=dtype, device="cuda")[:, ::2].copy_(v)
+
+    def overlapping(v):
+        # every row at the same address
+        return torch.empty((1, n), dtype=dtype, device="cuda").expand(m, n)
+
+    for name, layout in [
+        (name, strided) for name in ("input", "out", "residual_in", "residual_out")
+    ] + [(name, overlapping) for name in ("out", "residual_out")]:
         t = {
             "input": xc,
             "out": torch.empty_like(xc),
             "residual_in": res.clone(),
             "residual_out": torch.empty_like(xc),
         }
-        strided = torch.empty((m, 2 * n), dtype=dtype, device="cuda")[:, ::2]
-        t[name] = strided.copy_(t[name])
+        t[name] = layout(t[name])
         try:
             aiter.rmsnorm2d_fwd_with_add(
                 t["out"],
@@ -432,9 +442,9 @@ def test_rmsnorm2d_model_sensitive_strided(dtype, m, n):
             )
         except AssertionError:
             continue  # opus refuses this layout
-        assert torch.equal(t["out"], ref_out), msg + f"out, strided {name}"
+        assert torch.equal(t["out"], ref_out), msg + f"out, {layout.__name__} {name}"
         assert torch.equal(t["residual_out"], ref_res), (
-            msg + f"residual_out, strided {name}"
+            msg + f"residual_out, {layout.__name__} {name}"
         )
 
 

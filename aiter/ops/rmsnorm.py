@@ -398,7 +398,9 @@ def _use_hip_common(
     # quant, hidden>8192, non-2-D) that the CK module_rmsnorm used to cover. Keeping the hot path
     # on the HIP kernel avoids a perf regression vs main (opus generic is slower here).
     # ``hip_model_sensitive`` is set by the callers whose HIP kernel has the T5 variant
-    # (rmsnorm and add + rmsnorm without quant); the quant paths keep T5 on opus.
+    # (rmsnorm and add + rmsnorm without quant); the per-token quant paths keep T5 on opus.
+    # The group, shuffle and e8m0 quant paths call the HIP quant kernels, which have no T5
+    # variant, without the flag.
     # The kernel takes only the row stride, so T5 also needs a unit column stride;
     # opus handles the other layouts.
     # The HIP kernel moves each row in 16-byte vectors and relies on the buffer bounds
@@ -546,7 +548,12 @@ def rmsnorm2d_fwd_with_add(
         input, use_model_sensitive_rmsnorm, hip_model_sensitive=True
     ) and (
         use_model_sensitive_rmsnorm == 0
-        or out.stride(-1) == residual_in.stride(-1) == residual_out.stride(-1) == 1
+        # T5 takes the layouts opus takes: contiguous out and residuals
+        or (
+            out.is_contiguous()
+            and residual_in.is_contiguous()
+            and residual_out.is_contiguous()
+        )
     ):
         if use_model_sensitive_rmsnorm:
             # The HIP kernel checks neither the weight nor the dtypes; T5 keeps the opus checks.
