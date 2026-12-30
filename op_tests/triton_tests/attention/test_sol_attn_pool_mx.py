@@ -3,8 +3,8 @@
 
 """
 sol_attn_pool_mx_qkv, which pools MHA v4's packed MXFP4 and MXFP6 Q, K and FP6-P V from their codes
-for Sol-Attn on operands that arrive quantized, against the mean of the codes' dequantized values.
-MX packing is gfx950-only.
+for Sol-Attn on operands that arrive quantized, against the mean of the codes' dequantized values and
+the mean of the BF16 operand they were packed from. MX packing is gfx950-only.
 """
 
 import math
@@ -42,6 +42,7 @@ pytestmark = pytest.mark.skipif(
 _TILE = 128
 _MXFP6_K_RECORD = 17408
 _MXFP6_V_RECORD = 12288
+_Q_MULTIPLIER = 0.1275  # what Q's packer folds in, about log2(e) / sqrt(128)
 
 
 def _fp6_fields(raw):
@@ -197,12 +198,8 @@ def dequantize_mxfp6_fp6_p_v(raw, v_scale, seqlen):
     return tiled[:, :seqlen]
 
 
-def make_packed_inputs(formats, batch=1, seqlen=1001, heads_q=5, heads_kv=5, seed=0):
-    """sol_attn_pool_mx_qkv's (q, k, v, q_scale, k_scale, v_scale) for random BF16 Q/K/V packed by
-    MHA v4's producers in `formats` (Q's, K's, V's: "mxfp4", "mxfp6", or None for an operand left
-    in BF16, not pooled), K and V as their raw buffers; their kv_shape is (batch, seqlen, heads_kv).
-    The operands drift along the sequence, so block means differ. Shared with
-    op_tests/op_benchmarks/triton/bench_sol_attn_pool_mx.py."""
+def _bf16_operands(batch=1, seqlen=1001, heads_q=5, heads_kv=5, seed=0):
+    """Random BF16 Q/K/V that drift along the sequence, so block means differ."""
     torch.manual_seed(seed)
 
     def operand(heads, shift):
@@ -211,13 +208,21 @@ def make_packed_inputs(formats, batch=1, seqlen=1001, heads_q=5, heads_kv=5, see
         noise = torch.randn(shape, dtype=torch.float32, device="cuda")
         return (noise + 3 * walk / seqlen**0.5 + shift).to(torch.bfloat16)
 
-    q, k, v = operand(heads_q, 0.0), operand(heads_kv, 0.5), operand(heads_kv, -0.2)
+    return operand(heads_q, 0.0), operand(heads_kv, 0.5), operand(heads_kv, -0.2)
+
+
+def make_packed_inputs(formats, batch=1, seqlen=1001, heads_q=5, heads_kv=5, seed=0):
+    """sol_attn_pool_mx_qkv's (q, k, v, q_scale, k_scale, v_scale) for _bf16_operands' Q/K/V packed by
+    MHA v4's producers in `formats` (Q's, K's, V's: "mxfp4", "mxfp6", or None for an operand left
+    in BF16, not pooled), K and V as their raw buffers; their kv_shape is (batch, seqlen, heads_kv).
+    Shared with op_tests/op_benchmarks/triton/bench_sol_attn_pool_mx.py."""
+    q, k, v = _bf16_operands(batch, seqlen, heads_q, heads_kv, seed)
     q_format, k_format, v_format = formats
     q_scale = k_scale = v_scale = None
     if q_format == "mxfp4":
-        q, q_scale = quantize_mxfp4_q(q, 0.1275)
+        q, q_scale = quantize_mxfp4_q(q, _Q_MULTIPLIER)
     elif q_format == "mxfp6":
-        q, q_scale = quantize_mxfp6_q(q, 0.1275)
+        q, q_scale = quantize_mxfp6_q(q, _Q_MULTIPLIER)
     if k_format == "mxfp4":
         k, k_scale = quantize_mxfp4_k(k)
     elif k_format == "mxfp6":
@@ -292,8 +297,31 @@ _ONE_OPERAND = [
 ]
 
 
+# Relative L2 limit on the worst (block, head) row of a pooled mean against its BF16 source's. Correct
+# codes stay at least 2x inside it, closest for MXFP4 V at 901, whose last block has five tokens; the
+# layout errors tried (scale slots, channel runs, code and token order) exceed it at least 2x.
+_SOURCE_MEAN_ERROR = {"mxfp4": 0.12, "mxfp6": 0.03}
+
+
+def _source_as_packed(operand, source):
+    """fp32 values the packer of Q (0), K (1) or V (2) rounds to codes: Q and K times the normalized
+    128 x 128 Walsh-Hadamard matrix, Q also times its multiplier."""
+    values = source.float()
+    if operand == 2:
+        return values
+    hadamard = torch.ones((1, 1), dtype=torch.float32, device="cuda")
+    for _ in range(7):
+        top = torch.cat((hadamard, hadamard), dim=1)
+        hadamard = torch.cat((top, torch.cat((hadamard, -hadamard), dim=1)))
+    rotated = values @ (hadamard / 128**0.5)
+    return rotated * _Q_MULTIPLIER if operand == 0 else rotated
+
+
 @pytest.mark.parametrize("operand, fmt, seqlen, block", _ONE_OPERAND)
-def test_pool_is_the_mean_of_the_dequantized_operand(operand, fmt, seqlen, block):
+def test_pool_is_the_mean_of_the_operand(operand, fmt, seqlen, block):
+    """The mean of the dequantized codes to rounding, and the mean of the BF16 source to the codes'
+    precision: the dequantizers assume the packed layout the kernel does, so only the source shows
+    a layout error the two share."""
     formats = tuple(fmt if index == operand else None for index in range(3))
     operands = make_packed_inputs(formats, seqlen=seqlen)
     kv_shape = (1, seqlen, 5)
@@ -301,6 +329,11 @@ def test_pool_is_the_mean_of_the_dequantized_operand(operand, fmt, seqlen, block
     values = _dequantized(formats, operands, kv_shape)[operand]
     _close(means[operand], _sol_attn_block_mean(values, block))
     assert all(mean is None for index, mean in enumerate(means) if index != operand)
+
+    source = _source_as_packed(operand, _bf16_operands(seqlen=seqlen)[operand])
+    wanted = _sol_attn_block_mean(source, block)
+    error = (means[operand] - wanted).norm(dim=-1) / wanted.norm(dim=-1)
+    assert error.max().item() <= _SOURCE_MEAN_ERROR[fmt]
 
 
 # The operand formats mha_v4_sol_prequantized pools in one launch: MXFP4, MXFP6, f6f4, f6f8 (its

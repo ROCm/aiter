@@ -2771,12 +2771,6 @@ _SOL_ATTN_PREQUANTIZED_RECIPES = [
     for r in _SOL_ATTN_RECIPES
     if r.id in ("mxfp4_fp6p", "mxfp6_fp6p", "f6f4_fp6p", "f6f8", "f8f6_fp6p")
 ]
-# Relative L2 limit on the worst (batch, block, head) row of a pooled Q, K or V taken from the codes
-# against the one taken from the sources, by the operand's format. On the inputs of the check that
-# uses it, correct codes stay inside it by at least about 2.3x for V, 3x for K and 4x for Q. Of the
-# layout errors tried, six in K and V and four in Q, the smallest exceeds it about 2.3x; that is not
-# a bound for every layout error.
-_POOLED_ROW_ERROR = {AttentionFormat.MXFP4: 0.065, AttentionFormat.MXFP6: 0.016}
 
 
 def _prequantized(recipe, q, k, v):
@@ -2896,9 +2890,8 @@ def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(
     from_sources = recipe.prepare(
         *recipe.quantize(q, k, v), beta=beta, heads=q.shape[2]
     )
-    means = _means_from_codes(recipe, operands, tile_m, tile_n)
     from_codes = sol_prepare_pooled(
-        *means,
+        *_means_from_codes(recipe, operands, tile_m, tile_n),
         k.shape[1],
         beta,
         tile_m,
@@ -2908,25 +2901,6 @@ def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(
     )
     differ = from_codes["block_attn_mask"] != from_sources["block_attn_mask"]
     assert differ.float().mean().item() < 0.02
-
-    # The pool tests compare the kernel with a dequantizer that assumes the same packed layout; a
-    # layout error both share shows here, a V token-order one only in the last, partial block. Q's
-    # packer rotates it and folds the softmax multiplier in, so its source takes both.
-    q_from_sources = _sol_attn_pool_q(_rotated(q), tile_m) * mha_v4_q_multiplier(
-        _SOL_ATTN_SOFTMAX_SCALE
-    )
-    k_name, v_name = "mean_k_pooled", "mean_v_pooled"
-    for name, fmt, pooled, wanted in (
-        ("q_mean", recipe.qk_format, means[0], q_from_sources),
-        (k_name, recipe.qk_format, from_codes[k_name], from_sources[k_name]),
-        (v_name, recipe.v_format, from_codes[v_name], from_sources[v_name]),
-    ):
-        if fmt not in _POOLED_ROW_ERROR:
-            continue  # FP8, pooled as stored
-        assert pooled is not None and wanted is not None, name
-        wanted = wanted.float()
-        error = (pooled.float() - wanted).norm(dim=-1) / wanted.norm(dim=-1)
-        assert error.max().item() <= _POOLED_ROW_ERROR[fmt], name
 
 
 @skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
