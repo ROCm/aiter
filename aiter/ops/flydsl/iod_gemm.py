@@ -2,7 +2,7 @@
 """Single-copy MXFP8 32x32 B placement for gfx1250 SPX + NPS1.
 
 Use place() on preshuffled weights for benchmarks or iod_linear for in-place
-checkpoint loading. Probe and pack before graph capture. All M values share
+checkpoint loading. Pack before graph capture without GPU probes. All M values share
 one physical layout per (N,K); only launch parameters change with M.
 """
 
@@ -12,8 +12,9 @@ from pathlib import Path
 
 import torch
 
+from .kernels.iod.storage import PAGE, reserve
+
 GRAN = 16384
-PAGE = 2 << 20
 PITCH = 256 << 10
 
 
@@ -62,7 +63,7 @@ def _profiles():
 
 
 BLOCK_LAYOUTS, _BLOCK_PROFILES, LAYOUT_KIND = _profiles()
-# wo_a: each batch spans two whole stripes. Probe all eight matrices together.
+# wo_a: each batch spans two whole stripes. Pack all eight matrices together.
 BATCH_LAYOUTS = {(8, 1024, 4096): (128, 512)}
 
 
@@ -181,21 +182,21 @@ def storage_size(n, k, stripe):
     return (((n + slab - 1) // slab) * slab * k + PAGE - 1) // PAGE * PAGE
 
 
-def probe_layout(storage, shape, unit, stripe, *, batch=1):
-    from .kernels.iod.probe import probe_pages
+def layout_indices(shape, unit, stripe, *, first_page=0, batch=1):
+    """Return the existing reader ABI (signed low mask, high mask, panel slots).
 
+    At a 128 MiB physical origin the page contribution to the IOD hash is
+    a23 ^ a26 ^ 1. Add the slab offset *before* extracting those address bits.
+    """
     n, k = shape
     if batch != 1:
         if BATCH_LAYOUTS.get((batch, n, k)) != (unit, stripe):
             raise ValueError("unsupported batched IOD layout")
         n *= batch
     kind = LAYOUT_KIND[shape] if batch == 1 else "v1"
-    pages = range(storage.numel() // PAGE)
-    phases = probe_pages(storage.data_ptr(), pages, storage.device)
-    if phases is None:
-        phases = probe_pages(storage.data_ptr(), pages, storage.device)
-    if phases is None:
-        raise RuntimeError("unstable IOD phase probe; cannot place B")
+    size = storage_size(n, k, stripe)
+    pages = range(first_page, first_page + size // PAGE)
+    phases = [((p >> 2) ^ (p >> 5) ^ 1) & 1 for p in pages]
     mask = sum(int(bit) << i for i, bit in enumerate(phases))
     high = mask >> 64
     mask = (mask + (1 << 63)) % (1 << 64) - (1 << 63)
@@ -205,7 +206,7 @@ def probe_layout(storage, shape, unit, stripe, *, batch=1):
         q = extra_q(col, k, unit, stripe) + torch.arange(k // unit) * (
             8 if unit >= 256 else 2
         )
-        # In rotate mode anchor the first K slice to its probed domain.
+        # In rotate mode anchor the first K slice to its predicted domain.
         # Paired stripes stay opposite but can swap domains together over K.
         home = q[:, :1] if kind == "rotate" else q
         half = (
@@ -217,7 +218,7 @@ def probe_layout(storage, shape, unit, stripe, *, batch=1):
         if kind == "k4":
             q = transpose_k4(q)
         idx = (2 * q + half).flatten()
-    if idx.unique().numel() != idx.numel() or idx.max() >= storage.numel() // GRAN:
+    if idx.unique().numel() != idx.numel() or idx.max() >= size // GRAN:
         raise ValueError("invalid IOD placement")
     return mask, high, idx
 
@@ -245,17 +246,17 @@ def place(shuffled, unit=None, *, stripe=0, page_offset=0):
             "gfx1250"
         ):
             raise ValueError("requires gfx1250")
-        # HIP 7.16 contiguous allocations are uncached. Measure the phase
-        # of every page of this ordinary, cacheable allocation instead.
         if not 0 <= page_offset <= 16:
             raise ValueError("page_offset must be between 0 and 16")
-        buf = torch.empty(
-            size + PAGE * (1 + page_offset), dtype=torch.uint8, device=device
-        )
-        off = -buf.data_ptr() % PAGE + page_offset * PAGE
-        storage = buf[off : off + size]
+        storage = reserve(size, device, page_offset=page_offset)
+        if storage is None:
+            raise RuntimeError(
+                "IOD needs contiguous storage on SPX/NPS1, HIP >= 7.17.26405"
+            )
         storage.zero_()
-        mask, high, idx = probe_layout(storage, shape, unit, stripe)
+        mask, high, idx = layout_indices(
+            shape, unit, stripe, first_page=storage.untyped_storage()._iod_first_page
+        )
         width = GRAN // unit
         idx = idx.to(device)
         panels = shuffled.view(torch.uint8).view(

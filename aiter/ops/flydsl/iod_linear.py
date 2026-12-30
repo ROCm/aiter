@@ -15,11 +15,11 @@ from .iod_gemm import (
     BLOCK_LAYOUTS,
     GRAN,
     LAYOUT_KIND,
-    PAGE,
     PlacedWeight,
-    probe_layout,
+    layout_indices,
     storage_size,
 )
+from .kernels.iod.storage import reserve
 
 
 def _layout(shape):
@@ -44,9 +44,10 @@ def allocate_weight(shape, dtype, device=None):
     n, k = shape[-2:]
     rows = n if len(shape) == 2 else shape[0] * n
     size = storage_size(rows, k, _layout(shape)[1])
-    buf = torch.empty(size + PAGE, device=device, dtype=torch.uint8)
-    offset = -buf.data_ptr() % PAGE
-    return buf[offset : offset + rows * k].view(dtype).view(shape)
+    buf = reserve(size, device)
+    if buf is None:
+        return None
+    return buf[: rows * k].view(dtype).view(shape)
 
 
 def _swaps(index, count):
@@ -97,14 +98,16 @@ def pack_weight_(weight):
     batch = shape[0] if weight.ndim == 3 else 1
     n, k = shape[-2:]
     size = storage_size(batch * n, k, stripe)
+    backing = weight.untyped_storage()
+    first_page = getattr(backing, "_iod_first_page", None)
     if (
         not weight.is_cuda
         or weight.requires_grad
         or weight.dtype != torch.float8_e4m3fn
         or not weight.is_contiguous()
-        or weight.data_ptr() % PAGE
-        or weight.untyped_storage().nbytes() != size + PAGE
-        or weight.storage_offset() >= PAGE
+        or first_page is None
+        or backing.nbytes() != size
+        or weight.storage_offset() != 0
     ):
         raise ValueError("IOD requires the original inference-only allocation")
     with torch.cuda.device(weight.device):
@@ -112,7 +115,9 @@ def pack_weight_(weight):
             raise RuntimeError("pack IOD weights before graph capture")
         storage = weight.view(torch.uint8).as_strided((size,), (1,))
         storage[weight.numel() :].zero_()
-        low, high, index = probe_layout(storage, (n, k), unit, stripe, batch=batch)
+        low, high, index = layout_indices(
+            (n, k), unit, stripe, first_page=first_page, batch=batch
+        )
         _pack_in_place(storage, (batch * n, k), unit, index)
     return weight.data_ptr(), low, high
 
