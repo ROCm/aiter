@@ -649,6 +649,12 @@ def _check_m31_variants(ctx):
             check(t["tile_m"] == m, f"EP16 at {n}")
             narrow = (t["tile_k"], t["tile_n2"]) == (512, 256)
             check(narrow == (m < 64), f"EP16 GEMM tiles at {n}")
+        variants = mk.slots_variants(config(16, 16384, experts=256))
+        check(
+            all(t["tile_k"] == 256 for _, _, t in variants)
+            and variants[0][1] == 13 * 256 // 4,
+            "EP16 tiles need the M3.1 recipe",
+        )
         # A receive bound of 8 * 120 can be concentrated on one rank.
         # The direct shared schedule must cover both projections, even
         # when the local tile changes at 64 or 256 tokens.

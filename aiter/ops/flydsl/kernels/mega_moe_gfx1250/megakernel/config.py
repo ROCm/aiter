@@ -310,12 +310,6 @@ SLOTS_TILE_M64_TOKENS = {
 #: / 131.5, 80 136.8 / 132.7, 96 145.7 / 133.6, 112 149.1 / 134.7; uniform
 #: 80 130.1 / 132.0, 96 129.0 / 132.4, 112 132.9 / 132.2. EP4 switches at 9
 #: rows an expert (72 tokens per rank).
-#: EP16 (simulated: EP4, -e 32, 8 experts a rank; routed only, routes drawn
-#: from recorded M3.1 expert loads) switches at 5 rows an expert (10 tokens per
-#: rank) and runs _m31_ep16's GEMM tiles up to the 64-row tile. MoE alone, us a
-#: layer, two repeats, before -> after: 8 tokens per rank 48.1 -> 44.6, 16 51.4
-#: -> 46.3, 24 57.1 -> 48.2, 32 53.0 -> 51.7, 40 55.3 -> 55.5; uniform 8 47.7
-#: -> 44.8, 16 48.9 -> 45.8, 24 49.7 -> 46.5. Not yet timed on 16 GPUs.
 #: DSV4.1 Flash (by_shape): a real instance caps slots at SLOTS_RECV (512
 #: tokens per rank at EP4, 1024 at EP2), so its one tile was the 64-row one at
 #: every step. EP4, uniform, MoE alone, us a layer, the step's own tile
@@ -328,7 +322,6 @@ SLOTS_TILE_M64_TOKENS = {
 SLOTS_TILE_STEPS = {
     (6144, 3072): ((13, 16), (23, 32), (None, 64)),  # MiniMax-M3.1
     (6144, 3072, 4): ((9, 16), (23, 32), (None, 64)),  # MiniMax-M3.1, EP4
-    (6144, 3072, 16): ((5, 16), (23, 32), (None, 64)),  # MiniMax-M3.1, EP16
     (5120, 2304, 2): ((8, 16), (16, 32), (None, 64)),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
     (5120, 2304, 8): ((8, 16), (24, 32), (None, 64)),  # DSV4.1 Flash, EP8
@@ -782,6 +775,15 @@ def slots_variants(config) -> list:
         m32_tokens = M31_IOD_M32_TOKENS if placed else M31_M32_TOKENS
         m32_rows = m32_tokens * config.topk // config.experts_per_rank
         steps = ((11, 16), (m32_rows, 32), (rows, 64), (None, None if placed else 64))
+    if _m31_ep16(config):
+        # A hot expert fills a 16-row tile twice from about 5 mean rows (10
+        # tokens per rank). Simulated EP16 (EP4, -e 32, 8 experts a rank),
+        # routed only, routes drawn from recorded M3.1 expert loads, MoE
+        # alone, us a layer, two repeats, with _slots_tile's EP16 tiles,
+        # before -> after: 8 tokens per rank 48.1 -> 44.6, 16 51.4 -> 46.3,
+        # 24 57.1 -> 48.2, 32 53.0 -> 51.7, 40 55.3 -> 55.5; uniform 8 47.7
+        # -> 44.8, 16 48.9 -> 45.8, 24 49.7 -> 46.5. Not timed on 16 GPUs.
+        steps = ((5, 16), (23, 32), (None, 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
         # variant for the M64 streaming (placed) or width (plain) cut.
