@@ -28,6 +28,7 @@ from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
+    a16wmix_w_layout,
 )
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
@@ -114,6 +115,15 @@ def _is_flydsl_stage2(stage2: Callable) -> bool:
     return func is _flydsl_stage2_wrapper or getattr(func, "_is_flydsl_stage2", False)
 
 
+def _is_a8w4_gfx942_stage1(stage1: Callable) -> bool:
+    """Whether `stage1` runs a gfx942 a8w4 FlyDSL kernel (the `_g942` names), which
+    allocates and returns its own sorted bf16 intermediate."""
+    if getattr(stage1, "func", stage1) is not _flydsl_stage1_wrapper:
+        return False
+    kernel_name = getattr(stage1, "keywords", {}).get("kernelName", "")
+    return _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(kernel_name)
+
+
 def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
     """Return whether stage2 reaches common runtime reduce resolution."""
     if not _is_flydsl_stage2(stage2):
@@ -126,9 +136,9 @@ def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
             f"kernel, got {kernel_name!r}"
         )
     # The a16w-mix launcher returns before the environment override.
-    # MXFP4 and INT4 follow only their configured kernel mode. BF16 has no
-    # reduce epilogue and stays atomic, so AITER_FLYDSL_FORCE_REDUCE must
-    # not skip the output zero-init (the atomic would add into stale memory).
+    # MXFP4, INT4 and BF16 follow only their configured kernel mode, so
+    # AITER_FLYDSL_FORCE_REDUCE must not skip the output zero-init of an
+    # atomic name (the atomic would add into stale memory).
     return not (
         parsed.get("a_dtype") == "bf16"
         and parsed.get("b_dtype") in ("fp4", "int4", "bf16")
@@ -144,7 +154,7 @@ def stage2_uses_route_reduce(stage2: Callable) -> bool:
         if parsed is None:
             return False
         # The a16w-mix launcher honors explicit atomic/reduce table modes for
-        # both MXFP4 and INT4; sorting must allocate the matching output layout.
+        # MXFP4, INT4 and BF16; sorting must allocate the matching output layout.
         return parsed.get("mode", "atomic") == "reduce"
     if func is _opus_a8w4.opus_a8w4_stage2_wrapper:
         return _opus_a8w4.stage2_uses_route_reduce(stage2)
@@ -521,6 +531,7 @@ def _stage2_scratch(slot, shape, dtype, device):
     buf = _STAGE2_SCRATCH.get(key)
     if buf is None or buf.numel() < nbytes:
         _STAGE2_SCRATCH.pop(key, None)
+        del buf  # Drop the local reference before allocating the larger buffer.
         buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
         _STAGE2_SCRATCH[key] = buf
     return buf[:nbytes].view(dtype).view(shape)
@@ -915,6 +926,65 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     return (
         q_dtype_a in (dtypes.bf16, dtypes.fp4x2) and gate_mode == GateMode.SEPARATED
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
+
+
+def _a16w4_port_w_layout(activation):
+    """w_layout the a16w-mix port compiles for this activation, or None.
+
+    None means this activation is not the a16w4 SiTUv2 route. The string comes
+    from a16wmix_w_layout, which is also what the port is launched with.
+    """
+    if ActivationType(activation) != ActivationType.Situv2:
+        return None
+    return a16wmix_w_layout()
+
+
+def _a16w4_w1_layout_unsupported(
+    activation, gate_mode, gate_up_interleave, scale_gate_up_interleave=None
+):
+    """Why the a16w-mix port cannot read this w1, or None.
+
+    The SiTUv2 port reads separated gate/up (GGUU) w1 and w1_scale, the layout of
+    shuffle_weight_a16w4(w1, 16, False) and shuffle_scale_a16w4(w1_scale, E, False).
+    It ignores gate_mode, so gate_mode=INTERLEAVE contradicts the layout it reads
+    and is rejected too. gate_up_interleave and scale_gate_up_interleave are the
+    tags of w1 and w1_scale. An untagged w1 and w1_scale (None) with SEPARATED keep
+    running: the bytes of a GUGU shuffle are not detectable.
+
+    caller_gugu below is true if any signal says GUGU. That is right for
+    the separated port only. A port that reads GUGU would have to accept a w1
+    only when gate_mode is INTERLEAVE and both tags are True, so the
+    port_gugu branch is not a ready-made rule for it.
+    """
+    layout = _a16w4_port_w_layout(activation)
+    if layout is None:
+        return None
+    caller_gugu = (
+        GateMode(gate_mode) == GateMode.INTERLEAVE
+        or gate_up_interleave is True
+        or scale_gate_up_interleave is True
+    )
+    port_gugu = layout == "guinterleave"
+    if caller_gugu == port_gugu:
+        return None
+    if port_gugu:
+        return (
+            "separated (GGUU) w1; the a16w4 SiTUv2 kernel reads the "
+            "gate/up-interleaved layout"
+        )
+    if gate_up_interleave is True or scale_gate_up_interleave is True:
+        tagged = "w1" if gate_up_interleave is True else "w1_scale"
+        return (
+            f"{tagged} is tagged gate_up_interleave=True (gate/up-interleaved); "
+            "the a16w4 SiTUv2 kernel reads separated gate/up, prepare w1 and "
+            "w1_scale with shuffle_weight_a16w4(w1, 16, False) and "
+            "shuffle_scale_a16w4(w1_scale, E, False)"
+        )
+    return (
+        "gate_mode=INTERLEAVE asks for gate/up-interleaved w1; the a16w4 SiTUv2 "
+        "kernel reads separated gate/up and ignores gate_mode, pass "
+        "gate_mode=SEPARATED"
+    )
 
 
 def _fp8_gate_up_unsupported(

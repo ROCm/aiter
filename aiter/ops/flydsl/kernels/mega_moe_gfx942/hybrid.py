@@ -24,7 +24,16 @@ PARAMS = kernel_params(
 
 
 def build_kernel(
-    *, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, a1_token=False, **shape
+    *,
+    I,
+    swiglu_limit=0.0,
+    wide=False,
+    bcm1=2,
+    bcm2=2,
+    a1_token=False,
+    fp8w=False,
+    route_out=False,
+    **shape,
 ):
     """The hybrid mega kernel launcher (``main.tasks``' arguments; ``bcm1`` / ``bcm2``
     the main tasks' only)."""
@@ -35,6 +44,8 @@ def build_kernel(
         bcm1=bcm1,
         bcm2=bcm2,
         a1_token=a1_token,
+        fp8w=fp8w,
+        route_out=route_out,
         **shape,
     )
     big = large.tasks(
@@ -44,6 +55,8 @@ def build_kernel(
         block_m=main.BLOCK_M,
         a2s="pA2ScaleT",
         a1_token=a1_token,
+        fp8w=fp8w,
+        route_out=route_out,
         **shape,
     )
     assert (small.gate_tiles, small.down_tiles) == (big.gate_tiles, big.down_tiles)
@@ -71,7 +84,7 @@ def build_kernel(
         return taken
 
     return mega_kernel(
-        name=small.name.replace("a8w4_megamoe_ep_", "a8w4_megamoe_hybrid_", 1),
+        name=small.name.replace("_megamoe_ep_", "_megamoe_hybrid_", 1),
         params=PARAMS,
         # main's LDS struct: 64 KiB of i32 ``ab``, the A tile (4 packets) and B tile
         # after it that large_M's tasks stage (``large_m.kloop``)

@@ -404,9 +404,8 @@ GEMM entries beneath their routed custom ops.
   and devices, and tuples of those (hashable: the key also looks the kernel up in memory). The disk digest uses a
   normalized form (`_normalize_key`): dtypes become strings, a device becomes
   only its type, since one `.o` serves every GPU. A device in `key` thus
-  separates entries in memory only, which the JIT path needs (§4.3). Anything
-  else raises, because its `repr` may hold a memory address and would give
-  every process a different digest.
+  separates entries in memory only. Anything else raises, because its `repr`
+  may hold a memory address and would give every process a different digest.
 - **Scalar types** come from the ABI in the object metadata, so a hit never
   builds `exe`. That matters: running the `compile_preshuffle_gemm(...)`
   factory alone costs about 230 ms of AST rewriting, and importing a kernel
@@ -607,9 +606,14 @@ cause is usually the same. Nothing raises and the launch runs. Caller bugs
 a bound launcher with such a `specialization_key` takes the JIT path, §6) and
 `verify` failures
 raise instead. On this path a handle only launches on the device it was
-compiled on (FlyDSL issue 4 in §7), so a wrapper whose factory is cached per
-device puts the device in `key`, as `gemm_a8w8_blockscale` does. A loaded
-entry works on every device.
+compiled on (FlyDSL issue 4 in §7), so `_run_compiled` keeps one launcher and
+its handles per GPU: the first GPU uses the launcher itself, each further GPU a
+copy with empty in-process caches, which reloads the build from FlyDSL's disk
+cache (`tensor_shim._launcher_on`). `_compile_and_keep` compiles the same
+launchers, and its callers keep one function per GPU. Both launch on the
+current GPU, so the caller makes the tensors' GPU current. A device in `key`,
+as `gemm_a8w8_blockscale` has, is not needed for this. A loaded entry works on
+every device.
 
 **The stream argument.** `torch.cuda.current_stream()` builds a Python
 stream object and costs about 5 us, more than half of a launch. Wrappers
@@ -748,8 +752,8 @@ Also verified (`AITER_FLYDSL_AOT_CACHE_DIR` fresh each time):
 - One entry launched on all 8 GPUs of one process gives identical results.
   `load_module` creates a HIP context only on the current device; another
   device loads the module on its first call there.
-- Alternating `cuda:0` and `cuda:1` in one process is correct. (Through the
-  JIT path, mode `0`, this fails at HEAD as well; see FlyDSL issue 4.)
+- Alternating `cuda:0` and `cuda:1` in one process is correct, and so it is
+  through the JIT path (§4.3).
 - `verify` mode passes on good entries and raises on a tampered `.o`.
 - Editing an unrelated kernel file still hits; editing
   `kernels/preshuffle_gemm.py` or the wrapper rebuilds only these entries,
@@ -1060,11 +1064,29 @@ FlyDSL kernels those rows reach launch through these caches:
 |---|---|---|
 | `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
+| `iod_pack_gfx1250` | `iod_locality.pack` and the gfx1250 MXFP4 MoE replay | `build_pack.lazy()`, device key in memory only. Addresses, E, column and K-block counts, and gate interleaving are runtime arguments. |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
 | `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
 | `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
 | `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
+
+The gfx1250 MXFP4 MoE replay also builds the IOD weight packer. Its
+placeholder arguments are used only for compilation. To build just this
+entry in a configured gfx1250 build environment, run the following command
+with the same cache directory and compiler settings as the serving process.
+
+```bash
+COMPILE_ONLY=1 AITER_FLYDSL_AOT_CACHE=1 python -c '
+import torch
+from aiter.ops.flydsl.kernels.iod.pack import preload_iod_pack
+preload_iod_pack(torch.device("cuda"))'
+```
+
+The first pack in a new process loads the object. To move that load
+before weight preparation, call `preload_iod_pack` with the indexed
+device of the destination tensor outside graph capture. The disk entry
+is shared across devices with the same fingerprint.
 
 The other helper builders stay on the JIT path: no replay reaches them. They
 run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
@@ -1295,7 +1317,8 @@ module global), which an entry on disk would not reflect.
 FlyDSL-side issues found with an earlier `flyc.load_module`. Issues 1-3 are
 fixed by the `load_module` FlyDSL ships (0.5.0.dev1039 here: first load about
 9 ms with no subprocess, one HIP context, a hit's host time below the JIT
-path's). Issue 4 is in the JIT path and remains.
+path's). Issue 4 is in the JIT path and remains in FlyDSL; `_run_compiled`
+works around it (§4.3).
 
 1. **The first load runs `rocm_agent_enumerator`** (~145 ms). It resolves the
    runtime libraries through `get_backend()`, which detects the target arch;
@@ -1315,7 +1338,8 @@ path's). Issue 4 is in the JIT path and remains.
    `JitFunction._mem_cache` is keyed without the device, so `flyc.compile` on
    another device returns a handle whose module is not loaded there:
    `hipErrorInvalidDevice`, printed, not raised. A loaded `.o` is not
-   affected.
+   affected. Code that calls `flyc.compile` itself and keeps the handle still
+   meets this, also with the device in its own key.
 
 - Nothing garbage-collects old fingerprint directories or source variants
   yet. Build directories (`.tmp-*`) left by a crashed process are removed
