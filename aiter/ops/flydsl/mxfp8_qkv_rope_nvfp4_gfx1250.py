@@ -87,6 +87,15 @@ _CHAIN_ROWS = {
         (48, (48, 1, 3, 8, 1, 2, 2, 2, 1, 1)),
     ],
 }
+# MiniMax-M3.1 TP1 at 49-64 rows (DEP8 decode, 7-8 requests x 8 MTP rows), opt-in
+# AITER_QKV_CHAIN_TP1_64=1 (default off, read at import; the TP1 rows also need
+# AITER_QKV_CHAIN_TP1=1): one 3-rank cluster a head, 8 K-waves of one column block,
+# the activation by TDM, a rank's own K part kept in LDS. MI455X, one GPU, hipgraph
+# of 60 layers of the served attention chain at 8 x 202K tokens: 55.0 -> 51.1 us a
+# layer at 64 rows, 53.4 -> 49.4 at 56 (GEMM + fused_qknorm_idxrqknorm 15.2 us ->
+# 12.2 at 64 rows), 0 differing bytes against the unfused pair.
+if os.environ.get("AITER_QKV_CHAIN_TP1_64", "0").strip().lower() not in ("", "0", "false", "no", "off"):
+    _CHAIN_ROWS[(64, 4, 4, K_DIM)].append((64, (64, 1, 3, 8, 1, 1, 2, 2, 1, 1)))
 MAX_TOKENS = max(r for rows in _CHAIN_ROWS.values() for r, _ in rows)
 # Head shapes whose rows are served only where their env switch is on (default
 # off): the TP1 / DP-attention rows change which kernels a decode node runs.
