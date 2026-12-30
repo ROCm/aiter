@@ -26,6 +26,7 @@ from .kernels.index_nvfp4_gfx1250 import WAVE, sm_scale_log2e
 from .kernels.index_score_decode_nvfp4_gfx1250 import (
     MAX_BLOCKS,
     MAX_ROWS,
+    PLAN_WORDS,
     compile_index_score_decode_nvfp4,
 )
 from .kernels.index_select_decode_gfx1250 import (
@@ -85,6 +86,17 @@ def score_programs(batch: int, blocks: int) -> int:
     g = max(WORKGROUPS_PER_CU * get_cu_num(), batch * (-(-blocks // MAX_BLOCKS) + 1))
     x = _score_xcds()
     return -(-g // x) * x
+
+
+def index_topk_decode_score_plan(batch: int, blocks: int, device):
+    """The records of a shared decode-scorer plan (ATOM's
+    ``ATOM_M3_DECODE_INDEX_SHARED_PLAN``): one row of PLAN_WORDS int32 a scorer
+    workgroup of a launch over ``batch`` requests and ``blocks`` blocks. The
+    step's first scorer launch writes them (``score_plan_write=True``), the
+    later layers read them; same lengths and block table in between."""
+    return torch.zeros(
+        (score_programs(batch, blocks), PLAN_WORDS), dtype=torch.int32, device=device
+    )
 
 
 def index_topk_decode_score_plane(heads: int, rows: int, max_block: int, device):
@@ -199,9 +211,30 @@ def _inputs_supported(
 
 
 def _launch_score(
-    idx_q, payload, scale, score, block_table, seq_lens, sm_scale, max_query_len, blocks
+    idx_q,
+    payload,
+    scale,
+    score,
+    block_table,
+    seq_lens,
+    sm_scale,
+    max_query_len,
+    blocks,
+    plan=None,
+    plan_write=False,
 ):
     batch = seq_lens.shape[0]
+    if plan is not None and not (
+        plan.dtype == torch.int32
+        and plan.is_contiguous()
+        and plan.dim() == 2
+        and plan.shape[1] == PLAN_WORDS
+        and plan.shape[0] >= score_programs(batch, blocks)
+        and plan.device == idx_q.device
+    ):
+        raise ValueError(
+            "score_plan: [score_programs(batch, blocks), PLAN_WORDS] int32 on the query's GPU"
+        )
     x = _score_xcds()
     launch(
         compile_index_score_decode_nvfp4(
@@ -209,6 +242,7 @@ def _launch_score(
             query_len=max_query_len,
             xcds=x if x > 1 else 0,
             tail=_SCORE_TAIL,
+            plan_mode=0 if plan is None else (1 if plan_write else 2),
         ),
         idx_q.device,
         ptr_arg(idx_q, fx.BFloat16),
@@ -228,6 +262,7 @@ def _launch_score(
         score_programs(batch, blocks),
         sm_scale_log2e(sm_scale),
         batch,
+        ptr_arg(plan if plan is not None else seq_lens, fx.Int32),
     )
 
 
@@ -295,6 +330,8 @@ def index_topk_decode_nvfp4(
     sparse_ctx: torch.Tensor | None = None,
     pages_per_block: int = 1,
     block_page_stride: int = 1,
+    score_plan: torch.Tensor | None = None,
+    score_plan_write: bool = False,
 ) -> None:
     """The decode indexer. First ``score[h, b * max_query_len + t, blk]`` for
     the first ``ceil(seq_lens[b] / 128)`` blocks of every request: the max over
@@ -348,6 +385,8 @@ def index_topk_decode_nvfp4(
             sm_scale,
             max_query_len,
             blocks,
+            score_plan,
+            score_plan_write,
         )
     _launch_select(
         score,

@@ -57,6 +57,7 @@ WAVES = 4  # a workgroup; wave w owns key tiles 2w, 2w+1 of every block
 THREADS = WAVE * WAVES
 MAX_ROWS = 32  # (index head, query row) pairs a request: two 16-row WMMA tiles
 MAX_BLOCKS = 128  # blocks a workgroup owns at most (four block-table VGPRs)
+PLAN_WORDS = 132  # a plan record: request, first block, blocks, length, 128 pages
 # LDS slots a wave (blocks in flight + 1): 53 KB of LDS a workgroup with the
 # maxima, inside the 64 KiB an LDS offset immediate reaches.
 RING = 4
@@ -118,6 +119,7 @@ def compile_index_score_decode_nvfp4(
     ring: int = RING,
     xcds: int = 0,
     tail: bool = False,
+    plan_mode: int = 0,
 ):
     """Launcher for (index heads, query rows a request), ``heads * query_len``
     in ``[1, MAX_ROWS]``; ``window`` (a multiple of 32, at most
@@ -158,6 +160,14 @@ def compile_index_score_decode_nvfp4(
     tag = "" if (window, ring) == (MAX_BLOCKS, RING) else f"_w{window}_r{ring}"
     tag += f"_x{xcds}" if xcds > 1 else ""
     tag += "_t" if tail else ""
+    # plan_mode (the shared decode plan, ``index_topk_decode_score_plan``): 1 the
+    # launch also writes each workgroup's record -- its request, first block,
+    # blocks, length and block-table window -- into ``arg_plan`` [G, PLAN_WORDS];
+    # 2 it reads its record there instead of the lengths and the block table
+    # (no length load, plan arithmetic or dependent window load before the first
+    # copies). Same splits, same blocks: the same scores.
+    assert plan_mode in (0, 1, 2)
+    tag += ("", "_pw", "_pr")[plan_mode]
 
     @fx.struct
     class SharedStorage:
@@ -185,6 +195,7 @@ def compile_index_score_decode_nvfp4(
         i32_blocks: fx.Int32,
         i32_batch: fx.Int32,
         f32_scale: fx.Float32,
+        arg_plan: fx.Pointer,  # [G, PLAN_WORDS] i32 records (plan_mode 1 / 2; unused at 0)
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid % WAVE
@@ -225,96 +236,117 @@ def compile_index_score_decode_nvfp4(
             return (live < i32_blocks).select(live, i32_blocks)
 
         # ---- the plan (see the builder), every wave on its own ------------
-        batch = i32_batch
-        G = fx.Int32(gpu.grid_dim.x)
-        groups = (batch + (WAVE - 1)) // WAVE
+        plan_rec = fx.recast_iter(fx.Int32, arg_plan)
+        plan_at = fx.Int64(fx.Int32(gpu.block_id("x"))) * PLAN_WORDS
+        if const_expr(plan_mode == 2):
+            # this workgroup's record from the step's first layer (one load,
+            # no dependence on the lengths)
+            hdr = [
+                fx.Int32(
+                    rocdl.readfirstlane(
+                        T.i32, fx.as_ir_value(fx.Int32(plan_rec[plan_at + k]))
+                    )
+                )
+                for k in range_constexpr(4)
+            ]
+            b, start, nblk, length = hdr
+        else:
+            batch = i32_batch
+            G = fx.Int32(gpu.grid_dim.x)
+            groups = (batch + (WAVE - 1)) // WAVE
 
-        def lane_live(gi):
-            """(in the batch, length, live blocks) of request 32 gi + lane."""
-            r = fx.Int32(gi) * WAVE + lane
-            ok = r < batch
-            n_tok = fx.Int32(lens[ok.select(r, zero)])
-            return ok, n_tok, ok.select(live_of(n_tok), zero)
+            def lane_live(gi):
+                """(in the batch, length, live blocks) of request 32 gi + lane."""
+                r = fx.Int32(gi) * WAVE + lane
+                ok = r < batch
+                n_tok = fx.Int32(lens[ok.select(r, zero)])
+                return ok, n_tok, ok.select(live_of(n_tok), zero)
 
-        def wave_sum(x):
-            for d in range_constexpr(5):
-                x = x + x.shuffle_xor(1 << d, WAVE)
-            return x
+            def wave_sum(x):
+                for d in range_constexpr(5):
+                    x = x + x.shuffle_xor(1 << d, WAVE)
+                return x
 
-        # The first 32 requests are read once (a decode batch rarely has
-        # more); the loops below run only for the rest.
-        ok0, len0, lv0 = lane_live(0)
-        total = wave_sum(lv0)
-        for gi in range(fx.Int32(1), groups):
-            _, _, lv = lane_live(gi)
-            total = total + wave_sum(lv)
-        # S = ceil(T / (G - batch)): sum ceil(live_b / S) <= T / S + batch
-        # <= G, and S <= MAX_BLOCKS by the launch's G.
-        size = (total + (G - batch) - 1) // (G - batch)
-        size = (size < 1).select(fx.Int32(1), size)
-        # Raw readfirstlane: the size is wave-uniform, but it comes out of
-        # cross-lane sums, which fx cannot state; without it the main
-        # loop's ring tests become per-lane and every block waits for all
-        # copies (one block in flight a wave).
-        size = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(size)))
-        if const_expr(xcds > 1):
-            # XCD placement: workgroup b runs on XCD b % xcds; each XCD takes
-            # an equal run of consecutive splits, so the neighbouring splits
-            # of a request -- which write the same lines of a score row --
-            # share one L2 (no partial lines in eight L2s to write back).
-            n_split = wave_sum(ok0.select((lv0 + size - 1) // size, zero))
+            # The first 32 requests are read once (a decode batch rarely has
+            # more); the loops below run only for the rest.
+            ok0, len0, lv0 = lane_live(0)
+            total = wave_sum(lv0)
             for gi in range(fx.Int32(1), groups):
-                ok, _, lv = lane_live(gi)
-                n_split = n_split + wave_sum(ok.select((lv + size - 1) // size, zero))
-            per = (n_split + (xcds - 1)) // xcds
-            rank = b // xcds
-            b = (rank < per).select((b % xcds) * per + rank, fx.Int32(1 << 30))
+                _, _, lv = lane_live(gi)
+                total = total + wave_sum(lv)
+            # S = ceil(T / (G - batch)): sum ceil(live_b / S) <= T / S + batch
+            # <= G, and S <= MAX_BLOCKS by the launch's G.
+            size = (total + (G - batch) - 1) // (G - batch)
+            size = (size < 1).select(fx.Int32(1), size)
+            # Raw readfirstlane: the size is wave-uniform, but it comes out of
+            # cross-lane sums, which fx cannot state; without it the main
+            # loop's ring tests become per-lane and every block waits for all
+            # copies (one block in flight a wave).
+            size = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(size)))
+            if const_expr(xcds > 1):
+                # XCD placement: workgroup b runs on XCD b % xcds; each XCD takes
+                # an equal run of consecutive splits, so the neighbouring splits
+                # of a request -- which write the same lines of a score row --
+                # share one L2 (no partial lines in eight L2s to write back).
+                n_split = wave_sum(ok0.select((lv0 + size - 1) // size, zero))
+                for gi in range(fx.Int32(1), groups):
+                    ok, _, lv = lane_live(gi)
+                    n_split = n_split + wave_sum(
+                        ok.select((lv + size - 1) // size, zero)
+                    )
+                per = (n_split + (xcds - 1)) // xcds
+                rank = b // xcds
+                b = (rank < per).select((b % xcds) * per + rank, fx.Int32(1 << 30))
 
-        def find(gi, ok, n_tok, lv, first):
-            """(hit, request, split, its length, first split of the next
-            group) of group gi: workgroup b's request is the one whose
-            splits [excl, excl + n) hold b."""
-            n_r = ok.select((lv + size - 1) // size, zero)
-            incl = n_r
-            for d in range_constexpr(5):
-                up = fx.Int32(fx.shuffle_up(incl, 1 << d, WAVE))
-                incl = incl + (lane >= (1 << d)).select(up, zero)
-            excl = first + incl - n_r
-            hit = ok & (excl <= b) & (b < excl + n_r)
-            # Raw ballot: the lanes' predicate as a wave mask (fx has no
-            # cross-lane mask).
-            hits = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(hit)))
-            at = fx.Int32(fx.cttz(hits)) & (WAVE - 1)
+            def find(gi, ok, n_tok, lv, first):
+                """(hit, request, split, its length, first split of the next
+                group) of group gi: workgroup b's request is the one whose
+                splits [excl, excl + n) hold b."""
+                n_r = ok.select((lv + size - 1) // size, zero)
+                incl = n_r
+                for d in range_constexpr(5):
+                    up = fx.Int32(fx.shuffle_up(incl, 1 << d, WAVE))
+                    incl = incl + (lane >= (1 << d)).select(up, zero)
+                excl = first + incl - n_r
+                hit = ok & (excl <= b) & (b < excl + n_r)
+                # Raw ballot: the lanes' predicate as a wave mask (fx has no
+                # cross-lane mask).
+                hits = fx.Int32(rocdl.ballot(T.i32, fx.as_ir_value(hit)))
+                at = fx.Int32(fx.cttz(hits)) & (WAVE - 1)
 
-            # Raw readlane: wave-uniform picks of the hit lane's values.
-            def pick(x):
-                return fx.Int32(
-                    rocdl.readlane(T.i32, fx.as_ir_value(x), fx.as_ir_value(at))
+                # Raw readlane: wave-uniform picks of the hit lane's values.
+                def pick(x):
+                    return fx.Int32(
+                        rocdl.readlane(T.i32, fx.as_ir_value(x), fx.as_ir_value(at))
+                    )
+
+                return (
+                    hits != zero,
+                    fx.Int32(gi) * WAVE + at,
+                    b - pick(excl),
+                    pick(n_tok),
+                    first + wave_sum(n_r),
                 )
 
-            return (
-                hits != zero,
-                fx.Int32(gi) * WAVE + at,
-                b - pick(excl),
-                pick(n_tok),
-                first + wave_sum(n_r),
-            )
-
-        hit, req, split, length, first = find(0, ok0, len0, lv0, zero)
-        for gi in range(fx.Int32(1), groups):
-            ok, n_tok, lv = lane_live(gi)
-            hit_g, req_g, split_g, len_g, first = find(gi, ok, n_tok, lv, first)
-            req = hit_g.select(req_g, req)
-            split = hit_g.select(split_g, split)
-            length = hit_g.select(len_g, length)
-            hit = hit | hit_g
-        b = hit.select(req, zero)
-        live_end = live_of(length)
-        chunk = size
-        start = split * chunk
-        nblk = live_end - start
-        nblk = (nblk < chunk).select(nblk, chunk)
-        nblk = hit.select(nblk, zero)
+            hit, req, split, length, first = find(0, ok0, len0, lv0, zero)
+            for gi in range(fx.Int32(1), groups):
+                ok, n_tok, lv = lane_live(gi)
+                hit_g, req_g, split_g, len_g, first = find(gi, ok, n_tok, lv, first)
+                req = hit_g.select(req_g, req)
+                split = hit_g.select(split_g, split)
+                length = hit_g.select(len_g, length)
+                hit = hit | hit_g
+            b = hit.select(req, zero)
+            live_end = live_of(length)
+            chunk = size
+            start = split * chunk
+            nblk = live_end - start
+            nblk = (nblk < chunk).select(nblk, chunk)
+            nblk = hit.select(nblk, zero)
+            if const_expr(plan_mode == 1):
+                if tid == zero:
+                    for kk, vv in enumerate((b, start, nblk, length)):
+                        plan_rec[plan_at + kk] = vv
 
         tbase = fx.Int64(b * ql + tcol // heads) * fx.Int64(i32_q_tok) + fx.Int64(
             tcol % heads
@@ -328,7 +360,17 @@ def compile_index_score_decode_nvfp4(
         first_masked = ((min_cutoff - PAGE) >> PAGE_SHIFT) + 1
         mid = (first_masked < zero).select(zero, first_masked)
         if nblk > zero:
-            windows = load_windows(block_of)
+            if const_expr(plan_mode == 2):
+                windows = [
+                    fx.Int32(plan_rec[plan_at + (4 + 32 * h) + fx.Int64(lane)])
+                    for h in range_constexpr(NB // 32)
+                ]
+            else:
+                windows = load_windows(block_of)
+            if const_expr(plan_mode == 1):
+                if wave == zero:
+                    for h in range_constexpr(NB // 32):
+                        plan_rec[plan_at + (4 + 32 * h) + fx.Int64(lane)] = windows[h]
             # query rows (issued after the block table: loads return in order)
             q_raw = []
             for jj in range_constexpr(JH):
@@ -636,6 +678,7 @@ def compile_index_score_decode_nvfp4(
         i32_grid: fx.Int32,  # G of the plan
         f32_scale: fx.Float32,
         i32_batch: fx.Int32,
+        arg_plan: fx.Pointer,
         stream: fx.Stream,
     ):
         index_score_kernel(
@@ -655,6 +698,7 @@ def compile_index_score_decode_nvfp4(
             i32_blocks,
             i32_batch,
             f32_scale,
+            arg_plan,
         ).launch(
             grid=(fx.Int64(i32_grid), 1, 1),
             block=(THREADS, 1, 1),
