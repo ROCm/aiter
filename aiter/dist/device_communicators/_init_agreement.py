@@ -45,10 +45,10 @@ def require_every_rank_failed(
             try:
                 store.wait(reports, timedelta(seconds=timeout_s))
                 result = _ALL_FAILED
-            except Exception as e:  # noqa: BLE001
+            except RuntimeError as e:
                 store_error = e
             result = store.compare_set(result_key, "", result.decode())
-    except Exception as e:  # noqa: BLE001
+    except RuntimeError as e:
         result, store_error = _NOT_ALL_FAILED, e
     if result != _ALL_FAILED:
         raise RuntimeError(

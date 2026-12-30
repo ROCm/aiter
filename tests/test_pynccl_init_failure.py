@@ -108,7 +108,7 @@ class _World:
         group = _Group(ranks.index(rank), ranks)
         try:
             self.results[rank] = communicator_cls(group, unique_name="dp:0")
-        except Exception as e:  # noqa: BLE001
+        except RuntimeError as e:
             self.results[rank] = e
 
     def run(self, communicator_cls):
@@ -286,7 +286,7 @@ class PyNcclInitFailureTest(unittest.TestCase):
     def test_a_lost_store_raises_with_the_rccl_error(self):
         class LostStore(_Store):
             def set(self, key, value):
-                raise ConnectionError("store is gone")
+                raise RuntimeError("store is gone")
 
         world = _World([_RAISES] * 2, store=LostStore())
         self.assertEqual(_construct(world), [])

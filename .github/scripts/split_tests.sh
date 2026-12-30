@@ -75,6 +75,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_flydsl_pull_mxfp8_ready.py" \
                 "tests/test_iod_locality_realign.py" \
                 "tests/test_multigpu_args.py" \
+                "tests/test_pynccl_init_failure.py" \
                 "tests/test_flydsl_warm_up_windows.py" \
                 "tests/test_qsa_sparse_prefill_support.py" \
                 "tests/test_qsa_paged_kv.py" \
