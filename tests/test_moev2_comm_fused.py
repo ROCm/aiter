@@ -422,7 +422,7 @@ def test_a_call_without_its_comm_fused_row_runs_on_legacy(monkeypatch):
     assert torch.equal(out, expected) and fake.ran == []
 
 
-def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, caplog):
+def test_the_hook_raises_while_legacys_variables_are_set(monkeypatch, caplog):
     import logging
 
     from aiter.moev2 import envs, paths
@@ -434,16 +434,15 @@ def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, 
     monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
     asked = _comm_rows_match(monkeypatch)
     monkeypatch.setattr(paths, "active", lambda: (comm_fused.PATH,))
-    monkeypatch.setattr(paths, "_warned_legacy_tables", set())
     monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE, raising=False)
     monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, raising=False)
     call = _runtime_call(CommFusedMoeRuntime(runners=_runners([])), _moe_args(3))
     try:
         monkeypatch.setenv("AITER_CONFIG_FMOE", "/t.csv")
         reread()
-        with caplog.at_level(logging.WARNING, logger="aiter"):
-            assert paths.route_to_v2(call, "comm_fused") is None
-        assert "AITER_CONFIG_FMOE set" in caplog.text and asked == []
+        with pytest.raises(ValueError, match="AITER_CONFIG_FMOE set: .*comm_fused"):
+            paths.route_to_v2(call, "comm_fused")
+        assert asked == []
         monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, "/v2.csv")
         monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
         reread()
