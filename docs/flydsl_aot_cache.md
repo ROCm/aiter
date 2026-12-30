@@ -1241,14 +1241,14 @@ without group counts supports call warm-up.
 
 Use `router_split_k` to check the tuned BF16 GEMM before replacing the
 GEMM and sigmoid gating pair. Keep the pair when the check returns
-`None`. The fused call defaults to two chains and a prefetch depth of eight.
+`None`. The fused call defaults to two chains and a prefetch depth of 12.
 When MegaMoE applies the routed scale during combine, pass unscaled routing
 weights to it.
 
 The router regression and microbenchmark are opt-in on gfx1250.
 
 ```bash
-python op_tests/test_moe_topk_gating.py --section m31-router --num-tokens 48,58,64,89,99,120
+python op_tests/test_moe_topk_gating.py --section m31-router --num-tokens 8,16,24,40,48,58,64,89,99,120
 ```
 
 ## 6. Adopting it for another op

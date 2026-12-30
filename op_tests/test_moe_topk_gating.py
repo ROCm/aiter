@@ -10,7 +10,7 @@ Usage:
   python test_moe_topk_gating.py --section softmax --topk 8
   python test_moe_topk_gating.py --section sigmoid,softmax --num-tokens 64,1024
   python test_moe_topk_gating.py --section ties,eplb
-  python test_moe_topk_gating.py --section m31-router --num-tokens 48,58,64,89,99,120
+  python test_moe_topk_gating.py --section m31-router --num-tokens 8,16,24,40,48,58,64,89,99,120
   python test_moe_topk_gating.py --section rounded-grouped --num-tokens 1,2048,12288
   python test_moe_topk_gating.py --section biased-sigmoid --num-experts 896 \
       --num-tokens 1,8,32,128 --topk 16 --dtype bf16
@@ -2053,13 +2053,13 @@ def check_m31_router(num_tokens):
     def split(m, n=128, k=6144, dtype=torch.bfloat16):
         return router_split_k(m, n, k, str(dtype), str(torch.bfloat16))
 
-    assert all(split(m) is None for m in (0, 47, 121, 16384))
+    assert all(split(m) is None for m in (0, 7, 121, 16384))
     assert split(64, n=64) is None and split(64, k=4096) is None
     assert split(64, dtype=torch.float16) is None
     rows = [m for m in num_tokens if split(m) == 8]
     if not rows:
         raise ValueError(
-            "m31-router requires an M3.1 BF16 split-K 8 tuned row in [48, 120]"
+            "m31-router requires an M3.1 BF16 split-K 8 tuned row in [8, 120]"
         )
     if 89 in rows:
         _check_m31_rounding()

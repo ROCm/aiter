@@ -42,7 +42,7 @@ def router_split_k(m: int, n: int, k: int, dtype: str, otype: str) -> int | None
     substitute tuned kernels whose split reduction we reproduce.
     """
     if (
-        not 48 <= m <= 120
+        not 8 <= m <= 120
         or (n, k) != (ROUTER_EXPERTS, _K)
         or str(dtype) != str(torch.bfloat16)
         or str(otype) != str(torch.bfloat16)
@@ -124,7 +124,7 @@ def flydsl_moe_router_topk(
     topk_weights: torch.Tensor | None = None,
     topk_ids: torch.Tensor | None = None,
     group_counts: torch.Tensor | None = None,
-    prefetch: int = 8,
+    prefetch: int = 12,
     chains: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return float32 weights and int32 ids, both [M, topk].

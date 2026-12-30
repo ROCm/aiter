@@ -85,7 +85,7 @@ def build_moe_router_topk_module(
     need_renorm: bool = True,
     routed_scaling_factor: float = 1.0,
     has_bias: bool = True,
-    prefetch: int = 8,
+    prefetch: int = 12,
     with_counts: bool = False,
     chains: int = 2,
 ):
