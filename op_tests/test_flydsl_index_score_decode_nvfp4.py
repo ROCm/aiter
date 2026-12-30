@@ -392,6 +392,74 @@ def request_lens(batch, context, ragged):
     return (edge + rest.tolist())[: batch - 1] + [0]
 
 
+def check_score_plan_bitwise(dev="cuda"):
+    """The shared scorer plan (``index_topk_decode_score_plan``, ATOM's
+    ``ATOM_M3_DECODE_INDEX_SHARED_PLAN``): a call that writes the records
+    (``_pw``) and a later call that reads them (``_pr``) against the call
+    without a plan, bit for bit: the written plane, ids, table rows and
+    context lengths. Records too few for the scorer's grid are refused."""
+    import aiter.ops.flydsl.index_score_decode as op
+
+    cells = [
+        ([160000] * 8, 8, 4, (1, 1), 4096),
+        ([160000, 129, 1, 300000, 0], 8, 4, (1, 1), 4096),
+        (request_lens(16, 88000, False), 8, 4, None, 0),
+        (request_lens(5, 4000, True), 3, 5, (1, 1), 0),
+    ]
+    for lens, query_len, heads, emit, width in cells:
+        q, payload, scale, bt, seq_lens = make_inputs(lens, query_len, heads, dev)
+        if width:  # the graph's block table: max_model_len / 128 columns
+            wide = torch.zeros(len(lens), width, dtype=torch.int32, device=dev)
+            wide[:, : bt.shape[1]] = bt
+            bt = wide
+        rows = len(lens) * query_len
+        plan = op.index_topk_decode_score_plan(len(lens), bt.shape[1], dev)
+        outs = []
+        for kw in (
+            {},
+            {"score_plan": plan, "score_plan_write": True},
+            {"score_plan": plan},
+        ):
+            score = op.index_topk_decode_score_plane(heads, rows, bt.shape[1], dev)
+            score.fill_(float("nan"))
+            ids = torch.full((heads, rows, 16), -7, dtype=torch.int32, device=dev)
+            if emit:
+                kw = {
+                    **kw,
+                    "sparse_bt": torch.full(
+                        (rows * heads, 16 * emit[0]), -7, dtype=torch.int32, device=dev
+                    ),
+                    "sparse_ctx": torch.full(
+                        (rows * heads,), -7, dtype=torch.int32, device=dev
+                    ),
+                    "pages_per_block": emit[0],
+                    "block_page_stride": emit[1],
+                }
+            op.index_topk_decode_nvfp4(
+                q, payload, scale, score, bt, seq_lens, D**-0.5, query_len, ids,
+                1, 1, **kw,
+            )  # fmt: skip
+            outs.append(
+                [score.view(torch.int32).clone(), ids]
+                + [kw[k] for k in ("sparse_bt", "sparse_ctx") if k in kw]
+            )
+        for name, a, *rest in zip(("plane", "ids", "table", "ctx"), *outs):
+            for b in rest:
+                assert torch.equal(
+                    a, b
+                ), f"{name} differs, lens {lens[:4]}..x{len(lens)}"
+    try:
+        op.index_topk_decode_nvfp4(
+            q, payload, scale, score, bt, seq_lens, D**-0.5, query_len, ids, 1, 1,
+            score_plan=plan[:1],
+        )  # fmt: skip
+    except ValueError as e:
+        assert "score_plan" in str(e), e
+    else:
+        raise AssertionError("records too few for the grid were not refused")
+    aiter.logger.info("shared decode scorer plan: bit for bit the unplanned scorer")
+
+
 def main():
     if torch.cuda.is_available():
         check_refusals()
@@ -423,6 +491,7 @@ def main():
     )
     args = parser.parse_args()
     check_tuned_builds_bitwise()
+    check_score_plan_bitwise()
 
     # (batch, context, (query rows, heads), ragged, top-k, pins, emit, options)
     cells = [
