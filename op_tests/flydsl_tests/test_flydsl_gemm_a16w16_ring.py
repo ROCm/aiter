@@ -172,6 +172,10 @@ def test_flydsl_hgemm_ring_policy_and_tuned_dispatch(
     wt = shuffle_weight(w, layout=(16, 16)) if preshuffle else w
     out = flydsl_hgemm(x, wt, bpreshuffle=preshuffle, **config)
     assert torch.equal(out, ref)
+    # Packed from an odd element: flydsl_hgemm copies what the launcher would reject.
+    odd = [torch.cat((t.new_zeros(1), t.flatten()))[1:].view(t.shape) for t in (x, wt)]
+    assert all(t.data_ptr() % 16 for t in odd)
+    assert torch.equal(flydsl_hgemm(*odd, bpreshuffle=preshuffle, **config), ref)
     with pytest.raises(ValueError):
         flydsl_hgemm(
             x, wt, bias=torch.zeros(n, dtype=dtypes.bf16, device="cuda"), **config

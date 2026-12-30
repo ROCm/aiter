@@ -305,6 +305,45 @@ def test_ring_splitk_through_flydsl_hgemm(bpreshuffle):
     )
 
 
+def _odd(x):
+    """``x`` packed from an odd element: a base that is not 16-byte aligned."""
+    flat = torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)
+    flat[1:] = x.flatten()
+    return flat[1:].view(x.shape)
+
+
+def _wide_row(x):
+    """``x``, one row, cut from a buffer one column wider. ``contiguous()`` keeps the
+    buffer's row stride, which is not a multiple of 16 bytes."""
+    wide = torch.zeros(1, x.shape[1] + 1, dtype=x.dtype, device=x.device)
+    wide[:, :-1] = x
+    return wide[:, :-1]
+
+
+@_SKIP
+@pytest.mark.parametrize("bpreshuffle", [False, True])
+@pytest.mark.parametrize(
+    "m,view_x,view_w",
+    [(1, _wide_row, None), (1, _odd, None), (8, _odd, _odd), (8, None, _odd)],
+)
+def test_ring_splitk_misaligned_operands(m, view_x, view_w, bpreshuffle):
+    """``flydsl_hgemm`` copies operands that the launcher rejects."""
+    xs, w = _inputs(m)
+    x = torch.cat(xs, dim=-1)
+    cfg = ring_splitk_config(1, 10, 4)
+    cfg.pop("use_half_tile_interleaved")
+    wl = shuffle_weight(w, layout=(16, 16)) if bpreshuffle else w
+
+    def call(x, w):
+        return flydsl_hgemm(x, w, bpreshuffle=bpreshuffle, **cfg)
+
+    out = call(view_x(x) if view_x else x, view_w(wl) if view_w else wl)
+    torch.testing.assert_close(
+        out.float(), run_torch(xs, w).float(), atol=0.05, rtol=1e-2
+    )
+    assert torch.equal(out, call(x, wl))
+
+
 @_SKIP
 def test_ring_splitk_plain_graph_replay():
     """Through the workspace cache of ``flydsl_hgemm``: capture, then replay."""

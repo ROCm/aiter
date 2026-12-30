@@ -696,7 +696,7 @@ def flydsl_hgemm(
                 main_loop_unroll=policy in ("ht", "hti"),
             )
 
-    with torch.cuda.stream(launch_stream):
+    with torch.cuda.stream(stream):  # None: launch_stream is A's current one
         a = _packed_aligned(a, row_stride=True)
         b = _packed_aligned(b, row_stride=True)
         if bias is not None:

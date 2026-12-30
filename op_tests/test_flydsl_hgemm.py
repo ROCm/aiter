@@ -1576,15 +1576,18 @@ _FULL_TILE_CONFIG = {
 def _pinned_row(m, n, k, dtype, config):
     """The tuned table holds one FlyDSL row, ``config``'s, for this shape."""
     import aiter.tuned_gemm as tuned
+    from aiter.ops.opus._arch import _device_arch_and_cu
 
+    # gemm_a16w16_out looks up the live device's CU count, whatever CU_NUM says.
+    gfx, cu_num = _device_arch_and_cu(torch.cuda.current_device())
     name = flydsl_hgemm_kernel_name(
         dtype=dtype,
         out_dtype=dtype,
         has_bias=False,
-        target_gfx=get_gfx_runtime(),
+        target_gfx=gfx,
         config={"use_half_tile_interleaved": False, **config},
     )
-    key = (get_gfx_runtime(), get_cu_num(), m, n, k, False, str(dtype), str(dtype))
+    key = (gfx, cu_num, m, n, k, False, str(dtype), str(dtype))
     row = {"libtype": "flydsl", "solidx": 0, "splitK": 1, "kernelName": name}
     tuned.get_GEMM_A16W16_config.cache_clear()
     try:
@@ -1594,7 +1597,7 @@ def _pinned_row(m, n, k, dtype, config):
             return_value={(*key, False, False): row},
         ):
             selected = tuned.get_GEMM_A16W16_config(
-                m, n, k, False, str(dtype), str(dtype)
+                m, n, k, False, str(dtype), str(dtype), gfx=gfx, cu_num=cu_num
             )
             assert selected["kernelName"] == name, f"{selected} runs, not {name}"
             yield
