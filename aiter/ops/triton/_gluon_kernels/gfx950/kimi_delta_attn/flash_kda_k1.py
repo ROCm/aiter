@@ -11,6 +11,9 @@ from aiter.ops.triton._gluon_kernels.common.utils import (
     sigmoid_log2,
     sum_combine,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.kimi_delta_attn.flash_kda_k2 import (
+    _past_2gib,
+)
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.fast_launch import fast_launch
 
@@ -126,16 +129,15 @@ def _k1_half(
     L: gl.constexpr = a.type.layout
     o_r = gl.arange(0, C, layout=gl.SliceLayout(1, L))
     o_n = gl.arange(0, N, layout=gl.SliceLayout(0, L))
-    # The tile's first row in the 64-bit base: the workspaces pass 2^30 elements.
-    off = o_r[:, None] * K + k0 + o_n[None, :]
-    gl.amd.cdna4.buffer_store(a, ws_kd + tb, off, cache=CM)
-    gl.amd.cdna4.buffer_store(b, ws_qd + tb, off, cache=CM)
+    off = (tb + o_r[:, None].to(gl.int64) * K + k0 + o_n[None, :]).to(gl.int32)
+    gl.amd.cdna4.buffer_store(a, ws_kd, off, cache=CM)
+    gl.amd.cdna4.buffer_store(b, ws_qd, off, cache=CM)
     # perm32 row order: bits 2-3 of the index move to bits 3-4, bit 4 to bit 2.
     pr = (o_c & ~31) | (((o_c >> 2) & 3) << 3) | (((o_c >> 4) & 1) << 2) | (o_c & 3)
-    off_r = pr[:, None] * K + o_k[None, :]
+    off_r = (tb + pr[:, None].to(gl.int64) * K + o_k[None, :]).to(gl.int32)
     gl_ = s_gl.load(gl.SliceLayout(0, _BLK_H))[None, :]
     gl.amd.cdna4.buffer_store(
-        (ki * gl_).to(ws_kr.dtype.element_ty), ws_kr + tb, off_r, cache=CM
+        (ki * gl_).to(ws_kr.dtype.element_ty), ws_kr, off_r, cache=CM
     )
     return kp.to(gl.bfloat16), qp.to(gl.bfloat16), ki.to(gl.bfloat16)
 
@@ -244,6 +246,7 @@ def k1_prepare_gluon(
     CM_LOAD: gl.constexpr = ".cg",
     epoch=None,
     STRIDE_BETA: gl.constexpr = 0,
+    I64: gl.constexpr = False,
 ):
     """FlashKDA K1 on gfx950, for the Gluon K2 only: the inverse carries diag(beta),
     and the contraction indices of kd, qd, kr, inv and Mqk are in perm32 order.
@@ -269,6 +272,14 @@ def k1_prepare_gluon(
     base = bos * H + i_h
     ws_idx = i_h * TOTAL_TILES + g_tile
     tb = ws_idx * (C * K)
+    if I64:
+        # A tensor spans 2 GiB: the tile's first rows go into the 64-bit bases, and the
+        # int32 offsets count from there.
+        q, k, g_raw = q + base * K, k + base * K, g_raw + base * K
+        ws_kd, ws_qd, ws_kr = ws_kd + tb, ws_qd + tb, ws_kr + tb
+        ws_gt = ws_gt + ws_idx * K
+        ws_inv_mqk = ws_inv_mqk + ws_idx * (2 * C * C)
+        base, ws_idx, tb = base * 0, ws_idx * 0, tb * 0
     o_k_v = gl.arange(0, K, layout=_BLK1)
     o_i_r = gl.arange(0, C, layout=gl.SliceLayout(1, _MMA_B16))
     o_i_c = gl.arange(0, C, layout=gl.SliceLayout(0, _MMA_B16))
@@ -278,35 +289,33 @@ def k1_prepare_gluon(
     o_bt = gl.arange(0, C, layout=_BLK1)
     # beta's token stride: H when packed, else the projection it is sliced from.
     SB: gl.constexpr = H if STRIDE_BETA == 0 else STRIDE_BETA
-    # The tile's first row goes into the 64-bit base: beta can be a column of a projection
-    # past 2^30 elements, where the int32 offsets would reach the out-of-range sentinel and
-    # load 0.
-    beta_tile = beta_raw + (bos * SB + i_h)
+    b_base = bos * SB + i_h
+    if I64:  # beta can also be a column of a projection past 2 GiB
+        beta_raw, b_base = beta_raw + b_base, b_base * 0
     beta_raw_v = gl.amd.cdna4.buffer_load(
-        ptr=beta_tile,
-        offsets=gl.where(o_bt < actual_len, o_bt * SB, 1 << 30),
+        ptr=beta_raw,
+        offsets=gl.where(o_bt < actual_len, b_base.to(gl.int32) + o_bt * SB, 1 << 30),
     )
     o_ch = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_H))
     o_kh = gl.arange(0, KH, layout=gl.SliceLayout(0, _BLK_H))
-    # Likewise q, k and g: their offsets pass 2^30 elements once B * T * H * K does.
-    q_tile = q + base * K
-    k_tile = k + base * K
-    off_h = o_ch[:, None] * (H * K) + o_kh[None, :]
+    off_h = (base * K + o_ch[:, None].to(gl.int64) * (H * K) + o_kh[None, :]).to(
+        gl.int32
+    )
     off_h = gl.where((o_ch < actual_len)[:, None], off_h, 1 << 30)
     off_h = gl.max_contiguous(gl.multiple_of(off_h, [1, 8]), [1, 8])
-    q0 = gl.amd.cdna4.buffer_load(ptr=q_tile, offsets=off_h, cache=CM_LOAD)
-    k0 = gl.amd.cdna4.buffer_load(ptr=k_tile, offsets=off_h, cache=CM_LOAD)
-    q1 = gl.amd.cdna4.buffer_load(ptr=q_tile, offsets=off_h + KH, cache=CM_LOAD)
-    k1 = gl.amd.cdna4.buffer_load(ptr=k_tile, offsets=off_h + KH, cache=CM_LOAD)
+    q0 = gl.amd.cdna4.buffer_load(ptr=q, offsets=off_h, cache=CM_LOAD)
+    k0 = gl.amd.cdna4.buffer_load(ptr=k, offsets=off_h, cache=CM_LOAD)
+    q1 = gl.amd.cdna4.buffer_load(ptr=q, offsets=off_h + KH, cache=CM_LOAD)
+    k1 = gl.amd.cdna4.buffer_load(ptr=k, offsets=off_h + KH, cache=CM_LOAD)
 
     # One column per thread, so the gate's scan and row picks are in-thread.
     o_c_col = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_COL))
     o_k_col = gl.arange(0, K, layout=gl.SliceLayout(0, _BLK_COL))
     o_c_cl = gl.minimum(o_c_col, actual_len - 1)
-    g_off = o_c_cl[:, None] * (H * K) + o_k_col[None, :]
-    b_g = gl.amd.cdna4.buffer_load(
-        ptr=g_raw + base * K, offsets=g_off, cache=CM_LOAD
-    ).to(gl.float32)
+    g_off = (base * K).to(gl.int32) + o_c_cl[:, None] * (H * K) + o_k_col[None, :]
+    b_g = gl.amd.cdna4.buffer_load(ptr=g_raw, offsets=g_off, cache=CM_LOAD).to(
+        gl.float32
+    )
     # sigmoid(e^A * (g + bias)) with -log2(e) * e^A folded into one scalar.
     rate = gl.exp(gl.load(A_log + i_h).to(gl.float32)) * -_LOG2E
     if HAS_BIAS:
@@ -336,8 +345,8 @@ def k1_prepare_gluon(
     s_gp = gl.allocate_shared_memory(gl.float32, [K], _SH_VEC, b_gp_col)
     gl.amd.cdna4.buffer_store(
         gl.convert_layout(gl.exp2(b_g_last_col), _BLK1),
-        ws_gt + ws_idx * K,
-        o_k_v,
+        ws_gt,
+        (ws_idx * K).to(gl.int32) + o_k_v,
         cache=CM_WS,
     )
     q0f = q0.to(gl.float32)
@@ -406,14 +415,16 @@ def k1_prepare_gluon(
         s_qpiv.load(_A8_16), b_kinv_b, gl.zeros([C, C], gl.float32, _MMA_B16)
     )
     b_Mqk = gl.where(o_i_r[:, None] >= o_i_c[None, :], b_Mqk, 0.0)
-    inv_tile = ws_inv_mqk + ws_idx * (2 * C * C)
-    _store_cc_perm(b_Mqk.to(ws_inv_mqk.dtype.element_ty), inv_tile, C * C, CM_WS)
+    cc_base = (ws_idx * (2 * C * C)).to(gl.int32)
+    _store_cc_perm(
+        b_Mqk.to(ws_inv_mqk.dtype.element_ty), ws_inv_mqk, cc_base + C * C, CM_WS
+    )
 
     # (I - D)^-1 of D = -beta L with diag(beta) folded in, so K2 needs no beta.
     same = (o_i_r[:, None] // BC) == (o_i_c[None, :] // BC)
     b_x = _blockdiag_inv(b_L, same, BC)
     b_x = b_x * s_bt.load(gl.SliceLayout(0, _MMA_B16))[None, :]
-    _store_cc_perm(b_x.to(ws_inv_mqk.dtype.element_ty), inv_tile, 0, CM_WS)
+    _store_cc_perm(b_x.to(ws_inv_mqk.dtype.element_ty), ws_inv_mqk, cc_base, CM_WS)
 
 
 # The warp count is fixed by the layouts above.
@@ -487,6 +498,7 @@ def gluon_k1_prepare(
         CM_LOAD=CM_LOAD,
         epoch=epoch,
         STRIDE_BETA=stride_beta,
+        I64=_past_2gib(q, k, g_raw, beta_raw, ws_kd, ws_qd, ws_kr, ws_gt, ws_inv_mqk),
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
     )
