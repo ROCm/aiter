@@ -853,7 +853,6 @@ def _unrepeatable_stage1(launch):
     marked (`may_be_legacy_noise`) so the GPU differential may rerun it."""
     from aiter import QuantType
     from aiter.moev2.segments.asm import asm_stage1
-    from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
 
     if (
         launch.func is asm_stage1
@@ -863,12 +862,6 @@ def _unrepeatable_stage1(launch):
         # differs by up to 2.1 between clean runs (the int8 GEMM2 input by up to 29
         # steps), and some runs write garbage (1e32..2e38) into a few values.
         return "ASM stage 1 fmoe_stage1_bf16_pertoken{Int8,Fp8}_g1u1_*"
-    if launch.func is _flydsl_stage1_wrapper and str(
-        launch.keywords.get("kernelName", "")
-    ).startswith("flydsl_moe1_abf16_wint4"):
-        # gfx950, fp16 (40, 2048, 768, E128 top8), legacy alone: the output differs by
-        # up to 1.6 at a peak of 1.9 on every run; that case fails on the output.
-        return "FlyDSL stage 1 flydsl_moe1_abf16_wint4_*"
     return None
 
 
