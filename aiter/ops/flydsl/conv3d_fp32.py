@@ -51,12 +51,44 @@ def _config(arch, shape, co, stride, oh, ow, single):
     return nx, nk, 128, 16, False
 
 
+def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
+    """Return the strip tile and the number of lanes reducing input channels."""
+    # For RGB, a block shares a spatial strip across output channels.
+    if c == 3 and ow % 16 == 0 and co % 2 == 0:
+        return (16, 2, 64, 1, single), 1
+    # A full plane reuses each filter across a wider strip. Adjacent lanes
+    # can read contiguous filter channels together for channels-last weights.
+    # Bound the output channels for the smallest grid capacity below.
+    if (
+        not single
+        and sw == 1
+        and c % 32 == 0
+        and co % 8 == 0
+        and ow % 16 == 0
+        and co <= 65535 * 4
+    ):
+        wide = ow % 32 == 0
+        if arch == "gfx1201":
+            split = 32 if weight_last else (8 if wide else 16)
+            return (16, 8, 64, 32, True), split
+        if arch == "gfx1100" and wide and not weight_last:
+            return (16, 4, 32, 32, True), 32
+        if wide:
+            nx, nk = (16, 8) if weight_last else (32, 4)
+            return (nx, nk, 64, 32, arch != "gfx1150"), 32
+        return (16, 4, 64, 32, True), 32 if weight_last else 16
+    nx = 1 if c % 2 else min(8, ow & -ow)
+    unroll = single and sw == 1 and c % 2 == 0
+    nk = min(4 if unroll else 8, co & -co)
+    return (nx, nk, 64, 32, unroll), min(16, c & -c)
+
+
 @aot_factory("conv3d_fp32_gfx11")
 @functools.lru_cache(maxsize=128)
-def _launcher(device, shape, tile, channels_last, weight_last):
+def _launcher(device, shape, tile, channels_last, weight_last, split):
     from .kernels.conv.conv3d_fp32_gfx11 import build
 
-    return build(*shape, *tile, channels_last, weight_last)
+    return build(*shape, *tile, channels_last, weight_last, split)
 
 
 def _exact_shape(signature, arch, cu_num):
@@ -137,12 +169,9 @@ def conv3d_fp32(
 
     shape = (n, c, d, h, w, co, 3, 3, 3, st, sh, sw, causal_keyframe)
     if channels_last:
-        # Keep the NCDHW tuning table exclusive to its original layout.
-        nx = 1 if c % 2 else min(8, ow & -ow)
-        unroll = causal_keyframe and sw == 1 and c % 2 == 0
-        nk = min(4 if unroll else 8, co & -co)
-        tile = (nx, nk, 64, 32, unroll)
+        tile, split = _ndhwc_config(arch, c, co, ow, sw, causal_keyframe, weight_last)
     else:
+        split = 1
         tile = _config(arch, x.shape, co, stride, oh, ow, causal_keyframe)
     _, nk, threads, lane_limit, _ = tile
     if co > 65535 * nk * (threads // lane_limit):
@@ -156,7 +185,7 @@ def conv3d_fp32(
             y = x.new_empty((n, co, od, oh, ow))
         stream = torch.cuda.current_stream(x.device)
         _run_compiled(
-            _launcher.lazy(x.device, shape, tile, channels_last, weight_last),
+            _launcher.lazy(x.device, shape, tile, channels_last, weight_last, split),
             *(ptr_arg(t, fx.Float32) for t in (x, weight, bias, y)),
             stream,
         )

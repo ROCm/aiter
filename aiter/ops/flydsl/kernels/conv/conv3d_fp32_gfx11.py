@@ -28,6 +28,7 @@ def build(
     unroll_filter,
     channels_last=False,
     weight_last=False,
+    split=1,
 ):
     # For a causal keyframe all but the last time slice of the filter
     # multiply padding zeros, so skip them without materializing a copy.
@@ -51,12 +52,13 @@ def build(
     # spatial group instead of reducing the number of lanes per filter.
     # NDHWC assigns adjacent input channels to a power-of-two subgroup.
     # Every lane in a subgroup has the same spatial and output bounds.
-    split = min(16, c & -c) if channels_last else 1
+    assert 1 <= split <= lane_limit and split & (split - 1) == 0 and c % split == 0
     reductions = split.bit_length() - 1
     lanes = lane_limit // split
     if not (channels_last or unroll_filter):
         lanes = min(lanes, spatial & -spatial)
-    filter_rows = active * kh if unroll_filter else 1
+    # NDHWC unrolls one 3x3 plane at a time to limit register pressure.
+    filter_rows = (kh if channels_last else active * kh) if unroll_filter else 1
     # HIP requires grid.x * block.x < 2**32. On very large, poorly
     # divisible planes, use the whole block for spatial strips instead.
     if ((spatial + lanes - 1) // lanes) * threads >= 2**32:
@@ -64,12 +66,22 @@ def build(
     rows = threads // (lanes * split)
     blocks = (cout // nk + rows - 1) // rows
 
+    # For a one-wave block, visit adjacent temporal planes before
+    # advancing the output channels so they reuse the same filter.
+    time_first = channels_last and threads == 32
+    y_blocks, z_blocks = (batch * od, blocks) if time_first else (blocks, batch * od)
+
     @flyc.kernel
     def kernel(x: fx.Tensor, weight: fx.Tensor, bias: fx.Tensor, y: fx.Tensor):
         tid = fx.Int32(gpu.thread_id("x"))
         m = fx.Int32(gpu.block_id("x")) * lanes + (tid // split) % lanes
-        k = (fx.Int32(gpu.block_id("y")) * rows + tid // (lanes * split)) * nk
-        nt = fx.Int32(gpu.block_id("z"))
+        if fx.const_expr(time_first):
+            kb = fx.Int32(gpu.block_id("z"))
+            nt = fx.Int32(gpu.block_id("y"))
+        else:
+            kb = fx.Int32(gpu.block_id("y"))
+            nt = fx.Int32(gpu.block_id("z"))
+        k = (kb * rows + tid // (lanes * split)) * nk
         valid = k < cout
         if fx.const_expr(spatial % lanes != 0):
             valid = valid & (m < spatial)
@@ -89,7 +101,11 @@ def build(
             ):
                 result = list(acc)
                 for row in range_constexpr(filter_rows):
-                    if fx.const_expr(unroll_filter):
+                    if fx.const_expr(unroll_filter and channels_last and not single):
+                        ch = it // active
+                        t = it % active
+                        r = row
+                    elif fx.const_expr(unroll_filter):
                         ch = it
                         t = row // kh
                         r = row % kh
@@ -146,7 +162,7 @@ def build(
         offset = fx.Tensor(fx.make_view(bias, fx.make_layout(cout, 1)))
         out = fx.Tensor(fx.make_view(y, fx.make_layout(batch * cout * od * oh * ow, 1)))
         kernel(src, filt, offset, out).launch(
-            grid=((spatial + lanes - 1) // lanes, blocks, batch * od),
+            grid=((spatial + lanes - 1) // lanes, y_blocks, z_blocks),
             block=(threads, 1, 1),
             stream=stream,
         )
