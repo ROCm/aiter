@@ -2712,7 +2712,7 @@ namespace py = pybind11;
           py::arg("has_scales"),                         \
           py::arg("use_opus"),                           \
           py::arg("use_ps1_asm"),                        \
-          py::arg("gfx1250_b0"));                        \
+          py::arg("gfx1250_b0") = false);                \
     m.def("mla_reduce_v1_supports",                      \
           &mla_reduce_v1_supports,                       \
           "mla_reduce_v1_supports",                      \
@@ -2758,7 +2758,8 @@ namespace py = pybind11;
           py::arg("dtype_q_nope")        = std::nullopt, \
           py::arg("dtype_q_rope")        = std::nullopt, \
           py::arg("dtype_kv_nope")       = std::nullopt, \
-          py::arg("dtype_kv_rope")       = std::nullopt);
+          py::arg("dtype_kv_rope")       = std::nullopt, \
+          py::arg("gfx1250_b0")          = false);
 
 #define PA_METADATA_PYBIND                       \
     AITER_SET_STREAM_PYBIND;                     \

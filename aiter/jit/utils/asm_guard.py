@@ -34,8 +34,8 @@ def _probe_stepping_ok() -> bool:
         # Mirrors require_gfx1250_asm_or_throw() in csrc/include/aiter_hip_common.h,
         # which likewise only lets an undeterminable ARCH through.
         logger.warning(
-            "gfx1250 asm gate: could not read ASIC revision (%s); "
-            "treating device as unsupported (fail-closed).",
+            "gfx1250 stepping: could not read ASIC revision (%s); "
+            "taking the device for an A0 (fail-closed).",
             e,
         )
         return False

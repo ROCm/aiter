@@ -1422,6 +1422,7 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
                                   const AiterDtype kv_rope_dtype,
                                   const bool is_cp_round_robin,
                                   const MlaVersion mla_version,
+                                  const bool gfx1250_b0,
                                   aiter_tensor_t& work_metadata_ptrs,
                                   aiter_tensor_t& work_info_set,
                                   aiter_tensor_t& work_indptr,
@@ -1465,7 +1466,7 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
 
     const MlaDecodeHeadPlan head_plan = mla_decode_head_plan_v1_2(
         arch_id, num_heads, max_seqlen_qo, q_dtype, kv_dtype, page_size,
-        {enable_experimental, flydsl_ps1, !is_gfx1250_a0()});
+        {enable_experimental, flydsl_ps1, gfx1250_b0});
     const bool natively_supported = head_plan.natively_supported;
 
     qk_batch_ratio = head_plan.qk_batch_ratio;

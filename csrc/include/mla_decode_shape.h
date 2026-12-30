@@ -27,7 +27,10 @@ struct MlaPlannerFlags
 {
     bool enable_experimental;
     bool flydsl_ps1;
-    bool gfx1250_b0; // !is_gfx1250_a0(): false on an MI450 A0, whichever arch it reports
+    // False on an MI450 A0, whichever arch it reports. is_gfx1250_a0() in
+    // aiter/jit/utils/asm_guard.py answers it once per process, for the host's plan and for the
+    // planner on the device: both have to cut a query alike.
+    bool gfx1250_b0;
 };
 
 struct MlaDecodeHeadPlan

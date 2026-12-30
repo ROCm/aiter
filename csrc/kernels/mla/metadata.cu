@@ -66,7 +66,8 @@ void get_mla_metadata_v1(
     const std::optional<int64_t>      dtype_q_nope,
     const std::optional<int64_t>      dtype_q_rope,
     const std::optional<int64_t>      dtype_kv_nope,
-    const std::optional<int64_t>      dtype_kv_rope)
+    const std::optional<int64_t>      dtype_kv_rope,
+    const bool                        gfx1250_b0)
 {
     const HipDeviceGuard device_guard(seqlens_kv_indptr.device_id);
 
@@ -120,6 +121,7 @@ void get_mla_metadata_v1(
             kv_rope_dtype,
             is_cp_round_robin,
             mla_version_enum,
+            gfx1250_b0,
             work_metadata_ptrs,
             work_info_set,
             work_indptr,

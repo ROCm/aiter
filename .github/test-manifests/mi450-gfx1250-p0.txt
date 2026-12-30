@@ -1,4 +1,4 @@
-# MI450/gfx1250 P0 operator selectors: 46 nodes.
+# MI450/gfx1250 P0 operator selectors: 48 nodes.
 #
 # Selected by the AITER team against ROCm/aiter main @ 1834ee16974f and
 # collected on gfx1250 hardware. The routing
@@ -14,13 +14,17 @@ op_tests/test_asm_guard.py::test_gate_follows_detected_stepping 1
 
 # gfx1250 A0 runs the persistent FlyDSL MLA PS1 kernel through JIT (#7781).
 op_tests/test_mla_flydsl.py::test_mla_flydsl 1
-# Same kernel, and the BF16 one, with a causal query cut into several qo tiles: 32
-# and 64 heads on one rank, 64 heads under round-robin CP. On an A0 they check that
-# no such query is routed to the kernel.
-op_tests/test_mla_flydsl.py::test_ps1_tiled_causal_query 1
-op_tests/test_mla_flydsl.py::test_ps1_tiled_causal_query_bf16 1
+# Same kernel, and the BF16 one, with a query cut into several qo tiles: 32 and 64
+# heads on one rank, causal and not, 64 heads under round-robin CP. On an A0 they
+# check that no such query is routed to the kernel.
+op_tests/test_mla_flydsl.py::test_ps1_tiled_query 1
+op_tests/test_mla_flydsl.py::test_ps1_tiled_query_bf16 1
 op_tests/test_mla_flydsl.py::test_ps1_cp_tiled_query 1
 op_tests/test_mla_flydsl.py::test_ps1_cp_tiled_query_bf16 1
+# The planner on the device folds such a query as the host does, for both steppings.
+op_tests/test_mla_shape_support.py::test_planner_folds_a_tiled_query_as_the_host_does 1
+# The launcher of the PS1 code objects refuses a tensor on another device.
+op_tests/test_mla_shape_support.py::test_ps1_asm_refuses_a_tensor_off_the_query_device 1
 
 # gfx1250 code-object registry/assets, bounded numerical loading, and dispatch.
 # Do not select test_gfx1250_co_kernel_matches_torch at function scope: it

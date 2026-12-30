@@ -32,10 +32,11 @@ def _require_runtime(condition, message):
         raise RuntimeError(message)
 
 
-def _require_layout(name, tensor, dtype, shape=None):
+def _require_layout(name, tensor, dtype, shape=None, device=None):
     """Check the dtype, shape and contiguity a kernel argument must satisfy.
 
-    ``shape`` entries may be ``None`` to leave a dimension free.
+    ``shape`` entries may be ``None`` to leave a dimension free. ``device``, where
+    given, is the device the tensor must be on: the kernel gets its bare address.
     """
     _require(tensor.dtype == dtype, f"{name}: expected {dtype}, got {tensor.dtype}")
     if shape is not None:
@@ -45,6 +46,11 @@ def _require_layout(name, tensor, dtype, shape=None):
         )
         _require(ok, f"{name}: expected shape {list(shape)}, got {list(actual)}")
     _require(tensor.is_contiguous(), f"{name}: expected a contiguous tensor")
+    if device is not None:
+        _require(
+            tensor.device == device,
+            f"{name}: expected a tensor on {device}, got {tensor.device}",
+        )
 
 
 @functools.cache
@@ -89,25 +95,26 @@ def _validate_pagesize1_inputs(
     )
     _require(max_seqlen_q >= 1, f"max_seqlen_q: expected >= 1, got {max_seqlen_q}")
     tiled_query = _query_is_tiled(num_q_heads, max_seqlen_q)
-    _require_layout("q", q, qkv_dtype, (total_q, num_q_heads, 576))
-    _require_layout("kv_buffer", kv_buffer, qkv_dtype, (None, 1, 1, 576))
-    _require_layout("split_data", split_data, torch.float32, (None, num_q_heads, 512))
-    _require_layout(
-        "split_lse", split_lse, torch.float32, (split_data.size(0), num_q_heads)
-    )
-    _require_layout(
-        "final_output", final_output, torch.bfloat16, (total_q, num_q_heads, 512)
-    )
-    _require_layout("kv_page_indices", kv_page_indices, torch.int32)
-    _require_layout("work_indptr", work_indptr, torch.int32)
-    _require_layout("work_info", work_info, torch.int32, (None, 8))
+    # The kernel gets bare addresses, so every tensor must be on the query's device.
+    require = functools.partial(_require_layout, device=q.device)
+    require("q", q, qkv_dtype, (total_q, num_q_heads, 576))
+    require("kv_buffer", kv_buffer, qkv_dtype, (None, 1, 1, 576))
+    require("split_data", split_data, torch.float32, (None, num_q_heads, 512))
+    require("split_lse", split_lse, torch.float32, (split_data.size(0), num_q_heads))
+    require("final_output", final_output, torch.bfloat16, (total_q, num_q_heads, 512))
+    require("kv_page_indices", kv_page_indices, torch.int32)
+    require("work_indptr", work_indptr, torch.int32)
+    require("work_info", work_info, torch.int32, (None, 8))
     if qkv_dtype == torch.float8_e4m3fn:
         for name, scale in (("q_scale", q_scale), ("kv_scale", kv_scale)):
-            _require(scale is not None, f"{name}: expected a float32 scalar tensor")
+            _require(
+                scale is not None and scale.device == q.device,
+                f"{name}: expected a float32 scalar tensor on {q.device}",
+            )
     # Only the work items the planner left un-split write here; the ones it did
     # split are the reduce's job. None means the caller wants no LSE at all.
     if final_lse is not None:
-        _require_layout("final_lse", final_lse, torch.float32, (total_q, num_q_heads))
+        require("final_lse", final_lse, torch.float32, (total_q, num_q_heads))
 
     properties = torch.cuda.get_device_properties(q.device)
     lds_size = getattr(properties, "shared_memory_per_multiprocessor", None)
@@ -188,9 +195,10 @@ def _run_pagesize1(
             qo_indptr is not None and kv_indptr is not None and g_kv_indptr is not None,
             "round-robin CP needs qo_indptr, kv_indptr and g_kv_indptr",
         )
-        _require_layout("qo_indptr", qo_indptr, torch.int32, (None,))
-        _require_layout("kv_indptr", kv_indptr, torch.int32, (qo_indptr.numel(),))
-        _require_layout("g_kv_indptr", g_kv_indptr, torch.int32, (qo_indptr.numel(),))
+        _require_layout("qo_indptr", qo_indptr, torch.int32, (None,), q.device)
+        entries = (qo_indptr.numel(),)
+        _require_layout("kv_indptr", kv_indptr, torch.int32, entries, q.device)
+        _require_layout("g_kv_indptr", g_kv_indptr, torch.int32, entries, q.device)
     # A causal query cut into several qo tiles masks each row from the request's
     # last row, which the kernel reads from qo_indptr.
     tiled_causal = causal and tiled_query
@@ -199,7 +207,7 @@ def _run_pagesize1(
             qo_indptr is not None,
             f"causal {num_q_heads}-head decode at max_seqlen_q={max_seqlen_q} needs qo_indptr",
         )
-        _require_layout("qo_indptr", qo_indptr, torch.int32, (None,))
+        _require_layout("qo_indptr", qo_indptr, torch.int32, (None,), q.device)
     if stream is None:
         stream = torch.cuda.current_stream(q.device)
     buffers = (

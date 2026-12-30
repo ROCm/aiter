@@ -873,8 +873,9 @@ def _a0_keeps_off_ps1(dtype, *shapes):
     return True
 
 
-def _test_ps1_tiled_causal(dtype):
-    """Causal queries cut into several multi-row qo tiles, lengths mixed in a batch.
+def _test_ps1_tiled(dtype):
+    """Queries cut into several multi-row qo tiles, lengths mixed in a batch, with the
+    causal mask and without it (a draft block): the two are kernels of their own.
 
     The planner cuts each request by its own length: 64 heads take 4, 3 and 1
     tokens as tiles of 2 + 2, 2 + 1 and 1 rows, 32 heads take 5 and 4 tokens as
@@ -887,7 +888,8 @@ def _test_ps1_tiled_causal(dtype):
     if _a0_keeps_off_ps1(dtype, (64, 4), (32, 5)):
         return
 
-    for (nhead, q_lens), (seq_lens, sharpness) in itertools.product(
+    for causal, (nhead, q_lens), (seq_lens, sharpness) in itertools.product(
+        (True, False),
         ((64, [4, 3, 1, 4, 2]), (32, [5, 4, 1, 5, 3])),
         (([16, 40, 17, 66, 4], 1), ([4096, 40], 4)),
     ):
@@ -897,17 +899,17 @@ def _test_ps1_tiled_causal(dtype):
         case = _build_logical_case(
             seq_lens, max(q_lens), nhead, "poc", dtype, q_lens=q_lens
         )
-        _add_ps1_layout(case)
-        name = f"ps1 {dtype} nhead={nhead} q_lens={q_lens} kv={seq_lens}"
+        _add_ps1_layout(case, causal=causal)
+        name = f"ps1 {dtype} {causal=} {nhead=} {q_lens=} kv={seq_lens}"
         if max(seq_lens) > 128:
             work_info = case["work_info_set"][: case["num_works"]]
             item_kv = int((work_info[:, 5] - work_info[:, 4]).max())
             assert item_kv > 2 * PS1_KV_TILE_TOKENS, f"{name}: {item_kv} tokens an item"
         reference, reference_lse = _torch_reference(
-            case, softmax_scale, return_lse=True
+            case, softmax_scale, causal=causal, return_lse=True
         )
         output = _decode_output(case)
-        lse = _run_ps1(case, softmax_scale, output, return_lse=True)
+        lse = _run_ps1(case, softmax_scale, output, causal=causal, return_lse=True)
         _check_output(name, reference, output)
         _check_lse(name, reference_lse, lse)
 
@@ -1370,14 +1372,14 @@ def test_mla_flydsl_bf16(
     )
 
 
-def test_ps1_tiled_causal_query():
+def test_ps1_tiled_query():
     _require_gfx()
-    _test_ps1_tiled_causal("fp8")
+    _test_ps1_tiled("fp8")
 
 
-def test_ps1_tiled_causal_query_bf16():
+def test_ps1_tiled_query_bf16():
     _require_gfx()
-    _test_ps1_tiled_causal("bf16")
+    _test_ps1_tiled("bf16")
 
 
 def test_ps1_asm_matches_flydsl(

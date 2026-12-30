@@ -355,13 +355,10 @@ def test_flydsl_ps1_routes_only_what_its_launcher_takes(monkeypatch, gfx1250_b0)
             wave_layout(n, longest + 1)
 
 
-@pytest.mark.parametrize(
-    "heads,qlen,tiled", [(64, 4, True), (32, 8, True), (64, 2, False), (96, 4, False)]
-)
-def test_flydsl_ps1_tiled_causal_query_needs_qo_indptr(monkeypatch, heads, qlen, tiled):
-    # A causal query cut into several multi-row qo tiles masks each row from the
-    # request's last row: the launcher hands the kernel qo_indptr, and raises
-    # without it instead of launching. Nothing runs here.
+def _ps1_launcher(monkeypatch, heads, qlen, bs=2, dtype="bf16"):
+    # A FlyDSL PS1 launcher on CPU tensors, up to the launch: nothing runs. Each call
+    # that gets there adds its kernel arguments to the list returned with it. The
+    # device is spelled out because other test files change the default.
     from aiter.ops.flydsl import mla_kernels
 
     launched = []
@@ -375,22 +372,37 @@ def test_flydsl_ps1_tiled_causal_query_needs_qo_indptr(monkeypatch, heads, qlen,
         "get_device_properties",
         lambda device: SimpleNamespace(shared_memory_per_multiprocessor=1 << 16),
     )
-    bs, bf16, i32 = 2, torch.bfloat16, torch.int32
+    bf16, i32 = torch.bfloat16, torch.int32
+    zeros = functools.partial(torch.zeros, device="cpu")
+    qkv, scales = bf16, {}
+    if dtype == "fp8":
+        qkv, scales = torch.float8_e4m3fn, {"q_scale": zeros(1), "kv_scale": zeros(1)}
     run = functools.partial(
-        mla_kernels.flydsl_mla_pagesize1_bf16_bf16,
-        torch.zeros(1, heads, 512),  # split_data
-        torch.zeros(1, heads),  # split_lse
-        torch.zeros(bs * qlen, heads, 512, dtype=bf16),  # final_output
-        torch.zeros(bs * qlen, heads, 576, dtype=bf16),  # q
-        torch.zeros(4, 1, 1, 576, dtype=bf16),  # kv_buffer
-        torch.zeros(4, dtype=i32),  # kv_page_indices
-        torch.zeros(3, dtype=i32),  # work_indptr
-        torch.zeros(2, 8, dtype=i32),  # work_info
+        getattr(mla_kernels, f"flydsl_mla_pagesize1_{dtype}_{dtype}"),
+        zeros(1, heads, 512),  # split_data
+        zeros(1, heads),  # split_lse
+        zeros(bs * qlen, heads, 512, dtype=bf16),  # final_output
+        zeros(bs * qlen, heads, 576, dtype=qkv),  # q
+        zeros(4, 1, 1, 576, dtype=qkv),  # kv_buffer
+        zeros(4, dtype=i32),  # kv_page_indices
+        zeros(3, dtype=i32),  # work_indptr
+        zeros(2, 8, dtype=i32),  # work_info
         1.0,  # softmax_scale
         max_seqlen_q=qlen,
         stream=object(),
+        **scales,
     )
-    qo_indptr = torch.arange(bs + 1, dtype=i32) * qlen
+    return run, launched, torch.arange(bs + 1, dtype=i32, device="cpu") * qlen
+
+
+@pytest.mark.parametrize(
+    "heads,qlen,tiled", [(64, 4, True), (32, 8, True), (64, 2, False), (96, 4, False)]
+)
+def test_flydsl_ps1_tiled_causal_query_needs_qo_indptr(monkeypatch, heads, qlen, tiled):
+    # A causal query cut into several multi-row qo tiles masks each row from the
+    # request's last row: the launcher hands the kernel qo_indptr, and raises
+    # without it instead of launching.
+    run, launched, qo_indptr = _ps1_launcher(monkeypatch, heads, qlen)
     run(causal=True, qo_indptr=qo_indptr)
     assert any(arg is qo_indptr for arg in launched.pop()) is tiled
     run(causal=False)
@@ -402,6 +414,93 @@ def test_flydsl_ps1_tiled_causal_query_needs_qo_indptr(monkeypatch, heads, qlen,
     else:
         run(causal=True)
         assert launched.pop()
+
+
+@pytest.mark.parametrize(
+    "dtype,ranks,count",
+    [("fp8", 1, 11), ("fp8", 2, 13), ("bf16", 1, 9), ("bf16", 2, 11)],
+)
+def test_flydsl_ps1_refuses_a_tensor_off_the_query_device(
+    monkeypatch, dtype, ranks, count
+):
+    # The kernel gets bare addresses: each tensor it is given must be on q's device.
+    run, launched, indptr = _ps1_launcher(monkeypatch, 64, 4, dtype=dtype)
+    call = dict(inspect.signature(run.func).bind(*run.args, **run.keywords).arguments)
+    for name in ("qo_indptr", "kv_indptr", "g_kv_indptr"):
+        call[name] = indptr.clone()
+    call["final_lse"] = torch.zeros(8, 64, device="cpu")
+    call |= {"causal": True, "cp_world_size": ranks}
+    run.func(**call)
+    given = [id(arg) for arg in launched.pop() if isinstance(arg, torch.Tensor)]
+    names = [name for name, arg in call.items() if name != "q" and id(arg) in given]
+    assert len(names) == count, names
+    for name in names:
+        with pytest.raises(ValueError, match=f"^{name}: expected a .*tensor on cpu"):
+            run.func(**{**call, name: call[name].to("meta")})
+    assert not launched
+
+
+@requires_gpu
+def test_ps1_asm_refuses_a_tensor_off_the_query_device():
+    # The other launcher of the kernel, for its code objects. There is none for 64
+    # heads: a call that gets past the checks raises there, and nothing is launched.
+    if attention._mla_resolve_arch(None) not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("the launcher is for gfx1250")
+    zeros = functools.partial(torch.zeros, device="cuda")
+    fp8, bf16, i32 = torch.float8_e4m3fn, torch.bfloat16, torch.int32
+    tensors = {
+        "split_data": zeros(1, 64, 512),
+        "split_lse": zeros(1, 64),
+        "final_output": zeros(2, 64, 512, dtype=bf16),
+        "final_lse": zeros(2, 64),
+        "kv_buffer": zeros(4, 1, 1, 576, dtype=fp8),
+        "kv_page_indices": zeros(4, dtype=i32),
+        "work_indptr": zeros(3, dtype=i32),
+        "work_info_set": zeros(2, 8, dtype=i32),
+        "q_scale": zeros(1),
+        "kv_scale": zeros(1),
+        "qo_indptr": zeros(3, dtype=i32),
+        "kv_indptr": zeros(3, dtype=i32),
+        "g_kv_indptr": zeros(3, dtype=i32),
+    }
+    run = functools.partial(
+        aiter.mla_ps1_fp8_asm_fwd,
+        q=zeros(2, 64, 576, dtype=fp8),
+        softmax_scale=1.0,
+        max_seqlen_q=1,
+        causal=True,
+        cp_world_size=2,
+    )
+    with pytest.raises(RuntimeError, match="no mla_ps1 code object"):
+        run(**tensors)
+    for name, tensor in tensors.items():
+        with pytest.raises(RuntimeError, match=f": {name} must be on the query's dev"):
+            run(**{**tensors, name: tensor.cpu()})
+
+
+def test_planner_gets_the_stepping_of_the_host(monkeypatch, gfx1250_b0):
+    # A planner that looked for the stepping itself could cut a query for other heads
+    # than mla_decode_fwd reads the plan with, on a node that has both steppings.
+    planned_for_b0 = []
+    monkeypatch.setattr(
+        attention,
+        "_get_mla_metadata_v1_impl",
+        lambda *args, **kwargs: planned_for_b0.append(kwargs["gfx1250_b0"]),
+    )
+    for is_b0 in (True, False):
+        gfx1250_b0(is_b0)
+        aiter.get_mla_metadata_v1(*(None,) * 12)
+    assert planned_for_b0 == [True, False]
+
+
+def test_head_plan_without_a_stepping_is_the_a0_one():
+    # A call from before the argument, 64 heads x 4 tokens on FlyDSL PS1.
+    fp8 = attention._aiter_dtype_ids["fp8"]
+    old_call = (1, 64, 4, 4, fp8, fp8, True, False, "gfx1250", 0, 1, 512, 1, 1)
+    old_call += (False, True, False, False)
+    plan = attention.get_mla_decode_head_plan_v1
+    assert plan(*old_call) == plan(*old_call, False)
+    assert plan(*old_call) != plan(*old_call, True)
 
 
 def test_decode_num_heads(monkeypatch, gfx1250_b0):
@@ -462,8 +561,14 @@ def test_decode_num_heads(monkeypatch, gfx1250_b0):
         assert h >= n and s.supported is not False, (n, q, h, s.reasons)
         assert h == n or h in MLA_DECODE_KERNEL_HEAD_COUNTS, (n, q, h)
 
-    # HK (gfx950, experimental) ignores q/kv scales: never counted.
+    # The limit of 128 head-rows is FlyDSL PS1's: gfx950 keeps 64 heads x 4 tokens.
+    monkeypatch.delenv("AITER_MLA_DECODE_PS1_TILED_Q")
     fp8 = torch.float8_e4m3fn
+    if _asm_status("gfx950", 16, 1, False) is not MlaAsmStatus.ARCH_NOT_BUILT:
+        asm = {"arch": "gfx950", "enable_experimental": False}
+        assert get_mla_decode_num_heads(64, 4, fp8, fp8, **asm) == 64
+
+    # HK (gfx950, experimental) ignores q/kv scales: never counted.
     hk = {"arch": "gfx950", "enable_experimental": True}
     s = get_mla_decode_shape_support(128, 1, fp8, fp8, **hk)
     assert (s.backend, s.supported) == (MlaBackend.HK, None), s.reasons
@@ -476,9 +581,9 @@ def test_decode_num_heads(monkeypatch, gfx1250_b0):
     try:
         s = get_mla_decode_shape_support(16, 1, fp8, fp8, cp_round_robin=True, **opus)
         assert (s.backend, s.supported) == (MlaBackend.OPUS, None), s.reasons
-        assert (
-            get_mla_decode_num_heads(16, 1, fp8, fp8, cp_round_robin=True, **opus) == 16
-        )
+        for n, q in ((16, 1), (64, 4)):
+            h = get_mla_decode_num_heads(n, q, fp8, fp8, cp_round_robin=True, **opus)
+            assert h == n, (q, h)
         for dtype, rr in ((fp8, False), (bf16, True)):
             h = get_mla_decode_num_heads(16, 1, dtype, dtype, cp_round_robin=rr, **opus)
             assert h is None or h > 16, (dtype, rr, h)
@@ -701,6 +806,26 @@ def test_planner_fold_agreement():
             continue
         n_bid, _, _ = _run_planner(1, msq, n, _dtype(d), _dtype(d))
         assert n_bid == s.fold_factor * s.seqlen_fold, (n, msq, d, n_bid)
+
+
+@requires_gpu
+def test_planner_folds_a_tiled_query_as_the_host_does(monkeypatch, gfx1250_b0):
+    """For both answers of is_gfx1250_a0(): unfolded, in several qo tiles, on a
+    gfx1250 B0, and in batches of 16 heads on an A0."""
+    monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", "1")
+    arch = attention._mla_resolve_arch(None)
+    if arch not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("only gfx1250 plans by its stepping")
+    for is_b0, (n, msq), d in itertools.product(
+        (True, False), ((64, 4), (32, 8)), ("fp8", "bf16")
+    ):
+        gfx1250_b0(is_b0)
+        case = (is_b0, n, msq, d)
+        s = get_mla_decode_shape_support(n, msq, _dtype(d), _dtype(d))
+        unfolded = is_b0 and arch == "gfx1250"
+        assert s.fold_factor == (1 if unfolded else n // 16), case
+        n_bid, _, _ = _run_planner(1, msq, n, _dtype(d), _dtype(d))
+        assert n_bid == s.fold_factor, (case, n_bid)
 
 
 def _run_decode(n, msq, d, lse, bs=2, persistent=True, v_head_dim=KV_LORA_RANK):

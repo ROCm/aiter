@@ -3670,7 +3670,7 @@ def get_mla_decode_head_plan_v1(
     has_scales: bool,
     use_opus: bool,
     use_ps1_asm: bool,
-    gfx1250_b0: bool,
+    gfx1250_b0: bool = False,
 ) -> tuple[str, bool, bool, int, int, bool, int, int, int, int, bool, int]: ...
 
 
@@ -3768,7 +3768,7 @@ def _mla_shape_dtype(dtype: torch.dtype) -> tuple[int, str]:
 def _mla_cpp_gpu_arch(device_index: int) -> str:
     bf16 = _aiter_dtype_ids["bf16"]
     plan = get_mla_decode_head_plan_v1(
-        1, 16, 1, 1, bf16, bf16, True, False, "", 0, 0, 512, 1, 1, *(False,) * 5
+        1, 16, 1, 1, bf16, bf16, True, False, "", 0, 0, 512, 1, 1, *(False,) * 4
     )
     if plan[0] == "gfx1250-strict":
         _os.environ.setdefault("AITER_MLA_DECODE_PS1_FLYDSL", "1")
@@ -4418,11 +4418,11 @@ def get_mla_decode_num_heads(
 
     "Runs" is the shape rules' answer with their limits (MlaDecodeShapeSupport);
     nothing is launched. Narrower counts some arches accept (gfx950 fp8: 8 and
-    12 heads) are not tried, and fewer heads are not always faster: on gfx1250,
-    32 or 64 heads with a query of more than 128 head-rows (64 x 4 tokens) can
-    lose to 96 heads at small batches or short KV. Such a query runs, but counts
-    here only with AITER_MLA_DECODE_PS1_TILED_Q=1. That switch is temporary:
-    remove it once 64 heads is no slower than 96 at batch 8 to 64.
+    12 heads) are not tried, and fewer heads are not always faster: on a gfx1250
+    B0, 32 or 64 heads with a query of more than 128 head-rows (64 x 4 tokens)
+    can lose to 96 heads at small batches or short KV. Such a query runs, up to 8
+    tokens, but counts here only with AITER_MLA_DECODE_PS1_TILED_Q=1. That switch
+    is temporary: remove it once 64 heads is no slower than 96 at batch 8 to 64.
     """
     tiled_query = env_flag_atoi("AITER_MLA_DECODE_PS1_TILED_Q")
     for heads in sorted(
@@ -4649,10 +4649,11 @@ def _mla_legacy_max_qo_tiles_per_batch(
         )
         or (
             # The planner's FlyDSL PS1 gate at one token; it tests max_seqlen_qo
-            # rather than the sparse-collapsed length. The planner also leaves 32
-            # and 64 heads unfolded up to 8 tokens. Dense sizing reads that from
-            # the plan; sparse sizing keeps the larger 16-head estimate, which
-            # holds a dense plan of the same step too.
+            # rather than the sparse-collapsed length. The planner also leaves
+            # longer queries of 32 and 64 heads unfolded, up to 128 head-rows on an
+            # A0 and up to 8 tokens on a B0. Dense sizing reads that from the plan;
+            # sparse sizing keeps the larger 16-head estimate, which holds a dense
+            # plan of the same step too.
             get_gfx() in ("gfx1250", "gfx1250-strict")
             and env_flag_atoi("AITER_MLA_DECODE_PS1_FLYDSL")
             and q_dtype == dtypes.fp8
@@ -4920,6 +4921,7 @@ def _get_mla_metadata_v1_impl(
     dtype_q_rope: int | None = None,
     dtype_kv_nope: int | None = None,
     dtype_kv_rope: int | None = None,
+    gfx1250_b0: bool = False,
 ) -> None:
     """Compiled binding for ``get_mla_metadata_v1`` (bound via ``fc_name``).
 
@@ -4949,6 +4951,8 @@ def _get_mla_metadata_v1_impl(
         mla_version: MLA kernel version (default V32).
         dtype_q_nope / dtype_kv_nope: Q/KV NoPE dtypes. None -> bf16 (C++ default).
         dtype_q_rope / dtype_kv_rope: Q/KV RoPE dtypes. None -> the matching NoPE dtype.
+        gfx1250_b0: False plans as on an MI450 A0. Pass what get_mla_decode_head_plan_v1
+            got: the decode reads the plan by the host's head count (default False).
 
     Outputs (written into the buffers above):
         [0] work_metadata_ptrs  (2)             Two 64-bit pointers to the 1st elements of
@@ -5057,6 +5061,7 @@ def get_mla_metadata_v1(
         dtype_q_rope=_dtype_id(dtype_q_rope),
         dtype_kv_nope=_dtype_id(dtype_kv_nope),
         dtype_kv_rope=_dtype_id(dtype_kv_rope),
+        gfx1250_b0=not is_gfx1250_a0(),
     )
 
 
