@@ -313,7 +313,6 @@ def compile_gdn_fused_prefill(
         v_st: fx.Int32,
         g_st: fx.Int32,
         b_st: fx.Int32,
-        T_total: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         # Wave index as a scalar so per-wave selects and addresses stay in SGPRs.
@@ -339,7 +338,9 @@ def compile_gdn_fused_prefill(
         slot_in = fx.Int32(idx_t[i_n])
         NT = (slot_in < 0).select(fx.Int32(0), NT)
         slot = (slot_in < 0).select(fx.Int32(0), slot_in)
-        last_tok = (T_total - 1 < 0).select(fx.Int32(0), T_total - 1)
+        # Rows past the sequence's end read its own last token. Their factors are zero,
+        # but NaN times zero is NaN, so the next sequence's rows must not be read.
+        last_tok = (eos > 0).select(eos - 1, fx.Int32(0))
 
         # Buffer resources over each workgroup's slice. Accesses take a 32-bit
         # byte offset from the 64-bit base; the wrapper keeps every offset
@@ -347,7 +348,7 @@ def compile_gdn_fused_prefill(
         # belong to the next sequence, and the hardware drops those stores.
         # Every other view keeps the default 0xFFFFFFFF size (no effective
         # check) because its accesses are in range by construction: q/k/v/g/
-        # beta token indices are clamped to the batch's last token (rows past
+        # beta token indices are clamped to the sequence's last token (rows past
         # eos are masked, not skipped), and pool/track offsets stay within the
         # [BV, K] slice.
         def _view(tensor, base, records=None):
@@ -839,7 +840,6 @@ def compile_gdn_fused_prefill(
         v_st: fx.Int32,
         g_st: fx.Int32,
         b_st: fx.Int32,
-        T_total: fx.Int32,
         grid_y: fx.Int32,
         stream: fx.Stream,
     ):
@@ -861,7 +861,6 @@ def compile_gdn_fused_prefill(
             v_st,
             g_st,
             b_st,
-            T_total,
         ).launch(grid=(VD // BV, grid_y, 1), block=(BLOCK, 1, 1), stream=stream)
 
     return launch

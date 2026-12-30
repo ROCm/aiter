@@ -285,7 +285,6 @@ def gdn_fused_prefill_fwd(
         v.stride(1),
         g.stride(1),
         beta.stride(1),
-        T,
         N * H,
         stream,
     )

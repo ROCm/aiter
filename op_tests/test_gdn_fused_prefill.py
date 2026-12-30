@@ -8,7 +8,8 @@ one packed projection (the layout serving stacks pass) and compares the
 output, the updated pool slots and the tracked chunk-boundary states against
 an fp32 token-by-token recurrence. Rows with has_initial_state False start from
 zero whatever their slot holds. Padding rows (slot -1) must write no pool slot
-or track row, and slots outside the batch must stay untouched.
+or track row, and slots outside the batch must stay untouched. NaN in every
+other sequence, one of them padding, must not change a bit of the rest.
 """
 
 from __future__ import annotations
@@ -286,6 +287,27 @@ def test_gdn_fused_prefill(name, seq_lens, hg, h):
             f"{name} padded batch",
             *_seq_errors(o, o_ref, pool, final_ref, cu, idx_pad, rows),
         )
+
+    # NaN in the odd rows, row 1 a padding row and the others live, must leave the
+    # even rows bit for bit what clean inputs give. Fails if k or v past a
+    # sequence's end is read from the sequence after it.
+    if n > 1:
+        odd = torch.arange(n) % 2 == 1
+        odd_tokens = odd.repeat_interleave(cu.diff())
+        idx_nan = idx.clone()
+        idx_nan[1] = -1
+        clean = (q, k, v, g, beta)
+        dirty = [x.clone() for x in clean]
+        for x in dirty:
+            x[:, odd_tokens] = float("nan")
+        runs = []
+        for operands in (clean, dirty):
+            pool = pool0.clone()
+            o = fwd(*operands, ssm_states=pool, cache_indices=idx_nan, cu_seqlens=cu)
+            runs.append((o[:, ~odd_tokens], pool[idx[~odd].long()]))
+        for what, want, got in zip(("output", "state"), *runs):
+            same = torch.equal(got.view(torch.int16), want.view(torch.int16))
+            assert same, f"{name}: NaN in another sequence changed the {what}"
 
     # A/B against the multi-kernel path on the same operands and GPU. Fresh
     # (has_initial_state False) slots are zeroed up front, the contract that
