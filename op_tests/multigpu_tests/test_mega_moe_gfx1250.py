@@ -660,7 +660,13 @@ def _check_m31_variants(ctx):
             end = first + 2 * 8 * cap
         regions = mk.slots_regions(config(16, 16384))
         check(regions["slots_rowmap"] == end * 8, "EP16 slots region")
-        check("slots_comb" in regions, "EP16 combine region")
+        check(
+            regions["slots_comb"]
+            == mk.slots_recv_cap(config(16, 16384))
+            * 4
+            * config(16, 16384).combine_slot_stride_for(0),
+            "EP16 combine region",
+        )
         check(
             mk.slots_arrival_layout(config(8, 16384)) is None
             and "slots_comb" not in mk.slots_regions(config(8, 16384)),

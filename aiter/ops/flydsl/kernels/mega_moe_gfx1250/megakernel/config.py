@@ -1411,9 +1411,10 @@ def slots_regions(config) -> dict:
         rows = arrival[-1][1] + 2 * epr * arrival[-1][0]
     regions = {"slots_rows": rows * wire_row(config), "slots_rowmap": rows * 8}
     if arrival is not None:
-        # What comb_inp holds, but idle at a pattern the reduce waits out.
+        # What comb_inp holds, but idle at a pattern the reduce waits out. A
+        # rank has at most the tokens of the whole step, slots' receive bound.
         regions["slots_comb"] = (
-            config.geometry.max_tokens_per_rank
+            min(config.geometry.max_tokens_per_rank, slots_recv_cap(config))
             * config.topk
             * config.combine_slot_stride_for(0)
         )
