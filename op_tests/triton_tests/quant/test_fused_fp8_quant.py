@@ -253,6 +253,83 @@ def test_rmsnorm_quant_fuse(m, n):
     assertAllclose(fp8_x.to(torch.float32), fp8_x_ref.to(torch.float32))
 
 
+# Inductor passes a Python float epsilon to a user Triton kernel as fp64. Before the
+# fix that promoted the norm to fp64, which fails to compile on the base for these
+# calls (Triton cannot convert fp64 to fp8 e4m3fnuz on gfx942) or diverges from the
+# reference. Each call is compiled and checked against the PyTorch reference.
+_COMPILE_EPS = 1e-5
+
+
+def _compile_inputs(M=256, N=4096, dtype=torch.bfloat16):
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    x = torch.randn((M, N), dtype=dtype, device="cuda") / 10
+    w = torch.randn((N,), dtype=torch.float32, device="cuda")
+    res = torch.randn((M, N), dtype=dtype, device="cuda") / 10
+    return x, w, res
+
+
+def test_fused_rms_fp8_per_tensor_static_quant_torch_compile():
+    dtype_quant = aiter.dtypes.fp8
+    x, w, res = _compile_inputs()
+    scale = torch.tensor([0.01], dtype=torch.float32, device="cuda")
+
+    def fn(x, w, res, scale):
+        q, y, _, s = fused_rms_fp8_per_tensor_static_quant(
+            x,
+            w,
+            _COMPILE_EPS,
+            scale,
+            dtype_quant=dtype_quant,
+            res1=res,
+            output_unquantized_inp1=True,
+        )
+        return q, y, s
+
+    q, y, s = torch.compile(fn, fullgraph=True)(x, w, res, scale)
+    q_ref, y_ref, _, s_ref = run_torch_rms_fp8_per_tensor_static_quant(
+        x, w, _COMPILE_EPS, x, w, _COMPILE_EPS, res, dtype_quant, scale
+    )
+
+    torch.testing.assert_close(y, y_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(s, s_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(
+        q.to(torch.float32) * scale, q_ref.to(torch.float32) * scale, atol=0.1, rtol=0.1
+    )
+
+
+def test_fused_rms_fp8_group_quant_torch_compile():
+    group_size = 128
+    dtype_quant = aiter.dtypes.fp8
+    x, w, res = _compile_inputs()
+
+    def fn(x, w, res):
+        (q, qs), y, _, s = fused_rms_fp8_group_quant(
+            x,
+            w,
+            _COMPILE_EPS,
+            group_size=group_size,
+            dtype_quant=dtype_quant,
+            res1=res,
+            output_unquantized_inp1=True,
+        )
+        return q, qs, y, s
+
+    q, qs, y, s = torch.compile(fn, fullgraph=True)(x, w, res)
+    (q_ref, qs_ref), y_ref, _, s_ref = run_torch_rms_fp8_group_quant(
+        x, w, _COMPILE_EPS, x, w, _COMPILE_EPS, res, dtype_quant, group_size
+    )
+
+    torch.testing.assert_close(y, y_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(s, s_ref, atol=0.1, rtol=0.1)
+    torch.testing.assert_close(
+        upcast(q, qs, dtype=torch.float32, group_size=group_size),
+        upcast(q_ref, qs_ref, dtype=torch.float32, group_size=group_size),
+        atol=0.1,
+        rtol=0.1,
+    )
+
+
 def _assert_transpose_scale_layout(
     y1_s_transposed, y1_s_orig, M, num_bs_cols, is_x_scale_strided
 ):

@@ -11,6 +11,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 import torch
@@ -775,6 +776,788 @@ def _supported(
     )
 
 
+# ---------------------------------------------------------------------------
+# Muse D64 fp8_extend path
+#
+# The main D128 fmha builder above serves Qwen3-VL. The Muse model uses the
+# D64 fp8_extend kernel: FP8 Q with q_descale=None as a runtime unit flag
+# (k/v descales remain required f32[1] tensors), rank-5 shuffled KV cache with
+# page 16 or 64, full or 2048 sliding window, optional head-RMSNorm x sigmoid
+# output gate, bf16 output. These helpers validate and route that kernel
+# without touching the D128 path's acceptance rules.
+# ---------------------------------------------------------------------------
+_MUSE_GQA = 8
+_MUSE_KV_HEADS = (4, 2)  # TP4 (32Q/4KV) and TP8 (16Q/2KV), both GQA 8
+_MUSE_PAGES = (16, 64)
+
+
+def _muse_window_count(window_size):
+    """Muse kernel window count: 0 for full (-1, -1), 2048 for (2047, 0)."""
+    if window_size == (-1, -1):
+        return 0
+    try:
+        w = tuple(window_size)
+    except TypeError:
+        return None
+    if w == (2047, 0):
+        return 2048
+    return None
+
+
+def _muse_descales_ok(q, q_descale, k_descale, v_descale) -> bool:
+    """q_descale may be None (runtime unit flag, no tensor allocated); k and v
+    descales must be one-element fp32 tensors on q's device."""
+    for d, required in ((q_descale, False), (k_descale, True), (v_descale, True)):
+        if d is None:
+            if required:
+                return False
+            continue
+        if (
+            not isinstance(d, torch.Tensor)
+            or d.dtype != torch.float32
+            or d.numel() != 1
+            or d.device != q.device
+        ):
+            return False
+    return True
+
+
+def _muse_shuffled_kv_ok(k, v, num_kv_heads, head_size, page) -> bool:
+    """Rank-5 Muse layout: K [blk, kv, D/16, page, 16], V
+    [blk, kv, page/16, D, 16], row-major contiguous, page 16 or 64, K/V outer
+    strides equal."""
+    if k.dim() != 5 or v.dim() != 5 or page not in _MUSE_PAGES:
+        return False
+    x = _KV_VEC_SIZE
+    if head_size % x != 0:
+        return False
+    if tuple(k.shape[1:]) != (num_kv_heads, head_size // x, page, x):
+        return False
+    if tuple(v.shape[1:]) != (num_kv_heads, page // x, head_size, x):
+        return False
+    if k.shape[0] != v.shape[0] or k.shape[0] <= 0:
+        return False
+    for t in (k, v):
+        stride = 1
+        for dim in reversed(range(5)):
+            if t.stride(dim) != stride:
+                return False
+            stride *= t.shape[dim]
+    return k.stride(0) == v.stride(0) and k.stride(1) == v.stride(1)
+
+
+_MUSE_SPLIT_WORKSPACES: dict = {}
+_MUSE_BALANCED_WORKSPACES: dict = {}
+_MUSE_BALANCED_MAX_SEQS = 128
+_MUSE_BALANCED_INLINE_MAX_SEQS = 16
+_MUSE_BALANCED_INLINE_MIN_K = 16384
+
+
+def _muse_pow2(n: int) -> int:
+    return 1 << max(0, (max(int(n), 1) - 1).bit_length())
+
+
+def _muse_auto_segments(
+    max_seqlen_q,
+    num_seqs: int,
+    num_kv_heads: int,
+    total_q: int | None = None,
+    *,
+    window: int = 0,
+    max_seqlen_k: int = 0,
+) -> int:
+    """Muse split-KV segment count, exact-q8 grid + extend gb x nt bands.
+
+    Uniform q8 launches the exact grid B*hkv*segments with no gap workgroups;
+    other shapes keep grid_base=(total_q//16+B)*hkv. The uniform-q8/small-k/
+    mixed rules are fixed. No new env vars; cap 8.
+      * small key ranges stay at 1 (nt <= 4 or max_seqlen_k <= 512);
+      * uniform q8 SW window: largest S in (8, 4, 2) with gb*S <= 256 (one exact
+        256-WG wave): gb = B*hkv <= 32 -> 8, <= 64 -> 4,
+        <= 128 -> 2, else 1;
+      * uniform q8 full window: small nt (<= 10) uses the same
+        256-WG wave rule; otherwise B <= 28 -> 8 else 4;
+        mixed/ragged q8 (total_q != 8*B) stay at 1;
+      * extend (q_len > 8; gap grid; joint gb x nt bands):
+        effective tile count uses min(max_k, window+q_len if window else max_k);
+        SW and full window share the same table:
+          gb = (total_q//16 + B)*hkv <= 48:
+            nt <= 8 -> 4, else 8;
+          gb <= 96:
+            nt <= 8 -> 2, nt < 32 -> 4, else 8;
+          gb <= 160:
+            nt < 16 -> 1, nt < 64 -> 2 if q_len >= 384 else 1,
+            else 8;
+          gb <= 320:
+            nt < 128 -> 1, else 8;
+          gb > 320 -> 1 (q4k prefills stay at 1);
+      * pure decode, q_len 2..7 -> 1.
+    """
+    q_len = int(max_seqlen_q)
+    B = int(num_seqs)
+    hkv = int(num_kv_heads)
+    tq = int(total_q) if total_q is not None else q_len * B
+    if q_len <= 1 or B <= 0 or hkv <= 0:
+        return 1
+    max_k = int(max_seqlen_k)
+    effective_kv = min(max_k, window) if window and max_k > window else max_k
+    nt = (effective_kv + q_len + 127) // 128
+    if nt <= 4 or max_k <= 512:
+        return 1
+    if q_len == 8:
+        if tq != 8 * B:
+            return 1
+        gb = B * hkv
+        if window:
+            if gb <= 32:
+                return 8
+            if gb <= 64:
+                return 4
+            if gb <= 128:
+                return 2
+            return 1
+        if nt <= 10:
+            if gb <= 32:
+                return 8
+            if gb <= 64:
+                return 4
+            if gb <= 128:
+                return 2
+            return 1
+        return 8 if B <= 28 else 4
+    if q_len > 8:
+        effective_kv = min(max_k, window + q_len) if window else max_k
+        nt = (effective_kv + 127) // 128
+        gb = (tq // 16 + B) * hkv
+        if gb <= 48:
+            return 4 if nt <= 8 else 8
+        if gb <= 96:
+            if nt <= 8:
+                return 2
+            if nt < 32:
+                return 4
+            return 8
+        if gb <= 160:
+            if nt < 16:
+                return 1
+            if nt < 64:
+                return 2 if q_len >= 384 else 1
+            return 8
+        if gb <= 320:
+            if nt < 128:
+                return 1
+            return 8
+        return 1
+    return 1
+
+
+def _muse_validate_partials(
+    partials,
+    total_tokens: int,
+    num_heads: int,
+    device,
+    *,
+    min_segments: int = 1,
+) -> int:
+    """Validate split-KV partial buffers; returns max_segments (p_segs).
+
+    Shape contract: O flat f32 with >= tokens*heads*p_segs*64 elements, M/L
+    >= tokens*heads*p_segs elements, p_segs in [min_segments, 8]. Raises
+    ValueError on malformed or too-small buffers (no silent p_segs growth)."""
+    if not isinstance(partials, tuple) or len(partials) != 4:
+        raise ValueError("partials must be a (O, M, L, max_segments) tuple")
+    po, pm, pl, p_segs = partials
+    if (
+        isinstance(p_segs, bool)
+        or not isinstance(p_segs, int)
+        or p_segs < 1
+        or p_segs > 8
+    ):
+        raise ValueError("partials max_segments must be an integer in [1, 8]")
+    if p_segs < int(min_segments):
+        raise ValueError("partials max_segments is smaller than segments")
+    for t, name in ((po, "O"), (pm, "M"), (pl, "L")):
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.float32
+            or t.dim() != 1
+            or t.device != device
+        ):
+            raise ValueError(
+                f"partials {name} must be a flat float32 tensor on q's device"
+            )
+    tokens = int(total_tokens)
+    heads = int(num_heads)
+    if po.numel() < tokens * heads * p_segs * 64:
+        raise ValueError(
+            "partials O tensor is too small for tokens * heads * max_segments * 64"
+        )
+    if pm.numel() < tokens * heads * p_segs or pl.numel() < tokens * heads * p_segs:
+        raise ValueError(
+            "partials M/L tensors are too small for tokens * heads * max_segments"
+        )
+    return p_segs
+
+
+def _muse_split_workspace(device, num_heads: int, total_tokens: int, segments: int):
+    """Grow-only persistent fp32 partial workspace per (device, stream, heads).
+
+    Returns (O, M, L, max_segments) flat 1-D views, or None when growth is
+    needed inside CUDA graph capture (no allocations inside capture)."""
+    idx = device.index
+    if idx is None:
+        idx = torch.cuda.current_device()
+    dev = torch.device("cuda", idx)
+    stream = torch.cuda.current_stream(idx).cuda_stream
+    key = (idx, stream, int(num_heads))
+    ent = _MUSE_SPLIT_WORKSPACES.get(key)
+    if (
+        ent is not None
+        and ent["tok_cap"] >= total_tokens
+        and ent["seg_cap"] >= segments
+    ):
+        if torch.cuda.is_current_stream_capturing():
+            ent["captured"] = True
+        return (ent["o"], ent["m"], ent["l"], ent["seg_cap"])
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    tok_cap = _muse_pow2(max(total_tokens, 0 if ent is None else ent["tok_cap"]))
+    seg_cap = min(8, _muse_pow2(max(segments, 0 if ent is None else ent["seg_cap"])))
+    from aiter.utility.graph_alloc import persistent_alloc
+
+    with persistent_alloc(dev):
+        parts_o = torch.empty(
+            tok_cap * num_heads * seg_cap * 64, dtype=torch.float32, device=dev
+        )
+        parts_m = torch.empty(
+            tok_cap * num_heads * seg_cap, dtype=torch.float32, device=dev
+        )
+        parts_l = torch.empty_like(parts_m)
+    if ent is None:
+        ent = {"pinned": []}
+        _MUSE_SPLIT_WORKSPACES[key] = ent
+    elif ent.get("captured"):
+        ent["pinned"].append((ent["o"], ent["m"], ent["l"]))
+    ent.update(
+        tok_cap=tok_cap,
+        seg_cap=seg_cap,
+        o=parts_o,
+        m=parts_m,
+        l=parts_l,
+        captured=False,
+    )
+    return (parts_o, parts_m, parts_l, seg_cap)
+
+
+def _muse_balanced_grid_slots(num_seqs: int, hkv: int, max_seqlen_k: int | None) -> int:
+    """Safe static slot-grid upper bound for the balanced plan (host-only).
+
+    The plan computes seg=max(ceil(T*hkv/prog_live), 8) from device lengths and
+    slots=sum ceil(t_i/seg). For any live count L and per-seq tiles <=
+    ceil(max_k/64): sum ceil(t_i/seg) <= min(ceil(L*tmax/8), prog//hkv) + L - 1
+    (T/seg <= T/8 and T/seg <= prog/hkv; ceil-sum adds L-1). This bound is
+    monotone in L, so the candidates are L=1 (prog 512), L=min(B,5) (1024),
+    and L=B for B>=6 (896). Conservative fallback when max_k is None."""
+    B = int(num_seqs)
+    hk = int(hkv)
+    if B <= 0 or hk <= 0:
+        return 1
+    if max_seqlen_k is None:
+        return 1024 // hk + B
+    mk = int(max_seqlen_k)
+    if mk <= 0:
+        return 1024 // hk + B
+    tile = 64
+    tmax = (mk + tile - 1) // tile
+    caps = []
+
+    def cap(live: int, prog: int) -> int:
+        return min((live * tmax + 7) // 8, prog // hk) + (live - 1)
+
+    caps.append(cap(1, 512))
+    if B >= 2:
+        caps.append(cap(min(B, 5), 1024))
+    if B >= 6:
+        caps.append(cap(B, 896))
+    return max(1, max(caps))
+
+
+def _muse_balanced_workspace(device, hkv: int, num_seqs: int, max_seqlen_k=None):
+    """Grow-only workspace for the balanced full-verify split path.
+
+    Returns (work_info, seq_info, p_o, p_m, p_l, slots_cap) with slots_cap for
+    this call (static grid), or None when growth is needed inside capture."""
+    idx = device.index
+    if idx is None:
+        idx = torch.cuda.current_device()
+    dev = torch.device("cuda", idx)
+    stream = torch.cuda.current_stream(idx).cuda_stream
+    key = (idx, stream, int(hkv))
+    ent = _MUSE_BALANCED_WORKSPACES.get(key)
+    if max_seqlen_k is not None:
+        slots_need = _muse_balanced_grid_slots(num_seqs, hkv, max_seqlen_k)
+    elif ent is not None and "grid_slots" in ent:
+        slots_need = int(ent["grid_slots"])
+    else:
+        slots_need = 1024 // int(hkv) + int(num_seqs)
+    if (
+        ent is not None
+        and ent["slots_cap"] >= slots_need
+        and ent["seqs_cap"] >= num_seqs
+    ):
+        if torch.cuda.is_current_stream_capturing():
+            ent["captured"] = True
+        if max_seqlen_k is not None:
+            ent["grid_slots"] = slots_need
+        return (
+            ent["work"],
+            ent["seq_info"],
+            ent["o"],
+            ent["m"],
+            ent["l"],
+            slots_need,
+        )
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    slots_cap = _muse_pow2(max(slots_need, 0 if ent is None else ent["slots_cap"]))
+    seqs_cap = _muse_pow2(max(num_seqs, 0 if ent is None else ent["seqs_cap"]))
+    from aiter.utility.graph_alloc import persistent_alloc
+
+    with persistent_alloc(dev):
+        work = torch.empty(slots_cap * 4, dtype=torch.int32, device=dev)
+        seq_info = torch.empty(seqs_cap * 2, dtype=torch.int32, device=dev)
+        p_o = torch.empty(slots_cap * hkv * 64 * 64, dtype=torch.float32, device=dev)
+        p_m = torch.empty(slots_cap * hkv * 64, dtype=torch.float32, device=dev)
+        p_l = torch.empty(slots_cap * hkv * 64, dtype=torch.float32, device=dev)
+    if ent is None:
+        ent = {"pinned": []}
+        _MUSE_BALANCED_WORKSPACES[key] = ent
+    elif ent.get("captured"):
+        ent["pinned"].append(
+            (ent["work"], ent["seq_info"], ent["o"], ent["m"], ent["l"])
+        )
+    ent.update(
+        slots_cap=slots_cap,
+        seqs_cap=seqs_cap,
+        work=work,
+        seq_info=seq_info,
+        o=p_o,
+        m=p_m,
+        l=p_l,
+        captured=False,
+    )
+    if max_seqlen_k is not None:
+        ent["grid_slots"] = slots_need
+    return (work, seq_info, p_o, p_m, p_l, slots_need)
+
+
+def _route_muse_balanced(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    max_seqlen_k,
+    softmax_scale,
+    block_table,
+    q_descale,
+    k_descale,
+    v_descale,
+    output_gate,
+    output_gate_norm_eps,
+):
+    from .kernels.muse_balanced_verify import (
+        balanced_main,
+        balanced_plan,
+        balanced_reduce,
+    )
+
+    hkv = int(k.shape[1])
+    num_seqs = int(seqused_k.numel())
+    if num_seqs > _MUSE_BALANCED_MAX_SEQS:
+        raise ValueError(
+            f"Muse balanced verify supports at most {_MUSE_BALANCED_MAX_SEQS} sequences"
+        )
+    ws = _muse_balanced_workspace(q.device, hkv, num_seqs, max_seqlen_k)
+    if ws is None:
+        raise RuntimeError(
+            "Muse balanced verify workspace growth is not allowed during CUDA "
+            "graph capture; pre-warm the same stream and geometry before capture"
+        )
+    work, seq_info, p_o, p_m, p_l, slots_cap = ws
+    inline_plan = (
+        num_seqs <= _MUSE_BALANCED_INLINE_MAX_SEQS
+        and int(max_seqlen_k) >= _MUSE_BALANCED_INLINE_MIN_K
+    )
+    dev_idx = q.device.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    with torch.cuda.device(dev_idx):
+        if not inline_plan:
+            balanced_plan(seqused_k, work, seq_info, hkv, slots_cap)
+        balanced_main(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            seqused_k,
+            block_table,
+            work,
+            p_o,
+            p_m,
+            p_l,
+            q_descale,
+            k_descale,
+            v_descale,
+            float(softmax_scale),
+            hkv,
+            slots_cap,
+            seq_info=seq_info,
+            inline_plan=1 if inline_plan else 0,
+        )
+        balanced_reduce(
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            seq_info,
+            p_o,
+            p_m,
+            p_l,
+            v_descale,
+            output_gate=output_gate,
+            output_gate_norm_eps=output_gate_norm_eps,
+            hkv=hkv,
+        )
+    return out
+
+
+def _muse_gate_ok(q, out, output_gate, output_gate_norm_eps) -> bool:
+    """Gate is accepted only as the full pair (bf16 gate + positive eps) for
+    D64 bf16 output; plain sigmoid gate stays on the Triton path."""
+    if output_gate is None and output_gate_norm_eps is None:
+        return True
+    if output_gate is None or output_gate_norm_eps is None:
+        return False
+    try:
+        eps = float(output_gate_norm_eps)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(eps) or eps <= 0.0:
+        return False
+    if q.shape[-1] != 64 or out.dtype != torch.bfloat16:
+        return False
+    if (  # noqa: SIM103
+        not isinstance(output_gate, torch.Tensor)
+        or output_gate.dtype != torch.bfloat16
+        or output_gate.dim() != 2
+        or output_gate.stride(1) != 1
+        or tuple(output_gate.shape) != (q.shape[0], q.shape[1] * q.shape[2])
+        or int(output_gate.stride(0)) < int(output_gate.shape[1])
+        or output_gate.device != q.device
+    ):
+        return False
+    return True
+
+
+def _muse_aot_enrolled(
+    q,
+    out,
+    block_size,
+    num_kv_heads,
+    head_size,
+    gqa,
+    window,
+    gate_norm,
+    shuffled,
+) -> bool:
+    """Under FLYDSL_RUNTIME_RUN_ONLY=1 only the 16 enrolled main Muse keys
+    (D64, GQA 8, TP4/TP8 KV heads, page 16/64, window 0/2048, bf16, shuffled)
+    launch; the split-KV reduce has its own 2 enrolled keys launched by the
+    route. All other shapes decline to fallback."""
+    return (
+        head_size == 64
+        and gqa == _MUSE_GQA
+        and num_kv_heads in _MUSE_KV_HEADS
+        and block_size in _MUSE_PAGES
+        and window in (0, 2048)
+        and out.dtype == torch.bfloat16
+        and shuffled
+    )
+
+
+def _muse_fp8_extend_ok(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    max_seqlen_k,
+    softmax_scale,
+    causal,
+    window_size,
+    block_table,
+    softcap,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_kv_heads,
+    block_size,
+    num_seqs,
+    q_scales,
+    alibi_slopes,
+    output_scale,
+    qq_bias,
+    sinks,
+    shuffled_kv_cache,
+    skip_reduce,
+    output_gate,
+    output_gate_norm_eps,
+    segments=None,
+    partials=None,
+):
+    """Gate for the Muse D64 fp8_extend kernel (rank-5 shuffled page 16/64,
+    full or window 2048, TP4/TP8 GQA 8, bf16 output, optional D64 gate)."""
+    dev_idx = q.device.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    if not is_flydsl_available(dev_idx):
+        return False
+    if softmax_scale is None or not _is_valid_softmax_scale(softmax_scale):
+        return False
+    if not causal or skip_reduce:
+        return False
+    window = _muse_window_count(window_size)
+    if window is None:
+        return False
+    if (
+        softcap != 0
+        or alibi_slopes is not None
+        or qq_bias is not None
+        or q_scales is not None
+        or output_scale is not None
+        or sinks is not None
+    ):
+        return False
+    if q.dim() != 3 or num_kv_heads <= 0 or q.shape[0] <= 0:
+        return False
+    if int(num_kv_heads) not in _MUSE_KV_HEADS:
+        return False
+    head_size = int(q.shape[-1])
+    num_query_heads = int(q.shape[1])
+    if head_size != 64 or num_query_heads % num_kv_heads != 0:
+        return False
+    gqa = num_query_heads // num_kv_heads
+    if gqa != _MUSE_GQA:
+        return False
+    if (
+        q.dtype != _FP8_DTYPE
+        or k.dtype != _FP8_DTYPE
+        or v.dtype != _FP8_DTYPE
+        or out.dtype != torch.bfloat16
+        or tuple(out.shape) != tuple(q.shape)
+    ):
+        return False
+    if (
+        q.stride(2) != 1
+        or q.stride(1) != head_size
+        or out.stride(2) != 1
+        or out.stride(1) != head_size
+    ):
+        return False
+    if (
+        cu_seqlens_q.dtype != torch.int32
+        or seqused_k.dtype != torch.int32
+        or block_table.dtype != torch.int32
+        or cu_seqlens_q.dim() != 1
+        or seqused_k.dim() != 1
+        or cu_seqlens_q.stride(0) != 1
+        or seqused_k.stride(0) != 1
+        or block_table.dim() != 2
+        or block_table.stride(1) != 1
+        or block_table.stride(0) != block_table.shape[1]
+    ):
+        return False
+    if (
+        num_seqs <= 0
+        or num_seqs > 0xFFFF
+        or seqused_k.numel() != num_seqs
+        or cu_seqlens_q.numel() != num_seqs + 1
+        or block_table.shape[0] < num_seqs
+        or block_table.shape[1] < 1
+    ):
+        return False
+    try:
+        max_k = int(max_seqlen_k)
+    except (TypeError, ValueError):
+        return False
+    if max_k < 0 or block_table.shape[1] * int(block_size) < max_k:
+        return False
+    if not shuffled_kv_cache or k.dim() != 5:
+        return False
+    if not _muse_shuffled_kv_ok(k, v, num_kv_heads, head_size, int(block_size)):
+        return False
+    if not _muse_descales_ok(q, q_descale, k_descale, v_descale):
+        return False
+    if not _muse_gate_ok(q, out, output_gate, output_gate_norm_eps):
+        return False
+    if segments is not None and (
+        isinstance(segments, bool)
+        or not isinstance(segments, int)
+        or segments < 1
+        or segments > 8
+    ):
+        return False
+    if partials is not None:
+        _muse_validate_partials(
+            partials,
+            int(q.shape[0]),
+            int(q.shape[1]),
+            q.device,
+            min_segments=int(segments or 1),
+        )
+    if any(
+        t.device != q.device for t in (out, k, v, cu_seqlens_q, seqused_k, block_table)
+    ):
+        return False
+    if getattr(  # noqa: SIM103
+        _flydsl_runtime, "run_only", False
+    ) and not _muse_aot_enrolled(
+        q,
+        out,
+        int(block_size),
+        int(num_kv_heads),
+        head_size,
+        gqa,
+        window,
+        output_gate_norm_eps is not None,
+        True,
+    ):
+        return False
+    return True
+
+
+def _route_muse_fp8_extend(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    max_seqlen_k,
+    softmax_scale,
+    window_size,
+    block_table,
+    q_descale,
+    k_descale,
+    v_descale,
+    output_gate,
+    output_gate_norm_eps,
+    *,
+    max_seqlen_q,
+    num_seqs,
+    num_kv_heads,
+    segments=None,
+    partials=None,
+):
+    """Launch the Muse fp8_extend kernel (and split-KV reduce when needed); returns out."""
+    from .kernels.fp8_extend_muse import fp8_extend_attention
+
+    window = _muse_window_count(window_size)
+    dev_idx = q.device.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    uniform_q8 = int(max_seqlen_q) == 8 and int(q.shape[0]) == 8 * int(num_seqs)
+    if segments is None:
+        chosen = _muse_auto_segments(
+            max_seqlen_q,
+            int(num_seqs),
+            int(num_kv_heads),
+            int(q.shape[0]),
+            window=window,
+            max_seqlen_k=int(max_seqlen_k) if max_seqlen_k is not None else 0,
+        )
+    else:
+        chosen = int(segments)
+    if chosen > 8:
+        raise ValueError("segments must be in [1, 8]")
+    if chosen > 1:
+        if partials is None:
+            ws = _muse_split_workspace(
+                q.device, int(q.shape[1]), int(q.shape[0]), chosen
+            )
+            if ws is None:
+                raise RuntimeError(
+                    "Muse split-KV workspace growth is not allowed during CUDA "
+                    "graph capture; pre-warm the same stream and geometry before "
+                    "capture (workspace unavailable inside capture)"
+                )
+        else:
+            _muse_validate_partials(
+                partials,
+                int(q.shape[0]),
+                int(q.shape[1]),
+                q.device,
+                min_segments=chosen,
+            )
+            ws = partials
+        with torch.cuda.device(dev_idx):
+            fp8_extend_attention(
+                q,
+                k,
+                v,
+                out,
+                cu_seqlens_q,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                float(softmax_scale),
+                window=window,
+                segments=chosen,
+                partials=ws,
+                uniform_q8=uniform_q8,
+            )
+            from .kernels.muse_extend_reduce import muse_extend_reduce
+
+            muse_extend_reduce(
+                out,
+                v_descale,
+                ws,
+                chosen,
+                int(q.shape[1]),
+                output_gate=output_gate,
+                output_gate_norm_eps=output_gate_norm_eps,
+            )
+        return out
+    if partials is not None:
+        raise ValueError(
+            "partials requires segments > 1 (explicit segments=1 or auto segments 1)"
+        )
+    with torch.cuda.device(dev_idx):
+        fp8_extend_attention(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            block_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            float(softmax_scale),
+            window=window,
+            output_gate=output_gate,
+            output_gate_norm_eps=output_gate_norm_eps,
+            segments=1,
+            uniform_q8=uniform_q8,
+        )
+    return out
+
+
 def _as_i8(t: torch.Tensor) -> torch.Tensor:
     """fp8 buffers are passed to flydsl as int8 views (the kernel builds i8-typed
     descriptors so DMA and register loads share one byte view)."""
@@ -809,6 +1592,10 @@ def flydsl_unified_attention(
     sinks=None,
     shuffled_kv_cache=False,
     skip_reduce=False,
+    output_gate=None,
+    output_gate_norm_eps=None,
+    segments: int | None = None,
+    partials=None,
 ):
     """Run unified attention on the FlyDSL fp8 gfx950 kernel.
 
@@ -824,6 +1611,132 @@ def flydsl_unified_attention(
     q_descale = _as_1d_descale(q_descale)
     k_descale = _as_1d_descale(k_descale)
     v_descale = _as_1d_descale(v_descale)
+
+    # Muse fp8_extend: D64 rank-5 shuffled page 16/64 calls, plus any call
+    # carrying the head-RMSNorm gate. D128 and non-Muse calls keep the main
+    # D128 gate below unchanged; when a gate call cannot use the Muse kernel,
+    # return None (the Triton fallback has no norm-gate semantics).
+    muse_feature = output_gate is not None or output_gate_norm_eps is not None
+    split_feature = segments is not None or partials is not None
+    if split_feature and not (q.dim() == 3 and q.shape[-1] == 64):
+        return None
+    muse_try = q.dim() == 3 and q.shape[-1] == 64
+    # Full verify q8 (full window) routes to the balanced device-plan kernel
+    # unless the caller explicitly requested extend split segments.
+    balanced_try = (
+        muse_try
+        and segments is None
+        and partials is None
+        and window_size == (-1, -1)
+        and int(max_seqlen_q) == 8
+        and q.shape[0] == 8 * int(num_seqs)
+        and int(num_seqs) <= _MUSE_BALANCED_MAX_SEQS
+    )
+    if balanced_try and _muse_fp8_extend_ok(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        seqused_k,
+        max_seqlen_k,
+        softmax_scale,
+        causal,
+        window_size,
+        block_table,
+        softcap,
+        q_descale,
+        k_descale,
+        v_descale,
+        num_kv_heads,
+        block_size,
+        num_seqs,
+        q_scales,
+        alibi_slopes,
+        output_scale,
+        qq_bias,
+        sinks,
+        shuffled_kv_cache,
+        skip_reduce,
+        output_gate,
+        output_gate_norm_eps,
+        None,
+        None,
+    ):
+        res = _route_muse_balanced(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            max_seqlen_k,
+            softmax_scale,
+            block_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            output_gate,
+            output_gate_norm_eps,
+        )
+        if res is not None:
+            return res
+        raise RuntimeError("Muse balanced verify returned no output")
+    if muse_try and _muse_fp8_extend_ok(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        seqused_k,
+        max_seqlen_k,
+        softmax_scale,
+        causal,
+        window_size,
+        block_table,
+        softcap,
+        q_descale,
+        k_descale,
+        v_descale,
+        num_kv_heads,
+        block_size,
+        num_seqs,
+        q_scales,
+        alibi_slopes,
+        output_scale,
+        qq_bias,
+        sinks,
+        shuffled_kv_cache,
+        skip_reduce,
+        output_gate,
+        output_gate_norm_eps,
+        segments,
+        partials,
+    ):
+        return _route_muse_fp8_extend(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            max_seqlen_k,
+            softmax_scale,
+            window_size,
+            block_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            output_gate,
+            output_gate_norm_eps,
+            max_seqlen_q=max_seqlen_q,
+            num_seqs=num_seqs,
+            num_kv_heads=num_kv_heads,
+            segments=segments,
+            partials=partials,
+        )
+    if muse_feature or split_feature:
+        return None
 
     kv_strides = (
         None

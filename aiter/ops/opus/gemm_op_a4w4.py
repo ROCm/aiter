@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""OPUS gfx950 MXFP4 x MXFP4 GEMM (family ``a4w4``), ``layout="plain"`` kids.
+"""OPUS gfx950 MXFP4 x MXFP4 GEMM (family ``a4w4``): ``layout="plain"`` and
+``layout="bpreshuffle"`` kids, in one (CU, local kid) namespace.
 
 ``layout`` declares the operand *content* (as in every OPUS family):
 ``"plain"`` = row-major operands and scales, the layout of Triton
-``gemm_afp4wfp4``. NT / NN / TT / TN are not a ``layout`` value; like
-``a8w8_mxfp8`` they would come from the XQ / WQ strides (only NT exists today).
+``gemm_afp4wfp4``; ``"bpreshuffle"`` = the inputs of aiter
+``gemm_a4w4(..., bpreshuffle=True)``. NT / NN / TT / TN are not a ``layout``
+value; like ``a8w8_mxfp8`` they would come from the XQ / WQ strides (only NT
+exists today).
+
+The two layouts share the dtype, scale-presence and bias rules
+(:func:`_check_a4w4_dtypes`, :func:`_check_a4w4_scales_and_bias`) and the
+workspace / device preparation of a launch (:func:`_prepare_a4w4_launch`). The
+layout constraints, the split-K planning (:func:`_a4w4_plan`,
+:func:`_a4w4_bpreshuffle_plan`) and the raw launch entry are per layout.
 
 ``layout="plain"`` (NT) operands:
 
@@ -57,6 +66,33 @@ addresses, and batch * M <= 65535, one reduce block per output row). Launched
 through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
 :func:`gemm_afp4wfp4_opus`.
 
+``layout="bpreshuffle"`` (NT) operands:
+
+* ``XQ``: [M, K/2] (or [batch, M, K/2]) fp4x2, row-major.
+* ``WQ``: [N, K/2] (or [batch, N, K/2]) fp4x2 in ``shuffle_weight(w, layout=(16, 16))``.
+* ``x_scale`` / ``w_scale``: 1x32 e8m0 (or uint8) in the ``e8m0_shuffle`` layout,
+  [rows, cols] per batch with rows >= M / N padded to 32 (a multiple of 32) and
+  cols = K/32 padded to 8: 2D [rows, cols] for ``opus_gemm`` and 3D
+  [batch, rows, cols] for ``opus_bmm`` (the rank of XQ, as in every OPUS family).
+  Only the raw C++ entry also takes the batches flattened, 2D [batch * rows, cols].
+
+Any M; N % 16 == 0; K % 256 == 0. Output bf16 or fp16 [M, N] (or [batch, M, N]). A kid
+needs the same tile ranges as a plain one (:func:`_tile_ranges_fit`), checked by
+:func:`_a4w4_bpreshuffle_plan` and the C++ launchers; an explicit kid that does
+not fit raises.
+
+Local kids (``a4w4/gfx950/<CU>``, bpreshuffle; CU128 and CU256): 0-5 persistent,
+10-15 one tile per block, 21-25 split-K (the pre-compiled 2x2 pipeline,
+``gen_co/gfx950/a4w4_bpreshuffle``; at most 2^31 - 1 blocks, tiles * split_k),
+410-416 the JIT-built 1x4 small-tile pipeline (launch grid (tiles of N, tiles of
+M, batch * split_k): ceil(M / B_M) <= 65536 and batch * split_k <= 65536; its
+scale ranges run to the end of the matrix: ceil(M / 32) * K < 2^31 and
+ceil(N / 32) * K < 2^31, :func:`_bpreshuffle_small_scale_ranges_fit`; split-K
+through ``split_k`` and a Torch workspace). Launched through
+``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="bpreshuffle"``);
+``aiter.gemm_a4w4`` dispatches tuned-CSV rows whose kernelName is the OPUS
+instance name.
+
 :func:`gemm_afp4wfp4_opus` is one more backend for the row-major A4W4 GEMM, next
 to Triton ``gemm_afp4wfp4``, not a replacement of it: it takes the same operands
 (``x, w, x_scales, w_scales, dtype, y``), writes bf16 only, and has no ``config``
@@ -70,14 +106,21 @@ from functools import lru_cache
 import torch
 from torch import Tensor
 
-from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
+from csrc.opus_gemm.opus_gemm_common import (
+    A4W4_BPRESHUFFLE_CO_MODE,
+    A4W4_BPRESHUFFLE_TAGS,
+    A4W4_TAGS,
+    get_kernel_instance,
+    get_registry,
+)
 
 from ...jit.core import compile_ops
 from ...utility import dtypes
 from ._arch import _device_arch_and_cu
 
 A4W4_FAMILY = "a4w4"
-# Small-tile split-K workspace: [256 B handle][S][batch][padded_M][padded_N] fp32.
+# Small-tile split-K workspace (both layouts): [256 B handle][S][batch][padded_M][padded_N]
+# fp32, M / N padded to whole tiles.
 _SMALL_WS_HEADER_NUMEL = 64
 # M / N / K limit: the launchers and kernels hold them (and M / N rounded up to a
 # tile of at most 256) in int32. Also the largest K % 256 == 0 below 2^31.
@@ -127,6 +170,24 @@ def _opus_gemm_a4w4_launch_raw(
 ) -> Tensor: ...
 
 
+@compile_ops(
+    "module_deepgemm_opus",
+    fc_name="opus_gemm_a4w4_bpreshuffle_launch",
+    gen_fake=_gen_opus_gemm_a4w4_launch_fake_tensors,
+    develop=True,
+)
+def _opus_gemm_a4w4_bpreshuffle_launch_raw(
+    XQ: Tensor,
+    WQ: Tensor,
+    Y: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    workspace: Tensor | None,
+    kid: int,
+    split_k: int,
+) -> Tensor: ...
+
+
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
@@ -150,6 +211,25 @@ def _tile_ranges_error(kid: int, B_M: int, B_N: int, N: int, K: int) -> str:
     )
 
 
+def _bpreshuffle_small_scale_ranges_fit(M: int, N: int, K: int) -> bool:
+    """Whether a bpreshuffle small-tile kid addresses its scales at this M, N, K.
+
+    Unlike A / B / C, the kernel binds each scale from the tile's first 32-row
+    block to the last block of the matrix: up to ceil(M / 32) (ceil(N / 32))
+    e8m0_shuffle blocks of 32 * K / 32 bytes, a byte count it holds in an int.
+    The .co kids bind the tile's own blocks only.
+    """
+    return _cdiv(M, 32) * K <= _INT32_MAX and _cdiv(N, 32) * K <= _INT32_MAX
+
+
+def _a4w4_plain_kids(gfx: str, cu_num: int) -> dict:
+    """The layout="plain" kids (kid -> registry record) enabled on a ``gfx`` device
+    with ``cu_num`` CUs. The a4w4 namespace also holds the layout="bpreshuffle"
+    kids, which :func:`aiter.ops.opus.policy.a4w4_heuristic_kid` must not pick."""
+    registry = get_registry(A4W4_FAMILY, gfx, cu_num, enabled_only=True)
+    return {kid: inst for kid, inst in registry.items() if inst.kernel_tag in A4W4_TAGS}
+
+
 def _small_grid_fits(B_M: int, M: int, batch: int, S: int) -> bool:
     """Whether the small-tile launch grid (tiles of N, tiles of M, batch * S) of a
     kid with B_M rows per tile stays within the grid limit in y and z."""
@@ -169,14 +249,17 @@ def _splitk_partials_fit(
     return 4 * S * batch * _splitk_padded(B_M, B_N, M, N) <= _SPLITK_PARTIAL_BYTES_MAX
 
 
-def _check_a4w4_shape(M: int, N: int, K: int, batch: int) -> None:
-    """Reject a shape no a4w4 plain kid runs (the C++ entry repeats these checks)."""
+def _check_a4w4_shape(M: int, N: int, K: int, batch: int, n_align: int = 8) -> None:
+    """Reject a shape no a4w4 kid of the layout runs (the C++ entry repeats these
+    checks); ``n_align`` is 8 for plain and 16 for bpreshuffle."""
     if M < 1 or batch < 1:
         raise ValueError(
             f"OPUS a4w4 needs M >= 1 and batch >= 1, got M={M} batch={batch}"
         )
-    if N < 8 or N % 8:
-        raise ValueError(f"OPUS a4w4 needs N to be a positive multiple of 8, got N={N}")
+    if N < n_align or N % n_align:
+        raise ValueError(
+            f"OPUS a4w4 needs N to be a positive multiple of {n_align}, got N={N}"
+        )
     if K < 256 or K % 256:
         raise ValueError(
             f"OPUS a4w4 needs K to be a positive multiple of 256, got K={K}"
@@ -200,6 +283,9 @@ def _a4w4_plan(
             f"no registered OPUS kernel for (arch={arch!r}, "
             f"family={A4W4_FAMILY!r}, kid={kid}, cu_num={cu_num})"
         )
+    if inst.kernel_tag not in A4W4_TAGS:
+        # The two layouts share the kid namespace; each raw entry runs its own kids.
+        raise ValueError(f"OPUS a4w4 kid {kid} is not a layout='plain' kid")
     if split_k < 0:
         raise ValueError(f"OPUS a4w4 split_k must be >= 0, got {split_k}")
     if not _tile_ranges_fit(inst.B_M, inst.B_N, N, K):
@@ -246,6 +332,108 @@ def _a4w4_plan(
     return 1, 0
 
 
+@lru_cache(maxsize=4096)
+def _a4w4_bpreshuffle_plan(
+    arch: str, cu_num: int, kid: int, M: int, N: int, K: int, batch: int, split_k: int
+) -> tuple[int, int]:
+    """Return (ABI split_k, fp32 workspace elements; 0 = none) for one launch.
+
+    Split-K .co kids with split_k = 0 pick S: the largest of {8, 4, 2} with
+    tiles * S <= CUs and K a multiple of S * 256 (whole K tiles per segment).
+    """
+    _check_a4w4_shape(M, N, K, batch, 16)
+    inst = get_kernel_instance(arch, A4W4_FAMILY, kid, torch.bfloat16, cu_num=cu_num)
+    if inst is None:
+        raise ValueError(
+            f"no registered OPUS kernel for (arch={arch!r}, "
+            f"family={A4W4_FAMILY!r}, kid={kid}, cu_num={cu_num})"
+        )
+    if inst.kernel_tag not in A4W4_BPRESHUFFLE_TAGS:
+        # The two layouts share the kid namespace; each raw entry runs its own kids.
+        raise ValueError(f"OPUS a4w4 kid {kid} is not a layout='bpreshuffle' kid")
+    if split_k < 0:
+        raise ValueError(f"OPUS a4w4 split_k must be >= 0, got {split_k}")
+    if not _tile_ranges_fit(inst.B_M, inst.B_N, N, K):
+        raise ValueError(_tile_ranges_error(kid, inst.B_M, inst.B_N, N, K))
+    tiles = _cdiv(M, inst.B_M) * _cdiv(N, inst.B_N) * batch
+    # fp32 partials of one K segment.
+    padded = batch * _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
+
+    def partials(S: int) -> int:
+        if batch * M > _SPLITK_REDUCE_ROWS_MAX:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: split-K reduce requires batch * M <= "
+                f"{_SPLITK_REDUCE_ROWS_MAX} (M={M} batch={batch} split_k={S})"
+            )
+        if 4 * S * padded > _SPLITK_PARTIAL_BYTES_MAX:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: split-K workspace of {S * padded} fp32 "
+                f"elements exceeds the reduce kernel's 4 GiB range (split_k={S})"
+            )
+        return S * padded
+
+    if inst.kernel_tag == "a4w4_mxfp4_nt_bpreshuffle_small":
+        S = max(1, split_k)
+        if K // inst.B_K < S:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: K / {inst.B_K} must be >= split_k={S}"
+            )
+        if not _small_grid_fits(inst.B_M, M, batch, S):
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: the launch grid needs ceil(M / {inst.B_M}) "
+                f"<= {_GRID_DIM_MAX} and batch * split_k <= {_GRID_DIM_MAX}, got "
+                f"M={M} batch={batch} split_k={S}; use a larger-tile kid"
+            )
+        if not _bpreshuffle_small_scale_ranges_fit(M, N, K):
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: the scales of one tile run to the end of "
+                f"the matrix, over the 2 GiB buffer range the kernel addresses "
+                f"(needs ceil(M / 32) * K <= {_INT32_MAX} and ceil(N / 32) * K <= "
+                f"{_INT32_MAX}, got M={M} N={N} K={K}); use a .co kid"
+            )
+        if S == 1:
+            return 1, 0
+        return S, _SMALL_WS_HEADER_NUMEL + partials(S)
+
+    def check_blocks(S: int) -> None:
+        # The .co kids launch on grid.x: one block per tile and K segment.
+        if tiles * S > _INT32_MAX:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: M={M} N={N} batch={batch} split_k={S} is "
+                f"more than {_INT32_MAX} blocks"
+            )
+
+    if A4W4_BPRESHUFFLE_CO_MODE[inst.co_variant] != 2:
+        if split_k > 1:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid} does not split K (split_k={split_k})"
+            )
+        check_blocks(1)
+        return 1, 0
+    S = split_k
+    if S == 0:
+        S = next(
+            (
+                s
+                for s in (8, 4, 2)
+                if tiles * s <= cu_num
+                and K % (s * inst.B_K) == 0
+                and 4 * s * padded <= _SPLITK_PARTIAL_BYTES_MAX
+                and batch * M <= _SPLITK_REDUCE_ROWS_MAX
+            ),
+            1,
+        )
+    if K % (S * inst.B_K):
+        raise ValueError(
+            f"OPUS a4w4 kid {kid}: K={K} is not a multiple of "
+            f"split_k * {inst.B_K} (split_k={S})"
+        )
+    check_blocks(S)
+    if S == 1:
+        return 1, 0
+    return S, partials(S)
+
+
 # ---- Execution adapters (opus_gemm / opus_bmm, gemm_afp4wfp4_opus) -----------
 
 
@@ -288,6 +476,8 @@ def _launch_a4w4_bmm(
     split_k: int = 0,
     workspace: Tensor | None = None,
     route_arch: str | None = None,
+    route_cu_num: int | None = None,
+    layout: str = "plain",
 ) -> Tensor:
     """Launch batch-first ``[B,M,K/2] x [B,N,K/2] -> bf16 [B,M,N]``.
 
@@ -296,9 +486,15 @@ def _launch_a4w4_bmm(
     """
     batch, M, K2 = map(int, XQ.shape)
     device_arch, cu_num = _device_arch_and_cu(XQ.device)
-    abi_split_k, ws_numel = _a4w4_plan(
+    # Per layout: the planner and the raw entry.
+    plan, raw = (
+        (_a4w4_bpreshuffle_plan, _opus_gemm_a4w4_bpreshuffle_launch_raw)
+        if layout == "bpreshuffle"
+        else (_a4w4_plan, _opus_gemm_a4w4_launch_raw)
+    )
+    abi_split_k, ws_numel = plan(
         route_arch or device_arch,
-        cu_num,
+        route_cu_num or cu_num,
         int(kid),
         M,
         int(WQ.shape[1]),
@@ -308,9 +504,7 @@ def _launch_a4w4_bmm(
     )
     workspace, on_device = _prepare_a4w4_launch(kid, ws_numel, workspace, XQ.device)
     with on_device:
-        _opus_gemm_a4w4_launch_raw(
-            XQ, WQ, Y, x_scale, w_scale, workspace, int(kid), abi_split_k
-        )
+        raw(XQ, WQ, Y, x_scale, w_scale, workspace, int(kid), abi_split_k)
     return Y
 
 
@@ -334,6 +528,7 @@ def _check_a4w4_dtypes(
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
     output_dtype: torch.dtype,
+    fp16_output: bool = False,
 ) -> None:
     """The operand / output dtype rule every a4w4 layout shares."""
     if input_dtype != dtypes.fp4x2 or weight_dtype != dtypes.fp4x2:
@@ -341,6 +536,8 @@ def _check_a4w4_dtypes(
             f"OPUS a4w4 kid {kid} requires fp4x2 XQ/WQ; got "
             f"{input_dtype}/{weight_dtype}"
         )
+    if output_dtype == torch.float16 and fp16_output:  # the kid has an fp16 build
+        return
     if output_dtype != torch.bfloat16:
         raise ValueError(f"OPUS a4w4 kid {kid} requires bf16 Y; got {output_dtype}")
 
@@ -365,13 +562,16 @@ def _validate_a4w4_public_contract(
     has_x_scale: bool,
     has_w_scale: bool,
     has_bias: bool,
+    kid_layout: str = "plain",
+    fp16_output: bool = False,
 ) -> None:
     """Immutable per-kid contract checked (and cached) by ``dispatch._resolve_contract``."""
-    _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype)
-    if layout != "plain":
+    _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype, fp16_output)
+    if layout != kid_layout:
+        name = "row-major" if kid_layout == "plain" else kid_layout
         raise ValueError(
-            f"OPUS kid {kid} is an a4w4 row-major kid and requires "
-            f"layout='plain'; got {layout!r}"
+            f"OPUS kid {kid} is an a4w4 {name} kid and requires "
+            f"layout={kid_layout!r}; got {layout!r}"
         )
     _check_a4w4_scales_and_bias(has_x_scale, has_w_scale, has_bias)
 
