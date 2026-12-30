@@ -92,10 +92,11 @@ _CHAIN_ROWS = {
         # all 8 column blocks of the head (the 48-row entry gives a wave 4), the
         # activation by TDM, a rank's own K part kept in LDS.
         # MI455X, one GPU, hipgraph of 60 layers of the served attention chain at
-        # 8 x 202K tokens: 55.0 -> 51.1 us a layer at 64 rows, 53.4 -> 49.4 at 56, 0
-        # differing bytes against the unfused pair (an upper bound: the unfused pair
-        # ran slower there than in serving, where the chain makes QKV + q/k-norm
-        # 9.7 % faster a layer).
+        # 8 x 202K tokens: 55.0 -> 51.1 us a layer at 64 rows, 53.4 -> 49.4 at 56 (an
+        # upper bound: the unfused pair ran slower there than in serving, where the
+        # chain makes QKV + q/k-norm 9.7 % faster a layer). Not bitwise against the
+        # unfused pair: its FP32 K order is not the GEMM's (rare bf16 values flip one
+        # ulp, as above), and end-to-end greedy text can diverge.
         (64, (64, 1, 3, 8, 1, 1, 2, 2, 1, 1)),
     ],
 }
