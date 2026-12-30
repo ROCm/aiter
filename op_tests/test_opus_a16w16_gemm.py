@@ -1273,6 +1273,228 @@ def test_global_a16_stale_opus_row_keeps_framework_fallback(monkeypatch):
     assert "kid=999999, splitK=2" in stale_warnings[0]
 
 
+def test_tuned_opus_fast_path_routing_and_meta_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import aiter.tuned_gemm as tuned
+    from aiter.ops.opus import gemm_op_a16w16 as opus_a16w16
+
+    x = torch.empty((4, 8), dtype=torch.bfloat16)
+    w = torch.empty((6, 8), dtype=torch.bfloat16)
+    plan = SimpleNamespace(resolved_kid=12, abi_split_k=0, workspace_spec=None)
+    cfg = {"libtype": "opus", "solidx": 12, "splitK": 0, "_opus_plan": plan}
+
+    # Contiguous default allocation and contiguous bias use the resolved fast path.
+    fast, pub = mock.Mock(), mock.Mock()
+    monkeypatch.setattr(tuned, "_opus_launch_resolved", fast)
+    monkeypatch.setattr(tuned, "_opus_launch", pub)
+    monkeypatch.setattr(tuned, "_DEFAULT_OPUS_LAUNCH", pub)
+    tuned.opus_gemm(x, w, 12, config=cfg)
+    tuned.opus_gemm(x, w, 12, bias=torch.empty((6,), dtype=torch.bfloat16), config=cfg)
+    assert fast.call_count == 2 and pub.call_count == 0
+
+    # Non-contiguous or shape-mismatched out=/bias/weights fall back to _opus_launch.
+    tuned.opus_gemm(
+        x, w, 12, config=cfg, out=torch.empty((6, 4), dtype=torch.bfloat16).t()
+    )
+    tuned.opus_gemm(x, w, 12, config=cfg, out=torch.empty((2, 6), dtype=torch.bfloat16))
+    tuned.opus_gemm(
+        x, w, 12, bias=torch.empty((12,), dtype=torch.bfloat16)[::2], config=cfg
+    )
+    tuned.opus_gemm(x, torch.empty((6, 16), dtype=torch.bfloat16), 12, config=cfg)
+    assert fast.call_count == 2 and pub.call_count == 4
+
+    # Monkeypatched _opus_launch bypasses _opus_launch_resolved.
+    patched = mock.Mock()
+    monkeypatch.setattr(tuned, "_opus_launch", patched)
+    tuned.opus_gemm(x, w, 12, config=cfg)
+    assert fast.call_count == 2 and patched.call_count == 1
+
+    # Meta tensors inside _launch_a16w16_gemm_resolved route to the guarded raw op.
+    raw, direct = mock.Mock(), mock.Mock()
+    monkeypatch.setattr(opus_a16w16, "_opus_gemm_a16w16_launch_raw", raw)
+    monkeypatch.setattr(opus_a16w16, "_opus_gemm_a16w16_launch_direct", direct)
+    xm = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
+    wm = torch.empty((6, 8), dtype=torch.bfloat16, device="meta")
+    ym = torch.empty((4, 6), dtype=torch.bfloat16, device="meta")
+    assert opus_a16w16._launch_a16w16_gemm_resolved(xm, wm, ym, None, plan) is ym
+    assert raw.call_count == 1 and direct.call_count == 0
+
+    # Public gemm_a16w16_out: strided out= on a tuned OPUS row falls back to Torch
+    # (preserving intervening columns), while contiguous out= stays on OPUS.
+    x_pub = torch.randn((4, 8), dtype=torch.bfloat16)
+    w_pub = torch.randn((6, 8), dtype=torch.bfloat16)
+    ref = torch.nn.functional.linear(x_pub, w_pub)
+    opus_calls = []
+
+    def fake_opus(xq, wq, y, bias, _plan):
+        opus_calls.append(y.stride())
+        y.copy_(torch.nn.functional.linear(xq, wq, bias))
+        return y
+
+    monkeypatch.setattr(
+        tuned._opus_arch, "_device_arch_and_cu", lambda _dev: ("gfx942", 80)
+    )
+    monkeypatch.setattr(tuned, "get_GEMM_A16W16_config", lambda **_kw: cfg)
+    monkeypatch.setattr(tuned, "_opus_launch_resolved", fake_opus)
+    monkeypatch.setattr(tuned, "_opus_launch", pub)
+    monkeypatch.setattr(tuned, "_DEFAULT_OPUS_LAUNCH", pub)
+
+    buf = torch.full((4, 12), -3.5, dtype=torch.bfloat16)
+    tuned.gemm_a16w16_out(x_pub, w_pub, out=buf[:, ::2])
+    assert len(opus_calls) == 0
+    assert torch.equal(buf[:, ::2], ref)
+    assert bool((buf[:, 1::2] == -3.5).all())
+
+    padded = torch.full((4, 10), -3.5, dtype=torch.bfloat16)
+    tuned.gemm_a16w16_out(x_pub, w_pub, out=padded[:, :6])
+    assert len(opus_calls) == 0
+    assert torch.equal(padded[:, :6], ref)
+    assert bool((padded[:, 6:] == -3.5).all())
+
+    contig = torch.empty((4, 6), dtype=torch.bfloat16)
+    tuned.gemm_a16w16_out(x_pub, w_pub, out=contig)
+    assert opus_calls == [(6, 1)]
+    assert torch.equal(contig, ref)
+
+
+def test_tuned_opus_fast_path_matches_reference(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    import aiter.tuned_gemm as tuned
+    from aiter.ops.opus import opus_gemm
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gfx, cu_num = tuned._opus_arch._device_arch_and_cu(device)
+    candidates = ((16, 32, 2048), (512, 576, 6144), (12288, 512, 7168))
+    picked = None
+    for m, n, k in candidates:
+        cfg = tuned.get_GEMM_A16W16_config(
+            M=m,
+            N=n,
+            K=k,
+            bias=False,
+            dtype=torch.bfloat16,
+            otype=torch.bfloat16,
+            gfx=gfx,
+            cu_num=cu_num,
+        )
+        if cfg["libtype"] == "opus" and cfg.get("_opus_plan") is not None:
+            picked = (m, n, k, cfg)
+            break
+    if picked is None:
+        pytest.skip(f"no tuned BF16 OPUS shape configured for {(gfx, cu_num)}")
+
+    m, n, k, cfg = picked
+    gen = torch.Generator(device=device).manual_seed(0x9820)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
+    w = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen)
+
+    hits = []
+    orig = tuned._opus_launch_resolved
+
+    def spy(*args, **kwargs):
+        hits.append(1)
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(tuned, "_opus_launch_resolved", spy)
+    actual = tuned.tgemm.mm(x, w)
+    expected = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    opus_gemm(
+        x,
+        w,
+        expected,
+        kid=int(cfg["solidx"]),
+        split_k=int(cfg.get("splitK", 0)),
+        family="a16w16",
+    )
+    torch.cuda.synchronize()
+    assert hits == [1]
+    assert torch.equal(actual, expected)
+    _assert_matches_golden(actual, x, w)
+
+
+def test_compile_ops_bound_cache_invalidation(monkeypatch):
+    import types
+    from unittest import mock
+
+    from aiter.jit import core as jit_core
+
+    mds = getattr(jit_core, "__mds")
+    torch_guard = sys.modules["torch_guard"]
+
+    def make_mod(fn_name, fn):
+        mod = types.ModuleType("fake_mod")
+        fn.__doc__ = "Members:"
+        setattr(mod, fn_name, fn)
+        mod.__file__ = "/tmp/fake_mod.so"
+        mod._set_current_hip_stream = mock.Mock()
+        return mod
+
+    mod1 = make_mod("op", lambda t, k: (t, k))
+    mod2 = make_mod("op", lambda t, k: ("m2", k))
+    core1, core2 = types.ModuleType("c1"), types.ModuleType("c2")
+    core1.__file__, core2.__file__ = "/tmp/c1.so", "/tmp/c2.so"
+    md_name = "_test_opus_bound_cache"
+    hooks = (lambda t: f"conv:{tuple(t.shape)}", torch.Tensor, lambda _d: 7, lambda: 0)
+
+    monkeypatch.setitem(mds, md_name, mod1)
+    monkeypatch.setitem(mds, "module_aiter_core", core1)
+    get_mod = mock.Mock(side_effect=lambda name: mds[name])
+    abi_chk = mock.Mock(return_value=True)
+    monkeypatch.setattr(jit_core, "get_module", get_mod)
+    monkeypatch.setattr(jit_core, "_pybind_develop_hooks", lambda: hooks)
+    monkeypatch.setattr(jit_core, "_raise_on_pybind11_abi_split", abi_chk)
+    monkeypatch.setattr(jit_core, "AITER_REBUILD", False)
+    monkeypatch.setattr(
+        torch_guard, "NONE_WRAPPED_OP", [*torch_guard.NONE_WRAPPED_OP, "_test_dev_op"]
+    )
+
+    @jit_core.compile_ops(md_name, fc_name="op", develop=True, direct_eager=True)
+    def _test_dev_op(x: torch.Tensor, k: int) -> int: ...
+
+    t = torch.empty((2, 4), dtype=torch.bfloat16)
+    assert _test_dev_op(t, 1) == ("conv:(2, 4)", 1)
+    assert _test_dev_op(t, 2) == ("conv:(2, 4)", 2)  # cache hit
+    assert get_mod.call_count == 1 and abi_chk.call_count == 1
+
+    mds["module_aiter_core"] = core2  # invalidates on core reload
+    assert _test_dev_op(t, 3) == ("conv:(2, 4)", 3)
+    assert get_mod.call_count == 2 and abi_chk.call_count == 2
+
+    mds[md_name] = mod2  # invalidates on module reload
+    assert _test_dev_op(t, 4) == ("m2", 4)
+    assert get_mod.call_count == 3
+
+    assert _test_dev_op(t, 5, custom_build_args={"verbose": False}) == ("m2", 5)
+    assert get_mod.call_count == 4
+
+    # Mismatched pybind11 ABI must not cache on a None-only call: the next
+    # tensor call must still hit _raise_on_pybind11_abi_split and raise.
+    monkeypatch.undo()
+    monkeypatch.setitem(mds, md_name, mod1)
+    monkeypatch.setitem(mds, "module_aiter_core", core1)
+    monkeypatch.setattr(jit_core, "get_module", lambda name: mds[name])
+    monkeypatch.setattr(jit_core, "_pybind_develop_hooks", lambda: hooks)
+    monkeypatch.setattr(
+        jit_core, "_pybind11_abi_keys", lambda *_: ("abi_mod", "abi_core")
+    )
+    monkeypatch.setattr(jit_core, "AITER_REBUILD", False)
+    monkeypatch.setattr(
+        torch_guard,
+        "NONE_WRAPPED_OP",
+        [*torch_guard.NONE_WRAPPED_OP, "_test_abi_split_op"],
+    )
+
+    @jit_core.compile_ops(md_name, fc_name="op", develop=True, direct_eager=True)
+    def _test_abi_split_op(x: torch.Tensor | None, k: int) -> int: ...
+
+    assert _test_abi_split_op(None, 1) == (None, 1)
+    with pytest.raises(RuntimeError, match="different pybind11 ABI"):
+        _test_abi_split_op(t, 2)
+
+
 def _capture_shape_driven_opus_launch(monkeypatch, *, arch, tuned_config):
     from aiter.ops import opus
     from aiter.ops.opus import gemm_op_a16w16, policy
