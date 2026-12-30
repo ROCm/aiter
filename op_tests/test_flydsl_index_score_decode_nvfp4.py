@@ -397,9 +397,10 @@ def check_score_plan_bitwise(dev="cuda"):
     ``ATOM_M3_DECODE_INDEX_SHARED_PLAN``): a call that writes the records
     (``_pw``) and a later call that reads them (``_pr``) against the call
     without a plan, bit for bit: the written plane, ids, table rows and
-    context lengths. A reader takes its records, not the lengths: on zeroed
-    records it scores no block, so a ``_pr`` launch that fell back to planning
-    itself would show. Records too few for the scorer's grid are refused."""
+    context lengths. A reader takes its records, not the lengths or the block
+    table: on zeroed records it scores no block, and on a zeroed block table it
+    scores the same plane, so a ``_pr`` launch that fell back to planning itself
+    or reloaded its window would show. Records too few for the grid are refused."""
     import aiter.ops.flydsl.index_score_decode as op
 
     cells = [
@@ -456,6 +457,14 @@ def check_score_plan_bitwise(dev="cuda"):
             score_plan=torch.zeros_like(plan),
         )  # fmt: skip
         assert torch.isnan(score).all(), f"_pr ignored its records, lens {lens[:4]}"
+        score.fill_(float("nan"))
+        op.index_topk_decode_nvfp4(
+            q, payload, scale, score, torch.zeros_like(bt), seq_lens, D**-0.5,
+            query_len, ids, 1, 1, score_plan=plan,
+        )  # fmt: skip
+        assert torch.equal(
+            score.view(torch.int32), outs[0][0]
+        ), f"_pr read the block table, lens {lens[:4]}"
     try:
         op.index_topk_decode_nvfp4(
             q, payload, scale, score, bt, seq_lens, D**-0.5, query_len, ids, 1, 1,
