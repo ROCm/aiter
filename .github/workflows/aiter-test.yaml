@@ -1038,7 +1038,11 @@ jobs:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
     needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels]
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      flydsl_run: ${{ steps.flydsl.outputs.run }}
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
       expected_standard_runners: ${{ steps.standard_matrix.outputs.expected_runners }}
@@ -1048,6 +1052,27 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      # Only scheduled main builds can supply executable objects to other runs.
+      - name: Find FlyDSL snapshot
+        id: flydsl
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Temporary same-run cold/warm experiment, removed after measurement.
+          if [[ "$GITHUB_HEAD_REF" == ci/flydsl-runtime-cache ]]; then
+            if (( GITHUB_RUN_ATTEMPT > 1 )); then
+              echo "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/aiter-test.yaml/runs?branch=main&event=schedule&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
       - name: Split Aiter Tests (8 shards)
         run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
@@ -1212,7 +1237,12 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Tests (1 GPU)
     needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
+    permissions:
+      contents: read
+      actions: read
     env:
+      FLYDSL_SNAPSHOT: flydsl-v1-${{ matrix.label }}-${{ matrix.shard_total }}-${{ matrix.shard_idx }}
+      FLYDSL_RUN: ${{ needs.split_aiter_tests.outputs.flydsl_run }}
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
     strategy:
@@ -1592,6 +1622,31 @@ jobs:
           aiter_test \
           bash -c "pip show amd-aiter || true"
 
+      # Stage outside the checkout. Never expose a partially downloaded snapshot.
+      - name: Download FlyDSL snapshot
+        id: flydsl_download
+        if: env.FLYDSL_RUN != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FLYDSL_RUN }}
+          name: ${{ env.FLYDSL_SNAPSHOT }}
+          path: ${{ runner.temp }}/flydsl-input
+
+      - name: Restore FlyDSL snapshot
+        if: steps.flydsl_download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          docker exec -i aiter_test bash -ec '
+            mkdir /tmp/flydsl-stage
+            tar -xf - -C /tmp/flydsl-stage
+            mv -T /tmp/flydsl-stage /tmp/ci-flydsl
+            find /tmp/ci-flydsl -name "*.o" > /tmp/restored-objects
+          ' < "$RUNNER_TEMP/flydsl-input/cache.tar"
+
       - name: Tests
         timeout-minutes: 120
         env:
@@ -1608,10 +1663,62 @@ jobs:
           fi
           docker exec \
           -w /workspace \
+          -e FLYDSL_RUNTIME_CACHE_DIR=/tmp/ci-flydsl \
+          -e AITER_FLYDSL_AOT_CACHE_DIR=/tmp/ci-flydsl/aot \
+          -e CI_FLYDSL_MEASURE=1 \
+          -e AITER_FLYDSL_AOT_CACHE=verify \
           "${iteration_env[@]}" \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"
+
+      - name: Measure cross-run AOT object reuse
+        if: always()
+        continue-on-error: true
+        run: |
+          docker exec -i aiter_test python3 - <<'PY'
+          from pathlib import Path
+
+          def lines(name):
+              path = Path("/tmp") / name
+              return path.read_text().splitlines() if path.exists() else []
+
+          restored = set(lines("restored-objects"))
+          loads = lines("loaded-objects")
+          unique = set(loads)
+          print(f"FlyDSL restored={len(restored)} loads={len(loads)} hits={sum(p in restored for p in loads)} unique={len(unique)} reused={len(unique & restored)}")
+          PY
+
+      # Publish cold snapshots only. Exclude failed replays, locks and logs.
+      - name: Pack FlyDSL snapshot
+        id: flydsl_pack
+        if: >-
+          (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && github.head_ref == 'ci/flydsl-runtime-cache' &&
+           github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == '1')
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          docker exec aiter_test bash -ec '
+            set -o pipefail
+            cd /tmp/ci-flydsl
+            find . -type f \( -name "*.o" -o -name "*.json" -o -name "*.pkl" \
+              -o -name "*.done" -o -name fingerprint.manifest \) -print0 |
+              tar --null -T - -cf -
+          ' > "$RUNNER_TEMP/cache.tar"
+          du -h "$RUNNER_TEMP/cache.tar"
+
+      - name: Publish FlyDSL snapshot
+        if: steps.flydsl_pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.FLYDSL_SNAPSHOT }}
+          path: ${{ runner.temp }}/cache.tar
+          compression-level: 1
+          retention-days: 3
+          overwrite: true
 
       - name: Collect test logs
         if: always()
