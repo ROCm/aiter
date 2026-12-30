@@ -74,8 +74,10 @@ def test_ep8_eplb_copies_keep_the_helper_protocol(monkeypatch, experts):
     cfg = _config(16384, world=8, experts=experts)
     out = mk.compact_variants(cfg)
     assert out[-1][1] == 8 * 16384  # placed weights have no staged fallback
-    assert out[-1][2]["ep4"] == "plain" and "ep4" not in out[-2][2]
-    assert out[-1][0] == 8 * (896 if experts == 384 else 1280)
+    helper = [v for v in out if "ep4" in v[2]]
+    assert helper == out[-len(helper) :] and len(helper) == (2 if experts == 384 else 1)
+    assert all(v[2]["ep4"] == "plain" for v in helper)
+    assert helper[0][0] == 8 * (896 if experts == 384 else 1280)
 
 
 def test_ep8_copies_the_placement_refuses_keep_the_generic_path(monkeypatch):
@@ -144,9 +146,12 @@ def test_late_g2_claim(monkeypatch, placed):
             assert bool(tile.get("late_g2")) == (world != 8 or hi <= 384 * 8)
         out = mk.compact_variants(cfg)
         late = [(lo // world, hi // world) for lo, hi, t, _ in out if t.get("late_g2")]
-        assert late == ([(256, 512)] if world == 16 else [])
+        assert late == {4: [], 8: [(896, 1280)], 16: [(256, 512)]}[world]
         # The cut leaves no step without a kernel.
         assert [v[0] for v in out[1:]] == [v[1] for v in out[:-1]]
+    # EPLB copies start the EP8 helper past the steps that gain.
+    copies = mk.compact_variants(_config(16384, world=8, experts=448))
+    assert not any(v[2].get("late_g2") for v in copies)
     cfg = _config(16384, world=4, experts=376)
     assert not any(v[2].get("late_g2") for v in mk.slots_variants(cfg))
 

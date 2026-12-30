@@ -128,6 +128,11 @@ EP16_PLACED_SLOTS_STEPS = ((96, 32), (None, 64))
 #: -> 152.8 and 159.7 -> 162.2. The helper protocol gains nothing at EP4.
 LATE_G2_TOKENS = {16: 512}
 EP8_LATE_G2_SLOTS_TOKENS = 384
+#: EP8's helper protocol, 384 experts, claims late from EP8_SPLIT_AFTER to
+#: this. Plain weights, uniform and Zipf(1): 1024 tokens 193.3 -> 184.2 and
+#: 223.3 -> 216.8, 1280 209.4 -> 207.1 and 246.5 -> 243.3; 4096 419.0 ->
+#: 426.1 and 506.1 -> 505.6. With copies it starts later and gains nothing.
+EP8_LATE_G2_HELPER_TOKENS = 1280
 #: World sizes whose slots kernels also reserve in batches when the shared
 #: experts run in the megakernel; EP2 is not measured. One FP8 shared expert,
 #: plain weights, us a layer, one atomic a route -> batches. EP4: recorded
@@ -998,12 +1003,17 @@ def compact_variants(config) -> list:
 
 def _split_late_g2(config, variants) -> list:
     """compact_variants' rows cut at LATE_G2_TOKENS, the lower part claiming
-    late. Rows of the helper protocol (``ep4``) stay whole."""
+    late. Rows of the helper protocol (``ep4``) stay whole, but for EP8's
+    with 384 experts, cut at EP8_LATE_G2_HELPER_TOKENS."""
     upto = LATE_G2_TOKENS.get(config.world_size, 0) if _dsv_stream(config) else 0
-    cut = config.world_size * upto
+    helper = config.world_size == 8 and config.geometry.experts == 384
     out = []
     for lo, hi, tile, ctas in variants:
-        if lo < cut and "ep4" not in tile:
+        cut = config.world_size * upto
+        if "ep4" in tile:
+            late = helper and lo >= config.world_size * EP8_SPLIT_AFTER
+            cut = config.world_size * EP8_LATE_G2_HELPER_TOKENS if late else 0
+        if lo < cut:
             out.append((lo, min(hi, cut), dict(tile, late_g2=1), ctas))
             lo = cut
         if lo < hi:

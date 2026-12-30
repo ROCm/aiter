@@ -464,6 +464,10 @@ def make_megakernel(
     )
 
     EP4 = bool(ep4 and not SE)
+    if ep4 and SE and COMPACT:
+        # Without the helper exchange the late claim costs up to 1.3% here
+        # (EP8, 960-1280 tokens a rank).
+        late_g2 = 0
     IS_EP4 = EP4 and npes == 4
     IS_EP8 = EP4 and npes == 8
     IS_EP16 = EP4 and npes == 16
