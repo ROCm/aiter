@@ -36,7 +36,7 @@ from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
 from ..problem import ScaleSpec, scale_spec
 from ..shapes import get_inter_dim
-from .base import Cap, Params, Segment
+from .base import FIXED_SWIGLU, Cap, Params, Segment
 from .ck import (
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
@@ -449,13 +449,16 @@ class AsmStage1(Stage1):
     @property
     def capabilities(self):
         # The kernel tables (`get_cfg` in asm_moe_2stage.cu): fp8 with or without
-        # doweight, int8 without; per-tensor runs as per-token; g1u1 only.
+        # doweight, int8 without; per-tensor runs as per-token; g1u1 only. `asm_stage1`
+        # clamps a SiLU only after a split-K reduction, and `build` passes no ksplit.
         int8 = tuple(
             replace(cap, features=cap.features - {"doweight_stage1"})
             for cap in int8_per_tensor_caps() + int8_per_token_caps()
         )
         caps = a8w8_per_tensor_caps() + a8w8_per_token_caps() + int8
-        return tuple(replace(cap, g1u1=frozenset({True})) for cap in caps)
+        return tuple(
+            replace(cap, g1u1=frozenset({True}), clamps=FIXED_SWIGLU) for cap in caps
+        )
 
     def reads(self, p):
         return (Buf("sorted", None), Buf("tokens", p.act_in))
@@ -473,11 +476,6 @@ class AsmStage1(Stage1):
             activation=p.activation.activation,
             quant_type=p.quant_type,
         )
-
-    def stage1_args(self, run, activation):
-        if run.stage1_func is asm_stage1 and activation.silu_limit is not None:
-            return {"swiglu_limit": activation.silu_limit}
-        return {}
 
     def param_space(self, p):
         if not (self.accepts(p) and tunable(p)):
@@ -503,7 +501,9 @@ class AsmStage1Blockscale(AsmStage1):
 
     @property
     def capabilities(self):
-        return a8w8_blockscale_caps()
+        return tuple(
+            replace(cap, clamps=FIXED_SWIGLU) for cap in a8w8_blockscale_caps()
+        )
 
     def param_space(self, p):
         """None where its stage 2, CK, does not build (`ck.ck_module_builds`)."""
@@ -541,21 +541,24 @@ class AsmStage1Blockscale(AsmStage1):
 # The formats a tuned 1-stage row runs beyond the keys of the legacy
 # `fused_moe_1stage_dict` (`ranking.FMOE_1STAGE_KEYS`), which only gate legacy's untuned
 # default: legacy's tuner times these kernel tables and legacy dispatch runs the row
-# without the dict. Same key layout; `_F8` stands for the arch's fp8.
-_S, _G = ActivationType.Silu, ActivationType.Gelu
-_TOK, _1X128 = QuantType.per_Token, QuantType.per_1x128
+# without the dict. Same key layout; `_F8` stands for the arch's fp8. The gfx942 MXFP8
+# x MXFP4 SiTUv2 kernel (`pertokenMXfp4Fp8_g1u1_novs_situv2`) reads w1 relaid for it.
+_S, _G, _SITU = ActivationType.Silu, ActivationType.Gelu, ActivationType.Situv2
+_TOK, _1X128, _1X32 = QuantType.per_Token, QuantType.per_1x128, QuantType.per_1x32
 _F8 = "fp8"
-_BF, _I8 = dtypes.bf16, dtypes.i8
+_BF, _I8, _FP4 = dtypes.bf16, dtypes.i8, dtypes.fp4x2
 FMOE_1STAGE_TUNED_KEYS = {
     "gfx942": frozenset({
         (_G, _1X128, _BF, _F8, _F8, True, False),
         (_S, _TOK,   _BF, _F8, _F8, True, True),
         (_G, _TOK,   _BF, _F8, _F8, True, True),
+        (_SITU, _1X32, _BF, _F8, _FP4, True, False),
     }),
     "gfx950": frozenset({
-        (_G, _TOK,   _BF, _F8, _F8, True, True),
-        (_S, _TOK,   _BF, _I8, _I8, True, False),
-        (_G, _TOK,   _BF, _I8, _I8, True, False),
+        (_G,    _TOK,  _BF, _F8, _F8,  True, True),
+        (_S,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_G,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_SITU, _1X32, _BF, _FP4, _FP4, True, False),
     }),
 }
 # fmt: on
@@ -574,7 +577,9 @@ def fmoe_1stage_formats(arch):
 
 
 def fmoe_1stage_caps():
-    """One `Cap` per format of `fmoe_1stage_formats`, on the arch that lists it."""
+    """One `Cap` per format of `fmoe_1stage_formats`, on the arch that lists it; with
+    padding off per-1x32 (the kernels get `intermediate_pad`, the padded weights are
+    zero)."""
     caps = []
     for arch in ("gfx942", "gfx950"):
         for key in sorted(fmoe_1stage_formats(arch), key=str):
@@ -596,6 +601,8 @@ def fmoe_1stage_caps():
                     gate_mode=frozenset({"separated"}),
                     g1u1=frozenset({g1u1}),
                     features=frozenset(features),
+                    pads=quant_type != QuantType.per_1x32,
+                    clamps=FIXED_SWIGLU,
                 )
             )
     return tuple(caps)
@@ -617,9 +624,14 @@ class AsmFmoe1Stage(Segment):
         return super().owns(kernel) and kernel.stage is None
 
     def reads(self, p):
-        # The plain sort, or the FLAT pass-through for FLAT rows.
+        # The plain sort, the FLAT pass-through for FLAT rows, or the post-reduction
+        # sort for post-reduction rows.
         return (
-            Buf("sorted", None, rows=frozenset({"expert_sorted", "flat"})),
+            Buf(
+                "sorted",
+                None,
+                rows=frozenset({"expert_sorted", "flat", "post_reduce"}),
+            ),
             CALL_INPUT,
         )
 

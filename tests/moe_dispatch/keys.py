@@ -396,6 +396,14 @@ def _feature_variants(arch_fp8):
             {"has_activation_scales": True, "_has_input_activation_scales": True},
         ),
         "fp8_input": ({}, {"input_dtype": arch_fp8, "has_activation_scales": True}),
+        "fp8_input_a1_scale": (
+            {},
+            {
+                "input_dtype": arch_fp8,
+                "has_activation_scales": True,
+                "_has_input_activation_scales": True,
+            },
+        ),
         "fp8_input_no_scales": ({}, {"input_dtype": arch_fp8}),
         "scatter": ({}, {"has_stage2_scatter": True}),
         "unshuffled": ({}, {"is_shuffled": False, "opus_weights_shuffled": False}),
@@ -403,9 +411,23 @@ def _feature_variants(arch_fp8):
         "bias1": ({}, {"has_stage1_bias": True}),
         "bias2": ({}, {"has_stage2_bias": True}),
         "gate_interleave": ({}, {"gate_mode": GateMode.INTERLEAVE}),
+        "gate_interleave_act_scales": (
+            {},
+            {"gate_mode": GateMode.INTERLEAVE, "has_activation_scales": True},
+        ),
+        "gate_interleave_input_act_scales": (
+            {},
+            {
+                "gate_mode": GateMode.INTERLEAVE,
+                "has_activation_scales": True,
+                "_has_input_activation_scales": True,
+            },
+        ),
         "gate_up_interleave": ({}, {"gate_up_interleave": True}),
         "limit0": ({}, {"swiglu_limit": 0.0}),
         "limit7": ({}, {"swiglu_limit": 7.0}),
+        "limit3": ({}, {"swiglu_limit": 3.0}),
+        "limitinf": ({}, {"swiglu_limit": float("inf")}),
         "exclude_mxmoe": ({}, {"_exclude_mxmoe": True}),
         "block_size_M": ({}, {"block_size_M": 64}),
         "q_dtype_a2": ({}, {"q_dtype_a2": arch_fp8}),
