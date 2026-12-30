@@ -16,6 +16,7 @@ from aiter.ops.triton._triton_kernels.fusions.fused_rmsnorm_add import (
     _triton_fused_rms_kernel,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
+from aiter.ops.triton.utils.common_utils import tdm_aligned
 from aiter.ops.triton.utils.config_utils import (
     USE_LRU_CACHE,
     get_config_cu_num,
@@ -43,12 +44,11 @@ def _get_config(arch: str, cu_num: int, M: int, N: int) -> dict:
 def _can_use_tdm(rows, weight, BLOCK_M, BLOCK_N):
     """TDM needs 16-byte aligned base pointers and row strides, and the tiles of
     all row tensors and of the weight must fit in LDS together."""
-    es = weight.element_size()
-    lds_bytes = (len(rows) * BLOCK_M + 1) * BLOCK_N * es
+    lds_bytes = (len(rows) * BLOCK_M + 1) * BLOCK_N * weight.element_size()
     return (
         lds_bytes <= get_lds_capacity_bytes(get_arch())
-        and weight.data_ptr() % 16 == 0
-        and all(t.data_ptr() % 16 == 0 and t.stride(0) * es % 16 == 0 for t in rows)
+        and tdm_aligned(weight, ())
+        and all(tdm_aligned(t, (0,)) for t in rows)
     )
 
 

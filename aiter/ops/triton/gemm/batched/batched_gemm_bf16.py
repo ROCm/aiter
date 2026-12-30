@@ -14,6 +14,7 @@ from aiter.ops.triton._triton_kernels.gemm.batched.batched_gemm_bf16 import (
     _get_config,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.common_utils import tdm_aligned
 from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -30,13 +31,6 @@ def _is_gluon_available():
         return any(supported in get_arch() for supported in _GLUON_SUPPORTED_ARCHS)
     except Exception:  # noqa: BLE001
         return False
-
-
-def _tdm_aligned(t, dims):
-    """True when the base and the strides of dims are 16-byte aligned (TDM)."""
-    return t.data_ptr() % 16 == 0 and all(
-        t.stride(d) * t.element_size() % 16 == 0 for d in dims
-    )
 
 
 def _check_compute_bound_config(config):
@@ -68,7 +62,7 @@ def _compute_bound_unsupported(XQ, WQ, YQ, bias, config):
         return (
             "operands that are not K-contiguous or an output that is not N-contiguous"
         )
-    if not (_tdm_aligned(XQ, (0, 1)) and _tdm_aligned(WQ, (0, 2))):
+    if not (tdm_aligned(XQ, (0, 1)) and tdm_aligned(WQ, (0, 2))):
         return "operands that are not 16-byte aligned"
     return None
 
@@ -254,7 +248,7 @@ def batched_gemm_bf16(
         # stores. AITER_BATCHED_BF16_TDM_STORE=0 disables it.
         tdm_store = (
             YQ.stride(2) == 1
-            and _tdm_aligned(YQ, (0, 1))
+            and tdm_aligned(YQ, (0, 1))
             and os.environ.get("AITER_BATCHED_BF16_TDM_STORE", "1") == "1"
         )
 

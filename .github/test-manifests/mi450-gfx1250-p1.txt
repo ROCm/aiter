@@ -1,4 +1,4 @@
-# MI450/gfx1250 P1 operator selectors: 232 nodes.
+# MI450/gfx1250 P1 operator selectors: 233 nodes.
 #
 # Bounded from the P1 candidate files after a full gfx1250 triage; every node
 # passed on gfx1250 hardware. Each line is an exact selector and its node
@@ -126,5 +126,7 @@ op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[trit
 op_tests/triton_tests/gemm/basic/test_gemm_afp4wfp4.py::test_gemm_afp4_wfp4[triton-True-True-False-4096-4096-4096]
 
 # Fused RMSNorm with a residual add and the Gemma weight: the Gluon register
-# kernel (769, 2048) and the Gluon TDM kernel (2048, 4096).
+# kernel (769, 2048), the Gluon TDM kernel (2048, 4096), and the register fallback
+# for a weight that TDM cannot copy.
 op_tests/triton_tests/fusions/test_fused_rmsnorm_add.py::test_fused_rmsnorm_add_gemma 4
+op_tests/triton_tests/fusions/test_fused_rmsnorm_add.py::test_fused_rmsnorm_add_unaligned_weight
