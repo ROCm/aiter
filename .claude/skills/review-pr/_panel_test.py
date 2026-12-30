@@ -2115,8 +2115,90 @@ def test_a_finding_no_majority_decides_stops_the_gate(work, rows, votes, split, 
     out = capsys.readouterr().out
     assert f"NO MAJORITY on {split} (2 seat(s), 2 needed)" in out
     assert (work / "panel_tally.json").exists()
-    seat(work, "v3", votes[0])
+    # The seat made after it votes on the split ones alone (vote_on.json).
+    seat(work, "v3", [v for v in votes[0] if v[0] == split])
     assert gate(work) == 0
+
+
+TWO_SPLIT_ONE = (
+    [finding("a.py", 1, "warn", "K3"), finding("b.py", 2, "warn", "K3")],
+    [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED")],
+    [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED")],
+)
+
+
+def split_run(work):
+    """Two seats that decide r1.1.1 and split on r1.1.2: the gate stops at NO MAJORITY."""
+    rows, v1, v2 = TWO_SPLIT_ONE
+    union(work, [finder(work, "finder-a", rows)])
+    seat(work, "v1", v1)
+    seat(work, "v2", v2)
+    assert gate(work) == 1
+
+
+def test_a_seat_after_no_majority_votes_on_the_split_findings_alone(work, capsys):
+    """A reader seated to settle a split reads the split findings alone: the earlier
+    seats decided the rest, and no third vote moves a two-seat majority. One asked to
+    vote on them all ran out of time on a large PR before writing any ballot."""
+    split_run(work)
+    d = seat(work, "v3", None)
+    assert json.loads((d / "vote_on.json").read_text()) == ["r1.1.2"]
+    # Its ballot votes on r1.1.2 alone: a vote on the decided one is refused.
+    write_rows(
+        d / "ballot.jsonl",
+        [
+            {"id": "r1.1.1", "vote": "KILLED", "why": "x"},
+            {"id": "r1.1.2", "vote": "KILLED", "why": "x"},
+        ],
+    )
+    assert panel_cli("check-ballot", work, "v3").returncode == 1
+    assert gate(work) == 1 and "was decided before this seat" in capsys.readouterr().out
+    write_rows(d / "ballot.jsonl", [{"id": "r1.1.2", "vote": "KILLED", "why": "x"}])
+    assert panel_cli("check-ballot", work, "v3").returncode == 0
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
+    tally = json.loads((work / "panel_tally.json").read_text())
+    votes = {r["id"]: len(r["votes"]) for r in tally["decided"]}
+    assert votes == {"r1.1.1": 2, "r1.1.2": 3}
+
+
+def test_a_split_seat_that_does_not_vote_is_named_with_its_count(work, capsys):
+    split_run(work)
+    seat(work, "v3", None)
+    assert gate(work) == 1
+    assert "v3: no ballot.jsonl voting on 1 finding(s)" in capsys.readouterr().out
+
+
+def test_a_seat_made_beside_another_new_seat_votes_on_every_finding(work):
+    """Only the first seat after a NO MAJORITY gate is told what it left split: a seat
+    deletes that gate's tally, so the next one, made before any gate, votes on all; a
+    finding's majority is of the seats asked about it (v1, v2, v4 for r1.1.1)."""
+    split_run(work)
+    seat(work, "v3", [("r1.1.2", "SURVIVED")])
+    d = seat(work, "v4", [("r1.1.1", "KILLED"), ("r1.1.2", "KILLED")])
+    assert not (d / "vote_on.json").exists()
+    # r1.1.1: 2 of its 3 seats keep it, posted; r1.1.2: 2 of 4 each way, short of 3.
+    assert gate(work) == 1
+    tally = json.loads((work / "panel_tally.json").read_text())
+    out = {r["id"]: r["outcome"] for r in tally["decided"]}
+    assert out == {"r1.1.1": "posted", "r1.1.2": "undecided"}
+    write_rows(
+        d / "ballot.jsonl",
+        [
+            {"id": "r1.1.1", "vote": "KILLED", "why": "x"},
+            {"id": "r1.1.2", "vote": "SURVIVED", "why": "x"},
+        ],
+    )
+    assert gate(work) == 0
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1", "r1.1.2"]
+
+
+def test_a_vote_on_list_naming_no_finding_of_the_union_is_refused(work, capsys):
+    split_run(work)
+    d = seat(work, "v3", [("r1.1.2", "SURVIVED")])
+    (d / "vote_on.json").write_text('["r9.9.9"]')
+    assert gate(work) == 1 and nothing_to_post(work)
+    assert "vote_on.json is not a list of findings" in capsys.readouterr().out
 
 
 def test_findings_and_no_seat_is_a_panel_not_voted(work, capsys):

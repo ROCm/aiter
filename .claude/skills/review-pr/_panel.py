@@ -283,6 +283,11 @@ CARRY_END = " -->"
 # fetch.sh writes ARTIFACTS last, whole: a run holding it is a fetch that finished
 # (is_fetched).
 ARTIFACTS = "artifacts.txt"
+# A seat made after a gate stopped at NO MAJORITY: the ids of the findings that gate left
+# undecided, the only ones this seat votes on. The others the earlier seats decided, and
+# no later vote can move them; a reader asked to read them all ran out of time on a large
+# PR before writing a ballot (BALLOT NOT TAKEN).
+VOTE_ON = "vote_on.json"
 # A run's mark: fetch.sh writes it into the directory it takes, before anything else and
 # never on ARTIFACTS, so no seat holds one (is_work).
 RUN_MARK = "review-pr.run"
@@ -1890,9 +1895,11 @@ def check_ballot(work, name):
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
     # The rules a ballot's `class` may name: rules.json's, as the gate reads them.
     rules = read_json(pathlib.Path(work) / RULES).get("rules")
-    votes, void = ballot(d / BALLOT, ids, rules if isinstance(rules, list) else None)
+    only = vote_on(work, name, ids)
+    votes, void = ballot(d / BALLOT, ids, rules if isinstance(rules, list) else None, only)
     if ids and not votes and not void:
-        void = [f"{name}: no {BALLOT} voting on {len(ids)} finding(s)"]
+        n = len(ids if only is None else only)
+        void = [f"{name}: no {BALLOT} voting on {n} finding(s)"]
     for line in void:
         print(f"ballot {line}")
     print(f"check-ballot: seat {name}: {len(void)} problem(s)")
@@ -1914,6 +1921,42 @@ def seat_facts(work):
     return facts
 
 
+def left_undecided(work):
+    """The ids the last gate left undecided (NO MAJORITY), as its panel_tally.json says,
+    or None: no tally, none undecided, or a tally of other seats than the run holds now
+    (a seat made or a ballot checked since deletes it, so one left is that gate's)."""
+    if not (work / TALLY).is_file():
+        return None
+    tally = read_json(work / TALLY)
+    try:
+        if tally["seats"] != seats(work):
+            return None
+        split = [r["id"] for r in tally["decided"] if r["outcome"] == "undecided"]
+    except (KeyError, TypeError) as exc:
+        raise PanelError(f"{TALLY} is not what the gate writes: {exc}") from exc
+    return split or None
+
+
+def vote_on(work, name, ids):
+    """The ids the seat `name` votes on: those its VOTE_ON lists, or None for a seat
+    without one, which votes on every finding. PanelError where it is not a non-empty
+    list of distinct ids of the union."""
+    f = pathlib.Path(work) / SEATS / name / VOTE_ON
+    if not os.path.lexists(f):
+        return None
+    listed = read_json(f)
+    if (
+        not isinstance(listed, list)
+        or not listed
+        or not all(isinstance(i, str) and i in ids for i in listed)
+        or len(set(listed)) != len(listed)
+    ):
+        raise PanelError(
+            f"{SEATS}/{name}/{VOTE_ON} is not a list of findings of {UNION}"
+        )
+    return set(listed)
+
+
 def seat(work, name):
     """A verifier's own directory under WORK/seats, with only what it reads, and its own
     ARTIFACTS naming exactly the facts copied into it. It is made whole beside the
@@ -1922,6 +1965,7 @@ def seat(work, name):
     every later stage's, so no card decided without this seat is left to post. A
     union with no finding and none open has nothing to vote on, and takes no seat."""
     work = pathlib.Path(work)
+    split = left_undecided(work)
     clear(work, GATE_OUT)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
@@ -1941,6 +1985,8 @@ def seat(work, name):
                 copied.append(str(f))
         listed = f"artifacts: {' '.join(copied[1:])}\n"
         (part / ARTIFACTS).write_text(listed, encoding="utf-8")
+        if split is not None:
+            write_json(part / VOTE_ON, split)
         for t in SEAT_TREES:
             if (work / t).is_dir():
                 (part / t).symlink_to((work / t).resolve(), target_is_directory=True)
@@ -1952,11 +1998,12 @@ def seat(work, name):
     return d
 
 
-def ballot(path, ids, rules=None):
+def ballot(path, ids, rules=None, only=None):
     """({finding id: row}, [void lines]) of one seat; `ids` maps each finding of the
     union to its row. A ballot with any void line (a malformed row, a finding voted on
     twice, a finding not voted on, one kept as a duplicate of one it kills) or that
-    cannot be read is no ballot at all: the seat did not vote (prompts/refuter.md)."""
+    cannot be read is no ballot at all: the seat did not vote (prompts/refuter.md).
+    A seat with VOTE_ON (`only`) votes on those findings alone, and on no other."""
     seat_name = path.parent.name
     if not os.path.lexists(path):
         return {}, []
@@ -1967,13 +2014,18 @@ def ballot(path, ids, rules=None):
     rows, void, count = {}, [], collections.Counter()
     for n, row in lines:
         why = ballot_problem(row, ids, rules)
+        if not why and only is not None and row["id"] not in only:
+            why = (
+                f"id {row['id']!r} was decided before this seat: "
+                f"it votes on the findings {VOTE_ON} lists alone"
+            )
         if why:
             void.append(f"{seat_name}:{n}: {why}")
             continue
         count[row["id"]] += 1
         rows[row["id"]] = row
     void += [f"{seat_name}: {f} voted {n} times" for f, n in count.items() if n > 1]
-    missing = sorted(set(ids) - set(count))
+    missing = sorted(set(ids if only is None else only) - set(count))
     if lines and missing and not void:
         # A ballot votes on every finding (prompts/refuter.md): one that stops short was
         # cut off, and its votes are not the reader's whole verdict.
@@ -2244,11 +2296,14 @@ def decide(found, votes, quorum):
     own and the folded survivors'. An open one of the last round is open | closed |
     undecided (PRIOR_OUTCOME) | superseded (kept, but folded under a host of this
     round, which carries it on): one still open is carried at the severity prior.jsonl
-    carried it with, or a higher one folded into it."""
+    carried it with, or a higher one folded into it. `quorum` is the votes a majority
+    takes: one number, or {id: number} where seats were asked about some findings
+    alone (VOTE_ON)."""
     cast = {
         f["id"]: [v[f["id"]] for v in votes.values() if f["id"] in v] for f in found
     }
-    own = {f["id"]: own_outcome(f, cast[f["id"]], quorum) for f in found}
+    q = quorum if isinstance(quorum, dict) else collections.defaultdict(lambda: quorum)
+    own = {f["id"]: own_outcome(f, cast[f["id"]], q[f["id"]]) for f in found}
     # What folds: a finding its own votes post, or one of the last round still open
     # (PRIOR_OUTCOME: posted, open); a killed or undecided one stays so.
     up = [f for f in found if own[f["id"]][0] == "posted"]
@@ -2480,12 +2535,16 @@ def vote(work):
         if read_bytes(work / where / UNION, where / UNION) != made:
             raise PanelError(f"{where / UNION} is not what union makes of the finders")
     ids = {f["id"]: f for f in found}
-    votes, void = {}, []
+    votes, void, asked = {}, [], {}
     for name in sat:
-        votes[name], bad = ballot(work / SEATS / name / BALLOT, ids, rnd.rules)
+        asked[name] = vote_on(work, name, ids)
+        votes[name], bad = ballot(
+            work / SEATS / name / BALLOT, ids, rnd.rules, asked[name]
+        )
         void += bad
         if ids and not votes[name] and not bad:
-            void.append(f"{name}: no {BALLOT} voting on {len(ids)} finding(s)")
+            n = len(ids if asked[name] is None else asked[name])
+            void.append(f"{name}: no {BALLOT} voting on {n} finding(s)")
     if void:
         # A seat the run launched whose ballot is missing or void is the operator's to
         # mend (that reader runs again, `check-ballot` first): no card is made from the
@@ -2498,7 +2557,12 @@ def vote(work):
             f"PANEL NOT VOTED: {len(found)} finding(s) and no verifier ballot"
         )
     quorum = len(sat) // 2 + 1
-    rows, shown_as = decide(found, votes, quorum)
+    # A finding's majority is of the seats asked to vote on it: a seat with VOTE_ON was
+    # seated for the findings left undecided alone.
+    quorums = {
+        fid: sum(a is None or fid in a for a in asked.values()) // 2 + 1 for fid in ids
+    }
+    rows, shown_as = decide(found, votes, quorums)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
     # names the folded one and its place under the finding it folds into (folded_lines).
     folded = collections.defaultdict(list)

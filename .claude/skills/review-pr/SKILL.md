@@ -745,7 +745,9 @@ open finding of the last round under a host of this round is superseded, folded 
 it and carried on by it. A finding whose vote is short of a majority (one seat each
 way, say) stops the gate (NO MAJORITY, naming each; each seat's `ballot.jsonl` holds
 its votes): no tie-break decides a vote; seat another reader and run the gate
-again. A seat
+again. That reader's seat holds `vote_on.json`, the findings the gate left undecided,
+and its ballot votes on those alone: the earlier seats decided the rest, and a
+finding's majority is of the seats asked about it. A seat
 made, or a ballot checked, after a gate deletes that gate's card, so no card decided
 without it is left to post. When the union holds no finding and the last round left
 none open, there is nothing to vote on: `seat` refuses, and the gate runs with no seat.

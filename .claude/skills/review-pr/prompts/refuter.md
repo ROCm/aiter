@@ -28,8 +28,15 @@ checked for its type: `id` a string from `union.jsonl`, `vote` `SURVIVED` or `KI
 `why` one line of text, `sev`, `sev_why`, `duplicate_of` and `class` strings and `wrong` a list
 of distinct parts among `"place"`, `"problem"` and `"action"` when present (a null is
 no key), and no other key. One row that fails, or a ballot that stops short of a
-finding, is no ballot, and the gate makes no card until it is mended: before you stop,
-run
+finding, is no ballot, and the gate makes no card until it is mended.
+
+**When your seat holds `vote_on.json`**, you are the reader seated because the earlier
+readers split: the findings it lists are the only ones you vote on, one line each, and
+a line for any other finding is refused (the earlier readers decided those). Read the
+rest of `union.jsonl` for context, and name one of them in `duplicate_of` where a
+finding you keep is the same defect.
+
+Before you stop, run
 
 ```bash
 {{PY}} {{SKILL}}/_panel.py check-ballot "{{RUN}}" {{NAME}}
