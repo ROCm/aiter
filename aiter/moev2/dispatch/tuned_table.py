@@ -44,10 +44,11 @@ v2 does not read legacy's `AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE` or
 `AITER_CONFIG_FMOE_STAGE2_FP8`: while one the legacy code reads for a call is set
 (`envs.legacy_tuned_tables`: for a call that names the FHMoE table only the FHMoE one;
 the stage-2 FP8 one while AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1), or
-a converted copy it would read is stale, the legacy entry points take the call back
-(`paths.route_to_v2`). A caller that has no legacy code to hand back to (`MoeEngine`,
-`aiter.moev2.api`) reads, for such a group of tables, the files the legacy code reads
-instead (`_live`).
+under AITER_SELECT=power a power table has no current v2 copy (`stale_power`), the
+legacy entry points raise for a call v2 takes; while a converted shipped copy it would
+read is stale, they take the call back (`paths.route_to_v2`). A caller that runs v2
+without them (`MoeEngine`, `aiter.moev2.api`) reads, for such a group of tables, the
+files the legacy code reads instead (`_live`).
 """
 
 import csv
@@ -70,7 +71,7 @@ from aiter.utility.tune_result import row_tag
 
 from .. import envs
 from ..shapes import _PADDED_M_TIERS
-from . import power, tuned, tuned_plans
+from . import power, table_sources, tuned, tuned_plans
 from .tuned import _ACT_TYPE_DISABLED_KEY, cached
 
 CONFIGS = pathlib.Path(__file__).resolve().parents[2] / "configs"
@@ -78,7 +79,7 @@ CONFIGS = pathlib.Path(__file__).resolve().parents[2] / "configs"
 # `SOURCES` (columns source, sha256: each legacy file, relative to `CONFIGS`, and its
 # sha256).
 CONVERTED = CONFIGS / "moev2"
-SOURCES = "sources.csv"
+SOURCES = table_sources.SOURCE_MANIFEST
 # The dedicated table a call of the FHMoE path names (`MoeProblem.extras`); which rows
 # it has is this module's.
 FHMOE_TABLE = str(CONFIGS / "tuned_fhmoe.csv")
@@ -97,6 +98,7 @@ _LOCAL = len(tuned_plans.LOCAL_KEY_COLUMNS)
 _MAIN = len(tuned.INDEX_COLUMNS)
 _ACT = tuned.INDEX_COLUMNS.index("act_type")
 _TOKEN = tuned.INDEX_COLUMNS.index("token")
+_PAD = tuned_plans.LOCAL_KEY_COLUMNS.index("intermediate_pad")
 _WHOLE_COLUMNS = frozenset(
     {
         "cu_num",
@@ -117,26 +119,15 @@ _BOOL_COLUMNS = frozenset({"use_g1u1", "doweight_stage1"})
 MAIN, FHMOE, STAGE2_FP8, SWIGLU_LIMIT = "main", "fhmoe", "stage2_fp8", "swiglu_limit"
 
 
-def _merged_sources(name) -> list:
-    """The legacy files the table `name` merges (`name.csv`, then the `model_configs/`
-    tables `get_config_file` globs, here sorted)."""
-    models = sorted(
-        p
-        for p in (CONFIGS / "model_configs").glob(f"*{name}*.csv")
-        if p.is_file() and "untuned" not in p.name
-    )
-    return [CONFIGS / f"{name}.csv", *models]
-
-
 def shipped_sources():
     """`(main, fhmoe)`: the legacy files the default table merges and the FHMoE
     table."""
-    return _merged_sources("tuned_fmoe"), CONFIGS / "tuned_fhmoe.csv"
+    return table_sources.shipped_sources(CONFIGS)
 
 
 def stage2_fp8_sources():
     """The legacy files the stage-2 FP8 table merges."""
-    return _merged_sources("tuned_stage2_fp8_fmoe")
+    return table_sources.stage2_fp8_sources(CONFIGS)
 
 
 def stage2_fp8_read() -> bool:
@@ -149,7 +140,7 @@ def swiglu_limit_sources():
     """The legacy files the swiglu_limit table merges: the rows
     `gemm_moe_tune.py --swiglu_limit` tuned, each tagged with its limit
     (`limit_tag`)."""
-    return _merged_sources(power.SWIGLU_LIMIT)
+    return table_sources.swiglu_limit_sources(CONFIGS)
 
 
 def _model_fhmoe_tables() -> list:
@@ -195,14 +186,16 @@ class CommCells:
 class Found:
     """A key's rows in the table: the tuner's (structure names, candidates) per path
     tuned, and the legacy row's cells (None: no row), with the token tier they were
-    found at, whether at the call's activation (not the activation-agnostic row), and
-    `(cells, tier)` of the CK row a FlyDSL row replaced in the same table."""
+    found at, whether at the call's activation (not the activation-agnostic row),
+    `(cells, tier)` of the CK row a FlyDSL row replaced in the same table, and the
+    intermediate_pad the row is keyed on (0: none, it matches any pad)."""
 
     tuner: tuple = ()
     cells: dict | None = None
     tier: int | None = None
     exact: bool = False
     replaced: tuple = (None, None)
+    pad: int = 0
 
 
 def _blank(value) -> bool:
@@ -217,6 +210,10 @@ def _at_token(key, token) -> tuple:
     return key[:_TOKEN] + (str(token),) + key[_TOKEN + 1 :]
 
 
+def _with_pad(key, pad) -> tuple:
+    return key[:_PAD] + (_key_text("intermediate_pad", pad),) + key[_PAD + 1 :]
+
+
 def _falls_back(cells) -> bool:
     """Whether the legacy reader puts a row with `cells` in the activation-agnostic
     table (a blank kernel name, as pandas reads it, is none of these)."""
@@ -228,10 +225,16 @@ def _falls_back(cells) -> bool:
     )
 
 
+def _fhmoe(key) -> bool:
+    """Whether local `key` is an FHMoE key; a main-table row keyed on an
+    intermediate_pad (`legacy_key`) sets only that column."""
+    return any(key[_MAIN:_PAD] + key[_PAD + 1 : _LOCAL])
+
+
 def _fallback(cells) -> dict:
     fallback = {}
     for key, row_cells in cells.items():
-        if not any(key[_MAIN:]) and _falls_back(row_cells):
+        if not _fhmoe(key) and _falls_back(row_cells):
             fallback.setdefault(_disabled(key), row_cells)
     return fallback
 
@@ -255,9 +258,14 @@ def _key_text(column, value) -> str:
 
 
 def legacy_key(columns, key) -> tuple:
-    """The local key of a legacy table's row keyed `key` on `columns`."""
+    """The local key of a legacy table's row keyed `key` on `columns`. A default-table
+    row keyed on a nonzero intermediate_pad (`key` ends with it, `tuned.read_table`)
+    holds the pad in its column."""
     text = tuple(_key_text(c, v) for c, v in zip(columns, key))
-    return text + ("",) * (_LOCAL - len(text))
+    text += ("",) * (_LOCAL - len(text))
+    if len(key) == len(columns) + 1:
+        text = _with_pad(text, key[-1])
+    return text
 
 
 def legacy_cells(row, where) -> dict:
@@ -553,7 +561,9 @@ def _legacy_table(name, header, tag=None) -> Table:
     """The rows of legacy table `name` (columns `header`) the legacy reader reads, of
     swiglu_limit `tag` if given (their replaced rows: `<tag>;flydsl_fallback`)."""
     missing = [c for c in tuned.DEDICATED_INDEX_COLUMNS if c not in header]
-    if 0 < len(missing) < len(tuned.DEDICATED_INDEX_COLUMNS):
+    # A main table may hold intermediate_pad alone, for its rows keyed on a pad.
+    pad_only = set(tuned.DEDICATED_INDEX_COLUMNS) - set(missing) == {"intermediate_pad"}
+    if 0 < len(missing) < len(tuned.DEDICATED_INDEX_COLUMNS) and not pad_only:
         raise ValueError(
             f"{name} has some of the FHMoE key columns but not {', '.join(missing)}, "
             "which legacy's FHMoE reader requires"
@@ -640,7 +650,7 @@ def _group_files(group) -> list:
 
 def _merges(source, name) -> bool:
     """Whether the table `name` merges legacy file `source` (relative to `CONFIGS`), by
-    the name `_merged_sources` globs for, whether or not the file is there."""
+    the legacy table's source glob, whether or not the file is there."""
     path = pathlib.PurePosixPath(source)
     if path.parent == pathlib.PurePosixPath("model_configs"):
         return name in path.name and "untuned" not in path.name
@@ -712,6 +722,17 @@ def _listed(group) -> tuple:
     return listed
 
 
+def _read_groups(swiglu_limit, fhmoe) -> list:
+    """The groups of tables v2 reads for a call (`stale`)."""
+    files, mode = envs.tuned_table()
+    groups = [] if files and mode == "replace" else [FHMOE if fhmoe else MAIN]
+    if not fhmoe and stage2_fp8_read():
+        groups.append(STAGE2_FP8)
+    if swiglu_limit:
+        groups.append(SWIGLU_LIMIT)
+    return groups
+
+
 def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     """Each legacy file whose converted copy v2 would read is stale, with why (empty:
     none): the main tables, or for a call that names the FHMoE table (`fhmoe`) that
@@ -719,14 +740,27 @@ def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for such a call, the stage-2
     FP8 tables and theirs while legacy reads them (`stage2_fp8_read`); the swiglu_limit
     tables and theirs for a call that reads them (`swiglu_limit`: a `limit_tag`)."""
-    files, mode = envs.tuned_table()
-    group = FHMOE if fhmoe else MAIN
-    found = () if files and mode == "replace" else _group(group)[1] + _power(group)[1]
-    if not fhmoe and stage2_fp8_read():
-        found += _group(STAGE2_FP8)[1] + _power(STAGE2_FP8)[1]
-    if swiglu_limit:
-        found += _group(SWIGLU_LIMIT)[1] + _power(SWIGLU_LIMIT)[1]
-    return found
+    return tuple(
+        why
+        for group in _read_groups(swiglu_limit, fhmoe)
+        for why in _group(group)[1] + _power(group)[1]
+    )
+
+
+def stale_power(swiglu_limit=False, fhmoe=False) -> tuple:
+    """The power tables of `stale`: each legacy power table v2 would read under
+    AITER_SELECT=power without a current v2 copy, with why."""
+    return tuple(
+        why for group in _read_groups(swiglu_limit, fhmoe) for why in _power(group)[1]
+    )
+
+
+def power_stale_message(stale) -> str:
+    """Why v2 cannot read the power tables `stale` (`stale_power`)."""
+    return (
+        f"the power tables {', '.join(stale)} have no current v2 copy; convert "
+        f"them with {power.COMMAND} (the MoE tuner does after a power tune)"
+    )
 
 
 # The legacy variables naming each group's files.
@@ -742,8 +776,9 @@ def _live(group) -> tuple:
     """Why v2 reads the files the legacy code reads for a group of tables
     (`_live_tables`) instead of its converted copies (empty: it does not): a legacy
     variable naming them is set, or a copy, or a power copy under AITER_SELECT=power,
-    is stale. `paths.route_to_v2` hands such calls back to the legacy code, so only
-    callers that cannot (`MoeEngine`, `aiter.moev2.api`) read them."""
+    is stale. `paths.route_to_v2` raises for such calls or hands them back to the
+    legacy code, so only callers that run v2 without it (`MoeEngine`,
+    `aiter.moev2.api`) read them."""
     named = tuple(
         f"{n} set" for n in _GROUP_VARIABLES[group] if os.environ.get(n, "").strip()
     )
@@ -832,10 +867,7 @@ def _power_tables(group) -> dict:
     """`_power`'s tables; raises when one is stale."""
     tables, stale, _ = _power(group)
     if stale:
-        raise ValueError(
-            f"the power tables {', '.join(stale)} have no current v2 copy; convert "
-            f"them with {power.COMMAND} (the MoE tuner does after a power tune)"
-        )
+        raise ValueError(power_stale_message(stale))
     return tables
 
 
@@ -870,7 +902,7 @@ def _overlay(base, laid, shape, dedicated, covered=None) -> Table:
         covered = _covered(laid, shape)
 
     def kept(key, replaced):
-        theirs = bool(any(key[_MAIN:])) == dedicated
+        theirs = _fhmoe(key) == dedicated
         return not (theirs and of(base, key, replaced) in covered)
 
     out = Table(tuner=dict(base.tuner))
@@ -880,7 +912,7 @@ def _overlay(base, laid, shape, dedicated, covered=None) -> Table:
     # the power rows after the shipped ones, a power row whose key a shipped row kept
     # included.
     for key, row_cells in [*out.cells.items(), *laid.cells.items()]:
-        if not any(key[_MAIN:]) and _falls_back(row_cells):
+        if not _fhmoe(key) and _falls_back(row_cells):
             out.fallback.setdefault(_disabled(key), row_cells)
     for key, row_cells in laid.cells.items():
         out.cells.setdefault(key, row_cells)
@@ -1099,20 +1131,69 @@ def _merged_cells(tables, problem, key) -> tuple:
     return None
 
 
+def _padded_cells(tables, problem, key) -> tuple | None:
+    """`(table, cells, tier, exact)` of the main-table row keyed on the call's nonzero
+    intermediate_pad (the legacy `_lookup_padded_cfg`: the call's activation, then the
+    activation-agnostic row, at the call's token count only), or None."""
+    pad = problem.layout.intermediate_pad
+    if not pad or _dedicated(problem):
+        return None
+    at = _with_pad(key, pad)
+    hit = next(((t, t.cells[at]) for t in tables if at in t.cells), None)
+    if hit is not None:
+        return (*hit, problem.shape.m, True)
+    at = _disabled(at)
+    hit = next(((t, t.fallback[at]) for t in tables if at in t.fallback), None)
+    if hit is not None:
+        return (*hit, problem.shape.m, False)
+    return None
+
+
 def _dedicated(problem) -> bool:
     """Whether `problem` names the dedicated FHMoE table (an FHMoE call may read the main
     table instead)."""
     return problem.extras.get("tuned_table") is not None
 
 
+@cached
+def _online() -> dict:
+    """`{"table": Table}`: the rows `read_online` last read after an online tune, else
+    empty; a new one after `tuned.clear_cache()`."""
+    return {}
+
+
+def read_online(path, keys) -> None:
+    """Read the legacy table `path` an online tune wrote into (`online.tune`), all of it,
+    or with `keys` (local keys: those tuned in this process) only their rows: `lookup`
+    looks a problem without a dedicated table up in them after the other tables, as
+    legacy, which reads it again after a tune, finds the rows the tunes added. Its other
+    rows are legacy's merge of the shipped tables and the rows other processes tuned,
+    which `AITER_MOEV2_TUNED_TABLE_MODE=replace` leaves out."""
+    table = _legacy_table(path, _header(path))
+    if keys is None:
+        _online()["table"] = table
+        return
+    cells = {k: v for k, v in table.cells.items() if k in keys}
+    _online()["table"] = Table(
+        cells=cells,
+        fallback=_fallback(cells),
+        tuner={k: v for k, v in table.tuner.items() if k[:_LOCAL] in keys},
+        replaced={k: v for k, v in table.replaced.items() if k in keys},
+        tags={k: v for k, v in table.tags.items() if k[0] in keys},
+    )
+
+
 def lookup(problem) -> Found:
     """`problem`'s rows in the tables as one table (`_merged_cells`; the user's row of a
-    key wins in override mode), with the tuner's rows of the first table that has any
-    for the exact key. The tuner's rows are not looked up for a problem with a
-    collective or a tail (the tuner tunes neither) and leave out comm_fused rows.
-    Raises when a table cannot be read."""
+    key wins in override mode; the rows online tunes added, `read_online`),
+    with the tuner's rows of the first table that has any for the exact key. The tuner's
+    rows are not looked up for a problem with a collective or a tail (the tuner tunes
+    neither) and leave out comm_fused rows. Raises when a table cannot be read."""
     key = tuned_plans.key_values(problem)
     tables = _active(_dedicated(problem))
+    online = _online().get("table")
+    if online is not None and not _dedicated(problem):
+        tables += (online,)
     tuner = ()
     if problem.parallel is None and problem.tail is None:
         for table in tables:
@@ -1122,7 +1203,10 @@ def lookup(problem) -> Found:
             )
             if tuner:
                 break
-    hit = _merged_cells(tables, problem, key[:_LOCAL])
+    hit = _padded_cells(tables, problem, key[:_LOCAL])
+    pad = 0 if hit is None else problem.layout.intermediate_pad
+    if hit is None:
+        hit = _merged_cells(tables, problem, key[:_LOCAL])
     if hit is None:
         return Found(tuner)
     table, cells, tier, exact = hit
@@ -1133,7 +1217,7 @@ def lookup(problem) -> Found:
     )
     if row is not None:
         replaced = (dict(row), at)
-    return Found(tuner, dict(cells), tier, exact, replaced)
+    return Found(tuner, dict(cells), tier, exact, replaced, pad)
 
 
 def stage2_fp8(problem) -> tuple:
@@ -1260,7 +1344,7 @@ def fhmoe_keys() -> tuple:
         k[:_LOCAL]: None
         for table in _active(fhmoe=True)
         for k in [*table.cells, *table.tuner]
-        if any(k[_MAIN:_LOCAL])
+        if _fhmoe(k)
     }
     return tuple(dict(zip(tuned_plans.LOCAL_KEY_COLUMNS, k)) for k in keys)
 

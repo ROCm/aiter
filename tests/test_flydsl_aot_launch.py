@@ -20,6 +20,8 @@ the paged-attention decode planner and the A6W6 GEMM are checked the same way.
 """
 
 import argparse
+import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -28,10 +30,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
+import weakref
 from pathlib import Path
 
 import flydsl.compiler as flyc
 import pytest
+import torch
 
 from aiter.aot.flydsl.aot_launch import _ATTR, bind_aot
 
@@ -789,7 +794,10 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
 
     calls, compiles = [], []
     exe, tensor = _Launcher(), torch.zeros(4)
-    monkeypatch.setattr(common, "_COMPILED", {exe: lambda *args: calls.append(args)})
+    gpu = [0]
+    monkeypatch.setattr(common, "_current_device", lambda: gpu[0])
+    kept = {(exe, 0): lambda *args: calls.append(args)}
+    monkeypatch.setattr(common, "_COMPILED", kept)
 
     def compile_and_keep(launcher, *args):
         compiles.append(launcher)
@@ -800,19 +808,22 @@ def test_kept_gfx942_moe_launch_is_not_called_under_compile_only(monkeypatch):
     common.launch_compiled(exe, "stream", tensor, 3)
     assert calls == [(tensor.data_ptr(), 3, "stream")] and not compiles
     monkeypatch.setenv("COMPILE_ONLY", "1")
-    kept = common._COMPILED[exe]
+    before = dict(kept)
     common.launch_compiled(exe, "stream", tensor, 3)
     assert len(calls) == 1 and compiles == [exe]
-    assert common._COMPILED[exe] is kept
     # A launcher first seen under COMPILE_ONLY keeps nothing either.
     other = _Launcher()
     common.launch_compiled(other, "stream", tensor, 3)
-    assert other not in common._COMPILED and compiles == [exe, other]
+    assert kept == before and compiles == [exe, other]
     monkeypatch.delenv("COMPILE_ONLY")
     common.launch_compiled(exe, "stream", tensor, 3)
     assert len(calls) == 2
     common.launch_compiled(other, "stream", tensor, 3)
-    assert other in common._COMPILED
+    assert (other, 0) in kept
+    # A function launches only on the GPU it was compiled on.
+    gpu[0] = 1
+    common.launch_compiled(exe, "stream", tensor, 3)
+    assert len(calls) == 2 and compiles[-1] is exe and (exe, 1) in kept
 
 
 def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
@@ -856,41 +867,45 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
 
 
 def test_opus_sort_keeps_no_workspace_size_of_a_dry_run(monkeypatch):
-    """The Opus sort keeps its workspace size per shape and device. An AOT dry
-    run answers that query itself (0: it launches no sort); a size first asked
-    for there must not be kept, or the real sort of the same shape would get no
-    workspace, and a dry run takes its own answer even when a real call kept
-    one."""
+    """The Opus sort's workspace size is kept per shape and device, for the MoE
+    sort, the gfx942 block-scale 32/64-row pipelines and the NVFP4 fallback. An
+    AOT dry run answers that query itself (0: it launches no sort) and clears
+    what is kept on entry and exit: inside it a dry run takes its own answer
+    even when a real call kept one, and after it a size asked for there is not
+    kept for the real sort of the same shape, which would get no workspace."""
     import aiter
-    from aiter.moev2.segments import sort
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops import moe_sorting_opus
 
     answer = [4096]
     asked = []
 
-    def workspace_size(tokens, experts, topk, policy, device_index):
-        asked.append((tokens, experts, topk, policy, device_index))
+    def workspace_size(tokens, experts, topk, policy, device_id):
+        asked.append((tokens, experts, topk, policy, device_id))
         return answer[0]
 
     monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", workspace_size)
-    sort._kept_opus_workspace_bytes.cache_clear()
-    shape = (2048, 128, 8, 0, 0)
+    moe_sorting_opus._kept_workspace_bytes.cache_clear()
+    workspace_bytes = aiter.moe_sorting_opus_workspace_bytes
+    shape, other = (2048, 128, 8, 0, 0), (1024, 128, 8, 0, 0)
     try:
-        answer[0] = 0
-        monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert sort._opus_workspace_bytes(*shape) == 0
-        monkeypatch.delenv("COMPILE_ONLY")
+        assert workspace_bytes(*shape) == 4096
+        assert workspace_bytes(*shape) == 4096
+        assert len(asked) == 1  # kept for the device
+        answer[0] = 0  # what the replays' query answers
+        with dry_run("gfx942", 80):
+            assert workspace_bytes(*shape) == 0  # not the real call's
+            assert workspace_bytes(*other) == 0
         answer[0] = 4096
-        assert sort._opus_workspace_bytes(*shape) == 4096  # not the dry run's
-        assert sort._opus_workspace_bytes(*shape) == 4096
-        assert len(asked) == 2  # kept for the device
-        answer[0] = 0
-        monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert sort._opus_workspace_bytes(*shape) == 0  # the dry run's own
-        monkeypatch.delenv("COMPILE_ONLY")
-        assert sort._opus_workspace_bytes(*shape) == 4096  # still the kept one
-        assert asked == [shape] * 3
+        assert workspace_bytes(*shape) == 4096  # not the dry run's
+        assert workspace_bytes(*other) == 4096
+        assert asked == [shape, shape, other, shape, other]
+        # The current device may change between calls.
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 4096
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 4096
+        assert asked[5:] == [(2048, 128, 8, 0, -1)] * 2
     finally:
-        sort._kept_opus_workspace_bytes.cache_clear()
+        moe_sorting_opus._kept_workspace_bytes.cache_clear()
 
 
 def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):
@@ -1366,6 +1381,97 @@ def test_lazy_launcher_builds_only_without_an_entry(monkeypatch, tmp_path):
     assert builds == [(5, 0), (5, 1)] and len(errors) == 1
 
 
+@pytest.mark.parametrize("key", [None, "k"])
+def test_jit_launches_keep_one_function_per_gpu(monkeypatch, key):
+    """A JIT build loads on one GPU: another GPU compiles a launcher of its own,
+    and each GPU's later launches and preloads use that GPU's function."""
+    import flydsl.compiler as flyc
+
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    @flyc.jit
+    def launch():
+        pass
+
+    gpu, built, launched = [0], [], []
+
+    def build(exe, *args):
+        built.append((gpu[0], exe))
+        home = gpu[0]
+        return lambda *a: launched.append((home, gpu[0]))
+
+    monkeypatch.setattr(tensor_shim, "_current_device", lambda: gpu[0])
+    monkeypatch.setattr(tensor_shim, "_compile_and_run", build)
+    monkeypatch.setattr(tensor_shim, "_compile_only", build)
+    for gpu[0] in (0, 1, 0, 1):
+        tensor_shim._run_compiled(launch, specialization_key=key)
+    gpu[0] = 2
+    with tensor_shim.preload_launches():
+        tensor_shim._run_compiled(launch, specialization_key=key)
+    tensor_shim._run_compiled(launch, specialization_key=key)
+    assert [g for g, _ in built] == [0, 1, 2]
+    assert launched == [(0, 0), (1, 1), (2, 2)]
+    # The first GPU keeps the launcher itself; no two share FlyDSL's cache.
+    assert built[0][1] is launch
+    assert len({id(exe._mem_cache) for _, exe in built}) == 3
+    # A caller that keeps the function itself compiles the same launchers.
+    for gpu[0] in (0, 1):
+        tensor_shim._compile_and_keep(launch)
+    assert [exe for _, exe in built[3:]] == [exe for _, exe in built[:2]]
+
+
+def test_conv3d_gfx1250_keeps_one_function_per_gpu(monkeypatch):
+    """The GPU of the tensors gets the launch and its own function, whichever GPU
+    is current. The GPU numbers are simulated."""
+    from aiter.ops.flydsl import conv3d_gfx1250
+
+    current, compiled, launched = [0], [], []
+
+    @contextlib.contextmanager
+    def device(gpu):
+        before, current[0] = current[0], gpu
+        yield
+        current[0] = before
+
+    def adapter():
+        pass
+
+    def compile_(out, stream=None):
+        home = current[0]
+        compiled.append((home, out.device))
+        return lambda out, stream: launched.append((home, current[0], out.device))
+
+    adapter.compile = compile_
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(conv3d_gfx1250, "_current_device", lambda: current[0])
+    monkeypatch.setattr(conv3d_gfx1250, "_as_stream", lambda stream: stream)
+    for gpu in (0, 1, 0, 1):
+        conv3d_gfx1250._dispatch(adapter, types.SimpleNamespace(device=gpu))
+    assert compiled == [(0, 0), (1, 1)]
+    assert launched == [(0, 0, 0), (1, 1, 1)]
+    assert current == [0]
+
+
+def test_a_dropped_launcher_is_freed_at_once():
+    """It holds a loaded module on each GPU, so it must not wait for a garbage
+    collection when an ``lru_cache`` drops it."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _launcher_on
+
+    @flyc.jit
+    def launch():
+        pass
+
+    refs = [weakref.ref(_launcher_on(launch, gpu)) for gpu in (0, 1)]
+    assert refs[0]() is launch and refs[1]() is not launch
+    gc.disable()
+    try:
+        del launch
+        assert [ref() for ref in refs] == [None, None]
+    finally:
+        gc.enable()
+
+
 def test_lazy_launcher_retries_a_failed_build_and_is_plain_in_mode_0(
     monkeypatch, tmp_path
 ):
@@ -1474,12 +1580,14 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
     """Sources are declared by hand. A forgotten one is found here, and by the
     cache when it builds an entry: a declared file under ``kernels/`` imports
     a file under ``kernels/`` that is not declared."""
+    import ast
     import importlib
     import importlib.util
     import re
     import types
 
     from aiter.aot.flydsl import aot_cache
+    from aiter.jit.utils import chip_info
 
     if "mori" not in sys.modules and importlib.util.find_spec("mori") is None:
         # The MegaMoE modules import mori at module level, and only use it
@@ -1538,6 +1646,28 @@ def test_every_cache_declares_the_kernel_files_its_sources_import(monkeypatch):
         f'cache {name!r} must also list {names} under its "env" in '
         f"aiter/aot/flydsl/sources.py"
         for name, names in sorted(unread.items())
+    )
+    # chip_info.py, a common source, imports aiter's JIT helpers, which no
+    # cache of aiter's own lists. A cache that files what its sources import
+    # (ATOM's mono caches) files them too, and must have to declare only the
+    # ROCm install: what else they read selects the target, which the
+    # fingerprint hashes, so it belongs in ENV_NOT_CODE.
+    utils = Path(chip_info.__file__).resolve().parent
+    helpers = set()
+    for node in ast.walk(ast.parse(Path(chip_info.__file__).read_text())):
+        if isinstance(node, ast.ImportFrom):
+            names = [node.module] if node.module else [a.name for a in node.names]
+        elif isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        else:
+            continue
+        helpers |= {utils / f"{n}.py" for n in names if (utils / f"{n}.py").is_file()}
+    expected = {"rocm_tools.py", "build_targets.py", "hip_runtime.py", "torch_guard.py"}
+    assert expected <= {f.name for f in helpers}, sorted(f.name for f in helpers)
+    helper_env = aot_cache._undeclared_env(sorted(map(str, helpers)), ("ROCM_PATH",))
+    assert not helper_env, (
+        f"chip_info.py's helpers read {helper_env}: list each in ENV_NOT_CODE "
+        "(aiter/aot/flydsl/sources.py) if it cannot change generated code"
     )
 
 

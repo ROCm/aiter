@@ -332,8 +332,8 @@ They are for debugging and comparisons, not for deployment:
   structure and params:
   - **The structure**: of the feasible structures that contain every named segment, the
     one the default ranking (step e) picks, else the first. So naming a segment the
-    ranking never picks (`impl.whole_graph`, a `reach = "tuned"` variant) selects a
-    structure with it.
+    ranking does not pick (a `reach = "tuned"` variant, or `impl.whole_graph` outside
+    its one ranked region) selects a structure with it.
   - **Each segment's params**: the forced ones, then those every `param_space(p)`
     candidate with the forced values agrees on (a forced kernel brings its `block_m`),
     then its `default_params`. Each forced value must be some candidate's: forcing
@@ -380,11 +380,12 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   checked unless the mode is `replace`, the stage-2 FP8 tables only while
   AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, the swiglu_limit tables only
   for a call that reads them;
-- **the swiglu_limit tables**, for a clamped SiLU call (`ranking.clamps_silu`): legacy's
-  rows tuned at one limit (`_tag` `swiglu_limit=<limit>`), one table per limit, read
-  before the main table by `tuned_table.limit_lookup` whatever the user's tables are,
-  as legacy reads them apart; a row whose kernels cannot clamp raises. The MoE tuner
-  writes them under `--swiglu_limit`;
+- **the swiglu_limit tables**, for a SiLU call clamped on per-tensor, per-token or
+  1x128 fp8 (`tuned_table.limit_tag`): legacy's rows tuned at one limit (`_tag`
+  `swiglu_limit=<limit>`), one table per limit, read before the main table by
+  `tuned_table.limit_lookup` whatever the user's tables are, as legacy reads them
+  apart; a row whose kernels cannot apply the clamp is discarded with a warning. The
+  MoE tuner writes them under `--swiglu_limit`;
 - **the power tables**, under AITER_SELECT=power: legacy's power tables
   (`aiter/configs/power_configs/`) converted for this machine to
   `power_configs/moev2/<gfx>_cu<cu_num>/` (`python -m aiter.moev2.dispatch.power`,
@@ -459,8 +460,9 @@ produce incorrect results.`
 With `AITER_ONLINE_TUNE=1`, a key with no row is tuned at its first eager call, never
 during graph capture or inside `MoeEngine.forward`; an engine tunes its missing buckets
 in `prepare()`, every rank together. The rows go to a file of the user's, never into the
-package, and later calls find them in c. This is the target; today such calls run the
-legacy flow (3.9).
+package, and later calls find them in c. This is the target (todo 7.4); today v2 runs
+legacy's flow (`dispatch/online.py`): the legacy tuner tunes the key into legacy's main
+table, with legacy's files, lock and command, and v2 reads that table back.
 
 #### e. Default ranking
 
@@ -593,7 +595,8 @@ dispatch would run.
    the executor launches, usually a `functools.partial` of the wrapper with the kernel
    name and the problem's constants bound; the executor adds the tensors (section 3.7).
    The sort and quant segments are chosen like any other, but they are not built.
-   Which variant runs (`sort`, `sort.aux`, `sort.flat` or `sort.quant_a1`; `quant.a1`;
+   Which variant runs (`sort`, `sort.aux`, `sort.flat`, `sort.quant_a1` or
+   `sort.quant_a1_fp8`; `quant.a1`;
    `quant.inter`, or none where the stage 1 quantizes its own input or output) is part
    of the structure, decided in steps a to e. Beyond that they
    have nothing to choose: no kernel name and no `param_space`, only the plan's
@@ -681,7 +684,9 @@ legacy does, since taking them may raise), and a stage 2 may replace the launch
 (`Stage2.launch`). What legacy decides on every MXFP4 call, the resolver decides from
 the problem's call facts (`resolver.for_call`): the fused decode sort with quant
 (`sort.quant_a1` in place of `sort` and `quant.a1`), whether stage 2 writes a row per
-route and reduces them, and the rank-local topk ids. The inline-sort fallback (a tuned
+route and reduces them, and the rank-local topk ids. It does the same for the fp8
+per-1x128 fused decode sort of a `per_1x128` CK 2-stage plan (`sort.quant_a1_fp8` in
+place of `sort` and `quant.a1`). The inline-sort fallback (a tuned
 inline-sort row this call cannot run is discarded with a warning, and the problem is
 resolved again without inline-sort rows) happens before the run, in `LocalDispatch`. A
 1-stage plan runs the sort and its 1-stage segment, a whole-graph plan its one segment.
@@ -721,15 +726,18 @@ above is reached through them:
   explain output ends with `declined: <reason>; the legacy code runs this call`; v2
   logs none of the legacy-format dispatch lines for a declined call, so legacy logs
   them once, as it always did.
-- **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
-  table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
-  `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
-  (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
-  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1) goes back to legacy
-  (warned once), and with
-  `AITER_MOEV2_TUNED_TABLE` set as well, it raises, whatever
-  `AITER_MOEV2_TUNED_TABLE_MODE` is. Paths whose legacy code reads none of these tables
-  (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never go back over them.
+- **Legacy's table variables.** v2 does not read legacy's own table variables
+  (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`, `AITER_CONFIG_FMOE_STAGE2_FP8`,
+  `AITER_CONFIG_FMOE_SWIGLU_LIMIT`): a call v2 takes while one legacy would read for it
+  is set (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
+  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1; the swiglu_limit one
+  for a call that reads that table) raises, naming `AITER_MOEV2_TUNED_TABLE`, which
+  reads legacy tuned CSVs too, or for the stage-2 FP8 and swiglu_limit ones, whose
+  rows v2 reads only from its converted copies, `AITER_MOEV2=off`; so does one under
+  AITER_SELECT=power whose power table has no current v2 copy. A converted shipped
+  table that is stale still sends the call back to legacy (warned once). Calls whose
+  legacy code reads none of these tables (`Path.tuned_tables` None: the mega and
+  gfx1250 grouped paths, and a16w16's gfx1201 small-M calls) never raise over them.
   `MoeEngine` and `aiter.moev2.api`, which have no legacy code to go back to, read the
   files legacy reads instead, for that group of tables (also while a converted copy is
   stale), warned once.
@@ -979,6 +987,18 @@ To add, say, Gelu to a stage 1 that now supports it:
    `ActivationType` values, `key_args_supported` lower-case
    names (`"gelu"`). Widening a `Cap` alone does not route a new activation or feature
    to v2; widen the path's arguments too, in both functions.
+
+An activation clamp (`swiglu_limit`) is a capability too. `moe_limits.activation_clamp`
+reads the caller's value once, at the entry, into `ActSpec.swiglu_limit` (the clamp, or
+None): SiLU clamps at a positive finite value (None, 0 and inf do not clamp); Swiglu
+clamps at 7.0 for None and 0, not at all for inf, else at the value; other activations
+and g1u0 calls ignore it. A stage 1 that covers `Op.ACT` lists in `Cap.clamps` what its
+kernels apply per activation kind: `RUNTIME` for a kernel that takes the call's value
+(and runs unclamped), or the fixed values it builds in (`FIXED_SWIGLU`: Swiglu at 7.0
+only). A kind it does not list runs unclamped only. A kernel that clamps only under
+conditions a `Cap` cannot express (CK's SiLU: no split-K, `inter_dim % 128 == 0`)
+rejects such rows in `check_row` and returns no `default_params` there; the ranking then
+needs a later structure that applies the clamp, or the call is declined.
 5. Run `coverage_checks.py --check` (section 8). It prints, per path, the grid keys of
    each kind (`plan`, `gap`, `legacy`, `row`); compare the counts before and after.
 
@@ -1213,8 +1233,9 @@ What each part is for:
   (`resolver.candidate_row` raises on any other). Encode any other option in the kernel
   name.
 - **`default_params`**, only for a segment the default ranking lists (`reach =
-  "ranked"`): the parameters it runs at without a tuned row (for a stage 1 also the
-  warning legacy logs then, `default_warning`); `None` otherwise.
+  "ranked"`) or the resolver runs ahead of the dispatch (`"ahead"`): the parameters it
+  runs at without a tuned row (for a stage 1 also the warning legacy logs then,
+  `default_warning`); `None` otherwise.
 - **`metadata_fields`**: `MOEMetadata` fields the segment sets
   (`aiter/moev2/execute/metadata.py`), for example `has_bias`. The resolver derives
   `fuse_quant`, `skip_inter_quant` and `output_aux` from the boundaries and asserts if a
@@ -1236,13 +1257,13 @@ What each part is for:
   in one launch, covers `(Op.SORT, Op.QUANT_INTER)`, reads only `CALL_INPUT` and hands
   the routing on as a side output for GEMM2.
 - **Not a whole-graph implementation.** `WholeGraph` (`segments/whole_graph.py`) runs
-  the shipped `impl__flydsl_gfx942__*` rows as legacy does, and is deleted with the
-  legacy code. Do not register a new kernel in `aiter.fused_moe_registry`: a
-  whole-graph implementation picks its own algorithm and launches out of v2's sight
-  (one segment from the sort to the reduction), so the plan, the ranking and the tuner
-  cannot see its parts. Write a kernel of several launches as a chain of segments,
-  each covering its ops and declaring its boundary `Buf`s (a new arrangement is a new
-  `ROWS` or `SCALES` value), each with its `execute`
+  the shipped `impl__flydsl_gfx942__*` rows, and legacy's default one for a clamped
+  SiLU, as legacy does, and is deleted with the legacy code. Do not register a new
+  kernel in `aiter.fused_moe_registry`: a whole-graph implementation picks its own
+  algorithm and launches out of v2's sight (one segment from the sort to the reduction),
+  so the plan, the ranking and the tuner cannot see its parts. Write a kernel of several
+  launches as a chain of segments, each covering its ops and declaring its boundary
+  `Buf`s (a new arrangement is a new `ROWS` or `SCALES` value), each with its `execute`
   (above).
 
 ### 6.4 Add it to a path
@@ -1296,6 +1317,14 @@ Then register the path's name where the code and the tests list paths:
 - (not in this PR yet) `tests/moe_dispatch/cross_checkout.py`: `PATHS`;
 - ranking entries for the keys it takes, or `tests/moe_dispatch/known_declines.py`
   entries; otherwise `coverage_checks.py` reports each key legacy runs as a gap.
+- `tests/moe_dispatch/known_unclaimed.py`: the entries of the keys the path now takes
+  go (the check fails on an entry no key matches). A key legacy runs that no path takes
+  must be listed there.
+- `tests/moe_dispatch/known_call_gaps.py`: a gap the path now takes goes (its probe in
+  `tests/test_moev2_coverage.py` fails). A call the path refuses for a reason the key
+  grid does not hold (a call argument, state such as a registered presort, an arch
+  outside the grid, another entry) must be listed there, and a new entry parameter
+  classified.
 
 ### 6.5 Decide how dispatch reaches it: `reach`
 
@@ -1307,6 +1336,7 @@ Then register the path's name where the code and the tests list paths:
 | `"tuned"` | Only tuned rows run it, as in legacy | It is in no ranking entry, and some shipped row runs it |
 | `"hibernating"` | Nothing ships that runs it; only a user's v2 tuned table (`AITER_MOEV2_TUNED_TABLE`) or a test | It is in no ranking entry, no shipped row runs it, and it has a GPU test in `tests/moe_dispatch/hibernating.py` |
 | `"ranked"` | Some default-ranking structure lists it | It is in a ranking entry |
+| `"ahead"` | Legacy runs it before its dispatch, from call facts (`ahead_of_dispatch`); the resolver runs it where it is feasible, ranking nothing and reading no tuned row | It is in no ranking entry, and it is `ahead_of_dispatch` (only such segments are) |
 
 A v2-only family with no shipped rows starts as `"hibernating"`. Register its GPU test:
 
@@ -1469,7 +1499,7 @@ What each gate guards:
 |---|---|
 | `differential.py` | v2 and legacy dispatch a grid key differently (any path) |
 | `snapshot.py` | legacy's dispatch decisions changed |
-| `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
+| `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`) or no path takes it (unless in `known_unclaimed.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
 | `key_checks.py` | a key's problem does not round-trip to the legacy key, or v2's tuned-table lookup gives other cells than legacy's |
 | `ranking_checks.py` | the ranking table breaks a rule, or `default_plan` of the pick differs from `resolve` |
 | `build_checks.py` | building a shipped row's chosen candidates (`resolver.build`) differs from what `resolve` runs for the row |

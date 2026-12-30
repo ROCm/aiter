@@ -6,6 +6,7 @@ legacy lays the power tables over its own (`power_configs._overlay_power_tables`
 import csv
 import pathlib
 import sys
+import types
 from unittest import mock
 
 import pytest
@@ -16,6 +17,7 @@ from aiter.utility.tune_result import row_tag
 _HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 _ARCH = ("gfx950", 256)
+_MACHINE = (_ARCH[0], str(_ARCH[1]))
 _COLUMNS = tuned.index_columns(False)
 
 
@@ -57,14 +59,17 @@ def _legacy(files):
     return _text(primary.items()), _text(fallback.items()), _text(replaced.items())
 
 
-def _rows():
-    """Shipped gfx950 rows by kind: `{kind: (text key, legacy row with its key)}`."""
+def _rows(blank_wanted=lambda text: True):
+    """Shipped gfx950 rows by kind: `{kind: (text key, legacy row with its key)}`, the
+    first of each in key order (the merged table's order is the model tables' glob
+    order), the blank one the first whose key `blank_wanted` takes."""
     primary, _ = tuned.read_table(_latency(), _COLUMNS, False)
     shipped = tuned_table._shipped()[0]
     found = {}
-    for key, row in primary.items():
-        text = tuned_table.legacy_key(_COLUMNS, key)
-        if text[:2] != (_ARCH[0], str(_ARCH[1])) or text not in shipped.cells:
+    keys = {tuned_table.legacy_key(_COLUMNS, key): key for key in primary}
+    for text, key in sorted(keys.items()):
+        row = primary[key]
+        if text[:2] != _MACHINE or text not in shipped.cells:
             continue
         raw = row.get("_tag")
         if text in shipped.replaced:
@@ -73,6 +78,8 @@ def _rows():
             kind = "label"
         else:
             kind = "zero" if str(raw).strip() == "0" else "blank"
+        if kind == "blank" and not blank_wanted(text):
+            continue
         found.setdefault(kind, (text, {**dict(zip(_COLUMNS, key)), **row}))
     assert found.keys() == {"blank", "zero", "label", "replaced"}
     return found
@@ -104,20 +111,25 @@ def _v2(monkeypatch, fhmoe=False):
     return tuned_table._default(fhmoe)
 
 
-def _same_as_legacy(table, legacy):
-    """The main table's rows as legacy's."""
-    cells, fallback, replaced = legacy
-    held = table.cells
+def _same_as_legacy(table, legacy, machine=None):
+    """The main table's rows as legacy's, of `machine` (a text `(gfx, cu_num)`) if
+    given."""
+
+    def of_machine(rows):
+        return {k: v for k, v in rows.items() if machine in (None, k[:2])}
+
+    cells, fallback, replaced = map(of_machine, legacy)
+    held = of_machine(table.cells)
     assert held.keys() <= cells.keys()
     skipped = cells.keys() - held.keys()
     assert {k: convert.cells(v) for k, v in held.items()} == {
         k: v for k, v in cells.items() if k not in skipped
     }
     dropped = {tuned_table._disabled(k) for k in skipped}
-    assert {k: convert.cells(v) for k, v in table.fallback.items()} == {
+    assert {k: convert.cells(v) for k, v in of_machine(table.fallback).items()} == {
         k: v for k, v in fallback.items() if k not in dropped
     }
-    assert {k: convert.cells(v) for k, v in table.replaced.items()} == {
+    assert {k: convert.cells(v) for k, v in of_machine(table.replaced).items()} == {
         k: v for k, v in replaced.items() if k not in skipped
     }
 
@@ -152,16 +164,29 @@ def test_v2_lays_the_power_rows_over_the_shipped_tables_as_legacy_does(
         assert table.replaced[replaced_key] == shipped.replaced[replaced_key]
 
 
-def test_a_stale_power_copy_hands_the_calls_back(monkeypatch):
+def test_a_stale_power_copy_makes_v2_raise(monkeypatch):
+    """Under AITER_SELECT=power, a power table without a current v2 copy (missing, or
+    its recorded sha256 no longer the file's) makes `route_to_v2` raise for the calls v2
+    takes, naming the convert command (todo 5.142)."""
+    from aiter.moev2 import paths
+
+    path = types.SimpleNamespace(name="p", entry="api", tuned_tables=paths.FMOE)
+
+    def raises(why):
+        with pytest.raises(ValueError, match=f"{why}.*{power.COMMAND}"):
+            paths._unless_handed_back(path)
+
     rows = _rows()
     legacy_file = _write(
         power.POWER / "m_tuned_fmoe.csv", [_power_row(rows["blank"][1])]
     )
-    assert tuned_table.stale() == ()
+    assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
     monkeypatch.setenv("AITER_SELECT", "power")
     tuned.clear_cache()
     assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (no v2 copy)",)
-    # The engine, which cannot hand back, reads the files the legacy code reads.
+    raises(r"m_tuned_fmoe.csv \(no v2 copy\)")
+    # The engine, which runs v2 without `route_to_v2`, reads the files the legacy code
+    # reads.
     assert tuned_table._live(tuned_table.MAIN) == tuned_table.stale()
     assert tuned_table._default() is tuned_table._live_tables(tuned_table.MAIN)[0]
     plain = tuned_table._shipped()[0]
@@ -169,12 +194,13 @@ def test_a_stale_power_copy_hands_the_calls_back(monkeypatch):
     tuned.clear_cache()
     latency_digest = tuned_table.digest()
     _v2(monkeypatch)
-    assert tuned_table.stale() == ()
+    assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
     assert tuned_table.digest() != latency_digest
     assert tuned_table._default() != plain
     legacy_file.write_text(legacy_file.read_text() + "\n")
     tuned.clear_cache()
     assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (changed)",)
+    raises(r"m_tuned_fmoe.csv \(changed\)")
     # Replace mode reads no shipped main table, so no power table over it either.
     user = _write(
         power.POWER.parent / "user.csv",
@@ -284,22 +310,33 @@ def test_v2_lays_the_swiglu_limit_power_rows_over_their_tables_as_legacy_does(
     assert tables[tags[1]].cells.keys() == shipped[tags[1]][0].keys() | {new}
 
 
-def test_each_machine_converts_its_own_power_rows(monkeypatch):
+@pytest.mark.parametrize("shipped_there", [True, False], ids=["shipped", "not_shipped"])
+def test_each_machine_converts_its_own_power_rows(monkeypatch, shipped_there):
     """Legacy keys its rows on gfx and CU count, so the power rows of another machine
     never reach this machine's lookups: convert leaves them out, into a copy of this
-    machine's, which another machine does not read."""
+    machine's, which another machine does not read. Where the other machine's key
+    ships too, legacy lays the row over it in its merged table, which only that
+    machine reads."""
     from moe_dispatch import arch_sim
 
-    blank_key, blank = _rows()["blank"]
+    shipped = tuned_table._shipped()[0]
+
+    def theirs_of(text):
+        return ("gfx942", "304") + text[2:]
+
+    blank_key, blank = _rows(
+        lambda text: (theirs_of(text) in shipped.cells) == shipped_there
+    )["blank"]
     theirs = _power_row(blank, gfx="gfx942", cu_num=304)
-    their_key = ("gfx942", "304") + blank_key[2:]
+    their_key = theirs_of(blank_key)
     files = [_write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank), theirs])]
     legacy = _legacy(files)
     table = _v2(monkeypatch)
-    _same_as_legacy(table, legacy)
-    shipped = tuned_table._shipped()[0]
+    _same_as_legacy(table, legacy, _MACHINE)
     assert table.cells[blank_key] != shipped.cells[blank_key]
     assert table.cells.get(their_key) == shipped.cells.get(their_key)
+    assert (their_key in shipped.cells) == shipped_there
+    assert their_key in legacy[0]
     assert [p.name for p in power.CONVERTED.iterdir()] == ["gfx950_cu256"]
     assert tuned_table.stale() == ()
     with arch_sim.simulated_arch("gfx942"):
@@ -424,7 +461,7 @@ def test_one_conversion_at_a_time_reads_and_publishes(monkeypatch):
     _, blank = _rows()["blank"]
     name = _write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank)])
     new_token = blank["token"] + 7919
-    real = power._convert_name
+    real, real_convert = power._convert_name, power._convert
     converting, resume, order = threading.Event(), threading.Event(), []
 
     def first_waits(*args):
@@ -435,13 +472,17 @@ def test_one_conversion_at_a_time_reads_and_publishes(monkeypatch):
             assert resume.wait(30)
         return real(*args)
 
-    def run():
-        power.convert(*_ARCH)
+    def publishes(*args):
+        # Recorded with the lock still held: after `convert` returns, the other
+        # thread may already hold it.
+        result = real_convert(*args)
         order.append(f"{threading.current_thread().name} published")
+        return result
 
     monkeypatch.setattr(power, "_convert_name", first_waits)
-    first = threading.Thread(target=run, name="first")
-    second = threading.Thread(target=run, name="second")
+    monkeypatch.setattr(power, "_convert", publishes)
+    first = threading.Thread(target=power.convert, args=_ARCH, name="first")
+    second = threading.Thread(target=power.convert, args=_ARCH, name="second")
     first.start()
     try:
         assert converting.wait(30)

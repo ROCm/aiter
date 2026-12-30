@@ -30,7 +30,8 @@ from aiter.ops.flydsl.moe_common import GateMode
 from ..dispatch import kernel_names
 from ..dispatch.ops import Op
 from ..problem import scale_spec
-from .base import Cap, Params
+from .base import RUNTIME_CLAMPS, Cap, Params, with_clamps
+from .ck_tile import CktileGemm2
 from .defaults import tunable
 from .mxfp4 import (
     FlydslGemm1,
@@ -38,12 +39,14 @@ from .mxfp4 import (
     FlydslGemm2,
     _flydsl_kernels,
     _flydsl_stage2_settings,
+    _legacy_row_rejection,
     a4w4_caps,
     a8w4_caps,
     mxfp4,
     mxfp8,
     mxfp8_caps,
 )
+from .opus import OpusGemm2
 
 
 def _validate_fhmoe_contract(
@@ -320,6 +323,10 @@ def _flydsl_fhmoe_stage2_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    if parsed.get("route_out_dtype") == "fp8":
+        raise ValueError(
+            f"FHMoE stage 2 does not support FP8 route output: {kernelName}"
+        )
     return flydsl_fhmoe_stage2(
         inter_states=inter_states,
         w2=w2,
@@ -546,7 +553,9 @@ def shared_weights():
 def fhmoe_caps():
     """The plain FlyDSL formats with the shared expert as the last routed row: Silu
     only, without expert masks or bias, and keyed on a dedicated table when the call
-    names one (`_validate_fhmoe_contract` checks the rest before the dispatch)."""
+    names one (`_validate_fhmoe_contract` checks the rest before the dispatch). The
+    plain stages' other features: `num_local_tokens`, and activations passed quantized
+    with their `a1_scale`."""
     return tuple(
         Cap(
             arch=cap.arch,
@@ -557,6 +566,7 @@ def fhmoe_caps():
             activation=frozenset({"silu"}),
             gate_mode=cap.gate_mode,
             g1u1=cap.g1u1,
+            features=cap.features - {"ep_mask", "bias1", "bias2"},
             pads=True,
             extras=cap.extras | {"tuned_table"},
             shared=True,
@@ -645,12 +655,40 @@ def fhmoe_param_space(segment, p) -> tuple:
     )
 
 
+_CKTILE_GEMM2 = CktileGemm2()
+_OPUS_GEMM2 = OpusGemm2()
+
+
+def unowned_row_check(p, row):
+    """Legacy's checks of a main-table `row` whose kernels no FHMoE stage runs (MXMOE,
+    layout FlyDSL, Opus, CK-Tile or 1-stage ones), in `get_2stage_cfgs`' order: the
+    per_1x32 row checks, then those of a CK-Tile or Opus stage 2 (a `RowRejection`),
+    then under AITER_BYPASS_TUNE_CONFIG its parse of a kept Opus row (why it raises).
+    Legacy runs a row it keeps, and `_use_fhmoe_wrappers` raises on its plan; a row it
+    discards, or ignores under AITER_BYPASS_TUNE_CONFIG, leaves the FlyDSL heuristic."""
+    kn2 = str(row.get("kernelName2", "") or "").strip()
+    opus = kn2.startswith("opus_")
+    rejection = (
+        _legacy_row_rejection(p, row)
+        or _CKTILE_GEMM2.check_row(p, row)
+        or (_OPUS_GEMM2.check_row(p, row) if opus else None)
+    )
+    if rejection is not None or not opus:
+        return rejection
+    return _OPUS_GEMM2.declines_row(p, row)
+
+
 class _FhmoeStage1:
     """The FHMoE stage 1 over a plain FlyDSL stage 1 (first base after this one)."""
 
+    checks_unowned_rows = True
+
     @property
     def capabilities(self):
-        return fhmoe_caps()
+        return with_clamps(fhmoe_caps(), RUNTIME_CLAMPS)
+
+    def check_unowned_row(self, p, row):
+        return unowned_row_check(p, row)
 
     def build(self, p, params):
         stage1 = super().build(p, params)
