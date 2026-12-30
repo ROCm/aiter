@@ -584,6 +584,9 @@ def fused_norm_rope_attn_rope_cast(
     At T=513..600, use workspace [T-512,num_splits,64,516] to split only the
     queries after 512. Use 8 splits for T=513..520, 4 for T=521..560, and 2
     for T=561..600.
+    For H32 under the same raw-Q, sink and no-statistics requirements, use
+    num_splits=4 and FP32 workspace [T % 256,4,32,516] to split the final
+    T % 256 queries when T > 256 and T % 256 is nonzero.
     These compact paths require separate FP8 prefix/extend rows with data/scale strides
     512/16, a prefix pool larger than 8,388,607 rows, and index capacities
     of 512*T and 128*T respectively. Benchmark on the actual CSR lengths.

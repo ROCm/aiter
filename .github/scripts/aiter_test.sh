@@ -96,6 +96,8 @@ skip_tests=(
     # CI one. Skipped until that is resolved; run it locally with the command in the
     # test_mega_moe_tp.py case below.
     "op_tests/multigpu_tests/test_mega_moe_tp.py"
+    # the rank harness the monokernel tests import, not a test
+    "op_tests/multigpu_tests/monokernel_rank_harness.py"
 )
 # Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
 # group per file (aiter.test_common.add_multigpu_args). Do not pass --full or a list of
@@ -184,7 +186,7 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/flydsl_tests/test_iod_layout.py|op_tests/test_mha_varlen_batch_invariance.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
@@ -462,6 +464,20 @@ if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
             failedFiles+=("test_mla.py $args")
         fi
     done
+    # fp8 softmax P underflow on the gfx942 objects that scale P before the fp8 cast:
+    # mla_a8w8_qh16_qseqlen1_gqaratio16 and the two page-size-64 QH64 v3_ps objects.
+    if [[ "$mla_arch" == "gfx942" ]]; then
+        for args in \
+            "test_mla.py --softmax-underflow -n 16,1" \
+            "test_mla_persistent.py --softmax-underflow -n 64,1 -blk 64" \
+            "test_mla_persistent.py --softmax-underflow -n 64,1 -blk 64 -lse"; do
+            echo "=== extra: $args ===" | tee -a latest_test.log
+            if ! timeout 10m python3 op_tests/$args 2>&1 | tee -a latest_test.log; then
+                testFailed=true
+                failedFiles+=("$args")
+            fi
+        done
+    fi
 fi
 
 if [ "$testFailed" = true ]; then

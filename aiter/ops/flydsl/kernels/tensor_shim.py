@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import copy
 import os
 import sys
 import threading
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import product
 
 import flydsl.compiler as flyc
@@ -194,6 +195,13 @@ def buf_scalar_load(t, index, cache_modifier=0):
     )
 
 
+def sload_i32(mem, index):
+    """The 32-bit word at dword *index* of a kernel tensor of any dtype, as an
+    Int32, through the scalar unit (``buf_scalar_load``); callers bitcast it.
+    *index* must be wave-uniform."""
+    return fx.Int32(buf_scalar_load(ptr_buf_tensor(mem, fx.Int32), index))
+
+
 # GTensor takes MLIR scalar types (``T.f32``); the buffer views take fx classes.
 _FX_ELEM = {
     "i8": fx.Int8,
@@ -327,6 +335,27 @@ def current_raw_stream(device=None) -> int:
     return _get_current_raw_stream(index)
 
 
+@cache
+def _device_arch(index: int) -> str:
+    from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+    return get_gfx_runtime_for_device(torch.device("cuda", index))
+
+
+def device_arch(device: torch.device) -> str:
+    """Runtime arch of ``device``, cached per device index (one property query each)."""
+    index = device.index
+    return _device_arch(torch.cuda.current_device() if index is None else index)
+
+
+def on_device(device: torch.device):
+    """``torch.cuda.device(device)``, or a no-op when it is already current."""
+    index = device.index
+    if index is None or index == torch.cuda.current_device():
+        return nullcontext()
+    return torch.cuda.device(device)
+
+
 def current_stream_arg(device=None):
     """The current stream on ``device`` as a FlyDSL launch argument."""
     return fx.Stream(current_raw_stream(device))
@@ -341,6 +370,16 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     if type_name == "FakeTensor" or "fake_tensor" in module_name:
         return flyc.from_c_void_p(dtype, 0)
     return flyc.from_c_void_p(dtype, t.data_ptr())
+
+
+def span_bytes(t: torch.Tensor, dims=None) -> int:
+    """Bytes from element 0 to the end of the last element reached along ``dims``
+    (every dim when None)."""
+    if t.numel() == 0:
+        return 0
+    if dims is None:
+        dims = range(t.dim())
+    return (sum((t.shape[d] - 1) * t.stride(d) for d in dims) + 1) * t.element_size()
 
 
 def _pop_leaked_contexts():
@@ -370,6 +409,50 @@ def _compile_only(exe, *args):
     except Exception:
         _pop_leaked_contexts()
         raise
+
+
+def _current_device():
+    """The current GPU, or None in a process without one."""
+    try:
+        return torch._C._cuda_getDevice()
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def _launcher_on(exe, device):
+    """`exe` on the first GPU it runs on; on each further GPU, a copy of it with
+    empty in-process caches, its builds reloading from disk. FlyDSL keys those
+    caches without the device, and a build loaded on one GPU cannot launch on
+    another (https://github.com/ROCm/FlyDSL/issues/1536)."""
+    state = exe.__dict__
+    # setdefault is atomic: of two threads on two GPUs, one gets `exe`. Its GPU is
+    # kept by number: a dict holding `exe` would be a reference cycle, which keeps
+    # a dropped launcher's module loaded until a garbage collection.
+    if state.setdefault("_home_device", device) == device:
+        return exe
+    copies = state.setdefault("_device_copies", {})
+    own = copies.get(device)
+    if own is None:
+        own = copies.setdefault(device, _copy_for_device(exe, device))
+    return own
+
+
+def _copy_for_device(exe, device):
+    if not (hasattr(exe, "_mem_cache") and hasattr(exe, "cache_manager")):
+        # A failed launch is printed, not raised: do not share `exe` silently.
+        raise RuntimeError(
+            f"{getattr(exe, '__name__', type(exe).__name__)} cannot get a launcher "
+            f"of its own on cuda:{device}: this FlyDSL keeps its in-process caches "
+            "elsewhere, so the build of another GPU would be reused"
+        )
+    own = copy.copy(exe)
+    for n in ("_device_copies", "_cf", "_cf_by_specialization"):
+        own.__dict__.pop(n, None)
+    own._home_device = device
+    own._mem_cache = {}
+    own._last_compiled = None
+    own.cache_manager = None
+    return own
 
 
 # ``preload_launches``: this context's launches compile without running. The
@@ -411,6 +494,7 @@ def _preload_launch(exe, args, specialization_key) -> None:
         if preload_bound(exe, args, specialization_key) is not None:
             return
         exe = aot.launcher()
+    exe = _launcher_on(exe, _current_device())
     if specialization_key is None:
         if getattr(exe, "_cf", None) is None:
             exe._cf = _compile_only(exe, *args)
@@ -426,6 +510,9 @@ def _run_compiled(exe, *args, specialization_key=None):
 
     A specialization key gives a multi-constexpr JitFunction one compiled
     callable per configuration. Factory-style launchers should leave it unset.
+
+    Each GPU gets its own (``_launcher_on``). The launch goes to the current GPU,
+    so the arguments' GPU must be the current one.
 
     A launcher bound by ``aiter.aot.flydsl.aot_launch`` launches through its
     ``FlyDSLAotCache`` instead.
@@ -443,6 +530,7 @@ def _run_compiled(exe, *args, specialization_key=None):
         # preload switches to compile-only. Preserve it for execution to resume.
         _compile_and_run(exe, *args)
         return
+    exe = _launcher_on(exe, _current_device())
     if specialization_key is None:
         cf = getattr(exe, "_cf", None)
     else:
@@ -473,7 +561,8 @@ def _compile_and_keep(exe, *args):
 
     For a launcher bound to the AOT cache, a prebuild builds its entry, and
     another process launches and returns the loaded entry; a key with no
-    entry is compiled on the JIT path as before.
+    entry is compiled on the JIT path as before. That function launches only on
+    the current GPU, so the caller keeps one per GPU.
     """
     aot = getattr(exe, "_aiter_aot", None)
     if aot:
@@ -487,7 +576,7 @@ def _compile_and_keep(exe, *args):
             kernel(*args)
             return kernel
         exe = aot.launcher()
-    return _compile_and_run(exe, *args)
+    return _compile_and_run(_launcher_on(exe, _current_device()), *args)
 
 
 def _preload_compiled(exe, *args, specialization_key=None):
