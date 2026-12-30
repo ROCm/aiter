@@ -353,12 +353,12 @@ def test_rejects_unsupported_width():
         causal_conv1d_prefill_flydsl_fn(**inputs)
 
 
-def main():
+def main() -> int:
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning(
             "FlyDSL causal conv1d prefill unsupported on %s; skipping", get_gfx()
         )
-        return
+        return 0
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -398,6 +398,10 @@ def main():
     )
     args = parser.parse_args()
 
+    status = pytest.main([__file__, "-q"])
+    if status != pytest.ExitCode.OK:
+        return int(status)
+
     rows = []
     for dtype, batch, shape, layout, initial in itertools.product(
         args.dtype,
@@ -418,7 +422,8 @@ def main():
         "FlyDSL causal conv1d prefill summary (markdown):\n%s",
         pd.DataFrame(rows).to_markdown(index=False),
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
