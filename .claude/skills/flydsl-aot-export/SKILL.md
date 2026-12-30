@@ -28,8 +28,8 @@ Converted wrappers to copy from:
 | Module-level `@flyc.jit` with constexpr launch arguments | `kernels/gemm_a16w16_gfx950.py` (`bind_aot` under key `()`, the config in `specialization_key`) |
 | Constexprs bound by a cached `@flyc.jit` wrapper | `mxscale_preshuffle_kernels.py` (`_bound_gemm_exe`), `batched_gemm_a8w8_gfx950.py` |
 | Launcher built inside a wrapper and kept in its own dict | `kernels/mxmoe_dispatcher.py` (`bind_aot` with `make_exe`) |
-| Factory argument the cache cannot key (a tuple of dataclasses) | `kernels/mega_moe/mega_moe_stage1.py` (`_stage1_bundle_launcher`: the configs as tuples of their fields) |
-| Caller keeps the function `flyc.compile` returned, or preloads it | `kernels/flydsl_dispatch_combine_intranode_op.py` (`_compile_and_keep`, `_preload_compiled` of a `lazy` handle) |
+| Factory argument the cache cannot key (a dataclass) | `kernels/mega_moe/mega_moe_large_m.py` (`large_m_kernel_specs`: the config's knobs as tuples of (name, value) pairs) |
+| Caller keeps the function `flyc.compile` returned | `kernels/flydsl_dispatch_combine_intranode_op.py` (`_compile_and_keep`) |
 
 ## The one rule
 
@@ -300,8 +300,7 @@ or `tensor_shim.py`, and after a FlyDSL pin bump.
   covers pays one build per shape in its first process; add its shapes to a
   replay under `aiter/aot/flydsl/` when converting it. Unless a build runs
   that replay (MoE and MegaMoE; `common.AOT_MODULES` is empty by default) or
-  the runtime warms its tuned shapes up at their lookups (GEMM:
-  `common.SHAPE_WARM_UP_MODULES`, with a `warm_up_tuned_shape` hook in every
-  lookup of its tables), list it with the caches it fills in
+  the runtime replays the op's public entry (`@call_warm_up.replayed_entry`:
+  GEMM and fused MoE), list it with the caches it fills in
   `WARM_UP_MODULES` in `sources.py`, so the first launch that misses an entry
   runs it for the device.
