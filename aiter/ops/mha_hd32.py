@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Native HIP head-dim-32 bf16 flash-attention forward for gfx942 (MI300X).
 
-aiter's other head-dim-32 options on gfx942 are the generic CK-tile FMHA tile and zero-padding to head dim 64. This op
+Without this kernel, ``flash_attn_func`` serves head dim 32 on gfx942 with the dense FlyDSL kernel. This op
 (csrc/kernels/fmha_fwd_hd32) is a dedicated kernel for head dim 32. It does not split the KV range: for small q and a
 small batch, use the paged-KV ``flash_attn_varlen_func`` path, which splits the KV.
 

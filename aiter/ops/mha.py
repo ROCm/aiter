@@ -3057,7 +3057,7 @@ def _hd32_kernel_usable() -> bool:
         t = torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16, device="cuda")
         fmha_fwd_hd32(t, t, t)
     except (RuntimeError, OSError, ImportError) as e:
-        logger.warning(f"fmha_fwd_hd32 is not usable, using CK: {e!r}")
+        logger.warning(f"fmha_fwd_hd32 is not usable, using FlyDSL: {e!r}")
         return False
     return True
 
@@ -3352,8 +3352,8 @@ def _flash_attn_forward(
 
     def can_impl_fmha_fwd_hd32():
         # gfx942 bf16 head-dim-32 kernel (csrc/kernels/fmha_fwd_hd32): plain non-causal MHA only,
-        # no LSE output. Short queries or a short KV stay on CK, which is as fast or faster there
-        # because the kernel does not split the KV.
+        # no LSE output. Short queries or a short KV take the dense FlyDSL path. The length
+        # thresholds were measured against CK and have not been re-measured against FlyDSL.
         ret = get_gfx() == "gfx942"
         ret = ret and (q.dtype == dtypes.bf16)
         ret = ret and (hdim_q == 32 and hdim_v == 32 and nhead_q == nhead_k)

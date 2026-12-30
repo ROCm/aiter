@@ -7,7 +7,7 @@ Shapes are the SAM 3.1 video tracker's: q 5184 tokens, 8 heads, head dim 32, kv 
 batch 1 for up to 16 objects), plus ragged / tiny shapes for the tails.
 
 Reference: fp32 einsum attention. Candidates in the perf table: aiter.flash_attn_func (which routes eligible shapes to the kernel),
-CK through aiter.flash_attn_func with the kernel switched off (head dim 32 native CK tile), and torch SDPA.
+dense FlyDSL through aiter.flash_attn_func with the kernel switched off, and torch SDPA.
 """
 
 import argparse
@@ -318,8 +318,8 @@ def check_invalid_inputs():
     return fails
 
 
-def _ck_flash_attn_func(q, k, v, scale):
-    """flash_attn_func with the head-dim-32 kernel switched off, i.e. CK."""
+def _flydsl_flash_attn_func(q, k, v, scale):
+    """flash_attn_func with the head-dim-32 kernel switched off, i.e. dense FlyDSL."""
     import aiter.ops.mha as mha_module
 
     with mock.patch.object(mha_module, "can_use_fmha_hd32", return_value=False):
@@ -327,7 +327,7 @@ def _ck_flash_attn_func(q, k, v, scale):
 
 
 def check_dispatch():
-    """aiter.flash_attn_func reaches the kernel for eligible calls and falls back to CK otherwise."""
+    """aiter.flash_attn_func reaches the kernel for eligible calls only."""
     import aiter.ops.mha as mha_module
 
     base = {
@@ -378,7 +378,7 @@ def check_dispatch():
                 msg=f"dispatch [{name}] output",
             )
             fails += int(err > 0)
-    # a kernel that fails to build or launch is replaced by CK, once and for good
+    # a kernel that fails to build or launch is replaced by FlyDSL, once and for good
     q = torch.randn(2, 1024, 8, 32, dtype=dtypes.bf16)
     k = torch.randn(2, 5184, 8, 32, dtype=dtypes.bf16)
     v = torch.randn_like(k)
@@ -422,7 +422,7 @@ def test_perf(batch, sq, sk, heads):
         "flash_attn_func": lambda: aiter.flash_attn_func(
             q, k, v, softmax_scale=scale, causal=False
         ),
-        "ck_flash_attn_func": lambda: _ck_flash_attn_func(q, k, v, scale),
+        "flydsl_flash_attn_func": lambda: _flydsl_flash_attn_func(q, k, v, scale),
         "torch_sdpa": lambda: F.scaled_dot_product_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         ).transpose(1, 2),
@@ -435,7 +435,7 @@ def test_perf(batch, sq, sk, heads):
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} err"] = (o.float() - ref).abs().max().item()
-    ret["vs ck"] = ret["ck_flash_attn_func us"] / ret["flash_attn_func us"]
+    ret["vs flydsl"] = ret["flydsl_flash_attn_func us"] / ret["flash_attn_func us"]
     ret["vs sdpa"] = ret["torch_sdpa us"] / ret["flash_attn_func us"]
     return ret
 
