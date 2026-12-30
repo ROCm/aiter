@@ -254,7 +254,7 @@ def test_bmm_mx32_row_schedule_cache(captured_launch, monkeypatch):
     """The same kernel name can select different grids as M changes."""
     monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
     name = bmm.bmm_mx32_kernel_name(128, 128, 256, 2, 2, 4)
-    for m in (480, 640, 480, 1025):
+    for m in (480, 128, 480, 1025):
         _run_meta_mx32(name, m, 5120, 2304)
 
     first, second, repeated, prefill = captured_launch
@@ -282,7 +282,7 @@ def test_mx32_tuned_schedule(captured_launch, monkeypatch):
 
     # With just a grid override, keep the selected prefetch or the kernel default.
     name = bmm.bmm_mx32_kernel_name(*tile, n_major=True)
-    _run_meta_mx32(name, 640, 5120, 2304)
+    _run_meta_mx32(name, 128, 5120, 2304)
     assert captured_launch[-1][1][-3:] == (bmm.NextTilePrefetch.NEXT_K_STEP, 8, True)
     _run_meta_mx32(name, 2048, 5120, 2304)
     assert captured_launch[-1][1][-3:] == (None, 0, True)
@@ -332,11 +332,14 @@ def test_mx32_barrier_budget(monkeypatch):
     ):
         name = bmm.bmm_mx32_kernel_name(tile_m, 128, 256, 2, 2, buffers)
         cfg = bmm.parse_bmm_mx32_kernel_name(name)
-        assert bmm._mx32_pipeline(cfg, 1, 64, 256, 1024) == (
+        assert bmm._mx32_pipeline(cfg, 1, 64, 256, 2048) == (
             bmm.NextTilePrefetch.NEXT_K_STEP,
             expected,
             False,
         )
+    tall = bmm.bmm_mx32_kernel_name(256, 128, 256, 2, 2, 3)
+    cfg = bmm.parse_bmm_mx32_kernel_name(tall)
+    assert bmm._mx32_pipeline(cfg, 1, 64, 256, 1280)[1] == 4
 
 
 def test_mx32_batched_grid_order(monkeypatch):
@@ -346,6 +349,10 @@ def test_mx32_batched_grid_order(monkeypatch):
     assert bmm._mx32_pipeline(cfg, 1, 512, 1024, 4096)[2] is False
     assert bmm._mx32_pipeline(cfg, 8, 512, 1024, 4096)[2] is True
     assert bmm._mx32_pipeline(cfg, 8, 513, 1024, 4096) == ()
+    assert bmm._mx32_pipeline(cfg, 1, 768, 5120, 2304)[2] is True
+    tall = bmm.bmm_mx32_kernel_name(192, 128, 256, 2, 2, 3)
+    cfg = bmm.parse_bmm_mx32_kernel_name(tall)
+    assert bmm._mx32_pipeline(cfg, 1, 768, 5120, 2304)[2] is False
 
 
 def _build_mx32(**overrides):
@@ -609,6 +616,40 @@ def test_mxscale_noncompute_rows_keep_padded_lookup(mxscale_table, kernel_name):
     mxscale_table.clear()
     mxscale_table[("gfx1250", 256, 128, 7168, 8192, "128x128")] = row
     assert gemm_op_a8w8.get_mxscale_bpreshuffle_config(65, 7168, 8192, "128x128") is row
+
+
+@pytest.mark.parametrize(
+    "m,n,k,suffix,expected",
+    [
+        (6144, 1536, 5120, "nb4_sk1_cm4_cn3", (192, 4, 4, 3)),
+        (5120, 1792, 5120, "nb4_sk1_cm4_cn4", (192, 4, 3, 1)),
+        (12288, 4608, 5120, "nb2_sk1_cm2_cn2", (256, 4, 4, 2)),
+        (10496, 5120, 8192, "nb4_sk1_cm4_cn2", (256, 4, 1, 4)),
+        (4224, 32768, 1280, "nb2_sk1_cm4_cn4_ps2_cv_rn", (256, 2, 1, 4)),
+    ],
+)
+def test_mx32_padded_compute_grid(
+    mxscale_table, monkeypatch, m, n, k, suffix, expected
+):
+    """Recheck the actual grid without changing an exact match or its timing."""
+    monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
+    name = f"{bmm.MX32_COMPUTE_WMMA_NAME_PREFIX}_t256x256x128_mw2_nw2_{suffix}"
+    row = {
+        "libtype": "flydsl",
+        "kernelId": "bmm",
+        "splitK": 1,
+        "kernelName": name,
+        "us": 12,
+    }
+    mxscale_table[("gfx1250", 256, 8192, n, k, "32x32")] = row
+    lookup = gemm_op_a8w8.get_mxscale_bpreshuffle_config
+    selected = lookup(m, n, k, "32x32")
+    tm, nb, cm, cn = expected
+    assert selected["kernelName"] == bmm._bmm_mx32_compute_name(nb, cm, cn, tm)
+    assert "us" not in selected
+    assert lookup(m, n, k, "32x32") is selected
+    assert lookup(8192, n, k, "32x32") is row
+    assert row["kernelName"] == name and row["us"] == 12
 
 
 def test_mxscale_untuned_reported_once_per_weight_shape(mxscale_table, monkeypatch):

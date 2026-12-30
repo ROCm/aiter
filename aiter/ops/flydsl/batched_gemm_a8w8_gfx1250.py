@@ -502,9 +502,11 @@ _BMM_MX32_COMPUTE_CN = 4
 _BMM_MX32_COMPUTE_CM = 4
 
 
-def _bmm_mx32_compute_name(nb: int, cm: int, cn: int) -> str:
+def _bmm_mx32_compute_name(
+    nb: int, cm: int, cn: int, tile_m: int = _BMM_MX32_COMPUTE_TILE_M
+) -> str:
     return (
-        f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
+        f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{tile_m}"
         f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
         f"_mw2_nw2_nb{nb}_sk1_cm{cm}_cn{cn}"
     )
@@ -548,6 +550,43 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
         return None
     cn = next((c for c in (4, 2, 1) if n % (tn * c) == 0), 0)
     return _bmm_mx32_compute_name(nb, _BMM_MX32_COMPUTE_CM, cn) if cn else None
+
+
+def resolve_padded_mx32_compute_name(
+    name: str, m: int, n: int, k: int, padded_m: int, cu: int
+) -> str:
+    """Recheck grid coverage when reusing a 256x256 MX32 row at a different M."""
+    cfg = parse_mxfp8_32_wmma_kernel_name(name)
+    if (
+        not cfg
+        or (cfg["tile_m"], cfg["tile_n"]) != (256, 256)
+        or cfg["split_k"] != 1
+        or cfg["a_preshuffle"]
+        or cfg["a_scale_preshuffled"]
+    ):
+        return name
+
+    gm, gn = -(-m // 256), n // 256
+    persistent = cfg["persistent_n_tiles"]
+    if m < padded_m and k >= 4096:
+        # Use more CUs without adding a second wave. Even grids can share B
+        # in pairs or fours. Triples on odd grids avoid padding N.
+        rows = -(-m // 192)
+        if rows % 2 == 0:
+            cn = 3 if gn % 3 == 0 else 4
+            if rows * (-(-gn // cn) * cn) <= cu:
+                return _bmm_mx32_compute_name(4, 4, cn, tile_m=192)
+        elif rows % 3 == 0 and rows * gn <= cu:
+            return _bmm_mx32_compute_name(4, 3, 1, tile_m=192)
+
+    # Re-evaluate paired loads on a larger grid. Odd M grids lose B
+    # multicast, so let the picker consider sharing A across N instead.
+    capped = m > padded_m and k >= 4096
+    if (capped and (cfg["num_buffers"] == 2 or gm % 2)) or (
+        persistent > 1 and gm % 2 and gm * gn >= cu * persistent
+    ):
+        return pick_bmm_mx32_compute_kernel_name(1, m, n, k) or name
+    return name
 
 
 def _check_bmm_operands(
@@ -702,12 +741,12 @@ def _mx32_pipeline(
     if nb == 4 and n_acc > 8 and gk >= 16 and 8 * ctas >= 7 * cu:
         return ()
 
-    # Traverse N first when each batch has few M tiles and the combined
-    # grid provides enough independent work to reuse each A tile.
-    n_major = 1 < gm <= 4 and b * gn >= 32 and ctas <= cu and k >= 2048
+    # Reuse short A tiles across N on grids with at most one CTA per CU.
+    # Tall tiles benefit from reusing B across adjacent M tiles.
+    n_major = tm <= 128 and gm > 1 and b * gn >= 32 and ctas <= cu and k >= 2048
     # A short fence gets the next LDS reads started sooner. A deeper ring
     # or a taller A tile can hide a longer four-wave rendezvous.
-    barrier_limit = 8 if nb == 4 or tm >= 256 else 4
+    barrier_limit = 8 if nb == 4 or (tm >= 256 and gk >= 8) else 4
     return int(NextTilePrefetch.NEXT_K_STEP), min(n_acc // 2, barrier_limit), n_major
 
 

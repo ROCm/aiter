@@ -2033,6 +2033,7 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
         )
     if row is not None and row.get("libtype") == "flydsl":
         from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
+            MX32_COMPUTE_WMMA_NAME_PREFIX,
             is_compute_wmma_kernel_name,
             parse_wmma_kernel_name,
         )
@@ -2047,6 +2048,26 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
             and m < wmma_config["tile_m"]
         ):
             row = None
+        elif (
+            padded_m != m
+            and w_scale_block == "32x32"
+            and kernel_name.startswith(MX32_COMPUTE_WMMA_NAME_PREFIX)
+        ):
+            from .flydsl.batched_gemm_a8w8_gfx1250 import (
+                resolve_padded_mx32_compute_name,
+            )
+
+            name = resolve_padded_mx32_compute_name(
+                kernel_name, m, n, k, padded_m, cu_num
+            )
+            if name != kernel_name:
+                # The padded row's timing belongs to a different kernel.
+                row = {
+                    "libtype": row["libtype"],
+                    "kernelId": row["kernelId"],
+                    "splitK": row["splitK"],
+                    "kernelName": name,
+                }
     if row is None:
         report_key = (gfx, n, k, w_scale_block)
         if report_key not in _MXSCALE_UNTUNED_REPORTED:
