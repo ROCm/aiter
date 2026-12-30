@@ -273,6 +273,29 @@ __global__ void hadamard_rotate_activation_hd128_kernel(DTYPE_I* __restrict__ ou
     }
 }
 
+// Byte offsets of an hd256 MXFP8 K record: `channel` is the logical head's, `token` the sequence's.
+__device__ __forceinline__ int64_t mxfp8_hd256_k_record(const int64_t batch,
+                                                        const int32_t half_head,
+                                                        const int32_t half_heads,
+                                                        const int32_t tiles,
+                                                        const int32_t token)
+{
+    return ((batch * (half_heads / 2) + half_head / 2) * tiles + token / kMxfp8Hd256KTileTokens) *
+           kMxfp8Hd256KTileBytes;
+}
+
+__device__ __forceinline__ int32_t mxfp8_hd256_k_data(const int32_t channel, const int32_t token)
+{
+    const int32_t subtile = (token % kMxfp8Hd256KTileTokens) / 32;
+    return (channel % 64) / 32 * kMxfp8Hd256C1Offset + ((channel / 64) * 2 + subtile) * 1024 +
+           ((channel % 32) / 16 * 32 + token % 32) * 16;
+}
+
+__device__ __forceinline__ int32_t mxfp8_hd256_k_tail(const int32_t token)
+{
+    return kMxfp8Hd256ScaleTail + (token % 32) * 16 + (token % kMxfp8Hd256KTileTokens) / 32 * 8;
+}
+
 template <typename DTYPE_I, int vec_size = 16, bool Hd256Records = false>
 __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
     opus::fp8_t* __restrict__ out,
@@ -348,20 +371,15 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
             const int32_t token     = (row / half_heads) % sequence;
             const int64_t batch     = row / (static_cast<int64_t>(half_heads) * sequence);
             const int32_t channel   = (half_head % 2) * dim + lane * vec_size;
-            const int32_t subtile   = (token % kMxfp8Hd256KTileTokens) / 32;
-            uint8_t* record         = reinterpret_cast<uint8_t*>(out) +
-                                      ((batch * (half_heads / 2) + half_head / 2) * tiles +
-                                       token / kMxfp8Hd256KTileTokens) *
-                                          kMxfp8Hd256KTileBytes;
-            const int32_t data      = (channel % 64) / 32 * kMxfp8Hd256C1Offset +
-                                      ((channel / 64) * 2 + subtile) * 1024 +
-                                      ((channel % 32) / 16 * 32 + token % 32) * 16;
-            *reinterpret_cast<fp8xvec_t*>(record + data) = packed;
+            uint8_t* record =
+                reinterpret_cast<uint8_t*>(out) +
+                mxfp8_hd256_k_record(batch, half_head, half_heads, tiles, token);
+            *reinterpret_cast<fp8xvec_t*>(record + mxfp8_hd256_k_data(channel, token)) = packed;
             if((lane & 1) == 0)
             {
                 const int32_t block = channel / 32;
-                uint8_t* tail = record + kMxfp8Hd256ScaleTail + (token % 32) * 16 + subtile * 8;
-                tail[block]   = scale_exp;
+                uint8_t* tail       = record + mxfp8_hd256_k_tail(token);
+                tail[block]         = scale_exp;
                 // Region 1 is shifted one block for lanes 32-63; its bytes 3 and 7 go unread.
                 if(block % 4 != 0)
                     tail[512 + block - 1] = scale_exp;
@@ -398,20 +416,15 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
                 const int32_t p_token     = sequence + static_cast<int32_t>(t_flat % pad_tokens);
                 const int64_t p_batch     = t_flat / pad_tokens;
                 const int32_t p_channel   = (p_half_head % 2) * dim + p_lane * vec_size;
-                const int32_t p_subtile   = (p_token % kMxfp8Hd256KTileTokens) / 32;
                 uint8_t* p_record =
                     reinterpret_cast<uint8_t*>(out) +
-                    ((p_batch * (half_heads / 2) + p_half_head / 2) * tiles + (tiles - 1)) *
-                        kMxfp8Hd256KTileBytes;
-                const int32_t p_data = (p_channel % 64) / 32 * kMxfp8Hd256C1Offset +
-                                       ((p_channel / 64) * 2 + p_subtile) * 1024 +
-                                       ((p_channel % 32) / 16 * 32 + p_token % 32) * 16;
-                *reinterpret_cast<fp8xvec_t*>(p_record + p_data) = zero_vec;
+                    mxfp8_hd256_k_record(p_batch, p_half_head, half_heads, tiles, p_token);
+                *reinterpret_cast<fp8xvec_t*>(p_record + mxfp8_hd256_k_data(p_channel, p_token)) =
+                    zero_vec;
                 if((p_lane & 1) == 0)
                 {
                     const int32_t p_block = p_channel / 32;
-                    uint8_t* p_tail       = p_record + kMxfp8Hd256ScaleTail +
-                                      (p_token % 32) * 16 + p_subtile * 8;
+                    uint8_t* p_tail       = p_record + mxfp8_hd256_k_tail(p_token);
                     p_tail[p_block]       = 0;
                     p_tail[512 + p_block] = 0;
                 }
@@ -450,7 +463,7 @@ __device__ __forceinline__ void mxfp6_k_zero_pad_group(uint8_t* __restrict__ out
             mxfp6_k_tail(head, pad_token - 1, 1, 3, head_split)] = 0;
 }
 
-template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
+template <typename DTYPE_I, int vec_size = 16>
 __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     uint8_t* __restrict__ out,
     uint8_t* __restrict__ scale,
@@ -458,14 +471,7 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     const int32_t m,
     const int32_t stride,
     const float multiplier,
-    const int32_t sequence         = 0,
-    const int32_t heads            = 0,
-    const int32_t tiles            = 0,
-    float const* __restrict__ mean = nullptr,
-    const int32_t head_split       = 1,
-    const int64_t out_payload      = 0,
-    const int64_t out_slack        = 0,
-    const int64_t scale_slack      = 0)
+    const int64_t scale_slack)
 {
     constexpr int dim         = 128;
     constexpr int warp_size   = opus::get_warp_size();
@@ -488,8 +494,6 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
 #pragma unroll
     for(int i = 0; i < vec_size; i++)
         af[i] = static_cast<float>(a[i]);
-
-    subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
 
     hadamard_rotate_hd128_in_place<vec_size>(af, threadIdx.x);
 
@@ -529,65 +533,15 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
         packed_t packed{};
 #endif
         const int32_t group = lane / 2;
-        if constexpr(KCoalesced)
-        {
-            using uint4_t = uint32_t __attribute__((ext_vector_type(4)));
-            using uint2_t = uint32_t __attribute__((ext_vector_type(2)));
-            const int32_t head       = row % heads;
-            const int32_t token_flat = row / heads;
-            const int32_t token      = token_flat % sequence;
-            const int32_t batch      = token_flat / sequence;
-            auto record = [&](int32_t t) {
-                return mxfp6_k_record(batch, head, heads, tiles, t, head_split);
-            };
-            const int64_t base = record(token);
-            const int64_t c0   = base + mxfp6_k_data(head, token, group, false, head_split);
-            const int64_t c1   = base + mxfp6_k_data(head, token, group, true, head_split);
-            *reinterpret_cast<uint4_t*>(out + c0) = *reinterpret_cast<uint4_t*>(&packed);
-            *reinterpret_cast<uint2_t*>(out + c1) =
-                *reinterpret_cast<uint2_t*>(reinterpret_cast<uint8_t*>(&packed) + 16);
-
-            const uint8_t stored_scale = scale_exp;
-            scale[static_cast<int64_t>(row) * 4 + group] = stored_scale;
-            out[base + mxfp6_k_tail(head, token, 0, group, head_split)] = stored_scale;
-            // Tail B is shifted by one scale byte so MFMA op_sel needs no runtime shuffle.
-            if(group > 0)
-                out[base + mxfp6_k_tail(head, token, 1, group - 1, head_split)] = stored_scale;
-            else if(token > 0)
-                out[record(token - 1) + mxfp6_k_tail(head, token - 1, 1, 3, head_split)] =
-                    stored_scale;
-            if(token == sequence - 1)
-            {
-                for(int32_t pad_token = sequence; pad_token < tiles * 128; pad_token++)
-                    mxfp6_k_zero_pad_group(
-                        out, batch, head, heads, tiles, pad_token, group, head_split);
-                if(group == 3)
-                {
-                    const int32_t last = tiles * 128 - 1;
-                    out[record(last) + mxfp6_k_tail(head, last, 1, 3, head_split)] = 0;
-                }
-            }
-        }
-        else
-        {
-            *reinterpret_cast<packed_t*>(out + static_cast<int64_t>(row) * 96 + group * 24) =
-                packed;
-            scale[static_cast<int64_t>(row) * 4 + group] = scale_exp;
-        }
+        *reinterpret_cast<packed_t*>(out + static_cast<int64_t>(row) * 96 + group * 24) = packed;
+        scale[static_cast<int64_t>(row) * 4 + group]                                    = scale_exp;
     }
-    if constexpr(KCoalesced)
-        zero_trailing_slack(out, out_payload, out_slack);
-    else
-        zero_trailing_slack(scale, static_cast<int64_t>(m) * 4, scale_slack);
+    zero_trailing_slack(scale, static_cast<int64_t>(m) * 4, scale_slack);
 }
 
-// Head-major MXFP6 K rotation and packing: four 64-lane waves per block pack 32 consecutive tokens
-// of one (batch, head) into its K records with coalesced stores, and the head's final block zeroes
-// its pad tokens in parallel across all 256 threads instead of serially in one thread.
-constexpr int32_t kMxfp6HeadMajorMaxHeads = 1 << 20;
-
+// Each block packs 32 consecutive tokens of one (batch, head), so its stores coalesce.
 template <typename DTYPE_I, int vec_size = 16>
-__global__ __launch_bounds__(256) void hadamard_rotate_activation_mxfp6_quant_k_headmajor_kernel(
+__global__ __launch_bounds__(256) void hadamard_rotate_activation_mxfp6_quant_k_kernel(
     uint8_t* __restrict__ out,
     uint8_t* __restrict__ scale,
     DTYPE_I const* __restrict__ input,
@@ -702,8 +656,7 @@ __global__ __launch_bounds__(256) void hadamard_rotate_activation_mxfp6_quant_k_
         }
     }
 
-    // Pad tokens [sequence, tiles*128) and the final tail-B slot 3 are disjoint from every real
-    // token's writes, so the head's final block zeroes them across all 256 threads with no sync.
+    // No real token writes these bytes, so the head's final block needs no sync to zero them.
     if(token_blk == token_blocks - 1)
     {
         const int32_t pad_items = (tiles * 128 - sequence) * 4;
@@ -1543,13 +1496,6 @@ void rotate_activation_mxfp6_quant(aiter_tensor_t& out,
                 m,
                 128,
                 factor,
-                0,
-                0,
-                0,
-                nullptr,
-                1,
-                0,
-                0,
                 scale_slack);
         });
     });
@@ -1585,53 +1531,28 @@ void rotate_activation_mxfp6_quant_k(aiter_tensor_t& out,
     int32_t mean_seq_heads = static_cast<int32_t>(m);
     const float* mean_ptr  = check_k_mean(mean, input, mean_heads, mean_seq_heads);
     const int64_t out_slack    = head_split == 2 ? kMxfp6BufferSlack : 0;
-    const int64_t bh           = batch * heads;
     const int64_t token_blocks = (sequence + 31) / 32;
-    const bool use_headmajor   = heads <= kMxfp6HeadMajorMaxHeads &&
-                               bh * token_blocks <= static_cast<int64_t>(0x00FFFFFF);
+    const int64_t blocks       = batch * heads * token_blocks;
+    AITER_CHECK(blocks <= 0x00FFFFFF && heads <= (1 << 20),
+                "K has too many heads or batches for one launch");
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "rotate_activation_mxfp6_quant_k", [&] {
         using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
         HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        if(use_headmajor)
-        {
-            hadamard_rotate_activation_mxfp6_quant_k_headmajor_kernel<DTYPE_I, 16>
-                <<<dim3(static_cast<uint32_t>(bh * token_blocks)), dim3(256), 0, stream>>>(
-                    reinterpret_cast<uint8_t*>(out.data_ptr()),
-                    reinterpret_cast<uint8_t*>(scale.data_ptr()),
-                    reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
-                    1.0f,
-                    static_cast<int32_t>(sequence),
-                    static_cast<int32_t>(heads),
-                    static_cast<int32_t>(tiles),
-                    static_cast<int32_t>(token_blocks),
-                    mean_ptr,
-                    static_cast<int32_t>(head_split),
-                    out_payload,
-                    out_slack);
-        }
-        else
-        {
-            constexpr int32_t block_size = WARP_SIZE;
-            constexpr int32_t m_block    = 16 * WARP_SIZE / 128;
-            const dim3 grid((m + m_block - 1) / m_block);
-            hadamard_rotate_activation_mxfp6_quant_kernel<DTYPE_I, 16, true>
-                <<<grid, dim3(block_size), 0, stream>>>(
-                    reinterpret_cast<uint8_t*>(out.data_ptr()),
-                    reinterpret_cast<uint8_t*>(scale.data_ptr()),
-                    reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
-                    m,
-                    128,
-                    1.0f,
-                    sequence,
-                    heads,
-                    tiles,
-                    mean_ptr,
-                    static_cast<int32_t>(head_split),
-                    out_payload,
-                    out_slack,
-                    0);
-        }
+        hadamard_rotate_activation_mxfp6_quant_k_kernel<DTYPE_I, 16>
+            <<<dim3(static_cast<uint32_t>(blocks)), dim3(256), 0, stream>>>(
+                reinterpret_cast<uint8_t*>(out.data_ptr()),
+                reinterpret_cast<uint8_t*>(scale.data_ptr()),
+                reinterpret_cast<DTYPE_I const*>(input.data_ptr()),
+                1.0f,
+                static_cast<int32_t>(sequence),
+                static_cast<int32_t>(heads),
+                static_cast<int32_t>(tiles),
+                static_cast<int32_t>(token_blocks),
+                mean_ptr,
+                static_cast<int32_t>(head_split),
+                out_payload,
+                out_slack);
     });
 }
 

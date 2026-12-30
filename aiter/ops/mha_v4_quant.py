@@ -384,19 +384,13 @@ def _block_scale_buffer(
     tile_rows: int,
     lookahead_rows: int = 0,
     extra: int = 0,
-) -> tuple[Tensor, int]:
-    """Allocate an uninitialised E8M0 scale buffer with gather slack and return `(storage, elements)`."""
+) -> tuple[Tensor, Tensor]:
+    """`block_scale_storage` before its slack is zeroed: the whole allocation and the scale view."""
     elements = batch * sequence * heads * blocks
     padded = -(-sequence // tile_rows) * tile_rows + lookahead_rows
     slack = (padded - sequence) * heads * blocks + extra
-    return input.new_empty((elements + slack,), dtype=torch.uint8), elements
-
-
-def _block_scale_view(
-    storage: Tensor, batch: int, sequence: int, heads: int, blocks: int
-) -> Tensor:
-    """View the logical scales at the start of `_block_scale_buffer`'s allocation."""
-    return storage.as_strided(
+    storage = input.new_empty((elements + slack,), dtype=torch.uint8)
+    return storage, storage.as_strided(
         (batch, sequence, heads, blocks),
         (sequence * heads * blocks, heads * blocks, blocks, 1),
     )
@@ -422,20 +416,11 @@ def block_scale_storage(
     The view is taken over the whole allocation rather than a slice of it: torch.compile cuts a
     slice that is written through down to the slice's own size, dropping the slack.
     """
-    storage, elements = _block_scale_buffer(
+    storage, scale = _block_scale_buffer(
         input, batch, sequence, heads, blocks, tile_rows, lookahead_rows, extra
     )
-    storage[elements:].zero_()
-    return _block_scale_view(storage, batch, sequence, heads, blocks)
-
-
-def query_block_scale(
-    input: Tensor, batch: int, sequence: int, heads: int, blocks: int
-) -> Tensor:
-    """Per-row Q-scale view backed by a padded 256-row query tile."""
-    return block_scale_storage(
-        input, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
-    )
+    storage[scale.numel() :].zero_()
+    return scale
 
 
 def _plain_block_scale(input: Tensor) -> Tensor:
@@ -454,13 +439,13 @@ def quantize_mxfp8_q(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     batch, sequence, heads, head_dim = _validate_bshd_hd128(input, "MXFP8 quantization")
     blocks = head_dim // 32
     quantized = input.new_empty(input.shape, dtype=dtypes.fp8)
-    scale_storage, _ = _block_scale_buffer(
+    scale_storage, scale = _block_scale_buffer(
         input, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
     )
     rotate_activation_mxfp8_quant(
         quantized, scale_storage, input, multiplier, _or_empty(input, None)
     )
-    return quantized, _block_scale_view(scale_storage, batch, sequence, heads, blocks)
+    return quantized, scale
 
 
 @quantize_mxfp8_q.register_fake
@@ -496,11 +481,11 @@ def quantize_mxfp4_q(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     quantized = input.new_empty(
         (batch, sequence, heads, head_dim // 2), dtype=torch.uint8
     )
-    scale_storage, _ = _block_scale_buffer(
+    scale_storage, scale = _block_scale_buffer(
         input, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
     )
     rotate_activation_mxfp4_quant(quantized, scale_storage, input, multiplier)
-    return quantized, _block_scale_view(scale_storage, batch, sequence, heads, blocks)
+    return quantized, scale
 
 
 @quantize_mxfp4_q.register_fake
@@ -566,7 +551,7 @@ def quantize_mxfp4_k(
     raw = input.new_empty(
         (mxfp4_k_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
     )
-    scale_storage, _ = _block_scale_buffer(
+    scale_storage, scale = _block_scale_buffer(
         input,
         batch,
         sequence,
@@ -577,7 +562,7 @@ def quantize_mxfp4_k(
         extra=MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
     )
     rotate_activation_mxfp4_quant_k(raw, scale_storage, input, _or_empty(input, mean))
-    return raw, _block_scale_view(scale_storage, batch, sequence, heads, blocks)
+    return raw, scale
 
 
 @quantize_mxfp4_k.register_fake
@@ -631,11 +616,11 @@ def quantize_mxfp6_q(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     quantized = input.new_empty(
         (batch, sequence, heads, blocks * 24), dtype=torch.uint8
     )
-    scale_storage, _ = _block_scale_buffer(
+    scale_storage, scale = _block_scale_buffer(
         input, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
     )
     rotate_activation_mxfp6_quant(quantized, scale_storage, input, multiplier)
-    return quantized, _block_scale_view(scale_storage, batch, sequence, heads, blocks)
+    return quantized, scale
 
 
 @quantize_mxfp6_q.register_fake
@@ -746,8 +731,8 @@ def _quantize_v_fp8_fake(input: Tensor) -> tuple[Tensor, Tensor]:
 
 def _mxfp4_v_buffer_storage(
     input: Tensor, batch: int, sequence: int, heads: int
-) -> tuple[Tensor, Tensor, int]:
-    """Allocate uninitialised MXFP4 V payload and scale backing storage with gather slack."""
+) -> tuple[Tensor, Tensor, Tensor]:
+    """`_mxfp4_v_buffers` before its slack is zeroed, with the scale's whole allocation second."""
     tiles = mxfp4_v_tiles(sequence)
     raw = input.new_empty(
         (mxfp4_v_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
@@ -756,19 +741,18 @@ def _mxfp4_v_buffer_storage(
     storage = input.new_empty(
         (elements + MHA_V4_MXFP4_V_SCALE_SLACK_BYTES,), dtype=torch.uint8
     )
-    return raw, storage, elements
+    scale = storage[:elements].view(
+        batch, heads, tiles * MHA_V4_MXFP4_V_SCALE_TILE_BYTES
+    )
+    return raw, storage, scale
 
 
 def _mxfp4_v_buffers(
     input: Tensor, batch: int, sequence: int, heads: int
 ) -> tuple[Tensor, Tensor]:
     """Allocate the MXFP4 V payload plus a scale view backed by the gather's lookahead tiles."""
-    tiles = mxfp4_v_tiles(sequence)
-    raw, storage, elements = _mxfp4_v_buffer_storage(input, batch, sequence, heads)
-    storage[elements:].zero_()
-    scale = storage[:elements].view(
-        batch, heads, tiles * MHA_V4_MXFP4_V_SCALE_TILE_BYTES
-    )
+    raw, storage, scale = _mxfp4_v_buffer_storage(input, batch, sequence, heads)
+    storage[scale.numel() :].zero_()
     return raw, scale
 
 
@@ -778,23 +762,15 @@ def quantize_v_mxfp4_fp6_p(input: Tensor) -> tuple[Tensor, Tensor]:
     batch, sequence, heads, _ = _validate_bshd_hd128(
         input, "MXFP4 V-for-FP6-P quantization"
     )
-    tiles = mxfp4_v_tiles(sequence)
-    raw, storage, elements = _mxfp4_v_buffer_storage(input, batch, sequence, heads)
+    raw, storage, scale = _mxfp4_v_buffer_storage(input, batch, sequence, heads)
     _quantize_v_mxfp4_fp6_p_hip(raw, storage, input)
-    scale = storage[:elements].view(
-        batch, heads, tiles * MHA_V4_MXFP4_V_SCALE_TILE_BYTES
-    )
     return raw, scale
 
 
 @quantize_v_mxfp4_fp6_p.register_fake
 def _quantize_v_mxfp4_fp6_p_raw_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     batch, sequence, heads, _ = input.shape
-    tiles = mxfp4_v_tiles(sequence)
-    raw, storage, elements = _mxfp4_v_buffer_storage(input, batch, sequence, heads)
-    scale = storage[:elements].view(
-        batch, heads, tiles * MHA_V4_MXFP4_V_SCALE_TILE_BYTES
-    )
+    raw, _, scale = _mxfp4_v_buffer_storage(input, batch, sequence, heads)
     return raw, scale
 
 
@@ -823,20 +799,15 @@ def _quantize_v_mxfp6_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     )
 
 
-def _mxfp6_fp6_p_v_scale_buffer(
+def _mxfp6_fp6_p_v_scale(
     input: Tensor, batch: int, heads: int, tiles: int
-) -> tuple[Tensor, int]:
+) -> tuple[Tensor, Tensor]:
+    """The whole scale allocation, with the gather's slack, and the scale view of it."""
     elements = batch * heads * tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
     storage = input.new_empty(
         (elements + MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES,), dtype=torch.uint8
     )
-    return storage, elements
-
-
-def _mxfp6_fp6_p_v_scale(input: Tensor, batch: int, heads: int, tiles: int) -> Tensor:
-    storage, elements = _mxfp6_fp6_p_v_scale_buffer(input, batch, heads, tiles)
-    storage[elements:].zero_()
-    return storage[:elements].view(
+    return storage, storage[:elements].view(
         batch, heads, tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
     )
 
@@ -852,15 +823,12 @@ def quantize_v_mxfp6_fp6_p(input: Tensor) -> tuple[Tensor, Tensor]:
     raw = input.new_empty(
         (mxfp6_v_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
     )
-    scale_storage, elements = _mxfp6_fp6_p_v_scale_buffer(input, batch, heads, tiles)
+    scale_storage, scale = _mxfp6_fp6_p_v_scale(input, batch, heads, tiles)
     _quantize_v_mxfp6_fp6_p_hip(raw, scale_storage, input)
     quantized = torch.as_strided(
         raw,
         (batch, sequence, heads, head_dim),
         (heads * head_stride, MHA_V4_MXFP6_V_PACKED_ROW_BYTES, head_stride, 1),
-    )
-    scale = scale_storage[:elements].view(
-        batch, heads, tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
     )
     return quantized, scale
 
@@ -869,7 +837,8 @@ def quantize_v_mxfp6_fp6_p(input: Tensor) -> tuple[Tensor, Tensor]:
 def _quantize_v_mxfp6_fp6_p_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     batch, sequence, heads, _ = input.shape
     quantized, _ = _quantize_v_mxfp6_fake(input)
-    return quantized, _mxfp6_fp6_p_v_scale(input, batch, heads, mxfp6_v_tiles(sequence))
+    _, scale = _mxfp6_fp6_p_v_scale(input, batch, heads, mxfp6_v_tiles(sequence))
+    return quantized, scale
 
 
 def mxfp4_v_view(raw: Tensor, scale: Tensor, sequence: int) -> Tensor:
@@ -971,7 +940,7 @@ def quantize_mxfp4_k_hd256(
     )
     # The scale image is head-major over the logical head, so hd128's is already hd256's: half h
     # of head j is blocks [4h, 4h+4) of row j, which is what a (.., heads, 8) view reads.
-    scale_storage, _ = _block_scale_buffer(
+    scale_storage, scale = _block_scale_buffer(
         input,
         batch,
         sequence,
@@ -984,7 +953,7 @@ def quantize_mxfp4_k_hd256(
     rotate_activation_mxfp4_quant_k(
         raw, scale_storage, half_heads, _or_empty(input, half_mean), 2
     )
-    return raw, _block_scale_view(scale_storage, batch, sequence, heads, blocks)
+    return raw, scale
 
 
 @quantize_mxfp4_k_hd256.register_fake
