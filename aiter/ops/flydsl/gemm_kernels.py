@@ -404,6 +404,9 @@ def flydsl_hgemm(
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
+    ``stream`` is the stream to launch on, by default the current one of A's device.
+    Copies of the operands and a new result are made on it too.
+
     ``split_k_workspace`` reduces BF16 split-K partials with a second kernel
     instead of atomics (gfx950 only).
 
@@ -507,9 +510,10 @@ def flydsl_hgemm(
             "a_lds": a_lds,
             "persistent_n": persistent_n,
         }
-        return gemm_a16w16_small_m(
-            a, b, config, bias=bias, out=out, stream=launch_stream
-        )
+        with torch.cuda.stream(stream):  # a new output belongs to the launch stream
+            return gemm_a16w16_small_m(
+                a, b, config, bias=bias, out=out, stream=launch_stream
+            )
     if policy in TDM_POLICIES:
         if k_waves != 1 or out_dtype not in (None, a.dtype):
             raise ValueError(
@@ -549,27 +553,27 @@ def flydsl_hgemm(
         # packed, aligned A/B. Copies must precede its launch on the same stream.
         with torch.cuda.stream(launch_stream):
             a, b = _packed_aligned(a), _packed_aligned(b)
-        return gemm_a16w16_band(
-            a,
-            b,
-            out,
-            bias,
-            out_dtype,
-            launch_stream,
-            {
-                "block_m": block_m,
-                "block_n": block_n,
-                "block_k": block_k,
-                "stages": stages,
-                "split_k": split_k,
-                "m_waves": m_waves,
-                "n_waves": n_waves,
-                "k_waves": k_waves,
-                "group_m": group_m,
-                "k_stagger": k_stagger,
-                "b_non_temporal": b_non_temporal,
-            },
-        )
+            return gemm_a16w16_band(
+                a,
+                b,
+                out,
+                bias,
+                out_dtype,
+                launch_stream,
+                {
+                    "block_m": block_m,
+                    "block_n": block_n,
+                    "block_k": block_k,
+                    "stages": stages,
+                    "split_k": split_k,
+                    "m_waves": m_waves,
+                    "n_waves": n_waves,
+                    "k_waves": k_waves,
+                    "group_m": group_m,
+                    "k_stagger": k_stagger,
+                    "b_non_temporal": b_non_temporal,
+                },
+            )
     if policy == RING_POLICY:
         if gfx != "gfx950":
             raise RuntimeError("The FlyDSL ring HGEMM policy supports gfx950 only")
@@ -697,12 +701,6 @@ def flydsl_hgemm(
                 main_loop_unroll=policy in ("ht", "hti"),
             )
 
-    with torch.cuda.stream(stream):  # None: launch_stream is A's current one
-        a = _packed_aligned(a, row_stride=True)
-        b = _packed_aligned(b, row_stride=True)
-        if bias is not None:
-            bias = bias.contiguous()
-
     user_kwargs = {
         "block_m": block_m,
         "block_n": block_n,
@@ -719,16 +717,21 @@ def flydsl_hgemm(
         "use_half_tile_interleaved": policy in ("ht", "hti"),
         "use_split_k_workspace": split_k_workspace,
     }
-    return gemm_a16w16(
-        a,
-        b.t(),
-        out=out,
-        bias=bias,
-        user_kwargs=user_kwargs,
-        stream=launch_stream,
-        layout="nt",
-        out_dtype=out_dtype,
-    )
+    with torch.cuda.stream(stream):  # None: launch_stream is A's current one
+        a = _packed_aligned(a, row_stride=True)
+        b = _packed_aligned(b, row_stride=True)
+        if bias is not None:
+            bias = bias.contiguous()
+        return gemm_a16w16(
+            a,
+            b.t(),
+            out=out,
+            bias=bias,
+            user_kwargs=user_kwargs,
+            stream=launch_stream,
+            layout="nt",
+            out_dtype=out_dtype,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ Run:
 
 import argparse
 import contextlib
+import functools
 import itertools
 from unittest.mock import patch
 
@@ -1521,13 +1522,13 @@ def test_hgemm_band(m, n, k, dtype):
 
 
 def _strided_operand(rows, k, dtype, kind):
-    """[rows, k]: transposed ("t"), every second column ("s"), packed from an odd element
-    ("o"), or all but the first column of a wider buffer ("p")."""
+    """[rows, k]: transposed ("t"), every second column ("s"), packed ("c"), packed from an
+    odd element ("o"), or all but the first column of a wider buffer ("p")."""
     if kind == "t":
         return torch.empty((k, rows), dtype=dtype, device="cuda").uniform_(-1, 1).t()
-    if kind == "o":
+    if kind in ("c", "o"):
         flat = torch.empty(rows * k + 1, dtype=dtype, device="cuda").uniform_(-1, 1)
-        return flat[1:].view(rows, k)
+        return (flat[1:] if kind == "o" else flat[:-1]).view(rows, k)
     if kind == "p":
         wide = torch.empty((rows, k + 1), dtype=dtype, device="cuda")
         return wide.uniform_(-1, 1)[:, 1:]
@@ -1655,42 +1656,47 @@ def check_packed_aligned():
     assert _packed_aligned(packed, row_stride=True).data_ptr() == packed.data_ptr()
 
 
-class _CopyStreams(TorchDispatchMode):
-    """Records the current stream at each ``clone``."""
+class _StreamsUsed(TorchDispatchMode):
+    """Records the current stream at each ``clone`` and at each ``empty``."""
 
     def __init__(self):
         super().__init__()
-        self.streams = []
+        self.clones, self.empties = [], []
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         if func is torch.ops.aten.clone.default:
-            self.streams.append(torch.cuda.current_stream())
+            self.clones.append(torch.cuda.current_stream())
+        elif func is torch.ops.aten.empty.memory_format:
+            self.empties.append(torch.cuda.current_stream())
         return func(*args, **(kwargs or {}))
 
 
-def check_copies_on_launch_stream(m, n, k, dtype, config, kind, with_bias):
-    """``flydsl_hgemm(stream=...)`` copies operands of ``_strided_operand``'s ``kind`` and a
-    strided bias on that stream. Nothing orders the launch after a copy on the caller's
-    current stream."""
+def check_launch_stream(call, m, n, k, kind, with_bias=False):
+    """``call``, an ``flydsl_hgemm`` policy, given a ``stream``: it copies operands of
+    ``_strided_operand``'s ``kind`` and a strided bias on that stream, and allocates a result
+    there. Nothing orders the launch after work on the caller's current stream."""
     torch.manual_seed(SEED)
+    dtype = dtypes.bf16
     a = _strided_operand(m, k, dtype, kind)
     w = _strided_operand(n, k, dtype, kind)
     bias = _strided_operand(1, n, dtype, "s")[0] if with_bias else None
-    out = torch.empty((m, n), dtype=dtype, device="cuda")
     ref = a.float() @ w.float().t()
     if with_bias:
         ref += bias.float()
     stream = torch.cuda.Stream()
     torch.cuda.synchronize()
-    with _CopyStreams() as copies:
-        flydsl_hgemm(a, w, out, bias, **config, stream=stream)
-    stream.synchronize()
-    want = [stream] * (3 if with_bias else 2)
-    assert copies.streams == want, f"copies made on {copies.streams}"
-    err = checkAllclose(
-        ref, out.float(), rtol=1e-2, atol=1e-2, msg="copies on launch stream"
-    )
-    assert err == 0, f"copies on launch stream: {err:.2%} outside tolerance"
+    for out in (torch.empty((m, n), dtype=dtype, device="cuda"), None):
+        with _StreamsUsed() as used:
+            y = call(a, w, out=out, bias=bias, stream=stream)
+        stream.synchronize()
+        copies = 0 if kind == "c" else 3 if with_bias else 2
+        assert used.clones == [stream] * copies, f"copies made on {used.clones}"
+        assert out is not None or used.empties, "no allocation of the result seen"
+        assert set(used.empties) <= {stream}, f"allocated on {used.empties}"
+        err = checkAllclose(
+            ref, y.float(), rtol=1e-2, atol=1e-2, msg="explicit launch stream"
+        )
+        assert err == 0, f"explicit launch stream: {err:.2%} outside tolerance"
 
 
 def check_band_rejects():
@@ -2553,6 +2559,8 @@ def _run_small_m_checks(all_rows=False):
             "small-M shipped rows (smw / smbm)",
             [test_hgemm_small_m(*row) for row in _small_m_rows()],
         )
+    m, n, k, name = _small_m_cases()[0]
+    check_launch_stream(functools.partial(_small_m_call, name), m, n, k, "c")
     check_small_m_shipped_rows()
     check_small_m_config_validation()
     check_small_m_rejects()
@@ -2783,12 +2791,15 @@ def main():
                     for layout in ("ss", "st", "ts", "tt", "oo", "pp")
                 ]
         check_packed_aligned()
-        check_copies_on_launch_stream(
-            16, 2560, 640, dtypes.bf16, _FULL_TILE_CONFIG, "o", True
-        )
-        check_copies_on_launch_stream(
-            4, 6144, 2048, dtypes.bf16, _SKINNY_CONFIG, "s", False
-        )
+        band_config = band_stream_config(16, 18432, 1536)
+        band_config.pop("use_half_tile_interleaved")
+        for config, m, n, k, kind, with_bias in (
+            (_FULL_TILE_CONFIG, 16, 2560, 640, "o", True),
+            (band_config, 16, 18432, 1536, "o", False),
+            (_SKINNY_CONFIG, 4, 6144, 2048, "s", False),
+        ):
+            call = functools.partial(flydsl_hgemm, **config)
+            check_launch_stream(call, m, n, k, kind, with_bias)
     else:
         strides += [
             test_hgemm_tuned_strides(m, n, k, dtypes.bf16, layout)
