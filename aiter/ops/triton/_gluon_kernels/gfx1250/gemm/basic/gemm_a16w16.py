@@ -7,6 +7,7 @@ import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+    MAX_PAD_INTERVAL_DWORDS,
     store_tile_from_registers,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -30,15 +31,9 @@ _gemm_a16w16_compute_bound_repr = make_kernel_repr(
 )
 
 
-# TDM encodes log2(pad interval in dwords) - 1 in a 3-bit field, so the
-# interval cannot exceed 2^8 = 256 dwords (TDMUtility.cpp createTDMDescriptor
-# asserts log2PadIntervalDwords <= 8).
-_MAX_PAD_INTERVAL_DWORDS = 256
-
-
 def _pad_interval(extent, elem_bits):
     """Largest encodable pad interval, in elements, not exceeding `extent`."""
-    return min(extent, _MAX_PAD_INTERVAL_DWORDS * 32 // elem_bits)
+    return min(extent, MAX_PAD_INTERVAL_DWORDS * 32 // elem_bits)
 
 
 def create_shared_layouts(

@@ -3,12 +3,10 @@
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-
-def fp4_wmma_rows():
-    """M rows of the FP4 WMMA: gfx1250-strict has no 32x16x128 one, so it runs the 16x16x128 f8f6f4 one."""
-    return 16 if get_arch() == "gfx1250-strict" else 32
+# TDM encodes log2(pad interval in dwords) - 1 in a 3-bit field, so the
+# interval cannot exceed 2^8 = 256 dwords (TDMUtility.cpp createTDMDescriptor
+# asserts log2PadIntervalDwords <= 8).
+MAX_PAD_INTERVAL_DWORDS = 256
 
 
 def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
@@ -23,11 +21,11 @@ def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
 def create_tdm_store_layout(BLOCK_M, BLOCK_N, CTAS_N, cga_layout, elem_bits):
     """LDS layout of a (BLOCK_M, BLOCK_N) tile for the TDM store, padded after each row.
 
-    The TDM store pads at the row of the per-CTA tile only, and the TDM encodes a padding
-    interval of 1 KB at most: longer rows have no padding.
+    The TDM store pads at the row of the per-CTA tile only: a row above
+    MAX_PAD_INTERVAL_DWORDS has no padding.
     """
     row = BLOCK_N // CTAS_N
-    if row * elem_bits > 1024 * 8:
+    if row * elem_bits > MAX_PAD_INTERVAL_DWORDS * 32:
         return gl.SwizzledSharedLayout(
             vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=cga_layout
         )

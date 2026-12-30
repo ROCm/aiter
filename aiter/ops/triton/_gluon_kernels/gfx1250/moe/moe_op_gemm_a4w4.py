@@ -5,7 +5,7 @@ import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
-from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import fp4_wmma_rows
+from aiter.ops.triton._gluon_kernels.common.utils import fp4_wmma_rows
 from aiter.ops.triton._gluon_kernels.gfx1250.quant.fused_mxfp4_quant import (
     _mxfp4_quant_op,
 )

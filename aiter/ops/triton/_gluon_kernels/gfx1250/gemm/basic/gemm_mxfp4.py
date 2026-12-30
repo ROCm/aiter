@@ -4,11 +4,11 @@ import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
+from aiter.ops.triton._gluon_kernels.common.utils import fp4_wmma_rows
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     create_store_layout,
     create_tdm_store_layout,
     depreshuffle_b,
-    fp4_wmma_rows,
     store_tile_from_registers,
 )
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
