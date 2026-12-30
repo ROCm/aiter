@@ -3,7 +3,12 @@
 
 """The recipe's dispatch and combine stages over one shared arena."""
 
+import os
+
 import torch
+
+from aiter import ActivationType
+from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_device
 
 from .arena import SymmetricArena, _ArenaLayout
 from .config import read_megakernel
@@ -62,6 +67,29 @@ def _arena_layout(config: MegaMoEConfig, caps) -> _ArenaLayout:
     return _ArenaLayout.merge(*regions)
 
 
+def _use_dep4(config: MegaMoEConfig, device) -> bool:
+    """Choose the wire protocol once, before any stage allocates or preloads."""
+    if os.environ.get("AITER_DSV41_PROFILE") != "dep4":
+        return False
+    compute = config.recipe.compute
+    return (
+        config.stage1_fused
+        and config.stage2_fused
+        and config.dispatch_wire == "fp4"
+        and not config.recipe.post_expert_norm
+        and compute.activation == ActivationType.Silu
+        and not compute.hidden_pad
+        and not compute.intermediate_pad
+        and config.world_size == 4
+        and config.hidden_dim == 5120
+        and config.geometry.inter_dim == 2304
+        and (config.topk, config.experts_per_rank) in ((6, 96), (3, 32))
+        and torch.version.hip is not None
+        and get_gfx_runtime_device(device.index) == "gfx1250"
+        and get_cu_num_device(device.index) == 256
+    )
+
+
 class _EpDispatcher:
     """The recipe's dispatch and combine over one shared arena.
 
@@ -77,6 +105,16 @@ class _EpDispatcher:
         dispatch_cls, combine_cls = _stage_classes(recipe)
         caps = _capabilities_for(recipe)
         self._dispatch: DispatchStage = dispatch_cls(config, caps)
+        # Both stages use the same arena layout, but their local sync state
+        # and preloads differ. Never switch protocols on a live communicator.
+        self.dep4_profile = _use_dep4(config, self.device)
+        if self.dep4_profile:
+            if read_megakernel():
+                raise ValueError("Flash DEP4 requires AITER_MEGAKERNEL disabled")
+            from .stages.combine_dep4 import _FusedScatterCombine
+
+            combine_cls = _FusedScatterCombine
+            self._dispatch.fusion.dep4_profile = True
         self._combine: CombineStage = combine_cls(config, caps)
         # mori's op layer refuses this pair the same way.
         if (
@@ -135,6 +173,27 @@ class _EpDispatcher:
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         return self._combine.prepare(batch, quant_bits)
 
+    @property
+    def supports_shared_ready_publish(self) -> bool:
+        return bool(getattr(self._combine, "supports_shared_ready_publish", False))
+
+    @property
+    def waits_shared_ready_after_sync(self) -> bool:
+        return bool(getattr(self._combine, "waits_shared_ready_after_sync", False))
+
+    def ensure_combine_compiled(
+        self, quant_bits: int, add_shared: bool, wait_shared_flag: bool
+    ) -> None:
+        fn = getattr(self._combine, "ensure_compiled", None)
+        if fn is not None:
+            fn(quant_bits, add_shared, wait_shared_flag)
+
+    def publish_shared_ready(self, stream=None) -> bool:
+        if not self.supports_shared_ready_publish:
+            return False
+        self._combine.publish_shared_ready(stream)
+        return True
+
     def combine(
         self,
         routing: Routing,
@@ -143,6 +202,8 @@ class _EpDispatcher:
         shared_add=None,
         post_norm=None,
         routed_scale=1.0,
+        shared_ready_published: bool = False,
+        shared_ready=None,
     ):
         """``shared_add``: bf16 rows added to the combined output. The fused
         combine adds them inside its reduce; any other stage adds them after.
@@ -157,21 +218,64 @@ class _EpDispatcher:
                 shared_add=shared_add,
                 routed_scale=routed_scale,
             )
+        if shared_ready_published:
+            if shared_add is None:
+                raise ValueError("shared_ready_published requires shared_add")
+            if not self.supports_shared_ready_publish:
+                raise ValueError(
+                    f"combine stage {type(self._combine).__name__} does not "
+                    "support shared_ready_published"
+                )
+        defer_wait = (
+            shared_ready is not None
+            and not shared_ready_published
+            and self.waits_shared_ready_after_sync
+        )
         if post_norm is not None:
+            if (
+                shared_ready is not None
+                and not shared_ready_published
+                and not defer_wait
+            ):
+                torch.cuda.current_stream().wait_event(shared_ready)
+            kw = {"shared_ready": shared_ready} if defer_wait else {}
             return self._combine.finish(
                 routing,
                 quant_bits,
                 expert_out,
                 shared_add=shared_add,
                 post_norm=post_norm,
+                **kw,
             )
         if shared_add is None:
+            if shared_ready is not None and not shared_ready_published:
+                torch.cuda.current_stream().wait_event(shared_ready)
             return self._combine.finish(routing, quant_bits, expert_out)
         if getattr(self._combine, "adds_shared", False):
+            if shared_ready_published:
+                return self._combine.finish(
+                    routing,
+                    quant_bits,
+                    expert_out,
+                    shared_add=shared_add,
+                    shared_ready_published=True,
+                )
+            if defer_wait:
+                return self._combine.finish(
+                    routing,
+                    quant_bits,
+                    expert_out,
+                    shared_add=shared_add,
+                    shared_ready=shared_ready,
+                )
+            if shared_ready is not None:
+                torch.cuda.current_stream().wait_event(shared_ready)
             return self._combine.finish(
                 routing, quant_bits, expert_out, shared_add=shared_add
             )
         out = self._combine.finish(routing, quant_bits, expert_out)
+        if shared_ready is not None and not shared_ready_published:
+            torch.cuda.current_stream().wait_event(shared_ready)
         return out + shared_add[: out.shape[0]]
 
     def prefetch(self, topk_ids, recv_token_bound=None) -> None:

@@ -137,6 +137,34 @@ class MegaMoEGfx1250:
     intermediate_pad = _alias("compute", "intermediate_pad")
     swiglu_limit = _alias("compute", "swiglu_limit")
 
+    @property
+    def accepts_shared_producer(self) -> bool:
+        return self._ep.dep4_profile
+
+    @staticmethod
+    def _resolve_shared_stream(
+        ep,
+        shared_add,
+        shared_stream,
+        shared_ready,
+        shared_ready_published: bool,
+    ) -> bool:
+        use_shared_stream = (
+            not shared_ready_published
+            and shared_stream is not None
+            and shared_add is not None
+            and ep.supports_shared_ready_publish
+            and os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
+        )
+        if (
+            shared_stream is not None
+            and not use_shared_stream
+            and not shared_ready_published
+            and shared_ready is None
+        ):
+            torch.cuda.current_stream().wait_stream(shared_stream)
+        return use_shared_stream
+
     def __init__(
         self,
         *,
@@ -359,6 +387,13 @@ class MegaMoEGfx1250:
     def compute(self) -> ExpertComputeConfig:
         return self.recipe.compute
 
+    @property
+    def supports_shared_ready_publish(self) -> bool:
+        return self._ep.supports_shared_ready_publish
+
+    def publish_shared_ready(self, stream=None) -> bool:
+        return self._ep.publish_shared_ready(stream)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -383,6 +418,8 @@ class MegaMoEGfx1250:
         shared_ready: torch.cuda.Event | None = None,
         shared_experts: SharedExperts | None = None,
         routed_scale: float = 1.0,
+        shared_ready_published: bool = False,
+        shared_stream: torch.cuda.Stream | None = None,
         post_gemm2_rms_weight: torch.Tensor | None = None,
         post_gemm2_rms_eps: float = 1e-6,
     ) -> torch.Tensor:
@@ -422,6 +459,9 @@ class MegaMoEGfx1250:
         kernel needs the whole device, so it waits before dispatch instead
         and adds the ready rows in its own reduce.
 
+        Flash DEP4 uses an external ``shared_add`` and unit ``routed_scale``.
+        Other recipes can run ``shared_experts`` as follows.
+
         ``shared_experts`` runs prepared local MXFP8 SiLU gate/up in S1F and
         down alongside GEMM2, then adds each shared output in combine.
         It requires fused scatter; pass neither shared_add nor
@@ -449,7 +489,21 @@ class MegaMoEGfx1250:
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
-        res = self._moev2(dict(locals()))
+        args = dict(locals())
+        if not self.accepts_shared_producer:
+            if (
+                shared_ready_published
+                or shared_stream is not None
+                or callable(shared_add)
+            ):
+                raise ValueError("shared producer options require the DEP4 recipe")
+            # Keep the original moev2 routing signature outside the extension.
+            del args["shared_ready_published"], args["shared_stream"]
+        elif shared_experts is not None or routed_scale != 1.0:
+            raise ValueError(
+                "Flash DEP4 requires external shared_add and routed_scale=1"
+            )
+        res = self._moev2(args)
         if res is not None:
             return res
         if combine_wire is not None:
@@ -518,6 +572,35 @@ class MegaMoEGfx1250:
         topk_weights, routed_scale = self._staged_routed_scale(
             topk_weights, routed_scale, quant_bits, post_gemm2_rms_weight
         )
+        if ep.dep4_profile:
+            token_count = int(hidden_states.shape[0])
+            deferred_shared_producer = callable(shared_add)
+            if (
+                not deferred_shared_producer
+                and shared_add is not None
+                and hasattr(ep._combine, "validate_shared_add")
+            ):
+                ep._combine.validate_shared_add(
+                    shared_add, token_count, self._config.hidden_dim
+                )
+            if shared_ready_published:
+                if shared_add is None:
+                    raise ValueError("shared_ready_published requires shared_add")
+                if deferred_shared_producer:
+                    raise ValueError(
+                        "shared_ready_published cannot be combined with a deferred shared_add producer"
+                    )
+                if not ep.supports_shared_ready_publish:
+                    raise ValueError(
+                        "shared_ready_published requires fused_scatter combine without post_norm"
+                    )
+            use_shared_stream = (
+                False
+                if deferred_shared_producer
+                else self._resolve_shared_stream(
+                    ep, shared_add, shared_stream, shared_ready, shared_ready_published
+                )
+            )
         step_kw = {}
         s1f = False
         hook = None
@@ -577,21 +660,81 @@ class MegaMoEGfx1250:
             disp.fusion.finish(s1f)
         if shared_experts is not None and not s1f:
             shared_experts.forward(*self.compute.shared_gate_up())
-        if shared_ready is not None:
-            torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (
             None
             if post_gemm2_rms_weight is None
             else (post_gemm2_rms_weight, post_gemm2_rms_eps, topk_weights)
         )
-        return ep.combine(
+        if not ep.dep4_profile:
+            if shared_ready is not None:
+                torch.cuda.current_stream().wait_event(shared_ready)
+            return ep.combine(
+                batch.routing,
+                quant_bits,
+                expert_out,
+                shared_add=shared_add,
+                post_norm=post_norm,
+                **({"routed_scale": routed_scale} if routed_scale != 1.0 else {}),
+            )
+        if deferred_shared_producer:
+            shared_add, prod_ready = shared_add()
+            if isinstance(prod_ready, torch.cuda.Stream):
+                if ep.supports_shared_ready_publish:
+                    shared_stream = prod_ready
+                    shared_ready = None
+                else:
+                    torch.cuda.current_stream().wait_stream(prod_ready)
+                    shared_stream = None
+                    shared_ready = None
+            else:
+                shared_ready = prod_ready
+            if shared_add is not None and hasattr(ep._combine, "validate_shared_add"):
+                ep._combine.validate_shared_add(
+                    shared_add, token_count, self._config.hidden_dim
+                )
+            use_shared_stream = self._resolve_shared_stream(
+                ep, shared_add, shared_stream, shared_ready, shared_ready_published
+            )
+        ep.ensure_combine_compiled(
+            quant_bits,
+            shared_add is not None,
+            use_shared_stream or shared_ready_published,
+        )
+        if use_shared_stream:
+            ep.publish_shared_ready(shared_stream)
+            shared_ready_published = True
+        from aiter.ops.flydsl import dep4
+
+        phase2_on = dep4.enabled()
+        in_decode_scope = not phase2_on or dep4.active()
+        defer_tok_cap = 768 if (phase2_on and in_decode_scope) else 384
+        defer_shared_wait = (
+            shared_ready is not None
+            and not shared_ready_published
+            and shared_add is not None
+            and int(batch.routing.token_count) <= defer_tok_cap
+            and in_decode_scope
+            and getattr(ep, "waits_shared_ready_after_sync", False)
+        )
+        if (
+            shared_ready is not None
+            and not shared_ready_published
+            and not defer_shared_wait
+        ):
+            torch.cuda.current_stream().wait_event(shared_ready)
+        combine_kw = {"shared_ready": shared_ready} if defer_shared_wait else {}
+        out = ep.combine(
             batch.routing,
             quant_bits,
             expert_out,
             shared_add=shared_add,
             post_norm=post_norm,
-            **({"routed_scale": routed_scale} if routed_scale != 1.0 else {}),
+            shared_ready_published=shared_ready_published,
+            **combine_kw,
         )
+        if use_shared_stream and torch.cuda.is_current_stream_capturing():
+            torch.cuda.current_stream().wait_stream(shared_stream)
+        return out
 
     __call__ = forward
 

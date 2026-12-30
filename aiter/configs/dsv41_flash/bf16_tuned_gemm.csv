@@ -1,0 +1,8 @@
+profile,gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
+dep4,gfx1250,256,360,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2648,8,4.81,flydsl_hgemm_abf16_wbf16_bf16_t16x32x128x6_ks8_w1x2x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,98.1,1065.0
+dep4,gfx1250,256,400,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2648,8,4.89,flydsl_hgemm_abf16_wbf16_bf16_t16x32x128x6_ks8_w1x2x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,107.2,1135.0
+dep4,gfx1250,256,440,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2648,8,4.94,flydsl_hgemm_abf16_wbf16_bf16_t16x32x128x6_ks8_w1x2x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,116.8,1205.0
+dep4,gfx1250,256,520,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,6645,5,5.25,flydsl_hgemm_abf16_wbf16_bf16_t64x16x256x5_ks5_w4x1x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,129.8,1295.0
+dep4,gfx1250,256,560,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,6645,5,5.42,flydsl_hgemm_abf16_wbf16_bf16_t64x16x256x5_ks5_w4x1x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,135.4,1338.0
+dep4,gfx1250,256,600,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,6645,5,5.55,flydsl_hgemm_abf16_wbf16_bf16_t64x16x256x5_ks5_w4x1x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,141.7,1388.0
+dep4,gfx1250,256,640,128,5120,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,6645,5,5.69,flydsl_hgemm_abf16_wbf16_bf16_t64x16x256x5_ks5_w4x1x1_bias0_ktail0_gm0_ptdm_gfx1250,0.0,147.4,1433.0

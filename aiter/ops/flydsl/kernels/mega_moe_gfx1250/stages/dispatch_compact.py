@@ -1005,6 +1005,10 @@ class _CompactDispatch(_Dispatch):
         else:
             waves, blocks = None, None
             key = (align_m, slot)
+        # The transport binds the profile before any warmup or capture.
+        dep4_profile = self.fusion.dep4_profile
+        if dep4_profile:
+            key += ("dep4",)
         launch = self._plan_launches.get(key)
         if launch is None:
             if torch.cuda.is_current_stream_capturing():
@@ -1036,6 +1040,8 @@ class _CompactDispatch(_Dispatch):
                 from ..s1f_stage1 import s1f_flag_m
 
                 tile_m = s1f_flag_m(align_m)
+            if dep4_profile:
+                extra["dep4_profile"] = True
             launch = compile_tdm_compact_plan(
                 rank=config.rank,
                 npes=config.world_size,

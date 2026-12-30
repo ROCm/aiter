@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import math
 import operator
+import os
 import re
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from ..jit.core import (
 )
 from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch, is_gfx1250_family
-from ..jit.utils.chip_info import get_cu_num
+from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime_device
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..ops.gemm_op_common import (
@@ -2181,6 +2182,22 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     n = WQ.shape[0]
     w_scale_block = mxscale_w_scale_block(tuple(w_scale.shape), n, k)
     x_block = k // x_scale.shape[-1]
+    if (
+        256 <= m <= 32768
+        and (n, k) in ((32768, 1280), (5120, 8192))
+        and x_block == 32
+        and os.getenv("AITER_DSV41_PROFILE") == "dep4"
+        and os.getenv("AITER_PREFILL_IOD") == "1"
+        and Y.dtype == dtypes.bf16
+        and XQ.is_cuda
+        and torch.version.hip is not None
+        and XQ.device == WQ.device == x_scale.device == w_scale.device == Y.device
+        and get_gfx_runtime_device(XQ.device.index) == "gfx1250"
+    ):
+        from .gemm_iod_prefill import try_run_prefill_iod
+
+        if try_run_prefill_iod(XQ, WQ, x_scale, w_scale, Y, w_scale_block):
+            return Y
     # Rows are tuned with the x_scale block that goes with their w_scale's
     # (1x128 with 128x128, else 1x32); bmm reads every other pairing too, its
     # heuristic picks.

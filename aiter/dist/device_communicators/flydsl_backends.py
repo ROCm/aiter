@@ -86,6 +86,11 @@ def all_ranks_agree_on_plan(plan, group, *, owner: str) -> bool:
 
     plans = [None] * dist.get_world_size(group)
     dist.all_gather_object(plans, plan, group=group)
+    return plans_agree(plans, owner=owner)
+
+
+def plans_agree(plans, *, owner: str) -> bool:
+    """Evaluate an already gathered set of plans without another collective."""
     if all(isinstance(p, str) for p in plans):
         return False
     if all(p == plans[0] for p in plans):

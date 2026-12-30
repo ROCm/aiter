@@ -96,6 +96,14 @@ _S1F_RUN_ROWS = 8
 _S1F_STORECNT_MAX = 63
 #: m-tiles per group in the GEMM1 work order.
 _S1F_GROUP_M = 8
+# (GEMM1 tile, CSV B hint, A-scale prologue) for placed-W13 decode rows
+# (1..128 on tile_m=16 and 288/336/384 on tile_m=32). Other steps retain the
+# default queue and GEMM order.
+_DEP4_S1F_ROWS = {
+    **dict.fromkeys(range(1, 33), (16, 0, 0)),
+    **dict.fromkeys(range(33, 129), (16, 1, 0)),
+    **dict.fromkeys((288, 336, 384), (32, 1, 0)),
+}
 # The S1F settings below (with S1F_BLOCK_RUNS in s1f_stage1.py and the compact
 # route schedule in config.py) come from DSV4.1-Flash DEP4 on MI455X, MLPerf
 # Endpoints agentic c512: +2.1% gen tok/s/GPU over S1F off.
@@ -440,6 +448,7 @@ class _Stage1Fusion:
 
     def __init__(self, dispatch):
         self.d = dispatch
+        self.dep4_profile = False
         self.enabled = False
         self._warned = False
         self.other_ok = False
@@ -698,6 +707,19 @@ class _Stage1Fusion:
 
         return s1f_producers(tokens), s1f_block_runs(tokens)
 
+    def _dep4_phase2(self):
+        return self.dep4_profile and os.environ.get("AITER_DEP4_PHASE2", "1") == "1"
+
+    def _dep4_row(self, tokens):
+        """The same tile and TDM hints partition warm-up and decode."""
+        config = self.d.config
+        shape = (config.topk, config.experts_per_rank)
+        if shape == (6, 96):
+            return _DEP4_S1F_ROWS.get(tokens)
+        if shape == (3, 32) and 0 < tokens <= 512:
+            return (16 if tokens <= 128 else 32, 1, 0)
+        return None
+
     def _launcher(
         self,
         *,
@@ -711,6 +733,7 @@ class _Stage1Fusion:
         iod_loc=0,
         placed=(0, 1),
         shared_up=(),
+        warm_decode=None,
     ):
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
@@ -723,7 +746,8 @@ class _Stage1Fusion:
             # The sign distinguishes grouped table and formula readers. It is
             # not a tile ratio as it would be in the MegaMoE layout.
             placed = (2 if iod_loc < 0 else 1, abs(iod_loc))
-        inter = self.d.config.geometry.inter_dim
+        config = self.d.config
+        inter = config.geometry.inter_dim
         loc_q = abs(iod_loc) if s1f_domain_queues_fit(inter, _S1F_TILE_N) else 0
         xcc_queues = _s1f_xcc_queues(tile_m)
         loc_static = _s1f_loc_static(tile_m, tokens, xcc_queues) if loc_q else 0
@@ -732,6 +756,31 @@ class _Stage1Fusion:
         loc_queues = (
             int(loc_static or _s1f_loc_queues(tile_m, xcc_queues)) if loc_q else 0
         )
+        phase2 = self._dep4_phase2()
+        if (
+            phase2
+            and loc_q
+            and loc_queues
+            and not shared_up
+            and self._dep4_row(tokens) == (tile_m, tdm_b_th, tdm_as_in_prologue)
+            and stage1_act == 1
+            and quant_wmma_rep == tile_m // 16
+            and self.cu == 256
+            and config.world_size == 4
+            and config.hidden_dim == 5120
+            and inter == 2304
+            and getattr(config, "dispatch_wire", None) == "fp4"
+            and _s1f_mode("AITER_MEGA_S1F_XCC_QUEUE") == "auto"
+            and "AITER_TDM_B_TH" not in os.environ
+            and not os.environ.get("AITER_MEGA_S1F_WARPS", "").strip()
+        ):
+            if warm_decode is None:
+                from aiter.ops.flydsl import dep4
+
+                warm_decode = dep4.active()
+            if warm_decode:
+                xcc_queues, group_m, block_runs, loc_static = 0, 16, 2, 0
+                tdm_b_th, tdm_as_in_prologue = 1, 0
         key = (
             tile_m,
             producers,
@@ -747,10 +796,11 @@ class _Stage1Fusion:
             xcc_queues,
             loc_queues,
             loc_static,
+            phase2,
         )
         launch = self.launches.get(key)
         if launch is None:
-            d, config = self.d, self.d.config
+            d = self.d
             num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
             m_warp, n_warp = _s1f_warps(config, tile_m)
             limit, oai = (
@@ -795,6 +845,7 @@ class _Stage1Fusion:
                 shared_up=shared_up,
                 shared_swiglu_limit=limit,
                 shared_swiglu_oai=oai,
+                dep4_wait=phase2,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -818,10 +869,12 @@ class _Stage1Fusion:
     def _variant_tokens(self):
         """One token count per distinct launch, in the same order for startup
         and the first collective: the producer variant and, for a placed W1,
-        the side of the fixed-stride walk's token bound (``_s1f_loc_static``)."""
+        the fixed-stride walk's token bound and any DEP4 decode override."""
         reps = {}
+        phase2 = self._dep4_phase2()
         for n in range(self.d.config.max_tokens_per_rank + 1):
-            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS)
+            row_tag = self._dep4_row(n) if phase2 else None
+            key = (self._variant(n), n <= _S1F_LOC_STATIC_MAX_TOKENS, row_tag)
             reps.setdefault(key, n)
         return sorted(reps.values())
 
@@ -894,41 +947,51 @@ class _Stage1Fusion:
     def _precompile(self, keys, launch_args, shared_up=()):
         """Compile locally. Even a zero-token S1F launch advances the peer
         generation, so a rank-local cache miss must never launch or barrier."""
-        from ..tensor_shim import _compile_only
+        from ..tensor_shim import _compile_only, _current_device, _launcher_on
 
+        device = _current_device()
         tokens = self._variant_tokens()
+        decode_modes = (False, True) if self._dep4_phase2() else (False,)
         for tile, act, q, b, ap, (loc, placed) in sorted(keys):
             args = launch_args(tile, bool(loc or placed[0]))
             spec = self._spec(args)
             for tok in tokens:
-                launch = self._launcher(
-                    tile_m=tile,
-                    tokens=tok,
-                    group_m=_S1F_GROUP_M,
-                    stage1_act=act,
-                    quant_wmma_rep=q,
-                    tdm_b_th=b,
-                    tdm_as_in_prologue=ap,
-                    iod_loc=loc,
-                    placed=placed,
-                    shared_up=shared_up,
-                )
-                # _launcher owns each JitFunction for this dispatch and device.
-                cache = vars(launch).setdefault("_cf_by_specialization", {})
-                if spec not in cache:
-                    compiled = _compile_only(launch, *args)
-                    if compiled is not None:
-                        cache[spec] = compiled
+                for warm_dec in decode_modes:
+                    launch = self._launcher(
+                        tile_m=tile,
+                        tokens=tok,
+                        group_m=_S1F_GROUP_M,
+                        stage1_act=act,
+                        quant_wmma_rep=q,
+                        tdm_b_th=b,
+                        tdm_as_in_prologue=ap,
+                        iod_loc=loc,
+                        placed=placed,
+                        shared_up=shared_up,
+                        warm_decode=warm_dec,
+                    )
+                    # Populate the exact device cache that _run_compiled reads.
+                    launch = _launcher_on(launch, device)
+                    cache = vars(launch).setdefault("_cf_by_specialization", {})
+                    if spec not in cache:
+                        compiled = _compile_only(launch, *args)
+                        if compiled is not None:
+                            cache[spec] = compiled
 
     @staticmethod
     def _spec(args):
-        return tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+        # FlyDSL keeps the first unit-stride axis static even on a dynamic layout.
+        return tuple(
+            (a.dtype, len(strides), strides.index(1) if 1 in strides else -1)
+            for a in args
+            if isinstance(a, torch.Tensor)
+            for strides in (a.stride(),)
+        )
 
     @staticmethod
     def _run(launch, args) -> None:
         # Calling the @flyc.jit launcher rebuilds its cache key on every launch
-        # (~110 us/layer of host time in eager prefill). Its tensor arguments
-        # are layout-dynamic, so only their dtype and rank pick the artifact.
+        # (~110 us/layer of host time in eager prefill).
         spec = _Stage1Fusion._spec(args)
         _run_compiled(launch, *args, specialization_key=spec)
 
@@ -1099,9 +1162,10 @@ class _Stage1Fusion:
         asp = int(self.d._step.g1_tdm_as_in_prologue)
         keys = {(t, int(stage1_act), q, b, ap) for t, q, b, ap in self.launch_keys}
         keys.add((align_m, int(stage1_act), int(quant_wmma_rep), b_th, asp))
-        # A different shared projection needs its own launcher even when
-        # the routed tile keys are unchanged. Never key on rank-local M.
-        missing = {key for key in keys if (key, shared_up) not in self.precompiled}
+        # Shared projections and the DEP4 wait policy specialize the launcher.
+        # Both decode modes are warmed together. Never key on rank-local M.
+        mode = (shared_up, self._dep4_phase2())
+        missing = {key for key in keys if (key, mode) not in self.precompiled}
         if missing and not torch.cuda.is_current_stream_capturing():
             # Setup can precede weight loading. Resolve once, after all layers
             # have been placed, on first eager use (never during capture).
@@ -1117,7 +1181,7 @@ class _Stage1Fusion:
                 shared_up,
             )
             self.d.res.arena._communicator.barrier()
-            self.precompiled.update((key, shared_up) for key in missing)
+            self.precompiled.update((key, mode) for key in missing)
         launch = self._launcher(
             tile_m=align_m,
             tokens=tokens,
@@ -1131,3 +1195,5 @@ class _Stage1Fusion:
             shared_up=shared_up,
         )
         self._run(launch, launch_args(align_m, bool(loc or placed[0])))
+        # The compact plan owns this slot through the subsequent GEMM2.
+        return bufs["tile_src"] if self.dep4_profile else None

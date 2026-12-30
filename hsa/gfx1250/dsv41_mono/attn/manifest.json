@@ -1,0 +1,5863 @@
+{
+  "schema": 4,
+  "plain_kernarg_bytes": 848,
+  "qkv_q_kernarg_bytes": 352,
+  "wo_ab_kernarg_bytes": 144,
+  "buckets": {
+    "6": {
+      "rows": 6,
+      "co": "attn_mono_r6.co",
+      "co_sha256": "ae6360389cfae47fb17f366eaddb9b1e799b22f5009ad34fa5426a2e99a7cf3c",
+      "co_bytes": 144368,
+      "arm": "combo_mla_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r6_t0",
+        "attn_mono_r6_t1",
+        "attn_mono_r6_t2",
+        "attn_mono_r6_t3",
+        "attn_mono_r6_t4",
+        "attn_mono_r6_t5",
+        "attn_mono_r6_t6",
+        "attn_mono_r6_t7",
+        "attn_mono_r6_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                4352,
+                151552
+              ],
+              [
+                37248,
+                37280
+              ],
+              [
+                42240,
+                151552
+              ],
+              [
+                75136,
+                75168
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                54,
+                56
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                16640,
+                248832
+              ],
+              [
+                82688,
+                82752
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                55,
+                57,
+                60
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r6",
+      "iod_keys": null
+    },
+    "12": {
+      "rows": 12,
+      "co": "attn_mono_r12.co",
+      "co_sha256": "10e54200e6dbfa4f945ac8dac7cb841b48aebe31cc37591bfe0a9a9d55060aa4",
+      "co_bytes": 146944,
+      "arm": "combo_mla_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r12_t0",
+        "attn_mono_r12_t1",
+        "attn_mono_r12_t2",
+        "attn_mono_r12_t3",
+        "attn_mono_r12_t4",
+        "attn_mono_r12_t5",
+        "attn_mono_r12_t6",
+        "attn_mono_r12_t7",
+        "attn_mono_r12_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                4352,
+                88064
+              ],
+              [
+                20864,
+                20880
+              ],
+              [
+                25856,
+                88064
+              ],
+              [
+                42368,
+                42384
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                46,
+                47,
+                48,
+                49,
+                51
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                16640,
+                248832
+              ],
+              [
+                82688,
+                82752
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                55,
+                57,
+                60
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r12",
+      "iod_keys": null
+    },
+    "18": {
+      "rows": 18,
+      "co": "attn_mono_r18.co",
+      "co_sha256": "0769a98acf38e8a0ae0d0a7ea0bd8d647672bafd4317f15fcc7a99f6cee3d5dd",
+      "co_bytes": 153856,
+      "arm": "combo_mla_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r18_t0",
+        "attn_mono_r18_t1",
+        "attn_mono_r18_t2",
+        "attn_mono_r18_t3",
+        "attn_mono_r18_t4",
+        "attn_mono_r18_t5",
+        "attn_mono_r18_t6",
+        "attn_mono_r18_t7",
+        "attn_mono_r18_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                8704,
+                106496
+              ],
+              [
+                25344,
+                25360
+              ],
+              [
+                34304,
+                106496
+              ],
+              [
+                50944,
+                50960
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                46,
+                47,
+                48,
+                49,
+                51
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33280,
+                301056
+              ],
+              [
+                99840,
+                99904
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                55,
+                56,
+                60
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r18",
+      "iod_keys": null
+    },
+    "24": {
+      "rows": 24,
+      "co": "attn_mono_r24.co",
+      "co_sha256": "b3b42b68a6da1e4f52dc159bdd91c6999d122ea979279d13b7f79e78ea10f8ce",
+      "co_bytes": 149760,
+      "arm": "combo_mla_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r24_t0",
+        "attn_mono_r24_t1",
+        "attn_mono_r24_t2",
+        "attn_mono_r24_t3",
+        "attn_mono_r24_t4",
+        "attn_mono_r24_t5",
+        "attn_mono_r24_t6",
+        "attn_mono_r24_t7",
+        "attn_mono_r24_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                8704,
+                167936
+              ],
+              [
+                41728,
+                41760
+              ],
+              [
+                50688,
+                167936
+              ],
+              [
+                83712,
+                83744
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                54,
+                56
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33280,
+                301056
+              ],
+              [
+                99840,
+                99904
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                55,
+                56,
+                60
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r24",
+      "iod_keys": null
+    },
+    "30": {
+      "rows": 30,
+      "co": "attn_mono_r30.co",
+      "co_sha256": "b59bb7808668f0b9aa3f7d0108c9af49a2b6a8a3f8d9ff62fefed0f36a335a94",
+      "co_bytes": 152064,
+      "arm": "combo_mla_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r30_t0",
+        "attn_mono_r30_t1",
+        "attn_mono_r30_t2",
+        "attn_mono_r30_t3",
+        "attn_mono_r30_t4",
+        "attn_mono_r30_t5",
+        "attn_mono_r30_t6",
+        "attn_mono_r30_t7",
+        "attn_mono_r30_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                8704,
+                167936
+              ],
+              [
+                41728,
+                41760
+              ],
+              [
+                50688,
+                167936
+              ],
+              [
+                83712,
+                83744
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                54,
+                56
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33280,
+                202752
+              ],
+              [
+                67072,
+                67104
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r30",
+      "iod_keys": null
+    },
+    "36": {
+      "rows": 36,
+      "co": "attn_mono_r36.co",
+      "co_sha256": "36b29e654f57f6e9bd178e940f096bef3d9af5d1febbcdf258cc7c96e034f28f",
+      "co_bytes": 151296,
+      "arm": "sc_v2_fastlane_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r36_t0",
+        "attn_mono_r36_t1",
+        "attn_mono_r36_t2",
+        "attn_mono_r36_t3",
+        "attn_mono_r36_t4",
+        "attn_mono_r36_t5",
+        "attn_mono_r36_t6",
+        "attn_mono_r36_t7",
+        "attn_mono_r36_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                17408,
+                17920
+              ],
+              [
+                50688,
+                51200
+              ],
+              [
+                68608,
+                69120
+              ],
+              [
+                101888,
+                102400
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                48,
+                49,
+                50,
+                51,
+                52,
+                54,
+                56
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2"
+          },
+          "populate_ltg_sgpr": 102
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "AID_LOCAL_EPOCH_B8",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                16640,
+                17152
+              ],
+              [
+                82688,
+                83200
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                59,
+                62
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r36",
+      "iod_keys": null
+    },
+    "42": {
+      "rows": 42,
+      "co": "attn_mono_r42.co",
+      "co_sha256": "19f145680b91f7a617f79875568cc78a3cca8c469dfc31bd4a40d3e0873c848f",
+      "co_bytes": 151808,
+      "arm": "sc_v2_fastlane_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r42_t0",
+        "attn_mono_r42_t1",
+        "attn_mono_r42_t2",
+        "attn_mono_r42_t3",
+        "attn_mono_r42_t4",
+        "attn_mono_r42_t5",
+        "attn_mono_r42_t6",
+        "attn_mono_r42_t7",
+        "attn_mono_r42_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                17408,
+                17920
+              ],
+              [
+                50688,
+                51200
+              ],
+              [
+                68608,
+                69120
+              ],
+              [
+                101888,
+                102400
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                48,
+                49,
+                50,
+                51,
+                52,
+                54,
+                56
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2"
+          },
+          "populate_ltg_sgpr": 102
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "AID_LOCAL_EPOCH_B8",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                16640,
+                17152
+              ],
+              [
+                82688,
+                83200
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                59,
+                62
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r42",
+      "iod_keys": null
+    },
+    "48": {
+      "rows": 48,
+      "co": "attn_mono_r48.co",
+      "co_sha256": "386d650e21bf2a7f0353401e6be24f50aafbd1a20940418dcf63a7f7850b8734",
+      "co_bytes": 154880,
+      "arm": "sc_v2_fastlane_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r48_t0",
+        "attn_mono_r48_t1",
+        "attn_mono_r48_t2",
+        "attn_mono_r48_t3",
+        "attn_mono_r48_t4",
+        "attn_mono_r48_t5",
+        "attn_mono_r48_t6",
+        "attn_mono_r48_t7",
+        "attn_mono_r48_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                17408,
+                17920
+              ],
+              [
+                50688,
+                51200
+              ],
+              [
+                68608,
+                69120
+              ],
+              [
+                101888,
+                102400
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                48,
+                49,
+                50,
+                51,
+                52,
+                54,
+                56
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2"
+          },
+          "populate_ltg_sgpr": 102
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "AID_LOCAL_EPOCH_B8",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                16640,
+                17152
+              ],
+              [
+                82688,
+                83200
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                59,
+                62
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r48",
+      "iod_keys": null
+    },
+    "72": {
+      "rows": 72,
+      "co": "attn_mono_r72.co",
+      "co_sha256": "5f8ba96826c99b30d9169d47bcac9f65de15bc33ce0dd3c38d6df5fc4cda05f3",
+      "co_bytes": 158976,
+      "arm": "sc_v2_fastlane_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r72_t0",
+        "attn_mono_r72_t1",
+        "attn_mono_r72_t2",
+        "attn_mono_r72_t3",
+        "attn_mono_r72_t4",
+        "attn_mono_r72_t5",
+        "attn_mono_r72_t6",
+        "attn_mono_r72_t7",
+        "attn_mono_r72_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                34816,
+                35328
+              ],
+              [
+                68608,
+                69120
+              ],
+              [
+                104448,
+                104960
+              ],
+              [
+                138240,
+                138752
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                55,
+                60,
+                61,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2"
+          },
+          "populate_ltg_sgpr": 102
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "AID_LOCAL_EPOCH_B8",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33280,
+                33792
+              ],
+              [
+                99840,
+                100352
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                62
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2"
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r72",
+      "iod_keys": null
+    },
+    "96": {
+      "rows": 96,
+      "co": "attn_mono_r96.co",
+      "co_sha256": "de6c3c71de3923f522982279599911da1c63d05a2b16a37aa79bb64b13c98946",
+      "co_bytes": 177408,
+      "arm": "combo_mla_wob1_wqb2_j0w2_fir2",
+      "fake_pc_thunks": [
+        "attn_mono_r96_t0",
+        "attn_mono_r96_t1",
+        "attn_mono_r96_t2",
+        "attn_mono_r96_t3",
+        "attn_mono_r96_t4",
+        "attn_mono_r96_t5",
+        "attn_mono_r96_t6",
+        "attn_mono_r96_t7",
+        "attn_mono_r96_t8"
+      ],
+      "kernarg_bytes": 848,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 120,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 192,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 3,
+          "op": "rope",
+          "offset": 256,
+          "size": 144,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 4,
+          "op": "h64_mla",
+          "offset": 448,
+          "size": 160,
+          "preload_dwords": 27
+        },
+        {
+          "op_index": 5,
+          "op": "wo_a",
+          "offset": 640,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 6,
+          "op": "wo_b",
+          "offset": 704,
+          "size": 48,
+          "preload_dwords": 12
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 752,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                34816,
+                208896
+              ],
+              [
+                68608,
+                68640
+              ],
+              [
+                104448,
+                208896
+              ],
+              [
+                138240,
+                138272
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                48,
+                49,
+                52,
+                53,
+                54,
+                55,
+                60,
+                61,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": 2,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 768,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 2,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 784,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 3,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 800,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 15,
+            "hoist_queues": [
+              "kmcnt",
+              "dscnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                0,
+                327680
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                86,
+                87,
+                88,
+                91,
+                99,
+                101,
+                102,
+                103
+              ],
+              "vgprs": [
+                0,
+                2,
+                4,
+                258,
+                260
+              ]
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                89,
+                90,
+                92,
+                94,
+                95,
+                96,
+                97,
+                98,
+                100
+              ],
+              "vgprs": [
+                512,
+                513,
+                514,
+                515,
+                516,
+                517
+              ]
+            },
+            "all_wave_pre_poll": true,
+            "poll_scratch_sgprs": [
+              80,
+              81,
+              82,
+              83,
+              84,
+              85,
+              93
+            ],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        },
+        {
+          "join_id": 4,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 816,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 5,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 832,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33280,
+                301056
+              ],
+              [
+                99840,
+                99904
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                62
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          }
+        }
+      ],
+      "builder": "mono/ds41/c32_dep4/tools/build_g2_prologue_arms.py",
+      "pass7_passed": true,
+      "ops": [
+        "wqkv_a",
+        "dual_rmsnorm",
+        "wq_b",
+        "rope",
+        "h64_mla",
+        "wo_a",
+        "wo_b"
+      ],
+      "kind": "plain",
+      "kernel_symbol": "attn_mono_r96",
+      "iod_keys": null
+    }
+  },
+  "qkv_q_buckets": {
+    "144": {
+      "rows": 144,
+      "co": "qkv_q_iod_r144.co",
+      "kernel_symbol": "qkv_q_iod_r144",
+      "co_sha256": "7b9a648e05782bada82044407c61c11cb36f54c19c87dfa452850f0af910e168",
+      "co_bytes": 71576,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wq_b": [
+          128,
+          256
+        ]
+      },
+      "fake_pc_thunks": [
+        "qkv_q_iod_r144_t0",
+        "qkv_q_iod_r144_t1",
+        "qkv_q_iod_r144_t2",
+        "qkv_q_iod_r144_t3",
+        "qkv_q_iod_r144_t4",
+        "qkv_q_iod_r144_t5",
+        "qkv_q_iod_r144_t6",
+        "qkv_q_iod_r144_t7",
+        "qkv_q_iod_r144_t8"
+      ],
+      "kernarg_bytes": 352,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 184,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 256,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 320,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 336,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                69632,
+                316416
+              ],
+              [
+                104448,
+                104480
+              ],
+              [
+                175104,
+                316416
+              ],
+              [
+                209920,
+                209952
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "192": {
+      "rows": 192,
+      "co": "qkv_q_iod_r192.co",
+      "kernel_symbol": "qkv_q_iod_r192",
+      "co_sha256": "3bb977eb0a715004e584a9099c983008f245c85e24fce9ec3b7122a6b8e18d35",
+      "co_bytes": 73880,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wq_b": [
+          128,
+          256
+        ]
+      },
+      "fake_pc_thunks": [
+        "qkv_q_iod_r192_t0",
+        "qkv_q_iod_r192_t1",
+        "qkv_q_iod_r192_t2",
+        "qkv_q_iod_r192_t3",
+        "qkv_q_iod_r192_t4",
+        "qkv_q_iod_r192_t5",
+        "qkv_q_iod_r192_t6",
+        "qkv_q_iod_r192_t7",
+        "qkv_q_iod_r192_t8"
+      ],
+      "kernarg_bytes": 352,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 184,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 256,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 320,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 336,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                69632,
+                316416
+              ],
+              [
+                104448,
+                104480
+              ],
+              [
+                175104,
+                316416
+              ],
+              [
+                209920,
+                209952
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "240": {
+      "rows": 240,
+      "co": "qkv_q_iod_r240.co",
+      "kernel_symbol": "qkv_q_iod_r240",
+      "co_sha256": "07149503a1a851ccefa8e5449091d4d049a24daf6c4227348ff323eeb5b513af",
+      "co_bytes": 73656,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wq_b": [
+          128,
+          256
+        ]
+      },
+      "fake_pc_thunks": [
+        "qkv_q_iod_r240_t0",
+        "qkv_q_iod_r240_t1",
+        "qkv_q_iod_r240_t2",
+        "qkv_q_iod_r240_t3",
+        "qkv_q_iod_r240_t4",
+        "qkv_q_iod_r240_t5",
+        "qkv_q_iod_r240_t6",
+        "qkv_q_iod_r240_t7",
+        "qkv_q_iod_r240_t8"
+      ],
+      "kernarg_bytes": 352,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 184,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 256,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 320,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 336,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                69632,
+                316416
+              ],
+              [
+                104448,
+                104480
+              ],
+              [
+                175104,
+                316416
+              ],
+              [
+                209920,
+                209952
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "288": {
+      "rows": 288,
+      "co": "qkv_q_iod_r288.co",
+      "kernel_symbol": "qkv_q_iod_r288",
+      "co_sha256": "98fc9a6ba50aca9b798766d863ab23ec6bdfac8be53d9418e15999b1f6e12a42",
+      "co_bytes": 74136,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wq_b": [
+          256,
+          128
+        ]
+      },
+      "fake_pc_thunks": [
+        "qkv_q_iod_r288_t0",
+        "qkv_q_iod_r288_t1",
+        "qkv_q_iod_r288_t2",
+        "qkv_q_iod_r288_t3",
+        "qkv_q_iod_r288_t4",
+        "qkv_q_iod_r288_t5",
+        "qkv_q_iod_r288_t6",
+        "qkv_q_iod_r288_t7",
+        "qkv_q_iod_r288_t8"
+      ],
+      "kernarg_bytes": 352,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 184,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 256,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 320,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 336,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                36864,
+                215040
+              ],
+              [
+                70656,
+                70688
+              ],
+              [
+                108544,
+                215040
+              ],
+              [
+                142336,
+                142368
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                52,
+                53,
+                55,
+                59
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "336": {
+      "rows": 336,
+      "co": "qkv_q_iod_r336.co",
+      "kernel_symbol": "qkv_q_iod_r336",
+      "co_sha256": "8b4dc246520904c87735456f824f3cf51bc31d0689551083900624fd3df3aa1f",
+      "co_bytes": 73912,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wq_b": [
+          256,
+          128
+        ]
+      },
+      "fake_pc_thunks": [
+        "qkv_q_iod_r336_t0",
+        "qkv_q_iod_r336_t1",
+        "qkv_q_iod_r336_t2",
+        "qkv_q_iod_r336_t3",
+        "qkv_q_iod_r336_t4",
+        "qkv_q_iod_r336_t5",
+        "qkv_q_iod_r336_t6",
+        "qkv_q_iod_r336_t7",
+        "qkv_q_iod_r336_t8"
+      ],
+      "kernarg_bytes": 352,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 184,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 256,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 320,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 336,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                36864,
+                215040
+              ],
+              [
+                70656,
+                70688
+              ],
+              [
+                108544,
+                215040
+              ],
+              [
+                142336,
+                142368
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                52,
+                53,
+                55,
+                59
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "384": {
+      "rows": 384,
+      "co": "qkv_q_iod_r384.co",
+      "kernel_symbol": "qkv_q_iod_r384",
+      "co_sha256": "1256ebc9f638e57cd580ff9dddecb9d5a16a88d9983f44ed111c5b1ebcccc2b6",
+      "co_bytes": 73912,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wq_b": [
+          256,
+          128
+        ]
+      },
+      "fake_pc_thunks": [
+        "qkv_q_iod_r384_t0",
+        "qkv_q_iod_r384_t1",
+        "qkv_q_iod_r384_t2",
+        "qkv_q_iod_r384_t3",
+        "qkv_q_iod_r384_t4",
+        "qkv_q_iod_r384_t5",
+        "qkv_q_iod_r384_t6",
+        "qkv_q_iod_r384_t7",
+        "qkv_q_iod_r384_t8"
+      ],
+      "kernarg_bytes": 352,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wqkv_a",
+          "offset": 0,
+          "size": 48,
+          "preload_dwords": 12
+        },
+        {
+          "op_index": 1,
+          "op": "dual_rmsnorm",
+          "offset": 64,
+          "size": 184,
+          "preload_dwords": 30
+        },
+        {
+          "op_index": 2,
+          "op": "wq_b",
+          "offset": 256,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 320,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          }
+        },
+        {
+          "join_id": 1,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 336,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                36864,
+                215040
+              ],
+              [
+                70656,
+                70688
+              ],
+              [
+                108544,
+                215040
+              ],
+              [
+                142336,
+                142368
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                52,
+                53,
+                55,
+                59
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    }
+  },
+  "wo_ab_buckets": {
+    "144": {
+      "rows": 144,
+      "co": "wo_ab_iod_r144.co",
+      "kernel_symbol": "wo_ab_iod_r144",
+      "co_sha256": "fec29676b57a26cc10c08c57f0dc9ecb83ea85faa34368818295a6ae18a24301",
+      "co_bytes": 55624,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wo_a": [
+          128,
+          512
+        ],
+        "wo_b": [
+          64,
+          512
+        ]
+      },
+      "fake_pc_thunks": [
+        "wo_ab_iod_r144_t0",
+        "wo_ab_iod_r144_t1",
+        "wo_ab_iod_r144_t2",
+        "wo_ab_iod_r144_t3",
+        "wo_ab_iod_r144_t4",
+        "wo_ab_iod_r144_t5",
+        "wo_ab_iod_r144_t6",
+        "wo_ab_iod_r144_t7",
+        "wo_ab_iod_r144_t8"
+      ],
+      "kernarg_bytes": 144,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wo_a",
+          "offset": 0,
+          "size": 52,
+          "preload_dwords": 13
+        },
+        {
+          "op_index": 1,
+          "op": "wo_b",
+          "offset": 64,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 128,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33792,
+                274432
+              ],
+              [
+                67584,
+                67616
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                26,
+                27,
+                33,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                50
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "192": {
+      "rows": 192,
+      "co": "wo_ab_iod_r192.co",
+      "kernel_symbol": "wo_ab_iod_r192",
+      "co_sha256": "03688a4ce694a5649113d27718a410cbc214c3b04de3e208df2b47d24aa840ea",
+      "co_bytes": 55624,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wo_a": [
+          128,
+          512
+        ],
+        "wo_b": [
+          64,
+          512
+        ]
+      },
+      "fake_pc_thunks": [
+        "wo_ab_iod_r192_t0",
+        "wo_ab_iod_r192_t1",
+        "wo_ab_iod_r192_t2",
+        "wo_ab_iod_r192_t3",
+        "wo_ab_iod_r192_t4",
+        "wo_ab_iod_r192_t5",
+        "wo_ab_iod_r192_t6",
+        "wo_ab_iod_r192_t7",
+        "wo_ab_iod_r192_t8"
+      ],
+      "kernarg_bytes": 144,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wo_a",
+          "offset": 0,
+          "size": 52,
+          "preload_dwords": 13
+        },
+        {
+          "op_index": 1,
+          "op": "wo_b",
+          "offset": 64,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 128,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33792,
+                274432
+              ],
+              [
+                67584,
+                67616
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                22,
+                23,
+                24,
+                26,
+                27,
+                28,
+                29,
+                33,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                50
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "288": {
+      "rows": 288,
+      "co": "wo_ab_iod_r288.co",
+      "kernel_symbol": "wo_ab_iod_r288",
+      "co_sha256": "96c5c8d027ee3fa9d2e8eef7afc54f7fa27915a6fefc148859769a49874f6ddb",
+      "co_bytes": 59208,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wo_a": [
+          128,
+          256
+        ],
+        "wo_b": [
+          128,
+          512
+        ]
+      },
+      "fake_pc_thunks": [
+        "wo_ab_iod_r288_t0",
+        "wo_ab_iod_r288_t1",
+        "wo_ab_iod_r288_t2",
+        "wo_ab_iod_r288_t3",
+        "wo_ab_iod_r288_t4",
+        "wo_ab_iod_r288_t5",
+        "wo_ab_iod_r288_t6",
+        "wo_ab_iod_r288_t7",
+        "wo_ab_iod_r288_t8"
+      ],
+      "kernarg_bytes": 144,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wo_a",
+          "offset": 0,
+          "size": 52,
+          "preload_dwords": 13
+        },
+        {
+          "op_index": 1,
+          "op": "wo_b",
+          "offset": 64,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 128,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33792,
+                304128
+              ],
+              [
+                100352,
+                100416
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                33,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                51
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "384": {
+      "rows": 384,
+      "co": "wo_ab_iod_r384.co",
+      "kernel_symbol": "wo_ab_iod_r384",
+      "co_sha256": "fbfd6a6e92d4453e461b1a72f0f674e1e6f5b453e4ef096d94daed21f67c140d",
+      "co_bytes": 59208,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wo_a": [
+          128,
+          256
+        ],
+        "wo_b": [
+          128,
+          512
+        ]
+      },
+      "fake_pc_thunks": [
+        "wo_ab_iod_r384_t0",
+        "wo_ab_iod_r384_t1",
+        "wo_ab_iod_r384_t2",
+        "wo_ab_iod_r384_t3",
+        "wo_ab_iod_r384_t4",
+        "wo_ab_iod_r384_t5",
+        "wo_ab_iod_r384_t6",
+        "wo_ab_iod_r384_t7",
+        "wo_ab_iod_r384_t8"
+      ],
+      "kernarg_bytes": 144,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wo_a",
+          "offset": 0,
+          "size": 52,
+          "preload_dwords": 13
+        },
+        {
+          "op_index": 1,
+          "op": "wo_b",
+          "offset": 64,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 128,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                33792,
+                304128
+              ],
+              [
+                100352,
+                100416
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                33,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                51
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    },
+    "480": {
+      "rows": 480,
+      "co": "wo_ab_iod_r480.co",
+      "kernel_symbol": "wo_ab_iod_r480",
+      "co_sha256": "f0356c5c499c3dc285697a5ae5bb32a9a7896a89ccb10cd70055d376e37ff317",
+      "co_bytes": 57672,
+      "pass7_passed": true,
+      "iod_keys": {
+        "wo_a": [
+          128,
+          256
+        ],
+        "wo_b": [
+          128,
+          256
+        ]
+      },
+      "fake_pc_thunks": [
+        "wo_ab_iod_r480_t0",
+        "wo_ab_iod_r480_t1",
+        "wo_ab_iod_r480_t2",
+        "wo_ab_iod_r480_t3",
+        "wo_ab_iod_r480_t4",
+        "wo_ab_iod_r480_t5",
+        "wo_ab_iod_r480_t6",
+        "wo_ab_iod_r480_t7",
+        "wo_ab_iod_r480_t8"
+      ],
+      "kernarg_bytes": 144,
+      "op_segments": [
+        {
+          "op_index": 0,
+          "op": "wo_a",
+          "offset": 0,
+          "size": 52,
+          "preload_dwords": 13
+        },
+        {
+          "op_index": 1,
+          "op": "wo_b",
+          "offset": 64,
+          "size": 52,
+          "preload_dwords": 13
+        }
+      ],
+      "join_metas": [
+        {
+          "join_id": 0,
+          "protocol": "CNT_AID_SMEM",
+          "offset": 128,
+          "size": 16,
+          "fields": {
+            "sync_u64": 0,
+            "group_epoch_u32": 8,
+            "records_off_u32": 12
+          },
+          "hoist": {
+            "hoist_wave_mask": 10,
+            "hoist_queues": [
+              "tensorcnt"
+            ],
+            "hoist_lds_ranges": [
+              [
+                34816,
+                208896
+              ],
+              [
+                68608,
+                68640
+              ]
+            ],
+            "hoist_live_out": {
+              "sgprs": [],
+              "vgprs": []
+            },
+            "hoist_clobbers": {
+              "sgprs": [
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                33,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                46,
+                50
+              ],
+              "vgprs": []
+            },
+            "all_wave_pre_poll": false,
+            "poll_scratch_sgprs": [],
+            "target_op_idx": null,
+            "placement": "window2",
+            "cold_l2_bytes": 0,
+            "allow_hol_override": false
+          },
+          "populate_ltg_sgpr": 102
+        }
+      ]
+    }
+  }
+}

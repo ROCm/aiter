@@ -381,6 +381,7 @@ def compile_tdm_compact_plan(
     s1f: bool = False,
     write_tok_map: bool = True,
     align_m: int | None = None,
+    dep4_profile: bool = False,
 ):
     """Compile the compact-plan kernel. ``hist_stride`` is ``npes * row_dwords``.
 
@@ -555,6 +556,8 @@ def compile_tdm_compact_plan(
         )
     if not write_tok_map:
         kernel_name += "_nm"
+    if dep4_profile:
+        kernel_name += "_dep4"
     # The send list is staged in LDS (one slot per route of this block) and
     # copied out coalesced: a per-route scattered store costs a cache line per
     # lane (~2.4 us at 7K routes on one CU). It needs only this rank's own
@@ -1391,7 +1394,8 @@ def compile_tdm_compact_plan(
                         vec_width=1,
                         dtype=T.i32,
                     )
-                    if const_expr(write_tok_map):
+                    # DEP4 scatter also consumes the per-block base without tok_map.
+                    if const_expr(write_tok_map or (dep4_profile and not stage_send)):
                         base = buffer_load(rsrc_base, s, vec_width=1, dtype=T.i32)
                         comm_ops.store_i32_lds(
                             lds_hist + fx.Int64(s) * fx.Int64(4), base + off
@@ -1570,6 +1574,9 @@ def compile_tdm_compact_plan(
                 else:
                     packed = buffer_load(rsrc_map, route, vec_width=1, dtype=T.i32)
                 valid = packed >= 0
+                if const_expr(dep4_profile):
+                    # Do not index the LDS histogram with a dropped route (-1).
+                    packed = arith.select(valid, packed, arith.constant(0))
                 segment = packed & arith.constant(0xFFFF)
                 intra = packed >> arith.constant(16)
                 dest_pe = segment // fx.Int32(epr)

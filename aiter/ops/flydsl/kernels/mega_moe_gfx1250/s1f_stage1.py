@@ -1257,6 +1257,13 @@ def s1f_produce(pc):
     _ring_barrier()
 
 
+def _wait_policy(dep4_wait: bool) -> tuple[int, int, str]:
+    # Keep the terminal poll count representable, including the 2**24 bit.
+    if dep4_wait:
+        return 1 << 24, 0x1FFFFFF, "_wait24"
+    return SPIN_LIMIT, 0xFFFFFF, ""
+
+
 def make_s1f_stage1(
     *,
     rank,
@@ -1305,6 +1312,7 @@ def make_s1f_stage1(
     shared_up=(),
     shared_swiglu_limit=0.0,
     shared_swiglu_oai=False,
+    dep4_wait=False,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -1379,6 +1387,7 @@ def make_s1f_stage1(
     for every variant sharing one control block. ``ctas_per_cu``: how many
     CTAs of this grid share a CU, for the LDS residency check.
     """
+    spin_limit, spin_mask, wait_tag = _wait_policy(dep4_wait)
     if WAVE != 32:
         raise ValueError("S1F requires gfx1250 wave32")
     round_weights = read_megakernel()
@@ -1671,6 +1680,7 @@ def make_s1f_stage1(
             f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{POLL_SLEEP}"
             + f"_mb{RBK}i{MB_ST_INFL}l{MB_LD_INFL}"
             + f"_poll{POLL}"
+            + wait_tag
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
             + ("_xq" if XQ else "")
@@ -2127,7 +2137,7 @@ def make_s1f_stage1(
                 code_s = fx.Int32(-2)
                 xq_s = xq0
                 it = fx.Int32(0)
-                while (code_s == fx.Int32(-2)) & (it < fx.Int32(SPIN_LIMIT)):
+                while (code_s == fx.Int32(-2)) & (it < fx.Int32(spin_limit)):
                     bal = fx.Int32(1)
                     xq_c = xq0
                     if bal == fx.Int32(0):
@@ -2138,7 +2148,7 @@ def make_s1f_stage1(
                         xq_s = xq_c
                         code_s = fx.Int32((c == fx.Int32(-2)).select(fx.Int32(-1), c))
                     it = it + fx.Int32(1)
-                if it >= fx.Int32(SPIN_LIMIT):
+                if it >= fx.Int32(spin_limit):
                     _trap()
                 return code_s, xq_s
 
@@ -2373,7 +2383,7 @@ def make_s1f_stage1(
                                 ok = ready_sub(flag_load_sub(m), ts)
                                 spent = fx.Int32(0)
                                 while (ok == fx.Int32(0)) & (
-                                    spent < fx.Int32(SPIN_LIMIT)
+                                    spent < fx.Int32(spin_limit)
                                 ):
                                     fx.rocdl.s_sleep(POLL_SLEEP)
                                     ok = ready_sub(flag_load_sub(m), ts)
@@ -2382,7 +2392,7 @@ def make_s1f_stage1(
                                 full = fx.Int32((1 << npes) - 1)
                                 bits = ready_bits(flag_load(m), mask)
                                 spent = fx.Int32(0)
-                                while (bits != full) & (spent < fx.Int32(SPIN_LIMIT)):
+                                while (bits != full) & (spent < fx.Int32(spin_limit)):
                                     fx.rocdl.s_sleep(POLL_SLEEP)
                                     bits = ready_bits(flag_load(m), mask)
                                     spent = spent + fx.Int32(1)
@@ -2400,21 +2410,21 @@ def make_s1f_stage1(
                                     gen,
                                     lane,
                                     fx.Int32(npes - 1),
-                                    fx.Int32(SPIN_LIMIT),
+                                    fx.Int32(spin_limit),
                                     POLL_SLEEP,
                                 )
-                            if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
+                            if (spent & fx.Int32(spin_mask)) >= fx.Int32(spin_limit):
                                 _trap()
                             if lane == fx.Int32(0):
                                 comm_ops.store_i32_lds(fx.Int64(bc_tok), seq)
                         else:
                             it1 = fx.Int32(0)
                             cur = _load_i32_lds_volatile(bc_tok)
-                            while (cur != seq) & (it1 < fx.Int32(SPIN_LIMIT * 64)):
+                            while (cur != seq) & (it1 < fx.Int32(spin_limit * 64)):
                                 fx.rocdl.s_sleep(4)
                                 cur = _load_i32_lds_volatile(bc_tok)
                                 it1 = it1 + fx.Int32(1)
-                            if it1 >= fx.Int32(SPIN_LIMIT * 64):
+                            if it1 >= fx.Int32(spin_limit * 64):
                                 _trap()
 
                 # Per-item holder, bound explicitly (not closed over) so each
