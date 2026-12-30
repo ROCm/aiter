@@ -55,19 +55,31 @@ def _fake_gfx950_param(m, n, k, kwargs):
 
 
 @contextlib.contextmanager
-def _gfx950_policy():
-    """Yield the policy module on a mocked 256-CU gfx950 device."""
+def _policy_device(gfx, warp_size):
+    """Yield the policy module on a mocked 256-CU device of ``gfx``."""
     import aiter.ops.flydsl.gemm_a16w16_policy as policy
 
     props = SimpleNamespace(
+        gcnArchName="gfx950:sramecc+:xnack-",
         multi_processor_count=256,
-        warp_size=64,
+        warp_size=warp_size,
         max_threads_per_multi_processor=2048,
     )
     with (
-        mock.patch.object(policy, "get_gfx_runtime", lambda: "gfx950"),
+        mock.patch.object(policy, "get_gfx_runtime", lambda: gfx),
+        # The small-M policies read the CU count of the process, not props.
+        mock.patch.object(policy, "get_cu_num", lambda: 256),
         mock.patch.object(torch.cuda, "current_device", lambda: 0),
         mock.patch.object(torch.cuda, "get_device_properties", lambda _: props),
+    ):
+        yield policy
+
+
+@contextlib.contextmanager
+def _gfx950_policy():
+    """Yield the policy module on a mocked 256-CU gfx950 device."""
+    with (
+        _policy_device("gfx950", 64) as policy,
         mock.patch(
             "aiter.ops.flydsl.kernels.gemm_a16w16_gfx950."
             "make_gemm_a16w16_param_and_validate",
@@ -517,24 +529,13 @@ class TestGfx1250FlydslCandidates(unittest.TestCase):
     """GemmA16W16Tuner's FlyDSL candidates on gfx1250, with the device mocked."""
 
     def test_candidates_fit_the_gfx1250_kernel_and_round_trip(self):
-        from types import SimpleNamespace
 
-        import aiter.ops.flydsl.gemm_a16w16_policy as policy
         from aiter.ops.flydsl.gemm_kernels import (
             flydsl_hgemm_kernel_name,
             get_flydsl_hgemm_kernel_params,
         )
 
-        props = SimpleNamespace(
-            multi_processor_count=256,
-            warp_size=32,
-            max_threads_per_multi_processor=2048,
-        )
-        with (
-            mock.patch.object(policy, "get_gfx_runtime", lambda: "gfx1250"),
-            mock.patch.object(torch.cuda, "current_device", lambda: 0),
-            mock.patch.object(torch.cuda, "get_device_properties", lambda _: props),
-        ):
+        with _policy_device("gfx1250", 32) as policy:
             for m, n, k in ((1, 640, 2880), (2048, 5120, 2880), (8192, 6144, 7168)):
                 configs = policy.get_flydsl_a16w16_configs(
                     m, n, k, torch.bfloat16, torch.bfloat16, False
@@ -581,21 +582,10 @@ class TestGfx1250FlydslCandidates(unittest.TestCase):
                         self.assertEqual(params["target_gfx"], target_gfx)
 
     def test_gfx1250_catalog_keeps_tdm_and_original_ft_ht(self):
-        from types import SimpleNamespace
 
-        from aiter.ops.flydsl import gemm_a16w16_policy as policy
         from aiter.ops.flydsl.gemm_kernels import flydsl_hgemm_kernel_name
 
-        props = SimpleNamespace(
-            multi_processor_count=256,
-            warp_size=32,
-            max_threads_per_multi_processor=2048,
-        )
-        with (
-            mock.patch.object(policy, "get_gfx_runtime", return_value="gfx1250"),
-            mock.patch.object(torch.cuda, "current_device", return_value=0),
-            mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
-        ):
+        with _policy_device("gfx1250", 32) as policy:
             for m in (6, 12, 18, 24, 30, 36, 42, 48, 72, 96, 128, 144):
                 configs = policy.get_flydsl_a16w16_configs(
                     m,
@@ -697,19 +687,8 @@ class TestTdmPolicyContract(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
 
     def test_examples_large_policy_and_single_cluster_reduction(self):
-        from types import SimpleNamespace
 
-        from aiter.ops.flydsl import gemm_a16w16_policy as policy
-
-        props = SimpleNamespace(
-            multi_processor_count=256,
-            warp_size=32,
-            max_threads_per_multi_processor=2048,
-        )
-        with (
-            mock.patch.object(torch.cuda, "current_device", return_value=0),
-            mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
-        ):
+        with _policy_device("gfx1250", 32) as policy:
             for dtype in (torch.bfloat16, torch.float16):
                 large = policy._gfx1250_tdm_configs(4096, 4096, 4096, dtype)
                 self.assertEqual(len(large), 2)
@@ -1304,6 +1283,19 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             self.assertFalse(
                 any(config.get("use_split_k_workspace") for config in other)
             )
+
+    def test_mocked_device_stays_out_of_the_process_cu_count(self):
+        from aiter.jit.utils import chip_info
+
+        misses = chip_info.get_cu_num.cache_info().misses
+        for gfx, warp_size in (("gfx950", 64), ("gfx1250", 32)):
+            with self.subTest(gfx=gfx), _policy_device(gfx, warp_size) as policy:
+                self.assertIsNot(policy.get_cu_num, chip_info.get_cu_num)
+                self.assertEqual(policy.get_cu_num(), 256)
+        with _gfx950_policy() as policy:
+            configs = policy.get_flydsl_small_m_configs(1, 163840, 256)
+        self.assertTrue(configs)
+        self.assertEqual(chip_info.get_cu_num.cache_info().misses, misses)
 
     def test_added_tiles_survive_pruning(self):
         catalogs = {}
