@@ -216,4 +216,4 @@ def gemm_a16w16_large_m(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             f"gemm_a16w16_large_m: unsupported x {tuple(x.shape)} {x.dtype}, "
             f"weight {tuple(weight.shape)} {weight.dtype}"
         )
-    return _launch(x, weight, _loaded[x.device.index, *weight.shape][x.shape[0]])
+    return _launch(x, weight, _loaded[(x.device.index, *weight.shape)][x.shape[0]])
