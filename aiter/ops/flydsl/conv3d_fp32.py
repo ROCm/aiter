@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-"""Direct FP32 FMA convolution for contiguous NCDHW activations on supported GPUs."""
+"""Direct FP32 FMA convolution for dense NCDHW and NDHWC activations on supported GPUs."""
 
 import functools
 import json
@@ -53,10 +53,10 @@ def _config(arch, shape, co, stride, oh, ow, single):
 
 @aot_factory("conv3d_fp32_gfx11")
 @functools.lru_cache(maxsize=128)
-def _launcher(device, shape, tile):
+def _launcher(device, shape, tile, channels_last, weight_last):
     from .kernels.conv.conv3d_fp32_gfx11 import build
 
-    return build(*shape, *tile)
+    return build(*shape, *tile, channels_last, weight_last)
 
 
 def _exact_shape(signature, arch, cu_num):
@@ -69,10 +69,17 @@ def _exact_shape(signature, arch, cu_num):
     archs=SUPPORTED_GFX,
     variants="aiter.ops.flydsl.conv3d_fp32:_exact_shape",
 )
-def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
+def conv3d_fp32(
+    x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False, ndhwc=False
+):
     """Compute FP32 3x3x3 cross-correlation with bias on supported GPUs.
 
-    Inputs are dense NCDHW, OIDHW and O. Apply spatial padding before calling.
+    By default, x and y have PyTorch NCDHW shape. A non-default dense
+    channels_last_3d input retains that memory format. Set ndhwc=True for
+    explicit contiguous [N, D, H, W, C] input and output. When both formats
+    are contiguous the default is NCDHW. Weights always have OIDHW shape,
+    with either contiguous or channels_last_3d storage for NDHWC activations.
+    Bias is contiguous. Apply spatial padding before calling.
     Temporal padding is zero unless causal_keyframe=True, which requires D=1
     and implies exactly two leading zero planes. Only the last filter plane
     contributes in that case. Inference only, groups=1 and dilation=1.
@@ -81,10 +88,25 @@ def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
     if not x.is_cuda or arch not in SUPPORTED_GFX:
         raise ValueError(f"conv3d_fp32 requires one of {SUPPORTED_GFX}")
     if x.ndim != 5 or weight.ndim != 5 or bias is None:
-        raise ValueError("Expected NCDHW input, OIDHW filter and bias")
+        raise ValueError("Expected 5D input, OIDHW filter and bias")
+    if type(ndhwc) is not bool:
+        raise ValueError("ndhwc must be a bool")
+    channels_last = ndhwc or not x.is_contiguous()
+    if ndhwc:
+        if not x.is_contiguous():
+            raise ValueError("Expected contiguous NDHWC input")
+    elif channels_last and not x.is_contiguous(memory_format=torch.channels_last_3d):
+        raise ValueError("Expected contiguous or channels_last_3d input")
+    weight_last = not weight.is_contiguous()
+    if weight_last and not (
+        channels_last and weight.is_contiguous(memory_format=torch.channels_last_3d)
+    ):
+        raise ValueError("Unsupported Conv3d weight layout")
+    if not bias.is_contiguous():
+        raise ValueError("Expected a contiguous bias")
     for t in (x, weight, bias):
-        if t.device != x.device or t.dtype != torch.float32 or not t.is_contiguous():
-            raise ValueError("Expected contiguous FP32 tensors on one device")
+        if t.device != x.device or t.dtype != torch.float32:
+            raise ValueError("Expected FP32 tensors on one device")
         if torch.is_grad_enabled() and t.requires_grad:
             raise ValueError("conv3d_fp32 is inference only")
     if (
@@ -94,7 +116,10 @@ def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
     ):
         raise ValueError("Expected three strides of 1 or 2")
     st, sh, sw = stride
-    n, c, d, h, w = x.shape
+    if ndhwc:
+        n, d, h, w, c = x.shape
+    else:
+        n, c, d, h, w = x.shape
     co = weight.size(0)
     if weight.shape != (co, c, 3, 3, 3) or bias.shape != (co,):
         raise ValueError("Expected [O, C, 3, 3, 3] filter and [O] bias")
@@ -111,15 +136,27 @@ def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
     from .kernels.tensor_shim import _run_compiled, ptr_arg
 
     shape = (n, c, d, h, w, co, 3, 3, 3, st, sh, sw, causal_keyframe)
-    tile = _config(arch, x.shape, co, stride, oh, ow, causal_keyframe)
+    if channels_last:
+        # Keep the NCDHW tuning table exclusive to its original layout.
+        nx = 1 if c % 2 else min(8, ow & -ow)
+        unroll = causal_keyframe and sw == 1 and c % 2 == 0
+        nk = min(4 if unroll else 8, co & -co)
+        tile = (nx, nk, 64, 32, unroll)
+    else:
+        tile = _config(arch, x.shape, co, stride, oh, ow, causal_keyframe)
     _, nk, threads, lane_limit, _ = tile
     if co > 65535 * nk * (threads // lane_limit):
         raise ValueError("Conv3d output channels exceed the grid limit")
     with torch.cuda.device(x.device):
-        y = x.new_empty((n, co, od, oh, ow))
+        if channels_last:
+            y = x.new_empty((n, od, oh, ow, co))
+            if not ndhwc:
+                y = y.movedim(-1, 1)
+        else:
+            y = x.new_empty((n, co, od, oh, ow))
         stream = torch.cuda.current_stream(x.device)
         _run_compiled(
-            _launcher.lazy(x.device, shape, tile),
+            _launcher.lazy(x.device, shape, tile, channels_last, weight_last),
             *(ptr_arg(t, fx.Float32) for t in (x, weight, bias, y)),
             stream,
         )

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-"""FP32 NCDHW forward, including keyframes and full temporal reductions."""
+"""FP32 NCDHW and NDHWC forward, including keyframes and full temporal reductions."""
 
 import argparse
 import itertools
@@ -31,9 +31,18 @@ def test_conv3d_fp32(n, c, d, h, w, co, st, sh, sw, keyframe):
     bias = torch.randn(co, device="cuda", dtype=dtypes.fp32)
     stride = (st, sh, sw)
     ref = run_torch(x, weight, bias, stride, keyframe)
+    ndhwc = x.movedim(1, -1).contiguous()
+    channels_last = ndhwc.movedim(-1, 1)
+    weight_last = weight.contiguous(memory_format=torch.channels_last_3d)
     candidates = {
         "flydsl": lambda: conv3d_fp32(
             x, weight, bias, stride, causal_keyframe=keyframe
+        ),
+        "ndhwc": lambda: conv3d_fp32(
+            ndhwc, weight, bias, stride, causal_keyframe=keyframe, ndhwc=True
+        ),
+        "channels_last_3d": lambda: conv3d_fp32(
+            channels_last, weight_last, bias, stride, causal_keyframe=keyframe
         ),
     }
     taps = 9 if keyframe else 27
@@ -42,6 +51,12 @@ def test_conv3d_fp32(n, c, d, h, w, co, st, sh, sw, keyframe):
     ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
         out, us = run_perftest(fn, num_iters=10, num_rotate_args=1)
+        if name == "channels_last_3d":
+            assert out.is_contiguous(memory_format=torch.channels_last_3d)
+        else:
+            assert out.is_contiguous()
+        if name == "ndhwc":
+            out = out.movedim(-1, 1)
         err = checkAllclose(ref, out, rtol=1e-4, atol=1e-4, msg=name)
         assert err == 0, f"{name}: {err:.2%} of elements outside tolerance"
         ret[f"{name} us"] = us
