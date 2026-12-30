@@ -58,7 +58,7 @@ _ONE_BLOCK_LDS_BUDGET_BYTES = {
     "gfx1250": 158 * 1024,
 }
 # gfx942 has 64 KiB per CU, so one block is resident with either layout. Stable
-# rows keep the original one: the larger buffer makes some of them slower.
+# rows and k < 2048 keep the original one: the larger buffer makes some slower.
 _UNSTABLE_ONE_BLOCK_LDS_BUDGET_BYTES = {
     "gfx942": 60 * 1024,
 }
@@ -337,7 +337,7 @@ def build_radix_topk_one_block_body(
         if half_block and not row_cache_enabled
         else _ONE_BLOCK_LDS_BUDGET_BYTES.get(arch, 0)
     )
-    if not stable:
+    if not stable and k >= 2048:
         lds_budget_bytes = _UNSTABLE_ONE_BLOCK_LDS_BUDGET_BYTES.get(
             arch, lds_budget_bytes
         )
