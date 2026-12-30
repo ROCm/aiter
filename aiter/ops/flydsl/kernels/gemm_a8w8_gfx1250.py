@@ -3,6 +3,7 @@
 
 """FP8xFP8 preshuffle GEMM kernels for gfx1250."""
 
+import dataclasses
 import math
 
 import flydsl.compiler as flyc
@@ -18,11 +19,11 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     DS_WAIT_LIMIT,
     INST_PREFETCH,
+    NextTilePrefetch,
     fclamp_f32,
     flush_lds_store,
     fmin_f32,
     gemm_a8w8_k_pipe_valid,
-    gemm_a8w8_pipelined_valid,
     gemm_a8w8_use_quadrant,
     get_flush_lds_size,
     lds_load_b128_raw,
@@ -51,60 +52,13 @@ _TDM_MAX_PAD_INTERVAL_BYTES = 1024
 _NULL_SCALE_PTR = flyc.from_c_void_p(fx.Uint8, 0)
 
 
-def check_pipelined_k_loop(
-    pipelined: int,
-    *,
-    mx32: bool,
-    preload: bool,
-    use_cluster: bool,
-    split_k: int,
-    tile_k: int,
-    k_pipe: int = 0,
-    b_nt: bool = False,
-    fuse_act_mul: bool = False,
-    gate_up: bool = False,
-    c_cache_modifier: int = 0,
-    inline_task: bool = False,
-) -> bool:
-    """Validate the ``pipelined`` constexpr of :func:`launch_gemm_a8w8`.
+@dataclasses.dataclass(frozen=True)
+class BarrierWmmaInfo:
+    """Half-open WMMA range and TDM wait count for one split barrier."""
 
-    0 keeps the single-fence K loop. 1 (a kernelName ending in ``_pl``) takes
-    the software-pipelined K loop, which needs mxfp8_32, no scale preload, no
-    cluster, split_k 1 and tile_k >= 256 (two 128-deep k-steps per K-tile),
-    with neither ``k_pipe`` (``_pd``), ``b_nt`` (``_bnt``), the fused SwiGLU
-    epilogue (``fuse_act_mul``), the gate/up pair epilogue (``gate_up``), a
-    ``c_cache_modifier`` nor an inlined tile task (``inline_task``); the rule
-    is gemm_a8w8_pipelined_valid. The runners already require K-tiles >=
-    num_buffers. Anything else raises.
-    """
-    if pipelined not in (0, 1):
-        raise ValueError(
-            f"[FlyDSL gfx1250] pipelined must be 0 or 1, got {pipelined!r}"
-        )
-    if pipelined and not gemm_a8w8_pipelined_valid(
-        tile_k,
-        use_cluster,
-        k_pipe,
-        b_nt,
-        mx32=mx32,
-        preload=preload,
-        split_k=split_k,
-        fuse_act_mul=fuse_act_mul,
-        gate_up=gate_up,
-        c_cache_modifier=c_cache_modifier,
-        inline_task=inline_task,
-    ):
-        raise ValueError(
-            "[FlyDSL gfx1250] the pipelined K loop needs mxfp8_32, no scale "
-            "preload, no cluster, split_k 1 and tile_k >= 256, without _pd, "
-            "_bnt, the fused SwiGLU epilogue, gate_up, a c_cache_modifier or "
-            f"an inlined task; got mx32={mx32}, "
-            f"preload={preload}, cluster={use_cluster}, split_k={split_k}, "
-            f"tile_k={tile_k}, k_pipe={k_pipe}, b_nt={b_nt}, "
-            f"fuse_act_mul={fuse_act_mul}, gate_up={gate_up}, "
-            f"c_cache_modifier={c_cache_modifier}, inline_task={inline_task}"
-        )
-    return bool(pipelined)
+    start: int
+    stop: int
+    outstanding: int
 
 
 def _validate_act_limit(act_limit) -> tuple[np.float32, bool]:
@@ -149,7 +103,9 @@ def build_gemm_a8w8_task(
     c_cache_modifier: Constexpr[int] = 0,
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
-    pipelined: Constexpr[int] = 0,
+    next_tile_prefetch: Constexpr[int] = None,
+    wmma_in_barrier: Constexpr[int] = 0,
+    n_major: Constexpr[bool] = False,
 ):
     """Build the existing FP8 GEMM as a kernel or an inlinable tile task.
 
@@ -252,23 +208,8 @@ def build_gemm_a8w8_task(
             f"cluster={cluster_m}x{cluster_n}"
         )
     use_cluster = cluster_m > 1 or cluster_n > 1
-    # pipelined: software-pipelined K loop (LDS reads of the next k-step and
-    # the TDM refill overlap this k-step's WMMAs, across K-tiles too); see
-    # check_pipelined_k_loop.
-    pipelined = check_pipelined_k_loop(
-        pipelined,
-        mx32=mx32,
-        preload=preload,
-        use_cluster=use_cluster,
-        split_k=split_k,
-        tile_k=tile_k,
-        k_pipe=k_pipe,
-        b_nt=b_nt,
-        fuse_act_mul=fuse_act_mul,
-        gate_up=gate_up,
-        c_cache_modifier=c_cache_modifier,
-        inline_task=bool(inline_task),
-    )
+    if n_major and (inline_task or use_cluster):
+        raise ValueError("n_major needs a standalone grid without multicast")
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
     WAVE = 32
@@ -280,8 +221,48 @@ def build_gemm_a8w8_task(
     sa_opsel = mx32 and not a_scale_preshuffled and wmma_m_rep % 2 == 0
     sb_opsel = False  # B-scale is always n32k4 shuffled on gfx1250.
     sa_loads = wmma_m_rep // 2 if sa_opsel else wmma_m_rep
-    sb_loads = wmma_n_rep // 2 if sb_opsel else wmma_n_rep
     n_acc = wmma_m_rep * wmma_n_rep
+    max_wmma = min(n_acc, 8)
+    if not isinstance(wmma_in_barrier, int) or not 0 <= wmma_in_barrier <= max_wmma:
+        raise ValueError(f"wmma_in_barrier must be an integer in [0, {max_wmma}]")
+    use_quadrant = gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep)
+    # An omitted mode keeps the original row-prefetch heuristic. A split
+    # barrier changes only the placement of WMMAs at the tile boundary.
+    explicit_prefetch = next_tile_prefetch is not None
+    if next_tile_prefetch is None:
+        use_partial_prefetch = (
+            not use_quadrant
+            and not k_pipe
+            and K_WS % 2 == 0
+            and n_acc <= 20
+            and (
+                (wmma_m_rep >= 2 and n_acc >= 6)
+                if mx32
+                else (mx128 or n_acc >= 2 or K_WS > 2)
+            )
+        )
+        next_tile_prefetch = (
+            NextTilePrefetch.PARTIAL
+            if use_partial_prefetch
+            else NextTilePrefetch.DISABLED
+        )
+    else:
+        next_tile_prefetch = NextTilePrefetch(next_tile_prefetch)
+    if k_pipe and next_tile_prefetch != NextTilePrefetch.DISABLED:
+        raise ValueError("k_pipe already schedules the K substeps")
+    if num_buffers < 2 and (next_tile_prefetch or wmma_in_barrier):
+        raise ValueError("Overlapping K tiles needs at least two LDS buffers")
+    if use_cluster and next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP:
+        # A full ring reuses a multicast slot after a workgroup-only fence.
+        raise ValueError("Immediate LDS reuse needs a non-clustered grid")
+
+    # Adjacent 16-column WMMAs share a 32x32 scale. Count its LDS read once.
+    shared_sb = (
+        next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP
+        and b_scale_32x32
+        and wmma_n_rep % 2 == 0
+    )
+    sb_loads = wmma_n_rep // 2 if sb_opsel or shared_sb else wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
 
@@ -382,7 +363,6 @@ def build_gemm_a8w8_task(
             f"Shared Memory Overflow: requested {ARENA_B} bytes on {arch}, "
             f"limit is {lds_cap} bytes"
         )
-    use_quadrant = gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep)
     if not gemm_a8w8_k_pipe_valid(
         tile_m, tile_n, tile_k, m_warp, n_warp, k_pipe, is_mxscale
     ):
@@ -406,7 +386,12 @@ def build_gemm_a8w8_task(
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
         + ("_ipf" if use_ipf else "")
-        + ("_pl" if pipelined else "")
+        + (
+            f"_pf{int(next_tile_prefetch)}_fm{wmma_in_barrier}"
+            if explicit_prefetch or wmma_in_barrier
+            else ""
+        )
+        + ("_nm" if n_major else "")
         + (("_gateup_oai" if swiglu_oai else "_gateup") if gate_up else "")
         + (f"_cp{c_cache_modifier}" if c_cache_modifier else "")
         + (
@@ -458,6 +443,8 @@ def build_gemm_a8w8_task(
             bid_x, bid_y, bid_z = tile_id_m, tile_id_n, tile_id_z
         else:
             bid_x, bid_y, bid_z = fx.block_idx
+            if const_expr(n_major):
+                bid_x, bid_y = bid_y, bid_x
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
         bz64 = fx.Int64(bid_z) if const_expr(batched) else None
@@ -795,7 +782,19 @@ def build_gemm_a8w8_task(
             v23 = v[2].shuffle(v[3], list(range(8)))
             return v01.shuffle(v23, list(range(16)))
 
+        # Reuse the per-lane LDS bases across a tile. Each fragment then
+        # uses a constant DS offset from its A or B base.
+        precompute_ab_lds_bases = (
+            next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP and not a_preshuffle
+        )
+        if const_expr(precompute_ab_lds_bases):
+            a_lane_offset = fx.Int32((wmb + lane16) * A_LDS_ROW + kgrp * 16)
+            b_lane_offset = fx.Int32(STAGE_A + wnb * tile_k + kgrp * 256 + lane16 * 16)
+            ab_lds_bases = fx.make_rmem_tensor(2, fx.Int32)
+
         def load_a(buf, wm, ks):
+            if const_expr(precompute_ab_lds_bases):
+                return _load_frag16(buf, wm * 16 * A_LDS_ROW + ks * WMMA_K, 32)
             if const_expr(a_preshuffle):
                 b0 = a_pair_base
                 off0 = (
@@ -810,6 +809,8 @@ def build_gemm_a8w8_task(
             return _load_frag16(buf, b0, 32, off0)
 
         def load_b(buf, wn, ks):
+            if const_expr(precompute_ab_lds_bases):
+                return _load_frag16(buf, wn * B_LDS_ROW + ks * 2048, 512)
             nbl = wnb // 16 + wn
             b0 = fx.Int64(
                 STAGE_A + nbl * B_LDS_ROW + ks * 2048 + kgrp * 256 + lane16 * 16
@@ -940,20 +941,23 @@ def build_gemm_a8w8_task(
                 return None, None
             return (
                 sa_k[wm // 2 if sa_opsel else wm],
-                sb_k[wn // 2 if sb_opsel else wn],
+                sb_k[wn // 2 if sb_opsel or shared_sb else wn],
             )
 
         def _serpentine_wn(wm, wn_raw):
             # Odd WMMA rows walk their N tiles backwards.
             return (wmma_n_rep - 1 - wn_raw) if (wm % 2 == 1) else wn_raw
 
-        def _mma_rows(wm_list, act, wt, sa_k, sb_k):
-            for i in range_constexpr(len(wm_list)):
+        def _mma_rows(wm_list, act, wt, sa_k, sb_k, start=0, stop=None):
+            # The split barrier can end partway through a serpentine row.
+            if const_expr(stop is None):
+                stop = len(wm_list) * wmma_n_rep
+            for idx in range_constexpr(start, stop):
+                i = idx // wmma_n_rep
                 wm = wm_list[i]
-                for wn_raw in range_constexpr(wmma_n_rep):
-                    wn = _serpentine_wn(wm, wn_raw)
-                    sa_w, sb_w = _scale_pair(wm, wn, sa_k, sb_k)
-                    _mma(wm * wmma_n_rep + wn, wm, wn, wt[wn], act[i], sa_w, sb_w)
+                wn = _serpentine_wn(wm, idx % wmma_n_rep)
+                sa_w, sb_w = _scale_pair(wm, wn, sa_k, sb_k)
+                _mma(wm * wmma_n_rep + wn, wm, wn, wt[wn], act[i], sa_w, sb_w)
 
         def _load_scales(buf, sbuf, ks):
             if const_expr(is_mxscale):
@@ -988,11 +992,20 @@ def build_gemm_a8w8_task(
         # Short K with two accumulators favors an explicit LDS wait.
         ROW_OVERLAP_LDS = ROW_PREFETCH_EARLY and (n_acc == 1 or K_WS >= 8)
 
-        def _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=None):
+        def _step_mma_stop(ks, barrier_wmma_info):
+            # Only the last K-step contributes WMMAs to the tile boundary.
+            if const_expr(ks == K_WS - 1 and barrier_wmma_info is not None):
+                return barrier_wmma_info.start
+            return n_acc
+
+        def _kstep(
+            buf, sbuf, ks, state, nxt_ks, prefetch_kt=None, barrier_wmma_info=None
+        ):
             wt, sb_k, sa_k = state
             act_f = [_rmem(16, load_a(buf, wm, ks)) for wm in _FRONT]
             if const_expr(ROW_PREFETCH_EARLY and prefetch_kt is not None):
                 _issue_prefetch(prefetch_kt)
+            act_b = []
             if const_expr(len(_BACK) > 0):
                 act_b = [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
                 rocdl.s_wait_dscnt(len(_BACK) * LDS_LOAD_B128)
@@ -1000,15 +1013,17 @@ def build_gemm_a8w8_task(
                 rocdl.s_wait_dscnt(0)
             if const_expr(ROW_PREFETCH_EARLY):
                 next_state = _load_state(buf, sbuf, nxt_ks)
-            _mma_rows(_FRONT, act_f, wt, sa_k, sb_k)
+            stop = _step_mma_stop(ks, barrier_wmma_info)
+            front_count = front_wm * wmma_n_rep
+            _mma_rows(_FRONT, act_f, wt, sa_k, sb_k, stop=min(stop, front_count))
             if const_expr(ROW_PREFETCH_EARLY):
-                return next_state
+                return next_state, act_f
             if const_expr(prefetch_kt is not None):
                 _issue_prefetch(prefetch_kt)
             if const_expr(len(_BACK) > 0):
                 rocdl.s_wait_dscnt(0)
-                _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
-            return _load_state(buf, sbuf, nxt_ks)
+                _mma_rows(_BACK, act_b, wt, sa_k, sb_k, stop=max(0, stop - front_count))
+            return _load_state(buf, sbuf, nxt_ks), act_f + act_b
 
         L_STEP = _BS_DS + wmma_m_rep * LDS_LOAD_B128
 
@@ -1017,7 +1032,7 @@ def build_gemm_a8w8_task(
             wt, sb_k, sa_k = _load_state(buf, sbuf, ks)
             return act, wt, sb_k, sa_k
 
-        def compute_ktile_row_pipelined(buf, sbuf, prefetch_kt):
+        def compute_ktile_row_pipelined(buf, sbuf, prefetch_kt, barrier_wmma_info):
             q = []
             for j in range_constexpr(k_pipe):
                 q.append(_load_step_all(buf, sbuf, j))
@@ -1027,7 +1042,8 @@ def build_gemm_a8w8_task(
                 rocdl.s_wait_dscnt(min(n_after * L_STEP, DS_WAIT_LIMIT))
                 rocdl.sched_barrier(0)
                 act, wt, sb_k, sa_k = q.pop(0)
-                _mma_rows(list(range(wmma_m_rep)), act, wt, sa_k, sb_k)
+                step_stop = _step_mma_stop(ks, barrier_wmma_info)
+                _mma_rows(_FRONT + _BACK, act, wt, sa_k, sb_k, stop=step_stop)
                 rocdl.sched_barrier(0)
                 if const_expr(ks == 0 and prefetch_kt is not None):
                     _issue_prefetch(prefetch_kt)
@@ -1036,105 +1052,154 @@ def build_gemm_a8w8_task(
                     q.append(_load_step_all(buf, sbuf, ks + k_pipe))
                     rocdl.sched_barrier(0)
 
-        def compute_ktile_row(buf, sbuf, prefetch_kt):
+            return act, wt, sa_k, sb_k
+
+        def compute_ktile_row(buf, sbuf, prefetch_kt, barrier_wmma_info):
             if const_expr(k_pipe):
-                compute_ktile_row_pipelined(buf, sbuf, prefetch_kt)
-            else:
-                state = _load_state(buf, sbuf, 0)
-                for ks in range_constexpr(K_WS):
-                    nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
-                    pk = prefetch_kt if const_expr(ks == 0) else None
-                    state = _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=pk)
-                _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
-                for _ks in range_constexpr(K_WS):
-                    rocdl.sched_dsrd(
-                        (_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128
-                    )
-                    rocdl.sched_mfma(_fr)
+                return compute_ktile_row_pipelined(
+                    buf, sbuf, prefetch_kt, barrier_wmma_info
+                )
+
+            state = _load_state(buf, sbuf, 0)
+            for ks in range_constexpr(K_WS):
+                nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
+                pk = prefetch_kt if const_expr(ks == 0) else None
+                wt, sb_k, sa_k = state
+                state, act = _kstep(
+                    buf,
+                    sbuf,
+                    ks,
+                    state,
+                    nxt_ks,
+                    prefetch_kt=pk,
+                    barrier_wmma_info=barrier_wmma_info,
+                )
+            _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
+            for _ks in range_constexpr(K_WS):
+                rocdl.sched_dsrd((_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128)
+                # The split barrier accounts for the last step's remaining WMMAs.
+                remaining = _step_mma_stop(_ks, barrier_wmma_info)
+                if const_expr(remaining):
+                    rocdl.sched_mfma(min(_fr, remaining))
+                if const_expr(_bk or barrier_wmma_info is None):
                     rocdl.sched_dsrd(len(_BACK) * LDS_LOAD_B128)
-                    rocdl.sched_mfma(_bk)
-                    if const_expr(_ks < K_WS - 1):
-                        rocdl.sched_dsrd(_BS_DS)
-                rocdl.sched_barrier(0)
+                if const_expr(remaining > _fr or barrier_wmma_info is None):
+                    rocdl.sched_mfma(remaining - _fr)
+                if const_expr(_ks < K_WS - 1):
+                    rocdl.sched_dsrd(_BS_DS)
+            rocdl.sched_barrier(0)
+            return act, wt, sa_k, sb_k
 
         HALF_M, HALF_N = wmma_m_rep // 2, wmma_n_rep // 2
         _NXT_DS = HALF_N * LDS_LOAD_B128 + (sb_loads + sa_loads if is_mxscale else 0)
 
-        def _emit_block(wm0, wn0, a_frags, b_frags, sa_k, sb_k):
+        def _emit_block(wm0, wn0, a_frags, b_frags, sa_k, sb_k, start=0, stop=n_acc):
             for i in range_constexpr(len(a_frags)):
                 wm = wm0 + i
                 for j in range_constexpr(len(b_frags)):
                     wn = wn0 + j
-                    sa_w, sb_w = _scale_pair(wm, wn, sa_k, sb_k)
-                    _mma(
-                        wm * wmma_n_rep + wn,
-                        wm,
-                        wn,
-                        b_frags[j],
-                        a_frags[i],
-                        sa_w,
-                        sb_w,
-                    )
+                    idx = wm * wmma_n_rep + wn
+                    if const_expr(start <= idx < stop):
+                        sa_w, sb_w = _scale_pair(wm, wn, sa_k, sb_k)
+                        _mma(idx, wm, wn, b_frags[j], a_frags[i], sa_w, sb_w)
 
         def _load_b_half(buf, wn0, ks):
             return [
                 _rmem(16, load_b(buf, wn0 + wn, ks)) for wn in range_constexpr(HALF_N)
             ]
 
-        # Non-quadrant two-bank cross-substep / cross-ktile LDS seed pipeline
-        # (even K_WS returns the seed ring to bank 0 each k-tile). PTPC can
-        # hide the fence with multiple accumulators or a longer K tile.
-        # MX32 needs both front and back rows to overlap packed scale loads.
-        # A kernel on the software-pipelined K loop (pipelined) runs that loop
-        # instead.
-        ROW_SEED_PIPE = (
-            (not pipelined)
-            and (not use_quadrant)
-            and (not k_pipe)
-            and (K_WS % 2 == 0)
-            and (n_acc <= 20)
-            and (
-                (wmma_m_rep >= 2 and 6 <= n_acc)
-                if mx32
-                else (mx128 or n_acc >= 2 or K_WS > 2)
-            )
-        )
-
-        def _make_seed_bank(count, width, enabled=True):
-            if const_expr(not (ROW_SEED_PIPE and enabled)):
+        def _make_register_bank(count, width, enabled=True):
+            if const_expr(
+                next_tile_prefetch == NextTilePrefetch.DISABLED or not enabled
+            ):
                 return None
             return [
                 [fx.make_rmem_tensor(width, fx.Int32) for _ in range_constexpr(count)]
                 for _ in range_constexpr(2)
             ]
 
-        row_seed_a = _make_seed_bank(front_wm, 16)
-        row_seed_b = _make_seed_bank(wmma_n_rep, 16)
-        row_seed_sb = _make_seed_bank(sb_loads, 1, is_mxscale)
-        row_seed_sa = _make_seed_bank(sa_loads, 1, is_mxscale)
+        prefetch_rows = (
+            front_wm if next_tile_prefetch == NextTilePrefetch.PARTIAL else wmma_m_rep
+        )
+        row_seed_a = _make_register_bank(prefetch_rows, 16)
+        row_seed_b = _make_register_bank(wmma_n_rep, 16)
+        row_seed_sb = _make_register_bank(sb_loads, 1, is_mxscale)
+        row_seed_sa = _make_register_bank(sa_loads, 1, is_mxscale)
 
-        def _seed_row(buf, sbuf, ks, bank):
+        # A four-stage ring can start the small B fragment reads before
+        # refilling the retired slot without delaying the next tile.
+        read_b_before_refill = (
+            next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP
+            and num_buffers == 4
+            and n_acc <= 8
+        )
+
+        def _seed_row(buf, sbuf, ks, bank, refill_tile_index=None):
+            if const_expr(precompute_ab_lds_bases):
+                if const_expr(ks == 0):
+                    stage = fx.Int32(buf)
+                    ab_lds_bases.store(
+                        Vec.from_elements(
+                            [stage + a_lane_offset, stage + b_lane_offset]
+                        )
+                    )
+                bases = ab_lds_bases.load()
+                a_buf, b_buf = bases[0], bases[1]
+            else:
+                a_buf = b_buf = buf
             for wn in range_constexpr(wmma_n_rep):
-                row_seed_b[bank][wn].store(load_b(buf, wn, ks))
+                row_seed_b[bank][wn].store(load_b(b_buf, wn, ks))
+            if const_expr(refill_tile_index is not None):
+                issue(refill_tile_index % num_buffers, refill_tile_index)
             if const_expr(is_mxscale):
                 for wn in range_constexpr(sb_loads):
+                    col = wn * 2 if shared_sb else wn
                     row_seed_sb[bank][wn].store(
-                        Vec.from_elements([load_sb_raw(buf, sbuf, wn, ks)], fx.Int32)
+                        Vec.from_elements([load_sb_raw(buf, sbuf, col, ks)], fx.Int32)
                     )
                 for wm in range_constexpr(sa_loads):
                     row_seed_sa[bank][wm].store(
                         Vec.from_elements([load_sa_raw(buf, sbuf, wm, ks)], fx.Int32)
                     )
-            for wm in range_constexpr(front_wm):
-                row_seed_a[bank][wm].store(load_a(buf, wm, ks))
+            for wm in range_constexpr(prefetch_rows):
+                row_seed_a[bank][wm].store(load_a(a_buf, wm, ks))
+
+        def _mma_range(operands, start, stop):
+            if const_expr(
+                use_quadrant and next_tile_prefetch == NextTilePrefetch.DISABLED
+            ):
+                # Keep the original left-to-right quadrant traversal across the fence.
+                act, wt, sa_k, sb_k = operands
+                for wn in (0, HALF_N):
+                    for wm in (0, HALF_M):
+                        _emit_block(
+                            wm,
+                            wn,
+                            act[wm : wm + HALF_M],
+                            wt[wn : wn + HALF_N],
+                            sa_k,
+                            sb_k,
+                            start,
+                            stop,
+                        )
+            else:
+                _mma_rows(_FRONT + _BACK, *operands, start, stop)
+
+        def _split_fence(barrier_wmma_info, operands):
+            pipeline_fence_signal(outstanding=barrier_wmma_info.outstanding)
+            # fx.gemm alone does not pin WMMA between signal and wait.
+            rocdl.sched_barrier(0)
+            _mma_range(operands, barrier_wmma_info.start, barrier_wmma_info.stop)
+            rocdl.sched_barrier(0)
+            pipeline_fence_wait()
 
         def compute_ktile_row_piped(
             buf,
             sbuf,
             prefetch_kt,
+            barrier_wmma_info,
             nxt_buf=None,
             nxt_sbuf=None,
-            nxt_fence_out=0,
             nxt_cluster_sync=False,
         ):
             for ks in range_constexpr(K_WS):
@@ -1142,13 +1207,18 @@ def build_gemm_a8w8_task(
                 b_out = (ks + 1) % 2
                 has_intra = const_expr(ks + 1 < K_WS)
                 has_inter = const_expr(not has_intra and nxt_buf is not None)
-                pk = prefetch_kt if const_expr(ks == 0) else None
-                act_b = (
-                    [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
-                    if const_expr(len(_BACK) > 0)
-                    else None
-                )
-                rocdl.s_wait_dscnt(len(_BACK) * LDS_LOAD_B128)
+                act, wt = row_seed_a[b_in], row_seed_b[b_in]
+                if const_expr(has_inter and b_in == 0):
+                    # With odd K_WS, the next tile overwrites the current bank.
+                    act = [_rmem(16, value.load()) for value in act]
+                    wt = [_rmem(16, value.load()) for value in wt]
+                if const_expr(next_tile_prefetch == NextTilePrefetch.PARTIAL):
+                    act = act + [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
+                    rocdl.s_wait_dscnt(len(_BACK) * LDS_LOAD_B128)
+                elif const_expr(has_intra):
+                    rocdl.sched_barrier(0)
+                    _seed_row(buf, sbuf, ks + 1, b_out)
+                    rocdl.s_wait_dscnt(min(L_STEP, DS_WAIT_LIMIT))
                 if const_expr(is_mxscale):
                     sb_k = [
                         _scale_ready(row_seed_sb[b_in][wn].load()[0])
@@ -1160,25 +1230,59 @@ def build_gemm_a8w8_task(
                     ]
                 else:
                     sb_k, sa_k = None, None
-                rocdl.sched_barrier(0)
-                _mma_rows(_FRONT, row_seed_a[b_in], row_seed_b[b_in], sa_k, sb_k)
-                if const_expr(pk is not None):
-                    _issue_prefetch(pk)
-                if const_expr(len(_BACK) > 0):
+
+                operands = act, wt, sa_k, sb_k
+                wmma_issued = 0
+                if const_expr(
+                    next_tile_prefetch == NextTilePrefetch.PARTIAL
+                    and not (has_inter and wmma_in_barrier)
+                ):
+                    wmma_issued = front_wm * wmma_n_rep
+                    rocdl.sched_barrier(0)
+                    _mma_range(operands, 0, wmma_issued)
+                if const_expr(
+                    next_tile_prefetch == NextTilePrefetch.PARTIAL
+                    and ks == 0
+                    and prefetch_kt is not None
+                ):
+                    _issue_prefetch(prefetch_kt)
+                if const_expr(
+                    (next_tile_prefetch == NextTilePrefetch.PARTIAL and len(_BACK))
+                    or (
+                        next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP
+                        and not has_intra
+                    )
+                ):
+                    # A wave must retire its LDS reads before signalling reuse.
                     rocdl.s_wait_dscnt(0)
-                if const_expr(has_intra):
+                if const_expr(
+                    has_intra and next_tile_prefetch == NextTilePrefetch.PARTIAL
+                ):
                     _seed_row(buf, sbuf, ks + 1, b_out)
                 elif const_expr(has_inter):
                     rocdl.sched_barrier(0)
                     if const_expr(use_cluster):  # noqa: SIM102
                         if nxt_cluster_sync:
                             cluster.cluster_barrier()
-                    pipeline_fence(outstanding=nxt_fence_out, use_cluster=False)
-                    rocdl.sched_barrier(0)
-                    _seed_row(nxt_buf, nxt_sbuf, 0, b_out)
+                    if const_expr(wmma_in_barrier):
+                        _split_fence(barrier_wmma_info, operands)
+                        wmma_issued = barrier_wmma_info.stop
+                    else:
+                        pipeline_fence(outstanding=barrier_wmma_info.outstanding)
+                        rocdl.sched_barrier(0)
+                    if const_expr(
+                        prefetch_kt is not None
+                        and next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP
+                        and not read_b_before_refill
+                    ):
+                        issue(prefetch_kt % num_buffers, prefetch_kt)
+                    refill_tile_index = (
+                        prefetch_kt if const_expr(read_b_before_refill) else None
+                    )
+                    _seed_row(nxt_buf, nxt_sbuf, 0, 0, refill_tile_index)
                 rocdl.sched_barrier(0)
-                if const_expr(len(_BACK) > 0):
-                    _mma_rows(_BACK, act_b, row_seed_b[b_in], sa_k, sb_k)
+                if const_expr(wmma_issued < n_acc):
+                    _mma_range(operands, wmma_issued, n_acc)
                     rocdl.sched_barrier(0)
 
         # Quadrants completed before issuing the refill.
@@ -1193,12 +1297,13 @@ def build_gemm_a8w8_task(
         ):
             QUAD_PREFETCH_AFTER = 0
 
-        def compute_ktile_quad(buf, sbuf, prefetch_kt):
+        def compute_ktile_quad(buf, sbuf, prefetch_kt, barrier_wmma_info):
             b_left = _load_b_half(buf, 0, 0)
             sb_k, sa_k = _load_scales(buf, sbuf, 0)
             for ks in range_constexpr(K_WS):
                 nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
                 pf = ks == 0 and prefetch_kt is not None
+                step_stop = _step_mma_stop(ks, barrier_wmma_info)
                 a_top = [
                     _rmem(16, load_a(buf, wm, ks)) for wm in range_constexpr(HALF_M)
                 ]
@@ -1208,7 +1313,7 @@ def build_gemm_a8w8_task(
                 rocdl.sched_barrier(0)
                 if const_expr(pf and QUAD_PREFETCH_AFTER == 0):
                     _issue_prefetch(prefetch_kt)
-                _emit_block(0, 0, a_top, b_left, sa_k, sb_k)
+                _emit_block(0, 0, a_top, b_left, sa_k, sb_k, stop=step_stop)
                 if const_expr(pf and QUAD_PREFETCH_AFTER == 1):
                     _issue_prefetch(prefetch_kt)
                 a_bot = [
@@ -1218,7 +1323,7 @@ def build_gemm_a8w8_task(
                 b_right = _load_b_half(buf, HALF_N, ks)
                 if const_expr(is_mxscale):
                     rocdl.s_wait_dscnt(LDS_LOAD_B128 * (HALF_M + HALF_N))
-                _emit_block(HALF_M, 0, a_bot, b_left, sa_k, sb_k)
+                _emit_block(HALF_M, 0, a_bot, b_left, sa_k, sb_k, stop=step_stop)
                 if const_expr(pf and QUAD_PREFETCH_AFTER == 2):
                     _issue_prefetch(prefetch_kt)
                 if const_expr(nxt_ks is not None):
@@ -1228,19 +1333,25 @@ def build_gemm_a8w8_task(
                     rocdl.s_wait_dscnt(
                         LDS_LOAD_B128 * HALF_N if const_expr(nxt_ks is None) else _BS_DS
                     )
-                _emit_block(0, HALF_N, a_top, b_right, sa_k, sb_k)
+                _emit_block(0, HALF_N, a_top, b_right, sa_k, sb_k, stop=step_stop)
                 if const_expr(is_mxscale):
                     rocdl.s_wait_dscnt(0 if const_expr(nxt_ks is None) else _NXT_DS)
-                _emit_block(HALF_M, HALF_N, a_bot, b_right, sa_k, sb_k)
+                _emit_block(HALF_M, HALF_N, a_bot, b_right, sa_k, sb_k, stop=step_stop)
                 rocdl.sched_barrier(0)
                 if const_expr(nxt_ks is not None):
                     b_left, sb_k, sa_k = nxt_b_left, nxt_sb_k, nxt_sa_k
 
-        def compute_ktile(buf, sbuf, prefetch_kt):
+            return a_top + a_bot, b_left + b_right, sa_k, sb_k
+
+        def compute_ktile(buf, sbuf, prefetch_kt, barrier_wmma_info):
             if const_expr(use_quadrant):
-                compute_ktile_quad(buf, sbuf, prefetch_kt)
+                operands = compute_ktile_quad(buf, sbuf, prefetch_kt, barrier_wmma_info)
             else:
-                compute_ktile_row(buf, sbuf, prefetch_kt)
+                operands = compute_ktile_row(buf, sbuf, prefetch_kt, barrier_wmma_info)
+            if const_expr(barrier_wmma_info is not None):
+                rocdl.s_wait_dscnt(0)
+                rocdl.sched_barrier(0)
+                _split_fence(barrier_wmma_info, operands)
 
         def issue_ptpc_scale_loads():
             def _make_scale_tiles(ptr, n_elems, lay):
@@ -1295,21 +1406,44 @@ def build_gemm_a8w8_task(
                     accs[idx] = accs[idx] * sb[wn] * sa[wm]
             return accs
 
-        if const_expr(ROW_SEED_PIPE or n_acc >= 24):
+        def _make_barrier_wmma_info(outstanding):
+            # Without prefetch, the fence covers the last WMMAs of this tile.
+            # With prefetch, the remaining WMMAs overlap the next LDS reads.
+            if const_expr(next_tile_prefetch == NextTilePrefetch.DISABLED):
+                if const_expr(not wmma_in_barrier):
+                    return None
+                start = n_acc - wmma_in_barrier
+            else:
+                start = 0
+            return BarrierWmmaInfo(
+                start=start, stop=start + wmma_in_barrier, outstanding=outstanding
+            )
+
+        if const_expr(next_tile_prefetch == NextTilePrefetch.PARTIAL or n_acc >= 24):
             rocdl.disable_xdl_arb_stall()
         if const_expr(preload):
             preload_scales()
         if const_expr(use_cluster):
             cluster.cluster_barrier()
-        for i in range_constexpr(num_buffers if pipelined else num_buffers - 1):
+        # NEXT_K_STEP refills the retired slot after its reuse fence. The
+        # other modes issue earlier and need one free slot at tile entry.
+        lead = (
+            num_buffers
+            if next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP
+            else num_buffers - 1
+        )
+        for i in range_constexpr(lead):
             issue(i, i)
-        n_steady = K_TILES - (num_buffers - 1)
+        n_steady = K_TILES - lead
         scale_regs = None
+        steady_barrier_wmma_info = _make_barrier_wmma_info(num_buffers - 2)
 
-        if const_expr(ROW_SEED_PIPE):
-            pbuf0 = _buf_ptr(0)
-            pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
-            _seed_row(_bidx(pbuf0), _scale_buf(pbuf0, fx.Int32(0)), 0, 0)
+        if const_expr(next_tile_prefetch != NextTilePrefetch.DISABLED):
+            first_tile_ptr = _buf_ptr(0)
+            pipeline_fence(outstanding=lead - 1)
+            _seed_row(
+                _bidx(first_tile_ptr), _scale_buf(first_tile_ptr, fx.Int32(0)), 0, 0
+            )
             for kt in range(n_steady):
                 s = kt % num_buffers
                 pbuf = _buf_ptr(s)
@@ -1318,17 +1452,17 @@ def build_gemm_a8w8_task(
                 compute_ktile_row_piped(
                     _bidx(pbuf),
                     _scale_buf(pbuf, kt),
-                    kt + (num_buffers - 1),
+                    kt + lead,
+                    steady_barrier_wmma_info,
                     nxt_buf=_bidx(nxt_pbuf),
                     nxt_sbuf=_scale_buf(nxt_pbuf, nxt_kt),
-                    nxt_fence_out=num_buffers - 2,
                     nxt_cluster_sync=(kt % num_buffers) == (num_buffers - 1),
                 )
-            for j in range_constexpr(num_buffers - 1):
+            for j in range_constexpr(lead):
                 kt = n_steady + j
                 s = kt % num_buffers
                 pbuf = _buf_ptr(s)
-                has_more = const_expr(j + 1 < num_buffers - 1)
+                has_more = const_expr(j + 1 < lead)
                 nxt_kt = kt + 1
                 nxt_pbuf = _buf_ptr(nxt_kt % num_buffers) if has_more else None
                 if const_expr(not is_mxscale and not has_more):
@@ -1337,222 +1471,40 @@ def build_gemm_a8w8_task(
                     _bidx(pbuf),
                     _scale_buf(pbuf, kt),
                     None,
+                    _make_barrier_wmma_info(lead - 2 - j) if has_more else None,
                     nxt_buf=_bidx(nxt_pbuf) if has_more else None,
                     nxt_sbuf=_scale_buf(nxt_pbuf, nxt_kt) if has_more else None,
-                    nxt_fence_out=(num_buffers - 3 - j) if has_more else 0,
                     nxt_cluster_sync=False,
                 )
-        elif const_expr(not pipelined):
+        else:
+            # With no cross-tile reads, move only the next tile's fence to
+            # the end of this one. The first tile has no preceding WMMA.
+            if const_expr(wmma_in_barrier):
+                pipeline_fence(outstanding=lead - 1)
             for kt in range(n_steady):
                 pbuf = _buf_ptr(kt % num_buffers)
                 buf = _bidx(pbuf)
-                pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
-                compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
+                if const_expr(not wmma_in_barrier):
+                    pipeline_fence(outstanding=lead - 1)
+                compute_ktile(
+                    buf, _scale_buf(pbuf, kt), kt + lead, steady_barrier_wmma_info
+                )
                 if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
                     cluster.cluster_barrier()
-            for j in range_constexpr(num_buffers - 1):
+            for j in range_constexpr(lead):
                 kt = n_steady + j
                 pbuf = _buf_ptr(kt % num_buffers)
                 buf = _bidx(pbuf)
-                pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
-                if const_expr(not is_mxscale and j == num_buffers - 2):
+                if const_expr(not wmma_in_barrier):
+                    pipeline_fence(outstanding=lead - 1 - j)
+                if const_expr(not is_mxscale and j == lead - 1):
                     scale_regs = issue_ptpc_scale_loads()
-                compute_ktile(buf, _scale_buf(pbuf, kt), None)
-        else:
-            # Software-pipelined K loop. The fragments of k-step g+1 are read
-            # from LDS while the WMMAs of k-step g run, across K-tile
-            # boundaries too, so LDS reads, WMMAs and the TDM refill overlap.
-            # The fence before tile kt+1 is split: a wave signals once it has
-            # drained its LDS reads of tile kt and its own TDM of tile kt+1 has
-            # landed, issues half of the last k-step's WMMAs, then waits,
-            # refills the stage tile kt held with tile kt+num_buffers, reads
-            # the first fragments of tile kt+1 and issues the other half. Every
-            # accumulator still sees its k-steps in the same order with the
-            # same operands, so the result is bit-identical to the loop above.
-            _MMA_ORDER = [
-                (wm, _serpentine_wn(wm, wn))
-                for wm in range(wmma_m_rep)
-                for wn in range(wmma_n_rep)
-            ]
-            N_MMA = len(_MMA_ORDER)
-            _HALF = N_MMA // 2
-            _NLD = (wmma_m_rep + wmma_n_rep) * LDS_LOAD_B128 + sa_loads + sb_loads
-            # When `early`, the per-stage LDS read bases are formed a whole
-            # tile ahead: VALU address math right before the boundary reads
-            # would make them wait for every WMMA still in flight. Otherwise
-            # (a_preshuffle, a_scale_preshuffled, or warp_tile_n % 32 != 0)
-            # _stage_bases forms them inline.
-            early = (
-                not a_preshuffle and not a_scale_preshuffled and warp_tile_n % 32 == 0
-            )
-            if const_expr(early):
-                _a_lane = fx.Int32((wmb + lane16) * A_LDS_ROW + kgrp * 16)
-                _b_lane = fx.Int32(
-                    STAGE_A + (wnb // 16) * B_LDS_ROW + kgrp * 256 + lane16 * 16
+                barrier_wmma_info = (
+                    _make_barrier_wmma_info(lead - 2 - j)
+                    if const_expr(j + 1 < lead)
+                    else None
                 )
-                _sa_lane = fx.Int32(
-                    SA_OFF
-                    + (wmb + (lane if sa_opsel else lane16)) * (tile_k // 128) * 4
-                )
-                if const_expr(b_scale_32x32):
-                    _sb_lane = fx.Int32(SB_OFF + (wnb // 32) * (tile_k // 128) * 4)
-                else:
-                    _sb_lane = fx.Int32(SB_OFF + ((wnb // 32) * SC_WORDS + lane16) * 4)
-
-            def _bases(stage_idx):
-                b = fx.Int32(stage_idx)
-                return [b + _a_lane, b + _b_lane, b + _sa_lane, b + _sb_lane]
-
-            def _ld_a(buf, wm, ks):
-                if const_expr(not early):
-                    return load_a(buf, wm, ks)
-                c0 = wm * 16 * A_LDS_ROW + ks * WMMA_K
-                return _load_frag16(buf[0], c0, 32)
-
-            def _ld_b(buf, wn, ks):
-                if const_expr(not early):
-                    return load_b(buf, wn, ks)
-                c0 = wn * B_LDS_ROW + ks * 2048
-                return _load_frag16(buf[1], c0, 512)
-
-            def _ld_sa(buf, wm, ks):
-                if const_expr(not early):
-                    return load_sa(buf, buf, wm, ks)
-                rows = wm * 32 if sa_opsel else wm * 16
-                return lds_load_b32(buf[2], (rows * (tile_k // 128) + ks) * 4)[0]
-
-            def _ld_sb(buf, wn, ks):
-                if const_expr(not early):
-                    return load_sb(buf, buf, wn, ks)
-                if const_expr(b_scale_32x32):
-                    c = ((wn // 2) * (tile_k // 128) + ks) * 4
-                else:
-                    c = ((wn // 2) * SC_WORDS + ks * 32 + (wn % 2) * 16) * 4
-                return lds_load_b32(buf[3], c)[0]
-
-            def _load_frags(buf, ks):
-                sb_k = [_ld_sb(buf, wn, ks) for wn in range_constexpr(sb_loads)]
-                sa_k = [_ld_sa(buf, wm, ks) for wm in range_constexpr(sa_loads)]
-                wt = [
-                    _rmem(16, _ld_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)
-                ]
-                act = [
-                    _rmem(16, _ld_a(buf, wm, ks)) for wm in range_constexpr(wmma_m_rep)
-                ]
-                return wt, act, sa_k, sb_k
-
-            def _mmas(fr, lo, hi):
-                wt, act, sa_k, sb_k = fr
-                for q in range_constexpr(lo, hi):
-                    wm, wn = _MMA_ORDER[q]
-                    _mma(
-                        wm * wmma_n_rep + wn,
-                        wm,
-                        wn,
-                        wt[wn],
-                        act[wm],
-                        sa_k[wm // 2 if sa_opsel else wm],
-                        sb_k[wn // 2 if sb_opsel else wn],
-                    )
-
-            # First k-step fragments of the current tile, carried across the
-            # tile loop (and its LDS read bases when formed early).
-            car_wt = [
-                fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(wmma_n_rep)
-            ]
-            car_act = [
-                fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(wmma_m_rep)
-            ]
-            car_sa = fx.make_rmem_tensor(sa_loads, fx.Int32)
-            car_sb = fx.make_rmem_tensor(sb_loads, fx.Int32)
-            car_base = fx.make_rmem_tensor(4, fx.Int32) if const_expr(early) else None
-
-            def _put(fr):
-                wt, act, sa_k, sb_k = fr
-                for i in range_constexpr(wmma_n_rep):
-                    car_wt[i].store(wt[i].load())
-                for i in range_constexpr(wmma_m_rep):
-                    car_act[i].store(act[i].load())
-                car_sa.store(Vec.from_elements(list(sa_k)))
-                car_sb.store(Vec.from_elements(list(sb_k)))
-
-            def _get():
-                va, vb = car_sa.load(), car_sb.load()
-                return (
-                    [_rmem(16, car_wt[i].load()) for i in range_constexpr(wmma_n_rep)],
-                    [_rmem(16, car_act[i].load()) for i in range_constexpr(wmma_m_rep)],
-                    [va[i] for i in range_constexpr(sa_loads)],
-                    [vb[i] for i in range_constexpr(sb_loads)],
-                )
-
-            def _stage_bases(kt):
-                if const_expr(early):
-                    return _bases(_bidx(_buf_ptr(kt % num_buffers)))
-                return _bidx(_buf_ptr(kt % num_buffers))
-
-            def tile(kt, wait_cnt, refill, last):
-                if const_expr(early):
-                    cbv = car_base.load()
-                    buf = [cbv[i] for i in range_constexpr(4)]
-                else:
-                    buf = _stage_bases(kt)
-                if const_expr(not last):
-                    nbuf = _stage_bases(kt + 1)
-                cur = _get()
-                for ks in range_constexpr(K_WS):
-                    rocdl.sched_barrier(0)
-                    if const_expr(ks + 1 < K_WS):
-                        nxt = _load_frags(buf, ks + 1)
-                        rocdl.s_wait_dscnt(_NLD)
-                        rocdl.sched_barrier(0)
-                        _mmas(cur, 0, N_MMA)
-                        cur = nxt
-                    else:
-                        rocdl.s_wait_dscnt(0)
-                        rocdl.sched_barrier(0)
-                        if const_expr(not last):
-                            pipeline_fence_signal(
-                                outstanding=wait_cnt, use_cluster=False
-                            )
-                            rocdl.sched_barrier(0)
-                            _mmas(cur, 0, _HALF)
-                            rocdl.sched_barrier(0)
-                            pipeline_fence_wait(use_cluster=False)
-                            if const_expr(refill):
-                                issue(kt % num_buffers, kt + num_buffers)
-                            nxt = _load_frags(nbuf, 0)
-                            rocdl.sched_barrier(0)
-                            _mmas(cur, _HALF, N_MMA)
-                            _put(nxt)
-                            if const_expr(early):
-                                car_base.store(Vec.from_elements(nbuf))
-                        else:
-                            _mmas(cur, 0, N_MMA)
-                rocdl.sched_barrier(0)
-
-            # All num_buffers stages are in flight; tile 0 lands first.
-            rocdl.s_wait_tensorcnt(num_buffers - 1)
-            workgroup_barrier(use_cluster=False)
-            buf0 = _stage_bases(0)
-            if const_expr(early):
-                car_base.store(Vec.from_elements(buf0))
-            _put(_load_frags(buf0, 0))
-            # Tile kt refills its stage with tile kt + num_buffers; the last
-            # num_buffers tiles have nothing left to load. Tail tile j's fence
-            # waits for num_buffers - 2 - j outstanding TDM tiles: j = 0 waits
-            # like the steady loop, later ones for fewer. The last tail tile
-            # (j = num_buffers - 1, last=True) has no fence, so the max(..., 0)
-            # below only keeps its unused count non-negative.
-            n_steady = K_TILES - num_buffers
-            for kt in range(n_steady):
-                tile(kt, num_buffers - 2, True, False)
-            for j in range_constexpr(num_buffers):
-                tile(
-                    n_steady + j,
-                    max(num_buffers - 2 - j, 0),
-                    False,
-                    j == num_buffers - 1,
-                )
+                compute_ktile(buf, _scale_buf(pbuf, kt), None, barrier_wmma_info)
 
         accs = None
         if const_expr(is_mxscale):
@@ -1985,7 +1937,9 @@ def launch_gemm_a8w8(
     swiglu_oai: Constexpr[bool] = False,
     fuse_act_mul: Constexpr[bool] = False,
     act_limit: Constexpr[float] = 0.0,
-    pipelined: Constexpr[int] = 0,
+    next_tile_prefetch: Constexpr[int] = None,
+    wmma_in_barrier: Constexpr[int] = 0,
+    n_major: Constexpr[bool] = False,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -2014,13 +1968,17 @@ def launch_gemm_a8w8(
         swiglu_oai=swiglu_oai,
         fuse_act_mul=fuse_act_mul,
         act_limit=act_limit,
-        pipelined=pipelined,
+        next_tile_prefetch=next_tile_prefetch,
+        wmma_in_barrier=wmma_in_barrier,
+        n_major=n_major,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
     gy = (N + (tile_n - 1)) // tile_n
     if use_cluster:
         gx = ((gx + (cluster_m - 1)) // cluster_m) * cluster_m
+    if n_major:
+        gx, gy = gy, gx
     cluster_arg = (cluster_m, cluster_n, 1) if use_cluster else None
     kernel_gemm_a8w8(
         arg_c,

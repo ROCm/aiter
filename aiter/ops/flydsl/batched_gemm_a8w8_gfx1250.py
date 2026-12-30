@@ -46,11 +46,11 @@ from aiter.jit.utils.chip_info import (
 
 from .kernels.gemm_common_gfx1250 import (
     COMPUTE_A8W8_PROFILES,
+    NextTilePrefetch,
     cluster_dims_valid,
     compute_kernel_k_pair,
     compute_l2_prefetch_cfg_valid,
     gemm_a8w8_k_pipe_valid,
-    gemm_a8w8_pipelined_valid,
 )
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
@@ -79,12 +79,10 @@ _BMM_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}(?P<preload>_pre)?$"
 )
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
-# (n32k4 B) the mxfp8_128 ones. A trailing ``_pl`` selects the software-
-# pipelined K loop (see check_pipelined_k_loop); without it the kernel keeps
-# the single-fence loop. ``_pl`` takes no cluster, ``_pd`` or ``_bnt``.
+# (n32k4 B) the mxfp8_128 ones.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
-    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?(?P<pipelined>_pl)?$"
+    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?$"
 )
 
 _run_compiled = None
@@ -130,12 +128,10 @@ def _parse_bmm_mx32_kernel_name_cached(
     groups = match.groupdict()
     k_pipe = groups.pop("k_pipe")
     b_nt = groups.pop("b_nt")
-    pipelined = groups.pop("pipelined")
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["preload"] = 0
     cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
     cfg["b_nt"] = int(b_nt is not None)
-    cfg["pipelined"] = int(pipelined is not None)
     if cfg["split_k"] != 1:
         return (
             cfg,
@@ -188,19 +184,6 @@ def _parse_bmm_mx32_kernel_name_cached(
         return (
             cfg,
             f"[FlyDSL gfx1250 bmm] invalid k_pipe={cfg['k_pipe']} for {name!r}",
-        )
-    if cfg["pipelined"] and not gemm_a8w8_pipelined_valid(
-        cfg["tile_k"],
-        cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1,
-        cfg["k_pipe"],
-        cfg["b_nt"],
-    ):
-        return (
-            cfg,
-            (
-                "[FlyDSL gfx1250 bmm] the pipelined K loop (_pl) needs "
-                f"tile_k >= 256, no cluster and neither _pd nor _bnt, got {name!r}"
-            ),
         )
     return cfg, None
 
@@ -656,6 +639,40 @@ def fused_quant_kernel_ok(
     return err is None and (n is None or n_grid_ok(n, cfg["tile_n"], cfg["cluster_n"]))
 
 
+def _mx32_pipeline(
+    cfg: dict[str, int], b: int, m: int, n: int, k: int
+) -> tuple[int, int, bool] | tuple[()]:
+    """Carry one K-step on four-wave decode tiles with room for its operands."""
+    tm, tn, tk = cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]
+    mw, nw, nb = cfg["m_warp"], cfg["n_warp"], cfg["num_buffers"]
+    rows, cols = tm // (16 * mw), tn // (16 * nw)
+    n_acc = rows * cols
+    if (
+        m > _BMM_MX32_COMPUTE_MIN_M
+        or mw * nw != 4
+        or tk not in (256, 512, 1024)
+        or not 2 <= nb <= 4
+        or not 2 <= n_acc <= 32
+        or (rows == 1 and cols == 2)
+    ):
+        return ()
+
+    # Keep main's schedule on grids with ample independent work.
+    gm, gn, gk = -(-m // tm), n // tn, k // tk
+    cu = get_cu_num() or 256
+    ctas = b * gm * gn
+    if n_acc > 4 and (ctas > cu or (nb == 2 and gk >= 8)):
+        return ()
+    if nb == 4 and n_acc > 8 and gk >= 16 and 8 * ctas >= 7 * cu:
+        return ()
+
+    # A few A tiles feed many B tiles. Use the K length here because
+    # changing tile_k does not change the footprint of each A row.
+    n_major = 1 < gm <= 4 and gn >= 32 and ctas <= cu and k >= 2048
+    # Hide the four-wave rendezvous without delaying the next LDS reads.
+    return int(NextTilePrefetch.NEXT_K_STEP), min(n_acc // 2, 8), n_major
+
+
 def run_bmm_a8w8_mxfp8_32_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -767,6 +784,13 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     k_pipe = cfg["k_pipe"]
     b_nt = bool(cfg["b_nt"])
     out_is_f16 = 1 if out_dtype == "f16" else 0
+    schedule = ()
+    if (
+        w_scale_32x32
+        and cm == cn == 1
+        and not (fused or out_is_f16 or k_tail or k_pipe or b_nt)
+    ):
+        schedule = _mx32_pipeline(cfg, b, m, n, k)
     bmm_spec = (
         tile_m,
         tile_n,
@@ -789,7 +813,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
-        cfg["pipelined"],
+        *schedule,
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -834,7 +858,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         False,  # swiglu_oai
         False,  # fuse_act_mul
         0.0,  # act_limit
-        cfg["pipelined"],
+        *schedule,
         specialization_key=bmm_spec,
     )
     return Out
@@ -1003,15 +1027,12 @@ def _parse_gate_up_silu_kernel(name: str) -> tuple[bool, dict[str, int]] | None:
             return True, cfg
         return None
     cfg = parse_bmm_mx32_kernel_name(name)
-    # A trailing ``_pl`` (software-pipelined K loop) does not combine with the
-    # fused SwiGLU epilogue; see gemm_a8w8_pipelined_valid.
     if (
         cfg is not None
         and cfg["split_k"] == 1
         and cfg["cluster_m"] == 1
         and cfg["cluster_n"] == 1
         and cfg["tile_n"] % 64 == 0
-        and not cfg["pipelined"]
     ):
         return False, cfg
     return None

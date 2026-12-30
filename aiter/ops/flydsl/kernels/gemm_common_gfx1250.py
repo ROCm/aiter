@@ -2,6 +2,7 @@
 
 import os
 from collections import namedtuple
+from enum import IntEnum
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -551,6 +552,14 @@ def cluster_dims_valid(cluster_m: int, cluster_n: int) -> bool:
     return 1 <= cluster_m < 16 and 1 <= cluster_n < 16 and cluster_m * cluster_n <= 16
 
 
+class NextTilePrefetch(IntEnum):
+    """Operands carried from LDS to VGPRs across an A8W8 K-tile boundary."""
+
+    DISABLED = 0
+    PARTIAL = 1  # Front half of A, all of B and both sets of scales.
+    NEXT_K_STEP = 2  # All operands for the first 128-wide step of the next tile.
+
+
 def gemm_a8w8_use_quadrant(wmma_m_rep: int, wmma_n_rep: int) -> bool:
     """Whether ``launch_gemm_a8w8`` selects its quadrant compute path."""
     return (
@@ -585,47 +594,6 @@ def gemm_a8w8_k_pipe_valid(
         return False
     return (
         not gemm_a8w8_use_quadrant(wmma_m_rep, wmma_n_rep) and k_pipe <= tile_k // 128
-    )
-
-
-def gemm_a8w8_pipelined_valid(
-    tile_k: int,
-    use_cluster: bool,
-    k_pipe: int = 0,
-    b_nt: bool = False,
-    *,
-    mx32: bool = True,
-    preload: bool = False,
-    split_k: int = 1,
-    fuse_act_mul: bool = False,
-    gate_up: bool = False,
-    c_cache_modifier: int = 0,
-    inline_task: bool = False,
-) -> bool:
-    """Whether ``launch_gemm_a8w8`` can take its software-pipelined K loop
-    (kernelName suffix ``_pl``).
-
-    The loop needs mxfp8_32, no scale preload, no cluster, split_k 1 and
-    tile_k >= 256 (two 128-deep k-steps per K-tile). It is a K-step schedule
-    of its own, so it does not combine with K-substep pipelining (``_pd``),
-    and it has not been run with non-temporal B loads (``_bnt``), with the
-    fused SwiGLU epilogue (``fuse_act_mul``), with the gate/up pair epilogue
-    (``gate_up``, which carries ``swiglu_limit`` and ``swiglu_oai``), with an
-    output cache policy (``c_cache_modifier``) or as a task inlined in another
-    kernel (``inline_task``).
-    """
-    return bool(
-        mx32
-        and not preload
-        and not use_cluster
-        and split_k == 1
-        and tile_k >= 256
-        and not k_pipe
-        and not b_nt
-        and not fuse_act_mul
-        and not gate_up
-        and not c_cache_modifier
-        and not inline_task
     )
 
 
@@ -722,6 +690,7 @@ __all__ = [
     "L2_PREFETCH_LEAD",
     "LOG2E",
     "SCHED_BARRIER_LOCK_WMMA",
+    "NextTilePrefetch",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
@@ -735,7 +704,6 @@ __all__ = [
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
     "gemm_a8w8_k_pipe_valid",
-    "gemm_a8w8_pipelined_valid",
     "gemm_a8w8_use_quadrant",
     "k_zigzag_quad_schedule",
     "lds_load_b32_raw",

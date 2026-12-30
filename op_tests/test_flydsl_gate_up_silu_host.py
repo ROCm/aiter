@@ -162,8 +162,6 @@ def test_kernel_ok_accepts(name):
         # split-K / cluster on bmm
         "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk2_cm1_cn1",
         "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm2_cn1",
-        # the software-pipelined K loop (_pl) does not take the fused SwiGLU epilogue
-        "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb4_sk1_cm1_cn1_pl",
         # tile_n not a multiple of 64
         "flydsl_bmm_mxfp8_32_wmma_t64x96x256_mw2_nw1_nb4_sk1_cm1_cn1",
         "flydsl_bmm_mxfp8_32_wmma_t64x32x1024_mw4_nw1_nb3_sk1_cm1_cn1",
