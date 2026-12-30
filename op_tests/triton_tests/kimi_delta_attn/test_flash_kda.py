@@ -1714,3 +1714,21 @@ def test_beta_and_gate_sliced_from_a_projection_past_2gib(lens):
         runs.append((kw["out"].clone(), kw["state_cache"].clone()))
     assert torch.equal(runs[0][0], runs[1][0]), "output past the 2 GiB row"
     assert torch.equal(runs[0][1], runs[1][1]), "final states"
+
+
+def test_i64_kernels_only_past_2gib():
+    """The gfx950 Gluon K2 takes its 64-bit row bases only for a call with a tensor
+    that spans 2 GiB; below that it keeps the int32 offsets."""
+    from aiter.ops.triton._gluon_kernels.gfx950.kimi_delta_attn.flash_kda_k2 import (
+        _past_2gib,
+    )
+
+    def t(*shape):
+        return torch.empty(shape, device="meta", dtype=dtype)
+
+    assert not _past_2gib(t(1, 87_000, 96, K_DIM), None)
+    assert _past_2gib(t(1, 88_064, 96, K_DIM))
+    # A gate column of a wide projection spans the projection's rows.
+    proj = t(1100, 1 << 20)
+    assert _past_2gib(proj[:, 96 : 96 + 96 * K_DIM].unflatten(-1, (96, K_DIM)))
+    assert not _past_2gib(t(1100, 96, K_DIM))
