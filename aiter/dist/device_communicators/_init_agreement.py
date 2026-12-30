@@ -36,9 +36,10 @@ def require_every_rank_failed(
     result_key, result, store_error = f"{key}/result", _NOT_ALL_FAILED, None
     try:
         store.set(reports[rank], str(error))
-        # The first result is the result of all ranks. When a failed rank exits,
-        # RCCL returns an error on ranks that waited for it. They must not take
-        # this for a failure of the whole group, and need not wait again.
+        # The first result is the result of all ranks. When a failed rank that had
+        # reached RCCL exits, RCCL returns an error on ranks that waited for it.
+        # They must not take this for a failure of the whole group, and need not
+        # wait again.
         if store.check([result_key]):
             result = store.get(result_key)
         else:

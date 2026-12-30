@@ -5,7 +5,7 @@
 
 ncclCommInitRank returns on a rank only after every rank of the group has called
 it, and it has no timeout. A rank whose call failed used to log a warning and go
-on, so the job never ended: the other ranks were still inside the call.
+on, so the job hung: the other ranks were still inside the call.
 
 These tests run the real CudaCommunicator constructor, one thread for each rank,
 on stand-ins for torch, RCCL and the shared store. They need no GPU, no torch
@@ -77,8 +77,9 @@ class _World:
     """What RCCL does on each global rank, and what came of it. The groups have
     one name, as aiter gives all TP groups of a job the same."""
 
-    def __init__(self, outcomes, groups=None, store=None):
+    def __init__(self, outcomes, groups=None, store=None, name="dp:0"):
         self.outcomes = outcomes
+        self.name = name
         self.groups = groups or [list(range(len(outcomes)))]
         self.store = store or _Store()
         # ncclCommInitRank of each group
@@ -97,19 +98,23 @@ class _World:
     def _group_of(self, rank):
         return next(ranks for ranks in self.groups if rank in ranks)
 
-    def _ends(self, rank):
-        """A rank waits for ever if RCCL works on it but not on its whole group."""
-        group = {self.outcomes[r] for r in self._group_of(rank)}
-        return self.outcomes[rank] != _OK or group == {_OK}
+    def _init_rank_ends(self, rank):
+        ranks = self._group_of(rank)
+        released = self.init_rank[self.groups.index(ranks)].broken
+        return released or {self.outcomes[r] for r in ranks} == {_OK}
 
     def _run_rank(self, communicator_cls, rank):
         self.thread.rank = rank
         ranks = self._group_of(rank)
         group = _Group(ranks.index(rank), ranks)
         try:
-            self.results[rank] = communicator_cls(group, unique_name="dp:0")
+            self.results[rank] = communicator_cls(group, unique_name=self.name)
         except RuntimeError as e:
             self.results[rank] = e
+            if self.outcomes[rank] == _RAISES:
+                # The rank exits. It had reached RCCL, which now returns an error on
+                # the ranks that wait for it.
+                self.init_rank[self.groups.index(ranks)].abort()
 
     def run(self, communicator_cls):
         """Construct on every rank; return the ranks still in ncclCommInitRank
@@ -122,8 +127,11 @@ class _World:
         ]
         for thread in threads:
             thread.start()
+        for outcome, thread in zip(self.outcomes, threads):
+            if outcome != _OK:
+                thread.join(30)
         for rank, thread in enumerate(threads):
-            if self._ends(rank):
+            if self._init_rank_ends(rank):
                 thread.join(30)
         waiting = [rank for rank, t in enumerate(threads) if t.is_alive()]
         for barrier in self.init_rank:
@@ -208,29 +216,24 @@ def _construct(world):
 
 
 class PyNcclInitFailureTest(unittest.TestCase):
-    def assert_failed_ranks_raise(self, outcomes, reason=_ERROR, groups=None):
-        world = _World(outcomes, groups)
-        waiting = _construct(world)
-        working = [rank for rank, o in enumerate(outcomes) if o == _OK]
-        self.assertEqual(waiting, working, "these wait in ncclCommInitRank")
-        failed_ranks = set(range(len(outcomes))) - set(working)
-        for failed in failed_ranks:
+    def assert_every_rank_raises(self, world, reason=_ERROR, waiting=()):
+        """`waiting` are the ranks that RCCL does not let go of: the launcher has
+        to stop them, once the failed rank has raised."""
+        waits_before = len(world.store.timeouts)
+        self.assertEqual(
+            _construct(world), list(waiting), "these wait in ncclCommInitRank"
+        )
+        failed = [rank for rank, o in enumerate(world.outcomes) if o != _OK]
+        for rank, result in world.results.items():
             self.assertIsInstance(
-                world.results[failed],
-                RuntimeError,
-                f"rank {failed} went on without its communicator while others wait",
+                result, RuntimeError, f"rank {rank} went on, but not every rank failed"
             )
-            self.assertIn(reason, str(world.results[failed]))
-        # run() let them out of ncclCommInitRank with an error after the failed
-        # ranks ended, as RCCL does when such a rank exits.
-        for rank in working:
-            self.assertIsInstance(
-                world.results[rank],
-                RuntimeError,
-                f"rank {rank} went on without the ranks that failed before it",
-            )
+            if rank in failed:
+                self.assertIn(reason, str(result))
         self.assertLessEqual(
-            len(world.store.timeouts), len(failed_ranks), "these need not wait again"
+            len(world.store.timeouts) - waits_before,
+            len(failed),
+            "a rank that RCCL let go of need not wait for the others again",
         )
 
     def test_a_rank_that_fails_alone_raises(self):
@@ -238,21 +241,44 @@ class PyNcclInitFailureTest(unittest.TestCase):
             with self.subTest(failed=failed):
                 outcomes = [_OK] * 8
                 outcomes[failed] = _RAISES
-                self.assert_failed_ranks_raise(outcomes)
+                self.assert_every_rank_raises(_World(outcomes))
 
     def test_several_failed_ranks_raise_if_one_works(self):
         for working in ([0, 1, 3, 4, 6, 7], [7], [0]):
             with self.subTest(working=working):
                 outcomes = [_OK if rank in working else _RAISES for rank in range(8)]
-                self.assert_failed_ranks_raise(outcomes)
+                self.assert_every_rank_raises(_World(outcomes))
+
+    def test_a_rank_that_fails_later_takes_the_first_result(self):
+        class Store(_Store):
+            def wait(self, keys, timeout):
+                """Rank 0's wait times out while rank 1 waits. Rank 1's ends with
+                all reports, as rank 0's exit makes rank 2 report too."""
+                with self._changed:
+                    self.timeouts.append(timeout)
+                    self._changed.notify_all()
+                    if world.thread.rank == 0:
+                        self._changed.wait_for(lambda: len(self.timeouts) == 2, 30)
+                        raise RuntimeError("wait timeout")
+                    self._changed.wait_for(lambda: self.keys.keys() >= set(keys), 30)
+
+        world = _World([_RAISES, _RAISES, _OK], store=Store())
+        self.assert_every_rank_raises(world)
 
     def test_a_failure_in_another_group_does_not_count(self):
-        self.assert_failed_ranks_raise(
-            [_RAISES, _OK, _OK, _RAISES], groups=[[0, 1], [2, 3]]
-        )
+        outcomes = [_RAISES, _OK, _OK, _RAISES]
+        self.assert_every_rank_raises(_World(outcomes, groups=[[0, 1], [2, 3]]))
+
+    def test_a_failure_of_another_group_on_the_same_ranks_does_not_count(self):
+        store = _Store()
+        _construct(_World([_RAISES] * 2, store=store, name="tp:0"))
+        self.assert_every_rank_raises(_World([_RAISES, _OK], store=store, name="ep:0"))
 
     def test_a_rank_without_the_library_raises(self):
-        self.assert_failed_ranks_raise([_OK, _NO_LIBRARY], "library could not be used")
+        # It never reached RCCL, so RCCL cannot tell the other ranks.
+        self.assert_every_rank_raises(
+            _World([_OK, _NO_LIBRARY]), "library could not be used", waiting=[0]
+        )
 
     def test_all_ranks_fall_back_if_none_has_a_communicator(self):
         for outcomes, groups in (

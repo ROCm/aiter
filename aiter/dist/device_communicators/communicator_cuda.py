@@ -237,8 +237,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 # only if no rank has it: raise if this rank failed alone, as the
                 # others may then wait for it in ncclCommInitRank for ever.
                 logger.warning(
-                    f"Rank {self.rank} of group {self.unique_name} has no RCCL "
-                    "communicator; waiting for the other ranks to report the same"
+                    "Rank %s of group %s has no RCCL communicator; waiting for the "
+                    "other ranks to report the same",
+                    self.rank,
+                    self.unique_name,
                 )
                 require_every_rank_failed(
                     torch.distributed.distributed_c10d._get_default_store(),
