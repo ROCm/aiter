@@ -357,8 +357,8 @@ def check_graph(replays=20):
 
 def graph_us(func, args, calls=100, replays=20):
     """Median us per call of ``func(*args)`` replayed from one CUDA graph of
-    ``calls`` calls. The chains are 2 to 15 launches each, which the
-    profiler-based ``run_perftest`` cannot split into iterations reliably."""
+    ``calls`` calls. Events time whole replays, so the 2 to 15 launches of a
+    chain do not have to be told apart."""
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):

@@ -52,7 +52,7 @@ from pathlib import Path
 
 import torch
 
-HARNESS_VERSION = 4
+HARNESS_VERSION = 5
 ROWS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 KS = (256, 512, 1024, 2048, 4096)
 DIAG_WIDTHS = (4096, 8192, 16384, 20000, 32768, 65536, 131072, 262144, 524288, 1048576)
@@ -225,15 +225,11 @@ def check(x, seq_lens, out, k) -> bool:
 
 
 def timer1(call, copies=16, iters=30, inner=3) -> list[float]:
+    from aiter.utility import cuda_graph
+
     runs = []
     for _ in range(inner):
-        for _ in range(20):
-            call()
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            for _ in range(copies):
-                call()
+        g = cuda_graph.capture(call, repeats=copies, warmups=20)
         for _ in range(10):
             g.replay()
         torch.cuda.synchronize()
