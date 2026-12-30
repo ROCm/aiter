@@ -794,6 +794,10 @@ def moe_gemm_a8w4(
             **layouts,
         )
     else:
+        # Above block_m 16, the next GEMM reads the columns that this one skips.
+        padded_yN = None
+        if block_m > 16 and N < padded_N and scatter_indx is None:
+            padded_yN = padded_N // reduction_n_matmul
         _moe_gemm_a8w4_triton[(grid,)](
             y,
             y.stride(0),
@@ -853,6 +857,7 @@ def moe_gemm_a8w4(
             stride_y_mx_m=stride_y_mx_m,
             stride_y_mx_n=stride_y_mx_n,
             HAS_MX_OUT=out_mx_quant,
+            padded_yN=padded_yN,
         )
 
     # MXFP8 emit path: scatter_indx is None and split_k==1, so we bypass
@@ -892,9 +897,6 @@ def moe_gemm_a8w4(
         residual=residual,
         indx_valid=group_valid,
     )
-    # Above block_m 16, the next GEMM reads the columns that this one skipped.
-    if block_m > 16 and N < padded_N and scatter_indx is None:
-        y_final[..., N // (2 if apply_swiglu else 1) :] = 0
     return y_final
 
 
