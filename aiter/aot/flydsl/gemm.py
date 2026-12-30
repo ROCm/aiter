@@ -31,6 +31,13 @@ are replayed at the smallest M they serve and bisected between the two ends
 where they request different kernels. Either way that also reaches the FlyDSL
 heuristic kernels the runtime falls back to below a shape's smallest tuned M.
 
+FP32-scale blockscale rows (``a8w8_blockscale[_bpreshuffle]_tuned_gemm``)
+name a kernel of ``ops/flydsl/gemm_tune/flydsl_gemm_a8w8_blockscale_common.py``:
+``flydsl_blockscale_8w_*`` (gfx950, kernelId 0/1, K % 256 == 0) or
+``flydsl_blockscale_8w_2x4lds_pf1_*`` (gfx942, kernelId 2/3, N % 16 == 0,
+K % 128 == 0, any M). Both write BF16 or FP16 output, and each row is replayed
+for both output dtypes.
+
 Rows are replayed for the arch their ``gfx`` column names (``cu_num`` for
 legacy rows); with ``GPU_ARCHS`` naming targets, only those archs. The
 runtime reads the tables the replay processes point it at: the ``--csv``
@@ -144,6 +151,7 @@ def _a8w8_bpreshuffle(job: dict) -> None:
         _empty(n, k, dtype=q_dtype),
         _empty(m, 1, dtype=dtypes.fp32),
         _empty(n, 1, dtype=dtypes.fp32),
+        _empty(n, dtype=dtypes.fp32) if job.get("bias") else None,
         dtype=_out_dtype(job["kernel_name"]),
     )
 
@@ -275,6 +283,9 @@ def _batched_a8w8_mxscale_bpreshuffle(job: dict) -> None:
 
 
 def _a16w16(job: dict) -> None:
+    """The BF16 GEMM at the row's M, with ``strided_a`` on an A whose rows lie
+    further apart than K, as a column slice of a wider tensor: the small-M
+    kernels read such an A in a variant of their own (:func:`_variants`)."""
     from aiter.tuned_gemm import gemm_a16w16
 
     m, n, k = job["m"], job["n"], job["k"]
@@ -282,8 +293,9 @@ def _a16w16(job: dict) -> None:
     weight = _empty(n, k, dtype=dtype)
     if _flag(job["bpreshuffle"]):
         weight.is_shuffled = True
+    a = _empty(m, 2 * k, dtype=dtype)[:, :k] if job.get("strided_a") else None
     gemm_a16w16(
-        _empty(m, k, dtype=dtype),
+        _empty(m, k, dtype=dtype) if a is None else a,
         weight,
         bias=_empty(n, dtype=dtype) if _flag(job["bias"]) else None,
         otype=otype,
@@ -316,6 +328,26 @@ def _a4w4_blockscale(job: dict) -> None:
         _empty(-(-m // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
         _empty(-(-n // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
         dtype=dtypes.bf16,
+    )
+
+
+def _a6w6(job: dict) -> None:
+    """MXFP6 codes and scales as quant_mxfp6_gemm packs them: flat uint8
+    buffers of 256-row tiles."""
+    from aiter.ops.gemm_op_a6w6 import gemm_a6w6, mxfp6_gemm_pack_size
+    from aiter.utility import dtypes
+
+    m, n, k = job["m"], job["n"], job["k"]
+    a, a_scale = mxfp6_gemm_pack_size(m, k)
+    b, b_scale = mxfp6_gemm_pack_size(n, k)
+    gemm_a6w6(
+        _empty(a, dtype=dtypes.u8),
+        _empty(b, dtype=dtypes.u8),
+        _empty(a_scale, dtype=dtypes.u8),
+        _empty(b_scale, dtype=dtypes.u8),
+        m,
+        n,
+        k,
     )
 
 
@@ -400,6 +432,13 @@ TABLES = (
         ("gfx", "cu_num", "N", "K"),
         _a4w4_mxscale_bpreshuffle,
         all_rows=True,
+    ),
+    Table(
+        "a6w6_blockscale_tuned_gemm",
+        "AITER_CONFIG_GEMM_A6W6",
+        ("gfx", "cu_num", "N", "K"),
+        _a6w6,
+        kernel_prefix="flydsl_a6w6_",
     ),
 )
 _TABLES = {table.name: table for table in TABLES}
@@ -534,15 +573,21 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
     128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), the output
     dtype of an FP32-scale blockscale GEMM, whose rows serve bf16 and fp16
-    alike and whose FlyDSL kernels specialize on it, and the fused output
-    quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
-    (one the table's own entry runs with FlyDSL) or not; any other row has
-    no variant. A 1x32 row of gfx950's unsplit 8-wave kernel also takes both
-    scales pre-shuffled (``scales_preshuffled``), another kernel of the row."""
+    alike and whose FlyDSL kernels specialize on it, the fused output
+    quant of a batched GEMM, and the fused bias of an INT8 bpreshuffle GEMM,
+    which its 4-wave kernel compiles as a variant of its own. The fused quant
+    runs FlyDSL at every row, ``flydsl`` (one the table's own entry runs with
+    FlyDSL) or not; any other row has no variant. A 1x32 row of gfx950's
+    unsplit 8-wave kernel also takes both scales pre-shuffled
+    (``scales_preshuffled``), another kernel of the row. A small-M BF16 row
+    of M > 1 also takes an A whose row stride is not K (``strided_a``), such
+    as a column slice, which its kernels read in another kernel of the row."""
     if table.caller is _batched_a8w8_mxscale_bpreshuffle:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
         return []
+    if table.caller is _a8w8_bpreshuffle and job["q_dtype_w"] == "torch.int8":
+        return [{}, {"bias": True}]
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
         rows, cols = _blocks(job["w_scale_block"], "128x128")
         variants = [{"x_block": 128 if cols == 128 else 32}]
@@ -551,7 +596,18 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
         return variants
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
+    if table.caller is _a16w16 and job["m"] > 1 and _small_m(job["kernel_name"]):
+        # The small-M kernels compile another kernel for an A whose row stride
+        # is not K, such as a column slice; one of them serves every such stride.
+        return [{}, {"strided_a": True}]
     return [{}]
+
+
+def _small_m(kernel_name: str) -> bool:
+    from aiter.ops.flydsl import gemm_kernels
+
+    params = gemm_kernels.get_flydsl_hgemm_kernel_params(kernel_name)
+    return params is not None and params["policy"] in gemm_kernels.SMALL_M_POLICIES
 
 
 def replays_row(table: Table, flydsl: bool) -> bool:
@@ -679,8 +735,10 @@ def describe(job: dict) -> str:
             "outdtype",
             "bias",
             "bpreshuffle",
+            # a small-M row of M > 1 replays a second job for an A whose row stride is not K: another kernel
+            "strided_a",
         )
-        if job.get(name) not in (None, "", "False")
+        if job.get(name) not in (None, "", "False", False)
     ]
     return f"{job['table']} {job['kernel_name']}  {shape} {' '.join(extra)}".rstrip()
 

@@ -33,7 +33,7 @@ Contract:
 Large batches (fp4 activations, from ``bigm_min_tokens`` global tokens; default: the
 batches the small-batch engine cannot hold, e.g. beyond 2048 local tokens on 256 CUs; 0
 disables) run the big-M kernel (chunked, SDMA, per-batch tuned configs from
-configs/mega_moe_tp_bigm_tuned.csv) behind the same ``forward``; it needs MORI built with
+configs/mega_moe_tp_bigm_tuned.csv) behind the same ``forward``; it needs MORI v1.2.5+ with
 SDMA (importable, or its install directory in ``AITER_MORI_PATH``). ``max_local_tokens`` must
 then cover the largest batch (e.g. 8192 for 32768 tokens on tp4); the small-batch engine
 holds the batches below the threshold. ``prepare()`` sets the big-M path up (a collective:

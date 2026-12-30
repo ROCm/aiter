@@ -210,18 +210,9 @@ def test_run_error_propagates_without_native_fallback(monkeypatch):
     assert plugin.last_decision().route == "provider"
 
 
-def test_enable_list_order_is_the_preference_order(monkeypatch):
-    """The enable order must beat alphabetical order, or it is not covered.
-
-    Both providers are asked. Selection compares reported measurements, and a
-    comparison needs every offer in hand -- there is no asking the first and
-    stopping, because whether a later provider reports a faster kernel is not
-    knowable without asking it. Neither of these reports anything, so the
-    enable order decides, which is what this test is about.
-    """
-
-    zebra = _Provider("zebra", _candidate("zebra", 200))
-    alpha = _Provider("alpha", _candidate("alpha", 100))
+def test_default_policy_uses_enable_order(monkeypatch):
+    zebra = _Provider("zebra", _measured("zebra", 200, 9.0, 10.0))
+    alpha = _Provider("alpha", _measured("alpha", 100, 1.0, 10.0))
     plugin.configure(enable=("zebra", "alpha"), source="test")
     monkeypatch.setattr(
         plugin,
@@ -230,8 +221,9 @@ def test_enable_list_order_is_the_preference_order(monkeypatch):
     )
 
     assert _route_add([])(2, 3) == 200
+    assert plugin.last_decision().reason == "selected"
     assert zebra.select_calls == 1
-    assert alpha.select_calls == 1
+    assert alpha.select_calls == 0
 
 
 def test_broken_and_incompatible_providers_are_isolated(monkeypatch):
@@ -341,8 +333,9 @@ def test_generation_bumps_on_change_but_not_on_an_identical_reload(monkeypatch):
     plugin.reload_config()
     assert plugin._config().generation == first, "identical snapshot must not bump"
 
-    plugin.configure(enable=("zebra",), source="test")
-    plugin.reload_config()
+    plugin.configure(
+        enable=("alpha",), source="framework", selection_policy="reported_latency"
+    )
     assert plugin._config().generation == first + 1
 
 
@@ -368,6 +361,11 @@ def test_configure_requires_a_source():
         plugin.configure(enable=["alpha"], source="   ")
     with pytest.raises(TypeError):
         plugin.configure(["alpha"], source="positional-is-rejected")  # type: ignore[misc]
+
+
+def test_configure_rejects_an_unknown_selection_policy():
+    with pytest.raises(ValueError, match="unknown selection_policy"):
+        plugin.configure(enable=("alpha",), source="test", selection_policy="automatic")
 
 
 class _OpaqueDefault:
@@ -890,6 +888,7 @@ def test_status_reports_the_stack_and_what_is_routable(monkeypatch):
 
     assert status["config_source"] == "configure:vllm 2026.11"
     assert status["enabled"] == ("aklr",)
+    assert status["selection_policy"] == "ordered"
     assert status["routed_ops"]["test.add"] == {
         "version": 1,
         "eligible": ("aklr",),
@@ -1758,10 +1757,7 @@ def test_the_kill_switch_hides_a_decision_taken_before_it(monkeypatch):
 # ---------------------------------------------------------------------------
 # Measured selection (RFC #7240 Change 1)
 #
-# Eligibility is still the enable list. What a report can do is decide which of
-# the already-enabled providers serves a call -- and only a report carrying all
-# four comparison fields, because a latency without a baseline says a kernel
-# took some microseconds and leaves open what it beat.
+# Comparison is opt-in; eligibility remains the framework's enable list.
 # ---------------------------------------------------------------------------
 
 
@@ -1783,7 +1779,10 @@ def _measured(provider: str, result: int, latency: float, baseline: float):
 
 def _enable(monkeypatch, *providers, exclude=()):
     plugin.configure(
-        enable=tuple(p.name for p in providers), source="test", exclude=exclude
+        enable=tuple(p.name for p in providers),
+        source="test",
+        exclude=exclude,
+        selection_policy="reported_latency",
     )
     monkeypatch.setattr(
         plugin,
@@ -2235,7 +2234,10 @@ def test_excluding_the_fastest_hands_the_call_to_the_next_comparable(monkeypatch
     _installed(monkeypatch, fast, slower)
 
     plugin.configure(
-        enable=("fast", "slower"), source="test", exclude=("fast:test.add",)
+        enable=("fast", "slower"),
+        source="test",
+        exclude=("fast:test.add",),
+        selection_policy="reported_latency",
     )
     assert _route_add([])(2, 3) == 2
     assert plugin.last_decision().provider == "slower"
@@ -2260,7 +2262,11 @@ def test_one_provider_raising_does_not_disturb_the_comparison(monkeypatch):
         "_entry_points",
         lambda: (_EntryPoint("x", Exploding()), _EntryPoint("g", good)),
     )
-    plugin.configure(enable=("exploding", "good"), source="test")
+    plugin.configure(
+        enable=("exploding", "good"),
+        source="test",
+        selection_policy="reported_latency",
+    )
 
     assert _route_add([])(2, 3) == 7
     assert plugin.last_decision().reason == plugin.PROVIDER_FASTER
