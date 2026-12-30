@@ -19,6 +19,22 @@ from .common import (
 _K_OUTER_MAX_TILES = 4
 
 
+def uses_k_outer(alg, block_m, weight_quant_type, K, N, down_n_split) -> bool:
+    """A 16-row block-scale Down with a long K whose workgroup owns at most
+    _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and holds
+    the activations and weights of one 128-wide K block at a time (otherwise every
+    weight of a 64-column tile is loaded ahead of its MFMAs and the activations of
+    the whole K stay in registers)."""
+    return (
+        alg == "prefill_1x4"
+        and block_m == 16
+        and weight_quant_type == "per_1x128"
+        and K > 512
+        and K % 512 == 0
+        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+    )
+
+
 def compile_moe_gemm2(
     *,
     N,
@@ -44,8 +60,16 @@ def compile_moe_gemm2(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    K_VALID=None,
 ):
-    TILE_K = 64
+    # K is the row length of the input and weight; split-K and batch1 stop at
+    # K_VALID, skipping a padded intermediate tail.
+    if K_VALID is None:
+        K_VALID = K
+    if K_VALID != K and alg not in ("splitk", "batch1"):
+        raise ValueError("K_VALID < K needs the split-K or batch1 kernels")
+    # A BF16 MFMA K block is 32 wide, so BF16 split-K and batch1 can step by 32.
+    TILE_K = 32 if weight_dtype == "bf16" and (K % 64 != 0 or K_VALID % 64 != 0) else 64
     act_quant_type, swiglu_limit = validate_gemm_options(
         weight_dtype,
         weight_quant_type,
@@ -56,7 +80,7 @@ def compile_moe_gemm2(
         swiglu_limit,
     )
     if alg == "batch1":
-        assert K % TILE_K == 0, "batch1 Down requires K divisible by 64"
+        assert K % TILE_K == 0, f"batch1 Down requires K divisible by {TILE_K}"
     # The sorted algorithms bound the rows in moe_sorting.
     assert not has_num_local_tokens or alg == "batch1"
     if alg == "prefill_1x4":
@@ -164,22 +188,12 @@ def compile_moe_gemm2(
     elif weight_dtype == "fp8":
         weight_dtype = fx.Float8E4M3FNUZ
 
-    # A 16-row block-scale Down with a long K whose workgroup owns at most
-    # _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and
-    # holds the activations and weights of one 128-wide K block at a time
-    # (otherwise every weight of a 64-column tile is loaded ahead of its MFMAs
-    # and the activations of the whole K stay in registers).
-    k_outer = (
-        alg == "prefill_1x4"
-        and BLOCK_TILE_SIZE_M == 16
-        and weight_quant_type == "per_1x128"
-        and K > 512
-        and K % 512 == 0
-        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+    k_outer = uses_k_outer(
+        alg, BLOCK_TILE_SIZE_M, weight_quant_type, K, N, down_n_split
     )
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(
-        K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK
+        K, weight_dtype, BLOCK_TILE_SIZE_M, TOPK, K_VALID
     )
 
     def _apply_down_scale(c_frag, tid, expert_id, blk_n, p_w_scale):

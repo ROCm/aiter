@@ -2,6 +2,13 @@ import triton
 
 
 def _probe_arch():
+    from aiter.jit.utils.build_targets import aot_replay_arch
+
+    # An AOT replay process answers its GPU_ARCHS arch and starts no driver:
+    # triton's would initialize HIP to ask a device.
+    replay_arch = aot_replay_arch()
+    if replay_arch is not None:
+        return replay_arch
     try:
         return triton.runtime.driver.active.get_current_target().arch
     except RuntimeError:
@@ -39,7 +46,7 @@ def is_sw_emulated_fp4_avail():
     # No native FP4 instructions: Triton lowers tl.dot_scaled by upcasting the
     # operands to bf16. Only the Triton backend runs here, and each FP4 entry
     # point opts in separately once it has configs and a passing test.
-    return get_arch() in ("gfx1101", "gfx1150", "gfx1151")
+    return get_arch() in ("gfx1100", "gfx1101", "gfx1150", "gfx1151")
 
 
 def is_any_fp4_avail():

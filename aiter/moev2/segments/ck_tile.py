@@ -42,15 +42,15 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from ..shapes import get_inter_dim
-from .base import Cap, DefaultKernels, Params, RowRejection
+from .base import FIXED_SWIGLU, Cap, DefaultKernels, Params, RowRejection, with_clamps
 from .defaults import default_ksplit, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
-    _flydsl_mxfp4_layout_is_compatible,
+    _fp8_gate_up_unsupported,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
-from .mxfp4 import A16W4_ARCHS, a16w4, mxfp4, mxfp8, swiglu_bias
+from .mxfp4 import A16W4_ARCHS, a16w4, flydsl_mxfp4_runs, mxfp4, mxfp8, swiglu_bias
 from .stage import Stage1, Stage2
 
 
@@ -223,7 +223,10 @@ def cktile_moe_stage1(
                 raise ValueError(
                     "topk_ids are required for CK-Tile split-k bias handling"
                 )
-            expert_ids = topk_ids.view(-1) if topk_ids is not None else None
+            # A column step flattens to a strided view, and the kernels read packed ids.
+            expert_ids = (
+                topk_ids.contiguous().view(-1) if topk_ids is not None else None
+            )
             if bias1 is not None and activation == ActivationType.Silu:
                 aiter.silu_and_mul_bias(out, valid_out, expert_ids, bias1)
             elif bias1 is not None and activation == ActivationType.Swiglu:
@@ -420,20 +423,25 @@ def flydsl_mxfp4(p) -> bool:
     (bf16 activations: `_is_a16w4`). Legacy also tests it with a tuned row whose kernels
     are neither FlyDSL nor Opus."""
     return flydsl_a16w4(p) or (
-        p.out_dtype in (dtypes.bf16, dtypes.fp16)
-        and p.quant_type == QuantType.per_1x32
+        flydsl_mxfp4_runs(p)
         and (
             p.activation.activation in (ActivationType.Swiglu, ActivationType.Situv2)
             or overrides.flydsl_force()
         )
-        and p.act_in.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and p.w1.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and _flydsl_mxfp4_layout_is_compatible(
-            p.act_in.dtype, p.gate_mode, p.layout.gate_up_interleave
-        )
-        and p.any_shuffled
-        and p.layout.g1u1
-        and "doweight_stage1" not in p.features
+    )
+
+
+def fp8_gate_up_unsupported(p) -> bool:
+    """fp8 activations on gfx950 with a gate/up layout FlyDSL's fp8 stage 1 does not
+    read (`_fp8_gate_up_unsupported`): legacy raises for them where its heuristic
+    would reach CK, so CK-Tile lists and runs nothing for them."""
+    return _fp8_gate_up_unsupported(
+        p.arch,
+        p.quant_type,
+        p.act_in.dtype,
+        p.w1.dtype,
+        p.gate_mode,
+        p.layout.gate_up_interleave,
     )
 
 
@@ -645,7 +653,7 @@ class CktileGemm1(Stage1):
 
     @property
     def capabilities(self):
-        return cktile_caps()
+        return with_clamps(cktile_caps(), FIXED_SWIGLU)
 
     def stage1_args(self, run, activation):
         if run.stage1_func is not cktile_moe_stage1:
@@ -656,11 +664,6 @@ class CktileGemm1(Stage1):
             and run.metadata.has_bias
         ):
             args["topk_ids"] = run.values["sorted"].topk_ids
-        if activation.silu_limit is not None:
-            raise NotImplementedError(
-                f"CK-Tile MoE stage1 cannot apply swiglu_limit={run.c['swiglu_limit']!r}; "
-                "the selected kernel has no clamp."
-            )
         return args
 
     def owns(self, kernel) -> bool:
@@ -671,6 +674,8 @@ class CktileGemm1(Stage1):
         )
 
     def declines_row(self, p, row):
+        if fp8_gate_up_unsupported(p):
+            return "fp8 activations with separated gate/up (legacy raises)"
         kn2 = str(row.get("kernelName2", "") or "").strip()
         if kn2.startswith("flydsl_"):
             # The tuned FlyDSL branch runs CK stage 1 under the alias name.
@@ -843,7 +848,7 @@ class CktileGemm2(Stage2):
             if stage1 is None:
                 return ()
             return (Params(kernel=kernel_names.CKTILE_ALIAS, block_m=stage1.block_m),)
-        if not _tuned_a8w4(p):
+        if not _tuned_a8w4(p) or fp8_gate_up_unsupported(p):
             return ()
         names = (
             (f"cktile_a8w4_bm{block_m}", block_m) for block_m in CKTILE_A8W4_BLOCK_MS

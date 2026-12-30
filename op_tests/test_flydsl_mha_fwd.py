@@ -1384,7 +1384,7 @@ def check_dense_routing():
             aiter.mha_fwd(q, k, v, 0.0, 1.0, False, -1, -1, 0, True, False)
             lse = torch.empty(2, 6, 129, device=q.device)
             aiter.mha_bwd(q, q, k, v, q, lse, 0.0, 1.0, False, -1, -1, True)
-            flydsl = available and arch == "gfx950"
+            flydsl = available and arch in ("gfx950", "gfx942")
             assert (fwd.called, bwd.called) == (flydsl, flydsl)
             assert (ck_fwd.called, ck_bwd.called) == (not flydsl, not flydsl)
 
