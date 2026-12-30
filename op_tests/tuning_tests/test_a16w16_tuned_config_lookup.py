@@ -521,37 +521,31 @@ class TestSkinnySmallMRowOperandLayout(unittest.TestCase):
             tuned._gemm_a16w16(A, B, **kwargs)
         return calls
 
-    def test_operands_solution_3_cannot_read_take_torch(self):
+    def _operand_cases(self, N, K):
         M = self.M
         bf16 = torch.bfloat16
+        A = torch.zeros(M, K, dtype=bf16)
+        W = torch.zeros(N, K, dtype=bf16)
+
+        def offset(rows, cols, elems):
+            return torch.zeros(rows * cols + elems, dtype=bf16)[elems:].view(rows, cols)
+
+        yield "contiguous", A, W, "skinny"
+        yield "W storage offset 16 bytes", A, offset(N, K, 8), "skinny"
+        yield "W padded rows", A, torch.zeros(N, K + 1, dtype=bf16)[:, :K], "torch"
+        yield "W storage offset 2 bytes", A, offset(N, K, 1), "torch"
+        yield "A storage offset 2 bytes", offset(M, K, 1), W, "torch"
+        yield "A padded rows", torch.zeros(M, K + 8, dtype=bf16)[:, :K], W, "torch"
+        yield "A transposed", A.t().contiguous().t(), W, "torch"
+        yield "fp16", A.half(), W.half(), "torch"
+        yield "M = 17", torch.zeros(17, K, dtype=bf16), W, "torch"
+        yield "W with half the K", A, torch.zeros(N, K // 2, dtype=bf16), "torch"
+        other = torch.zeros(N, K, dtype=bf16, device="meta")
+        yield "W on another device", A, other, "torch"
+
+    def test_operands_solution_3_cannot_read_take_torch(self):
         for shape in tuned.SKINNY_SMALL_M_NK:
-            N, K = shape
-            A = torch.zeros(M, K, dtype=bf16)
-            W = torch.zeros(N, K, dtype=bf16)
-
-            def offset(rows, cols, elems):
-                return torch.zeros(rows * cols + elems, dtype=bf16)[elems:].view(
-                    rows, cols
-                )
-
-            cases = {
-                "contiguous": (A, W, "skinny"),
-                "W storage offset 16 bytes": (A, offset(N, K, 8), "skinny"),
-                "W padded rows": (A, torch.zeros(N, K + 1, dtype=bf16)[:, :K], "torch"),
-                "W storage offset 2 bytes": (A, offset(N, K, 1), "torch"),
-                "A storage offset 2 bytes": (offset(M, K, 1), W, "torch"),
-                "A padded rows": (torch.zeros(M, K + 8, dtype=bf16)[:, :K], W, "torch"),
-                "A transposed": (A.t().contiguous().t(), W, "torch"),
-                "fp16": (A.half(), W.half(), "torch"),
-                "M = 17": (torch.zeros(17, K, dtype=bf16), W, "torch"),
-                "W with half the K": (A, torch.zeros(N, K // 2, dtype=bf16), "torch"),
-                "W on another device": (
-                    A,
-                    torch.zeros(N, K, dtype=bf16, device="meta"),
-                    "torch",
-                ),
-            }
-            for name, (a, b, expected) in cases.items():
+            for name, a, b, expected in self._operand_cases(*shape):
                 with self.subTest(shape=shape, case=name):
                     self.assertEqual(self._backend_for(shape, a, b), [expected])
 

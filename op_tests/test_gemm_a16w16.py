@@ -19,6 +19,7 @@ from aiter.ops.gemm_op_a16w16 import _SEMA_SHAPE, get_semaphore_workspace
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, perftest
 from aiter.tuned_gemm import (
+    SKINNY_SMALL_M_NK,
     get_GEMM_A16W16_config,
     hipb_gemm,
     skinny_gemm,
@@ -517,6 +518,52 @@ def check_graph(dtype, m, n, k, otype):
     ), f"another graph in the pool wrote into the splitK counter at {(m, n, k)}"
 
 
+def _skinny_small_m_rejects(what, w, x, out=None):
+    if out is None:
+        out = torch.empty(x.shape[0], w.shape[0], dtype=x.dtype, device="cuda")
+    try:
+        aiter.skinny_small_m_bf16(w, x, out)
+    except RuntimeError:
+        return
+    raise AssertionError(f"W {tuple(w.shape)}: accepted {what}")
+
+
+def test_skinny_small_m():
+    """skinny solution 3 (gfx942): the bits of F.linear for each of its shapes at
+    M 1-16, and an error for every operand it cannot read."""
+    if get_gfx() != "gfx942":
+        aiter.logger.warning("skinny solution 3 needs gfx942, skipping")
+        return
+
+    def rand(*shape, dtype=dtypes.bf16):
+        return torch.randn(*shape, dtype=dtype, device="cuda")
+
+    rejects = _skinny_small_m_rejects
+    for n, k in SKINNY_SMALL_M_NK:
+        w, x = rand(n, k), rand(16, k)
+        w[: n // 2, ::3] = -0.0
+        x[1] = -0.0
+        x[2, ::2] = 1e-39  # subnormal
+        for m in range(1, 17):
+            out, ref = skinny_gemm(x[:m], w, 3), F.linear(x[:m], w)
+            diff = int((out.view(torch.int16) != ref.view(torch.int16)).sum())
+            assert diff == 0, f"M={m} N={n} K={k}: {diff} values differ from F.linear"
+
+        x = x[:4]
+        rejects("M = 17", w, rand(17, k))
+        rejects("one more row of W", rand(n + 1, k), x)
+        rejects("half of K", w[:, : k // 2].contiguous(), x[:, : k // 2].contiguous())
+        rejects("fp16", w.half(), x.half())
+        rejects("fp32 out", w, x, rand(4, n, dtype=dtypes.fp32))
+        rejects("W with padded rows", rand(n, k + 8)[:, :k], x)
+        rejects("x with padded rows", w, rand(4, k + 8)[:, :k])
+        rejects("out with padded rows", w, x, rand(4, n + 8)[:, :n])
+        rejects("W off 16 bytes", rand(n * k + 1)[1:].view(n, k), x)
+        rejects("x off 16 bytes", w, rand(4 * k + 1)[1:].view(4, k))
+        rejects("x on the CPU", w, x.cpu())
+        aiter.logger.info("skinny solution 3 N=%d K=%d: passed", n, k)
+
+
 def _tuned_rows_per_libtype(libtypes):
     """One tuned (M, N, K, bias, otype) per libtype for this GPU, unshuffled B."""
     df = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE)
@@ -831,16 +878,17 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
-    default=["normal", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "skinny_small_m"],
+    default=["normal", "asm_4g", "skinny_small_m"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal asm_4g skinny_small_m    # default
           or -t skinny
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
-                          # an allocation with a 1-row last tile""",
+                          # an allocation with a 1-row last tile
+          or -t skinny_small_m    # skinny solution 3 (gfx942)""",
 )
 parser.add_argument(
     "-d",
@@ -935,6 +983,8 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "skinny_small_m":
+        test_skinny_small_m()
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)
