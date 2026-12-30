@@ -134,8 +134,9 @@ def flydsl_applies_swiglu(p) -> bool:
 
 def _decode_cannot_run(shape) -> bool:
     """The decode and batch-1 kernels run up to 256 tokens, with `model_dim` a multiple
-    of 256 and `inter_dim` of 64, as their split-K and batch-1 kernels assert."""
-    return shape.m > 256 or shape.model_dim % 256 or shape.inter_dim % 64
+    of 256, as their split-K and batch-1 kernels assert. `Config.unsupported_reason`
+    checks `inter_dim`, whose step depends on the weights."""
+    return shape.m > 256 or shape.model_dim % 256
 
 
 def _default_config(p, prefill=False):
@@ -170,7 +171,8 @@ def _default_config(p, prefill=False):
 def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     """What of the call a FlyDSL whole-graph row cannot run, as `fused_moe.get_2stage_cfgs`
     discards it (None: nothing). The gfx942 backend (`gfx942_impl`) also runs
-    num_local_tokens and doweight_stage1, and GELU on a row keyed on it (`gelu_row`)."""
+    num_local_tokens and doweight_stage1, GELU on a row keyed on it (`gelu_row`), and an
+    intermediate_pad where its config can (`_intermediate_pad_reason`)."""
     if not p.fully_shuffled:
         return "both w1 and w2 must be marked is_shuffled=True"
     if "bias1" in p.features or "bias2" in p.features:
@@ -185,7 +187,7 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
         return "prequantized activations"
     if "num_local_tokens" in p.features and not gfx942_impl:
         return "num_local_tokens"
-    if p.layout.hidden_pad or p.layout.intermediate_pad:
+    if p.layout.hidden_pad or (p.layout.intermediate_pad and not gfx942_impl):
         return "hidden/intermediate padding"
     if p.gate_mode is not GateMode.SEPARATED:
         return f"gate mode {p.gate_mode.value!r}"
@@ -195,6 +197,21 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     ):
         return f"activation {p.activation.activation}"
     return None
+
+
+def _intermediate_pad_reason(p, config_string):
+    """Why gfx942 config `config_string` cannot run the call's intermediate_pad, or
+    None."""
+    if not p.layout.intermediate_pad:
+        return None
+    from aiter.ops.flydsl.fused_moe_gfx942 import intermediate_pad_reason
+
+    return intermediate_pad_reason(
+        config_string,
+        p.shape.inter_dim,
+        p.layout.intermediate_pad,
+        p.quant_type == QuantType.No and p.w1.dtype == dtypes.bf16,
+    )
 
 
 def gfx942_blockscale(p, row, logs, found):
@@ -300,10 +317,11 @@ class WholeGraph(Segment):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
-    def check_row(self, p, row, kernel_name1="", fallback=None, exact=False):
+    def check_row(self, p, row, kernel_name1="", fallback=None, exact=False, keys=None):
         """As `Segment.check_row`; `fallback` is the CK pair a rejected gfx942
         block-scale row runs instead (`gfx942_blockscale`), for the warning; `exact`:
-        the row is keyed on the call's activation (a GELU row runs only then)."""
+        the row is keyed on the call's activation (a GELU row runs only then); `keys`:
+        the keys the warning names (by default `p.log_keys()`)."""
         if kernel_name1.startswith("impl__flydsl_"):
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
             unsupported = _flydsl_unsupported(
@@ -313,6 +331,10 @@ class WholeGraph(Segment):
                 and p.activation.activation == ActivationType.Gelu
                 and exact,
             )
+            if unsupported is None and gfx942_impl:
+                unsupported = _intermediate_pad_reason(
+                    p, kernel_name1.removeprefix("impl__flydsl_gfx942__")
+                )
             if unsupported is not None:
                 using = (
                     "default heuristics"
@@ -321,7 +343,7 @@ class WholeGraph(Segment):
                 )
                 return RowRejection(
                     f"[fused_moe] discarding FlyDSL whole-graph config for "
-                    f"{p.log_keys()}: unsupported {unsupported}; using {using}"
+                    f"{keys or p.log_keys()}: unsupported {unsupported}; using {using}"
                 )
         if p.is_ep:
             return RowRejection(None)
@@ -335,7 +357,8 @@ class WholeGraph(Segment):
         per-token, per-tensor or per-1x128; Silu, Swiglu or Gelu; the config valid for
         the call's quant type (per-1x128 Swiglu only on the prefill pipeline); the
         decode configs up to 256 tokens, with `model_dim` a multiple of 256 and
-        `inter_dim` of 64, as their split-K and batch-1 kernels assert. None where
+        `inter_dim` of 64 (32 for bf16 weights), as their split-K and batch-1 kernels
+        assert; the call's intermediate_pad where the config runs it. None where
         dispatch discards a gfx942 row (`check_row`, the row keyed on the call's
         activation as a tuned one is), or EP."""
         if (
@@ -366,6 +389,7 @@ class WholeGraph(Segment):
             inter_dim=s.inter_dim,
             topk=s.topk,
             quant_type="no" if bf16 else "",
+            intermediate_pad=p.layout.intermediate_pad,
         )
         problems = [probe]
         if fp8:

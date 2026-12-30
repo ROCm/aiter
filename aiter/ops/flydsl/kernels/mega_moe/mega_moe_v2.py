@@ -57,10 +57,10 @@ class MegaMoEV2:
     # fmt: off
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
-        max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", situ_beta: float = 1.0,
-        situ_linear_beta: float = 1.0, large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None,
-        combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
+        max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", situ_beta: float | None = None,
+        situ_linear_beta: float | None = None, large_m_state_slots: int = 1,
+        small_m_mtprs: tuple[int, ...] | None = None, combine_wire: str = "auto", device: int | None = None,
+        post_gemm2_rmsnorm: bool = False, post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
         m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = ()):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
@@ -74,6 +74,8 @@ class MegaMoEV2:
         ``[gate; up]`` rows). The small-input route reads "interleaved" only: with "separated" the large-input kernel
         takes every call. ``w1_scale`` is always
         ``shuffle_scale_a16w4(..., gate_up=True)``; see ``_check_w1_tags``.
+
+        ``act="situv2"`` requires the checkpoint's ``situ_beta`` and ``situ_linear_beta`` (Kimi-K3 / K3.1: 4 and 25).
 
         ``m31_full_a4w4`` opts M3.1 EP8 into MXFP4 for both routed GEMMs,
         including the intermediate activation. The shared expert stays MXFP8.
@@ -123,10 +125,16 @@ class MegaMoEV2:
             raise ValueError("large_m_state_slots must be positive")
         self.swiglu_limit = float(swiglu_limit)
         self.act = act
-        self.situ_beta = float(situ_beta)
-        self.situ_linear_beta = float(situ_linear_beta)
         if self.act not in ("silu", "situv2", "swigluoai"):
             raise ValueError(f"MegaMoEV2 act must be 'silu', 'situv2' or 'swigluoai', got {self.act!r}")
+        if self.act == "situv2" and (situ_beta is None or situ_linear_beta is None):
+            raise ValueError(
+                f"act='situv2' requires the checkpoint's situ_beta and situ_linear_beta, got {situ_beta} and "
+                f"{situ_linear_beta}"
+            )
+        # The other activations do not read the betas: 1.0 is a placeholder.
+        self.situ_beta = 1.0 if situ_beta is None else float(situ_beta)
+        self.situ_linear_beta = 1.0 if situ_linear_beta is None else float(situ_linear_beta)
         if self.act == "situv2" and (self.situ_beta <= 0.0 or self.situ_linear_beta <= 0.0):
             raise ValueError("situv2 requires positive situ_beta / situ_linear_beta")
         if self.swiglu_limit < 0:

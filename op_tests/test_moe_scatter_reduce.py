@@ -250,3 +250,29 @@ def test_stage2_scratch_never_shares_live_memory(monkeypatch):
     with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
         fm._stage2_scratch("target", (64, 64), torch.uint8, dev).fill_(1)
     assert not fm._STAGE2_SCRATCH
+
+
+def test_stage2_scratch_releases_old_storage_before_growth(monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.overrides import TorchFunctionMode
+
+    import aiter.moev2.segments.flydsl as fm
+
+    monkeypatch.setattr(fm, "_STAGE2_SCRATCH", {})
+    dev = torch.device("cuda", torch.cuda.current_device())
+    small = fm._stage2_scratch("target", (64, 64), torch.uint8, dev)
+    storage = StorageWeakRef(small.untyped_storage())
+    del small
+    assert not storage.expired()
+
+    released = []
+
+    class ObserveAlloc(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.empty:
+                released.append(storage.expired())
+            return func(*args, **(kwargs or {}))
+
+    with ObserveAlloc():
+        fm._stage2_scratch("target", (128, 64), torch.uint8, dev)
+    assert released == [True]

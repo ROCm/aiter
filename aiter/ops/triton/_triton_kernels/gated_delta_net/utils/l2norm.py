@@ -19,6 +19,8 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.gated_delta_rule_utils imp
     autotune_cache_kwargs,
     input_guard,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
 
 # Backward-pass autotune config space. Forward kernels deliberately do not
@@ -139,6 +141,18 @@ def l2norm_fwd_kernel(
         tl.store(Rstd + row1d, rstd, mask=row1d < T)
 
 
+# The same kernel, compiled once for every row count. The one above specializes T,
+# so the first row count of a new class (T % 16 == 0, T == 1, other) compiles while
+# a server runs. l2norm_fwd uses this one on gfx942 and gfx950 for 16-bit data at
+# D 64 and 128, where specializing on T % 16 == 0 changes no code. Elsewhere it can
+# shorten the code, so T stays specialized there.
+l2norm_fwd_kernel_any_t = triton.jit(
+    l2norm_fwd_kernel.fn,
+    do_not_specialize=["T"],
+    repr=make_kernel_repr("l2norm_fwd_kernel_any_t", ["D", "BD", "BT", "STORE_RSTD"]),
+)
+
+
 @triton.autotune(
     configs=autotune_configs(
         "GATED_DELTA_RULE",
@@ -253,7 +267,13 @@ def l2norm_fwd(
 
     if D <= 512:
         BT = _L2NORM_FWD_BT
-        l2norm_fwd_kernel[(triton.cdiv(T, BT),)](
+        any_t = (
+            D in (64, 128)
+            and x.element_size() == y.element_size() == 2
+            and get_arch() in ("gfx942", "gfx950")
+        )
+        kernel = l2norm_fwd_kernel_any_t if any_t else l2norm_fwd_kernel
+        kernel[(triton.cdiv(T, BT),)](
             x,
             y,
             rstd,
