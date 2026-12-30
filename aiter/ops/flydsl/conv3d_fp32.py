@@ -56,10 +56,14 @@ def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
     # For RGB, a block shares a spatial strip across output channels.
     if c == 3 and ow % 16 == 0 and co % 2 == 0:
         return (16, 2, 64, 1, single), 1
-    # A wider strip reuses the unrolled OIDHW filter at stride one.
+    # A wider strip reuses the OIDHW filter at stride one.
     # For channels-last filters or stride two, reduce across a full wave.
     if single and c % 32 == 0 and co % 64 == 0 and ow % 16 == 0:
         if sw == 1 and not weight_last:
+            # On gfx1150, each wave reuses one OIDHW filter row across
+            # 32 pixels. Two waves cover adjacent strips per channel tile.
+            if arch == "gfx1150" and ow % 32 == 0:
+                return (32, 4, 256, 64, False), 32
             return (16, 4, 64, 32, True), 16
         # Keep the smaller tile on both gfx1150 CU counts for narrow
         # downsampling with channels-last filters.
