@@ -1387,7 +1387,8 @@ def test_launches_go_to_the_tensors_gpu(monkeypatch):
     all tensors on cuda:1. FlyDSL prints a failed launch and does not raise, so the
     outputs have to show where the kernel ran."""
     _require_gfx()
-    _require_gfx1250_b0()
+    if is_gfx1250_a0():
+        _skip("an A0 runs no query of several qo tiles")
     if torch.cuda.device_count() < 2:
         _skip("requires two GPUs")
 
@@ -1407,9 +1408,11 @@ def test_launches_go_to_the_tensors_gpu(monkeypatch):
         launcher = getattr(flydsl_mla, name)
         monkeypatch.setattr(flydsl_mla, name, from_gpu0(name, launcher))
     with torch.cuda.device(1):
-        for dtype in DTYPES:
-            _test_ps1(2, 1200, 64, 4, 3, 1, "unit", dtype=dtype)
-        _test_ps64(2, 1200, 2, 3, 1, "unit")
+        # Each with a KV length of its own: what another one left in the memory of its
+        # outputs is then not the right answer.
+        for dtype, ctx_len in zip(DTYPES, (1200, 1100)):
+            _test_ps1(2, ctx_len, 64, 4, 3, 1, "unit", dtype=dtype)
+        _test_ps64(2, 1000, 2, 3, 1, "unit")
     assert called == set(flydsl_mla.__all__)
 
 

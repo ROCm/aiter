@@ -103,7 +103,7 @@ def test_a0_opt_in_opens_the_asm_gate_only(monkeypatch, agents, is_a0, allowed):
     if allowed or not is_a0:
         guard.require_gfx1250_asm("some_asm_op")
     else:
-        with pytest.raises(RuntimeError, match="a visible device is an MI450 A0"):
+        with pytest.raises(RuntimeError, match="a GPU of this node is an MI450 A0"):
             guard.require_gfx1250_asm("some_asm_op")
 
 

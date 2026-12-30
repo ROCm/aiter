@@ -6,6 +6,7 @@ import functools
 import inspect
 import itertools
 import sys
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -458,6 +459,18 @@ def test_flydsl_ps1_refuses_a_tensor_off_the_query_device(
     assert not launched
 
 
+@pytest.mark.parametrize("name", ["q_scale", "kv_scale"])
+def test_flydsl_ps1_refuses_a_scale_that_is_not_fp32(monkeypatch, name):
+    # The kernel reads four bytes at its address, whatever the tensor holds.
+    run, launched, _ = _ps1_launcher(monkeypatch, 64, 2, dtype="fp8")
+    for scale in (None, torch.ones(1, dtype=torch.bfloat16, device="cpu")):
+        with pytest.raises(ValueError, match=f"^{name}: expected .*float32"):
+            run(causal=False, **{name: scale})
+    assert not launched
+    run(causal=False)
+    assert launched
+
+
 @pytest.mark.parametrize(
     "name,count",
     [("flydsl_mla_pagesize64_fp8_fp8", 10), ("flydsl_mla_decode_reduce", 3)],
@@ -764,6 +777,27 @@ class _PlanCaptured(Exception):
     pass
 
 
+def _decode_fwd(n, msq, **call_kw):
+    """mla_decode_fwd on one FP8 request with a persistent plan."""
+    fp8, dim = torch.float8_e4m3fn, KV_LORA_RANK + QK_ROPE
+    i32 = torch.int32
+    aiter.mla.mla_decode_fwd(
+        torch.zeros(msq, n, dim).to(fp8),
+        torch.zeros(4, 1, 1, dim).to(fp8),
+        torch.empty(msq, n, KV_LORA_RANK, dtype=torch.bfloat16),
+        torch.tensor([0, msq], dtype=i32),
+        torch.tensor([0, 4], dtype=i32),
+        torch.arange(4, dtype=i32),
+        torch.ones(1, dtype=i32),
+        msq,
+        num_kv_splits=1,
+        work_meta_data=torch.zeros(1, dtype=i32),
+        q_scale=torch.ones(1),
+        kv_scale=torch.ones(1),
+        **call_kw,
+    )
+
+
 def _launch_plan_call(monkeypatch, n, msq, **call_kw):
     """The head-plan inputs mla_decode_fwd uses, captured before any launch."""
     seen = {}
@@ -774,24 +808,8 @@ def _launch_plan_call(monkeypatch, n, msq, **call_kw):
         raise _PlanCaptured
 
     monkeypatch.setattr(aiter.mla, "_mla_decode_launch_plan", capture)
-    fp8, dim = torch.float8_e4m3fn, KV_LORA_RANK + QK_ROPE
-    i32 = torch.int32
     with pytest.raises(_PlanCaptured):
-        aiter.mla.mla_decode_fwd(
-            torch.zeros(msq, n, dim).to(fp8),
-            torch.zeros(4, 1, 1, dim).to(fp8),
-            torch.empty(msq, n, KV_LORA_RANK, dtype=torch.bfloat16),
-            torch.tensor([0, msq], dtype=i32),
-            torch.tensor([0, 4], dtype=i32),
-            torch.arange(4, dtype=i32),
-            torch.ones(1, dtype=i32),
-            msq,
-            num_kv_splits=1,
-            work_meta_data=torch.zeros(1, dtype=i32),
-            q_scale=torch.ones(1),
-            kv_scale=torch.ones(1),
-            **call_kw,
-        )
+        _decode_fwd(n, msq, **call_kw)
     return seen
 
 
@@ -826,6 +844,53 @@ def test_cp_world_size_matches_launch(monkeypatch):
     # Without round-robin, CP takes persistent gfx1250 stage 1, which has no kernel.
     s = get_mla_decode_shape_support(64, 1, fp8, fp8, cp_world_size=4, **flags)
     assert s.supported is False, s.reasons
+
+
+@pytest.mark.parametrize(
+    "heads,fast_mode,refused",
+    [
+        (32, False, True),
+        (64, False, True),
+        (96, False, True),
+        # Not folded.
+        (16, False, False),
+        (128, False, False),
+        (64, True, False),
+        (96, True, False),
+    ],
+)
+def test_decode_fwd_refuses_a_folded_ps1_plan(
+    monkeypatch, gfx1250_b0, heads, fast_mode, refused
+):
+    # Its batches are 16-head parts of a request. A PS1 kernel takes each for a request
+    # of its own and reads and writes past the last one.
+    from aiter.ops.flydsl import mla_kernels
+
+    monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
+    plan = _mla_decode_head_plan(
+        **_launch_plan_call(monkeypatch, heads, 1, fast_mode=fast_mode),
+        arch="gfx1250",
+        enable_experimental=False,
+        flydsl_ps1=True,
+    )
+    launched = []
+
+    def launch(*args, **kwargs):
+        launched.append(args)
+
+    monkeypatch.setattr(aiter.mla, "_mla_decode_launch_plan", lambda *_: (plan, 1))
+    monkeypatch.setattr(aiter, "mla_ps1_fp8_asm_fwd", launch)
+    monkeypatch.setattr(mla_kernels, "flydsl_mla_pagesize1_fp8_fp8", launch)
+    decode = functools.partial(
+        _decode_fwd, heads, 1, fast_mode=fast_mode, has_partials=False
+    )
+    if refused:
+        with pytest.raises(ValueError, match=f"folds {heads} heads {heads // 16}x"):
+            decode()
+        assert not launched
+    else:
+        decode()
+        assert launched
 
 
 def test_opus_cp(monkeypatch):
@@ -1067,8 +1132,55 @@ def test_decode_non_persistent_asm_needs_v_head_dim_512():
                     _run_decode(16, 1, d, False, persistent=False, v_head_dim=v_dim)
 
 
+@pytest.mark.parametrize("dtype", ["fp8", "bf16"])
+@pytest.mark.parametrize(
+    "arch,is_b0,heads,qlen,refused",
+    [
+        ("gfx1250", True, 64, 3, True),
+        ("gfx1250", True, 64, 8, True),
+        ("gfx1250", True, 32, 5, True),
+        # One tile a request.
+        ("gfx1250", True, 64, 2, False),
+        ("gfx1250", True, 32, 4, False),
+        # Not checked: one row a tile, more than PS1 takes, an A0's fold, gfx950.
+        ("gfx1250", True, 96, 2, False),
+        ("gfx1250", True, 64, 9, False),
+        ("gfx1250", False, 64, 4, False),
+        ("gfx950", False, 64, 4, False),
+    ],
+)
+def test_decode_update_refuses_a_tiled_ps1_query(
+    monkeypatch, gfx1250_b0, arch, is_b0, heads, qlen, refused, dtype
+):
+    # It keeps the plan's work items, and with several multi-row tiles a request some
+    # of them are on rows the next token does not have.
+    gfx1250_b0(is_b0)
+    monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", "1")
+    monkeypatch.setattr(attention, "_mla_resolve_arch", lambda _: arch)
+    launched = []
+    kernel = defaultdict(lambda: lambda *args: launched.append(args))
+    monkeypatch.setattr(attention, "decode_update_mla_metadata_v1_kernel", kernel)
+    buffers = [torch.zeros(3, dtype=torch.int32, device="cpu")] * 9
+    update = functools.partial(
+        decode_update_mla_metadata_v1,
+        *(*buffers[:3], heads, 1, True, *buffers[3:]),
+        max_seqlen_qo=qlen,
+        dtype_q=_gfx950_dtype(dtype),
+        dtype_kv=_gfx950_dtype(dtype),
+    )
+    if refused:
+        with pytest.raises(ValueError, match="with get_mla_metadata_v1"):
+            update()
+        assert not launched
+    else:
+        update()
+        assert launched
+
+
 @requires_gpu
-def test_decode_update_keeps_planner_work_info():
+def test_decode_update_keeps_planner_work_info(monkeypatch):
+    # With the flag, a gfx1250 B0 plans 64 heads x 4 tokens as the update refuses.
+    monkeypatch.delenv("AITER_MLA_DECODE_PS1_FLYDSL", raising=False)
     bs, n, qd = len(KV_LENS), 64, dtypes.fp8
     for msq in (1, 2, 4):
         _, n_work, meta = _run_planner(bs, msq, n, qd, qd)

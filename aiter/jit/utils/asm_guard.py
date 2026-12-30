@@ -59,25 +59,27 @@ _ASM_SUPPORTED = os.environ.get("AITER_GFX1250_A0_ALLOW_ASM") == "1" or not _IS_
 def is_gfx1250_a0() -> bool:
     """True on gfx1250-strict/A0, with or without AITER_GFX1250_A0_ALLOW_ASM.
 
-    For what an A0 has not run for another reason than the asm. One A0 is enough
-    on a node with both steppings, and an unreadable gfx1250 stepping counts as A0.
+    For what an A0 has not run for another reason than the asm. One A0 is enough on
+    a node with both steppings: a visible gfx1250-strict, or a gfx1250 A0 anywhere on
+    the node, hidden or not. An unreadable gfx1250 stepping counts as A0.
     """
     return _IS_A0
 
 
 def is_gfx1250_asm_supported() -> bool:
-    """False if a gfx1250-strict/A0 is visible (shipped asm is B0+ only), else True.
+    """False if is_gfx1250_a0() (shipped asm is B0+ only), else True.
 
     Frameworks can call this at startup to select a backend before the hard gate.
+    AITER_GFX1250_A0_ALLOW_ASM=1 makes it True on an A0 as well.
     """
     return _ASM_SUPPORTED
 
 
 def require_gfx1250_asm(op_name: str) -> None:
-    """Raise if a gfx1250-strict/A0 is visible; no-op with B0+ or other targets only."""
+    """Raise unless is_gfx1250_asm_supported(); no-op with B0+ or other targets only."""
     if _ASM_SUPPORTED or op_name in _A0_ALLOWLIST:
         return
     raise RuntimeError(
         f"{op_name} asm is only supported on gfx1250 B0+ "
-        "(a visible device is an MI450 A0: gfx1250-strict, or gfx1250 asicRevision 0)."
+        "(a GPU of this node is an MI450 A0: gfx1250-strict, or gfx1250 asicRevision 0)."
     )

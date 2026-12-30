@@ -122,10 +122,9 @@ def _validate_pagesize1_inputs(
     require("work_info", work_info, torch.int32, (None, 8))
     if qkv_dtype == torch.float8_e4m3fn:
         for name, scale in (("q_scale", q_scale), ("kv_scale", kv_scale)):
-            if scale is None or scale.device != q.device:
-                raise ValueError(
-                    f"{name}: expected a float32 scalar tensor on {q.device}"
-                )
+            if scale is None:
+                raise ValueError(f"{name}: expected a float32 scalar tensor")
+            require(name, scale, torch.float32)
     # Only the work items the planner left un-split write here; the ones it did
     # split are the reduce's job. None means the caller wants no LSE at all.
     if final_lse is not None:

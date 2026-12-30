@@ -5262,9 +5262,11 @@ def decode_update_mla_metadata_v1(
     composition has not changed. It will also convert qlen > 1 to qlen = 1.
 
     It keeps the plan's work items, so the longer query's plan must have one qo
-    tile a request and the head fold of a one-token plan. This is not checked:
-    after any other plan, e.g. 64 heads x 4 tokens on gfx1250 with FlyDSL PS1,
-    plan the single token with get_mla_metadata_v1.
+    tile a request and the head fold of a one-token plan. After any other plan,
+    plan the single token with get_mla_metadata_v1. Of those only the ones of 32
+    and 64 heads on FlyDSL PS1 are refused, e.g. 64 heads x 4 tokens: by
+    max_seqlen_qo, so also if the queries were shorter. The rest, e.g. 96 heads x 2
+    tokens there or 128 x 2 on gfx942 and gfx950, is not checked.
     """
     assert kv_granularity % page_size == 0
     assert num_heads_k == 1
@@ -5281,6 +5283,18 @@ def decode_update_mla_metadata_v1(
         fast_mode=True,
         intra_batch_mode=False,
     )
+    # FlyDSL PS1 decodes these lengths as several qo tiles a request. The items of
+    # every tile would stay, some on a row that a one-token query does not have.
+    if (
+        head_plan.backend == _MlaBackendId.FLYDSL_PS1
+        and head_plan.kernel_num_heads in (32, 64)
+        and head_plan.kernel_num_heads * max_seqlen_qo > head_plan.packed_qo_len_per_wg
+    ):
+        raise ValueError(
+            f"max_seqlen_qo={max_seqlen_qo} allows a {num_heads_per_head_k}-head query "
+            "several qo tiles, which this update can't turn into a one-token plan: "
+            "plan the token with get_mla_metadata_v1"
+        )
     qk_batch_ratio = head_plan.qk_batch_ratio
     num_heads_per_head_k = head_plan.kernel_num_heads
     cu_num = work_indptr.shape[0] - 1
