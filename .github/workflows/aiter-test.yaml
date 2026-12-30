@@ -1063,18 +1063,7 @@ jobs:
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Temporary same-run cold/warm experiment, removed after measurement.
-          if [[ "$GITHUB_HEAD_REF" == ci/flydsl-runtime-cache ]]; then
-            if (( GITHUB_RUN_ATTEMPT > 1 )); then
-              echo "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-            fi
-            exit 0
-          fi
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/aiter-test.yaml/runs?branch=main&event=schedule&status=success&per_page=1" \
-            --jq '.workflow_runs[0].id // empty')
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+        run: ./.github/scripts/aiter_flydsl_cache.sh find-run
 
       - name: Split Aiter Tests (8 shards)
         run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
@@ -1642,12 +1631,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         run: |
-          docker exec -i aiter_test bash -ec '
-            mkdir /tmp/flydsl-stage
-            tar -xf - -C /tmp/flydsl-stage
-            mv -T /tmp/flydsl-stage /tmp/ci-flydsl
-            find /tmp/ci-flydsl -name "*.o" > /tmp/restored-objects
-          ' < "$RUNNER_TEMP/flydsl-input/cache.tar"
+          docker exec -i -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh restore \
+            < "$RUNNER_TEMP/flydsl-input/cache.tar"
 
       - name: Tests
         timeout-minutes: 120
@@ -1677,19 +1662,7 @@ jobs:
       - name: Measure cross-run AOT object reuse
         if: always()
         continue-on-error: true
-        run: |
-          docker exec -i aiter_test python3 - <<'PY'
-          from pathlib import Path
-
-          def lines(name):
-              path = Path("/tmp") / name
-              return path.read_text().splitlines() if path.exists() else []
-
-          restored = set(lines("restored-objects"))
-          loads = lines("loaded-objects")
-          unique = set(loads)
-          print(f"FlyDSL restored={len(restored)} loads={len(loads)} hits={sum(p in restored for p in loads)} unique={len(unique)} reused={len(unique & restored)}")
-          PY
+        run: docker exec -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh measure
 
       # Publish cold snapshots only. Exclude failed replays, locks and logs.
       - name: Pack FlyDSL snapshot
@@ -1701,13 +1674,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         run: |
-          docker exec aiter_test bash -ec '
-            set -o pipefail
-            cd /tmp/ci-flydsl
-            find . -type f \( -name "*.o" -o -name "*.json" -o -name "*.pkl" \
-              -o -name "*.done" -o -name fingerprint.manifest \) -print0 |
-              tar --null -T - -cf -
-          ' > "$RUNNER_TEMP/cache.tar"
+          docker exec -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh pack \
+            > "$RUNNER_TEMP/cache.tar"
           du -h "$RUNNER_TEMP/cache.tar"
 
       - name: Publish FlyDSL snapshot
