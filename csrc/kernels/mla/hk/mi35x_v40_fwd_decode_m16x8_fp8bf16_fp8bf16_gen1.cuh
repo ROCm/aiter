@@ -471,13 +471,6 @@ mi35x_mla_v40_fwd_decode_m16x8_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
                 // depend on a just-issued load, forcing an s_waitcnt vmcnt(0) that drains
                 // all in-flight vmem. With it held, this iter's index load is long done.
                 asm volatile("" : "+v"(row_kv_ld_next));
-
-                // Lo warps use 2x PV GEMM to hide latency of loading next-next rows.
-                if constexpr(kWarpType == WarpTypeM16x8::LoNoPEWarp)
-                {
-                    row_kv_ld_next_next =
-                        resolve_row_kv_ld(kv_tile_start + 2 * T::kBlockN + band_off); // +128
-                }
             }
 
             // ---- Phase A: prefetch this warp's NEXT-tile band into the next-pong ----
@@ -506,8 +499,7 @@ mi35x_mla_v40_fwd_decode_m16x8_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
             {
                 const uintptr_t curr_sub = p_lds_kv_curr + sub_off;
                 hk::u32x4 dw3, dw4;
-                // skip resolve_row_kv_ld
-                kv_manager.template wait_kv_loads<false, /*kVmCnt=*/1>(warp_idx);
+                kv_manager.template wait_kv_loads<false, /*kVmCnt=*/0>(warp_idx);
                 const hk::u32x4 s3 = kv_manager.template load_staged_kv_carrier<1u>(stage_t0);
                 const float sf3    = hk_mla::e8m0_to_f32(s3_scale);
                 __builtin_amdgcn_s_waitcnt(hk_mla::encode_s_waitcnt(/*lgkmcnt=*/0, /*vmcnt=*/-1));
@@ -517,6 +509,15 @@ mi35x_mla_v40_fwd_decode_m16x8_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
                 kv_manager.template cvt_kv_tile_step<3>(dw4, s3, sf3);
                 kv_manager.template store_kv_tile_step<3u, 0u, 0>(curr_sub, warp_idx, dw3);
                 kv_manager.template store_kv_tile_step<3u, 0u, 1>(curr_sub, warp_idx, dw4);
+            }
+
+            // Lo warps use 2x PV GEMM to hide latency of loading next-next rows.
+            // After the strip-3 wait, whose vmcnt cannot count this load: the compiler
+            // drops it where the next tile is the last.
+            if constexpr(kWarpType == WarpTypeM16x8::LoNoPEWarp && kIsGlobalLast == false)
+            {
+                row_kv_ld_next_next =
+                    resolve_row_kv_ld(kv_tile_start + 2 * T::kBlockN + band_off); // +128
             }
 
             // Issue NoPE carriers + staging before the barrier so their vmem latency
@@ -560,7 +561,13 @@ mi35x_mla_v40_fwd_decode_m16x8_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
             // Keep this warp's band loads in flight across the barrier + QK (hidden).
             // Lo: 2 carriers (dwx4+ubyte=4) + 2 staged (lds+ubyte=4) = 8.
             // Hi: 2 carriers (4) + 1 staged (2) = 6 (strip-3 RoPE issued in Phase B).
-            if constexpr(kIsRopeWarp)
+            // The last tile issues no prefetch and a partial next tile may issue none,
+            // so drain the RoPE loads into LDS.
+            if constexpr(kIsRopeWarp && (kIsGlobalLast || kCheckBoundaryNext))
+            {
+                __builtin_amdgcn_s_waitcnt(hk_mla::encode_s_waitcnt(/*lgkmcnt=*/0, /*vmcnt=*/0));
+            }
+            else if constexpr(kIsRopeWarp)
             {
                 __builtin_amdgcn_s_waitcnt(hk_mla::encode_s_waitcnt(/*lgkmcnt=*/0, /*vmcnt=*/6));
             }
@@ -1283,6 +1290,9 @@ mi35x_mla_v40_fwd_decode_m16x8_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
             }
         }
 #endif // MLA_SLIM_DISPATCH
+
+        // The next work item's prologue writes p_lds_kv_curr, which a slower warp may still read.
+        __builtin_amdgcn_s_barrier();
     }
 }
 

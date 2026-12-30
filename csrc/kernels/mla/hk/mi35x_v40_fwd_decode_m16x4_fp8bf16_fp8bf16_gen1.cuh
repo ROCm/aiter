@@ -521,7 +521,14 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
 
             __builtin_amdgcn_s_setprio(3);
 
-            if constexpr(kWarpType == WarpTypeM16x4::EvenPlus4NoPE)
+            // The last tile issues no prefetch and a partial next tile may issue none,
+            // so drain the RoPE loads into LDS.
+            if constexpr(kWarpType == WarpTypeM16x4::OddPlus4RoPE &&
+                         (kIsGlobalLast || kCheckBoundaryNext))
+            {
+                __builtin_amdgcn_s_waitcnt(hk_mla::encode_s_waitcnt(/*lgkmcnt=*/0, /*vmcnt=*/0));
+            }
+            else if constexpr(kWarpType == WarpTypeM16x4::EvenPlus4NoPE)
             {
                 __builtin_amdgcn_s_waitcnt(hk_mla::encode_s_waitcnt(/*lgkmcnt=*/0, /*vmcnt=*/8));
             }
@@ -632,6 +639,8 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
             // ---- Phase B+C: wait + cvt + store NEXT tile to LDS ----
             // Sequenced after QK so the QK ds_reads from p_lds_kv_curr aren't
             // delayed by the cvt+store traffic on p_lds_kv_next.
+            // The vmcnt values do not count resolve_row_kv_ld's load: the compiler drops
+            // it where the next tile is the last.
             if constexpr(kIsGlobalLast == false)
             {
                 constexpr uint32_t kTileCols = 256u;
@@ -639,7 +648,7 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
                 hk::u32x4 dw;
 
                 // ---- own strip cvt+store (p0,p1 from Phase A; 4 loads, drain 2->0) ----
-                kv_manager.template wait_kv_loads<0u, 0u, false, /*kVmCnt=*/7>(warp_idx);
+                kv_manager.template wait_kv_loads<0u, 0u, false, /*kVmCnt=*/6>(warp_idx);
                 const float scale_f0 = kv_manager.kv_tile_scale_f(p0);
                 kv_manager.template cvt_kv_tile_step<0>(dw, p0.nope_dw, scale_f0);
                 kv_manager.template cvt_kv_tile_step<1>(dw, p0.nope_dw, scale_f0);
@@ -649,7 +658,7 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
                 kv_manager.template cvt_kv_tile_step<3>(dw, p0.nope_dw, scale_f0);
                 kv_manager.template store_kv_tile_step<0u, 0u, 1, false>(
                     p_lds_kv_next, warp_idx, dw);
-                kv_manager.template wait_kv_loads<0u, kTileCols, false, /*kVmCnt=*/5>(warp_idx);
+                kv_manager.template wait_kv_loads<0u, kTileCols, false, /*kVmCnt=*/4>(warp_idx);
                 const float scale_f1 = kv_manager.kv_tile_scale_f(p1);
                 kv_manager.template cvt_kv_tile_step<0>(dw, p1.nope_dw, scale_f1);
                 kv_manager.template cvt_kv_tile_step<1>(dw, p1.nope_dw, scale_f1);
@@ -660,7 +669,7 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
                 kv_manager.template store_kv_tile_step<0u, kTileCols, 1, false>(
                     p_lds_kv_next, warp_idx, dw);
 
-                kv_manager.template wait_kv_loads<0u, 0u, kPlus4IsRope, /*kVmCnt=*/3>(p4_warp_idx);
+                kv_manager.template wait_kv_loads<0u, 0u, kPlus4IsRope, /*kVmCnt=*/2>(p4_warp_idx);
                 const float scale_f0b = kv_manager.kv_tile_scale_f(p0b);
                 kv_manager.template cvt_kv_tile_step<0>(dw, p0b.nope_dw, scale_f0b);
                 kv_manager.template cvt_kv_tile_step<1>(dw, p0b.nope_dw, scale_f0b);
@@ -673,7 +682,7 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
 
                 if constexpr(!kPlus4IsRope)
                 {
-                    kv_manager.template wait_kv_loads<0u, kTileCols, false, /*kVmCnt=*/1>(
+                    kv_manager.template wait_kv_loads<0u, kTileCols, false, /*kVmCnt=*/0>(
                         p4_warp_idx);
                     const float scale_f1b = kv_manager.kv_tile_scale_f(p1b);
                     kv_manager.template cvt_kv_tile_step<0>(dw, p1b.nope_dw, scale_f1b);
@@ -1211,6 +1220,9 @@ mi35x_mla_v40_fwd_decode_m16x4_fp8bf16_fp8bf16_gen1_impl(HkMlaV40DecodeFwdParams
             }
         }
 #endif // MLA_SLIM_DISPATCH
+
+        // The next work item's prologue writes p_lds_kv_curr, which a slower warp may still read.
+        __builtin_amdgcn_s_barrier();
     }
 }
 

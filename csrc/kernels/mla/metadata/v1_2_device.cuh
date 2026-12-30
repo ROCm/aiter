@@ -805,6 +805,11 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                                     ? 0
                                     : ((curr_kv_end - work_info.kv_end - 1) * page_size +
                                        params.p_kv_last_page_lens[curr_batch_kv]);
+                            // A last split shorter than the query leaves its first rows no KV.
+                            if(work_info.kv_offset < params.tail_done_threshold)
+                            {
+                                cur_tail_done = true;
+                            }
                         }
                         work_info.partial_qo_loc = partial_idx;
                         if(!cur_tail_done)
@@ -977,9 +982,17 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
     const int32_t kv_tail_trim =
         ((page_size == 1) && params.is_causal && !params.is_cp_round_robin) ? (qo_tiles - 1) : 0;
     auto split_blocks_of = [&](const int32_t bid) -> int32_t {
-        return max(1,
-                   integer_divide_ceil_power2(
-                       kv_len_of(bid) - kv_tail_trim, kv_gran, params.kv_granularity_log2));
+        int32_t trim = kv_tail_trim;
+        if(page_size > 1)
+        {
+            // Pages that start among the last seqlen_qo0 - 1 tokens: a fragment that starts there
+            // is shorter than the query and leaves its first rows no KV.
+            const int32_t rest = seqlen_qo0 - params.p_kv_last_page_lens[bid];
+            trim               = (rest > 0) ? integer_divide_ceil(rest, page_size) : 0;
+        }
+        return max(
+            1,
+            integer_divide_ceil_power2(kv_len_of(bid) - trim, kv_gran, params.kv_granularity_log2));
     };
 
     // Same budget kn_get_mla_metadata_v1_2 packs against: it uses

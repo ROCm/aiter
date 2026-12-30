@@ -195,24 +195,30 @@ class QManager8to16bitsV1
     //      this helper emits the cvt directly into the pinned slot, eliminating
     //      8 v_mov_b32s per Phase-1 chunk. opsel=false picks the low fp8 pair
     //      (lanes 0,1 of the 4-element source dword), opsel=true picks the high
-    //      pair (lanes 2,3). ----
+    //      pair (lanes 2,3). The cvt uses only the exponent of its scale, so
+    //      q_scale (any fp32) is multiplied in afterwards; the cvt is exact for a
+    //      power of two, so the result is still rounded once. ----
     template <uint32_t DST_GPR, bool kOpSelHigh>
-    __device__ __forceinline__ static void cvt_scalef32_pk_bf16_fp8_pinned(uint32_t fp8_dw,
-                                                                           float scale_f)
+    __device__ __forceinline__ static void
+    cvt_scalef32_pk_bf16_fp8_pinned(uint32_t fp8_dw, float scale_f, float q_scale)
     {
         static_assert(DST_GPR < 256, "Pinned dst must be a VGPR (id < 256).");
+        uint32_t b;
         if constexpr(kOpSelHigh)
         {
-            asm volatile("v_cvt_scalef32_pk_bf16_fp8 v[%0], %1, %2 op_sel:[1,0,0]"
-                         :
-                         : "n"(DST_GPR), "v"(fp8_dw), "v"(scale_f));
+            asm volatile("v_cvt_scalef32_pk_bf16_fp8 %0, %1, %2 op_sel:[1,0,0]"
+                         : "=v"(b)
+                         : "v"(fp8_dw), "v"(scale_f));
         }
         else
         {
-            asm volatile("v_cvt_scalef32_pk_bf16_fp8 v[%0], %1, %2"
-                         :
-                         : "n"(DST_GPR), "v"(fp8_dw), "v"(scale_f));
+            asm volatile("v_cvt_scalef32_pk_bf16_fp8 %0, %1, %2"
+                         : "=v"(b)
+                         : "v"(fp8_dw), "v"(scale_f));
         }
+        const float f0 = __builtin_bit_cast(float, b << 16) * q_scale;
+        const float f1 = __builtin_bit_cast(float, b & 0xffff0000u) * q_scale;
+        asm volatile("v_cvt_pk_bf16_f32 v[%0], %1, %2" : : "n"(DST_GPR), "v"(f0), "v"(f1));
     }
 
     // ---- Phase 1: vmem fp8 -> per-warp staging via buffer_load_lds_b128 ----
@@ -363,11 +369,10 @@ class QManager8to16bitsV1
         // V4 shares one E8M0 scale across the full 64-col chunk -> single
         // scale_f for both 32-col mfma A-tiles (iter0 cols [0,32), iter1
         // cols [32,64)). Fold the softmax temperature (sm_scale * log2e) into
-        // the cvt's fp32 scale operand here so the QK scores arrive already
-        // temperature-scaled and in log2 domain -- this removes the per-tile
-        // softmax_scale_p multiply and softmax_p1's log2e multiply. Single
-        // rounding (the cvt rounds once to bf16), no extra instructions.
-        const float scale_f = hk_mla::e8m0_to_f32(s_dw) * q_scale_log2;
+        // Q here so the QK scores arrive already temperature-scaled and in log2
+        // domain -- this removes the per-tile softmax_scale_p multiply and
+        // softmax_p1's log2e multiply.
+        const float scale_f = hk_mla::e8m0_to_f32(s_dw);
 
         // Drain lgkmcnt: ds_read fp8 results must be ready before cvt builtin
         // consumes them. Pair with sched_barrier(0) -- the cvt is a pure-SSA
@@ -382,14 +387,14 @@ class QManager8to16bitsV1
         // Direct cvt into the caller-pinned VGPR slots (no v_mov trampoline).
         // Per iter: dword 0 -> bf16 dw[0,1] (cols 0..3), dword 1 -> bf16
         // dw[2,3] (cols 4..7). opsel false/true selects low/high fp8 pair.
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 0u, false>(fp8[0], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 1u, true>(fp8[0], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 2u, false>(fp8[1], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 3u, true>(fp8[1], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 4u, false>(fp8[2], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 5u, true>(fp8[2], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 6u, false>(fp8[3], scale_f);
-        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 7u, true>(fp8[3], scale_f);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 0u, false>(fp8[0], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 1u, true>(fp8[0], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 2u, false>(fp8[1], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 3u, true>(fp8[1], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 4u, false>(fp8[2], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 5u, true>(fp8[2], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 6u, false>(fp8[3], scale_f, q_scale_log2);
+        cvt_scalef32_pk_bf16_fp8_pinned<kVgprChunkBase + 7u, true>(fp8[3], scale_f, q_scale_log2);
     }
 
     // Scale one bf16x2 dword by an fp32 scalar: unpack each bf16 to fp32
@@ -1526,6 +1531,13 @@ class KvManager8to16bitsV2 : public KvManager8to16bitsV1<T>
                 g_kv_nope.template async_load<16u>(reinterpret_cast<void*>(p_lds_stage_tile),
                                                    static_cast<int>(v_off_nope),
                                                    static_cast<int>(s_off_nope));
+            }
+            else
+            {
+                // The staged bytes are read in all lanes, and a stale fp8 NaN survives scale 0.
+                const hk::u32x4 zero{0u, 0u, 0u, 0u};
+                const uint32_t addr = static_cast<uint32_t>(p_lds_stage_tile + lane_idx * 16u);
+                hkm::ds_write_b128(zero, addr, 0);
             }
 
             const uint64_t as_u64 =
