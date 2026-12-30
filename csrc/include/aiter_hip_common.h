@@ -241,6 +241,25 @@ static inline bool gfx1250_a0_asm_allowed()
     return allowed;
 }
 
+// Physical stepping, before any ASM opt-in or architecture aliasing.
+enum class Gfx1250Stepping
+{
+    Other,
+    A0,
+    B0OrLater
+};
+
+static inline Gfx1250Stepping gfx1250_stepping(const hipDeviceProp_t& prop)
+{
+    std::string_view arch(prop.gcnArchName);
+    arch = arch.substr(0, arch.find(':'));
+    if(arch == "gfx1250-strict")
+        return Gfx1250Stepping::A0;
+    if(arch != "gfx1250")
+        return Gfx1250Stepping::Other;
+    return prop.asicRevision < 1 ? Gfx1250Stepping::A0 : Gfx1250Stepping::B0OrLater;
+}
+
 static inline bool is_gfx1250_asm_supported()
 {
     static const bool supported = [] {
@@ -254,15 +273,7 @@ static inline bool is_gfx1250_asm_supported()
             hipDeviceProp_t prop;
             if(hipGetDeviceProperties(&prop, dev) != hipSuccess)
                 continue;
-            std::string arch = prop.gcnArchName;
-            size_t colon_pos = arch.find(':');
-            if(colon_pos != std::string::npos)
-                arch = arch.substr(0, colon_pos);
-            if(arch == "gfx1250-strict")
-                return false; // strict is the compiler/runtime identity for A0
-            if(arch != "gfx1250")
-                continue;
-            if(prop.asicRevision < 1) // gfx1250: shipped asm is B0+ only
+            if(gfx1250_stepping(prop) == Gfx1250Stepping::A0)
                 return false;
         }
         return true;

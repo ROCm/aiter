@@ -40,6 +40,12 @@ On P1 lanes with gfx1250 B0+, SPX/NPS1 and FlyDSL, set
 `test_head_major`. Other lanes check the unsupported-device error and,
 when FlyDSL is installed, the shared LOC1 address mapping on CPU.
 
+On a 256-CU lane meeting those conditions with ASM enabled, cluster
+launch support and an unmasked stream, set **both** flags for P1:
+`AITER_TEST_REQUIRE_PAGE_HOMES=1 AITER_TEST_REQUIRE_LOCAL_Q1=1`.
+The second turns an unexpected skip of paired and automatic decode into
+a failure in the same `test_head_major` node. Leave both unset on A0.
+
 Two cautions for a gfx1250 runner:
 
 - A kernel that never finishes can hold the GPU until the host is
