@@ -105,10 +105,10 @@ void quantize_v_fp8(aiter_tensor_t& out,
                     const aiter_tensor_t& input,
                     double fp8_max);
 
-// Rotate contiguous hd128 BF16/FP16 rows (optionally subtracting a (batch, heads, 128) fp32
-// `mean`) and per-tensor FP8 quantize without materialising a full-size rotated buffer.
-// `partial_amax` holds one fp32 slot per 32 rows; optional `fold` + `fold_slope` raise the scale
-// until scale * fold * fold_slope is a power of two (same contract as quantize_per_tensor).
+// rotate_activation_hd128 and native FP8 quantization with one fp32 `scale`, without storing the
+// rotated rows. `partial_amax` is the workspace, one fp32 slot per 32 rows. A one-element `fold`
+// raises the scale by less than 2x until scale * fold * fold_slope is a power of two; pass an empty
+// tensor to skip it. Meant for small inputs: it rotates twice.
 void quantize_fp8_rotated(aiter_tensor_t& out,
                           aiter_tensor_t& scale,
                           aiter_tensor_t& partial_amax,

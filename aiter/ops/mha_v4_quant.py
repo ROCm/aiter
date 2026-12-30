@@ -383,6 +383,8 @@ def _quantize_fp8_rotated_hip(
 
 
 _MHA_V4_ROTATE_FP8_ROWS_PER_BLOCK = 32
+# Beyond this, rotating twice costs more than storing the rotated tensor once.
+_MHA_V4_ROTATE_FP8_MAX_BLOCKS = 2048
 
 
 def quantize_fp8_rotated(
@@ -390,13 +392,12 @@ def quantize_fp8_rotated(
     mean: Optional[Tensor] = None,  # noqa: UP045
     fold_with: Optional[tuple[Tensor, float]] = None,  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
-    """Rotate hd128 rows, optionally removing `mean` first, then per-tensor FP8 quantize.
+    """rotate_activation_hd128 and native FP8 quantization with one scale.
 
-    Runs two register-rotation passes without materialising a full-size rotated buffer, and folds
-    the scale reduction into the quantize pass when the partial array fits in L2. For Q,
-    `fold_with` = (k_descale, softmax_scale * log2(e)) of the K it meets raises the scale until
-    the kernels' folded QK factor is a power of two, which makes their in-register requantization
-    of Q exact.
+    Small inputs are rotated twice in registers, in two launches. Larger ones store the
+    rotated tensor once, its maxima taken on the way, and quantize that. For Q, `fold_with` =
+    (k_descale, softmax_scale * log2(e)) of the K it meets raises the scale until the kernels'
+    folded QK factor is a power of two, which makes their in-register requantization of Q exact.
     """
     if input.dim() < 1 or input.shape[-1] != 128 or not input.is_contiguous():
         raise ValueError("rotated FP8 quantization requires contiguous hd128 input")
@@ -405,8 +406,22 @@ def quantize_fp8_rotated(
             "rotated FP8 quantization requires a BF16 or FP16 input on a GPU, "
             f"got {input.dtype} on {input.device}"
         )
+    rows = input.numel() // 128
+    blocks = -(-rows // _MHA_V4_ROTATE_FP8_ROWS_PER_BLOCK)
+    if not 0 < blocks <= _MHA_V4_ROTATE_FP8_MAX_BLOCKS:
+        rotated = torch.empty_like(input)
+        slots = -(-rows // MHA_V4_ROTATE_ROWS_PER_BLOCK)
+        partial = input.new_empty((slots,), dtype=torch.float32)
+        rotate_activation_hd128(rotated, input, mean, partial)
+        return _quantize_per_tensor(
+            rotated,
+            dtypes.fp8,
+            torch.finfo(dtypes.fp8).max,
+            1.0,
+            partial,
+            fold_with,
+        )
     fold_scale, fold_slope = _validate_fold_with(input, fold_with)
-    blocks = -(-(input.numel() // 128) // _MHA_V4_ROTATE_FP8_ROWS_PER_BLOCK)
     out = input.new_empty(input.shape, dtype=dtypes.fp8)
     scale = input.new_empty((1,), dtype=torch.float32)
     partial = input.new_empty((blocks,), dtype=torch.float32)

@@ -649,9 +649,8 @@ def test_mha_v4_rotated_fp8_quantization_matches_reference(sequence, heads):
     reason="gfx942/gfx950 HIP quantizers",
 )
 def test_mha_v4_per_tensor_and_rotated_fp8_fuse_scale_launch():
-    """Small/medium per-tensor, per-channel FP8 V, and rotated FP8 calls fuse their scale
-    reduction into the quantize kernel (2 launches, no separate scale kernel), and rotated FP8
-    matches both below and above the 2048-block fusion threshold."""
+    """Small per-tensor, per-channel V and rotated FP8 calls take two launches, and rotated FP8
+    matches rotate-then-quantize on both sides of its 2048-block limit."""
     torch.manual_seed(41)
     value = torch.randn((1, 512, 8, 128), device="cuda", dtype=torch.bfloat16)
 
@@ -679,16 +678,15 @@ def test_mha_v4_per_tensor_and_rotated_fp8_fuse_scale_launch():
             len(launches) == 2
         ), f"{name} expected 2 HIP launches, got {len(launches)}"
 
-    # Exercise the unfused (> 2048 blocks) 2-pass rotated FP8 path against rotate_activation_hd128.
-    big = torch.randn((1, 8200, 8, 128), device="cuda", dtype=torch.bfloat16)
-    rotated = torch.empty_like(big)
-    rotate_activation_hd128(rotated, big)
     reciprocal = torch.tensor(1.0 / torch.finfo(dtypes.fp8).max, device="cuda")
-    expected_scale = (rotated.float().abs().max() * reciprocal).view(1)
-    expected = (rotated.float() * (1.0 / expected_scale)).to(dtypes.fp8)
-    actual, scale = quantize_fp8_rotated(big)
-    assert torch.equal(scale, expected_scale)
-    assert torch.equal(actual, expected)
+    for x in (value, torch.randn((1, 8200, 8, 128), device="cuda", dtype=value.dtype)):
+        rotated = torch.empty_like(x)
+        rotate_activation_hd128(rotated, x)
+        expected_scale = (rotated.float().abs().max() * reciprocal).view(1)
+        expected = (rotated.float() * (1.0 / expected_scale)).to(dtypes.fp8)
+        actual, scale = quantize_fp8_rotated(x)
+        assert torch.equal(scale, expected_scale)
+        assert torch.equal(actual, expected)
 
 
 def test_mha_v4_rotated_fp8_quantization_rejects_noncontiguous_input():
