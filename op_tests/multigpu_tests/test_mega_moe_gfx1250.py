@@ -649,6 +649,23 @@ def _check_m31_variants(ctx):
             check(t["tile_m"] == m, f"EP16 at {n}")
             narrow = (t["tile_k"], t["tile_n2"]) == (512, 256)
             check(narrow == (m < 64), f"EP16 GEMM tiles at {n}")
+            check(t.get("arrival"), f"EP16 reduce on arrival at {n}")
+        # Each kernel's rows, one set per launch parity, follow the last's.
+        end = 0
+        for (cap, first), (_, hi, t) in zip(
+            mk.slots_arrival_layout(config(16, 16384)), variants
+        ):
+            check(cap >= hi and cap % t["tile_m"] == 0, f"EP16 slots to {hi}")
+            check(first == end, f"EP16 first row to {hi}")
+            end = first + 2 * 8 * cap
+        regions = mk.slots_regions(config(16, 16384))
+        check(regions["slots_rowmap"] == end * 8, "EP16 slots region")
+        check("slots_comb" in regions, "EP16 combine region")
+        check(
+            mk.slots_arrival_layout(config(8, 16384)) is None
+            and "slots_comb" not in mk.slots_regions(config(8, 16384)),
+            "EP8 keeps the gated reduce",
+        )
         variants = mk.slots_variants(config(16, 16384, experts=256))
         check(
             all(t["tile_k"] == 256 for _, _, t in variants)

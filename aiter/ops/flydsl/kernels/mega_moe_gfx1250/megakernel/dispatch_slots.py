@@ -407,6 +407,8 @@ def produce(kc, n_mine):
                 off = batch_offset(kc, r)
         if valid & (off < fx.Int32(CAP)):
             row = le * fx.Int32(CAP) + off
+            if const_expr(kc.PARITY_ROWS):
+                row = row + kc.par * fx.Int32(EPR * CAP)
             # Sized resources: a masked buffer store sends its idle
             # lanes to offset 0x7FFFFFFF, which must be OOB.
             rsrc_row = create_buffer_resource_from_addr(

@@ -53,6 +53,11 @@ class SymmetricArena:
         """A region's bytes; mori's plans check theirs against it at bind."""
         return self._sizes[name]
 
+    def fill(self, name: str, value: int):
+        """Set every byte of a region to ``value`` (int8)."""
+        size = self._sizes[name]
+        _from_gpu_ptr(self.local_ptr(name), (size,), torch.int8).fill_(value)
+
     def zero(self, name: str | None = None):
         if name is None:
             pointer, size = self._window.local_ptr, self._total_bytes
@@ -94,6 +99,7 @@ _ARENA_REGION_ORDER = (
     "slots_ctl1",
     "slots_ctl2",
     "slots_ctl3",
+    "slots_comb",
     # compact's control regions (X1 rows, peer flags), one per kernel of its
     # tile table (megakernel.COMPACT_TILES, at most COMPACT_MAX_KERNELS); they share
     # the staged compact rows (disp_out / ep_rowmap) and comb_inp.

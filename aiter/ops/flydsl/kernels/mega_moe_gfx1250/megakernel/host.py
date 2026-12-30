@@ -18,6 +18,7 @@ from .config import (
     compact_ctl_region,
     compact_row_regions,
     compact_variants,
+    slots_arrival_layout,
     slots_cap,
     slots_ctl_region,
     slots_variants,
@@ -75,6 +76,8 @@ class MegaKernel:
         arena = res.arena
         epr = config.experts_per_rank
         self.row = wire_row(config)
+        # Where this kernel's rows start in regions[0] and regions[1].
+        self.first_row = 0
         if compact:
             self.recv_lo, self.recv_hi, t, compact_ctas = variant
             self.tile = t
@@ -109,11 +112,16 @@ class MegaKernel:
                     device=device,
                 )
         else:
-            cap = self.cap = slots_cap(config)
             if variant is None:
                 variant = slots_variants(config)[0]
             self.recv_lo, self.recv_cap, t = variant
             self.tile = t
+            cap = slots_cap(config)
+            arrival = slots_arrival_layout(config)
+            if arrival is not None:
+                kernels = [slots_ctl_region(i) for i in range(len(arrival))]
+                cap, self.first_row = arrival[kernels.index(ctl or "slots_ctl")]
+            self.cap = cap
             rows = epr * cap
             self.mt_cap = epr * (cap // t["tile_m"])
             self.regions = ("slots_rows", "slots_rowmap", ctl or "slots_ctl")
@@ -128,6 +136,8 @@ class MegaKernel:
         # generation flags. Done before construction returns: the peers' first
         # writes may land as soon as every rank is past its construction barrier.
         arena.zero(self.regions[2])
+        if self.tile.get("arrival"):
+            arena.fill("slots_comb", -1)
         torch.cuda.synchronize(device)
         scale_shape = (rows // rep2, inter // 32 * rep2)
         if compact and self.route is None:
@@ -344,6 +354,8 @@ class MegaKernel:
     def _build(self, stage1_act, placed, shared, routed_scale=1.0, external_add=False):
         config, arena = self.config, self.res.arena
         geo = config.geometry
+        # In-kernel shared experts keep the gated reduce (and comb_inp).
+        on_arrival = self.tile.get("arrival") and not shared
         return make_megakernel(
             rank=config.rank,
             npes=config.world_size,
@@ -355,11 +367,11 @@ class MegaKernel:
             max_tok_per_rank=geo.max_tokens_per_rank,
             cap=self.cap,
             row_stride=self.row,
-            off_disp=arena.offset(self.regions[0]),
-            off_rowmap=arena.offset(self.regions[1]),
+            off_disp=arena.offset(self.regions[0]) + self.first_row * self.row,
+            off_rowmap=arena.offset(self.regions[1]) + self.first_row * 8,
             off_ctl=arena.offset(self.regions[2]),
             ctl_capacity=arena.size(self.regions[2]) if self.tile.get("ep4") else 0,
-            off_comb_inp=arena.offset("comb_inp"),
+            off_comb_inp=arena.offset("slots_comb" if on_arrival else "comb_inp"),
             comb_slot_stride=config.combine_slot_stride_for(0),
             arena_handle=arena.handle,
             stage1_act=stage1_act,
@@ -606,7 +618,7 @@ class MegaKernel:
             # and the e8m0 plane one 3584 B payload into the wire row).
             return flyc.from_c_void_p(fx.Uint8, int(addr), assumed_align=16)
 
-        disp = arena.local_ptr(self.regions[0])
+        disp = arena.local_ptr(self.regions[0]) + self.first_row * self.row
         if self.layout == "compact":
             self._ensure_stream_workspace()
             # The GEMMs see the rows this step's bound can fill; senders and
@@ -667,7 +679,7 @@ class MegaKernel:
             ptr(self.a2_scale.data_ptr()),
             ptr(w2_u8.data_ptr()),
             ptr(w2_scale.data_ptr()),
-            ptr(arena.local_ptr(self.regions[1])),
+            ptr(arena.local_ptr(self.regions[1]) + self.first_row * 8),
             ptr((self.ctl if tab1 is None else tab1).data_ptr()),
             ptr((self.ctl if tab2 is None else tab2).data_ptr()),
             arena.handle,
@@ -789,7 +801,8 @@ class SlotsMegaSet(CompactMegaSet):
     bounds with its own control region; a step runs the one its bound falls
     in. They share the slots, rowmap and comb_inp, so a rank writes a peer's
     copy only after a message from that peer's current launch, as compact's
-    kernels do."""
+    kernels do. Kernels that reduce on arrival have slots and a rowmap each
+    (slots_arrival_layout)."""
 
     def __init__(self, config, res, device):
         # M3.1 decode splits the same slots capacity across up to four

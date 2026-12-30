@@ -116,6 +116,7 @@ def make_megakernel(
     ctl_capacity=0,
     routed_scale=1.0,
     external_add=False,
+    arrival=False,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -143,6 +144,9 @@ def make_megakernel(
     of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
     ``external_add``: read one already-ready BF16 plane from ``sh_out``.
+    ``arrival`` (slots): two sets of rows, by launch parity, and, without
+    ``shared_experts``, a reduce that takes each token chunk as it lands in
+    ``off_comb_inp`` instead of waiting for every peer's close.
     It participates only in the reduce, never in shared task scheduling.
     ``routed_scale`` (compile-time) multiplies each token's routed sum in the
     reduce, before the shared outputs are added.
@@ -351,6 +355,8 @@ def make_megakernel(
         if len(shared_experts or ()) > 3
         else shared.shared_tile(H, SI)
     )
+    if arrival and (COMPACT or K != 4):
+        raise ValueError("arrival is for slots at top-4")
     if external_add and SE:
         raise ValueError("external_add and shared_experts are mutually exclusive")
     # A single M3.1 shared expert has the same number of gate/up and
@@ -647,6 +653,7 @@ def make_megakernel(
             ("n24", int(NARROW_24), 0),
             ("m31p", int(m31_prefill), 0),
             ("m31d", int(m31_decode), 0),
+            ("arr", int(arrival), 0),
             ("shpair", int(SH_PAIRED), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
@@ -686,6 +693,8 @@ def make_megakernel(
         PLAN_EPR=EPR + int(SPLIT),
         PEER_CLOSE=(2 if SPLIT else 1) if (EP4 and not IS_EP16) or NARROW_24 else 0,
         RED_GROUP=2 if COMPACT else (5 if NARROW_24 else 10),
+        PARITY_ROWS=bool(arrival),
+        ARRIVAL=bool(arrival) and not SE,
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,

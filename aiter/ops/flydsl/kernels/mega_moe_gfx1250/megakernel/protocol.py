@@ -137,6 +137,7 @@ TIMEOUT_S = 120.0
 #: a hung protocol then shows up within seconds.
 NOTRAP_TIMEOUT_S = 10.0
 NOW_HZ = 100_000_000  # _now() ticks per second
+CYCLES_PER_TICK = 24  # of the shader clock, near its top speed
 #: s_sleep units between a GEMM2 item's g1_ready polls.
 POLL_SLEEP = 32
 #: CTA 0 is the only poller of the peers' flags; it can poll tightly.
@@ -295,11 +296,23 @@ def bind_base(kc):
     def peer_va(pe, off):
         return win_base + fx.Int64(pe) * win_stride + fx.Int64(off)
 
+    # _now() is a message to a unit the whole device shares. With hundreds of
+    # CTAs polling at once (reduce_arrival) those messages queue up and hold
+    # back CTAs that start late: time these waits by the wave's own cycles.
+    own_clock = kc.PARITY_ROWS
+
+    def clock():
+        if const_expr(own_clock):
+            return fx.Int64(
+                _llvm.call_intrinsic(T.i64, "llvm.readcyclecounter", [], [], [])
+            )
+        return _now()
+
     def spin_end():
-        return _now() + fx.Int64(TIMEOUT_TICKS)
+        return clock() + fx.Int64(TIMEOUT_TICKS * (CYCLES_PER_TICK if own_clock else 1))
 
     def alive(t_end):
-        return fx.Int32((_now() < t_end).select(fx.Int32(1), fx.Int32(0)))
+        return fx.Int32((clock() < t_end).select(fx.Int32(1), fx.Int32(0)))
 
     def spin_fail(site):
         if const_expr(NOTRAP):
@@ -455,14 +468,23 @@ def bind_protocol(kc):
     def poll_peer_flags(flag_off, site):
         src = fx.Int32((lane < fx.Int32(npes)).select(lane, fx.Int32(0)))
         flag_w = fx.Int32(flag_off // 4) + src * fx.Int32(FLAG_STRIDE // 4)
-        cur = _load_i32_sys(rsrc_actl, flag_w)
-        bad = fx.Int32(ballot(T.i32, (lane < fx.Int32(npes)) & (cur != gen)))
+        ahead = gen
+        if const_expr(kc.PARITY_ROWS):
+            # A peer that needs nothing more of this rank's launch may
+            # already be in the next one.
+            ahead = gen % fx.Int32(GEN_MOD) + fx.Int32(1)
+
+        def pending():
+            cur = _load_i32_sys(rsrc_actl, flag_w)
+            late = (lane < fx.Int32(npes)) & (cur != gen) & (cur != ahead)
+            return fx.Int32(ballot(T.i32, late))
+
+        bad = pending()
         t_end = spin_end()
         live = fx.Int32(1)
         while (bad != fx.Int32(0)) & (live != fx.Int32(0)):
             fx.rocdl.s_sleep(LEAD_SLEEP)
-            cur = _load_i32_sys(rsrc_actl, flag_w)
-            bad = fx.Int32(ballot(T.i32, (lane < fx.Int32(npes)) & (cur != gen)))
+            bad = pending()
             live = alive(t_end)
         if bad != fx.Int32(0):
             spin_fail(site)
@@ -850,6 +872,19 @@ def gemm_queue(kc, n_mt):
     POLL_SL, TM, addr_ctl = kc.POLL_SL, kc.TM, kc.addr_ctl
     alive, arg_a2, arg_a2_scale = kc.alive, kc.arg_a2, kc.arg_a2_scale
     arg_disp, arg_disp_scale, arg_rowmap = kc.arg_disp, kc.arg_disp_scale, kc.arg_rowmap
+    if const_expr(kc.PARITY_ROWS):
+        ptr_t = fx.PointerType.get(fx.Uint8.ir_type, fx.AddressSpace.Global, 16)
+        first = fx.Int64(kc.par * fx.Int32(EPR * kc.CAP))
+
+        def from_row(arg, stride):
+            va = fx.Int64(fx.ptrtoint(arg)) + first * fx.Int64(stride)
+            return fx.inttoptr(ptr_t, va)
+
+        arg_disp, arg_disp_scale = (
+            from_row(arg_disp, kc.ROW),
+            from_row(arg_disp_scale, kc.ROW),
+        )
+        arg_rowmap = from_row(arg_rowmap, 8)
     arg_w1, arg_w1_scale, arg_w2 = kc.arg_w1, kc.arg_w1_scale, kc.arg_w2
     arg_w2_scale, bc, bid = kc.arg_w2_scale, kc.bc, kc.bid
     loc1, loc2 = kc.loc1, kc.loc2
@@ -2008,6 +2043,109 @@ def reduce_rows(kc, comb_base):
 
 
 @device_fn
+def reduce_arrival(kc):
+    """Sum a token chunk as soon as its top-k slots are there.
+
+    Idle slots hold 0xFFFFFFFF dwords, two bf16 NaNs. A slice is complete once
+    none is left, and is idle again before the launch ends: the peers write the
+    next launch's only after this rank's next rows. The peers' closes stay the
+    fallback, for a slot that does hold such NaNs or was never sent.
+    """
+    H, K, E, G, RED_CH = kc.H, kc.K, kc.E, kc.G, kc.RED_CH
+    lane, tok, gen, npes = kc.lane, kc.tok, kc.gen, kc.npes
+    spin_end, alive, spin_fail = kc.spin_end, kc.alive, kc.spin_fail
+    actl, ids = kc.rsrc_actl, kc.rsrc_ids
+    stride = int(kc.comb_slot_stride)
+    comb = create_buffer_resource_from_addr(
+        kc.peer_va(kc.rank, kc.off_comb_inp), num_records_bytes=kc.DEST_STRIDE * stride
+    )
+    out = create_buffer_resource_from_addr(kc.addr_out)
+    cf_w = fx.Int32(kc.CF_OFF // 4) + fx.Int32(
+        (lane < fx.Int32(npes)).select(lane, fx.Int32(0))
+    ) * fx.Int32(FLAG_STRIDE // 4)
+    if const_expr(kc.RED_SHARED):
+        shared = create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
+        )
+    for w in range(kc.wave_gid, tok * fx.Int32(RED_CH), G * 4):
+        t = w // fx.Int32(RED_CH)
+        ch = w - t * fx.Int32(RED_CH)
+        col = ch * fx.Int32(RED_ELEMS // 2) + lane * fx.Int32(4)
+        base = t * fx.Int32(K * stride // 4) + col
+        use = []
+        for k in range_constexpr(K):
+            gid = fx.Int32(
+                buffer_load(
+                    ids,
+                    t * fx.Int32(K) + fx.Int32(k),
+                    vec_width=1,
+                    dtype=T.i32,
+                    is_scalar=True,
+                )
+            )
+            use.append((gid >= fx.Int32(0)) & (gid < fx.Int32(E)))
+
+        def at(q, base=base):
+            return base + fx.Int32((q // 2) * (stride // 4) + (q % 2) * WAVE * 4)
+
+        def read(use=use, at=at):
+            vs, miss = [], fx.Int32(0)
+            for q in range_constexpr(2 * K):
+                v = fx.Vector(
+                    buffer_load(
+                        comb,
+                        at(q),
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=SCOPE_SYS | (1 << 31),
+                    )
+                )
+                vs.append(v)
+            for q in range_constexpr(2 * K):
+                for i in range_constexpr(4):
+                    hit = use[q // 2] & (fx.Int32(vs[q][i]) == fx.Int32(-1))
+                    miss = miss | fx.Int32(hit.select(fx.Int32(1), fx.Int32(0)))
+            return (*vs, fx.Int32(ballot(T.i32, miss != fx.Int32(0))))
+
+        a0, a1, a2, a3, a4, a5, a6, a7, bad = read()
+        end = spin_end()
+        live, n, shut = fx.Int32(1), fx.Int32(0), fx.Int32(0)
+        while (bad != fx.Int32(0)) & (live != fx.Int32(0)) & (shut == fx.Int32(0)):
+            fx.rocdl.s_sleep(4)
+            n = n + fx.Int32(1)
+            if (n & fx.Int32(255)) == fx.Int32(0):
+                cur = _load_i32_sys(actl, cf_w)
+                late = fx.Int32(ballot(T.i32, (lane < fx.Int32(npes)) & (cur != gen)))
+                shut = fx.Int32((late == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
+            a0, a1, a2, a3, a4, a5, a6, a7, bad = read()
+            live = alive(end)
+        if (bad != fx.Int32(0)) & (shut == fx.Int32(0)):
+            spin_fail(5)
+        got = [a0, a1, a2, a3, a4, a5, a6, a7]
+        idle = fx.Vector.from_elements([fx.Int32(-1)] * 4, dtype=fx.Int32)
+        accs = [fx.full(8, 0.0, fx.Float32) for _ in range_constexpr(2)]
+        for q in range_constexpr(2 * K):
+            buffer_store(idle, comb, at(q), mask=use[q // 2], cache_modifier=SCOPE_SYS)
+            v = fx.Vector(got[q]).bitcast(fx.BFloat16).to(fx.Float32)
+            v = use[q // 2].select(v, fx.full(8, 0.0, fx.Float32))
+            accs[q % 2] = accs[q % 2] + v
+        for j in range_constexpr(2):
+            if const_expr(kc.RED_SCALE != 1.0):
+                accs[j] = accs[j] * fx.Float32(kc.RED_SCALE)
+            res = accs[j].to(fx.BFloat16)
+            o_dw = t * fx.Int32(H // 2) + col + fx.Int32(j * WAVE * 4)
+            if const_expr(kc.RED_SHARED):
+                raw = buffer_load(
+                    shared, o_dw, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV
+                )
+                res = (
+                    res.to(fx.Float32)
+                    + fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
+                ).to(fx.BFloat16)
+            buffer_store(res.bitcast(fx.Int32), out, o_dw)
+
+
+@device_fn
 def reduce(kc):
     """5. REDUCE: once every peer closed, sum each token's top-k slots."""
     CF_OFF, E, G, GATE_C, H, K = kc.CF_OFF, kc.E, kc.G, kc.GATE_C, kc.H, kc.K
@@ -2025,6 +2163,9 @@ def reduce(kc):
             fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
         )
     # ======================== 5. REDUCE ========================
+    if const_expr(kc.ARRIVAL):
+        reduce_arrival(kc)
+        return
     if const_expr(kc.PEER_CLOSE):
         # A shard can execute on a helper. All four tags are then required,
         # but a CTA can consume them without a lead CTA and a second gate.

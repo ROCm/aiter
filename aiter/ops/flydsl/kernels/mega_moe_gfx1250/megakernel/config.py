@@ -535,6 +535,8 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         # W2 into 24 columns and read W1 in 512-deep K tiles.
         tile.update(tile_k=512, num_buffers=2)
         tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
+    if _m31_ep16(config):
+        tile["arrival"] = True
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
         if max_tokens_per_rank > 64:
@@ -782,7 +784,10 @@ def slots_variants(config) -> list:
         # alone, us a layer, two repeats, with _slots_tile's EP16 tiles,
         # before -> after: 8 tokens per rank 48.1 -> 44.6, 16 51.4 -> 46.3,
         # 24 57.1 -> 48.2, 32 53.0 -> 51.7, 40 55.3 -> 55.5; uniform 8 47.7
-        # -> 44.8, 16 48.9 -> 45.8, 24 49.7 -> 46.5. Not timed on 16 GPUs.
+        # -> 44.8, 16 48.9 -> 45.8, 24 49.7 -> 46.5. Reducing on arrival
+        # (slots_arrival_layout), later runs, medians of three: 8 44.0 ->
+        # 42.2, 16 46.5 -> 44.1, 24 48.2 -> 45.7, 32 51.6 -> 49.7, 40 55.4 ->
+        # 53.6. Not timed on 16 GPUs.
         steps = ((5, 16), (23, 32), (None, 64))
     if _dsv_24_local(config):
         # The two M16 ranges use identical tiles here. Use the spare
@@ -821,6 +826,22 @@ def slots_variants(config) -> list:
 def slots_ctl_region(i: int) -> str:
     """The arena control region of slots' i-th kernel."""
     return "slots_ctl" if i == 0 else f"slots_ctl{i}"
+
+
+def slots_arrival_layout(config) -> list | None:
+    """(cap, first row) of each slots kernel when they reduce on arrival
+    (protocol.reduce_arrival), else None. A rank may then be one launch behind
+    its peers, whose next rows must not land on the ones it still reads: every
+    kernel has rows of its own, twice, by launch parity. ``cap`` covers the
+    kernel's own receive bound only."""
+    if not _m31_ep16(config):
+        return None
+    out, first = [], 0
+    for _, hi, t in slots_variants(config):
+        cap = (hi + t["tile_m"] - 1) // t["tile_m"] * t["tile_m"]
+        out.append((cap, first))
+        first += 2 * config.experts_per_rank * cap
+    return out
 
 
 def slots_cap(config) -> int:
@@ -1382,11 +1403,20 @@ def slots_regions(config) -> dict:
     """The arena regions the slots megakernel adds ({} when it is off)."""
     if slots_reason(config) is not None:
         return {}
-    epr, cap = config.experts_per_rank, slots_cap(config)
-    regions = {
-        "slots_rows": epr * cap * wire_row(config),
-        "slots_rowmap": epr * cap * 8,
-    }
+    epr = config.experts_per_rank
+    arrival = slots_arrival_layout(config)
+    if arrival is None:
+        rows = epr * slots_cap(config)
+    else:
+        rows = arrival[-1][1] + 2 * epr * arrival[-1][0]
+    regions = {"slots_rows": rows * wire_row(config), "slots_rowmap": rows * 8}
+    if arrival is not None:
+        # What comb_inp holds, but idle at a pattern the reduce waits out.
+        regions["slots_comb"] = (
+            config.geometry.max_tokens_per_rank
+            * config.topk
+            * config.combine_slot_stride_for(0)
+        )
     for i in range(len(slots_variants(config))):
         regions[slots_ctl_region(i)] = ctl_arena_bytes(
             npes=config.world_size, experts_per_rank=epr
