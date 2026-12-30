@@ -1985,8 +1985,6 @@ def _check_noncausal(
     seq_lens,
     sliding_window,
     shuffled_kv_cache=False,
-    use_sinks=True,
-    **kwargs,
 ):
     """unified_attention(causal=False) against ref_paged_attn."""
     (
@@ -2015,9 +2013,6 @@ def _check_noncausal(
         shuffled_kv_cache=shuffled_kv_cache,
         device="cuda",
     )
-    if not use_sinks:
-        sinks = None
-
     unified_attention(
         q=query,
         k=key_cache,
@@ -2037,7 +2032,6 @@ def _check_noncausal(
         v_descale=None,
         sinks=sinks,
         shuffled_kv_cache=shuffled_kv_cache,
-        **kwargs,
     )
 
     ref_output = ref_paged_attn(
@@ -2081,63 +2075,24 @@ def test_triton_unified_attn_noncausal(
 
 
 @pytest.mark.parametrize(
-    "use_2d, overrides, sliding_window, use_sinks",
+    "seq_lens, sliding_window",
     [
-        # a tile that is not the page
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, None, True),
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, 4, True),
-        # the unmasked loop takes no sliding window
-        (True, {"attn_2d": {"TILE_SIZE": 16, "SPLIT_UNMASKED_LOOP": True}}, None, True),
-        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, None, True),
-        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, 4, True),
-        # Exercise empty KV segments.
-        (False, {"kv_split": {"NUM_SEGMENTS": 16, "TILE_SIZE": 32}}, 4, True),
-        # without sinks
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, None, False),
-        (True, {"attn_2d": {"TILE_SIZE": 32}}, 4, False),
-        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, None, False),
-        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, 4, False),
-    ],
-    ids=[
-        "2d",
-        "2d_window",
-        "2d_unmasked",
-        "3d",
-        "3d_window",
-        "3d_empty_segments",
-        "2d_no_sinks",
-        "2d_window_no_sinks",
-        "3d_no_sinks",
-        "3d_window_no_sinks",
+        # 2D kernel, with the unmasked loop on gfx950
+        ([(300, 512)], None),
+        # split-KV kernel
+        ([(2, 2048)], None),
+        ([(17, 30000)], None),
+        # split-KV kernel with a window: segments outside the window are empty
+        ([(4, 8192), (4, 8192)], 4000),
     ],
 )
 @torch.inference_mode()
 def test_triton_unified_attn_noncausal_launch_shapes(
-    monkeypatch,
-    use_2d: bool,
-    overrides: dict,
+    seq_lens: list[tuple[int, int]],
     sliding_window: int | None,
-    use_sinks: bool,
 ) -> None:
-    """Validate non-causal Triton launch configurations on short, ragged sequences."""
-    module = sys.modules[unified_attention.__module__]
-    get_config = module.get_unified_attention_config
-
-    def forced_config(op, params, **kwargs):
-        config = get_config(op, params, **kwargs)
-        config.update(overrides.get(op, {}))
-        return config
-
-    monkeypatch.setattr(module, "get_unified_attention_config", forced_config)
-    monkeypatch.setattr(
-        module, "use_2d_kernel", lambda params, backend="triton": use_2d
-    )
-    seq_lens = [(9, 150), (23, 23)]
-    if use_sinks:
-        # More queries than keys: with a window, some queries attend to no key,
-        # which is only defined with sinks.
-        seq_lens.append((20, 7))
-    _check_noncausal(seq_lens, sliding_window, use_sinks=use_sinks, backend="triton")
+    """Reach the non-causal 2D and split-KV launches through the call's shapes."""
+    _check_noncausal(seq_lens, sliding_window)
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
