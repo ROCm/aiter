@@ -186,8 +186,9 @@ def _issue_chunk(
                 _cp(s_mqk.index(slot), ws_inv_mqk, cc_off + (cc + C * C))
         if GATE:
             # Output norm gate rows [C, BW] (token stride gate_stride), tail rows unread.
-            g_t = g_off + (t0 * gate_stride).to(gl.int32)
-            _cp(s_g.index(slot), gate, g_t, m_v, ".cs")
+            # The chunk's first row in the 64-bit base, as `_cw_ldg` does: the gate can be a
+            # column of a projection past 2 GiB, beyond int32 offsets.
+            _cp(s_g.index(slot), gate + t0.to(gl.int64) * gate_stride, g_off, m_v, ".cs")
     if PARTS & 8:
         gl.amd.cdna4.async_copy.commit_group()
 
@@ -510,7 +511,7 @@ def _cw_walk(
             pp_off = ((prt0 + 2 * cg) * (2 * C)).to(gl.int32) + o_t
             _cp(s_pp.index(cg % 3), xp32, pp_off, (o_t < 2 * C) & lg, ".cv")
             m_g = ((rr < (tok_end - tg).to(gl.int32)) & lg)[:, None]
-            _cp(s_g.index(cg % 3), gate, g_off + (tg * gate_stride).to(gl.int32), m_g)
+            _cp(s_g.index(cg % 3), gate + tg.to(gl.int64) * gate_stride, g_off, m_g)
             if j + 2 < n_chunks:
                 t2 = tok_base + (j + 2) * C
                 nb = (j + 2) % 3

@@ -277,10 +277,13 @@ def k1_prepare_gluon(
     o_bt = gl.arange(0, C, layout=_BLK1)
     # beta's token stride: H when packed, else the projection it is sliced from.
     SB: gl.constexpr = H if STRIDE_BETA == 0 else STRIDE_BETA
-    b_base = bos * SB + i_h
+    # The tile's first row goes into the 64-bit base: beta can be a column of a projection
+    # past 2^30 elements, where the int32 offsets would reach the out-of-range sentinel and
+    # load 0.
+    beta_tile = beta_raw + (bos * SB + i_h)
     beta_raw_v = gl.amd.cdna4.buffer_load(
-        ptr=beta_raw,
-        offsets=gl.where(o_bt < actual_len, b_base.to(gl.int32) + o_bt * SB, 1 << 30),
+        ptr=beta_tile,
+        offsets=gl.where(o_bt < actual_len, o_bt * SB, 1 << 30),
     )
     o_ch = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_H))
     o_kh = gl.arange(0, KH, layout=gl.SliceLayout(0, _BLK_H))

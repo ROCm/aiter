@@ -1683,3 +1683,34 @@ def test_warmup_runs():
     from aiter.ops.triton.kimi_delta_attn import warmup_chunk_kimi_delta_attn
 
     warmup_chunk_kimi_delta_attn(beta_token_stride=12 * 3, state_row_stride=None)
+
+
+@pytest.mark.parametrize("lens", [[1100], [600, 500]], ids=["one", "two"])
+def test_beta_and_gate_sliced_from_a_projection_past_2gib(lens):
+    """beta and the output-norm gate handed as columns of one wide projection (a
+    caller's fused input projection) read what contiguous copies read, also past
+    the row where the projection crosses 2 GiB."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("the gfx950 Gluon K1 / K2 read beta and the gate at their stride")
+    H, T = 96, sum(lens)
+    _, kw, _ = _checkpoint_call(lens, H, norm=True)
+    cache0 = kw["state_cache"].clone()
+    beta = kw["beta"].to(dtype)
+    gate = kw["out_gate"]
+    # 2 MiB a row: the projection crosses 2 GiB at row 1,024. Only the two slices are read.
+    proj = torch.empty(T, 1 << 20, device=device, dtype=dtype)
+    proj[:, :H] = beta[0]
+    proj[:, H : H + H * K_DIM] = gate[0].flatten(1)
+    runs = []
+    for b, g in (
+        (beta, gate),
+        (
+            proj[:, :H].unsqueeze(0),
+            proj[:, H : H + H * K_DIM].unflatten(-1, (H, K_DIM)).unsqueeze(0),
+        ),
+    ):
+        kw["state_cache"].copy_(cache0)
+        chunk_kimi_delta_attn(**{**kw, "beta": b, "out_gate": g})
+        runs.append((kw["out"].clone(), kw["state_cache"].clone()))
+    assert torch.equal(runs[0][0], runs[1][0]), "output past the 2 GiB row"
+    assert torch.equal(runs[0][1], runs[1][1]), "final states"
