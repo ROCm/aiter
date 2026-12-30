@@ -172,9 +172,15 @@ def check_launch(hip, params, kind, size, tp, cus, bf16, guaranteed):
     resident = active.value * cus
     strided = "_strided" in name
     budget = resident // 2
-    if strided and kind == "one-shot" and tp == 2 and bf16 and threads == 512:
-        if active.value > 1:
-            budget = resident - cus
+    if (
+        strided
+        and kind == "one-shot"
+        and tp == 2
+        and bf16
+        and threads == 512
+        and active.value > 1
+    ):
+        budget = resident - cus
     assert 0 < blocks <= budget, (name, size, blocks, budget)
     # A short grid must visit more than one logical tile per block.
     covered = blocks * (threads // roles) * (1 if one_shot else tp) * 16
