@@ -17,11 +17,80 @@
 
 namespace aiter {
 
+// Rounds x to DTYPE_I precision, keeping it in fp32. This file is built with -ffast-math, which folds the
+// round trip float -> DTYPE_I -> float away; the empty asm keeps it.
+template <typename DTYPE_I>
+__device__ inline float round_scalar_to_input_type(float x)
+{
+    DTYPE_I h = opus::cast<DTYPE_I>(x);
+    asm("" : "+v"(h));
+    return opus::cast<float>(h);
+}
+
+template <typename DTYPE_I, int N>
+__device__ inline void round_to_input_type(opus::vector_t<float, N>& f)
+{
+    for(int i = 0; i < N; i++)
+    {
+        f[i] = round_scalar_to_input_type<DTYPE_I>(f[i]);
+    }
+}
+
+#if defined(__gfx950__)
+using bf16x2_vec = __bf16 __attribute__((ext_vector_type(2)));
+
+// Same as round_to_input_type for bf16, two values per v_cvt_pk_bf16_f32, widened back with a shift and a mask.
+// packed receives the bf16 pairs. It is a bf16x2 array on purpose: __builtin_bit_cast of a vector
+// element reads element 0 (llvm/llvm-project#95673), and an array element has its own address.
+template <int N>
+__device__ inline void round_to_bf16_pairs(opus::vector_t<float, N>& f, bf16x2_vec (&packed)[N / 2])
+{
+    using f32x2 = float __attribute__((ext_vector_type(2)));
+    for(int i = 0; i < N / 2; i++)
+    {
+        f32x2 v      = {f[2 * i], f[2 * i + 1]};
+        packed[i]    = __builtin_convertvector(v, bf16x2_vec);
+        uint32_t p   = __builtin_bit_cast(uint32_t, packed[i]);
+        f[2 * i]     = __builtin_bit_cast(float, p << 16);
+        f[2 * i + 1] = __builtin_bit_cast(float, p & 0xffff0000u);
+    }
+}
+
+template <int N>
+__device__ inline opus::vector_t<uint32_t, N> bf16_pairs_to_u32(const bf16x2_vec (&packed)[N])
+{
+    opus::vector_t<uint32_t, N> u;
+    for(int i = 0; i < N; i++)
+        u[i] = __builtin_bit_cast(uint32_t, packed[i]);
+    return u;
+}
+#endif
+
+// Rounds both elements of v to DTYPE_I precision, keeping them in fp32.
+template <typename DTYPE_I, typename V2>
+__device__ inline void round_pair_to_input_type(V2& v)
+{
+#if defined(__gfx950__)
+    if constexpr(std::is_same_v<DTYPE_I, opus::bf16_t>)
+    {
+        using f32x2 = float __attribute__((ext_vector_type(2)));
+        f32x2 x     = {v[0], v[1]};
+        uint32_t p  = __builtin_bit_cast(uint32_t, __builtin_convertvector(x, bf16x2_vec));
+        v[0]        = __builtin_bit_cast(float, p << 16);
+        v[1]        = __builtin_bit_cast(float, p & 0xffff0000u);
+        return;
+    }
+#endif
+    v[0] = round_scalar_to_input_type<DTYPE_I>(v[0]);
+    v[1] = round_scalar_to_input_type<DTYPE_I>(v[1]);
+}
+
 // Whole-row bf16 RMSNorm for hidden sizes up to 8192: one workgroup per row (several one-wave rows per workgroup at
 // large m), every thread holds CPT 16-byte chunks of the row in registers, fp32 math with one rounding to bf16. The x
 // loads of every wave go out before any weight load (the CU serves memory requests in order, so the weight loads, L2
 // hits, cannot delay the x data the row waits for), and w is converted to fp32 in the latency of the cross-wave
-// reduction; the output is (x * r) * w. On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written
+// reduction; the output is (x * r) * w, with x * r rounded to bf16 first for MS (the T5 rounding; no add, so x needs
+// none). On gfx942 / gfx950 x is read with non-temporal buffer loads and out is written
 // with sc1 (write-through) buffer stores. rmsnorm() runs it on gfx950, where it measured faster than
 // add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
@@ -48,7 +117,7 @@ constexpr int kStoreSC1 = RT;
 // each wave with wave_reduce, and over the waves through one LDS slot per wave (written by the wave's last lane,
 // summed by every thread), so any number of waves per workgroup and either wave size works. The wave size is the
 // device pass's own (not a template argument: the host pass would name another instance on 32-lane targets).
-template <int CPT, int NT>
+template <int CPT, int NT, bool MS>
 __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
                                                          const void* __restrict__ x,
                                                          const void* __restrict__ w,
@@ -140,11 +209,11 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
             // (x * r) * w, as add_rmsnorm_quant_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
             // which r = 0 (an overflowing sum of squares) turns into NaN
 #pragma clang fp reassociate(off)
+            opus::fp32x2_t y = bf16x2_to_f32(xv[i][k]) * r;
+            if constexpr(MS)
+                round_pair_to_input_type<opus::bf16_t>(y);
             // number<5>: round to nearest even whatever OPUS_FP32_to_BF16_DEFAULT the module sets
-            o[k] = __builtin_bit_cast(
-                uint32_t,
-                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
-                                         opus::number<5>{}));
+            o[k] = __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(y * wf[i][k], opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * NT + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
@@ -167,16 +236,16 @@ constexpr int kMaxWaves = 16;
 // L2 per CU on gfx950: 4 MiB per 32-CU XCD
 constexpr int64_t kL2BytesPerCU = 128 << 10;
 
-template <int CPT, int W>
+template <int CPT, int W, bool MS>
 void launch_waves(int waves, void* out, const void* x, const void* w, float eps, int chunks, int64_t m,
                   int64_t x_stride, int64_t out_stride, hipStream_t stream)
 {
     if constexpr(W < kMaxWaves / CPT)
     {
         if(waves > W)
-            return launch_waves<CPT, W + 1>(waves, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+            return launch_waves<CPT, W + 1, MS>(waves, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
     }
-    row_rmsnorm_kernel<CPT, W * kWave><<<(unsigned)m, W * kWave, 0, stream>>>(
+    row_rmsnorm_kernel<CPT, W * kWave, MS><<<(unsigned)m, W * kWave, 0, stream>>>(
         out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2));
 }
 
@@ -184,7 +253,7 @@ void launch_waves(int waves, void* out, const void* x, const void* w, float eps,
 // 64-lane waves (one chunk per lane) and 2 * RPW rows on 32-lane waves (two chunks per lane); the launch sizes the
 // grid from the device's wave size to match. A row never spans waves, so its sum needs only the wave reduction: no
 // LDS and no barrier, and lanes of rows past m exit at once. The wave size is the device pass's own, as above.
-template <int RPW>
+template <int RPW, bool MS>
 __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __restrict__ out,
                                                                        const void* __restrict__ x,
                                                                        const void* __restrict__ w,
@@ -243,10 +312,10 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
         {
             // (x * r) * w, as above
 #pragma clang fp reassociate(off)
-            o[k] = __builtin_bit_cast(
-                uint32_t,
-                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
-                                         opus::number<5>{}));
+            opus::fp32x2_t y = bf16x2_to_f32(xv[i][k]) * r;
+            if constexpr(MS)
+                round_pair_to_input_type<opus::bf16_t>(y);
+            o[k] = __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(y * wf[i][k], opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
@@ -296,8 +365,9 @@ inline int arch_rows_min_rows_per_cu()
 // chunks per thread where that takes fewer waves. The thread count is the row's chunks per thread rounded up to
 // whole waves. Measured on MI355X against add_rmsnorm_quant_kernel (HIP graph, cold, hidden 8..8192,
 // M = 1..65536).
-inline void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
-                   int64_t out_stride, int cu_num, int rows_min_rows_per_cu, hipStream_t stream)
+template <bool MS>
+void launch(void* out, const void* x, const void* w, float eps, int64_t m, int64_t n, int64_t x_stride,
+            int64_t out_stride, int cu_num, int rows_min_rows_per_cu, hipStream_t stream)
 {
     const int chunks = (int)(n / 8);
     const int waves1 = (chunks + kWave - 1) / kWave;
@@ -305,16 +375,16 @@ inline void launch(void* out, const void* x, const void* w, float eps, int64_t m
     if(waves1 == 1 && m >= rows_min_rows_per_cu * (int64_t)cu_num)
     {
         const int64_t rows_per_wg = kRowsPerWG * kWave / (int)get_warp_size_func();
-        row_rmsnorm_rows_kernel<kRowsPerWG>
+        row_rmsnorm_rows_kernel<kRowsPerWG, MS>
             <<<(unsigned)((m + rows_per_wg - 1) / rows_per_wg), kRowsPerWG * kWave, 0, stream>>>(
                 out, x, w, eps, 1.0f / (chunks * 8), chunks, (uint32_t)(x_stride * 2), (uint32_t)(out_stride * 2),
                 (int)m);
         return;
     }
     if(m > cu_num && waves2 < waves1)
-        launch_waves<2, 1>(waves2, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+        launch_waves<2, 1, MS>(waves2, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
     else
-        launch_waves<1, 1>(waves1, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
+        launch_waves<1, 1, MS>(waves1, out, x, w, eps, chunks, m, x_stride, out_stride, stream);
 }
 
 } // namespace row_rmsnorm
@@ -323,7 +393,7 @@ inline void launch(void* out, const void* x, const void* w, float eps, int64_t m
 // MXFP8 ASM GEMM A-scale layout (shuffle_mxfp8fp4_scale bytes),
 //     scale[(row / 32) * n + (g / 4) * 128 + (row % 32) * 4 + g % 4],
 // and the grid is padded to a multiple of 32 rows whose blocks only write the pad scales (0x7F).
-template <typename DTYPE_I, typename DTYPE_O, int BlockSize, int thread_data_size, bool ADD_RESIDUAL=true, bool FUSE_QUANT=true, bool interleave = false, int num_row = 1, bool scale_m32k4 = false>
+template <typename DTYPE_I, typename DTYPE_O, int BlockSize, int thread_data_size, bool ADD_RESIDUAL=true, bool FUSE_QUANT=true, bool interleave = false, int num_row = 1, bool scale_m32k4 = false, bool model_sensitive = false>
 __global__ void add_rmsnorm_quant_kernel(
     DTYPE_O* out,
     DTYPE_I* residual_out,
@@ -410,6 +480,10 @@ __global__ void add_rmsnorm_quant_kernel(
             constexpr bool use_prefetch = decltype(use_prefetch_tag)::value;
             out_ptr = reinterpret_cast<DTYPE_O_STORE*>(out + idx * static_cast<int64_t>(out_stride));
             auto buffer_out = opus::make_gmem<DTYPE_O_STORE>(out_ptr, oob_o * sizeof(DTYPE_O_STORE));
+#if defined(__gfx950__)
+            constexpr bool pk_bf16 = model_sensitive && std::is_same_v<DTYPE_I, opus::bf16_t>;
+            bf16x2_vec sum_pairs[pk_bf16 && ADD_RESIDUAL ? thread_data_size / 2 : 1];
+#endif
 
             if constexpr(ADD_RESIDUAL)
             {
@@ -420,6 +494,16 @@ __global__ void add_rmsnorm_quant_kernel(
                 {
                     thread_data_float[i] = static_cast<float>(thread_data_i[i]) + static_cast<float>(thread_data_residual_in[i]);
                 }
+                // model_sensitive: normalize the rounded sum, the same values residual_out stores
+                if constexpr(model_sensitive)
+                {
+#if defined(__gfx950__)
+                    if constexpr(pk_bf16)
+                        round_to_bf16_pairs<thread_data_size>(thread_data_float, sum_pairs);
+                    else
+#endif
+                        round_to_input_type<DTYPE_I, thread_data_size>(thread_data_float);
+                }
 
                 if constexpr(use_prefetch)
                 {
@@ -428,7 +512,12 @@ __global__ void add_rmsnorm_quant_kernel(
                     thread_data_i = load_vector_nbytes<DTYPE_I, thread_data_size, load_chunk_bytes, load_aux, interleave, interleave_size>(buffer_input, row_offset);
                 }
 
-                store_vector<DTYPE_I, float, thread_data_size, load_aux, interleave, interleave_size, num_load_inst, DTYPE_I>(buffer_residual_out, thread_data_float, row_offset);
+#if defined(__gfx950__)
+                if constexpr(pk_bf16)
+                    store_vector<DTYPE_I, DTYPE_I, thread_data_size, load_aux, interleave, interleave_size, num_load_inst, DTYPE_I>(buffer_residual_out, __builtin_bit_cast(vec_i, bf16_pairs_to_u32(sum_pairs)), row_offset);
+                else
+#endif
+                    store_vector<DTYPE_I, float, thread_data_size, load_aux, interleave, interleave_size, num_load_inst, DTYPE_I>(buffer_residual_out, thread_data_float, row_offset);
                 
                 if constexpr(use_prefetch)
                 {
@@ -453,6 +542,17 @@ __global__ void add_rmsnorm_quant_kernel(
             }
 
             float square_sum = 0.0f;
+#if defined(__gfx950__)
+            // bf16 squares are exact in fp32, so the sum can come straight from the pairs before they are widened
+            if constexpr(pk_bf16 && ADD_RESIDUAL)
+            {
+                for(int i = 0; i < thread_data_size / 2; i++)
+                {
+                    square_sum = __builtin_amdgcn_fdot2_f32_bf16(sum_pairs[i], sum_pairs[i], square_sum, false);
+                }
+            }
+            else
+#endif
             for(int i = 0; i < thread_data_size; i++)
             {
                 // asm volatile("v_fmac_f32_e32 %0, %1, %1" : "+v"(square_sum) : "v"(thread_data_float[i]));
@@ -484,6 +584,9 @@ __global__ void add_rmsnorm_quant_kernel(
             const float weight_offset = gemma_norm ? 1.0f : 0.0f;
             for(int i = 0; i < thread_data_size / 2; i++)
             {
+                // model_sensitive: round the normalized value before the weight multiply
+                if constexpr(model_sensitive)
+                    round_pair_to_input_type<DTYPE_I>(thread_data_float2[i]);
                 vec2_f& thread_data_weight_float2 = rcp;
                 thread_data_weight_float2[0] = static_cast<float>(thread_data_weight[2 * i]) + weight_offset;
                 thread_data_weight_float2[1] = static_cast<float>(thread_data_weight[2 * i + 1]) + weight_offset;
@@ -640,10 +743,10 @@ __global__ void add_rmsnorm_quant_kernel(
         core_loop(std::false_type{});
     }
 
-#define ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave) \
-    ADD_RMSNORM_QUANT_KERNEL_IMPL_M(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, false)
+#define ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, MODEL_SENSITIVE) \
+    ADD_RMSNORM_QUANT_KERNEL_IMPL_M(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, false, MODEL_SENSITIVE)
 
-#define ADD_RMSNORM_QUANT_KERNEL_IMPL_M(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, SCALE_M32K4) \
+#define ADD_RMSNORM_QUANT_KERNEL_IMPL_M(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, SCALE_M32K4, MODEL_SENSITIVE) \
     AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "quant_kernel", [&] {                    \
     using DTYPE_I = typename hip2opus<scalar_t>::type;                                        \
     using DTYPE_OO = std::conditional_t<FUSE_QUANT, DTYPE_O, DTYPE_I>; \
@@ -654,7 +757,7 @@ __global__ void add_rmsnorm_quant_kernel(
     const int grid_rows = SCALE_M32K4 ? (m + 31) / 32 * 32 : m; \
     dim3 grid((grid_rows + num_row_per_block - 1) / num_row_per_block); \
     dim3 block(BlockSize); \
-    add_rmsnorm_quant_kernel<DTYPE_I, DTYPE_OO, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, num_row_per_block, SCALE_M32K4><<<grid, block, 0, stream>>>(reinterpret_cast<DTYPE_OO*>(out.data_ptr()), \
+    add_rmsnorm_quant_kernel<DTYPE_I, DTYPE_OO, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, interleave, num_row_per_block, SCALE_M32K4, MODEL_SENSITIVE><<<grid, block, 0, stream>>>(reinterpret_cast<DTYPE_OO*>(out.data_ptr()), \
                                                                                                      reinterpret_cast<DTYPE_I*>(residual_out.data_ptr()), \
                                                                                                      reinterpret_cast<float*>(scale.data_ptr()), \
                                                                                                      reinterpret_cast<DTYPE_I*>(input.data_ptr()), \
@@ -663,19 +766,22 @@ __global__ void add_rmsnorm_quant_kernel(
                                                                                                      epsilon, gemma_norm, m, n, input_stride, residual_in_stride, residual_out_stride, out_stride, group_size, shuffle_scale, emit_e8m0_scale); \
                                                                                                      });
 
+// These if constexpr are outside a template, so every branch is instantiated. A FUSE_QUANT instance
+// always gets model_sensitive false, so there is no T5 quant kernel and the quant branch of a
+// non-quant entry point adds no extra kernels.
 #define ADD_RMSNORM_QUANT_KERNEL_IMPL(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT) \
     if constexpr((thread_data_size > 8)) { \
         if constexpr(FUSE_QUANT) { \
             if (group_size == 0) { \
-                ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true); \
+                ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true, false); \
             } else { \
-                ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, false); \
+                ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, false, false); \
             } \
         } else { \
-            ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true); \
+            ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true, kModelSensitive); \
         } \
     } else { \
-        ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true); \
+        ADD_RMSNORM_QUANT_KERNEL_IMPL_(DTYPE_O, BlockSize, thread_data_size, ADD_RESIDUAL, FUSE_QUANT, true, (FUSE_QUANT ? false : kModelSensitive)); \
     }
 
 // A grouped quant needs `group_size % thread_data_size == 0`: the group is
@@ -719,7 +825,7 @@ __global__ void add_rmsnorm_quant_kernel(
 // m32k4 scale layout: fp8 + e8m0 + group_size 32. Same width buckets as the grouped
 // dispatch above; 32 % thread_data_size == 0 holds for every bucket used here.
 #define RMSNORM_QUANT_M32K4_IMPL(BlockSize, thread_data_size, ADD_RESIDUAL) \
-    ADD_RMSNORM_QUANT_KERNEL_IMPL_M(opus::fp8_t, BlockSize, thread_data_size, ADD_RESIDUAL, true, (thread_data_size <= 8), true)
+    ADD_RMSNORM_QUANT_KERNEL_IMPL_M(opus::fp8_t, BlockSize, thread_data_size, ADD_RESIDUAL, true, (thread_data_size <= 8), true, false)
 
 #define RMSNORM_QUANT_M32K4_DISPATCH(ADD_RESIDUAL) \
     if (n <= 512) { \
@@ -827,6 +933,7 @@ __global__ void add_rmsnorm_quant_kernel(
         const int cu_num = get_num_cu_func();
 
         const bool emit_e8m0_scale = scale.element_size() == 1;
+        constexpr bool kModelSensitive = false;
         AITER_CHECK(!emit_e8m0_scale || group_size != 0, __func__,
                     " e8m0 byte scale requires group_size != 0");
         if(scale_layout_m32k4)
@@ -914,6 +1021,7 @@ __global__ void add_rmsnorm_quant_kernel(
         const int cu_num = get_num_cu_func();
 
         const bool emit_e8m0_scale = scale.element_size() == 1;
+        constexpr bool kModelSensitive = false;
         AITER_CHECK(!emit_e8m0_scale || group_size != 0, __func__,
                     " e8m0 byte scale requires group_size != 0");
         if(scale_layout_m32k4)
@@ -970,7 +1078,8 @@ __global__ void add_rmsnorm_quant_kernel(
         aiter_tensor_t& residual_out,
         aiter_tensor_t& weight,
         double epsilon,
-        bool gemma_norm = false
+        bool gemma_norm = false,
+        bool model_sensitive = false
     )
     {
         // A failed check has to reach Python as an exception, not abort() the
@@ -993,18 +1102,27 @@ __global__ void add_rmsnorm_quant_kernel(
         const hipStream_t stream = aiter::getCurrentHIPStream();
         const int cu_num = get_num_cu_func();
 
-        if(out.dtype() == AITER_DTYPE_bf16)
-        {
-            ADD_RMSNORM_KERNEL_DISPATCH(opus::bf16_t, true, false);
-        }
-        else if(out.dtype() == AITER_DTYPE_fp16)
-        {
-            ADD_RMSNORM_KERNEL_DISPATCH(opus::fp16_t, true, false);
-        }
+#define ADD_RMSNORM_DTYPE_DISPATCH(MS)                                                             \
+    {                                                                                              \
+        constexpr bool kModelSensitive = MS;                                                       \
+        if(out.dtype() == AITER_DTYPE_bf16)                                                        \
+        {                                                                                          \
+            ADD_RMSNORM_KERNEL_DISPATCH(opus::bf16_t, true, false);                                \
+        }                                                                                          \
+        else if(out.dtype() == AITER_DTYPE_fp16)                                                   \
+        {                                                                                          \
+            ADD_RMSNORM_KERNEL_DISPATCH(opus::fp16_t, true, false);                                \
+        }                                                                                          \
+        else                                                                                       \
+        {                                                                                          \
+            AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype())); \
+        }                                                                                          \
+    }
+        if(model_sensitive)
+            ADD_RMSNORM_DTYPE_DISPATCH(true)
         else
-        {
-            AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
-        }
+            ADD_RMSNORM_DTYPE_DISPATCH(false)
+#undef ADD_RMSNORM_DTYPE_DISPATCH
     }
 
 #define RMSNORM_KERNEL_DISPATCH(DTYPE_O, ADD_RESIDUAL, FUSE_QUANT) \
@@ -1029,7 +1147,8 @@ __global__ void add_rmsnorm_quant_kernel(
         aiter_tensor_t& input,
         aiter_tensor_t& weight,
         double epsilon,
-        bool gemma_norm = false
+        bool gemma_norm = false,
+        bool model_sensitive = false
     )
     {
         // A failed check has to reach Python as an exception, not abort() the
@@ -1076,10 +1195,31 @@ __global__ void add_rmsnorm_quant_kernel(
         // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
         if(row_kernel)
         {
-            row_rmsnorm::launch(out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n,
-                                input_stride, out_stride, cu_num, rows_min_rows_per_cu, stream);
+            (model_sensitive ? row_rmsnorm::launch<true> : row_rmsnorm::launch<false>)(
+                out.data_ptr(), input.data_ptr(), weight.data_ptr(), (float)epsilon, m, n, input_stride, out_stride,
+                cu_num, rows_min_rows_per_cu, stream);
+            return;
         }
-        else if(out.dtype() == AITER_DTYPE_bf16)
+        // The gfx1250 128 x 32 instance below has no T5 variant.
+        if(model_sensitive)
+        {
+            constexpr bool kModelSensitive = true;
+            if(out.dtype() == AITER_DTYPE_bf16)
+            {
+                RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
+            }
+            else if(out.dtype() == AITER_DTYPE_fp16)
+            {
+                RMSNORM_KERNEL_DISPATCH(opus::fp16_t, false, false);
+            }
+            else
+            {
+                AITER_CHECK(false, __func__, " not support output type: ", AiterDtype_to_str(out.dtype()));
+            }
+            return;
+        }
+        constexpr bool kModelSensitive = false;
+        if(out.dtype() == AITER_DTYPE_bf16)
         {
             // More data per thread reduces the waves and LDS reduction traffic per row.
             // gfx1250 row sweep at n = 4096 (CUDA Graph, 256 x 16 -> 128 x 32): 512 rows
