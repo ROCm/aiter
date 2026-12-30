@@ -147,7 +147,7 @@ def test_mx32_kernel_name_suffixes():
     assert parse32(generic + "_aspre")["a_scale_preshuffled"]
     assert parse32(compute + "_l2pf_aspre")["l2_prefetch"]
     assert parse32(compute + "_aspre_l2pf") is None
-    for tail in ("_pl", "_l2pf"):
+    for tail in ("_pl", "_l2pf", "_pf3", "_nm_pf1", "_pf0_pf2", "_fm9", "_fm4_fm4"):
         assert bmm.parse_bmm_mx32_kernel_name(batched + tail) is None
         assert parse32(generic + tail) is None
 
@@ -265,16 +265,87 @@ def test_bmm_mx32_row_schedule_cache(captured_launch, monkeypatch):
     assert "next_tile_prefetch" not in _bound(prefill[0])
 
 
+def test_mx32_tuned_schedule(captured_launch, monkeypatch):
+    """Tuned grid order and prefetch override the policy without changing its fence."""
+    monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
+    tile = (128, 128, 256, 2, 2, 4)
+    for mode in bmm.NextTilePrefetch:
+        for n_major in (False, True):
+            name = bmm.bmm_mx32_kernel_name(
+                *tile, next_tile_prefetch=mode, n_major=n_major
+            )
+            assert name.endswith(f"_pf{mode.value}" + ("_nm" if n_major else ""))
+            _run_meta_mx32(name, 480, 5120, 2304)
+            args, key = captured_launch[-1]
+            assert args[-3:] == key[-3:] == (mode, 8, n_major)
+    assert len({key for _, key in captured_launch}) == 6
+
+    # With just a grid override, keep the selected prefetch or the kernel default.
+    name = bmm.bmm_mx32_kernel_name(*tile, n_major=True)
+    _run_meta_mx32(name, 640, 5120, 2304)
+    assert captured_launch[-1][1][-3:] == (bmm.NextTilePrefetch.NEXT_K_STEP, 8, True)
+    _run_meta_mx32(name, 2048, 5120, 2304)
+    assert captured_launch[-1][1][-3:] == (None, 0, True)
+
+
+def test_mx32_tuned_barrier(captured_launch, monkeypatch):
+    """An explicit zero disables the split even when the heuristic picks eight."""
+    monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
+    tile = (128, 128, 256, 2, 2, 4)
+    for count in range(9):
+        name = bmm.bmm_mx32_kernel_name(*tile, wmma_in_barrier=count)
+        assert name.endswith(f"_fm{count}")
+        _run_meta_mx32(name, 480, 5120, 2304)
+        args, key = captured_launch[-1]
+        assert args[-3:] == key[-3:] == (bmm.NextTilePrefetch.NEXT_K_STEP, count, True)
+    assert len({key for _, key in captured_launch}) == 9
+
+    # No automatic prefetch or grid order for this larger problem.
+    _run_meta_mx32(bmm.bmm_mx32_kernel_name(*tile) + "_fm4", 2048, 5120, 2304)
+    assert captured_launch[-1][1][-3:] == (None, 4, False)
+
+
+def test_mx32_tuned_schedule_constraints():
+    name = bmm.bmm_mx32_kernel_name(64, 64, 512, 2, 2, 4)
+    assert bmm.fused_quant_kernel_ok(name + "_pd2_pf0_nm", w_scale_32x32=True)
+    assert not bmm.fused_quant_kernel_ok(name + "_pd2_pf1", w_scale_32x32=True)
+    assert bmm.fused_quant_kernel_ok(name + "_pd2_fm4", w_scale_32x32=True)
+    assert not bmm.fused_quant_kernel_ok(name + "_fm5", w_scale_32x32=True)
+    single = name.replace("_nb4", "_nb1")
+    assert not bmm.fused_quant_kernel_ok(single + "_fm1", w_scale_32x32=True)
+    for cluster in ("_cm1_cn2", "_cm2_cn1"):
+        base = name.replace("_cm1_cn1", cluster)
+        assert bmm.fused_quant_kernel_ok(base + "_pf1", w_scale_32x32=True)
+        for tail in ("_nm", "_pf2"):
+            assert not bmm.fused_quant_kernel_ok(base + tail, w_scale_32x32=True)
+
+
 def test_mx32_barrier_budget(monkeypatch):
     monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
-    for tile_m, expected in ((64, 4), (128, 8), (192, 8)):
-        name = bmm.bmm_mx32_kernel_name(tile_m, 128, 256, 2, 2, 3)
+    for tile_m, buffers, expected in (
+        (32, 3, 2),
+        (64, 3, 4),
+        (128, 3, 4),
+        (128, 4, 8),
+        (192, 3, 4),
+        (256, 3, 8),
+    ):
+        name = bmm.bmm_mx32_kernel_name(tile_m, 128, 256, 2, 2, buffers)
         cfg = bmm.parse_bmm_mx32_kernel_name(name)
         assert bmm._mx32_pipeline(cfg, 1, 64, 256, 1024) == (
             bmm.NextTilePrefetch.NEXT_K_STEP,
             expected,
             False,
         )
+
+
+def test_mx32_batched_grid_order(monkeypatch):
+    monkeypatch.setattr(bmm, "get_cu_num", lambda: 256)
+    name = bmm.bmm_mx32_kernel_name(128, 128, 256, 2, 2, 3)
+    cfg = bmm.parse_bmm_mx32_kernel_name(name)
+    assert bmm._mx32_pipeline(cfg, 1, 512, 1024, 4096)[2] is False
+    assert bmm._mx32_pipeline(cfg, 8, 512, 1024, 4096)[2] is True
+    assert bmm._mx32_pipeline(cfg, 8, 513, 1024, 4096) == ()
 
 
 def _build_mx32(**overrides):
@@ -336,7 +407,8 @@ def test_mx32_independent_pipeline_controls(monkeypatch):
     assert "_bnt_pf2_fm4" in name
 
 
-def test_gate_up_launch_binds_fuse_act_mul(captured_launch):
+@pytest.mark.parametrize("suffix", ["", "_pf2_fm1_nm"])
+def test_gate_up_launch_binds_fuse_act_mul(captured_launch, suffix):
     n2, k, m = 4608, 5120, 8
     fp8 = torch.float8_e4m3fn
     name = "flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1"
@@ -348,16 +420,20 @@ def test_gate_up_launch_binds_fuse_act_mul(captured_launch):
         torch.empty(m, n2 // 2, dtype=fp8, device="meta"),
         torch.empty(m, n2 // 64, dtype=torch.uint8, device="meta"),
         10.0,
-        name,
+        name + suffix,
     )
-    bound = _bound(captured_launch[-1][0])
+    args, key = captured_launch[-1]
+    bound = _bound(args)
     assert bound["fuse_act_mul"] is True and bound["act_limit"] == 10.0
     assert bound["fuse_quant_out"] is True
     # The interleaved gate/up epilogue of the shared experts is a different
     # mode: this launch leaves it off.
     assert bound["gate_up"] is False and bound["swiglu_limit"] == 0.0
     assert bound["swiglu_oai"] is False
-    assert "next_tile_prefetch" not in bound
+    if suffix:
+        assert args[-3:] == key[-3:] == (bmm.NextTilePrefetch.NEXT_K_STEP, 1, True)
+    else:
+        assert "next_tile_prefetch" not in bound
 
 
 def test_mxfp8_32_launch_uses_default_schedule(monkeypatch):

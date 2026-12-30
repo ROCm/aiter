@@ -1101,9 +1101,15 @@ def test_mx32_row_schedule():
 
     torch.manual_seed(SEED)
     batch, m, n = 2, 67, 256
-    # Ragged K, a single K-step, drain without steady iterations, and refills.
-    for nb, tile_k, k in ((2, 256, 576), (2, 128, 640), (3, 256, 768), (4, 256, 1792)):
-        name = bmm.bmm_mx32_kernel_name(64, 128, tile_k, 2, 2, nb)
+    # Ragged K, a single K-step, drain, refills and a multi-row barrier split.
+    for tile_m, nb, tile_k, k in (
+        (64, 2, 256, 576),
+        (64, 2, 128, 640),
+        (64, 3, 256, 768),
+        (64, 4, 256, 1792),
+        (256, 3, 256, 1792),
+    ):
+        tile = (tile_m, 128, tile_k, 2, 2, nb)
         x, sx = quant_act_e8m0(blockwise_randn(m, batch, k, dtype=dtypes.bf16), 32)
         w, sw = quant_weight_e8m0(
             blockwise_randn(batch, n, k, dtype=dtypes.bf16), 32, 32
@@ -1111,24 +1117,27 @@ def test_mx32_row_schedule():
         reference = bmm_dequant_reference(x, sx, w, sw)
         shuffled = shuffle_weight(w)
         expected = None
-        schedules = [()]
+        names = [bmm.bmm_mx32_kernel_name(*tile)]
         if k % tile_k == 0:
-            schedules += [(None, 4, False), (None, 0, True), (1, 3, False)]
-            schedules += [
-                (int(mode), count, count == 4)
+            names += [names[0] + suffix for suffix in ("_fm4", "_nm", "_pf1_fm3")]
+            names += [
+                bmm.bmm_mx32_kernel_name(
+                    *tile,
+                    next_tile_prefetch=mode,
+                    wmma_in_barrier=count,
+                    n_major=count == 4,
+                )
                 for mode in bmm.NextTilePrefetch
                 for count in (0, 4, 8)
             ]
-        for schedule in schedules:
+        for name in names:
             out = torch.full((m, batch, n), float("nan"), dtype=dtypes.bf16)
-            with mock.patch.object(
-                bmm, "_mx32_pipeline", return_value=schedule
-            ) as pick:
+            with mock.patch.object(bmm, "_mx32_pipeline", return_value=()) as pick:
                 bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
                     x, shuffled, sx, sw, out, kernel_name=name, w_scale_32x32=True
                 )
                 assert pick.called == (k % tile_k == 0)
-            check_batches(out, reference, f"K={k} schedule={schedule}", 64)
+            check_batches(out, reference, f"K={k} {name}", tile_m)
             if expected is None:
                 expected = out
             else:

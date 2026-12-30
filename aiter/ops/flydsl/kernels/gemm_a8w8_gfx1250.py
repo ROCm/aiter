@@ -1265,6 +1265,9 @@ def build_gemm_a8w8_task(
                         if nxt_cluster_sync:
                             cluster.cluster_barrier()
                     if const_expr(wmma_in_barrier):
+                        if const_expr(barrier_wmma_info.start):
+                            _mma_range(operands, 0, barrier_wmma_info.start)
+                            rocdl.sched_barrier(0)
                         _split_fence(barrier_wmma_info, operands)
                         wmma_issued = barrier_wmma_info.stop
                     else:
@@ -1413,6 +1416,14 @@ def build_gemm_a8w8_task(
                 if const_expr(not wmma_in_barrier):
                     return None
                 start = n_acc - wmma_in_barrier
+            elif const_expr(
+                next_tile_prefetch == NextTilePrefetch.NEXT_K_STEP
+                and n_acc >= 32
+                and wmma_in_barrier > wmma_n_rep
+            ):
+                # On tall wave tiles, retire one A row before the multi-row
+                # split. The remaining rows still overlap the next LDS reads.
+                start = wmma_n_rep
             else:
                 start = 0
             return BarrierWmmaInfo(
