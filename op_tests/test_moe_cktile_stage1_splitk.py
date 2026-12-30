@@ -48,7 +48,12 @@ from aiter.ops.shuffle import (
     shuffle_weight,
     shuffle_weight_a16w4,
 )
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import (
+    assertAllclose,
+    benchmark,
+    checkAllclose,
+    run_perftest,
+)
 from aiter.utility import fp4_utils
 
 # gfx942 also builds the bf16 CK-Tile instances, but like test_moe_2stage.py
@@ -101,6 +106,43 @@ def test_cktile_stage1_rejects_unaligned_model_dim(monkeypatch):
         cktile_moe_stage1(
             hidden_states, w1, w2, None, None, None, None, 2, 16, None, None
         )
+
+
+def test_cktile_stage1_bias_strided_topk_ids(monkeypatch):
+    """The bias step picks each row's expert from a column step of topk_ids."""
+    torch.manual_seed(0)
+    E, topk, token, model_dim = 32, 4, 16, 256
+    rows, n = token * topk, 2 * INTER_DIM
+    ids = torch.randint(0, E, (token, 2 * topk), dtype=dtypes.i32, device="cuda")
+    topk_ids = ids[:, ::2]
+    gemm1_out = torch.randn(rows, n, dtype=torch.bfloat16, device="cuda")
+    bias = 4 * torch.randn(E, n, device="cuda")
+    # Only the step after GEMM1 reads topk_ids, so GEMM1 returns fixed values.
+    monkeypatch.setattr(
+        aiter, "moe_cktile2stages_gemm1", lambda *args: args[2].copy_(gemm1_out)
+    )
+    out = cktile_moe_stage1(
+        torch.empty(token, model_dim, dtype=torch.bfloat16, device="cuda"),
+        torch.empty(E, n, model_dim, dtype=torch.bfloat16, device="cuda"),
+        torch.empty(E, model_dim, INTER_DIM, dtype=torch.bfloat16, device="cuda"),
+        None,
+        None,
+        None,
+        None,
+        topk,
+        16,
+        None,
+        None,
+        bias1=bias,
+        topk_ids=topk_ids,
+        activation=ActivationType.Silu,
+        split_k=2,
+    )
+    gate, up = (gemm1_out.float() + bias[topk_ids.reshape(-1).long()]).chunk(2, -1)
+    ref = torch.nn.functional.silu(gate) * up
+    assertAllclose(
+        ref, out.view(rows, -1).float(), rtol=1e-2, atol=1e-2, tol_err_ratio=0.0
+    )
 
 
 class _Launched(Exception):

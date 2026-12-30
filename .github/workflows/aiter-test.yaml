@@ -1506,14 +1506,20 @@ jobs:
       - name: Tests
         timeout-minutes: 120
         env:
+          CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
               && 'true' || 'false' }}
         run: |
           set -ex
+          iteration_env=()
+          if [[ -n "$CI_AITER_TEST_ITERS" ]]; then
+              iteration_env=(-e CI_AITER_TEST_ITERS)
+          fi
           docker exec \
           -w /workspace \
+          "${iteration_env[@]}" \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"
