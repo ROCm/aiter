@@ -5,11 +5,12 @@
 A default-table fMoE row at a prefill token count between two ``get_padded_M``
 buckets (Kimi-K3.1's A4W4 row at 3584 tokens) is a tier of its shape: M rows of
 that shape with M <= tier < get_padded_M(M) key on it, every other shape keys on
-its bucket. Checks that the tier is resolved per shape (a second off-bucket row
-of another shape does not move Kimi-K3.1's), that decode sizes never read the
-table, that legacy ``get_2stage_cfgs`` and ``moev2`` key on the resolved token,
-that ``call_cache`` keys rows finely enough, and that the DP shared-expert path
-keeps its own bucket rule.
+its bucket. A row keyed on a nonzero ``intermediate_pad`` is no tier. Checks
+that the tier is resolved per shape (a second off-bucket row of another shape
+does not move Kimi-K3.1's), that decode sizes never read the table, that legacy
+``get_2stage_cfgs`` and ``moev2`` key on the resolved token, that ``call_cache``
+keys rows finely enough, and that the DP shared-expert path keeps its own bucket
+rule.
 
 Requires torch (importing aiter pulls it in). No GPU: ``GPU_ARCHS`` and
 ``CU_NUM`` stand in for the device.

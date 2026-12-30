@@ -215,14 +215,15 @@ def tuned_token(M, *shape, config_file=None):
 
     `shape`: `get_2stage_cfgs`'s positional arguments after the token, model_dim ..
     doweight_stage1, flat; its tiers are the default table's rows of that exact shape
-    and activation, less any keyed on a nonzero intermediate_pad. No `shape` (the call cache's row key, never a lookup's) takes the
-    tiers of every shape, so calls that share it share the token of any shape. A
-    dedicated table (`config_file`) and the swiglu-limit and STAGE2_FP8 tables have no
-    tiers, and none apply while `AITER_MOEV2_TUNED_TABLE` names a user's table (which
-    may lack the shipped tier row v2 would then key on; `clear_cache()` re-reads it). A
-    prefill call pays cache hits only: `_shape_tiers`, plus `_tiers` when one of its
-    dims' tiers lies in [M, get_padded_M(M)); a call of up to `EXTRA_TIER_MIN_TOKENS`
-    rows, `get_padded_M` only.
+    and activation, less any keyed on a nonzero intermediate_pad. No `shape` (the call
+    cache's row key, never a lookup's) takes the tiers of every shape, so calls that
+    share it share the token of any shape. A dedicated table (`config_file`) and the
+    swiglu-limit and STAGE2_FP8 tables have no tiers, and none apply while
+    `AITER_MOEV2_TUNED_TABLE` names a user's table (which may lack the shipped tier row
+    v2 would then key on; `clear_cache()` re-reads it). A prefill call pays cache hits
+    only: `_shape_tiers`, plus `_tiers` when one of its dims' tiers lies in
+    [M, get_padded_M(M)); a call of up to `EXTRA_TIER_MIN_TOKENS` rows, `get_padded_M`
+    only.
     """
     padded = get_padded_M(M)
     if M <= EXTRA_TIER_MIN_TOKENS or config_file is not None:
@@ -270,6 +271,7 @@ def _tier_keys():
     """The keys, typed as `read_table` types them, of the shipped default table's
     rows at a tier token (`_is_tier_token`), read straight from the files legacy's
     `AITER_CONFIG_FMOE_FILE` merges: no merge, no log, no read of the whole table.
+    A row keyed on a nonzero intermediate_pad is no tier, so its key is not here.
     Empty while `AITER_CONFIG_FMOE` names a user's table."""
     from aiter.jit.core import AITER_CONFIG_FMOE, model_config_files
 
