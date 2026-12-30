@@ -1,4 +1,14 @@
 {
+    "chunk_gla_fwd_kernel_o": {
+        "BK": 64,
+        "BV": 64,
+        "num_warps": 4,
+        "num_stages": 1
+    },
+    "flash_kda_prepare_kernel": {
+        "num_warps": 2,
+        "num_stages": 1
+    },
     "flash_kda_segment_kernel": {
         "candidates": [
             {
@@ -7,5 +17,14 @@
                 "num_stages": 3
             }
         ]
+    },
+    "chunk_delta_attn_fwd_kernel_intra_token_parallel": {
+        "BH": 1,
+        "num_warps": 4,
+        "num_stages": 3
+    },
+    "flash_kda_segments": {
+        "MAX_CHUNKS": 32,
+        "HARD_CAP": false
     }
 }

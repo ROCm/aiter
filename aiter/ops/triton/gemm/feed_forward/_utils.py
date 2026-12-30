@@ -4,21 +4,29 @@
 import torch
 
 
-def _ff_fused_output(y, accumulate, one_program_n, shape, dtype, device):
-    """Returns (y, atomic_y) for the fused FF kernels.
+def _ff_fused_output(y, accumulate, n_programs, shape, dtype, device):
+    """Returns (out, partials) for the fused FF kernels.
 
-    With one program along N, each element of y gets one partial product, so
-    the kernel can store it (atomic_y False) instead of adding it to y. That
-    is not possible when the result must be added to a given y (accumulate).
-    Otherwise the kernel adds to y, which is zero-filled first unless the
-    caller gave it to be added to.
+    With one program along N and no add to a given y, the kernel stores into
+    out and partials is None. Otherwise each program along N stores its
+    partial product (in dtype) in partials[pid_n], and _ff_fused_reduce sums them.
     """
-    if y is not None and accumulate:
-        return y, True
-    if one_program_n:
+    if n_programs == 1 and (y is None or not accumulate):
         if y is None:
             y = torch.empty(shape, dtype=dtype, device=device)
-        return y, False
+        return y, None
+    return y, torch.empty((n_programs, *shape), dtype=dtype, device=device)
+
+
+def _ff_fused_reduce(y, partials, accumulate):
+    """Sums the partials along N in a fixed order and writes the result.
+
+    The sum accumulates in fp32 and is rounded once to the output dtype. With y
+    None, returns a new tensor. Otherwise adds the sum to y (accumulate) or
+    overwrites y with it, and returns y.
+    """
     if y is None:
-        return torch.zeros(shape, dtype=dtype, device=device), True
-    return y.zero_(), True
+        return partials.sum(dim=0)
+    if accumulate:
+        return y.add_(partials.sum(dim=0))
+    return torch.sum(partials, dim=0, dtype=y.dtype, out=y)
