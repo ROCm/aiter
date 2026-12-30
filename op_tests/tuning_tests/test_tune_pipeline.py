@@ -19,6 +19,8 @@ from typing import Any, ClassVar
 
 import pandas as pd
 
+from op_tests.tuning_tests.exec_timeout import run_with_exec_timeout
+
 AITER_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
@@ -106,19 +108,12 @@ def _run_tuner(script, untuned, tuned, extra_args=None, timeout=300, mp=1):
     script_dir = os.path.dirname(os.path.join(AITER_ROOT, script))
     env["PYTHONPATH"] = script_dir + ":" + env.get("PYTHONPATH", "")
     try:
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=AITER_ROOT,
-            env=env,
-            check=False,
-        )
+        return run_with_exec_timeout(cmd, timeout, cwd=AITER_ROOT, env=env)
     except subprocess.TimeoutExpired as e:
         _cleanup_stale_lock_files()
         raise AssertionError(
-            f"Tuner timed out after {timeout}s (likely GPU hang or infinite loop)\n"
+            f"Tuner timed out after {timeout}s of execution (native build time "
+            "excluded; likely GPU hang or infinite loop)\n"
             f"  cmd: {' '.join(cmd)}\n"
             f"  stdout (last 500): {(e.stdout or b'')[-500:]}\n"
             f"  stderr (last 500): {(e.stderr or b'')[-500:]}"
@@ -983,14 +978,11 @@ class TestOnlineTuneE2E(unittest.TestCase):
         env["PYTHONPATH"] = AITER_ROOT + os.pathsep + env.get("PYTHONPATH", "")
 
         try:
-            result = subprocess.run(
+            result = run_with_exec_timeout(
                 [sys.executable, script_path],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
+                timeout,
                 cwd=AITER_ROOT,
                 env=env,
-                check=False,
             )
         except subprocess.TimeoutExpired as e:
             raise AssertionError(

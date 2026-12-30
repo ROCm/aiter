@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
 from unittest import mock
 
+from op_tests.tuning_tests.exec_timeout import run_with_exec_timeout
+
 AITER_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
@@ -134,18 +136,11 @@ def _run_config(script, config_csv, timeout=600, extra_args=None, env_overrides=
     if env_overrides:
         env.update(env_overrides)
     try:
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=AITER_ROOT,
-            env=env,
-            check=False,
-        )
+        return run_with_exec_timeout(cmd, timeout, cwd=AITER_ROOT, env=env)
     except subprocess.TimeoutExpired as e:
         raise AssertionError(
-            f"run_config timed out after {timeout}s\n"
+            f"run_config timed out after {timeout}s of execution "
+            "(native build time excluded)\n"
             f"  cmd: {' '.join(cmd)}\n"
             f"  stdout (last 500): {(e.stdout or b'')[-500:]}\n"
             f"  stderr (last 500): {(e.stderr or b'')[-500:]}"
