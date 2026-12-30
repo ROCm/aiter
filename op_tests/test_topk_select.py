@@ -128,6 +128,7 @@ def test_topk_argmax_half(m, n, dtype):
         ret[f"{name} us"] = us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         ret[f"{name} match"] = bool(torch.equal(out.view(-1).long(), ref))
+        assert ret[f"{name} match"], f"{name}: argmax differs from torch"
     ret["select vs torch"] = ret["torch us"] / ret["select us"]
     return ret
 
@@ -193,6 +194,22 @@ def test_zero_rows():
             got = None if vals is None else tuple(vals.shape)
             failures.append(f"{name}: values {got}")
     return failures
+
+
+def test_argmax_fp32_boundaries():
+    """FP32 k=1 excludes padding and follows the low-index/NaN rule."""
+    for width in (7, 32327, 65536, 129280, 129287):
+        storage = torch.full((4, width + 8), float("nan"), dtype=dtypes.fp32)
+        scores = storage[:, :width].zero_()
+        scores[:, -1] = 3.0
+        scores[1, 0] = 3.0
+        scores[2, -2] = float("nan")
+        winners = topk_select(scores, 1, tie="low")[1]
+        assert winners.flatten().tolist() == [width - 1, 0, width - 2, width - 1]
+        assert torch.equal(winners[:2].flatten().long(), scores[:2].argmax(dim=-1))
+        lengths = torch.tensor([width, width - 1, width - 1, 0], dtype=dtypes.i32)
+        winners = topk_select(scores, 1, end=lengths, tie="low")[1]
+        assert winners.flatten().tolist() == [width - 1, 0, width - 2, -1]
 
 
 def test_half_invariants(m, n):
@@ -1571,6 +1588,8 @@ def main():
         "half-format invariants: %s",
         "all hold" if not bad else f"{len(bad)} FAILED: {bad}",
     )
+    assert not bad, f"half-format invariants: {bad}"
+    test_argmax_fp32_boundaries()
     bad = test_strided_layouts()
     aiter.logger.info(
         "strided layouts: %s", "all hold" if not bad else f"{len(bad)} FAILED: {bad}"

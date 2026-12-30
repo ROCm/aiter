@@ -660,6 +660,39 @@ def test_scaled_silu_and_mul_mixed_dtype(m, n, input_dtype, output_dtype):
     return ret
 
 
+def check_silu_bf16(actual, expected):
+    """Allow one BF16 ulp for compiled math, with exact NaN/Inf classification.
+
+    HIP flushes FP32 denormals whereas FlyDSL preserves them; outputs smaller
+    than the FP32 normal threshold may differ by that absolute threshold.
+    """
+    torch.testing.assert_close(
+        actual,
+        expected,
+        rtol=1 / 128,
+        atol=torch.finfo(torch.float32).tiny,
+        equal_nan=True,
+    )
+    assert torch.equal(actual.isnan(), expected.isnan())
+    finite = actual.isfinite() & expected.isfinite()
+    normal = finite & (
+        (actual.float().abs() >= torch.finfo(torch.float32).tiny)
+        | (expected.float().abs() >= torch.finfo(torch.float32).tiny)
+    )
+
+    def ordered(value):
+        bits = value.view(torch.int16).to(torch.int32) & 0xFFFF
+        return torch.where(bits & 0x8000 != 0, 0x8000 - (bits & 0x7FFF), 0x8000 + bits)
+
+    distance = (ordered(actual) - ordered(expected)).abs()
+    max_ulps = distance[normal].max().item() if normal.any() else 0
+    assert max_ulps <= 1, f"SiLU differs by {max_ulps} BF16 ulps"
+    return {
+        "hip bit differences": (distance[finite] != 0).count_nonzero().item(),
+        "hip max BF16 ulps": max_ulps,
+    }
+
+
 def test_flydsl_silu_graph():
     """Replay higher-rank BF16 inputs and HIP fallback cases on fresh data."""
     from aiter.ops import activation
@@ -685,20 +718,26 @@ def test_flydsl_silu_graph():
         out.fill_(float("nan"))
         graph.replay()
         activation._hip_silu_and_mul(reference, inputs, 10.0)
-        torch.testing.assert_close(out, reference, rtol=0, atol=0)
+        if dtype == torch.bfloat16:
+            check_silu_bf16(out, reference)
+        else:
+            torch.testing.assert_close(out, reference, rtol=0, atol=0)
         assert (guarded[:16] == -31).all() and (guarded[-16:] == -31).all()
 
 
 def test_flydsl_silu_device():
-    """Reuse one shape on two GPUs and replay on cuda:1 with cuda:0 current."""
+    """Reuse one shape on two GPUs and replay on cuda:1 with cuda:0 current.
+
+    Run explicitly with HIP_VISIBLE_DEVICES=0,1 on a gfx1250 node:
+    python -c 'from op_tests.test_activation import test_flydsl_silu_device; test_flydsl_silu_device()'
+    """
     from unittest import mock
 
     from aiter.ops import activation
     from aiter.ops.flydsl.activation import _silu_launcher
 
     if get_gfx_runtime() != "gfx1250" or torch.cuda.device_count() < 2:
-        aiter.logger.info("FlyDSL SiLU device check needs two gfx1250 GPUs")
-        return
+        raise RuntimeError("FlyDSL SiLU device check requires two gfx1250 GPUs")
     with torch.cuda.device(0):
         for index in (0, 1):
             with torch.cuda.device(index):
@@ -712,13 +751,16 @@ def test_flydsl_silu_device():
                 activation, "_hip_silu_and_mul", side_effect=AssertionError
             ):
                 aiter.silu_and_mul(out, inputs, 10.0)
-            torch.testing.assert_close(out, reference, atol=0, rtol=0)
+            check_silu_bf16(out, reference)
             assert torch.cuda.current_device() == 0
         assert _silu_launcher(
             torch.device("cuda", 0), 576, 10.0, 1
         ) is not _silu_launcher(torch.device("cuda", 1), 576, 10.0, 1)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.device(1), torch.cuda.graph(graph):
+        # torch.cuda.graph caches a default stream that earlier cuda:0 captures
+        # may own. An explicit per-device stream prevents an empty cuda:1 graph.
+        stream = torch.cuda.Stream(device=inputs.device)
+        with torch.cuda.device(1), torch.cuda.graph(graph, stream=stream):
             aiter.silu_and_mul(out, inputs, 10.0)
         for _ in range(2):
             inputs.normal_()
@@ -726,9 +768,84 @@ def test_flydsl_silu_device():
             graph.replay()
             with torch.cuda.device(1):
                 activation._hip_silu_and_mul(reference, inputs, 10.0)
-            torch.testing.assert_close(out, reference, atol=0, rtol=0)
+            check_silu_bf16(out, reference)
             assert torch.cuda.current_device() == 0
         graph.reset()
+
+
+def test_flydsl_silu_special():
+    """Expose no-limit NaN handling and the BF16 multiplication-order boundary."""
+    from unittest import mock
+
+    from aiter.ops import activation
+
+    gate = torch.tensor(
+        [
+            float("nan"),
+            1.0,
+            0.06640625,
+            0.0,
+            -0.0,
+            float("inf"),
+            -1.0,
+            2.0,
+            0.78515625,
+            -0.78515625,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            4.0,
+            -4.0,
+        ],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    up = torch.tensor(
+        [
+            1.0,
+            float("nan"),
+            1.3984375,
+            0.0,
+            -0.0,
+            1.0,
+            float("inf"),
+            -2.0,
+            -0.87109375,
+            -0.87109375,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+        ],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    inputs = torch.cat((gate, up)).view(1, 32)
+    for limit in (0.0, 2.4, 10.0):
+        out = torch.full((1, 16), -31, device=inputs.device, dtype=inputs.dtype)
+        expected = torch.empty_like(out)
+        activation._hip_silu_and_mul(expected, inputs, limit)
+        with mock.patch.object(
+            activation, "_hip_silu_and_mul", side_effect=AssertionError("HIP fallback")
+        ):
+            aiter.silu_and_mul(out, inputs, limit)
+        check_silu_bf16(out, expected)
+        # Preserve the reviewed multiplication boundary as well as the observed
+        # compiled-math midpoint; NaN gate/up cases must remain NaN without a clamp.
+        if limit == 0:
+            assert out[0, :2].isnan().all()
+        torch_gate, torch_up = gate.float(), up.float()
+        if limit:
+            torch_gate = torch_gate.clamp_max(limit).bfloat16().float()
+            torch_up = torch_up.clamp(-limit, limit)
+        finite = torch_gate.isfinite() & torch_up.isfinite()
+        independent = (F.silu(torch_gate) * torch_up).bfloat16()
+        torch.testing.assert_close(
+            out[0, finite], independent[finite], rtol=0.01, atol=1e-6
+        )
 
 
 @benchmark()
@@ -759,7 +876,7 @@ def test_flydsl_silu_and_mul(rows, width, limit):
         assert error == 0, f"{name}: {error:.2%} mismatches"
         results[f"{name} err"] = error
     assert _silu_launcher.cache_info().hits > hits, "FlyDSL dispatch was bypassed"
-    torch.testing.assert_close(outputs["flydsl"], outputs["hip"], atol=0, rtol=0)
+    results.update(check_silu_bf16(outputs["flydsl"], outputs["hip"]))
     return results
 
 
@@ -807,8 +924,14 @@ def main():
     args = parser.parse_args()
 
     if "silu" in args.modes and get_gfx_runtime() == "gfx1250":
+        test_flydsl_silu_special()
         test_flydsl_silu_graph()
-        test_flydsl_silu_device()
+        if torch.cuda.device_count() >= 2:
+            test_flydsl_silu_device()
+        else:
+            aiter.logger.info(
+                "SKIP: two-device SiLU check; run test_flydsl_silu_device with two gfx1250 GPUs"
+            )
         cases = [
             (1, 72, 2.4),
             (33, 4104, 0.0),

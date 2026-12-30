@@ -397,19 +397,7 @@ AOT_CACHES = {
             "../../utility/mx_types.py",
         ),
     },
-    "moe_swiglu_and_mul": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/quant_utils.py",
-            "kernels/mega_moe/gemm_ring.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_config.py",
-            "kernels/mega_moe/shared_expert.py",
-        ),
-    },
+    "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
     "iod_pack_gfx1250": {
         "sources": ("kernels/iod/compact_math.py", "kernels/iod/device.py"),

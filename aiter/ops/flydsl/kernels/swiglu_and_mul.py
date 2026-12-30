@@ -40,27 +40,31 @@ V = 8  # bf16 per 128b buffer copy
 
 
 def _split_silu(gate, up, limit):
-    """Use the dense BF16 clamp and gate-up-first rounding order."""
+    """Follow the dense clamp and activation-before-multiply source order."""
     from flydsl._mlir.dialects import rocdl
-
-    from .mega_moe.shared_expert import _exp_neg
 
     gates = fx.Vector(fx.memref_load_vec(gate)).to(fx.Float32)
     ups = fx.Vector(fx.memref_load_vec(up)).to(fx.Float32)
-    bound = fx.Float32(limit or float("inf"))
     result = []
     for index in range_constexpr(V):
-        value = fx.minnumf(bound, gates[index]).to(fx.BFloat16).to(fx.Float32)
-        # Raw med3/rcp preserve the dense kernel's clamp and reciprocal.
-        linear = fx.Float32(
-            rocdl.fmed3(
-                T.f32, (-bound).ir_value(), ups[index].ir_value(), bound.ir_value()
+        if const_expr(limit > 0.0):
+            bound = fx.Float32(limit)
+            value = fx.minnumf(bound, gates[index]).to(fx.BFloat16).to(fx.Float32)
+            # The dense HIP clamp uses med3; a min/max chain changes NaN handling.
+            linear = fx.Float32(
+                rocdl.fmed3(
+                    T.f32, (-bound).ir_value(), ups[index].ir_value(), bound.ir_value()
+                )
             )
-        )
+        else:
+            # HAS_LIMIT=false in HIP does not clamp, including NaN gate/up inputs.
+            value, linear = gates[index], ups[index]
+        # Typed division changes the native approximate rcp. Backend exp lowering
+        # and native fast-math can still differ at a BF16 rounding midpoint.
         reciprocal = fx.Float32(
-            rocdl.rcp(T.f32, (fx.Float32(1.0) + _exp_neg(value)).ir_value())
+            rocdl.rcp(T.f32, (fx.Float32(1.0) + fx.exp(-value)).ir_value())
         )
-        result.append(((value * linear) * reciprocal).to(fx.BFloat16))
+        result.append(((value * reciprocal) * linear).to(fx.BFloat16))
     return fx.Vector.from_elements(result, fx.BFloat16)
 
 

@@ -847,9 +847,9 @@ launches through this cache:
 split-row SiLU with an optional clamp. `pack` is 1 or 4; row count, pointers and
 stream stay runtime arguments. `device` separates in-memory handles; the disk
 cache keys a CUDA device by its type, so homogeneous GPUs share exported entries.
-The split-row path reuses `_exp_neg` from
-`kernels/mega_moe/shared_expert.py`, whose kernel-file dependencies are declared
-with this cache in `sources.py`.
+The split-row path uses the typed `fx.exp` device-library operation and the
+dense kernel's approximate reciprocal. It does not import MegaMoE helpers;
+the shared activation helpers are declared with this cache in `sources.py`.
 
 Their call sites are unchanged, except the HGEMM, which launched through its
 own `flyc.compile` cache (`run_cached`, removed) and now calls

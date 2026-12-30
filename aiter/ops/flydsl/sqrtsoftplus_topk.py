@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""``topk_gating(score_func="sqrtsoftplus")`` on gfx950 for the DeepSeek-V4 / V4.1
-router shapes (384 experts top-6, 128 experts top-3), through the FlyDSL kernel
-in ``kernels/topk/sqrtsoftplus_topk.py``. Without a placement, the outputs are
-bit for bit those of the HIP ``topk_gating_kernel_opt``. One wave a row: on
-MI355X in a CUDA graph a call takes 2.4 instead of 2.9 us (384 / 6) and 2.0
-instead of 2.5 us (128 / 3) at 8..256 rows, and is also faster up to 16384 rows.
+"""FlyDSL ``topk_gating(score_func="sqrtsoftplus")`` for gfx950 and gfx1250.
+
+gfx950 serves 384 experts/top-6 and 128 experts/top-3 with one wave per row.
+gfx1250 serves 384/top-6 with wave32 blocks: one wave below 256 rows and four
+waves at 256..257 rows. Its default route covers 65..257 rows; the temporary
+``AITER_V41_FLYDSL_TOPK`` opt-in also permits 1..64 rows for comparison.
+Larger gfx1250 calls keep the existing backend until their timing is validated.
+Without a placement, outputs match HIP ``topk_gating_kernel_opt`` bit for bit.
 
 With an expert placement (``ExpertPlacement``, or ``aiter.topk_gating_placed``)
 the same launch also writes physical slot ids instead of logical expert ids and
@@ -27,7 +29,12 @@ from .kernels.topk.sqrtsoftplus_topk import (
 )
 from .kernels.topk.topk_launch import _launcher_on
 
-_V41_WAVE32 = os.getenv("AITER_V41_FLYDSL_TOPK", "0") == "1"
+_V41_WAVE32 = os.getenv("AITER_V41_FLYDSL_TOPK", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 
 def _plain_tensors(tensors) -> bool:
@@ -104,7 +111,10 @@ def sqrtsoftplus_topk_supported(
         return False
     arch = get_gfx_runtime()
     return arch == "gfx950" or (
-        _V41_WAVE32 and arch == "gfx1250" and (experts, topk) == (384, 6)
+        arch == "gfx1250"
+        and (experts, topk) == (384, 6)
+        and rows <= 257
+        and (_V41_WAVE32 or rows >= 65)
     )
 
 

@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import os
+from functools import cache
 
 import torch
 from torch import Tensor
@@ -20,15 +21,34 @@ def silu_and_mul(out: Tensor, input: Tensor, limit: float = 0.0) -> None: ...
 _hip_silu_and_mul = silu_and_mul
 
 
-if os.getenv("AITER_FLYDSL_SILU_MUL", "1") == "1":
+@cache
+def _flydsl_silu_backend():
+    if get_gfx_runtime() != "gfx1250":
+        return None
+    from .flydsl.activation import silu_and_mul
+
+    return silu_and_mul
+
+
+if os.getenv("AITER_FLYDSL_SILU_MUL", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+):
 
     @torch_compile_guard(
-        device="cuda", mutates_args=["out"], gen_fake=lambda *args, **kwargs: None
+        device="cuda",
+        mutates_args=["out"],
+        gen_fake=lambda *args, **kwargs: None,
+        direct_eager=True,
     )
     def _dispatch_silu_and_mul(out: Tensor, input: Tensor, limit: float = 0.0) -> None:
         """Use FlyDSL for contiguous gfx1250 BF16 rows of whole 128-bit vectors."""
+        backend = _flydsl_silu_backend()
         if (
-            input.is_cuda
+            backend is not None
+            and input.is_cuda
             and input.device == out.device
             and input.dtype == out.dtype == torch.bfloat16
             and input.ndim > 0
@@ -38,11 +58,8 @@ if os.getenv("AITER_FLYDSL_SILU_MUL", "1") == "1":
             and input.is_contiguous()
             and out.is_contiguous()
             and limit >= 0.0
-            and get_gfx_runtime() == "gfx1250"
         ):
-            from .flydsl.activation import silu_and_mul as flydsl_silu_and_mul
-
-            return flydsl_silu_and_mul(out, input, limit)
+            return backend(out, input, limit)
         return _hip_silu_and_mul(out, input, limit)
 
     silu_and_mul = _dispatch_silu_and_mul

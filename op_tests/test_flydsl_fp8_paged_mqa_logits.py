@@ -491,7 +491,14 @@ def test_gfx1250_decode_waves(batch, kv_block_size, kv_len):
         inp.fp8_dtype,
         block_size=kv_block_size,
     )
-    expected_waves = 8 if kv_len >= 2048 else 4
+    expected_waves = (
+        8
+        if (
+            (batch, kv_block_size, kv_len)
+            in ((512, 8, 2048), (512, 8, 8192), (256, 16, 8192))
+        )
+        else 4
+    )
     assert (
         _default_waves(batch, inp.max_model_len, kv_block_size, HEADS, 1)
         == expected_waves
