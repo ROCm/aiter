@@ -296,6 +296,66 @@ def _quantize_fp8_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     )
 
 
+# The sample is summed in chunks of rows, and their count fixes the order of the fp32 sums. It
+# follows the sequence and the head dimension, never the batch, so a sequence gets the same mean
+# in any batch. The count allows 16 passes of the moments kernel per chunk, whose 256 threads cover
+# 2048 / head_dim rows per pass, for a sample of sample_rows rows; the sample can hold nearly twice
+# that, so a chunk is 16 to 32 passes: a few heads still spread over the GPU, without many short
+# blocks at a large batch.
+_K_SMOOTH_CHUNK_PASSES = 16
+_K_SMOOTH_PASS_ELEMENTS = 2048
+
+
+@compile_ops("module_mha_v4_quant", develop=True)
+def _k_smooth_mean_hip(
+    out: Tensor,
+    partial: Tensor,
+    input: Tensor,
+    sample_rows: int,
+    min_common: float,
+) -> None:
+    """Write the gated K mean of BSHD `input` into `out`; `partial` is the chunk workspace."""
+
+
+@torch.library.custom_op("aiter::mha_v4_k_smooth_mean", mutates_args=())
+def k_smooth_mean(k: Tensor, sample_rows: int, min_common: float) -> Tensor:
+    """Gated per-(batch, head, channel) mean of BSHD `k` over every max(1, S // sample_rows)-th row.
+
+    Returns fp32 [B, H, D]: the sample mean where its squared norm exceeds min_common**2 times
+    the mean squared row norm, zeros elsewhere.
+    """
+    # The HIP op's own checks abort the process, so bad arguments are refused here.
+    if k.dim() != 4 or not k.is_cuda:
+        raise ValueError("K smoothing requires a BSHD input on a GPU")
+    if k.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"K smoothing requires a BF16 or FP16 input, got {k.dtype}")
+    if k.shape[-1] not in (64, 128, 256):
+        raise ValueError(
+            f"K smoothing supports head dimension 64, 128 or 256, got {k.shape[-1]}"
+        )
+    if k.stride(-1) != 1:
+        raise ValueError("K smoothing requires a contiguous last dimension")
+    if sample_rows <= 0:
+        raise ValueError(
+            f"K smoothing requires positive sample_rows, got {sample_rows}"
+        )
+    batch, sequence, heads, head_dim = k.shape
+    mean = k.new_empty((batch, heads, head_dim), dtype=torch.float32)
+    if sequence == 0 or batch * heads == 0:
+        return mean.zero_()
+    chunk_rows = _K_SMOOTH_CHUNK_PASSES * _K_SMOOTH_PASS_ELEMENTS // head_dim
+    chunks = -(-min(sequence, sample_rows) // chunk_rows)
+    partial = k.new_empty((batch * heads, chunks, head_dim + 1), dtype=torch.float32)
+    _k_smooth_mean_hip(mean, partial, k, sample_rows, min_common)
+    return mean
+
+
+@k_smooth_mean.register_fake
+def _k_smooth_mean_fake(k: Tensor, sample_rows: int, min_common: float) -> Tensor:
+    del sample_rows, min_common
+    return k.new_empty((k.shape[0], k.shape[2], k.shape[3]), dtype=torch.float32)
+
+
 def quantize_fp8_rotated(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
@@ -331,13 +391,19 @@ def block_scale_storage(
     row of a tile, plus any producer lookahead, so the final tiles read past the
     logical sequence. Keep those reads inside mapped, zeroed memory without
     changing the tensor's logical shape or strides.
+
+    The view is taken over the whole allocation rather than a slice of it: torch.compile cuts a
+    slice that is written through down to the slice's own size, dropping the slack.
     """
     elements = batch * sequence * heads * blocks
     padded = -(-sequence // tile_rows) * tile_rows + lookahead_rows
     slack = (padded - sequence) * heads * blocks + extra
     storage = input.new_empty((elements + slack,), dtype=torch.uint8)
     storage[elements:].zero_()
-    return storage[:elements].view(batch, sequence, heads, blocks)
+    return storage.as_strided(
+        (batch, sequence, heads, blocks),
+        (sequence * heads * blocks, heads * blocks, blocks, 1),
+    )
 
 
 def query_block_scale(

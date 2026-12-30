@@ -35,6 +35,9 @@ The one-shot window may overlap the mesh and the ring windows:
 ``QuickAllReduce`` runs before ``CustomAllreduce``, and with quantization on,
 the mesh and the ring take their payloads first.
 
+A row may also give the hierarchical schedule a window (``hier``). It applies
+only on a host whose ranks split into two uniform groups.
+
 ``resolve_family_policy`` gives the policy for a given rank: the table row for the
 host's arch and link, with the ``AITER_FLY_AR_<ALG>_{MIN,MAX}_BYTES``
 overrides applied.
@@ -42,12 +45,29 @@ overrides applied.
 **Level 2: which configuration**
 
 Each algorithm has a tuning ladder per ``(arch, link, world_size)``:
-``ONESHOT_LADDER``, ``MESH_ST_LADDER`` and ``RING_ST_LADDER``. A ladder is a
+``ONESHOT_LADDER``, ``MESH_ST_LADDER``, ``RING_ST_LADDER`` and
+``HIER_ST_LADDER``. A ladder is a
 tuple of rungs in ascending ``min_bytes`` order, and a payload runs on the last
 rung whose ``min_bytes`` is at most its size (``select_rung``). The host builds
-one engine per rung.
+one engine per rung. A hierarchical rung (``HierRung``) also picks the schedule
+of its two local laps, the mesh or the ring.
 
 **Fused all-reduce + RMSNorm**
+
+The fused tables (``FUSED_FAMILY_POLICIES``, ``fused_allreduce_ladders.json``)
+have the same two levels, keyed by the hidden width as well, and
+``AITER_FLY_AR_FUSED_<ALG>_{MIN,MAX}_BYTES`` move their windows.
+
+**Pull (fused, Gemma only)**
+
+The exact bf16 ``pull`` schedule reads the ranks' CUDA-graph-registered inputs
+in place (``pull_allreduce_rmsnorm``). It is not an ``AllReduceAlgorithm``: it
+has no plain all-reduce and no quantized mode. Its window is
+``FamilyPolicy.pull`` (``AITER_FLY_AR_FUSED_PULL_{MIN,MAX}_BYTES``, an empty
+window or ``MAX_BYTES=0`` switches it off) and its ladder, per hidden width and
+without a default, is ``FUSED_PULL_LADDER``: rungs of ``FusedPullRung`` that
+name the kernel a payload runs. A width with no ladder is not served.
+``AITER_FLY_AR_PULL`` is only a kill switch for building the engine.
 """
 
 from __future__ import annotations
@@ -117,8 +137,22 @@ FANOUT_ORDERS = ("peer", "atom")
 # Super-tile values the mesh accepts.
 SUPER_TILES = (1, 8)
 
+# The Lamport handshake has no publish to batch, so a super-tile there is only
+# an overlap of several tiles' fanouts and polls, and 2 and 4 are worth trying.
+LAMPORT_SUPER_TILES = (1, 2, 4, 8)
+
+
+def mesh_super_tiles(handshake: str) -> tuple[int, ...]:
+    """Super-tile values the mesh accepts on *handshake*."""
+    return LAMPORT_SUPER_TILES if handshake == "lamport" else SUPER_TILES
+
+
 # Wire formats the mesh can build.
 MESH_CODECS = ("int4", "int5", "int6", "fp16")
+
+# The pull schedule moves bf16 rows as they are: its one "wire format" is the
+# identity, so it has no quantization to choose.
+PULL_CODECS = ("bf16",)
 
 # Ring algorithm.
 #
@@ -137,9 +171,164 @@ RING_SUPER_TILES = (1, 8, 16, 32)
 RS_CODECS = ("int4", "int6", "fp16")
 AG_CODECS = ("int4", "int6", "fp16")
 
+# Mesh and ring algorithms.
+#
+# How a receiver learns that a peer's packet has landed.
+#
+# "flag": the sender drains its payload stores, then writes a colour into a
+# 64 B handshake sector; the receiver spins on the flag.
+#
+# "lamport": no flag. An unwritten inbox dword holds a sentinel, the sender
+# keeps its packets off that value, and the receiver polls the packet words it
+# reads until none is the sentinel, then re-arms them.
+HANDSHAKES = ("flag", "lamport")
+
+# Hierarchical algorithm. It runs the Lamport handshake only, on all three laps.
+HIER_CODECS = ("int4", "int5", "int6", "fp16")
+HIER_SUPER_TILES = (1, 8, 16, 32)
+HIER_LOCAL_SCHEDULES = ("mesh", "ring")
+# The default wire format of the hierarchical algorithm's exchange between the two
+# groups.
+HIER_X_CODEC = "int6"
+
 # How the IPC inbox is allocated. ``"auto"`` resolves to one of the others. The
 # wire protocol is identical in every mode; only the memory type changes.
 INBOX_MEMORY_MODES = ("auto", "uncached", "finegrained")
+
+
+# Mesh tuning knobs
+# =================
+#
+# Default-off levers of the Lamport mesh kernel, which a search tunes per rung.
+# Every default is what the kernel did before the knob existed: a rung with
+# ``DEFAULT_MESH_KNOBS`` builds the same code, under the same symbol name.
+#
+#   stripe       "cap8": a rank-tile's sectors go out in stripes of at most 8
+#                quads per destination. "full": as wide as the block's quads
+#                allow, fewer and wider store instructions.
+#   fanout       "policy": the inbox memory type's own quad order. "sector" /
+#                "peer": force the axis that runs fastest across quads.
+#   poll_sleep   ``s_sleep`` count in the Lamport spin loop (0 = none).
+#   recv_order   "batch": all packets are polled together, then dequantized.
+#                "per_source": poll and dequantize one source at a time, so the
+#                dequant of early sources overlaps the arrival of later ones.
+#   lds_bufs     2: the reduce-scatter and all-gather packs stage in separate
+#                LDS buffers, which drops one workgroup join per pack.
+#   prio         ``s_setprio`` level raised around the fanout and the poll.
+MESH_KNOB_VALUES = {
+    "stripe": ("cap8", "full"),
+    "fanout": ("policy", "sector", "peer"),
+    "poll_sleep": (0, 1, 2),
+    "recv_order": ("batch", "per_source"),
+    "lds_bufs": (1, 2),
+    "prio": (0, 1, 2),
+}
+# Short key and value spellings of ``MeshKnobs.tag``.
+_KNOB_TAG_KEY = {
+    "stripe": "stripe",
+    "fanout": "fan",
+    "poll_sleep": "slp",
+    "recv_order": "ord",
+    "lds_bufs": "lds",
+    "prio": "prio",
+}
+_KNOB_TAG_VALUE = {"per_source": "src"}
+
+
+@dataclass(frozen=True)
+class MeshKnobs:
+    """Tuning knobs of the Lamport mesh kernel; see ``MESH_KNOB_VALUES``.
+
+    ``str(knobs)`` is the ``"key=value;key=value"`` form of the non-default
+    fields (``""`` at the defaults), and ``MeshKnobs.parse`` reads it back.
+    ``tag()`` is the symbol-name suffix, ``""`` at the defaults.
+    """
+
+    stripe: str = "cap8"
+    fanout: str = "policy"
+    poll_sleep: int = 0
+    recv_order: str = "batch"
+    lds_bufs: int = 1
+    prio: int = 0
+
+    def __post_init__(self) -> None:
+        for f in dataclasses.fields(self):
+            value = getattr(self, f.name)
+            legal = MESH_KNOB_VALUES[f.name]
+            # bool is an int: ``lds_bufs=True`` is not a legal spelling.
+            if isinstance(value, bool) or value not in legal:
+                raise ValueError(
+                    f"mesh knob {f.name}: must be one of {legal}, got {value!r}"
+                )
+
+    def is_default(self) -> bool:
+        return self == DEFAULT_MESH_KNOBS
+
+    def _non_default(self) -> list[tuple[str, object]]:
+        return [
+            (f.name, getattr(self, f.name))
+            for f in dataclasses.fields(self)
+            if getattr(self, f.name) != f.default
+        ]
+
+    def tag(self) -> str:
+        """Symbol-name suffix: ``""`` at the defaults, else ``_k<key><value>``
+        per non-default field, in field order (``_kstripefull_klds2``)."""
+        return "".join(
+            f"_k{_KNOB_TAG_KEY[k]}{_KNOB_TAG_VALUE.get(v, v)}"
+            for k, v in self._non_default()
+        )
+
+    def __str__(self) -> str:
+        return ";".join(f"{k}={v}" for k, v in self._non_default())
+
+    @classmethod
+    def parse(cls, text) -> MeshKnobs:
+        """``"stripe=full;lds_bufs=2"`` -> ``MeshKnobs``. ``""`` / ``None`` are
+        the defaults; a ``MeshKnobs`` passes through. An unknown key, a value
+        out of range or a repeated key raises."""
+        if isinstance(text, cls):
+            return text
+        if text is None or not str(text).strip():
+            return DEFAULT_MESH_KNOBS
+        values: dict = {}
+        for part in str(text).split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            key, sep, raw = part.partition("=")
+            key, raw = key.strip(), raw.strip()
+            if not sep or key not in MESH_KNOB_VALUES:
+                raise ValueError(
+                    f"mesh knob {part!r}: expected key=value with key in "
+                    f"{tuple(MESH_KNOB_VALUES)}"
+                )
+            if key in values:
+                raise ValueError(f"mesh knob {key} given twice in {text!r}")
+            legal = MESH_KNOB_VALUES[key]
+            if isinstance(legal[0], int):
+                try:
+                    raw = int(raw)
+                except ValueError:
+                    raise ValueError(
+                        f"mesh knob {key}: must be one of {legal}, got {raw!r}"
+                    ) from None
+            values[key] = raw
+        return cls(**values)
+
+    def check(self, *, handshake: str, where: str = "knobs") -> None:
+        """Reject a combination the kernel cannot build. The defaults pass on
+        every rung."""
+        if self.is_default():
+            return
+        if handshake != "lamport":
+            raise ValueError(
+                f"{where}: mesh knobs ({self}) need handshake='lamport', got "
+                f"{handshake!r}"
+            )
+
+
+DEFAULT_MESH_KNOBS = MeshKnobs()
 
 # Defaults
 # ========
@@ -165,6 +354,8 @@ RS_INT6_MIN_WORLD = 4
 _TWO_SHOT_CODECS = {
     "mesh": (MESH_CODECS, MESH_CODECS),
     "ring": (RS_CODECS, AG_CODECS),
+    "hier": (HIER_CODECS, HIER_CODECS),
+    "pull": (PULL_CODECS, PULL_CODECS),
 }
 
 
@@ -254,13 +445,94 @@ class TwoShotRung:
 
     ``super_tile`` is the number of tiles a block publishes at once, and
     ``block`` sets the tile. ``grid_cap`` bounds the block count, and with
-    ``super_tile`` it sets the size of the IPC inbox.
+    ``super_tile`` it sets the size of the IPC inbox. ``handshake`` is one of
+    ``HANDSHAKES``; every rung of one ladder names the same one, because one
+    ``FlyQuickAllReduce`` runs one handshake. ``knobs`` are the Lamport mesh
+    tuning knobs (``MeshKnobs``); the defaults leave the kernel as it was, and
+    the ring takes only the defaults.
     """
 
     min_bytes: int
     super_tile: int
     grid_cap: int
     block: int
+    handshake: str = "flag"
+    knobs: MeshKnobs = DEFAULT_MESH_KNOBS
+
+    def __post_init__(self) -> None:
+        self.knobs.check(
+            handshake=self.handshake,
+            where="TwoShotRung.knobs",
+        )
+
+    @property
+    def engine_key(self) -> tuple:
+        """The host's engine key, ``(super_tile, block, knobs)``: rungs that
+        share it share one engine, at the first such rung's ``grid_cap``."""
+        return (self.super_tile, self.block, self.knobs)
+
+
+@dataclass(frozen=True)
+class HierRung(TwoShotRung):
+    """A hierarchical rung: a ``TwoShotRung`` plus the schedule of the local
+    all-gather inside a group, ``local_ag``, ``"mesh"`` or ``"ring"``. The
+    local reduce-scatter is always a mesh.
+
+    The choice follows the TP``G`` policy of the same platform: the mesh's one
+    hop wins on small payloads, the ring's ``G - 1`` single-destination hops
+    on large ones.
+
+    ``rs_codec``, ``x_codec`` and ``ag_codec`` are the rung's wire formats,
+    ``None`` for the default: ``HIER_X_CODEC`` on the exchange and, on a local
+    lap, that of a TP``G`` mesh (``default_codecs``). Codecs a caller passes to
+    the engine override them.
+
+    The hierarchical kernel runs the Lamport handshake only, on all three
+    laps, so ``handshake`` must be ``"lamport"``, the default here. It has no
+    tuning knobs, so ``knobs`` must be the defaults.
+    """
+
+    handshake: str = "lamport"
+    local_ag: str = "mesh"
+    rs_codec: str | None = None
+    x_codec: str | None = None
+    ag_codec: str | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.handshake != "lamport":
+            raise ValueError(
+                f"HierRung.handshake: the hierarchical kernel runs the Lamport "
+                f"handshake only, got {self.handshake!r}"
+            )
+        if not self.knobs.is_default():
+            raise ValueError(
+                f"HierRung.knobs: the hierarchical kernel takes no mesh tuning "
+                f"knobs, got {str(self.knobs)!r}"
+            )
+        if self.local_ag not in HIER_LOCAL_SCHEDULES:
+            raise ValueError(
+                f"local_ag must be one of {HIER_LOCAL_SCHEDULES}, "
+                f"got {self.local_ag!r}"
+            )
+        for name in ("rs_codec", "x_codec", "ag_codec"):
+            value = getattr(self, name)
+            if value is not None and value not in HIER_CODECS:
+                raise ValueError(
+                    f"{name} must be one of {HIER_CODECS} or None, got {value!r}"
+                )
+
+    @property
+    def engine_key(self) -> tuple:
+        """``(super_tile, block, local_ag, rs_codec, x_codec, ag_codec)``."""
+        return (
+            self.super_tile,
+            self.block,
+            self.local_ag,
+            self.rs_codec,
+            self.x_codec,
+            self.ag_codec,
+        )
 
 
 @dataclass(frozen=True)
@@ -290,13 +562,70 @@ class FusedTwoShotRung:
     ``low_latency`` picks the mesh's low-latency build: the residual is loaded
     ahead of the exchanges, and two workgroups per CU stay resident instead of
     one, so ``grid_cap`` may go up to twice the CU count. It needs
-    ``super_tile=1`` and a width whose block is ``BLOCK``.
+    ``super_tile=1`` and a width whose block is ``BLOCK``. ``handshake`` is as
+    on ``TwoShotRung``: one of ``HANDSHAKES``, the same on every rung of a
+    width's ladder. ``knobs`` are the Lamport mesh tuning knobs (``MeshKnobs``;
+    in the JSON file a ``"knobs": "stripe=full;fanout=peer"`` string): every
+    knob works with a fused build, low-latency included. The
+    ring takes only the defaults.
     """
 
     min_bytes: int
     super_tile: int
     grid_cap: int
     low_latency: bool = False
+    handshake: str = "flag"
+    knobs: MeshKnobs = DEFAULT_MESH_KNOBS
+
+    def __post_init__(self) -> None:
+        self.knobs.check(
+            handshake=self.handshake,
+            where="FusedTwoShotRung.knobs",
+        )
+
+
+#: The kernels of the pull schedule, in payload order: the one-shot with read
+#: acks, the one-row-per-workgroup pull and the streamed pull.
+PULL_KERNELS = ("oneshot", "pull", "stream")
+
+#: The most rows of a payload each pull kernel has been run on and found exact
+#: (MI355X, TP4, hidden 6144). The one-row-per-workgroup kernels spin on their
+#: peers' flags, so every workgroup of a launch has to be resident: they hang a
+#: step above 640 rows (768 rows timed out on the pull kernel, 1024 on the
+#: one-row grid too). The one-shot's flag table holds 32 rows; 16 are checked.
+#: The streamed kernel is bounded by the kernels' flag tables (1024 rows).
+PULL_KERNEL_MAX_ROWS = {"oneshot": 16, "pull": 640, "stream": 1024}
+
+#: Rows per workgroup of the streamed pull kernel.
+PULL_STREAM_ROWS_PER_WG = (2, 4)
+
+
+@dataclass(frozen=True)
+class FusedPullRung:
+    """The pull (exact bf16 Gemma all-reduce + RMSNorm on registered inputs)
+    kernel for payloads of at least ``min_bytes``.
+
+    ``kernel`` picks the schedule. ``wave`` (``kernel="pull"``) hands the
+    reduced row over per wave instead of per workgroup. ``rows_per_wg`` and
+    ``hoist`` (``kernel="stream"``) are the rows one workgroup streams and
+    whether it keeps the weight in registers.
+    """
+
+    min_bytes: int
+    kernel: str
+    wave: bool = False
+    rows_per_wg: int = 0
+    hoist: bool = True
+
+    @property
+    def cfg(self) -> tuple:
+        """The launcher key: every field except ``min_bytes``, as the engine
+        builds its kernels from it."""
+        if self.kernel == "oneshot":
+            return ("oneshot",)
+        if self.kernel == "pull":
+            return ("pull", self.wave)
+        return ("stream", self.rows_per_wg, self.hoist)
 
 
 def select_rung(ladder, nbytes: int):
@@ -320,6 +649,7 @@ class AllReduceAlgorithm(enum.Enum):
     OneShot = "oneshot"
     TwoShotMesh = "mesh"
     TwoShotRing = "ring"
+    TwoShotHierarchical = "hier"
 
 
 @dataclass(frozen=True)
@@ -382,6 +712,12 @@ class FamilyPolicy:
     The mesh and the ring are quantized, so they run only with quantization on
     (``AITER_QUICK_REDUCE_QUANTIZATION=INT4``), and their windows do not
     overlap. The one-shot is exact and runs in both modes.
+
+    ``hier`` is the window of the hierarchical schedule, which needs the ranks
+    to split into two uniform groups (``PeerTopology.is_hierarchical``). It
+    applies only once ``with_topology(hierarchical=True)`` has set
+    ``hierarchical``, and then it takes over from the mesh at ``hier.min`` and
+    takes the start of the ring's window.
     """
 
     arch: str
@@ -390,6 +726,15 @@ class FamilyPolicy:
     oneshot: Window | None
     mesh: Window | None
     ring: Window | None
+    hier: Window | None = None
+    hierarchical: bool = False
+    # The pull schedule (fused tables only): exact bf16, Gemma RMSNorm only,
+    # on the inputs of a registered CUDA graph. It is not an
+    # ``AllReduceAlgorithm``: it has no plain all-reduce, no quantized mode and
+    # no ladder by ``(arch, link, world_size)`` alone, only per hidden width
+    # (``FUSED_PULL_LADDER``). Its window is the first thing a Gemma call
+    # meets; a payload outside it goes to the other fused paths.
+    pull: Window | None = None
 
     def __post_init__(self):
         if self.arch not in SUPPORTED_ARCHS:
@@ -425,8 +770,15 @@ class FamilyPolicy:
             w = None
         elif algorithm == AllReduceAlgorithm.TwoShotMesh:
             w = self.mesh
+        elif algorithm == AllReduceAlgorithm.TwoShotHierarchical:
+            w = self.hier if self.hierarchical else None
         else:
             w = self.ring
+        return None if w is None or w.is_empty else w
+
+    def pull_window(self) -> Window | None:
+        """The pull window, or None if the pull schedule is disabled."""
+        w = self.pull
         return None if w is None or w.is_empty else w
 
     def algorithms(self, *, quantized: bool) -> tuple[AllReduceAlgorithm, ...]:
@@ -440,9 +792,10 @@ class FamilyPolicy:
 
     def select(self, nbytes: int, *, quantized: bool) -> AllReduceAlgorithm | None:
         """The algorithm that runs *nbytes*, or None for
-        ``cross_device_reduce`` or RCCL. The mesh and the ring come first, as
-        in dispatch."""
+        ``cross_device_reduce`` or RCCL. The quantized schedules come first,
+        as in dispatch, and the hierarchical one first of them."""
         for alg in (
+            AllReduceAlgorithm.TwoShotHierarchical,
             AllReduceAlgorithm.TwoShotMesh,
             AllReduceAlgorithm.TwoShotRing,
             AllReduceAlgorithm.OneShot,
@@ -451,6 +804,31 @@ class FamilyPolicy:
             if w is not None and w.contains(nbytes):
                 return alg
         return None
+
+    def with_topology(self, *, hierarchical: bool) -> FamilyPolicy:
+        """This policy on a host whose ranks do (or do not) split into two
+        uniform groups. Splitting enables ``hier``, ends the mesh where
+        ``hier`` starts, and starts the ring where ``hier`` ends, so that no
+        ring engine is built for payloads it would never run."""
+        if not hierarchical or self.hier is None or self.hier.is_empty:
+            return dataclasses.replace(self, hierarchical=False)
+        mesh = self.mesh
+        if mesh is not None and not mesh.is_empty:
+            if self.hier.min <= mesh.min:
+                mesh = None
+            else:
+                end = (
+                    self.hier.min if mesh.max is None else min(mesh.max, self.hier.min)
+                )
+                mesh = Window(mesh.min, end)
+        ring = self.ring
+        if ring is not None and not ring.is_empty:
+            if self.hier.max is None:
+                ring = None
+            else:
+                lo = max(ring.min, self.hier.max)
+                ring = Window(lo, None if ring.max is None else max(ring.max, lo))
+        return dataclasses.replace(self, hierarchical=True, mesh=mesh, ring=ring)
 
     def describe(self, *, quantized: bool) -> str:
         """The enabled windows, for logs."""
@@ -532,16 +910,24 @@ FAMILY_POLICIES: tuple[FamilyPolicy, ...] = (
         link="pcie",
         world_size=4,
         oneshot=Window(0, 896 * KiB),
-        mesh=Window(128 * KiB, 18 * MiB),
-        ring=Window(18 * MiB, None),
+        # The Lamport mesh leads the flag ring up to 24 MiB (PCIe search on
+        # one socket's four GPUs, 2026-11-19).
+        mesh=Window(128 * KiB, 24 * MiB),
+        ring=Window(24 * MiB, None),
     ),
     FamilyPolicy(
         arch="gfx950",
         link="pcie",
         world_size=8,
         oneshot=Window(0, 1216 * KiB),
-        mesh=Window(96 * KiB, 24 * MiB),
-        ring=Window(24 * MiB, None),
+        # The mesh/ring is the fallback of a host that does not split into two
+        # groups, or whose topology cannot be read.
+        mesh=Window(96 * KiB, 256 * MiB),
+        ring=Window(256 * MiB, None),
+        # On a host that splits into two groups the hierarchical algorithm
+        # takes over from the Lamport mesh at 28 MiB (2-8 % ahead up to
+        # 128 MiB; the mesh is ahead below).
+        hier=Window(28 * MiB, None),
     ),
 )
 
@@ -638,16 +1024,34 @@ ONESHOT_LADDER: dict[tuple[str, str, int], tuple[OneShotRung, ...]] = {
     ),
 }
 
-# Mesh, ``TwoShotRung``.
+# The one knob the TP2/TP4 Lamport rungs set: one fanout stripe per rank-tile.
+_STRIPE_FULL = MeshKnobs(stripe="full")
+
+# Mesh, ``TwoShotRung``. A rung's super-tile only takes effect once the tiles
+# outnumber its grid; until then the mesh runs ST=1.
 #
-#   xGMI  gfx942: ST=1 everywhere, except TP4 below 4 MiB and TP8 from 6 MiB (ST=8).
-#           Block 512 from 4 MiB.
-#         gfx950: one b256 rung per TP.
-#           - TP2 ST=1 cap512
-#           - TP4 ST=1 cap1024
-#           - TP8 ST=8 cap384:
-#   PCIe  TP2 ST=1, then ST=8 from 4 MiB. TP4 ST=1, then ST=8 from 768 KiB.
-#         TP8 ST=8 everywhere.
+#   xGMI, gfx942 (flag handshake)
+#
+#     ST=1 at block 256, block 512 from 4 MiB. TP4 runs ST=8 below 4 MiB and
+#     TP8 ST=8 from 6 MiB.
+#
+#   xGMI, gfx950 (Lamport handshake: no publish to batch)
+#
+#     TP2  ST=1 with stripe=full to 12 MiB, then default knobs.
+#     TP4  ST=1 with stripe=full; default knobs from 32 MiB.
+#
+#     No rung sets ST>1 below TP8: without publish batching the super-tile
+#     only runs once the tiles outnumber the grid, and no payload of the TP2
+#     and TP4 rungs does, so an ST>1 engine would be built and never selected.
+#     TP8  ST=1 to 4 MiB, then ST=2 with fanout=peer and prio=1.
+#
+#     Block 128 at the small end of each ladder, block 256 at the large end.
+#
+#   PCIe, gfx950 (Lamport handshake)
+#
+#     ST=1 almost everywhere (TP2 runs ST=2 from 12 MiB). The small rungs use
+#     stripe=full, lds_bufs=2 and prio; the large ones fanout=peer or a poll
+#     sleep. TP2 and TP4 were tuned on one socket's GPUs.
 MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     # --- gfx942 (MI300X) / xGMI ----------------------------------------------
     ("gfx942", "xgmi", 2): (
@@ -665,31 +1069,184 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     ),
     # --- gfx950 (MI355X) / xGMI ----------------------------------------------
     ("gfx950", "xgmi", 2): (
-        TwoShotRung(min_bytes=0, super_tile=1, grid_cap=512, block=256),
+        TwoShotRung(
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=256,
+            block=128,
+            handshake="lamport",
+            knobs=_STRIPE_FULL,
+        ),
+        TwoShotRung(
+            min_bytes=4 * MiB,
+            super_tile=1,
+            grid_cap=384,
+            block=256,
+            handshake="lamport",
+            knobs=_STRIPE_FULL,
+        ),
+        TwoShotRung(
+            min_bytes=12 * MiB,
+            super_tile=1,
+            grid_cap=256,
+            block=256,
+            handshake="lamport",
+        ),
     ),
     ("gfx950", "xgmi", 4): (
-        TwoShotRung(min_bytes=0, super_tile=1, grid_cap=1024, block=256),
+        TwoShotRung(
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=1024,
+            block=128,
+            handshake="lamport",
+            knobs=_STRIPE_FULL,
+        ),
+        TwoShotRung(
+            min_bytes=4 * MiB + 512 * KiB,
+            super_tile=1,
+            grid_cap=768,
+            block=256,
+            handshake="lamport",
+            knobs=_STRIPE_FULL,
+        ),
+        TwoShotRung(
+            min_bytes=10 * MiB,
+            super_tile=1,
+            grid_cap=1024,
+            block=128,
+            handshake="lamport",
+            knobs=_STRIPE_FULL,
+        ),
+        TwoShotRung(
+            min_bytes=32 * MiB,
+            super_tile=1,
+            grid_cap=1024,
+            block=256,
+            handshake="lamport",
+        ),
     ),
     ("gfx950", "xgmi", 8): (
-        TwoShotRung(min_bytes=0, super_tile=8, grid_cap=384, block=256),
+        TwoShotRung(
+            min_bytes=0, super_tile=1, grid_cap=384, block=128, handshake="lamport"
+        ),
+        TwoShotRung(
+            min_bytes=4 * MiB,
+            super_tile=2,
+            grid_cap=384,
+            block=256,
+            handshake="lamport",
+            knobs=MeshKnobs(fanout="peer", prio=1),
+        ),
     ),
     # --- gfx950 (MI350P) / PCIe ----------------------------------------------
     ("gfx950", "pcie", 2): (
-        TwoShotRung(min_bytes=0, super_tile=1, grid_cap=128, block=256),
-        TwoShotRung(min_bytes=4 * MiB, super_tile=8, grid_cap=128, block=512),
+        TwoShotRung(
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=384,
+            block=128,
+            handshake="lamport",
+            knobs=MeshKnobs(stripe="full", fanout="sector", lds_bufs=2),
+        ),
+        TwoShotRung(
+            min_bytes=3 * MiB,
+            super_tile=1,
+            grid_cap=128,
+            block=256,
+            handshake="lamport",
+        ),
+        TwoShotRung(
+            min_bytes=4 * MiB,
+            super_tile=1,
+            grid_cap=1024,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(fanout="peer", lds_bufs=2, prio=2),
+        ),
+        TwoShotRung(
+            min_bytes=12 * MiB,
+            super_tile=2,
+            grid_cap=128,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(poll_sleep=1, recv_order="per_source", lds_bufs=2, prio=2),
+        ),
     ),
     ("gfx950", "pcie", 4): (
-        TwoShotRung(min_bytes=0, super_tile=1, grid_cap=128, block=256),
-        TwoShotRung(min_bytes=768 * KiB, super_tile=8, grid_cap=128, block=512),
+        TwoShotRung(
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=384,
+            block=256,
+            handshake="lamport",
+            knobs=MeshKnobs(stripe="full", lds_bufs=2, prio=1),
+        ),
+        TwoShotRung(
+            min_bytes=2 * MiB,
+            super_tile=1,
+            grid_cap=64,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(poll_sleep=1, lds_bufs=2),
+        ),
+        TwoShotRung(
+            min_bytes=6 * MiB,
+            super_tile=1,
+            grid_cap=128,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(fanout="peer", poll_sleep=2, lds_bufs=2, prio=1),
+        ),
+        TwoShotRung(
+            min_bytes=8 * MiB,
+            super_tile=1,
+            grid_cap=64,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(poll_sleep=2, lds_bufs=2),
+        ),
     ),
     ("gfx950", "pcie", 8): (
-        TwoShotRung(min_bytes=0, super_tile=8, grid_cap=128, block=512),
+        TwoShotRung(
+            min_bytes=0,
+            super_tile=1,
+            grid_cap=128,
+            block=256,
+            handshake="lamport",
+            knobs=MeshKnobs(stripe="full", lds_bufs=2, prio=2),
+        ),
+        TwoShotRung(
+            min_bytes=1536 * KiB,
+            super_tile=1,
+            grid_cap=64,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(fanout="peer", lds_bufs=2, prio=2),
+        ),
+        TwoShotRung(
+            min_bytes=96 * MiB,
+            super_tile=1,
+            grid_cap=64,
+            block=512,
+            handshake="lamport",
+            knobs=MeshKnobs(poll_sleep=1),
+        ),
     ),
 }
 
-# Ring, ``TwoShotRung``. The ring publishes ``2(N-1)`` times per super-tile, so
-# a larger payload wants a larger super-tile. Only the platforms whose policy
-# rings have a row: gfx950/xGMI and gfx950/PCIe at TP2 never use ring algorithm.
+# Ring, ``TwoShotRung``. The ring publishes ``2(N-1)`` times per super-tile,
+# so a larger payload wants a larger super-tile. Only platforms whose policy
+# picks the ring have a row: gfx950/xGMI and gfx950/PCIe TP2 never do.
+#
+#   xGMI, gfx942
+#
+#     Block 256. TP2 and TP4 run ST=8, ST=16 from 24 MiB; TP4 ST=32 from
+#     48 MiB. TP8 runs ST=16, ST=32 from 48 MiB.
+#
+#   PCIe, gfx950
+#
+#     TP4 and TP8: one rung, ST=32 at block 512.
 RING_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     # --- gfx942 (MI300X) / xGMI ----------------------------------------------
     ("gfx942", "xgmi", 2): (
@@ -714,12 +1271,44 @@ RING_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
     ),
 }
 
+# Hierarchical, ``HierRung``. Only for hosts whose ranks split into two
+# uniform groups, and only from the start of its window (28 MiB), where it
+# overtakes the Lamport mesh.
+#
+#   PCIe, gfx950, TP8 (Lamport handshake)
+#
+#     Mesh reduce-scatter (INT4), INT5 exchange and ring all-gather (INT5) at
+#     ST=16; from 96 MiB, mesh laps (INT4) around the INT6 exchange at ST=8.
+HIER_ST_LADDER: dict[tuple[str, str, int], tuple[HierRung, ...]] = {
+    ("gfx950", "pcie", 8): (
+        HierRung(
+            min_bytes=0,
+            super_tile=16,
+            grid_cap=256,
+            block=512,
+            handshake="lamport",
+            local_ag="ring",
+            rs_codec="int4",
+            x_codec="int5",
+            ag_codec="int5",
+        ),
+        HierRung(
+            min_bytes=96 * MiB,
+            super_tile=8,
+            grid_cap=256,
+            block=256,
+            handshake="lamport",
+        ),
+    ),
+}
+
 # The ladder table of each algorithm. A table has a row exactly where the
 # policy table gives its algorithm a window.
 LADDERS: dict[AllReduceAlgorithm, dict] = {
     AllReduceAlgorithm.OneShot: ONESHOT_LADDER,
     AllReduceAlgorithm.TwoShotMesh: MESH_ST_LADDER,
     AllReduceAlgorithm.TwoShotRing: RING_ST_LADDER,
+    AllReduceAlgorithm.TwoShotHierarchical: HIER_ST_LADDER,
 }
 
 
@@ -754,6 +1343,14 @@ def ring_st_ladder(
     """The ring rungs for *(arch, link, world_size)*. *arch* defaults to this
     host's."""
     return _ladder(RING_ST_LADDER, "ring", arch, link, world_size)
+
+
+def hier_st_ladder(
+    *, world_size: int, link: str, arch: str | None = None
+) -> tuple[HierRung, ...]:
+    """The hierarchical rungs for *(arch, link, world_size)*. *arch* defaults
+    to this host's."""
+    return _ladder(HIER_ST_LADDER, "hier", arch, link, world_size)
 
 
 # Host and environment
@@ -802,6 +1399,7 @@ _WINDOW_ENV = {
     AllReduceAlgorithm.OneShot: "ONESHOT",
     AllReduceAlgorithm.TwoShotMesh: "MESH",
     AllReduceAlgorithm.TwoShotRing: "RING",
+    AllReduceAlgorithm.TwoShotHierarchical: "HIER",
 }
 
 
@@ -826,7 +1424,7 @@ def _has_ladder(alg: AllReduceAlgorithm, key: tuple, *, fused: bool) -> bool:
         AllReduceAlgorithm.OneShot: FUSED_ONESHOT_LADDER,
         AllReduceAlgorithm.TwoShotMesh: FUSED_MESH_ST_LADDER,
         AllReduceAlgorithm.TwoShotRing: FUSED_RING_ST_LADDER,
-    }[alg]
+    }.get(alg, {})
     return any(k[:3] == key for k in table)
 
 
@@ -848,11 +1446,13 @@ def apply_env_overrides(
         for alg, infix in _WINDOW_ENV.items()
     }
     key = (policy.arch, policy.link, policy.world_size)
+    fused = prefix == FUSED_ENV_PREFIX
     windows = {}
     for alg, field in (
         (AllReduceAlgorithm.OneShot, "oneshot"),
         (AllReduceAlgorithm.TwoShotMesh, "mesh"),
         (AllReduceAlgorithm.TwoShotRing, "ring"),
+        (AllReduceAlgorithm.TwoShotHierarchical, "hier"),
     ):
         window = _override(getattr(policy, field), *bounds[alg])
         if (
@@ -869,6 +1469,24 @@ def apply_env_overrides(
             )
             window = getattr(policy, field)
         windows[field] = window
+    # The pull schedule exists in the fused tables only, and only where a
+    # width has a pull ladder.
+    if fused:
+        lo = _env_bound(f"{prefix}_PULL_MIN_BYTES", is_max=False)
+        hi = _env_bound(f"{prefix}_PULL_MAX_BYTES", is_max=True)
+        window = _override(policy.pull, lo, hi)
+        if (
+            window is not None
+            and not window.is_empty
+            and not any(k[:3] == key for k in FUSED_PULL_LADDER)
+        ):
+            logger.warning(
+                f"{prefix}_PULL_{{MIN,MAX}}_BYTES ignored: the pull schedule has "
+                "no tuned configuration on %s/%s/TP%d.",
+                *key,
+            )
+            window = policy.pull
+        windows["pull"] = window
     return dataclasses.replace(policy, **windows)
 
 
@@ -1037,6 +1655,12 @@ FUSED_FAMILY_POLICIES: tuple[FamilyPolicy, ...] = (
         oneshot=Window(0, 384 * KiB),
         mesh=Window(1536 * KiB, None),
         ring=None,
+        # Rows 1..1024 of 6144 bf16 (the registered-input tiers of the pull
+        # kernels, ``FUSED_PULL_LADDER``); a Gemma call only. Above it the
+        # kernels' flag tables end, and the all-reduce + RMSNorm pair of the
+        # caller's next backend is as fast or faster (see
+        # docs/flydsl_pull_ar_m31.md).
+        pull=Window(0, 12300 * KiB),
     ),
     FamilyPolicy(
         arch="gfx950",
@@ -1152,10 +1776,21 @@ def _check_oneshot_rung(rung: FusedOneShotRung, where: str) -> None:
         )
 
 
-def _two_shot_check(super_tiles, *, low_latency: bool):
+def _two_shot_check(
+    super_tiles, *, low_latency: bool, by_handshake=None, knobs: bool = False
+):
+    """The rung check of a fused family. *by_handshake*, if given, maps a
+    handshake to the super-tiles legal on it, and replaces *super_tiles*."""
+
     def check(rung: FusedTwoShotRung, where: str) -> None:
-        _check_in(rung.super_tile, super_tiles, f"{where}.super_tile")
+        legal = super_tiles if by_handshake is None else by_handshake(rung.handshake)
+        _check_in(rung.super_tile, legal, f"{where}.super_tile")
         _check_grid_cap(rung, where)
+        if rung.knobs != DEFAULT_MESH_KNOBS and not knobs:
+            raise ValueError(
+                f"{where}.knobs: only a mesh rung takes tuning knobs, got "
+                f"{str(rung.knobs)!r}"
+            )
         if not isinstance(rung.low_latency, bool):
             msg = f"{where}.low_latency: must be true or false"
             raise ValueError(msg)  # noqa: TRY004
@@ -1164,6 +1799,11 @@ def _two_shot_check(super_tiles, *, low_latency: bool):
                 f"{where}.low_latency: only a mesh rung with super_tile=1 can be a "
                 "low-latency build"
             )
+        if rung.handshake not in HANDSHAKES:
+            raise ValueError(
+                f"{where}.handshake: must be one of {HANDSHAKES}, got "
+                f"{rung.handshake!r}"
+            )
 
     return check
 
@@ -1171,7 +1811,15 @@ def _two_shot_check(super_tiles, *, low_latency: bool):
 # The rung record and the rung check of each family in the file.
 _FUSED_FAMILIES = {
     "oneshot": (FusedOneShotRung, _check_oneshot_rung),
-    "mesh": (FusedTwoShotRung, _two_shot_check(SUPER_TILES, low_latency=True)),
+    "mesh": (
+        FusedTwoShotRung,
+        _two_shot_check(
+            SUPER_TILES,
+            low_latency=True,
+            by_handshake=mesh_super_tiles,
+            knobs=True,
+        ),
+    ),
     "ring": (FusedTwoShotRung, _two_shot_check(RING_SUPER_TILES, low_latency=False)),
 }
 
@@ -1189,7 +1837,21 @@ def _parse_rungs(raw, cls, check, where: str) -> tuple:
         values = {name: fields[name] for name in names}
         values.update({k: fields.get(k, v) for k, v in optional.items()})
         values["min_bytes"] = _parse_bytes(values["min_bytes"], f"{rw}.min_bytes")
-        rung = cls(**values)
+        if "knobs" in fields:
+            raw_knobs = fields["knobs"]
+            if not isinstance(raw_knobs, str):
+                raise ValueError(
+                    f"{rw}.knobs: expected a string like 'stripe=full;fanout=peer', "
+                    f"got {raw_knobs!r}"
+                )
+            try:
+                values["knobs"] = MeshKnobs.parse(raw_knobs)
+            except ValueError as exc:
+                raise ValueError(f"{rw}.knobs: {exc}") from None
+        try:
+            rung = cls(**values)
+        except ValueError as exc:
+            raise ValueError(f"{rw}: {exc}") from None
         check(rung, rw)
         rungs.append(rung)
     floors = [r.min_bytes for r in rungs]
@@ -1198,6 +1860,24 @@ def _parse_rungs(raw, cls, check, where: str) -> tuple:
             f"{where}: min_bytes must start at 0 and increase, got {floors}"
         )
     return tuple(rungs)
+
+
+def _check_pull_rung(rung: FusedPullRung, where: str) -> None:
+    _check_in_str(rung.kernel, PULL_KERNELS, f"{where}.kernel")
+    for name in ("wave", "hoist"):
+        if not isinstance(getattr(rung, name), bool):
+            raise ValueError(f"{where}.{name}: must be true or false")  # noqa: TRY004
+    if rung.kernel != "pull" and rung.wave:
+        raise ValueError(f"{where}.wave: only a pull rung hands off per wave")
+    if rung.kernel == "stream":
+        _check_in(rung.rows_per_wg, PULL_STREAM_ROWS_PER_WG, f"{where}.rows_per_wg")
+    elif rung.rows_per_wg or not rung.hoist:
+        raise ValueError(f"{where}: rows_per_wg and hoist are for a stream rung")
+
+
+def _check_in_str(value, legal, where: str) -> None:
+    if value not in legal:
+        raise ValueError(f"{where}: must be one of {legal}, got {value!r}")
 
 
 def _parse_hidden(key: str, where: str) -> int:
@@ -1229,6 +1909,12 @@ class FusedLadders:
     mesh: dict[tuple, tuple[FusedTwoShotRung, ...]]
     ring: dict[tuple, tuple[FusedTwoShotRung, ...]]
     row_atoms: dict[tuple, int | None]
+    # The pull ladders, by ``(arch, link, world_size, hidden)``: a width
+    # without an entry is not served by the pull schedule (there is no default
+    # ladder, its kernels are built per width).
+    pull: dict[tuple, tuple[FusedPullRung, ...]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def load_fused_ladders(path: str) -> FusedLadders:
@@ -1249,10 +1935,13 @@ def load_fused_ladders(path: str) -> FusedLadders:
         raise ValueError(f"{path}: platforms must be a list")  # noqa: TRY004
 
     tables = {family: {} for family in _FUSED_FAMILIES}
+    pull_tables = {}
     row_atoms = {}
     for i, plat in enumerate(doc["platforms"]):
         where = f"{path}: platforms[{i}]"
-        _check_keys(plat, where, ("arch", "link", "world_size", *_FUSED_FAMILIES))
+        _check_keys(
+            plat, where, ("arch", "link", "world_size", *_FUSED_FAMILIES), ("pull",)
+        )
         arch, link, ws = plat["arch"], plat["link"], plat["world_size"]
         if arch not in SUPPORTED_ARCHS:
             raise ValueError(f"{where}.arch: must be one of {SUPPORTED_ARCHS}")
@@ -1284,6 +1973,12 @@ def load_fused_ladders(path: str) -> FusedLadders:
             for hidden, entry, ew in entries:
                 _check_keys(entry, ew, ("rungs",), ("atoms_per_row",) if qr else ())
                 rungs = _parse_rungs(entry["rungs"], cls, check, ew)
+                named = {r.handshake for r in rungs if hasattr(r, "handshake")}
+                if len(named) > 1:
+                    raise ValueError(
+                        f"{ew}: every rung must name one handshake, got "
+                        f"{sorted(named)}"
+                    )
                 if link != "xgmi" and any(
                     getattr(r, "low_latency", False) for r in rungs
                 ):
@@ -1316,7 +2011,22 @@ def load_fused_ladders(path: str) -> FusedLadders:
                             f"{ew}.atoms_per_row: must divide {what}, got {apr!r}"
                         )
                     row_atoms[(*cell, family, hidden)] = apr
-    return FusedLadders(row_atoms=row_atoms, **tables)
+        if "pull" in plat:
+            pw = f"{where}.pull"
+            spec = plat["pull"]
+            _check_keys(spec, pw, ("hidden",))
+            if not isinstance(spec["hidden"], dict):
+                raise ValueError(f"{pw}.hidden: expected an object")
+            for key, entry in spec["hidden"].items():
+                if key.startswith("_"):
+                    continue
+                hidden = _parse_hidden(key, f"{pw}.hidden")
+                ew = f"{pw}.hidden.{key}"
+                _check_keys(entry, ew, ("rungs",))
+                pull_tables[(*cell, hidden)] = _parse_rungs(
+                    entry["rungs"], FusedPullRung, _check_pull_rung, ew
+                )
+    return FusedLadders(row_atoms=row_atoms, pull=pull_tables, **tables)
 
 
 def fused_ladders_path() -> str:
@@ -1339,6 +2049,7 @@ FUSED_ONESHOT_LADDER = FUSED_LADDERS.oneshot
 FUSED_MESH_ST_LADDER = FUSED_LADDERS.mesh
 FUSED_RING_ST_LADDER = FUSED_LADDERS.ring
 FUSED_QR_ROW_ATOMS = FUSED_LADDERS.row_atoms
+FUSED_PULL_LADDER = FUSED_LADDERS.pull
 
 
 def _fused_ladder(table: dict, name: str, arch, link: str, world_size: int, hidden):
@@ -1396,6 +2107,26 @@ def fused_ring_st_ladder(
     )
 
 
+def fused_pull_ladder(
+    *, world_size: int, link: str, arch: str | None = None, hidden: int
+) -> tuple[FusedPullRung, ...] | None:
+    """The pull rungs for *(arch, link, world_size)* at *hidden*, or None when
+    the width has none: the pull schedule serves only the widths with a ladder
+    of their own."""
+    arch = detect_arch() if arch is None else arch
+    _check_platform(arch, link, int(world_size))
+    return FUSED_PULL_LADDER.get((arch, link, int(world_size), int(hidden)))
+
+
+def fused_pull_hiddens(
+    *, world_size: int, link: str, arch: str | None = None
+) -> tuple[int, ...]:
+    """The widths with a pull ladder, sorted."""
+    arch = detect_arch() if arch is None else arch
+    cell = (arch, link, int(world_size))
+    return tuple(sorted(k[3] for k in FUSED_PULL_LADDER if k[:3] == cell))
+
+
 def fused_qr_row_atoms(
     *,
     world_size: int,
@@ -1442,6 +2173,12 @@ def fused_platform_ladders(
     """Fused ladders for this platform. Two ranks build the same
     fused engines at every width exactly when this is equal on both."""
     kw = {"world_size": world_size, "link": link, "arch": arch}
+    pull = tuple(
+        (hidden, fused_pull_ladder(**kw, hidden=hidden))
+        for hidden in fused_pull_hiddens(**kw)
+    )
+    # Cells without a pull ladder keep the shape they had before the pull
+    # schedule: a trailing ``("pull", ...)`` entry exists only where one does.
     return tuple(
         (
             hidden,
@@ -1454,7 +2191,7 @@ def fused_platform_ladders(
             ),
         )
         for hidden in (None, *fused_ladder_hiddens(**kw))
-    )
+    ) + ((("pull", pull),) if pull else ())
 
 
 # Host and environment

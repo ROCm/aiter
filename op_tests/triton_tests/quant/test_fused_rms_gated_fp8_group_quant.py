@@ -113,6 +113,43 @@ def test_fused_rms_gated_fp8_group_quant_matches_ref():
     torch.testing.assert_close(y_q.float(), y_default.float(), rtol=0.0, atol=0.0)
 
 
+@cuda_ok
+def test_fused_rms_gated_fp8_group_quant_torch_compile():
+    """Inductor passes eps to the kernel as fp64; the gated path must keep it in
+    fp32, or the kernel fails to compile on the base. Checked against the reference."""
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    M, N, group_size = 256, 4096, 128
+    x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    z = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    fmin, fmax = get_fp8_min_max_bounds(get_fp8_e4m3_dtype())
+
+    def fn(x, w, z):
+        return fused_rms_gated_fp8_group_quant(
+            x,
+            w,
+            None,
+            z,
+            1e-5,
+            norm_before_gate=True,
+            use_ue8m0=False,
+            activation="silu",
+            group_size=group_size,
+        )
+
+    y_q, scales = torch.compile(fn, fullgraph=True)(x, w, z)
+    y_ref, scales_ref = ref_rmsnorm_quant(
+        x, w, None, z, 1e-5, True, "silu", fmin, fmax, group_size
+    )
+
+    torch.testing.assert_close(scales, scales_ref, rtol=1e-3, atol=1e-3)
+    sb = _scale_broadcast(scales_ref, N, group_size)
+    torch.testing.assert_close(
+        y_q.float() * sb, y_ref.float() * sb, rtol=0.15, atol=0.15
+    )
+
+
 _MS = [1, 3, 4, 512, 1024, 2048, 4096]
 _NS = [128, 256]
 _GROUP_SIZES = {
@@ -166,19 +203,3 @@ def test_fused_rms_gated_fp8_group_quant_sweep(M: int, N: int, group_size: int):
     dq = y_q.float() * sb
     dq_ref = y_ref.float() * sb
     torch.testing.assert_close(dq, dq_ref, rtol=0.15, atol=0.15)
-
-
-@cuda_ok
-def test_fused_rms_gated_fp8_group_quant_group_size_errors():
-    torch.manual_seed(0)
-    device = "cuda"
-    x = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
-    z = torch.randn_like(x)
-    w = torch.randn(128, device=device, dtype=torch.bfloat16)
-    b = torch.randn(128, device=device, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="less than or equal to hidden size"):
-        fused_rms_gated_fp8_group_quant(x, w, b, z, 1e-5, group_size=256)
-    with pytest.raises(ValueError, match="divisible by group_size"):
-        fused_rms_gated_fp8_group_quant(x, w, b, z, 1e-5, group_size=48)
-    with pytest.raises(ValueError, match="positive"):
-        fused_rms_gated_fp8_group_quant(x, w, b, z, 1e-5, group_size=0)

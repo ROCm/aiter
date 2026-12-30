@@ -30,7 +30,8 @@ from packaging.version import Version
 from triton.backends.compiler import GPUTarget
 
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.build_targets import base_gfx_arch
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.config_utils import AITER_TRITON_CONFIGS_PATH
 from aiter.ops.triton.utils.device_info import get_num_sms
@@ -349,7 +350,19 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
             )
     cdna_version = get_cdna_version()
     warp_size = 32 if is_gfx1250 else 64
-    target = GPUTarget("hip", gfx_version, warp_size)
+    # Compile for get_gfx_runtime() so gfx1250-strict never gets gfx1250-only instructions.
+    target_arch = gfx_version
+    try:
+        runtime_arch = get_gfx_runtime()
+    except (RuntimeError, KeyError):
+        runtime_arch = None
+    if (
+        runtime_arch
+        and runtime_arch != gfx_version
+        and base_gfx_arch(runtime_arch) == gfx_version
+    ):
+        target_arch = runtime_arch
+    target = GPUTarget("hip", target_arch, warp_size)
 
     # gfx942 uses the AMD fnuz e4m3 variant (*fp8e4b8); gfx950 and gfx1250 use
     # the OCP/IEEE e4m3 variant (*fp8e4nv), matching utils.types.get_fp8_dtypes.
@@ -412,7 +425,7 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
         "num_ctas": 1,
         "enable_fp_fusion": True,
         "cluster_dims": [1, 1, 1],
-        "arch": gfx_version,
+        "arch": target_arch,
         "backend_name": "hip",
         "warp_size": warp_size,
         "name": (
@@ -511,6 +524,18 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
     return kernel
 
 
+def _varctx_num_ctas(
+    batch_size: int, next_n: int, cu_count: int, waves_per_eu: int
+) -> int:
+    if min(batch_size, next_n, cu_count, waves_per_eu) <= 0:
+        raise ValueError(
+            f"VarCtx batch ({batch_size}), query count ({next_n}), "
+            f"CU count ({cu_count}) and waves ({waves_per_eu}) must be positive"
+        )
+    # Each query needs a workgroup, even if the batch needs more than one wave.
+    return max(cu_count * waves_per_eu, batch_size * next_n)
+
+
 def deepgemm_fp8_paged_mqa_logits_schedule(
     batch_size,
     next_n,
@@ -520,9 +545,14 @@ def deepgemm_fp8_paged_mqa_logits_schedule(
     TotalCuCount: int | None = None,
     WavePerEU: int = 2,
 ):
+    """Return a GPU scalar with the safe chunk count per VarCtx workgroup.
+
+    Use the same query counts, context lengths, chunk size, model length,
+    CU count and waves for the VarCtx logits launch.
+    """
     if TotalCuCount is None:
         TotalCuCount = get_num_sms()
-    assert batch_size < TotalCuCount * WavePerEU // next_n
+    num_ctas = _varctx_num_ctas(batch_size, next_n, TotalCuCount, WavePerEU)
 
     max_chunks = math.ceil(max_model_len / ChunkK)
     schedule_waves_per_eu = 4
@@ -542,7 +572,7 @@ def deepgemm_fp8_paged_mqa_logits_schedule(
         batch_size,
         context_lens,
         safe_chunks_per_cta,
-        TotalCuCount * WavePerEU // next_n,
+        num_ctas // next_n,
         ChunkK,
         align_power_of_2_batch,
         TryCount,
@@ -674,6 +704,8 @@ def deepgemm_fp8_paged_mqa_logits(
     not from ``context_lens``.
     The caller initializes logits outside the context to ``-inf`` as on the
     SplitKV path. Persistent AOT binaries use a separate ``_persistent`` name.
+    Build ``VarCtxSchedule`` with matching inputs using
+    :func:`deepgemm_fp8_paged_mqa_logits_schedule`.
     """
     if TotalCuCount is None:
         TotalCuCount = get_num_sms()
@@ -784,7 +816,7 @@ def deepgemm_fp8_paged_mqa_logits(
     if Persistent:
         grid = (PersistentSchedule.shape[0], 1, 1)
     elif VarCtxOpt:
-        grid = (TotalCuCount * WavePerEU, 1, 1)
+        grid = (_varctx_num_ctas(batch_size, next_n, TotalCuCount, WavePerEU), 1, 1)
     else:
         grid = (batch_size * next_n * SplitKV, 1, 1)
 

@@ -20,18 +20,45 @@ more KV heads. Cases listed in CASE_GROUPS run once, at their own group, whateve
 prefill against long cached contexts (one whose packed KV exceeds the direct
 kernel's 64 MiB budget, one packed by the per-row rule, one only raw direct
 reads), nine 1M-token requests whose packed K/V exceed 4 GiB (the last, a
-1024-row chunk, starts at 4 GiB), one request whose K and V each span the
-4 GiB - 1 MiB limit (raw direct and union), ragged batches with an empty request,
-HK > 1 (HK = 16 with over 4096 tasks to route), T = 256/768/1024 selections and
-constant Q/K whose logits sit near +1e11 on the union path (``large_logits``).
-The graph case captures a union layout on its own stream, replays it after
-rewriting its indices in place, then again after another layout grows the
-stream's scratch arena, which must keep the captured scratch allocated. The
+1024-row chunk, starts at 4 GiB), requests whose K and V each span the
+4 GiB - 1 MiB limit (raw direct, and union with gated raw direct at 768 rows on
+gfx942 and 1536 rows on gfx950), ragged batches with an empty request, HK > 1
+(HK = 16 with over 4096 tasks to route), T = 256/768/1024 selections and constant
+Q/K whose logits sit near +1e11 on the union path (``large_logits``; on gfx950 the
+2048-row chunk, which must run union tiles there).
+Each graph case captures a layout on its own stream, replays it after rewriting
+its indices in place, then again after another layout grows the stream's scratch
+arena, which must keep the captured scratch allocated. The
 kv_slots cases scatter a layout's K/V into random 64-token pages of a NaN-filled
 token pool (past 4 GiB for the ``pool_4g`` cases) and read it in place through
 the slot table; the result must equal the packed call on the gathered rows bit
 for bit. The span limit cases must be rejected: one request whose K/V spans one
 token past 4 GiB - 1 MiB, or whose int32 slot table spans one entry past it.
+The paged case stores a layout's K/V in a paged cache [pages, page, HK, 256] on random
+pages (NaN elsewhere). Its K and V are the halves of one K|V record per token, with
+pages further apart than they are long (1568-token pages 19,992 rows apart).
+qsa_paged_kv_pool and qsa_paged_kv_slots must give the packed K/V back row for row, and
+the op over them must equal the packed call bit for bit.
+The strided cases store the same layouts' K/V as interleaved K|V
+records (one per token, as vLLM's QSA cache does) or as padded rows and read them
+in place, packed and through kv_slots (past 4 GiB for the ``pool_4g`` cases); the
+result must equal the call on the rows gathered into contiguous K/V bit for bit.
+Strided FP8 K/V must be rejected. The UNION_LAYOUTS and RAW_DIRECT_LAYOUTS
+cases (1536 rows or more) clear gfx950's 1536-row union gate (and gfx942's). The
+summaries report the union tiles of each call (``union tiles``) and how its direct
+side read K/V (``direct``); on gfx950, whose entry proposes union for every tile,
+the UNION_LAYOUTS cases must run some, and the 1536-row request at the
+4 GiB - 1 MiB limit must build a union plan whose direct side reads the raw K/V.
+The route cases run that request with each route forced (AITER_QSA_PLATFORM):
+every proposed tile on union (gfx950 proposes every tile), then none proposed (every
+tile on gated raw direct). The max stride cases read a request through K/V rows
+2**28 - 8 elements apart, the largest stride accepted: packed and through kv_slots
+(past 4 GiB for ``wide``), on packed direct and on raw direct, and a 1536-row
+request on union tiles (its blocks all read the same four pool rows). K/V rows
+that are not 16-byte aligned, overlap, differ in stride between K and V, or sit
+2**28 elements or more apart, K/V heads or dims that are not dense, a
+non-contiguous Q, and an interleaved request whose rows span past 4 GiB - 1 MiB,
+must be rejected.
 Cases needing more device memory than is free are skipped with a warning.
 Performance cases are single-request full prefills of 1k-32k tokens plus the
 12000-token serving prompt (T = 512); they are checked as well and are the only
@@ -58,6 +85,32 @@ decided per request and K3 routes no tile by the others (packed and raw direct
 agree bit for bit). Each batch also runs in the default mode, whose decisions
 span the call, on a workspace of its own.
 
+FP8 K/V (dtypes.fp8, E4M3FNUZ on gfx942) come with FP32 scales, per tensor [1] or per
+token and KV head [N, HK] ([P, HK] for a pool), and run with FP8 MFMAs (compute="fp8")
+or dequantized to BF16 (compute="bf16"). Their data:
+random K/V spread by 2**U(-1, 1) per (token, KV head), quantized with scale amax / 240.
+compute="fp8" must stay finite, within FP8_TOL (per (row, head) norm-relative error,
+mean and worst) of the FP32 reference on the dequantized K/V over sample rows (each
+request's first and last rows plus 64 evenly spaced), or where noted within the case's bounds
+of the reference on the FP8 Q the kernels compute with, and give the same bits when
+repeated; compute="bf16" must give the bits of the BF16 path on the K/V the caller
+dequantizes, and through a pool both give the packed call's bits (FP8_RAW_CHECKED: also
+with every direct row on the raw K/V). The FP8 cases pair compute, scale layout, union /
+packed direct / raw direct, packed or pooled K/V and groups 12/6/3, and add: group 16 and
+HK2, T = 256/768/1024; an attention sink over a flat tail
+whose FP8 probabilities must not underflow; K = 0 with power-of-two V scales, whose output
+is exact, and zero Q rows; the reference on the FP8 Q the kernels compute with, also for
+sharp scores; large logits; K/V past 4 GiB, packed (a request crossing it) and as a pool
+whose pages lie past it; Q and out past 2 GiB (H192), whose rows past 2 GiB merge residual
+blocks by their out offset; graph replay with every input rewritten in place, scratch growth
+and new softmax scales; a workspace key that must hold the K/V dtype, scale layout, pool
+and batch mode; input errors and the entry's signature; batch invariance with
+batch_invariant=True. The 12000-token prefill is timed against the BF16 path on the
+dequantized K/V and aiter's Triton FP8 GQA (qsa_sparse_paged_gqa). The FP8 cases assert
+their paths too, including the FP8 split, core/residual union tiles and the skipped pack.
+The FP8 suites run on gfx942 only; elsewhere every FP8 call must be rejected before any
+launch (``fp8 off gfx942``).
+
 ``triton`` is SGLang's native QSA extend path, copied below under SGLang's
 Apache-2.0 license (see the notice there) and called as its backend does:
 sparse_gqa_fwd_interface_triton when no request has a prefix, else
@@ -67,12 +120,19 @@ Usage:
     python op_tests/test_flydsl_qsa_sparse_prefill.py
     python op_tests/test_flydsl_qsa_sparse_prefill.py -c prefill_12000 -g 12 6 3
     python op_tests/test_flydsl_qsa_sparse_prefill.py -c batch_invariance_h12
+    python op_tests/test_flydsl_qsa_sparse_prefill.py -c fp8_ragged_4_token
 """
 
 import argparse
+import contextlib
+import gc
 import importlib
+import inspect
 import math
+import os
 import pkgutil
+import weakref
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -83,32 +143,48 @@ import triton.language as tl
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl import qsa_sparse_prefill as flydsl_prefill
 from aiter.ops.flydsl.kernels import qsa as qsa_kernels
-from aiter.ops.qsa import qsa_sparse_prefill
+from aiter.ops.flydsl.kernels.qsa import sparse_prefill_common
+from aiter.ops.qsa import (
+    qsa_paged_kv_pool,
+    qsa_paged_kv_slots,
+    qsa_sparse_paged_gqa,
+    qsa_sparse_prefill,
+    qsa_sparse_prefill_problem,
+)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
-SUPPORTED_GFX = ["gfx942"]
+SUPPORTED_GFX = ["gfx942", "gfx950"]
 HEAD_DIM = 256
 SCALE = HEAD_DIM**-0.5
+FP8 = dtypes.fp8
+FP8_MAX = 240.0  # E4M3FNUZ
+# Per-(row, head) norm-relative error bounds (mean, worst) of compute="fp8" on random data:
+# FP8 Q dominates (scores err by ~2**-5 of |q||k|), FP8 probabilities add ~2%.
+FP8_TOL = (0.06, 0.16)
 
 # name -> (query_lens, prefix_lens, kv_heads, selection, blocks per row T)
 FUNCTIONAL_CASES = {
-    # Below the union row threshold: direct only (packed, raw, HK2 with an empty request).
+    # Below both archs' union row thresholds: direct only (packed, raw, HK2 with an
+    # empty request).
     "one_row": ((1,), (0,), 1, "shared", 512),
     "extend_17_ctx_30017": ((17,), (30000,), 1, "random", 512),
     "extend_64_ctx_70065": ((64,), (70001,), 1, "random", 512),
     "hk2_ragged": ((7, 0, 9), (0, 5, 3000), 2, "shared", 512),
-    # Union + packed direct; random rows route every tile direct, 4096 rows pack per row.
+    # On gfx942 (union from 384 rows): union + packed direct; random rows route every
+    # tile direct, 4096 rows pack per row. Below gfx950's 1536 rows: direct only.
     "ragged_4": ((300, 129, 1001, 63), (0, 517, 4093, 12345), 1, "shared", 512),
     "chunk_1024_ctx_31024_random": ((1024,), (30000,), 1, "random", 512),
     "chunk_4096_ctx_131072": ((4096,), (126976,), 1, "shared", 512),
-    # Union + gated raw direct over a windowed K2.
+    # gfx942: union + gated raw direct over a windowed K2 (gfx950:
+    # chunk_1536_ctx_8386560).
     "chunk_1024_ctx_132096": ((1024,), (131072,), 1, "shared", 512),
-    # Packed K/V over 4 GiB: the 1024-row request starts at 4 GiB (union, 4 K2 windows).
+    # Packed K/V over 4 GiB: the 1024-row request starts at 4 GiB (union on gfx942, 4 K2
+    # windows).
     "batch_9_ctx_1048576": (
         (2,) * 8 + (1024,),
         (2**20 - 2,) * 8 + (2**20 - 1024,),
@@ -116,7 +192,7 @@ FUNCTIONAL_CASES = {
         "shared",
         512,
     ),
-    # One request at the 4 GiB - 1 MiB K/V limit, by raw direct and by union.
+    # One request at the 4 GiB - 1 MiB K/V limit, by raw direct and (gfx942) by union.
     "extend_64_ctx_8386560": (
         (64,),
         ((2**32 - 2**20) // (HEAD_DIM * 2) - 64,),
@@ -139,13 +215,46 @@ FUNCTIONAL_CASES = {
 }
 # name -> (shape as above, (Q, K)): constant Q/K and V = 1, so O = 1. Logits near
 # +1e11 check union centering, which an FMA against the rounded row max overflowed.
+# The 768-row prefill takes union tiles on gfx942 and direct tiles only on gfx950;
+# the 2048-row chunk clears gfx950's 1536-row union gate.
 CONSTANT_CASES = {
     "large_logits_prefill_768": (((768,), (0,), 1, "shared", 512), (65536.0, 66048.0)),
+    "large_logits_chunk_2048_ctx_30720": (
+        ((2048,), (28672,), 1, "shared", 512),
+        (65536.0, 66048.0),
+    ),
 }
 # Performance: one full prefill of 1k-32k tokens, plus the 12000-token serving prompt.
 PERF_CASES = {
     f"prefill_{tokens}": ((tokens,), (0,), 1, "correlated", 512)
     for tokens in (1024, 2048, 4096, 8192, 12000, 16384, 32768)
+}
+# Layouts of the strided, kv_slots and graph cases, also run as functional cases (seeded
+# by name, see NAMED_LAYOUTS): the 1024-row chunk takes union tiles on gfx942 only, the
+# 2048-row chunks also clear gfx950's 1536-row union gate.
+STRIDE_LAYOUTS = {
+    "hk2_chunk_1024_ctx_8192": ((1024,), (7168,), 2, "shared", 512),
+    "chunk_2048_ctx_30720": ((2048,), (28672,), 1, "shared", 512),
+    "hk2_chunk_2048_ctx_8192": ((2048,), (6144,), 2, "shared", 512),
+}
+# Functional layouts over gfx950's 1536-row union gate (seeded by name, as above):
+# ragged requests, and one request at the 4 GiB - 1 MiB K/V limit whose direct side
+# reads the raw K/V.
+UNION_CASES = {
+    "ragged_4_rows_2986": (
+        (600, 258, 2002, 126),
+        (0, 517, 4093, 12345),
+        1,
+        "shared",
+        512,
+    ),
+    "chunk_1536_ctx_8386560": (
+        (1536,),
+        ((2**32 - 2**20) // (HEAD_DIM * 2) - 1536,),
+        1,
+        "shared",
+        512,
+    ),
 }
 # Two requests with their own selections: the shared one runs union, the random one direct.
 MIXED_CASES = {
@@ -154,15 +263,82 @@ MIXED_CASES = {
     # The direct rows read packed K/V.
     "mixed_union_packed": ((1001, 300), (4093, 30000), 1, ("shared", "random"), 512),
 }
+# Layouts only the FP8 cases use.
+FP8_LAYOUTS = {
+    # Union tiles and direct rows at HK2 and T = 768.
+    "hk2_mixed_t768": ((1024, 64), (3000, 70001), 2, ("random", "random"), 768),
+    # Union tiles over a 132096-token context, and direct rows; T = 1024.
+    "topk1024_mixed_ctx_132096": (
+        (1024, 64),
+        (131072, 70001),
+        1,
+        ("shared", "random"),
+        1024,
+    ),
+    "hk2_extend_64_ctx_70065": ((64,), (70001,), 2, "random", 512),
+    "topk256_hk2_ragged": ((7, 0, 9), (0, 5, 3000), 2, "shared", 256),
+    "chunk_1024_ctx_4024_random": ((1024,), (3000,), 1, "random", 512),
+    "ragged_3_random": ((480, 1000, 301), (11392, 3, 4001), 1, "random", 512),
+    "extend_9_ctx_139": ((9,), (130,), 1, "random", 512),
+    # FP8 K/V past 4 GiB (16843185 tokens at HK1): the first two requests' K/V are the
+    # longest a request may have (their BF16 span would be 4 GiB - 1 MiB), the last
+    # request's crosses 4 GiB.
+    "fp8_4g_packed": (
+        (2, 768, 64),
+        (8386558, 8385792, 70001),
+        1,
+        ("random", "shared", "random"),
+        512,
+    ),
+    # Q and out of 2.25 GiB at group 12 (H192): rows from 21845 on reach past 2 GiB.
+    "hk16_prefill_24576": ((24576,), (0,), 16, "shared", 512),
+    # 262 tiles x 16 KV heads = 4192 union tasks, more than one K3 order CTA sorts (4096):
+    # the random request's 6 tiles route direct, so the first chunk of the task order ends
+    # with idle entries, and the second chunk (KV head 15 of the last 96 tiles) must run.
+    "hk16_k3_chunks": ((60, 2560), (126976, 0), 16, ("random", "shared"), 512),
+}
 CASES = {
     **FUNCTIONAL_CASES,
     **PERF_CASES,
-    **{name: shape for name, (shape, _) in CONSTANT_CASES.items()},
+    "large_logits_prefill_768": CONSTANT_CASES["large_logits_prefill_768"][0],
     **MIXED_CASES,
+    **FP8_LAYOUTS,
 }
-# name -> (captured union layout, layout whose first call then grows the scratch arena:
-# its packed KV outgrows the captured layout's)
-GRAPH_CASES = {"graph_ragged_4": ("ragged_4", "chunk_1024_ctx_31024_random")}
+# Layouts seeded by their name (case_seed), the others by their position in CASES:
+# adding one changes no other layout's data.
+NAMED_LAYOUTS = {
+    **STRIDE_LAYOUTS,
+    **UNION_CASES,
+    "large_logits_chunk_2048_ctx_30720": CONSTANT_CASES[
+        "large_logits_chunk_2048_ctx_30720"
+    ][0],
+}
+CASES.update(NAMED_LAYOUTS)
+# Layouts whose calls must keep union tiles on gfx950, and those that must build a union
+# plan there whose direct side reads the raw K/V (gated raw direct); gfx942's route is
+# reported only.
+UNION_LAYOUTS = {
+    "chunk_2048_ctx_30720",
+    "hk2_chunk_2048_ctx_8192",
+    "ragged_4_rows_2986",
+    "large_logits_chunk_2048_ctx_30720",
+}
+RAW_DIRECT_LAYOUTS = {"chunk_1536_ctx_8386560"}
+# name -> (RAW_DIRECT_LAYOUTS layout, route forced through AITER_QSA_PLATFORM): every
+# proposed tile kept on union (no union cost), or none proposed (every tile on gated raw
+# direct).
+FORCED_ROUTES = {"union": "union_fixed=0,union_step=0", "direct": "union_ratio=0"}
+ROUTE_CASES = {
+    f"route_{route}_{layout}": (layout, route)
+    for layout in sorted(RAW_DIRECT_LAYOUTS)
+    for route in FORCED_ROUTES
+}
+# name -> (captured layout, layout whose first call then grows the scratch arena: its
+# packed KV outgrows the captured layout's)
+GRAPH_CASES = {
+    "graph_ragged_4": ("ragged_4", "chunk_1024_ctx_31024_random"),
+    "graph_chunk_2048_ctx_30720": ("chunk_2048_ctx_30720", "chunk_4096_ctx_131072"),
+}
 # name -> (layout, pool rows or None for twice the pages needed, first pool page)
 PAGE = 64
 POOL_4G_ROWS = 9_000_000 // PAGE * PAGE
@@ -188,6 +364,18 @@ SLOT_CASES = {
     ),
     # At group 16 (see CASE_GROUPS): a 16-head direct wave per KV head, over two KV heads.
     "kv_slots_g16_hk2_ragged": ("hk2_ragged", None, 1),
+    "kv_slots_chunk_2048_ctx_30720": ("chunk_2048_ctx_30720", None, 1),
+    "kv_slots_pool_4g_chunk_2048_ctx_30720": (
+        "chunk_2048_ctx_30720",
+        POOL_4G_ROWS,
+        8_000_000 // PAGE,
+    ),
+}
+# name -> (layout, page tokens, rows between pages): K and V as the halves of one record
+# per token. tests/test_qsa_paged_kv.py checks the pools of other geometries (separate K
+# and V buffers, other page pitches) on the CPU.
+PAGED_CASES = {
+    "paged_ragged_4_pitched_pages": ("ragged_4", 1568, 19992),
 }
 # name -> (K/V tokens of one request, read through kv_slots): one past the
 # 4 GiB - 1 MiB byte span of the request's K/V, or of the int32 slot table
@@ -195,6 +383,156 @@ SPAN_LIMIT_CASES = {
     "span_over_limit": ((2**32 - 2**20) // (HEAD_DIM * 2) + 1, False),
     "kv_slots_span_over_limit": ((2**32 - 2**20) // 4 + 1, True),
 }
+# name -> (layout, padding elements after each K/V row (None: one interleaved K|V record
+# per token, as vLLM's QSA cache stores them), pool rows (None: packed K/V; 0: twice the
+# pages needed), first pool page)
+POOL_4G_RECORDS = 4_500_000 // PAGE * PAGE  # 1 KiB HK1 records: a 4.29 GiB pool
+FIRST_PAGE_4G = 4_200_000 // PAGE  # pages from here on start past 4 GiB
+STRIDE_CASES = {
+    "interleaved_ragged_4": ("ragged_4", None, None, 0),
+    "interleaved_extend_64_ctx_70065": ("extend_64_ctx_70065", None, None, 0),
+    "interleaved_hk2_ragged": ("hk2_ragged", None, None, 0),
+    "interleaved_hk2_chunk_1024_ctx_8192": ("hk2_chunk_1024_ctx_8192", None, None, 0),
+    "padded_ragged_4": ("ragged_4", 8, None, 0),
+    "kv_slots_interleaved_ragged_4": ("ragged_4", None, 0, 1),
+    "kv_slots_interleaved_hk2_ragged": ("hk2_ragged", None, 0, 1),
+    "kv_slots_interleaved_hk2_chunk_1024_ctx_8192": (
+        "hk2_chunk_1024_ctx_8192",
+        None,
+        0,
+        1,
+    ),
+    "kv_slots_padded_extend_64_ctx_70065": ("extend_64_ctx_70065", 8, 0, 1),
+    "kv_slots_interleaved_pool_4g_extend_64_ctx_70065": (
+        "extend_64_ctx_70065",
+        None,
+        POOL_4G_RECORDS,
+        FIRST_PAGE_4G,
+    ),
+    "kv_slots_interleaved_pool_4g_chunk_1024_ctx_132096": (
+        "chunk_1024_ctx_132096",
+        None,
+        POOL_4G_RECORDS,
+        FIRST_PAGE_4G,
+    ),
+    "interleaved_chunk_2048_ctx_30720": ("chunk_2048_ctx_30720", None, None, 0),
+    "padded_chunk_2048_ctx_30720": ("chunk_2048_ctx_30720", 8, None, 0),
+    "interleaved_hk2_chunk_2048_ctx_8192": ("hk2_chunk_2048_ctx_8192", None, None, 0),
+    "kv_slots_interleaved_chunk_2048_ctx_30720": ("chunk_2048_ctx_30720", None, 0, 1),
+    "kv_slots_interleaved_hk2_chunk_2048_ctx_8192": (
+        "hk2_chunk_2048_ctx_8192",
+        None,
+        0,
+        1,
+    ),
+    "kv_slots_interleaved_pool_4g_chunk_2048_ctx_30720": (
+        "chunk_2048_ctx_30720",
+        None,
+        POOL_4G_RECORDS,
+        FIRST_PAGE_4G,
+    ),
+    "interleaved_ragged_4_rows_2986": ("ragged_4_rows_2986", None, None, 0),
+    "kv_slots_interleaved_ragged_4_rows_2986": ("ragged_4_rows_2986", None, 0, 1),
+}
+# The wrapper's bound on the K/V row stride (elements): strides below it are accepted.
+KV_STRIDE_LIMIT = 2**28
+# name -> (tokens of one request, KV heads, K and V (row, head, dim) strides in
+# elements, Q's element step along dims (2: not contiguous), the rejection's message):
+# K/V or Q the kernels cannot read, and interleaved rows whose span passes
+# 4 GiB - 1 MiB although the request's K values alone would fit. The K/V messages are
+# the row check's own, so that no other rejection can stand in.
+DENSE = (HEAD_DIM, HEAD_DIM, 1)
+ROWS = "dense [heads, 256]"
+STRIDE_REJECT_CASES = {
+    "stride_over_limit": (
+        2,
+        1,
+        (KV_STRIDE_LIMIT, HEAD_DIM, 1),
+        (KV_STRIDE_LIMIT, HEAD_DIM, 1),
+        1,
+        ROWS,
+    ),
+    "stride_not_16_byte_aligned": (
+        4 * 512 + 3,
+        1,
+        (HEAD_DIM + 4, HEAD_DIM, 1),
+        (HEAD_DIM + 4, HEAD_DIM, 1),
+        1,
+        ROWS,
+    ),
+    "stride_below_row": (
+        4 * 512 + 3,
+        1,
+        (HEAD_DIM - 8, HEAD_DIM, 1),
+        (HEAD_DIM - 8, HEAD_DIM, 1),
+        1,
+        ROWS,
+    ),
+    "k_v_strides_differ": (
+        4 * 512 + 3,
+        1,
+        (2 * HEAD_DIM, HEAD_DIM, 1),
+        (3 * HEAD_DIM, HEAD_DIM, 1),
+        1,
+        ROWS,
+    ),
+    # Per-head K|V records: each head's values 512 elements apart.
+    "heads_not_dense": (
+        4 * 512 + 3,
+        2,
+        (4 * HEAD_DIM, 2 * HEAD_DIM, 1),
+        (4 * HEAD_DIM, 2 * HEAD_DIM, 1),
+        1,
+        ROWS,
+    ),
+    "dims_strided": (
+        4 * 512 + 3,
+        1,
+        (2 * HEAD_DIM, HEAD_DIM, 2),
+        (2 * HEAD_DIM, HEAD_DIM, 2),
+        1,
+        ROWS,
+    ),
+    # Dense K, strided V; and two heads whose values overlap, rows HK x 256 apart.
+    "v_strided_k_dense": (
+        4 * 512 + 3,
+        1,
+        DENSE,
+        (2 * HEAD_DIM, HEAD_DIM, 1),
+        1,
+        ROWS,
+    ),
+    "heads_overlap": (
+        4 * 512 + 3,
+        2,
+        (2 * HEAD_DIM, HEAD_DIM // 2, 1),
+        (2 * HEAD_DIM, HEAD_DIM // 2, 1),
+        1,
+        ROWS,
+    ),
+    "q_not_contiguous": (4 * 512 + 3, 1, DENSE, DENSE, 2, "Q must be contiguous"),
+    "interleaved_span_over_limit": (
+        (2**32 - 2**20) // (4 * HEAD_DIM) + 1,
+        1,
+        (2 * HEAD_DIM, HEAD_DIM, 1),
+        (2 * HEAD_DIM, HEAD_DIM, 1),
+        1,
+        "byte span",
+    ),
+}
+# name -> (K/V view rows KV_STRIDE_LIMIT - 8 elements apart, the first of the four view
+# rows holding K/V, kv_slots, wide, query rows of the one request): a 2-row request over
+# 4 tokens in the packed request's 4 rows (1.5 GiB); in pool rows 4-7 of a 3.5 GiB view;
+# in pool rows 8-11 of a 5.5 GiB view, which raw direct reads with 64-bit (wide) loads;
+# and a 1536-row prefill (gfx950's union gate) whose four-token blocks all read pool
+# rows 4-7. These requests pack; RAW_DIRECT makes direct read the raw K/V instead.
+MAX_STRIDE_CASES = {
+    "max_stride": (4, 0, False, False, 2),
+    "kv_slots_max_stride": (8, 4, True, False, 2),
+    "kv_slots_wide_max_stride": (12, 8, True, True, 2),
+    "kv_slots_union_max_stride": (8, 4, True, False, 1536),
+}
+RAW_DIRECT = "max_packed_kv_bytes=0,pack_tokens_per_row=0"
 # name -> (layout, Q heads per KV head, read through kv_slots, softmax scales no other
 # case uses: one captured, one called eagerly). Union with packed direct, and through a
 # slot table union with raw direct, so that every kernel taking the scale runs.
@@ -234,6 +572,156 @@ BATCH_CASES = {
         ((4096, 0, "correlated"), (17, 30000, "random")),
     ),
 }
+# FP8 pool rows of 4.5 GiB at HK1.
+FP8_POOL_4G_ROWS = (2**32 + 2**29) // HEAD_DIM
+# FP8 K/V cases: name -> (layout, Q heads per KV head, scales ("tensor" [1] or "token"
+# [N, HK]), compute, None for packed K/V or a pool as (pool rows, None for twice the pages
+# needed; first pool page; whether the last request's last page is the pool's last page)).
+# The first eight pair compute, scales, paths, pools and groups 12/6/3; then group 16
+# (direct through a pool at HK2 and T = 256, union with BQ8 tiles), large logits, the BQ42
+# tile of H3 full prefill (FP8 union with 64-bit membership), the 12000-token serving
+# prompt (see FP8_PERF_CASES), K/V past 4 GiB: packed (the last request crosses it) and a
+# 4.5 GiB pool whose pages start at 4 GiB and end at its last page, Q and out past 2 GiB
+# (see FP8_LARGE_Q_CASES), and union tasks past K3's first order chunk.
+FP8_CASES = {
+    "fp8_ragged_4_token": ("ragged_4", 12, "token", "fp8", None),
+    "fp8_kv_slots_ragged_4_tensor": ("ragged_4", 12, "tensor", "fp8", (None, 1, False)),
+    "fp8_hk2_mixed_t768_tensor": ("hk2_mixed_t768", 6, "tensor", "fp8", None),
+    "fp8_kv_slots_topk1024_mixed_ctx_132096_token": (
+        "topk1024_mixed_ctx_132096",
+        3,
+        "token",
+        "fp8",
+        (None, 1, False),
+    ),
+    "bf16c_mixed_union_raw_tensor": ("mixed_union_raw", 3, "tensor", "bf16", None),
+    "bf16c_kv_slots_extend_64_ctx_70065_token": (
+        "extend_64_ctx_70065",
+        6,
+        "token",
+        "bf16",
+        (None, 1, False),
+    ),
+    "bf16c_kv_slots_hk2_extend_64_ctx_70065_tensor": (
+        "hk2_extend_64_ctx_70065",
+        12,
+        "tensor",
+        "bf16",
+        (None, 1, False),
+    ),
+    "bf16c_mixed_union_packed_token": ("mixed_union_packed", 12, "token", "bf16", None),
+    "fp8_kv_slots_g16_topk256_hk2_ragged_token": (
+        "topk256_hk2_ragged",
+        16,
+        "token",
+        "fp8",
+        (None, 1, False),
+    ),
+    "fp8_g16_mixed_union_raw_tensor": ("mixed_union_raw", 16, "tensor", "fp8", None),
+    "fp8_large_logits_prefill_768_token": (
+        "large_logits_prefill_768",
+        3,
+        "token",
+        "fp8",
+        None,
+    ),
+    "fp8_prefill_4096_h3_tensor": ("prefill_4096", 3, "tensor", "fp8", None),
+    "fp8_prefill_12000_tensor": ("prefill_12000", 12, "tensor", "fp8", None),
+    "fp8_4g_packed_token": ("fp8_4g_packed", 12, "token", "fp8", None),
+    "fp8_pool_4g_ragged_4_tensor": (
+        "ragged_4",
+        12,
+        "tensor",
+        "fp8",
+        (FP8_POOL_4G_ROWS, 2**32 // HEAD_DIM // PAGE, True),
+    ),
+    "fp8_hk16_prefill_24576_token": ("hk16_prefill_24576", 12, "token", "fp8", None),
+    "fp8_hk16_k3_chunks_token": ("hk16_k3_chunks", 12, "token", "fp8", None),
+}
+# Also timed against the BF16 path on the dequantized K/V and aiter's Triton FP8 GQA, and
+# checked against the reference on the kernels' FP8 Q (see test_qsa_fp8_query).
+FP8_PERF_CASES = ("fp8_prefill_12000_tensor",)
+# Checked against the reference on the kernels' FP8 Q instead of within FP8_TOL: FP8 Q
+# rounding alone takes a few (row, head) vectors of its 4M-token rows (or of its 192 heads)
+# near FP8_TOL's worst bound, while what its K/V or out addressing can break shows on
+# either check.
+FP8_QUERY_CHECKED = (
+    "fp8_4g_packed_token",
+    "fp8_hk16_prefill_24576_token",
+    "fp8_hk16_k3_chunks_token",
+)
+# Also run with every direct row reading the raw K/V (raw_direct), which must give the
+# same bits: packed and pooled K/V (the 4.5 GiB pool by 64-bit loads), both scale layouts,
+# HK2 and group 16, direct-only and union batches.
+FP8_RAW_CHECKED = (
+    "fp8_hk2_mixed_t768_tensor",
+    "fp8_kv_slots_g16_topk256_hk2_ragged_token",
+    "fp8_g16_mixed_union_raw_tensor",
+    "fp8_pool_4g_ragged_4_tensor",
+)
+# Q and out past 2 GiB: core/residual union tiles leave rows past 2 GiB of out to the
+# direct kernel's residual merge, which finds their union log-sum-exp from the row's out
+# offset. Checked (fp8_query_error) on every row past 2 GiB, some of which must have
+# merged residual blocks (residual_rows).
+FP8_LARGE_Q_CASES = ("fp8_hk16_prefill_24576_token",)
+# name -> (layout, Q heads per KV head, scales): an attention sink over a flat tail.
+FP8_SINK_CASES = {
+    "fp8_sink_chunk_1024_ctx_4024_random_token": (
+        "chunk_1024_ctx_4024_random",
+        12,
+        "token",
+    ),
+    "fp8_sink_extend_64_ctx_70065_tensor": ("extend_64_ctx_70065", 3, "tensor"),
+}
+# name -> (layout, Q heads per KV head); per token scales.
+FP8_UNIFORM_CASES = {"fp8_uniform_ragged_3_random_token": ("ragged_3_random", 3)}
+FP8_QUERY_CASES = {"fp8_query_reference_prefill_4096_token": ("prefill_4096", 12)}
+# name -> (layout, Q heads per KV head, scales, read through kv_slots, layout whose first
+# call then grows the stream's scratch arena or None, softmax scales no other case uses:
+# one captured, one called eagerly)
+FP8_GRAPH_CASES = {
+    "fp8_graph_kv_slots_ragged_4_tensor": (
+        "ragged_4",
+        12,
+        "tensor",
+        True,
+        "chunk_1024_ctx_31024_random",
+        (2**-4.25, 0.0461),
+    ),
+    "fp8_graph_mixed_union_raw_token": (
+        "mixed_union_raw",
+        3,
+        "token",
+        False,
+        None,
+        (0.0723, 0.0297),
+    ),
+}
+# name -> (layout, Q heads per KV head)
+FP8_WORKSPACE_CASES = {"fp8_workspace_key_ragged_4": ("ragged_4", 12)}
+FP8_ERROR_CASES = {"fp8_input_errors": ("extend_9_ctx_139", 3)}
+# name -> (layout, Q heads per KV head): off gfx942, whose E4M3FNUZ kernels these are,
+# FP8 calls are rejected.
+FP8_OFF_GFX942_CASES = {"fp8_off_gfx942": ("extend_9_ctx_139", 3)}
+# As BATCH_CASES, with FP8 K/V (per token scales) and batch_invariant=True. By default
+# the first two requests alone have few enough union tasks to split their key ranges and
+# batched they do not: batch_invariant=True must not split.
+FP8_BATCH_CASES = {
+    "fp8_batch_invariance_token": (
+        3,
+        ((768, 0, "shared"), (2048, 30000, "shared"), (64, 70001, "random")),
+    ),
+}
+FP8_LAYOUT_CASES = {
+    **FP8_CASES,
+    **FP8_SINK_CASES,
+    **FP8_UNIFORM_CASES,
+    **FP8_QUERY_CASES,
+    **FP8_GRAPH_CASES,
+    **FP8_WORKSPACE_CASES,
+    **FP8_ERROR_CASES,
+    **FP8_OFF_GFX942_CASES,
+}
 # name -> Q heads per KV head: these cases run once, at this group, whatever -g selects.
 # Group 16 is the most the interface accepts (BQ8 union tiles, a 16-head direct wave).
 CASE_GROUPS = {
@@ -241,7 +729,79 @@ CASE_GROUPS = {
     "kv_slots_g16_hk2_ragged": 16,
     **{name: group for name, (_, group, *_) in SCALE_CASES.items()},
     **{name: group for name, (group, *_) in BATCH_CASES.items()},
+    **{name: group for name, (_, group, *_) in FP8_LAYOUT_CASES.items()},
+    **{name: group for name, (group, _) in FP8_BATCH_CASES.items()},
 }
+# FP8 workspaces' paths (see routes): union tiles ran, direct rows ("packed", "raw" or None),
+# union tile rows, key-range parts of the union tasks, core/residual tiles ran residual
+# blocks direct, the context was packed for the direct kernel.
+FP8_ROUTE_FIELDS = ("union", "direct", "query_tile", "split", "residual", "pack_k")
+FP8_ROUTES = {
+    "fp8_ragged_4_token": (True, None, 10, 1, True, True),
+    "fp8_kv_slots_ragged_4_tensor": (True, None, 10, 1, True, True),
+    "fp8_hk2_mixed_t768_tensor": (True, "packed", 16, 1, False, True),
+    "fp8_kv_slots_topk1024_mixed_ctx_132096_token": (
+        True,
+        "packed",
+        32,
+        2,
+        False,
+        True,
+    ),
+    "fp8_kv_slots_g16_topk256_hk2_ragged_token": (
+        False,
+        "packed",
+        None,
+        None,
+        False,
+        True,
+    ),
+    "fp8_g16_mixed_union_raw_tensor": (True, "packed", 8, 1, False, True),
+    # These two run every tile union whole: no pack runs.
+    "fp8_large_logits_prefill_768_token": (True, None, 32, 2, False, False),
+    "fp8_prefill_4096_h3_tensor": (True, None, 42, 1, False, False),
+    "fp8_prefill_12000_tensor": (True, None, 10, 1, True, True),
+    # Past the pack budget: direct reads the raw K/V, the union the raw V.
+    "fp8_4g_packed_token": (True, "raw", 10, 1, False, False),
+    "fp8_pool_4g_ragged_4_tensor": (True, None, 10, 1, True, True),
+    "fp8_hk16_prefill_24576_token": (True, None, 10, 1, True, True),
+    "fp8_hk16_k3_chunks_token": (True, "raw", 10, 1, False, False),
+    "fp8_sink_chunk_1024_ctx_4024_random_token": (True, None, 10, 1, True, True),
+    "fp8_sink_extend_64_ctx_70065_tensor": (False, "packed", None, None, False, True),
+    "fp8_uniform_ragged_3_random_token": (True, "packed", 32, 2, False, True),
+    "fp8_query_reference_prefill_4096_token": (True, None, 10, 1, True, True),
+    "fp8_graph_kv_slots_ragged_4_tensor": (True, None, 10, 1, True, True),
+    "fp8_graph_mixed_union_raw_token": (True, "packed", 32, 2, False, True),
+    # The first request alone: no split with batch_invariant=True.
+    "fp8_batch_invariance_token": (True, None, 32, 1, False, False),
+}
+# name -> paths its call under test takes (see routes); for batch invariance, the first
+# request alone: whether union tiles ran, how direct rows read K/V ("packed", "raw", or
+# None when every row ran union) and the union tile's query rows. compute="bf16" runs
+# BF16 workspaces.
+EXPECTED_ROUTES = {
+    "bf16c_mixed_union_raw_tensor": {"union": True, "direct": "raw", "query_tile": 32},
+    "bf16c_kv_slots_extend_64_ctx_70065_token": {
+        "union": False,
+        "direct": "raw",
+        "query_tile": None,
+    },
+    "bf16c_kv_slots_hk2_extend_64_ctx_70065_tensor": {
+        "union": False,
+        "direct": "raw",
+        "query_tile": None,
+    },
+    "bf16c_mixed_union_packed_token": {
+        "union": True,
+        "direct": "packed",
+        "query_tile": 10,
+    },
+    **{
+        name: dict(zip(FP8_ROUTE_FIELDS, paths, strict=True))
+        for name, paths in FP8_ROUTES.items()
+    },
+}
+
 # Sharing levels of real Qwen3.8 indexer selections at layers 3 and 47.
 CORRELATED_PROFILES = (
     {
@@ -364,21 +924,38 @@ def make_indices(query_lens, prefix_lens, selection, generator, topk):
     return torch.cat(rows).contiguous()
 
 
-def run_torch(q, k, v, indices, query_lens, prefix_lens, scale):
-    """FP32 attention over each row's selected tokens; padding entries (-1) are masked."""
-    rows, heads, dim = q.shape
+def run_torch(
+    q, k, v, indices, query_lens, prefix_lens, scale, kv_scales=None, rows=None
+):
+    """FP32 attention over each row's selected tokens; padding entries (-1) are masked.
+
+    FP8 K/V are dequantized after the gather by kv_scales = (k_scale, v_scale), FP32 [1]
+    or [N, HK]. rows: the query rows to compute, in that order (default all of them).
+    """
+    heads, dim = q.shape[1:]
     kv_heads = k.shape[1]
     # About 1 GiB of gathered FP32 keys per chunk of rows.
     chunk = max(1, 2**28 // (indices.shape[1] * kv_heads * dim))
     q_lens = torch.tensor(query_lens)
     kv_lens = q_lens + torch.tensor(prefix_lens)
     kv_start = torch.repeat_interleave(torch.cumsum(kv_lens, 0) - kv_lens, q_lens)
-    out = torch.empty(rows, heads, dim, dtype=dtypes.fp32)
-    for start in range(0, rows, chunk):
-        end = min(start + chunk, rows)
+    if rows is not None:
+        rows = torch.tensor(rows, dtype=torch.long)
+        q, indices, kv_start = q[rows], indices[rows], kv_start[rows]
+
+    def gather(x, slots, x_scale):
+        x = x[slots].float()
+        if x_scale is None:
+            return x
+        return x * (x_scale[slots][..., None] if x_scale.ndim == 2 else x_scale)
+
+    k_scale, v_scale = (None, None) if kv_scales is None else kv_scales
+    out = torch.empty(q.shape[0], heads, dim, dtype=dtypes.fp32)
+    for start in range(0, q.shape[0], chunk):
+        end = min(start + chunk, q.shape[0])
         selected = indices[start:end].long()
         slots = selected.clamp(min=0) + kv_start[start:end, None]
-        keys, values = k[slots].float(), v[slots].float()
+        keys, values = gather(k, slots, k_scale), gather(v, slots, v_scale)
         query = q[start:end].float().view(end - start, kv_heads, -1, dim)
         scores = torch.einsum("rhgd,rthd->rhgt", query, keys) * scale
         scores.masked_fill_((selected < 0)[:, None, None, :], float("-inf"))
@@ -745,6 +1322,180 @@ def make_inputs(case, heads, generator):
     return q, k, v, indices
 
 
+def latest_workspace():
+    """The prefill's most recently used cached workspace (flydsl_prefill._workspaces keeps
+    it last)."""
+    torch.cuda.synchronize()
+    return next(reversed(flydsl_prefill._workspaces.values()))
+
+
+def routes():
+    """Paths the latest qsa_sparse_prefill call took, read from its cached workspace.
+
+    Returns whether any union tile ran ("union"), how the rows routed direct read K/V
+    ("direct": "packed", "raw", or None when every row ran union) and the union tile's
+    query rows ("query_tile", None without a union plan). FP8 workspaces (FP8 K/V with
+    compute="fp8"; compute="bf16" runs BF16 ones) choose packed or raw direct the same way
+    from the FP8 pack's size, and add the key-range parts of the union tasks ("split",
+    None without a union plan), whether rows of core/residual union tiles ran their blocks
+    outside the tile's core in the direct kernel ("residual") and whether the call packed
+    the context for the direct kernel ("pack_k": never for raw direct, and no pack runs
+    when every tile runs union whole).
+
+    The helpers from latest_workspace to scratch_arena (and test_qsa_graph_replay's
+    arena, test_qsa_route's tile count) are the only code reading prefill internals:
+      - flydsl_prefill._workspaces, the most recently used workspace last;
+      - a workspace's fp8 (None for BF16 K/V, else the scale layout), its BF16
+        direct.pack_shape (empty when direct reads the raw K/V), .packed_key, .wide and
+        .gated, or FP8 direct.raw, and its union plan (None without one): .active (the
+        tiles the latest call ran union), .query_tile, .num_tiles and .union_ratio /
+        .route_model (the calibration it routes with); FP8 plans add
+        .split, .core_ratio, .residual (each tile's residual direct steps, written when
+        core_ratio > 0), .residual_rows (each row's residual blocks, written per call
+        when core_ratio > 0) and .direct_flag (entry 0 set when the pack must run);
+      - flydsl_prefill.platform(None / "tensor" / "token"), the route calibrations;
+      - a workspace's q8 / qs scratch, the FP8 Q of its latest call (fp8_query);
+      - flydsl_prefill._arenas[(device, stream)].generation and .buffers.
+    """
+    workspace = latest_workspace()
+    plan, fp8 = workspace.union, workspace.fp8 is not None
+    raw = workspace.direct.raw if fp8 else not workspace.direct.pack_shape
+    read = "raw" if raw else "packed"
+    if plan is None:
+        taken = {"union": False, "direct": read, "query_tile": None}
+    else:
+        active = plan.active.bool()
+        taken = {
+            "union": bool(active.any()),
+            "direct": None if bool(active.all()) else read,
+            "query_tile": plan.query_tile,
+        }
+    if fp8:
+        taken["split"] = None if plan is None else plan.split
+        taken["residual"] = (
+            plan is not None
+            and plan.core_ratio > 0
+            and bool((active & (plan.residual > 0)).any())
+        )
+        # Without a union plan every row runs direct.
+        taken["pack_k"] = not raw and (plan is None or bool(plan.direct_flag[0]))
+    return taken
+
+
+@contextlib.contextmanager
+def platform_entry(override):
+    """Calls inside run with the platform entry's fields `override` (AITER_QSA_PLATFORM,
+    read when the calibration is first used; a user's overrides stay, the later fields
+    win); workspaces planned with another entry are dropped, on entry and on exit."""
+
+    def replan():
+        flydsl_prefill.platform.cache_clear()
+        workspaces = flydsl_prefill._workspaces
+        for key in [key for key, value in workspaces.items() if not value.captured]:
+            del workspaces[key]
+
+    name = sparse_prefill_common.OVERRIDE
+    previous = os.environ.get(name, "").strip()
+    os.environ[name] = ",".join(fields for fields in (previous, override) if fields)
+    replan()
+    try:
+        yield
+    finally:
+        if previous:
+            os.environ[name] = previous
+        else:
+            del os.environ[name]
+        replan()
+
+
+def raw_direct():
+    """Direct rows read the raw K/V whatever its size: the platform's pack budget is
+    zeroed (platform_entry)."""
+    return platform_entry(RAW_DIRECT)
+
+
+def check_routes(case, heads):
+    """routes() of the latest call, which must be the paths EXPECTED_ROUTES lists for case
+    on MI308X's 80 CUs (plans and routes follow the CU count)."""
+    taken = routes()
+    expected = EXPECTED_ROUTES[case]
+    assert get_cu_num() != 80 or taken == expected, f"{case} H{heads}: took {taken}"
+    return taken
+
+
+def direct_path(plan):
+    """How the direct side of a call reads K/V: packed by the pack kernel, or the raw
+    K/V (64-bit loads past 4 GiB: wide)."""
+    if plan.packed_key is not None:
+        return "packed"
+    return "raw wide" if plan.wide else "raw"
+
+
+def check_union(ret, layout, label):
+    """Report the latest call's union tiles (the route of sparse_prefill_order_masks
+    writes 1 per union tile to the union plan's active array) and direct path in ret. On
+    gfx950 a UNION_LAYOUTS call must have run union tiles, and a RAW_DIRECT_LAYOUTS call
+    must have had a union plan whose direct side reads the raw K/V."""
+    workspace = latest_workspace()
+    plan = workspace.union
+    ret["union tiles"] = 0 if plan is None else int((plan.active != 0).sum().item())
+    ret["direct"] = direct_path(workspace.direct)
+    if get_gfx_runtime() != "gfx950":
+        return
+    if layout in UNION_LAYOUTS:
+        assert ret["union tiles"] > 0, f"{label}: no union tile ran"
+    if layout in RAW_DIRECT_LAYOUTS:
+        assert workspace.direct.gated and ret["direct"].startswith(
+            "raw"
+        ), f"{label}: direct {ret['direct']}, gated {workspace.direct.gated}"
+
+
+def plan_terms():
+    """(union_ratio, route_model) the latest call's union plan routes with."""
+    plan = latest_workspace().union
+    return plan.union_ratio, plan.route_model
+
+
+def residual_rows():
+    """Rows the latest call's direct kernel merged residual blocks into (rows of
+    core/residual union tiles with blocks outside their tile's core); complete when every
+    tile ran union (routes()["direct"] is None: the residual launch writes every row).
+    """
+    return (latest_workspace().union.residual_rows > 0).nonzero().flatten().tolist()
+
+
+def calibrated_terms(scales):
+    """(union_ratio, route_model) of the platform calibration of K/V with scales: None for
+    BF16, else the FP8 kernels' "tensor" or "token" terms (flydsl_prefill.platform)."""
+    config = flydsl_prefill.platform(scales)
+    route_model = (
+        config.union_fixed,
+        config.union_step,
+        config.row_step,
+        config.route_margin,
+        config.route_all_or_none,
+    )
+    return config.union_ratio, route_model
+
+
+def fp8_query():
+    """FP32 Q as the latest call quantized it for compute="fp8": its workspace's q8
+    scratch (E4M3FNUZ per (row, head), written by the FP8 pack launch) times its scales
+    qs (amax / 240). Call it before another call reuses the stream's scratch."""
+    torch.cuda.synchronize()
+    workspace = latest_workspace()
+    return workspace.q8.view(FP8).float() * workspace.qs[..., None]
+
+
+def scratch_arena(stream):
+    """(generation, buffer addresses) of a stream's scratch arena (flydsl_prefill._arenas,
+    keyed by device and stream); each growth replaces the buffers and adds a generation.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    arena = flydsl_prefill._arenas[(device, stream.cuda_stream)]
+    return arena.generation, [buffer.data_ptr() for buffer in arena.buffers]
+
+
 def flydsl_variants():
     """FlyDSL specializations the QSA kernel modules hold so far, by FlyDSL's public
     JitFunction.cache_info(); None when FlyDSL's kernel cache is disabled."""
@@ -774,9 +1525,7 @@ def mismatched_bits(a, b, msg):
 @benchmark()
 def test_qsa_sparse_attention(case, heads):
     query_lens, prefix_lens, kv_heads, _, topk = CASES[case]
-    generator = torch.Generator(device="cuda").manual_seed(
-        list(CASES).index(case) * 16 + heads
-    )
+    generator = torch.Generator(device="cuda").manual_seed(case_seed(case, heads))
     q, k, v, indices = make_inputs(case, heads, generator)
     rows, kv_tokens = q.shape[0], k.shape[0]
 
@@ -799,7 +1548,7 @@ def test_qsa_sparse_attention(case, heads):
     flops = 4 * heads * HEAD_DIM * int((indices >= 0).sum().item())
     nbytes = 2 * q.nbytes + k.nbytes + v.nbytes + indices.nbytes
     ret = {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "rows": rows,
         "kv_tokens": kv_tokens,
         "kv_heads": kv_heads,
@@ -822,6 +1571,7 @@ def test_qsa_sparse_attention(case, heads):
         ret[f"{name} err"] = err
     # The SGLang kernels are only the baseline: FlyDSL alone must pass the check.
     assert ret["flydsl err"] == 0, f"{case} H{heads}: mismatch {ret['flydsl err']}"
+    check_union(ret, case, f"{case} H{heads}")
     return ret
 
 
@@ -839,7 +1589,7 @@ def released(pointer):
 
 @benchmark()
 def test_qsa_graph_replay(case, heads):
-    """A graph-captured union layout replayed with indices rewritten in place, before
+    """A graph-captured layout replayed with indices rewritten in place, before
     and after another layout's first call grows the stream's scratch arena."""
     captured, growth = GRAPH_CASES[case]
     query_lens, prefix_lens, _, selection, topk = CASES[captured]
@@ -874,6 +1624,8 @@ def test_qsa_graph_replay(case, heads):
         )
 
     errors = [replay(second, "replay")]
+    ret = {"gfx": get_gfx_runtime(), "rows": q.shape[0], "growth": growth}
+    check_union(ret, captured, f"{case} H{heads} replay")
     arena = flydsl_prefill._arenas[(q.device, stream.cuda_stream)]
     generation, scratch = arena.generation, [b.data_ptr() for b in arena.buffers]
     growth_lens, growth_prefix = CASES[growth][:2]
@@ -890,23 +1642,26 @@ def test_qsa_graph_replay(case, heads):
     assert not any(map(released, scratch)), f"{growth} freed the captured scratch"
     errors.append(replay(first, "replay after arena growth"))
     assert max(errors) == 0, f"{case} H{heads}: mismatch {errors}"
-    return {
-        "gfx": get_gfx(),
-        "rows": q.shape[0],
-        "growth": growth,
-        "flydsl graph err": max(errors),
-    }
+    ret["flydsl graph err"] = max(errors)
+    return ret
 
 
-def make_pool(k, v, query_lens, prefix_lens, pool_rows, first_page, generator):
-    """K/V token pools and int32 slots: each request's packed K/V rows scattered to
-    random PAGE-token pages from first_page on; every other pool row is NaN."""
+def make_slots(
+    query_lens, prefix_lens, pool_rows, first_page, generator, last_page=False
+):
+    """int32 slots placing each request's tokens on random PAGE-token pages from
+    first_page on (with last_page, the last request's last page is the pool's last
+    page), and the pool's rows (pool_rows, or twice the pages needed if 0 or None)."""
     lengths = [n + p for n, p in zip(query_lens, prefix_lens)]
     counts = [-(-n // PAGE) for n in lengths]
     pool_rows = pool_rows or (2 * sum(counts) + first_page) * PAGE
     pages = first_page + torch.randperm(
         pool_rows // PAGE - first_page, generator=generator, device="cuda"
     )
+    if last_page:
+        used, end = sum(counts) - 1, pool_rows // PAGE - 1
+        swap = [used, int((pages == end).nonzero())]
+        pages[swap] = pages[swap[::-1]]
     slots, first = [], 0
     for n, count in zip(lengths, counts):
         tokens = torch.arange(n)
@@ -914,12 +1669,28 @@ def make_pool(k, v, query_lens, prefix_lens, pool_rows, first_page, generator):
             pages[first : first + count][tokens // PAGE] * PAGE + tokens % PAGE
         )
         first += count
-    slots = torch.cat(slots).to(dtypes.i32)
+    return torch.cat(slots).to(dtypes.i32), pool_rows
+
+
+def make_pool(
+    k, v, query_lens, prefix_lens, pool_rows, first_page, generator, last_page=False
+):
+    """K/V token pools and int32 slots (make_slots): each request's packed K/V rows
+    scattered to random PAGE-token pages; every other pool row is NaN (FP8: the E4M3FNUZ
+    NaN byte 0x80)."""
+    slots, pool_rows = make_slots(
+        query_lens, prefix_lens, pool_rows, first_page, generator, last_page
+    )
     pools = []
     for packed in (k, v):
-        pool = torch.full(
-            (pool_rows, *packed.shape[1:]), float("nan"), dtype=packed.dtype
-        )
+        if packed.dtype == FP8:
+            pool = torch.full(
+                (pool_rows, *packed.shape[1:]), 0x80, dtype=torch.uint8
+            ).view(FP8)
+        else:
+            pool = torch.full(
+                (pool_rows, *packed.shape[1:]), float("nan"), dtype=packed.dtype
+            )
         pool[slots.long()] = packed
         pools.append(pool)
     return *pools, slots
@@ -931,9 +1702,7 @@ def test_qsa_kv_slots(case, heads):
     the gathered rows (what a caller without kv_slots runs); both match bit for bit."""
     layout, pool_rows, first_page = SLOT_CASES[case]
     query_lens, prefix_lens, kv_heads, *_ = CASES[layout]
-    generator = torch.Generator(device="cuda").manual_seed(
-        list(CASES).index(layout) * 16 + heads
-    )
+    generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
     q, k, v, indices = make_inputs(layout, heads, generator)
     ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
     pool_k, pool_v, slots = make_pool(
@@ -962,7 +1731,7 @@ def test_qsa_kv_slots(case, heads):
     kv_bytes = slots.numel() * pool_k.stride(0) * pool_k.element_size()
     nbytes = 2 * q.nbytes + 2 * kv_bytes + indices.nbytes + slots.nbytes
     ret = {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "rows": q.shape[0],
         "kv_tokens": slots.numel(),
         "kv_heads": kv_heads,
@@ -985,6 +1754,7 @@ def test_qsa_kv_slots(case, heads):
         )
         outputs[name] = out
     assert ret["flydsl_kv_slots err"] == 0, f"{case} H{heads}: kv_slots mismatch"
+    check_union(ret, layout, f"{case} H{heads}")
     bitwise = checkAllclose(
         outputs["flydsl_gather"],
         outputs["flydsl_kv_slots"],
@@ -996,6 +1766,199 @@ def test_qsa_kv_slots(case, heads):
     return ret
 
 
+def make_paged(k, v, query_lens, prefix_lens, case, generator):
+    """K and V [pages, page, HK, 256] of a paged cache holding each request's packed K/V on
+    random pages (every other element NaN), and the int32 block table [requests, pages].
+    """
+    _, page, pitch = PAGED_CASES[case]
+    lengths = [n + p for n, p in zip(query_lens, prefix_lens)]
+    counts = [-(-n // page) for n in lengths]
+    pages = 2 * sum(counts) + 1
+    chosen = torch.randperm(pages, generator=generator, device="cuda")
+    record = torch.full((pages, pitch, 2, *k.shape[1:]), float("nan"), dtype=k.dtype)
+    caches = (record[:, :page, 0], record[:, :page, 1])
+    table = torch.zeros(len(lengths), max(counts), dtype=dtypes.i32)
+    first = used = 0
+    for r, (n, count) in enumerate(zip(lengths, counts)):
+        table[r, :count] = chosen[used : used + count].to(dtypes.i32)
+        tokens = torch.arange(n)
+        for cache, packed in zip(caches, (k, v)):
+            cache[table[r, tokens // page].long(), tokens % page] = packed[
+                first : first + n
+            ]
+        first += n
+        used += count
+    return *caches, table
+
+
+@benchmark()
+def test_qsa_paged_kv(case, heads):
+    """K/V read in place from a paged cache through qsa_paged_kv_pool and
+    qsa_paged_kv_slots: the pools hold the packed K/V at the slots, the op accepts them,
+    and its output equals the packed call bit for bit."""
+    layout, page, pitch = PAGED_CASES[case]
+    query_lens, prefix_lens, *_ = CASES[layout]
+    generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
+    q, k, v, indices = make_inputs(layout, heads, generator)
+    k_cache, v_cache, table = make_paged(k, v, query_lens, prefix_lens, case, generator)
+    pool = qsa_paged_kv_pool(k_cache, v_cache)
+    assert pool is not None, f"{case}: no pool"
+    assert (pool.page_size, pool.rows_per_page) == (page, pitch), f"{case}: {pool[2:]}"
+    # The table is built without a host synchronization: a step's first layer builds it
+    # among that step's launches.
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        slots = qsa_paged_kv_slots(
+            query_lens, prefix_lens, table, pool.page_size, pool.rows_per_page
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    rows = slots.long()
+    # Rows of the pool, not the formula: the packed K/V sit where the slots say.
+    assert torch.equal(pool.k[rows], k) and torch.equal(pool.v[rows], v), case
+    kwargs = {
+        "query_lens": query_lens,
+        "prefix_lens": prefix_lens,
+        "softmax_scale": SCALE,
+    }
+    problem = qsa_sparse_prefill_problem(
+        q, pool.k, pool.v, indices, **kwargs, kv_slots=slots
+    )
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "rows": q.shape[0],
+        "kv_tokens": slots.numel(),
+        "pages": k_cache.shape[0],
+    }
+    assert problem is None, f"{case}: {problem}"
+    ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
+    packed = qsa_sparse_prefill(q, k, v, indices, **kwargs)
+    paged = qsa_sparse_prefill(q, pool.k, pool.v, indices, **kwargs, kv_slots=slots)
+    ret["flydsl err"] = checkAllclose(
+        ref, paged.to(dtypes.fp32), rtol=2e-2, atol=2e-2, msg=f"{case} H{heads}: out"
+    )
+    assert ret["flydsl err"] == 0, f"{case} H{heads}: mismatch {ret['flydsl err']}"
+    bitwise = checkAllclose(
+        packed, paged, rtol=0, atol=0, msg=f"{case} H{heads} paged vs packed: out"
+    )
+    assert bitwise == 0, f"{case} H{heads}: the paged call differs from the packed call"
+    return ret
+
+
+def make_rows(rows, kv_heads, padding):
+    """NaN-filled K and V views [rows, kv_heads, 256] with strided rows: the halves of
+    one interleaved K|V record per row (padding None), or rows of two buffers with
+    padding elements after their values."""
+    if padding is None:
+        records = torch.full(
+            (rows, 2, kv_heads, HEAD_DIM), float("nan"), dtype=dtypes.bf16
+        )
+        return records[:, 0], records[:, 1]
+    width = kv_heads * HEAD_DIM
+    return tuple(
+        torch.full((rows, width + padding), float("nan"), dtype=dtypes.bf16)[
+            :, :width
+        ].unflatten(1, (kv_heads, HEAD_DIM))
+        for _ in range(2)
+    )
+
+
+@benchmark()
+def test_qsa_strided_kv(case, heads):
+    """K/V read in place through strided row views (interleaved K|V records or padded
+    rows), packed or through kv_slots, against the call on the same rows gathered into
+    contiguous K/V; both match bit for bit."""
+    layout, padding, pool_rows, first_page = STRIDE_CASES[case]
+    query_lens, prefix_lens, kv_heads, *_ = CASES[layout]
+    generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
+    q, k, v, indices = make_inputs(layout, heads, generator)
+    ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
+    if pool_rows is None:
+        slots, pool_rows = None, k.shape[0]
+        rows = torch.arange(pool_rows)
+    else:
+        slots, pool_rows = make_slots(
+            query_lens, prefix_lens, pool_rows, first_page, generator
+        )
+        rows = slots.long()
+    strided_k, strided_v = make_rows(pool_rows, kv_heads, padding)
+    strided_k[rows], strided_v[rows] = k, v
+    del k, v
+    kwargs = {
+        "query_lens": query_lens,
+        "prefix_lens": prefix_lens,
+        "softmax_scale": SCALE,
+    }
+
+    def gather(q, k, v, indices):
+        return qsa_sparse_prefill(q, k[rows], v[rows], indices, **kwargs)
+
+    candidates = {
+        "flydsl_gather": (gather, (q, strided_k, strided_v, indices), {}),
+        "flydsl_strided": (
+            qsa_sparse_prefill,
+            (q, strided_k, strided_v, indices),
+            {**kwargs, "kv_slots": slots},
+        ),
+    }
+    flops = 4 * heads * HEAD_DIM * int((indices >= 0).sum().item())
+    # Compulsory traffic, the same for both candidates: Q in, O out, the requests' K and
+    # V values once (not padding, the interleaved other half, or the gather's copy),
+    # indices and slots.
+    nbytes = 2 * q.nbytes + 2 * rows.numel() * kv_heads * HEAD_DIM * 2
+    nbytes += indices.nbytes + (0 if slots is None else slots.nbytes)
+    span = ((pool_rows - 1) * strided_k.stride(0) + kv_heads * HEAD_DIM) * 2
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "rows": q.shape[0],
+        "kv_tokens": rows.numel(),
+        "kv_heads": kv_heads,
+        "row stride": strided_k.stride(0),
+        "K span GiB": span / 2**30,
+    }
+    outputs = {}
+    for name, (fn, args, kw) in candidates.items():
+        out, us = run_perftest(
+            fn, *args, **kw, num_rotate_args=10 if span < 2**30 else 1
+        )
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = checkAllclose(
+            ref,
+            out.to(dtypes.fp32),
+            rtol=2e-2,
+            atol=2e-2,
+            msg=f"{case} H{heads} {name}: out",
+        )
+        outputs[name] = out
+    assert ret["flydsl_strided err"] == 0, f"{case} H{heads}: strided K/V mismatch"
+    check_union(ret, layout, f"{case} H{heads}")
+    bitwise = checkAllclose(
+        outputs["flydsl_gather"],
+        outputs["flydsl_strided"],
+        rtol=0,
+        atol=0,
+        msg=f"{case} H{heads} flydsl_strided vs flydsl_gather: out",
+    )
+    assert bitwise == 0, f"{case} H{heads}: strided K/V differ from the gathered call"
+    return ret
+
+
+def last_row_selection(tokens):
+    """A valid T = 512 selection of the last row of a tokens-token request (its first
+    min(tokens // 4, 512) blocks, then the causal tail), so that a missing check fails
+    the rejection's assertion rather than faulting in a kernel."""
+    blocks = min(tokens // 4, 512)
+    indices = torch.full((1, 4 * 512 + 3), -1, dtype=dtypes.i32)
+    indices[0, : 4 * blocks] = torch.arange(4 * blocks)
+    indices[0, 4 * blocks : 4 * blocks + tokens % 4] = torch.arange(
+        tokens // 4 * 4, tokens
+    )
+    return indices
+
+
 @benchmark()
 def test_qsa_span_limit(case, heads):
     """A request whose K/V or slot table spans more than 4 GiB - 1 MiB is rejected
@@ -1005,11 +1968,7 @@ def test_qsa_span_limit(case, heads):
     kv = torch.empty(PAGE if slotted else tokens, 1, HEAD_DIM, dtype=dtypes.bf16)
     slots = torch.zeros(tokens, dtype=dtypes.i32) if slotted else None
     span = (kv if slots is None else slots).nbytes
-    # A valid selection (blocks 0-511, then the causal tail), so that a missing check
-    # fails the assertion rather than faulting in a kernel.
-    indices = torch.full((1, 4 * 512 + 3), -1, dtype=dtypes.i32)
-    indices[0, : 4 * 512] = torch.arange(4 * 512)
-    indices[0, 4 * 512 : 4 * 512 + tokens % 4] = torch.arange(tokens // 4 * 4, tokens)
+    indices = last_row_selection(tokens)
     try:
         qsa_sparse_prefill(
             q,
@@ -1026,13 +1985,157 @@ def test_qsa_span_limit(case, heads):
         rejected = "byte span" in message and ("kv_slots" in message) == slotted
     assert rejected, f"{case} H{heads}: a {span}-byte span was accepted"
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "kv_tokens": tokens,
         "kv_slots": slotted,
         "span bytes": span,
         "limit bytes": 2**32 - 2**20,
         "rejected": rejected,
     }
+
+
+@benchmark()
+def test_qsa_stride_rejected(case, heads):
+    """K/V the kernels cannot read (rows not 16-byte aligned, overlapping, with K and V
+    strides differing or KV_STRIDE_LIMIT elements or more apart; heads not dense; a
+    strided last dim), a non-contiguous Q, or interleaved rows spanning past
+    4 GiB - 1 MiB, are rejected before any launch."""
+    tokens, kv_heads, k_strides, v_strides, q_step, expected = STRIDE_REJECT_CASES[case]
+    q = torch.zeros(1, heads * kv_heads, HEAD_DIM * q_step, dtype=dtypes.bf16)
+    q = q[..., ::q_step]
+    k, v = (
+        torch.empty(
+            sum(
+                (n - 1) * step for n, step in zip((tokens, kv_heads, HEAD_DIM), strides)
+            )
+            + 1,
+            dtype=dtypes.bf16,
+        ).as_strided((tokens, kv_heads, HEAD_DIM), strides)
+        for strides in (k_strides, v_strides)
+    )
+    indices = last_row_selection(tokens)
+    try:
+        qsa_sparse_prefill(q, k, v, indices, query_lens=(1,), prefix_lens=(tokens - 1,))
+        message = ""
+    except ValueError as error:
+        message = str(error)
+    rejected = expected in message
+    strides = f"K/V {k.stride()}/{v.stride()}, Q {q.stride()}"
+    assert rejected, f"{case} H{heads}: {strides} gave {message!r}"
+    return {
+        "gfx": get_gfx_runtime(),
+        "kv_tokens": tokens,
+        "k strides": k_strides,
+        "v strides": v_strides,
+        "q contiguous": q.is_contiguous(),
+        "rejected": rejected,
+    }
+
+
+@benchmark()
+def test_qsa_max_stride(case, heads):
+    """A request read in place through K/V rows KV_STRIDE_LIMIT - 8 elements apart, the
+    largest stride accepted (packed rows, or pool rows through kv_slots), by packed
+    direct and by raw direct (RAW_DIRECT), against the call on the same rows in
+    contiguous K/V; both match bit for bit. Token t reads view row first + t % 4; the
+    other view rows are NaN. The 1536-row request runs with every tile forced onto union
+    (FORCED_ROUTES) and must run union tiles."""
+    view_rows, first, slotted, wide, rows = MAX_STRIDE_CASES[case]
+    tokens = max(rows, 4)
+    query_lens, prefix_lens = (rows,), (tokens - rows,)
+    generator = torch.Generator(device="cuda").manual_seed(heads)
+    q = torch.randn(rows, heads, HEAD_DIM, generator=generator, dtype=dtypes.bf16)
+    k4, v4 = (
+        torch.randn(4, 1, HEAD_DIM, generator=generator, dtype=dtypes.bf16)
+        for _ in range(2)
+    )
+    indices = make_indices(query_lens, prefix_lens, "shared", generator, 512)
+    stride = KV_STRIDE_LIMIT - 8
+    strided_k, strided_v = (
+        torch.full(
+            ((view_rows - 1) * stride + HEAD_DIM,), float("nan"), dtype=dtypes.bf16
+        ).as_strided((view_rows, 1, HEAD_DIM), (stride, HEAD_DIM, 1))
+        for _ in range(2)
+    )
+    strided_k[first : first + 4], strided_v[first : first + 4] = k4, v4
+    k, v = k4[torch.arange(tokens) % 4], v4[torch.arange(tokens) % 4]
+    kwargs = {
+        "query_lens": query_lens,
+        "prefix_lens": prefix_lens,
+        "softmax_scale": SCALE,
+    }
+    slots = (first + torch.arange(tokens) % 4).to(dtypes.i32) if slotted else None
+    ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "rows": rows,
+        "row stride": stride,
+        "K span GiB": strided_k.untyped_storage().nbytes() / 2**30,
+        "kv_slots": slotted,
+    }
+    union = [FORCED_ROUTES["union"]] if rows >= 1536 else []
+    for override, expected in (
+        ([], "packed"),
+        ([RAW_DIRECT], "raw wide" if wide else "raw"),
+    ):
+        with platform_entry(",".join(override + union)):
+            out = qsa_sparse_prefill(
+                q, strided_k, strided_v, indices, kv_slots=slots, **kwargs
+            )
+            check_union(ret, case, f"{case} H{heads}")
+            contiguous = qsa_sparse_prefill(q, k, v, indices, **kwargs)
+        label = f"{case} H{heads} flydsl_strided {ret['direct']}"
+        err = checkAllclose(
+            ref, out.to(dtypes.fp32), rtol=2e-2, atol=2e-2, msg=f"{label}: out"
+        )
+        bitwise = checkAllclose(
+            contiguous, out, rtol=0, atol=0, msg=f"{label} vs contiguous: out"
+        )
+        assert ret["direct"] == expected, f"{label}: expected direct {expected}"
+        if union:
+            assert ret["union tiles"] > 0, f"{label}: no union tile ran"
+        assert err == 0 and bitwise == 0, f"{label}: mismatch {err}, {bitwise}"
+        ret[f"{expected} err"] = err
+        ret[f"{expected} union tiles"] = ret.pop("union tiles")
+    del ret["direct"]
+    return ret
+
+
+@benchmark()
+def test_qsa_route(case, heads):
+    """A RAW_DIRECT_LAYOUTS layout with its route forced (FORCED_ROUTES), against the
+    reference: on gfx950 the union route must run union tiles, and the direct route must
+    run every tile on gated raw direct (gfx942 reports the route only)."""
+    layout, route = ROUTE_CASES[case]
+    query_lens, prefix_lens, *_ = CASES[layout]
+    generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
+    q, k, v, indices = make_inputs(layout, heads, generator)
+    ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)
+    label = f"{case} H{heads}"
+    ret = {"gfx": get_gfx_runtime(), "rows": q.shape[0], "route": route}
+    with platform_entry(FORCED_ROUTES[route]):
+        out = qsa_sparse_prefill(
+            q,
+            k,
+            v,
+            indices,
+            query_lens=query_lens,
+            prefix_lens=prefix_lens,
+            softmax_scale=SCALE,
+        )
+        check_union(ret, layout, label)
+        tiles = latest_workspace().union.num_tiles
+    ret["tiles"] = tiles
+    ret["flydsl err"] = checkAllclose(
+        ref, out.to(dtypes.fp32), rtol=2e-2, atol=2e-2, msg=f"{label}: out"
+    )
+    assert ret["flydsl err"] == 0, f"{label}: mismatch {ret['flydsl err']}"
+    if get_gfx_runtime() == "gfx950":
+        if route == "union":
+            assert ret["union tiles"] > 0, f"{label}: no union tile ran"
+        else:
+            assert ret["union tiles"] == 0, f"{label}: {ret['union tiles']} union tiles"
+    return ret
 
 
 @benchmark()
@@ -1046,9 +2149,7 @@ def test_qsa_graph_new_scale(case, heads):
     specialization."""
     layout, _, slotted, (new_scale, eager_scale) = SCALE_CASES[case]
     query_lens, prefix_lens, _, selection, topk = CASES[layout]
-    generator = torch.Generator(device="cuda").manual_seed(
-        list(CASES).index(layout) * 16 + heads
-    )
+    generator = torch.Generator(device="cuda").manual_seed(case_seed(layout, heads))
     q, k, v, first = make_inputs(layout, heads, generator)
     second = make_indices(query_lens, prefix_lens, selection, generator, topk)
     kwargs = {"query_lens": query_lens, "prefix_lens": prefix_lens}
@@ -1115,7 +2216,7 @@ def test_qsa_graph_new_scale(case, heads):
         f"specializations ({before} -> {after})"
     )
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "rows": q.shape[0],
         "kv_slots": slotted,
         "captured scales": f"{SCALE:.4g}, {new_scale:.4g}",
@@ -1137,7 +2238,9 @@ def test_qsa_batch_invariance(case, heads):
     workspace (its plan would change the requests' bits)."""
     _, requests = BATCH_CASES[case]
     generator = torch.Generator(device="cuda").manual_seed(
-        len(CASES) * 16 + list(BATCH_CASES).index(case) * 16 + heads
+        (len(CASES) - len(NAMED_LAYOUTS)) * 16
+        + list(BATCH_CASES).index(case) * 16
+        + heads
     )
     parts = []
     for rows, prefix, selection in requests:
@@ -1202,7 +2305,7 @@ def test_qsa_batch_invariance(case, heads):
         "elements"
     )
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "rows": q.shape[0],
         "requests": len(requests),
         "flydsl err": err,
@@ -1211,39 +2314,1034 @@ def test_qsa_batch_invariance(case, heads):
     }
 
 
+def case_seed(layout, heads):
+    """Generator seed of a CASES layout at `heads` Q heads: from its position in CASES,
+    or for NAMED_LAYOUTS from its name (fp8_seed)."""
+    if layout in NAMED_LAYOUTS:
+        return fp8_seed(layout, heads)
+    return list(CASES).index(layout) * 16 + heads
+
+
+def fp8_seed(case, heads):
+    """Generator seed of a case by its name: an FP8 case, or a NAMED_LAYOUTS layout."""
+    return zlib.crc32(f"{case} H{heads}".encode())
+
+
+def quantize_fp8(x, per_token):
+    """E4M3FNUZ x and its FP32 scales amax / 240, per (token, KV head) [N, HK] or per
+    tensor [1]."""
+    x = x.float()
+    amax = x.abs().amax(-1) if per_token else x.abs().amax().reshape(1)
+    scale = (amax / FP8_MAX).clamp_min(1e-12)
+    x8 = (x / (scale[..., None] if per_token else scale)).clamp(-FP8_MAX, FP8_MAX)
+    return x8.to(FP8), scale.contiguous()
+
+
+def dequantize_fp8(x8, scale):
+    """BF16 K/V as a caller dequantizes FP8 x8: the FP32 product x8 * scale rounded once."""
+    return (x8.float() * (scale[..., None] if scale.ndim == 2 else scale)).to(
+        dtypes.bf16
+    )
+
+
+def make_fp8_kv(tokens, kv_heads, per_token, generator):
+    """FP8 K or V and its scales: random BF16 values times 2**U(-1, 1) per (token, KV
+    head), quantized; per token in chunks of 2**20 tokens."""
+    x8 = torch.empty(tokens, kv_heads, HEAD_DIM, dtype=FP8)
+    scales = []
+    chunk = 2**20 if per_token else tokens
+    for start in range(0, tokens, chunk):
+        end = min(start + chunk, tokens)
+        x = torch.randn(
+            end - start, kv_heads, HEAD_DIM, generator=generator, dtype=dtypes.bf16
+        )
+        spread = torch.rand(end - start, kv_heads, generator=generator) * 2 - 1
+        x8[start:end], scale = quantize_fp8(
+            x.float() * torch.exp2(spread)[..., None], per_token
+        )
+        scales.append(scale)
+    return x8, torch.cat(scales)
+
+
+def make_fp8_inputs(layout, heads, per_token, generator):
+    """(Q, FP8 K, its scales, FP8 V, its scales, indices) of a layout: make_fp8_kv K/V,
+    or for CONSTANT_CASES their constant Q/K and V = 1, quantized as they are."""
+    query_lens, prefix_lens, kv_heads, selection, topk = CASES[layout]
+    rows, tokens = sum(query_lens), sum(query_lens) + sum(prefix_lens)
+    q = torch.randn(rows, heads, HEAD_DIM, generator=generator, dtype=dtypes.bf16)
+    if layout in CONSTANT_CASES:
+        q_value, k_value = CONSTANT_CASES[layout][1]
+        q.fill_(q_value)
+        shape = (tokens, kv_heads, HEAD_DIM)
+        k8, ks = quantize_fp8(torch.full(shape, k_value), per_token)
+        v8, vs = quantize_fp8(torch.ones(shape), per_token)
+    else:
+        k8, ks = make_fp8_kv(tokens, kv_heads, per_token, generator)
+        v8, vs = make_fp8_kv(tokens, kv_heads, per_token, generator)
+    indices = make_indices(query_lens, prefix_lens, selection, generator, topk)
+    return q, k8, ks, v8, vs, indices
+
+
+def pool_scale(scale, slots, pool_rows):
+    """A pool's scales: per tensor the same, per token a NaN [pool rows, HK] table holding
+    each packed token's scales at its slot."""
+    if scale.ndim == 1:
+        return scale
+    table = torch.full((pool_rows, scale.shape[1]), float("nan"), dtype=dtypes.fp32)
+    table[slots.long()] = scale
+    return table
+
+
+def sample_rows(query_lens, count=64):
+    """Each request's first and last query rows plus count evenly spaced rows."""
+    total = sum(query_lens)
+    edges = np.cumsum((0, *query_lens))
+    rows = {*np.linspace(0, total - 1, count).astype(int).tolist()}
+    rows |= {int(x) for x in (*edges[:-1], *(edges[1:] - 1)) if 0 <= x < total}
+    return sorted(rows)
+
+
+def fp8_error(out, expected):
+    """(mean, worst) norm-relative error of out over its (row, head) vectors."""
+    diff = (out.float() - expected).norm(dim=-1)
+    error = diff / expected.norm(dim=-1).clamp_min(1e-6)
+    return float(error.mean()), float(error.max())
+
+
+def fp8_query_error(
+    out, q, k8, ks, v8, vs, indices, query_lens, prefix_lens, rows=None
+):
+    """(mean, worst) error of compute="fp8" output against the reference on the FP8 Q it
+    computes with (q: fp8_query()), which leaves it only its FP8 probability error: per
+    (row, head), norms floored at their median (also for sharp scores);
+    over rows (all rows by default).
+    """
+    expected = run_torch(
+        q, k8, v8, indices, query_lens, prefix_lens, SCALE, (ks, vs), rows
+    )
+    if rows is not None:
+        out = out[rows]
+    norms = expected.norm(dim=-1)
+    floor = torch.maximum(norms, norms.median())
+    error = (out.float() - expected).norm(dim=-1) / floor
+    return float(error.mean()), float(error.max())
+
+
+def triton_fp8(q, k8, v8, k_scale, v_scale, indices, query_lens, prefix_lens):
+    """aiter's Triton QSA GQA over FP8 K/V (qsa_sparse_paged_gqa, aiter #7008) on the
+    packed K/V as one-token pages: (function, args, kwargs) for run_perftest."""
+    lengths = [n + p for n, p in zip(query_lens, prefix_lens)]
+    starts = np.cumsum((0, *lengths))
+    table = torch.full((len(lengths), max(lengths)), -1, dtype=dtypes.i32)
+    for request, (start, n) in enumerate(zip(starts.tolist(), lengths)):
+        table[request, :n] = torch.arange(start, start + n, dtype=dtypes.i32)
+    owners = torch.repeat_interleave(
+        torch.arange(len(query_lens), dtype=dtypes.i32), torch.tensor(query_lens)
+    )
+    pages = [x.view(x.shape[0], 1, *x.shape[1:]) for x in (k8, v8)]
+    planes = [
+        (
+            s.view(s.shape[0], 1, s.shape[1])
+            if s.ndim == 2
+            else s.view(1, 1, 1).expand(k8.shape[0], 1, k8.shape[1])
+        )
+        for s in (k_scale, v_scale)
+    ]
+    args = (q, *pages, indices, table, owners)
+    return (
+        qsa_sparse_paged_gqa,
+        args,
+        {
+            "softmax_scale": SCALE,
+            "k_scale": planes[0],
+            "v_scale": planes[1],
+        },
+    )
+
+
+@benchmark()
+def test_qsa_fp8(case, heads):
+    """FP8 K/V. compute="fp8": finite and within FP8_TOL of the FP32 reference on the
+    dequantized K/V over sample_rows (constant cases: also O = 1 within 2e-2;
+    FP8_QUERY_CHECKED: fp8_query_error instead), its union plans routing with the FP8
+    kernels' calibration rather than BF16's. compute="bf16": the bits of the BF16 path
+    on the K/V the caller dequantizes, within 2e-2 of the reference. A repeated call
+    gives the same bits, and through a pool (unused rows and their per token scales NaN)
+    the bits of the packed call on the gathered K/V and scales. FP8_PERF_CASES also time
+    the BF16 path on the dequantized K/V and aiter's Triton FP8 GQA, and meet the
+    fp8_query check (see test_qsa_fp8_query)."""
+    layout, _, scales, compute, pool = FP8_CASES[case]
+    query_lens, prefix_lens, kv_heads, _, topk = CASES[layout]
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    q, k8, ks, v8, vs, indices = make_fp8_inputs(
+        layout, heads, scales == "token", generator
+    )
+    kwargs = {
+        "query_lens": query_lens,
+        "prefix_lens": prefix_lens,
+        "softmax_scale": SCALE,
+    }
+    packed = (q, k8, v8, indices), {
+        **kwargs,
+        "k_scale": ks,
+        "v_scale": vs,
+        "compute": compute,
+    }
+    args, kw = packed
+    if pool is not None:
+        pool_rows, first_page, last_page = pool
+        pool_k, pool_v, slots = make_pool(
+            k8, v8, query_lens, prefix_lens, pool_rows, first_page, generator, last_page
+        )
+        size = pool_k.shape[0]
+        args = (q, pool_k, pool_v, indices)
+        kw = {
+            **packed[1],
+            "kv_slots": slots,
+            "k_scale": pool_scale(ks, slots, size),
+            "v_scale": pool_scale(vs, slots, size),
+        }
+    msg = f"{case} H{heads}"
+    flops = 4 * heads * HEAD_DIM * int((indices >= 0).sum().item())
+    nbytes = 2 * q.nbytes + k8.nbytes + v8.nbytes + indices.nbytes
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "rows": q.shape[0],
+        "kv_tokens": k8.shape[0],
+        "kv_heads": kv_heads,
+        "topk": topk,
+        "scales": scales,
+        "compute": compute,
+        "pool GiB": None if pool is None else args[1].nbytes / 2**30,
+    }
+    rotate = 10 if max(q.nbytes, args[1].nbytes) < 2**30 else 1
+    out, us = run_perftest(qsa_sparse_prefill, *args, **kw, num_rotate_args=rotate)
+    query = fp8_query() if case in (*FP8_QUERY_CHECKED, *FP8_PERF_CASES) else None
+    ret["routes"] = check_routes(case, heads)
+    if compute == "fp8" and ret["routes"]["query_tile"] is not None:
+        terms = plan_terms()
+        assert terms == calibrated_terms(scales) != calibrated_terms(None), (
+            f"{msg}: the union plan routes with {terms}, not the FP8 {scales} "
+            "calibration"
+        )
+    ret["flydsl us"] = us
+    ret["flydsl TFLOPS"] = flops / us / 1e6
+    ret["flydsl TB/s"] = nbytes / us / 1e6
+    differing = {
+        "repeated": mismatched_bits(
+            qsa_sparse_prefill(*args, **kw), out, f"{msg} repeated vs first: out"
+        )
+    }
+    if pool is not None:
+        differing["packed"] = mismatched_bits(
+            qsa_sparse_prefill(*packed[0], **packed[1]),
+            out,
+            f"{msg} kv_slots vs packed: out",
+        )
+    if case in FP8_RAW_CHECKED:
+        with raw_direct():
+            differing["raw direct"] = mismatched_bits(
+                qsa_sparse_prefill(*args, **kw), out, f"{msg} raw direct: out"
+            )
+    if compute == "bf16":
+        kb, vb = dequantize_fp8(k8, ks), dequantize_fp8(v8, vs)
+        differing["bf16 path"] = mismatched_bits(
+            qsa_sparse_prefill(q, kb, vb, indices, **kwargs),
+            out,
+            f"{msg} vs the BF16 path on the dequantized K/V: out",
+        )
+        ret["flydsl err"] = checkAllclose(
+            run_torch(q, kb, vb, indices, query_lens, prefix_lens, SCALE),
+            out.to(dtypes.fp32),
+            rtol=2e-2,
+            atol=2e-2,
+            msg=f"{msg}: out",
+        )
+    elif case in FP8_QUERY_CHECKED:
+        rows = None
+        if case in FP8_LARGE_Q_CASES:
+            # Every row whose out bytes reach past 2 GiB (the full reference would take
+            # tens of GiB), and how many of them merged residual blocks.
+            first = 2**31 // (heads * HEAD_DIM * 2)
+            rows = list(range(first, q.shape[0]))
+            ret["merged rows past 2 GiB"] = sum(r >= first for r in residual_rows())
+        ret["fp8_query mean err"], ret["fp8_query worst err"] = fp8_query_error(
+            out, query, k8, ks, v8, vs, indices, query_lens, prefix_lens, rows
+        )
+    else:
+        rows = sample_rows(query_lens)
+        expected = run_torch(
+            q, k8, v8, indices, query_lens, prefix_lens, SCALE, (ks, vs), rows
+        )
+        ret["fp8 mean err"], ret["fp8 worst err"] = fp8_error(out[rows], expected)
+        if layout in CONSTANT_CASES:
+            ret["flydsl err"] = checkAllclose(
+                torch.ones_like(out, dtype=dtypes.fp32),
+                out.to(dtypes.fp32),
+                rtol=2e-2,
+                atol=2e-2,
+                msg=f"{msg}: out",
+            )
+    if case in FP8_PERF_CASES:
+        kb, vb = dequantize_fp8(k8, ks), dequantize_fp8(v8, vs)
+        _, ret["flydsl bf16 us"] = run_perftest(
+            qsa_sparse_prefill, q, kb, vb, indices, **kwargs, num_rotate_args=rotate
+        )
+        fn, triton_args, triton_kwargs = triton_fp8(
+            q, k8, v8, ks, vs, indices, query_lens, prefix_lens
+        )
+        triton_out, ret["triton fp8 us"] = run_perftest(
+            fn, *triton_args, **triton_kwargs, num_rotate_args=rotate
+        )
+        # Only the baseline: its error is reported, not checked.
+        ret["triton fp8 mean err"], ret["triton fp8 worst err"] = fp8_error(
+            triton_out[rows], expected
+        )
+        ret["fp8_query mean err"], ret["fp8_query worst err"] = fp8_query_error(
+            out, query, k8, ks, v8, vs, indices, query_lens, prefix_lens
+        )
+    assert bool(torch.isfinite(out).all()), f"{msg}: non-finite output"
+    assert not any(differing.values()), f"{msg}: differing elements {differing}"
+    if "fp8 mean err" in ret:
+        mean, worst = ret["fp8 mean err"], ret["fp8 worst err"]
+        assert (
+            mean < FP8_TOL[0] and worst < FP8_TOL[1]
+        ), f"{msg}: FP8 error mean {mean:.4f}, worst {worst:.4f}, bounds {FP8_TOL}"
+    if "flydsl err" in ret:
+        assert ret["flydsl err"] == 0, f"{msg}: mismatch {ret['flydsl err']}"
+    if "fp8_query mean err" in ret:
+        mean, worst = ret["fp8_query mean err"], ret["fp8_query worst err"]
+        assert mean < 0.05 and worst < 0.2, (
+            f"{msg}: error against the FP8-Q reference mean {mean:.4f}, "
+            f"worst {worst:.4f}"
+        )
+    if "merged rows past 2 GiB" in ret:
+        assert ret["merged rows past 2 GiB"], f"{msg}: no row past 2 GiB merged"
+    return ret
+
+
+@benchmark()
+def test_qsa_fp8_sink(case, heads):
+    """Every row selects an attention sink (token 0) over a flat tail whose 2047 keys
+    weigh 2**-12 of it each (a third of the mass) with similar values: the tail's FP8
+    probabilities must stay above the E4M3 underflow (the kernels place the row max at
+    P_BIAS, not 1). Within bounds of the reference: mean 1%, worst 3%."""
+    layout, _, scales = FP8_SINK_CASES[case]
+    query_lens, prefix_lens, kv_heads, selection, topk = CASES[layout]
+    rows, tokens = sum(query_lens), sum(query_lens) + sum(prefix_lens)
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    direction = torch.randn(HEAD_DIM, generator=generator)
+    direction = direction / direction.norm()
+    q = (16 * direction).expand(rows, heads, HEAD_DIM).to(dtypes.bf16).contiguous()
+    k = 0.1 * torch.randn(tokens, kv_heads, HEAD_DIM, generator=generator)
+    # Scores in log2 units: q . k * scale * log2(e) = 12 for the sink, ~0 for the tail.
+    k[0] = direction * (12 / (16 * SCALE * math.log2(math.e)))
+    v = torch.randn(HEAD_DIM, generator=generator).expand(tokens, kv_heads, HEAD_DIM)
+    v = v + 0.3 * torch.randn(tokens, kv_heads, HEAD_DIM, generator=generator)
+    (k8, ks), (v8, vs) = (quantize_fp8(x, scales == "token") for x in (k, v))
+    indices = make_indices(query_lens, prefix_lens, selection, generator, topk)
+    # Rows selecting topk complete blocks without block 0 swap their first one for it.
+    blocks = indices[:, : 4 * topk : 4] // 4
+    missing = ~(blocks == 0).any(1) & (indices[:, 4 * topk - 1] >= 0)
+    indices[missing, :4] = torch.arange(4, dtype=dtypes.i32)
+    out = qsa_sparse_prefill(
+        q,
+        k8,
+        v8,
+        indices,
+        query_lens=query_lens,
+        prefix_lens=prefix_lens,
+        softmax_scale=SCALE,
+        k_scale=ks,
+        v_scale=vs,
+    )
+    taken = check_routes(case, heads)
+    sampled = sample_rows(query_lens)
+    expected = run_torch(
+        q, k8, v8, indices, query_lens, prefix_lens, SCALE, (ks, vs), sampled
+    )
+    mean, worst = fp8_error(out[sampled], expected)
+    assert (
+        mean < 0.01 and worst < 0.03
+    ), f"{case} H{heads}: error mean {mean:.4f}, worst {worst:.4f}"
+    return {
+        "gfx": get_gfx_runtime(),
+        "rows": rows,
+        "scales": scales,
+        "routes": taken,
+        "mean err": mean,
+        "worst err": worst,
+    }
+
+
+@benchmark()
+def test_qsa_fp8_uniform(case, heads):
+    """K = 0 weighs every selected token the same, and power-of-two V scales per token
+    keep the scaled probabilities exact: the output is the selected tokens' mean V up to
+    rounding (rtol 0.01 and atol 2e-3, on 96 sample rows). The V scales of the first and
+    second requests reach the bounds of compute="fp8"'s per-token V scale clamp (2**56 to
+    2**60, 2**-60 to 2**-56). An eighth of the (row, head) Q vectors are zero, whose FP8
+    scale is 0, and an eighth tiny (amax about 2**-121, where 240 / amax overflows FP32),
+    which quantize as if their amax were Q_MIN."""
+    layout, _ = FP8_UNIFORM_CASES[case]
+    query_lens, prefix_lens, kv_heads, selection, topk = CASES[layout]
+    rows, tokens = sum(query_lens), sum(query_lens) + sum(prefix_lens)
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    q = torch.randn(rows, heads, HEAD_DIM, generator=generator, dtype=dtypes.bf16)
+    pick = torch.rand(rows, heads, generator=generator)
+    q[pick < 1 / 8] = 0
+    q[pick >= 7 / 8] *= 2.0**-123
+    k8 = torch.zeros(tokens, kv_heads, HEAD_DIM, dtype=FP8)
+    ks = torch.ones(tokens, kv_heads)
+    v = torch.randn(tokens, kv_heads, HEAD_DIM, generator=generator) * 60
+    v8 = v.clamp(-FP8_MAX, FP8_MAX).to(FP8)
+    exponent = torch.randint(-3, 2, (tokens, kv_heads), generator=generator)
+    lengths = [n + p for n, p in zip(query_lens, prefix_lens)]
+    shifts = torch.tensor((59, -57, 0) * len(lengths))[: len(lengths)]
+    exponent += shifts.repeat_interleave(torch.tensor(lengths))[:, None]
+    vs = torch.exp2(exponent.float())
+    indices = make_indices(query_lens, prefix_lens, selection, generator, topk)
+    out = qsa_sparse_prefill(
+        q,
+        k8,
+        v8,
+        indices,
+        query_lens=query_lens,
+        prefix_lens=prefix_lens,
+        softmax_scale=SCALE,
+        k_scale=ks,
+        v_scale=vs,
+    )
+    taken = check_routes(case, heads)
+    sampled = sample_rows(query_lens, 96)
+    err = checkAllclose(
+        out[sampled].to(dtypes.fp32),
+        run_torch(
+            q, k8, v8, indices, query_lens, prefix_lens, SCALE, (ks, vs), sampled
+        ),
+        rtol=0.01,
+        atol=2e-3,
+        msg=f"{case} H{heads}: out",
+    )
+    assert err == 0, f"{case} H{heads}: mismatch {err}"
+    return {"gfx": get_gfx_runtime(), "rows": rows, "routes": taken, "flydsl err": err}
+
+
+@benchmark()
+def test_qsa_fp8_query(case, heads):
+    """Against the reference on the FP8 Q the kernels compute with (fp8_query) the output
+    keeps only its FP8 probability error, also for sharp scores (Q x 8): fp8_query_error
+    mean below 5% and worst below 20%, on core/residual union tiles. Tiny Q under K scales
+    that restore its scores: Q x 2**-104 with K scales x 2**104 gives the bits of Q, and
+    Q x 2**-124 with K scales x 2**124 (amax below Q_MIN, S * k_scale past FP32's range)
+    stays within FP8_TOL of the reference on sample_rows."""
+    layout, _ = FP8_QUERY_CASES[case]
+    query_lens, prefix_lens = CASES[layout][:2]
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    q, k8, ks, v8, vs, indices = make_fp8_inputs(layout, heads, True, generator)
+    ret = {"gfx": get_gfx_runtime(), "rows": q.shape[0]}
+
+    def call(query, k_scale):
+        return qsa_sparse_prefill(
+            query,
+            k8,
+            v8,
+            indices,
+            query_lens=query_lens,
+            prefix_lens=prefix_lens,
+            softmax_scale=SCALE,
+            k_scale=k_scale,
+            v_scale=vs,
+        )
+
+    outs = {}
+    for gain in (1, 8):
+        outs[gain] = call((q.float() * gain).to(dtypes.bf16), ks)
+        ret["routes"] = check_routes(case, heads)
+        ret[f"Q x{gain} mean err"], ret[f"Q x{gain} worst err"] = fp8_query_error(
+            outs[gain], fp8_query(), k8, ks, v8, vs, indices, query_lens, prefix_lens
+        )
+    rows = sample_rows(query_lens)
+    expected = run_torch(
+        q, k8, v8, indices, query_lens, prefix_lens, SCALE, (ks, vs), rows
+    )
+    for exponent in (104, 124):
+        name = f"Q x2**-{exponent}"
+        tiny = call((q.float() * 2.0**-exponent).to(dtypes.bf16), ks * 2.0**exponent)
+        ret[f"{name} mean err"], ret[f"{name} worst err"] = fp8_error(
+            tiny[rows], expected
+        )
+        if exponent == 104:
+            ret[f"{name} differing"] = mismatched_bits(
+                tiny, outs[1], f"{case} H{heads} {name} vs Q: out"
+            )
+    for gain in (1, 8):
+        mean, worst = ret[f"Q x{gain} mean err"], ret[f"Q x{gain} worst err"]
+        assert (
+            mean < 0.05 and worst < 0.2
+        ), f"{case} H{heads} Q x{gain}: error mean {mean:.4f}, worst {worst:.4f}"
+    assert ret["Q x2**-104 differing"] == 0, f"{case} H{heads}: Q x 2**-104 differs"
+    mean, worst = ret["Q x2**-124 mean err"], ret["Q x2**-124 worst err"]
+    assert mean < FP8_TOL[0] and worst < FP8_TOL[1], (
+        f"{case} H{heads} Q x 2**-124: FP8 error mean {mean:.4f}, worst {worst:.4f}, "
+        f"bounds {FP8_TOL}"
+    )
+    return ret
+
+
+@benchmark()
+def test_qsa_fp8_graph(case, heads):
+    """FP8 graph capture. After an eager call at SCALE warms the layout on a stream that
+    first waits for the inputs' stream, graphs captured there at SCALE and at a softmax
+    scale no other case uses replay after Q, the K/V (moved to other pool pages), their
+    scales, the indices and the slot table are rewritten in place: each replay gives the
+    bits of the eager call on the new inputs and stays within FP8_TOL of the reference.
+    With a growth layout, its first call on the stream then grows the scratch arena,
+    which must keep the captured scratch, and the graphs replay again. An eager call at
+    yet another new scale adds no FlyDSL specialization."""
+    layout, _, scales, slotted, growth, (new_scale, eager_scale) = FP8_GRAPH_CASES[case]
+    query_lens, prefix_lens = CASES[layout][:2]
+    per_token = scales == "token"
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    sources = [make_fp8_inputs(layout, heads, per_token, generator) for _ in range(2)]
+    pool_rows = None
+
+    def place(q, k8, ks, v8, vs, indices):
+        """[Q, K, V, indices, k_scale, v_scale(, kv_slots)] of a call on these inputs:
+        packed, or through a pool of pool_rows rows (on new pages each time)."""
+        if not slotted:
+            return [q, k8, v8, indices, ks, vs]
+        pool_k, pool_v, slots = make_pool(
+            k8, v8, query_lens, prefix_lens, pool_rows, 1, generator
+        )
+        rows = pool_k.shape[0]
+        pool_scales = [pool_scale(s, slots, rows) for s in (ks, vs)]
+        return [q, pool_k, pool_v, indices, *pool_scales, slots]
+
+    def call(tensors, **kwargs):
+        q, k, v, indices, k_scale, v_scale, *slots = tensors
+        return qsa_sparse_prefill(
+            q,
+            k,
+            v,
+            indices,
+            query_lens=query_lens,
+            prefix_lens=prefix_lens,
+            kv_slots=slots[0] if slots else None,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            **kwargs,
+        )
+
+    live = [tensor.clone() for tensor in place(*sources[0])]
+    if slotted:
+        pool_rows = live[1].shape[0]
+    scales_captured = (SCALE, new_scale)
+    outs = [torch.empty_like(live[0]) for _ in scales_captured]
+    graphs = [torch.cuda.CUDAGraph() for _ in scales_captured]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call(live, out=outs[0], softmax_scale=SCALE)
+    taken = check_routes(case, heads)
+    with torch.cuda.stream(stream):
+        for graph, out, scale in zip(graphs, outs, scales_captured):
+            with torch.cuda.graph(graph, stream=stream):
+                call(live, out=out, softmax_scale=scale)
+
+    def replay(source, label):
+        for tensor, new in zip(live, place(*source), strict=True):
+            tensor.copy_(new)
+        # The graph's stream must see this stream's rewrites first.
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for graph, out in zip(graphs, outs):
+                out.fill_(float("nan"))
+                graph.replay()
+        stream.synchronize()
+        q, k8, ks, v8, vs, indices = source
+        sampled = sample_rows(query_lens)
+        differing, errors = [], []
+        for out, scale in zip(outs, scales_captured):
+            text = f"{case} H{heads} {label} at scale {scale:.4g}"
+            eager = call(live, softmax_scale=scale)
+            differing.append(mismatched_bits(eager, out, f"{text}: graph vs eager"))
+            expected = run_torch(
+                q, k8, v8, indices, query_lens, prefix_lens, scale, (ks, vs), sampled
+            )
+            errors.append(fp8_error(out[sampled], expected))
+        return differing, errors
+
+    results = [replay(sources[1], "replay")]
+    if growth is not None:
+        generation, scratch = scratch_arena(stream)
+        growth_lens, growth_prefix = CASES[growth][:2]
+        q, k8, ks, v8, vs, indices = make_fp8_inputs(
+            growth, heads, per_token, generator
+        )
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            qsa_sparse_prefill(
+                q,
+                k8,
+                v8,
+                indices,
+                query_lens=growth_lens,
+                prefix_lens=growth_prefix,
+                softmax_scale=SCALE,
+                k_scale=ks,
+                v_scale=vs,
+            )
+        stream.synchronize()
+        assert (
+            scratch_arena(stream)[0] > generation
+        ), f"{growth} did not grow the {case} arena"
+        # A freed buffer may still hold the right bytes, so check the allocator directly.
+        assert not any(map(released, scratch)), f"{growth} freed the captured scratch"
+    label = "replay after arena growth" if growth is not None else "replay"
+    results.append(replay(sources[0], label))
+    differing = [count for counts, _ in results for count in counts]
+    errors = [error for _, pairs in results for error in pairs]
+    assert not any(differing), f"{case} H{heads}: graph vs eager differ {differing}"
+    for mean, worst in errors:
+        assert (
+            mean < FP8_TOL[0] and worst < FP8_TOL[1]
+        ), f"{case} H{heads}: FP8 errors {errors}, bounds {FP8_TOL}"
+
+    before = flydsl_variants()
+    call(live, softmax_scale=eager_scale)
+    after = flydsl_variants()
+    assert after == before, (
+        f"{case} H{heads}: softmax_scale {eager_scale} took new FlyDSL "
+        f"specializations ({before} -> {after})"
+    )
+    return {
+        "gfx": get_gfx_runtime(),
+        "rows": live[0].shape[0],
+        "scales": scales,
+        "kv_slots": slotted,
+        "growth": growth,
+        "captured scales": f"{SCALE:.4g}, {new_scale:.4g}",
+        "routes": taken,
+        "differing elements": max(differing),
+        "worst err": max(worst for _, worst in errors),
+        "new specializations": None if before is None else after - before,
+    }
+
+
+@benchmark()
+def test_qsa_fp8_workspace(case, heads):
+    """Workspaces are cached per stream and layout, so their key must hold the K/V dtype,
+    the FP8 scale layout, the pool and the batch mode, and every call must bind its
+    tensors anew. One stream runs the layout with BF16 K/V, then FP8 K/V per tensor, per
+    token, per tensor with new scale tensors, per tensor through a pool, per token with
+    compute="bf16", per token with batch_invariant=True and per token again; each call
+    gives the bits of the same call on a new stream. A workspace keeps none of the tensors
+    of the call that built it alive (per token, and per tensor through a pool)."""
+    layout, _ = FP8_WORKSPACE_CASES[case]
+    query_lens, prefix_lens = CASES[layout][:2]
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    q, k, v, indices = make_inputs(layout, heads, generator)
+    (k8t, kst), (v8t, vst) = (quantize_fp8(x, False) for x in (k, v))
+    (k8, ks), (v8, vs) = (quantize_fp8(x, True) for x in (k, v))
+    pool_k, pool_v, slots = make_pool(
+        k8t, v8t, query_lens, prefix_lens, None, 1, generator
+    )
+    tensor = {"k_scale": kst, "v_scale": vst}
+    token = {"k_scale": ks, "v_scale": vs}
+    calls = (
+        ("BF16 K/V", (k, v), {}),
+        ("FP8 per tensor", (k8t, v8t), tensor),
+        ("FP8 per token", (k8, v8), token),
+        (
+            "FP8 per tensor, new scale tensors",
+            (k8t, v8t),
+            {"k_scale": kst * 2, "v_scale": vst / 2},
+        ),
+        ("FP8 per tensor, kv_slots", (pool_k, pool_v), {**tensor, "kv_slots": slots}),
+        ('FP8 per token, compute="bf16"', (k8, v8), {**token, "compute": "bf16"}),
+        (
+            "FP8 per token, batch_invariant",
+            (k8, v8),
+            {**token, "batch_invariant": True},
+        ),
+        ("FP8 per token again", (k8, v8), token),
+    )
+    kwargs = {
+        "query_lens": query_lens,
+        "prefix_lens": prefix_lens,
+        "softmax_scale": SCALE,
+    }
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    differing = {}
+    for label, kv, extra in calls:
+        with torch.cuda.stream(stream):
+            out = qsa_sparse_prefill(q, *kv, indices, **kwargs, **extra)
+        fresh = torch.cuda.Stream()
+        fresh.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(fresh):
+            expected = qsa_sparse_prefill(q, *kv, indices, **kwargs, **extra)
+        torch.cuda.synchronize()
+        differing[label] = mismatched_bits(
+            expected, out, f"{case} H{heads} {label} vs a new stream: out"
+        )
+    assert not any(
+        differing.values()
+    ), f"{case} H{heads}: calls differ from new streams {differing}"
+    alive = {}
+    for label, kv, extra in (calls[2], calls[4]):
+        built = {"q": q, "k": kv[0], "v": kv[1], **extra}
+        built = {name: x.clone() for name, x in built.items()}
+        built["out"] = torch.empty_like(q)
+        refs = {name: weakref.ref(x) for name, x in built.items()}
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            qsa_sparse_prefill(
+                built.pop("q"),
+                built.pop("k"),
+                built.pop("v"),
+                indices,
+                **kwargs,
+                **built,
+            )
+        torch.cuda.synchronize()
+        del built
+        gc.collect()
+        alive[label] = [name for name, ref in refs.items() if ref() is not None]
+    assert not any(
+        alive.values()
+    ), f"{case} H{heads}: workspaces keep caller tensors alive {alive}"
+    return {"gfx": get_gfx_runtime(), "rows": q.shape[0], "calls": len(calls)}
+
+
+# API.md section 1: qsa_sparse_prefill's parameters as (name, kind, default).
+ENTRY_PARAMETERS = (
+    *((name, inspect.Parameter.POSITIONAL_OR_KEYWORD) for name in "qkv"),
+    ("indices", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    ("query_lens", inspect.Parameter.KEYWORD_ONLY, None),
+    ("prefix_lens", inspect.Parameter.KEYWORD_ONLY, None),
+    ("softmax_scale", inspect.Parameter.KEYWORD_ONLY, None),
+    ("out", inspect.Parameter.KEYWORD_ONLY, None),
+    ("kv_slots", inspect.Parameter.KEYWORD_ONLY, None),
+    ("batch_invariant", inspect.Parameter.KEYWORD_ONLY, False),
+    ("k_scale", inspect.Parameter.KEYWORD_ONLY, None),
+    ("v_scale", inspect.Parameter.KEYWORD_ONLY, None),
+    ("compute", inspect.Parameter.KEYWORD_ONLY, "fp8"),
+)
+
+
+@benchmark()
+def test_qsa_fp8_input_errors(case, heads):
+    """Malformed FP8 calls raise ValueError before any launch (no FlyDSL specialization
+    is added), each differing from a valid call in one input, and Q passed again as K
+    with FP8 V; the entry's parameters are API.md's: names, order, keyword-only and
+    defaults."""
+    layout, _ = FP8_ERROR_CASES[case]
+    query_lens, prefix_lens = CASES[layout][:2]
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    q, k8, ks, v8, vs, indices = make_fp8_inputs(layout, heads, True, generator)
+    kb, vb = dequantize_fp8(k8, ks), dequantize_fp8(v8, vs)
+    pool_k, pool_v, slots = make_pool(
+        k8, v8, query_lens, prefix_lens, None, 1, generator
+    )
+    one = torch.ones(1)
+    scales = {"k_scale": ks, "v_scale": vs}
+    buffer = torch.zeros(q.numel(), dtype=dtypes.bf16)
+    alias = buffer.view(dtypes.fp32)[: ks.numel()].view(ks.shape)
+    e4m3fn = [x.view(torch.uint8).view(torch.float8_e4m3fn) for x in (k8, v8)]
+    records = torch.stack([x.view(torch.uint8) for x in (k8, v8)], 1).view(FP8)
+    interleaved = (records[:, 0], records[:, 1])
+    bad = {
+        "BF16 K/V with scales": ((kb, vb), {"k_scale": one, "v_scale": one}),
+        "FP8 K/V without scales": ((k8, v8), {}),
+        "a float k_scale": ((k8, v8), {**scales, "k_scale": 1.0}),
+        "a BF16 k_scale": ((k8, v8), {**scales, "k_scale": ks.to(dtypes.bf16)}),
+        "a [N - 1, HK] k_scale": ((k8, v8), {**scales, "k_scale": ks[:-1]}),
+        "a [N, 2 HK] k_scale": ((k8, v8), {**scales, "k_scale": ks.repeat(1, 2)}),
+        "a non-contiguous k_scale": (
+            (k8, v8),
+            {**scales, "k_scale": ks.repeat(1, 2)[:, :1]},
+        ),
+        "a host k_scale": ((k8, v8), {**scales, "k_scale": ks.cpu()}),
+        "per tensor k_scale, per token v_scale": ((k8, v8), {**scales, "k_scale": one}),
+        "[N, HK] scales of a [P, HK] pool": (
+            (pool_k, pool_v),
+            {**scales, "kv_slots": slots},
+        ),
+        'compute="fp16"': ((k8, v8), {**scales, "compute": "fp16"}),
+        "FP8 K, BF16 V": ((k8, vb), scales),
+        "float8_e4m3fn K/V": (e4m3fn, scales),
+        "interleaved K|V rows": (interleaved, scales),
+        'interleaved K|V rows, compute="bf16"': (
+            interleaved,
+            {**scales, "compute": "bf16"},
+        ),
+        "out overlapping k_scale": (
+            (k8, v8),
+            {**scales, "k_scale": alias, "out": buffer.view(q.shape)},
+        ),
+        "softmax_scale 1e-46": ((k8, v8), {**scales, "softmax_scale": 1e-46}),
+    }
+    kwargs = {"query_lens": query_lens, "prefix_lens": prefix_lens}
+    # The valid call: every rejected one differs from it in one input.
+    qsa_sparse_prefill(q, k8, v8, indices, **kwargs, **scales)
+    before = flydsl_variants()
+    accepted = []
+    for label, (kv, extra) in bad.items():
+        try:
+            qsa_sparse_prefill(q, *kv, indices, **{**kwargs, **extra})
+            accepted.append(label)
+        except ValueError as error:
+            # The interleaved rows break the strided FP8 rule and no other.
+            if label.startswith("interleaved"):
+                assert str(error) == "Strided K/V rows must be BF16", (label, error)
+    # Q passed again as K (one BF16 tensor) with FP8 V: K must be FP8 as well.
+    alias = q[:4].clone()
+    try:
+        qsa_sparse_prefill(
+            alias,
+            alias,
+            torch.zeros_like(alias).to(FP8),
+            make_indices((4,), (0,), "random", generator, (indices.shape[1] - 3) // 4),
+            query_lens=(4,),
+            prefix_lens=(0,),
+            k_scale=one,
+            v_scale=one,
+        )
+        accepted.append("Q as BF16 K with FP8 V")
+    except ValueError:
+        pass
+    after = flydsl_variants()
+    parameters = tuple(
+        (
+            (p.name, p.kind)
+            if p.default is inspect.Parameter.empty
+            else (p.name, p.kind, p.default)
+        )
+        for p in inspect.signature(qsa_sparse_prefill).parameters.values()
+    )
+    assert not accepted, f"{case} H{heads}: accepted {accepted}"
+    assert after == before, (
+        f"{case} H{heads}: rejected calls took FlyDSL specializations "
+        f"({before} -> {after})"
+    )
+    assert parameters == ENTRY_PARAMETERS, (
+        f"qsa_sparse_prefill's parameters {parameters} are not API.md's "
+        f"{ENTRY_PARAMETERS}"
+    )
+    return {
+        "gfx": get_gfx_runtime(),
+        "rejected": len(bad),
+        "parameters": len(parameters),
+    }
+
+
+@benchmark()
+def test_qsa_fp8_batch_invariance(case, heads):
+    """With batch_invariant=True every request alone gives the bits it gives batched
+    with the others (as test_qsa_batch_invariance), FP8 K/V with per token scales: union
+    planning and tile rows per request, no K3 routing by the others and no FP8 split of
+    the union tasks (by default the first two requests alone split their key ranges). The
+    batch is within FP8_TOL of the reference."""
+    _, requests = FP8_BATCH_CASES[case]
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    parts = []
+    for rows, prefix, selection in requests:
+        q = torch.randn(rows, heads, HEAD_DIM, generator=generator, dtype=dtypes.bf16)
+        k8, ks = make_fp8_kv(rows + prefix, 1, True, generator)
+        v8, vs = make_fp8_kv(rows + prefix, 1, True, generator)
+        indices = make_indices((rows,), (prefix,), selection, generator, 512)
+        parts.append((q, k8, v8, indices, ks, vs))
+    query_lens = tuple(rows for rows, _, _ in requests)
+    prefix_lens = tuple(prefix for _, prefix, _ in requests)
+    q, k8, v8, indices, ks, vs = (torch.cat(tensors) for tensors in zip(*parts))
+    kwargs = {"softmax_scale": SCALE, "batch_invariant": True}
+    batched = qsa_sparse_prefill(
+        q,
+        k8,
+        v8,
+        indices,
+        query_lens=query_lens,
+        prefix_lens=prefix_lens,
+        k_scale=ks,
+        v_scale=vs,
+        **kwargs,
+    )
+    taken = routes()
+    sampled = sample_rows(query_lens)
+    mean, worst = fp8_error(
+        batched[sampled],
+        run_torch(
+            q, k8, v8, indices, query_lens, prefix_lens, SCALE, (ks, vs), sampled
+        ),
+    )
+    differing, first, alone = [], 0, None
+    for (*tensors, k_scale, v_scale), (rows, prefix, _) in zip(parts, requests):
+        out = qsa_sparse_prefill(
+            *tensors,
+            query_lens=(rows,),
+            prefix_lens=(prefix,),
+            k_scale=k_scale,
+            v_scale=v_scale,
+            **kwargs,
+        )
+        if alone is None:
+            # The first request alone takes the paths the batch must not change.
+            alone = check_routes(case, heads)
+        differing.append(
+            mismatched_bits(
+                out,
+                batched[first : first + rows],
+                f"{case} H{heads} request ({rows}, {prefix}) alone vs batched: out",
+            )
+        )
+        first += rows
+    assert taken["union"] and taken["direct"], (
+        f"{case} H{heads}: the batch took {taken}; it must mix union tiles and "
+        "direct rows"
+    )
+    assert bool(torch.isfinite(batched).all()), f"{case} H{heads}: non-finite output"
+    assert (
+        mean < FP8_TOL[0] and worst < FP8_TOL[1]
+    ), f"{case} H{heads}: FP8 error mean {mean:.4f}, worst {worst:.4f}"
+    assert not any(differing), (
+        f"{case} H{heads}: requests alone differ from the batch in {differing} "
+        "elements"
+    )
+    return {
+        "gfx": get_gfx_runtime(),
+        "rows": q.shape[0],
+        "requests": len(requests),
+        "batch routes": taken,
+        "first request alone": alone,
+        "mean err": mean,
+        "worst err": worst,
+        "differing elements": max(differing),
+    }
+
+
+@benchmark()
+def test_qsa_fp8_off_gfx942(case, heads):
+    """Off gfx942 every FP8 call raises the FP8 rule, with compute="fp8" and "bf16" and
+    per-token and per-tensor scales, before any launch (no FlyDSL specialization is
+    added)."""
+    layout, _ = FP8_OFF_GFX942_CASES[case]
+    query_lens, prefix_lens = CASES[layout][:2]
+    generator = torch.Generator(device="cuda").manual_seed(fp8_seed(case, heads))
+    q, k8, ks, v8, vs, indices = make_fp8_inputs(layout, heads, True, generator)
+    one = torch.ones(1)
+    before = flydsl_variants()
+    messages = []
+    for compute in ("fp8", "bf16"):
+        for k_scale, v_scale in ((ks, vs), (one, one)):
+            try:
+                qsa_sparse_prefill(
+                    q,
+                    k8,
+                    v8,
+                    indices,
+                    query_lens=query_lens,
+                    prefix_lens=prefix_lens,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    compute=compute,
+                )
+                messages.append("")
+            except ValueError as error:
+                messages.append(str(error))
+    after = flydsl_variants()
+    expected = "FP8 K/V are supported on gfx942 only"
+    assert all(m == expected for m in messages), f"{case} H{heads}: {messages}"
+    assert after == before, (
+        f"{case} H{heads}: rejected calls took FlyDSL specializations "
+        f"({before} -> {after})"
+    )
+    return {"gfx": get_gfx_runtime(), "calls": len(messages), "rejected": True}
+
+
 def kv_bytes(case):
     """K/V bytes a case allocates, pools included (graph and batch invariance cases
-    stay small)."""
+    stay small). FP8 K/V count twice their bytes: the FP8 pack holds another copy; FP8
+    cases add three times their Q bytes (Q, out, the FP8 Q and run_perftest's outputs:
+    FP8_LARGE_Q_CASES pass 2 GiB)."""
+    if case in MAX_STRIDE_CASES:
+        return 2 * MAX_STRIDE_CASES[case][0] * KV_STRIDE_LIMIT * 2
+    if case in ROUTE_CASES:
+        case = ROUTE_CASES[case][0]
     if case in SPAN_LIMIT_CASES:
         tokens, slotted = SPAN_LIMIT_CASES[case]
         return tokens * (4 if slotted else HEAD_DIM * 2)
-    layout, pool_rows, _ = SLOT_CASES.get(case, (case, None, None))
+    if case in STRIDE_REJECT_CASES:
+        tokens, _, k_strides, v_strides, *_ = STRIDE_REJECT_CASES[case]
+        return tokens * (k_strides[0] + v_strides[0]) * 2
+    if case in PAGED_CASES:
+        layout, page, pitch = PAGED_CASES[case]
+        query_lens, prefix_lens, hk = CASES[layout][:3]
+        pages = 2 * sum(-(-(n + p) // page) for n, p in zip(query_lens, prefix_lens))
+        return (pages + 1) * pitch * 2 * hk * HEAD_DIM * 2
+    group = 0
+    if case in FP8_CASES:
+        layout, group, *_, pool = FP8_CASES[case]
+        pool_rows = None if pool is None else pool[0]
+    elif case in STRIDE_CASES:
+        layout, _, pool_rows, _ = STRIDE_CASES[case]
+    else:
+        layout, pool_rows, _ = SLOT_CASES.get(case, (case, None, None))
     if layout not in CASES:
         return 0
     query_lens, prefix_lens, hk = CASES[layout][:3]
     rows = max(pool_rows or 0, sum(query_lens) + sum(prefix_lens))
-    return 2 * rows * hk * HEAD_DIM * 2
+    q_bytes = sum(query_lens) * group * hk * HEAD_DIM * 2
+    return 2 * rows * hk * HEAD_DIM * 2 + 3 * q_bytes
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "qsa_sparse_prefill unsupported on %s; skipping", get_gfx()
-        )
+    gfx = get_gfx_runtime()
+    if gfx not in SUPPORTED_GFX:
+        aiter.logger.warning("qsa_sparse_prefill unsupported on %s; skipping", gfx)
         return
 
+    fp8_suites = (
+        ("fp8", list(FP8_CASES), test_qsa_fp8),
+        ("fp8 attention sink", list(FP8_SINK_CASES), test_qsa_fp8_sink),
+        ("fp8 uniform", list(FP8_UNIFORM_CASES), test_qsa_fp8_uniform),
+        ("fp8 query reference", list(FP8_QUERY_CASES), test_qsa_fp8_query),
+        ("fp8 graph", list(FP8_GRAPH_CASES), test_qsa_fp8_graph),
+        ("fp8 workspace", list(FP8_WORKSPACE_CASES), test_qsa_fp8_workspace),
+        ("fp8 input errors", list(FP8_ERROR_CASES), test_qsa_fp8_input_errors),
+        ("fp8 batch invariance", list(FP8_BATCH_CASES), test_qsa_fp8_batch_invariance),
+    )
+    if gfx != "gfx942":
+        # The FP8 kernels are gfx942's (E4M3FNUZ).
+        fp8_suites = (
+            ("fp8 off gfx942", list(FP8_OFF_GFX942_CASES), test_qsa_fp8_off_gfx942),
+        )
     suites = (
         (
             "functional",
-            [*FUNCTIONAL_CASES, *CONSTANT_CASES, "mixed_union_raw"],
+            [
+                *FUNCTIONAL_CASES,
+                *CONSTANT_CASES,
+                "mixed_union_raw",
+                *STRIDE_LAYOUTS,
+                *UNION_CASES,
+            ],
             test_qsa_sparse_attention,
         ),
+        ("route", list(ROUTE_CASES), test_qsa_route),
         ("graph", list(GRAPH_CASES), test_qsa_graph_replay),
         ("kv_slots", list(SLOT_CASES), test_qsa_kv_slots),
+        ("paged", list(PAGED_CASES), test_qsa_paged_kv),
+        ("strided", list(STRIDE_CASES), test_qsa_strided_kv),
         ("span limit", list(SPAN_LIMIT_CASES), test_qsa_span_limit),
+        ("stride rejected", list(STRIDE_REJECT_CASES), test_qsa_stride_rejected),
+        ("max stride", list(MAX_STRIDE_CASES), test_qsa_max_stride),
         ("performance", list(PERF_CASES), test_qsa_sparse_attention),
         ("new-scale graph", list(SCALE_CASES), test_qsa_graph_new_scale),
         ("batch invariance", list(BATCH_CASES), test_qsa_batch_invariance),
+        *fp8_suites,
     )
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -1255,11 +3353,18 @@ def main():
         case
         for case in (
             *CASES,
+            *ROUTE_CASES,
             *GRAPH_CASES,
             *SLOT_CASES,
+            *PAGED_CASES,
+            *STRIDE_CASES,
             *SPAN_LIMIT_CASES,
+            *STRIDE_REJECT_CASES,
+            *MAX_STRIDE_CASES,
             *SCALE_CASES,
             *BATCH_CASES,
+            *FP8_LAYOUT_CASES,
+            *FP8_BATCH_CASES,
         )
         if case in runnable
     ]
@@ -1270,8 +3375,9 @@ def main():
         nargs="*",
         choices=all_cases,
         default=all_cases,
-        help="input layouts to run (functional, graph, kv_slots, span limit, "
-        "performance, new-scale graph and batch invariance cases)",
+        help="input layouts to run (functional, route, graph, kv_slots, paged, "
+        "strided, span limit, stride rejection, max stride, performance, new-scale "
+        "graph, batch invariance and FP8 cases)",
     )
     parser.add_argument(
         "-g",
@@ -1284,7 +3390,15 @@ def main():
     )
     args = parser.parse_args()
 
-    layouts = {**GRAPH_CASES, **SLOT_CASES, **SCALE_CASES}
+    layouts = {
+        **ROUTE_CASES,
+        **GRAPH_CASES,
+        **SLOT_CASES,
+        **PAGED_CASES,
+        **STRIDE_CASES,
+        **SCALE_CASES,
+        **FP8_LAYOUT_CASES,
+    }
     for suite, cases, test in suites:
         df = []
         selected = [case for case in args.case if case in cases]

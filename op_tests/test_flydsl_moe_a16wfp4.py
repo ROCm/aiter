@@ -36,6 +36,7 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     fused_moe,
+    fused_moe_2stages,
     fused_topk,
     moe_sorting,
     swiglu,
@@ -587,6 +588,54 @@ def test_stage2_lds_variants_have_distinct_cache_keys():
     assert keys[0] and keys[1] and keys[0].isdisjoint(keys[1])
 
 
+@pytest.mark.parametrize(
+    "arch,epilog,shared_tile_n,reuse",
+    [
+        ("gfx942", "atomic", None, True),
+        ("gfx942", "reduce", None, False),
+        ("gfx942", "atomic", 256, False),
+        ("gfx950", "atomic", None, False),
+    ],
+)
+def test_stage2_reuse_lds_default(arch, epilog, shared_tile_n, reuse):
+    # reuse_lds=None must trace to the kernel of an explicit reuse_lds=True on gfx942
+    # fp4 atomic, and to that of reuse_lds=False elsewhere. The cache key covers the
+    # kernel name and its LDS allocation; nothing is compiled or run.
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.aot.flydsl.replay import identified_kernels
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import compile_gemm2_a16w4_port
+
+    shared_args = () if shared_tile_n is None else (0, 0, 0)
+
+    def kernels(reuse_lds):
+        launcher = compile_gemm2_a16w4_port(
+            BM=32,
+            NE=384,
+            N_OUT=5120,
+            D_INTER=384,
+            TILE_N=256,
+            TILE_K=128,
+            rocm_arch=arch,
+            epilog=epilog,
+            topk=6,
+            reuse_lds=reuse_lds,
+            shared_tile_n=shared_tile_n,
+        )
+        with identified_kernels() as launched:
+            launcher(
+                *(0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0),
+                *shared_args,
+                torch.cuda.current_stream(),
+            )
+        return launched
+
+    with dry_run(arch, 304 if arch == "gfx942" else 256):
+        default = kernels(None)
+        assert default and default == kernels(reuse)
+        if reuse:
+            assert default.isdisjoint(kernels(False))
+
+
 def _cos_diff(x, y):
     x, y = x.double(), y.double()
     denom = (x * x + y * y).sum()
@@ -942,6 +991,192 @@ def test_flydsl_a16wfp4_situv2_e2e(
     assert ld < 1e-2, f"a16w4 SiTUv2 cos/logits_diff too large: {ld:.3e}"
 
 
+def _layout_case(gate_up, E=16, token=1, model_dim=3584, inter_dim=384, topk=16):
+    """Small a16w4 SiTUv2 problem, with w1 in the requested preshuffle."""
+    dtype = dtypes.bf16
+    torch.manual_seed(0)
+    inp = torch.randn((token, model_dim), dtype=dtype, device="cuda")
+    w1 = torch.randn((E, inter_dim * 2, model_dim), dtype=dtype, device="cuda")
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=dtype, device="cuda")
+    score = torch.randn((token, E), dtype=dtype, device="cuda")
+    topk_weights, topk_ids = fused_topk(inp, score, topk, True)
+
+    tq = aiter.get_torch_quant(QuantType.per_1x32)
+    w1_qt, w1_scale = tq(w1, quant_dtype=dtypes.fp4x2)
+    w2_qt, w2_scale = tq(w2, quant_dtype=dtypes.fp4x2)
+    w1_qt = w1_qt.view(E, inter_dim * 2, model_dim // 2)
+    w2_qt = w2_qt.view(E, model_dim, inter_dim // 2)
+    return {
+        "inp": inp,
+        "token": token,
+        "topk": topk,
+        "inter_dim": inter_dim,
+        "dtype": dtype,
+        "topk_weights": topk_weights,
+        "topk_ids": topk_ids,
+        "w1_qt": w1_qt,
+        "w2_qt": w2_qt,
+        "w1_scale_e": w1_scale.view(E, inter_dim * 2, model_dim // 32),
+        "w2_scale_e": w2_scale.view(E, model_dim, inter_dim // 32),
+        "w1": shuffle_weight_a16w4(w1_qt, 16, gate_up),
+        "w2": shuffle_weight_a16w4(w2_qt, 16, False),
+        "w1_scale": shuffle_scale_a16w4(w1_scale, E, gate_up),
+        "w2_scale": shuffle_scale_a16w4(w2_scale, E, False),
+    }
+
+
+def _call_fused(case, gate_mode):
+    return fused_moe(
+        case["inp"],
+        case["w1"],
+        case["w2"],
+        case["topk_weights"],
+        case["topk_ids"],
+        w1_scale=case["w1_scale"],
+        w2_scale=case["w2_scale"],
+        quant_type=QuantType.per_1x32,
+        # SiTUv2's activation dtype follows AITER_SITUV2_A8W4 / AITER_SITUV2_A4W4.
+        # Pin bf16 so these tests reach the A16W4 guard in any environment.
+        quant_dtype_a=dtypes.bf16,
+        activation=ActivationType.Situv2,
+        doweight_stage1=False,
+        gate_mode=gate_mode,
+        beta=4.0,
+        linear_beta=25.0,
+    )
+
+
+@_SKIP
+def test_a16w4_situv2_rejects_interleave_gate_mode():
+    """The port ignores gate_mode, so INTERLEAVE contradicts the GGUU it reads.
+
+    The w1 here is GGUU and would compute correctly; the call is rejected because
+    gate_mode asks for a layout the port does not read, and the message says so.
+    """
+    case = _layout_case(gate_up=False)
+    assert case["w1"].gate_up_interleave is False
+    with pytest.raises(NotImplementedError, match="pass gate_mode=SEPARATED"):
+        _call_fused(case, GateMode.INTERLEAVE.value)
+
+
+@_SKIP
+def test_a16w4_situv2_rejects_tagged_gugu_w1():
+    """shuffle_weight_a16w4(..., True) tags GUGU; SEPARATED does not make it readable."""
+    case = _layout_case(gate_up=True)
+    assert case["w1"].gate_up_interleave is True
+    with pytest.raises(NotImplementedError, match="w1 is tagged gate_up_interleave"):
+        _call_fused(case, GateMode.SEPARATED.value)
+
+
+@_SKIP
+def test_a16w4_situv2_rejects_tagged_gugu_w1_scale():
+    """A GGUU w1 with a w1_scale from shuffle_scale_a16w4(..., True) is rejected."""
+    case = _layout_case(gate_up=False)
+    scale = case["w1_scale_e"]
+    case["w1_scale"] = shuffle_scale_a16w4(
+        scale.reshape(-1, scale.shape[-1]), scale.shape[0], True
+    )
+    assert case["w1_scale"].gate_up_interleave is True
+    with pytest.raises(
+        NotImplementedError, match="w1_scale is tagged gate_up_interleave"
+    ):
+        _call_fused(case, GateMode.SEPARATED.value)
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    "gate_up, gate_mode",
+    [
+        (False, GateMode.INTERLEAVE.value),
+        (True, GateMode.SEPARATED.value),
+    ],
+    ids=["gguu_bytes_interleave_mode", "tagged_gugu_separated_mode"],
+)
+def test_a16w4_situv2_2stages_rejects_unsupported_layout(gate_up, gate_mode):
+    """fused_moe_2stages called directly raises on its own, without fused_moe.
+
+    fused_moe rejects these layouts earlier, so the tests above never reach the
+    check in fused_moe_2stages. The check runs before routing metadata is read,
+    so the sorted_* arguments can be empty.
+    """
+    case = _layout_case(gate_up=gate_up)
+    moe_out = torch.empty(
+        (case["token"], case["w2"].shape[1]), dtype=case["dtype"], device="cuda"
+    )
+    with pytest.raises(NotImplementedError, match="gate/up-interleaved"):
+        fused_moe_2stages(
+            case["inp"],
+            case["w1"],
+            case["w2"],
+            case["topk"],
+            None,
+            None,
+            None,
+            None,
+            moe_out,
+            True,
+            32,
+            activation=ActivationType.Situv2,
+            quant_type=QuantType.per_1x32,
+            doweight_stage1=False,
+            q_dtype_a=dtypes.bf16,
+            q_dtype_w=dtypes.fp4x2,
+            w1_scale=case["w1_scale"],
+            w2_scale=case["w2_scale"],
+            gate_mode=gate_mode,
+            beta=4.0,
+            linear_beta=25.0,
+        )
+
+
+@_SKIP
+def test_a16w4_situv2_untagged_gugu_runs_and_disagrees():
+    """Dropping the tags hides GUGU bytes. The port then runs and the output is wrong.
+
+    Layout errors are not detectable from the bytes, which is why callers have
+    to keep the tags. logits_diff > 0.5 is the observed near-orthogonal result.
+    """
+    case = _layout_case(gate_up=True)
+    w1 = case["w1"].detach().clone()
+    w1.is_shuffled = True
+    assert getattr(w1, "gate_up_interleave", None) is None
+    case["w1"] = w1
+    case["w1_scale"] = case["w1_scale"].detach().clone()
+    assert getattr(case["w1_scale"], "gate_up_interleave", None) is None
+
+    ref_dtype = case["dtype"]
+    o1 = torch_moe_stage1(
+        case["inp"].to(ref_dtype),
+        case["w1_qt"].view(dtypes.fp4x2),
+        case["w2_qt"].view(dtypes.fp4x2),
+        case["topk_weights"],
+        case["topk_ids"],
+        dtype=ref_dtype,
+        activation=ActivationType.Situv2,
+        quant_type=QuantType.per_1x32,
+        a1_scale=None,
+        w1_scale=case["w1_scale_e"],
+        doweight=False,
+        situ_beta=4.0,
+        situ_linear_beta=25.0,
+    )
+    ref = torch_moe_stage2(
+        o1.view(case["token"], case["topk"], case["inter_dim"]),
+        case["w1_qt"].view(dtypes.fp4x2),
+        case["w2_qt"].view(dtypes.fp4x2),
+        case["topk_weights"],
+        case["topk_ids"],
+        dtype=ref_dtype,
+        quant_type=QuantType.per_1x32,
+        w2_scale=case["w2_scale_e"],
+        a2_scale=None,
+        doweight=True,
+    )
+    out = _call_fused(case, GateMode.SEPARATED.value)
+    ld = _cos_diff(ref.float(), out.float())
+    assert ld > 0.5, f"untagged GUGU was not detected by the score: {ld:.3e}"
+
+
 def _stage1_reference(hidden, weight, expert_ids, limit, activation_bf16):
     projected = torch.empty(
         (hidden.shape[0], expert_ids.shape[1], weight.shape[1]),
@@ -1240,7 +1475,7 @@ def test_stage1_prefetch_is_bitwise(token, tile_m, tile_n, tile_k, k_wave, prefe
     assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
 
 
-def _pack_mxfp4_reference(weight):
+def _pack_mxfp4_reference(weight, gate_up=False):
     experts, rows, columns = weight.shape
     packed, scales = _quantize_mxfp4_by_expert(weight)
     packed = packed.view(experts, rows, columns // 2)
@@ -1254,8 +1489,8 @@ def _pack_mxfp4_reference(weight):
             ).reshape(rows, columns)
         )
     return (
-        shuffle_weight_a16w4(packed, 16, False),
-        shuffle_scale_a16w4(scales.flatten(0, 1), experts, False),
+        shuffle_weight_a16w4(packed, 16, gate_up),
+        shuffle_scale_a16w4(scales.flatten(0, 1), experts, gate_up),
         dequantized,
     )
 
@@ -1273,6 +1508,126 @@ def _moe_reference(hidden, weight1, weight2, routing_ids, routing_weights, round
             intermediate[token_ids, slots].float() @ weight2[expert].float().T
         ) * routing_weights[token_ids, slots, None]
     return contributions.sum(dim=1).to(hidden.dtype)
+
+
+@_SKIP
+def test_moe_experts_past_4gib_of_weights():
+    """Experts past 4 GiB of w1/w2 (Kimi-K3.1 TP1: 9.9 GB w1, 4.9 GB w2) read their own
+    weights. Only the routed tail experts carry data; the preshuffles are expert-major.
+    """
+    token, model_dim, inter_dim, experts, topk, tail = 64, 3584, 3072, 896, 8, 16
+    assert experts * model_dim * inter_dim // 2 > 2**32  # w2, so w1 too
+    torch.manual_seed(29)
+    hidden = torch.randn((token, model_dim), dtype=dtypes.bf16, device="cuda")
+    weight1 = torch.randn(
+        (tail, 2 * inter_dim, model_dim), dtype=dtypes.bf16, device="cuda"
+    )
+    weight2 = torch.randn(
+        (tail, model_dim, inter_dim), dtype=dtypes.bf16, device="cuda"
+    )
+    packed1, scales1, reference1 = _pack_mxfp4_reference(weight1)
+    packed2, scales2, reference2 = _pack_mxfp4_reference(weight2)
+
+    def at_tail(tensor, *shape):
+        rows = tensor.view(torch.uint8).reshape(tail, -1)
+        full = torch.zeros((experts, rows.shape[1]), dtype=torch.uint8, device="cuda")
+        full[-tail:] = rows
+        return full.view(*shape)
+
+    local_ids = torch.stack(
+        [torch.randperm(tail, device="cuda")[:topk] for _ in range(token)]
+    ).to(torch.int32)
+    routing_weights = torch.rand((token, topk), device="cuda")
+    routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
+    actual = flydsl_a16w4_moe(
+        hidden_states=hidden,
+        w1=at_tail(packed1, experts, 2 * inter_dim, model_dim // 2),
+        w2=at_tail(packed2, experts, model_dim, inter_dim // 2),
+        w1_scale=at_tail(scales1, experts * 2 * inter_dim, model_dim // 32),
+        w2_scale=at_tail(scales2, experts * model_dim, inter_dim // 32),
+        topk_ids=local_ids + (experts - tail),
+        topk_weights=routing_weights,
+        swiglu_limit=10.0,
+    )
+    reference = _moe_reference(
+        hidden, reference1, reference2, local_ids, routing_weights, False
+    )
+    _check_moe_output(reference.float(), actual, "a16w4 experts past 4 GiB")
+
+
+@_SKIP
+def test_stage1_guinterleave_experts_past_4gib_of_weights():
+    """GUGU stage 1 with W1 past 4 GiB: W1 is indexed per expert, its scales globally."""
+    token, model_dim, inter_dim, experts, topk, tail, block_m = (
+        64,
+        3584,
+        3072,
+        896,
+        8,
+        16,
+        32,
+    )
+    assert experts * 2 * inter_dim * model_dim // 2 > 2**32
+    torch.manual_seed(37)
+    hidden = torch.randn((token, model_dim), dtype=dtypes.bf16, device="cuda")
+    weight = torch.randn(
+        (tail, 2 * inter_dim, model_dim), dtype=dtypes.bf16, device="cuda"
+    )
+    packed, scales, reference_weight = _pack_mxfp4_reference(weight, gate_up=True)
+
+    def at_tail(tensor):
+        rows = tensor.view(torch.uint8).reshape(tail, -1)
+        full = torch.zeros((experts, rows.shape[1]), dtype=torch.uint8, device="cuda")
+        full[-tail:] = rows
+        return full
+
+    local_ids = torch.stack(
+        [torch.randperm(tail, device="cuda")[:topk] for _ in range(token)]
+    ).to(torch.int32)
+    routing_weights = torch.full((token, topk), 1.0 / topk, device="cuda")
+    sorted_ids, _, sorted_experts, cumsum, _ = moe_sorting(
+        local_ids + (experts - tail),
+        routing_weights,
+        experts,
+        model_dim,
+        dtypes.bf16,
+        block_m,
+    )
+    output = torch.empty(
+        (sorted_experts.numel() * block_m, inter_dim),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    flydsl_a16w4_gemm1(
+        a_bf16=hidden,
+        w1_u8=at_tail(packed),
+        w1_scale_u8=at_tail(scales),
+        sorted_expert_ids=sorted_experts,
+        cumsum_tensor=cumsum,
+        m_indices=sorted_ids,
+        inter_sorted_bf16=output,
+        n_tokens=token,
+        NE=experts,
+        D_HIDDEN=model_dim,
+        D_INTER=inter_dim,
+        topk=topk,
+        tile_m=block_m,
+        tile_n=128,
+        tile_k=256,
+        act="silu_clamped",
+        swiglu_limit=10.0,
+        w_layout="guinterleave",
+    )
+    torch.cuda.synchronize()
+    packed_ids = sorted_ids[: int(cumsum[0])].long()
+    token_ids, slots = packed_ids & 0x00FFFFFF, packed_ids >> 24
+    valid = token_ids < token
+    reference = _stage1_reference(hidden, reference_weight, local_ids, 10.0, False)
+    _check_moe_output(
+        reference[token_ids[valid], slots[valid]].float(),
+        output[: int(cumsum[0])][valid],
+        "a16w4 guinterleave stage 1 past 4 GiB",
+    )
 
 
 @benchmark()
