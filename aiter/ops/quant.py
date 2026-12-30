@@ -1072,8 +1072,12 @@ def per_tensor_quant_hip(
     num_rows: torch.Tensor | None = None,
     num_rows_factor=1,
 ):
-    if num_rows is not None:
-        raise NotImplementedError("num_rows is not supported for per_tensor_quant_hip")
+    # A static scale is applied to each row on its own, so rows past num_rows
+    # cannot change the valid ones. A dynamic scale would be their max.
+    if num_rows is not None and scale is None:
+        raise NotImplementedError(
+            "num_rows is not supported for per_tensor_quant_hip with a dynamic scale"
+        )
     y = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
     if quant_dtype in [dtypes.fp8, dtypes.i8]:
         if scale is None:
@@ -1147,7 +1151,11 @@ def moe_smooth_per_token_scaled_quant(
     cu_num = get_cu_num()
     is_moe_stage1 = input.numel() != out.numel()
     M = input.shape[0]
+    # The kernels read packed scales, ids and hash, and ignore strides.
+    smooth_scale = smooth_scale.contiguous()
     if is_moe_stage1 and local_expert_hash is not None and M < cu_num * 8:
+        topk_ids = topk_ids.contiguous()
+        local_expert_hash = local_expert_hash.contiguous()
         if is_balanced:
             moe_smooth_per_token_scaled_quant_v1(
                 out,

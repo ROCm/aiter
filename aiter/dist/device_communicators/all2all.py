@@ -294,6 +294,10 @@ class MoriV2All2AllManager(All2AllManagerBase):
 
         # Publish only after communicator creation and its barrier succeed.
         comm = self._create_cco_communicator(per_rank_vmm)
+        # Associate the host group with exactly this EP communicator.
+        # Other CCO users may have different subgroups of identical size.
+        if hasattr(comm, "__dict__"):
+            comm._aiter_ep_cpu_group = self.cpu_group
         self._cco_communicator = comm
         self._cco_per_rank_vmm = per_rank_vmm
         if self.rank == 0:

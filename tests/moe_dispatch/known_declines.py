@@ -318,7 +318,8 @@ KNOWN = (
         r"^no segments run kernelName1=flydsl_",
         _interleaved,
         "legacy runs separated-layout fp4 FlyDSL kernels on interleaved weights (a "
-        "legacy bug); the FlyDSL segments decline the interleaved gate mode",
+        "legacy bug; for SiTUv2 legacy raises first); the FlyDSL segments "
+        "decline the interleaved gate mode",
         triage="legacy bug",
     ),
     Known(

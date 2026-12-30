@@ -777,6 +777,8 @@ def _resolve(
         # A tuner's row is keyed on the call's activation.
         cfg = dict(row)
         selected = tuned_table.Found(cells=cfg, tier=problem.shape.m, exact=True)
+    if selected is not None and selected.pad:
+        keys += (selected.pad,)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -927,7 +929,12 @@ def _resolve(
         full_impl = None
     if full_impl is not None:
         rejection = matched[0].check_row(
-            problem, cfg, kernel_name1, fallback=blockscale_pair, exact=selected.exact
+            problem,
+            cfg,
+            kernel_name1,
+            fallback=blockscale_pair,
+            exact=selected.exact,
+            keys=keys,
         )
         if rejection is not None:
             if rejection.warning is not None:
@@ -1163,6 +1170,7 @@ def _with_fused_decode_fp8(problem, plan, metadata):
         stage1_is_ck=getattr(metadata.stage1, "func", metadata.stage1) is ck_moe_stage1,
         hidden_pad=problem.layout.hidden_pad,
         ksplit=metadata.ksplit,
+        arch=problem.arch,
     ):
         return plan
     return _fuse_sort_and_quant(problem, plan, SORT_QUANT_A1_FP8)
