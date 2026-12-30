@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import re
+from contextlib import nullcontext
 
 import torch
 from torch import Tensor
@@ -466,6 +467,9 @@ def flydsl_hgemm(
     )
     if launch_stream.device != a.device:
         raise ValueError(f"`stream` must be on {a.device}, got {launch_stream.device}")
+    # Copies and a new output belong on the launch stream. Without an explicit `stream`
+    # it is current already, and PyTorch's context would only cost host time.
+    on_launch_stream = nullcontext() if stream is None else torch.cuda.stream(stream)
 
     gfx = get_gfx_runtime()
     if split_k_workspace and (gfx != "gfx950" or policy not in ("ft", "ht", "hti")):
@@ -510,7 +514,7 @@ def flydsl_hgemm(
             "a_lds": a_lds,
             "persistent_n": persistent_n,
         }
-        with torch.cuda.stream(stream):  # a new output belongs to the launch stream
+        with on_launch_stream:
             return gemm_a16w16_small_m(
                 a, b, config, bias=bias, out=out, stream=launch_stream
             )
@@ -668,7 +672,7 @@ def flydsl_hgemm(
             )
         if out_dtype not in (None, a.dtype):
             raise ValueError("The FlyDSL skinny HGEMM policy writes the input dtype")
-        with torch.cuda.stream(stream):  # it copies strided operands
+        with on_launch_stream:  # it copies strided operands
             return gemm_a16w16_skinny(
                 a,
                 b,
@@ -717,7 +721,7 @@ def flydsl_hgemm(
         "use_half_tile_interleaved": policy in ("ht", "hti"),
         "use_split_k_workspace": split_k_workspace,
     }
-    with torch.cuda.stream(stream):  # None: launch_stream is A's current one
+    with on_launch_stream:
         a = _packed_aligned(a, row_stride=True)
         b = _packed_aligned(b, row_stride=True)
         if bias is not None:
