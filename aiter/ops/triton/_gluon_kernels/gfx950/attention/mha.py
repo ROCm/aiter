@@ -2438,9 +2438,10 @@ def _sc_vec2_m16(cfg, p, qk_scale):
 
 @gluon.jit
 def _zero_origin_ok(cfg, acc, acc2, l_i, needed):
-    """Whether the zero-origin pass is exact in every row in `needed`: no P overflowed,
-    and the largest P of a row is a normal number.  All waves get the same answer, because
-    they must repeat the pass together."""
+    """Whether every row in `needed` is in the range of the zero-origin pass: no P
+    overflowed, and the row sum is at least 2^-60.  A P that underflows (below 2^-126) is
+    then below 2^-66 of the row sum.  All waves get the same answer, because they must
+    repeat the pass together."""
     FLT_MAX: gl.constexpr = 3.4028234663852886e38
     l_row = gl.max(l_i, axis=1)
     acc_max = gl.reduce(gl.abs(acc), 1, _nan_max)
@@ -2530,9 +2531,9 @@ def _kv_pass_m16(
 
     # Full blocks, on the same terms as in `_attn_fwd`.
     pipelined = False
-    if cfg.NUM_WARPS >= 8 or not cfg.HAS_PE:  # noqa: SIM102
-        if n_full_blocks >= _MIN_PIPE_BLOCKS:
-            pipelined = True
+    if cfg.NUM_WARPS >= 8 or not cfg.HAS_PE:
+        pipelined = n_full_blocks >= _MIN_PIPE_BLOCKS
+        if pipelined:
             acc, acc2, l_i, m_i = _attn_fwd_pipelined(
                 cfg,
                 kv,
@@ -2893,8 +2894,9 @@ def _attn_fwd_m16(
     blocks = _classify_k_blocks(
         start_m, seqlen_q, seqlen_k, BLOCK_M, BLOCK_N, IS_CAUSAL, SLIDING_WINDOW
     )
-    if IS_CAUSAL:  # noqa: SIM102
-        if blocks[0] <= 0:
+    if IS_CAUSAL:
+        no_key = blocks[0] <= 0
+        if no_key:
             # A causal M-block that sees no key: zero output, zero LSE.  Built in
             # _store_out's layout: a conversion takes LDS, and with it a CU has room for
             # only one workgroup.

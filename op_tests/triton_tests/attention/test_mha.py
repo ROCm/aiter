@@ -3,6 +3,7 @@
 
 
 import math
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -484,6 +485,66 @@ def test_mha_gluon_lazy_rescale_threshold(
     tol = {"bf16": 1e-2, "fp16": 2e-3, "fp8": 3e-2}[DTYPE]
     torch.testing.assert_close(gluon_out.float(), torch_out, atol=tol, rtol=tol)
     torch.testing.assert_close(gluon_lse, torch_lse, atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "BATCH, SEQLEN_K, DTYPE, BLOCK_M",
+    [
+        (1, 1024, torch.bfloat16, 64),
+        (4, 1024, torch.bfloat16, 128),
+        (8, 1024, torch.bfloat16, 256),
+        (8, 512, torch.bfloat16, None),  # K is too short for the 256-row tile
+        (1, 1024, torch.float32, None),
+    ],
+)
+def test_mha_gluon_m16_dispatch(
+    BATCH: int, SEQLEN_K: int, DTYPE: torch.dtype, BLOCK_M: int | None, monkeypatch
+):
+    """The 16x16 MFMA tile the host selects on 256 CUs, or None for the 32x32 kernel."""
+    from aiter.ops.triton.attention import mha
+
+    skip_if_gluon_unsupported("gluon")
+    m32, m16 = MagicMock(), MagicMock()
+    monkeypatch.setattr(mha, "_gluon_attn_fwd", m32)
+    monkeypatch.setattr(mha, "_gluon_attn_fwd_m16", m16)
+    monkeypatch.setattr(mha, "get_num_sms", lambda: 256)
+
+    q = torch.empty((BATCH, 1024, 8, 128), device="cuda", dtype=DTYPE)
+    k = torch.empty((BATCH, SEQLEN_K, 8, 128), device="cuda", dtype=DTYPE)
+    flash_attn_func(q, k, k, backend="gluon")
+
+    launch = (m16 if BLOCK_M else m32).__getitem__.return_value
+    launch.assert_called_once()
+    if BLOCK_M:
+        assert launch.call_args.kwargs["BLOCK_M"] == BLOCK_M
+
+
+def test_mha_gluon_m16_retry():
+    """bf16 on 16x16 MFMAs skips the softmax row max.  One row whose exp2 overflows
+    (head 0) or underflows (head 1) makes its workgroup start again with a row max."""
+    skip_if_gluon_unsupported("gluon")
+    HEAD_SZ, ROW = 64, 100
+
+    # softmax_scale = ln 2 makes the scores of ROW, in log2 units, K[..., 0] + K[..., 1].
+    # The other rows do not see K[..., 0].
+    torch.manual_seed(24)
+    q = torch.randn((1, 128, 2, HEAD_SZ), device="cuda", dtype=torch.bfloat16) / 8
+    k = torch.randn((1, 2048, 2, HEAD_SZ), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    q[..., 0] = 0
+    q[:, ROW] = 0
+    q[:, ROW, :, :2] = 1
+    k[..., 0] = torch.tensor([200.0, -200.0], device="cuda")
+
+    gluon_out, gluon_lse = flash_attn_func(
+        q, k, v, softmax_scale=math.log(2.0), return_lse=True, backend="gluon"
+    )
+    # attention_ref scales by 1/sqrt(HEAD_SZ); fold in ln 2 instead.
+    torch_out, _, torch_lse = attention_ref(
+        q.float() * (math.log(2.0) * HEAD_SZ**0.5), k.float(), v.float()
+    )
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(gluon_lse, torch_lse, atol=5e-3, rtol=0)
 
 
 @pytest.mark.parametrize("CAUSAL", [False, True])
