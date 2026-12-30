@@ -171,6 +171,22 @@ def resolve_multigpu_args(args, gfx: str | None = None, n_gpu: int | None = None
     return [tp for tp in tps if tp >= 2], [aiter_dtypes.d_dtypes[n] for n in names]
 
 
+def get_ci_test_iters():
+    """Return the GitHub CI iteration cap, or None for the caller's defaults."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return None
+    value = os.environ.get("CI_AITER_TEST_ITERS")
+    if not value:
+        return None
+    try:
+        iters = int(value)
+    except ValueError as exc:
+        raise ValueError("CI_AITER_TEST_ITERS must be an integer >= 2") from exc
+    if iters < 2:
+        raise ValueError("CI_AITER_TEST_ITERS must be an integer >= 2")
+    return iters
+
+
 def perftest(
     num_iters=101,
     num_warmup=2,
@@ -193,6 +209,11 @@ def perftest(
 
         def timed(copy_pool, *args, **kwargs):
             _cold_fallback.clear()
+            override = get_ci_test_iters()
+            iters = num_iters if override is None else min(num_iters, override)
+            ci_capped = override is not None and iters < num_iters
+            warmup = 0 if ci_capped else num_warmup
+            profile_warmup = 0 if ci_capped else profile_warm_iters
             num = num_rotate_args
             cold = num < 1
             pristine = None
@@ -207,11 +228,11 @@ def perftest(
                 if working_set_bytes is not None:
                     read = max(1, min(int(working_set_bytes), passed))
                 flush_bytes = 2 * llc_bytes(gpu_id)
-                wanted = min(math.ceil(flush_bytes / read), num_iters)
+                wanted = min(math.ceil(flush_bytes / read), iters)
                 num, pristine = _size_rotation(
                     func, args, kwargs, gpu_id, wanted, flush_bytes
                 )
-            num = min(num, num_iters)
+            num = min(num, iters)
 
             # Keep copies out of the cached blocks the candidate needs again.
             pool = contextlib.nullcontext()
@@ -220,29 +241,31 @@ def perftest(
                 pool = torch.cuda.use_mem_pool(copy_pool[-1])
             with pool:
                 rotate_args = input_copies(
-                    args, kwargs, num, pristine, num_iters, allow_partial=cold
+                    args, kwargs, num, pristine, iters, allow_partial=cold
                 )
             del pristine
             if cold:
                 warn_if_memory_capped(func, len(rotate_args), wanted)
             # Warm up on every copy so none is first used inside the timed loop, then
-            # (auto mode) flush_llc below re-colds the cache before timing:
+            # (auto mode) flush_llc below re-colds the cache before timing. When
+            # GitHub CI caps a larger timing loop, skip warmup so the cap bounds the
+            # helper's operator calls.
             #
             #   warm-up   c0 c1 .. cN    every copy pays its first-use cost here
             #   flush                    evicts what the warm-up left in the LLC
             #   timed     c0 c1 .. cN    no first use, cold cache
             #
             # Warming only the caller's inputs would time each copy's first use.
-            num_warmup_calls = num_warmup
-            if cold or len(rotate_args) > 1:
-                num_warmup_calls = max(num_warmup, len(rotate_args))
+            num_warmup_calls = warmup
+            if not ci_capped and (cold or len(rotate_args) > 1):
+                num_warmup_calls = max(warmup, len(rotate_args))
             run_iters_rotate(num_warmup_calls, func, rotate_args)
             torch.cuda.synchronize()
             if int(os.environ.get("AITER_LOG_MORE", "0")) or use_cuda_event:
                 latencies = []
                 start_event = torch.cuda.Event(enable_timing=True)
                 end_event = torch.cuda.Event(enable_timing=True)
-                for _ in range(num_iters):
+                for _ in range(iters):
                     start_event.record()
                     data = func(*args, **kwargs)
                     end_event.record()
@@ -267,15 +290,15 @@ def perftest(
                     else None
                 ),
             ) as prof:
-                data = run_iters_rotate(num_iters, func, rotate_args)
+                data = run_iters_rotate(iters, func, rotate_args)
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
-            avg = get_trace_perf(prof, num_iters, warm_iter=profile_warm_iters)
+            avg = get_trace_perf(prof, iters, warm_iter=profile_warmup)
 
             if testGraph:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    data = run_iters_rotate(num_iters, func, rotate_args)
+                    data = run_iters_rotate(iters, func, rotate_args)
                 if cold:
                     _flush_before_timing(func, gpu_id)
                 with tpf.profile(
@@ -285,7 +308,7 @@ def perftest(
                     with_modules=True,
                 ) as prof:
                     run_iters(1, graph.replay)
-                avg = get_trace_perf(prof, num_iters, warm_iter=profile_warm_iters)
+                avg = get_trace_perf(prof, iters, warm_iter=profile_warmup)
                 logger.info(f"avg: {avg} us/iter with hipgraph")
 
             if os.environ.get("AITER_SMI_MONITOR", "0") == "1":
@@ -294,8 +317,8 @@ def perftest(
 
                 if testGraph:
                     replay = graph.replay
-                    # One replay contains num_iters calls captured above.
-                    replay_us = avg * num_iters
+                    # One replay contains the captured timed calls.
+                    replay_us = avg * iters
                 else:
                     replay_index = 0
 
