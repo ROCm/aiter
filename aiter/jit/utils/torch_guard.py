@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 import contextlib
+import functools
 import importlib
+import inspect
 import types
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple, Union, get_args, get_origin
@@ -515,6 +517,42 @@ def _eager_args(schema, sig) -> EagerArgs | None:
             params, fill, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
         ),
     )
+
+
+def direct_eager_custom_op(name: str, mutates_args=()):
+    """``torch.library.custom_op`` for a Python body that plain eager calls run
+    without the dispatch, under the rule and with the profiler event of
+    ``torch_compile_guard(direct_eager=True)``."""
+
+    def decorator(func):
+        op = _torch.library.custom_op(name, mutates_args=mutates_args)(func)
+        eager = _eager_args(op._opoverload._schema, inspect.signature(func))
+        bind = None if eager is None else eager.bind
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            if (
+                bind is not None
+                and not _torch.compiler.is_compiling()
+                and _eager_direct
+            ):
+                try:
+                    call = bind(*args, **kwargs)
+                except TypeError:  # the call does not bind: dispatch rejects it
+                    call = False
+                if call:
+                    body_args, body_kwargs, values = call
+                    if not _torch.autograd._profiler_enabled():
+                        return func(*body_args, **body_kwargs)
+                    with _op_scope(eager.name, values):
+                        return func(*body_args, **body_kwargs)
+            return op(*args, **kwargs)
+
+        wrapper.register_fake = op.register_fake
+        wrapper._eager_args = eager
+        return wrapper
+
+    return decorator
 
 
 def torch_compile_guard(

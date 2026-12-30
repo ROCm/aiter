@@ -3,7 +3,6 @@
 
 """Quantization and packed-layout producers for MHA v4."""
 
-import functools
 from typing import Optional
 
 import torch
@@ -12,6 +11,7 @@ from torch import Tensor
 
 from aiter import dtypes
 from aiter.jit.core import compile_ops
+from aiter.jit.utils.torch_guard import direct_eager_custom_op
 from aiter.ops.triton._triton_kernels.quant.sage_attention_quant import (
     mha_v4_per_tensor_amax_kernel,
     mha_v4_per_tensor_quant_kernel,
@@ -67,50 +67,6 @@ MHA_V4_MXFP6_V_BUFFER_SLACK_BYTES = 256
 # small enough for that read to leave its allocation, so it has to land on zeroed slack. The
 # launcher requires this slack on those rows, as for MXFP4.
 MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES = 1024
-
-
-_len_torch_dispatch_stack = torch._C._len_torch_dispatch_stack
-_are_functorch_transforms_active = torch._C._are_functorch_transforms_active
-_is_tracing = torch._C._is_tracing
-_is_grad_enabled = torch._C.is_grad_enabled
-_has_torch_function = torch._C._has_torch_function
-
-
-def _producer_op(name: str):
-    """Register a quantization producer as a custom op for torch.compile.
-
-    Plain eager inference calls bypass Python's custom-op schema dispatch and invoke
-    the body directly; torch.compile, FakeTensorMode, meta tensors, autograd,
-    functorch, tracing, and tensor subclasses still dispatch through the registered op.
-    """
-
-    def decorator(fn):
-        op = torch.library.custom_op(name, mutates_args=())(fn)
-
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            if (
-                torch.compiler.is_compiling()
-                or _len_torch_dispatch_stack()
-                or _are_functorch_transforms_active()
-                or _is_tracing()
-                or (
-                    args
-                    and isinstance(args[0], Tensor)
-                    and (
-                        args[0].is_meta
-                        or (_is_grad_enabled() and args[0].requires_grad)
-                    )
-                )
-                or _has_torch_function((*args, *kwargs.values()) if kwargs else args)
-            ):
-                return op(*args, **kwargs)
-            return fn(*args, **kwargs)
-
-        wrapper.register_fake = op.register_fake
-        return wrapper
-
-    return decorator
 
 
 def mha_v4_q_multiplier(softmax_scale: float) -> float:
@@ -319,7 +275,7 @@ def _quantize_per_tensor(
     return output, scale
 
 
-@_producer_op("aiter::mha_v4_quantize_int8_v2")
+@direct_eager_custom_op("aiter::mha_v4_quantize_int8_v2")
 def quantize_int8(input: Tensor, clip: float = 1.0) -> tuple[Tensor, Tensor]:
     """Per-tensor quantize a contiguous tensor to INT8 and return its scale."""
     return _quantize_per_tensor(input, torch.int8, 127.0, clip)
@@ -333,7 +289,7 @@ def _quantize_int8_fake(input: Tensor, clip: float = 1.0) -> tuple[Tensor, Tenso
     )
 
 
-@_producer_op("aiter::mha_v4_quantize_fp8")
+@direct_eager_custom_op("aiter::mha_v4_quantize_fp8")
 def quantize_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
     """Per-tensor quantize a contiguous tensor to native FP8 and return its scale."""
     return _quantize_per_tensor(input, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0)
@@ -367,7 +323,7 @@ def _k_smooth_mean_hip(
     """Write the gated K mean of BSHD `input` into `out`; `partial` is the chunk workspace."""
 
 
-@_producer_op("aiter::mha_v4_k_smooth_mean")
+@direct_eager_custom_op("aiter::mha_v4_k_smooth_mean")
 def k_smooth_mean(k: Tensor, sample_rows: int, min_common: float) -> Tensor:
     """Gated per-(batch, head, channel) mean of BSHD `k` over every max(1, S // sample_rows)-th row.
 
@@ -475,7 +431,7 @@ def _plain_block_scale(input: Tensor) -> Tensor:
     return input.new_empty((batch, sequence, heads, head_dim // 32), dtype=torch.uint8)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp8_q")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp8_q")
 def quantize_mxfp8_q(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     """Rotate and quantize hd128 BSHD Q to MXFP8 data and E8M0 block scales."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(input, "MXFP8 quantization")
@@ -493,7 +449,7 @@ def _quantize_mxfp8_q_fake(input: Tensor, multiplier: float) -> tuple[Tensor, Te
     return input.new_empty(input.shape, dtype=dtypes.fp8), _plain_block_scale(input)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp8_k")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp8_k")
 def quantize_mxfp8_k(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
@@ -512,7 +468,7 @@ def _quantize_mxfp8_k_fake(
     return input.new_empty(input.shape, dtype=dtypes.fp8), _plain_block_scale(input)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp4")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp4")
 def quantize_mxfp4_q(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     """Rotate and pack hd128 BSHD Q as MXFP4 data with E8M0 block scales."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(input, "MXFP4 quantization")
@@ -575,7 +531,7 @@ def mxfp6_v_raw_buffer_size(batch: int, sequence: int, heads: int) -> int:
     )
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp4_k_raw")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp4_k_raw")
 def quantize_mxfp4_k(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
@@ -641,7 +597,7 @@ def mxfp6_k_view(
     return fp6_k_lds_order_views_from_raw(raw, scale_raw, batch, sequence, heads)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp6_q")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp6_q")
 def quantize_mxfp6_q(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     """Rotate and pack hd128 BSHD Q as MXFP6 E2M3 with E8M0 block scales."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(
@@ -664,7 +620,7 @@ def _quantize_mxfp6_q_fake(input: Tensor, multiplier: float) -> tuple[Tensor, Te
     ), _plain_block_scale(input)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp6_k_raw")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp6_k_raw")
 def quantize_mxfp6_k(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
@@ -688,7 +644,7 @@ def _quantize_mxfp6_k_raw_fake(
     )
 
 
-@_producer_op("aiter::mha_v4_quantize_v_fp8")
+@direct_eager_custom_op("aiter::mha_v4_quantize_v_fp8")
 def quantize_v_fp8(input: Tensor) -> tuple[Tensor, Tensor]:
     """Quantize hd128 BSHD V to FP8 with one FP32 scale per channel."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(input, "FP8 V quantization")
@@ -780,7 +736,7 @@ def _mxfp4_v_buffers(
     return raw, scale
 
 
-@_producer_op("aiter::mha_v4_quantize_v_mxfp4_fp6_p_raw")
+@direct_eager_custom_op("aiter::mha_v4_quantize_v_mxfp4_fp6_p_raw")
 def quantize_v_mxfp4_fp6_p(input: Tensor) -> tuple[Tensor, Tensor]:
     """Pack MXFP4 V in the token order consumed by the FP6-P kernels."""
     batch, sequence, heads, _ = _validate_bshd_hd128(
@@ -797,7 +753,7 @@ def _quantize_v_mxfp4_fp6_p_raw_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     return _mxfp4_v_buffers(input, batch, sequence, heads)
 
 
-@_producer_op("aiter::mha_v4_quantize_v_mxfp6")
+@direct_eager_custom_op("aiter::mha_v4_quantize_v_mxfp6")
 def quantize_v_mxfp6(input: Tensor) -> tuple[Tensor, Tensor]:
     """Pack hd128 BSHD V into MXFP6 data and E8M0 scale views."""
     _validate_bshd_hd128(input, "MXFP6 V quantization")
@@ -833,7 +789,7 @@ def _mxfp6_fp6_p_v_scale(input: Tensor, batch: int, heads: int, tiles: int) -> T
     )
 
 
-@_producer_op("aiter::mha_v4_quantize_v_mxfp6_fp6_p")
+@direct_eager_custom_op("aiter::mha_v4_quantize_v_mxfp6_fp6_p")
 def quantize_v_mxfp6_fp6_p(input: Tensor) -> tuple[Tensor, Tensor]:
     """Pack MXFP6 V in the contraction order required by an FP6 P operand."""
     batch, sequence, heads, head_dim = _validate_bshd_hd128(
@@ -917,7 +873,7 @@ def _hd256_half_heads(input: Tensor) -> Tensor:
 # Custom ops, like their hd128 counterparts: the buffers below are deliberately larger than their
 # logical extent, and inlining these into a compiled graph lets the allocation be shrunk to what
 # the traced code reads. The kernels then gather past the end of a tile. Keep the boundary.
-@_producer_op("aiter::mha_v4_quantize_mxfp4_q_hd256")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp4_q_hd256")
 def quantize_mxfp4_q_hd256(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     """Rotate and pack hd256 BSHD Q as MXFP4 data with E8M0 block scales."""
     batch, sequence, heads, _ = _validate_bshd_hd256(
@@ -942,7 +898,7 @@ def _quantize_mxfp4_q_hd256_fake(
     ), _plain_block_scale(input)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp4_k_hd256")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp4_k_hd256")
 def quantize_mxfp4_k_hd256(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
@@ -1016,7 +972,7 @@ def _mxfp4_v_hd256_sizes(batch: int, sequence: int, heads: int) -> tuple[int, in
     return payload, allocation, elements
 
 
-@_producer_op("aiter::mha_v4_quantize_v_mxfp4_fp6_p_hd256")
+@direct_eager_custom_op("aiter::mha_v4_quantize_v_mxfp4_fp6_p_hd256")
 def quantize_v_mxfp4_fp6_p_hd256(input: Tensor) -> tuple[Tensor, Tensor]:
     """Pack hd256 MXFP4 V in the token order consumed by the FP6-P kernel."""
     batch, sequence, heads, _ = _validate_bshd_hd256(
@@ -1092,7 +1048,7 @@ def _mxfp6_hd256_v_view(raw: Tensor, batch: int, sequence: int, heads: int) -> T
     )
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp6_q_hd256")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp6_q_hd256")
 def quantize_mxfp6_q_hd256(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     """Rotate and pack hd256 BSHD Q as MXFP6 E2M3 with E8M0 block scales."""
     batch, sequence, heads, _ = _validate_bshd_hd256(
@@ -1116,7 +1072,7 @@ def _quantize_mxfp6_q_hd256_fake(
     ), _plain_block_scale(input)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp6_k_hd256_raw")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp6_k_hd256_raw")
 def quantize_mxfp6_k_hd256(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
@@ -1172,7 +1128,7 @@ def mxfp6_k_view_hd256(
     return k_view, scale
 
 
-@_producer_op("aiter::mha_v4_quantize_v_mxfp6_fp6_p_hd256")
+@direct_eager_custom_op("aiter::mha_v4_quantize_v_mxfp6_fp6_p_hd256")
 def quantize_v_mxfp6_fp6_p_hd256(input: Tensor) -> tuple[Tensor, Tensor]:
     """Pack hd256 MXFP6 V in the contraction order required by an FP6 P operand."""
     batch, sequence, heads, _ = _validate_bshd_hd256(
@@ -1221,7 +1177,7 @@ def mxfp8_hd256_k_tiles(sequence: int) -> int:
     ) // MHA_V4_MXFP8_HD256_K_TILE_TOKENS
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp8_q_hd256")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp8_q_hd256")
 def quantize_mxfp8_q_hd256(input: Tensor, multiplier: float) -> tuple[Tensor, Tensor]:
     """Rotate and quantize hd256 BSHD Q to MXFP8 data and E8M0 block scales."""
     batch, sequence, heads, _ = _validate_bshd_hd256(
@@ -1243,7 +1199,7 @@ def _quantize_mxfp8_q_hd256_fake(
     return input.new_empty(input.shape, dtype=dtypes.fp8), _plain_block_scale(input)
 
 
-@_producer_op("aiter::mha_v4_quantize_mxfp8_k_hd256_raw")
+@direct_eager_custom_op("aiter::mha_v4_quantize_mxfp8_k_hd256_raw")
 def quantize_mxfp8_k_hd256(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:

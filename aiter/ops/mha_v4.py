@@ -26,7 +26,7 @@ from torch import Tensor
 
 from aiter.jit.core import AITER_ROOT_DIR, compile_ops
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.jit.utils.torch_guard import direct_eager_custom_op, torch_compile_guard
 from aiter.ops.mha_v4_quant import (
     MHA_V4_HD256,
     MHA_V4_LOG2E,
@@ -142,13 +142,6 @@ __all__ = (
 )
 
 
-_len_torch_dispatch_stack = torch._C._len_torch_dispatch_stack
-_are_functorch_transforms_active = torch._C._are_functorch_transforms_active
-_is_tracing = torch._C._is_tracing
-_is_grad_enabled = torch._C.is_grad_enabled
-_has_torch_function = torch._C._has_torch_function
-
-
 def _launch_op(name: str):
     """Register a kernel launcher as a custom op writing `out` and, if it takes one, `lse`, for
     torch.compile.
@@ -162,30 +155,7 @@ def _launch_op(name: str):
     def decorator(fn):
         parameters = inspect.signature(fn).parameters
         mutates = tuple(arg for arg in ("out", "lse") if arg in parameters)
-        op = torch.library.custom_op(name, mutates_args=mutates)(fn)
-
-        @functools.wraps(fn)
-        def launch(*args, **kwargs):
-            if (
-                torch.compiler.is_compiling()
-                or _len_torch_dispatch_stack()
-                or _are_functorch_transforms_active()
-                or _is_tracing()
-                or (
-                    args
-                    and isinstance(args[0], Tensor)
-                    and (
-                        args[0].is_meta
-                        or (_is_grad_enabled() and args[0].requires_grad)
-                    )
-                )
-                or _has_torch_function((*args, *kwargs.values()) if kwargs else args)
-            ):
-                return op(*args, **kwargs)
-            return fn(*args, **kwargs)
-
-        launch.register_fake = op.register_fake
-        return launch
+        return direct_eager_custom_op(name, mutates_args=mutates)(fn)
 
     return decorator
 
