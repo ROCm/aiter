@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Runtime wrapper for the gfx950 4-wave signed-INT8 bpreshuffle GEMM."""
+"""Runtime wrapper for the gfx950 4-wave signed-INT8 and FP8 (E4M3) bpreshuffle GEMM."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.utils.chip_info import (
     get_cdna4_num_xcds,
     get_cu_num,
@@ -27,6 +28,7 @@ _I32_MAX = 2**31
 # Full-range signed INT8 products reach 128 * 128, and all K of them accumulate
 # in INT32.
 MAX_K = (_I32_MAX - 1) // (128 * 128) // BLOCK_K * BLOCK_K
+_FP8 = torch.float8_e4m3fn
 
 _compile_int8_gemm_4w = None
 _run_compiled = None
@@ -51,7 +53,7 @@ _NAME_PREFIX = "flydsl_bpreshuffle_4w_"
 
 
 def is_4wave_kernel_name(name: str) -> bool:
-    """Whether a tuned-table ``kernelName`` names a 4-wave INT8 kernel."""
+    """Whether a tuned-table ``kernelName`` names a 4-wave INT8 or FP8 kernel."""
     return name.startswith(_NAME_PREFIX)
 
 
@@ -61,6 +63,7 @@ def make_4wave_kernel_name(
     xcd_swizzle: int = DEFAULT_XCD_SWIZZLE,
     num_cu: int = 0,
     num_xcds: int = 8,
+    fp8: bool = False,
 ) -> str:
     """Return the canonical tuned-table name for one 4-wave specialization.
 
@@ -69,7 +72,7 @@ def make_4wave_kernel_name(
     """
     name = (
         f"{_NAME_PREFIX}{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_"
-        f"I8_I8_B16_1x{int(xcd_swizzle)}_k{int(K)}"
+        f"{'F8_F8' if fp8 else 'I8_I8'}_B16_1x{int(xcd_swizzle)}_k{int(K)}"
     )
     if num_cu > 0:
         name += f"_p{int(num_cu)}"
@@ -109,7 +112,7 @@ def parse_4wave_kernel_name(name: str) -> dict[str, int | str] | None:
 
 
 def validate_4wave_config(
-    *, K: int, xcd_swizzle: int, num_cu: int, num_xcds: int
+    *, K: int, xcd_swizzle: int, num_cu: int, num_xcds: int, fp8: bool = False
 ) -> None:
     """Raise for a 4-wave configuration the kernel cannot run; every compile checks it.
 
@@ -117,28 +120,25 @@ def validate_4wave_config(
     block stays on its workgroup's XCD. The op path also requires a tuned row's
     ``num_cu`` to be the device's (``run_gemm_a8w8_bpreshuffle_4wave``).
     """
-    if K < MIN_K or K > MAX_K or K % BLOCK_K:
+    if K < MIN_K or (K > MAX_K and not fp8) or K % BLOCK_K:
+        limit = f"at least {MIN_K}" if fp8 else f"in [{MIN_K}, {MAX_K}]"
         raise ValueError(
-            f"[FlyDSL INT8 4wave] K must be in [{MIN_K}, {MAX_K}] and divisible "
-            f"by {BLOCK_K}, got {K}"
+            f"[FlyDSL 4wave] K must be {limit} and divisible by {BLOCK_K}, got {K}"
         )
     if xcd_swizzle < 0:
         raise ValueError(
-            f"[FlyDSL INT8 4wave] xcd_swizzle must be non-negative, got "
-            f"{xcd_swizzle}"
+            f"[FlyDSL 4wave] xcd_swizzle must be non-negative, got {xcd_swizzle}"
         )
     if num_xcds <= 0 or num_xcds > 8:
-        raise ValueError(
-            f"[FlyDSL INT8 4wave] num_xcds must be in [1, 8], got {num_xcds}"
-        )
+        raise ValueError(f"[FlyDSL 4wave] num_xcds must be in [1, 8], got {num_xcds}")
     if num_cu < 0 or num_cu % num_xcds:
         raise ValueError(
-            "[FlyDSL INT8 4wave] persistent num_cu must be zero or a multiple of "
+            "[FlyDSL 4wave] persistent num_cu must be zero or a multiple of "
             f"num_xcds, got num_cu={num_cu}, num_xcds={num_xcds}"
         )
     if num_cu and (K // BLOCK_K) % 2:
         raise ValueError(
-            "[FlyDSL INT8 4wave] persistent mode requires an even number of "
+            "[FlyDSL 4wave] persistent mode requires an even number of "
             f"K128 tiles, got K={K}"
         )
 
@@ -150,12 +150,15 @@ def compile_4wave_gemm(
     num_cu: int = 0,
     num_xcds: int | None = None,
     bias: bool = False,
+    fp8: bool = False,
+    swiglu: bool = False,
 ):
     """The current device's 4-wave launcher of the op path (``compile_int8_gemm_4w``,
     which compiles each configuration once per device).
 
     With ``bias`` the epilogue adds a per-column FP32 bias before the BF16 rounding, and
     the launcher's column operand holds the N column scales followed by the N biases.
+    ``fp8`` and ``swiglu``: as in ``compile_int8_gemm_4w``.
     """
     if num_xcds is None:
         num_xcds = get_cdna4_num_xcds() if int(xcd_swizzle) > 0 else 8
@@ -166,17 +169,34 @@ def compile_4wave_gemm(
         int(num_cu),
         int(num_xcds),
         bool(bias),
+        bool(fp8),
+        bool(swiglu),
     )
 
 
 @aot_factory("gemm_a8w8_int8_4wave")
 @functools.lru_cache(maxsize=1024)
-def _compile_4wave_gemm(device: torch.device, K, xcd_swizzle, num_cu, num_xcds, bias):
+def _compile_4wave_gemm(
+    device: torch.device,
+    K,
+    xcd_swizzle,
+    num_cu,
+    num_xcds,
+    bias,
+    fp8=False,
+    swiglu=False,
+):
     """The launcher for ``device``, the current one. The device keeps one launcher
     per device on the JIT path; an AOT entry serves every device."""
     _lazy_import()
     return _compile_int8_gemm_4w(
-        K=K, xcd_swizzle=xcd_swizzle, num_cu=num_cu, num_xcds=num_xcds, bias=bias
+        K=K,
+        xcd_swizzle=xcd_swizzle,
+        num_cu=num_cu,
+        num_xcds=num_xcds,
+        bias=bias,
+        fp8=fp8,
+        swiglu=swiglu,
     )
 
 
@@ -224,11 +244,11 @@ def _as_scale(scale: Tensor, length: int, name: str) -> Tensor:
     flat = scale.reshape(-1)
     if flat.numel() != length:
         raise ValueError(
-            f"[FlyDSL INT8 4wave] {name} must have {length} elements, got "
+            f"[FlyDSL 4wave] {name} must have {length} elements, got "
             f"{tuple(scale.shape)}"
         )
     if flat.dtype != torch.float32:
-        raise ValueError(f"[FlyDSL INT8 4wave] {name} must be FP32, got {flat.dtype}")
+        raise ValueError(f"[FlyDSL 4wave] {name} must be FP32, got {flat.dtype}")
     return flat.contiguous()
 
 
@@ -236,17 +256,15 @@ def check_bias(bias: Tensor, length: int, device: torch.device) -> None:
     """Raise unless ``bias`` is an FP32, BF16 or FP16 ``[N]`` or ``[1, N]`` on ``device``."""
     if tuple(bias.shape) not in ((length,), (1, length)):
         raise ValueError(
-            f"[FlyDSL INT8 4wave] bias must be [{length}] or [1, {length}], got "
+            f"[FlyDSL 4wave] bias must be [{length}] or [1, {length}], got "
             f"{tuple(bias.shape)}"
         )
     if bias.dtype not in (torch.float32, torch.bfloat16, torch.float16):
         raise ValueError(
-            f"[FlyDSL INT8 4wave] bias must be FP32, BF16 or FP16, got {bias.dtype}"
+            f"[FlyDSL 4wave] bias must be FP32, BF16 or FP16, got {bias.dtype}"
         )
     if bias.device != device:
-        raise ValueError(
-            f"[FlyDSL INT8 4wave] bias must be on {device}, got {bias.device}"
-        )
+        raise ValueError(f"[FlyDSL 4wave] bias must be on {device}, got {bias.device}")
 
 
 def _as_bias(bias: Tensor, length: int, device: torch.device) -> Tensor:
@@ -261,55 +279,51 @@ def _validate_runtime(
     x_scale: Tensor,
     w_scale: Tensor,
     Out: Tensor,
+    out_cols: int | None = None,
 ) -> tuple[int, int, int]:
     if get_gfx_runtime() != "gfx950":
-        raise NotImplementedError(
-            "[FlyDSL INT8 4wave] kernel is supported only on gfx950"
-        )
+        raise NotImplementedError("[FlyDSL 4wave] kernel is supported only on gfx950")
     if XQ.ndim != 2 or WQ.ndim != 2:
         raise ValueError(
-            "[FlyDSL INT8 4wave] A/B must be 2-D, got "
+            "[FlyDSL 4wave] A/B must be 2-D, got "
             f"{tuple(XQ.shape)} and {tuple(WQ.shape)}"
         )
-    if XQ.dtype != torch.int8 or WQ.dtype != torch.int8:
+    if XQ.dtype != WQ.dtype or XQ.dtype not in (torch.int8, _FP8):
         raise ValueError(
-            "[FlyDSL INT8 4wave] A/B must both be torch.int8, got "
+            "[FlyDSL 4wave] A/B must both be torch.int8 or both torch.float8_e4m3fn, got "
             f"{XQ.dtype} and {WQ.dtype}"
         )
     if not XQ.is_cuda or not WQ.is_cuda or not Out.is_cuda:
-        raise ValueError("[FlyDSL INT8 4wave] A/B/Out must be GPU tensors")
+        raise ValueError("[FlyDSL 4wave] A/B/Out must be GPU tensors")
     devices = {XQ.device, WQ.device, x_scale.device, w_scale.device, Out.device}
     if len(devices) != 1:
         raise ValueError(
-            f"[FlyDSL INT8 4wave] all tensors must share one device, got {devices}"
+            f"[FlyDSL 4wave] all tensors must share one device, got {devices}"
         )
     if not XQ.is_contiguous() or not WQ.is_contiguous():
-        raise ValueError("[FlyDSL INT8 4wave] A and preshuffled B must be contiguous")
+        raise ValueError("[FlyDSL 4wave] A and preshuffled B must be contiguous")
     M, K = XQ.shape
     N, weight_k = WQ.shape
     if weight_k != K:
-        raise ValueError(f"[FlyDSL INT8 4wave] K mismatch: A.K={K}, B.K={weight_k}")
+        raise ValueError(f"[FlyDSL 4wave] K mismatch: A.K={K}, B.K={weight_k}")
     if N <= 0 or N % 16:
-        raise ValueError(
-            f"[FlyDSL INT8 4wave] N must be a positive multiple of 16, got {N}"
-        )
+        raise ValueError(f"[FlyDSL 4wave] N must be a positive multiple of 16, got {N}")
     validate_4wave_config(
         K=K,
         xcd_swizzle=DEFAULT_XCD_SWIZZLE,
         num_cu=0,
         num_xcds=get_cdna4_num_xcds(),
+        fp8=XQ.dtype == _FP8,
     )
-    if Out.dtype != torch.bfloat16 or tuple(Out.shape) != (M, N):
+    if Out.dtype != torch.bfloat16 or tuple(Out.shape) != (M, out_cols or N):
         raise ValueError(
-            f"[FlyDSL INT8 4wave] Out must be BF16 with shape {(M, N)}, got "
+            f"[FlyDSL 4wave] Out must be BF16 with shape {(M, out_cols or N)}, got "
             f"{Out.dtype} {tuple(Out.shape)}"
         )
     if not Out.is_contiguous():
-        raise ValueError("[FlyDSL INT8 4wave] Out must be contiguous")
+        raise ValueError("[FlyDSL 4wave] Out must be contiguous")
     if M * N * 2 >= _I32_MAX or M * K >= _I32_MAX or N * K >= _I32_MAX:
-        raise ValueError(
-            f"[FlyDSL INT8 4wave] M={M}, N={N}, K={K} exceeds 32-bit indexing"
-        )
+        raise ValueError(f"[FlyDSL 4wave] M={M}, N={N}, K={K} exceeds 32-bit indexing")
     return M, N, K
 
 
@@ -329,9 +343,9 @@ def run_gemm_a8w8_bpreshuffle_4wave(
     """
     config = parse_4wave_kernel_name(kernel_name)
     if config is None:
-        raise ValueError(
-            f"[FlyDSL INT8 4wave] unrecognized kernelName: {kernel_name!r}"
-        )
+        raise ValueError(f"[FlyDSL 4wave] unrecognized kernelName: {kernel_name!r}")
+    fp8 = XQ.dtype == _FP8
+    quant = "F8" if fp8 else "I8"
     if (
         config["block_m"],
         config["block_n"],
@@ -339,10 +353,8 @@ def run_gemm_a8w8_bpreshuffle_4wave(
         config["q_dtype_a"],
         config["q_dtype_w"],
         config["dtype"],
-    ) != (BLOCK_M, BLOCK_N, BLOCK_K, "I8", "I8", "B16"):
-        raise ValueError(
-            f"[FlyDSL INT8 4wave] unsupported kernel contract: {kernel_name!r}"
-        )
+    ) != (BLOCK_M, BLOCK_N, BLOCK_K, quant, quant, "B16"):
+        raise ValueError(f"[FlyDSL 4wave] unsupported kernel contract: {kernel_name!r}")
     M, N, K = _validate_runtime(XQ, WQ, x_scale, w_scale, Out)
     device = XQ.device
     if device.index != torch.cuda.current_device():
@@ -352,18 +364,18 @@ def run_gemm_a8w8_bpreshuffle_4wave(
             )
     if int(config["k"]) != K:
         raise ValueError(
-            f"[FlyDSL INT8 4wave] kernelName K={config['k']} does not match K={K}"
+            f"[FlyDSL 4wave] kernelName K={config['k']} does not match K={K}"
         )
     active_cu = int(get_cu_num())
     active_xcds = int(get_cdna4_num_xcds(active_cu))
     if int(config["num_xcds"]) != active_xcds:
         raise ValueError(
-            f"[FlyDSL INT8 4wave] kernelName targets {config['num_xcds']} XCDs, "
+            f"[FlyDSL 4wave] kernelName targets {config['num_xcds']} XCDs, "
             f"but the active device exposes {active_xcds}"
         )
     if int(config["num_cu"]) not in (0, active_cu):
         raise ValueError(
-            f"[FlyDSL INT8 4wave] persistent kernel targets {config['num_cu']} "
+            f"[FlyDSL 4wave] persistent kernel targets {config['num_cu']} "
             f"CUs, but the active device exposes {active_cu}"
         )
     if M == 0:
@@ -381,11 +393,12 @@ def run_gemm_a8w8_bpreshuffle_4wave(
         int(config["num_cu"]),
         int(config["num_xcds"]),
         bias is not None,
+        fp8,
     )
     _run_compiled(
         executable,
-        XQ.view(-1),
-        WQ.view(-1),
+        XQ.view(torch.int8).view(-1),
+        WQ.view(torch.int8).view(-1),
         Out.view(-1),
         sa,
         columns,
@@ -393,6 +406,55 @@ def run_gemm_a8w8_bpreshuffle_4wave(
         N,
         _fx.Stream(torch.cuda.current_stream(device.index)),
     )
+    return Out
+
+
+@replayed_entry(
+    "gemm_a8w8_4wave_swiglu", tokens=("XQ", "x_scale", "Out"), **GEMM_REPLAY
+)
+def gemm_a8w8_4wave_swiglu(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor | None = None,
+) -> Tensor:
+    """``silu(gate) * up`` of a gate-up GEMM in its epilogue: BF16 ``[M, N / 2]``.
+
+    ``XQ`` ``[M, K]`` INT8 or FP8 with FP32 row scales ``x_scale`` ``[M]``. ``WQ`` ``[N, K]``,
+    of the same dtype, and its FP32 scales ``w_scale`` ``[N]`` come in
+    ``swiglu_weight_order`` (``kernels.qk_prep_epilogue``), the weight then in
+    ``shuffle_weight``'s (16, 16) layout. N is a multiple of 16, K one of 128 and at least
+    256. The kernel is persistent where the grid of 256x256 blocks exceeds the CUs and
+    K / 128 is even. gfx950 only.
+    """
+    N = WQ.shape[0]
+    if Out is None:
+        shape = (XQ.shape[0], N // 2)
+        Out = torch.empty(shape, dtype=torch.bfloat16, device=XQ.device)
+    M, N, K = _validate_runtime(XQ, WQ, x_scale, w_scale, Out, out_cols=N // 2)
+    if M == 0:
+        return Out
+    _lazy_import()
+    with torch.cuda.device(XQ.device):
+        cus, tiles = int(get_cu_num()), -(-M // BLOCK_M) * -(-N // BLOCK_N)
+        executable = compile_4wave_gemm(
+            K=K,
+            num_cu=cus if tiles > cus and (K // BLOCK_K) % 2 == 0 else 0,
+            fp8=XQ.dtype == _FP8,
+            swiglu=True,
+        )
+        _run_compiled(
+            executable,
+            XQ.view(torch.int8).view(-1),
+            WQ.view(torch.int8).view(-1),
+            Out.view(-1),
+            _as_scale(x_scale, M, "x_scale"),
+            _as_scale(w_scale, N, "w_scale"),
+            M,
+            N,
+            _fx.Stream(torch.cuda.current_stream()),
+        )
     return Out
 
 
@@ -404,6 +466,7 @@ __all__ = [
     "check_bias",
     "compile_4wave_gemm",
     "default_4wave_kernel_name",
+    "gemm_a8w8_4wave_swiglu",
     "is_4wave_kernel_name",
     "make_4wave_kernel_name",
     "parse_4wave_kernel_name",

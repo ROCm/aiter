@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""4-wave true-INT8 matmul with row-wise scaling for AMD CDNA4 (gfx950 only).
+"""4-wave INT8 or FP8 (E4M3) matmul with row-wise scaling for AMD CDNA4 (gfx950 only).
 
 One wave per SIMD, a 2x2 wave grid over a 256x256 block and a 128x128 tile
-per wave, accumulated in AGPRs with ``v_mfma_i32_16x16x64_i8``. The K loop
+per wave, accumulated in AGPRs with ``v_mfma_i32_16x16x64_i8``, or for FP8 with
+``v_mfma_f32_16x16x128_f8f6f4``. The K loop
 follows the hipBLASLt FP8 schedule: two LDS buffers, three barriers per K128
 tile, and LDS reads / LDS-DMA loads issued between MFMAs. The loads are
 ``global_load_lds``, whose signed offset lets one M0 value cover a wave's
@@ -28,7 +29,7 @@ import flydsl.expr as fx
 
 # The LLVM dialect is used only for inline assembly where FlyDSL 0.5's stable
 # surface and LLVM's intrinsics fall short: M0 ownership, signed-offset LDS DMA
-# and the K64 INT8 MFMA.
+# and the MFMAs.
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
@@ -56,6 +57,7 @@ from aiter.ops.flydsl.kernels.mfma_preshuffle_pipeline import split_row_major_2d
 from aiter.ops.flydsl.kernels.qk_prep import PrepSpec
 from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
     Int32Source,
+    ScaledFp32Source,
     StoreCRows,
     mfma_drain,
 )
@@ -224,6 +226,29 @@ class G2SGlobal:
         ]
 
 
+def _mfma_f8(a, b, c):
+    """One FP8 (E4M3) MFMA over a whole K128 operand; ``a`` and ``b`` are its two K64 halves.
+    ``c is None`` starts the accumulation from an inline zero. Inline asm for the reason
+    ``_mfma_i8`` gives."""
+    a, b = (
+        Vec(lo).bitcast(fx.Int32).shuffle(Vec(hi).bitcast(fx.Int32), list(range(8)))
+        for lo, hi in (a, b)
+    )
+    operands = [a.ir_value(), b.ir_value()]
+    if c is None:
+        asm, constraints = "v_mfma_f32_16x16x128_f8f6f4 $0, $1, $2, 0", "=a,v,v"
+    else:
+        asm, constraints = "v_mfma_f32_16x16x128_f8f6f4 $0, $1, $2, $3", "=a,v,v,0"
+        operands.append(Vec(c).ir_value())
+    return _llvm.inline_asm(
+        res=fx.Vector.make_type(4, fx.Float32),
+        operands_=operands,
+        asm_string=asm,
+        constraints=constraints,
+        has_side_effects=True,
+    )
+
+
 def _mfma_i8(a, b, c):
     """``c is None`` starts the accumulation from an inline zero.
 
@@ -257,6 +282,8 @@ def compile_int8_gemm_4w(
     xcd_swizzle: int = 8,
     num_cu: int = 0,
     num_xcds: int | None = None,
+    fp8: bool = False,
+    swiglu: bool = False,
     bias: bool = False,
     prep: PrepSpec | None = None,
     amax: bool = False,
@@ -265,9 +292,16 @@ def compile_int8_gemm_4w(
     hooks: GemmHooks | None = None,
     col_amax_offset: int | None = None,
 ):
-    """Compile, once per configuration, the launcher of one 4-wave INT8 kernel.
+    """Compile, once per configuration, the launcher of one 4-wave INT8 or FP8 kernel.
 
     ``num_cu > 0`` makes the kernel persistent over that many workgroups.
+
+    ``fp8`` takes FP8 (E4M3) operands in the same layouts, with the same row and column
+    scales, in place of INT8.
+
+    ``swiglu`` (one plain projection) applies ``silu(gate) * up`` of a gate-up weight in the
+    epilogue and stores BF16 ``[M, N / 2]``. The weight's rows and the column scales come in
+    ``swiglu_weight_order``.
 
     ``bias`` adds a per-column FP32 bias in the epilogue. The column operand then holds
     the N column scales followed by the N biases.
@@ -312,13 +346,15 @@ def compile_int8_gemm_4w(
         raise ValueError("bias=True conflicts with a PrepSpec without bias")
     if prep is not None and amax:
         raise ValueError("amax is for an output without a prep, which writes its own")
+    if swiglu and (prep is not None or bias or amax or roles > 1):
+        raise ValueError("swiglu is for one plain projection")
     if prep is not None:
         bias = prep.bias
     if num_xcds is None:
         num_xcds = get_cdna4_num_xcds() if xcd_swizzle > 0 else 8
     num_xcds = int(num_xcds)
     validate_4wave_config(
-        K=K, xcd_swizzle=xcd_swizzle, num_cu=num_cu, num_xcds=num_xcds
+        K=K, xcd_swizzle=xcd_swizzle, num_cu=num_cu, num_xcds=num_xcds, fp8=fp8
     )
     validate_roles(
         roles=roles,
@@ -349,6 +385,7 @@ def compile_int8_gemm_4w(
     LL, LH, HL, HH = quadrant(0, 0), quadrant(1, 0), quadrant(0, 1), quadrant(1, 1)
     K_FIRST, K_SECOND = range(K_STEPS // 2), range(K_STEPS // 2, K_STEPS)
     ALL_K = range(K_STEPS)
+    HALF_TILES = HALF * HALF // 2
 
     def kk_major(pairs, kks):
         return [(i, j, kk) for kk in kks for (i, j) in pairs]
@@ -364,7 +401,19 @@ def compile_int8_gemm_4w(
         LH_ORDER[LH_SPLIT:] + kk_major(HL, ALL_K),
         kk_major(HH, ALL_K),
     )
-    assert sum(len(p) for p in PHASE_MFMAS) == WAVE_TILES * WAVE_TILES * K_STEPS
+    if fp8:
+        # An FP8 MFMA covers a K128 operand and runs twice an INT8 one's cycles: the same
+        # phases with half the MFMAs.
+        LH_ORDER = kk_major(LH, (0,))
+        LH_SPLIT = 6
+        PHASE_MFMAS = (
+            kk_major(LL[:HALF_TILES], (0,)),
+            kk_major(LL[HALF_TILES:], (0,)) + LH_ORDER[:LH_SPLIT],
+            LH_ORDER[LH_SPLIT:] + kk_major(HL, (0,)),
+            kk_major(HH, (0,)),
+        )
+    mfmas = WAVE_TILES * WAVE_TILES * (1 if fp8 else K_STEPS)
+    assert sum(len(p) for p in PHASE_MFMAS) == mfmas
 
     # Tile t + 2's A loads go in phase 2 and its B loads in phase 4, so the
     # waves' loads do not crowd one phase. At phase 3's wait, the A loads are
@@ -377,17 +426,20 @@ def compile_int8_gemm_4w(
     # the next block's LDS-DMA loads, and add to that tile's phase 3 wait.
     # Tile K_ITERS - 1's phase 3 wait, or with no next block tile
     # K_ITERS - 2's wait for everything, then covers them.
-    assert P3_VMCNT_TILE0 + StoreCRows.load_count(Int32Source, bias, prep) <= 63
+    Source = ScaledFp32Source if fp8 else Int32Source
+    assert P3_VMCNT_TILE0 + StoreCRows.load_count(Source, bias, prep) <= 63
     # Phase 1's last A-hi reads and phase 2's last B-hi reads must land
     # before the phase's barrier. Phase 2's A loads do not count against that
     # wait and run to the end of the phase.
-    P1_READS_END = len(PHASE_MFMAS[0]) - 6
-    P2_READS_END = len(PHASE_MFMAS[1]) - 6
+    READS_MARGIN = 3 if fp8 else 6
+    P1_READS_END = len(PHASE_MFMAS[0]) - READS_MARGIN
+    P2_READS_END = len(PHASE_MFMAS[1]) - READS_MARGIN
 
     _kname = format_kernel_name(
         make_4wave_kernel_name(
-            K=K, xcd_swizzle=xcd_swizzle, num_cu=num_cu, num_xcds=num_xcds
+            K=K, xcd_swizzle=xcd_swizzle, num_cu=num_cu, num_xcds=num_xcds, fp8=fp8
         )
+        + ("_swiglu" if swiglu else "")
         + ("_bias" if bias else "")
         + ("_prep" + prep.suffix if prep is not None else "")
         + ("_amax" if amax else "")
@@ -574,9 +626,12 @@ def compile_int8_gemm_4w(
             )
 
         def do_mfma(acc_values, a_values, b_values, i, j, kk):
-            acc_values[i][j] = _mfma_i8(
-                a_values[i][kk], b_values[j][kk], acc_values[i][j]
-            )
+            if const_expr(fp8):
+                acc_values[i][j] = _mfma_f8(a_values[i], b_values[j], acc_values[i][j])
+            else:
+                acc_values[i][j] = _mfma_i8(
+                    a_values[i][kk], b_values[j][kk], acc_values[i][j]
+                )
             return acc_values
 
         def spread(ops, first, last):
@@ -860,7 +915,7 @@ def compile_int8_gemm_4w(
             return acc_values, a_values, b_values
 
         store_c = StoreCRows(
-            Int32Source(A_scale, c_m),
+            Source(A_scale, c_m),
             Columns,
             C,
             c_m,
@@ -871,6 +926,7 @@ def compile_int8_gemm_4w(
             partials=Partials,
             amax=amax,
             planar_cols=role_cols if roles > 1 else 0,
+            swiglu=swiglu,
         )
 
         for role in range_constexpr(roles):
