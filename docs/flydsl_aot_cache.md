@@ -404,9 +404,8 @@ GEMM entries beneath their routed custom ops.
   and devices, and tuples of those (hashable: the key also looks the kernel up in memory). The disk digest uses a
   normalized form (`_normalize_key`): dtypes become strings, a device becomes
   only its type, since one `.o` serves every GPU. A device in `key` thus
-  separates entries in memory only, which the JIT path needs (§4.3). Anything
-  else raises, because its `repr` may hold a memory address and would give
-  every process a different digest.
+  separates entries in memory only. Anything else raises, because its `repr`
+  may hold a memory address and would give every process a different digest.
 - **Scalar types** come from the ABI in the object metadata, so a hit never
   builds `exe`. That matters: running the `compile_preshuffle_gemm(...)`
   factory alone costs about 230 ms of AST rewriting, and importing a kernel
@@ -607,9 +606,14 @@ cause is usually the same. Nothing raises and the launch runs. Caller bugs
 a bound launcher with such a `specialization_key` takes the JIT path, §6) and
 `verify` failures
 raise instead. On this path a handle only launches on the device it was
-compiled on (FlyDSL issue 4 in §7), so a wrapper whose factory is cached per
-device puts the device in `key`, as `gemm_a8w8_blockscale` does. A loaded
-entry works on every device.
+compiled on (FlyDSL issue 4 in §7), so `_run_compiled` keeps one launcher and
+its handles per GPU: the first GPU uses the launcher itself, each further GPU a
+copy with empty in-process caches, which reloads the build from FlyDSL's disk
+cache (`tensor_shim._launcher_on`). `_compile_and_keep` compiles the same
+launchers, and its callers keep one function per GPU. Both launch on the
+current GPU, so the caller makes the tensors' GPU current. A device in `key`,
+as `gemm_a8w8_blockscale` has, is not needed for this. A loaded entry works on
+every device.
 
 **The stream argument.** `torch.cuda.current_stream()` builds a Python
 stream object and costs about 5 us, more than half of a launch. Wrappers
@@ -748,8 +752,8 @@ Also verified (`AITER_FLYDSL_AOT_CACHE_DIR` fresh each time):
 - One entry launched on all 8 GPUs of one process gives identical results.
   `load_module` creates a HIP context only on the current device; another
   device loads the module on its first call there.
-- Alternating `cuda:0` and `cuda:1` in one process is correct. (Through the
-  JIT path, mode `0`, this fails at HEAD as well; see FlyDSL issue 4.)
+- Alternating `cuda:0` and `cuda:1` in one process is correct, and so it is
+  through the JIT path (§4.3).
 - `verify` mode passes on good entries and raises on a tampered `.o`.
 - Editing an unrelated kernel file still hits; editing
   `kernels/preshuffle_gemm.py` or the wrapper rebuilds only these entries,
@@ -838,6 +842,7 @@ launches through this cache:
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
 | `mxmoe_gemm2` | MX stage 2 (`mxmoe_dispatcher.get_g2`) | `bind_aot` under `get_g2`'s own key |
 | `moe_reduction` | stage-2 reduce | `aot_factory` |
+| `moe_clear_incomplete_rows` | A4W4 reduce scratch preparation (`moe_kernels._clear_incomplete_rows`) | `aot_factory` keyed by topk, row length in 32-bit words, local token count mode and device |
 | `moe_silu_and_mul_fq`, `moe_swiglu_and_mul` | the fused gate activation (+ quant + scale sort) of split-K stage 1 and of the CK-Tile stage 1 of an interleaved a8w4 call | `aot_factory` on the builders (`kernels/silu_and_mul_fq.py`, `kernels/swiglu_and_mul.py`); `moe_kernels._get_compiled_silu_fused` / `_get_compiled_swiglu` return `builder.lazy(...)` |
 
 Their call sites are unchanged, except the HGEMM, which launched through its
@@ -1059,11 +1064,29 @@ FlyDSL kernels those rows reach launch through these caches:
 |---|---|---|
 | `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
+| `iod_pack_gfx1250` | `iod_locality.pack` and the gfx1250 MXFP4 MoE replay | `build_pack.lazy()`, device key in memory only. Addresses, E, column and K-block counts, and gate interleaving are runtime arguments. |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
 | `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
 | `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
 | `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
+
+The gfx1250 MXFP4 MoE replay also builds the IOD weight packer. Its
+placeholder arguments are used only for compilation. To build just this
+entry in a configured gfx1250 build environment, run the following command
+with the same cache directory and compiler settings as the serving process.
+
+```bash
+COMPILE_ONLY=1 AITER_FLYDSL_AOT_CACHE=1 python -c '
+import torch
+from aiter.ops.flydsl.kernels.iod.pack import preload_iod_pack
+preload_iod_pack(torch.device("cuda"))'
+```
+
+The first pack in a new process loads the object. To move that load
+before weight preparation, call `preload_iod_pack` with the indexed
+device of the destination tensor outside graph capture. The disk entry
+is shared across devices with the same fingerprint.
 
 The other helper builders stay on the JIT path: no replay reaches them. They
 run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
@@ -1138,15 +1161,18 @@ that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 
 | Cache | Launcher | How |
 |---|---|---|
-| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
+| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias, large_batch)`; `specialization_key` is the device |
 | `layernorm_add` | `kernels/layernorm.py:build_fused_add_layernorm_module`, launched by `layernorm.py:layernorm_add_rows` for `layernorm2d_fwd_with_add` | `aot_factory` on `_layernorm_add_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
-| `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
-| `layernorm_add_smoothquant` | `kernels/layernorm.py:build_fused_add_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_add_smoothquant` | `aot_factory` on `_layernorm_add_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+| `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` and `layernorm2d_fwd_with_dynamicquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+| `layernorm_add_smoothquant` | `kernels/layernorm.py:build_fused_add_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_add_smoothquant` and `layernorm2d_fwd_with_add_dynamicquant` | `aot_factory` on `_layernorm_add_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
 
 The row length, the dtype, `eps`, whether there is an `x_bias` operand and,
 for the smoothquant kernels, the output type (`quant`: `"i8"` or `"fp8"`) are
 compile-time constants of the kernels, so each combination is one entry; the
-row count and each tensor's row stride are launch arguments. Every operand
+row count and each tensor's row stride are launch arguments. On gfx950,
+plain 4096-wide rows without input bias use a second cache entry for batches
+of at least 1024 rows (`large_batch=True`). This selects two waves per row.
+Smaller batches keep four waves per row. Every operand
 is a bare pointer, so a launcher knows no layout or dtype: the wrappers check
 that each of the `[M, N]` rows is contiguous, the parameters contiguous `[N]`
 and the dtypes the ones the key names (an fp8 output is written as bytes)
@@ -1291,7 +1317,8 @@ module global), which an entry on disk would not reflect.
 FlyDSL-side issues found with an earlier `flyc.load_module`. Issues 1-3 are
 fixed by the `load_module` FlyDSL ships (0.5.0.dev1039 here: first load about
 9 ms with no subprocess, one HIP context, a hit's host time below the JIT
-path's). Issue 4 is in the JIT path and remains.
+path's). Issue 4 is in the JIT path and remains in FlyDSL; `_run_compiled`
+works around it (§4.3).
 
 1. **The first load runs `rocm_agent_enumerator`** (~145 ms). It resolves the
    runtime libraries through `get_backend()`, which detects the target arch;
@@ -1311,7 +1338,8 @@ path's). Issue 4 is in the JIT path and remains.
    `JitFunction._mem_cache` is keyed without the device, so `flyc.compile` on
    another device returns a handle whose module is not loaded there:
    `hipErrorInvalidDevice`, printed, not raised. A loaded `.o` is not
-   affected.
+   affected. Code that calls `flyc.compile` itself and keeps the handle still
+   meets this, also with the device in its own key.
 
 - Nothing garbage-collects old fingerprint directories or source variants
   yet. Build directories (`.tmp-*`) left by a crashed process are removed
