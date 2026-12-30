@@ -48,7 +48,10 @@ and varlen attention; an optional PE slice; and padded head dims.  Top to bottom
    into window-edge, full and masked blocks, run the full ones through the
    pipeline when there are enough and the rest through `_attn_fwd_inner`, then
    normalize and store.
-6. `_get_config` (host): the tile for a shape, from DEFAULT.json.
+6. `_get_config` and `_get_m16_config` (host): the tile for a shape on 32x32 and on
+   16x16 MFMAs, from DEFAULT.json.
+7. `_attn_fwd_m16`: a second entry, on 16x16 MFMAs, for bf16 and fp16.  It has its own
+   softmax and shares the rest.
 """
 
 from triton.experimental import gluon
@@ -313,7 +316,7 @@ def head_split(head_dim, head_dim_pow2, min_hi):
 
 
 @gluon.constexpr_function
-def _head_slices(head_dim, head_dim_pow2, has_pe, is_fp8):
+def _head_slices(head_dim, head_dim_pow2, has_pe, is_fp8, mfma_m=32):
     """`(D_LO, D_HI_QK, D_HI_PV)`: how the head dim is issued.
 
     A padded head (96 -> 128) wastes part of every MFMA on padding.  When it saves
@@ -323,10 +326,12 @@ def _head_slices(head_dim, head_dim_pow2, has_pe, is_fp8):
     one padded LDS tile; slices are sub-views.  fp8 never splits.  With no split,
     `D_LO` is the whole padded width.
     """
-    hi_qk = 0 if has_pe or is_fp8 else head_split(head_dim, head_dim_pow2, 16)
+    # A 16x16 MFMA contracts 32 at a time.
+    min_qk = 16 if mfma_m == 32 else 32
+    hi_qk = 0 if has_pe or is_fp8 else head_split(head_dim, head_dim_pow2, min_qk)
     if hi_qk == 0:
         return head_dim_pow2, 0, 0
-    return head_dim_pow2 // 2, hi_qk, head_split(head_dim, head_dim_pow2, 32)
+    return head_dim_pow2 // 2, hi_qk, head_split(head_dim, head_dim_pow2, mfma_m)
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +358,8 @@ class MhaConfig:
     IS_FP8: gl.constexpr
     SCALE_ON_Q: gl.constexpr  # qk_scale folded into Q once (bf16)
     RETURN_SCORES: gl.constexpr
+    MFMA_M: gl.constexpr  # MFMA rows and columns: 32, or 16 in `_attn_fwd_m16`
+    ZERO_ORIGIN: gl.constexpr  # 16x16: softmax without a row max
     LAZY_THRESHOLD: gl.constexpr
     P_LIFT: gl.constexpr  # fp8: see `_FP8_P_LIFT`; 0.0 otherwise
     DTYPE: gl.constexpr  # K/V element type; also P's for P@V
@@ -387,17 +394,24 @@ class MhaConfig:
         DTYPE,
         KV_STRIDE_ALIGN,
         NUM_WARPS,
+        MFMA_M=32,
+        ZERO_ORIGIN=False,
     ):
         has_pe = BLOCK_DMODEL_PE > 0
         d_lo, d_hi_qk, d_hi_pv = _head_slices(
-            BLOCK_DMODEL, BLOCK_DMODEL_POW2, has_pe, IS_FP8
+            BLOCK_DMODEL, BLOCK_DMODEL_POW2, has_pe, IS_FP8, MFMA_M
         )
         elem_bits = DTYPE.primitive_bitwidth
+        if MFMA_M == 16:
+            mfma_k = 32
+        else:
+            mfma_k = 64 if IS_FP8 else (2 if elem_bits == 32 else 16)
         mfma = gl.amd.AMDMFMALayout(
             version=4,
-            instr_shape=[32, 32, 64 if IS_FP8 else (2 if elem_bits == 32 else 16)],
+            instr_shape=[MFMA_M, MFMA_M, mfma_k],
             transposed=True,
             warps_per_cta=[NUM_WARPS, 1],
+            tiles_per_warp=[BLOCK_M // (NUM_WARPS * MFMA_M), 1],
         )
         k_width = 16 if IS_FP8 else (1 if elem_bits == 32 else 8)
         pv_k_width = 1 if elem_bits == 32 else 4
@@ -431,6 +445,8 @@ class MhaConfig:
         self.IS_FP8 = gl.constexpr(IS_FP8)
         self.SCALE_ON_Q = gl.constexpr(SCALE_ON_Q)
         self.RETURN_SCORES = gl.constexpr(RETURN_SCORES)
+        self.MFMA_M = gl.constexpr(MFMA_M)
+        self.ZERO_ORIGIN = gl.constexpr(ZERO_ORIGIN)
         self.LAZY_THRESHOLD = gl.constexpr(LAZY_THRESHOLD)
         self.P_LIFT = gl.constexpr(_FP8_P_LIFT.value if IS_FP8 else 0.0)
         self.DTYPE = gl.constexpr(DTYPE)
@@ -783,16 +799,18 @@ def _dot_qk(cfg, q, q_pe, k, k_pe):
 
 
 @gluon.jit
-def _dot_pv(cfg, p_dot, v, v_hi, acc, acc2):
+def _dot_pv(cfg, p_dot, v, v_hi, acc, acc2, l_i):
     """P@V for one tile, into `acc` and, on a split P@V, `acc2`.  fp8's `p_dot`
-    is a pair: P and its `_fp8_p_scale`."""
+    is a pair: P and its `_fp8_p_scale`.  16x16 adds the row sum of P to `l_i` here."""
     p_scale = None
     if cfg.IS_FP8:
         p_dot, p_scale = p_dot
     acc = _mma(p_dot, v, acc, cfg.IS_FP8, p_scale)
     if cfg.D_HI_PV > 0:
         acc2 = _mma(p_dot, v_hi, acc2, cfg.IS_FP8, p_scale)
-    return acc, acc2
+    if cfg.MFMA_M == 16:
+        l_i = _row_sum_m16(cfg, p_dot, l_i)
+    return acc, acc2, l_i
 
 
 @gluon.jit
@@ -857,7 +875,7 @@ def _attn_softmax_pv(
     p = gl.convert_layout(
         p.to(v.dtype), layout=cfg.dotP, assert_trivial=v.dtype != gl.float32
     )
-    acc, acc2 = _dot_pv(cfg, p, v, v_hi, acc, acc2)
+    acc, acc2, l_i = _dot_pv(cfg, p, v, v_hi, acc, acc2, l_i)
 
     l_i = l_i * alpha + l_ij
     m_i = m_ij
@@ -922,7 +940,12 @@ def _rescale_lazy(acc, acc2, l_i, alpha, D_HI_PV: gl.constexpr):
         pack2: gl.constexpr = acc2.numel // (gl.num_warps() * 64)
         alpha2 = gl.broadcast(alpha[:, None], acc2)[0]
         (acc2,) = gl.map_elementwise(_rescale_pack, acc2, alpha2, pack=pack2)
-    l_i = gl.map_elementwise(_rescale_row, l_i, alpha)
+    if len(l_i.shape) == 2:  # 16x16: a tile of row sums
+        packl: gl.constexpr = l_i.numel // (gl.num_warps() * 64)
+        alphal = gl.broadcast(alpha[:, None], l_i)[0]
+        (l_i,) = gl.map_elementwise(_rescale_pack, l_i, alphal, pack=packl)
+    else:
+        l_i = gl.map_elementwise(_rescale_row, l_i, alpha)
     return acc, acc2, l_i
 
 
@@ -958,7 +981,7 @@ def _nan_max(a, b):
 
 
 @gluon.jit
-def _sc_vec1(cfg, qk, m_run, qk_scale):
+def _sc_vec1_m32(cfg, qk, m_run, qk_scale):
     """Compute the row max and five eighths of the softmax numerator."""
     # The NaN-propagating max lowers to v_maximum3 alone; the default one also
     # emits canonicalizing v_max copies inside the dot cluster.
@@ -993,7 +1016,7 @@ def _sc_vec1(cfg, qk, m_run, qk_scale):
 
 
 @gluon.jit
-def _sc_vec2(cfg, acc, acc2, l_i, p, alpha, qk_scale):
+def _sc_vec2_m32(cfg, acc, acc2, l_i, p, alpha, qk_scale):
     """Finish the numerator, update the sum, and prepare the PV operand."""
     if cfg.IS_FP8:
         p, p_shift = p
@@ -1024,6 +1047,25 @@ def _sc_vec2(cfg, acc, acc2, l_i, p, alpha, qk_scale):
         l_i += gl.sum(p, axis=1)
         p_dot = gl.convert_layout(p.to(cfg.DTYPE), cfg.dotP)
     return acc, acc2, l_i, p_dot
+
+
+@gluon.jit
+def _sc_vec1(cfg, qk, m_run, qk_scale):
+    if cfg.MFMA_M == 16:
+        res = _sc_vec1_m16(cfg, qk, m_run, qk_scale)
+    else:
+        res = _sc_vec1_m32(cfg, qk, m_run, qk_scale)
+    return res
+
+
+@gluon.jit
+def _sc_vec2(cfg, acc, acc2, l_i, p, alpha, qk_scale):
+    if cfg.MFMA_M == 16:
+        p_dot = _sc_vec2_m16(cfg, p, qk_scale)
+        res = acc, acc2, l_i, p_dot
+    else:
+        res = _sc_vec2_m32(cfg, acc, acc2, l_i, p, alpha, qk_scale)
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -1105,6 +1147,10 @@ def _attn_fwd_inner(
             acc, l_i, m_i = _attn_softmax_pv_fp8(
                 cfg, sd, acc, l_i, m_i, qk, v, qk_scale, offs_n, start_n, km.seqlen_k
             )
+        elif cfg.MFMA_M == 16:
+            acc, acc2, l_i, m_i = _attn_softmax_pv_m16(
+                cfg, acc, acc2, l_i, m_i, qk, v, v_hi
+            )
         else:
             acc, acc2, l_i, m_i = _attn_softmax_pv(
                 cfg, sd, acc, acc2, l_i, m_i, qk, v, v_hi, offs_n, start_n, km.seqlen_k
@@ -1165,6 +1211,10 @@ def _attn_fwd_pipelined(
     kv.copy_v(1, v_base, 1, v_step)
     if cfg.LAZY_THRESHOLD > 0:
         acc, acc2, l_i = _rescale_lazy(acc, acc2, l_i, alpha_c, cfg.D_HI_PV)
+    if cfg.MFMA_M == 16:
+        # WAR: K[1]'s read against K[3]'s write into slot 1.  LLVM can sink the read
+        # into the first dot1, while the other wave of the SIMD is one cluster ahead.
+        gl.barrier()
 
     # Main loop, unrolled 2x: over a pair of tiles the slots swap back, so every
     # slot index is a compile-time constant.
@@ -1183,7 +1233,7 @@ def _attn_fwd_pipelined(
                 v_dot, v_hi = kv.read_v(cur)
                 kv.copy_k(1 - cur, k_base, blk + 3, kt_step)
             with warp_pipeline_stage("dot2"):
-                acc, acc2 = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2)
+                acc, acc2, l_i = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2, l_i)
                 m_run, p_c, alpha_c = _sc_vec1(cfg, qk, m_run, qk_scale)
             cdna4_async.wait_group(1)
             with warp_pipeline_stage("mem2"):
@@ -1205,7 +1255,7 @@ def _attn_fwd_pipelined(
             v_dot, v_hi = kv.read_v(0)
             kv.copy_k(1, k_base, blk + 3, kt_step)
         with warp_pipeline_stage("dot2"):
-            acc, acc2 = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2)
+            acc, acc2, l_i = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2, l_i)
             m_run, p_c, alpha_c = _sc_vec1(cfg, qk, m_run, qk_scale)
         cdna4_async.wait_group(1)
         with warp_pipeline_stage("mem2"):
@@ -1226,7 +1276,7 @@ def _attn_fwd_pipelined(
     cdna4_async.wait_group(2)
     v_dot, v_hi = kv.read_v(s_nm3)
     acc, acc2, l_i, p_dot = _sc_vec2(cfg, acc, acc2, l_i, p_c, alpha_c, qk_scale)
-    acc, acc2 = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2)
+    acc, acc2, l_i = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2, l_i)
     m_run, p_c, alpha_c = _sc_vec1(cfg, qk, m_run, qk_scale)
     if cfg.LAZY_THRESHOLD > 0:
         acc, acc2, l_i = _rescale_lazy(acc, acc2, l_i, alpha_c, cfg.D_HI_PV)
@@ -1239,7 +1289,7 @@ def _attn_fwd_pipelined(
     cdna4_async.wait_group(1)
     v_dot, v_hi = kv.read_v(s_nm2)
     acc, acc2, l_i, p_dot = _sc_vec2(cfg, acc, acc2, l_i, p_c, alpha_c, qk_scale)
-    acc, acc2 = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2)
+    acc, acc2, l_i = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2, l_i)
     m_run, p_c, alpha_c = _sc_vec1(cfg, qk, m_run, qk_scale)
     if cfg.LAZY_THRESHOLD > 0:
         acc, acc2, l_i = _rescale_lazy(acc, acc2, l_i, alpha_c, cfg.D_HI_PV)
@@ -1247,7 +1297,7 @@ def _attn_fwd_pipelined(
     cdna4_async.wait_group(0)
     v_dot, v_hi = kv.read_v(s_nm1)
     acc, acc2, l_i, p_dot = _sc_vec2(cfg, acc, acc2, l_i, p_c, alpha_c, qk_scale)
-    acc, acc2 = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2)
+    acc, acc2, l_i = _dot_pv(cfg, p_dot, v_dot, v_hi, acc, acc2, l_i)
 
     return acc, acc2, l_i, m_run
 
@@ -2217,3 +2267,753 @@ def _get_config(
         return fwd_cfg["causal"]
     else:
         return fwd_cfg["default"]
+
+
+def _get_m16_config(
+    is_bf16: bool,
+    causal: bool,
+    varlen: bool,
+    pe_head_dim: int,
+    v_head_dim: int,
+    sliding_window: int,
+    seqlen_q: int,
+    seqlen_k: int,
+    batch: int,
+    num_q_heads: int,
+    num_cus: int,
+):
+    """The 16x16 config for a bf16 or fp16 call that does not return scores, or None where
+    the 32x32 kernel is faster.
+
+    Tile: the smallest one that gives each workgroup its own CU, or that holds all of Q.
+    Small tiles fill the GPU on a small grid; on a full one, a larger tile loads K and V
+    less often.  A causal grid counts half when its long and short workgroups share the
+    CUs evenly: with one batch, which starts longest first, or with varlen, where short
+    sequences leave workgroups empty.  With more full batches, two long ones can meet.
+
+    Each mode has a minimum K length for each tile (null: never).  fp16 needs the row
+    max, so it gains only from the small tile.  A head dim above 192 runs here at any K
+    length: a 32x32 tile has at least 32 rows per wave, and their accumulators do not fit
+    in the registers.
+    """
+    if not 16 < v_head_dim <= 256:
+        return None
+    # The bf16 rounding of P adds a little more error here: with a row max, the largest P
+    # is exactly 1.  It averages out less over a few keys.
+    if 0 <= sliding_window < 64:
+        return None
+    # A PE slice below 32 cannot be async-copied by 8 waves at BLOCK_N = 32.
+    if pe_head_dim > 0 and (pe_head_dim < 32 or v_head_dim > 128):
+        return None
+    cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
+    m16_cfg = load_config_json(f"{cfg_dir}/DEFAULT.json")["fwd_m16"]
+
+    if v_head_dim > 192:
+        shape = "wide_head"
+    elif v_head_dim > 128 or (pe_head_dim > 0 and v_head_dim > 64):
+        shape = "wide"
+    else:
+        shape = "default"
+    if shape == "wide_head":
+        mode = "wide_head"
+    elif not is_bf16:
+        mode = "fp16"
+    elif causal and sliding_window >= 0:
+        mode = "causal_window"
+    elif causal and varlen:
+        mode = "causal_varlen"
+    elif causal:
+        mode = "causal"
+    elif sliding_window >= 0:
+        mode = "window"
+    else:
+        mode = "default"
+
+    max_grid = num_cus * (2 if causal and (batch == 1 or varlen) else 1)
+    tiles = m16_cfg["tiles"][shape]
+    for tile, min_seqlen_k in zip(tiles, m16_cfg["min_seqlen_k"][mode]):
+        block_m = tile["BLOCK_M"]
+        grid = batch * num_q_heads * -(-seqlen_q // block_m)
+        if seqlen_q <= block_m or grid <= max_grid:
+            break
+    if min_seqlen_k is None or seqlen_k < min_seqlen_k:
+        return None
+    return {**m16_cfg["common"], **tile}
+
+
+# ---------------------------------------------------------------------------
+# 7. The 16x16 MFMA kernel
+# ---------------------------------------------------------------------------
+#
+# `_attn_fwd_m16` is a second entry, for bf16 and fp16.  At the power limit, 16x16 MFMAs
+# use less power per cycle than 32x32 ones, so the clock is higher; and they allow a
+# 64-row tile, which fills the GPU on a small grid.  The host picks the entry
+# (`_get_m16_config`).
+#
+# Layouts, LDS staging, masks, scores and both K loops are shared with `_attn_fwd`.  What
+# differs is the softmax.  A 16x16 MFMA spreads a row over 4 lanes instead of 2, so a row
+# max or a row sum on the VALU costs more:
+#
+# Row sum: l = P @ ones, one more MFMA column.  l is `[BLOCK_M, 16]`, 16 equal columns.
+#
+# Zero origin (bf16): bf16 has the exponent range of fp32, so P = exp2(s) needs no row
+# max.  `_zero_origin_ok` checks the result of a workgroup.  If a row fails, the
+# workgroup repeats all its keys with a lazy row max, which doubles its time.  In log2
+# units, a row fails if a score is above ~115, if all its scores are below ~-60, or if it
+# has an inf or a NaN.  fp16 has too few exponent bits for this and always uses the lazy
+# row max.
+
+
+@gluon.jit
+def _row_sum_m16(cfg, p_dot, l_i):
+    """`l_i` plus the row sum of P, as P @ ones."""
+    ones = gl.full([cfg.BLOCK_N, 16], 1.0, dtype=cfg.DTYPE, layout=cfg.dotV)
+    return _mma(p_dot, ones, l_i, False)
+
+
+@gluon.jit
+def _exp2_m16(qk, m, qk_scale, SCALED: gl.constexpr):
+    """exp2(score - m), with `qk` the scaled or unscaled score and `m` in log2 units.
+
+    A lane holds two rows, so a packed subtract reads one m for both of its halves.  Keep
+    m the first operand: as the second one, or in an fma, that can give a packed op with
+    `op_sel:[0,1]`, which gfx950 does not support (random wrong rows) but LLVM emits.
+    """
+    if SCALED:
+        x = -(m[:, None] - qk)
+    else:
+        x = ((m * (1.0 / qk_scale))[:, None] - qk) * -qk_scale
+    return gl.exp2(x)
+
+
+@gluon.jit
+def _attn_softmax_pv_m16(cfg, acc, acc2, l_i, m_i, qk, v, v_hi):
+    """Softmax and P@V of one tile of scaled scores, for the one-tile loop."""
+    if cfg.ZERO_ORIGIN:
+        p = gl.exp2(qk)
+    else:
+        m_new = gl.maximum(m_i, gl.max(qk, 1))
+        p = _exp2_m16(qk, m_new, 1.0, True)
+        alpha = gl.exp2(m_i - m_new)[:, None]
+        m_i = m_new
+        l_i = l_i * alpha
+        acc = acc * alpha
+        if cfg.D_HI_PV > 0:
+            acc2 = acc2 * alpha
+    p = gl.convert_layout(p.to(v.dtype), layout=cfg.dotP, assert_trivial=True)
+    acc, acc2, l_i = _dot_pv(cfg, p, v, v_hi, acc, acc2, l_i)
+    return acc, acc2, l_i, m_i
+
+
+@gluon.jit
+def _sc_vec1_m16(cfg, qk, m_run, qk_scale):
+    """The pipeline's work on the scores of one tile in the dot2 cluster: half of the
+    exp2, or the lazy row max.  Returns `(m_run, p, alpha)`; `p` goes to `_sc_vec2_m16`.
+    """
+    if cfg.ZERO_ORIGIN:
+        q_lo, q_hi = _split_columns(qk)
+        res = m_run, (gl.exp2(q_lo), q_hi), m_run
+    else:
+        # The max chain fills this cluster; all of exp2 waits for `_sc_vec2_m16`.
+        tile_max = gl.reduce(qk, 1, _nan_max)
+        if not cfg.SCALE_ON_Q:
+            tile_max = tile_max * qk_scale
+        m_new = _nan_max(m_run, tile_max)
+        m_new = gl.where(m_new - m_run > cfg.LAZY_THRESHOLD, m_new, m_run)
+        res = m_new, (qk, m_new), gl.exp2(m_run - m_new)
+    return res
+
+
+@gluon.jit
+def _sc_vec2_m16(cfg, p, qk_scale):
+    """The rest of that tile's exp2, in the next dot1 cluster, cast for P@V."""
+    if cfg.ZERO_ORIGIN:
+        p_lo, q_hi = p
+        p = _join_columns(p_lo, gl.exp2(q_hi))
+    else:
+        qk, m = p
+        p = _exp2_m16(qk, m, qk_scale, cfg.SCALE_ON_Q)
+    return gl.convert_layout(p.to(cfg.DTYPE), cfg.dotP)
+
+
+@gluon.jit
+def _zero_origin_ok(cfg, acc, acc2, l_i, needed):
+    """Whether the zero-origin pass is exact in every row in `needed`: no P overflowed,
+    and the largest P of a row is a normal number.  All waves get the same answer, because
+    they must repeat the pass together."""
+    FLT_MAX: gl.constexpr = 3.4028234663852886e38
+    l_row = gl.max(l_i, axis=1)
+    acc_max = gl.reduce(gl.abs(acc), 1, _nan_max)
+    row_ok = (l_row >= 2.0**-60) & (l_row <= FLT_MAX) & (acc_max <= FLT_MAX)
+    if cfg.D_HI_PV > 0:
+        row_ok = row_ok & (gl.reduce(gl.abs(acc2), 1, _nan_max) <= FLT_MAX)
+    return gl.sum(gl.where(needed & ~row_ok, 1, 0), axis=0) == 0
+
+
+@gluon.jit
+def _kv_pass_m16(
+    cfg,
+    kv,
+    q,
+    q_pe,
+    qk_scale,
+    m_init,
+    k_base,
+    v_base,
+    blocks,
+    start_m,
+    seqlen_q,
+    seqlen_k,
+    window_min,
+    IS_CAUSAL: gl.constexpr,
+    SLIDING_WINDOW: gl.constexpr,
+    ENABLE_SINK: gl.constexpr,
+):
+    """All keys of one M-block; `blocks` is what `_classify_k_blocks` returned.  Returns
+    the unnormalized output `(acc, acc2)`, the row sum and the row max."""
+    BLOCK_N: gl.constexpr = cfg.BLOCK_N
+    (
+        n_blocks,
+        n_extra_tokens,
+        skipped_blocks,
+        window_blocks,
+        masked_blocks,
+        n_full_blocks,
+    ) = blocks
+    block_min = skipped_blocks * BLOCK_N
+    block_max = n_blocks * BLOCK_N
+
+    l_init = 1.0
+    if cfg.ZERO_ORIGIN:
+        # The sink's term enters l at its own value, and the origin stays 0.
+        l_init = gl.exp2(m_init) if ENABLE_SINK else 0.0
+        m_init = 0.0
+    m_i = gl.full(
+        [cfg.BLOCK_M], m_init, dtype=gl.float32, layout=gl.SliceLayout(1, cfg.mfma)
+    )
+    l_i = gl.full([cfg.BLOCK_M, 16], l_init, dtype=gl.float32, layout=cfg.mfma)
+    acc = gl.zeros([cfg.BLOCK_M, cfg.D_LO], dtype=gl.float32, layout=cfg.mfma)
+    if cfg.D_HI_PV > 0:
+        acc2 = gl.zeros([cfg.BLOCK_M, cfg.D_HI_PV], dtype=gl.float32, layout=cfg.mfma)
+    else:
+        acc2 = acc  # never touched without a split P@V
+
+    # Window-edge blocks.
+    if SLIDING_WINDOW >= 0:
+        k_base += skipped_blocks * BLOCK_N * kv.stride_kn
+        v_base += skipped_blocks * BLOCK_N * kv.stride_vn
+        if window_blocks > 0:
+            km = KeyMask(
+                _rows(cfg, start_m), seqlen_q, seqlen_k, n_extra_tokens, window_min
+            )
+            acc, acc2, l_i, m_i = _attn_fwd_inner(
+                cfg,
+                kv,
+                None,
+                km,
+                acc,
+                acc2,
+                l_i,
+                m_i,
+                q,
+                q_pe,
+                k_base,
+                v_base,
+                block_min,
+                block_min + window_blocks * BLOCK_N,
+                qk_scale,
+                WINDOW_MASK=True,
+            )
+            k_base += window_blocks * BLOCK_N * kv.stride_kn
+            v_base += window_blocks * BLOCK_N * kv.stride_vn
+            block_min = block_min + window_blocks * BLOCK_N
+
+    # Full blocks, on the same terms as in `_attn_fwd`.
+    pipelined = False
+    if cfg.NUM_WARPS >= 8 or not cfg.HAS_PE:  # noqa: SIM102
+        if n_full_blocks >= _MIN_PIPE_BLOCKS:
+            pipelined = True
+            acc, acc2, l_i, m_i = _attn_fwd_pipelined(
+                cfg,
+                kv,
+                acc,
+                acc2,
+                l_i,
+                m_i,
+                q,
+                q_pe,
+                k_base,
+                v_base,
+                n_full_blocks,
+                qk_scale,
+            )
+            block_min = block_min + n_full_blocks * BLOCK_N
+            block_max = n_blocks * BLOCK_N
+            gl.barrier()  # WAR: the pipeline's last LDS reads vs. the next copies
+
+    km = KeyMask(_rows(cfg, start_m), seqlen_q, seqlen_k, n_extra_tokens, window_min)
+    if (not pipelined) and n_full_blocks > 0:
+        block_max = block_min + n_full_blocks * BLOCK_N
+        acc, acc2, l_i, m_i = _attn_fwd_inner(
+            cfg,
+            kv,
+            None,
+            km,
+            acc,
+            acc2,
+            l_i,
+            m_i,
+            q,
+            q_pe,
+            k_base,
+            v_base,
+            block_min,
+            block_max,
+            qk_scale,
+        )
+        block_min = block_max
+        block_max = n_blocks * BLOCK_N
+
+    # Masked blocks: the causal diagonal and the ragged end of K.
+    if masked_blocks > 0:
+        k_base += n_full_blocks * BLOCK_N * kv.stride_kn
+        v_base += n_full_blocks * BLOCK_N * kv.stride_vn
+        acc, acc2, l_i, m_i = _attn_fwd_inner(
+            cfg,
+            kv,
+            None,
+            km,
+            acc,
+            acc2,
+            l_i,
+            m_i,
+            q,
+            q_pe,
+            k_base,
+            v_base,
+            block_min,
+            block_max,
+            qk_scale,
+            WINDOW_MASK=SLIDING_WINDOW >= 0,
+            IS_CAUSAL=IS_CAUSAL,
+            MASK_STEPS=True,
+        )
+
+    return acc, acc2, l_i, m_i
+
+
+@gluon.jit
+def _store_rows_m16(
+    cfg,
+    acc,
+    acc2,
+    lse,
+    o_base,
+    lse_base,
+    start_m,
+    seqlen_q,
+    stride_om,
+    stride_on,
+    stride_lse_m,
+    BLOCK_DMODEL_OUT: gl.constexpr,
+):
+    """Store the output and the LSE (when `lse_base` is not None) of one M-block."""
+    BLOCK_M: gl.constexpr = cfg.BLOCK_M
+    if lse_base is not None:
+        offs_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.mfma))
+        gl.amd.cdna4.buffer_store(
+            lse,
+            ptr=lse_base,
+            offsets=(offs_m * stride_lse_m).to(gl.int32),
+            mask=_rows(cfg, start_m) < seqlen_q,
+        )
+    _store_out(
+        acc,
+        o_base,
+        start_m * BLOCK_M,
+        seqlen_q,
+        stride_om,
+        stride_on,
+        0,
+        cfg.D_LO,
+        BLOCK_DMODEL_OUT,
+        BLOCK_M,
+        8,
+        cfg.NUM_WARPS,
+    )
+    if cfg.D_HI_PV > 0:
+        _store_out(
+            acc2,
+            o_base,
+            start_m * BLOCK_M,
+            seqlen_q,
+            stride_om,
+            stride_on,
+            cfg.D_LO,
+            cfg.D_HI_PV,
+            BLOCK_DMODEL_OUT,
+            BLOCK_M,
+            8,
+            cfg.NUM_WARPS,
+        )
+
+
+_attn_fwd_m16_repr = make_kernel_repr(
+    "_attn_fwd_m16_gluon",
+    [
+        "IS_CAUSAL",
+        "NUM_Q_HEADS",
+        "NUM_K_HEADS",
+        "BLOCK_M",
+        "BLOCK_N",
+        "BLOCK_DMODEL",
+        "HEAD_STRIDE_ALIGN",
+        "VARLEN",
+        "NUM_XCD",
+        "USE_INT64_STRIDES",
+        "ENABLE_SINK",
+        "SLIDING_WINDOW",
+        "LAZY_RESCALE_THRESHOLD",
+    ],
+)
+
+
+@gluon.jit(repr=_attn_fwd_m16_repr)
+def _attn_fwd_m16(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    o_ptr,
+    softmax_lse_ptr,
+    s_dmask_ptr,
+    descale_q_ptr,
+    descale_k_ptr,
+    descale_v_ptr,
+    sink_ptr,
+    sm_scale,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    SEQLEN_Q,
+    SEQLEN_K,
+    stride_qz_in,
+    stride_qh_in,
+    stride_qm_in,
+    stride_qk_in,
+    stride_kz_in,
+    stride_kh_in,
+    stride_kn_in,
+    stride_kk_in,
+    stride_vz_in,
+    stride_vh_in,
+    stride_vn_in,
+    stride_vk_in,
+    stride_oz_in,
+    stride_oh_in,
+    stride_om_in,
+    stride_on_in,
+    stride_lse_z_in,
+    stride_lse_h_in,
+    stride_lse_m_in,
+    stride_sd_z_in,
+    stride_sd_h_in,
+    stride_sd_m_in,
+    stride_sd_n_in,
+    stride_descale_q_z_in,
+    stride_descale_k_z_in,
+    stride_descale_v_z_in,
+    NUM_Q_HEADS: gl.constexpr,
+    NUM_K_HEADS: gl.constexpr,
+    IS_CAUSAL: gl.constexpr,
+    VARLEN: gl.constexpr,
+    BATCH,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_DMODEL: gl.constexpr,
+    BLOCK_DMODEL_POW2: gl.constexpr,
+    BLOCK_DMODEL_PE: gl.constexpr,
+    BLOCK_DMODEL_OUT: gl.constexpr,
+    NUM_XCD: gl.constexpr,
+    USE_INT64_STRIDES: gl.constexpr,
+    IS_FP8: gl.constexpr,
+    FP8_MAX: gl.constexpr,
+    ENABLE_SINK: gl.constexpr,
+    SLIDING_WINDOW: gl.constexpr,
+    RETURN_SCORES: gl.constexpr,
+    HEAD_STRIDE_ALIGN: gl.constexpr,
+    KV_STRIDE_ALIGN: gl.constexpr,
+    SCALE_ON_Q: gl.constexpr,
+    LAZY_RESCALE_THRESHOLD: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """The arguments are those of `_attn_fwd`, so the host launches either kernel the same
+    way.  The fp8 and scores ones are unused."""
+    DTYPE: gl.constexpr = k_ptr.dtype.element_ty
+    ZERO_ORIGIN: gl.constexpr = DTYPE == gl.bfloat16
+    gl.static_assert(DTYPE == gl.bfloat16 or DTYPE == gl.float16, "bf16 or fp16 only")
+    gl.static_assert(not RETURN_SCORES, "the 32x32 kernel returns scores")
+    gl.static_assert(LAZY_RESCALE_THRESHOLD > 0, "the row max is always lazy")
+    gl.static_assert(
+        kv_async_copy_ok(
+            BLOCK_DMODEL_POW2,
+            BLOCK_DMODEL_PE,
+            BLOCK_N,
+            num_warps,
+            DTYPE.primitive_bitwidth,
+            KV_STRIDE_ALIGN,
+        ),
+        "K/V cannot be async-copied for this tile; the host must make K/V contiguous",
+    )
+    cfg = MhaConfig(
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_DMODEL,
+        BLOCK_DMODEL_POW2,
+        BLOCK_DMODEL_PE,
+        False,
+        SCALE_ON_Q,
+        False,
+        0.0 if ZERO_ORIGIN else LAZY_RESCALE_THRESHOLD,
+        DTYPE,
+        KV_STRIDE_ALIGN,
+        num_warps,
+        MFMA_M=16,
+        ZERO_ORIGIN=ZERO_ORIGIN,
+    )
+    RCP_LN2: gl.constexpr = 1.4426950408889634
+    LN2: gl.constexpr = 0.6931471824645996
+
+    INT64: gl.constexpr = USE_INT64_STRIDES
+    stride_qz = _stride(stride_qz_in, INT64)
+    stride_qh = _stride(stride_qh_in, INT64)
+    stride_qm = _stride(stride_qm_in, INT64)
+    stride_qk = _stride(stride_qk_in, INT64)
+    stride_kz = _stride(stride_kz_in, INT64)
+    stride_kh = _stride(stride_kh_in, INT64)
+    stride_kn = _stride(stride_kn_in, INT64)
+    stride_kk = _stride(stride_kk_in, INT64)
+    stride_vz = _stride(stride_vz_in, INT64)
+    stride_vh = _stride(stride_vh_in, INT64)
+    stride_vn = _stride(stride_vn_in, INT64)
+    stride_vk = _stride(stride_vk_in, INT64)
+    stride_oz = _stride(stride_oz_in, INT64)
+    stride_oh = _stride(stride_oh_in, INT64)
+    stride_om = _stride(stride_om_in, INT64)
+    stride_on = _stride(stride_on_in, INT64)
+    stride_lse_z = _stride(stride_lse_z_in, INT64)
+    stride_lse_h = _stride(stride_lse_h_in, INT64)
+    stride_lse_m = _stride(stride_lse_m_in, INT64)
+
+    # The alignment the host measured: see `_attn_fwd`.
+    if KV_STRIDE_ALIGN > 1:
+        stride_kz = gl.multiple_of(stride_kz, KV_STRIDE_ALIGN)
+        stride_kh = gl.multiple_of(stride_kh, KV_STRIDE_ALIGN)
+        stride_kn = gl.multiple_of(stride_kn, KV_STRIDE_ALIGN)
+        stride_vz = gl.multiple_of(stride_vz, KV_STRIDE_ALIGN)
+        stride_vh = gl.multiple_of(stride_vh, KV_STRIDE_ALIGN)
+        stride_vn = gl.multiple_of(stride_vn, KV_STRIDE_ALIGN)
+
+    off_z, off_q_head, start_m = _remap_xcd(
+        gl.cdiv(SEQLEN_Q, BLOCK_M), BATCH, NUM_Q_HEADS, NUM_XCD, IS_CAUSAL
+    )
+    if VARLEN:
+        q_start = gl.load(cu_seqlens_q + off_z)
+        seqlen_q = gl.load(cu_seqlens_q + off_z + 1) - q_start
+        if start_m * BLOCK_M >= seqlen_q:
+            return
+        k_start = gl.load(cu_seqlens_k + off_z)
+        seqlen_k = gl.load(cu_seqlens_k + off_z + 1) - k_start
+    else:
+        q_start = 0
+        k_start = 0
+        seqlen_q = SEQLEN_Q
+        seqlen_k = SEQLEN_K
+
+    grp_sz: gl.constexpr = NUM_Q_HEADS // NUM_K_HEADS
+    off_k_head = off_q_head // grp_sz
+    qh_off = off_q_head * stride_qh
+    kh_off = off_k_head * stride_kh
+    vh_off = off_k_head * stride_vh
+    if HEAD_STRIDE_ALIGN > 1:
+        qh_off = gl.multiple_of(qh_off, HEAD_STRIDE_ALIGN)
+        kh_off = gl.multiple_of(kh_off, HEAD_STRIDE_ALIGN)
+        vh_off = gl.multiple_of(vh_off, HEAD_STRIDE_ALIGN)
+
+    qk_scale = sm_scale * RCP_LN2
+    q, q_pe = _load_q(
+        cfg,
+        q_ptr,
+        off_z,
+        qh_off,
+        q_start,
+        start_m,
+        seqlen_q,
+        stride_qz,
+        stride_qm,
+        stride_qk,
+        qk_scale,
+        NUM_Q_HEADS,
+    )
+    k_base = k_ptr + off_z * stride_kz + kh_off + k_start * stride_kn
+    v_base = v_ptr + off_z * stride_vz + vh_off + k_start * stride_vn
+    kv = KVStage.initialize(
+        cfg, k_ptr, v_ptr, stride_kk, stride_kn, stride_vk, stride_vn
+    )
+    o_base = (
+        o_ptr
+        + off_z * stride_oz
+        + off_q_head * stride_oh
+        + q_start * stride_om
+        + start_m * BLOCK_M * stride_om
+    )
+    if softmax_lse_ptr is not None:
+        lse_base = (
+            softmax_lse_ptr
+            + off_z * stride_lse_z
+            + off_q_head * stride_lse_h
+            + q_start * stride_lse_m
+            + start_m * BLOCK_M * stride_lse_m
+        )
+    else:
+        lse_base = None
+
+    # The initial row max, as in `_attn_fwd`: the sink, or a finite one with a window,
+    # which can mask whole rows of a block.
+    if ENABLE_SINK:
+        m_init = gl.fma(gl.load(sink_ptr + off_q_head).to(gl.float32), RCP_LN2, 0.0)
+    elif SLIDING_WINDOW >= 0:
+        m_init = -1.0e30
+    else:
+        m_init = float("-inf")
+    # Lowest key each row may attend; like the causal mask, bottom-right aligned.
+    if SLIDING_WINDOW >= 0:
+        window_min = _rows(cfg, start_m) + (seqlen_k - seqlen_q - SLIDING_WINDOW)
+    else:
+        window_min = None
+
+    blocks = _classify_k_blocks(
+        start_m, seqlen_q, seqlen_k, BLOCK_M, BLOCK_N, IS_CAUSAL, SLIDING_WINDOW
+    )
+    if IS_CAUSAL:  # noqa: SIM102
+        if blocks[0] <= 0:
+            # A causal M-block that sees no key: zero output, zero LSE.  Built in
+            # _store_out's layout: a conversion takes LDS, and with it a CU has room for
+            # only one workgroup.
+            acc = gl.zeros(
+                [BLOCK_M, cfg.D_LO],
+                dtype=gl.float32,
+                layout=_make_load_layout(cfg.D_LO, 8, num_warps, False),
+            )
+            if cfg.D_HI_PV > 0:
+                acc2 = gl.zeros(
+                    [BLOCK_M, cfg.D_HI_PV],
+                    dtype=gl.float32,
+                    layout=_make_load_layout(cfg.D_HI_PV, 8, num_warps, False),
+                )
+            else:
+                acc2 = acc
+            lse = gl.zeros(
+                [BLOCK_M], dtype=gl.float32, layout=gl.SliceLayout(1, cfg.mfma)
+            )
+            _store_rows_m16(
+                cfg,
+                acc,
+                acc2,
+                lse,
+                o_base,
+                lse_base,
+                start_m,
+                seqlen_q,
+                stride_om,
+                stride_on,
+                stride_lse_m,
+                BLOCK_DMODEL_OUT,
+            )
+            return
+
+    acc, acc2, l_i, m_i = _kv_pass_m16(
+        cfg,
+        kv,
+        q,
+        q_pe,
+        qk_scale,
+        m_init,
+        k_base,
+        v_base,
+        blocks,
+        start_m,
+        seqlen_q,
+        seqlen_k,
+        window_min,
+        IS_CAUSAL,
+        SLIDING_WINDOW,
+        ENABLE_SINK,
+    )
+    if ZERO_ORIGIN:
+        # Rows past the end of Q, and rows before the causal start, may see no key.
+        rows = _rows(cfg, start_m)
+        needed = rows < seqlen_q
+        if IS_CAUSAL:
+            needed = needed & (rows >= seqlen_q - seqlen_k)
+        if not _zero_origin_ok(cfg, acc, acc2, l_i, needed):
+            gl.barrier()  # WAR: the first pass's last LDS reads vs. the next copies
+            online_cfg = MhaConfig(
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_DMODEL,
+                BLOCK_DMODEL_POW2,
+                BLOCK_DMODEL_PE,
+                False,
+                SCALE_ON_Q,
+                False,
+                LAZY_RESCALE_THRESHOLD,
+                DTYPE,
+                KV_STRIDE_ALIGN,
+                num_warps,
+                MFMA_M=16,
+            )
+            acc, acc2, l_i, m_i = _kv_pass_m16(
+                online_cfg,
+                kv,
+                q,
+                q_pe,
+                qk_scale,
+                m_init,
+                k_base,
+                v_base,
+                blocks,
+                start_m,
+                seqlen_q,
+                seqlen_k,
+                window_min,
+                IS_CAUSAL,
+                SLIDING_WINDOW,
+                ENABLE_SINK,
+            )
+
+    l_row = gl.max(l_i, axis=1)  # 16 equal columns
+    l_recip = (1.0 / l_row)[:, None]
+    acc = acc * l_recip
+    if cfg.D_HI_PV > 0:
+        acc2 = acc2 * l_recip
+    lse = (m_i + gl.log2(l_row)) * LN2
+    if IS_CAUSAL:
+        # Rows before the causal start saw only -inf scores and hold NaN; zero them.
+        row_ok = _rows(cfg, start_m) >= seqlen_q - seqlen_k
+        acc = gl.where(row_ok[:, None], acc, 0.0)
+        if cfg.D_HI_PV > 0:
+            acc2 = gl.where(row_ok[:, None], acc2, 0.0)
+        lse = gl.where(row_ok, lse, 0.0)
+    _store_rows_m16(
+        cfg,
+        acc,
+        acc2,
+        lse,
+        o_base,
+        lse_base,
+        start_m,
+        seqlen_q,
+        stride_om,
+        stride_on,
+        stride_lse_m,
+        BLOCK_DMODEL_OUT,
+    )

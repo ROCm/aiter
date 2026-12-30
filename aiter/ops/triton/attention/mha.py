@@ -20,7 +20,13 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
     _attn_fwd as _gluon_attn_fwd,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
+    _attn_fwd_m16 as _gluon_attn_fwd_m16,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
     _get_config as _get_gluon_config,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
+    _get_m16_config as _get_gluon_m16_config,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
     kv_async_copy_ok as _gluon_kv_async_copy_ok,
@@ -33,7 +39,7 @@ from aiter.ops.triton.attention.mha_fused_bwd import flash_attn_fused_backward
 from aiter.ops.triton.attention.mha_onekernel_bwd import flash_attn_onekernel_backward
 from aiter.ops.triton.utils import types
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
@@ -426,6 +432,28 @@ def _gluon_flash_attn_forward(
             f"(got q={q.dtype}, k={k.dtype}, v={v.dtype})"
         )
 
+    # The 16x16 kernel does not return scores, and its fp16 path divides by the scale.
+    kernel = _gluon_attn_fwd
+    if (
+        config is None
+        and not return_softmax
+        and (q.dtype == torch.bfloat16 or (q.dtype == torch.float16 and sm_scale > 0))
+    ):
+        config = _get_gluon_m16_config(
+            is_bf16=q.dtype == torch.bfloat16,
+            causal=causal,
+            varlen=varlen,
+            pe_head_dim=pe_head_dim,
+            v_head_dim=v_head_dim,
+            sliding_window=sliding_window,
+            seqlen_q=int(max_seqlen_q) if varlen else q.shape[1],
+            seqlen_k=seqlen_k_max,
+            batch=cu_seqlens_q.numel() - 1 if varlen else q.shape[0],
+            num_q_heads=q.shape[-2],
+            num_cus=get_num_sms(),
+        )
+        if config is not None:
+            kernel = _gluon_attn_fwd_m16
     if config is None:
         config = _get_gluon_config(
             is_fp8=IS_FP8,
@@ -612,7 +640,7 @@ def _gluon_flash_attn_forward(
         and bool(config.get("LAZY_RESCALE_THRESHOLD"))
         and seqlen_k_max >= _GLUON_MIN_PIPE_BLOCKS.value * BLOCK_N + BLOCK_M
     )
-    _gluon_attn_fwd[grid](
+    kernel[grid](
         q,
         k,
         v,
