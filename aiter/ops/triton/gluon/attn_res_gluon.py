@@ -31,6 +31,49 @@ def _table():
     )
 
 
+# Repeated attn_res() calls. All that a call derives for its launch follows from
+# _plan_key(), so that a later call with an equal key only passes on its own tensors.
+_PLANS = {}
+_MAX_PLANS = 1024
+
+
+def _plan_key(tensors, *options):
+    specs = [
+        None if x is None else (x.shape, x.stride(), x.device, _ar._tensor_spec(x))
+        for x in tensors
+    ]
+    return (*options, *specs)
+
+
+class _Plan:
+    """The launch of an attn_res() call without its tensors."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def save(self, key, grid, argv, kernel, num_warps):
+        # The producer also takes the norm weight again and two buffers it does not use.
+        self.spare = kernel is _attn_res_produce_kernel
+        self.after = argv[11:] if self.spare else argv[7:]
+        self.launch = (key, grid, {"num_warps": num_warps}, kernel, kernel.arg_names)
+        if len(_PLANS) >= _MAX_PLANS:
+            _PLANS.clear()
+        _PLANS[self.key] = self
+
+    def replay(self, prefix, delta, blocks, *weights):
+        out = torch.empty_like(prefix, memory_format=torch.contiguous_format)
+        argv = (prefix, delta, blocks, *weights, out)
+        if self.spare:
+            mix, stats = (
+                torch.empty((1,), device=prefix.device, dtype=torch.float32)
+                for _ in range(2)
+            )
+            argv += (None, weights[0], mix, stats)
+        key, grid, tune, kernel, names = self.launch
+        _ar._launch_attn_res(key, grid, argv + self.after, tune, kernel, names)
+        return out
+
+
 class _ScheduledLaunch:
     """Save static arguments only. Each call supplies live inputs and outputs."""
 
@@ -98,7 +141,7 @@ def _prepare(calls, groups, num_tokens):
     return steps, triton.runtime.driver.active.get_current_stream(device.index)
 
 
-def _launch(kernel, grid, num_warps, *args, _step=None, **constexprs):
+def _launch(kernel, grid, num_warps, *args, _step=None, _plan=None, **constexprs):
     """kernel[(grid,)](*args, **constexprs) through the Triton path's launch cache."""
     argv = args + tuple(constexprs[n] for n in kernel.arg_names[len(args) :])
     key = None
@@ -115,8 +158,9 @@ def _launch(kernel, grid, num_warps, *args, _step=None, **constexprs):
     _ar._launch_attn_res(
         key, grid, argv, {"num_warps": num_warps}, kernel, kernel.arg_names
     )
-    if _step is not None and key is not None:
-        _step.save(key, grid, argv, kernel, num_warps)
+    for saved in (_step, _plan):
+        if saved is not None and key is not None:
+            saved.save(key, grid, argv, kernel, num_warps)
 
 
 @functools.lru_cache
@@ -253,6 +297,7 @@ def attn_res_produce(
     out_scale=None,
     launch=None,
     _step=None,
+    _plan=None,
 ):
     """One call; with w_next [K, H] it also returns the mixtures [T, K, H] and stats [T, K, 2] of the next K calls."""
     norm_weight, qk_weight, output_norm_weight = _check(
@@ -324,6 +369,7 @@ def attn_res_produce(
         eps,
         output_norm_eps,
         _step=_step,
+        _plan=_plan,
         HIDDEN=H,
         NUM_BLOCKS=num_blocks,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
@@ -505,6 +551,29 @@ def attn_res(
     _step=None,
 ):
     """One AttnRes call. Returns out, or (out, scale) with quant_dtype."""
+    plan = None
+    if (
+        _step is None
+        and quant_dtype is None
+        and out is None
+        and out_scale is None
+        and _ar._LAUNCH_CACHE_ENABLED
+    ):
+        weights = (norm_weight, qk_weight, output_norm_weight)
+        key = _plan_key(
+            (prefix, delta, blocks, *weights),
+            num_blocks,
+            block_write_idx,
+            eps,
+            output_norm_eps,
+            store_prefix,
+            residual_added,
+        )
+        plan = _PLANS.get(key)
+        if plan is not None:
+            return plan.replay(prefix, delta, blocks, *weights)
+        if all(w is None or w.is_contiguous() for w in weights):
+            plan = _Plan(key)
     T, H = prefix.shape
     if T == 0:
         out, scale, _ = _out(prefix, quant_dtype, out, out_scale)
@@ -518,7 +587,7 @@ def attn_res(
         and store_prefix
         and delta is not None
         and H == 7168
-        and (plan := _standalone_plan(prefix.device, T, num_blocks)) is not None
+        and (dense := _standalone_plan(prefix.device, T, num_blocks)) is not None
         and blocks.ndim == 3
         and blocks.shape[1] == 8
         and prefix.is_contiguous()
@@ -553,7 +622,7 @@ def attn_res(
             residual_added,
         )
         out, _, _ = _out(prefix, None, out)
-        kernel, grid, waves, params = plan
+        kernel, grid, waves, params = dense
         _launch(
             kernel,
             grid,
@@ -566,6 +635,7 @@ def attn_res(
             T,
             eps,
             output_norm_eps,
+            _plan=plan,
             **params,
         )
         return out
@@ -616,6 +686,7 @@ def attn_res(
             residual_added=residual_added,
             launch=c,
             _step=_step,
+            _plan=plan,
             out=out,
             out_scale=out_scale,
         )
@@ -667,6 +738,7 @@ def attn_res(
         eps,
         output_norm_eps,
         _step=_step,
+        _plan=plan,
         HIDDEN=H,
         NUM_BLOCKS=num_blocks,
         BLOCK_WRITE_IDX=max(block_write_idx, 0),
