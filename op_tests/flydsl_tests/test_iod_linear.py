@@ -203,6 +203,41 @@ def test_reject_relocated_weight():
         iod_linear(dummy, dummy, dummy, dummy, 0, 0, 0)
 
 
+def test_probe_free_regions(monkeypatch):
+    if not torch.cuda.is_available() or not getattr(
+        torch.cuda.get_device_properties(0), "gcnArchName", ""
+    ).startswith("gfx1250"):
+        pytest.skip("requires gfx1250")
+    from aiter.ops.flydsl.kernels.iod import probe, storage
+    from aiter.ops.flydsl.iod_gemm import layout_indices, place
+
+    monkeypatch.setenv("AITER_FLYDSL_IOD_PLACE", "1")
+    monkeypatch.setattr(
+        probe, "probe_pages", lambda *args: pytest.fail("unexpected probe")
+    )
+    monkeypatch.setattr(storage, "_tails", {})
+    nk = (1792, 5120)
+    w = allocate_weight(nk, torch.float8_e4m3fn, "cuda")
+    if w is None:
+        pytest.skip("contiguous IOD storage unavailable")
+    w.view(torch.uint8).fill_(7)
+    param = torch.nn.Parameter(torch.empty(0, device="cuda"), requires_grad=False)
+    param.data = allocate_weight(nk, w.dtype, "cuda")
+    param.view(torch.uint8).zero_()
+    page = w.untyped_storage().nbytes() // storage.PAGE
+    assert param.data_ptr() == w.data_ptr() + page * storage.PAGE
+    assert param.untyped_storage()._iod_first_page == page
+    with pytest.raises(ValueError, match="original"):
+        pack_weight_(param.clone())
+    low, high, _ = layout_indices(nk, *BLOCK_LAYOUTS[nk], first_page=page)
+    assert pack_weight_(param) == (param.data_ptr(), low, high)
+    assert (w.view(torch.uint8) == 7).all()
+    placed = place(w, page_offset=1)
+    assert placed.storage.untyped_storage()._iod_first_page == 2 * page + 1
+    monkeypatch.setattr(storage, "_supported", lambda index: False)
+    assert allocate_weight(nk, w.dtype, "cuda") is None
+
+
 def test_wo_a_batch(monkeypatch):
     if not torch.cuda.is_available() or not getattr(
         torch.cuda.get_device_properties(0), "gcnArchName", ""
@@ -214,6 +249,8 @@ def test_wo_a_batch(monkeypatch):
     monkeypatch.setenv("AITER_FLYDSL_IOD_PLACE", "1")
     b, n, k = 8, 1024, 4096
     w = allocate_weight((b, n, k), dtypes.fp8, "cuda")
+    if w is None:
+        pytest.skip("contiguous IOD storage unavailable")
     w.copy_(torch.randn(w.shape, device="cuda", dtype=torch.bfloat16))
     stock = shuffle_weight(w, layout=(16, 16))
     address = w.data_ptr()

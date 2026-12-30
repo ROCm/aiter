@@ -5,14 +5,16 @@ import pytest
 import torch
 
 from aiter.ops.flydsl.iod_gemm import (
+    BATCH_LAYOUTS,
     BLOCK_LAYOUTS,
     GRAN,
     LAYOUT_KIND,
+    PAGE,
     check_layout,
     coords,
     extra_q,
+    layout_indices,
     place,
-    probe_layout,
     storage_size,
     tail_first_col,
     transpose_k4,
@@ -66,17 +68,36 @@ def test_compute_stage(n, k, seed):
         assert (block.diff(dim=2) == 2).all()
 
 
+@pytest.mark.parametrize("shape", [*BLOCK_LAYOUTS, *BATCH_LAYOUTS])
+@pytest.mark.parametrize("first_page", [0, 3, 31, 61])
+def test_contiguous_layout(shape, first_page):
+    batch = 1 if len(shape) == 2 else shape[0]
+    n, k = shape[-2:]
+    unit, stripe = (BLOCK_LAYOUTS if batch == 1 else BATCH_LAYOUTS)[shape]
+    low, high, index = layout_indices(
+        (n, k), unit, stripe, first_page=first_page, batch=batch
+    )
+    pages = storage_size(batch * n, k, stripe) // PAGE
+    mask = (low & ((1 << 64) - 1)) | (high << 64)
+    assert mask.bit_length() <= pages
+    for page in range(pages):
+        addr = (page + first_page) * PAGE
+        assert (mask >> page) & 1 == ((addr >> 23) ^ (addr >> 26) ^ 1) & 1
+    # Check every panel against the full byte-address hash, independently
+    # of the reader's compressed phase masks, including pages above 63.
+    addr = index.view(-1, k // unit) * GRAN + first_page * PAGE
+    domain = (
+        (addr >> 14) ^ (addr >> 17) ^ (addr >> 20) ^ (addr >> 23) ^ (addr >> 26) ^ 1
+    ) & 1
+    col = torch.arange(0, batch * n, GRAN // unit)[:, None]
+    assert (domain == (col // stripe) % 2).all()
+
+
 @pytest.mark.parametrize("n,k", [(1792, 5120), (5120, 8192)])
 def test_k4_layout(monkeypatch, n, k):
-    from aiter.ops.flydsl.kernels.iod import probe
-
     unit, stripe = 256, BLOCK_LAYOUTS[n, k][1]
-    buf = torch.empty(storage_size(n, k, stripe), dtype=torch.uint8)
-    monkeypatch.setattr(
-        probe, "probe_pages", lambda addr, pages, dev: [i % 2 for i in pages]
-    )
     monkeypatch.setitem(LAYOUT_KIND, (n, k), "k4")
-    mask, _, index = probe_layout(buf, (n, k), unit, stripe)
+    mask, _, index = layout_indices((n, k), unit, stripe, first_page=3)
     g = index.view(n // 64, k // unit)
     assert torch.equal(transpose_k4(transpose_k4(g >> 1)), g >> 1)
     domain = (torch.arange(n // 64) * 64 // stripe)[:, None] & 1
@@ -87,15 +108,9 @@ def test_k4_layout(monkeypatch, n, k):
 
 @pytest.mark.parametrize("n,k", [(1792, 5120), (5120, 8192)])
 def test_rotate_pairs(monkeypatch, n, k):
-    from aiter.ops.flydsl.kernels.iod import probe
-
     stripe = BLOCK_LAYOUTS[n, k][1]
-    buf = torch.empty(storage_size(n, k, stripe), dtype=torch.uint8)
-    monkeypatch.setattr(
-        probe, "probe_pages", lambda addr, pages, dev: [i % 3 == 1 for i in pages]
-    )
     monkeypatch.setitem(LAYOUT_KIND, (n, k), "rotate")
-    mask, _, idx = probe_layout(buf, (n, k), 256, stripe)
+    mask, _, idx = layout_indices((n, k), 256, stripe, first_page=31)
     g = idx.view(n // 64, k // 256)
     home = (g ^ (g >> 3) ^ (g >> 6) ^ (mask >> (g >> 7))) & 1
     assert (g.diff(dim=1) == 16).all()
@@ -108,13 +123,9 @@ def test_rotate_pairs(monkeypatch, n, k):
 
 @pytest.mark.parametrize("unit", [512, 1024])
 def test_wide_granule(monkeypatch, unit):
-    from aiter.ops.flydsl.kernels.iod import probe
-
     nk = (1792, 5120)
-    buf = torch.empty(storage_size(*nk, 256), dtype=torch.uint8)
-    monkeypatch.setattr(probe, "probe_pages", lambda addr, pages, dev: [1] * len(pages))
     monkeypatch.setitem(LAYOUT_KIND, nk, "v1")
-    _, _, idx = probe_layout(buf, nk, unit, 256)
+    _, _, idx = layout_indices(nk, unit, 256)
     tile = idx.view(1792 // 64, 64 * unit // GRAN, 5120 // unit)
     assert (tile.diff(dim=1) == 2).all()
     if unit == 512:

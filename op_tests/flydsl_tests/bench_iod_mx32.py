@@ -2,7 +2,7 @@
 """Compare single-copy IOD with gfx1250 DSv4.1 dispatch and plain B on its tile.
 
 Run with AITER_FLYDSL_AOT_CACHE=0. Both weight copies are benchmark controls
-only. Packing, the phase probe and the cache flush are outside the timed region.
+only. Packing and the cache flush are outside the timed region.
 Use --layout-sweep to compare physical layouts in one reusable buffer. A missing
 exact CSV row has only a same-tile control, not an independent stock baseline.
 """
@@ -23,11 +23,12 @@ from aiter.ops.flydsl.iod_gemm import (
     PlacedWeight,
     block_profile,
     check_layout,
+    layout_indices,
     place,
-    probe_layout,
     storage_size,
 )
 from aiter.ops.flydsl.iod_linear import _pack_in_place
+from aiter.ops.flydsl.kernels.iod.storage import reserve
 from aiter.ops.shuffle import shuffle_weight
 
 
@@ -146,10 +147,10 @@ def sweep(n, k, seed, stock, rounds, junk, reverse):
     nk = n, k
     stripe = BLOCK_LAYOUTS[nk][1]
     size = storage_size(n, k, stripe)
-    page = 2 << 20
-    buf = torch.empty(size + page, dtype=torch.uint8, device="cuda")
-    offset = -buf.data_ptr() % page
-    storage = buf[offset : offset + size]
+    storage = reserve(size, "cuda")
+    if storage is None:
+        raise RuntimeError("contiguous IOD storage unavailable")
+    first_page = storage.untyped_storage()._iod_first_page
     raw = storage[: n * k].view(dtypes.fp8).view(n, k)
 
     def fill():
@@ -171,7 +172,7 @@ def sweep(n, k, seed, stock, rounds, junk, reverse):
         with layout_trial(nk, kind, unit):
             storage.zero_()
             fill()
-            low, high, index = probe_layout(storage, nk, unit, stripe)
+            low, high, index = layout_indices(nk, unit, stripe, first_page=first_page)
             _pack_in_place(storage, nk, unit, index)
             packed = PlacedWeight(
                 storage,
