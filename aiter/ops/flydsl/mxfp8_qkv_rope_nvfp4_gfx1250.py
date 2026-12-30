@@ -16,7 +16,8 @@ A rank's head shape -- q heads, kv heads, index-q heads and the hidden size (TP4
 served where ``_CHAIN_ROWS`` has rows for it; any other shape or row count keeps
 the unfused GEMM + fused_qknorm_idxrqknorm (``mxfp8_qkv_chain_supported`` False).
 The TP1 rows are opt-in: ``AITER_QKV_CHAIN_TP1=1`` (default off, read once), so a
-decode node under DP attention keeps the unfused pair until it is switched on.
+decode node under DP attention keeps the unfused pair until it is switched on; their
+49-64-row entry also needs ``AITER_QKV_CHAIN_TP1_64=1`` (``_OPT_IN_ROWS``).
 Rows for a new shape come from ``python op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py``
 (its sweep prints the winning configs against the unfused path).
 """
@@ -71,8 +72,9 @@ _CHAIN_ROWS = {
     # MiniMax-M3.1 TP1 under DP attention (64 q / 4 kv / 4 index-q heads, 77 heads):
     # the op test's sweep against the tuned GEMM + fused_qknorm_idxrqknorm (hipgraph
     # of rotated cold calls, events): -1.9..-2.6 us to 32 rows, -1.0..-1.2 at 40-48.
-    # Past 48 rows every head cluster re-reads the activation and the unfused chain
-    # is faster (+1.3 us at 56 rows, +9 at 104-128).
+    # Past 48 rows every head cluster of the 48-row layout re-reads the activation
+    # and the unfused chain is faster (+1.3 us at 56 rows, +9 at 104-128); the
+    # opt-in 64-row entry (one column block a rank) is faster again at 49-64.
     # To 32 rows the 77 head clusters of 16 workgroups run 2 waves a workgroup (2
     # K-waves of 2 column blocks): with 8 waves the 1232 workgroups do not all fit at
     # once and the last clusters start after the first finish (the kernel's time does
@@ -85,22 +87,24 @@ _CHAIN_ROWS = {
         (16, (16, 4, 4, 2, 1, 1, 2, 1, 1, 0)),
         (32, (32, 4, 4, 2, 1, 1, 2, 1, 1, 0)),
         (48, (48, 1, 3, 8, 1, 2, 2, 2, 1, 1)),
+        # 49-64 rows (DEP8 decode, 7-8 requests x 8 MTP rows), opt-in on top of the
+        # TP1 switch (``_OPT_IN_ROWS``): one 3-rank cluster a head, 8 K-waves of one
+        # column block, the activation by TDM, a rank's own K part kept in LDS.
+        # MI455X, one GPU, hipgraph of 60 layers of the served attention chain at
+        # 8 x 202K tokens: 55.0 -> 51.1 us a layer at 64 rows, 53.4 -> 49.4 at 56, 0
+        # differing bytes against the unfused pair (an upper bound: the unfused pair
+        # ran slower there than in serving, where the chain makes QKV + q/k-norm
+        # 9.7 % faster a layer).
+        (64, (64, 1, 3, 8, 1, 1, 2, 2, 1, 1)),
     ],
 }
-# MiniMax-M3.1 TP1 at 49-64 rows (DEP8 decode, 7-8 requests x 8 MTP rows), opt-in
-# AITER_QKV_CHAIN_TP1_64=1 (default off, read at import; the TP1 rows also need
-# AITER_QKV_CHAIN_TP1=1): one 3-rank cluster a head, 8 K-waves of one column block,
-# the activation by TDM, a rank's own K part kept in LDS. MI455X, one GPU, hipgraph
-# of 60 layers of the served attention chain at 8 x 202K tokens: 55.0 -> 51.1 us a
-# layer at 64 rows, 53.4 -> 49.4 at 56, 0 differing bytes against the unfused pair
-# (an upper bound: the unfused pair ran slower there than in serving, where the
-# chain makes QKV + q/k-norm 9.7 % faster a layer).
-if os.environ.get("AITER_QKV_CHAIN_TP1_64", "0").strip().lower() not in ("", "0", "false", "no", "off"):
-    _CHAIN_ROWS[(64, 4, 4, K_DIM)].append((64, (64, 1, 3, 8, 1, 1, 2, 2, 1, 1)))
 MAX_TOKENS = max(r for rows in _CHAIN_ROWS.values() for r, _ in rows)
 # Head shapes whose rows are served only where their env switch is on (default
 # off): the TP1 / DP-attention rows change which kernels a decode node runs.
 _OPT_IN_ENV = {(64, 4, 4, K_DIM): "AITER_QKV_CHAIN_TP1"}
+# Single rows served only where their own switch is on too (default off):
+# (head shape, max rows) -> env.
+_OPT_IN_ROWS = {((64, 4, 4, K_DIM), 64): "AITER_QKV_CHAIN_TP1_64"}
 
 
 @functools.cache
@@ -125,7 +129,8 @@ def mxfp8_qkv_chain_config(
         return None
     for max_rows, cfg in _CHAIN_ROWS.get(key, ()):
         if 0 < m <= max_rows:
-            return cfg
+            row_env = _OPT_IN_ROWS.get((key, max_rows))
+            return cfg if row_env is None or _opted_in(row_env) else None
     return None
 
 
@@ -135,7 +140,8 @@ def mxfp8_qkv_chain_supported(
 ) -> bool:  # fmt: skip
     """Whether the fused chain takes this call: gfx1250, 128-wide heads with rotary
     64, and a ``_CHAIN_ROWS`` row for the rank's head shape at ``m`` tokens (an
-    opt-in shape's rows only with its switch on, ``_OPT_IN_ENV``)."""
+    opt-in shape's rows only with its switch on, ``_OPT_IN_ENV``; an opt-in row
+    only with its own as well, ``_OPT_IN_ROWS``)."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     return (
