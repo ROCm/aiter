@@ -268,7 +268,8 @@ def chunk_kda_walk_kernel(
     FUSE_NORM: gl.constexpr,
 ):
     """One (sequence, head, BV rows of V) per program: the [BV, K] state stays in WMMA
-    accumulators across the chunks, fed by a NUM_STAGES-deep TDM ring."""
+    accumulators across the chunks, fed by a NUM_STAGES-deep TDM ring. A bf16 state is
+    widened to fp32 on load and rounded to nearest even on store."""
     gl.static_assert(
         BT == 64 and K == 128 and V == 128, "specialised to BT=64, K=V=128"
     )
@@ -316,6 +317,7 @@ def chunk_kda_walk_kernel(
         if IS_PAGED:
             m = m & (valid & (gl.load(has_initial_state_ptr + i_n) != 0))
         S = gl.amd.gfx1250.buffer_load(state_ptr + s_row, s_off, mask=m, other=0.0)
+        S = S.to(gl.float32)
     else:
         S = gl.zeros([BV, K], gl.float32, MMA)
 
@@ -505,6 +507,7 @@ def chunk_kda_walk_kernel(
 
     if STORE_FINAL_STATE:
         s_out = state_out_ptr + slot * stride_state_out_n + s_head
+        S = S.to(state_out_ptr.dtype.element_ty)
         if IS_PAGED:
             gl.amd.gfx1250.buffer_store(S, s_out, s_off, mask=(s_off >= 0) & valid)
         else:

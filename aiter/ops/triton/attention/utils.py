@@ -714,20 +714,28 @@ def _sol_attn_pool_fp6_p_v(
     Source-side pooling as in :func:`_sol_attn_pool_mxfp4_k`, through the FP6-P V packers, whose
     scale already carries the slack the one-tile-ahead scale gather needs.
     """
+    pooled = _sol_attn_block_mean(v_source.float(), BLOCK_N).to(torch.bfloat16)
+    return (*_sol_attn_pack_fp6_p_v(pooled, fmt, BLOCK_N), pooled)
+
+
+def _sol_attn_pack_fp6_p_v(
+    pooled: torch.Tensor, fmt: str, BLOCK_N: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a pooled-height BSHD V through `fmt`'s FP6-P packer, zero-padded to a whole tile.
+    Returns (view, scale), the view presenting the real pooled height."""
     from aiter.ops.mha_v4_quant import (
         mxfp4_v_view,
         quantize_v_mxfp4_fp6_p,
         quantize_v_mxfp6_fp6_p,
     )
 
-    pooled = _sol_attn_block_mean(v_source.float(), BLOCK_N).to(torch.bfloat16)
     blocks = pooled.shape[1]
     padded = _sol_attn_pad_to_tile(pooled, BLOCK_N)
     if fmt == "mxfp4_fp6_p":
         raw, scale = quantize_v_mxfp4_fp6_p(padded)
-        return mxfp4_v_view(raw, scale, blocks), scale, pooled
+        return mxfp4_v_view(raw, scale, blocks), scale
     view, scale = quantize_v_mxfp6_fp6_p(padded)
-    return view[:, :blocks], scale, pooled
+    return view[:, :blocks], scale
 
 
 def _sol_attn_pool_q(
@@ -858,6 +866,66 @@ def _sol_attn_route(
     # elementwise op for a device sync and a graph break.
     empty = ~selected.any(dim=-1, keepdim=True)
     return selected | (empty & F.one_hot(proxy.argmax(dim=-1), proxy.shape[-1]).bool())
+
+
+def _sol_attn_selection_tables(
+    block_attn_mask: torch.Tensor,
+    force_block_mask: torch.Tensor | None,
+    BLOCK_N: int,
+) -> tuple[torch.Tensor, ...]:
+    """The selection as the kernel consumes it, with force_block_mask OR-ed in: (block_attn_mask,
+    kv_block_indices, lut_start, lut_count, block_bitmap, bitmap_Ds)."""
+    batch, nhead_q, num_q_tiles, num_kv_blocks = block_attn_mask.shape
+    if force_block_mask is not None:
+        if force_block_mask.dtype != torch.bool:
+            raise ValueError(
+                f"force_block_mask must be bool, got {force_block_mask.dtype}"
+            )
+        if force_block_mask.shape[-1] != num_kv_blocks:
+            raise ValueError(
+                f"force_block_mask must end in num_kv_blocks={num_kv_blocks}, got "
+                f"{tuple(force_block_mask.shape)}"
+            )
+        block_attn_mask = block_attn_mask | force_block_mask
+
+    kv_block_indices, lut_start, lut_count = block_attn_mask_to_ragged_lut(
+        block_attn_mask
+    )
+    lut_start = lut_start.to(torch.int32)
+    lut_count = lut_count.to(torch.int32)
+
+    # Bitmap: same mask, packed 32 blocks per uint32 word, num_work_items rows of bitmap_Ds words in
+    # lut_idx order.
+    #
+    # The row length is rounded up to whole BLOCK_N-block groups (BLOCK_N // 32 words), not to a
+    # single word: one group is read per approximate tile as a single aligned load of that width, so
+    # a row that is not a whole number of groups misaligns every tile after the first.
+    # The padding bits are SET, because a set bit means "already computed exactly" and so masks that
+    # column out of the approximate pass; that is what clips the last tile's overhang, and it is why
+    # the kernel needs no masked-tail path at all. Clearing them instead would let the pooled rows
+    # past num_kv_blocks contribute spurious mass.
+    num_work_items = batch * nhead_q * num_q_tiles
+    bitmap_Ds = (BLOCK_N // 32) * ((num_kv_blocks + BLOCK_N - 1) // BLOCK_N)
+    bits = block_attn_mask.reshape(num_work_items, num_kv_blocks)
+    if bitmap_Ds * 32 != num_kv_blocks:
+        bits = F.pad(bits, (0, bitmap_Ds * 32 - num_kv_blocks), value=True)
+    weights = (
+        1 << torch.arange(32, device=block_attn_mask.device, dtype=torch.int64)
+    ).view(1, 1, 32)
+    block_bitmap = (
+        (bits.reshape(num_work_items, bitmap_Ds, 32).to(torch.int64) * weights)
+        .sum(dim=-1)
+        .to(torch.uint32)
+        .contiguous()
+    )
+    return (
+        block_attn_mask,
+        kv_block_indices,
+        lut_start,
+        lut_count,
+        block_bitmap,
+        bitmap_Ds,
+    )
 
 
 def sol_prepare(
@@ -1166,45 +1234,8 @@ def sol_prepare(
             ).bool()
             block_attn_mask = block_attn_mask | tail
 
-    if force_block_mask is not None:
-        if force_block_mask.dtype != torch.bool:
-            raise ValueError(
-                f"force_block_mask must be bool, got {force_block_mask.dtype}"
-            )
-        if force_block_mask.shape[-1] != num_kv_blocks:
-            raise ValueError(
-                f"force_block_mask must end in num_kv_blocks={num_kv_blocks}, got "
-                f"{tuple(force_block_mask.shape)}"
-            )
-        block_attn_mask = block_attn_mask | force_block_mask
-
-    kv_block_indices, lut_start, lut_count = block_attn_mask_to_ragged_lut(
-        block_attn_mask
-    )
-    lut_start = lut_start.to(torch.int32)
-    lut_count = lut_count.to(torch.int32)
-
-    # Bitmap: same mask, packed 32 blocks per uint32 word, num_work_items rows of bitmap_Ds words in
-    # lut_idx order.
-    #
-    # The row length is rounded up to whole BLOCK_N-block groups (BLOCK_N // 32 words), not to a
-    # single word: one group is read per approximate tile as a single aligned load of that width, so
-    # a row that is not a whole number of groups misaligns every tile after the first.
-    # The padding bits are SET, because a set bit means "already computed exactly" and so masks that
-    # column out of the approximate pass; that is what clips the last tile's overhang, and it is why
-    # the kernel needs no masked-tail path at all. Clearing them instead would let the pooled rows
-    # past num_kv_blocks contribute spurious mass.
-    num_work_items = batch * nhead_q * num_q_tiles
-    bitmap_Ds = (BLOCK_N // 32) * ((num_kv_blocks + BLOCK_N - 1) // BLOCK_N)
-    bits = block_attn_mask.reshape(num_work_items, num_kv_blocks)
-    if bitmap_Ds * 32 != num_kv_blocks:
-        bits = F.pad(bits, (0, bitmap_Ds * 32 - num_kv_blocks), value=True)
-    weights = (1 << torch.arange(32, device=q.device, dtype=torch.int64)).view(1, 1, 32)
-    block_bitmap = (
-        (bits.reshape(num_work_items, bitmap_Ds, 32).to(torch.int64) * weights)
-        .sum(dim=-1)
-        .to(torch.uint32)
-        .contiguous()
+    block_attn_mask, kv_block_indices, lut_start, lut_count, block_bitmap, bitmap_Ds = (
+        _sol_attn_selection_tables(block_attn_mask, force_block_mask, BLOCK_N)
     )
 
     return {

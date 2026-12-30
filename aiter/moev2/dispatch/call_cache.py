@@ -18,7 +18,8 @@ function by its class in `PARAMS`:
 and adds what the decision reads besides the parameters: the activation dtype (which
 depends on the raw token count; memoized on its inputs and `ACTIVATION_ENV`), the arch
 and CU count, AITER_ONLINE_TUNE, AITER_MOE_EXPLAIN, a registered presort, legacy's
-grouped gfx1250 branch, the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`), and
+grouped gfx1250 branch, the gfx942 a8w4 weight relayout tag (`w1` or `w1_scale`), the
+`gate_up_interleave` tag of `w1_scale` (the a16w4 SiTUv2 guard reads it), and
 the call's `MoeProblem.call` (`local.call_facts`: the raw token count against the
 output size, four stage 2 environment variables, the layout of the activations and
 routing tensors, `topk_weight` included, and the route count against the experts).
@@ -321,10 +322,11 @@ def _local():
 
 
 # The fields of `_state`, named for `describe`: what the decision reads that is
-# neither a parameter nor in `local.call_facts`. The last two predict that the
-# legacy code takes the call down a branch no v2 segment runs; the paths decline
-# those calls (`local.legacy_grouped_gfx1250`, `local.gfx942_a8w4_layout`), and the
-# two go when v2 runs those kernels.
+# neither a parameter nor in `local.call_facts`. legacy_grouped_gfx1250 and
+# gfx942_a8w4_layout predict that the legacy code takes the call down a branch no
+# v2 segment runs; the paths decline those calls (`local.legacy_grouped_gfx1250`,
+# `local.gfx942_a8w4_layout`), and the two go when v2 runs those kernels.
+# w1_scale_gate_up_interleave is read by the a16w4 SiTUv2 layout guard.
 STATE = (
     "arch",
     "cu_num",
@@ -333,6 +335,7 @@ STATE = (
     "presort_registered",
     "legacy_grouped_gfx1250",
     "gfx942_a8w4_layout",
+    "w1_scale_gate_up_interleave",
 )
 
 
@@ -399,6 +402,7 @@ def _state(call, env):
         getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
         _local().legacy_grouped_gfx1250(call),
         _local().gfx942_a8w4_layout(call),
+        getattr(call["w1_scale"], "gate_up_interleave", None),
     )
 
 
