@@ -16,7 +16,8 @@ TP2 (32, 2, 2) and TP1 / DP attention (64, 4, 4).
 A head shape without table rows runs the TP4 rows' configs (their legality does not
 depend on the heads). The TP1 rows are opt-in (AITER_QKV_CHAIN_TP1=1): without it
 the checks run the TP1 shape on the TP4 rows' configs and the sweep still times every
-candidate; with it they run the table's TP1 rows.
+candidate; with it they run the table's TP1 rows (49-64 rows: with
+AITER_QKV_CHAIN_TP1_64=1 too, else the TP4 rows' config).
 
 Run the checks with: python -m pytest -q op_tests/test_mxfp8_qkv_norm_rope_nvfp4_insert.py
 Sweep configs against the unfused path (prints _CHAIN_ROWS rows for a head shape):
@@ -145,7 +146,7 @@ def table_or_tp4_config(m, heads):
 CASES = [(m, TP4) for m in (1, 16, 33, 64, 80, 96, 100, 128, 150, 192)]
 CASES += [(m, TP4_CP) for m in (64, 96, 128)]
 CASES += [(m, TP2) for m in (8, 64, 96)]
-CASES += [(m, TP1) for m in (1, 8, 16, 24, 32, 33, 40, 48, 64, 80, 96, 128)]
+CASES += [(m, TP1) for m in (1, 8, 16, 24, 32, 33, 40, 48, 49, 56, 64, 80, 96, 128)]
 
 
 @pytest.mark.parametrize("m, heads", CASES)
@@ -179,22 +180,30 @@ def test_fused_chain(m, heads):
 
 @pytest.mark.parametrize("heads", [TP4, TP4_CP, TP1])
 @pytest.mark.parametrize("opted_in", [False, True])
-def test_supported_follows_the_table(heads, opted_in, monkeypatch):
+@pytest.mark.parametrize("row_on", [False, True])
+def test_supported_follows_the_table(heads, opted_in, row_on, monkeypatch):
     """The chain takes a head shape exactly where its table has rows: TP4 always,
     any other shape only once rows for it are added -- and an opt-in shape (TP1:
-    AITER_QKV_CHAIN_TP1) only with its switch on."""
+    AITER_QKV_CHAIN_TP1) only with its switch on, an opt-in row (TP1 at 49-64 rows:
+    AITER_QKV_CHAIN_TP1_64) only with its own on too."""
     import aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 as chain
 
     nq, nkv, niq = heads
-    env = chain._OPT_IN_ENV.get((nq, nkv, niq, K))
+    key = (nq, nkv, niq, K)
+    env = chain._OPT_IN_ENV.get(key)
     assert (env is not None) == (heads == TP1)
     if env is not None:
         monkeypatch.setenv(env, "1" if opted_in else "0")
+    for row_env in chain._OPT_IN_ROWS.values():
+        monkeypatch.setenv(row_env, "1" if row_on else "0")
     supported = chain.mxfp8_qkv_chain_supported
     chain._opted_in.cache_clear()  # the switch is read once a process
     try:
-        rows = chain._CHAIN_ROWS.get((nq, nkv, niq, K), [])
-        top = max((r for r, _ in rows), default=0)
+        rows = chain._CHAIN_ROWS.get(key, [])
+        top = max(
+            (r for r, _ in rows if row_on or (key, r) not in chain._OPT_IN_ROWS),
+            default=0,
+        )
         if env is not None and not opted_in:
             top = 0  # switched off: the unfused pair keeps every row count
         for m in (1, 8, 96, top, top + 1, chain.MAX_TOKENS + 1):
