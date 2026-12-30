@@ -138,6 +138,9 @@ else:
     from .ops.aiter_operator import *
     from .ops.activation import *
     from .ops.attention import *
+    from .ops.asm.pa_decode_bf16_locality import (
+        PaDecodeBf16PageHomes as PaDecodeBf16PageHomes,
+    )
     from .ops.sparse_mla import (  # noqa: F401
         sparse_mla_fp8_fwd,
         allocate_sparse_mla_fp8_workspace,

@@ -251,6 +251,27 @@ class TestRuntimeArchitecture(unittest.TestCase):
         ):
             self.chip_info.get_gfx_runtime_for_device(1)
 
+    def test_asic_revision_follows_the_selected_device(self):
+        def attribute(result, _, device):
+            result._obj.value = (0, 2, 15, -1, 16)[device]
+            return 0
+
+        with mock.patch.object(self.chip_info, "load_hip_runtime") as runtime:
+            query = self.chip_info.get_asic_revision_device
+            runtime().hipDeviceGetAttribute.side_effect = attribute
+            self.assertEqual(query(0), 0)
+            self.assertEqual(query(1), 2)
+            self.assertEqual(query(2), 15)
+            for device in (3, 4):
+                with self.assertRaisesRegex(
+                    RuntimeError, f"implausible ASIC Revision .*device {device}"
+                ):
+                    query(device)
+            runtime().hipDeviceGetAttribute.side_effect = None
+            runtime().hipDeviceGetAttribute.return_value = 101
+            with self.assertRaisesRegex(RuntimeError, "AsicRevision.*101"):
+                query(1)
+
     def test_runtime_arch_fullgraph_with_cold_and_warm_caches(self):
         if not self.torch.cuda.is_available():
             self.skipTest("requires a live GPU for runtime architecture detection")

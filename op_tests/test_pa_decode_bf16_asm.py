@@ -29,6 +29,8 @@ Off gfx1250 B0+ (e.g. the MI35X CI lane) the default run skips the kv_layout="de
 the head_major checks that need no PA kernel: layout, writers, host metadata, the SWA kernel rule and
 the argument refusals; on any gfx1250 (also A0) the GPU metadata tables too.
 The pytest node test_head_major runs the same checks as --layout head_major --skip-perf.
+These include page-home math on CPU with FlyDSL and the IOD probe on supported devices.
+Set AITER_TEST_REQUIRE_PAGE_HOMES=1 on a dedicated lane to require the probe.
 head_major Checks
   * layout: the K / V byte offsets of a head block are permutations of its 16384 bytes and follow
     the documented formulas; writer round trip (bf16 with scale and clamp to the fp8 max, fp8 input, slot
@@ -91,10 +93,12 @@ import random
 import statistics
 import sys
 import warnings
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -3099,6 +3103,183 @@ def fill_fp8(t, gen, data):
         u[c:e] = x.to(FP8).view(torch.uint8)
 
 
+def check_page_home_device():
+    """Check the selected device, probe dependency and partition independently of ASM."""
+    from aiter.ops.asm import pa_decode_bf16_locality as locality
+
+    cls = aiter.PaDecodeBf16PageHomes
+    with pytest.raises(ValueError, match="at least one"):
+        cls([])
+    with (
+        patch.dict(os.environ, {"AITER_GFX1250_A0_ALLOW_ASM": "1"}),
+        patch.object(torch.version, "hip", "test"),
+        patch.object(torch.cuda, "is_available", return_value=True) as available,
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(torch.cuda, "current_device", return_value=1),
+        patch.object(locality, "get_gfx_runtime_for_device") as gfx,
+        patch.object(locality, "get_asic_revision_device", return_value=0) as revision,
+    ):
+        with patch.object(torch.version, "hip", None):
+            assert not cls.is_supported()
+        available.return_value = False
+        assert not cls.is_supported()
+        gfx.assert_not_called()
+        available.return_value = True
+        for arch in ("gfx950", "gfx1250-strict"):
+            gfx.return_value = arch
+            assert not cls.is_supported()
+        revision.assert_not_called()
+        gfx.return_value = "gfx1250"
+        assert not cls.is_supported()
+        gfx.assert_called_with(1)
+        revision.assert_called_once_with(1)
+
+        revision.return_value = 1
+        with patch.object(locality, "find_spec", return_value=None):
+            assert not cls.is_supported()
+            with pytest.raises(ValueError, match="requires FlyDSL"):
+                cls([torch.empty(0, device="cpu")])
+        if find_spec("flydsl") is not None:
+            from aiter.ops.flydsl import iod_locality
+
+            with patch.object(iod_locality, "partition") as partition:
+                for mode in (None, ("SPX", "NPS4"), ("CPX", "NPS1")):
+                    partition.return_value = mode
+                    assert not cls.is_supported()
+                partition.return_value = ("SPX", "NPS1")
+                assert cls.is_supported()
+                partition.assert_called_with(1)
+
+
+def check_page_colors():
+    """Known phase changes, a20, and the 128 KiB boundary inside a shifted KV page."""
+    from aiter.ops.asm.pa_decode_bf16_locality import _page_colors
+
+    if find_spec("flydsl") is None:
+        print("SKIP page colors: LOC1 requires FlyDSL")
+        return
+    phase = np.array([0, 1], dtype=np.uint8)
+    valid = np.ones(2, dtype=bool)
+    first = [1, 0] * 4 + [0, 1] * 4
+    assert _page_colors(32, 0, phase, valid).tolist() == first + [1 - v for v in first]
+    # No readable probe window before or after the two known regions.
+    edge = _page_colors(34, -8 * HEAD_BYTES, phase, valid)
+    assert edge[[0, 1, -1]].tolist() == [2, 1, 2]
+    # Shift by one granule: only the page crossing 1 MiB still alternates.
+    assert _page_colors(8, HEAD_BYTES, phase, valid).tolist() == [2] * 7 + [1]
+    # The final page starts in region 1 but ends beyond the phase table.
+    assert _page_colors(32, HEAD_BYTES, phase, valid)[-1] == 2
+    # With equal phases, the shifted page crossing 2 MiB would also alternate.
+    phase[:] = 0
+    assert _page_colors(16, HEAD_BYTES, phase, valid)[-1] == 0
+    for weak in (0, 1):
+        known = np.arange(2) != weak
+        regions = _page_colors(32, 0, phase, known).reshape(2, 16)
+        assert (regions[weak] == 2).all() and regions[1 - weak].tolist() == first
+        assert _page_colors(16, HEAD_BYTES, phase, known)[-1] == 2
+    print("PASS page homes: CPU phase, domain polarity, weak and edge regions")
+
+
+def _page_home_pool(num_pages):
+    alignment = 2 << 20
+    size = num_pages * 2 * 4 * HEAD_BYTES
+    storage = torch.empty(size + alignment, device="cuda", dtype=torch.uint8)
+    return (
+        storage.narrow(0, -storage.data_ptr() % alignment, size)
+        .view(FP8)
+        .view(num_pages, 2, 4, HEAD_BYTES)
+    )
+
+
+def check_page_homes():
+    from aiter.ops.flydsl.kernels.iod import probe
+
+    cls = aiter.PaDecodeBf16PageHomes
+    num_pages = 1025  # Last 2 MiB region has only 128 KiB in the view.
+    pools = [_page_home_pool(num_pages) for _ in range(2)]
+    for pool in pools:
+        pool.view(torch.uint8).random_()
+    originals = [pool.view(torch.uint8).clone() for pool in pools]
+    homes = cls(pools)
+    regions = homes.colors[:, :-1].view(len(pools), -1, 16)
+    known = (regions < 2).all(-1)
+    assert known.any(1).all() and (homes.colors[:, -1] == 2).all()
+    assert (regions[~known] == 2).all()
+    assert (regions[..., 0][known] != regions[..., 1][known]).all()
+    for pool, original in zip(pools, originals):
+        assert torch.equal(pool.view(torch.uint8), original)
+
+    pool = pools[0]
+    flat = pool.flatten()
+    shifted = flat[HEAD_BYTES : HEAD_BYTES + pool[:-1].numel()].view_as(pool[:-1])
+    phases = np.zeros(63, dtype=np.uint8)
+    phases[2] = 1
+    valid = np.ones(63, dtype=bool)
+    valid[1] = False
+    with patch.object(probe, "probe_pages", return_value=(phases, valid)) as sample:
+        edge = cls([shifted])
+    base, region_ids, device = sample.call_args.args
+    assert base == pool.data_ptr() + probe.PAGE and device == pool.device
+    assert np.array_equal(region_ids, np.arange(63))
+    assert (edge.colors[0, :16] == 2).all() and edge.colors[0, -1] == 2
+    # Same offset in regions 0, 2 and 3: only the phase-1 color flips.
+    assert edge.colors[0, [23, 55, 71]].tolist() == [1, 0, 1]
+    # The first three touch weak region 1; page 63 crosses the phase change.
+    assert (edge.colors[0, [31, 39, 47, 63]] == 2).all()
+    with (
+        patch.object(probe, "probe_pages", return_value=None),
+        pytest.raises(RuntimeError, match="no stable phase"),
+    ):
+        cls([pool])
+
+    # Both sort keys matter; ties preserve the allocator's original order.
+    free = torch.arange(num_pages - 1, -1, -1, dtype=torch.int32, device=pool.device)
+    homes.colors[0] = free % 3
+    homes.colors[1] = free // 3 % 3
+    key = 3 * homes.colors[0] + homes.colors[1]
+    assert torch.equal(
+        homes.order_free_pages(free), free[key[free.long()].argsort(stable=True)]
+    )
+    for bad in (
+        free.cpu(),
+        free[:1].expand(2),
+        free.long(),
+        free[:, None],
+        free - 1,
+        free + 1,
+    ):
+        with pytest.raises(ValueError, match="unique, in-range int32"):
+            homes.order_free_pages(bad)
+    with (
+        patch.object(torch.cuda, "current_device", return_value=pool.device.index + 1),
+        pytest.raises(ValueError, match="probed device"),
+    ):
+        homes.order_free_pages(free)
+    noncontiguous = pool.view(num_pages, 4, 2, HEAD_BYTES).transpose(1, 2)
+    misaligned = flat[1 : 1 + pool[:-1].numel()].view_as(pool[:-1])
+    for bad, reason in (
+        ([pool, pool], "duplicate"),
+        ([pool[0, 0, 0, 0]], "expected \\[P"),
+        ([pool[:, :, :2]], "expected \\[P"),
+        ([pool[:1023]], "expected at least 1024 pages"),
+        ([pool, pools[1][:-1]], "equal-sized FP8"),
+        ([pool.view(torch.uint8)], "equal-sized FP8"),
+        ([torch.empty_like(pool, device="cpu")], "current device"),
+        ([noncontiguous], "contiguous"),
+        ([misaligned], "aligned"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            cls(bad)
+    marker = torch.zeros(1, device=pool.device)
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        marker.add_(1)
+        with pytest.raises(RuntimeError, match="before graph capture"):
+            cls([pool])
+        with pytest.raises(RuntimeError, match="before graph capture"):
+            homes.order_free_pages(free)
+    print("PASS page homes: IOD probe, read-only KV, stable order and refusals")
+
+
 def perf(name, rounds=5, data="randn", gate_modes=("none", "gate", "torch")):
     """Random caches with randomly placed pages; only the pages holding window chunks exist for
     SWA shapes (the page-table entries before the window point at a spare page no launch reads).
@@ -3244,6 +3425,16 @@ def run_head_major(args):
     cus = torch.cuda.get_device_properties(0).multi_processor_count
     results = []
     if not args.skip_check:
+        check_page_home_device()
+        check_page_colors()
+        if aiter.PaDecodeBf16PageHomes.is_supported():
+            check_page_homes()
+        else:
+            with pytest.raises(ValueError, match="page homes: requires"):
+                aiter.PaDecodeBf16PageHomes([torch.empty(0, device="cpu")])
+            if os.getenv("AITER_TEST_REQUIRE_PAGE_HOMES") == "1":
+                raise RuntimeError("page homes required but unavailable")
+            print("SKIP page homes: IOD probe unavailable")
         # no gfx1250 kernel: layout, writers, host metadata, the SWA kernel rule, refusals
         results.append(check_layout())
         for h in (4, 2):

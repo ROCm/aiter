@@ -35,6 +35,11 @@ failed as filed, at the time of selection. The selections run nightly on
 internal MI450 CI, which reports results outside this repository. Each
 manifest's header lists what was left out and why.
 
+On P1 lanes with gfx1250 B0+, SPX/NPS1 and FlyDSL, set
+`AITER_TEST_REQUIRE_PAGE_HOMES=1` to require the page-home probe in
+`test_head_major`. Other lanes check the unsupported-device error and,
+when FlyDSL is installed, the shared LOC1 address mapping on CPU.
+
 Two cautions for a gfx1250 runner:
 
 - A kernel that never finishes can hold the GPU until the host is

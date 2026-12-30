@@ -45,6 +45,8 @@ PROBERS = 8
 NGRAN = 16
 #: A class agreeing with the others on fewer pages than this fails the probe.
 MIN_CLASS_AGREE = 0.9
+#: Fraction of measurements that must strictly favor an individual page's phase.
+MIN_PAGE_AGREE = 0.9
 #: Launches in all, warm-up included: each reads its own cold 128 B line of a granule.
 MAX_LAUNCHES = 128 // PROBERS
 _PAR = np.array([(g ^ (g >> 3)) & 1 for g in range(NGRAN)])
@@ -142,12 +144,19 @@ def _drain_dirty_lines(dev):
     junk.sum(dtype=torch.int64)
 
 
-def probe_pages(base: int, pages, device, npass: int = 4):
+def probe_pages(
+    base: int, pages, device, npass: int = 4, *, return_validity: bool = False
+):
     """Phase u8[len(pages)] of the 2 MiB pages ``base + p * PAGE``, p in
     ``pages``, or None when a workgroup class does not follow the domain
     formula or fewer than ``npass`` launches after the warm-up run at the
     rotation ``launch_rotation`` reads. ``base`` is 2 MiB aligned and each
-    listed page's first 256 KiB is readable."""
+    listed page's first 256 KiB is readable.
+
+    With ``return_validity``, success returns ``(phase, valid)``. A page is
+    valid if the fraction of kept measurements strictly favoring the winning
+    phase reaches ``MIN_PAGE_AGREE``. Tied medians support neither phase.
+    """
     npg = len(pages)
     assert base % PAGE == 0 and npg > 0 and npass + 1 <= MAX_LAUNCHES
     dev = torch.device(device)
@@ -157,6 +166,7 @@ def probe_pages(base: int, pages, device, npass: int = 4):
     _drain_dirty_lines(dev)
     stream = current
     est = []
+    untied = []
     # Launch 0 is a discarded warm-up: the first loads after an idle GPU read
     # slow on either domain.
     for line in range(MAX_LAUNCHES):
@@ -174,7 +184,9 @@ def probe_pages(base: int, pages, device, npass: int = 4):
         current.wait_stream(stream)
         h = lat.cpu().numpy()
         t = h[: PROBERS * npg * NGRAN].reshape(PROBERS, npg, NGRAN)
-        odd_fast = np.median(t[:, :, _PAR == 1], 2) < np.median(t[:, :, _PAR == 0], 2)
+        odd = np.median(t[:, :, _PAR == 1], 2)
+        even = np.median(t[:, :, _PAR == 0], 2)
+        odd_fast = odd < even
         c = int(h[-PROBERS])
         if _rotation(odd_fast) != c & 3 or (h[-PROBERS:] != c).any():
             # Another stream is the only handle on which pipe the next launch takes.
@@ -184,6 +196,8 @@ def probe_pages(base: int, pages, device, npass: int = 4):
             continue
         # Odd granules are homed on 1 ^ phase: fast iff that is the prober's domain.
         est.append(_ROT[c][:, None] ^ odd_fast.astype(np.int64))
+        if return_validity:
+            untied.append(odd != even)
         if len(est) == npass:
             break
     if len(est) < npass:
@@ -191,6 +205,11 @@ def probe_pages(base: int, pages, device, npass: int = 4):
     est = np.stack(est)
     votes = est.sum((0, 1))
     phase = (2 * votes > npass * PROBERS).astype(np.uint8)
-    if (est == phase[None, None, :]).mean((0, 2)).min() < MIN_CLASS_AGREE:
+    agree = est == phase[None, None, :]
+    if agree.mean((0, 2)).min() < MIN_CLASS_AGREE:
         return None
+    if return_validity:
+        # A reliable class across the pool can still misread one page.
+        valid = (agree & np.stack(untied)).mean((0, 1)) >= MIN_PAGE_AGREE
+        return phase, valid
     return phase
