@@ -70,19 +70,19 @@ AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE = bool(
 sched_vgpr = getattr(getattr(rocdl, "experimental", rocdl), "sched_vgpr", None)
 
 
-def place_vgpr(storage, start):
-    """Pin SSA consumers without competing constraints on writes."""
+def place_vgpr(storage, start, *, soft=False):
+    """Place SSA consumers without competing constraints on writes."""
 
     # Keep the adapter in this helper's source for recursive JIT hashing.
     class ScheduledVgprStorage:
-        """Register memory whose loads use strict VGPR placement."""
+        """Register memory whose loads request the given VGPR partition."""
 
         def __init__(self, storage, start):
             self.storage = storage
             self.start = start
 
         def load(self):
-            return Vec(sched_vgpr(self.storage.load(), self.start, soft=False))
+            return Vec(sched_vgpr(self.storage.load(), self.start, soft=soft))
 
         def store(self, value):
             return self.storage.store(value)
@@ -474,6 +474,11 @@ def build_gemm_a8w4_tdm_task(
     # Only fixed high-VGPR placement needs the relaxed occupancy target.
     # Attach it per kernel; a launcher-wide hint also changes ordinary tiles.
     kernel_attrs = {"rocdl.waves_per_eu": "1"} if USE_EXPLICIT_VGPR_PARTITION else {}
+    # On gfx1250 the grouped M256 worker loop spills 336 VGPRs with strict
+    # pins (84 scratch store/load pairs), even without the IOD schedule.
+    # Keep the partition advisory there; static grids and S1F own different
+    # live ranges and retain their original placement.
+    soft_vgpr = bool(persistent_workers and item_hooks is None)
     hyper_params = HYPER_PARAMS["a4w4" if a_is_fp4 else "a8w4"][
         "prefill" if is_prefill else "default"
     ]
@@ -1875,7 +1880,9 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(USE_EXPLICIT_VGPR_PARTITION):
             assert n_acc * WMMA_VECTOR_DWORDS <= 512
             for idx in range_constexpr(n_acc):
-                c_frags[idx] = place_vgpr(c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS)
+                c_frags[idx] = place_vgpr(
+                    c_frags[idx], 512 + idx * WMMA_VECTOR_DWORDS, soft=soft_vgpr
+                )
 
         def init_accumulators():
             # Cover prologue TDM latency before the first pipeline wait.
@@ -2077,10 +2084,10 @@ def build_gemm_a8w4_tdm_task(
                 assert slot_width <= 128
                 reg = 256 + slot_idx * 128
                 for wm in range_constexpr(wmma_m_rep):
-                    a[wm] = place_vgpr(a[wm], reg)
+                    a[wm] = place_vgpr(a[wm], reg, soft=soft_vgpr)
                     reg += ACT_NDW
                 for wn in range_constexpr(wmma_n_rep):
-                    b[wn] = place_vgpr(b[wn], reg)
+                    b[wn] = place_vgpr(b[wn], reg, soft=soft_vgpr)
                     reg += WMMA_VECTOR_DWORDS
                 assert reg <= 256 + (slot_idx + 1) * 128
                 # Scales remain free in v0-v255.
