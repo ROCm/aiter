@@ -153,12 +153,12 @@ for file in "${sharded_files[@]}"; do
             # kernel configuration. Dedicated runs can retain 100 iterations.
             test_cmd=(timeout 60m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
             ;;
-        op_tests/test_gemm_group32_interface.py)
+        op_tests/test_gemm_group32_interface.py|op_tests/flydsl_tests/test_silu_and_mul_fq.py)
             # pytest-style with no __main__, so direct execution would only
-            # import it. Run it under pytest on a gfx950 GPU (the live one, not
-            # the GPU_ARCHS build list), where its cases were checked, and say
-            # so when skipping it elsewhere. A probe that fails fails the file:
-            # it must not fall back to an import that runs no case.
+            # import them. Run them under pytest on a gfx950 GPU (the live one,
+            # not the GPU_ARCHS build list), where their cases were checked, and
+            # say so when skipping them elsewhere. A probe that fails fails the
+            # file: it must not fall back to an import that runs no case.
             test_cmd=(
                 timeout 60m
                 bash -c '

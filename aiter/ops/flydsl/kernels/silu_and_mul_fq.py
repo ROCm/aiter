@@ -4,9 +4,10 @@
 """Fused gate-activation-and-mul + quantization + sorted-scale write kernel (FlyDSL).
 
 Split-K MOE stage1 post-processing. Inputs: tmp_out (token_num*topk, inter_dim*2)
-bf16, optional topk_ids i32 / bias (expert, inter_dim*2) f32; sorted_token_ids
-(sorted_len,) i32 packed (token<<0 | slot<<24) + num_valid_ids. Output: out (FP4x2,
-FP8, or BF16 per quant_mode) + out_scale_sorted tiled E8M0 scale (fp4/fp8 only).
+bf16 or f32 (in_dtype), optional topk_ids i32 / bias (expert, inter_dim*2) f32;
+sorted_token_ids (sorted_len,) i32 packed (token<<0 | slot<<24) + num_valid_ids.
+Output: out (FP4x2, FP8, or BF16 per quant_mode) + out_scale_sorted tiled E8M0
+scale (fp4/fp8 only). An f32 input is read as f32: the activation rounds once.
 """
 
 import functools
@@ -32,6 +33,8 @@ from .act import clamp_gate_up, sigmoid_f32, situ_mul, tanh_via_sigmoid_f32
 
 BLOCK_THREADS = 256
 WARP_SIZE = 64
+# in_dtype -> (element type, bytes per element) of tmp_out
+IN_DTYPES = {"bf16": (fx.BFloat16, 2), "f32": (fx.Float32, 4)}
 
 
 @aot_factory("moe_silu_and_mul_fq")
@@ -43,6 +46,7 @@ def build_silu_and_mul_fq_module(
     gui_layout: bool = False,
     act: str = "silu",
     enable_bias: bool = False,
+    in_dtype: str = "bf16",
 ):
     """Return a JIT launcher for fused gate activation + optional quant + scale sort.
 
@@ -51,6 +55,7 @@ def build_silu_and_mul_fq_module(
     arch-dependent, e4m3fnuz gfx942 / e4m3fn gfx950+); "none" -> bf16, no scale.
     gui_layout: False -> gate-up separated [gate_0:N | up_0:N]; True -> interleaved
     [gate_0:16, up_0:16, ...].
+    in_dtype: "bf16" or "f32", the element type of the input.
     """
     assert inter_dim % 32 == 0, f"inter_dim={inter_dim} must be divisible by 32"
     _need_fp4 = quant_mode == "fp4"
@@ -59,17 +64,19 @@ def build_silu_and_mul_fq_module(
     assert _need_fp4 or _need_fp8 or quant_mode == "none"
     if act not in ("silu", "swiglu", "situv2"):
         raise ValueError(f"Unsupported activation for split-K path: {act!r}")
+    in_elem, in_bytes = IN_DTYPES[in_dtype]
 
     scale_cols = inter_dim // 32
     ELEMS_PER_THREAD = (inter_dim + BLOCK_THREADS - 1) // BLOCK_THREADS
     # VEC (per-thread contiguous vector) must be a power of two to evenly divide
     # both the 32-elem quant block and the 16-elem gate/up block; even isn't enough
-    # (inter_dim=1536 -> VEC=6 divides neither). Cap at 8 (128-bit); VEC=16 fails
-    # instruction selection. Wider inter_dim uses more COLS_PER_ITER iterations.
+    # (inter_dim=1536 -> VEC=6 divides neither). Cap at one 128-bit load (8 bf16,
+    # 4 f32); VEC=16 fails instruction selection. Wider inter_dim uses more
+    # COLS_PER_ITER iterations.
     VEC = 2
     while VEC < ELEMS_PER_THREAD:
         VEC *= 2
-    VEC = min(VEC, 8)
+    VEC = min(VEC, 16 // in_bytes)
     assert 32 % VEC == 0, f"VEC={VEC} must divide 32 evenly"
     if gui_layout:
         assert VEC <= 16, f"VEC={VEC} must be <=16 for block-interleave layout"
@@ -162,8 +169,8 @@ def build_silu_and_mul_fq_module(
         # Tiled-copy setup: thread tid owns contiguous cols [tid*VEC, (tid+1)*VEC),
         # which keeps the quant block's THREADS_PER_QUANT_BLK threads shuffle-adjacent
         # so the amax shuffle_xor reduction stays correct.
-        def _view_bt(base_i64, elem_ir, shape, strides, nbytes):
-            pt = fx.PointerType.get(elem_ir, address_space=_AS_G, alignment=2)
+        def _view_bt(base_i64, elem_ir, shape, strides, nbytes, align=2):
+            pt = fx.PointerType.get(elem_ir, address_space=_AS_G, alignment=align)
             view = fx.make_view(
                 fx.inttoptr(pt, base_i64), fx.make_layout(shape, strides)
             )
@@ -182,7 +189,7 @@ def build_silu_and_mul_fq_module(
         def _copy_atom(nbytes, elem):
             return fx.make_copy_atom(_COPY_BY_BYTES[nbytes](), elem)
 
-        _copy_ld = _copy_atom(VEC * elem_bytes_bf16, fx.BFloat16)
+        _copy_ld = _copy_atom(VEC * in_bytes, in_elem)
 
         # E8M0 scale scatter: one byte per 32 cols to a computed byte offset in the
         # sorted scale buffer, via an indexed store through the i8 scale pointer.
@@ -252,7 +259,14 @@ def build_silu_and_mul_fq_module(
                         # recover the expert-specific bias row for this token slot.
                         expert_id = topk_ids_p[in_row]
                         bias_row = expert_id * inter_dim2
-                    in_row_byte_base = in_row * (inter_dim2 * elem_bytes_bf16)
+                    if const_expr(in_dtype == "bf16"):
+                        in_row_byte_base = in_row * (inter_dim2 * in_bytes)
+                    else:
+                        # In i64: an f32 row is twice the bytes, so an i32 offset
+                        # would wrap at half the rows of a bf16 input.
+                        in_row_byte_base = fx.Int64(in_row) * fx.Int64(
+                            inter_dim2 * in_bytes
+                        )
 
                     vec_bf16_ty = T.vec(VEC, T.bf16)
                     vec_f32_ty = T.vec(VEC, f32)
@@ -260,40 +274,44 @@ def build_silu_and_mul_fq_module(
                     # Base-fold the runtime per-row byte offset into the input ptr,
                     # then load gate/up through TV-tiled copies.
                     x_row_i64 = fx.Int64(fx.ptrtoint(x)) + fx.Int64(in_row_byte_base)
-                    _row_nb = inter_dim2 * elem_bytes_bf16
+                    _row_nb = inter_dim2 * in_bytes
                     if const_expr(gui_layout):
                         # Interleaved [gate_0:16, up_0:16, ...] -> (N0,16) stride(32,1);
-                        # up view is the same view shifted +16 elems (32 bytes).
+                        # up view is the same view shifted +16 elems.
                         _PAD_N0 = PAD_COLS // NLANE_G
                         gate_bt = _view_bt(
                             x_row_i64,
-                            fx.BFloat16.ir_type,
+                            in_elem.ir_type,
                             (_PAD_N0, NLANE_G),
                             (2 * NLANE_G, 1),
                             _row_nb,
+                            in_bytes,
                         )
                         up_bt = _view_bt(
-                            x_row_i64 + fx.Int64(NLANE_G * elem_bytes_bf16),
-                            fx.BFloat16.ir_type,
+                            x_row_i64 + fx.Int64(NLANE_G * in_bytes),
+                            in_elem.ir_type,
                             (_PAD_N0, NLANE_G),
                             (2 * NLANE_G, 1),
-                            _row_nb - NLANE_G * elem_bytes_bf16,
+                            _row_nb - NLANE_G * in_bytes,
+                            in_bytes,
                         )
                     else:
                         # Separated [gate_0:N | up_0:N] -> two contiguous [1,N] views.
                         gate_bt = _view_bt(
                             x_row_i64,
-                            fx.BFloat16.ir_type,
+                            in_elem.ir_type,
                             (1, PAD_COLS),
                             (PAD_COLS, 1),
-                            inter_dim * elem_bytes_bf16,
+                            inter_dim * in_bytes,
+                            in_bytes,
                         )
                         up_bt = _view_bt(
-                            x_row_i64 + fx.Int64(inter_dim * elem_bytes_bf16),
-                            fx.BFloat16.ir_type,
+                            x_row_i64 + fx.Int64(inter_dim * in_bytes),
+                            in_elem.ir_type,
                             (1, PAD_COLS),
                             (PAD_COLS, 1),
-                            inter_dim * elem_bytes_bf16,
+                            inter_dim * in_bytes,
+                            in_bytes,
                         )
 
                     p_gate = _part_ld(gate_bt)
@@ -302,10 +320,13 @@ def build_silu_and_mul_fq_module(
                     up_frag = fx.make_fragment_like(p_up)
                     fx.copy(_copy_ld, p_gate, gate_frag)
                     fx.copy(_copy_ld, p_up, up_frag)
-                    gate_bf16 = fx.Vector(fx.memref_load_vec(gate_frag)).reshape((VEC,))
-                    up_bf16 = fx.Vector(fx.memref_load_vec(up_frag)).reshape((VEC,))
-                    gate_f32 = gate_bf16.extf(vec_f32_ty)
-                    up_f32 = up_bf16.extf(vec_f32_ty)
+                    gate_in = fx.Vector(fx.memref_load_vec(gate_frag)).reshape((VEC,))
+                    up_in = fx.Vector(fx.memref_load_vec(up_frag)).reshape((VEC,))
+                    if const_expr(in_dtype == "bf16"):
+                        gate_f32 = gate_in.extf(vec_f32_ty)
+                        up_f32 = up_in.extf(vec_f32_ty)
+                    else:
+                        gate_f32, up_f32 = gate_in, up_in
 
                     _neg_limit = -swiglu_limit_f
 
