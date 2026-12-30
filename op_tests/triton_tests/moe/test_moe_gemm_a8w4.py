@@ -469,33 +469,43 @@ def test_unpadded_widths(m, n, k, unpadded_n, unpadded_k, gate_up):
         gate_up,
     ).bfloat16()
     n_out = ref.shape[1]
-    if gate_up:
-        # torch.empty reuses this block, so an unwritten column stays 1.
-        dirty = torch.full((m * topk, n // 2), 1, dtype=torch.bfloat16, device="cuda")
-        del dirty
-    y = moe_gemm_a8w4(
-        x_fp8,
-        w_q,
-        None,
-        w_scales,
-        scale,
-        None,
-        bias,
-        rdata,
-        gindx,
-        sindx,
-        gammas,
-        swizzle,
-        torch.bfloat16,
-        gate_up,
-        unpadded_N=unpadded_n,
-        unpadded_K=unpadded_k,
-    )
+    from aiter.ops.triton.moe.moe_op_gemm_a8w4 import allocate_output
+
+    def allocate_initialized_output(*args, **kwargs):
+        matmul_output, final_output = allocate_output(*args, **kwargs)
+        matmul_output.fill_(1)
+        return matmul_output, final_output
+
+    with pytest.MonkeyPatch.context() as patch:
+        if gate_up:
+            patch.setattr(
+                "aiter.ops.triton.moe.moe_op_gemm_a8w4.allocate_output",
+                allocate_initialized_output,
+            )
+        y = moe_gemm_a8w4(
+            x_fp8,
+            w_q,
+            None,
+            w_scales,
+            scale,
+            None,
+            bias,
+            rdata,
+            gindx,
+            sindx,
+            gammas,
+            swizzle,
+            torch.bfloat16,
+            gate_up,
+            unpadded_N=unpadded_n,
+            unpadded_K=unpadded_k,
+        )
     if gate_up:
         # SwiGLU rounds; the other stage is exact.
         torch.testing.assert_close(y[:, :n_out], ref, rtol=1 / 128, atol=1e-6)
         if rdata.block_m > 16:
             # The next GEMM reads these columns.
+            assert y.shape[1] == n // 2
             assert torch.count_nonzero(y[:, n_out:]) == 0
     else:
         assert torch.equal(y[:, :n_out], ref)
