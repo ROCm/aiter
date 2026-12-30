@@ -519,6 +519,24 @@ def get_moe_a4w4_layouts_decode(
 
 
 @gluon.jit
+def _lds_to_stores(num_warps: gl.constexpr):
+    lanes = gl.arange(
+        0, 32 * num_warps, layout=gl.BlockedLayout([1], [32], [num_warps], [0])
+    )
+    gl.inline_asm_elementwise(
+        "s_wait_alu depctr_vm_vsrc(0)\n\tv_mov_b32_e32 $0, 0\n\t"
+        "s_wait_alu depctr_va_vdst(0)\n\ts_mov_b32 exec_lo, 0x3f\n\t"
+        "ds_or_b32 $0, $0\n\ts_mov_b32 exec_lo, -1\n\ts_wait_dscnt 0x0\n\t"
+        "s_wait_alu depctr_vm_vsrc(0)",
+        "=&v,v",
+        args=[lanes],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def unswizzle_scales_gfx1250(
     scale_buffer_slice, BLOCK_N, MX_SCALE_BLOCK_K, PRESHUFFLE_FACTOR, SCALE_KWIDTH
 ):
@@ -1368,6 +1386,8 @@ def _moe_gemm_a4w4_prefill(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        gl.barrier()
+        _lds_to_stores(gl.num_warps())
         # Rows are addressed by index, so the descriptor carries only the column
         # position; no start_m bias applies, dst is already absolute.
         y_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -1399,6 +1419,8 @@ def _moe_gemm_a4w4_prefill(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        gl.barrier()
+        _lds_to_stores(gl.num_warps())
         gl.amd.gfx1250.tdm.async_store(
             y_desc, [block_id * BLOCK_M, pid_n * OUT_BLOCK_N], y_buffer
         )
@@ -2203,6 +2225,8 @@ def _moe_gemm_a4w4_decode(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        gl.barrier()
+        _lds_to_stores(gl.num_warps())
         # Rows are addressed by index, so the descriptor carries only the column
         # position; no start_m bias applies, dst is already absolute.
         y_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -2234,6 +2258,8 @@ def _moe_gemm_a4w4_decode(
             layout=SHARED_LAYOUT_Y,
         )
         y_buffer.store(out)
+        gl.barrier()
+        _lds_to_stores(gl.num_warps())
         gl.amd.gfx1250.tdm.async_store(
             y_desc, [block_id * BLOCK_M, pid_n * OUT_BLOCK_N], y_buffer
         )

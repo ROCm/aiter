@@ -418,6 +418,24 @@ def _gemm_a16w16_bandwidth_bound_kernel(
 
 
 @gluon.jit
+def _lds_to_stores(num_warps: gl.constexpr):
+    lanes = gl.arange(
+        0, 32 * num_warps, layout=gl.BlockedLayout([1], [32], [num_warps], [0])
+    )
+    gl.inline_asm_elementwise(
+        "s_wait_alu depctr_vm_vsrc(0)\n\tv_mov_b32_e32 $0, 0\n\t"
+        "s_wait_alu depctr_va_vdst(0)\n\ts_mov_b32 exec_lo, 0x3f\n\t"
+        "ds_or_b32 $0, $0\n\ts_mov_b32 exec_lo, -1\n\ts_wait_dscnt 0x0\n\t"
+        "s_wait_alu depctr_vm_vsrc(0)",
+        "=&v,v",
+        args=[lanes],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _store_tile_from_registers(
     c_ptr,
     c_vals,
@@ -919,6 +937,7 @@ def _gemm_a16w16_compute_bound_kernel(
 
         # Ensure all wavefronts have finished writing to LDS before TDM reads it.
         gl.barrier()
+        _lds_to_stores(gl.num_warps())
 
         c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=c_ptr,

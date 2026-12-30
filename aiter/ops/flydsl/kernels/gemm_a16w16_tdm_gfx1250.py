@@ -6,6 +6,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl, tdm_ops
 from flydsl.expr.rocdl.cluster import cluster_barrier
 from flydsl.expr.typing import T
@@ -867,6 +868,19 @@ def build_gemm_gfx1250(
                             fx.ptr_store(
                                 values[i], shared_out + (row + i) * block_n + col
                             )
+            if const_expr(interleave):
+                llvm.InlineAsmOp(
+                    None,
+                    [
+                        fx.Int32(fx.ptrtoint(shared_out)).ir_value(),
+                        fx.Int32(0).ir_value(),
+                    ],
+                    "s_wait_dscnt 0x0\n\ts_wait_alu depctr_va_vdst(0)\n\t"
+                    "s_mov_b32 exec_lo, 0x3f\n\tds_or_b32 $0, $1\n\t"
+                    "s_mov_b32 exec_lo, -1\n\ts_wait_dscnt 0x0",
+                    "v,v,~{memory}",
+                    has_side_effects=True,
+                )
             fx.gpu.barrier()
 
             def commit_output(values, row, col):

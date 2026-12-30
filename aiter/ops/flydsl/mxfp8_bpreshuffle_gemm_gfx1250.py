@@ -171,6 +171,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     w_scale_32x32: bool = False,
     batch: int = 1,
     y_scale_out: Tensor | None = None,
+    ldb: int | None = None,
+    keep=None,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -195,8 +197,13 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     epilogue quantizes C to group-32 MXFP8 instead of writing bf16. Out is then
     the e4m3 C and ``y_scale_out`` its row-major ``[M, Out.stride(0) // 32]``
     e8m0 scale.
+
+    ``ldb`` (compute kernels): WQ and w_scale point at K inputs of a wider packed
+    matrix of ``ldb`` inputs; only their shapes say (N, K), rows lie ``ldb`` apart.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
+    if ldb is not None and not compute_bound:
+        raise RuntimeError("[FlyDSL gfx1250 mxfp8] ldb needs a compute kernel")
     fuse_quant = y_scale_out is not None
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # False and 0 differ.
@@ -445,6 +452,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         if partial_shape is None
         else torch.empty(partial_shape, dtype=torch.float32, device=Out.device)
     )
+    if partials is not None and keep is not None:
+        keep(partials)
     gemm_out = Out if partials is None else partials
     out_is_f16 = 1 if out_dtype == "f16" else 0
 
@@ -476,6 +485,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     # the JitFunction re-derives its specialization on the host every launch.
     runtime_args, constexpr_args = launch_args[:12], launch_args[12:]
     if compute_bound:
+        runtime_args = (*runtime_args[:11], K if ldb is None else int(ldb), runtime_args[11])
         # A launch of one workgroup is no cluster: it runs the plain kernel.
         use_cluster = cluster_m * cluster_n * (split_k if fused else 1) > 1
         specialization = (*constexpr_args[:7], use_cluster, *constexpr_args[8:]) + (
@@ -709,14 +719,16 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     w_scale_32x32: bool = False,
     batch: int = 1,
     y_scale_out: Tensor | None = None,
+    ldb: int | None = None,
+    keep=None,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
     x_scale is row-major by default, or 32x4 shuffled with
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
-    ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
-    ``y_scale_out``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
+    ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch``,
+    ``y_scale_out`` and ``ldb``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
     if cfg["a_preshuffle"]:
@@ -743,6 +755,8 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         n_warp=cfg["n_warp"],
         fused_splitk=cfg["fused_splitk"],
         persistent_n_tiles=cfg["persistent_n_tiles"],
+        ldb=ldb,
+        keep=keep,
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,

@@ -45,6 +45,7 @@ def launch_gemm_a8w8_256x256(
     K: fx.Int32,
     stride_ascale_k: fx.Int32,
     i32_lda: fx.Int32,
+    i32_ldb: fx.Int32,
     i32_ldc: fx.Int32,
     arg_out: fx.Pointer,
     i32_cm: fx.Int32,
@@ -288,6 +289,7 @@ def launch_gemm_a8w8_256x256(
         i32_k: fx.Int32,
         i32_stride_ascale_k: fx.Int32,
         i32_lda: fx.Int32,
+        i32_ldb: fx.Int32,
         i32_ldc: fx.Int32,
         arg_out: fx.Pointer,
         i32_cm: fx.Int32,
@@ -297,7 +299,8 @@ def launch_gemm_a8w8_256x256(
         k64 = fx.Int64(i32_k)
         lda64 = fx.Int64(i32_lda)
         ldc64 = fx.Int64(i32_ldc)
-        Kp16 = k64 * 16
+        ldb64 = fx.Int64(i32_ldb)
+        Kp16 = ldb64 * 16
 
         tid = fx.Int32(fx.thread_idx.x)
         bid_x, bid_y, bid_z = fx.block_idx
@@ -385,19 +388,19 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(a_scale_preshuffled)
                 else blk_m64 * sa_row64 + k_elem0 // 32
             )
-            sb_k64 = k64 // 32 if const_expr(b_scale_32x32) else k64
+            sb_k64 = ldb64 // 32 if const_expr(b_scale_32x32) else ldb64
             sb_off0 = (blk_n64 // 32) * sb_k64 + (
                 k_elem0 // 32 if const_expr(b_scale_32x32) else k_elem0
             )
         else:
             scale_k0 = kt_base * K_WS
             sa_off0 = blk_m64 + scale_k0 * fx.Int64(i32_stride_ascale_k)
-            sb_off0 = (blk_n64 // 128) * (k64 // 128) + scale_k0
+            sb_off0 = (blk_n64 // 128) * (ldb64 // 128) + scale_k0
         if const_expr(batched):
             bat = fx.Int64(bid_z)
             n64 = fx.Int64(i32_n)
             a_off0 = a_off0 + bat * k64
-            b_off0 = b_off0 + bat * n64 * k64
+            b_off0 = b_off0 + bat * n64 * ldb64
             sa_off0 = sa_off0 + bat * (k64 // 32)
             sb_off0 = sb_off0 + bat * (n64 // 32) * sb_k64
         b_tile_shift = sb_tile_shift = fx.Int32(0)
@@ -406,14 +409,14 @@ def launch_gemm_a8w8_256x256(
             # added unsigned, so the drain prefetches that tile only while B's, the
             # largest, stays below 4 GiB; the shifts below are exact modulo 2**32.
             n_adv = fx.Int32(fx.grid_dim.y) * tile_n
-            b_tile_shift = n_adv * i32_k
+            b_tile_shift = n_adv * i32_ldb
             if const_expr(mx32):
                 sb_tile_shift = (n_adv // 32) * (
-                    i32_k // 32 if const_expr(b_scale_32x32) else i32_k
+                    i32_ldb // 32 if const_expr(b_scale_32x32) else i32_ldb
                 )
             else:
-                sb_tile_shift = (n_adv // 128) * (i32_k // 128)
-            pref_on = fx.Int64(n_adv) * k64 + (
+                sb_tile_shift = (n_adv // 128) * (i32_ldb // 128)
+            pref_on = fx.Int64(n_adv) * ldb64 + (
                 BB_SLOT if BB_OK else C_EARLY_SLOTS - 1
             ) * B_LDS_ROW < fx.Int64(2**32)
 
@@ -438,7 +441,7 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(a_scale_preshuffled)
                 else (i32_stride_ascale_k if const_expr(batched) else i32_k // 32)
             )
-            sb_gstride = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
+            sb_gstride = i32_ldb // 32 if const_expr(b_scale_32x32) else i32_ldb
             sa_bound = sa_oob
             sa_step = SUPER_K if const_expr(a_scale_preshuffled) else SA_PANEL_WIDTH
             sb_step = SUPER_K
@@ -448,7 +451,7 @@ def launch_gemm_a8w8_256x256(
                 STAGE_SA // SC_K,
                 STAGE_SB // N_BLOCKS,
             )
-            sa_gstride, sb_gstride = i32_stride_ascale_k, i32_k // 128
+            sa_gstride, sb_gstride = i32_stride_ascale_k, i32_ldb // 128
             sa_bound = (mn_oob > 0).select(fx.Int32(SC_K), fx.Int32(0))
             sa_step, sb_step = i32_stride_ascale_k * SC_K, SC_K
         gSA = _gv(arg_scale_a, sa_off0, SA_SHAPE, (SA_SHAPE[1], 1))
@@ -477,7 +480,7 @@ def launch_gemm_a8w8_256x256(
                     B_LDS_ROW,
                 )
                 stride, mask, bound, pad, early = (
-                    i32_k * 16,
+                    i32_ldb * 16,
                     b_mask,
                     None,
                     0,
@@ -1601,6 +1604,23 @@ def launch_gemm_a8w8_256x256(
                         + ((wm * 16 - row0 + lane16) * Q_LDS_ROW + wn * 16 + kgrp * 8)
                         * 2,
                     )
+            llvm_dialect.InlineAsmOp(
+                res=T.i32,
+                operands_=[],
+                asm_string=(
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "v_mov_b32 $0, 0\n"
+                    "s_wait_alu depctr_va_vdst(0)\n"
+                    "s_mov_b32 exec_lo, 0x3f\n"
+                    "ds_or_b32 $0, $0\n"
+                    "s_mov_b32 exec_lo, -1\n"
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "s_wait_dscnt 0x0"
+                ),
+                constraints="=&v,~{memory}",
+                has_side_effects=True,
+                is_align_stack=False,
+            )
             rocdl.s_wait_dscnt(0)
             rocdl.sched_barrier(0)
             q_rows = mn_oob - wmb
@@ -1712,6 +1732,23 @@ def launch_gemm_a8w8_256x256(
                                 fx.Int64(S8_OFF + row_rel * GN) + gcol // 32,
                             ),
                         )
+            llvm_dialect.InlineAsmOp(
+                res=T.i32,
+                operands_=[],
+                asm_string=(
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "v_mov_b32 $0, 0\n"
+                    "s_wait_alu depctr_va_vdst(0)\n"
+                    "s_mov_b32 exec_lo, 0x3f\n"
+                    "ds_or_b32 $0, $0\n"
+                    "s_mov_b32 exec_lo, -1\n"
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "s_wait_dscnt 0x0"
+                ),
+                constraints="=&v,~{memory}",
+                has_side_effects=True,
+                is_align_stack=False,
+            )
             workgroup_barrier(use_cluster=False)
             # One row's GN scale bytes per thread: contiguous in the row-major
             # scale, so each row is a single small store.
@@ -1760,6 +1797,17 @@ def launch_gemm_a8w8_256x256(
                         h.bitcast(fx.Int8),
                         base_ptr + (row_rel * C_LDS_ROW + col_rel) * partial_bytes,
                     )
+            llvm_dialect.inline_asm(
+                None,
+                [as_ir_value(fx.Int32(fx.ptrtoint(base_ptr))), as_ir_value(fx.Int32(0))],
+                "s_wait_alu depctr_va_vdst(0)\n"
+                "s_mov_b32 exec_lo, 0x3f\n"
+                "ds_or_b32 $0, $1\n"
+                "s_mov_b32 exec_lo, -1\n"
+                "s_wait_dscnt 0x0",
+                "v,v",
+                has_side_effects=True,
+            )
             workgroup_barrier(use_cluster=False)
             c_off_rt = c_off_rt_out = blk_m64 * ldc64 + blk_n64
             if const_expr(cluster_splitk):
@@ -1823,6 +1871,7 @@ def launch_gemm_a8w8_256x256(
         i32_k: fx.Int32,
         i32_stride_ascale_k: fx.Int32,
         i32_lda: fx.Int32,
+        i32_ldb: fx.Int32,
         i32_ldc: fx.Int32,
         arg_out: fx.Pointer,
         i32_cm: fx.Int32,
@@ -1839,6 +1888,7 @@ def launch_gemm_a8w8_256x256(
             i32_k,
             i32_stride_ascale_k,
             i32_lda,
+            i32_ldb,
             i32_ldc,
             arg_out,
             i32_cm,
@@ -1885,6 +1935,7 @@ def launch_gemm_a8w8_256x256(
         K,
         stride_ascale_k,
         i32_lda,
+        i32_ldb,
         i32_ldc,
         arg_out,
         i32_cm,

@@ -371,7 +371,7 @@ def _combined_routing_fused(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_num_tiles", "n_gates", "N_CTAS"])
 def _ep_gate_prep_scan_kernel(
     DispatchIds,  # (M, topk) int32, GLOBAL expert ids
     ExpertMap,  # (E_map,) int32
@@ -397,7 +397,7 @@ def _ep_gate_prep_scan_kernel(
     tile_dim_log2: tl.constexpr,
     BLOCK_A: tl.constexpr,
     EQUAL_A: tl.constexpr,
-    N_CTAS: tl.constexpr,
+    N_CTAS,
     HAS_DST_ROW: tl.constexpr,
 ):
     """EP sort kernel A: gating + histogram + (in the last CTA) the scan and
@@ -463,6 +463,8 @@ def _ep_gate_prep_scan_kernel(
     # counted, so it needs no slot in the prefix sum.
     tl.atomic_add(HistAtomic + expt, 1, mask=valid, sem="release", scope="gpu")
 
+    tl.debug_barrier()
+
     # Grid-wide join. `acquire` pairs with the release above, so the CTA that
     # sees N_CTAS-1 predecessors also sees all their histogram increments.
     one = tl.arange(0, 1)
@@ -503,7 +505,7 @@ def _ep_gate_prep_scan_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_gates"])
 def _ep_scatter_atomic_expt_data_kernel(
     ExptIndx,  # (G,) int32 in
     DispatchWeights,  # (M, topk) f32 in, read flat
