@@ -1208,16 +1208,16 @@ def run_int8_4wave_dispatch_checks():
 
 
 def _sample_flydsl_fp8_rows(rows):
-    """Keep one FP8 row per family/tile/split-K, favoring shared AOT warm-ups."""
+    """Keep one FP8 row per kernel/split-K, favoring shared AOT warm-ups."""
     fp8 = rows["q_dtype_w"].str.contains("float8", na=False)
     if not fp8.any():
         return rows
 
-    # The prefix before _F8_ includes the kernel family and tile MxNxK.
+    # The full kernel name distinguishes copy, LDS and prefetch variants.
     group = ["tile", "splitK"]
     nk = ["N", "K"]
     candidates = rows.loc[fp8, nk + ["splitK"]].copy()
-    candidates["tile"] = rows.loc[fp8, "kernelName"].str.partition("_F8_")[0]
+    candidates["tile"] = rows.loc[fp8, "kernelName"]
     # Multiple M values for the same group and weight count only once.
     candidates = candidates.drop_duplicates(group + nk).copy()
     candidates["only_choice"] = ~candidates.duplicated(group, keep=False)
