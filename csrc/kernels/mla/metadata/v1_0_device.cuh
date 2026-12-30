@@ -121,7 +121,8 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
         {
             const int32_t work_index = split_start + sid;
 
-            work_info.batch_idx      = bid;
+            // Above page size 1 the kernels look per-request arrays up by batch_idx.
+            work_info.batch_idx      = (params.page_size == 1) ? bid : bid_ori;
             work_info.partial_qo_loc = split_local == 1 ? -1 : work_index * params.uni_seqlen_qo;
             work_info.qo_start       = bid * params.uni_seqlen_qo;
             work_info.qo_end         = work_info.qo_start + params.uni_seqlen_qo;
@@ -169,6 +170,7 @@ void get_mla_metadata_v1_0_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
                                   const int32_t num_heads_per_head_k,
                                   const int32_t num_heads_k,
                                   const bool is_causal,
+                                  const int32_t page_size,
                                   const int32_t kv_granularity,
                                   const int32_t max_seqlen_qo,
                                   const int32_t ori_uni_seqlen_qo,
@@ -231,6 +233,7 @@ void get_mla_metadata_v1_0_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
     params.num_splits                   = num_splits;
     params.fixed_num_batches            = fixed_num_batches;
     params.reduce_indptr_size           = reduce_indptr.size(0);
+    params.page_size                    = page_size;
     params.kv_granularity               = kv_granularity;
     params.kv_granularity_log2          = __builtin_ctz(kv_granularity);
     params.uni_seqlen_qo                = uni_seqlen_qo;

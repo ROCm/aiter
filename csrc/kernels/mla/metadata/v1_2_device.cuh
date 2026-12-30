@@ -564,6 +564,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
     int32_t curr_n_split_idx  = 0; // #cu parts used to handle current batch
     int32_t curr_qo_tile_idx  = 0;
     int32_t curr_sub_head_idx = 0;
+    int32_t curr_batch_ori    = 0; // dense only: curr_batch / params.qk_batch_ratio
 
     int32_t curr_kv_begin = 0;
     // The size of 1st element equals to the end loc of the 1st element.
@@ -598,9 +599,12 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
 
                 auto fill_work_info = [&](const int32_t split_idx) {
                     const int32_t global_qo_tile_idx = tot_qo_tiles;
+                    // Above page size 1 the kernels look kv_indptr and kv_last_page_lens up by
+                    // batch_idx: one entry per request, not per head group.
                     const int32_t curr_batch_kv =
-                        Traits::kIsSparse ? (curr_batch / ori_seqlen_qo / params.qk_batch_ratio)
-                                          : curr_batch;
+                        Traits::kIsSparse  ? (curr_batch / ori_seqlen_qo / params.qk_batch_ratio)
+                        : (page_size == 1) ? curr_batch
+                                           : curr_batch_ori;
 
                     MlaWorkInfo work_info{};
                     work_info.batch_idx = curr_batch_kv;
@@ -711,6 +715,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                     {
                         if(curr_sub_head_idx == 0)
                         {
+                            ++curr_batch_ori;
                             if constexpr(Traits::kLdsBatchInfo)
                             {
                                 curr_kv_seqlen = p_lds_seqlens_kv[curr_batch];
@@ -751,9 +756,12 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                         remain_payload - params.fixed_over_head_num_blocks;
 
                     auto fill_work_info = [&]() {
+                        // Above page size 1 the kernels look kv_indptr and kv_last_page_lens up by
+                        // batch_idx: one entry per request, not per head group.
                         const int32_t curr_batch_kv =
                             Traits::kIsSparse ? (curr_batch / ori_seqlen_qo / params.qk_batch_ratio)
-                                              : curr_batch;
+                            : (page_size == 1) ? curr_batch
+                                               : curr_batch_ori;
                         MlaWorkInfo work_info{};
                         work_info.batch_idx = curr_batch_kv;
                         work_info.qo_start =

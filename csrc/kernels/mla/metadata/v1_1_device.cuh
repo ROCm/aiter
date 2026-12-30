@@ -130,6 +130,7 @@ __host__ __device__ int32_t cal_workload_limit_global_v1(const MlaMetadataV11Coe
 
 template <typename Traits, bool kOnlyGatherWorkCount>
 __device__ void generate_work(const int32_t batch_idx,
+                                  const int32_t work_batch_idx, // stored in the work info
                                   const int32_t tile_idx,
                                   const int32_t qo_len,
                                   const int32_t kv_len,
@@ -194,7 +195,7 @@ __device__ void generate_work(const int32_t batch_idx,
             {
                 // Record work
                 MlaWorkInfo work_info{};
-                work_info.batch_idx = batch_idx;
+                work_info.batch_idx = work_batch_idx;
                 work_info.qo_start  = tile_idx * qo_tile_len + qo_batch_start;
                 work_info.qo_end =
                     opus::min(work_info.qo_start + qo_tile_len, qo_batch_start + qo_len);
@@ -430,6 +431,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                                                                  params.is_causal);
 
             generate_work<Traits, true>(bid,
+                                        bid,
                                         tid,
                                         qo_len,
                                         tile_kv_len,
@@ -507,6 +509,8 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
         const int32_t packed_qo_tile_len = opus::min(packed_qo_len, cluster_len_q);
         const int32_t qo_tile_len =
             integer_divide_ceil(packed_qo_tile_len, params.num_heads);
+        // Above page size 1 the kernels look per-request arrays up by batch_idx.
+        const int32_t work_batch_idx = (Traits::kIsSparse || params.page_size == 1) ? bid : bid_ori;
 
 #if PRINT_DBG
         if(lane_idx == 0)
@@ -526,6 +530,7 @@ __launch_bounds__(opus::get_warp_size(), 1) __global__
                                                                  params.is_causal);
 
             generate_work<Traits, false>(bid,
+                                         work_batch_idx,
                                          tid,
                                          qo_len,
                                          tile_kv_len,
@@ -650,6 +655,7 @@ void get_mla_metadata_v1_1_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
                                   const int32_t num_heads_k,
                                   const bool is_causal,
                                   const bool no_redundant,
+                                  const int32_t page_size,
                                   const int32_t kv_granularity,
                                   const int32_t max_seqlen_qo,
                                   const int32_t ori_uni_seqlen_qo,
@@ -759,6 +765,7 @@ void get_mla_metadata_v1_1_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
     params.num_heads                    = num_heads;
     params.num_cu                       = num_cu;
     params.reduce_indptr_size           = reduce_indptr.size(0);
+    params.page_size                    = page_size;
     params.kv_granularity               = kv_granularity;
     params.kv_granularity_log2          = __builtin_ctz(kv_granularity);
     params.uni_seqlen_qo                = uni_seqlen_qo;
