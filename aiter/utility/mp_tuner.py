@@ -4,6 +4,7 @@ import gc
 import math
 import multiprocessing as mp
 import os
+import sys
 import time
 from multiprocessing import TimeoutError as MPTimeoutError
 from queue import Empty
@@ -85,6 +86,59 @@ def _run_with_start_tracking(task_index, func, args):
     return func(*args)
 
 
+def _process_exited(pid):
+    """Return True only after the whole worker thread group has exited.
+
+    A zombie thread-group leader can leave live worker threads behind, so its
+    Z/X state alone must not fail a task. pidfd becomes readable only when all
+    threads exit. If pidfd is unavailable, accept only a fully parsed,
+    single-threaded Z/X entry. Unknown state means "still alive". Keep this in
+    sync with ``FileBaton._process_exited``.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is not None:
+        try:
+            pidfd = pidfd_open(pid, 0)
+        except OSError:
+            pass
+        else:
+            try:
+                import select
+
+                readable, _, _ = select.select([pidfd], [], [], 0)
+                # A successful poll is authoritative: not readable means the
+                # thread group is still alive.
+                return bool(readable)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+    except OSError:
+        return False
+    # "<pid> (<comm>) <state> ..." — comm may contain spaces or ')'.
+    if not data.startswith(f"{pid} (".encode()):
+        return False
+    rparen = data.rfind(b")")
+    if rparen < 0:
+        return False
+    fields = data[rparen + 1 :].split()
+    if len(fields) < 18 or fields[0] not in (b"Z", b"X"):
+        return False
+    try:
+        # field 20: number of threads, including live workers.
+        return int(fields[17]) == 1
+    except ValueError:
+        return False
+
+
 def _task_worker_exited(task_pids, task_index):
     """True once the worker that started this task is gone. A worker killed by a
     GPU memory fault never returns a result, so waiting on it only ends at the
@@ -97,8 +151,10 @@ def _task_worker_exited(task_pids, task_index):
     except ProcessLookupError:
         return True
     except PermissionError:
-        return False
-    return False
+        return _process_exited(pid)
+    # Success only proves the pid is taken: a killed worker may still be an
+    # unreaped zombie, and it can never deliver a result.
+    return _process_exited(pid)
 
 
 def _elapsed_since_task_start(task_start_times, task_index, now=None):
