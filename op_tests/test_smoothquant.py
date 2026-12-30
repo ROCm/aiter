@@ -328,6 +328,37 @@ def test_moe_v1_wide_topk():
             _check(name, buf, ys, qdtype, ref.reshape(-1, n), skip.reshape(-1))
 
 
+def test_moe_smooth_quant_non_contiguous_inputs():
+    """Strided topk_ids, expert hash and smooth scales quantize as their
+    contiguous copies, in both kernels that read the ids."""
+    m, n, topk, expert = 6, 64, 3, 8
+    x = _rand((m, n), dtypes.bf16, 12)
+    xscale = _rand((2 * expert, n), dtypes.fp32, 13)[::2]
+    ids = _ids((m, 2 * topk), expert, 14)[0][:, ::2]
+    g = torch.Generator(device="cuda").manual_seed(15)
+    perm = torch.randperm(2 * expert, generator=g, device="cuda") % expert
+    expert_hash = perm.to(dtypes.i32)[::2]
+    assert not any(t.is_contiguous() for t in (xscale, ids, expert_hash))
+    ref = _moe_ref(x, xscale, expert_hash[ids.long()])
+    for balanced in (False, True):
+        buf, ys = _buffers(topk * m, n, dtypes.i8)
+        aiter.moe_smooth_per_token_scaled_quant(
+            buf[:-1],
+            x,
+            ys[:-1],
+            xscale,
+            ids,
+            None,  # the sort outputs are for the path without a hash
+            None,
+            None,
+            32,
+            expert_hash,
+            transpose_out=True,
+            is_balanced=balanced,
+        )
+        _check(f"strided inputs balanced={balanced}", buf, ys, dtypes.i8, ref)
+
+
 def test_smoothquant_layouts():
     """Like the CK kernels they replaced, the interfaces take ``input`` as
     numel / n rows whatever its shape and write only the rows they need of an
@@ -795,6 +826,7 @@ if __name__ == "__main__":
     test_Smoothquant(l_dtype, args.m, args.n)
 
     test_moe_v1_wide_topk()
+    test_moe_smooth_quant_non_contiguous_inputs()
     test_smoothquant_refused()
     test_smoothquant_devices()
     test_smoothquant_layouts()

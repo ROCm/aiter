@@ -4,7 +4,9 @@
 """large_M's Down task: 256 sorted rows of a2 x 256 hidden columns of one expert, each
 row times its routing weight added into its token's row of the source rank's out [Tcap,
 H] (BF16) with global_atomic_pk_add_bf16; each wave transposes its tile through LDS so
-that one atomic covers two rows x 128 contiguous bytes.
+that one atomic covers two rows x 128 contiguous bytes. ``route_out``: each route's
+unweighted row stored to row token * topk + slot of the source rank's route rows instead
+(the post-GEMM2 RMSNorm's combine, ``post_norm.py``, sums them).
 """
 
 import functools
@@ -33,9 +35,21 @@ from .kloop import (
     sorted_ids,
     threads,
 )
-from .util import fd2_channel_factors, fd2_lane_offsets, pack_bf16x2_rne
+from .util import (
+    fd2_channel_factors,
+    fd2_lane_offsets,
+    fp8_channel_factors,
+    fp8_lane_offset,
+    pack_bf16x2_rne,
+)
 
 TILE_N = 256
+# the epilogue's write of 2 BF16 to a rank's row: an add into out, or route_out's store
+# (system scope: a peer's route rows)
+OUT_ASM = {
+    False: "global_atomic_pk_add_bf16 $0, $1, off",
+    True: "global_store_dword $0, $1, off sc0 sc1",
+}
 # Atomic epilogue transpose tile per wave: 16 rows x 32 dwords; a 34-dword pitch keeps
 # writes and reads conflict free.
 TRANSPOSE_PITCH = 34
@@ -43,14 +57,23 @@ TRANSPOSE_PITCH = 34
 
 @functools.cache
 def down_task_emitter(
-    hidden_dim, inter_dim, topk, e_local, remote_token_shift, wide=False
+    hidden_dim,
+    inter_dim,
+    topk,
+    e_local,
+    remote_token_shift,
+    wide=False,
+    fp8w=False,
+    route_out=False,
 ):
     """One Down task -> SimpleNamespace(n_tiles, emit); emit(lds, pA, pB, pOut, pScaleA,
     pScaleB, pSortedIds, pSortedWeights, num_tokens, rows_cap, row0, n_tile, expert,
     tid, epilog_hook, rows) runs N tile ``n_tile`` of the 256-row block from sorted row
     ``row0`` on (of ``rows_cap``). pOut: the ranks' out bases; a sorted ID holds its
     source rank above bit remote_token_shift. ``rows``: the block's valid rows.
-    ``wide``: pA (a2) of 2 GiB or more, from a 64-bit base per block.
+    ``wide``: pA (a2) of 2 GiB or more, from a 64-bit base per block. ``fp8w``: pB fp8
+    in aiter's (16, 16) preshuffle, pScaleB its f32 per-channel scales [e_local, H].
+    ``route_out``: pOut the ranks' route rows [Tcap * topk, H] (module docstring).
     """
     assert remote_token_shift > 0
     H, K = hidden_dim, inter_dim
@@ -106,28 +129,34 @@ def down_task_emitter(
         else:
             a_rsrc = _rsrc_of(pA, a2_rows * K)
         scale_a_rsrc = _rsrc_of(pScaleA, a2_rows * (KB * 4))
-        w_dwords = H * K // 8
+        w_bytes_per_row = K if fp8w else K // 2
+        w_dwords = H * w_bytes_per_row // 4
         b_rsrc = _rsrc_of(
             pB
             + (
                 fx.Int64(expert) * w_dwords
                 + fx.Int64(n_tile) * (TILE_N * w_dwords // H)
             ),
-            TILE_N * (K // 2),
+            TILE_N * w_bytes_per_row,
         )
         # B packet q: 16-row group loader * 4 + q (wave n's N slices are its contiguous
         # columns): its wave-uniform W offset and its 32-row pair's scale dword
         loader = wave // 2
-        fd2_voffsets = fd2_lane_offsets(wave, lane)
+        fd2_voffsets = (
+            fp8_lane_offset(wave, lane) if fp8w else fd2_lane_offsets(wave, lane)
+        )
         loader_s = _uniform(loader)
         groups = [loader_s * 4 + q for q in range_constexpr(4)]
-        w_soffsets = [g * 16 * (K // 2) for g in groups]
-        # scale dwords from the task's first 32-row pair on
-        sb_rsrc = _rsrc_of(
-            pScaleB
-            + (fx.Int64(expert) * H + fx.Int64(n_tile) * TILE_N) // 32 * (K // 4),
-            TILE_N * K // 32,
-        )
+        w_soffsets = [g * 16 * w_bytes_per_row for g in groups]
+        if const_expr(fp8w):
+            sb_rsrc = b_rsrc  # unread
+        else:
+            # scale dwords from the task's first 32-row pair on
+            sb_rsrc = _rsrc_of(
+                pScaleB
+                + (fx.Int64(expert) * H + fx.Int64(n_tile) * TILE_N) // 32 * (K // 4),
+                TILE_N * K // 32,
+            )
         s_soffsets = [g // 2 * K for g in groups]
         b_parity = [g % 2 for g in groups]
         addresses = lds_addresses(tid, lane, wave, wave_m, wave_n)
@@ -148,21 +177,22 @@ def down_task_emitter(
             s_soffsets,
             b_parity,
             rows,
+            fp8w=fp8w,
         )
         # after the K loop, which has no register left, and before the epilogue's asm
         # atomics, which LLVM's vmcnt waits do not count
-        factors = fd2_channel_factors(
-            pScaleB,
-            rows=e_local * H,
-            K=K,
-            first_columns=[
-                expert * H
-                + n_tile * TILE_N
-                + (wave_n * 4 + n_slice) * 16
-                + lane // 16 * 4
-                for n_slice in range_constexpr(N_SLICES)
-            ],
-        )
+        first_columns = [
+            expert * H + n_tile * TILE_N + (wave_n * 4 + n_slice) * 16 + lane // 16 * 4
+            for n_slice in range_constexpr(N_SLICES)
+        ]
+        if const_expr(fp8w):
+            factors = fp8_channel_factors(
+                pScaleB, rows=e_local * H, first_columns=first_columns
+            )
+        else:
+            factors = fd2_channel_factors(
+                pScaleB, rows=e_local * H, K=K, first_columns=first_columns
+            )
         epilog_hook()
 
         def weighted_words(m_slice, n_slice, weight):
@@ -178,7 +208,11 @@ def down_task_emitter(
         # Output rows are reloaded here so the loads overlap the drain.
         out_ids = route_ids(lane_rows)
         weights = [
-            fx.Float32(raw_load(T.f32, weight_rsrc, (row0 + row) * 4))
+            (
+                fx.Float32(1.0)
+                if route_out
+                else fx.Float32(raw_load(T.f32, weight_rsrc, (row0 + row) * 4))
+            )
             for row in lane_rows
         ]
 
@@ -197,12 +231,14 @@ def down_task_emitter(
                 (out_token >> remote_token_shift) * 8, fx.Int32(OOB_OFFSET)
             )
             base = table_base(table_rsrc, rank_offset)
-            address = base + fx.Uint64(
-                fx.Uint32((out_token & ((1 << remote_token_shift) - 1)) * (H * 2))
-            )
+            out_row = out_token & ((1 << remote_token_shift) - 1)
+            if const_expr(route_out):
+                out_row = out_row * topk + ((fused >> 24) & 255)
+            address = base + fx.Uint64(fx.Uint32(out_row * (H * 2)))
             row_lo.append(fx.Int32(fx.Uint32(address)))
             row_hi.append(fx.Int32(fx.Uint32(address >> 32)))
             token_offsets.append(out_valid.select(fx.Int32(0), fx.Int32(-1)))
+        out_asm = OUT_ASM[route_out]
         transpose = wave * (16 * TRANSPOSE_PITCH)
         write_base = transpose + lane % 16 * TRANSPOSE_PITCH + lane // 16 * 2
         read_base = transpose + lane // 32 * TRANSPOSE_PITCH + lane % 32
@@ -263,7 +299,7 @@ def down_task_emitter(
                                 (row_addresses[i] + fx.Uint64(c * 128)).ir_value(),
                                 value.ir_value(),
                             ],
-                            "global_atomic_pk_add_bf16 $0, $1, off",
+                            out_asm,
                             "v,v",
                             has_side_effects=True,
                         )
