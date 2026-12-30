@@ -664,18 +664,19 @@ def flydsl_hgemm(
             )
         if out_dtype not in (None, a.dtype):
             raise ValueError("The FlyDSL skinny HGEMM policy writes the input dtype")
-        return gemm_a16w16_skinny(
-            a,
-            b,
-            block_m=block_m,
-            block_n=block_n,
-            block_k=block_k,
-            stages=stages,
-            k_waves=k_waves,
-            out=out,
-            stream=launch_stream,
-            bpreshuffle=bpreshuffle,
-        )
+        with torch.cuda.stream(stream):  # it copies strided operands
+            return gemm_a16w16_skinny(
+                a,
+                b,
+                block_m=block_m,
+                block_n=block_n,
+                block_k=block_k,
+                stages=stages,
+                k_waves=k_waves,
+                out=out,
+                stream=launch_stream,
+                bpreshuffle=bpreshuffle,
+            )
     if gfx in ("gfx1250", "gfx1250-strict"):
         if k_waves != 1:
             raise ValueError("The gfx1250 FlyDSL A16W16 kernel supports k_waves=1 only")

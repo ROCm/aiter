@@ -33,7 +33,10 @@ _SHAPES = ((50016, 6144), (32000, 4096), (24576, 7168))
 _ROWS = (1, 7, 8, 16, 17, 32, 48, 64, 65, 96, 97, 128)
 
 _SKIP = pytest.mark.skipif(
-    get_gfx_runtime() != "gfx950", reason="gfx950 and FlyDSL are required"
+    get_gfx_runtime() != "gfx950"
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_properties(0).multi_processor_count != 256,
+    reason="gfx950 with 256 CUs and FlyDSL are required",
 )
 
 

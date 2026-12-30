@@ -1192,18 +1192,7 @@ def test_hgemm_concurrent_copy(m, n, k, dtype, block_m, block_n, m_waves, n_wave
 
 def check_skinny_rejects():
     """Shapes the skinny policy cannot run must raise, not compute a wrong C."""
-    sk = {
-        "block_m": 8,
-        "block_n": 24,
-        "block_k": 64,
-        "stages": 4,
-        "split_k": 1,
-        "m_waves": 1,
-        "n_waves": 1,
-        "k_waves": 4,
-        "group_m": 0,
-        "policy": "sk",
-    }
+    sk = _SKINNY_CONFIG
     cases = {
         "N not a multiple of block_n": {"m": 4, "n": 6148, "k": 2048},
         "K not a multiple of k_waves*block_k": {"m": 4, "n": 6144, "k": 2000},
@@ -1266,18 +1255,7 @@ def check_skinny_large_weight():
             need / 2**30,
         )
         return
-    sk = {
-        "block_m": 8,
-        "block_n": 24,
-        "block_k": 64,
-        "stages": 4,
-        "split_k": 1,
-        "m_waves": 1,
-        "n_waves": 1,
-        "k_waves": 4,
-        "group_m": 0,
-        "policy": "sk",
-    }
+    sk = _SKINNY_CONFIG
     torch.manual_seed(SEED)
     a = torch.empty((1, k), dtype=dtypes.bf16).uniform_(-1, 1)
     w = torch.empty((n, k), dtype=dtypes.bf16).uniform_(-1, 1)
@@ -1572,6 +1550,20 @@ _FULL_TILE_CONFIG = {
 }
 
 
+_SKINNY_CONFIG = {
+    "block_m": 8,
+    "block_n": 24,
+    "block_k": 64,
+    "stages": 4,
+    "split_k": 1,
+    "m_waves": 1,
+    "n_waves": 1,
+    "k_waves": 4,
+    "group_m": 0,
+    "policy": "sk",
+}
+
+
 @contextlib.contextmanager
 def _pinned_row(m, n, k, dtype, config):
     """The tuned table holds one FlyDSL row, ``config``'s, for this shape."""
@@ -1676,21 +1668,25 @@ class _CopyStreams(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def check_copies_on_launch_stream(m, n, k, dtype, config):
-    """``flydsl_hgemm(stream=...)`` copies misaligned operands and a strided bias on that
-    stream. Nothing orders the launch after a copy on the caller's current stream."""
+def check_copies_on_launch_stream(m, n, k, dtype, config, kind, with_bias):
+    """``flydsl_hgemm(stream=...)`` copies operands of ``_strided_operand``'s ``kind`` and a
+    strided bias on that stream. Nothing orders the launch after a copy on the caller's
+    current stream."""
     torch.manual_seed(SEED)
-    a = _strided_operand(m, k, dtype, "o")
-    w = _strided_operand(n, k, dtype, "o")
-    bias = _strided_operand(1, n, dtype, "s")[0]
+    a = _strided_operand(m, k, dtype, kind)
+    w = _strided_operand(n, k, dtype, kind)
+    bias = _strided_operand(1, n, dtype, "s")[0] if with_bias else None
     out = torch.empty((m, n), dtype=dtype, device="cuda")
-    ref = a.float() @ w.float().t() + bias.float()
+    ref = a.float() @ w.float().t()
+    if with_bias:
+        ref += bias.float()
     stream = torch.cuda.Stream()
     torch.cuda.synchronize()
     with _CopyStreams() as copies:
         flydsl_hgemm(a, w, out, bias, **config, stream=stream)
     stream.synchronize()
-    assert copies.streams == [stream] * 3, f"copies made on {copies.streams}"
+    want = [stream] * (3 if with_bias else 2)
+    assert copies.streams == want, f"copies made on {copies.streams}"
     err = checkAllclose(
         ref, out.float(), rtol=1e-2, atol=1e-2, msg="copies on launch stream"
     )
@@ -2787,7 +2783,12 @@ def main():
                     for layout in ("ss", "st", "ts", "tt", "oo", "pp")
                 ]
         check_packed_aligned()
-        check_copies_on_launch_stream(16, 2560, 640, dtypes.bf16, _FULL_TILE_CONFIG)
+        check_copies_on_launch_stream(
+            16, 2560, 640, dtypes.bf16, _FULL_TILE_CONFIG, "o", True
+        )
+        check_copies_on_launch_stream(
+            4, 6144, 2048, dtypes.bf16, _SKINNY_CONFIG, "s", False
+        )
     else:
         strides += [
             test_hgemm_tuned_strides(m, n, k, dtypes.bf16, layout)
