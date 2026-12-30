@@ -6,6 +6,7 @@ The phase table stores per-column start offsets and B/scale home bits.
 All staging is private until successful registration.
 """
 
+import functools
 import logging
 
 import numpy as np
@@ -207,6 +208,23 @@ def _interleave(lay, stride, pair_k, b_phase, qb, scale_table, k4=False):
     order = np.empty((2, lay.per_domain), dtype=np.int64)
     order[lay.dom.ravel(), phys.ravel()] = np.arange(phys.size)
     return tab, order
+
+
+@functools.lru_cache(maxsize=16)
+def contiguous_k4_table(e, n, k):
+    """Host LOC1 reader table for a contiguous [B | scales] allocation.
+
+    Keep the page origin fixed at B. The scale range can start mid-page,
+    e.g. EP16 W2 starts its scales at 135 MiB. Cache only host metadata;
+    each device copy is owned by its registered weight.
+    """
+    lay = Layout(e, n, k)
+    size = e * n * k // 2
+    pages = np.arange((size + size // 16 + PAGE - 1) // PAGE)
+    phase = ((pages >> 2) ^ (pages >> 5) ^ 1) & 1
+    scales = table(lay, phase, 0, phase, lay.per_domain)
+    tab, _ = _interleave(lay, 8, False, phase, 0, scales, k4=True)
+    return torch.from_numpy(tab.reshape(-1))
 
 
 def _place(w, w_scales, E, N, K, *, stride=0, pair_k=False, group=GROUP, k4=False):

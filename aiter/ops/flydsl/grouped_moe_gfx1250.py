@@ -219,6 +219,47 @@ def _get_padded_m(m):
     return min(_next_pow2(m), 131072)
 
 
+def _k4_s1f_scatter_row(base, tdm, recv, topk, world_size):
+    """Overlay only GEMM2 scheduling; the compact plan owns both M tiles."""
+    from .iod_locality import k4_schedules
+
+    # E24 also has a four-rank reproduction using the EP16 tiles. Do not
+    # match a different tokens/rank bucket that happens to have the same bound.
+    if base.get("expert") == "24":
+        if world_size not in (4, 16) or recv != 960 * world_size:
+            return None
+    elif world_size != 4 or base.get("expert") != "96":
+        return None
+    # Fused rows key on the exact receive bound and the real routing topk,
+    # not the power-of-two bucket and -1 used for the base EP tile lookup.
+    keys = {
+        key: base.get(key)
+        for key in (
+            "gfx",
+            "cu_num",
+            "model_dim",
+            "inter_dim",
+            "expert",
+            "act_type",
+            "dtype",
+            "q_dtype_a",
+            "q_dtype_w",
+            "q_type",
+        )
+    }
+    keys.update(ep_fused="1", token=str(recv), topk=str(topk))
+    rows = [row for row in k4_schedules() if all(row[k] == v for k, v in keys.items())]
+    if len(rows) > 1:
+        raise ValueError(f"duplicate K4 scatter schedule for {keys}")
+    if not rows:
+        return None
+    row = rows[0]
+    for key in ("tile_m", "tile_m2", "tile_n2", "tile_k2", "m_warp2", "n_warp2"):
+        if str(tdm.get(key)) != row[key]:
+            return None
+    return row if str(tdm.get("num_buffers2")) == row["num_buffer_stage2"] else None
+
+
 @functools.lru_cache(maxsize=1024)
 def _find_grouped_config(
     *,
@@ -261,8 +302,8 @@ def _find_grouped_config(
         # away from the plain-GEMM one. Rows leaving this blank serve both paths.
         "ep_fused": "1" if ep_fused else "0",
     }
-    # K4 recipes were measured locally, without a fused remote scatter.
-    # Keep them separate from ordinary rows and their relaxed bucket matching.
+    # Local K4 recipes replace the base tiles. S1F scatter recipes are
+    # applied separately after the compact EP tiles have been resolved.
     if iod_k4 and not ep_fused and split_m is None:
         from .iod_locality import k4_schedules
 
@@ -2609,25 +2650,21 @@ def grouped_gemm_gfx1250_a8w4(
                 and stage2_scatter is not None
                 and getattr(_cctx, "stage1_gemm1", None) is not None
                 and not stage2_scatter.combine_quant_bits
-                and _cctx.world_size in (4, 16)
-                and _split_m == 960 * _cctx.world_size
-                and (E, topk, model_dim, inter_dim) == (24, 6, 5120, 2304)
-                and _as_int(cfg_row.get("cu_num"), 0) == 256
-                and (
-                    _tdm_kw.get("tile_m2"),
-                    _tdm_kw.get("tile_n2"),
-                    _tdm_kw.get("tile_k2"),
-                    _tdm_kw.get("num_buffers2"),
-                )
-                == (128, 256, 256, 3)
                 and is_k4_placed(w2)
+                and (E == 24 or is_k4_placed(w1))
             ):
-                _tdm_kw.update(
-                    iod_workers=1280,
-                    next_stage_prefetch=1,
-                    lds_soa_load_interleave=1,
-                    rolled_drain=1,
+                scatter_row = _k4_s1f_scatter_row(
+                    cfg_row, _tdm_kw, _split_m, topk, _cctx.world_size
                 )
+                if scatter_row is not None:
+                    _grouped_dbg(lambda: f"K4 S1F scatter override: {scatter_row}")
+                    for key in (
+                        "iod_workers",
+                        "next_stage_prefetch",
+                        "lds_soa_load_interleave",
+                        "rolled_drain",
+                    ):
+                        _tdm_kw[key] = int(scatter_row[key])
         return _grouped_a8w4_tdm_moe(
             hidden_states,
             w1,

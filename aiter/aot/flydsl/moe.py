@@ -364,6 +364,7 @@ def _caller_inputs(job: dict) -> dict:
         from aiter.ops.flydsl.kernels.iod.pack import preload_iod_pack
 
         preload_iod_pack(torch.device("cuda"))
+        preload_iod_pack(torch.device("cuda"), k4=True)
         # gu-interleaved (GUGU) weights with n32k4 scales, from raw GGUU rows.
         w1 = moe_shuffle_weight(
             empty(experts, w1_rows, model_dim // 2, dtype=dtypes.u8),

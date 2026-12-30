@@ -22,6 +22,22 @@ def origin_half(q, domain):
     return (domain ^ 1 ^ (q >> 2) ^ (q >> 5) ^ (q >> 8) ^ (q >> 11)) & 1
 
 
+def k4_units(e, c, a, nc, ka, pick):
+    """Stride-8 K4, group 4. Validated layouts have no split columns."""
+    full = (nc >> 3) << 3
+    half = (nc - full) >> 1
+    tail_d = pick(c >= full + half, 1, 0)
+    d = pick(c >= full, tail_d, (c >> 2) & 1)
+    r = pick(
+        c >= full, (full >> 1) + c - full - tail_d * half, ((c >> 3) << 2) + (c & 3)
+    )
+    col = e * (nc >> 1) + r
+    # Only B transposes its two N and K lane bits. Scales stay column-major.
+    x = (col >> 3) * (8 * ka) + (col & 7) + (a << 3)
+    q = (x & -28) | ((x & 3) << 3) | ((x >> 3) & 3)
+    return d, q, col * ka + a
+
+
 def column_plan(e, c, nc, ka, pick):
     """Per (expert e, 256-row column c) of nc columns, ka k-blocks: (domain,
     split, split base, pair base, has a peer half, half)."""

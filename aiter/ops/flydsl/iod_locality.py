@@ -28,6 +28,8 @@ columns, split in half, an odd middle column's k-blocks alternating domains.
 A unit's address follows from (e, c, a) alone (``kernels/iod/compact_math``),
 the same arithmetic in the packer and in the kernels.
 
+Tuned K4 weights use the same contiguous origin, with scales after B and a
+LOC1 reader table derived from the allocation offsets at load time.
 When the HIP version cannot support the contiguous path or the initial
 weight allocation runs out of memory, SPX + NPS1 can instead use the LOC1
 phase table at load time. The storage registry fixes the reader variant per
@@ -333,12 +335,14 @@ def _units(t, E, N, KA, interleave, scale):
     return v, GRAN
 
 
-def pack(weight, scale, out_w, out_s, interleave=False):
+def pack(weight, scale, out_w, out_s, interleave=False, *, k4=False):
     """Write raw ``weight`` [E, N, K/2] and ``scale`` [E, N, K/32] (bytes, row
     major, contiguous) into ``out_w`` / ``out_s`` (same sizes) in the placed
     layout: on the GPU one kernel pass (``kernels/iod/pack``), elsewhere
     ``pack_reference``. ``interleave``: GGUU rows in, GUGU rows placed."""
     if not out_w.is_cuda:
+        if k4:
+            raise ValueError("contiguous K4 packing requires a GPU")
         pack_reference(weight, scale, out_w, out_s, interleave)
         return
     import flydsl.expr as fx
@@ -349,7 +353,7 @@ def pack(weight, scale, out_w, out_s, interleave=False):
     E, N = int(weight.shape[0]), int(weight.shape[1])
     K = int(weight.shape[-1]) * 2
     _run_compiled(
-        build_pack.lazy(),
+        build_pack.lazy(k4=k4),
         weight.data_ptr(),
         scale.data_ptr(),
         out_w.data_ptr(),
@@ -495,6 +499,27 @@ def _fallback(w, s, e, interleave, reason):
         _WARNED.add(message)
         logger.warning("[iod_locality] %s", message)
     return result
+
+
+def _k4_storage(b_bytes, s_bytes, device):
+    """One allocation rather than a separate 128 MiB minimum for each scale.
+
+    Give each region its own Torch storage. The registry retains the scale,
+    so sharing the weight's Torch storage would prevent its finalizer running.
+    """
+    allocation = contiguous_empty(b_bytes + s_bytes, device)
+    if allocation is None:
+        raise _WeightOOM
+    if align_check_enabled() and (why := misaligned(allocation)):
+        _warn_once(f"K4 allocation is not aligned: {why}")
+        return None
+
+    def region(offset, size):
+        view = _DeviceBytes(allocation.data_ptr() + offset, size)
+        view.owner = allocation
+        return torch.as_tensor(view, device=device)
+
+    return region(0, b_bytes), region(b_bytes, s_bytes)
 
 
 def _storage(b_bytes: int, s_bytes: int, device):
@@ -659,14 +684,18 @@ def place(
             K,
         )
         return None
+    k4 = False
     if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
         from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
         # A tuned LOC1 weight must not switch to Compact after a HIP upgrade.
-        if loc1_layout(E, N, K).stride:
-            return _fallback(weight, scale, E, interleave, None)
+        layout = loc1_layout(E, N, K)
+        k4 = layout == K4_LAYOUT
         version = get_hip_runtime_version()
-        if version is None or tuple(version) < _MIN_HIP_RUNTIME:
+        old_hip = version is None or tuple(version) < _MIN_HIP_RUNTIME
+        if layout.stride and (not k4 or old_hip):
+            return _fallback(weight, scale, E, interleave, None)
+        if old_hip:
             return _fallback(
                 weight,
                 scale,
@@ -677,7 +706,8 @@ def place(
     if not _runtime_ok(w.device):
         return None
     try:
-        storage = _storage(w.numel(), s.numel(), w.device)
+        allocate = _k4_storage if k4 else _storage
+        storage = allocate(w.numel(), s.numel(), w.device)
     except _WeightOOM:
         if w.is_cuda and partition(w.device.index or 0) == _PARTITION:
             return _fallback(
@@ -688,14 +718,24 @@ def place(
     if storage is None:
         return None
     out_w, out_s = storage
+    phase = None
     with torch.cuda.device(w.device):
-        pack(w, s, out_w, out_s, interleave)
+        if k4:
+            from .iod_loc1 import contiguous_k4_table
+
+            phase = contiguous_k4_table(E, N, K).to(w.device)
+            phase.iod_code = K4_LAYOUT.code
+            phase.iod_group = K4_LAYOUT.group
+            pack(w, s, out_w, out_s, interleave, k4=True)
+            _note_once(f"packed contiguous K4 weight E={E} N={N} K={K}")
+        else:
+            pack(w, s, out_w, out_s, interleave)
     out_w = out_w.view(E, N, K // 2).view(weight.dtype)
     out_w.is_shuffled = True
     out_w.aiter_shuffle_layout = (16, 16)
     out_w.aiter_shuffle_is_guinterleave = False
     out_s = out_s.view(E, N // 32, K)
-    register(out_w, out_s, N, K, w13=interleave)
+    register(out_w, out_s, N, K, phase=phase, w13=interleave)
     from aiter.jit.utils.hip_runtime import get_hip_runtime_version
 
     part = partition(w.device.index or 0)

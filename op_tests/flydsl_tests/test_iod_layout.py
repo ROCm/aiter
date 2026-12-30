@@ -16,6 +16,7 @@ from aiter.ops.flydsl import iod_locality as il
 from aiter.ops.flydsl.kernels.iod.compact_math import (
     column_plan,
     compact_units,
+    k4_units,
     origin_half,
 )
 from aiter.ops.shuffle import (
@@ -350,6 +351,8 @@ def test_k4_schedule_is_exact_and_isolated(monkeypatch):
     gm._find_grouped_config.cache_clear()
     try:
         for row in il.k4_schedules():
+            if row["ep_fused"] == "1":
+                continue  # Checked separately against the compact EP base tile.
             keys = {
                 "token_num": int(row["token"]),
                 "model_dim": 5120,
@@ -371,6 +374,90 @@ def test_k4_schedule_is_exact_and_isolated(monkeypatch):
     finally:
         gm._find_grouped_config.cache_clear()
         il.k4_schedules.cache_clear()
+
+
+def test_k4_ep4_s1f_scatter_rows(monkeypatch):
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+
+    monkeypatch.delenv("AITER_CONFIG_MOE_IOD_SCHEDULE", raising=False)
+    il.k4_schedules.cache_clear()
+    try:
+        rows = [
+            r for r in il.k4_schedules() if r["ep_fused"] == "1" and r["expert"] == "96"
+        ]
+        assert sorted(int(r["token"]) for r in rows) == [1920, 2304, 2688, 3072]
+        for row in rows:
+            recv = int(row["token"])
+            base = dict(row, token=str(gm._get_padded_m(recv)), topk="-1", ep_fused="")
+            tm = 64 if recv == 1920 else 96
+            tdm = dict(
+                tile_m=tm,
+                tile_m2=tm,
+                tile_n2=256,
+                tile_k2=256,
+                m_warp2=1,
+                n_warp2=4,
+                num_buffers2=3,
+            )
+            lookup = gm._k4_s1f_scatter_row
+            assert lookup(base, tdm, recv, 6, 4) is row
+            assert lookup(base, tdm, recv + 1, 6, 4) is None
+            assert lookup(base, tdm, recv, -1, 4) is None
+            assert lookup(base, tdm, recv, 6, 16) is None
+            assert lookup(dict(base, expert="24"), tdm, recv, 6, 4) is None
+            assert lookup(base, dict(tdm, tile_m2=128), recv, 6, 4) is None
+        monkeypatch.setenv("AITER_CONFIG_MOE_IOD_SCHEDULE", "")
+        il.k4_schedules.cache_clear()
+        assert lookup(base, tdm, recv, 6, 4) is None
+    finally:
+        il.k4_schedules.cache_clear()
+
+
+def test_ep16_default_k4_scatter(monkeypatch):
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.jit.utils import chip_info
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as gm
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
+
+    for name in (
+        "AITER_CONFIG_MOE_IOD_SCHEDULE",
+        "AITER_CONFIG_GROUPED_FMOE",
+        "AITER_S1F_MAX_RECV",
+        "AITER_MEGA_S1F",
+        "AITER_TDM_TILE_M",
+        "AITER_TDM_TILE_M2",
+        "AITER_TDM_NUM_BUFFERS",
+        "AITER_TDM_NUM_BUFFERS2",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gm, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    il.k4_schedules.cache_clear()
+    gm._find_grouped_config.cache_clear()
+    recv = 16 * 960
+    assert s1f_ctl.read_s1f_mode() and s1f_ctl.s1f_max_recv(16, 6) >= recv
+    base, tdm = gm.resolve_tdm_tiles(
+        csv_token_count=recv,
+        split_m=recv,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=24,
+        topk=-1,
+        activation=ActivationType.Silu,
+        dtype=dtypes.bf16,
+        q_dtype_a=dtypes.fp4x2,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=QuantType.per_1x32,
+        ep_fused=True,
+    )
+    assert int(base["token"]) == 16384
+    lookup = gm._k4_s1f_scatter_row
+    row = lookup(base, tdm, recv, 6, 16)
+    assert row["iod_workers"] == "1280" and row["rolled_drain"] == "1"
+    assert lookup(base, tdm, recv, 6, 4) is None
+    assert lookup(base, tdm, recv - 16, 6, 16) is None
+    assert lookup(base, tdm, recv, 7, 16) is None
+    assert lookup(base, dict(tdm, num_buffers2=2), recv, 6, 16) is None
 
 
 @pytest.mark.parametrize("world", [4, 16])
@@ -421,6 +508,63 @@ def test_k4_e24_fused_launch_and_preload(monkeypatch, world):
     monkeypatch.setattr(il, "loc1_layout", lambda *args: il.Loc1Layout())
     assert launch(960)["producers"] == 64
     assert 960 not in fusion._variant_tokens()
+
+
+@pytest.mark.parametrize("n,k", [(4608, 5120), (5120, 2304)])
+@pytest.mark.parametrize("experts", [24, 48, 96])
+def test_contiguous_k4_reader_and_packer(experts, n, k):
+    from aiter.ops.flydsl.iod_loc1 import contiguous_k4_table
+
+    nc, ka = n // 256, k // 128
+    e, c, a = np.indices((experts, nc, ka), dtype=np.int64)
+    d, q, u = k4_units(e, c, a, nc, ka, np.where)
+    pairs = experts * nc * ka // 2
+    b = 2 * q + origin_half(q, d)
+    s = 32 * (u >> 4) + 16 * origin_half(pairs + (u >> 4), d) + (u & 15)
+    for slots in (b, s):
+        assert np.array_equal(np.sort(slots.ravel()), np.arange(slots.size))
+    # Decode the reader table independently of the GPU packer's addresses.
+    tab = contiguous_k4_table(experts, n, k).numpy().reshape(experts, nc, 16)
+    words = tab.astype(np.uint32).astype(np.int64)
+    base = words[..., 0, None] + a * 8
+    g = (base & ~27) | ((base & 3) << 3) | ((base >> 3) & 3)
+    assert np.array_equal(2 * g + ((words[e, c, 3 + a // 32] >> (a % 32)) & 1), b)
+    first = words[..., 1, None]
+    scale = first + a
+    shift = (scale >> 4) - (first >> 4)
+    bit = (words[..., 2, None] >> shift) & 1
+    assert np.array_equal(32 * (scale >> 4) + 16 * bit + (scale & 15), s)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_k4_default_no_probe(monkeypatch):
+    from aiter.ops.flydsl import iod_loc1
+    from aiter.ops.shuffle import moe_shuffle_weight_scale
+
+    monkeypatch.delenv("AITER_IOD_PLACE", raising=False)
+    monkeypatch.delenv("AITER_MOE_IOD_ALIGN_CHECK", raising=False)
+    dev = torch.cuda.current_device()
+    if (
+        not il.mode()
+        or il.partition(dev) != ("SPX", "NPS1")
+        or not il._runtime_ok("cuda")
+    ):
+        pytest.skip("requires gfx1250 SPX/NPS1 with cached contiguous memory")
+    monkeypatch.setattr(iod_loc1, "_probe", lambda *a: pytest.fail("unexpected probe"))
+    # The E24 W2 scale starts in the middle of a 2 MiB page.
+    e, n, k = 24, 5120, 2304
+    w = torch.empty((e, n, k // 2), dtype=torch.uint8, device="cuda")
+    s = torch.empty((e, n, k // 32), dtype=torch.uint8, device="cuda")
+    out, scale = moe_shuffle_weight_scale(w, s, e)
+    assert il.is_k4_placed(out)
+    ptr = out.data_ptr()
+    assert scale.data_ptr() == ptr + w.numel()
+    assert il.lookup(out, scale, n, k, 256, 256) == (138, 4)
+    del out
+    gc.collect()
+    assert ptr not in il._PLACED
+    scale.fill_(7)
+    assert scale.flatten()[0].item() == 7
 
 
 @pytest.mark.parametrize("N,K", [(4608, 5120), (5120, 2304)])

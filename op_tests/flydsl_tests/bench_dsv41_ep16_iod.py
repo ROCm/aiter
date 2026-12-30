@@ -3,10 +3,10 @@
 
 """Single-rank gfx1250 DSV4.1 Flash A4W4 IOD comparison, without communication.
 
-Run from the repository root on a LOC1 system:
-    AITER_MOE_EXPERT_BALANCE=false python op_tests/flydsl_tests/bench_dsv41_ep16_iod.py
+Run from the repository root on gfx1250 SPX/NPS1:
+    python op_tests/flydsl_tests/bench_dsv41_ep16_iod.py
 
-Set balance=true for round-robin routing. Fake EP16 routes 960 inputs to
+Set AITER_MOE_EXPERT_BALANCE=false for random routing. Fake EP16 routes 960 inputs to
 six of the 24 local experts each. Compare the defaults and a control with
 the K4 launch recipe on both sides, without changing the off-side weights.
 The last case models 960 already dispatched routes, using the EP CSV row
@@ -59,7 +59,8 @@ def run_seed(seed):
     fused = runner.fused_moe
     lookup = gm._find_grouped_config
     shuffle = runner.moe_shuffle_weight_scale
-    enabled = int(os.environ["AITER_IOD_PLACE"])
+    enabled = iod.mode()
+    assert enabled == int(os.getenv("AITER_IOD_PLACE", "1"))
     packed = {}
 
     def shared(w, scale, *args, **kwargs):
@@ -169,18 +170,18 @@ def run_seed(seed):
 
 
 def compare():
-    cfg = Path(__file__).resolve().parents[2] / "aiter/configs/model_configs"
     env = dict(
         os.environ,
         AITER_MOE_EXPERT_BALANCE=os.getenv("AITER_MOE_EXPERT_BALANCE", "true"),
         AITER_MOE_NUM_EXPERT_ACTIVATED="0",
         AITER_FLYDSL_AOT_WARM_UP="0",
-        AITER_USE_GROUPED_GEMM="1",
-        AITER_CONFIG_GROUPED_FMOE=str(cfg / "dsv41_flash_tuned_grouped_fmoe.csv"),
         FLYDSL_RUNTIME_RUN_ONLY="0",
     )
     # Exercise the installed defaults, not a tuning shell's overrides.
     for key in (
+        "AITER_IOD_PLACE",
+        "AITER_USE_GROUPED_GEMM",
+        "AITER_CONFIG_GROUPED_FMOE",
         "EXP_W13",
         "EXP_W2",
         "AITER_MOE_LOC_PW",
@@ -196,7 +197,7 @@ def compare():
                 path = Path(temp) / f"{seed}_{iod}.json"
                 subprocess.run(
                     [sys.executable, __file__, "--worker", str(seed), str(path)],
-                    env=dict(env, AITER_IOD_PLACE=iod),
+                    env=env if iod == "1" else dict(env, AITER_IOD_PLACE="0"),
                     check=True,
                 )
                 trial[iod] = json.loads(path.read_text())
