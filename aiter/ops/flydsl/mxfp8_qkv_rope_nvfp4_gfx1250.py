@@ -74,7 +74,7 @@ _CHAIN_ROWS = {
     # of rotated cold calls, events): -1.9..-2.6 us to 32 rows, -1.0..-1.2 at 40-48.
     # Past 48 rows every head cluster of the 48-row layout re-reads the activation
     # and the unfused chain is faster (+1.3 us at 56 rows, +9 at 104-128); the
-    # opt-in 64-row entry (one column block a rank) is faster again at 49-64.
+    # opt-in 64-row entry (a wave on all 8 column blocks) is faster again at 49-64.
     # To 32 rows the 77 head clusters of 16 workgroups run 2 waves a workgroup (2
     # K-waves of 2 column blocks): with 8 waves the 1232 workgroups do not all fit at
     # once and the last clusters start after the first finish (the kernel's time does
@@ -88,8 +88,9 @@ _CHAIN_ROWS = {
         (32, (32, 4, 4, 2, 1, 1, 2, 1, 1, 0)),
         (48, (48, 1, 3, 8, 1, 2, 2, 2, 1, 1)),
         # 49-64 rows (DEP8 decode, 7-8 requests x 8 MTP rows), opt-in on top of the
-        # TP1 switch (``_OPT_IN_ROWS``): one 3-rank cluster a head, 8 K-waves of one
-        # column block, the activation by TDM, a rank's own K part kept in LDS.
+        # TP1 switch (``_OPT_IN_ROWS``): one 3-rank cluster a head, 8 K-waves each on
+        # all 8 column blocks of the head (the 48-row entry gives a wave 4), the
+        # activation by TDM, a rank's own K part kept in LDS.
         # MI455X, one GPU, hipgraph of 60 layers of the served attention chain at
         # 8 x 202K tokens: 55.0 -> 51.1 us a layer at 64 rows, 53.4 -> 49.4 at 56, 0
         # differing bytes against the unfused pair (an upper bound: the unfused pair
