@@ -363,8 +363,8 @@ _DETERMINISTIC_FUSED_NORM_ROWS = 1
 @functools.lru_cache(maxsize=1024)
 def _mhc_pre_deterministic_splitk(hc_hidden_size: int) -> tuple[int, int]:
     """(split_k, tile_k) from the shape alone. Every fixed split ran batch-invariant;
-    64 of tile_k 64 is within ~10% of the token-count choice from 1 to 4,096 tokens
-    at hc_mult 4, hidden 4096 and 7168 (MI350X)."""
+    64 of tile_k 64 runs at 0.81-1.07x the token-count choice from 1 to 4,096 tokens
+    at hc_mult 4, hidden 4096 and 7168 (MI355X; slowest at 1 token, hidden 7168)."""
     prefetch_stages = 2
     tile_k = 64
     for splitk in (64, 32, 16, 8, 4, 2, 1):
@@ -851,8 +851,8 @@ def mhc_pre(
     ``deterministic=True`` gives a token's outputs the same bits whatever the
     batch it is in: the split-K is fixed by the shape alone, never by the token
     count. The fused RMSNorm (``norm_weight``) keeps one configuration at
-    every token count there. gfx950 only; the large-M and packed-weight
-    variants are refused.
+    every token count there. gfx950 and a bf16 residual only; the large-M and
+    packed-weight / packed-residual variants are refused.
 
     ``sinkhorn_repeat=0`` runs the pre step for the hc head only.
     ``w_preshuffle_bf16`` and ``res_preshuffle`` say that ``fn`` and
@@ -877,6 +877,8 @@ def mhc_pre(
             for bad, why in (
                 (large_m_splitk, "large_m_splitk"),
                 (bool(w_preshuffle_bf16), "w_preshuffle_bf16"),
+                (bool(res_preshuffle), "res_preshuffle"),
+                (residual.dtype != dtypes.bf16, f"residual dtype {residual.dtype}"),
                 # Elsewhere the non-norm kernel still picks its configuration
                 # by token count.
                 (get_gfx_runtime() != "gfx950", f"arch {get_gfx_runtime()}"),

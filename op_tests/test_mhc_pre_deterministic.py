@@ -25,8 +25,8 @@ _SKIP = pytest.mark.skipif(
     reason="mhc_pre(deterministic=True) needs gfx950",
 )
 
-# (hc_mult, hidden): the four-stream mHC of GLM-5.3-Flash and DeepSeek-V4-Flash.
-SHAPES = [(4, 4096), (4, 7168)]
+# (hc_mult, hidden): four-stream mHC at the hidden sizes the kernels are tuned for.
+SHAPES = [(4, 4096), (4, 5120), (4, 7168)]
 # The fused RMSNorm also has one-row configurations at smaller hidden sizes.
 NORM_SHAPES = SHAPES + [(4, 2560), (4, 1280)]
 
@@ -146,9 +146,66 @@ def test_fused_norm_matches_the_reference(hc_mult, hidden):
 @_SKIP
 def test_refuses_what_it_cannot_keep_invariant():
     residual, fn, hc_scale, hc_base = _inputs(4, 4096, 8)
-    for kwargs in ({"large_m_splitk": True}, {"w_preshuffle_bf16": 1}):
+    for kwargs in (
+        {"large_m_splitk": True},
+        {"w_preshuffle_bf16": 1},
+        {"res_preshuffle": True},
+    ):
         with pytest.raises(NotImplementedError):
             mhc_pre(residual, fn, hc_scale, hc_base, deterministic=True, **kwargs)
+    with pytest.raises(NotImplementedError):
+        mhc_pre(residual.half(), fn, hc_scale, hc_base, deterministic=True)
+    # A call whose split-K partials would pass the kernels' 32-bit byte size; the
+    # expanded view allocates nothing, the refusal comes before any launch.
+    big = residual[:1].expand(524288, -1, -1)
+    with pytest.raises(NotImplementedError):
+        mhc_pre(big, fn, hc_scale, hc_base, deterministic=True)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_gfx_runtime() in SUPPORTED_GFX,
+    reason="checks the refusal on GPUs other than gfx950",
+)
+def test_refuses_other_gpus():
+    residual, fn, hc_scale, hc_base = _inputs(4, 4096, 8)
+    with pytest.raises(NotImplementedError):
+        mhc_pre(residual, fn, hc_scale, hc_base, deterministic=True)
+
+
+def _inputs_on_gpu(hc_mult, hidden, tokens, seed=5):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    nmix = 2 * hc_mult + hc_mult * hc_mult
+    residual = torch.randn(
+        tokens, hc_mult, hidden, generator=g, device="cuda", dtype=torch.bfloat16
+    )
+    fn = torch.randn(nmix, hc_mult * hidden, generator=g, device="cuda") * 0.01
+    hc_scale = torch.rand(3, generator=g, device="cuda")
+    hc_base = torch.randn(nmix, generator=g, device="cuda") * 0.1
+    return residual, fn, hc_scale, hc_base
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    "tokens,with_norm",
+    # Token counts where an unrolled reducer lane past the last split would reach a
+    # byte offset of 2**32 (with the fused norm from ~159k, without from ~326k).
+    [(262144, True), (327680, False)],
+)
+def test_large_calls_keep_the_rows_of_small_ones(tokens, with_norm):
+    residual, fn, hc_scale, hc_base = _inputs_on_gpu(4, 4096, tokens)
+    norm = _norm_weight(4096) if with_norm else None
+    full = _pre(residual, fn, hc_scale, hc_base, True, norm)
+    for offset in (0, tokens - 300):
+        part = _pre(
+            residual[offset : offset + 300].contiguous(),
+            fn,
+            hc_scale,
+            hc_base,
+            True,
+            norm,
+        )
+        for got, ref in zip(part, full):
+            assert torch.equal(got, ref[offset : offset + 300]), offset
 
 
 def _sweep(tokens_list):
