@@ -241,7 +241,12 @@ class PyNcclInitFailureTest(unittest.TestCase):
             with self.subTest(failed=failed):
                 outcomes = [_OK] * 8
                 outcomes[failed] = _RAISES
-                self.assert_every_rank_raises(_World(outcomes))
+                world = _World(outcomes)
+                self.assert_every_rank_raises(world)
+                self.assertIn(
+                    "not every rank reported a failure within 120 s (store: wait timeout)",
+                    str(world.results[failed]),
+                )
 
     def test_several_failed_ranks_raise_if_one_works(self):
         for working in ([0, 1, 3, 4, 6, 7], [7], [0]):
@@ -310,16 +315,23 @@ class PyNcclInitFailureTest(unittest.TestCase):
         self.assertLessEqual(max(world.store.timeouts), timedelta(minutes=5))
 
     def test_a_lost_store_raises_with_the_rccl_error(self):
-        class LostStore(_Store):
-            def set(self, key, value):
-                raise RuntimeError("store is gone")
+        def lost(*args):
+            raise RuntimeError("store is gone")
 
-        world = _World([_RAISES] * 2, store=LostStore())
-        self.assertEqual(_construct(world), [])
-        self.assertEqual(len(world.results), 2)
-        for rank, result in world.results.items():
-            self.assertIsInstance(result, RuntimeError, f"rank {rank}")
-            self.assertIn(_ERROR, str(result))
+        # Lost before the wait, and after a wait that saw all reports.
+        for call in ("set", "compare_set"):
+            with self.subTest(call=call):
+                store = _Store(patience_s=30)
+                setattr(store, call, lost)
+                world = _World([_RAISES] * 2, store=store)
+                self.assertEqual(_construct(world), [])
+                self.assertEqual(len(world.results), 2)
+                for rank, result in world.results.items():
+                    self.assertIsInstance(result, RuntimeError, f"rank {rank}")
+                    self.assertIn(_ERROR, str(result))
+                    self.assertIn("store failed", str(result))
+                    self.assertIn("store is gone", str(result))
+                    self.assertNotIn("not every rank reported", str(result))
 
 
 if __name__ == "__main__":

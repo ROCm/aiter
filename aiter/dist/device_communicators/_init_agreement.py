@@ -33,7 +33,8 @@ def require_every_rank_failed(
         timeout_s: how long the other ranks have to report their own failure.
     """
     reports = [f"{key}/r{r}" for r in range(len(ranks))]
-    result_key, result, store_error = f"{key}/result", _NOT_ALL_FAILED, None
+    result_key, result = f"{key}/result", _NOT_ALL_FAILED
+    reason = f"not every rank reported a failure within {timeout_s:g} s"
     try:
         store.set(reports[rank], str(error))
         # The first result is the result of all ranks. When a failed rank that had
@@ -47,14 +48,14 @@ def require_every_rank_failed(
                 store.wait(reports, timedelta(seconds=timeout_s))
                 result = _ALL_FAILED
             except RuntimeError as e:
-                store_error = e
+                reason += f" (store: {e})"
             result = store.compare_set(result_key, "", result.decode())
     except RuntimeError as e:
-        result, store_error = _NOT_ALL_FAILED, e
+        result = _NOT_ALL_FAILED
+        reason = f"the default store failed before the ranks agreed (store: {e})"
     if result != _ALL_FAILED:
         raise RuntimeError(
             f"Rank {rank} of the group with global ranks {list(ranks)} could not "
             f"create its RCCL communicator: {error}. The group cannot go on without "
-            f"RCCL, as not every rank reported a failure within {timeout_s:g} s"
-            f"{f' (store: {store_error})' if store_error else ''}."
+            f"RCCL, as {reason}."
         ) from error
