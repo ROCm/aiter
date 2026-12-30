@@ -20,8 +20,8 @@ def require_every_rank_failed(
 
     Called by a rank that could not create its RCCL communicator. If no rank has
     one, the group can go on without it. If this rank failed alone, the others
-    wait for it, in ncclCommInitRank without a timeout, so this rank must fail
-    for the job to stop.
+    wait for it, in ncclCommInitRank, which has no timeout, or in the broadcast
+    of the RCCL id before it. So this rank must fail for the job to stop.
 
     Args:
         store: the KV store all ranks share (torch.distributed's default store).
