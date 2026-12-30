@@ -71,6 +71,16 @@ ENV_NOT_CODE = frozenset(
         # stays here and is not declared in the cache's env, since replay sets
         # it and inference leaves it unset, which would split the disk key.
         "AITER_NUM_XCDS",
+        # Read by aiter's JIT helpers, which chip_info.py (a common source)
+        # imports: the ROCm install whose tools report the arch and CU count
+        # (rocm_tools.py; HIP_PATH on Windows only), and whether a gfx11 /
+        # gfx120x WGP counts as two CUs (build_targets.py). What they select
+        # reaches an entry as the arch and CU count the fingerprint hashes. A
+        # cache whose sources include chip_info.py's imports (ATOM's mono
+        # caches) reads them.
+        "ROCM_HOME",
+        "HIP_PATH",
+        "GPU_ENABLE_WGP_MODE",
         # Read by dispatch helpers of moe_common.py (which kernels import
         # for GateMode): what they choose reaches a kernel as a factory
         # argument (the output dtype, the SwiGLU limit), which is its key.
@@ -413,6 +423,9 @@ AOT_CACHES = {
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
+            "kernels/gemm_a8w8_gfx1250.py",
+            "kernels/gfx1250_cluster.py",
+            "kernels/shared_expert_gfx1250.py",
         ),
         "env": (
             *_GFX1250_GEMM_ENV,
