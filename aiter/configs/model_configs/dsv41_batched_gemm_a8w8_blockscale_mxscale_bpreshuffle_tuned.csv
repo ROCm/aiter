@@ -63,4 +63,5 @@ gfx1250,256,8,1408,1024,4096,32x32,flydsl,-1,1,21.727,flydsl_mxfp8_32_bpreshuffl
 gfx1250,256,8,1472,1024,4096,32x32,flydsl,-1,1,21.514,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn1,4591.73,4.92,0.0
 gfx1250,256,8,1536,1024,4096,32x32,flydsl,-1,1,19.075,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb4_sk1_cm4_cn4,5403.80,5.72,0.0
 gfx1250,256,8,3072,1024,4096,32x32,flydsl,-1,1,33.633,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x256x128_mw2_nw2_nb4_sk1_cm2_cn4_l2pf,6129.65,5.49,0.0
+gfx1250,256,8,8192,1024,4096,32x32,flydsl,-1,1,85.48440,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn4,6431.07,5102.77,0.0
 gfx1250,256,8,16384,1024,4096,32x32,flydsl,-1,1,163.957,flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4,6706.1,5.12,0.0
