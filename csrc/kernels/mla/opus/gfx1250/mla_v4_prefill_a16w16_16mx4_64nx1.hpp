@@ -8,6 +8,7 @@
 
 #include <opus/opus.hpp>
 #include "mla_v4_prefill_traits.h"
+#include "mla_prefill_flush_lds.hpp"
 #include <cstdint>
 #include <bit>
 
@@ -678,6 +679,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a16w16_16mx4_
             /*origin1=*/ qo_head_origin);
 
         s_wait_dscnt(0_I);
+        flush_lds();
         tdm_o.async_store();
         s_wait_tensorcnt(0_I);
     }

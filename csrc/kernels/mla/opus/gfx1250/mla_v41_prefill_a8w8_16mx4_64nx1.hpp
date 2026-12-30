@@ -6,6 +6,7 @@
 #include <opus/opus.hpp>
 #include "mla_v41_prefill_traits.h"
 #include "mla_v41_prefill_split_epilogue.hpp"
+#include "mla_prefill_flush_lds.hpp"
 #include <cstdint>
 #include <bit>
 
@@ -682,6 +683,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v41_prefill_a8w8_16mx4_6
             });
         });
         s_wait_dscnt(0_I);
+        flush_lds();
         __builtin_amdgcn_s_barrier();
         if (!opus_mla_v41_split::skips_store<T, CLUSTER>(split_idx, split.num_splits, num_valid, warp_id * T::Q_TILE_SIZE, T::Q_TILE_SIZE))
             opus_mla_v41_split::store_partial_o<T, CLUSTER, T::Q_TILE_SIZE>(
@@ -704,6 +706,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v41_prefill_a8w8_16mx4_6
         store<T::VEC_O>(s_o, cast<D_OUT>(slice(v_o, number<i.value * ACC_PER_TILE>{}, number<(i.value + 1) * ACC_PER_TILE>{})), off);
     });
     s_wait_dscnt(0_I);
+    flush_lds();
     __builtin_amdgcn_s_barrier();
 
     using o_window = tdm<D_OUT, seq<T::O_ROW_LDS_ELEMS, T::Q_TILE_SIZE>>;

@@ -5,6 +5,7 @@
 
 #include <opus/opus.hpp>
 #include "mla_v4_prefill_traits.h"
+#include "mla_prefill_flush_lds.hpp"
 #include <cstdint>
 #include <bit>
 
@@ -458,6 +459,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a16w16_32mx1_
             });
         });
         s_wait_dscnt(0_I);
+        flush_lds();
         __builtin_amdgcn_s_barrier();
         using po_window = tdm<float, seq<T::PO_ROW_LDS_ELEMS, T::QO_ROWS_PER_WAVE>>;
         make_tdm<po_window>((u32_t)reinterpret_cast<uintptr_t>(smem + q_row0 * T::PO_ROW_LDS_BYTES),
@@ -480,6 +482,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v4_prefill_a16w16_32mx1_
         store<T::VEC_O>(s_o, cast<D_OUT>(slice(v_o, number<i.value * ACC_PER_TILE>{}, number<(i.value + 1) * ACC_PER_TILE>{})), off);
     });
     s_wait_dscnt(0_I);
+    flush_lds();
     __builtin_amdgcn_s_barrier();
 
     using o_window = tdm<D_OUT, seq<T::O_ROW_LDS_ELEMS, T::QO_ROWS_PER_WAVE>>;
