@@ -3929,8 +3929,8 @@ def test_the_fp8_call_plan_fuses_the_decode_sort_where_legacy_does(monkeypatch):
 
 @pytest.mark.parametrize("shape", list(moe_sort_quant.rows()))
 def test_the_gfx942_rows_share_the_fp8_decode_gate(monkeypatch, shape):
-    """The prebuilt gfx942 rows pass the same route, call facts and plan gate, also on a
-    split-K plan, the MI300X default for the smallest batches; gfx950 refuses both."""
+    """The prebuilt gfx942 rows pass the same route, call facts and plan gate, also on
+    the plan MI300X uses by default for the smallest batches; gfx950 refuses both."""
     from aiter.moev2.migration import a8w8_blockscale, local
     from aiter.moev2.segments import sort
 
