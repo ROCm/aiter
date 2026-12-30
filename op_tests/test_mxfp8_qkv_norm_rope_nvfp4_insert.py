@@ -145,7 +145,7 @@ def table_or_tp4_config(m, heads):
 CASES = [(m, TP4) for m in (1, 16, 33, 64, 80, 96, 100, 128, 150, 192)]
 CASES += [(m, TP4_CP) for m in (64, 96, 128)]
 CASES += [(m, TP2) for m in (8, 64, 96)]
-CASES += [(m, TP1) for m in (1, 8, 16, 24, 32, 33, 40, 48, 64, 80, 96, 128)]
+CASES += [(m, TP1) for m in (1, 8, 16, 24, 32, 33, 40, 48, 49, 56, 64, 80, 96, 128)]
 
 
 @pytest.mark.parametrize("m, heads", CASES)
