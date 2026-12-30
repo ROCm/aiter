@@ -109,6 +109,7 @@ def compile_index_select_decode(
     block_page_stride: int = 1,
     cut_rank: bool = False,
     compact: bool = False,
+    xcds: int = 0,
 ):
     """Launcher for (index heads, query rows a request, ``topk`` <= 32,
     ``columns`` = :func:`plane_columns` of the score plane's width, the emit and
@@ -131,7 +132,13 @@ def compile_index_select_decode(
     a wave-serial ballot / mbcnt / popcount chain a column (the list's order is
     free: the ranking orders by key); a block at or above the cut lies in a
     chosen chunk, so only the cut is tested. Neither changes an output (MI455X,
-    4 x 16-40 rows, 160K: 5.0 -> 4.3 us a launch with both)."""
+    4 x 16-40 rows, 160K: 5.0 -> 4.3 us a launch with both).
+
+    ``xcds`` (> 1): workgroup g = row + rows * head runs on XCD g % xcds, and
+    XCD x takes the x-th run of rows * heads / xcds (row, head) pairs in row
+    order, so a request's rows are selected on the XCD whose L2 the scorer's
+    XCD placement wrote its score rows from; a grid that does not divide keeps
+    the plain order. Only the placement changes, not an output."""
     seg = wave_segment(topk, columns)  # a wave's survivors
     K = topk
     PPB = pages_per_block
@@ -142,6 +149,7 @@ def compile_index_select_decode(
         f"_emit{PPB}x{BPS}" if emit else ""
     )
     name += ("_cr" if cut_rank else "") + ("_ac" if compact else "")
+    name += f"_x{xcds}" if xcds > 1 else ""
 
     @fx.struct
     class SharedStorage:
@@ -179,6 +187,14 @@ def compile_index_select_decode(
         row = fx.Int32(gpu.block_id("x"))
         h = fx.Int32(gpu.block_id("y"))
         zero = fx.Int32(0)
+        if const_expr(xcds > 1):  # XCD placement (see the builder)
+            pairs = fx.Int32(gpu.grid_dim.x) * NKV
+            per = pairs // xcds
+            g = row + fx.Int32(gpu.grid_dim.x) * h
+            p = (g % xcds) * per + g // xcds
+            even = per * xcds == pairs
+            row = even.select(p // NKV, row)
+            h = even.select(p % NKV, h)
         b = row // query_len
         t = row - b * query_len
 
