@@ -76,7 +76,7 @@ class KernelSpec:
     bounds: tuple | None = None
     # DEFAULT.json keys the gluon wrapper never reads
     gluon_ignored_keys: tuple = ()
-    # gluon-only candidate lists, for keys that mean something else there
+    # gluon-only candidate lists, for keys that mean something else there or that the inputs fix
     gluon_candidates: dict = field(default_factory=dict)
     # (config) -> (ctas_m, ctas_n): how the kernel splits BLOCK_SIZE_M/N over a CTA cluster
     cta_split: Callable | None = None
@@ -997,6 +997,7 @@ def mxfp4_cta_split(config):
 @kernel(
     "GEMM-AFP4WFP4_PRESHUFFLED",
     bits=(4, 4),
+    gluon_candidates={"SCALE_MODE": ["n8k0"]},
     cta_split=mxfp4_cta_split,
     clamps_num_buffers=True,
     gluon_archs=(
@@ -1073,8 +1074,6 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # the TDM kernel needs 256-wide K tiles
         if config["num_warps"] not in (2, 4, 8):
             return True  # the only warp layouts the kernel has
-        if config["SCALE_MODE"] != scale_mode:
-            return True  # the wrapper takes only the layout of the inputs
         num_ksplit = config["NUM_KSPLIT"]
         if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
             return True  # the coalesced store runs on one CTA
