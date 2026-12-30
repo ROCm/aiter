@@ -168,26 +168,27 @@ def _issue_chunk(
     s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_mqk, s_g = ring
     ws_off, cc_off, v_off, o_c_v, o_t, g_off = offs
     K: gl.constexpr = s_kd.shape[2]
-    wi = wi.to(gl.int32)
+    # The chunk's first row goes into the 64-bit base of every operand, as `_store_o`
+    # does for out: v and the workspaces pass 2^30 elements, beyond int32 offsets.
+    wi = wi.to(gl.int64)
     ck = wi * (C * K)
     cc = wi * (2 * C * C)
     if PARTS & 1:
-        _cp(s_gt.index(slot), ws_gt, o_t + wi * K, o_t < K)
-        _cp(s_kd.index(slot).reinterpret(layout=SH_FLAT), ws_kd, ws_off + ck)
+        _cp(s_gt.index(slot), ws_gt + wi * K, o_t, o_t < K)
+        _cp(s_kd.index(slot).reinterpret(layout=SH_FLAT), ws_kd + ck, ws_off)
     if PARTS & 2:
-        _cp(s_kr.index(slot).reinterpret(layout=SH_FLAT), ws_kr, ws_off + ck)
-        _cp(s_inv.index(slot), ws_inv_mqk, cc_off + cc)
+        _cp(s_kr.index(slot).reinterpret(layout=SH_FLAT), ws_kr + ck, ws_off)
+        _cp(s_inv.index(slot), ws_inv_mqk + cc, cc_off)
     if PARTS & 4:
         m_v = (o_c_v < (tok_end - t0).to(gl.int32))[:, None]
-        _cp(s_v.index(slot), v_input, v_off + (t0 * (H * V)).to(gl.int32), m_v)
+        _cp(s_v.index(slot), v_input + t0.to(gl.int64) * (H * V), v_off, m_v)
         if OUT:
-            _cp(s_qd.index(slot).reinterpret(layout=SH_FLAT), ws_qd, ws_off + ck)
+            _cp(s_qd.index(slot).reinterpret(layout=SH_FLAT), ws_qd + ck, ws_off)
             if s_inv.shape[1] == C:  # else inv | Mqk is one [2C, C] tile
-                _cp(s_mqk.index(slot), ws_inv_mqk, cc_off + (cc + C * C))
+                _cp(s_mqk.index(slot), ws_inv_mqk + cc, cc_off + C * C)
         if GATE:
             # Output norm gate rows [C, BW] (token stride gate_stride), tail rows unread.
-            # The chunk's first row in the 64-bit base, as `_cw_ldg` does: the gate can be a
-            # column of a projection past 2 GiB, beyond int32 offsets.
+            # The gate can also be a column of a projection past 2 GiB.
             _cp(
                 s_g.index(slot), gate + t0.to(gl.int64) * gate_stride, g_off, m_v, ".cs"
             )
@@ -510,8 +511,8 @@ def _cw_walk(
             tg = tok_base + cg * C
             lg = j + 1 >= CW_D
             # partner partial + gate of chunk j + 1 - D (read at step j + 2)
-            pp_off = ((prt0 + 2 * cg) * (2 * C)).to(gl.int32) + o_t
-            _cp(s_pp.index(cg % 3), xp32, pp_off, (o_t < 2 * C) & lg, ".cv")
+            pp = xp32 + (prt0 + 2 * cg) * (2 * C)
+            _cp(s_pp.index(cg % 3), pp, o_t, (o_t < 2 * C) & lg, ".cv")
             m_g = ((rr < (tok_end - tg).to(gl.int32)) & lg)[:, None]
             _cp(s_g.index(cg % 3), gate + tg.to(gl.int64) * gate_stride, g_off, m_g)
             if j + 2 < n_chunks:
@@ -677,13 +678,13 @@ def _sv2_step(h, j, n_upd, sc, ra, rb, s_hh, MASKED: gl.constexpr):
     a_op = gl.convert_layout(x, gl.DotOperandLayout(0, MMA, 8)).to(gl.bfloat16)
     # A_seg holds A - I, so the identity part of the update, h itself, is added in fp32.
     b_cur = rb.to(gl.float32) + h
-    sl = gl.minimum(s0 + j + 2, s_last)
+    sl = gl.minimum(s0 + j + 2, s_last).to(gl.int64)
     s_hh.store(h.to(gl.bfloat16))
     gl.barrier()
     hn = gl.amd.cdna4.mfma(a_op, s_hh.load(gl.DotOperandLayout(1, MMA, 8)), b_cur)
     ra = gl.amd.cdna4.buffer_load(A_base + sl * HKK, a_off)
     rb = gl.amd.cdna4.buffer_load(b_base + sl * HKV, b_off)
-    h_ptr = h_base + (s0 + j + 1) * HKV
+    h_ptr = h_base + (s0 + j + 1).to(gl.int64) * HKV
     if MASKED:
         live = j < n_upd
         h = gl.where(live, hn, h)
@@ -738,15 +739,16 @@ def _scan_item(
         [1, 1, 1, 1, 16], [1, 1, 4, 16, 1], [NW, 1, 1, 1, 1], [4, 3, 2, 1, 0]
     )
     a_off = _offs(LA, [8, 2, 4, 16, 16], [2048, 1024, 256, 16, 1])
+    # Segment offsets s * HKK, s * HKV in 64 bits: past 2^31 with many segments.
     HKK = H * K * K
     HKV = H * K * V
     A_base = A_seg + i_h * (K * K)
     b_base = b_seg + i_h * (K * V)
     h_base = h_in + r.to(gl.int64) * HSLAB + i_h * (K * V)
     pfl = sflags + r * FSLAB + ((nh % H) * (V // BV) + i_v) * NW
-    s1 = gl.minimum(s0 + 1, s_last)
-    ra0 = gl.amd.cdna4.buffer_load(A_base + s0 * HKK, a_off)
-    rb0 = gl.amd.cdna4.buffer_load(b_base + s0 * HKV, b_off)
+    s1 = gl.minimum(s0 + 1, s_last).to(gl.int64)
+    ra0 = gl.amd.cdna4.buffer_load(A_base + s0.to(gl.int64) * HKK, a_off)
+    rb0 = gl.amd.cdna4.buffer_load(b_base + s0.to(gl.int64) * HKV, b_off)
     ra1 = gl.amd.cdna4.buffer_load(A_base + s1 * HKK, a_off)
     rb1 = gl.amd.cdna4.buffer_load(b_base + s1 * HKV, b_off)
     if PAGED:
@@ -765,7 +767,8 @@ def _scan_item(
         ).to(gl.float32)
     else:
         h = gl.zeros([K, BV], gl.float32, MMA)
-    gl.amd.cdna4.buffer_store(h.to(h_in.dtype.element_ty), h_base + s0 * HKV, b_off)
+    h_ptr = h_base + s0.to(gl.int64) * HKV
+    gl.amd.cdna4.buffer_store(h.to(h_in.dtype.element_ty), h_ptr, b_off)
     SH_H: gl.constexpr = gl.SwizzledSharedLayout(8, 1, BV // 8, [1, 0])
     s_ha = gl.allocate_shared_memory(gl.bfloat16, [K, BV], SH_H)
     s_hb = gl.allocate_shared_memory(gl.bfloat16, [K, BV], SH_H)

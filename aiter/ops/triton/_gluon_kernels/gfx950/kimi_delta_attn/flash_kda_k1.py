@@ -126,15 +126,16 @@ def _k1_half(
     L: gl.constexpr = a.type.layout
     o_r = gl.arange(0, C, layout=gl.SliceLayout(1, L))
     o_n = gl.arange(0, N, layout=gl.SliceLayout(0, L))
-    off = (tb + o_r[:, None].to(gl.int64) * K + k0 + o_n[None, :]).to(gl.int32)
-    gl.amd.cdna4.buffer_store(a, ws_kd, off, cache=CM)
-    gl.amd.cdna4.buffer_store(b, ws_qd, off, cache=CM)
+    # The tile's first row in the 64-bit base: the workspaces pass 2^30 elements.
+    off = o_r[:, None] * K + k0 + o_n[None, :]
+    gl.amd.cdna4.buffer_store(a, ws_kd + tb, off, cache=CM)
+    gl.amd.cdna4.buffer_store(b, ws_qd + tb, off, cache=CM)
     # perm32 row order: bits 2-3 of the index move to bits 3-4, bit 4 to bit 2.
     pr = (o_c & ~31) | (((o_c >> 2) & 3) << 3) | (((o_c >> 4) & 1) << 2) | (o_c & 3)
-    off_r = (tb + pr[:, None].to(gl.int64) * K + o_k[None, :]).to(gl.int32)
+    off_r = pr[:, None] * K + o_k[None, :]
     gl_ = s_gl.load(gl.SliceLayout(0, _BLK_H))[None, :]
     gl.amd.cdna4.buffer_store(
-        (ki * gl_).to(ws_kr.dtype.element_ty), ws_kr, off_r, cache=CM
+        (ki * gl_).to(ws_kr.dtype.element_ty), ws_kr + tb, off_r, cache=CM
     )
     return kp.to(gl.bfloat16), qp.to(gl.bfloat16), ki.to(gl.bfloat16)
 
@@ -287,24 +288,25 @@ def k1_prepare_gluon(
     )
     o_ch = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_H))
     o_kh = gl.arange(0, KH, layout=gl.SliceLayout(0, _BLK_H))
-    off_h = (base * K + o_ch[:, None].to(gl.int64) * (H * K) + o_kh[None, :]).to(
-        gl.int32
-    )
+    # Likewise q, k and g: their offsets pass 2^30 elements once B * T * H * K does.
+    q_tile = q + base * K
+    k_tile = k + base * K
+    off_h = o_ch[:, None] * (H * K) + o_kh[None, :]
     off_h = gl.where((o_ch < actual_len)[:, None], off_h, 1 << 30)
     off_h = gl.max_contiguous(gl.multiple_of(off_h, [1, 8]), [1, 8])
-    q0 = gl.amd.cdna4.buffer_load(ptr=q, offsets=off_h, cache=CM_LOAD)
-    k0 = gl.amd.cdna4.buffer_load(ptr=k, offsets=off_h, cache=CM_LOAD)
-    q1 = gl.amd.cdna4.buffer_load(ptr=q, offsets=off_h + KH, cache=CM_LOAD)
-    k1 = gl.amd.cdna4.buffer_load(ptr=k, offsets=off_h + KH, cache=CM_LOAD)
+    q0 = gl.amd.cdna4.buffer_load(ptr=q_tile, offsets=off_h, cache=CM_LOAD)
+    k0 = gl.amd.cdna4.buffer_load(ptr=k_tile, offsets=off_h, cache=CM_LOAD)
+    q1 = gl.amd.cdna4.buffer_load(ptr=q_tile, offsets=off_h + KH, cache=CM_LOAD)
+    k1 = gl.amd.cdna4.buffer_load(ptr=k_tile, offsets=off_h + KH, cache=CM_LOAD)
 
     # One column per thread, so the gate's scan and row picks are in-thread.
     o_c_col = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_COL))
     o_k_col = gl.arange(0, K, layout=gl.SliceLayout(0, _BLK_COL))
     o_c_cl = gl.minimum(o_c_col, actual_len - 1)
-    g_off = (base * K).to(gl.int32) + o_c_cl[:, None] * (H * K) + o_k_col[None, :]
-    b_g = gl.amd.cdna4.buffer_load(ptr=g_raw, offsets=g_off, cache=CM_LOAD).to(
-        gl.float32
-    )
+    g_off = o_c_cl[:, None] * (H * K) + o_k_col[None, :]
+    b_g = gl.amd.cdna4.buffer_load(
+        ptr=g_raw + base * K, offsets=g_off, cache=CM_LOAD
+    ).to(gl.float32)
     # sigmoid(e^A * (g + bias)) with -log2(e) * e^A folded into one scalar.
     rate = gl.exp(gl.load(A_log + i_h).to(gl.float32)) * -_LOG2E
     if HAS_BIAS:
@@ -334,8 +336,8 @@ def k1_prepare_gluon(
     s_gp = gl.allocate_shared_memory(gl.float32, [K], _SH_VEC, b_gp_col)
     gl.amd.cdna4.buffer_store(
         gl.convert_layout(gl.exp2(b_g_last_col), _BLK1),
-        ws_gt,
-        (ws_idx * K).to(gl.int32) + o_k_v,
+        ws_gt + ws_idx * K,
+        o_k_v,
         cache=CM_WS,
     )
     q0f = q0.to(gl.float32)
@@ -404,16 +406,14 @@ def k1_prepare_gluon(
         s_qpiv.load(_A8_16), b_kinv_b, gl.zeros([C, C], gl.float32, _MMA_B16)
     )
     b_Mqk = gl.where(o_i_r[:, None] >= o_i_c[None, :], b_Mqk, 0.0)
-    cc_base = (ws_idx * (2 * C * C)).to(gl.int32)
-    _store_cc_perm(
-        b_Mqk.to(ws_inv_mqk.dtype.element_ty), ws_inv_mqk, cc_base + C * C, CM_WS
-    )
+    inv_tile = ws_inv_mqk + ws_idx * (2 * C * C)
+    _store_cc_perm(b_Mqk.to(ws_inv_mqk.dtype.element_ty), inv_tile, C * C, CM_WS)
 
     # (I - D)^-1 of D = -beta L with diag(beta) folded in, so K2 needs no beta.
     same = (o_i_r[:, None] // BC) == (o_i_c[None, :] // BC)
     b_x = _blockdiag_inv(b_L, same, BC)
     b_x = b_x * s_bt.load(gl.SliceLayout(0, _MMA_B16))[None, :]
-    _store_cc_perm(b_x.to(ws_inv_mqk.dtype.element_ty), ws_inv_mqk, cc_base, CM_WS)
+    _store_cc_perm(b_x.to(ws_inv_mqk.dtype.element_ty), inv_tile, 0, CM_WS)
 
 
 # The warp count is fixed by the layouts above.
