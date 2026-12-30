@@ -408,7 +408,8 @@ def ck_param_space(segment, p, stage):
         for nt in nts
     )
     # Split-K stage 1 applies the activation after the reduction, which
-    # `ck_moe_stage1` does for Silu and Gelu only, without the SiLU clamp.
+    # `ck_moe_stage1` does for Silu and Gelu only. Under a SiLU clamp it takes no
+    # named split-K kernel, and every candidate here is named.
     if not (
         blockscale
         and stage == 1
@@ -439,9 +440,10 @@ def _silu_clamp(p) -> float | None:
 
 
 def _silu_clamp_unsupported(p, kernel_name="", ksplit=0) -> str | None:
-    """Why CK stage 1 cannot clamp `p`'s SiLU with this kernel (the launcher's
-    heuristic for an empty name) and split, or None: the clamping instances are the
-    non-split `_silu_` ones, for `inter_dim % 128 == 0`."""
+    """Why CK stage 1 cannot clamp `p`'s SiLU with this tuned kernel and split, or
+    None: the clamping instances are the non-split `_silu_` ones, for
+    `inter_dim % 128 == 0`. Without a tuned row the 1x128 default may split
+    (`default_params`): `ck_moe_stage1` then clamps after the reduction."""
     if _silu_clamp(p) is None:
         return None
     if p.shape.inter_dim % 128:
@@ -543,10 +545,7 @@ class CkGemm1(Stage1):
     def default_params(self, p):
         if _silu_clamp_unsupported(p) is not None or _fp4_shape_unsupported(p):
             return None
-        params = default_stage1_params(p)
-        if _silu_clamp(p) is None:
-            return params
-        return params.replace(ksplit=0)
+        return default_stage1_params(p)
 
     def build(self, p, params):
         clamp = _silu_clamp(p)

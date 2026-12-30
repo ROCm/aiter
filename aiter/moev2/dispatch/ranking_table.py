@@ -166,8 +166,8 @@ RANKING = (
     # 1-stage ASM `fmoe_fp8_blockscale_g1u1` when `token > 32`, `inter_dim % 128 == 0`
     # and the kernel library has a kernel for the shape; everything else takes the CK
     # branch, with the 1x128 block_m and split-K defaults, as does a clamped SiLU
-    # (without split-K, which has no clamped SiLU instance). A Swiglu clamp other than
-    # 7.0 goes to the whole graph, as in fp8_per_tensor.
+    # (under split-K, clamped after the reduction). A Swiglu clamp other than 7.0 goes
+    # to the whole graph, as in fp8_per_tensor.
     Entry(
         "fp8_blockscale",
         match(quant_type=QuantType.per_1x128, w1_dtype=FP8),

@@ -15,8 +15,9 @@ the legacy code, as is a 2-stage call whose second lookup after the sort raises 
 declined. As in legacy, Swiglu raises (its CK module does not build, todo 5.62), and so
 does GeluTanh under split-K (todo 5.63). The activation clamp
 (`moe_limits.activation_clamp` of the caller's swiglu_limit): a SiLU clamp runs on CK
-stage 1 without split-K (non-split SiLU instances, `inter_dim % 128 == 0`) or the whole
-graph, never 1-stage ASM, and reads the swiglu_limit table first
+stage 1 (`inter_dim % 128 == 0`; the default split-K clamps after the reduction, tuned
+rows need a non-split SiLU instance) or the whole graph, never 1-stage ASM, and reads
+the swiglu_limit table first
 (`tuned_table.limit_lookup`); a clamp no segment applies is declined back to the legacy
 code.
 
