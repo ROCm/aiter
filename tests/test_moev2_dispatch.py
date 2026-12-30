@@ -7124,7 +7124,8 @@ def test_ck_param_space_lists_the_1x128_split_k_codegen_list(monkeypatch):
     assert split_k(blockscale(dtype=dtypes.fp16), "_F16") == space
     assert split_k(blockscale(ActivationType.Gelu)) == space
     assert split_k(blockscale(doweight=True)) == space
-    # The split-K post-activation does Silu and Gelu only, without the clamp.
+    # The split-K post-activation does Silu and Gelu only; under a clamp a named
+    # split-K kernel, as every candidate is, raises.
     assert not split_k(blockscale(ActivationType.GeluTanh))
     assert not split_k(blockscale(swiglu_limit=7.0))
     # 0 and inf are no clamp, as in legacy.

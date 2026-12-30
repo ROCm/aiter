@@ -996,9 +996,10 @@ and g1u0 calls ignore it. A stage 1 that covers `Op.ACT` lists in `Cap.clamps` w
 kernels apply per activation kind: `RUNTIME` for a kernel that takes the call's value
 (and runs unclamped), or the fixed values it builds in (`FIXED_SWIGLU`: Swiglu at 7.0
 only). A kind it does not list runs unclamped only. A kernel that clamps only under
-conditions a `Cap` cannot express (CK's SiLU: no split-K, `inter_dim % 128 == 0`)
-rejects such rows in `check_row` and returns no `default_params` there; the ranking then
-needs a later structure that applies the clamp, or the call is declined.
+conditions a `Cap` cannot express (CK's SiLU: `inter_dim % 128 == 0`) rejects other rows
+in `check_row` and returns no `default_params` there; the ranking then needs a later
+structure that applies the clamp, or the call is declined. CK also rejects tuned split-K
+rows for a clamped SiLU; its own default may split, and then clamps after the reduction.
 5. Run `coverage_checks.py --check` (section 8). It prints, per path, the grid keys of
    each kind (`plan`, `gap`, `legacy`, `row`); compare the counts before and after.
 

@@ -3896,7 +3896,7 @@ def _quant_blockscale_weight(w):
 
 @benchmark()
 def test_blockscale_swiglu_limit(
-    token, swiglu_limit, model_dim=256, doweight_stage1=False
+    token, swiglu_limit, model_dim=256, doweight_stage1=False, block_m=None
 ):
     inter_dim, experts, topk = 256, 8, 2
     torch.manual_seed(token)
@@ -4006,11 +4006,15 @@ def test_blockscale_swiglu_limit(
             activation=aiter.ActivationType.Silu,
             doweight_stage1=doweight_stage1,
             swiglu_limit=swiglu_limit,
+            block_size_M=block_m,
             output=out,
         )
     finally:
         aiter.ck_moe_stage1_fwd, aiter.silu_and_mul = stage1_fwd, silu_and_mul
-    if swiglu_limit is not None and model_dim == 1024:
+    if block_m == 64:
+        # Split-K at this block writes zeros in CK, so the launch runs unsplit.
+        assert launches == [(0, swiglu_limit, False)] and not act_limits, launches
+    elif swiglu_limit is not None and model_dim == 1024:
         # The heuristic splits K=1024 at one token: the split-K launch runs
         # unclamped and silu_and_mul clamps after the reduction.
         assert len(launches) == 1 and launches[0][0] > 1, launches
@@ -4190,6 +4194,10 @@ def run_blockscale_limit_cases():
     ] + [
         test_blockscale_swiglu_limit(1, limit, model_dim=1024, doweight_stage1=dw)
         for dw, limit in itertools.product((False, True), (1.0, 7.0, None))
+    ]
+    rows += [
+        test_blockscale_swiglu_limit(1, limit, model_dim=1024, block_m=64)
+        for limit in (1.0, None)
     ]
     aiter.logger.info(
         "blockscale SiLU limit summary (markdown):\n%s",

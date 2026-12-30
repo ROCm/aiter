@@ -4127,7 +4127,8 @@ class FmoeTuner(TunerCommon):
         # (kernel, split-K); 0 is the plain kernel.
         stage1_candidates = [(k, 0) for k in ck_stage1_kernels.values()]
         # Split-K stage 1 applies the activation after the reduction, which
-        # ck_moe_stage1 does for Silu and Gelu only, and takes no SiLU clamp.
+        # ck_moe_stage1 does for Silu and Gelu only. Under a SiLU clamp it takes no
+        # named split-K kernel, and every candidate here is named.
         is_fp8_blockscale = (
             q_type == QuantType.per_1x128
             and q_dtype_a == dtypes.fp8

@@ -5266,9 +5266,9 @@ def get_2stage_cfgs(
 
     # Runtime SiLU clamping runs only in CK stage 1 (in its non-split epilogue, or
     # in silu_and_mul after a per_1x128 split-K reduction) and, for gfx942
-    # per-token FP8, in the FlyDSL backend. Apart from those FlyDSL rows, tuned
-    # rows are kept only for non-split CK SiLU kernels, so ASM 1-stage, split-K
-    # and other FlyDSL whole-graph rows are rejected before they resolve.
+    # per-token and per_1x128 FP8, in the FlyDSL backend. Apart from those FlyDSL
+    # rows, tuned rows are kept only for non-split CK SiLU kernels, so ASM 1-stage,
+    # split-K and other FlyDSL whole-graph rows are rejected before they resolve.
     clamp_silu_limit = (
         bool(swiglu_limit)
         and q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES

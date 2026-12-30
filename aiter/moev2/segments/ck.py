@@ -18,6 +18,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_op import _ck_name_for_block
 
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
@@ -83,7 +84,14 @@ def ck_moe_stage1(
             if kernelName:
                 splitk = 0
     token_num = hidden_states.shape[0]
-    is_splitk = quant_type == QuantType.per_1x128 and splitk > 1
+    # The kernel an unnamed launch runs at block_m 64 (pipeline v3) writes zeros under
+    # split-K (todo 5.67), so it runs unsplit. A name for another block launches unnamed.
+    kernelName = _ck_name_for_block(kernelName, block_m, quant_type)
+    is_splitk = (
+        quant_type == QuantType.per_1x128
+        and splitk > 1
+        and (bool(kernelName) or block_m != 64)
+    )
     if is_splitk:
         # CK kernel zeros this buffer via hipMemsetAsync when KBatch > 1
         sorted_size = min(token_num * topk * block_m, sorted_token_ids.shape[0])
