@@ -7,6 +7,7 @@ faked there -- so the A0 branch is only exercised when the test runs on a
 gfx1250 A0 board.
 """
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -66,6 +67,25 @@ def test_strict_target_is_always_rejected(monkeypatch):
         lambda: pytest.fail("strict target must not depend on stepping probing"),
     )
     assert asm_guard._probe_stepping_ok() is False
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize(
+    "arch,rev,is_a0",
+    [("gfx1250-strict", 0, True), ("gfx1250", 0, True), ("gfx1250", 1, False)],
+)
+def test_a0_opt_in_opens_the_asm_gate_only(monkeypatch, arch, rev, is_a0, allowed):
+    # Both answers are fixed at import: load the module again under this stepping.
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(chip_info, "get_asic_revision", lambda: rev)
+    monkeypatch.setenv("AITER_GFX1250_A0_ALLOW_ASM", str(int(allowed)))
+    spec = importlib.util.spec_from_file_location(
+        f"{asm_guard.__name__}_again", asm_guard.__file__
+    )
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    assert guard.is_gfx1250_a0() is is_a0
+    assert guard.is_gfx1250_asm_supported() is (allowed or not is_a0)
 
 
 def test_aot_replay_of_gfx1250_fails_closed_without_a_device(monkeypatch):

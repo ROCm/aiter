@@ -123,6 +123,33 @@ V_HEAD_DIM = QK_NOPE_HEAD_DIM
 PV_D_TILES = V_HEAD_DIM // 16
 
 
+MAX_Q_TILE_ROWS = 4
+# Longest query a 32- or 64-head decode takes (MTP verify, draft blocks). The
+# planner cuts it into tiles that fit the budget, so this only bounds what is
+# exercised, not what the layout can hold. 96 and 128 heads are not bounded:
+# each of their work items holds one query position, whatever the length.
+MAX_TILED_SEQLEN_Q = 8
+
+
+def planner_q_tile_rows(num_q_heads, max_seqlen_q):
+    """Query rows of one work item, as the metadata planner cuts them.
+
+    Mirrors mla_v12_num_qo_tiles (csrc/kernels/mla/metadata/v1_2_device.cuh):
+    above PLANNER_PACKED_Q_BUDGET // 2 heads every work item holds one query
+    position; below it a request's num_q_heads * max_seqlen_q rows are split
+    into ceil(rows / budget) tiles of ceil(max_seqlen_q / tiles) positions.
+    """
+    if num_q_heads * 2 > PLANNER_PACKED_Q_BUDGET:
+        return 1
+    tiles = -(-(num_q_heads * max_seqlen_q) // PLANNER_PACKED_Q_BUDGET)
+    return -(-max_seqlen_q // tiles)
+
+
+def query_is_tiled(q_tile_rows, max_seqlen_q):
+    """Whether the planner cuts the query into several multi-row qo tiles."""
+    return 1 < q_tile_rows < max_seqlen_q
+
+
 def wave_layout(num_q_heads, max_seqlen_q):
     """(q_tile_rows, head_groups, groups_per_wave, m_waves, dv_waves)."""
     if num_q_heads not in SUPPORTED_NUM_Q_HEADS:
@@ -130,13 +157,30 @@ def wave_layout(num_q_heads, max_seqlen_q):
             f"num_q_heads: expected one of {list(SUPPORTED_NUM_Q_HEADS)}, "
             f"got {num_q_heads}"
         )
-    q_tile_rows = 1 if num_q_heads * 2 > PLANNER_PACKED_Q_BUDGET else max_seqlen_q
-    if q_tile_rows > 4 or num_q_heads * q_tile_rows > PLANNER_PACKED_Q_BUDGET:
+    # A work item holds one planner tile, not the whole query: 64 heads take
+    # max_seqlen_q 4 as two tiles of 2 rows (128 head-rows each), which share
+    # nothing but the request's KV.
+    q_tile_rows = planner_q_tile_rows(num_q_heads, max_seqlen_q)
+    if (
+        q_tile_rows > MAX_Q_TILE_ROWS
+        or num_q_heads * q_tile_rows > PLANNER_PACKED_Q_BUDGET
+        or (
+            query_is_tiled(q_tile_rows, max_seqlen_q)
+            and max_seqlen_q > MAX_TILED_SEQLEN_Q
+        )
+    ):
+        longest = max(
+            q
+            for q in range(1, MAX_TILED_SEQLEN_Q + 1)
+            if planner_q_tile_rows(num_q_heads, q) <= MAX_Q_TILE_ROWS
+        )
         raise ValueError(
-            f"num_q_heads={num_q_heads} supports max_seqlen_q up to "
-            f"{min(4, PLANNER_PACKED_Q_BUDGET // num_q_heads)}, got {max_seqlen_q}"
+            f"num_q_heads={num_q_heads} supports max_seqlen_q up to {longest}, "
+            f"got {max_seqlen_q}"
         )
     head_groups = num_q_heads // HEADS_PER_GROUP
+    # A shorter request in the batch is cut by its own length: beside 32-head
+    # queries of 5 or 6 tokens (3 rows a tile) one of 4 is a single 4-row tile.
     q_slots = 1 if q_tile_rows == 1 else 2 if q_tile_rows == 2 else 4
     groups = head_groups * q_slots
     groups_per_wave = MAX_GROUPS_PER_WAVE if groups > NUM_WAVES else 1
@@ -151,6 +195,22 @@ def wave_layout(num_q_heads, max_seqlen_q):
             f"{PV_D_TILES} output tiles"
         )
     return q_tile_rows, head_groups, groups_per_wave, m_waves, dv_waves
+
+
+def causal_attention_end(
+    qo_indptr, batch, qo_start, qo_end, q_pos, kv_end, kv_offset, tiled_query
+):
+    """End of the KV that row q_pos of a causal work item sees.
+
+    kv_offset is how far the planner ended the item's KV before the request's. It
+    trims each qo tile's KV by the tiles after it, not by the rows, so the rows of
+    a tiled query are counted from the request's last row, not from their tile's.
+    """
+    if tiled_query:
+        # FlyDSL has no typed broadcast API; every lane loads the same value.
+        qo_end = fx.Int32(rocdl.readfirstlane(T.i32, qo_indptr[batch + 1]))
+    hidden = qo_end - qo_start - fx.Int32(1) - q_pos - kv_offset
+    return kv_end - (hidden > fx.Int32(0)).select(hidden, fx.Int32(0))
 
 
 def _unhoisted(value):

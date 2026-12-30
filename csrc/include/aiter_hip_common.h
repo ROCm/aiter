@@ -223,15 +223,6 @@ extern "C" void __hipRegisterFunction(void* module,
 // ---- gfx1250 asm B0-only gate ------------------------------------------------
 // Gates the shipped asm code objects only; the OPUS .co path is not gated.
 
-// Soft (non-aborting): false when gfx1250-strict or a legacy gfx1250 A0
-// (asicRevision 0) is seen.
-// Undeterminable arch -> true (the load-site gate is the hard stop). Callers
-// also use it to pick a fallback path (e.g. fmha_v3_bwd -> CK).
-//
-// Node-wide and answered once per process, like get_asic_revision() in
-// aiter/jit/utils/chip_info.py: every visible device is scanned and the lowest
-// stepping wins, so the answer does not depend on which device is current when
-// a kernel happens to be loaded (asm kernels are cached process-wide by name).
 static inline bool gfx1250_a0_asm_allowed()
 {
     static const bool allowed = [] {
@@ -241,14 +232,19 @@ static inline bool gfx1250_a0_asm_allowed()
     return allowed;
 }
 
-static inline bool is_gfx1250_asm_supported()
+// Whether gfx1250-strict or a legacy gfx1250 A0 (asicRevision 0) is seen, with or
+// without the opt-in above. Undeterminable arch -> false.
+//
+// Node-wide and answered once per process, like get_asic_revision() in
+// aiter/jit/utils/chip_info.py: every visible device is scanned and the lowest
+// stepping wins, so the answer does not depend on which device is current when
+// a kernel happens to be loaded (asm kernels are cached process-wide by name).
+static inline bool is_gfx1250_a0()
 {
-    static const bool supported = [] {
-        if(gfx1250_a0_asm_allowed())
-            return true;
+    static const bool a0 = [] {
         int count = 0;
         if(hipGetDeviceCount(&count) != hipSuccess)
-            return true; // cannot tell -> do not over-block
+            return false; // cannot tell -> do not over-block
         for(int dev = 0; dev < count; ++dev)
         {
             hipDeviceProp_t prop;
@@ -259,15 +255,23 @@ static inline bool is_gfx1250_asm_supported()
             if(colon_pos != std::string::npos)
                 arch = arch.substr(0, colon_pos);
             if(arch == "gfx1250-strict")
-                return false; // strict is the compiler/runtime identity for A0
+                return true; // strict is the compiler/runtime identity for A0
             if(arch != "gfx1250")
                 continue;
-            if(prop.asicRevision < 1) // gfx1250: shipped asm is B0+ only
-                return false;
+            if(prop.asicRevision < 1)
+                return true;
         }
-        return true;
+        return false;
     }();
-    return supported;
+    return a0;
+}
+
+// Soft (non-aborting): false on an A0 without the opt-in: the shipped asm is B0+
+// only. Undeterminable arch -> true (the load-site gate is the hard stop).
+// Callers also use it to pick a fallback path (e.g. fmha_v3_bwd -> CK).
+static inline bool is_gfx1250_asm_supported()
+{
+    return gfx1250_a0_asm_allowed() || !is_gfx1250_a0();
 }
 
 // Kernels verified to ALSO run on gfx1250 A0, matched by EXACT name. Empty

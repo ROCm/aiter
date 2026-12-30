@@ -31,7 +31,11 @@ from csrc.cpp_itfs.pa.pa_v1 import paged_attention_v1 as paged_attention_v1_core
 from csrc.cpp_itfs.torch_utils import direct_register_custom_op
 
 from ..jit.core import _atoi_flag, compile_ops, env_flag_atoi, is_experimental_enabled
-from ..jit.utils.asm_guard import is_gfx1250_asm_supported, require_gfx1250_asm
+from ..jit.utils.asm_guard import (
+    is_gfx1250_a0,
+    is_gfx1250_asm_supported,
+    require_gfx1250_asm,
+)
 from ..jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from ..plugin import route as _route
 from .opus.mla import (  # noqa: F401
@@ -3666,6 +3670,7 @@ def get_mla_decode_head_plan_v1(
     has_scales: bool,
     use_opus: bool,
     use_ps1_asm: bool,
+    gfx1250_b0: bool,
 ) -> tuple[str, bool, bool, int, int, bool, int, int, int, int, bool, int]: ...
 
 
@@ -3763,7 +3768,7 @@ def _mla_shape_dtype(dtype: torch.dtype) -> tuple[int, str]:
 def _mla_cpp_gpu_arch(device_index: int) -> str:
     bf16 = _aiter_dtype_ids["bf16"]
     plan = get_mla_decode_head_plan_v1(
-        1, 16, 1, 1, bf16, bf16, True, False, "", 0, 0, 512, 1, 1, *(False,) * 4
+        1, 16, 1, 1, bf16, bf16, True, False, "", 0, 0, 512, 1, 1, *(False,) * 5
     )
     if plan[0] == "gfx1250-strict":
         _os.environ.setdefault("AITER_MLA_DECODE_PS1_FLYDSL", "1")
@@ -3816,6 +3821,8 @@ def _mla_decode_head_plan_cached(
             has_scales,
             use_opus,
             use_ps1_asm,
+            # Fixed for the process, so in no plan cache's key.
+            not is_gfx1250_a0(),
         )
     )
     return plan._replace(backend=_MlaBackendId.ASM) if asm_only else plan
@@ -3931,7 +3938,8 @@ def _mla_decode_launch_plan(
 
     It runs on every eager step, so it reads the env flags as raw strings and
     leaves parsing, the arch and both C++ rules to one cache lookup. PS1 code
-    objects additionally use the process-wide gfx1250 stepping gate.
+    objects and queries of several qo tiles additionally use the process-wide
+    gfx1250 stepping gate.
     """
     _mla_cpp_gpu_arch(torch.cuda.current_device())
     env = _os.environ
@@ -4410,14 +4418,26 @@ def get_mla_decode_num_heads(
 
     "Runs" is the shape rules' answer with their limits (MlaDecodeShapeSupport);
     nothing is launched. Narrower counts some arches accept (gfx950 fp8: 8 and
-    12 heads) are not tried, and fewer heads are not always faster.
+    12 heads) are not tried, and fewer heads are not always faster: on gfx1250,
+    32 or 64 heads with a query of more than 128 head-rows (64 x 4 tokens) can
+    lose to 96 heads at small batches or short KV. Such a query runs, but counts
+    here only with AITER_MLA_DECODE_PS1_TILED_Q=1. That switch is temporary:
+    remove it once 64 heads is no slower than 96 at batch 8 to 64.
     """
+    tiled_query = env_flag_atoi("AITER_MLA_DECODE_PS1_TILED_Q")
     for heads in sorted(
         {num_heads, *(n for n in MLA_DECODE_KERNEL_HEAD_COUNTS if n > num_heads)}
     ):
         s = get_mla_decode_shape_support(
             heads, max_seqlen_qo, q_dtype, kv_dtype, **kwargs
         )
+        if (
+            not tiled_query
+            and s.backend is MlaBackend.FLYDSL_PS1
+            and heads <= 64
+            and heads * max_seqlen_qo > 128
+        ):
+            continue
         if s.supported or (
             s.supported is None
             and s.asm_status is MlaAsmStatus.NOT_ASM
@@ -4628,9 +4648,11 @@ def _mla_legacy_max_qo_tiles_per_batch(
             and effective_seqlen_qo == 1
         )
         or (
-            # Mirrors the C++ gate, which tests max_seqlen_qo rather than the
-            # sparse-collapsed length; a mismatch here would size the reduce
-            # buffers for a fold the planner does not perform.
+            # The planner's FlyDSL PS1 gate at one token; it tests max_seqlen_qo
+            # rather than the sparse-collapsed length. The planner also leaves 32
+            # and 64 heads unfolded up to 8 tokens. Dense sizing reads that from
+            # the plan; sparse sizing keeps the larger 16-head estimate, which
+            # holds a dense plan of the same step too.
             get_gfx() in ("gfx1250", "gfx1250-strict")
             and env_flag_atoi("AITER_MLA_DECODE_PS1_FLYDSL")
             and q_dtype == dtypes.fp8
@@ -4700,8 +4722,9 @@ def get_mla_metadata_info_v1(
         5. Shape of reduce_final_map followed by its scalar type.
         6. Shape of reduce_partial_map followed by its scalar type.
     """
-    # Sizing is a pure function of the arguments, the arch and two env flags;
-    # cache it, since callers can ask on every step.
+    # Sizing is a pure function of the arguments, the arch, two env flags and the
+    # gfx1250 stepping, which is fixed for the process; cache it, since callers
+    # can ask on every step.
     return _mla_metadata_info_v1_cached(
         int(batch_size),
         int(max_seqlen_qo),
@@ -4783,7 +4806,17 @@ def _mla_metadata_info_v1_cached(
     planned = sizes(
         batch_size * plan.qk_batch_ratio, max_qo_tiles_per_batch, v12_intra=True
     )
-    if legacy_tiles is None:
+    # The legacy estimate takes a FlyDSL PS1 shape it does not list as folded to
+    # 16 heads, e.g. 16 tiles a request for the two of 64 heads x 4 tokens.
+    # An A0 keeps it: nothing has run there with less.
+    unfolded_ps1 = (
+        _flydsl_ps1
+        and fast_mode
+        and _arch == "gfx1250"
+        and not is_gfx1250_a0()
+        and plan.natively_supported
+    )
+    if legacy_tiles is None or unfolded_ps1:
         return planned
     return tuple(
         (_mla_max_shape(a[0], b[0]), a[1])
@@ -5222,6 +5255,11 @@ def decode_update_mla_metadata_v1(
     """
     Update MLA metadata incrementally for decode steps where the batch
     composition has not changed. It will also convert qlen > 1 to qlen = 1.
+
+    It keeps the plan's work items, so the longer query's plan must have one qo
+    tile a request and the head fold of a one-token plan. This is not checked:
+    after any other plan, e.g. 64 heads x 4 tokens on gfx1250 with FlyDSL PS1,
+    plan the single token with get_mla_metadata_v1.
     """
     assert kv_granularity % page_size == 0
     assert num_heads_k == 1

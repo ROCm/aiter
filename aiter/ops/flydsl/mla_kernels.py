@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -7,6 +9,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
+from .kernels.mla_gfx1250.mla_common import query_is_tiled, wave_layout
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 __all__ = [
@@ -17,7 +20,6 @@ __all__ = [
 ]
 
 _PAGESIZE1_NUM_Q_HEADS = (16, 32, 64, 96, 128)
-_PAGESIZE1_PACKED_Q_HEADS = 64
 
 
 def _require(condition, message):
@@ -43,6 +45,15 @@ def _require_layout(name, tensor, dtype, shape=None):
         )
         _require(ok, f"{name}: expected shape {list(shape)}, got {list(actual)}")
     _require(tensor.is_contiguous(), f"{name}: expected a contiguous tensor")
+
+
+@functools.cache
+def _query_is_tiled(num_q_heads, max_seqlen_q):
+    """Whether the planner cuts the query into several multi-row qo tiles.
+
+    Raises ValueError for a shape the kernel's wave layout does not hold.
+    """
+    return query_is_tiled(wave_layout(num_q_heads, max_seqlen_q)[0], max_seqlen_q)
 
 
 def _validate_pagesize1_inputs(
@@ -76,16 +87,8 @@ def _validate_pagesize1_inputs(
         f"q: expected one of {list(_PAGESIZE1_NUM_Q_HEADS)} heads, "
         f"got {num_q_heads}",
     )
-    _require(
-        max_seqlen_q in (1, 2, 3, 4) or num_q_heads > _PAGESIZE1_PACKED_Q_HEADS,
-        f"max_seqlen_q: expected one of [1, 2, 3, 4], got {max_seqlen_q}",
-    )
-    _require(
-        num_q_heads > _PAGESIZE1_PACKED_Q_HEADS
-        or num_q_heads * max_seqlen_q <= 2 * _PAGESIZE1_PACKED_Q_HEADS,
-        f"q: {num_q_heads} heads support max_seqlen_q up to "
-        f"{min(4, 2 * _PAGESIZE1_PACKED_Q_HEADS // num_q_heads)}, got {max_seqlen_q}",
-    )
+    _require(max_seqlen_q >= 1, f"max_seqlen_q: expected >= 1, got {max_seqlen_q}")
+    tiled_query = _query_is_tiled(num_q_heads, max_seqlen_q)
     _require_layout("q", q, qkv_dtype, (total_q, num_q_heads, 576))
     _require_layout("kv_buffer", kv_buffer, qkv_dtype, (None, 1, 1, 576))
     _require_layout("split_data", split_data, torch.float32, (None, num_q_heads, 512))
@@ -117,6 +120,7 @@ def _validate_pagesize1_inputs(
         max_seqlen_q,
         int(bool(causal)),
         int(final_lse is not None),
+        tiled_query,
     )
 
 
@@ -153,6 +157,7 @@ def _run_pagesize1(
         max_seqlen_q,
         causal,
         write_final_lse,
+        tiled_query,
     ) = _validate_pagesize1_inputs(
         split_data,
         split_lse,
@@ -186,6 +191,15 @@ def _run_pagesize1(
         _require_layout("qo_indptr", qo_indptr, torch.int32, (None,))
         _require_layout("kv_indptr", kv_indptr, torch.int32, (qo_indptr.numel(),))
         _require_layout("g_kv_indptr", g_kv_indptr, torch.int32, (qo_indptr.numel(),))
+    # A causal query cut into several qo tiles masks each row from the request's
+    # last row, which the kernel reads from qo_indptr.
+    tiled_causal = causal and tiled_query
+    if tiled_causal and not cp_round_robin:
+        _require(
+            qo_indptr is not None,
+            f"causal {num_q_heads}-head decode at max_seqlen_q={max_seqlen_q} needs qo_indptr",
+        )
+        _require_layout("qo_indptr", qo_indptr, torch.int32, (None,))
     if stream is None:
         stream = torch.cuda.current_stream(q.device)
     buffers = (
@@ -215,7 +229,7 @@ def _run_pagesize1(
         kv_page_indices.numel(),
         (
             ptr_arg(qo_indptr, fx.Int32)
-            if cp_round_robin
+            if cp_round_robin or tiled_causal
             else flyc.from_c_void_p(fx.Int32, 0)
         ),
         (

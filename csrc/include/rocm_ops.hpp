@@ -2711,7 +2711,8 @@ namespace py = pybind11;
           py::arg("cp_round_robin"),                     \
           py::arg("has_scales"),                         \
           py::arg("use_opus"),                           \
-          py::arg("use_ps1_asm"));                       \
+          py::arg("use_ps1_asm"),                        \
+          py::arg("gfx1250_b0"));                        \
     m.def("mla_reduce_v1_supports",                      \
           &mla_reduce_v1_supports,                       \
           "mla_reduce_v1_supports",                      \

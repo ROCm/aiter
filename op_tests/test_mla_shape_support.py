@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import inspect
 import itertools
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -42,6 +44,35 @@ def _no_opus_env(monkeypatch):
     # query and launch, so an inherited value would select OPUS instead. Tests
     # that cover OPUS set it themselves.
     monkeypatch.delenv("AITER_MLA_USE_OPUS", raising=False)
+
+
+@pytest.fixture
+def gfx1250_b0(monkeypatch):
+    """Has aiter take the host for a gfx1250 B0, or after gfx1250_b0(False) for an A0,
+    with asm_allowed=True for one under AITER_GFX1250_A0_ALLOW_ASM=1.
+
+    The stepping is fixed for a process, so no plan cache has it in its key."""
+    caches = (
+        attention._mla_decode_head_plan_by_dtype,
+        attention._mla_decode_head_plan_cached,
+        attention._get_mla_decode_shape_support_cached,
+        attention._mla_metadata_info_v1_cached,
+    )
+
+    def clear_caches():
+        for cached in caches:
+            cached.cache_clear()
+
+    def set_stepping(is_b0, asm_allowed=False):
+        monkeypatch.setattr(attention, "is_gfx1250_a0", lambda: not is_b0)
+        monkeypatch.setattr(
+            attention, "is_gfx1250_asm_supported", lambda: is_b0 or asm_allowed
+        )
+        clear_caches()
+
+    set_stepping(True)
+    yield set_stepping
+    clear_caches()
 
 
 def _dtype(name):
@@ -114,6 +145,66 @@ def test_qh64_metadata_capacity(monkeypatch, batch_size, qlen, is_sparse):
         attention._mla_metadata_info_v1_cached.cache_clear()
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"]
+)
+@pytest.mark.parametrize("batch_size", [1, 128])
+def test_flydsl_ps1_metadata_capacity(monkeypatch, gfx1250_b0, batch_size, dtype):
+    # A shape the FlyDSL PS1 gate leaves unfolded is sized for the qo tiles its
+    # query is cut into, not for one tile per 16 heads.
+    max_splits = 256
+    # The host's own fp8 type is e4m3fnuz on gfx942 and uint8 without a GPU.
+    monkeypatch.setattr(attention.dtypes, "fp8", torch.float8_e4m3fn)
+    monkeypatch.setattr(attention, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(attention, "_mla_resolve_arch", lambda arch: "gfx1250")
+    monkeypatch.setattr(
+        attention, "get_mla_decode_fwd_max_splits", lambda *args: max_splits
+    )
+    monkeypatch.delenv("AITER_ENABLE_EXPERIMENTAL", raising=False)
+    monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", "1")
+
+    def sizes(heads, qlen, is_sparse):
+        info = aiter.get_mla_metadata_info_v1(
+            batch_size, qlen, heads, dtype, dtype, is_sparse=is_sparse
+        )
+        _, _, work_info, reduce_indptr, final_map, partial_map = (s for s, _ in info)
+        return work_info[0], reduce_indptr, final_map[0], partial_map
+
+    for heads, qlen, tiles in (
+        (32, 4, 1),
+        (32, 5, 2),
+        (32, 8, 2),
+        (64, 1, 1),
+        (64, 2, 1),
+        (64, 3, 2),
+        (64, 4, 2),
+        (64, 8, 4),
+        (96, 8, 8),
+        (128, 1, 1),
+    ):
+        dense = sizes(heads, qlen, False)
+        assert dense == (
+            (batch_size + max_splits - 1) * tiles,
+            batch_size * tiles + 1,
+            batch_size * tiles,
+            min(batch_size + max_splits - 1, 2 * (max_splits - 1)) * tiles,
+        ), (heads, qlen)
+        if heads <= 64:
+            # A caller may plan this dense step into sparse-sized buffers.
+            sparse = sizes(heads, qlen, True)
+            assert all(s >= d for s, d in zip(sparse, dense)), (heads, qlen)
+    # An A0 keeps the larger estimate for what it runs, whichever arch it reports
+    # and with the asm opt-in too.
+    own = sizes(64, 2, False)
+    for arch, asm_allowed in itertools.product(
+        ("gfx1250", "gfx1250-strict"), (False, True)
+    ):
+        gfx1250_b0(False, asm_allowed)
+        monkeypatch.setattr(attention, "_mla_resolve_arch", lambda _, a=arch: a)
+        larger = sizes(64, 2, False)
+        assert all(s > d for s, d in zip(larger, own)), (arch, asm_allowed)
+
+
 def _asm_status(arch, heads, qlen, lse):
     code = mla_decode_asm_query(
         arch, "fp8", "fp8", heads, 1, qlen, True, True, lse, False
@@ -170,14 +261,13 @@ def test_non_persistent_asm():
         assert s.backend is MlaBackend.ASM
 
 
-def test_gfx1250_flydsl_ps1_backend(monkeypatch):
+def test_gfx1250_flydsl_ps1_backend(monkeypatch, gfx1250_b0):
     monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
-    monkeypatch.setattr(attention, "is_gfx1250_asm_supported", lambda: True)
     fp8 = torch.float8_e4m3fn
 
-    def support(n, msq, **kw):
+    def support(n, msq, arch="gfx1250", **kw):
         return get_mla_decode_shape_support(
-            n, msq, fp8, fp8, arch="gfx1250", enable_experimental=False, **kw
+            n, msq, fp8, fp8, arch=arch, enable_experimental=False, **kw
         )
 
     assert [support(96, q, flydsl_ps1=True).fold_factor for q in (1, 7)] == [1, 1]
@@ -191,11 +281,22 @@ def test_gfx1250_flydsl_ps1_backend(monkeypatch):
     s = support(96, 1, flydsl_ps1=True, fast_mode=False)
     assert (s.backend, s.fold_factor) == (MlaBackend.PS1_FP8_ASM, 6)
     assert s.supported is False, s.reasons
-    # #6563: 32/64 heads also at qlen <= 4 (heads x qlen <= 128), 16 heads at
-    # qlen <= 4 only, and bf16/bf16 runs the FlyDSL JIT kernel (no asm table).
+    # #6563: 16 and 32/64 heads also take a multi-token query (16 heads at
+    # qlen <= 4 only), and bf16/bf16 runs the FlyDSL JIT kernel (no asm table).
     assert support(32, 4, flydsl_ps1=True).backend is MlaBackend.FLYDSL_PS1
     assert support(32, 4, flydsl_ps1=True).fold_factor == 1
     assert support(16, 5, flydsl_ps1=True).backend is MlaBackend.ASM
+    # Past 128 rows, 32/64 heads take the query as several planner qo tiles
+    # (64 x 4 -> two 2-row tiles) up to qlen 8, unfolded and on FlyDSL JIT (no
+    # code object at those head counts); qlen 9 is past the kernel's bound.
+    tiled = ((64, 3), (64, 4), (64, 8), (32, 5), (32, 8))
+    for n, q in tiled:
+        s = support(n, q, flydsl_ps1=True)
+        assert (s.backend, s.fold_factor) == (MlaBackend.FLYDSL_PS1, 1), (n, q)
+        # fast_mode=False folds the heads, and the kernels read no such query folded.
+        s = support(n, q, flydsl_ps1=True, fast_mode=False)
+        assert s.backend is MlaBackend.ASM and s.fold_factor != 1, (n, q)
+    assert support(64, 9, flydsl_ps1=True).backend is MlaBackend.ASM
     bf16 = torch.bfloat16
     for n in (64, 128):
         s = get_mla_decode_shape_support(
@@ -209,17 +310,110 @@ def test_gfx1250_flydsl_ps1_backend(monkeypatch):
     assert support(128, 1, flydsl_ps1=True).backend is MlaBackend.FLYDSL_PS1
     s = support(64, 1, flydsl_ps1=True, fast_mode=False)
     assert (s.backend, s.fold_factor, s.supported) == (MlaBackend.FLYDSL_PS1, 4, False)
+    # An A0 has not run a query of several qo tiles, whichever arch it reports: one
+    # tile of 128 rows is its bound. The asm opt-in, which reads gfx1250-strict as
+    # gfx1250, does not lift it.
+    for is_b0, asm_allowed, arch in (
+        (False, False, "gfx1250"),
+        (False, True, "gfx1250"),
+        (False, False, "gfx1250-strict"),
+        (True, False, "gfx1250-strict"),
+    ):
+        gfx1250_b0(is_b0, asm_allowed)
+        for n, q in tiled:
+            s = support(n, q, arch=arch, flydsl_ps1=True)
+            assert s.backend is MlaBackend.ASM and s.fold_factor != 1, (arch, n, q)
+            s = support(n, 128 // n, arch=arch, flydsl_ps1=True)
+            assert (s.backend, s.fold_factor) == (MlaBackend.FLYDSL_PS1, 1), (arch, n)
 
 
-def test_decode_num_heads(monkeypatch):
+def test_flydsl_ps1_routes_only_what_its_launcher_takes(monkeypatch, gfx1250_b0):
+    # The launcher raises on a shape its wave layout does not hold; nothing falls
+    # back from there. The header and the layout state their bounds separately.
+    from aiter.ops.flydsl.kernels.mla_gfx1250.mla_common import wave_layout
+
+    monkeypatch.setenv("AITER_MLA_DECODE_PS1_ASM", "0")
+    routed = set()
+    for n, q, dtype in itertools.product(
+        (16, 32, 64, 96, 128),
+        (*range(1, 10), 16),
+        (torch.float8_e4m3fn, torch.bfloat16),
+    ):
+        s = get_mla_decode_shape_support(
+            *(n, q, dtype, dtype),
+            arch="gfx1250",
+            enable_experimental=False,
+            flydsl_ps1=True,
+        )
+        if (s.backend, s.fold_factor) == (MlaBackend.FLYDSL_PS1, 1):
+            wave_layout(n, q)
+            routed.add((n, q))
+    assert {(16, 4), (32, 8), (64, 8), (96, 9), (96, 16), (128, 1)} <= routed
+    for n, longest in ((16, 4), (32, 8), (64, 8)):
+        assert (n, longest + 1) not in routed
+        with pytest.raises(ValueError, match=f"up to {longest}, got {longest + 1}"):
+            wave_layout(n, longest + 1)
+
+
+@pytest.mark.parametrize(
+    "heads,qlen,tiled", [(64, 4, True), (32, 8, True), (64, 2, False), (96, 4, False)]
+)
+def test_flydsl_ps1_tiled_causal_query_needs_qo_indptr(monkeypatch, heads, qlen, tiled):
+    # A causal query cut into several multi-row qo tiles masks each row from the
+    # request's last row: the launcher hands the kernel qo_indptr, and raises
+    # without it instead of launching. Nothing runs here.
+    from aiter.ops.flydsl import mla_kernels
+
+    launched = []
+    monkeypatch.setattr(mla_kernels, "get_rocm_arch", lambda: "gfx1250")
+    monkeypatch.setattr(mla_kernels, "ptr_arg", lambda tensor, _type: tensor)
+    monkeypatch.setattr(
+        mla_kernels, "_run_compiled", lambda *args, **kwargs: launched.append(args)
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(shared_memory_per_multiprocessor=1 << 16),
+    )
+    bs, bf16, i32 = 2, torch.bfloat16, torch.int32
+    run = functools.partial(
+        mla_kernels.flydsl_mla_pagesize1_bf16_bf16,
+        torch.zeros(1, heads, 512),  # split_data
+        torch.zeros(1, heads),  # split_lse
+        torch.zeros(bs * qlen, heads, 512, dtype=bf16),  # final_output
+        torch.zeros(bs * qlen, heads, 576, dtype=bf16),  # q
+        torch.zeros(4, 1, 1, 576, dtype=bf16),  # kv_buffer
+        torch.zeros(4, dtype=i32),  # kv_page_indices
+        torch.zeros(3, dtype=i32),  # work_indptr
+        torch.zeros(2, 8, dtype=i32),  # work_info
+        1.0,  # softmax_scale
+        max_seqlen_q=qlen,
+        stream=object(),
+    )
+    qo_indptr = torch.arange(bs + 1, dtype=i32) * qlen
+    run(causal=True, qo_indptr=qo_indptr)
+    assert any(arg is qo_indptr for arg in launched.pop()) is tiled
+    run(causal=False)
+    assert launched.pop()
+    if tiled:
+        with pytest.raises(ValueError, match="needs qo_indptr"):
+            run(causal=True)
+        assert not launched
+    else:
+        run(causal=True)
+        assert launched.pop()
+
+
+def test_decode_num_heads(monkeypatch, gfx1250_b0):
     monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
+    monkeypatch.delenv("AITER_MLA_DECODE_PS1_TILED_Q", raising=False)
     bf16 = torch.bfloat16
 
-    def heads(n, msq, **kw):
+    def heads(n, msq, arch="gfx1250", **kw):
         # A gfx1250 DCP decode: round-robin KV shards, LSE for the merge.
         return get_mla_decode_num_heads(
             *(n, msq, bf16, bf16),
-            arch="gfx1250",
+            arch=arch,
             enable_experimental=False,
             flydsl_ps1=True,
             return_lse=True,
@@ -228,11 +422,26 @@ def test_decode_num_heads(monkeypatch):
             **kw,
         )
 
-    # Kept if it runs, else padded to the next that does (PS1: 16/32 heads up
-    # to qlen 4, 64 up to qlen 2, 96 at any qlen).
-    assert [heads(16, q) for q in (1, 4, 5)] == [16, 16, 96]
-    assert [heads(64, q) for q in (2, 3, 9)] == [64, 96, 96]
+    # Kept if it runs, else padded to the next that does (PS1: 16 heads up to
+    # qlen 4, 32/64 up to 128 head-rows, 96 at any qlen).
+    shapes = ((16, 1), (16, 4), (16, 5), (32, 4), (32, 5), (64, 2), (64, 3), (96, 4))
+    one_tile = [16, 16, 96, 32, 96, 64, 96, 96]
+    assert [heads(n, q) for n, q in shapes] == one_tile
     assert heads(65, 1) == 96
+    # 32/64 heads run a query of several multi-row qo tiles up to qlen 8, but it
+    # counts with the switch on only, and never on an A0.
+    monkeypatch.setenv("AITER_MLA_DECODE_PS1_TILED_Q", "1")
+    assert [heads(n, q) for n, q in shapes] == [16, 16, 32, 32, 32, 64, 64, 96]
+    assert [heads(64, q) for q in (8, 9)] == [64, 96]
+    for asm_allowed, arch in (
+        (False, "gfx1250"),
+        (True, "gfx1250"),
+        (False, "gfx1250-strict"),
+    ):
+        gfx1250_b0(False, asm_allowed)
+        got = [heads(n, q, arch=arch) for n, q in shapes]
+        assert got == one_tile, (arch, asm_allowed)
+    gfx1250_b0(True)
     # A folded PS1 route does not count (fast_mode=False folds 64 and 96).
     assert heads(64, 1, fast_mode=False) == 128
     # Every answer is one the shape query says runs.

@@ -41,6 +41,8 @@ Examples:
   python3 op_tests/test_mla_flydsl.py --mode ps1 -b 1 -c 1 63 64 65
   python3 op_tests/test_mla_flydsl.py --mode ps1 --varlen --varlen-min-ratio 0.1
   python3 op_tests/test_mla_flydsl.py --mode ps1 --dtype bf16 -c 1 64 65 2048
+  python3 op_tests/test_mla_flydsl.py --mode ps1 --num-heads 32 64 \\
+      --q-seq-len 3 4 6 8 --causal 0 1 -c 1 64 65 2048 --varlen
   python3 op_tests/test_mla_flydsl.py --mode cp --num-heads 16 96 \\
       --q-seq-len 2 4 --cp-world-size 2 4 8 -c 3 64 1200 --varlen
   python3 op_tests/test_mla_flydsl.py --mode ps1-asm -c 65 2048 8192 --varlen
@@ -62,8 +64,10 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.asm_guard import is_gfx1250_a0
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.mla import get_meta_param, mla_decode_fwd
+from aiter.ops.attention import MlaBackend, get_mla_decode_shape_support
 from aiter.test_common import checkAllclose, run_perftest
 
 os.environ.setdefault("AITER_MLA_DECODE_PS1_FLYDSL", "1")
@@ -81,9 +85,11 @@ SUPPORTED_NUM_Q_HEADS = (16, 32, 64, 96, 128)
 # Query lengths PS1 serves per head count.
 PS1_Q_SEQ_LENS = {
     16: (1, 2, 3, 4),
-    32: (1, 2, 3, 4),
-    64: (1, 2),
-    96: (1, 2, 3, 4, 6, 8),
+    # Past 128 / nhead rows the planner cuts the query into several qo tiles.
+    32: (1, 2, 3, 4, 5, 6, 7, 8),
+    64: (1, 2, 3, 4, 5, 6, 7, 8),
+    # One query position a work item: any length.
+    96: (1, 2, 3, 4, 6, 8, 9),
     128: (1,),
 }
 # Query lengths ps1-vs-asm compares at (those ASM PS64 has kernels for).
@@ -100,8 +106,18 @@ JIT_MISMATCH_RATIO = 1e-3
 # Head counts ASM PS64 runs padded up to.
 ASM_PADDED_HEADS = {96: 128}
 # The PS1 metadata planner packs nhead * q_seq query rows per work item up to
-# this many; beyond it every work item holds one query position.
+# this many: above budget / 2 heads every work item holds one query position,
+# below it a longer query is cut into several qo tiles.
 PLANNER_PACKED_Q_BUDGET = 128
+
+
+def _planner_q_tile_rows(nhead, q_seq_len):
+    """Query rows per work item, as mla_v12_num_qo_tiles cuts them."""
+    if nhead * 2 > PLANNER_PACKED_Q_BUDGET:
+        return 1
+    tiles = -(-(nhead * q_seq_len) // PLANNER_PACKED_Q_BUDGET)
+    return -(-q_seq_len // tiles)
+
 
 QK_NOPE_HEAD_DIM = 512
 QK_ROPE_HEAD_DIM = 64
@@ -113,6 +129,8 @@ PS64_PAGE_SIZE = 64
 PS64_NUM_Q_HEADS = 128
 PS64_Q_HEAD_STRIDE = 768
 KV_GRANULARITY = 16
+# KV tokens per tile of the PS1 kernels' loop over a work item.
+PS1_KV_TILE_TOKENS = 64
 MAX_SPLIT_PER_BATCH = 16
 
 SCALE_MODES = ("unit", "poc")
@@ -311,6 +329,7 @@ def _build_ps1_metadata(
         reduce_final_map,
         reduce_partial_map,
     ) = _allocate_ps1_metadata(len(seq_lens), q_seq_len, nhead, qkv_dtype)
+    q_lens = set(qo_indptr.diff().tolist())
 
     aiter.get_mla_metadata_v1(
         qo_indptr,
@@ -318,7 +337,8 @@ def _build_ps1_metadata(
         kv_last_page_lens,
         nhead,
         1,
-        # Above 64 heads the planner folds the causal boundary into each work
+        # When the query is cut into several qo tiles (above 64 heads, or past
+        # 128 head-rows) the planner folds the causal boundary into each work
         # item's kv_end, so the metadata has to agree with the kernel's mask.
         causal,
         work_meta_data,
@@ -330,7 +350,8 @@ def _build_ps1_metadata(
         page_size=1,
         kv_granularity=KV_GRANULARITY,
         max_seqlen_qo=q_seq_len,
-        uni_seqlen_qo=q_seq_len,
+        # -1: each request's own length, from qo_indptr.
+        uni_seqlen_qo=q_seq_len if q_lens == {q_seq_len} else -1,
         fast_mode=True,
         max_split_per_batch=MAX_SPLIT_PER_BATCH,
         intra_batch_mode=False,
@@ -340,12 +361,24 @@ def _build_ps1_metadata(
     )
 
     num_works = int(work_indptr[-1].item())
+    # The planner fills these two on the GPU without looking at their size.
+    for name, used, buffer in (
+        ("work_info_set", num_works, work_info_set),
+        ("reduce_partial_map", int(reduce_indptr[-1].item()), reduce_partial_map),
+    ):
+        if used > buffer.size(0):
+            raise RuntimeError(
+                f"PS1 nhead={nhead} q_seq={q_seq_len}: the planner wrote {used} "
+                f"entries to {name}, which holds {buffer.size(0)}"
+            )
     work_info = work_info_set[:num_works]
-    qo_tile_size = 1 if nhead * 2 > PLANNER_PACKED_Q_BUDGET else q_seq_len
-    if bool((work_info[:, 3] - work_info[:, 2] != qo_tile_size).any()):
+    # The last tile of a request may be shorter (64 heads x q_seq 3 -> 2 + 1).
+    qo_tile_size = max(_planner_q_tile_rows(nhead, q_len) for q_len in q_lens)
+    tile_rows = work_info[:, 3] - work_info[:, 2]
+    if num_works and (int(tile_rows.max()) != qo_tile_size or int(tile_rows.min()) < 1):
         raise RuntimeError(
-            f"PS1 nhead={nhead} expects qo tiles of {qo_tile_size}, "
-            f"got {sorted(set((work_info[:, 3] - work_info[:, 2]).tolist()))}"
+            f"PS1 nhead={nhead} q_seq={q_seq_len} expects qo tiles of up to "
+            f"{qo_tile_size}, got {sorted(set(tile_rows.tolist()))}"
         )
 
     return {
@@ -361,15 +394,16 @@ def _build_ps1_metadata(
     }
 
 
-def _build_logical_case(seq_lens, q_seq_len, nhead, scales, dtype="fp8"):
+def _build_logical_case(seq_lens, q_seq_len, nhead, scales, dtype="fp8", q_lens=None):
     """``dtype`` is the Q/KV type: "fp8" with per-tensor scales, or "bf16"
-    without (its scales are None)."""
+    without (its scales are None). ``q_lens`` gives the requests query lengths of
+    their own, up to ``q_seq_len``."""
     device = torch.device("cuda")
-    batch = len(seq_lens)
     total_kv = sum(seq_lens)
     qkv_dtype = DTYPES[dtype]
+    q_lens = q_lens or [q_seq_len] * len(seq_lens)
     query = torch.randn(
-        (batch * q_seq_len, nhead, QK_HEAD_DIM),
+        (sum(q_lens), nhead, QK_HEAD_DIM),
         dtype=torch.bfloat16,
         device=device,
     ).to(qkv_dtype)
@@ -385,11 +419,10 @@ def _build_logical_case(seq_lens, q_seq_len, nhead, scales, dtype="fp8"):
         "dtype": qkv_dtype,
         "seq_lens": seq_lens,
         "kv_offsets": [0, *itertools.accumulate(seq_lens)],
+        "q_offsets": [0, *itertools.accumulate(q_lens)],
         "query": query,
         "kv_logical": kv_logical,
-        "qo_indptr": (
-            torch.arange(batch + 1, dtype=torch.int32, device=device) * q_seq_len
-        ),
+        "qo_indptr": _prefix_sum(q_lens, device),
         "q_scale": q_scale,
         "kv_scale": kv_scale,
         "q_seq_len": q_seq_len,
@@ -484,7 +517,7 @@ def _add_ps64_layout(case, num_splits, asm_heads=None):
 def _decode_output(case, nhead=None):
     return torch.empty(
         (
-            len(case["seq_lens"]) * case["q_seq_len"],
+            case["query"].size(0),
             case["nhead"] if nhead is None else nhead,
             V_HEAD_DIM,
         ),
@@ -507,9 +540,8 @@ def _torch_reference(case, softmax_scale, causal=True, return_lse=False):
     q_scale = _scale_value(case["q_scale"])
     kv_scale = _scale_value(case["kv_scale"])
     score_scale = softmax_scale * q_scale * kv_scale
-    q_seq_len = case["q_seq_len"]
     output = torch.empty(
-        (len(case["seq_lens"]) * q_seq_len, case["nhead"], V_HEAD_DIM),
+        (query.size(0), case["nhead"], V_HEAD_DIM),
         dtype=torch.float32,
         device=query.device,
     )
@@ -521,11 +553,9 @@ def _torch_reference(case, softmax_scale, causal=True, return_lse=False):
         begin = case["kv_offsets"][batch_id]
         end = case["kv_offsets"][batch_id + 1]
         kv = kv_logical[begin:end]
-        for q_pos in range(q_seq_len):
-            q_row = batch_id * q_seq_len + q_pos
-            valid_kv_len = (
-                max(seq_len - (q_seq_len - 1 - q_pos), 0) if causal else seq_len
-            )
+        q_begin, q_end = case["q_offsets"][batch_id : batch_id + 2]
+        for q_row in range(q_begin, q_end):
+            valid_kv_len = max(seq_len - (q_end - 1 - q_row), 0) if causal else seq_len
             if valid_kv_len == 0:
                 output[q_row].zero_()
                 continue
@@ -807,16 +837,17 @@ def _test_ps1(
     varlen=False,
     min_ratio=0.5,
     dtype="fp8",
+    causal=True,
 ):
     case = _prepare_case(
         batch, ctx_len, q_seq_len, nhead, varlen, min_ratio, scales, dtype
     )
-    _add_ps1_layout(case)
-    reference = _torch_reference(case, SOFTMAX_SCALE)
+    _add_ps1_layout(case, causal=causal)
+    reference = _torch_reference(case, SOFTMAX_SCALE, causal=causal)
     output = _decode_output(case)
 
     def run():
-        _run_ps1(case, SOFTMAX_SCALE, output)
+        _run_ps1(case, SOFTMAX_SCALE, output, causal=causal)
 
     _, us = run_perftest(run, num_iters=num_iters, num_warmup=num_warmup)
     return _row(
@@ -824,9 +855,61 @@ def _test_ps1(
         case,
         nhead,
         q_seq_len,
+        causal=int(causal),
         us=us,
         err=_check_output("ps1", reference, output),
     )
+
+
+def _a0_keeps_off_ps1(dtype, *shapes):
+    """For a query of several multi-row qo tiles, which a gfx1250 A0 has not run: True
+    there, once aiter is seen to route no such (heads, tokens) to PS1. On a B0 False:
+    the caller runs its shapes."""
+    if not is_gfx1250_a0():
+        return False
+    for nhead, q_len in shapes:
+        s = get_mla_decode_shape_support(nhead, q_len, DTYPES[dtype], DTYPES[dtype])
+        assert s.backend is not MlaBackend.FLYDSL_PS1, (dtype, nhead, q_len)
+    return True
+
+
+def _test_ps1_tiled_causal(dtype):
+    """Causal queries cut into several multi-row qo tiles, lengths mixed in a batch.
+
+    The planner cuts each request by its own length: 64 heads take 4, 3 and 1
+    tokens as tiles of 2 + 2, 2 + 1 and 1 rows, 32 heads take 5 and 4 tokens as
+    3 + 2 and 4. A mask measured from the end of the tile and not of the query
+    lets a row see tokens after its own, which shows in the output and the LSE of
+    the short KVs. Work items of the long KV hold several KV tiles, which the
+    kernels loop over; a softmax four times as sharp keeps its outputs large
+    enough for the check to see the PV of one tile go missing.
+    """
+    if _a0_keeps_off_ps1(dtype, (64, 4), (32, 5)):
+        return
+
+    for (nhead, q_lens), (seq_lens, sharpness) in itertools.product(
+        ((64, [4, 3, 1, 4, 2]), (32, [5, 4, 1, 5, 3])),
+        (([16, 40, 17, 66, 4], 1), ([4096, 40], 4)),
+    ):
+        q_lens = q_lens[: len(seq_lens)]
+        softmax_scale = sharpness * SOFTMAX_SCALE
+        torch.manual_seed(_SEED + nhead)
+        case = _build_logical_case(
+            seq_lens, max(q_lens), nhead, "poc", dtype, q_lens=q_lens
+        )
+        _add_ps1_layout(case)
+        name = f"ps1 {dtype} nhead={nhead} q_lens={q_lens} kv={seq_lens}"
+        if max(seq_lens) > 128:
+            work_info = case["work_info_set"][: case["num_works"]]
+            item_kv = int((work_info[:, 5] - work_info[:, 4]).max())
+            assert item_kv > 2 * PS1_KV_TILE_TOKENS, f"{name}: {item_kv} tokens an item"
+        reference, reference_lse = _torch_reference(
+            case, softmax_scale, return_lse=True
+        )
+        output = _decode_output(case)
+        lse = _run_ps1(case, softmax_scale, output, return_lse=True)
+        _check_output(name, reference, output)
+        _check_lse(name, reference_lse, lse)
 
 
 def _test_ps1_asm(
@@ -1287,6 +1370,16 @@ def test_mla_flydsl_bf16(
     )
 
 
+def test_ps1_tiled_causal_query():
+    _require_gfx()
+    _test_ps1_tiled_causal("fp8")
+
+
+def test_ps1_tiled_causal_query_bf16():
+    _require_gfx()
+    _test_ps1_tiled_causal("bf16")
+
+
 def test_ps1_asm_matches_flydsl(
     batch=4,
     ctx_len=2048,
@@ -1364,6 +1457,7 @@ def test_ps1_cp_round_robin(
     scales="poc",
     num_iters=_PERF_NUM_ITERS,
     num_warmup=_PERF_NUM_WARMUP,
+    dtype="fp8",
 ):
     _require_gfx()
     _require_ps1(nhead, q_seq_len)
@@ -1378,7 +1472,21 @@ def test_ps1_cp_round_robin(
         scales,
         varlen,
         varlen_min_ratio,
+        dtype=dtype,
     )
+
+
+def test_ps1_cp_tiled_query(dtype="fp8"):
+    """Round-robin CP with 64 heads x 4 tokens, two qo tiles of two rows: a row is
+    masked at its global position, so its place in the tile counts. At 96 heads a
+    tile holds one row."""
+    _require_gfx()
+    if not _a0_keeps_off_ps1(dtype, (64, 4)):
+        test_ps1_cp_round_robin(nhead=64, dtype=dtype)
+
+
+def test_ps1_cp_tiled_query_bf16():
+    test_ps1_cp_tiled_query("bf16")
 
 
 def test_ps1_persistent_vs_asm_ps64(
@@ -1448,7 +1556,7 @@ def _parse_args():
         "--q-seq-len",
         type=int,
         nargs="+",
-        choices=(1, 2, 3, 4, 6, 8),
+        choices=sorted({q for lens in PS1_Q_SEQ_LENS.values() for q in lens}),
         default=[1, 2, 3, 4],
         help="Query lengths; each head count runs the ones it supports.",
     )
@@ -1483,6 +1591,14 @@ def _parse_args():
         default="fp8",
         help=f"Q/KV type; bf16 runs in {', '.join(BF16_MODES)} (scales unused).",
     )
+    parser.add_argument(
+        "--causal",
+        type=int,
+        nargs="+",
+        choices=(0, 1),
+        default=[1],
+        help="ps1: causal and/or non-causal (a bidirectional draft block) decode.",
+    )
     parser.add_argument("--scales", choices=SCALE_MODES, default="unit")
     parser.add_argument("--num-iters", type=int, default=_PERF_NUM_ITERS)
     parser.add_argument("--num-warmup", type=int, default=_PERF_NUM_WARMUP)
@@ -1516,11 +1632,20 @@ def _cases(args):
         if q_seq_len not in supported[nhead]:
             skipped[f"q_seq={q_seq_len} unsupported at nhead={nhead}"] += 1
             continue
+        if (
+            _planner_q_tile_rows(nhead, q_seq_len) not in (1, q_seq_len)
+            and is_gfx1250_a0()
+        ):
+            skipped["a query of several multi-row qo tiles needs gfx1250 B0+"] += 1
+            continue
         shape = (batch, ctx_len, nhead, q_seq_len)
         if args.mode == "ps1":
-            cases.append(
-                lambda s=shape: _test_ps1(*s, *timing, *lengths, dtype=args.dtype)
-            )
+            for causal in args.causal:
+                cases.append(
+                    lambda s=shape, c=bool(causal): _test_ps1(
+                        *s, *timing, *lengths, dtype=args.dtype, causal=c
+                    )
+                )
         elif args.mode == "ps1-asm":
             for causal, return_lse in itertools.product((True, False), (False, True)):
                 cases.append(

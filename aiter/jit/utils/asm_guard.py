@@ -44,11 +44,19 @@ def _probe_stepping_ok() -> bool:
 # Probed once at import, not per call: the gate sits at the top of hot ops, and
 # a module-level constant keeps it free under torch.compile (a custom op here
 # costs ~2.4us/call and turns the answer into an opaque graph node).
+_IS_A0 = not _probe_stepping_ok()
 # AITER_GFX1250_A0_ALLOW_ASM=1 lets the shipped gfx1250 asm load on A0 anyway;
 # only the kernels a deployment has validated on A0 should run this way.
-_ASM_SUPPORTED = (
-    os.environ.get("AITER_GFX1250_A0_ALLOW_ASM") == "1" or _probe_stepping_ok()
-)
+_ASM_SUPPORTED = os.environ.get("AITER_GFX1250_A0_ALLOW_ASM") == "1" or not _IS_A0
+
+
+def is_gfx1250_a0() -> bool:
+    """True on gfx1250-strict/A0, with or without AITER_GFX1250_A0_ALLOW_ASM.
+
+    For what an A0 has not run for another reason than the asm. An unreadable
+    gfx1250 stepping counts as A0.
+    """
+    return _IS_A0
 
 
 def is_gfx1250_asm_supported() -> bool:
