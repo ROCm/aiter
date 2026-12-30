@@ -85,9 +85,9 @@ def sp4_reduce_local(partial: torch.Tensor, exchange) -> torch.Tensor:
     """Send a full BF16 partial and return this rank's padded ordered sum.
 
     All four ranks must call in the same order with contiguous [M, 7168]
-    partials and the exchange described by sp4_attn_res. The rank order is
-    specific to the target TP4 ring. Verify it against the active collective
-    once per shape before enabling the fused path.
+    partials and the exchange described by sp4_attn_res. The sum has the bits of
+    the two-shot all-reduce: FP32 in rank order, rounded once. Verify it against
+    the active collective once per shape before enabling the fused path.
     """
     m = partial.shape[0]
     size = _check_exchange(exchange, m, partial.device)
@@ -162,10 +162,10 @@ def _plan(device, tokens, rank, depth, write, receive, has_delta, storage_specs)
         0,
         True,
         dense,
+        (4 - rank) % 4 if receive else 0,
     )
     first = rank * size
     valid = min(size, tokens - first)
-    cut = (rank + 1) * (tokens * (_H // 4)) - rank * n
     scfg = cfg["send"]
     send_grid = (3 * (n // (2 * scfg["block"])), 1, 1)
     send_meta = (rank, n // 2, tokens * (_H // 8), scfg["block"])
@@ -178,7 +178,6 @@ def _plan(device, tokens, rank, depth, write, receive, has_delta, storage_specs)
             delta = partial[first : first + valid]
         args = (
             shards if receive else None,
-            cut if receive else 0,
             n,
             valid if receive else size,
             prefix,

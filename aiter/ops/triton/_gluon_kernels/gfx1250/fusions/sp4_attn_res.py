@@ -15,8 +15,13 @@ def _padd(a, b):
 
 
 @gluon.jit
-def _fold(a, b, c, d):
-    return _padd(_padd(_padd(a, b), c), d)
+def _fold(shards, FIRST: gl.constexpr):
+    # FP32 sum in rank order with one rounding, the same bits as the two-shot
+    # all-reduce. shards[i] comes from rank (own + i) % 4, rank 0 is at FIRST.
+    acc = shards[FIRST].to(gl.float32)
+    for i in gl.static_range(1, 4):
+        acc = acc + shards[(FIRST + i) % 4].to(gl.float32)
+    return acc.to(gl.bfloat16)
 
 
 @gluon.jit(repr=make_kernel_repr("_sp4_send", ["BLOCK"]))
@@ -49,12 +54,7 @@ def _sum_packed(Slots, X, Out, n, q, RANK: gl.constexpr, BLOCK: gl.constexpr):
     b = gl.load(Slots + 4 * n + j)
     c = gl.load(Slots + 5 * n + j)
     d = gl.load(Slots + 6 * n + j)
-    # Rotate the finished BF16 folds at the unpadded quarter boundary.
-    cut = (RANK + 1) * q - RANK * n
-    y = _fold(a, b, c, d)
-    if pid * BLOCK + BLOCK > cut:
-        y = gl.where(j < cut, y, _fold(b, c, d, a))
-    gl.store(Out + j, y)
+    gl.store(Out + j, _fold((a, b, c, d), (4 - RANK) % 4))
 
 
 @gluon.jit
@@ -124,7 +124,6 @@ def _issue_plain(
 )
 def _attn_res_publish_kernel(
     shards,
-    cut,
     n,
     VALID,
     prefix_ptr,
@@ -161,6 +160,7 @@ def _attn_res_publish_kernel(
     UB: gl.constexpr = 0,
     EXPLICIT_READY: gl.constexpr = True,
     DENSE: gl.constexpr = False,
+    FIRST: gl.constexpr = 0,
 ):
     pid = gl.program_id(0)
     grid = gl.num_programs(0)
@@ -367,9 +367,7 @@ def _attn_res_publish_kernel(
                 if HAS_DELTA:
                     dc = dbuf.index(slot).slice(PS[i] + j * C, C, 1).load(layout)
                     if RECEIVE:
-                        # Producer sends three BF16 slots in ring order. The final local
-                        # cut can be inside a row. Do each BF16 rounding before AttnRes.
-                        offset = tok * HIDDEN + cc
+                        # Round the sum to BF16 before AttnRes, as the all-reduce does.
                         b = (
                             senders[0]
                             .index(slot)
@@ -388,10 +386,7 @@ def _attn_res_publish_kernel(
                             .slice(PS[i] + j * C, C, 1)
                             .load(layout)
                         )
-                        y = _fold(dc, b, z, u)
-                        if (tok + 1) * HIDDEN > cut:
-                            y = gl.where(offset < cut, y, _fold(b, z, u, dc))
-                        pc = _padd(pc, y)
+                        pc = _padd(pc, _fold((dc, b, z, u), FIRST))
                     else:
                         pc = (pc.to(gl.float32) + dc.to(gl.float32)).to(dtype)
                     if STORE_PREFIX and not (RECEIVE and NUM_BLOCKS <= 4):

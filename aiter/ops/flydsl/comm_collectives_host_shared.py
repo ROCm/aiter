@@ -83,6 +83,8 @@ class BoundedWaits:
         self.rank = rank
         self._device_index = device_index
         self._host_error = torch.zeros(1, dtype=torch.int32).pin_memory()
+        # The same memory, read without a torch operator.
+        self._host_error_word = self._host_error.numpy()
         self._closed = threading.Event()
 
     def _new_state(self, size_i32: int, host_error_at: int) -> torch.Tensor:
@@ -96,10 +98,11 @@ class BoundedWaits:
     def check(self) -> None:
         """Raise if a wait ran out in a call that has ended. The results since then
         are not valid, and no later call touches an inbox."""
-        if int(self._host_error[0]):
+        code = int(self._host_error_word[0])
+        if code:
             raise RuntimeError(
                 f"{self._owner}: rank {self.rank} gave up waiting for a peer "
-                f"(code {int(self._host_error[0])})"
+                f"(code {code})"
             )
 
     def exit_on_failure(self) -> None:

@@ -43,13 +43,9 @@ def _shard(x, size, rank):
 
 
 def _ordered(x, peers, rank):
-    size = peers.shape[2]
-    a = _shard(x, size, rank)
-    b, c, d = peers[rank, 4:]
-    cut = (rank + 1) * len(x) * (H // 4) - rank * size * H
-    out = ((a + b) + c) + d
-    out.flatten()[cut:] = (((b + c) + d) + a).flatten()[cut:]
-    return out
+    shards = [_shard(x, peers.shape[2], rank), *peers[rank, 4:]]
+    total = sum(shards[(r - rank) % 4].float() for r in range(4))
+    return total.bfloat16()
 
 
 def _reference(prefix, bank, weights, depth):

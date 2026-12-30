@@ -3402,6 +3402,9 @@ class CustomAllreduce:
     def custom_all_reduce(
         self, input: torch.Tensor, use_new: bool = True, open_fp8_quant: bool = False
     ) -> torch.Tensor | None:
+        # should_custom_ar takes these and select_lamport_ar asks for them first
+        if self._should_fly_two_shot(input):
+            return self.lamport_all_reduce(input, True, False, True)
         # when custom allreduce is disabled, this will be None
         if self.disabled or not self.should_custom_ar(input):
             return None

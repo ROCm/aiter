@@ -127,6 +127,9 @@ class TwoShotAllReduce(BoundedWaits):
         self._state = self._new_state(
             two_shot_state_i32(_BLOCKS), host_error_at_i32(_BLOCKS)
         )
+        # The arguments that every launch has in common.
+        self._state_args = Int64(self._state.data_ptr()), Int64(self._stride)
+        self._inbox_args = tuple(Int64(p) for p in self._inboxes)
         self._launch = {}
         for setting in self._ladder:
             _, waves, rows, slots = setting
@@ -144,11 +147,10 @@ class TwoShotAllReduce(BoundedWaits):
         return (
             Int64(inp_ptr),
             Int64(out_ptr),
-            Int64(self._state.data_ptr()),
-            Int64(self._stride),
+            *self._state_args,
             Int32(nbytes),
             Int32(self._wait_trips),
-            *[Int64(p) for p in self._inboxes],
+            *self._inbox_args,
             current_stream_arg(self._device_index),
         )
 
