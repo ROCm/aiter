@@ -202,6 +202,24 @@ class ExtraMTierTest(unittest.TestCase):
             self.assertEqual(tuned._shape_tiers(), {})
         tuned.clear_cache()
 
+    def test_a_pad_keyed_row_is_no_tier(self):
+        """A row keyed on a nonzero intermediate_pad matches only calls with that pad,
+        which `tuned_token` does not see: it gives no tier."""
+        fields, rows = _rows([(384, 3584), (768, 3584)])
+        rows[1]["intermediate_pad"] = "32"
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/t.csv"
+            with open(path, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fields + ["intermediate_pad"])
+                w.writeheader()
+                w.writerows(rows)
+            with mock.patch.dict(os.environ, {"AITER_CONFIG_FMOE": ""}), mock.patch(
+                "aiter.jit.core.AITER_CONFIG_FMOE", path
+            ), mock.patch("aiter.jit.core.model_config_files", lambda _: []):
+                tuned.clear_cache()
+                self.assertEqual({k[3:5] for k in tuned._tier_keys()}, {(3584, 384)})
+        tuned.clear_cache()
+
     def test_a_prefill_call_pays_cache_hits_only(self):
         """After a shape's first call, a call of it reads neither the environment, the
         table file nor the arch: cache hits only, `_shape_tiers` and `_tiers` on a tier

@@ -973,7 +973,7 @@ def gemm2_u128_prefetch(lds_base_i32, arg_bq, arg_bscale, arg_aq, arg_ascale, m_
 @flyc.jit
 def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_ascale, m_tile, n_block_idx, lane,
     wave, *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off, a_look=0, w_groups=0, pre=None,
-    k_ready=None, on_half=None):
+    k_ready=None, on_half=None, trim=None):
 # fmt: on
     """GEMM2 of one ``ROWS``-row m-tile x one n-block with GEMM1's K-loop structure (gemm1.do_tile, async A copy).
 
@@ -988,6 +988,8 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     ``k_ready = (wait, done)``: K-step k's activations are readable once bit k of the m-tile's GEMM1 word is set;
     ``done`` is the word the caller saw (bit 0 set), ``wait(done, k)`` returns one with bit k. The A scales are then
     read per K-step with the weights', not copied to LDS for every step at once.
+    ``trim = (counts, groups, body)``: only the first ``groups()`` row groups run, rounded up to one of ``counts`` or
+    all; ``body(accumulators, count)`` takes them and nothing is returned.
     """
     M_REP = ROWS // 16
     NACC = (BN // NW) // 16
@@ -1045,8 +1047,8 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     load_ni, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
         N_OUT=N_OUT, use_nt=use_nt)
 
-    def pipe(acc, b_prev, sa, sb, base, load_next):
-        return _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC, a_look, w_groups)
+    def pipe(acc, b_prev, sa, sb, base, load_next, m_rep=M_REP):
+        return _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, m_rep, NACC, a_look, w_groups)
 
     # Prologue: the A scales and the first A step; every wave's copies land before the first LDS read.
     def prologue():
@@ -1075,7 +1077,13 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     if const_expr(k_ready is not None):
         init += [fx.Int32(k_ready[1])]
 
-    def _kstep(sp_i, state):
+    @flyc.jit
+    def issue_a_groups(slot, kt, m_rep):
+        # The waves of the padding row groups copy nothing.
+        if wave * fx.Int32(ROWS // NW) < fx.Int32(m_rep * 16):
+            issue_a(slot, kt)
+
+    def _kstep(sp_i, state, m_rep=M_REP):
         sp = fx.Int32(sp_i)
         acc = [Vec(a) for a in state[:N_ACC]]
         b_prev = [[Vec(state[N_ACC + ni * 2 + ks]) for ks in range(2)] for ni in range(NACC)]
@@ -1105,29 +1113,59 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
                 young=10 + NA_SC) + [done]
 
         rocdl.sched_barrier(0)
-        issue_a(spn & 1, spn)
+        if const_expr(m_rep == M_REP):
+            issue_a(spn & 1, spn)
+        else:
+            issue_a_groups(spn & 1, spn, m_rep)
         rocdl.sched_barrier(0)
         sb_next = load_sb(spn)
         sa_next = load_sa(spn)
 
-        acc, b_next = pipe(acc, b_prev, sa, sb, cur_off, load_next)
+        acc, b_next = pipe(acc, b_prev, sa, sb, cur_off, load_next, m_rep)
         # The next step's weight / weight-scale loads stay in flight; the A copies, issued before them, landed.
         wait_lds_barrier(NACC * 2 + NB_SC)
         return list(acc) + [h for ni_list in b_next for h in ni_list] + sb_next + sa_next
 
+    def _u128_last_step(state, m_rep=M_REP):
+        acc = [Vec(r) for r in state[:N_ACC]]
+        b_prev = [[Vec(state[N_ACC + ni * 2 + ks]) for ks in range(2)] for ni in range(NACC)]
+        sb = [fx.Int32(state[B_END + g]) for g in range_constexpr(NB_SC)]
+        sa = [fx.Int32(state[SB_END + g]) for g in range_constexpr(NA_SC)]
+        # n_block_idx >= 0, so this adds 0, but the offset is opaque per unit: the last step's A read addresses are not
+        # folded to invariants of the caller's unit loop and kept live (a multiple of 16: the reads stay 128-bit).
+        final_off = fx.Int32(((K_ITERS - 1) & 1) * SLOT) + (
+            (n_block_idx < fx.Int32(0)).select(n_block_idx, fx.Int32(0)) << fx.Int32(4))
+        acc, _ = _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, final_off, None, m_rep, NACC, a_look, w_groups, on_half)
+        return [[acc[mi * NACC + ni] for ni in range(NACC)] for mi in range(M_REP)]
+
+    if const_expr(trim is not None):
+        assert k_ready is None and on_half is None
+        counts, groups, body = trim
+        n_groups = groups()
+
+        @flyc.jit
+        def run_groups(m_rep):
+            for sp_i, state in range(0, K_ITERS - 1, 1, init=init):
+                yv = _kstep(sp_i, state, m_rep)
+                state = yield yv
+            body(_u128_last_step(state, m_rep), m_rep)
+
+        @flyc.jit
+        def run_from(i):
+            if const_expr(i == len(counts)):
+                run_groups(M_REP)
+            else:
+                if n_groups <= fx.Int32(counts[i]):
+                    run_groups(counts[i])
+                else:
+                    run_from(i + 1)
+
+        run_from(0)
+        return None
     for sp_i, state in range(0, K_ITERS - 1, 1, init=init):
         yv = _kstep(sp_i, state)
         state = yield yv
-    acc = [Vec(r) for r in state[:N_ACC]]
-    b_prev = [[Vec(state[N_ACC + ni * 2 + ks]) for ks in range(2)] for ni in range(NACC)]
-    sb = [fx.Int32(state[B_END + g]) for g in range_constexpr(NB_SC)]
-    sa = [fx.Int32(state[SB_END + g]) for g in range_constexpr(NA_SC)]
-    # n_block_idx >= 0, so this adds 0, but the offset is opaque per unit: the last step's A read addresses are not
-    # folded to invariants of the caller's unit loop and kept live (a multiple of 16: the reads stay 128-bit).
-    final_off = fx.Int32(((K_ITERS - 1) & 1) * SLOT) + (
-        (n_block_idx < fx.Int32(0)).select(n_block_idx, fx.Int32(0)) << fx.Int32(4))
-    acc, _ = _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, final_off, None, M_REP, NACC, a_look, w_groups, on_half)
-    return [[acc[mi * NACC + ni] for ni in range(NACC)] for mi in range(M_REP)]
+    return _u128_last_step(state)
 
 
 def _resolve_g2_knobs(g2_bhoist, g2_ascale_pf, g2_spart, g2_bf16_lds, use_reduce):

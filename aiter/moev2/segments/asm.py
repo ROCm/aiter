@@ -556,21 +556,24 @@ class AsmStage1Blockscale(AsmStage1):
 # The formats a tuned 1-stage row runs beyond the keys of the legacy
 # `fused_moe_1stage_dict` (`ranking.FMOE_1STAGE_KEYS`), which only gate legacy's untuned
 # default: legacy's tuner times these kernel tables and legacy dispatch runs the row
-# without the dict. Same key layout; `_F8` stands for the arch's fp8.
-_S, _G = ActivationType.Silu, ActivationType.Gelu
-_TOK, _1X128 = QuantType.per_Token, QuantType.per_1x128
+# without the dict. Same key layout; `_F8` stands for the arch's fp8. The gfx942 MXFP8
+# x MXFP4 SiTUv2 kernel (`pertokenMXfp4Fp8_g1u1_novs_situv2`) reads w1 relaid for it.
+_S, _G, _SITU = ActivationType.Silu, ActivationType.Gelu, ActivationType.Situv2
+_TOK, _1X128, _1X32 = QuantType.per_Token, QuantType.per_1x128, QuantType.per_1x32
 _F8 = "fp8"
-_BF, _I8 = dtypes.bf16, dtypes.i8
+_BF, _I8, _FP4 = dtypes.bf16, dtypes.i8, dtypes.fp4x2
 FMOE_1STAGE_TUNED_KEYS = {
     "gfx942": frozenset({
         (_G, _1X128, _BF, _F8, _F8, True, False),
         (_S, _TOK,   _BF, _F8, _F8, True, True),
         (_G, _TOK,   _BF, _F8, _F8, True, True),
+        (_SITU, _1X32, _BF, _F8, _FP4, True, False),
     }),
     "gfx950": frozenset({
-        (_G, _TOK,   _BF, _F8, _F8, True, True),
-        (_S, _TOK,   _BF, _I8, _I8, True, False),
-        (_G, _TOK,   _BF, _I8, _I8, True, False),
+        (_G,    _TOK,  _BF, _F8, _F8,  True, True),
+        (_S,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_G,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_SITU, _1X32, _BF, _FP4, _FP4, True, False),
     }),
 }
 # fmt: on
@@ -636,9 +639,14 @@ class AsmFmoe1Stage(Segment):
         return super().owns(kernel) and kernel.stage is None
 
     def reads(self, p):
-        # The plain sort, or the FLAT pass-through for FLAT rows.
+        # The plain sort, the FLAT pass-through for FLAT rows, or the post-reduction
+        # sort for post-reduction rows.
         return (
-            Buf("sorted", None, rows=frozenset({"expert_sorted", "flat"})),
+            Buf(
+                "sorted",
+                None,
+                rows=frozenset({"expert_sorted", "flat", "post_reduce"}),
+            ),
             CALL_INPUT,
         )
 

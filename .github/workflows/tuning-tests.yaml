@@ -168,7 +168,7 @@ jobs:
             tuning_tests_pipeline \
             bash -lc "BUILD_TRITON=0 ./.github/scripts/build_aiter_triton.sh"
 
-      - name: Run README tune pipeline suite
+      - name: Run README level 2 GPU suite
         run: |
           set -ex
           docker exec \
@@ -176,7 +176,7 @@ jobs:
             -e PYTHONUNBUFFERED=1 \
             -w /workspace \
             tuning_tests_pipeline \
-            bash -lc "set -euo pipefail; python3 -m unittest op_tests.tuning_tests.test_tune_pipeline -v 2>&1 | tee /workspace/${LOG_DIR}/tune-pipeline.log"
+            bash -lc "set -euo pipefail; python3 -m unittest op_tests.tuning_tests.test_mp_tuner_fault op_tests.tuning_tests.test_tune_pipeline -v 2>&1 | tee /workspace/${LOG_DIR}/tune-pipeline.log"
 
       - name: Upload pipeline artifacts
         if: always()
