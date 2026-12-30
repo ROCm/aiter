@@ -29,8 +29,11 @@
 #include "aiter_tensor.h"
 #include "aiter_ctypes_error.h"
 #include "aiter_hip_common.h"   // HipDeviceGuard, AiterAsmKernel, p2, p3, get_num_cu_func, ...
+
 #include "asm_pa_decode_bf16_configs.hpp"
+#include "pa_decode_bf16_locality.h"
 #include "pa_decode_bf16_ps_meta.h"
+
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -1334,6 +1337,80 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     return 0;
 }
 
+// Two launches for all layers sharing one block table, once per decode step.
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
+    pa_decode_bf16_hm_routed_records,
+    (aiter_tensor_t * base,
+     aiter_tensor_t* indices,
+     aiter_tensor_t* colors,
+     aiter_tensor_t* scores,
+     aiter_tensor_t* records,
+     aiter_tensor_t* table,
+     aiter_tensor_t* selected,
+     int64_t max_batch,
+     int64_t policy,
+     hipStream_t stream),
+    (base, indices, colors, scores, records, table, selected, max_batch, policy, stream))
+{
+    namespace loc         = pa_q1;
+    constexpr int workers = loc::kWorkers;
+    static_assert(loc::kChunks == kKvPage / kPageSize);
+    static_assert(loc::kRecordVecs * sizeof(int4) == kRecordDwords * sizeof(int32_t));
+    static_assert(loc::kHeads == 2 * loc::kReadersPerWorker);
+    AITER_CHECK(base && !base->is_cpu() && max_batch >= 1 &&
+                    max_batch <= pa_decode_bf16_ps_meta::kMaxBatch && policy >= loc::Fixed &&
+                    policy <= loc::Auto,
+                "local Q1: invalid metadata, batch or policy");
+    const int device = base->device_id;
+    HipDeviceGuard guard{device};
+    const auto layout = meta_layout(max_batch, workers);
+    check_dev_i32(base, "base", device, layout.total);
+    check_dev_i32(indices, "indices", device, 1);
+    check_dev_i32(colors, "colors", device, 1);
+    AITER_CHECK(base->numel() == layout.total && colors->dim() == 2 && colors->size(0) <= 65535 &&
+                    colors->size(1) <= INT32_MAX && indices->numel() <= INT32_MAX,
+                "local Q1: expected GPU metadata for 256 workers and colors [layers, pages]");
+    const int64_t layers = colors->size(0);
+    check_dev_i32(scores, "scores", device, layers * workers * 4);
+    check_dev_i32(records,
+                  "paired records",
+                  device,
+                  layers * workers * loc::kReadersPerWorker * kRecordDwords);
+    check_dev_i32(selected, "selected", device, layers);
+    if(policy != loc::Auto)
+        check_dev_i32(table, "paired table", device, 4 * max_batch);
+    int* data   = static_cast<int*>(base->data_ptr());
+    auto* votes = static_cast<int4*>(scores->data_ptr());
+    hipLaunchKernelGGL(loc::score_pages,
+                       dim3(workers, layers),
+                       dim3(loc::kScoreThreads),
+                       0,
+                       stream,
+                       data + layout.work_indptr,
+                       reinterpret_cast<int4*>(data + layout.work_info),
+                       static_cast<const int*>(indices->data_ptr()),
+                       indices->numel(),
+                       static_cast<const int*>(colors->data_ptr()),
+                       colors->size(1),
+                       votes);
+    HIP_CALL(hipGetLastError());
+    hipLaunchKernelGGL(loc::emit_pairs,
+                       dim3(1, layers),
+                       dim3(workers),
+                       0,
+                       stream,
+                       votes,
+                       reinterpret_cast<int4*>(data + layout.records),
+                       reinterpret_cast<int4*>(data + layout.request_table),
+                       data + layout.info,
+                       max_batch,
+                       static_cast<int4*>(records->data_ptr()),
+                       table ? static_cast<int4*>(table->data_ptr()) : nullptr,
+                       static_cast<int*>(selected->data_ptr()),
+                       policy);
+    HIP_CALL(hipGetLastError());
+}
+
 namespace {
 
 // Checks of everything but the KV cache; returns {requests (context_lens.numel()), workers, split_rows}.
@@ -1357,17 +1434,17 @@ PsShape ps_check(const char* fn,
                  const aiter_tensor_t* out,
                  const aiter_tensor_t* sinks,
                  const aiter_tensor_t* status,
-                 int q_len,
-                 int kv_heads,
-                 int window_left,
-                 int ring_slots,
-                 int pipe,
-                 int fuse_mode,
-                 int use_q8,
-                 int timeout_us,
-                 int use_h2,
-                 int h2_slots,
-                 int cluster,
+                 int64_t q_len,
+                 int64_t kv_heads,
+                 int64_t window_left,
+                 int64_t ring_slots,
+                 int64_t pipe,
+                 int64_t fuse_mode,
+                 int64_t use_q8,
+                 int64_t timeout_us,
+                 int64_t use_h2,
+                 int64_t h2_slots,
+                 int64_t cluster,
                  const float (&scales)[4])
 {
     const int device = Q->device_id;
@@ -1607,49 +1684,81 @@ void ps_fill_args(HmPsKernelArgs& args,
 //                bf16(o rsqrt(mean(o^2) + eps) sigmoid(gate)) (kernarg 0xf0 / 0xf8 / 0xfc); null: plain output.
 // Objects: main / q8 / h2. On the same split points every object gives bitwise equal
 // rows, and verify rows equal decode rows bitwise.
-AITER_CTYPES_DEFINE_ENTRYPOINT(
-    pa_decode_bf16_hm_asm,
-    (aiter_tensor_t* Q,
-     aiter_tensor_t* K,
-     aiter_tensor_t* V,
-     aiter_tensor_t* context_lens,
-     aiter_tensor_t* kv_indptr,
-     aiter_tensor_t* kv_indices,
-     aiter_tensor_t* work_indptr,
-     aiter_tensor_t* work_info,
-     aiter_tensor_t* split_o,
-     aiter_tensor_t* split_lse,
-     aiter_tensor_t* reduce_indptr,
-     aiter_tensor_t* reduce_partial_map,
-     aiter_tensor_t* request_table,
-     aiter_tensor_t* counters,
-     aiter_tensor_t* records,
-     aiter_tensor_t* out,
-     aiter_tensor_t* sinks,
-     aiter_tensor_t* status,
-     aiter_tensor_t* gate,
-     int q_len,
-     int kv_heads,
-     int window_left,
-     int ring_slots,
-     int q8_slots,
-     int pipe,
-     int fuse_mode,
-     int use_q8,
-     int timeout_us,
-     int use_h2,
-     int h2_slots,
-     int cluster,
-     float softmax_scale,
-     float q_scale,
-     float k_scale,
-     float v_scale,
-     float eps,
-     hipStream_t stream),
-    (Q, K, V, context_lens, kv_indptr, kv_indices, work_indptr, work_info, split_o, split_lse,
-     reduce_indptr, reduce_partial_map, request_table, counters, records, out, sinks, status, gate,
-     q_len, kv_heads, window_left, ring_slots, q8_slots, pipe, fuse_mode, use_q8,
-     timeout_us, use_h2, h2_slots, cluster, softmax_scale, q_scale, k_scale, v_scale, eps, stream))
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_asm,
+                               (aiter_tensor_t * Q,
+                                aiter_tensor_t* K,
+                                aiter_tensor_t* V,
+                                aiter_tensor_t* context_lens,
+                                aiter_tensor_t* kv_indptr,
+                                aiter_tensor_t* kv_indices,
+                                aiter_tensor_t* work_indptr,
+                                aiter_tensor_t* work_info,
+                                aiter_tensor_t* split_o,
+                                aiter_tensor_t* split_lse,
+                                aiter_tensor_t* reduce_indptr,
+                                aiter_tensor_t* reduce_partial_map,
+                                aiter_tensor_t* request_table,
+                                aiter_tensor_t* counters,
+                                aiter_tensor_t* records,
+                                aiter_tensor_t* out,
+                                aiter_tensor_t* sinks,
+                                aiter_tensor_t* status,
+                                aiter_tensor_t* gate,
+                                int64_t q_len,
+                                int64_t kv_heads,
+                                int64_t window_left,
+                                int64_t ring_slots,
+                                int64_t q8_slots,
+                                int64_t pipe,
+                                int64_t fuse_mode,
+                                int64_t use_q8,
+                                int64_t timeout_us,
+                                int64_t use_h2,
+                                int64_t h2_slots,
+                                int64_t cluster,
+                                float softmax_scale,
+                                float q_scale,
+                                float k_scale,
+                                float v_scale,
+                                float eps,
+                                hipStream_t stream),
+                               (Q,
+                                K,
+                                V,
+                                context_lens,
+                                kv_indptr,
+                                kv_indices,
+                                work_indptr,
+                                work_info,
+                                split_o,
+                                split_lse,
+                                reduce_indptr,
+                                reduce_partial_map,
+                                request_table,
+                                counters,
+                                records,
+                                out,
+                                sinks,
+                                status,
+                                gate,
+                                q_len,
+                                kv_heads,
+                                window_left,
+                                ring_slots,
+                                q8_slots,
+                                pipe,
+                                fuse_mode,
+                                use_q8,
+                                timeout_us,
+                                use_h2,
+                                h2_slots,
+                                cluster,
+                                softmax_scale,
+                                q_scale,
+                                k_scale,
+                                v_scale,
+                                eps,
+                                stream))
 {
     constexpr const char* fn = "pa_decode_bf16_hm_asm";
     AITER_CHECK(Q && K && V && out, fn, ": Q/K/V/out must be non-null");

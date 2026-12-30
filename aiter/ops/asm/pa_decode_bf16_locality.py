@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Setup-time page placement for head-major FP8 KV caches on gfx1250."""
+"""Page placement and GPU routing records for gfx1250 head-major FP8 caches."""
 
 from importlib.util import find_spec
 
@@ -9,17 +9,39 @@ import numpy as np
 import torch
 
 from aiter import dtypes
+from aiter.jit.core import compile_ops
 from aiter.jit.utils.chip_info import (
     get_asic_revision_device,
     get_gfx_runtime_for_device,
 )
 
-from ..attention import _PA_HM_HEAD_BYTES
+from .. import attention as pa
 
 _KV_HEADS = 4
-_KV_PAGE_BYTES = 2 * _KV_HEADS * _PA_HM_HEAD_BYTES
+_KV_PAGE_BYTES = 2 * _KV_HEADS * pa._PA_HM_HEAD_BYTES
 _MIN_POOL_PAGES = 1024
 _UNKNOWN = 2
+_WORKERS = 256
+_READERS_PER_WORKER = 2
+_POLICIES = {"fixed": 0, "local": 1, "auto": 2}  # pa_q1::Policy
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_routed_records",
+    ffi_type="ctypes",
+)
+def _pa_hm_local_records(
+    base: torch.Tensor,
+    indices: torch.Tensor,
+    colors: torch.Tensor,
+    scores: torch.Tensor,
+    records: torch.Tensor,
+    table: torch.Tensor | None,
+    selected: torch.Tensor,
+    max_batch: int,
+    policy: int,
+) -> None: ...
 
 
 def _page_homes_unavailable() -> str | None:
@@ -47,7 +69,7 @@ def _page_colors(
     from ..flydsl.iod_loc1 import granule_bit
 
     first = offset + np.arange(num_pages, dtype=np.int64) * _KV_PAGE_BYTES
-    last = first + _KV_PAGE_BYTES - _PA_HM_HEAD_BYTES
+    last = first + _KV_PAGE_BYTES - pa._PA_HM_HEAD_BYTES
     covered = (first >= 0) & ((last >> 21) < len(phase))
 
     def home(address):
@@ -72,7 +94,7 @@ def _pool_colors(cache: torch.Tensor) -> np.ndarray:
     # Only probe regions whose first 256 KiB are wholly within this view.
     start = cache.data_ptr()
     base = -(-start // PAGE) * PAGE
-    window = NGRAN * _PA_HM_HEAD_BYTES
+    window = NGRAN * pa._PA_HM_HEAD_BYTES
     count = (start + cache.nbytes - base - window) // PAGE + 1
     result = probe_pages(
         base, np.arange(count, dtype=np.int32), cache.device, return_validity=True
@@ -113,7 +135,7 @@ class PaDecodeBf16PageHomes:
             raise ValueError(f"page homes: {reason}")
         self.device = torch.device("cuda", torch.cuda.current_device())
         shape = caches[0].shape
-        if shape[1:] != (2, _KV_HEADS, _PA_HM_HEAD_BYTES):
+        if shape[1:] != (2, _KV_HEADS, pa._PA_HM_HEAD_BYTES):
             raise ValueError("page homes: expected [P, 2, 4, 16384] layer pools")
         self.num_pages = shape[0]
         if self.num_pages < _MIN_POOL_PAGES:
@@ -124,7 +146,7 @@ class PaDecodeBf16PageHomes:
                 raise ValueError("page homes: expected pools on the current device")
             if cache.dtype != dtypes.fp8 or cache.shape != shape:
                 raise ValueError("page homes: expected equal-sized FP8 pools")
-            if not cache.is_contiguous() or cache.data_ptr() % _PA_HM_HEAD_BYTES:
+            if not cache.is_contiguous() or cache.data_ptr() % pa._PA_HM_HEAD_BYTES:
                 raise ValueError("page homes: expected contiguous 16 KiB-aligned pools")
             if cache.data_ptr() in seen:
                 raise ValueError("page homes: duplicate layer pool")
@@ -153,3 +175,128 @@ class PaDecodeBf16PageHomes:
         for colors in reversed(self.colors.unbind()):
             free = free[colors[free.long()].argsort(stable=True)]
         return free
+
+    def _routing_plan(
+        self,
+        kv_indices: torch.Tensor,
+        max_batch: int,
+        *,
+        row_stride: int | None = None,
+        policy: str = "auto",
+    ) -> pa.PaDecodeBf16Metadata:
+        """Allocate the base GPU schedule and its per-layer routing workspace.
+
+        A contiguous 2-D table has one row per request. Its width in pages
+        determines row_stride; an explicit value must match. A 1-D table is
+        packed by default (row_stride=0). Pass a positive row_stride for a
+        flattened fixed-width table.
+
+        Auto selects head pairs per layer with >=4 scheduled requests and
+        >=95% matching 64-token chunks (unknowns count as misses), otherwise
+        the four-head loop. Local and fixed force head pairs, with or
+        without the majority vote. update_pa_decode_bf16_metadata_ builds
+        the records for all layers on the schedule's stream.
+        """
+        if torch.cuda.current_device() != self.device.index:
+            raise ValueError("local Q1: allocate metadata on the surveyed device")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("local Q1: allocate metadata before graph capture")
+        if len(self.colors) > 65535:
+            raise ValueError("local Q1: at most 65535 layers fit in grid.y")
+        if policy not in _POLICIES:
+            raise ValueError(f"local Q1: unknown routing policy {policy!r}")
+        if not 1 <= max_batch <= pa._PA_HM_GPU_MAX:
+            raise ValueError(f"local Q1: max_batch must be in [1, {pa._PA_HM_GPU_MAX}]")
+        if kv_indices.ndim == 2:
+            width = kv_indices.size(1)
+            if row_stride is not None and row_stride != width:
+                raise ValueError(
+                    f"local Q1: row_stride {row_stride} must match the 2-D page table width {width}"
+                )
+            row_stride = width
+        elif kv_indices.ndim == 1:
+            if row_stride is None:
+                row_stride = 0
+        else:
+            raise ValueError("local Q1: expected a 1-D or 2-D page table")
+        meta = pa.get_pa_decode_bf16_metadata(
+            None,
+            1,
+            _KV_HEADS,
+            num_workers=_WORKERS,
+            cluster=pa._PA_HM_CLUSTER,
+            device=self.device,
+            max_batch=max_batch,
+            row_stride=row_stride,
+            counters=torch.zeros(
+                max_batch * (pa._PA_HM_COUNTER_BYTES // 4),
+                device=self.device,
+                dtype=torch.int32,
+            ),
+        )
+        meta._locality = _PaHmLocality(self, meta, kv_indices, policy)
+        return meta
+
+
+class _PaHmLocality:
+    """Per-schedule scratch and storage bindings shared by all surveyed layers."""
+
+    def __init__(
+        self,
+        homes: PaDecodeBf16PageHomes,
+        meta: pa.PaDecodeBf16Metadata,
+        indices: torch.Tensor,
+        policy: str,
+    ):
+        self.homes = homes
+        self.indices = indices
+        self.identity = (indices.data_ptr(), indices.shape)
+        self.row_stride = meta.row_stride
+        self.policy = _POLICIES[policy]
+        self.is_auto = policy == "auto"
+        self.layers = len(homes.colors)
+        self.validate(meta)
+        self.scores = indices.new_empty((self.layers, _WORKERS, 4))
+        self.records = indices.new_empty(
+            (self.layers, _READERS_PER_WORKER * _WORKERS, meta.records.size(1))
+        )
+        self.selected = indices.new_zeros((self.layers,))
+        self.paired_table = (
+            None if self.is_auto else torch.empty_like(meta.request_table)
+        )
+
+    def validate(self, meta: pa.PaDecodeBf16Metadata) -> None:
+        idx = self.indices
+        if (
+            idx.device != self.homes.device
+            or idx.dtype != torch.int32
+            or not idx.is_contiguous()
+            or not 0 < idx.numel() < 2**31
+            or (idx.data_ptr(), idx.shape) != self.identity
+            or meta.row_stride != self.row_stride
+            or torch.cuda.current_device() != self.homes.device.index
+            or self.homes.colors.shape != (self.layers, self.homes.num_pages)
+        ):
+            raise ValueError("local Q1: expected the original int32 device page table")
+        if (
+            meta.generator != "gpu"
+            or meta.q_len != 1
+            or meta.kv_heads != _KV_HEADS
+            or meta.num_workers != _WORKERS
+            or meta.window_left != -1
+            or meta.records is None
+        ):
+            raise ValueError("local Q1: incompatible full decode metadata")
+
+    def update(self, meta: pa.PaDecodeBf16Metadata) -> None:
+        _pa_hm_local_records(
+            meta._buffer,
+            self.indices,
+            self.homes.colors,
+            self.scores,
+            self.records,
+            self.paired_table,
+            self.selected,
+            meta.max_batch,
+            self.policy,
+        )
