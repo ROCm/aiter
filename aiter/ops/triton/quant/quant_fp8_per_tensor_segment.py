@@ -4,7 +4,6 @@
 import torch
 import triton
 
-from aiter.jit.utils.chip_info import get_gfx_runtime_device
 from aiter.ops.triton._triton_kernels.quant.quant_fp8_per_tensor_segment import (
     _segment_fp8_cast_kernel,
     _segment_fp8_scale_kernel,
@@ -25,14 +24,8 @@ _FP8_INF = {torch.float8_e4m3fn: 0x7F, torch.float8_e5m2: 0x7C}
 _MAX_BLOCK_SIZE = 256
 
 
-def _get_config(device: torch.device) -> dict:
-    # The arch of the input's GPU. arch_info.get_arch() is that of the process.
-    cfg_dir = resolve_config_dir(
-        "quant",
-        "FP8-PER-TENSOR-SEGMENT",
-        backend="triton",
-        arch=get_gfx_runtime_device(device.index),
-    )
+def _get_config() -> dict:
+    cfg_dir = resolve_config_dir("quant", "FP8-PER-TENSOR-SEGMENT", backend="triton")
     return load_config_json(f"{cfg_dir}/DEFAULT.json")
 
 
@@ -114,7 +107,7 @@ def quant_fp8_per_tensor_segment_m(
     M, K = x.shape
     segments = seg_indptr.numel() - 1
     _LOGGER.info("QUANT_FP8_PER_TENSOR_SEGMENT_M: x=%s segments=%d", (M, K), segments)
-    config = _get_config(x.device)
+    config = _get_config()
 
     # Each segment adds at most one tile that is not full.
     max_tiles = triton.cdiv(M, block_size) + segments

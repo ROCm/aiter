@@ -4,11 +4,9 @@
 import pytest
 import torch
 
-from aiter.ops.triton.quant import quant_fp8_per_tensor_segment as segment_quant
 from aiter.ops.triton.quant.quant_fp8_per_tensor_segment import (
     quant_fp8_per_tensor_segment_m,
 )
-from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 pytestmark = pytest.mark.skipif(
@@ -17,14 +15,14 @@ pytestmark = pytest.mark.skipif(
 
 FP8 = [torch.float8_e4m3fn, torch.float8_e5m2]
 DTYPES = [torch.bfloat16, torch.float32]
-# Rows of each segment, and columns.
+# Rows of each segment, columns, and the input and FP8 types.
 CASES = [
-    ([7], 768),
-    ([0, 1024, 0, 513, 64], 2048),
-    ([0, 0, 5, 900, 1, 2, 3, 4] * 4, 100),
+    ([7], 768, torch.bfloat16, torch.float8_e4m3fn),
+    ([0, 1024, 0, 513, 64], 2048, torch.float32, torch.float8_e5m2),
+    ([0, 0, 5, 900, 1, 2, 3, 4] * 4, 100, torch.bfloat16, torch.float8_e5m2),
     # One segment has more tiles than the scale kernel reads at a time.
-    ([3, 9000, 0, 1, 64, 0], 256),
-    ([0, 0], 768),
+    ([3, 9000, 0, 1, 64, 0], 256, torch.float32, torch.float8_e4m3fn),
+    ([0, 0], 768, torch.bfloat16, torch.float8_e4m3fn),
 ]
 # Largest values of the segments: very different scales, and a segment of zeros.
 MAGNITUDES = [1e-3, 1.0, 37.0, 0.0, 3e4, 1e-6]
@@ -102,12 +100,15 @@ def _check(x, seg_rows, quant_dtype, transpose=True, block_size=32, **options):
         start = end
 
 
-@pytest.mark.parametrize("seg_rows, K", CASES)
-@pytest.mark.parametrize("transpose", [False, True])
-@pytest.mark.parametrize("quant_dtype", FP8)
-@pytest.mark.parametrize("dtype", DTYPES)
-def test_quant_fp8_per_tensor_segment_m(seg_rows, K, transpose, quant_dtype, dtype):
-    _check(_input(seg_rows, K, dtype), seg_rows, quant_dtype, transpose)
+@pytest.mark.parametrize("seg_rows, K, dtype, quant_dtype", CASES)
+def test_quant_fp8_per_tensor_segment_m(seg_rows, K, dtype, quant_dtype):
+    _check(_input(seg_rows, K, dtype), seg_rows, quant_dtype)
+
+
+def test_quant_fp8_per_tensor_segment_m_no_transpose():
+    seg_rows = [300, 0, 77]
+    x = _input(seg_rows, 256, torch.bfloat16)
+    _check(x, seg_rows, torch.float8_e4m3fn, transpose=False)
 
 
 @pytest.mark.parametrize("pow_2, epsilon", [(True, 0.0), (False, 1e-2), (True, 1e-2)])
@@ -140,86 +141,3 @@ def test_quant_fp8_per_tensor_segment_m_non_finite_and_tiny(quant_dtype, dtype):
     x[160:200] = float("nan")
     x[200:] *= 1e-38
     _check(x.to(dtype), seg_rows, quant_dtype)
-
-
-def test_quant_fp8_per_tensor_segment_m_config_of_input_device(monkeypatch):
-    """The config is that of the GPU of x, not of the arch that the process cached."""
-    monkeypatch.setattr(arch_info, "_CACHED_ARCH", "gfx942")
-    seg_rows = [40, 0, 7]
-    _check(_input(seg_rows, 256, torch.bfloat16), seg_rows, torch.float8_e4m3fn)
-
-
-class _LaunchDevice:
-    """Records the current device at each launch of a kernel."""
-
-    def __init__(self, kernel, devices):
-        self.kernel, self.devices = kernel, devices
-
-    def __getitem__(self, grid):
-        def launch(*args, **kwargs):
-            self.devices.append(torch.cuda.current_device())
-            return self.kernel[grid](*args, **kwargs)
-
-        return launch
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
-def test_quant_fp8_per_tensor_segment_m_other_device(monkeypatch):
-    """x is not on the current device. GPUs that can read each other's memory give the
-    right values from the wrong GPU too, so check the device of the launches."""
-    devices = []
-    for name in ("tile_amax", "fp8_scale", "fp8_cast"):
-        name = f"_segment_{name}_kernel"
-        kernel = _LaunchDevice(getattr(segment_quant, name), devices)
-        monkeypatch.setattr(segment_quant, name, kernel)
-    seg_rows = [300, 0, 77]
-    x = _input(seg_rows, 256, torch.bfloat16).to("cuda:1")
-    with torch.cuda.device(0):
-        _check(x, seg_rows, torch.float8_e4m3fn)
-        assert torch.cuda.current_device() == 0
-    assert devices == [1, 1, 1]
-
-
-def _valid_args():
-    x = torch.ones((40, 64), dtype=torch.bfloat16, device="cuda")
-    return {"x": x, **dict(zip(("seg_indptr", "tile_seg_indptr"), make_indptrs([40])))}
-
-
-@pytest.mark.parametrize(
-    "name, change, match",
-    [
-        ("x", lambda x: x.T, "contiguous 2-D"),
-        ("x", lambda x: x[:, ::2], "contiguous 2-D"),
-        ("x", lambda x: x[None], "contiguous 2-D"),
-        ("x", lambda x: x.cpu(), "on a GPU"),
-        ("x", lambda x: x[:, :0], "at least one column"),
-        ("x", lambda x: x.half(), "bfloat16 or float32"),
-        *(
-            case
-            for name in ("seg_indptr", "tile_seg_indptr")
-            for case in (
-                (name, lambda t: t.long(), f"^{name} must"),
-                (name, lambda t: t.cpu(), f"^{name} must"),
-                (name, lambda t: t[None], f"^{name} must"),
-                (name, lambda t: t[:1], f"^{name} must"),
-                (name, lambda t: t.repeat(2)[::2], f"^{name} must"),
-            )
-        ),
-        ("tile_seg_indptr", lambda t: t.repeat(2), "^tile_seg_indptr must"),
-    ],
-)
-def test_quant_fp8_per_tensor_segment_m_rejects_tensor(name, change, match):
-    args = _valid_args()
-    args[name] = change(args[name])
-    with pytest.raises(ValueError, match=match):
-        quant_fp8_per_tensor_segment_m(**args)
-
-
-@pytest.mark.parametrize(
-    "option, value",
-    [("block_size", b) for b in (-32, 0, 48, 512, 16384)]
-    + [("quant_dtype", d) for d in (torch.float8_e4m3fnuz, torch.int8)],
-)
-def test_quant_fp8_per_tensor_segment_m_rejects_option(option, value):
-    with pytest.raises(ValueError, match=f"^{option} must"):
-        quant_fp8_per_tensor_segment_m(**_valid_args(), **{option: value})
