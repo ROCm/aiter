@@ -255,6 +255,73 @@ def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
     assert gpu_differential.run_case("a4w4", case) is None
 
 
+@pytest.fixture
+def gfx950_moe():
+    import torch
+    from moe_dispatch import gpu_differential
+
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+    if (
+        not torch.cuda.is_available()
+        or get_gfx_runtime() != "gfx950"
+        or get_cu_num() != 256
+    ):
+        pytest.skip("requires gfx950 with 256 CUs")
+    return gpu_differential
+
+
+def test_gptoss_swiglu_bias(gfx950_moe, monkeypatch):
+    monkeypatch.setattr(gfx950_moe, "_REFERENCE_WEIGHTS", {})
+    # Exercise the reference's SwiGLU clamp as well as both expert biases.
+    options = {"bias": True, "reference": True, "scale": 4.0}
+    case = (1, 3072, 512, 128, 4, "Swiglu", False, "bf16", False, "fp4", options)
+    assert gfx950_moe.run_case("a16w4", case) is None
+
+
+def test_gptoss_swiglu_bias_on_noncurrent_device(gfx950_moe):
+    import torch
+
+    from aiter.fused_moe import fused_moe
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    case = (1, 3072, 512, 128, 4, "Swiglu", False, "bf16", False, "fp4", {"bias": True})
+    call = gfx950_moe._make_call("a16w4", case)
+    # One contributing route makes the atomic sum independent of arrival order.
+    call["topk_weight"][:, 1:] = 0
+    other = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+    with torch.cuda.device(other):
+        out = fused_moe(**call).clone()
+        assert torch.cuda.current_device() == other
+    assert torch.equal(out, fused_moe(**call))
+
+
+@pytest.mark.parametrize(
+    "path, shape, options",
+    [
+        ("a4w4", (2, 7168, 2048, 32, 8), {}),
+        # Above the size the sort zeroes, the row check clears the slots.
+        ("a4w4", (64, 7168, 2048, 32, 8), {}),
+        ("a8w4", (8, 7168, 384, 384, 6), {"q_a": "fp8", "interleave": True}),
+    ],
+)
+def test_fp4_reduction_ignores_unwritten_slots(
+    gfx950_moe, path: str, shape: tuple, options: dict
+) -> None:
+    import torch
+
+    from aiter.fused_moe import fused_moe
+
+    case = (*shape, "Silu", False, "bf16", False, "fp4", options)
+    call = gfx950_moe._make_call(path, case)
+    # Fill the slots before sorting coalesces the repeated IDs of a padding row.
+    assert torch.count_nonzero(fused_moe(**call)) > 0
+    call["topk_ids"].zero_()
+    call["topk_weight"].zero_()
+    assert torch.count_nonzero(fused_moe(**call)) == 0
+
+
 _ZERO_TOKEN_CASES = {
     "two-stage": ("a16w16", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False)),
     "mxfp4": ("a4w4", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4")),

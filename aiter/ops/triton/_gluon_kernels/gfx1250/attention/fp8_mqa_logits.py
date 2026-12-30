@@ -8,10 +8,13 @@ from triton.language.core import _aggregate as aggregate
 from aiter.ops.triton._gluon_kernels.gfx950.attention.fp8_mqa_logits import (
     _weighted_sum_fma_fold,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.common_utils import strip_annotate
 
 _MAX_PROPAGATE_NAN_ALL = gl.constexpr(PropagateNan.ALL)
+# gfx1250-strict has no plain 16x16x128 fp8 WMMA.
+_IS_GFX1250_STRICT = gl.constexpr(arch_info.get_arch() == "gfx1250-strict")
 
 
 @gluon.jit
@@ -182,7 +185,17 @@ def _mqa_dot(
         dtype=gl.float32,
         layout=layout,
     )
-    return gl.amd.gfx1250.wmma(mfma_q, mfma_k, acc)
+    # HEAD_SIZE > 64 selects the 16x16x128 layout; on gfx1250-strict use the
+    # scaled WMMA with unit scales, which computes the same product.
+    if _IS_GFX1250_STRICT and mfma_q.shape[1] > 64:
+        gl.static_assert(mfma_q.dtype == gl.float8e4nv)
+        gl.static_assert(mfma_k.dtype == gl.float8e4nv)
+        acc = gl.amd.gfx1250.wmma_scaled(
+            mfma_q, None, "e4m3", mfma_k, None, "e4m3", acc
+        )
+    else:
+        acc = gl.amd.gfx1250.wmma(mfma_q, mfma_k, acc)
+    return acc
 
 
 @gluon.jit
