@@ -52,6 +52,9 @@ from aiter.ops.triton.quant.quant_fp8_blockwise import (
     quant_fp8_blockwise_segment_m,
     requant_fp8_row_to_col,
 )
+from aiter.ops.triton.quant.quant_fp8_per_tensor_segment import (
+    quant_fp8_per_tensor_segment_m,
+)
 from aiter.ops.triton.quant.quant_mxfp8 import (
     convert_from_mxfp8,
     convert_to_mxfp8,
@@ -100,6 +103,7 @@ __all__ = [
     "quant_fp8_blockwise_for_act_grad",
     "quant_fp8_blockwise_for_weight",
     "quant_fp8_blockwise_segment_m",
+    "quant_fp8_per_tensor_segment_m",
     "requant_fp8_row_to_col",
     # quant.py exports
     "static_per_tensor_quant_fp8_i8",

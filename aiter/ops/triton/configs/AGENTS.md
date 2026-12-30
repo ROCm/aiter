@@ -107,7 +107,7 @@ configs/gfx1250/96cu/gluon/moe/a8w4/DEFAULT.json
 | `utils/unified_attention_utils.py` | `get_unified_attention_config` (see [Unified attention](#unified-attention)) |
 
 Each function has one home. Do not add re-exports or forwarding wrappers.
-Attention and GMM kernels read their `DEFAULT.json` with
+Attention, GMM and Triton quant kernels read their `DEFAULT.json` with
 `resolve_config_dir()` and `load_config_json()` directly. A GMM variant can
 have a `"dispatch"` list of rules
 (`{"config", "min_K", "min_N", "min_avg_rows_per_group"}`). The first rule
