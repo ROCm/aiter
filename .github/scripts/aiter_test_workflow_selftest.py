@@ -72,12 +72,15 @@ def assert_wheel_build_cache_and_deps_wiring(text: str) -> None:
         "if [ -f .aiter-build-deps-ready ]; then",
         '-e AITER_CI_SKIP_BUILD_DEPS="${skip_build_deps}"',
         "chmod -R a+rwX /root/.cache/pip",
+        "AITER_SCCACHE_CONFIG_ONLY=1 . .github/scripts/aiter_sccache_env.sh",
     ]
     missing = [needle for needle in required if needle not in build_job]
     if missing:
         raise AssertionError(
             "build_aiter_wheels is missing cache/deps wiring: " + ", ".join(missing)
         )
+    if "-e AITER_USE_SCCACHE=0" in build_job:
+        raise AssertionError("Record build inputs must not force sccache off")
 
     script = WHEEL_BUILD.read_text(encoding="utf-8")
     script_required = [

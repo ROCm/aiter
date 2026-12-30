@@ -30,6 +30,14 @@ if [ "${AITER_CI_SKIP_BUILD_DEPS:-0}" = 1 ]; then
 else
   bash .github/scripts/aiter_wheel_build_deps.sh
 fi
+if [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
+  # shellcheck source=.github/scripts/aiter_sccache_env.sh
+  . .github/scripts/aiter_sccache_env.sh
+  if [ "${AITER_USE_SCCACHE:-0}" = 1 ]; then
+    HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} -DAITER_HIPCC_COMPILE_FLAGS_APPEND_SELFTEST=1" \
+      python3 .github/scripts/aiter_hipcc_driver_selftest.py
+  fi
+fi
 if [ -n "${AITER_CI_IMAGE_ID:-}" ]; then
   python3 .github/scripts/aiter_build_env.py \
     --image "${AITER_CI_IMAGE}" --image-id "${AITER_CI_IMAGE_ID}" \
@@ -54,6 +62,18 @@ set +e
 python setup.py bdist_wheel 2>&1 | tee .aiter-prebuild.log
 build_status=${PIPESTATUS[0]}
 set -e
+if [ "${AITER_USE_SCCACHE:-0}" = 1 ] && [ -n "${SCCACHE:-}" ]; then
+  {
+    echo
+    echo "=== sccache stats ==="
+    "${SCCACHE}" --show-stats || true
+  } | tee .aiter-sccache-stats.txt | tee -a .aiter-prebuild.log
+  "${SCCACHE}" --stop-server >/dev/null 2>&1 || true
+  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+    chown -R "${HOST_UID}:${HOST_GID}" "${AITER_SCCACHE_ROOT}" || true
+  fi
+  chmod -R a+rX "${AITER_SCCACHE_ROOT}" || true
+fi
 prebuild_end=$(date +%s)
 {
   echo "BUILD_STATUS=${build_status}"
