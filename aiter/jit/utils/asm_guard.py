@@ -3,7 +3,7 @@
 import logging
 import os
 
-from .chip_info import get_asic_revision, get_gfx_runtime
+from .chip_info import _hip_visible_gpus, get_asic_revision, get_gfx_runtime
 
 logger = logging.getLogger("aiter")
 
@@ -13,6 +13,12 @@ _A0_ALLOWLIST: frozenset[str] = frozenset()
 def _probe_gfx1250_arch() -> str | None:
     # Arch undeterminable -> don't block; the C++ gate is authoritative for A0.
     try:
+        # Any strict device decides, not only device 0, whose arch
+        # get_gfx_runtime() names: the answer holds for every device of the
+        # process. is_gfx1250_asm_supported() in csrc/include/aiter_hip_common.h
+        # scans them all as well.
+        if any(gfx == "gfx1250-strict" for gfx, _ in _hip_visible_gpus()):
+            return "gfx1250-strict"
         arch = get_gfx_runtime()
         return arch if arch in ("gfx1250", "gfx1250-strict") else None
     except Exception:  # noqa: BLE001
@@ -53,14 +59,14 @@ _ASM_SUPPORTED = os.environ.get("AITER_GFX1250_A0_ALLOW_ASM") == "1" or not _IS_
 def is_gfx1250_a0() -> bool:
     """True on gfx1250-strict/A0, with or without AITER_GFX1250_A0_ALLOW_ASM.
 
-    For what an A0 has not run for another reason than the asm. An unreadable
-    gfx1250 stepping counts as A0.
+    For what an A0 has not run for another reason than the asm. One A0 is enough
+    on a node with both steppings, and an unreadable gfx1250 stepping counts as A0.
     """
     return _IS_A0
 
 
 def is_gfx1250_asm_supported() -> bool:
-    """False on gfx1250-strict/A0 (shipped asm is B0+ only); True otherwise.
+    """False if a gfx1250-strict/A0 is visible (shipped asm is B0+ only), else True.
 
     Frameworks can call this at startup to select a backend before the hard gate.
     """
@@ -68,10 +74,10 @@ def is_gfx1250_asm_supported() -> bool:
 
 
 def require_gfx1250_asm(op_name: str) -> None:
-    """Raise on gfx1250-strict/A0; no-op on gfx1250 B0+ and other targets."""
+    """Raise if a gfx1250-strict/A0 is visible; no-op with B0+ or other targets only."""
     if _ASM_SUPPORTED or op_name in _A0_ALLOWLIST:
         return
     raise RuntimeError(
         f"{op_name} asm is only supported on gfx1250 B0+ "
-        "(current device is MI450 A0: gfx1250-strict, or gfx1250 asicRevision 0)."
+        "(a visible device is an MI450 A0: gfx1250-strict, or gfx1250 asicRevision 0)."
     )

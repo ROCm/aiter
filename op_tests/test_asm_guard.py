@@ -53,9 +53,8 @@ def test_stepping_is_plausible(detected):
 
 def test_gate_follows_detected_stepping(detected):
     arch, rev = detected
-    expected = arch not in ("gfx1250", "gfx1250-strict") or (
-        arch == "gfx1250" and rev >= 1
-    )
+    visible = {arch}.union(name for name, _ in chip_info._hip_visible_gpus())
+    expected = "gfx1250-strict" not in visible and (arch != "gfx1250" or rev >= 1)
     assert asm_guard.is_gfx1250_asm_supported() is expected
 
 
@@ -71,13 +70,28 @@ def test_strict_target_is_always_rejected(monkeypatch):
 
 @pytest.mark.parametrize("allowed", [False, True])
 @pytest.mark.parametrize(
-    "arch,rev,is_a0",
-    [("gfx1250-strict", 0, True), ("gfx1250", 0, True), ("gfx1250", 1, False)],
+    "agents,is_a0",
+    [
+        ([("gfx1250-strict", 0)], True),
+        ([("gfx1250", 0)], True),
+        ([("gfx1250", 1)], False),
+        # Both steppings in one node, a B0 as device 0.
+        ([("gfx1250", 1), ("gfx1250-strict", 0)], True),
+        ([("gfx1250", 1), ("gfx1250", 0)], True),
+    ],
 )
-def test_a0_opt_in_opens_the_asm_gate_only(monkeypatch, arch, rev, is_a0, allowed):
-    # Both answers are fixed at import: load the module again under this stepping.
-    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
-    monkeypatch.setattr(chip_info, "get_asic_revision", lambda: rev)
+def test_a0_opt_in_opens_the_asm_gate_only(monkeypatch, agents, is_a0, allowed):
+    # Both answers are fixed at import: load the module again on such a node.
+    monkeypatch.setattr(
+        chip_info, "_hip_visible_gpus", lambda: [(name, 256) for name, _ in agents]
+    )
+    for tool in ("_rocminfo_gpu_agents", "_hipinfo_gpu_agents"):
+        monkeypatch.setattr(chip_info, tool, lambda: agents)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: agents[0][0])
+    # Without its cache, which holds the stepping of this machine.
+    monkeypatch.setattr(
+        chip_info, "get_asic_revision", chip_info.get_asic_revision.__wrapped__
+    )
     monkeypatch.setenv("AITER_GFX1250_A0_ALLOW_ASM", str(int(allowed)))
     spec = importlib.util.spec_from_file_location(
         f"{asm_guard.__name__}_again", asm_guard.__file__
@@ -86,6 +100,11 @@ def test_a0_opt_in_opens_the_asm_gate_only(monkeypatch, arch, rev, is_a0, allowe
     spec.loader.exec_module(guard)
     assert guard.is_gfx1250_a0() is is_a0
     assert guard.is_gfx1250_asm_supported() is (allowed or not is_a0)
+    if allowed or not is_a0:
+        guard.require_gfx1250_asm("some_asm_op")
+    else:
+        with pytest.raises(RuntimeError, match="a visible device is an MI450 A0"):
+            guard.require_gfx1250_asm("some_asm_op")
 
 
 def test_aot_replay_of_gfx1250_fails_closed_without_a_device(monkeypatch):

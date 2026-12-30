@@ -10,7 +10,7 @@ from flydsl.runtime.device import get_rocm_arch
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from .kernels.mla_gfx1250.mla_common import query_is_tiled, wave_layout
-from .kernels.tensor_shim import _run_compiled, ptr_arg
+from .kernels.tensor_shim import _run_compiled, on_device, ptr_arg
 
 __all__ = [
     "flydsl_mla_decode_reduce",
@@ -32,25 +32,40 @@ def _require_runtime(condition, message):
         raise RuntimeError(message)
 
 
+# These two run for every tensor of every launch, so only a mismatch builds a text.
+def _require_device(name, tensor, device):
+    """Refuse a tensor off ``device``: the kernel gets its bare address."""
+    if tensor.device != device:
+        raise ValueError(f"{name}: expected a tensor on {device}, got {tensor.device}")
+
+
 def _require_layout(name, tensor, dtype, shape=None, device=None):
     """Check the dtype, shape and contiguity a kernel argument must satisfy.
 
     ``shape`` entries may be ``None`` to leave a dimension free. ``device``, where
-    given, is the device the tensor must be on: the kernel gets its bare address.
+    given, is the device the tensor must be on.
     """
-    _require(tensor.dtype == dtype, f"{name}: expected {dtype}, got {tensor.dtype}")
+    if tensor.dtype != dtype:
+        raise ValueError(f"{name}: expected {dtype}, got {tensor.dtype}")
     if shape is not None:
         actual = tuple(tensor.shape)
         ok = len(actual) == len(shape) and all(
             want is None or got == want for got, want in zip(actual, shape)
         )
-        _require(ok, f"{name}: expected shape {list(shape)}, got {list(actual)}")
-    _require(tensor.is_contiguous(), f"{name}: expected a contiguous tensor")
+        if not ok:
+            raise ValueError(
+                f"{name}: expected shape {list(shape)}, got {list(actual)}"
+            )
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name}: expected a contiguous tensor")
     if device is not None:
-        _require(
-            tensor.device == device,
-            f"{name}: expected a tensor on {device}, got {tensor.device}",
-        )
+        _require_device(name, tensor, device)
+
+
+def _run_on(device, exe, *args, **kwargs):
+    """``_run_compiled`` on ``device``: a launch goes to the current GPU."""
+    with on_device(device):
+        _run_compiled(exe, *args, **kwargs)
 
 
 @functools.cache
@@ -107,10 +122,10 @@ def _validate_pagesize1_inputs(
     require("work_info", work_info, torch.int32, (None, 8))
     if qkv_dtype == torch.float8_e4m3fn:
         for name, scale in (("q_scale", q_scale), ("kv_scale", kv_scale)):
-            _require(
-                scale is not None and scale.device == q.device,
-                f"{name}: expected a float32 scalar tensor on {q.device}",
-            )
+            if scale is None or scale.device != q.device:
+                raise ValueError(
+                    f"{name}: expected a float32 scalar tensor on {q.device}"
+                )
     # Only the work items the planner left un-split write here; the ones it did
     # split are the reduce's job. None means the caller wants no LSE at all.
     if final_lse is not None:
@@ -203,10 +218,11 @@ def _run_pagesize1(
     # last row, which the kernel reads from qo_indptr.
     tiled_causal = causal and tiled_query
     if tiled_causal and not cp_round_robin:
-        _require(
-            qo_indptr is not None,
-            f"causal {num_q_heads}-head decode at max_seqlen_q={max_seqlen_q} needs qo_indptr",
-        )
+        if qo_indptr is None:
+            raise ValueError(
+                f"causal {num_q_heads}-head decode at max_seqlen_q={max_seqlen_q} "
+                "needs qo_indptr"
+            )
         _require_layout("qo_indptr", qo_indptr, torch.int32, (None,), q.device)
     if stream is None:
         stream = torch.cuda.current_stream(q.device)
@@ -253,7 +269,8 @@ def _run_pagesize1(
         cp_world_size if cp_round_robin else 1,
         cp_rank if cp_round_robin else 0,
     )
-    _run_compiled(
+    _run_on(
+        q.device,
         launch,
         *buffers,
         num_q_heads,
@@ -401,7 +418,8 @@ def _validate_pagesize64_inputs(
 
     batch = q.size(0)
     fp8 = torch.float8_e4m3fn
-    _require_layout("kv_buffer", kv_buffer, fp8, (None, 64 * 576))
+    require = functools.partial(_require_layout, device=q.device)
+    require("kv_buffer", kv_buffer, fp8, (None, 64 * 576))
     for name, tensor, shape in (
         ("kv_indptr", kv_indptr, (batch + 1,)),
         ("kv_page_indices", kv_page_indices, None),
@@ -412,15 +430,13 @@ def _validate_pagesize64_inputs(
         ("kv_scale", kv_scale, (1,)),
     ):
         dtype = torch.float32 if name.endswith("scale") else torch.int32
-        _require_layout(name, tensor, dtype, shape)
+        require(name, tensor, dtype, shape)
 
     if num_splits == 1:
-        _require_layout("split_data", split_data, torch.bfloat16, (batch, 128, 512))
+        require("split_data", split_data, torch.bfloat16, (batch, 128, 512))
     else:
-        _require_layout(
-            "split_data", split_data, torch.float32, (batch, num_splits, 128, 512)
-        )
-    _require_layout("split_lse", split_lse, torch.float32, (batch, num_splits, 128, 1))
+        require("split_data", split_data, torch.float32, (batch, num_splits, 128, 512))
+    require("split_lse", split_lse, torch.float32, (batch, num_splits, 128, 1))
     return batch
 
 
@@ -464,7 +480,8 @@ def flydsl_mla_pagesize64_fp8_fp8(
     if stream is None:
         stream = torch.cuda.current_stream(q.device)
     output_type = fx.BFloat16 if num_splits == 1 else fx.Float32
-    _run_compiled(
+    _run_on(
+        q.device,
         launch_mla_pagesize64_fp8_fp8,
         ptr_arg(split_data, output_type),
         ptr_arg(split_lse, fx.Float32),
@@ -503,13 +520,20 @@ def flydsl_mla_decode_reduce(
     """
     from .kernels.mla_reduce import compile_mla_decode_reduce
 
+    for name, tensor in (
+        ("split_data", split_data),
+        ("split_lse", split_lse),
+        ("seqused_k", seqused_k),
+    ):
+        _require_device(name, tensor, out.device)
     total_tokens, _, num_heads, v_head_dim = split_data.shape
     out_dtype = "bf16" if out.dtype == torch.bfloat16 else "fp16"
     launch = compile_mla_decode_reduce(H=num_heads, Dv=v_head_dim, out_dtype=out_dtype)
     if stream is None:
         stream = torch.cuda.current_stream(out.device)
     out_type = fx.BFloat16 if out_dtype == "bf16" else fx.Float16
-    _run_compiled(
+    _run_on(
+        out.device,
         launch,
         ptr_arg(split_data, fx.Float32),
         ptr_arg(split_lse, fx.Float32),

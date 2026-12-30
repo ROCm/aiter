@@ -1382,6 +1382,37 @@ def test_ps1_tiled_query_bf16():
     _test_ps1_tiled("bf16")
 
 
+def test_launches_go_to_the_tensors_gpu(monkeypatch):
+    """Every FlyDSL launcher of mla_kernels, called with cuda:0 as the current GPU and
+    all tensors on cuda:1. FlyDSL prints a failed launch and does not raise, so the
+    outputs have to show where the kernel ran."""
+    _require_gfx()
+    _require_gfx1250_b0()
+    if torch.cuda.device_count() < 2:
+        _skip("requires two GPUs")
+
+    import aiter.ops.flydsl.mla_kernels as flydsl_mla
+
+    called = set()
+
+    def from_gpu0(name, launcher):
+        def call(*args, **kwargs):
+            called.add(name)
+            with torch.cuda.device(0):
+                return launcher(*args, **kwargs)
+
+        return call
+
+    for name in flydsl_mla.__all__:
+        launcher = getattr(flydsl_mla, name)
+        monkeypatch.setattr(flydsl_mla, name, from_gpu0(name, launcher))
+    with torch.cuda.device(1):
+        for dtype in DTYPES:
+            _test_ps1(2, 1200, 64, 4, 3, 1, "unit", dtype=dtype)
+        _test_ps64(2, 1200, 2, 3, 1, "unit")
+    assert called == set(flydsl_mla.__all__)
+
+
 def test_ps1_asm_matches_flydsl(
     batch=4,
     ctx_len=2048,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextlib
 import functools
 import inspect
 import itertools
@@ -355,18 +356,35 @@ def test_flydsl_ps1_routes_only_what_its_launcher_takes(monkeypatch, gfx1250_b0)
             wave_layout(n, longest + 1)
 
 
+def _stub_launches(monkeypatch, module):
+    # Lets the FlyDSL launchers of a module take CPU tensors, up to the launch: nothing
+    # runs. Each launch adds its kernel arguments to the list returned. It goes to the
+    # current GPU, so it must be made under on_device() of the tensors.
+    launched, current = [], []
+
+    @contextlib.contextmanager
+    def on_device(device):
+        current.append(device)
+        yield
+        current.pop()
+
+    def run_compiled(*args, **kwargs):
+        assert current == [torch.device("cpu")]
+        launched.append(args)
+
+    monkeypatch.setattr(module, "ptr_arg", lambda tensor, _type: tensor)
+    monkeypatch.setattr(module, "on_device", on_device)
+    monkeypatch.setattr(module, "_run_compiled", run_compiled)
+    return launched
+
+
 def _ps1_launcher(monkeypatch, heads, qlen, bs=2, dtype="bf16"):
-    # A FlyDSL PS1 launcher on CPU tensors, up to the launch: nothing runs. Each call
-    # that gets there adds its kernel arguments to the list returned with it. The
-    # device is spelled out because other test files change the default.
+    # A FlyDSL PS1 launcher on CPU tensors, with the list of its launches. The device
+    # is spelled out because other test files change the default.
     from aiter.ops.flydsl import mla_kernels
 
-    launched = []
+    launched = _stub_launches(monkeypatch, mla_kernels)
     monkeypatch.setattr(mla_kernels, "get_rocm_arch", lambda: "gfx1250")
-    monkeypatch.setattr(mla_kernels, "ptr_arg", lambda tensor, _type: tensor)
-    monkeypatch.setattr(
-        mla_kernels, "_run_compiled", lambda *args, **kwargs: launched.append(args)
-    )
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -438,6 +456,95 @@ def test_flydsl_ps1_refuses_a_tensor_off_the_query_device(
         with pytest.raises(ValueError, match=f"^{name}: expected a .*tensor on cpu"):
             run.func(**{**call, name: call[name].to("meta")})
     assert not launched
+
+
+@pytest.mark.parametrize(
+    "name,count",
+    [("flydsl_mla_pagesize64_fp8_fp8", 10), ("flydsl_mla_decode_reduce", 3)],
+)
+def test_flydsl_ps64_and_reduce_refuse_a_tensor_off_the_device(
+    monkeypatch, name, count
+):
+    # The same for the page 64 kernel, on q's device, and for the reduce, on out's.
+    from aiter.ops.flydsl import mla_kernels
+    from aiter.ops.flydsl.kernels import mla_reduce
+
+    launched = _stub_launches(monkeypatch, mla_kernels)
+    monkeypatch.setattr(mla_reduce, "compile_mla_decode_reduce", lambda **shape: None)
+    zeros = functools.partial(torch.zeros, device="cpu")
+    fp8, i32 = torch.float8_e4m3fn, torch.int32
+    tensors = {
+        "split_data": zeros(2, 3, 128, 512),
+        "split_lse": zeros(2, 3, 128, 1),
+        "q": zeros(2, 128, 576, dtype=fp8),
+        "kv_buffer": zeros(4, 64 * 576, dtype=fp8),
+        "kv_indptr": zeros(3, dtype=i32),
+        "kv_page_indices": zeros(4, dtype=i32),
+        "kv_last_page_lens": zeros(2, dtype=i32),
+        "qo_indptr": zeros(3, dtype=i32),
+        "num_kv_splits_indptr": zeros(3, dtype=i32),
+        "q_scale": zeros(1),
+        "kv_scale": zeros(1),
+        "seqused_k": zeros(2, dtype=i32),
+        "out": zeros(2, 128, 512, dtype=torch.bfloat16),
+    }
+    given = {
+        **tensors,
+        "softmax_scale": 1.0,
+        "num_splits": 3,
+        "num_tokens_per_seq": 1,
+        "stream": object(),
+    }
+    launcher = getattr(mla_kernels, name)
+    call = {
+        k: v for k, v in given.items() if k in inspect.signature(launcher).parameters
+    }
+    launcher(**call)
+    assert launched.pop()
+    names = [k for k in call if k in tensors and k not in ("q", "out")]
+    assert len(names) == count, names
+    for k in names:
+        with pytest.raises(ValueError, match=f"^{k}: expected a tensor on cpu"):
+            launcher(**{**call, k: call[k].to("meta")})
+    assert not launched
+
+
+@pytest.mark.parametrize("splits,launches", [(2, 1), (64, 2)])
+def test_flydsl_reduce_v1_launches_on_the_outputs_device(monkeypatch, splits, launches):
+    # The reduce of gfx942 and gfx950, as one kernel and, with many splits, as two. It
+    # refuses CPU tensors, so its input check is left out.
+    from aiter.ops.flydsl import mla_reduce_kernels as reduce
+
+    launched = _stub_launches(monkeypatch, reduce)
+    zeros = functools.partial(torch.zeros, device="cpu")
+    for name, stub in {
+        "_validate_mla_reduce_inputs": lambda *args: None,
+        "compile_mla_reduce": lambda **shape: None,
+        "compile_mla_reduce_splitk": lambda **shape: (None, None),
+        "_get_splitk_scratch": lambda *args: (zeros(1), zeros(1)),
+    }.items():
+        monkeypatch.setattr(reduce, name, stub)
+    monkeypatch.setattr(reduce.fx, "Stream", lambda stream: stream)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=304),
+    )
+    i32 = torch.int32
+    reduce.flydsl_mla_reduce_v1(
+        zeros(splits, 16, 512),  # partial_output
+        zeros(splits, 16),  # partial_lse
+        torch.tensor([0, splits], dtype=i32, device="cpu"),  # reduce_indptr
+        zeros(1, 2, dtype=i32),  # reduce_final_map
+        zeros(splits, dtype=i32),  # reduce_partial_map
+        1,  # max_seqlen_q
+        zeros(1, 16, 512, dtype=torch.bfloat16),  # final_output
+        zeros(1, 16),  # final_lse
+        num_kv_splits=splits,
+        actual_max_splits=splits,
+        stream=object(),
+    )
+    assert len(launched) == launches
 
 
 @requires_gpu
