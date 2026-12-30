@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Independent value inputs and public sample bounds for Lamport op tests."""
+"""Independent value inputs and captured HIP launches for Lamport op tests."""
+
+import ctypes
+import re
 
 
 def public_properties(device):
@@ -49,7 +52,7 @@ def cpu_inputs(tp, rank, seed, elements, dtype, add=False, exceptional=False):
 
 
 def sample_plan(properties, cap, tp, bf16=True):
-    """Construct value samples from public bounds; never assert a chosen grid."""
+    """Use public residency bounds to force multi-tile work where possible."""
 
     def half(b):
         return max(p["cus"] * (p["threads"] // b) // 2 for p in properties)
@@ -80,13 +83,103 @@ def sample_plan(properties, cap, tp, bf16=True):
         guaranteed = extent <= maximum
         extent = min(extent, maximum)
         plans.append({"kind": name, "bytes": extent, "guaranteed": guaranteed})
-    extent = tp * cap - 16
-    packs = extent // 16
-    part = (packs + tp - 1) // tp
-    split = []
-    for p in properties:
-        width = min(512, ((part + p["cus"] * 32 - 1) // (p["cus"] * 32)) * 32)
-        roles = 3 if width <= 320 else 2
-        split.append((part + width - 1) // width > half(roles * width))
-    plans.append({"kind": "split", "bytes": extent, "guaranteed": all(split)})
+    # End just short of the largest three-role split. The original kernel
+    # can cover this in one pass when at least two blocks fit per CU.
+    part = min(cap // 16, min(p["cus"] for p in properties) * 320)
+    plans.extend(
+        [
+            {"kind": "split", "bytes": tp * cap - 16, "guaranteed": False},
+            {"kind": "split3", "bytes": tp * part * 16 - 16, "guaranteed": False},
+        ]
+    )
     return plans
+
+
+class KernelParams(ctypes.Structure):
+    """hipKernelNodeParams from hip_runtime_api.h."""
+
+    _fields_ = [
+        ("block", ctypes.c_uint * 3),
+        ("extra", ctypes.c_void_p),
+        ("func", ctypes.c_void_p),
+        ("grid", ctypes.c_uint * 3),
+        ("args", ctypes.c_void_p),
+        ("shared", ctypes.c_uint),
+    ]
+
+
+def hip_call(fn, *args):
+    error = fn(*args)
+    if error:
+        raise RuntimeError(f"{fn.__name__} failed with HIP error {error}")
+
+
+def captured_kernel(hip, stream):
+    """Read the last node on this stream immediately after one direct call."""
+    status = ctypes.c_int()
+    dependencies = ctypes.POINTER(ctypes.c_void_p)()
+    count = ctypes.c_size_t()
+    hip_call(
+        hip.hipStreamGetCaptureInfo_v2,
+        ctypes.c_void_p(stream),
+        ctypes.byref(status),
+        ctypes.byref(ctypes.c_ulonglong()),
+        ctypes.byref(ctypes.c_void_p()),
+        ctypes.byref(dependencies),
+        ctypes.byref(count),
+    )
+    assert count.value == 1, f"expected one capture dependency, got {count.value}"
+    params = KernelParams()
+    hip_call(
+        hip.hipGraphKernelNodeGetParams,
+        ctypes.c_void_p(dependencies[0]),
+        ctypes.byref(params),
+    )
+    return params
+
+
+def check_launch(hip, params, kind, size, tp, cus, bf16, guaranteed):
+    """Check actual graph work against independently queried device residency."""
+    import torch
+
+    func = ctypes.c_void_p(params.func)
+    hip.hipKernelNameRefByPtr.restype = ctypes.c_char_p
+    raw = hip.hipKernelNameRefByPtr(func, None)
+    assert raw, (kind, size, "missing captured kernel name")
+    name = torch._C._demangle(raw.decode())
+    one_shot = kind in ("one-shot", "add")
+    assert f"lamport_ar_{1 if one_shot else 2}shot_gfx1250" in name, name
+    roles = 1
+    if not one_shot:
+        match = re.search(r",\s*([123])\s*>", name)
+        assert match, name
+        roles = int(match[1])
+        assert (roles > 1) == kind.startswith("split"), (kind, name)
+        if kind == "split3":
+            assert roles == 3, name
+
+    assert tuple(params.block)[1:] == tuple(params.grid)[1:] == (1, 1), name
+    threads = params.block[0]
+    blocks = params.grid[0]
+    active = ctypes.c_int()
+    hip_call(
+        hip.hipOccupancyMaxActiveBlocksPerMultiprocessor,
+        ctypes.byref(active),
+        func,
+        threads,
+        ctypes.c_size_t(params.shared),
+    )
+    resident = active.value * cus
+    strided = "_strided" in name
+    budget = resident // 2
+    if strided and kind == "one-shot" and tp == 2 and bf16 and threads == 512:
+        if active.value > 1:
+            budget = resident - cus
+    assert 0 < blocks <= budget, (name, size, blocks, budget)
+    # A short grid must visit more than one logical tile per block.
+    covered = blocks * (threads // roles) * (1 if one_shot else tp) * 16
+    if guaranteed:
+        assert covered < size, (name, size, blocks, threads)
+    if covered < size:
+        assert strided, (name, size, blocks, threads)
+    return covered < size

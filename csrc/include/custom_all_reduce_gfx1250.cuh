@@ -2852,7 +2852,7 @@ struct LamportArRms
     int bf16_one_shot_stride_budget = 0;
 
     template <typename Kernel>
-    void prepare_grid(Kernel kernel, int threads)
+    int prepare_grid(Kernel kernel, int threads)
     {
         int active = 0;
         HIP_CALL(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, 0));
@@ -2864,6 +2864,7 @@ struct LamportArRms
         grid_capacities.push_back(resident);
         resident_grids.emplace(std::make_pair(reinterpret_cast<uintptr_t>(kernel), threads),
                                resident);
+        return resident;
     }
 
     template <typename Kernel>
@@ -2887,54 +2888,84 @@ struct LamportArRms
         return unchanged;
     }
 
-    template <typename T, int NG, bool STRIDED>
+    // Query a sibling only if some legal call can overflow the original grid.
+    // Both one-shot packs and two-shot packs per rank are bounded by slot.
+    template <typename Kernel>
+    int prepare_pair(Kernel original, Kernel strided, int threads, int max_tiles)
+    {
+        if(max_tiles <= prepare_grid(original, threads) / 2)
+            return 0;
+        return prepare_grid(strided, threads);
+    }
+
+    template <typename T, int NG, int B>
+    void prepare_block_grids(int max_packs)
+    {
+        const int tiles = (max_packs + B - 1) / B;
+        if constexpr(sizeof(T) == 2)
+        {
+            const int resident = prepare_pair(lamport_ar_1shot_gfx1250<T, NG, B, false>,
+                                              lamport_ar_1shot_gfx1250_strided<T, NG, B, false>,
+                                              B,
+                                              tiles);
+            if constexpr(NG == 2 && B == 512 && std::is_same_v<T, opus::bf16_t>)
+            {
+                if(resident > 0)
+                {
+                    bf16_one_shot_stride_budget =
+                        resident > num_cus ? resident - num_cus : resident / 2;
+                    if(resident <= num_cus)
+                        std::cerr << "Lamport BF16 one-shot: using half residency because a "
+                                     "block per compute unit cannot be reserved\n";
+                }
+            }
+            prepare_pair(lamport_ar_1shot_gfx1250<T, NG, B, true>,
+                         lamport_ar_1shot_gfx1250_strided<T, NG, B, true>,
+                         B,
+                         tiles);
+        }
+        prepare_pair(lamport_ar_2shot_gfx1250<T, NG, B, 1>,
+                     lamport_ar_2shot_gfx1250_strided<T, NG, B, 1>,
+                     B,
+                     tiles);
+    }
+
+    template <typename T, int NG>
     void prepare_dtype_grids()
     {
-#define PREPARE_LAMPORT_B(B)                                                          \
-        if constexpr(sizeof(T) == 2)                                                  \
-        {                                                                             \
-            prepare_grid(STRIDED ? lamport_ar_1shot_gfx1250_strided<T, NG, B, false> : lamport_ar_1shot_gfx1250<T, NG, B, false>, B); \
-            prepare_grid(STRIDED ? lamport_ar_1shot_gfx1250_strided<T, NG, B, true> : lamport_ar_1shot_gfx1250<T, NG, B, true>, B);    \
-        }                                                                             \
-        prepare_grid(STRIDED ? lamport_ar_2shot_gfx1250_strided<T, NG, B, 1> : lamport_ar_2shot_gfx1250<T, NG, B, 1>, B)
-        PREPARE_LAMPORT_B(64);
-        PREPARE_LAMPORT_B(256);
-        PREPARE_LAMPORT_B(512);
-#undef PREPARE_LAMPORT_B
-        if constexpr(STRIDED && NG == 2 && std::is_same_v<T, opus::bf16_t>)
-        {
-            const auto key = std::make_pair(
-                reinterpret_cast<uintptr_t>(lamport_ar_1shot_gfx1250_strided<T, NG, 512, false>),
-                512);
-            const int resident = resident_grids.at(key);
-            bf16_one_shot_stride_budget = resident > num_cus ? resident - num_cus : resident / 2;
-            if(resident <= num_cus)
-                std::cerr << "Lamport BF16 one-shot: using half residency because a block "
-                             "per compute unit cannot be reserved" << '\n';
-        }
+        prepare_block_grids<T, NG, 64>(std::min(slot, kSmallPacks));
+        if(slot > kSmallPacks)
+            prepare_block_grids<T, NG, 256>(std::min(slot, kMediumPacks));
+        if(slot > kMediumPacks)
+            prepare_block_grids<T, NG, 512>(slot);
+
+        // run_2shot rounds part / num_cus up to a wave and clamps at 512.
         for(int W = kLamportWave; W <= 512; W += kLamportWave)
         {
+            const int max_part = W == 512 ? slot : std::min(slot, W * num_cus);
+            const int tiles    = (max_part + W - 1) / W;
             if(W <= 320)
-                prepare_grid(STRIDED ? lamport_ar_2shot_gfx1250_strided<T, NG, 1024, 3> : lamport_ar_2shot_gfx1250<T, NG, 1024, 3>, 3 * W);
+                prepare_pair(lamport_ar_2shot_gfx1250<T, NG, 1024, 3>,
+                             lamport_ar_2shot_gfx1250_strided<T, NG, 1024, 3>,
+                             3 * W,
+                             tiles);
             else
-                prepare_grid(STRIDED ? lamport_ar_2shot_gfx1250_strided<T, NG, 1024, 2> : lamport_ar_2shot_gfx1250<T, NG, 1024, 2>, 2 * W);
+                prepare_pair(lamport_ar_2shot_gfx1250<T, NG, 1024, 2>,
+                             lamport_ar_2shot_gfx1250_strided<T, NG, 1024, 2>,
+                             2 * W,
+                             tiles);
+            if(max_part == slot)
+                break;
         }
     }
 
     void prepare_grids()
     {
-        grid_capacities.push_back(num_cus);
-#define PREPARE_LAMPORT_NG(NG)                       \
-        prepare_dtype_grids<opus::fp16_t, NG, true>(); \
-        prepare_dtype_grids<opus::bf16_t, NG, true>(); \
-        prepare_dtype_grids<opus::fp32_t, NG, true>()
-        // Load both families before any outstanding collective or graph capture.
-        DISPATCH_NGPUS_1250(world_size, PREPARE_LAMPORT_NG);
-#undef PREPARE_LAMPORT_NG
-#define PREPARE_LAMPORT_NG(NG)                       \
-        prepare_dtype_grids<opus::fp16_t, NG, false>(); \
-        prepare_dtype_grids<opus::bf16_t, NG, false>(); \
-        prepare_dtype_grids<opus::fp32_t, NG, false>()
+        grid_capacities = {num_cus, slot};
+#define PREPARE_LAMPORT_NG(NG)                 \
+        prepare_dtype_grids<opus::fp16_t, NG>(); \
+        prepare_dtype_grids<opus::bf16_t, NG>(); \
+        prepare_dtype_grids<opus::fp32_t, NG>()
         DISPATCH_NGPUS_1250(world_size, PREPARE_LAMPORT_NG);
 #undef PREPARE_LAMPORT_NG
     }
@@ -3058,11 +3089,14 @@ struct LamportArRms
     // Block size of a call of packs: small blocks spread a decode-size call
     // over more CUs, large ones cut the blocks of a big call (4x gfx1250, TP4,
     // bf16 [M, 5120]: 64 best at M = 1, 256 at M = 8-288, 512 at M = 409).
+    static constexpr int kSmallPacks  = 2048;
+    static constexpr int kMediumPacks = 192 * 1024;
+
     static int add_threads(int64_t packs)
     {
-        if(packs <= 2048)
+        if(packs <= kSmallPacks)
             return 64;
-        return packs <= 192 * 1024 ? 256 : 512;
+        return packs <= kMediumPacks ? 256 : 512;
     }
 
     // Packs of an all-reduce call, numel values: whole packs, at most max_packs

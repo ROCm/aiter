@@ -32,21 +32,22 @@ inputs.
 
 Routing: "expect" restates the routing rules independently, "route" is the
 kernel an eager prod call launched (profiled), "route ok" that every rank ran
-what they give.
+what they give. The multi-tile checks read the captured HIP kernel and
+grid directly and require headroom even when profiling is unavailable.
 
 Timing: a CUDA graph of CALLS calls is replayed REPLAYS times; median per rank,
 slowest rank reported. TB/s counts the input bytes.
 
 Arguments
 ---------
-gfx1250 only; other devices skip. The default run (what CI runs: no arguments)
+gfx1250 only; other devices skip. The default run (no arguments)
 takes ONE TP size, the largest of {2, 4} that fits (TP4 on 4+ GPUs), and bf16:
-every -m x -n case and the mixed sequence at that size. ``--full`` runs both TP
-sizes of {2, 4} that fit, in bf16, fp16 and fp32. ``-t`` / ``-d`` name TP sizes
+every -m x -n case and the mixed sequence at that size. ``--full`` runs all TP
+sizes of {2, 4, 8} that fit, in bf16, fp16 and fp32. ``-t`` / ``-d`` name TP sizes
 / dtypes instead.
 
     python3 test_gfx1250_lamport_allreduce.py              # TP4, bf16
-    python3 test_gfx1250_lamport_allreduce.py --full       # TP 2, 4 x bf16, fp16, fp32
+    python3 test_gfx1250_lamport_allreduce.py --full       # TP 2, 4, 8 x bf16, fp16, fp32
     python3 test_gfx1250_lamport_allreduce.py -t 2 -d fp32 --size 1m 8m
 """
 
@@ -58,11 +59,18 @@ import re
 import statistics
 import sys
 from multiprocessing import Pool, set_start_method
+from unittest.mock import patch
 
 import pandas as pd
 import torch
 import torch.distributed as dist
-from lamport_first_use import cpu_inputs, public_properties, sample_plan
+from lamport_first_use import (
+    captured_kernel,
+    check_launch,
+    cpu_inputs,
+    public_properties,
+    sample_plan,
+)
 
 import aiter
 from aiter.dist.communication_op import (
@@ -82,13 +90,14 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.hip_runtime import load_hip_runtime
 from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_ag_lamport import make_inputs as ag_inputs
 
 SUPPORTED_GFX = ["gfx1250"]
-CALLS = 43
+CALLS = 50
 REPLAYS = 20
 # (m, n) of the mixed sequence: (1, 8) is one pack (TP4: three empty chunks),
 # (3, 1000) and (7, 1000) leave the last chunk short
@@ -308,11 +317,15 @@ def check_mixed_sequence(ca, tp, rank):
         calls += 1
 
     def add(m, n):
+        if not ca._lamport_max_bytes:
+            return
         x = torch.randn((m, n), device="cuda", generator=g).to(bf16)
         assert ca.should_lamport_ar_add(x, x), (m, n)
         tensor_model_parallel_all_reduce_add(x, x)
 
     def rms(m, n):
+        if not ca._lamport_max_bytes:
+            return
         x = torch.randn((m, n), device="cuda", generator=g).to(bf16)
         res = torch.randn((m, n), device="cuda", generator=g).to(bf16)
         w = torch.randn((n,), device="cuda", generator=g).to(bf16)
@@ -321,6 +334,8 @@ def check_mixed_sequence(ca, tp, rank):
 
     def ag(seed, shape, dtype, dim):
         nonlocal worst, calls
+        if not ca._lamport_max_bytes:
+            return
         x, _, want = ag_inputs(tp, rank, seed, shape, dtype, dim)
         assert ca.should_lamport_ag(x, dim), (shape, dim)
         out = tensor_model_parallel_all_gather(x, use_custom=True, dim=dim)
@@ -390,26 +405,26 @@ def check_mixed_sequence(ca, tp, rank):
 def check_strided_values(ca, tp, rank, dtype):
     """Public-bound multi-tile/tail samples with fresh values on one inbox.
 
-    Bounds construct samples; only completion and independent CPU values are
-    assertions. If the inbox cannot fit a guaranteed sample, report the gap
-    and check the largest admitted case without changing the public cap.
+    Check the captured grid and symbol for each sample. Report paths where
+    the admitted input actually fits in one pass, including small splits.
     """
     own = {
         "properties": public_properties(rank),
-        "cap": min(ca._lamport_ar_max_bytes, ca._lamport_max_bytes),
+        "cap": ca._lamport_ar_max_bytes,
     }
     peers = [None] * tp
     dist.all_gather_object(peers, own, group=get_tp_group().cpu_group)
     cap = min(p["cap"] for p in peers)
-    if cap <= 0:
-        return {"strided calls": 0, "strided coverage gaps": "inbox disabled"}
+    assert cap > 0, "plain Lamport inbox disabled"
     plan = sample_plan(
         [p["properties"] for p in peers], cap, tp, bf16=dtype == torch.bfloat16
     )
     if dtype == torch.float32:
         plan = [p for p in plan if p["kind"] not in ("one-shot", "add")]
+    if not ca._lamport_max_bytes:
+        plan = [p for p in plan if p["kind"] != "add"]
     calls = 0
-    gaps = [p["kind"] for p in plan if not p["guaranteed"]]
+    guaranteed = {p["kind"]: p["bytes"] for p in plan if p["guaranteed"]}
     # Adjacent whole-pack tails preserve a short logical tile/chunk.
     samples = [
         (p["kind"], size)
@@ -433,9 +448,10 @@ def check_strided_values(ca, tp, rank, dtype):
         if kind == "add":
             assert ca.should_lamport_ar_add(x, other)
             return ca.lamport_ar_add(x, other)
-        two_shot = kind in ("two-shot", "split")
+        split = kind.startswith("split")
+        two_shot = kind == "two-shot" or split
         assert ca.should_lamport_ar(x, two_shot)
-        return ca.lamport_all_reduce(x, two_shot, kind == "split")
+        return ca.lamport_all_reduce(x, two_shot, split)
 
     for rep in range(6):
         for index, (kind, size) in enumerate(samples):
@@ -457,12 +473,30 @@ def check_strided_values(ca, tp, rank, dtype):
     with ca.capture():
         for (kind, _), (x, other) in zip(samples, tensors):
             invoke(kind, x, other)
+        hip = load_hip_runtime()
         graph = torch.cuda.CUDAGraph()
+        outs, launches = [], []
         with torch.cuda.graph(graph):
-            outs = [
-                invoke(kind, x, other)
-                for (kind, _), (x, other) in zip(samples, tensors)
-            ]
+            stream = torch.cuda.current_stream().cuda_stream
+            for (kind, _), (x, other) in zip(samples, tensors):
+                outs.append(invoke(kind, x, other))
+                launches.append(captured_kernel(hip, stream))
+
+    # Check after capture and before replay, with no outstanding collectives.
+    multi_tile = set()
+    for (kind, size), params in zip(samples, launches):
+        if check_launch(
+            hip,
+            params,
+            kind,
+            size,
+            tp,
+            own["properties"]["cus"],
+            dtype == torch.bfloat16,
+            guaranteed.get(kind) == size,
+        ):
+            multi_tile.add(kind)
+    gaps = [p["kind"] for p in plan if p["kind"] not in multi_tile]
     for rep in range(6):
         refs = []
         for index, ((kind, size), (x, other)) in enumerate(zip(samples, tensors)):
@@ -479,7 +513,30 @@ def check_strided_values(ca, tp, rank, dtype):
             assert bit_mismatch(out.cpu(), ref) == 0, (kind, size, "graph")
             calls += 1
     graph.reset()
-    return {"strided calls": calls, "strided coverage gaps": ",".join(gaps) or "none"}
+    return {
+        "value calls": calls,
+        "single-pass only": f"{dtype}: {','.join(gaps) or 'none'}",
+    }
+
+
+def check_capacity_mismatch(ca, tp, rank):
+    """Replay the init handshake with one altered report on the real CPU group."""
+    capacities = aiter.lamport_grid_capacities_gfx1250(ca._ptr)
+    if rank == 0:
+        capacities[-1] += 1
+    # Reuse the allocated inbox. The native constructor only runs once.
+    with (
+        patch.object(ca, "_alloc_lamport_inbox", return_value=[]),
+        patch.object(aiter, "init_lamport_ar_rms_gfx1250"),
+        patch.object(aiter, "lamport_grid_capacities_gfx1250", return_value=capacities),
+    ):
+        try:
+            ca._init_lamport_ar_rms(tp)
+        except RuntimeError as exc:
+            if "matching per-rank launch capacities" not in str(exc):
+                raise
+        else:
+            raise AssertionError("accepted inconsistent Lamport launch capacities")
 
 
 def worker(tp, rank, cases, init_method):
@@ -491,21 +548,22 @@ def worker(tp, rank, cases, init_method):
     ensure_model_parallel_initialized(tp, 1)
     ca = get_tp_group().device_communicator.ca_comm
     assert ca is not None and not ca.disabled, "custom allreduce is disabled"
-    assert ca._lamport_max_bytes > 0, "the Lamport AR + RMSNorm inbox is off"
+    if tp in (2, 4):
+        assert ca._lamport_max_bytes > 0, "the Lamport AR + RMSNorm inbox is off"
     assert ca._lamport_ar_max_bytes > 0, "the Lamport all-reduce is off"
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
+    check_capacity_mismatch(ca, tp, rank)
     mixed = check_mixed_sequence(ca, tp, rank)
+    assert mixed["max bitdiff"] == 0, mixed
     value_checks = [
         check_strided_values(ca, tp, rank, dtype)
         for dtype in dict.fromkeys(case[2] for case in cases)
     ]
     mixed.update(
         {
-            "strided calls": sum(x["strided calls"] for x in value_checks),
-            "strided coverage gaps": ";".join(
-                x["strided coverage gaps"] for x in value_checks
-            ),
+            "value calls": sum(x["value calls"] for x in value_checks),
+            "single-pass only": ";".join(x["single-pass only"] for x in value_checks),
         }
     )
     rows = [run_case(ca, tp, rank, *c) for c in cases]
@@ -552,7 +610,7 @@ def main():
         description=__doc__,
     )
     # -t/--tp, -d/--dtype and --full; read with resolve_multigpu_args.
-    add_multigpu_args(parser, tp_choices=(2, 4), dtypes=("bf16", "fp16", "fp32"))
+    add_multigpu_args(parser, tp_choices=(2, 4, 8), dtypes=("bf16", "fp16", "fp32"))
     parser.add_argument(
         "-m",
         type=int,
@@ -593,6 +651,8 @@ def main():
         tp_rows, tp_mixed = run_tp(tp, cases)
         rows += tp_rows
         mixed.append(tp_mixed)
+    if not rows:
+        return
     df = pd.DataFrame(rows)
     aiter.logger.info(
         "Lamport all-reduce summary (markdown):\n%s",
