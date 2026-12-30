@@ -105,5 +105,18 @@ void quantize_v_fp8(aiter_tensor_t& out,
                     const aiter_tensor_t& input,
                     double fp8_max);
 
+// Rotate contiguous hd128 BF16/FP16 rows (optionally subtracting a (batch, heads, 128) fp32
+// `mean`) and per-tensor FP8 quantize without materialising a full-size rotated buffer.
+// `partial_amax` holds one fp32 slot per 32 rows; optional `fold` + `fold_slope` raise the scale
+// until scale * fold * fold_slope is a power of two (same contract as quantize_per_tensor).
+void quantize_fp8_rotated(aiter_tensor_t& out,
+                          aiter_tensor_t& scale,
+                          aiter_tensor_t& partial_amax,
+                          const aiter_tensor_t& input,
+                          const aiter_tensor_t& mean,
+                          double fp8_max,
+                          const aiter_tensor_t& fold,
+                          double fold_slope);
+
 } // namespace torch_itfs
 } // namespace aiter

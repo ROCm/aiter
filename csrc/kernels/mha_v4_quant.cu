@@ -1132,6 +1132,59 @@ __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_amax_kernel(
         partial[blockIdx.x] = local;
 }
 
+// Largest magnitude across `partial[0..partials)` converted into the per-tensor scale, returned
+// uniformly to every thread of the block.
+template <int kThreads>
+__device__ __forceinline__ float compute_per_tensor_scale(float const* __restrict__ partial,
+                                                          const int64_t partials,
+                                                          const float dtype_max,
+                                                          const bool by_reciprocal,
+                                                          float const* __restrict__ fold,
+                                                          const float fold_slope)
+{
+    constexpr int32_t kUnroll = 8;
+    constexpr int64_t kPass   = kUnroll * kThreads * 4;
+    __shared__ float waves[kThreads / WARP_SIZE];
+    float local = 0.0f;
+    if(partials > 0)
+    {
+        int64_t i = 0;
+        for(; i + kPass <= partials; i += kPass)
+        {
+#pragma unroll
+            for(int32_t j = 0; j < kUnroll; j++)
+            {
+                opus::fp32x4_t v;
+                __builtin_memcpy(
+                    &v, partial + i + (j * kThreads + threadIdx.x) * 4, sizeof(v));
+                local = fmaxf(local, fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])));
+            }
+        }
+        for(; i < partials; i += kUnroll * kThreads)
+        {
+            // Past the end, reread the last partial: same maximum, and no load needs a branch.
+#pragma unroll
+            for(int32_t j = 0; j < kUnroll; j++)
+            {
+                const int64_t at = i + j * kThreads + threadIdx.x;
+                local            = fmaxf(local, partial[at < partials ? at : partials - 1]);
+            }
+        }
+    }
+    local       = block_max<kThreads>(local, waves);
+    float value = by_reciprocal ? local * (1.0f / dtype_max) : local / dtype_max;
+    if(!(value > 0.0f))
+        value = 1.0f;
+    if(fold != nullptr)
+    {
+        const float factor  = value * *fold * fold_slope;
+        const uint32_t bits = __builtin_bit_cast(uint32_t, factor);
+        if(bits >= 0x00800000u && bits <= 0x7F000000u)
+            value *= __builtin_bit_cast(float, (bits + 0x7FFFFFu) & 0x7F800000u) / factor;
+    }
+    return value;
+}
+
 // Pass 2, one block: the largest magnitude over dtype_max, or 1 for an all-zero tensor. `fold`
 // raises it until scale * fold * fold_slope is a power of two, unless that product is not normal.
 __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_scale_kernel(
@@ -1143,60 +1196,44 @@ __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_scale_kernel(
     float const* __restrict__ fold,
     const float fold_slope)
 {
-    // The rotation leaves one partial per 8 rows, so whole passes use 16-byte loads.
-    constexpr int32_t kUnroll = 8;
-    constexpr int64_t kPass   = kUnroll * kPerTensorThreads * 4;
-    __shared__ float waves[kPerTensorThreads / WARP_SIZE];
-    float local = 0.0f;
-    int64_t i   = 0;
-    for(; i + kPass <= partials; i += kPass)
-    {
-#pragma unroll
-        for(int32_t j = 0; j < kUnroll; j++)
-        {
-            opus::fp32x4_t v;
-            __builtin_memcpy(
-                &v, partial + i + (j * kPerTensorThreads + threadIdx.x) * 4, sizeof(v));
-            local = fmaxf(local, fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])));
-        }
-    }
-    for(; i < partials; i += kUnroll * kPerTensorThreads)
-    {
-        // Past the end, reread the last partial: same maximum, and no load needs a branch.
-#pragma unroll
-        for(int32_t j = 0; j < kUnroll; j++)
-        {
-            const int64_t at = i + j * kPerTensorThreads + threadIdx.x;
-            local            = fmaxf(local, partial[at < partials ? at : partials - 1]);
-        }
-    }
-    local = block_max<kPerTensorThreads>(local, waves);
-    if(threadIdx.x != 0)
-        return;
-
-    float value = by_reciprocal ? local * (1.0f / dtype_max) : local / dtype_max;
-    if(!(value > 0.0f))
-        value = 1.0f;
-    if(fold != nullptr)
-    {
-        const float factor  = value * *fold * fold_slope;
-        const uint32_t bits = __builtin_bit_cast(uint32_t, factor);
-        if(bits >= 0x00800000u && bits <= 0x7F000000u)
-            value *= __builtin_bit_cast(float, (bits + 0x7FFFFFu) & 0x7F800000u) / factor;
-    }
-    *scale = value;
+    const float value = compute_per_tensor_scale<kPerTensorThreads>(
+        partial, partials, dtype_max, by_reciprocal, fold, fold_slope);
+    if(threadIdx.x == 0)
+        *scale = value;
 }
 
 // Pass 3: quantize with the single scale. FP8 multiplies by its reciprocal, INT8 divides.
-template <typename DTYPE_I, bool kInt8>
+// When kFuseScale is true (small L2-resident partial array), every block folds pass 2 directly
+// from `partial` and block 0 writes `*scale`, eliminating the 1-WG scale launch and barrier.
+constexpr int64_t kPerTensorFuseScaleMaxPartials = 1024;
+constexpr int64_t kRotFp8FuseScaleMaxPartials    = 2048;
+
+template <typename DTYPE_I, bool kInt8, bool kFuseScale = false>
 __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_quant_kernel(
     uint8_t* __restrict__ out,
     DTYPE_I const* __restrict__ input,
-    float const* __restrict__ scale,
-    const int64_t numel)
+    float* __restrict__ scale,
+    const int64_t numel,
+    float const* __restrict__ partial = nullptr,
+    const int64_t partials            = 0,
+    const float dtype_max             = 1.0f,
+    const bool by_reciprocal          = false,
+    float const* __restrict__ fold    = nullptr,
+    const float fold_slope            = 0.0f)
 {
-    constexpr int kVec     = kPerTensorBlock / kPerTensorThreads;
-    const float value      = *scale;
+    constexpr int kVec = kPerTensorBlock / kPerTensorThreads;
+    float value;
+    if constexpr(kFuseScale)
+    {
+        value = compute_per_tensor_scale<kPerTensorThreads>(
+            partial, partials, dtype_max, by_reciprocal, fold, fold_slope);
+        if(blockIdx.x == 0 && threadIdx.x == 0)
+            *scale = value;
+    }
+    else
+    {
+        value = *scale;
+    }
     const float reciprocal = 1.0f / value;
     const int64_t offset =
         static_cast<int64_t>(blockIdx.x) * kPerTensorBlock + threadIdx.x * kVec;
@@ -1226,6 +1263,160 @@ __global__ __launch_bounds__(kPerTensorThreads) void per_tensor_quant_kernel(
             if(offset + i < numel)
                 out[offset + i] = packed[i / 4] >> (8 * (i % 4));
     }
+}
+
+// 2-pass register Walsh-Hadamard rotation + per-tensor FP8 quantization (no BF16 intermediate).
+constexpr int32_t kRotFp8Threads = 256;
+constexpr int32_t kRotFp8Wave    = 64;
+constexpr int32_t kRotFp8Rows    = (16 * kRotFp8Wave / kHeadDim) * (kRotFp8Threads / kRotFp8Wave);
+
+template <typename DTYPE_I>
+__device__ __forceinline__ opus::vector_t<DTYPE_I, 16> load_and_rotate_hd128_wave(
+    DTYPE_I const* __restrict__ input,
+    float const* __restrict__ mean,
+    const int32_t heads,
+    const int32_t seq_heads,
+    const int32_t m,
+    const int32_t row_base,
+    const int32_t tid)
+{
+    constexpr int vec_size    = 16;
+    constexpr int m_block     = 16 * kRotFp8Wave / kHeadDim;
+    constexpr float dim_rsqrt = 0.08838834764831845f;
+    using floatxvec_t         = opus::vector_t<float, vec_size>;
+    using outxvec_t           = opus::vector_t<DTYPE_I, vec_size>;
+
+    const int32_t row         = row_base + tid / (kHeadDim / vec_size);
+    const int32_t lane        = tid % (kHeadDim / vec_size);
+    const int32_t load_offset = tid * vec_size;
+    const int32_t m_oob       = m - row_base < m_block ? m - row_base : m_block;
+    auto g_a                  = opus::make_gmem<DTYPE_I>(
+        input + static_cast<int64_t>(row_base) * kHeadDim, kHeadDim * sizeof(DTYPE_I) * m_oob);
+    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+
+    floatxvec_t af;
+#pragma unroll
+    for(int i = 0; i < vec_size; i++)
+        af[i] = static_cast<float>(a[i]);
+
+    subtract_k_mean<vec_size, kHeadDim>(af, mean, row, lane, heads, seq_heads, m);
+
+    constexpr int intra_thread_loop = __builtin_ctz(vec_size);
+    opus::static_for<intra_thread_loop>([&](auto i) {
+        constexpr int h = 1 << i.value;
+        opus::static_for<vec_size / 2>([&](auto j) {
+            constexpr int group  = j.value / h;
+            constexpr int offset = j.value % h;
+            constexpr int i0     = group * (2 * h) + offset;
+            constexpr int i1     = i0 + h;
+            float x0             = af[i0];
+            float x1             = af[i1];
+            af[i0]               = x0 + x1;
+            af[i1]               = x0 - x1;
+        });
+    });
+
+    constexpr int inter_thread_loop = __builtin_ctz(kHeadDim) - intra_thread_loop;
+    opus::static_for<inter_thread_loop>([&](auto i) {
+        constexpr int group_size = 2 << i.value;
+        opus::static_for<vec_size>([&](auto j) {
+            float x     = swap_thread_data<group_size>(af[j.value]);
+            af[j.value] = tid % group_size < group_size / 2 ? af[j.value] + x : x - af[j.value];
+        });
+    });
+
+    outxvec_t rotated;
+#pragma unroll
+    for(int i = 0; i < vec_size; i++)
+        rotated[i] = static_cast<DTYPE_I>(af[i] * dim_rsqrt);
+    return rotated;
+}
+
+template <typename DTYPE_I>
+__global__ __launch_bounds__(kRotFp8Threads) void hadamard_rotate_hd128_amax_kernel(
+    float* __restrict__ partial_amax,
+    DTYPE_I const* __restrict__ input,
+    float const* __restrict__ mean,
+    const int32_t heads,
+    const int32_t seq_heads,
+    const int32_t m)
+{
+    constexpr int m_block = 16 * kRotFp8Wave / kHeadDim;
+    __shared__ float waves[kRotFp8Threads / WARP_SIZE];
+    const int32_t wave     = threadIdx.x / kRotFp8Wave;
+    const int32_t tid      = threadIdx.x % kRotFp8Wave;
+    const int32_t row_base = blockIdx.x * kRotFp8Rows + wave * m_block;
+    float local            = 0.0f;
+    if(row_base < m)
+    {
+        const auto rotated =
+            load_and_rotate_hd128_wave<DTYPE_I>(input, mean, heads, seq_heads, m, row_base, tid);
+        const int32_t row = row_base + tid / (kHeadDim / 16);
+        if(row < m)
+        {
+#pragma unroll
+            for(int i = 0; i < 16; i++)
+                local = fmaxf(local, fabsf(static_cast<float>(rotated[i])));
+        }
+    }
+    local = block_max<kRotFp8Threads>(local, waves);
+    if(threadIdx.x == 0)
+        partial_amax[blockIdx.x] = local;
+}
+
+template <typename DTYPE_I, bool kFuseScale>
+__global__ __launch_bounds__(kRotFp8Threads) void hadamard_rotate_hd128_fp8_quant_kernel(
+    uint8_t* __restrict__ out,
+    float* __restrict__ scale,
+    DTYPE_I const* __restrict__ input,
+    float const* __restrict__ mean,
+    const int32_t heads,
+    const int32_t seq_heads,
+    const int32_t m,
+    float const* __restrict__ partial = nullptr,
+    const int64_t partials            = 0,
+    const float fp8_max               = 1.0f,
+    float const* __restrict__ fold    = nullptr,
+    const float fold_slope            = 0.0f)
+{
+    constexpr int m_block = 16 * kRotFp8Wave / kHeadDim;
+    float value;
+    if constexpr(kFuseScale)
+    {
+        value = compute_per_tensor_scale<kRotFp8Threads>(
+            partial, partials, fp8_max, /*by_reciprocal=*/true, fold, fold_slope);
+        if(blockIdx.x == 0 && threadIdx.x == 0)
+            *scale = value;
+    }
+    else
+    {
+        value = *scale;
+    }
+    const float reciprocal = 1.0f / value;
+    const int32_t wave     = threadIdx.x / kRotFp8Wave;
+    const int32_t tid      = threadIdx.x % kRotFp8Wave;
+    const int32_t row_base = blockIdx.x * kRotFp8Rows + wave * m_block;
+    if(row_base >= m)
+        return;
+
+    const auto rotated =
+        load_and_rotate_hd128_wave<DTYPE_I>(input, mean, heads, seq_heads, m, row_base, tid);
+    const int32_t row  = row_base + tid / (kHeadDim / 16);
+    const int32_t lane = tid % (kHeadDim / 16);
+    if(row >= m)
+        return;
+
+    uint32_t packed[4];
+#pragma unroll
+    for(int w = 0; w < 4; w++)
+    {
+        opus::fp32x4_t x;
+#pragma unroll
+        for(int i = 0; i < 4; i++)
+            x[i] = static_cast<float>(rotated[4 * w + i]) * reciprocal;
+        packed[w] = pack_4x8<false>(x);
+    }
+    __builtin_memcpy(out + static_cast<int64_t>(row) * kHeadDim + lane * 16, packed, sizeof(packed));
 }
 
 // Per-channel FP8 V, pass 1: the channel maxima of kVFp8ChunkRows tokens of one (batch, head).
@@ -1296,12 +1487,19 @@ __global__ __launch_bounds__(kHeadDim) void v_fp8_scale_kernel(float* __restrict
 }
 
 // Pass 3: each block quantizes kVFp8QuantRows tokens of one (batch, head).
-template <typename DTYPE_I>
+// When kFuseScale is true (chunks <= 32), each block folds pass 2 into LDS and blockIdx.y == 0
+// writes `scale`, removing the separate v_fp8_scale_kernel launch.
+constexpr int32_t kVFp8FuseScaleMaxChunks = 32;
+
+template <typename DTYPE_I, bool kFuseScale = false>
 __global__ __launch_bounds__(256) void v_fp8_quant_kernel(uint8_t* __restrict__ out,
                                                           DTYPE_I const* __restrict__ input,
-                                                          float const* __restrict__ scale,
+                                                          float* __restrict__ scale,
                                                           const int32_t sequence,
-                                                          const int32_t heads)
+                                                          const int32_t heads,
+                                                          float const* __restrict__ partial = nullptr,
+                                                          const int32_t chunks              = 0,
+                                                          const float fp8_max               = 1.0f)
 {
     constexpr int kVec             = 16;
     constexpr int32_t kLanes       = kHeadDim / kVec;
@@ -1315,7 +1513,35 @@ __global__ __launch_bounds__(256) void v_fp8_quant_kernel(uint8_t* __restrict__ 
                          lane * kVec;
     const int64_t row_stride = static_cast<int64_t>(heads) * kHeadDim;
     opus::vector_t<float, kVec> s;
-    __builtin_memcpy(&s, scale + static_cast<int64_t>(bh) * kHeadDim + lane * kVec, sizeof(s));
+    if constexpr(kFuseScale)
+    {
+        __shared__ float s_shared[kHeadDim];
+        if(threadIdx.x < kHeadDim)
+        {
+            float const* p =
+                partial + static_cast<int64_t>(bh) * chunks * kHeadDim + threadIdx.x;
+            float local   = 0.0f;
+            int32_t chunk = 0;
+            for(; chunk + 8 <= chunks; chunk += 8)
+            {
+#pragma unroll
+                for(int32_t j = 0; j < 8; j++)
+                    local = fmaxf(local, p[static_cast<int64_t>(chunk + j) * kHeadDim]);
+            }
+            for(; chunk < chunks; chunk++)
+                local = fmaxf(local, p[static_cast<int64_t>(chunk) * kHeadDim]);
+            const float sv        = fmaxf(local, 1e-12f) * (1.0f / fp8_max);
+            s_shared[threadIdx.x] = sv;
+            if(blockIdx.y == 0)
+                scale[static_cast<int64_t>(bh) * kHeadDim + threadIdx.x] = sv;
+        }
+        __syncthreads();
+        __builtin_memcpy(&s, s_shared + lane * kVec, sizeof(s));
+    }
+    else
+    {
+        __builtin_memcpy(&s, scale + static_cast<int64_t>(bh) * kHeadDim + lane * kVec, sizeof(s));
+    }
 #pragma unroll
     for(int32_t pass = 0; pass < kVFp8QuantRows; pass += kRowsPerPass)
     {
@@ -1896,6 +2122,8 @@ void quantize_per_tensor(aiter_tensor_t& out,
     const hipStream_t stream = aiter::getCurrentHIPStream();
     float* scale_ptr         = reinterpret_cast<float*>(scale.data_ptr());
     float* partial_ptr       = reinterpret_cast<float*>(partial_amax.data_ptr());
+    const int64_t partials   = static_cast<int64_t>(partial_amax.numel());
+    const bool fuse_scale    = blocks > 0 && partials <= kPerTensorFuseScaleMaxPartials;
     VLLM_DISPATCH_FLOATING_TYPES_rmTorch(input.dtype(), "quantize_per_tensor", [&] {
         using DTYPE_I            = typename aiter::hip2opus<scalar_t>::type;
         DTYPE_I const* input_ptr = reinterpret_cast<DTYPE_I const*>(input.data_ptr());
@@ -1903,10 +2131,40 @@ void quantize_per_tensor(aiter_tensor_t& out,
         if(!has_amax && blocks > 0)
             per_tensor_amax_kernel<DTYPE_I>
                 <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(partial_ptr, input_ptr, numel);
+        if(fuse_scale)
+        {
+            if(out.dtype() == AITER_DTYPE_i8)
+                per_tensor_quant_kernel<DTYPE_I, true, true>
+                    <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(
+                        out_ptr,
+                        input_ptr,
+                        scale_ptr,
+                        numel,
+                        partial_ptr,
+                        partials,
+                        static_cast<float>(dtype_max),
+                        has_amax,
+                        fold_ptr,
+                        static_cast<float>(fold_slope));
+            else
+                per_tensor_quant_kernel<DTYPE_I, false, true>
+                    <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(
+                        out_ptr,
+                        input_ptr,
+                        scale_ptr,
+                        numel,
+                        partial_ptr,
+                        partials,
+                        static_cast<float>(dtype_max),
+                        has_amax,
+                        fold_ptr,
+                        static_cast<float>(fold_slope));
+            return;
+        }
         per_tensor_scale_kernel<<<dim3(1), dim3(kPerTensorThreads), 0, stream>>>(
             scale_ptr,
             partial_ptr,
-            static_cast<int64_t>(partial_amax.numel()),
+            partials,
             static_cast<float>(dtype_max),
             has_amax,
             fold_ptr,
@@ -1914,10 +2172,10 @@ void quantize_per_tensor(aiter_tensor_t& out,
         if(blocks == 0)
             return;
         if(out.dtype() == AITER_DTYPE_i8)
-            per_tensor_quant_kernel<DTYPE_I, true>
+            per_tensor_quant_kernel<DTYPE_I, true, false>
                 <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(out_ptr, input_ptr, scale_ptr, numel);
         else
-            per_tensor_quant_kernel<DTYPE_I, false>
+            per_tensor_quant_kernel<DTYPE_I, false, false>
                 <<<dim3(blocks), dim3(kPerTensorThreads), 0, stream>>>(out_ptr, input_ptr, scale_ptr, numel);
     });
 }
@@ -1967,10 +2225,123 @@ void quantize_v_fp8(aiter_tensor_t& out,
         DTYPE_I const* input_ptr = reinterpret_cast<DTYPE_I const*>(input.data_ptr());
         v_fp8_amax_kernel<DTYPE_I><<<dim3(batch_head, chunks), dim3(256), 0, stream>>>(
             partial_ptr, input_ptr, sequence, heads);
-        v_fp8_scale_kernel<<<dim3(batch_head), dim3(kHeadDim), 0, stream>>>(
-            scale_ptr, partial_ptr, chunks, static_cast<float>(fp8_max));
-        v_fp8_quant_kernel<DTYPE_I><<<dim3(batch_head, blocks), dim3(256), 0, stream>>>(
-            reinterpret_cast<uint8_t*>(out.data_ptr()), input_ptr, scale_ptr, sequence, heads);
+        if(chunks <= kVFp8FuseScaleMaxChunks)
+        {
+            v_fp8_quant_kernel<DTYPE_I, true><<<dim3(batch_head, blocks), dim3(256), 0, stream>>>(
+                reinterpret_cast<uint8_t*>(out.data_ptr()),
+                input_ptr,
+                scale_ptr,
+                sequence,
+                heads,
+                partial_ptr,
+                static_cast<int32_t>(chunks),
+                static_cast<float>(fp8_max));
+        }
+        else
+        {
+            v_fp8_scale_kernel<<<dim3(batch_head), dim3(kHeadDim), 0, stream>>>(
+                scale_ptr, partial_ptr, chunks, static_cast<float>(fp8_max));
+            v_fp8_quant_kernel<DTYPE_I, false><<<dim3(batch_head, blocks), dim3(256), 0, stream>>>(
+                reinterpret_cast<uint8_t*>(out.data_ptr()), input_ptr, scale_ptr, sequence, heads);
+        }
+    });
+}
+
+void quantize_fp8_rotated(aiter_tensor_t& out,
+                          aiter_tensor_t& scale,
+                          aiter_tensor_t& partial_amax,
+                          const aiter_tensor_t& input,
+                          const aiter_tensor_t& mean,
+                          const double fp8_max,
+                          const aiter_tensor_t& fold,
+                          const double fold_slope)
+{
+    AITER_CHECK(input.is_gpu(), "input must be on a GPU");
+    HipDeviceGuard device_guard(input.device_id);
+    AITER_CHECK(get_gpu_arch() == "gfx942" || get_gpu_arch() == "gfx950",
+                "MHA v4 rotated FP8 quantization requires gfx942 or gfx950");
+    AITER_CHECK(input.dim() >= 1 && input.size(-1) == kHeadDim && input.is_contiguous(),
+                "input must be contiguous with last dimension 128");
+    AITER_CHECK(input.dtype() == AITER_DTYPE_fp16 || input.dtype() == AITER_DTYPE_bf16,
+                "input must be fp16 or bf16");
+    AITER_CHECK(out.dtype() == AITER_DTYPE_fp8 && out.is_contiguous() &&
+                    out.numel() == input.numel(),
+                "out must be contiguous fp8 with the input's size");
+    AITER_CHECK(scale.dtype() == AITER_DTYPE_fp32 && scale.numel() == 1,
+                "scale must be one fp32 element");
+    AITER_CHECK(out.device_id == input.device_id && scale.device_id == input.device_id &&
+                    partial_amax.device_id == input.device_id,
+                "input, out, scale and partial amax must be on the same device");
+    const int64_t m64    = input.numel() / kHeadDim;
+    const int64_t blocks = (m64 + kRotFp8Rows - 1) / kRotFp8Rows;
+    AITER_CHECK(m64 <= INT32_MAX, "row count must fit in int32");
+    AITER_CHECK(partial_amax.dtype() == AITER_DTYPE_fp32 && partial_amax.is_contiguous() &&
+                    static_cast<int64_t>(partial_amax.numel()) >= blocks,
+                "partial amax needs one fp32 slot per 32 rows");
+
+    int32_t heads         = 1;
+    int32_t seq_heads     = static_cast<int32_t>(m64);
+    const float* mean_ptr = check_k_mean(mean, input, heads, seq_heads);
+    float const* fold_ptr = nullptr;
+    if(fold.numel() > 0)
+    {
+        AITER_CHECK(fold.dtype() == AITER_DTYPE_fp32 && fold.numel() == 1 &&
+                        fold.device_id == input.device_id,
+                    "fold must be one fp32 element on the input's device");
+        fold_ptr = reinterpret_cast<float const*>(fold.data_ptr());
+    }
+
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    float* scale_ptr         = reinterpret_cast<float*>(scale.data_ptr());
+    float* partial_ptr       = reinterpret_cast<float*>(partial_amax.data_ptr());
+    if(blocks == 0)
+    {
+        per_tensor_scale_kernel<<<dim3(1), dim3(kPerTensorThreads), 0, stream>>>(
+            scale_ptr, partial_ptr, 0, static_cast<float>(fp8_max), true, fold_ptr,
+            static_cast<float>(fold_slope));
+        return;
+    }
+
+    const int32_t m       = static_cast<int32_t>(m64);
+    const bool fuse_scale = blocks <= kRotFp8FuseScaleMaxPartials;
+    AITER_DISPATCH_FLOATING16_TYPES_rmTorch(input.dtype(), "quantize_fp8_rotated", [&] {
+        using DTYPE_I            = typename aiter::hip2opus<scalar_t>::type;
+        DTYPE_I const* input_ptr = reinterpret_cast<DTYPE_I const*>(input.data_ptr());
+        uint8_t* out_ptr         = reinterpret_cast<uint8_t*>(out.data_ptr());
+        hadamard_rotate_hd128_amax_kernel<DTYPE_I>
+            <<<dim3(blocks), dim3(kRotFp8Threads), 0, stream>>>(
+                partial_ptr, input_ptr, mean_ptr, heads, seq_heads, m);
+        if(fuse_scale)
+        {
+            hadamard_rotate_hd128_fp8_quant_kernel<DTYPE_I, true>
+                <<<dim3(blocks), dim3(kRotFp8Threads), 0, stream>>>(
+                    out_ptr,
+                    scale_ptr,
+                    input_ptr,
+                    mean_ptr,
+                    heads,
+                    seq_heads,
+                    m,
+                    partial_ptr,
+                    blocks,
+                    static_cast<float>(fp8_max),
+                    fold_ptr,
+                    static_cast<float>(fold_slope));
+        }
+        else
+        {
+            per_tensor_scale_kernel<<<dim3(1), dim3(kPerTensorThreads), 0, stream>>>(
+                scale_ptr,
+                partial_ptr,
+                blocks,
+                static_cast<float>(fp8_max),
+                true,
+                fold_ptr,
+                static_cast<float>(fold_slope));
+            hadamard_rotate_hd128_fp8_quant_kernel<DTYPE_I, false>
+                <<<dim3(blocks), dim3(kRotFp8Threads), 0, stream>>>(
+                    out_ptr, scale_ptr, input_ptr, mean_ptr, heads, seq_heads, m);
+        }
     });
 }
 

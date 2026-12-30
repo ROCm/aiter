@@ -103,4 +103,14 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("partial_amax"),
           py::arg("input"),
           py::arg("fp8_max"));
+    m.def("_quantize_fp8_rotated_hip",
+          &aiter::torch_itfs::quantize_fp8_rotated,
+          py::arg("out"),
+          py::arg("scale"),
+          py::arg("partial_amax"),
+          py::arg("input"),
+          py::arg("mean"),
+          py::arg("fp8_max"),
+          py::arg("fold"),
+          py::arg("fold_slope"));
 }

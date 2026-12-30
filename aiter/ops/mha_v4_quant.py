@@ -235,6 +235,19 @@ def _validate_quant_input(input: Tensor, operation: str) -> None:
         )
 
 
+def _validate_fold_with(
+    input: Tensor, fold_with: Optional[tuple[Tensor, float]]  # noqa: UP045
+) -> tuple[Tensor, float]:
+    if fold_with is None:
+        return input.new_empty((0,), dtype=torch.float32), 0.0
+    fold, multiplier = fold_with
+    if fold.numel() != 1 or fold.dtype != torch.float32 or fold.device != input.device:
+        raise ValueError(
+            "fold_with needs a one-element FP32 K descale on the input's device"
+        )
+    return fold, multiplier
+
+
 def _quantize_per_tensor(
     input: Tensor,
     output_dtype: torch.dtype,
@@ -254,18 +267,7 @@ def _quantize_per_tensor(
     if partial is None:
         blocks = -(-input.numel() // MHA_V4_PER_TENSOR_BLOCK_SIZE)
         partial = input.new_empty((blocks,), dtype=torch.float32)
-    if fold_with is None:
-        fold, multiplier = scale.new_empty((0,)), 0.0
-    else:
-        fold, multiplier = fold_with
-        if (
-            fold.numel() != 1
-            or fold.dtype != torch.float32
-            or fold.device != input.device
-        ):
-            raise ValueError(
-                "fold_with needs a one-element FP32 K descale on the input's device"
-            )
+    fold, multiplier = _validate_fold_with(input, fold_with)
     _quantize_per_tensor_hip(
         output,
         scale,
@@ -366,6 +368,23 @@ def _k_smooth_mean_fake(k: Tensor, sample_rows: int, min_common: float) -> Tenso
     return k.new_empty((k.shape[0], k.shape[2], k.shape[3]), dtype=torch.float32)
 
 
+@compile_ops("module_mha_v4_quant", develop=True)
+def _quantize_fp8_rotated_hip(
+    out: Tensor,
+    scale: Tensor,
+    partial_amax: Tensor,
+    input: Tensor,
+    mean: Tensor,
+    fp8_max: float,
+    fold: Tensor,
+    fold_slope: float,
+) -> None:
+    """Two-pass register Walsh-Hadamard rotation and per-tensor FP8 quantization."""
+
+
+_MHA_V4_ROTATE_FP8_ROWS_PER_BLOCK = 32
+
+
 def quantize_fp8_rotated(
     input: Tensor,
     mean: Optional[Tensor] = None,  # noqa: UP045
@@ -373,10 +392,11 @@ def quantize_fp8_rotated(
 ) -> tuple[Tensor, Tensor]:
     """Rotate hd128 rows, optionally removing `mean` first, then per-tensor FP8 quantize.
 
-    The rotation kernel emits the amax as it goes, so this costs two passes over the tensor
-    rather than three. For Q, `fold_with` = (k_descale, softmax_scale * log2(e)) of the K it
-    meets raises the scale until the kernels' folded QK factor is a power of two, which makes
-    their in-register requantization of Q exact.
+    Runs two register-rotation passes without materialising a full-size rotated buffer, and folds
+    the scale reduction into the quantize pass when the partial array fits in L2. For Q,
+    `fold_with` = (k_descale, softmax_scale * log2(e)) of the K it meets raises the scale until
+    the kernels' folded QK factor is a power of two, which makes their in-register requantization
+    of Q exact.
     """
     if input.dim() < 1 or input.shape[-1] != 128 or not input.is_contiguous():
         raise ValueError("rotated FP8 quantization requires contiguous hd128 input")
@@ -385,13 +405,22 @@ def quantize_fp8_rotated(
             "rotated FP8 quantization requires a BF16 or FP16 input on a GPU, "
             f"got {input.dtype} on {input.device}"
         )
-    rotated = torch.empty_like(input)
-    blocks = -(-(input.numel() // 128) // MHA_V4_ROTATE_ROWS_PER_BLOCK)
+    fold_scale, fold_slope = _validate_fold_with(input, fold_with)
+    blocks = -(-(input.numel() // 128) // _MHA_V4_ROTATE_FP8_ROWS_PER_BLOCK)
+    out = input.new_empty(input.shape, dtype=dtypes.fp8)
+    scale = input.new_empty((1,), dtype=torch.float32)
     partial = input.new_empty((blocks,), dtype=torch.float32)
-    rotate_activation_hd128(rotated, input, mean, partial)
-    return _quantize_per_tensor(
-        rotated, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0, partial, fold_with
+    _quantize_fp8_rotated_hip(
+        out,
+        scale,
+        partial,
+        input,
+        _or_empty(input, mean),
+        torch.finfo(dtypes.fp8).max,
+        fold_scale,
+        fold_slope * MHA_V4_FP8_QK_CODE_SLOPE,
     )
+    return out, scale
 
 
 def block_scale_storage(
