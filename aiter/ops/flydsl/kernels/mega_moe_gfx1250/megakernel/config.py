@@ -137,6 +137,17 @@ def _m31_decode(config) -> bool:
     )
 
 
+def _m31_ep16(config) -> bool:
+    """M3.1 decode at EP16 (8 experts a rank) with unplaced weights."""
+    from ..s1f_ctl import iod_placement_reason
+
+    return (
+        config.world_size == 16
+        and iod_placement_reason() is None
+        and _m31_recipe(config)
+    )
+
+
 def _dsv_recipe(config, *worlds) -> bool:
     """The specialized protocols require the full 384 routed experts."""
     return (
@@ -299,6 +310,12 @@ SLOTS_TILE_M64_TOKENS = {
 #: / 131.5, 80 136.8 / 132.7, 96 145.7 / 133.6, 112 149.1 / 134.7; uniform
 #: 80 130.1 / 132.0, 96 129.0 / 132.4, 112 132.9 / 132.2. EP4 switches at 9
 #: rows an expert (72 tokens per rank).
+#: EP16 (simulated: EP4, -e 32, 8 experts a rank; routed only, routes drawn
+#: from recorded M3.1 expert loads) switches at 5 rows an expert (10 tokens per
+#: rank) and runs _m31_ep16's GEMM tiles up to the 64-row tile. MoE alone, us a
+#: layer, two repeats, before -> after: 8 tokens per rank 48.1 -> 44.6, 16 51.4
+#: -> 46.3, 24 57.1 -> 48.2, 32 53.0 -> 51.7, 40 55.3 -> 55.5; uniform 8 47.7
+#: -> 44.8, 16 48.9 -> 45.8, 24 49.7 -> 46.5. Not yet timed on 16 GPUs.
 #: DSV4.1 Flash (by_shape): a real instance caps slots at SLOTS_RECV (512
 #: tokens per rank at EP4, 1024 at EP2), so its one tile was the 64-row one at
 #: every step. EP4, uniform, MoE alone, us a layer, the step's own tile
@@ -311,6 +328,7 @@ SLOTS_TILE_M64_TOKENS = {
 SLOTS_TILE_STEPS = {
     (6144, 3072): ((13, 16), (23, 32), (None, 64)),  # MiniMax-M3.1
     (6144, 3072, 4): ((9, 16), (23, 32), (None, 64)),  # MiniMax-M3.1, EP4
+    (6144, 3072, 16): ((5, 16), (23, 32), (None, 64)),  # MiniMax-M3.1, EP16
     (5120, 2304, 2): ((8, 16), (16, 32), (None, 64)),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
     (5120, 2304, 8): ((8, 16), (24, 32), (None, 64)),  # DSV4.1 Flash, EP8
@@ -519,6 +537,11 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         # CTAs busy than 12 wide tiles. The 256 x 256 reader consumes
         # the 512 x 128 placed W2 by pairing adjacent K tiles.
         tile.update(tile_n2=256, tile_k2=256, num_buffers2=3, m31_decode=True)
+    if tile["tile_m"] < 64 and _m31_ep16(config):
+        # 8 experts per rank make only 96 GEMM2 items of 512 columns. Split
+        # W2 into 24 columns and read W1 in 512-deep K tiles.
+        tile.update(tile_k=512, num_buffers=2)
+        tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
     if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
         tile["ep4"] = "iod"
         if max_tokens_per_rank > 64:

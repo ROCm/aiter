@@ -643,6 +643,12 @@ def _check_m31_variants(ctx):
             check(t["tile_m"] == m and t.get("m31_decode"), f"EP8 at {n}")
             check((t["tile_n2"], t["tile_k2"]) == (256, 256), "EP8 GEMM2")
         check(not variants[-1][2].get("m31_decode"), "EP8 above 120")
+        variants = mk.slots_variants(config(16, 16384))
+        for n, m in ((8, 16), (10, 16), (11, 32), (24, 32), (46, 32), (47, 64)):
+            (t,) = [t for lo, hi, t in variants if lo < n * 16 <= hi]
+            check(t["tile_m"] == m, f"EP16 at {n}")
+            narrow = (t["tile_k"], t["tile_n2"]) == (512, 256)
+            check(narrow == (m < 64), f"EP16 GEMM tiles at {n}")
         # A receive bound of 8 * 120 can be concentrated on one rank.
         # The direct shared schedule must cover both projections, even
         # when the local tile changes at 64 or 256 tokens.
@@ -665,6 +671,10 @@ def _check_m31_variants(ctx):
             "paired schedule needs exactly one shared expert",
         )
     with patch.dict(os.environ, AITER_MEGAKERNEL="1", AITER_MOE_LOC="1"):
+        check(
+            all(t["tile_k"] == 256 for _, _, t in mk.slots_variants(config(16, 16384))),
+            "placed EP16 weights need their own W1 layout",
+        )
         for world in (2, 4):
             cfg = config(world, 16384)
             variants = mk.compact_variants(cfg)
