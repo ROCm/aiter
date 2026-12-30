@@ -61,6 +61,30 @@ def assert_wheel_build_cache_and_deps_wiring(text: str) -> None:
     build_job = job_body(text, "build_aiter_wheels")
     if ".aiter-pip-cache" in build_job:
         raise AssertionError("pip cache must stay outside the checkout")
+    restore = build_job.split("- name: Restore pip cache", 1)[1].split("- name:", 1)[0]
+    save = build_job.split("- name: Save pip cache", 1)[1].split("- name:", 1)[0]
+    for key_input in (
+        "runner.os",
+        "matrix.python_version",
+        "hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh')",
+    ):
+        if key_input not in restore:
+            raise AssertionError(f"missing pip cache key input: {key_input}")
+    if "github.run_id" in restore or "restore-keys:" in restore:
+        raise AssertionError("pip cache must use a stable, exact dependency key")
+    if "key: &pip_cache_key" not in restore or "key: *pip_cache_key" not in save:
+        raise AssertionError("pip restore and save must share the same key")
+    for guard in (
+        "success()",
+        "github.ref == 'refs/heads/main'",
+        "github.event_name != 'pull_request'",
+        "!matrix.cache_only",
+        "steps.restore_pip_cache.outcome == 'success'",
+        "steps.restore_pip_cache.outputs.cache-hit != 'true'",
+    ):
+        if guard not in save:
+            raise AssertionError(f"missing pip cache save guard: {guard}")
+
     required = [
         "path: ${{ runner.temp }}/aiter-pip-cache",
         "PIP_CACHE_HOST_DIR: ${{ runner.temp }}/aiter-pip-cache",
@@ -72,12 +96,15 @@ def assert_wheel_build_cache_and_deps_wiring(text: str) -> None:
         "if [ -f .aiter-build-deps-ready ]; then",
         '-e AITER_CI_SKIP_BUILD_DEPS="${skip_build_deps}"',
         "chmod -R a+rwX /root/.cache/pip",
+        "AITER_SCCACHE_CONFIG_ONLY=1 . .github/scripts/aiter_sccache_env.sh",
     ]
     missing = [needle for needle in required if needle not in build_job]
     if missing:
         raise AssertionError(
             "build_aiter_wheels is missing cache/deps wiring: " + ", ".join(missing)
         )
+    if "-e AITER_USE_SCCACHE=0" in build_job:
+        raise AssertionError("Record build inputs must not force sccache off")
 
     script = WHEEL_BUILD.read_text(encoding="utf-8")
     script_required = [

@@ -1474,7 +1474,7 @@ def _run_moe_reduction(
 
     skip_dropped: leave out slots whose topk_ids are negative (dropped routes),
     whose rows of target the stage-2 GEMM never writes. With route_experts > 0
-    also leave out ids at or above it, which the sort drops too.
+    also leave out ids at or above it, which the Opus and FlyDSL sorts drop too.
     """
     use_mask = expert_mask is not None
     if (use_mask or skip_dropped) and topk_ids is None:
@@ -2756,7 +2756,7 @@ def _flydsl_moe_stage2_impl(
                 topk_ids,
                 streaming_loads=b_dtype == "bf16",
                 skip_dropped=skip_dropped_routes,
-                route_experts=E if b_dtype == "bf16" and skip_dropped_routes else 0,
+                route_experts=E if skip_dropped_routes else 0,
             )
             if use_valid_token_count and b_dtype == "bf16":
                 # The sort leaves out the tokens past the local count
@@ -3001,6 +3001,7 @@ def _flydsl_moe_stage2_impl(
             fp8_scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
             fp8_pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
             skip_dropped=skip_dropped_routes,
+            route_experts=E if skip_dropped_routes else 0,
         )
     return out
 
@@ -3070,8 +3071,8 @@ def flydsl_moe_stage2(
         slots. expert_mask is [num_experts] i32, topk_ids is [token_num, topk] i32.
 
     skip_dropped_routes: with mode="reduce", leave out slots whose topk_ids are
-        negative (dropped routes), whose per-slot rows the GEMM never writes. With
-        bf16 weights also those whose expert id is out of range.
+        negative (dropped routes) or at or above the expert count, whose per-slot
+        rows the GEMM never writes.
     use_valid_token_count: a16w-mix only; the atomic epilog bounds scatter rows
         by num_valid_ids[1] (the sort's real token count) when out is padded,
         and mode="reduce" with bf16 weights zeroes the rows of out from that
