@@ -1084,6 +1084,80 @@ def test_mha_v4_per_tensor_quantization_handles_zero(quantize):
     assert torch.equal(scale, torch.ones_like(scale))
 
 
+def test_mha_v4_direct_eager_dispatch_contract():
+    """Direct-eager ops bind cleanly while keeping meta, FakeTensorMode and torch.compile intact."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import aiter.ops.mha_v4_quant as quant_module
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    for mod, names in (
+        (
+            mha_v4_module,
+            (
+                "mha_v4_sparse_work_table",
+                "_fmha_v4_fwd",
+                "_fmha_v4_fwd_sparse",
+                "_fmha_v4_fwd_thd",
+                "_fmha_v4_fwd_sol",
+            ),
+        ),
+        (
+            quant_module,
+            (
+                "_rotate_activation_hd128",
+                "rotate_activation_mxfp8_quant",
+                "rotate_activation_mxfp8_quant_k_hd256",
+                "rotate_activation_mxfp6_quant",
+                "rotate_activation_mxfp6_quant_k",
+                "_quantize_v_mxfp6_fp6_p_hip",
+                "rotate_activation_mxfp4_quant",
+                "rotate_activation_mxfp4_quant_k",
+                "_quantize_v_mxfp4_hip",
+                "_quantize_v_mxfp4_fp6_p_hip",
+                "_k_smooth_mean_hip",
+            ),
+        ),
+    ):
+        for name in names:
+            eager_args = getattr(getattr(mod, name), "_eager_args", None)
+            assert eager_args is not None and eager_args.bind is not None, name
+
+    # Bare meta tensors and FakeTensorMode must still dispatch through the registered fakes.
+    meta = torch.empty((1, 64, 2, 128), device="meta", dtype=torch.bfloat16)
+    mq, mqs = quantize_mxfp8_q(meta, 1.0)
+    assert mq.is_meta and mq.shape == meta.shape and mqs.shape == (1, 64, 2, 4)
+    mk = k_smooth_mean(meta, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
+    assert mk.is_meta and mk.shape == (1, 2, 128)
+
+    with FakeTensorMode():
+        fake = torch.empty((1, 64, 2, 128), device="cuda", dtype=torch.bfloat16)
+        fq, fqs = quantize_mxfp8_q(fake, 1.0)
+        assert fq.shape == fake.shape and fqs.shape == (1, 64, 2, 4)
+
+    # torch.compile must still trace the registered custom ops, not inline their bodies.
+    if get_gfx_runtime() == "gfx950":
+        seen_ops: list[str] = []
+
+        def capture(gm, example_inputs):
+            seen_ops.extend(
+                str(node.target)
+                for node in gm.graph.nodes
+                if node.op == "call_function"
+            )
+            return gm
+
+        x = torch.randn((1, 64, 2, 128), device="cuda", dtype=torch.bfloat16)
+        compiled = torch.compile(
+            lambda t: quantize_mxfp8_q(t, 1.0), backend=capture, fullgraph=True
+        )
+        cq, cqs = compiled(x)
+        eq, eqs = quantize_mxfp8_q(x, 1.0)
+        assert any("mha_v4_quantize_mxfp8_q" in name for name in seen_ops), seen_ops
+        assert torch.equal(cq.view(torch.uint8), eq.view(torch.uint8))
+        assert torch.equal(cqs, eqs)
+
+
 def test_mha_v4_raw_buffer_sizes_are_stable():
     assert fp6_k_raw_buffer_sizes(1, 128, 1) == (17408 + 256, 128 * 4 + 64)
     assert fp6_k_raw_buffer_sizes(2, 129, 3) == (

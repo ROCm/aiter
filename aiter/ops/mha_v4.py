@@ -142,6 +142,13 @@ __all__ = (
 )
 
 
+_len_torch_dispatch_stack = torch._C._len_torch_dispatch_stack
+_are_functorch_transforms_active = torch._C._are_functorch_transforms_active
+_is_tracing = torch._C._is_tracing
+_is_grad_enabled = torch._C.is_grad_enabled
+_has_torch_function = torch._C._has_torch_function
+
+
 def _launch_op(name: str):
     """Register a kernel launcher as a custom op writing `out` and, if it takes one, `lse`, for
     torch.compile.
@@ -159,7 +166,21 @@ def _launch_op(name: str):
 
         @functools.wraps(fn)
         def launch(*args, **kwargs):
-            if torch.compiler.is_compiling():
+            if (
+                torch.compiler.is_compiling()
+                or _len_torch_dispatch_stack()
+                or _are_functorch_transforms_active()
+                or _is_tracing()
+                or (
+                    args
+                    and isinstance(args[0], Tensor)
+                    and (
+                        args[0].is_meta
+                        or (_is_grad_enabled() and args[0].requires_grad)
+                    )
+                )
+                or _has_torch_function((*args, *kwargs.values()) if kwargs else args)
+            ):
                 return op(*args, **kwargs)
             return fn(*args, **kwargs)
 
@@ -180,7 +201,11 @@ def _mha_v4_sparse_work_table_fake(
     return lut_count.new_empty(batch * nhead * q_tiles, dtype=torch.int32)
 
 
-@compile_ops("module_fmha_v4_fwd", gen_fake=_mha_v4_sparse_work_table_fake)
+@compile_ops(
+    "module_fmha_v4_fwd",
+    gen_fake=_mha_v4_sparse_work_table_fake,
+    direct_eager=True,
+)
 def mha_v4_sparse_work_table(
     lut_count: Tensor,
     batch: int,
@@ -1119,6 +1144,7 @@ def _fmha_v4_fwd_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd",
     gen_fake=_fmha_v4_fwd_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd(
     q: Tensor,
@@ -1250,6 +1276,7 @@ def _fmha_v4_fwd_sparse_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd_sparse",
     gen_fake=_fmha_v4_fwd_sparse_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd_sparse(
     q: Tensor,
@@ -1374,6 +1401,7 @@ def _fmha_v4_fwd_thd_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd_thd",
     gen_fake=_fmha_v4_fwd_thd_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd_thd(
     q: Tensor,
@@ -1495,6 +1523,7 @@ def _fmha_v4_fwd_sol_fake(
     "module_fmha_v4_fwd",
     fc_name="fmha_v4_fwd_sol",
     gen_fake=_fmha_v4_fwd_sol_fake,
+    direct_eager=True,
 )
 def _fmha_v4_fwd_sol(
     q: Tensor,
@@ -1533,7 +1562,7 @@ def _fmha_v4_fwd_sol(
 ) -> None: ...
 
 
-@torch.library.custom_op("aiter::mha_v4_fwd_sol_launch", mutates_args=("out", "lse"))
+@_launch_op("aiter::mha_v4_fwd_sol_launch")
 def _mha_v4_fwd_sol_launch(
     q: Tensor,
     k: Tensor,
