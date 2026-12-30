@@ -5,13 +5,14 @@ scales).
 
 Claims `fused_moe_` calls with `QuantType.per_1x32` and `dtypes.i4x2` weights on gfx942
 and gfx950 whose activations stay bf16: Silu and SiTUv2, g1u1, separated gate/up,
-outside AITER_ONLINE_TUNE, without global scales, scatter, HERD
-routing, deterministic mode or registered presort. These resolve to the legacy untuned
-a16wi4 FlyDSL fallback or a tuned FlyDSL `abf16_wint4` row; neither stage quantizes.
-Calls with `doweight_stage1` (no a16wi4 segment applies the routing weights in stage
-1), 1-stage tuned rows legacy keeps (the ones it discards, v2 discards too) and any
-other tuned row are declined back to the legacy code. Interleaved gate/up is not
-claimed (legacy runs the same kernels, todo 5.8).
+without global scales, scatter, HERD routing, deterministic mode, registered presort or
+caller activation scales (no kernel reads them: `local.per_1x32_scale_ignored`), with
+num_local_tokens. These resolve to the legacy untuned a16wi4 FlyDSL fallback or a tuned
+FlyDSL `abf16_wint4` row; neither stage quantizes. Calls with `doweight_stage1` (the
+a16w-mix stages never apply the routing weights: legacy's output is wrong, todo 5.70),
+1-stage tuned rows legacy keeps (the ones it discards, v2 discards too) and any other
+tuned row are declined back to the legacy code. Interleaved gate/up is not claimed
+(legacy runs the same kernels, todo 5.8).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See

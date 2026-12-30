@@ -22,7 +22,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.utils import env
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep
+from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_keep, _current_device
 
 # RTA can be enabled if accuracy is acceptable. Simplified RTA may reverse NaNs although it should not
 #  occur in practice, so use with caution.
@@ -93,7 +93,8 @@ def _ptr(t):
 # A Float32 pointer argument for a scale the kernel never reads.
 UNREAD_SCALE = flyc.from_c_void_p(fx.Float32, 0)
 
-# The function each launcher's first launch compiled or loaded.
+# The function each launcher's first launch on a GPU compiled or loaded, by
+# (launcher, GPU): a compiled one launches only on the GPU it was built on.
 _COMPILED = {}
 
 
@@ -106,12 +107,13 @@ def launch_compiled(exe, stream, *args):
     COMPILE_ONLY (a prebuild, a preload, an AOT dry run) nothing is launched,
     whether or not a function is kept, and nothing is kept: the kept function
     is left for when execution resumes, as ``_run_compiled`` leaves its own."""
-    compiled = None if env.compile.compile_only else _COMPILED.get(exe)
+    key = (exe, _current_device())
+    compiled = None if env.compile.compile_only else _COMPILED.get(key)
     if compiled is None:
         typed = [_ptr(arg) if isinstance(arg, torch.Tensor) else arg for arg in args]
         compiled = _compile_and_keep(exe, *typed, stream)
         if compiled is not None and not env.compile.compile_only:
-            _COMPILED[exe] = compiled
+            _COMPILED[key] = compiled
         return
     compiled(
         *[arg.data_ptr() if isinstance(arg, torch.Tensor) else arg for arg in args],
