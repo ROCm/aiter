@@ -684,9 +684,7 @@ def _check_m31_variants(ctx):
             check(mk._reads_placed(t, cfg), "IOD M3.1 tile incompatible")
         check(prev == mk.slots_recv_cap(cfg), "IOD EP8 slots cap")
         for tokens in (64, 65, 92, 93, 99, 108, 109, 120, 128):
-            tile = sh.shared_tile(
-                6144, 3072, tokens, 16, m31_decode=True, m31_iod=True
-            )
+            tile = sh.shared_tile(6144, 3072, tokens, 16, m31_decode=True, m31_iod=True)
             ctas, direct = sh.shared_set(
                 6144, 3072, 8, tokens, 1, tile, m31_decode=True
             )

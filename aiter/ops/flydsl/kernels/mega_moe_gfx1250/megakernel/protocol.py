@@ -406,7 +406,7 @@ def start(kc):
         # Slots and STREAM share a control block across placed and plain
         # layers of one variant. Even a plain layer must clear the next
         # parity's second head, including the slots tail above decode.
-        if const_expr(STREAM or not COMPACT):  # noqa: SIM102
+        if const_expr(STREAM or not COMPACT):  # noqa: SIM102 - preserve DSL staging
             if lane == fx.Int32(0):
                 buffer_store(
                     fx.Int32(0),

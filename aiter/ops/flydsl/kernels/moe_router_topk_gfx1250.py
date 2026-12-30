@@ -3,9 +3,8 @@
 
 """MoE router GEMM + biased sigmoid top-k in one gfx1250 launch (FlyDSL).
 
-Adapted from the M3.1 router at ca93d89fc2. The EP path combines the
-BF16 split-K GEMM and biased sigmoid top-k for 128 experts. It keeps the
-original buffer layout, fragment loads and cluster synchronization.
+Combines the BF16 split-K router GEMM and the biased sigmoid top-k of
+MiniMax-M3.1 (128 experts) and reproduces the results of the separate pair.
 
 * Logits. The FlyDSL GEMM (``gemm_a16w16_kernel_gfx1250``) computes every
   16x16 (expert, token) block as ``split_k`` WMMA chains: chain ``s`` covers K
@@ -287,12 +286,11 @@ def build_moe_router_topk_module(
             score = fx.Float32(rocdl.rcp(T.f32, fx.Float32(1.0) + e2))
             # The reference flushes denormals (score >= 0 or NaN).
             score = (score < fx.Float32(FLT_MIN)).select(fx.Float32(0.0), score)
-            is_nan = score != score  # noqa: PLR0124 - device NaN test
-            orig.append(is_nan.select(fx.Float32(0.0), score))
+            orig.append(fx.isnan(score).select(fx.Float32(0.0), score))
             v = score
             if has_bias:
                 v = v + bias_v[i]
-            v = (v != v).select(fx.Float32(neg_inf), v)  # noqa: PLR0124
+            v = fx.isnan(v).select(fx.Float32(neg_inf), v)
             vals.append(v)
             idxs.append(lane + WAVE * i)
 
