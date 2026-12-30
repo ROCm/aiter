@@ -29,6 +29,7 @@ from op_tests.test_mla_sparse_prefill import (
 )
 
 native = importlib.import_module("aiter.ops.mla_sparse_prefill_v41_asm")
+public = importlib.import_module("aiter.ops.mla_sparse_prefill")
 _SCALE = 512**-0.5
 _ORDER = [
     "q_nope",
@@ -76,7 +77,7 @@ def _invoke(
     partial_lse=None,
     softmax_scale=_SCALE,
 ):
-    return native._asm_sparse_prefill_v41(
+    return public.mla_sparse_prefill_v41_fused(
         **inputs,
         softmax_scale=softmax_scale,
         num_kv_splits=splits,
@@ -193,22 +194,19 @@ def test_wrapper_uses_exact_kernel_order(monkeypatch, splits):
 
 @pytest.mark.parametrize(
     "n,topk,splits",
-    [(8, 512, 1), (32, 512, 1), (32, 1024, 4), (64, 1024, 2), (96, 1024, 1)],
+    [(8, 512, 10), (32, 512, 4), (32, 1024, 4), (64, 1024, 2), (96, 1024, 1)],
 )
 def test_auto_split_matches_forced(n, topk, splits):
     data = _make_inputs_v41(
-        n, 64, topk, 128, topk=topk, window=128, prefix_fp4=True, seed=0
+        n, 64, topk, 128, topk=topk, window=128, prefix_fp4=True, seed=4701
     )
     x = _prepare_v41_qo_inputs(data)
-    assert (
-        native._auto_v41_asm_splits(
-            n,
-            x["kv_indices_prefix"].numel() + x["kv_indices_extend"].numel(),
-            prefix_nnz=x["kv_indices_prefix"].numel(),
-            prefix_rows=x["unified_kv"].shape[0],
-        )
-        == splits
-    )
+    assert native._auto_v41_plan(
+        n,
+        x["kv_indices_prefix"].numel(),
+        x["kv_indices_extend"].numel(),
+        x["unified_kv"].shape[0],
+    ) == (0, splits)
     a, b = _invoke(x, None), _invoke(x, splits)
     for x, y in zip(a, b):
         _equal(x, y)
@@ -217,11 +215,18 @@ def test_auto_split_matches_forced(n, topk, splits):
 @pytest.mark.parametrize(
     "n,pool,topk,splits",
     [
-        (8, 65536, 512, 4),
-        (16, 65536, 512, 4),
-        (8, 65536, 1024, 8),
-        (16, 65536, 1024, 8),
-        (32, 65536, 512, 1),
+        (1, 65536, 512, 10),
+        (8, 65536, 512, 10),
+        (9, 65536, 512, 10),
+        (16, 65536, 512, 10),
+        (17, 65536, 512, 4),
+        (63, 65536, 512, 4),
+        (64, 65536, 512, 4),
+        (65, 65536, 512, 1),
+        (96, 65536, 512, 1),
+        (8, 65536, 1024, 9),
+        (16, 65536, 1024, 9),
+        (32, 65536, 512, 4),
         (32, 1048576, 512, 4),
         (48, 65536, 1024, 4),
         (64, 65536, 1024, 4),
@@ -229,7 +234,7 @@ def test_auto_split_matches_forced(n, topk, splits):
 )
 def test_tuned_auto_split_matches_forced(n, pool, topk, splits):
     data = _make_inputs_v41(
-        n, 64, pool, 128, topk=topk, window=128, prefix_fp4=True, seed=0
+        n, 64, pool, 128, topk=topk, window=128, prefix_fp4=True, seed=4701
     )
     x = _prepare_v41_qo_inputs(data)
     ref = _ref_mla_sparse_prefill_qo(x, data["ref"], _SCALE)
@@ -510,9 +515,6 @@ def test_native_entry_checks_before_launch(bad):
 
 # Metadata-only capability and dispatcher checks share this existing suite.
 
-public = importlib.import_module("aiter.ops.mla_sparse_prefill")
-
-
 query = public.get_mla_sparse_prefill_v41_backend
 
 
@@ -634,7 +636,8 @@ class TestV41Capability:
         assert "get_mla_sparse_prefill_v41_backend" in public.__all__
         if not aiter.AITER_AOT_IMPORT:
             assert aiter.get_mla_sparse_prefill_v41_backend is query
-        assert "_asm_sparse_prefill_v41" in public.__all__
+        assert "mla_sparse_prefill_v41_fused" in public.__all__
+        assert public.mla_sparse_prefill_v41_fused is native._asm_sparse_prefill_v41
 
     @pytest.mark.parametrize("gfx,n,h,d,prefix,scale,layout,asm,expected", CASES)
     def test_query_matches_automatic_dispatch(
@@ -710,7 +713,7 @@ class TestV41Capability:
         for name in ("empty", "zeros", "full", "tensor"):
             monkeypatch.setattr(torch, name, forbidden)
         monkeypatch.setattr(torch.Tensor, "item", forbidden)
-        monkeypatch.setattr(public, "_asm_sparse_prefill_v41", forbidden)
+        monkeypatch.setattr(public, "mla_sparse_prefill_v41_fused", forbidden)
         monkeypatch.setattr(public, "_opus_sparse_prefill_v41", forbidden)
         monkeypatch.setattr(public, "compile_ops", forbidden)
         assert (
@@ -820,7 +823,7 @@ class TestV41Capability:
             pytest.fail("provider path should not probe or execute a native backend")
 
         monkeypatch.setattr(public, "get_mla_sparse_prefill_v41_backend", unexpected)
-        monkeypatch.setattr(public, "_asm_sparse_prefill_v41", unexpected)
+        monkeypatch.setattr(public, "mla_sparse_prefill_v41_fused", unexpected)
         monkeypatch.setattr(public, "_opus_sparse_prefill_v41", unexpected)
         # The public spelling still takes `out`; v3 is what a provider is offered,
         # and it carries no output buffer. A call that names one does not reach
@@ -867,6 +870,31 @@ class TestV41Capability:
                 q_dtype=torch.bfloat16,
             )
             == "asm"
+        )
+
+    @pytest.mark.parametrize(
+        "rope_dim,cos_dtype,sin_dtype,expected",
+        [
+            (64, torch.bfloat16, torch.bfloat16, "asm"),
+            (32, torch.bfloat16, torch.bfloat16, None),
+            (64, torch.float32, torch.bfloat16, None),
+            (64, torch.bfloat16, torch.float32, None),
+        ],
+    )
+    def test_asm_query_checks_rope_metadata(
+        self, runtime, rope_dim, cos_dtype, sin_dtype, expected
+    ):
+        assert (
+            query(
+                "cuda:0",
+                (8, 64, 512),
+                unified_kv_dtype=torch.uint8,
+                q_dtype=torch.bfloat16,
+                rope_dim=rope_dim,
+                cos_dtype=cos_dtype,
+                sin_dtype=sin_dtype,
+            )
+            == expected
         )
 
     def test_asm_query_checks_kv_dtypes_without_q_scale(self, runtime):
@@ -967,3 +995,141 @@ class TestV41Capability:
             == 3
         )
         assert calls == [(16, 16000, 256)]
+
+
+@pytest.mark.parametrize("order", [(1, 4, 1, 2, 16, 1), (8, 1, 3, 7, 15, 1, 8)])
+def test_passes_switch_keeps_output_and_workspace_contract(order):
+    data = _make_inputs_v41(
+        8, 64, 1536, 256, topk=512, window=128, prefix_fp4=True, seed=2026
+    )
+    x = _prepare_v41_qo_inputs(data)
+    ref = _ref_mla_sparse_prefill_qo(x, data["ref"], _SCALE)
+    seen = {}
+    for width in order:
+        got = _invoke(x, width)
+        _check_v41_qo_output(got, ref, x)
+        if width in seen:
+            for actual, expected in zip(got, seen[width]):
+                _equal(actual, expected)
+        seen[width] = got
+
+
+@pytest.mark.parametrize(
+    "k,base,remainder,width",
+    [(1024, b, 8, s) for b in (256, 512) for s in (2, 4, 8, 16)]
+    + [(512, b, r, 8) for b, r in ((256, 1), (256, 16), (512, 1), (512, 8))],
+)
+def test_tail_clusters_and_uniform_contract(monkeypatch, k, base, remainder, width):
+    n, window = base + remainder, 128
+    data = _make_inputs_v41(
+        n, 64, 1024, 1024, topk=k, window=window, prefix_fp4=True, seed=4702
+    )
+    dev = data["kernel"]["kv"].device
+    ip = torch.arange(n + 1, device=dev, dtype=torch.int32) * window
+    ix = torch.arange(window, device=dev, dtype=torch.int32).repeat(n)
+    for source in (data["kernel"], data["ref"]):
+        source.update(kv_indptr_extend=ip, kv_indices_extend=ix)
+    x = _prepare_v41_qo_inputs(data)
+    if k == 1024:
+        monkeypatch.setitem(native._V41_TAIL, (k, window, n), width)
+    orig = native.asm_mla_sparse_prefill_v41_fwd
+    seen = []
+
+    def capture(*args):
+        seen.append((args[14], tuple(args[17].shape) if args[17] is not None else None))
+        return getattr(orig, "_eager_body", orig)(*args)
+
+    monkeypatch.setattr(native, "asm_mla_sparse_prefill_v41_fwd", capture)
+    auto = _invoke(x, None)
+    assert seen == [(((base // width) << 16) | width, (remainder, width, 65, 512))]
+    plain = _invoke(x, 1)
+    assert seen[-1] == (1, None)
+    tail = dict(x)
+    for key in ("q_nope", "positions"):
+        tail[key] = x[key][base:].contiguous()
+    for suffix in ("prefix", "extend"):
+        ptr, ids = "kv_indptr_" + suffix, "kv_indices_" + suffix
+        start = int(x[ptr][base])
+        tail[ptr] = x[ptr][base:] - start
+        tail[ids] = x[ids][start:].contiguous()
+    end = _invoke(tail, width)
+    for actual, body, last in zip(auto, plain, end):
+        _equal(actual[:base], body[:base])
+        _equal(actual[base:], last)
+    out = [torch.empty_like(z) for z in auto]
+    _invoke(x, None, out=out[0], out_scale=out[1])
+    for v, w in zip(auto, out):
+        _equal(v, w)
+    r = torch.empty((n, 1, 65, 512), dtype=torch.float32, device=dev)
+    lse = torch.empty((n, 1, 64), dtype=torch.float32, device=dev)
+    supplied = _invoke(x, None, partial_r=r, partial_lse=lse)
+    assert seen[-1] == (1, None)
+    for v, w in zip(supplied, plain):
+        _equal(v, w)
+    _check_v41_qo_output(auto, _ref_mla_sparse_prefill_qo(x, data["ref"], _SCALE), x)
+
+
+def test_tail_dispatch_policy():
+    for (k, win, n), s in native._V41_TAIL.items():
+        body = n // 256 * 256
+        assert 0 < n - body < 256 and (n - body) * s <= 256
+        assert native._auto_v41_plan(n, k * n, win * n, 325720576) == (body // s, s)
+    for (pool, k, nnz, n), s in native._V41_SMALL.items():
+        assert native._auto_v41_plan(n, n * k, nnz, pool) == (0, s)
+    for n in [256, 512, 768, 1024, 65535]:
+        assert native._auto_v41_plan(n, 512 * n, 128 * n, 65536) == (0, 1)
+    assert native._auto_v41_plan(264, 512 * 264 + 1, 128 * 264, 65536) == (0, 1)
+    assert native._auto_v41_plan(264, 512 * 264, 128 * 264 - 1, 65536) == (32, 8)
+
+
+def test_topk512_ranges():
+    assert not any(k == 512 for _, k, _, _ in native._V41_SMALL)
+    assert not any(k == 512 for k, _, _ in native._V41_TAIL)
+    for n in range(1, 1281):
+        expected = (0, 10 if n <= 16 else 4 if n <= 64 else 1)
+        if 256 < n <= 272:
+            expected = (32, 8)
+        if 512 < n <= 520:
+            expected = (64, 8)
+        for pool, nnz in [(65536, n * 128), (100000, n * (n + 1) // 2)]:
+            assert native._auto_v41_plan(n, n * 512, nnz, pool) == expected
+
+
+@pytest.mark.parametrize("k", [512, 1024])
+def test_auto_small_table_and_scratch_contract(k):
+    rows = [
+        (p, n, nnz, s)
+        for (p, topk, nnz, n), s in native._V41_SMALL.items()
+        if topk == k
+    ]
+    if k == 512:
+        rows = [
+            (65536, 8, 36, 10),
+            (65536, 17, 2176, 4),
+            (1048576, 64, 2080, 4),
+            (65536, 65, 2145, 1),
+        ]
+    assert rows
+    for pool, n, nnz, width in rows:
+        data = _make_inputs_v41(
+            n, 64, pool, 128, topk=k, window=128, prefix_fp4=True, seed=4703
+        )
+        dev = data["kernel"]["kv"].device
+        if nnz == n * 128:
+            ip = torch.arange(n + 1, device=dev, dtype=torch.int32) * 128
+            ix = torch.arange(128, device=dev, dtype=torch.int32).repeat(n) % n
+            data["kernel"].update(kv_indptr_extend=ip, kv_indices_extend=ix)
+        x = _prepare_v41_qo_inputs(data)
+        assert x["kv_indices_extend"].numel() == nnz
+        auto = _invoke(x, None)
+        expected = _invoke(x, width)
+        for a, b in zip(auto, expected):
+            _equal(a, b)
+        old_width = native._auto_v41_asm_splits(
+            n, n * k + nnz, prefix_nnz=n * k, prefix_rows=pool
+        )
+        r = torch.empty((n, old_width, 65, 512), dtype=torch.float32, device=dev)
+        lse = torch.empty((n, old_width, 64), dtype=torch.float32, device=dev)
+        provided = _invoke(x, None, partial_r=r, partial_lse=lse)
+        for a, b in zip(provided, _invoke(x, old_width)):
+            _equal(a, b)

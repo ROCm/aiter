@@ -8,6 +8,10 @@
         "waves_per_eu": 1,
         "NUM_KSPLIT": 1,
         "cache_modifier": null,
+        "CTAS_M": 1,
+        "CTAS_N": 1,
+        "FUSED_STORE": false,
+        "BATCH_FIRST": true,
         "kernel_type": "bandwidth_bound"
     }
 }
