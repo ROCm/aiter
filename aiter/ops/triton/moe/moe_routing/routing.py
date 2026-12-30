@@ -658,7 +658,7 @@ def ep_sort_routing(
         HAS_DST_ROW=dst_row is not None,
     )
 
-    topk_indx = torch.empty(n_gates, dtype=torch.int32, device=device)
+    topk_indx = torch.empty(n_gates + 128, dtype=torch.int32, device=device)[:n_gates]
     gate_indx = torch.empty(n_gates, dtype=torch.int32, device=device)
     gate_scal = torch.empty(n_gates, dtype=torch.float32, device=device)
     _ep_scatter_atomic_expt_data_kernel[(num_local_experts + n_ctas,)](

@@ -5,6 +5,7 @@
 import functools
 
 import flydsl.compiler as flyc
+from flydsl._mlir.dialects import llvm
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl, tdm_ops
 from flydsl.expr.rocdl.cluster import cluster_barrier
@@ -116,10 +117,10 @@ def validate_gemm_gfx1250_config(
     if block_m % (m_waves * mma_m) or block_n % (n_waves * mma_n) or block_k % mma_k:
         raise ValueError("tile dimensions must be divisible by the WMMA atom")
     if not (
-        1 <= block_m // (m_waves * mma_m) <= 8
-        and 1 <= block_n // (n_waves * mma_n) <= 8
+        1 <= block_m // (m_waves * mma_m) <= 10
+        and 1 <= block_n // (n_waves * mma_n) <= 10
     ):
-        raise ValueError("each wave must compute 1..8 WMMA tiles along M and N")
+        raise ValueError("each wave must compute 1..10 WMMA tiles along M and N")
     if block_m % waves or block_n % waves:
         raise ValueError("each wave must own a whole number of A and B rows")
     elem_bits = GEMM_DTYPE_BITS.get(dtype_id)
@@ -143,7 +144,7 @@ def validate_gemm_gfx1250_config(
         raise ValueError("the output tile must support whole-workgroup 16-byte stores")
     out_vec_elems = STORE_VEC_BITS // out_bits
     threads = waves * WAVE_SIZE
-    if (
+    if not interleave and (
         block_n % out_vec_elems
         or threads % (block_n // out_vec_elems)
         or block_m * block_n % (threads * out_vec_elems)
@@ -867,6 +868,18 @@ def build_gemm_gfx1250(
                             fx.ptr_store(
                                 values[i], shared_out + (row + i) * block_n + col
                             )
+            if const_expr(interleave):
+                llvm.InlineAsmOp(
+                    None,
+                    [
+                        fx.Int32(fx.ptrtoint(shared_out)).ir_value(),
+                        fx.Int32(0).ir_value(),
+                    ],
+                    "s_wait_dscnt 0x0\n\ts_wait_alu depctr_va_vdst(0)\n\tds_or_b32 $0, $1\n\t"
+                    "s_wait_alu depctr_vm_vsrc(0)\n\ts_wait_dscnt 0x0",
+                    "v,v,~{memory}",
+                    has_side_effects=True,
+                )
             fx.gpu.barrier()
 
             def commit_output(values, row, col):

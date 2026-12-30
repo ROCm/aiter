@@ -96,7 +96,7 @@ def create_wmma_layouts(num_warps, warp_bases=None):
     return (wmma_layout, operand_a, operand_b)
 
 
-@gluon.jit(repr=_gemm_a16w16_bandwidth_bound_repr)
+@gluon.jit(repr=_gemm_a16w16_bandwidth_bound_repr, do_not_specialize=["M"])
 def _gemm_a16w16_bandwidth_bound_kernel(
     a_ptr,
     b_ptr,
@@ -129,6 +129,14 @@ def _gemm_a16w16_bandwidth_bound_kernel(
     num_pid_m = gl.cdiv(M, BLOCK_M)
     pid_m = pid % num_pid_m
     pid_n = pid // num_pid_m
+    if BLOCK_N < 128:
+        LINE: gl.constexpr = 128 // BLOCK_N
+        num_pid = num_pid_m * gl.cdiv(N, BLOCK_N)
+        if N % 128 == 0 and num_pid % (8 * LINE) == 0:
+            of_chiplet = pid // 8
+            line = of_chiplet // LINE * 8 + pid % 8
+            pid_m = line % num_pid_m
+            pid_n = line // num_pid_m * LINE + of_chiplet % LINE
 
     # Descriptors start at this block's (M, N) offset by biasing the base
     # pointer — subsequent async_loads use [0, 0] and step only along K.
@@ -418,6 +426,24 @@ def _gemm_a16w16_bandwidth_bound_kernel(
 
 
 @gluon.jit
+def _lds_to_stores(num_warps: gl.constexpr):
+    lanes = gl.arange(
+        0, 32 * num_warps, layout=gl.BlockedLayout([1], [32], [num_warps], [0])
+    )
+    gl.inline_asm_elementwise(
+        "s_wait_alu depctr_vm_vsrc(0)\n\tv_mov_b32_e32 $0, 0\n\t"
+        "s_wait_alu depctr_va_vdst(0)\n\ts_mov_b32 exec_lo, 0x3f\n\tds_or_b32 $0, $0\n\t"
+        "s_mov_b32 exec_lo, -1\n\ts_wait_dscnt 0x0\n\t"
+        "s_wait_alu depctr_vm_vsrc(0)",
+        "=&v,v",
+        args=[lanes],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _store_tile_from_registers(
     c_ptr,
     c_vals,
@@ -447,7 +473,7 @@ def _store_tile_from_registers(
     gl.amd.gfx1250.buffer_store(c_vals, c_base, offs_c, mask=mask_c)
 
 
-@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
+@gluon.jit(repr=_gemm_a16w16_compute_bound_repr, do_not_specialize=["M"])
 def _gemm_a16w16_compute_bound_kernel(
     a_ptr,
     b_ptr,
@@ -916,6 +942,7 @@ def _gemm_a16w16_compute_bound_kernel(
             layout=SHARED_LAYOUT_C,
         )
         c_buffer.store(accumulator.to(c_ptr.type.element_ty))
+        _lds_to_stores(gl.num_warps())
 
         # Ensure all wavefronts have finished writing to LDS before TDM reads it.
         gl.barrier()

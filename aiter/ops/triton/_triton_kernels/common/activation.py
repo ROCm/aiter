@@ -62,6 +62,12 @@ def _relu6(x):
     return tl.minimum(tl.maximum(0.0, x), 6.0)
 
 
+@triton.jit
+def _relu2(x):
+    x = tl.maximum(x, 0.0)
+    return x * x
+
+
 def _get_activation_from_str(activation: str):
     mapping = {
         "gelu": _gelu,
@@ -72,6 +78,7 @@ def _get_activation_from_str(activation: str):
         "silu_exp2": _silu_exp2,
         "silu_exp2_fast": _silu_exp2_fast,
         "relu": _relu,
+        "relu2": _relu2,
         "relu6": _relu6,
     }
     return mapping[activation]

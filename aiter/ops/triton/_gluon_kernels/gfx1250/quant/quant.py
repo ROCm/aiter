@@ -23,6 +23,24 @@ _gluon_dynamic_mxfp4_quant_kernel_gfx1250_repr = make_kernel_repr(
 
 
 @gluon.jit
+def _lds_to_stores(num_warps: gl.constexpr):
+    lanes = gl.arange(
+        0, 32 * num_warps, layout=gl.BlockedLayout([1], [32], [num_warps], [0])
+    )
+    gl.inline_asm_elementwise(
+        "s_wait_alu depctr_vm_vsrc(0)\n\tv_mov_b32_e32 $0, 0\n\t"
+        "s_wait_alu depctr_va_vdst(0)\n\ts_mov_b32 exec_lo, 0x3f\n\tds_or_b32 $0, $0\n\t"
+        "s_mov_b32 exec_lo, -1\n\ts_wait_dscnt 0x0\n\t"
+        "s_wait_alu depctr_vm_vsrc(0)",
+        "=&v,v",
+        args=[lanes],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _mxfp4_downcast_op(
     x,
     BLOCK_SIZE_N: gl.constexpr,
@@ -89,6 +107,7 @@ def _mxfp4_quant_tile(
 
     out_buf = out_smem.index(compute_idx % NUM_BUFFERS)
     out_buf.store(out_fp4)
+    _lds_to_stores(gl.num_warps())
     gl.barrier()
     gl.amd.gfx1250.tdm.async_store(
         out_desc,
@@ -342,6 +361,7 @@ def _mxfp8_quant_tile(
     gl.amd.gfx1250.tdm.async_wait(STORE_WAIT)
     out_smem.index(store_slot).store(out_fp8)
     bs_smem.index(store_slot).store(bs_e8m0)
+    _lds_to_stores(gl.num_warps())
     gl.barrier()  # One barrier covers both LDS writes.
     gl.amd.gfx1250.tdm.async_store(
         out_desc,
@@ -365,7 +385,9 @@ def _mxfp8_scale_smem_layout(BLOCK_SIZE_M, NUM_QUANT_BLOCKS):
     return gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
 
 
-@gluon.jit(repr=_gluon_dynamic_mxfp8_quant_kernel_gfx1250_repr)
+@gluon.jit(
+    repr=_gluon_dynamic_mxfp8_quant_kernel_gfx1250_repr, do_not_specialize=["M"]
+)
 def gluon_dynamic_mxfp8_quant_kernel_gfx1250(
     x_ptr,
     x_fp8_ptr,

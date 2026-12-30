@@ -1601,6 +1601,21 @@ def launch_gemm_a8w8_256x256(
                         + ((wm * 16 - row0 + lane16) * Q_LDS_ROW + wn * 16 + kgrp * 8)
                         * 2,
                     )
+            llvm_dialect.InlineAsmOp(
+                res=T.i32,
+                operands_=[],
+                asm_string=(
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "v_mov_b32 $0, 0\n"
+                    "s_wait_alu depctr_va_vdst(0)\n"
+                    "ds_or_b32 $0, $0\n"
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "s_wait_dscnt 0x0"
+                ),
+                constraints="=&v,~{memory}",
+                has_side_effects=True,
+                is_align_stack=False,
+            )
             rocdl.s_wait_dscnt(0)
             rocdl.sched_barrier(0)
             q_rows = mn_oob - wmb
@@ -1712,6 +1727,21 @@ def launch_gemm_a8w8_256x256(
                                 fx.Int64(S8_OFF + row_rel * GN) + gcol // 32,
                             ),
                         )
+            llvm_dialect.InlineAsmOp(
+                res=T.i32,
+                operands_=[],
+                asm_string=(
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "v_mov_b32 $0, 0\n"
+                    "s_wait_alu depctr_va_vdst(0)\n"
+                    "ds_or_b32 $0, $0\n"
+                    "s_wait_alu depctr_vm_vsrc(0)\n"
+                    "s_wait_dscnt 0x0"
+                ),
+                constraints="=&v,~{memory}",
+                has_side_effects=True,
+                is_align_stack=False,
+            )
             workgroup_barrier(use_cluster=False)
             # One row's GN scale bytes per thread: contiguous in the row-major
             # scale, so each row is a single small store.
@@ -1760,6 +1790,13 @@ def launch_gemm_a8w8_256x256(
                         h.bitcast(fx.Int8),
                         base_ptr + (row_rel * C_LDS_ROW + col_rel) * partial_bytes,
                     )
+            llvm_dialect.inline_asm(
+                None,
+                [as_ir_value(fx.Int32(fx.ptrtoint(base_ptr))), as_ir_value(fx.Int32(0))],
+                "ds_or_b32 $0, $1\ns_wait_dscnt 0x0",
+                "v,v",
+                has_side_effects=True,
+            )
             workgroup_barrier(use_cluster=False)
             c_off_rt = c_off_rt_out = blk_m64 * ldc64 + blk_n64
             if const_expr(cluster_splitk):

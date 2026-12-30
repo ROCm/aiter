@@ -1,0 +1,13 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_LEQ_256": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "NUM_BUFFERS": 6,
+        "num_warps": 4,
+        "kernel_type": "compute_bound",
+        "waves_per_eu": 0,
+        "REGISTER_STORE": 0
+    }
+}

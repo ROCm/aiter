@@ -2,6 +2,7 @@
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/triton_kernels/matmul_ogs.py
 
 import itertools
+import math
 
 import torch
 import triton
@@ -28,10 +29,14 @@ from aiter.ops.triton.moe.reduce import (
     scatter_grouped,
     validate_reduce_out,
 )
+from aiter.ops.triton.utils import first_chiplet as placement
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+TILE_RECORD_WORDS = 64
+TILE_RECORD_PIECES = 5
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -293,7 +298,9 @@ def get_gluon_a8w4_ctas_per_cga(m):
     return [1, num_ctas]
 
 
-def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
+def get_kernel_config_gluon(
+    m, n, k, routing_data, out_mx_quant=False, w_by_input=False, decode=False
+):
     ctas_per_cga = get_gluon_a8w4_ctas_per_cga(m)
     num_ctas = ctas_per_cga[0] * ctas_per_cga[1]
     block_m = routing_data.block_m
@@ -304,7 +311,11 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     bucket = m2bucket(m)
     tuned = get_moe_dispatch("A8W4", get_arch(), "gluon")
     key = f"bm{block_m}_n{n}_k{k}_{bucket}"
-    if key not in tuned:
+    if w_by_input:
+        key = f"bm{block_m}_w_by_input"
+    elif decode and f"bm{block_m}_n{n}_k{k}_decode" in tuned:
+        key = f"bm{block_m}_n{n}_k{k}_decode"
+    elif key not in tuned:
         key = f"bm{block_m}_any"
     cfg = tuned[key]
     block_n, block_k, num_buffers, num_warps, persistent_iters = (
@@ -339,6 +350,13 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
 # -----------------------------------------------------------------------------
 # Triton Implementation
 # -----------------------------------------------------------------------------
+
+
+def _row_divisor(n, element_size):
+    div = 16 // element_size
+    while div > 1 and n % div:
+        div //= 2
+    return div
 
 
 def moe_gemm_a8w4(
@@ -388,6 +406,12 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    apply_relu2: bool = False,
+    w_by_input: bool = False,
+    near: bool = False,
+    w_pairs: bool = False,
+    split_scales: bool = False,
+    guest=None,
 ):
     """
     Y[:, :] = 0.
@@ -407,7 +431,16 @@ def moe_gemm_a8w4(
         assert (
             use_gluon
         ), "preshuffled weights are only supported by the gluon (gfx1250) kernel"
-    assert w.stride(-2) == 1, "`w` must be column-major when it has data-type mxfp"
+    if w_by_input:
+        assert use_gluon and not preshuffled and w.dim() == 4 and w.is_contiguous()
+        assert w_scales.is_contiguous() and w_scales.shape[2] * 256 == w.shape[2]
+        assert w.shape[3] == 256 and bias is None and not apply_swiglu
+        n_out = w.shape[1] * w.shape[3] * 2
+    else:
+        assert (
+            w.stride(-2) == 1
+        ), "`w` must be column-major when it has data-type mxfp"
+        n_out = w.shape[-1]
     x_has_mx = x_scales is not None
     if x_has_mx:
         assert x.stride(-1) == 1, "'x' must be row-major when it has data-type mxfp"
@@ -420,7 +453,7 @@ def moe_gemm_a8w4(
     # determine shapes
     num_tokens = x.shape[-2]
     M = num_tokens if gather_indx is None else gather_indx.shape[0]
-    K, N = x.shape[-1], w.shape[-1]
+    K, N = x.shape[-1], n_out
     if preshuffled:
         # preshuffle layout is (E, K_packed*16, N//16); w.shape[-1] = N//16
         N = w.shape[-1] * 16
@@ -433,14 +466,22 @@ def moe_gemm_a8w4(
         N = unpadded_N
     if unpadded_K and block_m == 16:
         K = unpadded_K
-    if use_gluon:
+    if use_gluon and not w_by_input:
         w = w.transpose(1, 2)
         w_scales = w_scales.transpose(1, 2)
+    keep_shared = near and not w_by_input and getattr(routing_data, "keep_shared", False)
+    tiles_arrive = getattr(routing_data, "tiles_arrive", False)
+    if tiles_arrive and not (use_gluon and (block_m == 16 or keep_shared)):
+        raise ValueError("only the decode kernel waits for its tiles")
     # compute optimization flags
     if use_gluon:
-        config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
+        config = get_kernel_config_gluon(
+            M, N, K, routing_data, out_mx_quant, w_by_input, keep_shared
+        )
     else:
         config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
+    if w_pairs and config["block_k"] != 512:
+        config["block_k"], config["num_buffers"] = 512, min(config["num_buffers"], 2)
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
     # pick BK<256 for utilization. Clamp only when swizzle is requested so
     # StridedLayout callers keep their tuned BK<256.
@@ -470,6 +511,10 @@ def moe_gemm_a8w4(
         reduction_n_matmul = 1
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
+    if apply_relu2:
+        if not use_gluon or apply_swiglu:
+            raise ValueError("apply_relu2 needs the gluon kernel and no swiglu")
+        config["persistent_iters"] = 1
     # allocate output memory. With out_mx_quant=True, the kernel writes fp8 e4m3
     # into y; otherwise the requested out_dtype (bf16).
     if out_mx_quant:
@@ -544,6 +589,13 @@ def moe_gemm_a8w4(
         stride_y_m = y.stride(1)
         stride_y_n = y.stride(2)
         dst_row = None
+        if use_gluon and config["persistent_iters"] <= 1:
+            tile_n = config["block_n"] // reduction_n_matmul
+            last = (config["block_m"] - 1) * stride_y_m + (tile_n - 1) * stride_y_n
+            assert (last + 1) * y.element_size() <= 2**31, (
+                f"an output tile of {config['block_m']} rows with stride "
+                f"{stride_y_m} does not fit the 32-bit buffer offset"
+            )
     # Companion ue8m0 scale buffer for the MXFP8 emit path.
     if out_mx_quant:
         n_out = padded_N // reduction_n_matmul  # post-swiglu width
@@ -566,10 +618,25 @@ def moe_gemm_a8w4(
     # pid grid
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"])
+    assert near or not split_scales
+    assert not w_pairs or (near and not w_by_input)
+    if near:
+        whole = config["persistent_iters"] == 1 and config["split_k"] == 1
+        assert use_gluon and whole and grid_n % 8 == 0 and w.numel() == w.shape[0] << 24
     if use_gluon and config["persistent_iters"] > 1:
         num_blocks_n = grid_n
         grid_n = triton.cdiv(num_blocks_n, config["persistent_iters"])
     grid = grid_m * grid_n * config["split_k"]
+    w_guest, w_scales_guest = guest or (None, None)
+    if guest is not None:
+        prefill = use_gluon and config["persistent_iters"] == 1
+        if not prefill or block_m == 16 or keep_shared or not w_by_input:
+            raise ValueError("only the prefill kernel takes a guest, by input row")
+        held = w.shape[0]
+        assert held % 8 == 0 and routing_data.n_expts_tot == held + 1
+        for one, all_ in ((w_guest, w), (w_scales_guest, w_scales)):
+            assert one.is_contiguous() and one.dtype == all_.dtype
+            assert one.numel() * held == all_.numel()
     # launch kernel
     if use_gluon and config["persistent_iters"] > 1:
         _moe_gemm_a8w4_decode_persistent_gluon[(grid,)](
@@ -629,7 +696,7 @@ def moe_gemm_a8w4(
             stride_y_mx_n=stride_y_mx_n,
             HAS_MX_OUT=out_mx_quant,
         )
-    elif use_gluon and block_m == 16:
+    elif use_gluon and (block_m == 16 or keep_shared):
         _moe_gemm_a8w4_decode_gluon[(grid,)](
             y_ptr,
             stride_y_m,
@@ -688,6 +755,16 @@ def moe_gemm_a8w4(
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+            APPLY_RELU2=apply_relu2,
+            W_BY_INPUT=w_by_input,
+            TILES_BY_HALF=getattr(routing_data, "tiles_by_half", False),
+            KEEP_SHARED=keep_shared,
+            TILES_ARRIVE=tiles_arrive,
+            NEAR=near,
+            W_PAIRS=w_pairs,
+            SPLIT_SCALES=split_scales,
+            SCALE_ROWS=y_scale.shape[0] if out_mx_quant else M,
+            first_chiplet=placement.FIRST_CHIPLET,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
@@ -706,6 +783,7 @@ def moe_gemm_a8w4(
             X_SCALE_TDM=X_SCALE_TDM,
             out_mx_quant=out_mx_quant,
             is_prefill=M >= 1024,
+            w_by_input=w_by_input,
         )
         _moe_gemm_a8w4_prefill_gluon[(grid,)](
             y_ptr,
@@ -766,6 +844,19 @@ def moe_gemm_a8w4(
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+            Y_ROW_DIV=_row_divisor(
+                math.gcd(stride_y_m, N // reduction_n_matmul), y_ptr.element_size()
+            ),
+            APPLY_RELU2=apply_relu2,
+            W_BY_INPUT=w_by_input,
+            NEAR=near,
+            W_PAIRS=w_pairs,
+            SPLIT_SCALES=split_scales,
+            SCALE_ROWS=y_scale.shape[0] if out_mx_quant else M,
+            first_chiplet=placement.FIRST_CHIPLET,
+            WGuest=w_guest,
+            WMxScaleGuest=w_scales_guest,
+            W_EXPERTS=0 if guest is None else w.shape[0],
             **layouts,
         )
     else:
