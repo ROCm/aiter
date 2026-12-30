@@ -639,10 +639,11 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
         if const_expr(lean >= 2):
             t_l = p_lanes & fx.Int32(0x00FFFFFF)
             pe_l = t_l >> fx.Int32(log2_max_tok)
+            in_cap_l = t_l < fx.Int32(recv_cap)
             s_l = p_lanes >> fx.Int32(24)
             if const_expr(merge is not None):
                 s_l = s_l & fx.Int32(7)
-            valid_l = ((t_l < fx.Int32(recv_cap)) & (s_l < fx.Int32(topk))
+            valid_l = (in_cap_l & (s_l < fx.Int32(topk))
                 & (pe_l < fx.Int32(npes)))
             pe_l = valid_l.select(pe_l, fx.Int32(0))
             peer_lo_l, peer_hi_l = meta.peer_pair(pe_l)
@@ -918,11 +919,12 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                             word = fx.Int32(loaded[k][i])
                             acc[2 * i] = acc[2 * i] + (word << fx.Int32(16)).bitcast(fx.Float32)
                             acc[2 * i + 1] = acc[2 * i + 1] + (word & fx.Int32(-65536)).bitcast(fx.Float32)
+                    if const_expr(quant_fp8):
+                        e8m0, payload = _fp8_quant_1x32_lean(acc, route_i8)
                     pe = t >> fx.Int32(log2_max_tok)
                     peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[pe]))
                     row_off = ((t & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s0) * fx.Int32(token_nbytes)
                     if const_expr(quant_fp8):
-                        e8m0, payload = _fp8_quant_1x32_lean(acc, route_i8)
                         store_peer(peer_base, row_off + n_block_idx * fx.Int32(BN) + lane * fx.Int32(scatter_vec),
                             payload, fx.Int32, scatter_vec // 4, fp8_store_cm)
                         sc_off = ((lane & fx.Int32(3)) == fx.Int32(0)).select(

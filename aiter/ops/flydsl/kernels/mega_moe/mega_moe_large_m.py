@@ -2435,13 +2435,13 @@ def emit_decode_headers(*, num_waves, fz_npes, fz_epr, fz_k, fz_mtpr, rank, addr
                 for b in range_constexpr(blocks):
                     hit, pick, place, weight = picks[b]
                     if hit:
+                        store_at(weight, wts, base + place)
                         source = (rank * fx.Int32(fz_mtpr) + fx.Int32(b * 64) + lane) | (pick << fx.Int32(24))
                         if const_expr(ret_merge):
                             _, w4, w2 = words[b]
                             source = source | _ret_merge_bits(None, None, pick, expert, rank, ret_merge, fz_k=fz_k,
                                 fz_epr=fz_epr, fz_total_experts=fz_npes * fz_epr,
                                 routes=[w4[s] if s < 4 else w2[s - 4] for s in range(fz_k)])
-                        store_at(weight, wts, base + place)
                         store_at(source, srcmap, base + place)
             if use_pairs:
                 for row in range(lane, count, fx.Int32(64)):
@@ -6476,13 +6476,17 @@ def compile_mega_moe_large_m(
                                 pc_cls = pc_cls | fx.Int32(4)
                 return pc_cls
 
+            def _g2_class_plan(g2_cm):
+                # BF16 decode: one load of the same descriptor as GEMM1, with no header probes. Not inline in the loop
+                # below: a method call on g2_mix there makes it loop-carried in every kernel.
+                tile = g2_mix.select(g2_cm, g2_cm >> fx.Int32(1))
+                half = g2_mix.select(fx.Int32(0), g2_cm & fx.Int32(1))
+                desc = ptr_buf_tensor(addr_tile_expected, fx.Int32)[tile]
+                return (desc >> (fx.Int32(20) + half * fx.Int32(5))) & fx.Int32(31)
+
             for g2_cm in range(tid, g2_total_m, fx.Int32(TOTAL_THREADS)):
                 if const_expr(BF16_DECODE):
-                    # One load of the same descriptor as GEMM1, with no header probes.
-                    tile = g2_mix.select(g2_cm, g2_cm >> fx.Int32(1))
-                    half = g2_mix.select(fx.Int32(0), g2_cm & fx.Int32(1))
-                    desc = ptr_buf_tensor(addr_tile_expected, fx.Int32)[tile]
-                    pc_cls = (desc >> (fx.Int32(20) + half * fx.Int32(5))) & fx.Int32(31)
+                    pc_cls = _g2_class_plan(g2_cm)
                 else:
                     pc_pad_tile = g2_cm * g2_m_rows // fx.Int32(G2_SBM)
                     pc_pad_row = trb_rsrc[pc_pad_tile] + (g2_cm * g2_m_rows - pc_pad_tile * fx.Int32(G2_SBM))
