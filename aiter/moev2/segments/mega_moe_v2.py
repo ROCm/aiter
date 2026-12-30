@@ -61,8 +61,8 @@ class MegaV2Spec:
     max_tok_per_rank: int
     swiglu_limit: float = 0.0
     act: str = "silu"
-    situ_beta: float = 1.0
-    situ_linear_beta: float = 1.0
+    situ_beta: float | None = None
+    situ_linear_beta: float | None = None
     small_m_mtprs: tuple | None = None
     combine_wire: str = "auto"
 
