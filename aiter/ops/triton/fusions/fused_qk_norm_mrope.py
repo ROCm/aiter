@@ -40,7 +40,7 @@ def _launch(
     slot_mapping,
     cache,
 ):
-    assert arch_info.get_arch() in ("gfx1250", "gfx1250-strict")
+    assert arch_info.is_tdm_avail()
     # Import after the arch check: other GPUs can have a Triton without Gluon.
     from aiter.ops.triton._gluon_kernels.gfx1250.fusions.fused_qk_norm_mrope import (
         HEAD_DIM,
