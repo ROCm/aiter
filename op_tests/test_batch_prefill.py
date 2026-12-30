@@ -2941,7 +2941,7 @@ def test_batch_prefill_flydsl_split_kv(kv_len, expected_splits, causal):
     # Give the last key enough weight to detect dropping the one-token tail at 4097.
     k[pages[-1], 0] = q[-1, 0]
     with patch.object(
-        fwd, "build_batch_prefill", wraps=fwd.build_batch_prefill
+        fwd.build_batch_prefill, "lazy", wraps=fwd.build_batch_prefill.lazy
     ) as build:
         out, lse = aiter.mha_batch_prefill_func(
             q,
