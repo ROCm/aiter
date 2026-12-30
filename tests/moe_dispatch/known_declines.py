@@ -117,15 +117,6 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
-        "FlyDSL per_Token fp8 untuned default",
-        frozenset({"a8w8_ptok"}),
-        r"FlyDSL per_Token fp8 untuned default is not ported$",
-        lambda p: p.arch == "gfx950" and p.cu_num == 256,
-        "the per_Token fp8 path has no FlyDSL `_pt` segments. Legacy runs the pair "
-        "for eligible untuned 2-stage calls on gfx950 with 256 CUs",
-        triage="port",
-    ),
-    Known(
         "CK 2-stage a16w4 (1f.2)",
         frozenset({"a16w4"}),
         r"CK 2-stage a16w4 is not ported$",

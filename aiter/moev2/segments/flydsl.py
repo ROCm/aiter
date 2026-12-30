@@ -1089,6 +1089,113 @@ def _needs_swiglu_bias_support(dtype, quant_type):
     return dtype in [dtypes.bf16, dtypes.fp16] and quant_type == QuantType.per_1x32
 
 
+# Larger batches reach the pair when no single-stage kernel applies or a
+# SiLU clamp is requested. Size M tiles by the mean routes per expert.
+_PT_FP8_FEW_TOKENS = 16
+
+
+# M tiles the per_Token fp8 `_pt` kernels are registered with; a caller
+# ``block_size_M`` has to be one of them.
+_PT_FP8_TILE_M = (32, 64, 128)
+
+
+def _pt_fp8_untuned_kernels(
+    token, topk, expert, inter_dim, block_size_M=None, dtype=dtypes.bf16
+):
+    """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call.
+
+    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 defaults to atomic
+    scatter with the widest K tile dividing ``inter_dim``. For small batches
+    stage 1 widens its N tile with ``inter_dim``. Larger batches size the M
+    tile by the mean number of routes per expert. An explicit ``block_size_M``
+    pins that tile and the sort block. Both stages write the call's ``dtype``.
+    """
+    tile_k = 256 if inter_dim % 256 == 0 else 128
+    out = "f16" if dtype == dtypes.fp16 else "bf16"
+    name1 = f"flydsl_moe1_afp8_wfp8_{out}_t{{}}_pt".format
+    name2 = f"flydsl_moe2_afp8_wfp8_{out}_t{{}}_pt".format
+    few = token <= _PT_FP8_FEW_TOKENS
+    rows = token * topk / expert
+    if block_size_M is not None:
+        tile_m = int(block_size_M)
+    elif few or rows <= 32:
+        tile_m = 32
+    elif rows <= 64:
+        tile_m = 64
+    else:
+        tile_m = 128
+    if tile_m == 32:
+        if few:
+            tile_n = 128 if inter_dim >= 2048 else 64
+            stage1 = f"32x{tile_n}x256_w3"
+        else:
+            stage1 = "32x64x256_w4"
+        return name1(stage1), name2(f"32x128x{tile_k}_atomic"), 32
+    if tile_m == 64:
+        return name1("64x128x256_w3"), name2(f"64x128x{tile_k}_atomic"), 64
+    nt = "_bnt0" if rows >= 256 else ""
+    return (
+        name1(f"128x128x256_w3{nt}"),
+        name2(f"128x128x{tile_k}_atomic_bnt2"),
+        128,
+    )
+
+
+def _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M):
+    """Raise for a call the per_Token fp8 `_pt` pair has no tiles for.
+
+    Stage 1 can read a K128 tail directly or zero-pad it to K256. Stage 2
+    needs whole 128-wide K tiles and whole 128-column output tiles. A
+    caller ``block_size_M`` sizes the sort, so it has to be an M tile.
+    """
+    if model_dim % 128 or inter_dim % 128:
+        raise ValueError(
+            "fused_moe: per_Token fp8 2-stage on gfx950 needs model_dim and "
+            f"inter_dim multiples of 128, got model_dim={model_dim}, "
+            f"inter_dim={inter_dim}"
+        )
+    if block_size_M is not None and int(block_size_M) not in _PT_FP8_TILE_M:
+        raise ValueError(
+            "fused_moe: per_Token fp8 2-stage on gfx950 supports block_size_M "
+            f"{_PT_FP8_TILE_M}, got {block_size_M}"
+        )
+
+
+def _flydsl_per_token(stage, name, q_type, q_dtype_a, q_dtype_w):
+    """Check the scale layout before using a named FlyDSL stage.
+
+    The same FP8 tile with and without `_pt` reads different scale formats.
+    """
+    per_token = False
+    if not name.startswith("flydsl_moe2_layout_"):
+        parsed = _get_flydsl_moe_kernels().get_flydsl_kernel_params(name)
+        per_token = bool(parsed and parsed.get("per_token"))
+    if per_token != (
+        q_type == QuantType.per_Token and q_dtype_a == q_dtype_w == dtypes.fp8
+    ):
+        raise ValueError(
+            f"[fused_moe] FlyDSL stage {stage} {name!r} does not match the call's "
+            f"quantization ({q_type}, {q_dtype_a} x {q_dtype_w}): per_Token fp8 "
+            "needs a `_pt` afp8_wfp8 kernel and only that call can use one"
+        )
+    return per_token
+
+
+def _pt_fp8_require_layout(weights_shuffled, block_size_M, block_m):
+    """A tuned per-token stage uses the stored weight layout and sort block."""
+    if not weights_shuffled:
+        raise RuntimeError(
+            "per_Token fp8 FlyDSL MoE requires the shuffle_weight() layout "
+            "on both w1 and w2"
+        )
+    # Check before sorting. The first stage reads one expert per sort block.
+    if block_size_M is not None and int(block_size_M) != int(block_m):
+        raise ValueError(
+            f"fused_moe: per_Token fp8 block_size_M={block_size_M} does not "
+            f"match the tuned sort block {block_m}"
+        )
+
+
 def _pt_fp8_flydsl_is_default(
     *,
     gfx,

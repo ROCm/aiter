@@ -80,8 +80,8 @@ def default_plan_problems(problems, paths):
                     continue
                 try:
                     resolved, raised = resolver.resolve(p, path.segments), None
-                except RuntimeError as error:
-                    resolved, raised = None, str(error)
+                except (RuntimeError, ValueError) as error:
+                    resolved, raised = None, (type(error), str(error))
                 if resolved is not None and resolved.plan is None:
                     continue
                 plans = ranking.rankable(resolver.feasible_plans(p, path.segments)[0])
@@ -96,8 +96,8 @@ def default_plan_problems(problems, paths):
                 checked += 1
                 try:
                     default = resolver.default_plan(p, path.segments, names)
-                except RuntimeError as error:
-                    if str(error) != raised:
+                except (RuntimeError, ValueError) as error:
+                    if (type(error), str(error)) != raised:
                         errors.append(f"{label} {path.name}: raises {error}")
                     continue
                 if raised is not None:

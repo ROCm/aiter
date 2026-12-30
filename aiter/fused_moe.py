@@ -92,7 +92,11 @@ from aiter.moev2.segments.asm import (  # noqa: F401
     asm_stage1,
     fused_moe_1stage,
 )
-from aiter.moev2.segments.ck import _require_shuffled_gfx950_fp8, ck_moe_stage1
+from aiter.moev2.segments.ck import (
+    _require_shuffled_gfx950_fp8,
+    _require_silu_clamp_alignment,
+    ck_moe_stage1,
+)
 from aiter.moev2.segments.ck_tile import (  # noqa: F401
     _cktile_gemm1_k_batch,
     _is_cktile_mxfp4_stage2_name,
@@ -107,6 +111,8 @@ from aiter.moev2.segments.defaults import (  # noqa: F401
     use_nt,
 )
 from aiter.moev2.segments.flydsl import (  # noqa: F401
+    _PT_FP8_FEW_TOKENS,
+    _PT_FP8_TILE_M,
     _STAGE2_SCRATCH,
     _a16w4_flydsl_route,
     _a16w4_flydsl_row_takes_bias,
@@ -116,6 +122,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _check_reduction_routes,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
+    _flydsl_per_token,
     _flydsl_route_output_nbytes,
     _flydsl_stage1_layout_mismatch,
     _flydsl_stage1_wrapper,
@@ -133,6 +140,9 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _opus_a8w4_stage1_layout_mismatch,
     _opus_stage1_inter_dim_pad,
     _pt_fp8_flydsl_is_default,
+    _pt_fp8_require_layout,
+    _pt_fp8_require_tiles,
+    _pt_fp8_untuned_kernels,
     _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
     _stage2_runtime_uses_route_reduce,
@@ -2348,15 +2358,8 @@ def _fused_moe_impl(
         if (
             runtime_stage2_reduce
             and _stage2_override is None
-            and (
-                (q_dtype_a in (dtypes.fp4x2, dtypes.fp8) and w1.dtype == dtypes.fp4x2)
-                or (
-                    quant_type == QuantType.per_Token
-                    and q_dtype_a == w1.dtype == dtypes.fp8
-                    # Avoid allocating scratch for potential fused reductions.
-                    # If fusion declines, the launcher checks the route IDs.
-                    and (M > 2 or inter_dim > 512)
-                )
+            and moev2_sort.uses_sort_scratch(
+                quant_type, q_dtype_a, w1.dtype, M, inter_dim
             )
         ):
             scratch = moev2_sort.fp4_sort_scratch(
@@ -4378,78 +4381,6 @@ def _can_reroute_bf16_to_a16wmix(
     return _swiglu_limit_is_active(swiglu_limit)
 
 
-# Larger batches reach the pair when no single-stage kernel applies or a
-# SiLU clamp is requested. Size M tiles by the mean routes per expert.
-_PT_FP8_FEW_TOKENS = 16
-
-
-# M tiles the per_Token fp8 `_pt` kernels are registered with; a caller
-# ``block_size_M`` has to be one of them.
-_PT_FP8_TILE_M = (32, 64, 128)
-
-
-def _pt_fp8_untuned_kernels(
-    token, topk, expert, inter_dim, block_size_M=None, dtype=dtypes.bf16
-):
-    """FlyDSL per_Token fp8 (`_pt`) pair for an untuned call.
-
-    Returns ``(kernelName1, kernelName2, tile_m)``. Stage 2 defaults to atomic
-    scatter with the widest K tile dividing ``inter_dim``. For small batches
-    stage 1 widens its N tile with ``inter_dim``. Larger batches size the M
-    tile by the mean number of routes per expert. An explicit ``block_size_M``
-    pins that tile and the sort block. Both stages write the call's ``dtype``.
-    """
-    tile_k = 256 if inter_dim % 256 == 0 else 128
-    out = "f16" if dtype == dtypes.fp16 else "bf16"
-    name1 = f"flydsl_moe1_afp8_wfp8_{out}_t{{}}_pt".format
-    name2 = f"flydsl_moe2_afp8_wfp8_{out}_t{{}}_pt".format
-    few = token <= _PT_FP8_FEW_TOKENS
-    rows = token * topk / expert
-    if block_size_M is not None:
-        tile_m = int(block_size_M)
-    elif few or rows <= 32:
-        tile_m = 32
-    elif rows <= 64:
-        tile_m = 64
-    else:
-        tile_m = 128
-    if tile_m == 32:
-        if few:
-            tile_n = 128 if inter_dim >= 2048 else 64
-            stage1 = f"32x{tile_n}x256_w3"
-        else:
-            stage1 = "32x64x256_w4"
-        return name1(stage1), name2(f"32x128x{tile_k}_atomic"), 32
-    if tile_m == 64:
-        return name1("64x128x256_w3"), name2(f"64x128x{tile_k}_atomic"), 64
-    nt = "_bnt0" if rows >= 256 else ""
-    return (
-        name1(f"128x128x256_w3{nt}"),
-        name2(f"128x128x{tile_k}_atomic_bnt2"),
-        128,
-    )
-
-
-def _pt_fp8_require_tiles(model_dim, inter_dim, block_size_M):
-    """Raise for a call the per_Token fp8 `_pt` pair has no tiles for.
-
-    Stage 1 can read a K128 tail directly or zero-pad it to K256. Stage 2
-    needs whole 128-wide K tiles and whole 128-column output tiles. A
-    caller ``block_size_M`` sizes the sort, so it has to be an M tile.
-    """
-    if model_dim % 128 or inter_dim % 128:
-        raise ValueError(
-            "fused_moe: per_Token fp8 2-stage on gfx950 needs model_dim and "
-            f"inter_dim multiples of 128, got model_dim={model_dim}, "
-            f"inter_dim={inter_dim}"
-        )
-    if block_size_M is not None and int(block_size_M) not in _PT_FP8_TILE_M:
-        raise ValueError(
-            "fused_moe: per_Token fp8 2-stage on gfx950 supports block_size_M "
-            f"{_PT_FP8_TILE_M}, got {block_size_M}"
-        )
-
-
 # Shapes (the tuned-row keys without the token count) whose untuned FlyDSL
 # fallback this process reported.
 _untuned_flydsl_reported = set()
@@ -5704,12 +5635,7 @@ def get_2stage_cfgs(
                 f"SiLU with weight dtype {q_dtype_w} / activation dtype {q_dtype_a}; "
                 "the runtime-limit CK instances are FP8 only."
             )
-        if inter_dim % 128 != 0:
-            raise NotImplementedError(
-                f"fused_moe cannot apply swiglu_limit={swiglu_limit!r} for {q_type} "
-                f"SiLU at inter_dim={inter_dim}; the runtime-limit CK stage1 needs a "
-                "multiple of 128."
-            )
+        _require_silu_clamp_alignment(inter_dim, swiglu_limit, q_type)
     if config_file is not None and (cfg is None or bypass_tuned_config):
         raise NotImplementedError(
             "The dedicated FHMoE path requires an exact tuned config row for "
@@ -6119,50 +6045,14 @@ def get_2stage_cfgs(
     is_opus1 = isinstance(kernelName1, str) and kernelName1.startswith("opus_moe1_")
     is_cktile2 = isinstance(kernelName2, str) and kernelName2.startswith("cktile_")
     is_opus2 = _opus_a8w4.is_opus_a8w4_stage2_kernel(kernelName2)
-    # A `_pt` afp8_wfp8 stage 2 applies QuantType.per_Token scales; the same
-    # kernel without it reads MX block scales. Neither can run the other's call.
-    is_flydsl2_pt = bool(
-        is_flydsl2
-        and not is_flydsl2_layout
-        and (_get_flydsl_moe_kernels().get_flydsl_kernel_params(kernelName2) or {}).get(
-            "per_token"
-        )
+    is_flydsl1_pt = is_flydsl1 and _flydsl_per_token(
+        1, kernelName1, q_type, q_dtype_a, q_dtype_w
     )
-    _is_pt_fp8 = (
-        q_type == QuantType.per_Token
-        and q_dtype_a == dtypes.fp8
-        and q_dtype_w == dtypes.fp8
+    is_flydsl2_pt = is_flydsl2 and _flydsl_per_token(
+        2, kernelName2, q_type, q_dtype_a, q_dtype_w
     )
-    is_flydsl1_pt = bool(
-        is_flydsl1
-        and (_get_flydsl_moe_kernels().get_flydsl_kernel_params(kernelName1) or {}).get(
-            "per_token"
-        )
-    )
-    if is_flydsl1 and is_flydsl1_pt != _is_pt_fp8:
-        raise ValueError(
-            f"[fused_moe] FlyDSL stage 1 {kernelName1!r} does not match the call's "
-            f"quantization ({q_type}, {q_dtype_a} x {q_dtype_w}): per_Token fp8 "
-            "needs a `_pt` afp8_wfp8 kernel and only that call can use one"
-        )
-    if is_flydsl2 and is_flydsl2_pt != _is_pt_fp8:
-        raise ValueError(
-            f"[fused_moe] FlyDSL stage 2 {kernelName2!r} does not match the call's "
-            f"quantization ({q_type}, {q_dtype_a} x {q_dtype_w}): per_Token fp8 "
-            "needs a `_pt` afp8_wfp8 kernel and only that call can use one"
-        )
     if is_flydsl1_pt or is_flydsl2_pt:
-        if not weights_shuffled:
-            raise RuntimeError(
-                "per_Token fp8 FlyDSL MoE requires the shuffle_weight() layout "
-                "on both w1 and w2"
-            )
-        # Check before sorting. The first stage reads one expert per sort block.
-        if block_size_M is not None and int(block_size_M) != int(block_m):
-            raise ValueError(
-                f"fused_moe: per_Token fp8 block_size_M={block_size_M} does not "
-                f"match the tuned sort block {block_m}"
-            )
+        _pt_fp8_require_layout(weights_shuffled, block_size_M, block_m)
         # Inter-stage quantization reads the entire row, including padded
         # columns. Compute the full stored widths just as in the untuned path.
         hidden_pad = intermediate_pad = 0

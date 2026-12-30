@@ -192,7 +192,6 @@ _LEGACY_2STAGE = {
     "CK-Tile split-K GELU": (_CKTILE,),
     "CK 2-stage g1u0": ("fused_moe.ck_moe_stage1",),
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
-    "FlyDSL per_Token fp8 untuned default": ("fused_moe._flydsl_stage1_wrapper",),
     "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
     "CK-Tile or CK 2-stage, interleaved gate/up": (_CKTILE, "fused_moe.ck_moe_stage1"),
     "CK or CK-Tile a8w4 on gfx942": ("fused_moe.ck_moe_stage1", _CKTILE),
@@ -255,30 +254,9 @@ def legacy_decline(path, key, declined=None):
             # Legacy raises where this region hands the problem back; compare()
             # checks the golden record's "error" field, as above.
             return None
-        if legacy == "FlyDSL per_Token fp8 untuned default" and _pt_fp8_raises(
-            declined[0]
-        ):
-            # The default raises for a shape or block_size_M the `_pt` pair has
-            # no tiles for; compare() checks the golden record's "error".
-            return None
         # An unlisted branch matches no stage 1: compare() reports it.
         return reason, _LEGACY_2STAGE.get(legacy, ())
     return None
-
-
-def _pt_fp8_raises(problem) -> bool:
-    """Whether `aiter/fused_moe.py`'s `_pt_fp8_require_tiles` raises for `problem`."""
-    from aiter.fused_moe import _pt_fp8_require_tiles
-
-    try:
-        _pt_fp8_require_tiles(
-            problem.shape.model_dim,
-            problem.shape.inter_dim,
-            problem.extras.get("block_size_M"),
-        )
-    except ValueError:
-        return True
-    return False
 
 
 def _relu2_raises_not_ck(problem) -> bool:

@@ -114,6 +114,16 @@ def ck_moe_stage1(
     return out
 
 
+def _require_silu_clamp_alignment(inter_dim, swiglu_limit, q_type):
+    """The two-stage runtime-limit SiLU check, before the default tile choice."""
+    if inter_dim % 128 != 0:
+        raise NotImplementedError(
+            f"fused_moe cannot apply swiglu_limit={swiglu_limit!r} for {q_type} "
+            f"SiLU at inter_dim={inter_dim}; the runtime-limit CK stage1 needs a "
+            "multiple of 128."
+        )
+
+
 def _require_shuffled_gfx950_fp8(gfx, q_dtype_w, q_type, weights_shuffled):
     # is_shuffled is true when either weight is tagged. weights_shuffled is
     # the both-weights flag when the caller passed opus_weights_shuffled,

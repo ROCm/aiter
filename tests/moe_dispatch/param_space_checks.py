@@ -907,7 +907,7 @@ Known = collections.namedtuple("Known", "reason declined", defaults=(False,))
 on purpose."""
 
 
-def known_difference(family, info, raised, legacy):
+def known_difference(family, info, raised):
     """The `Known` reason legacy's candidates for `info` are not v2's (v2 lists none),
     or None."""
     import torch
@@ -938,18 +938,6 @@ def known_difference(family, info, raised, legacy):
             "gfx942 a8w4 with doweight_stage1: the `_g942` stage 1 takes no routing "
             "weights, so legacy applies none (a legacy bug)"
         )
-    if (
-        family == "flydsl"
-        and (gfx, info[1]) == ("gfx950", 256)
-        and info[7] in (aiter.ActivationType.Silu, aiter.ActivationType.Swiglu)
-        and q_type == QuantType.per_Token
-        and q_a == q_w == torch.float8_e4m3fn
-        and info[8] == torch.bfloat16
-        and info[12]
-        and not info[13]
-        and all(name.endswith("_pt") for _, name, _, _ in legacy)
-    ):
-        return Known("gfx950 per-token fp8: no v2 segment runs the `_pt` kernels")
     if family == "cktile" and info[4] % 256:
         return Known(
             "CK-Tile MXFP4 at inter_dim % 256: dispatch discards the stage 2 row",
@@ -1073,7 +1061,7 @@ def check_arch(arch, tuner):
                 limit = call[1].get("swiglu_limit")
                 known[f"{name}: candidates that cannot apply swiglu_limit={limit}"] += 1
                 return
-        k = known_difference(name, info, raised, legacy)
+        k = known_difference(name, info, raised)
         if k is None and raised is not None:
             problem_at(name, info, "legacy raises", repr(raised))
         elif k is None:

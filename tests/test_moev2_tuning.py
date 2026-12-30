@@ -782,11 +782,11 @@ def test_rivals_give_a_result_per_plan_in_order(monkeypatch):
     assert [r.reason for r in tt.run(rivals)] == ["unsupported: no builder"] * 3
 
 
-def _ptok(m=64):
+def _ptok(m=64, *, cu_num=256):
     args = (m, 4096, 1024, 32, 4, dtypes.bf16, dtypes.fp8, dtypes.fp8)
     args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
     return MoeProblem.from_legacy_key(
-        *args, input_dtype=dtypes.bf16, arch="gfx950", cu_num=256
+        *args, input_dtype=dtypes.bf16, arch="gfx950", cu_num=cu_num
     )
 
 
@@ -873,30 +873,38 @@ def _best_by_brute_force(problem, fake):
     return best
 
 
-def test_the_search_finds_the_fastest_plan_of_every_structure():
+@pytest.mark.parametrize("cu_num, count", [(128, 3), (256, 7)])
+def test_the_search_finds_the_fastest_plan_of_every_structure(cu_num, count):
     from aiter.moev2.tuning import search
-    from aiter.moev2.tuning.task import Task
+    from aiter.moev2.tuning.task import Rivals, Task
 
-    problem, fake = _ptok(), _FakeMeasure()
+    problem, fake = _ptok(cu_num=cu_num), _FakeMeasure()
     settings = search.Settings(finalists_graph=3)
     outcomes = search.tune(problem, "a8w8_ptok", fake, settings)
     expected = _best_by_brute_force(problem, fake)
     ranked = [o for o in outcomes if o.rank is not None]
-    assert len(expected) == 3 and len(ranked) == 3
+    assert len(expected) == len(ranked) == count
     assert {o.structure: o.e2e.median_us for o in ranked} == pytest.approx(expected)
-    assert [o.rank for o in ranked] == [1, 2, 3]
+    assert [o.rank for o in ranked] == list(range(1, count + 1))
     assert ranked[0].e2e.median_us == min(expected.values())
     found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
     by_names = {tuple(s.name for s in sc.structure): sc.structure for sc in found}
-    e2e_runs = {}
+    e2e_runs = defaultdict(list)
     for task in fake.tasks:
+        if isinstance(task, Rivals):
+            # The wider search can produce a near tie. Every interleaved
+            # measurement must repeat an already built and timed finalist.
+            assert 1 < len(task.plans) <= settings.max_rivals
+            for structure, pair in task.plans:
+                assert dict(pair) in e2e_runs[structure]
+            continue
         built = resolver.build(problem, by_names[task.structure], dict(task.candidates))
         assert built.plan is not None
         assert isinstance(task, Task) and bool(task.segments) != task.e2e
         if task.e2e:
-            e2e_runs[task.structure] = e2e_runs.get(task.structure, 0) + 1
+            e2e_runs[task.structure].append(dict(task.candidates))
     two_stage = [s for s in by_names if len(s) > 2]
-    assert all(e2e_runs[s] <= settings.finalists_graph + 1 for s in two_stage)
+    assert all(1 <= len(e2e_runs[s]) <= settings.finalists_graph + 1 for s in two_stage)
     sums = {o.structure: o.sum_us for o in ranked if len(o.candidates) == 2}
     assert sums and sums == pytest.approx(
         {
@@ -910,7 +918,8 @@ def test_the_search_finds_the_fastest_plan_of_every_structure():
 def test_the_search_retries_bases_and_finalists_that_fail():
     from aiter.moev2.tuning import search
 
-    problem, settings = _ptok(), search.Settings(finalists_graph=3)
+    # On 128 CUs the CK stage-1 candidate belongs to a single structure.
+    problem, settings = _ptok(cu_num=128), search.Settings(finalists_graph=3)
     first = _FakeMeasure()
     search.tune(problem, "a8w8_ptok", first, settings)
     bases = [t for t in first.tasks if t.segments and len(t.segments) == 2]
@@ -994,7 +1003,8 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     from aiter.moev2.tuning.measure import Result, Timing
     from aiter.moev2.tuning.task import Rivals
 
-    problem, every = _ptok(), search.Settings(max_rivals=1000)
+    # Exercise one ASM 1-stage and both CK and ASM feeding CK stage 2.
+    problem, every = _ptok(cu_num=128), search.Settings(max_rivals=1000)
 
     def even(structure, combo):
         return 100.0
@@ -1172,15 +1182,13 @@ def test_the_search_times_near_ties_of_one_structure_again():
             assert o.e2e.median_us == pytest.approx(200.0 - max(runs[o.structure]))
 
 
-def test_the_search_reports_an_unported_per_token_plan_and_ranks_the_candidates(
-    monkeypatch,
-):
+def test_the_search_runs_the_shipped_per_token_flydsl_pair(monkeypatch):
     from aiter.moev2.dispatch import tuned_table
     from aiter.moev2.tuning import search
 
     monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
     _use_tables(monkeypatch)
-    # The shipped GLM-4.7 pair runs through legacy dispatch.
+    # GLM-4.7 has a tuned per-token pair in the shipped table.
     args = (1, 5120, 1536, 40, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
     args += (QuantType.per_Token, True, ActivationType.Silu, False, 0, 0)
     problem = MoeProblem.from_legacy_key(
@@ -1189,12 +1197,19 @@ def test_the_search_reports_an_unported_per_token_plan_and_ranks_the_candidates(
     row = tuned_table.lookup(problem).cells
     k1, k2 = row["kernelName1"], row["kernelName2"]
     assert k1.endswith("_pt") and k2.endswith("_pt")
-    why = f"declined: no segments run kernelName1={k1}, kernelName2={k2}"
     found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
-    assert search.current(problem, "a8w8_ptok", found) == (None, why)
-    winner = search.tune(problem, "a8w8_ptok", _FakeMeasure())[0]
+    current, why = search.current(problem, "a8w8_ptok", found)
+    assert current is not None and why is None, why
+    index, today = current
+    assert today["flydsl.gemm1"].kernel == k1
+    assert today["flydsl.gemm2"].kernel == k2
+    assert all(c.block_m == row["block_m"] for c in today.values())
+    built = resolver.build(problem, found[index].structure, today)
+    assert built.plan is not None, built.declined
+    fake = _FakeMeasure()
+    winner = search.tune(problem, "a8w8_ptok", fake)[0]
     assert winner.rank == 1
-    assert f"{search.CURRENT_NOTE}: {why}" in winner.notes.split("; ")
+    assert sum(t.e2e and dict(t.candidates) == today for t in fake.tasks) == 1
 
 
 def test_the_search_runs_the_current_plan_besides_the_finalists(monkeypatch):
@@ -1206,7 +1221,7 @@ def test_the_search_runs_the_current_plan_besides_the_finalists(monkeypatch):
 
     monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
     _use_tables(monkeypatch)
-    problem = _ptok(m=1)
+    problem = _ptok(m=1, cu_num=128)
     found, _ = tc.structures(problem, _path_segments("a8w8_ptok"))
     # Supply a searchable two-stage CK row independently of the shipped tables.
     (ck,) = [s for s in found if list(s.candidates) == ["ck.gemm1", "ck.gemm2"]]

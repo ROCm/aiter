@@ -8,17 +8,19 @@ packed in `uint32` (g1u1, with fp8 activations); Silu, Gelu, Swiglu or GeluTanh,
 separated gate/up, padding (ignored: the padded weights are zero), no bias, scatter,
 caller-chosen activation dtypes, beta or linear_beta, HERD routing, deterministic mode
 or registered presort.
-Today fp8 resolves to 1-stage ASM `fmoe` or CK 2-stage (default; most tuned rows), ASM
-stage 1 + CK stage 2, or the FlyDSL gfx942 whole graph; g1u1 int8 to 1-stage ASM `fmoe`
-or ASM stage 1 + CK stage 2 (default) or CK 2-stage (tuned); int4 to CK 2-stage; g1u0
-int8 to 1-stage ASM `fmoe_int8_g1u0` (gfx942, more than 32 tokens). Tuned 1-stage rows
-run 1-stage ASM `fmoe` (FLAT too). Other g1u0 int8 calls (legacy's ASM stage 1 + CK
-stage 2, which has g1u1 kernels only, todo 5.3), any other tuned row and a 2-stage call
-whose second lookup after the sort raises or is declined are declined back to the legacy
-code. The activation clamp (`moe_limits.activation_clamp` of the caller's swiglu_limit):
-the CK and ASM kernels apply Swiglu's 7.0 only, the FlyDSL gfx942 whole graph any Swiglu
-clamp; a SiLU clamp runs on fp8 CK stage 1 (non-split SiLU instances, `inter_dim % 128
-== 0`) or the whole graph, and reads the swiglu_limit table first
+FP8 resolves to 1-stage ASM `fmoe`, CK or FlyDSL 2-stage (also with ASM stage 1),
+or the FlyDSL gfx942 whole graph. The gfx950 256-CU FlyDSL pair uses per-token FP32
+scales, including with a runtime SiLU or Swiglu clamp. G1u1 int8 resolves to 1-stage
+ASM `fmoe`, ASM stage 1 + CK stage 2 (default) or CK 2-stage (tuned). Int4 uses CK
+2-stage. G1u0 int8 uses 1-stage ASM `fmoe_int8_g1u0` on gfx942 above 32 tokens.
+Tuned 1-stage rows run 1-stage ASM `fmoe` (FLAT too). Other g1u0 int8 calls (todo 5.3),
+unported rows and calls whose second lookup after the sort raises or is declined go
+back to legacy.
+
+The caller's swiglu_limit determines the clamp (`moe_limits.activation_clamp`).
+CK and ASM apply Swiglu's 7.0 only. FlyDSL takes a runtime limit. A SiLU clamp
+runs on fp8 CK stage 1 (non-split SiLU instances, `inter_dim % 128 == 0`), FlyDSL
+stage 1 or the whole graph, and reads the swiglu_limit table first
 (`tuned_table.limit_lookup`). A clamp no segment applies is declined back to the legacy
 code.
 
@@ -40,6 +42,7 @@ from ..segments.ck import (
     per_token_int4,
     per_token_int8,
 )
+from ..segments.mxfp4 import FlydslGemm1, FlydslGemm2
 from ..segments.quant import QuantA1, QuantInter
 from ..segments.sort import Sort, SortFlat
 from ..segments.whole_graph import WholeGraph
@@ -53,8 +56,10 @@ SEGMENTS = (
     QuantA1(),
     CkGemm1(),
     AsmStage1(),
+    FlydslGemm1(),
     QuantInter(),
     CkGemm2(),
+    FlydslGemm2(),
     AsmFmoe1Stage(),
     WholeGraph(),
 )

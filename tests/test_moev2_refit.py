@@ -66,7 +66,7 @@ def _segments():
 def _key(m, times, tuned_us=None, inter_dim=256, label=None, *, cu_num=128):
     """`KeyTimes` of fp8 per-token at `m`: `times` {structure: us or a reason}."""
     # The cut and hint tests need both sides of the CK / ASM split. On 256 CUs
-    # the small-M side runs a FlyDSL pair outside the v2 ranking.
+    # the small-M side runs a FlyDSL pair.
     p = _ptok(m, inter_dim, cu_num=cu_num)
     plans = tuple(ranking.rankable(resolver.feasible_plans(p, _segments())[0]))
     us = {n: t for n, t in times.items() if not isinstance(t, str)}
@@ -197,20 +197,18 @@ def test_a_legacy_region_s_keys_are_left_out():
     assert s.left_out == {"legacy region": 1} and s.regrets == [(1.0, "m32")]
 
 
-def test_refit_leaves_out_the_per_token_flydsl_default_on_256_cus():
-    small = _key(16, {CK: 20.0, ASM1: 10.0}, cu_num=256)
-    large = _key(32, {CK: 20.0, ASM1: 10.0}, cu_num=256)
-    assert rr.pick(small) == (
-        "fp8_per_token[not flydsl_clamps_by_default, pt_fp8_flydsl_default]",
-        None,
-        "legacy region",
-    )
+def test_refit_ranks_the_per_token_flydsl_default_on_256_cus():
+    pair = ("sort", "quant.a1", "flydsl.gemm1", "quant.inter", "flydsl.gemm2")
+    region = "fp8_per_token[not flydsl_clamps_by_default, pt_fp8_flydsl_default]"
+    small = _key(16, {pair: 12.0, CK: 20.0, ASM1: 10.0}, cu_num=256)
+    large = _key(32, {pair: 15.0, CK: 20.0, ASM1: 10.0}, cu_num=256)
+    assert rr.pick(small) == (region, pair, None)
     assert rr.pick(large) == (ABOVE_16, ASM1, None)
     summary = rr.summarize([small, large])[("fp8_per_token", "graph")]
-    assert summary.left_out == {"legacy region": 1}
-    assert summary.regrets == [(1.0, "m32")]
-    (hint,) = rr.region_hints([small, large])
-    assert (hint.label, hint.keys) == (ABOVE_16, 1)
+    assert not summary.left_out
+    assert sorted(summary.regrets) == [(1.0, "m32"), (1.2, "m16")]
+    hints = rr.region_hints([small, large])
+    assert {(h.label, h.keys) for h in hints} == {(region, 1), (ABOVE_16, 1)}
 
 
 def test_cuts_and_moving_one():
@@ -423,9 +421,15 @@ def test_measure_key_times_each_default_plan_and_takes_the_winner(monkeypatch):
     win = Outcome(ASM2, {}, Timing(7.0, 0.0, 1, "graph"), rank=1)
     monkeypatch.setattr(rr, "tune", lambda *a, **k: [win, Outcome(CK, rank=2)])
     key = rr.measure_key("k", p, "a8w8_ptok", evaluate, rr.Settings(), None)
-    assert [t.structure for t in seen] == [CK, ASM2, ASM1, FLAT, WHOLE]
+    pairs = [
+        ("sort", "quant.a1", first, "quant.inter", second)
+        for first in ("ck.gemm1", "asm.stage1", "flydsl.gemm1")
+        for second in ("ck.gemm2", "flydsl.gemm2")
+    ]
+    measured = [*pairs, ASM1]
+    assert [t.structure for t in seen] == [*measured, FLAT, WHOLE]
     assert all(t.candidates is None and t.path == "a8w8_ptok" for t in seen)
-    assert key.default_us == {CK: 10.0, ASM2: 11.0, ASM1: 12.0}
+    assert key.default_us == {s: 10.0 + i for i, s in enumerate(measured)}
     assert key.default_why == {
         FLAT: "declined: no default",
         WHOLE: "declined: no default",

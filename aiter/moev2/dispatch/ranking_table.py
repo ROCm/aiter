@@ -125,7 +125,7 @@ RANKING = (
         ],
     ),
     # The gfx942 whole graph takes SiLU clamps CK cannot apply. On gfx950
-    # with 256 CUs, hand the untuned per-token FP8 FlyDSL pair back to legacy.
+    # with 256 CUs, use the per-token FP8 FlyDSL pair for eligible two-stage calls.
     # Otherwise use 1-stage ASM for its keys when token > 16 or inter_dim % 128,
     # CK for the remaining calls and the whole graph for non-default Swiglu clamps.
     Entry(
@@ -135,7 +135,7 @@ RANKING = (
             Region(when(flydsl_clamps_by_default=True), prefer=[WHOLE_GRAPH]),
             Region(
                 when(flydsl_clamps_by_default=False, pt_fp8_flydsl_default=True),
-                legacy="FlyDSL per_Token fp8 untuned default",
+                prefer=[FLYDSL_2STAGE],
             ),
             Region(
                 when(

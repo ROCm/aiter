@@ -366,8 +366,9 @@ def _reference_stage2(a2, a2_scale, w2, w2_scale, topk_ids, topk_weights):
     ],
 )
 def test_per_token_fused_moe(monkeypatch, act, dtype, doweight):
-    """The public v2 entry hands both stages to legacy, including EP and padding."""
+    """The public v2 entry runs both stages itself, including EP and padding."""
     from aiter.fused_moe import fused_moe, get_2stage_cfgs
+    from aiter.moev2 import hooks
 
     torch.manual_seed(7)
     dev = "cuda"
@@ -390,7 +391,7 @@ def test_per_token_fused_moe(monkeypatch, act, dtype, doweight):
     mask = (torch.arange(2 * e, device=dev) % 2 == 0).int()
     local = torch.tensor([t - 1], device=dev, dtype=dtypes.i32)
     out = torch.full((t, h), torch.nan, device=dev, dtype=dtype)
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, hooks.set_kernel_bench_callable() as calls:
         patch.setenv("AITER_MOEV2", "on")
         patch.setenv("AITER_FLYDSL_FORCE_REDUCE", "1")
         patch.setenv("AITER_ONLINE_TUNE", "0")
@@ -417,6 +418,7 @@ def test_per_token_fused_moe(monkeypatch, act, dtype, doweight):
             output=out,
         )
     get_2stage_cfgs.cache_clear()
+    assert [stage for stage, _ in calls] == ["stage1", "stage2"]
     assert all(p["per_token"] for p in options) and not options[1]["accumulate"]
     assert result.data_ptr() == out.data_ptr() and torch.isfinite(out).all()
 
