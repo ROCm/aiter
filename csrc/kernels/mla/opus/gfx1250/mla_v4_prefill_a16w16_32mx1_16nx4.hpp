@@ -335,6 +335,7 @@ __device__ __attribute__((always_inline)) void attention(
     qk(0);
     softmax();
     publish(0);
+    s_wait_kmcnt_for(row_ids);
 
     // QK of tile t + 1 under the exchange barrier, then PV of tile t; the gather runs three tiles ahead of PV.
     for (int t = 0; t + 1 < num_kv_tiles; ++t) {
@@ -350,6 +351,7 @@ __device__ __attribute__((always_inline)) void attention(
         softmax();
         publish(t + 1);
     }
+    s_wait_kmcnt_for(row_ids);  // before row_ids' SGPRs are reused
     read_xchg(num_kv_tiles - 1);
     settle();
     pv();

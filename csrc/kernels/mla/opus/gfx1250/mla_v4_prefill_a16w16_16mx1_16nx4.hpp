@@ -364,6 +364,7 @@ __device__ __attribute__((always_inline)) void attention(
         s_wait_dscnt(0_I);
         __builtin_amdgcn_s_barrier_signal(-1);
         pv();
+        s_wait_kmcnt_for(row_ids);  // before row_ids' SGPRs are reused
     }
     __builtin_amdgcn_s_barrier_wait(-1);
 }

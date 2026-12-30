@@ -461,6 +461,7 @@ __device__ __attribute__((always_inline)) void attention(
     qk(0);
     softmax();
     publish();
+    s_wait_kmcnt_for(row_ids);
 
     // PV of tile t, then QK, the softmax and V of tile t + 1; the gather runs two tiles ahead.
     for (int t = 0; t + 1 < num_kv_tiles; ++t) {
@@ -475,6 +476,7 @@ __device__ __attribute__((always_inline)) void attention(
         softmax();
         __builtin_amdgcn_s_barrier_wait(-1);
         publish();
+        s_wait_kmcnt_for(row_ids);  // before row_ids' SGPRs are reused
     }
     read_xchg();
     settle();

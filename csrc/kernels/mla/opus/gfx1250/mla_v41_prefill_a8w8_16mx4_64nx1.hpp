@@ -537,6 +537,7 @@ __device__ __attribute__((always_inline)) void attention(
         compute_qk(true_type{}, dst, prev, cur, nxt);
         attn_mask_oob_score<T>(v_s[dst.value], seg_len(t), seg_tile(t), rot_rows);
         compute_pv(true_type{}, dst, nxt, cur);
+        s_wait_kmcnt_for(row_ids);  // before row_ids' SGPRs are reused
     };
 
     u32x16_t head_ids = load_row_ids(0);
@@ -558,6 +559,7 @@ __device__ __attribute__((always_inline)) void attention(
     s_wait_dscnt(0_I);
     __builtin_amdgcn_s_barrier();
     load_k_head(T::SLOT_BYTES);
+    s_wait_kmcnt_for(row_ids);
 
     int t = 1;
     for (; t + 1 < num_kv_tiles; t += 2) {

@@ -528,15 +528,19 @@ __device__ __attribute__((always_inline)) void mla_v4_prefill_accum_pipelined(op
         scale_output_tile<T>(v_o, rescale_m);
     }
 
+    s_wait_kmcnt_for(row_ids);
+
     // Main loop: gathers past the end are clamped, and a full tile skips its mask.
     int t = 1;
     for (; t + 1 < num_kv_tiles; t += 2) {
         compute_qk(1_I, 0_I, true_type{}, t + 2);   // QK(t)   + tail(t-1) + gather(t+2)
         mask(1_I, t);
         compute_pv(1_I, true_type{});               // PV(t-1) + head(t)
+        s_wait_kmcnt_for(row_ids);
         compute_qk(0_I, 1_I, true_type{}, t + 3);   // QK(t+1) + tail(t)   + gather(t+3)
         mask(0_I, t + 1);
         compute_pv(0_I, true_type{});               // PV(t)   + head(t+1)
+        s_wait_kmcnt_for(row_ids);
     }
 
     // Epilogue
@@ -544,6 +548,7 @@ __device__ __attribute__((always_inline)) void mla_v4_prefill_accum_pipelined(op
         compute_qk(1_I, 0_I, true_type{}, t + 2);   // QK(t) + tail(t-1) + gather(t+2)
         mask(1_I, t);
         compute_pv(1_I, true_type{});               // PV(t-1) + head(t)
+        s_wait_kmcnt_for(row_ids);
         v_s[0] = v_s[1];
     }
     // Softmax tail of the last tile, with no GEMM left to ride along.
