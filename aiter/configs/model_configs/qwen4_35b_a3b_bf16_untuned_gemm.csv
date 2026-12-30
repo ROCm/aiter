@@ -3,7 +3,6 @@ M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle
 16,1,2048,False,torch.bfloat16,torch.bfloat16,False,False
 32,1,2048,False,torch.bfloat16,torch.bfloat16,False,False
 64,1,2048,False,torch.bfloat16,torch.bfloat16,False,False
-8,64,2048,False,torch.bfloat16,torch.bfloat16,False,False
 16,64,2048,False,torch.bfloat16,torch.bfloat16,False,False
 32,64,2048,False,torch.bfloat16,torch.bfloat16,False,False
 64,64,2048,False,torch.bfloat16,torch.bfloat16,False,False
