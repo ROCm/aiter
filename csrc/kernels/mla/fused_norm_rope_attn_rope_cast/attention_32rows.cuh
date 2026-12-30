@@ -2441,6 +2441,7 @@ template <class Traits,
           bool PackQkScales = false,
           bool DirectK      = false,
           VPrefetch PrefetchV = VPrefetch::Off,
+          bool SelectKScale   = false,
           class Source>
 __device__ void fp8_qk_decode_accum64(const Source& source,
                                       int valid_kv_len,
@@ -2608,14 +2609,28 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
         };
         auto issue_qk = [&](auto index) {
             constexpr int i = int(index), slot = i % KSlots, step = i / 2, n = i % 2;
-            auto kw  = __builtin_bit_cast(vector_t<uint32_t, 8>, keys[slot]);
-            auto qw  = __builtin_bit_cast(vector_t<uint32_t, 8>, v_q[step]);
             auto acc = score[n];
-            int ks = PackQkScales ? (scales[n] >> (step * 8)) & 255u : scales[slot];
-            int qs = q_scales[step];
-            asm volatile("v_mfma_scale_f32_16x16x128_f8f6f4 %0, %1, %2, %0, %3, %4"
-                         : "+v"(acc)
-                         : "v"(kw), "v"(qw), "v"(ks), "v"(qs));
+            if constexpr(SelectKScale)
+            {
+                // Ordered H64 keeps four K scales in one word. Select the byte in MFMA
+                // and start each of the two independent score fragments from zero.
+                static_assert(PackQkScales);
+                auto mfma = make_mfma<fp8_t, fp8_t, float>(
+                    number<16>{}, number<16>{}, number<128>{});
+                acc = mfma(keys[slot], v_q[step], acc, int(scales[n]), q_scales[step],
+                           number<step>{}, number<0>{});
+                asm volatile("" : "+v"(acc));
+            }
+            else
+            {
+                auto kw  = __builtin_bit_cast(vector_t<uint32_t, 8>, keys[slot]);
+                auto qw  = __builtin_bit_cast(vector_t<uint32_t, 8>, v_q[step]);
+                int ks = PackQkScales ? (scales[n] >> (step * 8)) & 255u : scales[slot];
+                int qs = q_scales[step];
+                asm volatile("v_mfma_scale_f32_16x16x128_f8f6f4 %0, %1, %2, %0, %3, %4"
+                             : "+v"(acc)
+                             : "v"(kw), "v"(qw), "v"(ks), "v"(qs));
+            }
             score[n] = acc;
         };
         constexpr int reads = PackQkScales ? 2 : 3;
