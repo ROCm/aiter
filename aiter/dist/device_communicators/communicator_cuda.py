@@ -16,6 +16,7 @@ from aiter.utility.dtypes import fp8, fp8_e8m0
 
 from . import ar_route_trace
 from ._all_reduce_config import get_ar_1stage_max_bytes
+from ._init_agreement import require_every_rank_failed
 from .base_device_communicator import All2AllManagerBase, DeviceCommunicatorBase
 
 # gfx1250, 4 ranks: the Gluon all-reduce + RMSNorm takes up to 2048 tokens of hidden
@@ -215,15 +216,37 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 PyNcclCommunicator,
             )
 
+            init_error = None
             try:
                 self.pynccl_comm = PyNcclCommunicator(
                     group=self.cpu_group,
                     device=self.device,
                 )
+                if self.pynccl_comm.disabled:
+                    init_error = RuntimeError(
+                        "its NCCL library could not be used, see the output above"
+                    )
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     f"Failed to initialize PyNcclCommunicator for group "
                     f"{self.unique_name}. Exception: {e}"
+                )
+                init_error = e
+            if init_error is not None:
+                # Without it the group falls back to the other all-reduces, but
+                # only if no rank has it: raise if this rank failed alone, as the
+                # others may then wait for it in ncclCommInitRank for ever.
+                logger.warning(
+                    f"Rank {self.rank} of group {self.unique_name} has no RCCL "
+                    "communicator; waiting for the other ranks to report the same"
+                )
+                require_every_rank_failed(
+                    torch.distributed.distributed_c10d._get_default_store(),
+                    f"aiter_pynccl_init/{self.unique_name}/"
+                    f"g{'_'.join(map(str, self.ranks))}",
+                    self.rank,
+                    self.ranks,
+                    init_error,
                 )
             # if is_symmetric_memory_enabled():
             #     register_nccl_symmetric_ops(self.pynccl_comm)
