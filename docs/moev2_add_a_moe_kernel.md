@@ -213,7 +213,9 @@ the `MoeProblem` of section 2. Four of its fields are decided here, not by the c
 
 - **M is the bucket, or a tuned tier inside it.** `tuned.tuned_token(M, *shape)`: the
   smallest default-table row of that exact shape above 1024 tokens in
-  `[M, get_padded_M(M))` (a tier, e.g. Kimi-K3.1's A4W4 row at 3584 tokens), else
+  `[M, get_padded_M(M))` (a tier, e.g. Kimi-K3.1's A4W4 row at 3584 tokens; a row
+  keyed on a nonzero `intermediate_pad` only matches calls with that pad and is no
+  tier, while a blank or 0 pad is), else
   `get_padded_M(M)`: the next power of two below 32768, then 32768 for 32768 to 131071,
   then 131072. Every token count that gets the same token gets the same plan, and the
   tuned table keys on that token.

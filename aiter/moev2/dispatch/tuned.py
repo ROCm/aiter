@@ -202,9 +202,10 @@ def exact_key(problem):
 
 
 # A default-table row at a token count off the get_padded_M buckets, above this many
-# tokens, is a tier of its shape (Kimi-K3.1's A4W4 row at 3584). Off-bucket rows at or
-# below it (decode-size rows of other models) stay unreachable, and decode calls never
-# read the table.
+# tokens, is a tier of its shape (Kimi-K3.1's A4W4 row at 3584) unless it is keyed on a
+# nonzero intermediate_pad (`_tier_keys` skips it). Off-bucket rows at or below it
+# (decode-size rows of other models) stay unreachable, and decode calls never read the
+# table.
 EXTRA_TIER_MIN_TOKENS = 1024
 
 
@@ -214,7 +215,7 @@ def tuned_token(M, *shape, config_file=None):
 
     `shape`: `get_2stage_cfgs`'s positional arguments after the token, model_dim ..
     doweight_stage1, flat; its tiers are the default table's rows of that exact shape
-    and activation. No `shape` (the call cache's row key, never a lookup's) takes the
+    and activation, less any keyed on a nonzero intermediate_pad. No `shape` (the call cache's row key, never a lookup's) takes the
     tiers of every shape, so calls that share it share the token of any shape. A
     dedicated table (`config_file`) and the swiglu-limit and STAGE2_FP8 tables have no
     tiers, and none apply while `AITER_MOEV2_TUNED_TABLE` names a user's table (which

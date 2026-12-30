@@ -69,8 +69,13 @@ def _rows(rows):
 
 
 def _tier_keys(table):
-    """`tuned._tier_keys` of a `read_table` result: its keys at a tier token."""
-    return {k for k in table[0] if tuned._is_tier_token(int(k[2]))}
+    """`tuned._tier_keys` of a `read_table` result: its keys at a tier token, less the
+    keys of rows with a nonzero intermediate_pad (one field longer)."""
+    return {
+        k
+        for k in table[0]
+        if len(k) == len(tuned.INDEX_COLUMNS) and tuned._is_tier_token(int(k[2]))
+    }
 
 
 class _Table:
@@ -218,6 +223,8 @@ class ExtraMTierTest(unittest.TestCase):
             ), mock.patch("aiter.jit.core.model_config_files", lambda _: []):
                 tuned.clear_cache()
                 self.assertEqual({k[3:5] for k in tuned._tier_keys()}, {(3584, 384)})
+                table = tuned.read_table(path, tuned.index_columns(False), False)
+                self.assertEqual(_tier_keys(table), tuned._tier_keys())
         tuned.clear_cache()
 
     def test_a_prefill_call_pays_cache_hits_only(self):
