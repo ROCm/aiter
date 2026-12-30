@@ -8,7 +8,24 @@ from flydsl.expr import gpu, range_constexpr
 
 
 def build(
-    batch, c, d, h, w, cout, kt, kh, kw, st, sh, sw, single, nx, nk, threads, lane_limit
+    batch,
+    c,
+    d,
+    h,
+    w,
+    cout,
+    kt,
+    kh,
+    kw,
+    st,
+    sh,
+    sw,
+    single,
+    nx,
+    nk,
+    threads,
+    lane_limit,
+    unroll_filter,
 ):
     # W layout is OIDHW. For a causal keyframe all but its last time slice
     # multiply padding zeros, so skip them without materializing a copy.
@@ -24,10 +41,13 @@ def build(
     kernel_size = kt * kh * kw
     first_t = kt - active
     nloads = (nx - 1) * sw + kw
-    lanes = min(lane_limit, spatial & -spatial)
+    # The unrolled tiles share a filter across a wave. Mask the final
+    # spatial group instead of reducing the number of lanes per filter.
+    lanes = lane_limit if unroll_filter else min(lane_limit, spatial & -spatial)
+    filter_rows = active * kh if unroll_filter else 1
     # HIP requires grid.x * block.x < 2**32. On very large, poorly
     # divisible planes, use the whole block for spatial strips instead.
-    if (spatial // lanes) * threads >= 2**32:
+    if ((spatial + lanes - 1) // lanes) * threads >= 2**32:
         lanes = threads
     rows = threads // lanes
     blocks = (cout // nk + rows - 1) // rows
@@ -50,26 +70,35 @@ def build(
             )
             zero = [fx.Float32(0.0) for _ in range_constexpr(nx * nk)]
             for it, acc in range(
-                fx.Int32(0), fx.Int32(c * active * kh), fx.Int32(1), init=zero
+                fx.Int32(0),
+                fx.Int32(c * active * kh // filter_rows),
+                fx.Int32(1),
+                init=zero,
             ):
-                ch = it // (active * kh)
-                t = (it // kh) % active
-                r = it % kh
-                xi = base + ch * pitch + t * area + r * w
-                wi = (
-                    k * c * kernel_size
-                    + ch * kernel_size
-                    + ((t + first_t) * kh + r) * kw
-                )
-                vals = [x[xi + j] for j in range_constexpr(nloads)]
                 result = list(acc)
-                for col in range_constexpr(kw):
-                    for q in range_constexpr(nk):
-                        wf = weight[wi + q * c * kernel_size + col]
-                        for j in range_constexpr(nx):
-                            result[q * nx + j] = fx.fma(
-                                vals[j * sw + col], wf, result[q * nx + j]
-                            )
+                for row in range_constexpr(filter_rows):
+                    if fx.const_expr(unroll_filter):
+                        ch = it
+                        t = row // kh
+                        r = row % kh
+                    else:
+                        ch = it // (active * kh)
+                        t = (it // kh) % active
+                        r = it % kh
+                    xi = base + ch * pitch + t * area + r * w
+                    wi = (
+                        k * c * kernel_size
+                        + ch * kernel_size
+                        + ((t + first_t) * kh + r) * kw
+                    )
+                    vals = [x[xi + j] for j in range_constexpr(nloads)]
+                    for col in range_constexpr(kw):
+                        for q in range_constexpr(nk):
+                            wf = weight[wi + q * c * kernel_size + col]
+                            for j in range_constexpr(nx):
+                                result[q * nx + j] = fx.fma(
+                                    vals[j * sw + col], wf, result[q * nx + j]
+                                )
                 final = yield result
             if fx.const_expr(nx * nk == 1):
                 final = [final]

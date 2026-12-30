@@ -32,8 +32,10 @@ def _config(arch, shape, co, stride, oh, ow, single):
     entry = _tiles(arch).get(key)
     if entry is not None:
         nx, nk, threads, lanes = (entry[k] for k in ("nx", "nk", "threads", "lanes"))
+        unroll_filter = entry.get("unroll_filter", False)
         if (
-            all(type(v) is int for v in (nx, nk, threads, lanes))
+            type(unroll_filter) is bool
+            and all(type(v) is int for v in (nx, nk, threads, lanes))
             and nx in (1, 2, 4, 8, 16)
             and nk in (1, 2, 4, 8, 16)
             and nx * nk <= 64
@@ -42,11 +44,11 @@ def _config(arch, shape, co, stride, oh, ow, single):
             and ow % nx == 0
             and co % nk == 0
         ):
-            return nx, nk, threads, lanes
+            return nx, nk, threads, lanes, unroll_filter
         raise ValueError(f"Invalid Conv3d tile for {key}")
     nx = min(8, ow & -ow)
     nk = min(8, co & -co)
-    return nx, nk, 128, 16
+    return nx, nk, 128, 16, False
 
 
 @aot_factory("conv3d_fp32_gfx11")
@@ -110,7 +112,7 @@ def conv3d_fp32(x, weight, bias, stride=(1, 1, 1), *, causal_keyframe=False):
 
     shape = (n, c, d, h, w, co, 3, 3, 3, st, sh, sw, causal_keyframe)
     tile = _config(arch, x.shape, co, stride, oh, ow, causal_keyframe)
-    _, nk, threads, lane_limit = tile
+    _, nk, threads, lane_limit, _ = tile
     if co > 65535 * nk * (threads // lane_limit):
         raise ValueError("Conv3d output channels exceed the grid limit")
     with torch.cuda.device(x.device):
