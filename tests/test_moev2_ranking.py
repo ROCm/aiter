@@ -13,6 +13,7 @@ Golden snapshots: after an intended change to legacy MoE dispatch, run
 the PR.
 """
 
+import dataclasses
 import functools
 import pathlib
 import subprocess
@@ -135,6 +136,9 @@ def test_bf16_and_fp16_without_a_tuned_row_rank_ck_2stage():
         label, plan, _ = ranking.best(p, plans)
         assert label == "a16w16[otherwise]"
         assert " | ".join(s.name for s in plan) == CK
+        # gfx1201: nothing is ranked. aiter supports no CK MoE there; legacy's bf16
+        # small-M kernel runs ahead of its dispatch (the resolver runs it as is).
+        assert ranking.entry_for(dataclasses.replace(p, arch="gfx1201")) is None
 
 
 def test_the_1stage_keys_copy_the_legacy_table():

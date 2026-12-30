@@ -473,26 +473,21 @@ pick_bmm_mx32_kernel_name.cache_clear = _pick_bmm_mx32_cache_clear
 
 # Untuned prefill-sized M runs the compute-bound 256x256 kernel: it fills the
 # GPU with 256-row tiles, while decode-sized M keeps the generic batched kernel
-# and its tuned rows. N%1024==0 keeps the nb2 cm1_cn4 default; narrower N only
-# switches to the compute kernel outside the short-K class if the grid fills two
+# and its tuned rows. N%1024==0 uses cm1_cn4; other widths only
+# switch to the compute kernel outside the short-K class if the grid fills two
 # waves or an exact single wave (ctas >= 2*num_cu or ctas % num_cu == 0).
 _BMM_MX32_COMPUTE_MIN_M = 1024  # exclusive
 _BMM_MX32_COMPUTE_TILE_M = 256
 _BMM_MX32_COMPUTE_TILE_N, _BMM_MX32_COMPUTE_TILE_K = 256, 128
-_BMM_MX32_COMPUTE_NB, _BMM_MX32_COMPUTE_CN = 2, 4
+_BMM_MX32_COMPUTE_CN = 4
 _BMM_MX32_COMPUTE_CM = 4
-_BMM_MX32_COMPUTE_NAME = (
-    f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
-    f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
-    f"_mw2_nw2_nb{_BMM_MX32_COMPUTE_NB}_sk1_cm1_cn{_BMM_MX32_COMPUTE_CN}"
-)
 
 
-def _bmm_mx32_compute_name(nb: int, cn: int) -> str:
+def _bmm_mx32_compute_name(nb: int, cm: int, cn: int) -> str:
     return (
         f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
         f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
-        f"_mw2_nw2_nb{nb}_sk1_cm{_BMM_MX32_COMPUTE_CM}_cn{cn}"
+        f"_mw2_nw2_nb{nb}_sk1_cm{cm}_cn{cn}"
     )
 
 
@@ -516,21 +511,24 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     if n % tn or k % tk or k < 512:
         return None
     k_tiles = k // tk
+    ctas = b * (-(-m // tm)) * (n // tn)
+    num_cu = get_cu_num() or 256
     if n % (tn * _BMM_MX32_COMPUTE_CN) == 0:
-        nb = _BMM_MX32_COMPUTE_NB
+        # Both stage four K tiles. Keep paired loads for short K or a grid
+        # that fits in one CTA per CU. Larger long-K grids refill independently.
+        nb = 4 if k_tiles >= 32 and ctas > num_cu else 2
         if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
             return None
-        return _BMM_MX32_COMPUTE_NAME
+        return _bmm_mx32_compute_name(nb, 1, _BMM_MX32_COMPUTE_CN)
     if compute_kernel_k_tiles_class(k_tiles) == 0:
         return None
-    num_cu = get_cu_num() or 256
-    if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
+    if not _bmm_grid_wave_ok(ctas, num_cu):
         return None
     nb = 4
     if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
         return None
     cn = next((c for c in (4, 2, 1) if n % (tn * c) == 0), 0)
-    return _bmm_mx32_compute_name(nb, cn) if cn else None
+    return _bmm_mx32_compute_name(nb, _BMM_MX32_COMPUTE_CM, cn) if cn else None
 
 
 def _check_bmm_operands(

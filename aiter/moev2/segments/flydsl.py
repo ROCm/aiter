@@ -115,6 +115,15 @@ def _is_flydsl_stage2(stage2: Callable) -> bool:
     return func is _flydsl_stage2_wrapper or getattr(func, "_is_flydsl_stage2", False)
 
 
+def _is_a8w4_gfx942_stage1(stage1: Callable) -> bool:
+    """Whether `stage1` runs a gfx942 a8w4 FlyDSL kernel (the `_g942` names), which
+    allocates and returns its own sorted bf16 intermediate."""
+    if getattr(stage1, "func", stage1) is not _flydsl_stage1_wrapper:
+        return False
+    kernel_name = getattr(stage1, "keywords", {}).get("kernelName", "")
+    return _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(kernel_name)
+
+
 def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
     """Return whether stage2 reaches common runtime reduce resolution."""
     if not _is_flydsl_stage2(stage2):

@@ -49,7 +49,8 @@ R10. Keep legacy behaviour. Each entry translates one branch of the legacy
     `get_2stage_cfgs` default path 1:1, with its full condition; the comment above the
     entry names that branch. A branch that is not ported is a `legacy=` region, not a
     guess at a structure. `untuned_only=True` marks a legacy branch that also needs
-    `cfg is None` (under AITER_BYPASS_TUNE_CONFIG the kept row skips it).
+    `cfg is None`: under AITER_BYPASS_TUNE_CONFIG the kept row skips it, and the
+    problem lands in the region that holds with its one predicate false.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -77,6 +78,10 @@ WHOLE_GRAPH = "impl.whole_graph"
 # and up (todo 5.3).
 CK_G1U0 = "CK 2-stage g1u0"
 ASM_G1U0 = "ASM stage 1 + CK stage 2 g1u0"
+# The legacy default branches of fp8 activations into MXFP4 weights on gfx942: CK
+# (fp4 instances compiled out of the gfx942 code, no fp8 x fp4 one) and CK-Tile (no fp8
+# x fp4 instance off gfx950).
+A8W4_GFX942 = "CK or CK-Tile a8w4 on gfx942"
 # The legacy 2-stage branches of interleaved MXFP4 gate/up without a tuned MXMOE row:
 # the FlyDSL and CK kernels read `w1` as separated, CK-Tile raises (todo 5.8).
 FLYDSL_INTERLEAVED = "FlyDSL 2-stage, interleaved gate/up"
@@ -100,7 +105,12 @@ RANKING = (
     # fused_moe_1stage_dict are all g1u0.
     Entry(
         "a16w16",
-        match(quant_type=QuantType.No, w1_dtype=B16, g1u1=True),
+        match(
+            arch={"gfx942", "gfx950"},
+            quant_type=QuantType.No,
+            w1_dtype=B16,
+            g1u1=True,
+        ),
         otherwise=[CK_2STAGE, FLYDSL_2STAGE],
     ),
     # g1u0: keys in fused_moe_1stage_dict (gfx942, Silu) run 1-stage ASM `fmoe` when
@@ -265,8 +275,9 @@ RANKING = (
         ],
     ),
     # The same with SiTUv2: the heuristic MXMOE fallback when `_mxmoe_fallback_ok`
-    # holds; else the heuristic FlyDSL fallback; else CK-Tile split-K, or the CK branch
-    # (which has no SiTUv2 instance).
+    # holds and no tuned row is kept (AITER_BYPASS_TUNE_CONFIG); else the heuristic
+    # FlyDSL fallback; else CK-Tile split-K, or the CK branch (which has no SiTUv2
+    # instance).
     Entry(
         "a4w4_situv2",
         match(
@@ -331,8 +342,10 @@ RANKING = (
         ],
         otherwise=[CKTILE_2STAGE, FLYDSL_2STAGE],
     ),
-    # The same with SiTUv2: the FlyDSL a16w4 heuristic; else CK-Tile split-K; else the
-    # CK branch (fp4 weights, empty kernelName1).
+    # The same with SiTUv2: the FlyDSL a16w4 heuristic; else the CK branch (fp4
+    # weights, empty kernelName1), which has no bf16 x fp4 instance (legacy raises in
+    # its a16w4 SiTUv2 guard first). Legacy's CK-Tile split-K in between is only for
+    # doweight_stage1, which its a16w4 guard rejects at the call and no segment takes.
     Entry(
         "a16w4_situv2",
         match(
@@ -344,16 +357,14 @@ RANKING = (
         regions=[
             Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE]),
             Region(
-                when(flydsl_mxfp4=False, cktile_split_k=True), prefer=[CKTILE_2STAGE]
-            ),
-            Region(
                 when(flydsl_mxfp4=False, cktile_split_k=False),
                 legacy="CK 2-stage a16w4",
             ),
         ],
     ),
     # Gate-only Relu2: the CK-Tile Relu2 branch (gfx950, preshuffled); else CK-Tile
-    # split-K; else the CK branch.
+    # split-K; else the CK branch, which has no bf16 x fp4 instance (it raises at
+    # launch), nor fp4-weight code on gfx942.
     Entry(
         "a16w4_relu2",
         match(
@@ -373,10 +384,26 @@ RANKING = (
             ),
         ],
     ),
+    # The same with GELU: CK-Tile split-K, which raises (fused_moe_2stages quantizes
+    # GELU's activations to MXFP4, which CK-Tile has no instance for); else the CK
+    # branch, which runs its fp4 x fp4 GELU instances on them. gfx950 only: those
+    # instances have no gfx942 code, and the a16w4 path leaves gfx942 GELU to legacy.
+    Entry(
+        "a16w4_gelu",
+        match(
+            quant_type=QuantType.per_1x32,
+            act_dtype=dtypes.bf16,
+            w1_dtype=dtypes.fp4x2,
+            activation="gelu",
+        ),
+        regions=[Region(when(cktile_split_k=True), legacy="CK-Tile split-K GELU")],
+        otherwise=[CK_2STAGE],
+    ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations into MXFP4 weights (a8w4),
     # Silu or SiTUv2: the heuristic FlyDSL fallback (gate/up interleaved). The a8w4 path
     # takes no other interleaved problem, and legacy raises for gate/up that FlyDSL's
-    # fp8 stage 1 does not read (CK has no kernel for it on gfx950).
+    # fp8 stage 1 does not read (CK has no kernel for it on gfx950). On gfx942 (gate/up
+    # separated: the path takes no other) legacy runs CK or CK-Tile split-K instead.
     Entry(
         "a8w4",
         match(
@@ -391,10 +418,15 @@ RANKING = (
                 when(flydsl_mxfp4=False, fp8_gate_up_unsupported=True),
                 legacy="fp8 activations with separated gate/up (legacy raises)",
             ),
+            Region(
+                when(flydsl_mxfp4=False, fp8_gate_up_unsupported=False),
+                legacy=A8W4_GFX942,
+            ),
         ],
     ),
     # The same with Swiglu: CK-Tile for gate/up interleaved, which it takes ahead of the
-    # FlyDSL fallback; legacy raises for gate/up FlyDSL's fp8 stage 1 does not read.
+    # FlyDSL fallback; legacy raises for gate/up FlyDSL's fp8 stage 1 does not read, but
+    # on gfx942, where it runs CK-Tile or CK.
     Entry(
         "a8w4_swiglu",
         match(
@@ -408,6 +440,10 @@ RANKING = (
             Region(
                 when(cktile_interleaved_swiglu=False, fp8_gate_up_unsupported=True),
                 legacy="fp8 activations with separated gate/up (legacy raises)",
+            ),
+            Region(
+                when(cktile_interleaved_swiglu=False, fp8_gate_up_unsupported=False),
+                legacy=A8W4_GFX942,
             ),
         ],
     ),

@@ -373,8 +373,15 @@ class When:
     text: str
     order: tuple = ()  # the names in `domains`, as written
 
-    def holds(self, p) -> bool:
-        return all(_when_value(name, p) in self.domains[name] for name in self.order)
+    def holds(self, p, given=None) -> bool:
+        """`given`: values to take for some names instead of `p`'s (0/1 for a
+        predicate)."""
+        given = given or {}
+        return all(
+            (given[name] if name in given else _when_value(name, p))
+            in self.domains[name]
+            for name in self.order
+        )
 
     def disjoint(self, other) -> bool:
         return any(
@@ -443,14 +450,22 @@ class Region:
     # of this region are declined back to it.
     legacy: str | None = None
     # The legacy branch also needs `cfg is None`: with a tuned row kept under
-    # AITER_BYPASS_TUNE_CONFIG it falls through to the next branch, so the problem is
-    # declined.
+    # AITER_BYPASS_TUNE_CONFIG it falls through to the next branch, the region that
+    # holds with this region's one predicate false.
     untuned_only: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "prefer", _structures(self.prefer))
         if (self.legacy is None) == (not self.prefer):
             raise ValueError(f"region [{self.when}]: give either prefer or legacy")
+        if self.untuned_only and not (
+            len(self.when.order) == 1
+            and self.when.order[0] in PREDICATES
+            and self.when.domains[self.when.order[0]].values == frozenset({1})
+        ):
+            raise ValueError(
+                f"region [{self.when}]: untuned_only needs one predicate, tested True"
+            )
 
 
 @dataclass(frozen=True)
@@ -478,19 +493,21 @@ class Entry:
         """`(label, structures, legacy)` of the region `p` falls in.
 
         `otherwise` when no region holds (empty structures if the entry has none).
-        `tuned_row`: a tuned row is kept although AITER_BYPASS_TUNE_CONFIG ignores it.
+        `tuned_row`: a tuned row is kept although AITER_BYPASS_TUNE_CONFIG ignores it;
+        an `untuned_only` region then passes the problem on to the region that holds
+        with its predicate false.
         """
         hits = [r for r in self.regions if r.when.holds(p)]
+        if tuned_row and len(hits) == 1 and hits[0].untuned_only:
+            skipped = dict.fromkeys(hits[0].when.order, 0)
+            hits = [r for r in self.regions if r.when.holds(p, skipped)]
         if len(hits) > 1:
             raise RuntimeError(
                 f"{self.name}: overlapping regions {[str(r.when) for r in hits]}"
             )
         if hits:
             r = hits[0]
-            label = f"{self.name}[{r.when}]"
-            if tuned_row and r.untuned_only:
-                return label, (), "the next branch (a tuned row is bypassed)"
-            return label, r.prefer, r.legacy
+            return f"{self.name}[{r.when}]", r.prefer, r.legacy
         return f"{self.name}[otherwise]", self.otherwise, None
 
 
