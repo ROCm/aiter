@@ -23,6 +23,7 @@ _DIR = os.path.join(AITER_ASM_DIR, "gfx942", "moe_w4a16")
 _HIDDEN = {384: 7168, 768: 7168, 3072: 7168, 2304: 5120}
 _TOPK = 6
 _EXPERTS = 384
+_LOGITS_MAX_ROWS = 16
 _SPREAD_MIN_ROWS = {384: 12288, 768: 12288, 3072: 6144, 2304: 6144}
 
 
@@ -361,7 +362,12 @@ def moe_w4a16(
 
 
 def moe_w4a16_takes_logits(hidden: int, inter: int, rows: int) -> bool:
-    return (hidden, inter) == (5120, 2304) and 0 < rows <= 16
+    """True for 1 to 16 rows of hidden 5120, intermediate 2304, on gfx942 with 304 CUs."""
+    return (
+        (hidden, inter) == (5120, 2304)
+        and 0 < rows <= _LOGITS_MAX_ROWS
+        and moe_w4a16_supports(hidden, inter, _TOPK, _EXPERTS, 10.0)
+    )
 
 
 def moe_w4a16_from_logits(
@@ -374,15 +380,26 @@ def moe_w4a16_from_logits(
     bias: torch.Tensor,
     routed_scale: float = 1.0,
 ) -> torch.Tensor:
+    """Routes to the top 6 of `sqrt(softplus(logits)) + bias`, all 384 experts; see docs/api/operators.rst."""
     out = torch.empty_like(x)
     _check_operands(x, w1, w1_scale, w2, w2_scale, None, None, None, out)
     m, hidden = x.shape
     inter = w2.shape[2] * 2
-    for t, shape in ((logits, (m, _EXPERTS)), (bias, (_EXPERTS,))):
+    if not moe_w4a16_takes_logits(hidden, inter, m):
+        raise ValueError(
+            f"moe_w4a16_from_logits: takes 1 to {_LOGITS_MAX_ROWS} rows of hidden 5120, "
+            f"intermediate 2304; got {m} rows of {hidden}, {inter}"
+        )
+    for name, t, shape in (
+        ("logits", logits, (m, _EXPERTS)),
+        ("bias", bias, (_EXPERTS,)),
+    ):
         ok = t.shape == shape and t.dtype == torch.float32 and t.device == x.device
-        ok &= t.is_contiguous() and moe_w4a16_takes_logits(hidden, inter, m)
-        if not ok:
-            raise ValueError("moe_w4a16: logits or bias not supported")
+        if not (ok and t.is_contiguous()):
+            raise ValueError(
+                f"moe_w4a16_from_logits: {name} must be contiguous FP32 of shape "
+                f"{shape} on {x.device}"
+            )
 
     def buf(*shape, dtype=torch.int32):
         return torch.empty(shape, dtype=dtype, device=x.device)

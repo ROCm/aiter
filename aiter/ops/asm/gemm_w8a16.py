@@ -145,7 +145,8 @@ def gemm_w8a16(x: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor) -> torch
     m, (n, k) = x.shape[0], w.shape
     ok = gemm_w8a16_supports(n, k) and x.shape == (m, k) and m > 0
     ok = ok and x.dtype == torch.bfloat16 and w_scale.shape == (n, k // 32)
-    ok = ok and w.element_size() == w_scale.element_size() == 1
+    ok = ok and w.dtype in (torch.uint8, torch.float8_e4m3fn)
+    ok = ok and w_scale.dtype == torch.uint8
     ok = ok and x.is_cuda and x.device == w.device == w_scale.device
     for t in (x, w, w_scale):
         ok = ok and t.is_contiguous() and t.data_ptr() % 4 == 0

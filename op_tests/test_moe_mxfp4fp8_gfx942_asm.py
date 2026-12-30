@@ -208,7 +208,7 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=Fal
 
     (w1, s1), (w2, s2) = weight(2 * inter_dim, hidden), weight(hidden, inter_dim)
     x = torch.randn(token, hidden, dtype=dtypes.bf16) / 4
-    x[3::16, 5] = 300  # the FP16 copy of the tokens cannot hold it
+    x[3::16, 5] = 300  # the kernels' scaled FP16 copy holds only |x| < 256
     gates, ids = torch.rand(token, total).topk(topk, -1)
     ids[::8, 1] = ids[::8, 0]  # a token may list an expert twice, or in every slot
     ids[1::8] = ids[1::8, :1]
@@ -246,7 +246,7 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=Fal
 
 
 def check_moe_w4a16_device(inter_dim):
-    """Routing tensors that are not on the device of `x` are refused."""
+    """Routing tensors off the device of `x`, and 17 rows of logits, are refused."""
     hidden, total, topk = 5120 if inter_dim == 2304 else 7168, 384, 6
     x = torch.zeros(1, hidden, dtype=dtypes.bf16)
     weights = [
@@ -265,6 +265,19 @@ def check_moe_w4a16_device(inter_dim):
         except ValueError:
             continue
         raise AssertionError(f"moe_w4a16 {inter_dim=}: accepted {name} on the CPU")
+    if inter_dim == 2304:
+        logits, bias = torch.zeros(17, total), torch.zeros(total)
+        for args, want in (
+            ((x, logits[:1].cpu(), bias), "logits must be"),
+            ((x, logits[:1], bias.cpu()), "bias must be"),
+            ((x.expand(17, -1).contiguous(), logits, bias), "got 17 rows"),
+        ):
+            try:
+                moe_w4a16_from_logits(args[0], *weights, *args[1:])
+            except ValueError as e:
+                assert want in str(e), e
+                continue
+            raise AssertionError(f"moe_w4a16_from_logits: accepted, not '{want}'")
     aiter.logger.info("moe_w4a16 inter_dim=%d wrong device: refused", inter_dim)
 
 
@@ -284,6 +297,14 @@ def check_gemm_w8a16(n, k):
         x.view(token, -1, 32)[:, b] = -x.view(token, -1, 32)[:, a]
         out, ref = gemm_w8a16(x, w, scale), torch.nn.functional.linear(x, dense)
         assert out.view(torch.int16).equal(ref.view(torch.int16)), (n, k, token)
+    assert gemm_w8a16(x, w.view(torch.float8_e4m3fn), scale).equal(out)
+    bad = [(w.view(t), scale) for t in (torch.float8_e4m3fnuz, torch.int8, torch.bool)]
+    for bad_w, bad_scale in (*bad, (w, scale.view(torch.int8))):
+        try:
+            gemm_w8a16(x, bad_w, bad_scale)
+        except ValueError:
+            continue
+        raise AssertionError(f"gemm_w8a16: accepted {bad_w.dtype}, {bad_scale.dtype}")
     aiter.logger.info("gemm_w8a16 n=%d k=%d: passed", n, k)
 
 
@@ -334,7 +355,7 @@ def main():
         check_moe_w4a16(2304, 384, token, from_logits=True)
         check_moe_w4a16(2304, 384, token, one_expert=True)
         check_moe_w4a16(2304, 384, token, one_expert=True, from_logits=True)
-    for token in (17, 256, 1024, 8192):
+    for token in (17, 256, 768, 1024, 8192):
         check_moe_w4a16(2304, 384, token)
     check_gemm_w8a16(4608, 5120)
     check_gemm_w8a16(5120, 2304)
