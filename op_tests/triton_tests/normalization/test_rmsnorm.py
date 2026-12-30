@@ -51,10 +51,13 @@ def run_torch(input, weight, eps, residual=None, x_scale=None, y_scale_dtype=Non
     return output_q, residual_out, y_scale, output
 
 
-def run_triton(input, weight, eps, residual=None, x_scale=None, y_scale_dtype=None):
+def run_triton(
+    input, weight, eps, residual=None, x_scale=None, y_scale_dtype=None, y_scale=None
+):
     # out_before_quant = None
-    if y_scale_dtype is None:
-        y_scale = None
+    if y_scale is None and y_scale_dtype is not None:
+        y_scale = torch.empty(input.shape[0], 1, dtype=y_scale_dtype, device="cuda")
+    if y_scale is None:
         if residual is None:
             residual_out = None
             output = rms_norm(input, weight, eps)
@@ -65,7 +68,6 @@ def run_triton(input, weight, eps, residual=None, x_scale=None, y_scale_dtype=No
                 output, input, residual, residual_out, weight, eps
             )
     elif x_scale is None:
-        y_scale = torch.empty(input.shape[0], 1, dtype=y_scale_dtype, device="cuda")
         output = torch.empty(input.shape, dtype=torch.int8, device="cuda")
         if residual is None:
             residual_out = None
@@ -76,7 +78,6 @@ def run_triton(input, weight, eps, residual=None, x_scale=None, y_scale_dtype=No
                 output, input, residual, residual_out, y_scale, weight, eps
             )
     else:
-        y_scale = torch.empty(input.shape[0], 1, dtype=y_scale_dtype, device="cuda")
         output = torch.empty(input.shape, dtype=torch.int8, device="cuda")
         if residual is None:
             residual_out = None
@@ -560,24 +561,6 @@ def test_rms_norm_dynamic_per_token_fp8_quant(
     torch.testing.assert_close(x_normed, ref_x_normed, atol=atol, rtol=rtol)
 
 
-def _quant_call(variant, x, residual, x_scale, y_scale, weight, eps=1e-5):
-    output = torch.empty(x.shape, dtype=torch.int8, device="cuda")
-    residual_out = torch.empty_like(x)
-    if variant == "smoothquant":
-        rmsnorm2d_fwd_with_smoothquant(output, x, x_scale, y_scale, weight, eps)
-    elif variant == "dynamicquant":
-        rmsnorm2d_fwd_with_dynamicquant(output, x, y_scale, weight, eps)
-    elif variant == "add_smoothquant":
-        rmsnorm2d_fwd_with_add_smoothquant(
-            output, x, residual, residual_out, x_scale, y_scale, weight, eps
-        )
-    else:
-        rmsnorm2d_fwd_with_add_dynamicquant(
-            output, x, residual, residual_out, y_scale, weight, eps
-        )
-    return output
-
-
 _QUANT_VARIANTS = ["smoothquant", "dynamicquant", "add_smoothquant", "add_dynamicquant"]
 _SMOOTH_VARIANTS = ["smoothquant", "add_smoothquant"]
 # 256 uses a single block per row. 40000 is wider than the largest block (64 KiB
@@ -594,17 +577,17 @@ def _quant_inputs(M, N):
     return x, residual, weight
 
 
-def _quant_torch(variant, x, residual, x_scale, weight, eps=1e-5):
-    """PyTorch reference: quantized output and the (M,) row scale."""
-    out, _, y_scale, _ = run_torch(
+def _quant_run(run, variant, x, residual, x_scale, weight, **kwargs):
+    """Call run_triton or run_torch for one quant variant; return output and yscale."""
+    out, _, y_scale, *_ = run(
         x,
         weight,
-        eps,
+        1e-5,
         residual=residual if variant.startswith("add_") else None,
         x_scale=x_scale if variant.endswith("smoothquant") else None,
-        y_scale_dtype=torch.float32,
+        **kwargs,
     )
-    return out, y_scale.reshape(-1)
+    return out, y_scale
 
 
 @pytest.mark.parametrize("M, N", _QUANT_SHAPES)
@@ -629,13 +612,21 @@ def test_rmsnorm_smoothquant_x_scale_layouts(M, N, variant, layout):
         x_scale = x_scale_dense.reshape(1, N)
 
     y_scale = torch.empty(M, dtype=torch.float32, device="cuda")
-    out = _quant_call(variant, x, residual, x_scale, y_scale, weight)
-    out_torch, y_scale_torch = _quant_torch(
-        variant, x, residual, x_scale_dense, weight=weight
+    out, _ = _quant_run(
+        run_triton, variant, x, residual, x_scale, weight, y_scale=y_scale
+    )
+    out_torch, y_scale_torch = _quant_run(
+        run_torch,
+        variant,
+        x,
+        residual,
+        x_scale_dense,
+        weight,
+        y_scale_dtype=torch.float32,
     )
 
     torch.testing.assert_close(out, out_torch, atol=1, rtol=0)
-    torch.testing.assert_close(y_scale, y_scale_torch, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(y_scale, y_scale_torch.reshape(M), atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize("M, N", _QUANT_SHAPES)
@@ -653,12 +644,16 @@ def test_rmsnorm_quant_y_scale_layouts(M, N, variant, layout):
         y_scale = torch.empty((M, 1), dtype=torch.float32, device="cuda")
     else:
         y_scale = buf[:, 0]
-    out = _quant_call(variant, x, residual, x_scale, y_scale, weight)
-    out_torch, y_scale_torch = _quant_torch(
-        variant, x, residual, x_scale, weight=weight
+    out, _ = _quant_run(
+        run_triton, variant, x, residual, x_scale, weight, y_scale=y_scale
+    )
+    out_torch, y_scale_torch = _quant_run(
+        run_torch, variant, x, residual, x_scale, weight, y_scale_dtype=torch.float32
     )
 
     torch.testing.assert_close(out, out_torch, atol=1, rtol=0)
-    torch.testing.assert_close(y_scale.reshape(M), y_scale_torch, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(
+        y_scale.reshape(M), y_scale_torch.reshape(M), atol=1e-3, rtol=1e-3
+    )
     if layout == "strided_view":
         assert torch.count_nonzero(buf[:, 1]) == 0
