@@ -4,6 +4,8 @@
 import argparse
 import itertools
 import os
+import subprocess
+import sys
 import time
 from unittest import mock
 
@@ -525,9 +527,55 @@ def test_rmsnorm2d(dtype, m, n, strided=False, unaligned=None):
     return ret
 
 
+def test_flydsl_standard_rmsnorm_default(check_opt_out=True):
+    """Pin the process default, the real env opt-out and the non-gfx1250 gate."""
+    inputs = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+    target_arch = get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
+    expected = target_arch and os.getenv(
+        "AITER_FLYDSL_STANDARD_RMSNORM", "1"
+    ).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    with mock.patch.object(rmsnorm_ops, "rmsnorm", wraps=rmsnorm_ops.rmsnorm) as hip:
+        if target_arch:
+            from aiter.ops.flydsl import standard_rmsnorm as backend
+
+            with mock.patch.object(
+                backend, "_run_compiled", wraps=backend._run_compiled
+            ) as launched:
+                output = aiter.rms_norm(inputs, weight, 1e-5)
+                assert (
+                    launched.call_count > 0
+                ) == expected, "Incorrect default FlyDSL route"
+        else:
+            assert rmsnorm_ops._flydsl_standard_backend() is None
+            output = aiter.rms_norm(inputs, weight, 1e-5)
+        assert (hip.call_count > 0) == (not expected), "Incorrect default HIP route"
+    reference = (
+        inputs.float()
+        * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-5)
+        * weight.float()
+    )
+    assert checkAllclose(reference, output.float(), rtol=1e-2, atol=1e-2) == 0
+    if target_arch and check_opt_out:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from op_tests.test_rmsnorm2d import test_flydsl_standard_rmsnorm_default; test_flydsl_standard_rmsnorm_default(False)",
+            ],
+            env={**os.environ, "AITER_FLYDSL_STANDARD_RMSNORM": "0"},
+            check=True,
+        )
+
+
 def test_flydsl_standard_rmsnorm_graph():
     """Check public dispatch, pitched rows, tail workgroups and fresh graph inputs."""
-    from aiter.ops.flydsl.kernels import tensor_shim
+    from aiter.ops.flydsl import standard_rmsnorm as backend
 
     for rows, width, padding in (
         (1, 64, 0),
@@ -542,10 +590,10 @@ def test_flydsl_standard_rmsnorm_graph():
         )
         inputs = storage[:, :width]
         weight = torch.randn(width, device="cuda", dtype=torch.bfloat16)
-        original = tensor_shim._run_compiled
+        original = backend._run_compiled
         with mock.patch.object(
             rmsnorm_ops, "_FLYDSL_STANDARD", True
-        ), mock.patch.object(tensor_shim, "_run_compiled", wraps=original) as launched:
+        ), mock.patch.object(backend, "_run_compiled", wraps=original) as launched:
             actual = aiter.rms_norm(inputs, weight, 1e-5)
             assert launched.call_count > 0, "FlyDSL RMSNorm dispatch was bypassed"
             graph = torch.cuda.CUDAGraph()
@@ -629,7 +677,8 @@ def main():
     )
 
     args = parser.parse_args()
-    if get_gfx_runtime() == "gfx1250":
+    test_flydsl_standard_rmsnorm_default()
+    if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
         test_flydsl_standard_rmsnorm_graph()
         flydsl_rows = [
             test_flydsl_standard_rmsnorm(rows, width)

@@ -815,7 +815,33 @@ def test_flydsl_inverse_rope_routes():
     from aiter.ops.flydsl.kernels import tensor_shim
 
     inverse_ops = importlib.import_module("aiter.ops.inverse_rope_group_quant")
-    cases = ((1, 8, 1), (1, 64, 8), (8, 64, 8), (65, 64, 8), (300, 64, 8))
+    if not os.getenv("AITER_FLYDSL_INVERSE_ROPE_MXFP8", "").strip():
+        assert inverse_ops._FLYDSL_INVERSE is None, "Default must be shape-derived"
+        with mock.patch.object(
+            tensor_shim, "_run_compiled", wraps=tensor_shim._run_compiled
+        ) as launched:
+            for rows, heads, groups, expected in (
+                (1, 8, 1, False),
+                (1, 64, 8, False),
+                (8, 64, 8, False),
+                (65, 64, 8, True),
+                (300, 64, 8, True),
+            ):
+                before = launched.call_count
+                result = test_inverse_rope_group_quant(
+                    rows, heads, groups, 512, 64, 32, torch.bfloat16, "row"
+                )
+                assert (launched.call_count > before) == expected, result
+                assert result["cpp err"] == 0 and result["cpp scale err"] == 0
+    cases = (
+        (1, 8, 1),
+        (1, 64, 8),
+        (8, 16, 2),
+        (8, 32, 4),
+        (8, 64, 8),
+        (65, 64, 8),
+        (300, 64, 8),
+    )
     with mock.patch.object(inverse_ops, "_FLYDSL_INVERSE", True), mock.patch.object(
         tensor_shim, "_run_compiled", wraps=tensor_shim._run_compiled
     ) as launched:
@@ -827,6 +853,11 @@ def test_flydsl_inverse_rope_routes():
             assert launched.call_count > before, "FlyDSL inverse RoPE was bypassed"
             assert result["cpp err"] == 0 and result["cpp scale err"] == 0, result
             check_graph(rows, heads, groups, 512, 64, 32, torch.bfloat16, "row")
+        before = launched.call_count
+        check_invalid_group(512, 16, 2, 512, 64, 32, torch.bfloat16)
+        assert (
+            launched.call_count > before
+        ), "Generic invalid-group case bypassed FlyDSL"
 
 
 def main():
@@ -968,7 +999,7 @@ def main():
     )
     args = parser.parse_args()
 
-    if get_gfx_runtime() == "gfx1250":
+    if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
         test_flydsl_inverse_rope_routes()
 
     if args.opus_tree:

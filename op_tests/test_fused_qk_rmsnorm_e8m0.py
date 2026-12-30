@@ -36,9 +36,15 @@ def test_flydsl_dual_rmsnorm_bytes(query_width, key_width, rows, padding):
     """Check packed and pitched Q/K projections against the native Triton kernel."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
-        pytest.skip("FlyDSL dual RMSNorm requires gfx1250")
+    if not torch.cuda.is_available():
+        pytest.skip("Dual RMSNorm gate test requires a CUDA device")
     from aiter.ops.flydsl.dual_rmsnorm_mxfp8 import dual_norm
+
+    if get_gfx_runtime() not in ("gfx1250", "gfx1250-strict"):
+        query = torch.ones(rows, query_width, device="cuda", dtype=torch.bfloat16)
+        key = torch.ones(rows, key_width, device="cuda", dtype=torch.bfloat16)
+        assert dual_norm(query, key, query[0], key[0], EPS, 1e-5, 1e-10) is None
+        return
     from aiter.ops.triton.quant.fused_mxfp8_quant import (
         _fused_dual_rmsnorm_mxfp8_quant_native as triton_dual_norm,
     )

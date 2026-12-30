@@ -1391,10 +1391,15 @@ def test_rope_2d_autograd(dtype, reuse_freqs_front_part):
 def test_flydsl_cached_interleaved_rope():
     """Validate packed tail rotation, invalid cache positions and odd widths."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    if get_gfx_runtime() != "gfx1250":
-        return
     from aiter.ops.flydsl.cached_interleaved_rope import try_cached_rope
+
+    if get_gfx_runtime() not in ("gfx1250", "gfx1250-strict"):
+        hidden = torch.ones(1, 1, 64, device="cuda", dtype=torch.bfloat16)
+        positions = torch.zeros(1, device="cuda", dtype=torch.int64)
+        cosine = torch.ones(1, 16, device="cuda", dtype=torch.bfloat16)
+        assert try_cached_rope(hidden, positions, cosine, cosine) is False
+        assert torch.equal(hidden, torch.ones_like(hidden))
+        return
 
     generator = torch.Generator(device="cuda").manual_seed(17)
     positions = torch.tensor([-1, 0, 1, 31, 32, 2**33], device="cuda")
@@ -1427,6 +1432,12 @@ def test_flydsl_cached_interleaved_rope():
         tail[..., 1::2] = even * imag + odd * real
         assert try_cached_rope(hidden, positions, cosine, sine)
         torch.testing.assert_close(hidden, expected, rtol=0, atol=0)
+        pitched = torch.ones(
+            len(positions), heads, width + 3, device="cuda", dtype=torch.bfloat16
+        )
+        original_pitched = pitched.clone()
+        assert try_cached_rope(pitched[..., :width], positions, cosine, sine) is False
+        torch.testing.assert_close(pitched, original_pitched, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

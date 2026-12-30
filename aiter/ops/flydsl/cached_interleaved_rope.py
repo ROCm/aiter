@@ -4,13 +4,20 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .kernels.cached_interleaved_rope import build_cached_rope
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 
 def try_cached_rope(hidden, positions, cosine, sine):
-    """Rotate one pair per cache column, leaving padded positions unchanged."""
-    if not hidden.is_cuda or hidden.ndim != 3 or get_gfx_runtime() != "gfx1250":
+    """Rotate contiguous BF16 rows, leaving invalid positions unchanged.
+
+    This backend helper has no production caller yet. Pitched rows are rejected
+    so a caller can select its existing backend without an implicit copy.
+    """
+    if (
+        get_gfx_runtime() not in ("gfx1250", "gfx1250-strict")
+        or not hidden.is_cuda
+        or hidden.ndim != 3
+    ):
         return False
     rows, heads, width = hidden.shape
     if not rows or not heads or positions.shape != (rows,):
@@ -33,6 +40,8 @@ def try_cached_rope(hidden, positions, cosine, sine):
         for tensor in (hidden, cosine, sine)
     ):
         return False
+    from .kernels.cached_interleaved_rope import build_cached_rope
+
     with torch.cuda.device(hidden.device):
         _run_compiled(
             build_cached_rope(hidden.device.index, width, heads, pairs, cache_rows),

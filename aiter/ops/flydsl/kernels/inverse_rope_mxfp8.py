@@ -68,13 +68,27 @@ def _build_generic_inverse_rope(device, width, pairs, cache_rows):
         for stage in range_constexpr(lanes.bit_length() - 1):
             peak = fx.maxnumf(peak, peak.shuffle_xor(1 << stage, 32))
         bits = peak.bitcast(fx.Int32)
-        code = ((bits + 0x1FFFFF) >> 23) - 8
-        multiplier = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+        finite_code = ((bits + 0x1FFFFF) >> 23) - 8
+        invalid = bits >= fx.Int32(0x7F800000)
+        code = invalid.select(fx.Int32(255), finite_code)
+        multiplier = ((fx.Int32(254) - finite_code) << 23).bitcast(fx.Float32)
         for index in range_constexpr(elements):
             values[index] = values[index] * multiplier
-        fx.add_offset(output, offset).store(
-            fx.Vector.from_elements(values, fx.Float32).to(fx.Float8E4M3FN)
+        converted = (
+            fx.Vector.from_elements(values, fx.Float32)
+            .to(fx.Float8E4M3FN)
+            .bitcast(fx.Uint8)
         )
+        # Match native invalid-group bytes for an Inf amax, including finite
+        # survivors; using the finite multiplier alone would leave them valid.
+        converted = fx.Vector.from_elements(
+            [
+                invalid.select(fx.Uint8(255), converted[i])
+                for i in range_constexpr(elements)
+            ],
+            fx.Uint8,
+        )
+        fx.add_offset(output, offset).store(converted.bitcast(fx.Float8E4M3FN))
         if column % 32 == 0:
             scale_index = head_index * (width // 32) + column // 32
             fx.add_offset(scales, scale_index).store(code.to(fx.Uint8))
@@ -457,22 +471,18 @@ def _build_tdm_inverse_rope(
                 lds.data.ptr, fx.make_layout(heads_per_block * physical_width, 1)
             )
             wave = fx.Int32(fx.rocdl.wave_id())
-            # FlyDSL 0.5.5's descriptor builder takes raw MLIR index operands.
+            # The descriptor builder takes raw MLIR index operands; use the
+            # typed Index conversion before crossing that builder boundary.
             desc = tdm.make_tensor_descriptor_2d(
                 hidden,
                 shared,
                 global_offset=(
-                    fx.arith.index_cast(
-                        T.index,
-                        (
-                            row * (head_stride if head_stride else heads)
-                            + fx.block_idx.y * heads_per_block
-                            + wave * heads_per_wave
-                        ).ir_value(),
-                    ),
-                    fx.arith.index_cast(
-                        T.index, (fx.block_idx.z * tile_width).ir_value()
-                    ),
+                    fx.Index(
+                        row * (head_stride if head_stride else heads)
+                        + fx.block_idx.y * heads_per_block
+                        + wave * heads_per_wave
+                    ).ir_value(),
+                    fx.Index(fx.block_idx.z * tile_width).ir_value(),
                 ),
                 tensor_shape=(heads_per_wave, tile_width),
                 strides=(width, 1),
@@ -481,9 +491,9 @@ def _build_tdm_inverse_rope(
                 pad_interval=32 if pad else 0,
                 pad_amount=pad,
                 num_warps=1,
-                lds_byte_offset=fx.arith.index_cast(
-                    T.index, (wave * heads_per_wave * physical_width * 2).ir_value()
-                ),
+                lds_byte_offset=fx.Index(
+                    wave * heads_per_wave * physical_width * 2
+                ).ir_value(),
             )
             tdm.tensor_load_2d(desc)
             tdm.tensor_wait(0)

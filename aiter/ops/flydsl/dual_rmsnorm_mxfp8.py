@@ -4,22 +4,27 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .kernels.dual_rmsnorm_mxfp8 import build_dual_norm
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 
 def dual_norm(query, key, query_weight, key_weight, eps_q, eps_k, amax_floor):
-    """Return MXFP8 query, E8M0 bytes and BF16 key, or None if unsupported."""
+    """Return MXFP8 query, E8M0 bytes and BF16 key, or None if unsupported.
+
+    Backend helper for numerical/graph comparison with the fused Q/K path.
+    There is no production caller; existing public op dispatch is unchanged.
+    """
     operands = query, key, query_weight, key_weight
-    if not query.is_cuda or query.ndim != 2 or get_gfx_runtime() != "gfx1250":
+    if (
+        get_gfx_runtime() not in ("gfx1250", "gfx1250-strict")
+        or not query.is_cuda
+        or query.ndim != 2
+    ):
         return None
     rows, query_width = query.shape
-    if not rows or key.ndim != 2 or key.size(0) != rows:
+    if not 0 < rows <= 4096 or key.ndim != 2 or key.size(0) != rows:
         return None
     key_width = key.size(1)
-    if not 32 <= query_width <= 2048 or query_width % 32:
-        return None
-    if key_width not in (256, 512, 1024, 2048):
+    if (query_width, key_width) not in ((512, 256), (1280, 512), (1536, 1024)):
         return None
     if query_weight.shape != (query_width,) or key_weight.shape != (key_width,):
         return None
@@ -32,6 +37,8 @@ def dual_norm(query, key, query_weight, key_weight, eps_q, eps_k, amax_floor):
         return None
     if any(value.stride(0) < value.size(1) for value in (query, key)):
         return None
+    from .kernels.dual_rmsnorm_mxfp8 import build_dual_norm
+
     with torch.cuda.device(query.device):
         outputs = (
             torch.empty(query.shape, device=query.device, dtype=torch.float8_e4m3fn),
