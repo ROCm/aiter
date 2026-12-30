@@ -497,8 +497,10 @@ def _gemm_mxfp4_preshuffle_gfx1250(
 
     assert num_warps in (2, 4, 8), f"num_warps must be 2, 4 or 8, got {num_warps}"
     assert block_k % 256 == 0, f"BLOCK_SIZE_K must be a multiple of 256, got {block_k}"
-    assert config["TDM_FUSION"] in (0, 1) and config["B2B_WMMA"] in (0, 1)
-    assert config["GROUP_SIZE_M"] >= 1
+    for key in ("TDM_FUSION", "B2B_WMMA"):
+        assert config[key] in (0, 1), f"{key} must be 0 or 1, got {config[key]}"
+    group_size_m = config["GROUP_SIZE_M"]
+    assert group_size_m >= 1, f"GROUP_SIZE_M must be 1 or more, got {group_size_m}"
     assert (
         scale_mode in SCALE_LAYOUTS
     ), f"SCALE_MODE must be one of {tuple(SCALE_LAYOUTS)}, got {scale_mode!r}"
