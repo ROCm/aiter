@@ -366,13 +366,13 @@ def test_small_msg_caps():
         ("gfx950", "pcie", 8, pcie),
         ("gfx950", "pcie", 2, none),
         ("gfx950", "xgmi", 8, none),
+        ("gfx950", None, 8, none),
         ("gfx942", "pcie", 8, none),
     ]:
         with mock.patch.dict(os.environ, clear=True), mock.patch.multiple(
             cam,
             _runtime_gfx=mock.Mock(return_value=gfx),
-            fly_policy=mock.Mock(**{"detect_link.return_value": link}),
-            _FLY_IMPORT_OK=True,
+            _peer_link=mock.Mock(return_value=link),
         ):
             got = (cam._resolve_lamport_caps(ws), cam._resolve_ll_cap(ws))
             assert got == want, (gfx, link, ws, got)

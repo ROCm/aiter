@@ -437,15 +437,27 @@ _LAMPORT_TWO_SHOT_MAX_SIZE_ENV = "AITER_CUSTOM_AR_LAMPORT_TWO_SHOT_MAX_SIZE"
 _LL_MAX_SIZE_ENV = "AITER_CUSTOM_AR_LL_MAX_SIZE"
 
 
-def _default_small_msg_caps(world_size: int) -> tuple[int, int, int]:
-    """This host's _SMALL_MSG_CAP_BYTES row; -1 (no cap) if the link is unknown."""
-    if not _FLY_IMPORT_OK:
-        return (-1, -1, -1)
+@functools.cache
+def _peer_link() -> str | None:
+    """This host's link, "xgmi" or "pcie"; None, with one warning, if unknown."""
     try:
-        link = fly_policy.detect_link()
-    except ValueError:
-        return (-1, -1, -1)
-    return _SMALL_MSG_CAP_BYTES.get((_runtime_gfx(), link, world_size), (-1, -1, -1))
+        if not _FLY_IMPORT_OK:
+            raise ValueError("flydsl, which detects the link, is not importable")
+        return fly_policy.detect_link()
+    except ValueError as e:
+        logger.warning(
+            "Custom allreduce uses the xGMI ranges of its small-message kernels: %s", e
+        )
+        return None
+
+
+def _default_small_msg_caps(world_size: int) -> tuple[int, int, int]:
+    """This host's _SMALL_MSG_CAP_BYTES row; -1 (no cap) without one."""
+    none, gfx = (-1, -1, -1), _runtime_gfx()
+    # The link only matters, and is only worth a warning, where some link has a row.
+    if not any((arch, ws) == (gfx, world_size) for arch, _, ws in _SMALL_MSG_CAP_BYTES):
+        return none
+    return _SMALL_MSG_CAP_BYTES.get((gfx, _peer_link(), world_size), none)
 
 
 def _cap_from_env(env: str, default: int) -> int:
