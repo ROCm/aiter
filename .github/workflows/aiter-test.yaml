@@ -495,13 +495,19 @@ jobs:
           IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
           CONTAINER: ${{ steps.build_container.outputs.container }}
+          # PRs normally restore a prefix match, for which cache-hit is false.
+          SCCACHE_RESTORED: ${{ steps.restore_sccache.outcome == 'success' && steps.restore_sccache.outputs.cache-matched-key != '' }}
           # 0 when the compiled modules were taken from a main wheel: package only.
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
           use_sccache=0
           if [ "${{ steps.sccache.outputs.compile }}" = "true" ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
-            use_sccache=1
+            if [[ "$GITHUB_EVENT_NAME" == pull_request && "$SCCACHE_RESTORED" != true ]]; then
+              echo "No sccache restored for this PR. Using hipcc for HIP prebuild."
+            else
+              use_sccache=1
+            fi
           fi
           if [ "${{ steps.sccache.outputs.restore }}" != "true" ] && [ "${use_sccache}" = 1 ]; then
             rm -rf .aiter-sccache/cache
