@@ -595,31 +595,20 @@ def gemm_a8w8_blockscale_gfx1250(
     warp_bases: gl.constexpr,
     cache_modifier: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
-    waves_per_eu: gl.constexpr,
+    waves_per_eu: gl.constexpr,  # read by Triton, not by the body
     num_ctas: gl.constexpr,
     TDM_FUSION: gl.constexpr,
     REGISTER_STORE: gl.constexpr,
     B2B_WMMA: gl.constexpr,
     coalesced_store_layout: gl.constexpr,
 ):
-    """FP8 x FP8 GEMM with block scales: C = (A * a_scale) @ (B * b_scale).T.
-
-    A is (M, K). B is (N, K), or with B_PRESHUFFLED preshuffled on the host into
-    (N // 16, K * 16). a_scale has one value per row and GROUP_K elements of K;
-    b_scale one per GROUP_N x GROUP_K block. A K tile is one scale group
-    (BLOCK_SIZE_K == GROUP_K), so each WMMA result is scaled before it is added.
-    Each B layout has its own K-loop schedule of the scales: _k_loop_preshuffled for
-    preshuffled B in one CTA, _k_loop_plain otherwise.
-
-    BLOCK_SIZE_M x BLOCK_SIZE_N is the tile of a cluster of num_ctas CTAs. TDM streams
-    the K tiles NUM_BUFFERS - 1 deep. With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N)
-    slab of the partial tiles. EVEN_SPLITS: every split has SPLITK_BLOCK_SIZE elements of K
-    (the host knows K); else the last split is shorter. The body does not read
-    waves_per_eu: Triton gives it to the compiler as the amdgpu-waves-per-eu hint.
+    """FP8 x FP8 GEMM with block scales: C = (A * a_scale) @ (B * b_scale).T, where a
+    cluster of num_ctas CTAs computes one BLOCK_SIZE_M x BLOCK_SIZE_N tile. With split-K,
+    c_ptr is the fp32 (NUM_KSPLIT, M, N) slab of the partial tiles.
     """
     CTAS_M: gl.constexpr = cluster_shape(num_ctas, BLOCK_SIZE_M, BLOCK_SIZE_N)[0]
     CTAS_N: gl.constexpr = num_ctas // CTAS_M
-    # One element of K is 16 bytes along a preshuffled B row.
+    # Preshuffled B is (N // 16, K * 16): one element of K is 16 bytes along its row.
     B_K_ELEMS: gl.constexpr = 16 if B_PRESHUFFLED else 1
     # async_wait counts TDM ops in flight: two copies per stage, or one fused op.
     TDM_OPS_PER_STAGE: gl.constexpr = 1 if TDM_FUSION else 2
@@ -629,6 +618,7 @@ def gemm_a8w8_blockscale_gfx1250(
     )
 
     gl.static_assert(NUM_BUFFERS >= 2)
+    # A K tile is one scale group: each WMMA result is scaled before it is added.
     gl.static_assert(BLOCK_SIZE_K == GROUP_K)
     gl.static_assert(REGISTER_STORE >= 0 and REGISTER_STORE <= 2)
     gl.static_assert(REGISTER_STORE != 2 or num_ctas == 1)
