@@ -1135,8 +1135,9 @@ def _instance_arches():
     """The primary target first, then any other MoE target in GPU_ARCHS.
 
     The primary is gfx950 when it is a target, whatever the order, and else
-    get_gfx(), the last GPU_ARCHS entry. A gfx942;gfx950 build also needs the
-    gfx942 instances tuned rows name.
+    get_gfx(), the last GPU_ARCHS entry. All archs but gfx950 share one set of
+    lists, so that fallback does not depend on the order. A gfx942;gfx950 build
+    also needs the gfx942 instances tuned rows name.
     """
     from chip_info import get_gfx, get_gfx_list  # jit utils are on sys.path
 
