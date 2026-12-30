@@ -339,6 +339,23 @@ def test_gfx1250_asm_page_size():
     assert support(64).asm_status in (MlaAsmStatus.OK, MlaAsmStatus.ARCH_NOT_BUILT)
 
 
+def test_gfx942_byte_kv_page_size():
+    def support(page_size):
+        return get_mla_decode_shape_support(
+            *(16, 1, torch.bfloat16, torch.uint8),
+            page_size=page_size,
+            arch="gfx942",
+        )
+
+    s = support(64)
+    if s.asm_status is MlaAsmStatus.ARCH_NOT_BUILT:
+        pytest.skip("no gfx942 asm table built")
+    assert s.supported is True, s.reasons
+    s = support(1)
+    assert s.supported is False, s.asm_kernel
+    assert s.asm_status is MlaAsmStatus.REMAP_REJECT
+
+
 class _PlanCaptured(Exception):
     pass
 
