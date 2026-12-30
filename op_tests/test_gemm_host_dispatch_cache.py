@@ -652,6 +652,25 @@ def test_mx32_padded_compute_grid(
     assert row["kernelName"] == name and row["us"] == 12
 
 
+@pytest.mark.parametrize(
+    "m,k,cluster_m,expected",
+    [
+        (8704, 8192, 4, "cm2_cn2_mr2"),
+        (9216, 8192, 4, "cm4_cn2_mr4"),
+        (9216, 8192, 2, "cm2_cn2_mr2"),
+        (10240, 8192, 4, "cm4_cn2"),
+        (8704, 4096, 4, "cm4_cn2"),
+    ],
+)
+def test_mx32_capped_m_run(m, k, cluster_m, expected):
+    """Shorten a long-K run only when the grid cannot split in eights."""
+    prefix = f"{bmm.MX32_COMPUTE_WMMA_NAME_PREFIX}_t256x256x128_mw2_nw2_nb4_sk1_"
+    name = bmm.resolve_padded_mx32_compute_name(
+        prefix + f"cm{cluster_m}_cn2", m, 5120, k, padded_m=8192, cu=256
+    )
+    assert name == prefix + expected
+
+
 def test_mxscale_untuned_reported_once_per_weight_shape(mxscale_table, monkeypatch):
     warnings = []
     monkeypatch.setattr(

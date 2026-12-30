@@ -579,6 +579,13 @@ def resolve_padded_mx32_compute_name(
         elif rows % 3 == 0 and rows * gn <= cu:
             return _bmm_mx32_compute_name(4, 3, 1, tile_m=192)
 
+    # The default launch leaves M in one run if it cannot split in eights.
+    # For long K, advance N after one multicast cluster to reuse A sooner.
+    if m > padded_m and k > 4096 and gm % 8:
+        cm = resolve_cluster_m(m, 256, cfg["cluster_m"])
+        if cm in (2, 4):
+            return _bmm_mx32_compute_name(4, cm, cfg["cluster_n"]) + f"_mr{cm}"
+
     # Re-evaluate paired loads on a larger grid. Odd M grids lose B
     # multicast, so let the picker consider sharing A across N instead.
     capped = m > padded_m and k >= 4096
