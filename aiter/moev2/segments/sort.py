@@ -7,9 +7,10 @@ imports it with its helpers: the backend comes from the same environment variabl
 (Opus by default, CK with AITER_USE_CK_MOE_SORTING=1, FlyDSL with
 AITER_USE_FLYDSL_MOE_SORTING=1), and it also runs the local topk ids, the auxiliary
 outputs (the adaptive sort) and FLAT's unsorted input. Segment `sort` runs the plain
-sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels and segment
-`sort.flat` the pass-through of the 1-stage FLAT kernels; `hooks.set_sort_impl` replaces
-it there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 per-1x32
+sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels, segment
+`sort.flat` the pass-through of the 1-stage FLAT kernels and segment `sort.post_reduce`
+the sort of the 1-stage post-reduction kernels; `hooks.set_sort_impl` replaces it
+there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 per-1x32
 (`_fused_decode_sort_quant`, segment `sort.quant_a1`) and fp8 per-1x128
 (`_fused_decode_sort_quant_fp8`, segment `sort.quant_a1_fp8`); they share their buffer
 allocation (`_fused_decode_sort_buffers`). Their legacy gates
@@ -41,6 +42,7 @@ import torch
 import aiter
 from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.asm import fused_decode_sort_quant_1x128 as _asm_fp8
 from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
@@ -118,39 +120,33 @@ FUSED_DECODE_FP8_QUANT_TYPES = (
 )
 
 
-def _on_gfx950() -> bool:
-    """Whether the runtime device is gfx950, the only arch the fused decode sort+quant
-    kernels (MXFP4 and fp8 per-1x128) are built for; False where it cannot be read."""
+def _on_arch(arch) -> bool:
     try:
-        return get_gfx_runtime() == "gfx950"
+        return get_gfx_runtime() == arch
     except (KeyError, OSError, RuntimeError):
         return False
 
 
 def _decode_inputs(hidden_states, topk_ids, topk_weights, *, max_m, model_dims) -> bool:
     """The part of a fused decode sort+quant gate that reads the call's tensors: bf16
-    activations of 1 to `max_m` rows of a width in `model_dims` on a gfx950 runtime,
+    activations of 1 to `max_m` rows of a width in `model_dims`,
     int32 topk ids and fp32 weights, contiguous, one row per token, and the kernels not
     turned off (`hooks.disable_fused_decode_sort_quant`). The shape and dtype clauses
     come before the contiguity reads and the arch. The activations are contiguous by the
     time legacy checks it: it copies them first wherever the gate can pass."""
     tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
-    if (
-        not (
-            1 <= tokens <= max_m
-            and hidden_states.shape[1] in model_dims
-            and hidden_states.dtype == dtypes.bf16
-            and topk_ids.dtype == dtypes.i32
-            and topk_weights.dtype == dtypes.fp32
-            and topk_ids.ndim == 2
-            and topk_ids.shape[0] == tokens
-            and topk_ids.is_contiguous()
-            and topk_weights.is_contiguous()
-        )
-        or hooks.fused_decode_sort_quant_disabled()
-    ):
-        return False
-    return _on_gfx950()
+    return (
+        1 <= tokens <= max_m
+        and hidden_states.shape[1] in model_dims
+        and hidden_states.dtype == dtypes.bf16
+        and topk_ids.dtype == dtypes.i32
+        and topk_weights.dtype == dtypes.fp32
+        and topk_ids.ndim == 2
+        and topk_ids.shape[0] == tokens
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+        and not hooks.fused_decode_sort_quant_disabled()
+    )
 
 
 def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
@@ -163,7 +159,7 @@ def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
         topk_weights,
         max_m=_FUSED_DECODE_SORT_QUANT_MAX_M,
         model_dims=_FUSED_DECODE_SORT_QUANT_MODEL_DIMS,
-    )
+    ) and _on_arch("gfx950")
 
 
 def fused_decode_config(
@@ -205,37 +201,71 @@ def fused_decode_config(
 
 
 def fused_decode_fp8_route(
-    global_experts, topk, model_dim, block_m=None, arch=None
+    global_experts, topk, model_dim, block_m=None, arch=None, tokens=None
 ) -> bool:
     """The first part of the gate of the fp8 per-1x128 decode sort+quant kernel, scalars
     only, tested before any kwargs are built or tensor is read: an instantiated
-    (num_experts, topk, model_dim, block_m) route on gfx950. Callers test the quant
+    (num_experts, topk, model_dim, block_m) route, or a gfx942 row. Callers test the quant
     type first, inline (`per_1x128` after `quant_remap`), so a call of another format
     pays one comparison and no call. `block_m=None` (the moev2 call facts, read before
     a plan sets it) matches the route's other three values; `arch=None` reads the
     runtime arch, the resolver passes the problem's."""
-    return (
+    if (
         (global_experts, topk, model_dim) in _FUSED_DECODE_SORT_QUANT_FP8_SHAPES
         if block_m is None
         else (global_experts, topk, model_dim, block_m)
         in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
-    ) and (_on_gfx950() if arch is None else arch == "gfx950")
+    ):
+        return _on_arch("gfx950") if arch is None else arch == "gfx950"
+    return (
+        _asm_fp8.covers(global_experts, topk, model_dim, tokens)
+        and block_m in (None, 16, 32)
+        and (
+            _on_arch("gfx942") and _asm_fp8.enabled()
+            if arch is None
+            else arch == "gfx942"
+        )
+    )
 
 
-def fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights) -> bool:
+def fused_decode_fp8_inputs(
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    num_local_tokens=None,
+    dispatch_policy=0,
+    expert_mask=None,
+) -> bool:
     """The tensor part of the gate of the fp8 per-1x128 decode sort+quant kernel
     (`CallFacts.decode_inputs_fp8`): `_decode_inputs` with 1 to
     `_FUSED_DECODE_SORT_QUANT_FP8_MAX_M` rows of a model dim the kernel is built for,
     and the activations 16-byte aligned where they are contiguous (the kernel loads
     them with 16-byte loads and refuses a misaligned pointer; neither pipeline copies
     contiguous activations, while strided ones are copied, which aligns them)."""
-    return _decode_inputs(
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        max_m=_FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
-        model_dims=_FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS,
-    ) and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
+    asm = _on_arch("gfx942")
+    if asm and (
+        num_local_tokens is not None
+        or dispatch_policy not in (0, 2)
+        or _USE_CK_MOE_SORTING
+        or _USE_FLYDSL_MOE_SORTING
+        or not _asm_fp8.mask_ok(expert_mask)
+    ):
+        return False
+    max_m, model_dims = (
+        _asm_fp8.limits()
+        if asm
+        else (
+            _FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
+            _FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS,
+        )
+    )
+    return (
+        _decode_inputs(
+            hidden_states, topk_ids, topk_weights, max_m=max_m, model_dims=model_dims
+        )
+        and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
+        and (asm or _on_arch("gfx950"))
+    )
 
 
 def fused_decode_fp8_config(
@@ -248,6 +278,7 @@ def fused_decode_fp8_config(
     stage1_is_ck: bool,
     hidden_pad: int,
     ksplit: int,
+    arch: str | None = None,
 ) -> bool:
     """The plan part of that gate, read once `fused_decode_fp8_route` holds: an fp8
     CK 2-stage plan whose stage 1 reads the activations quantized by
@@ -258,13 +289,15 @@ def fused_decode_fp8_config(
         # the kernel derives dynamic scales; a caller's a1_scale stays with the
         # generic quant
         and not has_a1_scale
-        and not is_ep
         and not run_1stage
         # the asm stage 1 reads transposed scales, the others are not fp8 1x128
         and stage1_is_ck
         and hidden_pad == 0
-        # ksplit > 1 hands stage 1 the BF16 activations
-        and ksplit <= 1
+        # ksplit > 1 hands stage 1 the BF16 activations, except on gfx942
+        and (
+            (ksplit <= 1 and not is_ep)
+            or (_on_arch("gfx942") if arch is None else arch == "gfx942")
+        )
     )
 
 
@@ -333,6 +366,7 @@ def _fused_decode_sort_quant_fp8(
     accumulate: bool,
     num_local_tokens: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
+    expert_mask: torch.Tensor | None = None,
 ):
     """Standard sorted metadata plus the fp8 per-1x128 stage-1 input, in one launch.
 
@@ -348,7 +382,7 @@ def _fused_decode_sort_quant_fp8(
             global_experts=global_experts,
             block_m=block_m,
             moebuf_dtype=moebuf_dtype,
-            accumulate=accumulate,
+            accumulate=accumulate or expert_mask is not None,
             device=device,
             output=(
                 output
@@ -361,7 +395,12 @@ def _fused_decode_sort_quant_fp8(
     )
     a1 = torch.empty((tokens, model_dim), dtype=dtypes.fp8, device=device)
     a1_scale = torch.empty((tokens, model_dim // 128), dtype=dtypes.fp32, device=device)
-    aiter.fp8_1x128_moe_sort_quant_fwd(
+    fwd = (
+        functools.partial(_asm_fp8.moe_sort_quant_fp8, expert_mask=expert_mask)
+        if _on_arch("gfx942")
+        else aiter.fp8_1x128_moe_sort_quant_fwd
+    )
+    fwd(
         hidden_states,
         topk_ids,
         topk_weights,
@@ -920,6 +959,11 @@ def moe_sorting(
     one-workgroup kernel; the order of the pairs inside an expert is then unspecified and may vary from run to
     run (callers must give every (token, slot) pair its own output row), and every id must be in ``[0, E)``.
     """
+    # The sorters read packed tensors and ignore strides.
+    topk_ids = topk_ids.contiguous()
+    topk_weights = topk_weights.contiguous()
+    if expert_mask is not None:
+        expert_mask = expert_mask.contiguous()
     asm_mode = AsmMoeMode(flat)
     if (
         unordered
@@ -1094,6 +1138,7 @@ def _sorted(run, routing):
 class Sort(Segment):
     name = "sort"
     flat = False  # the FLAT pass-through (`SortFlat`)
+    post_reduce = False  # the post-reduction sort (`SortPostReduce`)
     covers = (Op.SORT, Op.SORT)
     structure_params = frozenset({"block_m"})
     capabilities = (
@@ -1250,12 +1295,18 @@ class SortAux(Sort):
         kernel_name2 = stage2_kwargs.get("kernelName2") or stage2_kwargs.get(
             "kernelName", ""
         )
-        g2 = parse_g2_kname_any(kernel_name2)
-        if c["expert_mask"] is not None and not g2["v2"]:
+        is_opus = run.stage2_func is _opus_a8w4.opus_a8w4_stage2_wrapper
+        g2 = None if is_opus else parse_g2_kname_any(kernel_name2)
+        if c["expert_mask"] is not None and (is_opus or not g2["v2"]):
             raise NotImplementedError(
                 f"MXMOE GEMM2 {kernel_name2!r} does not support expert-parallel; "
                 "use a flydsl_moe2_layout_ GEMM2."
             )
+        atomic = (
+            not _opus_a8w4.stage2_uses_route_reduce(metadata.stage2)
+            if is_opus
+            else g2["atomic"]
+        )
         route_reduce, local_topk_ids = call_params(run)
         sorting_ret = self.run(
             c["topk_ids"],
@@ -1267,7 +1318,7 @@ class SortAux(Sort):
             c["expert_mask"],
             c["num_local_tokens"],
             output_aux=metadata.output_aux,
-            accumulate=g2["atomic"] and not route_reduce,
+            accumulate=atomic and not route_reduce,
             output=c["output"],
             return_local_topk_ids=local_topk_ids,
         )
@@ -1370,6 +1421,79 @@ class SortFlat(Sort):
         )
 
 
+class SortPostReduce(Sort):
+    """The sort of the 1-stage post-reduction kernels (`flat=3`): host-sorted as
+    `sort`, but into an empty buffer without accumulating, which also skips the EP
+    zero-fill. The kernel writes one partial per route and its reduction overwrites
+    every row of the output, the caller's or a new one, which it hands on as
+    `moe_buf`."""
+
+    name = "sort.post_reduce"
+    reach = "tuned"
+    post_reduce = True
+
+    def produces(self, p, params):
+        return Buf("sorted", None, rows="post_reduce", block_m=params.get("block_m"))
+
+    def run(
+        self,
+        topk_ids,
+        topk_weights,
+        num_experts,
+        model_dim,
+        moebuf_dtype,
+        block_size,
+        expert_mask,
+        num_local_tokens,
+        dispatch_policy,
+        output,
+    ):
+        return hooks.sort_impl(moe_sorting)(
+            topk_ids,
+            topk_weights,
+            num_experts,
+            model_dim,
+            moebuf_dtype,
+            block_size,
+            expert_mask,
+            num_local_tokens,
+            dispatch_policy,
+            accumulate=False,
+            flat=AsmMoeMode.POST_REDUCE,
+            output=output,
+        )
+
+    def execute(self, run, params):
+        c = run.c
+        device = c["topk_ids"].device
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, _ = self.run(
+            c["topk_ids"],
+            c["topk_weight"],
+            c.global_E,
+            c.model_dim,
+            c.dtype,
+            run.block_size_M,
+            c["expert_mask"],
+            c["num_local_tokens"],
+            c["moe_sorting_dispatch_policy"],
+            torch.empty((0, 0), dtype=c.dtype, device=device),
+        )
+        moe_buf = c["output"]
+        if moe_buf is None:
+            moe_buf = torch.empty((c.M, c.model_dim), dtype=c.dtype, device=device)
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                c["topk_ids"],
+                moe_buf,
+            ),
+        )
+
+
 class SortQuantA1(Sort):
     """The decode sort fused with the MXFP4 quantization of the activations
     (`_fused_decode_sort_quant`): one launch for the sort and `quant.a1`. No path lists
@@ -1434,7 +1558,11 @@ class SortQuantA1(Sort):
             c.dtype,
             not call_params(run)[0],
             c["num_local_tokens"],
-            **({"output": c["output"]} if self.takes_output else {}),
+            **(
+                {"output": c["output"], "expert_mask": c["expert_mask"]}
+                if self.takes_output
+                else {}
+            ),
         )
         _sorted(
             run,
@@ -1481,6 +1609,7 @@ class SortQuantA1Fp8(SortQuantA1):
         accumulate,
         num_local_tokens,
         output=None,
+        expert_mask=None,
     ):
         return _fused_decode_sort_quant_fp8(
             hidden_states,
@@ -1493,6 +1622,7 @@ class SortQuantA1Fp8(SortQuantA1):
             accumulate=accumulate,
             num_local_tokens=num_local_tokens,
             output=output,
+            expert_mask=expert_mask,
         )
 
 

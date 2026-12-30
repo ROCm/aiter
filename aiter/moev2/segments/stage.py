@@ -28,6 +28,7 @@ from .base import Params, Segment
 from .flydsl import (
     _flydsl_route_output_nbytes,
     _flydsl_stage1_wrapper,
+    _is_a8w4_gfx942_stage1,
     _is_flydsl_stage2,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
@@ -86,6 +87,11 @@ class Stage1(Segment):
         `per_1x32`, beyond `call_args` and the bias too), passed last, as legacy
         `fused_moe_2stages` passes its `extra_stage1_args`."""
         return {}
+
+    def raw_input(self, c):
+        """For `per_1x32`, a stage 1 covering `QUANT_A1`: the caller's activations as it
+        reads them."""
+        return c["hidden_states"]
 
     def routing_args(self, run) -> dict:
         """For `per_1x32`: the arguments a stage 1 that writes the sort's outputs itself
@@ -157,11 +163,11 @@ class Stage1(Segment):
         routing = run.values["sorted"]
         if self.covers[0] <= Op.QUANT_A1:
             # It quantizes the caller's activations itself.
-            a1, a1_scale = c["hidden_states"], None
+            a1, a1_scale = self.raw_input(c), None
         else:
             a1, a1_scale = run.values["tokens"]
-        # The a16w4 FlyDSL stage 1 and the fused-quant stage 1 kernels allocate their
-        # own output.
+        # The a16w4 and gfx942 a8w4 FlyDSL stage 1 and the fused-quant stage 1 kernels
+        # allocate their own output.
         is_a16w4_port = (
             dtype in (dtypes.bf16, dtypes.fp16)
             and w1.dtype == dtypes.fp4x2
@@ -170,7 +176,9 @@ class Stage1(Segment):
         )
         a2 = (
             None
-            if is_a16w4_port or metadata.fuse_quant
+            if is_a16w4_port
+            or _is_a8w4_gfx942_stage1(metadata.stage1)
+            or metadata.fuse_quant
             else torch.empty(
                 (run.token_num, topk, inter_dim), dtype=dtype, device=run.device
             )

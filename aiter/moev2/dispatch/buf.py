@@ -24,10 +24,11 @@ ROWS = {
     # "expert_grouped": those rows grouped per expert (the gfx1250 `BatchLayout`).
     "tokens": ("token_major", "received", "expert_grouped"),
     # "aux_sorted": the MXFP4 sort with its auxiliary outputs; "flat": the topk ids and
-    # weights unsorted, for kernels that route themselves (`sort.flat`); "route_blocks":
-    # a sorting block per route, the topk ids as the block experts
-    # (`mxmoe.gemm1_unsorted` writes it with its intermediate).
-    "sorted": ("expert_sorted", "aux_sorted", "flat", "route_blocks"),
+    # weights unsorted, for kernels that route themselves (`sort.flat`); "post_reduce":
+    # sorted, with the output to reduce into rather than a zeroed one
+    # (`sort.post_reduce`); "route_blocks": a sorting block per route, the topk ids as
+    # the block experts (`mxmoe.gemm1_unsorted` writes it with its intermediate).
+    "sorted": ("expert_sorted", "aux_sorted", "flat", "post_reduce", "route_blocks"),
     "inter": ("token_major", "expert_sorted"),
     # "comb_staging": the gfx1250 combine's staging rows, one per received token.
     "routed_out": ("token_major", "comb_staging"),
