@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import os
 
 import torch
@@ -22,7 +23,9 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16_persistent import (
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
+from aiter.ops.triton.utils.config_utils import USE_LRU_CACHE
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from aiter.ops.triton.utils.gemm_config_utils import (
     clamp_num_buffers,
     compute_splitk_params,
@@ -230,6 +233,59 @@ def _gemm_a16w16_routed(
     )
 
 
+# Repeated calls: (shapes, strides, dtypes, devices, options) -> launch(x, w, y), kept
+# once a call has run. All that _gemm_a16w16_native derives for a launch (config entry,
+# tile, layouts, checks) follows from this key, only the data pointers are new.
+_PLANS = {}
+_MAX_PLANS = 4096
+_STORE_ENV = "AITER_GFX1250_A16W16_STORE"  # overrides the config entry: no plan
+
+
+def _plan_key(x, w, y, *options):
+    out = None if y is None else (y.shape, y.stride(), y.dtype, y.device)
+    return (
+        x.shape,
+        x.stride(),
+        x.dtype,
+        x.device,
+        w.shape,
+        w.stride(),
+        w.dtype,
+        w.device,
+        out,
+        options,
+    )
+
+
+def _keep_plan(key, plan):
+    if plan is None:
+        return
+    if len(_PLANS) >= _MAX_PLANS:
+        _PLANS.clear()
+    _PLANS[key] = plan
+
+
+@functools.cache
+def _gluon_launcher(kernel):
+    """One per kernel: it keeps what Triton works out for the arguments of a launch."""
+    return fast_launch(kernel, by_specialization=True)
+
+
+def _gluon_plan(kernel, shape, dtype):
+    """``launch(x, w, y)`` of a non-persistent Gluon kernel. ``kernel`` takes the three
+    tensors, all else is bound."""
+
+    def launch(x, w, y):
+        if _STORE_ENV in os.environ:
+            return None
+        if y is None:
+            y = torch.empty(shape, dtype=dtype, device=x.device)
+        kernel(x, w, y)
+        return y
+
+    return launch
+
+
 def _gemm_a16w16_native(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -245,6 +301,21 @@ def _gemm_a16w16_native(
     add_residual: bool = False,
 ) -> torch.Tensor:
     """Runs the kernels of gemm_a16w16_. config is the serialized string."""
+    key = None
+    if (
+        USE_LRU_CACHE
+        and config is None
+        and bias is None
+        and activation is None
+        and not persistent
+        and not skip_reduce
+    ):
+        key = _plan_key(x, w, y, dtype, kernel_type, backend, add_residual)
+        plan = _PLANS.get(key)
+        if plan is not None:
+            out = plan(x, w, y)
+            if out is not None:
+                return out
     config = deserialize_str(config) if config is not None else None
     if add_residual:
         assert (
@@ -556,11 +627,19 @@ def _gemm_a16w16_native(
         # More fields, split_k, phases and pairs, select its split-K plan for small M.
         ring = next((r[1:] for r in config.pop("TDM_RING", ()) if M <= r[0]), None)
         if ring and layout == "TN" and bias is None and activation is None:
-            from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm_ring
+            from aiter.ops.flydsl.gemm_a16w16_tdm import (
+                gemm_a16w16_tdm_ring,
+                gemm_a16w16_tdm_ring_plan,
+            )
 
-            out = gemm_a16w16_tdm_ring(x, w, y, dtype, *ring, add_residual=add_residual)
+            args = (x, w, y, dtype, *ring)
+            out = gemm_a16w16_tdm_ring(*args, add_residual=add_residual)
             if out is not None:  # None: a call that it does not support
+                if key is not None:
+                    plan = gemm_a16w16_tdm_ring_plan(*args, add_residual=add_residual)
+                    _keep_plan(key, plan)
                 return out
+            key = None  # maybe only these pointers do not fit: no plan
 
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:
@@ -765,20 +844,15 @@ def _gemm_a16w16_native(
         if add_residual:
             extra_kwargs["ADD_RESIDUAL"] = True
 
-        _KERNEL_MAP[kernel_type][grid](
-            x,
-            w,
-            y,
-            bias,
-            M,
-            N,
-            K,
-            x.stride(0),
-            x.stride(1),
-            w.stride(0),
-            w.stride(1),
-            y.stride(0),
-            y.stride(1),
+        kernel = _KERNEL_MAP[kernel_type]
+        keep = key is not None and _STORE_ENV not in os.environ
+        start = (
+            functools.partial(_gluon_launcher(kernel).plan, grid)
+            if keep
+            else kernel[grid]
+        )
+        start = functools.partial(
+            start,
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             BLOCK_K=BLOCK_K,
@@ -798,6 +872,10 @@ def _gemm_a16w16_native(
             waves_per_eu=waves_per_eu,
             **extra_kwargs,
         )
+        strides = (*x.stride(), *w.stride(), *y.stride())
+        launch = start(x, w, y, bias, M, N, K, *strides)
+        if keep:
+            _keep_plan(key, _gluon_plan(launch, (M, N), dtype))
 
         return y
 

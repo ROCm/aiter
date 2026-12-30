@@ -27,6 +27,68 @@ def _tiles(d, experts, latent, k):
     return json.loads(CONFIG.read_text()).get(f"{d},{experts},{latent},{k}", [])
 
 
+# launch(x, w, shared, router, latent) by the layouts of the tensors and the activation
+_plans = {}
+
+
+def _plan(x, w, *outs, beta, linear_beta):
+    """The launch for tensors with these layouts, None if the kernel or the config has none."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from .kernels.gemm_a16w16_tdm_gfx1250 import RING_CUS, ring_workgroups
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    shared, router, latent = outs
+    if any(t.ndim != 2 for t in (x, *outs)):
+        return None
+    m, k = x.shape
+    d, experts, size = widths = tuple(y.shape[-1] for y in outs)
+    n = 2 * d + experts + size
+    tile = next((r[1:] for r in _tiles(d, experts, size, k) if m <= r[0]), None)
+    device = x.device
+    if (
+        tile is None
+        or m == 0
+        or w.shape != (n, k)
+        or any(y.shape != (m, width) for y, width in zip(outs, widths))
+        or any(t.dtype is not torch.bfloat16 for t in (x, w, shared, latent))
+        or router.dtype is not torch.float32
+        or any(t.device != device for t in (w, *outs))
+        or any(not t.is_contiguous() for t in (x, w, *outs))
+        or not x.is_cuda
+        or get_gfx_runtime() != "gfx1250"
+        or torch.cuda.get_device_properties(device).multi_processor_count != RING_CUS
+    ):
+        return None
+    kinds = (
+        ("gated", 2 * d, (beta, linear_beta)),
+        ("f32", experts, ()),
+        ("bf16", size, ()),
+    )
+    launcher = _launcher.lazy(device, kinds, k, *tile)
+    groups = ring_workgroups(m, n, *tile)
+    elements = (fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.BFloat16)
+
+    def launch(*tensors):
+        ptrs = [t.data_ptr() for t in tensors]
+        if any(p % 16 for p in ptrs):
+            return False
+        with torch.cuda.device(device):
+            _run_compiled(
+                launcher,
+                *map(flyc.from_c_void_p, elements, ptrs),
+                m,
+                groups,
+                current_stream_arg(device),
+            )
+        return True
+
+    return launch
+
+
 def moe_front_gemm(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -49,49 +111,14 @@ def moe_front_gemm(
     Returns False, with nothing launched, if the config has no tile for the shape and M or a tensor does not fit the
     kernel.
     """
-    import flydsl.expr as fx
-
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    from .kernels.gemm_a16w16_tdm_gfx1250 import RING_CUS, ring_workgroups
-    from .kernels.tensor_shim import _run_compiled, ptr_arg
-
-    outs = (shared, router, latent)
-    if any(t.ndim != 2 for t in (x, *outs)):
-        return False
-    m, k = x.shape
-    d, experts, size = widths = tuple(y.shape[-1] for y in outs)
-    n = 2 * d + experts + size
-    tile = next((r[1:] for r in _tiles(d, experts, size, k) if m <= r[0]), None)
-    if (
-        tile is None
-        or m == 0
-        or w.shape != (n, k)
-        or any(y.shape != (m, width) for y, width in zip(outs, widths))
-        or any(t.dtype is not torch.bfloat16 for t in (x, w, shared, latent))
-        or router.dtype is not torch.float32
-        or any(t.device != x.device for t in (w, *outs))
-        or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (x, w, *outs))
-        or not x.is_cuda
-        or get_gfx_runtime() != "gfx1250"
-        or torch.cuda.get_device_properties(x.device).multi_processor_count != RING_CUS
-    ):
-        return False
-    kinds = (
-        ("gated", 2 * d, (beta, linear_beta)),
-        ("f32", experts, ()),
-        ("bf16", size, ()),
+    tensors = (x, w, shared, router, latent)
+    key = (beta, linear_beta) + tuple(
+        [(t.shape, t.stride(), t.dtype, t.device) for t in tensors]
     )
-    with torch.cuda.device(x.device):
-        _run_compiled(
-            _launcher.lazy(x.device, kinds, k, *tile),
-            ptr_arg(x, fx.BFloat16),
-            ptr_arg(w, fx.BFloat16),
-            ptr_arg(shared, fx.BFloat16),
-            ptr_arg(router, fx.Float32),
-            ptr_arg(latent, fx.BFloat16),
-            m,
-            ring_workgroups(m, n, *tile),
-            fx.Stream(torch.cuda.current_stream().cuda_stream),
-        )
-    return True
+    launch = _plans.get(key)
+    if launch is None:
+        launch = _plan(*tensors, beta=beta, linear_beta=linear_beta)
+        if launch is None:
+            return False
+        _plans[key] = launch
+    return launch(*tensors)

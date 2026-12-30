@@ -245,6 +245,72 @@ def gemm_a16w16_tdm_ring(
     return y
 
 
+def gemm_a16w16_tdm_ring_plan(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor | None,
+    dtype: torch.dtype | None,
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    split_k: int = 1,
+    phases: int = 1,
+    pairs: bool = False,
+    add_residual: bool = False,
+    tuned: bool = False,
+):
+    """``launch(x, w, y)`` for more calls like one that ``gemm_a16w16_tdm_ring`` has run.
+
+    All checks of that function depend on the shapes, strides, dtypes and devices only,
+    which the caller keeps equal. The alignment of the pointers is checked per launch:
+    ``launch`` returns None if it does not fit. A split-K plan takes a workspace for
+    every launch and has no plan here (None).
+    """
+    if split_k > 1:
+        return None
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from .kernels.gemm_a16w16_tdm_gfx1250 import ring_workgroups
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    device, (m, k), n = x.device, x.shape, w.shape[0]
+    dtype = y.dtype if y is not None else dtype or x.dtype
+    fp32 = dtype is torch.float32
+    out = fx.Float32 if fp32 else fx.BFloat16
+    ldy = n if y is None else y.stride(0)
+    tile = (tile_m, tile_n, cluster_m, cluster_n)
+    if tuned:
+        output = "residual" if add_residual else "f32" if fp32 else "bf16"
+        tuned_tile = _tuned_tile(m, n, k, output, ldy)
+        tile, tuned = tuned_tile or tile, tuned_tile is not None
+    launcher = _tdm_ring_launcher.lazy(
+        device, n, k, *tile, fp32, add_residual, ldy, tuned
+    )
+    groups = ring_workgroups(m, n, *tile)
+
+    def launch(x, w, y):
+        px, pw = x.data_ptr(), w.data_ptr()
+        if (px | pw) % 16 or (y is not None and y.data_ptr() % 16):
+            return None
+        if y is None:
+            y = torch.empty((m, n), dtype=dtype, device=device)
+        with torch.cuda.device(device):
+            _run_compiled(
+                launcher,
+                flyc.from_c_void_p(fx.BFloat16, px),
+                flyc.from_c_void_p(fx.BFloat16, pw),
+                flyc.from_c_void_p(out, y.data_ptr()),
+                m,
+                groups,
+                current_stream_arg(device),
+            )
+        return y
+
+    return launch
+
+
 def gemm_a16w16_tdm(
     a: torch.Tensor,
     b: torch.Tensor,

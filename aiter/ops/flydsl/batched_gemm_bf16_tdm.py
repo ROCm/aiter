@@ -48,12 +48,28 @@ def batched_gemm_bf16_tdm(
     registers and goes through its rows ``tile_m`` at a time with ``slots`` tiles in flight, so
     it needs a small N x K. ``waves_m`` of its 4 waves split the rows, the others the columns.
     """
+    launch = batched_gemm_bf16_tdm_plan(x, w, y, tile_m, tile_n, waves_m, slots)
+    return None if launch is None else launch(x, w, y)
+
+
+def batched_gemm_bf16_tdm_plan(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor,
+    tile_m: int,
+    tile_n: int,
+    waves_m: int,
+    slots: int,
+):
+    """``launch(x, w, y)`` for ``batched_gemm_bf16_tdm``, or None if the call does not fit.
+    It serves all calls with these shapes, strides, dtypes and this device, and returns None
+    if their addresses do not fit."""
     import flydsl.expr as fx
 
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from .kernels.batched_gemm_bf16_tdm_gfx1250 import CUS
-    from .kernels.tensor_shim import _run_compiled, ptr_arg
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     if any(t.ndim != 3 for t in (x, w, y)):
         return None
@@ -92,16 +108,23 @@ def batched_gemm_bf16_tdm(
     if groups > CUS:
         return None
     workgroups = min(CUS, groups * -(-m // tile_m))
-    with torch.cuda.device(x.device):
-        _run_compiled(
-            _launcher.lazy(x.device, n, k, *dims, k_contiguous),
-            ptr_arg(x, fx.BFloat16),
-            ptr_arg(w, fx.BFloat16),
-            ptr_arg(y, fx.BFloat16),
-            m,
-            groups,
-            workgroups,
-            *strides,
-            fx.Stream(torch.cuda.current_stream().cuda_stream),
-        )
-    return y
+    launcher = _launcher.lazy(x.device, n, k, *dims, k_contiguous)
+
+    def launch(x, w, y):
+        if (x.data_ptr() | w.data_ptr()) % 16 or y.data_ptr() % 128:
+            return None
+        with torch.cuda.device(x.device):
+            _run_compiled(
+                launcher,
+                ptr_arg(x, fx.BFloat16),
+                ptr_arg(w, fx.BFloat16),
+                ptr_arg(y, fx.BFloat16),
+                m,
+                groups,
+                workgroups,
+                *strides,
+                current_stream_arg(x.device),
+            )
+        return y
+
+    return launch
