@@ -459,6 +459,7 @@ def make_megakernel(
         EP4_PREFILL_TOKENS,
         EP4_SLOTS_TOKENS,
         EP8_EXPERTS,
+        SHARED_RESERVE_WORLDS,
     )
 
     EP4 = bool(ep4 and not SE)
@@ -509,11 +510,13 @@ def make_megakernel(
     # on its existing path; the independent small-instance protocol above
     # owns the same send gates. The E=96 case has 24 experts per rank.
     # M32 gains only without EPLB copies, whose spread routes leave one route
-    # per reservation.
+    # per reservation. Shared experts keep the reservations, not the narrow
+    # 24-expert plan's register decode and peer close.
+    RESERVE = not SE or npes in SHARED_RESERVE_WORLDS
     BATCH_RESERVE = (
         not COMPACT
         and not GROUP_RESERVE
-        and not SE
+        and RESERVE
         and (H, I, K, stage1_act) == (5120, 2304, 6, 1)
         and (
             (TM == 32 and (npes, E) in ((2, 384), (8, 384)))
@@ -528,8 +531,8 @@ def make_megakernel(
     # uses peer close with two 512-wide chunks per reducing wave. Select
     # this collectively from the tile, never from local IOD placement.
     # (Not at EP16: its peer close would store 1024 flags a rank across nodes.)
-    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24))
-    NARROW_24 = BATCH_RESERVE and (npes, EPR, NT1) == (4, 24, 18)
+    SLOT_DECODE = not COMPACT and (EP4 or (BATCH_RESERVE and EPR == 24 and not SE))
+    NARROW_24 = BATCH_RESERVE and not SE and (npes, EPR, NT1) == (4, 24, 18)
     if SLOT_DECODE and MT_CAP >= 1 << 15:
         raise ValueError("slots register decoder needs signed 16-bit m-tile ends")
     if GROUP_RESERVE and (
@@ -542,7 +545,8 @@ def make_megakernel(
     # expert gains more on skewed routes here, but slows uniform ones.
     RUN_RESERVE = bool(
         (npes, H, I, E, EPR, K) == (4, 5120, 2304, 384, 96, 6)
-        and not (COMPACT or EP4 or SE)
+        and not (COMPACT or EP4)
+        and RESERVE
         and TM == 32
         and G % 128 == 0
         and G >= 256

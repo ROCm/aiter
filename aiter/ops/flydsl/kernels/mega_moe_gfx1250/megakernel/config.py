@@ -125,6 +125,12 @@ EP16_PLACED_SLOTS_STEPS = ((96, 32), (None, 64))
 #: -> 112.7 and 124.6 -> 120.2, 2048 239.7 -> 242.1 and 304.5 -> 306.6. The
 #: helper protocol's queues gain nothing (EP4).
 LATE_G2_TOKENS = {16: 512}
+#: World sizes whose slots kernels also reserve in batches when the shared
+#: experts run in the megakernel; EP8 is not measured. EP4, one FP8 shared
+#: expert, plain weights, us a layer, one atomic a route -> batches: recorded
+#: routing 384 tokens 212.1 -> 187.5, 512 240.4 -> 204.4; Zipf(1) 512 272.5
+#: -> 217.9; uniform 512 187.4 -> 189.6.
+SHARED_RESERVE_WORLDS = (4, 16)
 DSV_24_WIDE_TOKENS = 160  # 40 rows per local expert at top-6
 
 

@@ -18,7 +18,7 @@ from aiter.ops.flydsl.iod_loc1 import granule_bit
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as MM
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import host, kernel
 
 
 def _config(cap, world=4, experts=384):
@@ -128,6 +128,67 @@ def test_late_g2_claim(monkeypatch, placed):
         assert [v[0] for v in out[1:]] == [v[1] for v in out[:-1]]
     cfg = _config(16384, world=4, experts=376)
     assert not any(v[2].get("late_g2") for v in mk.slots_variants(cfg))
+
+
+@pytest.mark.parametrize(
+    "world,experts,tile_m,flag",
+    [
+        (4, 384, 32, "RUN_RESERVE"),
+        (4, 384, 64, "BATCH_RESERVE"),
+        (4, 448, 64, "BATCH_RESERVE"),
+        (8, 384, 64, None),
+        (16, 384, 64, "BATCH_RESERVE"),
+    ],
+)
+def test_shared_experts_keep_the_slot_reservations(
+    monkeypatch, world, experts, tile_m, flag
+):
+    """Only EP8, not measured, drops them; nobody takes the 24-expert decode."""
+
+    class Built(Exception):
+        pass
+
+    def stop(**static):
+        raise Built(static)
+
+    monkeypatch.setattr(kernel, "KCtx", stop)
+    for shared in ((), (1, 2304)):
+        with pytest.raises(Built) as built:
+            kernel.make_megakernel(
+                rank=0,
+                npes=world,
+                experts=experts,
+                experts_per_rank=experts // world,
+                topk=6,
+                model_dim=5120,
+                inter_dim=2304,
+                max_tok_per_rank=2048,
+                cap=2048,
+                row_stride=2880,
+                off_disp=0,
+                off_rowmap=0,
+                off_ctl=0,
+                off_comb_inp=0,
+                comb_slot_stride=10240,
+                arena_handle=0,
+                stage1_act=1,
+                workers=512,
+                tile_m=tile_m,
+                tile_n=256,
+                tile_k=256 if tile_m == 32 else 128,
+                num_buffers=3,
+                tile_n2=256,
+                tile_k2=256 if tile_m == 32 else 128,
+                num_buffers2=3,
+                shared_experts=shared,
+            )
+        static = built.value.args[0]
+        on = {k for k in ("RUN_RESERVE", "BATCH_RESERVE") if static[k]}
+        if shared:
+            assert on == ({flag} if flag else set())
+            assert not static["SLOT_DECODE"]
+        else:
+            assert on == {flag or "BATCH_RESERVE"}
 
 
 @pytest.mark.parametrize("experts,world", [(376, 4), (456, 4), (392, 8), (464, 8)])
