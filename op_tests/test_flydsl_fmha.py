@@ -1293,6 +1293,184 @@ def _check_gfx11(out, q, k, v, causal, scale, heads=None):
 
 
 @_gfx11_only
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("block", [64, 128])
+def test_gfx1151_block_sparse_forward(dtype, block):
+    """Exercise empty, full and partial rows with independent Q/K/V strides."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("gfx1151 sparse forward")
+    fn = flydsl_fmha_gfx11._block_sparse_attn_gfx1151
+    gen = torch.Generator(device="cuda").manual_seed(73)
+    batch, heads, dim = 2, 3, 128
+    sq, sk = 4 * block, 5 * block
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=dtype, generator=gen)
+
+    q = rand(batch, heads, sq, dim)
+    k = rand(batch, sk, heads, dim).transpose(1, 2)
+    v = rand(batch, sk, heads, 3, dim)[:, :, :, 1, :].transpose(1, 2)
+    ids = torch.tensor(
+        [[2, 4, 1, 0, 3], [3, 0, -1, -1, -1], [-1] * 5, [2, -1, -1, -1, -1]],
+        device="cuda",
+        dtype=torch.int32,
+    ).repeat(batch, heads, 1, 1)
+    ids[1, 1, 1, 0] = 4
+    counts = torch.tensor([5, 2, 0, 1], device="cuda", dtype=torch.int32).repeat(
+        batch, heads, 1
+    )
+    sizes = torch.tensor([block, 1, 0, 17, block - 1], device="cuda", dtype=torch.int32)
+
+    # Build a full boolean mask independently, including non-terminal short tiles.
+    for cap in (5, 2):
+        lut = ids[..., :cap].contiguous()
+        length = counts.clamp_max(cap)
+        got = fn(q, k, v, lut, length, sizes, block=block)
+        assert got.shape == q.shape and got.dtype == dtype
+        active = torch.arange(cap, device=q.device) < length[..., None]
+        selected = torch.arange(5, device=q.device) == lut[..., None]
+        mask = (selected & active[..., None]).any(-2)
+        block_mask = mask
+        mask = mask.repeat_interleave(block, -2).repeat_interleave(block, -1)
+        mask &= torch.arange(sk, device=q.device) % block < sizes.repeat_interleave(
+            block
+        )
+        scores = q.float() @ k.float().transpose(-1, -2) * dim**-0.5
+        prob = scores.masked_fill(~mask, -torch.inf).softmax(-1).nan_to_num()
+        ref = prob @ v.float()
+        tol = 0.01 if dtype == torch.bfloat16 else 0.005
+        err = checkAllclose(
+            ref, got.float(), atol=tol, rtol=tol, tol_err_ratio=0, msg="gfx1151 sparse"
+        )
+        assert err == 0
+        assert torch.count_nonzero(got[:, :, 2 * block :]).item() == 0
+
+        # Build the mask from block IDs independently of the on-device scan.
+        # Alternate calls with the original interface to exercise the cache.
+        packed = v.unflatten(2, (-1, 16)).transpose(-1, -2).contiguous()
+        for value in (v, packed):
+            actual = fn(q, k, value, sizes=sizes, mask=block_mask, block=block)
+            err = checkAllclose(
+                ref,
+                actual.float(),
+                atol=tol,
+                rtol=tol,
+                tol_err_ratio=0,
+                msg="gfx1151 compact sparse",
+            )
+            assert err == 0
+            assert torch.count_nonzero(actual[:, :, 2 * block :]).item() == 0
+
+    with pytest.raises(ValueError, match="either"):
+        fn(q, k, v, ids, counts, sizes, mask=block_mask, block=block)
+    with pytest.raises(ValueError, match="boolean"):
+        fn(q, k, v, mask=block_mask.int(), sizes=sizes, block=block)
+    with pytest.raises(ValueError, match="boolean"):
+        fn(q, k, v, mask=block_mask[..., :-1], sizes=sizes, block=block)
+    for hint in (-0.01, 1.1, True, float("nan"), sizes):
+        with pytest.raises(ValueError, match="sparsity"):
+            fn(q, k, v, mask=block_mask, sizes=sizes, block=block, sparsity=hint)
+    with pytest.raises(ValueError, match="packed V"):
+        fn(q, k, packed.transpose(-1, -2), mask=block_mask, sizes=sizes, block=block)
+
+    with pytest.raises(ValueError, match="geometry"):
+        fn(q, k, v, ids, counts, sizes[:-1], block=block)
+    with pytest.raises(ValueError, match="int32"):
+        fn(q, k, v, ids.long(), counts, sizes, block=block)
+    with pytest.raises(ValueError, match="geometry"):
+        fn(q, k, v, ids[..., :0], counts, sizes, block=block)
+
+
+def test_gfx1151_compact_launch_shape():
+    plan = flydsl_fmha_gfx11._compact_launch_shape
+    # 56 heads, 115776 padded tokens, 64-token query blocks.
+    assert plan(1, 56, 1809, 115776) == (1, 28, 1809)
+    assert plan(1, 56, 994, 127232) == (1, 56, 994)
+    # Each row occupies 4096 bytes. Exactly 2 GiB must be split.
+    assert plan(1, 1, 524287, 16384) == (1, 1, 524287)
+    assert plan(1, 1, 524288, 16384) == (1, 1, 524287)
+    assert plan(2, 16, 16384, 16384) == (1, 16, 16384)
+
+
+@_gfx11_only
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("block", [64, 128])
+def test_gfx1151_compact_chunking(dtype, block):
+    """Force each split on small tensors, including a short final chunk."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("gfx1151 sparse forward")
+    mod = flydsl_fmha_gfx11
+    fn = mod._block_sparse_attn_gfx1151
+    gen = torch.Generator(device="cuda").manual_seed(931)
+    opts = {"device": "cuda", "generator": gen}
+    q = torch.randn(2, 3 * block, 3, 128, dtype=dtype, **opts).transpose(1, 2)
+    k, v = torch.randn(2, 2, 3, 5 * block, 128, dtype=dtype, **opts)
+    packed = v.unflatten(2, (-1, 16)).transpose(-1, -2).contiguous()
+    sizes = torch.tensor([block, 7, 0, 16, block - 1], device="cuda", dtype=torch.int32)
+    mask = (torch.rand(2, 3, 3, 10, **opts) > 0.4)[..., ::2]
+    mask[0, 1, 1] = False
+    mask[1, 2, 2] = True
+    kwargs = {"mask": mask, "sizes": sizes, "block": block, "sparsity": 0.9}
+    ref = fn(q, k, v, **kwargs)
+    for limit, launches in ((18, 1), (9, 2), (6, 4), (2, 12)):
+        with patch.object(mod, "_compact_row_limit", return_value=limit):
+            for value in (v, packed):
+                with patch.object(
+                    mod, "_compact_sparse_mask", wraps=mod._compact_sparse_mask
+                ) as scan:
+                    got = fn(q, k, value, **kwargs)
+                assert scan.call_count == launches
+                assert got.stride() == ref.stride()
+                assert torch.equal(got, ref)
+
+
+def test_gfx1151_sparse_schedule():
+    """Only matching shapes use a sparsity-specific head grouping."""
+    fn = flydsl_fmha_gfx11._gfx1151_sparse_head_group
+    for dtype in ("f16", "bf16"):
+        for block in (64, 128):
+            assert fn(dtype, 1, 16, 4096, 4096, block, 0.9) == 16
+            for hint in (None, 0.5):
+                assert fn(dtype, 1, 16, 4096, 4096, block, hint) == 2
+            assert fn(dtype, 2, 16, 4096, 4096, block, 0.9) == 2
+            assert fn(dtype, 1, 16, 4096, 2048, block, 0.9) == 2
+            assert fn(dtype, 1, 7, 4096, 4096, block, 0.9) == 1
+    assert fn("bf16", 1, 56, 10816, 10816, 64, None) == 2
+    with patch.object(flydsl_fmha_gfx11, "_gfx1151_sparse_tuning", return_value={}):
+        assert fn("f16", 1, 16, 4096, 4096, 64, 0.9) == 2
+
+
+@_gfx11_only
+@pytest.mark.parametrize("block", [64, 128])
+def test_gfx1151_compact_index(block):
+    """Scan across wave boundaries, including tails and inactive rows."""
+    if get_gfx_runtime() != "gfx1151":
+        pytest.skip("gfx1151 compact index")
+    # Five rows exercise the final partial workgroup. A strided mask also
+    # checks that conversion to int32 preserves the logical ordering.
+    device = torch.device("cuda", torch.cuda.current_device())
+    keys = torch.arange(169, device=device, dtype=torch.int32)
+    mask = torch.zeros(1, 1, 5, 338, dtype=torch.bool, device=device)[..., ::2]
+    mask[..., 1, :] = True
+    mask[..., 2, :] = keys % 3 == 1
+    mask[..., 3, [0, 31, 32, 63, 64, 168]] = True
+    mask[..., 4, 0] = True
+    sizes = keys.remainder(block + 1)
+    sizes[-1] = block
+    fn = flydsl_fmha_gfx11._compact_sparse_mask
+    for valid in (sizes, torch.full_like(sizes, block)):
+        lut, counts = fn(mask, valid, block)
+        tail = torch.arange(0, block, 16, device=device)
+        lengths = (valid[:, None] - tail).clamp(0, 16).flatten()
+        slots = torch.arange(lengths.numel(), device=device)
+        live = mask.repeat_interleave(block // 16, -1) & (lengths > 0)
+        expected = (slots * 32 + lengths).expand_as(lut)
+        assert torch.equal(counts, live.sum(-1, dtype=torch.int32))
+        assert torch.equal(lut[slots < counts[..., None]], expected[live])
+        assert torch.count_nonzero(lut[..., 0][counts == 0]).item() == 0
+
+
+@_gfx11_only
 @pytest.mark.parametrize(
     "batch,seq_q,seq_kv,num_heads,head_dim,causal,dtype_str", _gfx11_shapes()
 )
