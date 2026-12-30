@@ -957,8 +957,9 @@ _ARCH_INVARIANT_BATCHES = (1, 256, 257, 512, 600, 4096)
 
 @pytest.mark.parametrize("case", ["supported", "unaligned_rows", "close_block"])
 def test_attn_res_gate_arch_bf16_batch_invariant(case):
-    """All shared BF16 rows must match when the token count crosses a bucket."""
+    """Check the full batch against PyTorch and shared rows exactly across batches."""
     D = 257 if case == "unaligned_rows" else 256
+    eps = 1e-6
     max_n = max(_ARCH_INVARIANT_BATCHES)
     prefix, block, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
         max_n, D, 3, torch.bfloat16, with_add=True, with_add2=True
@@ -970,14 +971,27 @@ def test_attn_res_gate_arch_bf16_batch_invariant(case):
             prefix[:N],
             block[:N],
             weight,
+            eps=eps,
             add_hidden=hidden[:N],
             add_hidden2=hidden2[:N],
             output_rms_weight=onorm,
+            output_rms_eps=eps,
             backend="arch",
             close_block=case == "close_block",
         )
 
-    expected = run(max_n)
+    y_ref, prefix_ref = run_torch_gate(
+        prefix, block, weight, eps, hidden, hidden2, output_rms_weight=onorm
+    )
+    full_batch = run(max_n)
+    y, prefix_out = full_batch[:2]
+    atol, rtol = _TOL[torch.bfloat16]
+    torch.testing.assert_close(y.float(), y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(prefix_out, prefix_ref, atol=0, rtol=0)
+    if case == "close_block":
+        block_ref = torch.cat([block, prefix_ref.unsqueeze(-2)], dim=-2)
+        torch.testing.assert_close(full_batch[2], block_ref, atol=0, rtol=0)
+
     for N in _ARCH_INVARIANT_BATCHES[:-1]:
-        for value, full in zip(run(N), expected):
+        for value, full in zip(run(N), full_batch):
             torch.testing.assert_close(value, full[:N], atol=0, rtol=0)
