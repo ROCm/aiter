@@ -188,7 +188,9 @@ def _issue_chunk(
             # Output norm gate rows [C, BW] (token stride gate_stride), tail rows unread.
             # The chunk's first row in the 64-bit base, as `_cw_ldg` does: the gate can be a
             # column of a projection past 2 GiB, beyond int32 offsets.
-            _cp(s_g.index(slot), gate + t0.to(gl.int64) * gate_stride, g_off, m_v, ".cs")
+            _cp(
+                s_g.index(slot), gate + t0.to(gl.int64) * gate_stride, g_off, m_v, ".cs"
+            )
     if PARTS & 8:
         gl.amd.cdna4.async_copy.commit_group()
 
