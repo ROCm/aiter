@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Vectorized depthwise causal prefill convolution (16-bit inputs).
+"""Vectorized depthwise causal prefill convolution with SiLU (BF16).
 
-Same contract and per-element arithmetic as ``causal_conv1d_prefill.py``: fp32
-taps summed from a zero (or bias) base in tap order, SiLU as
-acc / (1 + exp(-acc)), one rounding to the input dtype per output, the conv
-state written by the first token run of each sequence after its old window is
-read. Outputs and states are bit for bit that kernel's. What differs:
+Same contract and per-element arithmetic as ``causal_conv1d_prefill.py`` with
+SiLU: fp32 taps summed from a zero (or bias) base in tap order, SiLU as
+acc / (1 + exp(-acc)), one rounding to bf16 per output, the conv state written
+by the first token run of each sequence after its old window is read. Outputs
+and states are bit for bit that kernel's. What differs:
 
 * Each thread owns VEC = 8 adjacent channels, so a token is one 16-byte buffer
   load and one 16-byte store (the base kernel: 2-byte accesses, at most 2
@@ -15,8 +15,8 @@ read. Outputs and states are bit for bit that kernel's. What differs:
   and a channel count divisible by 8.
 * A run of ``tokens`` tokens reads its width - 1 halo rows once, and issues the
   loads of the next ``prefetch`` tokens before computing the current ones.
-* For bf16 outputs the SiLU may take a cheaper form (``_silu_fast``): raw
-  v_exp_f32 and v_rcp_f32. A lane keeps it only where the result is farther
+* The SiLU may take a cheaper form (``_silu_fast``): raw v_exp_f32 and
+  v_rcp_f32. A lane keeps it only where the result is farther
   than FAST_TIE_MARGIN fp32 ulps from a bf16 rounding tie and |acc| is in
   (FAST_ABS_MIN, FAST_ABS_MAX); otherwise the thread's whole vector takes the
   exact expression. ``create_silu_check_kernel`` counts the inputs where
@@ -31,7 +31,6 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -120,18 +119,15 @@ def create_causal_conv1d_prefill_vec_kernel(
     has_cache: bool,
     has_indices: bool,
     has_initial: bool,
-    silu: bool,
     pad_slot: int | None,
     block: int,
     tokens: int,
     prefetch: int,
-    dtype: torch.dtype,
-    fast_silu: bool,
 ):
     """Launcher over a grid (runs, sequences, channel blocks). x and out are
     [dim, total] with unit channel stride, passed flat with their token strides;
     the weight, state and stride tuples are compiled in."""
-    element = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}[dtype]
+    element = fx.BFloat16
     groups = tokens // prefetch
     halo = width - 1
 
@@ -239,20 +235,15 @@ def create_causal_conv1d_prefill_vec_kernel(
                     for j in range_constexpr(halo):
                         acc = acc + history[j] * weights[j]
                     acc = acc + value * weights[width - 1]
-                    if const_expr(silu):
-                        if const_expr(fast_silu):
-                            y, nbad = _silu_fast(acc)
-                            if nbad != 0:
-                                y = _silu_exact(acc)
-                            acc = y
-                        else:
-                            acc = _silu_exact(acc)
+                    y, nbad = _silu_fast(acc)
+                    if nbad != 0:
+                        y = _silu_exact(acc)
                     if offset + t < length:
                         _st(
                             o_it,
                             fx.Int32(fx.Int64(t) * fx.Int64(out_stride) + cc),
                             fx.Vector.from_elements(
-                                [element(acc[lane]) for lane in range_constexpr(VEC)],
+                                [element(y[lane]) for lane in range_constexpr(VEC)],
                                 dtype=element,
                             ),
                             element,

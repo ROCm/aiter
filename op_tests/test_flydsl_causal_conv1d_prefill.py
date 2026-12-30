@@ -15,7 +15,7 @@ Usage:
 import argparse
 import contextlib
 import itertools
-import os
+from unittest import mock
 
 import pandas as pd
 import pytest
@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.flydsl import causal_conv1d_flydsl
 from aiter.ops.flydsl.causal_conv1d_flydsl import causal_conv1d_prefill_flydsl_fn
 from aiter.ops.flydsl.kernels import causal_conv1d_prefill_vec
 from aiter.ops.flydsl.kernels.causal_conv1d_prefill import (
@@ -178,18 +179,12 @@ def reference_error(inputs, out, state, msg, activation="silu"):
     )
 
 
-@contextlib.contextmanager
-def vec_conv(enabled):
-    """AITER_CONV1D_PREFILL_VEC set to 1 (or unset) inside the block."""
-    old = os.environ.pop("AITER_CONV1D_PREFILL_VEC", None)
-    if enabled:
-        os.environ["AITER_CONV1D_PREFILL_VEC"] = "1"
-    try:
-        yield
-    finally:
-        os.environ.pop("AITER_CONV1D_PREFILL_VEC", None)
-        if old is not None:
-            os.environ["AITER_CONV1D_PREFILL_VEC"] = old
+def vec_launches():
+    """How often a launcher of the vectorized kernel was asked for."""
+    info = (
+        causal_conv1d_prefill_vec.create_causal_conv1d_prefill_vec_kernel.cache_info()
+    )
+    return info.hits + info.misses
 
 
 @contextlib.contextmanager
@@ -211,8 +206,9 @@ def nan_outputs():
 # (sequence lengths, dim, width, dtype, token stride, has_initial_state, extras):
 # Qwen3.8 TP1 conv views (dim 10240 inside the 16384-wide projection), varlen
 # batches with an empty sequence and sequences shorter than the halo, a padded
-# slot, bias, fp16 (exact SiLU), no SiLU, widths 2/3/5, int64 indices with
-# integer history flags, and token rows not 16-byte aligned (base kernel).
+# slot, bias, widths 2/3, int64 indices with integer history flags, and what stays
+# on the base kernel: fp16, no SiLU, width 5, token rows or a first element not
+# 16-byte aligned, a channel count not divisible by 8, and token-contiguous rows.
 VEC_CASES = [
     ([16384], 10240, 4, torch.bfloat16, 16384, [True], {}),
     ([6169], 10240, 4, torch.bfloat16, 16384, [False], {}),
@@ -227,28 +223,58 @@ VEC_CASES = [
     ),
     ([50, 300], 512, 4, torch.bfloat16, 512, [True, True], {"pad_first": True}),
     ([700, 33], 512, 4, torch.bfloat16, 512, [True, True], {"bias": True}),
-    ([515, 2], 512, 4, torch.float16, 640, [True, True], {}),
+    ([515, 2], 512, 4, torch.float16, 640, [True, True], {"fallback": True}),
     ([3, 200], 512, 2, torch.bfloat16, 512, [True, True], {}),
     ([1, 300], 512, 3, torch.bfloat16, 512, [True, True], {}),
-    ([2, 77], 512, 5, torch.bfloat16, 512, [True, True], {}),
-    ([257, 1], 512, 4, torch.bfloat16, 512, [True, True], {"activation": None}),
+    ([2, 77], 512, 5, torch.bfloat16, 512, [True, True], {"fallback": True}),
+    (
+        [257, 1],
+        512,
+        4,
+        torch.bfloat16,
+        512,
+        [True, True],
+        {"activation": None, "fallback": True},
+    ),
     ([2, 129], 512, 4, torch.bfloat16, 512, [True, False], {"int64": True}),
     ([5, 40], 512, 4, torch.bfloat16, 516, [True, True], {"fallback": True}),
+    (
+        [5, 40],
+        512,
+        4,
+        torch.bfloat16,
+        528,
+        [True, True],
+        {"offset": 4, "fallback": True},
+    ),
+    ([5, 40], 516, 4, torch.bfloat16, 520, [True, True], {"fallback": True}),
+    (
+        [5, 40],
+        512,
+        4,
+        torch.bfloat16,
+        512,
+        [True, True],
+        {"token_contiguous": True, "fallback": True},
+    ),
 ]
 
 
 def check_vec_matches_base():
-    """AITER_CONV1D_PREFILL_VEC=1 matches the fp32 reference and gives the base
-    kernel's outputs and states bit for bit, and the vectorized kernel ran on
-    every case it supports."""
-    vec_launches = causal_conv1d_prefill_vec.create_causal_conv1d_prefill_vec_kernel
+    """The vectorized kernel, forced on small inputs, matches the fp32 reference
+    and gives the base kernel's outputs and states bit for bit, and it ran on every
+    case it supports."""
     for lens, dim, width, dtype, stride, initial, extra in VEC_CASES:
         inputs = make_inputs(
             lens, dim, width, dtype, "token_major", extra.get("bias", False)
         )
-        buf = torch.randn(sum(lens), stride, dtype=dtype)
-        buf[:, :dim] = inputs["x"].t()
-        inputs["x"] = buf[:, :dim].t()
+        if extra.get("token_contiguous"):
+            inputs["x"] = inputs["x"].contiguous()
+        else:
+            offset = extra.get("offset", 0)
+            buf = torch.randn(sum(lens), stride, dtype=dtype)
+            buf[:, offset : offset + dim] = inputs["x"].t()
+            inputs["x"] = buf[:, offset : offset + dim].t()
         inputs["has_initial_state"] = torch.tensor(initial)
         if extra.get("pad_first"):
             inputs["cache_indices"][0] = PAD_SLOT_ID
@@ -257,15 +283,21 @@ def check_vec_matches_base():
             inputs["has_initial_state"] = inputs["has_initial_state"].int()
         activation = extra.get("activation", "silu")
         results = []
-        for enabled in (False, True):
+        for vectorized in (False, True):
             state = inputs["conv_states"].clone()
-            calls = vec_launches.cache_info()
-            with vec_conv(enabled), nan_outputs():
+            calls = vec_launches()
+            with (
+                mock.patch.object(
+                    causal_conv1d_flydsl, "_vec_large_enough", return_value=vectorized
+                ),
+                nan_outputs(),
+            ):
                 out = causal_conv1d_prefill_flydsl_fn(
-                    **{**inputs, "conv_states": state}, activation=activation
+                    **{**inputs, "conv_states": state},
+                    activation=activation,
                 )
-            ran = sum(vec_launches.cache_info()[:2]) - sum(calls[:2])
-            expected = int(enabled and not extra.get("fallback", False))
+            ran = vec_launches() - calls
+            expected = int(vectorized and not extra.get("fallback", False))
             assert ran == expected, f"{lens}: vectorized kernel ran {ran} times"
             results.append((out, state))
         (ref, ref_state), (out, state) = results
@@ -281,6 +313,56 @@ def check_vec_matches_base():
         assert torch.equal(
             state.view(torch.int16), ref_state.view(torch.int16)
         ), f"{lens}: conv_states differ"
+
+
+# (dim, sequence lengths, arguments, GPU, whether the vectorized kernel runs)
+VEC_DISPATCH_CASES = [
+    (10240, [4096], {}, "gfx950", True),
+    (10240, [4095], {}, "gfx950", False),  # too few elements
+    (10240, [1639] * 3, {}, "gfx950", True),
+    (10240, [1638] * 3, {}, "gfx950", False),  # too few per sequence
+    (10240, [8192, 4096], {}, "gfx950", True),
+    (10240, [8192, 4095], {}, "gfx950", False),  # sequences too unlike
+    (10240, [1, 16383], {}, "gfx950", False),  # a running decode beside a prefill
+    (10240, [16], {"unused_tokens": 4096}, "gfx950", False),
+    (2560, [16384], {}, "gfx950", True),
+    (2048, [20480], {}, "gfx950", False),  # one block of channels
+    (10240, [4096], {"channels_per_thread": 2}, "gfx950", False),
+    (10240, [4096], {"block": 64}, "gfx950", False),
+    (10240, [4096], {}, "gfx942", False),
+]
+
+
+def check_vec_dispatch():
+    """Which inputs take the vectorized kernel by default."""
+    for dim, lens, kwargs, gfx, expected in VEC_DISPATCH_CASES:
+        kwargs = dict(kwargs)
+        unused = kwargs.pop("unused_tokens", 0)
+        inputs = make_inputs([*lens, unused], dim, 4, torch.bfloat16, "token_major")
+        for name in ("seq_lens_cpu", "cache_indices", "has_initial_state"):
+            inputs[name] = inputs[name][: len(lens)]
+        inputs["query_start_loc"] = inputs["query_start_loc"][: len(lens) + 1]
+        calls = vec_launches()
+        with mock.patch.object(
+            causal_conv1d_flydsl, "get_gfx_runtime", return_value=gfx
+        ):
+            causal_conv1d_prefill_flydsl_fn(**inputs, **kwargs)
+        ran = vec_launches() - calls
+        assert ran == expected, f"{dim=} {lens} {kwargs} {gfx}: ran {ran} times"
+
+
+def check_vec_extents():
+    """Inputs or states whose extent does not fit 32 bits stay on the base kernel."""
+
+    def supported(tokens, slots):
+        x = torch.empty(tokens, 16384, dtype=torch.bfloat16, device="meta")
+        x = x[:, :10240].t()
+        states = torch.empty(slots, 10240, 3, dtype=torch.bfloat16, device="meta")
+        return causal_conv1d_flydsl._vec_supported(x, x, states[0, :, :], states)
+
+    assert supported(131072, 69905)
+    assert not supported(131073, 69905)
+    assert not supported(131072, 69906)
 
 
 def silu_mismatches(margin):
@@ -312,27 +394,26 @@ def test_causal_conv1d_prefill(
     inputs = make_inputs(
         [seqlen] * batch, dim, width, dtype, layout, False, with_initial_state
     )
-    candidates = {
-        name: lambda state: causal_conv1d_prefill_flydsl_fn(
-            **{**inputs, "conv_states": state}
-        )
-        for name in ("flydsl", "flydsl vec")
-    }
-
     tokens = batch * seqlen
+    # The default, and the base kernel with its default channel mapping.
+    large_enough = causal_conv1d_flydsl._vec_large_enough
+    candidates = {"flydsl": large_enough, "flydsl base": lambda *_: False}
+
     flops = 2 * tokens * dim * width
     # x in, output out, weights, and the state window read and written.
     elements = 2 * tokens * dim + dim * width + 2 * batch * dim * (width - 1)
     nbytes = elements * inputs["x"].element_size()
 
     ret = {"gfx": get_gfx()}
-    for name, fn in candidates.items():
-        with vec_conv(name == "flydsl vec"):
+    for name, gate in candidates.items():
+        with mock.patch.object(causal_conv1d_flydsl, "_vec_large_enough", gate):
             err = check_against_reference(inputs, name)
             assert err <= _TOL_ERR_RATIO, f"{name}: mismatch ratio {err:.3e}"
             timing_state = inputs["conv_states"].clone()
             _, us = run_perftest(
-                fn,
+                lambda state: causal_conv1d_prefill_flydsl_fn(
+                    **{**inputs, "conv_states": state}
+                ),
                 timing_state,
                 num_rotate_args=max(
                     1,
@@ -437,6 +518,14 @@ def test_vec_matches_base():
     check_vec_matches_base()
 
 
+def test_vec_dispatch():
+    check_vec_dispatch()
+
+
+def test_vec_extents():
+    check_vec_extents()
+
+
 def test_vec_fast_silu_exhaustive():
     check_fast_silu_exhaustive()
 
@@ -494,6 +583,8 @@ def main():
     args = parser.parse_args()
 
     check_vec_matches_base()
+    check_vec_dispatch()
+    check_vec_extents()
     check_fast_silu_exhaustive()
     rows = []
     for dtype, batch, shape, layout, initial in itertools.product(

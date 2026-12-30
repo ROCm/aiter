@@ -3,7 +3,6 @@
 """FlyDSL prefill causal-conv1d kernel with fused split q/k/v output."""
 
 import functools
-import os
 from collections.abc import Sequence
 
 import flydsl.compiler as flyc
@@ -11,16 +10,23 @@ import flydsl.expr as fx
 import torch
 from flydsl.expr.typing import Int32
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E as _LOG2E
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, ptr_buf_tensor
 
 from ..prefill_batch_metadata import CausalConvPrefillMetadata
 from .kernels.causal_conv1d_prefill import create_causal_conv1d_prefill_kernel
+from .kernels.causal_conv1d_prefill_vec import create_causal_conv1d_prefill_vec_kernel
 
 PAD_SLOT_ID = -1
-_VEC_ENV = "AITER_CONV1D_PREFILL_VEC"
+# Default block, tokens and prefetch of causal_conv1d_prefill_flydsl_fn's base kernel.
+_BASE_TILE = (128, 16, 16)
 # Tile of the vectorized prefill kernel (MI355X, dim 10240, width 4).
 _VEC_BLOCK, _VEC_TOKENS, _VEC_PREFETCH = 256, 16, 4
+# Its blocks hold 2048 channels, 8 to 16 times the base kernel's, so it needs more
+# work to fill the GPU: more than one block of channels, this many channels x tokens
+# in all and per sequence on average.
+_VEC_MIN_ELEMENTS, _VEC_MIN_ELEMENTS_PER_SEQ = 5 << 23, 1 << 24
 
 
 def build_causal_conv1d_flydsl_module(
@@ -534,54 +540,56 @@ def causal_conv1d_split_qkv_flydsl_fn(
     return query, key, value
 
 
-def _vec_enabled() -> bool:
-    """Opt-in gate for the vectorized prefill kernel. Not memoized, so the env
-    var can be toggled at runtime."""
-    return os.environ.get(_VEC_ENV, "") == "1"
+def _vec_large_enough(dim: int, seq_lens: Sequence[int]) -> bool:
+    """Sizes for the vectorized kernel. On MI350X it took 0.79 to 1.01 of the base
+    kernel's time on inputs of Qwen's GDN layers, and 1.04 to 1.21 on random ones with
+    many |acc| of 64 or more, which need the exact SiLU as well.
 
-
-@functools.cache
-def _vec_kernels():
-    """The vectorized kernel's module, or None (warned once) if it cannot be
-    imported, in which case the base kernel serves every call."""
-    try:
-        from .kernels import causal_conv1d_prefill_vec
-    except ImportError as exc:
-        from aiter import logger
-
-        logger.warning(
-            "%s=1 but the vectorized prefill conv cannot be imported (%s); "
-            "using the base kernel",
-            _VEC_ENV,
-            exc,
-        )
-        return None
-    return causal_conv1d_prefill_vec
-
-
-def _vec_supported(x: torch.Tensor, out: torch.Tensor, width: int) -> bool:
-    """16-bit operands with unit channel stride, 8-channel-aligned token rows
-    and a 16-byte aligned base (one buffer access per 8 channels), and token
-    strides whose run offsets fit the 32-bit buffer offsets."""
-    dim = x.shape[0]
+    Every sequence gets as many runs as the longest one needs. With 3 or 7 one-token
+    sequences beside a long one, it took up to 1.11 times the base kernel's time at sizes
+    that the other limits admit, so most runs must be used.
+    """
+    tokens, batch = sum(seq_lens), len(seq_lens)
     return (
-        x.dtype in (torch.bfloat16, torch.float16)
-        and dim % 8 == 0
-        and all(t.stride(0) == 1 and t.stride(1) % 8 == 0 for t in (x, out))
-        and x.data_ptr() % 16 == 0
-        and out.data_ptr() % 16 == 0
-        and (_VEC_TOKENS + width) * max(x.stride(1), out.stride(1)) + dim < 2**31
+        dim > 8 * _VEC_BLOCK
+        and dim * tokens >= max(_VEC_MIN_ELEMENTS, batch * _VEC_MIN_ELEMENTS_PER_SEQ)
+        and 4 * tokens >= 3 * batch * max(seq_lens)
     )
+
+
+def _extent(t: torch.Tensor) -> int:
+    return 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
 
 
 def _flat(t: torch.Tensor) -> torch.Tensor:
     """1-D view from ``t``'s first element over its strided extent."""
-    span = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
-    return t.as_strided((span,), (1,))
+    return t.as_strided((_extent(t),), (1,))
+
+
+def _vec_supported(
+    x: torch.Tensor,
+    out: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor | None,
+) -> bool:
+    """gfx950, BF16, and token rows of x and out that start 16-byte aligned (one buffer
+    access per 8 channels), which a layout with contiguous tokens never does. The flat
+    extents must fit 32 bits. Width 5 took up to 1.13 times the base kernel's time at
+    sizes that ``_vec_large_enough`` admits.
+    """
+    states = [] if conv_states is None else [conv_states]
+    return (
+        get_gfx_runtime() == "gfx950"
+        and x.dtype == torch.bfloat16
+        and weight.shape[1] <= 4
+        and x.stride(1) % 8 == 0
+        and out.stride(1) % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and all(_extent(t) < 2**31 for t in (x, out, weight, *states))
+    )
 
 
 def _prefill_vec(
-    vec,
     x,
     weight,
     bias,
@@ -589,13 +597,12 @@ def _prefill_vec(
     query_start_loc,
     cache_indices,
     has_initial_state,
-    silu,
     pad_slot_id,
     out,
     batch,
     max_len,
 ):
-    launch = vec.create_causal_conv1d_prefill_vec_kernel(
+    launch = create_causal_conv1d_prefill_vec_kernel(
         x.shape[0],
         weight.shape[1],
         weight.stride(),
@@ -604,13 +611,10 @@ def _prefill_vec(
         conv_states is not None,
         cache_indices is not None,
         has_initial_state is not None,
-        silu,
         pad_slot_id,
         _VEC_BLOCK,
         _VEC_TOKENS,
         _VEC_PREFETCH,
-        x.dtype,
-        silu and x.dtype == torch.bfloat16,
     )
     # Absent optional pointers are never dereferenced by the specialized kernel.
     args = (
@@ -619,8 +623,8 @@ def _prefill_vec(
         bias if bias is not None else _flat(x),
         _flat(conv_states) if conv_states is not None else _flat(x),
         query_start_loc,
-        cache_indices if cache_indices is not None else query_start_loc,
-        has_initial_state if has_initial_state is not None else query_start_loc,
+        _flat(cache_indices) if cache_indices is not None else query_start_loc,
+        _flat(has_initial_state) if has_initial_state is not None else query_start_loc,
         _flat(out),
     )
     with torch.cuda.device(x.device):
@@ -667,11 +671,12 @@ def causal_conv1d_prefill_flydsl_fn(
     channel mapping pairs adjacent BF16/FP16 channels for channel-contiguous inputs
     with at least 8192 packed tokens; other inputs use one channel per thread.
 
-    With ``AITER_CONV1D_PREFILL_VEC=1`` and ``channels_per_thread`` unset, BF16/FP16
-    inputs with unit channel stride, 8-channel-aligned token rows and a 16-byte
-    aligned base run ``kernels/causal_conv1d_prefill_vec.py`` instead (8 channels
-    a thread, its own fixed tile); its outputs and states are bit for bit this
-    kernel's.
+    On gfx950, large BF16 inputs (``_vec_large_enough``) with SiLU, width 2..4, unit
+    channel stride, 8-channel-aligned token rows and a 16-byte aligned base run
+    ``kernels/causal_conv1d_prefill_vec.py`` instead: 8 channels a thread, its own
+    fixed tile, and this kernel's outputs and states bit for bit. A
+    ``channels_per_thread`` or a non-default block, tokens or prefetch keeps this
+    kernel.
     """
     if x.ndim != 2 or weight.ndim != 2:
         raise ValueError("expected x [channels,total_tokens], weight [channels,width]")
@@ -771,13 +776,13 @@ def causal_conv1d_prefill_flydsl_fn(
         return out
     silu = activation in (True, "silu", "swish")
     if (
-        channels_per_thread is None
-        and _vec_enabled()
-        and _vec_supported(x, out, width)
-        and (vec := _vec_kernels()) is not None
+        silu
+        and channels_per_thread is None
+        and (block, tokens, prefetch) == _BASE_TILE
+        and _vec_large_enough(dim, seq_lens_cpu)
+        and _vec_supported(x, out, weight, conv_states)
     ):
         _prefill_vec(
-            vec,
             x,
             weight,
             bias,
@@ -785,7 +790,6 @@ def causal_conv1d_prefill_flydsl_fn(
             query_start_loc,
             cache_indices,
             has_initial_state,
-            silu,
             pad_slot_id,
             out,
             batch,
