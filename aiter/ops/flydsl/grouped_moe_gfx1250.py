@@ -955,8 +955,10 @@ def _grouped_a8w4_tdm_moe(
 
     from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import (
         flydsl_grouped_gemm_a8w8_masked,
+        grouped_a8w8_compute_bound,
         grouped_a8w8_fuses_quant,
         grouped_a8w8_num_buffers,
+        scale_k_blocks,
     )
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
     from aiter.ops.flydsl.moe_kernels import (
@@ -1067,9 +1069,13 @@ def _grouped_a8w4_tdm_moe(
         # WMMA M repeat.
         wmma_rep = wmma_rep2 = 1
         # A short K has fewer K tiles than the buffers of an untuned call.
-        if (m_warp, n_warp) != (2, 2):
+        if not grouped_a8w8_compute_bound(
+            tile_m, tile_n, m_warp, n_warp, num_buffers, model_dim
+        ):
             num_buffers = grouped_a8w8_num_buffers(num_buffers, model_dim, tile_k)
-        if (m_warp2, n_warp2) != (2, 2):
+        if not grouped_a8w8_compute_bound(
+            tile_m2, tile_n2, m_warp2, n_warp2, num_buffers2, inter_dim
+        ):
             num_buffers2 = grouped_a8w8_num_buffers(num_buffers2, inter_dim, tile_k2)
     _align_m = max(tile_m, tile_m2)
     # Handling for decode routing activating fewer experts than prefill.
@@ -1504,9 +1510,11 @@ def _grouped_a8w4_tdm_moe(
     )
     _compact_ascale_buf = None
     _row_to_token = _apre_row_to_token
+    # The compute-bound a8w8 GEMM1 (2x2 waves) reads a row-major scale.
+    _a1_rm_gather = _compact_ascale and _is_a8w8 and (m_warp, n_warp) == (2, 2)
     if _compact_ascale:
         _compact_ascale_buf = torch.empty(
-            (token_num, model_dim // 32), dtype=torch.uint8, device=device
+            (token_num, -(-model_dim // 128) * 4), dtype=torch.uint8, device=device
         )
         # -1 marks tile padding no route points at, which the rebuild zero-fills.
         _row_to_token = torch.full(
@@ -1588,6 +1596,7 @@ def _grouped_a8w4_tdm_moe(
                 contiguous_m,
                 wmma_rep=wmma_rep,
                 scale_k_per_tile=tile_k // 32,
+                row_major=_a1_rm_gather,
             )
 
     # Fuse gemm1 activation + MX quantization + scale preshuffle into the
@@ -1609,8 +1618,11 @@ def _grouped_a8w4_tdm_moe(
             y = torch.empty(
                 (1, contiguous_m, inter_dim), dtype=torch.uint8, device=device
             )
+            # Rows of whole groups of 128 keep the 4-byte scale loads of GEMM2 aligned.
             a2_scale = torch.empty(
-                (contiguous_m, inter_dim // 32), dtype=torch.uint8, device=device
+                (contiguous_m, scale_k_blocks(inter_dim)),
+                dtype=torch.uint8,
+                device=device,
             )
         else:
             y = torch.empty((1, contiguous_m, inter_dim), dtype=dtype, device=device)
@@ -1637,7 +1649,7 @@ def _grouped_a8w4_tdm_moe(
             bias=_b1,
             m_align=_align_m,
             persistent_workers=persistent_workers,
-            a_scale_m16k4=True,
+            a_scale_m16k4=not _a1_rm_gather,
             scale_out=a2_scale if _a8w8_fq else None,
         )
         if _a8w8_fq:
@@ -2487,8 +2499,8 @@ def grouped_a8w8_gate_misses(
     if activation != ActivationType.Swiglu:
         misses.append(f"{activation}, need SwiGLU")
     for name, dim in (("model_dim", model_dim), ("inter_dim", inter_dim)):
-        if dim % 128:
-            misses.append(f"{name} {dim} is not a multiple of 128")
+        if dim % 64:
+            misses.append(f"{name} {dim} is not a multiple of 64")
     for name, present in (
         ("fused EP scatter (stage2_scatter)", has_stage2_scatter),
         ("dispatch context", has_dispatch_context),
@@ -2659,7 +2671,7 @@ def grouped_gemm_gfx1250_a8w4(
     is_grouped_a4w4 = q_dtype_a == dtypes.fp4x2 and w_is_mxfp4
     is_grouped_a8w4 = q_dtype_a == dtypes.fp8 and w_is_mxfp4
     # MXFP8 weights (fp8 with a 1x32 e8m0 scale) take the a8w8 GEMM kernels. They
-    # have SwiGLU only, need K and N in whole 128 blocks, and run on the plain
+    # have SwiGLU only, need K and N in whole 64 blocks, and run on the plain
     # layout: no dispatch context and no fused EP scatter.
     w_is_mxfp8 = (
         q_dtype_w == dtypes.fp8 and w1.dtype == dtypes.fp8 and w2.dtype == dtypes.fp8
@@ -3477,7 +3489,11 @@ def flydsl_moe_scatter_copy_compact(
 
 @functools.cache
 def _get_compiled_scatter_preshuffle_scale(
-    row_bytes: int, wmma_rep: int, scale_k_per_tile: int, gather: bool = True
+    row_bytes: int,
+    wmma_rep: int,
+    scale_k_per_tile: int,
+    gather: bool = True,
+    row_major: bool = False,
 ):
     """Compile and cache the WMMA-preshuffle scale kernel (with/without gather)."""
     from aiter.ops.flydsl.kernels.moe_scatter_copy_preshuffle_scale import (
@@ -3486,7 +3502,7 @@ def _get_compiled_scatter_preshuffle_scale(
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
     return build_moe_scatter_copy_preshuffle_scale_module.lazy(
-        row_bytes, wmma_rep, scale_k_per_tile, gather=gather
+        row_bytes, wmma_rep, scale_k_per_tile, gather=gather, row_major=row_major
     )
 
 
@@ -3501,10 +3517,12 @@ def flydsl_moe_scatter_preshuffle_scale(
     grouped_a1_scale: (
         torch.Tensor | None
     ) = None,  # (E, max_m//wmma_rep, scale_w*wmma_rep)
+    row_major: bool = False,
 ):
     """Fused route-gather + WMMA preshuffle for e8m0 scale rows.
 
-    Returns ``grouped_a1_scale``.
+    Returns ``grouped_a1_scale``. With ``row_major`` it is the gathered rows
+    ``(E*max_m, scale_w)`` with no preshuffle.
     """
     device = a1_scale_token_u8.device
     scale_w = a1_scale_token_u8.shape[1]
@@ -3520,10 +3538,12 @@ def flydsl_moe_scatter_preshuffle_scale(
         )
 
     launch = _get_compiled_scatter_preshuffle_scale(
-        scale_w, wmma_rep, scale_k_per_tile, True
+        scale_w, wmma_rep, scale_k_per_tile, True, row_major
     )
     scale_src = a1_scale_token_u8.contiguous().view(-1, scale_w)
     scale_dst = grouped_a1_scale.view(E * (max_m // wmma_rep), scale_w * wmma_rep)
+    if row_major:
+        grouped_a1_scale = scale_dst = grouped_a1_scale.view(E * max_m, scale_w)
     _run_compiled(
         launch,
         ptr_arg(scale_src, fx.Uint8),

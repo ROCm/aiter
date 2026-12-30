@@ -1,4 +1,4 @@
-# MI450/gfx1250 P0 operator selectors: 62 nodes.
+# MI450/gfx1250 P0 operator selectors: 81 nodes.
 #
 # Selected by the AITER team against ROCm/aiter main @ 1834ee16974f and
 # collected on gfx1250 hardware. The routing
@@ -53,6 +53,14 @@ op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_gptoss_row_
 op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_gate_names_what_a_call_does_not_meet 1
 op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_gptoss_row_mixes_kernels 1
 op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_kernel_bench_times_the_a8w8_gemms 1
+
+# Grouped a8w8 MoE with model_dim and inter_dim that are multiples of 64 and
+# not of 128 (no zero pad): the last K tile is half past K. Default tiles at 1,
+# 77 and 1024 tokens, persistent programs, 2x2 waves on the generic kernel, and
+# the 192x320 tile of the compute-bound kernel.
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_k_tail_matches_torch_ref 9
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_k_tail_tuned_tiles 6
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_k_tail_compute_bound_tile 4
 
 # Dense a8w8 GEMMs (FP8 activations, MXFP8 weights), which share the load setup
 # of the grouped a8w8 kernels: the dense entry on one M tile, a ragged M and the

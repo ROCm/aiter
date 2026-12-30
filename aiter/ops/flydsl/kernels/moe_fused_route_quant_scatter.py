@@ -260,22 +260,20 @@ def _quant_layout(feat_dim: int, quant_mode: str, wmma_rep: int) -> SimpleNamesp
     warps_per_block = BLOCK_THREADS // wave_size
     mx_blocks_per_wave_iter = wave_size // lanes_per_mx_block
 
-    mx_blocks_per_row = feat_dim // 32  # == scale_bytes_per_row (1 e8m0/block)
+    # One e8m0 for each MX block, in whole dwords (groups of 128 along K): a
+    # feat_dim that is not a multiple of 128 has pad blocks past its last one.
+    mx_blocks_per_row = -(-feat_dim // 128) * 4
     scale_bytes_per_row = mx_blocks_per_row
-    assert (
-        scale_bytes_per_row % 4 == 0
-    ), "feat_dim//32 must be a multiple of 4 (dword-packed scale)"
     scale_dwords_per_row = scale_bytes_per_row // 4
     rows_per_tile = wmma_rep * 16
     dst_scale_dwords_per_row = scale_dwords_per_row * wmma_rep
     block_iters = (
         mx_blocks_per_row + mx_blocks_per_wave_iter - 1
     ) // mx_blocks_per_wave_iter
-    # _emit_quant_block_loop emits the wave iterations without a range check, so
-    # every iteration must land inside the row. wave32+pk8 needs feat_dim % 256;
-    # wave64 would need 512, hence pinning the wave size too.
+    # The wave iterations have no range check on the loads and the payload
+    # stores: the buffer resource of the row drops what is past it. The scale
+    # stores skip the blocks past the row (see _emit_quant_result_stores).
     assert wave_size == 32, f"gfx1250 wave32 only, got wave_size={wave_size}"
-    assert feat_dim % 256 == 0, f"feat_dim must be a multiple of 256, got {feat_dim}"
 
     # Butterfly reduction distances within one MX block (16 lanes for the 2-elem
     # paths, 4 lanes for pk8).
@@ -603,6 +601,19 @@ def _emit_quant_result_stores(c, dst_payload, mx_block, payload_val, e8m0_scale)
     covering all destinations, so a 6-dest kernel emits one dispatch per MX
     block instead of six.
     """
+    row_blocks = c.payload_bytes_per_row // (32 if c.is_fp8 else 16)
+    if const_expr(row_blocks % c.mx_blocks_per_wave_iter):
+        # The last wave iteration has blocks past the row. Those of the last
+        # group of 128 get the scale 1.0 (their payload is zero); the others
+        # have no scale.
+        d = vars(c).copy()
+        d["is_block_lead"] = fx.Boolean(c.is_block_lead) & (
+            fx.Int32(mx_block) < fx.Int32(c.mx_blocks_per_row)
+        )
+        c = SimpleNamespace(**d)
+        e8m0_scale = (fx.Int32(mx_block) < fx.Int32(row_blocks)).select(
+            fx.Int32(e8m0_scale), fx.Int32(127)
+        )
     # The block-scale's dword/byte position depends only on ``mx_block``.
     scale_dword = fx.Uint32(mx_block) // fx.Uint32(c.c4_i32)
     byte_in_dword = mx_block - scale_dword * c.c4_i32
@@ -2164,6 +2175,9 @@ def token_multidest_tdm_chunks(
     if ksplit > 1:
         return 0
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
+    if feat_dim % (L.mx_blocks_per_wave_iter * 32):
+        # The last wave iteration is in part past the row: no equal chunks.
+        return 0
     for n in range(min(_TOKEN_MULTIDEST_TDM_CHUNKS, L.block_iters), 0, -1):
         if L.block_iters % n == 0 and (feat_dim * 2) % (n * 16) == 0:
             return n
@@ -2220,7 +2234,9 @@ def build_moe_token_multidest_quant_module(
     if ksplit > 1:
         tdm_hidden_chunks = 0
     if tdm_hidden_chunks and (
-        block_iters % tdm_hidden_chunks or (feat_dim * 2) % (tdm_hidden_chunks * 16)
+        block_iters % tdm_hidden_chunks
+        or (feat_dim * 2) % (tdm_hidden_chunks * 16)
+        or feat_dim % (L.mx_blocks_per_wave_iter * 32)
     ):
         raise ValueError(
             f"tdm_hidden_chunks={tdm_hidden_chunks} must divide block_iters="
@@ -2535,7 +2551,9 @@ def build_moe_token_multidest_compact_quant_module(
     if lanes_per_mx_block != 4:
         raise NotImplementedError("compact quant needs the pk8 4-lane MX block")
     if tdm_hidden_chunks and (
-        block_iters % tdm_hidden_chunks or (feat_dim * 2) % (tdm_hidden_chunks * 16)
+        block_iters % tdm_hidden_chunks
+        or (feat_dim * 2) % (tdm_hidden_chunks * 16)
+        or feat_dim % (L.mx_blocks_per_wave_iter * 32)
     ):
         raise ValueError(
             f"tdm_hidden_chunks={tdm_hidden_chunks} must divide block_iters="
