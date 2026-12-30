@@ -1,4 +1,5 @@
 """Optimized Gluon combine (reduce_grouped_v2) + 0-LDS BF16->MXFP4 input quantizer for MI455X gfx1250."""
+
 from __future__ import annotations
 
 import torch
@@ -6,13 +7,14 @@ import triton
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_ceil_scale_from_amax
+from aiter.ops.triton.fusions import attn_res as _ar
 
 
 @gluon.jit
 def reduce_grouped_v2_gluon(
-    X,          # [M, N] bf16 (contiguous)
-    Out,        # [num_groups, N] bf16
-    InIndx,     # [num_groups, K] uint16 or int32
+    X,  # [M, N] bf16 (contiguous)
+    Out,  # [num_groups, N] bf16
+    InIndx,  # [num_groups, K] uint16 or int32
     stride_xm,
     stride_om,
     N: gl.constexpr,
@@ -20,8 +22,8 @@ def reduce_grouped_v2_gluon(
     K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     N_SPLIT: gl.constexpr,
-    CACHE_MOD: gl.constexpr,   # "" (L2 cached), ".cg", ".cv"
-    UNROLL_BATCH: gl.constexpr, # 1 (serial), 4 (batch 4 loads), 8 (batch 8 loads), 16 (all 16 loads in flight)
+    CACHE_MOD: gl.constexpr,  # "" (L2 cached), ".cg", ".cv"
+    UNROLL_BATCH: gl.constexpr,  # 1 (serial), 4 (batch 4 loads), 8 (batch 8 loads), 16 (all 16 loads in flight)
 ):
     """Pipelined scatter-combine: preloads expert row indices upfront and batches buffer_loads."""
     group = gl.program_id(0) // N_SPLIT
@@ -44,10 +46,18 @@ def reduce_grouped_v2_gluon(
             i1 = gl.load(idx_base + b0 + 1).to(gl.int64)
             i2 = gl.load(idx_base + b0 + 2).to(gl.int64)
             i3 = gl.load(idx_base + b0 + 3).to(gl.int64)
-            x0 = gl.amd.gfx1250.buffer_load(X + i0 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x1 = gl.amd.gfx1250.buffer_load(X + i1 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x2 = gl.amd.gfx1250.buffer_load(X + i2 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x3 = gl.amd.gfx1250.buffer_load(X + i3 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
+            x0 = gl.amd.gfx1250.buffer_load(
+                X + i0 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x1 = gl.amd.gfx1250.buffer_load(
+                X + i1 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x2 = gl.amd.gfx1250.buffer_load(
+                X + i2 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x3 = gl.amd.gfx1250.buffer_load(
+                X + i3 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
             # Exact left-to-right accumulation order matching reduce_grouped_gluon!
             acc = acc + x0.to(gl.float32)
             acc = acc + x1.to(gl.float32)
@@ -65,14 +75,30 @@ def reduce_grouped_v2_gluon(
             i5 = gl.load(idx_base + b0 + 5).to(gl.int64)
             i6 = gl.load(idx_base + b0 + 6).to(gl.int64)
             i7 = gl.load(idx_base + b0 + 7).to(gl.int64)
-            x0 = gl.amd.gfx1250.buffer_load(X + i0 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x1 = gl.amd.gfx1250.buffer_load(X + i1 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x2 = gl.amd.gfx1250.buffer_load(X + i2 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x3 = gl.amd.gfx1250.buffer_load(X + i3 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x4 = gl.amd.gfx1250.buffer_load(X + i4 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x5 = gl.amd.gfx1250.buffer_load(X + i5 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x6 = gl.amd.gfx1250.buffer_load(X + i6 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
-            x7 = gl.amd.gfx1250.buffer_load(X + i7 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
+            x0 = gl.amd.gfx1250.buffer_load(
+                X + i0 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x1 = gl.amd.gfx1250.buffer_load(
+                X + i1 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x2 = gl.amd.gfx1250.buffer_load(
+                X + i2 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x3 = gl.amd.gfx1250.buffer_load(
+                X + i3 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x4 = gl.amd.gfx1250.buffer_load(
+                X + i4 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x5 = gl.amd.gfx1250.buffer_load(
+                X + i5 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x6 = gl.amd.gfx1250.buffer_load(
+                X + i6 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
+            x7 = gl.amd.gfx1250.buffer_load(
+                X + i7 * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
             acc = acc + x0.to(gl.float32)
             acc = acc + x1.to(gl.float32)
             acc = acc + x2.to(gl.float32)
@@ -84,7 +110,9 @@ def reduce_grouped_v2_gluon(
     else:
         for i in gl.static_range(K):
             idx_i = gl.load(idx_base + i).to(gl.int64)
-            x = gl.amd.gfx1250.buffer_load(X + idx_i * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD)
+            x = gl.amd.gfx1250.buffer_load(
+                X + idx_i * stride_xm, offs_n, mask=n_mask, other=0.0, cache=CACHE_MOD
+            )
             acc = acc + x.to(gl.float32)
 
     gl.amd.gfx1250.buffer_store(
@@ -95,7 +123,9 @@ def reduce_grouped_v2_gluon(
     )
 
 
-def launch_reduce_v2(y_mat, scatter_indx, *, num_warps=4, n_split=1, cache_mod=".cv", unroll_batch=4):
+def launch_reduce_v2(
+    y_mat, scatter_indx, *, num_warps=4, n_split=1, cache_mod=".cv", unroll_batch=4
+):
     if y_mat.ndim == 3:
         y_mat = y_mat.squeeze(0)
     idx = scatter_indx.view(-1, 16)
@@ -104,9 +134,18 @@ def launch_reduce_v2(y_mat, scatter_indx, *, num_warps=4, n_split=1, cache_mod="
     npad = triton.next_power_of_2(N)
     out = torch.empty((num_groups, N), dtype=y_mat.dtype, device=y_mat.device)
     reduce_grouped_v2_gluon[(num_groups * n_split,)](
-        y_mat, out, idx, y_mat.stride(0), out.stride(0),
-        N=N, NPAD=npad, K=K, NUM_WARPS=num_warps, N_SPLIT=n_split,
-        CACHE_MOD=cache_mod, UNROLL_BATCH=unroll_batch,
+        y_mat,
+        out,
+        idx,
+        y_mat.stride(0),
+        out.stride(0),
+        N=N,
+        NPAD=npad,
+        K=K,
+        NUM_WARPS=num_warps,
+        N_SPLIT=n_split,
+        CACHE_MOD=cache_mod,
+        UNROLL_BATCH=unroll_batch,
         num_warps=num_warps,
     )
     return out
@@ -114,22 +153,25 @@ def launch_reduce_v2(y_mat, scatter_indx, *, num_warps=4, n_split=1, cache_mod="
 
 @gluon.jit
 def quant_mxfp4_fast_gluon(
-    X,          # [T, D] bf16
+    X,  # [T, D] bf16
     stride_x,
-    OutQ,       # [T, D // 2] uint8
-    OutS,       # [T, D // 32] uint8
+    OutQ,  # [T, D // 2] uint8
+    OutS,  # [T, D // 32] uint8
     T,
     D: gl.constexpr,
     ROWS_PER_WG: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     """0-LDS, coalesced BF16 -> MXFP4 (roundup 1e-10 floor + v_cvt_scalef32_pk8_fp4_f32) quantizer.
-    Each thread owns a full 32-element quant group -> ZERO cross-lane reduction, ZERO LDS, 16B stores!"""
+    Each thread owns a full 32-element quant group -> ZERO cross-lane reduction, ZERO LDS, 16B stores!
+    """
     QG: gl.constexpr = D // 32  # 112 for D=3584
     QGP: gl.constexpr = 1 << (QG - 1).bit_length()  # 128
     # Layout: [ROWS_PER_WG, QGP, 32] -> each thread owns [1, 1, 32] (1 entire quant group!)
     # 32 lanes along QGP -> 4 iterations per lane for QGP=128; warps along ROWS_PER_WG!
-    LQ3: gl.constexpr = gl.BlockedLayout([1, 1, 32], [1, 32, 1], [NUM_WARPS, 1, 1], [2, 1, 0])
+    LQ3: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 32], [1, 32, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
+    )
     R3: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, LQ3))
     G3: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, LQ3))
     C3: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, LQ3))
@@ -159,7 +201,8 @@ def quant_mxfp4_fast_gluon(
     rel_rp = gl.arange(0, ROWS_PER_WG, layout=gl.SliceLayout(1, LP2))[:, None]
     cp = gl.arange(0, QGP * 16, layout=gl.SliceLayout(0, LP2))[None, :]
     gl.amd.gfx1250.buffer_store(
-        packed2, OutQ + r0.to(gl.int64) * (D // 2),
+        packed2,
+        OutQ + r0.to(gl.int64) * (D // 2),
         rel_rp * (D // 2) + cp,
         mask=((r0 + rel_rp) < T) & (cp < (D // 2)),
     )
@@ -170,7 +213,8 @@ def quant_mxfp4_fast_gluon(
     rel_rs = gl.arange(0, ROWS_PER_WG, layout=gl.SliceLayout(1, LS2))[:, None]
     cs = gl.arange(0, QGP, layout=gl.SliceLayout(0, LS2))[None, :]
     gl.amd.gfx1250.buffer_store(
-        e8_st, OutS + r0.to(gl.int64) * QG,
+        e8_st,
+        OutS + r0.to(gl.int64) * QG,
         rel_rs * QG + cs,
         mask=((r0 + rel_rs) < T) & (cs < QG),
     )
@@ -182,32 +226,43 @@ def launch_quant_fast(x, *, rows_per_wg=8, num_warps=4):
     s = torch.empty((T, D // 32), dtype=torch.uint8, device=x.device)
     grid = (triton.cdiv(T, rows_per_wg),)
     quant_mxfp4_fast_gluon[grid](
-        x, x.stride(0), q, s, T, D=D, ROWS_PER_WG=rows_per_wg, NUM_WARPS=num_warps, num_warps=num_warps
+        x,
+        x.stride(0),
+        q,
+        s,
+        T,
+        D=D,
+        ROWS_PER_WG=rows_per_wg,
+        NUM_WARPS=num_warps,
+        num_warps=num_warps,
     )
     return q, s
 
 
 @gluon.jit
 def reduce_grouped_exact_split_gluon(
-    X,          # [M, N] bf16
-    Out,        # [num_groups, N] bf16
-    InIndx,     # [num_groups, K] uint16 or int32
+    X,  # [M, N] bf16
+    Out,  # [num_groups, N] bf16
+    InIndx,  # [num_groups, K] uint16 or int32
     stride_xm,
     stride_om,
-    NCHUNK: gl.constexpr,       # e.g., 256 (N=3584 = 14 * 256 -> exact, zero mask!) or 512 (7 * 512)
-    N_SPLIT: gl.constexpr,      # 14 or 7
-    K: gl.constexpr,            # 16
-    NUM_WARPS: gl.constexpr,    # 1 or 2
-    CACHE_MOD: gl.constexpr,    # "", ".cg", ".cv"
+    NCHUNK: gl.constexpr,  # e.g., 256 (N=3584 = 14 * 256 -> exact, zero mask!) or 512 (7 * 512)
+    N_SPLIT: gl.constexpr,  # 14 or 7
+    K: gl.constexpr,  # 16
+    NUM_WARPS: gl.constexpr,  # 1 or 2
+    CACHE_MOD: gl.constexpr,  # "", ".cg", ".cv"
 ):
     """High-occupancy decode combine: N_SPLIT exact chunks of 256 (1x b128 load per expert per lane!),
-    launching num_groups*14 WGs (1,344 WGs @ M=96, 3,360 WGs @ M=240) with 2x8 batched loads + exact FP32 sum!"""
+    launching num_groups*14 WGs (1,344 WGs @ M=96, 3,360 WGs @ M=240) with 2x8 batched loads + exact FP32 sum!
+    """
     pid = gl.program_id(0)
     group = pid // N_SPLIT
     chunk = pid % N_SPLIT
     VEC: gl.constexpr = NCHUNK // (NUM_WARPS * 32)
     BLKN: gl.constexpr = gl.BlockedLayout([1, VEC], [1, 32], [1, NUM_WARPS], [1, 0])
-    offs_n = chunk * NCHUNK + gl.arange(0, NCHUNK, layout=gl.SliceLayout(0, BLKN))[None, :]
+    offs_n = (
+        chunk * NCHUNK + gl.arange(0, NCHUNK, layout=gl.SliceLayout(0, BLKN))[None, :]
+    )
     idx_base = InIndx + group * K
     acc = gl.zeros([1, NCHUNK], dtype=gl.float32, layout=BLKN)
 
@@ -246,7 +301,9 @@ def reduce_grouped_exact_split_gluon(
     )
 
 
-def launch_reduce_exact_split(y_mat, scatter_indx, *, n_split=14, num_warps=1, cache_mod=".cv", out=None):
+def launch_reduce_exact_split(
+    y_mat, scatter_indx, *, n_split=14, num_warps=1, cache_mod=".cv", out=None
+):
     if y_mat.ndim == 3:
         y_mat = y_mat.squeeze(0)
     idx = scatter_indx.view(-1, 16)
@@ -255,9 +312,29 @@ def launch_reduce_exact_split(y_mat, scatter_indx, *, n_split=14, num_warps=1, c
     assert N % n_split == 0
     if out is None:
         out = torch.empty((num_groups, N), dtype=y_mat.dtype, device=y_mat.device)
-    reduce_grouped_exact_split_gluon[(num_groups * n_split,)](
-        y_mat, out, idx, y_mat.stride(0), out.stride(0),
-        NCHUNK=N // n_split, N_SPLIT=n_split, K=K, NUM_WARPS=num_warps, CACHE_MOD=cache_mod,
-        num_warps=num_warps,
+    kernel = reduce_grouped_exact_split_gluon
+    argv = (
+        y_mat,
+        out,
+        idx,
+        y_mat.stride(0),
+        out.stride(0),
+        N // n_split,
+        n_split,
+        K,
+        num_warps,
+        cache_mod,
+    )
+    key = None
+    if _ar._LAUNCH_CACHE_ENABLED:
+        # what Triton specializes on; the strides by value
+        key = (kernel, *map(_ar._tensor_spec, argv[:3]), *argv[3:])
+    _ar._launch_attn_res(
+        key,
+        num_groups * n_split,
+        argv,
+        {"num_warps": num_warps},
+        kernel,
+        kernel.arg_names,
     )
     return out
