@@ -39,8 +39,8 @@ class WaveTile:
     Lane ``l`` of MFMA tile (i, j) holds row ``16 i + 4 (l // 16) + r`` in register ``r``
     and column ``8 (l % 16) + j``. Register ``r`` of the eight j tiles is then the lane's 8
     adjacent columns of one row, one 16-byte store, and the 16 lanes of a lane group hold
-    a 128-column row of the tile, one head of the prep. Preshuffled B has N % 16 == 0, so
-    a lane's 8 columns are all inside C or all past it.
+    a 128-column row of the tile, one head of the prep. N % 16 == 0, so a lane's 8 columns
+    are all inside C or all past it.
 
     Every index the epilogue forms into C, the column operand, the tables and the maxima
     starts from these. They are integer expressions rather than FlyDSL layouts because
@@ -145,18 +145,6 @@ class ScaledFp32Source(Int32Source):
         return acc * (row_scale * column_scales)
 
 
-def swiglu_weight_order(n):
-    """Row order of a gate-up weight with ``n`` rows (a multiple of 16), of which rows
-    ``[0, n / 2)`` are the gate and the others the up projection, for ``StoreCRows``'
-    ``swiglu``: each eight rows hold four gate rows, then the same four of up."""
-    import torch
-
-    if n % 16:
-        raise ValueError(f"swiglu needs rows in multiples of 16, got {n}")
-    four = torch.arange(n // 2).view(-1, 4)
-    return torch.cat((four, four + n // 2), 1).view(-1)
-
-
 class Fp32Source:
     """FP32 accumulators that a block-scaled MFMA has already scaled: the epilogue applies
     no scales, and the column operand starts with the bias, or the prep's vectors.
@@ -215,8 +203,9 @@ class StoreCRows:
     the stored output. A prep and ``amax`` need N % 128 == 0. ``planar_cols`` stores C
     planar, ``[N // planar_cols, M, planar_cols]``.
 
-    ``swiglu``: ``silu(gate) * up`` of a gate-up GEMM whose columns come in
-    ``swiglu_weight_order``, stored as BF16 ``[M, N / 2]``; no other option goes with it.
+    ``swiglu``: ``silu(gate) * up`` of a gate-up GEMM, stored as BF16 ``[M, N / 2]``. Each
+    eight columns of the accumulators are four of the gate, then the same four of up; the
+    column scales are the gate's N / 2, then up's. No other option goes with it.
 
     ``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
     ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as the
@@ -357,6 +346,8 @@ class StoreCRows:
             for half in range(VECTOR_LOADS):
 
                 def element(k=k, half=half):
+                    if self.swiglu:
+                        return tile.column() // 2 + half * (self.c_cols // 2)
                     column = tile.column(half)
                     if k == 0:
                         return column

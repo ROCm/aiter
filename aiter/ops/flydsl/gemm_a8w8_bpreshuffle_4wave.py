@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Runtime wrapper for the gfx950 4-wave signed-INT8 and FP8 (E4M3) bpreshuffle GEMM."""
+"""Runtime wrappers for the gfx950 4-wave signed-INT8 and FP8 (E4M3) GEMM: on a
+preshuffled weight by kernel name, and on a row-major one (``gemm_a8w8_4wave``)."""
 
 from __future__ import annotations
 
@@ -151,6 +152,7 @@ def compile_4wave_gemm(
     num_xcds: int | None = None,
     bias: bool = False,
     fp8: bool = False,
+    plain_b: bool = False,
     swiglu: bool = False,
 ):
     """The current device's 4-wave launcher of the op path (``compile_int8_gemm_4w``,
@@ -158,7 +160,7 @@ def compile_4wave_gemm(
 
     With ``bias`` the epilogue adds a per-column FP32 bias before the BF16 rounding, and
     the launcher's column operand holds the N column scales followed by the N biases.
-    ``fp8`` and ``swiglu``: as in ``compile_int8_gemm_4w``.
+    ``fp8``, ``plain_b`` and ``swiglu``: as in ``compile_int8_gemm_4w``.
     """
     if num_xcds is None:
         num_xcds = get_cdna4_num_xcds() if int(xcd_swizzle) > 0 else 8
@@ -170,6 +172,7 @@ def compile_4wave_gemm(
         int(num_xcds),
         bool(bias),
         bool(fp8),
+        bool(plain_b),
         bool(swiglu),
     )
 
@@ -184,6 +187,7 @@ def _compile_4wave_gemm(
     num_xcds,
     bias,
     fp8=False,
+    plain_b=False,
     swiglu=False,
 ):
     """The launcher for ``device``, the current one. The device keeps one launcher
@@ -196,6 +200,7 @@ def _compile_4wave_gemm(
         num_xcds=num_xcds,
         bias=bias,
         fp8=fp8,
+        plain_b=plain_b,
         swiglu=swiglu,
     )
 
@@ -301,7 +306,7 @@ def _validate_runtime(
             f"[FlyDSL 4wave] all tensors must share one device, got {devices}"
         )
     if not XQ.is_contiguous() or not WQ.is_contiguous():
-        raise ValueError("[FlyDSL 4wave] A and preshuffled B must be contiguous")
+        raise ValueError("[FlyDSL 4wave] A and B must be contiguous")
     M, K = XQ.shape
     N, weight_k = WQ.shape
     if weight_k != K:
@@ -409,32 +414,34 @@ def run_gemm_a8w8_bpreshuffle_4wave(
     return Out
 
 
-@replayed_entry(
-    "gemm_a8w8_4wave_swiglu", tokens=("XQ", "x_scale", "Out"), **GEMM_REPLAY
-)
-def gemm_a8w8_4wave_swiglu(
+@replayed_entry("gemm_a8w8_4wave", tokens=("XQ", "x_scale", "Out"), **GEMM_REPLAY)
+def gemm_a8w8_4wave(
     XQ: Tensor,
     WQ: Tensor,
     x_scale: Tensor,
     w_scale: Tensor,
     Out: Tensor | None = None,
+    *,
+    swiglu: bool = False,
 ) -> Tensor:
-    """``silu(gate) * up`` of a gate-up GEMM in its epilogue: BF16 ``[M, N / 2]``.
+    """BF16 ``[M, N]``: ``XQ`` ``[M, K]`` times a row-major weight ``WQ`` ``[N, K]``, both
+    INT8 or both FP8 (E4M3), with FP32 scales ``x_scale`` ``[M]`` and ``w_scale`` ``[N]``.
 
-    ``XQ`` ``[M, K]`` INT8 or FP8 with FP32 row scales ``x_scale`` ``[M]``. ``WQ`` ``[N, K]``,
-    of the same dtype, and its FP32 scales ``w_scale`` ``[N]`` come in
-    ``swiglu_weight_order`` (``kernels.qk_prep_epilogue``), the weight then in
-    ``shuffle_weight``'s (16, 16) layout. N is a multiple of 16, K one of 128 and at least
-    256. The kernel is persistent where the grid of 256x256 blocks exceeds the CUs and
-    K / 128 is even. gfx950 only.
+    ``swiglu``: the first N / 2 rows of ``WQ`` are the gate, the others up, and the epilogue
+    stores ``silu(gate) * up``, ``[M, N / 2]``.
+
+    N is a multiple of 16, K one of 128 and at least 256. The kernel is persistent where the
+    grid of 256x256 blocks exceeds the CUs and K / 128 is even. gfx950 only.
     """
-    N = WQ.shape[0]
+    columns = WQ.shape[0] // 2 if swiglu else WQ.shape[0]
     if Out is None:
-        shape = (XQ.shape[0], N // 2)
+        shape = (XQ.shape[0], columns)
         Out = torch.empty(shape, dtype=torch.bfloat16, device=XQ.device)
-    M, N, K = _validate_runtime(XQ, WQ, x_scale, w_scale, Out, out_cols=N // 2)
+    M, N, K = _validate_runtime(XQ, WQ, x_scale, w_scale, Out, out_cols=columns)
     if M == 0:
         return Out
+    x_scale = _as_scale(x_scale, M, "x_scale")
+    w_scale = _as_scale(w_scale, N, "w_scale")
     _lazy_import()
     with torch.cuda.device(XQ.device):
         cus, tiles = int(get_cu_num()), -(-M // BLOCK_M) * -(-N // BLOCK_N)
@@ -442,15 +449,16 @@ def gemm_a8w8_4wave_swiglu(
             K=K,
             num_cu=cus if tiles > cus and (K // BLOCK_K) % 2 == 0 else 0,
             fp8=XQ.dtype == _FP8,
-            swiglu=True,
+            plain_b=True,
+            swiglu=swiglu,
         )
         _run_compiled(
             executable,
             XQ.view(torch.int8).view(-1),
             WQ.view(torch.int8).view(-1),
             Out.view(-1),
-            _as_scale(x_scale, M, "x_scale"),
-            _as_scale(w_scale, N, "w_scale"),
+            x_scale,
+            w_scale,
             M,
             N,
             _fx.Stream(torch.cuda.current_stream()),
@@ -466,7 +474,7 @@ __all__ = [
     "check_bias",
     "compile_4wave_gemm",
     "default_4wave_kernel_name",
-    "gemm_a8w8_4wave_swiglu",
+    "gemm_a8w8_4wave",
     "is_4wave_kernel_name",
     "make_4wave_kernel_name",
     "parse_4wave_kernel_name",

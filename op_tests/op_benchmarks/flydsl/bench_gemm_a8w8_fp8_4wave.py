@@ -13,7 +13,7 @@ import torch
 import aiter
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
-    gemm_a8w8_4wave_swiglu,
+    gemm_a8w8_4wave,
     make_4wave_kernel_name,
 )
 from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_8wave import flydsl_8wave_gemm_a8
@@ -22,8 +22,8 @@ from aiter.test_common import run_perftest
 
 
 def arms(m, n, k):
-    """Launches of each kernel. The weight's layout has no effect on the time, so SwiGLU
-    takes it as it is."""
+    """Launches of each kernel on one random weight. The kernels for a preshuffled one take
+    it as it is too: its values do not change the time."""
     fp8 = torch.float8_e4m3fn
     x, w = (torch.randn(r, k, device="cuda").mul(64).to(fp8) for r in (m, n))
     xs = torch.full((m, 1), 1e-2, device="cuda")
@@ -44,7 +44,10 @@ def arms(m, n, k):
         "4 waves": lambda: four(0),
         "4 waves, persistent": lambda: four(get_cu_num()),
         "4 waves, persistent, then silu_and_mul": then_silu_and_mul,
-        "4 waves, SwiGLU": lambda: gemm_a8w8_4wave_swiglu(x, w, xs, ws, half),
+        "4 waves, row-major weight": lambda: gemm_a8w8_4wave(x, w, xs, ws, out),
+        "4 waves, row-major weight, SwiGLU": lambda: gemm_a8w8_4wave(
+            x, w, xs, ws, half, swiglu=True
+        ),
     }
 
 

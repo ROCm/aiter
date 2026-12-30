@@ -15,13 +15,14 @@ LDS holds both operands in 16-row blocks per K128 tile. A is stored
 [row][k16 chunk] with an XOR swizzle on the chunk, so its global loads cover
 whole 128-byte rows. B keeps its ``shuffle_weight(layout=(16, 16))`` block
 layout [k16 chunk][row][16 B], so its global loads are contiguous, with the
-blocks padded to 2064 bytes. B tile ``j`` of a wave takes rows ``8 * k + j``,
-so each lane ends up with eight adjacent output columns and the epilogue
-writes whole 256-byte rows, as hipBLASLt does.
+blocks padded to 2064 bytes. A row-major B (``plain_b``) is stored as A is,
+with a swizzle of its own and blocks padded to 2112 bytes. B tile ``j`` of a
+wave takes rows ``8 * k + j``, so each lane ends up with eight adjacent output
+columns and the epilogue writes whole 256-byte rows, as hipBLASLt does.
 
 gfx950 serves a ds_read_b128 in four phases of 16 lanes: lane groups
-``l // 4`` in {0, 3, 5, 6} and {1, 2, 4, 7} of each 32-lane half. Both
-layouts give each phase 16 distinct 16-byte bank groups.
+``l // 4`` in {0, 3, 5, 6} and {1, 2, 4, 7} of each 32-lane half. All
+three layouts give each phase 16 distinct 16-byte bank groups.
 """
 
 import flydsl.compiler as flyc
@@ -75,8 +76,11 @@ K_GROUPS = 4  # lane groups along K within one operand
 ROW_BLOCKS = BLOCK_M // 16  # 16-row blocks per region
 A_BLOCK_STRIDE = 16 * BLOCK_K
 B_BLOCK_STRIDE = A_BLOCK_STRIDE + 16  # shifts block b by b bank groups
+# A plain B's phase reads rows j and j + 8 of eight blocks. Block b is shifted by 4 b bank
+# groups: blocks b and b + 4 share banks, and there the phase reads chunks c and c ^ 1.
+# Row j + 8 would share row j's banks: _b_chunk_swizzle moves it two chunks away.
+B_PLAIN_BLOCK_STRIDE = A_BLOCK_STRIDE + 64
 A_REGION_BYTES = ROW_BLOCKS * A_BLOCK_STRIDE
-B_REGION_BYTES = ROW_BLOCKS * B_BLOCK_STRIDE
 LOADS_PER_REGION = BLOCK_M * BLOCK_K // (N_WAVES * 1024)
 
 
@@ -90,6 +94,11 @@ def _a_chunk_swizzle(row):
     """
     quad = row // 4
     return ((1 ^ (quad % 2) ^ (quad // 2)) << 2) | ((quad // 2) << 1) | ((row % 4) // 2)
+
+
+def _b_chunk_swizzle(row):
+    """XOR key for row ``row`` (0-15) of a plain B row block (``B_PLAIN_BLOCK_STRIDE``)."""
+    return row // 8 * 2
 
 
 def _a_lds_read_base(lane_id, wave_m, kk):
@@ -114,23 +123,49 @@ def _b_lds_read_base(lane_id, wave_n, kk):
     )
 
 
-def _lane_offset(lane_id, wave_id, K, preshuffled, block_row0, n_rows, step):
+def _b_plain_lds_read_base(lane_id, wave_n, kk):
+    """LDS byte offset for tile zero of a plain B; tile ``j`` adds ``j*BLOCK_K``. With ``kk``
+    outside the XOR, which leaves its bit alone, one VGPR serves both ``kk``."""
+    row = lane_id % 2 * 8
+    k_group = lane_id // 16
+    return (
+        (wave_n * (WAVE_ROWS // 16) + lane_id % 16 // 2) * B_PLAIN_BLOCK_STRIDE
+        + row * BLOCK_K
+        + (k_group ^ _b_chunk_swizzle(row)) * 16
+        + kk * K_GROUPS * 16
+    )
+
+
+def _lane_offset(
+    lane_id,
+    wave_id,
+    K,
+    preshuffled,
+    block_row0,
+    n_rows,
+    step,
+    chunk_swizzle,
+    gate_up,
+):
     """Per-lane global offset for LDS-DMA step ``step`` of one region.
 
     Step ``s`` of wave ``w`` fills half ``s % 2`` (1 KB) of row block
-    ``4 * w + s // 2``: rows ``(s % 2) * 8`` onwards for A, k16 chunks
-    ``(s % 2) * 4`` onwards for B. A stores row ``r`` as eight 16-byte chunks
-    with chunk ``c`` at slot ``c ^ _a_chunk_swizzle(r)``, so every 8 lanes
-    load one 128-byte row.
+    ``4 * w + s // 2``: rows ``(s % 2) * 8`` onwards for A and a plain B, k16
+    chunks ``(s % 2) * 4`` onwards for a preshuffled B. A row-major operand
+    stores row ``r`` as eight 16-byte chunks with chunk ``c`` at slot
+    ``c ^ chunk_swizzle(r)``, so every 8 lanes load one 128-byte row.
 
     The offset is from the operand base, for the block starting at row
     ``block_row0``. Nothing bounds a global load, so rows at or past
-    ``n_rows`` (whole 16-row strips for B) read the last valid one instead;
-    they only reach C rows and columns that are not stored.
+    ``n_rows`` (whole 16-row strips for a preshuffled B) read the last valid
+    one instead; they only reach C rows and columns that are not stored.
+
+    ``gate_up``: the region's rows are the SwiGLU GEMM's columns, each eight of
+    them four rows of the weight's first half, then the same four of its second.
 
     There is no stable layout object shared with the LDS read path because the
     LDS destination is implicit in M0 plus the instruction's signed immediate.
-    The named strides and ``_a_chunk_swizzle`` are therefore the shared layout
+    The named strides and the swizzles are therefore the shared layout
     contract used by this address calculation and the read-base helpers above.
     """
     row_block = wave_id * (LOADS_PER_REGION // 2) + step // 2
@@ -139,9 +174,11 @@ def _lane_offset(lane_id, wave_id, K, preshuffled, block_row0, n_rows, step):
         strip = (strip < n_rows // 16).select(strip, n_rows // 16 - 1)
         return strip * (16 * K) + (step % 2) * 1024 + lane_id * 16
     row = (step % 2) * 8 + lane_id // 8
-    chunk = (lane_id % 8) ^ _a_chunk_swizzle(row)
+    chunk = (lane_id % 8) ^ chunk_swizzle(row)
     g_row = block_row0 + row_block * 16 + row
     g_row = (g_row < n_rows).select(g_row, n_rows - 1)
+    if const_expr(gate_up):
+        g_row = g_row // 8 * 4 + g_row % 4 + g_row // 4 % 2 * (n_rows // 2)
     return g_row * K + chunk * 16
 
 
@@ -283,6 +320,7 @@ def compile_int8_gemm_4w(
     num_cu: int = 0,
     num_xcds: int | None = None,
     fp8: bool = False,
+    plain_b: bool = False,
     swiglu: bool = False,
     bias: bool = False,
     prep: PrepSpec | None = None,
@@ -299,9 +337,11 @@ def compile_int8_gemm_4w(
     ``fp8`` takes FP8 (E4M3) operands in the same layouts, with the same row and column
     scales, in place of INT8.
 
-    ``swiglu`` (one plain projection) applies ``silu(gate) * up`` of a gate-up weight in the
-    epilogue and stores BF16 ``[M, N / 2]``. The weight's rows and the column scales come in
-    ``swiglu_weight_order``.
+    ``plain_b`` takes a row-major ``[N, K]`` weight in place of ``shuffle_weight``'s layout.
+
+    ``swiglu`` (with ``plain_b``, one projection) stores BF16 ``silu(gate) * up``,
+    ``[M, N / 2]``: the weight's first N / 2 rows, and the first N / 2 column scales, are the
+    gate's, the others up's.
 
     ``bias`` adds a per-column FP32 bias in the epilogue. The column operand then holds
     the N column scales followed by the N biases.
@@ -346,8 +386,10 @@ def compile_int8_gemm_4w(
         raise ValueError("bias=True conflicts with a PrepSpec without bias")
     if prep is not None and amax:
         raise ValueError("amax is for an output without a prep, which writes its own")
+    if swiglu and not plain_b:
+        raise ValueError("swiglu needs a row-major weight: plain_b=True")
     if swiglu and (prep is not None or bias or amax or roles > 1):
-        raise ValueError("swiglu is for one plain projection")
+        raise ValueError("swiglu is for one projection without bias, prep or amax")
     if prep is not None:
         bias = prep.bias
     if num_xcds is None:
@@ -368,7 +410,14 @@ def compile_int8_gemm_4w(
         col_amax_offset=col_amax_offset,
     )
     K_ITERS = K // BLOCK_K
-    B_K_STEP = 16 * BLOCK_K  # bytes per K128 tile inside a preshuffled 16-row strip
+    if plain_b:
+        b_read_base, B_STRIDE = _b_plain_lds_read_base, B_PLAIN_BLOCK_STRIDE
+        B_TILE_STEP = BLOCK_K
+        B_K_STEP = BLOCK_K  # bytes per K128 tile inside a row
+    else:
+        b_read_base, B_STRIDE = _b_lds_read_base, B_BLOCK_STRIDE
+        B_TILE_STEP = 16
+        B_K_STEP = 16 * BLOCK_K  # bytes per K128 tile inside a 16-row strip
     HALF = WAVE_TILES // 2
     persistent = num_cu > 0
     if roles > 1:
@@ -439,6 +488,7 @@ def compile_int8_gemm_4w(
         make_4wave_kernel_name(
             K=K, xcd_swizzle=xcd_swizzle, num_cu=num_cu, num_xcds=num_xcds, fp8=fp8
         )
+        + ("_plainb" if plain_b else "")
         + ("_swiglu" if swiglu else "")
         + ("_bias" if bias else "")
         + ("_prep" + prep.suffix if prep is not None else "")
@@ -454,9 +504,9 @@ def compile_int8_gemm_4w(
     @fx.struct
     class SharedStorage:
         A_lds_0: fx.Array[fx.Int8, A_REGION_BYTES, 16]
-        B_lds_0: fx.Array[fx.Int8, B_REGION_BYTES, 16]
+        B_lds_0: fx.Array[fx.Int8, ROW_BLOCKS * B_STRIDE, 16]
         A_lds_1: fx.Array[fx.Int8, A_REGION_BYTES, 16]
-        B_lds_1: fx.Array[fx.Int8, B_REGION_BYTES, 16]
+        B_lds_1: fx.Array[fx.Int8, ROW_BLOCKS * B_STRIDE, 16]
 
     @flyc.kernel(name=_kname, known_block_size=[N_WAVES * 64, 1, 1])
     def kernel_gemm(
@@ -514,7 +564,7 @@ def compile_int8_gemm_4w(
             return split_row_major_2d(block, n_blocks)
 
         a_g2s = G2SGlobal(A, wave_id, A_BLOCK_STRIDE, a_lds)
-        b_g2s = G2SGlobal(B_T, wave_id, B_BLOCK_STRIDE, b_lds)
+        b_g2s = G2SGlobal(B_T, wave_id, B_STRIDE, b_lds)
         s2r = S2RLoader(wave_m, WAVE_TILES)
 
         def voffset_ops():
@@ -524,19 +574,27 @@ def compile_int8_gemm_4w(
             explicitly when each operation runs.
             """
 
-            def op(g2s, preshuffled, step):
+            def op(g2s, is_b, step):
                 def emit(coords):
                     row0, n_rows = (
                         (coords[1] * BLOCK_N, c_n)
-                        if preshuffled
+                        if is_b
                         else (coords[0] * BLOCK_M, c_m)
                     )
                     lane_offset = _lane_offset(
-                        lane_id, wave_id, K, preshuffled, row0, n_rows, step
+                        lane_id,
+                        wave_id,
+                        K,
+                        is_b and not plain_b,
+                        row0,
+                        n_rows,
+                        step,
+                        _b_chunk_swizzle if is_b else _a_chunk_swizzle,
+                        gate_up=is_b and swiglu,
                     )
                     return g2s.voffset(step, lane_offset)
 
-                return ("voffset", int(preshuffled), emit)
+                return ("voffset", int(is_b), emit)
 
             return [op(a_g2s, False, s) for s in range(LOADS_PER_REGION)] + [
                 op(b_g2s, True, s) for s in range(LOADS_PER_REGION)
@@ -544,12 +602,12 @@ def compile_int8_gemm_4w(
 
         # Operand (tile, kk): lane l reads k16 chunk kk * K_GROUPS + l // 16 of
         # A row l % 16 of the tile, or of B row 8 * (l % 16) + tile of the wave.
-        # It sits at base[kk] + tile * A_BLOCK_STRIDE (A) or + tile * 16 (B).
+        # It sits at base[kk] + tile * A_BLOCK_STRIDE (A) or + tile * B_TILE_STEP (B).
         a_lane_base = [
             _a_lds_read_base(lane_id, wave_m, kk) for kk in range_constexpr(K_STEPS)
         ]
         b_lane_base = [
-            _b_lds_read_base(lane_id, wave_n, kk) for kk in range_constexpr(K_STEPS)
+            b_read_base(lane_id, wave_n, kk) for kk in range_constexpr(K_STEPS)
         ]
 
         # K tile t lives in LDS buffer t % 2; ``buf`` is that parity, static
@@ -573,7 +631,7 @@ def compile_int8_gemm_4w(
 
         def b_read(buf, j, kk):
             def emit():
-                return s2r.load_one(b_lds[buf], b_lane_base[kk] + j * 16)
+                return s2r.load_one(b_lds[buf], b_lane_base[kk] + j * B_TILE_STEP)
 
             return ("b", j, kk, emit)
 

@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The FP8 mode of the 4-wave a8w8 GEMM (``compile_int8_gemm_4w(fp8=True)``) and its SwiGLU
-epilogue, against FP64 references; gfx950 only."""
+"""The FP8 mode of the 4-wave a8w8 GEMM (``compile_int8_gemm_4w(fp8=True)``), and
+``gemm_a8w8_4wave``, FP8 and INT8 on a row-major weight with an optional SwiGLU epilogue,
+against FP64 references; gfx950 only."""
 
 import pytest
 import torch
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
-    gemm_a8w8_4wave_swiglu,
+    compile_4wave_gemm,
+    gemm_a8w8_4wave,
     make_4wave_kernel_name,
     parse_4wave_kernel_name,
     validate_4wave_config,
@@ -29,22 +31,24 @@ def _is_gfx950():
 needs_gfx950 = pytest.mark.skipif(not _is_gfx950(), reason="gfx950 only")
 
 
-def _quantize(t):
-    """FP8 values and their FP32 scale a row."""
-    scale = t.abs().amax(1, keepdim=True).clamp_min(1e-30) / 448
-    return (t / scale).to(FP8), scale
+def _quantize(t, dtype):
+    """FP8 or INT8 values and their FP32 scale a row."""
+    scale = t.abs().amax(1, keepdim=True).clamp_min(1e-30)
+    scale = scale / (448 if dtype == FP8 else 127)
+    t = t / scale
+    return (t if dtype == FP8 else t.round()).to(dtype), scale
 
 
-def _operands(m, n, k, seed=0):
+def _operands(m, n, k, dtype=FP8, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    x, xs = _quantize(torch.randn(m, k, device="cuda", generator=g))
-    w, ws = _quantize(torch.randn(n, k, device="cuda", generator=g) * 0.02)
+    x, xs = _quantize(torch.randn(m, k, device="cuda", generator=g), dtype)
+    w, ws = _quantize(torch.randn(n, k, device="cuda", generator=g) * 0.02, dtype)
     return x, xs, w, ws
 
 
-def _name(k, persistent):
+def _name(k, persistent, fp8=True):
     return make_4wave_kernel_name(
-        K=k, num_cu=get_cu_num() if persistent else 0, fp8=True
+        K=k, num_cu=get_cu_num() if persistent else 0, fp8=fp8
     )
 
 
@@ -53,9 +57,9 @@ def _gemm(x, xs, w, ws, name, bias=None):
 
     shape = (x.shape[0], w.shape[0])
     out = torch.full(shape, float("nan"), dtype=BF16, device="cuda")
-    packed = shuffle_weight(w.view(torch.int8), layout=(16, 16)).contiguous().view(FP8)
+    packed = shuffle_weight(w.view(torch.int8), layout=(16, 16)).contiguous()
     return gemm_a8w8_bpreshuffle_flydsl_preset(
-        x, packed, xs, ws.view(1, -1), out, {"kernelName": name}, bias
+        x, packed.view(w.dtype), xs, ws.view(1, -1), out, {"kernelName": name}, bias
     )
 
 
@@ -112,52 +116,71 @@ def test_fp8_gemm_reads_every_operand_row():
     assert set(changed[:, 1].tolist()) == {527}
 
 
+def _swiglu(exact, size):
+    """SwiGLU of the FP64 product, and the size its error is relative to: a factor's error
+    times the other factor, |silu'| <= 1.1. The errors of exp2 and rcp are within the FP32
+    term."""
+    half = exact.shape[1] // 2
+    gate, up = exact[:, :half], exact[:, half:]
+    y = torch.nn.functional.silu(gate) * up
+    return y, 1.1 * size[:, :half] * up.abs() + gate.abs() * size[:, half:] + y.abs()
+
+
 @needs_gfx950
+@pytest.mark.parametrize("swiglu", [False, True])
 @pytest.mark.parametrize("fp8", [True, False])
 @pytest.mark.parametrize(
     "m,n,k",
     [
+        (1, 16, 256),
         (17, 32, 256),
-        (300, 544, 512),
+        (300, 544, 512),  # M and N past a block
         # More blocks than CUs: persistent, but one launch a block at an odd K / 128.
         (4116, 4112, 512),
         (4116, 4112, 384),
         (4116, 18432, 3072),
     ],
 )
-def test_swiglu(m, n, k, fp8):
-    from aiter.ops.flydsl.kernels.qk_prep_epilogue import swiglu_weight_order
-
-    x, xs, w, ws = _operands(m, n, k)
-    if not fp8:
-        g = torch.Generator(device="cuda").manual_seed(1)
-        x, w = (
-            torch.randint(
-                -127, 128, t.shape, dtype=torch.int8, device="cuda", generator=g
-            )
-            for t in (x, w)
-        )
-        xs, ws = torch.full_like(xs, 0.01), torch.full_like(ws, 2e-4)
-    order = swiglu_weight_order(n).to("cuda")
-    packed = shuffle_weight(w.view(torch.int8)[order], layout=(16, 16)).contiguous()
-    out = torch.full((m + 1, n // 2), float("nan"), dtype=BF16, device="cuda")
-    gemm_a8w8_4wave_swiglu(x, packed.view(x.dtype), xs, ws[order], out[:m])
+def test_row_major_weight(m, n, k, fp8, swiglu):
+    x, xs, w, ws = _operands(m, n, k, FP8 if fp8 else torch.int8)
+    shape = (m + 1, n // 2 if swiglu else n)
+    out = torch.full(shape, float("nan"), dtype=BF16, device="cuda")
+    gemm_a8w8_4wave(x, w, xs, ws, out[:m], swiglu=swiglu)
     assert bool(out[m].isnan().all()), "a row past the last one was written"
     # Out left out, and flat scales.
-    again = gemm_a8w8_4wave_swiglu(x, packed.view(x.dtype), xs[:, 0], ws[order][:, 0])
+    again = gemm_a8w8_4wave(x, w, xs[:, 0], ws[:, 0], swiglu=swiglu)
     assert torch.equal(again, out[:m])
-    # FP64 on a part of the large case: the last rows, with the partial M block.
+    # FP64 on a part of the large cases: the last rows, with the partial M block.
     rows = slice(max(0, m - 512), m)
-
-    def want(exact, size):
-        gate, up = exact[:, : n // 2], exact[:, n // 2 :]
-        sg, su = size[:, : n // 2], size[:, n // 2 :]
-        y = torch.nn.functional.silu(gate) * up
-        # The error of a factor times the other, |silu'| <= 1.1; exp2's and rcp's own error
-        # is within the FP32 term.
-        return y, 1.1 * sg * up.abs() + gate.abs() * su + y.abs()
-
+    want = _swiglu if swiglu else None
     _check(out[:m][rows], x[rows], xs[rows], w, ws, want)
+    if not swiglu:
+        # The preshuffled weight's kernel runs the same MFMAs: the same bits.
+        packed = _gemm(x, xs, w, ws, _name(k, False, fp8))
+        assert torch.equal(packed.view(torch.int16), out[:m].view(torch.int16))
+
+
+@needs_gfx950
+def test_row_major_weight_refusals():
+    def refused(match, m=32, n=32, k=256, out=None, swiglu=False, **changed):
+        x, xs, w, ws = _operands(m, n, k)
+        args = {"XQ": x, "WQ": w, "x_scale": xs, "w_scale": ws, **changed}
+        if out is not None:
+            args["Out"] = torch.empty(out, dtype=BF16, device="cuda")
+        with pytest.raises(ValueError, match=match):
+            gemm_a8w8_4wave(**args, swiglu=swiglu)
+
+    refused("N must be a positive multiple of 16", n=24)
+    refused("K must be at least 256 and divisible by 128", k=320)
+    refused("K must be at least 256 and divisible by 128", k=128)
+    int8 = torch.ones(32, 256, dtype=torch.int8, device="cuda")
+    refused("A/B must both be", WQ=int8)
+    refused("K mismatch", WQ=int8[:, :128].contiguous().view(FP8))
+    refused("w_scale must have 32 elements", w_scale=torch.ones(16, device="cuda"))
+    refused(r"Out must be BF16 with shape \(32, 32\)", out=(32, 16))
+    refused(r"Out must be BF16 with shape \(32, 16\)", out=(32, 32), swiglu=True)
+    with pytest.raises(ValueError, match="swiglu needs a row-major weight"):
+        compile_4wave_gemm(K=256, swiglu=True)
 
 
 def test_kernel_names():
