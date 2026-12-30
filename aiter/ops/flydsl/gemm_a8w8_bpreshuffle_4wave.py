@@ -299,9 +299,10 @@ def _validate_runtime(
     WQ: Tensor,
     x_scale: Tensor,
     w_scale: Tensor,
-    Out: Tensor,
-    out_cols: int | None = None,
+    Out: Tensor | None,
+    swiglu: bool = False,
 ) -> tuple[int, int, int]:
+    """M, N and K of operands the kernel can run; ``Out`` is None before it is allocated."""
     if get_gfx_runtime() != "gfx950":
         raise NotImplementedError("[FlyDSL 4wave] kernel is supported only on gfx950")
     if XQ.ndim != 2 or WQ.ndim != 2:
@@ -314,9 +315,10 @@ def _validate_runtime(
             "[FlyDSL 4wave] A/B must both be torch.int8 or both torch.float8_e4m3fn, got "
             f"{XQ.dtype} and {WQ.dtype}"
         )
-    if not XQ.is_cuda or not WQ.is_cuda or not Out.is_cuda:
-        raise ValueError("[FlyDSL 4wave] A/B/Out must be GPU tensors")
-    devices = {XQ.device, WQ.device, x_scale.device, w_scale.device, Out.device}
+    operands = [XQ, WQ, x_scale, w_scale] + ([] if Out is None else [Out])
+    if not all(t.is_cuda for t in operands):
+        raise ValueError("[FlyDSL 4wave] A/B, the scales and Out must be GPU tensors")
+    devices = {t.device for t in operands}
     if len(devices) != 1:
         raise ValueError(
             f"[FlyDSL 4wave] all tensors must share one device, got {devices}"
@@ -336,12 +338,13 @@ def _validate_runtime(
         num_xcds=get_cdna4_num_xcds(),
         fp8=XQ.dtype == _FP8,
     )
-    if Out.dtype != torch.bfloat16 or tuple(Out.shape) != (M, out_cols or N):
+    shape = (M, N // 2 if swiglu else N)
+    if Out is not None and (Out.dtype != torch.bfloat16 or tuple(Out.shape) != shape):
         raise ValueError(
-            f"[FlyDSL 4wave] Out must be BF16 with shape {(M, out_cols or N)}, got "
+            f"[FlyDSL 4wave] Out must be BF16 with shape {shape}, got "
             f"{Out.dtype} {tuple(Out.shape)}"
         )
-    if not Out.is_contiguous():
+    if Out is not None and not Out.is_contiguous():
         raise ValueError("[FlyDSL 4wave] Out must be contiguous")
     if M * N * 2 >= _I32_MAX or M * K >= _I32_MAX or N * K >= _I32_MAX:
         raise ValueError(f"[FlyDSL 4wave] M={M}, N={N}, K={K} exceeds 32-bit indexing")
@@ -452,15 +455,14 @@ def gemm_a8w8_4wave(
     N is a multiple of 16, K one of 128 and at least 256. The kernel is persistent where the
     grid of 256x256 blocks exceeds the CUs and K / 128 is even. gfx950 only.
     """
-    columns = WQ.shape[0] // 2 if swiglu else WQ.shape[0]
-    if Out is None:
-        shape = (XQ.shape[0], columns)
-        Out = torch.empty(shape, dtype=torch.bfloat16, device=XQ.device)
-    M, N, K = _validate_runtime(XQ, WQ, x_scale, w_scale, Out, out_cols=columns)
-    if M == 0:
-        return Out
+    M, N, K = _validate_runtime(XQ, WQ, x_scale, w_scale, Out, swiglu)
     x_scale = _as_scale(x_scale, M, "x_scale")
     w_scale = _as_scale(w_scale, N, "w_scale")
+    if Out is None:
+        shape = (M, N // 2 if swiglu else N)
+        Out = torch.empty(shape, dtype=torch.bfloat16, device=XQ.device)
+    if M == 0:
+        return Out
     _lazy_import()
     with torch.cuda.device(XQ.device):
         cus, tiles = int(get_cu_num()), -(-M // BLOCK_M) * -(-N // BLOCK_N)

@@ -12,7 +12,11 @@ import sys
 import pytest
 import torch
 
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_cdna4_num_xcds,
+    get_cu_num,
+    get_gfx_runtime,
+)
 from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
     compile_4wave_gemm,
     gemm_a8w8_4wave,
@@ -52,7 +56,10 @@ def _operands(m, n, k, dtype=FP8, seed=0):
 
 def _name(k, persistent, fp8=True):
     return make_4wave_kernel_name(
-        K=k, num_cu=get_cu_num() if persistent else 0, fp8=fp8
+        K=k,
+        num_cu=get_cu_num() if persistent else 0,
+        num_xcds=get_cdna4_num_xcds(),
+        fp8=fp8,
     )
 
 
@@ -183,6 +190,11 @@ def test_row_major_weight_refusals():
     refused("w_scale must have 32 elements", w_scale=torch.ones(16, device="cuda"))
     refused(r"Out must be BF16 with shape \(32, 32\)", out=(32, 16))
     refused(r"Out must be BF16 with shape \(32, 16\)", out=(32, 32), swiglu=True)
+    # 2 TiB of output: refused before it is allocated.
+    big = torch.empty(2**20, 256, dtype=FP8, device="cuda")
+    scale = torch.ones(2**20, device="cuda")
+    changed = {"XQ": big, "WQ": big, "x_scale": scale, "w_scale": scale}
+    refused("exceeds 32-bit indexing", **changed)
     with pytest.raises(ValueError, match="swiglu needs a row-major weight"):
         compile_4wave_gemm(K=256, swiglu=True)
 
@@ -204,14 +216,17 @@ def test_kernel_names():
 
 _LAUNCH = """
 import sys, torch
+from aiter.jit.utils.chip_info import get_cdna4_num_xcds
 from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import gemm_a8w8_4wave, make_4wave_kernel_name
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_bpreshuffle_flydsl_preset
 x = torch.ones(16, 256, device="cuda").to(torch.float8_e4m3fn)  # its preshuffled form, too
 s = torch.ones(16, device="cuda")
 assert (gemm_a8w8_4wave(x, x, s, s) == 256).all()
 out = torch.empty(16, 16, dtype=torch.bfloat16, device="cuda")
-config = {"kernelName": make_4wave_kernel_name(K=256, num_cu=0, fp8=True)}
-gemm_a8w8_bpreshuffle_flydsl_preset(x, x, s.view(-1, 1), s.view(1, -1), out, config)
+name = make_4wave_kernel_name(K=256, num_xcds=get_cdna4_num_xcds(), fp8=True)
+gemm_a8w8_bpreshuffle_flydsl_preset(
+    x, x, s.view(-1, 1), s.view(1, -1), out, {"kernelName": name}
+)
 assert (out == 256).all()
 assert "aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave" not in sys.modules
 """
@@ -235,7 +250,7 @@ def test_launches_from_the_aot_cache_do_not_import_the_kernel():
 def test_dtype_must_match_the_kernel_name():
     x, xs, w, ws = _operands(16, 16, 256)
     with pytest.raises(ValueError):
-        _gemm(x, xs, w, ws, make_4wave_kernel_name(K=256))
+        _gemm(x, xs, w, ws, _name(256, False, fp8=False))
 
 
 if __name__ == "__main__":

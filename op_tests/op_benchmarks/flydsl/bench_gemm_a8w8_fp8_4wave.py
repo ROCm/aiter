@@ -11,7 +11,11 @@ import argparse
 import torch
 
 import aiter
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_cdna4_num_xcds,
+    get_cu_num,
+    get_gfx_runtime,
+)
 from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
     gemm_a8w8_4wave,
     make_4wave_kernel_name,
@@ -32,18 +36,25 @@ def arms(m, n, k):
     half = torch.empty((m, n // 2), dtype=torch.bfloat16, device="cuda")
 
     def four(num_cu):
-        config = {"kernelName": make_4wave_kernel_name(K=k, num_cu=num_cu, fp8=True)}
+        name = make_4wave_kernel_name(
+            K=k, num_cu=num_cu, num_xcds=get_cdna4_num_xcds(), fp8=True
+        )
+        config = {"kernelName": name}
         return gemm_a8w8_bpreshuffle_flydsl_preset(x, w, xs, ws, out, config)
 
+    # A persistent kernel needs an even number of K128 tiles.
+    num_cu = get_cu_num() if k // 128 % 2 == 0 else 0
+    best = "4 waves, persistent" if num_cu else "4 waves"
+
     def then_silu_and_mul():
-        four(get_cu_num())
+        four(num_cu)
         aiter.silu_and_mul(half, out)
 
     return {
         "8 waves": lambda: flydsl_8wave_gemm_a8(x, w, xs, ws, out, 256, 256),
         "4 waves": lambda: four(0),
-        "4 waves, persistent": lambda: four(get_cu_num()),
-        "4 waves, persistent, then silu_and_mul": then_silu_and_mul,
+        best: lambda: four(num_cu),
+        f"{best}, then silu_and_mul": then_silu_and_mul,
         "4 waves, row-major weight": lambda: gemm_a8w8_4wave(x, w, xs, ws, out),
         "4 waves, row-major weight, SwiGLU": lambda: gemm_a8w8_4wave(
             x, w, xs, ws, half, swiglu=True
