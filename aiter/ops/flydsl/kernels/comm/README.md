@@ -599,6 +599,50 @@ These variables are not new, but they change where the FlyDSL kernels run.
 If the `AITER_CUSTOM_AR_*` window and the one-shot window do not overlap,
 `CustomAllreduce` does not build the plain one-shot.
 
+## gfx1250 peer all-gather
+
+The sibling kernel `../peer_gather.py` supplies classic staging for TP2/TP4
+and packet gathers for TP4 with an 8 MiB Lamport RMS cap. Classic staging
+preserves every input bit. Packet gathers keep the native `0xffff -> 0x7fff`
+codec for fp16/bf16; other dtypes use classic staging. The packet path accepts
+dim 0 or last-axis width 32320. Both paths stage unaligned inputs; packet
+gathers also stage any input overlapping the supplied output, including in
+CUDA graph capture. The caller's output buffer is preserved.
+
+With no override, FlyDSL is selected only for the retained TP4/BF16 2-D
+last-axis shape `(64, 32320)` at the 8 MiB cap. The 128-row production entry
+regressed in the review matrix and retains native dispatch. Oversized last-axis
+gathers in the experimental range are split into chunks, each within the cap; a row must fit
+the cap and consist of whole 16-byte packs.
+
+| Temporary control | Default and limits | Removal condition |
+|---|---|---|
+| `AITER_FLYDSL_PEER_GATHER` | Unset selects the matrix above. `1/true/yes` enable TP2/TP4 classic staging, TP4 packets at the 8 MiB cap and oversized last-axis chunking. `0` disables FlyDSL. Read at communicator initialization; use the same setting on every rank. | Remove after the bounded range has full correctness, graph, same-GPU performance and downstream CI coverage. Extend automatic selection only for retained configurations. |
+| `AITER_CAR_POOL_BYTES` | Input-pool resource override in bytes, default 1 GiB. Unset/empty keep the default; invalid/negative values warn and keep it. Zero is accepted. Existing architecture caps and per-op cutoffs still apply; gfx9's meta/tmp cost is approximately three times the requested pool. | Remove when the production caller sizes its pool through the existing `AITER_CUSTOM_*_MAX_SIZE` mechanism and the large gather workloads are covered. |
+
+Classic gather storage adds the Lamport RMS cap plus 128 bytes, rounded to
+2 MiB. TP4 at the 8 MiB cap allocates two isolated packet regions before that
+staging area. Each region is `12 * cap + cap / (16 * 32) * 4` bytes rounded to
+2 MiB (98 MiB); total extra gather storage is 206 MiB per rank. Native AR/RMSNorm
+and each gather protocol use separate generation counters. The initialization
+log reports native bytes, gather bytes and their total.
+
+Both modified multi-GPU tests default their workers to the experimental path,
+retain explicit `AITER_FLYDSL_PEER_GATHER=0` for native comparisons, and assert
+that requested classic/packet state exists. The benchmark identifies native,
+FlyDSL classic and FlyDSL packet kernels separately.
+
+```bash
+AITER_FLYDSL_PEER_GATHER=1 AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE=8388608 \
+    python3 op_tests/multigpu_tests/test_ag_lamport.py --full
+AITER_FLYDSL_PEER_GATHER=1 AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE=8388608 \
+    python3 op_tests/multigpu_tests/gfx1250_poc/test_gfx1250_allgather.py --full
+```
+
+These commands require four gfx1250 GPUs to cover both TP2 and TP4. A test of
+small shapes does not establish performance for `(512, 32320)` or
+`(16384, 32320)`; those oversized workloads need their own timing results.
+
 ## Tests and benchmarks
 
 Two multi-GPU tests check and time the kernels. The `--scenario` option selects

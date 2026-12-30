@@ -5,13 +5,15 @@
 custom_all_gather, which tensor_model_parallel_all_gather(use_custom=True) and
 CudaCommunicator.all_gather (ATOM's dcp_all_gather) both reach, takes the
 Lamport kernel for a gather along dim 0 or the last dim, of whole 16B packs a
-row, up to the Lamport size cap (AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE); see
+row, up to the Lamport size cap (AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE). The
+FlyDSL path also chunks oversized last-axis gathers whose rows fit the cap; see
 CustomAllreduce.should_lamport_ag. Timing, and the kernel each case runs:
 op_tests/multigpu_tests/gfx1250_poc/test_gfx1250_allgather.py.
 
 Every gather is compared bit for bit with the concatenated inputs, except that
-on the Lamport kernel a 0xffff half-word of an fp16/bf16 input comes out 0x7fff
-(both NaN). The inputs hold the bits that collide with the inbox sentinels: an
+native and FlyDSL packet gathers map a 0xffff fp16/bf16 half-word to 0x7fff
+(both NaN), while FlyDSL classic staging preserves every bit. The inputs hold
+the bits that collide with the inbox sentinels: an
 all-ones pack, a 0xfffffffe word (a 0xffff half-word, not all ones), an
 all-ones element; ints are token-id like with -1 padding.
 
@@ -32,11 +34,14 @@ Arguments:
            inside the one process group (what CI runs). gfx1250 only.
   --full   TP2 and TP4 (those that fit), one process group each.
   -t given explicitly overrides the above.
+  Workers default AITER_FLYDSL_PEER_GATHER to 1 and require the requested
+  classic/packet state. An explicit 0 keeps the native comparison mode.
   Example: python3 op_tests/multigpu_tests/test_ag_lamport.py -t 2 4
 """
 
 import argparse
 import itertools
+import os
 from multiprocessing import Pool, set_start_method
 from unittest import mock
 
@@ -114,9 +119,31 @@ GRAPH_AG = [
 ]
 
 
+def peer_gather_requested(tp, cap):
+    """Expected activation from requested configuration, never backend fields."""
+    from aiter.dist.utils import env_flag
+
+    return env_flag("AITER_FLYDSL_PEER_GATHER") and tp in (2, 4) and cap > 0
+
+
+def packet_gather_requested(tp, cap):
+    return peer_gather_requested(tp, cap) and tp == 4 and cap == 8 * 1024 * 1024
+
+
+def assert_peer_gather_backend(ca, tp):
+    expected = peer_gather_requested(tp, ca._lamport_max_bytes)
+    assert (
+        ca._flydsl_gather is not None
+    ) == expected, "Requested classic peer gather is missing"
+    packet = packet_gather_requested(tp, ca._lamport_max_bytes)
+    assert (
+        ca._flydsl_packet_peers is not None
+    ) == packet, "Requested packet peer gather is missing"
+
+
 def make_inputs(tp, rank, seed, shape, dtype, dim, dense=False):
     """This rank's input, the gathered inputs and what the Lamport kernel
-    returns (the gathered inputs with 0xffff -> 0x7fff for fp16/bf16)."""
+    returns: classic is bit-exact; native/packet map 0xffff -> 0x7fff in half types."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     if dtype.is_floating_point:
         xs = torch.randn((tp, *shape), device="cuda", generator=g).to(dtype)
@@ -136,8 +163,11 @@ def make_inputs(tp, rank, seed, shape, dtype, dim, dense=False):
     ref = torch.cat(xs.unbind(0), dim=dim)
     want = ref.clone()
     ca = get_tp_group().device_communicator.ca_comm
-    packet = ca._flydsl_packet_peers is not None and (dim == 0 or shape[-1] == 32320)
-    if dtype in HALF_SENTINEL_DTYPES and (ca._flydsl_gather is None or packet):
+    peer = peer_gather_requested(tp, ca._lamport_max_bytes)
+    packet = packet_gather_requested(tp, ca._lamport_max_bytes) and (
+        dim == 0 or shape[-1] == 32320
+    )
+    if dtype in HALF_SENTINEL_DTYPES and (not peer or packet):
         bits = want.view(torch.int16)
         bits[bits == -1] = 0x7FFF
     return xs[rank].contiguous(), ref, want
@@ -303,12 +333,13 @@ def check_mixed_sequence(ca, tp, rank):
 
 def check_chunked_peer_gather(ca, tp, rank):
     """Check oversized last-axis gathers without permitting native dispatch."""
-    if ca._flydsl_gather is None:
+    if not peer_gather_requested(tp, ca._lamport_max_bytes):
+        aiter.logger.info("Native comparison mode: no FlyDSL chunk check")
         return
+    assert ca._flydsl_gather is not None, "Requested chunked peer gather is missing"
     width = 32320
     rows = ca._lamport_max_bytes // (width * 2)
-    if rows < 1:
-        return
+    assert rows >= 1, "Lamport cap cannot fit a row of the chunked test"
     for shape in ((rows + 1, width), (2, rows + 1, width)):
         inputs, _, reference = make_inputs(tp, rank, 83, shape, torch.bfloat16, -1)
         with (
@@ -330,7 +361,41 @@ def check_chunked_peer_gather(ca, tp, rank):
             graph.reset()
 
 
+def check_packet_overlap(ca, tp, rank):
+    """Preserve aliased out buffers, including fresh-input graph replay."""
+    if not packet_gather_requested(tp, ca._lamport_max_bytes):
+        return
+    assert ca._flydsl_packet_peers is not None
+    for shape, dim in (((1024,), 0), ((1, 32320), -1)):
+        initial, _, reference = make_inputs(tp, rank, 91, shape, torch.bfloat16, dim)
+        output = torch.empty(
+            ca._allgather_out_shape(initial, dim), device="cuda", dtype=torch.bfloat16
+        )
+        inputs = output.flatten()[8 : 8 + initial.numel()].view(shape)
+        inputs.copy_(initial)
+        actual = ca.lamport_all_gather(inputs, dim, out=output)
+        assert actual.data_ptr() == output.data_ptr()
+        assert (
+            bit_mismatch(actual, reference) == 0
+        ), "Overlapping packet gather corrupted input"
+        inputs.copy_(initial)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = ca.lamport_all_gather(inputs, dim, out=output)
+        for seed in (92, 93):
+            fresh, _, reference = make_inputs(
+                tp, rank, seed, shape, torch.bfloat16, dim
+            )
+            inputs.copy_(fresh)
+            graph.replay()
+            assert (
+                bit_mismatch(captured, reference) == 0
+            ), "Overlapping packet replay corrupted input"
+        graph.reset()
+
+
 def worker(tp, rank, cases, init_method):
+    os.environ.setdefault("AITER_FLYDSL_PEER_GATHER", "1")
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
     init_distributed_environment(
@@ -340,8 +405,10 @@ def worker(tp, rank, cases, init_method):
     ca = get_tp_group().device_communicator.ca_comm
     assert ca is not None and not ca.disabled, "custom allreduce is disabled"
     assert ca._lamport_max_bytes > 0, "the Lamport inbox is off"
+    assert_peer_gather_backend(ca, tp)
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
+    check_packet_overlap(ca, tp, rank)
     check_chunked_peer_gather(ca, tp, rank)
     cases = cases + cap_cases(ca._lamport_max_bytes)
     rows = [check_case(ca, tp, rank, *c) for c in cases]

@@ -520,6 +520,9 @@ def _runtime_gfx() -> str | None:
 #            region (see _init_ipc), so a pool of N would cost about 3N per
 #            rank (16 GiB -> ~48 GiB). A cutoff above what the pool holds is
 #            capped there, and inputs above the cap fall back to RCCL.
+# AITER_CAR_POOL_BYTES temporarily overrides CudaCommunicator's max_size
+# (default 1 GiB); _read_size_env handles unset/empty/invalid/negative values.
+# It does not replace the independent per-op cutoffs or the architecture caps.
 _DEFAULT_CAR_MAX_SIZE = 8192 * 8192
 _DEFAULT_CRS_MAX_SIZE = 8192 * 8192
 # First-dim split on gfx950. Timed on MI355X, bf16, up to 256 MiB: the eager
@@ -1498,6 +1501,7 @@ class CustomAllreduce:
         self._flydsl_gather = None
         self._flydsl_packet_peers = None
         self._flydsl_packet_dispatch = None
+        self._flydsl_peer_auto = os.getenv("AITER_FLYDSL_PEER_GATHER") is None
         self._lamport_ar_max_bytes = 0
         # pushed two-shot AR + RMSNorm (gfx1250): context, 0 until set up
         self._ar2s_ctx = 0
@@ -2302,7 +2306,16 @@ class CustomAllreduce:
         size = ops.lamport_ar_rms_buffer_size_gfx1250(world_size, max_bytes)
         size = (size + _COARSE_GRAIN - 1) // _COARSE_GRAIN * _COARSE_GRAIN
         gather_bytes = 0
-        if rms_max and os.getenv("AITER_FLYDSL_PEER_GATHER") == "1":
+        # The measured TP4 BF16 matrix is automatic. The temporary override
+        # enables the bounded TP2/TP4 validation range, or selects native.
+        automatic_peer = (
+            self._flydsl_peer_auto and world_size == 4 and rms_max == 8 * 1024 * 1024
+        )
+        if (
+            rms_max
+            and world_size in (2, 4)
+            and (automatic_peer or env_flag("AITER_FLYDSL_PEER_GATHER"))
+        ):
             gather_bytes = rms_max + 128
             if world_size == 4 and rms_max == 8 * 1024 * 1024:
                 from aiter.ops.flydsl.kernels.peer_gather import (
@@ -2401,10 +2414,12 @@ class CustomAllreduce:
         self._lamport_ar_max_bytes = ar_max
         logger.info(
             "Custom allreduce gfx1250 Lamport inbox: AR + RMSNorm up to %d bytes, "
-            "all-reduce up to %d (inbox %d bytes per rank)",
+            "all-reduce up to %d (native inbox %d, gather regions %d, total %d bytes per rank)",
             rms_max,
             ar_max,
             size,
+            gather_bytes,
+            size + gather_bytes,
         )
 
     def _alloc_lamport_inbox(self, world_size: int, size: int) -> list[int] | None:
@@ -3191,8 +3206,10 @@ class CustomAllreduce:
 
         Shapes, dtypes and the size cap only, never the input's address, so
         every rank decides the same: the kernel waits for its peers, a rank
-        taking another path would hang them. lamport_all_gather copies an
-        unaligned input into the registered pool instead.
+        taking another path would hang them. Native gathers stage an unaligned
+        input in the registered pool; FlyDSL uses a fresh aligned tensor.
+        With FlyDSL enabled, custom_all_gather also chunks an oversized last-axis
+        gather when each row fits the cap. This predicate describes one chunk.
         """
         if self.disabled or self._lamport_max_bytes <= 0 or inp.dim() == 0:
             return False
@@ -3203,6 +3220,20 @@ class CustomAllreduce:
             and inp.is_contiguous()
             and row_bytes % 16 == 0
             and 0 < nbytes <= self._lamport_max_bytes
+        )
+
+    def _use_flydsl_peer_gather(self, inp: torch.Tensor, dim: int) -> bool:
+        """Keep automatic dispatch within the measured TP4 BF16 matrix."""
+        if self._flydsl_gather is None:
+            return False
+        if not self._flydsl_peer_auto:
+            return True
+        return (
+            inp.dtype == torch.bfloat16
+            and inp.ndim == 2
+            and inp.shape[0] == 64
+            and inp.shape[1] == 32320
+            and dim in (-1, 1)
         )
 
     def lamport_all_gather(
@@ -3230,6 +3261,7 @@ class CustomAllreduce:
             )
         if (
             self._flydsl_packet_peers is not None
+            and self._use_flydsl_peer_gather(inp, dim)
             and inp.dtype in (torch.bfloat16, torch.float16)
             and (dim == 0 or inp.size(-1) == 32320)
         ):
@@ -3248,7 +3280,14 @@ class CustomAllreduce:
                 or out.shape != self._allgather_out_shape(inp, dim)
             ):
                 raise ValueError("Invalid peer gather output")
-            source = inp if inp.data_ptr() % 16 == 0 else inp.clone()
+            input_start, output_start = inp.data_ptr(), out.data_ptr()
+            overlaps_output = (
+                input_start < output_start + out.numel() * out.element_size()
+                and output_start < input_start + inp.numel() * inp.element_size()
+            )
+            # Peer stores may otherwise overwrite a pack before another wave
+            # loads it. Stage overlap before launch, including during capture.
+            source = inp.clone() if input_start % 16 or overlaps_output else inp
             target = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
             size = source.numel() * source.element_size() // 4
             width = size if dim == 0 else inp.size(-1) * inp.element_size() // 4
@@ -3277,7 +3316,7 @@ class CustomAllreduce:
             if target is not out:
                 out.copy_(target)
             return out
-        if self._flydsl_gather is not None:
+        if self._use_flydsl_peer_gather(inp, dim):
             from aiter.ops.flydsl.kernels.peer_gather import build_peer_gather
             from aiter.ops.flydsl.kernels.tensor_shim import (
                 _run_compiled,
@@ -3873,7 +3912,7 @@ class CustomAllreduce:
                 return self.lamport_all_gather(inp, dim, _input_validated=True)
             return self.lamport_all_gather(inp, dim)
         if (
-            self._flydsl_gather is not None
+            self._use_flydsl_peer_gather(inp, dim)
             and inp.ndim >= 2
             and dim in (-1, inp.ndim - 1)
             and inp.numel() * inp.element_size() > self._lamport_max_bytes

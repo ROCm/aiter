@@ -205,6 +205,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # lazy import to avoid documentation build error
         from aiter.dist.device_communicators.custom_all_reduce import (
             CustomAllreduce,
+            _read_size_env,
         )
 
         # from aiter.dist.device_communicators.symm_mem import SymmMemCommunicator
@@ -243,8 +244,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # gfx1250's copy-in path stages the whole input into it and fails
             # if it does not fit, and a DP-attention allgather LM head gathers
             # [dp * rows, vocab] logits, which passes 1 GiB at large decode
-            # batches. AITER_CAR_POOL_BYTES raises it; the default is unchanged.
-            pool_bytes = int(os.environ.get("AITER_CAR_POOL_BYTES", str(1 << 30)))
+            # batches. The temporary resource override uses the same validated
+            # byte-count parser as AITER_CUSTOM_*; the default remains 1 GiB.
+            pool_bytes, _ = _read_size_env("AITER_CAR_POOL_BYTES", 1 << 30)
             self.ca_comm = CustomAllreduce(
                 group=self.cpu_group,
                 device=self.device,

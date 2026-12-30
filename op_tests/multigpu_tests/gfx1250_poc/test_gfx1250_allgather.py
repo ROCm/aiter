@@ -4,7 +4,7 @@
 
 Each rank gathers its tensor of --shape along --dim, TP2 / TP4. Candidates:
   prod     tensor_model_parallel_all_gather(use_custom=True), wherever it
-           routes: the Lamport kernel up to the Lamport cap, else the LL or
+           routes: Lamport up to the cap (or chunked last-axis FlyDSL above it), else the LL or
            barrier kernels, else RCCL
   lamport  CustomAllreduce.lamport_all_gather, where should_lamport_ag holds
   car_ag   CustomAllreduce.all_gather_unreg (ints as same-width floats): the LL
@@ -18,15 +18,16 @@ Each rank gathers its tensor of --shape along --dim, TP2 / TP4. Candidates:
 Dispatch: one eager call of each production entry per case, under the
 profiler. "prod" / "dc" name the gather kernel that
 tensor_model_parallel_all_gather / CudaCommunicator.all_gather (ATOM's
-dcp_all_gather) launched (lamport, ag_ll, ag_gfx1250_* for the barrier
+dcp_all_gather) launched (lamport_native, flydsl_classic, flydsl_packet, ag_ll, ag_gfx1250_* for the barrier
 kernels, rccl), "copy" the ranks whose prod call also copied the input (an
-unaligned input into the registered pool before the Lamport kernel; the
+unaligned input into the registered pool on native or a fresh tensor on FlyDSL; the
 copy-in pool before an eager barrier kernel). "expect" / "dc expect" restate
 the routing rules independently; "route ok" says every rank ran what they
 give, copies included.
 
 Correctness: bit for bit against the concatenated inputs, with the inputs and
-edge cases of op_tests/multigpu_tests/test_ag_lamport.py.
+edge cases of op_tests/multigpu_tests/test_ag_lamport.py. Classic staging is
+bit-exact; only native/packet gathers map 0xffff -> 0x7fff in fp16/bf16.
 
 Timing: a CUDA graph of CALLS calls is replayed REPLAYS times; median per rank,
 slowest rank reported. TB/s counts the gathered output bytes.
@@ -37,6 +38,7 @@ Arguments:
            process group (what CI runs). gfx1250 only.
   --full   TP2 and TP4 (those that fit), one process group each.
   -t given explicitly overrides the above.
+  Workers default AITER_FLYDSL_PEER_GATHER to 1; explicit 0 selects native.
   Example: python3 op_tests/multigpu_tests/gfx1250_poc/test_gfx1250_allgather.py -t 2 4
 """
 
@@ -74,11 +76,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_ag_lamport import (
     EDGE_CASES,
     HALF_SENTINEL_DTYPES,
+    assert_peer_gather_backend,
     bit_mismatch,
     cap_cases,
     gather_dc,
     gather_tp,
     make_inputs,
+    packet_gather_requested,
+    peer_gather_requested,
 )
 
 SUPPORTED_GFX = ["gfx1250"]
@@ -158,7 +163,7 @@ def car_all_gather(ca, x, dim):
     return ca.all_gather_unreg(x.view(view), dim=dim).view(x.dtype)
 
 
-def expect_route(x, dim, cap, cag_max, entry, peer_gather=False):
+def expect_route(x, dim, cap, cag_max, entry, peer_gather=False, packet_gather=False):
     """The gather kernel the routing rules give, restated from where they live:
     GroupCoordinator.all_gather ("tp") or CudaCommunicator.all_gather ("dc"),
     CustomAllreduce.should_lamport_ag, then the C++ all_gather (LL up to 4 MiB
@@ -167,12 +172,20 @@ def expect_route(x, dim, cap, cag_max, entry, peer_gather=False):
     nbytes = x.numel() * x.element_size()
     row = nbytes if d == 0 else x.shape[-1] * x.element_size()
     custom = d == 0 or (d == x.dim() - 1 and row % 16 == 0)
+    lamport = (
+        "flydsl_packet"
+        if peer_gather
+        and packet_gather
+        and x.dtype in HALF_SENTINEL_DTYPES
+        and (dim == 0 or x.size(-1) == 32320)
+        else "flydsl_classic" if peer_gather else "lamport_native"
+    )
     if entry == "dc":
         custom = custom and nbytes % 16 == 0 and nbytes <= cag_max
     if not custom:
         return "rccl"
     if row % 16 == 0 and 0 < nbytes <= cap:
-        return "lamport"
+        return lamport
     if (
         peer_gather
         and x.dim() >= 2
@@ -180,7 +193,7 @@ def expect_route(x, dim, cap, cag_max, entry, peer_gather=False):
         and 0 < row <= cap < nbytes
         and row % 16 == 0
     ):
-        return "lamport"
+        return lamport
     if nbytes <= LL_AG_MAX_BYTES and nbytes % 8 == 0 and row % 8 == 0:
         return "ag_ll"
     return "barrier"
@@ -190,7 +203,9 @@ def expect_copy(route, misaligned_rank):
     """Whether an eager call on that route copies this rank's input first; None
     where it does not matter (RCCL)."""
     return {
-        "lamport": misaligned_rank,
+        "lamport_native": misaligned_rank,
+        "flydsl_classic": misaligned_rank,
+        "flydsl_packet": misaligned_rank,
         "ag_ll": False,
         "barrier": True,
         "rccl": None,
@@ -206,15 +221,20 @@ def launched(fn):
         fn()
         torch.cuda.synchronize()
     kernels, copied = [], False
+    flydsl_seen, classic_seen = False, False
     for e in prof.events():
         if e.device_type != torch.autograd.DeviceType.CUDA:
             continue
         name = e.name
-        if "lamport_ag_gfx1250" in name or any(
+        if "lamport_ag_gfx1250" in name:
+            k = "lamport_native"
+        elif any(
             symbol in name
             for symbol in ("gather_peer_rows", "stage_peer_input", "peer_barrier")
         ):
-            k = "lamport"
+            flydsl_seen = True
+            classic_seen |= "stage_peer_input" in name or "peer_barrier" in name
+            continue
         elif "ag_ll_gfx1250" in name:
             k = "ag_ll"
         elif m := re.search(r"ag_gfx1250_\w+", name):
@@ -230,6 +250,8 @@ def launched(fn):
             continue
         if k not in kernels:
             kernels.append(k)
+    if flydsl_seen:
+        kernels.append("flydsl_classic" if classic_seen else "flydsl_packet")
     return "+".join(kernels) or "none", copied
 
 
@@ -249,13 +271,14 @@ def run_case(ca, tp, rank, shape, dtype, dim, misaligned):
         x = storage[1:].view(x.shape).copy_(x)
     nbytes = x.numel() * x.element_size()
     cap = ca._lamport_max_bytes
-    peer = ca._flydsl_gather is not None
-    exp = expect_route(x, dim, cap, ca._cag_max_size, "tp", peer)
-    exp_dc = expect_route(x, dim, cap, ca._cag_max_size, "dc", peer)
+    peer = peer_gather_requested(tp, cap)
+    requested_packet = packet_gather_requested(tp, cap)
+    exp = expect_route(x, dim, cap, ca._cag_max_size, "tp", peer, requested_packet)
+    exp_dc = expect_route(x, dim, cap, ca._cag_max_size, "dc", peer, requested_packet)
     misaligned_rank = misaligned and rank % 2 == 1
     # Classic staging reads dwords; packet and native Lamport need 16B packs.
     packet = (
-        ca._flydsl_packet_peers is not None
+        requested_packet
         and x.dtype in HALF_SENTINEL_DTYPES
         and (dim == 0 or x.size(-1) == 32320)
     )
@@ -278,16 +301,39 @@ def run_case(ca, tp, rank, shape, dtype, dim, misaligned):
         kernel,
         copied,
         exp,
-        expect_copy(exp, lamport_copy if exp == "lamport" else misaligned_rank),
+        expect_copy(
+            exp,
+            (
+                lamport_copy
+                if exp in ("lamport_native", "flydsl_classic", "flydsl_packet")
+                else misaligned_rank
+            ),
+        ),
     ) and route_ok(
         kernel_dc,
         copied_dc,
         exp_dc,
-        expect_copy(exp_dc, lamport_copy if exp_dc == "lamport" else misaligned_rank),
+        expect_copy(
+            exp_dc,
+            (
+                lamport_copy
+                if exp_dc in ("lamport_native", "flydsl_classic", "flydsl_packet")
+                else misaligned_rank
+            ),
+        ),
     )
 
     # name -> (fn, its reference, whether it runs with the Lamport cap at 0)
-    cands = {"prod": (lambda: gather_tp(x, dim), want if exp == "lamport" else ref)}
+    cands = {
+        "prod": (
+            lambda: gather_tp(x, dim),
+            (
+                want
+                if exp in ("lamport_native", "flydsl_classic", "flydsl_packet")
+                else ref
+            ),
+        )
+    }
     if ca.should_lamport_ag(x, dim):
         cands["lamport"] = (lambda: ca.lamport_all_gather(x, dim), want)
     # the kernels before Lamport, where they take the dtype: int64 has no float
@@ -313,6 +359,7 @@ def run_case(ca, tp, rank, shape, dtype, dim, misaligned):
 
 
 def worker(tp, rank, cases, init_method):
+    os.environ.setdefault("AITER_FLYDSL_PEER_GATHER", "1")
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
     init_distributed_environment(
@@ -322,6 +369,7 @@ def worker(tp, rank, cases, init_method):
     ca = get_tp_group().device_communicator.ca_comm
     assert ca is not None and not ca.disabled, "custom allreduce is disabled"
     assert ca._lamport_max_bytes > 0, "the Lamport inbox is off"
+    assert_peer_gather_backend(ca, tp)
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
     cases = cases + [c[:4] for c in cap_cases(ca._lamport_max_bytes)]
