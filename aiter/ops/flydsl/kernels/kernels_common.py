@@ -26,7 +26,8 @@ def per_device_cache(fn):
     """``functools.cache`` that also keys on the current device.
 
     FlyDSL loads a compiled kernel into the device that first runs it and keeps it on
-    the launcher, so a process that drives several GPUs needs a launcher per device.
+    the launcher. ``_run_compiled`` and ``_compile_and_keep`` give each device its own
+    launcher; this cache is for a launcher that is called or preloaded without them.
     """
 
     @functools.cache

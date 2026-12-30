@@ -271,6 +271,46 @@ def scenarios() -> list[dict[str, object]]:
             },
         },
         {
+            "name": "trusted update branch ignores blob sha changes from new base",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base"]),
+            "comparisons": {
+                "base...old-head": comparison(sha="old-base-blob-sha"),
+                "base...head": comparison(sha="new-base-blob-sha"),
+            },
+            "expect": {
+                "statusCalls": 1,
+                "removeLabelCalls": 0,
+                "descriptionIncludes": "refreshed from @maintainer",
+            },
+        },
+        {
+            "name": "trusted update branch refreshes when only hunk offsets shift",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base"]),
+            "comparisons": {
+                "base...old-head": comparison(
+                    patch="@@ -949,3 +949,3 @@ jobs:\n context\n-old\n+new\n context",
+                ),
+                "base...head": comparison(
+                    patch="@@ -1032,3 +1032,3 @@ jobs:\n context\n-old\n+new\n context",
+                ),
+            },
+            "expect": {
+                "statusCalls": 1,
+                "removeLabelCalls": 0,
+                "descriptionIncludes": "refreshed from @maintainer",
+            },
+        },
+        {
             "name": "trusted update branch allows base to move after merge",
             "actor": "author",
             "payload": base_payload("synchronize", before="old-head"),
@@ -296,7 +336,7 @@ def scenarios() -> list[dict[str, object]]:
             "comparisons": {
                 "base...old-head": comparison(patch="@@ -1 +1 @@\n-old\n+new"),
                 "base...head": comparison(
-                    patch="@@ -1 +1 @@\n-old\n+conflict-editor-change",
+                    patch="@@ -20 +20 @@\n-old\n+conflict-editor-change",
                     sha="changed-file-sha",
                 ),
             },
