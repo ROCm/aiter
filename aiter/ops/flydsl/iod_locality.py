@@ -81,6 +81,9 @@ _MIN_HIP_RUNTIME = (7, 17, 26405)
 # alive while the weight's storage lives, and is dropped when that storage is
 # freed, before its address can be reused.
 _PLACED = {}
+# LOC1 placed weight address -> cached device (B granule, scale slot) index,
+# decoded from phase_table(weight) on first read_experts / write_experts.
+_UNIT_INDEX = {}
 _WARNED = set()
 _NOTED = set()
 
@@ -88,6 +91,7 @@ _NOTED = set()
 def _drop(key, entry) -> None:
     if _PLACED.get(key) is entry:
         del _PLACED[key]
+        _UNIT_INDEX.pop(key, None)
 
 
 def supported(N, K) -> bool:
@@ -232,8 +236,15 @@ def pack(weight, scale, out_w, out_s, interleave=False):
     )
 
 
+_CHUNK_BYTES = 256 << 20
+
+
+def _experts_per_chunk(units_per_expert, chunk_bytes):
+    return max(1, chunk_bytes // (units_per_expert * GRAN))
+
+
 def pack_reference(
-    weight, scale, out_w, out_s, interleave=False, chunk_bytes=256 << 20
+    weight, scale, out_w, out_s, interleave=False, chunk_bytes=_CHUNK_BYTES
 ):
     """``pack`` with torch gathers and scatters, on any device."""
     E, N = int(weight.shape[0]), int(weight.shape[1])
@@ -241,7 +252,7 @@ def pack_reference(
     KA = K // UNIT_K
     nu = (N // UNIT_N) * KA
     b_slot, s_slot = (torch.from_numpy(x).to(out_w.device) for x in unit_slots(E, N, K))
-    step = max(1, chunk_bytes // (nu * GRAN))
+    step = _experts_per_chunk(nu, chunk_bytes)
     for src, dst, slots, is_scale in (
         (weight, out_w, b_slot, False),
         (scale, out_s, s_slot, True),
@@ -582,7 +593,118 @@ def register(weight, scale, N, K, phase=None, *, w13=True) -> None:
     key = weight.data_ptr()
     entry = (scale, N, K, phase, int(weight.shape[0]), w13)
     _PLACED[key] = entry
+    _UNIT_INDEX.pop(key, None)
     weakref.finalize(weight.untyped_storage(), _drop, key, entry)
+
+
+def loc1_unit_slots(phase: torch.Tensor, E: int, N: int, K: int):
+    """([E, NC KA] B granules, [E, NC KA] 1 KiB scale slots) decoded from
+    LOC1's ``phase`` table (words 0..9 of each [E, NC, 16] entry, matching
+    ``kernels/iod/device.loc1_offsets``), on ``phase.device``."""
+    nc, ka = N // UNIT_N, K // UNIT_K
+    w = phase.to(torch.int64).view(E, nc, 16)
+    a = torch.arange(ka, device=phase.device, dtype=torch.int64)
+    split = w[..., 2:3] != 0
+    d1 = torch.where(split, (a & 1) == 1, w[..., 0:1] < 0)
+    j = torch.where(split, a >> 1, a)
+    g0 = torch.where(d1, w[..., 1:2], w[..., 0:1])
+    g = g0 + j
+    u32 = 0xFFFFFFFF
+    mb0 = (w[..., 4:5] & u32) | ((w[..., 5:6] & u32) << 32)
+    mb1 = (w[..., 6:7] & u32) | ((w[..., 7:8] & u32) << 32)
+    mb = torch.where(d1, mb1, mb0)
+    ms = torch.where(d1, w[..., 9:10], w[..., 8:9]) & u32
+    b_slot = (g << 1) + ((mb >> j) & 1)
+    sg = g // SC_PER_GRAN
+    s_bit = (ms >> (sg - g0 // SC_PER_GRAN)) & 1
+    s_slot = ((sg << 1) + s_bit) * SC_PER_GRAN + (g & (SC_PER_GRAN - 1))
+    return b_slot.reshape(E, nc * ka), s_slot.reshape(E, nc * ka)
+
+
+@functools.cache
+def _compact_index(E, N, K, device):
+    return tuple(
+        torch.from_numpy(u.reshape(E, -1)).to(device) for u in unit_slots(E, N, K)
+    )
+
+
+def _unit_index(weight, entry):
+    """[E, NC KA] B granules and scale slots of each expert's units, (c, a)
+    order, on the weight's device. Compact's index is cached in
+    ``_compact_index`` per (E, N, K, device) for the process; LOC1's is
+    decoded from ``phase_table(weight)`` on first use and dropped with the
+    weight."""
+    _, N, K, phase, E, _ = entry
+    if phase is None:
+        return _compact_index(E, N, K, weight.device)
+    key = weight.data_ptr()
+    index = _UNIT_INDEX.get(key)
+    if index is None:
+        index = _UNIT_INDEX[key] = loc1_unit_slots(phase_table(weight), E, N, K)
+    return index
+
+
+def _stock_units(weight, scale, n, N, K):
+    """[n, NC, KA, unit bytes] views of ``n`` experts' stock shuffled weight
+    [n, N, K/2] and scale [n, N/32, K] (``moe_shuffle_weight`` /
+    ``moe_shuffle_scale``, gate/up interleaved as placed)."""
+    nc, ka = N // UNIT_N, K // UNIT_K
+    w = weight.view(torch.uint8).view(n, nc, 16, ka, GRAN // 16)
+    s = scale.view(torch.uint8).view(n, nc, 8, ka, SC_UNIT // 8)
+    return w.permute(0, 1, 3, 2, 4), s.permute(0, 1, 3, 2, 4)
+
+
+def _experts_of(weight, scale, experts, w, s):
+    """The placed pair's (B slots, scale slots), experts-per-chunk step, and
+    stock views of ``w`` / ``s`` for ``experts``, after checking the operands."""
+    entry = _PLACED.get(weight.data_ptr())
+    if entry is None or entry[0].data_ptr() != scale.data_ptr():
+        raise ValueError(
+            f"[iod_locality] weight {tuple(weight.shape)} and this scale are not "
+            "IOD-placed together"
+        )
+    n, N, K = len(experts), entry[1], entry[2]
+    if tuple(w.shape) != (n, N, K // 2) or tuple(s.shape) != (n, N // 32, K):
+        raise ValueError(
+            f"[iod_locality] {n} experts take [{n}, {N}, {K // 2}] weights and "
+            f"[{n}, {N // 32}, {K}] scales, got {tuple(w.shape)} and "
+            f"{tuple(s.shape)}"
+        )
+    b_slot, s_slot = (u[experts] for u in _unit_index(weight, entry))
+    step = _experts_per_chunk(b_slot.shape[1], _CHUNK_BYTES)
+    return b_slot, s_slot, step, _stock_units(w, s, n, N, K)
+
+
+def read_experts(weight, scale, experts, out_w, out_s) -> None:
+    """Copy ``experts`` of placed ``weight`` / ``scale`` into ``out_w``
+    [n, N, K/2] / ``out_s`` [n, N/32, K] in the stock shuffled layout an
+    unplaced pair of the same stage holds, e.g. to move experts between ranks
+    whose placements differ. ``experts``: distinct indices in [0, E), on the
+    weight's device. Temporaries are bounded by ``_CHUNK_BYTES``."""
+    b_slot, s_slot, step, (dst_w, dst_s) = _experts_of(
+        weight, scale, experts, out_w, out_s
+    )
+    w = weight.view(torch.uint8).view(-1, GRAN)
+    s = scale.view(torch.uint8).view(-1, SC_UNIT)
+    for i in range(0, len(experts), step):
+        sl = slice(i, i + step)
+        dst_w[sl].copy_(w[b_slot[sl]].view(dst_w[sl].shape))
+        dst_s[sl].copy_(s[s_slot[sl]].view(dst_s[sl].shape))
+
+
+def write_experts(weight, scale, experts, src_w, src_s) -> None:
+    """Write ``src_w`` / ``src_s`` (stock shuffled, as ``read_experts`` gives)
+    into ``experts`` of placed ``weight`` / ``scale``, in place. Temporaries
+    are bounded by ``_CHUNK_BYTES``. ``experts`` as in ``read_experts``."""
+    b_slot, s_slot, step, (src_wu, src_su) = _experts_of(
+        weight, scale, experts, src_w, src_s
+    )
+    w = weight.view(torch.uint8).view(-1, GRAN)
+    s = scale.view(torch.uint8).view(-1, SC_UNIT)
+    for i in range(0, len(experts), step):
+        sl = slice(i, i + step)
+        w.index_copy_(0, b_slot[sl].reshape(-1), src_wu[sl].reshape(-1, GRAN))
+        s.index_copy_(0, s_slot[sl].reshape(-1), src_su[sl].reshape(-1, SC_UNIT))
 
 
 def live_layout_mask(device, experts, n, k):
