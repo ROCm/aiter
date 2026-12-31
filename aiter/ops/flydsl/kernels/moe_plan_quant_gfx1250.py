@@ -30,7 +30,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
     _SCALE_RSRC_MAX_BYTES,
