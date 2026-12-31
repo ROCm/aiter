@@ -149,11 +149,9 @@ def _m31_ep16(config) -> bool:
 
 
 def _on_arrival(config) -> bool:
-    """Decode that sums a token once its slots hold data (slots_arrival_layout).
-    EP8 with placed weights keeps the gated reduce: it was not measured."""
-    from ..s1f_ctl import iod_placement_reason
-
-    return _m31_ep16(config) or (_m31_decode(config) and iod_placement_reason() is None)
+    """Decode that sums a token once its slots hold data (slots_arrival_layout),
+    wherever the weights live."""
+    return _m31_ep16(config) or _m31_decode(config)
 
 
 def _dsv_recipe(config, *worlds) -> bool:
@@ -795,6 +793,8 @@ def slots_variants(config) -> list:
         # 56.7, 32 65.7 -> 59.2, 48 67.7 -> 61.1, 64 70.0 -> 64.3. One FP8
         # shared expert (gated reduce on both sides, before shared_tile's
         # present tiles): 16 66.6 -> 62.7, 24 69.8 -> 64.1, 48 74.5 -> 69.4.
+        # Placed weights, one shared expert, gated -> on arrival: 24 66.7 ->
+        # 63.9, 32 68.9 -> 66.4; M32 from 32 tokens instead: 66.8.
         steps = ((11, 16), (m32_rows, 32), (rows, 64), (None, None if placed else 64))
     if _m31_ep16(config):
         # A hot expert fills a 16-row tile twice from about 5 mean rows (10

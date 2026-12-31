@@ -675,9 +675,13 @@ def _check_m31_variants(ctx):
             return_value="placed",
         ):
             check(
-                mk.slots_arrival_layout(config(8, 16384)) is None
-                and "slots_comb" not in mk.slots_regions(config(8, 16384)),
-                "EP8 with placed weights keeps the gated reduce",
+                mk.slots_arrival_layout(config(8, 16384)) is not None
+                and "slots_comb" in mk.slots_regions(config(8, 16384)),
+                "EP8 with placed weights reduces on arrival",
+            )
+            check(
+                mk.slots_arrival_layout(config(16, 16384)) is None,
+                "EP16 with placed weights keeps the gated reduce",
             )
         variants = mk.slots_variants(config(16, 16384, experts=256))
         check(
