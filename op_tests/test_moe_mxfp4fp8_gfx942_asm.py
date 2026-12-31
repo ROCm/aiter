@@ -210,7 +210,7 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=Fal
     x = torch.randn(token, hidden, dtype=dtypes.bf16) / 4
     x[3::16, 5] = 300  # the kernels' scaled FP16 copy holds only |x| < 256
     gates, ids = torch.rand(token, total).topk(topk, -1)
-    ids[::8, 1] = ids[::8, 0]  # a token may list an expert twice, or in every slot
+    ids[::8, 1] = ids[::8, 0]
     ids[1::8] = ids[1::8, :1]
     if one_expert:
         ids[:] = total - 1
@@ -232,6 +232,7 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=Fal
         mid = ((gate * gate.sigmoid()).bfloat16() * up).bfloat16().float()
         ref.index_add_(0, row, mid @ dense(w2[e], s2[e]).T * gates[row, slot, None])
     assert moe_w4a16_prepare(w1, w2, s1, s2)
+    strided_map = torch.stack((expert_map, expert_map.flip(0)), 1)[:, 0]
     expert_map = None if experts == total else expert_map
     msg = f"moe_w4a16 {inter_dim=} {experts=} {token=} {one_expert=} {from_logits=}"
     for use_index_add in (False, True):
@@ -242,6 +243,8 @@ def check_moe_w4a16(inter_dim, experts, token, one_expert=False, from_logits=Fal
     if from_logits:
         out = moe_w4a16_from_logits(x, w1, s1, w2, s2, logits, bias, 1.5)
         assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), msg
+    out = moe_w4a16(x, w1, s1, w2, s2, gates, ids, strided_map)
+    assert (out.float() - ref).norm() <= 5e-3 * ref.norm(), f"{msg} strided map"
     aiter.logger.info("%s: passed", msg)
 
 
