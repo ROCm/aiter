@@ -2096,6 +2096,10 @@ def reduce_arrival(kc):
             return base + fx.Int32((q // 2) * (stride // 4) + (q % 2) * WAVE * 4)
 
         def read(use=use, at=at):
+            # Plain loads, all in flight at once: a volatile one waits for its
+            # own data, eight round trips a poll. The fence emits nothing and
+            # keeps them in the loop.
+            fx.memory_fence(syncscope="singlethread", ordering=fx.AtomicOrdering.AcqRel)
             vs, miss = [], fx.Int32(0)
             for q in range_constexpr(2 * K):
                 v = fx.Vector(
@@ -2104,7 +2108,7 @@ def reduce_arrival(kc):
                         at(q),
                         vec_width=4,
                         dtype=T.i32,
-                        cache_modifier=SCOPE_SYS | (1 << 31),
+                        cache_modifier=SCOPE_SYS,
                     )
                 )
                 vs.append(v)
@@ -2114,6 +2118,21 @@ def reduce_arrival(kc):
                     miss = miss | fx.Int32(hit.select(fx.Int32(1), fx.Int32(0)))
             return (*vs, fx.Int32(ballot(T.i32, miss != fx.Int32(0))))
 
+        # The shared rows are there already: read them during the wait.
+        out_w = t * fx.Int32(H // 2) + col
+        raws = [
+            [
+                buffer_load(
+                    shared,
+                    out_w + fx.Int32(j * WAVE * 4) + fx.Int32(e * H // 2) * tok,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=SCOPE_DEV,
+                )
+                for e in range_constexpr(kc.RED_SHARED)
+            ]
+            for j in range_constexpr(2)
+        ]
         a0, a1, a2, a3, a4, a5, a6, a7, bad = read()
         end = spin_end()
         live, n, shut = fx.Int32(1), fx.Int32(0), fx.Int32(0)
@@ -2140,20 +2159,12 @@ def reduce_arrival(kc):
             if const_expr(kc.RED_SCALE != 1.0):
                 accs[j] = accs[j] * fx.Float32(kc.RED_SCALE)
             res = accs[j].to(fx.BFloat16)
-            o_dw = t * fx.Int32(H // 2) + col + fx.Int32(j * WAVE * 4)
             for e in range_constexpr(kc.RED_SHARED):
-                raw = buffer_load(
-                    shared,
-                    o_dw + fx.Int32(e * H // 2) * tok,
-                    vec_width=4,
-                    dtype=T.i32,
-                    cache_modifier=SCOPE_DEV,
-                )
                 res = (
                     res.to(fx.Float32)
-                    + fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
+                    + fx.Vector(raws[j][e]).bitcast(fx.BFloat16).to(fx.Float32)
                 ).to(fx.BFloat16)
-            buffer_store(res.bitcast(fx.Int32), out, o_dw)
+            buffer_store(res.bitcast(fx.Int32), out, out_w + fx.Int32(j * WAVE * 4))
 
 
 @device_fn
