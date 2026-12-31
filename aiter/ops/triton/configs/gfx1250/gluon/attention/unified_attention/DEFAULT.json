@@ -25,6 +25,14 @@
       "SHUF",
       "DT",
       "BS"
+    ],
+    "attn_decode_2h": [
+      "D",
+      "G",
+      "Q",
+      "SHUF",
+      "DT",
+      "BS"
     ]
   },
   "attn_2d": {
@@ -909,5 +917,31 @@
       "TILE_SIZE_MIN": 1,
       "TILE_SIZE_MAX": 4096
     }
+  },
+  "attn_decode_2h": {
+    "D_EQ_64.G_EQ_8.Q_LEQ_1.DT_fp8_fp8.BS_EQ_64": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 64,
+      "MAX_SEGMENTS": 64,
+      "PRODUCER": {
+        "NUM_STAGES": 2,
+        "num_warps": 1
+      },
+      "SPLIT_REBALANCE": {
+        "PROGRAMS": 2048,
+        "MIN_TILES": 32,
+        "MAX_TILES": 256,
+        "MIN_SEQS": 32
+      },
+      "STREAMK": {
+        "PROGRAMS_PER_CU": 4,
+        "MIN_TILES": 4,
+        "NUM_STAGES": 4,
+        "num_warps": 1,
+        "MIN_SEQS": 24,
+        "MERGE_PIECES": 4
+      }
+    },
+    "any": {}
   }
 }

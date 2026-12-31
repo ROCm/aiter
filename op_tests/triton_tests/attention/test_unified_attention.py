@@ -5188,3 +5188,383 @@ def test_triton_unified_attn_head192_page1(
         backend=backend,
         v_head_size=v_head_size,
     )
+
+
+# gfx1250 two-KV-head decode (the gpt-oss decode: GQA 8, head 64, 64-token pages, fp8
+# Q/K/V, plain KV cache). The attn_decode_2h table turns on each path with a row.
+# A test keeps only the rows of the path it tests and lets every batch size take them.
+_DECODE_2H_ROWS = ("PRODUCER", "SPLIT_REBALANCE", "STREAMK")
+_DECODE_2H_PATHS = {
+    "default": (),
+    "split": ("PRODUCER",),
+    "rebalance": ("PRODUCER", "SPLIT_REBALANCE"),
+    "streamk": ("STREAMK",),
+}
+
+
+class _LaunchSpy:
+    """Count the launches of a kernel and run it."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.grids = []
+
+    def __getitem__(self, grid):
+        self.grids.append(grid)
+        return self.kernel[grid]
+
+
+def _decode_2h_path(monkeypatch, path):
+    """Keep only the attn_decode_2h rows of `path`, for any batch size, and spy the
+    kernels. Return the spies."""
+    module = sys.modules[unified_attention.__module__]
+    keep = _DECODE_2H_PATHS[path]
+    lookup = module.get_unified_attention_config
+
+    def get_config(op, params, backend="triton", arch=None):
+        config = lookup(op, params, backend=backend, arch=arch)
+        if op != "attn_decode_2h":
+            return config
+        for row in keep:
+            assert row in config, f"the attn_decode_2h entry has no {row} row"
+            config[row]["MIN_SEQS"] = 1
+        return {
+            k: v for k, v in config.items() if k not in _DECODE_2H_ROWS or k in keep
+        }
+
+    monkeypatch.setattr(module, "get_unified_attention_config", get_config)
+    spies = {}
+    for name in (
+        "_decode_2h_kernel_gfx1250",
+        "_decode_2h_streamk_kernel_gfx1250",
+        "_reduce_segments_split_rebalance_kernel_gfx1250",
+        "kernel_unified_attention",
+    ):
+        spies[name] = _LaunchSpy(getattr(module, name))
+        monkeypatch.setattr(module, name, spies[name])
+    return spies
+
+
+def _decode_2h_mixed_lens(num_seqs, max_kv, seed):
+    rng = random.Random(seed)
+    # page edges first, then U[1, max_kv] as in serving
+    lens = [1, 63, 64, 65, 4097][:num_seqs]
+    lens += [rng.randint(1, max_kv) for _ in range(num_seqs - len(lens))]
+    return lens
+
+
+_DECODE_2H_SEQ_LENS = {
+    "mixed40": _decode_2h_mixed_lens(40, 32768, seed=1),
+    # a few long contexts: the stream-K kernel cuts each into many pieces
+    "long6": [70000, 131072, 65, 99999, 1, 4097],
+    # CUDA-graph padding: sequences with no context at the end, and int64 lengths
+    "pad_empty": _decode_2h_mixed_lens(21, 16384, seed=2) + [0, 0, 0],
+}
+
+
+def _decode_2h_inputs(kv_lens, num_heads, out_dtype, use_sinks):
+    block_size = 64
+    max_pages = (max(kv_lens) + block_size - 1) // block_size
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens_t,
+        max_query_len,
+        max_kv_len,
+        scale,
+        _,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=[(1, kv) for kv in kv_lens],
+        num_blocks=len(kv_lens) * max_pages + 1,
+        block_size=block_size,
+        head_size=64,
+        num_heads=num_heads,
+        q_dtype=e4m3_dtype,
+        kv_dtype=e4m3_dtype,
+        out_dtype=out_dtype,
+        use_q_descale=False,
+        use_kv_descale=False,
+    )
+    # Fixed descales near 1. A random descale in [1e-4, 1] scales the output down to
+    # the tolerance.
+    return {
+        "q": query,
+        "k": key_cache,
+        "v": value_cache,
+        "k_ref": key_cache_orig,
+        "v_ref": value_cache_orig,
+        "out": output,
+        "cu_seqlens_q": cu_query_lens,
+        "seqused_k": kv_lens_t,
+        "max_seqlen_q": max_query_len,
+        "max_seqlen_k": max(max_kv_len, 1),
+        "softmax_scale": scale,
+        "block_table": block_tables,
+        "q_descale": torch.tensor([0.9], dtype=torch.float32, device="cuda"),
+        "k_descale": torch.tensor([1.1], dtype=torch.float32, device="cuda"),
+        "v_descale": torch.tensor([0.8], dtype=torch.float32, device="cuda"),
+        # an fp8 output of order 1: without a scale it is about 1e-2 and loses its
+        # mantissa to the subnormals
+        "output_scale": (
+            torch.tensor([1 / 16], dtype=torch.float32, device="cuda")
+            if out_dtype == e4m3_dtype
+            else None
+        ),
+        "sinks": sinks if use_sinks else None,
+    }
+
+
+def _decode_2h_call(inp, **kw):
+    unified_attention(
+        q=inp["q"],
+        k=inp["k"],
+        v=inp["v"],
+        out=inp["out"],
+        cu_seqlens_q=inp["cu_seqlens_q"],
+        seqused_k=inp["seqused_k"],
+        max_seqlen_q=inp["max_seqlen_q"],
+        max_seqlen_k=inp["max_seqlen_k"],
+        softmax_scale=inp["softmax_scale"],
+        causal=True,
+        window_size=(-1, -1),
+        block_table=inp["block_table"],
+        softcap=0,
+        q_descale=inp["q_descale"],
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+        output_scale=inp["output_scale"],
+        sinks=inp["sinks"],
+        **kw,
+    )
+    return inp["out"]
+
+
+def _decode_2h_ref(inp, kv_lens):
+    return ref_paged_attn(
+        query=inp["q"],
+        key_cache=inp["k_ref"],
+        value_cache=inp["v_ref"],
+        query_lens=[1] * len(kv_lens),
+        kv_lens=kv_lens,
+        block_tables=inp["block_table"],
+        scale=inp["softmax_scale"],
+        out_dtype=inp["out"].dtype,
+        sinks=inp["sinks"],
+        q_descale=inp["q_descale"],
+        k_descale=inp["k_descale"],
+        v_descale=inp["v_descale"],
+        output_scale=inp["output_scale"],
+    )
+
+
+def _decode_2h_rel_errs(out, ref, kv_lens, check_empty=True):
+    """Each request's relative L2 error against the reference, {row: error}. A
+    request with no context must give a zero output."""
+    errs = {}
+    for row, kv_len in enumerate(kv_lens):
+        o, r = out[row].float(), ref[row].float()
+        if kv_len == 0:
+            if check_empty:
+                assert torch.equal(o, torch.zeros_like(o)), f"row {row}: kv_len 0"
+            continue
+        errs[row] = ((o - r).norm() / r.norm()).item()
+    return errs
+
+
+@pytest.mark.parametrize("use_sinks", [True, False])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("num_heads", [(64, 8), (32, 4)])
+@pytest.mark.parametrize("lens_name", list(_DECODE_2H_SEQ_LENS))
+@pytest.mark.parametrize("path", ["split", "rebalance", "streamk"])
+@torch.inference_mode()
+def test_unified_attn_decode_2h_gfx1250(
+    path, lens_name, num_heads, out_dtype, use_sinks, monkeypatch
+):
+    """The two-KV-head decode paths against the fp32 reference, each request on its
+    own, with the default path on the same inputs as the control. Both round P to
+    fp8, so neither matches the reference to better than about 2%; a path may not be
+    more than 1.5x less accurate than the default path on any request. One dropped
+    64-token tile of a request with a few thousand keys is a 10% error. A sequence
+    with no context must give a zero output."""
+    if not IS_DEVICE_ARCH_GFX12:
+        pytest.skip("the two-KV-head decode kernels are gfx1250 only")
+    torch.cuda.empty_cache()
+    kv_lens = _DECODE_2H_SEQ_LENS[lens_name]
+    inp = _decode_2h_inputs(kv_lens, num_heads, out_dtype, use_sinks)
+    if lens_name == "pad_empty":
+        # SGLang passes int64 lengths
+        inp["seqused_k"] = inp["seqused_k"].to(torch.int64)
+
+    expect = {
+        "default": "kernel_unified_attention",
+        "split": "_decode_2h_kernel_gfx1250",
+        "rebalance": "_reduce_segments_split_rebalance_kernel_gfx1250",
+        "streamk": "_decode_2h_streamk_kernel_gfx1250",
+    }
+    outs = {}
+    for run in (path, "default"):
+        spies = _decode_2h_path(monkeypatch, run)
+        # unwritten rows must fail the comparison
+        inp["out"].fill_(float("nan"))
+        outs[run] = _decode_2h_call(inp, backend="gluon").clone()
+        launched = {name: len(spy.grids) for name, spy in spies.items()}
+        monkeypatch.undo()
+        assert launched[expect[run]] == 1, f"{run}: launches {launched}"
+        if run != "default":
+            assert launched["kernel_unified_attention"] == 0, f"launches {launched}"
+        if run == "rebalance":
+            assert launched["_decode_2h_kernel_gfx1250"] == 1, f"launches {launched}"
+
+    out = outs[path]
+    assert not out.float().isnan().any(), "the kernel left output rows unwritten"
+    ref = _decode_2h_ref(inp, kv_lens)
+    errs = _decode_2h_rel_errs(out, ref, kv_lens)
+    control = _decode_2h_rel_errs(outs["default"], ref, kv_lens, check_empty=False)
+    worst = max(errs, key=lambda row: errs[row] - 1.5 * control[row])
+    assert errs[worst] <= 1.5 * control[worst] + 5e-3, (
+        f"row {worst} (kv_len {kv_lens[worst]}): relative L2 error {errs[worst]:.4f}, "
+        f"default path {control[worst]:.4f}"
+    )
+
+
+_DECODE_2H_GRAPH_KERNEL = {
+    "streamk": "_decode_2h_streamk_kernel_gfx1250",
+    "rebalance": "_decode_2h_kernel_gfx1250",
+}
+
+
+@pytest.mark.parametrize("path", list(_DECODE_2H_GRAPH_KERNEL))
+@torch.inference_mode()
+def test_unified_attn_decode_2h_graph_replay(path, monkeypatch):
+    """The two-KV-head decode under CUDA-graph replay. The graph is captured with short
+    contexts (a small max_seqlen_k) and replayed with long ones, as in serving: the
+    replay gives bitwise the eager call's output for the live lengths, two replays are
+    bitwise the same, and the stream-K kernel leaves its unit counters at zero."""
+    if not IS_DEVICE_ARCH_GFX12:
+        pytest.skip("the two-KV-head decode kernels are gfx1250 only")
+    module = sys.modules[unified_attention.__module__]
+    spies = _decode_2h_path(monkeypatch, path)
+    capacity = 32768
+    num_seqs = 48
+    inp = _decode_2h_inputs([capacity] * num_seqs, (64, 8), torch.bfloat16, True)
+    lens_a = _decode_2h_mixed_lens(num_seqs, 2048, seed=3)
+    lens_b = _decode_2h_mixed_lens(num_seqs, capacity, seed=4)
+    lens = inp["seqused_k"]
+    lens.copy_(torch.tensor(lens_b, dtype=lens.dtype, device="cuda"))
+    # the eager call compiles the kernels and allocates the zeroed counters
+    inp["max_seqlen_k"] = max(lens_b)
+    inp["out"].fill_(float("nan"))
+    eager = _decode_2h_call(inp, backend="gluon").clone()
+
+    lens.copy_(torch.tensor(lens_a, dtype=lens.dtype, device="cuda"))
+    inp["max_seqlen_k"] = max(lens_a)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _decode_2h_call(inp, backend="gluon")
+    lens.copy_(torch.tensor(lens_b, dtype=lens.dtype, device="cuda"))
+    inp["out"].fill_(float("nan"))
+    graph.replay()
+    first = inp["out"].clone()
+    inp["out"].fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert len(spies[_DECODE_2H_GRAPH_KERNEL[path]].grids) == 2
+    if path == "rebalance":
+        assert len(spies["_reduce_segments_split_rebalance_kernel_gfx1250"].grids) == 2
+    assert not spies["kernel_unified_attention"].grids, "the default path ran"
+    assert not eager.float().isnan().any(), "the kernels left output rows unwritten"
+    assert torch.equal(first, eager), "the replay differs from the eager call"
+    assert torch.equal(first, inp["out"]), "two replays differ"
+    for buf in module._decode_2h_streamk_counter_bufs.values():
+        assert not buf.any(), "the stream-K kernel left a unit counter set"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["bf16", "shuffled", "gqa4", "window", "skip_reduce", "backend_triton"],
+)
+@torch.inference_mode()
+def test_unified_attn_decode_2h_gate_gfx1250(case, monkeypatch):
+    """Calls outside the two-KV-head decode's support take the default path, also
+    with all the attn_decode_2h rows on."""
+    if not IS_DEVICE_ARCH_GFX12:
+        pytest.skip("the two-KV-head decode kernels are gfx1250 only")
+    module = sys.modules[unified_attention.__module__]
+    # all the rows on, from one sequence on
+    lookup = module.get_unified_attention_config
+
+    def get_config(op, params, backend="triton", arch=None):
+        config = lookup(op, params, backend=backend, arch=arch)
+        if op == "attn_decode_2h":
+            for row in ("SPLIT_REBALANCE", "STREAMK"):
+                if row in config:
+                    config[row]["MIN_SEQS"] = 1
+        return config
+
+    monkeypatch.setattr(module, "get_unified_attention_config", get_config)
+    spies = {}
+    for name in ("_decode_2h_kernel_gfx1250", "_decode_2h_streamk_kernel_gfx1250"):
+        spies[name] = _LaunchSpy(getattr(module, name))
+        monkeypatch.setattr(module, name, spies[name])
+
+    kv_lens = _decode_2h_mixed_lens(32, 8192, seed=5)
+    dtype = torch.bfloat16 if case == "bf16" else e4m3_dtype
+    num_heads = (32, 8) if case == "gqa4" else (64, 8)
+    shuffled = case == "shuffled"
+    max_pages = (max(kv_lens) + 63) // 64
+    data = generate_data(
+        seq_lens=[(1, kv) for kv in kv_lens],
+        num_blocks=len(kv_lens) * max_pages + 1,
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        shuffled_kv_cache=shuffled,
+        use_q_descale=False,
+        use_kv_descale=False,
+    )
+    query, key_cache, value_cache, sinks, output, cu_q, lens = (
+        data[0],
+        data[3],
+        data[4],
+        data[5],
+        data[6],
+        data[7],
+        data[8],
+    )
+    block_table = data[13]
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_q,
+        seqused_k=lens,
+        max_seqlen_q=1,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=64**-0.5,
+        causal=True,
+        window_size=(127, 0) if case == "window" else (-1, -1),
+        block_table=block_table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=sinks,
+        shuffled_kv_cache=shuffled,
+        skip_reduce=case == "skip_reduce",
+        backend="triton" if case == "backend_triton" else "gluon",
+    )
+    torch.cuda.synchronize()
+    launched = {name: len(spy.grids) for name, spy in spies.items()}
+    assert not any(launched.values()), f"{case}: launches {launched}"

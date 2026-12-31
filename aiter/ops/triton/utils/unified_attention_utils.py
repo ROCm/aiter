@@ -46,6 +46,10 @@ SPLIT_PROGRAMS_PER_CU in a kv_split entry splits KV by each sequence's real leng
 (bf16 Q, head size 64, up to 4 query heads per KV head). The split also needs
 its other SPLIT_* keys in the kv_split, attn_3d and reduce entries; see
 _length_aware_split.
+
+attn_decode_2h (gfx1250 Gluon only) turns on the two-KV-head decode kernels for an
+entry: a PRODUCER row runs the split-KV producer, a STREAMK row the stream-K kernel.
+An entry without these rows keeps the default decode path.
 """
 
 import copy
@@ -64,7 +68,14 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_2d_deterministic", "attn_3d", "reduce", "kv_split")
+_OPS = (
+    "attn_2d",
+    "attn_2d_deterministic",
+    "attn_3d",
+    "reduce",
+    "kv_split",
+    "attn_decode_2h",
+)
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -445,7 +456,8 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split.
+        op: attn_2d | attn_2d_deterministic | attn_3d | reduce | kv_split |
+            attn_decode_2h.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.

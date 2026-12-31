@@ -193,7 +193,7 @@ def reduce_segments_split_rebalance_gluon(
     NSPEC: gl.constexpr = SPEC // HALF
 
     seq_idx = gl.minimum(token // SEQLEN_Q, num_seqs - 1)
-    seq_len = gl.load(seq_lens_ptr + seq_idx)
+    seq_len = gl.load(seq_lens_ptr + seq_idx).to(gl.int32)
     if segm_tiles_ptr is not None:
         tiles_per_segment = gl.load(segm_tiles_ptr)
     else:
@@ -266,6 +266,8 @@ def reduce_segments_split_rebalance_gluon(
     segm_max = gl.where(live, segm_max, float("-inf"))
     segm_expsum = gl.where(live, segm_expsum, 0.0)
     overall_max = gl.max(segm_max, axis=0)
+    # a context with no live segment keeps sum 0, so its output stays 0, not NaN
+    overall_max = gl.where(overall_max > float("-inf"), overall_max, 0.0)
     overall_expsum = gl.sum(segm_expsum * gl.exp2(segm_max - overall_max), axis=0)
 
     # the merge steps' [SB, D] / [SB] views of the pass in LDS
