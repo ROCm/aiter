@@ -513,7 +513,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     assert not bf16_head_tokens or dynamic
     assert not epi_lean or (quant_fp8 and scatter_vec == 8 and elem_view_stores)
     epi_vec = int(epi_lean) >= 2
-    assert not epi_vec or (scale_stage is not None and merge is None and topk <= 8)
+    assert not epi_vec or (scale_stage is not None and merge is None and topk <= 16)
     assert not route_i8 or epi_lean
     assert scale_stage is None or quant_fp8
     assert not wide_bf16 or (dynamic and not lean and not epi_lean and tok_off is None)

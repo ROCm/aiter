@@ -2,8 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """CPU tests of the IOD-placed MoE weight layout (aiter.ops.flydsl.iod_locality):
-unit addresses and homes, the packer against the stock shuffles, and the
-kernels' schedule."""
+unit addresses and homes, the packer against the stock shuffles, reading and
+writing placed experts in the stock layout, and the kernels' schedule."""
 
 import gc
 import weakref
@@ -127,6 +127,161 @@ def test_pack_matches_stock_shuffles(N, K, gate_up):
     b_slot, s_slot = (torch.from_numpy(x) for x in il.unit_slots(E, N, K))
     assert torch.equal(out_w.reshape(-1, il.GRAN)[b_slot], ref_b)
     assert torch.equal(out_s.reshape(-1, il.SC_UNIT)[s_slot], ref_sc)
+
+
+def _raw_and_stock(E, N, K, gate_up, seed):
+    g = torch.Generator().manual_seed(seed)
+    w = torch.randint(0, 256, (E, N, K // 2), dtype=torch.uint8, generator=g)
+    s = torch.randint(0, 256, (E, N, K // 32), dtype=torch.uint8, generator=g)
+    ref_w = shuffle_weight(
+        interleave_gate_up_rows(w) if gate_up else w, layout=(16, 16)
+    )
+    ref_s = shuffle_scale_n32k4(s, E, is_guinterleave=gate_up, gate_up=gate_up)
+    return w, s, ref_w, ref_s
+
+
+def _check_experts_round_trip(monkeypatch, pw, ps, ref_w, ref_s, expected=None):
+    """read_experts gives the stock experts; after write_experts of permuted
+    stock experts, every expert reads back permuted, and the placement equals
+    ``expected(perm)`` (the permuted experts placed) when given. Exercises both
+    default ``_CHUNK_BYTES`` and forced multi-chunk boundaries."""
+    E = ref_w.shape[0]
+    empty = torch.empty(0, dtype=torch.long)
+    il.read_experts(pw, ps, empty, ref_w[:0].clone(), ref_s[:0].clone())
+    il.write_experts(pw, ps, empty, ref_w[:0], ref_s[:0])
+    pick = torch.arange(E - 1).flip(0) if E > 3 else torch.tensor([E - 1, 0])
+    out_w = torch.empty((len(pick), *ref_w.shape[1:]), dtype=ref_w.dtype)
+    out_s = torch.empty((len(pick), *ref_s.shape[1:]), dtype=ref_s.dtype)
+    il.read_experts(pw, ps, pick, out_w, out_s)
+    assert torch.equal(out_w, ref_w[pick])
+    assert torch.equal(out_s, ref_s[pick])
+    every = torch.arange(E)
+    perm = every.flip(0)
+    il.write_experts(pw, ps, perm, ref_w, ref_s)
+    back_w, back_s = torch.empty_like(ref_w), torch.empty_like(ref_s)
+    il.read_experts(pw, ps, every, back_w, back_s)
+    assert torch.equal(back_w, ref_w[perm])
+    assert torch.equal(back_s, ref_s[perm])
+    if expected is not None:
+        exp_w, exp_s = expected(perm)
+        assert torch.equal(pw, exp_w)
+        assert torch.equal(ps, exp_s)
+    # Forced multi-chunk round-trip (with partial tail when E > 3).
+    want_step = 2 if E > 3 else 1
+    expert_bytes = ref_w.shape[1] * ref_w.shape[2]
+    chunk = want_step * expert_bytes
+    assert il._experts_per_chunk(expert_bytes // il.GRAN, 0) == 1
+    if want_step > 1:
+        assert (
+            il._experts_per_chunk(expert_bytes // il.GRAN, chunk - 1) == want_step - 1
+        )
+    with monkeypatch.context() as mp:
+        mp.setattr(il, "_CHUNK_BYTES", chunk)
+        assert il._experts_of(pw, ps, pick, out_w, out_s)[2] == want_step
+        out_w.zero_()
+        out_s.zero_()
+        il.read_experts(pw, ps, pick, out_w, out_s)
+        assert torch.equal(out_w, ref_w[perm[pick]])
+        assert torch.equal(out_s, ref_s[perm[pick]])
+        il.write_experts(pw, ps, every, ref_w, ref_s)
+        back_w.zero_()
+        back_s.zero_()
+        il.read_experts(pw, ps, every, back_w, back_s)
+        assert torch.equal(back_w, ref_w)
+        assert torch.equal(back_s, ref_s)
+        if expected is not None:
+            exp_w, exp_s = expected(every)
+            assert torch.equal(pw, exp_w)
+            assert torch.equal(ps, exp_s)
+
+
+@pytest.mark.parametrize("N,K", [(1280, 2560), (2560, 640), (4608, 5120)])
+@pytest.mark.parametrize("gate_up", [False, True])
+def test_compact_experts_in_stock_layout(monkeypatch, N, K, gate_up):
+    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    w, s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N + K)
+
+    def place(w, s):
+        out_w = torch.empty_like(w)
+        out_s = torch.empty((E, N // 32, K), dtype=torch.uint8)
+        il.pack_reference(w, s, out_w, out_s, interleave=gate_up)
+        return out_w, out_s
+
+    pw, ps = place(w, s)
+    il.register(pw, ps, N, K, w13=gate_up)
+    _check_experts_round_trip(
+        monkeypatch, pw, ps, ref_w, ref_s, lambda p: place(w[p], s[p])
+    )
+
+
+def test_experts_refuse_unplaced_pair():
+    N, K = 2560, 640
+    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    w, s, ref_w, ref_s = _raw_and_stock(E, N, K, False, 0)
+    pw, ps = torch.empty_like(w), torch.empty((E, N // 32, K), dtype=torch.uint8)
+    il.pack_reference(w, s, pw, ps)
+    il.register(pw, ps, N, K, w13=False)
+    one = torch.tensor([0])
+    out_w, out_s = ref_w[:1].clone(), ref_s[:1].clone()
+    for weight, scale in ((ref_w, ref_s), (pw, ref_s)):
+        with pytest.raises(ValueError, match="not IOD-placed together"):
+            il.read_experts(weight, scale, one, out_w, out_s)
+        with pytest.raises(ValueError, match="not IOD-placed together"):
+            il.write_experts(weight, scale, one, out_w, out_s)
+    # Same byte count, wrong shape.
+    flat_w = out_w.view(1, 2 * N, K // 4)
+    flat_s = out_s.view(1, N, K // 32)
+    for io in (il.read_experts, il.write_experts):
+        with pytest.raises(ValueError, match="experts take"):
+            io(pw, ps, one, flat_w, out_s)
+        with pytest.raises(ValueError, match="experts take"):
+            io(pw, ps, one, out_w, flat_s)
+        with pytest.raises(ValueError, match="experts take"):
+            io(pw, ps, one, out_w, out_s[:, :1])
+
+
+@pytest.mark.parametrize("N,K", [(1280, 2560), (2560, 640), (4608, 5120), (768, 8192)])
+@pytest.mark.parametrize("gate_up", [False, True])
+def test_loc1_experts_in_stock_layout(monkeypatch, N, K, gate_up):
+    from aiter.ops import shuffle as shuf
+    from aiter.ops.flydsl import iod_loc1
+
+    E = next(e for e in range(2, 4 * il.SC_PER_GRAN) if il.fits(e, N, K))
+    raw_w, raw_s, ref_w, ref_s = _raw_and_stock(E, N, K, gate_up, N * K)
+    rng = np.random.default_rng(N + K)
+    phases = {}
+
+    def probe(t):
+        pages = t.nbytes // iod_loc1.PAGE + 2
+        phase = phases.setdefault(t.nbytes, rng.integers(0, 2, pages))
+        return phase, 0, np.ones(1), [0]
+
+    monkeypatch.setattr(shuf, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(iod_loc1, "_probe", probe)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    monkeypatch.setattr(iod_loc1, "_storage_unfit", lambda t: None)
+    pw, ps = iod_loc1.try_place(raw_w, raw_s, E, gate_up)
+    assert not torch.equal(pw, ref_w)
+    _check_experts_round_trip(monkeypatch, pw, ps, ref_w, ref_s)
+
+    key, one = pw.data_ptr(), torch.tensor([0])
+    assert key in il._UNIT_INDEX
+    out_w, out_s = ref_w[:1].clone(), ref_s[:1].clone()
+    # Re-registering as Compact drops the cached LOC1 device index.
+    il.register(pw, ps, N, K, w13=gate_up)
+    assert key not in il._UNIT_INDEX
+    il.read_experts(pw, ps, one, out_w, out_s)
+    assert key not in il._UNIT_INDEX
+    # Freeing the weight drops its cached device index with its entry.
+    pw2, ps2 = iod_loc1.try_place(raw_w, raw_s, E, gate_up)
+    key2 = pw2.data_ptr()
+    assert key2 not in il._UNIT_INDEX
+    il.read_experts(pw2, ps2, one, out_w, out_s)
+    assert key2 in il._UNIT_INDEX
+    del pw, ps, pw2, ps2
+    gc.collect()
+    assert key2 not in il._UNIT_INDEX
 
 
 def test_weight_and_scale_lifetime(monkeypatch):

@@ -1194,6 +1194,345 @@ def test_triton_unified_attn_decode_page_size_1(
     )
 
 
+@torch.inference_mode()
+def test_triton_unified_attn_3d_long_kv() -> None:
+    """Verify the Kimi-K3 DSpark draft shape with a 1M graph bound and 20K live KV."""
+    if DEVICE_ARCH not in ("gfx942", "gfx950", "gfx1250"):
+        pytest.skip(f"skip {DEVICE_ARCH}")
+    torch.cuda.empty_cache()
+    seq_lens = [(4, 20000), (4, 9000), (4, 300), (4, 13000)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        _,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        _,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=1024,
+        block_size=128,
+        head_size=64,
+        num_heads=(8, 2),
+        q_dtype=torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+    )
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=1 << 20,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[x[0] for x in seq_lens],
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+
+    _assert_request_rel_l2(output, ref_output, seq_lens)
+
+
+def _length_aware_seq_lens(batch: str, query_len: int):
+    if batch in ("skewed", "skewed_300", "skewed_empty"):
+        # one long request among short ones, as a long-context draft batch; 300
+        # requests take more than one step over seq_lens in the kernels
+        rng = random.Random(7)
+        short = [
+            rng.randint(200, 3000) for _ in range(299 if batch == "skewed_300" else 31)
+        ]
+        if batch == "skewed_empty":
+            # padded slots of a CUDA graph batch have no KV
+            short = [0 if i % 8 == 0 else kv for i, kv in enumerate(short)]
+        return [(query_len, 120_000)] + [(query_len, kv) for kv in short]
+    if batch == "single_8k":
+        return [(query_len, 8192)]
+    if batch == "short_empty":
+        return [(query_len, 1024)] * 7 + [(query_len, 0)]
+    return [(query_len, 8192)] * 32
+
+
+def _length_aware_pages(page_counts):
+    """Return a KV cache size and block table with only the pages each request uses.
+
+    Each request gets its own random pages, so skewed_300 does not need ~37 GB of K/V.
+    """
+    num_blocks = sum(page_counts) + 64  # spare pages no request owns
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    block_tables = torch.randint(
+        num_blocks,
+        (len(page_counts), max(page_counts)),
+        generator=rng,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    counts = torch.tensor(page_counts, device="cuda")
+    owned = torch.arange(block_tables.shape[1], device="cuda") < counts[:, None]
+    pages = torch.randperm(num_blocks, generator=rng, device="cuda")
+    block_tables[owned] = pages[: sum(page_counts)].to(torch.int32)
+    return num_blocks, block_tables
+
+
+@pytest.mark.parametrize(
+    "batch, num_heads, max_query_len, option, seqused_k_dtype, captured_max_seqlen_k",
+    [
+        pytest.param("skewed", (8, 2), 1, None, torch.int32, False, id="decode-head"),
+        pytest.param(
+            "skewed", (8, 1), 1, "sinks", torch.int32, False, id="gqa8-fallback"
+        ),
+        pytest.param(
+            "short_empty", (8, 2), 1, None, torch.int32, True, id="short-table"
+        ),
+        pytest.param(
+            "single_8k", (64, 64), 1, None, torch.int32, True, id="single-row"
+        ),
+        pytest.param(
+            "skewed_300", (8, 2), 2, None, torch.int32, False, id="verify-two-blocks"
+        ),
+        pytest.param(
+            "skewed_empty", (8, 2), 4, None, torch.int64, True, id="verify-empty-int64"
+        ),
+        pytest.param(
+            "uniform", (8, 2), 8, None, torch.int32, False, id="verify-full-query-block"
+        ),
+    ]
+    + [
+        pytest.param(
+            "skewed", (8, 2), 4, option, torch.int32, False, id=f"verify-{option}"
+        )
+        for option in ("shuffled_kv_cache", "softcap", "qq_bias", "sinks")
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_3d_length_aware_split(
+    batch: str,
+    num_heads: tuple[int, int],
+    max_query_len: int,
+    option: str | None,
+    seqused_k_dtype: torch.dtype,
+    captured_max_seqlen_k: bool,
+) -> None:
+    """Compare decode and verify with the real KV maximum or a 1M upper bound."""
+    if DEVICE_ARCH not in ("gfx942", "gfx950"):
+        pytest.skip(f"skip {DEVICE_ARCH}")
+    if batch.endswith("_empty") and DEVICE_ARCH != "gfx950":
+        pytest.skip("zero-length padded rows require the gfx950 split kernels")
+    _check_split_outputs(
+        _length_aware_seq_lens(batch, max_query_len),
+        num_heads,
+        option,
+        seqused_k_dtype,
+        captured_max_seqlen_k,
+        pad_table=batch == "single_8k",
+    )
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize(
+    "num_seqs, overrides",
+    [
+        pytest.param(17, {16: 120_017}, id="partial-group-tail"),
+        pytest.param(32, {1: 32_769, 2: 120_017}, id="multiple-candidates"),
+        pytest.param(64, {1: 65_536, 32: 32_768, 33: 65_537}, id="group-thresholds"),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_3d_length_aware_decode(
+    num_seqs: int, overrides: dict[int, int]
+) -> None:
+    """Check the last partial group and the outlier thresholds in adjacent groups."""
+    lengths = [1 + (row * 7919) % 3000 for row in range(num_seqs)]
+    lengths[0] = 0
+    for row, length in overrides.items():
+        lengths[row] = length
+    _check_split_outputs(
+        [(1, length) for length in lengths],
+        (8, 2),
+        None,
+        torch.int64,
+        True,
+        pad_table=True,
+    )
+
+
+@torch.inference_mode()
+def test_triton_unified_attn_3d_length_aware_masked_segments() -> None:
+    """A long request's first merge blocks have only -inf maxima and its last segment's
+    finite maximum is far below 0. The merge must keep it, not output 0."""
+    kv_lens, query_len, block_size = [120000] + [256] * 7, 4, 128
+    heads, kv_heads, head_size, num_seqs = 8, 2, 64, len(kv_lens)
+    pages = triton.cdiv(max(kv_lens), block_size)
+    q = torch.ones(
+        num_seqs * query_len, heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    shape = (pages, block_size, kv_heads, head_size)
+    k = torch.full(shape, -1.0, dtype=torch.float32, device="cuda").to(e4m3_dtype)
+    v = torch.ones(shape, dtype=torch.float32, device="cuda").to(e4m3_dtype)
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    out = torch.full_like(q, float("nan"))
+    int32 = {"dtype": torch.int32, "device": "cuda"}
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=torch.arange(num_seqs + 1, **int32) * query_len,
+        seqused_k=torch.tensor(kv_lens, **int32),
+        max_seqlen_q=query_len,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=2.0,  # each score is -64 * 2 = -128 before the ALiBi bias
+        causal=True,
+        window_size=(-1, -1),
+        block_table=torch.arange(pages, **int32).repeat(num_seqs, 1),
+        softcap=0,
+        q_descale=None,
+        k_descale=one,
+        v_descale=one,
+        # -1e37 per key of distance: all but the nearest ~34 keys score -inf
+        alibi_slopes=torch.full((heads,), 1e37, dtype=torch.float32, device="cuda"),
+        backend="triton",
+    )
+    # every value is 1, so any weighting of the visible keys gives 1
+    torch.testing.assert_close(out, torch.ones_like(out))
+
+
+def _check_split_outputs(
+    seq_lens, num_heads, option, seqused_k_dtype, captured_max_seqlen_k, pad_table=False
+):
+    torch.cuda.empty_cache()
+    block_size = 128
+    max_query_len = max(query_len for query_len, _ in seq_lens)
+    num_blocks, block_tables = _length_aware_pages(
+        [triton.cdiv(kv, block_size) for _, kv in seq_lens]
+    )
+    if pad_table:
+        block_tables = torch.nn.functional.pad(
+            block_tables, (0, (1 << 20) // block_size - block_tables.shape[1])
+        )
+    shuffled_kv_cache = option == "shuffled_kv_cache"
+    (
+        query,
+        key_cache,
+        value_cache,
+        maybe_shuffled_key_cache,
+        maybe_shuffled_value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_seqlen_q,
+        max_kv_len,
+        scale,
+        window_size,
+        _,  # block_tables come from _length_aware_pages
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=num_blocks,
+        block_size=block_size,
+        head_size=64,
+        num_heads=num_heads,
+        q_dtype=torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+    # +10 puts exp(sink) near the 120K score sum, so each request moves >=24%
+    sinks = sinks + 10.0 if option == "sinks" else None
+    # the scores here are ~0.1; a cap of 0.1 moves each request ~5%, past the bound
+    soft_cap = 0.1 if option == "softcap" else None
+    qq_bias = None
+    if option == "qq_bias":
+        qq_bias = torch.randn(
+            max_query_len, max_query_len, dtype=torch.float32, device="cuda"
+        )
+
+    output.fill_(float("nan"))  # the reduce must write every row
+    unified_attention(
+        q=query,
+        k=maybe_shuffled_key_cache,
+        v=maybe_shuffled_value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens.to(seqused_k_dtype),
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=1 << 20 if captured_max_seqlen_k else max_kv_len,
+        backend="triton",
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=soft_cap or 0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sinks=sinks,
+        qq_bias=qq_bias,
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[q for q, _ in seq_lens],
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        soft_cap=soft_cap,
+        sinks=sinks,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        qq_bias=qq_bias,
+    )
+
+    # a dropped or doubly merged segment moves it far past the bound
+    _assert_request_rel_l2(output, ref_output, seq_lens)
+
+
 @pytest.mark.parametrize(
     "seq_lens",
     [

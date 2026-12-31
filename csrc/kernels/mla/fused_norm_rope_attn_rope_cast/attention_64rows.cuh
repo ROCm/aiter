@@ -1072,7 +1072,11 @@ __device__ inline void compute_pv(char* smem,
     constexpr int P_CHUNK_BYTES = T::WARP_SIZE * T::dwordx4_size;
     constexpr int SM_SLOTS      = (B2_STEP + 1) * (PV_GROUPS<T> - 1);
 
-    const auto fac = __builtin_bit_cast(vector_t<D_ACC, T::NUM_WARPS>, lds_read_b128_v(xchg.fac));
+    // SingleTileH64 has no previous PV result to rescale. Do not issue an unused
+    // inline LDS read whose destination could be reused before lgkmcnt retires it.
+    vector_t<D_ACC, T::NUM_WARPS> fac;
+    if constexpr(!T::COMBINE_ROWS)
+        fac = __builtin_bit_cast(decltype(fac), lds_read_b128_v(xchg.fac));
     load_v_tile<T, 0>(smem, u_rv, v_lane_off, v_v);
     p_chunk_t p_oth[PV_GROUPS<T> - 1][T::GEMM1_E_K];
     static_for<PV_GROUPS<T> - 1>([&](auto r) {
@@ -1086,10 +1090,13 @@ __device__ inline void compute_pv(char* smem,
     s_waitcnt_lgkmcnt(number<P_READS<T> + V_TR_PER_TILE<T>>{});
     __builtin_amdgcn_sched_barrier(0);
 
-    bool rescale = false;
-    static_for<PV_GROUPS<T>>([&](auto g) { rescale |= fac[g.value] != D_ACC(1.0f); });
-    if(__builtin_amdgcn_ballot_w64(rescale) != 0)
-        scale_o<T>(v_o, fac, warp_id);
+    if constexpr(!T::COMBINE_ROWS)
+    {
+        bool rescale = false;
+        static_for<PV_GROUPS<T>>([&](auto g) { rescale |= fac[g.value] != D_ACC(1.0f); });
+        if(__builtin_amdgcn_ballot_w64(rescale) != 0)
+            scale_o<T>(v_o, fac, warp_id);
+    }
 
     static_for<PV_STEPS<T>>([&](auto st) {
         constexpr int step    = st.value;
@@ -1116,11 +1123,12 @@ __device__ inline void compute_pv(char* smem,
                 else
                     return p_oth[r.value - 1][ks];
             }();
-            // Expose MFMA dependencies to LLVM for checked split segments.
-            if constexpr(CompilerMFMA)
+            // The first SingleTileH64 MFMA for each output starts at zero. Let LLVM
+            // encode it directly or enforce the VALU-to-MFMA delay on SrcC.
+            if constexpr(CompilerMFMA || (T::COMBINE_ROWS && ks == 0))
             {
                 auto acc = mfma_pv(p_op, v_op, o_tiles[ot]);
-                // Keep checked-path accumulators in VGPRs between compiler-visible
+                // Keep accumulators in VGPRs between compiler-visible
                 // MFMAs, without retaining a second full accumulator bank in AGPRs.
                 asm volatile("" : "+v"(acc));
                 o_tiles[ot] = acc;
