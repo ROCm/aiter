@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
-"""Direct FP32 FMA convolution for dense NCDHW and NDHWC activations on supported GPUs."""
+"""FP32 convolution for dense NCDHW and NDHWC activations on supported GPUs."""
 
 import functools
 import json
@@ -52,16 +52,40 @@ def _config(arch, shape, co, stride, oh, ow, single):
 
 
 # Exact full-convolution overrides for batch one and unit strides.
+# The vertical tiles use temporal Winograd. Other tiles use direct FMA.
+_WINOGRAD_GFX = ("gfx1100", "gfx1150", "gfx1151", "gfx1201")
+_WINOGRAD = ((6, 4, 384, 384, False), 32, 3)
+_WINOGRAD_SMALL = ((6, 4, 128, 128, False), 16, 3)
+
 # (arch, C, D, H, W, O, weight_last) -> (strip tile, channel split, output depth tile).
 _NDHWC_FULL_TILES = {
-    ("gfx1100", 128, 5, 38, 66, 128, False): ((8, 4, 256, 128, False), 32, 3),
-    ("gfx1100", 256, 5, 20, 34, 512, False): ((8, 4, 256, 128, False), 32, 3),
-    ("gfx1201", 128, 5, 38, 66, 128, False): ((16, 2, 32, 32, False), 32, 3),
-    ("gfx1201", 256, 5, 20, 34, 512, False): ((16, 2, 32, 32, False), 32, 3),
     ("gfx1100", 12, 3, 74, 130, 160, False): ((8, 8, 128, 32, False), 4, 1),
     ("gfx1100", 512, 3, 11, 18, 512, True): ((16, 4, 256, 32, True), 32, 1),
-    ("gfx1151", 128, 5, 38, 66, 128, True): ((16, 8, 128, 64, True), 32, 1),
+    **{
+        (arch, 128, 5, 38, 66, 128, weight_last): (
+            _WINOGRAD_SMALL if arch == "gfx1150" else _WINOGRAD
+        )
+        for arch in _WINOGRAD_GFX
+        for weight_last in (False, True)
+    },
+    **{
+        (arch, 256, 5, 20, 34, 512, weight_last): _WINOGRAD
+        for arch in _WINOGRAD_GFX
+        for weight_last in (False, True)
+        if not (arch == "gfx1150" and weight_last)
+    },
 }
+
+
+def _full_tile(arch, c, d, h, w, co, weight_last, device):
+    key = (arch, c, d, h, w, co, weight_last)
+    # At this shape only the 12-CU part benefits from the smaller tile.
+    if (
+        key == ("gfx1150", 256, 5, 20, 34, 512, True)
+        and torch.cuda.get_device_properties(device).multi_processor_count == 12
+    ):
+        return _WINOGRAD_SMALL
+    return _NDHWC_FULL_TILES.get(key)
 
 
 def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
@@ -157,6 +181,7 @@ def conv3d_fp32(
     explicit contiguous [N, D, H, W, C] input and output. When both formats
     are contiguous the default is NCDHW. Weights always have OIDHW shape,
     with either contiguous or channels_last_3d storage for NDHWC activations.
+    Selected NDHWC shapes use a temporal Winograd transform in FP32.
     Bias is contiguous. Apply spatial padding before calling.
     Temporal padding is zero unless causal_keyframe=True, which requires D=1
     and implies exactly two leading zero planes. Only the last filter plane
@@ -217,7 +242,7 @@ def conv3d_fp32(
     depth_tile = 1
     override = None
     if channels_last and n == 1 and (st, sh, sw) == (1, 1, 1) and not causal_keyframe:
-        override = _NDHWC_FULL_TILES.get((arch, c, d, h, w, co, weight_last))
+        override = _full_tile(arch, c, d, h, w, co, weight_last, x.device)
     if override is not None:
         tile, split, depth_tile = override
     elif channels_last:
