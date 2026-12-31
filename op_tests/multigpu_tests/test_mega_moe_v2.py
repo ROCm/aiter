@@ -128,6 +128,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     fused_layout_supported,
     small_m_cu_supported,
 )
+from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import _decode_quantizes
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
     _CACHED_W_MIN_ROWS,
     _HOT_EXPERT_MIN_ROWS,
@@ -1026,19 +1027,21 @@ def _check_large_m_edges(
         torch.equal(null_output, eager_output), device, dist.ReduceOp.MIN
     ):
         raise AssertionError(f"bs={tokens} the null stream changed the output")
-    # The kernel reads scales as E8M0 bytes: another 1-byte dtype is refused before any launch.
+    # The kernel reads scales as E8M0 bytes: another 1-byte dtype is refused before any launch, by the scale check
+    # itself (the other inputs are those the launch takes: the decode kernel quantizes BF16 rows).
     x_q, x_scale = large.quantize(x)
+    config = large.launch_config(moe.mtpr)
+    if _decode_quantizes(config.gemm1_knobs.decode, large._a_dtype, shared_add=False):
+        x_q = x
     try:
         large._run_fused(
-            x_q,
-            weights,
-            x_scale.view(torch.float8_e4m3fn),
-            ids,
-            None,
-            large.launch_config(moe.mtpr),
+            x_q, weights, x_scale.view(torch.float8_e4m3fn), ids, None, config
         )
-    except ValueError:
-        pass
+    except ValueError as error:
+        if "scales must be E8M0" not in str(error):
+            raise AssertionError(
+                f"the call was refused before its scale check: {error}"
+            ) from error
     else:
         raise AssertionError("the large-input kernel accepted float8_e4m3fn scales")
 
@@ -1955,11 +1958,12 @@ def _routes_m_tile(ctx, args):
 
 def _routes_timing(ctx, args):
     """Per --time-bs: the routed call, and the large-input route where built and not the call's own, each a graph
-    of --time-calls calls; --check-time-acc first checks both at that size against the fp32 reference.
+    of --time-calls calls; --check-time-acc first checks both at that size against the fp32 reference. --zipf skews
+    the routes of every timed call.
     """
     moe, rank, device, net = ctx.moe, ctx.rank, ctx.device, ctx.net
     for n in args.time_bs:
-        if n <= ctx.x.shape[0]:
+        if n <= ctx.x.shape[0] and not args.zipf:
             tx, tw, ti = (
                 ctx.x[:n].contiguous(),
                 ctx.w[:n].contiguous(),
@@ -1977,6 +1981,7 @@ def _routes_timing(ctx, args):
                 force_fanout_boundary=False,
                 inject_invalid_route=False,
                 force_padding_boundary=False,
+                zipf=args.zipf,
             )
         ctx.bind(0, 0)
         route = moe._route(n, n)[0]
@@ -2020,6 +2025,8 @@ def _routes_timing(ctx, args):
         if rank == 0:
             routed = res[paths[0][0]]
             line = f"[TIME] bs/rank={n:5d} {paths[0][0]}={routed:8.1f}us"
+            if args.zipf:
+                line += f" zipf={args.zipf:g}"
             if "large_m" in res:
                 large = res["large_m"]
                 line += f" large_m={large:8.1f}us speedup={large / routed:.3f}x"
@@ -2277,6 +2284,7 @@ def _routes_shared_in(ctx, args):
             force_fanout_boundary=False,
             inject_invalid_route=False,
             force_padding_boundary=False,
+            zipf=args.zipf,
         )
         fused = _time_replays(
             lambda x=x, w=w, ids=ids, n=n: moe.forward(
@@ -2879,11 +2887,41 @@ def _run_ci(args, rank, world, device):
         print("[RESULT] ALL PASS", flush=True)
 
 
+def _size_capacity(args, batch_size):
+    """Capacity of the size suite's instance for ``batch_size`` rows a rank."""
+    # The large-input kernel starts at LARGE_M_MTPRS[0]; --expect-large-m builds it alone (no small-input capacity).
+    min_mtpr = LARGE_M_MTPRS[0] if args.expect_large_m else 16
+    return args.max_tok_per_rank or max(min_mtpr, _next_power_of_two(batch_size))
+
+
+def _check_size_rows(args, world):
+    """Refuse the rows an instance of the size suite cannot take. Every rank checks the rows of all ranks before the
+    first launch: one that found only its own out of range would leave its peers waiting in the launch.
+    """
+    if args.max_tok_per_rank is not None and args.max_tok_per_rank < max(
+        args.batch_sizes
+    ):
+        raise ValueError("--max-tok-per-rank must cover the largest batch size")
+    rows = args.rank_tokens_list
+    if not rows:
+        return
+    if len(rows) != world:
+        raise ValueError("--rank-tokens must contain one value per rank")
+    if min(rows) < 0:
+        raise ValueError("--rank-tokens must not be negative")
+    for batch_size in args.batch_sizes:
+        capacity = _size_capacity(args, batch_size)
+        if max(rows) > capacity:
+            raise ValueError(
+                f"--rank-tokens: {max(rows)} rows on rank {rows.index(max(rows))} exceed the {capacity} of the "
+                f"instance of --bs-list {batch_size}; raise it or --max-tok-per-rank"
+            )
+
+
 def _run_sizes(args, rank, world, device):
     batch_sizes, rank_tokens = args.batch_sizes, args.rank_tokens_list
     network = _network(args, world)
-    if args.max_tok_per_rank is not None and args.max_tok_per_rank < max(batch_sizes):
-        raise ValueError("--max-tok-per-rank must cover the largest batch size")
+    _check_size_rows(args, world)
     local_experts = network["experts"] // world
     packed = _quantize_weights(
         network["model_dim"],
@@ -2901,8 +2939,6 @@ def _run_sizes(args, rank, world, device):
     ):
         raise ValueError("--redundant takes a logical routing (no fanout cases)")
     w1, w1_scale, w2, w2_scale, w1_q, w1_ref_scale, w2_q, w2_ref_scale = packed
-    if rank_tokens and len(rank_tokens) != world:
-        raise ValueError("--rank-tokens must contain one value per rank")
     max_bs = max(batch_sizes + rank_tokens)
     x, weights, ids = _make_inputs(
         max_bs,
@@ -2922,8 +2958,6 @@ def _run_sizes(args, rank, world, device):
     if args.redundant:
         ids = _to_physical(ids, network["logical_experts"], args.redundant, 0)
     ref_weights = w1_q, w1_ref_scale, w2_q, w2_ref_scale
-    # The large-input kernel starts at LARGE_M_MTPRS[0]; --expect-large-m builds it alone (no small-input capacity).
-    min_mtpr = LARGE_M_MTPRS[0] if args.expect_large_m else 16
 
     moe = None
     for batch_size in batch_sizes:
@@ -2937,10 +2971,10 @@ def _run_sizes(args, rank, world, device):
                 w1_scale=w1_scale,
                 w2=w2,
                 w2_scale=w2_scale,
-                max_tok_per_rank=args.max_tok_per_rank
-                or max(min_mtpr, _next_power_of_two(batch_size)),
+                max_tok_per_rank=_size_capacity(args, batch_size),
                 large_m_state_slots=args.large_m_state_slots,
                 small_m_mtprs=() if args.expect_large_m else None,
+                combine_wire=args.combine_wire,
                 **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         local_x = x[:local_batch_size].contiguous()
@@ -3028,7 +3062,6 @@ def main():
     size.add_argument("--rank-tokens", default="")
     size.add_argument("--burst-depth", type=int, default=0)
     size.add_argument("--concentrate-experts", type=int, default=0)
-    size.add_argument("--zipf", type=float, default=0.0)
     size.add_argument("--force-fanout-boundary", action="store_true")
     size.add_argument("--inject-invalid-route", action="store_true")
     size.add_argument("--force-padding-boundary", action="store_true")
@@ -3060,11 +3093,17 @@ def main():
         default=[256, 512],
         help="small-input runtime MTPRs",
     )
-    routes.add_argument(
+    parser.add_argument(
+        "--zipf",
+        type=float,
+        default=0.0,
+        help="expert-popularity skew of the routes: every call of the size suite, the timed calls of the routes suite",
+    )
+    parser.add_argument(
         "--combine-wire",
         choices=("auto", "bf16", "fp8"),
         default="auto",
-        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row; fp8 opts "
+        help="MegaMoEV2(combine_wire=...); the routes suite checks that bf16 leaves no non-BF16 combine row; fp8 opts "
         "the DSpark draft's A4W4 large-input route into FP8 combine rows",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
@@ -3113,6 +3152,10 @@ def main():
         "reference adds the dense shared expert",
     )
     args = parser.parse_args()
+    if args.zipf and args.suite not in ("size", "routes"):
+        parser.error(f"--suite {args.suite} does not take --zipf")
+    if args.combine_wire != "auto" and args.suite == "ci":
+        parser.error("--suite ci sets the combine wire of each instance itself")
     if args.quant is None:
         args.quant = "a4w4" if args.network == "muse_spark" else "a8w4"
 

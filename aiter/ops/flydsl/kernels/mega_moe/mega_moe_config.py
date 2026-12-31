@@ -123,6 +123,20 @@ M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # Its EP8 layout, 16 experts a rank.
 M31_EP8_LAYOUT = (8, 16, 6144, 3072)
 M31_EP8_FUSED_LAYOUT = (8, 6144, 3072, 8 * 16, 4)
+# The activation of the EP8 MiniMax-M3.1 kernels with MXFP4 in both routed GEMMs (m31_full_a4w4).
+M31_FULL_A4W4_ACT, M31_FULL_A4W4_LIMIT = "swigluoai", 7.0
+
+
+def m31_full_a4w4_act_violation(act: str, swiglu_limit: float) -> str | None:
+    """The activation limit of m31_full_a4w4 that ``act`` / ``swiglu_limit`` break, None when they keep it."""
+    if act == M31_FULL_A4W4_ACT and float(swiglu_limit) == M31_FULL_A4W4_LIMIT:
+        return None
+    return (
+        f"m31_full_a4w4 requires act={M31_FULL_A4W4_ACT!r} with swiglu_limit={M31_FULL_A4W4_LIMIT}, got "
+        f"act={act!r} with swiglu_limit={swiglu_limit}"
+    )
+
+
 # EP8 GLM-5.2: 256 experts (32 a rank), top-8, 6144x2048, SiLU without a SwiGLU clamp. Its fused routes take the
 # EP8 Kimi-K2.6 tune (fused_base_layout).
 GLM52_EP8_LAYOUT = (8, 32, 6144, 2048)
@@ -255,6 +269,47 @@ def small_m_payload_fits(
     rows = experts_per_rank * slots + 256 + world_size * capacity
     row_bytes = model_dim // 2 if quant == "a4w4" else model_dim
     return rows * row_bytes <= SMALL_M_PAYLOAD_ABI_BYTES
+
+
+# A small-input CTA's LDS: two CTAs a CU share its 160 KiB.
+SMALL_M_CTA_LDS_BYTES = 80 * 1024
+# Stages of the small-input GEMM2's activation ring, and the fewest it runs with (the shared expert's tiles beside it
+# take four).
+SMALL_M_GEMM2_STAGES, SMALL_M_GEMM2_MIN_STAGES = 6, 4
+
+
+def small_m_plan_lds_bytes(experts_per_rank, npes, local_counts):
+    """LDS bytes of the small-input kernel past its pool: the work word and the plan tables (SharedStorage)."""
+    plan_chunks = (experts_per_rank + 63) // 64
+    return (
+        16
+        + 2 * plan_chunks * 64 * 4
+        + (plan_chunks * 64 * npes * 4 if local_counts else 0)
+    )
+
+
+def small_m_gemm2_stages(
+    *,
+    world_size: int,
+    experts_per_rank: int,
+    inter_dim: int,
+    rows: int = 64,
+    waves: int = 4,
+    local_counts: bool = False,
+) -> int:
+    """Ring stages of the small-input GEMM2 at ``rows``-row m-tiles: SMALL_M_GEMM2_STAGES, fewer where a wide
+    ``inter_dim``'s scale tile leaves the CTA's LDS no room for them; 0 when SMALL_M_GEMM2_MIN_STAGES do not fit (the
+    layout has no small-input kernel then)."""
+
+    def kib(nbytes):  # whole DMA rounds: 1 KiB a wave
+        return -(-nbytes // (waves << 10)) * (waves << 10)
+
+    plan = small_m_plan_lds_bytes(experts_per_rank, world_size, local_counts)
+    # Past the ring (g2_lds_layout): the packed ids and weights, the peers' words and the scratch words.
+    tail = -(-(8 * rows + 12 * world_size + 16 + 20) // 16) * 16
+    room = SMALL_M_CTA_LDS_BYTES - plan - tail - kib(rows * inter_dim // 32)
+    stages = min(SMALL_M_GEMM2_STAGES, room // (rows * 128))
+    return stages if stages >= SMALL_M_GEMM2_MIN_STAGES else 0
 
 
 def default_small_m_mtprs(
@@ -1216,6 +1271,15 @@ def instance_bundle_plan(
     epr = experts // world_size
     layout = (world_size, epr, model_dim, inter_dim)
     small = instance_small_m_mtprs(small_m_mtprs, *layout)
+    if not small_m_gemm2_stages(
+        world_size=world_size, experts_per_rank=epr, inter_dim=inter_dim
+    ):
+        if small_m_mtprs:
+            raise ValueError(
+                f"small_m_mtprs={tuple(small_m_mtprs)}: inter_dim={inter_dim} is past the small-input kernel's LDS; "
+                "the large-input route takes every call"
+            )
+        small = ()
     if small_m_mtprs is None:
         # A default capacity whose payload passes the 32-bit offsets is left to the large-input route.
         small = tuple(

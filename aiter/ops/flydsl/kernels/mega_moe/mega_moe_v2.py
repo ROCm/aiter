@@ -23,6 +23,7 @@ from .mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     instance_bundle_plan,
+    m31_full_a4w4_act_violation,
 )
 from .weights import (
     check_bindable,
@@ -90,6 +91,9 @@ class MegaMoEV2:
                     and (world_size, model_dim, inter_dim, experts, topk) == M31_EP8_FUSED_LAYOUT
                     and not post_gemm2_rmsnorm and w1_gate_up == "interleaved"):
                 raise ValueError("m31_full_a4w4 requires M3.1 EP8 A4W4 with interleaved W1 and BF16 returns")
+            violation = m31_full_a4w4_act_violation(act, swiglu_limit)
+            if violation is not None:
+                raise ValueError(violation)
             combine_wire = "bf16"
             m31_rank_xor = tuple(m31_rank_xor) or (0, 0)
             m31_ep8_expert_order(m31_rank_xor)

@@ -3340,3 +3340,180 @@ def test_v4_pro_a4w4_takes_the_a8w4_tune():
             assert (
                 select_fused_config(bucket, mtpr, quant="a4w4", **shape) == expected
             ), (mtpr, bucket)
+
+
+class _Traced(Exception):
+    """Raised where a kernel's traced and lowered IR would be compiled."""
+
+
+@pytest.fixture
+def trace_only(monkeypatch):
+    """Tracing a kernel ends in _Traced instead of its compilation, so nothing enters the kernel caches."""
+    import flydsl.compiler.jit_function as jit
+
+    def compile_kernel(cls, asm, **kwargs):
+        raise _Traced(jit._infer_kernel_names_from_asm(asm))
+
+    # A kernel that an earlier process compiled would be loaded instead of traced.
+    monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
+    monkeypatch.setattr(jit.MlirCompiler, "compile", classmethod(compile_kernel))
+
+
+@pytest.mark.parametrize("quant", FUSED_QUANTS)
+def test_v41_decode_kernel_builds_with_the_norm(dry, trace_only, quant):
+    """The EP8 V4.1-Flash decode kernel reduces its FP8 combine rows under the post-GEMM2 RMSNorm too."""
+    import flydsl.expr as fx
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = aot.default_jobs(
+        (1024,),
+        (48,),
+        quants=(quant,),
+        model_dim=5120,
+        inter_dim=2304,
+        swiglu_limit=10.0,
+        post_gemm2_rmsnorm=True,
+    )[0]
+    moe = MegaMoEV2(**aot._moe_kwargs(job), **aot._weights(job, dry))
+    config = moe._large_m._bucket_configs[0]
+    assert config.gemm1_knobs.decode and config.p2p_quant != "none"
+    x = torch.empty((2, 5120), dtype=torch.bfloat16, device=dry)
+    scales = torch.empty((2, 160), dtype=torch.uint8, device=dry)
+    wts = torch.empty((2, 6), dtype=torch.float32, device=dry)
+    ids = torch.empty((2, 6), dtype=torch.int32, device=dry)
+    stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
+    with pytest.raises(_Traced, match="megamoe_large"):
+        moe._large_m._run_fused(x, wts, scales, ids, stream, config, preload=True)
+
+
+def test_ring_depth_follows_short_k_loops():
+    """A K loop of fewer steps than the ring's stages runs a shallower ring whose waits still count its stages."""
+    from aiter.ops.flydsl.kernels.mega_moe.gemm_ring import _Ring, ring_depth
+
+    for asked in ((2, 6), (1, 6), (2, 4), (1, 4), (1, 3)):
+        for kt in range(2, 40):
+            pf, nbuf = ring_depth(kt, *asked)
+            _Ring(kt=kt, mr=4, a_bytes=128, n_mma=4, nw=4, pf=pf, nbuf=nbuf)
+            if kt >= asked[1]:
+                assert (pf, nbuf) == asked
+    assert ring_depth(2, 2, 6) == (1, 3)
+    assert ring_depth(4, 2, 6) == (2, 4)
+
+
+def test_small_m_gemm2_stages_fit_the_lds():
+    """small_m_gemm2_stages: the most stages (up to six) whose kernel LDS fits the CTA's half of the CU."""
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_small_m as small
+    from aiter.ops.flydsl.kernels.mega_moe.gemm_ring import gemm2_ring_lds_bytes
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        SMALL_M_CTA_LDS_BYTES,
+        SMALL_M_GEMM2_MIN_STAGES,
+        SMALL_M_GEMM2_STAGES,
+        small_m_gemm2_stages,
+        small_m_plan_lds_bytes,
+    )
+
+    def kernel_bytes(stages, world, epr, inter_dim, rows, local):
+        ring = gemm2_ring_lds_bytes(inter_dim=inter_dim, bm=rows, nw=4, nbuf=stages)
+        end = small.g2_lds_layout(BM=rows, npes=world, compute_bytes=ring)["bytes"]
+        # The scratch words (g2_steal's too), as compile_mega_moe_small_m sizes the pool.
+        return (end + 20 + 15) // 16 * 16 + small_m_plan_lds_bytes(epr, world, local)
+
+    for world, epr in ((8, 16), (8, 48), (8, 256), (4, 96), (2, 192), (1, 128)):
+        for inter_dim in range(256, 33024, 256):
+            for rows in (32, 64):
+                for local in (False, True):
+                    args = (world, epr, inter_dim, rows, local)
+                    got = small_m_gemm2_stages(
+                        world_size=world,
+                        experts_per_rank=epr,
+                        inter_dim=inter_dim,
+                        rows=rows,
+                        local_counts=local,
+                    )
+                    if got:
+                        assert kernel_bytes(got, *args) <= SMALL_M_CTA_LDS_BYTES, args
+                    if got < SMALL_M_GEMM2_STAGES:
+                        more = got + 1 if got else SMALL_M_GEMM2_MIN_STAGES
+                        assert kernel_bytes(more, *args) > SMALL_M_CTA_LDS_BYTES, args
+
+
+def test_wide_inter_dim_leaves_the_small_input_route():
+    """An intermediate dim whose scales do not fit the small-input kernel's LDS takes the large-input route for every
+    call; pinned small-input capacities are refused when the instance is planned, not when its kernel compiles.
+    """
+    layout = dict(V4_PRO, model_dim=4096, experts=256, topk=8)
+    for inter_dim in (256, 512, 3072, 16384):
+        plan = _plan(1024, dict(layout, inter_dim=inter_dim))
+        assert plan.small_m_mtprs == (256, 512), inter_dim
+    wide = dict(layout, inter_dim=32768)
+    plan = _plan(1024, wide)
+    assert plan.small_m_mtprs == () and plan.route_for(1) == (ROUTE_LARGE_M, 1024)
+    assert _plan(1024, wide, small=()) == plan
+    with pytest.raises(ValueError, match="past the small-input kernel's LDS"):
+        _plan(1024, wide, small=(256,))
+
+
+@pytest.mark.parametrize("inter_dim", (256, 512, 16384))
+def test_small_input_kernel_builds_at_the_ends_of_inter_dim(dry, trace_only, inter_dim):
+    """The shortest GEMM2 K loops (2 and 4 steps) and a scale tile that leaves room for five stages."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = aot.default_jobs(
+        (256,),
+        (32,),
+        quants=("a8w4",),
+        topk=8,
+        model_dim=4096,
+        inter_dim=inter_dim,
+        swiglu_limit=10.0,
+    )[0]
+    moe = MegaMoEV2(**aot._moe_kwargs(job), **aot._weights(job, dry))
+    (runtime,) = moe._small_m_runtimes
+    with pytest.raises(_Traced, match="megamoe_small"):
+        runtime.preload_aot_bundle()
+
+
+@pytest.mark.parametrize(
+    "act, limit", (("silu", 7.0), ("silu", 0.0), ("swigluoai", 10.0))
+)
+def test_m31_full_a4w4_refuses_another_activation(dry, act, limit):
+    """Its kernels run SwiGLU-OAI clamped at 7 only: another activation is refused by both constructors."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = aot.default_jobs(
+        (256,),
+        (16,),
+        quants=("a4w4",),
+        topk=4,
+        model_dim=6144,
+        inter_dim=3072,
+        swiglu_limit=limit,
+        act=act,
+    )[0]
+    kwargs = {**aot._moe_kwargs(job), **aot._weights(job, dry)}
+    with pytest.raises(ValueError, match="m31_full_a4w4 requires act='swigluoai'"):
+        MegaMoEV2(**kwargs, m31_full_a4w4=True)
+    runtime_kw = {
+        name: kwargs[name]
+        for name in [
+            "rank",
+            "world_size",
+            "model_dim",
+            "inter_dim",
+            "experts",
+            "topk",
+            "quant",
+            "w1",
+            "w1_scale",
+            "w2",
+            "w2_scale",
+            "max_tok_per_rank",
+            "swiglu_limit",
+            "act",
+        ]
+    }
+    with pytest.raises(ValueError, match="m31_full_a4w4 requires act='swigluoai'"):
+        SmallMRuntime(**runtime_kw, m31_full_a4w4=True)
