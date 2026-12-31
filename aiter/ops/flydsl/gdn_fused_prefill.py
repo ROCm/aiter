@@ -28,8 +28,11 @@ _KD = 128
 _VD = 128
 # Buffer loads/stores take a 32-bit byte offset from each workgroup's base, so
 # every operand's span must stay below 2^32 bytes. That also keeps the 32-bit
-# element offsets and token strides the launch ABI passes below 2^31.
+# element offsets and token strides the launch ABI passes below 2^31. The kernel
+# stages two chunks ahead: it addresses up to three chunks of rows past a
+# sequence's end, which the buffer bounds drop unless their offsets wrap.
 _MAX_BYTES = 2**32
+_ROWS_PAST_END = 3 * 64
 
 
 @functools.cache
@@ -97,9 +100,10 @@ def gdn_fused_prefill_supported(
 
     Supported: gfx950; bf16 q/k [1, T, Hg, 128] and v [1, T, H, 128] with
     contiguous heads (token stride free, e.g. views of a packed projection);
-    fp32 g/beta [1, T, H] with unit head stride; a contiguous bf16 state pool
-    [slots, H, 128, 128]; H % Hg == 0; q/k/v/g/beta/o spans under 4 GiB
-    (32-bit buffer byte offsets).
+    fp32 g/beta [1, T, H] with unit head stride, not broadcast over T; a
+    contiguous bf16 state pool [slots, H, 128, 128]; H % Hg == 0; q/k/v/g/beta/o
+    spans, with three more chunks of rows, under 4 GiB (32-bit buffer byte
+    offsets).
 
     With ``max_seqlen`` (the longest sequence in the batch) it also returns
     False where the multi-kernel path is expected to be faster, i.e. unless
@@ -131,15 +135,17 @@ def gdn_fused_prefill_supported(
         and beta.shape == (1, T, H)
         and g.stride(2) == 1
         and beta.stride(2) == 1
+        and g.stride(1) > 0
+        and beta.stride(1) > 0
         and ssm_states.dim() == 4
         and tuple(ssm_states.shape[1:]) == (H, _VD, _KD)
         and ssm_states.is_contiguous()
         and all(t.is_cuda and t.device == q.device for t in tensors)
         and all(
-            _span(t, d) * t.element_size() < _MAX_BYTES
+            (_span(t, d) + _ROWS_PAST_END * t.stride(1)) * t.element_size() < _MAX_BYTES
             for t, d in ((q, _KD), (k, _KD), (v, _VD), (g, 1), (beta, 1))
         )
-        and T * H * _VD * 2 < _MAX_BYTES  # o
+        and (T + _ROWS_PAST_END) * H * _VD * 2 < _MAX_BYTES  # o
         and _is_gfx950()
     )
 
