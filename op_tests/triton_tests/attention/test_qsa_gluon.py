@@ -235,3 +235,25 @@ def test_paired_tiles_read_only_the_real_table_width(page):
     assert table.shape[1] == 63
     idx[:, :page] = 63 * page + torch.arange(page, device="cuda", dtype=torch.int32)
     _paired_against_reference(q, k, v, idx, table, t2r)
+
+
+@pytest.mark.parametrize("table_shape", [(0, 256), (1, 0)])
+def test_paired_tiles_with_an_empty_table(table_shape):
+    """A table without rows or columns has no valid page, so each row is 0."""
+    q, k, v, idx, _, t2r = _attn_case(2100, 1, 4096, 2051, 0.0, (12, 1), seed=12)
+    k, k_scale = _fp8_rows(k)
+    v, v_scale = _fp8_rows(v)
+    table = torch.empty(table_shape, dtype=torch.int32, device="cuda")
+    out = qsa.qsa_sparse_paged_gqa(
+        q,
+        k,
+        v,
+        idx,
+        table,
+        torch.zeros_like(t2r),
+        k_scale=k_scale,
+        v_scale=v_scale,
+        backend="gluon",
+        paired_tiles=True,
+    )
+    assert not out.any()
