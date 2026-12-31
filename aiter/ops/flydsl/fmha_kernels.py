@@ -1258,9 +1258,7 @@ def flydsl_mha_batch_prefill(
         # The window is the layer's, whatever the longest row of this batch.
         left, right = (int(w) if w >= 0 else -1 for w in window_size[:2])
     else:
-        left, right = (
-            int(w) if 0 <= w < max_seqlen_k else -1 for w in window_size[:2]
-        )
+        left, right = (int(w) if 0 <= w < max_seqlen_k else -1 for w in window_size[:2])
     # A batch of single-token rows: one workgroup per (request, KV head) takes
     # the query heads of that KV head as its query rows, every row at the last
     # key position. Each KV head is read once, and the window stays exact.
