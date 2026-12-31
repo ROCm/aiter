@@ -1,9 +1,10 @@
 # gfx1250 RoPE and RMSNorm paths
 
-Standard BF16 RMSNorm uses FlyDSL by default on the gfx1250 family for 2-D
+Standard non-T5 BF16 RMSNorm uses FlyDSL by default on the gfx1250 family for 2-D
 inputs with 1..4096 rows and widths 64, 512, 1024, 4096 or 8192. Input rows may
 be pitched; the inner axis and weight must be contiguous. Other common shapes
-use HIP, while fp32, T5 and generic shapes keep the existing opus dispatch.
+use HIP. T5 keeps main's model-sensitive HIP route for eligible common shapes;
+fp32 and generic shapes retain opus dispatch.
 
 The `standard_rmsnorm` AOT factory keys the device, width, row stride, thread
 count and rows per block. Its replayed entry varies the input and output rows;
