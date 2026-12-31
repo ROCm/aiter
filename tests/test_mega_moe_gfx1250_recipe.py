@@ -11,6 +11,7 @@ the recv-token bound both dispatches check.
 
 import dataclasses
 import itertools
+import math
 import sys
 import types
 
@@ -1331,6 +1332,118 @@ def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypat
     monkeypatch.setattr(warmup.grouped, "_run_compiled", collect)
     warmup._preload(mega, (None, None))
     assert seen == {(m, 73, bits) for m in (32, 64) for bits in (0, 8)}
+
+
+@pytest.fixture
+def fused_combine(monkeypatch):
+    """The fused-scatter combine's module, a stage of it on the CPU, and the
+    launches that stage makes."""
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import combine_fused as CF
+
+    launched = []
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: fx.Stream(0))
+    monkeypatch.setattr(CF, "_run_compiled", lambda exe, *a: launched.append(exe))
+    monkeypatch.setattr(CF, "_COMBINE_TAIL", [None])
+    config = _config(
+        D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16", "fp8"), 4, 7168, 8, 16, 8, rank=2
+    )
+    combine = CF._FusedScatterCombine(config)
+    combine.res = types.SimpleNamespace(
+        arena=types.SimpleNamespace(
+            handle=73,
+            offset={"cross_device_barrier": 4096}.__getitem__,
+            local_ptr={"comb_inp": 1 << 20}.__getitem__,
+            size={"comb_inp": 1 << 22}.__getitem__,
+        ),
+        combine_output=torch.zeros(16, 7168, dtype=torch.bfloat16),
+        output=lambda n: ("reduced", n),
+    )
+    combine._cross_device_flag = torch.ones(1, dtype=torch.int64)
+    combine._sync = "sync"
+    combine._reduce = lambda *key: ("reduce", *key)
+    return CF, combine, launched
+
+
+def _shared(*shape):
+    return torch.arange(math.prod(shape), dtype=torch.float32).view(shape).bfloat16()
+
+
+# The rows past the step's token count are the caller's, not the step's.
+@pytest.mark.parametrize("shape", [(3, 7168), (5, 7168), (1, 3, 7168)], ids=str)
+def test_combine_tail_runs_the_step(fused_combine, shape):
+    CF, combine, launched = fused_combine
+    shared_add = _shared(*shape)
+    out, calls = object(), []
+    CF.register_combine_tail(lambda args: calls.append(args) or out)
+    routing = types.SimpleNamespace(token_count=3)
+    assert combine.finish(routing, 0, shared_add=shared_add, routed_scale=2.0) is out
+    assert launched == []
+    (args,) = calls
+    assert args.addend.shape == (3, 7168)
+    assert args.addend.data_ptr() == shared_add.data_ptr()
+    assert args.phase_flag is combine._cross_device_flag
+    assert (args.arena, args.xdb_offset, args.comb_inp, args.comb_inp_nbytes) == (
+        73,
+        4096,
+        1 << 20,
+        1 << 22,
+    )
+    assert (args.rank, args.world_size, args.topk, args.hidden) == (2, 4, 8, 7168)
+    assert (args.max_tokens, args.token_count, args.scale) == (16, 3, 2.0)
+    assert args.slot_stride == combine.config.combine_slot_stride_for(0)
+
+
+def test_combine_tail_may_decline(fused_combine):
+    CF, combine, launched = fused_combine
+    calls = []
+    CF.register_combine_tail(calls.append)
+    out = combine.finish(
+        types.SimpleNamespace(token_count=3),
+        0,
+        shared_add=_shared(3, 7168),
+        routed_scale=2.0,
+    )
+    assert len(calls) == 1
+    assert out == ("reduced", 3)
+    assert launched == ["sync", ("reduce", 0, 1, 2.0)]
+
+
+@pytest.mark.parametrize(
+    ("registered", "quant_bits", "shared", "post_norm", "scale"),
+    [
+        (False, 0, (3, 7168), False, 2.0),
+        (True, 0, None, False, 2.0),
+        (True, 0, (2, 3, 7168), False, 2.0),
+        (True, 8, (3, 7168), False, 1.0),
+        (True, 0, (3, 7168), True, 1.0),
+    ],
+    ids=["unregistered", "no-shared", "two-shared", "quantized-wire", "post-norm"],
+)
+def test_combine_tail_leaves_other_steps_to_the_reduce(
+    fused_combine, registered, quant_bits, shared, post_norm, scale
+):
+    CF, combine, launched = fused_combine
+    if registered:
+
+        def launcher(args):
+            raise AssertionError("not a step of the combine tail")
+
+        CF.register_combine_tail(launcher)
+    step = {"routed_scale": scale}
+    count = 0
+    if shared is not None:
+        step["shared_add"] = _shared(*shared)
+        count = shared[0] if len(shared) == 3 else 1
+    if post_norm:
+        combine._post_norm = True
+        combine._norm_slots = torch.zeros(1)
+        combine._normalize_slots = lambda *a: None
+        step["post_norm"] = (None, 1e-6, torch.zeros(3, 8))
+    out = combine.finish(types.SimpleNamespace(token_count=3), quant_bits, **step)
+    assert out == ("reduced", 3)
+    assert launched == ["sync", ("reduce", quant_bits, count, scale)]
 
 
 def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
