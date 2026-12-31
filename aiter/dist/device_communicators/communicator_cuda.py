@@ -248,8 +248,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         # Inboxes and call counters of the Gluon fused all-reduce + RMSNorm and of the
-        # plain Gluon all-reduce (gfx1250, 4 ranks), one set for each op. They live as
-        # long as the process: destroy() does not free them.
+        # plain Gluon all-reduce (gfx1250, 4 ranks), one set for each op. The owner's
+        # destroy() frees them.
         self.gluon_ar = None
         self.gluon_ar_plain = None
         if (
@@ -1472,6 +1472,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if self._owns_comms:
                 self.ca_comm.close()
             self.ca_comm = None
+        if self._owns_comms and (self.gluon_ar or self.gluon_ar_plain):
+            from aiter.ops.triton.comms.all_reduce import all_reduce_close
+
+            for gluon_ar in (self.gluon_ar, self.gluon_ar_plain):
+                if gluon_ar is not None:
+                    all_reduce_close(self.cpu_group, gluon_ar[0])
+        self.gluon_ar = None
+        self.gluon_ar_plain = None
         if self._all2all_manager is not None:
             self._all2all_manager.destroy()
             self._all2all_manager = None

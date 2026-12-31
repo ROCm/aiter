@@ -1,4 +1,5 @@
 import ctypes
+from datetime import timedelta
 
 import torch
 import torch.distributed as dist
@@ -86,6 +87,57 @@ def all_reduce_free(group, inboxes):
     dist.barrier(group=group)
     pool.close_peer_buffers()
     dist.barrier(group=group)  # no peer uses the inbox of this rank now
+    pool.close()
+
+
+def _teardown_barrier(group, device):
+    # As CustomAllreduce._sync_peers_before_free: skipped once the group is gone,
+    # and nothing raises, so that the rest of a teardown runs. Rank 0 waits 60 s at
+    # most; the other ranks wait for rank 0, up to the group's timeout.
+    # torch.cuda.synchronize is not bounded: it can hang if a peer died in the
+    # middle of a collective. The group must be gloo (cpu_group). Returns whether
+    # the group is still there: then this rank entered the barrier, also when its
+    # sync failed, so that the ranks stay in step for the next one.
+    try:
+        if not dist.is_initialized():
+            return False
+        dist.get_rank(group)  # raises once the group is destroyed
+    except Exception as e:  # noqa: BLE001 - a teardown never raises
+        _LOGGER.warning("Gluon all-reduce: no teardown barrier (%s)", e)
+        return False
+    try:
+        torch.cuda.synchronize(device)
+    except Exception as e:  # noqa: BLE001 - a teardown never raises
+        _LOGGER.warning("Gluon all-reduce: no teardown sync (%s)", e)
+    try:
+        dist.monitored_barrier(group, timeout=timedelta(seconds=60))
+    except Exception as e:  # noqa: BLE001 - a teardown never raises
+        _LOGGER.warning("Gluon all-reduce: teardown barrier failed (%s)", e)
+    return True
+
+
+def all_reduce_close(group, inboxes):
+    """
+    all_reduce_free for a teardown, such as a communicator's destroy(): the
+    barriers are monitored barriers (60 s on rank 0) and are skipped once ``group``
+    is gone, nothing but freeing the inbox raises, and a peer inbox that does not
+    unmap is logged. The inbox of this rank is freed in every case. All ranks
+    should call it. A second call does nothing.
+
+    Args:
+        group: The group that ``all_reduce_init`` was given.
+        inboxes: The inbox addresses that ``all_reduce_init`` returned.
+    """
+    pool = next((_POOLS.pop(a) for a in inboxes if a in _POOLS), None)
+    if pool is None:
+        return
+    group_lives = _teardown_barrier(group, pool._device)
+    try:
+        pool.close_peer_buffers()
+    except (OSError, RuntimeError) as e:
+        _LOGGER.warning("Gluon all-reduce: a peer inbox is still mapped (%s)", e)
+    if group_lives:
+        _teardown_barrier(group, pool._device)  # no peer uses this rank's inbox now
     pool.close()
 
 
