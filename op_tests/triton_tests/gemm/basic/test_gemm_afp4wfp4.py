@@ -29,10 +29,10 @@ DEVICE_ARCH = arch_info.get_arch()
 
 # Mirrors the arch gate in gemm_afp4wfp4_(): archs with software-emulated FP4
 # run only the unshuffled Triton path.
-UNSHUFFLED_TRITON_ONLY = arch_info.is_sw_emulated_afp4wfp4_avail()
+UNSHUFFLED_TRITON_ONLY = arch_info.is_sw_emulated_fp4_avail()
 
 pytestmark = pytest.mark.skipif(
-    not (arch_info.is_fp4_avail() or UNSHUFFLED_TRITON_ONLY),
+    not arch_info.is_any_fp4_avail(),
     reason="MXFP4 not supported on this architecture",
 )
 
