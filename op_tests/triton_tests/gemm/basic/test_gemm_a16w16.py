@@ -483,3 +483,25 @@ def test_gemm_a16w16_router_layouts(layout):
     gemm_a16w16(x, w, y=y, backend="gluon")
 
     torch.testing.assert_close(y, F.linear(x, w), atol=1e-1, rtol=1e-2)
+
+
+@pytest.mark.parametrize("M", [256, 257, 512, 513, 1024, 1025, 2048, 4096, 8192, 8193])
+def test_gemm_a16w16_gfx1250_qwen38_router(M):
+    if not is_gluon_supported():
+        pytest.skip("Gluon is unavailable")
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+    from aiter.ops.triton.utils.config_utils import get_config_cu_num
+    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+    if get_arch() != "gfx1250" or get_config_cu_num() != 256:
+        pytest.skip("Requires the gfx1250 Gluon configs")
+    config, tuned = get_gemm_config("GEMM-A16W16", M, 512, 2560, backend="gluon")
+    default, _ = get_gemm_config("GEMM-A16W16", M, 512, 2561, backend="gluon")
+    if M <= 256:
+        assert config == default and not tuned
+    elif M <= 8192:
+        assert tuned
+    x = torch.randn((M, 2560), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((512, 2560), dtype=torch.bfloat16, device="cuda") / 2560**0.5
+    out = gemm_a16w16(x, w, backend="gluon")
+    torch.testing.assert_close(out, F.linear(x, w), atol=1e-1, rtol=1e-2)
