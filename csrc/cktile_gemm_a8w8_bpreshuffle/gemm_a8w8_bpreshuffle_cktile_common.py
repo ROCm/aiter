@@ -15,7 +15,12 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import _detect_native, get_gfx, get_lds_capacity_bytes
+from chip_info import (
+    _detect_native,
+    get_gfx,
+    get_gfx_list,
+    get_lds_capacity_bytes,
+)
 
 DEFAULT_PIPELINE = "flatmm_v1"
 
@@ -569,12 +574,15 @@ def append_expanded(base_expanded, extra):
     return out
 
 
-arch = get_gfx()
 _expanded_942 = expand_blockpercu(kernels_list_942)
 _expanded_950 = append_expanded(
     expand_blockpercu(kernels_list_950), kernels_list_950_rowcol_wp_v2
 )
-if arch == "gfx942":
+# Every target counts: get_gfx() is only the last GPU_ARCHS entry.
+# Unlike blockscale and MoE, the gfx950 lists are the default here, and only a
+# gfx942 build uses the gfx942 ones. Checking for gfx950 instead would change the
+# kernels of builds for gfx90a or gfx1250 alone.
+if all(arch == "gfx942" for arch in get_gfx_list()):
     kernels_list = _expanded_942
     default_kernels_dict = default_kernels_dict_942
 else:
@@ -582,9 +590,9 @@ else:
     default_kernels_dict = default_kernels_dict_950
 
 # Name-based reverse lookup for get_tune_dict() — built once at import time
-# Must include kernels from ALL arches, not just the current get_gfx() arch.
-# In a multi-target build (GPU_ARCHS=gfx942;gfx950), get_gfx() returns only the
-# last entry, but build_tune_dict processes CSV rows for all build targets.
+# Must include kernels from ALL arches, not just the list above. In a
+# multi-target build (GPU_ARCHS=gfx942;gfx950) that is the gfx950 one, but
+# build_tune_dict processes CSV rows for all build targets.
 # Note: cannot use {**a, **b} merge — both arches use overlapping integer IDs,
 # which would drop entries. Collect values from both dicts instead.
 kernels_by_name = {
