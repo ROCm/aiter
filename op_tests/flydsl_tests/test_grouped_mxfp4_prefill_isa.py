@@ -55,24 +55,24 @@ def test_persistent_prefill_no_scratch(stage, schedule, tmp_path, monkeypatch):
 
         if stage == 1:
             output = buf(rows, n // 4)
-            opts = dict(
-                stage1_act=1,
-                stage1_quant_out=1,
-                quant_scale=buf(rows, n // 64),
-                quant_wmma_rep=8,
-                row_major_ascale=1,
-                cluster_m=4,
-                cluster_n=2,
-            )
+            opts = {
+                "stage1_act": 1,
+                "stage1_quant_out": 1,
+                "quant_scale": buf(rows, n // 64),
+                "quant_wmma_rep": 8,
+                "row_major_ascale": 1,
+                "cluster_m": 4,
+                "cluster_n": 2,
+            }
         else:
             output = buf(rows, n, dtype=torch.bfloat16)
             row_map = buf(rows, 2, dtype=torch.int32)
-            opts = dict(
-                cluster_m=1,
-                cluster_n=4,
-                ep_row_map=row_map,
-                ep_destination_stride=16384 * 6,
-                stage2_scatter=Stage2ScatterContext(
+            opts = {
+                "cluster_m": 1,
+                "cluster_n": 4,
+                "ep_row_map": row_map,
+                "ep_destination_stride": 16384 * 6,
+                "stage2_scatter": Stage2ScatterContext(
                     arena_handle=1,
                     combine_input_offset=0,
                     slot_stride_bytes=16384,
@@ -80,7 +80,7 @@ def test_persistent_prefill_no_scratch(stage, schedule, tmp_path, monkeypatch):
                     world_size=4,
                     source_token_map=row_map,
                 ),
-            )
+            }
         if ordinary:
             opts.update(cluster_m=1, cluster_n=1, persistent_workers=1024)
         elif k4:
@@ -117,11 +117,12 @@ def test_persistent_prefill_no_scratch(stage, schedule, tmp_path, monkeypatch):
     for path in files:
         isa = path.read_text()
         assert "_regpart" in isa and "_pw" in isa
-        assert f"_bp{code}g4" in isa
+        reader = f"_bp{code}g4_grouped"
+        assert reader in isa
         if ordinary:
-            assert f"_bp{code}g4_ls" not in isa
+            assert f"{reader}_ls" not in isa
         else:
             loc_sched = 27 if schedule == "k4_strip" else 1
-            assert f"_bp{code}g4_ls{loc_sched}" in isa
+            assert f"{reader}_ls{loc_sched}" in isa
         scratch = re.search(r"\.private_segment_fixed_size:\s+(\d+)", isa)
         assert scratch and int(scratch[1]) == 0, f"GEMM{stage}: {scratch}"

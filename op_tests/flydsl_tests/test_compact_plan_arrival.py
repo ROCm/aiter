@@ -34,7 +34,7 @@ def test_compact_plan_arrival(
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
     monkeypatch.setenv("FLYDSL_DEBUG_DUMP_ASM", "1")
     monkeypatch.setenv("FLYDSL_DUMP_DIR", str(tmp_path))
-    shape = dict(npes=npes, experts_per_rank=experts, max_routes=16384 * topk)
+    shape = {"npes": npes, "experts_per_rank": experts, "max_routes": 16384 * topk}
     with dry_run("gfx1250", 256):
         launch = compile_tdm_compact_plan(
             **shape,

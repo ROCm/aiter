@@ -66,9 +66,10 @@ def build_varlen_fwd(
     relaxed_max: bool = False,
     has_descales: bool = False,
     fp32_bias: bool = False,
+    batch_invariant: bool = False,
 ):
     """Specialize the arithmetic and memory layout, keeping lengths dynamic."""
-    assert kv_load in ("global", "buffer")
+    assert kv_load in ("global", "buffer", "global64")
     if kv_load == "buffer":
         assert not page_size and head_dim == head_dim_v
         assert head_dim in (64, 128, 256) or (
@@ -113,6 +114,9 @@ def build_varlen_fwd(
     V_LOADS = (BLOCK_N * V_CHUNKS + THREADS - 1) // THREADS
     assert BLOCK_N % KD == 0
     use_register = register_steps is not None
+    # The fixed D128 pipeline prefetches K/V in registers but still needs
+    # physical offsets and both edges of the per-sequence window.
+    prefix_only = use_register and not batch_invariant
     if use_register:
         assert M == 32 and KD == VEC and D == head_dim
         assert DV == head_dim_v or (head_dim == head_dim_v == 80 and not fp8)
@@ -304,7 +308,7 @@ def build_varlen_fwd(
         k_beg = load_i32(cuk_base, batch)
         kv_len = load_i32(cuk_base, batch + 1) - k_beg
 
-        if const_expr(not use_register):
+        if const_expr(not prefix_only):
             q_beg = load_i32(fx.Int64(ptrtoint(PadQ)), batch)
             k_beg = load_i32(fx.Int64(ptrtoint(PadK)), batch)
 
@@ -387,7 +391,7 @@ def build_varlen_fwd(
 
             q_frag = [load_q(o, w) for o, w in QK_STEPS]
 
-            if const_expr(use_register):
+            if const_expr(prefix_only):
                 # Packed full/causal tiles form a contiguous prefix.
                 hi = kv_len
                 full_hi = kv_len
@@ -409,6 +413,11 @@ def build_varlen_fwd(
                     right = fx.Int32(
                         (window_right >= 0).select(window_right, q_len - 1)
                     )
+                    if const_expr(batch_invariant):
+                        # Tail lanes also vote on the wave's softmax rescale.
+                        # Their mask must not depend on the longest peer.
+                        left = imin(left, kv_len - 1)
+                        right = imin(right, q_len - 1)
                     mx = 1 + right + kv_len - q_len
                     my = 1 + left + q_len - kv_len
                     x_start = q_row - my + 1
@@ -661,7 +670,7 @@ def build_varlen_fwd(
                                 )
                             xl = z * fx.Float32(LOG2E)
                         if const_expr(with_mask):
-                            if const_expr(masked and use_register):
+                            if const_expr(masked and prefix_only):
                                 vis = key < x_end
                             elif const_expr(masked):
                                 vis = (key >= x_start) & (key < x_end)

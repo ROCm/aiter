@@ -17,6 +17,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     current_stream_arg,
     ptr_arg,
 )
+from aiter.ops.flydsl.moe_common import a16wmix_w_layout
 
 _KERNEL_PARAMS: dict[str, dict] = {}
 
@@ -840,7 +841,9 @@ def get_flydsl_stage2_kernels_int4_bf16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
-def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
+def get_flydsl_stage1_kernels_a16w16(
+    out_dtype: str, xcds: tuple[int, ...] = (0,)
+) -> dict[str, dict]:
     """Return {kernelName: params} for a16w16 (bf16 A x bf16 W) stage1 configs.
 
     Same tile / k_wave constraints as a16wi4: the shared a16w-mix port has no
@@ -850,6 +853,9 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     ``f16`` name would compile the same kernel and store bf16 bits into an
     fp16 buffer, so only ``out_dtype=="bf16"`` emits names. Tuner and AOT
     replay (``aiter.aot.flydsl.moe._caller_inputs``) use these bf16 names.
+
+    The tuner and moev2 search the default list. ``1`` in ``xcds`` adds the
+    ``_xcd1`` names ``fused_moe(deterministic=True)`` pins, for k_wave 1 only.
     """
     if out_dtype != "bf16":
         return {}
@@ -860,10 +866,12 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ms = [16, 32, 64, 128]
     tile_ns = [16, 32, 64, 128]
 
-    def _emit(tm, tn, tk, *, kw=1, bnt=2):
+    def _emit(tm, tn, tk, *, kw=1, bnt=2, xcd=0):
         name = flydsl_kernel_name(1, a_dtype, b_dtype, out_dtype, tm, tn, tk)
         if bnt != 2:
             name += f"_bnt{bnt}"
+        if xcd > 0:
+            name += f"_xcd{xcd}"
         if kw != 1:
             name += f"_kw{kw}"
         kernels[name] = {
@@ -876,6 +884,7 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
             "tile_k": tk,
             "MPerBlock": tm,
             "b_nt": bnt,
+            "xcd_swizzle": xcd,
             "k_wave": kw,
             "gate_mode": "separated",
         }
@@ -892,15 +901,23 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
                     if _gemm1_lds_bytes(tm, tn, tk, kw) > _MAX_LDS_BYTES:
                         continue
                     for bnt in (0, 2):
-                        _emit(tm, tn, tk, kw=kw, bnt=bnt)
+                        for xcd in xcds if kw == 1 else (0,):
+                            _emit(tm, tn, tk, kw=kw, bnt=bnt, xcd=xcd)
     return kernels
 
 
-def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
+def get_flydsl_stage2_kernels_a16w16(
+    out_dtype: str, modes: tuple[str, ...] = ("atomic",)
+) -> dict[str, dict]:
     """Return {kernelName: params} for a16w16 (bf16 A x bf16 W) stage2 configs.
 
     Names look like ``flydsl_moe2_abf16_wbf16_bf16_t32x128x128_atomic``.
     ``f16`` is rejected: gemm2 stores through a ``T.bf16`` pointer.
+
+    The default lists the atomic names only, which the tuner and moev2 search.
+    ``"reduce"`` in ``modes`` adds the names ``fused_moe(deterministic=True)``
+    pins: unique [token*topk+slot, N] rows summed by moe_reduce, for tile_m
+    16/32/64 and tile_k 128 only.
     """
     if out_dtype != "bf16":
         return {}
@@ -910,14 +927,13 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ks = [128, 256]
     tile_ms = [16, 32, 64, 128]
     tile_ns = [128]
-    # bf16 stage2 has no reduce epilogue (int4 only). A "reduce" name still
-    # atomic-scatters into an unzeroed buffer. See ROCm/aiter#6724.
-    modes = ["atomic"]
 
     for tm in tile_ms:
         for tn in tile_ns:
             for tk in tile_ks:
                 for mode in modes:
+                    if mode == "reduce" and (tm > 64 or tk != 128):
+                        continue
                     base_name = flydsl_kernel_name(
                         2, a_dtype, b_dtype, out_dtype, tm, tn, tk, mode
                     )
@@ -956,8 +972,10 @@ def _register_all_configs():
     _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a8w4_gfx942())
     # a16w16: bf16 output only. Do not copy the a16w4/a16wi4 f16 loop —
     # compile_flydsl_moe_stage{1,2} never pass out_dtype into the a16w-mix port.
-    _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a16w16("bf16"))
-    _KERNEL_PARAMS.update(get_flydsl_stage2_kernels_a16w16("bf16"))
+    _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a16w16("bf16", xcds=(0, 1)))
+    _KERNEL_PARAMS.update(
+        get_flydsl_stage2_kernels_a16w16("bf16", modes=("atomic", "reduce"))
+    )
 
 
 _register_all_configs()
@@ -998,8 +1016,8 @@ def compile_flydsl_moe_stage1(
     if act == "silu_clamped" and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4")):
         raise ValueError("silu_clamped requires bf16 A and fp4 or int4 W")
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W): build the ported gemm1
-    # (moe_2stage_a16wmix), consuming the standard GGUU W1+scale layout
-    # (w_layout="standard"), matching main. a16wi4 shares this compile entry so AOT
+    # (moe_2stage_a16wmix), consuming a16wmix_w_layout (GGUU / "standard" for
+    # SiTUv2), matching main. a16wi4 shares this compile entry so AOT
     # builds the same kernel the runtime early-return launches; its W1 is the
     # OLD-kernel int4 prep (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) +
     # (E,G//2,N,2) bf16 scale.
@@ -1023,7 +1041,7 @@ def compile_flydsl_moe_stage1(
             num_xcds=num_xcds,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout=a16wmix_w_layout(act, gate_mode, b_dtype),
             k_wave=k_wave,
             activation_bf16=activation_bf16,
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
@@ -1120,7 +1138,11 @@ def compile_flydsl_moe_stage2(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, atomic epilogue) from this arch string.
             rocm_arch=str(get_rocm_arch()),
-            epilog=("reduce" if b_dtype == "int4" and mode == "reduce" else "atomic"),
+            epilog=(
+                "reduce"
+                if b_dtype in ("int4", "bf16") and mode == "reduce"
+                else "atomic"
+            ),
             topk=topk,
             **_a16w4_compile_kwargs(b_dtype, None, enable_bias),
         )
@@ -1446,11 +1468,13 @@ def _run_moe_reduction(
     *,
     streaming_loads=False,
     skip_dropped=False,
+    route_experts=0,
 ):
     """Topk reduction epilogue for stage2 reduce mode.
 
     skip_dropped: leave out slots whose topk_ids are negative (dropped routes),
-    whose rows of target the stage-2 GEMM never writes.
+    whose rows of target the stage-2 GEMM never writes. With route_experts > 0
+    also leave out ids at or above it, which the Opus and FlyDSL sorts drop too.
     """
     use_mask = expert_mask is not None
     if (use_mask or skip_dropped) and topk_ids is None:
@@ -1533,7 +1557,7 @@ def _run_moe_reduction(
     if stream is None:
         stream = torch.cuda.current_stream(out.device)
     # expert_mask is sized by the global expert count (!= w2.shape[0] under EP).
-    num_experts = int(expert_mask.numel()) if use_mask else 0
+    num_experts = int(expert_mask.numel()) if use_mask else route_experts
     reduce_exe = compile_moe_reduction(
         topk=topk,
         model_dim=model_dim,
@@ -1916,8 +1940,24 @@ def _flydsl_moe_stage1_impl(
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
-    For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
-    `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
+
+    - bf16 activations (the a16w-mix port) read the separated (GGUU) layout of
+      `a16wmix_w_layout()`: `shuffle_weight_a16w4(w1, 16, False)` and
+      `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
+      `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
+      ignores `gate_mode`, except for SiLU with INTERLEAVE, which reads
+      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`;
+      on the SiTUv2 route `fused_moe` raises for a gate/up-interleaved w1 or w1_scale
+      before it gets here.
+    - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
+      preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
+      `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
+    - Other fp4 stage1 read the layout `gate_mode` names:
+      `shuffle_weight_a16w4(w1, 16, gate_up)` and
+      `shuffle_scale_a16w4(w1_scale, E, gate_up)` with `gate_up=True` for
+      INTERLEAVE (the fp8-activation default) and `gate_up=False` for SEPARATED
+      (the fp4-activation default).
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -1925,7 +1965,8 @@ def _flydsl_moe_stage1_impl(
     When k_batch>1 (split-K), the kernel outputs gate/up partials via atomic
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
-    gate_mode controls the gate/up computation strategy (see GateMode enum).
+    Outside the bf16-activation branch, gate_mode controls the gate/up computation
+    strategy (see GateMode enum).
 
     `_compile_kernel` and `_build_mx_args` are injectable so the heterogeneous
     shared-expert path can reuse this launcher with its own kernel builders.
@@ -1973,7 +2014,8 @@ def _flydsl_moe_stage1_impl(
     dev = a.device
     # a16w-mix ported gemm1: bf16 A x {mxfp4 (a16w4), int4 (a16wi4), bf16 (a16w16)}
     # W -> bf16 sorted intermediate, threaded to stage2 unchanged. Tiles from the
-    # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle;
+    # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle, and
+    # fp4 SiLU with gate_mode="interleave" the GUGU one (a16wmix_w_layout);
     # a16w16 is raw bf16 shuffle_weight (16,16) with no scale. a16wi4 W1 is the
     # OLD-kernel int4 prep (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) +
     # (E,G//2,N,2) bf16 scale.
@@ -2028,7 +2070,7 @@ def _flydsl_moe_stage1_impl(
             situ_linear_beta=situ_linear_beta,
             swiglu_limit=runtime_swiglu_limit(swiglu_limit, _act),
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout=a16wmix_w_layout(_act, gate_mode, b_dtype),
             activation_bf16=activation_bf16,
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
@@ -2488,8 +2530,24 @@ def flydsl_moe_stage1(
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
-    For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
-    `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
+
+    - bf16 activations (the a16w-mix port) read the separated (GGUU) layout of
+      `a16wmix_w_layout()`: `shuffle_weight_a16w4(w1, 16, False)` and
+      `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
+      `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
+      ignores `gate_mode`, except for SiLU with INTERLEAVE, which reads
+      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`;
+      on the SiTUv2 route `fused_moe` raises for a gate/up-interleaved w1 or w1_scale
+      before it gets here.
+    - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
+      preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
+      `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
+    - Other fp4 stage1 read the layout `gate_mode` names:
+      `shuffle_weight_a16w4(w1, 16, gate_up)` and
+      `shuffle_scale_a16w4(w1_scale, E, gate_up)` with `gate_up=True` for
+      INTERLEAVE (the fp8-activation default) and `gate_up=False` for SEPARATED
+      (the fp4-activation default).
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -2497,7 +2555,8 @@ def flydsl_moe_stage1(
     When k_batch>1 (split-K), the kernel outputs gate/up partials via atomic
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
-    gate_mode controls the gate/up computation strategy (see GateMode enum).
+    Outside the bf16-activation branch, gate_mode controls the gate/up computation
+    strategy (see GateMode enum).
 
     Returns:
         Basic:                      out
@@ -2618,10 +2677,8 @@ def _flydsl_moe_stage2_impl(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         # a16w-mix down-proj (a16w4 mxfp4 / a16wi4 int4 / a16w16 bf16). Default
         # atomic-scatters into the caller's moe_sorting-zeroed `out`. Explicit
-        # mode=reduce writes unique [M*topk,H] rows then moe_reduce for fp4 and
-        # int4. bf16 stage2 has no reduce epilogue, so it stays atomic. Tiles
-        # come from the kernelName (like
-        # a4w4/a8w4). a16wi4 W2 uses the OLD-kernel int4 layout
+        # mode=reduce writes unique [M*topk,H] rows then moe_reduce. Tiles come
+        # from the kernelName (like a4w4/a8w4). a16wi4 W2 uses the OLD-kernel int4 layout
         # (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) + (E,G//2,N,2) bf16 scale.
         from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm2
 
@@ -2650,7 +2707,7 @@ def _flydsl_moe_stage2_impl(
         )
         _epilog = "atomic"
         gemm2_out = out
-        if mode == "reduce" and b_dtype != "bf16":
+        if mode == "reduce":
             _epilog = "reduce"
             gemm2_out = torch.empty(
                 (M_logical * int(topk), model_dim),
@@ -2702,8 +2759,16 @@ def _flydsl_moe_stage2_impl(
                 model_dim,
                 expert_mask,
                 topk_ids,
+                streaming_loads=b_dtype == "bf16",
                 skip_dropped=skip_dropped_routes,
+                route_experts=E if skip_dropped_routes else 0,
             )
+            if use_valid_token_count and b_dtype == "bf16":
+                # The sort leaves out the tokens past the local count
+                # (num_valid_ids[1]), so the GEMM writes none of their routes and
+                # the reduction summed unwritten rows for them.
+                rows = torch.arange(M_logical, device=out.device)
+                out[:M_logical].masked_fill_((rows >= num_valid_ids[1])[:, None], 0)
         return out
 
     if inter_states.ndim != 3:
@@ -2941,6 +3006,7 @@ def _flydsl_moe_stage2_impl(
             fp8_scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
             fp8_pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
             skip_dropped=skip_dropped_routes,
+            route_experts=E if skip_dropped_routes else 0,
         )
     return out
 
@@ -3010,9 +3076,12 @@ def flydsl_moe_stage2(
         slots. expert_mask is [num_experts] i32, topk_ids is [token_num, topk] i32.
 
     skip_dropped_routes: with mode="reduce", leave out slots whose topk_ids are
-        negative (dropped routes), whose per-slot rows the GEMM never writes.
-    use_valid_token_count: atomic a16w-mix only; bound scatter rows by
-        num_valid_ids[1] (the sort's real token count) when out is padded.
+        negative (dropped routes) or at or above the expert count, whose per-slot
+        rows the GEMM never writes.
+    use_valid_token_count: a16w-mix only; the atomic epilog bounds scatter rows
+        by num_valid_ids[1] (the sort's real token count) when out is padded,
+        and mode="reduce" with bf16 weights zeroes the rows of out from that
+        count on.
 
     fp8_route_out: reduce mode with fp4/fp8 weights only; write the per-route
         rows as FP8 with e8m0 scales (the ``_fp8`` kernel-name suffix).
