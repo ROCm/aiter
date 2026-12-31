@@ -494,7 +494,8 @@ def test_supported_shapes_place_every_unit(nc, ka):
     "route, expected",
     [
         ("compact", 1),
-        ("old_hip", 2),
+        ("old_hip", 0),
+        ("unknown_hip", 2),
         ("weight_oom", 2),
         ("scale_oom", 1),
         ("loc1_unavailable", 0),
@@ -514,6 +515,8 @@ def test_static_iod_fallback(monkeypatch, gate_up, route, expected):
         pytest.skip("Compact needs a supported HIP runtime")
     if route == "old_hip":
         monkeypatch.setattr(hip_runtime, "get_hip_runtime_version", lambda: (7, 16, 0))
+    if route == "unknown_hip":
+        monkeypatch.setattr(hip_runtime, "get_hip_runtime_version", lambda: None)
     if route == "loc1_unavailable":
         monkeypatch.setattr(iod_loc1, "try_place", lambda *args: None)
 
@@ -541,6 +544,7 @@ def test_static_iod_fallback(monkeypatch, gate_up, route, expected):
         len(calls)
         == {
             "old_hip": 0,
+            "unknown_hip": 0,
             "weight_oom": 1,
             "loc1_unavailable": 1,
             "compact": 2,
