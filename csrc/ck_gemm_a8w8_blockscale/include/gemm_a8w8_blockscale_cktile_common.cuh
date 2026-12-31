@@ -447,7 +447,7 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     args.stride_AQ = stride_AQ;
     args.stride_BQ = stride_BQ;
 
-    // More than two K batches on gfx950: each batch writes an FP32 partial to its
+    // More than two K batches on gfx942/gfx950: each batch writes an FP32 partial to its
     // own workspace slice and the partials are reduced in batch order, so the
     // output does not depend on atomic arrival order. A workspace over 2 GB
     // falls back to the atomic path, as in the CK path.

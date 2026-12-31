@@ -4,7 +4,7 @@
 import argparse
 import os
 import sys
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 # Add parent directory to path to ensure we use local aiter module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,6 +20,7 @@ from aiter import benchmark_data_init as bench_init
 from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.jit.utils.chip_info import is_mi308x
 from aiter.ops.gemm_op_a8w8 import (
     gemm_a8w8_blockscale_bpreshuffle_cktile,
     gemm_a8w8_blockscale_ck,
@@ -333,7 +334,10 @@ def test_splitk_deterministic(
         )
 
     first = run(splitK)
-    mismatches = sum(not torch.equal(run(splitK), first) for _ in range(repeats))
+    mismatches = sum(
+        not torch.equal(run(splitK).view(torch.int16), first.view(torch.int16))
+        for _ in range(repeats)
+    )
     err = checkAllclose(
         run(0),
         first,
@@ -398,13 +402,14 @@ def test_splitk_concurrent_graphs(m, n, k, splitK, kernel_name, calls=8, replays
             for _ in range(replays):
                 graph.replay()
                 stream.synchronize()
-                mismatches[i] += sum(not torch.equal(o, refs[i]) for o in outs)
+                mismatches[i] += sum(
+                    not torch.equal(o.view(torch.int16), refs[i].view(torch.int16))
+                    for o in outs
+                )
 
-    threads = [threading.Thread(target=replay, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    # Propagate replay errors: a failed worker must not count as zero mismatches.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(replay, range(2)))
     print(
         f"test_splitk_concurrent_graphs(m={m}, n={n}, k={k}, splitK={splitK}): "
         f"mismatching outputs={sum(mismatches)}/{2 * calls * replays}"
@@ -792,7 +797,11 @@ def main():
         for n, k in ((2048, 3072), (5120, 2048), (1024, 1024)):
             test_blockscale_batch_invariance(n, k)
 
-    if get_gfx() == "gfx950":
+    if is_mi308x():
+        # Native 80-CU builds have no tuned split-K rows; test the default tile.
+        test_splitk_deterministic(16, 4096, 2048, 2, "ck", "")
+        test_splitk_concurrent_graphs(16, 4096, 2048, 2, "")
+    elif get_gfx() in ("gfx942", "gfx950"):
         print("\nRunning split-K determinism checks ...")
         _ck16x64 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
         _ck16x128 = "a8w8_blockscale_1x128x128_256x16x128x256_16x16_16x16_1x2_16x16x1_16x16x1_1x16x1x16_8_1x2_intrawave_v1"
@@ -800,9 +809,8 @@ def main():
         _ck_v3 = "a8w8_blockscale_1x128x128_256x128x128x128_16x16_32x32_2x2_8x32x1_8x32x1_1x32x1x8_8_1x1_intrawave_v3"
         _tile4w = "a8w8_blockscale_cktile_32x128x128_1x4x1_16x16x64_intrawave_0x1x0_4"
         _tile8w = "a8w8_blockscale_cktile_192x256x128_4x2x1_16x16x128_intrawave_0x1x0_1"
-        # (M, N, K, splitK, backend, kernel): tuned gfx950 split-K rows plus a v3
-        # pipeline and an 8-wave CK-Tile kernel.
-        for m, n, k, splitK, backend, kernel_name in [
+        # (M, N, K, splitK, backend, kernel). The 8-wave tile is gfx950-only.
+        cases = [
             (1, 8192, 3072, 2, "ck", _ck16x128),
             (6, 8192, 3072, 3, "ck", _ck16x64k128),
             (1, 2048, 3072, 2, "ck", _ck16x64),
@@ -810,9 +818,20 @@ def main():
             (64, 2048, 3072, 2, "ck", _ck_v3),
             (6, 2048, 3072, 3, "cktile", _tile4w),
             (16, 2048, 3072, 3, "cktile", _tile4w),
-            (64, 2048, 3072, 2, "cktile", _tile8w),
-            (64, 2048, 3072, 3, "cktile", _tile8w),
-        ]:
+        ]
+        if get_gfx() == "gfx950":
+            cases.extend((64, 2048, 3072, s, "cktile", _tile8w) for s in (2, 3))
+        else:
+            cases.extend(
+                [
+                    (16, 4096, 2048, 2, "ck", _ck16x64),
+                    (16, 2048, 2048, 3, "ck", _ck16x64k128),
+                    (16, 5120, 2048, 2, "ck", _ck16x64),
+                    (1, 256, 4096, 4, "ck", _ck16x64),
+                ]
+            )
+            test_splitk_concurrent_graphs(16, 2048, 2048, 3, _ck16x64k128)
+        for m, n, k, splitK, backend, kernel_name in cases:
             test_splitk_deterministic(m, n, k, splitK, backend, kernel_name)
         # Preshuffled B: the CK-Tile K batches add into zeroed workspace slices.
         test_splitk_deterministic(16, 2048, 3072, 2, "cktile", _tile4w, True)
