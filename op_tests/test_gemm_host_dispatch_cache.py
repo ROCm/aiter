@@ -653,6 +653,76 @@ def test_mx32_padded_compute_grid(
 
 
 @pytest.mark.parametrize(
+    "m,n,k,retile",
+    [
+        (2304, 5120, 8192, False),
+        (2305, 5120, 8192, True),
+        (2816, 5120, 4096, False),
+        (3072, 5120, 8192, True),
+        (3073, 5120, 8192, False),
+        (2688, 4608, 5120, False),
+        (2689, 4608, 5120, True),
+        (3584, 4608, 5120, True),
+        (3585, 4608, 5120, False),
+    ],
+)
+def test_mx32_padded_192_grid(mx32_pick, m, n, k, retile):
+    """A 256-row tile can avoid a second wave on either dispatch path."""
+    mx32_pick(256)
+    tuned = bmm._bmm_mx32_compute_name(4, 2, 2, tile_m=192)
+    selected = bmm.resolve_padded_mx32_compute_name(tuned, m, n, k, 4096, 256)
+    if not retile:
+        assert selected == tuned
+    elif n == 5120:
+        assert selected == bmm._bmm_mx32_compute_name(2, 1, 4)
+    else:
+        assert selected == bmm.pick_bmm_mx32_kernel_name(1, m, n, k, True)
+
+
+@pytest.mark.parametrize(
+    "m,n,padded_m,expected",
+    [
+        (2560, 32768, 4096, 1),
+        (3841, 32768, 4096, 4),
+        (6144, 32768, 8192, 2),
+        (8191, 32768, 8192, 4),
+        (8193, 32768, 8192, 1),
+        (9216, 32768, 8192, 2),
+        (9728, 32768, 8192, 4),
+        (10240, 32768, 8192, 4),
+        (17408, 32768, 8192, 4),
+        (12288, 4096, 16384, 4),
+    ],
+)
+def test_mx32_padded_persistent_grid(mx32_pick, m, n, padded_m, expected):
+    """Reduce N tiles per CTA on a shrunken grid or a half-full final wave."""
+    mx32_pick(256)
+    prefix = bmm._bmm_mx32_compute_name(2, 4, 4)
+    tuned = prefix + "_ps4_cv_rn"
+    selected = bmm.resolve_padded_mx32_compute_name(tuned, m, n, 1280, padded_m, 256)
+    if expected == 1:
+        assert selected == bmm._bmm_mx32_compute_name(2, 1, 4)
+    else:
+        assert selected == f"{prefix}_ps{expected}_cv_rn"
+
+
+@pytest.mark.parametrize(
+    "m,expected",
+    [
+        (6144, "t192x256x128_mw2_nw2_nb4_sk1_cm4_cn3"),
+        (6656, "t256x256x128_mw2_nw2_nb4_sk1_cm4_cn3"),
+        (7680, "t192x256x128_mw2_nw2_nb4_sk1_cm2_cn2_mr2"),
+        (8191, "t256x256x128_mw2_nw2_nb4_sk1_cm4_cn3"),
+    ],
+)
+def test_mx32_padded_cluster_pairs(m, expected):
+    """Only a grid with even rows and columns can use a 2x2 cluster."""
+    tuned = bmm._bmm_mx32_compute_name(4, 4, 3)
+    selected = bmm.resolve_padded_mx32_compute_name(tuned, m, 1536, 5120, 8192, 256)
+    assert selected == f"{bmm.MX32_COMPUTE_WMMA_NAME_PREFIX}_{expected}"
+
+
+@pytest.mark.parametrize(
     "m,k,cluster_m,expected",
     [
         (8704, 8192, 4, "cm2_cn2_mr2"),

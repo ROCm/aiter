@@ -555,11 +555,12 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
 def resolve_padded_mx32_compute_name(
     name: str, m: int, n: int, k: int, padded_m: int, cu: int
 ) -> str:
-    """Recheck grid coverage when reusing a 256x256 MX32 row at a different M."""
+    """Recheck grid coverage when reusing a tuned MX32 row at a different M."""
     cfg = parse_mxfp8_32_wmma_kernel_name(name)
     if (
         not cfg
-        or (cfg["tile_m"], cfg["tile_n"]) != (256, 256)
+        or cfg["tile_m"] not in (192, 256)
+        or cfg["tile_n"] != 256
         or cfg["split_k"] != 1
         or cfg["a_preshuffle"]
         or cfg["a_scale_preshuffled"]
@@ -567,16 +568,37 @@ def resolve_padded_mx32_compute_name(
         return name
 
     gm, gn = -(-m // 256), n // 256
+    rows_192 = -(-m // 192)
+    if cfg["tile_m"] == 192:
+        # Retile when 256-row tiles eliminate a second wave of CTAs.
+        if m < padded_m and k > 4096 and gm * gn <= cu < rows_192 * gn:
+            compute = pick_bmm_mx32_compute_kernel_name(1, m, n, k)
+            return compute or pick_bmm_mx32_kernel_name(1, m, n, k, True)
+        return name
+
     persistent = cfg["persistent_n_tiles"]
+    if persistent == 4:
+        tuned_ctas = -(-padded_m // 256) * gn // persistent
+        ctas = gm * gn // persistent
+        # Reduce N tiles per CTA when the grid shrinks or the last wave is sparse.
+        if tuned_ctas >= 2 * cu and ctas < 8 * cu:
+            if ctas < 2 * cu:
+                return pick_bmm_mx32_compute_kernel_name(1, m, n, k) or name
+            if ctas < tuned_ctas or 0 < ctas % cu <= cu // 2:
+                persistent = 2
+                name = name.replace("_ps4", "_ps2")
+
     if m < padded_m and k >= 4096:
         # Use more CUs without adding a second wave. Even grids can share B
         # in pairs or fours. Triples on odd grids avoid padding N.
-        rows = -(-m // 192)
-        if rows % 2 == 0:
+        if rows_192 % 2 == 0:
+            # Use 2x2 clusters if padding N to groups of four tiles adds a wave.
+            if gn % 2 == 0 and rows_192 * gn <= cu < rows_192 * _align(gn, 4):
+                return _bmm_mx32_compute_name(4, 2, 2, tile_m=192) + "_mr2"
             cn = 3 if gn % 3 == 0 else 4
-            if rows * (-(-gn // cn) * cn) <= cu:
+            if rows_192 * _align(gn, cn) <= cu:
                 return _bmm_mx32_compute_name(4, 4, cn, tile_m=192)
-        elif rows % 3 == 0 and rows * gn <= cu:
+        elif rows_192 % 3 == 0 and rows_192 * gn <= cu:
             return _bmm_mx32_compute_name(4, 3, 1, tile_m=192)
 
     # The default launch leaves M in one run if it cannot split in eights.
