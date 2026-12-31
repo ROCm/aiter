@@ -262,7 +262,7 @@ jobs:
     steps:
       # ---- Common steps (fork and non-fork) ----
       - name: Restore Aiter wheel cache
-        if: ${{ matrix.build_enabled }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled }}
         id: restore_aiter_wheel
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -750,7 +750,7 @@ jobs:
           key: *pip_cache_key
 
       - name: Save Aiter wheel cache
-        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        if: ${{ !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -1598,6 +1598,7 @@ jobs:
         timeout-minutes: 120
         env:
           CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}
+          AITER_GEMM_A8W8_SAMPLE_FP8: ${{ github.event_name == 'pull_request' && '1' || '0' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
               && matrix.label == 'MI35X'
@@ -1611,6 +1612,7 @@ jobs:
           docker exec \
           -w /workspace \
           "${iteration_env[@]}" \
+          -e AITER_GEMM_A8W8_SAMPLE_FP8 \
           -e AITER_MOE_2STAGE_FULL_MATRIX \
           aiter_test \
           bash -c "SHARD_TOTAL=${{ matrix.shard_total }} SHARD_IDX=${{ matrix.shard_idx }} ./.github/scripts/aiter_test.sh"

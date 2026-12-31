@@ -54,7 +54,7 @@ def _u64(lo, hi):
 def loc1_offsets(w, a):
     """Byte offsets (B, scale) of k-block ``a`` of a column in the placed weight
     and scale, from words 0..9 of the column's phase-table entry ``w``
-    (``iod_locality.unit_offsets`` on the host)."""
+    (``iod_locality.loc1_unit_slots``)."""
     split = w[2] != 0
     d1 = split.select(a & 1, (w[0] < 0).select(fx.Int32(1), fx.Int32(0))) == 1
     j = split.select(a >> 1, a)

@@ -838,7 +838,12 @@ _chunk_fwd_kernel_o_opt_vk_repr = make_kernel_repr(
 )
 
 
-@triton.jit(do_not_specialize=["T", "T_flat"], repr=_chunk_fwd_kernel_o_opt_vk_repr)
+# Metadata can be slices of one packed tensor; their alignment changes per batch.
+@triton.jit(
+    do_not_specialize=["T", "T_flat"],
+    do_not_specialize_on_alignment=["cu_seqlens", "sequence_ids", "chunk_ids"],
+    repr=_chunk_fwd_kernel_o_opt_vk_repr,
+)
 def _chunk_fwd_kernel_o_opt_vk_jit(
     q,
     k,
