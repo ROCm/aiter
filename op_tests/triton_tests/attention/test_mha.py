@@ -497,11 +497,11 @@ def test_mha_gluon_m16_retry():
     torch.manual_seed(24)
     q = torch.randn((1, 128, 2, HEAD_SZ), device="cuda", dtype=torch.bfloat16) / 8
     k = torch.randn((1, 2048, 2, HEAD_SZ), device="cuda", dtype=torch.bfloat16)
-    v = torch.randn_like(k)
+    v = torch.randn_like(k, dtype=k.dtype)
     q[..., 0] = 0
     q[:, ROW] = 0
     q[:, ROW, :, :2] = 1
-    k[..., 0] = torch.tensor([200.0, -200.0], device="cuda")
+    k[..., 0] = torch.tensor([200.0, -200.0], device="cuda", dtype=k.dtype)
 
     gluon_out, gluon_lse = flash_attn_func(
         q, k, v, softmax_scale=math.log(2.0), return_lse=True, backend="gluon"

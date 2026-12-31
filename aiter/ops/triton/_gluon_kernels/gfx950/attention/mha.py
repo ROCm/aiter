@@ -2398,24 +2398,12 @@ def _get_m16_config(
     num_q_heads: int,
     num_cus: int,
 ):
-    """The 16x16 config for a bf16 or fp16 call that does not return scores, or None where
-    32x32 is faster.
-
-    Tile: the smallest one that gives each workgroup its own CU, or that holds all of Q.
-    Small tiles fill the GPU on a small grid; on a full one, a larger tile loads K and V
-    less often.  A causal grid counts half when its long and short workgroups share the
-    CUs evenly: with one batch, which starts longest first, or with varlen, where short
-    sequences leave workgroups empty.  With more full batches, two long ones can meet.
-
-    Each mode has a minimum K length for each tile (null: never).  fp16 needs the row
-    max, so it gains only from the small tile.  A head dim above 192 runs here at any K
-    length: a 32x32 tile has at least 32 rows per wave, and their accumulators do not fit
-    in the registers.
+    """The 16x16 config for a bf16 or fp16 call without returned scores, or None for 32x32.
+    It takes the smallest tile that gives each workgroup its own CU, or that holds all of Q.
     """
     if not 16 < v_head_dim <= 256:
         return None
-    # The bf16 rounding of P adds a little more error here: with a row max, the largest P
-    # is exactly 1.  It averages out less over a few keys.
+    # Without a row max, the bf16 rounding of P adds more error over a few keys.
     if 0 <= sliding_window < 64:
         return None
     # A PE slice below 32 cannot be async-copied by 8 waves at BLOCK_N = 32.
@@ -2424,7 +2412,7 @@ def _get_m16_config(
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     m16_cfg = load_config_json(f"{cfg_dir}/DEFAULT.json")["fwd_m16"]
 
-    if v_head_dim > 192:
+    if v_head_dim > 192:  # the accumulators of a 32x32 tile do not fit in the registers
         shape = "wide_head"
     elif v_head_dim > 128 or (pe_head_dim > 0 and v_head_dim > 64):
         shape = "wide"
@@ -2445,6 +2433,7 @@ def _get_m16_config(
     else:
         mode = "default"
 
+    # Long and short causal workgroups share the CUs evenly with one batch or varlen.
     max_grid = num_cus * (2 if causal and (batch == 1 or varlen) else 1)
     tiles = m16_cfg["tiles"][shape]
     for tile, min_seqlen_k in zip(tiles, m16_cfg["min_seqlen_k"][mode]):
@@ -2461,21 +2450,8 @@ def _get_m16_config(
 # 7. The softmax on 16x16 MFMAs
 # ---------------------------------------------------------------------------
 #
-# `_attn_fwd` with `MFMA_M` = 16, for bf16 and fp16.  At the power limit, 16x16 MFMAs use
-# less power per cycle than 32x32 ones, so the clock is higher; and they allow a 64-row
-# tile, which fills the GPU on a small grid.  The host picks the size (`_get_m16_config`).
-#
-# Only the softmax differs from 32x32.  A 16x16 MFMA spreads a row over 4 lanes instead of
-# 2, so a row max or a row sum on the VALU costs more:
-#
-# Row sum: l = P @ ones, one more MFMA column.  l is `[BLOCK_M, 16]`, 16 equal columns.
-#
-# Zero origin (bf16): bf16 has the exponent range of fp32, so P = exp2(s) needs no row
-# max.  `_zero_origin_ok` checks the result of a workgroup.  If a row fails, the
-# workgroup repeats all its keys with a lazy row max, which doubles its time.  In log2
-# units, a row fails if a score is above ~115, if all its scores are below ~-60, or if it
-# has an inf or a NaN.  fp16 has too few exponent bits for this and always uses the lazy
-# row max.
+# A row max or a row sum on the VALU costs more than on 32x32, so the row sum is P @ ones.
+# bf16 also skips the row max (`ZERO_ORIGIN`), and `_zero_origin_ok` checks the result.
 
 
 @gluon.jit
@@ -2502,12 +2478,9 @@ def _init_softmax_m16(cfg, m_init, ENABLE_SINK: gl.constexpr):
 
 @gluon.jit
 def _exp2_m16(qk, m, qk_scale, SCALED: gl.constexpr):
-    """exp2(score - m), with `qk` the scaled or unscaled score and `m` in log2 units.
-
-    A lane holds two rows, so a packed subtract reads one m for both of its halves.  Keep
-    m the first operand: as the second one, or in an fma, that can give a packed op with
-    `op_sel:[0,1]`, which gfx950 does not support (random wrong rows) but LLVM emits.
-    """
+    """exp2(score - m), with `qk` the scaled or unscaled score and `m` in log2 units."""
+    # WAR: keep m the first operand.  Else LLVM can emit a packed op with `op_sel:[0,1]`,
+    # which gfx950 does not support (random wrong rows).
     if SCALED:
         x = -(m[:, None] - qk)
     else:
@@ -2567,10 +2540,8 @@ def _sc_vec2_m16(cfg, p, qk_scale):
 
 @gluon.jit
 def _zero_origin_ok(cfg, acc, acc2, l_i, needed):
-    """Whether every row in `needed` is in the range of the zero-origin pass: no P
-    overflowed, and the row sum is at least 2^-60.  A P that underflows (below 2^-126) is
-    then below 2^-66 of the row sum.  All waves get the same answer, because they must
-    repeat the pass together."""
+    """Whether no row in `needed` overflowed or has a row sum below 2^-60.  All waves get
+    the same answer, because they must repeat the pass together."""
     FLT_MAX: gl.constexpr = 3.4028234663852886e38
     l_row = gl.max(l_i, axis=1)
     acc_max = gl.reduce(gl.abs(acc), 1, _nan_max)
