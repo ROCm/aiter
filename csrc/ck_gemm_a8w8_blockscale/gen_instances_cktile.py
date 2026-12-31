@@ -139,6 +139,12 @@ template torch::Tensor
             name=k.name, dtypes="TILE_FP32, TILE_FP16"
         )
         # TODO: dFP8_eFP8
+        if k.is_eight_warp:
+            # CK rejects the 8-warp schedule on wave32 archs such as gfx1250. The
+            # host pass still needs the instances.
+            guard = "#if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX9__)"
+            INSTANCE_dFP32_eBF16 = f"{guard}\n{INSTANCE_dFP32_eBF16}\n#endif\n"
+            INSTANCE_dFP32_eFP16 = f"{guard}\n{INSTANCE_dFP32_eFP16}\n#endif\n"
 
         Path(os.path.join(self.instances_path, f"{k.name}_dFP32_eBF16.cpp")).write_text(
             INSTANCE_dFP32_eBF16
