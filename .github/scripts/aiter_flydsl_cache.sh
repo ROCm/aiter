@@ -4,15 +4,23 @@
 set -euo pipefail
 
 find_run() {
-    # Temporary experiment: compare a cold run with its own warm rerun.
-    if [[ "$GITHUB_HEAD_REF" == ci/flydsl-runtime-cache ]]; then
-        if (( GITHUB_RUN_ATTEMPT > 1 )); then
-            echo "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+    local run source=${FLYDSL_EXPERIMENT:-}
+    if [[ "$source" == cold ]]; then
+        return 0
+    fi
+    if [[ -n "$source" ]]; then
+        # A rerun can lose its artifacts. Pin a separate successful dispatch.
+        [[ "$source" =~ ^[1-9][0-9]+$ && "$source" != "$GITHUB_RUN_ID" ]] || return 1
+        run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source" \
+            --jq '[.path, .event, .head_branch, .head_sha, .conclusion] | join(" ")')
+        if [[ "$run" != ".github/workflows/aiter-test.yaml workflow_dispatch $GITHUB_REF_NAME $GITHUB_SHA success" ]]; then
+            echo "::error::FlyDSL producer does not match this experiment" >&2
+            return 1
         fi
+        echo "run=$source" >> "$GITHUB_OUTPUT"
         return 0
     fi
 
-    local run
     run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/aiter-test.yaml/runs?branch=main&event=schedule&status=success&per_page=1" \
         --jq '.workflow_runs[0].id // empty')
     echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -37,6 +45,7 @@ pack() {
 
 measure() {
     python3 - <<'PY'
+import os
 from pathlib import Path
 
 
@@ -53,6 +62,9 @@ print(
     f"FlyDSL restored={len(restored)} loads={len(loads)} hits={hits} "
     f"unique={len(unique)} reused={len(unique & restored)}"
 )
+source = os.environ.get("FLYDSL_EXPERIMENT")
+if source and (not loads or (source == "cold" and restored) or (source != "cold" and not hits)):
+    raise SystemExit("FlyDSL experiment failed: expected cold loads or confirmed warm hits")
 PY
 }
 

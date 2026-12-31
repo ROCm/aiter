@@ -9,6 +9,11 @@ on:
     branches: [main]  # Triggers on PRs targeting `main`
 
   workflow_dispatch:
+    inputs:
+      flydsl_source:
+        description: "Temporary #10484 experiment. Enter cold or the successful cold run ID."
+        type: string
+        default: ''
   schedule:
     - cron: '0 22 * * *'  # 6:00 AM Beijing Time (UTC+8)
 
@@ -19,6 +24,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
+  FLYDSL_EXPERIMENT: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/flydsl-runtime-cache' && inputs.flydsl_source || '' }}
   GPU_ARCH_LIST: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
   # A forced full build (see AITER_WHEEL_REUSE) caches its wheel under its own
   # key, so neither it nor the tests pick up a wheel that reused main modules.
@@ -1055,11 +1061,11 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # Only scheduled main builds can supply executable objects to other runs.
+      # PRs only consume scheduled main artifacts. Manual experiments validate their producer.
       - name: Find FlyDSL snapshot
         id: flydsl
-        if: github.event_name == 'pull_request'
-        continue-on-error: true
+        if: github.event_name == 'pull_request' || env.FLYDSL_EXPERIMENT != ''
+        continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1617,7 +1623,7 @@ jobs:
       - name: Download FlyDSL snapshot
         id: flydsl_download
         if: env.FLYDSL_RUN != ''
-        continue-on-error: true
+        continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 3
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -1628,7 +1634,7 @@ jobs:
 
       - name: Restore FlyDSL snapshot
         if: steps.flydsl_download.outcome == 'success'
-        continue-on-error: true
+        continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 2
         run: |
           docker exec -i -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh restore \
@@ -1637,9 +1643,9 @@ jobs:
       - name: Tests
         timeout-minutes: 120
         env:
-          CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && '10' || '' }}
+          CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || env.FLYDSL_EXPERIMENT != '') && '10' || '' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
-            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && env.FLYDSL_EXPERIMENT == ''))
               && matrix.label == 'MI35X'
               && 'true' || 'false' }}
         run: |
@@ -1661,17 +1667,16 @@ jobs:
 
       - name: Measure cross-run AOT object reuse
         if: always()
-        continue-on-error: true
-        run: docker exec -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh measure
+        continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
+        run: docker exec -w /workspace -e FLYDSL_EXPERIMENT aiter_test ./.github/scripts/aiter_flydsl_cache.sh measure
 
       # Publish cold snapshots only. Exclude failed replays, locks and logs.
       - name: Pack FlyDSL snapshot
         id: flydsl_pack
         if: >-
           (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'pull_request' && github.head_ref == 'ci/flydsl-runtime-cache' &&
-           github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == '1')
-        continue-on-error: true
+          env.FLYDSL_EXPERIMENT == 'cold'
+        continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 2
         run: |
           docker exec -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh pack \
@@ -1680,7 +1685,7 @@ jobs:
 
       - name: Publish FlyDSL snapshot
         if: steps.flydsl_pack.outcome == 'success'
-        continue-on-error: true
+        continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 3
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -1711,7 +1716,7 @@ jobs:
       - name: Upload MoE 2-stage full matrix log
         if: >-
           always() &&
-          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          env.FLYDSL_EXPERIMENT == '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           matrix.label == 'MI35X'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -2135,6 +2140,7 @@ jobs:
     # Only consumes csv from linux-aiter-mi35x-1 runner to avoid cross-arch noise.
     name: Tuned Op Bench
     if: >-
+      !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/flydsl-runtime-cache' && inputs.flydsl_source != '') &&
       always() &&
       !cancelled() &&
       needs.ci-gate.outputs.should_run == 'true' &&
