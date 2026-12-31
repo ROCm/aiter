@@ -192,6 +192,23 @@ class TestClusterLaunchBuildArchs(unittest.TestCase):
             ):
                 self.assertEqual(self.core._targets_gfx1250(self.detect), expected)
 
+    def test_fp4x2_target_ignores_arch_order(self):
+        # Gates -D__Float4_e2m1fn_x2: gfx942 listed last must not turn it off.
+        cases = {
+            "gfx942": False,
+            "gfx950": True,
+            "gfx1250": True,
+            "gfx942;gfx950": True,
+            "gfx950;gfx942": True,
+            "gfx1250;gfx950;gfx942": True,
+        }
+        for value, expected in cases.items():
+            with (
+                self.subTest(value=value),
+                mock.patch.dict(os.environ, {"GPU_ARCHS": value}, clear=True),
+            ):
+                self.assertEqual(self.core._fp4x2_target(self.detect), expected)
+
 
 class TestRuntimeArchitecture(unittest.TestCase):
     def setUp(self):
