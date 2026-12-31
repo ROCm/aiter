@@ -588,9 +588,103 @@ def gemm_a8w8_k_pipe_valid(
     )
 
 
+def gemm_a8w8_pipelined_valid(
+    tile_k: int,
+    use_cluster: bool,
+    k_pipe: int = 0,
+    b_nt: bool = False,
+    *,
+    mx32: bool = True,
+    preload: bool = False,
+    split_k: int = 1,
+    fuse_act_mul: bool = False,
+    gate_up: bool = False,
+    c_cache_modifier: int = 0,
+    inline_task: bool = False,
+) -> bool:
+    """Whether ``launch_gemm_a8w8`` can take its software-pipelined K loop
+    (kernelName suffix ``_pl``).
+
+    The loop needs mxfp8_32, no scale preload, no cluster, split_k 1 and
+    tile_k >= 256 (two 128-deep k-steps per K-tile). It is a K-step schedule
+    of its own, so it does not combine with K-substep pipelining (``_pd``),
+    and it has not been run with non-temporal B loads (``_bnt``), with the
+    fused SwiGLU epilogue (``fuse_act_mul``), with the gate/up pair epilogue
+    (``gate_up``, which carries ``swiglu_limit`` and ``swiglu_oai``), with an
+    output cache policy (``c_cache_modifier``) or as a task inlined in another
+    kernel (``inline_task``).
+    """
+    return bool(
+        mx32
+        and not preload
+        and not use_cluster
+        and split_k == 1
+        and tile_k >= 256
+        and not k_pipe
+        and not b_nt
+        and not fuse_act_mul
+        and not gate_up
+        and not c_cache_modifier
+        and not inline_task
+    )
+
+
 def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     """K-tiles the compute-bound kernel stages per TDM super."""
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
+
+
+COMPUTE_A8W8_PROFILES = (
+    (256, 256, 128, 2, 2, 4),
+    (256, 256, 128, 2, 2, 2),
+    (256, 128, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 2),
+    (192, 128, 128, 2, 2, 3),
+    (128, 128, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 3),
+)
+
+
+L2_PREFETCH_LEAD = 4
+
+
+def compute_quad_src_c(
+    tile_m: int,
+    tile_n: int,
+    k_pair: int,
+    w_scale_32x32: bool,
+    k_tiles_class: int,
+) -> bool:
+    """Use Source C reuse for paired K-tiles with 32x32 scales on 192x128
+    and on 128x128 for K classes -2, 1 and 2."""
+    return (
+        w_scale_32x32
+        and k_pair == 2
+        and tile_n == 128
+        and (tile_m == 192 or (tile_m == 128 and k_tiles_class in (-2, 1, 2)))
+    )
+
+
+def compute_l2_prefetch_cfg_valid(
+    tile_m: int,
+    *,
+    w_scale_32x32: bool,
+    a_preshuffle: bool = False,
+    persistent_n_tiles: int = 1,
+    split_k: int = 1,
+    n_major: bool = False,
+) -> bool:
+    """Whether static compute-kernel configuration supports GL2 prefetch (_l2pf)."""
+    return (
+        w_scale_32x32
+        and not a_preshuffle
+        and persistent_n_tiles == 1
+        and int(split_k) == 1
+        and tile_m < 256
+        and not n_major
+    )
 
 
 # Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
@@ -623,7 +717,9 @@ def k_zigzag_quad_schedule(
 
 
 __all__ = [
+    "COMPUTE_A8W8_PROFILES",
     "DS_WAIT_LIMIT",
+    "L2_PREFETCH_LEAD",
     "LOG2E",
     "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
@@ -632,11 +728,14 @@ __all__ = [
     "batched_situv2_gfx1250",
     "cluster_dims_valid",
     "compute_kernel_k_pair",
+    "compute_l2_prefetch_cfg_valid",
+    "compute_quad_src_c",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
     "gemm_a8w8_k_pipe_valid",
+    "gemm_a8w8_pipelined_valid",
     "gemm_a8w8_use_quadrant",
     "k_zigzag_quad_schedule",
     "lds_load_b32_raw",

@@ -17,6 +17,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     current_stream_arg,
     ptr_arg,
 )
+from aiter.ops.flydsl.moe_common import a16wmix_w_layout
 
 _KERNEL_PARAMS: dict[str, dict] = {}
 
@@ -1015,8 +1016,8 @@ def compile_flydsl_moe_stage1(
     if act == "silu_clamped" and not (a_dtype == "bf16" and b_dtype in ("fp4", "int4")):
         raise ValueError("silu_clamped requires bf16 A and fp4 or int4 W")
     # a16w-mix (bf16 A x {fp4 mxfp4, int4, bf16} W): build the ported gemm1
-    # (moe_2stage_a16wmix), consuming the standard GGUU W1+scale layout
-    # (w_layout="standard"), matching main. a16wi4 shares this compile entry so AOT
+    # (moe_2stage_a16wmix), consuming a16wmix_w_layout (GGUU / "standard" for
+    # SiTUv2), matching main. a16wi4 shares this compile entry so AOT
     # builds the same kernel the runtime early-return launches; its W1 is the
     # OLD-kernel int4 prep (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) +
     # (E,G//2,N,2) bf16 scale.
@@ -1040,7 +1041,7 @@ def compile_flydsl_moe_stage1(
             num_xcds=num_xcds,
             waves_per_eu=waves_per_eu,
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout=a16wmix_w_layout(act, gate_mode, b_dtype),
             k_wave=k_wave,
             activation_bf16=activation_bf16,
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
@@ -1473,7 +1474,7 @@ def _run_moe_reduction(
 
     skip_dropped: leave out slots whose topk_ids are negative (dropped routes),
     whose rows of target the stage-2 GEMM never writes. With route_experts > 0
-    also leave out ids at or above it, which the sort drops too.
+    also leave out ids at or above it, which the Opus and FlyDSL sorts drop too.
     """
     use_mask = expert_mask is not None
     if (use_mask or skip_dropped) and topk_ids is None:
@@ -1939,8 +1940,24 @@ def _flydsl_moe_stage1_impl(
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
-    For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
-    `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
+
+    - bf16 activations (the a16w-mix port) read the separated (GGUU) layout of
+      `a16wmix_w_layout()`: `shuffle_weight_a16w4(w1, 16, False)` and
+      `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
+      `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
+      ignores `gate_mode`, except for SiLU with INTERLEAVE, which reads
+      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`;
+      on the SiTUv2 route `fused_moe` raises for a gate/up-interleaved w1 or w1_scale
+      before it gets here.
+    - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
+      preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
+      `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
+    - Other fp4 stage1 read the layout `gate_mode` names:
+      `shuffle_weight_a16w4(w1, 16, gate_up)` and
+      `shuffle_scale_a16w4(w1_scale, E, gate_up)` with `gate_up=True` for
+      INTERLEAVE (the fp8-activation default) and `gate_up=False` for SEPARATED
+      (the fp4-activation default).
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -1948,7 +1965,8 @@ def _flydsl_moe_stage1_impl(
     When k_batch>1 (split-K), the kernel outputs gate/up partials via atomic
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
-    gate_mode controls the gate/up computation strategy (see GateMode enum).
+    Outside the bf16-activation branch, gate_mode controls the gate/up computation
+    strategy (see GateMode enum).
 
     `_compile_kernel` and `_build_mx_args` are injectable so the heterogeneous
     shared-expert path can reuse this launcher with its own kernel builders.
@@ -1996,7 +2014,8 @@ def _flydsl_moe_stage1_impl(
     dev = a.device
     # a16w-mix ported gemm1: bf16 A x {mxfp4 (a16w4), int4 (a16wi4), bf16 (a16w16)}
     # W -> bf16 sorted intermediate, threaded to stage2 unchanged. Tiles from the
-    # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle;
+    # CSV kernelName. fp4/int4 consume the standard (GGUU) N-major preshuffle, and
+    # fp4 SiLU with gate_mode="interleave" the GUGU one (a16wmix_w_layout);
     # a16w16 is raw bf16 shuffle_weight (16,16) with no scale. a16wi4 W1 is the
     # OLD-kernel int4 prep (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) +
     # (E,G//2,N,2) bf16 scale.
@@ -2051,7 +2070,7 @@ def _flydsl_moe_stage1_impl(
             situ_linear_beta=situ_linear_beta,
             swiglu_limit=runtime_swiglu_limit(swiglu_limit, _act),
             w_dtype=b_dtype,
-            w_layout="standard",
+            w_layout=a16wmix_w_layout(_act, gate_mode, b_dtype),
             activation_bf16=activation_bf16,
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
@@ -2511,8 +2530,24 @@ def flydsl_moe_stage1(
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
-    For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
-    `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
+
+    - bf16 activations (the a16w-mix port) read the separated (GGUU) layout of
+      `a16wmix_w_layout()`: `shuffle_weight_a16w4(w1, 16, False)` and
+      `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
+      `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
+      ignores `gate_mode`, except for SiLU with INTERLEAVE, which reads
+      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`;
+      on the SiTUv2 route `fused_moe` raises for a gate/up-interleaved w1 or w1_scale
+      before it gets here.
+    - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
+      preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
+      `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
+    - Other fp4 stage1 read the layout `gate_mode` names:
+      `shuffle_weight_a16w4(w1, 16, gate_up)` and
+      `shuffle_scale_a16w4(w1_scale, E, gate_up)` with `gate_up=True` for
+      INTERLEAVE (the fp8-activation default) and `gate_up=False` for SEPARATED
+      (the fp4-activation default).
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -2520,7 +2555,8 @@ def flydsl_moe_stage1(
     When k_batch>1 (split-K), the kernel outputs gate/up partials via atomic
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
-    gate_mode controls the gate/up computation strategy (see GateMode enum).
+    Outside the bf16-activation branch, gate_mode controls the gate/up computation
+    strategy (see GateMode enum).
 
     Returns:
         Basic:                      out
@@ -2725,7 +2761,7 @@ def _flydsl_moe_stage2_impl(
                 topk_ids,
                 streaming_loads=b_dtype == "bf16",
                 skip_dropped=skip_dropped_routes,
-                route_experts=E if b_dtype == "bf16" and skip_dropped_routes else 0,
+                route_experts=E if skip_dropped_routes else 0,
             )
             if use_valid_token_count and b_dtype == "bf16":
                 # The sort leaves out the tokens past the local count
@@ -2970,6 +3006,7 @@ def _flydsl_moe_stage2_impl(
             fp8_scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
             fp8_pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
             skip_dropped=skip_dropped_routes,
+            route_experts=E if skip_dropped_routes else 0,
         )
     return out
 
@@ -3039,8 +3076,8 @@ def flydsl_moe_stage2(
         slots. expert_mask is [num_experts] i32, topk_ids is [token_num, topk] i32.
 
     skip_dropped_routes: with mode="reduce", leave out slots whose topk_ids are
-        negative (dropped routes), whose per-slot rows the GEMM never writes. With
-        bf16 weights also those whose expert id is out of range.
+        negative (dropped routes) or at or above the expert count, whose per-slot
+        rows the GEMM never writes.
     use_valid_token_count: a16w-mix only; the atomic epilog bounds scatter rows
         by num_valid_ids[1] (the sort's real token count) when out is padded,
         and mode="reduce" with bf16 weights zeroes the rows of out from that

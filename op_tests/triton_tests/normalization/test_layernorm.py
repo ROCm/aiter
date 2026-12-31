@@ -168,6 +168,29 @@ def test_layernorm(M, N, dtype_str, eps=1e-5):
     torch.testing.assert_close(dw_triton, dw_torch, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("M, N", [(4, 16), (4, 4097), (513, 33)])
+@pytest.mark.parametrize("layout", ["expanded", "transposed", "sliced"])
+def test_layernorm_backward_strides(M, N, layout):
+    torch.manual_seed(0)
+    dtype = torch.float32
+    x = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+    w = torch.randn(N, device="cuda", dtype=dtype, requires_grad=True)
+    b = torch.zeros(N, device="cuda", dtype=dtype, requires_grad=True)
+    if layout == "expanded":
+        # Keep a full buffer so that a regression gives a deterministic mismatch.
+        buffer = torch.zeros_like(x)
+        buffer[0, 0] = 1
+        dy = buffer[:1, :1].expand_as(x)
+    elif layout == "transposed":
+        dy = torch.randn(N, M, device="cuda", dtype=dtype).t()
+    else:
+        dy = torch.randn(M, 2 * N, device="cuda", dtype=dtype)[:, ::2]
+
+    actual = torch.autograd.grad(layer_norm(x, w, b), (x, w, b), dy)
+    expected = torch.autograd.grad(F.layer_norm(x, (N,), w, b), (x, w, b), dy)
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+
 def test_layernorm_non_contiguous(eps=1e-5):
     # A transposed input has a column stride other than 1.
     dtype = torch.float32

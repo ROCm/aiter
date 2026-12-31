@@ -3,17 +3,24 @@
 """Path `fhmoe`: FHMoE, the shared expert computed as the last routed row (`aiter.fhmoe`).
 
 Claims `fhmoe_` calls (the legacy `fused_moe` sends calls with shared-expert tensors
-there) on gfx950 outside AITER_ONLINE_TUNE and with no registered presort, except the
-interleaved MXFP4 calls legacy's grouped gfx1250 branch takes and calls with activation
-scales, `num_local_tokens` or `doweight_stage1`, which no FHMoE stage takes. `run` follows `fhmoe_`:
+there) on gfx950 with no registered presort, except the interleaved MXFP4 calls
+legacy's grouped gfx1250 branch takes, calls with `doweight_stage1`, which no FHMoE
+stage takes, caller activation scales no kernel reads (`local.per_1x32_scale_ignored`:
+an `a2_scale`, an `a1_scale` of activations not already in the GEMM1 format), and fp8
+hidden states without `a1_scale`, on which legacy aborts the process (its MX activation
+quant kernels take no fp8 input; a legacy bug). Activations passed quantized with their
+`a1_scale` and `num_local_tokens` run as in legacy: `quant.a1` sorts the scale, the
+sort and quants count the valid rows, and the FHMoE stage 2 gets no valid-row count
+(legacy passes it to the plain FlyDSL stage 2 only). `run` follows `fhmoe_`:
 the contract checks, the activation format from the gate layout (fp8 interleaved, fp4
 separated), the dedicated table for the DSV4 I384 contract and for MXFP8 geometries it
 declares (raising where legacy raises), then the `_fused_moe_impl` dispatch with the
 FHMoE stages and the selected block size enforced. Legacy runs only FlyDSL 2-stage plans
 and raises on any other; v2 has no other plan for these keys, so it declines them and
-legacy raises. v2 also declines keys legacy runs with the FlyDSL heuristic after
-discarding the tuned row: MXMOE rows, and rows of other families under
-AITER_BYPASS_TUNE_CONFIG (todo 5.28).
+legacy raises. A main-table row of kernels no FHMoE stage runs (MXMOE, layout FlyDSL,
+Opus, CK-Tile, 1-stage) goes through legacy's checks of it
+(`flydsl_fhmoe.unowned_row_check`): where legacy discards it, or ignores it under
+AITER_BYPASS_TUNE_CONFIG, v2 runs the FlyDSL heuristic as legacy does (todo 5.28).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -30,7 +37,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
 from .. import paths
-from ..dispatch import overrides, tuned, tuned_table
+from ..dispatch import tuned, tuned_table
 from ..segments.flydsl import (
     _flydsl_route_output_nbytes,
     _stage2_runtime_uses_route_reduce,
@@ -79,15 +86,13 @@ _OP_DEFAULTS = {
 # Problem features `_validate_fhmoe_contract` rejects before the dispatch.
 _CONTRACT_EXCLUDES = frozenset({"ep_mask", "bias1", "bias2"})
 # Problem features of the arguments `why_not` refuses.
-_REFUSED = frozenset({"act_scales", "num_local_tokens", "doweight_stage1"})
+_REFUSED = frozenset({"doweight_stage1"})
 # What the legacy capability checks treat as "not supported".
 _PROBE_ERRORS = (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError)
 
 
 def why_not(call):
     """Why this path does not claim the `fhmoe_` call, or None if it does."""
-    if overrides.online_tune():
-        return "AITER_ONLINE_TUNE=1"
     if local.presort_registered():
         return "a registered presort"
     arch = get_gfx_runtime()
@@ -97,12 +102,22 @@ def why_not(call):
         return "interleaved gate/up on legacy's grouped gfx1250 path"
     if local.gfx942_a8w4_layout(call):
         return "w1 / w1_scale relaid for the gfx942 a8w4 1-stage ASM kernel"
-    # No FHMoE stage takes these; declined here, before `run`'s table checks log.
-    for name in ("a1_scale", "a2_scale", "num_local_tokens"):
-        if call[name] is not None:
-            return f"{name} is set"
+    # Declined here, before `run`'s table checks log.
     if call["doweight_stage1"]:
         return "doweight_stage1"
+    hidden_dtype = call["hidden_states"].dtype
+    interleave = GateMode(call["gate_mode"]) == GateMode.INTERLEAVE
+    ignored = local.per_1x32_scale_ignored(
+        call["a1_scale"] is not None,
+        call["a2_scale"] is not None,
+        hidden_dtype,
+        dtypes.fp8 if interleave else dtypes.fp4x2,
+    )
+    if ignored is not None:
+        return f"{ignored}, which no per_1x32 kernel reads"
+    # Legacy aborts the process on these: its MX activation quants take no fp8 input.
+    if hidden_dtype == dtypes.fp8 and call["a1_scale"] is None:
+        return "fp8 hidden_states without a1_scale"
     return None
 
 
@@ -112,7 +127,8 @@ def claims(call) -> bool:
 
 def takes(problem) -> bool:
     """The dispatch keys this path runs: the key-level counterpart of `claims` and of
-    the `fhmoe_` contract."""
+    the `fhmoe_` contract. Not `exclude_mxmoe` ones: that lookup follows an MXMOE first
+    one, on whose plan `fhmoe_` raises (legacy's `_use_fhmoe_wrappers`)."""
     interleave = problem.gate_mode == GateMode.INTERLEAVE
     return (
         local.key_args_supported(
@@ -126,6 +142,8 @@ def takes(problem) -> bool:
             shared="fused_row",
         )
         and not problem.features & (_CONTRACT_EXCLUDES | _REFUSED)
+        and "exclude_mxmoe" not in problem.extras
+        and not (problem.in_dtype == dtypes.fp8 and "a1_scale" not in problem.features)
         and problem.quant_type == QuantType.per_1x32
         and problem.w1 in (mxfp4(), mxfp8())
         and problem.act_in == (mxfp8() if interleave else mxfp4())

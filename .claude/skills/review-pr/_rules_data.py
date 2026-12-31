@@ -149,7 +149,9 @@ archs and dtypes, "every"/"all"/"no change") true at head; no status or review-h
 prose ("CI pending", "addressed review", "round 3", stale SHAs or commit counts); no
 `[skip ci]`; every PR it calls pending still pending
 (`https://api.github.com/repos/ROCm/aiter/pulls/<N>`, its `state` and `merged`).
-A failure lands on main as its permanent description.
+A failure lands on main as its permanent description. The `## PR Self-Review` section
+(its `Reviewed revision`, its answers) is the PR Self-Review check's to report: no K1
+finding on it.
 → `⚠️ PR body: "[quote]" is [false at head because file:line / history] — reword to "[proposal]"`
 
 """,
@@ -200,7 +202,10 @@ its inputs through the real op rather than a hand-set private field. For each fi
 flag a new guard reads, name the production line that writes it (`git grep -n '<field> ='
 <headRefOid>`); none, or a constant in every build, means the guard is dead or decided at
 load. A test the PR adds holds to the same bar, and passes alone and in any order.
-→ `⚠️ [file]:[line] [guard] — no test fails without it; add one in [test file] that goes through [real op]`
+File it only for a condition a user or caller reaches, and say what goes wrong unnoticed
+without the test (the input, the wrong result or path). A term that is dead or repeats
+another check is no K4 finding; it is one only where that is itself a defect (K11).
+→ `⚠️ [file]:[line] [guard] — no test fails without it, so [input] would [go wrong] unnoticed; add one in [test file] that goes through [real op]`
 
 """,
     },
@@ -221,10 +226,13 @@ is no evidence, and a run whose `headSha` is not the head is evidence for this h
 where the commits since touch nothing it measures (show it from `range_diff.txt` or `git
 diff`). A run still in progress is no evidence either way. An `action_required` run
 (awaiting a maintainer's approval) or a `startup_failure` run (it never started) has no
-log by design: it is not run, naming its conclusion, never a failed fetch. Only a `failure`
+log by design: it is not run, naming its conclusion, never a failed fetch. GPU runs at
+`action_required` wait for the heavy CI gate (a non-author approval): that is the PR's
+state, not the author's gap -- say it once in `why` and file no finding asking for those
+runs. Only a `failure`
 or `timed_out` run whose log is missing or holds a gh error text is a failed fetch: it
-is unread. Say each in this ruling's `why`; where a check needed that run, it is a
-finding asking for it (SKILL.md Step 5).
+is unread. Say each in this ruling's `why`; where a check needed that run and it is
+not one waiting for approval, it is a finding asking for it (SKILL.md Step 5).
 For each test the PR adds or relies on, confirm from the logs that it ran (not skipped)
 where a log shows it; a green job has no log in the run, and its record is what there
 is: it shows the job passed, and whether a given test in it runs is read from the code --
