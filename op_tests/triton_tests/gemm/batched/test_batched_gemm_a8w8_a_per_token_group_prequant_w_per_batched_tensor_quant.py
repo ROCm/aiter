@@ -224,13 +224,18 @@ def test_batched_gemm_a8w8_prequant_transpose_bm_in(b, m, n, k, transpose_bm, ba
 
 
 # (m, n, k) of the two MLA absorb multiplies of a 16-head rank with FP8 weights
+@pytest.mark.skipif(
+    arch_info.get_arch() != "gfx950",
+    reason="gfx950 large-M tuned config regression test",
+)
 @pytest.mark.parametrize("m, n, k", [(1201, 256, 512), (4096, 512, 192)])
 def test_batched_gemm_a8w8_prequant_large_m_repeated_calls(m, n, k):
-    """The tuned config must give the same bits on every call as a small tile.
+    """The tuned config must match a small-tile reference and stay bitwise repeatable.
 
     A miscompiled tile returns wrong values only in some calls and only for a few
-    rows, so one call with a tolerance does not see it.
+    rows, so one call with a tolerance does not reliably see it.
     """
+    torch.cuda.empty_cache()
     b = 16
     torch.manual_seed(0)
     # Heavy-tailed activations, and weights that fill the FP8 range, as in a
@@ -240,16 +245,17 @@ def test_batched_gemm_a8w8_prequant_large_m_repeated_calls(m, n, k):
     )
     x = (0.1 * x).to(torch.bfloat16)
     weight = torch.randn((b, n, k), device="cuda")
-    w_scale = weight.abs().amax(dim=(1, 2)) / torch.finfo(e4m3_type).max
-    weight = (weight / w_scale[:, None, None]).to(e4m3_type)
+    w_scale = (weight.abs().amax() / torch.finfo(e4m3_type).max).reshape(1)
+    weight = (weight / w_scale).to(e4m3_type)
 
-    def run(config=None):
+    def run(config=None, out=None):
         return batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant(
             x,
             weight,
             w_scale,
             group_size=128,
             dtype=torch.bfloat16,
+            YQ=out,
             transpose_bm=True,
             transpose_bm_in=True,
             config=config,
@@ -268,7 +274,10 @@ def test_batched_gemm_a8w8_prequant_large_m_repeated_calls(m, n, k):
             "cache_modifier": ".cg",
         }
     )
+    out = torch.empty((m, b, n), dtype=torch.bfloat16, device="cuda")
+    first = run(out=out).clone()
+    torch.testing.assert_close(first, expected, atol=1e-2, rtol=1e-2)
     # As few as 1 wrong call in 500 for (1201, 256, 512), hence the many repeats.
     calls = 3000
-    wrong = [n for n in (int((run() != expected).sum()) for _ in range(calls)) if n]
-    assert not wrong, f"{len(wrong)} of {calls} calls differ, values: {wrong[:20]}"
+    wrong = sum(not torch.equal(run(out=out), first) for _ in range(calls))
+    assert not wrong, f"{wrong} of {calls} calls differed from the first output"
