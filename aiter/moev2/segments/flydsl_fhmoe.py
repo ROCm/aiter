@@ -27,16 +27,26 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 
+from ..dispatch import kernel_names
+from ..dispatch.ops import Op
 from ..problem import scale_spec
-from .base import Cap
+from .base import RUNTIME_CLAMPS, Cap, Params, with_clamps
+from .ck_tile import CktileGemm2
+from .defaults import tunable
 from .mxfp4 import (
     FlydslGemm1,
     FlydslGemm1Quant,
     FlydslGemm2,
+    _flydsl_kernels,
+    _flydsl_stage2_settings,
+    _legacy_row_rejection,
     a4w4_caps,
     a8w4_caps,
+    mxfp4,
+    mxfp8,
     mxfp8_caps,
 )
+from .opus import OpusGemm2
 
 
 def _validate_fhmoe_contract(
@@ -302,6 +312,9 @@ def _flydsl_fhmoe_stage2_wrapper(
     shared_w2=None,
     shared_w2_scale=None,
     shared_expert_id: int = -1,
+    force_reduce=None,
+    stage2_fp8=None,
+    requires_reduce=None,
     **_kwargs,
 ):
     from aiter.ops.flydsl import moe_kernels
@@ -310,6 +323,10 @@ def _flydsl_fhmoe_stage2_wrapper(
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
         raise ValueError(f"Invalid FlyDSL kernel name: {kernelName}")
+    if parsed.get("route_out_dtype") == "fp8":
+        raise ValueError(
+            f"FHMoE stage 2 does not support FP8 route output: {kernelName}"
+        )
     return flydsl_fhmoe_stage2(
         inter_states=inter_states,
         w2=w2,
@@ -343,6 +360,9 @@ def _flydsl_fhmoe_stage2_wrapper(
         expert_mask=expert_mask,
         topk_ids=topk_ids,
         shared_expert_id=shared_expert_id,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
 
@@ -533,7 +553,9 @@ def shared_weights():
 def fhmoe_caps():
     """The plain FlyDSL formats with the shared expert as the last routed row: Silu
     only, without expert masks or bias, and keyed on a dedicated table when the call
-    names one (`_validate_fhmoe_contract` checks the rest before the dispatch)."""
+    names one (`_validate_fhmoe_contract` checks the rest before the dispatch). The
+    plain stages' other features: `num_local_tokens`, and activations passed quantized
+    with their `a1_scale`."""
     return tuple(
         Cap(
             arch=cap.arch,
@@ -544,6 +566,7 @@ def fhmoe_caps():
             activation=frozenset({"silu"}),
             gate_mode=cap.gate_mode,
             g1u1=cap.g1u1,
+            features=cap.features - {"ep_mask", "bias1", "bias2"},
             pads=True,
             extras=cap.extras | {"tuned_table"},
             shared=True,
@@ -552,18 +575,129 @@ def fhmoe_caps():
     )
 
 
+@functools.cache
+def _fhmoe_candidates(w_dtype, model_dim, inter_dim) -> tuple:
+    """`(block_m, stage 1 names, stage 2 names)` of the legacy
+    `op_tests/tuners/tune_fhmoe.py` (`stage1_candidates`, `stage2_candidates`, every
+    pair in its full mode; `--quick` is a tuner filter) at every `block_m` of the stage
+    1 registry (the tuner keeps the row's), its filters widened for every FHMoE
+    contract: stage 1 also unfused, stage 2 any
+    `tile_n`, persist and `b_nt`, its literal 256 read as `inter_dim`; and the stage
+    1 geometry `_valid_fhmoe_kernel_geometry` checks for the dedicated table."""
+    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+
+    stage1 = _flydsl_kernels("get_flydsl_stage1_kernels", "fp8", w_dtype, "bf16")
+    stage2 = _flydsl_kernels("get_flydsl_stage2_kernels", "fp8", w_dtype, "bf16")
+    out = []
+    for block_m in sorted({int(k["tile_m"]) for k in stage1.values()}):
+        names2 = []
+        for name, k in stage2.items():
+            tile_m = int(k["tile_m"])
+            if block_m % tile_m or inter_dim % int(k["tile_k"]):
+                continue
+            candidate = name if tile_m == block_m else f"{name}_sbm{block_m}"
+            parsed = get_flydsl_kernel_params(candidate)
+            if parsed and int(parsed.get("sort_block_m", 0) or tile_m) == block_m:
+                names2.append((candidate, parsed))
+        names1 = []
+        for name, k in stage1.items():
+            if (
+                int(k["tile_m"]) != block_m
+                or int(k["tile_k"]) != 256
+                or inter_dim % int(k["tile_n"])
+                or k.get("gate_mode") != "interleave"
+            ):
+                continue
+            for candidate in (name, f"{name}_fp8"):
+                parsed = get_flydsl_kernel_params(candidate)
+                if parsed and any(
+                    _valid_fhmoe_kernel_geometry(parsed, p2, model_dim=model_dim)
+                    for _, p2 in names2
+                ):
+                    names1.append(candidate)
+        if names1:
+            out.append((block_m, tuple(names1), tuple(n for n, _ in names2)))
+    return tuple(out)
+
+
+def fhmoe_param_space(segment, p) -> tuple:
+    """The FHMoE candidates `segment` owns, of its stage, for a problem with the shared
+    expert: fp8 activations with the gate and up interleaved, MXFP4 or MXFP8 weights,
+    bf16 output, without doweight or pads (the contracts of the FHMoE rows); MXFP4 at
+    the DeepSeek V4 shape only, the only one `fhmoe_` reads the dedicated table for."""
+    if not (segment.accepts(p) and tunable(p)) or p.shared is None:
+        return ()
+    if (
+        p.gate_mode != GateMode.INTERLEAVE
+        or p.act_in != mxfp8()
+        or p.w1 not in (mxfp4(), mxfp8())
+        or p.out_dtype != dtypes.bf16
+        or "doweight_stage1" in p.features
+        or p.layout.hidden_pad
+        or p.layout.intermediate_pad
+    ):
+        return ()
+    shape = (p.shape.model_dim, p.shape.inter_dim, p.shape.experts, p.shape.topk)
+    layout = (p.layout.hidden_pad, p.layout.intermediate_pad, p.gate_mode)
+    if p.w1 == mxfp4() and not _is_dsv4_i384_fhmoe_contract(
+        *shape, *layout, "doweight_stage1" in p.features
+    ):
+        return ()
+    w_dtype = "fp8" if p.w1 == mxfp8() else "fp4"
+    gemm2 = Op.GEMM2 in segment.covers
+    return tuple(
+        Params(kernel=name, block_m=block_m)
+        for block_m, names1, names2 in _fhmoe_candidates(
+            w_dtype, p.shape.model_dim, p.shape.inter_dim
+        )
+        for name in (names2 if gemm2 else names1)
+        if segment.owns(kernel_names.parse(name))
+    )
+
+
+_CKTILE_GEMM2 = CktileGemm2()
+_OPUS_GEMM2 = OpusGemm2()
+
+
+def unowned_row_check(p, row):
+    """Legacy's checks of a main-table `row` whose kernels no FHMoE stage runs (MXMOE,
+    layout FlyDSL, Opus, CK-Tile or 1-stage ones), in `get_2stage_cfgs`' order: the
+    per_1x32 row checks, then those of a CK-Tile or Opus stage 2 (a `RowRejection`),
+    then under AITER_BYPASS_TUNE_CONFIG its parse of a kept Opus row (why it raises).
+    Legacy runs a row it keeps, and `_use_fhmoe_wrappers` raises on its plan; a row it
+    discards, or ignores under AITER_BYPASS_TUNE_CONFIG, leaves the FlyDSL heuristic."""
+    kn2 = str(row.get("kernelName2", "") or "").strip()
+    opus = kn2.startswith("opus_")
+    rejection = (
+        _legacy_row_rejection(p, row)
+        or _CKTILE_GEMM2.check_row(p, row)
+        or (_OPUS_GEMM2.check_row(p, row) if opus else None)
+    )
+    if rejection is not None or not opus:
+        return rejection
+    return _OPUS_GEMM2.declines_row(p, row)
+
+
 class _FhmoeStage1:
     """The FHMoE stage 1 over a plain FlyDSL stage 1 (first base after this one)."""
 
+    checks_unowned_rows = True
+
     @property
     def capabilities(self):
-        return fhmoe_caps()
+        return with_clamps(fhmoe_caps(), RUNTIME_CLAMPS)
+
+    def check_unowned_row(self, p, row):
+        return unowned_row_check(p, row)
 
     def build(self, p, params):
         stage1 = super().build(p, params)
         return functools.partial(
             _flydsl_fhmoe_stage1_wrapper, *stage1.args, **stage1.keywords
         )
+
+    def param_space(self, p):
+        return fhmoe_param_space(self, p)
 
     def call_args(self, c):
         return {
@@ -592,6 +726,9 @@ class FlydslFhmoeGemm2(FlydslGemm2):
 
     name = "flydsl_fhmoe.gemm2"
 
+    def param_space(self, p):
+        return fhmoe_param_space(self, p)
+
     @property
     def capabilities(self):
         return fhmoe_caps()
@@ -608,3 +745,8 @@ class FlydslFhmoeGemm2(FlydslGemm2):
             "shared_w2_scale": c["shared_w2_scale"],
             "shared_expert_id": c["shared_expert_id"],
         }
+
+    def stage2_args(self, run, params):
+        # Only the settings: legacy passes the FHMoE stage 2 none of the call
+        # arguments `_flydsl_stage2_args` adds for the plain FlyDSL one.
+        return _flydsl_stage2_settings(run.facts)

@@ -5,9 +5,10 @@
 
 gfx942 A16W16 covers shards aligned to 64 but not 128 (for example 320).
 gfx950 fp8 stage2 covers shuffled inter_dim 384 (K=128) and 512 (K=256),
-rejects sizes that 128 does not divide, and rejects plain fp8 weights unless
+pads sizes that 128 does not divide, and rejects plain fp8 weights unless
 both w1 and w2 are shuffled. That rejection follows the live GPU, not
-GPU_ARCHS. gfx950 int8 uses that same stage2 K selection.
+GPU_ARCHS. gfx950 int8 uses that same stage2 K selection and still rejects
+sizes that 128 does not divide.
 
 A finite swiglu_limit on BF16 QuantType.No reroutes to FlyDSL a16wmix a16w16
 on gfx942/gfx950. Sentinels stay on CK.
@@ -222,9 +223,9 @@ def test_gfx950_fp8_stage2_k_alignment(inter_dim, block_m, quant_type):
 
 @pytest.mark.skipif(not _GFX950, reason="Exercises the gfx950 fp8 CK default dispatch")
 @pytest.mark.parametrize("inter_dim", [192, 320])
-def test_gfx950_fp8_stage2_rejects_non_128(inter_dim):
-    with pytest.raises(RuntimeError, match="multiple of"):
-        _check_gfx950_fp8(inter_dim, 32, QuantType.per_Tensor)
+def test_gfx950_fp8_stage2_pads_non_128(inter_dim):
+    # FP8 pads an inter_dim that 128 does not divide.
+    _check_gfx950_fp8(inter_dim, 32, QuantType.per_Tensor)
 
 
 @pytest.mark.skipif(not _GFX950, reason="Exercises the gfx950 fp8 CK default dispatch")

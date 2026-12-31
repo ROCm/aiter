@@ -1,6 +1,46 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+"""Custom all-reduce through ``tensor_model_parallel_all_reduce``: one timed case
+per kernel the dispatch runs, then (``--full``) the regressions, the lamport
+suite and a timed size sweep, plus ``all_gather_lastdim_add``.
+
+Kernel cases (KERNEL_CASES): one message for each custom all-reduce kernel a
+gfx950 TP4 / TP8 bf16 all-reduce runs (lamport on, the default): the lamport
+one-shot and two-shot, 1-stage, 2-stage, and the 2-stage tail and naive
+variants. Each is timed and checked against the sum of the ranks' inputs. On
+gfx9 at TP4 / TP8 the run also fails if a lamport case does not run the lamport
+kernel it is named for, or another case runs one (CustomAllreduce::lamportKernel);
+the 1-stage / 2-stage choice is inside the C++ dispatch and is not checked.
+
+--full adds, per world size and dtype: the regressions (the tail shapes, eager
+and graph; with bf16 the LL128 mixed sizes at TP2 and TP4, the gfx1250 LL /
+two-shot mixed sizes, LL in place and the two-shot sentinel payload, and the
+plain all-reduce cutoff); a timed sweep over ``gen_sizes``; and
+``all_gather_lastdim_add`` (bf16/fp16, TP2/4/8) on the Kimi-K3 shards. Then the
+lamport suite (gfx9, TP2/4/8, bf16 and fp16): lamport on and off as two process
+groups per world size, both capture paths (registered / copy_in), the forced
+one-shot / two-shot kernels, bit-for-bit rank-order results, the 0xffff
+sentinel, unaligned inputs and size changes (run_lamport_suite).
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 6, 8} that fits (TP8 on an 8-GPU gfx9 machine), and bf16: the kernel
+cases in graph mode, in one process group.
+``--full`` runs every world size of {2, 4, 6, 8} that fits, and bf16, fp16 and
+fp32, in graph and eager mode, with everything above. At TP6 (no gather /
+scatter kernels, NCCL fallback, and a one-stage all-reduce whose 512 threads do
+not split evenly) --full runs the regressions only. ``-t`` / ``-d`` / ``-m``
+name world sizes / dtypes / the mode instead; a TP6 named with ``-t`` also runs
+the timed cases. ``--regression`` runs only the regressions. ``-s`` replaces the
+kernel cases with one shape.
+
+    python3 test_custom_allreduce.py                  # TP8, bf16, kernel cases
+    python3 test_custom_allreduce.py --full           # TP 2, 4, 6, 8 x bf16, fp16, fp32
+    python3 test_custom_allreduce.py -t 6 --regression
+"""
+
 import argparse
 import ctypes
 import logging
@@ -14,6 +54,7 @@ import pandas as pd
 import torch
 import torch.distributed as dist
 
+import aiter
 from aiter import dtypes
 from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 from aiter.dist.parallel_state import (
@@ -26,9 +67,20 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.test_common import checkAllclose, perftest
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    perftest,
+    resolve_multigpu_args,
+)
 
 logger = logging.getLogger("aiter")
+
+GFX9 = ["gfx942", "gfx950"]
+# checkAllclose's default tol_err_ratio: the mismatch fraction it still accepts
+ALLCLOSE_TOL = 0.05
 
 set_start_method("spawn", force=True)
 
@@ -48,6 +100,24 @@ def barrier_before_teardown():
     torch.cuda.synchronize()
 
 
+_LAMPORT_KERNEL_NAMES = {0: "custom", 1: "lamport_1shot", 2: "lamport_2shot"}
+
+
+def _dispatched_kernel(x):
+    """gfx9: which kernel family tensor_model_parallel_all_reduce(x) runs: the
+    lamport one-shot / two-shot (CustomAllreduce::lamportKernel), "custom" (LL,
+    LL128, 1-stage or 2-stage, chosen inside the C++ dispatch) or "fallback"
+    (past the custom all-reduce, e.g. RCCL). None off gfx9."""
+    ca = get_tp_group().device_communicator.ca_comm
+    if ca is None or ca.disabled or get_gfx_runtime() not in GFX9:
+        return None
+    if not ca.should_custom_plain_ar(x):
+        return "fallback"
+    if not ca.lamport_enabled or x.element_size() != 2:
+        return "custom"
+    return _LAMPORT_KERNEL_NAMES[aiter.lamportKernel(ca._ptr, x.numel())]
+
+
 def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, graphs):
     """All-reduce one shape on an initialized rank and check it against the
     sum of every rank's input.
@@ -65,6 +135,7 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
         ref += xr
         if rank == rankID:
             x = xr
+    kernel = _dispatched_kernel(x)
 
     if withGraph:
         graph = torch.cuda.CUDAGraph()
@@ -88,9 +159,9 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
 
     msg = (
         f"test_allreduce_custom: rank={rankID} {shape=} {dtype=} {withGraph=} "
-        f"{us:>8.2f}"
+        f"{kernel=} {us:>8.2f}"
     )
-    return {"us": us, "err": checkAllclose(ref, out, msg=msg)}
+    return {"us": us, "err": checkAllclose(ref, out, msg=msg), "kernel": kernel}
 
 
 def _run_all_gather_lastdim_add_case(
@@ -276,6 +347,7 @@ def test_allreduce_custom(
                 "min_us": min(all_us),
                 "max_us": max(all_us),
                 "err": max(results[i]["err"] for results in per_rank),
+                "kernel": per_rank[0][i].get("kernel"),
             }
         )
     return rows
@@ -846,32 +918,473 @@ def gen_sizes(dtype) -> list[int]:
     return sorted(set(sizes))
 
 
-l_dtype = ["bf16", "fp16", "fp32"]
+# One message per custom all-reduce kernel of a gfx950 TP4 / TP8 bf16 or fp16
+# all-reduce with lamport on (the default), as custom_all_reduce.cuh dispatches
+# it: CustomAllreduce::lamportKernel (one-shot up to 64 KB, two-shot up to 1 MB
+# in whole world_size x 16 B), then select_ll_path (LL caps of at most 56 KB
+# unaligned at TP4 / 48 KB at TP8, all under the one-shot; no LL128 range),
+# select_ar_stage (1-stage only for messages not world_size x 16 B aligned,
+# below 104 KB at TP4 / 256 KB at TP8; 2-stage otherwise) and DISPATCH_REDUCE
+# (2-stage: the naive kernel when not aligned, the tail variant when numel is
+# not a multiple of THREAD_NUM = 512). Bytes are bf16's. Other world sizes and
+# archs run the same messages, but a case may then reach another kernel.
+KERNEL_CASES = [
+    ("lamport_1shot", (2, 8192)),  # 32 KB
+    ("lamport_2shot", (32, 8192)),  # 512 KB
+    ("1stage", (1, 45000)),  # 90,000 B: 16 mod 128, so not aligned
+    ("2stage", (256, 8192)),  # 4 MB, numel % 512 == 0
+    ("2stage_tail", (2097216,)),  # 4 MB + 128 B, numel % 512 == 64
+    ("2stage_naive", (1, 150000)),  # 300,000 B: 96 mod 128, so not aligned
+]
 
-parser = argparse.ArgumentParser(description="config input of test")
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=l_dtype,
-    default="bf16",
-    help="data type (default: bf16)",
+
+def check_kernel_cases(rows):
+    """gfx9 TP4 / TP8, bf16 and fp16: every lamport case ran the lamport kernel
+    it is named for and no other case ran a lamport kernel. Returns the
+    failures. The LL / 1-stage / 2-stage choice is inside the C++ dispatch and
+    is not checked."""
+    bad = []
+    for row in rows:
+        name, kernel = row.get("case"), row.get("kernel")
+        if name not in dict(KERNEL_CASES) or kernel is None:
+            continue
+        if row["tp_size"] not in (4, 8) or row["dtype"].itemsize != 2:
+            continue
+        want = name if name.startswith("lamport") else "custom"
+        if kernel != want:
+            bad.append(
+                f"tp{row['tp_size']} {row['dtype']} {name} {row['shape']}: the "
+                f"dispatch ran {kernel}, expected {want}"
+            )
+    return bad
+
+
+# ---------------------------------------------------------------------------
+# Lamport suite (--full): the lamport one-shot / two-shot path of custom
+# all-reduce, correctness and the numbers to tune its size ranges
+# (CustomAllreduce::lamportKernel).
+#
+# Every world size runs twice, as two process groups:
+#   lamport on   the default. tensor_model_parallel_all_reduce takes the lamport
+#                kernel the dispatch picks ("lamport" columns; "kernel" says
+#                which), and each lamport kernel is also forced on the same
+#                input ("one_shot" / "two_shot" columns, empty where the size
+#                does not fit that kernel).
+#   lamport off  AITER_CUSTOM_AR_DISABLE_LAMPORT=1, the original dispatch
+#                ("orig" columns).
+# Production all-reduces run as CUDA graphs on both capture paths:
+#   registered   the input is IPC-registered; the original dispatch takes
+#                1-stage / 2-stage.
+#   copy_in      the input is first copied into the registered pool (what eager
+#                mode and expandable_segments do); the original dispatch takes
+#                LL / LL128 for small messages. A message the lamport path takes
+#                skips that copy, it reads only the local input.
+# The forced kernels need no registration, so they are timed once per shape.
+#
+# Lamport results must match an fp32 rank-order sum bit for bit ("err" is the
+# mismatching fraction, 0 expected); "orig err" is checkAllclose's at bf16
+# tolerance. Every case also injects the 0xffff sentinel bit pattern on one
+# rank, which must not hang and must come out as NaN. Each case logs one PASS /
+# FAIL line, judged on the worst rank. The ranks log only warnings and errors
+# unless AITER_LOG_LEVEL is set.
+# ---------------------------------------------------------------------------
+LAMPORT_TPS = (2, 4, 8)
+LAMPORT_N = [7168, 8192]
+LAMPORT_TIMEOUT_S = 1800
+DISABLE_LAMPORT_ENV = "AITER_CUSTOM_AR_DISABLE_LAMPORT"
+PACK_BYTES = 16
+# kLamportMaxPacks in custom_all_reduce.cuh: one-shot positions per inbox slot
+MAX_POSITIONS = 512 * 80
+# kLamportTwoShotMaxBytes in custom_all_reduce.cuh: largest two-shot message
+TWO_SHOT_MAX_BYTES = 2 << 20
+# default sweep: m doubles up to this, so every n gets one size past the
+# largest two-shot, enough to see the original dispatch take over
+SWEEP_MAX_BYTES = 2 * TWO_SHOT_MAX_BYTES
+KERNELS = {1: "one_shot", 2: "two_shot"}
+CAPTURE_PATHS = ["registered", "copy_in"]
+SENTINEL = -1  # 0xffff as int16
+CALLS_PER_GRAPH = 10
+GRAPH_REPLAYS = 20
+
+
+def oneShotMaxBytes():
+    return MAX_POSITIONS * PACK_BYTES
+
+
+def twoShotMaxBytes(tp):
+    return TWO_SHOT_MAX_BYTES
+
+
+def twoShotMaxPositions(tp):
+    """lamportTwoShotMaxPart: two-shot positions per chunk of the largest message."""
+    return TWO_SHOT_MAX_BYTES // PACK_BYTES // tp
+
+
+def fitsKernel(kernel, tp, nbytes):
+    """Whether a message of nbytes can run on a lamport kernel at all."""
+    if kernel == 1:
+        return nbytes % PACK_BYTES == 0 and nbytes <= oneShotMaxBytes()
+    return nbytes % (PACK_BYTES * tp) == 0 and nbytes <= twoShotMaxBytes(tp)
+
+
+def defaultMs(tp, n, dtype):
+    """1, 2, 4, ... up to the largest power of two within SWEEP_MAX_BYTES."""
+    ms, m = [], 1
+    while m * n * dtype.itemsize <= SWEEP_MAX_BYTES:
+        ms.append(m)
+        m *= 2
+    return ms
+
+
+def roundLikeKernel(t, dtype):
+    # module_custom_all_reduce builds with -DOPUS_FP32_to_BF16_DEFAULT from the
+    # env, default 5 (software round-to-nearest-even); 2 truncates on gfx94x.
+    # gfx950 converts with the round-to-nearest-even instruction either way.
+    truncates = os.environ.get("OPUS_FP32_to_BF16_DEFAULT", "5") == "2"
+    if dtype == dtypes.bf16 and get_gfx_runtime() == "gfx942" and truncates:
+        return (t.view(torch.int32) >> 16).to(torch.int16).view(dtype)
+    return t.to(dtype)
+
+
+def runTorch(xs, dtype):
+    """Reference only: fp32 sum in rank order, one rounding at the end."""
+    acc = xs[0].to(dtypes.fp32)
+    for x in xs[1:]:
+        acc += x.to(dtypes.fp32)
+    return roundLikeKernel(acc, dtype)
+
+
+def makeInputs(tp, rank, case_idx, m, n, dtype):
+    """Every rank's input from one seed, so each rank has the reference."""
+    gen = torch.Generator(device="cuda").manual_seed(case_idx)
+    xs = [
+        torch.randn((m, n), dtype=dtype, device="cuda", generator=gen)
+        for _ in range(tp)
+    ]
+    # one rank sends the sentinel bit pattern; it must not hang and the output
+    # there must be NaN
+    xs[case_idx % tp].view(torch.int16).view(-1)[[0, -1]] = SENTINEL
+    return xs[rank], xs
+
+
+def bitErr(out, ref):
+    """0 if out matches ref bit for bit off the sentinel positions and is NaN
+    on them, else the fraction of mismatching elements (1 if a NaN is lost)."""
+    nan_mask = torch.isnan(ref)
+    if not torch.isnan(out[nan_mask]).all():
+        return 1.0
+    bad = out[~nan_mask].view(torch.int16) != ref[~nan_mask].view(torch.int16)
+    return bad.sum().item() / max(bad.numel(), 1)
+
+
+class GraphKeeper(list):
+    """The (graph, out) pairs timeGraph keeps alive, with a short repr.
+
+    @benchmark formats every argument of testLamportAllReduce, even when the
+    log level drops the message. A plain list would format every output tensor
+    captured so far, on every call and every rank.
+    """
+
+    def __repr__(self):
+        return f"<{len(self)} captured graphs>"
+
+
+def timeGraph(fn, graphs):
+    """Capture CALLS_PER_GRAPH calls in one graph, return (out, us per call).
+
+    The graph and its buffers are kept in `graphs`: custom all-reduce caches
+    peer IPC addresses of captured buffers by local pointer.
+    """
+    graph = torch.cuda.CUDAGraph()
+    with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
+        for _ in range(CALLS_PER_GRAPH):
+            out = fn()
+    graphs.append((graph, out))
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    get_tp_group().barrier()
+    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(GRAPH_REPLAYS)]
+    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(GRAPH_REPLAYS)]
+    for s, e in zip(start_events, end_events):
+        s.record()
+        graph.replay()
+        e.record()
+    torch.cuda.synchronize()
+    ms = sorted(s.elapsed_time(e) for s, e in zip(start_events, end_events))[
+        GRAPH_REPLAYS // 2
+    ]
+    return out, ms * 1000 / CALLS_PER_GRAPH
+
+
+def forceKernel(ca, x, kernel):
+    out = torch.empty_like(x)
+    aiter.lamportAllReduce(ca._ptr, x, out, kernel)
+    return out
+
+
+@benchmark()
+def testLamportAllReduce(
+    tp, m, n, dtype, path, lamport, case_idx=0, rank=0, ca=None, graphs=None
+):
+    x, xs = makeInputs(tp, rank, case_idx, m, n, dtype)
+    ref = runTorch(xs, dtype)
+    nbytes = x.numel() * x.element_size()
+    ret = {"gfx": get_gfx_runtime()}
+    # algorithm bandwidth: message bytes over time. An all-reduce does only
+    # (tp - 1) * numel adds, so no TFLOPS column.
+    if not lamport:
+        out, us = timeGraph(lambda: tensor_model_parallel_all_reduce(x), graphs)
+        ret["orig us"] = us
+        ret["orig TB/s"] = nbytes / us / 1e6
+        ret["orig err"] = checkAllclose(
+            ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            mask=~torch.isnan(ref),
+            printLog=rank == 0,
+            msg=f"orig: tp{tp} {path} {m=} {n=}",
+        )
+        return ret
+
+    kernel = aiter.lamportKernel(ca._ptr, x.numel())
+    ret["kernel"] = KERNELS.get(kernel, "orig")
+    candidates = {"lamport": lambda: tensor_model_parallel_all_reduce(x)}
+    # the forced kernels need no registration, so they run on one path only
+    if path == CAPTURE_PATHS[0]:
+        for k, name in KERNELS.items():
+            if fitsKernel(k, tp, nbytes):
+                candidates[name] = lambda k=k: forceKernel(ca, x, k)
+    for name, fn in candidates.items():
+        out, us = timeGraph(fn, graphs)
+        ret[f"{name} us"] = us
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        # outside the lamport ranges "lamport" is the original dispatch, which
+        # is not bitwise rank-order on every path
+        if name == "lamport" and kernel == 0:
+            ret[f"{name} err"] = checkAllclose(
+                ref.to(dtypes.fp32),
+                out.to(dtypes.fp32),
+                mask=~torch.isnan(ref),
+                printLog=rank == 0,
+                msg=f"{name}: tp{tp} {path} {m=} {n=}",
+            )
+        else:
+            ret[f"{name} err"] = bitErr(out, ref)
+    return ret
+
+
+def checkSizeChanges(ca, tp, rank, dtype):
+    """Eager forced calls that shrink and regrow the message, per kernel, in
+    positions per inbox slot: every block of the kernel's largest message, one
+    lane, partial blocks (65 is block 1 lane 0), and for the two-shot also half
+    its largest message and one past it, so positions that sit out a round must
+    still be re-armed. Three passes cycle every buffer of every block."""
+    pack_numel = PACK_BYTES // dtype.itemsize
+    errs = []
+    for kernel in KERNELS:
+        if kernel == 1:
+            top = MAX_POSITIONS
+            positions = [top, 1, 5120, 192, 65, 64, top]
+        else:
+            top = twoShotMaxPositions(tp)
+            positions = [
+                top,
+                1,
+                top // 2,
+                top // 2 + 1,
+                5120,
+                192,
+                65,
+                64,
+                top,
+            ]
+        # a two-shot position stands for one pack of each of the tp chunks
+        chunks = 1 if kernel == 1 else tp
+        for i, pos in enumerate(positions * 3):
+            x, xs = makeInputs(tp, rank, 1000 + i, 1, pos * pack_numel * chunks, dtype)
+            errs.append(bitErr(forceKernel(ca, x, kernel), runTorch(xs, dtype)))
+    return max(errs)
+
+
+def checkUnalignedInput(ca, tp, rank, dtype):
+    """Eager all-reduces on the copy-in path where odd ranks pass an input 2B
+    past a 16B boundary: those ranks must copy it into the pool, the others
+    skip the copy, and all must still run the same lamport kernel (no hang,
+    bitwise result)."""
+    errs = []
+    for i, (m, n) in enumerate([(1, 4096), (64, 8192)]):
+        x, xs = makeInputs(tp, rank, 2000 + i, m, n, dtype)
+        assert (
+            aiter.lamportKernel(ca._ptr, x.numel()) != 0
+        ), f"{m}x{n} is not a lamport size"
+        if rank % 2 == 1:
+            buf = torch.empty(x.numel() + PACK_BYTES, dtype=dtype, device=x.device)
+            x = buf[1 : 1 + x.numel()].view(m, n).copy_(x)
+            assert x.data_ptr() % PACK_BYTES != 0
+        errs.append(bitErr(tensor_model_parallel_all_reduce(x), runTorch(xs, dtype)))
+    return max(errs)
+
+
+def caseErrors(row):
+    """The failing err columns of one lamport-suite row, as {column: err}.
+
+    Lamport kernels must be bitwise exact (0). "orig err", and "lamport err"
+    where the dispatch is not lamport (kernel "orig"), are checkAllclose ratios.
+    Empty cells are candidates that do not run on that case.
+    """
+    bad = {}
+    for col, err in row.items():
+        if not col.endswith(" err") or pd.isna(err):
+            continue
+        allclose = col == "orig err" or (
+            col == "lamport err" and row["kernel"] == "orig"
+        )
+        if err > (ALLCLOSE_TOL if allclose else 0):
+            bad[col] = err
+    return bad
+
+
+def _lamport_worker(tp, rank, shapes, dtype, lamport, init_method):
+    # @benchmark logs every call's arguments at INFO, on every rank;
+    # run_lamport_suite logs one line per case instead
+    if "AITER_LOG_LEVEL" not in os.environ:
+        logger.setLevel(logging.WARNING)
+    if lamport:
+        os.environ.pop(DISABLE_LAMPORT_ENV, None)
+    else:
+        os.environ[DISABLE_LAMPORT_ENV] = "1"
+    torch.cuda.set_device(rank)
+    set_custom_all_reduce(True)
+    init_distributed_environment(
+        world_size=tp, rank=rank, distributed_init_method=init_method
+    )
+    ensure_model_parallel_initialized(tp, 1)
+    ca = get_tp_group().device_communicator.ca_comm
+    assert (
+        ca.lamport_enabled == lamport
+    ), f"lamport_enabled={ca.lamport_enabled}, want {lamport}"
+
+    resize_err = checkSizeChanges(ca, tp, rank, dtype) if lamport else None
+    unaligned_err = checkUnalignedInput(ca, tp, rank, dtype) if lamport else None
+    graphs = GraphKeeper()
+    rows = []
+    for path in CAPTURE_PATHS:
+        # copy_in: a host opt-out of the registered capture path
+        ca.enable_register_for_capturing = path == "registered"
+        for i, (m, n) in enumerate(shapes):
+            row = testLamportAllReduce(
+                tp,
+                m,
+                n,
+                dtype,
+                path,
+                lamport,
+                case_idx=i,
+                rank=rank,
+                ca=ca,
+                graphs=graphs,
+            )
+            for k in ("case_idx", "rank", "ca", "graphs", "lamport"):
+                row.pop(k, None)
+            if lamport:
+                row["resize err"] = resize_err
+                row["unaligned err"] = unaligned_err
+            rows.append(row)
+
+    torch.cuda.synchronize()
+    get_tp_group().barrier()
+    del graphs
+    destroy_model_parallel()
+    destroy_distributed_environment()
+    return rows
+
+
+def _lamport_run_tp(tp, shapes, dtype, lamport):
+    """One process group of tp ranks; per case the slowest rank's time and the
+    worst rank's error."""
+    init_method = get_distributed_init_method(get_ip(), get_open_port())
+    with Pool(processes=tp) as pool:
+        jobs = [
+            pool.apply_async(
+                _lamport_worker, (tp, rank, shapes, dtype, lamport, init_method)
+            )
+            for rank in range(tp)
+        ]
+        per_rank = [j.get(timeout=LAMPORT_TIMEOUT_S) for j in jobs]
+    rows = []
+    for case in zip(*per_rank):
+        row = dict(case[0])
+        for k in row:
+            if k.endswith((" us", " err")):
+                row[k] = max(r[k] for r in case)
+            elif k.endswith(" TB/s"):
+                row[k] = min(r[k] for r in case)
+        rows.append(row)
+    return rows
+
+
+def run_lamport_suite(tps, dts):
+    """The lamport suite at the world sizes of tps in LAMPORT_TPS and the 2-byte
+    dtypes of dts, gfx9 only. Logs a PASS / FAIL line per case and a summary
+    table per dtype; returns the failing cases."""
+    if get_gfx_runtime() not in GFX9:
+        logger.warning("lamport all-reduce unsupported on %s", get_gfx_runtime())
+        return []
+    keys = ["tp", "m", "n", "dtype", "path"]
+    failed = []
+    for dtype in [d for d in dts if d in (dtypes.bf16, dtypes.fp16)]:
+        df = []
+        for tp in [t for t in tps if t in LAMPORT_TPS]:
+            shapes = [(m, n) for n in LAMPORT_N for m in defaultMs(tp, n, dtype)]
+            on = pd.DataFrame(_lamport_run_tp(tp, shapes, dtype, True))
+            off = pd.DataFrame(_lamport_run_tp(tp, shapes, dtype, False))
+            df.append(on.merge(off.drop(columns=["gfx"]), on=keys))
+        if not df:
+            continue
+        df = pd.concat(df, ignore_index=True)
+        df["KB"] = df["m"] * df["n"] * dtype.itemsize // 1024
+        lead = keys + ["KB", "gfx", "kernel"]
+        df = df[lead + [c for c in df.columns if c not in lead]]
+        for row in df.to_dict("records"):
+            case = (
+                f"tp{row['tp']} {str(dtype).removeprefix('torch.')} "
+                f"{row['m']}x{row['n']} ({row['KB']} KB) {row['path']} "
+                f"kernel={row['kernel']}"
+            )
+            bad = caseErrors(row)
+            if bad:
+                failed.append(f"lamport {case}: {bad}")
+                logger.error("FAIL %s: %s", case, bad)
+            else:
+                logger.info("PASS %s", case)
+        logger.info(
+            "lamport all-reduce summary (markdown):\n%s", df.to_markdown(index=False)
+        )
+    return failed
+
+
+l_dtype = ["bf16", "fp16", "fp32"]
+l_tp = [2, 4, 6, 8]
+
+parser = argparse.ArgumentParser(
+    formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__
 )
-parser.add_argument(
-    "-t",
-    "--tp-size",
-    type=int,
-    choices=[2, 4, 6, 8],
-    default=8,
-    help="number of GPUs / tensor-parallel size (default: 8)",
+# -t/--tp-size, -d/--dtype and --full; read with resolve_multigpu_args.
+add_multigpu_args(
+    parser,
+    tp_choices=l_tp,
+    dtypes=l_dtype,
+    tp_flags=("-t", "--tp-size"),
+    dtype_flags=("-d", "--dtype"),
 )
 parser.add_argument(
     "-m",
     "--mode",
     type=str,
     choices=["graph", "eager"],
-    default="graph",
-    help="execution mode (default: graph)",
+    default=None,
+    help="execution mode of the timed cases (default: graph; with --full, graph "
+    "and eager)",
 )
 parser.add_argument(
     "-s",
@@ -880,7 +1393,8 @@ parser.add_argument(
     nargs="?",
     const=None,
     default=None,
-    help="single shape override, e.g. -s 128,8192 (default: swept size list)",
+    help="one shape instead of the kernel cases, e.g. -s 128,8192; with --full "
+    "also the tail regression's and all_gather_lastdim_add's shape",
 )
 parser.add_argument(
     "--op",
@@ -888,14 +1402,15 @@ parser.add_argument(
     nargs="*",
     choices=["all_reduce", "all_gather_lastdim_add"],
     default=["all_reduce", "all_gather_lastdim_add"],
-    help="collectives to sweep (default: all_reduce all_gather_lastdim_add)",
+    help="collectives to run (default: all_reduce all_gather_lastdim_add; "
+    "all_gather_lastdim_add runs with --full only)",
 )
 parser.add_argument(
     "--regression",
     action="store_true",
-    help="run only the correctness checks: tail (eager and graph), LL128 and "
-    "gfx1250 LL mixed sizes, the gfx1250 two-shot mixed sizes, gfx1250 in "
-    "place, the two-shot's sentinel payload, and the plain all-reduce cutoff",
+    help="run only the regressions: tail (eager and graph), LL128 and gfx1250 "
+    "LL mixed sizes, the gfx1250 two-shot mixed sizes, gfx1250 in place, the "
+    "two-shot's sentinel payload, and the plain all-reduce cutoff",
 )
 parser.add_argument(
     "--iterations",
@@ -914,75 +1429,133 @@ parser.add_argument(
 )
 
 
+def run_regressions(args, tp_size, dtype):
+    """The regressions at one world size and dtype; each fails by raising."""
+    test_allreduce_tail_regression(
+        tp_size,
+        dtype,
+        args.iterations,
+        shapes=[args.shape] if args.shape is not None else None,
+    )
+    if dtype == torch.bfloat16:
+        # Returns at once off TP2/TP4: TP8 has no LL128 range.
+        test_allreduce_ll128_mixed_size_regression(tp_size)
+        test_allreduce_ll_gfx1250_mixed_size_regression(tp_size)
+        test_allreduce_2s_gfx1250_mixed_size_regression(tp_size)
+        test_allreduce_ll_gfx1250_inplace_regression(tp_size)
+        test_allreduce_2s_gfx1250_sentinel_payload(tp_size)
+        test_allreduce_plain_cutoff(tp_size)
+
+
+def run_tp_dtype(args, tp_size, dtype, modes):
+    """At one world size and dtype: with --full or --regression the regressions;
+    unless --regression, the kernel cases (or -s) timed in each mode; with
+    --full the timed sweep and all_gather_lastdim_add. Returns the summary rows
+    of the timed cases."""
+    if args.full or args.regression:
+        run_regressions(args, tp_size, dtype)
+    # --full runs only the regressions at TP6, as CI's 6-rank pass did.
+    if args.regression or (args.full and tp_size == 6 and not args.tp):
+        return []
+    cases = [("shape", args.shape)] if args.shape is not None else KERNEL_CASES
+    names, shapes = zip(*cases)
+    rows = []
+    for mode in modes:
+        with_graph = mode == "graph"
+        if "all_reduce" in args.op:
+            timed = test_allreduce_custom(
+                tp_size, 1, list(shapes), dtype, withGraph=with_graph
+            )
+            for name, row in zip(names, timed):
+                row.update(op="all_reduce", case=name)
+                rows.append(row)
+        if not args.full:
+            continue
+        if "all_reduce" in args.op and args.shape is None:
+            sweep = test_allreduce_custom(
+                tp_size, 1, gen_sizes(dtype), dtype, withGraph=with_graph
+            )
+            for row in sweep:
+                row.update(op="all_reduce", case="sweep")
+                rows.append(row)
+        if (
+            "all_gather_lastdim_add" in args.op
+            and dtype in (dtypes.bf16, dtypes.fp16)
+            and tp_size in (2, 4, 8)
+        ):
+            # [rows, n] per-rank shards; Kimi-K3 TP8 uses n=896 (up-proj) and
+            # the vocab shard for logits. No 6-rank kernel
+            # (should_custom_ag_lastdim_add).
+            ag_shapes = (
+                [args.shape]
+                if args.shape is not None and len(args.shape) == 2
+                else [(1, 896), (8, 896), (64, 896), (256, 896), (8, 20480)]
+            )
+            for row in test_allreduce_custom(
+                tp_size,
+                1,
+                ag_shapes,
+                dtype,
+                withGraph=with_graph,
+                case_fn=_run_all_gather_lastdim_add_case,
+            ):
+                row.update(op="all_gather_lastdim_add", case="ag_add")
+                rows.append(row)
+    return rows
+
+
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
     if args.iterations < 1:
         parser.error("--iterations must be positive")
+    bad = [tp for tp in args.tp or () if tp not in l_tp]
+    if bad:
+        parser.error(f"-t/--tp-size must be in {l_tp}, got {bad}")
     if args.transport == "symm":
         # Read at import time, so it must be set before the workers spawn.
         os.environ["AITER_CUSTOM_AR_USE_SYMM_MEM"] = "1"
-    dtype = dtypes.d_dtypes[args.dtype]
-    if args.regression or args.shape is None:
-        test_allreduce_tail_regression(
-            args.tp_size,
-            dtype,
-            args.iterations,
-            shapes=[args.shape] if args.shape is not None else None,
-        )
-        if dtype == torch.bfloat16:
-            # CI runs this file at the default TP8, which has no LL128 range.
-            for tp in _LL128_MIXED_SIZES:
-                if tp <= args.tp_size:
-                    test_allreduce_ll128_mixed_size_regression(tp)
-            test_allreduce_ll_gfx1250_mixed_size_regression(args.tp_size)
-            test_allreduce_2s_gfx1250_mixed_size_regression(args.tp_size)
-            test_allreduce_ll_gfx1250_inplace_regression(args.tp_size)
-            test_allreduce_2s_gfx1250_sentinel_payload(args.tp_size)
-            test_allreduce_plain_cutoff(args.tp_size)
-    if args.regression:
+    tps, dts = resolve_multigpu_args(args)
+    if not tps:
+        logger.warning("custom allreduce needs at least 2 GPUs; skipping")
         raise SystemExit(0)
-    with_graph = args.mode == "graph"
-    if args.shape is not None:
-        l_shape = [args.shape]
+    if args.mode is not None:
+        modes = [args.mode]
     else:
-        l_shape = gen_sizes(dtype)
+        modes = ["graph", "eager"] if args.full else ["graph"]
     rows = []
-    if "all_reduce" in args.op:
-        rows += test_allreduce_custom(
-            args.tp_size, 1, l_shape, dtype, withGraph=with_graph
-        )
-    if "all_gather_lastdim_add" in args.op and dtype in (dtypes.bf16, dtypes.fp16):
-        # [rows, n] per-rank shards; Kimi-K3 TP8 uses n=896 (up-proj) and the
-        # vocab shard for logits.
-        ag_shapes = (
-            [args.shape]
-            if args.shape is not None and len(args.shape) == 2
-            else [(1, 896), (8, 896), (64, 896), (256, 896), (8, 20480)]
-        )
-        for row in test_allreduce_custom(
-            args.tp_size,
-            1,
-            ag_shapes,
-            dtype,
-            withGraph=with_graph,
-            case_fn=_run_all_gather_lastdim_add_case,
-        ):
-            row["op"] = "all_gather_lastdim_add"
-            rows.append(row)
-    df = pd.DataFrame(rows)
-    show_cols = [
-        "op",
-        "tp_size",
-        "shape",
-        "dtype",
-        "withGraph",
-        "min_us",
-        "max_us",
-        "err",
+    for tp_size in tps:
+        for dtype in dts:
+            rows += run_tp_dtype(args, tp_size, dtype, modes)
+    failed = [
+        f"{row['op']} {row['case']} tp{row['tp_size']} {row['dtype']} "
+        f"{row['shape']} withGraph={row['withGraph']}: err {row['err']}"
+        for row in rows
+        if row["err"] > ALLCLOSE_TOL
     ]
-    show_cols = [c for c in show_cols if c in df.columns]
-    logger.info(
-        "custom allreduce summary (markdown):\n%s",
-        df[show_cols].to_markdown(index=False),
-    )
+    failed += check_kernel_cases(rows)
+    if args.full and not args.regression and args.shape is None:
+        failed += run_lamport_suite(tps, dts)
+    if rows:
+        df = pd.DataFrame(rows)
+        show_cols = [
+            "op",
+            "case",
+            "tp_size",
+            "shape",
+            "dtype",
+            "withGraph",
+            "kernel",
+            "min_us",
+            "max_us",
+            "err",
+        ]
+        show_cols = [c for c in show_cols if c in df.columns]
+        logger.info(
+            "custom allreduce summary (markdown):\n%s",
+            df[show_cols].to_markdown(index=False),
+        )
+    if failed:
+        raise AssertionError(
+            f"{len(failed)} custom all-reduce case(s) failed:\n" + "\n".join(failed)
+        )
