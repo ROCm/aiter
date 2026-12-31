@@ -3352,8 +3352,9 @@ def _flash_attn_forward(
 
     def can_impl_fmha_fwd_hd32():
         # gfx942 bf16 head-dim-32 kernel (csrc/kernels/fmha_fwd_hd32): plain non-causal MHA only,
-        # no LSE output. Short queries or a short KV take the dense FlyDSL path. The length
-        # thresholds were measured against CK and have not been re-measured against FlyDSL.
+        # no LSE output. Short queries or a short KV take the dense FlyDSL path. Against FlyDSL,
+        # batch 1 near the KV threshold is up to 6% slower (about 6 us); larger batches there
+        # gain or break even.
         ret = get_gfx() == "gfx942"
         ret = ret and (q.dtype == dtypes.bf16)
         ret = ret and (hdim_q == 32 and hdim_v == 32 and nhead_q == nhead_k)
