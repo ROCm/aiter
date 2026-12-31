@@ -6,7 +6,7 @@
   >= 128 keep the base tune.
 - A4W4 does not take the A8W4 decode knobs (measured for A8W4 only).
 - Every small-input config that sets g2_steal / g2_cut_last satisfies the kernel's asserts
-  (mega_moe_small_m.py: no early_k, n_major 2 or en_order bit 2).
+  (mega_moe_small_m.py: no early_k, n_major 2, en_order bit 2, arrive, pair_gate or sh_g2_pre).
 - No other layout sets g2_steal / g2_cut_last.
 
     python3 tests/test_mega_moe_ep2_small_tune.py   (or pytest)
@@ -51,26 +51,27 @@ def test_ep2_a8w4_decode_knobs():
     for b in _small_buckets(SMALL_CAP):
         c = _ep2(b, "a8w4")
         steal = 16 <= b <= 64
-        assert c.fused_stage2.g2_steal == steal, b
-        assert c.fused_stage2.g2_cut_last == steal, b
-        assert c.fused_stage1.head_uniform == (b == 1 or steal), b
-        assert c.stage1.num_dispatch_cu == (32 if 16 <= b <= 64 else 96), b
+        assert c.gemm2_knobs.g2_steal == steal, b
+        assert c.gemm2_knobs.g2_cut_last == steal, b
+        assert c.gemm1_knobs.head_uniform == (b == 1 or steal), b
+        assert c.gemm1.num_dispatch_cu == (32 if 16 <= b <= 64 else 96), b
 
 
 def test_ep2_a4w4_keeps_its_tune():
     for b in _small_buckets(SMALL_CAP):
         c = _ep2(b, "a4w4")
-        assert not c.fused_stage2.g2_steal and not c.fused_stage2.g2_cut_last, b
-        assert c.stage1.num_dispatch_cu == 96, b
-        assert c.fused_stage1.head_uniform == (b == 1), b
+        assert not c.gemm2_knobs.g2_steal and not c.gemm2_knobs.g2_cut_last, b
+        assert c.gemm1.num_dispatch_cu == 96, b
+        assert c.gemm1_knobs.head_uniform == (b == 1), b
 
 
 def _assert_steal_ok(c, where):
-    k1, k2 = c.fused_stage1, c.fused_stage2
+    k1, k2 = c.gemm1_knobs, c.gemm2_knobs
     if k2.g2_steal or k2.g2_cut_last:
         assert k2.early_k == 0, where
         assert k1.n_major != 2, where
         assert not (k1.en_order & 2), where
+        assert not (k1.arrive or k1.pair_gate or k1.sh_g2_pre), where
 
 
 def test_steal_knobs_only_where_allowed():
@@ -95,8 +96,8 @@ def test_steal_knobs_only_where_allowed():
                     where = (layout, quant, cap, b)
                     _assert_steal_ok(c, where)
                     if layout != M.V41_FLASH_EP2_LAYOUT or quant != "a8w4":
-                        assert not c.fused_stage2.g2_steal, where
-                        assert not c.fused_stage2.g2_cut_last, where
+                        assert not c.gemm2_knobs.g2_steal, where
+                        assert not c.gemm2_knobs.g2_cut_last, where
 
 
 if __name__ == "__main__":

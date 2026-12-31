@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Quick all-reduce fused with residual add + RMSNorm (qr_all_reduce_rmsnorm,
+FP regime) on 2 GPUs against a torch reference, in fp16 and bf16.
+
+Arguments: none. The run (script or pytest) starts one 2-rank process group with one
+quick-reduce handle and makes one call per dtype in it (fp16, then bf16), the way the
+communicator reuses one handle for every call. There is no --full: this is the whole
+test.
+
+    python3 op_tests/multigpu_tests/test_quick_all_reduce_rmsnorm.py
+"""
 
 import multiprocessing as mp
 
@@ -27,12 +37,12 @@ def _rmsnorm_reference(
 def _qr_rmsnorm_worker(
     rank: int,
     world_size: int,
-    inputs: list[torch.Tensor],
-    residuals: list[torch.Tensor],
-    weight: torch.Tensor,
+    cases: list[tuple],
     eps: float,
     distributed_init_method: str,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """``cases``: ``(inputs, residuals, weight)`` per dtype, all on one process
+    group and one quick-reduce handle. Returns ``(out, residual_out)`` per case."""
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     ptr = None
@@ -48,30 +58,33 @@ def _qr_rmsnorm_worker(
         ptr = ops.init_custom_qr(rank, world_size, None)
         qr_exchange_handles(ptr, world_size, group)
 
-        inp = inputs[rank].to(device)
-        residual = residuals[rank].to(device)
-        weight = weight.to(device)
-        out = torch.empty_like(inp)
-        residual_out = torch.empty_like(residual)
+        results = []
+        for inputs, residuals, weight in cases:
+            inp = inputs[rank].to(device)
+            residual = residuals[rank].to(device)
+            weight = weight.to(device)
+            out = torch.empty_like(inp)
+            residual_out = torch.empty_like(residual)
 
-        # Align ranks before launching the custom IPC kernel.
-        dist.all_reduce(torch.zeros(1, device=device), group=group)
-        torch.cuda.synchronize()
+            # Align ranks before launching the custom IPC kernel.
+            dist.all_reduce(torch.zeros(1, device=device), group=group)
+            torch.cuda.synchronize()
 
-        ops.qr_all_reduce_rmsnorm(
-            ptr,
-            inp,
-            residual,
-            residual_out,
-            out,
-            weight,
-            eps,
-            inp.shape[-1],
-            0,  # QuickReduceRegime.FP
-            False,
-        )
-        torch.cuda.synchronize()
-        return out.cpu(), residual_out.cpu()
+            ops.qr_all_reduce_rmsnorm(
+                ptr,
+                inp,
+                residual,
+                residual_out,
+                out,
+                weight,
+                eps,
+                inp.shape[-1],
+                0,  # QuickReduceRegime.FP
+                False,
+            )
+            torch.cuda.synchronize()
+            results.append((out.cpu(), residual_out.cpu()))
+        return results
     finally:
         if ptr is not None:
             ops.qr_destroy(ptr)
@@ -80,30 +93,38 @@ def _qr_rmsnorm_worker(
         torch.cuda.empty_cache()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least 2 GPUs")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_qr_all_reduce_rmsnorm_matches_torch_reference(dtype: torch.dtype):
+DTYPES = (torch.float16, torch.bfloat16)
+
+
+def run_qr_all_reduce_rmsnorm(dtypes=DTYPES):
+    """Every dtype in one 2-rank process group; an AssertionError names each
+    dtype whose output is off the reference."""
     world_size = 2
     hidden_dim = 4096
     tokens = 256
     eps = 1e-6
 
-    generator = torch.Generator().manual_seed(1234)
-    inputs = [
-        torch.randn((tokens, hidden_dim), dtype=dtype, generator=generator) * 0.1
-        for _ in range(world_size)
-    ]
-    residuals = [
-        torch.randn((tokens, hidden_dim), dtype=dtype, generator=generator) * 0.1
-        for _ in range(world_size)
-    ]
-    weight = torch.randn((hidden_dim,), dtype=dtype, generator=generator) * 0.1
+    cases, all_refs = [], []
+    for dtype in dtypes:
+        generator = torch.Generator().manual_seed(1234)
+        inputs = [
+            torch.randn((tokens, hidden_dim), dtype=dtype, generator=generator) * 0.1
+            for _ in range(world_size)
+        ]
+        residuals = [
+            torch.randn((tokens, hidden_dim), dtype=dtype, generator=generator) * 0.1
+            for _ in range(world_size)
+        ]
+        weight = torch.randn((hidden_dim,), dtype=dtype, generator=generator) * 0.1
 
-    allreduced = torch.stack(inputs).sum(dim=0)
-    refs = [
-        _rmsnorm_reference(allreduced, residuals[rank], weight, eps)
-        for rank in range(world_size)
-    ]
+        allreduced = torch.stack(inputs).sum(dim=0)
+        all_refs.append(
+            [
+                _rmsnorm_reference(allreduced, residuals[rank], weight, eps)
+                for rank in range(world_size)
+            ]
+        )
+        cases.append((inputs, residuals, weight))
 
     distributed_init_method = get_distributed_init_method(get_ip(), get_open_port())
     ctx = mp.get_context("spawn")
@@ -111,36 +132,40 @@ def test_qr_all_reduce_rmsnorm_matches_torch_reference(dtype: torch.dtype):
         rets = [
             pool.apply_async(
                 _qr_rmsnorm_worker,
-                args=(
-                    rank,
-                    world_size,
-                    inputs,
-                    residuals,
-                    weight,
-                    eps,
-                    distributed_init_method,
-                ),
+                args=(rank, world_size, cases, eps, distributed_init_method),
             )
             for rank in range(world_size)
         ]
-        results = [ret.get(timeout=120) for ret in rets]
+        per_rank = [ret.get(timeout=120 * len(dtypes)) for ret in rets]
 
-    rtol = 5e-3 if dtype == torch.float16 else 4e-2
-    atol = 5e-3 if dtype == torch.float16 else 4e-2
-    for (out, residual_out), (ref_out, ref_residual_out) in zip(results, refs):
-        torch.testing.assert_close(
-            residual_out.float(),
-            ref_residual_out.float(),
-            rtol=rtol,
-            atol=atol,
-        )
-        torch.testing.assert_close(
-            out.float(),
-            ref_out.float(),
-            rtol=rtol,
-            atol=atol,
-        )
+    failures = []
+    for i, (dtype, refs) in enumerate(zip(dtypes, all_refs)):
+        rtol = 5e-3 if dtype == torch.float16 else 4e-2
+        atol = 5e-3 if dtype == torch.float16 else 4e-2
+        for rank, ((out, residual_out), (ref_out, ref_residual_out)) in enumerate(
+            zip((r[i] for r in per_rank), refs)
+        ):
+            for name, got, want in (
+                ("residual_out", residual_out, ref_residual_out),
+                ("out", out, ref_out),
+            ):
+                try:
+                    torch.testing.assert_close(
+                        got.float(), want.float(), rtol=rtol, atol=atol
+                    )
+                except AssertionError as e:
+                    failures.append(f"{dtype} rank {rank} {name}: {e}")
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least 2 GPUs")
+def test_qr_all_reduce_rmsnorm_matches_torch_reference():
+    run_qr_all_reduce_rmsnorm()
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    if torch.cuda.device_count() < 2:
+        print("SKIP test_quick_all_reduce_rmsnorm: requires at least 2 GPUs")
+    else:
+        run_qr_all_reduce_rmsnorm()
+        print("test_quick_all_reduce_rmsnorm: fp16 and bf16 PASSED")

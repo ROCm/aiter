@@ -10,14 +10,14 @@ import torch
 
 import aiter
 import aiter.fused_moe as fused_moe_module
+import aiter.moev2.segments.flydsl as flydsl_segment
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_common import GateMode, a16wmix_w_layout
 from aiter.ops.shuffle import shuffle_scale
 
 _SKIP = pytest.mark.skipif(
-    get_gfx() not in ("gfx942", "gfx950"),
+    fused_moe_module.get_gfx_runtime() not in ("gfx942", "gfx950"),
     reason="CDNA (gfx942/gfx950) required for MXFP4 MoE dispatch",
 )
 
@@ -78,10 +78,13 @@ def _dispatch(
     has_stage2_bias=False,
     gate_up_interleave=None,
     block_size_M=None,
+    is_ep=False,
+    token=TOKEN,
+    swiglu_limit=None,
 ):
     get_2stage_cfgs.cache_clear()
     return get_2stage_cfgs(
-        TOKEN,
+        token,
         model_dim,
         inter_dim,
         E,
@@ -102,6 +105,8 @@ def _dispatch(
         gate_up_interleave=gate_up_interleave,
         opus_weights_shuffled=both_weights_shuffled,
         block_size_M=block_size_M,
+        is_ep=is_ep,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -151,6 +156,16 @@ def test_mxfp4_swiglu_does_not_reroute_to_unsupported_a16w4(kwargs):
     ],
 )
 def test_mxfp4_swiglu_fallback_matches_weight_layout(q_dtype_a, gate_mode, want):
+    if (
+        q_dtype_a == dtypes.fp8
+        and gate_mode == GateMode.SEPARATED
+        and fused_moe_module.get_gfx_runtime() == "gfx950"
+    ):
+        # FlyDSL's fp8 stage 1 reads gate/up interleaved only, and CK-Tile builds
+        # no fp8 split-K.
+        with pytest.raises(ValueError, match="gate/up-interleaved preshuffled w1"):
+            _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
+        return
     meta = _dispatch(q_dtype_a=q_dtype_a, gate_mode=gate_mode)
     assert _stage_backend(meta.stage2) == want
 
@@ -179,6 +194,244 @@ def test_mxfp4_swiglu_split_k_does_not_bypass_reroute(monkeypatch):
 def test_mxfp4_takeover_requires_both_weights_shuffled():
     meta = _dispatch(both_weights_shuffled=False)
     assert _stage_backend(meta.stage2) == "cktile"
+
+
+# SiLU with bf16 activations and MXFP4 weights has no CK2stages instance, and
+# CK-Tile's stage 2 needs inter_dim % 256 == 0: on gfx950 it runs on the a16w4
+# FlyDSL kernels in either gate/up layout (Qwen3-30B-A3B: 384 at TP2, 768 at TP1).
+@_SKIP
+@pytest.mark.parametrize("inter_dim", [384, 512, 768])
+@pytest.mark.parametrize(
+    ("gate_mode", "gate_up_interleave"),
+    [
+        (GateMode.SEPARATED, False),
+        (GateMode.SEPARATED, None),
+        (GateMode.INTERLEAVE, True),
+        (GateMode.INTERLEAVE, None),
+    ],
+    ids=["separated", "separated-untagged", "interleave", "interleave-untagged"],
+)
+def test_mxfp4_silu_bf16_dispatches_to_a16w4_flydsl(
+    monkeypatch, inter_dim, gate_mode, gate_up_interleave
+):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    try:
+        meta = _dispatch(
+            model_dim=2048,
+            inter_dim=inter_dim,
+            activation=ActivationType.Silu,
+            gate_mode=gate_mode,
+            gate_up_interleave=gate_up_interleave,
+        )
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert meta.stage1.func is fused_moe_module._flydsl_stage1_wrapper
+    assert meta.stage2.func is fused_moe_module._flydsl_stage2_wrapper
+    assert meta.stage1.keywords["kernelName"].startswith("flydsl_moe1_abf16_wfp4_")
+    assert meta.stage2.keywords["kernelName"].startswith("flydsl_moe2_abf16_wfp4_")
+    assert meta.stage1.keywords["activation"] == ActivationType.Silu
+    assert meta.stage1.keywords["gate_mode"] == gate_mode.value
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("gfx", "kwargs"),
+    [
+        ("gfx942", {}),
+        ("gfx950", {"q_dtype_a": dtypes.fp4x2}),
+        ("gfx950", {"q_dtype_a": dtypes.fp8, "gate_mode": GateMode.INTERLEAVE}),
+        ("gfx950", {"gate_up_interleave": True}),
+        ("gfx950", {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": False}),
+        ("gfx950", {"both_weights_shuffled": False}),
+        ("gfx950", {"dtype": dtypes.fp16}),
+        ("gfx950", {"is_ep": True}),
+        ("gfx950", {"has_stage1_bias": True}),
+        ("gfx950", {"has_stage2_bias": True}),
+    ],
+    ids=[
+        "gfx942",
+        "a4w4",
+        "a8w4",
+        "separated-mode-interleaved-tag",
+        "interleave-mode-separated-tag",
+        "half-shuffled",
+        "fp16-output",
+        "ep",
+        "bias1",
+        "bias2",
+    ],
+)
+def test_mxfp4_silu_keeps_route_outside_a16w4(monkeypatch, gfx, kwargs):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    try:
+        meta = _dispatch(model_dim=2048, activation=ActivationType.Silu, **kwargs)
+    finally:
+        get_2stage_cfgs.cache_clear()
+    stage1_kn = getattr(meta.stage1, "keywords", {}).get("kernelName", "")
+    assert not str(stage1_kn).startswith("flydsl_moe1_abf16_")
+    assert "gate_mode" not in getattr(meta.stage1, "keywords", {})
+
+
+class _Stage(Exception):
+    pass
+
+
+# Stage 1 of the a16w4 port reads bf16 A and stage 2 its bf16 sorted intermediate:
+# neither operand may be quantized to MXFP4 on the way.
+@_SKIP
+@pytest.mark.parametrize("gate_mode", [GateMode.SEPARATED, GateMode.INTERLEAVE])
+def test_silu_a16w4_keeps_both_operands_bf16(monkeypatch, gate_mode):
+    experts, topk, model_dim, inter_dim, tokens, block_m = 4, 2, 256, 256, 4, 32
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    seen = {}
+    sorted_size = experts * block_m
+
+    def stage1(a1, *args, a1_scale=None, **kwargs):
+        seen["stage1"] = (a1.dtype, tuple(a1.shape), a1_scale)
+        seen["gate_mode"] = kwargs.get("gate_mode")
+        return torch.zeros((sorted_size, inter_dim), dtype=dtypes.bf16)
+
+    def stage2(a2, *args, a2_scale=None, **kwargs):
+        seen["stage2"] = (a2.dtype, tuple(a2.shape), a2_scale)
+        raise _Stage
+
+    monkeypatch.setattr(fused_moe_module, "_flydsl_stage1_wrapper", stage1)
+    monkeypatch.setattr(fused_moe_module, "_flydsl_stage2_wrapper", stage2)
+    get_2stage_cfgs.cache_clear()
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(
+        tokens=tokens,
+        experts=experts,
+        topk=topk,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+    )
+    try:
+        with pytest.raises(_Stage):
+            fused_moe_module.fused_moe_2stages(
+                hidden,
+                w1,
+                w2,
+                topk,
+                ids,
+                weights,
+                ids,
+                ids,
+                torch.empty_like(hidden),
+                True,
+                block_m,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x32,
+                q_dtype_a=dtypes.bf16,
+                q_dtype_w=dtypes.fp4x2,
+                gate_mode=gate_mode.value,
+            )
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert seen["stage1"] == (dtypes.bf16, (tokens, model_dim), None)
+    assert seen["gate_mode"] == gate_mode.value
+    assert seen["stage2"] == (dtypes.bf16, (sorted_size, inter_dim), None)
+
+
+# At the smallest decode batches CK-Tile's split-K runs SiLU calls with interleaved
+# weights, in bf16 too and faster than the a16w4 kernels, and with an expert mask, which
+# those do not run. The a16w4 kernels take the calls it cannot run and the larger batches.
+@_SKIP
+@pytest.mark.parametrize(
+    ("call", "want"),
+    [
+        ({}, "cktile"),
+        ({"gate_up_interleave": None}, "cktile"),
+        ({"swiglu_limit": 0.0}, "cktile"),
+        ({"is_ep": True}, "cktile"),
+        ({"token": 16}, "flydsl"),
+        ({"inter_dim": 384}, "flydsl"),
+        ({"swiglu_limit": 7.0}, "flydsl"),
+        ({"gate_mode": GateMode.SEPARATED, "gate_up_interleave": False}, "flydsl"),
+    ],
+    ids=[
+        "interleaved",
+        "untagged",
+        "no-clamp",
+        "ep",
+        "past-split-k",
+        "inter-dim-384",
+        "clamp",
+        "separated",
+    ],
+)
+def test_silu_decode_stays_on_cktile_split_k(monkeypatch, call, want):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    decode = {
+        "token": 1,
+        "model_dim": 2048,
+        "inter_dim": 768,
+        "activation": ActivationType.Silu,
+        "gate_mode": GateMode.INTERLEAVE,
+        "gate_up_interleave": True,
+    }
+    try:
+        meta = _dispatch(**{**decode, **call})
+    finally:
+        get_2stage_cfgs.cache_clear()
+    assert _stage_backend(meta.stage1) == _stage_backend(meta.stage2) == want
+    assert (meta.ksplit > 1) == (want == "cktile")
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        (
+            {"bias1": torch.zeros((4, 512))},
+            NotImplementedError,
+            "SiLU is not supported: per-expert bias",
+        ),
+        ({"expert_mask": torch.ones(4, dtype=torch.int32)}, _Stage, None),
+    ],
+    ids=["bias-rejected", "ep-reaches-dispatch"],
+)
+def test_silu_a16w4_entry_check(monkeypatch, call, error, message):
+    def dispatched(*args, **kwargs):
+        raise _Stage
+
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
+    # _a16w4_flydsl_route reads the arch through its own module.
+    monkeypatch.setattr(flydsl_segment, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fused_moe_module, "get_2stage_cfgs", dispatched)
+    hidden, w1, w2, weights, ids = _a16w4_call_tensors(tokens=4)
+    with pytest.raises(error, match=message):
+        fused_moe_module._fused_moe_impl(
+            hidden,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation=ActivationType.Silu.value,
+            quant_type=QuantType.per_1x32.value,
+            quant_dtype_a=dtypes.bf16,
+            dtype=dtypes.bf16,
+            **call,
+        )
+
+
+@pytest.mark.parametrize(
+    ("args", "want"),
+    [
+        (("silu", "interleave", "fp4"), "guinterleave"),
+        (("silu_clamped", "interleave", "fp4"), "guinterleave"),
+        (("silu", "separated", "fp4"), "standard"),
+        (("silu", "interleave", "int4"), "standard"),
+        (("silu", "interleave", "bf16"), "standard"),
+        (("situv2", "interleave", "fp4"), "standard"),
+        (("swiglu", "interleave", "fp4"), "standard"),
+    ],
+)
+def test_a16wmix_reads_interleaved_w1_for_silu_fp4_only(args, want):
+    assert a16wmix_w_layout(*args) == want
 
 
 @_SKIP
@@ -211,8 +464,7 @@ def test_unsafe_tuned_cktile_stage2_is_discarded(monkeypatch, kernel_name2):
     assert _stage_backend(meta.stage2) == "flydsl"
 
 
-# Tuned FlyDSL a16w4 rows: the a16w4 port ignores per-expert bias and reads W1 in the
-# standard gate/up layout, and neither is part of the row key.
+# The tuned A16W4 key omits expert bias and gate/up layout.
 A16W4_INTER = 1536
 A16W4_ROW = {
     "block_m": 16,
@@ -228,6 +480,218 @@ A4W4_ROW = {
     "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_sbm32",
     "run_1stage": False,
 }
+
+
+_FP4_STAGE1 = "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_kw2_fp4"
+_FP8_STAGE1 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8"
+_OPUS_GS384_STAGE1 = "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8"
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("q_dtype_a", "inter_dim", "kernel_name1", "kernel_name2", "pad", "stage1_pad"),
+    [
+        # Stage 2s that read every column: stage 1 must write them all.
+        (
+            dtypes.fp4x2,
+            INTER_DIM,
+            _FP4_STAGE1,
+            "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x128_atomic_nt_sbm32",
+            64,
+            0,
+        ),
+        (
+            dtypes.fp4x2,
+            INTER_DIM,
+            _FP4_STAGE1,
+            (
+                "moe_ck2stages_gemm2_64x32x32x128_1x1_MulABScaleExpertWeightShuffled"
+                "_v1_Nswizzle0_Quant3_MulRoutedWeight1_FP4X2_FP4X2_B16"
+            ),
+            64,
+            0,
+        ),
+        (
+            dtypes.fp8,
+            INTER_DIM,
+            "opus_moe1_afp8_wfp4_bf16_t32x384_pair_kw7_m3_fp8",
+            "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x128_atomic_nt_sbm32",
+            64,
+            0,
+        ),
+        # CK-Tile's a8w4 pipeline takes no k_pad_zeros: it reads every column, with
+        # an even (512) or odd (768) number of 256-column K loops.
+        (dtypes.fp8, 512, _FP8_STAGE1, "cktile_a8w4_bm32", 192, 0),
+        (dtypes.fp8, 768, _FP8_STAGE1, "cktile_a8w4_bm32", 192, 0),
+        # The v1 FlyDSL stage 2 skips whole 128-column blocks, at most its tile_k.
+        (
+            dtypes.fp4x2,
+            INTER_DIM,
+            _FP4_STAGE1,
+            "flydsl_moe2_afp4_wfp4_bf16_t32x128x128_atomic",
+            64,
+            0,
+        ),
+        (
+            dtypes.fp4x2,
+            INTER_DIM,
+            _FP4_STAGE1,
+            "flydsl_moe2_afp4_wfp4_bf16_t32x128x128_atomic",
+            256,
+            128,
+        ),
+        # A tile_k of 256 runs as 128 unless 256 divides inter_dim.
+        (
+            dtypes.fp4x2,
+            384,
+            _FP4_STAGE1,
+            "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic",
+            256,
+            128,
+        ),
+        (
+            dtypes.fp4x2,
+            768,
+            _FP4_STAGE1,
+            "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic",
+            384,
+            256,
+        ),
+        # The Opus stage 2 reads only the unpadded width; it runs on gfx950 only.
+        pytest.param(
+            dtypes.fp8,
+            INTER_DIM,
+            _FP8_STAGE1,
+            "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b2_ws2",
+            64,
+            64,
+            marks=pytest.mark.skipif(
+                fused_moe_module.get_gfx_runtime() != "gfx950",
+                reason="the Opus stage 2 runs only on gfx950",
+            ),
+        ),
+        # An Opus stage 1 before CK-Tile gets 0 too.
+        (dtypes.fp8, 768, _OPUS_GS384_STAGE1, "cktile_a8w4_bm32", 192, 0),
+        # An Opus stage 1 writes whole tiles: 192 columns for t*x384_gs, so not
+        # 768 - 128 = 640 but all 768; 128 for t*x256_gs, so 640.
+        (
+            dtypes.fp8,
+            768,
+            _OPUS_GS384_STAGE1,
+            "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
+            192,
+            0,
+        ),
+        (
+            dtypes.fp8,
+            768,
+            "opus_moe1_afp8_wfp4_bf16_t32x256_gs_qgb4_fp8",
+            "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
+            192,
+            128,
+        ),
+    ],
+)
+def test_padded_stage1_writes_the_columns_stage2_reads(
+    monkeypatch, q_dtype_a, inter_dim, kernel_name1, kernel_name2, pad, stage1_pad
+):
+    key = _tuned_key(inter_dim, ActivationType.Silu, q_dtype_a)
+    cfg = {
+        "block_m": 32,
+        "ksplit": 0,
+        "kernelName1": kernel_name1,
+        "kernelName2": kernel_name2,
+        "run_1stage": False,
+    }
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({key: cfg}, {}))
+    get_2stage_cfgs.cache_clear()
+    try:
+        meta = get_2stage_cfgs(
+            TOKEN,
+            MODEL_DIM,
+            inter_dim,
+            E,
+            TOPK,
+            dtypes.bf16,
+            q_dtype_a,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Silu,
+            False,
+            0,
+            pad,
+            is_shuffled=True,
+            # The fp8 stage 1s here read gate and up interleaved only.
+            gate_mode=(
+                GateMode.INTERLEAVE if q_dtype_a == dtypes.fp8 else GateMode.SEPARATED
+            ),
+            opus_weights_shuffled=True,
+        )
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+    assert meta.stage1.keywords["kernelName"] == kernel_name1
+    assert meta.stage1.keywords["inter_dim_pad"] == stage1_pad
+
+
+_V1_FP4_ROW = {
+    "block_m": 32,
+    "ksplit": 0,
+    "kernelName1": _FP4_STAGE1,
+    "kernelName2": "flydsl_moe2_afp4_wfp4_bf16_t32x128x128_atomic",
+    "run_1stage": False,
+}
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("inter_dim", "q_dtype_a", "row", "has_stage2_bias", "stage1_pad"),
+    [
+        # The bf16-activation v1 FlyDSL stage 2 (a16w-mix) reads every column.
+        (A16W4_INTER, dtypes.bf16, A16W4_ROW, False, 0),
+        # The v1 FlyDSL stage 2 skips whole 128-column blocks, unless it has a bias.
+        (INTER_DIM, dtypes.fp4x2, _V1_FP4_ROW, False, 128),
+        (INTER_DIM, dtypes.fp4x2, _V1_FP4_ROW, True, 0),
+    ],
+    ids=["a16w4", "v1", "v1-stage2-bias"],
+)
+def test_padded_swiglu_stage1_writes_the_columns_stage2_reads(
+    monkeypatch, inter_dim, q_dtype_a, row, has_stage2_bias, stage1_pad
+):
+    """Swiglu rows with pad 256: stage 1 leaves unwritten only what stage 2 skips."""
+    monkeypatch.setattr(
+        fused_moe_module,
+        "cfg_2stages",
+        ({_tuned_key(inter_dim, q_dtype_a=q_dtype_a): row}, {}),
+    )
+    get_2stage_cfgs.cache_clear()
+    try:
+        meta = get_2stage_cfgs(
+            TOKEN,
+            MODEL_DIM,
+            inter_dim,
+            E,
+            TOPK,
+            dtypes.bf16,
+            q_dtype_a,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Swiglu,
+            False,
+            0,
+            256,
+            is_shuffled=True,
+            has_stage2_bias=has_stage2_bias,
+            opus_weights_shuffled=True,
+        )
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+    assert meta.stage1.keywords["kernelName"] == row["kernelName1"]
+    assert meta.stage2.keywords["kernelName"] == row["kernelName2"]
+    assert meta.stage1.keywords["inter_dim_pad"] == stage1_pad
 
 
 def _collect_warnings(monkeypatch):
@@ -291,12 +755,34 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
     assert meta.block_m == A16W4_ROW["block_m"]
 
 
+# Only gfx950 SiLU calls keep A in bf16, so only they may run an abf16 row.
+@_SKIP
+@pytest.mark.parametrize(("gfx", "n_discards"), [("gfx950", 0), ("gfx942", 1)])
+def test_a16w4_flydsl_tuned_row_serves_silu_on_gfx950(monkeypatch, gfx, n_discards):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: gfx)
+    meta, discarded = _dispatch_tuned(
+        monkeypatch, A16W4_ROW, activation=ActivationType.Silu
+    )
+    assert len(discarded) == n_discards
+    stage1_kn = getattr(meta.stage1, "keywords", {}).get("kernelName", "")
+    assert (stage1_kn == A16W4_ROW["kernelName1"]) == (n_discards == 0)
+    if n_discards:
+        assert "SiLU on gfx950" in discarded[0]
+
+
+@_SKIP
+def test_a16w4_swiglu_bias_dispatch(monkeypatch):
+    meta, _ = _dispatch_tuned(
+        monkeypatch, A16W4_ROW, has_stage1_bias=True, has_stage2_bias=True
+    )
+    backend = "flydsl" if fused_moe_module.get_gfx_runtime() == "gfx950" else "cktile"
+    assert _stage_backend(meta.stage1) == _stage_backend(meta.stage2) == backend
+
+
 @_SKIP
 @pytest.mark.parametrize(
     ("call", "want_bias", "want_backend"),
     [
-        ({"has_stage1_bias": True}, (True, False), ("cktile", "cktile")),
-        ({"has_stage2_bias": True}, (False, True), ("cktile", "cktile")),
         (
             {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True},
             (False, False),
@@ -309,8 +795,7 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
             (True, False),
             ("cktile", "cktile"),
         ),
-        # The a16w4 stage 1 launches with w_layout="standard" and no bias
-        # argument for every activation, so non-Swiglu callers discard too.
+        # Only SwiGLU forwards a bias. Stage 1 reads separated weights.
         # Each keeps the default route it had without a row (the SiTUv2
         # default is FlyDSL with default block_m and no bias in the metadata;
         # the kernel-name assertion distinguishes the discard from a kept row).
@@ -326,8 +811,6 @@ def test_a16w4_flydsl_tuned_row_is_kept_for_plain_calls(monkeypatch, block_size_
         ),
     ],
     ids=[
-        "bias1",
-        "bias2",
         "interleave",
         "interleave-mode-only",
         "interleave-tag-only",
@@ -631,10 +1114,10 @@ def _fallback_rows_with_kn1_prefix(fallback, *prefixes):
 # _flydsl_stage1_wrapper parses tile parameters from the kernel name and compiles
 # with the caller's activation, so tuned FlyDSL rows can serve cross-activation
 # fallback matches — but only for activations whose operand preparation matches
-# the row's A dtype. For abf16 rows that is Swiglu and SiTUv2 (the two bf16
-# passthrough preps); other activations are discarded by get_2stage_cfgs. A
-# supported caller can still violate the sorting layout (block_size_M vs the
-# row's block_m).
+# the row's A dtype. For abf16 rows that is Swiglu, SiTUv2 and, on gfx950, SiLU
+# (the bf16 passthrough preps); other activations are discarded by
+# get_2stage_cfgs. A supported caller can still violate the sorting layout
+# (block_size_M vs the row's block_m).
 @_SKIP
 @pytest.mark.parametrize(
     ("block_size_M", "want_discards"),
@@ -698,12 +1181,11 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
     return meta, _a16w4_discards(warnings)
 
 
-# The a16w4 stage 1 launches with w_layout="standard" and no bias argument for
-# every activation, so a cross-activation fallback match must be rejected when
-# the caller's weights are interleaved -- and kept when the layout matches.
-# A SiLU caller is rejected outright: the a16w4 operand preparation keeps A in
-# bf16 only for SiTUv2 and re-routed Swiglu, so a SiLU match would hand packed
-# fp4x2 A + e8m0 scales to the bf16 stage-1 wrapper.
+# The a16w4 stage 1 launches tuned rows with the standard layout for every
+# activation, so a cross-activation fallback match must be rejected when the
+# caller's weights are interleaved -- and kept when the layout matches. A gfx950
+# SiLU caller keeps the row too: its operand preparation keeps A in bf16, as for
+# SiTUv2 and re-routed Swiglu.
 @_SKIP
 @pytest.mark.parametrize(
     ("activation", "call", "want_discards", "want_msg"),
@@ -715,9 +1197,20 @@ def _fallback_lookup(monkeypatch, token, activation, **kwargs):
             1,
             "bias or interleaved",
         ),
-        (ActivationType.Silu, {}, 1, "supports only Swiglu and SiTUv2"),
+        (ActivationType.Silu, {}, 0, None),
+        (
+            ActivationType.Silu,
+            {"gate_up_interleave": True, "gate_mode": GateMode.INTERLEAVE},
+            1,
+            "bias or interleaved",
+        ),
     ],
-    ids=["situv2-plain-kept", "situv2-interleave-discarded", "silu-plain-discarded"],
+    ids=[
+        "situv2-plain-kept",
+        "situv2-interleave-discarded",
+        "silu-plain-kept",
+        "silu-interleave-discarded",
+    ],
 )
 def test_fallback_cross_activation_match_validates_layout(
     monkeypatch, activation, call, want_discards, want_msg
