@@ -1708,10 +1708,13 @@ def test_fp8_default_depends_on_batch(quant, fp8_no_tuned_rows):
 
     At top-k 1 with the limit unset, the default repeats itself exactly both
     for a token alone and for a batch of 32 tokens (20 calls of 20 on MI300X),
-    so no race is involved there, and the token alone still does not have the
-    bits it has in that batch (the CK two-stage kernels run the token alone,
-    a one-stage asm kernel the batch): the comparison of the two fails on
-    batch dependence alone. The mode passes it on the same tokens."""
+    so no race is involved there. The mode passes the comparison of the two.
+    With per_Token scales the default fails it on batch dependence alone: the
+    CK two-stage kernels run the token alone, a one-stage asm kernel the batch.
+    With block scales CK runs both, with other K split counts, and may give
+    equal bits, so nothing is expected of the default there. A larger batch
+    does not help: at 64 tokens the asm kernel runs it and no call repeats
+    another (0 of 20 on MI325X)."""
     p = _fp8_problem(quant, *_FP8_SHAPE)
     with pytest.raises(AssertionError, match="differs from call to call"):
         _fp8_check_repeatable(p, slice(None), _fp8_run(p, slice(None), False), False)
@@ -1727,9 +1730,11 @@ def test_fp8_default_depends_on_batch(quant, fp8_no_tuned_rows):
             _fp8_check_repeatable(p, row, first, deterministic, calls=5)
         if deterministic:
             _fp8_check_alone_matches_batch(p, out, True, alone)
-            continue
-        with pytest.raises(AssertionError, match="alone differs from the same token"):
-            _fp8_check_alone_matches_batch(p, out, False, alone)
+        elif not _fp8_is_block(quant):
+            with pytest.raises(
+                AssertionError, match="alone differs from the same token"
+            ):
+                _fp8_check_alone_matches_batch(p, out, False, alone)
 
 
 @_SKIP_FP8
