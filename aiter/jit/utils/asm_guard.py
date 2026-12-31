@@ -13,14 +13,12 @@ _A0_ALLOWLIST: frozenset[str] = frozenset()
 def _probe_gfx1250_arch() -> str | None:
     # Arch undeterminable -> don't block; the C++ gate is authoritative for A0.
     try:
-        # Any strict device decides, not only device 0, whose arch
+        # Any visible device decides, not only device 0, whose arch
         # get_gfx_runtime() names: the answer holds for every device of the
         # process. is_gfx1250_asm_supported() in csrc/include/aiter_hip_common.h
         # scans them all as well.
-        if any(gfx == "gfx1250-strict" for gfx, _ in _hip_visible_gpus()):
-            return "gfx1250-strict"
-        arch = get_gfx_runtime()
-        return arch if arch in ("gfx1250", "gfx1250-strict") else None
+        archs = [gfx for gfx, _ in _hip_visible_gpus()] or [get_gfx_runtime()]
+        return next((a for a in ("gfx1250-strict", "gfx1250") if a in archs), None)
     except Exception:  # noqa: BLE001
         return None
 
@@ -34,7 +32,7 @@ def _probe_stepping_ok() -> bool:
     if arch == "gfx1250-strict":
         return False
     try:
-        return get_asic_revision() >= 1
+        return get_asic_revision(arch) >= 1
     except Exception as e:  # noqa: BLE001
         # Arch is gfx1250 here, so an unknown stepping may be A0: fail closed.
         # Mirrors require_gfx1250_asm_or_throw() in csrc/include/aiter_hip_common.h,
@@ -49,7 +47,9 @@ def _probe_stepping_ok() -> bool:
 
 # Probed once at import, not per call: the gate sits at the top of hot ops, and
 # a module-level constant keeps it free under torch.compile (a custom op here
-# costs ~2.4us/call and turns the answer into an opaque graph node).
+# costs ~2.4us/call and turns the answer into an opaque graph node). The stepping
+# of a plain gfx1250 takes a rocminfo run, under AITER_GFX1250_A0_ALLOW_ASM=1 as
+# well: is_gfx1250_a0() answers there too.
 _IS_A0 = not _probe_stepping_ok()
 # AITER_GFX1250_A0_ALLOW_ASM=1 lets the shipped gfx1250 asm load on A0 anyway;
 # only the kernels a deployment has validated on A0 should run this way.
@@ -60,8 +60,9 @@ def is_gfx1250_a0() -> bool:
     """True on gfx1250-strict/A0, with or without AITER_GFX1250_A0_ALLOW_ASM.
 
     For what an A0 has not run for another reason than the asm. One A0 is enough on
-    a node with both steppings: a visible gfx1250-strict, or a gfx1250 A0 anywhere on
-    the node, hidden or not. An unreadable gfx1250 stepping counts as A0.
+    a node with several GPUs: a visible gfx1250-strict or, where a gfx1250 is visible,
+    a gfx1250 A0 anywhere on the node, hidden or not. An unreadable gfx1250 stepping
+    counts as A0.
     """
     return _IS_A0
 

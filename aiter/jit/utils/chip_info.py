@@ -278,10 +278,11 @@ def _hipinfo_gpu_agents() -> list[tuple[str, int]]:
     return agents
 
 
-@functools.lru_cache(maxsize=1)
-def get_asic_revision() -> int:
-    """Silicon stepping of this node's GPUs: 0=A0, 1=B0, 2=C0, ...
+@functools.cache
+def get_asic_revision(arch: str | None = None) -> int:
+    """Silicon stepping of this node's GPUs of one arch: 0=A0, 1=B0, 2=C0, ...
 
+    The arch is `arch`, or get_gfx_runtime()'s without it.
     Node-wide, not per-device: rocminfo enumerates HSA agents, which
     HIP_VISIBLE_DEVICES does not filter, so agent index and HIP device index
     can disagree. The lowest stepping is reported, so the asm gate on a
@@ -297,7 +298,7 @@ def get_asic_revision() -> int:
             "ASIC Revision from"
         )
     agents = _hipinfo_gpu_agents() if IS_WINDOWS else _rocminfo_gpu_agents()
-    arch = get_gfx_runtime()
+    arch = arch or get_gfx_runtime()
     revs = [rev for name, rev in agents if name == arch]
     if not revs:
         raise RuntimeError(

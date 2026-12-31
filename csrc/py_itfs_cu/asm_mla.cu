@@ -1920,6 +1920,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     const int total_q   = q->size(0);
     const int num_heads = q->size(1);
     // The kernel gets bare addresses, so every tensor must be on the query's device.
+    // mla_decode_stage1_asm_fwd (gfx942, gfx950, gfx1250), mla_prefill_asm_fwd (gfx942,
+    // gfx950) and mla_prefill_ps_asm_fwd (gfx950) do not check it: a caller there may pass
+    // pinned host memory, which a GPU can read.
     auto require_on_q_device = [q](const aiter_tensor_t* t, const char* name) {
         AITER_CHECK(t->device_id == q->device_id,
                     "mla_ps1_fp8_asm_fwd: ", name, " must be on the query's device");
