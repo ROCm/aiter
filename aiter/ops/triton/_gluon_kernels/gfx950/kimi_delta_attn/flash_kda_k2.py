@@ -955,6 +955,7 @@ _k2_c_repr = make_kernel_repr(
         "NUM_WARPS",
         "NORM",
         "CW",
+        "ATTEMPT",
     ],
 )
 
