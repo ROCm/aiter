@@ -648,6 +648,34 @@ def test_blockscale_bpreshuffle_nested_matches_op(m, n, k, w_rows):
     assert torch.equal(nested, via_op)
 
 
+@pytest.mark.parametrize(
+    "version_str, parsed, expected",
+    [
+        ("0.5.3", (0, 5, 3), False),
+        ("0.5.4", (0, 5, 4), False),
+        ("0.5.5", (0, 5, 5), True),
+        ("0.6.0", (0, 6, 0), True),
+        ("0.6.1.dev1148", (0, 6, 1), True),
+        ("1.0.0rc1", (1, 0, 0), True),
+        ("", None, False),
+        (None, None, False),
+        ("dev", None, False),
+    ],
+)
+def test_flydsl_sched_vgpr_version_gate(version_str, parsed, expected):
+    from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+        MIN_SCHED_VGPR_FLYDSL,
+        flydsl_version_at_least,
+        parse_flydsl_version,
+    )
+
+    assert parse_flydsl_version(version_str) == parsed
+    assert (
+        flydsl_version_at_least(MIN_SCHED_VGPR_FLYDSL, version_str=version_str)
+        is expected
+    )
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     raise SystemExit(pytest.main([__file__, "-v"]))

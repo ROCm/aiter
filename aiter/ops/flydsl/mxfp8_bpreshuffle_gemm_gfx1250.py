@@ -26,6 +26,7 @@ from .kernels.gemm_common_gfx1250 import (
     cluster_dims_valid,
     compute_kernel_k_pair,
     compute_l2_prefetch_cfg_valid,
+    flydsl_version_at_least,
 )
 
 _run_compiled = None
@@ -626,6 +627,12 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     # the JitFunction re-derives its specialization on the host every launch.
     runtime_args, constexpr_args = launch_args[:12], launch_args[12:]
     if compute_bound:
+        # Persistent mx32 compute schedules (_ps*) rely on FlyDSL >= 0.5.5
+        # register allocation to compile without large VGPR spills.
+        if mx32 and persistent_n_tiles > 1 and not flydsl_version_at_least():
+            persistent_n_tiles = 1
+            c_vmem_store = False
+            rotate_n = False
         # A launch of one workgroup is no cluster: it runs the plain kernel.
         use_cluster = cluster_m * cluster_n * (split_k if fused else 1) > 1
         # Specialize two short-K cases in the existing constexpr cache key.

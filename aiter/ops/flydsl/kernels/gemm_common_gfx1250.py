@@ -1,5 +1,6 @@
 """Shared utilities for gfx1250 GEMM kernels (fp16 / mxfp4 / mxfp8)."""
 
+import functools
 import os
 from collections import namedtuple
 
@@ -716,11 +717,60 @@ def k_zigzag_quad_schedule(
     return sched
 
 
+MIN_SCHED_VGPR_FLYDSL = (0, 5, 5)
+
+
+def parse_flydsl_version(version_str: str | None) -> tuple[int, ...] | None:
+    """Parse leading numeric major.minor.patch components of a FlyDSL version."""
+    if not version_str:
+        return None
+    parts: list[int] = []
+    for token in str(version_str).split("."):
+        digits = []
+        for ch in token:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int("".join(digits)))
+        if len(parts) == 3:
+            break
+    return tuple(parts) if parts else None
+
+
+@functools.lru_cache(maxsize=16)
+def flydsl_version_at_least(
+    min_version: tuple[int, ...] = MIN_SCHED_VGPR_FLYDSL,
+    version_str: str | None = None,
+) -> bool:
+    """Whether the installed FlyDSL release meets ``min_version``."""
+    if version_str is None:
+        try:
+            import flydsl
+
+            version_str = getattr(flydsl, "__version__", None)
+        except ImportError:
+            version_str = None
+        if not version_str:
+            from importlib.metadata import PackageNotFoundError
+            from importlib.metadata import version as _pkg_version
+
+            try:
+                version_str = _pkg_version("flydsl")
+            except PackageNotFoundError:
+                version_str = None
+    parsed = parse_flydsl_version(version_str)
+    return parsed is not None and parsed >= tuple(min_version)
+
+
 __all__ = [
     "COMPUTE_A8W8_PROFILES",
     "DS_WAIT_LIMIT",
     "L2_PREFETCH_LEAD",
     "LOG2E",
+    "MIN_SCHED_VGPR_FLYDSL",
     "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
     "batched_silu_swiglu",
@@ -731,6 +781,7 @@ __all__ = [
     "compute_l2_prefetch_cfg_valid",
     "compute_quad_src_c",
     "fclamp_f32",
+    "flydsl_version_at_least",
     "fmin_f32",
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
@@ -743,6 +794,7 @@ __all__ = [
     "lds_store_b128_raw",
     "make_lds_copy_ops",
     "make_sgpr_opaque",
+    "parse_flydsl_version",
     "pipeline_fence",
     "pipeline_fence_signal",
     "pipeline_fence_wait",

@@ -25,6 +25,7 @@ from .gemm_common_gfx1250 import (
     compute_quad_src_c,
     fclamp_f32,
     flush_lds_store,
+    flydsl_version_at_least,
     fmin_f32,
     get_flush_lds_size,
     k_zigzag_quad_schedule,
@@ -54,7 +55,7 @@ try:
 except ImportError:  # pragma: no cover
     _sched_vgpr = None
 
-_HAS_SCHED_VGPR = _sched_vgpr is not None
+_HAS_SCHED_VGPR = _sched_vgpr is not None and flydsl_version_at_least()
 # kind -> (first VGPR, VGPRs per slot): Acc@512, A@0, B@256, scale words@196.
 _VGPR_PINS = {"acc": (512, 8), "a": (0, 16), "b": (256, 16), "scale": (196, 1)}
 
