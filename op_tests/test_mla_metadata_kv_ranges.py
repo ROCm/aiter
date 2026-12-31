@@ -162,7 +162,7 @@ def _work_ranges(
             kv_indptr,
             last_page_lens,
             nhead,
-            num_qo,
+            1,
             False,
             meta["work_meta_data"],
             meta["work_info_set"],
