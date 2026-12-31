@@ -24,7 +24,7 @@ def _tiles(arch):
 def _config(arch, shape, co, stride, oh, ow, single):
     n, c, d, h, w = shape
     st, sh, sw = stride
-    if single:
+    if single and d == 1:
         # Temporal stride has no effect on a single output plane.
         key = f"{n}x{c}x{co}x{oh}x{ow}x{sw}" if sh == sw else None
     else:
@@ -33,18 +33,44 @@ def _config(arch, shape, co, stride, oh, ow, single):
     if entry is not None:
         nx, nk, threads, lanes = (entry[k] for k in ("nx", "nk", "threads", "lanes"))
         unroll_filter = entry.get("unroll_filter", False)
+        ny = entry.get("ny", 1)
+        algorithm = entry.get("algorithm", "direct")
+        group = entry.get("channel_group", 1)
         if (
             type(unroll_filter) is bool
-            and all(type(v) is int for v in (nx, nk, threads, lanes))
+            and all(type(v) is int for v in (nx, ny, nk, threads, lanes, group))
             and nx in (1, 2, 4, 8, 16)
             and nk in (1, 2, 4, 8, 16)
-            and nx * nk <= 64
-            and threads in (64, 128, 256)
+            and nx * ny * nk <= 64
+            and threads in (32, 64, 128, 256)
             and lanes in (8, 16, 32)
             and ow % nx == 0
             and co % nk == 0
         ):
-            return nx, nk, threads, lanes, unroll_filter
+            tile = (nx, nk, threads, lanes, unroll_filter)
+            if ny == 1 and algorithm == "direct" and group == 1:
+                return tile
+            # Two-row tiles consume all nine spatial taps in one iteration.
+            # A channel group visits adjacent output blocks before moving on.
+            blocks = co // nk
+            waves = threads // lanes
+            if (
+                ny == 2
+                and oh % ny == 0
+                and unroll_filter
+                and not single
+                and n == 1
+                and d == 3
+                and st == sh == sw == 1
+                and algorithm in ("direct", "winograd")
+                and (algorithm == "direct" or (nx % 2 == 0 and nx * ny * nk <= 32))
+                and group > 0
+                and blocks % (waves * group) == 0
+                and (
+                    group == 1 or (oh // ny * (ow // nx) + lanes - 1) // lanes <= 65535
+                )
+            ):
+                return (*tile, ny, algorithm == "winograd", group)
         raise ValueError(f"Invalid Conv3d tile for {key}")
     nx = min(8, ow & -ow)
     nk = min(8, co & -co)
@@ -158,7 +184,9 @@ def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
 def _launcher(device, shape, tile, channels_last, weight_last, split, depth_tile):
     from .kernels.conv.conv3d_fp32 import build
 
-    return build(*shape, *tile, channels_last, weight_last, split, depth_tile)
+    return build(
+        *shape, *tile[:5], channels_last, weight_last, split, depth_tile, *tile[5:]
+    )
 
 
 def _exact_shape(signature, arch, cu_num):
@@ -181,11 +209,13 @@ def conv3d_fp32(
     explicit contiguous [N, D, H, W, C] input and output. When both formats
     are contiguous the default is NCDHW. Weights always have OIDHW shape,
     with either contiguous or channels_last_3d storage for NDHWC activations.
-    Selected NDHWC shapes use a temporal Winograd transform in FP32.
+    Selected full convolutions use FP32 Winograd transforms over space
+    (NCDHW) or time (NDHWC).
     Bias is contiguous. Apply spatial padding before calling.
-    Temporal padding is zero unless causal_keyframe=True, which requires D=1
-    and implies exactly two leading zero planes. Only the last filter plane
-    contributes in that case. Inference only, groups=1 and dilation=1.
+    With causal_keyframe=True, supply the one or two available input planes
+    in chronological order. The missing leading planes are implicitly zero,
+    and the result has one time plane. Otherwise supply all temporal padding.
+    Inference only, groups=1 and dilation=1.
     """
     arch = get_gfx_runtime()
     if not x.is_cuda or arch not in SUPPORTED_GFX:
@@ -226,8 +256,8 @@ def conv3d_fp32(
     co = weight.size(0)
     if weight.shape != (co, c, 3, 3, 3) or bias.shape != (co,):
         raise ValueError("Expected [O, C, 3, 3, 3] filter and [O] bias")
-    if type(causal_keyframe) is not bool or (causal_keyframe and d != 1):
-        raise ValueError("Only a single frame can omit temporal padding")
+    if type(causal_keyframe) is not bool or (causal_keyframe and d not in (1, 2)):
+        raise ValueError("causal_keyframe requires one or two input planes")
     od = 1 if causal_keyframe else (d - 3) // st + 1
     oh, ow = (h - 3) // sh + 1, (w - 3) // sw + 1
     if min(n, co, c, od, oh, ow) <= 0:
@@ -250,7 +280,7 @@ def conv3d_fp32(
     else:
         split = 1
         tile = _config(arch, x.shape, co, stride, oh, ow, causal_keyframe)
-    _, nk, threads, lane_limit, _ = tile
+    _, nk, threads, lane_limit, _ = tile[:5]
     if co > 65535 * nk * (threads // lane_limit):
         raise ValueError("Conv3d output channels exceed the grid limit")
     with torch.cuda.device(x.device):

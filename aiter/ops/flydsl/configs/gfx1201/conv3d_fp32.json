@@ -19,5 +19,11 @@
   "full_1x3x5x146x258x128x1x1x1": {"nx": 4, "nk": 16, "threads": 64, "lanes": 32},
   "full_1x128x5x38x66x128x1x1x1": {"nx": 4, "nk": 4, "threads": 128, "lanes": 32, "unroll_filter": true},
   "full_1x256x5x20x34x512x1x1x1": {"nx": 2, "nk": 4, "threads": 128, "lanes": 32, "unroll_filter": true},
-  "full_1x512x3x11x18x512x1x1x1": {"nx": 2, "nk": 2, "threads": 64, "lanes": 32, "unroll_filter": true}
+  "full_1x512x3x11x18x512x1x1x1": {"nx": 2, "nk": 2, "threads": 64, "lanes": 32, "unroll_filter": true},
+  "1x16x384x60x104x1": {"nx": 4, "nk": 8, "threads": 256, "lanes": 32, "unroll_filter": true},
+  "full_1x16x2x62x106x384x1x1x1": {"nx": 4, "nk": 4, "threads": 64, "lanes": 32, "unroll_filter": true},
+  "full_1x16x3x62x106x384x1x1x1": {"nx": 4, "nk": 8, "threads": 128, "lanes": 32, "unroll_filter": true},
+  "1x48x1024x44x80x1": {"nx": 4, "nk": 8, "threads": 64, "lanes": 32, "unroll_filter": true},
+  "full_1x48x2x46x82x1024x1x1x1": {"nx": 4, "nk": 4, "threads": 256, "lanes": 32, "unroll_filter": true},
+  "full_1x48x3x46x82x1024x1x1x1": {"nx": 4, "ny": 2, "nk": 4, "threads": 256, "lanes": 32, "unroll_filter": true, "algorithm": "winograd"}
 }
