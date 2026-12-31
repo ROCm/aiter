@@ -51,6 +51,19 @@ def _config(arch, shape, co, stride, oh, ow, single):
     return nx, nk, 128, 16, False
 
 
+# Exact full-convolution overrides for batch one and unit strides.
+# (arch, C, D, H, W, O, weight_last) -> (strip tile, channel split, output depth tile).
+_NDHWC_FULL_TILES = {
+    ("gfx1100", 128, 5, 38, 66, 128, False): ((8, 4, 256, 128, False), 32, 3),
+    ("gfx1100", 256, 5, 20, 34, 512, False): ((8, 4, 256, 128, False), 32, 3),
+    ("gfx1201", 128, 5, 38, 66, 128, False): ((16, 2, 32, 32, False), 32, 3),
+    ("gfx1201", 256, 5, 20, 34, 512, False): ((16, 2, 32, 32, False), 32, 3),
+    ("gfx1100", 12, 3, 74, 130, 160, False): ((8, 8, 128, 32, False), 4, 1),
+    ("gfx1100", 512, 3, 11, 18, 512, True): ((16, 4, 256, 32, True), 32, 1),
+    ("gfx1151", 128, 5, 38, 66, 128, True): ((16, 8, 128, 64, True), 32, 1),
+}
+
+
 def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
     """Return the strip tile and the number of lanes reducing input channels."""
     # For RGB, a block shares a spatial strip across output channels.
@@ -118,10 +131,10 @@ def _ndhwc_config(arch, c, co, ow, sw, single, weight_last):
 
 @aot_factory("conv3d_fp32_gfx11")
 @functools.lru_cache(maxsize=128)
-def _launcher(device, shape, tile, channels_last, weight_last, split):
+def _launcher(device, shape, tile, channels_last, weight_last, split, depth_tile):
     from .kernels.conv.conv3d_fp32_gfx11 import build
 
-    return build(*shape, *tile, channels_last, weight_last, split)
+    return build(*shape, *tile, channels_last, weight_last, split, depth_tile)
 
 
 def _exact_shape(signature, arch, cu_num):
@@ -201,7 +214,13 @@ def conv3d_fp32(
     from .kernels.tensor_shim import _run_compiled, ptr_arg
 
     shape = (n, c, d, h, w, co, 3, 3, 3, st, sh, sw, causal_keyframe)
-    if channels_last:
+    depth_tile = 1
+    override = None
+    if channels_last and n == 1 and (st, sh, sw) == (1, 1, 1) and not causal_keyframe:
+        override = _NDHWC_FULL_TILES.get((arch, c, d, h, w, co, weight_last))
+    if override is not None:
+        tile, split, depth_tile = override
+    elif channels_last:
         tile, split = _ndhwc_config(arch, c, co, ow, sw, causal_keyframe, weight_last)
     else:
         split = 1
@@ -218,7 +237,9 @@ def conv3d_fp32(
             y = x.new_empty((n, co, od, oh, ow))
         stream = torch.cuda.current_stream(x.device)
         _run_compiled(
-            _launcher.lazy(x.device, shape, tile, channels_last, weight_last, split),
+            _launcher.lazy(
+                x.device, shape, tile, channels_last, weight_last, split, depth_tile
+            ),
             *(ptr_arg(t, fx.Float32) for t in (x, weight, bias, y)),
             stream,
         )

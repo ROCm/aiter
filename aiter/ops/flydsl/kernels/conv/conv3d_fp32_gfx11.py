@@ -29,6 +29,7 @@ def build(
     channels_last=False,
     weight_last=False,
     split=1,
+    depth_tile=1,
 ):
     # For a causal keyframe all but the last time slice of the filter
     # multiply padding zeros, so skip them without materializing a copy.
@@ -66,10 +67,23 @@ def build(
     rows = threads // (lanes * split)
     blocks = (cout // nk + rows - 1) // rows
 
-    # For a one-wave block, visit adjacent temporal planes before
-    # advancing the output channels so they reuse the same filter.
+    # Three adjacent output times reuse five input planes and all three
+    # filter planes. Otherwise the loop visits one temporal tap at a time.
+    assert depth_tile == 1 or (
+        channels_last
+        and not single
+        and st == 1
+        and od == depth_tile == 3
+        and not unroll_filter
+    )
+    input_planes = active + depth_tile - 1 if depth_tile > 1 else 1
+    taps = active if depth_tile > 1 else 1
+    count = nx * nk * depth_tile
+
+    # For one-wave blocks, visit adjacent time tiles before advancing channels.
     time_first = channels_last and threads == 32
-    y_blocks, z_blocks = (batch * od, blocks) if time_first else (blocks, batch * od)
+    time_tiles = batch * (od // depth_tile)
+    y_blocks, z_blocks = (time_tiles, blocks) if time_first else (blocks, time_tiles)
 
     @flyc.kernel
     def kernel(x: fx.Tensor, weight: fx.Tensor, bias: fx.Tensor, y: fx.Tensor):
@@ -81,6 +95,7 @@ def build(
         else:
             kb = fx.Int32(gpu.block_id("y"))
             nt = fx.Int32(gpu.block_id("z"))
+        nt = nt * depth_tile
         k = (kb * rows + tid // (lanes * split)) * nk
         valid = k < cout
         if fx.const_expr(spatial % lanes != 0):
@@ -92,16 +107,20 @@ def build(
                 + (m // strips) * sh * w * x_pixel
                 + (m % strips) * nx * sw * x_pixel
             )
-            zero = [fx.Float32(0.0) for _ in range_constexpr(nx * nk)]
+            zero = [fx.Float32(0.0) for _ in range_constexpr(count)]
             for it, acc in range(
                 fx.Int32(0),
-                fx.Int32(c * active * kh // (filter_rows * split)),
+                fx.Int32(c * active * kh // (taps * filter_rows * split)),
                 fx.Int32(1),
                 init=zero,
             ):
                 result = list(acc)
                 for row in range_constexpr(filter_rows):
-                    if fx.const_expr(unroll_filter and channels_last and not single):
+                    if fx.const_expr(depth_tile > 1):
+                        ch = it // kh
+                        t = 0
+                        r = it % kh
+                    elif fx.const_expr(unroll_filter and channels_last and not single):
                         ch = it // active
                         t = it % active
                         r = row
@@ -121,21 +140,34 @@ def build(
                         + ch * w_channel
                         + ((t + first_t) * kh + r) * kw * w_tap
                     )
-                    vals = [x[xi + j * x_pixel] for j in range_constexpr(nloads)]
-                    for col in range_constexpr(kw):
-                        for q in range_constexpr(nk):
-                            wf = weight[wi + q * c * kernel_size + col * w_tap]
-                            for j in range_constexpr(nx):
-                                result[q * nx + j] = fx.fma(
-                                    vals[j * sw + col], wf, result[q * nx + j]
-                                )
+                    vals = [
+                        x[xi + plane * area * x_pixel + j * x_pixel]
+                        for plane in range_constexpr(input_planes)
+                        for j in range_constexpr(nloads)
+                    ]
+                    for tap in range_constexpr(taps):
+                        for col in range_constexpr(kw):
+                            for q in range_constexpr(nk):
+                                wf = weight[
+                                    wi
+                                    + q * c * kernel_size
+                                    + (tap * kh * kw + col) * w_tap
+                                ]
+                                for z in range_constexpr(depth_tile):
+                                    for j in range_constexpr(nx):
+                                        pos = (z * nk + q) * nx + j
+                                        result[pos] = fx.fma(
+                                            vals[(z + tap) * nloads + j * sw + col],
+                                            wf,
+                                            result[pos],
+                                        )
                 final = yield result
-            if fx.const_expr(nx * nk == 1):
+            if fx.const_expr(count == 1):
                 final = [final]
             for step in range_constexpr(reductions):
                 final = [
                     final[j] + final[j].shuffle_xor(fx.Int32(1 << step), fx.Int32(32))
-                    for j in range_constexpr(nx * nk)
+                    for j in range_constexpr(count)
                 ]
             if fx.const_expr(channels_last):
                 dst = (nt * oh * ow + m * nx) * cout + k
@@ -144,8 +176,12 @@ def build(
             if tid % split == 0:
                 for q in range_constexpr(nk):
                     b = bias[k + q]
-                    for j in range_constexpr(nx):
-                        y[dst + q * y_channel + j * y_pixel] = final[q * nx + j] + b
+                    for z in range_constexpr(depth_tile):
+                        for j in range_constexpr(nx):
+                            pos = (z * nk + q) * nx + j
+                            y[
+                                dst + z * oh * ow * cout + q * y_channel + j * y_pixel
+                            ] = (final[pos] + b)
 
     @flyc.jit
     def launch(
