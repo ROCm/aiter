@@ -62,7 +62,7 @@ def fused_gemm_a16w16_mul_add(
         y (Optional[torch.Tensor]): Pre-allocated output with M * N elements
             that can be viewed as (M, N).
         config (Optional[dict]): Kernel tuning parameters. The default comes
-            from FUSED-GEMM-A16W16-MUL_ADD on an arch that has that family
+            from FUSED-GEMM-A16W16-MUL_ADD on gfx1151 and gfx1201,
             and from GEMM-A16W16 on other arches.
 
     Returns:
