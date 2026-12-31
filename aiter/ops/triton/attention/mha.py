@@ -813,8 +813,9 @@ def _flash_attn_forward(
         config = config.copy()
         mode = config.pop("INFERENCE_MODE")
     skip_lse = can_skip_lse and mode in ("omit_lse", "omit_lse_int32")
-    # Dense noncausal self-attention stores every output element.
-    allocate = torch.empty if skip_lse else torch.zeros
+    # The skip_lse path writes every element. Dense Dao-AI clears o in fwd.
+    dao_clears_output = implementation == "dao_ai" and not is_varlen
+    allocate = torch.empty if skip_lse or dao_clears_output else torch.zeros
     o = allocate((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
     if is_varlen:
         o_strides = (0, o.stride(1), o.stride(0), o.stride(2))

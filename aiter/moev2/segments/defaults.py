@@ -13,7 +13,7 @@ owners (@qli88). See aiter/moev2/README.md.
 import functools
 import os
 
-from aiter import QuantType
+from aiter import QuantType, dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, is_mi308x
 
 from .base import Params
@@ -25,9 +25,17 @@ TUNE_BLOCK_MS = (16, 32, 64, 128)
 
 def tunable(p) -> bool:
     """The problems the tuner lists candidates for, as legacy `FmoeTuner.tune()`: g1u1
-    only, per-1x32 only on gfx950. (Legacy also tunes gfx942 a8w4, over the `_g942`
-    stage 1 no segment runs.)"""
-    return p.is_g1u1 and (p.quant_type != QuantType.per_1x32 or p.arch == "gfx950")
+    only, per-1x32 only on gfx950 and for gfx942 a8w4 (fp8 activations into MXFP4
+    weights), which only FlyDSL lists (the `_g942` stage 1)."""
+    return p.is_g1u1 and (
+        p.quant_type != QuantType.per_1x32
+        or p.arch == "gfx950"
+        or (
+            p.arch == "gfx942"
+            and p.act_in.dtype == dtypes.fp8
+            and p.w1.dtype == dtypes.fp4x2
+        )
+    )
 
 
 @functools.lru_cache(maxsize=2048)

@@ -25,7 +25,11 @@ from aiter.ops.moe_limits import kernel_swiglu_limit
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
-from ..segments.flydsl import _a16w4_w1_layout_unsupported, _can_reroute_mxfp4_to_flydsl
+from ..segments.flydsl import (
+    _a16w4_flydsl_route,
+    _a16w4_route_takes_bias,
+    _a16w4_w1_layout_unsupported,
+)
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
 from .metadata import MOEMetadata
@@ -270,35 +274,26 @@ def _check_written(plan, i, before, after, done=False):
 
 def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     """Why legacy `_fused_moe_impl` raises NotImplementedError for an a16w4 call (bf16
-    activations into MXFP4 weights, SiTUv2 or Swiglu re-routed to FlyDSL) before the
+    activations into MXFP4 weights: a FlyDSL route of `_a16w4_flydsl_route`) before the
     dispatch, or None."""
     w1, w2 = c["w1"], c["w2"]
-    is_situv2 = (
-        c.quant_type == QuantType.per_1x32
-        and w1.dtype == dtypes.fp4x2
-        and q_dtype_a == dtypes.bf16
-        and c.activation == ActivationType.Situv2
+    route = _a16w4_flydsl_route(
+        model_dim=c.model_dim,
+        inter_dim=c.inter_dim,
+        dtype=c.dtype,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=w1.dtype,
+        q_type=c.quant_type,
+        activation=c.activation,
+        is_shuffled=getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False),
+        use_g1u1=c.isG1U1,
+        doweight_stage1=c["doweight_stage1"],
+        gate_mode=c.gate_mode,
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        is_ep=c["expert_mask"] is not None,
     )
-    is_swiglu_rerouted = (
-        c.inter_dim % 256 != 0
-        and q_dtype_a == dtypes.bf16
-        and _can_reroute_mxfp4_to_flydsl(
-            model_dim=c.model_dim,
-            inter_dim=c.inter_dim,
-            dtype=c.dtype,
-            q_dtype_a=q_dtype_a,
-            q_dtype_w=w1.dtype,
-            q_type=c.quant_type,
-            activation=c.activation,
-            is_shuffled=getattr(w1, "is_shuffled", False)
-            and getattr(w2, "is_shuffled", False),
-            use_g1u1=c.isG1U1,
-            doweight_stage1=c["doweight_stage1"],
-            gate_mode=c.gate_mode,
-            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        )
-    )
-    if not (is_situv2 or is_swiglu_rerouted):
+    if route is None:
         return None
     arch = get_gfx_runtime()
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
@@ -309,7 +304,7 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
             getattr(w1, "gate_up_interleave", None),
             getattr(c["w1_scale"], "gate_up_interleave", None),
         )
-        if is_situv2
+        if route == "SiTUv2"
         else None
     )
     for bad, why in (
@@ -317,10 +312,9 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
             arch not in ("gfx942", "gfx950"),
             f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={arch!r})",
         ),
-        # The largest biased SwiGLU default tile exceeds gfx942's LDS.
         (
-            (arch != "gfx950" or is_situv2 or c.gate_mode != GateMode.SEPARATED)
-            and (c["bias1"] is not None or c["bias2"] is not None),
+            (c["bias1"] is not None or c["bias2"] is not None)
+            and not _a16w4_route_takes_bias(route, arch, c.gate_mode),
             "per-expert bias",
         ),
         (c["expert_mask"] is not None, "expert-parallel masking"),

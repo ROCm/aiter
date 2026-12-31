@@ -368,10 +368,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
           path: ${{ runner.temp }}/aiter-pip-cache
-          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-
-            ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-
+          key: &pip_cache_key ${{ runner.os }}-aiter-pip-v2-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}
 
       - name: Start Aiter build container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -495,13 +492,19 @@ jobs:
           IMAGE_ID: ${{ steps.build_container.outputs.image_id }}
           BUILD_INPUT_HASH: ${{ steps.build_inputs.outputs.hash }}
           CONTAINER: ${{ steps.build_container.outputs.container }}
+          # PRs normally restore a prefix match, for which cache-hit is false.
+          SCCACHE_RESTORED: ${{ steps.restore_sccache.outcome == 'success' && steps.restore_sccache.outputs.cache-matched-key != '' }}
           # 0 when the compiled modules were taken from a main wheel: package only.
           AITER_CI_PREBUILD_KERNELS: ${{ steps.reuse.outputs.reused == 'true' && '0' || '1' }}
         run: |
           set -euo pipefail
           use_sccache=0
           if [ "${{ steps.sccache.outputs.compile }}" = "true" ] && [ "${AITER_CI_PREBUILD_KERNELS}" = 1 ]; then
-            use_sccache=1
+            if [[ "$GITHUB_EVENT_NAME" == pull_request && "$SCCACHE_RESTORED" != true ]]; then
+              echo "No sccache restored for this PR. Using hipcc for HIP prebuild."
+            else
+              use_sccache=1
+            fi
           fi
           if [ "${{ steps.sccache.outputs.restore }}" != "true" ] && [ "${use_sccache}" = 1 ]; then
             rm -rf .aiter-sccache/cache
@@ -734,12 +737,17 @@ jobs:
             bash -lc 'chmod -R a+rwX /root/.cache/pip || true' || true
 
       - name: Save pip cache
-        if: ${{ always() && !matrix.cache_only && matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          github.event_name != 'pull_request' && !matrix.cache_only &&
+          matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' &&
+          steps.restore_pip_cache.outcome == 'success' &&
+          steps.restore_pip_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/aiter-pip-cache
-          key: ${{ runner.os }}-aiter-pip-py${{ matrix.python_version }}-${{ hashFiles('requirements.txt', '.github/scripts/aiter_wheel_build_deps.sh') }}-${{ github.run_id }}
+          key: *pip_cache_key
 
       - name: Save Aiter wheel cache
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}

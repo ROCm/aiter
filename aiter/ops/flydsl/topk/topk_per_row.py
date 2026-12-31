@@ -807,24 +807,27 @@ def flydsl_radix_topk_one_block(
     stream = torch.cuda.current_stream(logits.device)
     short_rows = width <= _COMPACT_CAPACITY
     sampled_bound = True
+    decode_prefers_512_threads = (
+        is_decode
+        and arch in _LONG_ROWS_512_THREAD_ARCHES
+        and num_rows > _SHORT_ROWS_1024_THREAD_MAX_ROWS
+    )
     if short_rows:
         block_threads = 1024 if num_rows <= _SHORT_ROWS_1024_THREAD_MAX_ROWS else 256
+    elif decode_prefers_512_threads and width < _SAMPLED_BOUND_MIN_ROWS_PER_K * k:
+        # Rows all shorter than the sampled path takes build without the bound:
+        # its code slows their two passes, and the row cache only serves its rows.
+        block_threads, sampled_bound = 512, False
     else:
         block_threads = _long_row_block_threads(k, stable, arch, num_rows)
         # Past _SHORT_ROWS_1024_THREAD_MAX_ROWS rows, decode rows the row cache
-        # does not take at 512 threads still go to 512-thread blocks. So do rows
-        # all shorter than the sampled path takes, built without the bound: its
-        # code slows their two passes, and the row cache only serves its rows.
+        # does not take at 512 threads still go to 512-thread blocks.
         if (
             block_threads == 1024
-            and is_decode
-            and arch in _LONG_ROWS_512_THREAD_ARCHES
-            and num_rows > _SHORT_ROWS_1024_THREAD_MAX_ROWS
+            and decode_prefers_512_threads
+            and not _row_cache_enabled(k, 512, stable, False, arch)
         ):
-            if width < _SAMPLED_BOUND_MIN_ROWS_PER_K * k:
-                block_threads, sampled_bound = 512, False
-            elif not _row_cache_enabled(k, 512, stable, False, arch):
-                block_threads = 512
+            block_threads = 512
     launcher = build_radix_topk_one_block_module(
         k,
         block_threads=block_threads,

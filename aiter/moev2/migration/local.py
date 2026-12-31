@@ -38,10 +38,13 @@ from ..segments.flydsl import _flydsl_stage2_fp8_enabled, _mxfp4_intermediate_en
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
+    _is_mxmoe_opus_metadata,
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_inline_sort_unsupported,
+    _mxmoe_opus_call_unsupported,
 )
 from ..segments.opus import _opus_stage2_fp8_enabled
+from ..segments.small_m import small_m_inputs
 from ..segments.sort import (
     FUSED_DECODE_FP8_QUANT_TYPES,
     fused_decode_fp8_inputs,
@@ -135,6 +138,7 @@ def call_facts(call) -> CallFacts:
             call["moe_sorting_dispatch_policy"],
             expert_mask,
         ),
+        small_m_inputs(call),
     )
 
 
@@ -157,7 +161,7 @@ def presort_registered() -> bool:
 def gfx942_a8w4_layout(call) -> bool:
     """`w1` or `w1_scale` is relaid for the gfx942 MXFP8 x MXFP4 kernels, the 1-stage
     ASM kernel and the `_g942` FlyDSL stage 1 (tagged `a8w4_gfx942_layout`). Legacy
-    raises unless one of them runs, and no v2 segment runs them."""
+    raises unless one of them runs; only path a8w4 runs them, on gfx942."""
     return any(
         getattr(call[name], "a8w4_gfx942_layout", False) for name in ("w1", "w1_scale")
     )
@@ -177,16 +181,19 @@ def why_not(
     act_params=False,
     pads=False,
     g1u0=False,
+    gfx942_relaid=False,
 ):
     """Why a local path does not claim the `fused_moe_` call, or None if it does.
 
     Cheap checks on the arguments; `run` may still decline a claimed call. Claimed: a
     quant type in `quant_types` (and the same `quant_type_a`, if given), an activation
     in `activations` and a gate mode in `gate_modes`, no global scales, scatter, HERD
-    routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE, on
+    routing, deterministic mode or registered presort, on
     `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not relaid for the gfx942
-    a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up (g1u1); int8 weights only
-    without doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors,
+    a8w4 kernels (unless `gfx942_relaid`, on gfx942), and, unless `g1u0`, `w1`
+    holding gate and up (g1u1); int8 weights only without doweight_stage1; per_1x32
+    activation scales only where a kernel reads them (`per_1x32_scale_ignored`). A
+    caller-chosen `quant_dtype_a`, bias tensors,
     `beta`/`linear_beta` and padding only where allowed; any valid `swiglu_limit`
     (`moe_limits.activation_clamp`; the segments decline a clamp they do not apply),
     not a negative or NaN one. With `act_dtypes`, the
@@ -194,8 +201,6 @@ def why_not(
     share a weight format split it by activation format). A `quant_dtype_a2` is taken
     everywhere and, as in legacy, read only by the segments that honor it.
     """
-    if overrides.online_tune():
-        return "AITER_ONLINE_TUNE=1"
     if call["herd_topk"]:
         return "HERD routing (herd_topk)"
     if call["deterministic"]:
@@ -242,11 +247,20 @@ def why_not(
         return f"w2 dtype {w2.dtype} differs from w1 dtype {w1.dtype}"
     if w1.dim() != 3 or w2.dim() != 3:
         return f"weights of {w1.dim()} / {w2.dim()} dimensions"
-    if gfx942_a8w4_layout(call):
+    if gfx942_a8w4_layout(call) and not (gfx942_relaid and arch == "gfx942"):
         return "w1 / w1_scale relaid for the gfx942 a8w4 1-stage ASM kernel"
     # No ASM int8 stage 1 applies the routing weights; legacy raises in its kernel lookup.
     if w1.dtype == dtypes.i8 and call["doweight_stage1"]:
         return "int8 weights with doweight_stage1"
+    if quant_type == QuantType.per_1x32:
+        ignored = per_1x32_scale_ignored(
+            call["a1_scale"] is not None,
+            call["a2_scale"] is not None,
+            call["hidden_states"].dtype,
+            activation_dtype(call),
+        )
+        if ignored is not None:
+            return f"{ignored}, which no per_1x32 kernel reads"
     _, _, inter_dim = get_inter_dim(w1.shape, w2.shape)
     if w1.shape[1] not in (inter_dim, 2 * inter_dim):
         return f"w1 {tuple(w1.shape)} does not match w2 {tuple(w2.shape)}"
@@ -288,6 +302,38 @@ def legacy_grouped_gfx1250(call) -> bool:
     )
 
 
+def per_1x32_scale_ignored(has_a1_scale, has_a2_scale, hidden_dtype, q_dtype_a):
+    """The caller activation scale a per_1x32 call passes that no kernel reads, or None:
+    an `a2_scale` (the intermediate is quantized dynamically or stays bf16), or an
+    `a1_scale` with activations not already fp8 or fp4 in the GEMM1 format (they are
+    quantized dynamically or cast to bf16). Legacy runs such calls ignoring the scale
+    (todo 5.103): harmless for an `a2_scale` and for bf16/fp16 activations, a legacy bug
+    for fp8 ones, which it casts to bf16 or MX-quantizes without their scale."""
+    if has_a2_scale:
+        return "a2_scale"
+    if has_a1_scale and not (
+        q_dtype_a in (dtypes.fp8, dtypes.fp4x2) and hidden_dtype == q_dtype_a
+    ):
+        return f"a1_scale with {hidden_dtype} activations into {q_dtype_a}"
+    return None
+
+
+def per_1x32_scales_ignored(problem) -> bool:
+    """`per_1x32_scale_ignored` for a key, which tells an `a2_scale` only alone (the
+    feature `act_scales` without `a1_scale`): with an `a1_scale`, `why_not` checks it.
+    """
+    if problem.quant_type != QuantType.per_1x32:
+        return False
+    has_a1_scale = "a1_scale" in problem.features
+    ignored = per_1x32_scale_ignored(
+        has_a1_scale,
+        "act_scales" in problem.features and not has_a1_scale,
+        problem.in_dtype,
+        problem.act_in.dtype,
+    )
+    return ignored is not None
+
+
 def key_args_supported(
     problem,
     archs,
@@ -299,18 +345,24 @@ def key_args_supported(
     pads=False,
     g1u0=False,
     shared=None,
+    tuned_table=False,
 ) -> bool:
     """False for keys with arguments or a layout the path does not support (see
     `why_not`, whose `archs`, `bias`, `pads` and scatter rules it checks too; which
     bias, padding and activation clamp run is left to the segments' `Cap`s). `shared`:
-    the placement of the shared expert the path runs (None: no shared expert)."""
+    the placement of the shared expert the path runs (None: no shared expert).
+    `tuned_table`: it also runs keys with a dedicated tuned table without the shared
+    expert (`get_2stage_cfgs(config_file=...)`, whose rows it has segments for)."""
     activation = problem.activation
     placement = None if problem.shared is None else problem.shared.placement
     return (
         problem.arch in archs
         and placement == shared
-        # A dedicated tuned table comes only with `fhmoe_`.
-        and (shared is not None or problem.extras.get("tuned_table") is None)
+        and (
+            shared is not None
+            or tuned_table
+            or problem.extras.get("tuned_table") is None
+        )
         and "scatter" not in problem.features
         and (bias or not problem.features & {"bias1", "bias2"})
         and (pads or not (problem.layout.hidden_pad or problem.layout.intermediate_pad))
@@ -324,6 +376,7 @@ def key_args_supported(
         and not (
             problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features
         )
+        and not per_1x32_scales_ignored(problem)
     )
 
 
@@ -332,9 +385,10 @@ class _Decision:
     """`where`: the `dispatch` key; `dispatched`: its result; `fallbacks`: the
     `mxfp4_fallbacks`; `facts`: the call's `MoeProblem.call`; `derived`: its
     `executor.derive`; `cells`: the items of a legacy comm_fused row's cells, which
-    resolve in place of the key's tuned row; `plan`: what the call runs where it
-    takes no fallback, the plan and its metadata (`call_plan`), set at the first
-    run."""
+    resolve in place of the key's tuned row; `ahead`: the call runs a plan legacy
+    runs before its dispatch, resolved without the key's lookup (`_ahead_dispatch`);
+    `plan`: what the call runs where it takes no fallback, the plan and its metadata
+    (`call_plan`), set at the first run."""
 
     where: tuple
     q_dtype_a: object
@@ -343,6 +397,7 @@ class _Decision:
     facts: CallFacts
     derived: object = None
     cells: tuple = None
+    ahead: bool = False
     plan: object = field(default=None, compare=False)
 
 
@@ -394,6 +449,23 @@ def _mxmoe_block_overridden(metadata, block_size_M):
     return None
 
 
+def _mxmoe_opus_unsupported(metadata, c, block_size_M) -> str:
+    """Why the MXMOE stage 1 with an Opus stage 2 of `metadata` cannot run the
+    prepared call `c` (legacy's first MXFP4 fallback for these rows), or ""; raises
+    where legacy does."""
+    return _mxmoe_opus_call_unsupported(
+        metadata,
+        c["hidden_states"],
+        c["w1"],
+        c["w2"],
+        c["w1_scale"],
+        c["w2_scale"],
+        c["a1_scale"],
+        c["topk_ids"],
+        block_size_M=block_size_M,
+    )
+
+
 def _inline_sort_unsupported(metadata, c, block_size_M) -> str:
     """Why the inline-sort row of `metadata` cannot run the prepared call `c`
     (legacy's second MXFP4 fallback), or ""."""
@@ -435,6 +507,7 @@ class LocalDispatch:
         self.fact_fields = frozenset(
             fact for s in self.segments for cap in s.capabilities for fact in cap.facts
         )
+        self.ahead = any(s.ahead_of_dispatch for s in self.segments)
         self.peek = tuned.cached(maxsize=2048)(self._peek)
         self.resolve = tuned.cached(maxsize=2048)(self._resolve)
         self.relookup = tuned.cached(maxsize=2048)(self._relookup)
@@ -580,6 +653,12 @@ class LocalDispatch:
             return paths.DECLINED
         token = get_padded_M(preview["hidden_states"].shape[0])
         where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
+        ahead = self._ahead_dispatch(preview, where, cells)
+        if ahead is not None:
+            dispatched, facts = ahead
+            return _Decision(
+                where, q_dtype_a, dispatched, (), facts, preview.derived, cells, True
+            )
         dispatched = self.dispatch(*where, emit=False, cells=cells)
         if dispatched is None:
             self.dispatch(*where, emit=True, cells=cells)
@@ -602,7 +681,7 @@ class LocalDispatch:
         token = decision.where[-1]
         q_dtype_a = decision.q_dtype_a
         dispatched = decision.dispatched
-        if first:
+        if first and not decision.ahead:
             dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
             if dispatched is None:
                 return paths.DECLINED
@@ -665,6 +744,32 @@ class LocalDispatch:
             after_sort=after_sort,
         )
 
+    def _ahead_dispatch(self, preview, where, cells):
+        """`((resolution, problem), facts)` for a call that runs a plan legacy runs
+        before its dispatch (`Segment.ahead_of_dispatch`): resolved with its call facts
+        `facts`, before and without its key's lookup, which legacy does not reach, so
+        that it neither tunes nor logs nor declines; None for the other calls."""
+        if not self.ahead:
+            return None
+        args, kwargs_items, arch, cu_num, _ = where
+        problem = api.problem_from_key(
+            args, dict(kwargs_items), arch, cu_num, self.fhmoe
+        )
+        facts = call_facts(preview)
+        fields = {f: getattr(facts, f) for f in self.fact_fields}
+        with_facts = replace(problem, call=CallFacts(**fields))
+        if not self.takes(with_facts):
+            return None
+        plans, _ = resolver.feasible_plans(with_facts, self.segments)
+        if not any(len(s) == 1 and s[0].ahead_of_dispatch for s in plans):
+            return None
+        resolution = self.peek(with_facts, cells)
+        if resolution is None or resolution.plan is None:
+            return None
+        if not any(c.segment.ahead_of_dispatch for c in resolution.plan.segments):
+            return None
+        return (resolution, problem), facts
+
     def resolve_call(self, call, q_dtype_a=None, config_file=None, cells=None):
         """The resolution `run(call)` runs, MXFP4 fallbacks included, without running
         it, or None where `run` declines; raises where `run` raises before running.
@@ -674,9 +779,11 @@ class LocalDispatch:
         decision = self._decide(call, (q_dtype_a, config_file), _items(cells))
         if decision is paths.DECLINED:
             return None
-        dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
-        if dispatched is None:
-            return None
+        dispatched = decision.dispatched
+        if not decision.ahead:
+            dispatched = self.dispatch(*decision.where, emit=True, cells=decision.cells)
+            if dispatched is None:
+                return None
         self._check_fhmoe(dispatched[0])
         c = executor.prologue(call, quant_remap, derived=decision.derived)
         return self._apply_fallbacks(c, decision, dispatched, warn=False)[0]
@@ -703,7 +810,10 @@ class LocalDispatch:
         if c.quant_type != QuantType.per_1x32:
             return None
         metadata, block_size_M = resolution.metadata, c.block_size_M
-        reason = _mxmoe_block_overridden(metadata, block_size_M)
+        if _is_mxmoe_opus_metadata(metadata):
+            reason = _mxmoe_opus_unsupported(metadata, c, block_size_M) or None
+        else:
+            reason = _mxmoe_block_overridden(metadata, block_size_M)
         if reason is None and _is_mxfp4_inline_sort(metadata):
             reason = _inline_sort_unsupported(metadata, c, block_size_M) or None
         return reason
@@ -730,7 +840,7 @@ class LocalDispatch:
             if not fallback_kwargs["_exclude_mxmoe"]:
                 continue
             block_m = dispatched[0].metadata.block_m
-            if int(block_m) != int(c.block_size_M):
+            if c.block_size_M is not None and int(block_m) != int(c.block_size_M):
                 raise NotImplementedError(
                     f"No fallback backend supports block_size_M={c.block_size_M}; "
                     f"resolved backend requires block_m={block_m}"
@@ -749,9 +859,10 @@ class LocalDispatch:
         self, args, kwargs_items, arch, cu_num, token, block_size_M, cells=None
     ):
         """`_fused_moe_impl`'s second resolutions, in its order, as `(kwargs, warning)`
-        pairs: an MXMOE row whose block size the caller (`block_size_M`) overrides,
-        then a tuned inline-sort row this call cannot run, are discarded and the key
-        resolved again. `warning(c)` gives the line to log for the prepared call, or ""
+        pairs: an MXMOE row with an Opus stage 2 this call cannot run, or else one
+        whose block size the caller (`block_size_M`) overrides, then a tuned
+        inline-sort row this call cannot run, are discarded and the key resolved again.
+        `warning(c)` gives the line to log for the prepared call, or ""
         where the row runs after all; `run` calls it after the first lookup has logged,
         as legacy checks then.
 
@@ -765,6 +876,25 @@ class LocalDispatch:
         if first is None or first is paths.DECLINED:
             return ()
         metadata = first.metadata
+        if _is_mxmoe_opus_metadata(metadata):
+            fallback_kwargs = {**kwargs, "_exclude_mxmoe": True}
+            if (
+                self._peek_key(args, fallback_kwargs, arch, cu_num, token, cells)
+                is paths.DECLINED
+            ):
+                return None
+
+            def mxmoe_opus_warning(c):
+                reason = _mxmoe_opus_unsupported(metadata, c, block_size_M)
+                if not reason:
+                    return ""
+                return (
+                    f"[fused_moe] MXMOE pair is unsupported ({reason}); "
+                    "using default heuristics"
+                )
+
+            # The fallback cannot be an inline-sort row: those are MXMOE rows too.
+            return ((fallback_kwargs, mxmoe_opus_warning),)
         reason = _mxmoe_block_overridden(metadata, block_size_M)
         if reason is not None:
             fallback_kwargs = {**kwargs, "_exclude_mxmoe": True}
