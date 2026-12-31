@@ -1238,10 +1238,22 @@ def _top_k_per_row_prefill_sampled(
 def topk_sampled_workspace_size(numRows: int, stride0: int, k: int) -> int: ...
 
 
-@compile_ops("module_top_k_per_row_sampled")
-def topk_sampled_supports(
+@compile_ops("module_top_k_per_row_sampled", fc_name="topk_sampled_supports")
+def _topk_sampled_supports(
     numRows: int, stride0: int, k: int, device_id: int = -1
 ) -> bool: ...
+
+
+def topk_sampled_supports(
+    numRows: int, stride0: int, k: int, device_id: int = -1
+) -> bool:
+    """Whether `sampled` can serve this shape on this GPU (-1: the current one)."""
+    # Only gfx950 has these kernels. Do not load the module on other GPUs: it may
+    # have been built without their arch, and loading it would raise.
+    device = device_id if device_id >= 0 else torch.cuda.current_device()
+    if _device_arch(device) != "gfx950":
+        return False
+    return _topk_sampled_supports(numRows, stride0, k, device_id)
 
 
 @functools.lru_cache(maxsize=1024)

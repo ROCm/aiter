@@ -7,6 +7,7 @@ import json
 import pytest
 
 from aiter.jit import core
+from aiter.ops import topk
 
 
 @pytest.fixture
@@ -99,3 +100,15 @@ def test_failure_in_another_process_is_reported(monkeypatch, jit, name):
 
     with pytest.raises(RuntimeError, match=f"{name} failed in another process"):
         core._jit_build_module(name)
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx1250", "gfx950"])
+def test_sampled_topk_query_does_not_load_an_unsupported_module(monkeypatch, arch):
+    loads = []
+    monkeypatch.setattr(topk, "_device_arch", lambda device: arch)
+    monkeypatch.setattr(
+        topk, "_topk_sampled_supports", lambda *args: loads.append(args) or True
+    )
+
+    assert topk.topk_sampled_supports(2, 65536, 512, 0) == (arch == "gfx950")
+    assert len(loads) == (arch == "gfx950")

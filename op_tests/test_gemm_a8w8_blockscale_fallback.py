@@ -18,8 +18,9 @@ N, K = 2560, 1280
 CK_CONFIG = {"libtype": "ck", "splitK": 0, "kernelName": "tuned_kernel"}
 SPLIT_K_CONFIG = {"libtype": "ck", "splitK": 2, "kernelName": "tuned_kernel"}
 MIN_M_BY_GFX = gemm_mod._BLOCKSCALE_TRITON_FALLBACK_MIN_M
+GFX1250 = ("gfx1250", "gfx1250-strict")
 NO_THRESHOLD_GFX = sorted(
-    gemm_mod._BLOCKSCALE_HIP_PREBUILT_ARCHES - MIN_M_BY_GFX.keys()
+    gemm_mod._BLOCKSCALE_HIP_PREBUILT_ARCHES - MIN_M_BY_GFX.keys() - set(GFX1250)
 )
 
 MIN_M = MIN_M_BY_GFX.get(gemm_mod.get_gfx() if torch.cuda.is_available() else None)
@@ -101,6 +102,13 @@ def test_gemm_a8w8_blockscale_drops_split_k_for_fp16(
 @pytest.mark.parametrize("gfx", NO_THRESHOLD_GFX)
 def test_gemm_a8w8_blockscale_uses_ck_on_arch_without_threshold(monkeypatch, gfx):
     assert dispatch(monkeypatch, 65536, gfx=gfx) == "ck"
+
+
+@pytest.mark.parametrize("gfx", GFX1250)
+@pytest.mark.parametrize("m", [1, 65536])
+def test_gemm_a8w8_blockscale_uses_triton_on_gfx1250(monkeypatch, m, gfx):
+    # CK is not supported on gfx1250.
+    assert dispatch(monkeypatch, m, gfx=gfx) == "triton"
 
 
 @needs_threshold
