@@ -198,7 +198,11 @@ def test_public_capability_keeps_strided_page_tables_on_triton(dispatcher, layou
 
 def test_public_capability_reports_missing_backend(dispatcher, monkeypatch):
     monkeypatch.setattr(dispatcher, "_HAS_FLYDSL", False)
-    assert not dispatcher.qsa_paged_mqa_logits_supports_flydsl(*_geometry())
+    q, cache, table, ratio = _geometry()
+    assert not dispatcher.qsa_paged_mqa_logits_supports_flydsl(q, cache, table, ratio)
+    assert not dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio).supports(
+        q, table
+    )
 
 
 def test_public_capability_is_not_the_large_prefill_policy(dispatcher):
@@ -206,33 +210,66 @@ def test_public_capability_is_not_the_large_prefill_policy(dispatcher):
     assert dispatcher.qsa_paged_mqa_logits_supports_flydsl(q[:1], cache, table, ratio)
 
 
-def test_public_dispatch_preserves_backend_buffer_validation(dispatcher):
-    """Meta tensors enter the real wrapper and backend validation without
-    allocating a multi-GiB output or executing a GPU kernel."""
+def test_public_dispatch_falls_back_to_triton_past_buffer_limit(
+    dispatcher, monkeypatch
+):
+    """Over-2-GiB logits or cache fall through to Triton instead of raising."""
+    triton_calls = []
+
+    def fake_triton(*args, **kwargs):
+        triton_calls.append((args, kwargs))
+        return "triton-logits", "triton-visible"
+
+    monkeypatch.setattr(dispatcher, "_triton_qsa_paged_mqa_logits", fake_triton)
+    monkeypatch.setattr(dispatcher, "qsa_paged_mqa_logits_flydsl", _unexpected_kernel)
+
     q, cache, _, ratio = _geometry()
     columns = (2**31 - 1) // (ROWS * 4) + 1
     table = torch.empty(
         1, -(-columns // cache.shape[1]), dtype=torch.int32, device="meta"
     )
-    with pytest.raises(ValueError, match="logits exceed"):
-        dispatcher.qsa_paged_mqa_logits(
-            q.to("meta"),
-            cache.to("meta"),
-            table,
-            torch.empty(ROWS, dtype=torch.int32, device="meta"),
-            torch.empty(ROWS, dtype=torch.int32, device="meta"),
-            torch.empty(1, dtype=torch.int32, device="meta"),
-            compress_ratio=ratio,
-            max_columns=columns,
-            allow_flydsl=True,
-        )
+    out = dispatcher.qsa_paged_mqa_logits(
+        q.to("meta"),
+        cache.to("meta"),
+        table,
+        torch.empty(ROWS, dtype=torch.int32, device="meta"),
+        torch.empty(ROWS, dtype=torch.int32, device="meta"),
+        torch.empty(1, dtype=torch.int32, device="meta"),
+        compress_ratio=ratio,
+        max_columns=columns,
+        allow_flydsl=True,
+    )
+    assert out == ("triton-logits", "triton-visible")
+    assert len(triton_calls) == 1
+
+    huge_cache = torch.empty(524288, 16, 1, 128, dtype=q.dtype, device="meta")
+    small_table = torch.empty(1, 4, dtype=torch.int32, device="meta")
+    out = dispatcher.qsa_paged_mqa_logits(
+        q.to("meta"),
+        huge_cache,
+        small_table,
+        torch.empty(ROWS, dtype=torch.int32, device="meta"),
+        torch.empty(ROWS, dtype=torch.int32, device="meta"),
+        torch.empty(1, dtype=torch.int32, device="meta"),
+        compress_ratio=ratio,
+        allow_flydsl=True,
+    )
+    assert out == ("triton-logits", "triton-visible")
+    assert len(triton_calls) == 2
 
 
 @pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
 def test_public_capability_includes_simulated_gpu(dispatcher, monkeypatch, arch):
     monkeypatch.setattr(dispatcher, "get_gfx_runtime", lambda: arch)
-    assert dispatcher.qsa_paged_mqa_logits_supports_flydsl(*_geometry()) is (
-        arch != "gfx1250"
+    q, cache, table, ratio = _geometry()
+    expected = arch != "gfx1250"
+    assert (
+        dispatcher.qsa_paged_mqa_logits_supports_flydsl(q, cache, table, ratio)
+        is expected
+    )
+    assert (
+        dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio).supports(q, table)
+        is expected
     )
 
 
@@ -264,13 +301,14 @@ def test_binding_does_not_retain_query(dispatcher):
     assert scorer.cache is cache
 
 
-def test_binding_preserves_cache_byte_limit(dispatcher):
+def test_binding_refuses_past_buffer_limits(dispatcher, monkeypatch):
+    monkeypatch.setattr(dispatcher, "_flydsl_launch", _unexpected_kernel)
     q = torch.empty(257, 4, 128, dtype=torch.bfloat16, device="meta")
     cache = torch.empty(524288, 16, 1, 128, dtype=q.dtype, device="meta")
     table = torch.empty(1, 4, dtype=torch.int32, device="meta")
     scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, 4)
     rows = torch.empty(257, dtype=torch.int32, device="meta")
-    with pytest.raises(ValueError, match="compressed_k_cache exceeds"):
+    assert (
         scorer(
             q,
             table,
@@ -278,10 +316,30 @@ def test_binding_preserves_cache_byte_limit(dispatcher):
             rows,
             rows[:1],
             7.0,
-            torch.empty(257, 16, device="meta"),
+            torch.empty(257, 16, dtype=torch.float32, device="meta"),
             rows,
             rows,
         )
+        is False
+    )
+    small_cache = torch.empty(8, 16, 1, 128, dtype=q.dtype, device="meta")
+    scorer_small = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, small_cache, 4)
+    columns = (2**31 - 1) // (257 * 4) + 1
+    wide_table = torch.empty(1, -(-columns // 16), dtype=torch.int32, device="meta")
+    assert (
+        scorer_small(
+            q,
+            wide_table,
+            rows,
+            rows,
+            rows[:1],
+            7.0,
+            torch.empty(257, columns, dtype=torch.float32, device="meta"),
+            rows,
+            rows,
+        )
+        is False
+    )
 
 
 def test_releasing_binding_releases_old_cache(dispatcher):
@@ -393,3 +451,104 @@ def test_binding_refuses_empty_outputs_without_touching_metadata(
     )
     assert torch.equal(visible, torch.full_like(visible, -7))
     assert torch.equal(starts, torch.full_like(starts, -11))
+
+
+def test_stacked_decode_stays_on_triton_even_when_allow_flydsl_true(
+    dispatcher, monkeypatch
+):
+    triton_calls = []
+
+    def fake_triton(*args, **kwargs):
+        triton_calls.append(kwargs)
+        return "triton-logits", "triton-visible"
+
+    monkeypatch.setattr(dispatcher, "_triton_qsa_paged_mqa_logits", fake_triton)
+    monkeypatch.setattr(dispatcher, "qsa_paged_mqa_logits_flydsl", _unexpected_kernel)
+
+    q, cache, table, ratio = _geometry()
+    rows = torch.zeros(ROWS, dtype=torch.int32)
+    contexts = torch.zeros(table.shape[0], dtype=torch.int32)
+    out = dispatcher.qsa_paged_mqa_logits(
+        q,
+        cache,
+        table,
+        rows,
+        rows,
+        contexts,
+        compress_ratio=ratio,
+        allow_flydsl=True,
+        stacked_decode=True,
+    )
+    assert out == ("triton-logits", "triton-visible")
+    assert len(triton_calls) == 1 and triton_calls[0]["stacked_decode"] is True
+
+
+def test_binding_refuses_mismatched_devices_and_non_integer_table(dispatcher):
+    q, cache, table, ratio = _geometry()
+    # Cache on another device than Q.
+    bad_cache_scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(
+        q, cache.to("meta"), ratio
+    )
+    assert not bad_cache_scorer.supports(q, table)
+    # Page table on another device or non-integer dtype.
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    assert not scorer.supports(q, table.to("meta"))
+    assert not scorer.supports(q, table.float())
+
+
+def test_binding_refuses_invalid_output_buffers(dispatcher, monkeypatch):
+    monkeypatch.setattr(dispatcher, "_flydsl_launch", _unexpected_kernel)
+    q, cache, table, ratio = _geometry()
+    scorer = dispatcher.bind_qsa_paged_mqa_logits_flydsl(q, cache, ratio)
+    rows = torch.zeros(ROWS, dtype=torch.int32)
+    contexts = torch.zeros(table.shape[0], dtype=torch.int32)
+    # Strided logits slice (e.g., workspace[:, :columns]) must be refused.
+    strided_logits = torch.zeros(ROWS, 32, dtype=torch.float32)[:, :16]
+    assert not strided_logits.is_contiguous()
+    assert (
+        scorer(q, table, rows, rows, contexts, 7.0, strided_logits, rows, rows) is False
+    )
+    # Wrong row count or dtype on logits.
+    assert (
+        scorer(
+            q,
+            table,
+            rows,
+            rows,
+            contexts,
+            7.0,
+            torch.zeros(ROWS + 1, 16, dtype=torch.float32),
+            rows,
+            rows,
+        )
+        is False
+    )
+    assert (
+        scorer(
+            q,
+            table,
+            rows,
+            rows,
+            contexts,
+            7.0,
+            torch.zeros(ROWS, 16, dtype=torch.bfloat16),
+            rows,
+            rows,
+        )
+        is False
+    )
+    # Strided / wrong-length visible_groups or row_starts.
+    valid_logits = torch.zeros(ROWS, 16, dtype=torch.float32)
+    strided_vec = torch.zeros(ROWS * 2, dtype=torch.int32)[::2]
+    assert (
+        scorer(q, table, rows, rows, contexts, 7.0, valid_logits, strided_vec, rows)
+        is False
+    )
+    assert (
+        scorer(q, table, rows, rows, contexts, 7.0, valid_logits, rows, strided_vec)
+        is False
+    )
+    assert (
+        scorer(q, table, rows, rows, contexts, 7.0, valid_logits, rows[:-1], rows)
+        is False
+    )

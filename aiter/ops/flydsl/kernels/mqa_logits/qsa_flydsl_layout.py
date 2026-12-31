@@ -36,6 +36,7 @@ HDIMS = 128
 KV_CACHE_BLOCK_SIZE = 64
 COMPRESS_RATIO = 4
 PAGE_SIZE = KV_CACHE_BLOCK_SIZE // COMPRESS_RATIO
+SUPPORTED_GFX = ("gfx942", "gfx950")
 
 
 @flyc.kernel(known_block_size=(BLOCK_SIZE, 1, 1))
@@ -500,12 +501,13 @@ def supports(
     page_table: torch.Tensor,
     compress_ratio: int,
 ) -> bool:
-    """Whether this kernel scores that call: the geometry it hard-codes.
+    """Whether this kernel's fixed tensor geometry accepts the call.
 
-    A caller that dispatches between scorers asks this rather than restating
-    `Q_HEADS` / `HDIMS` / `COMPRESS_RATIO` / `PAGE_SIZE`. The buffer-size
-    limits are not part of it: they depend on `columns`, which the caller
-    sizes, and stay in `_check_supported` where the kernel refuses the call.
+    Checks geometry only (``Q_HEADS``, ``HDIMS``, ``COMPRESS_RATIO``,
+    ``PAGE_SIZE``, BF16 dtypes, contiguous Q, non-empty ``page_table``); it
+    does not check the live GPU architecture, page-table strides, or 2 GiB
+    buffer-addressing limits. Callers dispatching between scorers must use
+    ``aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl``.
     """
     return (
         page_table.shape[0] > 0
@@ -527,6 +529,13 @@ def _check_supported(
     if page_table.shape[0] == 0:
         raise ValueError("page_table must have at least one request")
     _check_buffers(compressed_k_cache, q.shape[0], columns)
+
+
+def _buffers_fit(compressed_k_cache: torch.Tensor, rows: int, columns: int) -> bool:
+    return (
+        rows * columns * 4 <= _MAX_BYTES
+        and compressed_k_cache.numel() * 2 <= _MAX_BYTES
+    )
 
 
 def _check_buffers(compressed_k_cache: torch.Tensor, rows: int, columns: int) -> None:

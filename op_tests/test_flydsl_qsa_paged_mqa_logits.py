@@ -41,13 +41,12 @@ from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
     HDIMS,
     PAGE_SIZE,
     Q_HEADS,
+    SUPPORTED_GFX,
     qsa_paged_mqa_logits_flydsl,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
-
-SUPPORTED_GFX = ["gfx942", "gfx950"]
 
 # name -> (requests as (cached_tokens, new_tokens), padded rows, extra columns,
 #          int64 metadata). Padded rows carry request id -1 and must see nothing.

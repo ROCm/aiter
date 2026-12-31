@@ -29,7 +29,10 @@ from aiter.ops.triton.attention.qsa import (
 
 try:
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
-        _check_buffers as _flydsl_check_buffers,
+        SUPPORTED_GFX as _FLYDSL_SUPPORTED_GFX,
+    )
+    from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
+        _buffers_fit as _flydsl_buffers_fit,
     )
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
         _launch as _flydsl_launch,
@@ -80,7 +83,7 @@ def qsa_paged_mqa_logits_supports_flydsl(
         q.dtype == torch.bfloat16
         and compressed_k_cache.dtype == torch.bfloat16
         and _HAS_FLYDSL
-        and get_gfx_runtime() in ("gfx942", "gfx950")
+        and get_gfx_runtime() in _FLYDSL_SUPPORTED_GFX
         and page_table.ndim == 2
         and page_table.stride(1) == 1
         and _flydsl_supports(q, compressed_k_cache, page_table, compress_ratio)
@@ -92,14 +95,14 @@ class QsaPagedMqaLogitsFlydsl:
 
     Construct with ``bind_qsa_paged_mqa_logits_flydsl``. Rebind whenever the Q
     dtype/head geometry/device, cache tensor or compression ratio changes.
-    Calls check the live Q/table ABI and return False without launching if it
-    is not served. Output/index buffers follow the backend's caller contract:
-    contiguous FP32 logits [rows, columns], int32 output vectors [rows], and
-    integer input vectors of the matching row/request lengths on Q's device.
-    Columns must fit the page table. Only visible logits are defined. Q itself
-    is never retained. Buffer byte limits remain checked before each launch.
-    Empty logits return False without changing visibility or row-start metadata;
-    the caller's fallback owns those outputs.
+    Calls check the live Q/table/output ABI and 2 GiB buffer-addressing limits,
+    returning False without launching if any constraint is not met: contiguous
+    FP32 logits [rows, columns] with columns > 0, contiguous int32
+    ``visible_groups`` [rows] (and ``row_starts`` [rows] if provided) on Q's
+    device. Columns must fit the page table. Only visible logits are defined.
+    Q itself is never retained. Empty logits or outputs/caches exceeding the
+    2 GiB addressing limits return False without changing visibility or
+    row-start metadata; the caller's fallback owns those outputs.
     """
 
     def __init__(self, q, cache, ratio):
@@ -112,7 +115,7 @@ class QsaPagedMqaLogitsFlydsl:
             and cache.dtype == torch.bfloat16
             and q.device == cache.device
             and _HAS_FLYDSL
-            and get_gfx_runtime() in ("gfx942", "gfx950")
+            and get_gfx_runtime() in _FLYDSL_SUPPORTED_GFX
             and _flydsl_geometry_problem(q, cache, ratio) is None
         )
         if not self.available:
@@ -180,12 +183,37 @@ class QsaPagedMqaLogitsFlydsl:
         visible_groups,
         row_starts,
     ) -> bool:
-        """Enforce backend byte limits and launch with caller-validated buffers."""
-        columns = logits.shape[1]
-        if columns == 0:
-            return False
+        """Validate output buffers and backend byte limits, then launch."""
         rows = q.shape[0]
-        _flydsl_check_buffers(self.cache, rows, columns)
+        if (
+            logits is None
+            or visible_groups is None
+            or logits.ndim != 2
+            or logits.dtype != torch.float32
+            or logits.device != self.device
+            or logits.shape[0] != rows
+            or logits.shape[1] <= 0
+            or not logits.is_contiguous()
+            or visible_groups.ndim != 1
+            or visible_groups.dtype != torch.int32
+            or visible_groups.device != self.device
+            or visible_groups.shape[0] != rows
+            or not visible_groups.is_contiguous()
+            or (
+                row_starts is not None
+                and (
+                    row_starts.ndim != 1
+                    or row_starts.dtype != torch.int32
+                    or row_starts.device != self.device
+                    or row_starts.shape[0] != rows
+                    or not row_starts.is_contiguous()
+                )
+            )
+        ):
+            return False
+        columns = logits.shape[1]
+        if not _flydsl_buffers_fit(self.cache, rows, columns):
+            return False
         if q.device.type != "cuda":
             raise ValueError("FlyDSL scorer launch requires CUDA Q")
         _flydsl_launch(
@@ -256,28 +284,29 @@ def qsa_paged_mqa_logits(
         )
         and page_table.shape[1] > 0
     ):
-        divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
         columns = page_table.shape[1] * compressed_k_cache.shape[1]
         if max_columns is not None:
             columns = max(1, min(columns, int(max_columns)))
-        logits = torch.empty(
-            (q.shape[0], columns), dtype=torch.float32, device=q.device
-        )
-        visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
-        qsa_paged_mqa_logits_flydsl(
-            q,
-            compressed_k_cache,
-            page_table,
-            token_to_request,
-            query_positions,
-            context_lens,
-            compress_ratio,
-            float(divisor),
-            logits,
-            visible_groups,
-            row_starts,
-        )
-        return logits, visible_groups
+        if _flydsl_buffers_fit(compressed_k_cache, q.shape[0], columns):
+            divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
+            logits = torch.empty(
+                (q.shape[0], columns), dtype=torch.float32, device=q.device
+            )
+            visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
+            qsa_paged_mqa_logits_flydsl(
+                q,
+                compressed_k_cache,
+                page_table,
+                token_to_request,
+                query_positions,
+                context_lens,
+                compress_ratio,
+                float(divisor),
+                logits,
+                visible_groups,
+                row_starts,
+            )
+            return logits, visible_groups
     return _triton_qsa_paged_mqa_logits(
         q,
         compressed_k_cache,
