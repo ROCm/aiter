@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       flydsl_source:
-        description: "Temporary #10484 experiment. Enter cold or the successful cold run ID."
+        description: "Temporary #10484 experiment. Enter cold or 52910290798 (pinned full suite)."
         type: string
         default: ''
   schedule:
@@ -1071,8 +1071,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./.github/scripts/aiter_flydsl_cache.sh find-run
 
+      # Temporary replay of #10422 against the same base as this experiment.
+      - name: Check out pinned selector for the experiment
+        if: env.FLYDSL_EXPERIMENT != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 6308a2149c96b733ff85c8fc7f321f6ff2c42fe0
+          path: selector-pr
+          fetch-depth: 2
+          sparse-checkout: |
+            .github/aiter-test-selection
+            .github/scripts
+
       - name: Split Aiter Tests (8 shards)
-        run: ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
+        run: |
+          if [[ -n "$FLYDSL_EXPERIMENT" ]]; then
+            ./.github/scripts/aiter_flydsl_cache.sh select
+          else
+            ./.github/scripts/split_tests.sh --shards 8 --test-type aiter
+          fi
 
       - name: Build standard test matrix
         id: standard_matrix
@@ -1629,7 +1647,8 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ env.FLYDSL_RUN }}
-          name: ${{ env.FLYDSL_SNAPSHOT }}
+          pattern: flydsl-v1-${{ matrix.label }}-*
+          merge-multiple: false
           path: ${{ runner.temp }}/flydsl-input
 
       - name: Restore FlyDSL snapshot
@@ -1637,14 +1656,14 @@ jobs:
         continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 2
         run: |
-          docker exec -i -w /workspace aiter_test ./.github/scripts/aiter_flydsl_cache.sh restore \
-            < "$RUNNER_TEMP/flydsl-input/cache.tar"
+          docker cp "$RUNNER_TEMP/flydsl-input" aiter_test:/tmp/flydsl-input
+          docker exec -w /workspace -e FLYDSL_SNAPSHOT aiter_test ./.github/scripts/aiter_flydsl_cache.sh restore
 
       - name: Tests
         timeout-minutes: 120
         env:
           CI_AITER_TEST_ITERS: ${{ (github.event_name == 'pull_request' || github.event_name == 'push' || env.FLYDSL_EXPERIMENT != '') && '10' || '' }}
-          AITER_GEMM_A8W8_SAMPLE_FP8: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+          AITER_GEMM_A8W8_SAMPLE_FP8: ${{ (github.event_name == 'pull_request' || env.FLYDSL_EXPERIMENT != '') && '1' || '0' }}
           AITER_MOE_2STAGE_FULL_MATRIX: >-
             ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && env.FLYDSL_EXPERIMENT == ''))
               && matrix.label == 'MI35X'
@@ -1654,6 +1673,9 @@ jobs:
           iteration_env=()
           if [[ -n "$CI_AITER_TEST_ITERS" ]]; then
               iteration_env=(-e CI_AITER_TEST_ITERS)
+              if [[ -n "$FLYDSL_EXPERIMENT" ]]; then
+                iteration_env+=(-e GITHUB_ACTIONS=true)
+              fi
           fi
           docker exec \
           -w /workspace \
@@ -1676,8 +1698,7 @@ jobs:
       - name: Pack FlyDSL snapshot
         id: flydsl_pack
         if: >-
-          (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
-          env.FLYDSL_EXPERIMENT == 'cold'
+          github.event_name == 'schedule' && github.ref == 'refs/heads/main'
         continue-on-error: ${{ env.FLYDSL_EXPERIMENT == '' }}
         timeout-minutes: 2
         run: |
