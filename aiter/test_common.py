@@ -248,7 +248,8 @@ def perftest(
             num = num_rotate_args
             cold = num < 1
             pristine = None
-            gpu_id = torch.cuda.current_device()
+            # Ask for the device only if it is used: the call may need no GPU.
+            gpu_id = torch.cuda.current_device() if cold or needTrace else None
             if cold:
                 warn_if_unrotatable(func, args, kwargs)
                 passed = _device_tensor_bytes(args, kwargs, gpu_id) + 1
@@ -329,18 +330,13 @@ def perftest(
             avg = get_trace_perf(prof, iters, warm_iter=profile_warmup, calls=calls)
 
             if testGraph:
-                inspect_graph = torch.version.hip and hasattr(
-                    torch.cuda.CUDAGraph, "raw_cuda_graph"
-                )
-                graph = (
-                    torch.cuda.CUDAGraph(keep_graph=True)
-                    if inspect_graph
-                    else torch.cuda.CUDAGraph()
-                )
+                graph = torch.cuda.CUDAGraph()
+                ends = []
                 with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                    data = run_iters_rotate(iters, func, rotate_args)
-                if inspect_graph:
-                    graph.instantiate()
+                    data = run_iters_rotate(
+                        iters, func, rotate_args, ends, _captured_nodes
+                    )
+                    recorded = _captured_nodes(recorded=True)
                 if cold:
                     _flush_before_timing(func, gpu_id)
                 with tpf.profile(
@@ -355,14 +351,8 @@ def perftest(
                     # the other records.
                     torch.cuda.synchronize()
                     time.sleep(0.02)
-                avg = get_trace_perf(
-                    prof,
-                    iters,
-                    warm_iter=profile_warmup,
-                    graph_records=(
-                        _graph_records(graph, prof) if inspect_graph else None
-                    ),
-                )
+                calls = _replayed_calls(prof, ends, recorded)
+                avg = get_trace_perf(prof, iters, warm_iter=profile_warmup, calls=calls)
                 logger.info(f"avg: {avg} us/iter with hipgraph")
 
             if os.environ.get("AITER_SMI_MONITOR", "0") == "1":
@@ -703,16 +693,17 @@ def input_copies(
     return copies
 
 
-def run_iters_rotate(num_iters, func, rotate_args, boundaries=None):
+def run_iters_rotate(num_iters, func, rotate_args, marks=None, mark=time.time_ns):
+    """Run the calls; `marks` gets one `mark()` before the first and after every call."""
     data = None
     num_rotate_args = len(rotate_args)
-    if boundaries is not None:
-        boundaries.append(time.time_ns())
+    if marks is not None:
+        marks.append(mark())
     for i in range(num_iters):
         args, kwargs = rotate_args[i % num_rotate_args]
         data = func(*args, **kwargs)
-        if boundaries is not None:
-            boundaries.append(time.time_ns())
+        if marks is not None:
+            marks.append(mark())
 
     return data
 
@@ -737,16 +728,15 @@ def run_perftest(
     Host launch timestamps are only used to identify call boundaries.
 
     Graph timing runs warmup, eager calls, capture and replay on one non-default
-    stream. It reuses the caller's stream when possible. The captured calls must all
-    launch the same kernels. Event timing returns before graph capture and always
-    uses the caller's stream.
+    stream. It reuses the caller's stream when possible. Event timing returns before
+    graph capture and always uses the caller's stream.
 
     Pass `working_set_bytes` when one call reads much less than it is passed, so the
     copies are sized by what it reads; it is ignored when `num_rotate_args` is set.
 
     A trace that cannot be split into complete calls is measured again, up to three
-    times. This is off in a distributed run, because the other ranks would not repeat
-    a collective.
+    times. The calls so far may have changed the inputs; they are not restored. This
+    is off in a distributed run, because the other ranks would not repeat a collective.
     """
 
     @perftest(
@@ -811,8 +801,8 @@ class IncompleteTraceError(ValueError):
 @cache
 def _warn_split_by_name():
     logger.warning(
-        "perftest: a trace has no usable launch IDs and no known number of GPU records, "
-        "so its calls are found by kernel names alone. This can miss lost GPU records."
+        "perftest: neither launch IDs nor graph nodes tell the calls of a trace apart, "
+        "so they are found by kernel names alone. This can miss lost GPU records."
     )
 
 
@@ -835,8 +825,11 @@ def _profiled_calls(prof, boundaries):
             if event.id in rows:
                 return None
             rows[event.id] = row
-        elif event.name.startswith(("hip", "cu")) and any(
-            api in event.name for api in ("Launch", "Memcpy", "Memset")
+        elif (
+            event.name.startswith(("hip", "cu"))
+            and any(api in event.name for api in ("Launch", "Memcpy", "Memset"))
+            # A host function never has a GPU record.
+            and "LaunchHostFunc" not in event.name
         ):
             i = bisect_right(ends, event.time_range.start) - 1
             if 0 <= i < len(calls):
@@ -855,45 +848,76 @@ def _profiled_calls(prof, boundaries):
     ]
 
 
-def _graph_records(graph, prof):
-    """Count the GPU records of a complete replay, independently of eager dispatch."""
+def _captured_nodes(recorded=False):
+    """Count the nodes that the current stream has captured, or None if HIP cannot tell.
+
+    ``recorded`` counts only kernels, copies and memsets. Each of them has a GPU record in
+    a complete trace of a replay. Other nodes, such as host functions, may have none.
+    """
     from aiter.jit.utils.hip_runtime import load_hip_runtime
 
+    if not torch.version.hip:
+        return None
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    status, graph, count = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_size_t()
     try:
         hip = load_hip_runtime()
-        get_nodes = hip.hipGraphGetNodes
-        node_type = hip.hipGraphNodeGetType
+        if (
+            hip.hipStreamGetCaptureInfo_v2(
+                stream, ctypes.byref(status), None, ctypes.byref(graph), None, None
+            )
+            # A call without a graph would leave an error for the next kernel launch.
+            or not graph
+            or hip.hipGraphGetNodes(graph, None, ctypes.byref(count))
+        ):
+            return None
+        if not recorded:
+            return count.value
+        nodes, kind, total = (ctypes.c_void_p * count.value)(), ctypes.c_int(), 0
+        if hip.hipGraphGetNodes(graph, nodes, ctypes.byref(count)):
+            return None
+        for node in nodes:
+            if hip.hipGraphNodeGetType(ctypes.c_void_p(node), ctypes.byref(kind)):
+                return None
+            # hipGraphNodeTypeKernel, hipGraphNodeTypeMemcpy, hipGraphNodeTypeMemset
+            total += kind.value in (0, 1, 2)
+        return total
     except (OSError, AttributeError):
         return None
-    handle = ctypes.c_void_p(graph.raw_cuda_graph())
-    count = ctypes.c_size_t()
-    if get_nodes(handle, None, ctypes.byref(count)):
-        return None
-    # Complete traces need only one count query. Inspect individual nodes
-    # only for short traces: event and wait nodes may have no GPU record.
-    recorded = sum(
-        e.device_type == torch.autograd.DeviceType.CUDA for e in prof.events()
-    )
-    if recorded >= count.value:
-        return count.value if recorded == count.value else None
-    nodes = (ctypes.c_void_p * count.value)()
-    if get_nodes(handle, nodes, ctypes.byref(count)):
-        return None
-    kind = ctypes.c_int()
-    for node in nodes:
-        if node_type(ctypes.c_void_p(node), ctypes.byref(kind)) or kind.value != 0:
-            return None  # hipGraphNodeTypeKernel == 0
-    return count.value
 
 
-def _gpu_call_layout(names, num_iters, graph_records=None):
+def _replayed_calls(prof, ends, recorded):
+    """Map each captured call to its GPU event rows in the trace of one replay.
+
+    ``ends`` has the node count of the graph before the first and after every captured
+    call. A replay runs the nodes of a stream in this order, so kernel names are not
+    needed. Calls that use more than one stream can overlap. Then a record can be
+    counted for the wrong call.
+    """
+    gpu = [
+        (row, event.id)
+        for row, event in enumerate(prof.events())
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    if not gpu or None in ends or recorded is None:
+        return None
+    # All records of a replay have its launch ID. Before the replay, PyTorch can launch
+    # kernels of its own, for example to set the seed of a random number generator.
+    rows = [row for row, launch in gpu if launch == gpu[-1][1]]
+    if len(rows) < recorded:
+        raise IncompleteTraceError(
+            f"Incomplete GPU graph replay: {len(rows)} GPU events for {recorded} nodes"
+        )
+    if any(a == b for a, b in pairwise(ends)):
+        raise IncompleteTraceError("A captured call has no GPU work")
+    if len(rows) != ends[-1]:
+        return None
+    return [rows[a:b] for a, b in pairwise(ends)]
+
+
+def _gpu_call_layout(names, num_iters):
     """Return setup length and call width for a flat trace without launch IDs."""
     n = len(names)
-    # The count shows that records are lost, not where. A periodic trace can
-    # still start or end inside a call.
-    if graph_records is not None and n != graph_records:
-        raise ValueError("Incomplete GPU graph replay")
-
     width, extra = divmod(n, num_iters)
     if width and names[extra + width :] == names[extra:-width]:
         # An exact run may follow one-time setup, including a fill that
@@ -915,22 +939,17 @@ def _gpu_call_layout(names, num_iters, graph_records=None):
         if tail:
             raise ValueError("Ambiguous GPU iteration boundaries")
         return start, width
-    # Check even divisible traces: setup can cancel a truncated tail. A complete
-    # replay has no such tail: there, a longer period spans calls that differ.
-    if graph_records is None:
-        for step in range(width + 1, len(body) // 2 + 1):
-            if body[step] == body[0] and body[step:] == body[:-step]:
-                return start, step
+    # Check even divisible traces: setup can cancel a truncated tail.
+    for step in range(width + 1, len(body) // 2 + 1):
+        if body[step] == body[0] and body[step:] == body[:-step]:
+            return start, step
     raise ValueError("Inconsistent GPU event sequence across iterations")
 
 
-def _gpu_call_rows(device_df, num_iters, calls, graph_records):
+def _gpu_call_rows(device_df, num_iters, calls):
     if calls is None:
-        if graph_records is None:
-            _warn_split_by_name()
-        start, width = _gpu_call_layout(
-            device_df["name"].tolist(), num_iters, graph_records
-        )
+        _warn_split_by_name()
+        start, width = _gpu_call_layout(device_df["name"].tolist(), num_iters)
         indices = device_df.index[start:].tolist()
         return [
             indices[i : i + width] for i in range(0, len(indices) - width + 1, width)
@@ -949,14 +968,14 @@ def _gpu_call_rows(device_df, num_iters, calls, graph_records):
     return calls
 
 
-def post_process_data(df, num_iters, warm_iter=1, *, calls=None, graph_records=None):
+def post_process_data(df, num_iters, warm_iter=1, *, calls=None):
     """Drop warmup and IQR outliers by complete calls, preserving GPU row IDs."""
     device_df = df[df["device_type"].astype(str).str.contains("DeviceType.CUDA")]
     if device_df.empty:
         return [], 0
 
     try:
-        groups = _gpu_call_rows(device_df, num_iters, calls, graph_records)
+        groups = _gpu_call_rows(device_df, num_iters, calls)
     except ValueError as exc:
         total = device_df["self_device_time_total"].sum()
         raise IncompleteTraceError(
@@ -991,7 +1010,7 @@ def post_process_data(df, num_iters, warm_iter=1, *, calls=None, graph_records=N
     return dropped, num_iters - len(totals)
 
 
-def get_trace_perf(prof, num_iters, warm_iter=1, *, calls=None, graph_records=None):
+def get_trace_perf(prof, num_iters, warm_iter=1, *, calls=None):
     assert num_iters > 1
     num_iters -= warm_iter
     df = []
@@ -1008,7 +1027,7 @@ def get_trace_perf(prof, num_iters, warm_iter=1, *, calls=None, graph_records=No
     ###remove abnormal data
     dropped_num = warm_iter
     dropped_indexs, dropped_num = post_process_data(
-        df, num_iters + warm_iter, warm_iter, calls=calls, graph_records=graph_records
+        df, num_iters + warm_iter, warm_iter, calls=calls
     )
     df = df.drop(dropped_indexs)
     iter_init = 0  # warm_iter dropped
