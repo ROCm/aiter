@@ -20,9 +20,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
     _attn_fwd as _gluon_attn_fwd,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
-    _attn_fwd_m16 as _gluon_attn_fwd_m16,
-)
-from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
     _get_config as _get_gluon_config,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
@@ -432,8 +429,7 @@ def _gluon_flash_attn_forward(
             f"(got q={q.dtype}, k={k.dtype}, v={v.dtype})"
         )
 
-    # The 16x16 kernel does not return scores, and its fp16 path divides by the scale.
-    kernel = _gluon_attn_fwd
+    # 16x16 MFMAs do not return scores, and their fp16 path divides by the scale.
     if (
         config is None
         and not return_softmax
@@ -452,8 +448,6 @@ def _gluon_flash_attn_forward(
             num_q_heads=q.shape[-2],
             num_cus=get_num_sms(),
         )
-        if config is not None:
-            kernel = _gluon_attn_fwd_m16
     if config is None:
         config = _get_gluon_config(
             is_fp8=IS_FP8,
@@ -640,7 +634,7 @@ def _gluon_flash_attn_forward(
         and bool(config.get("LAZY_RESCALE_THRESHOLD"))
         and seqlen_k_max >= _GLUON_MIN_PIPE_BLOCKS.value * BLOCK_N + BLOCK_M
     )
-    kernel[grid](
+    _gluon_attn_fwd[grid](
         q,
         k,
         v,

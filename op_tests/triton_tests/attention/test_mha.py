@@ -3,7 +3,6 @@
 
 
 import math
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -485,38 +484,6 @@ def test_mha_gluon_lazy_rescale_threshold(
     tol = {"bf16": 1e-2, "fp16": 2e-3, "fp8": 3e-2}[DTYPE]
     torch.testing.assert_close(gluon_out.float(), torch_out, atol=tol, rtol=tol)
     torch.testing.assert_close(gluon_lse, torch_lse, atol=1e-3, rtol=1e-4)
-
-
-@pytest.mark.parametrize(
-    "BATCH, SEQLEN_K, DTYPE, BLOCK_M",
-    [
-        (1, 1024, torch.bfloat16, 64),
-        (4, 1024, torch.bfloat16, 128),
-        (8, 1024, torch.bfloat16, 256),
-        (8, 512, torch.bfloat16, None),  # K is too short for the 256-row tile
-        (1, 1024, torch.float32, None),
-    ],
-)
-def test_mha_gluon_m16_dispatch(
-    BATCH: int, SEQLEN_K: int, DTYPE: torch.dtype, BLOCK_M: int | None, monkeypatch
-):
-    """The 16x16 MFMA tile the host selects on 256 CUs, or None for the 32x32 kernel."""
-    from aiter.ops.triton.attention import mha
-
-    skip_if_gluon_unsupported("gluon")
-    m32, m16 = MagicMock(), MagicMock()
-    monkeypatch.setattr(mha, "_gluon_attn_fwd", m32)
-    monkeypatch.setattr(mha, "_gluon_attn_fwd_m16", m16)
-    monkeypatch.setattr(mha, "get_num_sms", lambda: 256)
-
-    q = torch.empty((BATCH, 1024, 8, 128), device="cuda", dtype=DTYPE)
-    k = torch.empty((BATCH, SEQLEN_K, 8, 128), device="cuda", dtype=DTYPE)
-    flash_attn_func(q, k, k, backend="gluon")
-
-    launch = (m16 if BLOCK_M else m32).__getitem__.return_value
-    launch.assert_called_once()
-    if BLOCK_M:
-        assert launch.call_args.kwargs["BLOCK_M"] == BLOCK_M
 
 
 def test_mha_gluon_m16_retry():

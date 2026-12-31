@@ -125,6 +125,7 @@
   },
   "fwd_m16": {
     "common": {
+      "MFMA_M": 16,
       "waves_per_eu": 2,
       "LAZY_RESCALE_THRESHOLD": 8.0,
       "llvm_fn_attrs": [["amdgpu-agpr-alloc", "0,0"]]
