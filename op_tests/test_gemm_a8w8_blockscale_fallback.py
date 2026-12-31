@@ -124,3 +124,38 @@ def test_gemm_a8w8_blockscale_triton_fallback_matches_ck():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("m, blocks", [(2000, [768, 768, 464]), (768, [768])])
+def test_gemm_a8w8_blockscale_cktile_runs_large_tensors_by_rows(monkeypatch, m, blocks):
+    calls = []
+
+    def fake_cktile(XQ, WQ, x_scale, w_scale, Y, **kwargs):
+        assert XQ.shape[0] == x_scale.shape[0] == Y.shape[0]
+        assert kwargs == {"splitK": 2, "kernelName": "tuned_kernel"}
+        calls.append(XQ.shape[0])
+        Y.copy_(XQ[:, :1].float() * x_scale[:, :1])
+        return Y
+
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_blockscale_cktile", fake_cktile)
+    monkeypatch.setattr(gemm_mod, "_cktile_row_block", lambda row_bytes: 768)
+    monkeypatch.setattr(
+        gemm_mod,
+        "get_CKGEMM_config",
+        lambda *a, **kw: {**SPLIT_K_CONFIG, "libtype": "cktile"},
+    )
+    xq = torch.ones((m, K), device="cuda", dtype=dtypes.fp8)
+    wq = torch.ones((N, K), device="cuda", dtype=dtypes.fp8)
+    x_scale = torch.arange(m, device="cuda", dtype=torch.float32)[:, None]
+    x_scale = x_scale.repeat(1, K // BLOCK)
+    w_scale = torch.ones((N // BLOCK, K // BLOCK), device="cuda", dtype=torch.float32)
+    out = gemm_mod.gemm_a8w8_blockscale(xq, wq, x_scale, w_scale)
+    assert calls == blocks
+    assert torch.equal(out, x_scale[:, :1].to(out.dtype).expand(m, N))
+
+
+@pytest.mark.parametrize("row_bytes", [7168, 16384, 18432, 73728, 1 << 22])
+def test_cktile_row_block_stays_below_2gib(row_bytes):
+    rows = gemm_mod._cktile_row_block(row_bytes)
+    assert 0 < rows * row_bytes < 1 << 31
+    assert rows % 768 == 0 or rows < 768
