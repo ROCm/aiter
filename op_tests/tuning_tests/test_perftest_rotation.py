@@ -50,7 +50,8 @@ def _launch_host_function():
     from aiter.jit.utils.hip_runtime import load_hip_runtime
 
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-    assert load_hip_runtime().hipLaunchHostFunc(stream, _do_nothing, None) == 0
+    status = load_hip_runtime().hipLaunchHostFunc(stream, _do_nothing, None)
+    assert status == 0
 
 
 def _memset(x):
@@ -58,7 +59,8 @@ def _memset(x):
 
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     data, size = ctypes.c_void_p(x.data_ptr()), ctypes.c_size_t(x.nbytes)
-    assert load_hip_runtime().hipMemsetAsync(data, 0, size, stream) == 0
+    status = load_hip_runtime().hipMemsetAsync(data, 0, size, stream)
+    assert status == 0
 
 
 def _profile_that_loses_records(kept):
@@ -154,7 +156,9 @@ class TestTracePerf(unittest.TestCase):
         both = setup + calls[:1] + setup + calls[1:]
         self.assertEqual(self.score(both, warm_iter=0, num_iters=2), 120.0)
 
-    def profiled(self, calls, missing=(), shared=False):
+    def profiled(self, calls, missing=(), shared=None, change=None):
+        # With `shared`, a call is one launch of this name with all the records.
+        # `change` can edit the launches, the GPU records and the call boundaries.
         event = types.SimpleNamespace
         device = torch.autograd.DeviceType
         hosts, gpu, bounds = [], [], [1000]
@@ -162,7 +166,7 @@ class TestTracePerf(unittest.TestCase):
             for i, (name, us) in enumerate(group):
                 if not (shared and i):
                     key = len(hosts) + 1
-                    api = {
+                    api = shared or {
                         "copy": "hipMemcpyAsync",
                         "host function": "hipLaunchHostFunc",
                     }.get(name, "hipLaunchKernel")
@@ -174,7 +178,7 @@ class TestTracePerf(unittest.TestCase):
                             time_range=event(start=key),
                         )
                     )
-                if key not in missing:
+                if key not in missing and name != "host function":
                     gpu.append(
                         event(
                             id=key,
@@ -183,7 +187,9 @@ class TestTracePerf(unittest.TestCase):
                             self_device_time_total=us,
                         )
                     )
-            bounds.append(1000 * (len(hosts) + 1) + 500)
+            bounds.append(max(bounds[-1] + 1, 1000 * (len(hosts) + 1) + 500))
+        if change:
+            change(hosts, gpu, bounds)
         prof = event(
             events=lambda: hosts + gpu,
             profiler=event(kineto_results=event(trace_start_ns=lambda: 1000)),
@@ -200,16 +206,24 @@ class TestTracePerf(unittest.TestCase):
         self.assertEqual(self.score([("fill", 50.0)] + pair * 10, 0, 10), 10.0)
 
     def test_all_records_of_a_shared_launch_id_count(self):
-        # A timed call can replay a graph, and its kernels share one launch ID.
         pair = [("fill", 2.0), ("gemm", 8.0)]
-        prof, calls = self.profiled([pair] * 10, shared=True)
-        self.assertEqual(
-            test_common.get_trace_perf(prof, 10, warm_iter=0, calls=calls), 10.0
-        )
+        for api in ("hipLaunchKernel", "hipGraphLaunch"):
+            prof, calls = self.profiled([pair] * 10, shared=api)
+            self.assertIsNone(calls)
+            self.assertEqual(
+                test_common.get_trace_perf(prof, 10, warm_iter=0, calls=calls), 10.0
+            )
+
+    def test_launch_ids_cannot_prove_that_a_graph_replay_is_complete(self):
+        # A timed call can replay a graph. Each replay here has one record, but the
+        # trace does not tell how many it should have.
+        _, calls = self.profiled([[("g", 10.0)]] * 10, shared="hipGraphLaunch")
+        self.assertIsNone(calls)
 
     def test_host_function_needs_no_gpu_record(self):
         trace = [[("g", 10.0), ("host function", 0.0)]] * 10
-        prof, calls = self.profiled(trace, missing=range(2, 21, 2))
+        prof, calls = self.profiled(trace)
+        self.assertEqual([len(c) for c in calls], [1] * 10)
         self.assertEqual(test_common.get_trace_perf(prof, 10, calls=calls), 10.0)
 
     def test_variable_call_width_does_not_discard_recurring_work(self):
@@ -235,13 +249,43 @@ class TestTracePerf(unittest.TestCase):
         prof, calls = self.profiled([[("g", us)] for us in (20.0, 7.0, 9.0)], (1,))
         self.assertEqual(test_common.get_trace_perf(prof, 3, calls=calls), 8.0)
 
-    def test_no_complete_measured_call_has_no_time(self):
-        # Only the warmup call has all its records.
-        prof, calls = self.profiled([[("g", 1.0), ("g", 9.0)]] * 3, missing=(4, 6))
-        with self.assertRaisesRegex(
-            test_common.IncompleteTraceError, "No complete.*: 4 GPU events, 12.000 us"
+    def test_call_without_a_launch_is_dropped(self):
+        pair = [("g", 1.0), ("g", 9.0)]
+        prof, calls = self.profiled([pair, [], pair, pair])
+        self.assertEqual(calls[1], [])
+        self.assertEqual(test_common.get_trace_perf(prof, 4, calls=calls), 10.0)
+
+    def test_unclear_launch_ids_are_not_used(self):
+        def two_launches_with_one_id(hosts, gpu, bounds):
+            hosts[1].id = hosts[0].id
+            del gpu[1]
+
+        def record_without_a_launch(hosts, gpu, bounds):
+            gpu[1].id = 99
+
+        def two_calls_that_start_together(hosts, gpu, bounds):
+            bounds[2] = bounds[1]
+
+        for change in (
+            two_launches_with_one_id,
+            record_without_a_launch,
+            two_calls_that_start_together,
         ):
-            test_common.get_trace_perf(prof, 3, calls=calls)
+            with self.subTest(change.__name__):
+                _, calls = self.profiled([[("g", 10.0)]] * 3, change=change)
+                self.assertIsNone(calls)
+
+    def test_no_complete_measured_call_has_no_time(self):
+        # Only the warmup call has all its records. In the second trace, one call
+        # launches nothing. By name, its four records would be four calls.
+        pair = [("g", 1.0), ("g", 9.0)]
+        for trace in ([pair] * 3, [pair, [], pair, pair]):
+            prof, calls = self.profiled(trace, missing=(4, 6))
+            with self.assertRaisesRegex(
+                test_common.IncompleteTraceError,
+                "No complete.*: 4 GPU events, 12.000 us",
+            ):
+                test_common.get_trace_perf(prof, len(trace), calls=calls)
 
     def test_setup_and_truncated_tail_can_cancel(self):
         pair = [("gemm", 7.0), ("reduce", 3.0)]
@@ -261,7 +305,7 @@ class TestTracePerf(unittest.TestCase):
         for event in prof.events():
             event.id = min(event.id, len(before) + 1)
         ends = [0, *itertools.accumulate(map(len, calls))]
-        calls = test_common._replayed_calls(prof, ends, ends[-1])
+        calls = test_common._replayed_calls(prof, ends)
         return test_common.get_trace_perf(prof, len(ends) - 1, warm_iter, calls=calls)
 
     def test_graph_nodes_tell_the_kernels_of_a_call(self):
@@ -298,11 +342,25 @@ class TestTracePerf(unittest.TestCase):
     def test_graph_call_without_a_kernel_has_no_time(self):
         with self.assertRaisesRegex(test_common.IncompleteTraceError, "no GPU work"):
             self.replay_score([[("g", 10.0)], []] * 5)
-        # One of these five nodes has no GPU record.
+        # One of these four nodes has two GPU records.
         event = types.SimpleNamespace(device_type=torch.autograd.DeviceType.CUDA, id=1)
-        prof = types.SimpleNamespace(events=lambda: [event] * 4)
+        prof = types.SimpleNamespace(events=lambda: [event] * 5)
         with self.assertRaisesRegex(test_common.IncompleteTraceError, "no GPU work"):
-            test_common._replayed_calls(prof, [0, 1, 1, 3, 5], 4)
+            test_common._replayed_calls(prof, [0, 1, 1, 3, 4])
+
+    def test_replay_needs_one_gpu_record_per_node(self):
+        event = types.SimpleNamespace(device_type=torch.autograd.DeviceType.CUDA, id=1)
+
+        def replayed(records):
+            prof = types.SimpleNamespace(events=lambda: [event] * records)
+            return test_common._replayed_calls(prof, [0, 1, 2])
+
+        self.assertIsNone(replayed(0))
+        with self.assertRaises(test_common.IncompleteTraceError):
+            replayed(1)
+        self.assertEqual(replayed(2), [[0], [1]])
+        # The extra record can belong to either call.
+        self.assertIsNone(replayed(3))
 
     def test_only_a_hip_build_asks_hip_for_the_graph(self):
         with (
@@ -966,38 +1024,42 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
             )(op)(torch.zeros(16, device="cuda"))
         replay = score.call_args_list[1]
         split = replay.kwargs["calls"]
-        self.assertEqual([len(c) for c in split], [1, 3] * 5)
         events = replay.args[0].events()
+        cuda = torch.autograd.DeviceType.CUDA
+        gpu = [i for i, e in enumerate(events) if e.device_type == cuda]
+        self.assertEqual([len(c) for c in split], [1, 3] * 5)
+        self.assertEqual([i for c in split for i in c], gpu)
         times = [sum(events[i].self_device_time_total for i in c) for c in split]
         self.assertAlmostEqual(us, sum(times[1:]) / 9)
 
-    def test_kernels_copies_and_memsets_must_have_a_gpu_record(self):
+    def test_only_nodes_with_a_gpu_record_are_counted(self):
         x, y = torch.zeros(2, 16, device="cuda")
-        gpu = types.SimpleNamespace(device_type=torch.autograd.DeviceType.CUDA, id=1)
         self.assertIsNone(test_common._captured_nodes())
-        for second, needed in (
-            (lambda: y.add_(1), 2),
-            (lambda: y.copy_(x), 2),
-            (lambda: _memset(y), 2),
-            (_launch_host_function, 1),
-        ):
-            ends = []
-            with torch.cuda.graph(torch.cuda.CUDAGraph()):
-                for step in (lambda: None, lambda: x.add_(1), second):
-                    step()
-                    ends.append(test_common._captured_nodes())
-                self.assertEqual(test_common._captured_nodes(recorded=True), needed)
-            self.assertEqual(ends, [0, 1, 2])
-            for recorded, calls in ((0, None), (1, None), (2, [[0], [1]]), (3, None)):
-                prof = types.SimpleNamespace(events=lambda n=recorded: [gpu] * n)
-                with self.subTest(needed=needed, recorded=recorded):
-                    if 0 < recorded < needed:
-                        with self.assertRaises(test_common.IncompleteTraceError):
-                            test_common._replayed_calls(prof, ends, needed)
-                    else:
-                        self.assertEqual(
-                            test_common._replayed_calls(prof, ends, needed), calls
-                        )
+        nodes = []
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            for step in (
+                lambda: None,
+                lambda: x.add_(1),
+                lambda: y.copy_(x),
+                _launch_host_function,
+                lambda: _memset(y),
+            ):
+                step()
+                nodes.append(test_common._captured_nodes())
+        # Only the host function has no GPU record.
+        self.assertEqual(nodes, [0, 1, 2, 2, 3])
+
+    def test_timed_call_that_replays_a_graph_is_found_by_name(self):
+        x = torch.zeros(16, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            x.add_(1)
+        with patch.object(
+            test_common, "get_trace_perf", wraps=test_common.get_trace_perf
+        ) as score:
+            _, us = perftest(num_iters=10, num_rotate_args=1)(graph.replay)()
+        self.assertIsNone(score.call_args.kwargs["calls"])
+        self.assertGreater(us, 0)
 
     def test_replay_without_node_counts_is_split_by_name(self):
         from aiter.jit.utils import hip_runtime
@@ -1014,6 +1076,12 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                 hip, "hipGraphGetNodes", lambda g, nodes, n: nodes is not None
             ),
             patch.object(hip, "hipGraphNodeGetType", return_value=1),
+            # A child graph can have any number of GPU records.
+            patch.object(
+                hip,
+                "hipGraphNodeGetType",
+                lambda node, kind: setattr(kind._obj, "value", 4),
+            ),
         ):
             with (
                 self.subTest(broken=broken.attribute),
@@ -1089,7 +1157,11 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
             return x
 
         x = torch.zeros(16, device="cuda")
-        _, us = perftest(num_iters=10, num_rotate_args=1)(func)(x)
+        with patch.object(
+            test_common, "get_trace_perf", wraps=test_common.get_trace_perf
+        ) as score:
+            _, us = perftest(num_iters=10, num_rotate_args=1)(func)(x)
+        self.assertEqual([len(c) for c in score.call_args.kwargs["calls"]], [1] * 10)
         self.assertGreater(us, 0)
 
     def test_replay_that_lost_records_is_measured_again(self):
@@ -1113,6 +1185,7 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         self.assertEqual(len(traces), 4)
         cuda = torch.autograd.DeviceType.CUDA
         gpu = [e for e in traces[3].events() if e.device_type == cuda]
+        self.assertEqual(len(gpu), 30)
         self.assertAlmostEqual(us, sum(e.self_device_time_total for e in gpu) / 10)
 
     def test_profiler_waits_for_the_records_of_a_replay(self):

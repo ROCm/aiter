@@ -622,8 +622,8 @@ def mp_tuner(
         one (status, detail) per result, in the same order, where status is
         one of ok, ok_warm (timed, but the cold setup did not fit in free
         memory, so its inputs may have come from cache), mismatch,
-        unsupported, crash, timeout, zero_time, bad_trace (no try recorded
-        complete calls), oom_runtime, oom_preflight (outside a candidate's run,
+        unsupported, crash, timeout, zero_time, bad_trace (no try gave a
+        usable trace), oom_runtime, oom_preflight (outside a candidate's run,
         e.g. generating inputs) or not_run (never run: its group kept faulting
         before measuring anything).
     """

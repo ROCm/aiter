@@ -336,7 +336,6 @@ def perftest(
                     data = run_iters_rotate(
                         iters, func, rotate_args, ends, _captured_nodes
                     )
-                    recorded = _captured_nodes(recorded=True)
                 if cold:
                     _flush_before_timing(func, gpu_id)
                 with tpf.profile(
@@ -351,7 +350,7 @@ def perftest(
                     # the other records.
                     torch.cuda.synchronize()
                     time.sleep(0.02)
-                calls = _replayed_calls(prof, ends, recorded)
+                calls = _replayed_calls(prof, ends)
                 avg = get_trace_perf(prof, iters, warm_iter=profile_warmup, calls=calls)
                 logger.info(f"avg: {avg} us/iter with hipgraph")
 
@@ -801,8 +800,9 @@ class IncompleteTraceError(ValueError):
 @cache
 def _warn_split_by_name():
     logger.warning(
-        "perftest: neither launch IDs nor graph nodes tell the calls of a trace apart, "
-        "so they are found by kernel names alone. This can miss lost GPU records."
+        "perftest: launch IDs or graph nodes cannot tell whether every call is "
+        "complete, so the calls are found by kernel names alone. This can miss lost "
+        "GPU records."
     )
 
 
@@ -833,14 +833,15 @@ def _profiled_calls(prof, boundaries):
         ):
             i = bisect_right(ends, event.time_range.start) - 1
             if 0 <= i < len(calls):
-                if event.id in launches:
+                # The trace does not tell how many records a graph replay should have.
+                if event.id in launches or "GraphLaunch" in event.name:
                     return None
                 launches.add(event.id)
                 calls[i].append(event.id)
 
-    # Do not assign an uncorrelated device event by position. A missing
-    # device record, on the other hand, invalidates only its own call.
-    if not rows or not rows.keys() <= launches or not all(calls):
+    # Do not assign an uncorrelated device event by position. On the other hand, a
+    # call that misses a device record or has no launch is dropped, and the others stay.
+    if not rows or not rows.keys() <= launches:
         return None
     return [
         [rows[key] for key in ids] if all(key in rows for key in ids) else []
@@ -848,11 +849,12 @@ def _profiled_calls(prof, boundaries):
     ]
 
 
-def _captured_nodes(recorded=False):
-    """Count the nodes that the current stream has captured, or None if HIP cannot tell.
+def _captured_nodes():
+    """Count kernels, copies and memsets of the graph that the current stream captures.
 
-    ``recorded`` counts only kernels, copies and memsets. Each of them has a GPU record in
-    a complete trace of a replay. Other nodes, such as host functions, may have none.
+    Each of them has a GPU record in a complete trace of a replay. A host function may
+    have none, so it does not count. Return None if HIP cannot tell, or if the graph has
+    other nodes, such as child graphs.
     """
     from aiter.jit.utils.hip_runtime import load_hip_runtime
 
@@ -871,8 +873,6 @@ def _captured_nodes(recorded=False):
             or hip.hipGraphGetNodes(graph, None, ctypes.byref(count))
         ):
             return None
-        if not recorded:
-            return count.value
         nodes, kind, total = (ctypes.c_void_p * count.value)(), ctypes.c_int(), 0
         if hip.hipGraphGetNodes(graph, nodes, ctypes.byref(count)):
             return None
@@ -880,33 +880,37 @@ def _captured_nodes(recorded=False):
             if hip.hipGraphNodeGetType(ctypes.c_void_p(node), ctypes.byref(kind)):
                 return None
             # hipGraphNodeTypeKernel, hipGraphNodeTypeMemcpy, hipGraphNodeTypeMemset
-            total += kind.value in (0, 1, 2)
+            if kind.value in (0, 1, 2):
+                total += 1
+            # hipGraphNodeTypeHost
+            elif kind.value != 3:
+                return None
         return total
     except (OSError, AttributeError):
         return None
 
 
-def _replayed_calls(prof, ends, recorded):
+def _replayed_calls(prof, ends):
     """Map each captured call to its GPU event rows in the trace of one replay.
 
-    ``ends`` has the node count of the graph before the first and after every captured
-    call. A replay runs the nodes of a stream in this order, so kernel names are not
-    needed. Calls that use more than one stream can overlap. Then a record can be
-    counted for the wrong call.
+    ``ends`` has the result of ``_captured_nodes`` before the first and after every
+    captured call. A replay runs the nodes of a stream in this order, so kernel names
+    are not needed. Calls that use more than one stream can overlap. Then a record can
+    be counted for the wrong call.
     """
     gpu = [
         (row, event.id)
         for row, event in enumerate(prof.events())
         if event.device_type == torch.autograd.DeviceType.CUDA
     ]
-    if not gpu or None in ends or recorded is None:
+    if not gpu or None in ends:
         return None
     # All records of a replay have its launch ID. Before the replay, PyTorch can launch
     # kernels of its own, for example to set the seed of a random number generator.
     rows = [row for row, launch in gpu if launch == gpu[-1][1]]
-    if len(rows) < recorded:
+    if len(rows) < ends[-1]:
         raise IncompleteTraceError(
-            f"Incomplete GPU graph replay: {len(rows)} GPU events for {recorded} nodes"
+            f"Incomplete GPU graph replay: {len(rows)} GPU events for {ends[-1]} nodes"
         )
     if any(a == b for a, b in pairwise(ends)):
         raise IncompleteTraceError("A captured call has no GPU work")
